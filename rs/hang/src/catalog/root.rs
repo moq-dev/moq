@@ -814,6 +814,7 @@ mod test {
 				projection: None,
 				stereo: None,
 				interlaced: false,
+				accessibility: Vec::new(),
 				bitrate: None,
 				enabled: true,
 				preference: 0,

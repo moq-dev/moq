@@ -57,6 +57,9 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	// Republish each fragment whole as CMAF instead of unwrapping its samples.
 	cmaf: bool,
 
+	// Carried by every video rendition from its creation.
+	video_accessibility: Vec<hang::catalog::Accessibility>,
+
 	// A lookup to tracks in the broadcast
 	tracks: HashMap<u32, Fmp4Track<E>>,
 	text: HashMap<u32, super::text::Track>,
@@ -327,6 +330,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			initial_reservation: Some(reserved),
 			select: None,
 			cmaf: false,
+			video_accessibility: Vec::new(),
 			tracks: HashMap::default(),
 			text: HashMap::default(),
 			skipped: HashSet::default(),
@@ -396,6 +400,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// of every consumer parsing ISO BMFF. Text tracks are reconstructed as timed text either way.
 	pub fn with_cmaf(mut self, cmaf: bool) -> Self {
 		self.cmaf = cmaf;
+		self
+	}
+
+	/// Publish every video rendition with these
+	/// [`accessibility`](hang::catalog::VideoConfig::accessibility) entries, verbatim, from its
+	/// first catalog appearance.
+	pub fn with_video_accessibility(mut self, accessibility: Vec<hang::catalog::Accessibility>) -> Self {
+		self.video_accessibility = accessibility;
 		self
 	}
 
@@ -941,6 +953,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				crate::codec::video::fill_display_aspect(&mut config, aspect, "pasp");
 			}
 		}
+		config.accessibility = self.video_accessibility.clone();
 
 		Ok(config)
 	}

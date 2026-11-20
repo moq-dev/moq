@@ -44,6 +44,7 @@ struct Target {
 	name: moq_net::Path,
 	config: catalog::Config,
 	program: Option<u16>,
+	video_accessibility: Vec<hang::catalog::Accessibility>,
 }
 
 impl Target {
@@ -57,7 +58,8 @@ impl Target {
 		initial.ext.mpegts.mux_rate = mux_rate;
 		let config = self.config.clone().with_catalog(initial);
 		let catalog = catalog::Producer::new(&mut route.broadcast().clone(), config)?;
-		let mut import = Import::new(route.broadcast().clone(), catalog.reserve());
+		let mut import = Import::new(route.broadcast().clone(), catalog.reserve())
+			.with_video_accessibility(self.video_accessibility.clone());
 		if let Some(program) = self.program {
 			import = import.with_program(program);
 		}
@@ -143,6 +145,7 @@ impl Republish {
 			name: name.into(),
 			config,
 			program: None,
+			video_accessibility: Vec::new(),
 		};
 		let options = moq_net::origin::RouteOptions::hidden().with_identity(identity, 0);
 		let identity = target.open(options, None)?;
@@ -157,6 +160,14 @@ impl Republish {
 	pub fn with_program(mut self, program: u16) -> Self {
 		self.target.program = Some(program);
 		self.identity.import = self.identity.import.with_program(program);
+		self
+	}
+
+	/// Publish every video rendition of every identity with these accessibility entries; see
+	/// [`Import::with_video_accessibility`].
+	pub fn with_video_accessibility(mut self, accessibility: Vec<hang::catalog::Accessibility>) -> Self {
+		self.target.video_accessibility = accessibility.clone();
+		self.identity.import = self.identity.import.with_video_accessibility(accessibility);
 		self
 	}
 

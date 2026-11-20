@@ -360,6 +360,12 @@ impl Invocation {
 			{
 				anyhow::bail!("--linger keeps a cleanly ended broadcast up, but {reason}");
 			}
+			if let Command::Import(import) = command
+				&& !import.accessibility.is_empty()
+				&& let Some(reason) = import.source.accessibility_refusal()
+			{
+				anyhow::bail!("--accessibility describes the video tracks the import publishes, but {reason}");
+			}
 			let Command::Export(export) = command else {
 				continue;
 			};
@@ -810,6 +816,14 @@ pub struct Import {
 	#[usage(long, value_name = "PATH")]
 	pub echo_path: Option<String>,
 
+	/// Describe a feature every video track carries in its bitstream, as `<scheme>=<value>`,
+	/// repeatable, e.g. `--accessibility urn:scte:dash:cc:cea-608:2015=CC1=eng;CC3=spa` for
+	/// CEA-608 captions in SEI. Split at the first `=` and published verbatim in the catalog on
+	/// every video track the import publishes, such as each trak of a multi-track fMP4 and each
+	/// program of `ts --program all`. The stdin imports only, except `ts --passthrough`.
+	#[usage(long = "accessibility", value_name = "SCHEME=VALUE")]
+	pub accessibility: Vec<AccessibilityArg>,
+
 	/// The single source feeding the Origin.
 	#[usage(subcommand)]
 	pub source: ImportSource,
@@ -906,6 +920,16 @@ impl ImportSource {
 		}
 	}
 
+	/// Why `--accessibility` can't apply to this source, or `None` when it can: only a stdin import
+	/// builds the video renditions it would describe.
+	fn accessibility_refusal(&self) -> Option<&'static str> {
+		match self.stdin_format() {
+			None => Some("only the stdin container imports take it"),
+			Some(PublishFormat::TsPassthrough { .. }) => Some("`import ts --passthrough` publishes no video track"),
+			Some(_) => None,
+		}
+	}
+
 	/// Why `--linger` can't apply to this source, or `None` when it can: only a source with a
 	/// clean end has a finished broadcast to keep up.
 	fn linger_refusal(&self) -> Option<&'static str> {
@@ -962,6 +986,22 @@ pub struct TsImport {
 	/// program. Decimal, or hex with `0x`.
 	#[usage(long, requires = "--passthrough")]
 	pub pcr_pid: Option<TsPid>,
+}
+
+/// An `import --accessibility` value: `<scheme>=<value>`, split at the first `=`, since a scheme
+/// URI holds none and a value may.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessibilityArg(pub hang::catalog::Accessibility);
+
+impl std::str::FromStr for AccessibilityArg {
+	type Err = String;
+
+	fn from_str(arg: &str) -> Result<Self, Self::Err> {
+		match arg.split_once('=') {
+			Some((scheme, value)) if !scheme.is_empty() => Ok(Self(hang::catalog::Accessibility::new(scheme, value))),
+			_ => Err(format!("expected <scheme>=<value>, got `{arg}`")),
+		}
+	}
 }
 
 /// An `import ts --pcr-pid` value: a PID that can carry a PCR, in decimal or `0x` hex.
@@ -1988,6 +2028,40 @@ mod tests {
 		assert!(format(&["--passthrough", "--pcr-pid", "0"]).is_none(), "the PAT");
 		assert!(format(&["--passthrough", "--pcr-pid", "clock"]).is_none());
 		assert!(matches!(format(&[]), Some(PublishFormat::Ts { program: None })));
+	}
+
+	/// `--accessibility` repeats, splits at the first `=` only, and refuses what it can't describe.
+	#[test]
+	fn import_accessibility_splits_at_the_first_equals() {
+		let parse = |args: &[&str]| Invocation::try_parse_from([&["moq", "import"], args].concat());
+		let cli = parse(&[
+			"--accessibility",
+			"urn:scte:dash:cc:cea-608:2015=CC1=eng;CC3=spa",
+			"--accessibility",
+			"urn:example:x= spaced =",
+			"fmp4",
+		])
+		.unwrap();
+		cli.validate().unwrap();
+		let Command::Import(import) = &cli.stages[0] else {
+			panic!("an import stage");
+		};
+		let entries: Vec<_> = import.accessibility.iter().map(|arg| arg.0.clone()).collect();
+		assert_eq!(
+			entries,
+			[
+				hang::catalog::Accessibility::new("urn:scte:dash:cc:cea-608:2015", "CC1=eng;CC3=spa"),
+				hang::catalog::Accessibility::new("urn:example:x", " spaced ="),
+			]
+		);
+
+		for malformed in ["urn:scte:dash:cc:cea-608:2015", "=CC1=eng"] {
+			assert!(parse(&["--accessibility", malformed, "fmp4"]).is_err(), "{malformed}");
+		}
+		for source in [&["ts", "--passthrough"][..], &["hls", "a.m3u8"][..]] {
+			let cli = parse(&[&["--accessibility", "urn:x=y"][..], source].concat()).unwrap();
+			assert!(cli.validate().is_err(), "{source:?}");
+		}
 	}
 
 	/// `--udp-bind` and `--public-addr` configure the server's shared socket, so a `--connect` client refuses them.

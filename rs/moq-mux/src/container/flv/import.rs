@@ -71,6 +71,8 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
 	container: hang::catalog::Container,
+	/// Carried by every video rendition from its creation.
+	video_accessibility: Vec<hang::catalog::Accessibility>,
 
 	/// Held until the first media frame, by which point all sequence headers (hence renditions) have
 	/// been declared, so the catalog is withheld until the track set is known (and, when composed with
@@ -197,6 +199,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			broadcast,
 			catalog: reserved.producer(),
 			container,
+			video_accessibility: Vec::new(),
 			timebase: reserved.producer().timebase(),
 			initial_reservation: Some(reserved),
 			buffer: BytesMut::new(),
@@ -229,6 +232,14 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// this input demuxes, since the tracks are discovered rather than named by the caller.
 	pub fn with_container(mut self, container: hang::catalog::Container) -> Self {
 		self.container = container;
+		self
+	}
+
+	/// Publish every video rendition with these
+	/// [`accessibility`](hang::catalog::VideoConfig::accessibility) entries, verbatim, from its
+	/// first catalog appearance.
+	pub fn with_video_accessibility(mut self, accessibility: Vec<hang::catalog::Accessibility>) -> Self {
+		self.video_accessibility = accessibility;
 		self
 	}
 
@@ -728,6 +739,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		};
 		let hint = crate::catalog::VideoHint {
 			container: self.container.clone(),
+			accessibility: self.video_accessibility.clone(),
 			..Default::default()
 		};
 		let record = Bytes::copy_from_slice(record);
@@ -761,6 +773,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn build_video(&mut self, track_id: u8, mut config: VideoConfig) -> crate::Result<()> {
 		config.container = self.container.clone();
+		config.accessibility = self.video_accessibility.clone();
 		if let Some(VideoStream::Plain(current)) = self.video.get(&track_id)
 			&& current.config == config
 		{

@@ -3123,6 +3123,111 @@
 		"video": ["ok", "probe"]
 	},
 	{
+		"name": "video accessibility",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"accessibility": [
+							{
+								"scheme": "urn:scte:dash:cc:cea-608:2015",
+								"value": "CC1=eng;CC3=spa"
+							},
+							{
+								"scheme": "urn:example:unknown",
+								"value": "CC3=spa;CC1=eng "
+							}
+						]
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video accessibility empty",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"accessibility": []
+					}
+				}
+			}
+		},
+		"video": ["ok", "probe"]
+	},
+	{
+		"name": "video accessibility entry missing value",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"accessibility": [
+							{
+								"scheme": "urn:scte:dash:cc:cea-608:2015"
+							}
+						]
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "video accessibility not an array",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"ok": {
+						"codec": "avc1.64001f"
+					},
+					"probe": {
+						"codec": "avc1.64001f",
+						"accessibility": {
+							"scheme": "urn:scte:dash:cc:cea-608:2015",
+							"value": "CC1=eng"
+						}
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "audio accessibility is an unknown field",
+		"catalog": {
+			"audio": {
+				"renditions": {
+					"ok": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2
+					},
+					"probe": {
+						"codec": "opus",
+						"sampleRate": 48000,
+						"numberOfChannels": 2,
+						"accessibility": 5
+					}
+				}
+			}
+		},
+		"audio": ["ok", "probe"]
+	},
+	{
 		"name": "video undecodable hls",
 		"catalog": {
 			"video": {
@@ -4677,6 +4782,20 @@
 					"probe": {
 						"codec": "avc1.64001f",
 						"interlaced": null
+					}
+				}
+			}
+		},
+		"refused": true
+	},
+	{
+		"name": "null video accessibility",
+		"catalog": {
+			"video": {
+				"renditions": {
+					"probe": {
+						"codec": "avc1.64001f",
+						"accessibility": null
 					}
 				}
 			}

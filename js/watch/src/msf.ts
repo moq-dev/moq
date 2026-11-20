@@ -84,6 +84,7 @@ function toVideoConfig(track: Msf.Track): Catalog.VideoConfig | undefined {
 		bitrate: track.bitrate != null ? u53(track.bitrate) : undefined,
 		jitter: track.jitter != null ? jitterMillis(track.jitter) : undefined,
 		delay: track.delay != null ? delayMillis(track.delay) : undefined,
+		accessibility: track.accessibility?.length ? track.accessibility : undefined,
 	};
 }
 

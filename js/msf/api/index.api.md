@@ -15,11 +15,22 @@ import { ZodMiniTransform } from "zod/mini";
 import { ZodMiniUnion } from "zod/mini";
 import { infer } from "zod/mini";
 
+export type Accessibility = infer<typeof AccessibilitySchema>;
+
+export const AccessibilitySchema: ZodMiniObject<{
+	scheme: ZodMiniString<string>;
+	value: ZodMiniString<string>;
+}, $strip>;
+
 export type Catalog = infer<typeof CatalogSchema>;
 
 export const CatalogSchema: ZodMiniObject<{
 	ext: ZodMiniOptional<ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, unknown>, Record<string, unknown>>>>;
 	tracks: ZodMiniArray<ZodMiniObject<{
+		accessibility: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+			scheme: ZodMiniString<string>;
+			value: ZodMiniString<string>;
+		}, $strip>>>;
 		altGroup: ZodMiniOptional<ZodMiniNumber<number>>;
 		bitrate: ZodMiniOptional<ZodMiniNumber<number>>;
 		channelConfig: ZodMiniOptional<ZodMiniString<string>>;
@@ -85,6 +96,10 @@ export const RoleSchema: ZodMiniUnion<readonly [ZodMiniEnum<{
 export type Track = infer<typeof TrackSchema>;
 
 export const TrackSchema: ZodMiniObject<{
+	accessibility: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+		scheme: ZodMiniString<string>;
+		value: ZodMiniString<string>;
+	}, $strip>>>;
 	altGroup: ZodMiniOptional<ZodMiniNumber<number>>;
 	bitrate: ZodMiniOptional<ZodMiniNumber<number>>;
 	channelConfig: ZodMiniOptional<ZodMiniString<string>>;

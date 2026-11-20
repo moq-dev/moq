@@ -238,3 +238,15 @@ test("orientation follows the shown shape", () => {
 	expect(Catalog.Video.orientation(display, sized(1920, 1080))).toBe("portrait");
 	expect(Catalog.Orientation.of(1, 1)).toBeUndefined();
 });
+
+test("accessibility is optional and kept verbatim", () => {
+	expect(vr({}).accessibility).toBeUndefined();
+	// The value is never parsed, so reordering and trailing whitespace survive byte for byte.
+	const accessibility = [
+		{ scheme: "urn:scte:dash:cc:cea-608:2015", value: "CC1=eng;CC3=spa" },
+		{ scheme: "urn:scte:dash:cc:cea-608:2015", value: "CC3=spa;CC1=eng " },
+		{ scheme: "urn:example:unknown", value: " anything=goes " },
+	];
+	expect(vr({ accessibility }).accessibility).toEqual(accessibility);
+	expect(JSON.parse(JSON.stringify(vr({ accessibility }))).accessibility).toEqual(accessibility);
+});

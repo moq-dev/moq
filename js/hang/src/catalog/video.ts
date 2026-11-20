@@ -111,6 +111,18 @@ export const ProjectionSchema = z.union([
 /** How a rendition's picture maps onto the viewer's field of view. */
 export type Projection = z.infer<typeof ProjectionSchema>;
 
+/**
+ * Schema for an accessibility feature embedded in a video track, carried verbatim; the scheme defines the value.
+ * (DASH-IF IOP v4.1 §6.4.3.3 / SCTE 214-1 for CEA-608)
+ */
+export const AccessibilitySchema = z.object({
+	scheme: z.string(),
+	value: z.string(),
+});
+
+/** An accessibility feature embedded in a video track, such as closed captions carried in SEI. */
+export type Accessibility = z.infer<typeof AccessibilitySchema>;
+
 /** Schema for a single video rendition's decoder config. Mirrors WebCodecs VideoDecoderConfig. */
 export const VideoConfigSchema = z.object({
 	// Optional reference to another broadcast that publishes this track, expressed
@@ -158,6 +170,10 @@ export const VideoConfigSchema = z.object({
 
 	// Each picture weaves two fields, so a renderer deinterlaces it. Absent means progressive.
 	interlaced: z.optional(z.boolean()),
+
+	// Accessibility features carried inside the bitstream, such as closed captions in SEI.
+	// Live state, never part of the decoder configuration.
+	accessibility: z.optional(z.array(AccessibilitySchema)),
 
 	// The maximum frame rate of the video in frames per second.
 	framerate: z.optional(z.number()),

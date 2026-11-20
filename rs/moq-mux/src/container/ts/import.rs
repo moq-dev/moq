@@ -110,6 +110,8 @@ pub struct Import<E: catalog::Catalog = ()> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
 	container: hang::catalog::Container,
+	/// Carried by every video rendition from its creation.
+	video_accessibility: Vec<hang::catalog::Accessibility>,
 
 	/// Held until the first media PTS or data-only PCR anchors the clock, withholding the catalog
 	/// until every stream in the initial program has reserved its rendition and the root `clock` is
@@ -263,6 +265,7 @@ impl<E: catalog::Catalog> Import<E> {
 			broadcast,
 			catalog,
 			container,
+			video_accessibility: Vec::new(),
 			media_clock: false,
 			has_video: false,
 			timebase,
@@ -341,6 +344,14 @@ impl<E: catalog::Catalog> Import<E> {
 		self
 	}
 
+	/// Publish every video rendition with these
+	/// [`accessibility`](hang::catalog::VideoConfig::accessibility) entries, verbatim, from its
+	/// first catalog appearance.
+	pub fn with_video_accessibility(mut self, accessibility: Vec<hang::catalog::Accessibility>) -> Self {
+		self.video_accessibility = accessibility;
+		self
+	}
+
 	/// Carry on the PMT `sections` began on `pid`, for an importer that starts mid-stream on the
 	/// packet after the ones `sections` read.
 	pub(super) fn with_pmt(mut self, pid: Pid, sections: SectionReassembler) -> Self {
@@ -400,10 +411,11 @@ impl<E: catalog::Catalog> Import<E> {
 		self.catalog.reserve()
 	}
 
-	/// The video hint for a decoded rendition: this importer's container, nothing else.
+	/// The video hint for a decoded rendition: this importer's container and accessibility.
 	fn video_hint(&self) -> crate::catalog::VideoHint {
 		crate::catalog::VideoHint {
 			container: self.container.clone(),
+			accessibility: self.video_accessibility.clone(),
 			..Default::default()
 		}
 	}

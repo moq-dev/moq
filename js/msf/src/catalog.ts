@@ -20,6 +20,15 @@ export const RoleSchema = z.union([
 /** The semantic role a track plays in the presentation (e.g. "video", "audio", "caption"). */
 export type Role = z.infer<typeof RoleSchema>;
 
+/**
+ * Zod schema for a track's accessibility descriptor (msf-01 §5.2.44), carried verbatim; the scheme
+ * defines the value. (DASH-IF IOP v4.1 §6.4.3.3 / SCTE 214-1 for CEA-608)
+ */
+export const AccessibilitySchema = z.object({ scheme: z.string(), value: z.string() });
+
+/** An accessibility feature embedded in a track, such as CEA-608 captions in video SEI. */
+export type Accessibility = z.infer<typeof AccessibilitySchema>;
+
 // Shared track fields. This is the version-agnostic shape callers see: init data
 // is exposed inline via `initData`, regardless of how it was carried on the wire.
 const trackShape = {
@@ -48,6 +57,9 @@ const trackShape = {
 	altGroup: z.optional(z.number()),
 	maxGrpSapStartingType: z.optional(z.number()),
 	maxObjSapStartingType: z.optional(z.number()),
+
+	/** Accessibility features embedded in the track (msf-01 §5.2.44), such as CEA-608 captions. */
+	accessibility: z.optional(z.array(AccessibilitySchema)),
 
 	// Non-standard: maximum delay (ms) between consecutive frames on this track.
 	// The player's buffer must be at least this large to avoid underruns.

@@ -108,7 +108,7 @@ impl<E: CatalogExt> From<moq_net::track::Subscriber> for Consumer<E> {
 ///
 /// Fields with no representation in `hang::Catalog` (`generated_at`, `is_complete`, `is_live`,
 /// `render_group`, `alt_group`, `max_grp_sap_starting_type`, `max_obj_sap_starting_type`) are
-/// dropped.
+/// dropped, as is `accessibility` on a track that is not video, since hang carries it only there.
 pub(crate) fn from_msf<E: CatalogExt>(msf: &moq_msf::Catalog<E>, base: &moq_net::Path) -> Result<Catalog<E>> {
 	let mut catalog = Catalog::default();
 	catalog.ext = msf.ext.clone();
@@ -304,6 +304,11 @@ fn video_config_from_msf(track: &moq_msf::Track, init_cache: &mut InitDataCache)
 	config.bitrate = track.bitrate;
 	config.framerate = track.framerate;
 	config.container = container;
+	config.accessibility = track
+		.accessibility
+		.iter()
+		.map(|entry| hang::catalog::Accessibility::new(&entry.scheme, &entry.value))
+		.collect();
 	config.jitter = track.jitter;
 	config.delay = track.delay;
 	Ok(Some(config))
@@ -568,6 +573,40 @@ mod test {
 		]);
 		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
 		assert_eq!(catalog.video.renditions["main"].codec.to_string(), "vp09.00.10.08");
+	}
+
+	/// hang carries `accessibility` only on video, so a non-video track's descriptors are dropped.
+	#[test]
+	fn accessibility_is_kept_on_video_tracks_only() {
+		let entry = moq_msf::Accessibility::new("urn:scte:dash:cc:cea-608:2015", "CC1=eng");
+		let track = |name: &str, role, codec: &str| {
+			let mut track = moq_msf::Track::new(name, moq_msf::Packaging::Loc);
+			track.role = Some(role);
+			track.codec = Some(codec.into());
+			track.samplerate = Some(48_000);
+			track.channel_config = Some("2".into());
+			track.accessibility = vec![entry.clone()];
+			track
+		};
+		let msf = moq_msf::Catalog::<()>::new(vec![
+			track("video", moq_msf::Role::Video, "vp8"),
+			track("audio", moq_msf::Role::Audio, "opus"),
+		]);
+		let catalog = from_msf(&msf, &moq_net::Path::empty()).unwrap();
+		assert_eq!(
+			catalog.video.renditions["video"].accessibility,
+			[hang::catalog::Accessibility::new(
+				"urn:scte:dash:cc:cea-608:2015",
+				"CC1=eng"
+			)]
+		);
+		let back = crate::catalog::producer::to_msf(&catalog, &moq_net::Path::empty());
+		let carried: Vec<_> = back
+			.tracks
+			.iter()
+			.map(|track| (track.name.as_str(), track.accessibility.len()))
+			.collect();
+		assert_eq!(carried, [("video", 1), ("audio", 0)]);
 	}
 
 	#[test]

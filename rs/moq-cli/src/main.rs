@@ -789,16 +789,19 @@ fn spawn_import(
 
 	if let Some(format) = import.source.stdin_format() {
 		warn_if_missing_format(&name);
-		let config = ingest.catalog();
+		let options = crate::publish::Options {
+			catalog: ingest.catalog(),
+			accessibility: import.accessibility.iter().map(|arg| arg.0.clone()).collect(),
+		};
 		let mut publish = if let ImportSource::Ts(TsImport {
 			program: Some(TsProgram::All),
 			..
 		}) = &import.source
 		{
 			let name = require_broadcast(name, "import ts --program all")?;
-			Publish::ts_programs(origin.clone(), moq_net::Path::new(&name)?, config)
+			Publish::ts_programs(origin.clone(), moq_net::Path::new(&name)?, options)
 		} else {
-			Publish::stdin(origin, &name, identity, &format, config)?
+			Publish::stdin(origin, &name, identity, &format, options)?
 		}
 		.with_linger(ingest.linger);
 		publish.announce()?;

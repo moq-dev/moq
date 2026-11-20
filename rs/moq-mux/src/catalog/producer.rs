@@ -1675,6 +1675,11 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 		track.alt_group = if has_multiple_video { Some(1) } else { None };
 		track.max_grp_sap_starting_type = sap_type;
 		track.max_obj_sap_starting_type = sap_type;
+		track.accessibility = config
+			.accessibility
+			.iter()
+			.map(|entry| moq_msf::Accessibility::new(&entry.scheme, &entry.value))
+			.collect();
 		track.jitter = config.jitter;
 		track.delay = config.delay.filter(|delay| !delay.is_zero());
 		tracks.push(track);

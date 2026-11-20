@@ -44,5 +44,5 @@ export * from "./stats.ts";
 export * from "./text.ts";
 export * from "./timeline.ts";
 export * from "./track.ts";
-export type { Color, Projection, VideoConfig } from "./video.ts";
-export { ColorSchema, ProjectionSchema, VideoConfigSchema, VideoSchema } from "./video.ts";
+export type { Accessibility, Color, Projection, VideoConfig } from "./video.ts";
+export { AccessibilitySchema, ColorSchema, ProjectionSchema, VideoConfigSchema, VideoSchema } from "./video.ts";

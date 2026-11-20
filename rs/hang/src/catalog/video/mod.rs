@@ -332,6 +332,13 @@ pub struct VideoConfig {
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub interlaced: bool,
 
+	/// Accessibility features carried inside the bitstream, such as closed captions in SEI.
+	/// Only written when nonempty.
+	///
+	/// Live state, like [`color`](Self::color), and never part of the decoder configuration.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub accessibility: Vec<Accessibility>,
+
 	/// The maximum bitrate of the video track, if known, at most 2^53 - 1.
 	#[serde(default)]
 	#[serde_as(as = "crate::catalog::NotNull<crate::snapshot::Number>")]
@@ -440,6 +447,7 @@ impl VideoConfig {
 			projection: None,
 			stereo: None,
 			interlaced: false,
+			accessibility: Vec::new(),
 			bitrate: None,
 			enabled: true,
 			preference: 0,
@@ -489,6 +497,26 @@ impl crate::catalog::Entry for VideoConfig {
 
 	fn version(&self, id: &str) -> Option<u64> {
 		crate::catalog::renamed_version(self, id)
+	}
+}
+
+/// An accessibility feature embedded in a video track, carried verbatim; the scheme defines the value.
+/// (DASH-IF IOP v4.1 §6.4.3.3 / SCTE 214-1 for CEA-608)
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Accessibility {
+	/// The URI identifying the scheme.
+	pub scheme: String,
+	/// The scheme-specific value, such as the caption channels and their languages.
+	pub value: String,
+}
+
+impl Accessibility {
+	/// Construct a descriptor from its scheme and value.
+	pub fn new(scheme: impl Into<String>, value: impl Into<String>) -> Self {
+		Self {
+			scheme: scheme.into(),
+			value: value.into(),
+		}
 	}
 }
 
@@ -656,6 +684,32 @@ mod test {
 
 		let decoded: VideoConfig = serde_json::from_value(encoded).expect("failed to decode");
 		assert!(decoded.interlaced);
+	}
+
+	#[test]
+	fn accessibility_round_trips_verbatim() {
+		// The value is never parsed, so reordering and trailing whitespace survive byte for byte.
+		let entries = [
+			Accessibility::new("urn:scte:dash:cc:cea-608:2015", "CC1=eng;CC3=spa"),
+			Accessibility::new("urn:scte:dash:cc:cea-608:2015", "CC3=spa;CC1=eng "),
+			Accessibility::new("urn:example:unknown", " anything=goes "),
+		];
+		let mut config = VideoConfig::new(VideoCodec::VP8);
+		config.accessibility = entries.to_vec();
+
+		let json = serde_json::to_string(&config).unwrap();
+		let encoded: serde_json::Value = serde_json::from_str(&json).unwrap();
+		assert_eq!(
+			encoded["accessibility"],
+			serde_json::json!([
+				{ "scheme": "urn:scte:dash:cc:cea-608:2015", "value": "CC1=eng;CC3=spa" },
+				{ "scheme": "urn:scte:dash:cc:cea-608:2015", "value": "CC3=spa;CC1=eng " },
+				{ "scheme": "urn:example:unknown", "value": " anything=goes " },
+			])
+		);
+
+		let decoded: VideoConfig = serde_json::from_str(&json).unwrap();
+		assert_eq!(decoded.accessibility, entries);
 	}
 
 	#[test]

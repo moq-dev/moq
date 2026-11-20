@@ -49,6 +49,8 @@ pub struct Programs {
 	origin: moq_net::origin::Producer,
 	name: moq_net::Path,
 	config: catalog::Config,
+	/// Carried by every video rendition of every program.
+	video_accessibility: Vec<hang::catalog::Accessibility>,
 	demux: Demux,
 	/// The latest whole PAT, from the first that lists a program, which seeds every program.
 	pat: Option<psi::Pat>,
@@ -346,6 +348,7 @@ impl Programs {
 			origin,
 			name: name.into(),
 			config,
+			video_accessibility: Vec::new(),
 			demux: Demux::new(true),
 			pat: None,
 			waiting: HashMap::new(),
@@ -364,6 +367,13 @@ impl Programs {
 			due: health::Due::default(),
 			unclaimed: Unclaimed::default(),
 		}
+	}
+
+	/// Publish every video rendition of every program with these accessibility entries; see
+	/// [`Import::with_video_accessibility`].
+	pub fn with_video_accessibility(mut self, accessibility: Vec<hang::catalog::Accessibility>) -> Self {
+		self.video_accessibility = accessibility;
+		self
 	}
 
 	/// Demux a chunk of the multiplex. A trailing partial packet is retained for the next call.
@@ -799,7 +809,8 @@ impl Programs {
 		let pmt_pid = Pid::new(pmt_pid).expect("a packet's PID fits 13 bits");
 		let mut import = Import::new(route.broadcast().clone(), catalog.reserve())
 			.with_program(number)
-			.with_pmt(pmt_pid, sections);
+			.with_pmt(pmt_pid, sections)
+			.with_video_accessibility(self.video_accessibility.clone());
 		import.handle_pat(pat)?;
 		let listed = route.broadcast().consume().track(hang::Catalog::DEFAULT_NAME)?;
 		self.programs.push(Program {

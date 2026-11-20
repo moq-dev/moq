@@ -189,6 +189,11 @@ pub struct Track {
 	#[serde(rename = "maxObjSapStartingType")]
 	pub max_obj_sap_starting_type: Option<u8>,
 
+	/// Accessibility features embedded in the track (msf-01 §5.2.44), such as CEA-608 captions.
+	/// Only written when nonempty.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub accessibility: Vec<Accessibility>,
+
 	/// Jitter (non-standard extension; not in the MSF/CMSF drafts).
 	///
 	/// Serialized as a JSON number of milliseconds, matching the hang catalog.
@@ -546,8 +551,29 @@ impl Track {
 			alt_group: None,
 			max_grp_sap_starting_type: None,
 			max_obj_sap_starting_type: None,
+			accessibility: Vec::new(),
 			jitter: None,
 			delay: None,
+		}
+	}
+}
+
+/// An accessibility descriptor on a track (msf-01 §5.2.44), carried verbatim; the scheme defines the value.
+/// (DASH-IF IOP v4.1 §6.4.3.3 / SCTE 214-1 for CEA-608)
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Accessibility {
+	/// The URI identifying the scheme.
+	pub scheme: String,
+	/// The scheme-specific value, such as the caption channels and their languages.
+	pub value: String,
+}
+
+impl Accessibility {
+	/// Construct a descriptor from its scheme and value.
+	pub fn new(scheme: impl Into<String>, value: impl Into<String>) -> Self {
+		Self {
+			scheme: scheme.into(),
+			value: value.into(),
 		}
 	}
 }
@@ -847,6 +873,7 @@ mod test {
 			alt_group: None,
 			max_grp_sap_starting_type: None,
 			max_obj_sap_starting_type: None,
+			accessibility: Vec::new(),
 			jitter: None,
 			delay: None,
 		}
@@ -874,6 +901,7 @@ mod test {
 			alt_group: None,
 			max_grp_sap_starting_type: None,
 			max_obj_sap_starting_type: None,
+			accessibility: Vec::new(),
 			jitter: None,
 			delay: None,
 		}
@@ -901,6 +929,7 @@ mod test {
 			alt_group: None,
 			max_grp_sap_starting_type: Some(1),
 			max_obj_sap_starting_type: Some(2),
+			accessibility: Vec::new(),
 			jitter: Some(Duration::from_millis(15)),
 			delay: None,
 		}

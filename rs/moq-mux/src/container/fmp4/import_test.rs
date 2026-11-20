@@ -4151,3 +4151,210 @@ async fn declared_boundaries_do_not_split_passthrough_fragments() {
 		);
 	}
 }
+
+fn cea608() -> hang::catalog::Accessibility {
+	hang::catalog::Accessibility::new("urn:scte:dash:cc:cea-608:2015", "CC1=eng;CC3=spa")
+}
+
+/// Every hang catalog published since the last call, without waiting.
+fn drain_catalogs(consumer: &mut crate::catalog::hang::Consumer) -> Vec<hang::Catalog> {
+	let waiter = kio::Waiter::noop();
+	let mut catalogs = Vec::new();
+	while let std::task::Poll::Ready(catalog) = consumer.poll_next(&waiter) {
+		let Some(catalog) = catalog.unwrap() else { break };
+		catalogs.push(catalog.value);
+	}
+	catalogs
+}
+
+/// An import's accessibility rides its video renditions from the first catalog of both formats,
+/// and never an audio rendition.
+#[tokio::test(start_paused = true)]
+async fn video_accessibility_is_in_the_first_catalog() {
+	let (init, _, _) = bbb_init();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut hang_catalogs = crate::catalog::hang::Consumer::new(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
+	let mut msf = consumer
+		.track(moq_msf::DEFAULT_NAME)
+		.unwrap()
+		.subscribe(None)
+		.await
+		.unwrap()
+		.ordered();
+
+	let mut importer = super::Import::new(broadcast, catalog.reserve()).with_video_accessibility(vec![cea608()]);
+	importer.decode(&init).unwrap();
+	importer.decode(&live_session(0, 20)).unwrap();
+
+	let first = drain_catalogs(&mut hang_catalogs)
+		.into_iter()
+		.next()
+		.expect("a first catalog");
+	assert!(!first.video.renditions.is_empty());
+	assert!(!first.audio.renditions.is_empty());
+	for config in first.video.renditions.values() {
+		assert_eq!(config.accessibility, [cea608()]);
+	}
+
+	let mut group = msf.next_group().await.unwrap().unwrap();
+	let frame = group.read_frame().await.unwrap().unwrap();
+	let wire: serde_json::Value = serde_json::from_slice(&frame.payload).unwrap();
+	let tracks = wire["tracks"].as_array().unwrap();
+	assert!(tracks.iter().any(|track| track["role"] == "video"));
+	for track in tracks {
+		match track["role"].as_str() {
+			Some("video") => assert_eq!(
+				track["accessibility"],
+				serde_json::json!([{ "scheme": "urn:scte:dash:cc:cea-608:2015", "value": "CC1=eng;CC3=spa" }])
+			),
+			_ => assert!(track.get("accessibility").is_none(), "{track}"),
+		}
+	}
+}
+
+/// A video importer created after the broadcast's first catalog went out, given its moov at once,
+/// lists its rendition with the accessibility from that rendition's first catalog appearance.
+#[tokio::test(start_paused = true)]
+async fn a_late_container_lists_its_accessibility_from_its_first_appearance() {
+	let (init, _, _) = bbb_init();
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut hang_catalogs = crate::catalog::hang::Consumer::new(consumer.track(hang::Catalog::DEFAULT_NAME).unwrap());
+
+	let mut early = super::Import::new(broadcast.clone(), catalog.reserve());
+	early.decode(&init).unwrap();
+	early.decode(&live_session(0, 20)).unwrap();
+	let published = drain_catalogs(&mut hang_catalogs);
+	let early_names: Vec<String> = published
+		.last()
+		.expect("the first catalog went out")
+		.video
+		.renditions
+		.keys()
+		.cloned()
+		.collect();
+
+	let mut late = super::Import::new(broadcast, catalog.reserve()).with_video_accessibility(vec![cea608()]);
+	late.decode(&init).unwrap();
+	let mut catalogs = drain_catalogs(&mut hang_catalogs);
+	late.decode(&live_session(0, 20)).unwrap();
+	catalogs.extend(drain_catalogs(&mut hang_catalogs));
+
+	let mut appeared = false;
+	for catalog in &catalogs {
+		for (name, config) in &catalog.video.renditions {
+			if early_names.contains(name) {
+				assert!(config.accessibility.is_empty(), "the early container set none");
+			} else {
+				appeared = true;
+				assert_eq!(
+					config.accessibility,
+					[cea608()],
+					"{name} listed without its accessibility"
+				);
+			}
+		}
+	}
+	assert!(appeared, "the late rendition was listed");
+}
+
+/// A trak-level `udta/kind` box, as a publisher signals a 608 service in a CMAF init, passes
+/// through into the catalog's init untouched instead of failing the import.
+#[test]
+fn a_trak_kind_box_passes_through() {
+	let kind = mp4_atom::Kind {
+		scheme_uri: "urn:scte:dash:cc:cea-608:2015".into(),
+		value: "CC1=eng".into(),
+	};
+	let (init, (video_id, _), _) = bbb_init();
+	let (ftyp, mut moov) = decode_init(&init);
+	let trak = moov
+		.trak
+		.iter_mut()
+		.find(|trak| trak.tkhd.track_id == video_id)
+		.unwrap();
+	trak.udta = Some(mp4_atom::Udta {
+		kind: vec![kind.clone()],
+		..Default::default()
+	});
+	let mut data = Vec::new();
+	ftyp.encode(&mut data).unwrap();
+	moov.encode(&mut data).unwrap();
+
+	for cmaf in [false, true] {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+		let mut importer = super::Import::new(broadcast, catalog.reserve()).with_cmaf(cmaf);
+		importer.decode(&data).unwrap();
+		importer.decode(&live_session(0, 20)).unwrap();
+
+		let snapshot = catalog.snapshot();
+		let config = snapshot.video.renditions.values().next().expect("the video rendition");
+		if let Container::Cmaf { init } = &config.container {
+			let (_, moov) = decode_init(init);
+			assert_eq!(
+				moov.trak[0].udta.as_ref().map(|udta| &udta.kind),
+				Some(&vec![kind.clone()])
+			);
+		} else {
+			assert!(!cmaf, "a CMAF import advertises its init");
+		}
+	}
+}
+
+/// Caption SEI rides inside each sample, so an unwrapped import publishes it byte for byte.
+#[tokio::test(start_paused = true)]
+async fn sei_nal_units_survive_import() {
+	// A length-prefixed SEI (type 6) carrying an A/53 GA94 cc_data payload, then a stand-in slice.
+	let sei: &[u8] = &[
+		0x00, 0x00, 0x00, 0x13, 0x06, 0x04, 0x0f, 0xb5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03, 0xc1, 0xff, 0xfc,
+		0x94, 0x20, 0xfc, 0x80, 0x80,
+	];
+	let (init, (video_id, video_scale), _) = bbb_init();
+	let mut input = init.to_vec();
+	let mut expected = Vec::new();
+	for j in 0..20u64 {
+		let mut payload = sei.to_vec();
+		payload.extend_from_slice(&[
+			0x00,
+			0x00,
+			0x00,
+			0x03,
+			if j % 10 == 0 { 0x65 } else { 0x41 },
+			0x88,
+			j as u8,
+		]);
+		let frame = crate::container::Frame {
+			timestamp: moq_net::Timestamp::from_micros(j * 100_000).unwrap(),
+			payload: bytes::Bytes::from(payload.clone()),
+			keyframe: j % 10 == 0,
+			duration: Some(moq_net::Timestamp::from_micros(100_000).unwrap()),
+			decode: None,
+		};
+		input.extend_from_slice(&super::encode_fragment(info(video_id, video_scale, j as u32), &[frame]).unwrap());
+		expected.push(payload);
+	}
+
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let consumer = broadcast.consume();
+	let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+	let mut importer = super::Import::new(broadcast, catalog.reserve());
+	importer.decode(&input).unwrap();
+	let _finished = importer.finish().unwrap();
+
+	let snapshot = catalog.snapshot();
+	let name = snapshot.video.renditions.keys().next().unwrap();
+	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Video));
+	let mut published = Vec::new();
+	while let Some(frame) = reader.read_frame().await.unwrap() {
+		published.push(frame.payload.to_vec());
+	}
+	// A subscriber joins at the latest group, so it reads the tail of what was written.
+	assert!(!published.is_empty());
+	assert_eq!(published, expected[expected.len() - published.len()..]);
+}

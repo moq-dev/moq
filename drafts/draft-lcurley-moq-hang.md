@@ -58,6 +58,12 @@ informative:
     seriesinfo:
       CTA: 861.3
     date: false
+  dashif:
+    title: "Guidelines for Implementation: DASH-IF Interoperability Points, Version 4.1"
+    target: https://dashif.org/guidelines/
+    author:
+      - org: DASH Industry Forum
+    date: false
 
 --- abstract
 
@@ -237,7 +243,10 @@ type VideoDecoderConfigExtensions = {
   "projection": Projection | undefined,
   "stereo": string | undefined,
   "interlaced": boolean | undefined,
+  "accessibility": Accessibility[] | undefined,
 }
+
+type Accessibility = { "scheme": string, "value": string }
 ~~~
 
 Each rendition extends {{webcodecs}} `VideoDecoderConfig` with {{common}} and `VideoDecoderConfigExtensions`:
@@ -268,6 +277,7 @@ Each rendition extends {{webcodecs}} `VideoDecoderConfig` with {{common}} and `V
 - `projection`: `{ "kind": "rectilinear" }` (default) or `{ "kind": "equirectangular", "fov": number | undefined }` (`0 < fov <= 360`, default `360`, spanning 180 degrees vertically). Unrecognized kinds MUST be treated as absent; recognized kinds with invalid fields are malformed.
 - `stereo`: `"mono"` (default), `"left-right"`, or `"top-bottom"`; unrecognized values MUST be treated as absent.
 - `interlaced`: `true` when each decoded picture weaves two fields (default `false`; write only when `true`). Renderers SHOULD deinterlace; consumers MAY filter decoders accordingly.
+- `accessibility`: features carried inside the bitstream, such as closed captions in SEI, as the `scheme` and `value` descriptors of MSF {{moqmsf}}, for example `urn:scte:dash:cc:cea-608:2015` with `CC1=eng;CC3=spa`. Each scheme defines its value; for CEA-608 see Section 6.4.3.3 of {{dashif}} (equivalent to SCTE 214-1). A publisher and a gateway MUST carry both strings verbatim on a video rendition; an MSF descriptor on a non-video track is not carried. A consumer MUST ignore a scheme it does not recognize. An empty list is the same as absent. Not part of track identity.
 
 Example:
 
@@ -601,6 +611,7 @@ This document has no IANA actions.
 - Timed CMAF samples from the frame timestamp; `tfdt` is relative within the fragment.
 - A `loc` frame's codec payload uses the `legacy` framing.
 - Added `raw` (zero-byte header, `PTS = transport_timestamp`, no empty payload on a data track) and `cts` (QUIC varint `CTS` in track `Timescale`, `PTS = transport_timestamp + CTS`) containers, both requiring a timed track.
+- Added the optional video `accessibility` field: MSF `scheme` and `value` descriptors of features carried in the bitstream, such as embedded captions.
 
 ## moq-hang-03
 {:numbered="false"}

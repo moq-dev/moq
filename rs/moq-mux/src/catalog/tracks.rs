@@ -221,6 +221,12 @@ pub struct VideoHint {
 	///
 	/// A choice like the container: the bitstream never reveals it, so every config gets it.
 	pub preference: i32,
+	/// The rendition's [`accessibility`](hang::catalog::VideoConfig::accessibility) entries,
+	/// such as the caption services carried in SEI.
+	///
+	/// Supplied like the container: the importer never parses SEI for them, so every config gets
+	/// them verbatim.
+	pub accessibility: Vec<hang::catalog::Accessibility>,
 }
 
 /// Fill `slot` from `value` only when the slot is still empty, so a value the stream detected always
@@ -255,6 +261,7 @@ impl From<hang::catalog::VideoConfig> for VideoHint {
 			delay: config.delay,
 			container: config.container,
 			preference: config.preference,
+			accessibility: config.accessibility,
 		}
 	}
 }
@@ -282,6 +289,7 @@ impl VideoHint {
 		fill(&mut config.delay, self.delay);
 		config.container = self.container.clone();
 		config.preference = self.preference;
+		config.accessibility = self.accessibility.clone();
 	}
 
 	/// Build a config from these fields alone, or `None` if the codec is missing. Used to publish
@@ -1311,6 +1319,24 @@ mod tests {
 			"a hinted framerate must not be overwritten"
 		);
 		assert!(config.jitter.is_some(), "the unhinted jitter should still be detected");
+	}
+
+	/// The codec path carries a hinted accessibility onto every config it publishes, including the
+	/// one published from the hint alone before the stream is parsed.
+	#[test]
+	fn hinted_accessibility_rides_every_config() {
+		let entry = hang::catalog::Accessibility::new("urn:scte:dash:cc:cea-608:2015", "CC1=eng");
+		let hint = VideoHint {
+			codec: Some(hang::catalog::VideoCodec::VP8),
+			accessibility: vec![entry.clone()],
+			..Default::default()
+		};
+		assert_eq!(hint.to_config().unwrap().accessibility, std::slice::from_ref(&entry));
+
+		let mut detected = config(None, None);
+		hint.apply(&mut detected);
+		assert_eq!(detected.accessibility, std::slice::from_ref(&entry));
+		assert_eq!(VideoHint::from(detected).accessibility, [entry]);
 	}
 
 	/// Frames flow before the config resolves (H.264 publishes until its first SPS), so a

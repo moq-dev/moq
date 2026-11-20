@@ -416,18 +416,32 @@ impl Pending {
 	}
 }
 
+/// How a stdin import publishes: the catalog it builds and what its video tracks carry.
+#[derive(Clone, Default)]
+pub struct Options {
+	/// The catalog the import's tracks are minted under.
+	pub catalog: moq_mux::catalog::Config,
+	/// The `accessibility` entries every video rendition carries verbatim; a TS passthrough
+	/// publishes none.
+	pub accessibility: Vec<hang::catalog::Accessibility>,
+}
+
 impl Publish {
 	/// Build a publisher decoding the given container format from stdin into
 	/// `broadcast`. After [`announce`](Self::announce), [`run`](Self::run) announces it once the
 	/// input has declared its tracks.
 	///
 	/// Stdin is a live feed with its own zero: the container importers publish its timestamps
-	/// so the first frame is live on arrival, verbatim unless `config` pins the catalog clock.
+	/// so the first frame is live on arrival, verbatim unless the catalog config pins its clock.
 	pub fn new(
 		mut broadcast: moq_net::broadcast::Producer,
 		format: &PublishFormat,
-		config: moq_mux::catalog::Config,
+		options: Options,
 	) -> anyhow::Result<Self> {
+		let Options {
+			catalog: config,
+			accessibility,
+		} = options;
 		anyhow::ensure!(
 			!matches!(format, PublishFormat::Ts { .. }),
 			"a TS import publishes through an origin, which republishes it as its source changes"
@@ -452,7 +466,9 @@ impl Publish {
 		let decoder = match format {
 			PublishFormat::H264 => {
 				let track = broadcast.unique_track(".avc3", catalog.track_info(hang::catalog::PRIORITY.video));
-				let import = moq_mux::codec::h264::Import::new(track, catalog.reserve(), Default::default())?;
+				let mut hint = moq_mux::catalog::VideoHint::default();
+				hint.accessibility = accessibility;
+				let import = moq_mux::codec::h264::Import::new(track, catalog.reserve(), hint)?;
 				let split = Box::new(moq_mux::codec::h264::Split::new());
 				PublishDecoder::H264 {
 					split,
@@ -460,14 +476,17 @@ impl Publish {
 				}
 			}
 			PublishFormat::Fmp4 { cmaf } => {
-				let fmp4 = fmp4::Import::new(broadcast.clone(), catalog.reserve()).with_cmaf(*cmaf);
+				let fmp4 = fmp4::Import::new(broadcast.clone(), catalog.reserve())
+					.with_cmaf(*cmaf)
+					.with_video_accessibility(accessibility);
 				PublishDecoder::Fmp4(Box::new(fmp4))
 			}
 			PublishFormat::Ts { .. } | PublishFormat::TsPassthrough { .. } => unreachable!("handled above"),
 			// FLV's 32-bit milliseconds wrap after 49 days, which its importer does not follow,
 			// so it takes no era.
 			PublishFormat::Flv => {
-				let flv = flv::Import::new(broadcast.clone(), catalog.reserve());
+				let flv =
+					flv::Import::new(broadcast.clone(), catalog.reserve()).with_video_accessibility(accessibility);
 				PublishDecoder::Flv(Box::new(flv))
 			}
 		};
@@ -504,10 +523,12 @@ impl Publish {
 		name: &str,
 		identity: moq_net::Identity,
 		format: &PublishFormat,
-		config: moq_mux::catalog::Config,
+		options: Options,
 	) -> anyhow::Result<Self> {
 		if let PublishFormat::Ts { program } = *format {
-			let mut republish = ts::Republish::new(origin.clone(), moq_net::Path::new(name)?, identity, config)?;
+			let mut republish =
+				ts::Republish::new(origin.clone(), moq_net::Path::new(name)?, identity, options.catalog)?
+					.with_video_accessibility(options.accessibility);
 			if let Some(program) = program {
 				republish = republish.with_program(program);
 			}
@@ -527,7 +548,7 @@ impl Publish {
 		let route = origin
 			.route(name, moq_net::origin::RouteOptions::hidden().with_identity(identity, 0))
 			.context("failed to create broadcast")?;
-		let mut result = Self::new(route.broadcast().clone(), format, config)?;
+		let mut result = Self::new(route.broadcast().clone(), format, options)?;
 		result.route = Some(route);
 		Ok(result)
 	}
@@ -538,14 +559,12 @@ impl Publish {
 	/// The programs aren't known until the PAT arrives, so each broadcast is created then and
 	/// announced once its catalog has named a servable track, and [`announce`](Self::announce) has
 	/// nothing to do.
-	pub fn ts_programs(
-		origin: moq_net::origin::Producer,
-		name: moq_net::Path,
-		config: moq_mux::catalog::Config,
-	) -> Self {
+	pub fn ts_programs(origin: moq_net::origin::Producer, name: moq_net::Path, options: Options) -> Self {
 		Self {
 			source: Source::Stream {
-				decoder: PublishDecoder::TsPrograms(Box::new(ts::Programs::new(origin, name, config))),
+				decoder: PublishDecoder::TsPrograms(Box::new(
+					ts::Programs::new(origin, name, options.catalog).with_video_accessibility(options.accessibility),
+				)),
 				catalog: PublishCatalog::Ts,
 			},
 			broadcast: None,
@@ -1909,6 +1928,49 @@ pub(crate) mod tests {
 		}
 		assert!(!output.is_empty());
 		assert!(KYRION.ends_with(&output), "byte-identical from the first group");
+	}
+
+	/// `moq import --accessibility ... fmp4` lands the entries on every video rendition.
+	#[tokio::test(start_paused = true)]
+	async fn accessibility_rides_every_imported_video_rendition() {
+		const BBB: &[u8] = include_bytes!("../../moq-mux/src/container/fmp4/test_data/bbb.mp4");
+		let entry = hang::catalog::Accessibility::new("urn:scte:dash:cc:cea-608:2015", "CC1=eng;CC3=spa");
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = broadcast.consume();
+		let publish = Publish::new(
+			broadcast,
+			&PublishFormat::Fmp4 { cmaf: false },
+			Options {
+				accessibility: vec![entry.clone()],
+				..Default::default()
+			},
+		)
+		.unwrap();
+		#[cfg_attr(
+			not(feature = "capture"),
+			expect(
+				irrefutable_let_patterns,
+				reason = "`Source::Capture` exists only with the capture feature"
+			)
+		)]
+		let Source::Stream { mut decoder, .. } = publish.source else {
+			panic!("expected a stream source");
+		};
+		// The file ends on a malformed fragment, so a trailing decode error is expected.
+		let _ = decoder.decode_chunk(BBB);
+
+		let catalog = hang::catalog::Catalog::<()>::subscribe(&consumer)
+			.await
+			.unwrap()
+			.next()
+			.await
+			.unwrap()
+			.expect("a catalog")
+			.value;
+		assert!(!catalog.video.renditions.is_empty());
+		for config in catalog.video.renditions.values() {
+			assert_eq!(config.accessibility, std::slice::from_ref(&entry));
+		}
 	}
 
 	/// The passthrough track crosses a relay byte for byte on the lite and the IETF wire, through

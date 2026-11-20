@@ -358,3 +358,23 @@ test("a later MSF track with a name replaces the earlier one, whatever its role"
 		"vp09.00.10.08",
 	);
 });
+
+test("keeps MSF accessibility verbatim on video renditions only", () => {
+	const accessibility = [
+		{ scheme: "urn:scte:dash:cc:cea-608:2015", value: "CC1=eng;CC3=spa" },
+		{ scheme: "urn:scte:dash:cc:cea-608:2015", value: "CC3=spa;CC1=eng " },
+	];
+	const root = toHang({
+		tracks: [
+			{ name: "video", packaging: "loc", role: "video", codec: "vp8", accessibility },
+			{ name: "audio", packaging: "loc", role: "audio", codec: "opus", accessibility },
+		],
+	});
+	expect(root.video?.renditions.video?.accessibility).toEqual(accessibility);
+	expect(root.audio?.renditions.audio).not.toHaveProperty("accessibility");
+
+	const empty = toHang({
+		tracks: [{ name: "video", packaging: "loc", role: "video", codec: "vp8", accessibility: [] }],
+	});
+	expect(empty.video?.renditions.video?.accessibility).toBeUndefined();
+});

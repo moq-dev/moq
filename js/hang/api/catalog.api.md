@@ -6,6 +6,7 @@ import { $brand } from "zod/mini";
 import { $loose } from "zod/v4/core";
 import { $strip } from "zod/v4/core";
 import { Net } from "@moq/hang";
+import { ZodMiniArray } from "zod/mini";
 import { ZodMiniBase64 } from "zod/mini";
 import { ZodMiniBoolean } from "zod/mini";
 import { ZodMiniCustom } from "zod/mini";
@@ -23,6 +24,13 @@ import { ZodMiniTransform } from "zod/mini";
 import { ZodMiniType } from "zod/mini";
 import { ZodMiniUnion } from "zod/mini";
 import { infer } from "zod/mini";
+
+export type Accessibility = infer<typeof AccessibilitySchema>;
+
+export const AccessibilitySchema: ZodMiniObject<{
+	scheme: ZodMiniString<string>;
+	value: ZodMiniString<string>;
+}, $strip>;
 
 export const Audio: {
 	ranked: (renditions: Record<string, AudioConfig>) => [string, AudioConfig][];
@@ -425,6 +433,10 @@ export const RootSchema: ZodMiniObject<{
 		}, $strip>>;
 		flip: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
+			accessibility?: {
+				scheme: string;
+				value: string;
+			}[] | undefined;
 			bitrate?: U53 | undefined;
 			broadcast?: RelativeBroadcast | undefined;
 			codec: string;
@@ -644,6 +656,10 @@ export const Video: {
 		};
 		flip?: boolean;
 		renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
+			accessibility?: {
+				scheme: string;
+				value: string;
+			}[] | undefined;
 			bitrate?: U53 | undefined;
 			broadcast?: RelativeBroadcast | undefined;
 			codec: string;
@@ -734,6 +750,10 @@ export type Video = infer<typeof VideoSchema>;
 export type VideoConfig = infer<typeof VideoConfigSchema>;
 
 export const VideoConfigSchema: ZodMiniObject<{
+	accessibility: ZodMiniOptional<ZodMiniArray<ZodMiniObject<{
+		scheme: ZodMiniString<string>;
+		value: ZodMiniString<string>;
+	}, $strip>>>;
 	bitrate: ZodMiniOptional<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>;
 	broadcast: ZodMiniOptional<ZodMiniType<RelativeBroadcast, string, $ZodTypeInternals<RelativeBroadcast, string>>>;
 	codec: ZodMiniString<string>;
@@ -835,6 +855,10 @@ export const VideoSchema: ZodMiniObject<{
 	}, $strip>>;
 	flip: ZodMiniOptional<ZodMiniBoolean<boolean>>;
 	renditions: ZodMiniPipe<ZodMiniCustom<Record<string, unknown>, Record<string, unknown>>, ZodMiniTransform<Record<string, {
+		accessibility?: {
+			scheme: string;
+			value: string;
+		}[] | undefined;
 		bitrate?: U53 | undefined;
 		broadcast?: RelativeBroadcast | undefined;
 		codec: string;
