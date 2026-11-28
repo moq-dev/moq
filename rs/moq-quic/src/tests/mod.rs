@@ -4467,7 +4467,9 @@ fn server_acks_client_ack_only_handshake_packet() {
 		let mut ack = Vec::new();
 		frame::Ack::encode(0, &ranges, None, false, &mut ack);
 		let now = pair.time;
-		let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Handshake, &ack);
+		let packet = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Handshake, &ack);
 		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
 		let before = pair.server_conn_mut(server_ch).stats().frame_tx;
 		// Well inside a round trip, past the pacing between the server's packets
