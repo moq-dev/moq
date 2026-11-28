@@ -8972,7 +8972,8 @@ pub struct Subscribing {
 	subscription: Preferences,
 	stats: stats::Scope,
 	/// Every group, counted as admitted for a reader not yet reading (see [`Self::reading`]).
-	admits: Option<admits::Counted>,
+	/// Boxed: most subscriptions never count, and callers keep this in their own states.
+	admits: Option<Box<admits::Counted>>,
 }
 
 impl Subscribing {
@@ -8982,7 +8983,7 @@ impl Subscribing {
 	/// reads nothing, so never counts.
 	pub(super) fn reading(&mut self) {
 		let cache = self.state.read().cache.clone();
-		self.admits = Some(admits::Counted::new(cache, Admitted::default()));
+		self.admits = Some(Box::new(admits::Counted::new(cache, Admitted::default())));
 	}
 
 	/// Lend `head` to group `key` of the subscribed copy; see [`Consumer::lend_head`].
