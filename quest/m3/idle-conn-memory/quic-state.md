@@ -40,6 +40,8 @@ The rest of the profile's items stay: the current and next 1-RTT keys
 waits table (entries live only while a waiter is), and `moq_congestion::Lost`
 (only a temporary `Vec` in `detect_lost_packets`; nothing keeps one).
 
-## Parked
+## Waiting
 
-- until the 0.22.0 cut ships - the maintainer deferred it past the cut; move it to m3 (`quest mv`) once #9827 merges and releases the claim, then delete this section
+- moq-dev/moq: the `0.22.0` release ships; the maintainer deferred this work past
+  the cut. Check that the cut merged into `release`: `git show
+  origin/release:rs/moq-net/Cargo.toml` reads `version = "0.22.0"` or later.
