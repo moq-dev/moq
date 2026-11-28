@@ -120,5 +120,8 @@ Both `release-kt-ffi.yml` (bindings) and `release-kt-lib.yml` (wrapper) use [`co
    - Secret `MAVEN_CENTRAL_PASSWORD`
    - Secret `SIGNING_KEY` (full contents of `signing-key.asc`, including the BEGIN/END lines)
    - Secret `SIGNING_PASSWORD`
+5. Get Maven Central's monthly publishing limits raised for the `dev.moq` namespace by emailing central-support@sonatype.com ([limits](https://central.sonatype.org/publish/maven-central-publishing-limits/)). Each `moq-ffi` release carries seven native libraries, about 74 MB, and `moq-ffi-v*` tags ship several times a month, while the default limits sit near 78 MB and 7 releases a month. [Usage Center](https://central.sonatype.com/publishing/usage) shows the namespace's usage against its limits.
 
 Both workflows wire the four secrets as `ORG_GRADLE_PROJECT_{mavenCentralUsername,mavenCentralPassword,signingInMemoryKey,signingInMemoryKeyPassword}` so the plugin picks them up automatically. The publish tasks are `:moq-ffi:publishAndReleaseToMavenCentral` and `:moq:publishAndReleaseToMavenCentral`.
+
+The plugin reports a deployment the portal rejects as `Failed to stop service 'maven-central-build-service'`; the portal's reason follows `Deployment <id> failed validation` in the same log. A rejected deployment publishes nothing, so the same version can be uploaded again: dispatch `release-kt-ffi.yml` on the `moq-ffi-v*` tag, or `release-kt-lib.yml` on `release`.
