@@ -3,15 +3,39 @@
 ## Goal
 
 Every change that would need a semver-breaking release if it landed right
-after the next cut of `main` into `release`. The
+after the next cut of `main` into `release`, and the non-breaking work the
+cut or [lite-07 finalization](/quest/m2/lite07-finalize.md) requires. A quest
+stays here only for a reason of its own: the cut waiting on m2 is not one. The
 [release cut](/quest/m3/release/cut.md) and its pre-cut reviews wait on this
 milestone (plus `cut.md`'s m0 blockers, not m1); complete it before cutting
 main into release.
 
 ## Plan
 
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit of 100 recently merged PRs):
+- ✅ Added six pre-0.22 wire, public-API, and behavior quests to `m2`: [routing every lite-07 SUBSCRIBE through TrackRun](/quest/m2/lite07-single-subscribe-engine.md) (deleting `#9687`'s `OneShotFetch` race), [lite-07 timestamp mismatch egress and proven ledger bounds](/quest/m2/lite07-timestamp-mismatch-and-ledger.md) (`#9794`, `#9686`), [clean unwanted drop in moq-json](/quest/m2/moq-json-unwanted-drop.md) (`#9550`), [unifying moq_mux::catalog consumers on Timed and hiding hang::Container audio variants](/quest/m2/catalog-timed-consumers-and-container.md) (`#9714`, `#9553`), [pre-cut API cleanup](/quest/m2/pre-cut-api-cleanup.md) (`#9832` private `cluster::Shared`, `#9835` `Result` constructors in `moq-stats`, `#9518` hidden `poll_quiesce`), and [KeepAlive API reconciliation and PING-only probes](/quest/m2/keep-alive-probes-and-api.md) (`#9698`); confirmed [moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)'s `broadcast.meta()` API stays as-is; verified [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719) fixed `#9607`'s stream-credit shedding vs age-expiry `OLD` drop bug; and pulled [hls-group-end-timing](/quest/m2/hls-group-end-timing.md) and [front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) back from `m3` (reversing `#9842` for those two).
+
+Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
+to m2 hold only what the cut or lite-07 finalization needs, plus
+semver-breaking API or wire changes; every other quest moved to m3 and ships
+later in a patch version (rejected: moving only m1; keeping all of m0 as an
+ops bucket). The [questline](/quest/README.md) states the rule.
+
+Here, [hls-group-end-timing](/quest/m2/hls-group-end-timing.md) moved: it
+rechecks HLS timing after lite-07 is finalized and changes no API (superseded
+2026-11-28: pulled back into m2, above). The
+typed superseded group end (additive) stays only while its PR claims it.
+
 Decided 2026-11-27 (maintainer, `/quest-plan`):
 
+- ✅ Added [key groups by frame 0 and remove group timestamps from producer APIs](/quest/m2/group-frame-timestamps.md)
+  to `m2` gating [lite07-finalize](/quest/m2/lite07-finalize.md) after
+  timestamp-ids ([moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)) (rejected: folding into
+  [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794); dropping).
+  Creates groups eagerly from frame 0 across Rust, JS, `moq-ffi`, `libmoq`, and
+  bindings, removes `seek(start)`, exposes `drop_groups` in Rust and JS, omits
+  lite-07's first `FRAME` delta at `Frame Start = 0`, removes zigzag from
+  lite-07, and keeps `GROUP_END` as the last frame's exclusive end.
 - ✅ Added [delete `moq-pattern` and `@moq/pattern`](/quest/m2/delete-moq-pattern.md)
   and removing `identity` from `hang::catalog` (landed)
   to `m2` before the `0.22.0` cut (rejected: defer either or both to `m3`;
@@ -31,7 +55,8 @@ Decided 2026-11-26 (maintainer, pre-cut quest and consumer audit):
   API cut).
 - ✅ Moved three non-breaking quests out of m2 so they stop stalling m2 and the
   five pre-cut release reviews: [TS export audio rate](/quest/m1/ts-export-audio-rate.md)
-  and [TS unpadded audio buffer](/quest/m1/ts-unpadded-audio-buffer.md) to m1,
+  and [TS unpadded audio buffer](/quest/m3/ts-unpadded-audio-buffer.md) to m1 (moved on to m3
+  2026-11-28),
   and kio's crates.io publish (since dropped: kio moved back into `rs/kio`) to m0 as a direct
   `Required` gate on [cut.md](/quest/m3/release/cut.md) (rejected: keeping them
   in m2).
@@ -61,7 +86,7 @@ cutting first and deleting in the next breaking release).
 
 Decided 2026-11-24 (maintainer, /quest-plan of the exhaustive `moq-net`
 subscribe/fetch audit): ✅ the cut waits on
-[Redesign lite-07 subscribe and fetch](/quest/m2/lite07-subscribe/README.md),
+the lite-07 subscribe and fetch redesign (finished with [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719)),
 which adds `Previous Delta` to `GROUP` headers, requires `RESET_STREAM_AT` for
 opened Group Streams, removes `FETCH` and `SUBSCRIBE_SKIP` on lite-07, moves
 `Priority` and `Group Order` onto per-range wire fields and public

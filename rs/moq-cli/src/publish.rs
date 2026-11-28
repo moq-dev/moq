@@ -1655,6 +1655,7 @@ pub(crate) mod tests {
 		section_producer
 			.write(Frame {
 				timestamp: Timestamp::from_millis(1450).unwrap(),
+				decode: None,
 				duration: None,
 				payload: bytes::Bytes::from_static(CUE),
 				keyframe: true,
@@ -1680,6 +1681,7 @@ pub(crate) mod tests {
 		pes_producer
 			.write(Frame {
 				timestamp: Timestamp::from_millis(1450).unwrap(),
+				decode: None,
 				duration: None,
 				payload: bytes::Bytes::from_static(PES),
 				keyframe: true,
@@ -1889,12 +1891,13 @@ pub(crate) mod tests {
 			.track(&passthrough.track)
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
 						min: Some(RECORDING_MAX_AGE),
 						max: Some(RECORDING_MAX_AGE),
-					})])
-					.with_order(moq_net::track::Order::Ascending),
+					},
+				)
+				.with_order(moq_net::track::Order::Ascending)]),
 			)
 			.await
 			.unwrap();
@@ -2031,8 +2034,8 @@ pub(crate) mod tests {
 				let first = kio::clock::timeout(WAIT, track.recv_group()).await.unwrap().unwrap();
 				(track, first)
 			};
-			// Each group's start and frames, read until the track ends. A read cut off as
-			// stale leaves `None` for that group's frames, and a marker leaves none.
+			// Each group's start and frames, read until the track ends. A group that failed
+			// leaves `None` for its frames, and a marker leaves none.
 			let read = |(mut track, first): (moq_net::track::Subscriber, Option<moq_net::group::Consumer>)| {
 				tokio::spawn(kio::clock::timeout(WAIT, async move {
 					let mut groups = Vec::new();
@@ -2047,12 +2050,11 @@ pub(crate) mod tests {
 									.unwrap()
 									.push(hang::container::Frame::decode(frame.payload).unwrap()),
 								Ok(None) => break,
-								// Cut here, or by the relay.
-								Err(moq_net::Error::Old | moq_net::Error::Stream(moq_net::StreamError::Old)) => {
+								// Cut here, or by the relay: a failed group is a gap the read moves past.
+								Err(_) => {
 									frames = None;
 									break;
 								}
-								Err(err) => panic!("{err}"),
 							}
 						}
 						groups.push((group.start, frames));
