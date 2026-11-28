@@ -70,14 +70,10 @@ mod tests {
 
 	/// The next route and whether it is active.
 	async fn next_update(announced: &mut moq_net::announce::Consumer) -> Option<(moq_net::announce::Announce, bool)> {
-		loop {
-			return match announced.next().await? {
-				moq_net::announce::Event::Present(route) => Some((route, true)),
-				moq_net::announce::Event::Absent(route) | moq_net::announce::Event::Offline(route) => {
-					Some((route, false))
-				}
-				moq_net::announce::Event::Available(_) | moq_net::announce::Event::Unavailable(_) => continue,
-			};
+		match announced.next().await? {
+			moq_net::announce::Event::Present(route) => Some((route, true)),
+			moq_net::announce::Event::Absent(route) => Some((route, false)),
+			event => panic!("unexpected announce event {event:?}"),
 		}
 	}
 
@@ -112,7 +108,8 @@ mod tests {
 			.await
 			.expect("output catalog timed out")
 			.expect("read output catalog")
-			.expect("output catalog ended");
+			.expect("output catalog ended")
+			.value;
 		let (track_name, config) = catalog.audio.renditions.iter().next().expect("output Opus rendition");
 		let track = broadcast
 			.track(track_name)
@@ -121,15 +118,6 @@ mod tests {
 			.await
 			.expect("subscribe to output Opus track");
 		Track::opus(track, config).expect("output Opus container")
-	}
-
-	async fn next_payload(track: &mut Track) -> Vec<u8> {
-		let frame = kio::clock::timeout(TIMEOUT, track.next())
-			.await
-			.expect("output Opus packet timed out")
-			.expect("read output Opus packet")
-			.expect("output Opus track ended");
-		frame.payload.to_vec()
 	}
 
 	fn push(bridge: &mut dyn Bridge, timestamp_us: u64, payload: &'static [u8]) {
@@ -141,16 +129,16 @@ mod tests {
 			.expect("publish source packet");
 	}
 
-	/// An Opus instance of `source`: its route, its bridge, and its catalog, kept so the test
-	/// can kill the instance.
+	/// An Opus identity of `source`: its route, its bridge, and its catalog, kept so the test
+	/// can kill the identity.
 	type Opus = (moq_net::origin::Route, Box<dyn Bridge>, moq_mux::catalog::Producer);
 
-	/// Publish an Opus instance of `source` under `instance`.
-	fn publish_opus(origin: &moq_net::origin::Producer, instance: moq_net::Instance) -> Opus {
+	/// Publish an Opus identity of `source` under `identity`.
+	fn publish_opus(origin: &moq_net::origin::Producer, identity: moq_net::Identity) -> Opus {
 		let route = origin
 			.route(
 				"source",
-				moq_net::origin::RouteOptions::default().with_instance(instance, 0),
+				moq_net::origin::RouteOptions::default().with_identity(identity, 0),
 			)
 			.expect("publish source broadcast");
 		let catalog =
@@ -161,13 +149,13 @@ mod tests {
 		(route, Box::new(bridge), catalog)
 	}
 
-	/// Publish a replacement instance of `source`, returning once the origin serves it.
+	/// Publish a replacement identity of `source`, returning once the origin serves it.
 	async fn take_over(origin: &moq_net::origin::Producer) -> Opus {
-		let instance = moq_net::Instance::random();
-		let mut instances = origin.consume().follow("source", instance.clone()).unwrap();
-		let (route, mut new, catalog) = publish_opus(origin, instance);
+		let identity = moq_net::Identity::random();
+		let mut identities = origin.consume().follow("source", identity.clone()).unwrap();
+		let (route, mut new, catalog) = publish_opus(origin, identity);
 		push(&mut *new, 20_000, NEW_PACKET);
-		let started = kio::clock::timeout(TIMEOUT, instances.available())
+		let started = kio::clock::timeout(TIMEOUT, identities.available())
 			.await
 			.expect("the replacement never took over")
 			.unwrap();
@@ -175,7 +163,7 @@ mod tests {
 		(route, new, catalog)
 	}
 
-	/// Kill an instance the way a dropped publisher session does.
+	/// Kill an identity the way a dropped publisher session does.
 	fn kill((route, bridge, catalog): Opus) {
 		let err = moq_net::Error::Transport("connection lost".into());
 		bridge.abort(err.clone());
@@ -305,14 +293,100 @@ mod tests {
 			.expect("the viewer neither received nor closed")
 	}
 
-	/// A WHEP viewer stays on the instance its session resolved: a publisher taking over the
+	/// What a test watches play: a raw WHEP viewer's payloads, or a track's.
+	trait Viewer {
+		/// The next payload, or `None` once the viewer closed.
+		async fn played(&mut self) -> Option<Vec<u8>>;
+	}
+
+	impl Viewer for tokio::sync::mpsc::UnboundedReceiver<Vec<u8>> {
+		async fn played(&mut self) -> Option<Vec<u8>> {
+			received(self).await
+		}
+	}
+
+	impl Viewer for Track {
+		async fn played(&mut self) -> Option<Vec<u8>> {
+			let frame = kio::clock::timeout(TIMEOUT, self.next())
+				.await
+				.expect("output Opus packet timed out")
+				.expect("read output Opus packet")?;
+			Some(frame.payload.to_vec())
+		}
+	}
+
+	/// A source that keeps sending while a test waits on its viewer, as a live one does.
+	/// Each packet's group ends whole where the packet does, so a paused source's last one
+	/// ages out before a session that connects past its delay budget reads it, which a loaded
+	/// host does to the first packet as readily as a later one.
+	struct Live<'a> {
+		bridge: &'a mut dyn Bridge,
+		/// The next packet's timestamp.
+		at: Duration,
+		/// What it last sent live, which may still be in flight after its viewer played it.
+		sent: Option<&'static [u8]>,
+	}
+
+	impl<'a> Live<'a> {
+		/// How far apart it sends packets, in both media time and wall time.
+		const STEP: Duration = Duration::from_millis(20);
+
+		fn new(bridge: &'a mut dyn Bridge) -> Self {
+			Self {
+				bridge,
+				at: Self::STEP,
+				sent: None,
+			}
+		}
+
+		/// Send `payload` once.
+		fn push(&mut self, payload: &'static [u8]) {
+			push(self.bridge, self.at.as_micros() as u64, payload);
+			self.at += Self::STEP;
+		}
+
+		/// Send `payload` every [`Self::STEP`] until `viewer` plays something other than an earlier
+		/// live payload, and return that. Repeating the last payload skips nothing.
+		async fn play(&mut self, payload: &'static [u8], viewer: &mut impl Viewer) -> Vec<u8> {
+			let stale = self.sent.filter(|sent| *sent != payload);
+			self.until(payload, fresh(viewer, stale))
+				.await
+				.expect("the viewer was closed")
+		}
+
+		/// Send `payload` every [`Self::STEP`] until `done` resolves, and return its output.
+		async fn until<T>(&mut self, payload: &'static [u8], done: impl Future<Output = T>) -> T {
+			self.sent = Some(payload);
+			tokio::pin!(done);
+			loop {
+				self.push(payload);
+				tokio::select! {
+					output = &mut done => return output,
+					_ = kio::clock::sleep(Self::STEP) => {}
+				}
+			}
+		}
+	}
+
+	/// The next payload `viewer` plays other than `stale`, or `None` once it closed.
+	async fn fresh(viewer: &mut impl Viewer, stale: Option<&[u8]>) -> Option<Vec<u8>> {
+		loop {
+			let played = viewer.played().await?;
+			if Some(played.as_slice()) != stale {
+				return Some(played);
+			}
+		}
+	}
+
+	/// A WHEP viewer stays on the identity its session resolved: a publisher taking over the
 	/// path never reaches it, so the session never resets its timestamps or codec state, and it
-	/// fails once that instance's route dies.
+	/// fails once that identity's route dies.
 	#[tokio::test]
-	async fn a_whep_viewer_stays_on_its_instance_until_the_route_dies() {
+	async fn a_whep_viewer_stays_on_its_identity_until_the_route_dies() {
 		let origin = moq_tokio::origin::spawn();
-		let (old_route, mut old, old_catalog) = publish_opus(&origin, moq_net::Instance::random());
-		push(&mut *old, 20_000, OPUS_PACKET);
+		let (old_route, mut old, old_catalog) = publish_opus(&origin, moq_net::Identity::random());
+		let mut live = Live::new(&mut *old);
+		live.push(OPUS_PACKET);
 
 		let (url, http, mut sessions) = serve_whep(&origin).await;
 		let (viewer, mut played) = view(url).await;
@@ -320,14 +394,13 @@ mod tests {
 			.await
 			.expect("WHEP negotiation timed out")
 			.unwrap();
-		assert_eq!(next_payload(&mut played).await, OPUS_PACKET);
+		assert_eq!(live.play(OPUS_PACKET, &mut played).await, OPUS_PACKET);
 
 		let _new = take_over(&origin).await;
-		push(&mut *old, 40_000, OLD_PACKET);
 		assert_eq!(
-			next_payload(&mut played).await,
+			live.play(OLD_PACKET, &mut played).await,
 			OLD_PACKET,
-			"the viewer left its instance"
+			"the viewer left its identity"
 		);
 
 		kill((old_route, old, old_catalog));
@@ -345,8 +418,9 @@ mod tests {
 	#[tokio::test]
 	async fn a_whep_viewer_ends_with_its_broadcast() {
 		let origin = moq_tokio::origin::spawn();
-		let (_route, mut bridge, mut catalog) = publish_opus(&origin, moq_net::Instance::random());
-		push(&mut *bridge, 20_000, OPUS_PACKET);
+		let (_route, mut bridge, mut catalog) = publish_opus(&origin, moq_net::Identity::random());
+		let mut live = Live::new(&mut *bridge);
+		live.push(OPUS_PACKET);
 
 		let (url, http, mut sessions) = serve_whep(&origin).await;
 		let (task, mut viewer) = raw_view(url).await;
@@ -354,18 +428,22 @@ mod tests {
 			.await
 			.expect("WHEP negotiation timed out")
 			.unwrap();
-		assert_eq!(received(&mut viewer).await.unwrap(), OPUS_PACKET);
+		assert_eq!(live.play(OPUS_PACKET, &mut viewer).await, OPUS_PACKET);
 
 		// The publisher's final packet, then its clean end, as an RTMP `deleteStream` does.
-		push(&mut *bridge, 40_000, NEW_PACKET);
+		live.push(NEW_PACKET);
 		let _finished = bridge.finish().unwrap();
 		catalog.finish().unwrap();
 		assert_eq!(
-			received(&mut viewer).await.as_deref(),
+			fresh(&mut viewer, Some(OPUS_PACKET)).await.as_deref(),
 			Some(NEW_PACKET),
 			"the final packet was lost"
 		);
-		assert_eq!(received(&mut viewer).await, None, "the viewer was not closed");
+		assert_eq!(
+			fresh(&mut viewer, Some(OPUS_PACKET)).await,
+			None,
+			"the viewer was not closed"
+		);
 		// The channel also closes if the viewer panicked, so only its task tells a clean close.
 		kio::clock::timeout(TIMEOUT, task)
 			.await
@@ -384,8 +462,9 @@ mod tests {
 	#[tokio::test]
 	async fn a_whep_viewer_joining_after_the_catalog_ends_plays_the_rest() {
 		let origin = moq_tokio::origin::spawn();
-		let (_route, mut bridge, mut catalog) = publish_opus(&origin, moq_net::Instance::random());
-		push(&mut *bridge, 20_000, OPUS_PACKET);
+		let (_route, mut bridge, mut catalog) = publish_opus(&origin, moq_net::Identity::random());
+		let mut live = Live::new(&mut *bridge);
+		live.push(OPUS_PACKET);
 		catalog.finish().unwrap();
 
 		let (url, http, mut sessions) = serve_whep(&origin).await;
@@ -394,12 +473,16 @@ mod tests {
 			.await
 			.expect("WHEP negotiation timed out")
 			.unwrap();
-		// The line subscribed at the group it found, so it plays that group.
-		assert_eq!(received(&mut viewer).await.as_deref(), Some(OPUS_PACKET));
-		push(&mut *bridge, 40_000, NEW_PACKET);
+		// The line subscribed at a group it found, so it plays the track.
+		assert_eq!(live.play(OPUS_PACKET, &mut viewer).await, OPUS_PACKET);
+		live.push(NEW_PACKET);
 		let _finished = bridge.finish().unwrap();
-		assert_eq!(received(&mut viewer).await.as_deref(), Some(NEW_PACKET));
-		assert_eq!(received(&mut viewer).await, None, "the viewer was not closed");
+		assert_eq!(fresh(&mut viewer, Some(OPUS_PACKET)).await.as_deref(), Some(NEW_PACKET));
+		assert_eq!(
+			fresh(&mut viewer, Some(OPUS_PACKET)).await,
+			None,
+			"the viewer was not closed"
+		);
 		// The channel also closes if the viewer panicked, so only its task tells a clean close.
 		kio::clock::timeout(TIMEOUT, task)
 			.await
@@ -418,33 +501,32 @@ mod tests {
 	#[tokio::test]
 	async fn a_reoffer_from_the_same_address_plays() {
 		let origin = moq_tokio::origin::spawn();
-		let (_route, mut bridge, _catalog) = publish_opus(&origin, moq_net::Instance::random());
-		push(&mut *bridge, 20_000, OPUS_PACKET);
+		let (_route, mut bridge, _catalog) = publish_opus(&origin, moq_net::Identity::random());
+		let mut live = Live::new(&mut *bridge);
 
 		let (url, http, mut sessions) = serve_whep(&origin).await;
 		let udp = std::sync::Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
 		let (old, mut viewer) = raw_view_on(url.clone(), udp.clone()).await;
 		let _old_session = sessions.recv().await.unwrap();
-		assert_eq!(received(&mut viewer).await.as_deref(), Some(OPUS_PACKET));
+		assert_eq!(live.play(NEW_PACKET, &mut viewer).await, NEW_PACKET);
 
 		// The peer drops its connection without a word, then offers again from the same address.
 		old.abort();
 		let _ = old.await;
 		let (_new, mut viewer) = raw_view_on(url, udp).await;
 		let _new_session = sessions.recv().await.unwrap();
-		push(&mut *bridge, 40_000, NEW_PACKET);
-		let played = received(&mut viewer).await.expect("the new session never played");
-		assert!([OPUS_PACKET, NEW_PACKET].contains(&played.as_slice()), "{played:?}");
+		assert_eq!(live.play(NEW_PACKET, &mut viewer).await, NEW_PACKET);
 		http.abort();
 	}
 
-	/// A WHIP push stays on the instance it resolved the same way, and
-	/// [`Client::publish`] fails once that instance's route dies.
+	/// A WHIP push stays on the identity it resolved the same way, and
+	/// [`Client::publish`] fails once that identity's route dies.
 	#[tokio::test]
-	async fn a_whip_push_stays_on_its_instance_until_the_route_dies() {
+	async fn a_whip_push_stays_on_its_identity_until_the_route_dies() {
 		let origin = moq_tokio::origin::spawn();
-		let (old_route, mut old, old_catalog) = publish_opus(&origin, moq_net::Instance::random());
-		push(&mut *old, 20_000, OPUS_PACKET);
+		let (old_route, mut old, old_catalog) = publish_opus(&origin, moq_net::Identity::random());
+		let mut live = Live::new(&mut *old);
+		live.push(OPUS_PACKET);
 
 		let server = Server::bind("127.0.0.1:0".parse().unwrap(), server::Config::default())
 			.await
@@ -486,14 +568,13 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		let mut played = opus_output(&ingested).await;
-		assert_eq!(next_payload(&mut played).await, OPUS_PACKET);
+		assert_eq!(live.play(OPUS_PACKET, &mut played).await, OPUS_PACKET);
 
 		let _new = take_over(&origin).await;
-		push(&mut *old, 40_000, OLD_PACKET);
 		assert_eq!(
-			next_payload(&mut played).await,
+			live.play(OLD_PACKET, &mut played).await,
 			OLD_PACKET,
-			"the push left its instance"
+			"the push left its identity"
 		);
 
 		kill((old_route, old, old_catalog));
@@ -606,16 +687,18 @@ mod tests {
 	#[tokio::test]
 	async fn a_whip_publisher_past_its_cap_plus_burst_is_closed() {
 		let origin = moq_tokio::origin::spawn();
-		let (_route, mut opus, _catalog) = publish_opus(&origin, moq_net::Instance::random());
+		let (_route, mut opus, _catalog) = publish_opus(&origin, moq_net::Identity::random());
 		// 8 kbps with a tenth of a second of burst allows 100 bytes up front.
 		let cap =
 			moq_net::bandwidth::Cap::new(moq_net::bandwidth::Rate::from_kbps(8)).with_burst(Duration::from_millis(100));
 		let (address, http, mut sessions) = serve_capped_whip(moq_net::bandwidth::Limit::new(cap)).await;
-		push(&mut *opus, 20_000, &[0xfc; 1000]);
+		const LOUD: &[u8] = &[0xfc; 1000];
+		let mut live = Live::new(&mut *opus);
+		live.push(LOUD);
 		let pushed = push_whip(&origin, address).await;
 
 		let session = kio::clock::timeout(TIMEOUT, sessions.recv()).await.unwrap().unwrap();
-		let ended = kio::clock::timeout(TIMEOUT, session)
+		let ended = kio::clock::timeout(TIMEOUT, live.until(LOUD, session))
 			.await
 			.expect("the publisher past its cap stayed open")
 			.unwrap();
@@ -641,14 +724,8 @@ mod tests {
 				.expect("create source catalog");
 		let mut opus = crate::codec::opus::Bridge::new(source.broadcast().clone(), catalog, 48_000, 2)
 			.expect("create Opus bridge");
-		Bridge::push(
-			&mut opus,
-			Frame {
-				timestamp_us: 20_000,
-				payload: Bytes::from_static(OPUS_PACKET),
-			},
-		)
-		.expect("publish source packet");
+		let mut live = Live::new(&mut opus);
+		live.push(OPUS_PACKET);
 		let (announcement, announcement_active) = kio::clock::timeout(TIMEOUT, next_update(&mut announcements))
 			.await
 			.expect("source announcement timed out")
@@ -748,8 +825,8 @@ mod tests {
 			.expect("WHEP negotiation timed out")
 			.unwrap();
 
-		let mut opus = opus_output(&output_consumer).await;
-		assert_eq!(next_payload(&mut opus).await, OPUS_PACKET);
+		let mut played = opus_output(&output_consumer).await;
+		assert_eq!(live.play(OPUS_PACKET, &mut played).await, OPUS_PACKET);
 
 		assert!(logs_contain("whip client connected"));
 		assert!(logs_contain("whep client connected"));

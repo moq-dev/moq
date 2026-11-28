@@ -98,17 +98,103 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	input: crate::container::Input,
 }
 
-/// The demuxed video track plus its current catalog config, so a repeated
-/// (identical) sequence header is a no-op rather than a track rebuild.
-struct VideoStream {
+/// A demuxed video track, holding what it was configured from so a repeated (identical) sequence
+/// header is a no-op rather than a track rebuild.
+enum VideoStream {
+	/// H.264 through its importer, which holds the avcC until the next keyframe says whether the
+	/// parameter sets also ride in band.
+	H264 {
+		import: Box<crate::codec::h264::Import>,
+		record: Bytes,
+	},
+	/// H.265 through its importer, which holds the hvcC the same way.
+	H265 {
+		import: Box<crate::codec::h265::Import>,
+		record: Bytes,
+	},
+	/// AV1 or VP9, configured from its av1C or keyframe header.
+	Plain(Box<PlainVideo>),
+}
+
+/// An AV1 or VP9 track plus the config it was built from.
+struct PlainVideo {
 	track: crate::container::Producer<crate::catalog::hang::Container, VideoConfig>,
 	config: VideoConfig,
+}
+
+impl VideoStream {
+	fn write(&mut self, frame: Frame) -> crate::Result<()> {
+		match self {
+			Self::H264 { import, .. } => import.decode([frame]),
+			Self::H265 { import, .. } => import.decode([frame]),
+			Self::Plain(plain) => plain.track.write(frame),
+		}
+	}
+
+	fn seek(&mut self, start: u64) -> crate::Result<()> {
+		match self {
+			Self::H264 { import, .. } => import.seek(start),
+			Self::H265 { import, .. } => import.seek(start),
+			Self::Plain(plain) => plain.track.seek(start),
+		}
+	}
+
+	/// End the track for a successor or a drop, leaving a record no keyframe followed unpublished.
+	fn end(&mut self) -> crate::Result<()> {
+		match self {
+			Self::H264 { import, .. } => import.end(),
+			Self::H265 { import, .. } => import.end(),
+			Self::Plain(plain) => plain.track.end(),
+		}
+	}
+
+	/// End the track as the input ends, publishing a record no keyframe followed as it stands.
+	fn finish(&mut self) -> crate::Result<()> {
+		match self {
+			Self::H264 { import, .. } => import.finish_in_place(),
+			Self::H265 { import, .. } => import.finish_in_place(),
+			Self::Plain(plain) => plain.track.end(),
+		}
+	}
+
+	fn abort(self, err: moq_net::Error) {
+		match self {
+			Self::H264 { import, .. } => import.abort(err),
+			Self::H265 { import, .. } => import.abort(err),
+			Self::Plain(plain) => plain.track.abort(err),
+		}
+	}
 }
 
 /// The demuxed audio track plus its current catalog config.
 struct AudioStream {
 	track: crate::container::Producer<crate::catalog::hang::Container, AudioConfig>,
 	config: AudioConfig,
+	/// Where the open group closes.
+	join: crate::container::Join,
+	/// The latest frame's timestamp, which a tag repeating it adds nothing to.
+	previous: Option<Timestamp>,
+	/// Where the open group's audio ends, as its frames' codec states it, or `None` once a frame
+	/// states nothing, which leaves the group with no end to declare.
+	end: Option<Timestamp>,
+	/// The open group's highest frame timestamp, which a cut never falls below.
+	newest: Option<Timestamp>,
+}
+
+impl AudioStream {
+	/// Close the open group where its audio ends, capped at `cap`, or with no declared end when a
+	/// frame's duration is unknown.
+	fn close(&mut self, cap: Option<Timestamp>) -> crate::Result<()> {
+		if self.track.needs_keyframe() {
+			return Ok(());
+		}
+		match self.end {
+			Some(end) => self
+				.track
+				.cut(Some(cap.map_or(end, |cap| crate::container::earlier(end, cap)))),
+			None => self.track.cut_unended(),
+		}
+	}
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Import<E> {
@@ -119,7 +205,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			broadcast,
 			catalog: reserved.producer(),
 			container,
-			timebase: reserved.timebase(),
+			timebase: reserved.producer().timebase(),
 			initial_reservation: Some(reserved),
 			buffer: BytesMut::new(),
 			header_seen: false,
@@ -134,6 +220,15 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	#[cfg(test)]
 	pub(crate) fn dropped_metadata(&self) -> u64 {
 		self.dropped_metadata
+	}
+
+	/// Shift this input's timestamps through `timebase`, a timestamp base of the catalog `reserved`
+	/// belongs to, instead of a fresh one: importers of one source share its offset.
+	///
+	/// Set it before the first [`decode`](Self::decode), which may anchor the timebase.
+	pub fn with_timebase(mut self, timebase: crate::catalog::Timebase<E>) -> Self {
+		self.timebase = timebase;
+		self
 	}
 
 	/// Select the container this importer wraps decoded media renditions in.
@@ -238,7 +333,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let data = &body[5..];
 
 		match avc_packet_type {
-			AVC_SEQUENCE_HEADER => self.init_video(DEFAULT_TRACK_ID, crate::codec::h264::config(data)?),
+			AVC_SEQUENCE_HEADER => self.video_record(DEFAULT_TRACK_ID, b"avc1", data),
 			AVC_NALU => self.write_video(
 				DEFAULT_TRACK_ID,
 				data,
@@ -311,8 +406,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		match packet_type {
 			VIDEO_PACKET_SEQUENCE_START => {
 				let config = match fourcc {
-					b"avc1" => crate::codec::h264::config(payload)?,
-					b"hvc1" => crate::codec::h265::config_from_hvcc(payload)?,
+					b"avc1" | b"hvc1" => return self.video_record(track_id, fourcc, payload),
 					b"av01" => crate::codec::av1::config_from_av1c(payload)?,
 					// VP9 carries its config in band; the SequenceStart vpcC is
 					// redundant with the key-frame header we configure from.
@@ -502,11 +596,27 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		let shifted = self.timebase.shift(Timestamp::from_millis(pts_ms as u64)?);
 		let timestamp = self.refuse(shifted)?;
 		// A media frame means every sequence header has arrived (FLV sends config before data), so
-		// the track set is declared; release the reservation to publish.
+		// the track set is declared; release the reservation to publish. An H.264/H.265 rendition
+		// still waiting for its first keyframe holds the catalog back on its own.
 		self.initial_reservation = None;
+		// The tag's own time is when the picture decodes.
+		let decode = match composition_time {
+			0 => None,
+			offset @ 1.. => Some(crate::container::decode_time(
+				timestamp,
+				Timestamp::from_millis(offset as u64)?,
+			)?),
+			offset => Some(
+				timestamp.checked_add(
+					Timestamp::from_millis(offset.unsigned_abs() as u64)?
+						.convert(timestamp.scale().ok_or(moq_net::Error::TimestampMismatch)?)?,
+				)?,
+			),
+		};
 		let stream = self.video.get_mut(&track_id).expect("checked above");
-		let result = match stream.track.write(Frame {
+		let result = match stream.write(Frame {
 			timestamp,
+			decode,
 			duration: None,
 			payload: Bytes::copy_from_slice(data),
 			keyframe,
@@ -517,7 +627,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		self.refuse(result)
 	}
 
-	/// Write one audio frame as its own group, so the relay can forward it immediately.
+	/// Write one audio frame, which forwards at once, closing its group once that carries a join.
+	///
+	/// A tag states no duration, so each frame plays as long as its codec says. A group its stated
+	/// durations fill closes with the frame that fills it. A frame a gap or rewind puts outside the
+	/// open group closes it first and opens a new one, so the producer checks it as a group start. A
+	/// group holding a frame whose codec says nothing closes there with no declared end.
 	fn write_audio(&mut self, track_id: u8, data: &[u8], timestamp: u64) -> crate::Result<()> {
 		if !self.audio.contains_key(&track_id) {
 			tracing::debug!("audio frame before config, dropping");
@@ -530,15 +645,50 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// the track set is declared; release the reservation to publish.
 		self.initial_reservation = None;
 		let stream = self.audio.get_mut(&track_id).expect("checked above");
-		let result = stream
-			.track
-			.write(Frame {
+		// A tag at the previous one's timestamp adds no time, so a stalled clock would hold one
+		// group open for good. Drop it, as the producer drops a group start that doesn't advance.
+		if stream.previous == Some(timestamp) {
+			stream.track.report_skipped(1);
+			return Ok(());
+		}
+		let previous = stream.previous.replace(timestamp);
+		let stated = stated_duration(&stream.config, data);
+		let end = stated.and_then(|duration| after(timestamp, duration));
+		// The frame carries its duration only where the track's timescale counts it in whole units,
+		// as a CMAF track must; elsewhere the producer measures each frame to the next.
+		let duration = stated.filter(|duration| whole(*duration, stream.track.track().info().timescale));
+		let result = (|| {
+			if !stream.track.needs_keyframe() && stream.join.opens(timestamp) {
+				// After a gap the group never ends past this frame, which would move it. A rewind
+				// leaves the producer to check this frame against the end.
+				stream.close(previous.filter(|previous| timestamp > *previous).map(|_| timestamp))?;
+			}
+			let keyframe = stream.track.needs_keyframe();
+			if keyframe {
+				stream.join.reset();
+			}
+			stream.track.write(Frame {
 				timestamp,
-				duration: None,
+				decode: None,
+				duration,
 				payload: Bytes::copy_from_slice(data),
-				keyframe: true,
-			})
-			.and_then(|()| stream.track.cut(None));
+				keyframe,
+			})?;
+			stream.newest = match (keyframe, stream.newest) {
+				(false, Some(newest)) => Some(crate::container::later(newest, timestamp)),
+				_ => Some(timestamp),
+			};
+			stream.end = match (keyframe, stream.end, end) {
+				(true, _, end) => end,
+				(false, Some(reach), Some(end)) => Some(crate::container::later(reach, end)),
+				(false, _, _) => None,
+			};
+			// Only a stated end fills a group: an unstated one counts this frame's start alone.
+			if stream.join.fill(timestamp, end.unwrap_or(timestamp)).is_some() {
+				stream.close(None)?;
+			}
+			Ok(())
+		})();
 		self.refuse(result)
 	}
 
@@ -547,7 +697,71 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		result.inspect_err(|err| self.input = crate::container::Input::Refused(err.clone()))
 	}
 
-	/// (Re)build the video track `track_id` for `config`, unless it matches the current one.
+	/// Hand an H.264 (`avc1`) or H.265 (`hvc1`) sequence header to the track's codec importer,
+	/// which holds it until the next keyframe says whether the parameter sets also ride in band.
+	/// A header for another codec replaces the track.
+	fn video_record(&mut self, track_id: u8, fourcc: &[u8; 4], record: &[u8]) -> crate::Result<()> {
+		// Validate before touching the track, so a malformed header leaves it as it was.
+		match fourcc {
+			b"hvc1" => drop(crate::codec::h265::config_from_hvcc(record)?),
+			_ => drop(crate::codec::h264::config_from_avcc(record)?),
+		}
+		let last = match (self.video.get_mut(&track_id), fourcc) {
+			(Some(VideoStream::H264 { import, record: last }), b"avc1") if last.as_ref() != record => {
+				import.initialize(record)?;
+				last
+			}
+			(Some(VideoStream::H265 { import, record: last }), b"hvc1") if last.as_ref() != record => {
+				import.initialize(record)?;
+				last
+			}
+			// Unchanged, the importer would only re-detect what its last keyframe already settled.
+			(Some(VideoStream::H264 { .. }), b"avc1") | (Some(VideoStream::H265 { .. }), b"hvc1") => return Ok(()),
+			_ => {
+				let result = self.build_record(track_id, fourcc, record);
+				return self.refuse(result);
+			}
+		};
+		*last = Bytes::copy_from_slice(record);
+		Ok(())
+	}
+
+	fn build_record(&mut self, track_id: u8, fourcc: &[u8; 4], record: &[u8]) -> crate::Result<()> {
+		let track = self.replace_video(track_id)?;
+		// Past the initial reservation, a fresh one still holds an unpublished catalog for this
+		// track's first keyframe, and holds nothing once the catalog went out.
+		let reserved = match &self.initial_reservation {
+			Some(reserved) => reserved.clone(),
+			None => self.catalog.reserve(),
+		};
+		let hint = crate::catalog::VideoHint {
+			container: self.container.clone(),
+			..Default::default()
+		};
+		let record = Bytes::copy_from_slice(record);
+		let stream = match fourcc {
+			b"hvc1" => {
+				let mut import = crate::codec::h265::Import::new(track, reserved, hint)?;
+				import.initialize(&record)?;
+				VideoStream::H265 {
+					import: Box::new(import),
+					record,
+				}
+			}
+			_ => {
+				let mut import = crate::codec::h264::Import::new(track, reserved, hint)?;
+				import.initialize(&record)?;
+				VideoStream::H264 {
+					import: Box::new(import),
+					record,
+				}
+			}
+		};
+		self.video.insert(track_id, stream);
+		Ok(())
+	}
+
+	/// (Re)build the AV1/VP9 track `track_id` for `config`, unless it matches the current one.
 	fn init_video(&mut self, track_id: u8, config: VideoConfig) -> crate::Result<()> {
 		let result = self.build_video(track_id, config);
 		self.refuse(result)
@@ -555,7 +769,9 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 
 	fn build_video(&mut self, track_id: u8, mut config: VideoConfig) -> crate::Result<()> {
 		config.container = self.container.clone();
-		if self.video.get(&track_id).is_some_and(|s| s.config == config) {
+		if let Some(VideoStream::Plain(current)) = self.video.get(&track_id)
+			&& current.config == config
+		{
 			return Ok(());
 		}
 
@@ -570,12 +786,12 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		};
 		self.video.insert(
 			track_id,
-			VideoStream {
+			VideoStream::Plain(Box::new(PlainVideo {
 				// Leading deltas before the first keyframe are skipped at the write
 				// site (the producer reports MissingKeyframe), so a mid-GOP join works.
 				track: media,
 				config,
-			},
+			})),
 		);
 		Ok(())
 	}
@@ -601,46 +817,59 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			Some(reserved) => reserved.audio(net_track, wire, config.clone())?,
 			None => self.catalog.audio(net_track, wire, config.clone())?,
 		};
-		self.audio.insert(track_id, AudioStream { track: media, config });
+		self.audio.insert(
+			track_id,
+			AudioStream {
+				track: media,
+				config,
+				join: crate::container::Join::default(),
+				previous: None,
+				end: None,
+				newest: None,
+			},
+		);
 		Ok(())
 	}
 
 	/// Retire any existing video track `track_id` and allocate a fresh one.
 	fn replace_video(&mut self, track_id: u8) -> crate::Result<moq_net::track::Producer> {
-		if let Some(old) = self.video.remove(&track_id) {
-			self.retire(old.track)?;
+		if let Some(mut old) = self.video.remove(&track_id) {
+			old.end()?;
 		}
 		Ok(self
 			.broadcast
-			.unique_track(".flv-v", self.catalog.track_info(hang::catalog::PRIORITY.video))?)
+			.unique_track(".flv-v", self.catalog.track_info(hang::catalog::PRIORITY.video)))
 	}
 
 	/// Retire any existing audio track `track_id` and allocate a fresh one.
 	fn replace_audio(&mut self, track_id: u8) -> crate::Result<moq_net::track::Producer> {
-		if let Some(old) = self.audio.remove(&track_id) {
-			self.retire(old.track)?;
+		if let Some(mut old) = self.audio.remove(&track_id) {
+			old.close(None)?;
+			old.track.end()?;
 		}
 		Ok(self
 			.broadcast
-			.unique_track(".flv-a", self.catalog.track_info(hang::catalog::PRIORITY.audio))?)
-	}
-
-	/// End a track this importer is done with, clearing its catalog rendition. Every track takes a
-	/// fresh name, so a publisher changing its config holds only its live tracks.
-	fn retire<R: Clone + Send + 'static>(
-		&self,
-		mut track: crate::container::Producer<crate::catalog::hang::Container, R>,
-	) -> crate::Result<()> {
-		track.end()
+			.unique_track(".flv-a", self.catalog.track_info(hang::catalog::PRIORITY.audio)))
 	}
 
 	/// Close the current group on every track and reopen at `start`.
 	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
 		self.input.check()?;
 		for stream in self.video.values_mut() {
-			stream.track.seek(start)?;
+			stream.seek(start)?;
 		}
 		for stream in self.audio.values_mut() {
+			// Closed as a gap closes it, never past the seek, so the producer doesn't estimate its end
+			// from the spacing of its last frames.
+			// Compared in the track's timescale, where the seek counts, and only past the group's
+			// highest frame, which the cut can't fall below.
+			let cap = stream.track.track().info().timescale.and_then(|scale| {
+				let past = stream
+					.newest
+					.is_some_and(|newest| newest.as_scale(scale).is_ok_and(|newest| u128::from(start) > newest));
+				past.then(|| Timestamp::new(start, scale).ok()).flatten()
+			});
+			stream.close(cap)?;
 			stream.track.seek(start)?;
 		}
 		Ok(())
@@ -663,14 +892,17 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		// No input follows, so the buffer that waited for the rest of a tag is done.
 		self.buffer = BytesMut::new();
-		// No frame follows to anchor the clock, so publish the declared track set now.
+		// No frame follows to anchor the clock, so publish the declared track set now, with a track
+		// whose record no keyframe followed as the record stands.
 		self.initial_reservation = None;
 		let mut result = Ok(());
 		for stream in self.video.values_mut() {
-			result = result.and(stream.track.end());
+			result = result.and(stream.finish());
 		}
 		for stream in self.audio.values_mut() {
-			result = result.and(stream.track.end());
+			// No tag follows, so the open group ends where its audio does, which the producer would
+			// otherwise estimate from the spacing of its last frames.
+			result = result.and(stream.close(None)).and(stream.track.end());
 		}
 		match &result {
 			// A refusal keeps refusing input with its own cause.
@@ -690,7 +922,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 	/// rather than ending them as a complete recording.
 	pub fn abort(mut self, err: moq_net::Error) {
 		for stream in std::mem::take(&mut self.video).into_values() {
-			stream.track.abort(err.clone());
+			stream.abort(err.clone());
 		}
 		for stream in std::mem::take(&mut self.audio).into_values() {
 			stream.track.abort(err.clone());
@@ -714,8 +946,8 @@ pub struct Finished<E: crate::catalog::hang::CatalogExt = ()> {
 }
 
 impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
-	/// Release every track's cache, reporting `err` to readers that have not drained it; see
-	/// [`Import::abort`].
+	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
+	/// clean end instead once every group below its end finished.
 	pub fn abort(self, err: moq_net::Error) {
 		self.import.abort(err);
 	}
@@ -724,8 +956,8 @@ impl<E: crate::catalog::hang::CatalogExt> Finished<E> {
 impl<E: crate::catalog::hang::CatalogExt> Drop for Import<E> {
 	fn drop(&mut self) {
 		let (video, audio) = (std::mem::take(&mut self.video), std::mem::take(&mut self.audio));
-		let video = video.into_values().map(|stream| self.retire(stream.track));
-		let audio = audio.into_values().map(|stream| self.retire(stream.track));
+		let video = video.into_values().map(|mut stream| stream.end());
+		let audio = audio.into_values().map(|mut stream| stream.track.end());
 		for result in video.chain(audio) {
 			if let Err(err) = result {
 				tracing::warn!(%err, "failed to end a dropped FLV track");
@@ -832,6 +1064,39 @@ fn take_fourcc(cursor: &mut &[u8]) -> Option<[u8; 4]> {
 	let fourcc = cursor.get(0..4)?.try_into().expect("slice is 4 bytes");
 	*cursor = &cursor[4..];
 	Some(fourcc)
+}
+
+/// How long the audio `data` plays, when its codec's header or packet clock says without decoding.
+fn stated_duration(config: &AudioConfig, data: &[u8]) -> Option<Timestamp> {
+	let header = match &config.codec {
+		AudioCodec::Mp3 => return crate::codec::mp3::duration(data),
+		AudioCodec::Ac3 => crate::codec::ac3::parse_header(data).ok()?,
+		AudioCodec::Ec3 => crate::codec::eac3::parse_header(data).ok()?,
+		AudioCodec::AAC(_) => return crate::codec::aac::frame_duration(config.description.as_deref()?),
+		_ => return crate::container::legacy::Audio::new(config)?.duration(data),
+	};
+	Timestamp::from_scale(header.samples, header.sample_rate.into()).ok()
+}
+
+/// Where audio from `timestamp` lasting `duration` ends, in microseconds, counting only whole
+/// milliseconds of it: FLV stamps tags in whole milliseconds, truncated or rounded, so the next tag
+/// never lands below that end.
+fn after(timestamp: Timestamp, duration: Timestamp) -> Option<Timestamp> {
+	let micros = timestamp
+		.as_micros()
+		.ok()?
+		.checked_add(duration.as_millis().ok()? * 1000)?;
+	Timestamp::from_micros(u64::try_from(micros).ok()?).ok()
+}
+
+/// Whether `timescale` counts `duration` in whole units.
+fn whole(duration: Timestamp, timescale: Option<moq_net::Timescale>) -> bool {
+	match (duration.scale(), timescale) {
+		(Some(scale), Some(timescale)) => {
+			(u128::from(duration.value()) * u128::from(timescale.as_u64())).is_multiple_of(u128::from(scale.as_u64()))
+		}
+		_ => false,
+	}
 }
 
 /// Build an audio config for AAC from an `AudioSpecificConfig`.

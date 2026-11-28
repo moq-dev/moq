@@ -9,10 +9,12 @@ use crate::ffi::OnStatus;
 use crate::task::Task;
 use crate::{Error, Id, NonZeroSlab, State, moq_demand};
 
-/// A demand watcher's task, plus a handle to peek the wanted group from its callback.
+/// A demand watcher's task, plus a handle to read and wait on its track's demand.
 struct DemandEntry {
 	task: Task,
 	demand: moq_net::track::Demand,
+	/// Dropped with the entry once the watcher ends, which ends its refresh waits.
+	alive: kio::Producer<()>,
 }
 
 /// A subscriber's request for a track the broadcast has not declared, kept with the
@@ -24,11 +26,19 @@ struct TrackRequest {
 	request: moq_net::track::Request,
 }
 
+/// A track request taken to publish an encoder on, under its broadcast's catalog.
+pub(crate) struct Requested {
+	pub request: moq_net::track::Request,
+	pub catalog: moq_mux::catalog::Producer<Extra>,
+	/// The broadcast's children, which the encoder joins.
+	pub children: Children,
+}
+
 /// A request a handler pulled, before it has a handle. A track request is boxed: it is
 /// several times the size of a fill.
 enum Request {
 	Track(Box<TrackRequest>),
-	Fill(moq_net::track::Fill),
+	Fill(moq_net::track::FillGroups),
 	Datagram(DatagramRequest),
 }
 
@@ -440,7 +450,7 @@ impl Publish {
 		let result = (|| {
 			// Retire caller-authored entries while the catalog track is still open.
 			{
-				let mut guard = broadcast.catalog.modify()?;
+				let mut guard = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
 				for name in broadcast.video.keys() {
 					guard.video.renditions.remove(name);
 				}
@@ -514,8 +524,8 @@ impl Publish {
 			..
 		} = self.broadcast(broadcast)?;
 		let broadcast = broadcast.clone();
-		let name = broadcast.unique_name(&format!(".{}", init.format));
-		let request = broadcast.reserve_track(name)?;
+		let name = broadcast.unique_name(init.format.track_suffix());
+		let request = broadcast.reserve_track(name).ok_or(moq_net::Error::Duplicate)?;
 
 		let track = import::Track::audio(request, catalog.reserve().with_interval(interval), init)?;
 		let children = children.clone();
@@ -536,8 +546,8 @@ impl Publish {
 			..
 		} = self.broadcast(broadcast)?;
 		let broadcast = broadcast.clone();
-		let name = broadcast.unique_name(&format!(".{}", init.format));
-		let request = broadcast.reserve_track(name)?;
+		let name = broadcast.unique_name(init.format.track_suffix());
+		let request = broadcast.reserve_track(name).ok_or(moq_net::Error::Duplicate)?;
 
 		let priority = init.priority;
 		let track = import::Track::video(request, catalog.reserve().with_interval(interval), init)?;
@@ -563,7 +573,12 @@ impl Publish {
 	}
 
 	/// Import a container, from `timebase` when shared, or with an independent offset.
-	pub fn container(&mut self, broadcast: Id, init: import::ContainerInit, timebase: Option<Id>) -> Result<Id, Error> {
+	pub fn container(
+		&mut self,
+		broadcast: Id,
+		init: import::ContainerInit<Extra>,
+		timebase: Option<Id>,
+	) -> Result<Id, Error> {
 		let owner = timebase
 			.map(|timebase| self.timebases.get(timebase).copied().ok_or(Error::NotFound))
 			.transpose()?;
@@ -578,12 +593,12 @@ impl Publish {
 			timebases,
 			..
 		} = self.broadcast(broadcast)?;
-		let reserved = match timebase {
+		let init = match timebase {
 			// The owner check above means a missing entry is a broadcast that closed and was reused.
-			Some(timebase) => timebases.get(&timebase).ok_or(Error::NotFound)?.reserve(),
-			None => catalog.reserve(),
+			Some(timebase) => init.with_timebase(timebases.get(&timebase).ok_or(Error::NotFound)?.clone()),
+			None => init,
 		};
-		let container = import::Container::new(broadcast.clone(), reserved, &init)?;
+		let container = import::Container::new(broadcast.clone(), catalog.reserve(), &init)?;
 		let children = children.clone();
 		let container = Container {
 			inner: container,
@@ -624,10 +639,8 @@ impl Publish {
 
 	/// Draw a group boundary on this media importer.
 	///
-	/// This ends the open group; the next frame starts a new one. Audio has no boundary of its own
-	/// (every frame is independently decodable), so this is the only thing that gives it groups:
-	/// call it per frame for one group (one QUIC stream) forwarded without waiting, or less often
-	/// to batch frames into fewer groups.
+	/// This ends the open group; the next frame starts a new one. Audio closes a group on its own
+	/// once it holds about 100 ms, and video at its keyframes, so this only closes one early.
 	pub fn media_cut(&mut self, media: Id) -> Result<(), Error> {
 		let track = self.media.get_mut(media).ok_or(Error::MediaNotFound)?;
 		track.cut(None)?;
@@ -660,27 +673,11 @@ impl Publish {
 		}
 	}
 
-	/// Abort a media track with an application error code, but only while nobody wants it.
-	///
-	/// True once the track is closed and its handle released. False leaves both unchanged because
-	/// a reader holds the track.
-	pub fn media_abort_unwanted(&mut self, media: Id, error_code: u16) -> Result<bool, Error> {
-		let Kept { inner, children } = self.media.remove(media).ok_or(Error::MediaNotFound)?;
-		let Media { track, video_priority } = inner;
-		match track.abort_unwanted(moq_net::Error::App(error_code)) {
-			Ok(()) => {
-				children.forget(Child::Media(media));
-				Ok(true)
-			}
-			Err(track) => {
-				let inner = Media {
-					track: Box::new(track),
-					video_priority,
-				};
-				self.media.restore(media, Kept { inner, children });
-				Ok(false)
-			}
-		}
+	/// Release a media track without finishing it; see [`Self::track_free`].
+	pub fn media_free(&mut self, media: Id) -> Result<(), Error> {
+		let released = self.media.remove(media).ok_or(Error::MediaNotFound)?;
+		released.children.forget(Child::Media(media));
+		Ok(())
 	}
 
 	/// Write a whole chunk of container bytes.
@@ -740,6 +737,7 @@ impl Publish {
 	/// or if the config changes the rendition's track identity, which takes a new name. The catalog
 	/// is republished automatically.
 	pub fn video_config(&mut self, broadcast: Id, name: &str, config: hang::catalog::VideoConfig) -> Result<(), Error> {
+		writable(&config.container, moq_mux::container::Kind::Video)?;
 		let broadcast = self.broadcast_mut(broadcast)?;
 		if !broadcast.video.contains_key(name) && broadcast.catalog.is_claimed::<hang::catalog::VideoConfig>(name) {
 			return Err(Error::Hang(hang::Error::Duplicate(name.to_string())));
@@ -750,7 +748,7 @@ impl Publish {
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
 		broadcast.video.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify()?;
+		let mut catalog = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
 		catalog.video.renditions.insert(name.to_string(), config);
 		catalog.commit()?;
 		Ok(())
@@ -760,6 +758,7 @@ impl Publish {
 	///
 	/// Same rules as [`Self::video_config`].
 	pub fn audio_config(&mut self, broadcast: Id, name: &str, config: hang::catalog::AudioConfig) -> Result<(), Error> {
+		writable(&config.container, moq_mux::container::Kind::Audio)?;
 		let broadcast = self.broadcast_mut(broadcast)?;
 		if !broadcast.audio.contains_key(name) && broadcast.catalog.is_claimed::<hang::catalog::AudioConfig>(name) {
 			return Err(Error::Hang(hang::Error::Duplicate(name.to_string())));
@@ -770,7 +769,7 @@ impl Publish {
 			return Err(moq_mux::Error::IdentityChanged(name.to_string()).into());
 		}
 		broadcast.audio.insert(name.to_string(), config.clone());
-		let mut catalog = broadcast.catalog.modify()?;
+		let mut catalog = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
 		catalog.audio.renditions.insert(name.to_string(), config);
 		catalog.commit()?;
 		Ok(())
@@ -784,7 +783,7 @@ impl Publish {
 	pub fn video_remove(&mut self, broadcast: Id, name: &str) -> Result<(), Error> {
 		let broadcast = self.broadcast_mut(broadcast)?;
 		if broadcast.video.remove(name).is_some() {
-			let mut catalog = broadcast.catalog.modify()?;
+			let mut catalog = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
 			catalog.video.renditions.remove(name);
 			catalog.commit()?;
 		}
@@ -797,7 +796,7 @@ impl Publish {
 	pub fn audio_remove(&mut self, broadcast: Id, name: &str) -> Result<(), Error> {
 		let broadcast = self.broadcast_mut(broadcast)?;
 		if broadcast.audio.remove(name).is_some() {
-			let mut catalog = broadcast.catalog.modify()?;
+			let mut catalog = broadcast.catalog.modify(broadcast.catalog.next_timestamp())?;
 			catalog.audio.renditions.remove(name);
 			catalog.commit()?;
 		}
@@ -807,7 +806,7 @@ impl Publish {
 	/// Replace the properties shared by every video rendition as one catalog update.
 	pub fn video_properties(&mut self, broadcast: Id, properties: hang::catalog::VideoProperties) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
-		let mut catalog = catalog.modify()?;
+		let mut catalog = catalog.modify(catalog.next_timestamp())?;
 		catalog.video.set_properties(properties)?;
 		catalog.commit()?;
 		Ok(())
@@ -822,7 +821,7 @@ impl Publish {
 	/// automatically.
 	pub fn catalog_section_set(&mut self, broadcast: Id, name: &str, value: serde_json::Value) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
-		let mut guard = catalog.modify()?;
+		let mut guard = catalog.modify(catalog.next_timestamp())?;
 		guard.set_section(name.to_string(), value)?;
 		guard.commit()?;
 		Ok(())
@@ -833,7 +832,7 @@ impl Publish {
 	/// A no-op if no section with that name exists. Republishes the catalog if it did.
 	pub fn catalog_section_remove(&mut self, broadcast: Id, name: &str) -> Result<(), Error> {
 		let catalog = self.catalog(broadcast)?;
-		let mut guard = catalog.modify()?;
+		let mut guard = catalog.modify(catalog.next_timestamp())?;
 		guard.remove_section(name);
 		guard.commit()?;
 		Ok(())
@@ -866,8 +865,8 @@ impl Publish {
 
 	/// Watch a track's subscriber demand, reporting the current state and every change.
 	///
-	/// `on_demand` fires with a [`moq_demand`] value immediately and again on each change of the
-	/// wanted group, then once with a terminal code: `0` when the track ends or the watcher is
+	/// `on_demand` fires with a [`moq_demand`] value immediately and again on each change, then
+	/// once with a terminal code: `0` when the track ends or the watcher is
 	/// closed, negative when the track aborts. Seeding with the current state is what makes a late
 	/// registration safe: a track that went unused before the watcher existed still reports it.
 	pub fn demand(&mut self, demand: moq_net::track::Demand, on_demand: OnStatus) -> Result<Id, Error> {
@@ -875,6 +874,7 @@ impl Publish {
 		let id = self.demand.insert(DemandEntry {
 			task,
 			demand: demand.clone(),
+			alive: kio::Producer::new(()),
 		})?;
 
 		tokio::spawn(async move {
@@ -913,8 +913,8 @@ impl Publish {
 				}
 			};
 			let state = match next {
-				Ok(Some(_)) => moq_demand::MOQ_DEMAND_WANTED,
-				Ok(None) => moq_demand::MOQ_DEMAND_UNWANTED,
+				Ok(true) => moq_demand::MOQ_DEMAND_WANTED,
+				Ok(false) => moq_demand::MOQ_DEMAND_UNWANTED,
 				Err(moq_net::Error::Dropped) => return Ok(()),
 				Err(err) => return Err(err.into()),
 			};
@@ -922,9 +922,41 @@ impl Publish {
 		}
 	}
 
-	/// The group a demand watcher's subscribers want right now, until its terminal callback.
-	pub fn demand_wanted(&self, watcher: Id) -> Result<Option<u64>, Error> {
+	/// Whether anyone consumes a demand watcher's track right now, until its terminal callback.
+	pub fn demand_wanted(&self, watcher: Id) -> Result<bool, Error> {
 		Ok(self.demand.get(watcher).ok_or(Error::NotFound)?.demand.wanted())
+	}
+
+	/// Call `on_refresh` once a subscriber of a demand watcher's track asks for a new group:
+	/// [`moq_demand::MOQ_DEMAND_REFRESH`], or `0` once the watcher ended first, or negative once
+	/// the track aborted.
+	pub fn demand_refresh(&self, watcher: Id, on_refresh: OnStatus) -> Result<(), Error> {
+		let entry = self.demand.get(watcher).ok_or(Error::NotFound)?;
+		let demand = entry.demand.clone();
+		let alive = entry.alive.consume();
+		tokio::spawn(async move {
+			let res = crate::ffi::run(async move {
+				tokio::select! {
+					biased;
+					// The watcher's end first, so a cancelled wait never takes a later request.
+					// A track that aborted still reports why, read without waiting.
+					_ = alive.closed() => match demand.poll_closed(&kio::Waiter::noop()) {
+						std::task::Poll::Ready(Err(moq_net::Error::Dropped)) => Ok(0),
+						std::task::Poll::Ready(Err(err)) => Err(err.into()),
+						_ => Ok(0),
+					},
+					res = demand.refresh() => match res {
+						Ok(()) => Ok(moq_demand::MOQ_DEMAND_REFRESH as i32),
+						// The track ended without an abort, as the watcher reports it.
+						Err(moq_net::Error::Dropped) => Ok(0),
+						Err(err) => Err(err.into()),
+					},
+				}
+			})
+			.await;
+			on_refresh.call(res);
+		});
+		Ok(())
 	}
 
 	/// Stop a demand watcher. The task still delivers its terminal callback.
@@ -1024,12 +1056,6 @@ impl Publish {
 				Request::Track(request) => State::lock().publish.track_request.insert(*request)?,
 				Request::Datagram(request) => State::lock().publish.datagram_request.insert(request)?,
 				Request::Fill(fill) => {
-					// A lookup of a time owes no group, and a request names one: drop it
-					// unanswered, as a handler that can't resolve times does, so the reader
-					// falls back to the groups held.
-					let moq_net::track::Fill::Groups(fill) = fill else {
-						continue;
-					};
 					let mut serve = Box::pin(Self::serve_fill(callback, Arc::new(fill)));
 					fills.push(move |waiter: &kio::Waiter| waiter.poll_future(serve.as_mut()));
 					continue;
@@ -1089,6 +1115,22 @@ impl Publish {
 			children: children.clone(),
 		};
 		children.insert(&mut self.tracks, raw, Child::Track)
+	}
+
+	/// Take a track request to publish an encoder on, with the catalog of the broadcast it was
+	/// made on and that broadcast's children.
+	pub(crate) fn track_request_take(&mut self, request: Id) -> Result<Requested, Error> {
+		let TrackRequest {
+			broadcast,
+			children,
+			request,
+		} = self.track_request.remove(request).ok_or(Error::NotFound)?;
+		let catalog = self.catalog(broadcast)?.clone();
+		Ok(Requested {
+			request,
+			catalog,
+			children,
+		})
 	}
 
 	/// Accept a track request as an audio track, returning a media handle like [`Self::audio`].
@@ -1155,22 +1197,36 @@ impl Publish {
 	/// indices they have in the group rather than restarting at 0.
 	pub fn group_request_accept(&mut self, request: Id) -> Result<Id, Error> {
 		let request = self.group_request.remove(request).ok_or(Error::NotFound)?;
-		let group = request.fill.accept(request.start, None)?;
+		let group = request
+			.fill
+			.accept(request.start, None)?
+			.ok_or(moq_net::Error::Duplicate)?;
 		self.insert_group(group)
 	}
 
-	/// Reject a group request like [`Self::group_request_free`]; `error_code` is not delivered.
+	/// Refuse a group request, failing the readers waiting on it now as not found, so a later
+	/// reader asks again; `error_code` is not delivered. A reader's time start fails with it
+	/// until its ranges change, as serving it failed.
 	pub fn group_request_abort(&mut self, request: Id, _error_code: u16) -> Result<(), Error> {
-		self.group_request_free(request)
-	}
-
-	/// Drop a group request, failing the readers waiting on it as not found. The group is
-	/// refused rather than dropped, so a later reader asks again.
-	pub fn group_request_free(&mut self, request: Id) -> Result<(), Error> {
 		let request = self.group_request.remove(request).ok_or(Error::NotFound)?;
 		request
 			.fill
 			.refuse_groups(request.start..request.start + 1, moq_net::Error::NotFound);
+		Ok(())
+	}
+
+	/// Free a group request unanswered: refused as [`Self::group_request_abort`] refuses it,
+	/// except a reader's time start, which is dropped. A C handler knows its groups only by
+	/// key, so one lacking the time's key says no group starts there, and its reader starts at
+	/// the group below rather than failing.
+	pub fn group_request_free(&mut self, request: Id) -> Result<(), Error> {
+		let request = self.group_request.remove(request).ok_or(Error::NotFound)?;
+		let fill = &request.fill;
+		let groups = request.start..request.start + 1;
+		match fill.is_time_start() {
+			true => fill.drop_groups(groups),
+			false => fill.refuse_groups(groups, moq_net::Error::NotFound),
+		}
 		Ok(())
 	}
 
@@ -1179,11 +1235,16 @@ impl Publish {
 	/// No codec, container, or catalog framing. This is the moq-net primitive
 	/// for non-media tracks. Pair it with [`Self::video_config`] / [`Self::audio_config`]
 	/// if you want to describe the track in the catalog as well.
+	///
+	/// Errors with `Duplicate` while a live track holds the name, including one whose last
+	/// producer was released while read and whose request handler took its renewal. A renewal
+	/// still queued is served by this: with another `info`, its readers end with
+	/// `MalformedTrack` and the new track takes the name.
 	pub fn track(&mut self, broadcast: Id, name: &str, info: Option<moq_net::track::Info>) -> Result<Id, Error> {
 		let children = self.children(broadcast)?;
 		let broadcast = self.producer(broadcast)?;
 		let info = info.unwrap_or_default();
-		let track = broadcast.create_track(name, info)?;
+		let track = broadcast.create_track(name, info).ok_or(moq_net::Error::Duplicate)?;
 		let raw = Kept {
 			inner: track,
 			children: children.clone(),
@@ -1259,27 +1320,12 @@ impl Publish {
 		Ok(())
 	}
 
-	/// Abort a raw track with an application error code, but only while nobody wants it.
-	///
-	/// True once the track is closed and its handle released. False leaves both unchanged because
-	/// a reader holds the track.
-	pub fn track_abort_unwanted(&mut self, track: Id, error_code: u16) -> Result<bool, Error> {
-		let id = track;
-		let raw = self.tracks.get(id).ok_or(Error::TrackNotFound)?;
-		// The producer is a handle on the track, so the clone consumed here leaves the kept one
-		// serving when a reader wants it.
-		if raw
-			.inner
-			.clone()
-			.abort_unwanted(moq_net::Error::App(error_code))
-			.is_err()
-		{
-			return Ok(false);
-		}
-		if let Some(raw) = self.tracks.remove(id) {
-			raw.children.forget(Child::Track(id));
-		}
-		Ok(true)
+	/// Release a raw track without finishing or aborting it. Nobody wanting it, it ends cleanly;
+	/// a reader that still does is served by the broadcast's next request for the track.
+	pub fn track_free(&mut self, track: Id) -> Result<(), Error> {
+		let released = self.tracks.remove(track).ok_or(Error::TrackNotFound)?;
+		released.children.forget(Child::Track(track));
+		Ok(())
 	}
 
 	/// Create a track on a broadcast and hand it, with the broadcast's catalog, to `publish`, which
@@ -1298,8 +1344,11 @@ impl Publish {
 		let mut info = moq_net::track::Info::default()
 			.with_timescale(moq_net::Timescale::MILLI)
 			.with_compression(moq_net::track::Compression::Deflate);
-		info.refresh = refresh;
-		let track = broadcast.producer.create_track(name, info)?;
+		info.refresh = moq_net::track::Refresh::default().with_ratio(refresh);
+		let track = broadcast
+			.producer
+			.create_track(name, info)
+			.ok_or(moq_net::Error::Duplicate)?;
 		let producer = publish(&broadcast.catalog, track)?;
 		Ok(Data {
 			producer,
@@ -1546,6 +1595,18 @@ impl Publish {
 			.and_then(|group| group.inner.take())
 			.ok_or(Error::GroupNotFound)?;
 		group.finish()?;
+		Ok(())
+	}
+
+	/// Finish a raw group with its exclusive `end` in its track's timescale. No more frames can
+	/// be written.
+	pub fn group_finish_at(&mut self, group: Id, end: u64) -> Result<(), Error> {
+		let group = self
+			.groups
+			.remove(group)
+			.and_then(|group| group.inner.take())
+			.ok_or(Error::GroupNotFound)?;
+		group.finish_at(end)?;
 		Ok(())
 	}
 
@@ -1841,6 +1902,18 @@ struct DatagramRequest {
 	children: Children,
 }
 
+/// Refuse a container this build can read but not write, as a catalog does before it advertises a
+/// rendition, so no subscriber is told of frames the library can't produce.
+fn writable(container: &hang::catalog::Container, kind: moq_mux::container::Kind) -> Result<(), Error> {
+	// Every CMAF is writable, and building its wire would parse an init the caller vouches for.
+	if let hang::catalog::Container::Cmaf { .. } = container {
+		return Ok(());
+	}
+	let wire = moq_mux::catalog::hang::Container::new(container, kind)?;
+	moq_mux::container::Container::writable(&wire)
+		.map_err(|err| Error::UnsupportedConfig(format!("{container:?} container: {err}")))
+}
+
 struct DatagramDemand {
 	task: Task,
 	producer: moq_net::datagram::Producer,
@@ -1849,7 +1922,10 @@ struct DatagramDemand {
 impl Publish {
 	pub fn datagrams(&mut self, broadcast: Id, name: &str, info: moq_net::datagram::Info) -> Result<Id, Error> {
 		let children = self.children(broadcast)?;
-		let producer = self.producer(broadcast)?.create_datagrams(name, info)?;
+		let producer = self
+			.producer(broadcast)?
+			.create_datagrams(name, info)
+			.ok_or(moq_net::Error::Duplicate)?;
 		let entry = Datagrams {
 			producer,
 			children: children.clone(),

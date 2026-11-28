@@ -2,8 +2,8 @@
  * Sweep a reader's fill probes, and its hand-outs of live groups between them, over the received
  * stale runs it cannot trust, and the readers.
  */
-import { Duration } from "@moq/clock";
 import { Producer as BroadcastProducer } from "../src/broadcast.ts";
+import { defined } from "../src/defined.test-util.ts";
 import { hooks, staleHole } from "../src/internal.ts";
 import { Timestamp } from "../src/time.ts";
 
@@ -12,7 +12,7 @@ console.log("runs,readers,step_us");
 for (const runs of [250, 1000, 4000, 16000]) {
 	for (const readers of [1, 8]) {
 		const broadcast = new BroadcastProducer();
-		const track = broadcast.createTrack("video", { maxAge: null });
+		const track = defined(broadcast.createTrack("video", { maxAge: null }));
 		// 2 and 3 are read up front, so the only gaps any fill is asked for are the drops below.
 		for (const sequence of [2n, 3n]) {
 			const live = track.createGroup(sequence);
@@ -27,8 +27,7 @@ for (const runs of [250, 1000, 4000, 16000]) {
 		const subs = Array.from({ length: readers }, () =>
 			track.subscribe({
 				// Capped, so the upstream's verdicts, judged under an open range, settle none of them.
-				ranges: [{ start: { time: 2n }, end: { time: BigInt(8 + 2 * runs) - 1n } }],
-				delay: { max: Duration.millis(30_000) },
+				ranges: [{ start: 2n, end: BigInt(8 + 2 * runs) - 1n }],
 			}),
 		);
 		for (const sub of subs) {

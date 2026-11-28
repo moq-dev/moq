@@ -24,15 +24,28 @@ export class Consumer {
 }
 
 export interface ConsumerProps {
-	delay?: Signals.GetterInit<Net.Track.Delay>;
+	delay?: Signals.GetterInit<Delay>;
 	format: Format;
 	ordered?: Net.Track.Ordered;
-	playhead?: Playhead;
 	predecessor?: Consumer;
 	warmup?: Net.Clock.Duration;
 }
 
+export namespace Cts {
+	export class Format implements Format_1 {
+		constructor(config: AudioConfig | VideoConfig | "audio" | "video" | "data");
+		decode(frame: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
+		end(frame: Frame): Net.Clock.Duration | undefined;
+		readonly kind: "audio" | "video" | "data";
+	}
+}
+
 export const DELAY_MAX: Net.Clock.Duration;
+
+export interface Delay {
+	max?: Net.Clock.Duration | null;
+	min?: Net.Clock.Duration | null;
+}
 
 export interface Format {
 	decode(payload: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
@@ -46,6 +59,8 @@ export interface Frame {
 	payload: Uint8Array;
 	timestamp: Net.Clock.Duration;
 }
+
+export const JOIN: Net.Clock.Duration;
 
 export namespace Legacy {
 	export { BufferedRange };
@@ -64,6 +79,7 @@ export namespace Legacy {
 	export class Producer {
 		constructor(track: Net.Track.Producer, format: Legacy.Format);
 		abort(err: Error): void;
+		cut(end?: Net.Clock.Duration): void;
 		discontinuity(endpoint?: Net.Clock.Duration): void;
 		encode(data: Uint8Array | Legacy.Source, pts: Net.Clock.Duration, keyframe: boolean): void;
 		finish(): Legacy.Finished;
@@ -80,9 +96,13 @@ export * as Loc from "@moq/loc";
 
 export const MAX_AGE: Net.Clock.Duration;
 
-export interface Playhead {
-	readonly anchor: Signals.Getter<unknown>;
-	now(): Net.Clock.Duration | undefined;
+export namespace Raw {
+	export class Format implements Format_1 {
+		constructor(config: AudioConfig | VideoConfig | "audio" | "video" | "data");
+		decode(frame: Uint8Array, timestamp: Net.Time.Timestamp): Frame[];
+		end(frame: Frame): Net.Clock.Duration | undefined;
+		readonly kind: "audio" | "video" | "data";
+	}
 }
 
 export type Read = {
@@ -110,5 +130,9 @@ export type TrackInfoOptions = {
 
 export function mergeBufferedRanges(a: BufferedRanges, b: BufferedRanges): BufferedRanges;
 
+export function subscription(delay: Delay, subscription?: Net.Track.Subscription): Net.Track.Subscription;
+
 export function trackInfo(options: TrackInfoOptions): Net.Track.InfoInit;
+
+export function update(delay: Delay, current: Net.Track.Subscription, asked?: Net.Track.Subscription): Net.Track.Subscription;
 ```

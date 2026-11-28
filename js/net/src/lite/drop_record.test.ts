@@ -7,17 +7,19 @@ import { Duration, Elapsed, timeout } from "@moq/clock";
 import type { Manual } from "@moq/clock/test";
 import * as cache from "../cache.ts";
 import { accept, connect } from "../connection/index.ts";
+import { defined } from "../defined.test-util.ts";
 import { StreamCode, StreamError, toStreamCode } from "../error.ts";
 import { hooks, type Recv, staleHole } from "../internal.ts";
 import { createMockTransportPair, manual } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import type { Reader } from "../stream.ts";
+import { withMax } from "../subscription.test-util.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import type { Subscription, Subscriber as TrackSubscriber } from "../track.ts";
 import { wireOf } from "../wire.ts";
-import { SubscribeDrop, SubscribeSkip, SubscribeStart, SubscribeUpdate } from "./subscribe.ts";
-import { ALPN_06, ALPN_07_WIP, Version } from "./version.ts";
+import { SubscribeDrop, SubscribeStart, SubscribeUpdate } from "./subscribe.ts";
+import { ALPN_06, ALPN_07_WIP, hasSkip, Version } from "./version.ts";
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
@@ -30,6 +32,9 @@ type Hop = "up" | "down";
 // A SUBSCRIBE_DROP or SUBSCRIBE_SKIP a subscriber decoded, and on which hop.
 interface Heard {
 	hop: Hop;
+	// Heard on a subscription opened after the chain's two, such as a recovery: its drops refuse
+	// only the fills owing the groups then, and settle no copy's record.
+	recovery: boolean;
 	kind: "drop" | "skip";
 	start: bigint;
 	end: bigint;
@@ -43,7 +48,7 @@ interface Heard {
  * still in flight.
  */
 function tap() {
-	const hops = new Map<Reader, Hop>();
+	const hops = new Map<Reader, { hop: Hop; recovery: boolean }>();
 	const heard: Heard[] = [];
 	const updates: SubscribeUpdate[] = [];
 	const held: (() => void)[] = [];
@@ -51,27 +56,22 @@ function tap() {
 
 	const start = SubscribeStart.decode.bind(SubscribeStart);
 	spyOn(SubscribeStart, "decode").mockImplementation(async (r, version) => {
-		if (!hops.has(r)) hops.set(r, hops.size === 0 ? "up" : "down");
+		if (!hops.has(r)) hops.set(r, { hop: hops.size === 0 ? "up" : "down", recovery: hops.size >= 2 });
 		return start(r, version);
 	});
 	const drop = SubscribeDrop.decode.bind(SubscribeDrop);
 	spyOn(SubscribeDrop, "decode").mockImplementation(async (r, version) => {
 		const msg = await drop(r, version);
+		const isSkip = hasSkip(version) && msg.error === StreamCode.Skip;
 		const entry: Heard = {
-			hop: hops.get(r) ?? "down",
-			kind: "drop",
+			...(hops.get(r) ?? { hop: "down", recovery: true }),
+			kind: isSkip ? "skip" : "drop",
 			start: msg.start,
 			end: msg.end,
-			error: msg.error,
+			...(isSkip ? {} : { error: msg.error }),
 		};
 		heard.push(entry);
-		if (hold?.(entry)) await new Promise<void>((release) => held.push(release));
-		return msg;
-	});
-	const skip = SubscribeSkip.decode.bind(SubscribeSkip);
-	spyOn(SubscribeSkip, "decode").mockImplementation(async (r, version) => {
-		const msg = await skip(r, version);
-		heard.push({ hop: hops.get(r) ?? "down", kind: "skip", start: msg.start, end: msg.end });
+		if (!isSkip && hold?.(entry)) await new Promise<void>((release) => held.push(release));
 		return msg;
 	});
 	const update = SubscribeUpdate.decodeMaybe.bind(SubscribeUpdate);
@@ -133,7 +133,7 @@ async function chain(up: Version, down: Version) {
 		for await (const request of claim.requested()) request.serve(wireOf(ingest).consume(request.path));
 	})();
 	const broadcast = source.route(path).broadcast;
-	const track = broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null });
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	hooks.poolTrack(track, new cache.Pool({}));
 	const remote = wireOf(viewer).consume(path);
 
@@ -155,7 +155,7 @@ async function chain(up: Version, down: Version) {
 		/** Wait until the publisher's track has a subscriber through the relay. */
 		async reached() {
 			const demand = track.demand();
-			while (demand.wanted.peek() === undefined) await demand.wanted.changed();
+			while (!demand.wanted.peek()) await demand.wanted.changed();
 		},
 		async close() {
 			remote.close();
@@ -245,7 +245,7 @@ function groupsOf(rows: unknown[][]): unknown[] {
 		.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-const WIDE: Subscription = { delay: { max: null }, order: "ascending", ranges: [{ start: { time: 0n } }] };
+const WIDE: Subscription = withMax({ delay: { max: null }, order: "ascending", ranges: [{ start: 0n }] });
 
 // Groups 1 to 4 after group 0 at 0s: 1 and 2 end 3s and 4s behind the 6s edge, and 3 starts 3s
 // behind it, so a 1.5s budget gives up 1 and 2 and still takes 3.
@@ -261,8 +261,9 @@ function behindTheEdge(write: (key: bigint, millis: number) => void) {
 
 // Readers on the viewer while the publisher still holds groups 0 to 5 and the relay and the
 // viewer evicted all but group 5: `owed` subscribed before the eviction and read nothing, `fresh`
-// subscribes after it, and `widened` gave groups 1 and 2 up as stale and widens after it. Each
-// is filled through the relay and never told a group was dropped.
+// subscribes after it, and `widened` joined past the groups its max expired and widens to history
+// after it. Each is filled through the relay and never told a group was dropped. Mirrors the Rust
+// `a_relay_eviction_is_filled_by_range_for_every_reader`.
 async function relayEvicted(readers: ("owed" | "fresh" | "widened")[]): Promise<void> {
 	using clock = manual();
 	const wire = tap();
@@ -275,17 +276,12 @@ async function relayEvicted(readers: ("owed" | "fresh" | "widened")[]): Promise<
 	const read: unknown[][] = [];
 	for (let i = 0; i < 5; i++) read.push(settled(await next(first)));
 	expect(groupsOf(read)).toEqual([0n, 1n, 2n, 3n, 4n]);
-	// Half a second gives up groups 1 and 2 as stale, on the viewer alone. Group 0 is the
-	// reader's start or stale too, depending on which group reached it first.
-	const widened = chained.remote.track("video").subscribe({ delay: { max: Duration.millis(500) } });
+	// Half a second expires groups 0 to 2 behind the 4s edge, so the live join starts past them, at
+	// group 3, and names none of them dropped.
+	const widened = chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(500) } }));
 	const stale = await drain(clock, widened);
-	const given = stale.filter((row) => row[0] === "drop");
-	expect(given.every((row) => row[3] === StreamCode.Old && row[2] === (row[1] as bigint) + 1n)).toBe(true);
-	const givenUp = given.map((row) => row[1] as bigint);
-	expect(givenUp).toEqual(expect.arrayContaining([1n, 2n]));
-	const accounted = [...givenUp, ...(groupsOf(stale) as bigint[])];
-	expect(accounted.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))).toEqual([0n, 1n, 2n, 3n, 4n]);
-	expect(groupsOf(stale)).toEqual(expect.arrayContaining([3n, 4n]));
+	expect(stale.filter((row) => row[0] !== "group")).toEqual([]);
+	expect(groupsOf(stale)).toEqual([3n, 4n]);
 
 	// The relay and the viewer age out everything but the live edge; the publisher keeps it all.
 	await clock.advance(cache.DEFAULT_EXPIRY.add(Duration.millis(10_000)));
@@ -300,9 +296,10 @@ async function relayEvicted(readers: ("owed" | "fresh" | "widened")[]): Promise<
 		if (name === "owed") reader = owed;
 		else if (name === "fresh") reader = chained.remote.track("video").subscribe(WIDE);
 		else {
+			// History from group 0 replaces the join, so it takes every group it hasn't read.
 			reader = widened;
 			reader.update(WIDE);
-			expected = [...givenUp, 5n];
+			expected = [0n, 1n, 2n, 5n];
 		}
 		const rows = await drain(clock, reader);
 		expect(rows.filter((row) => row[0] !== "group")).toEqual([]);
@@ -320,23 +317,23 @@ async function relayEvicted(readers: ("owed" | "fresh" | "widened")[]): Promise<
 	await chained.close();
 }
 
-// Mirrors Rust `a_group_the_relay_evicted_is_filled_never_dropped` in
+// Mirrors Rust `a_relay_eviction_is_filled_by_range_for_every_reader` in
 // rs/moq-net/tests/integration/drop_record.rs.
 test("a group the relay evicted while the publisher holds it is filled for a new and an owed reader", () =>
 	relayEvicted(["fresh", "owed"]));
 
-// Mirrors Rust `a_group_the_relay_evicted_is_filled_never_dropped` in
+// Mirrors Rust `a_relay_eviction_is_filled_by_range_for_every_reader` in
 // rs/moq-net/tests/integration/drop_record.rs.
 test("a group the relay evicted while the publisher holds it is filled for a widened reader", () =>
 	relayEvicted(["widened"]));
 
-// Mirrors Rust `an_evicted_drop_is_forwarded_unchanged_and_never_reoffered` in
+// Mirrors Rust `an_origin_eviction_drop_is_forwarded_final` in
 // rs/moq-net/tests/integration/drop_record.rs.
 test("an origin's evicted drops cross the relay unchanged, and no update re-offers them", async () => {
 	using clock = manual();
 	const wire = tap();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07);
-	const reader = chained.remote.track("video").subscribe({ delay: { max: Duration.millis(2000) } });
+	const reader = chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(2000) } }));
 	await chained.reached();
 	const evicted = () => ({ error: new StreamError(StreamCode.Evicted, { message: "group evicted from the cache" }) });
 	chained.write(0n, 0);
@@ -362,9 +359,9 @@ test("an origin's evicted drops cross the relay unchanged, and no update re-offe
 
 	// A widening and a narrowing each reach the publisher, and neither drops nor offers them again.
 	const heard = wire.heard.length;
-	reader.update({ delay: { max: Duration.millis(60_000) } });
+	reader.update(withMax({ delay: { max: Duration.millis(60_000) } }));
 	await until(clock, () => wire.updates.length >= 2);
-	reader.update({ delay: { max: Duration.millis(1000) } });
+	reader.update(withMax({ delay: { max: Duration.millis(1000) } }));
 	await until(clock, () => wire.updates.length >= 4);
 	chained.track.finish();
 	expect(await drain(clock, reader)).toEqual([["done"]]);
@@ -383,7 +380,7 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 		using clock = manual();
 		const wire = tap();
 		const chained = await chain(Version.DRAFT_06, down);
-		const reader = chained.remote.track("video").subscribe({ delay: { max: Duration.millis(1500) } });
+		const reader = chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(1500) } }));
 		await chained.reached();
 		chained.write(0n, 0);
 		expect(settled(await next(reader))).toEqual(["group", 0n]);
@@ -402,7 +399,7 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 
 		// A widened reader and a new one each find groups 1 and 2 still dropped, though the
 		// publisher holds them.
-		reader.update({ delay: { max: null } });
+		reader.update(withMax({ delay: { max: null } }));
 		const fresh = chained.remote.track("video").subscribe(WIDE);
 		expect(groupsOf(await drain(clock, fresh))).toEqual([0n, 3n, 4n]);
 		expect(groupsOf(await drain(clock, reader))).toEqual([]);
@@ -411,7 +408,7 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 		fresh.close();
 		const heard = wire.heard.length;
 		const updates = wire.updates.length;
-		reader.update({ delay: { max: Duration.millis(500) } });
+		reader.update(withMax({ delay: { max: Duration.millis(500) } }));
 		await until(clock, () => wire.updates.length >= updates + 2);
 		await drain(clock, reader);
 		expect(wire.on("up", heard)).toEqual([]);
@@ -434,7 +431,9 @@ test("through a lite-06 upstream, a group reported dropped as it lands is fetche
 		if (key !== 7n) chained.write(key, Number(key) * 1000);
 	}
 	// Reaches groups 5 and up by media time.
-	const first = chained.remote.track("video").subscribe({ delay: { max: Duration.millis(3500) }, ranges: [{}] });
+	const first = chained.remote
+		.track("video")
+		.subscribe(withMax({ delay: { max: Duration.millis(3500) }, ranges: [{}] }));
 	await chained.reached();
 	expect(groupsOf(await drain(clock, first))).toEqual([5n, 6n, 8n, 9n]);
 
@@ -445,13 +444,16 @@ test("through a lite-06 upstream, a group reported dropped as it lands is fetche
 	chained.write(7n, 7000);
 	expect(groupsOf(await drain(clock, first))).toEqual([]);
 
-	// Reaches every group: the relay forwards the drop to the lite-07 viewer as a stale one, which
-	// holds only for a budget no wider than its own, so the widened reader fills 0 to 4 and 7 from
-	// the publisher, as a later reader does.
+	// The relay forwards the drop to the lite-07 viewer as a stale one, which holds only for a
+	// budget no wider than its own. Widening a lite-07 viewer's live join keeps where it started,
+	// past the groups the narrow max expired, so it takes back only the stale group above its
+	// start; a later reader reaches every group.
 	const all = [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n];
-	first.update({ delay: { max: Duration.millis(60_000) }, ranges: [{}] });
-	expect(groupsOf(await drain(clock, first))).toEqual([0n, 1n, 2n, 3n, 4n, 7n]);
-	const second = chained.remote.track("video").subscribe({ delay: { max: Duration.millis(60_000) }, ranges: [{}] });
+	first.update(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
+	expect(groupsOf(await drain(clock, first))).toEqual([7n]);
+	const second = chained.remote
+		.track("video")
+		.subscribe(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
 	expect(groupsOf(await drain(clock, second))).toEqual(all);
 
 	chained.track.finish();
@@ -460,6 +462,33 @@ test("through a lite-06 upstream, a group reported dropped as it lands is fetche
 
 	first.close();
 	second.close();
+	await chained.close();
+});
+
+// A wider newcomer through a relay already serving a narrow reader gets what it would through a
+// cold one, though the lite-06 upstream answered the narrow join's START first. Mirrors the Rust
+// `a_warm_relay_serves_a_wider_newcomer_what_a_cold_one_would`.
+test("through a lite-06 upstream, a warm relay serves a wider newcomer what a cold one would", async () => {
+	using clock = manual();
+	const chained = await chain(Version.DRAFT_06, Version.DRAFT_07);
+	// One group per second, so a max picks how far behind the 9s edge a join reaches.
+	for (let key = 0n; key < 10n; key++) chained.write(key, Number(key) * 1000);
+	const narrow = chained.remote
+		.track("video")
+		.subscribe(withMax({ delay: { max: Duration.millis(2500) }, ranges: [{}] }));
+	await chained.reached();
+	expect(groupsOf(await drain(clock, narrow))).toEqual([6n, 7n, 8n, 9n]);
+
+	const wide = chained.remote
+		.track("video")
+		.subscribe(withMax({ delay: { max: Duration.millis(6500) }, ranges: [{}] }));
+	expect(groupsOf(await drain(clock, wide))).toEqual([2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n]);
+	// The re-offered groups are stale for the narrow reader.
+	expect(groupsOf(await drain(clock, narrow))).toEqual([]);
+
+	chained.track.finish();
+	narrow.close();
+	wide.close();
 	await chained.close();
 });
 
@@ -473,7 +502,7 @@ async function lostRun(readers: ("wide" | "narrow")[]): Promise<void> {
 	using clock = manual();
 	const wire = tap();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07);
-	const reader = chained.remote.track("video").subscribe({ delay: { max: Duration.millis(1500) } });
+	const reader = chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(1500) } }));
 	await chained.reached();
 	chained.write(0n, 0);
 	expect(settled(await next(reader))).toEqual(["group", 0n]);
@@ -504,18 +533,28 @@ async function lostRun(readers: ("wide" | "narrow")[]): Promise<void> {
 			// Judged stale by its own budget while the viewer still holds the run. Once every hop forgot
 			// it, the relay recovers it with no max delay, as the Rust `Recovery` does, so the narrow
 			// reader takes the stale history: no hop still holds a newer group to judge it by.
-			const narrow = chained.remote.track("video").subscribe({
-				delay: { max: Duration.millis(1500) },
-				ranges: [{ start: { time: 1n } }],
-			});
+			const narrow = chained.remote.track("video").subscribe(
+				withMax({
+					delay: { max: Duration.millis(1500) },
+					ranges: [{ start: 1n }],
+				}),
+			);
 			expect(groupsOf(await drain(clock, narrow))).toEqual([1n, 2n, 3n, 4n, 5n]);
 			narrow.close();
 		}
 	}
 	// Nothing a narrow budget gave up is named dropped with anything but OLD on the wire, which
-	// would settle every reader, wide ones too.
+	// would settle every reader, wide ones too. A recovery stops a group no fill owes any more with
+	// CANCEL, which its publisher names back in a drop when the stop beats the stream's end: that
+	// drop settles nothing.
 	if (readers.includes("wide")) {
-		const final = wire.heard.slice(heard).filter((row) => row.kind !== "drop" || row.error !== StreamCode.Old);
+		const final = wire.heard
+			.slice(heard)
+			.filter(
+				(row) =>
+					row.kind !== "drop" ||
+					(row.error !== StreamCode.Old && !(row.recovery && row.error === StreamCode.Cancel)),
+			);
 		expect(final).toEqual([]);
 	}
 	expect(chained.ended()).toBe(false);
@@ -524,24 +563,20 @@ async function lostRun(readers: ("wide" | "narrow")[]): Promise<void> {
 	await chained.close();
 }
 
-// Mirrors Rust `a_shed_run_is_judged_or_filled_through_the_relay` in
-// rs/moq-net/tests/integration/drop_record.rs.
 test("a sequence whose run the relay forgot is judged by a narrow reader", () => lostRun(["narrow"]));
 
-// Mirrors Rust `a_shed_run_is_judged_or_filled_through_the_relay` in
-// rs/moq-net/tests/integration/drop_record.rs.
 test("a sequence whose run the relay forgot is filled for a wide reader", () => lostRun(["narrow", "wide"]));
 
 const BILLIONS = 1n << 40n;
 
-// Mirrors Rust `a_run_of_billions_settles_in_one_step` in
+// Mirrors Rust `a_huge_run_settles_in_one_step` in
 // rs/moq-net/tests/integration/drop_record.rs.
 test("a run of billions of sequences is settled by each reader in one step, dropped or skipped", async () => {
 	using clock = manual();
 	const wire = tap();
 	const chained = await chain(Version.DRAFT_07, Version.DRAFT_07);
-	const narrow = chained.remote.track("video").subscribe({ delay: { max: Duration.millis(1500) } });
-	const wide = chained.remote.track("video").subscribe({ delay: { max: null }, order: "ascending" });
+	const narrow = chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(1500) } }));
+	const wide = chained.remote.track("video").subscribe(withMax({ delay: { max: null }, order: "ascending" }));
 	await chained.reached();
 	chained.write(0n, 0);
 	for (const reader of [narrow, wide]) expect(settled(await next(reader))).toEqual(["group", 0n]);
@@ -559,26 +594,29 @@ test("a run of billions of sequences is settled by each reader in one step, drop
 			["group", 1n + 2n * BILLIONS],
 		]);
 	}
-	// The skip rides the GROUP above it, whose Previous Start passes over the run.
+	// Each run goes out as it was learned, as one message.
 	for (const hop of ["up", "down"] as const)
-		expect(wire.on(hop)).toEqual([["drop", 1n, 1n + BILLIONS, StreamCode.Cancel]]);
+		expect(wire.on(hop)).toEqual([
+			["drop", 1n, 1n + BILLIONS, StreamCode.Cancel],
+			["skip", 1n + BILLIONS, 1n + 2n * BILLIONS, undefined],
+		]);
 	expect(chained.fetches()).toEqual(before);
 
 	for (const reader of [narrow, wide]) reader.close();
 	await chained.close();
 });
 
-// Mirrors Rust `a_run_of_billions_settles_in_one_step` in
+// Mirrors Rust `a_huge_run_settles_in_one_step` in
 // rs/moq-net/tests/integration/drop_record.rs.
 for (const judged of ["unsettled by a widening", "forgotten by the relay"] as const) {
 	test(`a run of billions ${judged} is judged again in one step`, async () => {
 		using clock = manual();
 		const chained = await chain(Version.DRAFT_07, Version.DRAFT_07);
-		const reader = chained.remote.track("video").subscribe({ delay: { max: Duration.millis(1500) } });
+		const reader = chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(1500) } }));
 		// An unbounded reader keeps the relay's subscription unbounded too.
 		const wide =
 			judged === "forgotten by the relay"
-				? chained.remote.track("video").subscribe({ delay: { max: null } })
+				? chained.remote.track("video").subscribe(withMax({ delay: { max: null } }))
 				: undefined;
 		await chained.reached();
 		chained.write(0n, 0);
@@ -593,7 +631,7 @@ for (const judged of ["unsettled by a widening", "forgotten by the relay"] as co
 		if (wide) await drain(clock, wide);
 		const before = chained.fetches();
 
-		if (judged === "unsettled by a widening") reader.update({ delay: { max: null } });
+		if (judged === "unsettled by a widening") reader.update(withMax({ delay: { max: null } }));
 		else await clock.advance(cache.DEFAULT_EXPIRY.mul(2));
 		const after = await drain(clock, reader);
 		expect(after.length).toBeLessThanOrEqual(1);

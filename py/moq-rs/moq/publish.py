@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from moq_ffi import (
@@ -79,13 +78,21 @@ class GroupProducer:
         """
         self._inner.finish()
 
+    def finish_at(self, end: int) -> None:
+        """Close this group cleanly with its exclusive ``end`` in the track's timescale.
+
+        No other group may start before ``end``. The handle remains so :meth:`abort` can still
+        run.
+        """
+        self._inner.finish_at(end)
+
     def abort(self, error_code: int) -> None:
         """Abort this group with an application error code."""
         self._inner.abort(error_code)
 
 
 class TrackDemand:
-    """A watch-only handle to the group a published track's subscribers want next.
+    """A watch-only handle to whether a published track has subscribers, and when they ask for a new group.
 
     Returned by a producer's ``demand()``. Weak: holding it neither keeps the
     track open nor locks the producer, so a wait can park here while the
@@ -101,20 +108,28 @@ class TrackDemand:
         """The name of the track this watches."""
         return self._inner.name()
 
-    def wanted(self) -> int | None:
-        """The group subscribers want next, or None while nobody subscribes.
-
-        A value past the newest group asks for a new group now, typically a keyframe.
-        """
+    def wanted(self) -> bool:
+        """Whether anyone consumes the track: a subscription, fetch, or a group one of them is still reading."""
         return self._inner.wanted()
 
-    async def wanted_changed(self) -> int | None:
+    async def wanted_changed(self) -> bool:
         """Wait for ``wanted`` to change and return it. The first call returns at once.
 
-        End a track nobody wants with :meth:`TrackProducer.abort_unwanted`, which keeps it for
-        a reader that joined since.
+        End a track nobody wants by dropping every reference to its producer (``del producer``)
+        once this returns ``False``: a reader that joined since is served by the next request
+        for the track while a request handler is live.
         """
         return await self._inner.wanted_changed()
+
+    async def refresh(self) -> None:
+        """Wait until a subscriber asks for a new group.
+
+        That is the first group of a track with none, or a join judged by the track's
+        :class:`TrackRefresh` once its interval passed. Returns at once while the request is
+        pending, and the next group written answers it, so loop: wait here, then write a group
+        that starts with a keyframe or a snapshot.
+        """
+        await self._inner.refresh()
 
 
 class TrackProducer:
@@ -179,16 +194,6 @@ class TrackProducer:
         """Abort this track with an application error code."""
         self._inner.abort(error_code)
 
-    def abort_unwanted(self, error_code: int) -> bool:
-        """Abort this track with an application error code, but only while nobody wants it.
-
-        Call it once :meth:`TrackDemand.wanted_changed` returns ``None``. Returns ``True`` once
-        the track is closed, and ``False``, leaving the track open, when a reader joined since;
-        keep serving and wait for the next ``None`` on a fresh ``demand()``: one that already
-        returned ``None`` misses a reader that came and went, and waits on.
-        """
-        return self._inner.abort_unwanted(error_code)
-
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers.
 
@@ -220,7 +225,9 @@ class TrackRequest:
     def accept(self, info: TrackInfo | None = None) -> TrackProducer:
         """Accept the request as a raw track.
 
-        ``info`` fixes the track's timescale, priority, and cache; omit for defaults.
+        ``info`` fixes the track's timescale, priority, and cache; omit for defaults. A track asked
+        for again, because its producer was released while read, must be accepted with the info it
+        was published with: another ends the track, and the producer's writes raise.
         """
         return TrackProducer(self._inner.accept(_track_info(info)))
 
@@ -266,11 +273,6 @@ class Fill:
     def priority(self) -> int:
         """The most urgent delivery priority among the readers waiting on it."""
         return self._inner.priority()
-
-    @property
-    def max_delay(self) -> timedelta | None:
-        """The most tolerant age budget among its readers, ``None`` for the publisher's max age alone."""
-        return self._inner.max_delay()
 
     @property
     def order(self) -> MoqOrder:

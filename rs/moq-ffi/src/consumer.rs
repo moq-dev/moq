@@ -16,41 +16,44 @@ fn raw_frame(frame: moq_net::frame::Frame) -> MoqFrame {
 	}
 }
 
-/// How far behind the live edge a subscriber plays, mirroring [`moq_net::track::Delay`]: where
-/// it starts, and how late it may fall.
+/// How far behind the live edge a subscriber plays, mirroring [`moq_mux::container::Delay`]:
+/// where it starts, and how late it may fall.
 ///
-/// [`moq_subscription_defaults`] carries moq-net's default, zero for both. Uniffi can't default
-/// a duration, so Kotlin and Swift name both fields, the Python, Go, and Dart wrappers default
-/// an omitted one to zero, and a bare C or C++ record leaves both unset.
+/// [`moq_subscription_defaults`] carries moq-net's default: no `min` and a zero `max`. Uniffi
+/// can't default a duration, so Kotlin and Swift name both fields, the Python, Go, and Dart
+/// wrappers leave an omitted `min` unstated and default an omitted `max` to zero, and a bare C or
+/// C++ record leaves both unset.
 #[derive(Clone, Copy, Debug, uniffi::Record)]
 pub struct MoqDelay {
-	/// The target latency: the playout or jitter-buffer delay held behind the live edge, where
-	/// a cold join starts, and how long a media consumer waits for a missing group, or null to
-	/// leave it unstated. A media consumer starts an unstated minimum as zero and waits a
-	/// missing group for `max` instead (an audio decoder floors it at zero and waits only its
-	/// playout estimate, which can be larger), while the subscription keeps it unstated, so it
-	/// never pulls the aggregate across subscribers to zero, unless a catalog warmup or an
-	/// audio decoder's playout delay states one. moq-lite-07 sends it upstream. A `min`
-	/// past `max` starts and waits at `max`, since the publisher serves nothing older.
+	/// The target latency: the playout or jitter-buffer delay held behind the live edge, or null
+	/// to leave it unstated. A range with no start is a live join once this is stated, zero
+	/// included: it starts at the group containing the live edge minus `min`
+	/// ([`Start::Live`](moq_net::track::Start::Live)). Unstated, such a range joins `max` behind
+	/// the live edge, and is history from the oldest group when `max` is null too. A range with a
+	/// start ignores it, and a missing group is given up by `max` alone. A media consumer starts an unstated minimum as zero. moq-lite-07 sends each live join
+	/// upstream. A `min` past `max` starts a live join no further back than
+	/// the group covering the point `max` behind the live edge, since the publisher serves no
+	/// older group. An audio decoder refuses a `min` beyond the track's max age instead.
 	pub min: Option<Duration>,
-	/// How far a non-latest group may fall behind the live edge before it is skipped, or null
-	/// for no subscriber limit, leaving the publisher's max age alone to bound it. `0` skips
-	/// immediately; a larger value tolerates that much reordering. It bounds lateness only,
-	/// never the start.
+	/// How far a non-latest group may fall behind the live edge before it is skipped, and how
+	/// far newer media may run past a missing group before it is given up, or null for no
+	/// subscriber limit, leaving the publisher's max age alone to bound it. `0` skips immediately;
+	/// a larger value tolerates that much reordering. It bounds lateness only, never the start.
 	///
-	/// Enforced both by the publisher's cache (sent on the wire) and by any local buffering,
-	/// such as [`MoqMediaTrackConsumer`]'s jitter buffer. It caps every range.
+	/// Each live join carries it as its [`Start::Live`](moq_net::track::Start::Live) `max`, and
+	/// any local buffering, such as [`MoqMediaTrackConsumer`]'s jitter buffer, applies it too. A
+	/// range with a start is history, delivered in full whatever this is.
 	pub max: Option<Duration>,
 }
 
-impl From<MoqDelay> for moq_net::track::Delay {
+impl From<MoqDelay> for moq_mux::container::Delay {
 	fn from(delay: MoqDelay) -> Self {
 		Self::default().with_min(delay.min).with_max(delay.max)
 	}
 }
 
-impl From<moq_net::track::Delay> for MoqDelay {
-	fn from(delay: moq_net::track::Delay) -> Self {
+impl From<moq_mux::container::Delay> for MoqDelay {
+	fn from(delay: moq_mux::container::Delay) -> Self {
 		Self {
 			min: delay.min,
 			max: delay.max,
@@ -58,29 +61,25 @@ impl From<moq_net::track::Delay> for MoqDelay {
 	}
 }
 
-/// Subscriber-side delivery preferences, mirroring [`moq_net::track::Subscription`].
+/// Subscriber-side delivery preferences, mirroring [`moq_net::track::Subscription`] with its
+/// live joins stated as `delay.min`.
 ///
-/// Start from [`moq_subscription_defaults`] for moq-net's defaults (priority 0, a zero
-/// `delay`, everything still fresh, newest first) and change the fields you care about.
+/// Start from [`moq_subscription_defaults`] for moq-net's defaults (no `delay.min` and a zero
+/// `delay.max`, everything still fresh, one range at priority 0, newest first) and change the
+/// fields you care about.
 #[derive(Clone, uniffi::Record)]
 pub struct MoqSubscription {
-	/// Delivery priority; higher values preempt lower ones under bandwidth contention.
-	/// The default 0 is the midpoint.
-	#[uniffi(default = 0)]
-	pub priority: i8,
-	/// How far behind the live edge this subscriber plays: where a cold join starts, and how
-	/// late a non-latest group may fall before it is skipped.
+	/// How far behind the live edge this subscriber plays: where a range with no start begins,
+	/// and how late a non-latest group may fall before it is skipped.
 	pub delay: MoqDelay,
-	/// The spans of the track to deliver, or null for everything `delay.max` still
-	/// considers fresh. An empty list asks for nothing.
+	/// The spans of the track to deliver, or null for one range with no start, which `delay`
+	/// places: a live join `delay.min` behind the live edge, or everything `delay.max` still
+	/// considers fresh when `delay.min` is unstated. An empty list asks for nothing.
 	///
 	/// A request to the publisher, aggregated across every subscriber, and this
 	/// subscription's read filter: it reads only the groups its own ranges cover.
 	#[uniffi(default = None)]
 	pub ranges: Option<Vec<MoqRange>>,
-	/// Which pending group the publisher sends first, or null for newest first.
-	#[uniffi(default = None)]
-	pub order: Option<MoqOrder>,
 }
 
 /// A subscription with moq-net's defaults, which starts at the newest group and skips a
@@ -89,54 +88,51 @@ pub struct MoqSubscription {
 /// A null subscription argument means the same; build from this one to change a field.
 #[uniffi::export]
 pub fn moq_subscription_defaults() -> MoqSubscription {
-	let defaults = moq_net::track::Subscription::default();
 	MoqSubscription {
-		priority: defaults.priority,
-		delay: defaults.delay.into(),
+		delay: moq_mux::container::Delay::default().into(),
 		ranges: None,
-		order: None,
 	}
 }
 
-/// A span of a track to deliver: from `start` up to `end`, or onward when `end` is null.
+/// A span of a track to deliver, mirroring [`moq_net::track::Range`]: from the group containing
+/// `start` through the group containing `end`.
 ///
-/// A relative or time start is the first frame of its group, and a relative or time end
-/// includes its whole group. An absolute end is exclusive.
-#[derive(Clone, Copy, uniffi::Record)]
+/// Every start is the first frame of its group, and every end includes its whole group. A time
+/// names the group containing it, the newest one starting at or before it unless that group ended
+/// whole at or before the time, so a group's start names exactly it. A start in the pause past a
+/// whole group's end begins at the next group. Both are given [unscaled](MoqTimestamp::unscaled), in the track's
+/// timescale; a scaled one is refused with a timestamp mismatch until the bindings convert it.
+///
+/// Over a session older than moq-lite-07, a start between two groups reaches the publisher as
+/// the first group at or after it, missing the one containing it.
+#[derive(Clone, Copy, Default, uniffi::Record)]
 pub struct MoqRange {
-	/// Where delivery starts.
-	pub start: MoqAnchor,
-	/// Where delivery stops, or null to keep following the live edge.
+	/// Where delivery starts, or null for no start, which the subscription's [`MoqDelay`]
+	/// places: a stated `min` is a live join that far behind the live edge (zero is the latest
+	/// group), and an unstated one joins `max` behind it. A start is history: every group from it
+	/// on is delivered, bounded only by the publisher's max age.
 	#[uniffi(default = None)]
-	pub end: Option<MoqAnchor>,
+	pub start: Option<MoqTimestamp>,
+	/// Where delivery stops, including the group containing it, or null to keep following the
+	/// live edge.
+	#[uniffi(default = None)]
+	pub end: Option<MoqTimestamp>,
+	/// Delivery priority of this range's groups; higher values preempt lower ones under
+	/// bandwidth contention. The default 0 is the midpoint. Before moq-lite-07 the publisher
+	/// sends every range at the highest priority any range asks.
+	#[uniffi(default = 0)]
+	pub priority: i8,
+	/// Which of this range's groups comes first, as the publisher sends them and `recv_group`
+	/// returns those held, or null for newest first. Before moq-lite-07 the publisher sends
+	/// newest first whatever this asks, and `recv_group` returns those held in the order of the
+	/// subscription's highest-priority ranges.
+	#[uniffi(default = None)]
+	pub order: Option<MoqOrder>,
 }
 
-/// Where one end of a [`MoqRange`] falls, mirroring [`moq_net::track::Anchor`].
-#[derive(Clone, Copy, uniffi::Enum)]
-pub enum MoqAnchor {
-	/// The group starting here, delivered from its first frame.
-	Absolute {
-		/// The group's start, in its track's timescale, which names it.
-		group: u64,
-	},
-	/// The group this many before the latest, counting the groups held: `0` is the latest
-	/// group, and one counting back past every group held reaches back to the oldest.
-	Relative {
-		/// The number of groups back from the live edge.
-		groups: u64,
-	},
-	/// The group containing this time: the newest one starting at or before it.
-	Time {
-		/// The time in the track's timescale, given [unscaled](MoqTimestamp::unscaled). A scaled
-		/// one is refused with a timestamp mismatch until the bindings convert it.
-		timestamp: MoqTimestamp,
-	},
-	/// The oldest group still around, as far back as the max delay allows. A start only.
-	Oldest,
-}
-
-/// Which of a subscription's pending groups the publisher sends first, mirroring
-/// [`moq_net::track::Order`].
+/// Which of a range's groups comes first, as the publisher sends them and `recv_group` returns
+/// those held, mirroring [`moq_net::track::Order`]. Before moq-lite-07 the publisher
+/// sends newest first whatever this asks.
 #[derive(Clone, Copy, uniffi::Enum)]
 pub enum MoqOrder {
 	/// Oldest first, draining a backlog in start order.
@@ -145,45 +141,27 @@ pub enum MoqOrder {
 	Descending,
 }
 
-impl MoqAnchor {
-	/// This anchor as a start. A group is named by its start, so an absolute group names
-	/// that time. A time must be unscaled, in the track's timescale: the timescale is unknown
-	/// here, so a scaled one is refused rather than read in the wrong units.
-	fn start(self) -> Result<moq_net::track::Anchor, MoqError> {
-		use moq_net::track::Anchor;
-		Ok(match self {
-			Self::Oldest => Anchor::Oldest,
-			Self::Absolute { group } => Anchor::Time(group),
-			Self::Relative { groups } => Anchor::Relative(groups),
-			Self::Time { timestamp } => match timestamp.scale {
-				None => Anchor::Time(timestamp.value),
-				Some(_) => return Err(moq_net::Error::TimestampMismatch.into()),
-			},
-		})
-	}
-
-	/// This anchor as an end, or `None` for an absolute end at group 0, which holds nothing.
-	/// An absolute end is exclusive, so it ends with the group before it.
-	fn end(self) -> Result<Option<moq_net::track::Anchor>, MoqError> {
-		match self {
-			Self::Absolute { group } => Ok(group.checked_sub(1).map(moq_net::track::Anchor::Time)),
-			anchor => anchor.start().map(Some),
-		}
+/// A range's time as moq-net reads it. It must be unscaled, in the track's timescale: the
+/// timescale is unknown here, so a scaled one is refused rather than read in the wrong units.
+fn range_time(timestamp: MoqTimestamp) -> Result<u64, MoqError> {
+	match timestamp.scale {
+		None => Ok(timestamp.value),
+		Some(_) => Err(moq_net::Error::TimestampMismatch.into()),
 	}
 }
 
 impl MoqRange {
-	/// This range as moq-net reads it, or `None` when it holds nothing.
-	pub(crate) fn resolve(self) -> Result<Option<moq_net::track::Range>, MoqError> {
-		let start = self.start.start()?;
-		let end = match self.end {
-			Some(end) => match end.end()? {
-				Some(end) => Some(end),
-				None => return Ok(None),
+	/// This range as moq-net reads it.
+	pub(crate) fn resolve(self) -> Result<moq_net::track::Range, MoqError> {
+		Ok(moq_net::track::Range {
+			start: match self.start {
+				Some(start) => moq_net::track::Start::Time(range_time(start)?),
+				None => moq_net::track::Start::Oldest,
 			},
-			None => None,
-		};
-		Ok(Some(moq_net::track::Range { start, end }))
+			end: self.end.map(range_time).transpose()?,
+			priority: self.priority,
+			order: self.order.map_or_else(Default::default, Into::into),
+		})
 	}
 }
 
@@ -212,39 +190,37 @@ pub struct MoqFetchGroupOptions {
 	/// The default 0 is the midpoint.
 	#[uniffi(default = 0)]
 	pub priority: i8,
-	/// Maximum age behind the live edge; null uses the publisher's max age alone.
-	#[uniffi(default = None)]
-	pub max_delay: Option<Duration>,
 }
 
 impl From<MoqFetchGroupOptions> for moq_net::group::Fetch {
 	fn from(options: MoqFetchGroupOptions) -> Self {
-		let fetch = moq_net::group::Fetch::default().with_priority(options.priority);
-		match options.max_delay {
-			Some(max_delay) => fetch.with_max_delay(max_delay),
-			None => fetch,
-		}
+		moq_net::group::Fetch::default().with_priority(options.priority)
 	}
 }
 
-impl TryFrom<MoqSubscription> for moq_net::track::Subscription {
-	type Error = MoqError;
-
-	fn try_from(s: MoqSubscription) -> Result<Self, MoqError> {
-		let mut subscription = moq_net::track::Subscription::default()
-			.with_priority(s.priority)
-			.with_delay(s.delay.into());
-		if let Some(ranges) = s.ranges {
+impl MoqSubscription {
+	/// The subscription without its delay, each range with no start still from the oldest group,
+	/// and that delay, for a caller widening it before it subscribes.
+	pub(crate) fn resolve(self) -> Result<(moq_net::track::Subscription, moq_mux::container::Delay), MoqError> {
+		let mut subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
+		if let Some(ranges) = self.ranges {
 			let ranges = ranges
 				.into_iter()
 				.map(MoqRange::resolve)
 				.collect::<Result<Vec<_>, _>>()?;
-			subscription = subscription.with_ranges(ranges.into_iter().flatten());
+			subscription = subscription.with_ranges(ranges);
 		}
-		if let Some(order) = s.order {
-			subscription = subscription.with_order(order.into());
-		}
-		Ok(subscription)
+		Ok((subscription, self.delay.into()))
+	}
+}
+
+/// A stated `delay.min` joins each range with no start live that far behind the live edge.
+impl TryFrom<MoqSubscription> for moq_net::track::Subscription {
+	type Error = MoqError;
+
+	fn try_from(s: MoqSubscription) -> Result<Self, MoqError> {
+		let (subscription, delay) = s.resolve()?;
+		Ok(delay.subscription(subscription))
 	}
 }
 
@@ -293,12 +269,10 @@ impl MoqBroadcastConsumer {
 		&self.inner
 	}
 
-	/// Resolve a catalog rendition's `broadcast` reference to the broadcast serving its track,
-	/// refusing one proven to serve another stream than `instance`.
+	/// Resolve a catalog rendition's `broadcast` reference to the broadcast serving its track.
 	pub(crate) async fn resolve_inner(
 		&self,
 		reference: Option<&str>,
-		instance: Option<&str>,
 	) -> Result<moq_net::broadcast::Consumer, MoqError> {
 		self.driver
 			.watch(async {
@@ -307,11 +281,9 @@ impl MoqBroadcastConsumer {
 					.map(moq_net::path::Relative::new)
 					.transpose()
 					.map_err(moq_net::Error::from)?;
-				let instance: Option<moq_net::Instance> = instance.map(str::parse).transpose()?;
 
 				let Some(origin) = self.origin.clone() else {
-					// A standalone broadcast came through no route, so it has no instance to prove:
-					// the instance is best effort. Only its own broadcast resolves.
+					// A standalone broadcast has no sibling to name: only its own broadcast resolves.
 					return match reference.filter(|reference| !reference.is_empty()) {
 						None => Ok(self.inner.clone()),
 						Some(reference) => Err(MoqError::UnresolvableBroadcast {
@@ -320,10 +292,8 @@ impl MoqBroadcastConsumer {
 					};
 				};
 
-				// Even an empty reference goes through the source, which checks the instance against the
-				// catalog's own broadcast.
 				let source = moq_mux::Source::new(origin, self.inner.clone());
-				Ok(source.resolve(reference.as_ref(), instance.as_ref()).await?)
+				Ok(source.resolve(reference.as_ref()).await?)
 			})
 			.await
 	}
@@ -336,10 +306,8 @@ impl MoqBroadcastConsumer {
 	/// Resolve a catalog rendition to the broadcast serving its track.
 	///
 	/// The rendition's `broadcast` reference, absent or empty, names this broadcast; anything
-	/// else names a sibling relative to it (e.g. `./source`). Its `instance` is the stream the
-	/// reference names: a broadcast proven to serve another one fails with `Mux` instead of
-	/// resolving, while a route over a wire that carries no instance cannot prove one, so there
-	/// it is best effort. Call it on a rendition that carries a reference before [`Self::subscribe_track`] or
+	/// else names a sibling relative to it (e.g. `./source`). Call it on a rendition that
+	/// carries a reference before [`Self::subscribe_track`] or
 	/// [`Self::fetch_group`], which take the rendition's `track` (or its ID when unset) rather
 	/// than a rendition. The rendition-based consumers (`MoqMediaTrackConsumer::subscribe`,
 	/// `MoqMediaGroupConsumer::fetch`, `MoqVideoConsumer::subscribe`,
@@ -349,8 +317,8 @@ impl MoqBroadcastConsumer {
 	/// standalone broadcast has no sibling to name. A sibling nothing announces yet is waited for,
 	/// so a late one resolves once it is announced; cancel the call to give up on it.
 	pub async fn resolve(&self, rendition: MoqRendition) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
-		let (reference, instance, _, _) = rendition.into_parts();
-		let broadcast = self.resolve_inner(reference.as_deref(), instance.as_deref()).await?;
+		let (reference, _, _) = rendition.into_parts();
+		let broadcast = self.resolve_inner(reference.as_deref()).await?;
 		Ok(Arc::new(match self.origin.clone() {
 			Some(origin) => Self::routed(broadcast, origin, self.driver.clone()),
 			None => Self {
@@ -388,6 +356,27 @@ impl MoqBroadcastConsumer {
 				let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
 				let track = self.inner.track(&name)?.subscribe(subscription).await?;
 				Ok(Arc::new(MoqTrackConsumer::new(track, self.driver.clone())))
+			})
+			.await
+	}
+
+	/// Subscribe to a track's metadata by name: its groups and each frame's header, without the
+	/// payload.
+	///
+	/// A subscription of its own beside any [`Self::subscribe_track`] of the same track. Over
+	/// moq-lite-07 no payload crosses a hop for it; over an older version it rides the track's
+	/// payload subscription and drops the payload. To read the payload after all, subscribe to the
+	/// track from the group reached. `subscription` works as in [`Self::subscribe_track`].
+	pub async fn subscribe_meta(
+		&self,
+		name: String,
+		subscription: Option<MoqSubscription>,
+	) -> Result<Arc<MoqMetaConsumer>, MoqError> {
+		self.driver
+			.watch(async {
+				let subscription = subscription.map(moq_net::track::Subscription::try_from).transpose()?;
+				let track = self.inner.meta(&name)?.subscribe(subscription).await?;
+				Ok(Arc::new(MoqMetaConsumer::new(track, self.driver.clone())))
 			})
 			.await
 	}
@@ -512,13 +501,14 @@ impl TrackInner {
 					waiter.waker().wake_by_ref();
 					return Poll::Ready(Ok(Some(group)));
 				}
-				poll_group(&mut ordered.track, waiter).map(|r| r.map_err(Into::into))
+				// The bindings report no gaps, so a group the track gave up on is passed over.
+				ordered.track.poll_next_group(waiter).map_err(Into::into)
 			}
 			Err(e) => Poll::Ready(Err(e)),
 		}
 	}
 
-	/// The first frame of the next group in start order, skipping completed empty groups.
+	/// The first frame of the next group in start order, skipping completed empty and failed groups.
 	///
 	/// One poll does the whole step, so it never trusts a slot it filled on an earlier poll:
 	/// a group `next_group` took from `pending` in between is simply gone, and the wake it
@@ -532,7 +522,7 @@ impl TrackInner {
 		loop {
 			let group = match &mut ordered.pending {
 				Some(group) => group,
-				None => match ready!(poll_group(&mut ordered.track, waiter)) {
+				None => match ready!(ordered.track.poll_next_group(waiter)) {
 					Ok(Some(group)) => ordered.pending.insert(group),
 					Ok(None) => return Poll::Ready(Ok(None)),
 					Err(err) => return Poll::Ready(Err(err.into())),
@@ -543,9 +533,9 @@ impl TrackInner {
 			ordered.pending = None;
 			match result {
 				Ok(Some(frame)) => return Poll::Ready(Ok(Some(frame))),
-				// An empty group, or one that expired here or at a hop that reset it.
-				Ok(None) | Err(moq_net::Error::Old | moq_net::Error::Stream(moq_net::StreamError::Old)) => continue,
-				Err(err) => return Poll::Ready(Err(err.into())),
+				// An empty group, or a failed one, which is that group's gap: only the track's own
+				// end, from the next group read, ends this read.
+				Ok(None) | Err(_) => continue,
 			}
 		}
 	}
@@ -556,7 +546,7 @@ impl TrackInner {
 pub struct MoqTrackConsumer {
 	/// Reads poll in place without holding a lock across a wait.
 	reads: Polled<TrackInner>,
-	control: moq_net::track::Control,
+	pub(crate) control: moq_net::track::Control,
 	info: moq_net::track::Info,
 	/// The owner whose panic ends this track's reads, handed to every group and reader taken from it.
 	driver: Background,
@@ -609,7 +599,8 @@ impl MoqTrackConsumer {
 	///
 	/// Groups are returned as they arrive on the wire, which may be out of start
 	/// order (e.g. if a later group lands before an earlier one on a separate stream).
-	/// One that drifts further behind the live edge than the subscription's `delay.max`
+	/// Of the groups already held, it returns them in the subscription's group order:
+	/// newest first unless the subscription asks ascending. One that drifts further behind the live edge than the subscription's `delay.max`
 	/// is skipped, or ends its pending read if already returned; raise it to keep stalled groups.
 	///
 	/// The first call commits this track to arrival order: start-order reads
@@ -637,9 +628,10 @@ impl MoqTrackConsumer {
 	/// Read the first frame of the next group, including its timestamp.
 	///
 	/// Convenience for tracks using one-frame-per-group (like moq-boy's
-	/// status/command tracks). Completed empty groups are skipped. Returns `None`
-	/// only when the track ends. Cancelling one call keeps the current group so a
-	/// later `read_frame` or [`Self::next_group`] still sees it.
+	/// status/command tracks). Completed empty groups are skipped, and so is a group that
+	/// fails, which is that group's gap. Returns `None` only when the track ends, and an error
+	/// only when it ends with one. Cancelling one call keeps the current group so a later
+	/// `read_frame` or [`Self::next_group`] still sees it.
 	///
 	/// Shares the ordered cursor with [`Self::next_group`], committing the track
 	/// the same way.
@@ -655,16 +647,36 @@ impl MoqTrackConsumer {
 
 	/// Change this subscriber's delivery preferences.
 	///
+	/// A range with no start that the subscription already asks, with the same end, keeps the
+	/// live join it was subscribed with: a changed `delay.min` joins only the ranges it adds.
+	///
 	/// Silently ignored if the track already ended; the update is meaningless at
-	/// that point. Errors on a time anchor the track can't serve, leaving the
+	/// that point. Errors on a range time the track can't serve, leaving the
 	/// preferences as they were.
 	pub fn update(&self, subscription: MoqSubscription) -> Result<(), MoqError> {
-		let subscription: moq_net::track::Subscription = subscription.try_into()?;
+		let (subscription, delay) = subscription.resolve()?;
+		let subscription = delay.update(&self.control.subscription(), subscription);
 		match self.control.update(subscription) {
 			Ok(()) | Err(moq_net::Error::Closed) => {}
 			Err(err) => return Err(err.into()),
 		}
 		Ok(())
+	}
+
+	/// Ask the publisher for a group starting after the newest one this node holds, judged by
+	/// the track's [`MoqTrackRefresh`](crate::producer::MoqTrackRefresh), returning once the
+	/// request is sent.
+	///
+	/// It is sent once the newest group is old enough, when whatever serves the track reads
+	/// it: the session forwarding it upstream, or a local publisher waiting in
+	/// [`MoqTrackDemand::refresh`](crate::demand::MoqTrackDemand::refresh). Concurrent calls
+	/// share one request and all return when it is sent. Cancelling the call before then
+	/// withdraws its request. It returns at once when there is nothing to send: a track that
+	/// does not refresh, a ratio the newest group is under, a track with no group yet, or a
+	/// request already sent. It also returns when a newer group lands first. The new group
+	/// arrives through the normal reads, such as [`Self::next_group`].
+	pub async fn refresh(&self) -> Result<(), MoqError> {
+		crate::ffi::run(self.control.refresh()).await
 	}
 
 	/// Cancel all current and future reads.
@@ -734,17 +746,107 @@ impl MoqGroupConsumer {
 	}
 }
 
-/// The next group of an ordered read. The bindings report no gaps, so a group the track
-/// gave up on is passed over.
-fn poll_group(
-	track: &mut moq_net::track::Ordered,
-	waiter: &kio::Waiter,
-) -> Poll<Result<Option<moq_net::group::Consumer>, moq_net::Error>> {
-	loop {
-		match ready!(track.poll_next_group(waiter))? {
-			Some(moq_net::track::Item::Group(group)) => return Poll::Ready(Ok(Some(group))),
-			Some(moq_net::track::Item::Gap { .. }) => continue,
-			None => return Poll::Ready(Ok(None)),
+// ---- Metadata Consumer ----
+
+/// A metadata subscription: a track's groups, each frame as its header alone.
+#[derive(uniffi::Object)]
+pub struct MoqMetaConsumer {
+	reads: Polled<moq_net::meta::Subscriber>,
+	control: moq_net::track::Control,
+	info: moq_net::track::Info,
+	driver: Background,
+}
+
+impl MoqMetaConsumer {
+	pub(crate) fn new(track: moq_net::meta::Subscriber, driver: Background) -> Self {
+		let control = track.control();
+		let info = track.info().clone();
+		Self {
+			reads: Polled::new(track).supervised(driver.clone()),
+			control,
+			info,
+			driver,
 		}
+	}
+}
+
+#[uniffi::export]
+impl MoqMetaConsumer {
+	/// Return the next group in arrival order, as [`MoqTrackConsumer::recv_group`] does.
+	/// Returns `None` when the track ends.
+	pub async fn recv_group(&self) -> Result<Option<Arc<MoqMetaGroup>>, MoqError> {
+		let group = self
+			.reads
+			.wait(|track, waiter| Poll::Ready(Ok(ready!(track.poll_recv_group(waiter))?)))
+			.await?;
+		Ok(group.map(|group| Arc::new(MoqMetaGroup::new(group, self.driver.clone()))))
+	}
+
+	/// Return the publisher-side track properties learned during subscription.
+	pub fn info(&self) -> MoqTrackInfo {
+		MoqTrackInfo::from(&self.info)
+	}
+
+	/// Change this subscriber's delivery preferences, as [`MoqTrackConsumer::update`] does.
+	pub fn update(&self, subscription: MoqSubscription) -> Result<(), MoqError> {
+		let (subscription, delay) = subscription.resolve()?;
+		let subscription = delay.update(&self.control.subscription(), subscription);
+		match self.control.update(subscription) {
+			Ok(()) | Err(moq_net::Error::Closed) => {}
+			Err(err) => return Err(err.into()),
+		}
+		Ok(())
+	}
+
+	/// Cancel all current and future reads.
+	///
+	/// Terminal: the subscription is released here, not when the handle is.
+	pub fn cancel(&self) {
+		self.reads.cancel();
+	}
+}
+
+/// One group of a metadata subscription, read header by header.
+#[derive(uniffi::Object)]
+pub struct MoqMetaGroup {
+	start: u64,
+	reads: Polled<moq_net::meta::Group>,
+}
+
+impl MoqMetaGroup {
+	fn new(group: moq_net::meta::Group, driver: Background) -> Self {
+		Self {
+			start: group.start,
+			reads: Polled::new(group).supervised(driver),
+		}
+	}
+}
+
+#[uniffi::export]
+impl MoqMetaGroup {
+	/// The start of this group, in its track's timescale, which names it within the track.
+	pub fn start(&self) -> u64 {
+		self.start
+	}
+
+	/// Read the next frame's header: its declared size and timestamp, without its payload.
+	///
+	/// Returns `None` when the group ends.
+	pub async fn next_header(&self) -> Result<Option<MoqFrameHeader>, MoqError> {
+		let header = self
+			.reads
+			.wait(|group, waiter| Poll::Ready(Ok(ready!(group.poll_next_header(waiter))?)))
+			.await?;
+		Ok(header.map(|header| MoqFrameHeader {
+			size: header.size,
+			timestamp: header.timestamp.into(),
+		}))
+	}
+
+	/// Cancel all current and future reads.
+	///
+	/// Terminal: the group is released here, not when the handle is.
+	pub fn cancel(&self) {
+		self.reads.cancel();
 	}
 }

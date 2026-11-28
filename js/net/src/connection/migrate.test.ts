@@ -111,7 +111,7 @@ test("an empty GOAWAY migrates the follower to the replacement session", async (
 		expect(drained.closed).toBe(false);
 		expect(reload.status.peek()).toBe("connected");
 
-		// Without an instance the replacement route is a new publisher instance.
+		// Without an identity the replacement route is a new publisher identity.
 		// The follower follows it while the old session finishes draining.
 		await elapse(clock, () => watched.active.peek() !== undefined && watched.active.peek() !== served);
 		expect(watched.closed.peek()).toBeUndefined();
@@ -418,8 +418,8 @@ test("the connection's tokens ride every session across a GOAWAY", async () => {
 					const token = new TextDecoder().decode(request.token);
 					relay.tokens.push(token);
 					const issued = request.accept({
-						publish: new Path.Patterns([Path.Pattern.all()]),
-						subscribe: new Path.Patterns(),
+						publish: Path.Prefixes.all(),
+						subscribe: new Path.Prefixes(),
 					});
 					void issued.closed.then(() => relay.withdrawn.push(token));
 				}

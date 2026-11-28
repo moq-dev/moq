@@ -114,8 +114,24 @@ impl<S: poll::Session> poll::Session for Local<S> {
 		self.0.receive_window()
 	}
 
+	fn reliable_reset(&self) -> bool {
+		self.0.reliable_reset()
+	}
+
 	fn set_limits(&self, limits: moq::Limits) -> Result<(), moq::LimitsError> {
 		self.0.set_limits(limits)
+	}
+
+	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> Result<(), moq::KeepAliveError> {
+		self.0.set_keep_alive(keep_alive)
+	}
+
+	fn poll_liveness(
+		&self,
+		waiter: &kio::Waiter,
+		last: moq_net::transport::Liveness,
+	) -> Poll<moq_net::transport::Liveness> {
+		self.0.poll_liveness(waiter, last)
 	}
 }
 
@@ -128,7 +144,7 @@ impl<T: poll::SendStream> poll::SendStream for Local<T> {
 		self.0.offset()
 	}
 
-	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Self::Offset) -> Poll<Result<poll::Acked, Self::Error>> {
+	fn poll_acked(&self, waiter: &kio::Waiter, offset: &Self::Offset) -> Poll<Result<(), Self::Error>> {
 		self.0.poll_acked(waiter, offset)
 	}
 
@@ -156,6 +172,10 @@ impl<T: poll::SendStream> poll::SendStream for Local<T> {
 		self.0.reset(code)
 	}
 
+	fn reset_at(&mut self, offset: &Self::Offset, code: u32) {
+		self.0.reset_at(offset, code)
+	}
+
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
 		self.0.poll_closed(waiter)
 	}
@@ -174,6 +194,10 @@ impl<T: poll::RecvStream> poll::RecvStream for Local<T> {
 
 	fn set_priority(&mut self, priority: i64) {
 		self.0.set_priority(priority)
+	}
+
+	fn set_window(&mut self, window: u64) -> Option<u64> {
+		self.0.set_window(window)
 	}
 
 	fn stop(&mut self, code: u32) {

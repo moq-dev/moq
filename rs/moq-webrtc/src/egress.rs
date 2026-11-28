@@ -312,7 +312,6 @@ impl Rendition {
 		};
 		Target {
 			path: source.resolve_reference(config.broadcast()),
-			instance: config.instance().cloned(),
 			track: config.track(name).to_string(),
 		}
 	}
@@ -324,19 +323,37 @@ impl Rendition {
 
 		match &self {
 			Self::Audio(name, config) => {
-				let track = source
-					.subscribe_track(config.broadcast(), config.instance(), config.track(name))
-					.await?;
+				let track = subscribe_live(&source, config.broadcast(), config.track(name)).await?;
 				codec::Track::opus(track, config)
 			}
 			Self::Video(name, config) => {
-				let track = source
-					.subscribe_track(config.broadcast(), config.instance(), config.track(name))
-					.await?;
+				let track = subscribe_live(&source, config.broadcast(), config.track(name)).await?;
 				codec::Track::video(track, config)
 			}
 		}
 	}
+}
+
+/// How long a group may trail its successor before the publisher gives up on it. A live group
+/// finishes the instant the next starts, so a zero budget would reset each one just after its
+/// last frame went out and the transport would drop that unread tail.
+const MAX_DELAY: Duration = Duration::from_millis(100);
+
+/// Subscribe to a rendition's track with the [`MAX_DELAY`] budget, resolving its
+/// cross-broadcast reference (the catalog `broadcast` field).
+async fn subscribe_live(
+	source: &moq_mux::Source,
+	rel: Option<&moq_net::path::Relative>,
+	name: &str,
+) -> Result<moq_net::track::Subscriber> {
+	let broadcast = source.resolve(rel).await?;
+	let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+		moq_net::track::Start::Live {
+			min: Some(MAX_DELAY),
+			max: Some(MAX_DELAY),
+		},
+	)]);
+	Ok(broadcast.track(name)?.subscribe(subscription).await?)
 }
 
 /// The best [enabled](hang::catalog::Audio::enabled) Opus rendition that `source` can reach.
@@ -349,12 +366,11 @@ fn pick_audio<'a>(
 	})
 }
 
-/// The track a rendition reads: its broadcast's path, the publisher instance that broadcast
-/// must be, and the track's name there. A catalog update that changes it moves the rendition.
+/// The track a rendition reads: its broadcast's path and the track's name there. A catalog
+/// update that changes it moves the rendition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Target {
 	path: Option<moq_net::Path>,
-	instance: Option<moq_net::Instance>,
 	track: String,
 }
 
@@ -850,7 +866,7 @@ mod tests {
 	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Container> {
 		config.container = hang::catalog::Container::Legacy;
 		catalog
-			.modify()
+			.modify(catalog.next_timestamp())
 			.unwrap()
 			.video
 			.renditions
@@ -865,6 +881,7 @@ mod tests {
 	fn frame(millis: u64, payload: &'static [u8], keyframe: bool) -> moq_mux::container::Frame {
 		moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_millis(millis).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(payload),
 			keyframe,
 			duration: None,
@@ -906,7 +923,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, name: &str, enabled: bool| {
 			catalog
-				.modify()
+				.modify(catalog.next_timestamp())
 				.unwrap()
 				.video
 				.renditions
@@ -974,7 +991,7 @@ mod tests {
 			config.track = Some(track.to_string());
 			config.broadcast = broadcast.map(|rel| Relative::new(rel).unwrap());
 			catalog
-				.modify()
+				.modify(catalog.next_timestamp())
 				.unwrap()
 				.video
 				.renditions
@@ -1053,7 +1070,7 @@ mod tests {
 		assert_eq!(next(&mut writes).await, (Bytes::from_static(b"vp9-0"), 98));
 
 		catalog
-			.modify()
+			.modify(catalog.next_timestamp())
 			.unwrap()
 			.video
 			.renditions
@@ -1077,7 +1094,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, enabled: bool| {
 			catalog
-				.modify()
+				.modify(catalog.next_timestamp())
 				.unwrap()
 				.video
 				.renditions
@@ -1141,7 +1158,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, enabled: bool| {
 			catalog
-				.modify()
+				.modify(catalog.next_timestamp())
 				.unwrap()
 				.video
 				.renditions
@@ -1199,7 +1216,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, enabled: bool| {
 			catalog
-				.modify()
+				.modify(catalog.next_timestamp())
 				.unwrap()
 				.video
 				.renditions
@@ -1252,7 +1269,7 @@ mod tests {
 		let mut low = vp8(&mut broadcast, &mut catalog, "low", 360);
 		let set_enabled = |catalog: &mut moq_mux::catalog::Producer, name: &str, enabled: bool| {
 			catalog
-				.modify()
+				.modify(catalog.next_timestamp())
 				.unwrap()
 				.video
 				.renditions
@@ -1279,7 +1296,7 @@ mod tests {
 		idle(&mut writes).await;
 
 		{
-			let mut modify = catalog.modify().unwrap();
+			let mut modify = catalog.modify(catalog.next_timestamp()).unwrap();
 			for config in modify.video.renditions.values_mut() {
 				config.enabled = false;
 			}
@@ -1320,7 +1337,7 @@ mod tests {
 		config.coded_height = Some(1080);
 		config.broadcast = Some(Relative::new("./missing").unwrap());
 		catalog
-			.modify()
+			.modify(catalog.next_timestamp())
 			.unwrap()
 			.video
 			.renditions
@@ -1330,7 +1347,7 @@ mod tests {
 		assert_eq!(written(&mut writes).await.as_ref(), b"low-1");
 
 		catalog
-			.modify()
+			.modify(catalog.next_timestamp())
 			.unwrap()
 			.video
 			.renditions
@@ -1361,7 +1378,7 @@ mod tests {
 		drop(writes);
 		let mut demand = low.demand();
 		let unwanted = async {
-			while demand.wanted_changed().await?.is_some() {}
+			while demand.wanted_changed().await? {}
 			moq_net::Result::Ok(())
 		};
 		kio::clock::timeout(Duration::from_secs(1), unwanted)

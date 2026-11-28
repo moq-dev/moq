@@ -81,7 +81,8 @@ pub struct Catalog<E = ()> {
 
 	/// Application-defined root sections, flattened alongside the base catalog sections.
 	///
-	/// The root `version` is reserved: serializing fails if the extension names a member `version`.
+	/// The root `version` and every section name are reserved: serializing fails if the extension
+	/// names one.
 	pub ext: E,
 
 	/// The entries decoding skipped because a newer moq-hang draft defines them.
@@ -166,18 +167,23 @@ struct Wire<E> {
 	skipped: crate::catalog::Skipped,
 }
 
-/// Refuse an extension member named `version`: the root `version` is reserved for this
-/// specification, and a reader would refuse a catalog whose extension claimed a newer draft.
+/// The root members this specification defines: `version` and each [`Wire`] section.
+const RESERVED: [&str; 10] = [
+	"version", "video", "audio", "sync", "text", "json", "binary", "stats", "echo", "include",
+];
+
+/// Refuse an extension member the specification reserves. One beside a section would write a
+/// duplicate key that a reader resolves to either copy, and an extension `version` would claim a
+/// newer draft that a reader refuses.
 fn serialize_ext<E: Serialize, S: serde::Serializer>(ext: &E, serializer: S) -> std::result::Result<S::Ok, S::Error> {
 	use serde::ser::Error;
 
 	// Inspected as a `Value` but written from `ext` itself, which keeps its member order.
-	if serde_json::to_value(ext)
-		.map_err(S::Error::custom)?
-		.get("version")
-		.is_some()
-	{
-		return Err(S::Error::custom("catalog extension must not name a member `version`"));
+	let value = serde_json::to_value(ext).map_err(S::Error::custom)?;
+	if let Some(key) = RESERVED.into_iter().find(|key| value.get(key).is_some()) {
+		return Err(S::Error::custom(format!(
+			"catalog extension must not name the reserved member `{key}`"
+		)));
 	}
 	ext.serialize(serializer)
 }
@@ -321,7 +327,8 @@ impl Catalog<()> {
 	/// The subscription preferences used for the catalog track (high priority so
 	/// it preempts media tracks).
 	pub fn default_subscription() -> moq_net::track::Subscription {
-		moq_net::track::Subscription::default().with_priority(PRIORITY.catalog)
+		moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::default().with_priority(PRIORITY.catalog)])
 	}
 }
 
@@ -350,14 +357,34 @@ impl<E> Catalog<E> {
 		Ok(())
 	}
 
-	/// Copy the media sections into a catalog with no application extension.
+	/// Copy every section into a catalog with no application extension.
 	pub fn without_ext(&self) -> Catalog<()> {
+		// Destructured without `..`, so a new field fails to compile until it is carried over.
+		let Catalog {
+			video,
+			audio,
+			sync,
+			text,
+			json,
+			binary,
+			stats,
+			echo,
+			include,
+			ext: _,
+			skipped,
+		} = self;
 		Catalog {
-			video: self.video.clone(),
-			audio: self.audio.clone(),
-			sync: self.sync,
-			text: self.text.clone(),
-			..Default::default()
+			video: video.clone(),
+			audio: audio.clone(),
+			sync: *sync,
+			text: text.clone(),
+			json: json.clone(),
+			binary: binary.clone(),
+			stats: stats.clone(),
+			echo: echo.clone(),
+			include: include.clone(),
+			ext: (),
+			skipped: skipped.clone(),
 		}
 	}
 }
@@ -605,50 +632,9 @@ mod test {
 			r#"{"include":{"alice":null}}"#,
 			r#"{"include":{"alice":{}}}"#,
 			r#"{"include":{"alice":{"broadcast":42}}}"#,
-			r#"{"include":{"alice":{"broadcast":"./alice.hang","instance":""}}}"#,
 		] {
 			assert!(Catalog::<()>::from_str(bad).is_err(), "{bad} must be refused");
 		}
-	}
-
-	/// Every reference-bearing section carries an optional instance beside its `broadcast`.
-	#[test]
-	fn reference_instances_roundtrip_in_every_section() {
-		use crate::catalog::Reference;
-
-		const INSTANCE: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
-		let encoded = format!(
-			r#"{{
-				"include": {{"c": {{"broadcast": "./a", "instance": "{INSTANCE}"}}}},
-				"video": {{"renditions": {{"v": {{"broadcast": "./a", "instance": "{INSTANCE}", "codec": "avc1.64001f", "container": {{"kind": "legacy"}}}}}}}},
-				"audio": {{"renditions": {{"a": {{"broadcast": "./a", "instance": "{INSTANCE}", "codec": "opus", "sampleRate": 48000, "numberOfChannels": 2, "container": {{"kind": "legacy"}}}}}}}},
-				"text": {{"renditions": {{"t": {{"broadcast": "./a", "instance": "{INSTANCE}", "format": "vtt"}}}}}},
-				"json": {{"tracks": {{"j": {{"broadcast": "./a", "instance": "{INSTANCE}", "mode": "snapshot"}}}}}},
-				"binary": {{"tracks": {{"b": {{"broadcast": "./a", "instance": "{INSTANCE}", "mode": "snapshot"}}}}}}
-			}}"#
-		);
-		let catalog = Catalog::<()>::from_str(&encoded).unwrap();
-		let instance: moq_net::Instance = INSTANCE.parse().unwrap();
-		let references: [&dyn Reference; 5] = [
-			&catalog.video.renditions["v"],
-			&catalog.audio.renditions["a"],
-			&catalog.text.renditions["t"],
-			&catalog.json.tracks["j"],
-			&catalog.binary.tracks["b"],
-		];
-		for reference in references {
-			assert_eq!(reference.instance(), Some(&instance));
-		}
-		assert_eq!(catalog.include["c"].instance.as_ref(), Some(&instance));
-		assert_eq!(Catalog::<()>::from_str(&catalog.to_json().unwrap()).unwrap(), catalog);
-
-		// Omitted stays omitted, and an empty instance refuses the catalog.
-		assert!(!Catalog::<()>::default().to_json().unwrap().contains("instance"));
-		let encoded = encoded.replace(INSTANCE, "");
-		assert!(
-			Catalog::<()>::from_str(&encoded).is_err(),
-			"an empty instance must be refused"
-		);
 	}
 
 	#[test]
@@ -808,7 +794,6 @@ mod test {
 			VideoConfig {
 				broadcast: None,
 				track: None,
-				instance: None,
 				label: None,
 				codec: H264 {
 					profile: 0x64,
@@ -844,7 +829,6 @@ mod test {
 			AudioConfig {
 				broadcast: None,
 				track: None,
-				instance: None,
 				label: None,
 				codec: Opus,
 				sample_rate: 48_000,
@@ -1165,7 +1149,7 @@ mod test {
 		assert_eq!(catalog.sync.interval, Some(std::time::Duration::from_secs(2)));
 
 		// PTS 2000 ms lands 2s after the wall epoch, whatever the track timescale.
-		let expected = kio::clock::Wall::MOQ_EPOCH + std::time::Duration::from_millis(1_751_846_402_000);
+		let expected = moq_net::time::EPOCH + std::time::Duration::from_millis(1_751_846_402_000);
 		assert_eq!(
 			clock
 				.wall_clock(moq_net::Timestamp::from_millis(2000).unwrap())
@@ -1467,10 +1451,10 @@ mod test {
 		assert!(!catalog.ext.contains_key("version"));
 	}
 
-	/// An extension's own `version` would sit beside the computed one as a duplicate key, letting it
-	/// override what the catalog actually needs.
+	/// An extension member the specification reserves would sit beside the base member as a
+	/// duplicate key: an extension `version` could override what the catalog actually needs.
 	#[test]
-	fn an_extension_version_is_refused() {
+	fn an_extension_reserved_member_is_refused() {
 		#[derive(Serialize, Default)]
 		struct Ext {
 			version: u64,
@@ -1481,11 +1465,15 @@ mod test {
 			..Default::default()
 		};
 		let err = catalog.to_json().unwrap_err();
-		assert!(err.to_string().contains("must not name a member `version`"), "{err}");
+		assert!(err.to_string().contains("reserved member `version`"), "{err}");
 
-		let mut passthrough = Catalog::<serde_json::Map<String, serde_json::Value>>::default();
-		passthrough.ext.insert("version".into(), 3.into());
-		assert!(passthrough.to_json().is_err());
+		// Every section name too, which would otherwise sit beside the section as a duplicate key.
+		for key in RESERVED {
+			let mut passthrough = Catalog::<serde_json::Map<String, serde_json::Value>>::default();
+			passthrough.ext.insert(key.into(), serde_json::json!({}));
+			let err = passthrough.to_json().unwrap_err();
+			assert!(err.to_string().contains(&format!("`{key}`")), "{key}: {err}");
+		}
 
 		// Any other member still flattens beside the base sections.
 		let ok = Catalog {
@@ -1688,5 +1676,59 @@ mod test {
 		catalog.json.insert("chat", chat).unwrap();
 		let err = catalog.to_json().unwrap_err();
 		assert!(err.to_string().contains("must not carry a member `version`"), "{err}");
+	}
+
+	/// `without_ext` clears only the extension: every other field, including those a decoder fills,
+	/// survives the copy.
+	#[test]
+	fn without_ext_keeps_every_other_field() {
+		let mut catalog = Catalog::<serde_json::Map<String, serde_json::Value>> {
+			echo: Some(crate::catalog::Echo::new(moq_net::path::Relative::new("echo").unwrap())),
+			stats: Some(crate::catalog::Stats::new("stats")),
+			..Default::default()
+		};
+		catalog.ext.insert("app".into(), 1.into());
+		catalog.video.renditions.insert(
+			"video".into(),
+			VideoConfig::new(H264 {
+				profile: 0x64,
+				constraints: 0,
+				level: 0x28,
+				inline: false,
+			}),
+		);
+		catalog
+			.audio
+			.renditions
+			.insert("audio".into(), AudioConfig::new(Opus, 48_000, 2));
+		catalog.sync.interval = Some(std::time::Duration::from_secs(2));
+		catalog.json.insert("chat", JsonConfig::new(Mode::Stream)).unwrap();
+		catalog
+			.binary
+			.insert("blob", BinaryConfig::new(Mode::Snapshot))
+			.unwrap();
+		catalog.include.insert(
+			"other".into(),
+			crate::catalog::Include::new(moq_net::path::Relative::new("other").unwrap()),
+		);
+		catalog.skipped.video.insert("future".into(), 9);
+
+		let stripped = catalog.without_ext();
+		let expected = Catalog::<()> {
+			video: catalog.video.clone(),
+			audio: catalog.audio.clone(),
+			sync: catalog.sync,
+			text: catalog.text.clone(),
+			json: catalog.json.clone(),
+			binary: catalog.binary.clone(),
+			stats: catalog.stats.clone(),
+			echo: catalog.echo.clone(),
+			include: catalog.include.clone(),
+			ext: (),
+			skipped: catalog.skipped.clone(),
+		};
+		assert_eq!(stripped, expected);
+		assert!(!stripped.json.tracks.is_empty() && !stripped.skipped.video.is_empty());
+		assert!(stripped.stats.is_some() && stripped.echo.is_some() && !stripped.include.is_empty());
 	}
 }

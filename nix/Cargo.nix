@@ -220,6 +220,16 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
+    "moq-interop" = rec {
+      packageId = "moq-interop";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-interop";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
     "moq-json" = rec {
       packageId = "moq-json";
       build = internal.buildRustCrateWithFeatures {
@@ -304,6 +314,16 @@ rec {
       packageId = "moq-nvenc";
       build = internal.buildRustCrateWithFeatures {
         packageId = "moq-nvenc";
+      };
+
+      # Debug support which might change between releases.
+      # File a bug if you depend on any for non-debug work!
+      debug = internal.debugCrate { inherit packageId; };
+    };
+    "moq-opus" = rec {
+      packageId = "moq-opus";
+      build = internal.buildRustCrateWithFeatures {
+        packageId = "moq-opus";
       };
 
       # Debug support which might change between releases.
@@ -9764,9 +9784,9 @@ rec {
       };
       "form_urlencoded" = rec {
         crateName = "form_urlencoded";
-        version = "1.2.2";
+        version = "1.2.3";
         edition = "2018";
-        sha256 = "1kqzb2qn608rxl3dws04zahcklpplkd5r1vpabwga5l50d2v4k6b";
+        sha256 = "0vph40jb1qvkvl52aigslr0hvbg1dhiwdwaxg48i5yxgkqcqk95g";
         authors = [
           "The rust-url developers"
         ];
@@ -12047,7 +12067,10 @@ rec {
             "v1_28"
           ];
         };
-        resolvedDefaultFeatures = [ "default" ];
+        resolvedDefaultFeatures = [
+          "default"
+          "v1_16"
+        ];
       };
       "gstreamer-audio" = rec {
         crateName = "gstreamer-audio";
@@ -12318,6 +12341,120 @@ rec {
           "v1_30" = [ "v1_28" ];
         };
       };
+      "gstreamer-check" = rec {
+        crateName = "gstreamer-check";
+        version = "0.25.0";
+        edition = "2024";
+        sha256 = "1ismmx6kxdd27xhyrjbrqwld21mp62rpr0g0qq2h9hhjhhqhx85w";
+        libName = "gstreamer_check";
+        authors = [
+          "Sebastian Dröge <sebastian@centricular.com>"
+        ];
+        dependencies = [
+          {
+            name = "glib";
+            packageId = "glib";
+          }
+          {
+            name = "gstreamer";
+            packageId = "gstreamer";
+            rename = "gst";
+          }
+          {
+            name = "gstreamer-check-sys";
+            packageId = "gstreamer-check-sys";
+          }
+        ];
+        features = {
+          "v1_16" = [
+            "gst/v1_16"
+            "gstreamer-check-sys/v1_16"
+          ];
+          "v1_18" = [
+            "gst/v1_18"
+            "gstreamer-check-sys/v1_18"
+            "v1_16"
+          ];
+          "v1_20" = [
+            "gst/v1_20"
+            "gstreamer-check-sys/v1_20"
+            "v1_18"
+          ];
+          "v1_22" = [
+            "gst/v1_22"
+            "gstreamer-check-sys/v1_22"
+            "v1_20"
+          ];
+          "v1_24" = [
+            "gst/v1_24"
+            "gstreamer-check-sys/v1_24"
+            "v1_22"
+          ];
+          "v1_26" = [
+            "gst/v1_26"
+            "gstreamer-check-sys/v1_26"
+            "v1_24"
+          ];
+          "v1_28" = [
+            "gst/v1_28"
+            "gstreamer-check-sys/v1_28"
+            "v1_26"
+          ];
+          "v1_30" = [
+            "gst/v1_30"
+            "gstreamer-check-sys/v1_30"
+            "v1_28"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "v1_16"
+        ];
+      };
+      "gstreamer-check-sys" = rec {
+        crateName = "gstreamer-check-sys";
+        version = "0.25.4";
+        edition = "2024";
+        sha256 = "175y0w12qj68zi47ir4crb0994bxkr0i55vv0haqws46rc2a3vkv";
+        libName = "gstreamer_check_sys";
+        authors = [
+          "Sebastian Dröge <sebastian@centricular.com>"
+        ];
+        dependencies = [
+          {
+            name = "glib-sys";
+            packageId = "glib-sys";
+          }
+          {
+            name = "gobject-sys";
+            packageId = "gobject-sys";
+          }
+          {
+            name = "gstreamer-sys";
+            packageId = "gstreamer-sys";
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+          }
+        ];
+        buildDependencies = [
+          {
+            name = "system-deps";
+            packageId = "system-deps 9.0.0";
+          }
+        ];
+        features = {
+          "v1_18" = [ "v1_16" ];
+          "v1_20" = [ "v1_18" ];
+          "v1_22" = [ "v1_20" ];
+          "v1_24" = [ "v1_22" ];
+          "v1_26" = [ "v1_24" ];
+          "v1_28" = [ "v1_26" ];
+          "v1_30" = [ "v1_28" ];
+        };
+        resolvedDefaultFeatures = [ "v1_16" ];
+      };
       "gstreamer-sys" = rec {
         crateName = "gstreamer-sys";
         version = "0.25.4";
@@ -12362,6 +12499,7 @@ rec {
           "v1_28" = [ "v1_26" ];
           "v1_30" = [ "v1_28" ];
         };
+        resolvedDefaultFeatures = [ "v1_16" ];
       };
       "h2" = rec {
         crateName = "h2";
@@ -12624,11 +12762,6 @@ rec {
           {
             name = "thiserror";
             packageId = "thiserror 2.0.21";
-          }
-          {
-            name = "url";
-            packageId = "url";
-            features = [ "serde" ];
           }
         ];
         devDependencies = [
@@ -16068,11 +16201,24 @@ rec {
             name = "futures";
             packageId = "futures";
             optional = true;
+            usesDefaultFeatures = false;
+            features = [ "std" ];
           }
           {
             name = "kio-macros";
             packageId = "kio-macros";
             optional = true;
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            target =
+              { target, features }:
+              (
+                ("linux" == target."os" or null)
+                || ("android" == target."os" or null)
+                || ("apple" == target."vendor" or null)
+              );
           }
           {
             name = "rand";
@@ -16167,6 +16313,7 @@ rec {
           "default"
           "macros"
           "manual"
+          "model"
           "runtime"
           "serde"
           "sim"
@@ -16196,7 +16343,7 @@ rec {
           }
           {
             name = "syn";
-            packageId = "syn 2.0.119";
+            packageId = "syn 3.0.6";
             features = [
               "full"
               "visit-mut"
@@ -17848,10 +17995,6 @@ rec {
         ];
         dependencies = [
           {
-            name = "bitstream-io";
-            packageId = "bitstream-io 4.10.0";
-          }
-          {
             name = "block2";
             packageId = "block2 0.6.2";
             optional = true;
@@ -17894,6 +18037,10 @@ rec {
             packageId = "moq-net";
           }
           {
+            name = "moq-opus";
+            packageId = "moq-opus";
+          }
+          {
             name = "objc2";
             packageId = "objc2 0.6.5";
             optional = true;
@@ -17919,6 +18066,7 @@ rec {
             features = [
               "CMSampleBuffer"
               "CMBlockBuffer"
+              "CMFormatDescription"
               "CMSync"
               "objc2-core-audio-types"
             ];
@@ -17983,10 +18131,6 @@ rec {
             name = "tracing";
             packageId = "tracing";
             optional = true;
-          }
-          {
-            name = "unsafe-libopus";
-            packageId = "unsafe-libopus";
           }
         ];
         devDependencies = [
@@ -18797,10 +18941,6 @@ rec {
             target = { target, features }: (target."unix" or false);
           }
           {
-            name = "moq-audio";
-            packageId = "moq-audio";
-          }
-          {
             name = "moq-relay";
             packageId = "moq-relay";
             usesDefaultFeatures = false;
@@ -19249,6 +19389,11 @@ rec {
         ];
         devDependencies = [
           {
+            name = "kio";
+            packageId = "kio";
+            features = [ "manual" ];
+          }
+          {
             name = "libc";
             packageId = "libc";
             target = { target, features }: (target."unix" or false);
@@ -19383,6 +19528,12 @@ rec {
           {
             name = "futures";
             packageId = "futures";
+          }
+          {
+            name = "gstreamer-check";
+            packageId = "gstreamer-check";
+            rename = "gst-check";
+            features = [ "v1_16" ];
           }
           {
             name = "moq-audio";
@@ -19606,6 +19757,83 @@ rec {
           "server"
         ];
       };
+      "moq-interop" = rec {
+        crateName = "moq-interop";
+        version = "0.0.0";
+        edition = "2024";
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../rs/moq-interop;
+        };
+        dependencies = [
+          {
+            name = "anyhow";
+            packageId = "anyhow";
+          }
+          {
+            name = "bytes";
+            packageId = "bytes";
+          }
+          {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
+            name = "hang";
+            packageId = "hang";
+            features = [ "async" ];
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "runtime" ];
+          }
+          {
+            name = "moq-audio";
+            packageId = "moq-audio";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "moq-json";
+            packageId = "moq-json";
+            features = [ "async" ];
+          }
+          {
+            name = "moq-mux";
+            packageId = "moq-mux";
+            features = [ "async" ];
+          }
+          {
+            name = "moq-net";
+            packageId = "moq-net";
+          }
+          {
+            name = "moq-tokio";
+            packageId = "moq-tokio";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "serde_json";
+            packageId = "serde_json";
+          }
+          {
+            name = "tokio";
+            packageId = "tokio";
+            features = [ "full" ];
+          }
+          {
+            name = "url";
+            packageId = "url";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "workspace-hack";
+            packageId = "workspace-hack";
+          }
+        ];
+
+      };
       "moq-json" = rec {
         crateName = "moq-json";
         version = "0.5.8";
@@ -19686,6 +19914,11 @@ rec {
               "std"
               "handle-panics"
             ];
+          }
+          {
+            name = "serde_json";
+            packageId = "serde_json";
+            features = [ "raw_value" ];
           }
           {
             name = "workspace-hack";
@@ -19901,10 +20134,6 @@ rec {
             packageId = "tracing";
           }
           {
-            name = "url";
-            packageId = "url";
-          }
-          {
             name = "webm-iterable";
             packageId = "webm-iterable";
           }
@@ -19918,6 +20147,11 @@ rec {
             name = "bench-harness";
             packageId = "bench-harness";
             rename = "criterion";
+          }
+          {
+            name = "block2";
+            packageId = "block2 0.6.2";
+            target = { target, features }: ("macos" == target."os" or null);
           }
           {
             name = "futures";
@@ -19948,6 +20182,17 @@ rec {
             name = "moq-net";
             packageId = "moq-net";
             features = [ "fuzz" ];
+          }
+          {
+            name = "objc2-av-foundation";
+            packageId = "objc2-av-foundation";
+            target = { target, features }: ("macos" == target."os" or null);
+            features = [ "objc2-core-media" ];
+          }
+          {
+            name = "objc2-foundation";
+            packageId = "objc2-foundation 0.3.2";
+            target = { target, features }: ("macos" == target."os" or null);
           }
           {
             name = "proptest";
@@ -20157,6 +20402,7 @@ rec {
           {
             name = "moq-net";
             packageId = "moq-net";
+            usesDefaultFeatures = false;
             features = [
               "relay"
               "test-support"
@@ -20368,6 +20614,49 @@ rec {
         ];
 
       };
+      "moq-opus" = rec {
+        crateName = "moq-opus";
+        version = "0.1.0";
+        edition = "2021";
+        src = lib.cleanSourceWith {
+          filter = sourceFilter;
+          src = ../rs/moq-opus;
+        };
+        libName = "moq_opus";
+        dependencies = [
+          {
+            name = "arrayref";
+            packageId = "arrayref";
+          }
+          {
+            name = "hex";
+            packageId = "hex";
+            optional = true;
+          }
+          {
+            name = "num-complex";
+            packageId = "num-complex";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
+          }
+        ];
+        devDependencies = [
+          {
+            name = "workspace-hack";
+            packageId = "workspace-hack";
+          }
+        ];
+        features = {
+          "ent-dump" = [ "dep:hex" ];
+        };
+        resolvedDefaultFeatures = [ "ent-dump" ];
+      };
       "moq-pattern" = rec {
         crateName = "moq-pattern";
         version = "0.1.2";
@@ -20542,7 +20831,10 @@ rec {
           {
             name = "moq-quic";
             packageId = "moq-quic";
-            features = [ "lab" ];
+            features = [
+              "lab"
+              "_quiesce"
+            ];
           }
           {
             name = "proptest";
@@ -20593,6 +20885,7 @@ rec {
           "lab" = [ "moq-congestion/lab" ];
         };
         resolvedDefaultFeatures = [
+          "_quiesce"
           "default"
           "fuzz"
           "lab"
@@ -21607,6 +21900,11 @@ rec {
         ];
         devDependencies = [
           {
+            name = "hang";
+            packageId = "hang";
+            features = [ "async" ];
+          }
+          {
             name = "kio";
             packageId = "kio";
             features = [ "runtime" ];
@@ -21824,6 +22122,7 @@ rec {
             name = "moq-quic";
             packageId = "moq-quic";
             usesDefaultFeatures = false;
+            features = [ "_quiesce" ];
           }
           {
             name = "moq-sock";
@@ -21999,7 +22298,10 @@ rec {
           {
             name = "kio";
             packageId = "kio";
-            features = [ "sim" ];
+            features = [
+              "manual"
+              "sim"
+            ];
           }
           {
             name = "moq-congestion";
@@ -22041,6 +22343,10 @@ rec {
             packageId = "rind-rustls";
           }
           {
+            name = "serde_json";
+            packageId = "serde_json";
+          }
+          {
             name = "socket2";
             packageId = "socket2 0.6.5";
             features = [ "all" ];
@@ -22048,6 +22354,10 @@ rec {
           {
             name = "tempfile";
             packageId = "tempfile";
+          }
+          {
+            name = "test-env";
+            packageId = "test-env";
           }
           {
             name = "tokio";
@@ -22115,6 +22425,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "async" ];
+          }
+          {
+            name = "moq-json";
+            packageId = "moq-json";
           }
           {
             name = "moq-mux";
@@ -22305,6 +22619,7 @@ rec {
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: ("linux" == target."os" or null);
+            features = [ "_quiesce" ];
           }
           {
             name = "moq-sock";
@@ -27134,6 +27449,24 @@ rec {
             ];
           }
           {
+            name = "objc2-core-media";
+            packageId = "objc2-core-media";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [
+              "CMBase"
+              "CMFormatDescription"
+              "CMSampleBuffer"
+              "CMSync"
+              "CMTag"
+              "CMTagCollection"
+              "CMTaggedBufferGroup"
+              "CMTime"
+              "CMTimeRange"
+              "objc2"
+            ];
+          }
+          {
             name = "objc2-core-video";
             packageId = "objc2-core-video";
             optional = true;
@@ -28079,6 +28412,7 @@ rec {
           "objc2-core-foundation"
           "objc2-core-graphics"
           "objc2-core-image"
+          "objc2-core-media"
           "objc2-core-video"
           "objc2-image-io"
           "objc2-media-toolbox"
@@ -39753,8 +40087,8 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "rustls-native-certs";
-            packageId = "rustls-native-certs";
+            name = "rustls-platform-verifier";
+            packageId = "rustls-platform-verifier";
           }
           {
             name = "thiserror";
@@ -39777,7 +40111,7 @@ rec {
             features = [
               "connect"
               "handshake"
-              "rustls-tls-native-roots"
+              "__rustls-tls"
             ];
           }
           {
@@ -49528,11 +49862,6 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "rustls-native-certs";
-            packageId = "rustls-native-certs";
-            optional = true;
-          }
-          {
             name = "rustls-pki-types";
             packageId = "rustls-pki-types";
             optional = true;
@@ -49623,9 +49952,7 @@ rec {
           "default"
           "handshake"
           "rustls"
-          "rustls-native-certs"
           "rustls-pki-types"
-          "rustls-tls-native-roots"
           "stream"
           "tokio-rustls"
         ];
@@ -51441,9 +51768,9 @@ rec {
       };
       "trybuild" = rec {
         crateName = "trybuild";
-        version = "1.0.122";
+        version = "1.0.125";
         edition = "2024";
-        sha256 = "1f0i7hi6dj1abh0j31gjsgr8kdl0rhh1f11j46zkyf84sy99rnv2";
+        sha256 = "0ic282cy8pb39f3vrm3isdnzlj02y7sfi454xqg8zlhlxsab8f4q";
         authors = [
           "David Tolnay <dtolnay@gmail.com>"
         ];
@@ -51791,34 +52118,6 @@ rec {
         };
         resolvedDefaultFeatures = [ "cli" ];
       };
-      "unsafe-libopus" = rec {
-        crateName = "unsafe-libopus";
-        version = "0.2.0";
-        edition = "2021";
-        sha256 = "0wzbfqirg86cmfx79izc1rili2c7if65q8bv7hs11janfa740my7";
-        libName = "unsafe_libopus";
-        authors = [
-          "DCNick3"
-        ];
-        dependencies = [
-          {
-            name = "arrayref";
-            packageId = "arrayref";
-          }
-          {
-            name = "num-complex";
-            packageId = "num-complex";
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
-        ];
-        features = {
-          "ent-dump" = [ "hex" ];
-          "hex" = [ "dep:hex" ];
-        };
-      };
       "untrusted" = rec {
         crateName = "untrusted";
         version = "0.9.0";
@@ -51831,9 +52130,9 @@ rec {
       };
       "url" = rec {
         crateName = "url";
-        version = "2.5.8";
+        version = "2.5.9";
         edition = "2018";
-        sha256 = "1v8f7nx3hpr1qh76if0a04sj08k86amsq4h8cvpw6wvk76jahrzz";
+        sha256 = "06ivkcv3ljdrp34vlr8n2byyzk7m43q4r3g8ggqhwb5lgd0d437h";
         authors = [
           "The rust-url developers"
         ];
@@ -59397,6 +59696,10 @@ rec {
             features = [ "tokio" ];
           }
           {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
             name = "futures-channel";
             packageId = "futures-channel";
             features = [ "sink" ];
@@ -59733,6 +60036,15 @@ rec {
             features = [ "i128" ];
           }
           {
+            name = "num-rational";
+            packageId = "num-rational";
+            usesDefaultFeatures = false;
+            features = [
+              "num-bigint-std"
+              "std"
+            ];
+          }
+          {
             name = "num-traits";
             packageId = "num-traits";
             features = [ "i128" ];
@@ -59771,6 +60083,12 @@ rec {
             target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
+            name = "objc2-av-foundation";
+            packageId = "objc2-av-foundation";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "objc2-core-media" ];
+          }
+          {
             name = "objc2-core-audio";
             packageId = "objc2-core-audio";
             usesDefaultFeatures = false;
@@ -59798,6 +60116,11 @@ rec {
           {
             name = "objc2-core-graphics";
             packageId = "objc2-core-graphics";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+          }
+          {
+            name = "objc2-core-media";
+            packageId = "objc2-core-media";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
@@ -60015,11 +60338,6 @@ rec {
             ];
           }
           {
-            name = "security-framework-sys";
-            packageId = "security-framework-sys";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
             name = "semver";
             packageId = "semver";
             features = [ "serde" ];
@@ -60178,7 +60496,7 @@ rec {
           {
             name = "tokio-tungstenite";
             packageId = "tokio-tungstenite";
-            features = [ "rustls-tls-native-roots" ];
+            features = [ "__rustls-tls" ];
           }
           {
             name = "tokio-util";
@@ -60481,13 +60799,10 @@ rec {
               "Win32_NetworkManagement_IpHelper"
               "Win32_NetworkManagement_Ndis"
               "Win32_Networking_WinSock"
-              "Win32_Security_Authentication_Identity"
-              "Win32_Security_Credentials"
               "Win32_Security_Cryptography"
               "Win32_Storage_FileSystem"
               "Win32_System_Console"
               "Win32_System_IO"
-              "Win32_System_LibraryLoader"
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"
@@ -60849,6 +61164,10 @@ rec {
             features = [ "tokio" ];
           }
           {
+            name = "futures";
+            packageId = "futures";
+          }
+          {
             name = "futures-channel";
             packageId = "futures-channel";
             features = [ "sink" ];
@@ -61185,6 +61504,15 @@ rec {
             features = [ "i128" ];
           }
           {
+            name = "num-rational";
+            packageId = "num-rational";
+            usesDefaultFeatures = false;
+            features = [
+              "num-bigint-std"
+              "std"
+            ];
+          }
+          {
             name = "num-traits";
             packageId = "num-traits";
             features = [ "i128" ];
@@ -61223,6 +61551,12 @@ rec {
             target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
+            name = "objc2-av-foundation";
+            packageId = "objc2-av-foundation";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "objc2-core-media" ];
+          }
+          {
             name = "objc2-core-audio";
             packageId = "objc2-core-audio";
             usesDefaultFeatures = false;
@@ -61250,6 +61584,11 @@ rec {
           {
             name = "objc2-core-graphics";
             packageId = "objc2-core-graphics";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+          }
+          {
+            name = "objc2-core-media";
+            packageId = "objc2-core-media";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
           }
           {
@@ -61455,11 +61794,6 @@ rec {
             ];
           }
           {
-            name = "security-framework-sys";
-            packageId = "security-framework-sys";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
             name = "semver";
             packageId = "semver";
             features = [ "serde" ];
@@ -61616,7 +61950,7 @@ rec {
           {
             name = "tokio-tungstenite";
             packageId = "tokio-tungstenite";
-            features = [ "rustls-tls-native-roots" ];
+            features = [ "__rustls-tls" ];
           }
           {
             name = "tokio-util";
@@ -61919,13 +62253,10 @@ rec {
               "Win32_NetworkManagement_IpHelper"
               "Win32_NetworkManagement_Ndis"
               "Win32_Networking_WinSock"
-              "Win32_Security_Authentication_Identity"
-              "Win32_Security_Credentials"
               "Win32_Security_Cryptography"
               "Win32_Storage_FileSystem"
               "Win32_System_Console"
               "Win32_System_IO"
-              "Win32_System_LibraryLoader"
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"

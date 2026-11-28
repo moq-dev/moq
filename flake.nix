@@ -22,7 +22,9 @@
   };
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # quest's nixpkgs, so every repository's dev shell gets the same C compiler and mbx
+    # shares build scripts, proc-macros, and the crates built on them across repositories.
+    nixpkgs.follows = "quest/nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
@@ -31,8 +33,17 @@
     # The quest CLI, which also serves the quest guide and skills the stubs in
     # .claude/skills call. Bump the rev to upgrade them.
     quest = {
-      url = "github:moq-dev/quest";
-      inputs.nixpkgs.follows = "nixpkgs";
+      url = "github:kixel-ai/quest";
+      inputs.flake-utils.follows = "flake-utils";
+    };
+    # swole, which counts each bench's instructions under the Valgrind its own nixpkgs
+    # pins (`just rs instructions`). A bump that moves that Valgrind, or the library swole
+    # preloads into each counted process, starts new Kixel Quest series, since either can
+    # count differently.
+    swole = {
+      url = "github:kixel-ai/swole";
+      # No `quest` follows: swole's nixpkgs follows its quest, so a bump of moq's quest
+      # would move Valgrind and restart every series.
       inputs.flake-utils.follows = "flake-utils";
     };
   };
@@ -76,7 +87,8 @@
         # string pool 4-byte aligned, which macOS 27's dyld refuses to load, so
         # release-profile proc macros and cdylibs are a coin flip there. The
         # crates still declare their own lower floors (Cargo.toml rust-version).
-        rust-toolchain = pkgs.rust-bin.stable."1.98.1".minimal.override {
+        rust-stable = pkgs.rust-bin.stable."1.98.1".minimal;
+        rust-toolchain = rust-stable.override {
           # `minimal` rather than `default`, which adds 740 MB of offline HTML
           # docs to a closure every CI job downloads.
           extensions = [
@@ -106,24 +118,6 @@
           old:
           pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
             makeFlags = old.makeFlags ++ [ "CXXFLAGS_WARNINGS=" ];
-          }
-        );
-
-        # The CodSpeed Criterion build (`just rs codspeed`). 6.0 runs each benchmark in its own
-        # process, so allocator state no longer carries between them; nixpkgs still has 5.x.
-        cargo-codspeed = pkgs.cargo-codspeed.overrideAttrs (
-          finalAttrs: old: {
-            version = "6.0.0";
-            src = pkgs.fetchFromGitHub {
-              owner = "CodSpeedHQ";
-              repo = "codspeed-rust";
-              tag = "v${finalAttrs.version}";
-              hash = "sha256-qY+IQx2apIOGTkRXUnbNCJT4Jo6TESY/80SXyknUBWY=";
-            };
-            cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
-              inherit (finalAttrs) pname version src;
-              hash = "sha256-qiyA74h80sT3tM/TToZxPDGMmnEwB8MYhFM84Wu2ySs=";
-            };
           }
         );
 
@@ -161,7 +155,6 @@
             cargo-nextest
             # Mutation testing of the route and resume code (`just rs mutants`).
             cargo-mutants
-            cargo-codspeed
             # Sets versions for a release cut; `sh/version.py` needs 0.4.1 or newer.
             release-plz
             # Source-based test coverage (`just rs coverage`).
@@ -305,9 +298,12 @@
             ruff
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
-          # too. nixpkgs marks the Swift compiler it builds with broken on
-          # aarch64-linux, where the check skips instead.
-          ++ lib.optionals (!(stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isAarch64)) [
+          # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
+          # check skips: nixpkgs marks the Swift compiler broken on aarch64-linux,
+          # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
+          # would compile the whole Swift toolchain for one formatter; macOS uses
+          # Xcode's instead (sh/swift/format.sh).
+          ++ lib.optionals (stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64) [
             swift-format
           ];
 
@@ -429,7 +425,7 @@
         # PR #1): neither LiveKit nor NordSecurity has a uniffi 0.32 generator,
         # and the fork adds `error_style = "expected"`, `strip_type_prefix`, and
         # `strip_function_prefix`, which cpp/moq/uniffi.toml turns on, and C
-        # functions for an object's exported traits (`moq_instance_eq`). Its tags
+        # functions for an object's exported traits (`moq_identity_eq`). Its tags
         # add a `-kixelated.N` pre-release so they never collide with upstream's.
         # Move back upstream once one tags both.
         uniffi-bindgen-cpp = pkgs.rustPlatform.buildRustPackage rec {
@@ -615,6 +611,22 @@
           # fetches it.
           route-proof = import ./nix/route-proof.nix { inherit system; };
 
+          # Nightly `just rs verify` proves kio's log with Verus. Its own toolchain
+          # pin (nix/verus.nix), so neither the dev shell nor `nix flake check`
+          # fetches it; Linux only, as Verus's release is.
+          verus = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux (
+            let
+              verus = pkgs.callPackage ./nix/verus.nix { inherit (pkgs) rust-bin; };
+            in
+            pkgs.mkShell {
+              packages = [
+                verus
+                verus.toolchain
+                pkgs.just
+              ];
+            }
+          );
+
           # The QUIC Interop Runner's host tools (`just test quic-interop`): tshark
           # reads its pcaps, OpenSSL makes its certificates (the dev shell's LibreSSL
           # has no config for them), and Compose drives Podman where Docker's plugin is
@@ -633,6 +645,17 @@
           # bump it on purpose, like the stable toolchain above. Kept out of
           # the dev shell, which every CI job downloads.
           rust-nightly = pkgs.rust-bin.nightly."2026-10-18".minimal;
+
+          # The gate's `just rs cross-lint` runs clippy for the macOS and Windows
+          # targets from Linux with it: the dev shell's compiler plus those
+          # targets' std, kept out of the dev shell, which every CI job downloads.
+          rust-cross = rust-stable.override {
+            extensions = [ "clippy" ];
+            targets = [
+              "aarch64-apple-darwin"
+              "x86_64-pc-windows-msvc"
+            ];
+          };
 
           # `nix develop .#obs`: the default shell plus obs-studio, which linking
           # the plugin on Linux needs (`just obs build`, `just obs ci`). Kept out
@@ -719,6 +742,12 @@
                 # What sh/dispatch.sh checks before a scoped `just check` or `just
                 # fix`. IN_NIX_SHELL would also pass inside another project's shell.
                 IN_MOQ_DEV_SHELL = "1";
+
+                # Without it, stdenv links every binary with an RPATH to
+                # `<checkout>/outputs/out/lib`, which never exists, so the same
+                # code built in two checkouts differs by its path and counts
+                # different instructions (quest/m3/repeatable-instruction-counts.md).
+                NIX_NO_SELF_RPATH = "1";
 
                 # Local launchers need the exact build without evaluating the flake again.
                 # QUEST_* belongs to quest itself.

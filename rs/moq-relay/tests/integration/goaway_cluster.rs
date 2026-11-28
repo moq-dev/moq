@@ -39,7 +39,7 @@ const BACKOFF: Duration = Duration::from_millis(300);
 /// serves until the replacement takes over.
 const HANDOVER: Duration = Duration::from_secs(1);
 
-/// Only lite-07 carries the instance that lets a failover resume the subscription.
+/// Only lite-07 carries the identity that lets a failover resume the subscription.
 const LITE_07: &str = "moq-lite-07-wip";
 
 /// Bound `fut` by [`TEST_TIMEOUT`], panicking with `step` so a hang names the
@@ -103,7 +103,7 @@ fn drain_session_with_zero_timeout_closes_at_once() {
 /// once rather than awaiting a peer under no deadline to leave.
 async fn drain_session_with_zero_timeout_closes_at_once_inner() {
 	let net = Net::new();
-	let mut accepted = net.upstream("upstream", &sim::origin());
+	let mut accepted = net.upstream("upstream", &sim::relay_origin());
 
 	let client_connection = within(
 		"client connects",
@@ -131,7 +131,7 @@ fn cluster_continues_a_group_split_by_goaway() {
 /// holding it, and the next group after it, never the split group a second time.
 async fn cluster_continues_a_group_split_by_goaway_inner() {
 	let net = Net::new();
-	let upstream_origin = sim::origin();
+	let upstream_origin = sim::relay_origin();
 	let broadcast = upstream_origin
 		.route("cam", moq_net::origin::RouteOptions::default())
 		.expect("create broadcast");
@@ -180,13 +180,14 @@ async fn cluster_continues_a_group_split_by_goaway_inner() {
 	assert_eq!(read(&mut reading).await, (0, Some("a".into())));
 
 	// The cursor replays A's route first. After the GOAWAY, A's ranks last, so the next
-	// route under any other instance is B's.
+	// route under any other identity is B's.
 	let mut announced = consumer.routes();
-	let instance_a = match within("A's route", announced.next()).await.expect("announce update") {
+	let identity_a = match within("A's route", announced.next()).await.expect("announce update") {
 		moq_net::origin::RouteEvent {
 			kind: moq_net::origin::RouteKind::Start,
 			announce: update,
-		} => update.route.instance().clone(),
+			..
+		} => update.route.identity().clone(),
 		other => panic!("expected A's route, got {other:?}"),
 	};
 	session_a
@@ -196,14 +197,15 @@ async fn cluster_continues_a_group_split_by_goaway_inner() {
 	within("routed via B", async {
 		loop {
 			let event = announced.next().await.expect("announce update");
-			// Under another instance, B's route is another source: a restart.
+			// Under another identity, B's route is another source: a restart.
 			if let moq_net::origin::RouteEvent {
 				kind:
 					moq_net::origin::RouteKind::Start
 					| moq_net::origin::RouteKind::Update
 					| moq_net::origin::RouteKind::Restart,
 				announce: update,
-			} = event && *update.route.instance() != instance_a
+				..
+			} = event && *update.route.identity() != identity_a
 			{
 				break;
 			}
@@ -239,7 +241,7 @@ async fn cluster_continues_a_group_split_by_goaway_inner() {
 async fn cluster_migrates_on_upstream_goaway_inner() {
 	// ── the shared "live" broadcast both siblings can serve ─────────
 	let net = Net::new();
-	let upstream_origin = sim::origin();
+	let upstream_origin = sim::relay_origin();
 	let broadcast = upstream_origin
 		.route("cam", moq_net::origin::RouteOptions::default())
 		.expect("create broadcast");
@@ -362,18 +364,18 @@ async fn cluster_migrates_on_upstream_goaway_inner() {
 /// 3. The draining MID-A leg keeps serving through the handover window, so
 ///    every group published across the swap arrives exactly once.
 /// 4. Once the old leg closes, the SAME subscription keeps flowing: both legs'
-///    routes carry TOP's instance on lite-07, so BOTTOM's front re-splices onto
+///    routes carry TOP's identity on lite-07, so BOTTOM's front re-splices onto
 ///    the MID-B leg instead of ending the subscription.
 /// 5. No GOAWAY leaks to the subscriber's own session, and the path never
 ///    retracts under the subscriber.
 async fn cluster_diamond_goaway_seamless_failover_inner() {
 	let net = Net::new();
-	let auth = memory::public(&["**"], &[], &[]);
+	let auth = memory::public(&[""], &[], &[]);
 	let mut lite07 = dialing();
 	lite07.version = vec![LITE_07.parse().unwrap()];
 
 	// ── TOP: origin server serving the same broadcast to both mids ──────
-	let top_origin = sim::origin();
+	let top_origin = sim::relay_origin();
 	let broadcast = top_origin
 		.route("diamond", moq_net::origin::RouteOptions::default())
 		.expect("create broadcast");
@@ -389,7 +391,7 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	let _mid_b_session = accept("TOP accepts MID-B", &mut top_accepted).await;
 
 	// ── MID-A: mini-relay consuming TOP, serving BOTTOM, drains later ───
-	let mid_a_origin = sim::origin();
+	let mid_a_origin = sim::relay_origin();
 	// An upstream link: MID-A relays for BOTTOM, so it asks TOP for everything.
 	let mid_a_upstream = within(
 		"MID-A connects to TOP",
@@ -433,7 +435,7 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	)
 	.await
 	.expect("broadcast announced")
-	.expect("the first change is an instance");
+	.expect("the first change is an identity");
 	// The age budget is what makes the completeness check below meaningful: this test
 	// asserts every group arrives exactly once, which is more than the default budget
 	// promises. A subscriber that wants completeness across a failover has to say how
@@ -445,10 +447,16 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	// must preserve is that every group arrives, exactly once, with its frames intact.
 	let mut sub = within(
 		"subscribe to the video track",
-		bc.track("video").expect("track handle").subscribe(
-			moq_net::track::Subscription::default()
-				.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(60))),
-		),
+		bc.track("video")
+			.expect("track handle")
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(60)),
+						max: Some(Duration::from_secs(60)),
+					},
+				)]),
+			),
 	)
 	.await
 	.expect("subscribe");
@@ -528,7 +536,7 @@ async fn cluster_diamond_goaway_seamless_failover_inner() {
 	drop(mid_a_upstream);
 
 	// The subscription was served through the MID-A leg, but its close does not
-	// end it: both legs' routes carry TOP's instance, so BOTTOM's front re-splices
+	// end it: both legs' routes carry TOP's identity, so BOTTOM's front re-splices
 	// onto the MID-B leg and the subscription rides through. Keep publishing and keep reading the SAME subscription.
 	const POST_DRAIN_LAST: u64 = LAST_GROUP + 40;
 	let post_publisher = kio::clock::sim::spawn(async move {
@@ -647,7 +655,7 @@ fn goaway_handover_is_enforced_while_the_replacement_dial_hangs() {
 /// closed on schedule rather than held for as long as the dial takes.
 async fn goaway_handover_is_enforced_while_the_replacement_dial_hangs_inner() {
 	let net = Net::new();
-	let mut accepted = net.upstream("upstream", &sim::origin());
+	let mut accepted = net.upstream("upstream", &sim::relay_origin());
 	// Never answers: the dial hangs in the transport handshake.
 	let mut black_hole = net.black_hole("black-hole");
 

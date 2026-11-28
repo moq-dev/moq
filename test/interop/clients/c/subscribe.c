@@ -265,6 +265,7 @@ static void start_audio(ctx_t *c, int32_t catalog) {
         // a playout delay of the max delay, waiting on a hole for the same budget it grants a late
         // group.
         out.delay.min_us = MAX_DELAY_US;
+        out.delay.min_stated = true;
         out.delay.max_us = MAX_DELAY_US;
         int32_t track = moq_decode_audio((uint32_t)catalog, i, &out, on_audio, &c->audio[i]);
         pthread_mutex_lock(&c->mu);
@@ -283,9 +284,9 @@ static void start_audio(ctx_t *c, int32_t catalog) {
     }
 }
 
-// Delivers a broadcast handle for each publisher instance serving the path, then
+// Delivers a broadcast handle for each publisher identity serving the path, then
 // the follow's end. Store the first handle and wake main; one frame is all this
-// client reads, so a later instance's handle is freed unread.
+// client reads, so a later identity's handle is freed unread.
 static void on_broadcast(void *ud, moq_follow_event event, int32_t broadcast) {
     ctx_t *c = (ctx_t *)ud;
     // Going offline is how a finished broadcast withdraws, and the stored handle's
@@ -311,7 +312,7 @@ static void on_broadcast(void *ud, moq_follow_event event, int32_t broadcast) {
     if (!first) {
         if (c->finish.enabled) {
             pthread_mutex_lock(&c->mu);
-            c->finish.failed = 1; // A replacement instance cannot finish this fixture.
+            c->finish.failed = 1; // A replacement identity cannot finish this fixture.
             pthread_cond_broadcast(&c->cv);
             pthread_mutex_unlock(&c->mu);
         }
@@ -347,7 +348,7 @@ static void on_catalog(void *ud, int32_t catalog) {
         moq_video_config vcfg;
         memset(&vcfg, 0, sizeof(vcfg));
         if (moq_consume_video_config((uint32_t)catalog, 0, &vcfg) == 0) {
-            moq_delay delay = {.min_unstated = true, .max_us = MAX_DELAY_US};
+            moq_delay delay = {.max_us = MAX_DELAY_US};
             int32_t track = moq_consume_video((uint32_t)catalog, 0, &delay, on_frame, ud);
             if (track > 0) {
                 pthread_mutex_lock(&c->mu);
@@ -403,17 +404,18 @@ static void on_finish_health_frame(void *ud, int32_t frame) {
         done(c, &c->finish.done_health);
         return;
     }
-    moq_frame info;
-    int32_t read = moq_consume_track_frame((uint32_t)frame, &info);
+    moq_raw_read info;
+    int32_t read = moq_consume_track_read((uint32_t)frame, &info);
     const char payload[] = "session-alive";
     pthread_mutex_lock(&c->mu);
-    // Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds.
-    if (read < 0 || info.payload_size != sizeof(payload) - 1 ||
-        memcmp(info.payload, payload, sizeof(payload) - 1) != 0 ||
+    // Its timestamp goes unchecked: lite-05/06 declare an untimed track in milliseconds. A gap is
+    // a failure too: the health group is never cut.
+    if (read < 0 || info.kind != MOQ_RAW_READ_FRAME || info.frame.payload_size != sizeof(payload) - 1 ||
+        memcmp(info.frame.payload, payload, sizeof(payload) - 1) != 0 ||
         ++c->finish.health_frames != 1) c->finish.failed = 1;
     pthread_cond_broadcast(&c->cv);
     pthread_mutex_unlock(&c->mu);
-    moq_consume_track_frame_free((uint32_t)frame);
+    moq_consume_track_read_free((uint32_t)frame);
 }
 
 static void on_finish_health(void *ud, moq_follow_event event, int32_t broadcast) {
@@ -512,8 +514,13 @@ static void finish(ctx_t *c, const struct timespec *deadline) {
     }
     ok = !c->finish.failed && !c->done_status && c->finish.done_health &&
          c->finish.health_end == 0 && c->finish.health_frames == 1;
+    unsigned health_frames = c->finish.health_frames;
+    int32_t health_end = c->finish.health_end;
+    int health_done = c->finish.done_health;
     pthread_mutex_unlock(&c->mu);
-    if (!ok) fail("error: session health failed after broadcast finish\n");
+    if (!ok)
+        fail("error: session health failed after broadcast finish (frames=%u end=%d done=%d)\n", health_frames,
+             health_end, health_done);
     fprintf(stderr, "finish clean frames=%u catalog=eof announce=end health=ok\n", frames);
 }
 

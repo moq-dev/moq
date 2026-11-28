@@ -106,14 +106,16 @@ impl Publisher {
 		}
 	}
 
-	/// The group a subscriber wants past the largest published, which the next frame should
-	/// open with a keyframe, or `None` while the largest serves.
+	/// The group past the largest published while a subscriber asks for one, which the next
+	/// frame should open with a keyframe, or `None` while the largest serves.
 	#[cfg_attr(not(feature = "capture"), allow(dead_code, reason = "only capture forces keyframes"))]
 	pub(crate) fn wanted(&self) -> Option<u64> {
 		let track = self.track();
-		let wanted = track.demand().wanted()?;
-		let largest = track.largest().map(|largest| largest.group);
-		largest.is_none_or(|largest| wanted > largest).then_some(wanted)
+		let asked = track.demand().poll_refresh(&kio::Waiter::noop());
+		if !matches!(asked, std::task::Poll::Ready(Ok(()))) {
+			return None;
+		}
+		Some(track.largest().map_or(0, |largest| largest.group.saturating_add(1)))
 	}
 
 	/// Publish one already-encoded frame at its own timestamp: one whole access unit
@@ -207,28 +209,6 @@ impl Publisher {
 			Codecs::H265 { import, .. } => import.abort(err),
 		}
 	}
-
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the publisher back
-	/// unchanged when a reader does.
-	///
-	/// This is how an on-demand publisher ends a track once its [`demand`](Self::demand) reports
-	/// nobody wants it: dropping or aborting it instead fails a reader that joined in between.
-	/// See [`moq_net::track::Producer::abort_unwanted`].
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the publisher back to keep serving without allocating on an idle check"
-	)]
-	pub fn abort_unwanted(self, err: moq_net::Error) -> Result<(), Self> {
-		let codecs = match self.codecs {
-			Codecs::H264 { split, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| Codecs::H264 { split, import }),
-			Codecs::H265 { split, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| Codecs::H265 { split, import }),
-		};
-		codecs.map_err(|codecs| Self { codecs })
-	}
 }
 
 /// A video track whose [`Producer`](super::Producer) or [`Publisher`] finished it: every frame
@@ -252,7 +232,8 @@ impl Finished {
 		self.track.demand()
 	}
 
-	/// Abort the track with `err`, so subscribers that have not drained it see the real cause.
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
+	/// get the clean end instead once every group below the end finished.
 	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
 	}
@@ -362,9 +343,15 @@ mod tests {
 				catalog.track_info(hang::catalog::PRIORITY.video).with_max_age(replay),
 			)
 			.unwrap();
-		let consumer = track.subscribe(
-			moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(replay)),
-		);
+		let consumer =
+			track.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(replay),
+						max: Some(replay),
+					},
+				)]),
+			);
 
 		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
 		config.kind = encoder::Kind::Software;
@@ -452,9 +439,7 @@ mod tests {
 		selected.container = hang::catalog::Container::Loc;
 		selected.preference = -1;
 
-		let track = broadcast
-			.unique_track(".avc3", catalog.track_info(hang::catalog::PRIORITY.video))
-			.unwrap();
+		let track = broadcast.unique_track(".avc3", catalog.track_info(hang::catalog::PRIORITY.video));
 		let _producer = Publisher::new(track, catalog.reserve(), selected).unwrap();
 
 		let (_, published) = rendition(&catalog).expect("the rendition publishes before any frame");
@@ -655,9 +640,7 @@ mod finished {
 			}));
 			let finished: Vec<_> = (0..sources)
 				.map(|_| {
-					let track = broadcast
-						.unique_track(".avc3", catalog.track_info(hang::catalog::PRIORITY.video))
-						.unwrap();
+					let track = broadcast.unique_track(".avc3", catalog.track_info(hang::catalog::PRIORITY.video));
 					let mut producer = Publisher::new(track, catalog.reserve(), rendition.clone()).unwrap();
 					for pts in [0, 33_333] {
 						let pts = moq_net::Timestamp::from_micros(pts).unwrap();

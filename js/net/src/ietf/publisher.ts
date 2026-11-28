@@ -18,29 +18,24 @@ import {
 	SessionError,
 	StreamCode,
 	StreamError,
+	TimestampMismatch,
 	unauthorized,
 } from "../error.ts";
 import type * as group from "../group.ts";
 import type { Hop, WireRoute } from "../hop.ts";
-import {
-	datagramTrackInfo,
-	finalKey,
-	firstEligible,
-	hiddenBelow,
-	hooks,
-	presented,
-	type ReadGroupFrame,
-} from "../internal.ts";
+import { datagramTrackInfo, firstEligible, hiddenBelow, hooks, presented, type ReadGroupFrame } from "../internal.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { sendPayload } from "../payload.ts";
 import { Priority, sendOrder } from "../priority.ts";
 import { routeFailed } from "../resume.ts";
 import { type Stream, Writer } from "../stream.ts";
+import { floorAt, type Timescale } from "../time.ts";
 import {
 	type Groups,
 	type Info,
 	type Range,
+	type Subscription,
 	type Position as TrackPosition,
 	Producer as TrackProducer,
 	type Subscriber as TrackSubscriber,
@@ -52,8 +47,8 @@ import { Deadline, REQUEST_TIMEOUT_MS } from "../util/deadline.ts";
 import { GivenUp } from "../util/given_up.ts";
 import { max, saturatingSub } from "../util/key.ts";
 import { TimeoutError, withTimeout } from "../util/timeout.ts";
-import * as Varint from "../varint.ts";
-import { type Advertised, type Advertisements, sameInstance, wireOf } from "../wire.ts";
+import { latestAt, type Policy, rangesPolicy, withPolicy } from "../window.ts";
+import { type Advertised, type Advertisements, sameIdentity, wireOf } from "../wire.ts";
 import * as Cluster from "./cluster.ts";
 import { encodeDatagram } from "./datagram.ts";
 import { type RequestCondition, requestReason, SubscribeRefused } from "./error.ts";
@@ -61,7 +56,7 @@ import { FetchHeader } from "./fetch.ts";
 import * as Filter from "./filter.ts";
 import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
-import { FetchFrame, Frame, Group as GroupMessage } from "./object.ts";
+import { FetchFrame, Frame, Group as GroupMessage, timestampObjectId } from "./object.ts";
 import { Parameters } from "./parameters.ts";
 import { fromWire, toWire } from "./priority.ts";
 import * as Properties from "./properties.ts";
@@ -86,7 +81,7 @@ import {
 } from "./subscribe_namespace.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusOk, type TrackStatusRequest } from "./track.ts";
-import type { IetfVersion } from "./version.ts";
+import { hasTimestampObjectIds, type IetfVersion, isDraft23 } from "./version.ts";
 
 /** First wait before re-offering a namespace the peer refused or we couldn't open for. */
 const RETRY_BASE = 100;
@@ -118,9 +113,9 @@ function change(
 	held: Advertised | undefined,
 	next: Advertised | undefined,
 ): "same" | "restart" | Reprice {
-	// Another publisher instance: moq-transport has no restart, so the peer sees the namespace
+	// Another publisher identity: moq-transport has no restart, so the peer sees the namespace
 	// end and start again, and resubscribes.
-	if (held === undefined || next === undefined || !sameInstance(held, next)) return "restart";
+	if (held === undefined || next === undefined || !sameIdentity(held, next)) return "restart";
 	const from = clusterFor(base, held.route);
 	const to = clusterFor(base, next.route);
 	if (from === undefined || to === undefined) return from === to ? "same" : "restart";
@@ -188,7 +183,7 @@ type Requests = Map<Path.Valid, NamespaceRequest>;
 
 /** What one announce loop knows about the peer, keyed the way that loop names namespaces. */
 interface Namespaces {
-	/** What the peer holds, by identity plus route. */
+	/** What the peer holds, by ref plus route. */
 	active: Map<Path.Valid, Advertised>;
 
 	/** What the peer refused, and whether coming back is worth anything. */
@@ -249,6 +244,8 @@ interface RunGroup {
 
 	/** The subscription's data stream count, which PUBLISH_DONE reports. */
 	streams: StreamCount;
+	/** The track's timescale when this subscription carries moq-timestamp Object IDs and TIMESTAMP_TIE. */
+	timescale?: Timescale;
 }
 
 /** How many data streams a subscription opened, fill streams included. */
@@ -298,6 +295,8 @@ interface RunFill {
 
 	/** The subscription's data stream count, which PUBLISH_DONE reports. */
 	streams: StreamCount;
+	/** The track's timescale when this subscription carries moq-timestamp Object IDs and TIMESTAMP_TIE. */
+	timescale?: Timescale;
 }
 
 // The condition a request that failed for `err` is refused with, mirroring Rust's `to_code`: a
@@ -475,6 +474,8 @@ export class Publisher {
 
 		if (msg.rangeFilters) {
 			refusal = { condition: "invalid_filter", reasonPhrase: "range filters not supported" };
+		} else if (countsBack(msg.filter)) {
+			refusal = { condition: "not_supported", reasonPhrase: "relative filter past the current group" };
 		} else if (!this.#gate.allows(name)) {
 			// Serve only what our grant lets us publish. Checked before resolving, so a denied
 			// request never reaches the origin.
@@ -503,15 +504,14 @@ export class Publisher {
 			// bound the subscription before subscribing so the refresh ratio never judges it.
 			const fixed = filterRange(msg.filter, {}, this.#session.version);
 			// Parked past a bounded window's end: the peer reads this stream's end as the track's.
+			// Every other filter starts at the live edge, which resolves once subscribed.
 			return hooks.parked(
-				source.track(msg.trackName).subscribe({
-					priority: fromWire(msg.subscriberPriority),
-					order: msg.groupOrder,
-					// moq-transport carries no budget, so everything the producer retains is served,
-					// and it has no field for a minimum.
-					delay: { max: Duration.millis(Varint.MAX_U53), min: null },
-					ranges: fixed.start ? serveRanges(fixed) : undefined,
-				}),
+				source.track(msg.trackName).subscribe(
+					atPolicy(fixed.start ? serveRequest(fixed) : LIVE_JOIN, {
+						priority: fromWire(msg.subscriberPriority),
+						order: msg.groupOrder,
+					}),
+				),
 			);
 		};
 		// Before any await, so a subscriber waiting on this priority is not stuck behind setup.
@@ -547,7 +547,7 @@ export class Publisher {
 			if (selected.kind === "datagram") {
 				track.close();
 				datagramTrack = new TrackProducer(msg.trackName).accept(selected.info);
-				track = hooks.parked(datagramTrack.subscribe({ priority: fromWire(msg.subscriberPriority) }));
+				track = hooks.parked(datagramTrack.subscribe(latestAt(fromWire(msg.subscriberPriority))));
 				return datagramTrackInfo(selected.info);
 			}
 			return selected.info;
@@ -702,9 +702,7 @@ export class Publisher {
 		const unsupported =
 			[...params.bytes.keys()].some((key) => key !== 0x21n && key !== 0x23n) ||
 			params.rangeFilters ||
-			[...params.vars.keys()].some(
-				(key) => key !== 0x02n && key !== 0x06n && key !== 0x10n && key !== 0x20n && key !== 0x22n,
-			);
+			[...params.vars.keys()].some((key) => key !== 0x02n && key !== 0x06n && key !== 0x20n && key !== 0x22n);
 		if (unsupported) throw await refused("not_supported", "REQUEST_UPDATE parameters not supported");
 		return { params, requestId };
 	}
@@ -755,7 +753,8 @@ export class Publisher {
 			// fill ends exactly where a Next Object subscription begins, which is what lets
 			// the draft's current-group join (Next Object plus a StartGroup=1 fill) cover the
 			// group with no gap and no overlap.
-			const edge = liveEdge(track);
+			const timescale = idTimescale(info, version);
+			const edge = liveEdge(track, timescale);
 			const fill =
 				msg.fill && msg.forward && Filter.isDraft20(version)
 					? fillRange(msg.fill, msg.filter, edge.largest)
@@ -772,13 +771,7 @@ export class Publisher {
 			// sink regardless. An absent start joins at the latest group, which is what
 			// moq-lite means by joining a live track. The range's end is the inclusive last
 			// group; the model's `endGroup` is exclusive.
-			track.update({
-				priority,
-				order,
-				// moq-transport has no field for a minimum.
-				delay: { max: Duration.millis(Varint.MAX_U53), min: null },
-				ranges: serveRanges(range),
-			});
+			track.update(atPolicy(serveRequest(range, msg.filter, edge), { priority, order }));
 			const startGroup = range.start ? range.start.group : hooks.latestKey(track);
 			if (startGroup !== undefined) track.withRange({ ...rangeGroups(range), start: { included: startGroup } });
 			// The live cursor's lowest group, which a fill-only update never lowers.
@@ -789,9 +782,7 @@ export class Publisher {
 			// the broadcast again: a dynamic serve is one request per peer subscription, so
 			// asking the broadcast would mint a second producer nobody has accepted.
 			cache =
-				fill && fill.kind !== "empty"
-					? track.fork({ priority, order, delay: { max: Duration.millis(Varint.MAX_U53), min: null } })
-					: undefined;
+				fill && fill.kind !== "empty" ? track.fork(atPolicy({ ranges: [{}] }, { priority, order })) : undefined;
 
 			const ranked = new Priority(track, info.priority);
 			ranking = ranked;
@@ -865,6 +856,7 @@ export class Publisher {
 					unsubscribed,
 					cancelled: fillAbort.signal,
 					streams,
+					timescale,
 				}).finally(() => {
 					if (filling === fill) filling = undefined;
 				});
@@ -892,6 +884,7 @@ export class Publisher {
 					bounds,
 					unsubscribed,
 					streams,
+					timescale,
 				});
 				groups.add(task);
 				void task.finally(() => groups.delete(task));
@@ -910,19 +903,26 @@ export class Publisher {
 						// update() replaces every option, so carry the rest over as Rust does.
 						if (params.subscriberPriority !== undefined) {
 							const priority = fromWire(params.subscriberPriority);
-							track.update({ ...track.subscription.peek(), priority });
+							const held = track.subscription.peek() ?? { ranges: [] };
+							track.update(atPolicy(held, { ...rangesPolicy(held.ranges ?? []), priority }));
 							datagramPriority.set(priority);
 							if (datagramDemand) datagrams?.setPriority(priority);
 						}
 						// A fill holds one cache view. At most this decoded update waits behind
 						// it; request parsing then backpressures any further fill requests.
 						if (params.fillParameters) await filling;
-						const snapshot = liveEdge(track);
+						const snapshot = liveEdge(track, timescale);
 						this.#applyPublished(msg, params);
 						const selected =
 							msg.fill && Filter.isDraft20(version)
 								? fillRange(msg.fill, msg.filter, snapshot.largest)
 								: undefined;
+						// Refused as the SUBSCRIBE would have been, and ending the subscription as Rust's does.
+						if (params.subscriptionFilter !== undefined && countsBack(msg.filter)) {
+							throw new StreamError(StreamCode.Internal, {
+								message: "relative filter past the current group",
+							});
+						}
 						if (params.subscriptionFilter !== undefined || selected) {
 							// An update's unfiltered range explicitly lowers the floor to zero;
 							// an initial unfiltered subscription still joins the live group. A
@@ -937,7 +937,12 @@ export class Publisher {
 							range.start = tail.start;
 							range.end = tail.end;
 							bounds.set(requested, true);
-							track.update({ ...track.subscription.peek(), ranges: serveRanges(range) });
+							// Only a new filter moves the request: the edge an old one resolved against has moved.
+							if (params.subscriptionFilter !== undefined)
+								track.update({
+									...track.subscription.peek(),
+									...serveRequest(range, msg.filter, snapshot),
+								});
 							// Below its floor the live cursor already passed every group or never owned it,
 							// so lowering it for a fill-only update would hand those groups out a second time.
 							let start = range.start ? range.start.group : 0n;
@@ -970,8 +975,10 @@ export class Publisher {
 								if (group) serveGroup(group, slice);
 							}
 						}
-						if (params.groupOrder !== undefined)
-							track.update({ ...track.subscription.peek(), order: msg.groupOrder });
+						if (params.groupOrder !== undefined) {
+							const held = track.subscription.peek() ?? { ranges: [] };
+							track.update(atPolicy(held, { ...rangesPolicy(held.ranges ?? []), order: msg.groupOrder }));
+						}
 						// Every data stream closes before the pause is answered.
 						if (params.forward === false) throw new Paused(true);
 						const parameters = new Parameters();
@@ -979,11 +986,12 @@ export class Publisher {
 							parameters.largest = { groupId: snapshot.largest.group, objectId: snapshot.largest.object };
 						const source =
 							selected && selected.kind !== "empty"
-								? track.fork({
-										priority: fromWire(msg.subscriberPriority),
-										order: msg.groupOrder,
-										delay: { max: Duration.millis(Varint.MAX_U53), min: null },
-									})
+								? track.fork(
+										atPolicy(
+											{ ranges: [{}] },
+											{ priority: fromWire(msg.subscriberPriority), order: msg.groupOrder },
+										),
+									)
 								: undefined;
 						try {
 							await Message.write(request.writer, RequestOk.id, new RequestOk({ parameters }), version);
@@ -1074,11 +1082,23 @@ export class Publisher {
 			// subscriber where the track ended. A range that stopped short of the end never saw
 			// it, and claiming it would end the subscriber's track early.
 			const final = hooks.subscriberEnd(track);
-			const reached = final !== undefined && (range.end === undefined || range.end.group + 1n >= finalKey(final));
-			if (!datagramTrack && ended && !publishError && final !== undefined && reached && !streams.terminalSent) {
+			const wireEnd = final !== undefined ? this.#wireEnd(track, final, timescale) : undefined;
+			const reached =
+				wireEnd !== undefined &&
+				(range.end === undefined ||
+					(wireEnd.object === 0
+						? range.end.group >= wireEnd.group ||
+							(range.end.group + 1n === wireEnd.group &&
+								(range.end.object === undefined ||
+									this.#objectCapReachesEnd(track, range.end.group, range.end.object, timescale)))
+						: range.end.group > wireEnd.group ||
+							(range.end.group === wireEnd.group &&
+								(range.end.object === undefined || range.end.object + 1n >= BigInt(wireEnd.object)))));
+			if (!datagramTrack && ended && !publishError && wireEnd !== undefined && reached && !streams.terminalSent) {
 				await this.#runEndOfTrack({
 					requestId: msg.requestId,
-					final,
+					group: wireEnd.group,
+					wireObject: wireEnd.object,
 					publisherPriority,
 					unsubscribed,
 					streams,
@@ -1091,8 +1111,10 @@ export class Publisher {
 			}
 
 			// A revocation bridged from upstream, such as a moq-lite UNAUTHORIZED reset, is one here too.
-			// PUBLISH_DONE's EXPIRED means the subscription's own lifetime ran out, so an expired
-			// token is reported as no longer granted.
+			// Before draft-23 PUBLISH_DONE's EXPIRED means the subscription's own lifetime ran out,
+			// so an expired token is reported as no longer granted. Draft-23 registers
+			// EXPIRED_AUTH_TOKEN for it (section 12.4).
+			const tokenExpired = publishError instanceof SessionError && publishError.code === SessionCode.Expired;
 			if (
 				(publishError instanceof StreamError && publishError.code === StreamCode.Unauthorized) ||
 				(publishError instanceof SessionError &&
@@ -1109,7 +1131,9 @@ export class Publisher {
 			try {
 				const done = new PublishDone({
 					statusCode: unauthorized
-						? PublishDoneStatus.UNAUTHORIZED
+						? tokenExpired && isDraft23(version)
+							? PublishDoneStatus.EXPIRED_AUTH_TOKEN
+							: PublishDoneStatus.UNAUTHORIZED
 						: updateFailed
 							? PublishDoneStatus.UPDATE_FAILED
 							: malformed
@@ -1119,7 +1143,9 @@ export class Publisher {
 									: PublishDoneStatus.TRACK_ENDED,
 					streamCount: BigInt(streams.opened),
 					reasonPhrase: unauthorized
-						? "not granted"
+						? tokenExpired
+							? "token expired"
+							: "not granted"
 						: updateFailed
 							? "update failed"
 							: malformed
@@ -1220,7 +1246,8 @@ export class Publisher {
 	 * Runs a group and sends its frames using ObjectStream (Subgroup delivery mode).
 	 */
 	async #runGroup(options: RunGroup) {
-		const { requestId, track, group, publisherPriority, ranking, live, bounds, unsubscribed, streams } = options;
+		const { requestId, track, group, publisherPriority, ranking, live, bounds, unsubscribed, streams, timescale } =
+			options;
 		const { slice } = live;
 		const excluded = Promise.withResolvers<void>();
 		let rangeError: Error | undefined;
@@ -1280,8 +1307,8 @@ export class Publisher {
 				subGroupId: 0n,
 				publisherPriority,
 				flags: {
-					// Only the Prior Group ID Gap is ever written as a property.
-					hasExtensions: groupGap > 0n,
+					// A timed track may emit TIMESTAMP_TIE on any frame, so carry extension lengths.
+					hasExtensions: groupGap > 0n || timescale !== undefined,
 					hasSubgroup: false,
 					hasSubgroupObject: false,
 					// A FIN never claims the group's end: an explicit END_OF_GROUP does, once the
@@ -1289,7 +1316,8 @@ export class Publisher {
 					hasEnd: false,
 					hasPriority: true,
 					// Only honest when the stream really starts at the group's first object;
-					// a trimmed head starts partway through.
+					// a trimmed head starts partway through. A timed slice past Object 0 may still
+					// start at frame 0, which its first read below settles.
 					firstObject: slice.skip === 0,
 				},
 			});
@@ -1322,14 +1350,32 @@ export class Publisher {
 			};
 
 			try {
+				const ids = timescale && new TimedIds(group.start, timescale);
+				// Reading from the filter's start drops the objects below it: they are outside the
+				// requested range, so skipping them is not a gap. A moq-timestamp ID follows the
+				// one before it, so a timed read walks from frame 0.
+				const readNext = () =>
+					race([hooks.readGroupFrame(group, false, ids ? 0 : slice.skip), closed, stopped]);
+				// A timed slice past Object 0 starts at frame 0 only when frame 0's ID reaches it, so its
+				// header waits on the first read, which the loop below then sends, as the Rust
+				// `describe` waits for a write. A slice that selects nothing needs no frame.
+				let held: { read: Awaited<ReturnType<typeof readNext>> } | undefined;
+				if (
+					timescale !== undefined &&
+					slice.skip > 0 &&
+					(slice.until === undefined || slice.until > slice.skip)
+				) {
+					const read = await readNext();
+					// Frame 0's ID counts from the group's start alone.
+					if (read && read.index === 0) {
+						const dts = BigInt(floorAt(read.frame.timestamp, timescale));
+						header.flags.firstObject =
+							timestampObjectId(group.start, undefined, dts).id >= BigInt(slice.skip);
+					}
+					held = { read };
+				}
 				await send(() => header.encode(stream, this.#session.version));
-				// The first written object goes on the wire as its absolute id, so a trimmed
-				// head shows the true numbering rather than a silently renumbered group.
-				let first = true;
-				// The next object id that could be written, which starts at the filter rather
-				// than at zero. A backwards range (`startObject` above `endObject` in the same
-				// group) is empty, and starting here is what lets the check below see that
-				// before the read parks on an object the range already excludes.
+				let priorObject: bigint | undefined;
 				let next = slice.skip;
 				// Whether the group finished, rather than the range or a stop ending the read.
 				let ended = false;
@@ -1339,24 +1385,26 @@ export class Publisher {
 					// outside the requested range, so stop without waiting for the group's end.
 					if (slice.until !== undefined && next >= slice.until) break;
 
-					// Reading from the filter's start drops the objects below it: they are outside
-					// the requested range, so skipping them is not a gap.
-					const read = await race([hooks.readGroupFrame(group, false, slice.skip), closed, stopped]);
+					const read = held ? held.read : await readNext();
+					held = undefined;
 					if (left) throw left;
 					if (rangeError) throw rangeError;
 					if (read === undefined) ended = true;
 					if (!read) break;
-					next = read.index + 1;
-					if (slice.until !== undefined && read.index >= slice.until) break;
+
+					const { id, tie } = ids ? ids.next(read) : { id: BigInt(read.index), tie: undefined };
+					next = Number(id) + 1;
+					if (slice.until !== undefined && Number(id) >= slice.until) break;
+					if (Number(id) < slice.skip) continue;
 
 					// A frame written in pieces streams its payload after the header.
 					const chunks = read.chunks;
 					const gap = read.index === 0 ? groupGap : undefined;
 					const obj = chunks?.size
-						? new Frame({ streamed: chunks.size, groupGap: gap })
-						: new Frame({ payload: chunks ? new Uint8Array(0) : read.frame.payload, groupGap: gap });
-					const delta = first ? read.index : 0;
-					first = false;
+						? new Frame({ streamed: chunks.size, groupGap: gap, tie })
+						: new Frame({ payload: chunks ? new Uint8Array(0) : read.frame.payload, groupGap: gap, tie });
+					const delta = priorObject === undefined ? id : id - priorObject - 1n;
+					priorObject = id;
 					await send(() => obj.encode(stream, header.flags, this.#session.version, delta));
 					// Even an empty one: it is an object only once committed, and may still be aborted.
 					if (chunks) await send(() => sendPayload(chunks, (chunk) => stream.write(chunk), stream.closed));
@@ -1364,22 +1412,20 @@ export class Publisher {
 
 				// The track ends right after this group's last object, so the marker rides this
 				// stream rather than a separate one.
+				const last = ids ? ids.nextMin() : group.frameCount;
 				const end = hooks.subscriberEnd(track);
-				const marked = end?.group === group.start && end.frame === next;
+				const inRange = last >= slice.skip && (slice.until === undefined || last < slice.until);
+				const marked = ended && inRange && end?.group === group.start && end.frame === group.frameCount;
 				// A finished group ends with END_OF_GROUP one past its last object, unless the
 				// END_OF_TRACK below marks that place or the range misses it: a filter starting
 				// past the group's end, or one stopping short of it.
-				const last = group.frameCount;
-				if (ended && !marked && last >= slice.skip && (slice.until === undefined || last < slice.until)) {
-					// Every object below `last` was written, so only an empty stream names it.
-					await send(() => new Frame().encode(stream, header.flags, this.#session.version, first ? last : 0));
-					first = false;
+				if (ended && !marked && inRange) {
+					const endDelta = priorObject === undefined ? BigInt(last) : BigInt(last) - priorObject - 1n;
+					await send(() => new Frame().encode(stream, header.flags, this.#session.version, endDelta));
 				} else if (marked) {
-					await new Frame({ endOfTrack: true }).encode(
-						stream,
-						header.flags,
-						this.#session.version,
-						first ? next : 0,
+					const endDelta = priorObject === undefined ? BigInt(last) : BigInt(last) - priorObject - 1n;
+					await send(() =>
+						new Frame({ endOfTrack: true }).encode(stream, header.flags, this.#session.version, endDelta),
 					);
 				}
 
@@ -1417,15 +1463,69 @@ export class Publisher {
 		}
 	}
 
+	/**
+	 * Where the track ends on this subscription's wire: past the moq-timestamp ID of the last frame
+	 * before `final` when `timescale` is set, else `final` itself. Undefined when this copy cannot
+	 * prove that ID, which is no end to declare. Mirrors the Rust `wire_end`.
+	 */
+	#wireEnd(
+		track: TrackSubscriber,
+		final: TrackPosition,
+		timescale: Timescale | undefined,
+	): { group: bigint; object: number } | undefined {
+		if (!timescale || final.frame <= 0) return { group: final.group, object: final.frame };
+		const cached = hooks.cachedGroup(track, final.group);
+		if (!cached) return undefined;
+		try {
+			const settled = hooks.groupSettledFrames(cached);
+			// An empty finished group was delivered, moving the subscriber's live edge past it.
+			if (settled === 0) return { group: final.group + 1n, object: 0 };
+			const frame = settled === undefined ? final.frame : Math.min(final.frame, settled);
+			const id = hooks.groupTimedId(cached, frame - 1, timescale);
+			return id === undefined ? undefined : { group: final.group, object: Number(id) + 1 };
+		} finally {
+			cached.close();
+		}
+	}
+
+	/**
+	 * Whether a range ending at object `cap` of `group` reaches that group's last object, on this
+	 * subscription's wire. A timed group this copy cannot prove the last ID of doesn't.
+	 */
+	#objectCapReachesEnd(
+		track: TrackSubscriber,
+		group: bigint,
+		cap: bigint,
+		timescale: Timescale | undefined,
+	): boolean {
+		const cached = hooks.cachedGroup(track, group);
+		if (cached) {
+			try {
+				const count = hooks.groupSettledFrames(cached) ?? cached.frameCount;
+				if (count === 0) return true;
+				const last = timescale ? hooks.groupTimedId(cached, count - 1, timescale) : BigInt(count - 1);
+				return last !== undefined && cap >= last;
+			} finally {
+				cached.close();
+			}
+		}
+		const largest = hooks.objectLargest(track);
+		if (largest === undefined || largest.group < group) return true;
+		// An ordinal only bounds a moq-timestamp ID from below.
+		if (largest.group === group && !timescale) return cap >= BigInt(largest.frame);
+		return false;
+	}
+
 	/** Preserve the original terminal on a separate stream when its group already sent FIN. */
 	async #runEndOfTrack(options: {
 		requestId: bigint;
-		final: TrackPosition;
+		group: bigint;
+		wireObject: number;
 		publisherPriority: number;
 		unsubscribed: Promise<void>;
 		streams: StreamCount;
 	}) {
-		const { requestId, final, publisherPriority, unsubscribed, streams } = options;
+		const { requestId, group, wireObject, publisherPriority, unsubscribed, streams } = options;
 		const version = this.#session.version;
 		const stream = await Writer.tryOpen(this.#quic, { cancel: unsubscribed, version }).catch(() => undefined);
 		if (!stream) return;
@@ -1434,7 +1534,7 @@ export class Publisher {
 		try {
 			const header = new GroupMessage({
 				trackAlias: requestId,
-				groupId: final.group,
+				groupId: group,
 				subGroupId: 0n,
 				publisherPriority,
 				flags: {
@@ -1443,11 +1543,11 @@ export class Publisher {
 					hasSubgroupObject: false,
 					hasEnd: false,
 					hasPriority: true,
-					firstObject: final.frame === 0,
+					firstObject: wireObject === 0,
 				},
 			});
 			await header.encode(stream, version);
-			await new Frame({ endOfTrack: true }).encode(stream, header.flags, version, final.frame);
+			await new Frame({ endOfTrack: true }).encode(stream, header.flags, version, wireObject);
 			stream.close();
 		} catch (err: unknown) {
 			stream.reset(error(err));
@@ -1462,7 +1562,8 @@ export class Publisher {
 	 * fill-failure signal. Nothing here touches the subscription either way.
 	 */
 	async #runFill(options: RunFill) {
-		const { requestId, ranking, fill, cache, publisherPriority, unsubscribed, cancelled, streams } = options;
+		const { requestId, ranking, fill, cache, publisherPriority, unsubscribed, cancelled, streams, timescale } =
+			options;
 		const version = this.#session.version;
 
 		// Everything is inside the try so the cache fork is released on every path out,
@@ -1493,7 +1594,9 @@ export class Publisher {
 			}
 
 			const out = new FetchWriter({ stream, version, priority: publisherPriority });
-			const group = hooks.cachedGroup(cache, fill.start.group);
+			// Judged by the subscription's budget, as the Rust fill's fetched group is, so a fill
+			// parked on flow control or awaiting its acknowledgement gives up once it goes stale.
+			const group = hooks.judgedGroup(cache, fill.start.group);
 			if (!group) throw new NotFound("fill group unavailable");
 			const given = untilGivenUp(group, cancelled);
 			try {
@@ -1501,14 +1604,23 @@ export class Publisher {
 					out,
 					group,
 					slice: groupSlice(fill, group.start),
+					timescale,
 					cancelled: given.signal,
 				});
+				stream.close();
+				// The stream holds every byte it owes, so frames past its range failing upstream can
+				// no longer give it up: release the read, leaving the budget, as `#runGroup` does.
+				group.close();
+				// Its bytes still hold the connection until acknowledged, so a group gone stale
+				// meanwhile, or the subscriber leaving, resets it, as the Rust `RunFill` does.
+				await untilAborted(
+					stream.closed.catch(() => undefined),
+					given.signal,
+				);
 			} finally {
 				given.release();
 				group.close();
 			}
-
-			stream.close();
 			console.debug(`fill complete: fill=${requestId}`);
 		} catch (err: unknown) {
 			// A fill never fails the subscription; its own stream carries the failure.
@@ -1533,14 +1645,17 @@ export class Publisher {
 		out,
 		group,
 		slice,
+		timescale,
 		cancelled,
 	}: {
 		out: FetchWriter;
 		group: group.Consumer;
 		slice: GroupSlice;
+		timescale?: Timescale;
 		cancelled: AbortSignal;
 	}): Promise<void> {
 		let next = slice.skip;
+		const ids = timescale && new TimedIds(group.start, timescale);
 
 		// The subscriber leaving has to end the fill too. An absolute filter ending below the
 		// edge with no end object leaves `until` unset, so this reads until the group closes,
@@ -1553,13 +1668,17 @@ export class Publisher {
 
 			// Reading from the fill's start drops everything below it; see the same read in #runGroup.
 			const frame = await untilAborted(
-				race([hooks.readGroupFrame(group, false, slice.skip), out.stream.closed]),
+				race([hooks.readGroupFrame(group, false, ids ? 0 : slice.skip), out.stream.closed]),
 				cancelled,
 			);
 			if (!frame) break;
-			next = frame.index + 1;
-			if (slice.until !== undefined && frame.index >= slice.until) break;
-			await out.object(group.start, frame, cancelled);
+			const timed = ids?.next(frame);
+			const oid = timed ? Number(timed.id) : frame.index;
+			const tie = timed?.tie;
+			next = oid + 1;
+			if (slice.until !== undefined && oid >= slice.until) break;
+			if (oid < slice.skip) continue;
+			await out.object(group.start, frame, cancelled, oid, tie);
 		}
 	}
 
@@ -1654,7 +1773,10 @@ export class Publisher {
 				const { changed, dispose } = nextChange(this.#advertised, this.#grant, this.#auth?.ended);
 
 				const advertised = this.#advertised.peek();
-				const updated = advertised ? presented(prefix, advertised, carries) : new Map<Path.Valid, Advertised>();
+				const root = this.#publish && wireOf(this.#publish).root;
+				const updated = advertised
+					? presented(prefix, advertised, carries, { root })
+					: new Map<Path.Valid, Advertised>();
 				// A fresh pass sends a NAMESPACE for every entry, ahead of any change.
 				if (!answered) {
 					answered = true;
@@ -1770,7 +1892,7 @@ export class Publisher {
 			// Keyed by path.
 			const ns: Namespaces = { active: new Map(), refused: new Map(), offered: new Map() };
 			// How long to stay away the next time the peer ends each advertisement while idle,
-			// and the instance that wait is about.
+			// and the identity that wait is about.
 			const lapses = new Map<Path.Valid, { snap: Advertised; wait: number }>();
 			let retry = 0;
 
@@ -1814,7 +1936,7 @@ export class Publisher {
 				// Another broadcast at the path starts its backoff fresh, as a refusal does.
 				for (const [key, lapse] of lapses) {
 					const snap = updated.get(key);
-					if (snap === undefined || !sameInstance(lapse.snap, snap)) lapses.delete(key);
+					if (snap === undefined || !sameIdentity(lapse.snap, snap)) lapses.delete(key);
 				}
 
 				const outstanding = await this.#reconcile(ns, updated, target);
@@ -1846,7 +1968,7 @@ export class Publisher {
 	 * whether anything it should hold is still missing and worth coming back for.
 	 *
 	 * Nothing the peer cannot see is sent, a reprice updates the namespace in place, and
-	 * a changed instance is withdrawn before it is advertised again.
+	 * a changed identity is withdrawn before it is advertised again.
 	 * `ns` records what the peer holds rather than what we attempted: a declined
 	 * advertisement or update stays out of it, so the next turn offers it fresh instead
 	 * of believing it is already up.
@@ -1860,8 +1982,8 @@ export class Publisher {
 		for (const key of [...ns.refused.keys()]) {
 			const snap = updated.get(key);
 			const offered = ns.offered.get(key);
-			// Another publisher instance is another broadcast too.
-			if (snap === undefined || offered === undefined || !sameInstance(offered, snap)) {
+			// Another publisher identity is another broadcast too.
+			if (snap === undefined || offered === undefined || !sameIdentity(offered, snap)) {
 				ns.refused.delete(key);
 				ns.offered.delete(key);
 			}
@@ -1905,7 +2027,7 @@ export class Publisher {
 		ns.active = held;
 
 		// Keep the backoff only for a peer refusal that permits another offer. Local
-		// credit failures and unanswered requests are terminal for this broadcast instance.
+		// credit failures and unanswered requests are terminal for this broadcast identity.
 		return [...updated].some(
 			([key, snap]) =>
 				this.#change(key, held.get(key), snap, target) !== "same" && this.#pending(key, ns.refused),
@@ -2233,7 +2355,8 @@ export class Publisher {
 			try {
 				const broadcast = await this.#resolve(name, hold.signal);
 				const info = await wireOf(broadcast).resolveTrackInfo(msg.trackName, hold.signal);
-				const largest = wireOf(broadcast).largest(msg.trackName);
+				const timescale = idTimescale(info, version);
+				const largest = wireOf(broadcast).largest(msg.trackName, timescale);
 				answer = new TrackStatusOk({
 					largest: largest && { groupId: largest.group, objectId: BigInt(largest.frame) },
 					properties: trackProperties(info, msg.propertiesWanted),
@@ -2395,6 +2518,7 @@ class FetchWriter {
 	/** The track's Publisher Priority on the wire, which the first object states for all. */
 	readonly #priority: number;
 	#written = false;
+	#previousObject?: number;
 
 	constructor({ stream, version, priority }: { stream: Writer; version: IetfVersion; priority: number }) {
 		this.stream = stream;
@@ -2403,17 +2527,25 @@ class FetchWriter {
 	}
 
 	/** Write `read` of group `key`, following the prior object of that group, if any. */
-	async object(key: bigint, read: ReadGroupFrame, stop: AbortSignal): Promise<void> {
+	async object(
+		key: bigint,
+		read: ReadGroupFrame,
+		stop: AbortSignal,
+		object = read.index,
+		tie?: bigint,
+	): Promise<void> {
 		const chunks = read.chunks;
 		const obj = new FetchFrame({
 			payload: chunks ? undefined : read.frame.payload,
 			streamed: chunks?.size || undefined,
 			priority: this.#priority,
+			tie,
 		});
 		const position = {
 			group: key,
-			object: read.index,
+			object,
 			first: !this.#written,
+			previousObject: this.#previousObject,
 		};
 		await untilAborted(obj.encode(this.stream, position, this.#version), stop);
 		// Even an empty payload: the object exists only once committed, and may still be aborted.
@@ -2423,6 +2555,7 @@ class FetchWriter {
 				stop,
 			);
 		this.#written = true;
+		this.#previousObject = object;
 	}
 }
 
@@ -2489,12 +2622,44 @@ async function servingGroup(track: TrackSubscriber): Promise<group.Consumer | un
 	}
 }
 
-/** The model ranges a {@link ServeRange} asks for, whole groups through its last one. */
-function serveRanges(range: ServeRange): Range[] {
-	const out: Range = {};
-	if (range.start) out.start = { time: range.start.group };
-	if (range.end) out.end = { time: range.end.group };
-	return [out];
+/**
+ * A live join with no lag, as a SUBSCRIBE without an absolute start asks: a range from the oldest
+ * group would have a relay's route replay everything it retains, and SUBSCRIBE_OK then name the
+ * oldest group replayed so far as Largest. No group of it expires short of the publisher's max
+ * age, since moq-transport's SUBSCRIBE carries none. Mirrors the Rust `live_join`.
+ */
+const LIVE_JOIN: Pick<Subscription, "ranges"> = {
+	ranges: [{ start: { live: { min: Duration.ZERO, max: null } } }],
+};
+
+// `subscription` with every range at `policy`: moq-transport carries one priority and group order
+// for a whole subscription.
+function atPolicy(subscription: Subscription, policy: Policy): Subscription {
+	return { ...subscription, ranges: (subscription.ranges ?? []).map((range) => withPolicy(range, policy)) };
+}
+
+/**
+ * What to ask for a {@link ServeRange} resolved from `filter` against `edge`. A filter other
+ * than an absolute one starting at the latest group or past it stays a {@link LIVE_JOIN}, which
+ * the serve's cursor trims to the range: a time start there would also have the route replay
+ * what it retains. On a track with no group yet it asks from the oldest group, since nothing is
+ * retained, and a live join would start at whichever group lands first. Mirrors the Rust
+ * `ServeRange::request`.
+ */
+function serveRequest(range: ServeRange, filter?: Filter.Filter, edge?: LiveEdge): Pick<Subscription, "ranges"> {
+	const latest = edge?.latest;
+	const live =
+		filter !== undefined &&
+		filter.kind !== "absolute" &&
+		range.end === undefined &&
+		latest !== undefined &&
+		(range.start === undefined || range.start.group >= latest);
+	if (live) return LIVE_JOIN;
+	// From time zero rather than with no start: replacing a live join's range with an equal one
+	// would leave it where it already resolved.
+	const out: Range = { start: range.start?.group ?? 0n };
+	if (range.end) out.end = range.end.group;
+	return { ranges: [out] };
 }
 
 function rangeGroups(range: ServeRange): Groups {
@@ -2534,18 +2699,97 @@ type FillServe =
 	| { kind: "unsupported" };
 
 /** Snapshot the live edge of a track. */
-function liveEdge(track: TrackSubscriber): LiveEdge {
+/**
+ * The timescale a subscription's moq-timestamp Object IDs count in: a timed track's, on a draft-23+
+ * session, whether or not the request asked for track properties, so an Object ID names one frame.
+ * Undefined means dense frame ordinals.
+ */
+function idTimescale(info: Info, version: IetfVersion): Timescale | undefined {
+	return hasTimestampObjectIds(version) ? (info.timescale ?? undefined) : undefined;
+}
+
+/**
+ * Assigns moq-timestamp Object IDs to a group's frames as one stream reads them in order from frame
+ * 0 (draft-lcurley-moq-timestamp): each is its timestamp's offset from the group start, or one past
+ * the previous ID when a run of tied timestamps pushed that ID higher. Mirrors the Rust `TimedIds`.
+ */
+class TimedIds {
+	readonly #start: bigint;
+	readonly #timescale: Timescale;
+	#prior?: bigint;
+	// The previous frame's timestamp, in the timescale.
+	#priorDts?: bigint;
+	// The frame `next` reads, which follows the last.
+	#index = 0;
+
+	constructor(start: bigint, timescale: Timescale) {
+		this.#start = start;
+		this.#timescale = timescale;
+	}
+
+	/** The lowest ID the next frame can take. */
+	nextMin(): number {
+		return this.#prior === undefined ? 0 : Number(this.#prior) + 1;
+	}
+
+	/**
+	 * The ID of `read`, the next frame, and its `TIMESTAMP_TIE` when non-zero. A copy that no longer
+	 * holds the frames before it cannot prove its ID, so the read fails. A timestamp below the previous
+	 * one throws {@link TimestampMismatch}, as on lite-07: the draft forbids it, and a lite-05/06 copy
+	 * can still hold one.
+	 */
+	next(read: ReadGroupFrame): { id: bigint; tie?: bigint } {
+		if (read.index !== this.#index)
+			throw new StreamError(StreamCode.Internal, {
+				message: "the group's head is gone, so its Object IDs are unknown",
+			});
+		const dts = BigInt(floorAt(read.frame.timestamp, this.#timescale));
+		if (this.#priorDts !== undefined && dts < this.#priorDts) throw new TimestampMismatch();
+		this.#index++;
+		const { id, tie } = timestampObjectId(this.#start, this.#prior, dts);
+		this.#prior = id;
+		this.#priorDts = dts;
+		return { id, tie: tie > 0n ? tie : undefined };
+	}
+}
+
+/** Snapshot the live edge of a track, in moq-timestamp Object IDs at `timescale` when set. */
+function liveEdge(track: TrackSubscriber, timescale: Timescale | undefined): LiveEdge {
 	const latest = hooks.latestKey(track);
 	const largest = hooks.objectLargest(track);
 	if (!largest) return latest === undefined ? {} : { latest, next: { group: latest, object: 0n } };
 
 	const group = largest.group;
-	const object = BigInt(largest.frame);
+	const object = timescale ? timedObject(track, largest, timescale) : BigInt(largest.frame);
 	return {
 		latest,
 		largest: { group, object },
 		next: { group, object: object + 1n },
 	};
+}
+
+/**
+ * The moq-timestamp Object ID of frame `at`, from the group cached for it. A copy that cannot prove
+ * it answers the frame's ordinal, which the ID is never below: a Next Object subscription then
+ * starts at or before the true edge rather than past objects still to come.
+ */
+function timedObject(track: TrackSubscriber, at: TrackPosition, timescale: Timescale): bigint {
+	const cached = hooks.cachedGroup(track, at.group);
+	if (!cached) return BigInt(at.frame);
+	try {
+		return hooks.groupTimedId(cached, at.frame, timescale) ?? BigInt(at.frame);
+	} finally {
+		cached.close();
+	}
+}
+
+/**
+ * Whether `filter` counts groups back past the current one, which we refuse with
+ * NOT_SUPPORTED: keys are group starts, so no arithmetic on one counts groups, and a moq-lite
+ * range has no such start to serve it with.
+ */
+function countsBack(filter: Filter.Filter): boolean {
+	return filter.kind === "relative" && filter.groups > 1n;
 }
 
 /** The Locations a single Location Filter selects, resolved against the live edge. */
@@ -2567,7 +2811,8 @@ function filterRange(filter: Filter.Filter, edge: LiveEdge, version: IetfVersion
 		case "nextObject":
 			if (!edge.next || Filter.isDraft20(version)) return { start: edge.next };
 			return { start: { group: edge.next.group, object: 0n } };
-		// `{Largest.Group + 1 - groups, 0}`: 0 is the next group and 1 is the current one.
+		// `{Largest.Group + 1 - groups, 0}`: 0 is the next group and 1 is the current one, a
+		// live join; anything further back is refused before this (see `countsBack`).
 		// Counted from `Largest.Group`, which sits below the newest group while that group has
 		// no objects yet; only with no largest at all does the newest group stand in for it.
 		case "relative": {

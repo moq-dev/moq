@@ -85,6 +85,8 @@ asyncio.run(main())
    TrackConsumer
    DatagramConsumer
    GroupConsumer
+   MetaConsumer
+   MetaGroup
 ```
 
 ## Bandwidth
@@ -239,9 +241,10 @@ Rust side ([`moq-ffi`](https://crates.io/crates/moq-ffi)).
    AudioEncoderInput
    Subscription
    TrackInfo
+   TrackRefresh
    FetchGroupOptions
    RouteInfo
-   Instance
+   Identity
    ConnectionStats
 ```
 

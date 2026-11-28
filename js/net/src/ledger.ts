@@ -10,14 +10,20 @@ const compare = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
  *
  * A group reset before its header arrived leaves no trace, and QUIC does not order streams,
  * so a stream opened before the end can still be in flight after it. This bounds the wait on
- * IETF, and on moq-lite when the subscription has no max delay to bound it with.
+ * IETF, and on moq-lite when the subscription has no budget to bound it with.
  */
 export const GRACE = Duration.millis(1000);
 
-/** The grace for a subscription with `delay.max`: how long it was willing to wait for a late group anyway, or {@link GRACE} without one. */
+/** The grace for a staleness budget of `maxDelay`: how long it was willing to wait for a late group anyway, or {@link GRACE} for zero. */
 export function grace(maxDelay: Duration): Duration {
 	return maxDelay.isZero() ? GRACE : maxDelay;
 }
+
+/**
+ * Maximum number of disjoint runs retained in a single {@link Ledger}, bounding memory even
+ * when no grace expires gaps (such as a lite-07 proven tail moving across many disjoint ranges).
+ */
+export const MAX_RUNS = 4096;
 
 // A run of accounted keys `[start, end)`, and when the gap below it opened, which is
 // when its missing groups became late.
@@ -46,6 +52,16 @@ export class Ledger {
 	#last?: Run;
 	// Exclude the leading gap, which has no lower run to fold into.
 	#next?: Run;
+	#maxRuns: number;
+
+	constructor(maxRuns = MAX_RUNS) {
+		this.#maxRuns = maxRuns;
+	}
+
+	/** How many disjoint runs the ledger holds. */
+	get size(): number {
+		return this.#runs.size;
+	}
 
 	#insert(run: Run): void {
 		this.#runs.insert(run);
@@ -90,18 +106,29 @@ export class Ledger {
 		if (!below) this.#insert(run);
 		if (!next) this.#last = run;
 		this.#nextExpiry();
+		while (this.#runs.size > this.#maxRuns && this.foldOldest() !== undefined) {}
+	}
+
+	/** Fold the oldest gap into the runs around it however young, returning the keys it held. */
+	foldOldest(): { start: bigint; end: bigint } | undefined {
+		const run = this.#next;
+		if (!run) return undefined;
+		const below = this.#runs.lower(run.start);
+		if (!below) throw new Error("an expiring gap must have a lower run");
+		const gap = { start: below.end, end: run.start };
+		below.end = run.end;
+		this.#remove(run);
+		if (this.#last === run) this.#last = below;
+		this.#nextExpiry();
+		return gap;
 	}
 
 	/** Fold every gap at least `grace` old into the runs around it. */
-	expire(at: Instant, grace: Duration): void {
+	expire(at: Instant, grace: Duration | undefined): void {
+		// No grace: a gap is waited for until something accounts for it.
+		if (grace === undefined) return;
 		while (this.#next && at.since(this.#next.since).ge(grace)) {
-			const run = this.#next;
-			const below = this.#runs.lower(run.start);
-			if (!below) throw new Error("an expiring gap must have a lower run");
-			below.end = run.end;
-			this.#remove(run);
-			if (this.#last === run) this.#last = below;
-			this.#nextExpiry();
+			this.foldOldest();
 		}
 	}
 
@@ -113,12 +140,6 @@ export class Ledger {
 	/** The lowest key accounted for. */
 	first(): bigint | undefined {
 		return this.#runs.first()?.start;
-	}
-
-	/** The exclusive end of the run accounting for `key`, undefined when none does. */
-	runEnd(key: bigint): bigint | undefined {
-		const run = this.#runs.floor(key);
-		return run !== undefined && key < run.end ? run.end : undefined;
 	}
 
 	/** The exclusive end of the highest run starting at or below `key`. */

@@ -12,15 +12,17 @@
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.
 
 mod ingest;
+mod mesh;
 mod request;
 mod session;
 
 pub use ingest::ingest;
+pub use mesh::{RouteMesh, RouteShape, RouteTally};
 pub use request::request;
 pub use session::{session_ietf, session_lite};
 
 /// Lite-07 publisher run loops for the publisher bench.
-pub use crate::lite::CoverageBench;
+pub use crate::lite::{CoverageBench, UpdateBench};
 
 use bytes::Bytes;
 
@@ -228,6 +230,21 @@ impl CanonicalStorage {
 	}
 }
 
+/// A session at its live-edge budget whose every write reclaims, for the edges bench.
+pub struct LiveEdges(crate::model::track::EdgesBench);
+
+impl LiveEdges {
+	/// `quiet` edges holding a `frame`-byte frame nobody read, and one written edge.
+	pub fn new(quiet: usize, frame: usize) -> Self {
+		Self(crate::model::track::EdgesBench::new(quiet, frame))
+	}
+
+	/// Write a `frame`-byte frame to the written edge and read it.
+	pub fn write(&mut self) {
+		self.0.write()
+	}
+}
+
 /// Every target, keyed by the name of its `fuzz_targets/<name>.rs` shim.
 pub const TARGETS: &[(&str, Target)] = &[
 	("lite", lite_wire),
@@ -408,7 +425,7 @@ pub fn lite_wire(data: &[u8]) -> bool {
 		6 => roundtrip::<lite::Subscribe<'_>, _>(rest, &mut Vec::new(), version),
 		7 => roundtrip::<lite::SubscribeOk, _>(rest, &mut Vec::new(), version),
 		8 => roundtrip::<lite::SubscribeStart, _>(rest, &mut Vec::new(), version),
-		9 => roundtrip::<lite::SubscribeFinish, _>(rest, &mut Vec::new(), version),
+		9 => roundtrip::<lite::SubscribeEnd, _>(rest, &mut Vec::new(), version),
 		10 => roundtrip::<lite::SubscribeUpdate, _>(rest, &mut Vec::new(), version),
 		11 => roundtrip::<lite::SubscribeDrop, _>(rest, &mut Vec::new(), version),
 		12 => roundtrip::<lite::SubscribeResponse, _>(rest, &mut Vec::new(), version),
@@ -498,10 +515,10 @@ impl AnnounceWriter {
 			Announced::Start(suffix, hops) => {
 				let (_, suffix) = self.encoder.start(suffix.clone());
 				match routes {
-					// A fixed instance, so the bytes stay pinned and match what `js/net` writes.
+					// A fixed identity, so the bytes stay pinned and match what `js/net` writes.
 					true => lite::AnnounceBroadcast::Start {
 						suffix,
-						instance: "a".parse().unwrap(),
+						identity: "a".parse().unwrap(),
 						claim: announce_claim(hops),
 					},
 					false => lite::AnnounceBroadcast::Active {
@@ -545,13 +562,13 @@ pub fn excluding(origin: crate::origin::Consumer, peer: u64) -> crate::origin::C
 	origin.excluding(crate::Hop::from_wire(peer))
 }
 
-/// A fresh instance as a session mints one for a route an older wire delivered, for tests
+/// A fresh identity as a session mints one for a route an older wire delivered, for tests
 /// outside the crate that route one without an older session.
-pub fn minted_instance() -> crate::Instance {
-	crate::Instance::minted()
+pub fn minted_identity() -> crate::Identity {
+	crate::Identity::minted()
 }
 
-/// A peer's wire route: its hop ids, cost, and instance at an epoch, as a session
+/// A peer's wire route: its hop ids, cost, and identity at an epoch, as a session
 /// decodes one, for benches and tests that land or update forwarded routes.
 ///
 /// Panics on a chain no session would decode: longer than 32, or naming a non-zero id
@@ -559,14 +576,39 @@ pub fn minted_instance() -> crate::Instance {
 pub fn route_info(
 	hops: impl IntoIterator<Item = u64>,
 	cost: u64,
-	instance: Option<(crate::Instance, u64)>,
+	identity: Option<(crate::Identity, u64)>,
 ) -> crate::origin::RouteInfo {
 	let info = crate::origin::RouteInfo::new()
 		.with_hops(hop_chain(hops))
 		.with_cost(cost);
-	match instance {
-		Some((instance, epoch)) => info.with_instance(instance, epoch),
+	match identity {
+		Some((identity, epoch)) => info.with_identity(identity, epoch),
 		None => info,
+	}
+}
+
+/// An [`Update`](crate::origin::RouteKind::Update) of the route at `prefix` with `cost`, as a
+/// consuming cursor yields it, for benches that replay route events.
+pub fn route_update(prefix: &str, cost: u64) -> crate::origin::RouteEvent {
+	crate::origin::RouteEvent {
+		kind: crate::origin::RouteKind::Update,
+		announce: announce(prefix, cost),
+	}
+}
+
+/// The announces a session replays for a burst of route events: each prefix's last active
+/// event, in event order. For benches of the replay.
+pub fn replay(events: Vec<crate::origin::RouteEvent>) -> Vec<crate::announce::Announce> {
+	crate::lite::replay::initial(events)
+}
+
+/// A route over `prefix` with `cost`, as an announcement listing reports it, for tests that
+/// hand one to code that consumes announcements.
+pub fn announce(prefix: &str, cost: u64) -> crate::announce::Announce {
+	crate::announce::Announce {
+		prefix: crate::Path::new(prefix).unwrap(),
+		captures: None,
+		route: route_info([], cost, None),
 	}
 }
 
@@ -606,11 +648,7 @@ fn route_clock() -> kio::clock::Deadlines {
 
 /// The forwarding node of the relay `relay`.
 fn route_id(relay: u64) -> crate::route::NodeId {
-	crate::route::NodeId {
-		relay,
-		start: 1,
-		marked: false,
-	}
+	crate::route::NodeId { relay, marked: false }
 }
 
 /// A link to a neighbour in `role`.
@@ -663,19 +701,19 @@ fn route_drain<'a>(streams: impl IntoIterator<Item = &'a crate::route::node::Str
 pub struct RouteNode {
 	node: crate::route::Node,
 	streams: Vec<crate::route::node::Stream>,
-	instance: crate::Instance,
+	identity: crate::Identity,
 }
 
 impl RouteNode {
 	/// A node holding `claims` claims of its own under `live/`, answering one session
 	/// per prefix in `streams`, each already sent its initial set.
 	pub fn new(claims: usize, streams: &[&str]) -> Self {
-		let node = crate::route::Node::new(route_id(1), route_clock());
-		let instance = crate::Instance::random();
+		let node = crate::route::Node::new(route_id(1), true, route_clock());
+		let identity = crate::Identity::random();
 		for i in 0..claims {
 			let path = Path::new(&format!("live/{i}")).unwrap();
 			let live = crate::route::relay::Change::Live(route_claim(0, 0));
-			node.own(false, (path, instance.clone()), live);
+			node.own(false, (path, identity.clone()), live);
 		}
 		let streams = (streams.iter().enumerate())
 			.map(|(i, prefix)| {
@@ -688,7 +726,7 @@ impl RouteNode {
 		let node = Self {
 			node,
 			streams,
-			instance,
+			identity,
 		};
 		node.drain();
 		node
@@ -700,7 +738,7 @@ impl RouteNode {
 			true => crate::route::relay::Change::Live(route_claim(0, 0)),
 			false => crate::route::relay::Change::Ended,
 		};
-		let broadcast = (Path::new(path).unwrap(), self.instance.clone());
+		let broadcast = (Path::new(path).unwrap(), self.identity.clone());
 		self.node.own(false, broadcast, change);
 	}
 
@@ -718,7 +756,7 @@ pub struct RouteRelay {
 	answer: Vec<crate::route::node::Stream>,
 	#[allow(dead_code, reason = "held so the streams keep a node to talk to")]
 	node: crate::route::Node,
-	instance: crate::Instance,
+	identity: crate::Identity,
 	claims: usize,
 	/// The origin's revision as the first session last heard it.
 	rev: u64,
@@ -734,7 +772,7 @@ impl RouteRelay {
 	/// A relay that already heard the origin's `claims` claims under `live/` on each of
 	/// `streams` sessions, and told them to each of `answers` sessions.
 	fn new(claims: usize, streams: usize, answers: usize) -> Self {
-		let node = crate::route::Node::new(route_id(2), route_clock());
+		let node = crate::route::Node::new(route_id(2), true, route_clock());
 		let answer = (0..answers as u64)
 			.map(|i| {
 				let stream = node.connect(i + 1, route_leaf()).unwrap();
@@ -743,7 +781,7 @@ impl RouteRelay {
 				stream
 			})
 			.collect();
-		let instance = crate::Instance::random();
+		let identity = crate::Identity::random();
 		let rev = claims as u64;
 		let origin = route_id(Self::ORIGIN);
 		let receive = (0..streams as u64)
@@ -769,7 +807,7 @@ impl RouteRelay {
 				};
 				receive.recv(route).unwrap();
 				let changes = (0..claims).map(|i| (i, route_claim(0, 0))).collect();
-				Self::hear(&receive, &instance, changes, rev);
+				Self::hear(&receive, &identity, changes, rev);
 				receive
 			})
 			.collect();
@@ -777,7 +815,7 @@ impl RouteRelay {
 			receive,
 			answer,
 			node,
-			instance,
+			identity,
 			claims,
 			rev,
 			behind: Default::default(),
@@ -811,14 +849,14 @@ impl RouteRelay {
 	/// `stream` hears the origin change the claims `changes` names, up to `rev`.
 	fn hear(
 		stream: &crate::route::node::Stream,
-		instance: &crate::Instance,
+		identity: &crate::Identity,
 		changes: Vec<(usize, crate::route::node::Claim)>,
 		rev: u64,
 	) {
 		let changes = (changes.into_iter())
 			.map(|(i, claim)| {
 				let path = Path::new(&format!("live/{i}")).unwrap();
-				((path, instance.clone()), crate::route::relay::Change::Live(claim))
+				((path, identity.clone()), crate::route::relay::Change::Live(claim))
 			})
 			.collect();
 		let claims = crate::route::node::Msg::Claims {
@@ -835,7 +873,7 @@ impl RouteRelay {
 	pub fn change(&mut self, changes: usize) -> usize {
 		self.rev += 1;
 		let changes = (0..changes).map(|i| (i, route_claim(0, self.rev))).collect();
-		Self::hear(&self.receive[0], &self.instance, changes, self.rev);
+		Self::hear(&self.receive[0], &self.identity, changes, self.rev);
 		self.drain()
 	}
 
@@ -850,17 +888,17 @@ impl RouteRelay {
 		self.rev += 1;
 		Self::hear(
 			&self.receive[0],
-			&self.instance,
+			&self.identity,
 			vec![(0, route_claim(epoch, 0))],
 			self.rev,
 		);
 		let serves: Vec<_> = std::iter::from_fn(|| self.receive[0].try_serve()).collect();
 		for serve in &serves {
 			if let crate::route::node::Output::Serve {
-				origin, path, instance, ..
+				origin, path, identity, ..
 			} = serve
 			{
-				self.receive[0].serving(*origin, &(path.clone(), instance.clone()), true);
+				self.receive[0].serving(*origin, &(path.clone(), identity.clone()), true);
 			}
 		}
 		serves.len() + self.drain()
@@ -871,7 +909,7 @@ impl RouteRelay {
 		self.rev += 1;
 		let i = self.rev as usize % self.claims;
 		let changes = vec![(i, route_claim(0, self.rev))];
-		Self::hear(&self.receive[0], &self.instance, changes, self.rev);
+		Self::hear(&self.receive[0], &self.identity, changes, self.rev);
 		self.behind.push_back((self.rev, i));
 	}
 
@@ -880,7 +918,7 @@ impl RouteRelay {
 	pub fn step(&mut self) -> usize {
 		self.advance();
 		let (rev, i) = self.behind.pop_front().expect("the second session lags");
-		Self::hear(&self.receive[1], &self.instance, vec![(i, route_claim(0, rev))], rev);
+		Self::hear(&self.receive[1], &self.identity, vec![(i, route_claim(0, rev))], rev);
 		self.drain()
 	}
 
@@ -895,7 +933,7 @@ pub struct RouteFollower {
 	#[allow(dead_code, reason = "held so the stream keeps a node to talk to")]
 	node: crate::route::Node,
 	stream: crate::route::node::Stream,
-	instance: crate::Instance,
+	identity: crate::Identity,
 	prefixes: usize,
 	claims: usize,
 	/// The next prefix [`Self::refollow`] replaces.
@@ -905,12 +943,12 @@ pub struct RouteFollower {
 impl RouteFollower {
 	/// A node asking for `prefixes` prefixes `live/{k}`, each holding `claims` claims.
 	pub fn new(prefixes: usize, claims: usize) -> Self {
-		let node = crate::route::Node::new(route_id(2), route_clock());
+		let node = crate::route::Node::new(route_id(2), true, route_clock());
 		let stream = node.connect(1, route_leaf()).unwrap();
 		let follower = Self {
 			node,
 			stream,
-			instance: crate::Instance::random(),
+			identity: crate::Identity::random(),
 			prefixes,
 			claims,
 			next: 0,
@@ -939,7 +977,7 @@ impl RouteFollower {
 			.map(|j| {
 				let path = Path::new(&format!("live/{k}/{j}")).unwrap();
 				let live = crate::route::relay::Change::Live(route_claim(0, 0));
-				((path, self.instance.clone()), live)
+				((path, self.identity.clone()), live)
 			})
 			.collect();
 		let announce = crate::route::node::Msg::Announce { changes };
@@ -1177,29 +1215,37 @@ impl LiteSample {
 		match self {
 			Self::Video | Self::Audio => {
 				for (delta, size) in self.frames() {
-					w.varint(varint::zigzag(delta)).unwrap();
-					w.varint(size).unwrap();
+					let wire = match version.has_group_end() {
+						true => delta as u64,
+						false => varint::zigzag(delta),
+					};
+					if version.has_length_first() {
+						w.varint(size + 1).unwrap();
+						w.varint(wire).unwrap();
+					} else {
+						w.varint(wire).unwrap();
+						w.varint(size).unwrap();
+					}
 				}
 			}
 			Self::Group => lite::Group {
 				subscribe: 3,
 				key: 1_234,
-				previous: None,
 				frame_start: 0,
 			}
 			.encode(w, version)
 			.unwrap(),
 			Self::Subscribe => lite::Subscribe {
 				order: crate::track::Order::Descending,
-				instance: None,
+				identity: None,
 				node: None,
 				id: 3,
 				broadcast: Path::from_static("room/alice"),
 				track: "video".into(),
 				priority: 2,
 				max_delay: Some(std::time::Duration::from_secs(10)),
-				min_delay: None,
-				ranges: vec![lite::Range::OLDEST],
+				ranges: vec![lite::Range::OPEN],
+				meta: false,
 			}
 			.encode(w, version)
 			.unwrap(),
@@ -1390,37 +1436,39 @@ impl Default for Messages {
 		Self {
 			lite_subscribe: lite::Subscribe {
 				order: crate::track::Order::Descending,
-				instance: None,
+				identity: None,
 				node: None,
 				id: 7,
 				broadcast: Path::from_static("room/alice"),
 				track: "video".into(),
 				priority: 3,
 				max_delay: Some(Duration::from_millis(500)),
-				min_delay: None,
 				ranges: vec![lite::Range {
 					start: Some(lite::Anchor::Absolute(crate::track::Position::group(1_000))),
 					end: None,
+					..lite::Range::OPEN
 				}],
+				meta: false,
 			},
 			lite_update: lite::SubscribeUpdate {
 				wanted_group: None,
 				order: crate::track::Order::Descending,
 				priority: 4,
 				max_delay: Some(Duration::from_millis(500)),
-				min_delay: None,
 				// Lite-06, the bench's version, restates the ranges.
 				ranges: lite::RangeEdit::Replace(vec![lite::Range {
 					start: Some(lite::Anchor::Absolute(crate::track::Position::group(1_000))),
 					end: Some(lite::Anchor::Absolute(crate::track::Position::group(2_001))),
+					..lite::Range::OPEN
 				}]),
 			},
 			lite_start: lite::SubscribeResponse::Start(lite::SubscribeStart {
-				largest: None,
-				starts: vec![Some(1_234)],
+				id: 0,
+				start: Some(1_234),
+				largest: lite::Edge::Unknown,
 			}),
 			lite_info: lite::TrackInfo {
-				refresh: None,
+				refresh: crate::track::Refresh::default(),
 				priority: 1,
 				max_age: Some(Duration::from_secs(10)),
 				timescale: Some(crate::Timescale::MICRO),
@@ -1429,7 +1477,6 @@ impl Default for Messages {
 			lite_group: lite::Group {
 				subscribe: 7,
 				key: 123_456,
-				previous: None,
 				frame_start: 0,
 			},
 			ietf_subscribe: ietf::Subscribe {
@@ -1573,14 +1620,14 @@ pub fn encode_subscribe(broadcast: &Path, track: &str, ietf: bool, out: &mut Vec
 		false => lite::Subscribe {
 			id: 0,
 			broadcast: broadcast.clone(),
-			instance: None,
+			identity: None,
 			node: None,
 			track: track.into(),
 			priority: 0,
 			max_delay: Some(std::time::Duration::ZERO),
-			min_delay: None,
-			ranges: vec![lite::Range::OLDEST],
+			ranges: vec![lite::Range::OPEN],
 			order: track::Order::Descending,
+			meta: false,
 		}
 		.encode(w, BENCH_LITE)
 		.unwrap(),
@@ -1830,10 +1877,10 @@ const TYPED_LITE_SEEDS: &[(u8, &[u8])] = &[
 	(30, &[7, 0, 0, 0, 0, 0, 0, 0]),
 	(27, &[0, 3, 0, 0, 0]),
 	// ROUTE, ROUTE_END, DEAD, DRAIN, ANNOUNCE_FLOOR, ANNOUNCE_REQUEST, ANNOUNCE_OK.
-	(5, &[7, 8, 1, 7, 1, 0, 0, 0, 0x80, 1]),
+	(5, &[7, 7, 1, 7, 0, 0, 0, 0x80, 1]),
 	(5, &[8, 1, 0]),
-	(5, &[9, 7, 7, 1, 0, 2, 9, 1, 0]),
-	(5, &[10, 3, 7, 1, 0]),
+	(5, &[9, 5, 7, 0, 2, 9, 0]),
+	(5, &[10, 2, 7, 0]),
 	(5, &[3, 2, 0, 1]),
 	(5, &[5, 4, 0, 1, 0, 0]),
 	(5, &[6, 0]),
@@ -2433,7 +2480,7 @@ pub struct RequestValidity {
 }
 
 impl RequestValidity {
-	/// Watch which instance this route's peer selects for a path.
+	/// Watch which identity this route's peer selects for a path.
 	pub fn new(route: &crate::origin::Claim, path: &crate::Path) -> Self {
 		Self {
 			watch: crate::model::broadcast::RequestValidity::for_source(route, path),
@@ -2550,7 +2597,9 @@ mod tests {
 	/// found stays fixed on the stable toolchain, in the suite CI already runs.
 	#[test]
 	fn regressions() {
-		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions");
+		let root =
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+				.join("fuzz/regressions");
 
 		for (name, target) in TARGETS {
 			let dir = root.join(name);

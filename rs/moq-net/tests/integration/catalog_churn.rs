@@ -28,9 +28,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const STUCK_AFTER: Duration = Duration::from_secs(120);
 
 fn produce_origin(hop: u64) -> origin::Producer {
-	let (producer, driver) = origin::Producer::new(origin::Config::new(std::num::NonZeroU64::new(hop).unwrap()));
+	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.proxy = true;
+	let (producer, driver) = origin::Producer::new(config);
 	support::harness::spawn(driver);
-	producer.with_proxy(true)
+	producer
 }
 
 async fn link(version: Version, from: &origin::Producer, to: &origin::Producer) -> MockPair {
@@ -446,13 +448,13 @@ async fn churn(version: &str) {
 	assert!(failures.is_empty(), "{version}:\n{}", failures.join("\n"));
 }
 
-/// Routes carry the publisher's instance, so subscriptions resume across them.
+/// Routes carry the publisher's identity, so subscriptions resume across them.
 #[kio::test]
 async fn catalog_churn_lite_07() {
 	churn("moq-lite-07-wip").await;
 }
 
-/// No instance on the wire: a route change ends subscriptions, which must fail loudly.
+/// No identity on the wire: a route change ends subscriptions, which must fail loudly.
 #[kio::test]
 async fn catalog_churn_lite_06() {
 	churn("moq-lite-06").await;

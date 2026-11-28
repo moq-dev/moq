@@ -64,8 +64,8 @@ pub async fn listen_import(target: ImportTarget, listen: Listen) -> anyhow::Resu
 
 /// WHEP server: serve WebRTC plays of `name` from the Origin (export).
 pub async fn listen_export(origin: moq_net::origin::Consumer, name: String, listen: Listen) -> anyhow::Result<()> {
-	let scope = moq_net::Patterns::from(
-		moq_net::Pattern::subtree(&name).with_context(|| format!("invalid broadcast name `{name}`"))?,
+	let scope = moq_net::Prefixes::from(
+		moq_net::Prefix::try_from(name.as_str()).with_context(|| format!("invalid broadcast name `{name}`"))?,
 	);
 	let subscriber = origin
 		.scope("", &scope)
@@ -76,8 +76,8 @@ pub async fn listen_export(origin: moq_net::origin::Consumer, name: String, list
 
 /// Restrict a producer to the single broadcast `name` so a WHIP peer can only publish it.
 fn scope_producer(origin: &moq_net::origin::Producer, name: &str) -> anyhow::Result<moq_net::origin::Producer> {
-	let scope = moq_net::Patterns::from(
-		moq_net::Pattern::subtree(name).with_context(|| format!("invalid broadcast name `{name}`"))?,
+	let scope = moq_net::Prefixes::from(
+		moq_net::Prefix::try_from(name).with_context(|| format!("invalid broadcast name `{name}`"))?,
 	);
 	origin
 		.scope("", &scope)
@@ -85,14 +85,14 @@ fn scope_producer(origin: &moq_net::origin::Producer, name: &str) -> anyhow::Res
 }
 
 /// WHEP client: pull a remote broadcast into the Origin under `target.name` (import),
-/// announced under `instance` once its catalog names a track.
-pub async fn connect_import(target: ImportTarget, url: Url, instance: moq_net::Instance) -> anyhow::Result<()> {
+/// announced under `identity` once its catalog names a track.
+pub async fn connect_import(target: ImportTarget, url: Url, identity: moq_net::Identity) -> anyhow::Result<()> {
 	let name = &target.name;
 	// Hidden until the catalog exists: a viewer or export that resolved the broadcast earlier
 	// would find no catalog track. Held until the pull ends.
 	let route = target
 		.origin
-		.route(name, moq_net::origin::RouteOptions::hidden().with_instance(instance, 0))
+		.route(name, moq_net::origin::RouteOptions::hidden().with_identity(identity, 0))
 		.context("failed to create broadcast")?;
 	let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), target.ingest.catalog())?;
 	let client = moq_webrtc::Client::new(moq_webrtc::client::Config::default())?;
@@ -181,7 +181,7 @@ mod tests {
 			name: "pulled".to_string(),
 			ingest: moq_mux::Ingest::default(),
 		};
-		let pull = tokio::spawn(connect_import(target, url, moq_net::Instance::random()));
+		let pull = tokio::spawn(connect_import(target, url, moq_net::Identity::random()));
 
 		let (offer, _) = listener.accept().await.unwrap();
 		assert!(

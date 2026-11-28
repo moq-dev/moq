@@ -53,7 +53,9 @@ async fn run(relay: bool, js_publishes: bool) {
 		let local = local.clone();
 		tokio::spawn(async move {
 			// A relay carries what it learned on to its other peers (moq-lite-07).
-			let relayed = moq_tokio::origin::spawn().with_proxy(true);
+			let mut config = moq_net::origin::Config::default();
+			config.proxy = true;
+			let relayed = moq_tokio::origin::spawn_config(config);
 			let mut sessions = Vec::new();
 			for _ in 0..if relay { 2 } else { 1 } {
 				let request = server.accept().await.unwrap();
@@ -74,7 +76,9 @@ async fn run(relay: bool, js_publishes: bool) {
 	let client = client.init(Default::default()).unwrap();
 
 	let spawn = |mode: &str| {
-		let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/datagram-tracks/client.ts");
+		let script =
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+				.join("../../test/datagram-tracks/client.ts");
 		let mut child = tokio::process::Command::new("bun")
 			.arg(script)
 			.arg(url.as_str())

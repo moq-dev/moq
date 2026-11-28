@@ -16,10 +16,11 @@ use support::harness::{MockConnectOptions, MockPair, connect_mock};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
-	let (producer, driver) =
-		moq_net::origin::Producer::new(moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap()));
+	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.proxy = true;
+	let (producer, driver) = moq_net::origin::Producer::new(config);
 	support::harness::spawn(driver);
-	producer.with_proxy(true)
+	producer
 }
 
 fn lite07() -> Version {
@@ -32,15 +33,17 @@ async fn next(tracks: &mut moq_net::broadcast::Tracks) -> String {
 	let named = |kind: Kind, name: &str| match kind {
 		Kind::Track => name.to_string(),
 		Kind::Datagrams => format!("d:{name}"),
+		kind => panic!("unexpected kind {kind:?}"),
 	};
 	match kio::clock::timeout(TIMEOUT, tracks.next())
 		.await
 		.expect("listing stalled")
 	{
-		Ok(Some(TracksEvent::Added { name, info })) => format!("+{}", named(info.kind(), &name)),
-		Ok(Some(TracksEvent::Removed { kind, name })) => format!("-{}", named(kind, &name)),
-		Ok(Some(TracksEvent::Finished { kind, name })) => format!("~{}", named(kind, &name)),
+		Ok(Some(TracksEvent::Added { name, info, .. })) => format!("+{}", named(info.kind(), &name)),
+		Ok(Some(TracksEvent::Removed { kind, name, .. })) => format!("-{}", named(kind, &name)),
+		Ok(Some(TracksEvent::Finished { kind, name, .. })) => format!("~{}", named(kind, &name)),
 		Ok(Some(TracksEvent::Synced)) => "synced".into(),
+		Ok(Some(event)) => panic!("unexpected event {event:?}"),
 		Ok(None) => "end".into(),
 		Err(err) => format!("error: {err}"),
 	}
@@ -108,7 +111,7 @@ async fn a_listing_carries_track_info() {
 		.with_timescale(moq_net::Timescale::MILLI)
 		.with_max_age(Duration::from_secs(3))
 		.with_priority(9)
-		.with_refresh(4)
+		.with_refresh(moq_net::track::Refresh::default().with_ratio(4))
 		.with_compression(moq_net::track::Compression::Deflate);
 	let _a = broadcast.broadcast().create_track("a", info).unwrap();
 	broadcast.announce().unwrap();
@@ -122,6 +125,7 @@ async fn a_listing_carries_track_info() {
 	let Some(TracksEvent::Added {
 		name,
 		info: Listed::Track(info),
+		..
 	}) = event
 	else {
 		panic!("expected an add, got {event:?}");
@@ -130,7 +134,7 @@ async fn a_listing_carries_track_info() {
 	assert_eq!(info.timescale, Some(moq_net::Timescale::MILLI));
 	assert_eq!(info.max_age, Some(Duration::from_secs(3)));
 	assert_eq!(info.priority, 9);
-	assert_eq!(info.refresh, Some(4));
+	assert_eq!(info.refresh, moq_net::track::Refresh::default().with_ratio(4));
 	assert_eq!(info.compression, moq_net::track::Compression::Deflate);
 }
 
@@ -165,6 +169,7 @@ async fn a_session_lists_its_peers_datagram_tracks() {
 	let Some(TracksEvent::Added {
 		name,
 		info: Listed::Datagrams(info),
+		..
 	}) = event
 	else {
 		panic!("expected the datagram track, got {event:?}");
@@ -335,7 +340,7 @@ async fn a_listing_past_the_announces_cap_is_reset() {
 	);
 }
 
-/// A relay's listing follows its broadcast onto another route of the same instance when
+/// A relay's listing follows its broadcast onto another route of the same identity when
 /// the serving one dies: a track listed afterwards still reaches the downstream reader.
 ///
 /// `P` is pulled by `A` directly and through `B`; `D` lists through `A`. `A`'s session

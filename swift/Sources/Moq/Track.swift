@@ -20,16 +20,19 @@ public final class TrackConsumer: AsyncSequence, Sendable {
         (try await ffi.nextGroup()).map(GroupConsumer.init)
     }
 
-    /// The next group in arrival order, which may be out of start order. `nil` once
-    /// the track ends.
+    /// The next group in arrival order, which may be out of start order: groups
+    /// already held come in the subscription's group order, newest first unless it
+    /// asks ascending. `nil` once the track ends.
     public func recvGroup() async throws -> GroupConsumer? {
         (try await ffi.recvGroup()).map(GroupConsumer.init)
     }
 
     /// Read the first raw frame of the next group. Convenience for
     /// one-frame-per-group tracks (status/command style). Completed empty groups
-    /// are skipped. `nil` only once the track ends. Cancelling one call keeps
-    /// the current group so a later `readFrame` or `nextGroup` still sees it.
+    /// are skipped, and so are failed ones. `nil` only once the track ends, and
+    /// it throws only when the track ends with an error, or with `AlreadyCommitted`
+    /// once this track was read with `recvGroup`. Cancelling one call
+    /// keeps the current group so a later `readFrame` or `nextGroup` still sees it.
     public func readFrame() async throws -> Frame? {
         try await ffi.readFrame()
     }
@@ -39,11 +42,22 @@ public final class TrackConsumer: AsyncSequence, Sendable {
         ffi.info()
     }
 
-    /// Change this subscriber's delivery preferences. Throws on a time anchor the track
+    /// Change this subscriber's delivery preferences. Throws on a range time the track
     /// can't serve.
     public func update(subscription: Subscription) throws {
         try checkSubscription(subscription)
         try ffi.update(subscription: subscription)
+    }
+
+    /// Ask the publisher for a group newer than the newest held, returning once the request
+    /// is sent. Judged by the track's `TrackRefresh`: it is sent once the newest group is old
+    /// enough, when whatever serves the track reads it (the session forwarding it upstream, or
+    /// a local publisher waiting in `TrackDemand.refresh()`). Concurrent calls share one
+    /// request and all return when it is sent. Cancelling the task before then withdraws its
+    /// request. Returns at once when there is nothing to send, or when a newer group lands
+    /// first. The new group arrives through the normal reads, such as `nextGroup`.
+    public func refresh() async throws {
+        try await ffi.refresh()
     }
 
     /// Cancel all current and future reads.
@@ -51,8 +65,9 @@ public final class TrackConsumer: AsyncSequence, Sendable {
         ffi.cancel()
     }
 
-    /// Groups in arrival order, including out-of-order deliveries. The default
-    /// `AsyncSequence` iteration uses start order instead.
+    /// Groups in arrival order, including out-of-order deliveries. Groups already held come in
+    /// the subscription's order, newest first unless it asks ascending, as `recvGroup` returns
+    /// them. The default `AsyncSequence` iteration uses start order instead.
     public var groupsAsArrived: AsyncThrowingStream<GroupConsumer, Swift.Error> {
         moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
             (try await ffi.recvGroup()).map(GroupConsumer.init)
@@ -101,7 +116,84 @@ public final class GroupConsumer: AsyncSequence, Sendable {
     }
 }
 
-/// A watch-only handle to whether a published track has subscribers.
+/// Read side of a metadata subscription: a track's groups, each frame as its header alone.
+/// Iterating yields groups in arrival order: `for try await group in meta { ... }`.
+public final class MetaConsumer: AsyncSequence, Sendable {
+    /// The group emitted by this sequence, in arrival order.
+    public typealias Element = MetaGroup
+
+    let ffi: MoqMetaConsumer
+
+    init(_ ffi: MoqMetaConsumer) {
+        self.ffi = ffi
+    }
+
+    /// The next group in arrival order, as `TrackConsumer.recvGroup` returns it. `nil` once
+    /// the track ends.
+    public func recvGroup() async throws -> MetaGroup? {
+        (try await ffi.recvGroup()).map(MetaGroup.init)
+    }
+
+    /// The publisher-side properties learned during subscription.
+    public func info() -> TrackInfo {
+        ffi.info()
+    }
+
+    /// Change this subscriber's delivery preferences, as `TrackConsumer.update` does.
+    public func update(subscription: Subscription) throws {
+        try checkSubscription(subscription)
+        try ffi.update(subscription: subscription)
+    }
+
+    /// Cancel all current and future reads.
+    public func cancel() {
+        ffi.cancel()
+    }
+
+    /// Create an iterator that cancels native reads when iteration ends.
+    public func makeAsyncIterator() -> AsyncThrowingStream<MetaGroup, Swift.Error>.Iterator {
+        moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
+            (try await ffi.recvGroup()).map(MetaGroup.init)
+        }.makeAsyncIterator()
+    }
+}
+
+/// One group of a metadata subscription. Iterating yields its frames' headers.
+public final class MetaGroup: AsyncSequence, Sendable {
+    /// The frame header emitted by this sequence.
+    public typealias Element = FrameHeader
+
+    let ffi: MoqMetaGroup
+
+    init(_ ffi: MoqMetaGroup) {
+        self.ffi = ffi
+    }
+
+    /// The start of this group within the track.
+    public var start: UInt64 {
+        ffi.start()
+    }
+
+    /// The next frame's header, without its payload, or `nil` once the group ends.
+    public func nextHeader() async throws -> FrameHeader? {
+        try await ffi.nextHeader()
+    }
+
+    /// Cancel all current and future reads.
+    public func cancel() {
+        ffi.cancel()
+    }
+
+    /// Create an iterator that cancels native reads when iteration ends.
+    public func makeAsyncIterator() -> AsyncThrowingStream<FrameHeader, Swift.Error>.Iterator {
+        moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
+            try await ffi.nextHeader()
+        }.makeAsyncIterator()
+    }
+}
+
+/// A watch-only handle to whether a published track has subscribers, and when they ask for a
+/// new group.
 ///
 /// Returned by a producer's `demand()`. Weak: holding it neither keeps the track open nor locks
 /// the producer, so a wait can park here while the producer keeps publishing. Waits throw
@@ -118,17 +210,26 @@ public final class TrackDemand: Sendable {
         ffi.name()
     }
 
-    /// The group subscribers want next, or nil while nobody subscribes. A value past the
-    /// newest group asks for a new group now, typically a keyframe.
-    public var wanted: UInt64? {
+    /// Whether anyone consumes the track: a subscription, fetch, or a group one of them is
+    /// still reading.
+    public var wanted: Bool {
         ffi.wanted()
     }
 
     /// Suspend until `wanted` changes and return it. The first call returns at once.
-    /// End a track nobody wants with `TrackProducer.abortUnwanted(errorCode:)`, which keeps it
-    /// for a reader that joined since.
-    public func wantedChanged() async throws -> UInt64? {
+    /// End a track nobody wants by dropping every reference to its producer once this returns
+    /// false: a reader that joined since is served by the next request for the track while a
+    /// request handler is live.
+    public func wantedChanged() async throws -> Bool {
         try await ffi.wantedChanged()
+    }
+
+    /// Suspend until a subscriber asks for a new group: the first group of a track with none,
+    /// or a join judged by the track's `TrackRefresh` once its interval passed. Returns at once
+    /// while the request is pending, and the next group written answers it, so loop: wait
+    /// here, then write a group that starts with a keyframe or a snapshot.
+    public func refresh() async throws {
+        try await ffi.refresh()
     }
 }
 
@@ -191,15 +292,6 @@ public final class TrackProducer: Sendable {
         try ffi.abort(errorCode: errorCode)
     }
 
-    /// Abort the track with an application error code, but only while nobody wants it: call it
-    /// once `TrackDemand.wantedChanged()` returns nil. Returns true once the track is closed,
-    /// and false, leaving the track open, when a reader joined since; keep serving and wait for
-    /// the next nil on a fresh `demand()`: one that already returned nil misses a reader
-    /// that came and went, and waits on.
-    public func abortUnwanted(errorCode: UInt16) throws -> Bool {
-        try ffi.abortUnwanted(errorCode: errorCode)
-    }
-
     /// Finish the track. No more groups can be appended.
     public func finish() throws {
         try ffi.finish()
@@ -251,6 +343,12 @@ public final class GroupProducer: Sendable {
     /// Mark the group complete. No more frames can be written.
     public func finish() throws {
         try ffi.finish()
+    }
+
+    /// Mark the group complete with its exclusive `end` in the track's timescale.
+    /// No other group may start before `end`.
+    public func finish(at end: UInt64) throws {
+        try ffi.finishAt(end: end)
     }
 
     /// Abort the group with an application error code.

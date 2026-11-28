@@ -12,7 +12,7 @@ export const Version = {
 	/// Also adds frame-precise subscribe/fetch bounds and a GROUP frame offset.
 	DRAFT_06: 0xff0dad06,
 	/// Work-in-progress lite-07, only negotiated when explicitly offered.
-	/// Adds the ANNOUNCE_REQUEST hidden opt-in, the stream instance, and the Auth Stream.
+	/// Adds the ANNOUNCE_REQUEST hidden opt-in, the stream identity, and the Auth Stream.
 	DRAFT_07: 0xff0dad07,
 } as const;
 
@@ -67,6 +67,22 @@ export function hasTrackStream(version: Version): boolean {
 			return false;
 		default:
 			return true;
+	}
+}
+
+/**
+ * Whether the session supports the FETCH control stream (0x3).
+ *
+ * Present in lite-05 and lite-06; lite-07 removes FETCH in favor of bounded one-shot SUBSCRIBE
+ * streams.
+ */
+export function hasFetch(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return true;
+		default:
+			return false;
 	}
 }
 
@@ -234,10 +250,10 @@ export function hasRouteCost(version: Version): boolean {
 	}
 }
 
-/** Whether SUBSCRIBE, SUBSCRIBE_UPDATE, and FETCH carry frame indices alongside
- * their group keys, so a subscription or fetch can start and end partway through a
- * group. Added in lite-06. Older versions only address whole groups, so a route change
- * has to wait for the next group before it can resume.
+/** Whether SUBSCRIBE, SUBSCRIBE_UPDATE, FETCH, and GROUP carry frame indices alongside
+ * their group keys, so a subscription or fetch can start partway through a group. Added in
+ * lite-06; lite-07 bounds a range's start or end at a Position. Older versions only address
+ * whole groups, so a route change has to wait for the next group before it can resume.
  *
  * SUBSCRIBE_OK is deliberately not in that list: the resolved start frame follows from
  * its group plus the subscriber's own request, so it needs no frame field. */
@@ -253,12 +269,6 @@ export function hasFrameBounds(version: Version): boolean {
 		default:
 			return true;
 	}
-}
-
-/** Whether GROUP carries `Frame Start`, the index of the stream's first frame. Lite-06 only:
- * earlier versions have no frame bounds, and a lite-07 subscription reads whole groups. */
-export function hasGroupFrameStart(version: Version): boolean {
-	return version === Version.DRAFT_06;
 }
 
 /** Whether SUBSCRIBE and SUBSCRIBE_UPDATE carry the subscriber's `Group Order`. Added in
@@ -278,60 +288,9 @@ export function hasOrder(version: Version): boolean {
 	}
 }
 
-/** Whether SUBSCRIBE and SUBSCRIBE_UPDATE's `Subscriber Max Age` is milliseconds plus one, so 0
- * says no limit. Added in lite-07; earlier wires carry bare milliseconds. */
-export function hasUnlimitedMaxDelay(version: Version): boolean {
-	// Explicitly list older versions so future versions keep the lite-07+ behavior.
-	switch (version) {
-		case Version.DRAFT_01:
-		case Version.DRAFT_02:
-		case Version.DRAFT_03:
-		case Version.DRAFT_04:
-		case Version.DRAFT_05:
-		case Version.DRAFT_06:
-			return false;
-		default:
-			return true;
-	}
-}
-
-/** Whether SUBSCRIBE and SUBSCRIBE_UPDATE carry the optional `Subscriber Min Age`. Added in
- * lite-07; an earlier subscription decodes it as not stated. */
-export function hasMinDelay(version: Version): boolean {
-	// Explicitly list older versions so future versions keep the lite-07+ behavior.
-	switch (version) {
-		case Version.DRAFT_01:
-		case Version.DRAFT_02:
-		case Version.DRAFT_03:
-		case Version.DRAFT_04:
-		case Version.DRAFT_05:
-		case Version.DRAFT_06:
-			return false;
-		default:
-			return true;
-	}
-}
-
 /** Whether SUBSCRIBE and SUBSCRIBE_UPDATE carry a list of ranges. Added in lite-07; an
  * earlier subscription carries one span in its group and frame bounds. */
 export function hasRanges(version: Version): boolean {
-	// Explicitly list older versions so future versions keep the lite-07+ behavior.
-	switch (version) {
-		case Version.DRAFT_01:
-		case Version.DRAFT_02:
-		case Version.DRAFT_03:
-		case Version.DRAFT_04:
-		case Version.DRAFT_05:
-		case Version.DRAFT_06:
-			return false;
-		default:
-			return true;
-	}
-}
-
-/** Whether FETCH carries the subscriber's optional max delay. Added in lite-07; an earlier
- * fetch is bounded by the publisher's max age alone. */
-export function hasFetchMaxDelay(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:
@@ -391,18 +350,18 @@ export function resolvesStart(version: Version): boolean {
 
 /**
  * Whether a copy's fills stop at the start its publisher resolved from the budget. Lite-06
- * resolves the start, but drops media time and sends FETCH without a max delay, so nothing
- * judges a group below that start against a reader's budget: a widened budget reaches lower
- * groups through the feed's re-offer instead. Mirrors the Rust `Version::fills_from_start`.
+ * resolves the start but drops media time, so nothing judges a group below that start against a
+ * reader's budget: a widened budget reaches lower groups through the feed's re-offer instead.
+ * Mirrors the Rust `Version::fills_from_start`.
  */
 export function fillsFromStart(version: Version): boolean {
-	return resolvesStart(version) && !hasMediaTime(version) && !hasFetchMaxDelay(version);
+	return resolvesStart(version) && !hasMediaTime(version);
 }
 
 /**
  * Whether a served SUBSCRIBE completes only once the subscriber FINs or resets its half of the
  * Subscribe Stream. A subscriber FINs once its tail accounting settles, since a transport ACK
- * does not say the application read the tail. SUBSCRIBE_FINISH says which groups are owed, so that
+ * does not say the application read the tail. SUBSCRIBE_END says which groups are owed, so that
  * is prompt from lite-05; before it, only the subscriber's grace settles the tail.
  */
 export function waitsForSubscriberFin(version: Version): boolean {
@@ -410,7 +369,7 @@ export function waitsForSubscriberFin(version: Version): boolean {
 }
 
 /**
- * Whether the Subscribe Stream stays open past SUBSCRIBE_FINISH (SUBSCRIBE_END before lite-07)
+ * Whether the Subscribe Stream stays open past SUBSCRIBE_END
  * and past a covered bounded subscription, so a SUBSCRIBE_UPDATE can still reach the track's
  * history. The subscriber FINs once it wants nothing more, and the publisher FINs in reply.
  * Added in lite-07; before it the publisher FINs once the track ends.
@@ -419,10 +378,10 @@ export function keepsSubscribeOpen(version: Version): boolean {
 	return hasRanges(version);
 }
 
-/** Whether announcements carry their instance and epoch, and TRACK, TRACKS, SUBSCRIBE, and FETCH
- * the instance they pin. Added in lite-07. Older versions carry nothing, so the receiving session
- * mints an instance for each announcement. */
-export function hasInstance(version: Version): boolean {
+/** Whether announcements carry their identity and epoch, and TRACK, TRACKS, SUBSCRIBE, and FETCH
+ * the identity they pin. Added in lite-07. Older versions carry nothing, so the receiving session
+ * mints an identity for each announcement. */
+export function hasIdentity(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
 		case Version.DRAFT_01:
@@ -456,6 +415,25 @@ export function hasCompression(version: Version): boolean {
 	}
 }
 
+/**
+ * Whether SUBSCRIBE carries a `Meta` byte, and a metadata subscription's FRAMEs their header
+ * alone. Added in lite-07; an earlier subscription always carries the payload.
+ */
+export function hasMeta(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
 /** Whether ANNOUNCE_START may copy a path head from a live announcement. Added in lite-07. */
 export function hasAnnounceCompression(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
@@ -472,7 +450,7 @@ export function hasAnnounceCompression(version: Version): boolean {
 	}
 }
 
-/** Whether TRACK_INFO carries the refresh ratio and SUBSCRIBE_UPDATE a wanted group. Added in lite-07.
+/** Whether TRACK_INFO carries the refresh ratio and interval, and SUBSCRIBE_UPDATE a wanted group. Added in lite-07.
  * Older peers see a track that never refreshes. */
 export function hasRefresh(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
@@ -489,9 +467,9 @@ export function hasRefresh(version: Version): boolean {
 	}
 }
 
-/** Whether received frame timestamps are the publisher's media time. Lite-05/06 stamp an untimed
- * track's payloads with their send time, which a receiver cannot tell from it, so it passes them
- * through as the track's time without checking them for a rewind. */
+/** Whether received frame timestamps are the publisher's media time. A released lite-05/06
+ * publisher may stamp an untimed track's payloads with their send time, which a receiver cannot
+ * tell from it, so it passes them through as the track's time without checking them for a rewind. */
 export function hasMediaTime(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
 	switch (version) {
@@ -582,7 +560,7 @@ export function hasDropCode(version: Version): boolean {
 }
 
 /**
- * Whether SUBSCRIBE_DROP and SUBSCRIBE_SKIP carry a non-empty `[Group Start, Group End)` with an
+ * Whether SUBSCRIBE_DROP carries a non-empty `[Group Start, Group End)` with an
  * exclusive end. Added in lite-07; earlier versions carry an inclusive `Group Start` and `Group End`.
  */
 export function hasGroupSpan(version: Version): boolean {
@@ -601,10 +579,28 @@ export function hasGroupSpan(version: Version): boolean {
 }
 
 /**
- * Whether holes split into SUBSCRIBE_SKIP, for keys declared never produced, and
- * SUBSCRIBE_DROP, which names the `Update` in effect when it was given up; SUBSCRIBE and
- * SUBSCRIBE_UPDATE carry that `Update` number. Added in lite-07; earlier versions name every
- * hole in SUBSCRIBE_DROP.
+ * Whether an `OLD` SUBSCRIBE_DROP carries the `Max Age` its groups were judged stale under. Added in
+ * lite-07; before it a subscriber can't tell which reader a stale drop settles.
+ */
+export function hasJudgedDrop(version: Version): boolean {
+	// Explicitly list older versions so future versions keep the lite-07+ behavior.
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether holes distinguish declared skips (SUBSCRIBE_DROP with error code SKIP) from drops
+ * with an error code; added in lite-07. Earlier versions drop every hole without a distinct skip
+ * code.
  */
 export function hasSkip(version: Version): boolean {
 	// Explicitly list older versions so future versions keep the lite-07+ behavior.
@@ -622,7 +618,7 @@ export function hasSkip(version: Version): boolean {
 }
 
 /**
- * Whether SUBSCRIBE_FINISH carries the error the track ended with, so an errored end keeps its
+ * Whether SUBSCRIBE_END carries the error the track ended with, so an errored end keeps its
  * history across a hop. Added in lite-07; earlier versions can only reset.
  */
 export function hasEndError(version: Version): boolean {
@@ -643,7 +639,7 @@ export function hasEndError(version: Version): boolean {
 /**
  * The timescale the wire carries for a track with `timescale`, or `undefined` when its frames
  * and datagrams carry no timestamp. Lite-05 and lite-06 always carry one, so an untimed track
- * declares milliseconds there and its payloads carry their send times instead.
+ * declares milliseconds there and its payloads carry their group's start, or their sequence.
  */
 export function wireTimescale(version: Version, timescale: Timescale | null | undefined): Timescale | undefined {
 	switch (version) {
@@ -729,12 +725,30 @@ export function hasLengthFirst(version: Version): boolean {
 }
 
 /**
- * Whether GROUP carries the previous group's `Previous Start`, and a Group or Fetch Stream ends a
- * finished group with GROUP_END and a closed one with a bare FIN. A publisher then closes an
- * expired group's stream rather than resetting it. Added in lite-07; earlier versions end every
- * group with a bare FIN.
+ * Whether a Group or Fetch Stream ends a finished group with GROUP_END and a closed one with a bare
+ * FIN, and counts its first FRAME's timestamp delta from the group's start. Added in lite-07;
+ * earlier versions end every group with a bare FIN and count the first delta from 0.
  */
 export function hasGroupEnd(version: Version): boolean {
+	switch (version) {
+		case Version.DRAFT_01:
+		case Version.DRAFT_02:
+		case Version.DRAFT_03:
+		case Version.DRAFT_04:
+		case Version.DRAFT_05:
+		case Version.DRAFT_06:
+			return false;
+		default:
+			return true;
+	}
+}
+
+/**
+ * Whether a publisher resets an opened Group Stream reliably, still delivering its GROUP header,
+ * which then accounts for the group, so no SUBSCRIBE_DROP names it. Added in lite-07; earlier
+ * versions name every group whose stream failed in SUBSCRIBE_DROP.
+ */
+export function hasReliableReset(version: Version): boolean {
 	switch (version) {
 		case Version.DRAFT_01:
 		case Version.DRAFT_02:

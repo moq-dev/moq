@@ -22,6 +22,21 @@ web-transport's latest 0.3.x, a different API. `js/qmux` must publish above that
 the maintainer picks the version (found 2026-11-07 by the API shape audit).
 Recommended 2026-11-12 (/quest-audit): 0.4.0, so a consumer of
 web-transport's `^0.3` never resolves to the new API.
+`kio` and `kio-macros` are exempt too and need the same check: crates.io has
+`kio` 0.6.4, published from the release line while `main` stayed at 0.6.2, and
+`kio-macros` 0.1.0, published from kixel-ai/kio before kio moved back
+([moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)). kio's Unreleased
+`MIGRATE.md` entries break its API, so set `rs/kio` to 0.7.0, `kio-macros` above
+0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
+match before publishing either or a crate that depends on them.
+Also before publishing, recreate the npm trusted publishers of `@moq/clock`,
+`@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
+placeholders on 2026-11-24. npm expires a trusted publisher that no OIDC
+exchange has validated about 48 hours after it is created, and only the
+package's Settings page shows it as Expired. Revoke each (`npm trust list`,
+`npm trust revoke --id`) and run `npm trust github @moq/<name> --file
+release-js.yml --repository moq-dev/moq --environment npm --allow-publish
+--allow-stage-publish`, then publish within 48 hours.
 Before publishing, confirm moq-dev/web-transport's release config no longer
 publishes `@moq/qmux` or `qmux` (the freeze step of
 [qmux-js-retire](/quest/m3/release/qmux-js-retire.md) and
@@ -91,7 +106,7 @@ paragraphs, and the cut gate template with its decision:
   ready once the cycle's API breaks, wire changes, and the cut gate in m3
   have merged, and it has no `## Waiting`, since the maintainer opens the
   wire phase before that. [m5](/quest/m5/README.md) and m6 require it: the
-  gate that holds later work while m9's lab stays open. The hygiene audits
+  gate that holds later work. The hygiene audits
   and the vendor sync's children recur behind it in m4. Its PR re-creates it
   at the same path and keeps the m5 and m6 links, so the gate holds the next
   cycle too; m5's quests reach m4 in the shift, which is when they can start.
@@ -137,6 +152,19 @@ From the 2026-10-25 pre-cut run:
 
 - Write the moq-cli and moq-gst `MIGRATE.md` entries from the Impact section of
   [moq-dev/moq#6522](https://github.com/moq-dev/moq/pull/6522); that rename list exists nowhere else.
+- Write the `moq-net`, `@moq/net`, and bindings `MIGRATE.md` entry for
+  [moq-dev/moq#9529](https://github.com/moq-dev/moq/pull/9529): default `recv_group`/`recvGroup`
+  delivery order flipped to newest-first (`Group Order`), which was omitted from its PR title (`!`)
+  and would otherwise be missed by automated migration generation (found 2026-11-28, design-gate audit).
+- Before cutting `0.22.0`, verify the `release`-line Go proxy prerequisites from
+  [Go module proxy](/quest/m0/go-module-proxy.md): [moq-dev/moq#9844](https://github.com/moq-dev/moq/pull/9844)
+  is on `release` (`git show origin/release:sh/go/ffi-origin.sh` succeeds), `go.moq.dev`'s `@v/list`
+  explicitly lists `v0.4.28` and any later mirror-only `moq-ffi` tags (so an interrupted upload whose
+  `.info` already exists cannot hide a missing `@v/list` entry from a rerun of `backfill`), and
+  explicit versioned verification passes (`just infra go backfill && just infra go verify --proxy direct v0.4.28`
+  plus any later mirror-only tags).
+  The whole `go-module-proxy` quest is intentionally not in `Required` below because its final mirror-archival
+  step happens after `0.22.0`'s `moq-ffi` release publishes through `go.moq.dev`.
 
 From [moq-dev/moq#7702](https://github.com/moq-dev/moq/pull/7702), which
 merged moq-e2ee and moq-sign into moq-crypto (decided 2026-11-02, no yank):
@@ -163,7 +191,7 @@ shift anyway).
 Cut gate template (moved here 2026-11-09 from the gate's own Plan; see the
 decision below). The gate is an epic in m3, `/quest/m3/cut-gate/`, for the checks the cut needs that
 break nothing: `main` is no slower than `release`, vendored code has the
-upstream fixes it needs, and the hand-written `moq-c` is at parity with
+upstream fixes it needs, and the hand-written `libmoq` (retired after `0.22`) is at parity with
 moq-ffi. It has no work of its own and completes when every child merges. It
 recurs once per release cycle, always in m3, and never re-creates itself: m3
 holds it and the cycle's wire cut requires m3, so a copy made before that cut
@@ -217,7 +245,8 @@ Decided 2026-11-16 (maintainer, /quest-plan of the pre-cut audit):
 - ✅ The FFI's `abort_unwanted`
   ([moq-dev/moq#8897](https://github.com/moq-dev/moq/pull/8897)) lands first: it adds a
   method to an existing binding object, which the API diff counts as a
-  break once 0.22 is published.
+  break once 0.22 is published. Superseded 2026-11-23 (maintainer): it
+  landed, and m2 deleted it before 0.22 published it.
 - ✅ End-to-end encryption does not publish at this cut
   ([its own unpublished crate](https://github.com/moq-dev/moq/pull/8947)),
   so `moq-e2ee` is no longer a retired name, and the paragraph above about
@@ -231,16 +260,78 @@ Decided 2026-11-16 (maintainer, /quest-plan of the pre-cut audit):
   cut gate's "hand-written `moq-c`" below reads `libmoq`, and the two
   quests for a code-free `libmoq` stub were deleted.
 
+Decided 2026-11-20 (maintainer, /quest-plan of the pre-cut flow-control
+audit): ✅ the cut waits on the credit model (`verify-credit`),
+[#9210](https://github.com/moq-dev/moq/pull/9210)'s
+paused-stream allowance, which merges once the model passes on it, and a bounded relay cache by
+default. Rejected: cutting with flow
+control unverified; landing #9210 after the cut. The
+[JS frame cap](https://github.com/moq-dev/moq/pull/9283) ships with the cut only if it
+lands first.
+
+Decided 2026-11-21 (maintainer, /quest-plan of the main → release
+flow-control review): ✅ the cut waits on
+send-credit stalls (landed: `credit_stalls` and `credit_stalled` in session
+stats, and in the relay's `Presence`), so the release that
+ships the flow-control rework ships a counter for its failure mode, a
+connection blocked on its peer's credit (rejected: the cut not waiting;
+leaving it in m3). The peer window default
+([#9329](https://github.com/moq-dev/moq/pull/9329)) ships with the cut only if it lands first
+(rejected: the cut waiting on it). If it does, rewrite the
+[#7624](https://github.com/moq-dev/moq/pull/7624) entries in moq-relay's, moq-tokio's, and
+moq-uring's `MIGRATE.md` from its Impact section: the peer windows stay at release's 64 MiB, not 16 MiB,
+and every connection's stream window stays at release's 4 MiB, not 1 MiB. `@moq/net`'s
+"WebSocket receive windows match Rust" entry then says 4 MiB per stream.
+
+Decided 2026-11-21 (maintainer, /quest-plan of the exhaustive pre-cut
+full-codebase audit): ✅ the cut waits on the release-pipeline and packaging
+bugs found in m0: simultaneous apt/rpm/brew tag cancellation and npm publish
+propagation retries, while
+[crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md) adds
+`moq-vaapi` after the cut first-publishes it by token (rejected: putting all
+pipeline fixes in m1 without gating the cut; fixing only 3 publish-breaking
+bugs and dropping the rest).
+
+On the reconciled candidate, regenerate the Nix build plan with `just rs cargo-nix` after the
+shared version bump. A dry run of the bump to 0.22.0 updated 52 packages and left Cargo.nix stale.
+Repeat the two-relay smoke with the candidate and the last published relay. Put each binary upstream
+in turn, then publish from each side, discover it from the other, fetch and compare a frame, and
+observe withdrawal. All four paths passed on lite-06 with 0.17.17 and audited main at d0ce553674.
+Re-run the existing cut checks on the resolved merge and version bump. After publication,
+check that Release remeasure opened or updated its pin PR, as RELEASE.md describes.
+
+From the 2026-11-20 main → release audit (main `9828a20cab` against release `381b802d9b`: 4,241
+main-only and 307 release-only commits, 330 paths conflicted in a trial merge), for the
+candidate:
+- Keep the behavior of release-only fixes while resolving conflicts, not just their text, and
+  run a test of each on the candidate: stopped-stream receive credit (`b834502dfa`, qmux 0.5.4
+  and `@moq/qmux` 0.3.5), a far-ahead group sequence costing a relay nothing extra
+  (`0c9ffdd7a7`, backport of [moq-dev/moq#9044](https://github.com/moq-dev/moq/pull/9044)), a
+  relay restarting under its old hop ID stranding nothing (`4a9005c3c5`), a 64-bit Hop ID read
+  as unknown in Rust and JS (`f48b7a066e`, `a480bba27c`), and a restarted publisher winning over
+  its lingering session (`5511441a02`). List the rest with
+  `git log --no-merges origin/main..origin/release`.
+- Widen the two-relay smoke above: keep a reader attached through each roll, in both directions
+  (last published relay to candidate and back), and check it keeps receiving the same frames
+  after the roll and after a withdrawal and return.
+- The cut PR (head `main`) now runs the full moq-transport matrix and Released wire
+  compatibility in its Release gate, which a backport PR still skips (planned by the audit's
+  PR). Read both results on the cut PR rather than repeating them by hand.
+- Attach each result to the candidate SHA in the cut PR body, so a later push visibly
+  invalidates it.
+
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
 - [rind 0.4 adapters](/quest/m0/rind-adapters.md) - `UnsupportedCpu`, which exists only for rind 0.3, never publishes
+- [A group every subscriber passes over stops pausing its ingest](/quest/m0/owed-group-pass-over.md) - closes the `#9770` paused-stream receive-credit stall and `ReceiveCredit.tla` gap before 0.22
+- [JS arrival reads recompute reach from live state and bound passed steps](/quest/m0/js-arrival-budget-steps.md) - fixes `#9746`'s cache-invariant fill suppression and unbounded `#passed.steps` leak before 0.22
+- [Remove checks: write from self-hosted queue reporting and drop gh-readonly-queue from cache-write](/quest/m0/queue-report-isolation.md) - removes `checks: write` from shared PR runners and `gh-readonly-queue` from `cache-write`
+- [Kotlin moq-ffi 0.4.28 missing from Maven Central](/quest/m0/kt-ffi-maven-0428.md) - diagnoses and fixes the Maven Central publish failure before 0.22 cuts Kotlin FFI
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed
 - [Cargo feature review](/quest/m3/release/feature-flags.md) - every Cargo feature was judged against the feature rules, and approved changes landed
 - [Interop and Video pass on main](/quest/m0/interop-green/README.md) - the cut PR's release gate runs `interop.yml`, which failed on `main` every day through 2026-11-12
 - [Nightly passes on main](/quest/m0/nightly/README.md) - the release gate runs `features.yml`, red in the 2026-11-12 Nightly
-- [Claim new npm names](/quest/m3/release/npm-first-publish.md) - trusted publishing can publish every new `@moq/*` package
-- [The Playwright bump](/quest/m1/playwright-pin.md) - the cut PR's interop lane runs with `CI_STRICT`, which fails the route key lane on a Chromium below 158
-- [Pre-cut correctness fixes](/quest/m1/precut-fixes/README.md) - the cut publishes none of the defects the 2026-11-17 correctness audit found
+- [Re-run release performance baseline](/quest/m3/release/perf-recheck.md) - fresh `main` vs `origin/release` baseline and Nightly paired regression triage once m2 finishes

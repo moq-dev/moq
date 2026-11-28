@@ -9,6 +9,7 @@ import { hooks } from "../internal.ts";
 import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
+import { everyRange, withMax } from "../subscription.test-util.ts";
 import { Tail } from "../tail.ts";
 import { Timescale, Timestamp } from "../time.ts";
 import * as track from "../track.ts";
@@ -741,7 +742,14 @@ async function subscribeTrack({
 	const consumer = subscriber
 		.consume(Path.from("room"))
 		.track("video")
-		.subscribe(subscription ?? { ...track.Subscription.default(), ranges: [{ start: { relative: 0n } }] });
+		.subscribe(
+			subscription ??
+				withMax({
+					...track.Subscription.default(),
+					delay: { max: Duration.ZERO },
+					ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
+				}),
+		);
 
 	const peer = await nextStream(pair.client);
 	peer.reader.version = version;
@@ -816,20 +824,48 @@ test("a track without TIMESCALE arrives untimed, even if an object carries a Tim
 	track.close();
 });
 
-test("a received frame's time is its group's key in the track's TIMESCALE", async () => {
-	const { subscriber, track } = await subscribeTrack({ properties: { timescale: Timescale.MICRO } });
+test("a received frame's time is Group ID + Object ID - TIMESTAMP_TIE in ID_TIMESCALE", async () => {
+	const { subscriber, track } = await subscribeTrack({
+		version: Version.DRAFT_23,
+		properties: { timescale: Timescale.MICRO },
+	});
 	expect((await track.info()).timescale).toBe(Timescale.MICRO);
 
-	// Property 0x08 (Timescale) = 1 per second, then 0x10 (Timestamp) = 5 as a type delta of 8:
-	// neither is read. The second object carries no properties at all.
+	// LOC's 0x08 (Timescale) = 1 and 0x10 (Timestamp) = 5 are ignored; object 0 gets 7 + 0 = 7,
+	// and object 1 (no properties) gets 7 + 1 = 8.
 	const objects = new Uint8Array([...encodeStamped([0x08, 1, 0x08, 5]), ...encodeStamped([])]);
-	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, VERSION));
+	await subscriber.handleGroup(stampedGroup(7n), new Reader(undefined, objects, Version.DRAFT_23));
 	const group = await track.ordered().nextGroup();
 	for (let i = 0; i < 2; i++) {
 		const frame = await group?.readFrame();
 		expect(frame?.payload).toEqual(new Uint8Array([42]));
-		expect(frame?.timestamp).toEqual(new Timestamp(7, Timescale.MICRO));
+		expect(frame?.timestamp).toEqual(new Timestamp(7 + i, Timescale.MICRO));
 	}
+	expect(track.closed.peek()).toBeUndefined();
+	track.close();
+});
+
+test("a compact subgroup stream's later objects carry sparse timestamp ID deltas", async () => {
+	const { subscriber, track } = await subscribeTrack({
+		version: Version.DRAFT_23,
+		properties: { timescale: Timescale.MICRO },
+	});
+	// The first Object ID names subgroup 0; the next delta of 32 is Object ID 33.
+	const objects = new Uint8Array([0, 1, 42, 32, 1, 43]);
+	const header = new GroupMessage({
+		trackAlias: ALIAS,
+		groupId: 7n,
+		subGroupId: 0n,
+		publisherPriority: 0,
+		flags: { ...groupFlags(true), hasSubgroupObject: true },
+	});
+	await subscriber.handleGroup(header, new Reader(undefined, objects, Version.DRAFT_23));
+	const group = await track.ordered().nextGroup();
+	const first = await group?.readFrame();
+	expect(first?.timestamp).toEqual(new Timestamp(7, Timescale.MICRO));
+	const second = await group?.readFrame();
+	expect(second?.payload).toEqual(new Uint8Array([43]));
+	expect(second?.timestamp).toEqual(new Timestamp(40, Timescale.MICRO));
 	expect(track.closed.peek()).toBeUndefined();
 	track.close();
 });
@@ -975,6 +1011,30 @@ test("SUBSCRIBE_OK's largest is known before any group arrives", async () => {
 	// Only the group carries over, since Object IDs are not frame ordinals.
 	expect(await track.largest()).toEqual({ group: 7n, frame: 0 });
 	track.close();
+});
+
+// A relay serving this copy onward over lite-07 answers a range following the live edge only once
+// the copy knows where the edge is, which SUBSCRIBE_OK says with its Largest or none.
+test.each([
+	["a Largest", { groupId: 7n, objectId: 3n }],
+	["no Largest", undefined],
+] as const)("SUBSCRIBE_OK with %s says where the live feed is", async (_, largest) => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const session = new NativeSession(pair.server, VERSION, true);
+	const subscriber = new Subscriber({ session });
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	try {
+		const peer = await nextStream(pair.client);
+		expect(await peer.reader.u53()).toBe(Subscribe.id);
+		await Subscribe.decode(peer.reader, VERSION);
+		await peer.writer.u53(SubscribeOk.id);
+		await new SubscribeOk({ trackAlias: ALIAS, largest }).encode(peer.writer, VERSION);
+		await track.info();
+		expect(hooks.knowsEdge(track)).toBe(true);
+	} finally {
+		track.close();
+		session.close();
+	}
 });
 
 test.each(["acceptance", "refusal"])("returning demand preserves pending setup until %s", async (outcome) => {
@@ -1160,7 +1220,7 @@ test("early group waits for SUBSCRIBE_OK priority before track acceptance", asyn
 	track.close();
 });
 
-test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22])(
+test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23])(
 	"an absolute prefix survives an answer behind its first burst (%s)",
 	async (version) => {
 		const pair = createMockTransportPair(ALPN.DRAFT_18);
@@ -1168,12 +1228,14 @@ test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22])(
 		const consumer = subscriber
 			.consume(Path.from("room"))
 			.track("video")
-			.subscribe({
-				...track.Subscription.default(),
-				ranges: [{ start: { time: 1n } }],
-				order: "ascending",
-				delay: { max: null },
-			});
+			.subscribe(
+				withMax({
+					...track.Subscription.default(),
+					ranges: [{ start: 1n }],
+					order: "ascending",
+					delay: { max: null },
+				}),
+			);
 		const peer = await nextStream(pair.client, version);
 		try {
 			expect(await peer.reader.u53()).toBe(Subscribe.id);
@@ -1220,20 +1282,26 @@ test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22])(
 	},
 );
 
-test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22])(
-	"a start of group 0 joins live with no filter and fetches the groups below Largest (%s)",
-	async (version) => {
+// A range from the oldest group asks the same as one from time 0, so a publisher that answers
+// the FETCH delivers the backlog it holds.
+test.each(
+	[Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23].flatMap((version) =>
+		(
+			[
+				["time 0", { start: 0n }],
+				["the oldest group", {}],
+			] as const satisfies readonly (readonly [string, track.Range])[]
+		).map(([name, range]) => [name, version, range as track.Range] as const),
+	),
+)(
+	"a start of group 0 joins live with no filter and fetches the groups below Largest (from %s, draft %d)",
+	async (_name, version, range) => {
 		const pair = createMockTransportPair(ALPN.DRAFT_18);
 		const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
 		const consumer = subscriber
 			.consume(Path.from("room"))
 			.track("video")
-			.subscribe({
-				...track.Subscription.default(),
-				ranges: [{ start: { time: 0n } }],
-				order: "ascending",
-				delay: { max: null },
-			});
+			.subscribe(everyRange({ ...track.Subscription.default(), ranges: [range] }, { order: "ascending" }));
 		const peer = await nextStream(pair.client, version);
 		const ordered = consumer.ordered();
 		let fetch: Stream | undefined;
@@ -1282,6 +1350,76 @@ test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22])(
 	},
 );
 
+// No update re-asks a live join's range, so a reader from the oldest group joining it later reaches
+// the backlog through the copy's fills.
+test.each([Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22])(
+	"a reader from the oldest group joining a live copy fetches the groups below Largest (draft %d)",
+	async (version) => {
+		const pair = createMockTransportPair(ALPN.DRAFT_18);
+		const subscriber = new Subscriber({ session: new NativeSession(pair.server, version, true) });
+		const video = subscriber.consume(Path.from("room")).track("video");
+		const live = video.subscribe(
+			withMax({ ...track.Subscription.default(), ranges: [{ start: { live: Duration.ZERO } }] }),
+		);
+		const peer = await nextStream(pair.client, version);
+		let oldest: track.Subscriber | undefined;
+		let fetch: Stream | undefined;
+		try {
+			expect(await peer.reader.u53()).toBe(Subscribe.id);
+			const msg = await Subscribe.decode(peer.reader, version);
+			expect(msg.filter).toEqual({ kind: "nextObject" });
+			await peer.writer.u53(SubscribeOk.id);
+			await new SubscribeOk({ trackAlias: ALIAS, largest: { groupId: 2n, objectId: 1n } }).encode(
+				peer.writer,
+				version,
+			);
+			await subscriber.handleGroup(
+				new GroupMessage({
+					trackAlias: ALIAS,
+					groupId: 3n,
+					subGroupId: 0n,
+					publisherPriority: 0,
+					flags: groupFlags(true),
+				}),
+				new Reader(undefined, encodeObjects([0, 0]), version),
+			);
+			// Draft 18 fetched the live group's head; any other stream is the backlog's.
+			if (version === Version.DRAFT_18) {
+				const head = await nextStream(pair.client, version);
+				expect(await head.reader.u53()).toBe(Fetch.id);
+				await Fetch.decode(head.reader, version);
+				await head.writer.u53(RequestError.id);
+				await new RequestError({ errorCode: 0x4, reasonPhrase: "no head" }).encode(head.writer, version);
+			}
+			oldest = video.subscribe({
+				...track.Subscription.default(),
+				ranges: [{}],
+			});
+			// The live group is held already; the next read misses the ones below it.
+			expect((await oldest.recvGroup())?.start).toBe(3n);
+			void oldest.recvGroup().catch(() => {});
+			fetch = await nextStream(pair.client, version);
+			expect(await fetch.reader.u53()).toBe(Fetch.id);
+			const { type } = await Fetch.decode(fetch.reader, version);
+			// One range for groups 0 and 1, below the live join at group 2.
+			if (type.kind === "standalone") {
+				expect(version).toBe(Version.DRAFT_18);
+				expect([type.start, type.end.group]).toEqual([{ group: 0n, object: 0n }, 1n]);
+			} else {
+				expect(type).toMatchObject({
+					kind: "filtered",
+					filter: { kind: "absolute", startGroup: 0n, startObject: 0n, endGroup: 1n },
+				});
+			}
+		} finally {
+			fetch?.close();
+			oldest?.close();
+			peer.close();
+			live.close();
+		}
+	},
+);
+
 // SUBSCRIBE_UPDATE carries no range here, so a finite end would hold the upstream copy short
 // once another reader widens the track's demand.
 test("a bounded subscription asks upstream from its start without an end", async () => {
@@ -1291,12 +1429,14 @@ test("a bounded subscription asks upstream from its start without an end", async
 	const consumer = subscriber
 		.consume(Path.from("room"))
 		.track("video")
-		.subscribe({
-			...track.Subscription.default(),
-			ranges: [{ start: { time: 4n }, end: { time: 9n } }],
-			order: "ascending",
-			delay: { max: null },
-		});
+		.subscribe(
+			withMax({
+				...track.Subscription.default(),
+				ranges: [{ start: 4n, end: 9n }],
+				order: "ascending",
+				delay: { max: null },
+			}),
+		);
 	// The range reaches past the live edge TRACK_STATUS names, so it subscribes.
 	const status = await nextStream(pair.client, version);
 	expect(await status.reader.u53()).toBe(TrackStatusRequest.id);
@@ -1461,12 +1601,12 @@ test("a clear FIRST_OBJECT past object 0 is dropped", async () => {
  */
 test.each([
 	[VERSION, false, [4]],
-	[VERSION, true, [3, 4]],
+	[VERSION, true, [4, 3]],
 ])("draft %s with FIRST_OBJECT=%s: a header-only stream delivers %p", async (version, firstObject, expected) => {
 	// A budget, so the empty group outlives its successor's arrival.
 	const { subscriber, track } = await subscribeTrack({
 		version,
-		subscription: { delay: { max: Duration.millis(60_000) } },
+		subscription: withMax({ delay: { max: Duration.millis(60_000) } }),
 	});
 
 	await subscriber.handleGroup(
@@ -1741,7 +1881,7 @@ test("a more specific unnamed announcement replaces the consumed source", async 
 	announced.close();
 });
 
-for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22]) {
+for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23]) {
 	test(`status zero without the end bit delivers an empty object and continues (${version})`, async () => {
 		const { subscriber, track } = await subscribeTrack({ version });
 		onTestFinished(() => track.close());
@@ -1939,7 +2079,7 @@ test("a subscriber budget is not sent on moq-transport", async () => {
 	const track = subscriber
 		.consume(Path.from("room"))
 		.track("video")
-		.subscribe({ delay: { max: Duration.millis(250) } });
+		.subscribe(withMax({ delay: { max: Duration.millis(250) } }));
 	const peer = await nextStream(pair.client);
 	expect(await peer.reader.u53()).toBe(Subscribe.id);
 	// The publisher refuses a parameter it does not define, so decoding proves there is none.
@@ -1948,7 +2088,7 @@ test("a subscriber budget is not sent on moq-transport", async () => {
 	await new SubscribeOk({ trackAlias: ALIAS }).encode(peer.writer, VERSION);
 	await track.info();
 	// Only the priority change is worth an update; the wider budget is not on the wire.
-	const tolerant = track.fork({ delay: { max: Duration.millis(900) }, priority: 9 });
+	const tolerant = track.fork(withMax({ delay: { max: Duration.millis(900) }, priority: 9 }));
 	expect(await peer.reader.u53()).toBe(SubscribeUpdate.id);
 	const update = await SubscribeUpdate.decode(peer.reader, VERSION);
 	expect(update.parameters.vars.has(0x915c6n)).toBeFalse();

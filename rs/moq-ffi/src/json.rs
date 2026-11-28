@@ -17,7 +17,7 @@ use crate::demand::MoqTrackDemand;
 use crate::error::MoqError;
 use crate::ffi::Polled;
 use crate::media::MoqTimestamp;
-use crate::producer::{Child, MoqBroadcastProducer, MoqTrackProducer};
+use crate::producer::{Child, Children, MoqBroadcastProducer, MoqTrackProducer};
 
 /// Options for a JSON snapshot producer (lossy latest-value mode).
 ///
@@ -26,7 +26,7 @@ use crate::producer::{Child, MoqBroadcastProducer, MoqTrackProducer};
 #[derive(Clone, uniffi::Record)]
 pub struct MoqJsonSnapshotConfig {
 	/// Encode updates as deltas against the group's snapshot. When off, each update opens a new
-	/// group with a full snapshot. How long a group runs is set by the track's `refresh` ratio
+	/// group with a full snapshot. How long a group runs is set by the track's `refresh.ratio`
 	/// instead.
 	#[uniffi(default = true)]
 	pub deltas: bool,
@@ -41,7 +41,7 @@ pub struct MoqJsonSnapshotConfig {
 #[derive(Clone, Copy, Debug, uniffi::Record)]
 pub struct MoqJsonSnapshotConsumerConfig {
 	/// Delivery priority of the subscription, higher first, as
-	/// [`MoqSubscription::priority`](crate::consumer::MoqSubscription::priority).
+	/// [`MoqRange::priority`](crate::consumer::MoqRange::priority).
 	#[uniffi(default = 0)]
 	pub priority: i8,
 	/// The reader's playout delay behind the live edge, the subscription's `delay.min` and
@@ -114,12 +114,14 @@ mod tests {
 
 /// Publishes a JSON value that consumers see as a single latest state.
 ///
-/// A join that finds more deltas than the track's `refresh` ratio allows gets the value restated
-/// in a fresh group, by a task this producer runs until it is finished or dropped. That joiner
-/// still reads the cached group first.
+/// A join that finds more deltas than the track's `refresh.ratio` allows gets the value restated in
+/// a fresh group, by a task this producer runs until it is finished or dropped. That joiner still
+/// reads the cached group first.
 ///
-/// Released before its finish, it ends its track with `Dropped`, which readers elsewhere see as
-/// `Internal`. Still open when its broadcast closes, it ends it with `Unroutable`, which a
+/// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
+/// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
+/// as `Internal`) with no request handler, or when this producer served such a request and no
+/// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
 pub struct MoqJsonSnapshotProducer {
@@ -166,7 +168,9 @@ impl Child for MoqJsonSnapshotProducer {
 
 impl Drop for MoqJsonSnapshotProducer {
 	fn drop(&mut self) {
-		self.abort(moq_net::Error::Dropped);
+		let _guard = crate::ffi::enter();
+		let _ = self.alive.close();
+		drop(self.inner.lock().unwrap().take());
 	}
 }
 
@@ -190,7 +194,7 @@ impl MoqJsonSnapshotProducer {
 		let _guard = crate::ffi::enter();
 		let options = moq_mux::json::Options::default().with_deltas(config.deltas);
 		let config = moq_mux::json::Config::default();
-		let this = track.adopt(|track| {
+		let this = track.adopt(|track, _| {
 			let producer =
 				broadcast.with_state(|state| Ok(state.catalog.json_snapshot::<Value>(track, config, options)?))?;
 			Ok(Self {
@@ -220,31 +224,6 @@ impl MoqJsonSnapshotProducer {
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
 		let guard = self.inner.lock().unwrap();
 		Ok(MoqTrackDemand::new(guard.as_ref().ok_or(MoqError::Closed)?.demand()))
-	}
-
-	/// Abort this track with an application error code, but only while nobody wants it.
-	///
-	/// This is how an on-demand publisher ends a track once [`MoqTrackDemand::wanted_changed`]
-	/// returns null. Releasing it instead fails a reader that joined in between. Returns true
-	/// once the track is closed, and this handle's later calls fail with `Closed`. Returns
-	/// false, leaving the track unchanged, when a reader wants it again, so keep serving and
-	/// wait for the next null on a fresh `demand()`: one that already returned null misses a
-	/// reader that came and went, and waits on. Fails with `Closed` once finished, like every
-	/// other call.
-	pub fn abort_unwanted(&self, error_code: u16) -> Result<bool, MoqError> {
-		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
-		let producer = guard.take().ok_or(MoqError::Closed)?;
-		match producer.abort_unwanted(moq_net::Error::App(error_code)) {
-			Ok(()) => {
-				let _ = self.alive.close();
-				Ok(true)
-			}
-			Err(producer) => {
-				*guard = Some(producer);
-				Ok(false)
-			}
-		}
 	}
 
 	/// Finish the track, closing any open group.
@@ -339,8 +318,12 @@ impl MoqJsonSnapshotConsumer {
 
 /// Publishes an ordered log of JSON records, one record per append.
 ///
-/// Released before its finish, it ends its track with `Dropped`, which readers elsewhere see as
-/// `Internal`. Still open when its broadcast closes, it ends it with `Unroutable`, which a
+/// Finish it once it appended a record: releasing it unfinished is not supported, and aborts its
+/// track with `Dropped` (seen elsewhere as `Internal`), since another producer could not continue
+/// its log. Released before its first record, it ends its track cleanly while nobody wants it; a
+/// reader that still does is served by the broadcast's next request for the track, or reads
+/// `Dropped` with no request handler, or when this producer served such a request and no reader
+/// joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
 pub struct MoqJsonStreamProducer {
@@ -359,7 +342,8 @@ impl Child for MoqJsonStreamProducer {
 
 impl Drop for MoqJsonStreamProducer {
 	fn drop(&mut self) {
-		self.abort(moq_net::Error::Dropped);
+		let _guard = crate::ffi::enter();
+		drop(self.inner.get_mut().unwrap().take());
 	}
 }
 
@@ -378,7 +362,7 @@ impl MoqJsonStreamProducer {
 	pub fn new(broadcast: &MoqBroadcastProducer, track: &MoqTrackProducer) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = moq_mux::json::Config::default();
-		track.adopt(|track| {
+		track.adopt(|track, _| {
 			let producer = broadcast.with_state(|state| Ok(state.catalog.json_stream::<Value>(track, config)?))?;
 			Ok(Self {
 				inner: std::sync::Mutex::new(Some(producer)),
@@ -403,28 +387,6 @@ impl MoqJsonStreamProducer {
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
 		let guard = self.inner.lock().unwrap();
 		Ok(MoqTrackDemand::new(guard.as_ref().ok_or(MoqError::Closed)?.demand()))
-	}
-
-	/// Abort this track with an application error code, but only while nobody wants it.
-	///
-	/// This is how an on-demand publisher ends a track once [`MoqTrackDemand::wanted_changed`]
-	/// returns null. Releasing it instead fails a reader that joined in between. Returns true
-	/// once the track is closed, and this handle's later calls fail with `Closed`. Returns
-	/// false, leaving the track unchanged, when a reader wants it again, so keep serving and
-	/// wait for the next null on a fresh `demand()`: one that already returned null misses a
-	/// reader that came and went, and waits on. Fails with `Closed` once finished, like every
-	/// other call.
-	pub fn abort_unwanted(&self, error_code: u16) -> Result<bool, MoqError> {
-		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
-		let producer = guard.take().ok_or(MoqError::Closed)?;
-		match producer.abort_unwanted(moq_net::Error::App(error_code)) {
-			Ok(()) => Ok(true),
-			Err(producer) => {
-				*guard = Some(producer);
-				Ok(false)
-			}
-		}
 	}
 
 	/// Finish the track, closing the group.
@@ -480,14 +442,18 @@ impl MoqJsonStreamConsumer {
 /// Publishes a sliding window of JSON records: pushed at the back, popped from the front.
 ///
 /// Unlike a stream, which keeps every record in one group forever, a window rolls to a new group
-/// that restates the retained records, so a reader can join at any point and the producer's
-/// memory stays bounded by what it pops or by [`MoqJsonWindowConfig::checkpoint_records`].
+/// that restates the retained records, so a reader can join at any point and the producer's memory
+/// stays bounded by what it pops or by [`MoqJsonWindowConfig::checkpoint_records`].
 ///
-/// A join that finds the open group's edits outweigh the track's `refresh` ratio gets the window
+/// A join that finds the open group's edits outweigh the track's `refresh.ratio` gets the window
 /// restated in a fresh group, by a task this producer runs until it is finished or dropped.
 ///
-/// Released before its finish, it ends its track with `Dropped`, which readers elsewhere see as
-/// `Internal`. Still open when its broadcast closes, it ends it with `Unroutable`, which a
+/// Finish it once it pushed a record: releasing it unfinished is not supported, and aborts its
+/// track with `Dropped` (seen elsewhere as `Internal`), since another producer would number its
+/// records afresh. Released before its first record, it ends its track cleanly while nobody wants
+/// it; a reader that still does is served by the broadcast's next request for the track, or reads
+/// `Dropped` with no request handler, or when this producer served such a request and no reader
+/// joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
 pub struct MoqJsonWindowProducer {
@@ -495,6 +461,10 @@ pub struct MoqJsonWindowProducer {
 
 	/// Closed on finish or drop, which stops the refresh task.
 	alive: kio::Producer<()>,
+
+	/// The broadcast's children, which keep the finished window so a late subscriber still finds
+	/// it. `None` when the track had already finished before this handle took it.
+	family: Option<Children>,
 }
 
 impl MoqJsonWindowProducer {
@@ -546,7 +516,9 @@ impl Child for MoqJsonWindowProducer {
 
 impl Drop for MoqJsonWindowProducer {
 	fn drop(&mut self) {
-		self.abort(moq_net::Error::Dropped);
+		let _guard = crate::ffi::enter();
+		let _ = self.alive.close();
+		drop(self.inner.lock().unwrap().take());
 	}
 }
 
@@ -562,7 +534,7 @@ impl MoqJsonWindowProducer {
 	pub fn new(track: &MoqTrackProducer, config: MoqJsonWindowConfig) -> Result<Arc<Self>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let config = config.try_into()?;
-		let this = track.adopt(|track| {
+		let this = track.adopt(|track, family| {
 			if track.info().timescale.is_none() {
 				return Err(moq_net::Error::TimestampMismatch.into());
 			}
@@ -571,6 +543,7 @@ impl MoqJsonWindowProducer {
 					track, config,
 				)))),
 				alive: kio::Producer::new(()),
+				family: family.cloned(),
 			})
 		})?;
 		crate::ffi::spawn(Self::refresh(this.inner.clone(), this.alive.consume()));
@@ -609,37 +582,17 @@ impl MoqJsonWindowProducer {
 		Ok(MoqTrackDemand::new(guard.as_ref().ok_or(MoqError::Closed)?.demand()))
 	}
 
-	/// Abort this track with an application error code, but only while nobody wants it.
-	///
-	/// This is how an on-demand publisher ends a track once [`MoqTrackDemand::wanted_changed`]
-	/// returns null. Releasing it instead fails a reader that joined in between. Returns true
-	/// once the track is closed, and this handle's later calls fail with `Closed`. Returns
-	/// false, leaving the track unchanged, when a reader wants it again, so keep serving and
-	/// wait for the next null on a fresh `demand()`: one that already returned null misses a
-	/// reader that came and went, and waits on. Fails with `Closed` once finished, like every
-	/// other call.
-	pub fn abort_unwanted(&self, error_code: u16) -> Result<bool, MoqError> {
-		let _guard = crate::ffi::enter();
-		let mut guard = self.inner.lock().unwrap();
-		let producer = guard.take().ok_or(MoqError::Closed)?;
-		match producer.abort_unwanted(moq_net::Error::App(error_code)) {
-			Ok(()) => {
-				let _ = self.alive.close();
-				Ok(true)
-			}
-			Err(producer) => {
-				*guard = Some(producer);
-				Ok(false)
-			}
-		}
-	}
-
 	/// Finish the track, closing any open group.
+	///
+	/// The broadcast keeps the finished window until it ends, so a late subscriber still finds it.
 	pub fn finish(&self) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let producer = self.inner.lock().unwrap().take().ok_or(MoqError::Closed)?;
 		let _ = self.alive.close();
-		drop(producer.finish()?);
+		let finished = producer.finish()?;
+		if let Some(family) = &self.family {
+			family.keep(finished);
+		}
 		Ok(())
 	}
 }

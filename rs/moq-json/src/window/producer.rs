@@ -22,6 +22,10 @@ use crate::refresh::Refresh;
 /// when creating it, or joins never ask.
 ///
 /// Cheaply clonable: clones share one underlying track and window, like other MoQ producers.
+///
+/// [`finish`](Self::finish) or [`abort`](Self::abort) the window: dropping the last clone
+/// unfinished is not supported, and once it published, its readers read
+/// [`moq_net::Error::Dropped`].
 pub struct Producer<T> {
 	inner: Arc<Mutex<Inner<T>>>,
 	_marker: PhantomData<fn(T)>,
@@ -132,24 +136,6 @@ impl<T> Producer<T> {
 		self.inner.lock().unwrap().abort(err.into());
 		Ok(())
 	}
-
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the handle back
-	/// unchanged when a reader does.
-	///
-	/// This is how an on-demand publisher ends a track once its [`demand`](Self::demand) reports
-	/// nobody wants it: dropping or aborting it instead fails a reader that joined in between.
-	/// See [`moq_net::track::Producer::abort_unwanted`]. Clones sharing the track see it as
-	/// [`abort`](Self::abort) leaves it.
-	pub fn abort_unwanted(self, err: moq_net::Error) -> std::result::Result<(), Self> {
-		let mut inner = self.inner.lock().unwrap();
-		// The check and the abort are one step on the track; the rest is the same cleanup.
-		if inner.track.inner.clone().abort_unwanted(err.clone()).is_err() {
-			drop(inner);
-			return Err(self);
-		}
-		inner.abort(err.into());
-		Ok(())
-	}
 }
 
 impl<T: Serialize> Producer<T> {
@@ -191,7 +177,8 @@ impl<T> Finished<T> {
 		self.inner.lock().unwrap().encoder.range()
 	}
 
-	/// Release the track's cache, reporting `err` to readers that have not drained it.
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
+	/// get the clean end instead once every group below the end finished.
 	pub fn abort(self, err: moq_net::Error) -> Result<()> {
 		self.inner.lock().unwrap().abort(err.into());
 		Ok(())
@@ -210,8 +197,8 @@ struct Inner<T> {
 	/// Watches for a joiner wanting a group past the largest written.
 	refresh: Refresh,
 
-	/// The newest timestamp written, which a refresh restates the window at. An edit may carry an
-	/// older timestamp than its group's first frame, and a new group may not start before that one.
+	/// The newest timestamp written, which a refresh restates the window at. A group's timestamps
+	/// never decrease, so a later write may not go below it, nor a new group start before it.
 	/// `None` before the first write.
 	at: Option<moq_net::Timestamp>,
 
@@ -292,6 +279,7 @@ impl<T> Inner<T> {
 			return Err(err);
 		}
 		self.state = crate::state::State::Finished;
+		self.refresh.ended();
 		Ok(())
 	}
 
@@ -311,6 +299,7 @@ impl<T> Inner<T> {
 		// Idempotent: a track that is already closed keeps its first reason.
 		let _ = self.track.inner.clone().abort(reason);
 		self.state.abort(err);
+		self.refresh.ended();
 	}
 
 	/// Refuse further edits once the track can't take another group.
@@ -391,9 +380,14 @@ impl Track {
 		let mut group = self.inner.append_group(timestamp)?;
 		self.largest = Some(group.start);
 
-		// The previous group is complete; no more frames will be appended to it.
-		if let Some(previous) = self.group.take() {
-			previous.finish()?;
+		// The previous group is complete; no more frames will be appended to it. One that can't
+		// close (already aborted) fails the write, taking the group just published with it rather
+		// than leaving it to drop as `Dropped`.
+		if let Some(previous) = self.group.take()
+			&& let Err(err) = previous.finish()
+		{
+			let _ = group.abort(err.clone());
+			return Err(err.into());
 		}
 
 		if let Err(err) = group.write_frame(timestamp, payload) {
@@ -428,5 +422,117 @@ impl Track {
 			drop(self.inner.clone().finish()?);
 		}
 		Ok(())
+	}
+}
+
+// Records are indexed across the window's groups, and the next producer of this track would
+// number its own from zero, so a reader handed over would take them for records it already has:
+// an unfinished window that published a header ends with `Dropped` instead of being requested
+// again.
+impl Drop for Track {
+	fn drop(&mut self) {
+		if self.largest.is_none() || self.inner.finished().is_some() {
+			return;
+		}
+		if let Some(group) = self.group.take() {
+			let _ = group.abort(moq_net::Error::Dropped);
+		}
+		// A track already closed keeps its first reason.
+		let _ = self.inner.clone().abort(moq_net::Error::Dropped);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::task::Poll;
+
+	use serde_json::{Value, json};
+
+	use super::*;
+
+	/// A reader of a window dropped unfinished reads `Dropped`, not the next producer's records.
+	#[test]
+	fn a_dropped_window_ends_rather_than_restarting() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let _requests = broadcast.requests();
+		let track = broadcast.create_track("test", moq_net::track::Info::default()).unwrap();
+		let mut groups = track.subscribe(None);
+		let mut producer = Producer::<Value>::new(track, Config::default());
+		producer
+			.push(&json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))
+			.unwrap();
+
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
+			panic!("expected the window's group");
+		};
+		drop(producer);
+		let ended = loop {
+			match group.poll_read_frame(&waiter) {
+				Poll::Ready(Ok(Some(_))) => continue,
+				other => break other,
+			}
+		};
+		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
+		let next = groups.poll_recv_group(&waiter);
+		assert!(matches!(next, Poll::Ready(Err(moq_net::Error::Dropped))));
+	}
+
+	/// A previous group already aborted fails the next header, which aborts the group it just
+	/// published with the same error rather than dropping it as `Dropped`.
+	#[test]
+	fn a_previous_group_that_cannot_close_aborts_the_next() {
+		let track = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("test", moq_net::track::Info::default())
+			.unwrap();
+		// Oldest first, as published.
+		let mut groups = track.subscribe(
+			moq_net::track::Subscription::default()
+				.with_ranges([moq_net::track::Range::default().with_order(moq_net::track::Order::Ascending)]),
+		);
+		let mut producer = Producer::<Value>::new(track, Config::default());
+		producer
+			.push(&json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))
+			.unwrap();
+
+		let mut inner = producer.inner.lock().unwrap();
+		// Swap in a group its own track's abort already failed, keeping the handle.
+		let other = moq_net::broadcast::Info::new()
+			.produce()
+			.create_track("other", moq_net::track::Info::default())
+			.unwrap();
+		let aborted = other.append_group(moq_net::Timestamp::unscaled(1)).unwrap();
+		other.abort(moq_net::Error::GroupTooLarge).unwrap();
+		let open = inner.track.group.replace(aborted).expect("an open group");
+		let _finished = open.finish().unwrap();
+		let err = inner
+			.track
+			.write_header(moq_net::Timestamp::unscaled(2), bytes::Bytes::from_static(b"{}"))
+			.unwrap_err();
+		assert!(matches!(err, crate::Error::Net(moq_net::Error::GroupTooLarge)), "{err}");
+		assert!(inner.track.group.is_none());
+		drop(inner);
+
+		let waiter = kio::Waiter::noop();
+		let mut read = 0;
+		while let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) {
+			let ended = loop {
+				match group.poll_read_frame(&waiter) {
+					Poll::Ready(Ok(Some(_))) => continue,
+					other => break other,
+				}
+			};
+			read += 1;
+			// The first group finished; the one the failed write published carries the abort.
+			match read {
+				1 => assert!(matches!(ended, Poll::Ready(Ok(None))), "{ended:?}"),
+				_ => assert!(
+					matches!(ended, Poll::Ready(Err(moq_net::Error::GroupTooLarge))),
+					"{ended:?}"
+				),
+			}
+		}
+		assert_eq!(read, 2);
 	}
 }

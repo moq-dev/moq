@@ -304,19 +304,30 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 	/// reset an acknowledged stream with a spurious Cancel.
 	pub fn poll_close(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let res = ready!(self.poll_closed(waiter));
-		self.stream = None;
+		self.release();
 		Poll::Ready(res)
+	}
+
+	/// Let go of a stream [`Self::poll_closed`] found closed, so the [`Drop`] fallback cannot
+	/// reset it.
+	pub(crate) fn release(&mut self) {
+		self.stream = None;
 	}
 
 	/// Set the priority within the stream's send group, or session-wide when ungrouped.
 	///
 	/// Streams with HIGHER values are transmitted first. This is the transport trait's
 	/// convention (matching W3C `sendOrder` and quinn's scheduler) and the model's
-	/// [`Subscription::priority`](crate::track::Subscription), where higher values preempt
+	/// [`Range::priority`](crate::track::Range), where higher values preempt
 	/// lower ones. The lite priority queue's rank is the opposite (0 = most urgent); rank
 	/// holders convert via `PriorityHandle::send_order`.
 	pub fn set_priority(&mut self, priority: i64) {
 		self.stream.as_mut().unwrap().set_priority(priority);
+	}
+
+	/// Move the stream into `group`, a send group of its session.
+	pub fn set_group(&mut self, group: &S::Group) {
+		self.stream.as_mut().unwrap().set_group(group);
 	}
 
 	/// Cast the writer to a different version, used during version negotiation.
@@ -331,6 +342,31 @@ impl<S: crate::transport::poll::SendStream, V: StreamCodes> Writer<S, V> {
 			written: self.written,
 			billing: self.billing.take(),
 		}
+	}
+}
+
+#[cfg(feature = "async")]
+impl<V> Writer<crate::transport::boxed::SendStream, V> {
+	/// From now on, every reset of the stream, a preemption or a drop included, still delivers
+	/// the bytes it took so far. Call it once they are flushed.
+	pub(crate) fn hold(&mut self) {
+		debug_assert!(self.buffer.is_empty(), "held with unflushed bytes");
+		self.stream.as_mut().unwrap().hold();
+	}
+
+	/// Whether [`Self::hold`] marked the bytes every later reset still delivers.
+	pub(crate) fn held(&self) -> bool {
+		self.stream.as_ref().is_some_and(|stream| stream.held())
+	}
+
+	/// Whether the peer acknowledged every byte [held](Self::hold), false when nothing is.
+	pub(crate) fn held_acked(&self) -> bool {
+		self.stream.as_ref().is_some_and(|stream| stream.held_acked())
+	}
+
+	/// Whether the session reset the stream to make room for a higher-ranked one.
+	pub(crate) fn preempted(&self) -> bool {
+		self.stream.as_ref().is_some_and(|stream| stream.preempted())
 	}
 }
 
@@ -351,8 +387,6 @@ enum Ack<O> {
 	/// when no offset is outstanding, so they never outnumber the frames waiting plus one. A reset
 	/// then bills every frame acknowledged before it.
 	Asking(std::collections::VecDeque<(O, u64)>),
-	/// The transport cannot see acknowledgments, so the bytes the stream took bill instead.
-	Unsupported,
 	/// The transport will acknowledge no more, as after a reset, so nothing more bills.
 	Ended,
 }
@@ -394,30 +428,18 @@ impl<O> Billing<O> {
 		written: u64,
 		waiter: &kio::Waiter,
 	) {
-		use crate::transport::poll::Acked;
-
 		loop {
-			let asked = match &mut self.ack {
-				Ack::Asking(asked) => asked,
-				Ack::Unsupported => {
-					self.delivery.deliver(written);
-					return;
-				}
-				Ack::Ended => return,
+			let Ack::Asking(asked) = &mut self.ack else {
+				return;
 			};
 			// The oldest first: a transport acknowledges a prefix, so the rest wait behind a
 			// pending one.
 			while let Some((offset, through)) = asked.front() {
 				match stream.poll_acked(waiter, offset) {
 					Poll::Pending => break,
-					// Bytes a reliable link took bill too: a reset can no longer discard them.
-					Poll::Ready(Ok(Acked::Delivered | Acked::Sent)) => {
+					Poll::Ready(Ok(())) => {
 						self.delivery.deliver(*through);
 						asked.pop_front();
-					}
-					Poll::Ready(Ok(_)) => {
-						self.ack = Ack::Unsupported;
-						break;
 					}
 					Poll::Ready(Err(_)) => {
 						self.ack = Ack::Ended;
@@ -555,6 +577,8 @@ mod tests {
 
 		fn reset(&mut self, _: u32) {}
 
+		fn reset_at(&mut self, _: &(), _: u32) {}
+
 		fn poll_closed(&self, _: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
 			Poll::Ready(Err(self.clone()))
 		}
@@ -627,7 +651,6 @@ mod tests {
 
 	/// A stream that takes every write, acknowledging a prefix the test moves, or that cannot
 	/// see acknowledgments. It counts the polls waiting on acknowledgment, which stay pending.
-	/// With `sent`, it answers for the prefix as a reliable link that took it.
 	#[derive(Clone, Default)]
 	struct Acking(std::sync::Arc<std::sync::Mutex<AckingState>>);
 
@@ -636,7 +659,6 @@ mod tests {
 		written: u64,
 		acked: u64,
 		unsupported: bool,
-		sent: bool,
 		reset: bool,
 		waits: usize,
 	}
@@ -645,12 +667,6 @@ mod tests {
 		fn unsupported() -> Self {
 			let stream = Self::default();
 			stream.0.lock().unwrap().unsupported = true;
-			stream
-		}
-
-		fn sent() -> Self {
-			let stream = Self::default();
-			stream.0.lock().unwrap().sent = true;
 			stream
 		}
 
@@ -672,16 +688,11 @@ mod tests {
 			self.0.lock().unwrap().written
 		}
 
-		fn poll_acked(
-			&self,
-			_: &kio::Waiter,
-			offset: &u64,
-		) -> Poll<Result<crate::transport::poll::Acked, Self::Error>> {
+		fn poll_acked(&self, _: &kio::Waiter, offset: &u64) -> Poll<Result<(), Self::Error>> {
 			let mut state = self.0.lock().unwrap();
 			match () {
-				_ if state.unsupported => Poll::Ready(Ok(crate::transport::poll::Acked::Unsupported)),
-				_ if *offset <= state.acked && state.sent => Poll::Ready(Ok(crate::transport::poll::Acked::Sent)),
-				_ if *offset <= state.acked => Poll::Ready(Ok(crate::transport::poll::Acked::Delivered)),
+				// As the trait's default answers.
+				_ if state.unsupported || *offset <= state.acked => Poll::Ready(Ok(())),
 				_ if state.reset => Poll::Ready(Err(Stopped(0))),
 				_ => {
 					state.waits += 1;
@@ -706,6 +717,10 @@ mod tests {
 		}
 
 		fn reset(&mut self, _: u32) {
+			self.0.lock().unwrap().reset = true;
+		}
+
+		fn reset_at(&mut self, _: &u64, _: u32) {
 			self.0.lock().unwrap().reset = true;
 		}
 
@@ -744,15 +759,10 @@ mod tests {
 	/// A frame bills once the transport acknowledges an offset past it, not as the stream takes
 	/// it: each write that ends a frame asks about its own offset, so a frame acknowledged before
 	/// a reset still bills, and nothing the reset discarded does. A park with nothing else to ask
-	/// about asks about a frame still being written, billing its acknowledged bytes. Bytes a
-	/// reliable link took bill the same way.
+	/// about asks about a frame still being written, billing its acknowledged bytes.
 	#[test]
 	fn egress_bills_acknowledged_payload() {
-		egress_bills_payload(Acking::default());
-		egress_bills_payload(Acking::sent());
-	}
-
-	fn egress_bills_payload(stream: Acking) {
+		let stream = Acking::default();
 		let (mut writer, registry) = billing(&stream);
 		let waiter = &kio::Waiter::noop();
 
@@ -888,7 +898,7 @@ mod tests {
 		writer
 			.buffer(&lite::Track {
 				broadcast: crate::Path::from_static("test"),
-				instance: None,
+				identity: None,
 				node: None,
 				track: "video".into(),
 			})
@@ -914,8 +924,9 @@ mod tests {
 
 		writer
 			.buffer(&lite::SubscribeStart {
-				largest: None,
-				starts: vec![Some(3)],
+				id: 0,
+				start: Some(3),
+				largest: lite::Edge::Unknown,
 			})
 			.unwrap();
 		writer.buffer(&lite::AnnounceBroadcast::Synced { prefix: 0 }).unwrap();

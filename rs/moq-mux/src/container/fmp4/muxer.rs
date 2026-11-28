@@ -261,7 +261,7 @@ impl Muxer {
 		}
 		if matches!(
 			self.catalog_container(),
-			CatalogContainer::Legacy | CatalogContainer::Loc
+			CatalogContainer::Legacy | CatalogContainer::Loc | CatalogContainer::Raw | CatalogContainer::Cts
 		) && let Kind::Video(config) = &self.kind
 			&& catalog_dimensions(config).is_none()
 		{
@@ -276,7 +276,7 @@ impl Muxer {
 			CatalogContainer::Cmaf { init, .. } => {
 				extract_init(init, TRACK_ID, &mut ftyp, &mut traks, &mut trexs)?;
 			}
-			CatalogContainer::Legacy | CatalogContainer::Loc => {
+			CatalogContainer::Legacy | CatalogContainer::Loc | CatalogContainer::Raw | CatalogContainer::Cts => {
 				let trak = match &self.kind {
 					Kind::Video(config) => {
 						synthesize_video_trak(TRACK_ID, self.timescale.as_u64(), config, self.description.as_deref())?
@@ -364,6 +364,7 @@ mod tests {
 	fn frame(micros: u64, keyframe: bool) -> Frame {
 		Frame {
 			timestamp: Timestamp::from_micros(micros).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe,
 			duration: None,
@@ -384,12 +385,7 @@ mod tests {
 		producer.write(frame(10_033_000, false)).unwrap();
 		let _finished = producer.finish().unwrap();
 
-		let mut group = subscriber
-			.next_group()
-			.await
-			.unwrap()
-			.and_then(moq_net::track::Item::group)
-			.expect("a group");
+		let mut group = subscriber.next_group().await.unwrap().expect("a group");
 
 		let mut muxer = video_muxer();
 
@@ -432,12 +428,7 @@ mod tests {
 		producer.cut(Some(Timestamp::from_micros(10_066_000).unwrap())).unwrap();
 		let _finished = producer.finish().unwrap();
 
-		let mut group = subscriber
-			.next_group()
-			.await
-			.unwrap()
-			.and_then(moq_net::track::Item::group)
-			.expect("a group");
+		let mut group = subscriber.next_group().await.unwrap().expect("a group");
 		let mut muxer = video_muxer();
 		let frames = muxer.read(&mut group).await.unwrap();
 		assert_eq!(frames.len(), 2, "the marker is not a sample");
@@ -458,6 +449,7 @@ mod tests {
 		producer
 			.write(Frame {
 				timestamp: Timestamp::ZERO,
+				decode: None,
 				// Key frame tag, start code, and 320x240 geometry.
 				payload: Bytes::from_static(&[0x10, 0x00, 0x00, 0x9d, 0x01, 0x2a, 0x40, 0x01, 0xf0, 0x00]),
 				keyframe: true,
@@ -465,12 +457,7 @@ mod tests {
 			})
 			.unwrap();
 		let _finished = producer.finish().unwrap();
-		let mut group = subscriber
-			.next_group()
-			.await
-			.unwrap()
-			.and_then(moq_net::track::Item::group)
-			.expect("a group");
+		let mut group = subscriber.next_group().await.unwrap().expect("a group");
 
 		let config = VideoConfig::new(VideoCodec::VP8);
 		let mut muxer = Muxer::video(&config).unwrap();
@@ -621,6 +608,7 @@ mod tests {
 		let opus = Muxer::audio(&AudioConfig::new(AudioCodec::Opus, 48_000, 2)).unwrap();
 		let packet = Frame {
 			timestamp: at(3_980_500),
+			decode: None,
 			payload: Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
 			keyframe: true,
 			duration: None,
@@ -659,6 +647,7 @@ mod tests {
 
 		let frame = Frame {
 			timestamp: Timestamp::ZERO,
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,
@@ -672,6 +661,7 @@ mod tests {
 		let muxer = video_muxer();
 		let input = [0, 33_333, 66_667].map(|micros| Frame {
 			timestamp: Timestamp::from_micros(micros).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: micros == 0,
 			duration: None,
@@ -694,6 +684,7 @@ mod tests {
 
 		let frame = Frame {
 			timestamp: Timestamp::ZERO,
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,
@@ -712,6 +703,7 @@ mod tests {
 
 		let frame = Frame {
 			timestamp: Timestamp::ZERO,
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,
@@ -742,6 +734,7 @@ mod tests {
 		// One 30 fps frame period is 3000 ticks at 90 kHz.
 		let frame = Frame {
 			timestamp: Timestamp::from_scale(3_000, 90_000).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: Some(Timestamp::from_scale(3_000, 90_000).unwrap()),
@@ -761,6 +754,7 @@ mod tests {
 		let muxer = video_muxer().with_timescale(timescale).unwrap();
 		let frame = Frame {
 			timestamp: Timestamp::ZERO,
+			decode: None,
 			payload: Bytes::from_static(&[0xDE, 0xAD]),
 			keyframe: true,
 			duration: None,

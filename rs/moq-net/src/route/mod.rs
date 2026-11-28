@@ -44,7 +44,7 @@ pub(crate) trait Item: Clone + Eq + fmt::Debug {
 	/// broader one whatever their epochs or routes.
 	fn above(&self) -> u64;
 
-	/// Which run of its Instance the publisher is on: among claims of one Instance at one
+	/// Which run of its Identity the publisher is on: among claims of one Identity at one
 	/// path and distance, a higher epoch supersedes a lower one whatever either's route
 	/// costs, or whether a route reaches it, as `model::origin` ranks them. 0 for
 	/// attributes that carry none.
@@ -79,6 +79,9 @@ pub(crate) type Id = u64;
 
 /// A route metric: the sum of configured link costs.
 pub(crate) type Metric = u64;
+
+/// The highest cost a claim carries: every sum saturates here, as the draft says.
+pub(crate) const MAX_COST: Metric = crate::origin::Cost::MAX.value();
 
 /// A forwarding node's claim revision, advancing on every change to its own claims.
 pub(crate) type Rev = u64;
@@ -137,7 +140,7 @@ pub(crate) enum Kind {
 	Unavailable,
 }
 
-/// A change the reader sees: `id` is the Instance the claim serves.
+/// A change the reader sees: `id` is the Identity the claim serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Event<A, K = Id> {
 	pub id: K,
@@ -173,8 +176,19 @@ pub(crate) enum Error {
 	Malformed,
 	#[error("a message the neighbor's role never sends")]
 	Role,
-	#[error(
-		"a routing neighbor started before a session of its relay known closed: its clock went back, or two relays share an id"
-	)]
-	Regressed,
+}
+
+impl Error {
+	/// How a session this error closes counts in its stats.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn close(self) -> crate::stats::RouteClose {
+		use crate::stats::RouteClose;
+		match self {
+			Self::Malformed | Self::Nested | Self::UnknownPrefix => RouteClose::Malformed,
+			Self::Role | Self::Partial => RouteClose::Role,
+			Self::Unasked | Self::Unrouted => RouteClose::Unasked,
+			// This node's own inputs: never a peer's, short of a bug here.
+			Self::ZeroCost | Self::UnknownNeighbor | Self::Duplicate => RouteClose::Other,
+		}
+	}
 }

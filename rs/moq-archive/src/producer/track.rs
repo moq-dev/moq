@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kio::clock::Instant;
-use moq_net::track::{Anchor, Delay, Item, Order, Position, Range, Subscription};
+use moq_net::track::{Order, Position, Range, Start, Subscription};
 use moq_net::{StreamError, Timescale, group};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
@@ -157,21 +157,13 @@ impl<S: ObjectStore> Track<S> {
 
 	/// Record one subscription until its groups end, returning how.
 	async fn run(&mut self, info: &moq_net::track::Info) -> Result<End> {
-		let shared = self.shared.clone();
-		let config = &shared.config;
+		// History, never a live join: every group from the floor on is delivered or resolved by the
+		// publisher, bounded only by its max age, so nothing expires for staleness here.
 		let range = match self.next {
-			Some(next) => Range {
-				start: Anchor::Time(next.group),
-				end: None,
-			},
-			None => Range::oldest(),
+			Some(next) => Range::from(Start::Time(next.group)),
+			None => Range::ALL,
 		};
-		// The cap, since `info` may describe an older instance than the one subscribed, and a
-		// backlog a smaller budget skipped is not sent again. The budget is narrowed below.
-		let subscription = Subscription::default()
-			.with_order(Order::Ascending)
-			.with_delay(Delay::default().with_max(config.max_delay))
-			.with_ranges([range]);
+		let subscription = Subscription::default().with_ranges([range.with_order(Order::Ascending)]);
 
 		let subscribed = match self.shared.broadcast.track(&self.name) {
 			Ok(track) => track.subscribe(subscription).await,
@@ -185,16 +177,13 @@ impl<S: ObjectStore> Track<S> {
 				return Ok(error(&err));
 			}
 		};
-		// The listing's info may describe an instance the name no longer resolves to, so the
+		// The listing's info may describe an identity the name no longer resolves to, so the
 		// subscribed one's properties are what its frames are stored under.
 		self.properties(subscriber.info()).await?;
-		let max_delay = delay(config, subscriber.info());
 
-		// Groups in key order: one the track still owes is waited for until the budget gives up on
+		// Groups in key order: one the track still owes is waited for until the publisher resolves
 		// it, and one it skipped or dropped costs nothing.
 		let mut ordered = subscriber.ordered();
-		let narrowed = ordered.subscription().with_delay(Delay::default().with_max(max_delay));
-		ordered.update(narrowed)?;
 		// The group being stored, frame by frame.
 		let mut current: Option<Box<group::Consumer>> = None;
 		// The error the groups ended with, if they did.
@@ -219,11 +208,8 @@ impl<S: ObjectStore> Track<S> {
 					}
 					None => {
 						// A group the track gave up on is stored as the hole it leaves.
-						while let Poll::Ready(next) = ordered.poll_next_group(waiter) {
-							match next {
-								Ok(Some(Item::Gap { .. })) => continue,
-								next => return Poll::Ready(Event::Next(next.map(|item| item.and_then(Item::group)))),
-							}
+						if let Poll::Ready(next) = ordered.poll_next_group(waiter) {
+							return Poll::Ready(Event::Next(next));
 						}
 					}
 				}
@@ -238,16 +224,16 @@ impl<S: ObjectStore> Track<S> {
 				// it last stored whole, keyed below where it resumes: that group is already stored.
 				Event::Next(Ok(Some(group))) if self.next.is_some_and(|next| group.start < next.group) => {}
 				Event::Next(Ok(Some(group))) => {
-					let sequence = group.start;
+					let start = group.start;
 					// A resumed group continues after its stored frames. The clamp also starts a
 					// group whose head is held elsewhere at its first frame, rather than lagging
 					// behind it.
 					let stored = self
 						.next
-						.filter(|next| next.group == sequence)
+						.filter(|next| next.group == start)
 						.map_or(0, |next| next.frame);
 					let group = Box::new(group.with_range(stored..));
-					self.next = Some(Position::new(sequence, group.index()));
+					self.next = Some(Position::new(start, group.index()));
 					current = Some(group);
 				}
 				Event::Next(Ok(None)) => break,
@@ -273,7 +259,7 @@ impl<S: ObjectStore> Track<S> {
 	}
 
 	/// Store the frame read at `index` of the group being stored, or move past that group once it
-	/// ended, cleanly or not (aborted, or past the budget), keeping what it stored.
+	/// ended, cleanly or not (aborted, or past the publisher's max age), keeping what it stored.
 	fn frame(
 		&mut self,
 		current: &mut Option<Box<group::Consumer>>,
@@ -448,15 +434,13 @@ fn timescale(info: &Info) -> Result<Option<Timescale>> {
 		.transpose()
 }
 
-/// How long a missing group is waited for: the configured cap, or the publisher's max age below it.
-fn delay(config: &super::Config, info: &moq_net::track::Info) -> Duration {
-	info.max_age.map_or(config.max_delay, |age| age.min(config.max_delay))
-}
-
 /// `duration` in `timescale` units, saturating.
 fn units(duration: Duration, timescale: Timescale) -> u64 {
-	let units = duration.as_nanos() * u128::from(timescale.as_u64()) / 1_000_000_000;
-	u64::try_from(units).unwrap_or(u64::MAX)
+	// Whole seconds and the rest apart, so no product overflows `u128`.
+	let scale = u128::from(timescale.as_u64());
+	let whole = u128::from(duration.as_secs()).saturating_mul(scale);
+	let part = u128::from(duration.subsec_nanos()) * scale / 1_000_000_000;
+	u64::try_from(whole.saturating_add(part)).unwrap_or(u64::MAX)
 }
 
 fn error(err: &moq_net::Error) -> End {
@@ -468,5 +452,23 @@ fn ready_at(timer: &mut Option<Pin<Box<kio::clock::Sleep>>>, waiter: &kio::Waite
 	match timer.as_mut() {
 		Some(timer) => waiter.poll_future(timer.as_mut()),
 		None => Poll::Pending,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The cut duration in track units is exact and saturates instead of overflowing.
+	#[test]
+	fn units_saturate() {
+		let khz = Timescale::new(1_000).unwrap();
+		assert_eq!(units(Duration::from_millis(2_500), khz), 2_500);
+		assert_eq!(
+			units(Duration::new(1, 999_999_999), Timescale::new(1_000_000_000).unwrap()),
+			1_999_999_999
+		);
+		let max = Timescale::new(crate::ID_MAX).unwrap();
+		assert_eq!(units(Duration::MAX, max), u64::MAX);
 	}
 }

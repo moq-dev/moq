@@ -1,7 +1,7 @@
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 
 use crate::{
-	Hop, Hops, Instance, Path,
+	Hop, Hops, Identity, Path,
 	coding::*,
 	origin::Cost,
 	route::{
@@ -76,10 +76,10 @@ pub enum AnnounceBroadcast {
 	/// announcement with this id. The id stays live.
 	Update { id: u64, hops: Hops, cost: Cost },
 	/// ANNOUNCE_START (lite-07): a claim of the broadcast at `suffix` serving
-	/// `instance`, which assigns it the next announce id.
+	/// `identity`, which assigns it the next announce id.
 	Start {
 		suffix: PathRef,
-		instance: Instance,
+		identity: Identity,
 		claim: Claim,
 	},
 	/// ANNOUNCE_UPDATE (lite-07): the claim with this id now stands as `claim`.
@@ -87,8 +87,8 @@ pub enum AnnounceBroadcast {
 	/// ANNOUNCE_END (lite-07): the claim with this id is gone, and the id retired. Its
 	/// publisher withdrew it unless `lost`, when the sender only lost its way to it.
 	End { id: u64, lost: bool },
-	/// An unknown lite-06+ announce type. The length-prefixed body was skipped so
-	/// the stream stays up; it does not assign an announce id.
+	/// An unknown lite-06 announce type. The length-prefixed body was skipped so
+	/// the stream stays up; it does not assign an announce id. lite-07 refuses it instead.
 	Skipped,
 	/// SYNCED (lite-07+): the initial set of the prefix the receiver assigned this Prefix
 	/// ID has been delivered.
@@ -114,7 +114,7 @@ pub enum AnnounceBroadcast {
 	/// DEAD (lite-07+): the session `hop` names closed, at the node `far` at its other
 	/// end, which ends every route the sender offered through it.
 	Dead { hop: RouteHop, far: NodeId },
-	/// DRAIN (lite-07+): `node` sent GOAWAY, so every route through it ranks last.
+	/// DRAIN (lite-07+): `node` sent GOAWAY, so every route through it ranks below every available one.
 	Drain { node: NodeId },
 	/// ANNOUNCE_FLOOR (lite-07+): closes the batch of claim messages since the last
 	/// one, which change the claims of the node the route with this id leads to, and
@@ -131,13 +131,12 @@ const UNAVAILABLE: u8 = 0x1;
 /// Claim flag: a marked link lies on the way to the claim, so it is never told over another.
 const CLAIM_MARKED: u8 = 0x4;
 
-/// Encode a Node ID: its relay, start, and Marked. No node names itself 0.
+/// Encode a Node ID: its relay and Marked. No node names itself 0.
 pub(super) fn encode_node(w: &mut Encoder<'_>, node: NodeId) -> Result<(), EncodeError> {
 	if node.relay == 0 {
 		return Err(EncodeError::InvalidState);
 	}
 	w.varint(node.relay)?;
-	w.varint(node.start)?;
 	w.bool(node.marked);
 	Ok(())
 }
@@ -148,9 +147,8 @@ pub(super) fn decode_node(r: &mut Decoder<'_>) -> Result<NodeId, DecodeError> {
 		0 => return Err(DecodeError::InvalidValue),
 		relay => relay,
 	};
-	let start = r.varint()?;
 	let marked = r.bool()?;
-	Ok(NodeId { relay, start, marked })
+	Ok(NodeId { relay, marked })
 }
 
 /// Decode the Node ID of a node that holds sessions, which is never a marked one.
@@ -254,7 +252,9 @@ fn encode_claim(w: &mut Encoder<'_>, claim: &Claim) -> Result<(), EncodeError> {
 /// Decode a claim of `epoch`. A chain at the hop limit, or naming Node ID 0, and a
 /// flag this version does not define fail the stream: no sender builds one.
 fn decode_claim(r: &mut Decoder<'_>, epoch: u64) -> Result<Claim, DecodeError> {
-	let cost = r.varint()?;
+	// A cost saturates at the ceiling, so one above it reads as the ceiling and is never
+	// forwarded raw.
+	let cost = r.varint()?.min(route::MAX_COST);
 	let above = r.varint()?;
 	let flags = r.u8()?;
 	if flags & !(UNAVAILABLE | DRAINING | CLAIM_MARKED) != 0 {
@@ -525,11 +525,11 @@ impl Encode<Version> for AnnounceBroadcast {
 				}
 				Self::Start {
 					suffix,
-					instance,
+					identity,
 					claim,
 				} => {
 					suffix.encode(w, version)?;
-					super::instance::encode_route(w, version, Some(instance), claim.item.epoch)?;
+					super::identity::encode_route(w, version, Some(identity), claim.item.epoch)?;
 					encode_claim(w, claim)?;
 				}
 				Self::Change { id, claim } => {
@@ -606,13 +606,12 @@ impl<'a> Decode<'a, Version> for AnnounceBroadcast {
 				Ok(match typ {
 					ANNOUNCE_START if version.has_routes() => {
 						let suffix = PathRef::decode(&mut body, version)?;
-						// Every lite-07 claim names its instance.
-						let (instance, epoch) =
-							super::instance::decode_forwarded(&mut body)?.ok_or(DecodeError::InvalidValue)?;
+						// Every lite-07 claim names its identity.
+						let (identity, epoch) = super::identity::decode_forwarded(&mut body)?;
 						let claim = decode_claim(&mut body, epoch)?;
 						Self::Start {
 							suffix,
-							instance,
+							identity,
 							claim,
 						}
 					}
@@ -663,8 +662,10 @@ impl<'a> Decode<'a, Version> for AnnounceBroadcast {
 						id: body.varint()?,
 						revision: body.varint()?,
 					},
-					// Unknown types are skipped by length so an earlier Lite06 build
+					// lite-07 defines every type its streams carry, so an unknown one is a
+					// violation. Lite06 skips it by length, so a build that predates a type
 					// negotiating the same ALPN does not kill the announce stream.
+					_ if version.has_routes() => return Err(DecodeError::InvalidMessage(typ)),
 					_ => {
 						body.rest();
 						Self::Skipped
@@ -953,5 +954,31 @@ mod chain_tests {
 		buf.extend(1..=route::MAX_HOPS as u8);
 		let refused = decode_claim(&mut Decoder::new(&buf, form), 0);
 		assert!(matches!(refused, Err(DecodeError::TooMany)), "{refused:?}");
+	}
+
+	/// A cost above the draft's ceiling, which lite-07's varint can still carry, reads as
+	/// the ceiling, so this node never forwards it raw.
+	#[test]
+	fn a_claim_cost_saturates_at_the_ceiling() {
+		let form = Version::Lite07.into();
+		for (sent, read) in [
+			(route::MAX_COST, route::MAX_COST),
+			(route::MAX_COST + 1, route::MAX_COST),
+			(u64::MAX, route::MAX_COST),
+		] {
+			let claim = Claim {
+				item: route::node::Attr { epoch: 0, above: 0 },
+				cost: sent,
+				priority: i8::MAX,
+				draining: false,
+				unavailable: false,
+				chain: Vec::new(),
+				marked: false,
+			};
+			let mut buf = Vec::new();
+			encode_claim(&mut Encoder::new(&mut buf, form), &claim).unwrap();
+			let decoded = decode_claim(&mut Decoder::new(&buf, form), 0).unwrap();
+			assert_eq!(decoded.cost, read, "{sent}");
+		}
 	}
 }

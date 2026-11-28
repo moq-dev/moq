@@ -62,12 +62,16 @@ import { type Capabilities, capturePath, missing, probe, type Role } from "./src
 import {
 	ALT_AUDIO,
 	AUDIBLE_RMS,
+	AUDIO_HOLDS,
+	type AudioHold,
+	audioPlays,
 	CHANGED_SAMPLE_RATE,
 	FAULTS,
 	KEYFRAME_INTERVAL_MS,
 	LONG_FRAMES,
 	type LongFrame,
 	leakedPlayerStarted,
+	type Resources,
 	reachesLive,
 	SAMPLE_MS,
 	SAMPLE_RATE,
@@ -129,12 +133,7 @@ const native = values.publisher === "native";
 const isEngine = (name: string): name is Engine => ENGINES.some((engine) => engine === name);
 const requestedPublisher = values["publisher-engine"] ?? "chromium";
 const requestedPlayer = values["player-engine"] ?? "chromium";
-// moq-transport states no delay, so the incumbent replays its whole retention to a returning
-// viewer, and an in-order transport delivers all of it ahead of the live edge. Chromium's
-// WebTransport delivers newest first and hides it; the other engines play over WebSocket.
-const replacementVersions = ["moq-lite-07-wip", "moq-lite-06", "moq-transport-22"].filter(
-	(version) => requestedPlayer === "chromium" || version !== "moq-transport-22",
-);
+const replacementVersions = ["moq-lite-07-wip", "moq-lite-06", "moq-transport-22"];
 const selected = new Set<string>(
 	values.cases === undefined
 		? native
@@ -167,11 +166,6 @@ if (
 const publisherEngine = requestedPublisher as Engine;
 const playerEngine = requestedPlayer as Engine;
 const wants = (name: Case) => selected.has(name);
-if (!native && selected.has("replacement") && !replacementVersions.includes("moq-transport-22")) {
-	console.error(
-		"QUARANTINE\treplacement moq-transport-22\tmoq-transport states no delay, so the incumbent replays its whole retention ahead of the live edge over an in-order transport; see test/interop/README.md",
-	);
-}
 
 // process.exit narrows `url` above, but not inside the function declarations below.
 const relay: string = url;
@@ -200,8 +194,9 @@ const REPLACEMENT_DELAY_MS = 50;
 
 /**
  * How long a following player may take to present a replacement or fallback once the new route is
- * ready or the old one withdrawn. Routing: the relay holds a route change for its update hold
- * (moq-net's `origin::DEFAULT_UPDATE_HOLD`; the JS origin holds none), and the announcement plus
+ * ready or the old one withdrawn. Routing: the relay holds a route change that arrived over a hop
+ * chain (lite-06 and older, or moq-transport) for its update hold (moq-net's
+ * `origin::DEFAULT_UPDATE_HOLD`; lite-07 and the JS origin hold none), and the announcement plus
  * the catalog and track subscriptions take five loopback round trips, each charged at QUIC's 1 ms
  * timer granularity. Presentation: a keyframe interval of codec cadence, one frame to decode, and
  * the player's delay. Observation: one page sample and one driver poll.
@@ -333,12 +328,21 @@ async function waitForLive(
 	assertion: string,
 	resumed = false,
 ): Promise<{ first: number; lag: number; after: number }> {
-	let since = Date.now();
+	const entered = Date.now();
+	let since = entered;
 	let started = !resumed;
 	const startup = since + timeoutMs;
+	// Watched from the catch-up window's start, so a failure can tell a starved host from a stuck page.
+	// `top` exits on its own after a window, so a throw from a check below leaves nothing running long.
+	let host = started ? watchHost(assertion, WINDOW_MS) : undefined;
+	// When the player's latest sample arrived: a page whose main thread stopped stops sampling, and its
+	// last sample then reads as a player stuck behind live.
+	let sampled: { seq: number; at: number } | undefined;
 	let first: number | undefined;
 	let lag: number | undefined;
 	let frame: number | undefined;
+	// Samples carry the page's clock, so their trace lines count from the first one read.
+	let origin: number | undefined;
 	let moved = false;
 	// Live needs audio playing too, so a failure says whether audio or the picture held it back.
 	let audio = "unread";
@@ -348,26 +352,29 @@ async function waitForLive(
 		const [fixture, state] = await Promise.all([readFixtureState(publisher), readPlayerState(player)]).catch(
 			() => [],
 		);
+		if (state && state.seq !== sampled?.seq) sampled = { seq: state.seq, at: Date.now() };
 		if (fixture && state?.frameId !== undefined) {
+			origin ??= state.at;
+			const start = origin;
 			if (resumed) {
 				const skew = resumeSkew(state, frame);
 				if (skew !== undefined)
 					check(
 						Math.abs(skew) <= MAX_SKEW_STEPS * Pattern.STEP_MS,
 						"resume audio/video sync",
-						() => `${assertion}: offset ${skew}ms; ${traceLine(state, since)}`,
+						() => `${assertion}: offset ${skew}ms; ${traceLine(state, start)}`,
 					);
 			}
 			lag = fixture.frameId - state.frameId;
 			first ??= lag;
-			audio =
-				state.audioContext === "running" && !state.audioStalled
-					? "playing"
-					: `${state.audioContext ?? "not built"}${state.audioStalled ? " and buffering" : ""}`;
+			audio = audioPlays(state)
+				? "playing"
+				: `${state.audioContext ?? "not built"}${state.audioStalled ? " and buffering" : ""}${state.audioTimestamp ? "" : " with nothing anchored"}`;
 			moved = frame !== undefined && state.frameId !== frame;
 			if (moved && !started) {
 				started = true;
 				since = Date.now();
+				host = watchHost(assertion, WINDOW_MS);
 			}
 			const live = reachesLive({
 				previous: frame,
@@ -376,17 +383,23 @@ async function waitForLive(
 				bound: LIVE_LAG_FRAMES,
 			});
 			frame = state.frameId;
-			if (live) return { first, lag, after: Date.now() - since };
+			if (live) {
+				host?.process.kill();
+				return { first, lag, after: Date.now() - since };
+			}
 		}
 		await sleep(POLL_INTERVAL_MS);
 	}
 	throwPageErrors(publisherErrors);
 	throwPageErrors(playerErrors);
-	throw new Failure(
+	const failure = new Failure(
 		assertion,
 		`${moved ? "still" : "held a frame"} ${lag === undefined ? "?" : framesToMs(lag)}ms behind the fixture ` +
-			`${started ? LATE_CATCHUP_MS : timeoutMs}ms after the first frame, against a ${framesToMs(LIVE_LAG_FRAMES)}ms bound for playback; audio ${audio}`,
+			`${started ? LATE_CATCHUP_MS : timeoutMs}ms after the first frame, against a ${framesToMs(LIVE_LAG_FRAMES)}ms bound for playback; audio ${audio}; ` +
+			`the player's latest sample arrived ${sampled ? Date.now() - sampled.at : "?"}ms ago`,
 	);
+	await explainStalls(player, { start: entered, end: Date.now() }, assertion, host);
+	throw failure;
 }
 
 /**
@@ -394,37 +407,65 @@ async function waitForLive(
  *
  * A player shows its first frame as soon as it decodes, then holds that frame silent while it buffers
  * up to its sync delay, which rises past 400ms under load. A window opened on that held frame counts
- * the buffering as missing tone. Only the ring filling opens the window, never a tone, so silence
- * still fails {@link assertMedia} rather than this wait.
+ * the buffering as missing tone. A resume onto the fixture's on-demand audio first reads the epoch
+ * its encoder ended while unwatched, a declared silence rather than a stall, until the retained audio
+ * it encodes again arrives. Only the ring playing anchored audio opens the window, never a tone, so
+ * silence still fails {@link assertMedia} rather than this wait.
  */
 async function measurePlayback(player: Page, playerErrors: BrowserErrors, label: string): Promise<void> {
 	await waitForState(player, playerErrors, {
 		deadline: Date.now() + SETTLE_MS,
 		assertion: "playback starts",
 		description: `${label}: the audio buffer to fill to the player's delay and play`,
-		predicate: (state) => state.audioContext === "running" && !state.audioStalled,
+		predicate: audioPlays,
 	});
 	await (await observe(player, playerErrors, label)).grade();
 }
 
+/** Detach the player and wait until it releases every session, audio graph, and worker it `held`. */
+async function detach(player: Page, playerErrors: BrowserErrors, held: Resources): Promise<void> {
+	await command(player, "detach");
+	await waitForResources(player, playerErrors, {
+		deadline: Date.now() + SETTLE_MS,
+		assertion: "resource baseline",
+		description: `every session, audio graph, and worker to be released (held ${JSON.stringify(held)} while playing)`,
+		predicate: (r) => r.transports === 0 && r.sockets === 0 && r.audioContexts === 0 && r.workers === 0,
+	});
+}
+
+/** How {@link observe} collects and grades a window. */
+type Observe = {
+	/** How long to collect, in milliseconds. */
+	ms?: number;
+	/** Whether `grade` also holds the window to {@link assertMedia}, after the caller's own checks. */
+	media?: boolean;
+};
+
 /**
  * Collect one window while the host is watched, so a window that fails `grade`, whether on a
- * caller's own transition checks or on {@link assertMedia}, also prints what stalled the pages.
+ * caller's own checks or on {@link assertMedia}, prints every reading in it and what stalled the
+ * pages, and the summary can be traced back to the readings behind it.
  */
 async function observe(
 	player: Page,
 	playerErrors: BrowserErrors,
 	label: string,
+	{ ms = WINDOW_MS, media = true }: Observe = {},
 ): Promise<{ samples: Sample[]; grade: (checks?: () => void) => Promise<void> }> {
-	const host = watchHost(label);
 	const start = Date.now();
-	const samples = await collect(player, playerErrors, WINDOW_MS);
-	const bounds = { start, end: Date.now() };
+	const host = watchHost(label, ms);
+	const samples = await collect(player, playerErrors, ms);
+	// A source hold plays out at the player up to its delay later, so the window's audio covers that far back.
+	const lead = Math.max(0, ...samples.map((sample) => sample.delay));
+	const bounds = { start, end: Date.now(), lead };
 	const grade = async (checks?: () => void) => {
 		try {
 			checks?.();
-			assertMedia(samples, label);
+			if (media) assertMedia(samples, label);
 		} catch (err) {
+			// Timed from the window's start, as explainStalls times its evidence, so the lists line up.
+			console.error(`  ${label}: ${samples.length} samples`);
+			for (const sample of samples) console.error(traceLine(sample, start));
 			await explainStalls(player, bounds, label, host);
 			throw err;
 		} finally {
@@ -445,22 +486,24 @@ const STALL_READ_MS = 2000;
 const HOST_INTERVAL_S = 0.5;
 
 /**
- * Read the host's busiest processes for the length of one window, on Linux, where `top` has a batch
+ * Read the host's busiest processes for the `ms` of one window, on Linux, where `top` has a batch
  * mode. A page's main thread stopping for hundreds of milliseconds is either the page's own work or a
  * starved host, and only the host can say which.
  */
 function watchHost(
 	label: string,
-): { process: Bun.Subprocess<"ignore", "pipe", "ignore">; output: Promise<string> } | undefined {
+	ms: number,
+): { process: Bun.Subprocess<"ignore", "pipe", "ignore">; output: Promise<string>; started: number } | undefined {
 	if (process.platform !== "linux") return undefined;
-	const iterations = Math.ceil(WINDOW_MS / 1000 / HOST_INTERVAL_S) + 1;
+	const iterations = Math.ceil(ms / 1000 / HOST_INTERVAL_S) + 1;
 	// Evidence only: a host without `top` loses this part of a failure's explanation, not the window.
 	try {
+		const started = Date.now();
 		const top = Bun.spawn(
 			["top", "-b", "-c", "-w", "512", "-d", String(HOST_INTERVAL_S), "-n", String(iterations)],
 			{ stdin: "ignore", stdout: "pipe", stderr: "ignore" },
 		);
-		return { process: top, output: new Response(top.stdout).text() };
+		return { process: top, output: new Response(top.stdout).text(), started };
 	} catch (err) {
 		console.error(`  ${label}: host processes unavailable: ${err}`);
 		return undefined;
@@ -477,62 +520,96 @@ function processName(command: string): string {
 }
 
 /**
- * Print what stopped the pages' main threads during a failed window: each page's long animation
- * frames with the scripts that ran in them, and the host's busiest processes.
+ * Read the entries of a page's epoch-stamped log (`key`) that overlap `bounds`, giving up after
+ * STALL_READ_MS: Playwright puts no timeout on an evaluate, and a page still blocked never answers.
+ */
+async function readLog<T extends { at: number; duration: number }>(
+	page: Page,
+	key: string,
+	bounds: { start: number; end: number },
+): Promise<T[]> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const unanswered = new Promise<never>((_, reject) => {
+			timer = setTimeout(
+				() => reject(new Error(`no answer within ${STALL_READ_MS}ms, so its main thread is still blocked`)),
+				STALL_READ_MS,
+			);
+		});
+		return await Promise.race([
+			page.evaluate(
+				({ key, from, to }) =>
+					((globalThis as unknown as Record<string, T[] | undefined>)[key] ?? []).filter(
+						(entry) => entry.at + entry.duration >= from && entry.at <= to,
+					),
+				{ key, from: bounds.start, to: bounds.end },
+			),
+			unanswered,
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/**
+ * Print what stopped the pages during a failed window: each page's long animation frames with the
+ * scripts that ran in them, where the fixture's audio stood still, and the host's busiest processes.
  *
  * Evidence only. A page that cannot be read leaves its part out rather than masking the failure.
  */
 async function explainStalls(
 	player: Page,
-	bounds: { start: number; end: number },
+	bounds: { start: number; end: number; lead?: number },
 	label: string,
 	host: ReturnType<typeof watchHost>,
 ): Promise<void> {
 	// The window has already failed, so a plain evaluate's user activation can no longer skew it, and
 	// unlike `inspect` it reads a non-Chromium player too. The bounds come from the driver's clock,
-	// which the pages' epoch timestamps share, so each page reports on its own and one that cannot be
-	// read, or does not answer within STALL_READ_MS, leaves the other's evidence intact.
-	const { start, end } = bounds;
+	// which the pages' epoch timestamps share, so each log reports on its own and one that cannot be
+	// read leaves the others' evidence intact.
+	const { start } = bounds;
+	const at = (ms: number) => `+${((ms - start) / 1000).toFixed(2)}s`;
 	for (const [name, page] of [
 		["player", player],
-		["fixture", fixturePage],
+		["source", sourcePage],
 	] as const) {
 		if (!page) continue;
-		let timer: ReturnType<typeof setTimeout> | undefined;
 		try {
-			const unanswered = new Promise<never>((_, reject) => {
-				timer = setTimeout(
-					() => reject(new Error(`no answer within ${STALL_READ_MS}ms, so its main thread is still blocked`)),
-					STALL_READ_MS,
-				);
-			});
-			const frames = await Promise.race([
-				page.evaluate(
-					({ key, from, to }) =>
-						((globalThis as unknown as Record<string, LongFrame[] | undefined>)[key] ?? []).filter(
-							(frame) => frame.at + frame.duration >= from && frame.at <= to,
-						),
-					{ key: LONG_FRAMES, from: start, to: end },
-				),
-				unanswered,
-			]);
+			const frames = await readLog<LongFrame>(page, LONG_FRAMES, bounds);
 			console.error(`  ${label}: ${name} long animation frames: ${frames.length}`);
 			for (const frame of frames) {
 				console.error(
-					`    +${((frame.at - start) / 1000).toFixed(2)}s ${frame.duration}ms (blocking ${frame.blocking}ms) ${frame.scripts}`,
+					`    ${at(frame.at)} ${frame.duration}ms (blocking ${frame.blocking}ms) ${frame.scripts}`,
 				);
 			}
 		} catch (err) {
 			console.error(`  ${label}: ${name} long animation frames unavailable: ${err}`);
-		} finally {
-			clearTimeout(timer);
+		}
+	}
+
+	// Where the source's main rendition stood still. A hold covering the player's gap places it; none
+	// leaves it open. Looked up from as far back as the player's delay, since a hold plays out that late.
+	if (sourcePage) {
+		try {
+			const from = { start: start - (bounds.lead ?? 0), end: bounds.end };
+			const holds = await readLog<AudioHold>(sourcePage, AUDIO_HOLDS, from);
+			console.error(`  ${label}: source audio holds: ${holds.length}`);
+			for (const hold of holds) {
+				const still = hold.open ? " (still held)" : "";
+				console.error(`    ${at(hold.at)} ${hold.stage} still for ${hold.duration}ms${still}`);
+			}
+		} catch (err) {
+			console.error(`  ${label}: source audio holds unavailable: ${err}`);
 		}
 	}
 
 	if (!host) return;
 	host.process.kill();
 	const snapshots = (await host.output).split(/^top - /m).slice(1);
-	console.error(`  ${label}: busiest host processes every ${HOST_INTERVAL_S}s from the window's start`);
+	// `top` may start after the window does, as a resumed wait's does once playback moves, so its
+	// snapshots count from the same start as the frames above.
+	const offset = (host.started - start) / 1000;
+	console.error(`  ${label}: busiest host processes every ${HOST_INTERVAL_S}s`);
 	for (const [index, snapshot] of snapshots.entries()) {
 		const lines = snapshot.split("\n");
 		const idle = lines.find((line) => line.startsWith("%Cpu"))?.match(/([\d.]+) id/)?.[1];
@@ -542,7 +619,9 @@ async function explainStalls(
 			.map((line) => line.trim().split(/\s+/))
 			.filter((fields) => fields.length >= 12)
 			.map((fields) => `${processName(fields.slice(11).join(" "))} ${fields[8]}%`);
-		console.error(`    +${(index * HOST_INTERVAL_S).toFixed(1)}s idle ${idle ?? "?"}%: ${busiest.join(", ")}`);
+		console.error(
+			`    +${(offset + index * HOST_INTERVAL_S).toFixed(2)}s idle ${idle ?? "?"}%: ${busiest.join(", ")}`,
+		);
 	}
 }
 
@@ -566,21 +645,9 @@ function traceLine(sample: Sample, start: number): string {
  * Assert the window shows advancing, audible, synchronized media, and report what it measured.
  *
  * Every number here is read at a sink: the frame counter off the canvas the renderer paints, and
- * the tone off the graph root that feeds the speakers. A failure prints every reading in the window,
- * so the summary can be traced back to the readings behind it.
+ * the tone off the graph root that feeds the speakers.
  */
 function assertMedia(samples: Sample[], label: string): void {
-	try {
-		measure(samples, label);
-	} catch (err) {
-		const start = samples[0]?.at ?? 0;
-		console.error(`  ${label}: ${samples.length} samples`);
-		for (const sample of samples) console.error(traceLine(sample, start));
-		throw err;
-	}
-}
-
-function measure(samples: Sample[], label: string): void {
 	check(samples.length >= 10, "sampling", () => `${label}: only ${samples.length} samples in the window`);
 
 	const readable = samples.filter((s) => s.frameId !== undefined);
@@ -665,16 +732,7 @@ async function followAudio(
 	const window = await observe(player, playerErrors, label);
 	const samples = window.samples;
 	const first = samples.findIndex((sample) => arrived(sample, before));
-	await window.grade(() => {
-		try {
-			followed(samples, first, before, arrived, label);
-		} catch (err) {
-			// assertMedia prints the window only when it fails itself.
-			console.error(`  ${label}: ${samples.length} samples`);
-			for (const sample of samples) console.error(traceLine(sample, samples[0]?.at ?? 0));
-			throw err;
-		}
-	});
+	await window.grade(() => followed(samples, first, before, arrived, label));
 	const now = samples[samples.length - 1];
 	// Reported rather than gated: today's player rebuffers across a re-minted or swapped track, so
 	// the window above grades only the agreement the cold start is held to.
@@ -765,25 +823,29 @@ async function checkVolume(player: Page, playerErrors: BrowserErrors, volume: nu
 		el.volume = volume;
 	}, volume);
 	await sleep(VOLUME_SETTLE_MS);
-	const samples = await collect(player, playerErrors, HELD_MS);
+	const label = `volume ${volume}`;
+	const window = await observe(player, playerErrors, label, { ms: HELD_MS, media: false });
+	const samples = window.samples;
 	const ratios = samples
 		.filter((s) => s.rms !== undefined && s.rms >= AUDIBLE_RMS && s.speakerRms !== undefined && !s.audioStalled)
 		.map((s) => (s.speakerRms as number) / (s.rms as number));
-	check(
-		ratios.length >= samples.length * AGREEMENT,
-		"volume scales the output",
-		() => `volume ${volume}: only ${ratios.length}/${samples.length} samples carried audio at the graph root`,
-	);
 	const median = percentile(ratios, 0.5);
-	const off = ratios.filter((ratio) => Math.abs(ratio - volume) > VOLUME_TOLERANCE * Math.max(volume, 0.1));
-	check(
-		off.length <= ratios.length * (1 - AGREEMENT) && Math.abs(median - volume) <= VOLUME_TOLERANCE * volume,
-		"volume scales the output",
-		() =>
-			`volume ${volume}: the speakers carried ${median.toFixed(3)} of the graph root's level (median), ` +
-			`${off.length}/${ratios.length} samples outside ±${VOLUME_TOLERANCE * 100}%`,
-	);
-	console.error(`  volume ${volume}: speakers at ${median.toFixed(3)} of the graph root's level`);
+	await window.grade(() => {
+		check(
+			ratios.length >= samples.length * AGREEMENT,
+			"volume scales the output",
+			() => `${label}: only ${ratios.length}/${samples.length} samples carried audio at the graph root`,
+		);
+		const off = ratios.filter((ratio) => Math.abs(ratio - volume) > VOLUME_TOLERANCE * Math.max(volume, 0.1));
+		check(
+			off.length <= ratios.length * (1 - AGREEMENT) && Math.abs(median - volume) <= VOLUME_TOLERANCE * volume,
+			"volume scales the output",
+			() =>
+				`${label}: the speakers carried ${median.toFixed(3)} of the graph root's level (median), ` +
+				`${off.length}/${ratios.length} samples outside ±${VOLUME_TOLERANCE * 100}%`,
+		);
+	});
+	console.error(`  ${label}: speakers at ${median.toFixed(3)} of the graph root's level`);
 }
 
 // The capability page has its own context. Evaluation may grant activation there,
@@ -830,8 +892,11 @@ async function capabilities(browser: Browser, engine: Engine, role: Role): Promi
 
 const server = serve();
 
-/** The fixture publisher, whose stalls {@link explainStalls} reports beside the player's. */
-let fixturePage: Page | undefined;
+/**
+ * The fixture publisher the player under test is watching, whose stalls {@link explainStalls}
+ * reports beside the player's. A case that watches another fixture points this at it for its run.
+ */
+let sourcePage: Page | undefined;
 const browsers: Browser[] = [];
 
 // One browser per role. Chromium's default autoplay behavior varies with engagement and when the
@@ -860,7 +925,7 @@ type SubscriberProps = {
 	trace?: boolean;
 	/** The player's `delay` attribute, when not its adaptive default. */
 	delay?: string;
-	/** Pin the reader independently of the instance-aware publishers. */
+	/** Pin the reader independently of the identity-aware publishers. */
 	versions?: string;
 };
 
@@ -917,18 +982,23 @@ async function captureDenial(broadcast: string): Promise<void> {
 		() => `denied capture exposed media: ${JSON.stringify(denied)}`,
 	);
 
+	// A viewer reports "connecting" until its session could have seen an announcement, which says
+	// nothing about whether the broadcast is absent, so the window opens once it can tell.
+	await waitForState(viewer, viewerErrors, {
+		deadline: Date.now() + timeoutMs,
+		assertion: "capture denial holds publication",
+		description: "the capture viewer's session to connect",
+		predicate: (state) => state.broadcastStatus !== "connecting",
+	});
 	const absent = await collect(viewer, viewerErrors, 1000);
+	const seen = absent.find(
+		(state) =>
+			state.broadcastActive || state.broadcastStatus !== "offline" || state.hasAudio || state.videoFrames > 0,
+	);
 	check(
-		absent.length > 0 &&
-			absent.every(
-				(state) =>
-					!state.broadcastActive &&
-					state.broadcastStatus === "offline" &&
-					!state.hasAudio &&
-					state.videoFrames === 0,
-			),
+		absent.length > 0 && seen === undefined,
 		"capture denial holds publication",
-		() => `a viewer saw a partial or announced broadcast: ${JSON.stringify(absent.at(-1))}`,
+		() => `a viewer saw a partial or announced broadcast: ${JSON.stringify(seen ?? absent.at(-1))}`,
 	);
 
 	await publisher.context().grantPermissions(["camera"]);
@@ -993,7 +1063,7 @@ try {
 			pageUrl(server.origin, "fixture", { url: relayFor(publisherEngine), broadcast, fault }),
 			"fixture",
 		);
-		fixturePage = publisher;
+		sourcePage = publisher;
 
 		console.error("=== publisher readiness ===");
 		const beforePublisherGesture = await readFixtureState(publisher);
@@ -1278,13 +1348,7 @@ try {
 				predicate: (r) => leakedPlayerStarted(busy.resources, r),
 			});
 		}
-		await command(player, "detach");
-		await waitForResources(player, playerErrors, {
-			deadline: Date.now() + SETTLE_MS,
-			assertion: "resource baseline",
-			description: `every session, audio graph, and worker to be released (held ${JSON.stringify(busy.resources)} while playing)`,
-			predicate: (r) => r.transports === 0 && r.sockets === 0 && r.audioContexts === 0 && r.workers === 0,
-		});
+		await detach(player, playerErrors, busy.resources);
 		console.error("  detach released every session, audio graph, and worker");
 
 		await command(player, "reattach");
@@ -1295,6 +1359,18 @@ try {
 	// These publishers overlap: neither a successful new picture nor fallback
 	// can be explained by the incumbent timing out or closing its session.
 	if (wants("replacement")) {
+		// The section runs three media pages of its own, so the lifecycle pair idles through it: a
+		// 4-vCPU runner decoding in software starved all five past the switch bound at once. The
+		// fixture's video encodes with or without a subscriber, so detaching the player is not enough.
+		const busy = await readPlayerState(player);
+		await detach(player, playerErrors, busy.resources);
+		await command(publisher, "disableVideo");
+		await waitForFixture(publisher, publisherErrors, {
+			deadline: Date.now() + SETTLE_MS,
+			assertion: "lifecycle fixture idles",
+			description: "the lifecycle fixture to stop encoding video for the replacement section",
+			predicate: (state) => !state.videoActive,
+		});
 		const sourceBrowser = await browserFor("publisher");
 		for (const version of replacementVersions) {
 			console.error(`=== live replacement and fallback: ${version} ===`);
@@ -1309,6 +1385,7 @@ try {
 				}),
 				`old-${version}`,
 			);
+			sourcePage = old;
 			let next: Page | undefined;
 			let viewer: Page | undefined;
 			try {
@@ -1331,9 +1408,9 @@ try {
 					description: "the incumbent's marked pixels",
 					predicate: (s) => s.generation === 0 && !s.audioStalled,
 				});
-				// Every route carries an instance: lite-07 names the publisher's, and an older wire's
+				// Every route carries an identity: lite-07 names the publisher's, and an older wire's
 				// session mints one for the announcement.
-				check(first.broadcastInstance !== undefined, "the route carries an instance", () =>
+				check(first.broadcastIdentity !== undefined, "the route carries an identity", () =>
 					JSON.stringify(first),
 				);
 				const before = await readFixtureState(old);
@@ -1348,6 +1425,7 @@ try {
 					`new-${version}`,
 				);
 				next = replacement;
+				sourcePage = replacement;
 				await gesture(replacement);
 				const { readyAt: ready } = await waitForFixture(replacement, replacementErrors, {
 					deadline: Date.now() + timeoutMs,
@@ -1364,7 +1442,7 @@ try {
 					predicate: (s) => s.generation === 1 && !s.audioStalled && playsInSync(s),
 				});
 				const replacementMs = Date.now() - ready;
-				check(switched.broadcastInstance !== first.broadcastInstance, "replacement has a fresh instance", () =>
+				check(switched.broadcastIdentity !== first.broadcastIdentity, "replacement has a fresh identity", () =>
 					JSON.stringify(switched),
 				);
 				const during = await collect(watch, watchErrors, WINDOW_MS);
@@ -1378,6 +1456,7 @@ try {
 				check(held.ready && held.frameId > before.frameId, "incumbent stays live", () => JSON.stringify(held));
 				const withdrawn = Date.now();
 				await command(replacement, "stop");
+				sourcePage = old;
 				const back = await waitForState(watch, watchErrors, {
 					deadline: withdrawn + SWITCH_MS,
 					assertion: "live incumbent fallback plays",
@@ -1385,15 +1464,15 @@ try {
 					predicate: (s) => s.generation === 0 && !s.audioStalled && playsInSync(s),
 				});
 				const fallbackMs = Date.now() - withdrawn;
-				// Only lite-07 carries the incumbent's instance back; an older wire's session mints a
+				// Only lite-07 carries the incumbent's identity back; an older wire's session mints a
 				// fresh one for the incumbent's new announcement.
 				if (version === "moq-lite-07-wip")
-					check(back.broadcastInstance === first.broadcastInstance, "fallback keeps incumbent instance", () =>
+					check(back.broadcastIdentity === first.broadcastIdentity, "fallback keeps incumbent identity", () =>
 						JSON.stringify(back),
 					);
 				else
 					check(
-						back.broadcastInstance !== switched.broadcastInstance,
+						back.broadcastIdentity !== switched.broadcastIdentity,
 						"fallback leaves the replacement",
 						() => JSON.stringify(back),
 					);
@@ -1402,11 +1481,15 @@ try {
 					`  ${version}: replacement ${replacementMs}ms, fallback ${fallbackMs}ms, bound ${SWITCH_MS}ms`,
 				);
 			} finally {
+				sourcePage = publisher;
 				await viewer?.context().close();
 				await next?.context().close();
 				await old.context().close();
 			}
 		}
+		await command(publisher, "enableVideo");
+		await command(player, "reattach");
+		await waitForLive(publisher, publisherErrors, player, playerErrors, "lifecycle player returns", true);
 	}
 
 	// ── publisher stop and same-path republish ───────────────────────────────
@@ -1582,6 +1665,7 @@ try {
 			}),
 			"aac-fixture",
 		);
+		sourcePage = source;
 		let viewer: Page | undefined;
 		try {
 			await gesture(source);
@@ -1602,6 +1686,7 @@ try {
 			});
 			await measurePlayback(watch, watchErrors, "AAC publish");
 		} finally {
+			sourcePage = publisher;
 			await viewer?.context().close();
 			await source.context().close();
 		}

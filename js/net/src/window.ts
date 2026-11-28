@@ -9,9 +9,12 @@
  * @module
  */
 
-import type { Duration } from "@moq/clock";
-import type { Anchor, Range } from "./track.ts";
+import { Duration } from "@moq/clock";
+import { Counts, Cover } from "./cover.ts";
+import { NO_MAX_DELAY, runsFrom, wireMillis } from "./internal.ts";
+import type { Order, Range, Start, Subscription } from "./track.ts";
 import { max, min, UNBOUNDED } from "./util/key.ts";
+import { Sorted } from "./util/sorted.ts";
 
 /** A run of group starts `[start, end)`; an open run ends at {@link UNBOUNDED}. */
 export type Run = { start: bigint; end: bigint };
@@ -22,38 +25,194 @@ export type Run = { start: bigint; end: bigint };
  */
 export type Resolved = { start: bigint; end?: bigint; floored: boolean };
 
-/** Everything from the latest group onward. */
-export const LIVE: Range = Object.freeze({ start: Object.freeze({ relative: 0n }) });
-
-/** Check one anchor's shape, naming `field` in the error. */
-function anchorOf(field: string, anchor: Anchor): Anchor {
-	const keys = typeof anchor === "object" && anchor !== null ? Object.keys(anchor) : [];
-	const value = keys.length === 1 ? (anchor as Record<string, unknown>)[keys[0]] : undefined;
-	if (keys[0] === "time" && typeof value === "bigint" && value >= 0n) return { time: value };
-	if (keys[0] === "relative" && typeof value === "bigint" && value >= 0n) return { relative: value };
-	throw new TypeError(`${field} must be {relative} or {time}, a non-negative bigint`);
+/** Check one end's shape, naming `field` in the error. */
+function timeOf(field: string, value: unknown): bigint | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value === "bigint" && value >= 0n) return value;
+	throw new TypeError(`${field} must be a time, a non-negative bigint`);
 }
 
-/** Check and copy a caller's ranges, refusing a malformed one rather than serving it widened. */
+/**
+ * Check one start's shape: a time, or a live join, its lag and max each rounded up to a whole
+ * millisecond or null for no limit, an omitted max as zero.
+ */
+function checkStart(value: unknown): Start | undefined {
+	if (typeof value === "object" && value !== null && "live" in value) {
+		const live = (value as { live: unknown }).live;
+		if (typeof live !== "object" || live === null) throw new TypeError("a live range start must be { min, max }");
+		const { min, max } = live as { min: unknown; max?: unknown };
+		if (min !== null && !(min instanceof Duration))
+			throw new TypeError("a live range start's min must be a Duration or null");
+		if (max !== undefined && max !== null && !(max instanceof Duration))
+			throw new TypeError("a live range start's max must be a Duration or null");
+		return {
+			live: {
+				min: min === null ? null : wireMillis("live range start min", min),
+				max: max === null ? null : wireMillis("live range start max", max ?? Duration.ZERO),
+			},
+		};
+	}
+	return timeOf("range start", value);
+}
+
+/**
+ * Check and copy a caller's ranges, refusing a malformed one rather than serving it widened. A
+ * default priority or order is left out, so equal ranges compare equal however they were written.
+ */
 export function rangesOf(ranges: readonly Range[]): Range[] {
 	if (!Array.isArray(ranges)) throw new TypeError("ranges must be an array");
 	return ranges.map((range) => {
 		if (typeof range !== "object" || range === null) throw new TypeError("a range must be an object");
 		const out: Range = {};
-		if (range.start !== undefined) out.start = anchorOf("range start", range.start);
-		if (range.end !== undefined) out.end = anchorOf("range end", range.end);
-		return out;
+		const start = checkStart(range.start);
+		const end = timeOf("range end", range.end);
+		if (start !== undefined) out.start = start;
+		if (end !== undefined) out.end = end;
+		return withPolicy(out, { priority: priorityOf(range.priority), order: orderOf(range.order) });
 	});
 }
 
-/** The group start a time anchor names, or undefined for any other anchor. */
-function time(anchor: Anchor | undefined): bigint | undefined {
-	return anchor?.time;
+// A plain JS caller can pass anything, and silently serving a typo at the default would hide it.
+function priorityOf(value: number | undefined): number {
+	if (value === undefined) return 0;
+	if (!Number.isInteger(value) || value < -128 || value > 127)
+		throw new RangeError(`priority must be an integer in -128..=127: ${value}`);
+	return value;
 }
 
-/** How many groups back a relative anchor counts, or undefined for any other anchor. */
-function relative(anchor: Anchor | undefined): bigint | undefined {
-	return anchor?.relative;
+function orderOf(order: Order | undefined): Order {
+	if (order === undefined) return "descending";
+	if (order !== "ascending" && order !== "descending") throw new TypeError(`unknown order: ${String(order)}`);
+	return order;
+}
+
+/**
+ * A range's priority and group order: how urgently, and in what order, its groups go out. Mirrors
+ * the Rust `Policy`.
+ */
+export interface Policy {
+	priority: number;
+	order: Order;
+}
+
+/**
+ * The default subscription, its one range at `priority`: how a datagram track is subscribed, whose
+ * only knob is a priority.
+ */
+export function latestAt(priority: number): Subscription {
+	return {
+		ranges: [
+			withPolicy(
+				{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } },
+				{ priority, order: "descending" },
+			),
+		],
+	};
+}
+
+/** The policy of a range that names none. */
+export const DEFAULT_POLICY: Readonly<Policy> = Object.freeze({ priority: 0, order: "descending" });
+
+/** The policy `range` asks under. */
+export function policyOf(range: Range): Policy {
+	return { priority: range.priority ?? 0, order: range.order ?? "descending" };
+}
+
+/** `range` under `policy`, which it leaves out where it is the default. */
+export function withPolicy(range: Range, policy: Policy): Range {
+	const { priority: _, order: __, ...out } = range;
+	const ranged: Range = out;
+	if (policy.priority !== 0) ranged.priority = policy.priority;
+	if (policy.order === "ascending") ranged.order = "ascending";
+	return ranged;
+}
+
+/**
+ * A number ranking how urgently a policy sends: the priority, then newest first, which wins a tie.
+ * Ranges at one rank cover a range at an equal or lower one, so it adds nothing beside them.
+ * Mirrors the Rust `Policy::rank`, reversed.
+ */
+export function policyRank(policy: Policy): number {
+	return policy.priority * 2 + (policy.order === "descending" ? 1 : 0);
+}
+
+/** The policy {@link policyRank} ranks `rank`. */
+export function rankPolicy(rank: number): Policy {
+	const descending = ((rank % 2) + 2) % 2 === 1;
+	return { priority: (rank - (descending ? 1 : 0)) / 2, order: descending ? "descending" : "ascending" };
+}
+
+/**
+ * What `ranges` ask as a whole, as a wire without a policy per range carries it: the highest
+ * priority, newest first if any range at that priority is. The default without any. Mirrors the
+ * Rust `Policy::of`.
+ */
+export function rangesPolicy(ranges: Iterable<Range>): Policy {
+	let top: number | undefined;
+	for (const range of ranges) {
+		const rank = policyRank(policyOf(range));
+		if (top === undefined || rank > top) top = rank;
+	}
+	return top === undefined ? { ...DEFAULT_POLICY } : rankPolicy(top);
+}
+
+/** The time `range` starts from, undefined when it doesn't name one. Mirrors the Rust `Range::time`. */
+export function rangeTime(range: Range): bigint | undefined {
+	return typeof range.start === "bigint" ? range.start : undefined;
+}
+
+/**
+ * The lag of the live join `range` starts with, in whole milliseconds rounded up as the wire
+ * carries it, null for no lag limit, and undefined for a range that doesn't join live. Mirrors
+ * the Rust `live_millis`.
+ */
+export function liveMillis(range: Range): number | null | undefined {
+	if (typeof range.start !== "object") return undefined;
+	const { min } = range.start.live;
+	return min && Math.ceil(min.asMillis());
+}
+
+/**
+ * A live join's max as a budget in milliseconds, rounded up: {@link NO_MAX_DELAY} for none, and
+ * zero when omitted. Mirrors the Rust `budget`.
+ */
+function budgetOf(max: Duration | null | undefined): number {
+	if (max === null) return NO_MAX_DELAY;
+	return max === undefined ? 0 : Math.min(Math.ceil(max.asMillis()), NO_MAX_DELAY);
+}
+
+/** A budget in milliseconds as a live join's max: {@link NO_MAX_DELAY} is no limit. Mirrors the Rust `max_of`. */
+export function maxOf(budget: number): Duration | null {
+	return budget >= NO_MAX_DELAY ? null : Duration.millis(budget);
+}
+
+/**
+ * The staleness budget in milliseconds of the groups `range` covers: its max for a live join, and
+ * none ({@link NO_MAX_DELAY}) for history. Mirrors the Rust `Range::budget`.
+ */
+export function rangeBudget(range: Range): number {
+	return typeof range.start === "object" ? budgetOf(range.start.live.max) : NO_MAX_DELAY;
+}
+
+/**
+ * The widest staleness budget in milliseconds any of `ranges` gives a group: none while a history
+ * range is asked for, and otherwise the largest live join's max, zero with no range. Mirrors the
+ * Rust `Subscription::widest`.
+ */
+export function widest(ranges: Iterable<Range>): number {
+	let widest = 0;
+	for (const range of ranges) if (!isEmpty(range)) widest = Math.max(widest, rangeBudget(range));
+	return widest;
+}
+
+/**
+ * The live join `range` asks, as its lag in milliseconds and its end, as one key: the key a join
+ * is placed and answered under, which a change of max alone keeps. Undefined for history. Mirrors
+ * the Rust `Range::join`.
+ */
+export function joinOf(range: Range): string | undefined {
+	const lag = liveMillis(range);
+	return lag === undefined ? undefined : `${lag}:${range.end ?? ""}`;
 }
 
 /**
@@ -64,36 +223,46 @@ function relative(anchor: Anchor | undefined): bigint | undefined {
 export function span(start: bigint | undefined, end: bigint | undefined): Range | undefined {
 	if (end === 0n) return undefined;
 	const range: Range = {};
-	if (start !== undefined) range.start = { time: start };
-	if (end !== undefined) range.end = { time: end - 1n };
+	if (start !== undefined) range.start = start;
+	if (end !== undefined) range.end = end - 1n;
 	return isEmpty(range) ? undefined : range;
 }
 
-/** Whether `range` certainly delivers nothing, wherever the latest group lands. */
+/** Whether `range` certainly delivers nothing: it ends before a time start. */
 export function isEmpty(range: Range): boolean {
-	const start = time(range.start);
-	const end = time(range.end);
-	return start !== undefined && end !== undefined && end < start;
-}
-
-/** An anchor as a sort key: relative, then `none` for an omitted one, then time. */
-function anchorKey(anchor: Anchor | undefined, none: [number, bigint]): [number, bigint] {
-	if (anchor === undefined) return none;
-	if (anchor.relative !== undefined) return [0, anchor.relative];
-	return [2, anchor.time];
+	const time = rangeTime(range);
+	return time !== undefined && range.end !== undefined && range.end < time;
 }
 
 /**
- * A canonical order, as the Rust `Range` sorts: by start, relative ones first, then the oldest,
- * then time ones; then by end, open first.
+ * A canonical order, as the Rust `Range` sorts: from the oldest group first, then by time, then
+ * live joins by lag, then by end, open first.
  */
-function compare(a: Range, b: Range): number {
-	const [x, y] = [anchorKey(a.start, [1, 0n]), anchorKey(b.start, [1, 0n])];
-	const [p, q] = [anchorKey(a.end, [-1, 0n]), anchorKey(b.end, [-1, 0n])];
-	return x[0] - y[0] || order(x[1], y[1]) || p[0] - q[0] || order(p[1], q[1]);
+export function compare(a: Range, b: Range): number {
+	const rank = (range: Range): [number, bigint, bigint] => {
+		const live = liveMillis(range);
+		// A lag or max of none sorts first, as Rust's `Option` does.
+		if (live !== undefined) return [2, BigInt(live ?? -1), BigInt(liveMax(range))];
+		const time = rangeTime(range);
+		return time === undefined ? [0, 0n, 0n] : [1, time, 0n];
+	};
+	const [ra, va, ma] = rank(a);
+	const [rb, vb, mb] = rank(b);
+	return (
+		ra - rb ||
+		order(va, vb) ||
+		order(ma, mb) ||
+		order(a.end ?? -1n, b.end ?? -1n) ||
+		policyRank(policyOf(b)) - policyRank(policyOf(a))
+	);
 }
 
-// Compare a group start or a count, which only ever meet their own kind.
+// A live join's max as a sort key: -1 for none, so it sorts first, else its milliseconds.
+function liveMax(range: Range): number {
+	const budget = rangeBudget(range);
+	return budget >= NO_MAX_DELAY ? -1 : budget;
+}
+
 function order(a: bigint, b: bigint): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -103,38 +272,85 @@ export function sameRanges(a: readonly Range[], b: readonly Range[]): boolean {
 	return a.length === b.length && a.every((range, index) => rangeKey(range) === rangeKey(b[index]));
 }
 
-// A range as a string, equal exactly when the ranges are; JSON can't hold a bigint.
-function rangeKey(range: Range): string {
-	return `${anchorText(range.start)}..${anchorText(range.end)}`;
+/**
+ * Whether two lists ask for the same groups range by range, whatever their policies: a change of
+ * policy alone resolves nothing again.
+ */
+export function sameSpans(a: readonly Range[], b: readonly Range[]): boolean {
+	return a.length === b.length && a.every((range, index) => spanKey(range) === spanKey(b[index]));
 }
 
-function anchorText(anchor: Anchor | undefined): string {
-	if (anchor === undefined) return "";
-	if (anchor.time !== undefined) return `t${anchor.time}`;
-	return `r${anchor.relative}`;
+/** A range as a string, equal exactly when the ranges are; JSON can't hold a bigint. */
+export function rangeKey(range: Range): string {
+	return `${spanKey(range)}@${range.priority ?? 0}${range.order === "ascending" ? "a" : "d"}`;
+}
+
+/** {@link rangeKey} without the range's policy: equal when two ranges ask for the same groups. */
+function spanKey(range: Range): string {
+	const live = liveMillis(range);
+	const start = live === undefined ? (rangeTime(range) ?? "") : `L${live}/${liveMax(range)}`;
+	return `${start}..${range.end ?? ""}`;
+}
+
+/**
+ * Whether `next` keeps where `old` resolved: the same groups under another policy, or the same
+ * live join under another max. Mirrors the Rust `Range::retunes`.
+ */
+export function retunes(old: Range, next: Range): boolean {
+	const join = joinOf(next);
+	return spanKey(old) === spanKey(next) || (join !== undefined && joinOf(old) === join);
 }
 
 /**
  * The union of `ranges` in a canonical order, without empty or redundant ranges.
  *
  * Time spans merge where they overlap or touch, as the group starts they cover. The rest can't be
- * placed without the latest group, so only an open range drops what it certainly covers: the open
- * time span drops ranges starting inside it, and the farthest open relative range drops relative
- * ranges starting no farther back. The oldest start covers everything. Mirrors the Rust `union`.
+ * placed without the live edge, so only an open range drops what it certainly covers: the open
+ * time span drops ranges starting inside it, and a range from the oldest group following the live
+ * edge covers everything. A live join reaches no further back than its lag, so it covers nothing
+ * else, and live joins of the same lag and end are one range under the largest max among them:
+ * where a join lands doesn't depend on it.
+ *
+ * Ranges fold so only within one policy. Across policies a range drops only once ranges at
+ * policies that {@link covers | cover} its own already ask for every group it does, since folding
+ * it into a range at another policy would lose its priority or order. Mirrors the Rust `union`.
  */
 export function union(ranges: readonly Range[]): Range[] {
+	const classes = new Map<number, Range[]>();
+	for (const range of ranges) {
+		if (isEmpty(range)) continue;
+		const rank = policyRank(policyOf(range));
+		const held = classes.get(rank);
+		const bare = withPolicy(range, DEFAULT_POLICY);
+		if (held) held.push(bare);
+		else classes.set(rank, [bare]);
+	}
+	const out: Range[] = [];
+	// The ranges at every policy covering the next, each policy covering all that follow it.
+	const above: Range[] = [];
+	for (const rank of [...classes.keys()].sort((a, b) => b - a)) {
+		const policy = rankPolicy(rank);
+		const spans = fold(classes.get(rank) ?? []);
+		const covered = fold(above);
+		for (const range of spans) {
+			if (!sameRanges(fold([...above, range]), covered)) out.push(withPolicy(range, policy));
+		}
+		above.push(...spans);
+	}
+	out.sort(compare);
+	return out;
+}
+
+// The union of `ranges`, all at one policy, as {@link union} folds them.
+function fold(ranges: readonly Range[]): Range[] {
 	const kept = ranges.filter((range) => !isEmpty(range));
 	if (kept.some((range) => range.start === undefined && range.end === undefined)) return [{}];
 
 	const spans: Run[] = [];
 	for (const range of kept) {
-		const start = time(range.start);
-		if (start === undefined) continue;
-		if (range.end === undefined) spans.push({ start, end: UNBOUNDED });
-		else {
-			const end = time(range.end);
-			if (end !== undefined) spans.push({ start, end: end + 1n });
-		}
+		const time = rangeTime(range);
+		if (time === undefined) continue;
+		spans.push({ start: time, end: range.end === undefined ? UNBOUNDED : range.end + 1n });
 	}
 	spans.sort((a, b) => order(a.start, b.start) || order(a.end, b.end));
 	const runs: Run[] = [];
@@ -143,95 +359,95 @@ export function union(ranges: readonly Range[]): Range[] {
 		if (last && span.start <= last.end) last.end = max(last.end, span.end);
 		else runs.push({ ...span });
 	}
-	const tail = runs.at(-1)?.end === UNBOUNDED ? runs.at(-1)?.start : undefined;
-	let farthest: bigint | undefined;
-	for (const range of kept) {
-		const back = relative(range.start);
-		if (back !== undefined && range.end === undefined) farthest = max(farthest ?? back, back);
-	}
 
 	const out: Range[] = runs.map((run) =>
-		run.end === UNBOUNDED
-			? { start: { time: run.start } }
-			: { start: { time: run.start }, end: { time: run.end - 1n } },
+		run.end === UNBOUNDED ? { start: run.start } : { start: run.start, end: run.end - 1n },
 	);
+	// A range with no time start can't be placed against the time spans. One from the oldest group
+	// takes in every one from there ending before it.
+	const joins = new Map<string, Range>();
+	let oldest: Range | undefined;
 	for (const range of kept) {
-		const start = time(range.start);
-		const back = relative(range.start);
-		if (start !== undefined) {
-			// Merged above unless it ends relative to the latest group.
-			if (range.end === undefined || time(range.end) !== undefined) continue;
-			if (tail === undefined || start < tail) out.push(range);
-		} else if (back !== undefined) {
-			if (range.end === undefined) continue;
-			if (farthest === undefined || back > farthest) out.push(range);
-		} else out.push(range);
+		const join = joinOf(range);
+		if (join === undefined) {
+			if (rangeTime(range) === undefined && (oldest === undefined || (range.end ?? 0n) > (oldest.end ?? 0n)))
+				oldest = range;
+			continue;
+		}
+		const held = joins.get(join);
+		if (!held || rangeBudget(range) > rangeBudget(held)) joins.set(join, range);
 	}
-	if (farthest !== undefined) out.push({ start: { relative: farthest } });
+	if (oldest !== undefined) out.push(oldest);
+	out.push(...joins.values());
 
 	out.sort(compare);
 	return out.filter((range, index) => index === 0 || rangeKey(range) !== rangeKey(out[index - 1]));
 }
 
 /**
- * The lowest group any range names by time, or undefined when one counts back from the latest
- * group or reaches back to the oldest one: the floor a wire without ranges carries. Mirrors the
- * Rust `Subscription::start`.
+ * The lowest time any range starts from, or undefined when one names none: the floor a wire
+ * without ranges carries. Mirrors the Rust `Subscription::start`.
  */
 export function rangesStart(ranges: readonly Range[]): bigint | undefined {
 	let floor: bigint | undefined;
 	for (const range of ranges) {
 		if (isEmpty(range)) continue;
-		const start = time(range.start);
-		if (start === undefined) return undefined;
-		floor = min(floor ?? start, start);
+		const time = rangeTime(range);
+		if (time === undefined) return undefined;
+		floor = min(floor ?? time, time);
 	}
 	return floor;
 }
 
 /**
- * The exclusive end past every range, or undefined when one is open or ends relative to the
- * latest group: the cap a wire without ranges carries. No range at all ends at group 0. Mirrors
- * the Rust `Subscription::end`.
+ * The exclusive end past every range, or undefined when one is open: the cap a wire without
+ * ranges carries. No range at all ends at group 0. Mirrors the Rust `Subscription::end`.
  */
 export function rangesEnd(ranges: readonly Range[]): bigint | undefined {
 	let end = 0n;
 	for (const range of ranges) {
 		if (isEmpty(range)) continue;
-		const last = time(range.end);
-		if (last === undefined) return undefined;
-		end = max(end, last + 1n);
+		if (range.end === undefined) return undefined;
+		end = max(end, range.end + 1n);
 	}
 	return end;
 }
 
-/**
- * Whether a wire without ranges carries `range` upstream: time anchors, as group IDs, and the
- * live and oldest starts it spells with no floor. Mirrors the Rust `Range::is_wire`.
- */
-export function isWire(range: Range): boolean {
-	const back = relative(range.start);
-	return (back === undefined || back === 0n) && relative(range.end) === undefined;
+/** The ranges a SUBSCRIBE carries for `ranges`: all but the empty ones. Mirrors the Rust `wire_ranges`. */
+export function wireRanges(ranges: readonly Range[]): Range[] {
+	return ranges.filter((range) => !isEmpty(range));
 }
 
 /**
- * The ranges a SUBSCRIBE carries for `ranges`, without the empty ones. Mirrors the Rust
- * `wire_ranges`.
- *
- * The copy resolves a relative end itself, against the groups it receives past it, so it asks
- * through the live edge: SUBSCRIBE_START names a resolved start, but nothing names a resolved
- * end, so one resolved upstream would leave the copy short.
+ * {@link wireRanges} of `subscription`, and the group each live join among them was
+ * {@link Subscription.placed | placed} at, by its index there.
  */
-export function wireRanges(ranges: readonly Range[]): Range[] {
-	return ranges
-		.filter((range) => !isEmpty(range))
-		.map((range) =>
-			range.end === undefined || time(range.end) !== undefined
-				? range
-				: range.start
-					? { start: range.start }
-					: {},
-		);
+export function wireHeld(subscription: Subscription): { ranges: Range[]; placed: Map<number, bigint> } {
+	const ranges: Range[] = [];
+	const placed = new Map<number, bigint>();
+	for (const [index, range] of (subscription.ranges ?? [{}]).entries()) {
+		if (isEmpty(range)) continue;
+		const group = subscription.placed?.get(index);
+		if (group !== undefined) placed.set(ranges.length, group);
+		ranges.push(range);
+	}
+	return { ranges, placed };
+}
+
+/**
+ * `ranges` with each live join `placed` at a group, by index, as a time start there: how a wire
+ * before lite-07 narrows it, whose one max age still takes the join's max (see the original
+ * ranges). Mirrors the Rust `Subscription::times`.
+ */
+export function placedAsTimes(ranges: readonly Range[], placed: ReadonlyMap<number, bigint>): Range[] {
+	if (placed.size === 0) return [...ranges];
+	return ranges.map((range, index) => {
+		const group = placed.get(index);
+		if (group === undefined) return range;
+		const out: Range = { start: group };
+		if (range.end !== undefined) out.end = range.end;
+		return withPolicy(out, policyOf(range));
+	});
 }
 
 /** Whether every range has an end, so a lite-07 publisher ends the subscription once it covers them. */
@@ -240,41 +456,40 @@ export function bounded(ranges: readonly Range[]): boolean {
 }
 
 /**
- * Whether a subscriber joins at the live edge: a range counting back from the latest group (or
- * reaching back to the oldest) and following it. A fixed start resumes a known group instead,
- * such as a route switch picking up where the reader stopped. Mirrors the Rust
- * `Subscription::joins_live`.
+ * Whether a subscriber joins at the live edge: an open range with no time start, a live join or one
+ * from the oldest group, following it. A time start resumes a known group instead, such as a route
+ * switch picking up where the reader stopped. Mirrors the Rust `Prefs::joins_live`.
  */
-export function joinsLive(ranges: readonly Range[] | undefined): boolean {
-	return (ranges ?? [{}]).some((range) => time(range.start) === undefined && range.end === undefined);
+export function joinsLive(ranges: readonly Range[]): boolean {
+	return ranges.some((range) => rangeTime(range) === undefined && range.end === undefined);
 }
 
 /**
  * The one span a wire without ranges carries for `ranges`, which the subscribers' own reads
  * narrow again: from the lowest time start up to {@link rangesEnd}.
  *
- * A subscription counting only back from the latest group asks with no start, which a pre-06
- * publisher reads as the latest group and a lite-06 one as no floor. One mixing the two asks
- * from group 0, since no single start covers both: the latest group may sit below the time
- * start. Mirrors the Rust `wire_span`.
+ * A subscription whose ranges all lack a time start asks with no start, which a pre-06 publisher
+ * reads as the latest group and a lite-06 one as no floor: a wire without ranges carries a live
+ * join so. One mixing the two asks from group 0, since no single start covers both: the latest
+ * group may sit below the time start. Mirrors the Rust `wire_span`.
  */
 export function wireSpan(ranges: readonly Range[]): { start?: bigint; end?: bigint } {
 	let start = rangesStart(ranges);
-	if (start === undefined && ranges.some((range) => !isEmpty(range) && time(range.start) !== undefined)) start = 0n;
+	if (start === undefined && ranges.some((range) => !isEmpty(range) && rangeTime(range) !== undefined)) start = 0n;
 	return { start, end: rangesEnd(ranges) };
 }
 
 /** A range holding nothing: nothing sorts below group 0. Mirrors the Rust `Range::EMPTY`. */
-export const EMPTY: Range = Object.freeze({ start: Object.freeze({ time: 1n }), end: Object.freeze({ time: 0n }) });
+export const EMPTY: Range = Object.freeze({ start: 1n, end: 0n });
 
 /**
  * `ranges` with every range raised to start no earlier than `floor` and stop before the exclusive
  * `end`, without ever widening one. Mirrors the Rust `Subscription::clamped`.
  *
- * `resolved` names where each range resolved, by index, so a relative or time anchor becomes its
- * own group, raised to `floor` or capped at `end`. A start not resolved keeps its anchor, since the
- * floor may lie before it, so the caller drops what it resolves to below `floor`. An end not
- * resolved becomes the cap.
+ * `resolved` names where each range resolved, by index, so its start becomes its own group,
+ * raised to `floor` or capped at `end`. A start not resolved keeps its time, since the floor may
+ * lie before it, so the caller drops what it resolves to below `floor`. An end not resolved
+ * becomes the cap.
  */
 export function clamped(
 	ranges: readonly Range[],
@@ -285,37 +500,92 @@ export function clamped(
 	if (floor === undefined && end === undefined) return [...ranges];
 	return ranges.map((range, index) => {
 		const at = resolved[index];
-		let start = at ? { time: at.start } : range.start;
-		const named = time(start);
-		if (floor !== undefined && named !== undefined) start = { time: max(named, floor) };
+		let start = at ? at.start : range.start;
+		if (floor !== undefined && typeof start === "bigint") start = max(start, floor);
 		let requested = range.end;
 		if (requested !== undefined && at?.end !== undefined) {
 			if (at.end === 0n) return EMPTY;
-			requested = { time: at.end - 1n };
+			requested = at.end - 1n;
 		}
 		if (end !== undefined) {
 			if (end === 0n) return EMPTY;
-			const capped = time(requested);
-			requested = { time: capped === undefined ? end - 1n : min(capped, end - 1n) };
+			requested = requested === undefined ? end - 1n : min(requested, end - 1n);
 		}
 		const out: Range = {};
 		if (start !== undefined) out.start = start;
 		if (requested !== undefined) out.end = requested;
-		return out;
+		return withPolicy(out, policyOf(range));
 	});
+}
+
+/**
+ * How a received copy places a live join's range: from an upstream answer recorded after join tick
+ * `since`, the live edge having moved since any earlier one (see {@link Holdings.join}), or `at`
+ * the group it was already placed at (see {@link Subscription.placed}). Mirrors the Rust `Joining`.
+ */
+export type Joining = { since: number; at?: never } | { at: bigint; since?: never };
+
+/** A live join placed from any answer. Mirrors the Rust `Joining::default`. */
+export const SINCE_ZERO: Joining = { since: 0 };
+
+// The group `joining` places a join at, if it was placed already.
+function placedAt(joining: Joining | undefined): bigint | undefined {
+	return joining?.at;
+}
+
+/**
+ * `ranges` as a copy asked from `floor` through the exclusive `end` asks for them, and the group each
+ * live join among them is {@link Subscription.placed | placed} at, by index: as {@link clamped} places
+ * them, except a live join with a max, which stays itself, placed at the group {@link clamped} starts
+ * it at. As a time start it would read as history, whose groups never go stale. A join `placed`
+ * already starts no earlier than where it was placed, and stays placed whatever the bounds. Mirrors
+ * the Rust `Range::asked` and the resume `asked`.
+ */
+export function asked(
+	ranges: readonly Range[],
+	floor: bigint | undefined,
+	end: bigint | undefined,
+	resolved: readonly (Resolved | undefined)[],
+	placed: ReadonlyMap<number, bigint> = new Map(),
+): { ranges: Range[]; placed: Map<number, bigint> } {
+	const out: Range[] = [];
+	const at = new Map<number, bigint>();
+	for (const [index, range] of ranges.entries()) {
+		const group = placed.get(index);
+		const clamp =
+			group === undefined
+				? clamped([range], floor, end, [resolved[index]])[0]
+				: clamped([range], floor === undefined ? group : max(floor, group), end, [
+						resolved[index] ?? { start: group, floored: true },
+					])[0];
+		const start = range.start;
+		if (typeof start !== "object" || start.live.max === null || typeof clamp.start !== "bigint" || isEmpty(clamp)) {
+			out.push(clamp);
+			continue;
+		}
+		const join: Range = { start };
+		if (clamp.end !== undefined) join.end = clamp.end;
+		at.set(index, clamp.start);
+		out.push(withPolicy(join, policyOf(range)));
+	}
+	return { ranges: out, placed: at };
 }
 
 /** Where a time falls among the groups a hop holds. Mirrors the Rust `Containing`. */
 export type Containing =
-	/** The newest group starting at or before it. */
-	| { group: bigint }
+	/**
+	 * A range from it starts at this key: the newest group starting at or before it, or, once that
+	 * group ended whole at or before the time, its End, so the range starts at the next group: a time
+	 * past a whole group's span lies in a span no group contains.
+	 */
+	| { at: bigint }
 	/** Every group held starts after it. */
 	| "before"
 	/** No group is held. */
 	| "unknown";
 
 /**
- * The groups a serving hop holds, by start, for resolving relative and time anchors. Mirrors the
+ * The groups a serving hop holds, by start, for resolving time starts and live joins. Mirrors the
  * Rust `Holdings`.
  */
 export interface Holdings {
@@ -324,15 +594,21 @@ export interface Holdings {
 	 * reader following route copies, leaves its ranges to the copies.
 	 */
 	resolves(): boolean;
-	/** Where `time` falls among the groups held. */
-	containing(time: bigint): Containing;
+	/**
+	 * Whether this hop leaves a live join to the copies it follows, holding it as before any group
+	 * until one places it. Absent for one whose ranges were placed already, where a live join left
+	 * with no start reached back. Mirrors the Rust `Holdings::defers`.
+	 */
+	defers?(): boolean;
+	/**
+	 * Where `time` falls among the groups held, for a range whose groups go stale past `budget` in
+	 * milliseconds ({@link NO_MAX_DELAY} for none): a received copy counts a group its upstream gave
+	 * up as stale only for a range within the budget it was judged under. Mirrors the Rust
+	 * `Holdings::containing`.
+	 */
+	containing(time: bigint, budget: number): Containing;
 	/** The lowest group held starting at or after `from`. */
 	nextStart(from: bigint): bigint | undefined;
-	/**
-	 * The group `back` groups before `latest`, which counts as the first, among the groups held:
-	 * undefined once fewer are held than that.
-	 */
-	back(latest: bigint, back: bigint): bigint | undefined;
 	/** Whether nothing more can arrive here, so a time start nothing contains reaches back to the oldest group rather than wait. */
 	complete(): boolean;
 	/**
@@ -341,258 +617,664 @@ export interface Holdings {
 	 */
 	looksUp?(): boolean;
 	/**
-	 * Where a live join holding `min` behind the live edge starts, `latest` being the latest group:
-	 * a group held, never a raw time a copy would ask its upstream to fill. Undefined while nothing
-	 * held can measure it, so the join waits for a group as a relative start does. Absent where the
-	 * hop leaves its ranges to the copies it follows. Mirrors the Rust `Holdings::reach_back`.
+	 * Where a live join holding a nonzero `min` behind the live edge, ending at `end`, starts for a
+	 * range whose groups go stale past `budget` (see {@link containing}). Only an upstream's answer
+	 * recorded after tick `since`, under a budget at least as wide, counts: its publisher starts a
+	 * join past the groups its max expired, which a wider reader still wants. Undefined while it
+	 * can't tell yet: nothing held
+	 * measures the live edge, or a relay copy waits on upstream to answer for it. Absent where the
+	 * hop leaves its ranges to the copies it follows. Mirrors the Rust `Holdings::join`.
 	 */
-	reachBack?(latest: bigint, min: Duration): { anchor?: Anchor } | undefined;
+	join?(min: Duration | null, end: bigint | undefined, budget: number, since: number): Join | undefined;
+	/**
+	 * Whether this hop places a live join only where its upstream's answer to that join does, never
+	 * from the groups it holds: a lite-07 relay copy, whose wire carries each join and reports where
+	 * each starts. Absent for none. Mirrors the Rust `Holdings::answers_joins`.
+	 */
+	answersJoins?(): boolean;
+	/**
+	 * The upstream's answer to the live join `min` through `end`, for a reader within `budget` whose
+	 * range was added at tick `since`: the group it starts at, or none for nothing to deliver. It
+	 * stands once the end is declared too, when {@link answersJoins} no longer holds: a copy holds
+	 * only the groups from where its feed started, so they can't measure a join behind them. Absent
+	 * for none. Mirrors the Rust `Holdings::answered_join`.
+	 */
+	answeredJoin?(
+		min: Duration | null,
+		end: bigint | undefined,
+		budget: number,
+		since: number,
+	): { start?: bigint } | undefined;
 	/**
 	 * Whether the producer declared every start in `[start, end)` skipped, so no group starts there
 	 * even in the history a handler serves. Absent for none.
 	 */
 	neverProduced?(start: bigint, end: bigint): boolean;
+	/**
+	 * Runs of times {@link containing} can't place, so a window skips its time starts in them rather
+	 * than try each again whenever the groups held change. Absent, or undefined, when it can't tell,
+	 * so each is tried. Mirrors the Rust `Holdings::unplaced`.
+	 */
+	unplaced?(): Unplaced | undefined;
 }
+
+/**
+ * Where a live join starts: as a time start at the live edge less its lag (`time`), which
+ * resolves, looks up, and waits as any time start does; at a group this hop measured by arrival,
+ * or its upstream answered (`group`); or nowhere (`"empty"`), as the upstream answered a bounded
+ * join. Mirrors the Rust `Join`.
+ */
+export type Join = { group: bigint; time?: never } | { time: bigint; group?: never } | "oldest" | "empty";
+
+/**
+ * The times a {@link Holdings} can't place: sorted, disjoint runs, apart from the times a placement
+ * that the groups and drops held don't decide places. `mark` changes whenever such a placement may
+ * have, so a window that sees it unchanged tries only the times outside `runs` again.
+ */
+export type Unplaced = { runs: readonly Run[]; mark: number };
 
 /** A hop that holds no groups of its own, such as a reader following route copies that resolve its ranges for it. */
 export const UNHELD: Holdings = Object.freeze({
 	resolves: () => false,
+	defers: () => true,
 	containing: () => "unknown" as const,
 	nextStart: () => undefined,
-	back: (latest: bigint, back: bigint) => (back === 0n ? latest : undefined),
 	complete: () => true,
 });
 
 /**
  * A hop that holds no groups of its own but knows every time it is asked starts a group, such as
- * a publisher's reported start: a time anchor names the group starting there.
+ * a publisher's reported start: a time start names the group starting there.
  */
 export const AT_KEYS: Holdings = Object.freeze({
 	...UNHELD,
-	containing: (time: bigint) => ({ group: time }),
+	defers: () => false,
+	containing: (time: bigint) => ({ at: time }),
 });
 
 /** One non-empty range, resolved. */
 type Span = {
-	/** Which of the ranges it came from. */
-	index: number;
-	/** Where it starts: its range's start, or where a live join's Min Age reached it back to. */
-	anchor: Anchor | undefined;
+	/** The time it starts from: its range's start, or a live join's; undefined for the oldest group or a join's group. */
+	at: bigint | undefined;
 	start: bigint;
 	/** The exclusive end, {@link UNBOUNDED} past every group. */
 	end: bigint;
 	/** Whether the start names a group, rather than reaching back to the oldest one. */
 	floored: boolean;
 	/**
-	 * A time start the groups held can't place, looked up from the track's history: the span reads
-	 * nothing until the lookup answers.
+	 * A time start the groups held can't place, whose group a fill asks the track's history for: the
+	 * span reads nothing until it answers.
 	 */
 	looking?: Lookup;
 	/** A time start the groups held can't place yet: the span reads only the groups from that time until it can. */
 	waiting: boolean;
+	/** Its range's budget in milliseconds, which the groups it reads get. */
+	budget: number;
+	/** What it counts in the window's groups and missable groups, so taking it out uncounts exactly that. */
+	reads?: Run;
+	asks?: Run;
 };
 
 /**
- * A time start being looked up: its time, and the exclusive end of the run below every group
- * held, which holds the group containing it if the track's history does. Mirrors the Rust
- * `Looking`.
+ * A time start being looked up: its time, and the oldest key the group containing it may start at,
+ * past every group held below it. Mirrors the Rust `Looking`.
  */
 export interface Lookup {
 	time: bigint;
-	below: bigint;
+	floor: bigint;
 }
 
 /**
- * A subscriber's ranges resolved to the group starts it reads. Mirrors the Rust `Window`.
+ * What the track's history answered a time start's lookup with: the group containing the time, no
+ * group from `floor`, the oldest key it asked from, through the time, or nothing, with no handler
+ * left to. Mirrors the Rust `window::Found`.
+ */
+export type Found = { kind: "group"; group: bigint } | { kind: "dropped"; floor: bigint } | { kind: "unanswered" };
+
+/**
+ * A subscriber's ranges resolved to the group starts it reads, each by the key its caller gave
+ * it, so an edit resolves only the ranges it adds and leaves every other where it resolved.
+ * Mirrors the Rust `Window`.
  *
- * A relative or time anchor resolves when the window is built, and again only when the ranges
- * are replaced. Before any group exists a relative anchor waits, reading everything, until
- * {@link settle} names the first one. A time start the groups held can't place yet waits too,
- * reading only the groups from its time meanwhile, since whichever group contains it starts at or
- * before it.
+ * A start resolves when its range is placed, and again only when it is replaced. A live join
+ * waits, reading everything, until {@link settle} names a first group. A time start the groups
+ * held can't place yet waits too, reading only the groups from its time meanwhile, since whichever
+ * group contains it starts at or before it.
  */
 export class Window {
-	/** What these were resolved from, so only replacing the ranges resolves again. */
-	readonly ranges: readonly Range[];
-	#spans: Span[] = [];
-	/** The groups the spans cover: merged, sorted, and disjoint. */
-	#runs: Run[] = [];
-	/** The part of {@link #runs} a miss may ask for: see {@link missable}. */
-	#missable: Run[] = [];
-	/** A relative anchor waits on a first group, so nothing is filtered yet. */
-	#pending = false;
-	/** The spans, by position, whose time start waits on a group arriving. */
-	#waiting: number[] = [];
+	// What these were resolved from, by key, in key order.
+	#ranges = new Map<bigint, Range>();
+	// Each non-empty range placed, by key.
+	#spans = new Map<bigint, Span>();
+	// The groups the spans cover, counted so an edit moves only its own runs.
+	#groups = new Cover();
+	// The part of {@link #groups} a miss may ask for: see {@link missable}.
+	#missable = new Cover();
+	// The ranges whose live join waits on a first group, by key: everything is in range meanwhile.
+	#pending = new Set<bigint>();
 	/**
-	 * The ranges, by index, of a live join whose reach back waits on the groups held to measure the
-	 * live edge, so they read nothing yet: a group held is no reason to start at it.
+	 * The spans, by key, whose time start waits on a group arriving, by that time: a change to the
+	 * groups held tries only those its {@link Holdings.unplaced} leaves out.
 	 */
-	#reaching: number[] = [];
-	/** Nothing is left to resolve as groups arrive. */
-	#settled = false;
+	#waiting = new ByTime();
+	/** The {@link Unplaced.mark} every waiting span was last tried under. */
+	#waited: number | undefined;
 	/**
-	 * The subscriber's Min Age, which reaches a live join back from the live edge. Only a pending
-	 * window reads it, when it places its ranges, so a join already started stays where it started.
+	 * The spans, by key, still looking up their time start, which read nothing meanwhile, by that
+	 * time: kept apart so an answer finds them without visiting every span.
 	 */
-	min: Duration | undefined;
+	#looking = new ByTime();
+	/**
+	 * The ranges, by key, of a live join that can't tell where it starts while groups are held, such
+	 * as a relay copy waiting on upstream to answer for it, so they read nothing yet: a group held is
+	 * no reason to start at it.
+	 */
+	#reaching = new Set<bigint>();
+	/** How each live join's range is placed, by key. */
+	#joining = new Map<bigint, Joining>();
+	// How many spans name each start, and how many name none: see {@link start}.
+	#named = new Counts<bigint>();
+	#unnamed = 0;
+	// The budgets of the live joins among the ranges, counted, for the widest asked.
+	#budgets = new Counts<number>();
+	// The non-empty history ranges among the ranges, placed or not.
+	#histories = 0;
+	// The groups the spans read, by the budget of their ranges.
+	#layers = new Map<number, Cover>();
+	// {@link budget} as last read, until the budgets, the layers, or the ranges not yet placed move.
+	#budget?: Budget;
 
 	/**
-	 * Resolve `ranges`, counting relative anchors back from `latest` and time anchors from
-	 * `holdings`, and reaching a live join back by `min` (see {@link joins}).
+	 * Resolve `ranges`, keyed by position, time starts from `holdings`, and a live join back by its
+	 * lag from the live edge, `latest` being the latest group.
 	 */
-	constructor(ranges: readonly Range[], latest: bigint | undefined, holdings: Holdings = UNHELD, min?: Duration) {
-		this.ranges = ranges;
-		this.min = min;
+	constructor(ranges: readonly Range[], latest: bigint | undefined, holdings: Holdings = UNHELD) {
+		for (const [index, range] of ranges.entries()) {
+			this.#ranges.set(BigInt(index), range);
+			this.#countBudget(range, 1);
+		}
 		this.#place(latest, holdings);
 	}
 
-	/** Whether a relative anchor still waits on a first group. */
+	/**
+	 * {@link Window} for ranges the caller keys itself, in key order, each live join's range placed as
+	 * `joining` of its key says (from join tick 0 by default). Mirrors the Rust `Window::keyed_since`.
+	 */
+	static keyed(
+		ranges: Iterable<readonly [bigint, Range]>,
+		latest: bigint | undefined,
+		holdings: Holdings = UNHELD,
+		joining: (key: bigint) => Joining = () => SINCE_ZERO,
+	): Window {
+		const window = new Window([], undefined, holdings);
+		for (const [key, range] of ranges) {
+			window.#ranges.set(key, range);
+			window.#countBudget(range, 1);
+			const join = joining(key);
+			if (liveMillis(range) !== undefined || join.at !== undefined) window.#joining.set(key, join);
+		}
+		window.#place(latest, holdings);
+		return window;
+	}
+
+	/**
+	 * How long each group stays worth delivering once superseded, as these ranges set it: the same
+	 * value until the ranges or where they are placed move. Mirrors the Rust `Window::budget`.
+	 */
+	budget(): Budget {
+		if (this.#budget) return this.#budget;
+		this.#budget = new Budget({
+			layers: [...this.#layers].map(([budget, cover]) => [budget, cover.runs()] as const),
+			unplaced: this.#unplacedBudgets((key) => this.#ranges.get(key)),
+			widest: this.#histories > 0 ? NO_MAX_DELAY : (this.#budgets.last() ?? 0),
+		});
+		return this.#budget;
+	}
+
+	/**
+	 * Each range not yet placed, as `rangeOf` its key says, as the exclusive end of the groups it may
+	 * cover and its budget: a pending one may cover any up to its end, since every group is in range
+	 * meanwhile, and a live join still reaching may start at any. Mirrors the Rust
+	 * `Window::unplaced_budgets`.
+	 */
+	#unplacedBudgets(rangeOf: (key: bigint) => Range | undefined): [bigint, number][] {
+		const unplaced: [bigint, number][] = [];
+		for (const key of [...this.#pending, ...this.#reaching]) {
+			const range = rangeOf(key);
+			if (range === undefined || isEmpty(range)) continue;
+			unplaced.push([range.end === undefined ? UNBOUNDED : range.end + 1n, rangeBudget(range)]);
+		}
+		return unplaced;
+	}
+
+	/**
+	 * The ranges covering group `key`, by key, each with the budget in milliseconds `rangeOf` its key
+	 * gives, these ranges as given by default: a range not yet placed may cover any group up to its
+	 * end, as in {@link budget}. Mirrors the Rust `Window::covering`.
+	 */
+	covering(key: bigint, rangeOf = (id: bigint) => this.#ranges.get(id)): [bigint, number][] {
+		const ids: bigint[] = [];
+		for (const [id, span] of this.#spans)
+			if (span.reads && span.reads.start <= key && key < span.reads.end) ids.push(id);
+		for (const id of [...this.#pending, ...this.#reaching]) {
+			const range = rangeOf(id);
+			if (range !== undefined && !isEmpty(range) && (range.end === undefined || range.end >= key)) ids.push(id);
+		}
+		const covering: [bigint, number][] = [];
+		for (const id of ids) {
+			const range = rangeOf(id);
+			if (range !== undefined) covering.push([id, rangeBudget(range)]);
+		}
+		return covering;
+	}
+
+	/**
+	 * {@link budget} with each range's staleness taken from `ranges`, by key, rather than from the
+	 * range it was placed as: a front's reader places a live join where a copy resolved it, as a time
+	 * start, and the join's groups still go stale past its max. Mirrors the Rust `Window::budget_of`.
+	 */
+	budgetOf(ranges: ReadonlyMap<bigint, Range>): Budget {
+		const layers = new Map<number, Cover>();
+		for (const [key, span] of this.#spans) {
+			const range = ranges.get(key);
+			if (!span.reads || range === undefined) continue;
+			const budget = rangeBudget(range);
+			const layer = layers.get(budget) ?? new Cover();
+			layers.set(budget, layer);
+			layer.add(span.reads.start, span.reads.end, 1);
+		}
+		return new Budget({
+			layers: [...layers].map(([budget, cover]) => [budget, cover.runs()] as const),
+			unplaced: this.#unplacedBudgets((key) => ranges.get(key)),
+			widest: widest(ranges.values()),
+		});
+	}
+
+	// Count a live join's budget among {@link #budgets}, or a history range among {@link #histories},
+	// once more, or once less for a `delta` of -1.
+	#countBudget(range: Range, delta: 1 | -1): void {
+		if (liveMillis(range) === undefined) {
+			if (isEmpty(range)) return;
+			this.#histories += delta;
+		} else if (delta > 0) this.#budgets.add(rangeBudget(range));
+		else this.#budgets.remove(rangeBudget(range));
+		this.#budget = undefined;
+	}
+
+	/** What these were resolved from, in key order. Costs every range. */
+	get ranges(): Range[] {
+		return [...this.#ranges.values()];
+	}
+
+	/**
+	 * Retire the ranges keyed `retire`, then resolve `add`, leaving every other range where it
+	 * resolved. A key added again replaces its range in place, but a live join added again with only
+	 * its max or policy changed, and placed as it was, keeps where it started, as does any other range
+	 * added again with only its policy changed; any other key added is past every key held. Each live
+	 * join's range is placed as `joining` of its key says (from join tick 0 by default). Costs the
+	 * ranges edited, never the rest. Returns whether any group it reads, or how long one stays
+	 * fresh, may have moved: a change of policy alone moves none. Mirrors the Rust
+	 * `Window::edit_since`.
+	 */
+	edit(
+		retire: Iterable<bigint>,
+		add: readonly (readonly [bigint, Range])[],
+		latest: bigint | undefined,
+		holdings: Holdings = UNHELD,
+		joining: (key: bigint) => Joining = () => SINCE_ZERO,
+	): boolean {
+		let moved = false;
+		const retuned = new Set<bigint>();
+		for (const [key, range] of add) {
+			const old = this.#ranges.get(key);
+			// A live join keeps where it started whatever its max, and any range whose policy alone
+			// moved keeps where it resolved; one added again unchanged resolves afresh.
+			const kept =
+				old !== undefined &&
+				(joinOf(range) !== undefined
+					? joinOf(old) === joinOf(range)
+					: rangeKey(old) !== rangeKey(range) && retunes(old, range));
+			if (kept && placedAt(this.#joining.get(key)) === placedAt(joining(key))) retuned.add(key);
+		}
+		const readded = new Set(add.map(([key]) => key));
+		for (const key of retire) {
+			if (retuned.has(key)) continue;
+			moved = true;
+			this.#retire(key);
+			// One added again is replaced in place below, keeping its order.
+			if (!readded.has(key)) {
+				const range = this.#ranges.get(key);
+				if (range) this.#countBudget(range, -1);
+				this.#ranges.delete(key);
+				this.#joining.delete(key);
+			}
+		}
+		for (const [key, range] of add) {
+			const old = this.#ranges.get(key);
+			if (
+				retuned.has(key) &&
+				old !== undefined &&
+				retunes(old, range) &&
+				rangeBudget(old) === rangeBudget(range)
+			) {
+				// Its policy alone moved, which nothing here reads.
+				this.#ranges.set(key, range);
+				continue;
+			}
+			moved = true;
+			if (old !== undefined) this.#countBudget(old, -1);
+			this.#countBudget(range, 1);
+			if (retuned.has(key)) {
+				this.#ranges.set(key, range);
+				// Its groups take the new budget where it stands.
+				const span = this.#spans.get(key);
+				if (span) {
+					this.#uncount(key, span);
+					this.#count(key, { ...span, budget: rangeBudget(range) });
+				}
+				continue;
+			}
+			this.#retire(key);
+			this.#ranges.set(key, range);
+			const join = joining(key);
+			if (liveMillis(range) !== undefined || join.at !== undefined) this.#joining.set(key, join);
+			else this.#joining.delete(key);
+			if (!isEmpty(range)) this.#placeRange(key, latest, holdings);
+		}
+		return moved;
+	}
+
+	/**
+	 * Note each live join range keyed in `since` as added at its tick instead (see
+	 * `Prefs.stamp`), placing again any still waiting on an answer, which an answer recorded since
+	 * that tick may now place. One already placed stays where it started, and one placed at a group
+	 * takes no tick. Returns whether the groups in range moved.
+	 */
+	stamp(
+		since: Iterable<readonly [bigint, number]>,
+		latest: bigint | undefined,
+		holdings: Holdings = UNHELD,
+	): boolean {
+		const placed = this.#spans.size;
+		for (const [key, tick] of since) {
+			if (!(this.#joining.get(key)?.since !== undefined)) continue;
+			this.#joining.set(key, { since: tick });
+			if (!this.#reaching.delete(key)) continue;
+			this.#budget = undefined;
+			this.#placeRange(key, latest, holdings);
+		}
+		return this.#spans.size > placed;
+	}
+
+	// Take out what the range keyed `key` placed, leaving the range itself.
+	#retire(key: bigint): void {
+		const pending = this.#pending.delete(key);
+		if (this.#reaching.delete(key) || pending) this.#budget = undefined;
+		const span = this.#spans.get(key);
+		if (span) this.#uncount(key, span);
+	}
+
+	/** Whether a live join still waits on a first group. */
 	get pending(): boolean {
-		return this.#pending;
+		return this.#pending.size > 0;
+	}
+
+	/**
+	 * Whether a live join's reach back waits on its upstream's answer or a group held starting. Mirrors
+	 * the Rust `Window::is_reaching`.
+	 */
+	get reaching(): boolean {
+		return this.#reaching.size > 0;
+	}
+
+	/**
+	 * The keys of the ranges still waiting on a live join or a time start. Mirrors the Rust
+	 * `Window::unsettled`.
+	 */
+	unsettled(): Set<bigint> {
+		const keys = new Set([...this.#pending, ...this.#reaching.keys()]);
+		for (const entry of this.#waiting.all()) for (const key of entry.keys) keys.add(key);
+		for (const entry of this.#looking.all()) for (const key of entry.keys) keys.add(key);
+		return keys;
+	}
+
+	/**
+	 * Whether a range not yet placed may still come to hold group `key`: placed, it starts at or below
+	 * the group its time or live edge falls in, which may be `key` or one below. A time at or past
+	 * `end`, where group `key` is known to end, falls in a later group, however far the range got
+	 * placing it. Mirrors the Rust `Window::may_hold`.
+	 */
+	mayHold(key: bigint, end: bigint | undefined): boolean {
+		const reaches = (unsettled: bigint) => {
+			const range = this.#ranges.get(unsettled);
+			if (range === undefined || (range.end !== undefined && range.end < key)) return false;
+			const time = rangeTime(range);
+			return time === undefined || end === undefined || time < end;
+		};
+		for (const unsettled of this.#pending) if (reaches(unsettled)) return true;
+		for (const unsettled of this.#reaching) if (reaches(unsettled)) return true;
+		for (const timed of [this.#waiting, this.#looking]) {
+			const entries = end === undefined ? timed.all() : timed.in(0n, end);
+			for (const entry of entries) for (const unsettled of entry.keys) if (reaches(unsettled)) return true;
+		}
+		return false;
 	}
 
 	/** Whether nothing is left to resolve as groups arrive. */
 	get settled(): boolean {
-		return this.#settled;
+		return this.#pending.size === 0 && !this.#unplaced() && this.#looking.size === 0;
 	}
 
 	/**
-	 * Resolve what the groups now held settle: relative anchors once `latest` exists, and time
-	 * starts once a group arrives. Returns whether the groups in range moved.
+	 * Resolve what the groups now held settle: live joins once `latest` exists or the holdings can
+	 * tell where they start, and time starts once a group arrives. Returns whether the groups in
+	 * range moved.
 	 */
 	settle(latest: bigint | undefined, holdings: Holdings = UNHELD): boolean {
-		if (this.#pending) {
+		if (this.pending) {
 			if (latest === undefined) return false;
+			// Every range places again, as when first resolved: the first group arrives once per track.
 			this.#place(latest, holdings);
-			return !this.#pending;
+			return !this.pending;
 		}
 		let moved = false;
-		if (this.#reaching.length > 0) {
-			const placed = this.#spans.length;
-			const reaching = this.#reaching;
-			this.#reaching = [];
-			for (const index of reaching) this.#placeRange(index, latest, holdings);
-			if (this.#spans.length > placed) moved = true;
+		if (this.#reaching.size > 0) {
+			const placed = this.#spans.size;
+			const reaching = [...this.#reaching];
+			this.#reaching.clear();
+			this.#budget = undefined;
+			for (const key of reaching) this.#placeRange(key, latest, holdings);
+			moved = this.#spans.size > placed;
 		}
-		if (this.#waiting.length > 0 && this.#startWaiting(holdings)) moved = true;
-		if (moved) this.#rebuild(holdings);
+		if (this.#waiting.size > 0 && this.#startWaiting(holdings)) moved = true;
 		return moved;
 	}
 
 	// Start the spans whose time start waits on a group, once one arrived, or once nothing can
-	// arrive any more. Returns whether any did.
+	// arrive any more. Only the times the holdings may now place are tried, so a change placing one
+	// of them costs that one, not every span still waiting. Returns whether any started.
 	#startWaiting(holdings: Holdings): boolean {
+		const complete = holdings.complete();
+		const unplaced = complete ? undefined : holdings.unplaced?.();
+		let tried: Timed[];
+		if (unplaced !== undefined && this.#waited === unplaced.mark) {
+			tried = [];
+			for (const gap of outside(unplaced.runs)) {
+				for (const entry of this.#waiting.takeIn(gap.start, gap.end)) tried.push(entry);
+			}
+		} else {
+			tried = this.#waiting.takeAll();
+			this.#waited = unplaced?.mark;
+		}
 		let started = false;
-		const waiting = this.#waiting;
-		this.#waiting = [];
-		for (const position of waiting) {
-			const span = this.#spans[position];
-			// Only a time start waits on a group.
-			const at = time(span.anchor) ?? 0n;
-			const containing = holdings.containing(at);
+		for (const entry of tried) {
+			// Every key waiting on one time waits under the widest budget among their ranges.
+			const containing = holdings.containing(entry.time, this.#widestOf(entry.keys));
 			let start: bigint;
 			let floored: boolean;
-			if (typeof containing === "object") [start, floored] = [containing.group, true];
+			if (typeof containing === "object") [start, floored] = [containing.at, true];
 			// The group holding it is older than any held, or nothing can arrive.
-			else if (containing === "before" || holdings.complete()) [start, floored] = [0n, false];
+			else if (containing === "before" || complete) [start, floored] = [0n, false];
 			else {
-				this.#waiting.push(position);
+				this.#waiting.put(entry);
 				continue;
 			}
 			started = true;
-			span.start = start;
-			span.floored = floored;
-			span.waiting = false;
-			// Looked up where the groups held can't place it, as when first resolved.
-			const asked = time(this.ranges[span.index].start) !== undefined;
-			const below = asked ? unresolved(at, start, floored, holdings) : undefined;
-			if (below !== undefined) span.looking = { time: at, below };
+			for (const key of entry.keys) this.#startSpan(key, entry.time, start, floored, holdings);
 		}
 		return started;
 	}
 
-	/** Whether group `key` is in range. Everything is while a relative anchor waits. */
-	contains(key: bigint): boolean {
-		if (this.#pending) return true;
-		const run = this.#runAt(key);
-		return run !== undefined && key >= run.start;
-	}
-
-	/** The lowest group in range at or above `from`, undefined when none is. `from` itself while a relative anchor waits. */
-	next(from: bigint): bigint | undefined {
-		if (this.#pending) return from;
-		const run = this.#runAt(from);
-		return run === undefined ? undefined : max(run.start, from);
-	}
-
-	/** The lowest group in range, undefined while an anchor waits. Nothing in range floors at group 0. */
-	floor(): bigint | undefined {
-		if (this.#pending || this.#unplaced()) return undefined;
-		return this.#runs[0]?.start ?? 0n;
+	// Start the span keyed `key`, whose time start `at` waited, at `start`: looked up where the
+	// groups held can't place it, as when first resolved, and otherwise reading its groups.
+	#startSpan(key: bigint, at: bigint, start: bigint, floored: boolean, holdings: Holdings): void {
+		const span = this.#spans.get(key);
+		if (!span) return;
+		this.#uncount(key, span);
+		span.start = start;
+		span.floored = floored;
+		span.waiting = false;
+		const floor = unresolved(at, start, floored, holdings);
+		if (floor !== undefined) span.looking = { time: at, floor };
+		this.#count(key, span);
 	}
 
 	/**
-	 * The lowest group the ranges name, undefined while one reaches back to the oldest group or an
-	 * anchor waits.
+	 * The time starts still waiting on the groups held, lowest first: what a received copy asks its
+	 * upstream to place. Mirrors the Rust `Window::asks`.
 	 */
-	start(): bigint | undefined {
-		if (this.#pending || this.#reaching.length > 0) return undefined;
-		let start: bigint | undefined;
-		for (const span of this.#spans) {
-			if (!span.floored) return undefined;
-			start = min(start ?? span.start, span.start);
-		}
-		return start;
+	asks(): bigint[] {
+		const times: bigint[] = [];
+		for (const entry of this.#waiting.all()) times.push(entry.time);
+		return times;
 	}
 
-	/** The exclusive end past every group in range, undefined when one stays open or an anchor waits. Nothing in range ends at 0. */
+	/**
+	 * The live joins still waiting on an answer, as `[lag, end, budget, since]`: the lag in
+	 * milliseconds (null for no lag limit), the range's end, its budget in milliseconds, and the join tick its range was added
+	 * at. What a received copy asks its upstream to place. Mirrors the Rust `Window::joins`.
+	 */
+	joins(): [number | null, bigint | undefined, number, number][] {
+		const joins: [number | null, bigint | undefined, number, number][] = [];
+		for (const key of this.#reaching) {
+			const range = this.#ranges.get(key);
+			const lag = range && liveMillis(range);
+			if (range && lag !== undefined)
+				joins.push([lag, range.end, rangeBudget(range), this.#joining.get(key)?.since ?? 0]);
+		}
+		return joins;
+	}
+
+	/**
+	 * The times in `[start, end)` of the time starts not yet resolved: waiting on the groups held, or
+	 * on a lookup of the track's history. The group containing each starts at or before its time, so
+	 * one at or past a read's floor and below a group may still land between them. Mirrors the Rust
+	 * `Window::unresolved_in`.
+	 */
+	unresolvedIn(start: bigint, end: bigint): bigint[] {
+		const times: bigint[] = [];
+		for (const entry of this.#waiting.in(start, end)) times.push(entry.time);
+		for (const entry of this.#looking.in(start, end)) times.push(entry.time);
+		return times;
+	}
+
+	/** Whether group `key` is in range. Everything is while a live join waits on a first group. */
+	contains(key: bigint): boolean {
+		return this.pending || this.#groups.contains(key);
+	}
+
+	/**
+	 * Whether a range placed so far holds group `key`: unlike {@link contains}, not every group while a
+	 * live join waits on a first group. Mirrors the Rust `Window::holds`.
+	 */
+	holds(key: bigint): boolean {
+		return this.#groups.contains(key);
+	}
+
+	/** The lowest group in range at or above `from`, undefined when none is. `from` itself while a live join waits on a first group. */
+	next(from: bigint): bigint | undefined {
+		return this.pending ? from : this.#groups.next(from);
+	}
+
+	/** The highest group in range below `before`, undefined when none is. The one just below while a live join waits on a first group. */
+	prev(before: bigint): bigint | undefined {
+		if (this.pending) return before > 0n ? before - 1n : undefined;
+		return this.#groups.prev(before);
+	}
+
+	/**
+	 * The lowest group in range, undefined while a start waits, a time start's lookup included: it may
+	 * resolve to a group below every one in range. Nothing in range floors at group 0.
+	 */
+	floor(): bigint | undefined {
+		if (this.pending || this.#unplaced() || this.#looking.size > 0) return undefined;
+		return this.#groups.lowest() ?? 0n;
+	}
+
+	/**
+	 * The lowest group the ranges name, undefined while one reaches back to the oldest group or a
+	 * start waits.
+	 */
+	start(): bigint | undefined {
+		if (this.pending || this.#reaching.size > 0 || this.#unnamed > 0) return undefined;
+		return this.#named.first();
+	}
+
+	/** The exclusive end past every group in range, undefined when one stays open or a start waits. Nothing in range ends at 0. */
 	end(): bigint | undefined {
-		if (!this.#settled) return undefined;
-		const end = this.#runs.at(-1)?.end ?? 0n;
+		if (!this.settled) return undefined;
+		const end = this.#groups.end();
 		return end === UNBOUNDED ? undefined : end;
 	}
 
 	/** The runs in range from `from` up to the exclusive `end`, lowest first. */
 	runs(from = 0n, end = UNBOUNDED): Run[] {
 		if (from >= end) return [];
-		if (this.#pending) return [{ start: from, end }];
-		return intersect(this.#runs, from, end);
+		if (this.pending) return [{ start: from, end }];
+		return this.#groups.runs(from, end);
+	}
+
+	/**
+	 * The runs the placed ranges name: unlike {@link runs}, a live join still waiting on a first
+	 * group names none of them. Mirrors the Rust `Window::placed`.
+	 */
+	placed(from = 0n, end = UNBOUNDED): Run[] {
+		return from >= end ? [] : this.#groups.runs(from, end);
 	}
 
 	/**
 	 * The part of {@link runs} a miss may ask a fill for: all of it but what starts before a time
-	 * start that fell before every group held, or below the oldest group held when a relative start
-	 * counted back past them all. Mirrors the Rust `Window::missable`.
+	 * start that fell before every group held. Mirrors the Rust `Window::missable`.
 	 */
 	missable(from = 0n, end = UNBOUNDED): Run[] {
 		if (from >= end) return [];
-		if (this.#pending) return [{ start: from, end }];
-		return intersect(this.#missable, from, end);
+		if (this.pending) return [{ start: from, end }];
+		return this.#missable.runs(from, end);
 	}
 
 	/**
-	 * Each range resolved, in the order given: undefined for one whose start still waits, or is
-	 * still looked up. One empty as given ends at its start. Mirrors the Rust `Window::resolved`.
+	 * The range keyed `key` resolved: undefined for one whose start still waits, or is still looked
+	 * up, or that isn't held. One empty as given ends at its start. Mirrors the Rust
+	 * `Window::resolved_key`.
 	 */
+	resolvedKey(key: bigint): Resolved | undefined {
+		const range = this.#ranges.get(key);
+		if (range === undefined) return undefined;
+		const time = rangeTime(range);
+		if (time !== undefined && isEmpty(range)) return { start: time, end: time, floored: true };
+		const span = this.#spans.get(key);
+		if (!span || span.looking || span.waiting) return undefined;
+		return { start: span.start, end: span.end === UNBOUNDED ? undefined : span.end, floored: span.floored };
+	}
+
+	/** Each range resolved, in key order, as {@link resolvedKey} reads it. Mirrors the Rust `Window::resolved`. */
 	resolved(): (Resolved | undefined)[] {
-		const resolved: (Resolved | undefined)[] = this.ranges.map((range) => {
-			const start = time(range.start);
-			return start !== undefined && isEmpty(range) ? { start, end: start, floored: true } : undefined;
-		});
-		for (const span of this.#spans) {
-			if (span.looking || span.waiting) continue;
-			resolved[span.index] = {
-				start: span.start,
-				end: span.end === UNBOUNDED ? undefined : span.end,
-				floored: span.floored,
-			};
-		}
-		return resolved;
+		return [...this.#ranges.keys()].map((key) => this.resolvedKey(key));
 	}
 
 	/**
-	 * Where each range starts once delivery starts at `from`, in the order given: undefined for
-	 * one with no group there, or whose start still waits. Mirrors the Rust `Window::starts`.
+	 * Where each range starts once delivery starts at `from`, in key order: undefined for one with
+	 * no group there, or whose start still waits. Mirrors the Rust `Window::starts`.
 	 */
 	starts(from: bigint): (bigint | undefined)[] {
 		return this.resolved().map((range) => {
@@ -602,141 +1284,500 @@ export class Window {
 		});
 	}
 
-	/** The time starts still looked up. Mirrors the Rust `Window::lookups`. */
+	/** The time starts still looked up, by time. Mirrors the Rust `Window::lookups`. */
 	lookups(): Lookup[] {
-		return this.#spans.flatMap((span) => (span.looking ? [span.looking] : []));
+		const lookups: Lookup[] = [];
+		for (const { keys } of this.#looking.all()) {
+			for (const key of keys) {
+				const looking = this.#spans.get(key)?.looking;
+				if (looking) lookups.push(looking);
+			}
+		}
+		return lookups;
 	}
 
 	/**
-	 * The lookup of time start `time` answered with `group`, the group containing it or the oldest
-	 * group of the history when `time` is older than all of it: its spans start there, once that
-	 * group is held. Undefined, or an answer not held, means the history couldn't tell, so they
-	 * start where the groups held say. Returns whether the groups in range moved. Mirrors the Rust
-	 * `Window::found`.
+	 * The lookup of time start `at` answered: its spans start where the answer says, never where the
+	 * groups held happen to. Left unanswered because no handler is left, they start where the groups
+	 * held say, as with no handler at all, unless the cache since evicted the group their floor was
+	 * past and a handler is back: then they look it up again from lower down. Returns whether the
+	 * groups in range moved. Mirrors the Rust `Window::found`.
 	 */
-	found(at: bigint, group: bigint | undefined, holdings: Holdings = UNHELD): boolean {
-		const found = this.#spans.filter((span) => span.looking?.time === at);
-		if (found.length === 0) return false;
-		const held = group !== undefined && holdings.nextStart(group) === group ? group : undefined;
-		const containing = holdings.containing(at);
-		const start = held ?? (typeof containing === "object" ? containing.group : undefined);
-		for (const span of found) {
+	found(at: bigint, found: Found, holdings: Holdings = UNHELD): boolean {
+		const keys = this.#looking.take(at);
+		if (keys === undefined) return false;
+		for (const key of keys) {
+			const span = this.#spans.get(key);
+			if (!span) continue;
+			this.#uncount(key, span);
+			const asked = span.looking?.floor;
 			span.looking = undefined;
-			span.start = start ?? 0n;
-			span.floored = start !== undefined;
+			if (found.kind === "group") {
+				span.start = found.group;
+				span.floored = true;
+			} else if (found.kind === "dropped") {
+				// A floor is one past the group held below the time, which then holds it; from 0, no
+				// group starts at or before it, so the span reads from the time on.
+				span.start = found.floor > 0n ? found.floor - 1n : at;
+				span.floored = true;
+			} else {
+				const containing = holdings.containing(at, this.#budgetOf(key));
+				span.start = typeof containing === "object" ? containing.at : 0n;
+				span.floored = typeof containing === "object";
+				if (asked !== undefined) {
+					// Nothing held at or before the time any more, maybe nothing at all: the group containing
+					// it may start anywhere below the floor asked.
+					const floor = span.floored
+						? unresolved(at, span.start, true, holdings)
+						: holdings.looksUp?.()
+							? 0n
+							: undefined;
+					if (floor !== undefined && floor < asked) span.looking = { time: at, floor };
+				}
+			}
+			this.#count(key, span);
 		}
-		this.#rebuild(holdings);
 		return true;
 	}
 
-	// Whether a time start or a join's reach back waits on the groups held to place it.
+	/**
+	 * What rebuilding from the spans would read, may ask a miss for, and name as its start, for a test
+	 * to check the counted runs against.
+	 */
+	fresh(): { runs: Run[]; missable: Run[]; named: bigint | undefined } {
+		const groups: Run[] = [];
+		const missable: Run[] = [];
+		let named: bigint | undefined;
+		for (const span of this.#spans.values()) {
+			const [reads, asks] = spanReads(span);
+			if (reads) groups.push(reads);
+			if (asks) missable.push(asks);
+			if (span.floored) named = min(named ?? span.start, span.start);
+		}
+		return { runs: merge(groups), missable: merge(missable), named };
+	}
+
+	/** The lowest start the spans name, counted. */
+	named(): bigint | undefined {
+		return this.#named.first();
+	}
+
+	// Whether a time start or a live join waits on the groups held to place it.
 	#unplaced(): boolean {
-		return this.#waiting.length > 0 || this.#reaching.length > 0;
+		return this.#waiting.size > 0 || this.#reaching.size > 0;
 	}
 
-	// The first run ending past `key`.
-	#runAt(key: bigint): Run | undefined {
-		let lo = 0;
-		let hi = this.#runs.length;
-		while (lo < hi) {
-			const mid = (lo + hi) >>> 1;
-			if (this.#runs[mid].end <= key) lo = mid + 1;
-			else hi = mid;
-		}
-		return this.#runs[lo];
+	// The budget of the range keyed `key`, none for one not held.
+	#budgetOf(key: bigint): number {
+		const range = this.#ranges.get(key);
+		return range === undefined ? NO_MAX_DELAY : rangeBudget(range);
 	}
 
+	// The widest budget among the ranges keyed `keys`.
+	#widestOf(keys: Iterable<bigint>): number {
+		let widest = 0;
+		for (const key of keys) widest = Math.max(widest, this.#budgetOf(key));
+		return widest;
+	}
+
+	// Resolve every range again from scratch.
 	#place(latest: bigint | undefined, holdings: Holdings): void {
-		this.#spans = [];
-		this.#pending = false;
-		this.#waiting = [];
-		this.#reaching = [];
-		for (let index = 0; index < this.ranges.length; index++) {
-			if (!isEmpty(this.ranges[index])) this.#placeRange(index, latest, holdings);
+		this.#reaching.clear();
+		this.#spans.clear();
+		this.#pending.clear();
+		this.#waiting = new ByTime();
+		this.#looking = new ByTime();
+		this.#groups = new Cover();
+		this.#missable = new Cover();
+		this.#layers.clear();
+		this.#budget = undefined;
+		this.#named = new Counts();
+		this.#unnamed = 0;
+		for (const [key, range] of this.#ranges) {
+			if (!isEmpty(range)) this.#placeRange(key, latest, holdings);
 		}
-		this.#rebuild(holdings);
+		// Each span waiting was just tried against these holdings.
+		this.#waited = holdings.unplaced?.()?.mark;
 	}
 
-	// Resolve the non-empty range at `index` into a span, or note what it waits on.
-	#placeRange(index: number, latest: bigint | undefined, holdings: Holdings): void {
-		const range = this.ranges[index];
-		const until = endOf(range.end, latest, holdings);
-		if (until === undefined) {
-			this.#pending = true;
+	// Resolve the non-empty range keyed `key` into a span, or note what it waits on.
+	#placeRange(key: bigint, latest: bigint | undefined, holdings: Holdings): void {
+		const range = this.#ranges.get(key);
+		if (range === undefined) return;
+		const end = range.end === undefined ? UNBOUNDED : range.end + 1n;
+		let at = rangeTime(range);
+		const live = typeof range.start === "object" ? range.start.live.min : undefined;
+		const budget = rangeBudget(range);
+		// Placed already (live join or exact-group Position start): start at that exact group without
+		// time-containment lookup.
+		const placed = this.#joining.get(key)?.at;
+		if (placed !== undefined) {
+			this.#count(key, { at: undefined, start: placed, end, floored: true, waiting: false, budget });
 			return;
 		}
-		let anchor = range.start;
-		const min = joins(range, this.min, holdings);
-		if (min !== undefined) {
-			const reached = latest === undefined ? undefined : holdings.reachBack?.(latest, min);
-			if (!reached) {
-				// Nothing to measure the live edge by yet: with groups held, read none of them until one
-				// measures it; with none, wait as a relative start does.
-				if (latest === undefined) this.#pending = true;
-				else this.#reaching.push(index);
-				return;
-			}
-			anchor = reached.anchor;
+		// A hop whose copies place the join waits on them, as one with no group yet does.
+		if (live !== undefined && holdings.defers?.()) {
+			this.#pending.add(key);
+			this.#budget = undefined;
+			return;
 		}
-		const start = startOf(anchor, latest, holdings);
+		// Placed already, where a copy resolved it: one left with no start reached back.
+		if (live !== undefined && holdings.resolves()) {
+			let join: Join | undefined;
+			if (holdings.answersJoins?.()) {
+				// Only its upstream's answer places it, whatever this hop holds: read none of the groups
+				// held until it does.
+				join = holdings.join?.(live, range.end, budget, this.#joining.get(key)?.since ?? 0);
+				// Nothing to deliver: a start past its end holds nothing.
+				if (join === "empty" && range.end !== undefined) join = { group: range.end + 1n };
+				if (join === undefined || join === "empty") {
+					this.#reaching.add(key);
+					this.#budget = undefined;
+					return;
+				}
+			} else {
+				const since = this.#joining.get(key)?.since ?? 0;
+				// Its upstream's answer places it, whatever the groups held measure: nothing to deliver
+				// starts it past its end, while an unbounded one measures.
+				const answer = holdings.answeredJoin?.(live, range.end, budget, since);
+				const answered = answer?.start ?? (answer && range.end !== undefined ? range.end + 1n : undefined);
+				if (answered !== undefined) {
+					join = { group: answered };
+				} else if (latest === undefined) {
+					// Nothing to measure the live edge by yet: wait for the first group, reading everything
+					// meanwhile.
+					this.#pending.add(key);
+					this.#budget = undefined;
+					return;
+				} else if (live?.asNanos() === 0) {
+					// The latest group holds the live edge. One made before any group then starts at the
+					// first, which was the latest when it was placed.
+					join = { group: latest };
+				} else {
+					join = holdings.join?.(live, range.end, budget, since);
+					// Nothing to measure the live edge by yet: read none of the groups held until it resolves.
+					if (join === undefined || join === "empty") {
+						this.#reaching.add(key);
+						this.#budget = undefined;
+						return;
+					}
+				}
+			}
+			// A group a join measured starts there; a time is placed among the groups held; one past
+			// every group starts as a range from the oldest group does.
+			if (join === "oldest") at = undefined;
+			else if (join.group !== undefined) {
+				this.#count(key, { at: undefined, start: join.group, end, floored: true, waiting: false, budget });
+				return;
+			} else at = join.time;
+		}
+		const start = startOf(at, latest, budget, holdings);
 		if (start === "pending") {
-			this.#pending = true;
+			this.#pending.add(key);
+			this.#budget = undefined;
 			return;
 		}
 		if (start === "waiting") {
 			// Reads only the groups from its time until the groups held place it; see #startWaiting.
-			this.#waiting.push(this.#spans.length);
-			this.#spans.push({ index, anchor, start: 0n, end: until, floored: false, waiting: true });
+			this.#count(key, { at, start: 0n, end, floored: false, waiting: true, budget });
 			return;
 		}
-		// A time start the groups held can't place reads nothing until its lookup answers. A join's
-		// reach back never looks one up: it starts from what this hop holds.
-		const at = time(anchor);
-		const asked = time(range.start) !== undefined && at === time(range.start);
-		const below = at === undefined || !asked ? undefined : unresolved(at, start.group, start.floored, holdings);
-		this.#spans.push({
-			index,
-			anchor,
-			start: start.group,
-			end: until,
-			floored: start.floored,
-			looking: at !== undefined && below !== undefined ? { time: at, below } : undefined,
-			waiting: false,
+		// A time start the groups held can't place reads nothing until its lookup answers.
+		const floor = at === undefined ? undefined : unresolved(at, start.group, start.floored, holdings);
+		const looking = at !== undefined && floor !== undefined ? { time: at, floor } : undefined;
+		this.#count(key, { at, start: start.group, end, floored: start.floored, looking, waiting: false, budget });
+	}
+
+	// Hold `span` under `key`, counting the groups it reads and where it starts.
+	#count(key: bigint, span: Span): void {
+		[span.reads, span.asks] = spanReads(span);
+		if (span.reads) {
+			this.#groups.add(span.reads.start, span.reads.end, 1);
+			const layer = this.#layers.get(span.budget) ?? new Cover();
+			this.#layers.set(span.budget, layer);
+			layer.add(span.reads.start, span.reads.end, 1);
+			this.#budget = undefined;
+		}
+		if (span.asks) this.#missable.add(span.asks.start, span.asks.end, 1);
+		if (span.floored) this.#named.add(span.start);
+		else this.#unnamed++;
+		if (span.looking) this.#looking.add(span.looking.time, key);
+		if (span.waiting) this.#waiting.add(span.at ?? 0n, key);
+		this.#spans.set(key, span);
+	}
+
+	// Take back what {@link #count} counted for `span`, and take it out of the spans.
+	#uncount(key: bigint, span: Span): void {
+		if (span.reads) {
+			this.#groups.add(span.reads.start, span.reads.end, -1);
+			const layer = this.#layers.get(span.budget);
+			layer?.add(span.reads.start, span.reads.end, -1);
+			if (layer?.lowest() === undefined) this.#layers.delete(span.budget);
+			this.#budget = undefined;
+		}
+		if (span.asks) this.#missable.add(span.asks.start, span.asks.end, -1);
+		if (span.floored) this.#named.remove(span.start);
+		else this.#unnamed--;
+		if (span.looking) this.#looking.remove(span.looking.time, key);
+		if (span.waiting) this.#waiting.remove(span.at ?? 0n, key);
+		this.#spans.delete(key);
+	}
+}
+
+/**
+ * How long each group stays worth delivering once superseded, in milliseconds, as a reader's ranges
+ * set it: the widest budget among the ranges covering it, a live join's being its max, and a history
+ * range's as long as the publisher keeps it ({@link NO_MAX_DELAY}). A range not yet placed may cover
+ * any group up to its end. A group none covers, such as one handed out before the ranges moved, gets
+ * the widest budget any range asks: it was reached through one of them, so a history range keeps it
+ * from going stale. Immutable: a window hands out a new one when its ranges move. Mirrors the Rust
+ * `Budget`.
+ */
+export class Budget {
+	/** The groups the placed ranges cover, by the budget they give, widest first, each sorted and disjoint. */
+	readonly layers: readonly (readonly [number, readonly Run[]])[];
+	/**
+	 * The ranges not yet placed, each as the exclusive end of the groups it may cover and its budget:
+	 * by end ascending, budget descending, leaving out any another covers at least as widely.
+	 */
+	readonly unplaced: readonly (readonly [bigint, number])[];
+	// The widest budget any range asks, placed or not, which a group no range covers gets.
+	readonly #widest: number;
+
+	constructor(parts: {
+		layers: readonly (readonly [number, readonly Run[]])[];
+		unplaced: readonly (readonly [bigint, number])[];
+		widest: number;
+	}) {
+		this.layers = parts.layers.filter(([, runs]) => runs.length > 0).sort(([a], [b]) => b - a);
+		// A range covering through a later group at least as widely hides one through an earlier.
+		const unplaced = [...parts.unplaced].sort(([a, x], [b, y]) => (a < b ? -1 : a > b ? 1 : x - y));
+		const kept: (readonly [bigint, number])[] = [];
+		for (let i = unplaced.length - 1; i >= 0; i--) {
+			const wider = kept.at(-1);
+			if (wider === undefined || unplaced[i][1] > wider[1]) kept.push(unplaced[i]);
+		}
+		this.unplaced = kept.reverse();
+		this.#widest = parts.widest;
+	}
+
+	/** The same budget for every group. */
+	static uniform(budget: number): Budget {
+		return new Budget({ layers: [], unplaced: [], widest: budget });
+	}
+
+	/** This budget, each group's no wider than `bound`, undefined for none. */
+	clamped(bound: number | undefined): Budget {
+		if (bound === undefined || this.#widest <= bound) return this;
+		return new Budget({
+			layers: this.layers.map(([budget, runs]) => [Math.min(budget, bound), runs] as const),
+			unplaced: this.unplaced.map(([end, budget]) => [end, Math.min(budget, bound)] as const),
+			widest: bound,
 		});
 	}
 
-	// The groups in range: every span that knows where it starts, through its end, and every span
-	// waiting on a time start from that time.
-	#rebuild(holdings: Holdings): void {
-		this.#settled = !this.#pending && !this.#unplaced() && this.#spans.every((span) => !span.looking);
-		const groups: Run[] = [];
-		const missable: Run[] = [];
-		for (const span of this.#spans) {
-			if (span.looking) continue;
-			// A span waiting on its time start reads from that time meanwhile, and may ask a miss
-			// there, as one reaching back past every group held does: whichever group contains it
-			// starts at or before it, so every group from there on is in range.
-			if (span.waiting) {
-				const at = time(span.anchor) ?? 0n;
-				groups.push({ start: at, end: span.end });
-				missable.push({ start: at, end: span.end });
-				continue;
+	/** How long group `key` stays worth delivering once superseded. */
+	at(key: bigint): number {
+		let at: number | undefined;
+		for (const [budget, runs] of this.layers) {
+			const run = runs[runsFrom(runs, key)];
+			if (run !== undefined && run.start <= key) {
+				at = budget;
+				break;
 			}
-			groups.push({ start: span.start, end: span.end });
-			// A time start before every group held reaches back to the group containing it, which is
-			// unknown here, so it asks no miss below its time: every key from there on is in range,
-			// the key at the time itself being the containing group if it exists. A relative one
-			// counting back past every group held asks none below the oldest, since which of them it
-			// reaches is unknown.
-			let reach = span.start;
-			if (!span.floored && span.anchor !== undefined) {
-				reach = time(span.anchor) ?? holdings.nextStart(0n) ?? span.start;
-			}
-			missable.push({ start: reach, end: span.end });
 		}
-		this.#runs = merge(groups);
-		this.#missable = merge(missable);
+		const unplaced = this.unplaced[this.#unplacedFrom(key)];
+		if (unplaced !== undefined) at = Math.max(at ?? 0, unplaced[1]);
+		return at ?? this.#widest;
 	}
+
+	/** The widest budget any group gets, counting a range not yet placed. */
+	widest(): number {
+		return this.#widest;
+	}
+
+	/** Whether every group gets the same budget. */
+	isUniform(): boolean {
+		return (
+			this.layers.every(([budget]) => budget === this.#widest) &&
+			this.unplaced.every(([, budget]) => budget === this.#widest)
+		);
+	}
+
+	/** Whether `other` gives every group the same budget, as this one's copy. */
+	equals(other: Budget | undefined): boolean {
+		if (other === this) return true;
+		return (
+			other !== undefined &&
+			this.#widest === other.#widest &&
+			this.layers.length === other.layers.length &&
+			this.layers.every(([budget, runs], i) => budget === other.layers[i][0] && runs === other.layers[i][1]) &&
+			this.unplaced.length === other.unplaced.length &&
+			this.unplaced.every(([end, budget], i) => end === other.unplaced[i][0] && budget === other.unplaced[i][1])
+		);
+	}
+
+	/** `[start, end)` cut where the budget changes, each stretch with its budget, lowest first. */
+	runs(start: bigint, end: bigint): [Run, number][] {
+		const runs: [Run, number][] = [];
+		for (let at = start; at < end; ) {
+			const [budget, next] = this.stretch(at);
+			const to = next === undefined ? end : min(next, end);
+			runs.push([{ start: at, end: to }, budget]);
+			at = to;
+		}
+		return runs;
+	}
+
+	/** The budget of group `key`, and the next key whose budget differs, undefined for none. */
+	stretch(key: bigint): [number, bigint | undefined] {
+		const budget = this.at(key);
+		if (this.isUniform()) return [budget, undefined];
+		for (let cut = this.#cutAfter(key); cut !== undefined; cut = this.#cutAfter(cut)) {
+			if (this.at(cut) !== budget) return [budget, cut];
+		}
+		return [budget, undefined];
+	}
+
+	// The next key past `key` where a layer's run or an unplaced range starts or ends, so the budget
+	// may change.
+	#cutAfter(key: bigint): bigint | undefined {
+		let cut: bigint | undefined;
+		const take = (at: bigint) => {
+			if (at < UNBOUNDED) cut = cut === undefined ? at : min(cut, at);
+		};
+		for (const [, runs] of this.layers) {
+			const run = runs[runsFrom(runs, key)];
+			if (run !== undefined) take(run.start <= key ? run.end : run.start);
+		}
+		const unplaced = this.unplaced[this.#unplacedFrom(key)];
+		if (unplaced !== undefined) take(unplaced[0]);
+		return cut;
+	}
+
+	// The index of the first unplaced range that may cover `key`.
+	#unplacedFrom(key: bigint): number {
+		let lo = 0;
+		let hi = this.unplaced.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (this.unplaced[mid][0] <= key) lo = mid + 1;
+			else hi = mid;
+		}
+		return lo;
+	}
+}
+
+/** Spans by key, keyed by the time each waits on or looks up, lowest first. */
+type Timed = { time: bigint; keys: Set<bigint> };
+
+const compareTimes = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * {@link Timed} entries ordered by time, so the times in a run are found without a walk, and a
+ * span joins or leaves its time without shifting every other.
+ */
+class ByTime {
+	#entries = new Sorted<bigint, Timed>((entry) => entry.time, compareTimes);
+
+	get size(): number {
+		return this.#entries.size;
+	}
+
+	/** Every entry, lowest first. */
+	*all(): Generator<Timed> {
+		const first = this.#entries.first();
+		if (first) yield* this.#entries.from(first.time);
+	}
+
+	/** Every entry whose time is in `[start, end)`, lowest first. */
+	*in(start: bigint, end: bigint): Generator<Timed> {
+		for (const entry of this.#entries.from(start)) {
+			if (entry.time >= end) return;
+			yield entry;
+		}
+	}
+
+	/** Add the span keyed `key` under `time`. */
+	add(time: bigint, key: bigint): void {
+		const entry = this.#entries.ceil(time);
+		if (entry?.time === time) entry.keys.add(key);
+		else this.#entries.insert({ time, keys: new Set([key]) });
+	}
+
+	/** Take the span keyed `key` out from under `time`, if it is there. */
+	remove(time: bigint, key: bigint): void {
+		const entry = this.#entries.ceil(time);
+		if (entry?.time !== time || !entry.keys.delete(key)) return;
+		if (entry.keys.size === 0) this.#entries.delete(time);
+	}
+
+	/** Put back an entry taken out, whose time no entry holds. */
+	put(entry: Timed): void {
+		this.#entries.insert(entry);
+	}
+
+	/** Take out the spans under `time`, if any. */
+	take(time: bigint): Set<bigint> | undefined {
+		const entry = this.#entries.ceil(time);
+		if (entry?.time !== time) return undefined;
+		this.#entries.delete(time);
+		return entry.keys;
+	}
+
+	/** Take out every entry whose time is in `[start, end)`, lowest first. */
+	takeIn(start: bigint, end: bigint): Timed[] {
+		const taken: Timed[] = [];
+		for (const entry of this.#entries.from(start)) {
+			if (end < UNBOUNDED && entry.time >= end) break;
+			taken.push(entry);
+		}
+		for (const entry of taken) this.#entries.delete(entry.time);
+		return taken;
+	}
+
+	/** Take out every entry, lowest first. */
+	takeAll(): Timed[] {
+		const taken = [...this.all()];
+		this.#entries = new Sorted<bigint, Timed>((entry) => entry.time, compareTimes);
+		return taken;
+	}
+}
+
+// What `span` reads, and the part of it a miss may ask for, each undefined for none.
+function spanReads(span: Span): [Run | undefined, Run | undefined] {
+	// A span still looking up its start reads nothing until it knows which group that is.
+	if (span.looking) return [undefined, undefined];
+	// A span waiting on its time start reads from that time meanwhile, and may ask a miss there, as
+	// one reaching back past every group held does: whichever group contains it starts at or before
+	// it, so every group from there on is in range.
+	if (span.waiting) {
+		const at = span.at ?? 0n;
+		if (at >= span.end) return [undefined, undefined];
+		return [
+			{ start: at, end: span.end },
+			{ start: at, end: span.end },
+		];
+	}
+	if (span.start >= span.end) return [undefined, undefined];
+	// A time start before every group held reaches back to the group containing it, which is unknown
+	// here, so it asks no miss below its time: every key from there on is in range, the key at the
+	// time itself being the containing group if it exists.
+	const reach = !span.floored && span.at !== undefined ? span.at : span.start;
+	return [{ start: span.start, end: span.end }, reach < span.end ? { start: reach, end: span.end } : undefined];
+}
+
+// The times outside sorted, disjoint `runs`, as runs lowest first.
+function outside(runs: readonly Run[]): Run[] {
+	const gaps: Run[] = [];
+	let from = 0n;
+	for (const run of runs) {
+		if (run.end <= run.start) continue;
+		if (run.start > from) gaps.push({ start: from, end: run.start });
+		from = max(from, run.end);
+	}
+	if (from < UNBOUNDED) gaps.push({ start: from, end: UNBOUNDED });
+	return gaps;
 }
 
 // `runs` merged into sorted, disjoint runs, the empty ones dropped.
@@ -750,53 +1791,28 @@ function merge(runs: Run[]): Run[] {
 	return merged;
 }
 
-// The parts of sorted, disjoint `runs` inside `[from, end)`.
-function intersect(runs: readonly Run[], from: bigint, end: bigint): Run[] {
-	const out: Run[] = [];
-	for (const run of runs) {
-		if (run.end <= from) continue;
-		if (run.start >= end) break;
-		out.push({ start: max(run.start, from), end: min(run.end, end) });
-	}
-	return out;
-}
-
 /**
- * The Min Age a live join reaches back by: `min`, for {@link LIVE}, where the hop resolves its own
- * ranges. Any other start names where it starts, the oldest one included, which asks for everything
- * the budget keeps. A zero minimum starts at the latest group anyway. Mirrors the Rust `joins`.
- */
-function joins(range: Range, min: Duration | undefined, holdings: Holdings): Duration | undefined {
-	const live = relative(range.start) === 0n && range.end === undefined;
-	return live && min !== undefined && !min.isZero() && holdings.reachBack && holdings.resolves() ? min : undefined;
-}
-
-/**
- * The first group a range starts at, and whether it names that group rather than reaching back to
- * the oldest one. `"pending"` while it waits on a latest group, reading everything meanwhile, and
- * `"waiting"` for a time start the groups held can't place yet. Mirrors the Rust `start`.
+ * The first group a range starting from time `at` starts at (undefined for the oldest group), and
+ * whether it names that group rather than reaching back to the oldest one. `"pending"` while a hop
+ * that holds no groups waits on a latest group, reading everything meanwhile, and `"waiting"` for
+ * a time start the groups held can't place yet. Mirrors the Rust `start`.
  */
 function startOf(
-	anchor: Anchor | undefined,
+	at: bigint | undefined,
 	latest: bigint | undefined,
+	budget: number,
 	holdings: Holdings,
 ): { group: bigint; floored: boolean } | "waiting" | "pending" {
 	// Nothing sits below group 0, so the oldest start needs no latest group.
-	if (anchor === undefined) return { group: 0n, floored: false };
-	if (anchor.relative !== undefined) {
-		if (latest === undefined) return "pending";
-		const group = holdings.back(latest, anchor.relative);
-		// Fewer groups are held than it counts back, so reach back to the oldest.
-		return group === undefined ? { group: 0n, floored: false } : { group, floored: true };
-	}
+	if (at === undefined) return { group: 0n, floored: false };
 	// No group starts before 0, so time 0 names group 0 whatever is held.
-	if (anchor.time === 0n) return { group: 0n, floored: true };
-	const containing = holdings.containing(anchor.time);
-	if (typeof containing === "object") return { group: containing.group, floored: true };
+	if (at === 0n) return { group: 0n, floored: true };
+	const containing = holdings.containing(at, budget);
+	if (typeof containing === "object") return { group: containing.at, floored: true };
 	// The group holding it is older than any held, so reach back to the oldest.
 	if (containing === "before") return { group: 0n, floored: false };
-	// Before any group, as for a relative anchor, which a hop that holds none (such as a reader
-	// following route copies) leaves to the copies to resolve.
+	// Before any group, which a hop that holds none (such as a reader following route copies)
+	// leaves to the copies to resolve.
 	if (latest === undefined && !holdings.resolves()) return "pending";
 	// Nothing can arrive any more, so nothing held reaches past it.
 	if (holdings.complete()) return { group: 0n, floored: false };
@@ -806,30 +1822,21 @@ function startOf(
 }
 
 /**
- * The exclusive end of the run a lookup of time start `at`, resolved to `start`, searches, when
- * the groups held can't tell which group contains it and a handler may: it is before every group
- * held, or a group the cache evicted may start after `start`, the newest held at or before it, and
- * still at or before `at`. Starts the producer skipped hold none. Mirrors the Rust `unresolved`.
+ * The oldest key a fill of the group containing time start `at`, resolved to `start`, asks from,
+ * when the groups held can't tell which group contains it and a handler may: it is before every
+ * group held, or a group the cache evicted may start after `start`, the newest held at or before
+ * it, and still at or before `at`. Starts the producer skipped hold none. Mirrors the Rust
+ * `unresolved`.
  */
 function unresolved(at: bigint, start: bigint, floored: boolean, holdings: Holdings): bigint | undefined {
 	if (!holdings.looksUp?.()) return undefined;
-	if (!floored) return holdings.nextStart(0n);
-	const next = start + 1n;
+	if (!floored) return holdings.nextStart(0n) === undefined ? undefined : 0n;
+	// Past a group held at the start, or one starting at the time, which contains it whatever its End.
+	// A start below the time no group holds is a whole group's End, where a group the cache let go may
+	// start and end before the time, so the search takes it in. Mirrors the Rust `unresolved`.
+	const next = holdings.nextStart(start) === start || start >= at ? start + 1n : start;
 	const after = holdings.nextStart(next);
 	if (after === undefined) return undefined;
 	const gap = min(after, at + 1n);
-	return holdings.neverProduced?.(next, gap) || next >= gap ? undefined : after;
-}
-
-/**
- * Where a range stops, exclusive ({@link UNBOUNDED} past every group), or undefined while it waits
- * on a latest group. Every end includes its group. Mirrors the Rust `end`.
- */
-function endOf(anchor: Anchor | undefined, latest: bigint | undefined, holdings: Holdings): bigint | undefined {
-	if (anchor === undefined) return UNBOUNDED;
-	if (anchor.time !== undefined) return anchor.time + 1n;
-	if (latest === undefined) return undefined;
-	const group = holdings.back(latest, anchor.relative);
-	// It counts back past every group held, so it ends before them all.
-	return group === undefined ? 0n : group + 1n;
+	return holdings.neverProduced?.(next, gap) || next >= gap ? undefined : next;
 }

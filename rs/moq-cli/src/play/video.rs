@@ -138,24 +138,32 @@ impl<O: Output> Video<O> {
 	}
 
 	/// A subscription's budget with `held` on top of its own.
-	fn budget(&self, held: Duration) -> moq_net::track::Delay {
-		moq_net::track::Delay {
+	fn budget(&self, held: Duration) -> moq_mux::container::Delay {
+		moq_mux::container::Delay {
 			min: Some(self.min_delay + held),
 			max: Some(self.max_delay + held),
 		}
 	}
 
 	/// Play `track` through `decoder`.
-	pub async fn run<D: Decoder>(self, mut track: Track, mut decoder: D) -> anyhow::Result<()> {
+	#[cfg(test)]
+	pub async fn run<D: Decoder>(self, track: Track, decoder: D) -> anyhow::Result<()> {
+		self.resume(None, track, decoder).await
+	}
+
+	/// Play `track` through `decoder`, starting with `first`, already read from it.
+	pub async fn resume<D: Decoder>(
+		self,
+		mut first: Option<Read>,
+		mut track: Track,
+		mut decoder: D,
+	) -> anyhow::Result<()> {
 		let closed = std::sync::atomic::AtomicBool::new(false);
 		// One segment per encoder between declared ends, oldest first.
 		let buffers = Mutex::new(VecDeque::from([Segment::default()]));
 		// Signalled when a segment behind the front becomes the front.
 		let advanced = tokio::sync::Notify::new();
 		let role = self.presentation.track(moq_mux::container::Kind::Video);
-		// A missing group stops being waited for once the clock reaches the group after it,
-		// whose pictures would replace any late one it held.
-		track.set_playhead(self.presentation.consume());
 		let receive = async {
 			// Video has no jitter estimate, so its target is the encoder delay alone,
 			// which holds audio back with it.
@@ -210,7 +218,10 @@ impl<O: Output> Video<O> {
 						}
 					}
 				}
-				let read = tokio::select! {
+				let read = if let Some(read) = first.take() {
+					Some(read)
+				} else {
+					tokio::select! {
 					read = track.read() => read?,
 					Ok(()) = encoder.changed() => {
 						target(*encoder.borrow_and_update());
@@ -220,6 +231,7 @@ impl<O: Output> Video<O> {
 						shared = delay;
 						follow(&mut track, &mut held, shared);
 						continue;
+					}
 					}
 				};
 				let mut buffers = buffers.lock().unwrap();
@@ -522,6 +534,7 @@ mod tests {
 			playhead: Default::default(),
 			drained: Default::default(),
 			output: Recorder::default(),
+			viewport: tokio::sync::watch::channel(None).1,
 		}
 	}
 
@@ -540,6 +553,7 @@ mod tests {
 	fn frame(ms: u64, keyframe: bool) -> Frame {
 		Frame {
 			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
+			decode: None,
 			duration: None,
 			keyframe,
 			payload: bytes::Bytes::from_static(b"encoded"),
@@ -554,7 +568,12 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -594,7 +613,12 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(budget)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(budget),
+						max: Some(budget),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -653,10 +677,11 @@ mod tests {
 		let subscriber = source
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay {
+				moq_mux::container::Delay {
 					min: Some(min),
 					max: Some(max),
-				}),
+				}
+				.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 			)
 			.await
 			.unwrap();
@@ -686,13 +711,14 @@ mod tests {
 		assert_eq!(picture, 0, "the first picture was kept until it was due");
 		assert!((5_000..5_100).contains(&at), "played in sync with audio: {at}");
 		let held = shared - min;
+		// The live join resolved once, so only the budget follows the shared delay.
 		assert_eq!(
-			source.subscription().map(|subscription| subscription.delay),
-			Some(moq_net::track::Delay {
-				min: Some(min + held),
+			source.subscription().map(|subscription| subscription.ranges),
+			Some(vec![moq_net::track::Range::from(moq_net::track::Start::Live {
+				min: Some(min),
 				max: Some(max + held),
-			}),
-			"the subscription's budgets grow with the shared delay"
+			})]),
+			"the subscription's budget grows with the shared delay"
 		);
 		let _finished = producer.finish().unwrap();
 		task.await.unwrap().unwrap();
@@ -801,7 +827,12 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -856,7 +887,12 @@ mod tests {
 		let subscriber = published
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -921,7 +957,12 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -965,7 +1006,12 @@ mod tests {
 		let subscriber = source
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -1006,8 +1052,12 @@ mod tests {
 		let subscriber = source
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(10))),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(10)),
+						max: Some(Duration::from_secs(10)),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -1054,7 +1104,12 @@ mod tests {
 		let subscriber = source
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -1115,7 +1170,12 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -1173,7 +1233,12 @@ mod tests {
 		let subscriber = source
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
@@ -1291,8 +1356,10 @@ mod tests {
 		let subscriber = published
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_delay(moq_net::track::Delay::default().with_min(delay).with_max(delay)),
+				moq_mux::container::Delay::default()
+					.with_min(delay)
+					.with_max(delay)
+					.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 			)
 			.await
 			.unwrap();

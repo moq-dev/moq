@@ -46,11 +46,11 @@ Natively that holds only as far as the caller lets it. The container consumer
 reads groups in sequence order and applies its age budget inside `read()`, so a
 group skipped for age is never observed, and a frame queued behind a stalled
 group is observed when the stall clears. A missing group, one that has delivered
-no frame, is waited for only the playout delay, the subscription's `delay.min`,
-since past that it would play late: a reordered backlog's holes waited out to the whole budget
-would delay the frames behind them, which the estimator would measure as
-jitter. The browser player leaves the hole to the transport: it reads its audio
-through an ordered track reader whose own `delay.max` is what the ring holds of
+no frame, is given up by the live join's `max` alone, like any stale
+group; its `min` only sets where the join starts. Each frame is timed by when it
+landed in the node's cache, not when the read reached it, so the frames a hole
+holds back read as on time rather than as jitter. The browser player leaves the hole to the transport: it reads its audio
+through an ordered track reader whose own live join's `max` is what the ring holds of
 the delay plus the stretch threshold, past which the ring would skip the hole's
 audio anyway, and plays each gap that reader reports as the hole. The reader
 gives up on a missing group by the same two clocks as any stale group: once the
@@ -68,7 +68,7 @@ as packets come and lets the playback buffer hold the target, rather than
 pacing reads to the speaker.
 
 A frame dropped by the relay is never observed, which is correct only while the
-drop is not the receiver's own doing. The subscription's max delay drops groups
+drop is not the receiver's own doing. The live join's max drops groups
 before any container sees them, at the relay and in the receiver's own transport
 subscriber, so a subscription cut to the target hides every frame later than
 the target: the estimate creeps up one bucket at a time while the frames it
@@ -115,7 +115,7 @@ observe(arrival, media):
         push (arrival, media) onto history
 
     fastest = min over history of (entry.arrival - entry.media)
-    if first observation: start = arrival; joined = arrival
+    if first observation: start = arrival; joined = max(joined, arrival)
     elif media + fastest < start:       # produced before the subscription: backlog
         joined = max(joined, arrival)
 
@@ -165,7 +165,7 @@ settle():                               # a stall is one observation
         fold(stall.bucket); fold(nothing) min(stall.span, IDLE_MAX) times; close it
 
 backlog(arrival):                       # a backlog group skipped unread arrived
-    if not first observation and open:
+    if open:                            # before the first observation too: it may land later
         joined = max(joined, arrival)
 
 end():                                  # a declared end precedes the next observation
@@ -586,6 +586,13 @@ interval in progress and any open stall, folds into the continued histogram as
 if that interval closed at the switch, judged by the outgoing track's join: a switch most often follows an outage,
 and would otherwise drop the outage's one observation.
 
+A subscription the viewer stops and starts again on the same path, as a pause or
+a hidden tab does, continues the same way. The stop says nothing about the path,
+as a [declared silence](#declared-silence) says nothing about it. Starting over
+would give the first outage after the resume a tenth of the histogram, so one
+late flush would hold the target near its own lateness for a half-life. A
+continued histogram gives that outage only `1 - FORGET`.
+
 ## At the speaker
 
 Audio is placed on the clock where it is heard, not where it is rendered. The
@@ -687,7 +694,7 @@ that interval is [stalled](#one-observation-per-stall), whose stall owns them.
 the work: after 1024 folds the retained weight is about 2e-8, so the cap changes
 no output an `f64` can represent.
 
-A receiver coming back from a pause is not cold: the evidence that survived
+A subscription whose arrivals stop and come back is not cold: the evidence that survived
 keeps decaying at the base rate. Only the weight the prior regained is replaced
 quickly, the same way it is at cold start, since it stands for no evidence at
 all.
@@ -933,10 +940,12 @@ keeps three numbers: `owed`, the playhead movement the pace asked for that no
 splice took yet; its `direction`; and an `allowance`, which starts at `span`.
 
 At each hop boundary, before anything else, the allowance refills by
-`CAP * hop`, up to `span`. If the pace's sign differs from `direction`, it
-becomes the direction and `owed` resets to zero. A hold returns no splice.
-Otherwise `owed` adds `pace * hop`, clamped to ±`span`, and a splice is tried
-once `direction * owed >= hop`, or at once when urgent. The shift's range is
+`CAP * hop`, up to `span`. A hold returns no splice and keeps `owed`, so a lag
+flickering across half a hop, as clock readings jitter, still adds up to one.
+Otherwise, if the pace's sign differs from `direction`, it becomes the
+direction and `owed` resets to zero; then `owed` adds `pace * hop`, clamped
+to ±`span`, and a splice is tried once `direction * owed >= hop`, or at once
+when urgent. The shift's range is
 the decision's `[low, high]`, within ±`floor(allowance)`, at least `-head` (the
 history held) and at most what is held past the playhead less a hop; when not
 urgent, also within a hop of `owed`, `[ceil(owed) - hop, floor(owed) + hop]`.

@@ -51,6 +51,11 @@ type Queued = {
 export type DecoderInput = {
 	// Whether to download the audio track. Defaults to true.
 	enabled: Getter<boolean>;
+	/**
+	 * Delivery priority of the audio track against the connection's other subscriptions, in
+	 * `-128..=127` with higher sent first. Defaults to `Catalog.PRIORITY.audio`.
+	 */
+	priority: Getter<number>;
 };
 
 /** Constructor properties for {@link Decoder}. */
@@ -150,7 +155,9 @@ type Consumed = { path: Moq.Path.Valid; codec: string; consumer: Container.Consu
 
 // What the decoder does with the selected rendition. Only a running rendition counts a stall.
 type Phase =
-	| { kind: "stopped" }
+	// Not decoding. A stop keeps the last consumer, so a rendition resumed after a pause or a mute
+	// continues its estimate: the listener's stop says nothing about the path.
+	| { kind: "stopped"; consumer?: Consumed }
 	// Decoding the rendition at `key` into the ring, which an underrun or a stall is counted against.
 	| { kind: "running"; key: Key; consumer?: Consumed }
 	// The source failed to decode, and stays failed until another source is selected.
@@ -211,7 +218,7 @@ export class Decoder {
 	// The container consumer's arrival estimate, unset while nothing is subscribed.
 	#measured = new Signal<Duration | undefined>(undefined);
 
-	// The subscription's max delay: the shared budget, raised to the delay plus the estimator's ceiling.
+	// The subscription's live join max: the shared budget, raised to the delay plus the estimator's ceiling.
 	#subscribeMaxDelay = new Signal<Duration>(Duration.ZERO);
 	// The subscription's min delay: the playout delay plus the warmup, where the publisher starts a
 	// live join.
@@ -221,7 +228,7 @@ export class Decoder {
 	#readMaxDelay = new Signal<Duration>(Duration.ZERO);
 	// The container consumer's delay: the playout delay to start at and the shared budget. Its warmup
 	// reaches the start further back, to the media the decoder primes on.
-	#delay = new Signal<Moq.Track.Delay>({});
+	#delay = new Signal<Container.Delay>({});
 
 	// The codec's frame duration: the catalog constant, refined by each frame's own duration.
 	#frame = new Signal<Duration | undefined>(undefined);
@@ -229,8 +236,8 @@ export class Decoder {
 	// Which subscription the ring's buffered samples came from. See #runDecoder.
 	#handover = new Handover();
 
-	// The broadcast instance the ring's timeline belongs to. See #runDecoder.
-	#instance?: Moq.Broadcast.Consumer["closed"];
+	// The broadcast identity the ring's timeline belongs to. See #runDecoder.
+	#stream?: Moq.Broadcast.Consumer["closed"];
 
 	#signals = new Effect();
 	#phase = new Signal<Phase>({ kind: "stopped" });
@@ -245,6 +252,7 @@ export class Decoder {
 	constructor(props: DecoderProps) {
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
+			priority: getter(props?.priority ?? Catalog.PRIORITY.audio),
 		};
 
 		this.source = props.source;
@@ -577,17 +585,17 @@ export class Decoder {
 		const running = effect.get(this.in.enabled) && !effect.get(this.sync.out.instant);
 		const broadcast = effect.get(this.source.in.broadcast);
 		const track = effect.get(this.source.out.track);
-		const identity = effect.get(this.#identity);
+		const playback = effect.get(this.#identity);
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source
 		// broadcast instead of the catalog's own broadcast. A stopped decoder resolves it only to
 		// tell whether a failure's source is still selected.
 		const phase = this.#phase.peek();
 		const active =
-			broadcast && track && identity && (running || phase.kind === "failed")
-				? broadcast.relativeBroadcast(effect, identity.broadcast, identity.instance)
+			broadcast && track && playback && (running || phase.kind === "failed")
+				? broadcast.relativeBroadcast(effect, playback.broadcast)
 				: undefined;
-		const key = identity && JSON.stringify(identity);
+		const key = playback && JSON.stringify(playback);
 
 		// A failure belongs to its source: selecting another clears it, even while muted or paused.
 		if (phase.kind === "failed") {
@@ -599,21 +607,21 @@ export class Decoder {
 		}
 
 		// A source that already failed waits for another.
-		if (!running || !broadcast || !track || !identity || !active || !key || this.#phase.peek().kind === "failed") {
+		if (!running || !broadcast || !track || !playback || !active || !key || this.#phase.peek().kind === "failed") {
 			this.#retire();
 			return;
 		}
 
-		const config = identity.decoder;
+		const config = playback.decoder;
 
 		// Closing this effect releases both its container reader and track subscription.
 		const failure = new Signal<Error | undefined>(undefined);
 		const rendition: Key = { path: broadcast.in.name.peek(), id: track };
-		// A swap keeps the outgoing consumer, whose estimate the replacement may continue.
+		// A swap or a resume keeps the outgoing consumer, whose estimate the replacement may continue.
 		this.#phase.set({
 			kind: "running",
 			key: rendition,
-			consumer: phase.kind === "running" ? phase.consumer : undefined,
+			consumer: phase.kind === "failed" ? undefined : phase.consumer,
 		});
 		let attempt: Effect | undefined;
 		effect.run((inner) => {
@@ -632,18 +640,18 @@ export class Decoder {
 
 		// Another broadcast (a new name, or a republish) brings its own timeline, which a ring and a
 		// clock anchored on the previous one would discard as already played.
-		// Every handle to one instance shares `closed`, so it identifies the instance where the
+		// Every handle to one identity shares `closed`, so it identifies the identity where the
 		// handle itself does not.
-		if (this.#instance !== undefined && this.#instance !== active.closed) {
+		if (this.#stream !== undefined && this.#stream !== active.closed) {
 			this.sync.reset();
 			this.reset();
-		} else if (this.#instance !== undefined && phase.kind === "stopped") {
+		} else if (this.#stream !== undefined && phase.kind === "stopped") {
 			// The picture returns at the live edge. Re-join audio to that clock immediately,
 			// rather than stretching the retained ring's lag back over several seconds. A
 			// running rendition swap keeps its seamless handover.
 			this.reset();
 		}
-		this.#instance = active.closed;
+		this.#stream = active.closed;
 
 		// The ring outlives this effect (it's keyed on the sample rate, channel count, and mode), so a
 		// replacement subscription on the same broadcast (a rendition swap, or a fallback that stays
@@ -658,16 +666,16 @@ export class Decoder {
 			run.cleanup(() => this.#finish.set(undefined));
 			const sub = subscribeMedia(run, {
 				broadcast: active,
-				track: Catalog.track(track, identity),
-				priority: Catalog.PRIORITY.audio,
+				track: Catalog.track(track, playback),
+				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#subscribeMaxDelay], (min, max) => ({ min, max })),
 			});
 			// A second subscription to the same track, read in key order, delivers the audio; `sub`
 			// only feeds the arrival estimate. Both share one upstream request, at the wider budget.
 			const read = subscribeMedia(run, {
 				broadcast: active,
-				track: Catalog.track(track, identity),
-				priority: Catalog.PRIORITY.audio,
+				track: Catalog.track(track, playback),
+				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#readMaxDelay], (min, max) => ({ min, max })),
 			});
 			if (!sub || !read) {
@@ -699,7 +707,13 @@ export class Decoder {
 				.asMicros(),
 		);
 		const format =
-			config.container.kind === "loc" ? new Container.Loc.Format("audio") : new Container.Legacy.Format(config);
+			config.container.kind === "loc"
+				? new Container.Loc.Format("audio")
+				: config.container.kind === "raw"
+					? new Container.Raw.Format(config)
+					: config.container.kind === "cts"
+						? new Container.Cts.Format(config)
+						: new Container.Legacy.Format(config);
 		// Create consumer with slightly less latency than the render worklet to avoid underflowing.
 		// TODO include JITTER_UNDERHEAD
 		const { consumer, read } = this.#consume(effect, sub, format, { config, path, ordered });
@@ -1038,8 +1052,9 @@ export class Decoder {
 	// Leave the running phase, failed or stopped; a stop keeps an earlier failure. No consumer
 	// replaces the outgoing one, so its estimate stops holding the buffer open.
 	#retire(failure?: Failure): void {
+		const phase = this.#phase.peek();
 		if (failure) this.#phase.set({ kind: "failed", failure });
-		else if (this.#phase.peek().kind === "running") this.#phase.set({ kind: "stopped" });
+		else if (phase.kind === "running") this.#phase.set({ kind: "stopped", consumer: phase.consumer });
 		this.#measured.set(undefined);
 		// Its arrivals stop holding the clock's reference.
 		this.#track.reset();
@@ -1091,7 +1106,7 @@ export class Decoder {
 		try {
 			landed = this.#place(sample);
 		} finally {
-			if (!preroll) this.#ring.peek()?.decoded(decoded, landed);
+			if (!preroll) this.#ring.peek()?.decoded(decoded, landed === undefined ? undefined : this.#terminal.delay);
 		}
 		return landed;
 	}

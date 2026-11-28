@@ -3,7 +3,6 @@ package moq
 import (
 	"context"
 	"iter"
-	"time"
 
 	ffi "moq.dev/moq-ffi/moq"
 	"moq.dev/moq/internal/bridge"
@@ -122,6 +121,8 @@ func (r *TrackRequest) Requests() (*TrackRequests, error) {
 }
 
 // Accept accepts the request as a raw track. For media, pass the request as media.Requested to an importer constructor.
+// A track asked for again, because its producer was closed while read, must be accepted with
+// the info it was published with: another ends the track, and the producer's writes fail.
 func (r *TrackRequest) Accept(info *TrackInfo) (*TrackProducer, error) {
 	ffiInfo, err := trackInfoFFI(info)
 	if err != nil {
@@ -139,7 +140,8 @@ func (r *TrackRequest) Reject(errorCode uint16) error {
 	return r.inner.Reject(errorCode)
 }
 
-// TrackDemand watches the group a published track's subscribers want next.
+// TrackDemand watches whether a published track has subscribers, and when they
+// ask for a new group.
 //
 // It is weak: holding it neither keeps the track open nor locks the producer, so
 // a wait can park here while the producer keeps publishing. Waits return
@@ -153,17 +155,26 @@ func (d *TrackDemand) Name() string {
 	return d.inner.Name()
 }
 
-// Wanted is the group subscribers want next, or nil while nobody subscribes. A
-// value past the newest group asks for a new group now, typically a keyframe.
-func (d *TrackDemand) Wanted() *uint64 {
+// Wanted reports whether anyone consumes the track: a subscription, fetch, or a
+// group one of them is still reading.
+func (d *TrackDemand) Wanted() bool {
 	return d.inner.Wanted()
 }
 
 // WantedChanged blocks until Wanted changes and returns it. The first call returns at once.
-// End a track nobody wants with TrackProducer.AbortUnwanted, which keeps it for a
-// reader that joined since.
-func (d *TrackDemand) WantedChanged(ctx context.Context) (*uint64, error) {
+// End a track nobody wants by closing its producer once this returns false: a
+// reader that joined since is served by the next request for the track while a request handler is live.
+func (d *TrackDemand) WantedChanged(ctx context.Context) (bool, error) {
 	return d.inner.WantedChanged(ctx)
+}
+
+// Refresh blocks until a subscriber asks for a new group: the first group of a
+// track with none, or a join judged by the track's TrackRefresh once its interval
+// passed. It returns at once while the request is pending, and the next group
+// written answers it, so loop: wait here, then write a group that starts with a
+// keyframe or a snapshot.
+func (d *TrackDemand) Refresh(ctx context.Context) error {
+	return d.inner.Refresh(ctx)
 }
 
 // TrackProducer writes arbitrary byte payloads with no codec required.
@@ -232,14 +243,10 @@ func (t *TrackProducer) Abort(errorCode uint16) error {
 	return t.inner.Abort(errorCode)
 }
 
-// AbortUnwanted closes the track with an application error code, but only while
-// nobody wants it: call it once TrackDemand.WantedChanged returns nil. It returns
-// true once the track is closed, and false, leaving the track open, when a reader
-// joined since; keep serving and wait for the next nil on a fresh Demand():
-// one that already returned nil misses a reader that came and went, and waits on.
-func (t *TrackProducer) AbortUnwanted(errorCode uint16) (bool, error) {
-	return t.inner.AbortUnwanted(errorCode)
-}
+// Close releases the producer on the calling goroutine without finishing its track: a
+// track nobody wants ends cleanly, and a reader that joined since is served by the next
+// request for it while a request handler is live. The producer is unusable afterwards.
+func (t *TrackProducer) Close() { t.inner.Destroy() }
 
 // Consume reads directly from this producer's track. subscription tunes delivery
 // (delivery priority, group range); pass nil for defaults.
@@ -307,6 +314,12 @@ func (g *GroupProducer) Finish() error {
 	return g.inner.Finish()
 }
 
+// FinishAt marks the group complete with its exclusive end in the track's timescale.
+// No other group may start before end. The handle remains so Abort can still run.
+func (g *GroupProducer) FinishAt(end uint64) error {
+	return g.inner.FinishAt(end)
+}
+
 // Abort terminates the group with an application error code.
 func (g *GroupProducer) Abort(errorCode uint16) error {
 	return g.inner.Abort(errorCode)
@@ -362,12 +375,6 @@ func (f *Fill) End() uint64 {
 // Priority is the most urgent delivery priority among the readers waiting on it.
 func (f *Fill) Priority() int8 {
 	return f.inner.Priority()
-}
-
-// MaxDelay is the most tolerant age budget among its readers, or nil for the
-// publisher's max age alone.
-func (f *Fill) MaxDelay() *time.Duration {
-	return f.inner.MaxDelay()
 }
 
 // Order is which end to fill first.

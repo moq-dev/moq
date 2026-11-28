@@ -15,7 +15,7 @@ export namespace Announce {
 		get synced(): Signals.Getter<boolean>;
 	}
 	export type Event = {
-		kind: "present" | "unavailable" | "available" | "absent" | "offline";
+		kind: "present" | "absent";
 	} & Announce.Announce;
 	export interface Options {
 		covering?: boolean;
@@ -35,8 +35,8 @@ export namespace Auth {
 	}
 	export interface Grant {
 		expires?: Clock.Wall;
-		publish: Path.Patterns;
-		subscribe: Path.Patterns;
+		publish: Path.Prefixes;
+		subscribe: Path.Prefixes;
 	}
 	export class Handle {
 		constructor();
@@ -91,7 +91,8 @@ export namespace Broadcast {
 		close(): void;
 		get closed(): Signals.GetPromise<null>;
 		datagrams(name: string): Datagram.Consumer;
-		get instance(): Instance.Valid | undefined;
+		get identity(): Identity.Valid | undefined;
+		meta(name: string): Meta.Consumer;
 		get path(): Path.Valid;
 		track(name: string): Track.Consumer;
 		tracks(): Broadcast.Tracks;
@@ -108,8 +109,8 @@ export namespace Broadcast {
 		close(): void;
 		get closed(): Signals.GetPromise<null>;
 		consume(): Broadcast.Consumer;
-		createDatagrams(name: string, info?: Partial<Datagram.Info>): Datagram.Producer;
-		createTrack(name: string, info?: Track.InfoInit): Track.Producer;
+		createDatagrams(name: string, info?: Partial<Datagram.Info>): Datagram.Producer | undefined;
+		createTrack(name: string, info?: Track.InfoInit): Track.Producer | undefined;
 		removeTrack(name: string): void;
 		track(name: string): Track.Consumer;
 	}
@@ -139,7 +140,9 @@ export * as Clock from "@moq/clock";
 export namespace Connection {
 	export interface AcceptProps {
 		consume?: Origin.Producer;
+		cost?: Origin.Cost;
 		implementation?: string;
+		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration;
@@ -161,17 +164,32 @@ export namespace Connection {
 	export interface ConnectProps {
 		auth?: Auth.Handle;
 		consume?: Origin.Producer;
+		cost?: Origin.Cost;
 		implementation?: string;
+		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration;
 		tokens?: readonly string[];
 		transport?: WebTransport;
 		url: URL;
+		urlAuth?: boolean;
 		versions?: readonly string[];
 		viewers?: Bandwidth.Viewers;
 		websocket?: Connection.WebSocketProps;
 		webtransport?: Connection.WebTransportProps;
+	}
+	export class Dial {
+		fail(err: Error): void;
+		readonly failure?: Error;
+		present(tokens: readonly string[]): void;
+		readonly signal: AbortSignal;
+		readonly url: URL;
+	}
+	export let Dials: typeof Connection.Dials;
+	export class Dials {
+		constructor();
+		next(): Promise<Connection.Dial | undefined>;
 	}
 	export interface Goaway {
 		readonly timeout?: Clock.Duration;
@@ -181,6 +199,11 @@ export namespace Connection {
 		handover?: Clock.Duration;
 		redirect?: Connection.Redirect;
 	}
+	export interface KeepAlive {
+		hard: Clock.Duration;
+		soft: Clock.Duration;
+	}
+	export type Liveness = "live" | "stale";
 	export interface Probe {
 		estimatedRecvRate?: number;
 		rtt?: Clock.Duration;
@@ -188,15 +211,18 @@ export namespace Connection {
 	export interface Props {
 		backoff?: Connection.Backoff;
 		consume?: Origin.Producer;
+		cost?: Origin.Cost;
 		enabled?: boolean | Signals.Signal<boolean>;
 		goaway?: Connection.Handover;
+		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		share?: boolean;
 		signal?: never;
 		timeout?: Clock.Duration;
-		tokens?: readonly string[] | Signals.Signal<readonly string[]>;
+		tokens?: readonly string[] | Signals.Signal<readonly string[]> | Connection.Dials;
 		transport?: never;
 		url?: URL | Signals.Signal<URL | undefined>;
+		urlAuth?: boolean;
 		versions?: readonly string[] | Signals.Signal<readonly string[] | undefined>;
 		websocket?: Connection.WebSocketProps;
 		webtransport?: Connection.WebTransportProps;
@@ -204,11 +230,12 @@ export namespace Connection {
 	export type Redirect = "follow" | "same-host" | "ignore";
 	export interface Session {
 		abort(): void;
-		announced(scope?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+		announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
 		readonly auth: Auth.Handle;
 		close(): Promise<void>;
 		readonly closed: Signals.GetPromise<Error | null>;
 		readonly draining: Signals.GetPromise<Connection.Goaway>;
+		readonly liveness: Signals.Getter<Connection.Liveness> | undefined;
 		readonly peerImplementation: Promise<string | undefined>;
 		readonly probe: Signals.Getter<Connection.Probe>;
 		stats(): Promise<Connection.Stats>;
@@ -232,6 +259,7 @@ export namespace Connection {
 	export interface WebSocketProps {
 		delay?: Clock.Duration;
 		enabled?: boolean;
+		idleTimeout?: Clock.Duration | null;
 		maxStreams?: number;
 		receiveWindow?: number;
 		streamReceiveWindow?: number;
@@ -247,7 +275,7 @@ export class Connection {
 	constructor(props?: Connection.Props);
 	static readonly accept: ({ ... }: Connection.AcceptProps) => Promise<Connection.Session>;
 	readonly allocator: Signals.Getter<Bandwidth.Handle | undefined>;
-	announced(scope?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+	announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
 	answered(): Promise<void>;
 	readonly auth: Signals.Getter<Auth.Handle | undefined>;
 	static readonly certificateHash: (cert: string | BufferSource) => Promise<Uint8Array<ArrayBuffer>>;
@@ -257,7 +285,9 @@ export class Connection {
 	static readonly connect: (props: Connection.ConnectProps) => Promise<Connection.Session>;
 	enabled: Signals.Signal<boolean>;
 	readonly error: Signals.Getter<Error | undefined>;
+	readonly failure: Signals.Getter<Error | undefined>;
 	static readonly isWebTransportSupported: () => boolean;
+	readonly liveness: Signals.Getter<Connection.Liveness | undefined>;
 	readonly origin: Signals.Getter<Origin.Table | undefined>;
 	readonly probe: Signals.Getter<Connection.Probe | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
@@ -445,19 +475,39 @@ export namespace Group {
 	}
 }
 
-export namespace Instance {
+export namespace Identity {
 	export interface Minted {
 		get text(): string;
 		toString(): string;
 	}
 	export type Named = string & {
-		readonly _brand: "instance";
+		readonly _brand: "identity";
 	};
-	export type Valid = Instance.Named | Instance.Minted;
-	export function isMinted(instance: Instance.Valid): instance is Instance.Minted;
-	export function parse(text: string): Instance.Named;
-	export function random(): Instance.Named;
-	export function text(instance: Instance.Valid): string;
+	export type Valid = Identity.Named | Identity.Minted;
+	export function isMinted(identity: Identity.Valid): identity is Identity.Minted;
+	export function parse(text: string): Identity.Named;
+	export function random(): Identity.Named;
+	export function text(identity: Identity.Valid): string;
+}
+
+export namespace Meta {
+	export class Consumer {
+		readonly name: string;
+		subscribe(options?: Track.Subscription): Meta.Subscriber;
+	}
+	export class Group {
+		close(): void;
+		get index(): number;
+		nextHeader(): Promise<Frame.Info | undefined>;
+		readonly start: bigint;
+	}
+	export class Subscriber {
+		close(abort?: Error): void;
+		finished(): Promise<Track.Position>;
+		info(): Promise<Track.Info>;
+		recvGroup(): Promise<Meta.Group | undefined>;
+		update(options: Track.Subscription): void;
+	}
 }
 
 export namespace Origin {
@@ -466,14 +516,14 @@ export namespace Origin {
 		announce(): void;
 		get announced(): boolean;
 		close(): void;
-		get instance(): Instance.Valid;
+		get identity(): Identity.Valid;
 		requested(): AsyncIterableIterator<Origin.Request>;
 		setAuth(auth?: Auth.Credential): void;
 		setCost(cost: Origin.Cost): void;
 		withdraw(): void;
 	}
 	export class Consumer implements Origin.Reader {
-		announced(scope?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+		announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
 		get closed(): Signals.GetPromise<Error | null>;
 		get discovery(): Signals.Getter<boolean | undefined>;
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
@@ -481,7 +531,7 @@ export namespace Origin {
 	}
 	export type Cost = bigint;
 	export interface FollowOptions {
-		instance?: Instance.Valid;
+		identity?: Identity.Valid;
 	}
 	export class Following {
 		readonly active: Signals.Getter<Broadcast.Consumer | undefined>;
@@ -491,7 +541,7 @@ export namespace Origin {
 	}
 	export class Producer implements Origin.Table {
 		constructor();
-		announced(scope?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+		announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
 		claim(prefix: Path.Valid, options?: Origin.RouteOptions): Origin.Claim;
 		close(abort?: Error): void;
 		get closed(): Signals.GetPromise<Error | null>;
@@ -500,10 +550,11 @@ export namespace Origin {
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
 		route(path: Path.Valid, options?: Origin.RouteOptions): Origin.Route;
-		scope(root: Path.Valid, patterns: Path.Patterns): Origin.Producer;
+		scope(root: Path.Valid, prefixes: Path.Prefixes): Origin.Producer;
+		withPriority(priority: number): Origin.Producer;
 	}
 	export interface Reader {
-		announced(scope?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+		announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
 		readonly closed: Signals.GetPromise<Error | null>;
 		readonly discovery: Signals.Getter<boolean | undefined>;
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
@@ -514,9 +565,10 @@ export namespace Origin {
 		reject(err: Error): void;
 		route(options?: Origin.RouteOptions): Origin.Route;
 		serve(source: Broadcast.Producer | Broadcast.Consumer): void;
+		unwanted(): Promise<void>;
 	}
 	export interface RequestOptions {
-		instance?: Instance.Valid;
+		identity?: Identity.Valid;
 	}
 	export class Requesting {
 		readonly active: Signals.Getter<Broadcast.Consumer | undefined>;
@@ -531,7 +583,7 @@ export namespace Origin {
 		get announced(): boolean;
 		readonly broadcast: Broadcast.Producer;
 		close(): void;
-		get instance(): Instance.Valid;
+		get identity(): Identity.Valid;
 		setAuth(auth?: Auth.Credential): void;
 		setCost(cost: Origin.Cost): void;
 		withdraw(): void;
@@ -539,15 +591,15 @@ export namespace Origin {
 	export interface RouteInfo {
 		readonly available: boolean;
 		readonly cost: Origin.Cost;
-		readonly instance?: Instance.Valid;
+		readonly identity?: Identity.Valid;
 	}
 	export interface RouteOptions {
 		auth?: Auth.Credential;
 		cost?: Origin.Cost;
 		hidden?: boolean;
-		instance?: {
+		identity?: {
 			epoch: bigint;
-			id: Instance.Valid;
+			id: Identity.Valid;
 		};
 	}
 	export interface Table extends Origin.Reader {
@@ -558,8 +610,11 @@ export namespace Origin {
 
 export namespace Path {
 	export { InvalidPattern } from "@moq/pattern";
+	export { InvalidPrefix } from "@moq/pattern";
 	export { Pattern } from "@moq/pattern";
 	export { Patterns } from "@moq/pattern";
+	export { Prefix } from "@moq/pattern";
+	export { Prefixes } from "@moq/pattern";
 	export type Relative = string & {
 		__brand: "Relative";
 	};
@@ -617,6 +672,7 @@ export const StreamCode: ((code: number) => StreamCode) & {
 	readonly NotFound: StreamCode;
 	readonly Old: StreamCode;
 	readonly SessionClosed: StreamCode;
+	readonly Skip: StreamCode;
 	readonly TimestampMismatch: StreamCode;
 	readonly TooFarBehind: StreamCode;
 	readonly Unauthorized: StreamCode;
@@ -659,13 +715,6 @@ export interface Timed<T> {
 }
 
 export namespace Track {
-	export type Anchor = {
-		relative: bigint;
-		time?: never;
-	} | {
-		relative?: never;
-		time: bigint;
-	};
 	export type Bound = {
 		excluded?: never;
 		included: bigint;
@@ -680,30 +729,24 @@ export namespace Track {
 		readonly name: string;
 		subscribe(options?: Track.Subscription): Track.Subscriber;
 	}
-	export interface Delay {
-		max?: Clock.Duration | null;
-		min?: Clock.Duration | null;
-	}
 	export class Demand {
 		get closed(): Signals.GetPromise<Error | null>;
 		readonly name: string;
-		get wanted(): Signals.Getter<bigint | undefined>;
+		get refresh(): Signals.Getter<boolean>;
+		get wanted(): Signals.Getter<boolean>;
 	}
 	export interface FetchGroupOptions {
-		maxDelay?: Clock.Duration;
 		priority?: number;
 		signal?: AbortSignal;
 	}
-	export type Fill = Track.FillGroups | Track.FillLookup;
 	export class FillGroups {
 		[Symbol.dispose](): void;
-		accept(start: bigint, info?: Track.Info): Group.Producer;
+		accept(start: bigint, info?: Track.Info): Group.Producer | undefined;
 		close(): void;
 		dropGroups(start: bigint, end: bigint): void;
 		readonly end: bigint;
+		readonly floor: bigint;
 		isWanted(key: bigint): boolean;
-		readonly kind: "groups";
-		get maxDelay(): Clock.Duration | null;
 		get order(): Track.Order;
 		get priority(): number;
 		refuseGroups(start: bigint, end: bigint, error: Error): void;
@@ -711,15 +754,6 @@ export namespace Track {
 		unwanted(key: bigint): Promise<void>;
 		wanted(): bigint | undefined;
 		wantedChanged(): Promise<bigint | undefined>;
-	}
-	export class FillLookup {
-		[Symbol.dispose](): void;
-		accept(start: bigint, info?: Track.Info): Group.Producer;
-		close(): void;
-		readonly kind: "lookup";
-		get maxDelay(): Clock.Duration | null;
-		get priority(): number;
-		readonly time: bigint;
 	}
 	export interface Finished {
 		abort(error: Error): void;
@@ -739,11 +773,12 @@ export namespace Track {
 		compression: Track.Compression;
 		maxAge: Clock.Duration | null;
 		priority: number;
-		refresh: number | null;
+		refresh: Track.Refresh;
 		timescale: Time.Timescale | null;
 	}
-	export interface InfoInit extends Partial<Track.Info> {
+	export interface InfoInit extends Partial<Omit<Track.Info, "refresh">> {
 		maxAge?: Clock.Duration | null;
+		refresh?: Partial<Track.Refresh>;
 	}
 	export interface InfoOptions {
 		signal?: AbortSignal;
@@ -756,8 +791,13 @@ export namespace Track {
 		error: Error;
 		group?: never;
 		kind: "gap";
+		landed?: Clock.Instant;
 		start: bigint;
 	};
+	export interface Live {
+		max?: Clock.Duration | null;
+		min: Clock.Duration | null;
+	}
 	export type Order = "ascending" | "descending";
 	export class Ordered {
 		close(abort?: Error): void;
@@ -775,6 +815,7 @@ export namespace Track {
 		} & Group.Frame | undefined>;
 		readJson(): Promise<unknown | undefined>;
 		readString(): Promise<string | undefined>;
+		refresh(options?: Track.RefreshOptions): Promise<void>;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		tryNextGroup(): Group.Consumer | undefined;
 		tryNextItem(): Track.Item | undefined;
@@ -809,15 +850,27 @@ export namespace Track {
 		writeFrame(frame: Group.Frame): void;
 	}
 	export interface Range {
-		end?: Track.Anchor;
-		start?: Track.Anchor;
+		end?: bigint;
+		order?: Track.Order;
+		priority?: number;
+		start?: Track.Start;
+	}
+	export interface Refresh {
+		interval: Clock.Duration | null;
+		ratio: number | null;
+	}
+	export interface RefreshOptions {
+		signal?: AbortSignal;
 	}
 	export class Requests {
 		[Symbol.dispose](): void;
 		close(): void;
 		get name(): string;
-		requestedFill(): Promise<Track.Fill | undefined>;
+		requestedFill(): Promise<Track.FillGroups | undefined>;
 	}
+	export type Start = bigint | {
+		live: Track.Live;
+	};
 	export class Subscriber {
 		close(abort?: Error): void;
 		get closed(): Signals.GetPromise<Error | null>;
@@ -827,10 +880,9 @@ export namespace Track {
 		isSkipped(start: bigint, end: bigint): boolean;
 		largest(): Promise<Track.Position | undefined>;
 		readonly name: string;
-		nextInRange(from: bigint): bigint | undefined;
 		ordered(): Track.Ordered;
 		recvGroup(): Promise<Group.Consumer | undefined>;
-		start(): Promise<bigint | undefined>;
+		refresh(options?: Track.RefreshOptions): Promise<void>;
 		get subscription(): Signals.Getter<Track.Subscription | undefined>;
 		update(options: Track.Subscription): void;
 		withRange(groups: Track.Groups): this;
@@ -839,9 +891,6 @@ export namespace Track {
 		default(): Track.Subscription;
 	};
 	export interface Subscription {
-		delay?: Track.Delay;
-		order?: Track.Order;
-		priority?: number;
 		ranges?: Track.Range[];
 	}
 	export function rescale(info: {

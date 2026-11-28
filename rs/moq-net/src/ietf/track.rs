@@ -176,7 +176,7 @@ mod tests {
 		assert_eq!(decoded.track_name, "video");
 	}
 
-	const ALL: [Version; 3] = [Version::Draft18, Version::Draft20, Version::Draft22];
+	const ALL: [Version; 4] = [Version::Draft18, Version::Draft20, Version::Draft22, Version::Draft23];
 
 	/// INCLUDE_PROPERTIES only exists from draft-22, so the opt-out is dropped before it,
 	/// and the default (1) is never written.
@@ -204,18 +204,18 @@ mod tests {
 	/// Properties.
 	#[test]
 	fn test_track_status_ok_round_trip() {
-		let properties = Properties {
-			unknown: Default::default(),
-			dynamic_groups: false,
-			compress: false,
-			max_cache_duration: Some(std::time::Duration::from_secs(30)),
-			timescale: Some(crate::Timescale::MILLI),
-			priority: Some(7),
-			group_order: Some(GroupOrder::Descending),
-		};
 		let largest = Some(Location { group: 5, object: 2 });
 
 		for version in ALL {
+			let properties = Properties {
+				unknown: Default::default(),
+				dynamic_groups: false,
+				compress: false,
+				max_cache_duration: Some(std::time::Duration::from_secs(30)),
+				timescale: Some(crate::Timescale::MILLI),
+				priority: Some(7),
+				group_order: Some(GroupOrder::Descending),
+			};
 			let msg = TrackStatusOk {
 				largest,
 				properties: properties.clone(),

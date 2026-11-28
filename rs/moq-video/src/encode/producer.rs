@@ -147,6 +147,9 @@ pub struct Producer {
 	ceiling_only: bool,
 	/// The soonest a resume at the ceiling that failed is tried again, a grant's retry step later.
 	resume_retry: Option<kio::clock::Instant>,
+	/// Whether the grant is being followed with nothing written, so a resume re-enables the rung
+	/// without opening an encoder nobody would feed.
+	unwritten: bool,
 }
 
 impl Producer {
@@ -160,8 +163,58 @@ impl Producer {
 		catalog: moq_mux::catalog::Producer<E>,
 		options: Options,
 	) -> Result<Self, Error> {
+		let name = options.track.clone();
+		let codec = options.config.codec;
+		Self::open_on(catalog, options, |info| match name {
+			Some(name) => Ok(broadcast.create_track(name, info).ok_or(moq_net::Error::Duplicate)?),
+			None => Ok(broadcast.unique_track(suffix(codec), info)),
+		})
+		.await
+	}
+
+	/// Open the encoder and publish the track a subscriber's `request` asks for, registering its
+	/// rendition in `catalog` immediately, as [`new`](Self::new) does.
+	///
+	/// This is how an on-demand publisher serves a track asked for again after its last producer
+	/// dropped while read: serve it with the options it was first published with. Its readers
+	/// hold the track info they set, so options that change it (such as the priority a
+	/// [`lower`](Options::lower) rung sets) end the track with
+	/// [`MalformedTrack`](moq_net::Error::MalformedTrack) and fail here. Nothing checks the rest: its
+	/// readers also decode with the codec settings they were first given, so keep those too. The
+	/// request names the track, so [`Options::track`] must be `None`. A config this machine can't
+	/// encode rejects the request with [`NotFound`](moq_net::Error::NotFound), and a
+	/// rendition the catalog refuses ends the accepted track with it.
+	pub async fn requested<E: CatalogExt>(
+		request: moq_net::track::Request,
+		catalog: moq_mux::catalog::Producer<E>,
+		options: Options,
+	) -> Result<Self, Error> {
+		let mut request = Some(request);
+		let opened = match options.track {
+			Some(_) => Err(Error::UnsupportedConfig("a requested track is already named".into())),
+			None => {
+				Self::open_on(catalog, options, |info| {
+					Ok(accepted(request.take().expect("accepted once"), info)?)
+				})
+				.await
+			}
+		};
+		// Not accepted: the subscribers waiting on it learn it won't be served. `NotFound`, not
+		// `Unsupported`, which moq-lite sends as a retryable `Internal`, so a relay would ask again.
+		if let (Err(_), Some(request)) = (&opened, request) {
+			request.reject(moq_net::Error::NotFound);
+		}
+		opened
+	}
+
+	/// Open the encoder and publish it on the track `create` makes from its info.
+	async fn open_on<E: CatalogExt>(
+		catalog: moq_mux::catalog::Producer<E>,
+		options: Options,
+		create: impl FnOnce(moq_net::track::Info) -> Result<moq_net::track::Producer, Error>,
+	) -> Result<Self, Error> {
 		let Options {
-			track,
+			track: _,
 			config,
 			bandwidth,
 			lower,
@@ -185,11 +238,7 @@ impl Producer {
 		let priority = lower
 			.as_ref()
 			.map_or(hang::catalog::PRIORITY.video, |lower| lower.priority.saturating_sub(1));
-		let info = catalog.track_info(priority);
-		let track = match track {
-			Some(name) => broadcast.create_track(name, info)?,
-			None => broadcast.unique_track(suffix(config.codec), info)?,
-		};
+		let track = create(catalog.track_info(priority))?;
 		let mut producer = Self::with_track(track, &catalog, config, rendition, bandwidth, lower)?;
 		producer.encoding = Encoding::Open(sink);
 		Ok(producer)
@@ -206,11 +255,21 @@ impl Producer {
 		lower: Option<Rung>,
 	) -> Result<Self, Error> {
 		let priority = track.info().priority;
-		let publisher = Publisher::new(
+		// Held to end the track if the catalog refuses the rendition, so a subscriber already
+		// waiting on it learns that rather than reading a drop.
+		let held = track.clone();
+		let publisher = match Publisher::new(
 			track,
 			catalog.reserve().with_interval(config.effective_join()),
 			rendition,
-		)?;
+		) {
+			Ok(publisher) => publisher,
+			Err(err) => {
+				let _ = held.abort(moq_net::Error::NotFound);
+				return Err(err);
+			}
+		};
+		drop(held);
 		let ceiling = config.resolved_bitrate();
 		config.bitrate = Some(ceiling);
 		let demand = publisher.demand();
@@ -233,6 +292,7 @@ impl Producer {
 			marked: false,
 			ceiling_only: false,
 			resume_retry: None,
+			unwritten: false,
 		})
 	}
 
@@ -280,8 +340,9 @@ impl Producer {
 		self.follow().await;
 		if let Encoding::Idle = self.encoding {
 			let wanted = self.bitrate().unwrap_or(*self.ceiling.read());
-			let sink = self.reopen(wanted).await?;
-			self.encoding = Encoding::Open(sink);
+			if let Some(sink) = self.reopen(wanted).await? {
+				self.encoding = Encoding::Open(sink);
+			}
 		}
 		let Encoding::Open(sink) = &mut self.encoding else {
 			return Ok(());
@@ -342,15 +403,7 @@ impl Producer {
 	/// resumes opens a group with a keyframe from a fresh one. Errors when the drain fails, after
 	/// the break is marked anyway: only those last frames are lost.
 	pub async fn discontinuity(&mut self) -> Result<(), Error> {
-		let drained = match std::mem::replace(&mut self.encoding, Encoding::Idle) {
-			Encoding::Open(sink) => self.drain(sink).await,
-			Encoding::Idle => Ok(()),
-			// Stays disabled, so what is written is still dropped until the grant resumes it.
-			Encoding::Disabled => {
-				self.encoding = Encoding::Disabled;
-				Ok(())
-			}
-		};
+		let drained = self.close().await;
 		self.mark()?;
 		drained
 	}
@@ -399,34 +452,18 @@ impl Producer {
 	pub fn abort(self, err: moq_net::Error) {
 		self.publisher.abort(err);
 	}
-
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the producer back
-	/// unchanged when a reader does.
-	///
-	/// This is how an on-demand publisher ends a track once its [`demand`](Self::demand) reports
-	/// nobody wants it: dropping or aborting it instead fails a reader that joined in between.
-	/// See [`moq_net::track::Producer::abort_unwanted`].
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the producer back to keep serving without allocating on an idle check"
-	)]
-	pub fn abort_unwanted(self, err: moq_net::Error) -> Result<(), Self> {
-		self.publisher
-			.abort_unwanted(err)
-			.map_err(|publisher| Self { publisher, ..self })
-	}
 }
 
-/// What the capture driver needs beyond the public API: it opens and releases the encoder with
-/// its camera rather than on the first frame and on a drain.
+/// What the capture driver needs beyond the public API: it sizes the encoder to each camera it
+/// opens, and releases the encoder with its camera rather than on a drain.
 #[cfg(feature = "capture")]
 impl Producer {
-	/// Open an encoder for `config`, a capture's source reopened at whatever mode it negotiated.
+	/// Encode at `config` from the next frame written, for a capture's source reopened at
+	/// whatever mode it negotiated. Call it once the encoder stopped: the next write opens one.
 	///
 	/// The ceiling and its claim follow the mode, and rate control starts over from the ceiling,
-	/// since what the link did while the source was closed says little about now.
-	pub(crate) async fn open(&mut self, mut config: Config) -> Result<(), Error> {
-		let sink = Sink::open(&config).await?;
+	/// enabled, since what the link did while the source was closed says little about now.
+	pub(crate) fn configure(&mut self, mut config: Config) -> Result<(), Error> {
 		let ceiling = config.resolved_bitrate();
 		config.bitrate = Some(ceiling);
 		self.config = config;
@@ -440,11 +477,28 @@ impl Producer {
 				policy(ceiling, self.lower.as_ref()),
 			));
 		}
+		if let Encoding::Disabled = self.encoding {
+			self.publisher.set_enabled(true)?;
+		}
+		self.encoding = Encoding::Idle;
 		self.target = rate::Target::Enabled(ceiling);
 		self.watched = false;
+		// Another mode can land on another backend, which may retune where this one refused.
+		self.ceiling_only = false;
+		self.resume_retry = None;
 		self.publisher.report_bitrate(ceiling);
-		self.encoding = Encoding::Open(sink);
 		Ok(())
+	}
+
+	/// [`discontinuity`](Self::discontinuity), for a capture whose source stopped or whose viewers
+	/// left this rendition. A failed drain only logs: it costs the last frames, and the next frame
+	/// written opens a fresh encoder, so it never takes down the renditions beside this one.
+	/// Errors only when the break cannot be marked, as the track has closed.
+	pub(crate) async fn stop(&mut self) -> Result<(), Error> {
+		if let Err(err) = self.close().await {
+			tracing::warn!(track = %self.demand.name(), error = %err, "failed to drain a stopped rendition's encoder");
+		}
+		self.mark()
 	}
 
 	/// Close the encoder without draining it and mark the break, for a capture that cancelled an
@@ -477,6 +531,21 @@ impl Producer {
 		self.publisher.wanted()
 	}
 
+	/// Follow the grant with nothing written, for a rung nobody watches.
+	///
+	/// A rung the grant disabled re-enables once it is funded again, so a viewer that switched
+	/// down when it disabled can switch back; its encoder opens on the next frame written. Does
+	/// nothing for a rendition with no [`lower`](Options::lower) one, which ignores the grant
+	/// while unwatched.
+	pub(crate) async fn follow_unwritten(&mut self) {
+		if self.lower.is_none() {
+			return;
+		}
+		self.unwritten = true;
+		self.follow().await;
+		self.unwritten = false;
+	}
+
 	/// Report source frames the encoder never saw, in the catalog's stats.
 	pub(crate) fn report_skipped(&self, frames: u64) {
 		self.publisher.report_skipped(frames);
@@ -501,6 +570,19 @@ impl Producer {
 			*marked = false;
 		}
 		Ok(())
+	}
+
+	/// Drain the encoder and close it, so the next frame written opens a fresh one. A disabled
+	/// rung stays disabled, still dropping what is written until the grant resumes it.
+	async fn close(&mut self) -> Result<(), Error> {
+		match std::mem::replace(&mut self.encoding, Encoding::Idle) {
+			Encoding::Open(sink) => self.drain(sink).await,
+			Encoding::Idle => Ok(()),
+			Encoding::Disabled => {
+				self.encoding = Encoding::Disabled;
+				Ok(())
+			}
+		}
 	}
 
 	/// Flush `sink` and publish its tail, closing it.
@@ -548,7 +630,7 @@ impl Producer {
 	/// encoder that cannot retune at all costs one attempt per step while the grant moves.
 	async fn follow(&mut self) {
 		if self.lower.is_none() {
-			let watched = self.demand.wanted().is_some();
+			let watched = self.demand.wanted();
 			let rested = self.watched && !watched;
 			self.watched = watched;
 			if rested {
@@ -690,6 +772,15 @@ impl Producer {
 					self.defer_resume();
 					return Ok(());
 				}
+				// Nothing is written, so the next frame opens the encoder, which disables the rung
+				// again rather than overshoot if the backend refuses this rate.
+				if self.unwritten {
+					self.publisher.set_enabled(true)?;
+					self.target = rate::Target::Enabled(bitrate);
+					self.publisher.report_bitrate(bitrate);
+					self.encoding = Encoding::Idle;
+					return Ok(());
+				}
 				let mut sink = Sink::open(&self.config).await?;
 				if bitrate < ceiling
 					&& let Err(err) = sink.set_bitrate(bitrate).await
@@ -714,13 +805,33 @@ impl Producer {
 	/// opens. A failed open changes nothing.
 	///
 	/// One that cannot retune still opens, at the ceiling, which the grant then follows on from.
-	async fn reopen(&mut self, wanted: Rate) -> Result<Sink, Error> {
+	/// A rung whose lower rendition still serves disables instead, as a refused resume does, since
+	/// the ceiling would overshoot its grant, and from then on resumes only at its full ceiling:
+	/// `None` then.
+	async fn reopen(&mut self, wanted: Rate) -> Result<Option<Sink>, Error> {
 		let mut sink = Sink::open(&self.config).await?;
 		let ceiling = *self.ceiling.read();
 		let wanted = wanted.min(ceiling);
 		let applied = match wanted < ceiling {
 			true => match sink.set_bitrate(wanted).await {
 				Ok(()) => wanted,
+				// Only while a lower rendition still serves below this one, as the grant disables.
+				Err(err)
+					if self
+						.lower
+						.as_ref()
+						.and_then(|lower| lower.ceiling(&kio::Waiter::noop()))
+						.is_some_and(|lower| lower < ceiling) =>
+				{
+					tracing::warn!(error = %err, bitrate = wanted.as_bps(), "reopened encoder refused the funded bitrate; resuming only at the ceiling");
+					self.ceiling_only = true;
+					self.publisher.set_enabled(false)?;
+					self.target = rate::Target::Disabled;
+					self.encoding = Encoding::Disabled;
+					self.mark()?;
+					self.defer_resume();
+					return Ok(None);
+				}
 				Err(err) => {
 					tracing::warn!(error = %err, bitrate = wanted.as_bps(), "reopened encoder kept its ceiling");
 					ceiling
@@ -735,7 +846,20 @@ impl Producer {
 			grant.assume(self.target);
 		}
 		self.publisher.report_bitrate(applied);
-		Ok(sink)
+		Ok(Some(sink))
+	}
+}
+
+/// Accept `request` with `info`, failing if that ended the track, as a renewal with another
+/// info does, so nothing registers a rendition for a track that will never carry frames.
+fn accepted(
+	request: moq_net::track::Request,
+	info: moq_net::track::Info,
+) -> Result<moq_net::track::Producer, moq_net::Error> {
+	let track = request.accept(info);
+	match track.poll_closed(&kio::Waiter::noop()) {
+		Poll::Ready(Err(err)) => Err(err),
+		_ => Ok(track),
 	}
 }
 
@@ -983,6 +1107,155 @@ mod tests {
 		let _low = low.finish().await.unwrap();
 	}
 
+	/// A rung disabled under congestion whose viewers left re-enables once the grant funds it
+	/// again, with nothing written and no encoder opened, so a viewer can switch back; the next
+	/// frame written opens its encoder.
+	#[cfg(feature = "capture")]
+	#[tokio::test(start_paused = true)]
+	#[expect(
+		clippy::await_holding_lock,
+		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
+	)]
+	async fn an_unwatched_rung_re_enables_once_funded() {
+		let _probe = probe::exclusive();
+		let estimate = moq_net::bandwidth::Producer::new();
+		estimate.set(Some(Rate::from_mbps(4))).unwrap();
+		let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let low = probed(
+			&broadcast,
+			&catalog,
+			"low",
+			Rate::from_kbps(500),
+			moq_net::bandwidth::Allocator::unlimited(),
+			None,
+		);
+		let ceiling = Rate::from_mbps(2);
+		let mut high = probed(&broadcast, &catalog, "high", ceiling, bandwidth, Some(low.rung()));
+		let mut micros = 0;
+		high.write(frame(&mut micros)).await.unwrap();
+
+		// Disabled while the link was congested, as the grant would have.
+		high.apply(rate::Target::Disabled).await.unwrap();
+		high.defer_resume();
+		assert!(!enabled(&catalog, "high"));
+		let _ = probe::take();
+
+		// Nobody watches it now, and the link has recovered: following the grant re-enables it.
+		tokio::time::advance(Duration::from_secs(1)).await;
+		high.follow_unwritten().await;
+		assert!(enabled(&catalog, "high"));
+		assert_eq!(events("open"), 0, "an encoder opened for a rendition nobody writes to");
+
+		high.write(frame(&mut micros)).await.unwrap();
+		assert_eq!(events("open"), 1);
+		assert!(high.bitrate().is_some());
+
+		let _high = high.finish().await.unwrap();
+		let _low = low.finish().await.unwrap();
+	}
+
+	/// A rung whose lower rendition ended has nothing to fall back to, so an encoder reopened at a
+	/// rate it refuses keeps the ceiling rather than disabling the last rendition.
+	#[tokio::test(start_paused = true)]
+	#[expect(
+		clippy::await_holding_lock,
+		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
+	)]
+	async fn a_rung_without_a_lower_rendition_keeps_encoding() {
+		let _probe = probe::exclusive();
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let unlimited = moq_net::bandwidth::Allocator::unlimited();
+		let low = probed(
+			&broadcast,
+			&catalog,
+			"low",
+			Rate::from_kbps(500),
+			unlimited.clone(),
+			None,
+		);
+		let ceiling = Rate::from_mbps(2);
+		let mut high = probed(&broadcast, &catalog, "high", ceiling, unlimited, Some(low.rung()));
+		let mut micros = 0;
+		high.write(frame(&mut micros)).await.unwrap();
+		let funded = Rate::from_kbps(1_200);
+		high.apply(rate::Target::Enabled(funded)).await.unwrap();
+		high.discontinuity().await.unwrap();
+
+		let _low = low.finish().await.unwrap();
+		probe::refuse_once(funded.as_bps());
+		high.write(frame(&mut micros)).await.unwrap();
+		assert!(enabled(&catalog, "high"));
+		assert_eq!(high.bitrate(), Some(ceiling));
+
+		let _high = high.finish().await.unwrap();
+	}
+
+	/// A rung re-enabled with nothing written whose encoder then refuses the funded rate disables
+	/// again rather than send at its ceiling, and from then on resumes only once its slice covers
+	/// the ceiling.
+	#[cfg(feature = "capture")]
+	#[tokio::test(start_paused = true)]
+	#[expect(
+		clippy::await_holding_lock,
+		reason = "the guard only keeps other tests out of the process-wide probe log, and this runtime has one thread, so holding it across an await blocks nothing"
+	)]
+	async fn a_refused_lazy_resume_stays_under_the_grant() {
+		let _probe = probe::exclusive();
+		let ceiling = Rate::from_mbps(2);
+		let funded = Rate::from_kbps(1_200);
+		let estimate = moq_net::bandwidth::Producer::new();
+		estimate.set(Some(funded)).unwrap();
+		let bandwidth = moq_net::bandwidth::Allocator::new(estimate.consume());
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let low = probed(
+			&broadcast,
+			&catalog,
+			"low",
+			Rate::from_kbps(500),
+			moq_net::bandwidth::Allocator::unlimited(),
+			None,
+		);
+		let mut high = probed(&broadcast, &catalog, "high", ceiling, bandwidth, Some(low.rung()));
+		let mut micros = 0;
+		high.write(frame(&mut micros)).await.unwrap();
+		high.apply(rate::Target::Disabled).await.unwrap();
+		high.defer_resume();
+
+		// Funded in part, it re-enables unwritten; the frame that reopens it finds the rate refused.
+		tokio::time::advance(Duration::from_secs(1)).await;
+		high.follow_unwritten().await;
+		assert!(enabled(&catalog, "high"));
+		assert_eq!(high.bitrate(), Some(funded));
+		probe::refuse_once(funded.as_bps());
+		high.write(frame(&mut micros)).await.unwrap();
+		assert!(
+			!enabled(&catalog, "high"),
+			"the rung sent past its grant at the ceiling"
+		);
+		assert_eq!(high.bitrate(), None);
+
+		// The same partial grant no longer resumes it; one covering the ceiling does.
+		for _ in 0..5 {
+			tokio::time::advance(Duration::from_secs(1)).await;
+			high.follow_unwritten().await;
+		}
+		assert!(!enabled(&catalog, "high"));
+		estimate.set(Some(Rate::from_mbps(4))).unwrap();
+		tokio::time::advance(Duration::from_secs(1)).await;
+		high.follow_unwritten().await;
+		assert!(enabled(&catalog, "high"));
+		assert_eq!(high.bitrate(), Some(ceiling));
+
+		let _high = high.finish().await.unwrap();
+		let _low = low.finish().await.unwrap();
+	}
+
 	/// A rung waiting for its ceiling resumes from the grant: not while its slice covers only
 	/// part of the ceiling, and at once when the slice covers it, including after `set_bitrate`
 	/// lowers the ceiling to what the slice already funds.
@@ -1143,15 +1416,115 @@ mod tests {
 		assert_eq!(higher.priority, lower.priority - 1);
 	}
 
+	/// A track asked for again after its producer dropped while read is served by a producer on
+	/// the request, published with the same options, and its reader reads on.
+	#[tokio::test]
+	#[cfg(feature = "openh264")]
+	async fn a_requested_producer_serves_a_renewal() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let options = Options::new(config(encoder::Kind::Software, Rate::from_mbps(1)));
+		let mut first = options.clone();
+		first.track = Some("video".into());
+		let mut producer = Producer::new(&broadcast, catalog.clone(), first).await.unwrap();
+		let mut reader = subscribe(&broadcast).await;
+		let mut micros = 0;
+		producer.write(frame(&mut micros)).await.unwrap();
+		producer.cut().await.unwrap();
+		producer.write(frame(&mut micros)).await.unwrap();
+		assert!(reader.recv_group().await.unwrap().is_some());
+		drop(producer);
+
+		let request = requests.requested_track().await.unwrap();
+		assert_eq!(request.name(), "video");
+		let mut next = Producer::requested(request, catalog.clone(), options).await.unwrap();
+		assert!(catalog.snapshot().video.renditions.contains_key("video"));
+		next.write(frame(&mut micros)).await.unwrap();
+		let next = next.finish().await.unwrap();
+		let mut frames = 0;
+		while let Some(mut group) = reader.recv_group().await.unwrap() {
+			while group.next_frame().await.unwrap().is_some() {
+				frames += 1;
+			}
+		}
+		assert!(frames > 0, "the reader reads what the requested producer wrote");
+		drop(next);
+	}
+
+	/// A renewal served with options that change its track info ends the track with
+	/// `MalformedTrack`, so the producer fails rather than advertise a rendition nothing will carry.
+	#[tokio::test]
+	#[cfg(feature = "openh264")]
+	async fn a_requested_producer_refuses_a_renewal_it_would_change() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		// Published as a higher rung would be, one priority below the default.
+		let track = broadcast
+			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video - 1))
+			.unwrap();
+		let mut reader = subscribe(&broadcast).await;
+		drop(track);
+
+		let request = requests.requested_track().await.unwrap();
+		let options = Options::new(config(encoder::Kind::Software, Rate::from_mbps(1)));
+		let refused = Producer::requested(request, catalog.clone(), options).await;
+		assert!(matches!(refused, Err(Error::Net(moq_net::Error::MalformedTrack))));
+		assert!(!catalog.snapshot().video.renditions.contains_key("video"));
+		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::MalformedTrack)));
+	}
+
+	/// A rendition the catalog refuses, here a name another producer claims, ends its track
+	/// with `NotFound`, so a subscriber already waiting on it isn't left reading a drop.
+	#[tokio::test]
+	async fn a_refused_rendition_ends_its_track() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let unlimited = moq_net::bandwidth::Allocator::unlimited();
+		let _claim = probed(
+			&broadcast,
+			&catalog,
+			"video",
+			Rate::from_mbps(1),
+			unlimited.clone(),
+			None,
+		);
+
+		let other = moq_net::broadcast::Info::new().produce();
+		let track = other
+			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let mut reader = other.consume().track("video").unwrap().subscribe(None).await.unwrap();
+		let config = config(encoder::Kind::Named(probe::NAME.into()), Rate::from_mbps(1));
+		assert!(Producer::with_track(track, &catalog, config, rendition(), unlimited, None).is_err());
+		assert!(matches!(reader.recv_group().await, Err(moq_net::Error::NotFound)));
+	}
+
+	/// A request names its track, so a requested producer given a name of its own fails and
+	/// rejects the request, ending the subscriber waiting on it.
+	#[tokio::test]
+	async fn a_requested_producer_refuses_another_name() {
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut requests = broadcast.requests();
+		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let pending = broadcast.consume().track("video").unwrap().subscribe(None);
+		let request = requests.requested_track().await.unwrap();
+		let mut options = Options::new(config(encoder::Kind::Named(probe::NAME.into()), Rate::from_mbps(1)));
+		options.track = Some("other".into());
+		assert!(Producer::requested(request, catalog, options).await.is_err());
+		assert!(matches!(pending.await, Err(moq_net::Error::NotFound)));
+	}
+
 	/// Subscribe to `video`, skipping no group however far behind the reader falls.
 	#[cfg(feature = "openh264")]
 	async fn subscribe(broadcast: &moq_net::broadcast::Producer) -> moq_net::track::Subscriber {
-		let history = moq_net::track::Delay::default().with_max(None);
+		let history = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
 		broadcast
 			.consume()
 			.track("video")
 			.unwrap()
-			.subscribe(moq_net::track::Subscription::default().with_delay(history))
+			.subscribe(history)
 			.await
 			.unwrap()
 	}

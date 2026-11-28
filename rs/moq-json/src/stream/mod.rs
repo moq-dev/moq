@@ -93,6 +93,32 @@ mod test {
 		assert_eq!(drain(consume(track)), vec![json!({ "n": 1 }), json!({ "n": 3 })]);
 	}
 
+	/// A reader of a log dropped unfinished reads `Dropped`, not a second log from the next producer.
+	#[test]
+	fn a_dropped_log_ends_rather_than_restarting() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let _requests = broadcast.requests();
+		let track = broadcast.create_track("log", moq_net::track::Info::default()).unwrap();
+		let mut groups = track.subscribe(None);
+		let mut producer = Producer::new(track, Config::default());
+		producer.append(&json!({ "n": 1 }), key()).unwrap();
+
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
+			panic!("expected the log's group");
+		};
+		drop(producer);
+		let ended = loop {
+			match group.poll_read_frame(&waiter) {
+				Poll::Ready(Ok(Some(_))) => continue,
+				other => break other,
+			}
+		};
+		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
+		let next = groups.poll_recv_group(&waiter);
+		assert!(matches!(next, Poll::Ready(Err(moq_net::Error::Dropped))));
+	}
+
 	#[test]
 	fn a_bare_publish_stays_untimed() {
 		let track = moq_net::broadcast::Info::new()
@@ -135,13 +161,13 @@ mod test {
 	fn demand_follows_subscribers() {
 		let (producer, consumer) = producer(Config::default());
 		let demand = producer.demand();
-		assert_eq!(demand.wanted(), Some(0));
+		assert!(demand.wanted());
 
 		drop(consumer);
-		assert_eq!(demand.wanted(), None);
+		assert!(!demand.wanted());
 
 		let _consumer = producer.consume();
-		assert_eq!(demand.wanted(), Some(0));
+		assert!(demand.wanted());
 	}
 
 	/// A compressed track.
@@ -375,11 +401,9 @@ mod test {
 			.create_track("test", timed().with_max_age(None))
 			.unwrap();
 
-		// Ask for a replay window, so the first group is delivered rather than skipped by the
-		// subscriber's default max delay budget once a newer group exists. The track keeps it
-		// fresh with an unlimited max age.
-		let subscription = moq_net::track::Subscription::default()
-			.with_delay(moq_net::track::Delay::default().with_max(std::time::Duration::from_secs(30)));
+		// Ask for history, so the first group is delivered rather than skipped by the default live
+		// join once a newer group exists. The track keeps it fresh with an unlimited max age.
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
 		let subscriber = track.subscribe(subscription);
 
 		// Both groups stay open, the way a publisher writing to two at once leaves them.

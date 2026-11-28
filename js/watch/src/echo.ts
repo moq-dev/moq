@@ -124,7 +124,7 @@ export class Echo {
 			let broadcast: Moq.Broadcast.Producer | undefined;
 			let writer: Report.Writer<Schema.Snapshot, Schema.SnapshotInput>;
 			try {
-				// A fresh instance, so a reader sees a replaced feedback broadcast as a restart.
+				// A fresh identity, so a reader sees a replaced feedback broadcast as a restart.
 				const route = origin.route(path, { hidden: true });
 				broadcast = route.broadcast;
 				writer = new Report.Writer(broadcast, Schema.TRACK, Schema.SnapshotSchema);
@@ -152,7 +152,7 @@ export class Echo {
 			// Observing the probe asks the peer for PROBE updates, so only do it while someone reads them.
 			const demand = writer.track.demand();
 			effect.run((inner) => {
-				if (inner.get(demand.wanted) !== undefined) inner.get(this.in.probe);
+				if (inner.get(demand.wanted)) inner.get(this.in.probe);
 			});
 		});
 	}

@@ -18,7 +18,7 @@
 //! groups have a `_cpu` suffix. Cache-clock advancement remains outside both clocks.
 //! `session_delivery_group_cost` sweeps publishers and viewers independently for SUBSCRIBE
 //! and FETCH; its constrained cases release held streams only after a real blocked write.
-//! A one-relay FETCH fixture asserts one upstream FETCH per group during setup.
+//! A one-relay FETCH fixture asserts one upstream request per group during setup.
 //! `session_delivery_fetch_range` FETCHes missing groups independently, swept over burst length.
 //! `session_range_updates` widens established draft-22 subscriptions over a fresh cached
 //! burst's largest group, swept over burst length and concurrent requests. Narrowing and
@@ -88,6 +88,8 @@
 mod harness;
 #[path = "../../tests/integration/support/mock.rs"]
 pub(crate) mod mock;
+#[path = "../../tests/integration/support/schedule.rs"]
+mod schedule;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -172,6 +174,9 @@ struct Shape {
 	/// Deliver each round as `burst` datagrams of `frame` bytes per watched broadcast's
 	/// datagram track instead of groups.
 	datagrams: bool,
+	/// The metadata sweep (lite-07 only): `Some(true)` reads each group as a metadata
+	/// subscription, frame headers alone, and `Some(false)` is its payload baseline.
+	meta: Option<bool>,
 }
 
 impl Shape {
@@ -194,13 +199,17 @@ impl Shape {
 		fetch: false,
 		compress: false,
 		datagrams: false,
+		meta: None,
 	};
 
 	/// What each viewer subscribes with: a burst is a backlog, which the default
 	/// subscription writes off as late.
 	fn subscription(&self) -> Option<track::Subscription> {
 		(self.burst > 1).then(|| {
-			track::Subscription::default().with_delay(track::Delay::default().with_max(Duration::from_secs(30)))
+			track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+				min: Some(Duration::from_secs(30)),
+				max: Some(Duration::from_secs(30)),
+			})])
 		})
 	}
 
@@ -216,7 +225,9 @@ impl Shape {
 	/// Whether `version` carries this shape. Datagram tracks run on moq-lite and on
 	/// moq-transport-22, which maps one to OBJECT_DATAGRAM at object ID 0.
 	fn runs_on(&self, version: &str) -> bool {
-		!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22"
+		let datagrams =
+			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
+		datagrams && (self.meta.is_none() || version == "moq-lite-07-wip")
 	}
 
 	/// The broadcasts viewer `viewer` watches: a contiguous window starting at
@@ -249,6 +260,16 @@ impl Shape {
 			return format!(
 				"{version}/publishers={}/viewers={}/payload={}/cadence={}",
 				self.publishers, self.viewers, self.frame, self.burst
+			);
+		}
+		if let Some(meta) = self.meta {
+			return format!(
+				"{version}/relays={}/viewers={}/watch={}/frame={}/{}",
+				self.relays,
+				self.viewers,
+				self.watch,
+				self.frame,
+				if meta { "meta" } else { "payload" }
 			);
 		}
 		if self.fetch && self.burst > 1 {
@@ -430,23 +451,34 @@ fn runtime() -> tokio::runtime::Runtime {
 		.unwrap()
 }
 
+/// How long a lite-07 origin's route node holds a closed session's claims in case another
+/// session serves them: its debounce, 32 hops of 25 ms (`route::relay::debounce`).
+const ROUTE_LINGER: Duration = Duration::from_millis(32 * 25);
+
 /// Drop what a cell built on `rt`, if Criterion's filter ran it, and assert every task its
 /// sessions and origins spawned ends with it: a task that outlives its handles leaks for
-/// as long as a relay runs.
+/// as long as a relay runs. The origins may first wait out [`ROUTE_LINGER`], on a paused
+/// clock so the wait costs nothing.
 fn retire<T>(rt: &tokio::runtime::Runtime, built: Option<T>) {
 	let Some(built) = built else {
 		return;
 	};
 	drop(built);
-	// Each close reaches the next driver on its following poll; this many passes is far
-	// more than any teardown chain takes.
 	rt.block_on(async {
-		for _ in 0..1024 {
-			if rt.metrics().num_alive_tasks() == 0 {
-				break;
+		tokio::time::pause();
+		// Each close reaches the next driver on its following poll; this many passes is far
+		// more than any teardown chain takes.
+		let settle = || async {
+			for _ in 0..1024 {
+				if rt.metrics().num_alive_tasks() == 0 {
+					break;
+				}
+				tokio::task::yield_now().await;
 			}
-			tokio::task::yield_now().await;
-		}
+		};
+		settle().await;
+		tokio::time::sleep(ROUTE_LINGER).await;
+		settle().await;
 	});
 	assert_eq!(rt.metrics().num_alive_tasks(), 0, "tasks outlived the cell's handles");
 }
@@ -531,8 +563,9 @@ fn at(group: &group::Producer) -> Timestamp {
 /// The groups from the one starting at `key` onward.
 fn from(key: u64) -> track::Range {
 	track::Range {
-		start: track::Anchor::Time(key),
+		start: track::Start::Time(key),
 		end: None,
+		..Default::default()
 	}
 }
 
@@ -553,6 +586,17 @@ async fn read_group(subscriber: &mut track::Subscriber) -> usize {
 	let mut bytes = 0;
 	while let Some(frame) = group.read_frame().await.unwrap() {
 		bytes += frame.payload.len();
+	}
+	bytes
+}
+
+/// The bytes the next group's frames declare, read as a metadata subscription reads them: the
+/// same total [`read_group`] reads, with no payload behind it.
+async fn read_headers(subscriber: &mut moq_net::meta::Subscriber) -> usize {
+	let mut group = subscriber.recv_group().await.unwrap().expect("track ended");
+	let mut bytes = 0;
+	while let Some(header) = group.next_header().await.unwrap() {
+		bytes += header.size as usize;
 	}
 	bytes
 }
@@ -581,8 +625,7 @@ impl Backend for Model {
 	fn relay(id: u64, capacity: Option<u64>) -> (Self::Relay, cache::Pool) {
 		// A relay forwards the routes it learns, as moq-relay's cluster does; off, a
 		// moq-lite-07 viewer never learns the publisher's broadcasts.
-		let (origin, pool) = make_origin(id, capacity);
-		(origin.with_proxy(true), pool)
+		make_origin(id, capacity, true)
 	}
 
 	fn origin(relay: &Self::Relay) -> &origin::Producer {
@@ -618,7 +661,7 @@ impl Drop for Pair {
 	}
 }
 
-fn make_origin(id: u64, capacity: Option<u64>) -> (origin::Producer, cache::Pool) {
+fn make_origin(id: u64, capacity: Option<u64>, proxy: bool) -> (origin::Producer, cache::Pool) {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(id).unwrap());
 	let profiling = std::env::var_os("SESSION_EXPIRY_ONLY").is_some();
 	let pool = cache::Pool::new(if capacity.is_none() || profiling {
@@ -627,6 +670,7 @@ fn make_origin(id: u64, capacity: Option<u64>) -> (origin::Producer, cache::Pool
 		cache::Config::default().with_capacity(capacity)
 	});
 	config.pool = pool.clone();
+	config.proxy = proxy;
 	let (producer, driver) = origin::Producer::new(config);
 	harness::spawn(driver);
 	(producer, pool)
@@ -744,7 +788,7 @@ impl<B: Backend> Cluster<B> {
 
 	fn origin(&mut self, capacity: u64) -> (origin::Producer, cache::Pool) {
 		self.next_hop += 1;
-		make_origin(self.next_hop, (!self.expiry).then_some(capacity))
+		make_origin(self.next_hop, (!self.expiry).then_some(capacity), false)
 	}
 
 	/// Connect a viewer session to `relay`.
@@ -765,6 +809,7 @@ impl<B: Backend> Cluster<B> {
 		Viewer {
 			following: Vec::new(),
 			subscribers: Vec::new(),
+			metas: Vec::new(),
 			datagrams: Vec::new(),
 			fetches: Vec::new(),
 			blocked: 0,
@@ -779,6 +824,8 @@ struct Viewer {
 	/// Announcements watched without a subscription, one announce request each.
 	following: Vec<moq_net::origin::Routes>,
 	subscribers: Vec<track::Subscriber>,
+	/// Metadata subscriptions, read beside `subscribers`.
+	metas: Vec<moq_net::meta::Subscriber>,
 	/// Datagram track consumers, in the order of the broadcasts watched.
 	datagrams: Vec<datagram::Consumer>,
 	fetches: Vec<(usize, track::Consumer)>,
@@ -794,7 +841,7 @@ impl Viewer {
 		let mut announced = self
 			.origin
 			.consume()
-			.scope(path, &moq_net::Patterns::from(moq_net::Pattern::all()))
+			.scope(path, &moq_net::Prefixes::all())
 			.unwrap()
 			.routes();
 		let event = announced.next().await.expect("announced");
@@ -825,6 +872,21 @@ impl Viewer {
 		let consumer = broadcast.datagrams(DATAGRAMS).unwrap();
 		consumer.info().await.unwrap();
 		self.datagrams.push(consumer);
+	}
+
+	/// Resolve `path` and subscribe to the metadata of its `track`.
+	async fn watch_meta(&mut self, path: &str, track: &str, subscription: Option<track::Subscription>) {
+		let broadcast = self
+			.origin
+			.consume()
+			.follow(path, None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		self.metas
+			.push(broadcast.meta(track).unwrap().subscribe(subscription).await.unwrap());
 	}
 
 	/// Resolve `path` and subscribe to each of its `tracks`.
@@ -912,6 +974,8 @@ impl<B: Backend> Room<B> {
 						.unwrap()
 						.unwrap();
 					viewer.fetches.push((broadcast, source.track(TRACK).unwrap()));
+				} else if shape.meta == Some(true) {
+					viewer.watch_meta(&path(broadcast), TRACK, shape.subscription()).await;
 				} else {
 					viewer.watch(&path(broadcast), &[TRACK], shape.subscription()).await;
 				}
@@ -986,8 +1050,13 @@ impl<B: Backend> Room<B> {
 			);
 		}
 		if shape.fetch && shape.relays == 1 {
-			// Both FETCH types encode in one byte and every request names one group.
-			let kind = if room.cluster.version.is_lite() { 3 } else { 0x16 };
+			// Every request names one group and its type encodes in one byte. moq-lite-07 has no
+			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
+			let kind = match room.cluster.version.as_str() {
+				"moq-lite-07-wip" => 2,
+				_ if room.cluster.version.is_lite() => 3,
+				_ => 0x16,
+			};
 			let upstream_fetches = room
 				.cluster
 				._pairs
@@ -1000,7 +1069,7 @@ impl<B: Backend> Room<B> {
 						.count()
 				})
 				.sum::<usize>();
-			assert_eq!(upstream_fetches, room.groups, "one upstream FETCH per group");
+			assert_eq!(upstream_fetches, room.groups, "one upstream request per group");
 		}
 		room
 	}
@@ -1075,6 +1144,9 @@ impl<B: Backend> Room<B> {
 					}
 					for subscriber in &mut viewer.subscribers {
 						bytes += read_group(subscriber).await;
+					}
+					for subscriber in &mut viewer.metas {
+						bytes += read_headers(subscriber).await;
 					}
 					bytes
 				};
@@ -1281,6 +1353,33 @@ fn delivery<B: Backend>(c: &mut Criterion, name: &str, shapes: impl IntoIterator
 	group.finish();
 }
 
+/// Metadata subscriptions against the same rooms read with the payload, swept over relay depth,
+/// viewers, and tracks each viewer watches, at a frame large enough that payload dominates: the
+/// headers' cost must not grow with the payload they stand for.
+pub(crate) fn meta<B: Backend>(c: &mut Criterion) {
+	if std::env::var_os("SESSION_ALLOCS").is_some() || std::env::var_os("SESSION_EXPIRY_ONLY").is_some() {
+		return;
+	}
+	let mut shapes = Vec::new();
+	for relays in [1, 3] {
+		for viewers in [1, 64] {
+			for watch in [1, 8] {
+				for meta in [false, true] {
+					shapes.push(Shape {
+						relays,
+						viewers,
+						watch,
+						frame: 16 * 1024,
+						meta: Some(meta),
+						..Shape::BASE
+					});
+				}
+			}
+		}
+	}
+	delivery::<B>(c, "meta", shapes);
+}
+
 /// Small-group cost over independent publisher/viewer axes, with both egress request paths.
 pub(crate) fn group_cost<B: Backend>(c: &mut Criterion) {
 	if std::env::var_os("SESSION_ALLOCS").is_some() || std::env::var_os("SESSION_EXPIRY_ONLY").is_some() {
@@ -1397,11 +1496,7 @@ pub(crate) fn range_updates<B: Backend>(c: &mut Criterion) {
 							.watch(
 								&path(0),
 								&[TRACK],
-								Some(
-									track::Subscription::default()
-										.with_ranges([from(span)])
-										.with_delay(track::Delay::default().with_max(None)),
-								),
+								Some(track::Subscription::default().with_ranges([from(span)])),
 							)
 							.await;
 						viewers.push(viewer);
@@ -1417,11 +1512,7 @@ pub(crate) fn range_updates<B: Backend>(c: &mut Criterion) {
 							let future = next + span;
 							for viewer in &mut viewers {
 								viewer.subscribers[0]
-									.update(
-										track::Subscription::default()
-											.with_ranges([from(future)])
-											.with_delay(track::Delay::default().with_max(None)),
-									)
+									.update(track::Subscription::default().with_ranges([from(future)]))
 									.unwrap();
 							}
 							kio::wait(|waiter| {
@@ -1447,11 +1538,7 @@ pub(crate) fn range_updates<B: Backend>(c: &mut Criterion) {
 							let started = Instant::now();
 							for viewer in &mut viewers {
 								viewer.subscribers[0]
-									.update(
-										track::Subscription::default()
-											.with_ranges([from(future - 1)])
-											.with_delay(track::Delay::default().with_max(None)),
-									)
+									.update(track::Subscription::default().with_ranges([from(future - 1)]))
 									.unwrap();
 							}
 							for _ in 0..1 {
@@ -1875,7 +1962,7 @@ impl<B: Backend> ChurnRoom<B> {
 			drop(subscriber);
 			drop(track);
 			let mut demand = self.churn[session].demand();
-			while demand.wanted_changed().await.unwrap().is_some() {}
+			while demand.wanted_changed().await.unwrap() {}
 		}
 		start.elapsed()
 	}

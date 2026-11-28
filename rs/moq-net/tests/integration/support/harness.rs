@@ -26,7 +26,7 @@ pub fn now() -> moq_net::time::Instant {
 /// the benches.
 pub fn spawn<D: moq_net::time::Driver + Send + Unpin + 'static>(mut driver: D) {
 	match kio::clock::sim::is_running() {
-		true => drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
+		true => drop(super::schedule::spawn(kio::clock::drive(move |now, waiter| {
 			moq_net::time::Driver::poll(&mut driver, now, waiter)
 		}))),
 		false => drop(tokio::spawn(moq_net::time::run(driver))),
@@ -90,6 +90,8 @@ pub struct MockConnectOptions {
 	pub server_extensions: Extensions,
 	/// The price the client puts on the link, when not the default.
 	pub cost: Option<u64>,
+	/// The price the server puts on the link, when not the default.
+	pub server_cost: Option<u64>,
 	/// What both transports report as their connection statistics.
 	pub stats: MockStats,
 	/// Whether both transports have a sender that probes up to a target.
@@ -126,6 +128,7 @@ impl MockConnectOptions {
 			client_extensions: Default::default(),
 			server_extensions: Default::default(),
 			cost: None,
+			server_cost: None,
 			stats: MockStats::default(),
 			probe: false,
 			server_stats: Default::default(),
@@ -228,6 +231,9 @@ pub async fn connect_mock(opts: MockConnectOptions) -> MockPair {
 	}
 	if let Some(implementation) = opts.server_implementation {
 		server = server.with_implementation(implementation);
+	}
+	if let Some(cost) = opts.server_cost {
+		server = server.with_cost(cost);
 	}
 
 	// Run both handshakes concurrently and spawn each side's driver

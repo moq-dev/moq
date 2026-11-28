@@ -196,7 +196,7 @@ enum Kind {
 /// Wait until some viewer wants the track, or none does.
 async fn until_wanted(demand: &moq_net::track::Demand, wanted: bool) -> moq_net::Result<()> {
 	let mut demand = demand.clone();
-	while demand.wanted_changed().await?.is_some() != wanted {}
+	while demand.wanted_changed().await? != wanted {}
 	Ok(())
 }
 
@@ -271,14 +271,14 @@ async fn run(config: &Config) -> Result<()> {
 	let route = publish_origin
 		.route(&broadcast_path, moq_net::origin::RouteOptions::default())
 		.context("failed to announce broadcast")?;
-	tracing::info!(broadcast = %broadcast_path, instance = %route.instance(), "announced");
+	tracing::info!(broadcast = %broadcast_path, identity = %route.identity(), "announced");
 
 	// Consume origin, kept apart so nothing received is published back: each viewer publishes
 	// a broadcast at "{viewer_path}/{viewer}".
 	let consume_origin = moq_tokio::origin::spawn();
 	let viewers = consume_origin
 		.consume()
-		.scope(&viewer_path, &moq_net::Patterns::from(moq_net::Pattern::all()))
+		.scope(&viewer_path, &moq_net::Prefixes::all())
 		.context("invalid viewer prefix")?;
 
 	tracing::info!(url = %moq_tokio::RedactedUrl::new(&url), %name, broadcast = %broadcast_path, viewers = %viewer_path, "connecting to relay");

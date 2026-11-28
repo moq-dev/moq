@@ -441,10 +441,9 @@ impl Entry {
 			None => {
 				let info = track_info(max_age);
 				self.track.insert(
-					match broadcast.create_track(format!("{pid:#06x}-{table_id:#04x}.si"), info.clone()) {
-						Ok(track) => track,
-						Err(_) => broadcast.unique_track(".si", info)?,
-					},
+					broadcast
+						.create_track(format!("{pid:#06x}-{table_id:#04x}.si"), info.clone())
+						.unwrap_or_else(|| broadcast.unique_track(".si", info)),
 				)
 			}
 		};
@@ -667,7 +666,7 @@ impl<E: catalog::Catalog> Capture<E> {
 		}
 
 		if self.entries.values().any(|e| e.advertised != e.populated) {
-			let mut guard = self.catalog.modify()?;
+			let mut guard = self.catalog.edit()?;
 			let Some(mpegts) = guard.ext.mpegts_mut() else {
 				bail!("catalog extension no longer carries an mpegts section");
 			};
@@ -724,7 +723,7 @@ impl<E: catalog::Catalog> Capture<E> {
 			return;
 		}
 		// A closed catalog has nothing left to unadvertise from.
-		let Ok(mut guard) = self.catalog.modify() else {
+		let Ok(mut guard) = self.catalog.edit() else {
 			return;
 		};
 		let Some(mpegts) = guard.ext.mpegts_mut() else {
@@ -816,18 +815,21 @@ mod tests {
 					.write_frame(Timestamp::from_millis(revision * 100).unwrap(), vec![revision as u8])
 					.unwrap();
 			}
-			// As the export subscribes: in order, with the CLI's default 500 ms delay.
-			let delay = moq_net::track::Delay::default().with_max(Duration::from_millis(500));
+			// As the export subscribes: in order, joining live the CLI's default 500 ms back and
+			// keeping each group that long.
+			let delay = Duration::from_millis(500);
+			let join = moq_net::track::Start::Live {
+				min: Some(delay),
+				max: Some(delay),
+			};
 			let mut reader = track
-				.subscribe(moq_net::track::Subscription::default().with_delay(delay))
+				.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(join)]))
 				.ordered();
 			let waiter = kio::Waiter::noop();
 			let mut read = Vec::new();
-			while let std::task::Poll::Ready(Ok(Some(item))) = reader.poll_next_group(&waiter) {
-				// A group given up on is a gap, which reads no group.
-				if let Some(group) = item.group() {
-					read.push(group.start);
-				}
+			// A group given up on is passed over.
+			while let std::task::Poll::Ready(Ok(Some(group))) = reader.poll_next_group(&waiter) {
+				read.push(group.start);
 			}
 			assert_eq!(read, expected);
 		}
