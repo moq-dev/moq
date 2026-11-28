@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-py_dir=$(dirname "$0")
+py_dir="$(dirname "$0")/../../../py"
 config_dir="$py_dir/moq-rs/docs"
 output_dir="$1"
 

@@ -96,4 +96,4 @@ package:
 # Build the Sphinx API docs for the `moq` wrapper into py/dist/docs.
 docs:
     rm -rf dist/docs
-    bash docs.sh dist/docs
+    bash ../doc/lib/py/build-api.sh dist/docs

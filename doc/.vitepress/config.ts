@@ -324,7 +324,7 @@ export default defineConfig({
 
 	// Sphinx emits standalone pages and assets alongside the VitePress guide.
 	buildEnd({ outDir }) {
-		const script = fileURLToPath(new URL("../../py/docs.sh", import.meta.url));
+		const script = fileURLToPath(new URL("../lib/py/build-api.sh", import.meta.url));
 		execFileSync("bash", [script, join(outDir, "lib/py/api")], { stdio: "inherit" });
 	},
 
