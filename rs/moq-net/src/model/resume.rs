@@ -4353,7 +4353,8 @@ impl Recover {
 				// copy does, unless none will come.
 				(None, Cause::Closed) if done || !route_lost(&self.copy) => return Poll::Ready(Err(Error::NotFound)),
 				(None, Cause::Cut) if staged.is_none() || done => return Poll::Ready(Err(Error::Evicted)),
-				(None, Cause::Cut) => return Poll::Pending,
+				// The track restages: a newer group the copy holds still makes this one stale.
+				(None, Cause::Cut) => return self.poll_old(&self.copy, waiter),
 				// Nothing serves: a failed copy waits for a route, unless none will come.
 				(None, _) => {
 					return match (failed, done) {
@@ -4394,19 +4395,26 @@ impl Recover {
 				};
 				return Poll::Ready(Err(failed.cloned().unwrap_or(fallback)));
 			}
-			// Judged within the reader's window, as a moved group is: the serving copy's
-			// subscription starts at the boundary, and newer groups it holds for others outside
-			// the window supersede nothing of the reader's.
-			if res.is_pending()
-				&& let Some(budget) = self.poll_budget(waiter)
-				&& serving
-					.poll_stale(self.key, budget.at(self.key), self.window(waiter), &self.live, waiter)
-					.is_ready()
-			{
-				return Poll::Ready(Err(Error::Old));
+			if res.is_pending() {
+				return self.poll_old(&serving, waiter);
 			}
 			return res;
 		}
+	}
+
+	/// Fail the group as [`Error::Old`] once it falls past the reader's budget on `copy`, else
+	/// wait. Judged within the reader's window, as a moved group is: the serving copy's
+	/// subscription starts at the boundary, and newer groups it holds for others outside the
+	/// window supersede nothing of the reader's.
+	fn poll_old(&self, copy: &track::Consumer, waiter: &kio::Waiter) -> Poll<Result<Replacement>> {
+		if let Some(budget) = self.poll_budget(waiter)
+			&& copy
+				.poll_stale(self.key, budget.at(self.key), self.window(waiter), &self.live, waiter)
+				.is_ready()
+		{
+			return Poll::Ready(Err(Error::Old));
+		}
+		Poll::Pending
 	}
 
 	/// Whether `serving`, the copy of route `generation`, failed or refused the fetch of the
@@ -6582,6 +6590,40 @@ mod test {
 				assert!(matches!(reading.poll_finished(&waiter), Poll::Ready(Ok(1))));
 			}
 		}
+	}
+
+	/// A group cut at a Position End while its parked track restages still goes stale: a newer
+	/// group on the copy being read supersedes it under the reader's budget, rather than the
+	/// reader waiting on the stage.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_cut_group_goes_stale_while_its_track_restages() {
+		let routes = Producer::new();
+		let front = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&front, Duration::from_secs(1));
+		let mut cut = a.create_group(group::Info { start: 0 }).unwrap();
+		cut.write_frame(ts(0), b"a".as_ref()).unwrap();
+		let mut reading = recv(&mut sub);
+		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+
+		routes.park();
+		let _staged = routes.stage(copy().consume());
+		cut.handle().bound_back();
+		cut.finish().unwrap();
+		assert!(
+			reading.read_frame().now_or_never().is_none(),
+			"waits for the staged copy"
+		);
+
+		// The group ends where the next starts, a full budget behind the newest.
+		for key in [1000, 3000] {
+			let mut newer = a.create_group(group::Info { start: key }).unwrap();
+			newer.write_frame(ts(key), b"b".as_ref()).unwrap();
+			newer.finish().unwrap();
+		}
+		assert!(matches!(reading.read_frame().now_or_never(), Some(Err(Error::Old))));
 	}
 
 	/// A copy whose end settled aborts cleanly for its readers, but its session ending still
