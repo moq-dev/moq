@@ -217,6 +217,7 @@ mod test {
 	#[test]
 	fn events_roundtrip() {
 		let info = TrackInfo {
+			live_only: false,
 			refresh: crate::track::Refresh::default().with_ratio(4),
 			priority: 3,
 			max_age: Some(Duration::from_secs(2)),

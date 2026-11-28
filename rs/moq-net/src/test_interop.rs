@@ -357,6 +357,7 @@ fn lite_varint_interop() {
 		// An untimed track: zero on lite-07, milliseconds before it. Compressed where the
 		// version can say so.
 		let track_info = lite::TrackInfo {
+			live_only: false,
 			refresh: crate::track::Refresh::default(),
 			priority: 1,
 			max_age: None,
@@ -585,6 +586,7 @@ fn lite_tracks_interop() {
 	assert_eq!(events, ["+a", "+b", "+d:a", "synced", "-a", "~d:a"]);
 
 	let info = lite::TrackInfo {
+		live_only: false,
 		refresh: crate::track::Refresh::default()
 			.with_ratio(4)
 			.with_interval(std::time::Duration::from_millis(1500)),

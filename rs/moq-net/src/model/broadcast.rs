@@ -2772,7 +2772,7 @@ mod test {
 		let fill = fills.requested_fill().await.unwrap();
 		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
 		group
-			.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+			.write_frame(crate::Timestamp::from_millis(5).unwrap(), b"a".as_slice())
 			.unwrap();
 		let mut held = fetch.await.unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());

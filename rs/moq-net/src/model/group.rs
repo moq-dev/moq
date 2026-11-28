@@ -280,6 +280,10 @@ pub(super) struct GroupState {
 	// How the track judged the start against its neighbors' when frame 0 landed.
 	origin: Origin,
 
+	// Whether a timed frame 0 must sit at the group's key: a group handed out empty, whose
+	// writer stamps frame 0 itself (see [`Producer::keyed`]).
+	keyed: bool,
+
 	// How the group ended, if it did. The finished count outlives an abort that frees the
 	// cache. Mirrored into `Alive::fall` by the one abort path, `Handle::commit_abort`:
 	// anything else ending it would leave track scans reading a group as live.
@@ -1584,6 +1588,9 @@ impl GroupState {
 	/// released lite-05/06 publisher may stamp decreasing presentation times, and the lite-07
 	/// egress refuses that group instead.
 	///
+	/// On a [keyed](Producer::keyed) group, a timed frame 0 off the group's `key` is
+	/// [`Error::TimestampMismatch`] too, since lite-07 could not carry it.
+	///
 	/// Frame 0 is also checked against the track's `neighbors`. Anything but a timed frame 0
 	/// checked under an open local track is unchecked, including a relayed copy's first object
 	/// when it starts mid-group.
@@ -1591,6 +1598,7 @@ impl GroupState {
 		&self,
 		neighbors: Option<&track::Neighbors>,
 		unchecked: bool,
+		key: u64,
 		timestamp: Timestamp,
 	) -> Result<Origin> {
 		if let Timeline::Timed { latest, .. } = self.timeline
@@ -1599,12 +1607,10 @@ impl GroupState {
 		{
 			return Err(Error::TimestampMismatch);
 		}
+		let first = self.next_index == 0 && !self.wire().is_some_and(|wire| !wire.first_object);
 		match (neighbors, timestamp.timed()) {
-			(Some(neighbors), Some(start))
-				if self.next_index == 0 && !self.wire().is_some_and(|wire| !wire.first_object) =>
-			{
-				neighbors.admit(start)
-			}
+			(_, Some(start)) if first && self.keyed && start.value() != key => Err(Error::TimestampMismatch),
+			(Some(neighbors), Some(start)) if first => neighbors.admit(start),
 			_ => Ok(self.origin),
 		}
 	}
@@ -2089,6 +2095,15 @@ impl Producer {
 		}
 	}
 
+	/// Refuse a timed frame 0 that is not at the group's key, for a group handed out empty to a
+	/// writer that stamps frame 0 itself: every other path creates the group from frame 0.
+	pub(super) fn keyed(self) -> Self {
+		if let Ok(mut state) = modify(&self.handle.state) {
+			state.keyed = true;
+		}
+		self
+	}
+
 	/// Attach an ingress payload meter, counting this as one delivered group.
 	/// Called by a tagged [`track::Producer`] when it creates the group.
 	pub(super) fn with_meter(mut self, meter: stats::Meter) -> Self {
@@ -2228,7 +2243,12 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(neighbors.as_ref(), self.handle.track.legacy, timestamp)?;
+		let origin = state.check_frame(
+			neighbors.as_ref(),
+			self.handle.track.legacy,
+			self.handle.info.start,
+			timestamp,
+		)?;
 		debug_assert!(state.partial.is_none(), "a frame is already open");
 		let inflated = declared.unwrap_or(payload.len() as u64);
 		let payload = match &mut state.flate {
@@ -2344,6 +2364,7 @@ impl Producer {
 			Some(timestamp) => state.check_frame(
 				neighbors.as_ref(),
 				self.handle.track.legacy,
+				self.handle.info.start,
 				self.handle
 					.track
 					.rescale_in(timestamp, self.handle.info.start)
@@ -2523,7 +2544,12 @@ impl Producer {
 			.checked_add(1)
 			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 		state.admit(next_index)?;
-		let origin = state.check_frame(neighbors.as_ref(), self.handle.track.legacy, timestamp)?;
+		let origin = state.check_frame(
+			neighbors.as_ref(),
+			self.handle.track.legacy,
+			self.handle.info.start,
+			timestamp,
+		)?;
 		// Only one frame is ever in flight, so the declared size is the most the cache
 		// can grow by before the next check.
 		let metadata_bytes = header.fields.as_ref().map_or(0, |fields| fields.heap());
@@ -6801,6 +6827,32 @@ mod test {
 			}),
 			Err(Error::TimestampMismatch)
 		));
+	}
+
+	/// A keyed group's timed frame 0 sits at its key on every write path, or lite-07 could not carry
+	/// it; later frames only never decrease.
+	#[test]
+	fn a_timed_frame_0_off_its_key_is_refused() {
+		let at = |ms| Timestamp::from_millis(ms).unwrap();
+		let mut group = Info { start: 100 }.produce().keyed();
+		assert!(matches!(
+			group.write_frame(at(101), Bytes::from_static(b"x")),
+			Err(Error::TimestampMismatch)
+		));
+		let mut frames = frame::Buffer::<1>::new();
+		frames.push(Frame::new(at(99), Bytes::from_static(b"x"))).unwrap();
+		assert!(matches!(group.write_frames(&mut frames), Err(Error::TimestampMismatch)));
+		assert!(matches!(
+			Info { start: 100 }.produce().keyed().create_frame(frame::Info {
+				size: 1,
+				timestamp: at(101)
+			}),
+			Err(Error::TimestampMismatch)
+		));
+		assert_eq!(group.frame_count(), 0);
+		group.write_frame(at(100), Bytes::from_static(b"x")).unwrap();
+		group.write_frame(at(150), Bytes::from_static(b"y")).unwrap();
+		group.finish().unwrap();
 	}
 
 	#[test]

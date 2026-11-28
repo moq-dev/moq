@@ -248,6 +248,8 @@ function trackInfoMessage(info: track.Info, version: Version): TrackInfoMessage 
 		timescale: info.timescale ?? undefined,
 		// An older peer is served the frames inflated.
 		compress: hasCompression(version) && info.compression === "deflate",
+		// A copy received over lite-05/06 answers live subscriptions alone.
+		liveOnly: hasCompression(version) && info.unchecked === true,
 	});
 }
 

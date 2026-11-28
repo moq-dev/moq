@@ -93,6 +93,9 @@ pub struct TrackInfo {
 	/// How FRAME payloads and datagrams are compressed per group. Lite07+ only: an earlier
 	/// peer is served the frames inflated, so it is always [`Compression::None`] there.
 	pub compression: Compression,
+	/// The track answers live subscriptions alone: a relay's copy of it came over lite-05/06,
+	/// whose groups no key can be asked by. Lite07+ only.
+	pub live_only: bool,
 }
 
 impl TrackInfo {
@@ -108,18 +111,22 @@ impl TrackInfo {
 				true => info.compression,
 				false => Compression::None,
 			},
+			live_only: info.legacy && version.has_compression(),
 		}
 	}
 }
 
 impl From<TrackInfo> for crate::track::Info {
 	fn from(info: TrackInfo) -> Self {
-		Self::default()
-			.with_timescale(info.timescale)
-			.with_max_age(info.max_age)
-			.with_priority(info.priority)
-			.with_refresh(info.refresh)
-			.with_compression(info.compression)
+		Self {
+			legacy: info.live_only,
+			..Self::default()
+				.with_timescale(info.timescale)
+				.with_max_age(info.max_age)
+				.with_priority(info.priority)
+				.with_refresh(info.refresh)
+				.with_compression(info.compression)
+		}
 	}
 }
 
@@ -202,6 +209,14 @@ impl<'a> Message<'a> for TrackInfo {
 			},
 			false => Compression::None,
 		};
+		let live_only = match version.has_compression() {
+			true => match r.varint()? {
+				0 => false,
+				1 => true,
+				_ => return Err(DecodeError::InvalidValue),
+			},
+			false => false,
+		};
 
 		Ok(Self {
 			priority,
@@ -209,6 +224,7 @@ impl<'a> Message<'a> for TrackInfo {
 			max_age,
 			timescale,
 			compression,
+			live_only,
 		})
 	}
 
@@ -237,6 +253,7 @@ impl<'a> Message<'a> for TrackInfo {
 		}
 		if version.has_compression() {
 			w.varint(self.compression as u64)?;
+			w.varint(u64::from(self.live_only))?;
 		} else if self.compression != Compression::None {
 			// The frames would arrive compressed with nothing saying so.
 			return Err(EncodeError::Version);
@@ -251,6 +268,7 @@ mod test {
 
 	fn info_sample() -> TrackInfo {
 		TrackInfo {
+			live_only: false,
 			refresh: crate::track::Refresh::default(),
 			priority: 7,
 			max_age: Some(Duration::from_millis(2000)),
@@ -430,11 +448,11 @@ mod test {
 				..info_sample()
 			};
 			let buf = info.encode_bytes(Version::Lite07).unwrap();
-			assert_eq!(buf.last(), Some(&(compression as u8)));
+			assert_eq!(buf[buf.len() - 2], compression as u8);
 			assert_eq!(info_roundtrip(Version::Lite07, &info).compression, compression);
 		}
 
-		// The message body, without its length prefix, ends in the codec id.
+		// The message body, without its length prefix, ends in the codec id then Live Only.
 		let mut buf = Vec::new();
 		TrackInfo {
 			compression: Compression::Deflate,
@@ -442,13 +460,35 @@ mod test {
 		}
 		.encode_msg(&mut Encoder::new(&mut buf, Version::Lite07.into()), Version::Lite07)
 		.unwrap();
-		// An unknown codec id, still a one-byte varint.
-		*buf.last_mut().unwrap() = 2;
-		let mut slice = buf.as_slice();
-		assert!(matches!(
-			crate::coding::decode_buf(&mut slice, Version::Lite07, |r, v| TrackInfo::decode_msg(r, v)),
-			Err(DecodeError::InvalidValue)
-		));
+		// An unknown codec id, then a Live Only other than 0 or 1, each still a one-byte varint.
+		for back in [2, 1] {
+			let mut bad = buf.clone();
+			let at = bad.len() - back;
+			bad[at] = 2;
+			let mut slice = bad.as_slice();
+			assert!(matches!(
+				crate::coding::decode_buf(&mut slice, Version::Lite07, |r, v| TrackInfo::decode_msg(r, v)),
+				Err(DecodeError::InvalidValue)
+			));
+		}
+	}
+
+	/// A relay's lite-05/06 copy tells a lite-07 subscriber it answers live subscriptions alone,
+	/// which the subscriber's copy then carries as legacy too.
+	#[test]
+	fn lite07_carries_live_only() {
+		let legacy = crate::track::Info {
+			legacy: true,
+			..Default::default()
+		};
+		let info = TrackInfo::serve(&legacy, Version::Lite07);
+		assert!(info.live_only);
+		assert_eq!(info.encode_bytes(Version::Lite07).unwrap().last(), Some(&1));
+		assert!(crate::track::Info::from(info_roundtrip(Version::Lite07, &info)).legacy);
+
+		// An older peer cannot be told, and a fresh track is not live-only.
+		assert!(!TrackInfo::serve(&legacy, Version::Lite06).live_only);
+		assert!(!TrackInfo::serve(&crate::track::Info::default(), Version::Lite07).live_only);
 	}
 
 	/// An older peer cannot be told, so a compressed track is never described to one.
@@ -484,6 +524,7 @@ mod test {
 	#[test]
 	fn track_info_roundtrips_varint_and_priority_bounds() {
 		let info = TrackInfo {
+			live_only: false,
 			refresh: crate::track::Refresh::default(),
 			priority: i8::MIN,
 			max_age: None,
@@ -504,6 +545,7 @@ mod test {
 	#[test]
 	fn track_info_encodes_sub_millisecond_max_age_as_zero() {
 		let info = TrackInfo {
+			live_only: false,
 			refresh: crate::track::Refresh::default(),
 			priority: 0,
 			max_age: Some(Duration::from_nanos(999_999)),
@@ -518,6 +560,7 @@ mod test {
 	fn track_info_encode_rejects_max_age_past_varint() {
 		// Lite-07 varints carry the whole u64, and the age goes on the wire plus one.
 		let info = TrackInfo {
+			live_only: false,
 			refresh: crate::track::Refresh::default(),
 			priority: 7,
 			max_age: Some(Duration::from_millis(u64::MAX)),

@@ -1287,7 +1287,7 @@ mod tests {
 		for key in 0..3 {
 			let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
 			group
-				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
+				.write_frame(crate::Timestamp::from_millis(key).unwrap(), b"x".as_slice())
 				.unwrap();
 			group.finish().unwrap();
 		}

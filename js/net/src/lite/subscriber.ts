@@ -2007,8 +2007,9 @@ export class Subscriber {
 				interval: info.refreshInterval === undefined ? null : Duration.millis(info.refreshInterval),
 			},
 			compression: info.compress ? "deflate" : "none",
-			// Lite-05/06 timestamps may be send times, so the copy's groups skip the rewind check.
-			...(hasMediaTime(this.version) ? {} : { unchecked: true }),
+			// Lite-05/06 timestamps may be send times, so the copy's groups skip the rewind check, as
+			// do those of a copy its upstream received that way.
+			...(hasMediaTime(this.version) && !info.liveOnly ? {} : { unchecked: true }),
 		};
 	}
 

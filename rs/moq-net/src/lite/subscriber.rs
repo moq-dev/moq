@@ -250,8 +250,9 @@ struct TrackEntry {
 struct Rekey {
 	/// Each run's first sequence number, mapped to its last and the keys of both.
 	runs: BTreeMap<u64, Run>,
-	/// The numbers a DROP named outside every run, with its error, until a run reaches them.
-	dropped: rangemap::RangeMap<u64, crate::StreamError>,
+	/// The numbers known to hold no group the copy can key, outside every run, until a run
+	/// reaches them: a DROP, or a stream that ended or reset before its frame 0.
+	gone: rangemap::RangeMap<u64, Gone>,
 	/// Lite-06: the exclusive sequence number SUBSCRIBE_END named, until the group before it
 	/// arrives to key it.
 	end: Option<u64>,
@@ -300,6 +301,23 @@ struct Keyed {
 }
 
 impl Rekey {
+	/// Where to key the group numbered `seq` whose frame 0 is at `key`: a released publisher
+	/// stamps an untimed track with send times, so a group may tie the one numbered before it,
+	/// and is then keyed just past it, if that still falls below the group after.
+	fn place(&self, seq: u64, key: u64) -> u64 {
+		let Some((_, below)) = self.runs.range(..seq).next_back() else {
+			return key;
+		};
+		if seq <= below.last || key > below.keys.1 {
+			return key;
+		}
+		let past = below.keys.1.saturating_add(1);
+		match self.runs.range(seq + 1..).next() {
+			Some((_, above)) if past >= above.keys.0 => key,
+			_ => past,
+		}
+	}
+
 	/// Key the group numbered `seq` at `key`, refusing one out of order with the groups keyed
 	/// around it, and returning the keys it proves empty.
 	fn insert(&mut self, seq: u64, key: u64) -> Result<Keyed, Error> {
@@ -333,13 +351,14 @@ impl Rekey {
 					},
 				);
 				if let Some((first, _)) = below {
-					keyed.holes.extend(self.close(first));
+					self.close(first, &mut keyed.holes);
 				}
 				// The run holding the group now, merged with the one below or not.
 				if above.is_some()
 					&& let Some((first, _)) = self.runs.range(..=seq).next_back()
 				{
-					keyed.holes.extend(self.close(*first));
+					let first = *first;
+					while self.close(first, &mut keyed.holes) {}
 				}
 				self.bound();
 			}
@@ -351,60 +370,98 @@ impl Rekey {
 		Ok(keyed)
 	}
 
-	/// A DROP of the groups numbered `seqs` with `err`, returning the keys of the gaps it closes.
-	fn drop(&mut self, seqs: std::ops::Range<u64>, err: crate::StreamError) -> Vec<(std::ops::Range<u64>, Gone)> {
-		if seqs.is_empty() {
-			return Vec::new();
-		}
-		self.dropped.insert(seqs.clone(), err);
-		let firsts: Vec<u64> = match self.runs.range(..seqs.start).next_back() {
-			Some((first, _)) => std::iter::once(*first)
-				.chain(self.runs.range(seqs.start..seqs.end).map(|(first, _)| *first))
-				.collect(),
-			None => self.runs.range(seqs.start..seqs.end).map(|(first, _)| *first).collect(),
+	/// The groups numbered `seqs` hold nothing the copy can key, as `gone` says: a DROP, or a
+	/// stream that ended or reset before its frame 0. Returns the keys of the gaps it closes.
+	fn drop(&mut self, seqs: std::ops::Range<u64>, gone: Gone) -> Vec<(std::ops::Range<u64>, Gone)> {
+		let mut holes = Vec::new();
+		// Numbers inside a run are keyed already.
+		let unkeyed: Vec<_> = {
+			let mut unkeyed = vec![seqs.clone()];
+			for (first, run) in self.runs.range(..seqs.end) {
+				unkeyed = unkeyed
+					.into_iter()
+					.flat_map(|range| {
+						[
+							range.start..range.end.min(*first),
+							range.start.max(run.last + 1)..range.end,
+						]
+					})
+					.filter(|range| !range.is_empty())
+					.collect();
+			}
+			unkeyed
 		};
-		let holes = firsts.into_iter().filter_map(|first| self.close(first)).collect();
+		for range in unkeyed {
+			self.gone.insert(range, gone.clone());
+		}
+		// Each run from the one below `seqs` merges onward while the gap after it is known.
+		let mut next = self
+			.runs
+			.range(..seqs.start)
+			.next_back()
+			.or_else(|| self.runs.range(seqs.start..seqs.end).next())
+			.map(|(first, _)| *first);
+		while let Some(first) = next {
+			if !self.close(first, &mut holes) {
+				next = self.runs.range(first + 1..seqs.end).next().map(|(first, _)| *first);
+			}
+		}
 		self.bound();
 		holes
 	}
 
 	/// Merge the run starting at `first` with the next one if nothing unknown lies between them,
-	/// returning the keys between them, which hold no group.
-	fn close(&mut self, first: u64) -> Option<(std::ops::Range<u64>, Gone)> {
-		let run = *self.runs.get(&first)?;
-		let (next, after) = self
+	/// adding the keys between them, which hold no group, to `holes`. Whether they merged.
+	fn close(&mut self, first: u64, holes: &mut Vec<(std::ops::Range<u64>, Gone)>) -> bool {
+		let Some(run) = self.runs.get(&first).copied() else {
+			return false;
+		};
+		let Some((next, after)) = self
 			.runs
 			.range(run.last + 1..)
 			.next()
-			.map(|(next, after)| (*next, *after))?;
+			.map(|(next, after)| (*next, *after))
+		else {
+			return false;
+		};
 		let between = run.last + 1..next;
 		let gone = match between.is_empty() {
 			true => Gone::Skipped,
 			false => {
-				if self.dropped.gaps(&between).next().is_some() {
-					return None;
+				if self.gone.gaps(&between).next().is_some() {
+					return false;
 				}
-				let err = self.dropped.get(&between.start).expect("covered").clone();
-				self.dropped.remove(between);
-				Gone::Dropped(err)
+				// Dropped if any number in between was; skipped only if none was.
+				let gone = self
+					.gone
+					.overlapping(&between)
+					.map(|(_, gone)| gone.clone())
+					.find(|gone| matches!(gone, Gone::Dropped(_)))
+					.unwrap_or(Gone::Skipped);
+				self.gone.remove(between);
+				gone
 			}
 		};
 		self.runs.remove(&next);
 		let merged = self.runs.get_mut(&first).expect("held above");
 		merged.last = after.last;
 		merged.keys.1 = after.keys.1;
-		Some((run.keys.1 + 1..after.keys.0, gone)).filter(|(keys, _)| !keys.is_empty())
+		let keys = run.keys.1 + 1..after.keys.0;
+		if !keys.is_empty() {
+			holes.push((keys, gone));
+		}
+		true
 	}
 
-	/// Forget the oldest runs and drops past [`RUNS`] each.
+	/// Forget the oldest runs and gone ranges past [`RUNS`] each.
 	fn bound(&mut self) {
 		while self.runs.len() > RUNS {
 			self.runs.pop_first();
 		}
-		while self.dropped.len() > RUNS {
-			let oldest = self.dropped.first_range_value().map(|(range, _)| range.clone());
+		while self.gone.len() > RUNS {
+			let oldest = self.gone.first_range_value().map(|(range, _)| range.clone());
 			match oldest {
-				Some(oldest) => self.dropped.remove(oldest),
+				Some(oldest) => self.gone.remove(oldest),
 				None => break,
 			}
 		}
@@ -749,12 +806,31 @@ impl TrackEntry {
 		lead: Option<u64>,
 		now: crate::time::Instant,
 	) -> Result<Option<lite::Group>, Error> {
-		let Some(lead) = lead.filter(|_| wire.frame_start == 0) else {
-			drop(Reading::open(&self.tail, Some(wire.key), now));
-			return Ok(None);
+		let lead = match (lead, wire.frame_start) {
+			(Some(lead), 0) => lead,
+			// An empty group: the copy holds no group for it.
+			(None, 0) => {
+				self.lost(wire.key, Gone::Skipped, now);
+				return Ok(None);
+			}
+			_ => {
+				drop(Reading::open(&self.tail, Some(wire.key), now));
+				return Ok(None);
+			}
 		};
-		let key = u64::try_from(crate::coding::varint::unzigzag(lead)).map_err(|_| Error::TimestampMismatch)?;
-		let keyed = self.rekey.insert(wire.key, key)?;
+		let keyed = u64::try_from(crate::coding::varint::unzigzag(lead))
+			.map_err(|_| Error::TimestampMismatch)
+			.and_then(|key| {
+				let key = self.rekey.place(wire.key, key);
+				Ok((key, self.rekey.insert(wire.key, key)?))
+			});
+		let (key, keyed) = match keyed {
+			Ok(keyed) => keyed,
+			Err(err) => {
+				self.lost(wire.key, Gone::Dropped(crate::StreamError::from(&err)), now);
+				return Err(err);
+			}
+		};
 		wire.key = key;
 		for (keys, gone) in keyed.holes {
 			self.hole(keys, gone);
@@ -766,6 +842,15 @@ impl TrackEntry {
 			tracing::warn!(group = end, %err, "subscribe end below a received group");
 		}
 		Ok(Some(wire))
+	}
+
+	/// Lite-05/06: account the stream of the group numbered `seq`, which holds no frame 0 the
+	/// copy can key, as `gone`, so the gaps around it can still close.
+	fn lost(&mut self, seq: u64, gone: Gone, now: crate::time::Instant) {
+		drop(Reading::open(&self.tail, Some(seq), now));
+		for (keys, gone) in self.rekey.drop(seq..seq + 1, gone) {
+			self.hole(keys, gone);
+		}
 	}
 
 	/// Lite-05/06: record `keys` as holding no group, on the copy or once it is accepted.
@@ -1836,11 +1921,22 @@ impl GroupRecv {
 		let received: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
 		// Lite05/06 key a group by its frame 0's timestamp, which leads the stream. A stream of no
 		// subscription is refused first rather than waiting on its frame.
-		let lead: Option<u64> = wait!(Lead => match self.subscriber.version.rekeys() && received.frame_start == 0 {
+		let lead: Result<Option<u64>, Error> = wait!(Lead => match self.subscriber.version.rekeys() && received.frame_start == 0 {
 			true if !self.subscriber.subscribes.lock().contains_key(&received.subscribe) => Poll::Ready(Err(Error::Cancel)),
 			true => self.reader.poll_varint_peek_maybe(waiter),
 			false => Poll::Ready(Ok(None)),
-		})?;
+		});
+		// A stream reset before its frame 0 still accounts for its group.
+		let lead = match lead {
+			Ok(lead) => lead,
+			Err(err) => {
+				if let Some(entry) = self.subscriber.subscribes.lock().get_mut(&received.subscribe) {
+					let gone = Gone::Dropped(crate::StreamError::from(&err));
+					entry.lost(received.key, gone, self.subscriber.runtime.now());
+				}
+				return Poll::Ready(Err(err));
+			}
+		};
 		// The key the tail counts: the group's sequence number before lite-07.
 		let wire: u64 = received.key;
 		let hdr: lite::Group = match self.subscriber.version.rekeys() {
@@ -2377,9 +2473,16 @@ impl FrameIngest {
 							let Some(raw) = ready!(self.poll_header_varint(reader, size.is_none(), waiter))? else {
 								return Poll::Ready(Ok(None));
 							};
-							self.clock
+							let next = self
+								.clock
 								.decode_delta(raw)
-								.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?
+								.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
+							// Lite-05/06's frame 0 keys its group, past the one before when it tied
+							// it, so it sits at the key; later deltas still count from the wire's.
+							match !self.framing.length_first && self.frame_start == 0 && self.empty {
+								true => next.max(group.key),
+								false => next,
+							}
 						}
 					};
 					let scale = self.framing.timescale.expect("only a timed track is stamped");
@@ -5786,28 +5889,67 @@ mod tests {
 			end: None,
 		};
 		let mut rekey = Rekey::default();
-		assert_eq!(rekey.drop(1..20, err.clone()), [], "nothing keyed to map it by");
+		let drop = |rekey: &mut Rekey, seqs| rekey.drop(seqs, Gone::Dropped(err.clone()));
+		assert_eq!(drop(&mut rekey, 1..20), [], "nothing keyed to map it by");
 		// Newest first, as a descending subscription delivers.
 		assert_eq!(rekey.insert(20, 500).unwrap(), Keyed::default());
 		assert_eq!(rekey.insert(0, 0).unwrap(), dropped(1..500));
 		// A drop after both groups.
 		assert_eq!(rekey.insert(30, 900).unwrap(), Keyed::default());
-		assert_eq!(
-			rekey.drop(21..30, err.clone()),
-			[(501..900, Gone::Dropped(err.clone()))]
-		);
-		assert_eq!(rekey.drop(21..30, err.clone()), [], "mapped once");
+		assert_eq!(drop(&mut rekey, 21..30), [(501..900, Gone::Dropped(err.clone()))]);
+		assert_eq!(drop(&mut rekey, 21..30), [], "mapped once");
 		// Partly, then whole.
 		assert_eq!(rekey.insert(40, 1000).unwrap(), Keyed::default());
-		assert_eq!(rekey.drop(31..35, err.clone()), []);
-		assert_eq!(
-			rekey.drop(35..40, err.clone()),
-			[(901..1000, Gone::Dropped(err.clone()))]
-		);
+		assert_eq!(drop(&mut rekey, 31..35), []);
+		assert_eq!(drop(&mut rekey, 35..40), [(901..1000, Gone::Dropped(err.clone()))]);
 		// A drop reaching past the next group holds on for the one after.
-		assert_eq!(rekey.drop(41..50, err.clone()), []);
+		assert_eq!(drop(&mut rekey, 41..50), []);
 		assert_eq!(rekey.insert(42, 1100).unwrap(), dropped(1001..1100));
 		assert_eq!(rekey.insert(50, 1200).unwrap(), dropped(1101..1200));
+		// One drop spanning several runs closes every gap in it.
+		rekey.insert(54, 1300).unwrap();
+		rekey.insert(57, 1400).unwrap();
+		rekey.insert(60, 1500).unwrap();
+		assert_eq!(
+			drop(&mut rekey, 55..60),
+			[
+				(1301..1400, Gone::Dropped(err.clone())),
+				(1401..1500, Gone::Dropped(err.clone())),
+			]
+		);
+	}
+
+	/// A stream that ended before its frame 0 skips its number, and one reset first drops it, so
+	/// the gaps around either still close.
+	#[test]
+	fn rekey_closes_gaps_around_streams_without_frame_0() {
+		let mut rekey = Rekey::default();
+		rekey.insert(0, 0).unwrap();
+		rekey.insert(3, 300).unwrap();
+		assert_eq!(rekey.drop(1..2, Gone::Skipped), []);
+		assert_eq!(
+			rekey.drop(2..3, Gone::Dropped(crate::StreamError::Cancel)),
+			[(1..300, Gone::Dropped(crate::StreamError::Cancel))]
+		);
+		// A keyed number is never marked gone.
+		assert_eq!(rekey.drop(3..4, Gone::Skipped), []);
+		rekey.insert(4, 400).unwrap();
+	}
+
+	/// A group tying the frame 0 of the one numbered before it is keyed just past it, while that
+	/// still falls below the group after.
+	#[test]
+	fn rekey_places_a_tied_group_past_the_one_before() {
+		let mut rekey = Rekey::default();
+		rekey.insert(4, 100).unwrap();
+		assert_eq!(rekey.place(5, 100), 101);
+		assert_eq!(rekey.place(5, 90), 101);
+		assert_eq!(rekey.place(5, 150), 150);
+		rekey.insert(5, 101).unwrap();
+		rekey.insert(7, 102).unwrap();
+		// No room below the group after.
+		assert_eq!(rekey.place(6, 101), 101);
+		assert!(matches!(rekey.insert(6, 101), Err(Error::TimestampMismatch)));
 	}
 
 	/// Serve one Group Stream for `key` on subscription 7, accepted into `track`. Before
@@ -6268,9 +6410,9 @@ mod tests {
 			viewers: Default::default(),
 		});
 
-		// Legacy where the wire's timestamps may be send times, as the copy is accepted.
+		// Legacy where the copy is keyed by frame 0, as it is accepted.
 		let info = crate::track::Info {
-			legacy: !version.has_media_time(),
+			legacy: version.rekeys(),
 			..crate::track::Info::timed()
 		};
 		let track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "video", info);
@@ -8937,6 +9079,7 @@ mod tests {
 
 				let mut info = Vec::new();
 				lite::TrackInfo {
+					live_only: false,
 					refresh: crate::track::Refresh::default(),
 					priority: 0,
 					max_age: None,
@@ -8963,6 +9106,7 @@ mod tests {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 			let mut info = Vec::new();
 			lite::TrackInfo {
+				live_only: false,
 				refresh: crate::track::Refresh::default(),
 				priority: 0,
 				max_age: Some(Duration::from_secs(1)),
@@ -13841,7 +13985,8 @@ impl TrackServe {
 			(None, Sub::Active(active)) if !fills.is_empty() => active.demand.clone(),
 			(pref, _) => pref,
 		};
-		let idle = producer.idle_newest().filter(|_| opening);
+		// A legacy copy's upstream may be one too, which refuses a start naming a key.
+		let idle = producer.idle_newest().filter(|_| opening && !producer.info().legacy);
 		let request = self.wire_request(pref, idle);
 		// The demand's ranges and the fills' groups, widened together until they fit.
 		let (request, groups) = match ranged {
@@ -15169,9 +15314,9 @@ impl TrackServeRun {
 					let request = request.expect("request pending");
 					match res {
 						Ok((mut info, held)) => {
-							// Lite05/06 timestamps may be send times, so the copy's groups
-							// skip the rewind check.
-							info.legacy = !self.serve.subscriber.version.has_media_time();
+							// Lite05/06 number groups by sequence, which the copy keys by frame 0:
+							// it answers live subscriptions alone, as one whose upstream said so does.
+							info.legacy |= self.serve.subscriber.version.rekeys();
 							// Before the accept, so a relay serving the track on sees it.
 							self.datagrams = SharedDatagrams::new(&self.serve, &info);
 							let mut serve_loop = ServeLoop::adopt(&self.serve, request, info.clone(), dynamic, fetches);
@@ -16233,7 +16378,7 @@ impl ServeLoop {
 				// Lite05/06 name sequence numbers, which key the copy only between groups that arrived.
 				if serve.subscriber.version.rekeys() {
 					if let Some(entry) = serve.subscriber.subscribes.lock().get_mut(&active.id) {
-						for (keys, gone) in entry.rekey.drop(groups, error) {
+						for (keys, gone) in entry.rekey.drop(groups, Gone::Dropped(error)) {
 							entry.hole(keys, gone);
 						}
 					}

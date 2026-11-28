@@ -12,6 +12,13 @@ import { hasCompression, hasGroupOrder, hasRefresh, hasTrackStream, Version, wir
 const COMPRESSION_NONE = 0;
 const COMPRESSION_DEFLATE = 1;
 
+// A varint like Rust's, so both sides accept the same encodings.
+async function decodeLiveOnly(r: Reader): Promise<boolean> {
+	const flag = await r.u53();
+	if (flag > 1) throw new ProtocolViolation(`invalid live only: ${flag}`);
+	return flag === 1;
+}
+
 async function decodeCompression(r: Reader): Promise<boolean> {
 	const codec = await r.u53();
 	switch (codec) {
@@ -98,6 +105,11 @@ export class TrackInfo {
 	 * each FRAME carrying its inflated size. Lite-07 only.
 	 */
 	compress: boolean;
+	/**
+	 * Whether the track answers live subscriptions alone: a relay's copy of it came over
+	 * lite-05/06, whose groups no key can be asked by. Lite-07 only.
+	 */
+	liveOnly: boolean;
 
 	constructor({
 		priority = 0,
@@ -106,6 +118,7 @@ export class TrackInfo {
 		refresh,
 		refreshInterval,
 		compress = false,
+		liveOnly = false,
 	}: {
 		priority?: number;
 		maxAge?: number;
@@ -113,6 +126,7 @@ export class TrackInfo {
 		refresh?: number;
 		refreshInterval?: number;
 		compress?: boolean;
+		liveOnly?: boolean;
 	}) {
 		if (!Number.isInteger(priority) || priority < -128 || priority > 127) {
 			throw new RangeError(`priority must be an integer in -128..=127: ${priority}`);
@@ -131,6 +145,7 @@ export class TrackInfo {
 		this.maxAge = maxAge;
 		this.timescale = timescale === undefined ? undefined : Timescale(timescale);
 		this.compress = compress;
+		this.liveOnly = liveOnly;
 	}
 
 	async #encode(w: Writer, version: Version) {
@@ -145,7 +160,10 @@ export class TrackInfo {
 			await w.u53(this.refresh === undefined ? 0 : this.refresh + 1);
 			await w.u62(this.refreshInterval === undefined ? 0n : BigInt(this.refreshInterval) + 1n);
 		}
-		if (hasCompression(version)) await w.u53(this.compress ? COMPRESSION_DEFLATE : COMPRESSION_NONE);
+		if (hasCompression(version)) {
+			await w.u53(this.compress ? COMPRESSION_DEFLATE : COMPRESSION_NONE);
+			await w.u53(this.liveOnly ? 1 : 0);
+		}
 	}
 
 	static async #decode(r: Reader, version: Version): Promise<TrackInfo> {
@@ -171,6 +189,7 @@ export class TrackInfo {
 		if (interval > BigInt(Number.MAX_SAFE_INTEGER))
 			throw new RangeError("refreshInterval exceeds safe milliseconds");
 		const compress = hasCompression(version) ? await decodeCompression(r) : false;
+		const liveOnly = hasCompression(version) ? await decodeLiveOnly(r) : false;
 		return new TrackInfo({
 			priority,
 			maxAge,
@@ -178,6 +197,7 @@ export class TrackInfo {
 			refresh: refresh === -1 ? undefined : refresh,
 			refreshInterval: interval === -1n ? undefined : Number(interval),
 			compress,
+			liveOnly,
 		});
 	}
 

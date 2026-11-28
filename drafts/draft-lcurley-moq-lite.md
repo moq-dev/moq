@@ -724,12 +724,14 @@ TRACK_INFO Message {
   Refresh opt(i),            ; u32 byte ratio trigger
   Refresh Interval opt(i),   ; ms minimum interval between refreshes
   Compression (i),           ; 0x0 = none, 0x1 = DEFLATE (other -> PROTOCOL_VIOLATION)
+  Live Only (i),             ; 0x0 or 0x1 (other -> PROTOCOL_VIOLATION)
 }
 ~~~
 
 - **Publisher Max Age**: upper bound on non-latest group retention (inverse of HTTP `max-age`: publisher MAY evict sooner under memory pressure; `opt(i)` value `1` = 0 ms, caching only the latest group).
 - **Refresh / Refresh Interval**: when omitting both, the Track never refreshes. A live-edge join requests a new group if the newest group's bytes after frame 0 exceed `Refresh * frame_0_bytes` (or always if `Refresh` is absent); an explicit `Wanted Start` requests regardless of ratio when `Refresh Interval` is set (else like a join). Requests wait until `Refresh Interval` has elapsed on the local monotonic clock since the newest group arrived/started, coalesce until a newer group arrives, never stall delivery of the newest cached group, and propagate upstream via `SUBSCRIBE_UPDATE.Wanted Start`.
 - **Compression**: `0x1` enables per-group DEFLATE {{moqflate}} and adds `Inflated Size` to `FRAME`.
+- **Live Only**: `0x1` means the publisher answers only live subscriptions on this Track: a Range with a `Time` or `Position` Anchor is refused with `NOT_SUPPORTED`. A relay sets it on a copy received over moq-lite-05/06, whose groups are numbered by sequence rather than named by Group Start, and on a copy whose upstream set it.
 
 ### TRACKS, TRACKS_ADD, TRACKS_REMOVE, TRACKS_FINISH {#tracks}
 ~~~
@@ -1099,7 +1101,7 @@ This document has no IANA actions.
 {:numbered="false"}
 
 - Added Tracks Stream (`0x8`: `TRACKS`, `TRACKS_ADD`/`REMOVE`/`FINISH` with `Kind`, `SYNCED`).
-- Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, optional `Publisher Max Age`, and scale-less `Timescale = 0`; added `SUBSCRIBE_UPDATE.Wanted Start`.
+- Added `TRACK_INFO` `Refresh`, `Refresh Interval`, `Compression`, `Live Only`, optional `Publisher Max Age`, and scale-less `Timescale = 0`; added `SUBSCRIBE_UPDATE.Wanted Start`.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61`; `2^64-1` reserved) and added `GROUP_END` (`Payload Length = 0` followed by `End Delta`) with non-overlapping `[start, End)` group spans.
 - Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), added `Max Age` to `SUBSCRIBE_DROP(OLD)`, per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_END.Error Code`; Subscribe Streams remain open until subscriber FIN.
 - Removed the Fetch Stream (`0x3`) and `FETCH`: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges with `Position` Anchors. A `Position` Anchor allows `Frame = 0`, names only the Group starting exactly at its `Timestamp`, and is exclusive as an `End`; reaching it closes the Group Stream with `FIN` and no `GROUP_END`. A subscriber's clean `FIN` ends only its updates: the publisher delivers the remaining Ranges and then FINs, so a `SUBSCRIBE` followed at once by `FIN` is a one-round-trip request, and a reset cancels.
