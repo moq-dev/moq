@@ -266,9 +266,6 @@ pub struct Connection {
 	probe_when_heard: bool,
 	/// When handshake CRYPTO was last recovered ahead of the PTO ([`Self::recover_crypto_early`])
 	early_crypto_sent: Option<Instant>,
-	/// The client acknowledged a Handshake packet carrying our ACK, so it knows we validated its
-	/// address and which of its Handshake packets we lack
-	handshake_ack_heard: bool,
 
 	//
 	// Congestion Control
@@ -334,6 +331,7 @@ impl Connection {
 			rem_cid_set: side.is_server(),
 			expected_token: Bytes::new(),
 			client_hello: None,
+			ack_heard: false,
 		});
 		let mut rng = StdRng::from_seed(rng_seed);
 		let path = PathData::new(remote, allow_mtud, None, 0, now, rng.random(), &config);
@@ -406,7 +404,6 @@ impl Connection {
 			heard_since_sent: false,
 			probe_when_heard: false,
 			early_crypto_sent: None,
-			handshake_ack_heard: false,
 
 			app_limited: false,
 			send_rate: None,
@@ -2148,7 +2145,9 @@ impl Connection {
 		for packet in newly_acked.elts() {
 			if let Some(info) = self.spaces[space].sent_packets.remove(packet) {
 				if let Some(acked) = info.largest_acked {
-					self.handshake_ack_heard |= space == SpaceId::Handshake;
+					if let State::Handshake(state) = &mut self.state {
+						state.ack_heard |= space == SpaceId::Handshake;
+					}
 					// Assume ACKs for all packets below the largest acknowledged in `packet` have
 					// been received. This can cause the peer to spuriously retransmit if some of
 					// our earlier ACKs were lost, but allows for simpler state tracking. See
@@ -3453,6 +3452,7 @@ impl Connection {
 					expected_token: Bytes::new(),
 					rem_cid_set: false,
 					client_hello: None,
+					ack_heard: false,
 				});
 				Ok(())
 			}
@@ -3619,8 +3619,8 @@ impl Connection {
 			}
 		} else if space == SpaceId::Handshake
 			&& self.side.is_server()
-			&& self.state.is_handshake()
-			&& !self.handshake_ack_heard
+			&& let State::Handshake(state) = &self.state
+			&& !state.ack_heard
 			&& !self.spaces[space].has_in_flight()
 			&& self.spaces[space].pending.crypto.is_empty()
 		{
@@ -5186,6 +5186,9 @@ mod state {
 		///
 		/// Only set for clients
 		pub(super) client_hello: Option<Bytes>,
+		/// The peer acknowledged a Handshake packet carrying our ACK, so it knows we validated its
+		/// address and which of its Handshake packets we lack
+		pub(super) ack_heard: bool,
 	}
 
 	#[derive(Clone)]
