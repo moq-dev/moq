@@ -7,7 +7,7 @@ name: Queue (pull request)
 # merge group, where it would pass the group before its build.
 #
 # The ruleset moves from `Queue`, which queue-build.yml's report job posts, to
-# `Queue build / Build`, the build job's own context, so the report job and its
+# `Merge queue / CI`, the build job's own context, so the report job and its
 # `checks: write` can go. Both report here until then, so every open PR head
 # already carries the new context when the ruleset switches; the `Queue` job
 # goes with the report job.
@@ -63,9 +63,9 @@ jobs:
           gh api "repos/$REPO/check-runs" -f name="$CONTEXT" -f head_sha="$SHA" -f status=completed -f conclusion=skipped \
             -f "output[title]=$CONTEXT" -f 'output[summary]=Skipped on the pull request; the merge queue builds the group.' --silent
 
-  # The context of queue-build.yml's Build job as queue.yml calls it.
-  queue-build:
-    name: Queue build / Build
+  # The context of queue-build.yml's CI job as queue.yml's Merge queue job calls it.
+  merge-queue:
+    name: Merge queue / CI
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -75,7 +75,7 @@ jobs:
     steps:
       - name: Report the skipped context
         env:
-          CONTEXT: Queue build / Build
+          CONTEXT: Merge queue / CI
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ inputs.sha }}

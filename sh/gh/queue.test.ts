@@ -92,7 +92,7 @@ assert.deepEqual(queue.on.merge_group, { types: ["checks_requested"] });
 assert.equal(queue.concurrency, undefined, "a cancelled group would report Queue cancelled");
 assert.deepEqual(queue.permissions, { contents: "read" });
 assert.deepEqual(Object.keys(queue.jobs), ["build"]);
-assert.equal(queue.jobs.build.name, "Queue build");
+assert.equal(queue.jobs.build.name, "Merge queue");
 assert.equal(
 	queue.jobs.build.uses,
 	"moq-dev/moq/.github/workflows/queue-build.yml@main",
@@ -106,7 +106,7 @@ assert.deepEqual(
 assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
 assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build gets no secrets");
 
-// queue-pr.yml reports `Queue` and `Queue build / Build` skipped on main PRs,
+// queue-pr.yml reports `Queue` and `Merge queue / CI` skipped on main PRs,
 // and on a dispatched open main PR head, with nothing but `checks: write` and
 // `pull-requests: read`. Both until main's ruleset moves from `Queue` to the
 // build job's own context, so every open PR head carries it at the switch.
@@ -119,7 +119,8 @@ assert.ok(queuePr.on.workflow_dispatch.inputs.sha.required);
 assert.equal(queuePr.concurrency, undefined, "a cancelled pull request run would fail the required context");
 assert.deepEqual(queuePr.permissions, { contents: "read" });
 // A job's context is its name; queue.yml's call reports the build as `<caller> / <job>`.
-const contexts = { queue: "Queue", "queue-build": `${queue.jobs.build.name} / Build` };
+const build = await workflow("queue-build");
+const contexts = { queue: "Queue", "merge-queue": `${queue.jobs.build.name} / ${build.jobs.build.name}` };
 assert.deepEqual(Object.keys(queuePr.jobs), Object.keys(contexts));
 for (const [id, context] of Object.entries(contexts)) {
 	const job = queuePr.jobs[id];
@@ -185,11 +186,10 @@ try {
 // queue-build.yml is the build queue.yml calls at main, which the moq-queue
 // runner group admits beside Nightly. Only that call runs it, and it builds
 // only in the merge queue, on the host's runner, read-only and without secrets.
-const build = await workflow("queue-build");
 assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
 assert.deepEqual(build.permissions, { contents: "read" });
 assert.deepEqual(Object.keys(build.jobs), ["build", "report"]);
-assert.equal(build.jobs.build.name, "Build");
+assert.equal(build.jobs.build.name, "CI");
 assert.equal(build.jobs.build.if, "github.event_name == 'merge_group'");
 assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "moq-queue"]);
 assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
