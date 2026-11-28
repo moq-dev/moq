@@ -216,9 +216,9 @@ pub struct Connection {
 	permit_idle_reset: bool,
 	/// Negotiated idle timeout
 	idle_timeout: Option<Duration>,
-	/// Keep-alive interval, derived from [`Self::idle_timeout`] unless configured
-	keep_alive: Option<Duration>,
-	/// The keep-alive [`Self::set_keep_alive`] started, which replaces [`Self::keep_alive`]
+	/// PING interval, derived from [`Self::idle_timeout`] unless configured
+	ping_interval: Option<Duration>,
+	/// The keep-alive [`Self::set_keep_alive`] started, which replaces [`Self::ping_interval`]
 	liveness: Option<Liveness>,
 	/// When the peer was last heard: the latest authenticated packet
 	heard: Instant,
@@ -381,7 +381,7 @@ impl Connection {
 				Some(dur) => Some(Duration::from_millis(dur.0)),
 			},
 			// Armed only once established, after the peer's parameters set it.
-			keep_alive: None,
+			ping_interval: None,
 			liveness: None,
 			heard: now,
 			keep_alive_probe: false,
@@ -2806,7 +2806,7 @@ impl Connection {
 		if self.liveness.is_some() {
 			return;
 		}
-		let interval = match self.keep_alive {
+		let interval = match self.ping_interval {
 			Some(x) if self.state.is_established() => x,
 			_ => return,
 		};
@@ -4522,13 +4522,10 @@ impl Connection {
 	fn set_peer_params(&mut self, params: TransportParameters) {
 		self.streams.set_params(&params);
 		self.idle_timeout = negotiate_max_idle_timeout(self.config.max_idle_timeout(), Some(params.max_idle_timeout));
-		self.keep_alive = Some(transport::keep_alive_interval(
-			self.config.keep_alive,
-			self.idle_timeout,
-		));
+		self.ping_interval = Some(transport::ping_interval(self.config.ping_interval, self.idle_timeout));
 		trace!(
-			"negotiated max idle timeout {:?}, keep-alive {:?}",
-			self.idle_timeout, self.keep_alive
+			"negotiated max idle timeout {:?}, ping interval {:?}",
+			self.idle_timeout, self.ping_interval
 		);
 		if let Some(info) = params.preferred_address {
 			self.rem_cids
@@ -5050,7 +5047,7 @@ pub enum Error {
 	///
 	/// If neither side is sending keep-alives, a connection will time out after a long enough idle
 	/// period even if the peer is still reachable. See also [`transport::Config::idle_timeout`]
-	/// and [`transport::Config::keep_alive`].
+	/// and [`transport::Config::ping_interval`].
 	#[error("timed out")]
 	TimedOut,
 	/// The handshake did not finish within [`transport::Config::handshake_timeout`]

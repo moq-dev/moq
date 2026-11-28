@@ -7289,7 +7289,7 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	let unset = moq_tokio::quic::Config::default().resolve();
 	assert_eq!(quic.max_streams, unset.max_streams);
 	assert_eq!(quic.idle_timeout, unset.idle_timeout);
-	assert_eq!(quic.keep_alive, unset.keep_alive);
+	assert_eq!(quic.ping_interval, unset.ping_interval);
 	assert_eq!(defaults.websocket.enabled, Some(true));
 	let backoff = moq_tokio::connection::Backoff::default();
 	assert_eq!(defaults.backoff.initial, Some(backoff.initial()));
@@ -7522,7 +7522,7 @@ async fn client_connects_with_every_knob_set() {
 		quic: MoqQuicConfig {
 			max_streams: Some(64),
 			idle_timeout: Some(Duration::from_secs(5)),
-			keep_alive: Some(Duration::ZERO),
+			ping_interval: Some(Duration::ZERO),
 			gso: Some(false),
 			mtu_discovery: Some(true),
 			congestion_control: Some(MoqCongestionControl::cubic()),

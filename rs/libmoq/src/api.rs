@@ -1683,11 +1683,11 @@ pub struct moq_client_config {
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is present.
 	pub has_quic_idle_timeout: bool,
-	/// The QUIC keep-alive interval in microseconds; zero or absent derives it
-	/// from the idle timeout both ends negotiate, so the defaults leave it absent.
-	pub quic_keep_alive_us: u64,
-	/// Whether `quic_keep_alive_us` is present.
-	pub has_quic_keep_alive: bool,
+	/// The QUIC PING interval in microseconds; zero or absent derives it from
+	/// the idle timeout both ends negotiate, so the defaults leave it absent.
+	pub quic_ping_interval_us: u64,
+	/// Whether `quic_ping_interval_us` is present.
+	pub has_quic_ping_interval: bool,
 	/// Generic segmentation offload and path MTU discovery. Both default to the
 	/// backend's choice, so both need their flag.
 	pub quic_gso: bool,
@@ -1796,9 +1796,9 @@ pub extern "C" fn moq_client_defaults() -> moq_client_config {
 		dst.has_quic_max_streams = true;
 		dst.quic_idle_timeout_us = micros(quic.idle_timeout.unwrap_or_default());
 		dst.has_quic_idle_timeout = true;
-		if let Some(keep_alive) = quic.keep_alive {
-			dst.quic_keep_alive_us = micros(keep_alive);
-			dst.has_quic_keep_alive = true;
+		if let Some(interval) = quic.ping_interval {
+			dst.quic_ping_interval_us = micros(interval);
+			dst.has_quic_ping_interval = true;
 		}
 
 		dst
@@ -2034,10 +2034,10 @@ pub struct moq_server_config {
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is set.
 	pub has_quic_idle_timeout: bool,
-	/// The QUIC keep-alive interval in microseconds; zero derives it from the idle timeout.
-	pub quic_keep_alive_us: u64,
-	/// Whether `quic_keep_alive_us` is set.
-	pub has_quic_keep_alive: bool,
+	/// The QUIC PING interval in microseconds; zero derives it from the idle timeout.
+	pub quic_ping_interval_us: u64,
+	/// Whether `quic_ping_interval_us` is set.
+	pub has_quic_ping_interval: bool,
 	/// Whether to use UDP generic segmentation offload.
 	pub quic_gso: bool,
 	/// Whether `quic_gso` is set.
@@ -2085,7 +2085,7 @@ pub(crate) unsafe fn parse_server(config: &moq_server_config) -> Result<moq_toki
 		crate::client::Quic {
 			max_streams: config.has_quic_max_streams.then_some(config.quic_max_streams),
 			idle_timeout_us: config.has_quic_idle_timeout.then_some(config.quic_idle_timeout_us),
-			keep_alive_us: config.has_quic_keep_alive.then_some(config.quic_keep_alive_us),
+			ping_interval_us: config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
 			gso: config.has_quic_gso.then_some(config.quic_gso),
 			mtu_discovery: config.has_quic_mtu_discovery.then_some(config.quic_mtu_discovery),
 			congestion_control: ffi::parse_str_optional(

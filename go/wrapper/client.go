@@ -99,8 +99,8 @@ type QUICConfig struct {
 	MaxStreams uint64
 	// IdleTimeout is how long an idle connection survives before it is dropped.
 	IdleTimeout *time.Duration
-	// KeepAlive is the keep-alive ping interval. Zero uses the default.
-	KeepAlive *time.Duration
+	// PingInterval is how often an idle connection sends a PING. Zero uses the default.
+	PingInterval *time.Duration
 	// GSO toggles UDP generic segmentation offload, which batches sends into one syscall.
 	GSO *bool
 	// MTUDiscovery toggles path MTU discovery.
@@ -138,7 +138,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		{"race", c.Race},
 		{"resolution delay", c.ResolutionDelay},
 		{"QUIC idle timeout", c.QUIC.IdleTimeout},
-		{"QUIC keep-alive", c.QUIC.KeepAlive},
+		{"QUIC ping interval", c.QUIC.PingInterval},
 		{"websocket delay", c.WebSocket.Delay},
 	} {
 		if err := bridge.NonNegative(d.value, d.name); err != nil {
@@ -181,7 +181,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		Quic: ffi.MoqQuicConfig{
 			MaxStreams:        maxStreams,
 			IdleTimeout:       c.QUIC.IdleTimeout,
-			KeepAlive:         c.QUIC.KeepAlive,
+			PingInterval:      c.QUIC.PingInterval,
 			Gso:               c.QUIC.GSO,
 			MtuDiscovery:      c.QUIC.MTUDiscovery,
 			CongestionControl: optional(c.QUIC.CongestionControl),

@@ -485,7 +485,7 @@ async fn a_killed_relay_s_clients_are_reset_by_the_one_it_replaced() {
 	let url = format!("https://127.0.0.1:{port}/handoff");
 	let mut quic = quic();
 	// Keeps sending, so a reset comes back at once.
-	quic.keep_alive = Some(Duration::from_millis(200).into());
+	quic.ping_interval = Some(Duration::from_millis(200).into());
 
 	let mut old = relay(dir.path(), &cert, &key, port, &notify_path);
 	ready(&notify, &mut old).await;

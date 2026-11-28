@@ -31,7 +31,7 @@ constexpr const char *BACKOFF_TIMEOUT = "backoff_timeout_ms";
 constexpr const char *QUIC_CONGESTION_CONTROL = "quic_congestion_control";
 constexpr const char *QUIC_MAX_STREAMS = "quic_max_streams";
 constexpr const char *QUIC_IDLE_TIMEOUT = "quic_idle_timeout_ms";
-constexpr const char *QUIC_KEEP_ALIVE = "quic_keep_alive_ms";
+constexpr const char *QUIC_PING_INTERVAL = "quic_ping_interval_ms";
 constexpr const char *QUIC_GSO = "quic_gso";
 constexpr const char *QUIC_MTU_DISCOVERY = "quic_mtu_discovery";
 constexpr const char *QUIC_QLOG = "quic_qlog";
@@ -221,7 +221,7 @@ const std::vector<Field> &Fields()
 		f.push_back(Number(QUIC_IDLE_TIMEOUT, "Idle timeout (ms)",
 				   Millis(d.quic.idle_timeout, QUIC_IDLE_TIMEOUT), 0, 600000, 1000,
 				   "How long an idle connection survives before it is dropped."));
-		f.push_back(Number(QUIC_KEEP_ALIVE, "Keep-alive interval (ms)", 0, 0, 60000, 100,
+		f.push_back(Number(QUIC_PING_INTERVAL, "PING interval (ms)", 0, 0, 60000, 100,
 				   "0 derives the interval from the negotiated idle timeout."));
 		f.push_back(Choose(QUIC_GSO, "UDP segmentation offload", AutoOnOff(), false,
 				   "Batches sends into one syscall. Turn it off if large sends vanish; some "
@@ -360,7 +360,7 @@ std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 	}
 	config.quic.max_streams = Amount(settings, QUIC_MAX_STREAMS, error);
 	config.quic.idle_timeout = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error);
-	config.quic.keep_alive = Milliseconds(settings, QUIC_KEEP_ALIVE, error);
+	config.quic.ping_interval = Milliseconds(settings, QUIC_PING_INTERVAL, error);
 	config.quic.gso = TriState(settings, QUIC_GSO, error);
 	config.quic.mtu_discovery = TriState(settings, QUIC_MTU_DISCOVERY, error);
 	if (const char *qlog = OptionalString(settings, QUIC_QLOG))

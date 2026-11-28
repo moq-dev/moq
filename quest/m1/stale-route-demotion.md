@@ -83,10 +83,10 @@ Guidance:
   for older protocols (`lite-05/06` and `moq-transport` still advertise real
   cost without a draining flag; only `lite-07` carries `DRAINING`).
 - `moq-tokio` and `moq-relay` config: `moq_tokio::quic::Config`
-  (`rs/moq-tokio/src/quic.rs`) already has `keep_alive: Option<cli::Duration>`
-  for the single-duration NAT-binding ping interval (`--quic-keep-alive`).
-  Keep the new `soft`/`hard` probing config additive so it coexists cleanly
-  with `quic.keep_alive`, align its option shape with
+  (`rs/moq-tokio/src/quic.rs`) already has `ping_interval: Option<cli::Duration>`
+  for the single-duration NAT-binding ping interval (`--quic-ping-interval`).
+  Name the new `soft`/`hard` probing config `keep_alive` so it coexists cleanly
+  with `quic.ping_interval`, align its option shape with
   [Session keep-alive](https://github.com/moq-dev/moq/pull/9698), and mirror it on `moq-relay`'s
   `[limits.peer.quic]` (`rs/moq-relay/src/limits.rs` and `settings.rs`) so
   peer and dialed links can enable probing without touching local clients.

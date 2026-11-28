@@ -874,7 +874,7 @@ fn redundant_import(relay: &Relay, feed: &tokio::sync::mpsc::UnboundedSender<Chi
 		LITE_07,
 		"--quic-idle-timeout",
 		"2s",
-		"--quic-keep-alive",
+		"--quic-ping-interval",
 		"500ms",
 	];
 	let mut child = moq(relay, &global)
