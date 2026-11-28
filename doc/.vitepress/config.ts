@@ -1,6 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
@@ -25,6 +24,12 @@ const reference = (items: DefaultTheme.SidebarItem[], parent?: string): DefaultT
 			return { ...item, link, items: item.items && reference(item.items, item.link) };
 		});
 const api = reference(JSON.parse(readFileSync(new URL("../lib/js/api/typedoc-sidebar.json", import.meta.url), "utf8")));
+
+// Sphinx emits standalone HTML that VitePress serves in dev and copies on build.
+const pythonReference = new URL("../public/lib/py/api/", import.meta.url);
+const pythonGenerator = fileURLToPath(new URL("../lib/py/build-api.sh", import.meta.url));
+rmSync(pythonReference, { recursive: true, force: true });
+execFileSync("bash", [pythonGenerator, fileURLToPath(pythonReference)], { stdio: "inherit" });
 
 export default defineConfig({
 	title: "Media over QUIC",
@@ -321,12 +326,6 @@ export default defineConfig({
 
 	// Agent instructions, not a page.
 	srcExclude: ["AGENTS.md"],
-
-	// Sphinx emits standalone pages and assets alongside the VitePress guide.
-	buildEnd({ outDir }) {
-		const script = fileURLToPath(new URL("../lib/py/build-api.sh", import.meta.url));
-		execFileSync("bash", [script, join(outDir, "lib/py/api")], { stdio: "inherit" });
-	},
 
 	ignoreDeadLinks: [
 		// Localhost URLs are intentional for development examples and aren't

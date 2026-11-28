@@ -154,6 +154,6 @@ A catalog that needs a newer moq-hang draft than this build reads raises `Error.
 
 ## Reference
 
-- <a href="/lib/py/api/" target="_self">Python API reference</a>
+- [Python API reference (HTML)](/lib/py/api/index.html){target="_self"}
 - Source and examples: [`py/moq-rs`](https://github.com/moq-dev/moq/tree/main/py/moq-rs)
 - Raw bindings: [`moq-ffi`](https://pypi.org/project/moq-ffi/) on PyPI, for the unwrapped API

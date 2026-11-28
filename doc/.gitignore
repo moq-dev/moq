@@ -1,6 +1,7 @@
 # VitePress build output
 .vitepress/dist
 .vitepress/cache
+/public/lib/py/api/
 
 # Dependencies
 node_modules
