@@ -45,7 +45,13 @@ function watchCovered(
 	// Only the path and its ancestors can cover it, so routes beneath it (a viewer's echo, say)
 	// are neither listed nor waited on. `covering` and the check below keep a `Reader` that
 	// ignores the internal `exact` correct, if slower.
-	const announced = origin.announced(path, { hidden: true, covering: true, exact: true });
+	let announced: Moq.Announce.Consumer;
+	try {
+		announced = origin.announced(path, { hidden: true, covering: true, exact: true });
+	} catch {
+		// A path no session can ask about, such as one past the wire limits, is never covered.
+		return { covered: new Signal(false), synced: new Signal(true), close: () => {} };
+	}
 	const covered = new Signal(false);
 	const active = new Set<Moq.Path.Valid>();
 	void (async () => {

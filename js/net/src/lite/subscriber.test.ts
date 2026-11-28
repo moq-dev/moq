@@ -462,6 +462,30 @@ test("an update moves the route in place, even from another publisher", async ()
 	subscriber.close();
 });
 
+for (const [name, v] of [
+	["lite-06", Version.DRAFT_06],
+	["lite-07", Version.DRAFT_07],
+] as const) {
+	test(`a starred claim is kept on record but never listed on ${name}`, async () => {
+		const { subscriber, send, ok, settle } = announceHarness(v);
+		const announced = subscriber.routes();
+		await settle();
+		await ok();
+
+		// No origin accepts a `*`, so a listing never reports one; its id still retires cleanly.
+		const room = Path.from("room/ok");
+		await send((w) => claimer(v)(w, Path.from("room/*"), { identity: Identity.random(), hops: [PUBLISHER_A] }));
+		await send((w) => claimer(v)(w, room, { identity: Identity.random(), hops: [PUBLISHER_A] }));
+		expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
+		await send((w) => encodeAnnounceBroadcast(w, { status: "endedId", id: 0n }, v));
+		await send((w) => encodeAnnounceBroadcast(w, { status: "endedId", id: 1n }, v));
+		expect(await announced.next()).toMatchObject({ prefix: room, kind: "end" });
+
+		announced.close();
+		subscriber.close();
+	});
+}
+
 test("a lite-07 restart replaces the identity, and the next consume subscribes fresh", async () => {
 	const { subscriber, send, ok, settle } = announceHarness(Version.DRAFT_07);
 	const announced = subscriber.routes();

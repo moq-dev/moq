@@ -3812,6 +3812,13 @@ test("a `*` is refused everywhere a path is named", async () => {
 		granted.consume().announced().close();
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		expect(interests.filter((prefix) => Path.check(prefix as Path.Valid) !== undefined)).toEqual([]);
+		// So is one ending in an escaped `/`, which a peer's decoder refuses, while its siblings are watched.
+		interests.length = 0;
+		const escaped = origin.scope(Path.empty(), Path.Prefixes.parse(["ok", "bad\\/"]));
+		escaped.consume().announced().close();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(interests.filter((prefix) => Path.tryDecode(prefix) === undefined)).toEqual([]);
+		expect(interests).toContain("ok");
 		unlisten();
 		// A peer's request for one never reaches a claim covering it.
 		const claim = origin.claim(Path.from("room"));

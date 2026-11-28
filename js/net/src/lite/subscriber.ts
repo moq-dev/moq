@@ -610,8 +610,9 @@ export class Subscriber {
 		// version, where we drop the reflected announce on receipt instead. Matches the
 		// Rust subscriber's `exclude_hop: self.self_origin.id` in `run_announce_prefix`.
 		const msg = new AnnounceRequest(prefix, this.hop);
-		// Every path the peer sends lies beneath the prefix, so only hiding filters it.
-		const visible = (path: Path.Valid) => hidden || !hiddenBelow(prefix, path);
+		// Every path the peer sends lies beneath the prefix, so only hiding and a `*`, which no
+		// origin accepts, filter it.
+		const visible = (path: Path.Valid) => !path.includes("*") && (hidden || !hiddenBelow(prefix, path));
 
 		// Opened outside the try so the catch can reach it: a protocol violation below has
 		// to reset the stream, not just close our side of it.

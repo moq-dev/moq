@@ -230,6 +230,27 @@ test("announced lists routes beneath the prefix unless covering asks for those a
 	covering.close();
 });
 
+test("a starred announcement is never listed", async () => {
+	const pair = createMockTransportPair(ALPN.DRAFT_18);
+	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });
+	const listed = subscriber.routes();
+
+	// No origin accepts a `*`, so a listing never reports one.
+	for (const [requestId, path] of [
+		[0n, "room/*"],
+		[1n, "room/ok"],
+	] as const) {
+		const request = await Stream.open(pair.server, { version: VERSION });
+		void subscriber.runPublishNamespace(
+			new PublishNamespace({ requestId, trackNamespace: Path.from(path) }),
+			request,
+		);
+	}
+	expect(await listed.next()).toMatchObject({ prefix: Path.from("room/ok"), kind: "start" });
+
+	listed.close();
+});
+
 test("a prefix no request can carry is refused before anything is asked", () => {
 	const pair = createMockTransportPair(ALPN.DRAFT_18);
 	const subscriber = new Subscriber({ session: new NativeSession(pair.server, VERSION, true) });

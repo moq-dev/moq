@@ -604,10 +604,11 @@ export class Routed {
 	}
 }
 
-// Whether `reader` reports a claim at `path`.
+// Whether `reader` reports a claim at `path`. A path holding a `*` is kept on record but never
+// reported: no origin accepts one, and an older subscriber would read it as a wildcard.
 function visible(reader: Reader, path: Path.Valid): boolean {
 	const matches = Path.hasPrefix(reader.prefix, path) || (reader.covering && Path.hasPrefix(path, reader.prefix));
-	return matches && (reader.hidden || !hiddenBelow(reader.prefix, path));
+	return matches && !path.includes("*") && (reader.hidden || !hiddenBelow(reader.prefix, path));
 }
 
 // Where `reader` is shown a claim at `path`: there when it lies within the reader's prefix, at

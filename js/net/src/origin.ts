@@ -108,9 +108,10 @@ class Scope {
 	listed(prefix: Path.Valid): Path.Prefixes {
 		const rooted = new Path.Prefixes([Path.Prefix.parse(Path.encode(Path.join(this.root, prefix)))]);
 		if (!this.allowed) return rooted;
-		// A grant beneath the root can still pass the wire limits; no session could ask about it.
+		// A grant can still name a path the wire refuses, past its limits or ending in an escaped
+		// `/`; no session could ask about it.
 		const listed = this.allowed.intersect(rooted).toArray();
-		return new Path.Prefixes(listed.filter((member) => Path.check(member.text as Path.Valid) === undefined));
+		return new Path.Prefixes(listed.filter((member) => Path.tryDecode(member.text) !== undefined));
 	}
 
 	/** The root-relative prefixes this scope asks its peer about: its own, already disjoint. */
@@ -118,7 +119,7 @@ class Scope {
 		if (!this.allowed) return [Path.empty()];
 		return [...this.allowed.rebase(this.root)]
 			.map((prefix) => prefix.text as Path.Valid)
-			.filter((head) => Path.check(head) === undefined);
+			.filter((head) => Path.tryDecode(head) !== undefined);
 	}
 
 	#headsCache?: Path.Valid[];

@@ -1134,9 +1134,17 @@ enum PendingUpdate {
 	Announce(RouteMeta),
 	/// Another identity replaces the one the consumer holds (`old`), which left as `gone`;
 	/// a retraction before delivery retracts `old` for that reason.
-	Restart { old: RouteMeta, gone: Gone, new: RouteMeta },
+	Restart {
+		old: RouteMeta,
+		gone: Gone,
+		new: RouteMeta,
+	},
 	Unannounce(RouteMeta, Gone),
-	UnannounceAnnounce { old: RouteMeta, gone: Gone, new: RouteMeta },
+	UnannounceAnnounce {
+		old: RouteMeta,
+		gone: Gone,
+		new: RouteMeta,
+	},
 }
 
 /// How a route left a cursor: the origin ended it, or this node lost it.

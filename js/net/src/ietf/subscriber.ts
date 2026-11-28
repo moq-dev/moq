@@ -144,10 +144,11 @@ type Filter = { prefix: Path.Valid; hidden: boolean; covering: boolean };
 /** A local announce reader: its filter, and what settles once its request is off the wire. */
 type Asking = Filter & { gone?: Promise<void> };
 
-/** Whether a reader with `filter` sees an announcement at `path`. */
+/** Whether a reader with `filter` sees an announcement at `path`; never one holding a `*`, which no origin accepts. */
 function sees(filter: Filter, path: Path.Valid): boolean {
 	return (
 		(Path.hasPrefix(filter.prefix, path) || (filter.covering && Path.hasPrefix(path, filter.prefix))) &&
+		!path.includes("*") &&
 		(filter.hidden || !hiddenBelow(filter.prefix, path))
 	);
 }
