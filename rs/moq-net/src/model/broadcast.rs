@@ -2917,7 +2917,7 @@ mod test {
 	}
 
 	/// An abandoned track ends as a drop does while nobody wants it: cleanly, and a later lookup
-	/// asks for it afresh.
+	/// asks for it afresh. A clone or fill handler still held doesn't keep it open.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn an_unwanted_abandon_ends_cleanly() {
@@ -2930,17 +2930,20 @@ mod test {
 		drop(reader.await.unwrap());
 		let open = track.append_next().unwrap();
 		let demand = track.demand();
+		let (kept, _fills) = (track.clone(), track.requests());
 		track.abandon();
 
 		assert!(matches!(demand.closed().await, Ok(())));
 		assert!(open.is_aborted(), "nobody can finish the open group");
+		assert!(kept.append_next().is_err(), "the clone can't extend it");
 		dynamic.assert_no_request();
 		let _again = consumer.track("video").unwrap().subscribe(None);
 		dynamic.assert_request();
 	}
 
 	/// Unlike a drop, abandoning a track a reader still wants is never asked for again: the
-	/// reader, and one holding only the open group, read `Dropped`.
+	/// reader, and one holding only the open group, read `Dropped`, even while a clone or fill
+	/// handler is still held.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn an_abandoned_track_fails_its_reader_rather_than_renew() {
@@ -2956,11 +2959,15 @@ mod test {
 			.unwrap();
 		let mut held = reader.recv_group().await.unwrap().unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
+		let demand = track.demand();
+		let (kept, _fills) = (track.clone(), track.requests());
 		track.abandon();
 
 		dynamic.assert_no_request();
 		assert!(matches!(held.read_frame().await, Err(Error::Dropped)));
 		assert!(matches!(reader.recv_group().await, Err(Error::Dropped)));
+		assert!(matches!(demand.closed().await, Err(Error::Dropped)));
+		assert!(kept.append_next().is_err(), "the clone can't extend it");
 	}
 
 	/// A track the producer created follows the same rule: a reader still holding it when it
