@@ -12,4 +12,5 @@ rules:
     ignore:
       - nightly.yml
       - release-gate.yml
+      - release-kt-ffi.yml
       - release-shared-ffi.yml

@@ -1,0 +1,68 @@
+name: Release Kotlin
+
+# Publishes Kotlin once a month instead of on every `moq-ffi-v*` tag: one
+# `dev.moq:moq-ffi` release is about 74 MB, and Maven Central's default limits
+# fit about 78 MB a month (kt/README.md, Publishing to Maven Central). On the
+# 1st, after the monthly usage resets, this dispatches release-kt-ffi.yml on
+# the newest `moq-ffi-v*` tag unless Maven Central already has that version, so
+# a month with no new tag spends nothing. That run publishes the bindings, then
+# the `dev.moq:moq` wrapper at the same tag.
+#
+# A dispatch runs the same check at once, such as for a fix that cannot wait
+# for the month; it spends that month's budget.
+#
+# Dispatched rather than called: the `publish` Environment admits the release
+# tags but not `main`, where a scheduled run executes.
+
+on:
+  schedule:
+    - cron: "0 12 1 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-kt
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch the newest moq-ffi tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # `gh workflow run`.
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      - name: Find the newest tag
+        id: tag
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          tag=$(git ls-remote --tags --refs "$REPO_URL" 'moq-ffi-v*' | sed 's#.*refs/tags/##' | sort -V | tail -n1)
+          if [[ -z "$tag" ]]; then
+            echo "::error::no moq-ffi-v* tag found"
+            exit 1
+          fi
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+          echo "version=${tag#moq-ffi-v}" >>"$GITHUB_OUTPUT"
+
+      - name: Check Maven Central
+        id: central
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: just gh release maven-exists dev.moq moq-ffi "$VERSION"
+
+      - name: Dispatch the Kotlin publish
+        if: steps.central.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: gh workflow run release-kt-ffi.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"

@@ -15,11 +15,13 @@ name: Release Kotlin lib
 # because JNA is compileOnly.
 #
 # Those bindings come from this checkout, so a push is deferred while rs/moq-ffi
-# has changes since its release tag: the wrapper could call FFI API that no
-# published moq-ffi has. The FFI coordinator (release-shared-ffi.yml) calls
-# this workflow after its Kotlin publisher succeeds, then publishes from that
-# tag's commit. The call runs as the tag, which the `publish` Environment
-# admits, rather than as `main` under workflow_run.
+# has changes since its release tag, or while that tag's moq-ffi is not on
+# Maven Central: the wrapper could call FFI API that no published moq-ffi has.
+# Kotlin bindings publish once a month (release-kt.yml), and release-kt-ffi.yml
+# calls this workflow after it publishes them, then publishes from that tag's
+# commit. The call runs as the tag, which the `publish` Environment admits,
+# rather than as `main` under workflow_run. A wrapper bump against bindings
+# already on Maven Central still publishes on its push: it is about 0.3 MB.
 
 on:
   push:
@@ -38,7 +40,7 @@ on:
   workflow_dispatch:
   # A called run inherits its caller's event, which can be a dispatch on
   # `release`, so the caller says it is a dry-run rather than the event. The
-  # FFI coordinator's call on a `moq-ffi-v*` tag is the only non-dry call.
+  # Kotlin FFI publisher's call on a `moq-ffi-v*` tag is the only non-dry call.
   workflow_call:
     inputs:
       dry-run:
@@ -86,8 +88,8 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      # On an FFI tag the coordinator calls this only after its Kotlin
-      # publisher succeeded, so the tag is published. PRs run it too, so the
+      # On an FFI tag release-kt-ffi.yml calls this only after it published
+      # the tag's bindings. PRs run it too, so the
       # dry-run shows whether merging would publish.
       - name: Check for unreleased FFI changes
         id: ffi-diff
@@ -129,7 +131,7 @@ jobs:
             echo "dev.moq:moq:${VERSION} not published yet; moq-ffi ${FFI_VERSION} available; will publish."
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::dev.moq:moq-ffi:${FFI_VERSION} is not on Maven Central yet; skipping wrapper publish until it lands (then re-run this workflow)."
+            echo "::warning::dev.moq:moq-ffi:${FFI_VERSION} is not on Maven Central yet; skipping wrapper publish; the monthly Kotlin release (release-kt.yml) publishes it after the bindings."
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -137,7 +139,7 @@ jobs:
     name: Publish wrapper
     needs: [check-version]
     # PRs and nightly always run (dry-run). Pushes publish only when the version
-    # is new, as does the FFI coordinator's non-dry call under any event it
+    # is new, as does the Kotlin FFI publisher's non-dry call under any event it
     # inherits, such as a Nightly dispatched on a `moq-ffi-v*` tag. toJSON tells
     # that call's `false` from a direct dispatch's null, which `== false`
     # equates: a direct dispatch publishes only on `release`, whose

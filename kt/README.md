@@ -4,7 +4,7 @@ Ergonomic Kotlin wrappers around the [moq-ffi](../rs/moq-ffi) UniFFI bindings fo
 
 Two Kotlin Multiplatform artifacts (JVM + Android variants under each coordinate):
 
-- **`dev.moq:moq-ffi`**: the raw UniFFI bindings (`uniffi.moq.*`) plus the native libs. Auto-released on every `moq-ffi-v*` tag, so its version tracks the `moq-ffi` crate.
+- **`dev.moq:moq-ffi`**: the raw UniFFI bindings (`uniffi.moq.*`) plus the native libs. Released once a month from the newest `moq-ffi-v*` tag, so its version tracks the `moq-ffi` crate (see [Publishing to Maven Central](#publishing-to-maven-central)).
 - **`dev.moq:moq`**: the ergonomic wrapper layered on top. Versioned independently and published only when its version changes. It depends on `moq-ffi` via a floating range, so adding the wrapper transitively pulls the newest bindings patch.
 
 Most apps want `dev.moq:moq`. Reach for `dev.moq:moq-ffi` directly only if you want the raw FFI surface without the wrapper.
@@ -66,7 +66,7 @@ The `dev.moq` package is intentionally thin: Kotlin has extension functions, so 
 ## Versioning
 
 - `moqffi.version` (gradle.properties): the bindings version. CI overrides it from the `moq-ffi-v*` tag; only used for local dev otherwise.
-- `moq.version` (gradle.properties): the wrapper version, the source of truth. **Bump this by hand** to ship a new wrapper. `release-kt-lib.yml` reads it, checks whether `dev.moq:moq:<version>` is already on Maven Central, and publishes only if it isn't. If `rs/moq-ffi` changed since its last `moq-ffi-v*` tag, it waits and publishes after its Kotlin publisher succeeds in the next Release FFI run. Must stay `>= 0.3.0` (the line continues from the pre-split `dev.moq:moq` releases).
+- `moq.version` (gradle.properties): the wrapper version, the source of truth. **Bump this by hand** to ship a new wrapper. `release-kt-lib.yml` reads it, checks whether `dev.moq:moq:<version>` is already on Maven Central, and publishes only if it isn't. If `rs/moq-ffi` changed since its last `moq-ffi-v*` tag, or that tag's bindings are not on Maven Central yet, it waits and publishes after the bindings in the next monthly Kotlin release. Must stay `>= 0.3.0` (the line continues from the pre-split `dev.moq:moq` releases).
 
 ## Local development
 
@@ -123,9 +123,6 @@ Both `release-kt-ffi.yml` (bindings) and `release-kt-lib.yml` (wrapper) use [`co
 
 Both workflows wire the four secrets as `ORG_GRADLE_PROJECT_{mavenCentralUsername,mavenCentralPassword,signingInMemoryKey,signingInMemoryKeyPassword}` so the plugin picks them up automatically. The publish tasks are `:moq-ffi:publishAndReleaseToMavenCentral` and `:moq:publishAndReleaseToMavenCentral`.
 
-Maven Central [limits each organization's monthly publishing](https://central.sonatype.org/publish/maven-central-publishing-limits/), and [Usage Center](https://central.sonatype.com/publishing/usage) shows `dev.moq`'s usage against its limits. A `moq-ffi` release carries seven native libraries, about 74 MB, so the default limits (about 78 MB and 7 releases a month) fit roughly one Kotlin release a month.
+Maven Central [limits each organization's monthly publishing](https://central.sonatype.org/publish/maven-central-publishing-limits/), and [Usage Center](https://central.sonatype.com/publishing/usage) shows `dev.moq`'s usage against its limits. A `moq-ffi` release carries seven native libraries, about 74 MB, so the default limits (about 78 MB and 7 releases a month) fit one Kotlin release a month. Kotlin therefore publishes monthly rather than per tag: each `moq-ffi-v*` tag's Release FFI run only packages it, and on the 1st `release-kt.yml` dispatches `release-kt-ffi.yml` on the newest tag unless Maven Central has it, which publishes the bindings and then calls `release-kt-lib.yml` for the wrapper at the same tag. To ship a fix sooner, dispatch `release-kt.yml` (`gh workflow run release-kt.yml --repo moq-dev/moq`); it spends that month's budget, so check Usage Center first.
 
-The plugin reports a deployment the portal rejects as `Failed to stop service 'maven-central-build-service'`; the portal's reason follows `Deployment <id> failed validation` in the same log. A rejected deployment publishes nothing. When validation rejects the upload's content, such as its POM, fix it and release a new version. When the cause lies outside the upload, such as a usage limit, upload the same version again once it clears:
-
-- `moq-ffi`: dispatch `release-kt-ffi.yml` on its `moq-ffi-v*` tag. A tag's run skips the wrapper when its `moq-ffi` publish fails, so if `kt/gradle.properties`'s `moq.version` is not on Maven Central either, then dispatch `release-kt-lib.yml` on `release`.
-- The wrapper: rerun the failed run with `gh run rerun <run-id> --failed` (GitHub allows it within 30 days of the run), since a fresh dispatch publishes `release`'s current `moq.version` instead.
+The plugin reports a deployment the portal rejects as `Failed to stop service 'maven-central-build-service'`; the portal's reason follows `Deployment <id> failed validation` in the same log. A rejected deployment publishes nothing. When validation rejects the upload's content, such as its POM, fix it and release a new version. When the cause lies outside the upload, such as a usage limit, upload the same version again once it clears: rerun the failed `Release Kotlin FFI` run with `gh run rerun <run-id> --failed`, which reruns the publish and the wrapper job that depends on it at the same tag. GitHub allows that within 30 days of the run; after that, dispatch `release-kt.yml`, which publishes the newest tag and the wrapper version that tag carries.

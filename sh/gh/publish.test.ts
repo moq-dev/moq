@@ -47,13 +47,23 @@ test("tag runs reach their publishers without workflow_run", async () => {
 	expect(Object.keys(winget.on)).toEqual(["workflow_dispatch"]);
 	expect(winget.jobs.publish.environment).toBe("${{ github.ref_type == 'tag' && 'publish' || '' }}");
 
+	// Kotlin publishes monthly: the tag coordinator only packages it, and the
+	// schedule dispatches the newest tag, whose run publishes the wrapper after it.
 	const shared = await read("release-shared-ffi");
-	const lib = shared.jobs["kotlin-lib"];
+	expect(shared.jobs["kotlin-lib"]).toBeUndefined();
+	expect(shared.jobs.kotlin.with).toEqual({ "reuse-native": true });
+	const ffi = await read("release-kt-ffi");
+	expect(ffi.jobs.package.environment).toBe("${{ inputs.publish && github.ref_type == 'tag' && 'publish' || '' }}");
+	const lib = ffi.jobs.wrapper;
 	expect(lib.uses).toBe("./.github/workflows/release-kt-lib.yml");
-	expect(lib.needs).toEqual(["kotlin"]);
-	expect(lib.if).toContain("github.ref_type == 'tag'");
-	expect(lib.if).toContain("needs.kotlin.result == 'success'");
+	expect(lib.needs).toEqual(["package"]);
+	expect(lib.if).toBe("inputs.publish && github.ref_type == 'tag'");
 	expect(lib.with).toEqual({ "dry-run": false });
+	const monthly = await read("release-kt");
+	expect(Object.keys(monthly.on).sort()).toEqual(["schedule", "workflow_dispatch"]);
+	expect(JSON.stringify(monthly.jobs.dispatch.steps)).toContain(
+		'gh workflow run release-kt-ffi.yml --repo \\"$GITHUB_REPOSITORY\\" --ref \\"$TAG\\"',
+	);
 	const kt = await read("release-kt-lib");
 	expect(kt.on.workflow_run).toBeUndefined();
 	// The call inherits its caller's event, which can be a Nightly dispatched
