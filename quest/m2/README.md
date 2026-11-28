@@ -54,7 +54,7 @@ Decided 2026-11-26 (maintainer, pre-cut quest and consumer audit):
   `error-matches` `Ok(None)` before `0.22.0`; leaving all fences for the next
   API cut).
 - ✅ Moved three non-breaking quests out of m2 so they stop stalling m2 and the
-  five pre-cut release reviews: [TS export audio rate](/quest/m1/ts-export-audio-rate.md)
+  five pre-cut release reviews: [TS export audio rate](/quest/m3/ts-export-audio-rate.md)
   and [TS unpadded audio buffer](/quest/m3/ts-unpadded-audio-buffer.md) to m1 (moved on to m3
   2026-11-28),
   and kio's crates.io publish (since dropped: kio moved back into `rs/kio`) to m0 as a direct

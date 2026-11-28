@@ -8,7 +8,7 @@ on 2026-11-27, found by type size and confirmed with the idle heap profile.
 
 ## Plan
 
-The 2026-11-27 idle profile ([epic](/quest/m1/idle-conn-memory/README.md))
+The 2026-11-27 idle profile ([epic](/quest/m3/idle-conn-memory/README.md))
 put these allocations, per connection, in the session and WebTransport layers.
 A first pass (sizes read with `RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zprint-type-sizes`,
 which prints every future's layout on stable) shrank these, so a future's
