@@ -3,7 +3,7 @@
 ## Goal
 
 `dev.moq:moq-ffi` publishes to Maven Central for every `moq-ffi-v*` tag:
-Usage Center shows the `dev.moq` namespace's raised publishing limits, and
+Usage Center shows `dev.moq` publishing limits that cover its release cadence, and
 `https://repo1.maven.org/maven2/dev/moq/moq-ffi/0.4.28/moq-ffi-0.4.28.pom`
 returns 200.
 
@@ -24,9 +24,11 @@ not answered by the time the 0.22 cut needs 0.4.28, republish it anyway on or
 after 2026-12-01: it fits December's reset budget alone, but the cut's own
 `moq-ffi` publish would then be refused until the limit is raised.
 
-Once 0.4.28 is on Maven Central and the raised limits show in Usage Center, an
-agent deletes this quest; a 0.4.28 republished under December's reset alone
-leaves it open, since the next `moq-ffi` tag would be refused again.
+An agent deletes this quest once 0.4.28 is on Maven Central and Usage Center
+shows `dev.moq` limits that cover a month of `moq-ffi` releases (8 to 10 at
+about 74 MB each) with room left this month for the next one under every
+limit. A 0.4.28 republished under December's reset alone leaves it open, since
+the next `moq-ffi` tag would be refused again.
 
 ## Waiting
 
