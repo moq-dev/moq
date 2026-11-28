@@ -213,7 +213,7 @@ impl Ledger {
 	/// Shed one run to bound the ledger, returning whether it did: fold the oldest gap, giving
 	/// up on it early, or on a proven ledger, which never gives up on a gap, forget the lowest
 	/// run, claiming less than it was told rather than more.
-	pub fn give_up_oldest(&mut self) -> bool {
+	fn give_up_oldest(&mut self) -> bool {
 		if !self.proven {
 			return self.fold_oldest().is_some();
 		}

@@ -154,4 +154,13 @@ test("a proven ledger forgets its lowest run past MAX_RUNS without folding", () 
 	expect(tail.lost([{ start: 1n, end: 2n }])).toBe(false);
 	expect(tail.lost([{ start: 0n, end: 2n }])).toBe(true);
 	expect(tail.lost([{ start: cap * 2n, end: cap * 2n + 2n }])).toBe(false);
+	// Everything below what it forgot is spent, as is what it still accounts for above.
+	expect(tail.spent(0n, 5n)).toEqual([
+		{ start: 0n, end: 1n },
+		{ start: 2n, end: 3n },
+		{ start: 4n, end: 5n },
+	]);
+	// Once the forgotten prefix is accounted for again, what it owes above that is still on the wire.
+	tail.account(0n, 2n);
+	expect(tail.lost([{ start: 0n, end: 4n }])).toBe(false);
 });

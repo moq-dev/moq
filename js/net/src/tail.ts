@@ -2,6 +2,7 @@ import { type Duration, type Instant, now, sleep } from "@moq/clock";
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
 import { insertRun, type Run, runGaps, runsFrom } from "./internal.ts";
 import { GRACE, Ledger, MAX_RUNS } from "./ledger.ts";
+import { max, min } from "./util/key.ts";
 
 /** How a {@link Tail} measures its grace. */
 export interface TailOptions {
@@ -223,11 +224,27 @@ export class Tail {
 	/**
 	 * Whether a proven tail lost the proof for `owed`: a run it does not cover reaches below what
 	 * its ledger forgot, so it cannot tell a group still owed from one it forgot was accounted for.
-	 * Mirrors the Rust `Tail::lost`.
+	 * What it owes above that is still waited for, since the wire can yet account for it. Mirrors the
+	 * Rust `Tail::lost`.
 	 */
 	lost(owed: { start: bigint; end: bigint }[]): boolean {
 		const below = this.#ledger.forgotten;
-		return below !== undefined && owed.some((run) => run.start < below && !this.covers(run.start, run.end));
+		return (
+			below !== undefined && owed.some((run) => run.start < below && !this.covers(run.start, min(run.end, below)))
+		);
+	}
+
+	/**
+	 * What of `[start, end)` this tail spent on its subscription: what it accounts for, and everything
+	 * below what it forgot, which it may have been told of. A fill for any of it needs a fresh
+	 * subscription, since this one never reopens a group it delivered or dropped. Mirrors the Rust
+	 * `Tail::spent`.
+	 */
+	spent(start: bigint, end: bigint): Run[] {
+		const below = this.#ledger.forgotten ?? 0n;
+		const forgotten = min(end, below);
+		const spent: Run[] = start < forgotten ? [{ start, end: forgotten }] : [];
+		return [...spent, ...this.accounted(max(start, below), end)];
 	}
 
 	/**

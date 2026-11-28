@@ -72,11 +72,26 @@ impl Tail {
 
 	/// Whether a proven tail lost the proof for `owed`: a range it does not cover reaches below
 	/// what its ledger [forgot](Ledger::forgotten), so it cannot tell a group still owed from one
-	/// it forgot was accounted for, and waiting could never settle.
+	/// it forgot was accounted for, and waiting could never settle. What it owes above that is still
+	/// waited for, since the wire can yet account for it.
 	pub fn lost(&self, owed: &[Range<u64>]) -> bool {
-		self.ledger
-			.forgotten()
-			.is_some_and(|below| owed.iter().any(|owed| owed.start < below && !self.covers(owed.clone())))
+		self.ledger.forgotten().is_some_and(|below| {
+			owed.iter()
+				.any(|owed| owed.start < below && !self.covers(owed.start..owed.end.min(below)))
+		})
+	}
+
+	/// What of `groups` this tail has spent on its subscription: what it accounts for, and everything
+	/// below what it forgot, which it may have been told of. A fill for any of it needs a fresh
+	/// subscription, since this one never reopens a group it delivered or dropped.
+	pub fn spent(&self, groups: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+		let below = self.ledger.forgotten().unwrap_or(0);
+		let forgotten = groups.start..groups.end.min(below);
+		let rest = groups.start.max(below)..groups.end;
+		(!forgotten.is_empty())
+			.then_some(forgotten)
+			.into_iter()
+			.chain(self.accounted(rest))
 	}
 
 	/// Record that the publisher's FIN ended the track.
@@ -108,14 +123,15 @@ impl Tail {
 	/// Bill the ledger's gaps, then pay what the pool is owed from them: fold the oldest gaps
 	/// early, giving up on them as the grace passing would, until the debt is paid or none is
 	/// left. The run they split is the subscription's own, so an in-order feed bills nothing.
-	/// A proven tail folds no gap: it forgets its lowest runs instead (see [`Self::lost`]).
+	/// A proven tail folds none, so its gaps stay billed, bounded by [`crate::ledger::MAX_RUNS`]:
+	/// pool debt never costs it proof.
 	fn rebill(&mut self) {
 		let Some(bill) = &mut self.bill else {
 			return;
 		};
 		let bytes = |ledger: &Ledger| ledger.len().saturating_sub(1) as u64 * RUN_OVERHEAD;
 		bill.set(bytes(&self.ledger));
-		while bill.debt() > 0 && self.ledger.give_up_oldest() {
+		while bill.debt() > 0 && self.ledger.fold_oldest().is_some() {
 			bill.set(bytes(&self.ledger));
 		}
 	}
@@ -353,6 +369,15 @@ mod tests {
 		assert!(!lost(&tail, top..top + 1), "above what it forgot");
 		assert!(tail.covers(top..top + 1));
 		assert!(!lost(&tail, top + 1..top + 2), "still owed, and waited for");
+
+		// Everything below what it forgot is spent, as is what it still accounts for above.
+		let spent: Vec<_> = tail.spent(0..5).collect();
+		assert_eq!(spent, [0..1, 2..3, 4..5]);
+
+		// Once a merging arrival covers the forgotten prefix again, what it owes above that is still on
+		// the wire, so it has not lost proof.
+		tail.account(0..2, now);
+		assert!(!lost(&tail, 0..4), "only 3 is owed, above what it forgot");
 	}
 
 	/// A stream that outlives the grace still reaches `complete` once it finishes.

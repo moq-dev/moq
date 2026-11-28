@@ -327,7 +327,8 @@ impl RangeFills {
 				self.refused.insert(gap, Refusal::skipped());
 			}
 		}
-		// The groups the subscription already accounted for, which it never sends again, are
+		// The groups the subscription already spent (accounted for, or forgot whether it did),
+		// which it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them
 		// while a fill could hold them: a fill holds the first to land until its reader takes
 		// it, so each recovery serves at least that one. Past that, the pool would evict a
@@ -348,7 +349,7 @@ impl RangeFills {
 				unfit.extend(fill.unfit());
 			}
 			for run in asked.iter() {
-				for gone in tail.accounted(run.clone()) {
+				for gone in tail.spent(run.clone()) {
 					for gap in self.recovering.gaps(&gone).collect::<Vec<_>>() {
 						for owed in self.unrefused(gap) {
 							for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
@@ -891,11 +892,16 @@ impl Recovery {
 						tracing::debug!(%err, "recovery subscribe write failed");
 					}
 					// The publisher is done, so only its streams still landing are waited for,
-					// at most the grace, before what is left is refused.
+					// at most the grace, before what is left is refused. A proven tail that forgot
+					// what it still owes can never settle, so the fill is sent to ask again.
 					if let Some(settle) = draining {
-						let groups = self.groups.clone();
-						ready!(settle.poll(waiter, |tail| tail.covers(groups.clone())));
-						self.end(StreamError::NotFound);
+						let groups = std::slice::from_ref(&self.groups);
+						ready!(settle.poll(waiter, |tail| tail.covers(groups[0].clone()) || tail.lost(groups)));
+						let err = match active.tail.read().lost(std::slice::from_ref(&self.groups)) {
+							true => StreamError::Unroutable,
+							false => StreamError::NotFound,
+						};
+						self.end(err);
 						continue;
 					}
 					// TEMPORARY MIGRATION, see [`Recovery::walk`]: what is still owed once the

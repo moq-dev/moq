@@ -247,7 +247,8 @@ export class RangeFills {
 	 */
 	poll(tail: Tail, read: boolean): boolean {
 		const empty = this.isEmpty();
-		// The groups the subscription already accounted for, which it never sends again, are
+		// The groups the subscription already spent (accounted for, or forgot whether it did), which
+		// it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them: a key
 		// a reader is owed is never lost to the cache. Mirrors the Rust `RangeFills::poll`.
 		const asked: Run[] = [];
@@ -256,7 +257,7 @@ export class RangeFills {
 			if (run) insertRun(asked, run.start, run.end);
 		}
 		for (const run of asked) {
-			for (const gone of tail.accounted(run.start, run.end)) {
+			for (const gone of tail.spent(run.start, run.end)) {
 				for (const gap of runGaps(this.#recovering, gone.start, gone.end))
 					for (const owed of this.#unrefused(gap.start, gap.end))
 						insertRun(this.#toRecover, owed.start, owed.end);
