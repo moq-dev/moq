@@ -6,7 +6,9 @@
 //! groups its window admits from its floor, below its cap ([`Admitted`]), so a group no cursor
 //! admits is owed to nobody, however many stay attached. Each cursor counts what it admits
 //! here as its window, floor, or cap moves, so asking costs one descent of the counted cover
-//! whatever the audience, and a move costs the runs of the two snapshots.
+//! whatever the audience, and a move costs the runs of the two snapshots. A reader's
+//! subscription to a relayed copy counts every group until its cursor exists (see
+//! `Subscribing::reading`); a subscription only holding demand upstream counts nothing.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
@@ -68,14 +70,15 @@ impl Admits {
 	}
 }
 
-/// A cursor's admitted groups, counted in its track's [`Admits`] until it drops.
+/// What one cursor admits, or one reader's subscription before its cursor exists, counted
+/// in its track's [`Admits`] until it drops.
 pub(super) struct Counted {
 	cache: Arc<cache::Track>,
 	admitted: Admitted,
 }
 
 impl Counted {
-	/// Count `admitted` for a new cursor of the track behind `cache`.
+	/// Count `admitted` in the track behind `cache`.
 	pub(super) fn new(cache: Arc<cache::Track>, admitted: Admitted) -> Self {
 		cache.admits().replace(None, Some(&admitted));
 		Self { cache, admitted }

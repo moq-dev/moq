@@ -877,7 +877,9 @@ impl Copy {
 		// demand only once.
 		let mut wire = reader.wire(at.floor, at.end, resolved);
 		wire.resume = at.resume;
-		let pending = track.subscribe(wire);
+		let mut pending = track.subscribe(wire);
+		// A reader's copy: what it reads is owed from now, not once it first polls.
+		pending.reading();
 		// Keyed by position as subscribed: the reader's own keys from then on.
 		if !reader.ranges.keys().copied().eq(0..reader.ranges.len() as u64) {
 			let _ = pending.preferences().rekey(reader.ranges.keys().copied());

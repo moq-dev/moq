@@ -8199,6 +8199,7 @@ impl Consumer {
 			state,
 			subscription,
 			stats: self.stats.clone(),
+			admits: None,
 		})
 	}
 
@@ -8970,9 +8971,20 @@ pub struct Subscribing {
 	state: kio::Consumer<TrackState>,
 	subscription: Preferences,
 	stats: stats::Scope,
+	/// Every group, counted as admitted for a reader not yet reading (see [`Self::reading`]).
+	admits: Option<admits::Counted>,
 }
 
 impl Subscribing {
+	/// Count every group as admitted until the subscriber's cursor counts what it reads, for a
+	/// reader that resolves this later: until then nothing knows what it will pick up, and a
+	/// group it would must not read on past its start. A subscription only holding demand
+	/// reads nothing, so never counts.
+	pub(super) fn reading(&mut self) {
+		let cache = self.state.read().cache.clone();
+		self.admits = Some(admits::Counted::new(cache, Admitted::default()));
+	}
+
 	/// Lend `head` to group `key` of the subscribed copy; see [`Consumer::lend_head`].
 	pub(super) fn lend_head(&self, key: u64, head: Arc<group::Head>) {
 		let copies = self.state.read().lend(key, &head);
