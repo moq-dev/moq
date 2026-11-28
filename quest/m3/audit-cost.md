@@ -8,7 +8,7 @@ Run the `cost` audit: `quest audit cost` prints what it checks, what each findin
 
 Baseline: 2026-11-23 at `890ea4e531` (Nightly `45242597151` at `b29b90be29`: 219 jobs, **3,054.0 runner-minutes** total: `ubuntu-24.04-arm` 2,129.0m, `macos-latest` 291.5m, `ubuntu-24.04` 291.4m, `ubuntu-latest` 143.9m, Windows 135.5m, `self-hosted` 11.9m). The 12 `mutants` shards accounted for 847.7m (28% of Nightly). Shipping sizes baseline at `b29b90be29`: `js/net` 158.7 KiB brotli, `js/hang` 180.4 KiB, `js/watch` 203.2 KiB, `js/watch-ui` 214.1 KiB, `js/publish` 208.3 KiB; `moq-relay` Linux x64 11.6 MiB, `moq-cli` Linux x64 20.7 MiB; `moq-ffi` `.text` 16.5 MiB (`moq_net` 4.2 MiB / 25.6%, `std` 3.6 MiB / 22.2%).
 
-Previous runs: CI [moq-dev/moq#7603](https://github.com/moq-dev/moq/pull/7603), tests [moq-dev/moq#7600](https://github.com/moq-dev/moq/pull/7600), build time [moq-dev/moq#7602](https://github.com/moq-dev/moq/pull/7602) ([compile-time-audit.json](/.github/compile-time-audit.json)), size [moq-dev/moq#6541](https://github.com/moq-dev/moq/pull/6541). Runner and cache infrastructure belongs to [CI cost and latency](/quest/m0/ci/README.md); dependencies belong to [audit-deps](/quest/m3/audit-deps.md).
+Previous runs: CI [moq-dev/moq#7603](https://github.com/moq-dev/moq/pull/7603), tests [moq-dev/moq#7600](https://github.com/moq-dev/moq/pull/7600), build time [moq-dev/moq#7602](https://github.com/moq-dev/moq/pull/7602) ([compile-time-audit.json](/.github/compile-time-audit.json)), size [moq-dev/moq#6541](https://github.com/moq-dev/moq/pull/6541). Runner and cache infrastructure belongs to [CI cost and latency](/quest/m3/ci/README.md); dependencies belong to [audit-deps](/quest/m3/audit-deps.md).
 
 ### Check first
 

@@ -536,7 +536,21 @@ impl Connection {
 	/// others. Ready once none is left open, or with the reason the connection was lost first. A
 	/// peer that keeps opening streams keeps this waiting, so bound the wait, and call
 	/// [`Self::abandon_quiesce`] when it runs out.
+	///
+	/// Behind the private `_quiesce` feature, outside semver: a WebTransport close's workaround
+	/// for a Chromium crash, which any release may remove once a shipping Chrome carries the fix.
+	#[cfg(feature = "_quiesce")]
 	pub fn poll_quiesce(&mut self, waiter: &kio::Waiter, code: VarInt, keep: &[StreamId]) -> Poll<Result<(), Error>> {
+		self.quiesce_poll(waiter, code, keep)
+	}
+
+	/// The body of `poll_quiesce`, compiled without the feature so the stream state it drives
+	/// needs no gates of its own.
+	#[cfg_attr(
+		not(feature = "_quiesce"),
+		allow(dead_code, reason = "only the _quiesce feature calls it")
+	)]
+	fn quiesce_poll(&mut self, waiter: &kio::Waiter, code: VarInt, keep: &[StreamId]) -> Poll<Result<(), Error>> {
 		if let Some(err) = self.streams.waits.lost() {
 			return Poll::Ready(Err(err.clone()));
 		}
@@ -569,7 +583,19 @@ impl Connection {
 	/// now the streams it stopped, send the writers' resets it held, and ask the peer to end the
 	/// streams it sends on, without waiting for the peer to acknowledge what was written. Until
 	/// this or a ready poll, those resets and stops stay held.
+	///
+	/// Behind the private `_quiesce` feature, like [`Self::poll_quiesce`].
+	#[cfg(feature = "_quiesce")]
 	pub fn abandon_quiesce(&mut self, code: VarInt, keep: &[StreamId]) {
+		self.quiesce_abandon(code, keep)
+	}
+
+	/// The body of `abandon_quiesce`; see [`Self::quiesce_poll`].
+	#[cfg_attr(
+		not(feature = "_quiesce"),
+		allow(dead_code, reason = "only the _quiesce feature calls it")
+	)]
+	fn quiesce_abandon(&mut self, code: VarInt, keep: &[StreamId]) {
 		let quiesced = self.streams.quiesced();
 		self.reset_quiesced(quiesced);
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
@@ -2128,7 +2154,9 @@ impl Connection {
 				ack_eliciting_acked |= info.ack_eliciting;
 				let this_path = info.path_generation == self.path.generation();
 				ecn_acked += u64::from(info.ecn && this_path);
-				self.spaces[space].ecn_prior_path |= info.ecn && !this_path;
+				if info.ecn && !this_path {
+					self.spaces[space].on_prior_path_acked(ack.ecn);
+				}
 
 				// Notify MTU discovery that a packet was acked, because it might be an MTU probe. One
 				// the peer's previous path sent stays that path's, which it may return to.
@@ -2222,7 +2250,9 @@ impl Connection {
 			for pn in spurious_losses {
 				// A late packet still carried its mark into the peer's counts
 				let lost = space.lost_packets.remove(pn).expect("listed above");
-				space.ecn_prior_path |= lost.ecn_path.is_some_and(|path| path != generation);
+				if lost.ecn_path.is_some_and(|path| path != generation) {
+					space.on_prior_path_acked(ack.ecn);
+				}
 				answered |= lost.congestion_path == Some(generation);
 			}
 		}
@@ -2255,7 +2285,6 @@ impl Connection {
 
 	/// Process a new ECN block from an in-order ACK
 	fn process_ecn(&mut self, now: Instant, space: SpaceId, newly_acked: u64, ecn: frame::EcnCounts) {
-		let prior_path = mem::take(&mut self.spaces[space].ecn_prior_path);
 		match self.spaces[space].detect_ecn(newly_acked, ecn) {
 			Err(e) => {
 				debug!("halting ECN due to verification failure: {}", e);
@@ -2266,7 +2295,7 @@ impl Connection {
 			}
 			Ok(false) => {}
 			// The marks may be the earlier path's, whose controller this path's never answers for
-			Ok(true) if prior_path => debug!("CE marks may belong to an earlier path"),
+			Ok(true) if ecn.ce <= self.spaces[space].ecn_prior_ce => debug!("CE marks may belong to an earlier path"),
 			// While the path validates, its controller hears no congestion signal, as it hears no
 			// ACK (see `on_packet_acked`): BBR3 would leave Startup with no bandwidth sample and
 			// pace at zero.
@@ -4628,6 +4657,20 @@ impl Connection {
 		buf.extend_from_slice(payload);
 		builder.finish(self, now, &mut buf);
 		buf
+	}
+
+	/// The packet number this connection sends next in `space`, and the largest the peer
+	/// acknowledged
+	#[cfg(test)]
+	pub(crate) fn packet_numbers(&self, space: SpaceId) -> (u64, Option<u64>) {
+		let space = &self.spaces[space];
+		(space.next_packet_number, space.largest_acked_packet)
+	}
+
+	/// The ECN codepoints counted on packets received in `space`, as this connection's ACKs report
+	#[cfg(test)]
+	pub(crate) fn ecn_counters(&self, space: SpaceId) -> frame::EcnCounts {
+		self.spaces[space].ecn_counters
 	}
 
 	/// Whether the path the peer moved away from is still kept to fall back to

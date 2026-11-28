@@ -170,12 +170,16 @@ Three causes, plus one media flake:
 - Found validating that fix: one Chromium lite-06 cell left 4 subscriptions open, each holding
   group 39's stream after its first frame, though the relay had completed them. Most likely
   Chromium lost the group's reset ([the Chromium reset fix](/quest/m4/browser-fixes/chromium-reset-before-accept.md)),
-  and lite-06 has no drop to name the group. A flake, owned by
-  [the lite-06 lost reset child](/quest/m0/test-flakes-5/lite06-lost-reset-hang.md) of the test
-  flakes epic.
+  and lite-06 has no drop to name the group. Recurred in scheduled run 46166329015; fixed in
+  [moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864): a lite-06 group stream silent for
+  the grace after the subscription's end is ended with an error, so the reader fetches it.
 - 11-26 Chromium media: `volume scales the output: volume 0.25: only 27/31 samples carried audio`,
-  seen once. A flake, owned by [the volume check child](/quest/m0/test-flakes-5/volume-check-audio-gap.md)
-  of the test flakes epic.
+  seen once. The fixture's audio reached the relay about 250 ms late while its video kept flowing,
+  so the hold was upstream of the relay (the publisher's Chromium or its link to the relay), not in
+  the player. A recurrence opens a new child of the test flakes epic. It did not recur in 36 full media
+  lanes on `ubuntu-latest` at `1b05509572` or in the scheduled runs of 11-27 and 11-28.
+  [moq-dev/moq#9869](https://github.com/moq-dev/moq/pull/9869) made a failed window print where
+  the fixture's audio held.
 
 Decided 2026-11-12 (maintainer), since green scheduled Interop is this epic's goal and stale pins caused four of the last six red runs:
 
@@ -387,8 +391,8 @@ Triaged 2026-11-28 (maintainer, /quest-plan), scheduled run
 [46166329015](https://github.com/moq-dev/moq/actions/runs/46166329015) (`9a20cdf5bc`), the first
 with [moq-dev/moq#9840](https://github.com/moq-dev/moq/pull/9840)'s release relay: both lite-07
 stream-credit cells and Firefox lite-06 passed. It failed three steps: Chromium lite-06 stream
-credit (`3 subscriptions still open`, owned by
-[lite-06 lost reset](/quest/m0/test-flakes-5/lite06-lost-reset-hang.md)), the open-GOP fixture
+credit (`3 subscriptions still open`, fixed in
+[moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864)), the open-GOP fixture
 writing backwards timestamps since [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)
 ([moq-dev/moq#9858](https://github.com/moq-dev/moq/pull/9858)), and `relay_fill_javascript`'s
 lite-07 `below the start: got {3,4}`, dropped as a one-night failure after 10 of 10 local passes
