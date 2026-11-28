@@ -2,21 +2,25 @@ name: Release Kotlin
 
 # Publishes Kotlin once a month instead of on every `moq-ffi-v*` tag: one
 # `dev.moq:moq-ffi` release is about 74 MB, and Maven Central's default limits
-# fit about 78 MB a month (kt/README.md, Publishing to Maven Central). On the
-# 1st, after the monthly usage resets, this dispatches release-kt-ffi.yml on
-# the newest `moq-ffi-v*` tag unless Maven Central already has that version, so
-# a month with no new tag spends nothing. That run publishes the bindings, then
-# the `dev.moq:moq` wrapper at the same tag.
+# fit about 78 MB a month (kt/README.md, Publishing to Maven Central).
 #
-# A dispatch runs the same check at once, such as for a fix that cannot wait
-# for the month; it spends that month's budget.
+# - On the 1st, after the monthly usage resets, it dispatches release-kt-ffi.yml
+#   on the newest `moq-ffi-v*` tag unless Maven Central already has that version,
+#   so a month with no new tag spends nothing.
+# - On the 2nd, once those bindings have synced to Maven Central, it dispatches
+#   release-kt-lib.yml on `release`, which publishes the `dev.moq:moq` wrapper's
+#   newest `moq.version` if it is missing and its bindings are published.
+# - A dispatch does the first when the newest tag is missing and the second
+#   otherwise, such as for a fix that cannot wait for the month (it spends that
+#   month's budget) or to retry a refused wrapper.
 #
-# Dispatched rather than called: the `publish` Environment admits the release
-# tags but not `main`, where a scheduled run executes.
+# Dispatched rather than called: the `publish` Environment admits `release` and
+# the release tags but not `main`, where a scheduled run executes.
 
 on:
   schedule:
     - cron: "0 12 1 * *"
+    - cron: "0 12 2 * *"
   workflow_dispatch:
 
 permissions:
@@ -28,7 +32,7 @@ concurrency:
 
 jobs:
   dispatch:
-    name: Dispatch the newest moq-ffi tag
+    name: Dispatch the Kotlin publishers
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -41,14 +45,16 @@ jobs:
 
       - uses: ./.github/actions/just
 
+      # Final releases only: version order puts a prerelease after its release.
       - name: Find the newest tag
         id: tag
         env:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
-          tag=$(git ls-remote --tags --refs "$REPO_URL" 'moq-ffi-v*' | sed 's#.*refs/tags/##' | sort -V | tail -n1)
+          tag=$(git ls-remote --tags --refs "$REPO_URL" 'moq-ffi-v*' | sed 's#.*refs/tags/##' |
+            grep -E '^moq-ffi-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
           if [[ -z "$tag" ]]; then
-            echo "::error::no moq-ffi-v* tag found"
+            echo "::error::no moq-ffi-v* release tag found"
             exit 1
           fi
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
@@ -60,9 +66,15 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: just gh release maven-exists dev.moq moq-ffi "$VERSION"
 
-      - name: Dispatch the Kotlin publish
-        if: steps.central.outputs.exists != 'true'
+      - name: Dispatch the bindings
+        if: github.event.schedule != '0 12 2 * *' && steps.central.outputs.exists != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: gh workflow run release-kt-ffi.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+
+      - name: Dispatch the wrapper
+        if: github.event.schedule != '0 12 1 * *' && steps.central.outputs.exists == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run release-kt-lib.yml --repo "$GITHUB_REPOSITORY" --ref release

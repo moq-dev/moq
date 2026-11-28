@@ -4,8 +4,7 @@ name: Release Kotlin FFI
 # every `moq-ffi-v*` tag, and publishes it only when dispatched on one. Maven
 # Central's monthly limits fit about one 74 MB release a month, so
 # release-kt.yml dispatches the newest tag monthly; its version still tracks
-# the crate. A publishing run then calls release-kt-lib.yml for the ergonomic
-# `dev.moq:moq` wrapper at the same tag.
+# the crate. The ergonomic `dev.moq:moq` wrapper follows from release-kt-lib.yml.
 
 on:
   # The tag coordinator supplies shared default-feature artifacts. Manual
@@ -129,8 +128,17 @@ jobs:
             --bindings-dir bindings \
             --output release-out
 
-      - name: Publish to Maven Central
+      # Publishing runs queue behind one another, so a second dispatch of the
+      # same tag finds the first one's upload instead of repeating it.
+      - name: Check Maven Central
+        id: central
         if: inputs.publish && github.ref_type == 'tag'
+        env:
+          VERSION: ${{ needs.ffi.outputs.version }}
+        run: just gh release maven-exists dev.moq moq-ffi "$VERSION"
+
+      - name: Publish to Maven Central
+        if: inputs.publish && github.ref_type == 'tag' && steps.central.outputs.exists != 'true'
         env:
           MOQFFI_VERSION: ${{ needs.ffi.outputs.version }}
           ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
@@ -146,17 +154,3 @@ jobs:
         with:
           name: kotlin-package
           path: release-out/*
-
-  # The wrapper publishes once its bindings are on Maven Central. Called rather
-  # than dispatched, so it runs as this tag, which the `publish` Environment
-  # admits, and publishes the `moq.version` this tag carries.
-  wrapper:
-    name: Release Kotlin lib
-    needs: [package]
-    if: inputs.publish && github.ref_type == 'tag'
-    uses: ./.github/workflows/release-kt-lib.yml
-    with:
-      dry-run: false
-    permissions:
-      contents: read
-    secrets: inherit

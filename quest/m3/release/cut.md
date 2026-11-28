@@ -328,7 +328,7 @@ candidate:
 - [JS arrival reads recompute reach from live state and bound passed steps](/quest/m0/js-arrival-budget-steps.md) - fixes `#9746`'s cache-invariant fill suppression and unbounded `#passed.steps` leak before 0.22
 - [moq-quic stops sticky ecn_prior_path from discarding new-path CE feedback](/quest/m0/quic-ecn-prior-path.md) - fixes `#9709`'s omitted ECN suppression bug before 0.22
 - [Remove checks: write from self-hosted queue reporting and drop gh-readonly-queue from cache-write](/quest/m0/queue-report-isolation.md) - removes `checks: write` from shared PR runners and `gh-readonly-queue` from `cache-write`
-- [Kotlin moq-ffi 0.4.28 missing from Maven Central](/quest/m0/kt-ffi-maven-0428.md) - diagnoses and fixes the Maven Central publish failure before 0.22 cuts Kotlin FFI
+- [Kotlin moq-ffi releases fit Maven Central's publishing limits](/quest/m0/kt-ffi-maven-0428.md) - Kotlin publishes monthly, and Maven Central has room for the cut's 91 MB Kotlin release, above the 78 MB monthly default
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed

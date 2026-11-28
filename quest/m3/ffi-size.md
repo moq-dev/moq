@@ -42,10 +42,11 @@ The reductions, with estimated savings per Kotlin release:
    86.6 MB of libraries to 81.5 MB, about 5.1 MB a release (6% per ELF or
    Mach-O library; the DLL has none). A stripped Mach-O dylib needs re-signing.
 2. Drop dependencies the bindings never use: `EnvFilter`'s regex (0.34 MiB;
-   `tracing_subscriber::filter::Targets` parses `RUST_LOG` without one),
-   `reqwest` and `hyper` (0.39 MiB, for fetching a certificate fingerprint over
-   HTTP), and `notify` and `toml` (0.16 MiB), behind `moq-tokio` features
-   `moq-ffi` leaves off. About 0.9 MiB of code, 4%, or 3.5 MB a release.
+   `tracing_subscriber::filter::Targets` parses `RUST_LOG` without one), and
+   `notify` and `toml` (0.16 MiB), behind `moq-tokio` features `moq-ffi`
+   leaves off. About 0.5 MiB of code, 2%, or 2 MB a release. `reqwest` and
+   `hyper` (0.39 MiB) stay: an `http://` relay URL fetches its
+   `/certificate.sha256` with them, and the Kotlin smoke lane uses it.
 3. Build `moq-ffi` without `moq-transport`, behind a `moq-net` feature: 1.18 MiB
    of code, 5%, or 4.5 MB a release. Throughput is unchanged, but the bindings
    could no longer reach a relay that speaks only `moq-transport`.
@@ -57,7 +58,7 @@ custom loader), and per-platform classifiers (Central counts every file).
 ## Waiting
 
 - Maintainer: may the bindings drop `moq-transport` support to save about 5% of each native library (1.18 MiB of 22 MiB of code, about 4.5 MB of a 91 MB Kotlin release)? Without it, a Kotlin, Swift, Python, Go, Dart, or C++ app could connect only to relays that speak `moq-lite`.
-  - Keep it (Recommended) - the bindings stay able to reach any MoQ relay, and the other two reductions save about 8.6 MB without a feature trade
+  - Keep it (Recommended) - the bindings stay able to reach any MoQ relay, and the other two reductions save about 7 MB without a feature trade
   - Drop it - saves about 4.5 MB a Kotlin release, at the cost of interop with relays that speak only `moq-transport`
 
 ## Related
