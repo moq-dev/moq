@@ -128,7 +128,14 @@ for (const [id, context] of Object.entries(contexts)) {
 	assert.deepEqual(job.permissions, { checks: "write", "pull-requests": "read" });
 	assert.equal(job.steps.length, 1, "the report checks nothing out and runs no code from a PR");
 	assert.equal(job.steps[0].env.CONTEXT, context);
-	assert.equal(job.steps[0].run, queuePr.jobs.queue.steps[0].run, `${id} must report as Queue does`);
+	// The steps differ only in CONTEXT, so running Queue's below covers both.
+	const { CONTEXT: _, ...env } = job.steps[0].env;
+	const { CONTEXT: __, ...queueEnv } = queuePr.jobs.queue.steps[0].env;
+	assert.deepEqual(
+		{ ...job.steps[0], env },
+		{ ...queuePr.jobs.queue.steps[0], env: queueEnv },
+		`${id} must report as Queue does`,
+	);
 }
 // A dispatch posts its context only on an open main PR's head, never on a merge group's commit.
 const dispatchStub = mkdtempSync(join(tmpdir(), "moq-queue-dispatch-"));
