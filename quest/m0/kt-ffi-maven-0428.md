@@ -1,4 +1,4 @@
-# [S] Kotlin moq-ffi releases fit Maven Central's publishing limits
+# [M] Kotlin moq-ffi releases fit Maven Central's publishing limits
 
 ## Goal
 
