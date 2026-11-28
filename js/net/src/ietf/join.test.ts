@@ -623,10 +623,11 @@ async function publishing(version: IetfVersion) {
 	const broadcast = publication.broadcast;
 	// Written once, before anyone subscribed, and left open: only the head can deliver it.
 	const catalog = defined(broadcast.createTrack("catalog.json", { timescale: Timescale.MILLI }));
-	hooks.appendNext(catalog).writeFrame(textFrame("catalog"));
+	hooks.appendNext(catalog).writeFrame(textFrame("catalog", Timestamp.fromMillis(0)));
 	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 	const group = hooks.appendNext(video);
-	group.writeFrame(textFrame("v0"));
+	// Frame 0 at the group's key 0, which names it.
+	group.writeFrame(textFrame("v0", Timestamp.fromMillis(0)));
 	group.writeFrame(textFrame("v1"));
 
 	const sent = jest.spyOn(Fetch.prototype, "encode");

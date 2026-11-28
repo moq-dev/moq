@@ -6,7 +6,15 @@ import fc from "fast-check";
 import { DEFAULT_EXPIRY, Pool } from "./cache.ts";
 import { joinTick } from "./demand.ts";
 import { Runs } from "./drops.ts";
-import { ProtocolViolation, Skipped, StreamCode, StreamError, TimestampMismatch, TooFarBehind } from "./error.ts";
+import {
+	FrameTooLarge,
+	ProtocolViolation,
+	Skipped,
+	StreamCode,
+	StreamError,
+	TimestampMismatch,
+	TooFarBehind,
+} from "./error.ts";
 import type { FillGroups } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { Version as IetfVersion } from "./ietf/version.ts";
@@ -1043,6 +1051,47 @@ test("an authored track defaults to a zero max age, and null is unlimited", asyn
 	expect((await new TrackProducer("explicit").accept({ maxAge: Duration.millis(5000) }).info()).maxAge).toEqual(
 		Duration.millis(5000),
 	);
+});
+
+// As in Rust: a copy its upstream says answers live subscriptions alone refuses a range naming a
+// key with NOT_SUPPORTED even when its cache holds the group, as a cold copy's upstream would.
+test("a live-only copy refuses a key from its cache too", async () => {
+	const producer = new TrackProducer("video").accept({ timescale: Timescale.MILLI, maxAge: null, liveOnly: true });
+	producer.appendGroup(textFrame("g5", Timestamp.fromMillis(5))).finish();
+
+	for (const ranges of [[{ start: 5n }], [{ end: 6n }]]) {
+		const keyed = producer.subscribe({ ranges });
+		const err = await keyed.recvGroup().catch((err: unknown) => err);
+		expect(err).toBeInstanceOf(StreamError);
+		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+	}
+	// A live subscription still gets it.
+	const live = producer.subscribe();
+	expect((await live.recvGroup())?.start).toBe(5n);
+	// So does one narrowed to a key later.
+	live.update({ ranges: [{ start: 5n }] });
+	const err = await live.recvGroup().catch((err: unknown) => err);
+	expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+	producer.close();
+});
+
+// As in Rust: a first frame its group would refuse is refused before the group exists, so nothing
+// below it is skipped and the same time can be retried with a valid frame.
+test("a refused first frame leaves its time free to retry", () => {
+	const producer = new TrackProducer("video").accept({ timescale: Timescale.MILLI, compression: "deflate" });
+	const at = Timestamp.fromMillis(5);
+	expect(() => producer.appendFrame({ size: -1, timestamp: at })).toThrow(RangeError);
+	expect(() => producer.createFrame({ size: 1.5, timestamp: at })).toThrow(RangeError);
+	// Past what a compressed frame, sent whole, can encode.
+	const huge = { payload: new Uint8Array(64 * 1024 * 1024), timestamp: at };
+	expect(() => producer.appendGroup(huge)).toThrow(FrameTooLarge);
+	expect(() => producer.createGroup(huge)).toThrow(FrameTooLarge);
+
+	// A group left behind at 5 would refuse this as at or before a held group.
+	const group = producer.appendGroup(textFrame("ok", at));
+	expect(group.start).toBe(5n);
+	group.finish();
+	producer.close();
 });
 
 // The catalog relies on this: a track that publishes one snapshot and never changes it stays

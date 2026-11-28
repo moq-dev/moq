@@ -57,6 +57,9 @@ fn moved(frame: &mut Frame, source: moq_net::Timestamp, at: moq_net::Timestamp) 
 struct Open {
 	/// The group on the track, `None` until its first frame is written.
 	created: Option<moq_net::group::Producer>,
+	/// The group's key, which a later keyframe has to pass to open another, even while the group
+	/// is still buffered and the track doesn't hold it yet.
+	key: u64,
 }
 
 /// A producer for media tracks that manages group boundaries.
@@ -321,7 +324,10 @@ impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Container, R> {
 			Payload::Dropped(_) => return Err(moq_net::Error::WrongSize.into()),
 		};
 		let group = writer.finish()?;
-		self.group = Some(Open { created: Some(group) });
+		self.group = Some(Open {
+			key: group.start,
+			created: Some(group),
+		});
 		// Only once the frame is in, so a refused one leaves the group's order as it was.
 		self.present(frame.presentation, frame.source);
 		self.written(
@@ -908,7 +914,9 @@ where
 		let mut timestamp = timestamp;
 		if keyframe {
 			match self.group {
-				Some(_) if crate::start::opens(&self.inner, timestamp)?.is_none() => {
+				Some(Open { key: open, .. })
+					if crate::start::opens(&self.inner, timestamp)?.is_none_or(|key| key <= open) =>
+				{
 					return Ok(self.continue_keyframe(timestamp));
 				}
 				Some(_) => {}
@@ -938,6 +946,7 @@ where
 				// mid-stream join) decides whether to skip until the first keyframe.
 				return Err(super::MissingKeyframe.into());
 			}
+			let key = crate::start::key(&self.inner, timestamp)?;
 			self.floor = self.start;
 			self.ceiling = self.newest;
 			self.skipping = false;
@@ -946,7 +955,7 @@ where
 			self.moved = (timestamp != source).then_some((source, timestamp));
 			self.source_end = None;
 			// Created on the track, keyed by its first frame, once the container writes that.
-			self.group = Some(Open { created: None });
+			self.group = Some(Open { created: None, key });
 			self.keyframe = Some(timestamp);
 			self.tainted = false;
 		} else if self.ceiling.is_some_and(|ceiling| !timestamp_lt(ceiling, timestamp)) {
@@ -1118,7 +1127,10 @@ where
 			// A group that fails to close fails with the cause, rather than staying open for the next
 			// write to continue.
 			self.buffer.clear();
-			if let Some(Open { created: Some(group) }) = self.group.take() {
+			if let Some(Open {
+				created: Some(group), ..
+			}) = self.group.take()
+			{
 				let _ = group.abort(err.reason());
 			}
 			return Err(err);
@@ -1136,7 +1148,7 @@ where
 	) -> crate::Result<()> {
 		self.flush_buffer(tail_end)?;
 		// A group whose first frame was never written holds nothing to end.
-		if let Some(Open { created: Some(_) }) = &self.group {
+		if let Some(Open { created: Some(_), .. }) = &self.group {
 			let open = self.group.as_mut().unwrap();
 			self.container
 				.finish_group(&mut Writer::new(&self.inner, &mut open.created), tail_end)?;
@@ -1442,7 +1454,10 @@ where
 	/// frames are discarded, not flushed. Consumes the producer.
 	pub fn abort(mut self, err: moq_net::Error) {
 		self.buffer.clear();
-		if let Some(Open { created: Some(group) }) = self.group.take() {
+		if let Some(Open {
+			created: Some(group), ..
+		}) = self.group.take()
+		{
 			let _ = group.abort(err.clone());
 		}
 		let _ = self.inner.abort(err);
@@ -1569,6 +1584,35 @@ mod tests {
 			payload: Bytes::from(vec![0u8; bytes]),
 			..frame(timestamp_us, keyframe)
 		}
+	}
+
+	/// Two keyframes landing on one key of a coarser track stay in one group, even while the first
+	/// is still buffered and the track doesn't hold its group yet.
+	#[tokio::test]
+	async fn a_buffered_group_keeps_a_keyframe_on_its_key() {
+		let info = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
+		let track = track_producer("test", info);
+		let consumer = track.consume();
+		let mut producer = Producer::new(track, Container::Legacy(crate::container::Kind::Data))
+			.with_buffer(std::time::Duration::from_secs(10));
+		producer.write(frame(1_500, true)).unwrap();
+		producer.write(frame(1_600, true)).unwrap();
+		producer.write(frame(3_000, true)).unwrap();
+		let _producer = producer.finish().unwrap();
+
+		let mut groups = Vec::new();
+		let from_zero = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
+		let mut reader = consumer.subscribe(from_zero).await.unwrap();
+		while let Some(mut group) = reader.recv_group().await.unwrap() {
+			let mut frames = 0;
+			while group.read_frame().await.unwrap().is_some() {
+				frames += 1;
+			}
+			groups.push((group.start, frames));
+		}
+		groups.sort();
+		assert_eq!(groups, [(1, 2), (3, 1)]);
 	}
 
 	/// The catalog estimate falls out of the writes themselves: a publisher never records anything

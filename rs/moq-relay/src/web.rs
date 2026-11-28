@@ -1145,7 +1145,7 @@ async fn serve_fetch(
 /// last frame is served so a refusal or expiry mid-transfer cuts it off and the
 /// `end` event carries the outcome.
 struct ServeGroup {
-	group: moq_net::group::Consumer,
+	group: crate::Fetched,
 	deadline: kio::clock::Instant,
 	/// Taken when the body ends, so the reason is reported once.
 	lease: Option<auth::Lease>,

@@ -174,7 +174,9 @@ impl Drop for Serving {
 ///
 /// `None` is a live group not claimed yet: it is created with its first encoded frame, so
 /// until then there is nothing to end.
-struct Writing(Option<moq_net::group::Producer>);
+/// The output group once claimed, and the source group's start it mirrors, which frame 0 is
+/// stamped at.
+struct Writing(Option<moq_net::group::Producer>, u64);
 
 impl Writing {
 	fn finish(mut self) -> moq_net::Result<()> {
@@ -534,7 +536,7 @@ async fn live(rung: &Rung, producer: &mut moq_net::track::Producer) -> Result<En
 					// or give up the shared decode, and the track cache already
 					// settles who writes a group: the first `claim_group` or
 					// `accept` wins, and the other gets `None`.
-					current = (!producer.has_group(start)).then_some(Writing(None));
+					current = (!producer.has_group(start)).then_some(Writing(None, start));
 				}
 				Some(Item::Frame(frame)) => {
 					// No open group: attached mid-group, skipped a duplicate, or
@@ -842,7 +844,7 @@ async fn fetch(rung: &Rung, fill: &moq_net::track::FillGroups, sequence: u64, li
 	// live path is idle. Reference counted, so overlapping the live session
 	// bills the rendition once rather than twice.
 	let active = rung.active.attach(&rung.rendition);
-	transcode_group(pipeline, &container, &mut source, Writing(Some(output)), &active).await?;
+	transcode_group(pipeline, &container, &mut source, Writing(Some(output), key), &active).await?;
 	Ok(())
 }
 
@@ -1129,14 +1131,8 @@ fn claim_drain(
 			continue;
 		}
 		let size = encoded.payload.len() as u64;
-		let timestamp = encoded.timestamp;
-		let mut buf = bytes::BytesMut::with_capacity(8 + encoded.payload.len());
-		hang::container::Frame {
-			timestamp,
-			payload: encoded.payload,
-		}
-		.encode(&mut buf)?;
-		match producer.claim_group(timestamp, buf.freeze())? {
+		let start = key_time(output.1, producer.info().timescale)?;
+		match producer.claim_group(start, encode(encoded)?)? {
 			Some(group) => {
 				output.0 = Some(group);
 				active.produced(1, size);
@@ -1159,13 +1155,38 @@ fn write(
 	encoded: moq_video::encode::Encoded,
 ) -> Result<(), Error> {
 	let size = encoded.payload.len() as u64;
-	let frame = hang::container::Frame {
-		timestamp: encoded.timestamp,
-		payload: encoded.payload,
-	};
-	frame.write_to(output)?;
+	match output.latest() {
+		// Frame 0 rides at the group's key, which names the group; its prefix keeps the
+		// picture's presentation time, which a composition offset can put past the key.
+		None => {
+			let start = key_time(output.start, output.timescale())?;
+			output.write_frame(start, encode(encoded)?)?;
+		}
+		Some(_) => hang::container::Frame {
+			timestamp: encoded.timestamp,
+			payload: encoded.payload,
+		}
+		.write_to(output)?,
+	}
 	active.produced(1, size);
 	Ok(())
+}
+
+/// Group `start` as a timestamp in the output track's timescale, the source's.
+fn key_time(start: u64, timescale: Option<moq_net::Timescale>) -> Result<moq_net::Timestamp, Error> {
+	let timescale = timescale.expect("a rung's output track is timed");
+	Ok(moq_net::Timestamp::new(start, timescale)?)
+}
+
+/// `encoded` in the hang framing, its presentation time in the prefix.
+fn encode(encoded: moq_video::encode::Encoded) -> Result<bytes::Bytes, Error> {
+	let mut buf = bytes::BytesMut::with_capacity(8 + encoded.payload.len());
+	hang::container::Frame {
+		timestamp: encoded.timestamp,
+		payload: encoded.payload,
+	}
+	.encode(&mut buf)?;
+	Ok(buf.freeze())
 }
 
 /// Decode -> resize -> encode for one fetched group of one rung.
@@ -1388,6 +1409,62 @@ mod tests {
 			ending,
 		};
 		(rung, source, trigger)
+	}
+
+	/// A transcoded frame 0 rides at the source group's key, which a fill's group requires,
+	/// even when a composition offset puts its picture later; the prefix keeps the picture's time.
+	#[tokio::test(start_paused = true)]
+	async fn frame_0_rides_at_the_source_key() {
+		let (rung, _source, _retire) = idle_rung();
+		let timed =
+			hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
+		let output = moq_net::broadcast::Info::default().produce();
+		let mut track = output.create_track("video/120p", timed).unwrap();
+		let fills = track.requests();
+		let mut reader =
+			track.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
+					start: moq_net::track::Start::Time(5),
+					end: None,
+					..Default::default()
+				}]),
+			);
+		// A live group past it, so the reader asks for the history before it.
+		track.start_at(10).unwrap();
+		track
+			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+			.unwrap()
+			.finish()
+			.unwrap();
+		// Reading is what asks.
+		let _ = reader.poll_recv_group(&kio::Waiter::noop());
+		let fill = fills.requested_fill().await.unwrap();
+		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
+		let active = rung.active.attach(&rung.rendition);
+		let encoded = |ms| {
+			moq_video::encode::Encoded::new(
+				bytes::Bytes::from_static(b"x"),
+				moq_net::Timestamp::from_millis(ms).unwrap(),
+				false,
+			)
+		};
+		write(&mut group, &active, encoded(7)).unwrap();
+		write(&mut group, &active, encoded(6)).unwrap();
+		let millis = |ts: moq_net::Timestamp| ts.convert(moq_net::Timescale::MILLI).unwrap().value();
+		assert_eq!(
+			group.latest().map(millis),
+			Some(6),
+			"a later frame never rides below the key"
+		);
+
+		let mut read = group.consume();
+		group.finish().unwrap();
+		let mut stamps = Vec::new();
+		while let Some(frame) = read.read_frame().await.unwrap() {
+			let prefix = hang::container::Frame::decode(frame.payload).unwrap().timestamp;
+			stamps.push((millis(frame.timestamp), millis(prefix)));
+		}
+		assert_eq!(stamps, [(5, 7), (6, 6)]);
 	}
 
 	/// A group every reader narrowed past releases the fill's one-at-a-time fetch rather than

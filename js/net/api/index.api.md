@@ -670,6 +670,7 @@ export const StreamCode: ((code: number) => StreamCode) & {
 	readonly Internal: StreamCode;
 	readonly MalformedTrack: StreamCode;
 	readonly NotFound: StreamCode;
+	readonly NotSupported: StreamCode;
 	readonly Old: StreamCode;
 	readonly SessionClosed: StreamCode;
 	readonly Skip: StreamCode;

@@ -7187,8 +7187,14 @@ impl RunFill {
 			producer.set_wire(wire)?;
 		}
 		let timing = self.timing;
+		let first = *next == 0;
 		Ok(FillStep::Payload(
-			FetchPayloadRecv::new(FetchPayload { decoded, timing, id }),
+			FetchPayloadRecv::new(FetchPayload {
+				decoded,
+				timing,
+				id,
+				first,
+			}),
 			id,
 		))
 	}
@@ -8121,7 +8127,12 @@ impl GroupFetchObjects {
 			} else {
 				writer.retain(id)?;
 				match writer.producer() {
-					Some(_) => FetchPayloadRead::Write(FetchPayloadRecv::new(FetchPayload { decoded, timing, id })),
+					Some(_) => FetchPayloadRead::Write(FetchPayloadRecv::new(FetchPayload {
+						decoded,
+						timing,
+						id,
+						first: next == 0,
+					})),
 					None => FetchPayloadRead::Skip(SkipPayload::new()),
 				}
 			};
@@ -8192,6 +8203,8 @@ struct FetchPayload {
 	decoded: super::object::Decoded,
 	timing: ObjectTiming,
 	id: u64,
+	/// Whether this is the group's first object, which a draft-23 group starts at.
+	first: bool,
 }
 
 /// Read one fetch object's length and payload into a group, after its header.
@@ -8218,8 +8231,17 @@ impl FetchPayloadRecv {
 		let payload: FetchPayload = self.payload.take().expect("a machine starts once");
 		producer.mark_gap(payload.id, payload.decoded.gap)?;
 		let size = wait!(Size => stream.poll_varint(waiter))?;
-		let FetchPayload { decoded, timing, id } = payload;
+		let FetchPayload {
+			decoded,
+			timing,
+			id,
+			first,
+		} = payload;
 		let timestamp = object_time(timing, producer.key, id, decoded.tie.unwrap_or(0))?;
+		// A draft-23 group starts at its first object's time, so that object sits at the Group ID.
+		if timing.timestamp_ids && first && timestamp.value() != producer.key {
+			return Poll::Ready(Err(Error::TimestampMismatch));
+		}
 		let plain = id == producer.frame_count() as u64 && decoded.properties.is_empty();
 		let fields = (!plain).then(|| {
 			std::sync::Arc::new(crate::model::object::Fields {
@@ -17315,6 +17337,44 @@ mod stitch_tests {
 		let read = group.read_frame().now_or_never();
 		assert!(matches!(read, Some(Err(Error::TimestampMismatch))), "{res:?} {read:?}");
 		assert!(h.track.closed().now_or_never().is_none());
+	}
+
+	/// A joining FETCH's head is the group from its first object, so on a draft-23 timed track
+	/// that object sits at the Group ID: one stamped past it is refused before it lands.
+	#[kio::test]
+	async fn a_fetched_head_whose_first_object_misses_its_group_id_is_refused() {
+		use futures::FutureExt;
+
+		let mut buf = Vec::new();
+		crate::coding::Encoder::new(&mut buf, VERSION.into())
+			.varint(ietf::FetchHeader::TYPE)
+			.unwrap();
+		ietf::FetchHeader { request_id: REQUEST }
+			.encode(&mut crate::coding::Encoder::new(&mut buf, VERSION.into()), VERSION)
+			.unwrap();
+		ietf::FetchObject::Object {
+			subgroup: ietf::FetchSubgroup::Zero,
+			group: Some(KEY),
+			object: Some(3),
+			priority: Some(0),
+			properties: None,
+		}
+		.encode(&mut crate::coding::Encoder::new(&mut buf, VERSION.into()), VERSION)
+		.unwrap();
+		crate::coding::Encoder::new(&mut buf, VERSION.into()).varint(4).unwrap();
+		buf.extend_from_slice(b"late");
+
+		let h = Harness::new(Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))), vec![buf]);
+		let mut consumer = h.track.subscribe(None);
+		let mut stream = h.stream().await;
+		let res = h.subscriber.clone().recv_fill(&mut stream).await;
+		assert!(matches!(res, Err(Error::TimestampMismatch)), "{res:?}");
+		if let Some(Ok(Some(mut group))) = consumer.recv_group().now_or_never() {
+			assert!(
+				!matches!(group.read_frame().now_or_never(), Some(Ok(Some(_)))),
+				"nothing landed"
+			);
+		}
 	}
 
 	#[kio::test]

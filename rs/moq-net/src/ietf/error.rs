@@ -253,6 +253,7 @@ pub(crate) mod request {
 				return TIMEOUT;
 			}
 			Error::Unsupported
+			| Error::Stream(StreamError::NotSupported)
 			| Error::Version
 			| Error::Decode(DecodeError::MultipleAuthTokens)
 			| Error::Session(SessionError::Version | SessionError::Unsupported) => {

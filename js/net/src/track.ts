@@ -11,6 +11,7 @@ import { Delivered } from "./delivered.ts";
 import { answered, type Change, type Edit, type JoinAsk, joinTick, Prefs, Subscriptions } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
 import {
+	FrameTooLarge,
 	GroupTooLarge,
 	ProtocolViolation,
 	Skipped,
@@ -21,6 +22,7 @@ import {
 	toStreamCode,
 } from "./error.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
+import { encodable } from "./flate/group.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import type { IetfVersion } from "./ietf/version.ts";
@@ -70,12 +72,14 @@ import {
 	type Containing,
 	type Found,
 	type Holdings,
+	isEmpty,
 	type Join,
 	type Joining,
 	joinsLive,
 	placedAsTimes,
 	rangesOf,
 	rangesPolicy,
+	rangeTime,
 	UNHELD,
 	Window,
 	wireHeld,
@@ -207,6 +211,13 @@ export interface Info {
 	 * @internal
 	 */
 	unchecked?: boolean;
+	/**
+	 * Whether this copy answers live subscriptions alone, as its upstream said in TRACK_INFO: a
+	 * range or fetch naming a key fails with `NOT_SUPPORTED`, whatever the cache holds. Mirrors the
+	 * Rust `track::Info::legacy`.
+	 * @internal
+	 */
+	liveOnly?: boolean;
 }
 
 /**
@@ -278,6 +289,7 @@ export function authoredInfo(init: InfoInit = {}): Info {
 		refresh: authoredRefresh(init.refresh),
 		...(init.ietf === undefined ? {} : { ietf: init.ietf }),
 		...(init.unchecked ? { unchecked: true } : {}),
+		...(init.liveOnly ? { liveOnly: true } : {}),
 	};
 }
 
@@ -906,6 +918,12 @@ type Wire = {
 	// Its upstream said where the live feed is (see `hooks.answerEdge`).
 	edge?: true;
 };
+
+// Whether `ranges` name a key: a time start or an end, which a live-only copy refuses. Mirrors the
+// Rust `Subscription::names_key`.
+function namesKey(ranges: readonly Range[]): boolean {
+	return ranges.some((range) => !isEmpty(range) && (rangeTime(range) !== undefined || range.end !== undefined));
+}
 
 // Settle a track state's closed Once. Idempotent: Once.set throws on a second settle, and a
 // Producer closing its sinks races the Subscriber closing itself (the sink is only removed from
@@ -2472,11 +2490,25 @@ export class Producer {
 				for (const group of sink.groups.peek()) hooks.releaseGroupReader(group, abort);
 				dispose();
 			});
+			// A live-only copy answers live subscriptions alone (see Info.liveOnly), as its upstream
+			// would, whatever this cache holds.
+			const liveOnly = () => {
+				if (sink.info.peek()?.liveOnly === true && namesKey(sink.update.peek()?.ranges ?? []))
+					closeTrackState(
+						sink,
+						new StreamError(StreamCode.NotSupported, { message: "the track is live only" }),
+					);
+			};
+			const unwatch = [sink.info.subscribe(liveOnly), sink.update.revision.subscribe(liveOnly)];
+			sink.closed.subscribe(() => {
+				for (const dispose of unwatch) dispose();
+			});
+			liveOnly();
 		}
 
 		// Full, unlike a write's bounded scan, so the subscriber gets no group already idled out.
 		this.#evictExpired(true);
-		for (const entry of this.#cache) this.#mirror(entry, sink);
+		if (sink.closed.peek() === undefined) for (const entry of this.#cache) this.#mirror(entry, sink);
 
 		sink.received.set(this.#received);
 		sink.end.set(this.#state.end.peek());
@@ -2967,6 +2999,7 @@ export class Producer {
 	 * start, or the write throws {@link TimestampMismatch}.
 	 */
 	appendGroup(frame: Frame): GroupProducer {
+		this.#checkFirst(frame.payload.byteLength);
 		const group = this.#appendAt(this.#keyOf(frame.timestamp));
 		return opened(group, () => {
 			group.writeFrame(frame);
@@ -2979,8 +3012,18 @@ export class Producer {
 	 * {@link FrameProducer.finish} hands it back to write the rest. Mirrors the Rust `append_frame`.
 	 */
 	appendFrame(info: FrameInfo): FrameProducer {
+		this.#checkFirst(info.size);
 		const group = this.#appendAt(this.#keyOf(info.timestamp));
 		return opened(group, () => group.createFrame(info));
+	}
+
+	// Refuse a first frame of `size` bytes its group would refuse, before the group exists and
+	// skips what it leaves below, as Rust's `first_frame` does: the caller can retry at its time.
+	#checkFirst(size: number): void {
+		if (this.#meta) throw new Error("a metadata group holds no payload");
+		if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
+		// A compressed frame is sent whole, so it has to encode.
+		if (this.#state.info.peek()?.compression === "deflate" && !encodable(size)) throw new FrameTooLarge();
 	}
 
 	// Append a group at `key`, past every group held, skipping what it leaves below.
@@ -3101,6 +3144,7 @@ export class Producer {
 	 * like {@link appendGroup}'s.
 	 */
 	createGroup(frame: Frame): GroupProducer {
+		this.#checkFirst(frame.payload.byteLength);
 		const group = this.#createGroup(this.#keyOf(frame.timestamp), 0, { replace: true });
 		return opened(group, () => {
 			group.writeFrame(frame);
@@ -3113,6 +3157,7 @@ export class Producer {
 	 * {@link FrameProducer.finish} hands it back to write the rest. Mirrors the Rust `create_frame`.
 	 */
 	createFrame(info: FrameInfo): FrameProducer {
+		this.#checkFirst(info.size);
 		const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true });
 		return opened(group, () => group.createFrame(info));
 	}

@@ -6,7 +6,7 @@ import { Producer as BroadcastProducer } from "./broadcast.ts";
 import { DEFAULT_EXPIRY } from "./cache.ts";
 import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
-import { NotFound, StreamCode, StreamError, toStreamCode } from "./error.ts";
+import { NotFound, StreamCode, StreamError, TimestampMismatch, toStreamCode } from "./error.ts";
 import { type Asker, FillState, rejectGroups, requestsOf } from "./fill.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { hooks, staleHole } from "./internal.ts";
@@ -83,6 +83,41 @@ function resumed(first: bigint, maxAge: Duration | null = null): { broadcast: Br
 }
 
 const history: Subscription = withMax({ ranges: [{ start: 0n }], delay: { max: null }, order: "ascending" });
+
+// As in Rust: a fetch of a live-only copy is refused with NOT_SUPPORTED, cached or not.
+test("fill: a live-only copy refuses a fetch of a cached group", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null, liveOnly: true }));
+	track.createGroup({ payload: enc.encode("g5"), timestamp: Timestamp.fromMillis(5) }).finish();
+	const err = await wireOf(broadcast)
+		.fetchGroup("video", 5n)
+		.catch((err: unknown) => err);
+	expect(err).toBeInstanceOf(StreamError);
+	expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+	broadcast.close();
+});
+
+// As in Rust: a group is named by its frame 0's time, so a fill writer stamping frame 0 elsewhere
+// is refused at the write rather than by every lite-07 hop.
+test("fill: a timed frame 0 off its group's key is refused", async () => {
+	const broadcast = new BroadcastProducer();
+	const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
+	track.createGroup({ payload: enc.encode("live 9"), timestamp: Timestamp.fromMillis(9) }).finish();
+	const requests = track.requests();
+	const fetching = wireOf(broadcast).fetchGroup("video", 5n);
+	const fill = defined(await requests.requestedFill());
+	const group = defined(fill.accept(5n));
+	expect(() => group.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(6) })).toThrow(
+		TimestampMismatch,
+	);
+	group.writeFrame({ payload: enc.encode("x"), timestamp: Timestamp.fromMillis(5) });
+	group.writeFrame({ payload: enc.encode("y"), timestamp: Timestamp.fromMillis(7) });
+	group.finish();
+	fill.close();
+	expect(await frames(await fetching)).toEqual(["x", "y"]);
+	requests.close();
+	broadcast.close();
+});
 
 test("fill: a fetch of a group never cached is served by the request handler, byte for byte", async () => {
 	const { broadcast, track } = resumed(5n);

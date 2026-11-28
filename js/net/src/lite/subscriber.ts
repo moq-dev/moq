@@ -2008,8 +2008,9 @@ export class Subscriber {
 			},
 			compression: info.compress ? "deflate" : "none",
 			// Lite-05/06 timestamps may be send times, so the copy's groups skip the rewind check, as
-			// do those of a copy its upstream received that way.
+			// do those of a copy its upstream received that way, which answers live subscriptions alone.
 			...(hasMediaTime(this.version) && !info.liveOnly ? {} : { unchecked: true }),
+			...(info.liveOnly ? { liveOnly: true } : {}),
 		};
 	}
 
