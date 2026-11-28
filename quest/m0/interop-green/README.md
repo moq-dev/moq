@@ -1,4 +1,4 @@
-# Interop and Video pass on main
+# [XS] Interop and Video pass on main
 
 ## Goal
 
@@ -130,6 +130,52 @@ earlier rejoin or reattach step. Remeasured on `main` in
 so the child that owned them was deleted (decided 2026-11-26, maintainer). Its trace showed a
 lite-06 cold join replays about 2 s of retained audio that the player skips through; that waits
 for lite-07, whose joins state their lag (rejected: fixing it for lite-06).
+
+The 2026-11-27 Nightly triage then found `Media (firefox player)` failing 6 of 15 runs at a
+different lifecycle step almost every time (`rejoin reaches live`, `reattach reaches live`, and the
+tone after a resume, rejoin, or reattach). Every one of those runs was at a commit before
+[moq-dev/moq#9561](https://github.com/moq-dev/moq/pull/9561), which grew the JS publisher's audio
+groups from 20 ms to 100 ms. Measured on the Nightly's ARM runner class with the whole `media`
+lane in [moq-dev/moq#9809](https://github.com/moq-dev/moq/pull/9809): `main` passed 64 of 64
+runs, the last failing Nightly commit (`7297210187`) failed 3 of 24, and `main` with the fixture's
+audio groups set back to 20 ms failed 10 of 56 (7 of 32 beside `main`'s 32 of 32 in one batch), at
+the same steps. The `reaches live` failures found the 4-vCPU host saturated (idle near 0%, the
+debug-built relay near a whole core) while a resubscription replayed retained audio as a stream
+per 20 ms group. The child quest was deleted, since its failures no longer
+occur (decided 2026-11-28, AFK recommendation; rejected: profiling the player's per-group cost
+against a 20 ms publisher, and building the media lane's relay in release).
+
+Scheduled runs [45873739689](https://github.com/moq-dev/moq/actions/runs/45873739689)
+(2026-11-26, at `b50932876b`) and [46045301725](https://github.com/moq-dev/moq/actions/runs/46045301725)
+(2026-11-27, at `9d3f43268a`) failed `Stream credit in browsers`, which passed every scheduled run
+from 2026-11-22 to 2026-11-25. Every failing cell was lite-07; both lite-06 cells passed each night.
+Three causes, plus one media flake:
+
+- 11-26 Firefox: `144 subscriptions still open`. Caused by
+  [moq-dev/moq#9686](https://github.com/moq-dev/moq/pull/9686) (a reset trusted as reliable over
+  WebTransport, with the grace period gone) and fixed by
+  [moq-dev/moq#9743](https://github.com/moq-dev/moq/pull/9743), merged before the 11-27 run.
+- 11-27 Chromium: `mid-12: group 6 ... fetched "0 frames, then Stream: remote error: 52"` (52 is
+  OLD): the relay answered a budget-less fetch with its live-edge copy's stale verdict. Fixed by
+  [moq-dev/moq#9768](https://github.com/moq-dev/moq/pull/9768), merged after that run; 48 cells on
+  hosted runners at `main` since had no fetch failure.
+- 11-27 Firefox: `high-1..8: missed groups 28`. The 4-vCPU hosted runner saturates: measured there
+  with per-process samples, the debug-built relay takes about 1.4 cores, the Bun publisher one, and
+  the browser the rest, idle under 5% in 40% of samples, so the high tier misses its 500 ms
+  budget. On `main` at `02752605b1`, 4 of 36 lite-07 cells and 3 of 36 lite-06 cells failed with
+  a debug relay and none of either with a release one (half a core, saturated in 5% of samples);
+  with extra relay logging, 20 of 48 lite-07 cells failed. Fixed in [moq-dev/moq#9840](https://github.com/moq-dev/moq/pull/9840): the step builds the relay in release, about 4 minutes more
+  when cold. The same PR gives the step the run directory and results file the other harness
+  steps have, so a failing cell uploads its relay log and report.
+- Found validating that fix: one Chromium lite-06 cell left 4 subscriptions open, each holding
+  group 39's stream after its first frame, though the relay had completed them. Most likely
+  Chromium lost the group's reset ([the Chromium reset fix](/quest/m4/browser-fixes/chromium-reset-before-accept.md)),
+  and lite-06 has no drop to name the group. A flake, owned by
+  [the lite-06 lost reset child](/quest/m0/test-flakes-5/lite06-lost-reset-hang.md) of the test
+  flakes epic.
+- 11-26 Chromium media: `volume scales the output: volume 0.25: only 27/31 samples carried audio`,
+  seen once. A flake, owned by [the volume check child](/quest/m0/test-flakes-5/volume-check-audio-gap.md)
+  of the test flakes epic.
 
 Decided 2026-11-12 (maintainer), since green scheduled Interop is this epic's goal and stale pins caused four of the last six red runs:
 
@@ -336,6 +382,17 @@ Scheduled runs
   wire states no delay to cut the replay at. [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293)
   lifted that: the player joins live, and a relay serving a moq-transport live SUBSCRIBE asks its
   route for a live join with no min delay.
+
+Triaged 2026-11-28 (maintainer, /quest-plan), scheduled run
+[46166329015](https://github.com/moq-dev/moq/actions/runs/46166329015) (`9a20cdf5bc`), the first
+with [moq-dev/moq#9840](https://github.com/moq-dev/moq/pull/9840)'s release relay: both lite-07
+stream-credit cells and Firefox lite-06 passed. It failed three steps: Chromium lite-06 stream
+credit (`3 subscriptions still open`, owned by
+[lite-06 lost reset](/quest/m0/test-flakes-5/lite06-lost-reset-hang.md)), the open-GOP fixture
+writing backwards timestamps since [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)
+([moq-dev/moq#9858](https://github.com/moq-dev/moq/pull/9858)), and `relay_fill_javascript`'s
+lite-07 `below the start: got {3,4}`, dropped as a one-night failure after 10 of 10 local passes
+at `f7684041f5` (re-check if it repeats).
 
 Public API: none. Wire: none.
 

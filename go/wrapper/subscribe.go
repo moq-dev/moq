@@ -75,10 +75,7 @@ func (b *BroadcastConsumer) FetchGroup(
 // Resolve returns the broadcast serving a catalog rendition, built with
 // media.VideoRendition or media.AudioRendition. The rendition's Broadcast reference, nil or
 // empty, names this broadcast; anything else names a sibling relative to it (e.g. "./source").
-// Its Identity is the stream the reference names: a broadcast proven to serve another one
-// errors instead of resolving, while a route over a wire that carries no identity cannot prove
-// one, so there it is best effort. Call it on a rendition that carries a reference before SubscribeTrack or
-// FetchGroup, which take a track name rather than a rendition: the rendition's Track, or its ID
+// Call it on a rendition that carries a reference before SubscribeTrack or FetchGroup, which take a track name rather than a rendition: the rendition's Track, or its ID
 // when nil. The rendition-based media.NewTrackConsumer, media.FetchGroup, audio.Subscribe, and
 // video.Subscribe resolve it themselves.
 //
@@ -158,7 +155,9 @@ func (t *TrackConsumer) group(ctx context.Context, next func(context.Context) (*
 
 // ReadFrame reads the first raw frame of the next group, or (nil, nil)
 // when the track ends. Convenient for one-frame-per-group tracks. Completed
-// empty groups are skipped; a nil frame is track EOF, not an empty group.
+// empty groups are skipped, and so are failed ones; a nil frame is track EOF,
+// not an empty group. An error means the track itself ended with one, or
+// [ErrAlreadyCommitted] once this track was read with RecvGroup.
 func (t *TrackConsumer) ReadFrame(ctx context.Context) (*Frame, error) {
 	return bridge.Call(ctx, nil, t.inner.ReadFrame)
 }

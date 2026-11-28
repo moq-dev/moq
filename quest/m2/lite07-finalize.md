@@ -251,7 +251,7 @@ PR).
 
 Decided 2026-11-24 (maintainer, /quest-plan of the exhaustive `moq-net`
 subscribe/fetch audit): ✅ the cut waits on
-[Redesign lite-07 subscribe and fetch](/quest/m2/lite07-subscribe/README.md)
+the lite-07 subscribe and fetch redesign (finished with [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719))
 (rejected: bugfixes only without wire changes; drop). That epic freezes
 `Previous Delta` on `GROUP` headers, requires `RESET_STREAM_AT` for opened
 Group Streams (superseding the 2026-11-14 `SUBSCRIBE_DROP` note for publisher
@@ -276,14 +276,30 @@ moving only the wire into `m2`, leaving both in `m3`).
 
 Decided 2026-11-25 (maintainer, the pick round on
 [moq-dev/moq#9553](https://github.com/moq-dev/moq/pull/9553)): ✅ the cut waits
-for [unsigned lite timestamp deltas](/quest/m2/timestamp-ids.md), so lite-07's
+for unsigned lite timestamp deltas, so lite-07's
 `FRAME` timestamp deltas freeze unsigned, so the timestamps they produce never
 decrease (rejected: the next wip version after the cut).
 
+Decided 2026-11-27 (maintainer, on
+[moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)): ✅ Every
+first-party decoder reads `cts` while lite-07 publishers keep writing `legacy`;
+publishers switch to `cts` with [lite-08](/quest/m4/cts-encoders.md)
+(rejected: first-party encoders on `cts` for lite-07).
+
+Decided 2026-11-27 (maintainer, `/quest-plan` following the frame-0 design pass
+on [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)): ✅ the cut
+also waits for [keying groups by frame 0](/quest/m2/group-frame-timestamps.md),
+which creates published groups eagerly from frame 0, omits the first `FRAME`
+delta at `Frame Start = 0`, removes zigzag from lite-07, and drops `seek(start)`
+before 0.22 (rejected: folding it into #9794; dropping it).
+
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ the cut also waits for [routing every lite-07 SUBSCRIBE through TrackRun](/quest/m2/lite07-single-subscribe-engine.md) (deleting `OneShotFetch` / `#serveOneShotFetch` to eliminate `#9687`'s `FIN` timing race and Rust/JS `Largest` divergence) and [lite-07 timestamp mismatch egress and proven ledger bounds](/quest/m2/lite07-timestamp-mismatch-and-ledger.md) (fixing `#9794`'s `MALFORMED_TRACK`/`INTERNAL_ERROR` egress codes and `#9686`'s proven-ledger gap folding and draft clarity).
+
 ## Required
 
-- [Redesign lite-07 subscribe and fetch](/quest/m2/lite07-subscribe/README.md) - GROUP_END and SUBSCRIBE_DROP(SKIP) gap accounting, RESET_STREAM_AT, FETCH removal, per-range Priority and Order, and judged OLD drops freeze into lite-07
-- [moq-timestamp-03 Object IDs and unsigned lite timestamp deltas](/quest/m2/timestamp-ids.md) - lite-07 `FRAME` timestamps freeze as unsigned decode-order deltas, refused at the producer when backwards, with first-party encoders on `cts`
+- [Key groups by frame 0 and remove group timestamps from producer APIs](/quest/m2/group-frame-timestamps.md) - omits lite-07's first `FRAME` delta at `Frame Start = 0`, removes zigzag completely, and creates groups from frame 0 across every language before 0.22
+- [Route every lite-07 SUBSCRIBE through TrackRun and check expiry while restaging](/quest/m2/lite07-single-subscribe-engine.md) - eliminates the `OneShotFetch` vs `TrackRun` `FIN` timing race and Rust/JS `Largest` divergence before lite-07 freezes
+- [Lite-07 timestamp mismatch egress, proven ledger bounds, and finish_at binding parity](/quest/m2/lite07-timestamp-mismatch-and-ledger.md) - sends terminal `TIMESTAMP_MISMATCH` (`0x39`) in Rust and JS, stops proven ledgers from forging gap proof, and closes draft/binding parity
 
 ## Related
 

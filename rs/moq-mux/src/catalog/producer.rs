@@ -1516,14 +1516,6 @@ fn to_msf_media<E: CatalogExt>(catalog: &hang::Catalog, base: &moq_net::Path) ->
 	let mut tracks = Vec::new();
 	let reference = |id: &str, config: &dyn Reference| {
 		let name = config.track(id);
-		if let Some(identity) = config.identity() {
-			// MSF has nowhere to name an identity, so its readers take whichever resolves first.
-			tracing::warn!(
-				rendition = id,
-				?identity,
-				"MSF cannot carry a reference identity; advertising without it"
-			);
-		}
 		let namespace = match config.broadcast().filter(|rel| !rel.is_empty()) {
 			None => None,
 			Some(rel) => {
@@ -2438,6 +2430,7 @@ mod test {
 			video
 				.write(crate::container::Frame {
 					timestamp: moq_net::Timestamp::from_millis(*start).unwrap(),
+					decode: None,
 					duration: None,
 					payload: Bytes::from_static(b"keyframe"),
 					keyframe: true,
@@ -2473,6 +2466,7 @@ mod test {
 			video
 				.write(crate::container::Frame {
 					timestamp: moq_net::Timestamp::from_millis(start).unwrap(),
+					decode: None,
 					duration: None,
 					payload: Bytes::from_static(b"keyframe"),
 					keyframe: true,
@@ -2498,6 +2492,7 @@ mod test {
 			video
 				.write(crate::container::Frame {
 					timestamp: moq_net::Timestamp::from_millis(start).unwrap(),
+					decode: None,
 					duration: None,
 					payload: Bytes::from_static(b"keyframe"),
 					keyframe: true,
@@ -2617,6 +2612,7 @@ mod test {
 			video
 				.write(crate::container::Frame {
 					timestamp,
+					decode: None,
 					duration: None,
 					payload: Bytes::from_static(b"keyframe"),
 					keyframe: true,
@@ -2679,6 +2675,7 @@ mod test {
 			video
 				.write(crate::container::Frame {
 					timestamp,
+					decode: None,
 					duration: None,
 					payload: Bytes::from_static(b"keyframe"),
 					keyframe: true,
@@ -3128,6 +3125,7 @@ mod test {
 		video
 			.write(crate::container::Frame {
 				timestamp,
+				decode: None,
 				duration: None,
 				payload: Bytes::from_static(b"keyframe"),
 				keyframe: true,

@@ -128,6 +128,11 @@ impl Record {
 		key < self.floor || self.reported.contains_key(&key)
 	}
 
+	/// Whether `key` was folded into the settled prefix, so it stays told for good.
+	pub fn folded(&self, key: u64) -> bool {
+		key < self.floor
+	}
+
 	/// The parts of `range` the wire was told nothing of.
 	pub fn untold(&self, range: Range<u64>) -> RangeSet<u64> {
 		let range = range.start.max(self.floor)..range.end;
@@ -170,14 +175,13 @@ pub(super) struct Standing {
 	pub from: u64,
 	/// The group this read hands out, which its publisher has yet to tell its wire of.
 	pub handed: Option<u64>,
+	/// A group handed out earlier that its publisher holds while it waits for stream credit,
+	/// and may still give back unread, which then takes back what it told its wire.
+	pub held: Option<u64>,
 	/// The groups the reader's ranges hold, once nothing in them is left to place: `None`
 	/// while a live join waits or a start is still being looked up, when no gap can be known
 	/// to lie outside them.
 	pub ranges: Option<Cover>,
-	/// Whether this reader reports drops (wire publisher or ordered reader), so only keys in
-	/// [`Record::reported`] were told to its consumer: debt must reopen unreported skips and
-	/// miss verdicts instead of settling them into [`Record::floor`].
-	pub drops: bool,
 }
 
 /// Runs a reader keeps beside its record, billed with it and settled by its fold: the
@@ -191,19 +195,6 @@ pub(super) trait Beside {
 	fn next_held(&self, key: u64) -> Option<u64>;
 	/// Forget every run within `folded`, which the record folded as settled or forgot.
 	fn forget(&mut self, folded: std::ops::Range<u64>);
-	/// Forget every given-up run above `floor` not covered by `reported` or `pending`, paying
-	/// cache debt without settling untold keys or forcing an immediate re-probe. The reader
-	/// remembers only a bounded span to re-judge once a lowered start or wider budget makes
-	/// those keys relevant again. When `keep_skips` is true (a rescan is already pending),
-	/// preserved upstream skips stay until the rescan drains them.
-	fn forget_untold(
-		&mut self,
-		_floor: u64,
-		_reported: &RangeMap<u64, Report>,
-		_pending: &RangeMap<u64, Pending>,
-		_keep_skips: bool,
-	) {
-	}
 }
 
 impl Beside for () {
@@ -308,7 +299,7 @@ impl Record {
 			folded.extend(self.retire(&reader, &*beside));
 		}
 		if owed {
-			folded.extend(self.fold(&reader, beside));
+			folded.extend(self.fold(&reader, &*beside));
 		}
 		for folded in folded {
 			beside.forget(folded);
@@ -396,39 +387,17 @@ impl Record {
 	/// again only while they were held. Not final are the runs given up and not reported yet,
 	/// and the keys nothing settled.
 	///
-	/// On a drop-tracking reader (`reader.drops`), only handed-out groups and [`Self::reported`]
-	/// were told to the consumer: unreported skips and `beside` verdicts are forgotten under
-	/// debt without settling them into [`Self::floor`], and without forcing an immediate
-	/// re-probe, so debt never marks an untold key as reported or churns fills below the start.
-	///
 	/// A reader that started above its floor, as at a sparse-key track's live edge or its
 	/// oldest group, never settles the keys below its start, so each final stretch from its
 	/// start on folds too, into one handed-out and reported run: from where its ranges start,
 	/// or the lowest key it settled when they name none or less. The keys below stay owed,
 	/// should a group arrive there or its ranges widen. Folding past each key still owed, as a
 	/// miss its fills have yet to answer, bounds what is left by those keys, which the reader's
-	/// ask allowance bounds in turn. Returns the runs it folded.
-	fn fold(&mut self, reader: &Standing, beside: &mut dyn Beside) -> Vec<std::ops::Range<u64>> {
+	/// ask allowance bounds in turn. Returns the runs it folded, below the floor and above.
+	fn fold(&mut self, reader: &Standing, beside: &dyn Beside) -> Vec<std::ops::Range<u64>> {
 		let mut folded = Vec::new();
-		// On a drop-tracking reader, debt forgets unreported skips and miss verdicts instead of
-		// settling them into `floor` or `reported`: their wire was never told, so a later
-		// lowered start or wider budget still scans the track or asks upstream for them.
-		// Runs before discarding `received: true` entries from `pending` so adopted upstream
-		// skips already queued for reporting stay protected across the rescan.
-		// Walks only the non-empty skip/miss sets rather than `reported` or `pending`, so
-		// sustained debt costs O(1) once they are clear.
-		if reader.drops {
-			if !self.skipped.is_empty() {
-				self.skipped.forget(self.floor..u64::MAX);
-			}
-			if !self.written_off.is_empty() {
-				self.written_off.clear();
-			}
-			beside.forget_untold(self.floor, &self.reported, &self.pending, self.rescan);
-		}
-		// The runs copied from the track's drop set go after `forget_untold`: the next scan
-		// folds in again whatever the track still holds (and restores any queued adopted skips
-		// the cache evicted meanwhile).
+		// The runs copied from the track's drop set go first: the next scan folds in again
+		// whatever the track still holds.
 		let received: Vec<_> = self
 			.pending
 			.iter()
@@ -441,7 +410,7 @@ impl Record {
 			}
 			self.rescan = true;
 		}
-		let floor = self.final_end(self.floor, reader, &*beside, Fold::Debt).end;
+		let floor = self.final_end(self.floor, reader, beside, Fold::Debt).end;
 		if floor > self.floor {
 			self.raise(floor);
 			folded.push(0..floor);
@@ -449,7 +418,7 @@ impl Record {
 		let mut from = Some(reader.from.max(self.lowest_settled().unwrap_or(0))).filter(|from| *from > self.floor);
 		while let Some(start) = from {
 			// Folded, a stretch costs two runs: only one spanning more is worth it.
-			let stretch = self.final_end(start, reader, &*beside, Fold::Debt);
+			let stretch = self.final_end(start, reader, beside, Fold::Debt);
 			if stretch.runs > 2 {
 				self.settle_stretch(start..stretch.end);
 				folded.push(start..stretch.end);
@@ -557,7 +526,6 @@ impl Record {
 				None if self.pending.contains_key(&end) => break,
 				None => {
 					let local = match fold {
-						Fold::Debt if reader.drops => [self.delivered.run_end(end), None, None, None],
 						Fold::Debt => [
 							self.delivered.run_end(end),
 							self.written_off.get(&end).map(|run| run.end),
@@ -592,11 +560,14 @@ impl Record {
 				}
 			};
 			// The group this read hands out stays above: its publisher has yet to tell its wire
-			// of it, and would take one below the floor as told already.
-			let next = match reader.handed {
-				Some(handed) if end <= handed && handed < next => handed,
-				_ => next,
-			};
+			// of it, and would take one below the floor as told already. So does one it holds,
+			// whose report it may still take back.
+			let next = [reader.handed, reader.held]
+				.into_iter()
+				.flatten()
+				.filter(|key| end <= *key && *key < next)
+				.min()
+				.unwrap_or(next);
 			if next <= end {
 				break;
 			}
@@ -643,102 +614,6 @@ mod test {
 		assert_eq!(pool.used(), 495 * RUN_OVERHEAD);
 		drop(record);
 		assert_eq!(pool.used(), 0);
-	}
-
-	/// On a drop-tracking reader, debt reopens unreported skips and miss verdicts instead of
-	/// settling them into the floor: their wire was never told, so a later lowered start can
-	/// still report them, while reported runs above them fold normally.
-	#[test]
-	fn a_debt_reopens_unreported_verdicts_for_a_drop_reader() {
-		struct GivenUp {
-			runs: RangeSet<u64>,
-			reopened: Vec<Range<u64>>,
-		}
-		impl Beside for GivenUp {
-			fn runs(&self) -> u64 {
-				self.runs.len() as u64
-			}
-			fn given_up_end(&self, key: u64) -> Option<u64> {
-				self.runs.get(&key).map(|run| run.end)
-			}
-			fn next_held(&self, key: u64) -> Option<u64> {
-				self.runs
-					.overlapping(&(key..u64::MAX))
-					.next()
-					.map(|run| run.start.max(key))
-			}
-			fn forget(&mut self, folded: Range<u64>) {
-				self.runs.remove(folded);
-			}
-			fn forget_untold(
-				&mut self,
-				floor: u64,
-				reported: &RangeMap<u64, Report>,
-				pending: &RangeMap<u64, Pending>,
-				_keep_skips: bool,
-			) {
-				let mut cleared = Vec::new();
-				for run in self.runs.overlapping(&(floor..u64::MAX)) {
-					let run = run.start.max(floor)..run.end;
-					let mut untold = RangeSet::new();
-					untold.insert(run.clone());
-					for kept in reported
-						.overlapping(&run)
-						.map(|(kept, _)| kept)
-						.chain(pending.overlapping(&run).map(|(kept, _)| kept))
-					{
-						let part = kept.start.max(run.start)..kept.end.min(run.end);
-						if !part.is_empty() {
-							untold.remove(part);
-						}
-					}
-					cleared.extend(untold);
-				}
-				for run in &cleared {
-					self.runs.remove(run.clone());
-				}
-				self.reopened.extend(cleared);
-			}
-		}
-		let (pool, track) = account();
-		let mut record = Record::default();
-		record.skipped.insert(0, Duration::from_millis(100));
-		record.written_off.insert(0..1);
-		let mut beside = GivenUp {
-			runs: RangeSet::new(),
-			reopened: Vec::new(),
-		};
-		beside.runs.insert(1..5);
-		// Reported stretch above the untold prefix folds cleanly.
-		record.tell(5..6, Report::Settled);
-		record.tell(6..7, Report::Dropped);
-		record.tell(7..8, Report::Skip);
-		let standing = Standing {
-			drops: true,
-			..Standing::default()
-		};
-		record.settle(|| track.clone(), &mut beside, standing.clone());
-		owe(&track, pool.used());
-		record.settle(|| track.clone(), &mut beside, standing);
-		assert_eq!(beside.runs.len(), 0, "unreported miss verdicts were forgotten");
-		assert_eq!(beside.reopened, vec![1..5]);
-		assert!(
-			!record.rescan,
-			"forgetting untold verdicts without pending received drops triggers no rescan"
-		);
-		assert!(
-			!record.told(0) && !record.told(1) && !record.told(4),
-			"untold prefix stays untold"
-		);
-		assert!(
-			record.told(5) && record.told(6) && record.told(7),
-			"reported stretch stays told"
-		);
-		assert_eq!(
-			pool.used(),
-			RUN_OVERHEAD,
-			"only the folded reported stretch stays billed"
-		);
 	}
 
 	/// Under a debt its track could not pay, a record folds what is final into its floor:

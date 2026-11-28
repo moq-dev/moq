@@ -101,10 +101,6 @@ pub(super) struct Misses {
 	/// wider budget asks it again (see [`Self::widen`]), and so does terms that no longer
 	/// settle a verdict adopted from the track (see [`Self::retake`]).
 	stale: RangeMap<u64, Stale>,
-	/// Non-`NotFound` upstream errors adopted from `state.drops` (such as `Unroutable` or
-	/// `Evicted`), so reconstructing a verdict after `state.drops` sheds it preserves the
-	/// original error instead of downgrading it to `NotFound`.
-	adopted_errors: RangeMap<u64, crate::StreamError>,
 	/// The budget and coverage the adopted verdicts in `stale` were last found to settle
 	/// under, `None` while it holds none.
 	adopted_under: Option<(Budget, super::Coverage)>,
@@ -129,14 +125,6 @@ pub(super) struct Misses {
 	unknown_at: Option<(u64, Budget, super::Coverage)>,
 	/// The [`Forgotten`] revision this reader judged again up to.
 	forgotten: u64,
-	/// Bounding span of untold verdicts forgotten under cache debt, held in O(1) memory without
-	/// clearing `judged` or `at`, and invalidated only when a lowered start, wider owed-drop
-	/// set, or wider budget makes those keys relevant again.
-	forgotten_debt: Option<ops::Range<u64>>,
-	/// Narrowest forgotten budget per contiguous budget stretch within [`Self::forgotten_debt`],
-	/// bounded by the subscription's budget stretches so unchanged mixed-budget ranges do not
-	/// spuriously reopen while any segment widening past its forgotten budget triggers re-judging.
-	forgotten_budgets: RangeMap<u64, Duration>,
 }
 
 /// A stale verdict a reader holds: the budget it was judged under, and whose judgement it is.
@@ -425,6 +413,17 @@ impl Misses {
 		self.filled.range(from..).copied()
 	}
 
+	/// The groups in `keys` a fill answered and not handed out yet, lowest first.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn filled_in(&self, keys: std::ops::RangeInclusive<u64>) -> impl DoubleEndedIterator<Item = u64> + '_ {
+		self.filled.range(keys).copied()
+	}
+
+	/// Whether a fill still owes this reader a group in `groups`.
+	pub fn wants(&self, groups: &ops::Range<u64>) -> bool {
+		!groups.is_empty() && self.wanted.overlaps(groups)
+	}
+
 	/// The lowest key asked and not answered yet.
 	pub fn lowest_wanted(&self) -> Option<u64> {
 		self.wanted.iter().next().map(|run| run.start)
@@ -433,6 +432,11 @@ impl Misses {
 	/// Everything given up so far, for a drop cursor created after.
 	pub fn given_up(&self) -> &RangeSet<u64> {
 		&self.given_up
+	}
+
+	/// The part of [`Self::given_up`] never produced, reported skipped.
+	pub fn skipped(&self) -> &RangeSet<u64> {
+		&self.skipped
 	}
 
 	/// The exclusive end of the run from `key` this reader's fills refused or it gave
@@ -487,7 +491,8 @@ impl Misses {
 		self.pick_up();
 	}
 
-	/// Offer `key`, a fill's answer still cached, again: a widened budget owes it once more.
+	/// Offer `key`, a fill's answer still cached, again: a widened budget owes it once more, or
+	/// a read handed it back unread.
 	pub fn refill(&mut self, key: u64) {
 		self.filled.insert(key);
 	}
@@ -1023,15 +1028,6 @@ impl Misses {
 				}
 				self.stale = stale;
 			}
-			if !self.adopted_errors.is_empty() {
-				let mut adopted_errors = RangeMap::new();
-				for (run, err) in self.adopted_errors.iter() {
-					for kept in self.given_up.overlapping(run) {
-						adopted_errors.insert(kept.start.max(run.start)..kept.end.min(run.end), err.clone());
-					}
-				}
-				self.adopted_errors = adopted_errors;
-			}
 			for (&start, &(end, _)) in &self.deferred.runs {
 				for run in span.overlapping(&(start..end)) {
 					candidates.insert(start.max(run.start)..end.min(run.end));
@@ -1066,17 +1062,7 @@ impl Misses {
 					set.remove(0..low);
 				}
 				self.stale.remove(0..low);
-				self.adopted_errors.remove(0..low);
 				self.deferred.remove(0..low);
-				if let Some(debt) = self.forgotten_debt.as_mut() {
-					if debt.end <= low {
-						self.forgotten_debt = None;
-						self.forgotten_budgets.clear();
-					} else if debt.start < low {
-						debt.start = low;
-						self.forgotten_budgets.remove(0..low);
-					}
-				}
 			}
 			// What the window no longer covers is forgotten, and what it newly covers
 			// judged, within what the probe judges: from the floor up to the newest group,
@@ -1097,7 +1083,6 @@ impl Misses {
 						set.remove(run.clone());
 					}
 					self.stale.remove(run.clone());
-					self.adopted_errors.remove(run.clone());
 					self.deferred.remove(run);
 				}
 				for run in view.gained(old, low, last).into_iter().map(half) {
@@ -1161,52 +1146,9 @@ impl Misses {
 				self.refused.remove(key..key + 1);
 			}
 		}
-		let mut refreshed_stale = false;
 		for changed in drops.since(self.drops_revision) {
 			for run in self.deferred.overlapping(changed.clone()) {
 				candidates.insert(run);
-			}
-			// Refresh already-given-up verdicts when a newer final drop or skip replaces
-			// them (for example, an upstream SKIP replacing an adopted UNROUTABLE error), so
-			// post-eviction fallback keeps the newer verdict without overwriting locally judged
-			// stale runs with an adopted stale verdict or a retryable error.
-			let mut refresh = Vec::new();
-			for run in self.given_up.overlapping(&changed) {
-				let span = run.start.max(changed.start)..run.end.min(changed.end);
-				if span.is_empty() {
-					continue;
-				}
-				for (drop_run, hole) in state.drops.overlapping(&span) {
-					let part = drop_run.start.max(span.start)..drop_run.end.min(span.end);
-					if !part.is_empty()
-						&& (*hole == Hole::Skip
-							|| (hole.stale_budget().is_none() && !crate::Error::Stream(hole.error()).retryable()))
-					{
-						refresh.push((part, hole.clone()));
-					}
-				}
-			}
-			for (part, hole) in refresh {
-				if hole == Hole::Skip {
-					self.skipped.insert(part.clone());
-					if self.stale.overlapping(&part).next().is_some() {
-						self.stale.remove(part.clone());
-						refreshed_stale = true;
-					}
-					self.adopted_errors.remove(part);
-				} else {
-					for seg in self.skipped.gaps(&part) {
-						if self.stale.overlapping(&seg).next().is_some() {
-							self.stale.remove(seg.clone());
-							refreshed_stale = true;
-						}
-						if hole.error() == crate::StreamError::NotFound {
-							self.adopted_errors.remove(seg);
-						} else {
-							self.adopted_errors.insert(seg, hole.error());
-						}
-					}
-				}
 			}
 			// A drop or skip landing on the track settles in-flight fills for the keys it
 			// covers under this reader's budget, so the reader withdraws them at once.
@@ -1228,12 +1170,6 @@ impl Misses {
 					lost.insert(part);
 				}
 				self.release(&lost);
-			}
-		}
-		if refreshed_stale {
-			self.narrowest = self.stale.iter().map(|(_, judged)| judged.budget).min();
-			if !self.stale.iter().any(|(_, verdict)| verdict.adopted.is_some()) {
-				self.adopted_under = None;
 			}
 		}
 		// What it judged cached and the track evicted since, before this reader took it, is a
@@ -1489,7 +1425,6 @@ impl Misses {
 				set.remove(0..low);
 			}
 			self.stale.remove(0..low);
-			self.adopted_errors.remove(0..low);
 		}
 		let evicted = inbox.judge(state.cached, inbox_floor(low, taken), top);
 		debug_assert!(evicted.is_empty(), "an eviction landed without counting");
@@ -1877,7 +1812,6 @@ impl Misses {
 	fn hold_verdict(&mut self, groups: ops::Range<u64>, stale: Option<Stale>) {
 		self.given_up.insert(groups.clone());
 		self.skipped.remove(groups.clone());
-		self.adopted_errors.remove(groups.clone());
 		match stale {
 			Some(stale) => {
 				self.narrowest = Some(
@@ -1899,21 +1833,11 @@ impl Misses {
 		for (run, gone) in state.drops.overlapping(&hole) {
 			let run = run.start.max(hole.start)..run.end.min(hole.end);
 			if !run.is_empty() && drift.settles(run.start, gone) {
-				if *gone == Hole::Skip {
-					self.given_up.insert(run.clone());
-					self.skipped.insert(run.clone());
-					self.stale.remove(run.clone());
-					self.adopted_errors.remove(run);
-					continue;
-				}
 				let stale = gone.stale_budget().map(|budget| Stale {
 					budget,
 					adopted: Some(gone.stale_cap()),
 				});
-				self.hold_verdict(run.clone(), stale);
-				if stale.is_none() && gone.error() != crate::StreamError::NotFound {
-					self.adopted_errors.insert(run, gone.error());
-				}
+				self.hold_verdict(run, stale);
 				adopted |= stale.is_some();
 			}
 		}
@@ -1930,7 +1854,6 @@ impl Misses {
 		self.given_up.insert(groups.clone());
 		self.skipped.insert(groups.clone());
 		self.stale.remove(groups.clone());
-		self.adopted_errors.remove(groups.clone());
 		given_up.push((groups, Hole::Skip));
 	}
 
@@ -1940,24 +1863,6 @@ impl Misses {
 	/// rests on, such as the cap the upstream judged it within.
 	pub fn retake(&mut self, drift: &Drift) -> RangeSet<u64> {
 		let mut taken = self.widen(&drift.budget);
-		if let Some(debt) = self.forgotten_debt.clone() {
-			let widened: Vec<ops::Range<u64>> = self
-				.forgotten_budgets
-				.overlapping(&debt)
-				.flat_map(|(seg, &old)| {
-					let seg = seg.start.max(debt.start)..seg.end.min(debt.end);
-					drift
-						.budget
-						.runs(seg)
-						.into_iter()
-						.filter(move |(_, now)| *now > old)
-						.map(|(part, _)| part)
-				})
-				.collect();
-			for part in widened {
-				self.reopen_forgotten(part);
-			}
-		}
 		if self
 			.adopted_under
 			.as_ref()
@@ -2005,136 +1910,12 @@ impl Misses {
 		widened
 	}
 
-	/// Report each given-up run overlapping `span` whose verdict still stands under `budget`:
-	/// skips, non-stale misses, and this reader's own stale verdicts that still settle `budget`.
-	/// Adopted stale verdicts are excluded: `DropCursor` reads them directly from `state.drops`,
-	/// so superseding a stale run withdraws it instead of resurrecting it from `misses.stale`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn fold_given_up(
-		&self,
-		span: &ops::Range<u64>,
-		budget: Option<&Budget>,
-		mut f: impl FnMut(ops::Range<u64>, Hole),
-	) {
-		for run in self.given_up.overlapping(span) {
-			let run = run.start.max(span.start)..run.end.min(span.end);
-			if run.is_empty() {
-				continue;
-			}
-			for skipped in self.skipped.overlapping(&run) {
-				let part = skipped.start.max(run.start)..skipped.end.min(run.end);
-				if !part.is_empty() {
-					f(part, Hole::Skip);
-				}
-			}
-			for missed in self.skipped.gaps(&run) {
-				for (stale, judged) in self.stale.overlapping(&missed) {
-					let part = stale.start.max(missed.start)..stale.end.min(missed.end);
-					if part.is_empty() || judged.adopted.is_some() {
-						continue;
-					}
-					match budget {
-						Some(budget) => {
-							for (seg, current) in budget.runs(part) {
-								if current <= judged.budget {
-									f(seg, Hole::missed(Some(judged.budget)));
-								}
-							}
-						}
-						None => f(part, Hole::missed(Some(judged.budget))),
-					}
-				}
-				for part in self.stale.gaps(&missed) {
-					for (err_run, err) in self.adopted_errors.overlapping(&part) {
-						let seg = err_run.start.max(part.start)..err_run.end.min(part.end);
-						if !seg.is_empty() {
-							f(seg, Hole::drop(err.clone()));
-						}
-					}
-					for seg in self.adopted_errors.gaps(&part) {
-						f(seg, Hole::missed(None));
-					}
-				}
-			}
-		}
-	}
-
-	/// The contiguous final given-up run ending at `end`, clamped to `floor`, if any: a skip,
-	/// a non-stale miss (preserving its adopted upstream error), or this reader's own stale
-	/// verdict at or above `bound`.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn final_below(&self, end: u64, floor: u64, bound: Option<Duration>) -> Option<(ops::Range<u64>, Hole)> {
-		let prev = end.checked_sub(1)?;
-		if prev < floor {
-			return None;
-		}
-		let run = self.given_up.get(&prev)?;
-		let start = run.start.max(floor);
-		if let Some(skipped) = self.skipped.get(&prev) {
-			return Some((skipped.start.max(start)..end, Hole::Skip));
-		}
-		let start = self
-			.skipped
-			.overlapping(&(start..end))
-			.next_back()
-			.map_or(start, |skipped| skipped.end.max(start));
-		if let Some((stale, judged)) = self.stale.get_key_value(&prev) {
-			if judged.adopted.is_some() || bound.is_none_or(|bound| judged.budget < bound) {
-				return None;
-			}
-			return Some((stale.start.max(start)..end, Hole::missed(Some(judged.budget))));
-		}
-		let start = self
-			.stale
-			.overlapping(&(start..end))
-			.next_back()
-			.map_or(start, |(stale, _)| stale.end.max(start));
-		if let Some((err_run, err)) = self.adopted_errors.get_key_value(&prev) {
-			return Some((err_run.start.max(start)..end, Hole::drop(err.clone())));
-		}
-		let start = self
-			.adopted_errors
-			.overlapping(&(start..end))
-			.next_back()
-			.map_or(start, |(err_run, _)| err_run.end.max(start));
-		Some((start..end, Hole::missed(None)))
-	}
-
 	/// Judge `run` afresh: no longer given up, and judged again by the next probe.
 	pub fn reopen(&mut self, run: ops::Range<u64>) {
 		self.given_up.remove(run.clone());
-		self.adopted_errors.remove(run.clone());
 		self.judged.remove(run);
 		// The next probe judges under new terms, which looks at every key it has not judged.
 		self.at = None;
-	}
-
-	/// Invalidate any debt-forgotten verdicts overlapping `span` so the next probe re-judges
-	/// them once a lowered start, wider budget, or newly owed range makes them relevant again.
-	pub fn reopen_forgotten(&mut self, span: ops::Range<u64>) {
-		let Some(debt) = self.forgotten_debt.clone() else {
-			return;
-		};
-		let hit = debt.start.max(span.start)..debt.end.min(span.end);
-		if hit.is_empty() {
-			return;
-		}
-		self.judged.remove(hit.clone());
-		self.at = None;
-		self.forgotten_debt = if hit.start <= debt.start && hit.end >= debt.end {
-			None
-		} else if hit.start <= debt.start {
-			Some(hit.end..debt.end)
-		} else if hit.end >= debt.end {
-			Some(debt.start..hit.start)
-		} else {
-			Some(debt)
-		};
-		if self.forgotten_debt.is_none() {
-			self.forgotten_budgets.clear();
-		} else {
-			self.forgotten_budgets.remove(hit);
-		}
 	}
 }
 
@@ -2500,8 +2281,7 @@ fn clip(run: ops::Range<u64>, from: u64, admitted: &RangeInclusiveSet<u64>) -> V
 /// settled those keys, so never asks a fill for them again.
 impl super::super::record::Beside for Misses {
 	fn runs(&self) -> u64 {
-		(self.given_up.len() + self.skipped.len() + self.stale.len() + self.adopted_errors.len() + self.unasked.len())
-			as u64
+		(self.given_up.len() + self.skipped.len() + self.stale.len() + self.unasked.len()) as u64
 	}
 
 	fn given_up_end(&self, key: u64) -> Option<u64> {
@@ -2534,122 +2314,8 @@ impl super::super::record::Beside for Misses {
 		if !folded.is_empty() {
 			self.given_up.remove(folded.clone());
 			self.skipped.remove(folded.clone());
-			self.stale.remove(folded.clone());
-			self.adopted_errors.remove(folded);
+			self.stale.remove(folded);
 		}
-	}
-
-	fn forget_untold(
-		&mut self,
-		floor: u64,
-		reported: &RangeMap<u64, super::super::record::Report>,
-		pending: &RangeMap<u64, super::super::record::Pending>,
-		keep_skips: bool,
-	) {
-		if self.given_up.is_empty() {
-			return;
-		}
-		let mut cleared = Vec::new();
-		for run in self.given_up.overlapping(&(floor..u64::MAX)) {
-			let run = run.start.max(floor)..run.end;
-			if run.is_empty() {
-				continue;
-			}
-			let mut untold = RangeSet::new();
-			untold.insert(run.clone());
-			for kept in reported
-				.overlapping(&run)
-				.map(|(kept, _)| kept)
-				.chain(pending.overlapping(&run).map(|(kept, _)| kept))
-			{
-				let part = kept.start.max(run.start)..kept.end.min(run.end);
-				if !part.is_empty() {
-					untold.remove(part);
-				}
-			}
-			if keep_skips {
-				for skipped in self.skipped.overlapping(&run) {
-					let part = skipped.start.max(run.start)..skipped.end.min(run.end);
-					if !part.is_empty() {
-						untold.remove(part);
-					}
-				}
-			}
-			cleared.extend(untold);
-		}
-		if cleared.is_empty() {
-			return;
-		}
-		let mut debt = self.forgotten_debt.take();
-		for run in &cleared {
-			debt = Some(match debt {
-				Some(prev) => prev.start.min(run.start)..prev.end.max(run.end),
-				None => run.clone(),
-			});
-		}
-		let debt = debt.expect("cleared is non-empty");
-		if let Some(budget) = &self.budget {
-			let mut idx = 0;
-			for (seg, current) in budget.runs(debt.clone()) {
-				while idx < cleared.len() && cleared[idx].end <= seg.start {
-					idx += 1;
-				}
-				let mut limit = current;
-				let mut scan = idx;
-				while scan < cleared.len() && cleared[scan].start < seg.end {
-					let run = &cleared[scan];
-					let overlap = run.start.max(seg.start)..run.end.min(seg.end);
-					for (_, judged) in self.stale.overlapping(&overlap) {
-						limit = limit.min(judged.budget);
-					}
-					if run.end <= seg.end {
-						idx = scan + 1;
-					}
-					scan += 1;
-				}
-				tighten_forgotten(&mut self.forgotten_budgets, seg, limit);
-			}
-		} else {
-			let mut limit = Duration::MAX;
-			for run in &cleared {
-				for (_, judged) in self.stale.overlapping(run) {
-					limit = limit.min(judged.budget);
-				}
-			}
-			tighten_forgotten(&mut self.forgotten_budgets, debt.clone(), limit);
-		}
-		for run in cleared {
-			self.given_up.remove(run.clone());
-			self.skipped.remove(run.clone());
-			self.stale.remove(run.clone());
-			self.adopted_errors.remove(run);
-		}
-		self.forgotten_debt = Some(debt);
-		self.narrowest = self.stale.iter().map(|(_, judged)| judged.budget).min();
-		if !self.stale.iter().any(|(_, verdict)| verdict.adopted.is_some()) {
-			self.adopted_under = None;
-		}
-	}
-}
-
-/// Lower the recorded budget ceiling in `map` over `range` to at most `limit`, preserving any
-/// narrower ceiling already stored.
-fn tighten_forgotten(map: &mut RangeMap<u64, Duration>, range: ops::Range<u64>, limit: Duration) {
-	if range.is_empty() {
-		return;
-	}
-	let mut updates = Vec::new();
-	for (existing, &prev) in map.overlapping(&range) {
-		let part = existing.start.max(range.start)..existing.end.min(range.end);
-		if !part.is_empty() && limit < prev {
-			updates.push(part);
-		}
-	}
-	for gap in map.gaps(&range) {
-		updates.push(gap);
-	}
-	for part in updates {
-		map.insert(part, limit);
 	}
 }
 
@@ -3522,6 +3188,7 @@ mod tests {
 						let history = Range {
 							start: Start::Oldest,
 							end: Some(next(KEYS)),
+							..Default::default()
 						};
 						ranges.push((2, history));
 					}
