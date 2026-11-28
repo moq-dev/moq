@@ -7404,13 +7404,14 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 		producer.skipGroups(3n, 20n);
 		putGroup(producer, 20n, 20);
 		expect(drainArrivals(reader)).toEqual([20n]);
-		// 2 lands once 20 arrived a full budget ago: skipped, and cached, it holds the hand-out floor.
+		// 2 lands once 20 arrived a full budget ago: skipped, and cached, it holds the hand-out floor
+		// until the pool's idle window lets it go, which the groups below stay within.
 		await clock.advance(Duration.millis(120));
 		putWhole(producer, 2n, 2);
 		expect(drainArrivals(reader)).toEqual([]);
 		let most = 0;
 		let steps = 0;
-		const groups = 4_000;
+		const groups = DEFAULT_EXPIRY.asMillis() / 20;
 		for (let ms = 40n; ms < 40n + BigInt(groups) * 20n; ms += 20n) {
 			producer.skipGroups(ms - 19n, ms);
 			putGroup(producer, ms, Number(ms));

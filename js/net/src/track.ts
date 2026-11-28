@@ -3529,6 +3529,7 @@ type Drift = {
 type Passed = {
 	producer: Producer;
 	coverage: Coverage;
+	end?: bigint;
 	scope?: Scope;
 	removals: number;
 	steps: { key: bigint; reach: number; pieces: number }[];
@@ -4932,11 +4933,19 @@ export class Subscriber {
 		let passed = this.#passed;
 		if (
 			passed?.producer !== producer ||
+			passed.end !== drift.end ||
 			passed.scope !== drift.scope ||
 			passed.removals !== delivered.removals ||
 			!sameCoverage(passed.coverage, coverage)
 		) {
-			passed = { producer, coverage, scope: drift.scope, removals: delivered.removals, steps: [] };
+			passed = {
+				producer,
+				coverage,
+				end: drift.end,
+				scope: drift.scope,
+				removals: delivered.removals,
+				steps: [],
+			};
 			this.#passed = passed;
 		}
 		const steps = passed.steps;
