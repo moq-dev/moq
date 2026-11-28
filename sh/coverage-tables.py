@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """Fail when a `verify-*` skill's Coverage table names code that no longer exists.
 
-Each row's Code cell is a repo-relative Rust path, then the symbols it covers,
+Each row's Code cell is a repo-relative Rust or TypeScript path, then the symbols it covers,
 each in backticks; another path starts that file's symbols. Parenthesized notes
 are prose and go unchecked. A symbol `A::b` must define `A` and `b` in its file:
 an item (`fn`, `struct`, `enum`, ...), a field, or a variant, and `b` must sit
 inside `A`'s own definition or `impl` blocks, so a same-named member of another
 type does not count. Lowercase leading segments name modules and are skipped.
+TypeScript names top-level declarations and direct class or object members as `A.b`.
 A rename or deletion of modelled code fails here until the table, and so the
 model's mapping, follows it.
 
-`--root DIR` checks another tree, for the tests.
+`--root DIR` checks another tree. TypeScript rows use the Bun workspace parser.
 """
 
+import argparse
+import json
 import re
+import subprocess
 import sys
+from functools import cache
 from pathlib import Path
 
 TICKED = re.compile(r"`([^`]+)`")
@@ -78,10 +83,16 @@ def bodies(source: str, owner: str) -> str:
     return "\n".join(spans)
 
 
-def check(root: Path) -> list[str]:
+@cache
+def typescript_symbols(path: Path) -> set[str]:
+    script = Path(__file__).resolve().parents[1] / "js/common/coverage-symbols.ts"
+    return set(json.loads(subprocess.check_output(["bun", script, path])))
+
+
+def check(root: Path, skills_dir: Path, tables: list[Path]) -> list[str]:
     errors = []
-    skills = sorted(root.glob(".claude/skills/verify-*/SKILL.md"))
-    for skill in skills:
+    skills = sorted((root / skills_dir).glob("verify-*/SKILL.md"))
+    for skill in [*skills, *(root / table for table in tables)]:
         where = skill.relative_to(root)
         found = False
         for number, cell in rows(skill):
@@ -89,11 +100,13 @@ def check(root: Path) -> list[str]:
             tokens = TICKED.findall(PAREN.sub("", cell))
             source = None
             for token in tokens:
-                if "/" in token:
+                if "/" in token or token.endswith((".ts", ".rs")):
                     path = root / token
-                    if not token.endswith(".rs") or not path.is_file():
-                        errors.append(f"{where}:{number}: `{token}` is not a Rust file in the tree")
+                    if path.suffix not in {".rs", ".ts"} or not path.is_file():
+                        errors.append(f"{where}:{number}: `{token}` is not a Rust or TypeScript file in the tree")
                         source = False
+                    elif path.suffix == ".ts":
+                        source = typescript_symbols(path)
                     else:
                         source = path.read_text()
                     continue
@@ -101,6 +114,10 @@ def check(root: Path) -> list[str]:
                     errors.append(f"{where}:{number}: the Code cell must start with a repo-relative path")
                     break
                 if source is False:
+                    continue
+                if isinstance(source, set):
+                    if token not in source:
+                        errors.append(f"{where}:{number}: `{token}` is not defined in {path.relative_to(root)}")
                     continue
                 segments = token.split("::")
                 for index, segment in enumerate(segments):
@@ -118,8 +135,14 @@ def check(root: Path) -> list[str]:
 
 
 def main() -> int:
-    root = Path(sys.argv[2]) if sys.argv[1:2] == ["--root"] else Path(__file__).resolve().parent.parent
-    errors = check(root)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument(
+        "--skills-dir", type=Path, default=Path(".claude/skills"), help="skills directory relative to root"
+    )
+    parser.add_argument("tables", nargs="*", type=Path, help="additional Coverage documents relative to root")
+    args = parser.parse_args()
+    errors = check(args.root, args.skills_dir, args.tables)
     for error in errors:
         print(f"error: {error}", file=sys.stderr)
     return 1 if errors else 0
