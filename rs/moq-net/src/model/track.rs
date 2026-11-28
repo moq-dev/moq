@@ -6707,13 +6707,26 @@ impl Producer {
 	/// [`Demand`] reported the track idle reads `Dropped` rather than the clean close. Ends the
 	/// track for every clone and [`Requests`], like [`abort`](Self::abort).
 	pub fn abandon(self) {
-		// Unlisted first, so the track leaves the listing before its name is free again.
-		self.alive.unlist(false);
+		// Unlisted first, so the track leaves the listing before its name is free again. It
+		// finished if its producer declared its end.
+		let finished = self.state.read().outcome.end().is_some();
+		self.alive.unlist(finished);
 		match self.state.write_unwanted() {
 			kio::Unwanted::Idle(state) => Alive::close_unwanted(state),
 			kio::Unwanted::Wanted => {
-				if let Ok(state) = self.modify() {
-					commit_abort(state, Error::Dropped, None).abort();
+				let Ok(mut state) = self.modify() else { return };
+				match std::mem::take(&mut state.outcome) {
+					// As at a drop: groups still missing below the declared end can no longer
+					// arrive, so a reader waiting on one ends cleanly instead of with `Dropped`.
+					Outcome::Ending(end) => {
+						state.outcome = Outcome::Sealed(end);
+						state.close_cache();
+						state.close();
+					}
+					outcome => {
+						state.outcome = outcome;
+						commit_abort(state, Error::Dropped, None).abort();
+					}
 				}
 			}
 			kio::Unwanted::Closed => {}
@@ -25126,6 +25139,27 @@ mod test {
 
 		// A group never produced below a later one is given up, and the end is clean.
 		assert_eq!(items(&mut ordered), ["group 0", "gap 1..2 (not found)", "group 2"]);
+	}
+
+	/// Abandoning a track a reader wants keeps the end it declared, as a drop does, even while
+	/// a clone survives: the reader ends cleanly short of it rather than with `Dropped`.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_abandon_keeps_a_declared_end() {
+		let mut producer = track_producer("test", Info::timed());
+		producer
+			.create_group(group::Info { start: 0 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		producer.finish_at(Position::group(3)).unwrap();
+
+		let mut ordered = producer.subscribe(replay()).ordered();
+		let kept = producer.clone();
+		producer.abandon();
+
+		assert_eq!(items(&mut ordered), ["group 0"]);
+		assert!(kept.is_closed());
 	}
 
 	/// A finished track ends both readers with nothing left in range, whether the range
