@@ -661,7 +661,11 @@ impl<E: CatalogExt> Producer<E> {
 	/// publish; batch the edits at one frame into one guard. An edit that re-bases the clock by
 	/// writing `sync.clock` is stamped on the clock it adopts, unmoved: a derivative times it on its
 	/// input's timeline, the one it republishes. Don't stamp such an edit with
-	/// [`next_timestamp`](Self::next_timestamp), which reads the clock it replaces.
+	/// [`next_timestamp`](Self::next_timestamp), which reads the clock it replaces. So while a change
+	/// waits on the initial publish and nothing has fixed the clock, the guard checks its timestamp
+	/// when it publishes instead, against that change's stamp moved onto the clock the edit leaves:
+	/// [`Guard::commit`] then returns the rewind with the edit discarded, and a drop aborts the
+	/// catalog tracks with it.
 	///
 	/// The publish happens when the returned [`Guard`] drops. Use [`mutate`](Self::mutate) for a
 	/// single edit, which is this guard opened and committed for you. Fails once the catalog tracks
@@ -718,6 +722,7 @@ impl<E: CatalogExt> Producer<E> {
 			outputs: &mut self.outputs,
 			updated: false,
 			at: None,
+			unchecked: None,
 		})
 	}
 
@@ -1247,6 +1252,9 @@ pub struct Guard<'a, E: CatalogExt = ()> {
 	updated: bool,
 	/// The caller's timestamp for this publish, or `None` to stamp it on publishing.
 	at: Option<moq_net::Timestamp>,
+	/// The catalog as it was before this edit, while `at` awaits its check against the staged stamp:
+	/// the edit may re-base the clock, and only then are both on the clock `at` was given on.
+	unchecked: Option<Catalog<E>>,
 }
 
 impl<E: CatalogExt> Guard<'_, E> {
@@ -1262,23 +1270,24 @@ impl<E: CatalogExt> Guard<'_, E> {
 
 	/// Stamp this publish at `timestamp`, refused with
 	/// [`TimestampRewind`](crate::container::TimestampRewind) unless it passes the last published
-	/// catalog's, or the stamp still waiting on the initial publish. Checked before any edit.
+	/// catalog's, or the stamp still waiting on the initial publish.
+	///
+	/// Checked before any edit, unless a stamp is staged on a clock nothing fixed yet: the edit may
+	/// re-base that clock by writing `sync.clock`, stamping itself on the clock it adopts, so
+	/// [`publish`](Self::publish) checks it once the staged stamp moved there, and a refusal there
+	/// discards the edit.
 	fn stamp(&mut self, timestamp: moq_net::Timestamp) -> crate::Result<()> {
 		// The guard holds the lock every publish runs under, so nothing lands before this one.
 		// Nothing is on the wire yet while buffering, but the initial publish will be stamped at the
 		// staged timestamp, which this one must pass.
-		let start = |track: &moq_net::track::Producer, timestamp| -> crate::Result<u64> {
-			Ok(track.info().rescale(timestamp)?.value())
-		};
-		for track in [&self.outputs.hang_track, &self.outputs.msf_track] {
-			match self.state.gate {
-				Gate::Buffering { at: Some(floor), .. } if start(track, timestamp)? <= start(track, floor)? => {
-					return Err(crate::container::TimestampRewind { timestamp, floor }.into());
-				}
-				Gate::Buffering { .. } => {
-					start(track, timestamp)?;
-				}
-				Gate::Unreserved | Gate::Published => {
+		match self.state.gate {
+			Gate::Buffering { at: Some(_), .. } if !self.state.anchored => {
+				self.passes(timestamp, None)?;
+				self.unchecked = Some(self.state.catalog.clone());
+			}
+			Gate::Buffering { at: floor, .. } => self.passes(timestamp, floor)?,
+			Gate::Unreserved | Gate::Published => {
+				for track in [&self.outputs.hang_track, &self.outputs.msf_track] {
 					crate::start::after(track, timestamp)?;
 				}
 			}
@@ -1287,22 +1296,51 @@ impl<E: CatalogExt> Guard<'_, E> {
 		Ok(())
 	}
 
+	/// Whether `timestamp` lands past `floor` on both catalog tracks, or lands on them at all.
+	fn passes(&self, timestamp: moq_net::Timestamp, floor: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		let start = |track: &moq_net::track::Producer, timestamp| -> crate::Result<u64> {
+			Ok(track.info().rescale(timestamp)?.value())
+		};
+		for track in [&self.outputs.hang_track, &self.outputs.msf_track] {
+			let at = start(track, timestamp)?;
+			if let Some(floor) = floor
+				&& at <= start(track, floor)?
+			{
+				return Err(crate::container::TimestampRewind { timestamp, floor }.into());
+			}
+		}
+		Ok(())
+	}
+
+	/// The stamp staged for the initial publish, moved onto `clock`, or `None` when none is.
+	fn staged_on(&self, clock: &crate::Clock) -> crate::Result<Option<moq_net::Timestamp>> {
+		match self.state.gate {
+			Gate::Buffering { at: Some(staged), .. } => Ok(Some(restamp(&self.state.clock, clock, staged)?)),
+			_ => Ok(None),
+		}
+	}
+
 	/// Move the producer onto `clock`, a re-basing of the one it has, before anything fixed it.
 	///
 	/// The stamp staged for the initial publish was given on the old clock, so it moves onto the same
 	/// moment on the new one, and one that can't is refused, leaving the clock as it was. This guard's
 	/// own stamp stays: the edit adopting `clock` timed itself on it.
 	fn retime(&mut self, clock: crate::Clock) -> crate::Result<()> {
-		let old = &self.state.clock;
-		let staged = match self.state.gate {
-			Gate::Buffering { at: Some(staged), .. } => Some(restamp(old, &clock, staged)?),
-			_ => None,
-		};
+		let staged = self.staged_on(&clock)?;
 		if let (Gate::Buffering { at, .. }, Some(staged)) = (&mut self.state.gate, staged) {
 			*at = Some(staged);
 		}
 		self.state.clock = clock;
 		Ok(())
+	}
+
+	/// Check a stamp [`stamp`](Self::stamp) left unchecked against the staged one, both on the clock
+	/// this edit runs on: `adopted` if it re-bases the clock, else the clock as it is.
+	fn check(&self, adopted: Option<&crate::Clock>) -> crate::Result<()> {
+		let (Some(_), Some(at)) = (&self.unchecked, self.at) else {
+			return Ok(());
+		};
+		self.passes(at, self.staged_on(adopted.unwrap_or(&self.state.clock))?)
 	}
 
 	/// Publish a mutated catalog once, clearing the flag so it isn't published again.
@@ -1313,8 +1351,14 @@ impl<E: CatalogExt> Guard<'_, E> {
 		self.updated = false;
 
 		// The `sync.clock` is the producer's clock: never advertise one it disagrees with.
-		let adopted = adopt(&self.state.clock, self.state.anchored, self.state.catalog.sync.clock)
-			.and_then(|clock| clock.map_or(Ok(()), |clock| self.retime(clock)));
+		let adopted = adopt(&self.state.clock, self.state.anchored, self.state.catalog.sync.clock).and_then(|clock| {
+			self.check(clock.as_ref())?;
+			clock.map_or(Ok(()), |clock| self.retime(clock))
+		});
+		if let (Err(_), Some(before)) = (&adopted, self.unchecked.take()) {
+			// Refused whole, as a stamp checked before the edit is.
+			self.state.catalog = before;
+		}
 		self.state.catalog.sync.clock = self.state.clock.wall();
 		adopted?;
 
@@ -2962,6 +3006,71 @@ mod test {
 			.mutate(|c| c.sync.clock = Some(input), catalog.next_timestamp())
 			.unwrap();
 		assert_eq!(catalog.clock(), clock);
+	}
+
+	/// An importer stages a change on the fresh clock, which reads ten seconds, then a derivative
+	/// adopts an input mapping whose clock reads five: returns the producer and that mapping.
+	fn staged_before_an_adoption() -> (moq_net::broadcast::Producer, Producer, super::super::Reserved, hang::catalog::Clock) {
+		let now = std::time::Duration::from_secs(86_400);
+		crate::clock::fake_host_wall(moq_net::time::EPOCH + now);
+		let zero = moq_net::Timestamp::from_secs(now.as_secs() - 5).unwrap();
+		let input = hang::catalog::Clock::new(zero.convert(moq_net::Timescale::MICRO).unwrap()).unwrap();
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let mut catalog = Producer::new(&mut broadcast, Config::default()).unwrap();
+		let reserved = catalog.reserve();
+		let staged = catalog.next_timestamp();
+		assert_eq!(staged, ms(10_000).convert(crate::Clock::TIMESCALE).unwrap());
+		opus(&mut catalog, "a", staged).unwrap();
+		(broadcast, catalog, reserved, input)
+	}
+
+	/// An edit adopting a `sync.clock` is stamped on the clock it adopts, so it passes the staged
+	/// stamp once that moves onto the same clock, though it reads earlier than the old one.
+	#[tokio::test(start_paused = true)]
+	async fn an_adopting_edit_passes_a_staged_stamp_on_the_clock_it_adopts() {
+		let (_broadcast, mut catalog, reserved, input) = staged_before_an_adoption();
+
+		// Six seconds on the input's clock: past the staged stamp's five there, short of its ten.
+		catalog
+			.mutate(
+				|c| {
+					c.sync.clock = Some(input);
+					c.audio
+						.renditions
+						.insert("b".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
+				},
+				ms(6_000),
+			)
+			.unwrap();
+		drop(reserved);
+		assert_eq!(starts(&catalog), [Some(start(&catalog, 6_000)); 2]);
+		assert_eq!(audio(&catalog), ["a", "b"]);
+		assert_eq!(catalog.snapshot().sync.clock, Some(input));
+	}
+
+	/// An adopting edit stamped before the staged stamp, once both are on the clock it adopts, is a
+	/// rewind: refused with the catalog, clock, and staged stamp unchanged.
+	#[tokio::test(start_paused = true)]
+	async fn an_adopting_edit_before_the_staged_stamp_is_refused() {
+		let (_broadcast, mut catalog, reserved, input) = staged_before_an_adoption();
+		let clock = catalog.current_clock();
+
+		let result = catalog.mutate(
+			|c| {
+				c.sync.clock = Some(input);
+				c.audio
+					.renditions
+					.insert("b".to_string(), AudioConfig::new(AudioCodec::Opus, 48_000, 2));
+			},
+			ms(4_000),
+		);
+		assert!(matches!(result, Err(crate::Error::TimestampRewind(_))), "{result:?}");
+		assert_eq!(audio(&catalog), ["a"], "the refused edit stayed");
+		assert_eq!(catalog.current_clock(), clock, "the refused edit moved the clock");
+
+		drop(reserved);
+		assert_eq!(starts(&catalog), [Some(start(&catalog, 10_000)); 2]);
 	}
 
 	/// A `sync.clock` seeded through `with_catalog` is adopted like one written through `modify()`,
