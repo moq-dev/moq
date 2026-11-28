@@ -446,21 +446,51 @@ impl Drop for Track {
 mod tests {
 	use std::task::Poll;
 
+	use futures::FutureExt;
 	use serde_json::{Value, json};
 
 	use super::*;
+	use crate::on_demand::OnDemand;
 
-	/// A reader of a window dropped unfinished reads `Dropped`, not the next producer's records.
-	#[test]
-	fn a_dropped_window_ends_rather_than_restarting() {
-		let broadcast = moq_net::broadcast::Info::new().produce();
-		let _requests = broadcast.requests();
-		let track = broadcast.create_track("test", moq_net::track::Info::default()).unwrap();
-		let mut groups = track.subscribe(None);
+	/// Serve a reader's lookup of the on-demand window with a producer holding one record,
+	/// returning it and the reader.
+	fn serve(broadcast: &mut OnDemand) -> (Producer<Value>, moq_net::track::Subscriber) {
+		let (track, reader) = broadcast.serve();
 		let mut producer = Producer::<Value>::new(track, Config::default());
 		producer
 			.push(&json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))
 			.unwrap();
+		(producer, reader)
+	}
+
+	/// How a reader's track ends once it has read everything available.
+	fn ending(groups: &mut moq_net::track::Subscriber) -> Poll<moq_net::Result<()>> {
+		let waiter = kio::Waiter::noop();
+		loop {
+			let mut group = match groups.poll_recv_group(&waiter) {
+				Poll::Ready(Ok(Some(group))) => group,
+				Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
+				Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+				Poll::Pending => return Poll::Pending,
+			};
+			loop {
+				match group.poll_read_frame(&waiter) {
+					Poll::Ready(Ok(Some(_))) => continue,
+					Poll::Ready(Ok(None)) => break,
+					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+					Poll::Pending => return Poll::Pending,
+				}
+			}
+		}
+	}
+
+	/// A reader of a window dropped unfinished reads `Dropped`, in the group it holds too, and the
+	/// window is not asked for again: the next producer would number its records afresh, which the
+	/// reader would take for records it already has.
+	#[test]
+	fn a_window_dropped_while_read_ends_rather_than_restarting() {
+		let mut broadcast = OnDemand::new("window");
+		let (producer, mut groups) = serve(&mut broadcast);
 
 		let waiter = kio::Waiter::noop();
 		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
@@ -476,6 +506,48 @@ mod tests {
 		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
 		let next = groups.poll_recv_group(&waiter);
 		assert!(matches!(next, Poll::Ready(Err(moq_net::Error::Dropped))));
+		assert!(!broadcast.asked_again());
+	}
+
+	/// A window nobody reads any more ends cleanly when its producer drops unfinished, and a later
+	/// reader's lookup asks for a fresh window.
+	#[test]
+	fn an_unwanted_window_drops_cleanly() {
+		let mut broadcast = OnDemand::new("window");
+		let (producer, reader) = serve(&mut broadcast);
+		drop(reader);
+		let demand = producer.demand();
+		assert!(!demand.wanted());
+
+		drop(producer);
+		let closed = demand.closed().now_or_never();
+		assert!(matches!(closed, Some(Ok(()))), "{closed:?}");
+		assert!(!broadcast.asked_again());
+
+		let (producer, mut reader) = serve(&mut broadcast);
+		let _finished = producer.finish().unwrap();
+		assert!(matches!(ending(&mut reader), Poll::Ready(Ok(()))));
+	}
+
+	/// A reader joining after the publisher saw the window go idle, but before it dropped the
+	/// producer, reads `Dropped` rather than being handed to a next producer, whose records would
+	/// start over.
+	#[test]
+	fn a_reader_joining_an_idle_drop_reads_dropped() {
+		let mut broadcast = OnDemand::new("window");
+		let (producer, reader) = serve(&mut broadcast);
+		drop(reader);
+		let demand = producer.demand();
+		assert!(!demand.wanted());
+
+		let joined = broadcast.join();
+		drop(producer);
+		assert!(!broadcast.asked_again());
+		let ended = match joined.now_or_never().unwrap() {
+			Ok(mut reader) => ending(&mut reader),
+			Err(err) => Poll::Ready(Err(err)),
+		};
+		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
 	}
 
 	/// A previous group already aborted fails the next header, which aborts the group it just
