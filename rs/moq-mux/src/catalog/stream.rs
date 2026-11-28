@@ -28,7 +28,8 @@ pub trait Stream: Send + 'static {
 	type Ext: CatalogExt;
 
 	/// Poll for the next catalog snapshot and the timestamp it takes effect at on the broadcast's
-	/// media timeline, or `None` once the stream ends.
+	/// media timeline, or `None` once the stream ends. A scale-less catalog track has no timeline:
+	/// there the timestamp is the group key (see [`moq_json::Timed`]), so apply it on arrival.
 	#[allow(clippy::type_complexity, reason = "the same shape every catalog consumer returns")]
 	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<Self::Ext>>>>>;
 
