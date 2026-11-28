@@ -116,7 +116,8 @@ async fn idle_video_bridges_do_not_gate_audio_catalog() {
 		.await
 		.expect("idle video must not gate active audio")
 		.expect("catalog update")
-		.expect("catalog snapshot");
+		.expect("catalog snapshot")
+		.value;
 	assert_eq!(snapshot.audio.renditions.len(), 1);
 	assert!(snapshot.video.renditions.is_empty());
 }
@@ -220,6 +221,7 @@ async fn egress_opus_reads_the_rendition_container() {
 	writer
 		.write(moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(20_000).unwrap(),
+			decode: None,
 			duration: None,
 			payload: payload.clone(),
 			keyframe: true,
@@ -318,6 +320,7 @@ async fn egress_h264_avc1_counts_the_payload_as_read() {
 	writer
 		.write(moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::ZERO,
+			decode: None,
 			duration: None,
 			payload: Bytes::from(stored.clone()),
 			keyframe: true,

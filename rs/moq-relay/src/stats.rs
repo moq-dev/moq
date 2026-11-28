@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 /// Set `enabled = true` to attach a [`moq_stats::Producer`] to every session
 /// the relay accepts (and every cluster dial). The producer publishes a single
 /// `<prefix>/node/<node>` broadcast (or `<prefix>/node` when [`Self::node`] is
-/// unset) on the cluster origin, under a fresh instance each run. The broadcast
+/// unset) on the cluster origin, under a fresh identity each run. The broadcast
 /// carries a `totals.json` track of per-tier totals, one `<bucket>/bucket.<epoch>.json`
 /// track per [`Self::depth`] bucket with its per-path traffic and per-label
 /// sessions, and presence and prefix tracks on request, each a compressed JSON
@@ -176,10 +176,11 @@ impl Config {
 		origin: origin::Producer,
 	) -> anyhow::Result<(moq_stats::Producer, moq_stats::Publisher)> {
 		if !self.enabled {
-			return Ok(moq_stats::Producer::new(moq_stats::produce::Config::new()));
+			return Ok(moq_stats::Producer::new(moq_stats::produce::Config::new())?);
 		}
 		let prefix = Path::new(&self.prefix).context("invalid stats.prefix")?;
 		let interval = self.interval();
+		// Checked here too, so the error names the config key.
 		anyhow::ensure!(interval != Some(Duration::ZERO), "stats.interval must be non-zero");
 		let node = self
 			.node
@@ -203,6 +204,6 @@ impl Config {
 		if let Some(linger) = linger {
 			config = config.with_linger(linger);
 		}
-		Ok(moq_stats::Producer::new(config))
+		Ok(moq_stats::Producer::new(config)?)
 	}
 }

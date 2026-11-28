@@ -83,14 +83,14 @@ async fn main() -> anyhow::Result<()> {
 	let args: Vec<_> = std::env::args().collect();
 	ensure!(
 		(4..=6).contains(&args.len()),
-		"usage: interop-tail publish|subscribe URL BROADCAST [VERSION [drop|join|cached|compress|datagram|status|late]]"
+		"usage: interop-tail publish|subscribe URL BROADCAST [VERSION [drop|join|cached|compress|datagram|status|late|meta]]"
 	);
 	let url: url::Url = args[2].parse()?;
 	let mode = args.get(5).map(String::as_str);
 	ensure!(
 		matches!(
 			mode,
-			None | Some("drop" | "join" | "cached" | "compress" | "datagram" | "status" | "late")
+			None | Some("drop" | "join" | "cached" | "compress" | "datagram" | "status" | "late" | "meta")
 		),
 		"unknown mode: {mode:?}"
 	);
@@ -101,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
 	let datagram = mode == Some("datagram");
 	let status = mode == Some("status");
 	let late = mode == Some("late");
+	let meta = mode == Some("meta");
 	let mut commands = tokio::io::BufReader::new(tokio::io::stdin()).lines();
 	let mut config = moq_tokio::connect::Config::default();
 	// An empty version offers the defaults, so a mode can follow it.
@@ -248,6 +249,36 @@ async fn main() -> anyhow::Result<()> {
 				client.close().await;
 				return Ok(());
 			}
+			if meta {
+				// A metadata subscription: every group, each frame's declared size, no payload.
+				let options = moq_net::track::Subscription::default()
+					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
+				let mut track = broadcast.meta("tail")?.subscribe(Some(options)).await?;
+				let mut seen = Vec::new();
+				while let Some(mut group) = track.recv_group().await? {
+					let sequence = group.start;
+					ensure!(sequence < GROUPS, "unexpected group {sequence}");
+					for (index, want) in frames(sequence, mode).iter().enumerate() {
+						let header = group.next_header().await?.context("short group")?;
+						ensure!(
+							header.size == want.len() as u64,
+							"wrong size of frame {index} in group {sequence}"
+						);
+					}
+					ensure!(group.next_header().await?.is_none(), "extra frame in group {sequence}");
+					seen.push(sequence);
+				}
+				seen.sort_unstable();
+				ensure!(seen == (0..GROUPS).collect::<Vec<_>>(), "wrong groups: {seen:?}");
+				ensure!(
+					track.finished().await? == moq_net::track::Position::group(GROUPS),
+					"wrong declared end"
+				);
+				eprintln!("tail meta clean end=4 groups=0,1,2,3 frames=4");
+				session.close().await?;
+				client.close().await;
+				return Ok(());
+			}
 			let remote = broadcast.track("tail")?;
 			if status {
 				// Query before subscribing so draft-18+ must use TRACK_STATUS,
@@ -261,10 +292,14 @@ async fn main() -> anyhow::Result<()> {
 				return Ok(());
 			}
 			if late {
-				// No range: join the latest group as a player does, group 0, whose head predates
-				// the subscription.
-				let options = moq_net::track::Subscription::default()
-					.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(5)));
+				// Join the latest group as a player does, group 0, whose head predates the
+				// subscription.
+				let options = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::ZERO),
+						max: Some(Duration::from_secs(5)),
+					},
+				)]);
 				let mut track = remote.subscribe(Some(options)).await?;
 				for sequence in 0..LATE_GROUPS {
 					let mut group = track.recv_group().await?.context("missing group")?;
@@ -282,7 +317,6 @@ async fn main() -> anyhow::Result<()> {
 				return Ok(());
 			}
 			let options = moq_net::track::Subscription::default()
-				.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(if drop { 60 } else { 5 })))
 				.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
 			let mut track = remote.subscribe(Some(options)).await?;
 			if compress {

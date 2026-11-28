@@ -1,14 +1,23 @@
 import { Duration as ClockDuration } from "@moq/clock";
 import { fromTransport, ProtocolViolation, StreamCode, StreamError, toStreamCode } from "../error.ts";
-import type * as Instance from "../instance.ts";
+import type * as Identity from "../identity.ts";
+import { type Hole, NO_MAX_DELAY } from "../internal.ts";
 import * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
-import type { Order, Position, Range } from "../track.ts";
+import type { Order, Position, Range, Start } from "../track.ts";
 import { UNBOUNDED } from "../util/key.ts";
 import { lengthLeadingOnes, parts, split } from "../util/varint.ts";
-import { EMPTY, liveMillis, rangeTime } from "../window.ts";
+import {
+	withPolicy as atPolicy,
+	EMPTY,
+	liveMillis,
+	rangeBudget,
+	policyOf as rangePolicy,
+	rangeTime,
+} from "../window.ts";
 import * as Duration from "./duration.ts";
-import { decodeNode, decodePin, encodeNode, encodePin } from "./instance.ts";
+import { servedError } from "./error.ts";
+import { decodeNode, decodePin, encodeNode, encodePin } from "./identity.ts";
 import * as Message from "./message.ts";
 import { fromWire, toWire } from "./priority.ts";
 import {
@@ -17,11 +26,12 @@ import {
 	hasFrameBounds,
 	hasGroupOrder,
 	hasGroupSpan,
+	hasJudgedDrop,
+	hasMeta,
 	hasOrder,
 	hasRanges,
 	hasRefresh,
 	hasSkip,
-	hasUnlimitedMaxDelay,
 	resolvesStart,
 	Version,
 } from "./version.ts";
@@ -130,30 +140,162 @@ interface Span {
 
 /**
  * One end of a lite-07 range: a model time (`time`), a group by its start (`absolute`), or a live
- * join's lag in whole milliseconds (`live`), as the Rust `lite::Anchor` holds. A group's start is
- * its time, so `absolute` goes out as a time, an end (exclusive) as the time just before it, and
- * decodes as one. One partway through the group, at a nonzero `frame`, goes out as a Position: a
- * start from that frame, an end before it. A live join is a start only.
+ * join (`live`), as the Rust `lite::Anchor` holds. A group's start is its time, so `absolute` goes
+ * out as a time, an end (exclusive) as the time just before it, and decodes as one. One partway
+ * through the group, at a nonzero `frame`, goes out as a Position: a start from that frame, an end
+ * before it. A live join is a start only, and so is one already placed (`joined`).
  */
 export type WireAnchor =
-	| { absolute: bigint; frame?: number; time?: never; live?: never }
-	| { time: bigint; absolute?: never; live?: never }
-	| { live: number; absolute?: never; time?: never };
+	| { absolute: bigint; frame?: number; time?: never; live?: never; joined?: never }
+	| { time: bigint; absolute?: never; live?: never; joined?: never }
+	| { live: WireLive; absolute?: never; time?: never; joined?: never }
+	| { joined: WireJoined; absolute?: never; time?: never; live?: never };
 
-/** A lite-07 range as the wire carries it; see {@link WireAnchor}. */
+/**
+ * A live join already placed, on the wire: the group it starts at by its start, the frame there,
+ * 0 for the whole group, and the `max` its groups expire past, `null` for no limit beyond the
+ * publisher's, in whole milliseconds. A route switch asks a new upstream for a join an earlier one
+ * placed so. Lite-07 only. Mirrors the Rust `lite::Anchor::Joined`.
+ */
+export interface WireJoined {
+	absolute: bigint;
+	frame: number;
+	max: number | null;
+}
+
+/**
+ * A live join on the wire: its lag `min` behind the live edge, `null` for no lag limit, and the
+ * `max` its groups expire past, `null` for no limit beyond the publisher's, both in whole
+ * milliseconds.
+ */
+export interface WireLive {
+	min: number | null;
+	max: number | null;
+}
+
+/**
+ * A lite-07 range as the wire carries it; see {@link WireAnchor}. Its `priority` and `order` say
+ * how urgently and in what order its groups go out, absent for 0 and descending.
+ */
 export interface WireRange {
 	start?: WireAnchor;
 	end?: WireAnchor;
+	priority?: number;
+	order?: Order;
 }
 
-/** The wire form of model `ranges`: the same times, a time being a group start, and live joins by lag. */
-export function toWireRanges(ranges: readonly Range[]): WireRange[] {
-	return ranges.map((range) => {
-		const out: WireRange = {};
+/** A lite-07 range's priority and group order. Mirrors the Rust `lite::Policy`. */
+export interface Policy {
+	priority: number;
+	order: Order;
+}
+
+/** The policy `range` carries. */
+export function policyOf(range: WireRange): Policy {
+	return { priority: range.priority ?? 0, order: range.order ?? "descending" };
+}
+
+/** `range` under `policy`, which it omits where it is the default. */
+export function withPolicy(range: WireRange, policy: Partial<Policy>): WireRange {
+	const { priority: _, order: __, ...rest } = range;
+	const out: WireRange = rest;
+	if (policy.priority) out.priority = policy.priority;
+	if (policy.order === "ascending") out.order = "ascending";
+	return out;
+}
+
+/**
+ * What a subscription of `ranges` asks as a whole, for a wire or a sender without a policy per
+ * range: the highest priority, newest first if any range at that priority is. Mirrors the Rust
+ * `Policy::of`.
+ */
+export function subscriptionPolicy(ranges: readonly WireRange[]): Policy {
+	let top: Policy | undefined;
+	for (const range of ranges) {
+		const policy = policyOf(range);
+		if (
+			top === undefined ||
+			policy.priority > top.priority ||
+			(policy.priority === top.priority && policy.order === "descending")
+		)
+			top = policy;
+	}
+	return top ?? { priority: 0, order: "descending" };
+}
+
+/** A lite-07 subscription's policies: its own as a whole, and each live range's. Mirrors the Rust `Steer`. */
+export interface Steer {
+	/** The subscription's as a whole, which a group no live range with a policy wants goes out at. */
+	whole: Policy;
+	/**
+	 * The policy and budget in milliseconds of the live range with Range ID `id`, as the latest
+	 * update left it, undefined once retired.
+	 */
+	steering(id: bigint): { policy: Policy; budget: number } | undefined;
+}
+
+/**
+ * The policy a group goes out at, `covers` being the Range IDs covering it, each at its current
+ * budget, and `aged` the widest budget it is known to have aged past: the highest priority
+ * among the ranges still wanting it, at that priority's order, descending breaking a tie. The
+ * subscription's whole when no range with a policy wants it. `lasts` is the budget whose aging may
+ * lower that policy, undefined once none can: a range ranked below it wanting the group longer.
+ * Mirrors the Rust `Steer::serving`.
+ */
+export function groupPolicy(
+	steer: Steer,
+	covers: readonly bigint[],
+	aged?: number,
+): { policy: Policy; lasts?: number } {
+	const wanting: [Policy, number][] = [];
+	for (const id of covers) {
+		const steering = steer.steering(id);
+		if (steering && (aged === undefined || steering.budget > aged))
+			wanting.push([steering.policy, steering.budget]);
+	}
+	let top: Policy | undefined;
+	for (const [policy] of wanting) {
+		if (
+			top === undefined ||
+			policy.priority > top.priority ||
+			(policy.priority === top.priority && policy.order === "descending")
+		)
+			top = policy;
+	}
+	if (!top) return { policy: steer.whole };
+	const best = top;
+	const same = (policy: Policy) => policy.priority === best.priority && policy.order === best.order;
+	let lasts = 0;
+	for (const [policy, budget] of wanting) if (same(policy)) lasts = Math.max(lasts, budget);
+	const outlasted = wanting.some(([policy, budget]) => !same(policy) && budget > lasts);
+	return outlasted ? { policy: best, lasts } : { policy: best };
+}
+
+/**
+ * A lite-07 SUBSCRIBE_UPDATE's change to a live range in place, which keeps where it started: its
+ * new policy, and a live join's new `max` in milliseconds, `null` for no limit and for any other
+ * range. Mirrors the Rust `lite::Retune`.
+ */
+export interface Retune extends Policy {
+	max: number | null;
+}
+
+/**
+ * The wire form of model `ranges`: the same times, a time being a group start, and live joins by lag
+ * and max, or, `placed` already at a group by index, as `joined` there (see {@link WireJoined}).
+ */
+export function toWireRanges(ranges: readonly Range[], placed?: ReadonlyMap<number, bigint>): WireRange[] {
+	return ranges.map((range, index) => {
+		const out: WireRange = withPolicy({}, rangePolicy(range));
 		const time = rangeTime(range);
-		const live = liveMillis(range);
-		if (time !== undefined) out.start = { time };
-		else if (live !== undefined) out.start = { live };
+		const min = liveMillis(range);
+		const group = placed?.get(index);
+		if (time !== undefined) out.start = group === undefined ? { time } : { absolute: group, frame: 0 };
+		else if (min !== undefined) {
+			const budget = rangeBudget(range);
+			const max = budget < NO_MAX_DELAY ? budget : null;
+			out.start = group === undefined ? { live: { min, max } } : { joined: { absolute: group, frame: 0, max } };
+		}
 		if (range.end !== undefined) out.end = { time: range.end };
 		return out;
 	});
@@ -161,28 +303,40 @@ export function toWireRanges(ranges: readonly Range[]): WireRange[] {
 
 /**
  * The lite-07 Anchor Type and values of a range's start or `end`: None (0), Time (1), Position (2),
- * or Live (3). Both time ends are inclusive, so an absolute end, exclusive, goes out as the time
- * just before it; one at group 0 holds nothing a time can say. An end or start partway through a
- * group is a Position: its start, then the frame. A live join goes out as its lag in milliseconds,
- * and only as a start.
+ * Live (3), or Joined (4). Both time ends are inclusive, so an absolute end, exclusive, goes out as
+ * the time just before it; one at group 0 holds nothing a time can say. An end or start partway
+ * through a group is a Position: its start, then the frame. A live join goes out as its lag then
+ * its max in milliseconds plus one, 0 for no limit, and only as a start; one already placed as its
+ * group's start, the frame, which may be 0, then its max as a live join carries it.
  */
 function wireAnchor(anchor: WireAnchor | undefined, end: boolean): [number, ...bigint[]] {
+	if (anchor?.joined !== undefined) {
+		if (end) throw new Error("a range ends only at a group");
+		const { absolute, frame, max } = anchor.joined;
+		if (max !== null && (!Number.isSafeInteger(max) || max < 0))
+			throw new RangeError("duration exceeds safe milliseconds");
+		return [4, absolute, BigInt(frame), max === null ? 0n : BigInt(max) + 1n];
+	}
 	if (anchor?.live !== undefined) {
 		if (end) throw new Error("a range ends only at a group");
-		return [3, BigInt(anchor.live)];
+		const { min, max } = anchor.live;
+		for (const limit of [min, max]) {
+			if (limit !== null && (!Number.isSafeInteger(limit) || limit < 0))
+				throw new RangeError("duration exceeds safe milliseconds");
+		}
+		// Each plus one, so zero says no limit.
+		return [3, min === null ? 0n : BigInt(min) + 1n, max === null ? 0n : BigInt(max) + 1n];
 	}
 	if (anchor?.absolute !== undefined) {
-		if (anchor.frame) return [2, anchor.absolute, BigInt(anchor.frame)];
-		if (!end) return [1, anchor.absolute];
-		if (anchor.absolute === 0n) throw new Error(EMPTY_RANGE);
-		return [1, anchor.absolute - 1n];
+		return [2, anchor.absolute, BigInt(anchor.frame ?? 0)];
 	}
 	if (anchor?.time !== undefined) return [1, anchor.time];
 	return [0];
 }
 
-/** Encode one lite-07 range, its start then its end; see {@link wireAnchor}. */
+/** Encode one lite-07 range: its policy, then its start, then its end; see {@link wireAnchor}. */
 async function encodeRange(w: Writer, range: WireRange) {
+	await encodePolicy(w, policyOf(range));
 	for (const [anchor, end] of [
 		[range.start, false],
 		[range.end, true],
@@ -198,7 +352,13 @@ async function encodeRange(w: Writer, range: WireRange) {
  * and the frame bounds; lite-07 carries a list of ranges, which is `ranges` when given and
  * otherwise this span as its only one.
  */
-async function encodeSpan(w: Writer, version: Version, span: Span, ranges?: readonly WireRange[]) {
+async function encodeSpan(
+	w: Writer,
+	version: Version,
+	span: Span,
+	ranges?: readonly WireRange[],
+	policy?: Partial<Policy>,
+) {
 	if (ranges !== undefined && hasRanges(version)) {
 		if (ranges.length === 0) throw new Error(EMPTY_RANGE);
 		await w.u53(ranges.length);
@@ -223,7 +383,7 @@ async function encodeSpan(w: Writer, version: Version, span: Span, ranges?: read
 			? { absolute: span.startGroup, frame: span.startFrame }
 			: { time: span.startGroup };
 	if (span.endGroup !== undefined) range.end = { time: span.endGroup };
-	await encodeRange(w, range);
+	await encodeRange(w, withPolicy(range, policy ?? {}));
 }
 
 /**
@@ -232,35 +392,95 @@ async function encodeSpan(w: Writer, version: Version, span: Span, ranges?: read
  *
  * A group ID is a group's start, so an absolute anchor and a time anchor both name one: a time
  * start resolves to the group containing it. An older wire means its start as the first group
- * starting at or after it, which the publisher's floor keeps (see `cursorFloor`).
+ * starting at or after it, which the publisher's floor keeps (see `cursorFloor`), and its span with
+ * no start takes `legacy` (see {@link legacyStart}).
  */
-export function requestedRanges(msg: Span & { ranges?: WireRange[] }): Range[] {
+export function requestedRanges(
+	msg: Span & { ranges?: WireRange[]; priority?: number; order?: Order },
+	legacy?: Start,
+): Range[] {
 	if (msg.ranges) return msg.ranges.map(requestedRange);
+	// A wire before lite-07 carries one priority and order, which every range takes.
+	const policy = { priority: msg.priority ?? 0, order: msg.order ?? "descending" } as const;
 	const range: Range = {};
-	if (msg.startGroup !== undefined) range.start = msg.startGroup;
+	const max = legacyMax(legacy);
+	// One max age bounds a named start too: a live join placed there (see {@link requestedPlaced}).
+	if (msg.startGroup !== undefined && max !== undefined) range.start = { live: { min: ClockDuration.ZERO, max } };
+	else if (msg.startGroup !== undefined) range.start = msg.startGroup;
+	else if (legacy !== undefined) range.start = legacy;
 	if (msg.endGroup !== undefined) range.end = msg.endGroup;
-	return [range];
+	return [atPolicy(range, policy)];
+}
+
+/**
+ * The start a span with none takes on a `version` before lite-07, where one `Subscriber Max Age`
+ * (`maxDelay` milliseconds, `null` for none) bounds the whole subscription; undefined on lite-07,
+ * which carries one on each live start instead, and for the oldest group.
+ *
+ * An absent start takes every group still within that max age, or every group with none, as
+ * lite-01/02 never carry one. Lite-06 resolves it there. Before lite-06 an absent start is the
+ * latest group, which the publisher places as the floor once the source's feed says where it
+ * starts (see `cursorFloor`). A named start with a max age is a live join placed there; without
+ * one, a history floor bounded by the publisher's max age. Mirrors the Rust `Bounds::legacy`.
+ */
+export function legacyStart(version: Version, maxDelay: number | null): Start | undefined {
+	if (hasRanges(version) || maxDelay === null) return undefined;
+	// A join with no lag limit takes every group still within its max. Mirrors the Rust `Start::within`.
+	return { live: { min: null, max: ClockDuration.millis(maxDelay) } };
+}
+
+/** The max age a pre-07 `legacy` start carries, undefined when it carries none. */
+function legacyMax(legacy: Start | undefined): ClockDuration | undefined {
+	if (legacy === undefined || typeof legacy === "bigint" || legacy.live.max === null) return undefined;
+	return legacy.live.max ?? ClockDuration.ZERO;
+}
+
+/**
+ * The group each live join already placed among the ranges `msg` asks for starts at, by its index:
+ * a lite-07 {@link WireJoined}, or an older wire's named start under a max age (see
+ * {@link requestedRanges}). See `Subscription.placed`.
+ */
+export function requestedPlaced(msg: Span & { ranges?: WireRange[] }, legacy?: Start): Map<number, bigint> {
+	const placed = new Map<number, bigint>();
+	if (!msg.ranges) {
+		if (msg.startGroup !== undefined && legacyMax(legacy) !== undefined) placed.set(0, msg.startGroup);
+		return placed;
+	}
+	for (const [index, range] of msg.ranges.entries()) {
+		const at = range.start?.joined?.absolute ?? range.start?.absolute;
+		if (at !== undefined) placed.set(index, at);
+	}
+	return placed;
 }
 
 /** The model range one lite-07 range asks for; see {@link requestedRanges}. */
 export function requestedRange(range: WireRange): Range {
+	const policy = policyOf(range);
 	// Empty, as group bounds say it: keep its place, covering no group.
 	const start = range.start?.absolute;
 	const end = range.end && endGroup(range.end);
-	if (frameEmpty(range)) return { ...EMPTY };
-	if (end === 0n) return { ...EMPTY };
+	if (frameEmpty(range)) return atPolicy({ ...EMPTY }, policy);
+	if (end === 0n) return atPolicy({ ...EMPTY }, policy);
 	const out: Range = {};
-	if (range.start?.live !== undefined) out.start = { live: ClockDuration.millis(range.start.live) };
+	const live = range.start?.live;
+	const joined = range.start?.joined;
+	const maxOf = (max: number | null) => (max === null || max >= NO_MAX_DELAY ? null : ClockDuration.millis(max));
+	if (live !== undefined)
+		out.start = { live: { min: live.min === null ? null : ClockDuration.millis(live.min), max: maxOf(live.max) } };
+	// Placed already, so its lag places nothing: it starts where it was placed (see
+	// {@link requestedPlaced}) and expires as a live join under its max.
+	else if (joined !== undefined) out.start = { live: { min: ClockDuration.ZERO, max: maxOf(joined.max) } };
 	else if (range.start) out.start = start ?? range.start.time;
 	// An absolute end is exclusive; every model end includes its group.
 	if (range.end) out.end = end === undefined ? range.end.time : end - 1n;
-	return out;
+	return atPolicy(out, policy);
 }
 
 /**
  * Decode one lite-07 range end, `undefined` for none: a time, inclusive as an end, a position
- * partway through a group, never at frame 0, which a time says, or a live join's lag in
- * milliseconds, a start only. Any other Anchor Type is a protocol violation.
+ * partway through a group, never at frame 0, which a time says, a live join's lag then max in
+ * milliseconds, a start only, or one already placed, its group's start, a frame that may be 0, then
+ * its max, a start only too. Any other Anchor Type is a protocol violation.
  */
 async function decodeAnchor(r: Reader, end: boolean): Promise<WireAnchor | undefined> {
 	const kind = await r.u53();
@@ -272,25 +492,49 @@ async function decodeAnchor(r: Reader, end: boolean): Promise<WireAnchor | undef
 		case 2: {
 			const absolute = await r.u62();
 			const frame = await r.u53();
-			if (frame === 0) throw new ProtocolViolation("a position at frame 0");
 			return { absolute, frame };
 		}
 		case 3:
 			if (end) throw new ProtocolViolation("a range ends at a live join");
-			return { live: await r.u53() };
+			return {
+				live: {
+					min: (await Duration.decodeOptional(r)) ?? null,
+					max: (await Duration.decodeOptional(r)) ?? null,
+				},
+			};
+		case 4: {
+			if (end) throw new ProtocolViolation("a range ends at a live join");
+			const absolute = await r.u62();
+			const frame = await r.u53();
+			return { joined: { absolute, frame, max: (await Duration.decodeOptional(r)) ?? null } };
+		}
 		default:
 			throw new ProtocolViolation(`unknown range anchor: ${kind}`);
 	}
 }
 
-/** Decode one lite-07 range: its start, then its end. */
+/** Decode one lite-07 range: its policy, then its start, then its end. */
 async function decodeRange(r: Reader): Promise<WireRange> {
+	const policy = await decodePolicy(r);
 	const start = await decodeAnchor(r, false);
 	const end = await decodeAnchor(r, true);
 	const range: WireRange = {};
 	if (start) range.start = start;
 	if (end) range.end = end;
-	return range;
+	return withPolicy(range, policy);
+}
+
+/** Encode a lite-07 range's or retune's `Priority` then `Group Order`. */
+async function encodePolicy(w: Writer, policy: Policy) {
+	await w.u8(toWire(policy.priority));
+	await encodeOrder(w, Version.DRAFT_07, policy.order);
+}
+
+/** Decode the inverse of {@link encodePolicy}. */
+async function decodePolicy(r: Reader): Promise<Policy> {
+	const priority = fromWire(await r.u8());
+	const order = await decodeOrder(r, Version.DRAFT_07);
+	return { priority, order };
 }
 
 /** Decode a lite-07 `Range Count` and its ranges, which may be none. */
@@ -329,7 +573,7 @@ export function spanOf(version: Version, ranges: readonly WireRange[]): Span & {
  * when it has none: a time is the start of the group it names, inclusive as an end.
  */
 export function rangeBounds(range: WireRange): [bigint | undefined, bigint | undefined] {
-	const from = range.start?.absolute ?? range.start?.time;
+	const from = range.start?.absolute ?? range.start?.time ?? range.start?.joined?.absolute;
 	const end = range.end;
 	const to = end && (endGroup(end) ?? (end.time === undefined ? undefined : end.time + 1n));
 	return [from, to];
@@ -351,9 +595,11 @@ function frameEmpty(range: WireRange): boolean {
 
 /** Whether absolute `end`, exclusive, stops at or before `start`, frames included. */
 function endsBefore(end: WireAnchor, start: WireAnchor | undefined): boolean {
-	if (end.absolute === undefined || start?.absolute === undefined) return false;
-	if (end.absolute !== start.absolute) return end.absolute < start.absolute;
-	return (end.frame ?? 0) <= (start.frame ?? 0);
+	if (end.absolute === undefined) return false;
+	const from = start?.absolute !== undefined ? start : start?.joined;
+	if (from === undefined) return false;
+	if (end.absolute !== from.absolute) return end.absolute < from.absolute;
+	return (end.frame ?? 0) <= (from.frame ?? 0);
 }
 
 /**
@@ -385,7 +631,8 @@ export function positionFrames(ranges: readonly WireRange[]): Map<bigint, number
 	const positions: [bigint, number][] = [];
 	for (const range of ranges) {
 		if (frameEmpty(range)) continue;
-		const start = range.start;
+		// A Position start, or a placed join's, partway through its group.
+		const start = range.start?.joined ?? range.start;
 		// One ending at or before the group it starts partway through covers nothing.
 		const [, to] = rangeBounds(range);
 		if (start?.absolute !== undefined && start.frame && (to === undefined || to > start.absolute))
@@ -493,29 +740,40 @@ export function varintSize(value: number | bigint): number {
 export function rangeSize(range: WireRange): number {
 	const size = varintSize;
 	const anchor = (anchor: WireAnchor | undefined, end: boolean): number => {
-		// An end at group 0 can't go out, which encoding refuses; size it as the smallest.
-		if (end && anchor?.absolute === 0n) return size(1) + size(0);
 		const [kind, ...values] = wireAnchor(anchor, end);
 		return values.reduce((total, value) => total + size(value), size(kind));
 	};
-	return anchor(range.start, false) + anchor(range.end, true);
+	// Its priority and order, a byte each.
+	return 2 + anchor(range.start, false) + anchor(range.end, true);
 }
 
-/** A range's anchors as a key, so equal ranges compare equal. */
-export function rangeKey(range: WireRange): string {
+/** A range's anchors and policy as a key, so equal ranges compare equal. */
+function rangeKey(range: WireRange): string {
+	const { priority, order } = policyOf(range);
+	return `${anchorsKey(range)}@${priority}${order[0]}`;
+}
+
+/** A range's anchors alone as a key. */
+function anchorsKey(range: WireRange): string {
 	const anchor = (anchor: WireAnchor | undefined) => {
 		if (anchor?.absolute !== undefined) return `a${anchor.absolute}.${anchor.frame ?? 0}`;
 		if (anchor?.time !== undefined) return `t${anchor.time}`;
-		if (anchor?.live !== undefined) return `l${anchor.live}`;
+		if (anchor?.live !== undefined) return `l${anchor.live.min}/${anchor.live.max ?? "-"}`;
+		if (anchor?.joined !== undefined)
+			return `j${anchor.joined.absolute}.${anchor.joined.frame}/${anchor.joined.max ?? "-"}`;
 		return "-";
 	};
 	return `${anchor(range.start)}:${anchor(range.end)}`;
 }
 
-/** A received update's ranges resolved by Range ID: the ones retired, then each one added. Mirrors the Rust `Applied`. */
+/**
+ * A received update's ranges resolved by Range ID: the ones retired, then each one added, then
+ * each live join retuned as it now reads. Mirrors the Rust `Applied`.
+ */
 export interface Applied {
 	retired: bigint[];
 	added: [bigint, WireRange][];
+	retuned: [bigint, WireRange][];
 }
 
 /**
@@ -539,13 +797,10 @@ export class LiveRanges {
 	readonly #live = new Map<bigint, WireRange>();
 	// The bytes the live ranges take on the wire, held to what one SUBSCRIBE carries.
 	#size = 0;
-	/** How many ranges the SUBSCRIBE carried, whose starts SUBSCRIBE_START reports. */
-	readonly initial: bigint;
 
 	/** The ranges a SUBSCRIBE carried. */
 	constructor(version: Version, ranges: readonly WireRange[]) {
 		this.#version = version;
-		this.initial = BigInt(ranges.length);
 		this.#add(ranges);
 	}
 
@@ -557,12 +812,19 @@ export class LiveRanges {
 		}
 	}
 
-	#remove(id: bigint): boolean {
+	#remove(id: bigint): WireRange | undefined {
 		const range = this.#live.get(id);
-		if (!range) return false;
+		if (!range) return undefined;
 		if (hasRanges(this.#version)) this.#size -= rangeSize(range);
 		this.#live.delete(id);
-		return true;
+		return range;
+	}
+
+	// Replace the live range with Range ID `id` by `range` in place, keeping Range ID order.
+	#replace(id: bigint, range: WireRange) {
+		const old = this.#live.get(id);
+		if (old && hasRanges(this.#version)) this.#size += rangeSize(range) - rangeSize(old);
+		this.#live.set(id, range);
 	}
 
 	/** The Range ID the next range added takes. */
@@ -597,16 +859,37 @@ export class LiveRanges {
 
 	/**
 	 * Apply a received lite-07 `update`'s edit, returning it by Range ID: the ranges retired, then
-	 * each added with the Range ID it took, costing the ranges it names. Throws
-	 * {@link ProtocolViolation} for an edit it cannot apply. Before lite-07 an update restates its
-	 * ranges, so nothing is numbered and the edit is empty. Mirrors the Rust `LiveRanges::apply`.
+	 * each added with the Range ID it took, then each live join retuned to its new max in place,
+	 * costing the ranges it names. Throws {@link ProtocolViolation} for an edit it cannot apply.
+	 * Before lite-07 an update restates its ranges, so nothing is numbered and the edit is empty.
+	 * Mirrors the Rust `LiveRanges::apply`.
 	 */
 	apply(update: SubscribeUpdate): Applied {
-		if (!hasRanges(this.#version)) return { retired: [], added: [] };
+		if (!hasRanges(this.#version)) return { retired: [], added: [], retuned: [] };
 		const retired = update.remove ?? [];
 		for (const id of retired) {
 			// An id never assigned, or already retired (including earlier in this list).
 			if (!this.#remove(id)) throw new ProtocolViolation(`unknown range id: ${id}`);
+		}
+		// Retuned before the adds, so a retune names a range live before this edit.
+		const retuned: [bigint, WireRange][] = [];
+		for (const [id, retune] of update.retune ?? []) {
+			// Each range once: one retuned twice in an edit says nothing a single one doesn't.
+			if (retuned.some(([tuned]) => tuned === id)) throw new ProtocolViolation(`range id retuned twice: ${id}`);
+			const range = this.#live.get(id);
+			if (range === undefined) throw new ProtocolViolation(`no live range to retune: ${id}`);
+			const live = range.start?.live;
+			const joined = range.start?.joined;
+			// Only a live join has a max age to change.
+			if (live === undefined && joined === undefined && retune.max !== null)
+				throw new ProtocolViolation(`no live join to retune: ${id}`);
+			// One already placed stays where it was placed.
+			let tuned: WireRange = range;
+			if (joined) tuned = { ...range, start: { joined: { ...joined, max: retune.max } } };
+			else if (live) tuned = { ...range, start: { live: { min: live.min, max: retune.max } } };
+			tuned = withPolicy(tuned, retune);
+			this.#replace(id, tuned);
+			retuned.push([id, tuned]);
 		}
 		const first = this.#next;
 		const add = update.ranges ?? [];
@@ -615,7 +898,11 @@ export class LiveRanges {
 		// could carry like one too large to send.
 		if (this.#live.size === 0) throw new ProtocolViolation("a subscription asks for no range");
 		if (this.#size > Message.MAX_MESSAGE_SIZE) throw new ProtocolViolation("too many ranges");
-		return { retired: [...retired], added: add.map((range, index) => [first + BigInt(index), range]) };
+		return {
+			retired: [...retired],
+			added: add.map((range, index) => [first + BigInt(index), range]),
+			retuned,
+		};
 	}
 
 	/**
@@ -629,13 +916,21 @@ export class LiveRanges {
 	 * demand range does still takes a range of its own, so each Range ID stays one kind's.
 	 * `fillIds` and `probeIds` are the Range IDs the added ones of each took. The live ranges in
 	 * `renew` are retired and added again even when wanted, so the publisher resolves them afresh.
-	 * Mirrors the Rust `SubStream::edit`.
+	 * A range wanted again under another policy, or a live join under another max, as the same
+	 * kind, is retuned in place, keeping its Range ID and so where it was placed. Mirrors the Rust
+	 * `SubStream::edit`.
 	 */
 	edit(
 		ranges: readonly WireRange[],
 		kinds: { probes?: number; fills?: number; kindOf?: (id: bigint) => RangeKind } = {},
 		renew: ReadonlySet<bigint> = new Set(),
-	): { remove: bigint[]; add: WireRange[]; fillIds: bigint[]; probeIds: bigint[] } {
+	): {
+		remove: bigint[];
+		add: WireRange[];
+		retune: [bigint, Retune][];
+		fillIds: bigint[];
+		probeIds: bigint[];
+	} {
 		if (ranges.length === 0) throw new Error(EMPTY_RANGE);
 		if (!hasRanges(this.#version)) {
 			const same =
@@ -645,7 +940,7 @@ export class LiveRanges {
 				this.#live.clear();
 				this.#add(ranges);
 			}
-			return { remove: [], add: [...ranges], fillIds: [], probeIds: [] };
+			return { remove: [], add: [...ranges], retune: [], fillIds: [], probeIds: [] };
 		}
 		const probes = kinds.probes ?? 0;
 		const demand = ranges.length - (kinds.fills ?? 0) - probes;
@@ -672,28 +967,66 @@ export class LiveRanges {
 				size -= rangeSize(range);
 			}
 		}
-		// In the order asked for, so the publisher numbers them the way this side does.
-		const add: WireRange[] = [];
-		const fillIds: bigint[] = [];
-		const probeIds: bigint[] = [];
-		const first = this.#next;
+		// In the order asked for, each with its kind, so the publisher numbers them the way this
+		// side does.
+		const adding: [WireRange, RangeKind][] = [];
 		ranges.forEach((range, index) => {
 			const kind = kindAt(index);
 			const k = key(range, kind);
 			const count = wanted.get(k) ?? 0;
 			if (count === 0) return;
 			wanted.set(k, count - 1);
+			adding.push([range, kind]);
+		});
+		// A range wanted again under another policy, or a live join under another max, its placement
+		// kept: one being renewed is placed afresh.
+		const retuned: [bigint, WireRange][] = [];
+		const kept = remove.filter((id) => {
+			const start = this.#live.get(id)?.start;
+			const live = start?.live;
+			const joined = start?.joined;
+			if (renew.has(id)) return true;
+			const end = anchorsKey({ end: this.#live.get(id)?.end });
+			// The same start: a join live by its lag, one placed by where it was placed, any other as is.
+			const same = (wanted: WireAnchor | undefined) =>
+				live !== undefined
+					? wanted?.live?.min === live.min
+					: joined !== undefined
+						? wanted?.joined !== undefined &&
+							wanted.joined.absolute === joined.absolute &&
+							wanted.joined.frame === joined.frame
+						: anchorsKey({ start: wanted }) === anchorsKey({ start });
+			const index = adding.findIndex(
+				([range, kind]) => kind === kindOf(id) && same(range.start) && anchorsKey({ end: range.end }) === end,
+			);
+			if (index < 0) return true;
+			retuned.push([id, adding[index][0]]);
+			adding.splice(index, 1);
+			return false;
+		});
+		const add: WireRange[] = [];
+		const fillIds: bigint[] = [];
+		const probeIds: bigint[] = [];
+		const first = this.#next;
+		for (const [range, kind] of adding) {
 			add.push(range);
 			const id = first + BigInt(add.length - 1);
 			if (kind === "fill") fillIds.push(id);
 			else if (kind === "probe") probeIds.push(id);
-		});
+		}
 		// Checked before anything changes, so a refused edit leaves the ranges as last sent.
 		for (const range of add) size += rangeSize(range);
+		// A retuned join was counted out among the removed, so it counts back in as it now reads.
+		for (const [, range] of retuned) size += rangeSize(range);
 		if (size > Message.MAX_MESSAGE_SIZE) throw new Error("too many ranges for one SUBSCRIBE");
-		for (const id of remove) this.#remove(id);
+		for (const id of kept) this.#remove(id);
+		for (const [id, range] of retuned) this.#replace(id, range);
 		this.#add(add);
-		return { remove, add, fillIds, probeIds };
+		const retune = retuned.map(([id, range]): [bigint, Retune] => [
+			id,
+			{ ...policyOf(range), max: range.start?.live?.max ?? range.start?.joined?.max ?? null },
+		]);
+		return { remove: kept, add, retune, fillIds, probeIds };
 	}
 }
 
@@ -739,6 +1072,32 @@ async function encodeOrder(w: Writer, version: Version, order: Order) {
 	await w.u8(order === "ascending" ? 1 : 0);
 }
 
+/**
+ * Decode SUBSCRIBE's trailing `Meta` byte, lite-07's only: 1 for headers alone, 0 for the payload,
+ * anything else malformed. An earlier wire always asks for the payload.
+ */
+async function decodeMeta(r: Reader, version: Version): Promise<boolean> {
+	if (!hasMeta(version)) return false;
+	const meta = await r.u8();
+	switch (meta) {
+		case 0:
+			return false;
+		case 1:
+			return true;
+		default:
+			throw new ProtocolViolation(`unknown meta: ${meta}`);
+	}
+}
+
+/** The inverse of {@link decodeMeta}, throwing for a metadata subscription on a wire without one. */
+async function encodeMeta(w: Writer, version: Version, meta: boolean) {
+	if (hasMeta(version)) {
+		await w.u8(meta ? 1 : 0);
+	} else if (meta) {
+		throw new Error("a metadata subscription needs moq-lite-07");
+	}
+}
+
 /** The error for a requested range the wire cannot carry: one asking for nothing. */
 export const EMPTY_RANGE = "empty subscription range cannot be encoded";
 
@@ -758,18 +1117,20 @@ export function inclusiveGroupEnd(exclusive?: bigint): bigint | undefined {
 const MAX_SAFE_DELAY_MS = Number.MAX_SAFE_INTEGER;
 
 /**
- * Encode the `Subscriber Max Age`, `null` for no limit: on lite-07 milliseconds plus one, 0 for
- * no limit, and before it bare milliseconds.
+ * Encode the `Subscriber Max Age` before lite-07, bare milliseconds with `null` (no limit) as
+ * {@link MAX_SAFE_DELAY_MS}. Lite-07 carries none: each live start has its own.
  */
 async function encodeMaxDelay(w: Writer, version: Version, maxDelay: number | null) {
-	if (hasUnlimitedMaxDelay(version)) await Duration.encodeOptional(w, maxDelay ?? undefined);
-	else await w.u53(maxDelay ?? MAX_SAFE_DELAY_MS);
+	if (hasRanges(version)) return;
+	await w.u53(maxDelay ?? MAX_SAFE_DELAY_MS);
 }
 
-/** Decode the inverse of {@link encodeMaxDelay}. */
+/** Decode the inverse of {@link encodeMaxDelay}: {@link MAX_SAFE_DELAY_MS} or more says no limit. */
 async function decodeMaxDelay(r: Reader, version: Version): Promise<number | null> {
-	if (hasUnlimitedMaxDelay(version)) return (await Duration.decodeOptional(r)) ?? null;
-	return r.u53();
+	if (hasRanges(version)) return null;
+	// Read wide: a peer may send any varint at or past the sentinel, which still means no limit.
+	const millis = await r.u62();
+	return millis < BigInt(MAX_SAFE_DELAY_MS) ? Number(millis) : null;
 }
 
 export class SubscribeUpdate {
@@ -778,10 +1139,7 @@ export class SubscribeUpdate {
 	priority: number;
 	/** See {@link Subscribe.order}. */
 	order: Order;
-	/**
-	 * Subscriber max delay in milliseconds, `null` for no limit beyond the publisher's; zero skips
-	 * once a newer group is available. Lite-01/02 carry none and decode as `null`.
-	 */
+	/** See {@link Subscribe.maxDelay}. */
 	maxDelay: number | null;
 	startGroup?: bigint;
 	endGroup?: bigint;
@@ -796,6 +1154,11 @@ export class SubscribeUpdate {
 	ranges?: WireRange[];
 	/** Lite-07: the Range IDs of the live ranges to retire before adding {@link ranges}. */
 	remove?: bigint[];
+	/**
+	 * Lite-07: each live range to give a new policy, and a live join a new max, in place, keeping
+	 * where it was placed, by Range ID.
+	 */
+	retune?: [bigint, Retune][];
 
 	constructor(props: {
 		priority: number;
@@ -808,6 +1171,7 @@ export class SubscribeUpdate {
 		endFrame?: number;
 		ranges?: WireRange[];
 		remove?: bigint[];
+		retune?: [bigint, Retune][];
 	}) {
 		if (props.wantedGroup !== undefined && props.wantedGroup < 0n)
 			throw new RangeError("wanted group must be non-negative");
@@ -821,6 +1185,7 @@ export class SubscribeUpdate {
 		this.endFrame = props.endFrame;
 		this.ranges = props.ranges;
 		this.remove = props.remove;
+		this.retune = props.retune;
 	}
 
 	async #encode(w: Writer, version: Version) {
@@ -830,8 +1195,11 @@ export class SubscribeUpdate {
 				await w.u8(toWire(this.priority));
 				break;
 			default:
-				await w.u8(toWire(this.priority));
-				await encodeOrder(w, version, this.order);
+				// Lite-07 carries a priority and order per range instead.
+				if (!hasRanges(version)) {
+					await w.u8(toWire(this.priority));
+					await encodeOrder(w, version, this.order);
+				}
 				await encodeMaxDelay(w, version, this.maxDelay);
 				if (hasRanges(version)) {
 					// An edit of the live ranges, which may add none: `ranges`, or else the span as
@@ -842,10 +1210,17 @@ export class SubscribeUpdate {
 					await w.u53(remove.length);
 					for (const id of remove) await w.u62(id);
 					if (this.ranges === undefined) {
-						await encodeSpan(w, version, this);
+						await encodeSpan(w, version, this, undefined, this);
 					} else {
 						await w.u53(this.ranges.length);
 						for (const range of this.ranges) await encodeRange(w, range);
+					}
+					const retune = this.retune ?? [];
+					await w.u53(retune.length);
+					for (const [id, tuned] of retune) {
+						await w.u62(id);
+						await encodePolicy(w, tuned);
+						await Duration.encodeOptional(w, tuned.max ?? undefined);
 					}
 				} else {
 					await encodeSpan(w, version, this, this.ranges);
@@ -861,15 +1236,24 @@ export class SubscribeUpdate {
 			case Version.DRAFT_02:
 				return new SubscribeUpdate({ priority: fromWire(await r.u8()), maxDelay: null });
 			default: {
-				const priority = fromWire(await r.u8());
-				const order = await decodeOrder(r, version);
+				// Lite-07 carries a priority and order per range, which the publisher reads off the live
+				// ranges once it applies the edit.
+				const priority = hasRanges(version) ? 0 : fromWire(await r.u8());
+				const order = hasRanges(version) ? "descending" : await decodeOrder(r, version);
 				const maxDelay = await decodeMaxDelay(r, version);
-				let span: Span & { ranges?: WireRange[]; remove?: bigint[] };
+				let span: Span & { ranges?: WireRange[]; remove?: bigint[]; retune?: [bigint, Retune][] };
 				if (hasRanges(version)) {
 					// Not preallocated, like the ranges: each id costs a byte of the bounded message.
 					const remove: bigint[] = [];
 					for (let count = await r.u53(); count > 0; count--) remove.push(await r.u62());
-					span = { startFrame: 0, remove, ranges: await decodeRanges(r) };
+					const ranges = await decodeRanges(r);
+					const retune: [bigint, Retune][] = [];
+					for (let count = await r.u53(); count > 0; count--) {
+						const id = await r.u62();
+						const policy = await decodePolicy(r);
+						retune.push([id, { ...policy, max: (await Duration.decodeOptional(r)) ?? null }]);
+					}
+					span = { startFrame: 0, remove, ranges, retune };
 				} else {
 					span = await decodeSpan(r, version);
 				}
@@ -903,8 +1287,8 @@ export class SubscribeUpdate {
 export class Subscribe {
 	id: bigint;
 	broadcast: Path.Valid;
-	/** The publisher instance the subscriber expects. Lite-07+. */
-	instance?: Instance.Valid;
+	/** The publisher identity the subscriber expects. Lite-07+. */
+	identity?: Identity.Valid;
 	track: string;
 	priority: number;
 	/**
@@ -913,8 +1297,10 @@ export class Subscribe {
 	 */
 	order: Order;
 	/**
-	 * Subscriber max delay in milliseconds, `null` for no limit beyond the publisher's; zero skips
-	 * once a newer group is available. Lite-01/02 carry none and decode as `null`.
+	 * The `Subscriber Max Age` before lite-07, in milliseconds, `null` for no limit beyond the
+	 * publisher's; zero skips once a newer group is available. Lite-01/02 carry none and decode as
+	 * `null`. Lite-07 carries a max on each live start instead, so this is ignored there and decodes
+	 * as `null`.
 	 */
 	maxDelay: number | null;
 
@@ -940,10 +1326,17 @@ export class Subscribe {
 	 */
 	ranges?: WireRange[];
 
+	/**
+	 * Whether each frame is delivered as its header alone, without its payload, for the
+	 * subscription's whole life. Lite-07+: an earlier wire cannot carry it, so encoding one there
+	 * throws rather than asking for the payload.
+	 */
+	meta: boolean;
+
 	constructor(props: {
 		id: bigint;
 		broadcast: Path.Valid;
-		instance?: Instance.Valid;
+		identity?: Identity.Valid;
 		track: string;
 		priority: number;
 		order?: Order;
@@ -953,10 +1346,11 @@ export class Subscribe {
 		startFrame?: number;
 		endFrame?: number;
 		ranges?: WireRange[];
+		meta?: boolean;
 	}) {
 		this.id = props.id;
 		this.broadcast = props.broadcast;
-		this.instance = props.instance;
+		this.identity = props.identity;
 		this.track = props.track;
 		this.priority = props.priority;
 		this.order = props.order ?? "descending";
@@ -966,53 +1360,67 @@ export class Subscribe {
 		this.startFrame = props.startFrame ?? 0;
 		this.endFrame = props.endFrame;
 		this.ranges = props.ranges;
+		this.meta = props.meta ?? false;
 	}
 
 	async #encode(w: Writer, version: Version) {
 		await w.u62(this.id);
 		await w.string(Path.encode(this.broadcast));
-		await encodePin(w, version, this.instance);
+		await encodePin(w, version, this.identity);
 		await encodeNode(w, version);
 		await w.string(this.track);
-		await w.u8(toWire(this.priority));
 
 		switch (version) {
 			case Version.DRAFT_01:
 			case Version.DRAFT_02:
+				await w.u8(toWire(this.priority));
 				break;
 			default:
-				await encodeOrder(w, version, this.order);
+				// Lite-07 carries a priority and order per range instead.
+				if (!hasRanges(version)) {
+					await w.u8(toWire(this.priority));
+					await encodeOrder(w, version, this.order);
+				}
 				await encodeMaxDelay(w, version, this.maxDelay);
-				await encodeSpan(w, version, this, this.ranges);
+				await encodeSpan(w, version, this, this.ranges, this);
 				break;
 		}
+		await encodeMeta(w, version, this.meta);
 	}
 
 	static async #decode(r: Reader, version: Version): Promise<Subscribe> {
 		const id = await r.u62();
 		const broadcast = Path.decode(await r.string());
-		const instance = await decodePin(r, version);
+		const identity = await decodePin(r, version);
 		await decodeNode(r, version);
 		const track = await r.string();
-		const priority = fromWire(await r.u8());
 
 		switch (version) {
 			case Version.DRAFT_01:
 			case Version.DRAFT_02:
-				return new Subscribe({ id, broadcast, track, priority, maxDelay: null });
+				return new Subscribe({ id, broadcast, track, priority: fromWire(await r.u8()), maxDelay: null });
 			default: {
-				const order = await decodeOrder(r, version);
+				let priority = 0;
+				let order: Order = "descending";
+				if (!hasRanges(version)) {
+					priority = fromWire(await r.u8());
+					order = await decodeOrder(r, version);
+				}
 				const maxDelay = await decodeMaxDelay(r, version);
 				const span = await decodeSpan(r, version);
+				// Each range carries its own priority and order, which the subscription runs at as a whole.
+				if (span.ranges) ({ priority, order } = subscriptionPolicy(span.ranges));
+				const meta = await decodeMeta(r, version);
 				return new Subscribe({
 					id,
 					broadcast,
-					instance,
+					identity,
 					track,
 					priority,
 					order,
 					maxDelay,
 					...span,
+					meta,
 				});
 			}
 		}
@@ -1031,7 +1439,7 @@ export class Subscribe {
  * Publisher's acknowledgement on the Subscribe Stream for drafts 01-04.
  *
  * Draft-05+ replaced this with implicit acceptance plus {@link SubscribeStart} /
- * {@link SubscribeFinish}; the immutable codec/timescale/cache moved to TRACK_INFO.
+ * {@link SubscribeEnd}; the immutable codec/timescale/cache moved to TRACK_INFO.
  */
 export class SubscribeOk {
 	priority: number;
@@ -1116,7 +1524,7 @@ export class SubscribeOk {
 	}
 }
 
-/** The publisher's largest position, as SUBSCRIBE_OK reports it. Mirrors the Rust `Largest`. */
+/** The publisher's largest position, as SUBSCRIBE_START reports it. Mirrors the Rust `Largest`. */
 export interface Largest {
 	/** The newest group and its last frame so far. */
 	position: Position;
@@ -1125,82 +1533,85 @@ export interface Largest {
 }
 
 /**
- * Resolves where a Draft-05+ subscription starts. The first message the publisher sends,
- * once the start is known. A start above the requested one implicitly drops the groups
- * below it.
+ * What a SUBSCRIBE_START knows of the track's largest position: `"unknown"` when the answering
+ * hop has yet to learn it, `"empty"` for a track with no group yet, or the {@link Largest}.
+ * Mirrors the Rust `Edge`.
+ */
+export type Edge = "unknown" | "empty" | Largest;
+
+/**
+ * Says where one range of a Draft-05+ subscription starts, once the publisher resolves it. Before
+ * lite-07 one answers the subscription's one range; lite-07 answers each range by Range ID, from
+ * the SUBSCRIBE or an update, along with what the publisher knows of the largest position. A start
+ * above the requested one implicitly drops the groups below it.
  *
  * There is no start frame: a partial group is only served to a subscriber that asked for
  * one, so a range begins at its requested frame when it starts at its requested group,
  * and at frame 0 of a later one otherwise.
  */
 export class SubscribeStart {
-	/**
-	 * The group each range's delivery starts at, in turn, `undefined` for a range with no
-	 * group there. Before draft-07 the wire carries the one range's start as `Group`.
-	 */
-	starts: (bigint | undefined)[];
+	/** The range's Range ID; 0 before lite-07, whose one range has none on the wire. */
+	id: bigint;
+	/** The group its delivery starts at, `undefined` for a range with no group there. */
+	start?: bigint;
+	/** What the publisher knows of the largest position; always `"unknown"` before lite-07. */
+	largest: Edge;
 
-	/**
-	 * The publisher's largest when it answered, or `undefined` for a track with nothing yet.
-	 * Draft-07+ only; not on the wire before, where it decodes as `undefined`.
-	 */
-	largest?: Largest;
-
-	constructor(starts: (bigint | undefined)[], largest?: Largest) {
-		this.starts = starts;
-		this.largest = largest;
+	constructor(props: { id: bigint; start?: bigint; largest: Edge }) {
+		this.id = props.id;
+		this.start = props.start;
+		this.largest = props.largest;
 	}
 
 	async encode(w: Writer, version: Version): Promise<void> {
 		return Message.encode(w, async (w) => {
-			// Draft-07 added the largest position along with the ranges.
 			if (!hasRanges(version)) {
-				const [group, ...rest] = this.starts;
-				if (group === undefined || rest.length > 0) throw new Error("one start group before draft-07");
-				return w.u62(group);
+				if (this.id !== 0n || this.start === undefined || this.largest !== "unknown")
+					throw new Error("one start group before draft-07");
+				return w.u62(this.start);
 			}
-			// Group + 1, so 0 is a track with nothing yet; the frame and whether the group ended
-			// follow only otherwise.
-			if (this.largest === undefined) {
-				await w.u53(0);
-			} else {
-				await w.u62(this.largest.position.group + 1n);
-				await w.u53(this.largest.position.frame);
-				await w.u8(this.largest.ended ? 1 : 0);
-			}
-			await w.u53(this.starts.length);
-			for (const start of this.starts) await w.u62(start === undefined ? 0n : start + 1n);
+			await w.u62(this.id);
+			// Group + 1, so 0 is a range with no group there.
+			await w.u62(this.start === undefined ? 0n : this.start + 1n);
+			if (this.largest === "unknown") return w.u8(0);
+			if (this.largest === "empty") return w.u8(1);
+			await w.u8(2);
+			await w.u62(this.largest.position.group);
+			await w.u53(this.largest.position.frame);
+			await w.u8(this.largest.ended ? 1 : 0);
 		});
 	}
 
 	static async decode(r: Reader, version: Version): Promise<SubscribeStart> {
 		return Message.decode(r, async (r) => {
-			if (!hasRanges(version)) return new SubscribeStart([await r.u62()]);
+			if (!hasRanges(version)) return new SubscribeStart({ id: 0n, start: await r.u62(), largest: "unknown" });
+			const id = await r.u62();
 			const wire = await r.u62();
-			let largest: Largest | undefined;
-			if (wire !== 0n) {
-				const position = { group: wire - 1n, frame: await r.u53() };
-				const ended = await r.u8();
-				if (ended > 1) throw new ProtocolViolation(`invalid Largest Ended: ${ended}`);
-				largest = { position, ended: ended === 1 };
+			const start = wire === 0n ? undefined : wire - 1n;
+			const type = await r.u8();
+			switch (type) {
+				case 0:
+					return new SubscribeStart({ id, start, largest: "unknown" });
+				case 1:
+					return new SubscribeStart({ id, start, largest: "empty" });
+				case 2: {
+					const position = { group: await r.u62(), frame: await r.u53() };
+					const ended = await r.u8();
+					if (ended > 1) throw new ProtocolViolation(`invalid Largest Ended: ${ended}`);
+					return new SubscribeStart({ id, start, largest: { position, ended: ended === 1 } });
+				}
+				default:
+					throw new ProtocolViolation(`invalid Largest Type: ${type}`);
 			}
-			// Not preallocated: each start costs a byte of the bounded message.
-			const starts: (bigint | undefined)[] = [];
-			for (let count = await r.u53(); count > 0; count--) {
-				const start = await r.u62();
-				starts.push(start === 0n ? undefined : start - 1n);
-			}
-			return new SubscribeStart(starts, largest);
 		});
 	}
 }
 
 /**
- * SUBSCRIBE_FINISH (SUBSCRIBE_END before lite-07): no group at or after `group` (exclusive
- * upper bound) will be produced on a Draft-05+ subscription. `0` means the track ended before
- * producing any groups.
+ * SUBSCRIBE_END: no group at or after `group` (exclusive upper bound) will be produced on a
+ * Draft-05+ subscription. `0` means the track ended before producing any groups.
  */
-export class SubscribeFinish {
+export class SubscribeEnd {
 	/** The exclusive final group key: the first key that will never be produced. */
 	group: bigint;
 	/** The stream error code the track ended with, if it did not end cleanly. Draft-07+ only. */
@@ -1228,46 +1639,18 @@ export class SubscribeFinish {
 		});
 	}
 
-	static async decode(r: Reader, version: Version): Promise<SubscribeFinish> {
+	static async decode(r: Reader, version: Version): Promise<SubscribeEnd> {
 		return Message.decode(r, async (r) => {
 			const group = await r.u62();
-			if (!hasEndError(version)) return new SubscribeFinish(group);
+			if (!hasEndError(version)) return new SubscribeEnd(group);
 			const code = await r.u53();
-			return new SubscribeFinish(group, code === 0 ? undefined : code - 1);
-		});
-	}
-}
-
-/** SUBSCRIBE_STARTED: where a range a SUBSCRIBE_UPDATE added starts. Lite-07+. */
-export class SubscribeStarted {
-	/** The range's Range ID. */
-	id: bigint;
-	/** The group its delivery starts at, `undefined` for a range with no group there. */
-	start?: bigint;
-
-	constructor(id: bigint, start?: bigint) {
-		this.id = id;
-		this.start = start;
-	}
-
-	async encode(w: Writer): Promise<void> {
-		return Message.encode(w, async (w) => {
-			await w.u62(this.id);
-			await w.u62(this.start === undefined ? 0n : this.start + 1n);
-		});
-	}
-
-	static async decode(r: Reader): Promise<SubscribeStarted> {
-		return Message.decode(r, async (r) => {
-			const id = await r.u62();
-			const start = await r.u62();
-			return new SubscribeStarted(id, start === 0n ? undefined : start - 1n);
+			return new SubscribeEnd(group, code === 0 ? undefined : code - 1);
 		});
 	}
 }
 
 /**
- * A SUBSCRIBE_DROP or SUBSCRIBE_SKIP range: a non-empty `[Group Start, Group End)` on lite-07, an
+ * A SUBSCRIBE_DROP range: a non-empty `[Group Start, Group End)` on lite-07, an
  * inclusive `Group Start` and `Group End` before. Either way it ends by the reserved key
  * 2^64-1, so it never names that group.
  */
@@ -1290,11 +1673,10 @@ async function encodeGroups(w: Writer, start: bigint, end: bigint, version: Vers
 }
 
 /**
- * Names groups that existed but will not be delivered: aborted or reset, evicted or expired with
- * no copy left, or stale.
+ * Names groups that will not be delivered: aborted or reset, evicted or expired with no copy
+ * left, stale, or (on lite-07+ with {@link StreamCode.Skip}) starts declared never produced.
  *
- * Draft-03+; publishers send it on Draft-05 and later. Before lite-07 it also names keys
- * declared skipped, which lite-07 names in {@link SubscribeSkip}.
+ * Draft-03+; publishers send it on Draft-05 and later.
  */
 export class SubscribeDrop {
 	/** The first dropped group key. */
@@ -1302,21 +1684,61 @@ export class SubscribeDrop {
 	/** One past the last dropped group key. */
 	end: bigint;
 	error: number;
+	/**
+	 * Lite-07 with `OLD`: the `Max Age` in milliseconds the groups were judged stale under, or
+	 * undefined for the publisher's own, which settles every reader. Ignored for any other drop.
+	 */
+	maxAge: number | undefined;
 
-	constructor(props: { start: bigint; end: bigint; error: number }) {
+	constructor(props: { start: bigint; end: bigint; error: number; maxAge?: number }) {
 		this.start = props.start;
 		this.end = props.end;
 		this.error = props.error;
+		this.maxAge = props.maxAge;
 	}
 
-	/** Name `[start, end)` given up with `err`, as `version` carries it. */
+	/**
+	 * Name `[start, end)` given up with `err`, as `version` carries it. An `OLD` drop named here
+	 * depends on no reader's `Max Age`, so it settles every reader as the publisher's own does.
+	 * {@link stale} names the one a staleness verdict was judged under.
+	 */
 	static given(start: bigint, end: bigint, err: unknown, version: Version): SubscribeDrop {
 		return new SubscribeDrop({
 			start,
 			end,
 			// Before lite-07 the code is the application's, so it says nothing of why.
-			error: hasDropCode(version) ? toStreamCode(err) : 0,
+			// The groups are a served track's: its violation is another session's (see servedError).
+			error: hasDropCode(version) ? toStreamCode(servedError(err)) : 0,
 		});
+	}
+
+	/** Name `[start, end)` judged stale under `maxAge` milliseconds, undefined for the publisher's own. */
+	static stale(start: bigint, end: bigint, maxAge: number | undefined, version: Version): SubscribeDrop {
+		const drop = SubscribeDrop.given(start, end, new StreamError(StreamCode.Old), version);
+		drop.maxAge = maxAge;
+		return drop;
+	}
+
+	/**
+	 * Name `[start, end)` given up as `hole`: lite-07 skips what was never produced with `SKIP`, and
+	 * earlier versions drop it as not found. A stale verdict names the budget it was judged under, no
+	 * limit being the publisher's own max age; an `OLD` drop with no verdict of its own, such as one
+	 * whose upstream stream was reset as old, names `unjudged`. Mirrors the Rust `SubscribeDrop::given_up`.
+	 */
+	static hole(start: bigint, end: bigint, hole: Hole, unjudged: number | undefined, version: Version): SubscribeDrop {
+		if (hole.skip && hasSkip(version))
+			return SubscribeDrop.given(start, end, new StreamError(StreamCode.Skip), version);
+		if (hole.stale !== undefined)
+			return SubscribeDrop.stale(start, end, hole.stale >= NO_MAX_DELAY ? undefined : hole.stale, version);
+		// The max age goes out only with an OLD code.
+		const drop = SubscribeDrop.given(start, end, hole.error, version);
+		drop.maxAge = unjudged;
+		return drop;
+	}
+
+	// Whether this drop carries the `Max Age` it was judged under: an `OLD` one on lite-07 and later.
+	#judged(version: Version): boolean {
+		return hasJudgedDrop(version) && this.error === StreamCode.Old;
 	}
 
 	/**
@@ -1335,12 +1757,15 @@ export class SubscribeDrop {
 	async #encode(w: Writer, version: Version) {
 		await encodeGroups(w, this.start, this.end, version);
 		await w.u53(this.error);
+		if (this.#judged(version)) await Duration.encodeOptional(w, this.maxAge);
 	}
 
 	static async #decode(r: Reader, version: Version): Promise<SubscribeDrop> {
 		const { start, end } = await decodeGroups(r, version);
 		const error = await r.u53();
-		return new SubscribeDrop({ start, end, error });
+		const drop = new SubscribeDrop({ start, end, error });
+		if (drop.#judged(version)) drop.maxAge = await Duration.decodeOptional(r);
+		return drop;
 	}
 
 	async encode(w: Writer, version: Version): Promise<void> {
@@ -1353,48 +1778,21 @@ export class SubscribeDrop {
 }
 
 /**
- * Names keys the publisher declared it will never produce (see `Producer.skipGroups`):
- * final, with no error, ending no reader. Lite-07+; earlier versions name them in a
- * {@link SubscribeDrop}.
- */
-export class SubscribeSkip {
-	/** The first skipped group key. */
-	start: bigint;
-	/** One past the last skipped group key. */
-	end: bigint;
-
-	constructor(props: { start: bigint; end: bigint }) {
-		this.start = props.start;
-		this.end = props.end;
-	}
-
-	async encode(w: Writer, version: Version): Promise<void> {
-		return Message.encode(w, (w) => encodeGroups(w, this.start, this.end, version));
-	}
-
-	static async decode(r: Reader, version: Version): Promise<SubscribeSkip> {
-		return Message.decode(r, async (r) => new SubscribeSkip(await decodeGroups(r, version)));
-	}
-}
-
-/**
  * A response message on the subscribe stream, prefixed with a type discriminator
  * on Draft-03+.
  *
  * The discriminator is version-dependent:
  * - Draft-03/04: `0x0` SUBSCRIBE_OK, `0x1` SUBSCRIBE_DROP.
- * - Draft-05+: `0x0` SUBSCRIBE_START (SUBSCRIBE_OK on lite-07), `0x1` SUBSCRIBE_FINISH
- *   (SUBSCRIBE_END before lite-07), `0x2` SUBSCRIBE_DROP (SUBSCRIBE_OK was removed;
- *   acceptance is implicit).
- * - Lite-07+: also `0x3` SUBSCRIBE_SKIP and `0x4` SUBSCRIBE_STARTED.
+ * - Draft-05/06: `0x0` SUBSCRIBE_START, `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP (SUBSCRIBE_OK
+ *   was removed; acceptance is implicit).
+ * - Lite-07+: `0x1` SUBSCRIBE_END, `0x2` SUBSCRIBE_DROP (with `SKIP` for declared skips), and
+ *   `0x4` SUBSCRIBE_START, one per range; `0x0` and `0x3` are unused.
  */
 export type SubscribeResponse =
 	| { ok: SubscribeOk }
 	| { start: SubscribeStart }
-	| { finish: SubscribeFinish }
-	| { drop: SubscribeDrop }
-	| { skip: SubscribeSkip }
-	| { started: SubscribeStarted };
+	| { end: SubscribeEnd }
+	| { drop: SubscribeDrop };
 
 export async function encodeSubscribeResponse(w: Writer, resp: SubscribeResponse, version: Version): Promise<void> {
 	switch (version) {
@@ -1421,20 +1819,14 @@ export async function encodeSubscribeResponse(w: Writer, resp: SubscribeResponse
 		default:
 			// Draft-05+: SUBSCRIBE_OK is gone; START/END/DROP carry the resolved range.
 			if ("start" in resp) {
-				await w.u53(0x0);
+				await w.u53(hasRanges(version) ? 0x4 : 0x0);
 				await resp.start.encode(w, version);
-			} else if ("finish" in resp) {
+			} else if ("end" in resp) {
 				await w.u53(0x1);
-				await resp.finish.encode(w, version);
+				await resp.end.encode(w, version);
 			} else if ("drop" in resp) {
 				await w.u53(0x2);
 				await resp.drop.encode(w, version);
-			} else if ("skip" in resp && hasSkip(version)) {
-				await w.u53(0x3);
-				await resp.skip.encode(w, version);
-			} else if ("started" in resp && hasRanges(version)) {
-				await w.u53(0x4);
-				await resp.started.encode(w);
 			} else {
 				throw new Error("subscribe response not supported for this version");
 			}
@@ -1463,22 +1855,34 @@ export async function decodeSubscribeResponse(r: Reader, version: Version): Prom
 			const typ = await r.u53();
 			switch (typ) {
 				case 0x0:
+					if (hasRanges(version)) throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
 					return { start: await SubscribeStart.decode(r, version) };
 				case 0x1:
-					return { finish: await SubscribeFinish.decode(r, version) };
+					return { end: await SubscribeEnd.decode(r, version) };
 				case 0x2:
 					return { drop: await SubscribeDrop.decode(r, version) };
-				case 0x3:
-					if (!hasSkip(version)) throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
-					return { skip: await SubscribeSkip.decode(r, version) };
 				case 0x4:
 					if (!hasRanges(version)) throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
-					return { started: await SubscribeStarted.decode(r) };
+					return { start: await SubscribeStart.decode(r, version) };
 				default:
 					throw new ProtocolViolation(`unknown subscribe response type: ${typ}`);
 			}
 		}
 	}
+}
+
+/**
+ * Whether the next response `r` holds whole, without reading the stream, is a lite-07
+ * SUBSCRIBE_START, so a subscriber applying a burst of them can take the next before applying.
+ */
+export function startBuffered(r: Reader, version: Version): boolean {
+	if (!hasRanges(version)) return false;
+	const start = r.tryPeek((c) => {
+		if (c.u53() !== 0x4) return false;
+		c.read(c.u53());
+		return true;
+	});
+	return start === true;
 }
 
 /** Like {@link decodeSubscribeResponse} but resolves `undefined` on a clean FIN. */

@@ -135,7 +135,8 @@ module py '^(py/|sh/py/|pyproject\.toml$|uv\.lock$|rs/moq-ffi/|rs/uniffi-bindgen
 module rs '^(\.cargo/|doc/lib/c/|doc/lib/samples\.sh$|sh/local\.(sh|ts)$|rs/|test/interop/clients/rust/|sh/rs/|Cargo\.(toml|lock)$|clippy\.toml$|rust-toolchain\.toml$|\.config/(nextest|hakari)\.toml$|nix/modules/moq-relay\.nix$|(demo/relay|packaging|test)/.*\.toml$|packaging/moq-relay/moq-relay\.service$|test/interop/[^/]*\.ts$|test/(datagram-tracks/client|max-age/client|receive-credit/sender|relay-fill/relay|stream-limits/client)\.ts$|doc/concept/audio-jitter/.*\.json$|drafts/moq-e2ee-01-wip\.json$)' \
     tools='cargo jq cc' compiles='check fix' fix memo
 # Clippy for macOS and Windows over rs's selection, so a platform-gated error
-# fails here rather than in the nightly native lanes. The flake pins its
+# fails here rather than in the nightly native lanes. A local check narrows it
+# to the selected crates that name a platform; `just ci` lints them all. The flake pins its
 # toolchain and the zig that compiles its build scripts' C, so a change there
 # lints the whole workspace (see sh/rs/select.sh).
 module rs_cross "${scope[rs]%)}|flake\.(nix|lock)$)" \
@@ -242,7 +243,7 @@ module gh '' \
 # configs, the Cargo and Bun workspace manifests and lockfiles, and the flake
 # that pins their tools. Its check that Nightly's benchmark tests exist greps all of rs/, so it
 # runs in `gh check` instead. Nightly's full gate runs them whatever changed.
-module tooling '^(sh/|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
+module tooling '^(sh/|js/common/coverage-symbols\.ts$|bench/|test/smoke/|packaging/|\.github/|\.cargo/|\.config/hakari\.toml$|\.release-plz\.toml$|Cargo\.(toml|lock)$|rs/moq-ffi/build\.sh$|go/wrapper/|rs/[^/]+/(Cargo\.toml|verify/.*\.cfg)$|js/[^/]+/(bench/|package\.json$)|package\.json$|bun\.lock$|flake\.(nix|lock)$)|(^|/)justfile$' \
     tools='bun python3 uv cargo release-plz clippy-driver dpkg-deb nfpm rpm'
 # The drill mutations patch Rust source, so a Rust change can move the code
 # they target. Only nightly runs the drills; this catches a stale patch.
@@ -274,10 +275,10 @@ module large_files ''
 # check; only an explicit --all has none.
 module migrate '(^|/)MIGRATE\.md$'
 module text ''
-# A verify-* skill's Coverage table against the Rust it names, so a rename
+# A verify-* skill's Coverage table against the source it names, so a rename
 # or deletion of modelled code fails until the table follows it.
-module coverage_tables '^(rs/|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
-    tools='python3'
+module coverage_tables '^(rs/|js/.*\.ts$|js/room/verify/README\.md$|\.claude/skills/verify-|sh/coverage-tables\.py$)' \
+    tools='python3 bun uv'
 module toml '' \
     tools='taplo' fix
 module nix '' \
@@ -503,7 +504,10 @@ step() {
         check:large_files) run sh/large-files.sh "$large_base" ;;
         check:migrate) [[ "$base" == --all ]] || run sh/migrate.sh "$base" ;;
         check:text) run sh/text.sh ;;
-        check:coverage_tables) run python3 sh/coverage-tables.py ;;
+        check:coverage_tables)
+            run uv run --no-project python sh/js/install.py frozen
+            run python3 sh/coverage-tables.py js/room/verify/README.md
+            ;;
         check:python)
             files '*.py' '*.pyi'
             run xargs -0 ruff check --force-exclude <"$listed"
@@ -802,6 +806,39 @@ if [[ -z "${GITHUB_ACTIONS:-}" ]]; then
         done
     done
 fi
+# Prints the process tree under PID, one indented line per process.
+processes() {
+    local -A kids=() lines=()
+    local pid ppid row
+    while read -r pid ppid row; do
+        kids[$ppid]+=" $pid"
+        lines[$pid]=$row
+    done < <(ps -A -o pid= -o ppid= -o etime= -o args=)
+    walk() {
+        local each
+        printf '%*s%s %.240s\n' "$2" '' "$1" "${lines[$1]-}"
+        for each in ${kids[$1]-}; do walk "$each" $(($2 + 2)); done
+    }
+    walk "$1" 0
+}
+
+# A TERM is a cancel or a job timeout, and those come when a lane hangs, whose
+# output would otherwise die with it in its buffer. So before stopping the
+# lanes, print each running lane's processes and buffered output, naming what
+# it waits on. This comes first because a runner kills the job seconds after
+# its TERM, so each log prints only its tail, whose last lines name the wait.
+# An INT is a local Ctrl-C, which needs neither.
+stopped() {
+    local pid name
+    for pid in "${!running[@]}"; do
+        name=${running[$pid]}
+        if github; then echo "::error::$action: lane $name was still running"; else echo "$action: lane $name was still running" >&2; fi
+        processes "$pid"
+        tail -c 65536 "$logs/$name.log"
+        ! github || echo "::endgroup::"
+    done
+}
+
 declare -A running=()
 lone=
 next=0
@@ -812,14 +849,14 @@ failed_status=0
 # trap already ran; the next wait blocks until every lane has exited.
 trap 'cancel; until wait; do :; done; report; rm -rf "$logs" "$changed" "$js_changed"' EXIT
 trap 'exit 130' INT
-trap 'exit 143' TERM
+trap '((limit == 1)) || stopped; exit 143' TERM
 
 # Each lane runs in its own process group, so a cancel reaches its whole tree;
 # a lane shell stops its running phase and waits for it before it exits.
 # Concurrent lanes buffer their output and print it whole when they finish; a
 # serial run streams instead. A buffered lane still announces each phase on the
-# run's stderr as it starts and ends, so a run cut off mid-phase, such as by a
-# job timeout that never reaches this script, names the phase it stopped in.
+# run's stderr as it starts and ends, so even a run killed mid-phase without a
+# signal it traps names the phase it stopped in.
 # Every lane completes even when another fails, so one unavailable check cannot
 # hide unrelated failures; under CHECK_FAIL_FAST the first failure cancels the
 # running lanes and starts no more.

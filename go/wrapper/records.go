@@ -64,6 +64,11 @@ func TimestampToDuration(t Timestamp) (time.Duration, error) {
 // and receive. On a scale-less track the timestamp is Unscaled at the frame's group key.
 type Frame = ffi.MoqFrame
 
+// FrameHeader is a frame's header without its payload, as a metadata subscription reads it:
+// the declared payload Size in bytes (0 for an empty frame) and its Timestamp (Unscaled at
+// the frame's group key on a scale-less track).
+type FrameHeader = ffi.MoqFrameHeader
+
 // Datagram is a best-effort track datagram as received: sequence number, timestamp
 // (Unscaled at the sequence on a scale-less track), and payload.
 type Datagram = ffi.MoqDatagram
@@ -84,8 +89,8 @@ type Delay struct {
 	// group. moq-lite-07 sends it upstream.
 	Min *time.Duration
 	// Max is how far a non-latest group may fall behind the live edge before it is skipped. Zero
-	// skips immediately; a larger value tolerates that much reordering. It caps every range,
-	// and bounds lateness only, never the start.
+	// skips immediately; a larger value tolerates that much reordering. It caps each live join,
+	// and bounds lateness only, never the start: a range with a Start is history, delivered in full.
 	Max time.Duration
 	// MaxUnlimited ignores Max and sets no subscriber limit, leaving the publisher's max age
 	// alone to bound it.
@@ -111,18 +116,15 @@ func delayFromFFI(d ffi.MoqDelay) Delay {
 	return out
 }
 
-// Subscription holds subscriber-side delivery preferences: priority, the Delay (where a range
-// with no start begins and how late a non-latest group may fall before it is skipped), the
-// ranges of the track to deliver (nil for one Range with no start, while an empty non-nil
-// slice asks for nothing), and the order the publisher sends pending groups in (nil for
-// newest first).
+// Subscription holds subscriber-side delivery preferences: the Delay (where a range with no
+// start begins and how late a non-latest group may fall before it is skipped) and the ranges
+// of the track to deliver, each with its own priority and order (nil for one Range with no
+// start at priority 0, newest first, while an empty non-nil slice asks for nothing).
 //
 // The zero Subscription is moq-net's defaults, the same as DefaultSubscription.
 type Subscription struct {
-	Priority int8
-	Delay    Delay
-	Ranges   []Range
-	Order    *Order
+	Delay  Delay
+	Ranges []Range
 }
 
 // DefaultSubscription returns moq-net's defaults, whose zero Delay (no Min, a zero Max) starts
@@ -133,7 +135,7 @@ func DefaultSubscription() Subscription {
 	if d.Ranges != nil {
 		ranges = *d.Ranges
 	}
-	return Subscription{Priority: d.Priority, Delay: delayFromFFI(d.Delay), Ranges: ranges, Order: d.Order}
+	return Subscription{Delay: delayFromFFI(d.Delay), Ranges: ranges}
 }
 
 func (s Subscription) ffi() (ffi.MoqSubscription, error) {
@@ -143,10 +145,8 @@ func (s Subscription) ffi() (ffi.MoqSubscription, error) {
 	}
 	delay, err := s.Delay.ffi()
 	return ffi.MoqSubscription{
-		Priority: s.Priority,
-		Delay:    delay,
-		Ranges:   ranges,
-		Order:    s.Order,
+		Delay:  delay,
+		Ranges: ranges,
 	}, err
 }
 

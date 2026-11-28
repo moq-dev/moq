@@ -5,12 +5,15 @@ use std::time::Duration;
 
 use rangemap::{RangeInclusiveMap, RangeInclusiveSet};
 
+use super::subscription::Budget;
+
 /// The groups a reader skipped as stale and never handed out, with the budget each was
 /// judged under, as runs of consecutive keys.
 ///
 /// Only a widening reverses a stale verdict, so a run comes back once the budget grows
-/// past the one it was judged under. A run is kept only while one of its groups is cached:
-/// a group gone from the cache cannot be offered again, so its verdict is final.
+/// past the one it was judged under. A run is kept only while one of its groups is cached,
+/// or lost to the pool's debt, which a reader asks for again: any other group gone from the
+/// cache cannot be offered again, so its verdict is final.
 ///
 /// Boxed on the first skip: most readers never skip one, and the cursor holding it is hot.
 #[derive(Default)]
@@ -62,28 +65,41 @@ impl Skipped {
 		}
 	}
 
-	/// The runs judged under a budget narrower than `budget`, lowest first, now judged
-	/// under `budget`: each stays until its group is handed out or skipped again, so a
+	/// The runs judged under a budget narrower than `budget` gives them, lowest first, now
+	/// judged under it: each stays until its group is handed out or skipped again, so a
 	/// newer group handed out first never folds it into the delivered floor.
-	pub fn widened(&mut self, budget: Duration) -> Vec<RangeInclusive<u64>> {
+	pub fn widened(&mut self, budget: &Budget) -> Vec<RangeInclusive<u64>> {
 		let Some(skipped) = self.0.as_mut().filter(|skipped| !skipped.runs.is_empty()) else {
 			return Vec::new();
 		};
-		if budget <= skipped.narrowest {
+		if budget.widest() <= skipped.narrowest {
 			return Vec::new();
 		}
-		let widened: Vec<_> = skipped
-			.runs
-			.iter()
-			.filter(|(_, judged)| **judged < budget)
-			.map(|(run, _)| run.clone())
+		let widened: Vec<_> = (skipped.runs.iter())
+			.flat_map(|(run, judged)| {
+				let judged = *judged;
+				budget
+					.runs(*run.start()..run.end().saturating_add(1))
+					.into_iter()
+					.filter(move |(_, now)| judged < *now)
+			})
+			.map(|(run, now)| (run.start..=run.end - 1, now))
 			.collect();
-		for run in &widened {
-			skipped.runs.insert(run.clone(), budget);
+		for (run, now) in &widened {
+			skipped.runs.insert(run.clone(), *now);
 		}
-		// Every run left was judged under `budget` or wider.
-		skipped.narrowest = budget;
-		widened
+		// Every run left was judged under this or wider.
+		skipped.narrowest = skipped.runs.iter().map(|(_, judged)| *judged).min().unwrap_or_default();
+		widened.into_iter().map(|(run, _)| run).collect()
+	}
+
+	/// Whether `key` is skipped under a budget narrower than `budget`, which widening to it
+	/// offers again.
+	pub fn widens(&self, key: u64, budget: Duration) -> bool {
+		self.0
+			.as_ref()
+			.and_then(|skipped| skipped.runs.get(&key))
+			.is_some_and(|judged| *judged < budget)
 	}
 
 	/// Whether no run is recorded.
@@ -105,10 +121,10 @@ impl Skipped {
 		skipped.runs.first_range_value().map(|(run, _)| *run.start())
 	}
 
-	/// Drop the lowest runs `gone` says no longer hold a cached group, and every such run
-	/// once the runs outnumber `cached` twice over, so each kept run holds a distinct cached
-	/// group and pruning costs O(1) per skip amortized.
-	pub fn prune(&mut self, cached: usize, mut gone: impl FnMut(&RangeInclusive<u64>) -> bool) {
+	/// Drop the lowest runs `gone` says no longer hold a group, and every such run once the
+	/// runs outnumber `held` twice over, so each kept run holds a distinct group and pruning
+	/// costs O(1) per skip amortized.
+	pub fn prune(&mut self, held: usize, mut gone: impl FnMut(&RangeInclusive<u64>) -> bool) {
 		let Some(skipped) = &mut self.0 else {
 			return;
 		};
@@ -120,7 +136,7 @@ impl Skipped {
 			skipped.runs.remove(run.clone());
 			skipped.released.insert(run);
 		}
-		if skipped.runs.len() > cached.saturating_mul(2) {
+		if skipped.runs.len() > held.saturating_mul(2) {
 			let gone: Vec<_> = skipped
 				.runs
 				.iter()
@@ -143,13 +159,24 @@ impl Skipped {
 			.map(|(run, _)| run.end().saturating_add(1))
 	}
 
-	/// Forget every run below `floor`, which a fold settled.
-	pub fn forget_below(&mut self, floor: u64) {
+	/// The lowest key from `key` on that was skipped.
+	pub fn next_from(&self, key: u64) -> Option<u64> {
+		let skipped = self.0.as_ref()?;
+		skipped
+			.runs
+			.overlapping(&(key..=u64::MAX))
+			.next()
+			.map(|(run, _)| (*run.start()).max(key))
+	}
+
+	/// Forget every run in `groups`, which a fold settled.
+	pub fn forget(&mut self, groups: std::ops::Range<u64>) {
 		if let Some(skipped) = &mut self.0
-			&& let Some(below) = floor.checked_sub(1)
+			&& let Some(last) = groups.end.checked_sub(1)
+			&& !groups.is_empty()
 			&& !skipped.runs.is_empty()
 		{
-			skipped.runs.remove(0..=below);
+			skipped.runs.remove(groups.start..=last);
 		}
 	}
 
@@ -175,12 +202,18 @@ mod test {
 		assert_eq!(skipped.runs(), 2);
 		assert_eq!(skipped.lowest(), Some(1));
 
-		assert!(skipped.widened(NARROW).is_empty(), "the same budget reverses nothing");
-		assert_eq!(skipped.widened(WIDE), vec![1..=2]);
-		assert!(skipped.widened(WIDE).is_empty(), "a run judged at the budget stays");
+		assert!(
+			skipped.widened(&Budget::uniform(NARROW)).is_empty(),
+			"the same budget reverses nothing"
+		);
+		assert_eq!(skipped.widened(&Budget::uniform(WIDE)), vec![1..=2]);
+		assert!(
+			skipped.widened(&Budget::uniform(WIDE)).is_empty(),
+			"a run judged at the budget stays"
+		);
 		assert_eq!(skipped.lowest(), Some(1), "a widened run stays until it is handed out");
 		// Rejudged under WIDE, the widened run now merges with the run already judged there.
-		assert_eq!(skipped.widened(WIDE * 2), vec![1..=2, 4..=4]);
+		assert_eq!(skipped.widened(&Budget::uniform(WIDE * 2)), vec![1..=2, 4..=4]);
 		skipped.remove(1);
 		skipped.remove(2);
 		assert_eq!(skipped.lowest(), Some(4));
@@ -193,7 +226,7 @@ mod test {
 			skipped.insert(key, NARROW);
 		}
 		skipped.remove(4);
-		assert_eq!(skipped.widened(WIDE), vec![3..=3, 5..=5]);
+		assert_eq!(skipped.widened(&Budget::uniform(WIDE)), vec![3..=3, 5..=5]);
 	}
 
 	#[test]
@@ -209,7 +242,7 @@ mod test {
 
 		// More runs than twice the cache prunes every one that holds nothing.
 		skipped.prune(0, |run| *run.start() != 5);
-		assert_eq!(skipped.widened(WIDE), vec![5..=5]);
+		assert_eq!(skipped.widened(&Budget::uniform(WIDE)), vec![5..=5]);
 	}
 
 	#[test]

@@ -48,7 +48,15 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// track: every record matters here, so the caller picks the subscription's delay budget and
 	/// priority, while a snapshot only wants the newest value and subscribes itself at a zero delay.
 	/// A [compressed](moq_net::track::Info::compression) track reads the same: moq-net inflates it.
-	pub fn new(track: moq_net::track::Subscriber, config: Config) -> Self {
+	/// The log is read oldest first whatever order the subscription asked, so a second group a
+	/// broken publisher opens is caught as `Rolled` rather than read ahead of the first.
+	pub fn new(mut track: moq_net::track::Subscriber, config: Config) -> Self {
+		let mut subscription = track.subscription();
+		for range in &mut subscription.ranges {
+			range.order = moq_net::track::Order::Ascending;
+		}
+		// A track that already ended holds no group to read out of order.
+		let _ = track.update(subscription);
 		Self {
 			track,
 			log: Log::Waiting,
@@ -118,7 +126,7 @@ mod timestamps {
 				.unwrap();
 			let mut subscriber = track.subscribe(None);
 			let mut subscription = subscriber.subscription();
-			subscription.delay.max = None;
+			subscription.ranges = vec![moq_net::track::Range::ALL];
 			subscriber.update(subscription).unwrap();
 			let config = crate::stream::Config::default();
 			let mut producer = crate::stream::Producer::new(track, config.clone());

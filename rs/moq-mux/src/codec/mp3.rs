@@ -7,6 +7,7 @@
 
 use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
+use crate::import::track::Written;
 use moq_net::Timestamp;
 
 /// MP3 parsing errors.
@@ -92,6 +93,14 @@ impl Config {
 	}
 }
 
+/// How long the MPEG Layer III frame at the start of `data` plays, from its header: 1152 samples
+/// for MPEG-1, half that for MPEG-2 and 2.5. `None` when the header doesn't parse.
+pub(crate) fn duration(data: &[u8]) -> Option<Timestamp> {
+	let config = Config::parse(data).ok()?;
+	let samples = if (data[1] >> 3) & 0x03 == 0b11 { 1152 } else { 576 };
+	Timestamp::from_scale(samples, config.sample_rate.into()).ok()
+}
+
 /// MP3 importer.
 ///
 /// Publishes raw MP3 frames to a single moq track. Build it with [`new`](Self::new),
@@ -101,9 +110,8 @@ impl Config {
 /// Every MP3 frame is independently decodable, so [`decode`](Self::decode) marks only the first
 /// frame of each group a keyframe (the rest extend it): frames accumulate into the current group
 /// until the caller [`cut`](Self::cut)s or [`seek`](Self::seek)s. The
-/// [`import::Track`](crate::import::Track) facade passes that through, so boundaries are the
-/// caller's either way: cut per frame for one group per frame, or less often to batch frames into
-/// fewer groups. MP3 carries its config in band, so the rendition has no out-of-band description.
+/// [`import::Track`](crate::import::Track) facade cuts once a group holds 100 ms. MP3 carries its
+/// config in band, so the rendition has no out-of-band description.
 pub struct Import {
 	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::AudioConfig>,
 }
@@ -150,15 +158,13 @@ impl Import {
 		self.track.abort(err);
 	}
 
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the importer back
-	/// unchanged when a reader does; see
-	/// [`Producer::abort_unwanted`](crate::container::Producer::abort_unwanted).
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the importer back to keep serving without allocating on an idle check"
-	)]
-	pub fn abort_unwanted(self, err: moq_net::Error) -> std::result::Result<(), Self> {
-		self.track.abort_unwanted(err).map_err(|track| Self { track })
+	/// Close the current group at `end`, or without declaring an end when none is known, so the
+	/// producer doesn't extrapolate one from the gap before the last frame.
+	pub(crate) fn close(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		match end {
+			Some(end) => self.track.cut(Some(end)),
+			None => self.track.cut_unended(),
+		}
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -184,17 +190,24 @@ impl Import {
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
 	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<Timestamp>) -> crate::Result<()> {
+		self.write(frame.into_bytes(), pts).map(|_| ())
+	}
+
+	/// [`decode`](Self::decode), returning the frame's timestamp and how long it plays, if known.
+	pub(crate) fn write(&mut self, payload: bytes::Bytes, pts: Option<Timestamp>) -> crate::Result<Written> {
 		let timestamp = self.track.timestamp(pts)?;
 		// Only the first frame of each group is a keyframe, so the group spans until the caller cuts
 		// instead of opening one group (one QUIC stream) per packet.
 		let keyframe = self.track.needs_keyframe();
+		let duration = duration(&payload);
 		self.track.write(Frame {
 			timestamp,
-			payload: frame.into_bytes(),
+			decode: None,
+			payload,
 			keyframe,
 			duration: None,
 		})?;
-		Ok(())
+		Ok(Written { timestamp, duration })
 	}
 }
 
@@ -240,6 +253,20 @@ mod tests {
 		let header = [0xFF, 0xF3, 0x90, 0x44];
 		let cfg = Config::parse(&header).unwrap();
 		assert_eq!(cfg.sample_rate, 22050);
+	}
+
+	#[test]
+	fn mpeg2_frames_hold_half_the_samples() {
+		let micros = |header: [u8; 4]| {
+			std::time::Duration::try_from(duration(&header).unwrap())
+				.unwrap()
+				.as_micros()
+		};
+		// MPEG-1 at 48 kHz: 1152 samples.
+		assert_eq!(micros([0xFF, 0xFB, 0x94, 0x44]), 24_000);
+		// MPEG-2 at 24 kHz: 576 samples.
+		assert_eq!(micros([0xFF, 0xF3, 0x94, 0x44]), 24_000);
+		assert_eq!(duration(&[0xFF, 0xFD, 0x90, 0x44]), None, "a Layer II frame");
 	}
 
 	#[test]

@@ -139,7 +139,7 @@ async fn broadcast_test(scheme: &str, client_version: Option<&str>, server_versi
 }
 
 /// Lite05 publisher↔subscriber round-trip exercising the per-frame timestamp
-/// delta encoding, including negative deltas (B-frame ordering).
+/// delta encoding.
 async fn lite05_timestamp_roundtrip(scheme: &str) {
 	use moq_net::{Timescale, Timestamp};
 
@@ -157,9 +157,8 @@ async fn lite05_timestamp_roundtrip(scheme: &str) {
 		)
 		.expect("failed to create track");
 
-	// Three frames where the middle PTS goes backwards (B-frame decode order) so the
-	// zigzag timestamp delta carries a negative value.
-	let frames = [10_000u64, 30_000, 20_000];
+	// Three frames with growing gaps, so each timestamp delta differs.
+	let frames = [10_000u64, 20_000, 40_000];
 	let mut group = track
 		.append_group(Timestamp::from_micros(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
 		.expect("failed to append group");
@@ -275,9 +274,8 @@ async fn lite05_fetch_roundtrip(scheme: &str) {
 		)
 		.expect("failed to create track");
 
-	// A group with a few timestamped frames (middle PTS goes backwards, so the fetch
-	// stream carries a negative zigzag delta too).
-	let frames = [10_000u64, 30_000, 20_000];
+	// A group with a few timestamped frames, so the fetch stream carries their deltas too.
+	let frames = [10_000u64, 20_000, 40_000];
 	let mut group = track
 		.append_group(Timestamp::from_micros(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
 		.expect("failed to append group"); // seq 0
@@ -847,12 +845,15 @@ async fn next_route(routes: &mut moq_net::origin::Routes) -> (moq_net::announce:
 		moq_net::origin::RouteEvent {
 			kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
 			announce,
+			..
 		} => (announce, false),
 		moq_net::origin::RouteEvent {
 			kind:
 				moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update | moq_net::origin::RouteKind::Restart,
 			announce,
+			..
 		} => (announce, true),
+		other => panic!("unexpected route event {other:?}"),
 	}
 }
 
@@ -1004,18 +1005,18 @@ async fn read_payloads(sub: &mut moq_net::track::Subscriber, count: usize) -> Ve
 /// The client connects to two servers announcing the same route. The preferred
 /// (cheaper) route serves the track; when that session dies, the broadcast
 /// re-splices through the standby at a group boundary, without the path ever
-/// being retracted: both routes carry the same instance over lite-07, so they serve
+/// being retracted: both routes carry the same identity over lite-07, so they serve
 /// the same bytes and the subscription rides the failover.
 #[tokio::test]
 async fn broadcast_route_migration() {
-	// Replicas of one publisher instance, and the only version that carries it.
-	let instance = moq_net::Instance::random();
+	// Replicas of one publisher identity, and the only version that carries it.
+	let identity = moq_net::Identity::random();
 	let lite_07: moq_net::Version = "moq-lite-07-wip".parse().unwrap();
 
 	// ── publisher A: the preferred route (cheaper) ──────────────────
 	let origin_a = moq_tokio::origin::spawn();
 	let options_a = moq_net::origin::RouteOptions::default()
-		.with_instance(instance.clone(), 0)
+		.with_identity(identity.clone(), 0)
 		.with_cost(1);
 	let broadcast_a = origin_a.route("test", options_a).expect("announce");
 	let track_a = broadcast_a
@@ -1038,7 +1039,7 @@ async fn broadcast_route_migration() {
 	// ── publisher B: the standby, pricier so A wins ─────────────────
 	let origin_b = moq_tokio::origin::spawn();
 	let options_b = moq_net::origin::RouteOptions::default()
-		.with_instance(instance.clone(), 0)
+		.with_identity(identity.clone(), 0)
 		.with_cost(2);
 	let broadcast_b = origin_b.route("test", options_b).expect("announce");
 	let track_b = broadcast_b
@@ -1125,8 +1126,7 @@ async fn broadcast_route_migration() {
 
 	// Resolve and subscribe: the cheaper route (A) serves the track.
 	let subscription = moq_net::track::Subscription::default()
-		.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(1))])
-		.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(10)));
+		.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(1))]);
 	let broadcast = kio::clock::timeout(TIMEOUT, sub_consumer.request("test", None))
 		.await
 		.expect("request timeout")
@@ -1139,7 +1139,7 @@ async fn broadcast_route_migration() {
 		.expect("subscribe failed");
 	assert_eq!(read_payloads(&mut sub, 1).await, ["a1"]);
 
-	// Kill the serving session. Both routes serve the same instance, so the
+	// Kill the serving session. Both routes serve the same identity, so the
 	// broadcast re-splices through the standby at the group boundary and the
 	// SAME subscription carries B's continuation.
 	drop(session_a);
@@ -1262,8 +1262,12 @@ async fn rejoin_skips_a_stale_warm_cache(version: &str) {
 		.await
 		.expect("request timeout")
 		.expect("broadcast resolves");
-	let budget = moq_net::track::Subscription::default()
-		.with_delay(moq_net::track::Delay::default().with_max(Duration::from_millis(100)));
+	let budget = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+		moq_net::track::Start::Live {
+			min: Some(Duration::from_millis(100)),
+			max: Some(Duration::from_millis(100)),
+		},
+	)]);
 	async fn recv(sub: &mut moq_net::track::Subscriber, version: &str) -> u64 {
 		kio::clock::timeout(TIMEOUT, sub.recv_group())
 			.await
@@ -1460,7 +1464,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 
 	// ── publisher (server) ──────────────────────────────────────────
 	let origin = moq_tokio::origin::spawn();
-	// Re-pricing the same route in place keeps its instance, so the restart is
+	// Re-pricing the same route in place keeps its identity, so the restart is
 	// an in-place route change rather than a broadcast replacement.
 	let producer = origin
 		.route("test", moq_net::origin::RouteOptions::default())
@@ -1542,7 +1546,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 	assert_eq!(update.prefix.as_str(), "test");
 	assert!(active, "a restart must not retract the route");
 	assert!(update.route.cost() > initial.cost(), "the new price must arrive");
-	assert_eq!(update.route.instance(), initial.instance(), "the same stream");
+	assert_eq!(update.route.identity(), initial.identity(), "the same stream");
 	{
 		let mut group = track
 			.create_group(moq_net::group::Info { start: 1 })
@@ -3623,5 +3627,6 @@ async fn next_update(announced: &mut moq_net::announce::Consumer) -> Option<(moq
 	match announced.next().await? {
 		moq_net::announce::Event::Present(route) => Some((route, true)),
 		moq_net::announce::Event::Absent(route) => Some((route, false)),
+		event => panic!("unexpected announce event {event:?}"),
 	}
 }

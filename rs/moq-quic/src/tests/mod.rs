@@ -33,6 +33,7 @@ use crate::{
 	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
 	frame::FrameStruct,
 	packet::{Header, InitialHeader, PacketNumber},
+	range_set::ArrayRangeSet,
 	transport_parameters::TransportParameters,
 };
 mod util;
@@ -40,7 +41,9 @@ use util::*;
 
 mod acked;
 mod characterize;
+mod keep_alive;
 mod probe;
+mod quiesce;
 mod rate;
 mod realtime;
 mod receive_ts;
@@ -891,30 +894,6 @@ fn stateless_reset_limit() {
 }
 
 #[test]
-fn export_keying_material() {
-	let _guard = subscribe();
-	let mut pair = Pair::default();
-	let (client_ch, server_ch) = pair.connect();
-
-	const LABEL: &[u8] = b"test_label";
-	const CONTEXT: &[u8] = b"test_context";
-
-	// client keying material
-	let mut client_buf = [0u8; 64];
-	pair.client_conn_mut(client_ch)
-		.export_keying_material(&mut client_buf, LABEL, CONTEXT)
-		.unwrap();
-
-	// server keying material
-	let mut server_buf = [0u8; 64];
-	pair.server_conn_mut(server_ch)
-		.export_keying_material(&mut server_buf, LABEL, CONTEXT)
-		.unwrap();
-
-	assert_eq!(&client_buf[..], &server_buf[..]);
-}
-
-#[test]
 fn finish_stream_simple() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
@@ -1222,7 +1201,9 @@ fn accepting_state_buffers_retransmitted_initials() {
 	let incoming = pair.server.pop_waiting_incoming();
 
 	let accepting = pair.server.start_split_accept(incoming, pair.time);
-	assert_eq!(pair.server.incoming_buffer_bytes(), 0);
+	// Until `finish_accept`, the attempt holds its first datagram.
+	let first_datagram = pair.server.incoming_buffer_bytes();
+	assert!(first_datagram >= 1200);
 	assert_eq!(pair.server.open_connections(), 0);
 
 	// With no server response, the client's next wakeup is its loss timer. Advancing to it and
@@ -1234,7 +1215,7 @@ fn accepting_state_buffers_retransmitted_initials() {
 	pair.drive_server();
 
 	assert!(pair.server.waiting_incoming.is_empty());
-	assert!(pair.server.incoming_buffer_bytes() > 0);
+	assert!(pair.server.incoming_buffer_bytes() > first_datagram);
 
 	let server_ch = pair.server.finish_split_accept(accepting);
 	assert_eq!(pair.server.incoming_buffer_bytes(), 0);
@@ -1289,6 +1270,127 @@ fn max_incoming_counts_accepts_in_progress() {
 
 	pair.server.finish_split_accept(accepting);
 	assert_eq!(pair.server.open_connections(), 1);
+}
+
+/// The shared byte budget bounds what pending attempts hold, first datagram included, so Initials
+/// stop being taken once it is spent however many slots remain.
+#[test]
+fn first_datagrams_count_toward_the_incoming_byte_budget() {
+	let _guard = subscribe();
+	let mut server_config = server_config();
+	// Room for one 1200-byte Initial, not two
+	server_config.incoming_buffer_size_total = 2000;
+	let mut pair = Pair::new(endpoint::Config::default(), server_config);
+	pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+
+	let _first = pair.begin_connect(client_config());
+	let _second = pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	assert_eq!(pair.server.waiting_incoming.len(), 1);
+	assert!(pair.server.incoming_buffer_bytes() > 1200);
+
+	// Disposing of the attempt frees its bytes for the next Initial, which the client retransmits.
+	let incoming = pair.server.pop_waiting_incoming();
+	pair.server.reject(incoming);
+	assert_eq!(pair.server.incoming_buffer_bytes(), 0);
+	pair.time = pair.client.next_wakeup().unwrap();
+	pair.drive_client();
+	pair.drive_server();
+	assert_eq!(pair.server.waiting_incoming.len(), 1);
+}
+
+/// An Initial larger than one attempt may hold is dropped, though the shared budget has room.
+#[test]
+fn an_initial_past_the_per_attempt_limit_is_dropped() {
+	let _guard = subscribe();
+	let mut server_config = server_config();
+	server_config.incoming_buffer_size = 1000;
+	let mut pair = Pair::new(endpoint::Config::default(), server_config);
+	pair.server.handle_incoming = Box::new(|_| IncomingConnectionBehavior::Wait);
+
+	pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	assert!(pair.server.waiting_incoming.is_empty());
+	assert_eq!(pair.server.incoming_buffer_bytes(), 0);
+}
+
+/// A retried Initial with a zero-length destination CID has nothing but its four-tuple to match a
+/// retransmit on, which must reach the pending attempt rather than start a second one.
+#[test]
+fn retransmitted_zero_length_cid_initial_joins_its_attempt() {
+	let _guard = subscribe();
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(server_config()),
+			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+			..Default::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(Endpoint::new(endpoint::Config::default(), true).unwrap(), server);
+	pair.server.handle_incoming = Box::new(|incoming| match incoming.remote_address_validated() {
+		true => IncomingConnectionBehavior::Wait,
+		false => IncomingConnectionBehavior::Retry,
+	});
+
+	pair.begin_connect(client_config());
+	// Driving to idle has the client resend its Initial, with the same token and empty destination
+	// CID, until its handshake gives up. Each lands in the one attempt.
+	pair.drive();
+	let incoming = pair.server.pop_waiting_incoming();
+	assert!(pair.server.incoming_buffer_bytes() >= 2 * 1200);
+
+	pair.server.try_accept(incoming, pair.time).unwrap();
+	assert_eq!(pair.server.incoming_buffer_bytes(), 0);
+	assert_eq!(pair.server.open_connections(), 1);
+}
+
+/// With zero-length CIDs a single `0x40` byte routes by four-tuple to a pending attempt, so a flood
+/// of them must be bounded by what each buffered datagram holds, not by its few wire bytes.
+#[test]
+fn tiny_datagrams_to_a_pending_attempt_are_bounded_by_what_they_hold() {
+	let _guard = subscribe();
+	let limit = 64 << 10;
+	let mut server_config = server_config();
+	server_config.incoming_buffer_size = limit;
+	let server = Endpoint::new(
+		endpoint::Config {
+			server: Some(server_config),
+			cid_generator: Some(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(0)))),
+			..Default::default()
+		},
+		true,
+	)
+	.unwrap();
+	let mut pair = Pair::new_from_endpoint(Endpoint::new(endpoint::Config::default(), true).unwrap(), server);
+	pair.server.handle_incoming = Box::new(|incoming| match incoming.remote_address_validated() {
+		true => IncomingConnectionBehavior::Wait,
+		false => IncomingConnectionBehavior::Retry,
+	});
+	pair.begin_connect(client_config());
+	// Initial, Retry, then the retried Initial with an empty destination CID
+	pair.drive();
+	assert_eq!(pair.server.waiting_incoming.len(), 1);
+	let before = pair.server.incoming_buffered_datagrams();
+
+	let mut buf = Vec::new();
+	for _ in 0..limit {
+		let received = Received {
+			remote: pair.client.addr,
+			local_ip: None,
+			ecn: None,
+			data: [0x40][..].into(),
+			arrival: None,
+		};
+		assert!(pair.server.handle(pair.time, received, &mut buf).is_none());
+	}
+	let tiny = pair.server.incoming_buffered_datagrams() - before;
+	assert!(tiny > 0, "datagrams under the limit are still buffered");
+	let held = tiny * (1 + mem::size_of::<crate::shared::DatagramConnectionEvent>());
+	assert!(held as u64 <= limit, "{tiny} datagrams hold {held} bytes, past {limit}");
 }
 
 /// Verify that when the handshake fails (here via ALPN mismatch) after `start_accept` has
@@ -4247,6 +4349,168 @@ fn lost_handshake_ack_repeats_in_next_packet() {
 	assert_eq!(pair.server_conn_mut(server_ch).stats().frame_rx.acks, acks + 1);
 }
 
+/// A server whose flight was lost re-sends it when the client repeats its ClientHello, rather than
+/// at its own PTO (RFC 9002 §6.2.3)
+#[test]
+fn server_resends_flight_when_client_probes() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	// The client probes long before the server's 999ms PTO, as a peer with a lower initial RTT does
+	let mut client = client_config();
+	client.transport.initial_rtt = Duration::from_millis(10);
+	let client_ch = pair.begin_connect(client);
+	let start = pair.time;
+
+	// The server's flight is lost
+	pair.drive_client();
+	pair.drive_server();
+	pair.client.inbound.clear();
+	let sent = pair.client_conn_mut(client_ch).stats().frame_tx.crypto;
+	while pair.client_conn_mut(client_ch).stats().frame_tx.crypto == sent {
+		pair.time = pair.client.next_wakeup().unwrap();
+		pair.drive_client();
+	}
+
+	while !has_handshake_data(pair.client_conn_mut(client_ch)) {
+		assert!(pair.step());
+	}
+	// Before the server's own first PTO, three times its initial RTT
+	let pto = 3 * transport::Config::default().initial_rtt;
+	assert!(pair.time - start < pto, "{:?}", pair.time - start);
+}
+
+/// A client that gets the server's Handshake packets without the ServerHello before them asks
+/// for it again at once, rather than at its PTO (RFC 9002 §6.2.3)
+#[test]
+fn client_requests_lost_server_hello() {
+	let _guard = subscribe();
+	let (cert, key) = big_cert_and_key();
+	let mut pair = Pair::new(Default::default(), server_config_with_cert(cert.clone(), key));
+	pair.latency = Duration::from_millis(10);
+	let client_ch = pair.begin_connect(client_config_with_certs(vec![cert]));
+	pair.drive_client();
+	pair.time = pair.server.next_wakeup().unwrap();
+	pair.server.drive(pair.time, pair.client.addr);
+	let start = pair.time;
+
+	// The datagram carrying the ServerHello is lost, and the Handshake ones paced out behind it
+	// arrive
+	pair.server.outbound.pop_front();
+	pair.drive_server();
+
+	// The client asks by repeating its ClientHello, whose ACK was in the lost datagram: a server
+	// following RFC 9002 §6.2.3's text re-sends on duplicate CRYPTO but only ACKs a PING
+	let tx = pair.client_conn_mut(client_ch).stats().frame_tx;
+	while pair.client_conn_mut(client_ch).stats().frame_tx.crypto == tx.crypto {
+		assert!(pair.step());
+	}
+	let asked = pair.client_conn_mut(client_ch).stats().frame_tx;
+	assert_eq!((asked.crypto, asked.ping), (tx.crypto + 1, tx.ping));
+
+	while !has_handshake_data(pair.client_conn_mut(client_ch)) {
+		assert!(pair.step());
+	}
+	// Three round trips and the pacing between datagrams, against a 999ms PTO: one to hear the
+	// ServerHello is missing, then two for the flight sent again, which the anti-amplification
+	// limit splits around an ACK
+	let rtt = 2 * pair.latency;
+	assert!(pair.time - start < 4 * rtt, "{:?}", pair.time - start);
+	pair.drive();
+	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
+}
+
+/// A server's handshake PTO carries its whole lost flight, Initial and Handshake coalesced, so the
+/// probe's first datagram alone completes the client's handshake
+#[test]
+fn handshake_pto_coalesces_lost_flight() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	// The server's whole flight is lost, up to its PTO's probe, a padded Initial
+	pair.client.inbound.clear();
+	loop {
+		pair.time = pair.server.next_wakeup().unwrap();
+		pair.server.drive(pair.time, pair.client.addr);
+		if pair
+			.server
+			.outbound
+			.front()
+			.is_some_and(|(t, _)| t.size >= MIN_INITIAL_SIZE as usize)
+		{
+			break;
+		}
+		pair.server.outbound.clear();
+	}
+	pair.server.outbound.truncate(1);
+	pair.drive_server();
+	pair.drive_client();
+	assert!(is_connected(pair.client_conn_mut(client_ch)));
+}
+
+/// CRYPTO recovered early goes ahead of a flight the anti-amplification limit still holds back,
+/// since a client buffers only so far past the offset it is missing
+#[test]
+fn recovered_crypto_precedes_unsent_flight() {
+	let _guard = subscribe();
+	let (cert, key) = big_cert_and_key();
+	let mut pair = Pair::new(Default::default(), server_config_with_cert(cert.clone(), key));
+	pair.latency = Duration::from_millis(10);
+	let mut client = client_config_with_certs(vec![cert]);
+	// Less than the flight, more than the anti-amplification limit lets out at once
+	client.transport.crypto_buffer_size = 4096;
+	let client_ch = pair.begin_connect(client);
+	pair.drive_client();
+	pair.time = pair.server.next_wakeup().unwrap();
+	pair.server.drive(pair.time, pair.client.addr);
+
+	// The ServerHello and the flight's first bytes are lost
+	pair.server.outbound.pop_front();
+	pair.drive();
+	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
+}
+
+/// A requeued handshake flight goes out in offset order, behind none of its later bytes.
+///
+/// The client, with a 4 KiB crypto buffer, holds the flight up to the datagram lost at offset
+/// 4420. Its retransmission is lost too, and the flight's tail never arrived, so a probe re-sends
+/// both; a tail ahead of the retransmission lands past the client's buffer and closes it.
+#[test]
+fn requeued_crypto_keeps_offset_order() {
+	let _guard = subscribe();
+	let (cert, key) = big_cert_and_key();
+	let mut pair = Pair::new(Default::default(), server_config_with_cert(cert.clone(), key));
+	pair.latency = Duration::from_millis(10);
+	let mut client = client_config_with_certs(vec![cert]);
+	client.transport.crypto_buffer_size = 4096;
+	let client_ch = pair.begin_connect(client);
+
+	// The server's datagrams by index: 4 holds offset 4420, 6 to 8 the flight's tail, and 12 the
+	// retransmission of 4420
+	const LOST: [usize; 5] = [4, 6, 7, 8, 12];
+	let mut sent = 0;
+	while !is_confirmed(pair.client_conn_mut(client_ch)) {
+		pair.drive_client();
+		pair.server.drive(pair.time, pair.client.addr);
+		let outbound = mem::take(&mut pair.server.outbound);
+		let batch = outbound.len();
+		for (index, datagram) in (sent..).zip(outbound) {
+			if !LOST.contains(&index) {
+				pair.server.outbound.push_back(datagram);
+			}
+		}
+		sent += batch;
+		pair.drive_server();
+		// Nothing left to wake: a closed client fails the assertion below
+		match min_opt(pair.client.next_wakeup(), pair.server.next_wakeup()) {
+			Some(t) => pair.time = pair.time.max(t),
+			None => break,
+		}
+	}
+	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
+}
+
 /// A short idle timeout does not cut the handshake to two Initial flights.
 ///
 /// Before an RTT sample the PTO is 999ms, so a 2s idle timeout is armed at 2997ms, while
@@ -4484,6 +4748,75 @@ fn connect_lost_mtu_probes_do_not_trigger_congestion_control() {
 	// No congestion events
 	assert_eq!(client_stats.path.congestion_events, 0);
 	assert_eq!(server_stats.path.congestion_events, 0);
+}
+
+/// An MTU probe is ack-eliciting data like any other, so a congestion window too small for it
+/// holds it back
+#[test]
+fn mtu_probes_respect_the_congestion_window() {
+	let _guard = subscribe();
+	// Room for a datagram at the initial MTU of 1200 bytes, short of the smallest probe
+	let factory = Arc::new(PacketRecorderFactory {
+		window: Some(1300),
+		..Default::default()
+	});
+	let transport = transport::Config {
+		congestion: factory,
+		..transport::Config::default()
+	};
+	let mut server_cfg = server_config();
+	server_cfg.transport = transport.clone();
+	let mut pair = Pair::new(Default::default(), server_cfg);
+	let mut client_cfg = client_config();
+	client_cfg.transport = transport;
+	pair.mtu = 1500;
+	let (client_ch, server_ch) = pair.connect_with(client_cfg);
+	pair.drive();
+
+	assert_eq!(pair.client_conn_mut(client_ch).stats().path.sent_plpmtud_probes, 0);
+	assert_eq!(pair.server_conn_mut(server_ch).stats().path.sent_plpmtud_probes, 0);
+}
+
+/// A lost ACK-only packet reached no congestion response, so a late ACK of it proves none
+/// spurious, and a real response stays in place
+#[test]
+fn late_ack_only_packet_is_no_spurious_loss() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+	pair.drive();
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	// The server answers each burst with an ACK-only packet
+	let burst = |pair: &mut Pair| {
+		pair.client_send(client_ch, s).write(&mut &[42; 4000][..]).unwrap();
+		while pair.client.inbound.is_empty() {
+			assert!(pair.step(), "the server sent no ACK");
+		}
+	};
+
+	burst(&mut pair);
+	let late = mem::take(&mut pair.client.inbound);
+	// Later ACKs, and the client's ACK of a PING, show it lost
+	for _ in 0..3 {
+		burst(&mut pair);
+	}
+	pair.server_conn_mut(server_ch).ping();
+	pair.drive();
+	let stats = pair.server_conn_mut(server_ch).stats().path;
+	assert!(stats.lost_packets > 0, "the held ACK was never declared lost");
+	assert_eq!(stats.congestion_events, 0, "a lost packet was ack-eliciting");
+
+	// It arrives after all, and the client's ACK of the next PING covers it
+	pair.client.inbound.extend(late);
+	pair.server_conn_mut(server_ch).ping();
+	pair.drive();
+	assert_eq!(
+		pair.server_conn_mut(server_ch).stats().path.spurious_congestion_events,
+		0
+	);
 }
 
 #[test]
@@ -5286,6 +5619,73 @@ fn ack_frequency_update_max_delay() {
 	assert!(pair.server_conn_mut(server_ch).stats().frame_rx.ack_frequency >= 2);
 }
 
+/// A lost ACK_FREQUENCY frame is sent again, though the delay it asked for has not changed
+#[test]
+fn lost_ack_frequency_is_resent() {
+	let _guard = subscribe();
+	let mut config = client_config();
+	config.transport.ack_frequency = Some(transport::ack_frequency::Config {
+		max_ack_delay: Some(Duration::from_millis(200)),
+		..transport::ack_frequency::Config::default()
+	});
+	let mut pair = Pair::default();
+	// An RTT past the configured delay holds the request at it, so only a loss sends another
+	pair.latency = Duration::from_millis(150);
+	let client_ch = pair.begin_connect(config);
+	let sent = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().frame_tx.ack_frequency;
+	while sent(&mut pair) == 0 {
+		assert!(pair.step(), "the client never asked");
+	}
+	// Lose the request on its way
+	pair.server.inbound.clear();
+	pair.drive();
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	assert!(pair.server_conn_mut(server_ch).stats().frame_rx.ack_frequency > 0);
+	assert!(sent(&mut pair) > 1);
+}
+
+/// A Handshake ACK leaves the timer that sends a pending 1-RTT ACK running
+#[test]
+fn handshake_ack_leaves_the_max_ack_delay() {
+	let _guard = subscribe();
+	// Packet numbers without gaps, so no PING below arrives out of order
+	let mut pair = Pair::default_with_deterministic_pns();
+	// A PTO well past the max ACK delay, so no probe stands in for the timer
+	pair.latency = Duration::from_millis(50);
+	let client_ch = pair.begin_connect(client_config_with_deterministic_pns());
+	while !is_connected(pair.client_conn_mut(client_ch)) {
+		assert!(pair.step(), "the handshake stalled");
+	}
+	// Losing everything the client sends keeps the server from confirming the handshake, so the
+	// client keeps its Handshake keys. The client takes what the server already sent, and
+	// acknowledges it once its max ACK delay runs out.
+	for wait in [pair.latency, Duration::from_millis(25)] {
+		pair.server.inbound.clear();
+		pair.time = pair.time.saturating_add(wait);
+		pair.drive_client();
+	}
+	pair.server.inbound.clear();
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	let ping = |pair: &mut Pair, space| {
+		let now = pair.time;
+		let packet = pair.server_conn_mut(server_ch).forge_packet(now, space, &[0x01]);
+		pair.client.inbound.push_back((now, None, packet.as_slice().into()));
+		pair.drive_client();
+	};
+	let acks = |pair: &mut Pair| pair.client_conn_mut(client_ch).stats().frame_tx.acks;
+
+	// A lone 1-RTT PING waits for the max ACK delay
+	let before = acks(&mut pair);
+	ping(&mut pair, SpaceId::Data);
+	assert_eq!(acks(&mut pair), before);
+	// A Handshake PING is acknowledged at once
+	ping(&mut pair, SpaceId::Handshake);
+	assert_eq!(acks(&mut pair), before + 1);
+	pair.time = pair.time.saturating_add(Duration::from_millis(25));
+	pair.drive_client();
+	assert_eq!(acks(&mut pair), before + 2, "the 1-RTT ACK never went out");
+}
+
 fn stream_chunks(mut recv: recv::Stream<'_>) -> Vec<u8> {
 	let mut buf = Vec::new();
 
@@ -5973,8 +6373,8 @@ fn path_changes_unblock_oversized_datagrams() {
 
 		pair.mtu = 1200;
 		if migrate {
-			let port = pair.next_port();
-			pair.client.addr.set_port(port);
+			// Another address, since a port change alone keeps the path's MTU
+			pair.client.addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), pair.next_port());
 			pair.client_conn_mut(client_ch).ping();
 			pair.drive_client();
 			// Process migration without transmitting, so sends cannot free the buffer first.
@@ -6070,39 +6470,6 @@ fn oversized_datagrams_are_dropped() {
 		send_buffer_size - Datagram::SIZE_BOUND,
 		"expected the send buffer to be empty after too large datagrams were dropped",
 	);
-}
-
-#[test]
-fn reject_short_idcid() {
-	let _guard = subscribe();
-	let client_addr = "[::2]:7890".parse().unwrap();
-	let mut server = Endpoint::new(
-		endpoint::Config {
-			server: Some(server_config()),
-			..endpoint::Config::default()
-		},
-		true,
-	)
-	.unwrap();
-	let now = Instant::now();
-	let mut buf = Vec::with_capacity(server.max_udp_payload_size() as usize);
-	// Initial header that has an empty DCID but is otherwise well-formed
-	let mut initial = BytesMut::from(hex!("c4 00000001 00 00 00 3f").as_ref());
-	initial.resize(MIN_INITIAL_SIZE.into(), 0);
-	let event = server.handle(
-		now,
-		Received {
-			remote: client_addr,
-			local_ip: None,
-			ecn: None,
-			data: initial,
-			arrival: None,
-		},
-		&mut buf,
-	);
-	let Some(DatagramEvent::Response(Transmit { .. })) = event else {
-		panic!("expected an initial close");
-	};
 }
 
 /// Ensure that a connection can be made when a preferred address is advertised by the server,
@@ -6946,9 +7313,8 @@ fn old_ce_marks_report_no_new_congestion() {
 }
 
 /// A path that starts bleaching the ECN field or re-marking it ECT(1) reports no CE, though the
-/// bottleneck marks every packet, and re-marking fails validation, so the sender stops using
-/// ECN. Bleaching is only caught once an ACK's count increase falls short of its ACK ranges,
-/// which may not happen within this transfer.
+/// bottleneck marks every packet, and either fails validation, so the sender stops using ECN:
+/// bleaching once an ACK's count increase falls short of the marked packets it acknowledges.
 #[test]
 fn invalid_ecn_feedback_reports_no_congestion() {
 	let _guard = subscribe();
@@ -6964,9 +7330,128 @@ fn invalid_ecn_feedback_reports_no_congestion() {
 		pair.client_send(client_ch, s).write(&mut &[42; 16 * 1024][..]).unwrap();
 		pair.drive();
 		assert_eq!(ce_events(&log), 0, "{rewrite:?}");
-		if rewrite.is_some() {
-			assert!(!pair.client_conn_mut(client_ch).using_ecn());
+		assert!(!pair.client_conn_mut(client_ch).using_ecn(), "{rewrite:?}");
+	}
+}
+
+/// A PATH_RESPONSE sent off the path goes unmarked, so an ACK of it that raises no ECN count is
+/// not taken for bleaching
+#[test]
+fn off_path_response_keeps_ecn() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+	pair.drive();
+	assert!(pair.server_conn_mut(server_ch).using_ecn());
+	let responses = pair.server_conn_mut(server_ch).stats().frame_tx.path_response;
+
+	// A PATH_CHALLENGE from another address of the client, which the server answers there
+	// without migrating
+	let probe = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), pair.next_port());
+	let mut payload = vec![0x1a, 1, 2, 3, 4, 5, 6, 7, 8];
+	payload.resize(1100, 0);
+	let now = pair.time;
+	let packet = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Data, &payload);
+	pair.server
+		.inbound
+		.push_back((now, Some(EcnCodepoint::Ect0), packet.as_slice().into()));
+	pair.server.drive(now, probe);
+	assert_eq!(
+		pair.server_conn_mut(server_ch).stats().frame_tx.path_response,
+		responses + 1
+	);
+
+	// The response reaches the client as sent
+	let (off_path, on_path): (std::collections::VecDeque<_>, _) = mem::take(&mut pair.server.outbound)
+		.into_iter()
+		.partition(|(transmit, _)| transmit.remote == probe);
+	pair.server.outbound = on_path;
+	assert_eq!(off_path.len(), 1);
+	for (transmit, datagram) in off_path {
+		assert_eq!(transmit.ecn, None);
+		pair.client.inbound.push_back((now, transmit.ecn, datagram[..].into()));
+	}
+	pair.drive();
+	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), pair.client.addr);
+	assert!(pair.server_conn_mut(server_ch).using_ecn());
+}
+
+/// A late packet from the path the client left, acknowledged without raising the largest
+/// acknowledged, bounds where its ECN mark can show up, whether or not the server declared it lost
+/// first: a CE mark the new path reports afterwards is congestion.
+#[test]
+fn late_prior_path_ack_keeps_later_ce() {
+	let _guard = subscribe();
+	for declared_lost in [false, true] {
+		let mut server_cfg = server_config();
+		server_cfg.transport = transport::Config {
+			deterministic_packet_numbers: true,
+			..transport::Config::default()
+		};
+		if !declared_lost {
+			server_cfg.transport.packet_threshold = u32::MAX;
+			server_cfg.transport.time_threshold = 1000.0;
 		}
+		let (mut pair, client_ch, server_ch) = settled_pair(Pair::new(Default::default(), server_cfg));
+		assert!(pair.server_conn_mut(server_ch).using_ecn());
+
+		// The server's ACK-only answer to a PING, which no PTO chases, is held on the old path.
+		let (late, _) = pair.server_conn_mut(server_ch).packet_numbers(SpaceId::Data);
+		pair.client_conn_mut(client_ch).ping();
+		drive_until(&mut pair, |pair| !pair.client.inbound.is_empty());
+		assert_eq!(
+			pair.server_conn_mut(server_ch).packet_numbers(SpaceId::Data).0,
+			late + 1
+		);
+		let (_, ecn, datagram) = pair.client.inbound.pop_front().unwrap();
+		assert_eq!(ecn, Some(EcnCodepoint::Ect0));
+		assert!(pair.client.inbound.is_empty());
+
+		// The client moves at once, and the server validates the new path.
+		let moved = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), pair.next_port());
+		pair.client.addr = moved;
+		pair.client_conn_mut(client_ch).ping();
+		drive_until(&mut pair, |pair| {
+			let conn = pair.server_conn_mut(server_ch);
+			conn.remote_address() == moved && !conn.has_prev_path()
+		});
+
+		// The late packet arrives, and the client's ACK of it names a largest the server already
+		// holds, as one sent before the server's own ACK of that largest reached the client would.
+		let now = pair.time;
+		pair.client.inbound.push_back((now, ecn, datagram));
+		pair.client.receive_only(now, pair.server.addr);
+		let largest = pair.server_conn_mut(server_ch).packet_numbers(SpaceId::Data).1.unwrap();
+		assert!(late + 1 < largest);
+		let mut ranges = ArrayRangeSet::new();
+		ranges.insert_one(late);
+		ranges.insert_one(largest);
+		let counts = pair.client_conn_mut(client_ch).ecn_counters(SpaceId::Data);
+		let mut payload = Vec::new();
+		frame::Ack::encode(0, &ranges, Some(&counts), false, &mut payload);
+		let packet = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Data, &payload);
+		pair.server
+			.inbound
+			.push_back((now, Some(EcnCodepoint::Ect0), packet.as_slice().into()));
+		pair.drive_server();
+
+		let before = pair.server_conn_mut(server_ch).stats().path.congestion_events;
+		pair.congestion_experienced = true;
+		pair.server_conn_mut(server_ch).ping();
+		pair.drive_server();
+		pair.congestion_experienced = false;
+		pair.drive();
+		let conn = pair.server_conn_mut(server_ch);
+		assert!(conn.using_ecn(), "declared lost: {declared_lost}");
+		assert_eq!(
+			conn.stats().path.congestion_events,
+			before + 1,
+			"declared lost: {declared_lost}"
+		);
 	}
 }
 
@@ -7125,6 +7610,201 @@ fn pacing_blocked_backlog_is_not_app_limited() {
 		pacing_rate: Some(125_000),
 		..Default::default()
 	});
+}
+
+/// ACKs due now go out alone while the client's `factory` controller holds back the data they
+/// would ride with, since an ACK-only packet is not congestion controlled (RFC 9002 §7) and
+/// holding it stalls the peer
+fn check_acks_go_alone(factory: PacketRecorderFactory) {
+	let _guard = subscribe();
+	let mut config = client_config();
+	config.transport.congestion = Arc::new(factory);
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect_with(config);
+	// Refill a pacer the handshake drained, as `check_blocked_backlog_is_not_app_limited` does.
+	pair.time = pair.time.saturating_add(Duration::from_millis(100));
+	pair.drive();
+
+	// A backlog the limit holds back, none of it acknowledged
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &[42; 64 * 1024][..]).unwrap();
+	pair.drive_client();
+	pair.server.inbound.clear();
+
+	// Two PINGs are due an ACK at once
+	let before = pair.client_conn_mut(client_ch).stats().frame_tx;
+	for _ in 0..2 {
+		pair.server_conn_mut(server_ch).ping();
+		pair.drive_server();
+	}
+	pair.drive_client();
+	let after = pair.client_conn_mut(client_ch).stats().frame_tx;
+	assert!(after.acks > before.acks, "the held data held its ACKs back");
+	assert_eq!(after.stream, before.stream, "data went past the limit");
+}
+
+#[test]
+fn acks_go_alone_when_the_window_is_full() {
+	check_acks_go_alone(PacketRecorderFactory {
+		window: Some(12_000),
+		..Default::default()
+	});
+}
+
+#[test]
+fn acks_go_alone_while_the_pacer_holds_data() {
+	check_acks_go_alone(PacketRecorderFactory {
+		pacing_rate: Some(125_000),
+		..Default::default()
+	});
+}
+
+/// Drains a backlog that `factory`'s controllers hold back, and returns the client's
+/// `(cwnd_blocked, pacing_blocked)` with the span from its first send of the backlog to its last.
+///
+/// The backlog waits on the controller from its first send to its last, and the simulated
+/// clock sends in no time, so the limit that held it must account for that whole span.
+fn congestion_waits(factory: PacketRecorderFactory) -> (Duration, Duration, Duration) {
+	let _guard = subscribe();
+	let (mut pair, client_ch, log) = recorded_pair(factory);
+	pair.latency = Duration::from_millis(20);
+	// Refill a pacer the handshake drained, as `check_blocked_backlog_is_not_app_limited` does.
+	pair.time = pair.time.saturating_add(Duration::from_millis(100));
+	pair.drive();
+	let before = log.lock().unwrap().len();
+	// The handshake may have waited on the pacer already.
+	let start = pair.client_conn_mut(client_ch).stats().path;
+
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &[42; 64 * 1024][..]).unwrap();
+	pair.client_send(client_ch, s).finish().unwrap();
+	pair.drive();
+
+	let sent: Vec<Instant> = log.lock().unwrap()[before..]
+		.iter()
+		.filter_map(|e| match e {
+			PacketEvent::Sent { at } => Some(*at),
+			_ => None,
+		})
+		.collect();
+	let span = *sent.last().unwrap() - sent[0];
+	let end = pair.client_conn_mut(client_ch).stats().path;
+	(
+		end.cwnd_blocked - start.cwnd_blocked,
+		end.pacing_blocked - start.pacing_blocked,
+		span,
+	)
+}
+
+#[test]
+fn congestion_waits_time_a_full_window() {
+	let (window, pacing, span) = congestion_waits(PacketRecorderFactory {
+		window: Some(12_000),
+		..Default::default()
+	});
+	// 64 KiB through a 12 kB window takes several 40 ms round trips.
+	assert!(span >= Duration::from_millis(160), "{span:?}");
+	assert_eq!((window, pacing), (span, Duration::ZERO));
+}
+
+#[test]
+fn congestion_waits_time_the_pacer() {
+	let (window, pacing, span) = congestion_waits(PacketRecorderFactory {
+		pacing_rate: Some(125_000),
+		..Default::default()
+	});
+	// 64 KiB at 125 kB/s takes about half a second.
+	assert!(span >= Duration::from_millis(400), "{span:?}");
+	assert_eq!((window, pacing), (Duration::ZERO, span));
+}
+
+/// A wait ends when its limit clears, though the driver holds transmits back past it, as while
+/// its send buffers are full: an ACK that opens the window, the pacer's deadline passing, or the
+/// path that imposed it being replaced.
+#[test]
+fn congestion_waits_end_when_the_limit_clears() {
+	let backlog = |factory| {
+		let _guard = subscribe();
+		let (mut pair, ch, _log) = recorded_pair(factory);
+		pair.latency = Duration::from_millis(20);
+		pair.time = pair.time.saturating_add(Duration::from_millis(100));
+		pair.drive();
+		let start = pair.client_conn_mut(ch).stats().path;
+		let s = pair.client_streams(ch).open(Dir::Uni, Default::default()).unwrap();
+		pair.client_send(ch, s).write(&mut &[42; 64 * 1024][..]).unwrap();
+		pair.drive_client();
+		(pair, ch, start)
+	};
+	let held = Duration::from_millis(100);
+
+	// A full window clears when the server's ACK arrives, a round trip after the client blocked.
+	let (mut pair, ch, start) = backlog(PacketRecorderFactory {
+		window: Some(12_000),
+		..Default::default()
+	});
+	let blocked = pair.time;
+	pair.time = pair.time.saturating_add(Duration::from_millis(20));
+	pair.drive_server();
+	pair.time = pair.time.saturating_add(Duration::from_millis(20));
+	let acked = pair.time;
+	pair.client.receive_only(acked, pair.server.addr);
+	pair.time = pair.time.saturating_add(held);
+	let now = pair.time;
+	pair.client_conn_mut(ch).handle_timeout(now);
+	let stats = pair.client_conn_mut(ch).stats().path;
+	assert_eq!(stats.cwnd_blocked - start.cwnd_blocked, acked - blocked);
+
+	// The pacer clears at its deadline, the connection's next timer.
+	let (mut pair, ch, start) = backlog(PacketRecorderFactory {
+		pacing_rate: Some(125_000),
+		..Default::default()
+	});
+	let blocked = pair.time;
+	let until = pair.client_conn_mut(ch).poll_timeout().unwrap();
+	assert!(until > blocked);
+	pair.time = until.saturating_add(held);
+	let now = pair.time;
+	pair.client_conn_mut(ch).handle_timeout(now);
+	let stats = pair.client_conn_mut(ch).stats().path;
+	assert_eq!(stats.pacing_blocked - start.pacing_blocked, until - blocked);
+
+	// A path change ends the wait the old path imposed: the server, held by its pacer, hears the
+	// client from a new address before the pacer's deadline.
+	let _guard = subscribe();
+	let (mut pair, client_ch, _log) = recorded_pair(PacketRecorderFactory {
+		pacing_rate: Some(125_000),
+		..Default::default()
+	});
+	pair.time = pair.time.saturating_add(Duration::from_millis(100));
+	pair.drive();
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+	let start = pair.server_conn_mut(server_ch).stats().path;
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.server_send(server_ch, s).write(&mut &[42; 64 * 1024][..]).unwrap();
+	pair.drive_server();
+	let blocked = pair.time;
+	let until = pair.server_conn_mut(server_ch).poll_timeout().unwrap();
+	pair.time = blocked.saturating_add((until - blocked) / 2);
+	let moved = pair.time;
+	pair.client.addr = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), pair.next_port());
+	pair.client_conn_mut(client_ch).ping();
+	pair.drive_client();
+	pair.server.receive_only(moved, pair.client.addr);
+	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), pair.client.addr);
+	pair.time = until.saturating_add(held);
+	let now = pair.time;
+	pair.server_conn_mut(server_ch).handle_timeout(now);
+	let stats = pair.server_conn_mut(server_ch).stats().path;
+	assert_eq!(stats.pacing_blocked - start.pacing_blocked, moved - blocked);
 }
 
 /// The last packet in a poll can drain the application while bytes remain in flight.

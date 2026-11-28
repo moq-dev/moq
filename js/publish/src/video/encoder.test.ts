@@ -11,6 +11,11 @@ import { Estimator, Order } from "../order";
 import { Slot } from "../publication";
 import { type Config, Encoder } from "./encoder";
 
+// A live join reaching `ms` back, whose groups stay wanted that long.
+const within = (ms: number): Moq.Track.Subscription => ({
+	ranges: [{ start: { live: { min: Duration.millis(ms), max: Duration.millis(ms) } } }],
+});
+
 // A probe chunk's bytes: an Annex B start code, which the probe requires of H.264 and HEVC.
 const ANNEX_B = { byteLength: 4, copyTo: (dest: Uint8Array) => dest.set([0, 0, 0, 1]) };
 
@@ -1574,7 +1579,7 @@ test.each(["off", "all"] as const)(
 			await recording.send(150);
 			expect(recording.keys).toEqual(onDemand ? [] : [0, 100]);
 
-			late = net.track("video").subscribe({ delay: { max: Duration.millis(10_000) } });
+			late = net.track("video").subscribe(within(10_000));
 			await settle();
 			expect(encoder.out.active.peek()).toBe(true);
 			await recording.send(200);
@@ -1777,7 +1782,7 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		const net = broadcast.net.peek();
 		if (!net) throw new Error("expected network broadcast");
 		announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
-		const epoch = announced?.active.peek()?.instance;
+		const epoch = announced?.active.peek()?.identity;
 		const sibling = broadcast.video("video/sd");
 		sibling.config.set({ codec: "avc1.640028", container: { kind: "legacy" } });
 		await flush();
@@ -1802,7 +1807,7 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		expect((await catalog.latest())?.value.video?.renditions["video/hd"]?.enabled).toBe(false);
 		expect(encoder.out.active.peek()).toBe(false);
 		expect(broadcast.net.peek()).toBe(net);
-		expect(announced?.active.peek()?.instance).toBe(epoch);
+		expect(announced?.active.peek()?.identity).toBe(epoch);
 		expect(siblingTrack.closed.peek()).toBeUndefined();
 		expect(siblingTrack.appendGroup(Moq.Time.Timestamp.fromMicros(1)).start).toBe(1n);
 		const instances = FakeVideoEncoder.instances.length;
@@ -1846,7 +1851,7 @@ test("a failed video encoder disables only its rendition and recovers on a fresh
 		expect(encoder.out.active.peek()).toBe(true);
 		expect(recovered.closed.peek()).toBeUndefined();
 		expect(broadcast.net.peek()).toBe(net);
-		expect(announced?.active.peek()?.instance).toBe(epoch);
+		expect(announced?.active.peek()?.identity).toBe(epoch);
 		expect(siblingTrack.appendGroup(Moq.Time.Timestamp.fromMicros(2)).start).toBe(2n);
 	} finally {
 		subscriber?.close();

@@ -1,11 +1,10 @@
-import type * as Instance from "../instance.ts";
+import type * as Identity from "../identity.ts";
 import * as Path from "../path.ts";
 import type { Reader, Writer } from "../stream.ts";
-import * as Duration from "./duration.ts";
-import { decodeNode, decodePin, encodeNode, encodePin } from "./instance.ts";
+import { decodeNode, decodePin, encodeNode, encodePin } from "./identity.ts";
 import * as Message from "./message.ts";
 import { fromWire, toWire } from "./priority.ts";
-import { hasFetchMaxDelay, hasFrameBounds, Version } from "./version.ts";
+import { hasFrameBounds, Version } from "./version.ts";
 
 function guardFetch(version: Version) {
 	switch (version) {
@@ -19,12 +18,10 @@ function guardFetch(version: Version) {
 
 export class Fetch {
 	broadcast: Path.Valid;
-	/** The publisher instance the subscriber expects. Lite-07+. */
-	instance?: Instance.Valid;
+	/** The publisher identity the subscriber expects. Lite-07+. */
+	identity?: Identity.Valid;
 	track: string;
 	priority: number;
-	/** Reader freshness budget in whole milliseconds. Lite-07+ only; omission leaves the publisher's max age as the only bound. */
-	maxDelay?: number;
 	group: bigint;
 
 	/** Index of the first frame to return; 0 is the start of the group. Lite-06+. */
@@ -38,28 +35,25 @@ export class Fetch {
 
 	constructor({
 		broadcast,
-		instance,
+		identity,
 		track,
 		priority,
-		maxDelay,
 		group,
 		startFrame = 0,
 		endFrame,
 	}: {
 		broadcast: Path.Valid;
-		instance?: Instance.Valid;
+		identity?: Identity.Valid;
 		track: string;
 		priority: number;
-		maxDelay?: number;
 		group: bigint;
 		startFrame?: number;
 		endFrame?: number;
 	}) {
 		this.broadcast = broadcast;
-		this.instance = instance;
+		this.identity = identity;
 		this.track = track;
 		this.priority = priority;
-		this.maxDelay = maxDelay;
 		this.group = group;
 		this.startFrame = startFrame;
 		this.endFrame = endFrame;
@@ -67,12 +61,10 @@ export class Fetch {
 
 	async #encode(w: Writer, version: Version) {
 		await w.string(Path.encode(this.broadcast));
-		await encodePin(w, version, this.instance);
+		await encodePin(w, version, this.identity);
 		await encodeNode(w, version);
 		await w.string(this.track);
 		await w.u8(toWire(this.priority));
-		if (hasFetchMaxDelay(version)) await Duration.encodeOptional(w, this.maxDelay);
-		else if (this.maxDelay !== undefined) throw new Error("fetch maxDelay not supported for this version");
 		await w.u62(this.group);
 
 		if (hasFrameBounds(version)) {
@@ -86,15 +78,14 @@ export class Fetch {
 
 	static async #decode(r: Reader, version: Version): Promise<Fetch> {
 		const broadcast = Path.decode(await r.string());
-		const instance = await decodePin(r, version);
+		const identity = await decodePin(r, version);
 		await decodeNode(r, version);
 		const track = await r.string();
 		const priority = fromWire(await r.u8());
-		const maxDelay = hasFetchMaxDelay(version) ? await Duration.decodeOptional(r) : undefined;
 		const group = await r.u62();
 
 		if (!hasFrameBounds(version)) {
-			return new Fetch({ broadcast, instance, track, priority, maxDelay, group });
+			return new Fetch({ broadcast, identity, track, priority, group });
 		}
 
 		const startFrame = await r.u53();
@@ -105,10 +96,9 @@ export class Fetch {
 
 		return new Fetch({
 			broadcast,
-			instance,
+			identity,
 			track,
 			priority,
-			maxDelay,
 			group,
 			startFrame,
 			endFrame: endFrame > 0 ? endFrame - 1 : undefined,

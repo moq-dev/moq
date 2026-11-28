@@ -36,9 +36,8 @@ a node that says it carries a broadcast). What stands and what goes:
 - ✅ A pull moves to a cheaper warm copy only from a reader ranked below its
   own: ranked readers, which a TLA+ model shows settle (maintainer,
   2026-11-17, [moq-dev/moq#8986](https://github.com/moq-dev/moq/pull/8986);
-  rejected: settled pulls). Its wire joins lite-07 only if the port is
-  ready when the cut's other blockers clear (maintainer, 2026-11-19);
-  otherwise it lands in the first wip version after the cut. The port is
+  rejected: settled pulls). Its wire targets the first wip version after the
+  lite-07 cut (decided 2026-11-20, superseding 2026-11-19). The port is
   measured and not yet built, pending the maintainer (the coordinating
   session, under the maintainer's delegation, 2026-11-19).
 - The non-goal of "one copy across a multi-hop sparse overlay rather than
@@ -58,6 +57,12 @@ The earlier Plan, items 1 to 14 (2026-11-08 to 2026-11-14), is in
   ([moq-dev/moq#8732](https://github.com/moq-dev/moq/pull/8732)). The
   maintainer stripped its wire from lite-07 on 2026-11-14
   ([moq-dev/moq#8840](https://github.com/moq-dev/moq/pull/8840)).
+
+Load spreading among equal-cost routes is this quest's to deliver (maintainer,
+2026-11-22, on [moq-dev/moq#9404](https://github.com/moq-dev/moq/pull/9404)):
+a relay keeps the cold route in use on a tie, so its first pick goes by
+arrival, not by a hash that spreads paths; warm pulls are what keep warm
+subscriptions off cold routes and spread readers within a region.
 
 This README's own work, once its child lands:
 

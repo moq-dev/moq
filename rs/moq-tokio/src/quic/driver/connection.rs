@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 use tracing::{Instrument, Span, debug_span};
 
 use crate::quic::driver::{
-	ConnectionEvent, Duration, Instant, VarInt, mutex::Mutex, recv, runtime::Slot, send, udp_transmit,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, events, mutex::Mutex, recv, runtime::Slot, send,
+	udp_transmit,
 };
 use moq_congestion::Controller;
 pub use moq_quic::connection::{Error, Stats};
@@ -48,7 +49,7 @@ impl Connecting {
 		handle: ConnectionHandle,
 		conn: moq_quic::connection::Connection,
 		endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-		conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+		conn_events: events::Receiver,
 		slot: Arc<Slot>,
 		runtime: &crate::runtime::Spawner,
 	) -> Self {
@@ -197,15 +198,7 @@ impl Future for ConnectionDriver {
 		conn.forward_endpoint_events();
 
 		// Every datagram sent or received passes through this poll.
-		{
-			let stats = conn.inner.stats();
-			this.conn.shared.wire.set_sent_bytes(stats.udp_tx.bytes);
-			this.conn.shared.wire.set_received_bytes(stats.udp_rx.bytes);
-			let credit = stats.send_credit;
-			this.conn.shared.wire.set_credit_stalls(credit.stalls, credit.stalled);
-			let held = stats.credit.held;
-			this.conn.shared.wire.set_credit_held(held.readers, held.evicted);
-		}
+		record(&this.conn.shared.wire, &conn.inner.stats());
 
 		// A local close still reaches a driver whose socket holds output back, which skips
 		// `poll_transmit` and so parks nothing there, to re-arm the timer for its closing
@@ -339,6 +332,27 @@ impl Connection {
 	pub fn poll_accept_bi(&self, waiter: &kio::Waiter) -> Poll<Result<(send::Stream, recv::Stream), Error>> {
 		let (conn, id) = ready!(poll_accept(waiter, &self.0, Dir::Bi))?;
 		Poll::Ready(Ok((send::Stream::new(conn.clone(), id), recv::Stream::new(conn, id))))
+	}
+
+	/// Ask the peer to end every stream it may still send on, except `keep`, and wait until it
+	/// has, as [`moq_quic::connection::Connection::poll_quiesce`] does.
+	pub(crate) fn poll_quiesce(
+		&self,
+		waiter: &kio::Waiter,
+		code: VarInt,
+		keep: &[StreamId],
+	) -> Poll<Result<(), Error>> {
+		let mut state = self.0.state.lock();
+		match ready!(state.inner.poll_quiesce(waiter, code, keep)) {
+			Ok(()) => Poll::Ready(Ok(())),
+			Err(err) => Poll::Ready(Err(state.lost_as(err))),
+		}
+	}
+
+	/// Give up a quiesce that is not ready, as
+	/// [`moq_quic::connection::Connection::abandon_quiesce`] does.
+	pub(crate) fn abandon_quiesce(&self, code: VarInt, keep: &[StreamId]) {
+		self.0.state.lock().inner.abandon_quiesce(code, keep);
 	}
 
 	/// Receive an application datagram
@@ -489,6 +503,12 @@ impl Connection {
 		self.0.state.lock().inner.stats()
 	}
 
+	/// Whether a reset still delivers its prefix to the peer's reader: the peer accepts
+	/// RESET_STREAM_AT.
+	pub(crate) fn reset_stream_at(&self) -> bool {
+		self.0.state.lock().inner.reset_stream_at()
+	}
+
 	/// The receive windows now in force: the connection's, and the most one stream holds.
 	pub(crate) fn receive_window(&self) -> moq_net::transport::ReceiveWindow {
 		let state = self.0.state.lock();
@@ -551,6 +571,16 @@ impl Connection {
 	/// See [`moq_quic::connection::Connection::set_limits`]
 	pub fn set_limits(&self, limits: moq_quic::Limits) -> Result<(), moq_quic::LimitsError> {
 		self.0.state.lock().inner.set_limits(limits)
+	}
+
+	/// See [`moq_quic::connection::Connection::set_keep_alive`]
+	pub fn set_keep_alive(&self, keep_alive: moq_quic::KeepAlive) -> Result<(), moq_quic::KeepAliveError> {
+		self.0.state.lock().inner.set_keep_alive(keep_alive)
+	}
+
+	/// See [`moq_quic::connection::Connection::poll_stale`]
+	pub fn poll_stale(&self, waiter: &kio::Waiter, stale: bool) -> Poll<bool> {
+		self.0.state.lock().inner.poll_stale(waiter, stale)
 	}
 }
 
@@ -648,7 +678,7 @@ pub(crate) struct State {
 	handle: ConnectionHandle,
 	timer: Option<kio::clock::Sleep>,
 	timer_deadline: Option<Instant>,
-	conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+	conn_events: events::Receiver,
 	endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
 	/// The terminal error [`Connection::poll_closed`] reports, set once by the driver: moq-quic's
 	/// reason, once any CONNECTION_CLOSE it owes is on the socket, or why the driver stopped,
@@ -671,7 +701,7 @@ impl State {
 		inner: moq_quic::connection::Connection,
 		handle: ConnectionHandle,
 		endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-		conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+		conn_events: events::Receiver,
 		slot: Arc<Slot>,
 	) -> Self {
 		Self {
@@ -761,7 +791,9 @@ impl State {
 
 	/// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
 	fn process_conn_events(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
-		loop {
+		// A backlog the endpoint keeps refilling must not hold this worker (and the connection
+		// lock) from the timer, the socket, and other tasks, as tokio's channel budget kept it.
+		for _ in 0..IO_LOOP_BOUND {
 			match self.conn_events.poll_recv(cx) {
 				#[cfg(test)]
 				Poll::Ready(Some(ConnectionEvent::Rebind)) => {
@@ -784,6 +816,8 @@ impl State {
 				}
 			}
 		}
+		cx.waker().wake_by_ref();
+		Ok(())
 	}
 
 	fn drive_timer(&mut self, cx: &mut Context<'_>) -> bool {
@@ -918,3 +952,15 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 /// memory allocations when calling `poll_transmit()`. Benchmarks have shown
 /// that numbers around 10 are a good compromise.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
+
+/// Copy the connection's cumulative counters to its wire, which stats read without polling it.
+fn record(wire: &moq_net::transport::Wire, stats: &moq_quic::connection::Stats) {
+	wire.set_sent_bytes(stats.udp_tx.bytes);
+	wire.set_received_bytes(stats.udp_rx.bytes);
+	wire.set_lost_bytes(stats.path.lost_bytes);
+	let credit = stats.send_credit;
+	wire.set_credit_stalls(credit.stalls, credit.stalled);
+	let held = stats.credit.held;
+	wire.set_credit_held(held.readers, held.evicted);
+	wire.set_congestion_blocked(stats.path.cwnd_blocked, stats.path.pacing_blocked);
+}

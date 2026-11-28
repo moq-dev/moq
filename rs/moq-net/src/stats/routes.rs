@@ -48,12 +48,12 @@ macro_rules! kinds {
 
 			/// The sum over every kind.
 			pub fn total(&self) -> u64 {
-				0 $(+ self.$field)+
+				0u64 $(.saturating_add(self.$field))+
 			}
 
 			/// Add every kind from another readout.
 			pub fn add(&mut self, other: Self) {
-				$(self.$field += other.$field;)+
+				$(self.$field = self.$field.saturating_add(other.$field);)+
 			}
 
 			/// Whether any cumulative count went backwards.
@@ -134,9 +134,6 @@ kinds!(
 		/// The peer's stream fell out of step: a claim outside what was asked, or under a
 		/// route it never offered.
 		Unasked => unasked,
-		/// The peer's relay restarted with an older start than a session of it already
-		/// closed: its clock went back, or two relays share an id.
-		Regressed => regressed,
 		/// Any other reason, such as the peer announcing past the session's cap.
 		Other => other,
 	}
@@ -178,8 +175,8 @@ impl Routes {
 
 	/// Add every counter from another readout.
 	pub fn add(&mut self, other: Self) {
-		self.changed += other.changed;
-		self.rewritten += other.rewritten;
+		self.changed = self.changed.saturating_add(other.changed);
+		self.rewritten = self.rewritten.saturating_add(other.rewritten);
 		self.sent.add(other.sent);
 		self.received.add(other.received);
 		self.refused.add(other.refused);

@@ -6,7 +6,9 @@
 //! fetchable, and a relay's fetch-only demand puts no live subscription upstream to race
 //! the fetches that report where the track ends.
 
+use crate::WithMax as _;
 use crate::support;
+use crate::support::EveryRange;
 use support::AppendNext;
 use support::AtStart;
 
@@ -92,7 +94,7 @@ fn frames(key: u64) -> Vec<Vec<u8>> {
 	(0..2).map(|frame| format!("{key}-{frame}").into_bytes()).collect()
 }
 
-const VERSIONS: &[&str] = &["moq-transport-18", "moq-transport-22"];
+const VERSIONS: &[&str] = &["moq-transport-18", "moq-transport-22", "moq-transport-23"];
 
 async fn direct(version: &str) {
 	let version: Version = version.parse().unwrap();
@@ -159,7 +161,7 @@ async fn relayed(version: &str) {
 /// declared, so the group is keyed by its time.
 #[kio::test]
 async fn a_subscribe_after_track_status_keeps_timestamps() {
-	for version in ["moq-transport-18", "moq-transport-22"] {
+	for version in ["moq-transport-18", "moq-transport-22", "moq-transport-23"] {
 		kio::clock::timeout(TIMEOUT, async {
 			let publisher = produce_origin(1);
 			let broadcast = publisher
@@ -217,8 +219,8 @@ async fn a_relay_fetches_without_subscribing_upstream() {
 /// [`publish_finished`] reports. Our moq-transport publishers answer only a one-group FETCH.
 async fn subscribe_history(track: &moq_net::track::Consumer) -> moq_net::track::Subscriber {
 	let subscription = moq_net::track::Subscription::default()
-		.with_order(moq_net::track::Order::Ascending)
-		.with_ranges([support::keys(1..2)]);
+		.with_ranges([support::keys(1..2)])
+		.ordered(moq_net::track::Order::Ascending);
 	kio::clock::timeout(TIMEOUT, track.subscribe(subscription))
 		.await
 		.expect("subscribe timed out")
@@ -480,7 +482,12 @@ async fn a_relay_answers_a_live_subscribe_on_a_fetched_copy() {
 /// Every supported draft serves the bounded absolute range on the subscription itself.
 #[kio::test]
 async fn a_resumed_bounded_subscription_reads_below_the_answered_edge() {
-	for version in ["moq-transport-18", "moq-transport-20", "moq-transport-22"] {
+	for version in [
+		"moq-transport-18",
+		"moq-transport-20",
+		"moq-transport-22",
+		"moq-transport-23",
+	] {
 		kio::clock::timeout(TIMEOUT, async {
 			let version: Version = version.parse().unwrap();
 			let publisher = produce_origin(1);
@@ -503,9 +510,9 @@ async fn a_resumed_bounded_subscription_reads_below_the_answered_edge() {
 			// bounded feed never delivers.
 			let copy = remote.track("video").unwrap();
 			let subscription = moq_net::track::Subscription::default()
-				.with_order(moq_net::track::Order::Ascending)
-				.with_delay(moq_net::track::Delay::default().with_max(None))
-				.with_ranges([support::keys(1..3)]);
+				.with_ranges([support::keys(1..3)])
+				.ordered(moq_net::track::Order::Ascending)
+				.with_max(None);
 			let mut sub = kio::clock::timeout(TIMEOUT, copy.subscribe(subscription))
 				.await
 				.expect("subscribe timed out")
@@ -568,8 +575,8 @@ async fn a_resumed_bounded_subscription_keeps_its_cached_start() {
 
 				// Past the edge the live read learned, so it subscribes; the answer names group 3.
 				let subscription = moq_net::track::Subscription::default()
-					.with_delay(moq_net::track::Delay::default().with_max(None))
-					.with_ranges([support::keys(0..1)]);
+					.with_ranges([support::keys(0..1)])
+					.with_max(None);
 				let mut sub = kio::clock::timeout(TIMEOUT, copy.subscribe(subscription))
 					.await
 					.expect("subscribe timed out")
@@ -596,9 +603,9 @@ async fn a_relay_accounts_for_every_group_in_multi_group_history() {
 	] {
 		let copy = fetched_copy(upstream.parse().unwrap(), downstream.parse().unwrap()).await;
 		let subscription = moq_net::track::Subscription::default()
-			.with_order(moq_net::track::Order::Ascending)
-			.with_delay(moq_net::track::Delay::default().with_max(None))
-			.with_ranges([support::keys(1..3)]);
+			.with_ranges([support::keys(1..3)])
+			.ordered(moq_net::track::Order::Ascending)
+			.with_max(None);
 		let mut sub = copy.fresh.subscribe(subscription).await.unwrap();
 		let mut groups = Vec::new();
 		while let Some(group) = next_frames(&mut sub).await {

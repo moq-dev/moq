@@ -27,14 +27,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The Rust cache writes on main, and mbx seeds a new Cargo.lock's
+          # predictions from history (see .github/actions/rust-cache).
+          fetch-depth: 0
+          filter: blob:none
 
       - uses: ./.github/actions/nix
 
       - name: Rust cache
         uses: ./.github/actions/rust-cache
         with:
-          access-key-id: ${{ secrets.MBX_R2_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MBX_R2_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ secrets.MBX_B2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.MBX_B2_SECRET_ACCESS_KEY }}
 
       - name: FFmpeg and TSDuck controls
         if: ${{ !cancelled() }}
@@ -134,6 +138,32 @@ jobs:
       - name: TS passthrough of an MPTS
         if: ${{ !cancelled() }}
         run: nix develop --command just test ts --passthrough --mpts
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+        shell: bash -leo pipefail {0}
+
+      # The same multiplex split into a broadcast per program, and one program exported late:
+      # it must start within 3 s, carry that program alone, and lose nothing once joined.
+      - name: TS late join to one program of an MPTS
+        if: ${{ !cancelled() }}
+        run: nix develop --command just test ts --mpts --program 2 --join 5
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+        shell: bash -leo pipefail {0}
+
+      # Passthrough over an unflagged encoder switch: halfway through, every PID moves onto a clock
+      # 16,844.5 s back (then ahead), breaking its continuity counter once, with nothing in the
+      # stream marking it. The capture must be the source in place, its breaks the source's own.
+      - name: TS passthrough of an encoder switch
+        if: ${{ !cancelled() }}
+        run: nix develop --command just test ts --passthrough --splice
+        env:
+          HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
+        shell: bash -leo pipefail {0}
+
+      - name: TS passthrough of an encoder switch forward
+        if: ${{ !cancelled() }}
+        run: nix develop --command just test ts --passthrough --splice forward
         env:
           HARNESS_RUNS: ${{ runner.temp }}/moq-test-runs
         shell: bash -leo pipefail {0}

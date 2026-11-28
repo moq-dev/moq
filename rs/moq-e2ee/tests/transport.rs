@@ -16,9 +16,8 @@ fn timed() -> moq_net::track::Info {
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-fn produce_origin(hop: u64) -> moq_net::origin::Producer {
-	let (producer, driver) =
-		moq_net::origin::Producer::new(moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap()));
+fn produce_origin() -> moq_net::origin::Producer {
+	let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 	tokio::spawn(support::harness::run(driver));
 	producer
 }
@@ -46,10 +45,10 @@ async fn connect_protected(version: Version, label: &str) -> Fixture {
 	let generation = cred.produce();
 	let path = cred.path("meeting.hang").unwrap();
 
-	let publisher = produce_origin(1);
-	let consumer_origin = produce_origin(2);
+	let publisher = produce_origin();
+	let consumer_origin = produce_origin();
 
-	let options = moq_net::origin::RouteOptions::hidden().with_instance(generation.epoch().instance(), 0);
+	let options = moq_net::origin::RouteOptions::hidden().with_identity(generation.epoch().identity(), 0);
 	let broadcast = publisher.route(&path, options).unwrap();
 	let producer = moq_e2ee::broadcast::Producer::new(broadcast.broadcast().clone(), generation.clone());
 	broadcast.announce().unwrap();
@@ -60,7 +59,7 @@ async fn connect_protected(version: Version, label: &str) -> Fixture {
 	let pair = connect_mock(options).await;
 
 	// The subscriber knows the opaque path and takes the epoch from the announced route's
-	// instance. A wire without instances leaves it to the application's own channel.
+	// identity. A wire without identities leaves it to the application's own channel.
 	let consumer = consumer_origin.consume();
 	let remote = consumer
 		.follow(&path, None)
@@ -99,8 +98,12 @@ async fn grouped_roundtrip(version: &str, payload: &[u8]) {
 			.consumer
 			.subscribe(
 				"video",
-				moq_net::track::Subscription::default()
-					.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(60))),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(60)),
+						max: Some(Duration::from_secs(60)),
+					},
+				)]),
 			)
 			.unwrap()
 			.await

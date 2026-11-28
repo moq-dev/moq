@@ -39,7 +39,7 @@ impl Version {
 		)
 	}
 
-	/// Whether SUBSCRIBE_OK carries the publisher's largest (group, frame), which a
+	/// Whether SUBSCRIBE_START carries the publisher's largest (group, frame), which a
 	/// subscriber takes as where the live feed is. Added in lite-07; an earlier answer
 	/// says nothing about the live edge.
 	pub(crate) fn has_largest(self) -> bool {
@@ -59,10 +59,16 @@ impl Version {
 	/// Whether the version has lite-05's dedicated TRACK stream and related stream
 	/// layout changes.
 	///
-	/// This is the common feature boundary for TRACK_INFO, FETCH streams,
+	/// This is the common feature boundary for TRACK_INFO,
 	/// SUBSCRIBE_START/END, and per-frame timestamp prefixes.
 	pub(crate) fn has_track_stream(self) -> bool {
 		!matches!(self, Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04)
+	}
+
+	/// Whether the session supports the FETCH control stream (0x3). Present in lite-05 and
+	/// lite-06 only; lite-07 removes FETCH in favor of bounded SUBSCRIBE ranges.
+	pub(crate) fn has_fetch(self) -> bool {
+		matches!(self, Self::Lite05 | Self::Lite06)
 	}
 
 	/// Whether the PROBE message carries the RTT field. Added in lite-04; lite-03
@@ -185,24 +191,6 @@ impl Version {
 		)
 	}
 
-	/// Whether SUBSCRIBE and SUBSCRIBE_UPDATE's `Subscriber Max Age` is milliseconds plus one,
-	/// so 0 says no limit. Added in lite-07; earlier wires carry bare milliseconds.
-	pub(crate) fn has_unlimited_max_delay(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
-	}
-
-	/// Whether FETCH carries the subscriber's optional max delay. Added in lite-07; an
-	/// earlier fetch is bounded by the publisher's max age alone.
-	pub(crate) fn has_fetch_max_delay(self) -> bool {
-		!matches!(
-			self,
-			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
-		)
-	}
-
 	/// Whether this version's SUBSCRIBE, SUBSCRIBE_UPDATE, SUBSCRIBE_OK, and TRACK_INFO
 	/// carry the retired `Ordered` byte.
 	///
@@ -231,20 +219,20 @@ impl Version {
 	}
 
 	/// Whether a copy's fills stop at the start its publisher resolved from the budget.
-	/// Lite-06 resolves the start, but drops media time and sends FETCH without a max
-	/// delay, so nothing judges a group below that start against a reader's budget.
+	/// Lite-06 resolves the start but drops media time, so nothing judges a group below that
+	/// start against a reader's budget.
 	pub(crate) fn fills_from_start(self) -> bool {
-		self.resolves_start() && !self.has_media_time() && !self.has_fetch_max_delay()
+		self.resolves_start() && !self.has_media_time()
 	}
 
 	/// Whether subscription completion waits for the subscriber's FIN, which it sends once
-	/// its tail accounting settles. SUBSCRIBE_FINISH says which groups are owed, so that is
+	/// its tail accounting settles. SUBSCRIBE_END says which groups are owed, so that is
 	/// prompt from lite-05; before it, only the subscriber's grace settles the tail.
 	pub(crate) fn waits_for_subscriber_fin(self) -> bool {
 		self.has_track_stream()
 	}
 
-	/// Whether the Subscribe Stream stays open past SUBSCRIBE_FINISH and past a covered
+	/// Whether the Subscribe Stream stays open past SUBSCRIBE_END and past a covered
 	/// bounded subscription, so a SUBSCRIBE_UPDATE can still reach the track's history.
 	/// The subscriber FINs once it wants nothing more, and the publisher FINs in reply.
 	/// Added in lite-07; before it the publisher FINs once the track ends.
@@ -281,9 +269,9 @@ impl Version {
 	}
 
 	/// Whether a Group or Fetch Stream ends a finished group with GROUP_END, its end counted
-	/// from the stream's highest timestamp, and a closed one with a bare FIN, and counts its
-	/// first FRAME's timestamp from the group's start. Added in lite-07; earlier versions end
-	/// every group with a bare FIN and count the first timestamp from 0.
+	/// from the stream's last timestamp, and a closed one with a bare FIN, and counts its
+	/// first FRAME's unsigned timestamp delta from the group's start. Added in lite-07; earlier
+	/// versions end every group with a bare FIN and zigzag-encode signed deltas from 0.
 	pub(crate) fn has_group_end(self) -> bool {
 		!matches!(
 			self,
@@ -302,7 +290,19 @@ impl Version {
 		)
 	}
 
-	/// Whether SUBSCRIBE_DROP and SUBSCRIBE_SKIP carry `Group Start` and an exclusive
+	/// Whether a publisher over a transport with RESET_STREAM_AT resets an opened Group Stream
+	/// reliably, still delivering its GROUP header, which then accounts for the group, so no
+	/// SUBSCRIBE_DROP names it. Added in lite-07; earlier versions, and any transport without
+	/// it, name every group whose stream failed in SUBSCRIBE_DROP.
+	#[cfg(feature = "async")]
+	pub(crate) fn has_reliable_reset(self) -> bool {
+		!matches!(
+			self,
+			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
+		)
+	}
+
+	/// Whether SUBSCRIBE_DROP carries `Group Start` and an exclusive
 	/// `Group End` past it. Added in lite-07; earlier versions carry an inclusive `Group End`.
 	pub(crate) fn has_group_span(self) -> bool {
 		!matches!(
@@ -311,9 +311,18 @@ impl Version {
 		)
 	}
 
-	/// Whether holes split into SUBSCRIBE_SKIP, for keys declared never produced, and
-	/// SUBSCRIBE_DROP, for groups that existed. Added in lite-07; earlier versions name every
-	/// hole in SUBSCRIBE_DROP.
+	/// Whether an `OLD` SUBSCRIBE_DROP carries the `Max Age` its groups were judged stale
+	/// under. Added in lite-07; before it a subscriber can't tell which reader a stale drop
+	/// settles.
+	pub(crate) fn has_judged_drop(self) -> bool {
+		!matches!(
+			self,
+			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
+		)
+	}
+
+	/// Whether SUBSCRIBE_DROP distinguishes keys declared never produced (`SKIP`) from
+	/// groups that existed. Added in lite-07; earlier versions carry no skip code.
 	pub(crate) fn has_skip(self) -> bool {
 		!matches!(
 			self,
@@ -321,7 +330,7 @@ impl Version {
 		)
 	}
 
-	/// Whether SUBSCRIBE_FINISH carries the error the track ended with, so an errored end
+	/// Whether SUBSCRIBE_END carries the error the track ended with, so an errored end
 	/// keeps its history across a hop. Added in lite-07; earlier versions can only reset.
 	pub(crate) fn has_end_error(self) -> bool {
 		!matches!(
@@ -330,10 +339,10 @@ impl Version {
 		)
 	}
 
-	/// Whether announcements carry their instance and epoch, and track requests the
-	/// instance they pin. Added in lite-07. Older versions carry nothing, so the
-	/// receiving session mints an instance for each announcement.
-	pub(crate) fn has_instance(self) -> bool {
+	/// Whether announcements carry their identity and epoch, and track requests the
+	/// identity they pin. Added in lite-07. Older versions carry nothing, so the
+	/// receiving session mints an identity for each announcement.
+	pub(crate) fn has_identity(self) -> bool {
 		!matches!(
 			self,
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
@@ -401,6 +410,15 @@ impl Version {
 		!matches!(
 			self,
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05
+		)
+	}
+
+	/// Whether SUBSCRIBE carries a `Meta` byte, and a metadata subscription's FRAMEs their
+	/// header alone. Added in lite-07; an earlier subscription always carries the payload.
+	pub(crate) fn has_meta(self) -> bool {
+		!matches!(
+			self,
+			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
 		)
 	}
 

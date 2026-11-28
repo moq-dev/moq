@@ -18,7 +18,7 @@ use std::{process::Stdio, sync::Arc, time::Duration};
 use bytes::Bytes;
 use moq_net::{
 	Timestamp, frame,
-	track::{Delay, Subscription},
+	track::{Range, Subscription},
 };
 use moq_tokio::quic::{driver, web};
 use tokio::io::AsyncWriteExt;
@@ -200,7 +200,7 @@ async fn subscribe(remote: &moq_net::broadcast::Consumer, name: &str, priority: 
 		remote
 			.track(name)
 			.unwrap()
-			.subscribe(Subscription::default().with_priority(priority)),
+			.subscribe(Subscription::default().with_ranges([Range::default().with_priority(priority)])),
 	)
 	.await
 	.expect("subscribe timeout")
@@ -674,10 +674,10 @@ async fn groups_waiting_for_track_info_give_way_first() {
 
 	// Subscription 1, sent alongside a TRACK whose TRACK_INFO the publisher holds back.
 	let mut requests = setup.broadcast.broadcast().requests();
-	let every = Subscription::default()
-		.with_order(moq_net::track::Order::Ascending)
-		.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))])
-		.with_delay(Delay::default().with_max(Duration::from_secs(60)));
+	let every =
+		Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))
+				.with_order(moq_net::track::Order::Ascending)]);
 	let waiting = tokio::spawn({
 		let remote = setup.remote.clone();
 		async move { remote.track("parked").unwrap().subscribe(every).await }
@@ -733,7 +733,14 @@ async fn groups_waiting_for_track_info_give_way_first() {
 #[tokio::test]
 async fn a_header_still_arriving_outlasts_group_streams() {
 	let setup = reversed("moq-lite-07-wip").await;
-	let (_track, mut sub) = setup.subscribe("video", 0).await;
+	let _track = setup.broadcast.broadcast().create_track("video", timed()).unwrap();
+	// History: the publisher's own track never gets a frame to place a live join at, and the
+	// raw streams below carry every group.
+	let history = Subscription::default().with_ranges([moq_net::track::Range::ALL]);
+	let mut sub = kio::clock::timeout(TIMEOUT, setup.remote.track("video").unwrap().subscribe(history))
+		.await
+		.expect("subscribe timeout")
+		.expect("subscribe");
 
 	// Subscription 0's group 100, cut after the first byte of its header.
 	let whole = group_stream(0, 100, 16);
@@ -916,7 +923,9 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	.expect("endpoint");
 	let port = endpoint.local_addr().port();
 
-	let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/receive-credit/sender.ts");
+	let script =
+		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+			.join("../../test/receive-credit/sender.ts");
 	let child = tokio::process::Command::new("bun")
 		.arg(script)
 		.arg(format!("https://127.0.0.1:{port}/"))
@@ -963,7 +972,9 @@ async fn javascript_partial_frame_gives_way_websocket(version: &str) {
 
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
 	let port = listener.local_addr().expect("addr").port();
-	let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/receive-credit/sender.ts");
+	let script =
+		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+			.join("../../test/receive-credit/sender.ts");
 	let child = tokio::process::Command::new("bun")
 		.arg(script)
 		.arg(format!("http://127.0.0.1:{port}/"))
@@ -1100,7 +1111,11 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 			.create_track(name.as_str(), timed().with_max_age(None))
 			.unwrap();
 		// Groups in flight fall behind the live edge, so a zero budget would skip them.
-		let subscription = Subscription::default().with_delay(Delay::default().with_max(TIMEOUT));
+		let subscription =
+			Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+				min: Some(TIMEOUT),
+				max: Some(TIMEOUT),
+			})]);
 		let sub = kio::clock::timeout(TIMEOUT, setup.remote.track(&name).unwrap().subscribe(subscription))
 			.await
 			.expect("subscribe timeout")
@@ -1386,7 +1401,12 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 	};
 	let setup = setup_served("moq-lite-06", transport, Some(profile), quic).await;
 	// Groups in flight fall behind the live edge, so a zero budget would skip them.
-	let subscription = || Subscription::default().with_delay(Delay::default().with_max(Duration::from_secs(60)));
+	let subscription = || {
+		Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+			min: Some(Duration::from_secs(60)),
+			max: Some(Duration::from_secs(60)),
+		})])
+	};
 
 	// Warm the link with 1 MiB groups, which overflow a slower bottleneck's queue as a
 	// sender's startup does.

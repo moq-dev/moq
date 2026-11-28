@@ -243,7 +243,28 @@ impl Pair {
 		self.drive();
 		let server_ch = self.server.assert_accept();
 		self.finish_connect(client_ch, server_ch);
+		self.settle_pacing();
 		(client_ch, server_ch)
+	}
+
+	/// Advance time until each connection's pacer holds a whole burst, as after the pause any
+	/// connection gets before the application writes. The MTU probes that end a handshake are
+	/// paced, so they leave the pacer spent at the instant the pair goes idle.
+	pub(super) fn settle_pacing(&mut self) {
+		loop {
+			let now = self.time;
+			let release = self
+				.client
+				.connections
+				.values_mut()
+				.chain(self.server.connections.values_mut())
+				.filter_map(|conn| conn.pacing_release(now))
+				.max();
+			match release {
+				Some(release) => self.time = release,
+				None => return,
+			}
+		}
 	}
 
 	/// Just start connecting the client
@@ -461,6 +482,17 @@ impl TestEndpoint {
 						buf.clear();
 					}
 				}
+			}
+		}
+	}
+
+	/// Hand the connections what arrived by `now` without letting them transmit, as a driver
+	/// whose send buffers are full would
+	pub(super) fn receive_only(&mut self, now: Instant, remote: SocketAddr) {
+		self.drive_incoming(now, remote);
+		for (ch, conn) in self.connections.iter_mut() {
+			for event in self.conn_events.remove(ch).into_iter().flatten() {
+				conn.handle_event(event);
 			}
 		}
 	}

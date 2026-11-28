@@ -147,7 +147,7 @@ mod unix {
 		/// Take ownership of an already-duplicated descriptor.
 		///
 		/// Use this when the socket itself has been moved somewhere unreachable (a
-		/// type-erased HTTP upgrade, for instance) and only the descriptor was kept.
+		/// type-erased HTTP upgrade, for identity) and only the descriptor was kept.
 		pub fn from_fd(fd: OwnedFd) -> Self {
 			Self {
 				fd,
@@ -464,6 +464,18 @@ mod unix {
 			// SAFETY: the descriptor is live for as long as `self`. A socket already shut down
 			// or reset refuses it, which leaves nothing to do.
 			unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_RDWR) };
+		}
+	}
+
+	/// Reads the kernel's byte counts into the counters, for a TCP connection that carries no
+	/// session of its own, such as a media gateway's. The duplicate descriptor delays the
+	/// socket's close until the counters drop, so drop them with the connection.
+	impl moq_net::transport::WireSource for TcpStats {
+		fn refresh(&self, wire: &moq_net::transport::Wire) {
+			if let Some(bytes) = self.bytes() {
+				wire.set_sent_bytes(bytes.sent);
+				wire.set_received_bytes(bytes.received);
+			}
 		}
 	}
 
