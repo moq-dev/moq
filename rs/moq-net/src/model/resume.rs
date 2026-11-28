@@ -3132,6 +3132,7 @@ impl Reader {
 			judged: false,
 			excusing: false,
 			live: Arc::default(),
+			stale_under: None,
 		})
 	}
 
@@ -4105,6 +4106,9 @@ pub(super) struct Recover {
 	/// within the reader's window, kept across polls so each costs the groups that arrived
 	/// since; see [`Self::window`].
 	live: Arc<super::track::Live>,
+	/// The budget the group went stale under while waiting for a copy to continue it, which
+	/// names its drop as a stale one.
+	stale_under: Option<Duration>,
 }
 
 enum Fetch {
@@ -4131,6 +4135,7 @@ impl Clone for Recover {
 			judged: self.judged,
 			excusing: false,
 			live: self.live.clone(),
+			stale_under: None,
 		}
 	}
 }
@@ -4354,7 +4359,11 @@ impl Recover {
 				(None, Cause::Closed) if done || !route_lost(&self.copy) => return Poll::Ready(Err(Error::NotFound)),
 				(None, Cause::Cut) if staged.is_none() || done => return Poll::Ready(Err(Error::Evicted)),
 				// The track restages: a newer group the copy holds still makes this one stale.
-				(None, Cause::Cut) => return self.poll_old(&self.copy, waiter),
+				(None, Cause::Cut) => {
+					let budget = ready!(self.poll_old(&self.copy, waiter));
+					self.stale_under = Some(budget);
+					return Poll::Ready(Err(Error::Old));
+				}
 				// Nothing serves: a failed copy waits for a route, unless none will come.
 				(None, _) => {
 					return match (failed, done) {
@@ -4396,25 +4405,32 @@ impl Recover {
 				return Poll::Ready(Err(failed.cloned().unwrap_or(fallback)));
 			}
 			if res.is_pending() {
-				return self.poll_old(&serving, waiter);
+				let budget = ready!(self.poll_old(&serving, waiter));
+				self.stale_under = Some(budget);
+				return Poll::Ready(Err(Error::Old));
 			}
 			return res;
 		}
 	}
 
-	/// Fail the group as [`Error::Old`] once it falls past the reader's budget on `copy`, else
-	/// wait. Judged within the reader's window, as a moved group is: the serving copy's
+	/// Poll for the group falling past the reader's budget on `copy`, resolving to the budget
+	/// it fell past. Judged within the reader's window, as a moved group is: the serving copy's
 	/// subscription starts at the boundary, and newer groups it holds for others outside the
 	/// window supersede nothing of the reader's.
-	fn poll_old(&self, copy: &track::Consumer, waiter: &kio::Waiter) -> Poll<Result<Replacement>> {
+	fn poll_old(&self, copy: &track::Consumer, waiter: &kio::Waiter) -> Poll<Duration> {
 		if let Some(budget) = self.poll_budget(waiter)
 			&& copy
 				.poll_stale(self.key, budget.at(self.key), self.window(waiter), &self.live, waiter)
 				.is_ready()
 		{
-			return Poll::Ready(Err(Error::Old));
+			return Poll::Ready(budget.at(self.key));
 		}
 		Poll::Pending
+	}
+
+	/// The budget the group went stale under while waiting for a copy to continue it.
+	pub(super) fn stale_under(&self) -> Option<Duration> {
+		self.stale_under
 	}
 
 	/// Whether `serving`, the copy of route `generation`, failed or refused the fetch of the
@@ -4872,6 +4888,7 @@ impl kio::Task for Fetching {
 						judged: false,
 						excusing: false,
 						live: Arc::default(),
+						stale_under: None,
 					})))
 				}
 				// A finished track's last copy failed: the copy served after the end is already
@@ -6624,6 +6641,7 @@ mod test {
 			newer.finish().unwrap();
 		}
 		assert!(matches!(reading.read_frame().now_or_never(), Some(Err(Error::Old))));
+		assert_eq!(reading.expired_under(), Some(Duration::from_secs(1)), "a stale drop");
 	}
 
 	/// A copy whose end settled aborts cleanly for its readers, but its session ending still
