@@ -427,9 +427,9 @@ mod tests {
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
 	}
 
-	/// A group its track has not handed out yet is owed to the track's subscribers, so its
-	/// writer keeps to the window until one picks it up, however late. Once that reader
-	/// leaves, or the track's last subscriber does first, nobody is owed the rest.
+	/// A group its track has not handed out yet is owed to the subscribers whose ranges admit
+	/// it, so its writer keeps to the window until one picks it up, however late. Once that
+	/// reader leaves, or the last subscriber admitting it does first, nobody is owed the rest.
 	#[test]
 	fn a_group_not_yet_handed_out_waits_for_its_subscribers() {
 		let (flag, waiter) = flag();
@@ -527,6 +527,44 @@ mod tests {
 		let _narrowing = narrowing.with_range(..6);
 		assert!(flag.woken(), "capping below it wakes the writer");
 		assert_eq!(next.poll_paced(&waiter, 0, window), Poll::Ready(()), "past the cap");
+	}
+
+	/// A key-order reader passes every group below where it reads next, so one landing there
+	/// late is owed to nobody else and reads on.
+	#[test]
+	fn a_group_below_an_ordered_reader_reads_on() {
+		use crate::model::subscription::Subscription;
+
+		let (_flag, waiter) = flag();
+		let window = MB as u64;
+		let track = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"test",
+			crate::track::Info::default(),
+		);
+		let fill = |start| {
+			let mut group = track.create_group(group::Info { start }).unwrap();
+			for _ in 0..2 {
+				group
+					.write_frame(crate::Timestamp::unscaled(start), Bytes::from(vec![0u8; MB]))
+					.unwrap();
+			}
+			group
+		};
+		let _newest = fill(5);
+		let mut ordered = track.subscribe(Subscription::default().with_range(3..)).ordered();
+		let read = ordered.poll_next_group(&waiter);
+		assert!(
+			matches!(&read, Poll::Ready(Ok(Some(group))) if group.start == 5),
+			"reads the newest first"
+		);
+
+		let late = fill(3);
+		assert_eq!(
+			late.poll_paced(&waiter, 0, window),
+			Poll::Ready(()),
+			"below where it reads next"
+		);
 	}
 
 	/// A local writer waits for a reader before it writes, then for room in the window, and

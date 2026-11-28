@@ -197,7 +197,10 @@ impl Producer {
 	pub(super) fn subscribe(&self, copy: &track::Consumer, demand: Subscription, subscribers: usize) -> Held {
 		let (demand, head) = self.asked(demand, subscribers);
 		let resume = demand.resume;
-		let sub = copy.subscribe(demand);
+		let mut sub = copy.subscribe(demand);
+		// Until a reader's copy counts what it reads, stand in for them, so a group that lands
+		// first is still owed.
+		sub.stand_in();
 		// Once subscribed, so the copy's state exists to hold the loan.
 		if let (Some(head), Some(resume)) = (head, resume) {
 			sub.lend_head(resume.group, head);
@@ -877,9 +880,7 @@ impl Copy {
 		// demand only once.
 		let mut wire = reader.wire(at.floor, at.end, resolved);
 		wire.resume = at.resume;
-		let mut pending = track.subscribe(wire);
-		// A reader's copy: what it reads is owed from now, not once it first polls.
-		pending.reading();
+		let pending = track.subscribe(wire);
 		// Keyed by position as subscribed: the reader's own keys from then on.
 		if !reader.ranges.keys().copied().eq(0..reader.ranges.len() as u64) {
 			let _ = pending.preferences().rekey(reader.ranges.keys().copied());
@@ -1062,6 +1063,15 @@ impl Copy {
 				.and_then(|_| pending.preferences().stamp(since)),
 			Sub::Ready(sub) => sub.edit_stamped(edit, since),
 		};
+	}
+
+	/// Count what this copy reads within the reader's local `groups` while it waits on its
+	/// info, so a group that lands first is owed from now, not once the reader first polls.
+	fn reading(&mut self, groups: (u64, Option<u64>)) {
+		let start = self.start(groups.0);
+		if let Sub::Pending(pending) = &mut self.sub {
+			pending.reading(start, groups.1);
+		}
 	}
 
 	/// The subscription, once the copy answered. `Err` once it refused.
@@ -2718,7 +2728,7 @@ impl Reader {
 			end: None,
 			resume,
 		};
-		self.copies.push(Copy {
+		let mut copy = Copy {
 			generation,
 			sub: Copy::subscribe(&track, &self.mirrored, span, &resolved),
 			track,
@@ -2735,7 +2745,9 @@ impl Reader {
 			lease: Arc::new(()),
 			feeds: true,
 			drains: BTreeSet::new(),
-		});
+		};
+		copy.reading(self.groups);
+		self.copies.push(copy);
 		self.learn_end(None);
 	}
 
@@ -3799,6 +3811,7 @@ impl Reader {
 		self.capped.wake();
 		for copy in &mut self.copies {
 			copy.reopen();
+			copy.reading((start, end));
 			let start = copy.start(start);
 			if let Sub::Ready(sub) = &mut copy.sub {
 				sub.set_range((Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded)));
@@ -3871,7 +3884,7 @@ impl Reader {
 			end: Some(lowered.end),
 			resume: None,
 		};
-		let copy = Copy {
+		let mut copy = Copy {
 			generation,
 			sub: Copy::subscribe(&track, &self.mirrored, span, &resolved),
 			floor,
@@ -3892,6 +3905,7 @@ impl Reader {
 			feeds: true,
 			drains: BTreeSet::new(),
 		};
+		copy.reading(self.groups);
 		// The last copy stays the newest route's own.
 		self.copies.insert(self.copies.len() - 1, copy);
 	}
