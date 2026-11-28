@@ -599,6 +599,7 @@ impl Consumer {
 				groups_read: false,
 				out: Vec::new(),
 				drops: RangeMap::new(),
+				drop_floor: 0,
 				received: RangeSet::new(),
 				received_checked: None,
 				declared: None,
@@ -1741,6 +1742,12 @@ impl Subscriber {
 		self.reader().untell(range)
 	}
 
+	/// Report no run any copy gives up below `key`; see [`track::Subscriber::set_drop_floor`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn set_drop_floor(&mut self, key: u64) {
+		self.reader().set_drop_floor(key)
+	}
+
 	/// Rescan drops on every copy; see [`track::Subscriber::rescan_drops`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn rescan_drops(&mut self) {
@@ -2275,6 +2282,9 @@ struct Reader {
 	/// Runs the serving copy gave up that the reader has yet to report; see
 	/// [`Reader::poll_drop`].
 	drops: RangeMap<u64, track::Hole>,
+	/// The lowest key a copy reports drops from; see [`track::Subscriber::set_drop_floor`].
+	/// Handed to the serving copy as its drops are polled, so a copy that serves later takes it.
+	drop_floor: u64,
 	/// The part of [`Self::drops`] that is a received stale run the serving copy held, which
 	/// a new upstream subscription can supersede. Kept apart so a poll costs these runs, not every queued one.
 	received: RangeSet<u64>,
@@ -3645,6 +3655,7 @@ impl Reader {
 		let ready = matches!(self.poll_serving(waiter), Poll::Ready(Some(_)));
 		// The serving copy's subscription, borrowed apart from the received runs it checks.
 		if let Some(Sub::Ready(sub)) = self.copies.last_mut().filter(|_| ready).map(|copy| &mut copy.sub) {
+			sub.set_drop_floor(self.drop_floor);
 			// A received stale run queued here that a new upstream subscription superseded since
 			// is unknown again: the copy no longer holds it, and that subscription may deliver it. Checked
 			// only once the copy let a stale run go, never on every poll: each poll reports one
@@ -3748,6 +3759,23 @@ impl Reader {
 				sub.untell(range.clone());
 			}
 		}
+	}
+
+	/// Report no run below `key`. A run the serving copy queued below a rising floor was never
+	/// reported, so every copy forgets it too, and reports it again should the floor fall.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn set_drop_floor(&mut self, key: u64) {
+		let rising = self.drop_floor..key;
+		if !rising.is_empty() {
+			let below: Vec<_> = (self.drops.overlapping(&rising))
+				.map(|(run, _)| run.start.max(rising.start)..run.end.min(key))
+				.collect();
+			for run in below {
+				self.remove_drop(run.clone());
+				self.untell(run);
+			}
+		}
+		self.drop_floor = key;
 	}
 
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]

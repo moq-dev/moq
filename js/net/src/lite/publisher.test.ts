@@ -4261,16 +4261,29 @@ for (const routed of [false, true, "nested"] as const) {
 			hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
 			expect(await drop()).toEqual([1001n, 1020n]);
 
-			// One lowering the start asks for those keys, so each gap there is named then.
-			await new SubscribeUpdate({ priority: 2, maxDelay: 100, startGroup: 1n }).encode(
+			// A wider budget serves the cached groups it newly covers below the start, and names only the
+			// gaps between them, never the history below: the next drop after those is a new one.
+			await new SubscribeUpdate({ priority: 2, maxDelay: 200 }).encode(sub.client.writer, Version.DRAFT_06);
+			const covered = new Set<string>();
+			for (let key = start - 100n; key < start - 20n; key += 20n) covered.add(String([key + 1n, key + 20n]));
+			const widened = new Set<string>();
+			while (widened.size < covered.size) {
+				const next = String(await drop());
+				expect(covered).toContain(next);
+				widened.add(next);
+			}
+			hooks.dropTrackGroups(sub.track, 1021n, 1040n, { error: new StreamError(StreamCode.NotFound) });
+			expect(await drop()).toEqual([1021n, 1040n]);
+
+			// One lowering the start asks for the rest, so each gap there is named then.
+			await new SubscribeUpdate({ priority: 3, maxDelay: 200, startGroup: 1n }).encode(
 				sub.client.writer,
 				Version.DRAFT_06,
 			);
+			const rest: string[] = [];
+			for (let key = 0n; key < start - 100n; key += 20n) rest.push(String([key + 1n, key + 20n]));
 			const named = new Set<string>();
-			while (!named.has(String([1n, 20n])) || !named.has(String([start - 39n, start - 20n])))
-				named.add(String(await drop()));
-			for (let key = 0n; key < start - 20n; key += 20n)
-				expect(named.has(String([key + 1n, key + 20n]))).toBe(true);
+			while (!rest.every((gap) => named.has(gap))) named.add(String(await drop()));
 		} finally {
 			await sub.close();
 		}

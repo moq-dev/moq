@@ -10441,6 +10441,9 @@ struct Cursor {
 	record: Record,
 	/// The drops a wire publisher forwards, once it first polls for one.
 	drops: Option<Box<DropCursor>>,
+	/// The lowest key those drops are reported from, above the floor; see
+	/// [`Subscriber::set_drop_floor`].
+	drop_floor: u64,
 	/// What this cursor misses and asks fills for, once it first reads.
 	misses: Option<Box<miss::Misses>>,
 	/// The keys a bounded window owes that the local floor or cap keeps out and the track
@@ -10870,6 +10873,17 @@ impl DropCursor {
 			_ if rescan => None,
 			Some(scanned) if *scanned == scan => Some(Vec::new()),
 			Some((old_span, _, old_drift)) if old_span == span => self.grown(state, window, old_drift.as_ref(), span),
+			// Only the span's start fell, as a lowered drop floor moves it: just the keys it
+			// newly covers, so serving groups one by one below it never rescans what it held.
+			Some((old_span, revision, old_drift))
+				if old_span.end == span.end
+					&& span.start < old_span.start
+					&& *revision == within.revision
+					&& *old_drift == self.drift =>
+			{
+				let lowered = span.start..old_span.start;
+				Some(vec![lowered])
+			}
 			_ => None,
 		};
 		let full = grown.is_none();
@@ -11083,6 +11097,7 @@ impl Cursor {
 			seek_pending: BTreeMap::new(),
 			record: Record::default(),
 			drops: None,
+			drop_floor: 0,
 			misses: None,
 			kept_out: None,
 			routed_out: None,
@@ -11134,7 +11149,7 @@ impl Cursor {
 			idle::Idle::reopen(&mut self.idle);
 		}
 		// A cap at or below the floor leaves nothing to report, not a reversed span.
-		let floor = self.floor();
+		let floor = self.floor().max(self.drop_floor);
 		let within = Within {
 			span: floor..self.end_key.unwrap_or(u64::MAX).max(floor),
 			window: &self.filter.window,
@@ -13995,6 +14010,17 @@ impl Subscriber {
 				logical.record.untell(range.clone());
 				resume.untell(range);
 			}
+		}
+	}
+
+	/// Report no run given up below `key`, on a front through whichever copy serves: its wire
+	/// is owed none there, so a budget widening never rescans the history below it. Lowering it
+	/// owes what it newly covers, so the runs left untold there are reported then.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn set_drop_floor(&mut self, key: u64) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => cursor.drop_floor = key,
+			Inner::Resume(resume, _) => resume.set_drop_floor(key),
 		}
 	}
 

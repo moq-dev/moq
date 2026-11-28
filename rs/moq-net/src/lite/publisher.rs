@@ -6075,8 +6075,14 @@ enum Single {
 		/// was served, so it waits for the start, or goes out alone once none can arrive.
 		held_end: Option<lite::SubscribeEnd>,
 	},
-	/// Reported: delivery starts at this group.
-	Started(u64),
+	/// Reported.
+	Started {
+		/// Delivery starts at this group, lowered by an update asking for groups below it.
+		from: u64,
+		/// The lowest key the wire is told of drops from: what the start named, lowered by a
+		/// group served below it, which owes the gaps between, or by a lowered start.
+		drop_floor: u64,
+	},
 }
 
 /// A lite-07 subscription's answers, one per range.
@@ -6151,7 +6157,7 @@ impl Answer {
 	fn from(&self) -> Option<u64> {
 		match self {
 			Self::Legacy | Self::Single(Single::Waiting { .. }) => None,
-			Self::Single(Single::Started(from)) => Some(*from),
+			Self::Single(Single::Started { from, .. }) => Some(*from),
 			Self::Ranges(ranges) => ranges.delivery.from(),
 		}
 	}
@@ -6484,7 +6490,7 @@ impl TrackRun {
 	/// subscriber FIN arrives before anything has been written or served on this stream.
 	fn take_one_shot(&mut self) -> Option<OneShotRequest> {
 		let untouched = match &self.answer {
-			Answer::Legacy | Answer::Single(Single::Started(_)) => false,
+			Answer::Legacy | Answer::Single(Single::Started { .. }) => false,
 			Answer::Single(Single::Waiting { first, .. }) => first.is_none(),
 			Answer::Ranges(ranges) => matches!(ranges.delivery, Delivery::Unresolved { served: None, .. }),
 		};
@@ -6637,12 +6643,24 @@ impl TrackRun {
 		if let Some(start) = floor {
 			self.floor = start;
 			// Before SUBSCRIBE_START nothing is owed yet; the start accounts for it.
-			if let Answer::Single(Single::Started(resolved)) = &mut self.answer {
-				// A lowered floor owes the groups it newly asks for, so the end sweep covers them.
-				// A raised one sends no early drop: the subscriber already stops owing below its
-				// floor, and a later update may lower it again to reopen those groups.
-				*resolved = (*resolved).min(start);
+			if let Answer::Single(Single::Started { from, .. }) = &mut self.answer {
+				// A lowered floor owes the groups it newly asks for, so the end sweep covers them,
+				// and the drops there go out now. A raised one sends no early drop: the subscriber
+				// already stops owing below its floor, and a later update may lower it again to
+				// reopen those groups.
+				*from = (*from).min(start);
+				self.lower_drop_floor(start);
 			}
+		}
+	}
+
+	/// Before lite-07, once started: report the drops from `key` on, as the wire is now owed them.
+	fn lower_drop_floor(&mut self, key: u64) {
+		if let Answer::Single(Single::Started { drop_floor, .. }) = &mut self.answer
+			&& key < *drop_floor
+		{
+			*drop_floor = key;
+			self.track.set_drop_floor(key);
 		}
 	}
 
@@ -7767,7 +7785,13 @@ impl TrackRun {
 					first,
 					skipped,
 					held_end,
-				} = std::mem::replace(single, Single::Started(start))
+				} = std::mem::replace(
+					single,
+					Single::Started {
+						from: start,
+						drop_floor: start,
+					},
+				)
 				else {
 					unreachable!("resolved once");
 				};
@@ -7779,7 +7803,14 @@ impl TrackRun {
 					start: Some(start),
 					largest: lite::Edge::Unknown,
 				}))?;
-				self.name_skipped(start, &skipped, writer)?;
+				let reach = self.name_skipped(start, &skipped, writer)?;
+				// Nothing below what the start named is owed, so a budget widening never rescans the
+				// history there: a long one would otherwise be given up again ahead of every group.
+				self.answer = Answer::Single(Single::Started {
+					from: start,
+					drop_floor: reach,
+				});
+				self.track.set_drop_floor(reach);
 				// An end declared while this start was held follows it.
 				if let Some(end) = held_end {
 					writer.buffer(&lite::SubscribeResponse::End(end))?;
@@ -7852,12 +7883,13 @@ impl TrackRun {
 	/// track's own freshness bound is final all the same, since no budget reaches past that bound:
 	/// a relay reading from the oldest group would otherwise wait on it forever. Earlier drafts
 	/// name a drop with no range, which a capped read could still serve, so they stop there.
+	/// Returns the lowest key named from: everything given up from there to the start was.
 	fn name_skipped(
 		&mut self,
 		start: u64,
 		skipped: &RangeMap<u64, Hole>,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
-	) -> Result<(), Error> {
+	) -> Result<u64, Error> {
 		let bound = self
 			.ctx
 			.version
@@ -7900,7 +7932,7 @@ impl TrackRun {
 				self.forward_range(part, hole, writer)?;
 			}
 		}
-		Ok(())
+		Ok(reach)
 	}
 
 	/// Open a group machine for `group`, which waits for stream credit. The cursor hands it
@@ -7909,6 +7941,8 @@ impl TrackRun {
 		let key = group.start;
 		let frame_start = group.index();
 		self.mark_served(key..key + 1);
+		// A group below the drops named so far, as a wider budget serves, owes the gaps between.
+		self.lower_drop_floor(key);
 		tracing::debug!(subscribe = self.ctx.id, track = %self.ctx.track_name, key, "serving group");
 		self.give_way();
 		self.open(group, frame_start);
@@ -14153,15 +14187,15 @@ mod serve_group_test {
 				"{version:?} routed {routed}: start {start}"
 			);
 
-			let update = |start| lite::SubscribeUpdate {
+			let update = |start, max| lite::SubscribeUpdate {
 				wanted_group: None,
 				order: crate::track::Order::Descending,
 				priority: 1,
-				max_delay: Some(Duration::from_millis(100)),
+				max_delay: Some(Duration::from_millis(max)),
 				ranges: vec![lite::Range::span(start, 0, None, None)],
 			};
 			let named = drops(&mut writer, &log, version).await.len();
-			run.replace(update(None));
+			run.replace(update(None, 100));
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			let after = drops(&mut writer, &log, version).await;
 			assert_eq!(
@@ -14170,8 +14204,31 @@ mod serve_group_test {
 				"{version:?} routed {routed}: an update keeping the start"
 			);
 
+			// A wider budget serves the cached groups it newly covers below the start, and names
+			// only the gaps between them, never the history below: on lite-05 the start pins the
+			// floor, so it serves none.
+			run.replace(update(None, 200));
+			let mut steps = 0;
+			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {
+				steps += 1;
+			}
+			let mut widened: Vec<_> = drops(&mut writer, &log, version).await.split_off(named);
+			widened.sort();
+			let covered: Vec<_> = match version.resolves_start() {
+				true => (start - 100..start - 20)
+					.step_by(20)
+					.map(|key| (key + 1, key + 19))
+					.collect(),
+				false => Vec::new(),
+			};
+			assert_eq!(widened, covered, "{version:?} routed {routed}: a widened budget");
+			assert!(
+				steps <= 2 * covered.len() + 2,
+				"{version:?} routed {routed}: {steps} steps to widen"
+			);
+
 			// One lowering the start asks for those keys, so each gap there is named then.
-			run.replace(update(Some(1)));
+			run.replace(update(Some(1), 200));
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			let lowered: Vec<_> = drops(&mut writer, &log, version).await.split_off(named);
 			for key in (0..start - 20).step_by(20) {

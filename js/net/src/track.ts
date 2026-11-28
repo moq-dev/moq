@@ -3579,6 +3579,12 @@ export interface WireRecord {
 	tell(start: bigint, end: bigint, report: Omit<Reported, "start" | "end">): void;
 	/** Forget what was recorded of `[start, end)` without going out on the wire. */
 	untell(start: bigint, end: bigint): void;
+	/**
+	 * Report no run given up below `key`, on a front through whichever copy serves: the wire is owed
+	 * none there, so a budget widening never rescans the history below it. Lowering it owes what it
+	 * newly covers. Mirrors the Rust `track::Subscriber::set_drop_floor`.
+	 */
+	setDropFloor(key: bigint): void;
 }
 
 /**
@@ -3687,6 +3693,9 @@ export class Subscriber {
 	// passed, so nothing there is reported again. Mirrors the Rust `Record::floor`, which folds
 	// under pool pressure; a key-order read folds at where it is instead (see #fold).
 	#floor = 0n;
+	// The lowest key a wire publisher's drops are reported from, above the cursor's floor; see
+	// `WireRecord.setDropFloor`.
+	#dropFloor = 0n;
 	// A wire publisher reads #reported as what its wire was told, so it never folds.
 	#wired = false;
 	// What an ordered read owes before its next group; unset before its first read. See #tryItem.
@@ -4301,7 +4310,14 @@ export class Subscriber {
 				reported.set(start, end);
 				this.#resume?.untell(start, end);
 			},
+			setDropFloor: (key) => this.#setDropFloor(key),
 		};
+	}
+
+	// See `WireRecord.setDropFloor`. A front hands it to whichever copy serves.
+	#setDropFloor(key: bigint): void {
+		this.#dropFloor = key;
+		this.#resume?.setDropFloor(key);
 	}
 
 	private constructor(name: string, state: TrackState) {
@@ -5549,6 +5565,7 @@ export class Subscriber {
 			// A copy that is itself a front has copies of its own that reported it.
 			subscriber.#resume?.untell(start, end);
 		};
+		hooks.setDropFloor = (subscriber, key) => subscriber.#setDropFloor(key);
 		hooks.wire = (subscriber) => subscriber.#wireRecord();
 		hooks.deliveredRuns = (subscriber) => subscriber.#delivered.runs;
 		hooks.reportedRuns = (subscriber) => subscriber.#reported.size;
@@ -6298,7 +6315,7 @@ export class Subscriber {
 	// reported, with why.
 	#report(from: bigint, to: bigint, hole: Hole & { own?: boolean }): (Recv & { kind: "drop" }) | undefined {
 		const { start, end } = this.#cursor.peek();
-		for (const run of this.#window.runs(max(from, start), min(to, end ?? to))) {
+		for (const run of this.#window.runs(max(max(from, start), this.#dropFloor), min(to, end ?? to))) {
 			const dropped = this.#reportRun(run.start, run.end, hole);
 			if (dropped) return dropped;
 		}
@@ -6330,7 +6347,9 @@ export class Subscriber {
 			}
 		}
 		this.#settle();
-		const { start, end } = this.#cursor.peek();
+		const cursor = this.#cursor.peek();
+		const { end } = cursor;
+		const start = max(cursor.start, this.#dropFloor);
 		// The whole span is folded in again only after the window, the budget, or what settles a
 		// stale run moved, since out-of-window and unsettling runs were skipped and may be owed
 		// now; otherwise only the runs that changed are, so a drop costs each reader the runs it
@@ -6340,15 +6359,19 @@ export class Subscriber {
 		const { budget } = this.#drift();
 		const coverage = this.#coverage();
 		const seen = this.#dropsSeen;
-		const full =
+		const moved =
 			!seen ||
 			seen.refused !== refused.peek() ||
-			seen.start !== start ||
 			seen.end !== end ||
 			seen.revision !== revision ||
 			!budget.equals(seen.budget) ||
 			!sameCoverage(seen.coverage, coverage);
+		// Only the span's start fell, as a lowered drop floor moves it: just the keys it newly covers,
+		// so serving groups one by one below it never rescans what it held. Mirrors the Rust
+		// `DropCursor::next`.
+		const full = moved || seen.start < start;
 		const changed: Run[] = full ? [{ start, end: end ?? UNBOUNDED }] : drops.since(seen.drops);
+		if (!full && start < seen.start) changed.push({ start, end: seen.start });
 		if (full) this.#pending = this.#pending.filter((run) => !run.received);
 		this.#dropsSeen = {
 			drops: drops.revision,
