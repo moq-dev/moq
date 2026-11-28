@@ -764,7 +764,7 @@ async def test_fetch_group_and_serve_dynamic_miss():
     assert not fill.is_wanted(8)
 
     produced = fill.accept(7)
-    produced.write_frame(b"archive", moq.Timestamp(140_000, 1_000_000))
+    produced.write_frame(b"archive", moq.Timestamp(7, 1_000_000))
     produced.finish()
 
     fetched = await asyncio.wait_for(pending, timeout=5.0)

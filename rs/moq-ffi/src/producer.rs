@@ -635,7 +635,8 @@ impl MoqFill {
 	}
 
 	/// Insert group `start` and return a producer for filling it. The first group starts
-	/// at [`start`](Self::start)'s frame, so its frames keep their indices.
+	/// at [`start`](Self::start)'s frame, so its frames keep their indices. On a timed track,
+	/// frame 0 must be stamped at `start`, the group's name, or its write fails.
 	pub fn accept(&self, start: u64) -> Result<Arc<MoqGroupProducer>, MoqError> {
 		let _guard = crate::ffi::enter();
 		let group = self.inner.accept(start, None)?.ok_or(moq_net::Error::Duplicate)?;

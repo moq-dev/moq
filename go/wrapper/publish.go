@@ -400,7 +400,8 @@ func (f *Fill) WantedChanged(ctx context.Context) (*uint64, error) {
 }
 
 // Accept inserts group start and returns a producer for it. The first group
-// starts at Start's frame, so its frames keep their indices.
+// starts at Start's frame, so its frames keep their indices. On a timed track,
+// frame 0 must be stamped at start, the group's name, or its write fails.
 func (f *Fill) Accept(start uint64) (*GroupProducer, error) {
 	inner, err := f.inner.Accept(start)
 	if err != nil {

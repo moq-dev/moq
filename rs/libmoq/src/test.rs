@@ -5451,7 +5451,7 @@ fn track_dynamic_serves_a_fetch_miss() {
 	assert!(moq_group_request_free(request) < 0, "accept consumes the request");
 	let payload = b"fetched";
 	assert_eq!(
-		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(100_000)) },
+		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(5)) },
 		0
 	);
 	assert_eq!(moq_publish_group_finish(group), 0);
@@ -5755,7 +5755,7 @@ fn track_request_dynamic_survives_accept() {
 	let group = id(moq_group_request_accept(group_request));
 	let payload = b"archive";
 	assert_eq!(
-		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(180_000)) },
+		unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(9)) },
 		0
 	);
 	assert_eq!(moq_publish_group_finish(group), 0);

@@ -3391,7 +3391,7 @@ async fn dynamic_track_serves_fetch_miss_and_priority() {
 	group
 		.write_frame(MoqFrame {
 			payload: b"fetched".to_vec(),
-			timestamp: us(100_000),
+			timestamp: us(5),
 		})
 		.unwrap();
 	group.finish().unwrap();
@@ -3404,7 +3404,7 @@ async fn dynamic_track_serves_fetch_miss_and_priority() {
 	assert_eq!(fetched.start(), 5);
 	let frame = fetched.read_frame().await.unwrap().expect("expected fetched frame");
 	assert_eq!(frame.payload, b"fetched".to_vec());
-	assert_eq!(micros(frame.timestamp), 100_000);
+	assert_eq!(micros(frame.timestamp), 5);
 }
 
 #[tokio::test]
@@ -3537,7 +3537,7 @@ async fn requested_track_dynamic_survives_accept() {
 	group
 		.write_frame(MoqFrame {
 			payload: b"archive".to_vec(),
-			timestamp: us(180_000),
+			timestamp: us(9),
 		})
 		.unwrap();
 	group.finish().unwrap();
@@ -3549,7 +3549,7 @@ async fn requested_track_dynamic_survives_accept() {
 		.unwrap();
 	let frame = fetched.read_frame().await.unwrap().expect("expected archive frame");
 	assert_eq!(frame.payload, b"archive".to_vec());
-	assert_eq!(micros(frame.timestamp), 180_000);
+	assert_eq!(micros(frame.timestamp), 9);
 }
 
 #[tokio::test]

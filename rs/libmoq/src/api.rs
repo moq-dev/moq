@@ -4135,9 +4135,10 @@ pub unsafe extern "C" fn moq_group_request_frame_start(request: u32, dst: *mut u
 ///
 /// Consumes the request handle. The returned producer starts at
 /// [moq_group_request_frame_start], so the first frame you write lands at that
-/// index. Returns a non-zero group handle usable with [moq_publish_group_frame]
-/// and [moq_publish_group_finish], or a negative code on failure, including when
-/// the group is already cached.
+/// index. On a timed track, frame 0 must be stamped at [moq_group_request_start], the
+/// group's name, or its write fails. Returns a non-zero group handle usable with
+/// [moq_publish_group_frame] and [moq_publish_group_finish], or a negative code on
+/// failure, including when the group is already cached.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_group_request_accept(request: u32) -> i32 {
 	ffi::enter(move || {
