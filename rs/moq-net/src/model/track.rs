@@ -6699,7 +6699,8 @@ impl Producer {
 
 	/// End the track as dropping its last producer does, except it is never asked for again: a
 	/// track nobody wants closes cleanly at its live edge, and one a reader still wants aborts
-	/// with [`Error::Dropped`].
+	/// with [`Error::Dropped`]. A track whose end was declared ([`finish_at`](Self::finish_at))
+	/// is sealed at that end instead of aborted, so its readers end cleanly.
 	///
 	/// For a producer whose content the track's next producer could not continue, such as a log
 	/// riding one group, where dropping would hand a reader still wanting the track to that next
@@ -6711,6 +6712,10 @@ impl Producer {
 		// finished if its producer declared its end.
 		let finished = self.state.read().outcome.end().is_some();
 		self.alive.unlist(finished);
+		// Publishing ends either way, and a closed track can't release it later.
+		if let Ok(mut state) = self.state.write() {
+			state.release_ingress();
+		}
 		match self.state.write_unwanted() {
 			kio::Unwanted::Idle(state) => Alive::close_unwanted(state),
 			kio::Unwanted::Wanted => {
