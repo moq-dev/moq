@@ -835,7 +835,8 @@ async fn export_picks_the_best_selected_rendition() {
 		.next()
 		.await
 		.unwrap()
-		.unwrap();
+		.unwrap()
+		.value;
 	let small = snapshot
 		.video
 		.renditions

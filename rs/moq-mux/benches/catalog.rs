@@ -103,7 +103,7 @@ impl Fanout {
 		let (mut publishes, mut updates) = (0, 0);
 		for (index, subscriber) in self.subscribers.iter_mut().enumerate() {
 			while let Poll::Ready(catalog) = subscriber.poll_next(&self.waiter) {
-				let catalog = catalog.unwrap().unwrap();
+				let catalog = catalog.unwrap().unwrap().value;
 				if index == 0 {
 					publishes += 1;
 				}

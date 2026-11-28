@@ -129,7 +129,8 @@ async fn main() -> anyhow::Result<()> {
 			let catalog = catalogs
 				.next()
 				.await?
-				.context("catalog ended before declaring its join interval")?;
+				.context("catalog ended before declaring its join interval")?
+				.value;
 			let renditions = catalog.video.renditions.len() + catalog.audio.renditions.len();
 			if catalog.sync.interval.is_some() && renditions == 2 {
 				break catalog;

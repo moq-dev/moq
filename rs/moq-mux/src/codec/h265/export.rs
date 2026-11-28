@@ -95,8 +95,8 @@ mod tests {
 	impl Stream for Once {
 		type Ext = ();
 
-		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<Catalog>>> {
-			Poll::Ready(Ok(self.0.take()))
+		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog>>>> {
+			Poll::Ready(Ok(self.0.take().map(|catalog| moq_json::Timed::new(catalog, moq_net::Timestamp::ZERO))))
 		}
 	}
 

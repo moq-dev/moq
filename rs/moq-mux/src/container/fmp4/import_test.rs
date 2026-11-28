@@ -1955,7 +1955,8 @@ async fn test_msf_catalog_roundtrip() {
 		.next()
 		.await
 		.expect("MSF catalog should decode")
-		.expect("MSF catalog should be present");
+		.expect("MSF catalog should be present")
+		.value;
 
 	// Same expectations as `test_bbb_catalog`, ensuring hang -> MSF -> hang preserves
 	// codec, geometry, and CMAF init data.

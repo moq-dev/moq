@@ -2173,7 +2173,7 @@ where
 			match catalog.poll_next(waiter)? {
 				Poll::Ready(Some(snapshot)) => {
 					self.program.cataloged = true;
-					self.program.held_catalog = Some(snapshot);
+					self.program.held_catalog = Some(snapshot.value);
 				}
 				Poll::Ready(None) => {
 					self.program.feed = Feed::Ended;

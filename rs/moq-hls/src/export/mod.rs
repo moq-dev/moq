@@ -612,7 +612,7 @@ impl WatchCatalog {
 			unreachable!("reading the catalog");
 		};
 		if let Poll::Ready(next) = consumer.poll_next(waiter) {
-			return Poll::Ready(next.map_err(|err| {
+			return Poll::Ready(next.map(|next| next.map(|timed| timed.value)).map_err(|err| {
 				tracing::warn!(%err, "broadcast catalog stream ended with error");
 				err.into()
 			}));

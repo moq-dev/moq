@@ -798,7 +798,7 @@ impl<S: Stream> Play<S> {
 			}
 			catalog = kio::clock::timeout(PLAY_RESOLVE_TIMEOUT, CatalogStream::next(&mut check)) => {
 				match catalog {
-					Ok(Ok(Some(catalog))) => catalog,
+					Ok(Ok(Some(catalog))) => catalog.value,
 					Ok(Ok(None)) => {
 						tracing::debug!(peer = %self.peer, %path, "play catalog ended before a snapshot");
 						return self.reject("stream not available").await;

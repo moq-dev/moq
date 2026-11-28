@@ -115,7 +115,7 @@ impl EgressSource {
 	/// which takes the receiver via [`Self::take_writes`].
 	pub async fn new(source: moq_mux::Source) -> Result<Self> {
 		let mut consumer = source.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang).await?;
-		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?;
+		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?.value;
 		let (catalog_tx, catalog) = watch::channel(catalog);
 		let catalog_end = tokio::spawn(follow_catalog(consumer, catalog_tx));
 
@@ -215,7 +215,7 @@ async fn follow_catalog(mut consumer: moq_mux::catalog::Consumer<()>, tx: watch:
 		tokio::select! {
 			next = consumer.next() => match next {
 				Ok(Some(catalog)) => {
-					tx.send_replace(catalog);
+					tx.send_replace(catalog.value);
 				}
 				Ok(None) => return Ok(()),
 				Err(err) => {

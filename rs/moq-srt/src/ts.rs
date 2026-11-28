@@ -591,7 +591,8 @@ mod tests {
 			.await
 			.expect("catalog timed out")
 			.unwrap()
-			.expect("a catalog");
+			.expect("a catalog")
+			.value;
 		let program = snapshot.ext.mpegts.program.as_ref().expect("the PAT identity");
 		let pids = snapshot.ext.mpegts.tracks.values().map(|track| track.pid).collect();
 		(program.program_number, pids)
@@ -823,7 +824,8 @@ mod tests {
 				.await
 				.expect("no catalog snapshot carried the cue track")
 				.unwrap()
-				.expect("the catalog ended without the cue track");
+				.expect("the catalog ended without the cue track")
+				.value;
 			if let Some((name, track)) = snapshot.ext.mpegts.tracks.iter().find(|(_, track)| {
 				track
 					.verbatim

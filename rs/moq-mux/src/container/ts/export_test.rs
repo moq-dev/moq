@@ -169,11 +169,11 @@ async fn custom_selected_catalog_drives_export_and_follow() {
 	impl Stream for Once {
 		type Ext = ();
 
-		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<Catalog>>> {
+		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog>>>> {
 			assert!(!self.ended, "an ended catalog must not be polled again");
 			let snapshot = self.snapshot.take();
 			self.ended = snapshot.is_none();
-			Poll::Ready(Ok(snapshot))
+			Poll::Ready(Ok(snapshot.map(|catalog| moq_json::Timed::new(catalog, moq_net::Timestamp::ZERO))))
 		}
 	}
 

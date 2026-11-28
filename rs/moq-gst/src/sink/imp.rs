@@ -1470,7 +1470,9 @@ mod tests {
 		catalog: &mut moq_mux::catalog::Consumer,
 	) -> std::task::Poll<moq_mux::Result<Option<moq_mux::catalog::hang::Catalog>>> {
 		use moq_mux::catalog::Stream;
-		catalog.poll_next(&kio::Waiter::noop())
+		catalog
+			.poll_next(&kio::Waiter::noop())
+			.map_ok(|next| next.map(|timed| timed.value))
 	}
 
 	#[test]
