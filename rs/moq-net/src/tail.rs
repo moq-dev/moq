@@ -70,9 +70,13 @@ impl Tail {
 		}
 	}
 
-	/// See [`Ledger::overflowed`]: the tail can no longer settle by accounting.
-	pub fn overflowed(&self) -> bool {
-		self.ledger.overflowed()
+	/// Whether a proven tail lost the proof for `owed`: a range it does not cover reaches below
+	/// what its ledger [forgot](Ledger::forgotten), so it cannot tell a group still owed from one
+	/// it forgot was accounted for, and waiting could never settle.
+	pub fn lost(&self, owed: &[Range<u64>]) -> bool {
+		self.ledger
+			.forgotten()
+			.is_some_and(|below| owed.iter().any(|owed| owed.start < below && !self.covers(owed.clone())))
 	}
 
 	/// Record that the publisher's FIN ended the track.
@@ -104,14 +108,14 @@ impl Tail {
 	/// Bill the ledger's gaps, then pay what the pool is owed from them: fold the oldest gaps
 	/// early, giving up on them as the grace passing would, until the debt is paid or none is
 	/// left. The run they split is the subscription's own, so an in-order feed bills nothing.
-	/// A proven tail folds none, so its gaps stay billed, bounded by [`crate::ledger::MAX_RUNS`].
+	/// A proven tail folds no gap: it forgets its lowest runs instead (see [`Self::lost`]).
 	fn rebill(&mut self) {
 		let Some(bill) = &mut self.bill else {
 			return;
 		};
 		let bytes = |ledger: &Ledger| ledger.len().saturating_sub(1) as u64 * RUN_OVERHEAD;
 		bill.set(bytes(&self.ledger));
-		while bill.debt() > 0 && self.ledger.fold_oldest().is_some() {
+		while bill.debt() > 0 && self.ledger.give_up_oldest() {
 			bill.set(bytes(&self.ledger));
 		}
 	}
@@ -328,6 +332,26 @@ mod tests {
 			tail.account(1..3, runtime.now());
 		}
 		settled.await;
+	}
+
+	/// A proven tail past MAX_RUNS forgets its lowest runs rather than folding a gap: a range
+	/// reaching below what it forgot has lost its proof, while one above still settles.
+	#[test]
+	fn a_proven_tail_loses_proof_only_below_what_it_forgot() {
+		let now = Instant::ZERO;
+		let mut tail = Tail::proven();
+		let cap = crate::ledger::MAX_RUNS as u64;
+		for i in 0..=cap {
+			tail.account(i * 2..i * 2 + 1, now);
+		}
+		// The lowest run, 0..1, was forgotten; 1..2 was never named.
+		assert!(tail.lost(&[0..1]), "forgotten");
+		assert!(!tail.lost(&[1..2]), "a gap above what it forgot is still waited for");
+		assert!(tail.lost(&[0..2]), "reaches below what it forgot");
+		let top = cap * 2;
+		assert!(!tail.lost(&[top..top + 1]), "above what it forgot");
+		assert!(tail.covers(top..top + 1));
+		assert!(!tail.lost(&[top + 1..top + 2]), "still owed, and waited for");
 	}
 
 	/// A stream that outlives the grace still reaches `complete` once it finishes.

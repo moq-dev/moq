@@ -29,7 +29,7 @@ pub(crate) fn grace(max_delay: Duration) -> Duration {
 
 /// Maximum number of disjoint runs retained in a single [`Ledger`], bounding memory even when
 /// no grace expires gaps. Past it, an unproven ledger folds its oldest gap and a
-/// [proven](Ledger::proven) one refuses the run (see [`Ledger::overflowed`]).
+/// [proven](Ledger::proven) one forgets its lowest run (see [`Ledger::forgotten`]).
 pub(crate) const MAX_RUNS: usize = 4096;
 
 /// Heap a ledger keeps per run: the run, its age entry, and its two entries in [`Changes`].
@@ -62,8 +62,9 @@ pub(crate) struct Ledger {
 	// Lite-07: the publisher names every start, so a gap is never given up on. Folding one
 	// would claim groups were accounted for that never were.
 	proven: bool,
-	// A proven ledger at MAX_RUNS refused a new run, so it no longer holds every account.
-	overflowed: bool,
+	// Below this, a proven ledger forgot runs to stay within MAX_RUNS or pay pool debt, so a
+	// key there it does not cover may still have been accounted for.
+	forgotten: Option<u64>,
 	changes: Changes,
 }
 
@@ -118,7 +119,7 @@ impl Ledger {
 			ages: BTreeSet::new(),
 			grace,
 			proven: false,
-			overflowed: false,
+			forgotten: None,
 			changes: Changes::default(),
 		}
 	}
@@ -138,7 +139,7 @@ impl Ledger {
 	}
 
 	/// Record `groups` as accounted for. Gaps fold only on [`Self::expire`], or past
-	/// [`MAX_RUNS`] on an unproven ledger; a proven one refuses a new run there instead.
+	/// [`MAX_RUNS`] on an unproven ledger; a proven one forgets its lowest run there instead.
 	pub fn account(&mut self, groups: Range<u64>, now: Instant) {
 		if groups.is_empty() {
 			return;
@@ -152,15 +153,6 @@ impl Ledger {
 			.filter(|(_, run)| run.end >= groups.start)
 			.map(|(&start, run)| (start, run.end));
 		if below.is_some_and(|(_, end)| groups.end <= end) {
-			return;
-		}
-		// A run neither extending one below nor reaching one above adds a run.
-		if self.proven
-			&& self.runs.len() >= MAX_RUNS
-			&& below.is_none()
-			&& self.runs.range(groups.start..=groups.end).next().is_none()
-		{
-			self.overflowed = true;
 			return;
 		}
 		let first = below.map_or(groups.start, |(start, _)| start);
@@ -184,7 +176,7 @@ impl Ledger {
 			}
 		}
 		self.changes.insert(first..end);
-		while self.runs.len() > MAX_RUNS && self.fold_oldest().is_some() {}
+		while self.runs.len() > MAX_RUNS && self.give_up_oldest() {}
 	}
 
 	/// Account a live arrival, refreshing a cached incarnation even if its key was
@@ -216,6 +208,22 @@ impl Ledger {
 			previous.end = run.end;
 			self.changes.insert(lower..run.end);
 		}
+	}
+
+	/// Shed one run to bound the ledger, returning whether it did: fold the oldest gap, giving
+	/// up on it early, or on a proven ledger, which never gives up on a gap, forget the lowest
+	/// run, claiming less than it was told rather than more.
+	pub fn give_up_oldest(&mut self) -> bool {
+		if !self.proven {
+			return self.fold_oldest().is_some();
+		}
+		if self.runs.len() < 2 {
+			return false;
+		}
+		let (&start, _) = self.runs.first_key_value().expect("two runs");
+		let run = self.remove(start);
+		self.forgotten = Some(self.forgotten.map_or(run.end, |below| below.max(run.end)));
+		true
 	}
 
 	/// Fold the oldest gap into the runs around it however young, giving up on it early,
@@ -301,10 +309,11 @@ impl Ledger {
 		}
 	}
 
-	/// Whether a proven ledger refused a run past [`MAX_RUNS`]: what it holds is still true, but
-	/// the groups it refused stay unaccounted however the publisher names them later.
-	pub fn overflowed(&self) -> bool {
-		self.overflowed
+	/// The exclusive end of the runs a proven ledger forgot, `None` while it forgot none: a key
+	/// below it that the ledger does not cover may have been accounted for, so nothing proves it
+	/// is still owed.
+	pub fn forgotten(&self) -> Option<u64> {
+		self.forgotten
 	}
 
 	/// How long a gap is waited for once a later group opened it.
@@ -633,11 +642,10 @@ mod tests {
 		assert!(!ledger.covers(newest - 1..newest));
 	}
 
-	/// A proven ledger never folds a gap to stay under MAX_RUNS: it refuses only a run that
-	/// would add one, still merging runs and extending them, so it holds no more than MAX_RUNS
-	/// and claims nothing it was not told.
+	/// A proven ledger never folds a gap to stay within MAX_RUNS: it forgets its lowest run,
+	/// claiming less than it was told, and says how far it forgot.
 	#[test]
-	fn a_proven_ledger_refuses_new_runs_past_max_runs_without_folding() {
+	fn a_proven_ledger_forgets_its_lowest_run_past_max_runs_without_folding() {
 		let now = Instant::ZERO;
 		let mut ledger = Ledger::proven();
 		let cap = MAX_RUNS as u64;
@@ -645,36 +653,26 @@ mod tests {
 			ledger.account(i * 2..i * 2 + 1, now);
 		}
 		assert_eq!(ledger.len(), MAX_RUNS);
-		assert!(!ledger.overflowed());
+		assert_eq!(ledger.forgotten(), None);
 
-		// A new disjoint run is refused, leaving every gap owed.
-		let past = cap * 2 + 10;
-		ledger.account(past..past + 1, now);
-		assert!(ledger.overflowed());
+		// One more run forgets the lowest, folding no gap.
+		ledger.account(cap * 2..cap * 2 + 1, now);
 		assert_eq!(ledger.len(), MAX_RUNS);
-		assert!(!ledger.covers(past..past + 1));
-		for i in 0..cap - 1 {
+		assert_eq!(ledger.forgotten(), Some(1));
+		assert!(!ledger.covers(0..1), "forgotten, not claimed");
+		for i in 1..cap {
 			assert!(!ledger.covers(i * 2 + 1..i * 2 + 2), "gap {} folded", i * 2 + 1);
+			assert!(ledger.covers(i * 2..i * 2 + 1));
 		}
 
-		// Neither grace nor pool pressure gives up on a gap.
+		// Neither grace nor pool pressure folds a gap: shedding forgets the lowest run too.
 		ledger.set_grace(Duration::ZERO);
 		ledger.expire(now.saturating_add(Duration::from_secs(3600)));
 		assert_eq!(ledger.fold_oldest(), None);
 		assert_eq!(ledger.len(), MAX_RUNS);
-
-		// Filling a gap merges two runs; extending the last adds none.
-		ledger.account(1..2, now);
-		assert_eq!(ledger.len(), MAX_RUNS - 1);
-		assert!(ledger.covers(0..3));
-		let last = (cap - 1) * 2;
-		ledger.account(last + 1..last + 5, now);
-		assert_eq!(ledger.len(), MAX_RUNS - 1);
-		assert!(ledger.covers(last..last + 5));
-
-		// Room again: a new run is taken.
-		ledger.account(past..past + 1, now);
-		assert_eq!(ledger.len(), MAX_RUNS);
-		assert!(ledger.covers(past..past + 1));
+		assert!(ledger.give_up_oldest());
+		assert_eq!(ledger.forgotten(), Some(3));
+		assert!(!ledger.covers(3..4) && !ledger.covers(2..3));
+		assert!(ledger.covers(4..5));
 	}
 }

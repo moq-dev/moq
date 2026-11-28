@@ -13094,6 +13094,13 @@ fn wire_join(range: &lite::Range) -> Option<(Option<Duration>, Option<u64>)> {
 	}
 }
 
+/// Why a lite-07 subscription whose tail lost the proof for what it owes gives its track back:
+/// this route cannot prove the track's end, so another one is asked, and the session stays up.
+fn lost_proof(serve: &TrackServe) -> Error {
+	tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail forgot runs it still owes");
+	Error::Unroutable
+}
+
 /// The narrowest max age among the live joins of `live`, `Duration::MAX` for none: the budget
 /// an upstream may judge a group too old under, which a stream reset as too old names nowhere.
 fn narrowest(live: &lite::LiveRanges) -> Duration {
@@ -15996,8 +16003,9 @@ impl ServeLoop {
 	}
 
 	/// Whether the tail of a lite-07 subscription the publisher finished has settled, so the
-	/// copy can FIN it: every owed group accounted for, or the grace passed.
-	fn poll_finishing(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+	/// copy can FIN it: every owed group accounted for, or the grace passed. An error once the
+	/// tail lost the proof for what is owed, which no waiting settles.
+	fn poll_finishing(&mut self, serve: &TrackServe, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let Sub::Active(active) = &mut self.sub else {
 			return Poll::Pending;
 		};
@@ -16013,10 +16021,18 @@ impl ServeLoop {
 		let Some(settle) = &mut active.finishing else {
 			return Poll::Pending;
 		};
-		settle.poll(waiter, |tail| {
-			owed.as_ref()
+		// The settle watches the tail, so a run it forgets wakes this.
+		let mut lost = false;
+		ready!(settle.poll(waiter, |tail| {
+			lost = owed.as_ref().is_some_and(|owed| tail.lost(owed));
+			lost || owed
+				.as_ref()
 				.is_some_and(|owed| owed.iter().all(|owed| tail.covers(owed.clone())))
-		})
+		}));
+		match lost {
+			true => Poll::Ready(Err(lost_proof(serve))),
+			false => Poll::Ready(Ok(())),
+		}
 	}
 
 	fn poll(&mut self, serve: &TrackServe, waiter: &kio::Waiter) -> Poll<ServeEnd> {
@@ -16147,14 +16163,10 @@ impl ServeLoop {
 						return Poll::Ready(ServeEnd::GiveBack(err));
 					}
 					Self::walk_fills(serve, &mut self.range_fills, &mut self.fetches, &self.serving);
-					// A proven tail that refused a run can never settle by accounting, and never
-					// folds a gap to pretend it did: the route failed to prove its end. The settle
-					// below watches the tail, so the refusal wakes this.
-					if let Sub::Active(active) = &self.sub
-						&& active.tail.read().overflowed()
+					if let (Sub::Active(active), Some(owed)) = (&self.sub, &owed)
+						&& active.tail.read().lost(owed)
 					{
-						tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail exceeded its run limit");
-						return Poll::Ready(ServeEnd::GiveBack(Error::BoundsExceeded(crate::coding::BoundsExceeded)));
+						return Poll::Ready(ServeEnd::GiveBack(lost_proof(serve)));
 					}
 					// Ending lite-07's subscription drops a recovery still out, so its end waits for
 					// them, as a lite-07 track does. Before lite-07 the finished copy takes them over.
@@ -16319,8 +16331,12 @@ impl ServeLoop {
 
 					// A lite-07 track the publisher finished ends once its tail settles, and once
 					// every recovery delivered what the tail no longer waits for: ending drops it.
-					if self.poll_finishing(waiter).is_ready() && !self.range_fills.recovering() {
-						return Poll::Ready(ServeEnd::Finished);
+					match self.poll_finishing(serve, waiter) {
+						Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
+						Poll::Ready(Ok(())) if !self.range_fills.recovering() => {
+							return Poll::Ready(ServeEnd::Finished);
+						}
+						_ => {}
 					}
 
 					// (3) Nobody holds this copy anymore. Its upstream subscription already

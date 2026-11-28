@@ -10,6 +10,8 @@ export interface TailOptions {
 	 * wire accounts for it (lite-07, which names every start). Read each time it is needed.
 	 */
 	grace?: () => Duration | undefined;
+	/** Lite-07: the publisher names every start, so the ledger never folds a gap (see {@link Tail.lost}). */
+	proven?: boolean;
 }
 
 /** A group stream a {@link Tail} counts, from its header until it is read to its end. */
@@ -54,7 +56,7 @@ interface Held {
  */
 export class Tail {
 	// The keys accounted for, whose gaps fold once the grace stops waiting for them.
-	#ledger = new Ledger();
+	#ledger: Ledger;
 	// Group streams whose header arrived, and those still being read and holding the end.
 	#streams = 0;
 	#active = 0;
@@ -70,6 +72,7 @@ export class Tail {
 
 	constructor(options: TailOptions = {}) {
 		this.#grace = options.grace ?? (() => GRACE);
+		this.#ledger = new Ledger({ proven: options.proven });
 	}
 
 	/** Release what the tail keeps beside its ledger, once its subscription ended. */
@@ -215,6 +218,16 @@ export class Tail {
 	/** Whether every key in `[start, end)` is accounted for. */
 	covers(start: bigint, end: bigint): boolean {
 		return this.#ledger.covers(start, end);
+	}
+
+	/**
+	 * Whether a proven tail lost the proof for `owed`: a run it does not cover reaches below what
+	 * its ledger forgot, so it cannot tell a group still owed from one it forgot was accounted for.
+	 * Mirrors the Rust `Tail::lost`.
+	 */
+	lost(owed: { start: bigint; end: bigint }[]): boolean {
+		const below = this.#ledger.forgotten;
+		return below !== undefined && owed.some((run) => run.start < below && !this.covers(run.start, run.end));
 	}
 
 	/**
