@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
@@ -25,11 +26,11 @@ const reference = (items: DefaultTheme.SidebarItem[], parent?: string): DefaultT
 		});
 const api = reference(JSON.parse(readFileSync(new URL("../lib/js/api/typedoc-sidebar.json", import.meta.url), "utf8")));
 
-// Sphinx emits standalone HTML that VitePress serves in dev and copies on build.
-const pythonReference = new URL("../public/lib/py/api/", import.meta.url);
 const pythonGenerator = fileURLToPath(new URL("../lib/py/build-api.sh", import.meta.url));
-rmSync(pythonReference, { recursive: true, force: true });
-execFileSync("bash", [pythonGenerator, fileURLToPath(pythonReference)], { stdio: "inherit" });
+function buildPythonReference(output: string) {
+	rmSync(output, { recursive: true, force: true });
+	execFileSync("bash", [pythonGenerator, output], { stdio: "inherit" });
+}
 
 export default defineConfig({
 	title: "Media over QUIC",
@@ -313,6 +314,13 @@ export default defineConfig({
 	// .md twin of every page so agents can read the docs without the HTML.
 	vite: {
 		plugins: [
+			{
+				name: "moq-python-reference",
+				apply: "serve",
+				config() {
+					buildPythonReference(fileURLToPath(new URL("../public/lib/py/api/", import.meta.url)));
+				},
+			},
 			llmstxt({
 				domain: "https://doc.moq.dev",
 				// Static files are already served verbatim.
@@ -326,6 +334,11 @@ export default defineConfig({
 
 	// Agent instructions, not a page.
 	srcExclude: ["AGENTS.md"],
+
+	// A build writes into its own output so a running dev server keeps its reference.
+	buildEnd({ outDir }) {
+		buildPythonReference(join(outDir, "lib/py/api"));
+	},
 
 	ignoreDeadLinks: [
 		// Localhost URLs are intentional for development examples and aren't
