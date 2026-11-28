@@ -35,7 +35,7 @@ Decided 2026-11-23 (maintainer, /quest-plan on the B2 move): ✅ rewritten
 from the R2 verification for B2, whose API calls are free, so request counts
 no longer matter; storage and egress do. The R2 history (expiry waves, the
 download budget, per-job Linux baselines through 2026-11-14) is in this
-file's git history as `quest/m0/ci/mbx-r2-verify.md`.
+file's git history as `quest/m3/ci/mbx-r2-verify.md`.
 
 Found 2026-11-27 (R2 teardown): B2 throttles, so request rate matters even
 though requests are free. The first B2 Nightly
@@ -106,7 +106,7 @@ through the maintainer's agent Chrome.
 
 ## Required
 
-- [R2's Rust cache is torn down](/quest/m0/ci/mbx-b2.md) - lands only once a scheduled Nightly hits B2
+- [R2's Rust cache is torn down](/quest/m3/ci/mbx-b2.md) - lands only once a scheduled Nightly hits B2
 
 ## Related
 
