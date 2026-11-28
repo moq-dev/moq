@@ -5,8 +5,7 @@
 The operational work the `0.22.0` cut needs now: passing Nightly, Interop,
 and Video runs, which the cut's release gate runs, the test flakes that turn
 them red, and the rind 0.4 adapters. CI cost and `release`-line backports
-that need not block the cut live in m3; the ci epic stays here only until its
-child mbx-b2's claim ends, then moves to m3 whole.
+that need not block the cut live in m3, including the ci epic.
 
 ## Plan
 
@@ -21,8 +20,8 @@ ops bucket). The [questline](/quest/README.md) states the rule.
 Here, js-listing-synced-order and release-attest-backport moved. The
 interop-green and nightly epics and rind-adapters stay as cut blockers, and
 the test-flakes-5 epic stays because its interop finish-lane flakes fail the
-Interop run the cut's gate runs. The ci epic (its child mbx-b2 is claimed) and
-repeatable-instruction-counts stay only until their claims end.
+Interop run the cut's gate runs. The ci epic and repeatable-instruction-counts
+moved to m3 on 2026-11-28, once their claims ended (#9837, #9574).
 
 The release API gates (#3829..#3878) and the release that followed them are
 done.
