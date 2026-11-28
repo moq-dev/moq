@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type DefaultTheme, defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
@@ -320,6 +321,12 @@ export default defineConfig({
 
 	// Agent instructions, not a page.
 	srcExclude: ["AGENTS.md"],
+
+	// Sphinx emits standalone pages and assets alongside the VitePress guide.
+	buildEnd({ outDir }) {
+		const script = fileURLToPath(new URL("../../py/docs.sh", import.meta.url));
+		execFileSync("bash", [script, join(outDir, "lib/py/api")], { stdio: "inherit" });
+	},
 
 	ignoreDeadLinks: [
 		// Localhost URLs are intentional for development examples and aren't

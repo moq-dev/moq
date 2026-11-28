@@ -169,9 +169,10 @@ module biome '' \
 # The JS tests also read Rust's shared JSON vectors; sh/js/workspace.py
 # fails a check that reads a cross-tree input this pattern misses.
 # Root Nix inputs own the browser version every npm Playwright pin matches.
+# The docs site also runs py/docs.sh to publish the Python reference.
 # js and dead_code share a lane because package builds remove and recreate
 # js/*/dist/ while fallow resolves js/*/test-dts/*.ts imports against dist/.
-module js '^(js/|bench/browser/|doc/|drafts/|demo/(boy|web|carla/web)/|test/|rs/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
+module js '^(js/|bench/browser/|doc/|drafts/|demo/(boy|web|carla/web)/|test/|rs/.*\.json$|sh/js/|sh/rs/stats-docs\.py$|py/docs\.sh$|package\.json$|bun\.lock(b)?$|biome\.jsonc$|flake\.(nix|lock)$)' \
     tools='bun python3 uv' lane=js_dist fix
 # fallow over the whole workspace: removing the last use of an export in one
 # package leaves it dead in the package that defines it, which a run scoped to
