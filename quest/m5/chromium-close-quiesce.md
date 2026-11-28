@@ -25,8 +25,8 @@ server and a 30-line page with no MoQ, is attached to the Chromium issue below.
 
 Once a shipping Chrome carries the fix, drop the wait from both closes, along
 with `poll_quiesce`, `abandon_quiesce`, their `quiesce_poll` and
-`quiesce_abandon` bodies, moq-quic's internal `quiesce` feature (outside
-semver, so dropping it is not a breaking change) and the moq-tokio and
+`quiesce_abandon` bodies, moq-quic's private `_quiesce` feature (the API
+diff skips `_` features, so dropping it is not a breaking change) and the moq-tokio and
 moq-uring dependencies enabling it, `reset_quiesced` and the drivers'
 wrappers and `quiesce_keep`s, `StreamsState::sending`, `resettable`,
 `quiesced`, `stop_for_writer`, and `release_quiesced_resets`, the `quiesced`

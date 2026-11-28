@@ -537,9 +537,9 @@ impl Connection {
 	/// peer that keeps opening streams keeps this waiting, so bound the wait, and call
 	/// [`Self::abandon_quiesce`] when it runs out.
 	///
-	/// Behind the internal `quiesce` feature: a WebTransport close's workaround for a Chromium
-	/// crash, removed once a shipping Chrome carries the fix.
-	#[cfg(feature = "quiesce")]
+	/// Behind the private `_quiesce` feature, outside semver: a WebTransport close's workaround
+	/// for a Chromium crash, which any release may remove once a shipping Chrome carries the fix.
+	#[cfg(feature = "_quiesce")]
 	pub fn poll_quiesce(&mut self, waiter: &kio::Waiter, code: VarInt, keep: &[StreamId]) -> Poll<Result<(), Error>> {
 		self.quiesce_poll(waiter, code, keep)
 	}
@@ -547,8 +547,8 @@ impl Connection {
 	/// The body of `poll_quiesce`, compiled without the feature so the stream state it drives
 	/// needs no gates of its own.
 	#[cfg_attr(
-		not(feature = "quiesce"),
-		allow(dead_code, reason = "only the quiesce feature calls it")
+		not(feature = "_quiesce"),
+		allow(dead_code, reason = "only the _quiesce feature calls it")
 	)]
 	fn quiesce_poll(&mut self, waiter: &kio::Waiter, code: VarInt, keep: &[StreamId]) -> Poll<Result<(), Error>> {
 		if let Some(err) = self.streams.waits.lost() {
@@ -584,16 +584,16 @@ impl Connection {
 	/// streams it sends on, without waiting for the peer to acknowledge what was written. Until
 	/// this or a ready poll, those resets and stops stay held.
 	///
-	/// Behind the internal `quiesce` feature, like [`Self::poll_quiesce`].
-	#[cfg(feature = "quiesce")]
+	/// Behind the private `_quiesce` feature, like [`Self::poll_quiesce`].
+	#[cfg(feature = "_quiesce")]
 	pub fn abandon_quiesce(&mut self, code: VarInt, keep: &[StreamId]) {
 		self.quiesce_abandon(code, keep)
 	}
 
 	/// The body of `abandon_quiesce`; see [`Self::quiesce_poll`].
 	#[cfg_attr(
-		not(feature = "quiesce"),
-		allow(dead_code, reason = "only the quiesce feature calls it")
+		not(feature = "_quiesce"),
+		allow(dead_code, reason = "only the _quiesce feature calls it")
 	)]
 	fn quiesce_abandon(&mut self, code: VarInt, keep: &[StreamId]) {
 		let quiesced = self.streams.quiesced();
