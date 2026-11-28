@@ -112,9 +112,9 @@ compare() {
 # and current, in a workspace of its own and compile the dependencies again.
 #
 # A feature whose name starts with `_` is private, as cargo-semver-checks' own
-# feature heuristic has it, so a crate defining one is documented again alone on
-# both sides without it: in the shared builds, a dependent that enables it would
-# unify it in.
+# feature heuristic has it, so a crate whose current or released version defines
+# one is documented again alone on both sides without it: in the shared builds, a
+# dependent that enables it would unify it in.
 rust() {
     local name kinds lib id path index version features status log target private public dir
     local crates=() libs=() versions=() ids=() current=() baseline=()
@@ -158,7 +158,8 @@ rust() {
             | max_by(.vers | split(".") | map(tonumber)) | .vers' "$index")
         features=$(jq -cs --arg v "$version" '.[] | select(.vers == $v) | (.features // {}) + (.features2 // {}) | keys' "$index")
         printf '%s = { version = "=%s", features = %s }\n' "$name" "$version" "$features" >>"$manifest"
-        if [[ $private == true ]]; then
+        # Either side's, so deleting a crate's last private feature still diffs it alone.
+        if [[ $private == true || $(jq 'any(.[]; startswith("_"))' <<<"$features") == true ]]; then
             # The brackets keep an empty list one field wide.
             public=${public#[}
             isolated[${#crates[@]}]=${public%]}
