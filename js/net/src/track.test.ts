@@ -7483,3 +7483,142 @@ test("an arrival read asks for the keys below a late empty group under a group i
 		installed.close();
 	}
 });
+
+// Where an arrival read's fill floor walks, over random groups landing in any order (stamped, empty,
+// headless, or yet to start), groups starting, budgets moving, and the cache evicting: the lowest key
+// it has not handed out that media time judged alone does not put past the widest budget, as a reader
+// that never walked judges it, and never past that while a group it holds has yet to start.
+test("an arrival read's fill floor walks to where each key judged alone puts it", async () => {
+	type Op =
+		| { kind: "land"; key: bigint; form: "stamped" | "empty" | "headless" | "open" }
+		| { kind: "start"; index: number; empty: boolean }
+		| { kind: "advance"; ms: number }
+		| { kind: "budget"; max: number };
+	const op: fc.Arbitrary<Op> = fc.oneof(
+		{
+			weight: 6,
+			arbitrary: fc.record({
+				kind: fc.constant("land" as const),
+				key: fc.bigInt({ min: 3n, max: 400n }),
+				form: fc.constantFrom(
+					"stamped" as const,
+					"stamped" as const,
+					"empty" as const,
+					"headless" as const,
+					"open" as const,
+				),
+			}),
+		},
+		{
+			weight: 1,
+			arbitrary: fc.record({ kind: fc.constant("start" as const), index: fc.nat(), empty: fc.boolean() }),
+		},
+		{
+			weight: 2,
+			arbitrary: fc.record({ kind: fc.constant("advance" as const), ms: fc.integer({ min: 1, max: 300 }) }),
+		},
+		{
+			weight: 1,
+			arbitrary: fc.record({ kind: fc.constant("budget" as const), max: fc.constantFrom(20, 50, 100, 250) }),
+		},
+	);
+	await fc.assert(
+		fc.asyncProperty(fc.array(op, { minLength: 1, maxLength: 40 }), async (ops) => {
+			const clock = new Manual();
+			const installed = clock.install();
+			const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+			hooks.poolTrack(producer, new Pool({ expiry: Duration.millis(3_000) }));
+			hooks.receiveTrack(producer);
+			const requests = producer.requests();
+			void (async () => {
+				for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill());
+			})();
+			try {
+				putGroup(producer, 0n, 0);
+				const reader = producer.subscribe(latest(Duration.millis(50)));
+				// 2, skipped once 1 arrived a full budget ago, holds the hand-out floor while cached.
+				putGroup(producer, 1n, 1);
+				drainArrivals(reader);
+				await clock.advance(Duration.millis(60));
+				putWhole(producer, 2n, 2);
+				const landed = new Set<bigint>([0n, 1n, 2n]);
+				const open: GroupProducer[] = [];
+				for (const step of ops) {
+					if (step.kind === "land" && !landed.has(step.key)) {
+						landed.add(step.key);
+						const millis = Timestamp.fromMillis(Number(step.key));
+						if (step.form === "headless") {
+							const group = hooks.receiveGroup(producer, { start: step.key, offset: 1 });
+							group.writeFrame(textFrame("x", millis));
+							group.finish();
+						} else {
+							const group = producer.createGroup(step.key);
+							if (step.form === "open") open.push(group);
+							else {
+								if (step.form === "stamped") group.writeFrame(textFrame("x", millis));
+								group.finish();
+							}
+						}
+					} else if (step.kind === "start" && open.length > 0) {
+						const [group] = open.splice(step.index % open.length, 1);
+						if (!step.empty) group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(group.start))));
+						group.finish();
+					} else if (step.kind === "advance") {
+						await clock.advance(Duration.millis(step.ms));
+					} else if (step.kind === "budget") {
+						reader.update(latest(Duration.millis(step.max)));
+					}
+					drainArrivals(reader);
+					await yieldNow();
+					const { walked, live, unstarted } = hooks.fillFloor(reader);
+					if (unstarted) expect(walked).toBeLessThanOrEqual(live);
+					else expect(walked).toBe(live);
+				}
+				reader.close();
+			} finally {
+				requests.close();
+				producer.close();
+				installed.close();
+			}
+		}),
+		{ numRuns: 300 },
+	);
+});
+
+// A group landing below the newest moves the reach of the keys below it as one lost does, so the fill
+// probe judges them again under unchanged terms: once stale by a successor's old arrival, a key is
+// asked for again by an empty group's arrival below it.
+test("an arrival read judges the keys below a late group again", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	const requests = producer.requests();
+	const asked: [bigint, bigint][] = [];
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill())
+			asked.push([fill.start, fill.end]);
+	})();
+	const owes29 = () => asked.some(([start, end]) => start <= 29n && 29n < end);
+	try {
+		putGroup(producer, 10n, 10);
+		const reader = producer.subscribe(latest(Duration.millis(50)));
+		expect(drainArrivals(reader)).toEqual([10n]);
+		// Judged once the feed owes it no more, the gap below 40 is stale by 40's arrival, though media
+		// time puts none of it past the budget.
+		putGroup(producer, 40n, 40);
+		await clock.advance(GRACE);
+		expect(drainArrivals(reader)).toEqual([40n]);
+		await yieldNow();
+		expect(owes29()).toBe(false);
+		producer.createGroup(30n).finish();
+		drainArrivals(reader);
+		await yieldNow();
+		expect(owes29()).toBe(true);
+		reader.close();
+	} finally {
+		requests.close();
+		producer.close();
+		installed.close();
+	}
+});

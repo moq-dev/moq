@@ -4986,8 +4986,9 @@ export class Subscriber {
 	}
 
 	// The lowest key above `floor` whose reach the groups the timeline lost or gained since the last
-	// probe may have moved: from past the group below the lowest one that #after would count, up to
-	// the next group cached, below which a group gone may have shadowed another. Unbounded when none.
+	// probe may have moved: from the group below the lowest one that #after would count, which it may
+	// have bounded too, up to the next group cached, below which a group gone may have shadowed another.
+	// Unbounded when none.
 	#movedFrom(floor: bigint, scope?: Scope): bigint {
 		const timeline = this.#state.timeline;
 		for (const run of this.#state.lost ?? []) {
@@ -5001,7 +5002,7 @@ export class Subscriber {
 					!hooks.groupStarted(timeline[i]))
 			)
 				i--;
-			return i < 0 ? 0n : timeline[i].start + 1n;
+			return i < 0 ? 0n : timeline[i].start;
 		}
 		return UNBOUNDED;
 	}
@@ -5526,6 +5527,25 @@ export class Subscriber {
 			subscriber.#heads.length +
 			subscriber.#adopted.length;
 		hooks.fillFloorSteps = (subscriber) => subscriber.#passed?.steps.length ?? 0;
+		hooks.fillFloor = (subscriber) => {
+			const drift = subscriber.#drift();
+			const walked = subscriber.#pastBudget(drift);
+			const delivered = subscriber.#delivered;
+			const edge = drift.presentation;
+			let live = delivered.runEnd(0n) ?? 0n;
+			if (edge !== undefined && subscriber.#state.info.peek()?.unchecked !== true) {
+				for (; live < edge.key; live++) {
+					if (delivered.has(live)) continue;
+					const reach = subscriber.#reach(live, drift.end, drift.scope);
+					if (reach === undefined || edge.at - reach < drift.budget.widest()) break;
+				}
+				while (delivered.has(live)) live++;
+			}
+			const unstarted = subscriber.#state.timeline.some(
+				(group) => !hooks.groupFailed(group) && !hooks.groupStarted(group),
+			);
+			return { walked, live, unstarted };
+		};
 		// Mirrors the Rust `Subscriber::ask_unproven`: a copy that is another front's logical track
 		// asks its serving copy the same way, one level per nesting.
 		hooks.askUnproven = (subscriber, unproven) => {

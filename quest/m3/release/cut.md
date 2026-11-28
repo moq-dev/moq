@@ -325,7 +325,6 @@ candidate:
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
 - [rind 0.4 adapters](/quest/m0/rind-adapters.md) - `UnsupportedCpu`, which exists only for rind 0.3, never publishes
 - [A group every subscriber passes over stops pausing its ingest](/quest/m0/owed-group-pass-over.md) - closes the `#9770` paused-stream receive-credit stall and `ReceiveCredit.tla` gap before 0.22
-- [JS arrival reads recompute reach from live state and bound passed steps](/quest/m0/js-arrival-budget-steps.md) - fixes `#9746`'s cache-invariant fill suppression and unbounded `#passed.steps` leak before 0.22
 - [moq-quic stops sticky ecn_prior_path from discarding new-path CE feedback](/quest/m0/quic-ecn-prior-path.md) - fixes `#9709`'s omitted ECN suppression bug before 0.22
 - [Remove checks: write from self-hosted queue reporting and drop gh-readonly-queue from cache-write](/quest/m0/queue-report-isolation.md) - removes `checks: write` from shared PR runners and `gh-readonly-queue` from `cache-write`
 - [Kotlin moq-ffi 0.4.28 missing from Maven Central](/quest/m0/kt-ffi-maven-0428.md) - diagnoses and fixes the Maven Central publish failure before 0.22 cuts Kotlin FFI
