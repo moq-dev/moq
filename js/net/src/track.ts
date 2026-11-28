@@ -701,7 +701,8 @@ function intersect(runs: readonly Run[], start: bigint, end: bigint): Run[] {
 // How many runs a sink's `lost` keeps apart before folding them into one span.
 const LOST_KEPT = 16;
 
-// Record that `sink`'s timeline lost group `key`, for its reader's fill probe.
+// Record that `sink`'s timeline lost group `key`, or gained it below its newest, for its reader's fill
+// probe: either moves the reach of the keys below it.
 function lose(sink: TrackState, key: bigint): void {
 	const lost = sink.lost;
 	if (!lost) return;
@@ -817,8 +818,8 @@ class TrackState {
 	// arrival, searches it instead of scanning the whole retained window.
 	timeline: GroupConsumer[] = [];
 	// The groups `timeline` lost since this sink's reader last probed its fills (evicted, withheld,
-	// or failed), which its probe judges again; undefined until it first probes. Past LOST_KEPT
-	// runs they fold into the span covering them all, judged again whole.
+	// or failed), or gained below its newest, which its probe judges again; undefined until it first
+	// probes. Past LOST_KEPT runs they fold into the span covering them all, judged again whole.
 	lost?: Run[];
 	// First timestamps mutate group state rather than track state, so held groups
 	// watch this revision as well as arrivals when enforcing latency after handoff.
@@ -2560,6 +2561,7 @@ export class Producer {
 		if (entry.unverified) hooks.unverifyGroup(dst);
 		entry.mirrors.set(sink, dst);
 		if (sink.reads?.(dst.start) === false) hooks.groupReads(dst, false);
+		if ((sink.timeline.at(-1)?.start ?? -1n) >= dst.start) lose(sink, dst.start);
 		timelineInsert(sink.timeline, dst);
 		sink.arrived++;
 		void dst.readable().then(() => sink.timelineChanged.update((revision) => revision + 1));
@@ -3520,6 +3522,18 @@ type Drift = {
 	scope?: Scope;
 };
 
+// Where a reader's fill floor walked (see `Subscriber.#pastBudget`): each step a key every key below
+// which, down to the hand-out floor and not handed out, media time put past the widest budget, with the
+// furthest reach it judged there and how many pieces it walked since the step below. The steps hold
+// only under the terms they were walked under.
+type Passed = {
+	producer: Producer;
+	coverage: Coverage;
+	scope?: Scope;
+	removals: number;
+	steps: { key: bigint; reach: number; pieces: number }[];
+};
+
 // The groups a drift is judged within when not this reader's own window: every group, as for a
 // fetch, or a logical reader's window for a group moved onto this copy.
 type Scope = (key: bigint) => boolean;
@@ -3717,9 +3731,8 @@ export class Subscriber {
 	// or once it expires, which must not reopen what this reader already gave up. Only a wider budget
 	// takes a stale one back, and the read passing it forgets it. Mirrors the Rust `Misses::adopt_drops`.
 	#adopted: DropRun[] = [];
-	// Each group handed out above a gap, from the hand-out floor up, whose reach media time put past
-	// the widest budget it was judged under, with that reach; see #pastBudget.
-	#passed?: { widest: number; steps: { key: bigint; reach: number }[] };
+	// How far the fill floor walked past the hand-out floor, and the terms it walked under; see #pastBudget.
+	#passed?: Passed;
 	// The heads this reader asked a fill for, each once: one met again with no fill bringing it
 	// is given up, as the Rust `Heads` gives up a head whose fetch ended without one. Clipped to
 	// what it still reads, so a widening back over one asks it afresh.
@@ -4089,9 +4102,6 @@ export class Subscriber {
 		if (ordered) this.#delivered.forgetBelow(key);
 		this.#delivered.add(key);
 		this.#skipped.delete(key);
-		// A late group below what the fill floor passed opens the gaps above it to be judged again.
-		const steps = this.#passed?.steps;
-		while (steps && steps.length > 0 && steps[steps.length - 1].key >= key) steps.pop();
 		// Another copy of it buffered here is never handed out.
 		this.#judge(key, key + 1n);
 		if (this.#resume) this.#resume.forgetPastBudget(this.#delivered);
@@ -4895,50 +4905,114 @@ export class Subscriber {
 		return owed;
 	}
 
-	// The lowest key a fill could still bring this reader: its hand-out floor, raised to each group
-	// it handed out above a gap once media time puts that group past the widest budget, which puts
-	// every key below past it too (see #staleByMedia). That floor holds below a cached group no range
-	// covers, and an arrival read never raises its key cursor, so without this its fill verdicts since
-	// the join pile up and are judged again on every change. A scale-less track has no media time, and
-	// an unchecked one's timestamps may rewind, so their floor stays.
+	// The lowest key a fill could still bring this reader: its hand-out floor, raised past every key
+	// above it that media time puts past the widest budget (see #staleByMedia), each judged by its own
+	// reach as the track holds it now, so a reader that walked here judges no key otherwise than one
+	// that did not. That floor holds below a cached group no range covers, and an arrival read never
+	// raises its key cursor, so without this its fill verdicts since the join pile up and are judged
+	// again on every change. A scale-less track has no media time, and an unchecked one's timestamps
+	// may rewind, so their floor stays.
 	//
-	// The groups it passed are kept as steps with the reach each was judged by, which never falls
-	// from one step to the next. A widening takes back the newest steps until one is past the wider
-	// budget, and a group handed out below a step (see #handOut) takes back the steps from it up, so
-	// each costs what it undoes rather than the history since the join.
+	// The walk goes piece by piece, each a run of keys judged by the same reach: a cached group alone,
+	// or the keys up to the next group cached or gone, skipping what was handed out. So it costs what
+	// the cache holds, never the history since the join. It keeps steps to resume from, popped by what
+	// moves a reach under them: a wider budget or an edge moved back, and a group the timeline lost or
+	// gained below them (see `TrackState.lost`). It stops below a group yet to start, which may start
+	// with no timestamp and leave the keys below it unbounded. Steps merge as a skew binary counter
+	// does, so they number the log of the pieces walked, and a pop walks again at most about twice what
+	// it took back.
 	#pastBudget(drift: Drift): bigint {
-		const floor = this.#delivered.runEnd(0n) ?? 0n;
-		if (this.#state.info.peek()?.unchecked === true) return floor;
-		const widest = drift.budget.widest();
+		const delivered = this.#delivered;
+		const floor = delivered.runEnd(0n) ?? 0n;
+		const producer = this.#state.producer;
 		const edge = this.#arrivals ? undefined : drift.presentation;
-		const past = (key: bigint, reach: number | undefined) =>
-			edge !== undefined && reach !== undefined && edge.key > key && edge.at - reach >= widest;
-		this.#passed ??= { widest, steps: [] };
-		const passed = this.#passed;
-		const steps = passed.steps;
-		let below = 0;
-		while (below < steps.length && steps[below].key < floor) below++;
-		if (below > 0) steps.splice(0, below);
-		if (widest > passed.widest) {
-			while (steps.length > 0 && !past(steps[steps.length - 1].key, steps[steps.length - 1].reach)) steps.pop();
-		}
-		passed.widest = widest;
-		const top = () => max(steps[steps.length - 1]?.key ?? floor, floor);
-		for (
-			let next = this.#delivered.nextAboveGap(top());
-			next !== undefined;
-			next = this.#delivered.nextAboveGap(next)
+		if (!producer || edge === undefined || this.#state.info.peek()?.unchecked === true) return floor;
+		const widest = drift.budget.widest();
+		const coverage = this.#coverage();
+		let passed = this.#passed;
+		if (
+			passed?.producer !== producer ||
+			passed.scope !== drift.scope ||
+			passed.removals !== delivered.removals ||
+			!sameCoverage(passed.coverage, coverage)
 		) {
-			const reach = this.#reach(next, drift.end, drift.scope);
-			if (reach === undefined || !past(next, reach)) break;
-			steps.push({ key: next, reach });
+			passed = { producer, coverage, scope: drift.scope, removals: delivered.removals, steps: [] };
+			this.#passed = passed;
 		}
-		return top();
+		const steps = passed.steps;
+		const timeline = this.#state.timeline;
+		const moved = this.#movedFrom(floor, drift.scope);
+		while (steps.length > 0) {
+			const top = steps[steps.length - 1];
+			if (top.key <= moved && top.key <= edge.key && edge.at - top.reach >= widest) break;
+			steps.pop();
+		}
+		let below = 0;
+		while (below < steps.length && steps[below].key <= floor) below++;
+		if (below > 0) steps.splice(0, below);
+
+		const departed = departedOf(producer);
+		let at = max(steps[steps.length - 1]?.key ?? floor, floor);
+		let reach = steps[steps.length - 1]?.reach ?? Number.NEGATIVE_INFINITY;
+		for (;;) {
+			at = delivered.runEnd(at) ?? at;
+			if (at >= edge.key) return at;
+			const here = this.#reach(at, drift.end, drift.scope);
+			if (here === undefined || edge.at - here < widest || this.#awaitsStart(at, drift)) return at;
+			// The keys sharing its reach: a cached group alone, else up to the next group cached or gone.
+			const index = timelineIndex(timeline, at);
+			let next = timeline[index]?.start === at ? at + 1n : (timeline[index]?.start ?? edge.key);
+			const gone = departed[timelineIndex(departed, at + 1n)];
+			if (gone && gone.start < next) next = gone.start;
+			reach = Math.max(reach, here);
+			steps.push({ key: min(next, edge.key), reach, pieces: 1 });
+			// Three steps of a size merge the lower two, so the newest stay fine.
+			for (let i = steps.length - 1; i >= 2; i -= 2) {
+				const [low, mid, high] = [steps[i - 2], steps[i - 1], steps[i]];
+				if (low.pieces !== mid.pieces || mid.pieces !== high.pieces) break;
+				steps.splice(i - 2, 2, { key: mid.key, reach: mid.reach, pieces: low.pieces + mid.pieces });
+			}
+			at = min(next, edge.key);
+		}
+	}
+
+	// The lowest key above `floor` whose reach the groups the timeline lost or gained since the last
+	// probe may have moved: from past the group below the lowest one that #after would count, up to
+	// the next group cached, below which a group gone may have shadowed another. Unbounded when none.
+	#movedFrom(floor: bigint, scope?: Scope): bigint {
+		const timeline = this.#state.timeline;
+		for (const run of this.#state.lost ?? []) {
+			// Only the keys below the next group cached move, and below the floor none matter.
+			if ((timeline[timelineIndex(timeline, run.end)]?.start ?? UNBOUNDED) <= floor) continue;
+			let i = timelineIndex(timeline, run.start) - 1;
+			while (
+				i >= 0 &&
+				(hooks.groupFailed(timeline[i]) ||
+					!this.#judges(timeline[i].start, scope) ||
+					!hooks.groupStarted(timeline[i]))
+			)
+				i--;
+			return i < 0 ? 0n : timeline[i].start + 1n;
+		}
+		return UNBOUNDED;
+	}
+
+	// Whether the first group after `key` that #after would count, failed and out-of-scope ones
+	// skipped, has yet to start: one that starts with no timestamp leaves `key` unbounded.
+	#awaitsStart(key: bigint, drift: Drift): boolean {
+		const timeline = this.#state.timeline;
+		for (let i = timelineIndex(timeline, key + 1n); i < timeline.length; i++) {
+			const group = timeline[i];
+			if (drift.end !== undefined && group.start >= drift.end) return false;
+			if (hooks.groupFailed(group) || !this.#judges(group.start, drift.scope)) continue;
+			return !hooks.groupStarted(group);
+		}
+		return false;
 	}
 
 	// Take what changed since the last probe as unjudged again: every key once the terms it
 	// was judged under change, else the drop runs changed or forgotten, the groups the timeline
-	// lost with the gaps they were successor to, and what the received edge rose over, which
+	// lost or gained with the gaps they bound, and what the received edge rose over, which
 	// arrives live no more.
 	#reopen(producer: Producer, fills: FillState, budget: Budget, coverage: Coverage): void {
 		const state = this.#state;
@@ -4959,8 +5033,8 @@ export class Subscriber {
 		} else {
 			for (const run of [...removed, ...state.drops.since(at.drops)])
 				insertRun(this.#unjudged, run.start, run.end);
-			// A lost group was the successor the gap below it was judged stale by, back to the
-			// group below that #after would count instead.
+			// A group lost or gained was or is the successor the gap below it is judged by, back to
+			// the group below that #after would count.
 			const timeline = state.timeline;
 			for (const run of state.lost) {
 				let i = timelineIndex(timeline, run.start) - 1;
@@ -5442,6 +5516,7 @@ export class Subscriber {
 			subscriber.#givenUp.length +
 			subscriber.#heads.length +
 			subscriber.#adopted.length;
+		hooks.fillFloorSteps = (subscriber) => subscriber.#passed?.steps.length ?? 0;
 		// Mirrors the Rust `Subscriber::ask_unproven`: a copy that is another front's logical track
 		// asks its serving copy the same way, one level per nesting.
 		hooks.askUnproven = (subscriber, unproven) => {

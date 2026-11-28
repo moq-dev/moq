@@ -1206,6 +1206,8 @@ export const hooks: {
 	tryDrop: (subscriber: Subscriber) => (Recv & { kind: "drop" }) | undefined;
 	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
 	fillRuns: (subscriber: Subscriber) => number;
+	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
+	fillFloorSteps: (subscriber: Subscriber) => number;
 	/**
 	 * Ask a route copy's fills for the keys of `unproven` a front's resumed reader owes that its
 	 * track cannot prove skipped, once its feed no longer waits for them, returning those its fills
@@ -1902,6 +1904,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	fillRuns: () => {
+		throw new Error("track.ts not loaded");
+	},
+	fillFloorSteps: () => {
 		throw new Error("track.ts not loaded");
 	},
 	askUnproven: () => {

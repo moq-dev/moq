@@ -7367,9 +7367,27 @@ test("local group finishAt skips its span while cached and preserves it on evict
 	}
 });
 
-// A read by arrival never raises its key cursor, and a cached group below its range holds its
-// hand-out floor, so only its budget bounds the fill verdicts it holds: a publisher keying groups
-// by timestamp skips the keys between, one verdict each.
+// Read every group an arrival read is handed, closing each, and return their keys.
+function drainArrivals(reader: ReturnType<TrackProducer["subscribe"]>): bigint[] {
+	const keys: bigint[] = [];
+	for (let group = reader.tryRecvGroup(); group; group = reader.tryRecvGroup()) {
+		keys.push(group.start);
+		group.close();
+	}
+	return keys;
+}
+
+// Land group `key` at `millis`, finished whole one key on: it reaches only that far, so no budget
+// wider than its age offers it again.
+function putWhole(producer: TrackProducer, key: bigint, millis: number) {
+	const group = producer.createGroup(key);
+	group.writeFrame(textFrame("x", Timestamp.fromMillis(millis)));
+	group.finishAt(key + 1n);
+}
+
+// A read by arrival never raises its key cursor, and a group it skipped holds its hand-out floor while
+// cached, so only its budget bounds the fill verdicts it holds, and the fill floor it walks to keep
+// them so: a publisher keying groups by timestamp skips the keys between, one verdict each.
 test("an arrival read holds fill verdicts only within its budget", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
@@ -7381,21 +7399,82 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 	})();
 	try {
 		putGroup(producer, 0n, 0);
-		producer.skipGroups(1n, 20n);
-		putGroup(producer, 20n, 20);
-		producer.skipGroups(21n, 40n);
 		const reader = producer.subscribe(latest(Duration.millis(100)));
+		expect(drainArrivals(reader)).toEqual([0n]);
+		producer.skipGroups(3n, 20n);
+		putGroup(producer, 20n, 20);
+		expect(drainArrivals(reader)).toEqual([20n]);
+		// 2 lands once 20 arrived a full budget ago: skipped, and cached, it holds the hand-out floor.
+		await clock.advance(Duration.millis(120));
+		putWhole(producer, 2n, 2);
+		expect(drainArrivals(reader)).toEqual([]);
 		let most = 0;
-		for (let ms = 40n; ms < 5_000n; ms += 20n) {
+		let steps = 0;
+		const groups = 4_000;
+		for (let ms = 40n; ms < 40n + BigInt(groups) * 20n; ms += 20n) {
+			producer.skipGroups(ms - 19n, ms);
 			putGroup(producer, ms, Number(ms));
-			producer.skipGroups(ms + 1n, ms + 20n);
 			await clock.advance(Duration.millis(20));
-			for (let group = reader.tryRecvGroup(); group; group = reader.tryRecvGroup()) group.close();
+			drainArrivals(reader);
 			most = Math.max(most, hooks.fillRuns(reader));
+			steps = Math.max(steps, hooks.fillFloorSteps(reader));
 		}
 		// One per skipped stretch the 100 ms budget spans, plus the one its oldest group's successor
 		// still reaches into, where it held one per group since the join.
 		expect(most).toBeLessThanOrEqual(100 / 20 + 1);
+		// The fill floor keeps two steps per doubling of the groups it passed, where it kept one per group.
+		expect(steps).toBeGreaterThan(0);
+		expect(steps).toBeLessThanOrEqual(2 * Math.log2(groups) + 2);
+		reader.close();
+	} finally {
+		requests.close();
+		producer.close();
+		installed.close();
+	}
+});
+
+// Where an arrival read's fill floor passed is judged from the track as it is: an empty group landing
+// below a group the floor passed leaves the keys below it unbounded, so a widened reader asks for them
+// as one that never passed that group does, by the empty group's arrival.
+test("an arrival read asks for the keys below a late empty group under a group its fill floor passed", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+	hooks.receiveTrack(producer);
+	const requests = producer.requests();
+	const asked: [bigint, bigint][] = [];
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill())
+			asked.push([fill.start, fill.end]);
+	})();
+	const owes29 = () => asked.some(([start, end]) => start <= 29n && 29n < end);
+	try {
+		putGroup(producer, 10n, 10);
+		const reader = producer.subscribe(latest(Duration.millis(50)));
+		expect(drainArrivals(reader)).toEqual([10n]);
+		putGroup(producer, 40n, 40);
+		expect(drainArrivals(reader)).toEqual([40n]);
+		// 12 lands once 40 arrived a full budget ago: skipped, and cached, it holds the hand-out floor
+		// under the gaps above it.
+		await clock.advance(Duration.millis(60));
+		putWhole(producer, 12n, 12);
+		expect(drainArrivals(reader)).toEqual([]);
+		// 40 reaches 60, 240 ms behind the edge at 300, so the fill floor passes it under either budget.
+		for (const key of [60n, 300n]) {
+			putGroup(producer, key, Number(key));
+			expect(drainArrivals(reader)).toEqual([key]);
+		}
+		// Past the grace, the feed owes none of the gaps.
+		await clock.advance(GRACE);
+		reader.update(latest(Duration.millis(200)));
+		drainArrivals(reader);
+		await yieldNow();
+		expect(owes29()).toBe(false);
+		// An empty group at 30 bounds nothing below it, and arrives now.
+		producer.createGroup(30n).finish();
+		drainArrivals(reader);
+		await yieldNow();
+		expect(owes29()).toBe(true);
 		reader.close();
 	} finally {
 		requests.close();
