@@ -427,18 +427,13 @@ impl Track {
 
 // Records are indexed across the window's groups, and the next producer of this track would
 // number its own from zero, so a reader handed over would take them for records it already has:
-// an unfinished window that published a header ends with `Dropped` instead of being requested
-// again.
+// an unfinished window that published a header is abandoned instead of being requested again,
+// closing cleanly while nobody reads it and ending with `Dropped` for a reader that still does.
 impl Drop for Track {
 	fn drop(&mut self) {
-		if self.largest.is_none() || self.inner.finished().is_some() {
-			return;
+		if self.largest.is_some() && self.inner.finished().is_none() {
+			self.inner.clone().abandon();
 		}
-		if let Some(group) = self.group.take() {
-			let _ = group.abort(moq_net::Error::Dropped);
-		}
-		// A track already closed keeps its first reason.
-		let _ = self.inner.clone().abort(moq_net::Error::Dropped);
 	}
 }
 

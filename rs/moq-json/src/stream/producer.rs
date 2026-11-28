@@ -285,11 +285,12 @@ impl Track {
 }
 
 // A log is one group, so the next producer of this track could not continue it for a reader
-// handed over: an unfinished log ends with `Dropped` instead of being requested again.
+// handed over: an unfinished log is abandoned instead of being requested again, closing cleanly
+// while nobody reads it and ending with `Dropped` for a reader that still does.
 impl Drop for Track {
 	fn drop(&mut self) {
 		if self.group.is_some() && self.inner.finished().is_none() {
-			self.abort(moq_net::Error::Dropped);
+			self.inner.clone().abandon();
 		}
 	}
 }

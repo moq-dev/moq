@@ -2916,6 +2916,53 @@ mod test {
 		dynamic.assert_request();
 	}
 
+	/// An abandoned track ends as a drop does while nobody wants it: cleanly, and a later lookup
+	/// asks for it afresh.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_unwanted_abandon_ends_cleanly() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		drop(reader.await.unwrap());
+		let open = track.append_next().unwrap();
+		let demand = track.demand();
+		track.abandon();
+
+		assert!(matches!(demand.closed().await, Ok(())));
+		assert!(open.is_aborted(), "nobody can finish the open group");
+		dynamic.assert_no_request();
+		let _again = consumer.track("video").unwrap().subscribe(None);
+		dynamic.assert_request();
+	}
+
+	/// Unlike a drop, abandoning a track a reader still wants is never asked for again: the
+	/// reader, and one holding only the open group, read `Dropped`.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_abandoned_track_fails_its_reader_rather_than_renew() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		let mut reader = reader.await.unwrap();
+		let mut open = track.append_next().unwrap();
+		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+			.unwrap();
+		let mut held = reader.recv_group().await.unwrap().unwrap();
+		assert!(held.read_frame().await.unwrap().is_some());
+		track.abandon();
+
+		dynamic.assert_no_request();
+		assert!(matches!(held.read_frame().await, Err(Error::Dropped)));
+		assert!(matches!(reader.recv_group().await, Err(Error::Dropped)));
+	}
+
 	/// A track the producer created follows the same rule: a reader still holding it when it
 	/// drops is served by the broadcast's handler, as a later lookup of the name would be.
 	#[kio::test]

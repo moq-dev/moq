@@ -6697,6 +6697,19 @@ impl Producer {
 		Ok(())
 	}
 
+	/// End the track as dropping its last producer does, except it is never asked for again: a
+	/// track nobody wants closes cleanly at its live edge, and one a reader still wants ends with
+	/// [`Error::Dropped`].
+	///
+	/// For a producer whose content the track's next producer could not continue, such as a log
+	/// riding one group, where dropping would hand a reader still wanting the track to that next
+	/// producer. Decided under the lock a reader joins the track under, so one joining after
+	/// [`Demand`] reported the track idle reads `Dropped` rather than the clean close. Ends the
+	/// track for every clone, like [`abort`](Self::abort).
+	pub fn abandon(self) {
+		self.alive.end(false);
+	}
+
 	/// Abort an unwanted track, returning the producer unchanged if consumers remain.
 	///
 	/// For a session that keeps serving a reader that joined since the track went idle on the
@@ -7184,6 +7197,15 @@ impl Alive {
 
 impl Drop for Alive {
 	fn drop(&mut self) {
+		self.end(true);
+	}
+}
+
+impl Alive {
+	/// End the track as its last producer leaving does, asking its broadcast for it again while
+	/// a reader wants it only when `renewable`. Idempotent: a track already closed stays as it
+	/// ended.
+	fn end(&self, renewable: bool) {
 		// Withdrawn before the state closes, so the track leaves the listing before a
 		// later one can take its name. It finished if its producer declared its end.
 		let finished = self.state.read().outcome.end().is_some();
@@ -7211,7 +7233,9 @@ impl Drop for Alive {
 			// Asked before the track's lock, which the broadcast's precedes: a broadcast nobody
 			// serves leaves the track to end as dropped, its budget unspent.
 			kio::Unwanted::Wanted => {
-				let home = self.home.get().filter(|home| home.serves()).cloned();
+				let home = (self.home.get())
+					.filter(|home| renewable && home.serves())
+					.cloned();
 				match self.state.write() {
 					Ok(state) => (state, home),
 					Err(_) => return,
@@ -7274,9 +7298,7 @@ impl Drop for Alive {
 			Self::end_dropped(state, &self.name, resume);
 		}
 	}
-}
 
-impl Alive {
 	/// End a track nobody wants, cleanly at its live edge: no reader is left to tell, and a
 	/// later lookup finds it closed and requests it afresh. Closed under the lock a lookup
 	/// joins under, so none joins in between.
