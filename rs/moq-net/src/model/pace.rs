@@ -57,10 +57,6 @@ pub(super) struct Pace {
 	front: AtomicU64,
 	// Set while the writer waits on `read`, so a read wakes it without locking otherwise.
 	parked: AtomicBool,
-	// Set once a reader first holds the group, after it counts as one, so a check that reads
-	// this before the count sees the reader in one or the other: until then the group is still
-	// owed to its track's subscribers (see `group::Handle::poll_unowed`).
-	held: AtomicBool,
 	// The writer's waker: a group has one writer, so one slot, far smaller than a list.
 	writer: Mutex<Option<Waker>>,
 	// Told when the fastest reader takes a frame the copy still holds, set only while its
@@ -136,19 +132,6 @@ impl Pace {
 				kio::wake(writer);
 			}
 		}
-	}
-
-	/// A reader now holds the group, so its readers all leaving means nobody is owed the rest.
-	pub fn hold(&self) {
-		// SeqCst pairs with the writer's check after it registers for a reader arriving: a
-		// reader that came and left before then still shows here. Called once the reader
-		// counts, so a writer that sees this also sees that count.
-		self.held.store(true, Ordering::SeqCst);
-	}
-
-	/// Whether a reader ever held the group.
-	pub fn held(&self) -> bool {
-		self.held.load(Ordering::SeqCst)
 	}
 
 	/// A reader took every frame committed so far, such as by taking the open one.
@@ -494,6 +477,56 @@ mod tests {
 			Poll::Ready(()),
 			"nobody to hand it to"
 		);
+	}
+
+	/// A group no subscriber's ranges or cap admit is owed to nobody, however many stay
+	/// attached: one narrowing away from a late group mid-ingest, while the other's ranges
+	/// never held it, lets its writer read on rather than wait for it to expire.
+	#[test]
+	fn a_group_every_subscriber_passes_over_reads_on() {
+		use crate::model::subscription::Subscription;
+
+		let (flag, waiter) = flag();
+		let window = MB as u64;
+		let track = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"test",
+			crate::track::Info::default(),
+		);
+		let fill = |start| {
+			let mut group = track.create_group(group::Info { start }).unwrap();
+			for _ in 0..2 {
+				group
+					.write_frame(crate::Timestamp::unscaled(start), Bytes::from(vec![0u8; MB]))
+					.unwrap();
+			}
+			group
+		};
+		let _newest = fill(5);
+		let mut narrowing = track.subscribe(Subscription::default().with_range(3..));
+		let _elsewhere = track.subscribe(Subscription::default().with_range(5..=5));
+
+		let late = fill(3);
+		assert_eq!(
+			late.poll_paced(&waiter, 0, window),
+			Poll::Pending,
+			"owed to the subscriber whose ranges hold it"
+		);
+		narrowing.update(Subscription::default().with_range(5..)).unwrap();
+		assert!(flag.woken(), "narrowing away wakes the writer");
+		assert_eq!(
+			late.poll_paced(&waiter, 0, window),
+			Poll::Ready(()),
+			"no subscriber's ranges hold it"
+		);
+		assert_eq!(late.room(0, window), None);
+
+		// A local cap passes a group over the same way.
+		let next = fill(6);
+		assert_eq!(next.poll_paced(&waiter, 0, window), Poll::Pending);
+		let _narrowing = narrowing.with_range(..6);
+		assert!(flag.woken(), "capping below it wakes the writer");
+		assert_eq!(next.poll_paced(&waiter, 0, window), Poll::Ready(()), "past the cap");
 	}
 
 	/// A local writer waits for a reader before it writes, then for room in the window, and

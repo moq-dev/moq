@@ -46,6 +46,8 @@ pub(crate) fn answer_elsewhere() {
 	demand::answered();
 }
 
+mod admits;
+pub(super) use admits::Admits;
 mod fill;
 mod held;
 mod hole;
@@ -9865,7 +9867,7 @@ struct Edge {
 /// What a cursor's arrival walk reads: its window from the floor, below the cap. Holds a
 /// snapshot of the window's cover, so taking it again after the window moves diffs the two
 /// snapshots and costs what moved, not every run of the window.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Admitted {
 	/// The window's groups, `None` while a live join waits and every group is in it.
 	groups: Option<Cover>,
@@ -10399,6 +10401,9 @@ struct Cursor {
 	/// The track's cache account, handed to each group's [`GroupExpiry`] without locking
 	/// `state` per delivery.
 	cache: Arc<cache::Track>,
+	/// What this cursor admits, counted in its track's [`Admits`], so ingest stops pacing a
+	/// group no cursor will pick up.
+	counted: admits::Counted,
 
 	subscription: Preferences,
 	/// How far `recv_group` took in the track's arrivals, which it owes until handed out.
@@ -11065,9 +11070,14 @@ impl Cursor {
 			filter.resolved,
 			None,
 		);
+		let counted = admits::Counted::new(
+			cache.clone(),
+			Admitted::new(&filter.window, filter.window.floor().unwrap_or(0), None),
+		);
 		let mut cursor = Self {
 			state,
 			cache,
+			counted,
 			subscription,
 			min_key: 0,
 			filter: Box::new(filter),
@@ -11175,11 +11185,13 @@ impl Cursor {
 			.collect()
 	}
 
-	/// Resolve [`Self::servable`] again once the window or cap moved, and publish it to the
-	/// groups already handed out. Costs the ranges, never the cache.
+	/// Resolve [`Self::servable`] again once the window, floor, or cap moved, and publish it
+	/// to the groups already handed out and what it admits to the track. Costs the ranges,
+	/// never the cache.
 	fn update_servable(&mut self) {
 		// A moved window or cap notifies nothing this cursor parked on.
 		idle::Idle::disarm(&mut self.idle);
+		self.counted.set(Admitted::new(&self.filter.window, self.floor(), self.end_key));
 		let runs = Servable::of(&self.filter.window, &self.live);
 		let budget = self.filter.window.budget();
 		let (revision, cap) = (self.filter.resolved, self.end_key);
