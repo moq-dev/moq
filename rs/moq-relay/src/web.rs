@@ -970,7 +970,11 @@ async fn admit_http(
 	.inspect_err(|err| state.cluster.shared.refusals.record_auth(err))?;
 	let token = lease.token();
 	let Some(origin) = state.cluster.subscriber(token) else {
-		state.cluster.shared.refusals.record(crate::refusals::RefusalKind::Forbidden);
+		state
+			.cluster
+			.shared
+			.refusals
+			.record(crate::refusals::RefusalKind::Forbidden);
 		return Err(StatusCode::UNAUTHORIZED.into());
 	};
 	let stats = state

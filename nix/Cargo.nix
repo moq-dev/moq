@@ -20831,7 +20831,10 @@ rec {
           {
             name = "moq-quic";
             packageId = "moq-quic";
-            features = [ "lab" ];
+            features = [
+              "lab"
+              "quiesce"
+            ];
           }
           {
             name = "proptest";
@@ -20885,6 +20888,7 @@ rec {
           "default"
           "fuzz"
           "lab"
+          "quiesce"
           "sim"
         ];
       };
@@ -22118,6 +22122,7 @@ rec {
             name = "moq-quic";
             packageId = "moq-quic";
             usesDefaultFeatures = false;
+            features = [ "quiesce" ];
           }
           {
             name = "moq-sock";
@@ -22614,6 +22619,7 @@ rec {
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: ("linux" == target."os" or null);
+            features = [ "quiesce" ];
           }
           {
             name = "moq-sock";

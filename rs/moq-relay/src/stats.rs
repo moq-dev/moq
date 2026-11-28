@@ -180,6 +180,8 @@ impl Config {
 		}
 		let prefix = Path::new(&self.prefix).context("invalid stats.prefix")?;
 		let interval = self.interval();
+		// Checked here too, so the error names the config key.
+		anyhow::ensure!(interval != Some(Duration::ZERO), "stats.interval must be non-zero");
 		let node = self
 			.node
 			.as_deref()
@@ -202,6 +204,6 @@ impl Config {
 		if let Some(linger) = linger {
 			config = config.with_linger(linger);
 		}
-		moq_stats::Producer::new(config).context("invalid stats config")
+		Ok(moq_stats::Producer::new(config)?)
 	}
 }

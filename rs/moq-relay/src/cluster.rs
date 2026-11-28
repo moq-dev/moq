@@ -2027,7 +2027,8 @@ impl Cluster {
 	/// `None` means this cluster has no LAN discovery, so the path must be
 	/// refused rather than routed through JWT or public prefixes.
 	pub(crate) fn verify_lan_credential(&self, presented: &str) -> Option<bool> {
-		self.shared.lan_auth
+		self.shared
+			.lan_auth
 			.get()
 			.map(|auth| moq_tokio::mdns::ct_eq(&auth.credential, presented))
 	}
@@ -2116,7 +2117,8 @@ impl Cluster {
 
 		// Build here so malformed API roots fail startup, before background work.
 		let http = if self
-			.shared.config
+			.shared
+			.config
 			.api
 			.url
 			.as_deref()
@@ -2125,7 +2127,8 @@ impl Cluster {
 			.unwrap_or(false)
 		{
 			let tls = self
-				.shared.connect
+				.shared
+				.connect
 				.as_ref()
 				.context("cluster.api.url with an http(s) URL needs a dial template (call Cluster::with_connect)")?
 				.tls
@@ -2154,7 +2157,8 @@ impl Cluster {
 		let discovery = match lan {
 			true => {
 				let advertise = self
-					.shared.advertise
+					.shared
+					.advertise
 					.as_ref()
 					.expect("--cluster-lan needs Cluster::with_advertise");
 				let secret = self.shared.config.lan.secret.as_deref();
@@ -2170,7 +2174,8 @@ impl Cluster {
 		// names one source port. Otherwise every session builds its own (see
 		// `run_remote_session`), and this one only checks the template.
 		let fixed = self
-			.shared.connect
+			.shared
+			.connect
 			.as_ref()
 			.is_some_and(|connect| connect.resolve().bind.port() != 0);
 		let shared = statics && fixed;
@@ -2724,7 +2729,8 @@ impl Cluster {
 	/// pinned on a clean TLS config, so the relay's CA roots cannot combine with it.
 	fn peer_client(&self, ephemeral: bool, target: Option<&DialTarget>) -> anyhow::Result<moq_tokio::Client> {
 		let mut connect = self
-			.shared.connect
+			.shared
+			.connect
 			.as_deref()
 			.cloned()
 			.context("cluster dial without a dial template (call Cluster::with_connect)")?;
@@ -5152,7 +5158,10 @@ mod tests {
 			.expect("accept")
 			.await
 			.expect("handshake");
-		cluster.shared.critical.fail(anyhow::anyhow!("injected critical failure"));
+		cluster
+			.shared
+			.critical
+			.fail(anyhow::anyhow!("injected critical failure"));
 		let result = kio::clock::timeout(TIMEOUT, running)
 			.await
 			.expect("run returns on a critical failure")
