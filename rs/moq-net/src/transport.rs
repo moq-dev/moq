@@ -597,7 +597,8 @@ pub mod poll {
 		/// Start `keep_alive`: probe the peer once half of its `soft` passes unheard, report it
 		/// [`Stale`](super::Liveness::Stale) through [`poll_liveness`](Self::poll_liveness)
 		/// once all of `soft` does, and close as an idle timeout once `hard` does. Any packet the
-		/// peer sends counts as hearing it, so a busy session sends no probe.
+		/// peer sends counts as hearing it, so a busy session sends no probe. A peer already
+		/// unheard for `soft` when this is called is reported stale at once.
 		///
 		/// Errors with [`KeepAliveError::Unsupported`](super::KeepAliveError::Unsupported) when
 		/// the transport cannot probe its peer, which is the default, so the option never passes

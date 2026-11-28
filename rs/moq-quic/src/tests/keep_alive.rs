@@ -1,9 +1,12 @@
 //! A per-connection keep-alive: probes a quiet peer, reports it stale, and closes on a dead one
 
+use std::num::NonZeroU64;
+
 use super::*;
 use crate::connection::{KeepAlive, KeepAliveError};
 use crate::entropy;
 use crate::sim::{Bottleneck, Link};
+use crate::{Limits, Rate};
 
 const SOFT: Duration = Duration::from_secs(2);
 const HARD: Duration = Duration::from_secs(10);
@@ -393,6 +396,109 @@ fn full_window_probe_carries_only_a_ping() {
 	assert!(after.ping > before.ping, "sent {sizes:?}");
 	assert_eq!(after.stream, before.stream, "sent {sizes:?}");
 	assert!(sizes.iter().all(|&size| size as u64 <= PING_ONLY), "sent {sizes:?}");
+}
+
+/// A send rate cap holds the probes too: a peer that answers every probe draws one per half
+/// `soft`, more than a cap this low allows, so the cap spaces them out
+#[test]
+fn probes_keep_to_the_send_rate_cap() {
+	let _guard = subscribe();
+	const RATE: u64 = 100;
+	const SECS: u64 = 20;
+	let mut pair = Pair::default();
+	let (client_ch, _) = pair.connect();
+	pair.drive();
+	let now = pair.time;
+	let conn = pair.client_conn_mut(client_ch);
+	conn.set_limits(Limits {
+		send_rate: Some(Rate::BytesPerSecond(NonZeroU64::new(RATE).unwrap())),
+		..Limits::default()
+	})
+	.unwrap();
+	conn.set_keep_alive(now, KeepAlive::new(Duration::from_millis(200), HARD))
+		.unwrap();
+	let before = conn.stats().udp_tx.bytes;
+
+	let end = pair.time.saturating_add(Duration::from_secs(SECS));
+	run(&mut pair, end, |_, _| {});
+	let conn = pair.client_conn_mut(client_ch);
+	assert!(!conn.is_closed());
+	let sent = conn.stats().udp_tx.bytes - before;
+	// A full burst, the rate after it, and the ACKs of the server's own PINGs, which the cap
+	// never holds back.
+	let allowed = RATE + RATE * SECS + 2 * PING_ONLY;
+	assert!(sent <= allowed, "{sent} bytes in {SECS} s, past {allowed}");
+}
+
+/// Everything that has arrived on the client's uni stream `s`, once the server accepts it
+fn read_uni(pair: &mut Pair, server_ch: ConnectionHandle, accepted: &mut Option<StreamId>) -> u64 {
+	if accepted.is_none() {
+		*accepted = pair.server_streams(server_ch).accept(Dir::Uni);
+	}
+	let Some(id) = *accepted else {
+		return 0;
+	};
+	let mut recv = pair.server_recv(server_ch, id);
+	let Ok(mut chunks) = recv.read() else {
+		return 0;
+	};
+	let mut read = 0;
+	while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
+		read += chunk.bytes.len() as u64;
+	}
+	chunks.finalize();
+	read
+}
+
+/// On a round trip longer than half a `soft`, each probe forgets the one before it ahead of that
+/// one's ACK, so every ACK the quiet peer sends covers only forgotten probes. It still reveals a
+/// lost stream packet sent before them, which the PTO never would: each probe pushes it back.
+#[test]
+fn ack_of_a_forgotten_probe_still_detects_loss() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connect();
+	pair.drive();
+	// A 2 s round trip, twice the time between probes.
+	pair.latency = Duration::from_millis(1000);
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	let chunk = [0u8; 100];
+	let mut written = 0;
+	let mut read = 0;
+	let mut accepted = None;
+
+	// Teach the RTT estimate the long round trip, then let everything be acknowledged.
+	let start = pair.time;
+	let mut next = start;
+	run(&mut pair, start.saturating_add(Duration::from_secs(10)), |pair, at| {
+		if at >= next {
+			written += pair.client_send(client_ch, s).write(&mut &chunk[..]).unwrap() as u64;
+			next = at.saturating_add(Duration::from_millis(200));
+		}
+		read += read_uni(pair, server_ch, &mut accepted);
+	});
+	let settled = pair.time.saturating_add(Duration::from_secs(5));
+	run(&mut pair, settled, |pair, _| {
+		read += read_uni(pair, server_ch, &mut accepted)
+	});
+	assert_eq!(read, written);
+
+	// The last write is lost, and nothing follows it but the keep-alive's probes.
+	pair.to_server.loss = 1.0;
+	let before = pair.client_conn_mut(client_ch).stats().frame_tx.stream;
+	written += pair.client_send(client_ch, s).write(&mut &chunk[..]).unwrap() as u64;
+	while pair.client_conn_mut(client_ch).stats().frame_tx.stream == before {
+		pair.step();
+	}
+	pair.to_server.loss = 0.0;
+
+	let end = pair.time.saturating_add(Duration::from_secs(20));
+	run(&mut pair, end, |pair, _| {
+		read += read_uni(pair, server_ch, &mut accepted)
+	});
+	assert_eq!(read, written, "the lost write never arrived");
 }
 
 /// Starting a keep-alive on a peer already unheard for `soft` reports it stale at once, as JS does,

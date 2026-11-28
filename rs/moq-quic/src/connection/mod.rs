@@ -686,6 +686,10 @@ impl Connection {
 		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
 		let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
 
+		// Whatever still holds a send back sets the pacing timer again, so one that has since
+		// cleared, as when the data it held was reset, wakes nobody
+		self.timers.stop(Timer::Pacing);
+
 		// A closing endpoint sends only CONNECTION_CLOSE (RFC 9000 §10.2.1), so a challenge the
 		// previous path still owes stays unsent.
 		if !self.state.is_closed()
@@ -784,10 +788,6 @@ impl Connection {
 		// When the pacer releases data ready to send it held back; a held bandwidth probe
 		// resends data already in flight, so it is not one.
 		let mut pacing_until = None;
-
-		// Whatever still holds a send back sets the pacing timer again, so one that has since
-		// cleared, as when the data it held was reset, wakes nobody
-		self.timers.stop(Timer::Pacing);
 
 		// Iterate over all spaces and find data to send
 		let mut space_idx = 0;
@@ -2121,6 +2121,13 @@ impl Connection {
 		}
 
 		if newly_acked.is_empty() {
+			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
+			// can reveal a loss: on a round trip past half a `soft`, every ACK the peer sends may cover
+			// only forgotten probes, while each new probe pushes the PTO back.
+			if new_largest {
+				self.detect_lost_packets(now, space, true);
+				self.set_loss_detection_timer(now);
+			}
 			return Ok(());
 		}
 
@@ -2849,7 +2856,8 @@ impl Connection {
 	/// or pacer holds back
 	///
 	/// A dead path leaves the window full of packets nothing acknowledges, and the backed-off PTO
-	/// can fall past `hard`, so the probe skips both, as a PTO's probe skips the window. It carries
+	/// can fall past `hard`, so the probe skips both, as a PTO's probe skips the window; the send
+	/// rate cap, a local policy rather than the path's, still holds it. It carries
 	/// only a PING, never stream data, so what it adds is a few dozen bytes per half `soft` until
 	/// `hard` closes the connection. Each forgets the one before it, which nothing would ever
 	/// remove from a peer that keeps talking without acknowledging, so the sent history holds at
@@ -2860,6 +2868,16 @@ impl Connection {
 		}
 		// A path not yet validated gets its probe once it can afford one.
 		if self.path.anti_amplification_blocked(u64::from(self.config.min_mtu)) {
+			return None;
+		}
+		// The send rate cap holds it as it holds a PTO's probe: the cap refills with time, so the
+		// probe only waits.
+		if let Some(at) = self
+			.send_rate
+			.as_mut()
+			.and_then(|cap| cap.delay(now, KEEP_ALIVE_PROBE_SIZE))
+		{
+			self.timers.set(Timer::Pacing, at);
 			return None;
 		}
 		self.keep_alive_probe = false;
@@ -5229,6 +5247,10 @@ const MIN_PACKET_SPACE: usize = MAX_HANDSHAKE_HEADER_SIZE + 32;
 ///
 /// An unvalidated path's datagram may be this small, as one answering a migrated peer's PING.
 const MIN_SHORT_PACKET_SPACE: usize = 1 + MAX_CID_SIZE + 4 + 32;
+
+/// The most a keep-alive probe takes, which the send rate cap must allow before it goes: a short
+/// header, a PING with the padding header protection may need, and a 16-byte AEAD tag
+const KEEP_ALIVE_PROBE_SIZE: u64 = (1 + MAX_CID_SIZE + 4 + 6 + 16) as u64;
 
 /// The least room a packet in `space` needs, excluding its tag
 fn min_packet_space(space: SpaceId) -> usize {

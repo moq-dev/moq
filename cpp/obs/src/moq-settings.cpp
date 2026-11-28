@@ -31,7 +31,8 @@ constexpr const char *BACKOFF_TIMEOUT = "backoff_timeout_ms";
 constexpr const char *QUIC_CONGESTION_CONTROL = "quic_congestion_control";
 constexpr const char *QUIC_MAX_STREAMS = "quic_max_streams";
 constexpr const char *QUIC_IDLE_TIMEOUT = "quic_idle_timeout_ms";
-constexpr const char *QUIC_PING_INTERVAL = "quic_ping_interval_ms";
+// The released storage key, kept so an interval saved before the rename still applies.
+constexpr const char *QUIC_PING_INTERVAL = "quic_keep_alive_ms";
 constexpr const char *QUIC_GSO = "quic_gso";
 constexpr const char *QUIC_MTU_DISCOVERY = "quic_mtu_discovery";
 constexpr const char *QUIC_QLOG = "quic_qlog";
