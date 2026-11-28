@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 use tracing::{Instrument, Span, debug_span};
 
 use crate::quic::driver::{
-	ConnectionEvent, Duration, Instant, VarInt, mutex::Mutex, recv, runtime::Slot, send, udp_transmit,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, events, mutex::Mutex, recv, runtime::Slot, send,
+	udp_transmit,
 };
 use moq_congestion::Controller;
 pub use moq_quic::connection::{Error, Stats};
@@ -48,7 +49,7 @@ impl Connecting {
 		handle: ConnectionHandle,
 		conn: moq_quic::connection::Connection,
 		endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-		conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+		conn_events: events::Receiver,
 		slot: Arc<Slot>,
 		runtime: &crate::runtime::Spawner,
 	) -> Self {
@@ -502,6 +503,12 @@ impl Connection {
 		self.0.state.lock().inner.stats()
 	}
 
+	/// Whether a reset still delivers its prefix to the peer's reader: the peer accepts
+	/// RESET_STREAM_AT.
+	pub(crate) fn reset_stream_at(&self) -> bool {
+		self.0.state.lock().inner.reset_stream_at()
+	}
+
 	/// The receive windows now in force: the connection's, and the most one stream holds.
 	pub(crate) fn receive_window(&self) -> moq_net::transport::ReceiveWindow {
 		let state = self.0.state.lock();
@@ -564,6 +571,16 @@ impl Connection {
 	/// See [`moq_quic::connection::Connection::set_limits`]
 	pub fn set_limits(&self, limits: moq_quic::Limits) -> Result<(), moq_quic::LimitsError> {
 		self.0.state.lock().inner.set_limits(limits)
+	}
+
+	/// See [`moq_quic::connection::Connection::set_keep_alive`]
+	pub fn set_keep_alive(&self, keep_alive: moq_quic::KeepAlive) -> Result<(), moq_quic::KeepAliveError> {
+		self.0.state.lock().inner.set_keep_alive(keep_alive)
+	}
+
+	/// See [`moq_quic::connection::Connection::poll_stale`]
+	pub fn poll_stale(&self, waiter: &kio::Waiter, stale: bool) -> Poll<bool> {
+		self.0.state.lock().inner.poll_stale(waiter, stale)
 	}
 }
 
@@ -661,7 +678,7 @@ pub(crate) struct State {
 	handle: ConnectionHandle,
 	timer: Option<kio::clock::Sleep>,
 	timer_deadline: Option<Instant>,
-	conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+	conn_events: events::Receiver,
 	endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
 	/// The terminal error [`Connection::poll_closed`] reports, set once by the driver: moq-quic's
 	/// reason, once any CONNECTION_CLOSE it owes is on the socket, or why the driver stopped,
@@ -684,7 +701,7 @@ impl State {
 		inner: moq_quic::connection::Connection,
 		handle: ConnectionHandle,
 		endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-		conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+		conn_events: events::Receiver,
 		slot: Arc<Slot>,
 	) -> Self {
 		Self {
@@ -774,7 +791,9 @@ impl State {
 
 	/// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
 	fn process_conn_events(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
-		loop {
+		// A backlog the endpoint keeps refilling must not hold this worker (and the connection
+		// lock) from the timer, the socket, and other tasks, as tokio's channel budget kept it.
+		for _ in 0..IO_LOOP_BOUND {
 			match self.conn_events.poll_recv(cx) {
 				#[cfg(test)]
 				Poll::Ready(Some(ConnectionEvent::Rebind)) => {
@@ -797,6 +816,8 @@ impl State {
 				}
 			}
 		}
+		cx.waker().wake_by_ref();
+		Ok(())
 	}
 
 	fn drive_timer(&mut self, cx: &mut Context<'_>) -> bool {

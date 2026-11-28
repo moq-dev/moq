@@ -26,7 +26,7 @@ import {
 } from "./subscribe.ts";
 import { Subscriber } from "./subscriber.ts";
 import { TrackInfo, Track as TrackMessage } from "./track.ts";
-import { ALPN_05, fillsFromStart, hasLengthFirst, hasRanges, resolvesStart, Version } from "./version.ts";
+import { ALPN_05, fillsFromStart, hasLengthFirst, hasRanges, hasSkip, resolvesStart, Version } from "./version.ts";
 
 // The subscription's max delay, which is also how long it waits for a group that never arrives.
 const GRACE = Duration.millis(100);
@@ -37,9 +37,9 @@ const GRACE = Duration.millis(100);
  */
 function frame(payload: string, version: Version, delta = 0): Uint8Array {
 	const bytes = new TextEncoder().encode(payload);
-	// Every field is under 64, so each is a one-byte varint; the delta is zigzagged.
+	// Every field is under 64, so each is a one-byte varint; lite-05/06 zigzag-encode the delta.
 	if (delta < 0 || delta >= 32) throw new RangeError("a one-byte delta only");
-	if (hasLengthFirst(version)) return new Uint8Array([bytes.byteLength + 1, delta * 2, ...bytes]);
+	if (hasLengthFirst(version)) return new Uint8Array([bytes.byteLength + 1, delta, ...bytes]);
 	return new Uint8Array([delta * 2, bytes.byteLength, ...bytes]);
 }
 
@@ -58,7 +58,9 @@ function groupStream(subscriber: Subscriber, key: bigint, subscribe = 0n) {
 	let first = true;
 	return {
 		write: (payload: string) => {
-			controller.enqueue(frame(payload, subscriber.version, first ? Number(key) : 0));
+			// Lite-07 counts the first delta from the group's start, so its first frame sits there.
+			const at = first && !hasLengthFirst(subscriber.version) ? Number(key) : 0;
+			controller.enqueue(frame(payload, subscriber.version, at));
 			first = false;
 		},
 		finish: () => controller.close(),
@@ -202,7 +204,9 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		expect(await reader.closed).toBeNull();
 	});
 
-	test("readers hold at a missing group until the grace settles the subscription", async () => {
+	// Lite-07 waits out no grace: its publisher names every start, so no group goes missing unnamed.
+	const graced = hasSkip(version) ? test.skip : test;
+	graced("readers hold at a missing group until the grace settles the subscription", async () => {
 		// The test advances this clock explicitly, without a wall-clock timer.
 		const clock = new Manual();
 		const installed = clock.install();

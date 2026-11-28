@@ -56,6 +56,7 @@ class SelectionTest(unittest.TestCase):
         shutil.copy(selector.ROOT / "sh/quest.sh", sh / "quest.sh")
         (sh / "js").mkdir()
         (sh / "js/install.py").write_text("# Dependency setup is outside this selector fixture.\n")
+        (sh / "coverage-tables.py").write_text("# Coverage validation is outside this selector fixture.\n")
         changed = sh / "changed.sh"
         changed.write_text("#!/bin/sh\nprintf '%s\\n' js/auth/src/token.ts demo/pub/worker.ts quest/unrelated.md\n")
         changed.chmod(0o755)

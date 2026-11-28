@@ -319,6 +319,7 @@ impl Live {
 		};
 		Frame {
 			timestamp: Timestamp::from_micros(presented.strict_add_signed(self.offset)).unwrap(),
+			decode: None,
 			duration: None,
 			payload: length_prefixed(&[&slice]),
 			keyframe,
@@ -392,6 +393,7 @@ impl Live {
 		self.audio
 			.write(Frame {
 				timestamp: Timestamp::from_micros((index * AUDIO_US).strict_add_signed(self.offset)).unwrap(),
+				decode: None,
 				duration: None,
 				payload: audio_payload(index),
 				keyframe: index.is_multiple_of(AUDIO_GROUP),
@@ -986,7 +988,7 @@ async fn an_unmarked_step_while_acquiring_keeps_the_export_rendering() {
 
 // A publisher that dies leaves the last video frames it sent held for their DTS, and nothing
 // settles them until frames come again. Where the receiver is not told the source changed (a
-// replacement on a protocol under another instance, or the other half of a 1+1 pair), those come on the
+// replacement on a protocol under another identity, or the other half of a 1+1 pair), those come on the
 // same timeline after the silence. In the field the held frames then went into a schedule that had
 // already gone past them, and the export ended on a missed decode deadline.
 

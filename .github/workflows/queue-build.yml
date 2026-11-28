@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   build:
-    name: Build
+    name: CI
     # A caller's own event decides this, so a caller run for any other event
     # still gets no runner.
     if: github.event_name == 'merge_group'
@@ -74,7 +74,7 @@ jobs:
           retention-days: 14
 
   # The required `Queue` context, reported on the same runners. A reusable
-  # workflow's jobs report as `Queue build / <job>`, so this job posts `Queue`
+  # workflow's jobs report as `Merge queue / <job>`, so this job posts `Queue`
   # as a check run, which GitHub attributes to GitHub Actions as main's ruleset
   # requires. It runs even when the build fails or is cancelled, so the group
   # drops at once instead of at the queue's timeout. It checks nothing out and
