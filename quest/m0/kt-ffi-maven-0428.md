@@ -2,8 +2,8 @@
 
 ## Goal
 
-`dev.moq:moq-ffi` publishes to Maven Central for every `moq-ffi-v*` tag, and
-0.4.28 is on Maven Central:
+`dev.moq:moq-ffi` publishes to Maven Central for every `moq-ffi-v*` tag:
+Usage Center shows the `dev.moq` namespace's raised publishing limits, and
 `https://repo1.maven.org/maven2/dev/moq/moq-ffi/0.4.28/moq-ffi-0.4.28.pom`
 returns 200.
 
@@ -24,9 +24,11 @@ not answered by the time the 0.22 cut needs 0.4.28, republish it anyway on or
 after 2026-12-01: it fits December's reset budget alone, but the cut's own
 `moq-ffi` publish would then be refused until the limit is raised.
 
-Once 0.4.28 is on Maven Central, an agent deletes this quest.
+Once 0.4.28 is on Maven Central and the raised limits show in Usage Center, an
+agent deletes this quest; a 0.4.28 republished under December's reset alone
+leaves it open, since the next `moq-ffi` tag would be refused again.
 
 ## Waiting
 
 - Maintainer (action): ask Sonatype to raise the Maven Central monthly publishing limits for namespace `dev.moq` (organization `moq`), since only the namespace owner can file it. Email central-support@sonatype.com with: the namespace and organization; that `dev.moq:moq-ffi` is the open-source Kotlin/Android binding of https://github.com/moq-dev/moq; that each release carries seven native libraries (three Android ABIs, Linux x86_64 and aarch64, macOS aarch64, Windows x86_64), about 74 MB; that `moq-ffi` ships 8 to 10 patch releases a month as a sustained pattern; and that 0.4.28 was refused on 2026-11-23 (deployment `f468fe76-8106-4203-9c19-d06aa8ec71e3`). Done when Sonatype confirms and https://central.sonatype.com/publishing/usage?org=moq&namespace=dev.moq shows the raised limits.
-- Maintainer (action): republish `dev.moq:moq-ffi` 0.4.28 once Usage Center shows the raised limit (or on or after 2026-12-01 if the 0.22 cut cannot wait), since publishing uses the `publish` Environment's credentials. If https://central.sonatype.com/publishing/deployments still lists deployment `f468fe76-8106-4203-9c19-d06aa8ec71e3` as failed, drop it there first. Then run `gh workflow run release-kt-ffi.yml --repo moq-dev/moq --ref moq-ffi-v0.4.28`, follow it with `gh run watch --repo moq-dev/moq "$(gh run list --repo moq-dev/moq --workflow release-kt-ffi.yml --limit 1 --json databaseId --jq '.[0].databaseId')"`, and check `curl -sI https://repo1.maven.org/maven2/dev/moq/moq-ffi/0.4.28/moq-ffi-0.4.28.pom` returns 200 (Maven Central can take up to 30 minutes to sync). `dev.moq:moq` needs no republish: its 0.5.3 is already published.
+- Maintainer (action): republish `dev.moq:moq-ffi` 0.4.28 once Usage Center shows the raised limit (or on or after 2026-12-01 if the 0.22 cut cannot wait), since publishing uses the `publish` Environment's credentials. If https://central.sonatype.com/publishing/deployments still lists deployment `f468fe76-8106-4203-9c19-d06aa8ec71e3` as failed, drop it there first. Then run `gh workflow run release-kt-ffi.yml --repo moq-dev/moq --ref moq-ffi-v0.4.28`, follow the run URL it prints with `gh run watch --repo moq-dev/moq <run-id>`, and check `curl -sI https://repo1.maven.org/maven2/dev/moq/moq-ffi/0.4.28/moq-ffi-0.4.28.pom` returns 200 (Maven Central can take up to 30 minutes to sync). `dev.moq:moq` needs no republish: its 0.5.3 is already published.
