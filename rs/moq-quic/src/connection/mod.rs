@@ -2128,7 +2128,9 @@ impl Connection {
 				ack_eliciting_acked |= info.ack_eliciting;
 				let this_path = info.path_generation == self.path.generation();
 				ecn_acked += u64::from(info.ecn && this_path);
-				self.spaces[space].ecn_prior_path |= info.ecn && !this_path;
+				if info.ecn && !this_path {
+					self.spaces[space].on_prior_path_acked(ack.ecn);
+				}
 
 				// Notify MTU discovery that a packet was acked, because it might be an MTU probe. One
 				// the peer's previous path sent stays that path's, which it may return to.
@@ -2222,7 +2224,9 @@ impl Connection {
 			for pn in spurious_losses {
 				// A late packet still carried its mark into the peer's counts
 				let lost = space.lost_packets.remove(pn).expect("listed above");
-				space.ecn_prior_path |= lost.ecn_path.is_some_and(|path| path != generation);
+				if lost.ecn_path.is_some_and(|path| path != generation) {
+					space.on_prior_path_acked(ack.ecn);
+				}
 				answered |= lost.congestion_path == Some(generation);
 			}
 		}
@@ -2255,7 +2259,6 @@ impl Connection {
 
 	/// Process a new ECN block from an in-order ACK
 	fn process_ecn(&mut self, now: Instant, space: SpaceId, newly_acked: u64, ecn: frame::EcnCounts) {
-		let prior_path = mem::take(&mut self.spaces[space].ecn_prior_path);
 		match self.spaces[space].detect_ecn(newly_acked, ecn) {
 			Err(e) => {
 				debug!("halting ECN due to verification failure: {}", e);
@@ -2266,7 +2269,7 @@ impl Connection {
 			}
 			Ok(false) => {}
 			// The marks may be the earlier path's, whose controller this path's never answers for
-			Ok(true) if prior_path => debug!("CE marks may belong to an earlier path"),
+			Ok(true) if ecn.ce <= self.spaces[space].ecn_prior_ce => debug!("CE marks may belong to an earlier path"),
 			// While the path validates, its controller hears no congestion signal, as it hears no
 			// ACK (see `on_packet_acked`): BBR3 would leave Startup with no bandwidth sample and
 			// pace at zero.
@@ -4628,6 +4631,20 @@ impl Connection {
 		buf.extend_from_slice(payload);
 		builder.finish(self, now, &mut buf);
 		buf
+	}
+
+	/// The packet number this connection sends next in `space`, and the largest the peer
+	/// acknowledged
+	#[cfg(test)]
+	pub(crate) fn packet_numbers(&self, space: SpaceId) -> (u64, Option<u64>) {
+		let space = &self.spaces[space];
+		(space.next_packet_number, space.largest_acked_packet)
+	}
+
+	/// The ECN codepoints counted on packets received in `space`, as this connection's ACKs report
+	#[cfg(test)]
+	pub(crate) fn ecn_counters(&self, space: SpaceId) -> frame::EcnCounts {
+		self.spaces[space].ecn_counters
 	}
 
 	/// Whether the path the peer moved away from is still kept to fall back to
