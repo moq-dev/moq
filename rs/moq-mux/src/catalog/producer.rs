@@ -254,18 +254,29 @@ fn adopt(
 /// A moment before `to`'s PTS zero, such as a change staged before the first frame placed the clock
 /// there, lands at zero: the earliest it can name, still in effect from the first frame on.
 fn restamp(from: &crate::Clock, to: &crate::Clock, at: moq_net::Timestamp) -> crate::Result<moq_net::Timestamp> {
-	let micros = u64::try_from(shifted(from, to, at)?).unwrap_or(0);
-	moq_net::Timestamp::from_micros(micros)
-		.map_err(|_| crate::Error::UnmappableTimestamp(format!("{at:?} lands past the re-based clock's range")))
+	Ok(shifted(from, to, at)?.unwrap_or(moq_net::Timestamp::ZERO))
 }
 
-/// `at` on clock `from` moved onto clock `to`, in microseconds, negative when it lands before `to`'s
-/// PTS zero.
-fn shifted(from: &crate::Clock, to: &crate::Clock, at: moq_net::Timestamp) -> crate::Result<i128> {
+/// `at` on clock `from` moved onto clock `to`, or `None` when it lands before `to`'s PTS zero.
+fn shifted(
+	from: &crate::Clock,
+	to: &crate::Clock,
+	at: moq_net::Timestamp,
+) -> crate::Result<Option<moq_net::Timestamp>> {
+	// One timeline reads alike however it is mapped: two readings of it could only add jitter.
+	if from == to {
+		return Ok(Some(at));
+	}
 	// The clocks' own source, not the caller's: an anchor may run on another thread or runtime.
 	let now = from.instant();
 	let shift = to.capture(now)?.as_micros()? as i128 - from.capture(now)?.as_micros()? as i128;
-	Ok(at.as_micros()? as i128 + shift)
+	let micros = at.as_micros()? as i128 + shift;
+	if micros < 0 {
+		return Ok(None);
+	}
+	let micros = u64::try_from(micros)
+		.map_err(|_| crate::Error::UnmappableTimestamp(format!("{at:?} lands past the re-based clock's range")))?;
+	Ok(Some(moq_net::Timestamp::from_micros(micros)?))
 }
 
 /// Take the shared state, ignoring a poisoned lock.
@@ -1363,14 +1374,8 @@ impl<E: CatalogExt> Guard<'_, E> {
 		let Gate::Buffering { at: Some(staged), .. } = self.state.gate else {
 			return Ok(None);
 		};
-		let Some(clock) = adopted else {
-			return Ok(Some(staged));
-		};
 		// Before PTS zero, every timestamp on the clock passes it.
-		match u64::try_from(shifted(&self.state.clock, clock, staged)?) {
-			Ok(micros) => Ok(Some(moq_net::Timestamp::from_micros(micros)?)),
-			Err(_) => Ok(None),
-		}
+		shifted(&self.state.clock, adopted.unwrap_or(&self.state.clock), staged)
 	}
 
 	/// Move the producer onto `clock`, a re-basing of the one it has, before anything fixed it.
