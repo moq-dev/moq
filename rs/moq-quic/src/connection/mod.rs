@@ -222,9 +222,11 @@ pub struct Connection {
 	liveness: Option<Liveness>,
 	/// When the peer was last heard: the latest authenticated packet
 	heard: Instant,
-	/// When the keep-alive's first probe past the congestion window since the peer last
-	/// acknowledged progress went out, and how many have since
-	exempt_probes: Option<(Instant, u32)>,
+	/// The keep-alive owes a PING-only probe that skips the congestion window and pacer
+	keep_alive_probe: bool,
+	/// The packet number of the latest keep-alive probe; the next one forgets it, so a peer that
+	/// never acknowledges leaves at most one in the sent history
+	keep_alive_probe_sent: Option<u64>,
 	/// The time we send next bundled ACK
 	///
 	/// The goal is to wait long enough for the peer to acknowledge our previous
@@ -382,7 +384,8 @@ impl Connection {
 			keep_alive: None,
 			liveness: None,
 			heard: now,
-			exempt_probes: None,
+			keep_alive_probe: false,
+			keep_alive_probe_sent: None,
 			timers: TimerTable::default(),
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
@@ -689,6 +692,11 @@ impl Connection {
 			&& let Some(challenge) = self.send_path_challenge(now, buf)
 		{
 			return Some(challenge);
+		}
+		if !self.state.is_closed()
+			&& let Some(probe) = self.send_keep_alive_probe(now, buf)
+		{
+			return Some(probe);
 		}
 
 		// If we need to send a probe, make sure we have something to send.
@@ -1989,16 +1997,18 @@ impl Connection {
 		self.streams.peak_stream_receive_window()
 	}
 
-	/// Start `keep_alive`, replacing any running, measured from when the peer was last heard
+	/// Start `keep_alive` at `now`, replacing any running, measured from when the peer was last
+	/// heard
 	///
-	/// It replaces the keep-alive [`transport::Config::keep_alive`] derives: a PING goes out each
+	/// It replaces the PING [`transport::Config::ping_interval`] derives: a PING goes out each
 	/// half of `soft` the peer stays unheard and nothing else ack-eliciting went out, the peer turns stale
-	/// once all of `soft` passes (see [`Self::poll_stale`]), and the connection closes as
-	/// [`Error::TimedOut`] once `hard` does. Errors, changing nothing, on a `hard` longer than the
-	/// negotiated idle timeout, which stays in force as a backstop.
-	pub fn set_keep_alive(&mut self, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		let liveness = Liveness::new(keep_alive, self.idle_timeout, self.heard)?;
-		if self.liveness.replace(liveness).is_some_and(|old| old.is_stale()) {
+	/// once all of `soft` passes (see [`Self::poll_stale`]), at once if it already has, and the
+	/// connection closes as [`Error::TimedOut`] once `hard` does. Errors, changing nothing, on a
+	/// `hard` longer than the negotiated idle timeout, which stays in force as a backstop.
+	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
+		let liveness = Liveness::new(keep_alive, self.idle_timeout, self.heard, now)?;
+		let stale = liveness.is_stale();
+		if self.liveness.replace(liveness).map_or(stale, |old| old.is_stale() != stale) {
 			self.streams.waits.wake_stale();
 		}
 		self.arm_liveness();
@@ -2819,32 +2829,76 @@ impl Connection {
 			return;
 		};
 		let after = liveness.probe_after();
-		let limit = liveness.probes_before_close();
 		let sent = self.spaces[SpaceId::Data].time_of_last_ack_eliciting_packet;
 		match sent.map(|sent| sent.saturating_add(after)).filter(|&at| at > now) {
 			Some(at) => self.timers.set(Timer::KeepAlive, at),
 			None => {
-				trace!("sending keep-alive probe");
-				self.ping();
-				// Exempt from congestion control, as a PTO's probe is: a dead path leaves the window
-				// full of packets nothing acknowledges, and the backed-off PTO can fall past `hard`.
-				// Only as many as a dead path draws before `hard` closes it, until the peer
-				// acknowledges one: a peer that keeps talking without acknowledging could otherwise
-				// grow the sent history by one probe per half `soft`.
-				let space = self.highest_space;
-				let acked = self.spaces[space].largest_acked_packet_sent;
-				let (since, count) = self
-					.exempt_probes
-					.filter(|&(since, _)| acked < since)
-					.unwrap_or((now, 0));
-				// A reservation still waiting to leave, as behind a stalled socket, already covers this.
-				if count < limit && self.spaces[space].loss_probes == 0 {
-					self.exempt_probes = Some((since, count + 1));
-					self.spaces[space].loss_probes = 1;
-				}
+				trace!("queueing keep-alive probe");
+				// See `send_keep_alive_probe` for why it skips the congestion window and pacer.
+				self.keep_alive_probe = true;
 				self.timers.set(Timer::KeepAlive, now.saturating_add(after));
 			}
 		}
+	}
+
+	/// Send the PING-only probe [`Self::probe`] queued, ahead of anything the congestion window
+	/// or pacer holds back
+	///
+	/// A dead path leaves the window full of packets nothing acknowledges, and the backed-off PTO
+	/// can fall past `hard`, so the probe skips both, as a PTO's probe skips the window. It carries
+	/// only a PING, never stream data, so what it adds is a few dozen bytes per half `soft` until
+	/// `hard` closes the connection. Each forgets the one before it, which nothing would ever
+	/// remove from a peer that keeps talking without acknowledging, so the sent history holds at
+	/// most one however long that goes on; an ACK of a forgotten one still proves the peer heard.
+	fn send_keep_alive_probe(&mut self, now: Instant, buf: &mut Vec<u8>) -> Option<Transmit> {
+		if !self.keep_alive_probe || self.spaces[SpaceId::Data].crypto.is_none() {
+			return None;
+		}
+		// A path not yet validated gets its probe once it can afford one.
+		if self.path.anti_amplification_blocked(u64::from(self.config.min_mtu)) {
+			return None;
+		}
+		self.keep_alive_probe = false;
+		if let Some(old) = self.keep_alive_probe_sent.take()
+			&& let Some(packet) = self.spaces[SpaceId::Data].sent_packets.remove(old)
+		{
+			self.remove_in_flight(&packet);
+		}
+
+		let buf_capacity = usize::from(self.path.current_mtu());
+		buf.reserve(buf_capacity);
+		let builder = PacketBuilder::new(
+			now,
+			SpaceId::Data,
+			self.rem_cids.active(),
+			buf,
+			buf_capacity,
+			0,
+			true,
+			self,
+		)?;
+		trace!("sending keep-alive probe");
+		buf.write(frame::FrameType::PING);
+		self.stats.frame_tx.ping += 1;
+		self.keep_alive_probe_sent = Some(builder.exact_number);
+		builder.finish_and_track(
+			now,
+			self,
+			Some(SentFrames {
+				non_retransmits: true,
+				..SentFrames::default()
+			}),
+			buf,
+		);
+		self.path.total_sent = self.path.total_sent.saturating_add(buf.len() as u64);
+		self.stats.udp_tx.on_sent(1, buf.len());
+		Some(Transmit {
+			remote: self.path.remote,
+			size: buf.len(),
+			ecn: self.path.sending_ecn.then_some(EcnCodepoint::Ect0),
+			segment_size: None,
+			local_ip: self.local_ip,
+		})
 	}
 
 	/// Arm the keep-alive's probe, stale, and silent timers from when the peer was last heard
@@ -4636,12 +4690,6 @@ impl Connection {
 		self.prev_path.is_some()
 	}
 
-	/// How many keep-alive probes past the congestion window count against the current budget
-	#[cfg(test)]
-	pub(crate) fn exempt_probes_spent(&self) -> u32 {
-		self.exempt_probes.map_or(0, |(_, count)| count)
-	}
-
 	/// Bytes in flight on the current path, and its congestion window
 	#[cfg(test)]
 	pub(crate) fn in_flight_and_window(&self) -> (u64, u64) {
@@ -4678,7 +4726,7 @@ impl Connection {
 		WindowState {
 			window: self.path.congestion.window(),
 			in_flight: self.path.in_flight.bytes,
-			probing: SpaceId::iter().any(|space| self.spaces[space].loss_probes > 0),
+			probing: self.keep_alive_probe || SpaceId::iter().any(|space| self.spaces[space].loss_probes > 0),
 			probes: self.stats.path.sent_plpmtud_probes + self.stats.path.sent_bandwidth_probes,
 		}
 	}

@@ -32,8 +32,9 @@ fn run(pair: &mut Pair, until: Instant, mut each: impl FnMut(&mut Pair, Instant)
 fn connect() -> (Pair, ConnectionHandle, ConnectionHandle) {
 	let mut pair = Pair::default();
 	let (client_ch, server_ch) = pair.connect();
+	let now = pair.time;
 	pair.client_conn_mut(client_ch)
-		.set_keep_alive(KeepAlive::new(SOFT, HARD))
+		.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
 		.unwrap();
 	(pair, client_ch, server_ch)
 }
@@ -134,8 +135,9 @@ fn busy_pings(keep_alive: bool) -> u64 {
 	let mut pair = Pair::default();
 	let (client_ch, server_ch) = pair.connect();
 	if keep_alive {
+		let now = pair.time;
 		pair.client_conn_mut(client_ch)
-			.set_keep_alive(KeepAlive::new(SOFT, HARD))
+			.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
 			.unwrap();
 	}
 	pair.drive();
@@ -181,8 +183,8 @@ fn busy_session_pays_nothing() {
 /// How long after healing an `outage` a client blackholed mid-send hears its peer again (`SOFT` if
 /// it never does): the dead path fills its congestion window with packets nothing acknowledges,
 /// and its PTO probes back off further apart than `soft`. A `straggler` lets one of the peer's
-/// packets through partway.
-fn full_window_heal(outage: Duration, straggler: bool) -> Duration {
+/// packets through that long into the outage.
+fn full_window_heal(outage: Duration, straggler: Option<Duration>) -> Duration {
 	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();
 	pair.latency = Duration::from_millis(10);
@@ -218,12 +220,10 @@ fn full_window_heal(outage: Duration, straggler: bool) -> Duration {
 	pair.to_server = collapsed();
 	pair.to_client = collapsed();
 	let blackholed = pair.time;
-	if straggler {
-		// Once the first probe went out past the window, one packet of the peer's gets through,
-		// acknowledging nothing new, and the path goes dead again.
-		run(&mut pair, blackholed.saturating_add(SOFT + SOFT / 4), |pair, _| {
-			send(pair)
-		});
+	if let Some(straggler) = straggler {
+		// One packet of the peer's gets through, acknowledging nothing new, and the path goes dead
+		// again.
+		run(&mut pair, blackholed.saturating_add(straggler), |pair, _| send(pair));
 		pair.to_client = throttled();
 		pair.server_conn_mut(server_ch).ping();
 		let through = pair.time.saturating_add(Duration::from_millis(100));
@@ -254,7 +254,7 @@ fn full_window_still_probes_after_healing() {
 	let _guard = subscribe();
 	// Outages from just past `soft` to just short of `hard`, landing between backed-off PTOs.
 	for ms in (3_000..9_000).step_by(500) {
-		let after = full_window_heal(Duration::from_millis(ms), false);
+		let after = full_window_heal(Duration::from_millis(ms), None);
 		assert!(
 			after <= SOFT / 2 + Duration::from_millis(100),
 			"live {after:?} after healing a {ms} ms outage"
@@ -269,7 +269,22 @@ fn straggler_does_not_end_full_window_probes() {
 	let _guard = subscribe();
 	// Outages long enough to turn stale again after the straggler, short of `hard` after it.
 	for ms in (6_000..9_500).step_by(500) {
-		let after = full_window_heal(Duration::from_millis(ms), true);
+		let after = full_window_heal(Duration::from_millis(ms), Some(SOFT + SOFT / 4));
+		assert!(
+			after <= SOFT / 2 + Duration::from_millis(100),
+			"live {after:?} after healing a {ms} ms outage"
+		);
+	}
+}
+
+/// A straggler late in an outage moves `hard` out by most of another `hard`, and the probes keep
+/// going until that new deadline, not just as many as the first `hard` would have drawn
+#[test]
+fn late_straggler_probes_through_the_extended_deadline() {
+	let _guard = subscribe();
+	// Healing past the first `hard`, short of the one the straggler extended it to.
+	for ms in (12_000..17_000).step_by(1_000) {
+		let after = full_window_heal(Duration::from_millis(ms), Some(HARD - SOFT));
 		assert!(
 			after <= SOFT / 2 + Duration::from_millis(100),
 			"live {after:?} after healing a {ms} ms outage"
@@ -283,8 +298,9 @@ fn unacknowledged_excess(keep_alive: bool, secs: u64) -> u64 {
 	let mut pair = Pair::default();
 	let (client_ch, server_ch) = pair.connect();
 	if keep_alive {
+		let now = pair.time;
 		pair.client_conn_mut(client_ch)
-			.set_keep_alive(KeepAlive::new(SOFT, HARD))
+			.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
 			.unwrap();
 	}
 	pair.drive();
@@ -312,36 +328,91 @@ fn unacknowledged_excess(keep_alive: bool, secs: u64) -> u64 {
 	in_flight.saturating_sub(window)
 }
 
-/// A peer that keeps talking but never acknowledges gets the keep-alive only the probes past the
-/// congestion window that a dead path would draw before `hard`, not one per half `soft` for as long
-/// as it keeps talking, so it cannot grow the sent history without bound
+/// A peer that keeps talking but never acknowledges draws a probe per half `soft` for as long as
+/// it goes on, yet each forgets the one before it, so at most one PING-only packet stays past the
+/// congestion window and the sent history cannot grow without bound
 #[test]
 fn unacknowledging_peer_keeps_probes_within_the_window() {
 	let _guard = subscribe();
-	// What a dead path draws before `hard` closes it, each at most a minimum-MTU datagram, plus
-	// slack for one PTO pair that the keep-alive's timing moves.
-	let probes = u64::try_from(HARD.as_nanos() / (SOFT / 2).as_nanos()).unwrap();
-	let bound = unacknowledged_excess(false, 28) + (probes + 2) * 1200;
-	// Over 28 s an unbounded keep-alive draws about 18 probes from a peer pinging every 1.5 s.
+	// Over 28 s the keep-alive draws about 18 probes from a peer pinging every 1.5 s.
+	let bound = unacknowledged_excess(false, 28) + PING_ONLY;
 	let excess = unacknowledged_excess(true, 28);
 	assert!(excess <= bound, "{excess} bytes past the window, past {bound}");
 }
 
-/// A probe still waiting to leave, as behind a stalled socket, spends the exempt budget once
-/// however many times the keep-alive fires before it goes
+/// The most a PING-only probe takes on the wire: a short header, a PING, padding for header
+/// protection, and the AEAD tag
+const PING_ONLY: u64 = 64;
+
+/// A probe past a full window carries a PING alone, never the stream data waiting behind the
+/// window, so a dead path costs a few dozen bytes per half `soft` rather than a datagram each
 #[test]
-fn unsent_probe_spends_the_budget_once() {
+fn full_window_probe_carries_only_a_ping() {
 	let _guard = subscribe();
-	let (mut pair, client_ch, _) = connect();
+	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();
-	let until = pair.time.saturating_add(SOFT / 2 * 3 + Duration::from_millis(100));
+	pair.latency = Duration::from_millis(10);
+	let mut throttled = Link::default();
+	throttled.bottleneck = Some(Bottleneck::timed(125_000, Duration::from_millis(50)));
+	pair.to_server = throttled.clone();
+	pair.to_client = throttled;
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	let chunk = [0u8; 1000];
+	let busy = pair.time.saturating_add(SOFT);
+	run(&mut pair, busy, |pair, _| {
+		let _ = pair.client_send(client_ch, s).try_write(&mut &chunk[..]);
+		let _ = pair.server_streams(server_ch).accept(Dir::Uni);
+	});
+
+	// Dead long enough for the PTO to back off past half a `soft`, with data still queued.
+	pair.to_server = collapsed();
+	pair.to_client = collapsed();
+	let blackholed = pair.time;
+	run(&mut pair, blackholed.saturating_add(4 * SOFT), |pair, _| {
+		let _ = pair.client_send(client_ch, s).try_write(&mut &chunk[..]);
+	});
+
+	let until = pair.time.saturating_add(SOFT / 2 + Duration::from_millis(10));
 	let conn = pair.client_conn_mut(client_ch);
-	// Nothing transmits, so the first probe's reservation stays unsent through three firings.
+	let (in_flight, window) = conn.in_flight_and_window();
+	assert!(in_flight >= window, "{in_flight} in flight within a window of {window}");
+	let before = conn.stats().frame_tx;
+	let mut buf = Vec::new();
+	let mut sizes = Vec::new();
 	while let Some(at) = conn.poll_timeout().filter(|&at| at <= until) {
 		conn.handle_timeout(at);
+		while let Some(transmit) = conn.transmit(at, 1, &mut buf) {
+			sizes.push(transmit.size);
+			buf.clear();
+		}
 	}
-	assert!(!conn.is_closed());
-	assert_eq!(conn.exempt_probes_spent(), 1);
+	let after = conn.stats().frame_tx;
+	assert!(after.ping > before.ping, "sent {sizes:?}");
+	assert_eq!(after.stream, before.stream, "sent {sizes:?}");
+	assert!(sizes.iter().all(|&size| size as u64 <= PING_ONLY), "sent {sizes:?}");
+}
+
+/// Starting a keep-alive on a peer already unheard for `soft` reports it stale at once, as JS does,
+/// rather than at the next timeout
+#[test]
+fn starts_stale_on_a_peer_already_quiet() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, _) = pair.connect();
+	pair.drive();
+	pair.to_server = collapsed();
+	pair.to_client = collapsed();
+	let quiet = pair.time.saturating_add(SOFT + Duration::from_millis(100));
+	run(&mut pair, quiet, |_, _| {});
+
+	let now = pair.time;
+	let conn = pair.client_conn_mut(client_ch);
+	conn.set_keep_alive(now, KeepAlive::new(SOFT, HARD)).unwrap();
+	assert!(conn.is_stale());
+	assert_eq!(conn.poll_stale(&kio::Waiter::noop(), false), Poll::Ready(true));
 }
 
 /// Anyone on the path can send a Version Negotiation packet, so one says nothing of the peer and
@@ -369,8 +440,9 @@ fn unprotected_packet_leaves_the_peer_stale() {
 	.unwrap();
 	let mut pair = Pair::new_from_endpoint(client, server);
 	let (client_ch, _) = pair.connect();
+	let now = pair.time;
 	pair.client_conn_mut(client_ch)
-		.set_keep_alive(KeepAlive::new(SOFT, HARD))
+		.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
 		.unwrap();
 	pair.drive();
 
@@ -394,9 +466,10 @@ fn refuses_hard_past_the_idle_timeout() {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
 	let (client_ch, _) = pair.connect();
+	let now = pair.time;
 	let conn = pair.client_conn_mut(client_ch);
 	assert_matches!(
-		conn.set_keep_alive(KeepAlive::new(SOFT, Duration::from_secs(31))),
+		conn.set_keep_alive(now, KeepAlive::new(SOFT, Duration::from_secs(31))),
 		Err(KeepAliveError::IdleTimeout { .. })
 	);
 	assert!(!conn.is_stale());

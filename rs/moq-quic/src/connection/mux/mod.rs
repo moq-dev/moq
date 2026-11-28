@@ -445,17 +445,20 @@ impl Connection {
 		self.observe_credit(now);
 	}
 
-	/// Start `keep_alive`, replacing any running, measured from the last record received
+	/// Start `keep_alive` at `now`, replacing any running, measured from the last record received
 	///
 	/// A QX_PING goes out every half of `soft` while the peer stays unheard, the peer turns stale
-	/// once all of `soft` passes (see [`Self::poll_stale`]), and the connection closes as
-	/// [`ConnectionError::TimedOut`] once `hard` does. Errors, changing nothing, on draft-00,
-	/// which has no QX_PING, or a `hard` longer than the negotiated idle timeout.
-	pub fn set_keep_alive(&mut self, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
+	/// once all of `soft` passes (see [`Self::poll_stale`]), at once if it already has, and the
+	/// connection closes as [`ConnectionError::TimedOut`] once `hard` does. Errors, changing
+	/// nothing, on draft-00, which has no QX_PING, or a `hard` longer than the negotiated idle
+	/// timeout.
+	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
 		if !self.config.version.uses_records() {
 			return Err(KeepAliveError::Unsupported);
 		}
-		if self.timer.set_keep_alive(keep_alive)?.is_some_and(|old| old.is_stale()) {
+		let old = self.timer.set_keep_alive(keep_alive, now)?;
+		let stale = self.timer.is_stale();
+		if old.map_or(stale, |old| old.is_stale() != stale) {
 			self.streams.waits.wake_stale();
 		}
 		// The driver reads the new deadline when it next polls.
