@@ -1132,7 +1132,9 @@ enum Held {
 /// and `UnannounceAnnounce` preserves a real retract-then-announce key.
 enum PendingUpdate {
 	Announce(RouteMeta),
-	Restart(RouteMeta),
+	/// Another identity replaces the one the consumer holds (`old`), which left as `gone`;
+	/// a retraction before delivery retracts `old` for that reason.
+	Restart { old: RouteMeta, gone: Gone, new: RouteMeta },
 	Unannounce(RouteMeta, Gone),
 	UnannounceAnnounce { old: RouteMeta, gone: Gone, new: RouteMeta },
 }
@@ -1305,7 +1307,7 @@ impl OriginConsumerState {
 			// First announce, a stale announce being replaced, or a metadata update.
 			None | Some(PendingUpdate::Announce(_)) => PendingUpdate::Announce(meta),
 			// The consumer still owes the restart; this only moves its metadata.
-			Some(PendingUpdate::Restart(_)) => PendingUpdate::Restart(meta),
+			Some(PendingUpdate::Restart { old, gone, .. }) => PendingUpdate::Restart { old, gone, new: meta },
 			// Consumer needs to observe the retraction before this announce.
 			Some(PendingUpdate::Unannounce(old, gone) | PendingUpdate::UnannounceAnnounce { old, gone, .. }) => {
 				PendingUpdate::UnannounceAnnounce { old, gone, new: meta }
@@ -1314,9 +1316,9 @@ impl OriginConsumerState {
 		self.put(prefix, new);
 	}
 
-	/// Another identity replaces the route at `prefix`, or announces it afresh when
-	/// the consumer never saw the old one.
-	fn apply_restart(&mut self, prefix: Path, meta: RouteMeta) {
+	/// Another identity replaces the route at `prefix`, `old` having left as `gone`, or
+	/// announces it afresh when the consumer never saw the old one.
+	fn apply_restart(&mut self, prefix: Path, old: RouteMeta, gone: Gone, meta: RouteMeta) {
 		let new = match self.pending.get_mut(&prefix).and_then(|pending| pending.update.take()) {
 			Some(PendingUpdate::Unannounce(old, gone) | PendingUpdate::UnannounceAnnounce { old, gone, .. }) => {
 				PendingUpdate::UnannounceAnnounce { old, gone, new: meta }
@@ -1330,8 +1332,9 @@ impl OriginConsumerState {
 			{
 				PendingUpdate::Announce(meta)
 			}
-			Some(PendingUpdate::Restart(_)) => PendingUpdate::Restart(meta),
-			_ if self.delivered.contains_key(&prefix) => PendingUpdate::Restart(meta),
+			// The consumer still holds the identity the first restart replaced.
+			Some(PendingUpdate::Restart { old, gone, .. }) => PendingUpdate::Restart { old, gone, new: meta },
+			_ if self.delivered.contains_key(&prefix) => PendingUpdate::Restart { old, gone, new: meta },
 			// The consumer never saw the old identity, so this is its first announce.
 			_ => PendingUpdate::Announce(meta),
 		};
@@ -1348,8 +1351,13 @@ impl OriginConsumerState {
 			}
 			// Either nothing is pending or the pending announce was a metadata
 			// update on a delivered route; the consumer still owes a retraction.
-			None | Some(PendingUpdate::Announce(_) | PendingUpdate::Restart(..) | PendingUpdate::Unannounce(..)) => {
+			None | Some(PendingUpdate::Announce(_) | PendingUpdate::Unannounce(..)) => {
 				self.put(prefix, PendingUpdate::Unannounce(last, gone));
+			}
+			// The replacement was never delivered: retract the identity the consumer
+			// holds, for the reason it left.
+			Some(PendingUpdate::Restart { old, gone, .. }) => {
+				self.put(prefix, PendingUpdate::Unannounce(old, gone));
 			}
 			// The embedded announce cancels with this retraction; the consumer still
 			// needs the leading one. Its reason is the later one only when both carry
@@ -1414,7 +1422,7 @@ impl OriginConsumerState {
 				{
 					pending.hold(now, hold)
 				}
-				PendingUpdate::Restart(meta)
+				PendingUpdate::Restart { new: meta, .. }
 					if self
 						.delivered
 						.get(prefix)
@@ -1467,7 +1475,7 @@ impl OriginConsumerState {
 				};
 				(meta, kind)
 			}
-			PendingUpdate::Restart(meta) => {
+			PendingUpdate::Restart { new: meta, .. } => {
 				self.delivered.insert(prefix.clone(), Delivered::new(&meta));
 				(meta, RouteKind::Restart)
 			}
@@ -2040,7 +2048,7 @@ impl TableCursor {
 			// Another identity: whatever was resolved under the prefix is another stream.
 			Some(previous) if previous.identity != entry.identity => {
 				if let Ok(mut state) = self.state.write() {
-					state.apply_restart(self.under.rejoin(presented), meta);
+					state.apply_restart(self.under.rejoin(presented), previous.meta, gone, meta);
 				}
 			}
 			// Unchanged metadata and servability: nothing the consumer could
@@ -12043,6 +12051,60 @@ mod tests {
 		let other = producer.announce("room/alice", RouteInfo::new()).unwrap();
 		drop(other);
 		announced.expect_next_offline("room/alice").await;
+	}
+
+	/// A broader route taking over from a lost one, then withdrawn before the next poll,
+	/// retracts the identity the consumer holds as lost, not ended.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_broader_takeover_withdrawn_before_the_poll_keeps_the_lost_route_offline() {
+		let producer = origin(1).produce();
+		let broad = producer.announce("room", RouteInfo::new()).unwrap();
+		let exact = producer.forward("room/alice", RouteInfo::new()).unwrap();
+		let mut announced = producer
+			.consume()
+			.scope("room/alice", &Prefixes::all())
+			.unwrap()
+			.covering()
+			.routes();
+		let held = announced.expect_next_active("").await.identity().clone();
+
+		drop(exact);
+		drop(broad);
+		match announced.expect_next().await {
+			RouteEvent {
+				kind: RouteKind::Offline,
+				announce,
+			} => assert_eq!(announce.route.identity(), &held),
+			other => panic!("should go offline: got {other:?}"),
+		}
+	}
+
+	/// An identity already present taking over from a lost one, then withdrawn before the
+	/// next poll, retracts the identity the consumer holds as lost, not ended.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_present_takeover_withdrawn_before_the_poll_keeps_the_lost_identity_offline() {
+		let producer = origin(1).produce();
+		let lost = producer
+			.forward("room/alice", RouteInfo::new().with_hops(hops(&[10])).with_cost(1))
+			.unwrap();
+		let mut announced = producer.consume().routes();
+		let held = announced.expect_next_active("room/alice").await.identity().clone();
+		let present = producer
+			.announce("room/alice", RouteInfo::new().with_cost(100))
+			.unwrap();
+		announced.assert_next_wait();
+
+		drop(lost);
+		drop(present);
+		match announced.expect_next().await {
+			RouteEvent {
+				kind: RouteKind::Offline,
+				announce,
+			} => assert_eq!(announce.route.identity(), &held),
+			other => panic!("should go offline: got {other:?}"),
+		}
 	}
 
 	/// A restart onto another identity and back before the next poll leaves the identity
