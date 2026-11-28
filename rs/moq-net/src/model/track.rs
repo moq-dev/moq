@@ -7233,9 +7233,7 @@ impl Alive {
 			// Asked before the track's lock, which the broadcast's precedes: a broadcast nobody
 			// serves leaves the track to end as dropped, its budget unspent.
 			kio::Unwanted::Wanted => {
-				let home = (self.home.get())
-					.filter(|home| renewable && home.serves())
-					.cloned();
+				let home = self.home.get().filter(|home| renewable && home.serves()).cloned();
 				match self.state.write() {
 					Ok(state) => (state, home),
 					Err(_) => return,

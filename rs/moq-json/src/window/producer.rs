@@ -23,9 +23,11 @@ use crate::refresh::Refresh;
 ///
 /// Cheaply clonable: clones share one underlying track and window, like other MoQ producers.
 ///
-/// [`finish`](Self::finish) or [`abort`](Self::abort) the window: dropping the last clone
-/// unfinished is not supported, and once it published, its readers read
-/// [`moq_net::Error::Dropped`].
+/// [`finish`](Self::finish) or [`abort`](Self::abort) a complete or failed window. Dropping the
+/// last clone unfinished closes the track cleanly while nobody reads it, so an on-demand publisher
+/// drops it once its [`demand`](Self::demand) goes idle. Once it published, a reader still reading
+/// reads [`moq_net::Error::Dropped`] instead of being handed to the track's next producer, which
+/// would number its records afresh (see [`moq_net::track::Producer::abandon`]).
 pub struct Producer<T> {
 	inner: Arc<Mutex<Inner<T>>>,
 	_marker: PhantomData<fn(T)>,

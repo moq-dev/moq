@@ -19,8 +19,12 @@ pub use super::Config;
 /// Cheaply clonable: clones share one underlying track and publishing state, so multiple owners
 /// (e.g. several producers feeding one log) append into a single ordered stream.
 ///
-/// [`finish`](Self::finish) or [`abort`](Self::abort) the log: dropping the last clone unfinished
-/// is not supported, and once it published, its readers read [`moq_net::Error::Dropped`].
+/// [`finish`](Self::finish) or [`abort`](Self::abort) a complete or failed log. Dropping the last
+/// clone unfinished closes the track cleanly while nobody reads it, so an on-demand publisher drops
+/// it once its [`demand`](Self::demand) goes idle. Once it published, a
+/// reader still reading reads [`moq_net::Error::Dropped`] instead of being handed to the track's
+/// next producer, which could not continue the log (see
+/// [`moq_net::track::Producer::abandon`]).
 pub struct Producer<T> {
 	inner: Arc<Mutex<Inner<T>>>,
 	_marker: PhantomData<fn(T)>,
