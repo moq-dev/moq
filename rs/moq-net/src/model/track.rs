@@ -11191,7 +11191,8 @@ impl Cursor {
 	fn update_servable(&mut self) {
 		// A moved window or cap notifies nothing this cursor parked on.
 		idle::Idle::disarm(&mut self.idle);
-		self.counted.set(Admitted::new(&self.filter.window, self.floor(), self.end_key));
+		self.counted
+			.set(Admitted::new(&self.filter.window, self.floor(), self.end_key));
 		let runs = Servable::of(&self.filter.window, &self.live);
 		let budget = self.filter.window.budget();
 		let (revision, cap) = (self.filter.resolved, self.end_key);

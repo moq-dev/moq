@@ -44,8 +44,9 @@ CONSTANTS
     W,          \* the connection receive window
     SW,         \* the stream receive window
     Ahead,      \* `pace::AHEAD`, the most a writer runs ahead of its fastest reader
-    Late,       \* a group's first reader may pick it up after its writer started
-    Leave,      \* a group's last reader, or before one its track's last subscriber, may leave
+    Late,       \* a group's first reader may pick it up after its writer started, or every
+                \* cursor pass it over first
+    Leave,      \* a group's last reader may leave
     Plain,      \* streams read with `read()`, never leased
     Shrink      \* how far the connection window may shrink once, or 0
 
@@ -93,7 +94,8 @@ VARIABLES
     \* the group
     wr,         \* units its writer wrote
     rd,         \* where the last frame its fastest reader took ends
-    held,       \* whether a reader is owed it: "late" (none picked it up yet), "held", or "gone"
+    held,       \* whether a reader is owed it: "late" (none picked it up yet, and some cursor
+                \* admits it), "held", or "gone"
     \* history
     refused     \* some pause was refused
 
@@ -425,21 +427,31 @@ Take(s) ==
     /\ woken' = [woken EXCEPT ![s] = woken[s] \/ pc[s] = "paused"]
     /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, charge, slot, wr, held, refused>>
 
-\* The group's first reader picks it up, starting where readers got even. The track hands out
-\* every group to a subscriber that keeps reading, so one eventually does, unless the track's
-\* last subscriber leaves first (`Drop`).
+\* The group's first reader picks it up, starting where readers got even. The track hands every
+\* group a cursor admits to that cursor, which keeps reading, so one eventually does, unless
+\* every cursor passes it over first (`PassOver`).
 Arrive(s) ==
     /\ pc[s] # "done"
     /\ held[s] = "late"
     /\ held' = [held EXCEPT ![s] = "held"]
     /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, woken, charge, slot, wr, rd, refused>>
 
-\* The group's last reader leaves, or before one picked it up its track's last subscriber does,
-\* which the writer's pace gate watches for.
+\* Before one picked the group up, the last cursor admitting it lets it go: it narrows its ranges
+\* or lowers its cap off the group, or leaves, the track's last subscriber included, while others
+\* that never admitted it may stay. Nobody is owed the group now (`Admits::poll_passed`), and the
+\* move wakes the writer's pace gate. A late group is eventually picked up or passed over.
+PassOver(s) ==
+    /\ pc[s] # "done"
+    /\ held[s] = "late"
+    /\ held' = [held EXCEPT ![s] = "gone"]
+    /\ woken' = [woken EXCEPT ![s] = woken[s] \/ pc[s] = "paused"]
+    /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, charge, slot, wr, rd, refused>>
+
+\* The group's last reader leaves, which the writer's pace gate watches for.
 Drop(s) ==
     /\ Leave
     /\ pc[s] # "done"
-    /\ held[s] # "gone"
+    /\ held[s] = "held"
     /\ held' = [held EXCEPT ![s] = "gone"]
     /\ woken' = [woken EXCEPT ![s] = woken[s] \/ pc[s] = "paused"]
     /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, charge, slot, wr, rd, refused>>
@@ -467,7 +479,7 @@ Init ==
 \* The steps weak fairness covers: all but a reader leaving, or the window shrinking, which may
 \* never happen.
 SystemOf(s) == Send(s) \/ Transmit(s) \/ Accept(s) \/ Step(s) \/ HandBack(s) \/ Write(s) \/ Take(s)
-               \/ Read(s) \/ Arrive(s)
+               \/ Read(s) \/ Arrive(s) \/ PassOver(s)
 System == \E s \in Streams : SystemOf(s)
 
 Next ==
