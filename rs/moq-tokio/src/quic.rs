@@ -900,7 +900,8 @@ mod tests {
 		assert_eq!(quic.ping_interval, None);
 		let reported = quic.deprecated().to_string();
 		assert!(
-			reported.contains("--quic-keep-alive / MOQ_QUIC_KEEP_ALIVE -> --quic-ping-interval / MOQ_QUIC_PING_INTERVAL"),
+			reported
+				.contains("--quic-keep-alive / MOQ_QUIC_KEEP_ALIVE -> --quic-ping-interval / MOQ_QUIC_PING_INTERVAL"),
 			"{reported}"
 		);
 

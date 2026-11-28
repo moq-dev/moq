@@ -892,7 +892,9 @@ fn keep_alive_refusals() {
 		pair.client.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(31))),
 		Err(KeepAliveError::IdleTimeout { .. })
 	));
-	pair.client.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(30))).unwrap();
+	pair.client
+		.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(30)))
+		.unwrap();
 }
 
 #[test]

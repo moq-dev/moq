@@ -112,10 +112,7 @@ impl<T: WsStream> Transport for WsTransport<T> {
 		if let Some(config) = self.ping_config {
 			// The first tick is one interval out, so we don't ping on connect. A long pause
 			// sends one Ping, not a catch-up burst.
-			let mut ping = kio::clock::interval_at(
-				kio::clock::now().saturating_add(config.interval),
-				config.interval,
-			);
+			let mut ping = kio::clock::interval_at(kio::clock::now().saturating_add(config.interval), config.interval);
 			ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
 			self.ping = Some(ping);
 			self.deadline = Some((kio::clock::sleep(config.timeout), config.timeout));

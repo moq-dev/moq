@@ -2008,7 +2008,11 @@ impl Connection {
 	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
 		let liveness = Liveness::new(keep_alive, self.idle_timeout, self.heard, now)?;
 		let stale = liveness.is_stale();
-		if self.liveness.replace(liveness).map_or(stale, |old| old.is_stale() != stale) {
+		if self
+			.liveness
+			.replace(liveness)
+			.map_or(stale, |old| old.is_stale() != stale)
+		{
 			self.streams.waits.wake_stale();
 		}
 		self.arm_liveness();
