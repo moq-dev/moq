@@ -1783,7 +1783,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -1908,7 +1908,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		let jitter = Duration::from_millis(100);
 		// A budget past the ring the sink was sized for.
@@ -1979,7 +1979,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(min),
@@ -2063,7 +2063,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -2211,8 +2211,8 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let mut audio = moq_mux::container::Producer::new(audio, Container::Legacy(moq_mux::container::Kind::Audio));
-		let mut video = moq_mux::container::Producer::new(video, Container::Legacy(moq_mux::container::Kind::Video));
+		let mut audio = moq_mux::container::Producer::new(audio, Container::legacy(moq_mux::container::Kind::Audio));
+		let mut video = moq_mux::container::Producer::new(video, Container::legacy(moq_mux::container::Kind::Video));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -2251,7 +2251,7 @@ mod tests {
 			play_audio(consumer, audio_play, std::future::pending()).await.unwrap();
 		});
 		let video_task = tokio::spawn(video_play.run(
-			moq_mux::container::Consumer::new(subscriber, Container::Legacy(moq_mux::container::Kind::Video)),
+			moq_mux::container::Consumer::new(subscriber, Container::legacy(moq_mux::container::Kind::Video)),
 			Passthrough(None),
 		));
 		let mut shown = Vec::new();
@@ -2352,8 +2352,8 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let mut audio = moq_mux::container::Producer::new(audio, Container::Legacy(moq_mux::container::Kind::Audio));
-		let mut video = moq_mux::container::Producer::new(video, Container::Legacy(moq_mux::container::Kind::Video));
+		let mut audio = moq_mux::container::Producer::new(audio, Container::legacy(moq_mux::container::Kind::Audio));
+		let mut video = moq_mux::container::Producer::new(video, Container::legacy(moq_mux::container::Kind::Video));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -2396,7 +2396,7 @@ mod tests {
 				.await;
 		});
 		let video_task = tokio::spawn(video_play.run(
-			moq_mux::container::Consumer::new(subscriber, Container::Legacy(moq_mux::container::Kind::Video)),
+			moq_mux::container::Consumer::new(subscriber, Container::legacy(moq_mux::container::Kind::Video)),
 			Buffered(Vec::new(), Default::default()),
 		));
 		let picture = |index: u64, keyframe: bool| moq_mux::container::Frame {
@@ -2511,7 +2511,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -2590,7 +2590,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		for index in 0..3 {
 			producer.write(packet(index, 0.25)).unwrap();
 		}
@@ -2685,7 +2685,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let video = moq_mux::container::Producer::new(video, Container::Legacy(moq_mux::container::Kind::Video));
+		let video = moq_mux::container::Producer::new(video, Container::legacy(moq_mux::container::Kind::Video));
 		let video_play = Video {
 			presentation: media.presentation.clone(),
 			frames: media.video.clone(),
@@ -2696,7 +2696,7 @@ mod tests {
 			delay: tokio::sync::watch::channel(None).1,
 		};
 		let video_task = tokio::spawn(video_play.run(
-			moq_mux::container::Consumer::new(subscriber, Container::Legacy(moq_mux::container::Kind::Video)),
+			moq_mux::container::Consumer::new(subscriber, Container::legacy(moq_mux::container::Kind::Video)),
 			Passthrough(None),
 		));
 		let picture = |millis: u64, keyframe: bool| moq_mux::container::Frame {
@@ -2753,7 +2753,7 @@ mod tests {
 		catalog
 			.audio(
 				track,
-				Container::Legacy(moq_mux::container::Kind::Audio),
+				Container::legacy(moq_mux::container::Kind::Audio),
 				AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
 			)
 			.unwrap()
@@ -3105,7 +3105,7 @@ mod tests {
 				.broadcast()
 				.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.audio))
 				.unwrap();
-			moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio))
+			moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio))
 		};
 		let (mut a, mut b) = (track("a"), track("b"));
 		let point = |catalog: &mut catalog::Producer, track: &str| {
@@ -3600,7 +3600,7 @@ mod tests {
 			.broadcast()
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Data));
 		let mut config = moq_video::encode::Config::new(64, 64, moq_video::FrameRate::new(30, 1).unwrap());
 		config.kind = moq_video::encode::Kind::Software;
 		config.join = Duration::from_secs(4);

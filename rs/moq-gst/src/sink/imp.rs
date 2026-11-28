@@ -1554,7 +1554,7 @@ mod tests {
 			] {
 				let subscriber = futures::executor::block_on(broadcast.track(name).unwrap().subscribe(None)).unwrap();
 				let mut consumer =
-					moq_mux::container::Consumer::new(subscriber, moq_mux::catalog::hang::Container::Legacy(kind));
+					moq_mux::container::Consumer::new(subscriber, moq_mux::catalog::hang::Container::legacy(kind));
 				let std::task::Poll::Ready(Ok(Some(read))) = consumer.poll_read(&kio::Waiter::noop()) else {
 					panic!("published media frame")
 				};

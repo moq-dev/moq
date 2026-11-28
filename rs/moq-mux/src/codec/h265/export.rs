@@ -96,7 +96,10 @@ mod tests {
 		type Ext = ();
 
 		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog>>>> {
-			Poll::Ready(Ok(self.0.take().map(|catalog| moq_json::Timed::new(catalog, moq_net::Timestamp::ZERO))))
+			Poll::Ready(Ok(self
+				.0
+				.take()
+				.map(|catalog| moq_json::Timed::new(catalog, moq_net::Timestamp::ZERO))))
 		}
 	}
 
@@ -146,7 +149,7 @@ mod tests {
 			keyframe: false,
 		};
 		<crate::catalog::hang::Container as crate::container::Container>::write(
-			&crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			&crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 			group,
 			&[frame],
 		)

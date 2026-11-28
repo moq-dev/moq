@@ -1648,7 +1648,7 @@ pub(crate) mod tests {
 			.mpegts
 			.tracks
 			.insert(section.name().to_string(), section_track);
-		let mut section_producer = Producer::new(section, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut section_producer = Producer::new(section, Container::legacy(moq_mux::container::Kind::Data));
 		// The export joins each media track at its newest group, bbb's last at about
 		// 1.446 s; stamp the ancillary streams just after it so they clear the keyframe
 		// alignment (anything before the first keyframe is dropped on tune-in).
@@ -1677,7 +1677,7 @@ pub(crate) mod tests {
 			.mpegts
 			.tracks
 			.insert(pes.name().to_string(), pes_track);
-		let mut pes_producer = Producer::new(pes, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut pes_producer = Producer::new(pes, Container::legacy(moq_mux::container::Kind::Data));
 		pes_producer
 			.write(Frame {
 				timestamp: Timestamp::from_millis(1450).unwrap(),
@@ -2936,7 +2936,7 @@ pub(crate) mod tests {
 	/// Read the first frame of a verbatim track back as raw bytes.
 	async fn read_frame(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<u8> {
 		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = Consumer::new(track, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut reader = Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), next_frame(&mut reader))
 			.await
 			.expect("verbatim read timed out");

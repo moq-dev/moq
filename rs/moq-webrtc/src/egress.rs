@@ -874,7 +874,7 @@ mod tests {
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 		moq_mux::container::Producer::new(
 			broadcast.create_track(name, info).unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		)
 	}
 
@@ -979,7 +979,7 @@ mod tests {
 			let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 			moq_mux::container::Producer::new(
 				broadcast.create_track(name, info).unwrap(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 			)
 		};
 		let mut a = track(&mut live.broadcast().clone(), "a");

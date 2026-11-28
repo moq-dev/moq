@@ -173,7 +173,9 @@ async fn custom_selected_catalog_drives_export_and_follow() {
 			assert!(!self.ended, "an ended catalog must not be polled again");
 			let snapshot = self.snapshot.take();
 			self.ended = snapshot.is_none();
-			Poll::Ready(Ok(snapshot.map(|catalog| moq_json::Timed::new(catalog, moq_net::Timestamp::ZERO))))
+			Poll::Ready(Ok(
+				snapshot.map(|catalog| moq_json::Timed::new(catalog, moq_net::Timestamp::ZERO))
+			))
 		}
 	}
 
@@ -192,7 +194,7 @@ async fn custom_selected_catalog_drives_export_and_follow() {
 			config.description = Some(Bytes::from_static(&[0x11, 0x90]));
 			config.container = Container::Legacy;
 			snapshot.audio.renditions.insert(name.into(), config);
-			let mut producer = Producer::new(track, HangContainer::Legacy(Kind::Data));
+			let mut producer = Producer::new(track, HangContainer::legacy(Kind::Data));
 			producer
 				.write(Frame {
 					timestamp: Timestamp::ZERO,
@@ -325,7 +327,7 @@ async fn export_aac_roundtrip() {
 			.renditions
 			.insert(name.clone(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	// The last frame is > 184 bytes to force PES splitting across TS packets.
 	let frames: Vec<Bytes> = vec![
@@ -413,7 +415,7 @@ async fn export_skips_a_disabled_rendition() {
 			.audio
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 		for i in 0..3u64 {
 			producer
 				.write(Frame {
@@ -478,7 +480,7 @@ async fn export_packs_aac_frames_up_to_their_buffer() {
 			.renditions
 			.insert(name.clone(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	// 1,024 samples at 48 kHz: 21.33 ms each, 307 bytes with ADTS, 11 to B's 3,584.
 	let frames: Vec<Bytes> = (0..48u8).map(|k| Bytes::from(vec![k; 300])).collect();
 	for (i, payload) in frames.iter().enumerate() {
@@ -619,7 +621,7 @@ async fn export_lead_audio() -> BytesMut {
 			.renditions
 			.insert(vtrack.name().to_string(), cfg);
 	}
-	let mut video = Producer::new(vtrack, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut video = Producer::new(vtrack, HangContainer::legacy(crate::container::Kind::Data));
 
 	let atrack = broadcast
 		.create_track(
@@ -638,7 +640,7 @@ async fn export_lead_audio() -> BytesMut {
 			.renditions
 			.insert(atrack.name().to_string(), cfg);
 	}
-	let mut audio = Producer::new(atrack, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut audio = Producer::new(atrack, HangContainer::legacy(crate::container::Kind::Data));
 
 	let audio_frame = |ms: u64| Frame {
 		timestamp: Timestamp::from_micros(ms * 1_000).unwrap(),
@@ -776,7 +778,7 @@ async fn export_avc3_preserves_multiple_pps() {
 			.renditions
 			.insert(name.clone(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 300));
@@ -836,7 +838,7 @@ async fn export_avc1_out_of_band_reassembles() {
 			.renditions
 			.insert(name.clone(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	// IDR slice (NAL type 5), padded past 184 bytes to span multiple TS packets.
 	let mut idr = vec![0x65u8];
@@ -910,7 +912,7 @@ async fn export_import_h265_keeps_suffix_sei_on_its_picture() {
 			.renditions
 			.insert(name.clone(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	for (i, nals) in units.iter().enumerate() {
 		producer
@@ -1043,7 +1045,7 @@ async fn export_trims_leading_pictures_after_each_delivery_break() {
 				inline: true,
 			}),
 		);
-	let format = HangContainer::Legacy(Kind::Video);
+	let format = HangContainer::legacy(Kind::Video);
 	for (sequence, stamps) in [
 		(10, vec![100, 80, 90, 110]),
 		(11, vec![200, 180, 190, 210]),
@@ -1119,7 +1121,7 @@ async fn export_trims_leading_pictures_after_a_late_drop() {
 				inline: true,
 			}),
 		);
-	let mut video = Producer::new(track, HangContainer::Legacy(Kind::Video));
+	let mut video = Producer::new(track, HangContainer::legacy(Kind::Video));
 	let mut export = open_export(crate::source::announced(&consumer).await, Duration::from_millis(500))
 		.await
 		.unwrap();
@@ -1195,7 +1197,7 @@ async fn export_resumes_whole_mpeg2_video_at_a_sequence_header() {
 		.audio
 		.renditions
 		.insert("audio".into(), aac);
-	let mut audio = Producer::new(track, HangContainer::Legacy(Kind::Audio));
+	let mut audio = Producer::new(track, HangContainer::legacy(Kind::Audio));
 	let track = broadcast
 		.create_track("video.ts", hang::container::track_info(hang::catalog::PRIORITY.video))
 		.unwrap();
@@ -1208,7 +1210,7 @@ async fn export_resumes_whole_mpeg2_video_at_a_sequence_header() {
 		.mpegts
 		.tracks
 		.insert("video.ts".into(), entry);
-	let mut video = Producer::new(track, HangContainer::Legacy(Kind::Data));
+	let mut video = Producer::new(track, HangContainer::legacy(Kind::Data));
 	let mut export = open_ts(
 		crate::source::announced(&consumer).await,
 		crate::catalog::CatalogFormat::Hang,
@@ -1364,7 +1366,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]]) -> (Export<crate::catal
 		.video
 		.renditions
 		.insert("video".into(), config);
-	let format = HangContainer::Legacy(Kind::Video);
+	let format = HangContainer::legacy(Kind::Video);
 	for (sequence, stamps) in groups.iter().enumerate() {
 		let mut group = track
 			.create_group(moq_net::group::Info { start: sequence as u64 })
@@ -1572,7 +1574,7 @@ async fn export_pcr_wraps_below_zero_at_start() {
 			.renditions
 			.insert(track.name().to_string(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	// One group, so the exporter joining at the live edge reads it from the frame decoding in
 	// slot 0: audio goes out no earlier than its own slot.
 	for i in 0..4u64 {
@@ -1671,7 +1673,7 @@ async fn export_pcr_respects_every_rendition() {
 			.video
 			.renditions
 			.insert(name.to_string(), cfg);
-		Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data))
+		Producer::new(track, HangContainer::legacy(crate::container::Kind::Data))
 	};
 	// "a" gets the lowest PID and so carries the PCR; "b" declares a 100 ms `jitter`.
 	let mut a = make("a.avc1", None);
@@ -1754,7 +1756,7 @@ async fn export_pcr_backfills_a_coarse_cadence() {
 			.renditions
 			.insert(track.name().to_string(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	let idr = [0x65u8; 32];
 	for i in 0..10u64 {
@@ -1846,7 +1848,7 @@ async fn export_scte35_roundtrip() {
 			.tracks
 			.insert(scte_name.clone(), track);
 	}
-	let mut scte_producer = Producer::new(scte, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut scte_producer = Producer::new(scte, HangContainer::legacy(crate::container::Kind::Data));
 	// bbb's first video keyframe is at 1.4 s; stamp the cue just after it so it survives
 	// the tune-in alignment (a cue before the first keyframe is dropped with the lead).
 	scte_producer
@@ -1938,7 +1940,7 @@ async fn export_scte35_roundtrip() {
 		)
 		.await
 		.unwrap();
-	let mut scte_reader = crate::container::Consumer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut scte_reader = crate::container::Consumer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let frame = scte_reader
 		.read_frame()
 		.await
@@ -1992,7 +1994,7 @@ async fn assert_unknown_stream_type(pes: bool) {
 		.mpegts
 		.tracks
 		.insert(track.name().into(), entry);
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	producer
 		.write(Frame {
 			timestamp: Timestamp::from_millis(1410).unwrap(),
@@ -2089,7 +2091,7 @@ async fn export_pes_packet_roundtrip() {
 			.tracks
 			.insert(data_name.clone(), track);
 	}
-	let mut data_producer = Producer::new(data_track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut data_producer = Producer::new(data_track, HangContainer::legacy(crate::container::Kind::Data));
 	// bbb's first video keyframe is at 1.4 s; stamp the PES just after it so it survives
 	// the tune-in alignment (content before the first keyframe is dropped with the lead).
 	data_producer
@@ -2158,7 +2160,7 @@ async fn export_pes_packet_roundtrip() {
 		)
 		.await
 		.unwrap();
-	let mut reader = crate::container::Consumer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut reader = crate::container::Consumer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let frame = reader
 		.read_frame()
 		.await
@@ -2320,7 +2322,7 @@ async fn programs_without_video_roundtrip_opaque_tracks() {
 				)
 				.await
 				.unwrap();
-			let mut reader = crate::container::Consumer::new(track, HangContainer::Legacy(Kind::Data));
+			let mut reader = crate::container::Consumer::new(track, HangContainer::legacy(Kind::Data));
 			let packets = output.as_chunks::<188>().0;
 			let samples: Vec<_> = packets
 				.iter()
@@ -2371,7 +2373,7 @@ async fn read_frames(consumer: &moq_net::broadcast::Consumer, name: &str, kind: 
 		)
 		.await
 		.unwrap();
-	let mut reader = crate::container::Consumer::new(track, HangContainer::Legacy(kind));
+	let mut reader = crate::container::Consumer::new(track, HangContainer::legacy(kind));
 	let mut frames = Vec::new();
 	while let Ok(res) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 		let Some(frame) = res.unwrap() else { break };
@@ -2672,7 +2674,7 @@ async fn aac_program_config_follows_each_table() {
 		.audio
 		.renditions
 		.insert("a.aac".to_string(), cfg);
-	let mut producer = Producer::new(track, HangContainer::Legacy(Kind::Audio));
+	let mut producer = Producer::new(track, HangContainer::legacy(Kind::Audio));
 	let mut export = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
 		.await
 		.unwrap()
@@ -2771,7 +2773,7 @@ async fn aac_program_config_leads_a_packed_pes() {
 			.audio
 			.renditions
 			.insert(name.to_string(), cfg);
-		producers.push((Producer::new(track, HangContainer::Legacy(Kind::Audio)), bytes, offset));
+		producers.push((Producer::new(track, HangContainer::legacy(Kind::Audio)), bytes, offset));
 	}
 	// 1,024 samples at 48 kHz: 21.33 ms each, so the 500 ms table cadence lands mid-PES.
 	for (producer, bytes, offset) in &mut producers {
@@ -2856,7 +2858,7 @@ async fn aac_program_config_follows_a_revision() {
 			.audio
 			.renditions
 			.insert(name.to_string(), cfg);
-		Producer::new(track, HangContainer::Legacy(Kind::Audio))
+		Producer::new(track, HangContainer::legacy(Kind::Audio))
 	};
 	// 1,024 samples at 48 kHz, so the frames run on and share PESs, a few to each so one starts
 	// between the revision and the next repeat.
@@ -2989,7 +2991,7 @@ async fn description_less_aac_refuses_raw_payloads() {
 			.renditions
 			.insert(track.name().to_string(), cfg);
 
-		let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 		producer
 			.write(Frame {
 				timestamp: Timestamp::from_millis(0).unwrap(),
@@ -3195,7 +3197,7 @@ async fn read_cues(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(
 		)
 		.await
 		.unwrap();
-	let mut reader = crate::container::Consumer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut reader = crate::container::Consumer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let mut cues = Vec::new();
 	while let Ok(res) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 		let Some(frame) = res.unwrap() else { break };
@@ -3782,7 +3784,7 @@ async fn a_reimport_keeps_the_first_si_across_a_gap() {
 		}
 
 		// Five seconds between frames, past the second a skip keeps before what comes next.
-		let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 		for (sec, slice) in [(0, 0x65u8), (5, 0x41)] {
 			producer
 				.write(Frame {
@@ -3922,7 +3924,7 @@ async fn si_pids_are_re_emitted_on_their_own_interval() {
 	}
 
 	// One keyframe per second across 12s, so the PSI fires on every one of the 13.
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 300));
 	for sec in 0..=12u64 {
@@ -4019,7 +4021,7 @@ async fn inline_si_form_is_re_emitted() {
 		.unwrap();
 
 	// One keyframe per second across 12s, as in the snapshot-track test above.
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 300));
 	for sec in 0..=12u64 {
@@ -4133,7 +4135,7 @@ async fn export_rejects_si_pid_on_the_pmt() {
 			},
 		);
 	}
-	let _producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let _producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	let mut exporter = open_ts(
 		crate::source::announced(&consumer).await,
@@ -4186,7 +4188,7 @@ async fn export_rejects_si_pid_on_an_elementary_stream() {
 			},
 		);
 	}
-	let _producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let _producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	let mut exporter = open_ts(
 		crate::source::announced(&consumer).await,
@@ -4294,7 +4296,7 @@ async fn discontinuity_re_emits_tables_and_resumes_the_clock() {
 		}
 	};
 
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Audio));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Audio));
 	let mut export = export_of(&consumer).await;
 
 	// A ten-minute offset exercises the long rewind from the controlled stimulus
@@ -4460,7 +4462,7 @@ async fn export_reordered_with_sdt() -> (Vec<Frame>, u64) {
 	// is counted below is the interval cadence alone. 125 frames at 40ms displayed,
 	// emitted in decode order as IPBB quads, so every fourth timestamp jumps 120ms ahead
 	// and the next two step back behind it.
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 300));
 	let mut slice = vec![0x41u8];
@@ -4535,8 +4537,8 @@ async fn discontinuity_flags_the_break_once_across_tracks() {
 
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 300));
-	let mut video = Producer::new(video_track, HangContainer::Legacy(crate::container::Kind::Video));
-	let mut audio = Producer::new(audio_track, HangContainer::Legacy(crate::container::Kind::Audio));
+	let mut video = Producer::new(video_track, HangContainer::legacy(crate::container::Kind::Video));
+	let mut audio = Producer::new(audio_track, HangContainer::legacy(crate::container::Kind::Audio));
 
 	// One keyframe-led second per group on video, 100ms audio frames alongside it, a minute
 	// in so a frame can go out the whole recording delay ahead of it.
@@ -5408,7 +5410,7 @@ async fn stale_si_entry_does_not_block_output() {
 		);
 	}
 
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 64));
 	producer
@@ -5508,7 +5510,7 @@ async fn export_opus_roundtrip() {
 			.renditions
 			.insert(name.clone(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	// The last packet is > 184 bytes to force PES splitting across TS packets.
 	let packets: Vec<Bytes> = vec![opus_packet(0x01, 4), opus_packet(0x10, 8), opus_packet(0x20, 200)];
@@ -5594,7 +5596,7 @@ async fn opus_export_import_roundtrip() {
 			.renditions
 			.insert(name.clone(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	let packets: Vec<Bytes> = (0..4).map(|i| opus_packet(0x40 + i as u8, 24)).collect();
 	for (i, payload) in packets.iter().enumerate() {
@@ -5677,7 +5679,7 @@ async fn export_opus_track(channel_count: u32, description: Option<Bytes>) -> Re
 		.renditions
 		.insert(track.name().to_string(), cfg);
 
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	producer
 		.write(Frame {
 			timestamp: Timestamp::ZERO,
@@ -5895,7 +5897,7 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 			.video
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data))
+		Producer::new(track, HangContainer::legacy(crate::container::Kind::Data))
 	});
 
 	let mut audio = {
@@ -5914,7 +5916,7 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 			.audio
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data))
+		Producer::new(track, HangContainer::legacy(crate::container::Kind::Data))
 	};
 
 	let source = crate::source::announced(&consumer).await;
@@ -6163,7 +6165,7 @@ impl Interleave {
 			.video
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		let video = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Video));
+		let video = Producer::new(track, HangContainer::legacy(crate::container::Kind::Video));
 
 		let track = broadcast
 			.create_track(
@@ -6180,7 +6182,7 @@ impl Interleave {
 			.audio
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		let audio = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Audio));
+		let audio = Producer::new(track, HangContainer::legacy(crate::container::Kind::Audio));
 
 		Self {
 			source: crate::source::announced(&consumer).await,
@@ -6522,7 +6524,7 @@ async fn a_start_group_cut_short_goes_out() {
 	let mut rig = Interleave::new().await;
 	let mut export = rig.export(delay).await;
 	let track = rig.video.track().clone();
-	let wire = HangContainer::Legacy(crate::container::Kind::Video);
+	let wire = HangContainer::legacy(crate::container::Kind::Video);
 	let picture = |tick: u64| {
 		let keyframe = tick.is_multiple_of(GOP);
 		let slice = vec![if keyframe { 0x65u8 } else { 0x41 }; 400];
@@ -6756,7 +6758,7 @@ async fn repointed_si_entry_resubscribes() {
 		);
 	}
 
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 64));
 	let write_key = |producer: &mut Producer<HangContainer>, sec: u64| {
@@ -6888,7 +6890,7 @@ async fn si_revision_after_final_media_frame_is_flushed() {
 		);
 	}
 
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let mut idr = vec![0x65u8];
 	idr.extend(std::iter::repeat_n(0xAB, 64));
 	producer
@@ -6999,7 +7001,7 @@ async fn si_cadence_rig((pid, table_id): (u16, u8), interval: Duration, info: mo
 		);
 	}
 
-	let producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let exporter = open_ts(
 		crate::source::announced(&consumer).await,
 		crate::catalog::CatalogFormat::Hang,
@@ -7580,7 +7582,7 @@ async fn export_cbr_video() -> Vec<Frame> {
 			.renditions
 			.insert(track.name().to_string(), cfg);
 	}
-	let mut video = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut video = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	for i in 0..100u64 {
 		let keyframe = i % 25 == 0;
 		let mut nal = vec![if keyframe { 0x65u8 } else { 0x41 }];
@@ -7646,7 +7648,7 @@ async fn a_frame_on_a_slot_boundary_finishes_before_it_decodes() {
 			.renditions
 			.insert(track.name().to_string(), cfg);
 	}
-	let mut video = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut video = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	for i in 0..50u64 {
 		let keyframe = i % 25 == 0;
 		let mut nal = vec![if keyframe { 0x65u8 } else { 0x41 }];
@@ -7943,7 +7945,7 @@ async fn a_heavy_passage_fills_the_slots_before_it() {
 			.renditions
 			.insert(track.name().to_string(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	// 2 Mb/s carries 32 media packets a 25 ms slot, 51 a 40 ms frame. Two seconds of light
 	// frames, then 0.8 s of frames half as big again as the rate carries, then light again.
 	for i in 0..100u64 {
@@ -8146,7 +8148,7 @@ async fn export_refuses_an_absurd_catalog_mux_rate() {
 		});
 	catalog.modify(catalog.next_timestamp()).unwrap().ext.mpegts.mux_rate = Some(i64::MAX as u64);
 
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	// Ten seconds of small frames: the media alone never approaches the refused rate.
 	for i in 0..500u64 {
 		producer
@@ -8320,7 +8322,7 @@ async fn export_pcr_is_its_byte_position_at_the_rate() {
 			.renditions
 			.insert(name.clone(), cfg);
 	}
-	let mut producer = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut producer = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	// Ten seconds of small frames: a few kb/s of media under a 1 Mb/s rate.
 	for i in 0..500u64 {
 		producer
@@ -8419,7 +8421,7 @@ impl Reordered {
 			.video
 			.renditions
 			.insert(name.clone(), cfg);
-		let video = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Video));
+		let video = Producer::new(track, HangContainer::legacy(crate::container::Kind::Video));
 
 		let track = broadcast
 			.create_track(
@@ -8436,7 +8438,7 @@ impl Reordered {
 			.audio
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		let audio = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Audio));
+		let audio = Producer::new(track, HangContainer::legacy(crate::container::Kind::Audio));
 
 		Self {
 			source: crate::source::announced(&consumer).await,
@@ -8882,7 +8884,7 @@ async fn a_skipped_group_flags_the_clock() {
 							payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
 							keyframe: k == 0,
 						};
-						HangContainer::Legacy(crate::container::Kind::Audio)
+						HangContainer::legacy(crate::container::Kind::Audio)
 							.write(&mut group, &[frame])
 							.unwrap();
 					}
@@ -9028,7 +9030,7 @@ async fn a_timeline_restarting_at_zero_fails_the_export() {
 				payload: Bytes::from_static(&[0x21, 0x10, 0x04, 0x60]),
 				keyframe: k == 0,
 			};
-			HangContainer::Legacy(crate::container::Kind::Audio)
+			HangContainer::legacy(crate::container::Kind::Audio)
 				.write(&mut group, &[frame])
 				.unwrap();
 		}
@@ -9112,7 +9114,7 @@ fn aac_rendition<E: crate::catalog::hang::CatalogExt>(
 		.audio
 		.renditions
 		.insert(name.to_string(), cfg);
-	Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data))
+	Producer::new(track, HangContainer::legacy(crate::container::Kind::Data))
 }
 
 /// Write one AAC frame at `ms`, in a group of its own.
@@ -9272,7 +9274,7 @@ async fn a_rendition_moved_to_another_aac_configuration_fails() {
 	let track = broadcast
 		.create_track("next", hang::container::track_info(hang::catalog::PRIORITY.audio))
 		.unwrap();
-	let mut next = Producer::new(track, HangContainer::Legacy(Kind::Data));
+	let mut next = Producer::new(track, HangContainer::legacy(Kind::Data));
 
 	let mut export = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
 		.await
@@ -9425,7 +9427,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 		.video
 		.renditions
 		.insert("0.avc3".to_string(), cfg);
-	let video = Producer::new(vtrack, HangContainer::Legacy(crate::container::Kind::Data));
+	let video = Producer::new(vtrack, HangContainer::legacy(crate::container::Kind::Data));
 	let mut audio = aac_rendition(&mut broadcast, &mut catalog, "0.aac");
 
 	let mut export = open_export(crate::source::announced(&consumer).await, RECORDING_MAX_AGE)
@@ -9492,7 +9494,7 @@ fn h264_rendition<E: crate::catalog::hang::CatalogExt>(
 		.video
 		.renditions
 		.insert(name.to_string(), cfg);
-	Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data))
+	Producer::new(track, HangContainer::legacy(crate::container::Kind::Data))
 }
 
 /// Write one 25 fps video frame at `ms`, a keyframe opening a group every fifth.
@@ -10000,7 +10002,7 @@ async fn export_liveness(sample: u64, stop: u64) -> (stats::Export, stats::Expor
 		.video
 		.renditions
 		.insert(track.name().to_string(), cfg);
-	let mut video = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut video = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 	let mut audio = [
 		aac_rendition(&mut broadcast.clone(), &mut catalog, "primary.aac"),
 		aac_rendition(&mut broadcast.clone(), &mut catalog, "secondary.aac"),
@@ -10197,7 +10199,7 @@ async fn large_pmt(streams: u16, mux_rate: Option<u64>) -> usize {
 			data: Bytes::from_static(b"eng\0"),
 		}];
 		config.tracks.insert(name, entry);
-		let mut producer = Producer::new(track, HangContainer::Legacy(Kind::Data));
+		let mut producer = Producer::new(track, HangContainer::legacy(Kind::Data));
 		producer
 			.write(Frame {
 				timestamp: Timestamp::ZERO,
@@ -11705,7 +11707,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 			.insert(track.name().to_string(), cfg);
 		video = Some(Producer::new(
 			track,
-			HangContainer::Legacy(crate::container::Kind::Video),
+			HangContainer::legacy(crate::container::Kind::Video),
 		));
 	}
 
@@ -11725,7 +11727,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 		.audio
 		.renditions
 		.insert(track.name().to_string(), aac.clone());
-	let mut audio = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Audio));
+	let mut audio = Producer::new(track, HangContainer::legacy(crate::container::Kind::Audio));
 
 	let track = broadcast
 		.create_track(
@@ -11740,7 +11742,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 			guard.audio.renditions.insert(track.name().to_string(), aac);
 		}
 	}
-	let mut data = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+	let mut data = Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 
 	for (k, &pts) in placed.video.iter().enumerate() {
 		let slice = vec![if k == 0 { 0x65u8 } else { 0x41 }; 400];

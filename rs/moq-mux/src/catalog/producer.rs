@@ -1826,7 +1826,7 @@ mod test {
 		let mut late = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
 				None,
 			)
 			.unwrap();
@@ -2466,7 +2466,7 @@ mod test {
 		let mut video = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
 				VideoConfig::new(hang::catalog::VideoCodec::VP8),
 			)
 			.unwrap();
@@ -2497,7 +2497,7 @@ mod test {
 			.with_interval(std::time::Duration::from_secs(4))
 			.video(
 				net,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
 				VideoConfig::new(hang::catalog::VideoCodec::VP8),
 			)
 			.unwrap();
@@ -2577,7 +2577,7 @@ mod test {
 		let _text = catalog
 			.text(
 				net,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+				crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 				hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt),
 			)
 			.unwrap();
@@ -2648,7 +2648,7 @@ mod test {
 			let mut video = catalog
 				.video(
 					track,
-					crate::catalog::hang::Container::Legacy(crate::container::Kind::Video),
+					crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
 					VideoConfig::new(hang::catalog::VideoCodec::VP8),
 				)
 				.unwrap();
@@ -3010,7 +3010,12 @@ mod test {
 
 	/// An importer stages a change on the fresh clock, which reads ten seconds, then a derivative
 	/// adopts an input mapping whose clock reads five: returns the producer and that mapping.
-	fn staged_before_an_adoption() -> (moq_net::broadcast::Producer, Producer, super::super::Reserved, hang::catalog::Clock) {
+	fn staged_before_an_adoption() -> (
+		moq_net::broadcast::Producer,
+		Producer,
+		super::super::Reserved,
+		hang::catalog::Clock,
+	) {
 		let now = std::time::Duration::from_secs(86_400);
 		crate::clock::fake_host_wall(moq_net::time::EPOCH + now);
 		let zero = moq_net::Timestamp::from_secs(now.as_secs() - 5).unwrap();
@@ -3225,7 +3230,7 @@ mod test {
 		let mut video = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
 				VideoConfig::new(hang::catalog::VideoCodec::VP8),
 			)
 			.unwrap();
@@ -3423,7 +3428,7 @@ mod test {
 		let mut video = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
 				None,
 			)
 			.unwrap();
@@ -3462,7 +3467,7 @@ mod test {
 		let mut audio = catalog
 			.audio(
 				net,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Audio),
+				crate::catalog::hang::Container::legacy(crate::container::Kind::Audio),
 				None,
 			)
 			.unwrap();
