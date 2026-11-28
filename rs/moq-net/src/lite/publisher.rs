@@ -5152,9 +5152,7 @@ fn buffer_frame_info<W: crate::transport::poll::SendStream>(
 		writer.buffer_varint(length)?;
 	}
 	if let Some(stamp) = stamp {
-		let delta = clock
-			.encode_delta(stamp.wire(timestamp)?)
-			.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
+		let delta = clock.encode_delta(stamp.wire(timestamp)?)?;
 		writer.buffer_varint(delta)?;
 	}
 	// Only a compressed group read in its stored form has one, and only on lite-07.
@@ -9578,6 +9576,37 @@ mod serve_group_test {
 			assert!(bytes.ends_with(tail), "finished={finished}: {bytes:?}");
 			assert!(log.resets().is_empty(), "finished={finished}");
 		}
+	}
+
+	/// A relayed lite-05/06 copy may hold a timestamp below its predecessor, which lite-07's
+	/// unsigned deltas can't carry: the stream resets at that frame with the terminal
+	/// TIMESTAMP_MISMATCH, not MALFORMED_TRACK. Mirrors the JS
+	/// `lite-07 resets a decreasing timestamp with TIMESTAMP_MISMATCH`.
+	#[kio::test]
+	async fn lite07_resets_a_decreasing_timestamp_with_timestamp_mismatch() {
+		let log = Log::default();
+		let subscription = lite07_subscription(SinkSession::new(log.clone()));
+		let track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info {
+				unchecked: true,
+				..crate::track::Info::timed()
+			},
+		);
+		let mut group = track.create_group(group::Info { start: 0 }).unwrap();
+		for at in [5, 40, 20] {
+			group
+				.write_frame(Timestamp::from_millis(at).unwrap(), b"x".as_slice())
+				.unwrap();
+		}
+		group.finish().unwrap();
+		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+		let served = subscription
+			.serve_group(0, 0, handle, track.consume().peek_group(0).unwrap())
+			.await;
+		assert!(matches!(served, Err(Error::TimestampMismatch)), "{served:?}");
+		assert_eq!(log.resets(), vec![crate::StreamError::TimestampMismatch.to_code()]);
 	}
 
 	/// A metadata subscription's Group Stream carries each frame's header alone: its plain

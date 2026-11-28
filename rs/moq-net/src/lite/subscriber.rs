@@ -16147,6 +16147,15 @@ impl ServeLoop {
 						return Poll::Ready(ServeEnd::GiveBack(err));
 					}
 					Self::walk_fills(serve, &mut self.range_fills, &mut self.fetches, &self.serving);
+					// A proven tail that refused a run can never settle by accounting, and never
+					// folds a gap to pretend it did: the route failed to prove its end. The settle
+					// below watches the tail, so the refusal wakes this.
+					if let Sub::Active(active) = &self.sub
+						&& active.tail.read().overflowed()
+					{
+						tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail exceeded its run limit");
+						return Poll::Ready(ServeEnd::GiveBack(Error::BoundsExceeded(crate::coding::BoundsExceeded)));
+					}
 					// Ending lite-07's subscription drops a recovery still out, so its end waits for
 					// them, as a lite-07 track does. Before lite-07 the finished copy takes them over.
 					if settle

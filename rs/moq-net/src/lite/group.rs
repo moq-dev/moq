@@ -57,17 +57,27 @@ impl Clock {
 		self.unsigned && !self.first
 	}
 
-	/// The wire `Timestamp Delta` of the next FRAME, at `timestamp`, advancing the clock; `None`
-	/// when it doesn't fit: below the previous timestamp after the first FRAME on lite-07, which a
-	/// group never holds (see [`crate::group::Producer::write_frame`]), or outside `i64`.
-	pub fn encode_delta(&mut self, timestamp: u64) -> Option<u64> {
+	/// The wire `Timestamp Delta` of the next FRAME, at `timestamp`, advancing the clock.
+	///
+	/// [`crate::Error::TimestampMismatch`] below the previous timestamp after the first FRAME on
+	/// lite-07, which only an unchecked lite-05/06 copy holds (see
+	/// [`crate::group::Producer::write_frame`]); [`crate::Error::BoundsExceeded`] for a signed
+	/// delta outside `i64`.
+	pub fn encode_delta(&mut self, timestamp: u64) -> Result<u64, crate::Error> {
 		let delta = match self.unsigned() {
-			true => timestamp.checked_sub(self.prev)?,
-			false => crate::coding::varint::zigzag((timestamp as i128 - self.prev as i128).try_into().ok()?),
+			true => timestamp
+				.checked_sub(self.prev)
+				.ok_or(crate::Error::TimestampMismatch)?,
+			false => {
+				let signed = (timestamp as i128 - self.prev as i128)
+					.try_into()
+					.map_err(|_| crate::Error::BoundsExceeded(BoundsExceeded))?;
+				crate::coding::varint::zigzag(signed)
+			}
 		};
 		self.prev = timestamp;
 		self.first = false;
-		Some(delta)
+		Ok(delta)
 	}
 
 	/// The timestamp of the next FRAME, which carries wire `delta`, advancing the clock; `None`

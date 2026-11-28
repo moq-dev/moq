@@ -39,8 +39,6 @@ pub(crate) struct Tail {
 	// The publisher's FIN ended the track, its only end before lite-05, so a session that
 	// dies before the tail settles declares that end before aborting.
 	ended: bool,
-	// Lite-07: the publisher names every start, so no gap ages out.
-	proven: bool,
 }
 
 impl Default for Tail {
@@ -59,17 +57,22 @@ impl Tail {
 			first: None,
 			active: 0,
 			ended: false,
-			proven: false,
 		}
 	}
 
 	/// A lite-07 tail, whose publisher names every start: no gap ages out, whatever max delay
-	/// its subscription asks, so it settles only once everything owed is accounted for.
+	/// its subscription asks or pool pressure, so it settles only once everything owed is
+	/// accounted for.
 	pub fn proven() -> Self {
 		Self {
-			proven: true,
+			ledger: Ledger::proven(),
 			..Self::new(Duration::MAX)
 		}
+	}
+
+	/// See [`Ledger::overflowed`]: the tail can no longer settle by accounting.
+	pub fn overflowed(&self) -> bool {
+		self.ledger.overflowed()
 	}
 
 	/// Record that the publisher's FIN ended the track.
@@ -84,9 +87,7 @@ impl Tail {
 
 	/// Change the grace, for a subscription whose max delay changed. A proven tail keeps none.
 	pub fn set_grace(&mut self, grace: Duration) {
-		if !self.proven {
-			self.ledger.set_grace(grace);
-		}
+		self.ledger.set_grace(grace);
 	}
 
 	/// Follow the copy `track`: wait on its max age and `budget`, and bill the ledger to its
@@ -103,6 +104,7 @@ impl Tail {
 	/// Bill the ledger's gaps, then pay what the pool is owed from them: fold the oldest gaps
 	/// early, giving up on them as the grace passing would, until the debt is paid or none is
 	/// left. The run they split is the subscription's own, so an in-order feed bills nothing.
+	/// A proven tail folds none, so its gaps stay billed, bounded by [`crate::ledger::MAX_RUNS`].
 	fn rebill(&mut self) {
 		let Some(bill) = &mut self.bill else {
 			return;

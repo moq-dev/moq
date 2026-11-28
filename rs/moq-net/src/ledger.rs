@@ -28,7 +28,8 @@ pub(crate) fn grace(max_delay: Duration) -> Duration {
 }
 
 /// Maximum number of disjoint runs retained in a single [`Ledger`], bounding memory even when
-/// no grace expires gaps (such as a lite-07 proven tail moving across many disjoint ranges).
+/// no grace expires gaps. Past it, an unproven ledger folds its oldest gap and a
+/// [proven](Ledger::proven) one refuses the run (see [`Ledger::overflowed`]).
 pub(crate) const MAX_RUNS: usize = 4096;
 
 /// Heap a ledger keeps per run: the run, its age entry, and its two entries in [`Changes`].
@@ -58,6 +59,11 @@ pub(crate) struct Ledger {
 	// Index both: one due gap must not make every arrival scan all the younger ones.
 	ages: BTreeSet<(Instant, u64)>,
 	grace: Duration,
+	// Lite-07: the publisher names every start, so a gap is never given up on. Folding one
+	// would claim groups were accounted for that never were.
+	proven: bool,
+	// A proven ledger at MAX_RUNS refused a new run, so it no longer holds every account.
+	overflowed: bool,
 	changes: Changes,
 }
 
@@ -111,13 +117,32 @@ impl Ledger {
 			runs: BTreeMap::new(),
 			ages: BTreeSet::new(),
 			grace,
+			proven: false,
+			overflowed: false,
 			changes: Changes::default(),
 		}
 	}
 
-	/// Change the grace, for a subscription whose max delay changed.
+	/// A lite-07 ledger, whose publisher names every start: no gap ever folds, whatever the
+	/// grace or pool pressure, so it never claims a group it did not account for.
+	pub fn proven() -> Self {
+		Self {
+			proven: true,
+			..Self::new(Duration::MAX)
+		}
+	}
+
+	/// Change the grace, for a subscription whose max delay changed. A proven ledger keeps none.
 	pub fn set_grace(&mut self, grace: Duration) {
-		self.grace = grace;
+		if !self.proven {
+			self.grace = grace;
+		}
+	}
+
+	/// Whether a proven ledger refused a run past [`MAX_RUNS`]: what it holds is still true, but
+	/// the groups it refused stay unaccounted however the publisher names them later.
+	pub fn overflowed(&self) -> bool {
+		self.overflowed
 	}
 
 	fn remove(&mut self, start: u64) -> Run {
@@ -127,7 +152,8 @@ impl Ledger {
 		run
 	}
 
-	/// Record `groups` as accounted for. Gaps fold only on [`Self::expire`].
+	/// Record `groups` as accounted for. Gaps fold only on [`Self::expire`], or past
+	/// [`MAX_RUNS`] on an unproven ledger; a proven one refuses a new run there instead.
 	pub fn account(&mut self, groups: Range<u64>, now: Instant) {
 		if groups.is_empty() {
 			return;
@@ -141,6 +167,15 @@ impl Ledger {
 			.filter(|(_, run)| run.end >= groups.start)
 			.map(|(&start, run)| (start, run.end));
 		if below.is_some_and(|(_, end)| groups.end <= end) {
+			return;
+		}
+		// A run neither extending one below nor reaching one above adds a run.
+		if self.proven
+			&& self.runs.len() >= MAX_RUNS
+			&& below.is_none()
+			&& self.runs.range(groups.start..=groups.end).next().is_none()
+		{
+			self.overflowed = true;
 			return;
 		}
 		let first = below.map_or(groups.start, |(start, _)| start);
@@ -199,8 +234,12 @@ impl Ledger {
 	}
 
 	/// Fold the oldest gap into the runs around it however young, giving up on it early,
-	/// and return the keys it held; `None` when no gap is left to fold.
+	/// and return the keys it held; `None` when no gap is left to fold, or the ledger is
+	/// proven.
 	pub fn fold_oldest(&mut self) -> Option<Range<u64>> {
+		if self.proven {
+			return None;
+		}
 		let first = self.first()?;
 		let &(_, start) = self.ages.iter().find(|(_, start)| *start != first)?;
 		let run = self.remove(start);
@@ -592,5 +631,50 @@ mod tests {
 		let newest = (total - 1) * 2;
 		assert!(ledger.covers(newest..newest + 1));
 		assert!(!ledger.covers(newest - 1..newest));
+	}
+
+	/// A proven ledger never folds a gap to stay under MAX_RUNS: it refuses only a run that
+	/// would add one, still merging runs and extending them, so it holds no more than MAX_RUNS
+	/// and claims nothing it was not told.
+	#[test]
+	fn a_proven_ledger_refuses_new_runs_past_max_runs_without_folding() {
+		let now = Instant::ZERO;
+		let mut ledger = Ledger::proven();
+		let cap = MAX_RUNS as u64;
+		for i in 0..cap {
+			ledger.account(i * 2..i * 2 + 1, now);
+		}
+		assert_eq!(ledger.len(), MAX_RUNS);
+		assert!(!ledger.overflowed());
+
+		// A new disjoint run is refused, leaving every gap owed.
+		let past = cap * 2 + 10;
+		ledger.account(past..past + 1, now);
+		assert!(ledger.overflowed());
+		assert_eq!(ledger.len(), MAX_RUNS);
+		assert!(!ledger.covers(past..past + 1));
+		for i in 0..cap - 1 {
+			assert!(!ledger.covers(i * 2 + 1..i * 2 + 2), "gap {} folded", i * 2 + 1);
+		}
+
+		// Neither grace nor pool pressure gives up on a gap.
+		ledger.set_grace(Duration::ZERO);
+		ledger.expire(now.saturating_add(Duration::from_secs(3600)));
+		assert_eq!(ledger.fold_oldest(), None);
+		assert_eq!(ledger.len(), MAX_RUNS);
+
+		// Filling a gap merges two runs; extending the last adds none.
+		ledger.account(1..2, now);
+		assert_eq!(ledger.len(), MAX_RUNS - 1);
+		assert!(ledger.covers(0..3));
+		let last = (cap - 1) * 2;
+		ledger.account(last + 1..last + 5, now);
+		assert_eq!(ledger.len(), MAX_RUNS - 1);
+		assert!(ledger.covers(last..last + 5));
+
+		// Room again: a new run is taken.
+		ledger.account(past..past + 1, now);
+		assert_eq!(ledger.len(), MAX_RUNS);
+		assert!(ledger.covers(past..past + 1));
 	}
 }

@@ -1249,6 +1249,17 @@ class SmokeTest {
         }
     }
 
+    /** A group finishes at its known end, and an end below its start is refused. */
+    @Test
+    fun `raw group finishes at a known end`() {
+        BroadcastProducer().use { broadcast ->
+            val track = broadcast.publishTrack("ends", null)
+            track.createGroup(10uL).finishAt(20uL)
+            assertFailsWith<MoqException> { track.createGroup(30uL).finishAt(25uL) }
+            track.finish()
+        }
+    }
+
     /**
      * Opus' 2.5 ms frame reaches the encoder, and a duration outside the Opus set is refused rather
      * than silently rounded.
