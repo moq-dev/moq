@@ -3328,32 +3328,69 @@ fn tail_loss_probe_ended_short_ends_the_gso_batch() {
 /// while every ACK is lost
 #[test]
 fn tail_loss_probe_resends_stream_data() {
+	tail_loss_probe_resends(false);
+}
+
+/// The same when the lost packet also carried a control frame, which the probe re-sends alongside
+#[test]
+fn tail_loss_probe_resends_stream_data_and_control_frames() {
+	tail_loss_probe_resends(true);
+}
+
+fn tail_loss_probe_resends(stop_sending: bool) {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
 	let (client_ch, server_ch) = pair.connect();
+	let stopped = stop_sending.then(|| {
+		let s = pair
+			.server_streams(server_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		pair.server_send(server_ch, s).write(&mut &b"hi"[..]).unwrap();
+		pair.drive();
+		assert_eq!(pair.client_streams(client_ch).accept(Dir::Uni), Some(s));
+		s
+	});
 	let s = pair
 		.client_streams(client_ch)
 		.open(Dir::Uni, Default::default())
 		.unwrap();
 	pair.client_send(client_ch, s).write(&mut &b"hello"[..]).unwrap();
 	pair.client_send(client_ch, s).finish().unwrap();
+	if let Some(stopped) = stopped {
+		pair.client_recv(client_ch, stopped).stop(VarInt(42)).unwrap();
+	}
 	pair.drive_client();
-	// The data is lost, and so is every ACK the server sends from here on
-	assert!(!pair.server.inbound.is_empty());
+	// The one packet carrying it all is lost, and so is every ACK the server sends from here on
+	assert_eq!(pair.server.inbound.len(), 1);
 	pair.server.inbound.clear();
 	pair.to_client.loss = 1.0;
+	let before = pair.server_conn_mut(server_ch).stats().frame_rx;
 
+	// Only the first probe reaches the server
 	let start = pair.time;
-	let pings = pair.client_conn_mut(client_ch).stats().frame_tx.ping;
-	while pair.server_conn_mut(server_ch).stats().frame_rx.stream == 0 {
+	loop {
+		pair.drive_client();
+		if !pair.server.inbound.is_empty() {
+			break;
+		}
 		assert!(pair.step(), "the connection went idle");
-		assert!(
-			pair.time - start < Duration::from_secs(10),
-			"the probes never carried the data"
-		);
+		assert!(pair.time - start < Duration::from_secs(10), "the client never probed");
 	}
-	// The first probe carried the data, so it needed no PING
-	assert_eq!(pair.client_conn_mut(client_ch).stats().frame_tx.ping, pings);
+	pair.server.inbound.truncate(1);
+	pair.to_server.loss = 1.0;
+	while !pair.server.inbound.is_empty() {
+		assert!(pair.step(), "the connection went idle");
+	}
+
+	let after = pair.server_conn_mut(server_ch).stats().frame_rx;
+	assert!(after.stream > before.stream, "the first probe left out the data");
+	assert_eq!(
+		after.stop_sending - before.stop_sending,
+		u64::from(stop_sending),
+		"the first probe left out the control frame"
+	);
+	assert_eq!(after.ping, before.ping, "the probe carried data, so it needed no PING");
 }
 
 // Respect max_datagrams when TLP happens
