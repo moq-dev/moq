@@ -1132,11 +1132,13 @@ enum Held {
 /// and `UnannounceAnnounce` preserves a real retract-then-announce key.
 enum PendingUpdate {
 	Announce(RouteMeta),
-	/// Another identity replaces the one the consumer holds (`old`), which left as `gone`;
-	/// a retraction before delivery retracts `old` for that reason.
+	/// Another identity replaces the one the consumer holds (`old`), and a retraction before
+	/// delivery retracts `old`. `lost` records that `old` was lost when it was replaced, the
+	/// only reason a replacement knows for sure: a route merely outranked leaves no reason, so
+	/// the retraction then takes the last route's.
 	Restart {
 		old: RouteMeta,
-		gone: Gone,
+		lost: bool,
 		new: RouteMeta,
 	},
 	Unannounce(RouteMeta, Gone),
@@ -1315,7 +1317,7 @@ impl OriginConsumerState {
 			// First announce, a stale announce being replaced, or a metadata update.
 			None | Some(PendingUpdate::Announce(_)) => PendingUpdate::Announce(meta),
 			// The consumer still owes the restart; this only moves its metadata.
-			Some(PendingUpdate::Restart { old, gone, .. }) => PendingUpdate::Restart { old, gone, new: meta },
+			Some(PendingUpdate::Restart { old, lost, .. }) => PendingUpdate::Restart { old, lost, new: meta },
 			// Consumer needs to observe the retraction before this announce.
 			Some(PendingUpdate::Unannounce(old, gone) | PendingUpdate::UnannounceAnnounce { old, gone, .. }) => {
 				PendingUpdate::UnannounceAnnounce { old, gone, new: meta }
@@ -1324,9 +1326,9 @@ impl OriginConsumerState {
 		self.put(prefix, new);
 	}
 
-	/// Another identity replaces the route at `prefix`, `old` having left as `gone`, or
-	/// announces it afresh when the consumer never saw the old one.
-	fn apply_restart(&mut self, prefix: Path, old: RouteMeta, gone: Gone, meta: RouteMeta) {
+	/// Another identity replaces the route at `prefix`, `old`, which was `lost` if it went
+	/// offline, or announces it afresh when the consumer never saw the old one.
+	fn apply_restart(&mut self, prefix: Path, old: RouteMeta, lost: bool, meta: RouteMeta) {
 		let new = match self.pending.get_mut(&prefix).and_then(|pending| pending.update.take()) {
 			Some(PendingUpdate::Unannounce(old, gone) | PendingUpdate::UnannounceAnnounce { old, gone, .. }) => {
 				PendingUpdate::UnannounceAnnounce { old, gone, new: meta }
@@ -1341,8 +1343,8 @@ impl OriginConsumerState {
 				PendingUpdate::Announce(meta)
 			}
 			// The consumer still holds the identity the first restart replaced.
-			Some(PendingUpdate::Restart { old, gone, .. }) => PendingUpdate::Restart { old, gone, new: meta },
-			_ if self.delivered.contains_key(&prefix) => PendingUpdate::Restart { old, gone, new: meta },
+			Some(PendingUpdate::Restart { old, lost, .. }) => PendingUpdate::Restart { old, lost, new: meta },
+			_ if self.delivered.contains_key(&prefix) => PendingUpdate::Restart { old, lost, new: meta },
 			// The consumer never saw the old identity, so this is its first announce.
 			_ => PendingUpdate::Announce(meta),
 		};
@@ -1363,8 +1365,9 @@ impl OriginConsumerState {
 				self.put(prefix, PendingUpdate::Unannounce(last, gone));
 			}
 			// The replacement was never delivered: retract the identity the consumer
-			// holds, for the reason it left.
-			Some(PendingUpdate::Restart { old, gone, .. }) => {
+			// holds, offline if it was lost, and otherwise for the last route's reason.
+			Some(PendingUpdate::Restart { old, lost, .. }) => {
+				let gone = if lost { Gone::Offline } else { gone };
 				self.put(prefix, PendingUpdate::Unannounce(old, gone));
 			}
 			// The embedded announce cancels with this retraction; the consumer still
@@ -2056,7 +2059,7 @@ impl TableCursor {
 			// Another identity: whatever was resolved under the prefix is another stream.
 			Some(previous) if previous.identity != entry.identity => {
 				if let Ok(mut state) = self.state.write() {
-					state.apply_restart(self.under.rejoin(presented), previous.meta, gone, meta);
+					state.apply_restart(self.under.rejoin(presented), previous.meta, gone == Gone::Offline, meta);
 				}
 			}
 			// Unchanged metadata and servability: nothing the consumer could
@@ -12111,6 +12114,45 @@ mod tests {
 				kind: RouteKind::Offline,
 				announce,
 			} => assert_eq!(announce.route.identity(), &held),
+			other => panic!("should go offline: got {other:?}"),
+		}
+	}
+
+	/// A cheaper route outranking the held one, then both lost before the next poll, retracts
+	/// the held identity as lost: neither publisher withdrew.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_outranked_route_lost_with_its_replacement_goes_offline() {
+		let producer = origin(1).produce();
+		let mut announced = producer.consume().routes();
+		let first: crate::Identity = "01900000-0000-7000-8000-000000000002".parse().unwrap();
+		let held = producer
+			.forward(
+				"room/alice",
+				RouteInfo::new()
+					.with_identity(first, 0)
+					.with_hops(hops(&[10]))
+					.with_cost(3),
+			)
+			.unwrap();
+		let listed = announced.expect_next_active("room/alice").await.identity().clone();
+
+		let cheaper = producer
+			.forward(
+				"room/alice",
+				RouteInfo::new()
+					.with_identity(identity(), 0)
+					.with_hops(hops(&[11]))
+					.with_cost(1),
+			)
+			.unwrap();
+		drop(held);
+		drop(cheaper);
+		match announced.expect_next().await {
+			RouteEvent {
+				kind: RouteKind::Offline,
+				announce,
+			} => assert_eq!(announce.route.identity(), &listed),
 			other => panic!("should go offline: got {other:?}"),
 		}
 	}
