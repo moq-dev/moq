@@ -10,7 +10,7 @@ secrets (repository and `cache-write` Environment) are deleted.
 
 Non-goals: moq's other R2 buckets (nix.moq.dev moved separately in
 [moq-dev/moq#9625](https://github.com/moq-dev/moq/pull/9625)) and longer-term measurement, which
-[the B2 verification](/quest/m0/ci/mbx-b2-verify.md) owns.
+[the B2 verification](/quest/m3/ci/mbx-b2-verify.md) owns.
 
 ## Plan
 
@@ -24,7 +24,7 @@ the teardown it was to include is this quest.
 
 Decided 2026-11-25 (maintainer, /quest-run): ✅ the R2 teardown stays this
 separate [XS] quest (rejected: folding it into
-[the B2 verification](/quest/m0/ci/mbx-b2-verify.md)), and ✅ the B2 bucket
+[the B2 verification](/quest/m3/ci/mbx-b2-verify.md)), and ✅ the B2 bucket
 keeps the name `mbx-moq-dev` (rejected: renaming it).
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ keep R2 until an agent

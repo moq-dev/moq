@@ -981,7 +981,7 @@ benchmark runs alone in its own Valgrind process, so a change of a few percent
 shows without the paired comparison's rounds. Some counts still move
 between runs of the same code: some benches read the wall clock and follow the
 host's load, by up to 32%, and some shift with the checkout's path
-([quest](/quest/m0/repeatable-instruction-counts.md)). CI counts one benchmark
+([quest](/quest/m3/repeatable-instruction-counts.md)). CI counts one benchmark
 at a time (`--jobs 1`), so a bisect step counts under the nightly's load. Beside
 each count, swole writes its estimated cycles, which weigh Callgrind's simulated
 cache misses and branch mispredicts. It does not see syscalls, I/O, or
@@ -1019,7 +1019,7 @@ only when the commit has none of them. `compare` counts the base and the working
 worktree under `~/.cache/swole`, so a path the build compiles in moves
 neither side, and selects each side's packages and targets from what that side
 has, so a package or target only one side has reads as added or removed. Not
-every count repeats yet (`quest/m0/repeatable-instruction-counts.md`), so recount
+every count repeats yet (`quest/m3/repeatable-instruction-counts.md`), so recount
 a change it reports with `--jobs 1`, as CI counts, before trusting it. It keeps the worktree and its build for
 the next compare; delete the directory, then `git worktree prune`, to reclaim
 them.

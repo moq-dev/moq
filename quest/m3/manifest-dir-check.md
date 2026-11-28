@@ -60,4 +60,4 @@ planted `env!("CARGO_MANIFEST_DIR")` in a moq-tokio integration test.
 
 ## Related
 
-- [CI cost and latency](/quest/m0/ci/README.md) - the mbx cache this check keeps warm across worktrees
+- [CI cost and latency](/quest/m3/ci/README.md) - the mbx cache this check keeps warm across worktrees

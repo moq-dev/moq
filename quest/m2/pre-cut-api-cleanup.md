@@ -26,4 +26,4 @@ Public API: breaking pre-cut cleanup in `moq-relay`, `moq-stats`, and `moq-quic`
 ## Related
 
 - [Remove WebTransport close quiesce once Chromium fixes 589817008](/quest/m5/chromium-close-quiesce.md) - deletes the hidden `poll_quiesce` workaround later
-- [moq-stats stops stalling on a failed node subscribe](/quest/m1/stats-aggregate-fixes.md) - fixes the remaining `Waiting` stall in `moq-stats`
+- [moq-stats stops stalling on a failed node subscribe](/quest/m3/stats-aggregate-fixes.md) - fixes the remaining `Waiting` stall in `moq-stats`
