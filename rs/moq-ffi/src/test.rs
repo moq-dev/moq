@@ -498,12 +498,12 @@ async fn a_new_route_at_a_path_restarts_its_followers() {
 		.unwrap()
 		.unwrap();
 
-	// The next listed event is the path going absent under the new identity: the restart
-	// itself was never listed.
+	// The next listed event is the path going absent: the restart was never read, so the
+	// absence retracts the identity the listing holds.
 	first.withdraw().unwrap();
 	second.withdraw().unwrap();
 	match next_event(&announced).await {
-		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.identity), second.identity()),
+		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.identity), first.identity()),
 		other => panic!("expected an absence, got {other:?}"),
 	}
 

@@ -458,7 +458,8 @@ async def test_following_restarts_on_a_new_identity():
     assert await asyncio.wait_for(following.available(), timeout=5.0) is not None
 
     # Another route is another stream: followers restart onto it, while the path stays
-    # present, so neither the re-price nor the restart is listed.
+    # present, so neither the re-price nor the restart is listed, and the absence retracts
+    # the identity the listing holds.
     first.set_cost(1)
     cam = moq.Identity.parse("cam")
     second = origin.route("identity", identity=cam, epoch=1)
@@ -468,7 +469,7 @@ async def test_following_restarts_on_a_new_identity():
     second.withdraw()
     absent = await next_route(announced)
     assert isinstance(absent, moq.AnnounceEventAbsent)
-    assert absent.announce.route.identity == cam
+    assert absent.announce.route.identity == first.identity
     following.cancel()
     first.broadcast.close()
     second.broadcast.close()

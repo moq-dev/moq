@@ -2125,7 +2125,7 @@ func TestNewRouteReachesFollowers(t *testing.T) {
 	}
 
 	// The listing's next event is the absence, so neither the re-price nor the new
-	// route reached it.
+	// route reached it, and the absence retracts the identity it listed.
 	if err := route.Withdraw(); err != nil {
 		t.Fatal(err)
 	}
@@ -2133,8 +2133,8 @@ func TestNewRouteReachesFollowers(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := nextRoute(t, ctx, announced)
-	if absent, ok := event.(moq.AnnounceEventAbsent); !ok || !absent.Announce.Route.Identity.Eq(stable) {
-		t.Fatalf("event = %+v, want absent with identity %s", event, stable)
+	if absent, ok := event.(moq.AnnounceEventAbsent); !ok || !absent.Announce.Route.Identity.Eq(fresh) {
+		t.Fatalf("event = %+v, want absent with identity %s", event, fresh)
 	}
 }
 

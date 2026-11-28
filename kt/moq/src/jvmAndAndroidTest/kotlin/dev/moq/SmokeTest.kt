@@ -1168,12 +1168,12 @@ class SmokeTest {
                     ->
                     assertNotNull(following.available()).close()
 
-                    // The takeover was not listed, so the next event is the path going absent.
+                    // The takeover was not listed, so the next event is the path going absent,
+                    // and the absence retracts the identity it listed.
                     first.withdraw()
                     second.withdraw()
                     val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                    assertEquals(camera, absent.announce.route.identity)
-                    assertEquals("camera", absent.announce.route.identity.toString())
+                    assertEquals(first.identity(), absent.announce.route.identity)
                 }
 
                 assertFailsWith<MoqException.InvalidIdentity> { Identity.parse("") }

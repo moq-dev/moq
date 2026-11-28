@@ -989,11 +989,12 @@ void main() {
     expect(second.identity(), camera);
     (await following.available().timeout(timeout))!.dispose();
 
-    // The takeover was not listed, so the next event is the path going absent.
+    // The takeover was not listed, so the next event is the path going absent, and
+    // the absence retracts the identity it listed.
     first.withdraw();
     second.withdraw();
     final absent = await nextRoute(announced) as AnnounceEventAbsent;
-    expect(absent.announce.route.identity, camera);
+    expect(absent.announce.route.identity, first.identity());
 
     expect(
       () => Identity.parse(text: ''),

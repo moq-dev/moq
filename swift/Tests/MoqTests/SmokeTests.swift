@@ -525,14 +525,14 @@ final class SmokeTests: XCTestCase {
         let takeover = try await following.available()
         XCTAssertNotNil(takeover)
 
-        // The takeover was not listed, so the next event is the path going absent.
+        // The takeover was not listed, so the next event is the path going absent, and
+        // the absence retracts the identity it listed.
         try first.withdraw()
         try second.withdraw()
         guard case .absent(let absent) = try await nextRoute(announced) else {
             return XCTFail("expected the path to go absent")
         }
-        XCTAssertEqual(absent.route.identity, camera)
-        XCTAssertEqual(absent.route.identity.description, "camera")
+        XCTAssertEqual(absent.route.identity, first.identity)
 
         XCTAssertThrowsError(try Identity.parse(text: "")) { error in
             guard case MoqError.InvalidIdentity = error else {
