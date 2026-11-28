@@ -338,6 +338,7 @@ mod tests {
 	/// reaching below what it forgot has lost its proof, while one above still settles.
 	#[test]
 	fn a_proven_tail_loses_proof_only_below_what_it_forgot() {
+		let lost = |tail: &Tail, owed: Range<u64>| tail.lost(std::slice::from_ref(&owed));
 		let now = Instant::ZERO;
 		let mut tail = Tail::proven();
 		let cap = crate::ledger::MAX_RUNS as u64;
@@ -345,13 +346,13 @@ mod tests {
 			tail.account(i * 2..i * 2 + 1, now);
 		}
 		// The lowest run, 0..1, was forgotten; 1..2 was never named.
-		assert!(tail.lost(&[0..1]), "forgotten");
-		assert!(!tail.lost(&[1..2]), "a gap above what it forgot is still waited for");
-		assert!(tail.lost(&[0..2]), "reaches below what it forgot");
+		assert!(lost(&tail, 0..1), "forgotten");
+		assert!(!lost(&tail, 1..2), "a gap above what it forgot is still waited for");
+		assert!(lost(&tail, 0..2), "reaches below what it forgot");
 		let top = cap * 2;
-		assert!(!tail.lost(&[top..top + 1]), "above what it forgot");
+		assert!(!lost(&tail, top..top + 1), "above what it forgot");
 		assert!(tail.covers(top..top + 1));
-		assert!(!tail.lost(&[top + 1..top + 2]), "still owed, and waited for");
+		assert!(!lost(&tail, top + 1..top + 2), "still owed, and waited for");
 	}
 
 	/// A stream that outlives the grace still reaches `complete` once it finishes.
