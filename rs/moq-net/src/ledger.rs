@@ -123,26 +123,11 @@ impl Ledger {
 		}
 	}
 
-	/// A lite-07 ledger, whose publisher names every start: no gap ever folds, whatever the
-	/// grace or pool pressure, so it never claims a group it did not account for.
-	pub fn proven() -> Self {
-		Self {
-			proven: true,
-			..Self::new(Duration::MAX)
-		}
-	}
-
 	/// Change the grace, for a subscription whose max delay changed. A proven ledger keeps none.
 	pub fn set_grace(&mut self, grace: Duration) {
 		if !self.proven {
 			self.grace = grace;
 		}
-	}
-
-	/// Whether a proven ledger refused a run past [`MAX_RUNS`]: what it holds is still true, but
-	/// the groups it refused stay unaccounted however the publisher names them later.
-	pub fn overflowed(&self) -> bool {
-		self.overflowed
 	}
 
 	fn remove(&mut self, start: u64) -> Run {
@@ -304,9 +289,24 @@ impl Ledger {
 	}
 }
 
-// Gap timing shared by a subscription tail and its track's live arrivals.
+// What only a subscription tail and its track's live arrivals use: gap timing, and a proven tail.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl Ledger {
+	/// A lite-07 ledger, whose publisher names every start: no gap ever folds, whatever the
+	/// grace or pool pressure, so it never claims a group it did not account for.
+	pub fn proven() -> Self {
+		Self {
+			proven: true,
+			..Self::new(Duration::MAX)
+		}
+	}
+
+	/// Whether a proven ledger refused a run past [`MAX_RUNS`]: what it holds is still true, but
+	/// the groups it refused stay unaccounted however the publisher names them later.
+	pub fn overflowed(&self) -> bool {
+		self.overflowed
+	}
+
 	/// How long a gap is waited for once a later group opened it.
 	pub fn grace(&self) -> Duration {
 		self.grace
