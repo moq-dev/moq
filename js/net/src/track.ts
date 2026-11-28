@@ -701,8 +701,8 @@ function intersect(runs: readonly Run[], start: bigint, end: bigint): Run[] {
 // How many runs a sink's `lost` keeps apart before folding them into one span.
 const LOST_KEPT = 16;
 
-// Record that `sink`'s timeline lost group `key`, or gained it below its newest, for its reader's fill
-// probe: either moves the reach of the keys below it.
+// Record that `sink`'s timeline lost group `key`, or gained it or saw it start below its newest, for its
+// reader's fill probe: each moves the reach of the keys below it.
 function lose(sink: TrackState, key: bigint): void {
 	const lost = sink.lost;
 	if (!lost) return;
@@ -818,8 +818,8 @@ class TrackState {
 	// arrival, searches it instead of scanning the whole retained window.
 	timeline: GroupConsumer[] = [];
 	// The groups `timeline` lost since this sink's reader last probed its fills (evicted, withheld,
-	// or failed), or gained below its newest, which its probe judges again; undefined until it first
-	// probes. Past LOST_KEPT runs they fold into the span covering them all, judged again whole.
+	// or failed), or gained or started below its newest, which its probe judges again; undefined until
+	// it first probes. Past LOST_KEPT runs they fold into the span covering them all, judged again whole.
 	lost?: Run[];
 	// First timestamps mutate group state rather than track state, so held groups
 	// watch this revision as well as arrivals when enforcing latency after handoff.
@@ -2564,7 +2564,11 @@ export class Producer {
 		if ((sink.timeline.at(-1)?.start ?? -1n) >= dst.start) lose(sink, dst.start);
 		timelineInsert(sink.timeline, dst);
 		sink.arrived++;
-		void dst.readable().then(() => sink.timelineChanged.update((revision) => revision + 1));
+		void dst.readable().then(() => {
+			// Starting, or ending empty, below the newest moves the reach of the keys below it.
+			if ((sink.timeline.at(-1)?.start ?? -1n) > dst.start) lose(sink, dst.start);
+			sink.timelineChanged.update((revision) => revision + 1);
+		});
 		sink.latest = max(sink.latest ?? 0n, dst.start);
 		sink.received.set(max(sink.received.peek(), dst.start + 1n));
 		sink.groups.mutate((groups) => bufferInsert(groups, dst));
@@ -3523,11 +3527,13 @@ type Drift = {
 };
 
 // Where a reader's fill floor walked (see `Subscriber.#pastBudget`): each step a key every key below
-// which, down to the hand-out floor and not handed out, media time put past the widest budget, with the
-// furthest reach it judged there and how many pieces it walked since the step below. The steps hold
-// only under the terms they were walked under.
+// which, down to the floor it walked from and not handed out, media time put past the widest budget,
+// with the furthest reach it judged there and how many pieces it walked since the step below. The
+// steps hold only under the terms they were walked under.
 type Passed = {
 	producer: Producer;
+	// The floor it last walked from, which never falls under the steps it keeps.
+	floor: bigint;
 	coverage: Coverage;
 	end?: bigint;
 	scope?: Scope;
@@ -4800,7 +4806,7 @@ export class Subscriber {
 			for (const runs of [this.#asked, this.#givenUp, this.#heads]) cutRun(runs, 0n, read);
 			// Below where the budget passed, no fill is judged again, so no verdict is needed there. What
 			// this reader asked or gave up stays until its read passes it: a bounded read ends on those.
-			const passed = max(read, this.#pastBudget(drift));
+			const passed = this.#pastBudget(drift, read);
 			cutRun(this.#adopted, 0n, passed);
 			const budget = drift.budget;
 			const coverage = this.#coverage();
@@ -4906,10 +4912,10 @@ export class Subscriber {
 		return owed;
 	}
 
-	// The lowest key a fill could still bring this reader: its hand-out floor, raised past every key
-	// above it that media time puts past the widest budget (see #staleByMedia), each judged by its own
-	// reach as the track holds it now, so a reader that walked here judges no key otherwise than one
-	// that did not. That floor holds below a cached group no range covers, and an arrival read never
+	// The lowest key a fill could still bring this reader: its hand-out floor, or its read floor `read`
+	// where higher, raised past every key above it that media time puts past the widest budget (see
+	// #staleByMedia), each judged by its own reach as the track holds it now, so a reader that walked
+	// here judges no key otherwise than one that did not. That floor holds below a cached group no range covers, and an arrival read never
 	// raises its key cursor, so without this its fill verdicts since the join pile up and are judged
 	// again on every change. A scale-less track has no media time, and an unchecked one's timestamps
 	// may rewind, so their floor stays.
@@ -4922,17 +4928,23 @@ export class Subscriber {
 	// with no timestamp and leave the keys below it unbounded. Steps merge as a skew binary counter
 	// does, so they number the log of the pieces walked, and a pop walks again at most about twice what
 	// it took back.
-	#pastBudget(drift: Drift): bigint {
+	#pastBudget(drift: Drift, read: bigint): bigint {
 		const delivered = this.#delivered;
-		const floor = delivered.runEnd(0n) ?? 0n;
+		// Below the read floor nothing is read, so the walk never visits the history a join left below it.
+		const floor = max(delivered.runEnd(0n) ?? 0n, read);
 		const producer = this.#state.producer;
 		const edge = this.#arrivals ? undefined : drift.presentation;
-		if (!producer || edge === undefined || this.#state.info.peek()?.unchecked === true) return floor;
+		if (!producer || edge === undefined || this.#state.info.peek()?.unchecked === true) {
+			// Nothing pops the steps meanwhile, and the changes that would are not kept for later.
+			this.#passed = undefined;
+			return floor;
+		}
 		const widest = drift.budget.widest();
 		const coverage = this.#coverage();
 		let passed = this.#passed;
 		if (
 			passed?.producer !== producer ||
+			floor < passed.floor ||
 			passed.end !== drift.end ||
 			passed.scope !== drift.scope ||
 			passed.removals !== delivered.removals ||
@@ -4940,6 +4952,7 @@ export class Subscriber {
 		) {
 			passed = {
 				producer,
+				floor,
 				coverage,
 				end: drift.end,
 				scope: drift.scope,
@@ -4948,6 +4961,7 @@ export class Subscriber {
 			};
 			this.#passed = passed;
 		}
+		passed.floor = floor;
 		const steps = passed.steps;
 		const timeline = this.#state.timeline;
 		const moved = this.#movedFrom(floor, drift.scope);
@@ -5529,10 +5543,11 @@ export class Subscriber {
 		hooks.fillFloorSteps = (subscriber) => subscriber.#passed?.steps.length ?? 0;
 		hooks.fillFloor = (subscriber) => {
 			const drift = subscriber.#drift();
-			const walked = subscriber.#pastBudget(drift);
+			const read = max(subscriber.#cursor.peek().start, subscriber.#nextKey);
+			const walked = subscriber.#pastBudget(drift, read);
 			const delivered = subscriber.#delivered;
 			const edge = drift.presentation;
-			let live = delivered.runEnd(0n) ?? 0n;
+			let live = max(delivered.runEnd(0n) ?? 0n, read);
 			if (edge !== undefined && subscriber.#state.info.peek()?.unchecked !== true) {
 				for (; live < edge.key; live++) {
 					if (delivered.has(live)) continue;
