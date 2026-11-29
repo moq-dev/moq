@@ -1,5 +1,16 @@
 import { afterAll, expect, mock, test } from "bun:test";
 
+// The globals stubbed below, restored once this file is done: later test files share the process,
+// and tell a worker by `document` being undefined.
+const stubbed = ["HTMLElement", "customElements", "document", "ResizeObserver", "MutationObserver"] as const;
+const originals = stubbed.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+afterAll(() => {
+	for (const [name, descriptor] of originals) {
+		if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+		else Reflect.deleteProperty(globalThis, name);
+	}
+});
+
 // Stand-ins for the DOM globals the module touches: the registry it writes to, and a base class
 // with just enough of an element for one to be constructed and (dis)connected.
 const registry = new Map<string, CustomElementConstructor>();
@@ -33,16 +44,6 @@ globalThis.HTMLElement = class {
 		return this.root ?? document;
 	}
 } as unknown as typeof HTMLElement;
-// The globals stubbed below, restored once this file is done: later test files share the process,
-// and tell a worker by `document` being undefined.
-const stubbed = ["document", "ResizeObserver", "MutationObserver"] as const;
-const originals = stubbed.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
-afterAll(() => {
-	for (const [name, descriptor] of originals) {
-		if (descriptor) Object.defineProperty(globalThis, name, descriptor);
-		else Reflect.deleteProperty(globalThis, name);
-	}
-});
 globalThis.ResizeObserver = class {
 	observe() {}
 	disconnect() {}
