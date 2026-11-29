@@ -1156,7 +1156,7 @@ mod tests {
 
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 
 		let payload = b"opus payload".to_vec();
@@ -1345,7 +1345,7 @@ mod tests {
 		let mut import: Track = import.into();
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 
 		// A code-3 packet whose count byte is missing says nothing of its length.
@@ -1735,7 +1735,7 @@ mod tests {
 		let track = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut media = crate::container::Consumer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 
 		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
@@ -1798,7 +1798,7 @@ mod tests {
 		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 		let mut media = crate::container::Consumer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 		kio::clock::timeout(Duration::from_secs(1), media.read_frame())
 			.await
