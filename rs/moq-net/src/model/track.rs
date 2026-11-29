@@ -1797,6 +1797,24 @@ impl TrackState {
 					.all(|(_, hole)| hole.stale_budget().is_none_or(|stale| budget <= stale)))
 	}
 
+	/// Whether `subscription` reads only history this track already reached: every range
+	/// starts at an exact group (a lite-07 Position) and ends at or below the newest key the
+	/// track holds or its upstream reported, and nothing asks for the live feed or waits on
+	/// an upstream answer to place a start. Fills answer such a read, so it needs no
+	/// subscription upstream.
+	fn reached(&self, subscription: &Subscription) -> bool {
+		let edge = self.max_key.max(self.object_edge.map(|((group, _), _)| group));
+		let exact = (0..).zip(&subscription.ranges).all(|(index, range)| {
+			range.is_empty() || matches!(range.start, Start::Time(_)) && subscription.placed.contains_key(&index)
+		});
+		exact
+			&& !subscription.feed
+			&& subscription.asks.is_empty()
+			&& subscription.joins.is_empty()
+			&& subscription.start().is_some()
+			&& subscription.end().zip(edge).is_some_and(|(end, edge)| end <= edge.saturating_add(1))
+	}
+
 	/// The upstream publisher's Largest Object, unless a frame or group received since its
 	/// report outdates it, even one the cache has since evicted.
 	fn object_edge(&self) -> Option<(u64, u64)> {
@@ -6525,6 +6543,13 @@ impl Producer {
 		if let Ok(mut state) = self.modify() {
 			state.unfed = unfed;
 		}
+	}
+
+	/// Whether `subscription` reads only history this copy already reached, which its fills
+	/// answer without a subscription upstream.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reached(&self, subscription: &Subscription) -> bool {
+		self.state.read().reached(subscription)
 	}
 
 	/// The group of the newest Largest Object the upstream publisher's answers reported,

@@ -36,6 +36,11 @@ pub struct Subscription {
 	/// answer gives. A session holding no upstream subscription for its copy subscribes again
 	/// for such a reader, whatever its ranges. Aggregated as any: one such reader is enough.
 	pub(crate) feed: bool,
+	/// Whether this read, a session serving its peer, adds no demand while every range lies
+	/// at or below the newest group the track reached: it reads the cache and its misses go to
+	/// the track's fills, as a fetch's do, so neither the publisher nor a relay's upstream sees
+	/// it. Never aggregated.
+	pub(crate) history: bool,
 	/// The frames this reader already holds of the group a range starts at, so that range asks
 	/// for it from the frame after them rather than whole: a route switch resuming on a new
 	/// copy. Only a range whose start is exactly that group's start uses
@@ -561,6 +566,7 @@ impl Default for Subscription {
 		Self {
 			ranges: vec![Range::default()],
 			feed: false,
+			history: false,
 			resume: None,
 			placed: BTreeMap::new(),
 			cap: None,
@@ -607,7 +613,6 @@ impl Subscription {
 	/// for).
 	///
 	/// The form a wire without ranges carries: a floor below which nothing is requested.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn start(&self) -> Option<u64> {
 		let mut floor: Option<u64> = None;
 		for (range, time) in self.times() {
@@ -622,7 +627,6 @@ impl Subscription {
 
 	/// Each range with the time it starts from: its own, or the group a live join was
 	/// [placed](Self::placed) at.
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn times(&self) -> impl Iterator<Item = (&Range, Option<u64>)> + '_ {
 		(0..)
 			.zip(&self.ranges)
@@ -633,7 +637,6 @@ impl Subscription {
 	/// of empty ranges, ends at group 0.
 	///
 	/// The form a wire without ranges carries, alongside [`Self::start`].
-	#[cfg(any(feature = "async", test))]
 	pub(crate) fn end(&self) -> Option<u64> {
 		let mut end = Some(0);
 		for range in self.ranges.iter().filter(|range| !range.is_empty()) {

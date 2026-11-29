@@ -5134,10 +5134,12 @@ impl Bounds {
 		version.has_ranges() && self.ranges.iter().all(|range| range.end.is_some())
 	}
 
-	/// The model's preferences for these ranges.
+	/// The model's preferences for these ranges. A read of history the track reached adds no
+	/// demand: the publisher's own fetches answer it.
 	fn groups(&self) -> crate::track::Subscription {
 		crate::track::Subscription {
 			placed: self.placed.clone(),
+			history: true,
 			..crate::track::Subscription::default().with_ranges(self.ranges.iter().copied())
 		}
 	}

@@ -227,6 +227,7 @@ impl Subscriptions {
 		Some(Subscription {
 			ranges,
 			feed,
+			history: false,
 			resume,
 			placed,
 			cap,
@@ -352,6 +353,7 @@ impl Subscriptions {
 		Some(Subscription {
 			ranges: Vec::new(),
 			feed,
+			history: false,
 			resume,
 			placed: BTreeMap::new(),
 			cap,
@@ -734,6 +736,9 @@ pub(in crate::model) struct Prefs {
 	base: u64,
 	/// The revision of the last whole replacement, which every reader behind places afresh.
 	restated: u64,
+	/// Whether these preferences count in the track's demand: all but a read of history the
+	/// track already reached (see [`reads_history`]), until any change to them.
+	registered: bool,
 }
 
 /// What changed in a subscriber's ranges since a revision a reader saw.
@@ -762,6 +767,7 @@ impl Prefs {
 			log: VecDeque::new(),
 			base: 0,
 			restated: 0,
+			registered: false,
 		};
 		for (key, range) in (0..).zip(value.ranges) {
 			prefs.insert(key, (range, value.placed.get(&key).copied()), tick);
@@ -790,6 +796,7 @@ impl Prefs {
 		Subscription {
 			ranges: self.ranges.values().copied().collect(),
 			feed: self.feed,
+			history: false,
 			resume: self.resume,
 			placed: self.placed_by_index(),
 			cap: self.cap,
@@ -1024,11 +1031,14 @@ struct Preference {
 impl Preferences {
 	pub(super) fn register(state: kio::Ref<'_, TrackState>, value: Subscription) -> Self {
 		let subscriptions = (!state.is_closed()).then(|| state.subscriptions.clone());
+		// A history read of what the track already reached adds no demand.
+		let history = value.history && state.reached(&value);
 		drop(state);
-		let value = Prefs::new(value, join_tick());
-		if let Some(subs) = &subscriptions {
+		let mut value = Prefs::new(value, join_tick());
+		if let Some(subs) = subscriptions.as_ref().filter(|_| !history) {
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(None, Some(value.contribution()), (&[], &ranges));
+			value.registered = true;
 			wakes.wake();
 		}
 		Self(Arc::new(Preference {
@@ -1065,12 +1075,18 @@ impl Preferences {
 		if contribution == next_contribution && old == new {
 			return Ok(());
 		}
-		// Found before taking the lock every subscriber shares.
-		let (gone, came) = moved(&old, &new);
+		// Found before taking the lock every subscriber shares. A history read joins the demand
+		// with whatever it changes to.
+		let registered = value.registered.then_some(contribution);
+		let (gone, came) = match registered {
+			Some(_) => moved(&old, &new),
+			None => (Vec::new(), new),
+		};
 		let mut wakes = self.0.subscriptions.as_ref().map(|subs| {
 			subs.lock()
-				.replace(Some(contribution), Some(next_contribution), (&gone, &came))
+				.replace(registered, Some(next_contribution), (&gone, &came))
 		});
+		value.registered |= wakes.is_some();
 		value.replace(next, join_tick(), retune);
 		drop(value);
 		if let Some(wakes) = &mut wakes {
@@ -1111,11 +1127,17 @@ impl Preferences {
 			value.touched(touched);
 		}
 		let next = value.contribution();
+		// A history read joins the demand with whatever it changes to.
+		let registered = value.registered.then_some(contribution);
+		if registered.is_none() {
+			(gone, came) = (Vec::new(), value.held());
+		}
 		let mut wakes = self
 			.0
 			.subscriptions
 			.as_ref()
-			.map(|subs| subs.lock().replace(Some(contribution), Some(next), (&gone, &came)));
+			.map(|subs| subs.lock().replace(registered, Some(next), (&gone, &came)));
+		value.registered |= wakes.is_some();
 		drop(value);
 		if let Some(wakes) = &mut wakes {
 			wakes.wake();
@@ -1167,6 +1189,9 @@ impl Drop for Preference {
 	fn drop(&mut self) {
 		if let Some(subs) = &self.subscriptions {
 			let value = self.value.read();
+			if !value.registered {
+				return;
+			}
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(Some(value.contribution()), None, (&ranges, &[]));
 			wakes.wake();
@@ -1254,6 +1279,7 @@ mod tests {
 			let next = Subscription {
 				ranges,
 				feed: rng.random_bool(0.25),
+				history: false,
 				resume: rng
 					.random_bool(0.5)
 					.then(|| Position::new(rng.random_range(0..8), rng.random_range(1..4))),

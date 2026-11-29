@@ -2093,6 +2093,7 @@ impl Mirrored {
 		Subscription {
 			ranges,
 			feed: self.feed,
+			history: false,
 			resume: None,
 			placed: BTreeMap::new(),
 			cap: None,

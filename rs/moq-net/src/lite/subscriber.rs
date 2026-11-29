@@ -15674,6 +15674,9 @@ impl ServeLoop {
 
 	/// Apply a demand change: open, update, or cancel the upstream subscription.
 	fn begin(&mut self, serve: &TrackServe, pref: Option<Subscription>) -> Result<(), Error> {
+		// A read of history the copy already reached opens no feed: its fills answer it, which
+		// lite-07 asks on a subscription's ranges whatever groups they span.
+		let pref = pref.filter(|pref| !serve.subscriber.version.has_ranges() || !self.serving.reached(pref));
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
@@ -16027,6 +16030,14 @@ impl ServeLoop {
 		}
 		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			// Only a subscription carrying demand feeds a lite-07 copy, marked before its SUBSCRIBE
+			// goes out. Without one, a bounded read's holes are misses its fills answer at once, so
+			// a read of history the copy holds never subscribes upstream.
+			let fed = match &self.mode {
+				ServeMode::Establish(est) => est.demand.is_some(),
+				_ => matches!(&self.sub, Sub::Active(active) if active.demand.is_some()),
+			};
+			self.serving.set_unfed(!fed && serve.subscriber.version.has_ranges());
 			match &mut self.mode {
 				ServeMode::Establish(est) => {
 					let _ = self.fetches.poll(waiter);
