@@ -13,7 +13,7 @@ Found by the Nightly triage of 2026-11-29.
 
 Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ a new m0 nightly quest (rejected: folding into [mbx-b2-verify](/quest/m3/ci/mbx-b2-verify.md); dropping it as transient).
 
-Constraints: telling a transient SlowDown apart from an auth failure by matching mbx's detail text breaks AGENTS.md's "never match on errors", and a retry loop around `mbx doctor` is the kind of workaround the rules forbid. Prefer cutting the burst at its source: stagger or share the probe across the fan-out, and tune the CI substituter's narinfo timeout and retry settings. Ask upstream for a typed throttled verdict in `mbx doctor`, or for longer backoff that honours Retry-After on 503 SlowDown, then bump the pin.
+Constraints: telling a transient SlowDown apart from an auth failure by matching mbx's detail text breaks AGENTS.md's "never match on errors", and a retry loop around `mbx doctor` is the kind of workaround the rules forbid. Prefer cutting the burst at its source: stagger or share the probe across the fan-out, and cut the publisher's request fan-out (`nix copy --to` and `nix path-info --store` reach B2 directly, bypassing the CI substituter). Ask upstream for a typed throttled verdict in `mbx doctor`, or for longer backoff that honours Retry-After on 503 SlowDown, then bump the pin.
 
 ## Waiting
 
