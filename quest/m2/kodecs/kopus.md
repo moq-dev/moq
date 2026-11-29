@@ -22,9 +22,12 @@ Agent decisions (2026-11-29, /quest-plan):
 
 - This PR moves the opus-safe epic into kodecs's quest tree, carrying its
   Plans and decisions over, and deletes it here with `quest rm`.
-- Move with history (`git filter-repo --path rs/kopus`); k-renames
-  first-publishes the name only at the cut, so if this lands first, kodecs
-  publishes kopus first and no moq release ever ships it. Its trusted
+- Move with history (`git filter-repo --path rs/kopus`) after
+  [k-renames](/quest/m2/k-renames.md) renames it in-tree and
+  [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) lands. If
+  this lands before the cut, kodecs first-publishes kopus and no moq release
+  ships it; drop kopus from `version.json`'s exemptions here, since
+  `just version` rejects an exemption for a package outside the workspace. Its trusted
   publisher names moq-dev/kodecs; drop kopus from
   [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md).
 - The `LICENSE-OPUS` packaging from
@@ -38,3 +41,4 @@ Public API: none; the crate name and API are unchanged. Wire: none.
 
 - [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish kopus from
 - [k-renames](/quest/m2/k-renames.md) - renames rs/moq-opus to rs/kopus, so the move takes the final name
+- [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) - its exemption and `LICENSE-OPUS` packaging exist before the move rewrites them
