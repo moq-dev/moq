@@ -3328,20 +3328,34 @@ fn tail_loss_probe_ended_short_ends_the_gso_batch() {
 /// while every ACK is lost
 #[test]
 fn tail_loss_probe_resends_stream_data() {
-	tail_loss_probe_resends(false);
+	tail_loss_probe_resends(None);
 }
 
 /// The same when the lost packet also carried a control frame, which the probe re-sends alongside
 #[test]
 fn tail_loss_probe_resends_stream_data_and_control_frames() {
-	tail_loss_probe_resends(true);
+	tail_loss_probe_resends(Some(ControlFrame::SamePacket));
 }
 
-fn tail_loss_probe_resends(stop_sending: bool) {
+/// The same when a later lost packet carried the control frame, which the older data must not crowd
+/// out of the probe
+#[test]
+fn tail_loss_probe_resends_older_stream_data_and_later_control_frames() {
+	tail_loss_probe_resends(Some(ControlFrame::LaterPacket));
+}
+
+/// Where a lost STOP_SENDING goes relative to the lost stream data
+#[derive(Clone, Copy, PartialEq)]
+enum ControlFrame {
+	SamePacket,
+	LaterPacket,
+}
+
+fn tail_loss_probe_resends(control: Option<ControlFrame>) {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
 	let (client_ch, server_ch) = pair.connect();
-	let stopped = stop_sending.then(|| {
+	let stopped = control.map(|_| {
 		let s = pair
 			.server_streams(server_ch)
 			.open(Dir::Uni, Default::default())
@@ -3357,12 +3371,20 @@ fn tail_loss_probe_resends(stop_sending: bool) {
 		.unwrap();
 	pair.client_send(client_ch, s).write(&mut &b"hello"[..]).unwrap();
 	pair.client_send(client_ch, s).finish().unwrap();
+	if control == Some(ControlFrame::LaterPacket) {
+		pair.drive_client();
+	}
 	if let Some(stopped) = stopped {
 		pair.client_recv(client_ch, stopped).stop(VarInt(42)).unwrap();
 	}
 	pair.drive_client();
-	// The one packet carrying it all is lost, and so is every ACK the server sends from here on
-	assert_eq!(pair.server.inbound.len(), 1);
+	// It is all lost, and so is every ACK the server sends from here on
+	let packets = if control == Some(ControlFrame::LaterPacket) {
+		2
+	} else {
+		1
+	};
+	assert_eq!(pair.server.inbound.len(), packets);
 	pair.server.inbound.clear();
 	pair.to_client.loss = 1.0;
 	let before = pair.server_conn_mut(server_ch).stats().frame_rx;
@@ -3387,7 +3409,7 @@ fn tail_loss_probe_resends(stop_sending: bool) {
 	assert!(after.stream > before.stream, "the first probe left out the data");
 	assert_eq!(
 		after.stop_sending - before.stop_sending,
-		u64::from(stop_sending),
+		u64::from(control.is_some()),
 		"the first probe left out the control frame"
 	);
 	assert_eq!(after.ping, before.ping, "the probe carried data, so it needed no PING");
