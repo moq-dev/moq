@@ -561,24 +561,15 @@ impl MoqTrackRequests {
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
 	///
-	/// Errors with the abort once the track is aborted, and returns `None` once the track closes
-	/// without one. This handler holds the track open, so a finished or released track keeps
-	/// asking for fills while its readers do: call `cancel()` to stop serving it.
+	/// Errors with the abort once the track is aborted. `None` is for a track no reader can ask
+	/// a fill of again, which this handler never sees yet: it holds the track open, so a finished
+	/// or released track keeps asking while its readers do. Call `cancel()` to stop serving it.
 	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads
-			.wait(|requests, waiter| {
-				Poll::Ready(match ready!(requests.poll_requested_fill(waiter)) {
-					Ok(fill) => Ok(Some(fill)),
-					// moq-net reports a track whose producers all left without an abort as
-					// `Dropped`: no fill can be asked of it any more. This handler is one of
-					// them, so today only a track aborted with `Dropped` lands here.
-					Err(moq_net::Error::Dropped) => Ok(None),
-					Err(err) => Err(err.into()),
-				})
-			})
+			.wait(|requests, waiter| requests.poll_requested_fill(waiter).map_err(Into::into))
 			.await?;
-		Ok(fill.map(|fill| Arc::new(MoqFill::new(fill))))
+		Ok(Some(Arc::new(MoqFill::new(fill))))
 	}
 
 	/// Cancel all current and future `requested_fill()` calls.

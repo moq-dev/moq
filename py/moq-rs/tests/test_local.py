@@ -2140,6 +2140,25 @@ async def test_dynamic_serves_a_request_under_a_prefix():
     served.broadcast.close()
 
 
+async def test_cancelling_a_claim_loop_retracts_the_claim():
+    """A break leaves a claim advertised, but cancelling the task waiting in its loop retracts it."""
+    origin = moq.OriginProducer()
+    dynamic = origin.claim("live")
+
+    async def serve() -> None:
+        async for _ in dynamic:
+            pass
+
+    task = asyncio.create_task(serve())
+    await asyncio.sleep(0)  # let it park in the claim's wait
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(Exception) as excinfo:
+        await asyncio.wait_for(dynamic.requested(), timeout=5.0)
+    assert moq.is_shutdown(excinfo.value)
+
+
 async def test_dynamic_and_json_handles_are_async_context_managers():
     """Every handle whose only cleanup is cancel() releases it on `async with` exit."""
 

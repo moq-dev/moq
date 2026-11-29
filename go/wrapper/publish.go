@@ -332,9 +332,10 @@ type TrackRequests struct {
 	inner *ffi.MoqTrackRequests
 }
 
-// RequestedFill waits for the next fill, returning (nil, nil) once the track closes without an
-// abort, or its cause once it is aborted. This handler holds the track open, so a finished or
-// released track keeps asking while readers do: Cancel it to stop serving.
+// RequestedFill waits for the next fill, failing with the track's cause once it is aborted.
+// (nil, nil) is for a track no reader can ask a fill of again, which this handler never sees
+// yet: it holds the track open, so a finished or released track keeps asking while readers do.
+// Cancel it to stop serving.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
 	if err != nil || inner == nil {
