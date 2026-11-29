@@ -6202,6 +6202,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		start: { absolute: bigint; frame: number } | { time: bigint },
 		end: { absolute: bigint; frame: number } | { time: bigint },
 		delayed = false,
+		more: { start: { time: bigint }; end: { time: bigint } }[] = [],
 	) => {
 		const s = await Stream.open(pair.client, { version });
 		const msg = new Subscribe({
@@ -6211,7 +6212,7 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 			priority: 0,
 			order: "ascending",
 			maxDelay: null,
-			ranges: [{ start, end }],
+			ranges: [{ start, end }, ...more],
 		});
 		const bytes = await Writer.collect(version, async (w) => {
 			await w.u53(2);
@@ -6346,6 +6347,67 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 			await stray;
 		} finally {
 			requests.close();
+		}
+
+		const more = track.requests();
+		const askedMore: bigint[] = [];
+		const servingMore = (async () => {
+			for (let fill = await more.requestedFill(); fill; fill = await more.requestedFill()) {
+				askedMore.push(fill.start);
+				if (fill.start === 8000n) {
+					const group = fill.accept(8000n);
+					group?.writeFrame({
+						payload: new TextEncoder().encode("filled8"),
+						timestamp: Timestamp.fromMillis(8000),
+					});
+					group?.finishAt(9000n);
+				}
+				fill.close();
+			}
+		})();
+		try {
+			// 8) An empty range beside a Position leaves the request a fetch, which the handler answers.
+			const emptyGroup = readGroup();
+			await oneShot(10n, { absolute: 8000n, frame: 0 }, { absolute: 8001n, frame: 0 }, true, [
+				{ start: { time: 3000n }, end: { time: 2000n } },
+			]);
+			expect((await emptyGroup).frames).toEqual(["filled8"]);
+
+			// 9) A time start pinned to the group it resolved to by a priority-only update is still no
+			// fetch: a group past the live edge waits for live production.
+			const s = await Stream.open(pair.client, { version });
+			const msg = new Subscribe({
+				id: 11n,
+				broadcast: Path.from("room"),
+				track: "video",
+				priority: 0,
+				order: "ascending",
+				maxDelay: null,
+				ranges: [{ start: { time: 8000n }, end: { absolute: 10500n, frame: 0 } }],
+			});
+			await s.writer.write(
+				await Writer.collect(version, async (w) => {
+					await w.u53(2);
+					await msg.encode(w, version);
+				}),
+			);
+			expect((await readGroup()).header.key).toBe(8000n);
+			await new SubscribeUpdate({ priority: 1, ranges: [] }).encode(s.writer, version);
+			for (let i = 0; i < 5; i++) await yieldNow();
+			const pinnedGroup = readGroup();
+			// Nothing asked for the groups past the edge before one is written.
+			expect(askedMore).toEqual([8000n]);
+			const g10 = track.createGroup(10000n);
+			g10.writeFrame({ payload: new TextEncoder().encode("live10"), timestamp: Timestamp.fromMillis(10000) });
+			g10.finishAt(10500n);
+			const pinned = await pinnedGroup;
+			expect(pinned.header.key).toBe(10000n);
+			expect(pinned.frames).toEqual(["live10"]);
+			s.writer.close();
+			while (await decodeSubscribeResponseMaybe(s.reader, version)) {}
+		} finally {
+			more.close();
+			await servingMore;
 		}
 	} finally {
 		pair.client.close();

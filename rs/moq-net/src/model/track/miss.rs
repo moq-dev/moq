@@ -142,6 +142,9 @@ pub(super) struct Misses {
 	/// Whether the reader is a fetch, as of the last probe: only a fetch asks for the groups no
 	/// subscription feeds, since a subscriber's own ranges feed it once the upstream catches up.
 	fetch: bool,
+	/// The `TrackState::fed_revision` a fetch last judged under: a group the feed stops covering
+	/// is no longer one to wait for.
+	fed_revision: u64,
 }
 
 /// A stale verdict a reader holds: the budget it was judged under, and whose judgement it is.
@@ -946,7 +949,9 @@ impl Misses {
 		// awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
 		let (bound, awaited) = state.bounded_misses(bound);
-		let reawait = self.awaited != awaited;
+		let refed = self.fetch && self.fed_revision != state.fed_revision;
+		self.fed_revision = state.fed_revision;
+		let reawait = refed || self.awaited != awaited;
 		if reawait {
 			self.awaited = awaited.clone();
 		}
@@ -2077,6 +2082,11 @@ impl TrackState {
 		if from < end {
 			for run in fed.overlapping(&(from..end)) {
 				awaited.insert(run.start.max(from)..run.end.min(end));
+			}
+			// A run the subscription gave up never arrives on it, so a fetch judges it rather
+			// than wait: a stale verdict it does not settle on is asked again.
+			for (dropped, _) in self.drops.overlapping(&(from..end)) {
+				awaited.remove(dropped.clone());
 			}
 		}
 		(end.checked_sub(1), awaited)

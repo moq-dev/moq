@@ -10,6 +10,7 @@ import { lengthLeadingOnes, parts, split } from "../util/varint.ts";
 import {
 	withPolicy as atPolicy,
 	EMPTY,
+	isEmpty,
 	liveMillis,
 	rangeBudget,
 	policyOf as rangePolicy,
@@ -589,16 +590,24 @@ function endGroup(end: WireAnchor): bigint | undefined {
 }
 
 /**
- * Whether lite-07 `ranges` read only named groups, a fetch: each one empty, or from a Position up
- * to an end, and at least one not empty. Mirrors the Rust `Subscription::exact_bounded`.
+ * How one lite-07 range, as its subscriber asked it, counts toward a fetch: `undefined` when it
+ * covers no group, else whether it names its groups, from a Position up to an end. See
+ * {@link exactRanges}.
  */
-export function exactRanges(ranges: Iterable<WireRange>): boolean {
+export function exactRange(range: WireRange): boolean | undefined {
+	if (isEmpty(requestedRange(range))) return undefined;
+	return range.start?.absolute !== undefined && range.end !== undefined;
+}
+
+/**
+ * Whether ranges {@link exactRange} classified read only named groups, a fetch: none of them
+ * other ranges, and at least one not empty. Mirrors the Rust `Subscription::exact_bounded`.
+ */
+export function exactRanges(ranges: Iterable<boolean | undefined>): boolean {
 	let any = false;
-	for (const range of ranges) {
-		if (range.end === undefined) return false;
-		if (frameEmpty(range) || endGroup(range.end) === 0n) continue;
-		if (range.start?.absolute === undefined) return false;
-		any = true;
+	for (const exact of ranges) {
+		if (exact === false) return false;
+		if (exact) any = true;
 	}
 	return any;
 }

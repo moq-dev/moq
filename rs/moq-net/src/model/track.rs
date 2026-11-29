@@ -1052,6 +1052,9 @@ pub(crate) struct TrackState {
 	// reached that no subscription feeds are misses at once, with nothing to wait for (see
 	// [`Self::nothing_arrives`] and `Misses::judge`).
 	fed: Fed,
+	// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
+	// judges it again.
+	fed_revision: u64,
 	// The route's live feed starts past a gap after everything cached, so the cache
 	// below this group is unjudgeable for readers with a finite delay budget.
 	live_floor: Option<u64>,
@@ -6585,6 +6588,7 @@ impl Producer {
 		}
 		if let Ok(mut state) = self.modify() {
 			state.fed = fed;
+			state.fed_revision += 1;
 		}
 	}
 
@@ -41456,6 +41460,41 @@ mod test {
 		fill.refuse_groups(1..2, Error::Unsupported);
 		assert_eq!(read_now(&mut reader, false), Some(Some(0)));
 		assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
+	}
+
+	/// A fetch of a group above the newest held, below the largest the upstream reported, that
+	/// the feed covers but dropped stale under a budget narrower than the fetch's, asks for it
+	/// rather than wait on a subscription that never delivers it.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_asks_a_group_its_feed_dropped_stale() {
+		let (producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		let dynamic = producer.requests();
+		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+		group
+			.write_frame(group.key_time(), bytes::Bytes::from_static(b"0"))
+			.unwrap();
+		group.finish().unwrap();
+		producer.report_largest(Position::group(2), false);
+		producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
+		producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
+		let mut fetch = producer.subscribe(Subscription {
+			history: true,
+			placed: [(0, 1)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(1),
+				end: Some(1),
+				..Default::default()
+			}])
+		});
+		assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("the stale group is asked")
+			.unwrap();
+		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
 	}
 
 	/// On a copy no subscription feeds, a bounded read takes what the cache holds in its

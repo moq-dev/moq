@@ -67,6 +67,7 @@ import {
 	type Applied,
 	type Edge,
 	encodeSubscribeResponse,
+	exactRange,
 	exactRanges,
 	groupPolicy,
 	LiveRanges,
@@ -1358,7 +1359,7 @@ export class Publisher {
 		}
 		// Parked past a bounded window's end: the peer reads this stream's end as the track's.
 		const track = hooks.parked(consumer.subscribe(subscription(ranges)));
-		if (hasRanges(this.version)) hooks.fetches(track, exactRanges(rangesOf(msg)));
+		if (hasRanges(this.version)) hooks.fetches(track, exactRanges(rangesOf(msg).map(exactRange)));
 		serving(track);
 		if (watch.revoked()) {
 			track.close();
@@ -1483,6 +1484,10 @@ export class Publisher {
 			const stopping = new Set<bigint>();
 			for (const [id, range] of asked.entries())
 				if (range.end?.absolute !== undefined && range.end.frame) stopping.add(BigInt(id));
+			// Lite-07: how each live range counts toward a fetch, as its subscriber asked it: pinning a
+			// time start to the group it resolved to leaves it no fetch.
+			const exact = new Map<bigint, boolean | undefined>();
+			for (const [id, range] of asked.entries()) exact.set(BigInt(id), exactRange(range));
 			// Lite-07: the ranges whose starts or time ends may still resolve.
 			const unpinned = new Unpinned();
 			if (hasRanges(this.version))
@@ -1584,7 +1589,9 @@ export class Publisher {
 						const at = range.start?.joined?.absolute ?? range.start?.absolute;
 						if (at !== undefined) placed.set(id, at);
 					}
-					hooks.fetches(track, exactRanges(requested.values()));
+					for (const id of retired) exact.delete(id);
+					for (const [id, range] of added) exact.set(id, exactRange(range));
+					hooks.fetches(track, exactRanges(exact.values()));
 					hooks.editSubscriber(track, {
 						retire: [...retired, ...replaced.map(([id]) => id)],
 						add,

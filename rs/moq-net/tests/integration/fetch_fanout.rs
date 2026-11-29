@@ -336,3 +336,51 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 	assert_eq!(fills, 1, "the publisher filled the group again");
 	filling.abort();
 }
+
+/// Write group `key` of `track` with one frame, as `fanned` does.
+fn write_group(track: &track::Producer, key: u64) {
+	let mut group = track.create_group(moq_net::group::Info { start: key }).unwrap();
+	group
+		.write_frame(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
+		.unwrap();
+	group.finish().unwrap();
+}
+
+/// A relay fetch waiting on a group its upstream subscription still covers asks for it once
+/// that subscription stops covering it, rather than wait on a feed that no longer brings it.
+#[kio::test]
+async fn a_waiting_fetch_is_asked_once_the_feed_drops_its_group() {
+	let fanned = fanned("moq-lite-07-wip", "moq-lite-07-wip", 0, 2).await;
+	write_group(&fanned.track, 0);
+	write_group(&fanned.track, 2);
+	let mut reader = fanned.viewers[0]
+		.track("video")
+		.unwrap()
+		.subscribe(track::Subscription::default().with_ranges([support::keys(0..=1), support::keys(2..)]))
+		.await
+		.unwrap();
+	let mut got = std::collections::BTreeSet::new();
+	while got.len() < 2 {
+		let group = kio::clock::timeout(Duration::from_secs(5), reader.recv_group())
+			.await
+			.expect("groups 0 and 2 never arrived")
+			.unwrap()
+			.unwrap();
+		got.insert(group.start);
+	}
+	assert_eq!(got, [0, 2].into());
+	// Group 1 is not written yet, so the relay's fetch of it waits on the feed covering it.
+	let remote = fanned.viewers[1].clone();
+	let fetching = kio::clock::sim::spawn(async move { fetch_whole(&remote, 1, "the fetch").await });
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	reader
+		.update(track::Subscription::default().with_ranges([support::keys(0..=0), support::keys(2..)]))
+		.unwrap();
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	write_group(&fanned.track, 1);
+	kio::clock::timeout(Duration::from_secs(5), fetching)
+		.await
+		.expect("the fetch stalled")
+		.expect("the fetch panicked");
+	drop(reader);
+}
