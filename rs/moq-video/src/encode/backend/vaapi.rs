@@ -258,8 +258,8 @@ mod tests {
 
 	use super::*;
 	use crate::decode::backend as decode_backend;
-	use crate::decode::{Codec as DecodeCodec, Config as DecodeConfig, Backend as DecodeBackend};
-	use crate::encode::{Encoder as CrateEncoder, Backend as EncodeBackend};
+	use crate::decode::{Backend as DecodeBackend, Codec as DecodeCodec, Config as DecodeConfig};
+	use crate::encode::{Backend as EncodeBackend, Encoder as CrateEncoder};
 	use crate::{FrameRate, Output, Size};
 
 	const WIDTH: u32 = 320;

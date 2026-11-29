@@ -1145,6 +1145,21 @@ mod tests {
 	use crate::encode::{Config as EncodeConfig, Encoder, Input, Options as EncodeOptions, Producer};
 	use crate::{Format, Layout};
 
+	/// A gap's span, truncated to nanoseconds, resumes on the exact tick it was measured to, for
+	/// every scale from seconds to nanoseconds and spans that leave a fraction of a nanosecond.
+	#[test]
+	fn a_gap_resumes_on_its_exact_tick() {
+		for scale in [1, 1_000, 44_100, 48_000, 90_000, 1_000_000_000] {
+			let scale = moq_net::Timescale::new(scale).unwrap();
+			let start = Timestamp::new(12_345, scale).unwrap();
+			for ticks in [0, 1, 2, 3, 1_023, 1_024, 48_000, 90_001, 1 << 40] {
+				let span = Duration::try_from(Timestamp::new(ticks, scale).unwrap()).unwrap();
+				let expected = start.checked_add(Timestamp::new(ticks, scale).unwrap()).unwrap();
+				assert_eq!(resume(start, span).unwrap(), expected, "{ticks} ticks at {scale:?}");
+			}
+		}
+	}
+
 	/// The staleness budget of `subscription`'s one live join.
 	fn live_max(subscription: &moq_net::track::Subscription) -> Option<Duration> {
 		match subscription.ranges.as_slice() {
@@ -2004,9 +2019,7 @@ mod tests {
 					let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
 					Event::Frame(frame.timestamp.as_micros().unwrap(), pcm.len(), rms)
 				}
-				Read::Gap { timestamp, duration } => {
-					Event::Gap(timestamp.as_micros().unwrap(), duration.as_micros())
-				}
+				Read::Gap { timestamp, duration } => Event::Gap(timestamp.as_micros().unwrap(), duration.as_micros()),
 				Read::End { end } => Event::End(end.as_micros().unwrap()),
 			});
 		}
@@ -2389,11 +2402,9 @@ mod tests {
 		while let Some(event) = consumer.read().await.unwrap() {
 			reads.push(match event {
 				Read::Frame(frame) => format!("frame {}", frame.timestamp.as_micros().unwrap()),
-				Read::Gap { timestamp, duration } => format!(
-					"gap {}+{}",
-					timestamp.as_micros().unwrap(),
-					duration.as_micros()
-				),
+				Read::Gap { timestamp, duration } => {
+					format!("gap {}+{}", timestamp.as_micros().unwrap(), duration.as_micros())
+				}
 				Read::End { end } => format!("end {}", end.as_micros().unwrap()),
 			});
 		}

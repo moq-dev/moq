@@ -39,7 +39,7 @@ typealias Codec = uniffi.moq.MoqVideoCodec
 typealias PixelFormat = uniffi.moq.MoqVideoPixelFormat
 
 /** The encoder backend preference. */
-typealias EncoderKind = uniffi.moq.MoqVideoEncoderKind
+typealias EncoderBackend = uniffi.moq.MoqVideoEncoderBackend
 
 /** Input, codec settings, and publication ownership for a producer. */
 typealias ProducerOptions = uniffi.moq.MoqVideoProducerOptions

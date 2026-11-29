@@ -2227,10 +2227,7 @@ fn register_verbatim<E: catalog::Catalog>(
 	// timeline track can collide), and the `VerbatimEntry` that removes this catalog
 	// entry on drop only exists once this function returns successfully, so an entry
 	// published first would be stranded.
-	let media = catalog.media_raw(
-		track,
-		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-	)?;
+	let media = catalog.media_raw(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))?;
 
 	let mut guard = catalog.edit()?;
 	let Some(mpegts) = guard.ext.mpegts_mut() else {
@@ -6282,10 +6279,8 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio),
-		);
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio));
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 			frames.push(frame);
@@ -6346,10 +6341,8 @@ pub(super) mod test {
 			.expect("a video track")
 			.clone();
 		let track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-		);
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 			frames.push(frame);
@@ -7510,10 +7503,8 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-		);
+		let mut reader =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let published = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await;
 		assert!(
 			matches!(published, Ok(Ok(Some(_)))),

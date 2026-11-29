@@ -80,7 +80,7 @@ try audio.writeFrame(packet, timestamp: Timestamp(value: 20, scale: 1_000))
 let video = try Video.Producer(
     catalog: Media.CatalogProducer(broadcast: broadcast),
     input: VideoEncoderInput(format: .rgba(), width: 1280, height: 720, framerate: Video.FrameRate(numerator: 30000, denominator: 1001)),
-    output: VideoEncoderOutput(codec: VideoCodec.h264(), kind: .auto),
+    output: VideoEncoderOutput(codec: VideoCodec.h264(), backend: .auto),
     track: "camera"
 )
 try video.write(VideoFrame(timestamp: pts, data: rgba))

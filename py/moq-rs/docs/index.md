@@ -233,7 +233,7 @@ Rust side ([`moq-ffi`](https://crates.io/crates/moq-ffi)).
    video.FrameRate
    VideoEncoderInput
    VideoEncoderOutput
-   VideoEncoderKind
+   VideoEncoderBackend
    media.Dimensions
    media.Audio
    AudioCodec

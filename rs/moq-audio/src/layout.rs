@@ -113,7 +113,6 @@ impl Layout {
 			],
 		})
 	}
-
 }
 
 #[cfg(test)]
@@ -137,7 +136,10 @@ mod tests {
 			assert_eq!(layout.channels(), count);
 		}
 
-		assert_eq!(Layout::from_channels(9).unwrap(), Layout::Discrete(9.try_into().unwrap()));
+		assert_eq!(
+			Layout::from_channels(9).unwrap(),
+			Layout::Discrete(9.try_into().unwrap())
+		);
 		assert!(Layout::from_channels(0).is_err());
 	}
 

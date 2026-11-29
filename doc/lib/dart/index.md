@@ -97,7 +97,7 @@ final encoder = video.Producer(
     ),
     output: video.EncoderOutput(
       codec: video.Codec.h264(),
-      kind: video.AutoEncoder(),
+      backend: video.AutoEncoder(),
     ),
     track: 'camera',
   ),

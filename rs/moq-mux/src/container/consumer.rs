@@ -1942,10 +1942,7 @@ mod tests {
 
 		/// A reader of the copy at `delay`.
 		async fn reader(&self, delay: Delay) -> Consumer<Wire> {
-			Consumer::new(
-				self.subscribe(delay).await,
-				Wire::legacy(crate::container::Kind::Data),
-			)
+			Consumer::new(self.subscribe(delay).await, Wire::legacy(crate::container::Kind::Data))
 		}
 	}
 
@@ -2122,10 +2119,7 @@ mod tests {
 	/// Both layers enforce the same budget, and normally should: the transport skipping
 	/// a group the consumer was going to skip anyway just saves the bandwidth. These
 	/// tests are the exception, since they are about the consumer's half of it.
-	fn container_max_delay_only(
-		track: moq_net::track::Subscriber,
-		max_delay: std::time::Duration,
-	) -> Consumer<Wire> {
+	fn container_max_delay_only(track: moq_net::track::Subscriber, max_delay: std::time::Duration) -> Consumer<Wire> {
 		let control = track.control();
 		let mut consumer = Consumer::new(track, Wire::legacy(crate::container::Kind::Data));
 		consumer.set_delay(Delay {
@@ -2197,11 +2191,9 @@ mod tests {
 		while let Some(read) = consumer.read().await.unwrap() {
 			items.push(match read {
 				Read::Frame { frame, .. } => frame.timestamp.as_micros().unwrap().to_string(),
-				Read::Gap { timestamp, duration } => format!(
-					"gap {}+{}",
-					timestamp.as_micros().unwrap(),
-					duration.as_micros()
-				),
+				Read::Gap { timestamp, duration } => {
+					format!("gap {}+{}", timestamp.as_micros().unwrap(), duration.as_micros())
+				}
 				Read::End { end, .. } => format!("end {}", end.as_micros().unwrap()),
 			});
 		}
@@ -3307,10 +3299,7 @@ mod tests {
 				keyframe: false,
 				duration: None,
 			};
-			Wire::try_from(&config)
-				.unwrap()
-				.write(&mut group, &[packet])
-				.unwrap();
+			Wire::try_from(&config).unwrap().write(&mut group, &[packet]).unwrap();
 			group.finish().unwrap();
 		}
 		let _track = track.finish().unwrap();
@@ -3336,10 +3325,7 @@ mod tests {
 					keyframe: at == start,
 					duration: None,
 				};
-				Wire::try_from(&config)
-					.unwrap()
-					.write(&mut group, &[packet])
-					.unwrap();
+				Wire::try_from(&config).unwrap().write(&mut group, &[packet]).unwrap();
 			}
 			group.finish().unwrap();
 		}

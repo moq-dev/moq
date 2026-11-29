@@ -315,10 +315,7 @@ impl<E: super::Catalog> Passthrough<E> {
 		let measured = mpegts.mux_rate;
 		catalog.count_ext_tracks(|ext: &mut E| ext.mpegts_mut().is_some_and(|mpegts| mpegts.has_track()));
 		let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
-		let media = catalog.media_raw(
-			track,
-			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-		)?;
+		let media = catalog.media_raw(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))?;
 		Ok(Self {
 			shift: catalog.timebase(),
 			catalog,

@@ -2023,8 +2023,8 @@ mod tests {
 		let frame = |color: Color, micros| {
 			let i420 = moq_video::I420::new(size, vec![128; size.pixels() as usize * 3 / 2]).unwrap();
 			moq_video::Frame::new(
-				moq_video::Surface::I420(i420.with_color(color)),
 				moq_net::Timestamp::from_micros(micros).unwrap(),
+				moq_video::Surface::I420(i420.with_color(color)),
 			)
 		};
 		let pq = Color {
@@ -2068,8 +2068,8 @@ mod tests {
 		let hd = moq_video::Size::new(1280, 720);
 		let i420 = moq_video::I420::new(hd, vec![128; hd.pixels() as usize * 3 / 2]).unwrap();
 		let frame = moq_video::Frame::new(
-			moq_video::Surface::I420(i420),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			moq_video::Surface::I420(i420),
 		);
 
 		let mut encoder = Encoder::default();

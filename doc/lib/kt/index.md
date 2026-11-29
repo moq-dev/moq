@@ -86,7 +86,7 @@ Moq.connect("https://relay.example.com").use { moq ->
     val video = dev.moq.video.Producer(
         CatalogProducer(broadcast),
         dev.moq.video.ProducerOptions(input = VideoEncoderInput(format = VideoPixelFormat.rgba(), width = 1280u, height = 720u, framerate = dev.moq.video.FrameRate(30000u, 1001u)),
-        output = VideoEncoderOutput(codec = VideoCodec.h264(), bitrate = null, join = null, kind = autoEncoder), track = "camera"),
+        output = VideoEncoderOutput(codec = VideoCodec.h264(), bitrate = null, join = null, backend = autoEncoder), track = "camera"),
     )
     video.write(VideoFrame(timestamp = pts, data = rgba))
     route.announce() // the route mints its own identity: route.identity()

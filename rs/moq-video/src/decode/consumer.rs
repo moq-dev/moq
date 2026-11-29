@@ -587,7 +587,7 @@ mod tests {
 	use super::*;
 	use crate::decode::Backend;
 	use crate::decode::backend::probe;
-	use crate::encode::{Config as EncodeConfig, Encoder, Backend as EncodeBackend, Publisher as EncodePublisher};
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder, Publisher as EncodePublisher};
 	use moq_mux::container::Container as _;
 
 	#[tokio::test]
@@ -888,6 +888,97 @@ mod tests {
 			.unwrap()
 			.expect("the waiting read's picture");
 		assert_eq!(frame.timestamp, Timestamp::from_micros(0).unwrap());
+	}
+
+	/// A moved max delay reaches the subscription, clamped to the max age, and one moved while a
+	/// read holds the reader waits for that read to hand it back.
+	#[tokio::test]
+	async fn a_moved_max_delay_reaches_the_subscription() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track(
+				"video",
+				hang::container::track_info(hang::catalog::PRIORITY.video)
+					.with_max_age(std::time::Duration::from_secs(5)),
+			)
+			.unwrap();
+		let published = track.clone();
+		let mut producer = moq_mux::container::Producer::new(
+			track,
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
+		);
+		let catalog = VideoConfig::new(hang::catalog::H264 {
+			inline: true,
+			profile: 0x42,
+			constraints: 0,
+			level: 30,
+		});
+		let options = Options {
+			decoder: Config {
+				backend: Backend::Named(probe::BUFFERED_NAME.into()),
+				..Config::new()
+			},
+			delay: Delay {
+				max: Some(std::time::Duration::from_millis(500)),
+				..Delay::default()
+			},
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "video", options)
+			.await
+			.unwrap();
+		let live_max = || match published.subscription().unwrap().ranges[..] {
+			[
+				moq_net::track::Range {
+					start: moq_net::track::Start::Live { max, .. },
+					..
+				},
+			] => max,
+			ref ranges => panic!("expected one live join, got {ranges:?}"),
+		};
+		assert_eq!(consumer.max_delay(), std::time::Duration::from_millis(500));
+
+		consumer.set_max_delay(std::time::Duration::from_secs(2));
+		assert_eq!(consumer.max_delay(), std::time::Duration::from_secs(2));
+		assert_eq!(consumer.options().delay.max, Some(std::time::Duration::from_secs(2)));
+		assert_eq!(live_max(), Some(std::time::Duration::from_secs(2)));
+
+		consumer.set_max_delay(std::time::Duration::from_secs(9));
+		assert_eq!(
+			consumer.max_delay(),
+			std::time::Duration::from_secs(5),
+			"past the max age"
+		);
+
+		// Park a read on the empty track, so the reader is held by the read in flight.
+		{
+			let read = consumer.read();
+			tokio::pin!(read);
+			assert!(futures::poll!(read.as_mut()).is_pending());
+		}
+		consumer.set_max_delay(std::time::Duration::from_secs(3));
+		assert_eq!(
+			live_max(),
+			Some(std::time::Duration::from_secs(9)),
+			"retuned under a read in flight"
+		);
+
+		producer
+			.write(moq_mux::container::Frame {
+				timestamp: Timestamp::from_micros(0).unwrap(),
+				decode: None,
+				duration: None,
+				payload: Bytes::from_static(b"access unit"),
+				keyframe: true,
+			})
+			.unwrap();
+		let _finished = producer.finish().unwrap();
+		consumer
+			.next_frame()
+			.await
+			.unwrap()
+			.expect("the waiting read's picture");
+		assert_eq!(live_max(), Some(std::time::Duration::from_secs(3)));
 	}
 
 	/// A read the container's error ends lets go of the subscription, so the handle kept for
@@ -1336,11 +1427,7 @@ mod tests {
 			reads.push(match consumer.read().await.unwrap() {
 				Some(Read::Frame(frame)) => format!("frame {}", frame.timestamp.as_micros().unwrap()),
 				Some(Read::Gap { timestamp, duration }) => {
-					format!(
-						"gap {}+{}",
-						timestamp.as_micros().unwrap(),
-						duration.as_micros()
-					)
+					format!("gap {}+{}", timestamp.as_micros().unwrap(), duration.as_micros())
 				}
 				Some(Read::End { end }) => format!("end {}", end.as_micros().unwrap()),
 				None => "none".to_string(),

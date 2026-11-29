@@ -96,7 +96,7 @@ batch completion time including one final readback, not end-to-end latency.
 ## Encode
 
 The codec is chosen via `encode::Codec`. Backends are tried in order (hardware
-first, then software) and the first that opens wins; `encode::Kind` narrows the
+first, then software) and the first that opens wins; `encode::Backend` narrows the
 choice (`Auto` / `Hardware` / `Software` / a named backend).
 
 | Codec | Software | macOS | Windows | Linux | Android |

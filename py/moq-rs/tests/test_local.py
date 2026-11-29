@@ -565,7 +565,7 @@ async def test_native_encoders_serve_a_renewal():
     )
     h264 = moq.VideoEncoderOutput(
         codec=moq.VideoCodec.h264(),
-        kind=cast(moq.VideoEncoderKind, moq.VideoEncoderKind.SOFTWARE()),
+        backend=cast(moq.VideoEncoderBackend, moq.VideoEncoderBackend.SOFTWARE()),
     )
     video = moq.video.Producer(catalog, camera, h264, track="camera")
     late = await broadcast.consume().subscribe_track("camera")
@@ -1802,7 +1802,7 @@ def test_video_encoder_submits_and_receives():
         ),
         moq.video.EncoderOutput(
             codec=moq.video.Codec.h264(),
-            kind=cast(moq.video.EncoderKind, moq.video.EncoderKind.SOFTWARE()),
+            backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.SOFTWARE()),
         ),
     )
     packets: list[moq.video.Packet] = []
@@ -1844,7 +1844,7 @@ def test_video_namespace_names_its_configuration_types():
     codec = moq.video.Codec.h264()
     output = moq.video.EncoderOutput(
         codec=codec,
-        kind=cast(moq.video.EncoderKind, moq.video.EncoderKind.AUTO()),
+        backend=cast(moq.video.EncoderBackend, moq.video.EncoderBackend.AUTO()),
     )
     assert output.codec is codec
     assert isinstance(codec, moq.VideoCodec)
@@ -1944,7 +1944,7 @@ async def test_decode_video_frame():
         # what makes the variant typecheck.
         moq.VideoEncoderOutput(
             codec=moq.VideoCodec.h264(),
-            kind=cast(moq.VideoEncoderKind, moq.VideoEncoderKind.SOFTWARE()),
+            backend=cast(moq.VideoEncoderBackend, moq.VideoEncoderBackend.SOFTWARE()),
         ),
         track="camera",
     )

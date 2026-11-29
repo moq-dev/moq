@@ -54,10 +54,10 @@ from moq_ffi import (
     MoqVideoCodec as VideoCodec,
 )
 from moq_ffi import (
-    MoqVideoEncoderInput as VideoEncoderInput,
+    MoqVideoEncoderBackend as VideoEncoderBackend,
 )
 from moq_ffi import (
-    MoqVideoEncoderKind as VideoEncoderKind,
+    MoqVideoEncoderInput as VideoEncoderInput,
 )
 from moq_ffi import (
     MoqVideoEncoderOutput as VideoEncoderOutput,
@@ -121,7 +121,7 @@ __all__ = [
     "TrackRefresh",
     "VideoCodec",
     "VideoEncoderInput",
-    "VideoEncoderKind",
+    "VideoEncoderBackend",
     "VideoEncoderOutput",
     "VideoDecodedFrame",
     "VideoSurface",

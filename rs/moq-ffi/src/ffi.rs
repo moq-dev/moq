@@ -14,7 +14,6 @@ pub(crate) fn duration(duration: std::time::Duration) -> std::time::Duration {
 	duration.min(std::time::Duration::from_nanos(i64::MAX as u64))
 }
 
-
 /// A worker runtime driving I/O, timers, and background work beside host-polled calls.
 static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 

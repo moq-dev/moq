@@ -624,8 +624,8 @@ fn driver_libs_present() -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::decode::{Config as DecodeConfig, Backend as DecodeBackend};
-	use crate::encode::{Codec as EncodeCodec, Config as EncodeConfig, Encoder, Backend as EncodeBackend};
+	use crate::decode::{Backend as DecodeBackend, Config as DecodeConfig};
+	use crate::encode::{Backend as EncodeBackend, Codec as EncodeCodec, Config as EncodeConfig, Encoder};
 	use crate::frame::I420;
 
 	/// Real hardware only: skip (return) on a box without the NVIDIA driver, so

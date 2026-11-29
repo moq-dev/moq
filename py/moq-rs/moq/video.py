@@ -24,8 +24,8 @@ from .publish import TrackDemand, TrackRequest
 from .session import Allocator, Reservation
 from .subscribe import BroadcastConsumer
 from .types import VideoCodec as Codec
+from .types import VideoEncoderBackend as EncoderBackend
 from .types import VideoEncoderInput as EncoderInput
-from .types import VideoEncoderKind as EncoderKind
 from .types import VideoEncoderOutput as EncoderOutput
 from .types import VideoPixelFormat as PixelFormat
 
@@ -259,7 +259,7 @@ __all__ = [
     "DecoderOutput",
     "Encoder",
     "EncoderInput",
-    "EncoderKind",
+    "EncoderBackend",
     "EncoderOutput",
     "End",
     "Frame",

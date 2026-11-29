@@ -11705,10 +11705,7 @@ async fn export_placed(placed: Placed) -> crate::Result<Vec<Frame>> {
 			.video
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		video = Some(Producer::new(
-			track,
-			HangWire::legacy(crate::container::Kind::Video),
-		));
+		video = Some(Producer::new(track, HangWire::legacy(crate::container::Kind::Video)));
 	}
 
 	let mut aac = AudioConfig::new(AAC { profile: 2 }, 48_000, 2);

@@ -217,7 +217,7 @@ final class SmokeTests: XCTestCase {
                         input: VideoEncoderInput(
                             format: .rgba(), width: 64, height: 64,
                             framerate: Video.FrameRate(numerator: 30, denominator: 1)),
-                        output: VideoEncoderOutput(codec: VideoCodec.h264(), join: bad, kind: .software))
+                        output: VideoEncoderOutput(codec: VideoCodec.h264(), join: bad, backend: .software))
                 }, "video join \(bad)")
             assertConfig(
                 { _ = try Audio.Encoder(output: AudioEncoderOutput(codec: AudioCodec.opus(), frameDuration: bad)) },
@@ -905,7 +905,7 @@ final class SmokeTests: XCTestCase {
         let camera = VideoEncoderInput(
             format: .rgba(), width: 320, height: 240,
             framerate: Video.FrameRate(numerator: 30, denominator: 1))
-        let h264 = VideoEncoderOutput(codec: VideoCodec.h264(), kind: .software)
+        let h264 = VideoEncoderOutput(codec: VideoCodec.h264(), backend: .software)
         var video: Video.Producer? = try Video.Producer(
             catalog: catalog, input: camera, output: h264, track: "camera")
         late = try await broadcast.consume().subscribeTrack(name: "camera")
@@ -1223,7 +1223,7 @@ final class SmokeTests: XCTestCase {
             input: VideoEncoderInput(
                 format: .rgba(), width: 320, height: 240,
                 framerate: Video.FrameRate(numerator: 30000, denominator: 1001)),
-            output: VideoEncoderOutput(codec: VideoCodec.h264(), kind: .software),
+            output: VideoEncoderOutput(codec: VideoCodec.h264(), backend: .software),
             track: "camera"
         )
         try route.announce()

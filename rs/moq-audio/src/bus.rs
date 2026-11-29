@@ -2207,7 +2207,10 @@ mod tests {
 		assert!(Bus::new(config).is_err());
 
 		let (bus, _driver) = Bus::new(Config::default()).unwrap();
-		assert!(bus.live(input(48_000, Layout::Discrete(3.try_into().unwrap())), Strip::default()).is_err());
+		assert!(
+			bus.live(input(48_000, Layout::Discrete(3.try_into().unwrap())), Strip::default())
+				.is_err()
+		);
 	}
 
 	/// A NaN survives every gain, mute included, so it is refused before it can
@@ -2345,8 +2348,12 @@ mod tests {
 				.is_err()
 		);
 		assert!(
-			bus.positioned(input(48_000, Layout::Discrete(3.try_into().unwrap())), Strip::default(), Duration::ZERO)
-				.is_err()
+			bus.positioned(
+				input(48_000, Layout::Discrete(3.try_into().unwrap())),
+				Strip::default(),
+				Duration::ZERO
+			)
+			.is_err()
 		);
 
 		let (mut channel, strip) = positioned(&bus, Layout::Mono);

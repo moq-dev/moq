@@ -1066,7 +1066,7 @@ mod tests {
 			if i == 0 {
 				encoder.cut().unwrap();
 			}
-			let frame = Frame::new(Surface::PixelBuffer(nv12_surface(320, 240)), at(i));
+			let frame = Frame::new(at(i), Surface::PixelBuffer(nv12_surface(320, 240)));
 			frames.extend(encoder.encode_all(&frame).unwrap());
 		}
 		frames.extend(encoder.flush_all().unwrap());
@@ -1092,7 +1092,7 @@ mod tests {
 		let mut encoder = Encoder::new(&config).unwrap();
 
 		encoder.cut().unwrap();
-		let frame = Frame::new(Surface::PixelBuffer(nv12_surface(320, 240)), at(0));
+		let frame = Frame::new(at(0), Surface::PixelBuffer(nv12_surface(320, 240)));
 		let mut frames = encoder.encode_all(&frame).unwrap();
 		frames.extend(encoder.flush_all().unwrap());
 
@@ -2029,7 +2029,7 @@ mod tests {
 			let surface = crate::frame::Surface::rgba(&rgba, size).unwrap();
 			encoder.cut().unwrap();
 			let frames = encoder
-				.encode_all(&Frame::new(surface, moq_net::Timestamp::from_micros(0).unwrap()))
+				.encode_all(&Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), surface))
 				.unwrap();
 
 			let keyframe = frames.first().expect("a keyframe");
@@ -2244,7 +2244,7 @@ mod tests {
 			let source = d3d11::upload_bgra(&device, size, &pixels);
 			for backend in ["mediafoundation", "openh264"] {
 				let texture = d3d11::Texture::capture(&device, &source, size).expect("BGRA to NV12");
-				let frame = Frame::new(Surface::Texture(texture), moq_net::Timestamp::from_micros(0).unwrap());
+				let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::Texture(texture));
 				let config = Config {
 					backend: Backend::Named(backend.into()),
 					color: frame.surface.color(),

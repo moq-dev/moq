@@ -526,7 +526,7 @@ mod tests {
 	use moq_net::Timestamp;
 
 	use super::backend::{self, Codec, probe};
-	use crate::encode::{Config as EncodeConfig, Encoder, Backend as EncodeBackend};
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
 	use crate::frame::I420;
 	use crate::{Frame, Surface};
 
@@ -839,8 +839,11 @@ mod tests {
 		};
 		assert!(sample.keyframe);
 
-		let decoder =
-			super::Decoder::new(config, &decode_config(super::Backend::Named(probe::BUFFERED_NAME.into()))).unwrap();
+		let decoder = super::Decoder::new(
+			config,
+			&decode_config(super::Backend::Named(probe::BUFFERED_NAME.into())),
+		)
+		.unwrap();
 		let access_unit = decoder
 			.conversion
 			.access_unit(&sample.payload, sample.keyframe)
@@ -1428,8 +1431,11 @@ mod tests {
 				return;
 			}
 		};
-		let decoder = backend::open(&Codec::H265.into(), &decode_config(super::Backend::Named("vaapi".into())))
-			.expect("a VA-API H.265 decoder beside the encoder");
+		let decoder = backend::open(
+			&Codec::H265.into(),
+			&decode_config(super::Backend::Named("vaapi".into())),
+		)
+		.expect("a VA-API H.265 decoder beside the encoder");
 		round_trip(encoder, decoder, "vaapi");
 	}
 

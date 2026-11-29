@@ -78,17 +78,17 @@ type (
 	VideoEncoderOutput = ffi.MoqVideoEncoderOutput
 	// VideoFrame is one raw video frame: pixels in the configured layout plus a presentation Timestamp.
 	VideoFrame = ffi.MoqVideoFrame
-	// VideoEncoderKind selects the encoder implementation. Build one with
+	// VideoEncoderBackend selects the encoder implementation. Build one with
 	// AutoEncoder, HardwareEncoder, SoftwareEncoder, or NamedEncoder.
-	VideoEncoderKind = ffi.MoqVideoEncoderKind
-	// VideoEncoderKindAuto is the automatic variant of VideoEncoderKind; build one with AutoEncoder.
-	VideoEncoderKindAuto = ffi.MoqVideoEncoderKindAuto
-	// VideoEncoderKindHardware is the hardware-only variant of VideoEncoderKind; build one with HardwareEncoder.
-	VideoEncoderKindHardware = ffi.MoqVideoEncoderKindHardware
-	// VideoEncoderKindSoftware is the software-only variant of VideoEncoderKind; build one with SoftwareEncoder.
-	VideoEncoderKindSoftware = ffi.MoqVideoEncoderKindSoftware
-	// VideoEncoderKindNamed is the specific-backend variant of VideoEncoderKind; build one with NamedEncoder.
-	VideoEncoderKindNamed = ffi.MoqVideoEncoderKindNamed
+	VideoEncoderBackend = ffi.MoqVideoEncoderBackend
+	// VideoEncoderBackendAuto is the automatic variant of VideoEncoderBackend; build one with AutoEncoder.
+	VideoEncoderBackendAuto = ffi.MoqVideoEncoderBackendAuto
+	// VideoEncoderBackendHardware is the hardware-only variant of VideoEncoderBackend; build one with HardwareEncoder.
+	VideoEncoderBackendHardware = ffi.MoqVideoEncoderBackendHardware
+	// VideoEncoderBackendSoftware is the software-only variant of VideoEncoderBackend; build one with SoftwareEncoder.
+	VideoEncoderBackendSoftware = ffi.MoqVideoEncoderBackendSoftware
+	// VideoEncoderBackendNamed is the specific-backend variant of VideoEncoderBackend; build one with NamedEncoder.
+	VideoEncoderBackendNamed = ffi.MoqVideoEncoderBackendNamed
 )
 
 // OpusAudioCodec selects Opus (RFC 6716) for an audio encoder.
@@ -124,26 +124,26 @@ func H265VideoCodec() *VideoCodec {
 }
 
 // AutoEncoder prefers a platform hardware encoder, falling back to software.
-func AutoEncoder() VideoEncoderKind {
-	return VideoEncoderKindAuto{}
+func AutoEncoder() VideoEncoderBackend {
+	return VideoEncoderBackendAuto{}
 }
 
 // HardwareEncoder requires a hardware encoder, failing if none is available.
-func HardwareEncoder() VideoEncoderKind {
-	return VideoEncoderKindHardware{}
+func HardwareEncoder() VideoEncoderBackend {
+	return VideoEncoderBackendHardware{}
 }
 
 // SoftwareEncoder requires the software encoder (openh264, H.264 only).
-func SoftwareEncoder() VideoEncoderKind {
-	return VideoEncoderKindSoftware{}
+func SoftwareEncoder() VideoEncoderBackend {
+	return VideoEncoderBackendSoftware{}
 }
 
 // NamedEncoder selects a specific backend these bindings compile:
 // "videotoolbox" (macOS, iOS), "mediafoundation" (Windows), or "openh264"
 // (software, everywhere). Naming one this build lacks fails with a no-encoder
 // error.
-func NamedEncoder(name string) VideoEncoderKind {
-	return VideoEncoderKindNamed{Name: name}
+func NamedEncoder(name string) VideoEncoderBackend {
+	return VideoEncoderBackendNamed{Name: name}
 }
 
 // Order values: which group comes first, as the publisher sends them and RecvGroup returns

@@ -445,7 +445,6 @@ pub(crate) struct Remix {
 
 impl Remix {
 	pub(crate) fn new(input: Layout, output: Layout) -> Result<Self, Error> {
-
 		let (inputs, outputs) = (input.channels() as usize, output.channels() as usize);
 		// Dropping speaker positions is always safe; inventing them is not.
 		let unchanged = input == output || matches!(output, Layout::Discrete(count) if count.get() as usize == inputs);
@@ -983,11 +982,21 @@ mod tests {
 		}
 
 		assert_eq!(
-			remix(&[1.0, 2.0, 3.0], Layout::Discrete(3.try_into().unwrap()), Layout::Discrete(3.try_into().unwrap())).unwrap(),
+			remix(
+				&[1.0, 2.0, 3.0],
+				Layout::Discrete(3.try_into().unwrap()),
+				Layout::Discrete(3.try_into().unwrap())
+			)
+			.unwrap(),
 			[1.0, 2.0, 3.0]
 		);
 		assert_eq!(
-			remix(&[1.0, 2.0, 3.0], Layout::TwoPointOne, Layout::Discrete(3.try_into().unwrap())).unwrap(),
+			remix(
+				&[1.0, 2.0, 3.0],
+				Layout::TwoPointOne,
+				Layout::Discrete(3.try_into().unwrap())
+			)
+			.unwrap(),
 			[1.0, 2.0, 3.0]
 		);
 		assert!(Remix::new(Layout::Discrete(3.try_into().unwrap()), Layout::TwoPointOne).is_err());

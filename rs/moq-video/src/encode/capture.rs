@@ -1461,10 +1461,7 @@ mod tests {
 		}
 
 		/// Read the next frame not already in `seen`: a resubscription replays retained groups first.
-		async fn read_new(
-			track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
-			seen: &[u64],
-		) -> u64 {
+		async fn read_new(track: &mut moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>, seen: &[u64]) -> u64 {
 			loop {
 				let timestamp = read(track).await;
 				if !seen.contains(&timestamp) {

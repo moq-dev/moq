@@ -27,6 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [**breaking**] `encode::Kind` and `decode::Kind` are now `encode::Backend` and `decode::Backend`, as in `moq-audio`, and the `encode::Config`, `decode::Config`, and `encode::Capture` field `kind` is now `backend`.
+- [**breaking**] `Error::Render` and `Error::Codec` carry the message as a `String`, and `Error` no longer converts from `anyhow::Error`, so `anyhow` is out of the public API.
+- [**breaking**] `decode::Read` and its `Gap` and `End` variants are `#[non_exhaustive]`, and `Read::Gap::duration` is a `std::time::Duration`.
+- [**breaking**] `Frame::new` takes `(timestamp, surface)` and `encode::Encoded::new` takes `(timestamp, payload, keyframe)`, in field order.
+- `decode::Consumer::options`, `max_delay`, and `set_max_delay` match `moq_audio::decode::Consumer`: a player moves the subscription's max delay mid-stream.
 - The ScreenCast portal grant now lasts until the user revokes it (`PersistMode::ExplicitlyRevoked`) instead of ending with the process, so a persisted restore token can skip the picker in a later process on a compositor that keeps grants.
 - With the `pipewire` feature, `capture::cameras()` lists a webcam that a PipeWire node fronts as `pipewire:<node name>`, ahead of the V4L2 devices, instead of as `/dev/videoN`, since PipeWire shares the camera while V4L2 holds it exclusively. A `/dev/videoN` id still opens V4L2.
 - With the `pipewire` feature, `Source::Camera(None)` opens PipeWire's default camera outside a sandbox when PipeWire lists a camera, and `/dev/video0` otherwise.

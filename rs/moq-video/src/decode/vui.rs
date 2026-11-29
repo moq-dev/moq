@@ -180,7 +180,7 @@ mod tests {
 	#[test]
 	#[cfg(feature = "openh264")]
 	fn disagreeing_sps_clear_the_label() {
-		use crate::encode::{Config, Encoder, Backend};
+		use crate::encode::{Backend, Config, Encoder};
 		use crate::{Frame, I420, Surface};
 
 		let size = Size::new(64, 64);

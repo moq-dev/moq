@@ -328,7 +328,7 @@ typealias VideoEncoderInput = uniffi.moq.MoqVideoEncoderInput
 typealias VideoEncoderOutput = uniffi.moq.MoqVideoEncoderOutput
 
 /** Which encoder implementation to use: automatic, hardware, software, or one named backend. */
-typealias VideoEncoderKind = uniffi.moq.MoqVideoEncoderKind
+typealias VideoEncoderBackend = uniffi.moq.MoqVideoEncoderBackend
 
 /** Divides one connection's send estimate among the tracks sharing it. */
 typealias Allocator = uniffi.moq.MoqAllocator

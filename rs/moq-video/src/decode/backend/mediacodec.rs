@@ -600,7 +600,7 @@ mod tests {
 	#[test]
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn decodes_what_the_encoder_produced() {
-		use crate::encode::{Config as EncodeConfig, Backend as EncodeBackend};
+		use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig};
 
 		let size = crate::Size::new(320, 240);
 		let mut config = EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());

@@ -862,7 +862,11 @@ mod tests {
 			assert!(matches!(err, Err(Error::Unsupported(_))), "{layout:?}");
 		}
 
-		for layout in [Layout::TwoPointOne, Layout::Quad, Layout::Discrete(3.try_into().unwrap())] {
+		for layout in [
+			Layout::TwoPointOne,
+			Layout::Quad,
+			Layout::Discrete(3.try_into().unwrap()),
+		] {
 			let mut enc = Encoder::new(&Config {
 				codec: Codec::Pcm,
 				..Config::new(48_000, layout)

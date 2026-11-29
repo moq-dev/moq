@@ -498,7 +498,7 @@ mod tests {
 			}
 			self.decoded.lock().unwrap().push((frame.timestamp, Instant::now()));
 			let surface = moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?;
-			self.held.push(moq_video::Frame::new(surface, frame.timestamp));
+			self.held.push(moq_video::Frame::new(frame.timestamp, surface));
 			self.held.sort_by(|a, b| a.timestamp.partial_cmp(&b.timestamp).unwrap());
 			let bumped = self.held.len().saturating_sub(self.depth);
 			self.ready.extend(self.held.drain(..bumped));

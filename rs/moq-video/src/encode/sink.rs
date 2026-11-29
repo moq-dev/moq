@@ -357,7 +357,7 @@ mod tests {
 	use std::thread::ThreadId;
 
 	use super::super::backend::probe;
-	use super::super::{Codec, Backend};
+	use super::super::{Backend, Codec};
 	use super::*;
 	use crate::{I420, Surface};
 

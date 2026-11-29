@@ -1432,7 +1432,7 @@ mod tests {
 			let surface = pooled(size, rgba);
 			assert!(matches!(surface, crate::Surface::PixelBuffer(_)));
 			let texture = renderer
-				.render(&Frame::new(surface, Timestamp::ZERO))
+				.render(&Frame::new(Timestamp::ZERO, surface))
 				.unwrap_or_else(|err| panic!("round {round}: {err}"));
 
 			let pixels = readback(&device, &queue, &texture).await;
@@ -1467,7 +1467,7 @@ mod tests {
 
 		let mut renderer = Renderer::new(&device, &queue, config).expect("a renderer");
 		let texture = renderer
-			.render(&Frame::new(surface, Timestamp::ZERO))
+			.render(&Frame::new(Timestamp::ZERO, surface))
 			.expect("the Metal import");
 
 		let imported = readback(&device, &queue, &texture).await;

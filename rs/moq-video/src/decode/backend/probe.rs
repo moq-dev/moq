@@ -289,8 +289,8 @@ impl Native {
 				unreachable!("the probe builds CPU pictures");
 			};
 			Frame::new(
-				Surface::PixelBuffer(crate::frame::apple::nv12_surface(&i420)),
 				frame.timestamp,
+				Surface::PixelBuffer(crate::frame::apple::nv12_surface(&i420)),
 			)
 		};
 		Ok(frame)

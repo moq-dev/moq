@@ -52,11 +52,8 @@ mod x11;
 mod pipewire;
 
 /// System-picked screen or window selection and its restore grant.
-#[cfg(all(target_os = "linux", feature = "pipewire"))]
+#[cfg(any(all(target_os = "linux", feature = "pipewire"), test))]
 pub mod portal;
-// Built for its tests everywhere else, but no public API there.
-#[cfg(all(test, not(all(target_os = "linux", feature = "pipewire"))))]
-mod portal;
 
 // Native Media Foundation camera capture on Windows.
 #[cfg(target_os = "windows")]

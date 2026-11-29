@@ -1733,10 +1733,8 @@ mod tests {
 		let mut import = Track::video(request, catalog.reserve(), VideoInit::new(VideoFormat::Hvc1, hvcc)).unwrap();
 
 		let track = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut media = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-		);
+		let mut media =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 
 		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
 		let mut au = Vec::new();
@@ -1796,10 +1794,8 @@ mod tests {
 	/// Subscribe to `name` and read its first frame.
 	async fn first_frame(consumer: &moq_net::broadcast::Consumer, name: &str) -> crate::container::Frame {
 		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut media = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-		);
+		let mut media =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		kio::clock::timeout(Duration::from_secs(1), media.read_frame())
 			.await
 			.expect("a frame")

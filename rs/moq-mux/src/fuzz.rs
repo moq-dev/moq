@@ -15,7 +15,7 @@ use std::task::Poll;
 use bytes::Bytes;
 
 pub use crate::allocation::{Counting, Usage, measure};
-use crate::import::{ContainerFormat, Demuxer, ContainerInit, TrackStream, VideoFormat, VideoInit};
+use crate::import::{ContainerFormat, ContainerInit, Demuxer, TrackStream, VideoFormat, VideoInit};
 
 /// One fuzz target body: it returns whether the input was accepted, which is what [`seeds`] is
 /// checked against.

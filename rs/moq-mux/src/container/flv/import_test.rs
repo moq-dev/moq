@@ -140,10 +140,8 @@ async fn import_emits_frames() {
 		)
 		.await
 		.unwrap();
-	let mut decoder = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-	);
+	let mut decoder =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = decoder.read_frame().await.unwrap().expect("a video frame");
 	assert!(frame.keyframe);
 	// The payload is the length-prefixed NALU, carried through verbatim.
@@ -166,10 +164,8 @@ async fn public_container_preserves_loc_for_flv() {
 	assert_eq!(config.container, hang::catalog::Container::Loc);
 
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut media = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Wire::loc(crate::container::Kind::Data),
-	);
+	let mut media =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::loc(crate::container::Kind::Data));
 	let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 		.await
 		.unwrap()
@@ -635,10 +631,8 @@ async fn config_churn_keeps_flat_state() {
 	drop(importer);
 
 	for (track, label) in [(replaced, "replaced"), (live, "dropped")] {
-		let mut track = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-		);
+		let mut track =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		let frame = track.read_frame().await.unwrap();
 		assert_eq!(frame.expect(label).payload.as_ref(), &NALU, "{label}");
 		assert!(track.read_frame().await.unwrap().is_none(), "the {label} track ends");
@@ -685,10 +679,8 @@ async fn import_enhanced_av1() {
 		)
 		.await
 		.unwrap();
-	let mut decoder = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-	);
+	let mut decoder =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = decoder.read_frame().await.unwrap().expect("an AV1 frame");
 	assert!(frame.keyframe);
 	assert_eq!(frame.payload.as_ref(), payload);
@@ -826,10 +818,8 @@ async fn import_reports_negative_pts_and_can_resume() {
 		)
 		.await
 		.unwrap();
-	let mut decoder = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-	);
+	let mut decoder =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = decoder.read_frame().await.unwrap().expect("the good frame");
 	assert_eq!(frame.timestamp.as_millis().unwrap(), 10);
 }
@@ -873,10 +863,8 @@ async fn import_enhanced_hvc1_applies_composition_time() {
 		)
 		.await
 		.unwrap();
-	let mut decoder = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-	);
+	let mut decoder =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = decoder.read_frame().await.unwrap().expect("a video frame");
 	assert_eq!(frame.timestamp.as_millis().unwrap(), 17);
 }

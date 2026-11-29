@@ -2174,8 +2174,8 @@ mod tests {
 		impl super::super::video::Decoder for Passthrough {
 			async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
 				self.0 = Some(moq_video::Frame::new(
-					moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?,
 					frame.timestamp,
+					moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?,
 				));
 				Ok(())
 			}
@@ -2311,8 +2311,8 @@ mod tests {
 		impl super::super::video::Decoder for Buffered {
 			async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
 				self.0.push(moq_video::Frame::new(
-					moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?,
 					frame.timestamp,
+					moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?,
 				));
 				self.0.sort_by(|a, b| a.timestamp.partial_cmp(&b.timestamp).unwrap());
 				let ready = self.0.len().saturating_sub(2);
@@ -2651,8 +2651,8 @@ mod tests {
 		impl super::super::video::Decoder for Passthrough {
 			async fn decode(&mut self, frame: moq_mux::container::Frame) -> anyhow::Result<()> {
 				self.0 = Some(moq_video::Frame::new(
-					moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?,
 					frame.timestamp,
+					moq_video::Surface::rgba(&[128; 16 * 16 * 4], moq_video::Size::new(16, 16))?,
 				));
 				Ok(())
 			}
@@ -3607,7 +3607,7 @@ mod tests {
 		let mut encoder = moq_video::encode::Encoder::new(&config).unwrap();
 		for index in 0..=60 {
 			let surface = moq_video::Surface::rgba(&vec![128; 64 * 64 * 4], moq_video::Size::new(64, 64)).unwrap();
-			let frame = moq_video::Frame::new(surface, moq_net::Timestamp::from_millis(index * 33).unwrap());
+			let frame = moq_video::Frame::new(moq_net::Timestamp::from_millis(index * 33).unwrap(), surface);
 			encoder.encode(&frame).unwrap();
 			while let Some(encoded) = encoder.receive().unwrap() {
 				producer

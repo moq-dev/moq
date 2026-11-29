@@ -52,7 +52,7 @@ public typealias VideoPixelFormat = MoqFFI.MoqVideoPixelFormat
 public typealias VideoCodec = MoqFFI.MoqVideoCodec
 /// Which encoder implementation to use: automatic, hardware, software, or one
 /// named backend.
-public typealias VideoEncoderKind = MoqFFI.MoqVideoEncoderKind
+public typealias VideoEncoderBackend = MoqFFI.MoqVideoEncoderBackend
 /// A datagram payload with its own sequence and timestamp.
 public typealias Datagram = MoqFFI.MoqDatagram
 /// Names one continuous stream at a path: `Identity.parse(text:)` names one, only a session mints

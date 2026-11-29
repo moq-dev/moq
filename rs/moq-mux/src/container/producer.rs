@@ -1685,10 +1685,7 @@ mod tests {
 	#[test]
 	fn a_streamed_reordered_frame_is_raised_or_refused() {
 		use crate::container::Kind;
-		for (container, raised) in [
-			(Wire::legacy(Kind::Video), true),
-			(Wire::raw(Kind::Video), false),
-		] {
+		for (container, raised) in [(Wire::legacy(Kind::Video), true), (Wire::raw(Kind::Video), false)] {
 			let track = track_producer("video", hang::container::track_info(hang::catalog::PRIORITY.video));
 			let mut producer = Producer::new(track, container);
 			let stream = |producer: &mut Producer<Wire>, at: u64, keyframe: bool| {
@@ -3115,8 +3112,7 @@ mod tests {
 		producer.write(frame(1_050_000, true)).unwrap();
 		let _finished = producer.finish().unwrap();
 
-		let mut consumer =
-			crate::container::Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Video));
+		let mut consumer = crate::container::Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Video));
 		let mut timestamps = Vec::new();
 		while let Some(frame) = consumer.read_frame().await.unwrap() {
 			timestamps.push(frame.timestamp.as_micros().unwrap());

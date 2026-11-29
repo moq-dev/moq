@@ -669,7 +669,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	#[cfg(feature = "openh264")]
 	async fn repeats_reach_an_active_subscriber() {
-		use crate::encode::{Config, Encoder, Backend, Publisher};
+		use crate::encode::{Backend, Config, Encoder, Publisher};
 
 		let chan = FrameChannel::repeating(std::time::Duration::from_millis(20));
 		chan.push(Surface::I420(I420 {

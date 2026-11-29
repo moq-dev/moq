@@ -160,7 +160,7 @@ async fn encoder_thread(
 		};
 		// A frame of the configured size only fails to encode or publish once the codec or the
 		// track is gone, which is terminal: stop rather than flooding logs every frame.
-		if let Err(e) = producer.write(moq_video::Frame::new(surface, ts)).await {
+		if let Err(e) = producer.write(moq_video::Frame::new(ts, surface)).await {
 			tracing::error!(error = %e, "video encode failed; stopping encoder");
 			// Subscribers see the cause rather than an unfinished track's `Dropped`.
 			producer.abort(moq_net::Error::Transport(e.to_string()));

@@ -500,7 +500,7 @@ fn frame(samples: &[f32], timestamp_us: u64) -> Result<Frame, Error> {
 	for sample in samples {
 		bytes.extend_from_slice(&sample.to_le_bytes());
 	}
-	Ok(Frame::new(bytes.into(), moq_net::Timestamp::from_micros(timestamp_us)?))
+	Ok(Frame::new(moq_net::Timestamp::from_micros(timestamp_us)?, bytes.into()))
 }
 
 #[cfg(test)]

@@ -67,10 +67,7 @@ impl Live {
 			.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		insert(&mut self.catalog, track.name().to_string());
-		crate::container::Producer::new(
-			track,
-			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
-		)
+		crate::container::Producer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data))
 	}
 
 	/// One Avc3-shape H.264 rendition (320x240 at 30 fps).

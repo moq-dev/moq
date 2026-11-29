@@ -2287,17 +2287,18 @@ mod timebase_tests {
 			audio_chunks.write(fragment(&audio, 3602, 2).to_vec()).unwrap();
 			let mut readers = Vec::new();
 			let snapshot = catalog.snapshot();
-			let containers =
-				snapshot
-					.video
-					.renditions
-					.into_iter()
-					.map(|(name, config)| (name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap()))
-					.chain(
-						snapshot.audio.renditions.into_iter().map(|(name, config)| {
-							(name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap())
-						}),
-					);
+			let containers = snapshot
+				.video
+				.renditions
+				.into_iter()
+				.map(|(name, config)| (name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap()))
+				.chain(
+					snapshot
+						.audio
+						.renditions
+						.into_iter()
+						.map(|(name, config)| (name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap())),
+				);
 			for (name, container) in containers {
 				let track = consumer
 					.track(&name)

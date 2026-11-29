@@ -336,8 +336,8 @@ fn share(exported: Vec<ExportedFrame>) -> anyhow::Result<Vec<(u64, Surface)>> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::decode::{Config as DecodeConfig, Backend as DecodeBackend};
-	use crate::encode::{Config as EncodeConfig, Encoder, Backend as EncodeBackend};
+	use crate::decode::{Backend as DecodeBackend, Config as DecodeConfig};
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
 
 	/// Real hardware only: skip on a box with no libva or no VA-API H.264 decode
 	/// entrypoint, so these are no-ops on CI and validate on an Intel or AMD box.

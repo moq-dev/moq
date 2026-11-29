@@ -1284,7 +1284,7 @@ impl CaptureArgs {
 		options.capture = self.video_config()?;
 		options.bitrate = self.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 		options.codec = self.codec.into();
-		options.kind = if self.software {
+		options.backend = if self.software {
 			moq_video::encode::Backend::Software
 		} else if self.hardware {
 			moq_video::encode::Backend::Hardware

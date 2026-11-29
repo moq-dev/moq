@@ -28,7 +28,7 @@
 
 use std::time::{Duration, Instant};
 
-use moq_video::encode::{Codec, Config, Encoder, Backend, Preset};
+use moq_video::encode::{Backend, Codec, Config, Encoder, Preset};
 use moq_video::{Frame, FrameRate, I420, Size, Surface};
 
 const PRESETS: [(Preset, &str); 3] = [

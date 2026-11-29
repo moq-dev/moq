@@ -86,7 +86,7 @@ async def main():
             moq.VideoEncoderInput(format=moq.VideoPixelFormat.rgba(), width=1280, height=720, framerate=moq.video.FrameRate(numerator=30000, denominator=1001)),
             moq.VideoEncoderOutput(
                 codec=moq.VideoCodec.h264(),
-                kind=moq.VideoEncoderKind.AUTO(),  # pyright: ignore[reportArgumentType]
+                backend=moq.VideoEncoderBackend.AUTO(),  # pyright: ignore[reportArgumentType]
             ),
             track="camera",
         )

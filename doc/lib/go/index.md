@@ -106,7 +106,7 @@ track := "camera"
 catalogProducer, _ := moqmedia.NewCatalogProducer(broadcast)
 video, _ := moqvideo.NewProducer(catalogProducer, moqvideo.ProducerOptions{
     Input: moqvideo.EncoderInput{Format: moq.RgbaVideoPixelFormat(), Width: 1280, Height: 720, Framerate: moqvideo.FrameRate{Numerator: 30000, Denominator: 1001}},
-    Output: moqvideo.EncoderOutput{Codec: moq.H264VideoCodec(), Kind: moq.AutoEncoder()},
+    Output: moqvideo.EncoderOutput{Codec: moq.H264VideoCodec(), Backend: moq.AutoEncoder()},
     Track: &track,
 })
 _ = video.Write(moqvideo.Frame{Timestamp: moq.TimestampFromScale(pts, 90_000), Data: rgba})

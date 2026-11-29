@@ -99,7 +99,7 @@ Module layout under `src/encode/`:
 
 ```text
 encode/
-  encoder.rs        # public Encoder: picks a Backend via Kind, owns the color
+  encoder.rs        # public Encoder: picks a backend via `Backend`, owns the color
                     # converter, exposes the unchanged encode_rgba / encode API
   backend/
     mod.rs          # Backend trait + open_backend(kind, config) fallback chain
@@ -111,7 +111,7 @@ encode/
 
 The public surface (`Encoder`, `Config`, `Backend`, `Producer`, `Options`,
 `publish_capture`) stays **identical**, so `moq-cli` and the catalog/producer
-path don't change. `Kind::Named(String)` keeps working but its meaning shifts
+path don't change. `Backend::Named(String)` keeps working but its meaning shifts
 from "ffmpeg encoder name" to "backend id" (`"videotoolbox"`, `"nvenc"`,
 `"vaapi"`, `"openh264"`); document the change.
 
