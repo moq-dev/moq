@@ -7739,6 +7739,49 @@ test("a fold keeps a group outside the window its own end keeps fresh", async ()
 	}
 });
 
+// A fold over a gap holding many groups outside the window, each ended by its own end, finds the
+// successor they share once: judging each by its own end costs no rescan of the groups above it, so
+// the work grows with the groups, not their square.
+test("a fold finds the successor of the groups outside the window once", async () => {
+	const failed = spyOn(hooks, "groupFailed");
+	// How many groups the fold looks at over a gap of `count` groups outside the window.
+	const scans = async (count: bigint) => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+		try {
+			const reader = producer.subscribe({ ranges: [{ start: 0n, end: 0n }, { start: count + 1n }] });
+			for (let key = 0n; key <= count + 2n; key++) {
+				const group = producer.createGroup(key);
+				group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
+				if (key >= 1n && key <= count) group.finishAt(key + 1n);
+				else group.finish();
+			}
+			// Every key below the edge is past the budget by its successor's arrival.
+			await clock.advance(Duration.millis(200));
+			putGroup(producer, count + 3n, Number(count) + 1000);
+			const delivered = new Delivered();
+			for (const key of [0n, count + 1n, count + 2n, count + 3n]) delivered.add(key);
+			failed.mockClear();
+			hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(100), ranges: undefined });
+			const looked = failed.mock.calls.length;
+			expect(delivered.has(count)).toBe(true);
+			reader.close();
+			return looked;
+		} finally {
+			producer.close();
+			installed.close();
+		}
+	};
+	try {
+		const once = await scans(500n);
+		// Linear work at most doubles with the gap; a rescan per group quadruples it.
+		expect(await scans(1000n)).toBeLessThanOrEqual(2 * once);
+	} finally {
+		failed.mockRestore();
+	}
+});
+
 // What an arrival read's budget fold writes off, over random groups landing in any order (stamped,
 // empty, or yet to start), groups starting, the clock moving, budgets moving, and the cache evicting,
 // is only what each key's own successor puts past the budget then: a reader that folded asks for no
