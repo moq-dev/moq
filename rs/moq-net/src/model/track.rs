@@ -421,13 +421,6 @@ impl Info {
 		}
 	}
 
-	/// Whether this copy answers only live subscriptions: its upstream can't be asked by key, so
-	/// a fetch, or a subscription naming a key, is refused with [`Error::Unsupported`]. Mirrors
-	/// the JS `Info.liveOnly`.
-	pub fn live_only(&self) -> bool {
-		self.legacy
-	}
-
 	/// The original moq-transport publisher's draft, or `None` for a native moq-lite track.
 	pub(crate) fn ietf(&self) -> Option<crate::ietf::Version> {
 		self.properties.as_ref().map(|properties| properties.version)
@@ -15201,6 +15194,25 @@ impl Subscriber {
 		}
 	}
 
+	/// The newest group: fetched once [`Self::poll_largest`] names it, so one already evicted
+	/// is retrieved from upstream, or read off this subscription when the copy serving it
+	/// answers live subscriptions alone and can't be fetched from. `None` when the track ends
+	/// before any group. Keep this subscriber while reading the group, which carries no demand
+	/// of its own: dropped, the feed may end before the group's last frames arrive.
+	#[cfg(feature = "async")]
+	pub async fn newest_group(&mut self) -> Result<Option<group::Consumer>> {
+		// Judged by the copy serving now, not this subscription's info: a front that switched
+		// routes keeps the info of the copy it first served.
+		let track = self.consume().with_stats(self.stats.clone());
+		if track.peek_info().map_or(self.info.legacy, |info| info.legacy) {
+			return kio::wait(|waiter| self.poll_recv_group(waiter)).await;
+		}
+		match kio::wait(|waiter| self.poll_largest(waiter)).await {
+			Some(largest) => track.fetch_group(largest.group, None).await.map(Some),
+			None => Ok(None),
+		}
+	}
+
 	/// Whether `position`, the largest, ended there: its group finished or closed, or its
 	/// source said so. An aborted group stays open, since it can be recreated or fetched.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -25372,7 +25384,7 @@ mod test {
 	fn an_abandon_keeps_a_declared_end() {
 		let mut producer = track_producer("test", Info::timed());
 		producer
-			.create_group(group::Info { start: 0 })
+			.create_empty(group::Info { start: 0 })
 			.unwrap()
 			.finish()
 			.unwrap();

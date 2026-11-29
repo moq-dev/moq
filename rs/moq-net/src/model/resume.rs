@@ -14054,6 +14054,51 @@ mod test {
 		assert!(matches!(got[..], [Ok(11), Ok(9), Ok(8)]), "{got:?}");
 	}
 
+	/// The newest group is fetched from a copy that can be, and read off the subscription once
+	/// the front switched to a Live Only copy, whose fetch is refused though the subscription's
+	/// info, the first copy's, says nothing of it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_newest_group_follows_the_serving_copy() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		for sequence in 0..=10 {
+			write(&a, sequence);
+		}
+		routes.serve(a.consume());
+		let newest = |logical: &track::Producer| {
+			let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
+			let group = sub.newest_group().now_or_never().expect("cached");
+			(sub, group)
+		};
+		let (_sub, group) = newest(&logical);
+		assert_eq!(group.unwrap().unwrap().start, 10);
+
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		b.received();
+		routes.serve(b.consume());
+		for sequence in [10, 11] {
+			write(&b, sequence);
+		}
+		let (sub, group) = newest(&logical);
+		assert!(!sub.info().legacy);
+		assert!(matches!(
+			logical.consume().fetch_group(11, None).now_or_never(),
+			Some(Err(Error::Unsupported))
+		));
+		assert_eq!(group.unwrap().unwrap().start, 11);
+	}
+
 	/// A live join stays where it was placed while a time end settles, though a later copy,
 	/// asked before the reader read anything, resolves it at its own latest group.
 	#[test]
