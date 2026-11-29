@@ -25,6 +25,11 @@ pub(super) struct CidState {
 }
 
 impl CidState {
+	/// How long each connection ID it issues lives, if it retires them
+	pub(crate) fn lifetime(&self) -> Option<Duration> {
+		self.cid_lifetime
+	}
+
 	pub(crate) fn new(cid_len: usize, cid_lifetime: Option<Duration>, now: Instant, issued: u64) -> Self {
 		let mut active_seq = FxHashSet::default();
 		// Add sequence number of CIDs used in handshaking into tracking set

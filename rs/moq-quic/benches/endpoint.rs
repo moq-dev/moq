@@ -95,9 +95,19 @@ fn route(connections: usize, cids: usize) -> (Pair, Vec<BytesMut>) {
 	(pair, datagrams)
 }
 
+/// A client and a server endpoint from nothing to a confirmed handshake, with every packet either
+/// sends, on the `fuzz` module's plaintext crypto so only the protocol's own work is timed.
+///
+/// Dropping the connected pair is outside the measurement.
+fn bench_handshake(c: &mut Criterion<ThreadCpu>) {
+	c.bench_function("endpoint_handshake", |b| {
+		b.iter_batched(|| (), |()| Pair::new(Setup::default()), BatchSize::PerIteration)
+	});
+}
+
 criterion_group! {
 	name = benches;
 	config = common::config();
-	targets = bench_route
+	targets = bench_route, bench_handshake
 }
 criterion_main!(benches);

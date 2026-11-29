@@ -18,13 +18,13 @@ use rand::RngExt;
 use tracing::{debug, trace};
 
 use super::{
-	Challenge, Connection, Error, FrameStats, Lifecycle, Path, PathData, PathMap, PathTimer, SentFrames,
+	Challenge, Connection, Error, FrameStats, Lifecycle, Path, PathData, PathMap, PathStats, PathTimer, SentFrames,
 	bandwidth_probe,
 	cid_state::CidState,
 	spaces::{PacketNumberFilter, Retransmits},
 };
 use crate::{
-	Instant, TransportError, TransportErrorCode, VarInt,
+	Duration, Instant, TransportError, TransportErrorCode, VarInt,
 	cid_queue::{CidQueue, Inserted},
 	frame::{self, FrameStruct, NewConnectionId},
 	packet::SpaceId,
@@ -88,16 +88,31 @@ pub(crate) struct Multipath {
 	/// Paths freed before [`Connection::poll_path_event`] reported them abandoned, oldest first,
 	/// at most `paths` of them
 	freed: VecDeque<(PathId, Reason)>,
+	/// The counters of the paths freed, which [`Connection::stats`] still sums
+	pub(super) freed_stats: PathStats,
+	/// The address the handshake reached, which a server's `disable_active_migration` keeps new
+	/// paths from
+	handshake_remote: SocketAddr,
+	/// How long each connection ID this end issues lives
+	cid_lifetime: Option<Duration>,
 }
 
 impl Multipath {
-	pub(super) fn new(paths: NonZeroU8, remote_max: PathId) -> Self {
+	pub(super) fn new(
+		paths: NonZeroU8,
+		remote_max: PathId,
+		handshake_remote: SocketAddr,
+		cid_lifetime: Option<Duration>,
+	) -> Self {
 		Self {
 			paths: u32::from(paths.get()),
 			local_max: PathId(u32::from(paths.get()) - 1),
 			remote_max,
 			retired: ArrayRangeSet::new(),
 			freed: VecDeque::new(),
+			freed_stats: PathStats::default(),
+			handshake_remote,
+			cid_lifetime,
 		}
 	}
 
@@ -131,7 +146,7 @@ impl Connection {
 			return Err(path::OpenError::NotNegotiated);
 		};
 		// RFC 10069 section 2.2: no new path to the address the handshake reached
-		if self.peer_params.disable_active_migration && open.remote == self.handshake_remote {
+		if self.peer_params.disable_active_migration && open.remote == mp.handshake_remote {
 			return Err(path::OpenError::Forbidden);
 		}
 		// The lowest unused path ID (section 3.2.1)
@@ -250,11 +265,18 @@ impl Connection {
 	///
 	/// Without multipath, the one path. With no validated path, the current one while it stays
 	/// open.
+	#[inline]
 	pub(super) fn choose_data_path(&mut self) -> PathId {
+		// One path leaves nothing to choose, which every transmit of a connection without
+		// multipath relies on
 		if self.paths.len() == 1 {
-			self.data_path = self.paths.ids().next().expect("a connection keeps a path");
+			self.data_path = self.paths.lowest();
 			return self.data_path;
 		}
+		self.choose_among_paths()
+	}
+
+	fn choose_among_paths(&mut self) -> PathId {
 		let cids = &self.cids;
 		let rank = |p: &Path| {
 			let remote_status = cids.get(p.id).and_then(|c| c.remote_status).map(|(_, s)| s);
@@ -433,7 +455,9 @@ impl Connection {
 			return;
 		};
 		trace!(%path, "freeing path");
-		self.stats.path.add_counters(&p.stats);
+		if let Some(mp) = &mut self.multipath {
+			mp.freed_stats.add_counters(&p.stats);
+		}
 		self.ack_frequency.forget_path(path);
 		let Lifecycle::Abandoned { reason, .. } = p.lifecycle else {
 			unreachable!("only an abandoned path is discarded");
@@ -483,7 +507,7 @@ impl Connection {
 			}
 			self.cids.insert(
 				id,
-				Cids::new(CidState::new(self.cid_len, self.cid_lifetime, now, 0), None),
+				Cids::new(CidState::new(self.cid_len, mp.cid_lifetime, now, 0), None),
 			);
 			self.endpoint_events
 				.push_back(crate::shared::EndpointEventInner::NeedIdentifiers(
@@ -573,7 +597,15 @@ impl Connection {
 			Some(cids) => cids,
 			None => self.cids.insert(
 				path,
-				Cids::new(CidState::new(self.cid_len, self.cid_lifetime, Instant::ZERO, 0), None),
+				Cids::new(
+					CidState::new(
+						self.cid_len,
+						self.multipath.as_ref().and_then(|mp| mp.cid_lifetime),
+						Instant::ZERO,
+						0,
+					),
+					None,
+				),
 			),
 		};
 

@@ -216,6 +216,16 @@ impl PathStats {
 	}
 }
 
+/// The counters a connection keeps itself, which [`Stats`] reports beside its paths' and its
+/// streams'
+#[derive(Debug, Default, Copy, Clone)]
+pub(super) struct Counters {
+	pub(super) udp_tx: UdpStats,
+	pub(super) udp_rx: UdpStats,
+	pub(super) frame_tx: FrameStats,
+	pub(super) frame_rx: FrameStats,
+}
+
 /// Connection statistics
 #[derive(Debug, Default, Copy, Clone)]
 #[non_exhaustive]

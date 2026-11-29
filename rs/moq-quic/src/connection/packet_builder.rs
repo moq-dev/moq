@@ -208,6 +208,7 @@ impl PacketBuilder {
 			cap.refill(now);
 			cap.charge(size.into());
 		}
+		let keep_alive = conn.keep_alive_at(now);
 		let p = &mut conn.paths[path];
 		let congestion = (size != 0).then(|| {
 			p.data.congestion.on_sent(congestion::Sent {
@@ -238,7 +239,9 @@ impl PacketBuilder {
 				p.heard_since_sent = false;
 			}
 		}
-		conn.reset_keep_alive(now, path);
+		if let Some(at) = keep_alive {
+			p.reset_keep_alive(at);
+		}
 		if size != 0 {
 			if ack_eliciting {
 				if conn.permit_idle_reset {

@@ -481,7 +481,12 @@ impl Pair {
 			by_addr: HashMap::new(),
 		};
 
-		let client_config = client_config(setup.client_send_window, setup.client_probe_target > 0);
+		let mut client_config = client_config(setup.client_send_window, setup.client_probe_target > 0);
+		// Multipath needs non-empty connection IDs (RFC 10069 section 2.1), so a client issuing
+		// empty ones stays on one path whatever `MOQ_QUIC_BENCH_PATHS` asks
+		if setup.client_cid_len == 0 {
+			client_config.transport.max_paths = None;
+		}
 		for index in 0..setup.clients {
 			let mut config = endpoint::Config::default();
 			let cid_len = setup.client_cid_len;
@@ -779,15 +784,20 @@ fn transport(receive_window: VarInt, send_window: u64, probe: bool) -> transport
 	transport.limits.send_window = Some(NonZeroU64::new(send_window).expect("zero send window"));
 	transport.datagram.receive_buffer = Some(DATAGRAM_BUFFER);
 	transport.datagram.send_buffer = DATAGRAM_BUFFER;
-	// `MOQ_QUIC_BENCH_PATHS` negotiates multipath with that path limit, to measure what it costs
-	// a connection on one path; unset, both ends refuse it, as by default
-	transport.max_paths = std::env::var("MOQ_QUIC_BENCH_PATHS").ok().map(|paths| {
+	transport.max_paths = *MAX_PATHS;
+	transport
+}
+
+/// `MOQ_QUIC_BENCH_PATHS` negotiates multipath with that path limit, to measure what it costs a
+/// connection on one path; unset, both ends refuse it, as by default. Read once, so a benchmark
+/// that builds connections times none of it.
+static MAX_PATHS: std::sync::LazyLock<Option<std::num::NonZeroU8>> = std::sync::LazyLock::new(|| {
+	std::env::var("MOQ_QUIC_BENCH_PATHS").ok().map(|paths| {
 		paths
 			.parse()
 			.expect("MOQ_QUIC_BENCH_PATHS is a path count from 1 to 255")
-	});
-	transport
-}
+	})
+});
 
 fn server_config(receive_window: VarInt) -> server::Config {
 	let mut config = Plaintext::server();

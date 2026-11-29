@@ -14,7 +14,7 @@ use super::{
 	timer::{PathTimer, PathTimerTable},
 };
 use crate::{
-	ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion,
+	ConnectionId, Duration, Instant, TIMER_GRANULARITY, congestion, frame,
 	packet::SpaceId,
 	path::{Id as PathId, Local, Reason, State, Status},
 	transport,
@@ -371,6 +371,93 @@ impl Path {
 		}
 	}
 
+	/// Take `info`, which the peer acknowledged, out of flight, returning what the congestion
+	/// controller hears of it
+	///
+	/// It hears nothing while the current 4-tuple validates, so the ACKs of older ones still coming
+	/// in are ignored, nor of a packet another 4-tuple sent, which carries that one's state.
+	pub(super) fn on_acked(&mut self, info: &SentPacket, received: Option<Duration>) -> Option<congestion::Acked> {
+		self.remove_in_flight(info);
+		info.congestion
+			.filter(|_| self.data.challenge.is_none() && info.path_generation == self.data.generation())
+			.map(|packet| congestion::Acked {
+				sent: info.time_sent,
+				bytes: info.size,
+				packet,
+				received,
+			})
+	}
+
+	/// Forget the losses in `space` that `ack` shows were not, returning whether that undoes this
+	/// path's congestion response
+	pub(super) fn spurious_loss(&mut self, ack: &frame::Ack, space: SpaceId) -> bool {
+		let generation = self.data.generation();
+		let space = &mut self.spaces[space];
+		if space.lost_packets.is_empty() {
+			return false;
+		}
+
+		let mut answered = false;
+		for range in ack.iter() {
+			let spurious_losses: Vec<u64> = space.lost_packets.range(range.clone()).map(|(pn, _info)| pn).collect();
+
+			for pn in spurious_losses {
+				// A late packet still carried its mark into the peer's counts
+				let lost = space.lost_packets.remove(pn).expect("listed above");
+				if lost.ecn_path.is_some_and(|path| path != generation) {
+					space.on_prior_path_acked(ack.ecn);
+				}
+				answered |= lost.congestion_path == Some(generation);
+			}
+		}
+
+		// Once this ACK covers every loss this path's controller answered, its response was
+		// spurious. Losses it never heard, such as an ACK-only packet's, prove nothing: a late ACK
+		// of one would undo an unrelated cut.
+		answered
+			&& !space
+				.lost_packets
+				.range(..)
+				.any(|(_, lost)| lost.congestion_path == Some(generation))
+	}
+
+	/// Restart its keep-alive at `at`, or stop it for `None`; an abandoned path sends no more
+	pub(super) fn reset_keep_alive(&mut self, at: Option<Instant>) {
+		if !self.is_open() {
+			return;
+		}
+		match at {
+			Some(at) => self.timers.set(PathTimer::KeepAlive, at),
+			None => self.timers.stop(PathTimer::KeepAlive),
+		}
+	}
+
+	/// Forget the losses in `space` we reasonably think will never arrive late
+	///
+	/// The criterion is copied from `msquic`: two probe timeouts after the packet was sent.
+	pub(super) fn drain_lost(&mut self, now: Instant, space: SpaceId) {
+		let two_pto = 2 * self.data.rtt.pto_base();
+		// Packets are sent, and so declared lost, in send-time order.
+		let lost_packets = &mut self.spaces[space].lost_packets;
+		while let Some((_, info)) = lost_packets.first()
+			&& now.saturating_duration_since(info.time_sent) > two_pto
+		{
+			lost_packets.pop_first();
+		}
+	}
+
+	/// Heard from the peer at its current address: a probe timeout that waited for that fires now
+	pub(super) fn on_heard(&mut self, now: Instant, closed: bool) {
+		self.heard_since_sent = true;
+		if mem::take(&mut self.probe_when_heard)
+			&& self.pto_count > 0
+			&& self.data.in_flight.ack_eliciting > 0
+			&& !closed
+		{
+			self.timers.set(PathTimer::LossDetection, now);
+		}
+	}
+
 	/// Accrue the congestion wait up to `now`, ending it once its limit clears or at `end`, as
 	/// when the 4-tuple that imposed it is replaced
 	pub(super) fn observe_congestion(&mut self, now: Instant, end: bool) {
@@ -453,6 +540,11 @@ impl<T> PathMap<T> {
 			(first, x) if *first == id => Some(x),
 			_ => self.rest.iter_mut().find(|(p, _)| *p == id).map(|(_, x)| x),
 		}
+	}
+
+	/// The lowest ID held, which is the only one without multipath
+	pub(super) fn lowest(&self) -> PathId {
+		self.first.0
 	}
 
 	pub(super) fn contains(&self, id: PathId) -> bool {

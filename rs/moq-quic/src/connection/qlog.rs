@@ -46,6 +46,9 @@ pub(crate) struct QlogSink {
 }
 
 impl QlogSink {
+	/// Emit `path`'s recovery metrics that changed, if qlog is on, which every packet sent and
+	/// received checks, so only that check is inlined
+	#[inline]
 	pub(super) fn emit_recovery_metrics(
 		&self,
 		pto_count: u32,
@@ -53,10 +56,19 @@ impl QlogSink {
 		now: Instant,
 		orig_rem_cid: ConnectionId,
 	) {
-		let Some(stream) = self.stream.as_ref() else {
-			return;
-		};
+		if let Some(stream) = &self.stream {
+			Self::recovery_metrics(stream, pto_count, path, now, orig_rem_cid);
+		}
+	}
 
+	#[inline(never)]
+	fn recovery_metrics(
+		stream: &QlogStream,
+		pto_count: u32,
+		path: &mut PathData,
+		now: Instant,
+		orig_rem_cid: ConnectionId,
+	) {
 		let Some(metrics) = path.qlog_recovery_metrics(pto_count) else {
 			return;
 		};
