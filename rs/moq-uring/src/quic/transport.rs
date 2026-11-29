@@ -36,11 +36,10 @@ pub struct Config {
 	pub limits: Limits,
 	/// The congestion controller each connection runs, BBRv3 by default.
 	pub congestion: std::sync::Arc<dyn moq_congestion::Factory + Send + Sync>,
-	/// How often to send an ack-eliciting packet on an otherwise idle
-	/// connection, `None` (the default) to derive it from the negotiated idle
-	/// timeout, or zero to send none and let the idle timeout decide. See
-	/// [`moq_quic::transport::Config::keep_alive`].
-	pub keep_alive: Option<std::time::Duration>,
+	/// How often to send a PING on an otherwise idle connection, `None` (the
+	/// default) or zero to derive it from the negotiated idle timeout. See
+	/// [`moq_quic::transport::Config::ping_interval`].
+	pub ping_interval: Option<std::time::Duration>,
 	/// Probe for a path MTU above the 1200-byte floor every QUIC path carries,
 	/// off by default. A probe the path drops costs only itself, and a path
 	/// that later shrinks falls back to the floor.
@@ -60,7 +59,7 @@ impl Default for Config {
 			handshake_timeout: moq_quic::transport::Config::default().handshake_timeout,
 			limits: Limits::default(),
 			congestion: std::sync::Arc::new(moq_congestion::bbr3::Config::default()),
-			keep_alive: None,
+			ping_interval: None,
 			mtu_discovery: false,
 			qlog: None,
 		}
@@ -76,7 +75,7 @@ impl std::fmt::Debug for Config {
 			.field("handshake_timeout", &self.handshake_timeout)
 			.field("limits", &self.limits)
 			.field("congestion", &format_args!(".."))
-			.field("keep_alive", &self.keep_alive)
+			.field("ping_interval", &self.ping_interval)
 			.field("mtu_discovery", &self.mtu_discovery);
 		debug.field("qlog", &self.qlog);
 		debug.finish()

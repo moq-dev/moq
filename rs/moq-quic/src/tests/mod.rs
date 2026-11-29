@@ -2754,7 +2754,7 @@ fn keep_alive() {
 	const IDLE_TIMEOUT: u64 = 10;
 	let server = server::Config {
 		transport: transport::Config {
-			keep_alive: Some(Duration::from_millis(IDLE_TIMEOUT / 2)),
+			ping_interval: Some(Duration::from_millis(IDLE_TIMEOUT / 2)),
 			idle_timeout: Some(Duration::from_millis(IDLE_TIMEOUT)),
 			..transport::Config::default()
 		},
@@ -2852,7 +2852,7 @@ fn keep_alive_explicit_cap_and_default() {
 		let mut server = server_config();
 		server.transport.idle_timeout = Some(IDLE);
 		let mut client = client_config();
-		client.transport.keep_alive = Some(keep_alive);
+		client.transport.ping_interval = Some(keep_alive);
 		let mut pair = Pair::new(Default::default(), server);
 		let (client_ch, server_ch) = pair.connect_with(client);
 		(pair, client_ch, server_ch)
@@ -2885,8 +2885,8 @@ fn keep_alive_derived_from_a_huge_peer_idle_timeout() {
 }
 
 #[test]
-fn keep_alive_interval_derivation() {
-	use transport::keep_alive_interval as interval;
+fn ping_interval_derivation() {
+	use transport::ping_interval as interval;
 	let secs = Duration::from_secs;
 	assert_eq!(interval(None, Some(secs(10))), secs(3));
 	assert_eq!(interval(None, None), secs(9));
@@ -8422,12 +8422,12 @@ fn bbr_burst_after_long_idle_keeps_learned_bandwidth() {
 	// reset the sender's keep-alive timer and leave its controller nothing to sample.
 	let mut server = server_config();
 	server.transport.idle_timeout = None;
-	server.transport.keep_alive = Some(Duration::from_secs(3600));
+	server.transport.ping_interval = Some(Duration::from_secs(3600));
 	let mut pair = Pair::new(Default::default(), server);
 	pair.latency = Duration::from_millis(25);
 	let mut client_cfg = client_config();
 	client_cfg.transport.idle_timeout = None;
-	client_cfg.transport.keep_alive = Some(Duration::from_secs(10));
+	client_cfg.transport.ping_interval = Some(Duration::from_secs(10));
 	let (client_ch, server_ch) = pair.connect_with(client_cfg);
 	pair.to_server.bottleneck = Some(Bottleneck::new(BPS_LIMIT, 100_000, false));
 
