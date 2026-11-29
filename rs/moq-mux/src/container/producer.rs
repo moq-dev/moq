@@ -1687,7 +1687,14 @@ mod tests {
 		let mut producer = Producer::new(track, format).with_buffer(std::time::Duration::from_secs(10));
 		// The keyframe at 100ms is followed by leading pictures presenting at 93ms and 96ms, after
 		// the group before it.
-		for (ms, keyframe) in [(0, true), (40, false), (90, false), (100, true), (93, false), (96, false)] {
+		for (ms, keyframe) in [
+			(0, true),
+			(40, false),
+			(90, false),
+			(100, true),
+			(93, false),
+			(96, false),
+		] {
 			producer.write(frame(ms * 1000, keyframe)).unwrap();
 		}
 		let _producer = producer.finish().unwrap();

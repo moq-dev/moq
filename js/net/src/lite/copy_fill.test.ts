@@ -109,18 +109,6 @@ async function take(reader: Subscriber, count: number): Promise<Map<bigint, stri
 	return got;
 }
 
-// Whether `reader` hands out no group once every pending task has settled: `clock` fires the
-// deadline only after draining them.
-async function idle(clock: Manual, reader: Subscriber): Promise<boolean> {
-	try {
-		(await clock.drive(timeout(Duration.millis(200), reader.recvGroup())))?.close();
-		return false;
-	} catch (err) {
-		if (err instanceof Elapsed) return true;
-		throw err;
-	}
-}
-
 // Groups 0 to 4, one per second: a group is as old as the start of the one after it, so a
 // reader with a half-second budget starts at group 3, on lite-06 and later.
 const NARROW: Subscription = withMax({ delay: { max: Duration.millis(500) } });
@@ -311,7 +299,8 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s refuses a miss with NOT_S
 			});
 			if (!item) break;
 			if (item.kind === "group") seen.push(`group ${item.group.start}`);
-			else seen.push(`gap ${item.start}..${item.end} ${item.error instanceof StreamError ? item.error.code : -1}`);
+			else
+				seen.push(`gap ${item.start}..${item.end} ${item.error instanceof StreamError ? item.error.code : -1}`);
 		}
 		expect(seen).toEqual([`gap 0..4 ${StreamCode.NotSupported}`, "group 4"]);
 		expect(peer.fetches()).toBe(before);
@@ -424,40 +413,37 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 // second reader ask for a run the copy evicted: the copy's tail settled what its subscription
 // owed, not this, so the run still goes upstream. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_reads_back_what_it_evicted`.
-test.each([Lite.ALPN_07_WIP])(
-	"copy fill: %s reads back what a finished copy evicted",
-	async (alpn) => {
-		const clock = new Manual();
-		const installed = clock.install();
-		const peer = await peers(alpn);
-		try {
-			const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
-			const first = peer.remote.track("video").subscribe(history);
-			for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
-			expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
+test.each([Lite.ALPN_07_WIP])("copy fill: %s reads back what a finished copy evicted", async (alpn) => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const peer = await peers(alpn);
+	try {
+		const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
+		const first = peer.remote.track("video").subscribe(history);
+		for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
+		expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
 
-			// Both caches age out what nobody touched; only the live edge stays.
-			await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
-			write(hooks.createEmpty(peer.track, 4n), 4n, "live");
-			peer.track.finish();
-			expect((await first.recvGroup())?.start).toBe(4n);
-			expect(await first.recvGroup()).toBeUndefined();
+		// Both caches age out what nobody touched; only the live edge stays.
+		await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
+		write(hooks.createEmpty(peer.track, 4n), 4n, "live");
+		peer.track.finish();
+		expect((await first.recvGroup())?.start).toBe(4n);
+		expect(await first.recvGroup()).toBeUndefined();
 
-			const again = peer.remote
-				.track("video")
-				.subscribe(everyRange({ ...history, ranges: [{ start: 2n, end: 3n }] }, topPolicy(history) ?? {}));
-			expect(sorted(await take(again, 2))).toEqual([
-				[2n, "old 2"],
-				[3n, "old 3"],
-			]);
-			first.close();
-			again.close();
-		} finally {
-			peer.close();
-			installed.close();
-		}
-	},
-);
+		const again = peer.remote
+			.track("video")
+			.subscribe(everyRange({ ...history, ranges: [{ start: 2n, end: 3n }] }, topPolicy(history) ?? {}));
+		expect(sorted(await take(again, 2))).toEqual([
+			[2n, "old 2"],
+			[3n, "old 3"],
+		]);
+		first.close();
+		again.close();
+	} finally {
+		peer.close();
+		installed.close();
+	}
+});
 
 // Resolve once nobody reads `group` any more.
 async function unwanted(group: { demand(): { wanted: { peek(): boolean; changed(): Promise<boolean> } } }) {

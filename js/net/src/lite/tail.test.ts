@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { defined } from "../defined.test-util.ts";
 import { ProtocolViolation, StreamCode, StreamError, toTransport } from "../error.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { randomHop } from "../hop.ts";
@@ -549,4 +548,3 @@ test("draft-07's SUBSCRIBE_START says the largest before any group arrives", asy
 	expect(await reader.largest()).toEqual({ group: 4n, frame: 2 });
 	reader.close();
 });
-

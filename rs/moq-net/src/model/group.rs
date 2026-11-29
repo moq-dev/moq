@@ -1152,7 +1152,10 @@ impl GroupState {
 		while self.held() < end
 			&& let Some(entry) = self.front.pop_front()
 		{
-			self.shed_high = Some(self.shed_high.map_or(entry.frame.timestamp, |high| high.later(entry.frame.timestamp)));
+			self.shed_high = Some(
+				self.shed_high
+					.map_or(entry.frame.timestamp, |high| high.later(entry.frame.timestamp)),
+			);
 			freed += self.unhold(&entry);
 		}
 		// An adopted head's slots were billed by capacity, so the emptied deque frees them.
@@ -1164,7 +1167,10 @@ impl GroupState {
 		if base < end {
 			let (mut charged, mut payload, mut fields, mut shed) = (0, 0, 0, 0);
 			for entry in (base..end).map(|index| self.log.get(index as u64).expect("committed below the end")) {
-				self.shed_high = Some(self.shed_high.map_or(entry.frame.timestamp, |high| high.later(entry.frame.timestamp)));
+				self.shed_high = Some(
+					self.shed_high
+						.map_or(entry.frame.timestamp, |high| high.later(entry.frame.timestamp)),
+				);
 				shed = entry.end;
 				charged += self.entry_bytes(entry);
 				payload += entry.frame.payload.len() as u64;
@@ -8550,7 +8556,9 @@ mod test {
 		};
 		let mut group = Producer::new(Info::from(0u64), legacy, cache);
 		for at in [0, 40, 20] {
-			group.write_frame(Timestamp::from_millis(at).unwrap(), b"x".as_slice()).unwrap();
+			group
+				.write_frame(Timestamp::from_millis(at).unwrap(), b"x".as_slice())
+				.unwrap();
 		}
 		let consumer = group.consume();
 		assert_eq!(consumer.highest_below(2), Some(Timestamp::from_millis(40).unwrap()));
