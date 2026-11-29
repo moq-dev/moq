@@ -129,7 +129,9 @@ const DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 const DRAIN_ROUNDS: u32 = 20;
 
 pub(crate) struct MediaCodec {
-	codec: media_codec::MediaCodec,
+	session: Session,
+	/// What the codec is configured with, to open a fresh one after a flush.
+	format: MediaFormat,
 	/// Which codec's NAL headers to read, for spotting a keyframe that already
 	/// carries its own parameter sets.
 	kind: Codec,
@@ -150,53 +152,50 @@ pub(crate) struct MediaCodec {
 	/// kinder to a consumer than the jump to zero the alternative would produce.
 	last_timestamp: Option<Timestamp>,
 	frame_index: i64,
-	/// Set while an IDR is owed: asked for by the caller, or by a flush that
-	/// dropped the reference frames the next picture would predict from.
+	/// Set while an IDR the caller asked for is owed, until a picture is accepted.
 	keyframe_pending: bool,
-	/// Whether the codec still takes input. What it owes a flush is `pending`.
-	input: Input,
 	/// Access units the codec handed back and `receive` has not popped yet.
 	ready: VecDeque<Encoded>,
 }
 
-/// Whether the codec takes input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Input {
-	/// Taking frames, and back to it after every flush.
-	Open,
-	/// A flush could not take the codec back out of end of input, so it refuses
-	/// input for good.
+/// Where the encoder is between opening and the end of its stream.
+enum Session {
+	/// A codec taking frames.
+	Open(media_codec::MediaCodec),
+	/// A flush took the codec through end of stream and released it, and the next
+	/// picture opens a fresh one. Android promises no way back out of end of
+	/// stream: Codec2's software AVC encoder (an emulator's) stays there through
+	/// both `AMediaCodec_flush` and a stop and restart, dropping the next pictures
+	/// and opening with a P-frame.
+	Drained,
+	/// A drain or a reopen failed, so it takes no more input.
 	Ended,
 }
 
-impl Input {
-	/// Fails once the codec can take no more input.
-	fn check(self) -> Result<(), Error> {
+impl Session {
+	/// The open codec, failing when there is none.
+	fn codec(&self) -> Result<&media_codec::MediaCodec, Error> {
 		match self {
-			Input::Ended => Err(Error::codec(anyhow::anyhow!(
-				"the MediaCodec encoder has ended its stream and takes no more input"
+			Self::Open(codec) => Ok(codec),
+			Self::Drained => Err(Error::codec(anyhow::anyhow!(
+				"the MediaCodec encoder has no codec open after its flush"
 			))),
-			Input::Open => Ok(()),
+			Self::Ended => Err(ended()),
 		}
 	}
 }
 
+/// What every call on an encoder whose stream has ended fails with.
+fn ended() -> Error {
+	Error::codec(anyhow::anyhow!(
+		"the MediaCodec encoder has ended its stream and takes no more input"
+	))
+}
+
 impl MediaCodec {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
-		// backend::open only routes codecs this backend advertises, so the match is
-		// exhaustive; a new Codec variant won't compile here until it's handled.
-		let mime = match config.codec {
-			Codec::H264 => MIME_H264,
-			Codec::H265 => MIME_H265,
-		};
-
-		let codec = media_codec::MediaCodec::from_encoder_type(mime)
-			.ok_or_else(|| Error::codec(anyhow::anyhow!("no MediaCodec encoder for {mime}")))?;
-		let format = encoder_format(config, mime)?;
-		codec
-			.configure(&format, None, MediaCodecDirection::Encoder)
-			.map_err(|e| codec_err("configure", e))?;
-		codec.start().map_err(|e| codec_err("start", e))?;
+		let format = encoder_format(config, mime(config.codec))?;
+		let codec = start(config.codec, &format)?;
 
 		tracing::info!(
 			encoder = NAME,
@@ -206,7 +205,8 @@ impl MediaCodec {
 			"opened video encoder"
 		);
 		Ok(Box::new(Self {
-			codec,
+			session: Session::Open(codec),
+			format,
 			kind: config.codec,
 			width: config.width as usize,
 			height: config.height as usize,
@@ -216,7 +216,6 @@ impl MediaCodec {
 			last_timestamp: None,
 			frame_index: 0,
 			keyframe_pending: false,
-			input: Input::Open,
 			ready: VecDeque::new(),
 		}))
 	}
@@ -235,7 +234,8 @@ impl MediaCodec {
 	fn request_keyframe(&self) -> Result<(), Error> {
 		let mut params = MediaFormat::new();
 		params.set_i32(KEY_REQUEST_SYNC_FRAME, 0);
-		self.codec
+		self.session
+			.codec()?
 			.set_parameters(params)
 			.map_err(|e| codec_err("request a sync frame", e))
 	}
@@ -263,8 +263,8 @@ impl MediaCodec {
 		let idle = self.pending.is_empty();
 		let timeout = if idle { IDLE_INPUT_TIMEOUT } else { INPUT_TIMEOUT };
 
-		let submitted = match self
-			.codec
+		let codec = self.session.codec()?;
+		let submitted = match codec
 			.dequeue_input_buffer(timeout)
 			.map_err(|e| codec_err("dequeue an input buffer", e))?
 		{
@@ -272,12 +272,12 @@ impl MediaCodec {
 				if let Err(err) = fill_nv12(buffer.buffer_mut(), &i420, self.width, self.height) {
 					// Handed back empty: a dequeued buffer the codec never gets back is
 					// one fewer for the rest of the stream.
-					self.codec
+					codec
 						.queue_input_buffer(buffer, 0, 0, sample_time as u64, 0)
 						.map_err(|e| codec_err("return an unused input buffer", e))?;
 					return Err(err);
 				}
-				self.codec
+				codec
 					.queue_input_buffer(buffer, 0, size, sample_time as u64, 0)
 					.map_err(|e| codec_err("queue an input buffer", e))?;
 				true
@@ -308,9 +308,9 @@ impl MediaCodec {
 	/// round. Returns whether it reported end of stream, which is the only thing
 	/// that says the tail is out rather than still coming.
 	fn drain(&mut self, timeout: Duration) -> Result<bool, Error> {
+		let codec = self.session.codec()?;
 		loop {
-			let taken = match self
-				.codec
+			let taken = match codec
 				.dequeue_output_buffer(timeout)
 				.map_err(|e| codec_err("dequeue an output buffer", e))?
 			{
@@ -319,7 +319,7 @@ impl MediaCodec {
 					let unit = access_unit(&buffer, &info);
 					// Released before anything else can fail: the slot belongs to the
 					// codec, and an early return still holding it would starve encoding.
-					self.codec
+					codec
 						.release_output_buffer(buffer, false)
 						.map_err(|e| codec_err("release an output buffer", e))?;
 					Some((info, unit))
@@ -387,13 +387,13 @@ impl MediaCodec {
 	fn signal_end_of_input(&mut self) -> Result<(), Error> {
 		let sample_time = self.sample_time();
 		for _ in 0..DRAIN_ROUNDS {
-			let queued = match self
-				.codec
+			let codec = self.session.codec()?;
+			let queued = match codec
 				.dequeue_input_buffer(INPUT_TIMEOUT)
 				.map_err(|e| codec_err("dequeue an input buffer", e))?
 			{
 				DequeuedInputBufferResult::Buffer(buffer) => {
-					self.codec
+					codec
 						.queue_input_buffer(buffer, 0, 0, sample_time as u64, FLAG_END_OF_STREAM)
 						.map_err(|e| codec_err("queue end of stream", e))?;
 					true
@@ -416,7 +416,15 @@ impl MediaCodec {
 
 impl Backend for MediaCodec {
 	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
-		self.input.check()?;
+		if let Session::Drained = self.session {
+			self.session = match start(self.kind, &self.format) {
+				Ok(codec) => Session::Open(codec),
+				Err(err) => {
+					self.session = Session::Ended;
+					return Err(err);
+				}
+			};
+		}
 		// Collect whatever the codec finished while the caller was elsewhere, so
 		// the input buffer asked for below isn't stuck behind an output nobody
 		// picked up.
@@ -431,33 +439,27 @@ impl Backend for MediaCodec {
 	}
 
 	fn flush(&mut self) -> Result<(), Error> {
-		self.input.check()?;
+		if let Session::Ended = self.session {
+			return Err(ended());
+		}
 		// Every frame fed has already come back out, so there is no tail to wait
 		// for and no reason to cycle the codec through end of stream. This is the
-		// common case: the format asks for a one-frame pipeline.
+		// common case: the format asks for a one-frame pipeline. A drained session
+		// has nothing pending either.
 		if self.pending.is_empty() {
 			return Ok(());
 		}
 
-		// Flushed whatever the drain did: end of input leaves the codec refusing
-		// input, a drain cut short included, and only a flush takes that back.
-		// Nothing more is needed in synchronous mode: the NDK documents the
-		// `AMediaCodec_start` after a flush as an asynchronous-mode requirement.
 		let tail = self.drain_tail();
-		// The flush discards whatever the codec still held, so none of it will be
-		// paired with an output.
+		// Whatever the codec still held goes with it, so none of it will be paired
+		// with an output.
 		self.pending.clear();
-		if let Err(err) = self.codec.flush() {
-			self.input = Input::Ended;
-			return Err(codec_err("flush", err));
-		}
-		// A flush drops the reference frames, so the next picture has to be an
-		// IDR. Asked for rather than assumed: not every encoder inserts one.
-		self.keyframe_pending = true;
-		// Android does not promise a flush restores an encoder whose drain failed.
-		if tail.is_err() {
-			self.input = Input::Ended;
-		}
+		// Released either way, since end of input leaves it refusing more, a drain
+		// cut short included. A codec whose drain failed gets no successor.
+		self.session = match tail {
+			Ok(()) => Session::Drained,
+			Err(_) => Session::Ended,
+		};
 		tail
 	}
 
@@ -466,9 +468,16 @@ impl Backend for MediaCodec {
 		// rate control loop wants. The NDK does warn that a parameter change may
 		// silently fail to apply, and nothing in the API distinguishes that from
 		// one that took, so a device that ignores this reports success.
+		let bitrate = clamp_i32(bitrate);
+		// Also what a codec reopened after a flush starts at.
+		self.format.set_i32(KEY_BIT_RATE, bitrate);
+		if let Session::Drained = self.session {
+			return Ok(());
+		}
 		let mut params = MediaFormat::new();
-		params.set_i32(KEY_VIDEO_BITRATE, clamp_i32(bitrate));
-		self.codec
+		params.set_i32(KEY_VIDEO_BITRATE, bitrate);
+		self.session
+			.codec()?
 			.set_parameters(params)
 			.map_err(|e| codec_err("set the bitrate", e))
 	}
@@ -485,6 +494,28 @@ impl Backend for MediaCodec {
 		// Hints an older device drops silently, and the NDK does not say which.
 		Applied::unconfirmed("low-latency and no-B-frame hints requested, unconfirmed; CBR")
 	}
+}
+
+/// The MIME type MediaCodec names `codec` by.
+fn mime(codec: Codec) -> &'static str {
+	// backend::open only routes codecs this backend advertises, so the match is
+	// exhaustive; a new Codec variant won't compile here until it's handled.
+	match codec {
+		Codec::H264 => MIME_H264,
+		Codec::H265 => MIME_H265,
+	}
+}
+
+/// Create, configure, and start the device's preferred encoder for `codec`.
+fn start(codec: Codec, format: &MediaFormat) -> Result<media_codec::MediaCodec, Error> {
+	let mime = mime(codec);
+	let encoder = media_codec::MediaCodec::from_encoder_type(mime)
+		.ok_or_else(|| Error::codec(anyhow::anyhow!("no MediaCodec encoder for {mime}")))?;
+	encoder
+		.configure(format, None, MediaCodecDirection::Encoder)
+		.map_err(|e| codec_err("configure", e))?;
+	encoder.start().map_err(|e| codec_err("start", e))?;
+	Ok(encoder)
 }
 
 /// The `AMediaFormat` describing what we want encoded and how.
