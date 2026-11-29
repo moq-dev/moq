@@ -13,6 +13,17 @@
 //! only holds its readers' demand upstream, and stands in for them while none of that front's
 //! readers counts here (see `Subscribing::stand_in`): until one does, a group that lands is
 //! still owed to them, whatever other fronts sharing the copy read.
+//!
+//! Known limits, accepted as rare and no worse than owing every group to any consumer:
+//! - A front's stand-in ends once any one of its readers counts, so another of its
+//!   subscribers still resolving is owed only what the counted readers admit. A group past
+//!   the cache's tail that lands only in its ranges then may shed its start.
+//! - Behind chained fronts, the inner front's stand-in on the ingest copy admits everything
+//!   until one of its readers, the outer front's copy, resolves. An outer subscriber that
+//!   subscribes, caps, and never polls holds even the groups its cap excludes paused until it
+//!   polls or drops, as it holds every group it admits.
+//! - A move that loses admission wakes every parked writer of the track, not only those whose
+//!   group it let go; each re-checks and parks again if still owed.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -86,7 +97,7 @@ impl Admits {
 	}
 
 	/// Ready once no cursor admits group `key`; otherwise `waiter` wakes at the next move that
-	/// may let it go.
+	/// loses any admission, whether or not it lets this group go.
 	pub(in crate::model) fn poll_passed(&self, key: u64, waiter: &kio::Waiter) -> Poll<()> {
 		let mut state = self.lock();
 		if !state.admits(key) {
