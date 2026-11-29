@@ -27,6 +27,11 @@ export class Observed<T> extends Signal<T> {
 		};
 	}
 
+	// Signal's own watch owes its first call to the callback it registered, which `subscribe` wraps.
+	override watch(fn: Listener<T>): Dispose {
+		return watchVia(this, fn);
+	}
+
 	override changed(): Promise<T>;
 	override changed(fn: Listener<T>): Dispose;
 	override changed(fn?: Listener<T>): Promise<T> | Dispose {

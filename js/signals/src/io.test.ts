@@ -111,9 +111,32 @@ test("getter passes through a Signal from an older package version", () => {
 		peek: () => 3,
 		changed: (() => {}) as Getter<number>["changed"],
 		subscribe: () => () => {},
+		watch: () => () => {},
 	} as unknown as Getter<number>;
 
 	expect(getter(old)).toBe(old);
+});
+
+test("getter adds watch to a readable that predates it", async () => {
+	// An older copy's Computed, or an adapter written before watch, has only the three methods.
+	const source = new Signal(1);
+	const old = {
+		[Symbol.for("@moq/signals.getter")]: true,
+		peek: () => source.peek(),
+		changed: ((fn?: (value: number) => void) =>
+			fn ? source.changed(fn) : source.changed()) as Getter<number>["changed"],
+		subscribe: (fn: (value: number) => void) => source.subscribe(fn),
+	} as unknown as Getter<number>;
+
+	const read = getter(old);
+	expect(read.peek()).toBe(1);
+	const seen: number[] = [];
+	const dispose = read.watch((value) => seen.push(value));
+	await settle();
+	source.set(2);
+	await settle();
+	expect(seen).toEqual([1, 2]);
+	dispose();
 });
 
 test("getter reuses a foreign readable instead of freezing it", async () => {

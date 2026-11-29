@@ -112,7 +112,7 @@ export type StreamState = "stopped" | "starting" | "live" | "reconnecting" | "st
 export interface Stats {
 	/** Bytes the output has sent since it last (re)started. */
 	bytes: number;
-	/** Bits per second over the last second; `undefined` until two samples exist. */
+	/** Bits per second over the last second; absent until two samples exist. */
 	bitrate?: number;
 	/** How congested the output is, from 0 to 1, as OBS's status bar shows it. */
 	congestion: number;
@@ -556,7 +556,8 @@ export class Obs {
 				const seconds = previous ? at.since(previous.at).asSecs() : 0;
 				this.#stats.set({
 					bytes: status.outputBytes,
-					bitrate: sent !== undefined && seconds > 0 ? (sent * 8) / seconds : undefined,
+					// Absent rather than `undefined` until a sample pair exists, so `"bitrate" in stats` narrows.
+					...(sent !== undefined && seconds > 0 ? { bitrate: (sent * 8) / seconds } : {}),
 					congestion: status.outputCongestion,
 					frames: {
 						total: status.outputTotalFrames,

@@ -127,14 +127,15 @@ export class Renderer {
 			return;
 		}
 
-		// Without a place in the viewport, only the tab's visibility applies.
+		// Without a place in the viewport, only the tab's visibility applies, and a worker has no tab.
 		const offscreen = typeof OffscreenCanvas !== "undefined" && canvas instanceof OffscreenCanvas;
+		const page = typeof document === "undefined" ? undefined : document;
 		let intersecting = offscreen;
 		const update = () => {
-			this.#visible.set(intersecting && !document.hidden);
+			this.#visible.set(intersecting && !page?.hidden);
 		};
 		update();
-		effect.event(document, "visibilitychange", update);
+		if (page) effect.event(page, "visibilitychange", update);
 		effect.cleanup(() => this.#visible.set(false));
 		if (offscreen) return;
 

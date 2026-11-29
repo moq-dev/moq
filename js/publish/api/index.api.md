@@ -151,8 +151,7 @@ export type BroadcastOutput = {
 
 export type BroadcastProps = Signals.Inputs<BroadcastInput>;
 
-export class CatalogProducer {
-	constructor();
+export interface CatalogProducer {
 	mutate(fn: (catalog: Hang.Catalog.Root) => void): void;
 }
 

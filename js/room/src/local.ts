@@ -92,10 +92,10 @@ export class Local {
 
 	constructor(props: LocalProps) {
 		this.identity = getter(props.identity);
-		this.enabled = Signal.from(props.enabled ?? false);
-		const cameraEnabled = Signal.from(props.camera?.enabled ?? false);
-		const microphoneEnabled = Signal.from(props.microphone?.enabled ?? false);
-		const screenEnabled = Signal.from(props.screen?.enabled ?? false);
+		this.enabled = knob("enabled", props.enabled);
+		const cameraEnabled = knob("camera.enabled", props.camera?.enabled);
+		const microphoneEnabled = knob("microphone.enabled", props.microphone?.enabled);
+		const screenEnabled = knob("screen.enabled", props.screen?.enabled);
 		this.typing = new Signal(false);
 		this.chatting = new Signal(false);
 		this.user = userFields(props.user);
@@ -305,6 +305,14 @@ export class Local {
 	close() {
 		this.#signals.close();
 	}
+}
+
+// A switch as a writable Signal. A read-only readable, as this once accepted, would be stored as the
+// value and read as truthy, so it is refused before anything captures or announces.
+function knob(name: string, value: boolean | Signal<boolean> | undefined): Signal<boolean> {
+	const signal = Signal.from(value ?? false);
+	if (typeof signal.peek() !== "boolean") throw new TypeError(`Local ${name} takes a boolean or a Signal<boolean>`);
+	return signal;
 }
 
 /** Types on {@link Local}: one per device, each holding that device's switch and what it feeds. */

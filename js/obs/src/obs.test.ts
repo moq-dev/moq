@@ -445,6 +445,8 @@ test("polls stats only while live", async () => {
 		congestion: 0.25,
 		frames: { total: 30, dropped: 2, skipped: 0 },
 	});
+	// Absent, not `undefined`, so `"bitrate" in stats` narrows it to a number.
+	expect(Object.hasOwn(client.stats.peek() ?? {}, "bitrate")).toBe(false);
 
 	fake.bytes = 2000;
 	fake.skipped = 7;

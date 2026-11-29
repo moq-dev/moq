@@ -115,3 +115,17 @@ test("independent observers may share a callback", async () => {
 	second();
 	expect(value.wanted.peek()).toBe(false);
 });
+
+test("watching delivers the current value first and holds demand until disposed", async () => {
+	const observed = new Observed(1);
+	const seen: number[] = [];
+	const dispose = observed.watch((value) => seen.push(value));
+	expect(observed.wanted.peek()).toBe(true);
+	await Promise.resolve();
+	expect(seen).toEqual([1]);
+	observed.set(2);
+	await Promise.resolve();
+	expect(seen).toEqual([1, 2]);
+	dispose();
+	expect(observed.wanted.peek()).toBe(false);
+});

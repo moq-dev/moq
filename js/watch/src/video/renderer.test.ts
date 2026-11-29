@@ -170,4 +170,32 @@ describe("Renderer", () => {
 			}
 		}
 	});
+
+	it("downloads into an OffscreenCanvas in a worker, which has no tab to hide", async () => {
+		const saved = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");
+		const Offscreen = class {
+			getContext = () => null;
+		};
+		Object.defineProperty(globalThis, "OffscreenCanvas", { configurable: true, writable: true, value: Offscreen });
+		expect(typeof document).toBe("undefined");
+
+		const decoder = {
+			out: {
+				display: new Signal(undefined),
+				frame: new Signal<VideoFrame | undefined>(undefined),
+				interlaced: new Signal(false),
+			},
+			source: { out: { catalog: new Signal(undefined) } },
+		} as unknown as Decoder;
+		const canvas = new Offscreen() as unknown as OffscreenCanvas;
+		const renderer = new Renderer({ decoder, canvas, visible: "20%", backend: "2d" });
+		try {
+			await settle();
+			expect(renderer.out.visible.peek()).toBe(true);
+		} finally {
+			renderer.close();
+			if (saved) Object.defineProperty(globalThis, "OffscreenCanvas", saved);
+			else Reflect.deleteProperty(globalThis, "OffscreenCanvas");
+		}
+	});
 });

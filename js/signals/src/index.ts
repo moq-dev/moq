@@ -638,8 +638,9 @@ export function readonlys<T extends SignalMap>(signals: T): Readonlys<T> {
  *
  * A readable is any {@link Getter}: a `Signal`, `Computed`, `Once`, or {@link Derived}
  * from this package (including another copy's branded `Signal`), a {@link readonlys}
- * output, or a foreign adapter with the same three methods. {@link getter} reuses those
- * as-is and wraps any other value in a fresh `Signal`. Shape is the discriminator, not a
+ * output, or a foreign adapter with the same methods. {@link getter} reuses those as-is,
+ * forwards one that lacks `watch` (an older copy's, or an adapter written before it) with
+ * `watch` added, and wraps any other value in a fresh `Signal`. Shape is the discriminator, not a
  * brand: an object whose `peek`, `subscribe`, and `changed` are functions is a readable,
  * including data that happens to carry those three functions. A plain object with a
  * `peek` data field is not.
@@ -669,10 +670,22 @@ export type GetterInit<T> = T | Getter<T>;
  */
 export function getter<T>(value: GetterInit<T>): Getter<T> {
 	if (branded(value, GETTER_BRAND) || branded(value, SIGNAL_BRAND) || getterShaped(value)) {
-		return value as Getter<T>;
+		const readable = value as Getter<T>;
+		return typeof readable.watch === "function" ? readable : withWatch(readable);
 	}
 
 	return new Signal(value as T);
+}
+
+// Forwards a readable that predates `Getter.watch`, such as an older copy's Computed, adding it.
+function withWatch<T>(readable: Omit<Getter<T>, "watch">): Getter<T> {
+	return {
+		[GETTER_BRAND]: true,
+		peek: () => readable.peek(),
+		changed: ((fn?: Subscriber<T>) => (fn ? readable.changed(fn) : readable.changed())) as Getter<T>["changed"],
+		subscribe: (fn: Subscriber<T>) => readable.subscribe(fn),
+		watch: (fn: Subscriber<T>) => watchVia(readable, fn),
+	} as Getter<T>;
 }
 
 // Shape, not brand: a foreign adapter and an older unbranded readable both match.

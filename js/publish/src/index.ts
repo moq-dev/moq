@@ -19,7 +19,7 @@ export { assets } from "./assets";
 /** Audio capture and encoding. */
 export * as Audio from "./audio";
 export { Broadcast, type BroadcastInput, type BroadcastOutput, type BroadcastProps, type OnDemand } from "./broadcast";
-export { CatalogProducer } from "./catalog";
+export type { CatalogProducer } from "./catalog";
 export type { Fanout } from "./fanout";
 /** The page's media clock, which every timestamp this package publishes is stamped on. */
 export * as MediaClock from "./media-clock";
