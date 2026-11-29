@@ -399,7 +399,8 @@ for (const name of ["x11", "android", "cpp", "audio-quality", "oss-scanner", "ru
 		`nightly must call ${name}.yml`,
 	);
 }
-for (const job of ["release-swift-lib", "release-shared-ffi", "release-dart", "release-js", "release-kt-lib"]) {
+// The Kotlin wrapper stages inside release-shared-ffi's Kotlin package job.
+for (const job of ["release-swift-lib", "release-shared-ffi", "release-dart", "release-js"]) {
 	assert.ok(nightly.jobs[job], `nightly must dry-run ${job}`);
 }
 

@@ -4,6 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { race } from "@moq/signals";
 import fc from "fast-check";
 import { DEFAULT_EXPIRY, Pool } from "./cache.ts";
+import { Delivered } from "./delivered.ts";
 import { joinTick } from "./demand.ts";
 import { Runs } from "./drops.ts";
 import {
@@ -26,7 +27,7 @@ import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { authoredInfo, type Range, Subscription, Producer as TrackProducer } from "./track.ts";
 import { unwanted } from "./util/demand.ts";
-import { rangesStart, union } from "./window.ts";
+import { Budget, rangesStart, union } from "./window.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -7715,4 +7716,259 @@ test("an arrival read judges the keys below a late group again", async () => {
 		producer.close();
 		installed.close();
 	}
+});
+
+// A reader's fold judges a gap by its own successor: an empty group landing late, after the group
+// above it, bounds nothing below it and restarts their wall clock, so the keys below it stay owed
+// after the group above goes stale, as a reader that never folded judges them.
+test("an arrival read keeps the gap below a late empty group it handed out", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+	try {
+		putGroup(producer, 0n, 0);
+		const reader = producer.subscribe(latest(Duration.millis(200)));
+		expect(drainArrivals(reader)).toEqual([0n]);
+		putGroup(producer, 40n, 40);
+		expect(drainArrivals(reader)).toEqual([40n]);
+		await clock.advance(Duration.millis(100));
+		hooks.createEmpty(producer, 30n).finish();
+		expect(drainArrivals(reader)).toEqual([30n]);
+		// 40 arrived a full budget ago, 30 only half of one.
+		await clock.advance(Duration.millis(100));
+		putGroup(producer, 300n, 300);
+		expect(drainArrivals(reader)).toEqual([300n]);
+		expect(hooks.handedOut(reader, 29n)).toBe(false);
+		putGroup(producer, 29n, 29);
+		expect(drainArrivals(reader)).toEqual([29n]);
+		reader.close();
+	} finally {
+		producer.close();
+		installed.close();
+	}
+});
+
+// A closed reader judges a gap by the arrivals it kept: a group that landed late inside the gap still
+// bounds the keys below it, so a fold under the group above leaves them owed.
+test("a closed reader's fold keeps the keys below a late group it kept the arrival of", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+	try {
+		const reader = producer.subscribe(latest(Duration.millis(200)));
+		for (const key of [0n, 40n, 60n]) {
+			putGroup(producer, key, Number(key));
+			expect(drainArrivals(reader)).toEqual([key]);
+		}
+		// 40 is past the budget by 60's arrival; 30 lands after it, still unread at the close.
+		await clock.advance(Duration.millis(250));
+		hooks.createEmpty(producer, 30n).finish();
+		reader.close();
+		const delivered = new Delivered();
+		for (const key of [0n, 40n, 60n]) delivered.add(key);
+		hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(200), ranges: undefined });
+		expect(delivered.has(29n)).toBe(false);
+	} finally {
+		producer.close();
+		installed.close();
+	}
+});
+
+// A cached group outside the reader's window, ended by its own end at a gap's top, judges no key
+// below it: those share the late unstamped group above as successor, which leaves their reach
+// unbounded. Mirrors the Rust `a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap`.
+test("a fold keeps the keys below a group outside the window ended at a gap's top", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+	try {
+		const reader = producer.subscribe({ ranges: [{ start: 0n, end: 20n }, { start: 40n }] });
+		putGroup(producer, 0n, 0);
+		putGroup(producer, 60n, 60);
+		await clock.advance(Duration.millis(100));
+		hooks.createEmpty(producer, 40n).finish();
+		const ended = hooks.createEmpty(producer, 39n);
+		ended.writeFrame(textFrame("x", Timestamp.fromMillis(39)));
+		ended.finishAt(40n);
+		// 60 arrived a full budget ago, 40 only half of one.
+		await clock.advance(Duration.millis(100));
+		putGroup(producer, 300n, 300);
+		const delivered = new Delivered();
+		for (const key of [0n, 40n, 60n, 300n]) delivered.add(key);
+		hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(200), ranges: undefined });
+		expect(delivered.has(38n)).toBe(false);
+		reader.close();
+	} finally {
+		producer.close();
+		installed.close();
+	}
+});
+
+// A cached group ended by its own end judges itself by it, not by the group above, whose leading
+// frames may start before that end. Mirrors the Rust
+// `a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh`.
+test("a fold keeps a group outside the window its own end keeps fresh", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+	try {
+		const reader = producer.subscribe({ ranges: [{ start: 0n, end: 20n }, { start: 200n }] });
+		putGroup(producer, 0n, 0);
+		putGroup(producer, 200n, 150);
+		putGroup(producer, 230n, 160);
+		const ended = hooks.createEmpty(producer, 199n);
+		ended.writeFrame(textFrame("x", Timestamp.fromMillis(140)));
+		ended.finishAt(200n);
+		await clock.advance(Duration.millis(50));
+		putGroup(producer, 300n, 260);
+		const delivered = new Delivered();
+		for (const key of [0n, 200n, 230n, 300n]) delivered.add(key);
+		hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(100), ranges: undefined });
+		// 199 ends 60 ms behind the edge, though 200 starts presenting 110 ms behind it.
+		expect(delivered.has(199n)).toBe(false);
+		reader.close();
+	} finally {
+		producer.close();
+		installed.close();
+	}
+});
+
+// A fold over a gap holding many groups outside the window, each ended by its own end, finds the
+// successor they share once: judging each by its own end costs no rescan of the groups above it, so
+// the work grows with the groups, not their square.
+test("a fold finds the successor of the groups outside the window once", async () => {
+	const failed = spyOn(hooks, "groupFailed");
+	// How many groups the fold looks at over a gap of `count` groups outside the window.
+	const scans = async (count: bigint) => {
+		const clock = new Manual();
+		const installed = clock.install();
+		const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+		try {
+			const reader = producer.subscribe({ ranges: [{ start: 0n, end: 0n }, { start: count + 1n }] });
+			for (let key = 0n; key <= count + 2n; key++) {
+				const group = hooks.createEmpty(producer, key);
+				group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
+				if (key >= 1n && key <= count) group.finishAt(key + 1n);
+				else group.finish();
+			}
+			// Every key below the edge is past the budget by its successor's arrival.
+			await clock.advance(Duration.millis(200));
+			putGroup(producer, count + 3n, Number(count) + 1000);
+			const delivered = new Delivered();
+			for (const key of [0n, count + 1n, count + 2n, count + 3n]) delivered.add(key);
+			failed.mockClear();
+			hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(100), ranges: undefined });
+			const looked = failed.mock.calls.length;
+			expect(delivered.has(count)).toBe(true);
+			reader.close();
+			return looked;
+		} finally {
+			producer.close();
+			installed.close();
+		}
+	};
+	try {
+		const once = await scans(500n);
+		// Linear work at most doubles with the gap; a rescan per group quadruples it.
+		expect(await scans(1000n)).toBeLessThanOrEqual(2 * once);
+	} finally {
+		failed.mockRestore();
+	}
+});
+
+// What an arrival read's budget fold writes off, over random groups landing in any order (stamped,
+// empty, or yet to start), groups starting, the clock moving, budgets moving, and the cache evicting,
+// is only what each key's own successor puts past the budget then: a reader that folded asks for no
+// fewer keys than one that judges each key alone. Mirrors the Rust
+// `a_fold_writes_off_only_keys_stale_by_their_own_successor`.
+test("a fold writes off only keys stale by their own successor", async () => {
+	const KEYS = 120n;
+	type Op =
+		| { kind: "land"; key: bigint; form: "stamped" | "empty" | "open" }
+		| { kind: "start"; index: number; empty: boolean }
+		| { kind: "advance"; ms: number }
+		| { kind: "budget"; max: number };
+	const op: fc.Arbitrary<Op> = fc.oneof(
+		{
+			weight: 6,
+			arbitrary: fc.record({
+				kind: fc.constant("land" as const),
+				key: fc.bigInt({ min: 0n, max: KEYS - 1n }),
+				form: fc.constantFrom("stamped" as const, "stamped" as const, "empty" as const, "open" as const),
+			}),
+		},
+		{
+			weight: 1,
+			arbitrary: fc.record({ kind: fc.constant("start" as const), index: fc.nat(), empty: fc.boolean() }),
+		},
+		{
+			weight: 2,
+			arbitrary: fc.record({ kind: fc.constant("advance" as const), ms: fc.integer({ min: 1, max: 300 }) }),
+		},
+		{
+			weight: 1,
+			arbitrary: fc.record({ kind: fc.constant("budget" as const), max: fc.constantFrom(20, 50, 100, 250) }),
+		},
+	);
+	await fc.assert(
+		fc.asyncProperty(
+			// A max age at or under the budget writes a group off for good, and a cache shorter than the
+			// budget lets go of groups still bounding the keys below them.
+			fc.constantFrom(null, 50, 100),
+			fc.constantFrom(150, 400),
+			fc.array(op, { minLength: 40, maxLength: 80 }),
+			async (maxAge, expiry, ops) => {
+				const clock = new Manual();
+				const installed = clock.install();
+				const producer = new TrackProducer("audio").accept({
+					timescale: Timescale.MILLI,
+					maxAge: maxAge === null ? null : Duration.millis(maxAge),
+				});
+				hooks.poolTrack(producer, new Pool({ expiry: Duration.millis(expiry) }));
+				hooks.receiveTrack(producer);
+				try {
+					const reader = producer.subscribe(latest(Duration.millis(50)));
+					const handed = new Set<bigint>();
+					const landed = new Set<bigint>();
+					const open: GroupProducer[] = [];
+					for (const step of ops) {
+						const before: boolean[] = [];
+						for (let key = 0n; key < KEYS; key++) before.push(hooks.handedOut(reader, key));
+						if (step.kind === "land" && !landed.has(step.key)) {
+							landed.add(step.key);
+							const group = hooks.createEmpty(producer, step.key);
+							if (step.form === "open") open.push(group);
+							else {
+								if (step.form === "stamped")
+									group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(step.key))));
+								group.finish();
+							}
+						} else if (step.kind === "start" && open.length > 0) {
+							const [group] = open.splice(step.index % open.length, 1);
+							// The cache may have let it go meanwhile.
+							if (group.closed.peek() === undefined) {
+								if (!step.empty)
+									group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(group.start))));
+								group.finish();
+							}
+						} else if (step.kind === "advance") {
+							await clock.advance(Duration.millis(step.ms));
+						} else if (step.kind === "budget") {
+							reader.update(latest(Duration.millis(step.max)));
+						}
+						for (const key of drainArrivals(reader)) handed.add(key);
+						for (let key = 0n; key < KEYS; key++) {
+							if (before[Number(key)] || handed.has(key) || !hooks.handedOut(reader, key)) continue;
+							expect({ key, stale: hooks.staleAt(reader, key).expired() }).toEqual({ key, stale: true });
+						}
+					}
+					reader.close();
+				} finally {
+					producer.close();
+					installed.close();
+				}
+			},
+		),
+		{ numRuns: 200 },
+	);
 });

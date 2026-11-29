@@ -601,9 +601,8 @@ impl MoqRequest {
 		self.task
 			.run(move |state| async move {
 				let (request, answering) = state.request.take()?;
-				answering.settle(request.reject(error).await.map_err(|err| MoqError::Reject {
-					reason: format!("{err}"),
-				}))
+				request.reject(error);
+				answering.settle(Ok(()))
 			})
 			.await
 	}

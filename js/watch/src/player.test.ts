@@ -66,7 +66,7 @@ test("Player owns the shared pipeline and feeds output policy into decoders", as
 		expect(player.video.sync).toBe(player.sync);
 		expect(player.audio.sync).toBe(player.sync);
 		expect(player.renderer.decoder).toBe(player.video);
-		expect(player.emitter.source).toBe(player.audio);
+		expect(player.emitter.decoder).toBe(player.audio);
 		expect(player.video.in.enabled.peek()).toBe(true);
 		expect(player.audio.in.enabled.peek()).toBe(true);
 		expect(player.textRenderer.in.enabled.peek()).toBe(true);

@@ -5,7 +5,7 @@
  * @module
  */
 
-import type { Effect } from ".";
+import type { Effect } from "@moq/signals";
 
 /** Options for {@link create}: styles, classes, dataset, attributes, plus any element properties. */
 export type CreateOptions<T extends HTMLElement> = {

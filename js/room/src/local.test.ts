@@ -20,7 +20,7 @@ class FakePipeline {
 }
 const broadcasts: { enabled: Signal<boolean> }[] = [];
 class FakeBroadcast {
-	net = new Signal(undefined);
+	out = { active: new Signal(undefined) };
 	catalog = { mutate: (fn: (value: object) => void) => fn({}) };
 	constructor(props: { enabled: Signal<boolean> }) {
 		broadcasts.push(props);
@@ -122,4 +122,19 @@ test("a dismissed screen picker turns sharing off", async () => {
 	} finally {
 		local.close();
 	}
+});
+
+test("a read-only switch is refused before anything captures", () => {
+	sources.length = 0;
+	// It would otherwise be stored as the switch's value and read as on.
+	const enabled = { peek: () => false, subscribe: () => () => {}, changed: () => () => {}, watch: () => () => {} };
+	expect(
+		() =>
+			new Local({
+				connection: { origin: new Signal(undefined), allocator: new Signal(undefined) } as never,
+				identity: Path.from("alice"),
+				enabled: enabled as never,
+			}),
+	).toThrow(TypeError);
+	expect(sources).toHaveLength(0);
 });

@@ -290,7 +290,7 @@ impl Listings {
 	fn watched_by(&mut self, key: &TrackKey, handoff: &kio::Shared<Handoff>) -> Option<&mut Entry> {
 		self.entries
 			.get_mut(key)
-			.filter(|entry| entry.handoff.as_ref().is_some_and(|held| held.same_channel(handoff)))
+			.filter(|entry| entry.handoff.as_ref().is_some_and(|held| held.is_clone(handoff)))
 	}
 
 	/// End the entry held by the subscription with `request_id`: TRACK_ENDED unlists it as

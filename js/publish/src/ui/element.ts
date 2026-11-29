@@ -8,7 +8,7 @@
 
 import { Duration } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
+import * as DOM from "@moq/ui/dom";
 import type MoqPublish from "../element";
 import { center } from "./components/center";
 import { controlBar } from "./components/control-bar";

@@ -3456,7 +3456,7 @@ impl Route {
 				entry
 					.server
 					.as_ref()
-					.is_some_and(|server| server.same_channel(&request.home))
+					.is_some_and(|server| server.is_clone(&request.home))
 			});
 			if !home {
 				return false;
@@ -4995,7 +4995,7 @@ impl FrontServe {
 			table
 				.fronts
 				.remove_if(&(self.path.clone(), self.horizon, self.pin.clone()), |front| {
-					front.request.same_channel(&self.request)
+					front.request.is_clone(&self.request)
 				});
 		}
 		let serving_closing = self
@@ -5539,7 +5539,7 @@ impl kio::Task for FrontServe {
 								.lock()
 								.fronts
 								.remove_if(&(self.path.clone(), self.horizon, self.pin.clone()), |front| {
-									front.request.same_channel(&self.request)
+									front.request.is_clone(&self.request)
 								});
 							if let Ok(mut pending) = self.request.write() {
 								pending.refused = refused;
@@ -7109,7 +7109,7 @@ impl OriginState {
 		self.routes
 			.covering(path)
 			.find(|entry| {
-				entry.lends && entry.live() && entry.server.as_ref().is_some_and(|other| other.same_channel(server))
+				entry.lends && entry.live() && entry.server.as_ref().is_some_and(|other| other.is_clone(server))
 			})
 			.filter(|entry| entry.authorizes(path))
 			.map(|entry| Lent {
@@ -7146,7 +7146,7 @@ impl OriginState {
 			for entry in self.routes.at_mut(at) {
 				let same = entry.lends
 					&& entry.identity == *spent
-					&& (entry.server.as_ref()).is_some_and(|other| other.same_channel(&server));
+					&& (entry.server.as_ref()).is_some_and(|other| other.is_clone(&server));
 				if same {
 					entry.identity = identity.clone();
 					entry.epoch = 0;
@@ -7238,7 +7238,7 @@ impl Claim {
 			return None;
 		}
 		let entry = table.best_route(path, Horizon::default(), &HashSet::new(), |entry| {
-			entry.server.as_ref().is_some_and(|entry| entry.same_channel(server))
+			entry.server.as_ref().is_some_and(|entry| entry.is_clone(server))
 		})?;
 		let via = entry.via;
 		let identity = entry.identity.clone();
@@ -7337,7 +7337,7 @@ impl ServeState {
 		if self.closed {
 			return None;
 		}
-		self.requests.remove_if(path, |p| p.same_channel(producer))?;
+		self.requests.remove_if(path, |p| p.is_clone(producer))?;
 		Some(())
 	}
 
@@ -7356,18 +7356,18 @@ impl ServeState {
 
 	/// Drop the still-pending entry, if it is still ours.
 	fn forget(shared: &kio::Shared<Self>, path: &Path, producer: &kio::Producer<PendingBroadcast>) {
-		shared.lock().requests.remove_if(path, |p| p.same_channel(producer));
+		shared.lock().requests.remove_if(path, |p| p.is_clone(producer));
 	}
 
 	/// Queue the still-pending entry again for the next handler, its requesters still waiting,
 	/// or drop it as [`Self::forget`] does when no handler is left to take it.
 	fn requeue(shared: &kio::Shared<Self>, path: &Path, producer: &kio::Producer<PendingBroadcast>) {
 		let mut state = shared.lock();
-		if !state.requests.get(path).is_some_and(|p| p.same_channel(producer)) {
+		if !state.requests.get(path).is_some_and(|p| p.is_clone(producer)) {
 			return;
 		}
 		if !state.requests.requeue(path.clone()) {
-			state.requests.remove_if(path, |p| p.same_channel(producer));
+			state.requests.remove_if(path, |p| p.is_clone(producer));
 		}
 	}
 }
@@ -7929,7 +7929,7 @@ impl Consumer {
 		};
 		let routing = self.proxy
 			&& subscribe.link() != Link::Local
-			&& self.shared.same_channel(&subscribe.shared)
+			&& self.shared.is_clone(&subscribe.shared)
 			&& whole(&self.root, &self.scope)
 			&& whole(subscribe.root(), &subscribe.scope);
 		routing.then(|| self.route_node().me())

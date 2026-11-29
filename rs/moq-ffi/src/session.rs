@@ -175,8 +175,14 @@ impl From<MoqQuicConfig> for moq_tokio::quic::Config {
 	fn from(config: MoqQuicConfig) -> Self {
 		let mut quic = Self::default();
 		quic.max_streams = config.max_streams;
-		quic.idle_timeout = config.idle_timeout.map(Into::into);
-		quic.ping_interval = config.ping_interval.map(Into::into);
+		// This API spells "none" and "derive" as zero, which moq-tokio refuses.
+		quic.idle_timeout = config
+			.idle_timeout
+			.map(|timeout| (!timeout.is_zero()).then_some(timeout).into());
+		quic.ping_interval = config
+			.ping_interval
+			.filter(|interval| !interval.is_zero())
+			.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
 		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0);
@@ -367,7 +373,10 @@ impl Client {
 		}
 		connect.version = parse_versions(&config.versions)?;
 		connect.tokens = parse_tokens(config.tokens)?;
-		connect.timeout = config.timeout.map(Into::into);
+		// Zero waits forever here, `none` in moq-tokio.
+		connect.timeout = config
+			.timeout
+			.map(|timeout| (!timeout.is_zero()).then_some(timeout).into());
 		connect.race = config.race.map(Into::into);
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
 

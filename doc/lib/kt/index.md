@@ -5,9 +5,9 @@ description: Coroutines and Flow for Android and the JVM via dev.moq:moq
 
 # Kotlin
 
-[![Maven Central](https://img.shields.io/maven-central/v/dev.moq/moq)](https://central.sonatype.com/artifact/dev.moq/moq)
+[![maven.moq.dev](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fmaven.moq.dev%2Fdev%2Fmoq%2Fmoq%2Fmaven-metadata.xml\&label=maven.moq.dev)](https://maven.moq.dev/dev/moq/moq/maven-metadata.xml)
 
-`dev.moq:moq` on Maven Central: a Kotlin Multiplatform wrapper with a
+`dev.moq:moq` on maven.moq.dev: a Kotlin Multiplatform wrapper with a
 `Moq.connect(...)` facade, `Flow`s for every live sequence, and structured
 cancellation that reaches the native consumer. It pulls in `dev.moq:moq-ffi`,
 which carries the native binaries for Android 8.0+ (API 26; arm64-v8a,
@@ -44,6 +44,16 @@ root for moq-net handles, so qualify them when both packages are star-imported. 
 video codecs live in `dev.moq.audio` and `dev.moq.video` only.
 
 ```kotlin ignore
+// settings.gradle.kts. A build.gradle.kts with its own `repositories` block
+// overrides this list by default, so add maven.moq.dev to that block instead.
+dependencyResolutionManagement {
+    repositories {
+        maven("https://maven.moq.dev")
+        mavenCentral()
+    }
+}
+
+// build.gradle.kts
 dependencies {
     implementation("dev.moq:moq:<version>")   // latest: see the badge above
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
@@ -151,6 +161,6 @@ A catalog that needs a newer moq-hang draft than this build reads raises `MoqExc
 
 ## Reference
 
-- API reference: [javadoc.io/doc/dev.moq/moq](https://javadoc.io/doc/dev.moq/moq)
+- API reference: [javadoc.io/doc/dev.moq/moq](https://javadoc.io/doc/dev.moq/moq), for the releases through 0.5.3 that Maven Central holds; later ones ship their KDoc as the `javadoc` jar
 - Source: [`kt/`](https://github.com/moq-dev/moq/tree/main/kt); `just kt check` builds and tests locally
-- Artifacts: [dev.moq:moq](https://central.sonatype.com/artifact/dev.moq/moq), [dev.moq:moq-ffi](https://central.sonatype.com/artifact/dev.moq/moq-ffi)
+- Artifacts: [dev.moq:moq](https://maven.moq.dev/dev/moq/moq/maven-metadata.xml), [dev.moq:moq-ffi](https://maven.moq.dev/dev/moq/moq-ffi/maven-metadata.xml) on maven.moq.dev. Releases through `dev.moq:moq` 0.5.3 and `dev.moq:moq-ffi` 0.4.27 are also on Maven Central.

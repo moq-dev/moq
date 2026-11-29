@@ -10,6 +10,10 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit):
 
 - ✅ Take all `moq-relay`, `moq-cli`, and gateway breaking API fixes in `m2` (rejected: leaving `moq-cli` flags as-is; fixing only panicking APIs and deferring renames/CLI/gateway symmetry).
 
+Decided 2026-11-29 (maintainer, `/quest-plan` relitigation of [moq-dev/moq#9930](https://github.com/moq-dev/moq/pull/9930)):
+
+- ✅ Keep `moq-relay::internal` (matching `[internal]` and `--internal-listen` so Rust and config stay aligned), keep `--max-delay` separate from `--delay` (signaling instant/variable-latency sinks vs fixed-delay paced sinks), and keep bare `--listen`/`--connect` on gateway subcommands (`rtmp`, `srt`, `webrtc`, `rtsp`) (supersedes those three renames in the 2026-11-28 plan; rejected: prefixing gateway flags `--<proto>-*`; keeping `#9930` as written).
+
 Changes:
 
 1. **`rs/moq-relay` library API cleanup:**
@@ -17,10 +21,10 @@ Changes:
    - Remove `fetch_group` (`rs/moq-relay/src/lib.rs`, move to `moq-cli` or `moq-net`) and `handoff` (binary-only Linux supervisor calling `std::process::exit`) from `moq-relay`'s public library API.
    - Split `web::Web` (`rs/moq-relay/src/web.rs`) into a builder vs immutable `Web` so `with_listen`/`with_shutdown`/`with_quic`/`with_sessions` cannot panic via `Arc::get_mut(...).expect(...)` after `routes()`.
    - Return a typed enum from `Config::parse_and_merge` (`rs/moq-relay/src/config.rs`) instead of calling `std::process::exit(0)` on `--help`/`--version`.
-   - Rename `moq_relay::auth::Token` (resolved grant, collides with `moq_auth::Token`) to `Grant` / `SessionAuth`, rename `pub mod internal` (ops HTTP listener) to `ops`, and remove duplicate `Relay::addr` vs `Relay::quic_addr`.
+   - Rename `moq_relay::auth::Token` (resolved grant, collides with `moq_auth::Token`) to `Granted` (or `Grant`), keep `pub mod internal` (`Relay::internal()` / `with_internal()`) matching `[internal]` / `--internal-listen`, and remove duplicate `Relay::addr` vs `Relay::quic_addr`.
 2. **`rs/moq-cli` flag and output consistency:**
-   - Standardize gateway-side listen/connect/TLS flags across `hls`, `rtmp`, `srt`, `webrtc`, `rtsp`, and `archive` so gateway endpoints no longer mix `--hls-listen` with bare `--listen`/`--connect`.
-   - Unify export latency flags (`--delay` vs `--max-delay`) across `fmp4`/`mp4`/`h264`/`h265`/`flv`/`mkv`/`ts`, and remove hidden `--linger` aliases (`rs/moq-cli/src/args.rs`).
+   - Keep bare `--listen`/`--connect` on `rtmp`, `srt`, `webrtc`, and `rtsp` subcommands (do not force `--rtmp-*`/`--srt-*`/`--webrtc-*`/`--rtsp-connect`).
+   - Keep `--max-delay` for instant/variable-latency sinks (`fmp4`, `mp4`, `h264`, `h265`) distinct from `--delay` for fixed-delay paced sinks (`ts`, `flv`, `mkv`, `rtmp`) and `--latency` for `srt`, and remove hidden `--linger` aliases (`rs/moq-cli/src/args.rs`).
    - Change `moq auth verify` (`rs/moq-cli/src/auth.rs`) to output JSON instead of Rust `{payload:#?}` debug format (matching `js/auth`), and align `moq auth serve` plural `limits.*` / `unix://` conventions with `moq-relay`.
 3. **Gateway crates (`moq-rtmp`, `moq-hls`, `moq-srt`, `moq-webrtc`, `moq-rtsp`):**
    - `moq-rtmp`: enforce TLS-or-plaintext at `Server` construction (so `accept()` cannot fail silently with `None`), propagate errors from `Publish::accept` and `Play::accept` instead of returning `Ok(())`, and tidy crate-root transport plumbing (`Conn`, `Stream`, `accept_stream`, `configure_socket`).
