@@ -22347,6 +22347,11 @@ rec {
           }
         ];
         features = {
+          "default" = [
+            "env-filter"
+            "toml"
+            "watch"
+          ];
           "env-filter" = [ "tracing-subscriber/env-filter" ];
           "jemalloc" = [
             "dep:tikv-jemallocator"
@@ -22362,6 +22367,7 @@ rec {
           "watch" = [ "dep:notify" ];
         };
         resolvedDefaultFeatures = [
+          "default"
           "env-filter"
           "jemalloc"
           "relay"

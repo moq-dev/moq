@@ -13,6 +13,9 @@ keywords = ["quic", "http3", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
+# A long-running process's file handling. The workspace dependency turns defaults off, so
+# each workspace crate names what it uses; moq-ffi leaves these off to stay small.
+default = ["env-filter", "toml", "watch"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # Test support, for dev-dependencies only: production builds never compile it, and it
 # can change in any release. It publishes `quic::driver`, the Tokio QUIC stack under the
@@ -31,7 +34,8 @@ relay = ["moq-net/relay"]
 # Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
 # it, those files are read once at startup.
 watch = ["dep:notify"]
-# Merge a TOML config file under the command line and environment: `cli::Merge`.
+# Read TOML files: a config file merged under the command line and environment
+# (`cli::Merge`), and a QUIC-LB peers file.
 toml = ["dep:toml"]
 # Accept span and field directives in `RUST_LOG`, which need a regex engine. Without it,
 # `Log::init` takes only levels per target.
