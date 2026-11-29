@@ -74,10 +74,19 @@ implementer's choice:
   it. In passthrough the output keeps the source's own PCR, so it pauses
   where the source did and continues. This is the "proven lag step" the
   maintainer decided to resync on.
-- **Fail only on drops resync can't fix.** Move the failure check in `steer`
-  outside the out-of-tolerance gate. Fail when frames keep missing their
-  deadlines after a resync, in either direction. Then no lag can leave the
-  export silently dropping, and no lag the slack absorbs can fail it.
+- **Fail on sustained drift, or on drops resync can't fix.** These are two
+  separate conditions:
+  - Keep the rate-based drift failure, computed on the fit with phase-step
+    samples excluded, and make it count the gap in both directions, not only
+    the rate's own (`lost * slow.signum()`). A source running fast gains
+    lead with its frames arriving early, never late, so only this check
+    catches it. The existing `drift` test (400 ppm against a 500 ms buffer)
+    must still fail.
+  - Separately, fail when frames keep missing their deadlines after a
+    resync.
+
+  Then no lag can leave the export silently dropping, real drift still fails
+  loudly, and no step the slack absorbs can fail it.
 - All of this runs in `push`/`steer` as frames arrive. None of it needs a
   timer or watchdog.
 
