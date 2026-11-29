@@ -236,6 +236,10 @@ struct TrackEntry {
 	legacy: Option<(Path, String)>,
 	/// Lite-05/06: the keys its sequence-numbered groups took.
 	rekey: Rekey,
+	/// Lite-05/06: the key each group stream still arriving took, by its sequence number, so a
+	/// SUBSCRIBE_DROP naming it ends the group. Each stream holds its entry, so stream credit
+	/// bounds it.
+	arriving: kio::Producer<BTreeMap<u64, u64>>,
 	/// Dropped with the entry, closing what a lite-05/06 stream waiting on its frame 0 watches.
 	live: kio::Producer<()>,
 }
@@ -258,8 +262,10 @@ struct Rekey {
 	/// Lite-06: the exclusive sequence number SUBSCRIBE_END named, until the group before it
 	/// arrives to key it.
 	end: Option<u64>,
-	/// The keys found to hold no group before the copy was accepted, which it applies on accept.
-	holes: Vec<(std::ops::Range<u64>, Gone)>,
+	/// The keys found to hold no group before the copy was accepted, each with the key of the
+	/// parked group whose arrival proved them. Kept only while that stream waits, so a peer
+	/// resetting parked streams can't grow it past its stream credit; the accept applies the rest.
+	holes: Vec<(u64, std::ops::Range<u64>, Gone)>,
 }
 
 /// Keyed groups numbered `first..=last` (by its map entry) with nothing unknown between them.
@@ -617,6 +623,20 @@ impl Drop for TrackEntry {
 	}
 }
 
+/// Lite-05/06: one group stream's entry in [`TrackEntry::arriving`], removed as the stream ends.
+struct Arriving {
+	arriving: kio::Producer<BTreeMap<u64, u64>>,
+	seq: u64,
+}
+
+impl Drop for Arriving {
+	fn drop(&mut self) {
+		if let Ok(mut arriving) = self.arriving.write() {
+			arriving.remove(&self.seq);
+		}
+	}
+}
+
 /// Counts one GROUP stream parked on its subscription for as long as it waits.
 struct ParkWait(Arc<atomic::AtomicUsize>);
 
@@ -647,6 +667,7 @@ impl TrackEntry {
 			first: None,
 			legacy: None,
 			rekey: Rekey::default(),
+			arriving: Default::default(),
 			live: Default::default(),
 		}
 	}
@@ -719,16 +740,22 @@ impl TrackEntry {
 
 	/// Give the copy to the subscription, opening the groups of the streams parked on it.
 	fn accept(&mut self, copy: Accepted, version: Version, now: crate::time::Instant) {
-		for (keys, gone) in std::mem::take(&mut self.rekey.holes) {
-			gone.apply(&copy.producer, keys);
+		let holes = std::mem::take(&mut self.rekey.holes);
+		let waiting = match &self.parked {
+			Some(parked) => match parked.write() {
+				Ok(mut state) => std::mem::take(&mut state.waiting),
+				Err(_) => Vec::new(),
+			},
+			None => Vec::new(),
+		};
+		for (from, keys, gone) in holes {
+			if waiting.iter().any(|(_, hdr, _)| hdr.key == from) {
+				gone.apply(&copy.producer, keys);
+			}
 		}
 		self.target = TrackTarget::Copy(copy);
 		let Some(parked) = self.parked.clone() else {
 			return;
-		};
-		let waiting = match parked.write() {
-			Ok(mut state) => std::mem::take(&mut state.waiting),
-			Err(_) => return,
 		};
 		let opened: Vec<_> = waiting
 			.into_iter()
@@ -763,14 +790,23 @@ impl TrackEntry {
 		let Some(parked) = &self.parked else {
 			return;
 		};
-		let (opened, done) = match parked.write() {
+		let (opened, done, key) = match parked.write() {
 			Ok(mut state) => {
+				let key = state
+					.waiting
+					.iter()
+					.find(|(waiting, _, _)| *waiting == ticket)
+					.map(|(_, hdr, _)| hdr.key);
 				state.waiting.retain(|(waiting, _, _)| *waiting != ticket);
 				let opened = state.opened.remove(&ticket);
-				(opened, state.opened.is_empty() && state.waiting.is_empty())
+				(opened, state.opened.is_empty() && state.waiting.is_empty(), key)
 			}
 			Err(_) => return,
 		};
+		// What its arrival proved goes with it, so parked streams bound what is held.
+		if let Some(key) = key {
+			self.rekey.holes.retain(|(from, _, _)| *from != key);
+		}
 		if let Some(Ok(Open::Group(opened))) = opened {
 			let _ = opened.group.abort(err.clone());
 		}
@@ -861,7 +897,7 @@ impl TrackEntry {
 		};
 		wire.key = key;
 		for (keys, gone) in keyed.holes {
-			self.hole(keys, gone);
+			self.hole(keys, gone, Some(key));
 		}
 		if let TrackTarget::Copy(Accepted { producer, .. }) = &mut self.target
 			&& let Some(end) = keyed.end
@@ -872,20 +908,43 @@ impl TrackEntry {
 		Ok(Some(wire))
 	}
 
+	/// Lite-05/06: note that the stream of the group numbered `seq`, keyed at `key`, is arriving,
+	/// until the returned guard drops with the stream.
+	fn arrive(&self, seq: u64, key: u64) -> Arriving {
+		if let Ok(mut arriving) = self.arriving.write() {
+			arriving.insert(seq, key);
+		}
+		Arriving {
+			arriving: self.arriving.clone(),
+			seq,
+		}
+	}
+
+	/// Lite-05/06: the keys of the groups still arriving whose sequence numbers are in `seqs`.
+	fn arriving_in(&self, seqs: std::ops::Range<u64>) -> Vec<u64> {
+		match self.arriving.write() {
+			Ok(arriving) => arriving.range(seqs).map(|(_, key)| *key).collect(),
+			Err(_) => Vec::new(),
+		}
+	}
+
 	/// Lite-05/06: account the stream of the group numbered `seq`, which holds no frame 0 the
 	/// copy can key, as `gone`, so the gaps around it can still close.
 	fn lost(&mut self, seq: u64, gone: Gone, held: Option<Reading>, now: crate::time::Instant) {
 		drop(self.reading(held, seq, now));
 		for (keys, gone) in self.rekey.drop(seq..seq + 1, gone) {
-			self.hole(keys, gone);
+			self.hole(keys, gone, None);
 		}
 	}
 
-	/// Lite-05/06: record `keys` as holding no group, on the copy or once it is accepted.
-	fn hole(&mut self, keys: std::ops::Range<u64>, gone: Gone) {
-		match &self.target {
-			TrackTarget::Copy(Accepted { producer, .. }) => gone.apply(producer, keys),
-			_ => self.rekey.holes.push((keys, gone)),
+	/// Lite-05/06: record `keys` as holding no group, on the copy, or once it is accepted if the
+	/// stream of the group keyed `from` is still parked then. Before the accept, a proof no parked
+	/// stream holds is forgotten, which costs a reader a wait there.
+	fn hole(&mut self, keys: std::ops::Range<u64>, gone: Gone, from: Option<u64>) {
+		match (&self.target, from) {
+			(TrackTarget::Copy(Accepted { producer, .. }), _) => gone.apply(producer, keys),
+			(_, Some(from)) => self.rekey.holes.push((from, keys, gone)),
+			(_, None) => {}
 		}
 	}
 
@@ -1914,6 +1973,8 @@ struct GroupRecv {
 	held: Option<Reading>,
 	/// Lite-05/06: closed once the subscription goes, which ends the wait for frame 0.
 	live: Option<kio::Consumer<()>>,
+	/// Lite-05/06: where a SUBSCRIBE_DROP naming this stream's sequence number finds its key.
+	arriving: Option<Arriving>,
 }
 
 /// Counts one GROUP stream parked on the peer's SETUP for as long as it lives.
@@ -1946,6 +2007,7 @@ impl GroupRecv {
 			park_wait: None,
 			held: None,
 			live: None,
+			arriving: None,
 		}
 	}
 
@@ -1994,7 +2056,10 @@ impl GroupRecv {
 				let mut subs = self.subscriber.subscribes.lock();
 				let entry = subs.get_mut(&received.subscribe).ok_or(Error::Cancel)?;
 				match entry.rekey(received, lead, &mut self.held, self.subscriber.runtime.now())? {
-					Some(hdr) => hdr,
+					Some(hdr) => {
+						self.arriving = Some(entry.arrive(wire, hdr.key));
+						hdr
+					}
 					None => return Poll::Ready(Ok(())),
 				}
 			}
@@ -7459,7 +7524,14 @@ mod tests {
 	async fn lite07_serving(
 		budget: Duration,
 	) -> (TrackServe, ServeLoop, kio::Producer<Tail>, crate::broadcast::Producer) {
-		let version = Version::Lite07;
+		serving_at(Version::Lite07, budget).await
+	}
+
+	/// [`lite07_serving`] on `version`.
+	async fn serving_at(
+		version: Version,
+		budget: Duration,
+	) -> (TrackServe, ServeLoop, kio::Producer<Tail>, crate::broadcast::Producer) {
 		let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
 		let subscriber = Subscriber::new(SubscriberConfig {
 			runtime: crate::time::sim(),
@@ -8426,8 +8498,41 @@ mod tests {
 		assert_eq!(group.start, 5, "the group that arrived is kept");
 	}
 
+	/// A lite-05/06 SUBSCRIBE_DROP naming a group whose stream is still arriving ends it with the
+	/// drop's code, by the key its stream took, as on lite-07, rather than leave its reader
+	/// waiting on a stream reset.
+	#[kio::test]
+	async fn a_legacy_drop_ends_its_arriving_group() {
+		let version = Version::Lite06;
+		let (serve, mut serving, tail, broadcast) = serving_at(version, Duration::from_millis(500)).await;
+		let entry = TrackEntry::new(None, tail);
+		// Sequence 2's stream keyed its group at 2000 and is still arriving.
+		let _arriving = entry.arrive(2, 2000);
+		serve.subscriber.subscribes.lock().insert(0, entry);
+		let mut arriving = serving.serving.create_empty(group::Info { start: 2000 }).unwrap();
+		arriving.write_frame(arriving.key_time(), b"x".as_slice()).unwrap();
+		let mut reader = broadcast
+			.consume()
+			.track("video")
+			.unwrap()
+			.subscribe(crate::track::Subscription::default().with_ranges([crate::track::Range::ALL]))
+			.await
+			.unwrap();
+		let mut group = reader.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"x");
+
+		let drop = lite::SubscribeDrop::new(2..3, &crate::StreamError::App(5), version);
+		let code = drop.error(version);
+		serving
+			.apply_response(&serve, lite::SubscribeResponse::Drop(drop))
+			.unwrap();
+		let res = group.read_frame().now_or_never();
+		assert!(matches!(&res, Some(Err(Error::Stream(err))) if *err == code), "{res:?}");
+		let _ = arriving.finish();
+	}
+
 	/// A SUBSCRIBE_DROP ends a group still arriving now, with its Error Code. A Lite05/06 drop
-	/// names sequence numbers, which key nothing in the copy.
+	/// names sequence numbers, which key nothing here, where no stream of it is arriving.
 	#[kio::test]
 	async fn a_subscribe_drop_ends_an_arriving_group_with_its_code() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
@@ -9650,6 +9755,34 @@ mod tests {
 		assert_eq!(track.arrival_order(), [1, 2, 3], "opened in arrival order");
 		// Read newest first, the default Group Order.
 		assert_eq!(read, [3, 2, 1]);
+	}
+
+	/// A lite-05/06 subscription still waiting on its TRACK_INFO holds the empty keys its parked
+	/// streams prove only while those streams wait, so a peer resetting parked streams can't grow
+	/// what it holds past its stream credit.
+	#[kio::test]
+	async fn pending_legacy_holes_go_with_their_parked_streams() {
+		let now = crate::time::sim().now();
+		let mut entry = TrackEntry::new(None, Default::default());
+		let mut kept = None;
+		for seq in 0..100u64 {
+			let header = lite::Group {
+				subscribe: 0,
+				key: seq,
+				frame_start: 0,
+			};
+			let lead = crate::coding::varint::zigzag((seq * 1000) as i64);
+			let mut held = None;
+			let hdr = entry.rekey(header, Some(lead), &mut held, now).unwrap().unwrap();
+			let (_wait, ticket) = entry.park(&hdr, seq, held, now);
+			match seq {
+				// The last stream stays parked, proving the keys below it empty.
+				99 => kept = Some(ticket),
+				_ => entry.withdraw(ticket, &Error::Cancel),
+			}
+		}
+		assert!(kept.is_some());
+		assert!(entry.rekey.holes.len() <= 1, "{} holes", entry.rekey.holes.len());
 	}
 
 	/// A parked stream that fails before taking its group withdraws it: the accept opens none
@@ -16695,12 +16828,21 @@ impl ServeLoop {
 				if let Ok(mut tail) = active.tail.write() {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
 				}
-				// Lite05/06 name sequence numbers, which key the copy only between groups that arrived.
+				// Lite05/06 name sequence numbers, which key the copy only between groups that arrived,
+				// and a group still arriving by the key its stream took, which the drop ends as on
+				// lite-07.
 				if serve.subscriber.version.rekeys() {
-					if let Some(entry) = serve.subscriber.subscribes.lock().get_mut(&active.id) {
-						for (keys, gone) in entry.rekey.drop(groups, Gone::Dropped(error)) {
-							entry.hole(keys, gone);
+					let arriving = match serve.subscriber.subscribes.lock().get_mut(&active.id) {
+						Some(entry) => {
+							for (keys, gone) in entry.rekey.drop(groups.clone(), Gone::Dropped(error.clone())) {
+								entry.hole(keys, gone, None);
+							}
+							entry.arriving_in(groups)
 						}
+						None => Vec::new(),
+					};
+					for key in arriving {
+						self.serving.give_up(key..key + 1, track::Hole::drop(error.clone()));
 					}
 					return Ok(());
 				}
