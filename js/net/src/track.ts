@@ -5542,12 +5542,8 @@ export class Subscriber {
 			if (start >= end) return undefined;
 			const producer = subscriber.#state.producer;
 			if (lookedUp && producer && !receivedCopy(producer) && fillsOf(producer).serving) return start;
-			let from = end;
-			for (const run of subscriber.#state.drops.overlapping(start, end).reverse()) {
-				if (run.end < from) break;
-				from = run.start;
-			}
-			return from < end ? max(from, start) : undefined;
+			const run = subscriber.#state.drops.keysAt(end - 1n);
+			return run && max(run.start, start);
 		};
 		hooks.placesAsUpstream = (subscriber) => {
 			if (subscriber.#resume) return subscriber.#resume.placesAsUpstream();

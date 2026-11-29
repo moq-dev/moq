@@ -2145,15 +2145,8 @@ impl TrackState {
 		if looked_up && !self.anchors.received() && self.fills.read().has_handlers() {
 			return Some(keys.start);
 		}
-		let runs: Vec<_> = self.drops.overlapping(&keys).map(|(run, _)| run.clone()).collect();
-		let mut from = keys.end;
-		for run in runs.iter().rev() {
-			if run.end < from {
-				break;
-			}
-			from = run.start;
-		}
-		(from < keys.end).then(|| from.max(keys.start))
+		let run = self.dropped.get(&(keys.end - 1))?;
+		Some(run.start.max(keys.start))
 	}
 	/// The runs of `keys` outside every whole group's span, where a group may still start:
 	/// none starts inside one (see [`Self::span_end`]).

@@ -863,7 +863,7 @@ SUBSCRIBE_START Message {
 
 Unassigned or already-resolved `Range ID`, invalid `Largest Type`/`Largest Ended`, or `Largest Type = Unknown` on a live-following Range (`Start = Live` or `End = None`) -> `PROTOCOL_VIOLATION`.
 Retired `Range ID`s are ignored.
-A history Range whose starts all lie below where delivery starts is answered at the first of them the publisher will name in `SUBSCRIBE_DROP`, so the subscriber waits for those drops, and with `Range Start = 0` when it will name none.
+A history Range whose starts all lie below where delivery starts is answered at the lowest start from which the publisher will name every start through the Range's end in `SUBSCRIBE_DROP`, so the subscriber waits only for drops that will come, and with `Range Start = 0` when no such start exists.
 Relays learn `Largest` only from upstream (never from cache); on a known-empty Track, `Start = None` answers `Empty` with `Range Start = 1` immediately, while other Starts wait for a Group.
 `Largest Ended = 1` indicates the largest Group finished or closed (not aborted).
 
@@ -1111,7 +1111,7 @@ This document has no IANA actions.
 - Added `SUBSCRIBE.Meta` for a metadata subscription (`0x1`), fixed for its life, whose `FRAME`s carry no `Inflated Size` or payload, `Payload Length` being the inflated size + 1. A relay serves one from a payload copy or a metadata subscription upstream, from the Track's one payload subscription only where its upstream cannot carry the mode, and never serves a payload reader from metadata.
 - A publisher that resets a Group Stream with `RESET_STREAM_AT` whose Reliable Size covers the `GROUP` message, over QUIC or QMux, names no such Group in `SUBSCRIBE_DROP`; any other reset, including every reset over WebTransport, may lose the `GROUP` message, so the publisher names the Group with the reset's error, and a reset that may cut a `GROUP_END` names its inner starts again with `SKIP`. A stopped Group Stream is named in `SUBSCRIBE_DROP` only with `EVICTED`, before its `GROUP` message was acknowledged.
 - A reset of the Announce Stream closes the session unless the transport cannot tell the reset from the session closing.
-- A history Range below where delivery starts is answered at the first start the publisher will drop rather than `0`; a `Time` Start the publisher's history places before every Group lands at `Timestamp + 1`.
+- A history Range below where delivery starts is answered at the lowest start from which the publisher will drop every start through its end, rather than `0`; a `Time` Start the publisher's history places before every Group lands at `Timestamp + 1`.
 
 ## moq-lite-06
 {:numbered="false"}
