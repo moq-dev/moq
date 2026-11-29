@@ -10,7 +10,7 @@ from pathlib import Path
 
 # Each pattern must yield a shipping file, so a renamed or skipped release job fails loudly.
 # Keep the Go static-library history keys when the coordinator supplies them.
-# Android and iOS libraries are already measured inside Kotlin/Swift packages.
+# Android and iOS staticlibs are already measured inside Kotlin/Swift packages.
 GO_TARGETS = {"x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-pc-windows-msvc"}
 ARTIFACTS = [
     "go-lib-*",
@@ -26,13 +26,15 @@ ARTIFACTS = [
 # Bare binaries, .deb and .rpm repeat the archives; Go's .so and .dll ship inside the packages.
 SHIPPING = (".tar.gz", ".zip", ".whl", ".aar", ".jar", ".a", ".lib")
 # moq-ffi's shared library for every target, deflated as the jar, AAR and wheel store it, so
-# one target's growth shows apart from the package that bundles several.
+# one target's growth shows apart from the package that bundles several. Dart builds the two
+# Apple x86_64 targets the shared build lacks.
 NATIVE = (".so", ".dylib", ".dll")
+NATIVE_ARTIFACTS = ["default-lib-*", "dart-lib-*"]
 VERSION = re.compile(r"[-_]v?\d+\.\d+\.\d+")
 
 
 def download(run, root):
-    patterns = [arg for pattern in [*ARTIFACTS, "default-lib-*"] for arg in ("--pattern", pattern)]
+    patterns = [arg for pattern in [*ARTIFACTS, *NATIVE_ARTIFACTS] for arg in ("--pattern", pattern)]
     subprocess.run(["gh", "run", "download", str(run), "--dir", str(root), *patterns], check=True)
 
 
@@ -65,11 +67,15 @@ def sizes(root):
             found = True
         if not found:
             raise ValueError(f"no shipping files for {pattern} under {root}")
-    natives = sorted(path for path in Path(root).glob("default-lib-*/**/*") if path.name.endswith(NATIVE))
-    if not natives:
-        raise ValueError(f"no moq-ffi shared libraries under {root}")
-    for path in natives:
-        result[f"release/{path.relative_to(root).parts[0]}/{path.name}.deflated"] = deflated(path)
+    for pattern in NATIVE_ARTIFACTS:
+        natives = sorted(path for path in Path(root).glob(f"{pattern}/**/*") if path.name.endswith(NATIVE))
+        if not natives:
+            raise ValueError(f"no moq-ffi shared libraries for {pattern} under {root}")
+        for path in natives:
+            key = f"release/{path.relative_to(root).parts[0]}/{path.name}.deflated"
+            if key in result:
+                raise ValueError(f"duplicate release artifact: {key}")
+            result[key] = deflated(path)
     return result
 
 

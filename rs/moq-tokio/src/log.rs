@@ -95,16 +95,40 @@ impl Log {
 	/// `RUST_LOG`, else the configured level, under [`CAPS`].
 	#[cfg(not(feature = "env-filter"))]
 	fn filter(&self) -> crate::Result<tracing_subscriber::filter::Targets> {
-		use tracing_subscriber::filter::Targets;
-
-		let targets = match std::env::var("RUST_LOG") {
-			Ok(env) if !env.is_empty() => env.parse::<Targets>()?,
-			_ => Targets::new().with_default(self.level()),
-		};
-		Ok(CAPS
-			.into_iter()
-			.fold(targets, |targets, (target, level)| targets.with_target(target, level)))
+		targets(std::env::var("RUST_LOG").ok().as_deref(), self.level())
 	}
+}
+
+/// The `Targets` filter for a `RUST_LOG` value, else `level`, under [`CAPS`].
+///
+/// Empty directives, such as a trailing comma leaves, are skipped: `Targets` would read
+/// one as a global `error`. A span or field filter is an error rather than a target name
+/// that matches nothing.
+#[cfg_attr(
+	feature = "env-filter",
+	allow(dead_code, reason = "only the build without env-filter logs through it")
+)]
+fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<tracing_subscriber::filter::Targets> {
+	use tracing_subscriber::filter::Targets;
+
+	let directives: Vec<&str> = rust_log
+		.unwrap_or_default()
+		.split(',')
+		.map(str::trim)
+		.filter(|directive| !directive.is_empty())
+		.collect();
+	if let Some(directive) = directives.iter().find(|directive| directive.contains(['[', '{'])) {
+		return Err(crate::Error::Directive(format!(
+			"{directive}: span and field filters need the moq-tokio `env-filter` feature"
+		)));
+	}
+	let targets = match directives.is_empty() {
+		true => Targets::new().with_default(level),
+		false => directives.join(",").parse::<Targets>()?,
+	};
+	Ok(CAPS
+		.into_iter()
+		.fold(targets, |targets, (target, level)| targets.with_target(target, level)))
 }
 
 /// Levels for noisy targets that apply whatever the configured level or `RUST_LOG` says.
@@ -170,8 +194,34 @@ impl std::fmt::Display for RedactedUrl<'_> {
 
 #[cfg(test)]
 mod tests {
-	use super::RedactedUrl;
+	use super::{RedactedUrl, targets};
+	use tracing::level_filters::LevelFilter;
 	use url::Url;
+
+	#[test]
+	fn targets_fall_back_to_the_level_and_keep_the_caps() {
+		for rust_log in [None, Some(""), Some(" , ")] {
+			let filter = targets(rust_log, LevelFilter::DEBUG).unwrap();
+			assert!(filter.would_enable("moq_net", &tracing::Level::DEBUG), "{rust_log:?}");
+			assert!(!filter.would_enable("h2", &tracing::Level::INFO), "{rust_log:?}");
+		}
+	}
+
+	#[test]
+	fn targets_take_rust_log_over_the_level() {
+		// The trailing comma must not add a global `error` that hides `info`.
+		let filter = targets(Some("info,moq_net=trace,"), LevelFilter::ERROR).unwrap();
+		assert!(filter.would_enable("moq_ffi", &tracing::Level::INFO));
+		assert!(filter.would_enable("moq_net::session", &tracing::Level::TRACE));
+		assert!(!filter.would_enable("moq_quic", &tracing::Level::DEBUG));
+	}
+
+	#[test]
+	fn targets_refuse_what_they_cannot_apply() {
+		// `Targets` would read a span filter as a target name that matches nothing.
+		assert!(targets(Some("info,moq_net[session]=debug"), LevelFilter::INFO).is_err());
+		assert!(targets(Some("moq_net=loud"), LevelFilter::INFO).is_err());
+	}
 
 	fn redact(url: &str) -> String {
 		RedactedUrl::new(&Url::parse(url).unwrap()).to_string()
