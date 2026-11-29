@@ -56,9 +56,6 @@ Rust core, so a program links one of the two, never both.
 
 ## Example
 
-Announcement captures are a required vector of wildcard matches, empty when
-the filter has no wildcards.
-
 Every fallible call returns `moq::expected`, and nothing throws. The samples
 unwrap results with this helper, which stops the program on an error; a real
 app branches on the error instead (see [Errors](#errors)).
@@ -280,10 +277,12 @@ encoder's track with `moq::VideoProducer::requested()` or
 was published with: `MalformedTrack` catches only a changed track info, not changed
 codec settings, which its readers decode with. With no handler, or once the
 producer serving that request is released too before another reader joins, the
-reader reads `Dropped`, seen as `Internal`. A media container
-producer, and a JSON stream or window that published a record, are the
-exceptions: finish them, since releasing one unfinished ends its tracks with
-`Dropped`. Readers follow a publisher's runs by announcement, not by that error: see
+reader reads `Dropped`, seen as `Internal`. A media container producer is the
+exception: finish it, since releasing it unfinished ends its tracks with
+`Dropped`. A JSON stream or window that published a record also ends cleanly
+when released while nobody reads it, but a reader still reading reads `Dropped`
+instead of being served by the next request, since a next producer would start
+its records over. Readers follow a publisher's runs by announcement, not by that error: see
 [identity and recovery](/concept/identity).
 
 `moq::shutdown()` stops the `moq-ffi` runtime workers, then the executor.

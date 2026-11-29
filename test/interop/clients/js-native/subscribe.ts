@@ -123,9 +123,7 @@ function containerFormat(config: Catalog.VideoConfig | Catalog.AudioConfig, kind
 }
 
 async function video(bc: Moq.Broadcast.Consumer, name: string, config: Catalog.VideoConfig): Promise<number> {
-	const sub = bc
-		.track(name)
-		.subscribe({ priority: 0, ranges: [{ start: { live: { min: MAX_DELAY, max: MAX_DELAY } } }] });
+	const sub = bc.track(name).subscribe({ ranges: [{ start: { live: { min: MAX_DELAY, max: MAX_DELAY } } }] });
 	const consumer = new Container.Consumer(sub, {
 		format: containerFormat(config, "video"),
 		delay: { min: null, max: MAX_DELAY },
@@ -192,7 +190,9 @@ async function audio(bc: Moq.Broadcast.Consumer, name: string, config: Catalog.A
 		description: config.codec === "opus" || !config.description ? undefined : Hex.toBytes(config.description),
 	});
 
-	const sub = bc.track(name).subscribe(Container.subscription(AUDIO_DELAY, { priority: Catalog.PRIORITY.audio }));
+	const sub = bc
+		.track(name)
+		.subscribe(Container.subscription(AUDIO_DELAY, { ranges: [{ priority: Catalog.PRIORITY.audio }] }));
 	const consumer = new Container.Consumer(sub, { format: containerFormat(config, "audio"), delay: AUDIO_DELAY });
 	const feed = (async () => {
 		// The consumer also hands back the backlog the relay served behind the live edge, older
@@ -300,6 +300,9 @@ async function run(): Promise<void> {
 		// process.exit; otherwise the relay times the connection out.
 		await connection.close();
 		await connection.closed;
+		// Every await is behind us and process.exit follows, so a reader the harness times out
+		// after this line hung in the runtime's native exit teardown, not in the session's close.
+		console.error("session closed");
 		origin.close();
 	}
 }

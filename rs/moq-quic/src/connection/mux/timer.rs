@@ -13,7 +13,7 @@
 //! the peer is evidently there but slow, so the idle close is deferred by at most one more
 //! window.
 //!
-//! A [`KeepAlive`] also pings every half of its `soft` limit while the peer stays unheard, marks
+//! A [`KeepAlive`] instead pings every half of its `soft` limit while the peer stays unheard, marks
 //! the peer stale once all of `soft` passes, and closes once `hard` does.
 
 use std::collections::VecDeque;
@@ -78,9 +78,13 @@ impl Timer {
 		}
 	}
 
-	/// Start `keep_alive`, measured from the last record received; see [`Due::stale`]
-	pub(super) fn set_keep_alive(&mut self, keep_alive: KeepAlive) -> Result<Option<Liveness>, KeepAliveError> {
-		let liveness = Liveness::new(keep_alive, self.idle, self.last_recv)?;
+	/// Start `keep_alive` at `now`, measured from the last record received; see [`Due::stale`]
+	pub(super) fn set_keep_alive(
+		&mut self,
+		keep_alive: KeepAlive,
+		now: Instant,
+	) -> Result<Option<Liveness>, KeepAliveError> {
+		let liveness = Liveness::new(keep_alive, self.idle, self.last_recv, now)?;
 		Ok(self.liveness.replace(liveness))
 	}
 
@@ -123,8 +127,13 @@ impl Timer {
 		self.last_recv.max(self.send_reset)
 	}
 
+	/// The idle keep-alive's interval, which a [`KeepAlive`] replaces: its `hard` is within the
+	/// idle timeout, so its probes already reach the peer before that deadline
 	fn keepalive(&self) -> Option<Duration> {
-		self.idle.map(|idle| (idle / 3).max(Duration::from_millis(1)))
+		match self.liveness {
+			Some(_) => None,
+			None => self.idle.map(|idle| (idle / 3).max(Duration::from_millis(1))),
+		}
 	}
 
 	/// The next instant [`Self::poll`] has something to do

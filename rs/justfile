@@ -349,6 +349,8 @@ quic-features *args:
     }
     run dependencies
     run bash sh/local.sh cargo clippy --locked -p moq-quic "${targets[@]}" --no-default-features -- -D warnings
+    # The tests' self dev-dependency turns `_quiesce` on, so check the library without it too.
+    run bash sh/local.sh cargo clippy --locked -p moq-quic --lib --no-default-features -- -D warnings
     finish
 
 # Compile media boundaries (--all isolates every mode) and prove expensive
@@ -591,7 +593,7 @@ package-gst *args:
 gst-smoke *args:
     rs/moq-gst/smoke.sh "$@"
 
-# Count the deterministic Criterion benches' instructions under stock Valgrind with rust2-bench
+# Count the deterministic Criterion benches' instructions under stock Valgrind with swole
 # (x86-64 Linux), as CI's nightly count does: `just rs instructions run --out metrics.json`,
 # `just rs instructions compare <base>` for each bench's change since a commit, or `just rs
 # instructions fingerprint`. `--benchmarks <file>` counts, and builds the targets of, only the

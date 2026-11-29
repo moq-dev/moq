@@ -591,7 +591,8 @@ mod tests {
 			.await
 			.expect("catalog timed out")
 			.unwrap()
-			.expect("a catalog");
+			.expect("a catalog")
+			.value;
 		let program = snapshot.ext.mpegts.program.as_ref().expect("the PAT identity");
 		let pids = snapshot.ext.mpegts.tracks.values().map(|track| track.pid).collect();
 		(program.program_number, pids)
@@ -823,7 +824,8 @@ mod tests {
 				.await
 				.expect("no catalog snapshot carried the cue track")
 				.unwrap()
-				.expect("the catalog ended without the cue track");
+				.expect("the catalog ended without the cue track")
+				.value;
 			if let Some((name, track)) = snapshot.ext.mpegts.tracks.iter().find(|(_, track)| {
 				track
 					.verbatim
@@ -841,7 +843,7 @@ mod tests {
 		};
 
 		let track = broadcast.track(name.as_str()).unwrap().subscribe(None).await.unwrap();
-		let mut reader = moq_mux::container::Consumer::new(track, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut reader = moq_mux::container::Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
 		let cue = timeout(Duration::from_secs(5), next_frame(&mut reader))
 			.await
 			.expect("cue read timed out")
@@ -896,7 +898,7 @@ mod tests {
 			})
 			.expect("SRT egress preserves the SCTE-35 track");
 		let track = roundtrip_consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = moq_mux::container::Consumer::new(track, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut reader = moq_mux::container::Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
 		let cue = timeout(Duration::from_secs(5), next_frame(&mut reader))
 			.await
 			.expect("round-trip cue read timed out")

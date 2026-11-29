@@ -42,7 +42,16 @@ function watchCovered(
 	origin: Moq.Origin.Reader,
 	path: Moq.Path.Valid,
 ): { covered: Getter<boolean>; synced: Getter<boolean>; close: () => void } {
-	const announced = origin.announced(Path.Pattern.literal(path), { hidden: true, covering: true });
+	// Only the path and its ancestors can cover it, so routes beneath it (a viewer's echo, say)
+	// are neither listed nor waited on. `covering` and the check below keep a `Reader` that
+	// ignores the internal `exact` correct, if slower.
+	let announced: Moq.Announce.Consumer;
+	try {
+		announced = origin.announced(path, { hidden: true, covering: true, exact: true });
+	} catch {
+		// A path no session can ask about, such as one past the wire limits, is never covered.
+		return { covered: new Signal(false), synced: new Signal(true), close: () => {} };
+	}
 	const covered = new Signal(false);
 	const active = new Set<Moq.Path.Valid>();
 	void (async () => {
@@ -50,9 +59,10 @@ function watchCovered(
 			for (;;) {
 				const entry = await announced.next();
 				if (!entry) break;
+				if (!Path.hasPrefix(entry.prefix, path)) continue;
 				if (entry.kind === "absent") active.delete(entry.prefix);
 				else active.add(entry.prefix);
-				covered.set([...active].some((prefix) => Path.hasPrefix(prefix, path)));
+				covered.set(active.size > 0);
 			}
 		} catch {
 			// The origin closed under the watch; nothing covers the path any more.
@@ -597,8 +607,10 @@ export class Broadcast {
 			fetchNext = async () => (await consumer.latest())?.value;
 		} else {
 			const track = broadcast.track("catalog").subscribe({
-				...Track.Subscription.default(),
-				priority: Catalog.PRIORITY.catalog,
+				ranges: (Track.Subscription.default().ranges ?? []).map((range) => ({
+					...range,
+					priority: Catalog.PRIORITY.catalog,
+				})),
 			});
 			effect.cleanup(() => track.close());
 			const ordered = track.ordered();

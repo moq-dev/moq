@@ -33,7 +33,7 @@ pub struct Config {
 	/// advertised path is `<prefix>/node/<node>` (or `<prefix>/node` when
 	/// `node` is unset), announced under a fresh [`Identity`](moq_net::Identity) each time. Also the
 	/// registry's exclude prefix, so serving a stats broadcast doesn't generate
-	/// more stats.
+	/// more stats; [`Producer::new`] panics if it holds a `*`, which a prefix refuses.
 	pub prefix: Path,
 	/// Node suffix that disambiguates broadcasts from different relays sharing a
 	/// cluster origin. Set this on every node in multi-relay deployments. May be
@@ -181,7 +181,12 @@ impl Producer {
 	/// until the last [`Producer`] clone is dropped. Spawning it is the caller's,
 	/// so the caller decides what a panic in it ends. With no origin the producer
 	/// is a no-op: its registry is disabled and the publisher returns at once.
-	pub fn new(config: Config) -> (Self, Publisher) {
+	///
+	/// Returns [`Error::ZeroInterval`](crate::Error::ZeroInterval) if `config.interval` is zero.
+	pub fn new(config: Config) -> crate::Result<(Self, Publisher)> {
+		if config.interval.is_zero() {
+			return Err(crate::Error::ZeroInterval);
+		}
 		let Config {
 			origin,
 			prefix,
@@ -201,11 +206,12 @@ impl Producer {
 				registry: Registry::disabled(),
 				_keepalive: None,
 			};
-			return (producer, Publisher(Run::Done));
+			return Ok((producer, Publisher(Run::Done)));
 		};
 
-		// The prefix is a literal path, so its subtree claim cannot fail.
-		let exclude = moq_net::Pattern::subtree(prefix.as_str()).expect("the stats prefix is a literal path");
+		// A grant prefix refuses a `*` until the pattern spelling of grants is gone; no stats
+		// prefix holds one.
+		let exclude: moq_net::Prefix = prefix.as_str().parse().expect("the stats prefix holds no `*`");
 		let mut registry = moq_net::stats::Config::new().with_exclude(exclude.clone());
 		if roots {
 			// Where a relay mounts each root's view: a read there counts as no root's traffic.
@@ -232,7 +238,7 @@ impl Producer {
 			registry,
 			_keepalive: Some(keepalive),
 		};
-		(producer, publisher)
+		Ok((producer, publisher))
 	}
 
 	/// The registry this producer drains. Hand sessions tier-scoped handles via
@@ -649,8 +655,9 @@ impl<T: Serialize> Snapshot<T> {
 			{
 				return Ok(None);
 			}
+			// The group ends where the next begins, so a lite-07 reader accounts its span.
 			if let Some(group) = self.group.take() {
-				group.finish()?;
+				group.finish_at(start)?;
 			}
 			if self.fresh && self.largest.is_none() {
 				self.track.skip_groups(0..start);
@@ -1606,7 +1613,8 @@ fn advertised_path(prefix: &Path, node: Option<&Path>) -> Result<Path, moq_net::
 
 /// Run a test producer's publisher on the ambient runtime.
 #[cfg(test)]
-pub(crate) fn spawned((producer, publisher): (Producer, Publisher)) -> Producer {
+pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
+	let (producer, publisher) = built.expect("a valid test config");
 	tokio::spawn(publisher.run());
 	producer
 }
@@ -1694,6 +1702,40 @@ mod tests {
 		assert_eq!(snapshot.largest, Some(6_000), "started at its drain's timestamp");
 		assert!(snapshot.update(&frame(10), stamp(6)).unwrap().is_some());
 		assert_eq!(snapshot.largest, Some(6_000), "the next change is a delta");
+	}
+
+	#[test]
+	fn a_zero_interval_is_refused() {
+		let built = Producer::new(Config::new().with_interval(Duration::ZERO));
+		assert!(matches!(built, Err(crate::Error::ZeroInterval)));
+	}
+
+	/// A group closed because the next one starts ends where that one begins, so a
+	/// lite-07 reader accounts the span between them.
+	#[tokio::test]
+	async fn a_group_ends_where_the_next_starts() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		// Uncompressed, so the refresh ratio is judged on the plain frame sizes.
+		let track = broadcast
+			.create_track("t.json", info().with_compression(moq_net::track::Compression::None))
+			.unwrap();
+		let mut snapshot = Snapshot::<Frame<u64>>::new(track.clone(), moq_json::snapshot::Config::default());
+		let frame = |n| Frame {
+			entries: vec![(Path::from_static("a"), n)],
+		};
+
+		let mut cursor = track.subscribe(None);
+		// A snapshot and nine deltas: past the track's refresh ratio.
+		for n in 0..10 {
+			snapshot.update(&frame(n), stamp(5)).unwrap();
+		}
+		let first = cursor.recv_group().await.unwrap().unwrap();
+		assert_eq!(first.end(), None, "open until the next group");
+
+		// A joiner asks for a fresh group, which closes the first at its own start.
+		let _late = track.subscribe(None);
+		assert!(snapshot.update(&frame(9), stamp(6)).unwrap().is_some());
+		assert_eq!(first.end(), Some(6_000));
 	}
 
 	/// A relay origin, and the cache pool its copies are billed to.
@@ -2384,7 +2426,8 @@ mod tests {
 			Config::new()
 				.with_origin(origin.clone())
 				.with_node(Path::from_static("sjc")),
-		);
+		)
+		.unwrap();
 		drop(stale);
 
 		let _newer = node_producer(&origin);
@@ -2407,7 +2450,8 @@ mod tests {
 			Config::new()
 				.with_origin(origin.clone())
 				.with_node(Path::from_static("sjc")),
-		);
+		)
+		.unwrap();
 		let task = tokio::spawn(publisher.run());
 		drive_tick().await;
 		let (_, broadcast) = announced(&origin).await;

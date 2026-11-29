@@ -1628,7 +1628,7 @@ mod test {
 		let consumer = producer.consume().track("catalog").unwrap();
 		let waiter = kio::Waiter::new(std::task::Waker::from(serve.clone()));
 		assert!(serve.dynamic.lock().unwrap().poll_requested_track(&waiter).is_pending());
-		let expected = track::Subscription::default().with_priority(3);
+		let expected = track::Subscription::default().prioritized(3);
 		let _pending = consumer.subscribe(expected.clone());
 		assert_eq!(*serve.subscription.lock().unwrap(), Some(Some(expected)));
 	}
@@ -1661,7 +1661,7 @@ mod test {
 			} else {
 				inspect.track.consume()
 			};
-			let expected = track::Subscription::default().with_priority(3);
+			let expected = track::Subscription::default().prioritized(3);
 			let _pending = consumer.subscribe(expected.clone());
 			assert_eq!(*inspect.seen.lock().unwrap(), Some(Some(expected)), "lookup: {lookup}");
 		}
@@ -1693,7 +1693,7 @@ mod test {
 		let waiter = kio::Waiter::new(std::task::Waker::from(reenter.clone()));
 		assert!(track.poll_subscription_changed(&waiter).is_pending());
 		let consumer = producer.consume().track("catalog").unwrap();
-		let _pending = consumer.subscribe(track::Subscription::default().with_priority(3));
+		let _pending = consumer.subscribe(track::Subscription::default().prioritized(3));
 		assert!(reenter.woken.load(std::sync::atomic::Ordering::Relaxed));
 	}
 
@@ -2914,6 +2914,60 @@ mod test {
 		dynamic.assert_no_request();
 		let _again = consumer.track("video").unwrap().subscribe(None);
 		dynamic.assert_request();
+	}
+
+	/// An abandoned track ends as a drop does while nobody wants it: cleanly, and a later lookup
+	/// asks for it afresh. A clone or fill handler still held doesn't keep it open.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_unwanted_abandon_ends_cleanly() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		drop(reader.await.unwrap());
+		let open = track.append_next().unwrap();
+		let demand = track.demand();
+		let (kept, _fills) = (track.clone(), track.requests());
+		track.abandon();
+
+		assert!(matches!(demand.closed().await, Ok(())));
+		assert!(open.is_aborted(), "nobody can finish the open group");
+		assert!(kept.append_next().is_err(), "the clone can't extend it");
+		dynamic.assert_no_request();
+		let _again = consumer.track("video").unwrap().subscribe(None);
+		dynamic.assert_request();
+	}
+
+	/// Unlike a drop, abandoning a track a reader still wants is never asked for again: the
+	/// reader, and one holding only the open group, read `Dropped`, even while a clone or fill
+	/// handler is still held.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_abandoned_track_fails_its_reader_rather_than_renew() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		let mut reader = reader.await.unwrap();
+		let mut open = track.append_next().unwrap();
+		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+			.unwrap();
+		let mut held = reader.recv_group().await.unwrap().unwrap();
+		assert!(held.read_frame().await.unwrap().is_some());
+		let demand = track.demand();
+		let (kept, _fills) = (track.clone(), track.requests());
+		track.abandon();
+
+		dynamic.assert_no_request();
+		assert!(matches!(held.read_frame().await, Err(Error::Dropped)));
+		assert!(matches!(reader.recv_group().await, Err(Error::Dropped)));
+		assert!(matches!(demand.closed().await, Err(Error::Dropped)));
+		assert!(kept.append_next().is_err(), "the clone can't extend it");
 	}
 
 	/// A track the producer created follows the same rule: a reader still holding it when it

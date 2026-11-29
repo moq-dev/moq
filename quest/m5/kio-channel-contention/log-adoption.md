@@ -15,19 +15,11 @@ stays on its mutex.
   `GroupState`'s frames so Front eviction could land on it in m1. It pops its
   front; its demote/evict writes and the scalar fields beside the log stay on
   the existing state.
-- Waited on the spikes (decided 2026-10-14 for the log, kept here): with
-  per-thread sessions every consumer of a replica is on one thread, so its
-  mutex is uncontended and a lock-free multi-reader log only pays off if the
-  shared model survives. The replica spike (2026-11-01, in the
-  [epic](/quest/m5/kio-channel-contention/README.md)) does not settle
-  it: replicas lose on low fan-out, so shared tracks would stay, and the
-  shared track it keeps is still the most contended channel, with one reader
-  per worker. Nor does the cluster spike (2026-11-01, same epic): a relay
-  per thread took every channel's lock wait to zero, but its win is
-  conditional on a worker mesh that never re-announces peer routes, which
-  [its plan](/quest/m5/kio-channel-contention/relay-per-thread.md)
-  weighs, deciding whether adoption waits on it. If relay-per-thread lands, adoption is likely abandoned;
-  until then the shared model stays.
+- Waits on the [SPMC fast-path spike](/quest/m4/relay-fast-path/spike.md)
+  (decided 2026-11-28, maintainer, `/quest-plan` 100x faster, superseding
+  `relay-per-thread`): that spike decides whether general `kio::log` adoption
+  across remaining channels still pays off or is absorbed into
+  [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md).
 - Audit moq-net (and moq-relay's `critical.rs`) for other state that is
   appended at the back, read by cursor, and evicted from the front, beyond
   `GroupState` frames, which the log quest already moves. List the
@@ -38,4 +30,4 @@ stays on its mutex.
 
 ## Required
 
-- [Plan relay-per-thread](/quest/m5/kio-channel-contention/relay-per-thread.md) - decides whether the shared model, and so this adoption, survives
+- [Spike: lock-free SPMC fanout ring and live-edge fast path](/quest/m4/relay-fast-path/spike.md) - supersedes `relay-per-thread` and decides whether general log adoption still pays off or folds into SPMC fanout

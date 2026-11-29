@@ -173,6 +173,17 @@ void timestamp_roundtrip()
 	ok(broadcast->close(), "close timestamp broadcast");
 }
 
+// A group finishes at its known end, and an end below its start is refused.
+void group_finish_at()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "finish_at broadcast");
+	auto track = ok(broadcast->publish_track("ends", std::nullopt), "publish ends track");
+	ok(ok(track->create_group(10), "create group 10")->finish_at(20), "finish group at 20");
+	CHECK(!ok(track->create_group(30), "create group 30")->finish_at(25));
+	ok(track->finish(), "finish ends track");
+	ok(broadcast->close(), "close finish_at broadcast");
+}
+
 // A refresh reads back as published, and the first subscriber of a track with no group asks
 // for one.
 void track_refresh()
@@ -347,6 +358,7 @@ void minted_identity()
 int main()
 {
 	timestamp_roundtrip();
+	group_finish_at();
 	track_refresh();
 	datagram_tracks();
 	subscription_defaults();

@@ -6,6 +6,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use crate::support::EveryRange;
 
 use std::time::Duration;
 
@@ -122,11 +123,12 @@ impl Fixture {
 	async fn subscribe(&self, index: usize) -> moq_net::track::Ordered {
 		let subscription = Subscription::default()
 			.with_max(None)
-			.with_order(Order::Ascending)
 			.with_ranges([Range {
 				start: moq_net::track::Start::Time(LIVE),
 				end: None,
-			}]);
+				..Default::default()
+			}])
+			.ordered(Order::Ascending);
 		kio::clock::timeout(
 			TIMEOUT,
 			self.viewers[index].track("value").unwrap().subscribe(subscription),
@@ -210,17 +212,19 @@ async fn a_filled_group_past_the_live_edge_reaches_a_subscription() {
 fn before_every_group() -> Subscription {
 	Subscription::default()
 		.with_max(None)
-		.with_order(Order::Ascending)
 		.with_ranges([
 			Range {
 				start: moq_net::track::Start::Time(10),
 				end: Some(20),
+				..Default::default()
 			},
 			Range {
 				start: moq_net::track::Start::Time(LIVE),
 				end: None,
+				..Default::default()
 			},
 		])
+		.ordered(Order::Ascending)
 }
 
 /// The publisher's drops of the first range, read through to the group, as at the publisher.
@@ -297,17 +301,19 @@ async fn a_looked_up_time_start_reads_before_a_held_later_group() {
 	write(track.create_group(moq_net::group::Info { start: LIVE }).unwrap());
 	let subscription = Subscription::default()
 		.with_max(None)
-		.with_order(Order::Ascending)
 		.with_ranges([
 			Range {
 				start: moq_net::track::Start::Time(10),
 				end: Some(20),
+				..Default::default()
 			},
 			Range {
 				start: moq_net::track::Start::Time(LIVE),
 				end: None,
+				..Default::default()
 			},
-		]);
+		])
+		.ordered(Order::Ascending);
 	let mut reader = track.subscribe(subscription).ordered();
 	assert_eq!(read(&mut reader, 1).await, [Ok(10)]);
 	serving.abort();
@@ -355,11 +361,12 @@ async fn a_time_between_held_groups_starts_where_the_publisher_would() {
 
 	let from = Subscription::default()
 		.with_max(None)
-		.with_order(Order::Ascending)
 		.with_ranges([Range {
 			start: moq_net::track::Start::Time(18),
 			end: None,
-		}]);
+			..Default::default()
+		}])
+		.ordered(Order::Ascending);
 	let mut direct = track.subscribe(from.clone()).ordered();
 	assert_eq!(read_groups(&mut direct, 2).await, [15, 20]);
 	let subscribing = remote.track("value").unwrap().subscribe(from);

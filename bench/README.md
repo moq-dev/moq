@@ -441,8 +441,11 @@ run by default:
 - `session`: one publisher session into a relay origin and one viewer session
   out of it per subscriber, over `transport::memory`, on one current-thread
   runtime. It counts the publisher, relay, and viewer sessions together, but no
-  QUIC: in-tree qmux, receive leases, and crypto only show in relay counts. A
-  revision whose session API predates this harness reports it unsupported.
+  QUIC: in-tree qmux, receive leases, and crypto only show in relay counts. It
+  builds against every revision since
+  [moq-dev/moq#9386](https://github.com/moq-dev/moq/pull/9386) made `proxy` an
+  `origin::Config` field, which its relay origin sets; an older revision reports it
+  unsupported.
 - `group`, on request: every subscriber drains one finished 512-frame group in
   object batches through the relay's private reader, as moq-net's
   `group_relay_objects/plain/512/*` bench does, so that bench's cost is counted
@@ -462,7 +465,7 @@ callgrind outputs of both runs under `fanout/<revision>/<scenario>/callgrind/`;
 `python3 bench/fanout.py functions ZERO FULL UNITS` ranks functions by
 instructions per group, and `python3 bench/fanout.py compare BASE CURRENT
 SUBSCRIBERS` ranks what moved between two revisions' `callgrind/` directories. `BENCH_FANOUT_VERSION` picks the session's protocol
-version (default `moq-lite-06`).
+version (default `moq-lite-06`; `moq-lite-07-wip` runs too).
 
 ### Heap
 
@@ -691,7 +694,6 @@ nix develop --command bun bench/browser/micro.ts --bench bandwidth --out .tmp/ba
 nix develop --command bun bench/browser/micro.ts --bench replay --out .tmp/replay.json before=/path/to/main current=. aa=.
 nix develop --command bun bench/browser/micro.ts --bench resume-history --out .tmp/resume-history.json before=/path/to/main current=. aa=.
 nix develop --command bun bench/browser/micro.ts --bench buffered --out .tmp/buffered.json before=/path/to/main current=. aa=.
-nix develop --command bun bench/browser/micro.ts --bench pattern --out .tmp/pattern.json before=/path/to/main current=. aa=.
 ```
 
 Each variant uses its own workspace source and a persistent, cross-origin isolated
@@ -712,9 +714,6 @@ change, a demand change and a ceiling change until the allocator republishes, an
 peek of every reservation, checking every grant against a reference division. Its
 Rust counterpart is `cargo bench -p moq-net --features fuzz --bench bandwidth`, whose
 `BANDWIDTH_COUNTS=<iterations>` mode prints allocations and wakes per operation.
-`pattern` runs `js/pattern/bench/algebra.ts` against every checkout's `@moq/pattern`:
-the same peer grant shapes as the Rust `pattern-algebra` sweep below, reduced and
-compared against a previous grant, up to a whole `AUTH_OK`, plus the prefix grant `AUTH_OK` carries now.
 The drift sweep includes untimed controls and timed groups with decode-order
 B-frames, independently varying publisher and reader counts and retained history.
 Its `time_mode` column is 0 for untimed, 1 for millisecond timestamps, and 2
@@ -761,16 +760,15 @@ route hold, from Chromium's precise memory info; `serve_us` and
 `read_us` include no setup. Bun's collector scans its
 stack conservatively, so the fixture refuses to run there.
 
-The browser smoke lane preserves one measured round of all eight fixtures, and drift,
-ledger, bandwidth, replay, buffered and pattern also run in the nightly JS benchmark leg. Timing is
+The browser smoke lane preserves one measured round of all seven fixtures, and drift,
+ledger, bandwidth, replay and buffered also run in the nightly JS benchmark leg. Timing is
 observational, with the A/A spread showing the host's noise floor.
 
-## Pattern and container coverage
+## Prefix and container coverage
 
-Rust Criterion coverage includes `moq-pattern`'s
-`matching` (pattern count and path depth, last match and miss; and, in
-`pattern-algebra`, whole-union operations, including the worst known peer grant
-shapes swept over encoded size up to a whole `AUTH_OK`) and `moq-mux`'s
+Rust Criterion coverage includes `moq-net`'s `prefixes` (collecting a peer
+grant's prefixes and comparing them with the previous grant, swept over encoded
+size up to a whole `AUTH_OK`) and `moq-mux`'s
 `containers` (CMAF and Annex-B import/export). Container cases vary frame count
 and payload size; CMAF also varies track count. Separate frame and byte rates
 use the same fixtures, with byte rates counting the encoded stream size.
@@ -884,7 +882,7 @@ These write `target/bench/nightly/{rust-bench,js}/report.json`. For a focused
 measured Rust run using the same evidence lifecycle:
 
 ```bash
-nix develop --command env BENCH_LABEL=pattern BENCH_RUNS=/tmp/criterion-runs.txt just gh criterion -p moq-pattern --bench matching
+nix develop --command env BENCH_LABEL=prefixes BENCH_RUNS=/tmp/criterion-runs.txt just gh criterion -p moq-net --bench prefixes
 nix develop --command just gh benchmark-report rust /tmp /tmp/rust-report.json
 ```
 
@@ -973,25 +971,30 @@ sharing one can leave a bench linked against the other tree's library.
 
 The Instructions workflow counts each deterministic bench's instructions every
 night on `main`, under stock Valgrind on a hosted runner, through
-[rust2-bench](https://github.com/kixel-ai/rust2/tree/main/bench/runner). Each
+[swole](https://github.com/kixel-ai/swole). Each
 benchmark runs alone in its own Valgrind process, so a change of a few percent
 shows without the paired comparison's rounds. Some counts still move
 between runs of the same code: some benches read the wall clock and follow the
 host's load, by up to 32%, and some shift with the checkout's path
-([quest](/quest/m0/repeatable-instruction-counts.md)). CI counts one benchmark
-at a time (`--jobs 1`), so a bisect step counts under the nightly's load. It does not see
-syscalls, I/O, contention, or caches, and CodSpeed's Criterion, which counts
-them, skips `iter_custom` benches, so `sh/rs/instructions.sh` selects only
+([quest](/quest/m3/repeatable-instruction-counts.md)). CI counts one benchmark
+at a time (`--jobs 1`), so a bisect step counts under the nightly's load. Beside
+each count, swole writes its estimated cycles, which weigh Callgrind's simulated
+cache misses and branch mispredicts. It does not see syscalls, I/O, or
+contention, and CodSpeed's Criterion, which counts them, skips `iter_custom` benches, so `sh/rs/instructions.sh` selects only
 single-threaded targets without I/O, and Nightly keeps measuring every bench.
 Workspace benches import `criterion`, which `rs/bench-harness` resolves to
 Criterion, or to CodSpeed's instrumented Criterion under `cfg(codspeed)`, which
-rust2-bench sets. Nothing gates on it.
+swole sets. swole cannot see a CodSpeed bench's threads, so it counts each
+five times and records the median, with the least and most beside it; once the
+benches move to swole's own harness ([quest](/quest/m5/bench-harness.md)), one
+that runs alone counts once. Nothing gates on it.
 
 Each count's measure names the environment it ran in, such as `instructions
-(x86_64-ce1501c93c32)`: Valgrind's simulated CPU, glibc's tunables, the
-Valgrind version, and the library rust2-bench preloads into each counted process
-to pin its randomness and clock, which rust2's flake input pins. Counts compare
-only within one fingerprint, and a bump that moves Valgrind or the preload starts
+(x86_64-9d154cd7ab99)` and `estimated cycles (x86_64-9d154cd7ab99)`: Valgrind's
+simulated CPU, glibc's tunables, the Valgrind version, the library swole preloads
+into each counted process to pin its randomness and clock, and the cache and
+branch simulation with its cycle model, which swole's flake input pins. Counts
+compare only within one fingerprint, and a bump that moves any of them starts
 new series. A matching fingerprint does
 not yet reproduce CI's counts: two hosts sharing one agreed exactly on fewer
 than a quarter of the benchmarks. On x86-64 Linux:
@@ -1008,10 +1011,10 @@ another listed package, since Cargo's `--bench` takes no package. A name the
 commit lacks fails the run; `run` with `--allow-missing` counts the rest and
 names the missing ones on stderr and in a GitHub Actions job summary, failing
 only when the commit has none of them. `compare` counts the base and the working tree from one
-worktree under `~/.cache/rust2-bench`, so a path the build compiles in moves
+worktree under `~/.cache/swole`, so a path the build compiles in moves
 neither side, and selects each side's packages and targets from what that side
 has, so a package or target only one side has reads as added or removed. Not
-every count repeats yet (`quest/m0/repeatable-instruction-counts.md`), so recount
+every count repeats yet (`quest/m3/repeatable-instruction-counts.md`), so recount
 a change it reports with `--jobs 1`, as CI counts, before trusting it. It keeps the worktree and its build for
 the next compare; delete the directory, then `git worktree prune`, to reclaim
 them.
@@ -1026,8 +1029,8 @@ Instructions workflow on a `kixel-bisect/<run>/<commit>` branch, with its
 `benchmarks` input naming the suspects, so each step builds and counts only
 those. A step at a commit lacking some suspects counts the rest
 (`--allow-missing`), and Kixel Quest reads the missing ones as skipped there,
-not clean. The Instructions workflow uploads rust2-bench's `metrics.json`, which
-rust2-bench checks against Kixel Quest's limits as it writes it; Nightly reports
+not clean. The Instructions workflow uploads swole's `metrics.json`, which
+swole checks against Kixel Quest's limits as it writes it; Nightly reports
 every successful source's report, without its `bench-*` prefix, and each paired
 comparison's base as a second observation of that commit (`just gh
 benchmark-report nightly-metrics`). A benchmark CSV column becomes a measure of

@@ -498,12 +498,12 @@ async fn a_new_route_at_a_path_restarts_its_followers() {
 		.unwrap()
 		.unwrap();
 
-	// The next listed event is the path going absent under the new identity: the restart
-	// itself was never listed.
+	// The next listed event is the path going absent: the restart was never read, so the
+	// absence retracts the identity the listing holds.
 	first.withdraw().unwrap();
 	second.withdraw().unwrap();
 	match next_event(&announced).await {
-		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.identity), second.identity()),
+		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.identity), first.identity()),
 		other => panic!("expected an absence, got {other:?}"),
 	}
 
@@ -1247,7 +1247,6 @@ async fn raw_track_update_does_not_wait_for_pending_read() {
 
 	consumer
 		.update(MoqSubscription {
-			priority: 10,
 			delay: MoqDelay {
 				min: Some(Duration::ZERO),
 				max: Some(Duration::from_millis(25)),
@@ -1255,8 +1254,8 @@ async fn raw_track_update_does_not_wait_for_pending_read() {
 			ranges: Some(vec![MoqRange {
 				start: Some(MoqTimestamp::unscaled(0)),
 				end: None,
+				..Default::default()
 			}]),
-			order: None,
 		})
 		.unwrap();
 
@@ -1286,13 +1285,11 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("status".into(), Some(timed_info())).unwrap();
 	let subscription = |min: u64, ranges: Option<Vec<MoqRange>>| MoqSubscription {
-		priority: 0,
 		delay: MoqDelay {
 			min: Some(Duration::from_secs(min)),
 			max: None,
 		},
 		ranges,
-		order: None,
 	};
 	let consumer = track.consume(Some(subscription(1, None))).unwrap();
 	let joined = |min: u64, end: Option<u64>| Range {
@@ -1301,6 +1298,7 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 			max: None,
 		},
 		end,
+		..Default::default()
 	};
 	assert_eq!(consumer.control.subscription().ranges, [joined(1, None)]);
 
@@ -1314,8 +1312,13 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 	let bounded = MoqRange {
 		start: None,
 		end: Some(MoqTimestamp::unscaled(5_000_000)),
+		..Default::default()
 	};
-	let open = MoqRange { start: None, end: None };
+	let open = MoqRange {
+		start: None,
+		end: None,
+		..Default::default()
+	};
 	consumer.update(subscription(2, Some(vec![open, bounded]))).unwrap();
 	assert_eq!(
 		consumer.control.subscription().ranges,
@@ -1405,6 +1408,57 @@ async fn whole_media_frames_require_the_callers_timestamp() {
 			timestamp: us(0),
 		})
 		.unwrap();
+	media.finish().unwrap();
+	broadcast.close().unwrap();
+}
+
+/// Every binding's whole-frame audio closes a group on the frame that brings it to 100 ms without
+/// calling `cut`, and an explicit `cut` still closes one early.
+#[tokio::test(start_paused = true)]
+async fn audio_groups_close_at_one_hundred_milliseconds() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let media = MoqMediaTrackProducer::audio(
+		&broadcast,
+		MoqMediaTarget::Named {
+			name: Some("mic".into()),
+		},
+		audio_init(MoqAudioFormat::opus(), opus_head()),
+	)
+	.unwrap();
+	let track = subscribe(&broadcast, "mic").await;
+
+	// TOC config 1, code 0: one 20 ms SILK frame.
+	let packet = vec![1 << 3, 0, 0];
+	let mut next = 0;
+	for (frames, cut) in [(5, false), (3, true), (5, false)] {
+		for _ in 0..frames {
+			media
+				.write_frame(MoqFrame {
+					payload: packet.clone(),
+					timestamp: us(next * 20_000),
+				})
+				.unwrap();
+			next += 1;
+		}
+		if cut {
+			media.cut().unwrap();
+		}
+		let group = kio::clock::timeout(TIMEOUT, track.recv_group())
+			.await
+			.expect("timed out waiting for a group")
+			.unwrap()
+			.expect("expected a group");
+		let mut read = 0;
+		while kio::clock::timeout(TIMEOUT, group.read_frame())
+			.await
+			.expect("the group closes without another write")
+			.unwrap()
+			.is_some()
+		{
+			read += 1;
+		}
+		assert_eq!(read, frames);
+	}
 	media.finish().unwrap();
 	broadcast.close().unwrap();
 }
@@ -2880,6 +2934,41 @@ async fn raw_group_abort_reaches_consumer() {
 	assert!(consumer.read_frame().await.is_err());
 }
 
+/// A track's frame read passes a group its publisher aborted, as it does any failed group: only
+/// the track's own end ends the read.
+#[tokio::test]
+async fn track_read_frame_passes_an_aborted_group() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("aborted".into(), Some(timed_info())).unwrap();
+	let consumer = track.consume(None).unwrap();
+
+	// The read takes the open group, then waits on its first frame when the abort lands.
+	let cut = track.append_group(us(0)).unwrap();
+	let read = {
+		let consumer = consumer.clone();
+		spawn_parked(async move { consumer.read_frame().await }).await
+	};
+	wait_group_acquired(&cut).await;
+	cut.abort(409).unwrap();
+	let next = track.append_group(us(1)).unwrap();
+	next.write_frame(MoqFrame {
+		payload: b"next".to_vec(),
+		timestamp: us(1),
+	})
+	.unwrap();
+	next.finish().unwrap();
+	let frame = kio::clock::timeout(TIMEOUT, read)
+		.await
+		.expect("the read never ended")
+		.unwrap()
+		.unwrap()
+		.expect("the group after the abort");
+	assert_eq!(frame.payload, b"next");
+
+	track.abort(410).unwrap();
+	assert!(consumer.read_frame().await.is_err(), "the track's abort ends the read");
+}
+
 #[tokio::test]
 async fn dynamic_track_request_can_abort() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
@@ -2950,12 +3039,13 @@ async fn fetches_cached_media_group_and_decodes_container() {
 	let consumer = MoqBroadcastConsumer::new(broadcast.consume());
 	let mut media = moq_mux::container::Producer::new(
 		track,
-		moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 	);
 
 	media
 		.write(moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(1_000_000).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::from_static(b"keyframe"),
 			keyframe: true,
 			duration: None,
@@ -2964,6 +3054,7 @@ async fn fetches_cached_media_group_and_decodes_container() {
 	media
 		.write(moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(1_020_000).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::from_static(b"delta"),
 			keyframe: false,
 			duration: None,
@@ -3042,6 +3133,7 @@ async fn fetch_media_group_decodes_multiple_cmaf_samples() {
 		media
 			.write(moq_mux::container::Frame {
 				timestamp: moq_net::Timestamp::from_micros(timestamp_us).unwrap(),
+				decode: None,
 				payload,
 				keyframe,
 				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
@@ -4102,11 +4194,12 @@ async fn media_consumers_follow_a_rendition_track_in_a_sibling_broadcast() {
 			.unwrap();
 		let mut media = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		media
 			.write(moq_mux::container::Frame {
 				timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+				decode: None,
 				payload: bytes::Bytes::from_static(payload),
 				keyframe: true,
 				duration: None,
@@ -4179,16 +4272,15 @@ async fn media_consumers_follow_a_rendition_track_in_a_sibling_broadcast() {
 	source.close().unwrap();
 }
 
-/// Announcement filters do not re-root the origin, so relative broadcast references
-/// keep the same meaning as they have on the unfiltered consumer.
+/// An announcement prefix does not re-root the origin, so relative broadcast references
+/// keep the same meaning as they have on the whole consumer.
 #[tokio::test]
 async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
 	let announced = consumer
 		.announced(MoqAnnounceConfig {
-			prefix: "a/".into(),
-			filter: None,
+			prefix: "a".into(),
 			hidden: false,
 		})
 		.unwrap();
@@ -4204,11 +4296,6 @@ async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 		assert!(
 			matches!(prefix.as_str(), "a/pub" | "a/source"),
 			"covered prefix should stay relative to the origin: {prefix}"
-		);
-		assert_eq!(
-			announcement.captures,
-			vec![prefix.strip_prefix("a/").unwrap().to_string()],
-			"the implicit trailing glob captures the suffix beneath the literal prefix"
 		);
 		if prefix == "a/pub" {
 			break await_announced(&consumer, "a/pub").await;
@@ -4230,32 +4317,26 @@ async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 	source.close().unwrap();
 }
 
+/// A prefix lists itself and what lies beneath it, and refuses a wildcard loudly.
 #[tokio::test]
-async fn announced_filters_patterns_and_reports_captures() {
+async fn announced_lists_a_prefix_and_refuses_a_wildcard() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
-	for (filter, captures) in [("*/chat", vec!["alice"]), ("alice/chat", vec![])] {
-		let announced = consumer
-			.announced(MoqAnnounceConfig {
-				prefix: "room".into(),
-				filter: Some(filter.into()),
-				hidden: false,
-			})
-			.unwrap();
+	let announced = consumer
+		.announced(MoqAnnounceConfig {
+			prefix: "room/alice".into(),
+			hidden: false,
+		})
+		.unwrap();
+	let _other = create_announced(&origin, "room/bob/chat");
+	let _chat = create_announced(&origin, "room/alice/chat");
+	assert_eq!(next_announced(&announced).await.prefix, "room/alice/chat");
 
-		// A claim at `room` could serve a match, but its own name is none, so it is not listed.
-		let broad = serve(&origin, "room");
-		let chat = create_announced(&origin, "room/alice/chat");
-		let audio = create_announced(&origin, "room/alice/audio");
-		let update = next_announced(&announced).await;
-
-		assert_eq!(update.prefix, "room/alice/chat");
-		assert_eq!(update.captures, captures);
-
-		chat.close().unwrap();
-		audio.close().unwrap();
-		broad.cancel();
-	}
+	let wildcard = consumer.announced(MoqAnnounceConfig {
+		prefix: "room/*".into(),
+		hidden: false,
+	});
+	assert!(matches!(wildcard, Err(MoqError::InvalidPrefix { .. })));
 }
 
 /// A `.`-named broadcast is listed only when the config opts in or the prefix names it.
@@ -4274,7 +4355,6 @@ async fn announced_hides_dot_paths_unless_asked() {
 		let announced = consumer
 			.announced(MoqAnnounceConfig {
 				prefix: prefix.into(),
-				filter: None,
 				hidden,
 			})
 			.unwrap();
@@ -6104,53 +6184,6 @@ async fn raw_read_frame_keeps_group_across_cancelled_call() {
 	);
 }
 
-/// An error on a pending group's first frame is terminal for that group: the
-/// next `read_frame` moves on rather than retrying the dead group.
-#[tokio::test]
-async fn raw_read_frame_drops_aborted_pending_group() {
-	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let track = broadcast.publish_track("status".into(), Some(timed_info())).unwrap();
-	let consumer = track.consume(None).unwrap();
-
-	let first = track.append_group(us(0)).unwrap();
-	let read = {
-		let consumer = consumer.clone();
-		tokio::spawn(async move { consumer.read_frame().await })
-	};
-	wait_group_acquired(&first).await;
-	first.abort(409).unwrap();
-
-	let err = kio::clock::timeout(TIMEOUT, read)
-		.await
-		.expect("timed out waiting for the aborted group")
-		.expect("read task panicked");
-	match err {
-		Err(MoqError::Protocol { details: protocol }) => {
-			assert_eq!(protocol.scope, crate::error::MoqErrorScope::Stream);
-			assert_eq!(protocol.code, 64 + 409);
-			assert_eq!(protocol.kind, crate::error::MoqProtocolKind::App);
-		}
-		Err(other) => panic!("expected Protocol App(409), got {other:?}"),
-		Ok(Some(_)) => panic!("aborted group returned a frame"),
-		Ok(None) => panic!("aborted group returned EOF"),
-	}
-
-	let payload = b"next".to_vec();
-	track
-		.write_frame(MoqFrame {
-			payload: payload.clone(),
-			timestamp: us(4_000),
-		})
-		.unwrap();
-	let frame = kio::clock::timeout(TIMEOUT, consumer.read_frame())
-		.await
-		.expect("timed out reading the group after an aborted pending group")
-		.unwrap()
-		.expect("an aborted pending group must not block later groups");
-	assert_eq!(frame.payload, payload);
-	assert_eq!(micros(frame.timestamp), 4_000);
-}
-
 /// `next_group` and `read_frame` share one ordered cursor. A cancelled
 /// `read_frame` leaves its group for `next_group`; a group `next_group` has
 /// already returned is not also read as a first frame.
@@ -7243,7 +7276,7 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	let unset = moq_tokio::quic::Config::default().resolve();
 	assert_eq!(quic.max_streams, unset.max_streams);
 	assert_eq!(quic.idle_timeout, unset.idle_timeout);
-	assert_eq!(quic.keep_alive, unset.keep_alive);
+	assert_eq!(quic.ping_interval, unset.ping_interval);
 	assert_eq!(defaults.websocket.enabled, Some(true));
 	let backoff = moq_tokio::connection::Backoff::default();
 	assert_eq!(defaults.backoff.initial, Some(backoff.initial()));
@@ -7476,7 +7509,7 @@ async fn client_connects_with_every_knob_set() {
 		quic: MoqQuicConfig {
 			max_streams: Some(64),
 			idle_timeout: Some(Duration::from_secs(5)),
-			keep_alive: Some(Duration::ZERO),
+			ping_interval: Some(Duration::ZERO),
 			gso: Some(false),
 			mtu_discovery: Some(true),
 			congestion_control: Some(MoqCongestionControl::cubic()),
@@ -9480,22 +9513,20 @@ async fn ascending_subscription_reads_a_cached_backlog_oldest_first() {
 	}
 
 	let subscription = MoqSubscription {
-		priority: 0,
 		delay: MoqDelay {
 			min: Some(Duration::ZERO),
 			max: Some(Duration::from_secs(10)),
 		},
 		ranges: Some(vec![MoqRange {
 			start: Some(MoqTimestamp::unscaled(0)),
-			end: None,
+			order: Some(MoqOrder::Ascending),
+			..Default::default()
 		}]),
-		order: Some(MoqOrder::Ascending),
 	};
 	let converted = moq_net::track::Subscription::try_from(subscription.clone()).unwrap();
-	assert_eq!(converted.order, moq_net::track::Order::Ascending);
 	assert_eq!(
 		converted.ranges,
-		vec![moq_net::track::Range::from(moq_net::track::Start::Time(0))]
+		vec![moq_net::track::Range::from(moq_net::track::Start::Time(0)).with_order(moq_net::track::Order::Ascending)]
 	);
 
 	let consumer = track.consume(Some(subscription)).unwrap();
@@ -9534,9 +9565,10 @@ async fn delay_min_places_a_range_with_no_start() {
 		let consumer = track
 			.consume(Some(MoqSubscription {
 				delay: MoqDelay { min, max: None },
-				ranges: Some(vec![MoqRange { start: None, end: None }]),
-				order: Some(MoqOrder::Ascending),
-				..moq_subscription_defaults()
+				ranges: Some(vec![MoqRange {
+					order: Some(MoqOrder::Ascending),
+					..Default::default()
+				}]),
 			}))
 			.unwrap();
 		kio::clock::timeout(TIMEOUT, consumer.recv_group())
@@ -9936,23 +9968,24 @@ async fn range_times_select_the_containing_groups() {
 
 	let time = |timestamp_us| Some(MoqTimestamp::unscaled(timestamp_us));
 	let subscription = |ranges| MoqSubscription {
-		priority: 0,
 		delay: MoqDelay {
 			min: Some(Duration::ZERO),
 			max: Some(Duration::from_secs(10)),
 		},
 		ranges,
-		order: Some(MoqOrder::Ascending),
 	};
 	let between = |start, end: Option<u64>| {
 		subscription(Some(vec![MoqRange {
 			start: time(start),
 			end: end.and_then(time),
+			order: Some(MoqOrder::Ascending),
+			..Default::default()
 		}]))
 	};
 	let scaled = MoqRange {
 		start: Some(us(1_500)),
 		end: None,
+		..Default::default()
 	};
 	assert!(matches!(
 		scaled.resolve(),
@@ -9961,13 +9994,18 @@ async fn range_times_select_the_containing_groups() {
 	let scaled_end = MoqRange {
 		start: None,
 		end: Some(us(1_500)),
+		..Default::default()
 	};
 	assert!(matches!(
 		scaled_end.resolve(),
 		Err(MoqError::Protocol { details }) if details.kind == MoqProtocolKind::TimestampMismatch
 	));
 	// No start is the range a subscription's delay places.
-	let joined = MoqRange { start: None, end: None };
+	let joined = MoqRange {
+		start: None,
+		end: None,
+		..Default::default()
+	};
 	assert_eq!(joined.resolve().unwrap(), moq_net::track::Range::ALL);
 
 	// Every group a read hands out before it ends, by start. Start order ends at the first
@@ -9989,12 +10027,14 @@ async fn range_times_select_the_containing_groups() {
 	let migrated = MoqRange {
 		start: time(1_500),
 		end: time(1_999),
+		..Default::default()
 	};
 	assert_eq!(
 		migrated.resolve().unwrap(),
 		moq_net::track::Range {
 			start: moq_net::track::Start::Time(1_500),
 			end: Some(1_999),
+			..Default::default()
 		}
 	);
 	// An exclusive end at 0 asked for nothing: an empty list, unlike the omitted default.

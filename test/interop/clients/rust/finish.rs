@@ -135,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
 			let mut catalogs =
 				moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang).await?;
 			let catalog = loop {
-				let catalog = catalogs.next().await?.context("finished catalog had no video")?;
+				let catalog = catalogs.next().await?.context("finished catalog had no video")?.value;
 				if !catalog.video.renditions.is_empty() {
 					break catalog;
 				}
