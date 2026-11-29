@@ -1,0 +1,671 @@
+//! Multipath (RFC 10069): negotiating it, opening, validating, and abandoning paths, and a
+//! transfer moving to another path when its own goes silent, over seeded links shaped like a
+//! bufferbloated bottleneck
+
+use super::*;
+use crate::path::{self, Id as PathId, Local, State, Status};
+
+/// The local end the client opens its second path from
+const SECOND: Local = Local(1);
+
+/// A bottleneck queueing up to a second of `bytes_per_second`, as a buffer-bloated access link
+fn bloated(bytes_per_second: u64) -> Link {
+	let mut link = Link::default();
+	link.bottleneck = Some(Bottleneck::new(bytes_per_second, bytes_per_second as u32, false));
+	link
+}
+
+fn with_paths(mut transport: transport::Config, paths: Option<u8>) -> transport::Config {
+	transport.max_paths = paths.map(|paths| paths.try_into().unwrap());
+	transport
+}
+
+/// A pair whose server keeps up to `server` paths, and the client config to dial it keeping up
+/// to `client`, each `None` to refuse multipath
+fn pair(server: Option<u8>, client: Option<u8>) -> (Pair, client::Config) {
+	let mut server_config = server_config();
+	server_config.transport = with_paths(server_config.transport, server);
+	let pair = Pair::new(Default::default(), server_config);
+	let mut client_config = client_config();
+	client_config.transport = with_paths(client_config.transport, client);
+	(pair, client_config)
+}
+
+/// A connected pair that negotiated `paths` paths, with a second network path added for the
+/// client to open one on, both 20 ms each way and shaped like `link`
+fn connected(paths: u8, link: Link) -> (Pair, ConnectionHandle, ConnectionHandle) {
+	let (mut pair, config) = pair(Some(paths), Some(paths));
+	pair.latency = Duration::from_millis(20);
+	pair.to_server = link.clone();
+	pair.to_client = link.clone();
+	let (client_ch, server_ch) = pair.connect_with(config);
+	let extra = pair.add_path(SECOND);
+	pair.extra[extra].to_server = link.clone();
+	pair.extra[extra].to_client = link;
+	(pair, client_ch, server_ch)
+}
+
+/// Open a path from [`SECOND`] to the server with `status`, and wait for both ends to see it live
+fn open_second(pair: &mut Pair, client_ch: ConnectionHandle, server_ch: ConnectionHandle, status: Status) -> PathId {
+	let open = path::Open {
+		local: SECOND,
+		remote: pair.server.addr,
+		status,
+	};
+	let now = pair.time;
+	let id = pair.client_conn_mut(client_ch).open_path(now, open).unwrap();
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), Some(State::Live));
+	assert_eq!(pair.server_conn_mut(server_ch).path_state(id), Some(State::Live));
+	id
+}
+
+/// Every path event a connection has to report, in order
+fn events(conn: &mut Connection) -> Vec<path::Event> {
+	std::iter::from_fn(|| match peek(|waiter| conn.poll_path_event(waiter)) {
+		Poll::Ready(Ok(event)) => Some(event),
+		_ => None,
+	})
+	.collect()
+}
+
+/// Both ends negotiate multipath only when both set a path limit, and the smaller limit holds no
+/// sway over the larger: each end enforces its own
+#[test]
+fn negotiates_only_when_both_ends_opt_in() {
+	let _guard = subscribe();
+	for (server, client, negotiated) in [
+		(Some(3), Some(2), true),
+		(Some(1), Some(1), true),
+		(None, Some(2), false),
+		(Some(2), None, false),
+		(None, None, false),
+	] {
+		let (mut pair, config) = pair(server, client);
+		let (client_ch, server_ch) = pair.connect_with(config);
+		let client_paths = pair.client_conn_mut(client_ch).max_paths();
+		let server_paths = pair.server_conn_mut(server_ch).max_paths();
+		match negotiated {
+			true => assert_eq!(
+				(client_paths, server_paths),
+				(client.map(u32::from), server.map(u32::from)),
+				"{server:?} {client:?}"
+			),
+			false => assert_eq!((client_paths, server_paths), (None, None), "{server:?} {client:?}"),
+		}
+		// Without it nothing multipath crosses the wire
+		if !negotiated {
+			let stats = pair.client_conn_mut(client_ch).stats();
+			assert_eq!(stats.frame_rx.max_path_id + stats.frame_rx.path_status, 0);
+			let open = path::Open {
+				local: SECOND,
+				remote: pair.server.addr,
+				status: Status::Available,
+			};
+			let now = pair.time;
+			assert_eq!(
+				pair.client_conn_mut(client_ch).open_path(now, open),
+				Err(path::OpenError::NotNegotiated)
+			);
+		}
+	}
+}
+
+/// A second path opens, validates at both ends, and both report it; only the client opens paths
+#[test]
+fn second_path_opens_and_validates() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	assert_eq!(events(pair.client_conn_mut(client_ch)), []);
+
+	let open = path::Open {
+		local: SECOND,
+		remote: pair.client.addr,
+		status: Status::Available,
+	};
+	let now = pair.time;
+	assert_eq!(
+		pair.server_conn_mut(server_ch).open_path(now, open),
+		Err(path::OpenError::NotClient)
+	);
+
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	assert_eq!(id, PathId(1));
+	for conn in [&mut pair.client, &mut pair.server].map(|end| end.connections.values_mut().next().unwrap()) {
+		let events = events(conn);
+		assert_eq!(
+			events.last(),
+			Some(&path::Event { id, state: State::Live }),
+			"{events:?}"
+		);
+		assert_eq!(conn.paths().collect::<Vec<_>>(), [PathId::ZERO, id]);
+		assert!(conn.path_stats(id).unwrap().sent_packets > 0);
+	}
+	// The limit of two is reached
+	let open = path::Open {
+		local: Local(2),
+		remote: pair.server.addr,
+		status: Status::Available,
+	};
+	let now = pair.time;
+	assert_eq!(
+		pair.client_conn_mut(client_ch).open_path(now, open),
+		Err(path::OpenError::Limit)
+	);
+}
+
+/// Steps the pair until the server has read `len` bytes of the client's stream `s`, cutting path
+/// 0 both ways once `cut` passes, and returns when the last byte arrived and the longest time
+/// between arrivals after the cut
+fn transfer(
+	pair: &mut Pair,
+	client_ch: ConnectionHandle,
+	server_ch: ConnectionHandle,
+	len: usize,
+	cut: Option<Instant>,
+) -> (Instant, Duration) {
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	let data = vec![0xab; len];
+	let mut written = 0;
+	let mut read = 0;
+	let mut last = pair.time;
+	let mut gap = Duration::ZERO;
+	let deadline = pair.time.saturating_add(Duration::from_secs(120));
+	while read < len {
+		assert!(pair.time < deadline, "transfer stalled at {read} of {len} bytes");
+		if cut.is_some_and(|cut| pair.time >= cut) && pair.to_server.loss != 1.0 {
+			info!("cutting path 0");
+			pair.to_server.loss = 1.0;
+			pair.to_client.loss = 1.0;
+		}
+		if written < len {
+			if let Poll::Ready(Ok(n)) = pair.client_send(client_ch, s).try_write(&mut &data[written..]) {
+				written += n;
+			}
+			if written == len {
+				pair.client_send(client_ch, s).finish().unwrap();
+			}
+		}
+		if !pair.step() {
+			// Idle, as when the window is full and nothing is in flight: let time pass
+			pair.time = pair.time.saturating_add(Duration::from_millis(1));
+		}
+		let _ = pair.server_streams(server_ch).accept(Dir::Uni);
+		let mut recv = pair.server_recv(server_ch, s);
+		let Ok(mut chunks) = recv.read() else { continue };
+		let mut got = 0;
+		while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
+			assert!(chunk.bytes.iter().all(|&b| b == 0xab));
+			got += chunk.bytes.len();
+		}
+		chunks.finalize();
+		if got > 0 {
+			read += got;
+			if cut.is_some_and(|cut| last >= cut) || cut.is_some_and(|cut| pair.time >= cut) {
+				gap = gap.max(pair.time - last.max(cut.unwrap()));
+			}
+			last = pair.time;
+		}
+	}
+	(last, gap)
+}
+
+/// A transfer survives a silent cut of the path carrying it, moving to the second path within a
+/// few probe timeouts, with no new handshake
+#[test]
+fn silent_cut_moves_the_transfer() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, bloated(250_000));
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let cut = pair.time.saturating_add(Duration::from_millis(500));
+	let (_, gap) = transfer(&mut pair, client_ch, server_ch, 1_000_000, Some(cut));
+	let client = pair.client_conn_mut(client_ch);
+	assert!(!client.is_closed());
+	// Path 0 answers no probe, so it is no longer the one carrying data
+	let pto = client.path_stats(id).unwrap().rtt * 3;
+	assert!(gap < 8 * pto, "{gap:?} without data, {pto:?} PTO");
+	assert!(client.path_stats(id).unwrap().sent_packets > 100);
+	// One handshake, on path 0
+	assert_eq!(client.stats().frame_rx.handshake_done, 1);
+}
+
+/// A backup path carries next to nothing while an available path answers, and takes the
+/// transfer over once that path goes silent
+#[test]
+fn backup_path_stays_idle_while_available_lives() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, bloated(250_000));
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Backup);
+	// The server learned the status, so neither end sends data on it
+	let before = pair.server_conn_mut(server_ch).path_stats(id).unwrap().sent_packets;
+	let client_before = pair.client_conn_mut(client_ch).path_stats(id).unwrap().sent_packets;
+	transfer(&mut pair, client_ch, server_ch, 500_000, None);
+	let client_after = pair.client_conn_mut(client_ch).path_stats(id).unwrap().sent_packets;
+	let after = pair.server_conn_mut(server_ch).path_stats(id).unwrap().sent_packets;
+	assert!(client_after - client_before < 10, "{client_before} -> {client_after}");
+	assert!(after - before < 10, "{before} -> {after}");
+
+	// Once path 0 goes silent, the backup carries the transfer
+	let cut = pair.time;
+	transfer(&mut pair, client_ch, server_ch, 200_000, Some(cut));
+	assert!(pair.client_conn_mut(client_ch).path_stats(id).unwrap().sent_packets > client_after + 100);
+}
+
+/// An abandoned path is freed a few probe timeouts later, with its connection IDs, and frees a
+/// path ID for the next path
+#[test]
+fn abandoned_path_is_freed() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let cids = pair.server.known_cids();
+	events(pair.client_conn_mut(client_ch));
+	events(pair.server_conn_mut(server_ch));
+
+	let now = pair.time;
+	assert_eq!(
+		pair.client_conn_mut(client_ch).abandon_path(now, PathId::ZERO),
+		Ok(()),
+		"either path may go"
+	);
+	assert_eq!(
+		pair.client_conn_mut(client_ch).abandon_path(now, id),
+		Err(path::AbandonError::Last)
+	);
+	pair.drive();
+	for conn in [&mut pair.client, &mut pair.server].map(|end| end.connections.values_mut().next().unwrap()) {
+		assert_eq!(conn.path_state(PathId::ZERO), None, "freed");
+		assert_eq!(conn.paths().collect::<Vec<_>>(), [id]);
+		let events = events(conn);
+		assert!(
+			events.contains(&path::Event {
+				id: PathId::ZERO,
+				state: State::Abandoned(path::Reason::Local),
+			}) || events.contains(&path::Event {
+				id: PathId::ZERO,
+				state: State::Abandoned(path::Reason::Remote(VarInt::from(
+					TransportErrorCode::APPLICATION_ABANDON_PATH
+				))),
+			}),
+			"{events:?}"
+		);
+	}
+	// The server routes no CID of path 0 any longer, but has issued some for path 2
+	assert!(
+		pair.server.known_cids() <= cids,
+		"{} > {cids}",
+		pair.server.known_cids()
+	);
+
+	// Path 0's ID is spent, so the next path takes ID 2, which the freed path made room for
+	let open = path::Open {
+		local: Local(2),
+		remote: pair.server.addr,
+		status: Status::Available,
+	};
+	pair.add_path(Local(2));
+	let now = pair.time;
+	assert_eq!(pair.client_conn_mut(client_ch).open_path(now, open), Ok(PathId(2)));
+	pair.drive();
+	assert_eq!(pair.server_conn_mut(server_ch).path_state(PathId(2)), Some(State::Live));
+	assert!(!pair.client_conn_mut(client_ch).is_closed());
+}
+
+/// A peer naming a path past the limit this end set is refused
+#[test]
+fn refuses_a_path_past_the_limit() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	let mut frame = Vec::new();
+	frame::PathAbandon {
+		path: VarInt(2),
+		error_code: VarInt(0),
+	}
+	.encode(&mut frame);
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frame);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive();
+	assert_matches!(
+		pair.server_conn_mut(server_ch).error(),
+		Some(ConnectionError::TransportError(TransportError {
+			code: TransportErrorCode::PROTOCOL_VIOLATION,
+			..
+		}))
+	);
+}
+
+/// A multipath frame is an unknown frame type to a connection that did not negotiate multipath
+#[test]
+fn refuses_multipath_frames_without_multipath() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(None, Some(2));
+	let (client_ch, server_ch) = pair.connect_with(config);
+	let mut frame = Vec::new();
+	frame::encode_path_limit(frame::FrameType::MAX_PATH_ID, VarInt(4), &mut frame);
+	let now = pair.time;
+	let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &frame);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.drive();
+	assert_matches!(
+		pair.server_conn_mut(server_ch).error(),
+		Some(ConnectionError::TransportError(TransportError {
+			code: TransportErrorCode::FRAME_ENCODING_ERROR,
+			..
+		}))
+	);
+}
+
+/// The server, sending, moves its data to the second path once path 0 goes silent too
+#[test]
+fn server_moves_its_data_on_a_silent_cut() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, bloated(250_000));
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
+	let s = pair
+		.server_streams(server_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	let data = vec![0xcd; 600_000];
+	let mut written = 0;
+	let mut read = 0;
+	let cut = pair.time.saturating_add(Duration::from_millis(400));
+	let deadline = pair.time.saturating_add(Duration::from_secs(60));
+	while read < data.len() {
+		assert!(pair.time < deadline, "stalled at {read} bytes");
+		if pair.time >= cut {
+			pair.to_server.loss = 1.0;
+			pair.to_client.loss = 1.0;
+		}
+		if written < data.len()
+			&& let Poll::Ready(Ok(n)) = pair.server_send(server_ch, s).try_write(&mut &data[written..])
+		{
+			written += n;
+		}
+		if !pair.step() {
+			pair.time = pair.time.saturating_add(Duration::from_millis(1));
+		}
+		let _ = pair.client_streams(client_ch).accept(Dir::Uni);
+		let mut recv = pair.client_recv(client_ch, s);
+		let Ok(mut chunks) = recv.read() else { continue };
+		while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
+			read += chunk.bytes.len();
+		}
+		chunks.finalize();
+	}
+	assert!(pair.server_conn_mut(server_ch).path_stats(id).unwrap().sent_packets > 100);
+}
+
+/// A path that goes silent while another carries the connection is abandoned after its own idle
+/// timeout, at both ends, and the connection carries on
+#[test]
+fn silent_path_idles_out() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	pair.latency = Duration::from_millis(20);
+	let mut config = config;
+	config.transport.idle_timeout = Some(Duration::from_secs(5));
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Backup);
+	pair.extra[0].to_server.loss = 1.0;
+	pair.extra[0].to_client.loss = 1.0;
+	let start = pair.time;
+	// Keep path 0 busy enough that the connection itself never idles
+	while pair.time < start.saturating_add(Duration::from_secs(15)) {
+		pair.client_conn_mut(client_ch).ping();
+		pair.drive_bounded();
+		pair.time = pair.time.saturating_add(Duration::from_millis(500));
+	}
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), None);
+	assert_eq!(pair.server_conn_mut(server_ch).path_state(id), None);
+	assert!(!pair.client_conn_mut(client_ch).is_closed());
+	assert!(!pair.server_conn_mut(server_ch).is_closed());
+}
+
+mod schedules {
+	//! Random schedules of opens, abandons, cuts, and reordering, asserting what must hold on any:
+	//! every stream arrives whole and in order, the connection never deadlocks, and neither end
+	//! holds more paths or connection IDs than its limit allows
+
+	use proptest::prelude::*;
+	use proptest::test_runner::{Config, RngSeed, TestCaseError, TestCaseResult, TestRunner};
+
+	use super::*;
+
+	/// The paths either end keeps at once
+	const PATHS: u8 = 3;
+	/// The network paths besides the pair's own
+	const LINKS: usize = 3;
+
+	#[derive(Debug, Clone)]
+	enum Op {
+		/// The client opens a path on extra link `link`
+		Open { link: usize, backup: bool },
+		/// The client abandons its path with this ID, if it may
+		Abandon { path: u32 },
+		/// The link drops everything both ways, the pair's own being link 0
+		Cut { link: usize },
+		/// The link carries traffic again
+		Heal { link: usize },
+		/// The client changes how it wants its path with this ID used
+		Status { path: u32, backup: bool },
+	}
+
+	#[derive(Debug, Clone)]
+	struct Schedule {
+		seed: u64,
+		/// Each link's one-way latency, the pair's own first, in milliseconds
+		latency: [u64; LINKS + 1],
+		reorder: f64,
+		/// Each op and the millisecond it happens at, in order
+		ops: Vec<(u64, Op)>,
+		/// Each stream's sender and length
+		streams: Vec<(bool, usize)>,
+	}
+
+	fn op() -> impl Strategy<Value = Op> {
+		prop_oneof![
+			3 => (0..LINKS, any::<bool>()).prop_map(|(link, backup)| Op::Open { link, backup }),
+			2 => (0..5u32).prop_map(|path| Op::Abandon { path }),
+			2 => (0..=LINKS).prop_map(|link| Op::Cut { link }),
+			2 => (0..=LINKS).prop_map(|link| Op::Heal { link }),
+			1 => (0..5u32, any::<bool>()).prop_map(|(path, backup)| Op::Status { path, backup }),
+		]
+	}
+
+	fn schedule() -> impl Strategy<Value = Schedule> {
+		(
+			any::<u64>(),
+			[5u64..60, 5u64..60, 5u64..60, 5u64..60],
+			prop_oneof![Just(0.0), 0.0..0.05],
+			prop::collection::vec((0u64..2_000, op()), 0..24),
+			prop::collection::vec((any::<bool>(), 1usize..400_000), 1..5),
+		)
+			.prop_map(|(seed, latency, reorder, mut ops, streams)| {
+				ops.sort_by_key(|&(at, _)| at);
+				Schedule {
+					seed,
+					latency,
+					reorder,
+					ops,
+					streams,
+				}
+			})
+	}
+
+	/// The byte at `offset` of stream `index`, so a misplaced or duplicated byte shows
+	fn byte(index: usize, offset: usize) -> u8 {
+		((index * 31 + offset) % 251) as u8
+	}
+
+	fn link(latency: u64, reorder: f64) -> (Link, Duration) {
+		// Slow enough that the ops land while the streams are still sending
+		let mut link = bloated(250_000);
+		link.reorder = reorder;
+		link.reorder_delay = Duration::from_millis(10);
+		(link, Duration::from_millis(latency))
+	}
+
+	fn run(schedule: &Schedule) -> TestCaseResult {
+		entropy::reseed(schedule.seed);
+		let (mut pair, config) = pair(Some(PATHS), Some(PATHS));
+		let (main, latency) = link(schedule.latency[0], schedule.reorder);
+		pair.latency = latency;
+		let (client_ch, server_ch) = pair.connect_with(config);
+		pair.to_server = main.clone();
+		pair.to_client = main;
+		for i in 0..LINKS {
+			let index = pair.add_path(Local(i as u32 + 1));
+			let (link, latency) = link(schedule.latency[i + 1], schedule.reorder);
+			let path = &mut pair.extra[index];
+			path.to_server = link.clone();
+			path.to_client = link;
+			path.latency = latency;
+		}
+
+		let start = pair.time;
+		let mut streams = Vec::new();
+		for (index, &(from_client, len)) in schedule.streams.iter().enumerate() {
+			let conn = match from_client {
+				true => pair.client_conn_mut(client_ch),
+				false => pair.server_conn_mut(server_ch),
+			};
+			let id = conn.streams().open(Dir::Uni, Default::default()).unwrap();
+			streams.push((index, from_client, len, id, 0usize, 0usize));
+		}
+
+		let mut ops = schedule.ops.iter().peekable();
+		let heal = start.saturating_add(Duration::from_millis(2_000));
+		let deadline = heal.saturating_add(Duration::from_secs(90));
+		let mut healed = false;
+		// Steps taken without time moving, which a livelock spins on forever
+		let (mut steps, mut stepped_at) = (0, pair.time);
+		while streams.iter().any(|&(_, _, len, _, _, read)| read < len) {
+			if pair.time >= deadline {
+				return Err(TestCaseError::fail(format!("deadlock: {streams:?}")));
+			}
+			if pair.time != stepped_at {
+				(steps, stepped_at) = (0, pair.time);
+			}
+			steps += 1;
+			if steps > 10_000 {
+				return Err(TestCaseError::fail(format!("livelock at {:?}", pair.time - start)));
+			}
+			while let Some(&&(at, ref op)) = ops.peek()
+				&& start.saturating_add(Duration::from_millis(at)) <= pair.time
+			{
+				ops.next();
+				apply(&mut pair, client_ch, op);
+			}
+			if !healed && pair.time >= heal {
+				healed = true;
+				for link in 0..=LINKS {
+					apply(&mut pair, client_ch, &Op::Heal { link });
+				}
+			}
+
+			for (index, from_client, len, id, written, read) in streams.iter_mut() {
+				if *written < *len {
+					let data: Vec<u8> = (*written..*len).map(|offset| byte(*index, offset)).collect();
+					let mut send = match *from_client {
+						true => pair.client_send(client_ch, *id),
+						false => pair.server_send(server_ch, *id),
+					};
+					if let Poll::Ready(Ok(n)) = send.try_write(&mut &data[..]) {
+						*written += n;
+					}
+					if *written == *len {
+						send.finish().unwrap();
+					}
+				}
+				let conn = match *from_client {
+					true => pair.server_conn_mut(server_ch),
+					false => pair.client_conn_mut(client_ch),
+				};
+				let _ = conn.streams().accept(Dir::Uni);
+				let mut recv = conn.recv_stream(*id);
+				let Ok(mut chunks) = recv.read() else { continue };
+				while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
+					for (i, &b) in chunk.bytes.iter().enumerate() {
+						// Reads come in order, so a byte out of place shows as the wrong byte
+						prop_assert_eq!(b, byte(*index, *read + i), "stream {} out of order or corrupt", index);
+					}
+					*read += chunk.bytes.len();
+				}
+				chunks.finalize();
+			}
+
+			if !pair.step() {
+				pair.time = pair.time.saturating_add(Duration::from_millis(1));
+			}
+
+			// What a peer can make either end hold stays within the path limit
+			for conn in [
+				&pair.client.connections[&client_ch],
+				&pair.server.connections[&server_ch],
+			] {
+				prop_assert!(!conn.is_closed(), "closed: {:?}", conn.error());
+				prop_assert!(conn.paths().count() <= usize::from(PATHS));
+			}
+			// Each path's IDs stay within the peer's limit of five, plus the handshake's
+			prop_assert!(pair.server.known_cids() <= usize::from(PATHS) * 5 + 2);
+			prop_assert!(pair.client.known_cids() <= usize::from(PATHS) * 5 + 2);
+		}
+		Ok(())
+	}
+
+	fn apply(pair: &mut Pair, client_ch: ConnectionHandle, op: &Op) {
+		let now = pair.time;
+		let server = pair.server.addr;
+		match *op {
+			Op::Open { link, backup } => {
+				let open = path::Open {
+					local: Local(link as u32 + 1),
+					remote: server,
+					status: if backup { Status::Backup } else { Status::Available },
+				};
+				let _ = pair.client_conn_mut(client_ch).open_path(now, open);
+			}
+			Op::Abandon { path } => {
+				let _ = pair.client_conn_mut(client_ch).abandon_path(now, PathId(path));
+			}
+			Op::Status { path, backup } => {
+				let status = if backup { Status::Backup } else { Status::Available };
+				let _ = pair.client_conn_mut(client_ch).set_path_status(PathId(path), status);
+			}
+			Op::Cut { link } | Op::Heal { link } => {
+				let loss = if matches!(op, Op::Cut { .. }) { 1.0 } else { 0.0 };
+				let (to_server, to_client) = match link {
+					0 => (&mut pair.to_server, &mut pair.to_client),
+					_ => {
+						let path = &mut pair.extra[link - 1];
+						(&mut path.to_server, &mut path.to_client)
+					}
+				};
+				to_server.loss = loss;
+				to_client.loss = loss;
+			}
+		}
+	}
+
+	/// `MOQ_QUIC_SEED` and `MOQ_QUIC_CASES` pick the schedules, as in `tests::sim`
+	#[test]
+	fn random_schedules() {
+		let setting =
+			|name: &str, fallback: u64| std::env::var(name).map_or(fallback, |value| value.parse().expect(name));
+		let seed = setting("MOQ_QUIC_SEED", 0x6d70);
+		let count = setting("MOQ_QUIC_CASES", 48) as u32;
+		eprintln!("MOQ_QUIC_SEED={seed} MOQ_QUIC_CASES={count}");
+		let mut runner = TestRunner::new(Config {
+			cases: count,
+			rng_seed: RngSeed::Fixed(seed),
+			failure_persistence: None,
+			..Default::default()
+		});
+		runner.run(&schedule(), |schedule| run(&schedule)).unwrap();
+	}
+}

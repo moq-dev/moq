@@ -151,7 +151,7 @@ pub enum AbandonError {
 	/// The path does not exist, or is already abandoned
 	#[error("no such open path")]
 	Unknown,
-	/// It is the last open path; close the connection instead
-	#[error("the last open path")]
+	/// No other path is live to carry the connection; close it instead
+	#[error("no other live path")]
 	Last,
 }

@@ -1175,8 +1175,17 @@ impl Endpoint {
 	pub(crate) fn known_connections(&self) -> usize {
 		let x = self.connections.len();
 		debug_assert_eq!(x, self.index.connection_ids_initial.len());
-		// Not all connections have known reset tokens
-		debug_assert!(x >= self.index.connection_reset_tokens.0.len());
+		// Not all connections have known reset tokens, and a multipath connection has one per path
+		debug_assert!(
+			x >= self
+				.index
+				.connection_reset_tokens
+				.0
+				.values()
+				.flat_map(|tokens| tokens.values().map(|&(ch, _)| ch))
+				.collect::<std::collections::HashSet<_>>()
+				.len()
+		);
 		// Not all connections have unique remotes, and 0-length CIDs might not be in use.
 		debug_assert!(x >= self.index.incoming_connection_remotes.len());
 		debug_assert!(x >= self.index.outgoing_connection_remotes.len());

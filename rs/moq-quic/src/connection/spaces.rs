@@ -639,6 +639,11 @@ impl Dedup {
 		self.next - 1
 	}
 
+	/// Whether any packet authenticated yet
+	pub(super) fn any(&self) -> bool {
+		self.next != 0
+	}
+
 	/// Record a newly authenticated packet number.
 	///
 	/// Returns whether the packet might be a duplicate.

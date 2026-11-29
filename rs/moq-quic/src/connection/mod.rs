@@ -169,6 +169,8 @@ pub struct Connection {
 	handshake_cid: ConnectionId,
 	/// The CID the peer initially chose, for use during the handshake
 	rem_handshake_cid: ConnectionId,
+	/// The address the handshake reached
+	handshake_remote: SocketAddr,
 	/// Each path, in ID order: only path 0 without multipath
 	paths: PathMap<Path>,
 	/// Each path's connection IDs, for every path ID either end may open next as well as the open
@@ -334,6 +336,7 @@ impl Connection {
 			crypto,
 			handshake_cid: loc_cid,
 			rem_handshake_cid: rem_cid,
+			handshake_remote: remote,
 			paths,
 			cids,
 			data_path: PathId::ZERO,
@@ -2917,11 +2920,15 @@ impl Connection {
 		}
 		// The server is guaranteed to have validated our address if any of our handshake or 1-RTT
 		// packets are acknowledged or we've seen HANDSHAKE_DONE and discarded handshake keys.
-		// Only path 0 runs while the client cannot tell yet.
-		let numbers = &self.paths[PathId::ZERO].spaces;
-		numbers[SpaceId::Handshake].largest_acked_packet.is_some()
-			|| numbers[SpaceId::Data].largest_acked_packet.is_some()
-			|| (self.spaces[SpaceId::Data].crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none())
+		// Only path 0 runs while the client cannot tell yet; once it is freed, the handshake was
+		// confirmed long before.
+		let confirmed = self.spaces[SpaceId::Data].crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none();
+		self.paths.get(PathId::ZERO).is_none_or(|path| {
+			let numbers = &path.spaces;
+			numbers[SpaceId::Handshake].largest_acked_packet.is_some()
+				|| numbers[SpaceId::Data].largest_acked_packet.is_some()
+				|| confirmed
+		})
 	}
 
 	fn set_loss_detection_timer(&mut self, now: Instant, path: PathId) {
@@ -3386,7 +3393,7 @@ impl Connection {
 			}
 		}
 		self.spaces[space_id].discard();
-		// Only path 0 ran the handshake
+		// Only path 0 ran the handshake, and the handshake is discarded before path 0 can be freed
 		let path = &mut self.paths[PathId::ZERO];
 		let sent_packets = path.spaces[space_id].discard();
 		for packet in sent_packets.into_values() {

@@ -116,8 +116,10 @@ pub(super) fn decrypt_packet_body(
 	}
 
 	if crypto_update {
-		// Validate incoming key update
-		if number <= rx_packet || prev_crypto.is_some_and(|x| x.update_unacked) {
+		// Validate incoming key update. A path that has received nothing yet, as one the peer just
+		// opened, may well take its first packet in the new key phase.
+		let received = numbers[space].dedup.any();
+		if (received && number <= rx_packet) || prev_crypto.is_some_and(|x| x.update_unacked) {
 			return Err(Some(TransportError::KEY_UPDATE_ERROR("")));
 		}
 	}

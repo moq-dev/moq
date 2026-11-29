@@ -125,11 +125,13 @@ impl Connection {
 		if self.side.is_server() {
 			return Err(path::OpenError::NotClient);
 		}
-		let Some(mp) = self.multipath.as_ref().filter(|_| self.state.is_established()) else {
+		// Only once the handshake is confirmed, so path 0 alone ever carries handshake packets
+		let confirmed = self.state.is_established() && self.spaces[SpaceId::Handshake].crypto.is_none();
+		let Some(mp) = self.multipath.as_ref().filter(|_| confirmed) else {
 			return Err(path::OpenError::NotNegotiated);
 		};
 		// RFC 10069 section 2.2: no new path to the address the handshake reached
-		if self.peer_params.disable_active_migration && open.remote == self.paths[PathId::ZERO].data.remote {
+		if self.peer_params.disable_active_migration && open.remote == self.handshake_remote {
 			return Err(path::OpenError::Forbidden);
 		}
 		// The lowest unused path ID (section 3.2.1)
@@ -179,13 +181,17 @@ impl Connection {
 
 	/// Abandon path `id`, telling the peer, and resend what it had in flight on the others
 	///
-	/// Errors on a path already abandoned or freed, or on the last open path, whose connection
-	/// [`Self::close`] ends instead.
+	/// Errors on a path already abandoned or freed, or when no other path is live to carry the
+	/// connection, which [`Self::close`] ends instead.
 	pub fn abandon_path(&mut self, now: Instant, id: PathId) -> Result<(), path::AbandonError> {
 		if !self.paths.get(id).is_some_and(|p| p.is_open()) {
 			return Err(path::AbandonError::Unknown);
 		}
-		if !self.paths.values().any(|p| p.id != id && p.is_open()) {
+		if !self
+			.paths
+			.values()
+			.any(|p| p.id != id && p.is_open() && p.state() == State::Live)
+		{
 			return Err(path::AbandonError::Last);
 		}
 		self.abandon(now, id, Reason::Local, TransportErrorCode::APPLICATION_ABANDON_PATH);
@@ -403,11 +409,19 @@ impl Connection {
 		}
 	}
 
-	/// Free the abandoned `path`, whose late packets have had time to arrive
+	/// Free the abandoned `path`, whose late packets have had time to arrive, once the peer
+	/// abandoned it too
 	///
 	/// Whatever it still had in flight is lost (RFC 10069 section 3.4.3); its frames went to the
-	/// other paths when it was abandoned.
+	/// other paths when it was abandoned. Until the peer's PATH_ABANDON arrives, which RFC 10069
+	/// section 3.4 leaves to the implementation, its connection IDs stay routed: the peer may still
+	/// send on it, and freeing them would answer with a stateless reset, closing the connection.
+	/// The path keeps its ID meanwhile, so the path limit bounds what it holds.
 	pub(super) fn discard_path(&mut self, now: Instant, path: PathId) {
+		if let Some(Lifecycle::Abandoned { answered: false, .. }) = self.paths.get(path).map(|p| p.lifecycle) {
+			trace!(%path, "path waits for the peer's PATH_ABANDON to be freed");
+			return;
+		}
 		let Some(p) = self.paths.remove(path) else {
 			return;
 		};
@@ -526,11 +540,6 @@ impl Connection {
 	/// Handle a NEW_CONNECTION_ID, or a PATH_NEW_CONNECTION_ID, for `path`, returning whether it
 	/// was new
 	pub(super) fn received_new_cid(&mut self, path: PathId, frame: NewConnectionId) -> Result<bool, TransportError> {
-		if path == PathId::ZERO && self.cids[PathId::ZERO].remote().active().is_empty() {
-			return Err(TransportError::PROTOCOL_VIOLATION(
-				"NEW_CONNECTION_ID when CIDs aren't in use",
-			));
-		}
 		if frame.retire_prior_to > frame.sequence {
 			return Err(TransportError::PROTOCOL_VIOLATION(
 				"NEW_CONNECTION_ID retiring unissued CIDs",
@@ -541,6 +550,16 @@ impl Connection {
 			|| self.multipath.as_ref().is_some_and(|mp| mp.is_retired(path))
 		{
 			return Ok(false);
+		}
+		if self
+			.cids
+			.get(path)
+			.and_then(|cids| cids.remote.as_ref())
+			.is_some_and(|queue| queue.active().is_empty())
+		{
+			return Err(TransportError::PROTOCOL_VIOLATION(
+				"NEW_CONNECTION_ID when CIDs aren't in use",
+			));
 		}
 		// The peer may issue CIDs for any path ID this end allows, past those this end issued for
 		let cids = match self.cids.get_mut(path) {
@@ -633,7 +652,13 @@ impl Connection {
 			Some(p) => match &mut p.lifecycle {
 				// Answered with a PATH_ABANDON of our own (RFC 10069 section 3.4)
 				Lifecycle::Open => self.abandon(now, path, Reason::Remote(code), TransportErrorCode::NO_ERROR),
-				Lifecycle::Abandoned { answered, .. } => *answered = true,
+				Lifecycle::Abandoned { answered, .. } => {
+					*answered = true;
+					// A path whose late packets had their time already waited only for this
+					if p.timers.get(PathTimer::Discard).is_none() {
+						p.timers.set(PathTimer::Discard, now);
+					}
+				}
 			},
 			// The peer gave up a path ID before either end used it, which spends it
 			None if self.multipath.as_ref().is_some_and(|mp| !mp.is_retired(path)) => {
