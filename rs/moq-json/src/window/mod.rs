@@ -275,16 +275,6 @@ mod test {
 		(Producer::new(track, config), consumer)
 	}
 
-	#[test]
-	#[should_panic(expected = "checkpoint_records must be positive")]
-	fn zero_checkpoint_records_is_rejected() {
-		let config = Config {
-			checkpoint_records: Some(0),
-			..Default::default()
-		};
-		let _ = Encoder::<Value>::new(config);
-	}
-
 	/// An abort after finish changes nothing a reader sees: every group finished, so one still
 	/// draining gets the rest of the window and the clean end, not the error.
 	#[test]
@@ -493,7 +483,9 @@ mod test {
 
 	#[test]
 	fn bounded_checkpoints_keep_a_following_consumer_contiguous() {
-		let config = Config::default().with_ops(false).with_checkpoint_records(2);
+		let config = Config::default()
+			.with_ops(false)
+			.with_checkpoint_records(std::num::NonZeroUsize::new(2).unwrap());
 		let mut live = Live::new(config);
 		for n in 0..6 {
 			live.push(n);
@@ -508,7 +500,9 @@ mod test {
 
 	#[test]
 	fn a_late_consumer_skips_to_the_bounded_checkpoint() {
-		let config = Config::default().with_ops(false).with_checkpoint_records(2);
+		let config = Config::default()
+			.with_ops(false)
+			.with_checkpoint_records(std::num::NonZeroUsize::new(2).unwrap());
 		let mut encoder = Encoder::<Value>::new(config);
 		let mut latest = None;
 		for n in 0..5 {
@@ -537,7 +531,7 @@ mod test {
 
 	#[test]
 	fn pops_cross_the_omitted_checkpoint_prefix() {
-		let config = Config::default().with_checkpoint_records(2);
+		let config = Config::default().with_checkpoint_records(std::num::NonZeroUsize::new(2).unwrap());
 		let mut encoder = Encoder::<Value>::new(config);
 		for n in 0..5 {
 			encoder.push(&rec(n)).unwrap().commit();

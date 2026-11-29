@@ -131,7 +131,7 @@ function advertised(catalog: Catalog.Root, field: "jitter" | "delay"): [string, 
 	return Object.entries(sections).flatMap(([section, tracks]) =>
 		Object.entries((tracks ?? {}) as Record<string, Advertised>).map(
 			([id, config]): [string, number | undefined] => [
-				JSON.stringify([section, id, config.broadcast, Catalog.track(id, config)]),
+				JSON.stringify([section, id, config.broadcast, Catalog.track(config, id)]),
 				config[field],
 			],
 		),

@@ -267,3 +267,27 @@ test("finishing returns a log that appends nothing", async () => {
 	expect(() => finished.append({ n: 1 }, key())).toThrow();
 	expect(await drain(track.subscribe())).toEqual([0]);
 });
+
+test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	producer.append({ n: 0 }, key());
+	expect((await consumer.next())?.value).toEqual({ n: 0 });
+
+	const failure = new Error("source failed");
+	producer.abort(failure);
+	producer.abort(new Error("ignored"));
+	producer.finish();
+	await expect(consumer.next()).rejects.toBe(failure);
+});
+
+test("closing a consumer ends a pending read", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const next = consumer.next();
+	consumer.close();
+	expect(await next).toBeUndefined();
+	expect(await consumer.next()).toBeUndefined();
+	consumer.close();
+});

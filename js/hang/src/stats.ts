@@ -5,19 +5,19 @@
  */
 import * as z from "zod/mini";
 import { u53Schema } from "./catalog/integers.ts";
-import { measurementSchema, renditionsSchema } from "./snapshot.ts";
+import { durationMeasurementSchema, measurementSchema, renditionsSchema } from "./snapshot.ts";
 /** Transport gauges and cumulative loss counters known to the observer. */
 export const TransportSchema = z.object({
-	// Latest round-trip time in milliseconds.
-	rtt: measurementSchema,
+	// Latest round-trip time, in milliseconds on the wire.
+	rtt: durationMeasurementSchema,
 	// Latest estimated connection bitrate in bits per second.
 	rate: measurementSchema,
 	// Cumulative bytes reported lost by the transport.
 	lostBytes: measurementSchema,
 	// Cumulative packets reported lost by the transport.
 	lostPackets: measurementSchema,
-	// Transport sample age in milliseconds at reporting time.
-	age: measurementSchema,
+	// Transport sample age at reporting time, in milliseconds on the wire.
+	age: durationMeasurementSchema,
 });
 /** Transport measurements, absent when unavailable; a measured zero remains zero. */
 export type Transport = z.infer<typeof TransportSchema>;
@@ -47,5 +47,5 @@ export const SnapshotSchema = z.looseObject({
 });
 /** One publisher report, with application or container sections flattened beside it. */
 export type Snapshot = z.infer<typeof SnapshotSchema>;
-/** What a publisher writes for one report: {@link Snapshot} with plain numbers. */
+/** What a publisher writes for one report: {@link Snapshot} with plain numbers, durations in milliseconds. */
 export type SnapshotInput = z.input<typeof SnapshotSchema>;

@@ -1,6 +1,6 @@
 import type * as Moq from "@moq/net";
 
-import { Decoder, type Event, type Group } from "./decoder.ts";
+import { Decoder, type Event, type Group, type Span } from "./decoder.ts";
 
 /**
  * Consumes a sliding window of JSON records from a track, yielding one event per change.
@@ -28,16 +28,39 @@ export class Consumer<T> {
 	// Timestamp of the frame whose events the decoder is draining.
 	#at?: Moq.Time.Timestamp;
 	#reading = false;
+	#closed = false;
 
-	constructor(config: Consumer.Config) {
+	constructor(config: Consumer.Config<T>) {
 		this.#track = config.track.ordered();
-		this.#decoder = new Decoder();
+		this.#decoder = new Decoder({ schema: config.schema });
 	}
 
 	/** Absolute index of the oldest record in the window. */
 	// fallow-ignore-next-line unused-class-member
 	get offset(): number {
 		return this.#decoder.offset;
+	}
+
+	/** Absolute index of the next record to arrive. */
+	// fallow-ignore-next-line unused-class-member
+	get end(): number {
+		return this.#decoder.end;
+	}
+
+	/** Absolute index of the oldest record in the window, and of the next to arrive. */
+	// fallow-ignore-next-line unused-class-member
+	get range(): Span {
+		return this.#decoder.range;
+	}
+
+	/** End the consumer's subscription; a pending or later read returns `undefined`. Idempotent. */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#group?.close();
+		this.#group = undefined;
+		this.#codec = undefined;
+		this.#track.close();
 	}
 
 	/** Get the next event and its frame's timestamp, or `undefined` once the track ends. */
@@ -51,6 +74,8 @@ export class Consumer<T> {
 
 	async #read(): Promise<Moq.Timed<Event<T>> | undefined> {
 		for (;;) {
+			if (this.#closed) return undefined;
+
 			// Drain what the last frame produced before reading more, so every queued event is that
 			// frame's and shares its timestamp.
 			const event = this.#decoder.next();
@@ -58,15 +83,22 @@ export class Consumer<T> {
 			if (event && this.#at) return { value: event, at: this.#at };
 
 			if (!this.#group) {
-				this.#group = await this.#track.nextGroup();
-				if (!this.#group) return undefined;
+				const group = await this.#track.nextGroup();
+				if (this.#closed) {
+					group?.close();
+					return undefined;
+				}
+				if (!group) return undefined;
+				this.#group = group;
 				this.#codec = this.#decoder.group();
 			}
 
 			let frame: Moq.Group.Frame | undefined;
 			try {
 				frame = await this.#group.readFrame();
+				if (this.#closed) return undefined;
 			} catch {
+				if (this.#closed) return undefined;
 				// A failed group is that group's gap: the next group starts with a checkpoint that
 				// accounts for everything missed. Only the track's own error, from the next group
 				// read, ends the consumer.
@@ -102,5 +134,5 @@ export class Consumer<T> {
 /** Types for {@link Consumer}. */
 export namespace Consumer {
 	/** Window consumer options, including the source track. */
-	export type Config = { track: Moq.Track.Subscriber };
+	export type Config<T = unknown> = Decoder.Config<T> & { track: Moq.Track.Subscriber };
 }

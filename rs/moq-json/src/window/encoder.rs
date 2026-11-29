@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -42,7 +43,7 @@ pub struct Config {
 	/// `None` (the default) repeats the complete window. A bound keeps checkpoints finite for an
 	/// unbounded window: readers following every group retain earlier records, while one joining a
 	/// later group receives [`Event::Skip`](super::Event::Skip) for the omitted prefix.
-	pub checkpoint_records: Option<usize>,
+	pub checkpoint_records: Option<NonZeroUsize>,
 }
 
 impl Default for Config {
@@ -61,9 +62,8 @@ impl Config {
 		self
 	}
 
-	/// Set [`checkpoint_records`](Self::checkpoint_records). Must be at least one.
-	pub fn with_checkpoint_records(mut self, checkpoint_records: usize) -> Self {
-		assert!(checkpoint_records > 0, "checkpoint_records must be positive");
+	/// Bound [`checkpoint_records`](Self::checkpoint_records).
+	pub fn with_checkpoint_records(mut self, checkpoint_records: NonZeroUsize) -> Self {
 		self.checkpoint_records = Some(checkpoint_records);
 		self
 	}
@@ -172,10 +172,6 @@ pub struct Encoder<T> {
 impl<T> Encoder<T> {
 	/// Create an encoder with an empty window, so the first edit opens a group.
 	pub fn new(config: Config) -> Self {
-		assert!(
-			config.checkpoint_records != Some(0),
-			"checkpoint_records must be positive"
-		);
 		Self {
 			config,
 			window: VecDeque::new(),
@@ -234,7 +230,7 @@ impl<T> Encoder<T> {
 			Edit::Push(record) => {
 				self.window.push_back(record);
 				if let Some(limit) = self.config.checkpoint_records {
-					while self.window.len() > limit {
+					while self.window.len() > limit.get() {
 						self.window.pop_front();
 						self.start += 1;
 					}
@@ -282,7 +278,7 @@ impl<T> Encoder<T> {
 	) -> Result<Vec<u8>> {
 		let skip = config
 			.checkpoint_records
-			.map(|limit| len.saturating_sub(limit))
+			.map(|limit| len.saturating_sub(limit.get()))
 			.unwrap_or_default();
 		let start = start
 			.checked_add(skip as u64)

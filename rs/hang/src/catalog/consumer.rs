@@ -149,7 +149,7 @@ mod test {
 			let track = broadcast
 				.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 				.unwrap();
-			let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
+			let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).unwrap();
 			let published = serde_json::json!({ "echo": { "path": reference } }).to_string();
 			let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
 			group.write_frame(moq_net::Timestamp::ZERO, published).unwrap();
@@ -169,7 +169,7 @@ mod test {
 		let track = broadcast
 			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 			.unwrap();
-		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
+		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).unwrap();
 		for (channels, ms) in [(1, 1_500), (2, 3_000)] {
 			let mut published = Catalog::default();
 			published.audio.renditions.insert(
@@ -234,7 +234,7 @@ mod test {
 		let track = broadcast
 			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 			.unwrap();
-		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
+		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).unwrap();
 		track.abort(moq_net::Error::Cancel).unwrap();
 		assert!(matches!(
 			consumer.next().await,
@@ -248,7 +248,7 @@ mod test {
 		let track = broadcast
 			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 			.unwrap();
-		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
+		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).unwrap();
 		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
 		group
 			.write_frame(moq_net::Timestamp::ZERO, r#"{"version":5,"video":[]}"#)

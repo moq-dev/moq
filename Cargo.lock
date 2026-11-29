@@ -2849,6 +2849,7 @@ dependencies = [
  "hex",
  "kio",
  "moq-json",
+ "moq-msf",
  "moq-mux",
  "moq-net",
  "moq-tokio",

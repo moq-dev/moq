@@ -1,3 +1,4 @@
+import type * as z from "zod/mini";
 import { parse } from "../parse.ts";
 
 function object(value: unknown, label: string): Record<string, unknown> {
@@ -53,6 +54,7 @@ export interface Group {
  * @public
  */
 export class Decoder<T> {
+	#schema?: z.ZodMiniType<T>;
 	#generation = 0;
 
 	// Absolute index of the window's front, once a group header has positioned us.
@@ -63,6 +65,11 @@ export class Decoder<T> {
 	#delivered?: number;
 	#events: Queued<T>[] = [];
 	#nextEvent = 0;
+
+	/** Create a decoder that has not yet been positioned by a group header. */
+	constructor(config: Decoder.Config<T> = {}) {
+		this.#schema = config.schema;
+	}
 
 	/** Create the decoder for one MoQ group. */
 	group(): Group {
@@ -105,7 +112,20 @@ export class Decoder<T> {
 		return this.#front;
 	}
 
-	/** Take the next event produced by the frames decoded so far. */
+	/** Absolute index of the next record to arrive. */
+	get end(): number {
+		return this.#front + this.#len;
+	}
+
+	/** Absolute index of the oldest record in the window, and of the next to arrive. */
+	get range(): Span {
+		return { start: this.offset, end: this.end };
+	}
+
+	/**
+	 * Take the next event produced by the frames decoded so far. A pushed record that fails the
+	 * `schema` throws here, when it is delivered: the publisher broke the track's contract.
+	 */
 	next(): Event<T> | undefined {
 		const queued = this.#events[this.#nextEvent];
 		if (!queued) {
@@ -115,13 +135,17 @@ export class Decoder<T> {
 
 		if ("records" in queued) {
 			const next = queued.next++;
-			const event = { push: { index: queued.offset + next, value: queued.records[next] as T } };
 			if (queued.next >= queued.records.length) this.#advanceEvent();
-			return event;
+			return { push: { index: queued.offset + next, value: this.#validate(queued.records[next]) } };
 		}
 
 		this.#advanceEvent();
+		if ("push" in queued) return { push: { index: queued.push.index, value: this.#validate(queued.push.value) } };
 		return queued;
+	}
+
+	#validate(value: unknown): T {
+		return this.#schema ? this.#schema.parse(value) : (value as T);
 	}
 
 	#advanceEvent(): void {
@@ -199,5 +223,14 @@ export class Decoder<T> {
 	#range(kind: "pop" | "skip", start: number, end: number): void {
 		if (start >= end) return;
 		this.#events.push(kind === "pop" ? { pop: { start, end } } : { skip: { start, end } });
+	}
+}
+
+/** Types for {@link Decoder}. */
+export namespace Decoder {
+	/** Window decoder options. */
+	export interface Config<T> {
+		/** Validate each record as it is delivered. */
+		schema?: z.ZodMiniType<T>;
 	}
 }

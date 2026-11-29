@@ -261,7 +261,6 @@
       "name": "@moq/loc",
       "version": "0.2.4",
       "dependencies": {
-        "@moq/clock": "workspace:^",
         "@moq/net": "workspace:^",
       },
       "devDependencies": {

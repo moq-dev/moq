@@ -666,7 +666,7 @@ export class Decoder {
 			run.cleanup(() => this.#finish.set(undefined));
 			const sub = subscribeMedia(run, {
 				broadcast: active,
-				track: Catalog.track(track, playback),
+				track: Catalog.track(playback, track),
 				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#subscribeMaxDelay], (min, max) => ({ min, max })),
 			});
@@ -674,7 +674,7 @@ export class Decoder {
 			// only feeds the arrival estimate. Both share one upstream request, at the wider budget.
 			const read = subscribeMedia(run, {
 				broadcast: active,
-				track: Catalog.track(track, playback),
+				track: Catalog.track(playback, track),
 				priority: this.in.priority,
 				delay: new Derived([this.#subscribeMinDelay, this.#readMaxDelay], (min, max) => ({ min, max })),
 			});

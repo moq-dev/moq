@@ -1,13 +1,28 @@
+import { Duration } from "@moq/clock";
 import * as z from "zod/mini";
 import { u53Schema } from "./catalog/integers.ts";
 
-/** An optional measurement, with JSON null decoded as unavailable like Rust Option. */
-export const measurementSchema = z.optional(
-	z.pipe(
-		z.nullable(u53Schema),
-		z.transform((value) => value ?? undefined),
-	),
+/** A duration written as whole milliseconds, read as a `Duration`. */
+export const millisSchema = z.pipe(
+	u53Schema,
+	z.transform((millis) => Duration.millis(millis)),
 );
+
+// An optional measurement, with JSON null decoded as unavailable like Rust Option.
+function measurement<T extends z.ZodMiniType>(schema: T) {
+	return z.optional(
+		z.pipe(
+			z.nullable(schema),
+			z.transform((value): z.output<T> | undefined => value ?? undefined),
+		),
+	);
+}
+
+/** An optional count or rate, with JSON null decoded as unavailable like Rust Option. */
+export const measurementSchema = measurement(u53Schema);
+
+/** An optional duration in milliseconds, with JSON null decoded as unavailable like Rust Option. */
+export const durationMeasurementSchema = measurement(millisSchema);
 
 /**
  * A report's per-rendition map, keyed by the catalog's rendition IDs: any string, `__proto__`

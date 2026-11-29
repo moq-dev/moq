@@ -1109,7 +1109,7 @@ mod test {
 		assert_eq!(both[0], one[0], "program 1 carries on");
 		assert_eq!(both[1].0, 2, "the added program publishes");
 		let two = programs.programs[1].route.broadcast().consume();
-		let mut catalog = hang::catalog::Catalog::<()>::subscribe(&two).await.unwrap();
+		let mut catalog = hang::catalog::Catalog::<()>::subscribe(&two).unwrap();
 
 		steps.step(&mut programs, &[(1, 0x100)]);
 		assert_eq!(identities(&programs), one, "program 1 carries on");
@@ -1938,7 +1938,6 @@ mod test {
 
 		let consumer = origin.consume().request("event/50.hang", None).await.unwrap();
 		let catalog = hang::catalog::Catalog::<()>::subscribe(&consumer)
-			.await
 			.unwrap()
 			.next()
 			.await
@@ -1979,7 +1978,6 @@ mod test {
 	async fn renditions(origin: &moq_net::origin::Producer, path: &str) -> usize {
 		let consumer = origin.consume().request(path, None).await.unwrap();
 		let catalog = hang::catalog::Catalog::<()>::subscribe(&consumer)
-			.await
 			.unwrap()
 			.next()
 			.await
@@ -2445,7 +2443,6 @@ mod test {
 		for (path, fills) in [("event/1.hang", [0xAA, 0xBB]), ("event/2.hang", [0xCC, 0xDD])] {
 			let consumer = origin.consume().request(path, None).await.unwrap();
 			let catalog = hang::catalog::Catalog::<()>::subscribe(&consumer)
-				.await
 				.unwrap()
 				.next()
 				.await

@@ -3,6 +3,7 @@ import { Duration } from "@moq/clock";
 import * as Echo from "./echo";
 import * as Health from "./health";
 import * as Stats from "./stats";
+import { wire } from "./wire.test-util";
 
 interface Case {
 	name: string;
@@ -42,7 +43,7 @@ function grade(c: Case, thresholds?: Health.Thresholds): Health.Health {
 
 for (const c of cases) {
 	test(`shared Rust fixture grades as recorded: ${c.name}`, () => {
-		expect(JSON.parse(JSON.stringify(grade(c)))).toEqual(c.health);
+		expect(wire(grade(c))).toEqual(c.health);
 	});
 }
 
@@ -71,7 +72,7 @@ test("a rendition named __proto__ is graded like any other", () => {
 	expect(health.verdict).toBe("unhealthy");
 });
 
-test("a bitrate past u64 saturates where Rust's does", () => {
+test("a bitrate past u64 is absent, as Rust's is", () => {
 	const snapshot = (bytes: number) => Stats.SnapshotSchema.parse({ renditions: { video: { bytes } } });
 	const observer = cases[0].current.observer;
 	const health = Health.publisher({
@@ -80,12 +81,5 @@ test("a bitrate past u64 saturates where Rust's does", () => {
 		interval: Duration.millis(1),
 		age: Duration.ZERO,
 	});
-	expect(health.renditions.video.bitrate).toBe(Number("18446744073709551615"));
-});
-
-test("a fractional interval reports whole milliseconds, as Rust's does", () => {
-	const c = cases.find((c) => (c.health as Health.Health).interval !== undefined);
-	if (!c) throw new Error("missing fixture");
-	const health = grade({ ...c, interval: c.interval + 0.5 });
-	expect(health.interval).toBe(c.interval);
+	expect(health.renditions.video.bitrate).toBeUndefined();
 });

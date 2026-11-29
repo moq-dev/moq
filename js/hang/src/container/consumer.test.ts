@@ -2,13 +2,14 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { Duration, type Installed } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Format as LocFormat } from "@moq/loc";
+import * as Loc from "@moq/loc";
 import { type Group, Error as NetError, SessionCode, StreamCode, Time, Track, Varint } from "@moq/net";
 import { decodeInitSegment, type InitSegment } from "../cmaf/decode.ts";
 import { Format as CmafFormat } from "../cmaf/format.ts";
 import { Consumer, type Read } from "./consumer.ts";
 import type { Format as ContainerFormat } from "./format.ts";
 import { Format as LegacyFormat, Producer as LegacyProducer } from "./legacy.ts";
+import { Format as LocFormat } from "./loc.ts";
 import type { Frame } from "./types.ts";
 
 const FIXTURES = JSON.parse(readFileSync(new URL("../cmaf/fixtures.json", import.meta.url), "utf8"));
@@ -35,8 +36,7 @@ function encodeLegacyFrame(timestamp: number, payload: Uint8Array): Uint8Array {
 
 /** A LOC frame carrying only the timestamp property (0x10). */
 function encodeLocFrame(timestamp: number, payload: Uint8Array): Uint8Array {
-	const props = new Uint8Array([...Varint.encode(0x10), ...Varint.encode(timestamp)]);
-	return new Uint8Array([...Varint.encode(props.byteLength), ...props, ...payload]);
+	return Loc.encode({ timestamp, payload });
 }
 
 /** Write each group of `[timestamp, payload]` LOC frames to `track`, then close it. */

@@ -168,7 +168,7 @@ struct Wire<E> {
 }
 
 /// The root members this specification defines: `version` and each [`Wire`] section.
-const RESERVED: [&str; 10] = [
+pub(crate) const RESERVED: [&str; 10] = [
 	"version", "video", "audio", "sync", "text", "json", "binary", "stats", "echo", "include",
 ];
 
@@ -406,8 +406,7 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 	///
 	/// For a reader that applies each update on arrival; one that holds updates until their
 	/// timestamp builds a [`Consumer`](super::Consumer) with its playout delay.
-	#[cfg(feature = "async")]
-	pub async fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Result<super::Consumer<E>> {
+	pub fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Result<super::Consumer<E>> {
 		Ok(super::Consumer::new(
 			broadcast.track(Catalog::DEFAULT_NAME)?,
 			std::time::Duration::ZERO,
@@ -1145,7 +1144,7 @@ mod test {
 		let catalog = Catalog::<()>::from_str(json).expect("the packaged fixture must decode");
 
 		let clock = catalog.sync.clock.expect("the fixture carries a clock");
-		assert_eq!(clock.wall.scale().map(moq_net::Timescale::as_u64), Some(1_000_000));
+		assert_eq!(clock.wall().scale().map(moq_net::Timescale::as_u64), Some(1_000_000));
 		assert_eq!(catalog.sync.interval, Some(std::time::Duration::from_secs(2)));
 
 		// PTS 2000 ms lands 2s after the wall epoch, whatever the track timescale.

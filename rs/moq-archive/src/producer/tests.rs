@@ -179,7 +179,7 @@ async fn timed_objects_cut_at_group_boundaries_by_duration() {
 		]
 	);
 	let info = Info::decode(&get(&store, "video/.info").await.unwrap()).unwrap();
-	assert_eq!(info.timescale, Some(1000));
+	assert_eq!(info.timescale, Some(Timescale::MILLI));
 	assert_eq!(end(&store, "video").await, Some(End::Finish(At { group: 5, frame: 0 })));
 	assert!(complete(&store).await);
 }
@@ -500,8 +500,8 @@ async fn changed_properties_fail_the_resume() {
 		matches!(
 			err,
 			Error::TimescaleMismatch {
-				existing: Some(1000),
-				intended: Some(1_000_000)
+				existing: Some(Timescale::MILLI),
+				intended: Some(Timescale::MICRO)
 			}
 		),
 		"{err}"
@@ -912,7 +912,7 @@ async fn a_failed_put_fails_the_recording() {
 async fn a_failed_resume_listing_writes_nothing() {
 	let store = store();
 	store
-		.put_info("video", &Info::new(0, Some(1000)).unwrap())
+		.put_info("video", &Info::new(0, Some(Timescale::MILLI)).unwrap())
 		.await
 		.unwrap();
 	store.inner().fail_lists();

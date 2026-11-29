@@ -1876,7 +1876,6 @@ pub(crate) mod tests {
 		let _decoder = decoder.finish().unwrap();
 
 		let catalog = hang::catalog::Catalog::<ts::Ext>::subscribe(&consumer)
-			.await
 			.unwrap()
 			.next()
 			.await
@@ -2017,7 +2016,7 @@ pub(crate) mod tests {
 				.unwrap()
 				.unwrap()
 				.unwrap();
-			let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&consumer).await.unwrap();
+			let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&consumer).unwrap();
 			let catalog = kio::clock::timeout(WAIT, catalogs.next())
 				.await
 				.unwrap()
@@ -2179,7 +2178,6 @@ pub(crate) mod tests {
 		let _decoder = decoder.finish().unwrap();
 
 		let catalog = hang::catalog::Catalog::<()>::subscribe(&consumer)
-			.await
 			.unwrap()
 			.next()
 			.await
@@ -2237,7 +2235,6 @@ pub(crate) mod tests {
 		let _decoder = decoder.finish().unwrap();
 		assert!(published(), "the input's tracks release the catalog");
 		let catalog = Catalog::<()>::subscribe(&consumer)
-			.await
 			.unwrap()
 			.next()
 			.await
@@ -2338,7 +2335,7 @@ pub(crate) mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn eof_finishes_the_catalog_with_its_renditions() {
 		let (publish, consumer) = ts_stdin();
-		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).await.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).unwrap();
 
 		#[cfg_attr(
 			not(feature = "capture"),
@@ -2374,7 +2371,7 @@ pub(crate) mod tests {
 	async fn a_finished_import_serves_its_tracks_for_the_linger() {
 		const LINGER: Duration = Duration::from_secs(30);
 		let (publish, consumer) = ts_stdin();
-		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).await.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&consumer).unwrap();
 
 		#[cfg_attr(
 			not(feature = "capture"),
@@ -2480,7 +2477,7 @@ pub(crate) mod tests {
 					let event = announced.next().await.expect("origin closed");
 					assert!(matches!(event, moq_net::announce::Event::Present(_)), "{event:?}");
 					let broadcast = consumer.request("demo", None).await.unwrap();
-					let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&broadcast).await.unwrap();
+					let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&broadcast).unwrap();
 					let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
 					// A passthrough carries the multiplex on one track, named in the mpegts section.
 					let name = match catalog.ext.mpegts.passthrough {
@@ -2598,7 +2595,7 @@ pub(crate) mod tests {
 		tokio::io::AsyncWriteExt::write_all(&mut stdin, CLIP).await.unwrap();
 		assert_eq!(next(&mut import).await, first);
 		let broadcast = origin.consume().request("demo", None).await.unwrap();
-		let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&broadcast).await.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&broadcast).unwrap();
 		let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
 		let rate = catalog
 			.ext
@@ -2613,7 +2610,7 @@ pub(crate) mod tests {
 			.unwrap();
 		assert_ne!(next(&mut import).await, first, "the new identity has its own identity");
 		let broadcast = origin.consume().request("demo", None).await.unwrap();
-		let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&broadcast).await.unwrap();
+		let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&broadcast).unwrap();
 		let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
 		assert!(catalog.echo.is_some(), "the new identity solicits feedback too");
 		assert_eq!(

@@ -82,13 +82,7 @@ async fn next_broadcast(
 	let broadcast = running(child, "the broadcast", consumer.request("camera", None))
 		.await
 		.expect("announced broadcast resolves");
-	let mut catalogs = running(
-		child,
-		"the catalog",
-		hang::catalog::Catalog::<()>::subscribe(&broadcast),
-	)
-	.await
-	.expect("subscribe to the catalog");
+	let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).expect("subscribe to the catalog");
 	let catalog = running(child, "the first catalog", catalogs.next())
 		.await
 		.expect("catalog read")
