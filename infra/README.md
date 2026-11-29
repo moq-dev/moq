@@ -83,8 +83,8 @@ only when it publishes, as in `environment: ${{ github.ref_type == 'tag' &&
 repository level, unless what they read is private.
 
 A tag policy only helps if the tag itself is protected, so the `release tags`
-ruleset ([below](#bootstrapping-the-nix-cache)) also covers `moq-ffi-v*`
-and `moq-dart-v*`. A `workflow_run` job that checks out the triggering commit
+ruleset ([below](#bootstrapping-the-nix-cache)) also covers `moq-ffi-v*`,
+`moq-dart-v*`, `c-v*`, and `cpp-v*`. A `workflow_run` job that checks out the triggering commit
 first requires its `head_branch` to be such a tag at that commit, since a
 branch can share a release's name.
 
@@ -333,8 +333,8 @@ cache for a minute.
 
 Nix only trusts paths signed by the key in `flake.nix`, so the signing key is
 the trust boundary, not the bucket keys. It lives in the `cache-write`
-Environment beside each bucket's B2 write key. Only `main` and the five
-release tag patterns can deploy there; anything that can reach
+Environment beside each bucket's B2 write key. Only `main` and the release
+tag patterns named in the bootstrap below can deploy there; anything that can reach
 the key can sign any path, so a second Environment for releases would only
 guard the bucket. Readers need no secret.
 
