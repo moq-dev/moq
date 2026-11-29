@@ -15308,8 +15308,8 @@ impl FinishedServe {
 	}
 
 	/// On lite-07, whole-group fills go on one-shot bounded SUBSCRIBEs (`RangeFills`) and
-	/// frame slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE). On lite-05/06,
-	/// fills spanning groups use `RangeFills` and single groups / slices use FETCH.
+	/// frame slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE). A lite-05/06 copy,
+	/// keyed by time while its publisher numbers groups by sequence, refuses every fill.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		let Some(serving) = &self.serving else {
 			return;

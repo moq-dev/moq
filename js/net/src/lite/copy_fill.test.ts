@@ -1,9 +1,7 @@
-// A received copy asks its publisher for the groups its readers miss, over lite FETCH, as the Rust
-// lite subscriber's `FillServeRun` does, or for more than one group, as its `RangeFills` does:
-// on lite-07 through its subscription's ranges, and on a SUBSCRIBE of its own for what that
-// subscription already delivered, as its `Recovery` does, and before lite-07 on a SUBSCRIBE of its
-// own per run: below where the copy's feed started, by the copy's start rule, and inside the copy,
-// once it evicted what it received.
+// A received lite-07 copy asks its publisher for the groups its readers miss, as the Rust lite
+// subscriber's `RangeFills` does: through its subscription's ranges, and on a SUBSCRIBE of its own
+// for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy refuses
+// every miss with NOT_SUPPORTED.
 import { expect, spyOn, test } from "bun:test";
 import { Duration, Elapsed, sleep, timeout } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
@@ -278,38 +276,54 @@ test("copy fill: lite-06 asks nothing below a start resolved from the budget, an
 	}
 });
 
-test("copy fill: lite-05 fills below the live edge only what a reader's ranges name", async () => {
+// A lite-05/06 copy's groups are keyed by time while its publisher numbers them by sequence, so it
+// asks nothing upstream for what it evicted and refuses the miss with NOT_SUPPORTED, as the Rust
+// `take_fill` does.
+test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s refuses a miss with NOT_SUPPORTED", async (alpn) => {
 	const clock = new Manual();
 	const installed = clock.install();
-	const peer = await peers(Lite.ALPN_05);
+	const peer = await peers(alpn);
 	try {
-		populate(peer.track);
-		const live = peer.remote.track("video").subscribe(NARROW);
-		expect((await live.recvGroup())?.start).toBe(4n);
+		const history: Subscription = withMax({
+			ranges: [{ start: 0n }],
+			delay: { max: null },
+			order: "ascending",
+		});
+		const first = peer.remote.track("video").subscribe(history);
+		for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
+		expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
+
+		// Both caches age out what nobody touched; only the live edge stays.
+		await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
+		write(hooks.createEmpty(peer.track, 4n), 4n, "live");
+		expect((await first.recvGroup())?.start).toBe(4n);
 		const before = peer.fetches();
 
-		// Reaching back to the oldest group names no floor, so the live edge bounds it.
-		const oldest = peer.remote.track("video").subscribe(WIDE);
-		expect((await oldest.recvGroup())?.start).toBe(4n);
-		expect(await idle(clock, oldest)).toBe(true);
+		// The same ranges, so nothing changes upstream: only a fill could bring what the copy lost. An
+		// ordered reader sees the miss refused as a gap.
+		const again = peer.remote.track("video").subscribe(history);
+		const ordered = again.ordered();
+		const seen: string[] = [];
+		for (;;) {
+			const item = await clock.drive(timeout(Duration.millis(2000), ordered.nextItem())).catch((err: unknown) => {
+				if (err instanceof Elapsed) return undefined;
+				throw err;
+			});
+			if (!item) break;
+			if (item.kind === "group") seen.push(`group ${item.group.start}`);
+			else seen.push(`gap ${item.start}..${item.end} ${item.error instanceof StreamError ? item.error.code : -1}`);
+		}
+		expect(seen).toEqual([`gap 0..4 ${StreamCode.NotSupported}`, "group 4"]);
 		expect(peer.fetches()).toBe(before);
-
-		// A floor the ranges name is filled.
-		const named = peer.remote
-			.track("video")
-			.subscribe(everyRange({ ...WIDE, ranges: [{ start: 0n }] }, topPolicy(WIDE) ?? {}));
-		expect(sorted(await take(named, 5))).toEqual(ALL);
-		expect(peer.fetches()).toBeGreaterThan(before);
-		live.close();
-		oldest.close();
-		named.close();
+		first.close();
+		again.close();
 	} finally {
 		peer.close();
 		installed.close();
 	}
 });
 
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_07_WIP])(
 	"copy fill: %s fills what the copy evicted from the publisher's archive",
 	async (alpn) => {
 		const clock = new Manual();
@@ -323,8 +337,6 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 			});
 			const first = peer.remote.track("video").subscribe(history);
 			for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
-			// Before lite-07 a subscription carries no order and is served newest first, so only
-			// the set of groups is fixed.
 			expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
 
 			// Both caches age out what nobody touched, a prune slice past the window; only the
@@ -334,10 +346,8 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 			expect((await first.recvGroup())?.start).toBe(4n);
 			const before = peer.fetches();
 
-			// The same ranges, so nothing changes upstream: only a fill brings what the copy lost, on
-			// lite-07 one SUBSCRIBE for the run, its groups and its miss. Before lite-07 a SUBSCRIBE
-			// waits only for the group it starts at, so at most one per group the run holds: how many
-			// depends on what lands before its range is capped there.
+			// The same ranges, so nothing changes upstream: only a fill brings what the copy lost, one
+			// SUBSCRIBE for the run, its groups and its miss.
 			const again = peer.remote.track("video").subscribe(history);
 			const got = await take(again, 4);
 			expect(sorted(got)).toEqual([
@@ -346,8 +356,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 				[3n, "old 3"],
 				[4n, "live 4"],
 			]);
-			if (alpn === Lite.ALPN_07_WIP) expect(peer.fetches()).toBe(before + 1);
-			else expect(peer.fetches()).toBeLessThanOrEqual(before + 3);
+			expect(peer.fetches()).toBe(before + 1);
 			first.close();
 			again.close();
 		} finally {
@@ -356,119 +365,6 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 		}
 	},
 );
-
-// The publisher finishes the track while a lite-05/06 copy still recovers a run it evicted, on a
-// subscription of its own: the copy's subscription FINs, but the copy stays open until upstream
-// answered the run, even once that run's FIN beats its group streams, so the reader still gets it.
-// Mirrors the Rust
-// `lite06_fill_walk::a_recovery_outlives_the_finished_subscription`.
-test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s recovers a run past the track's finish", async (alpn) => {
-	const clock = new Manual();
-	const installed = clock.install();
-	let answer = () => {};
-	const peer = await peers(
-		alpn,
-		false,
-		new Promise<void>((resolve) => {
-			answer = resolve;
-		}),
-	);
-	try {
-		const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
-		const first = peer.remote.track("video").subscribe(history);
-		for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
-		expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
-
-		// Both caches age out what nobody touched; only the live edge stays.
-		await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
-		write(hooks.createEmpty(peer.track, 4n), 4n, "live");
-		expect((await first.recvGroup())?.start).toBe(4n);
-
-		// The run goes out on a recovery the archive holds, and the publisher ends the track.
-		const again = peer.remote
-			.track("video")
-			.subscribe(everyRange({ ...history, ranges: [{ start: 2n, end: 3n }] }, topPolicy(history) ?? {}));
-		const got = take(again, 2);
-		await clock.advance(Duration.millis(100));
-		peer.track.finish();
-		await clock.advance(Duration.secs(60));
-
-		// Upstream answers and, the track being over, FINs the run's subscription before its group
-		// streams land, as QUIC may deliver them, within the grace.
-		peer.server.holdUnis();
-		answer();
-		await clock.advance(Duration.millis(500));
-		while (peer.server.heldUnis() > 0) peer.server.releaseOldestUni();
-		expect(sorted(await got)).toEqual([
-			[2n, "old 2"],
-			[3n, "old 3"],
-		]);
-		first.close();
-		again.close();
-	} finally {
-		peer.close();
-		installed.close();
-	}
-});
-
-// The publisher finishes the track while a lite-05/06 copy still recovers a run it evicted: the
-// copy ends at once, the datagrams its subscription carried with it, and the recovery still lands.
-// Mirrors the tail case of the Rust
-// `finished_copy_history::a_finished_copy_reads_back_what_it_evicted`.
-test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s ends a copy while its recovery is out", async (alpn) => {
-	const clock = new Manual();
-	const installed = clock.install();
-	let answer = () => {};
-	const peer = await peers(
-		alpn,
-		false,
-		new Promise<void>((resolve) => {
-			answer = resolve;
-		}),
-	);
-	try {
-		const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
-		const first = peer.remote.track("video").subscribe(history);
-		for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
-		expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
-		const datagrams = peer.remote.datagrams("video");
-		await datagrams.info();
-
-		// Both caches age out what nobody touched; only the live edge stays.
-		await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
-		write(hooks.createEmpty(peer.track, 4n), 4n, "live");
-		expect((await first.recvGroup())?.start).toBe(4n);
-
-		// The run goes out on a recovery the archive holds, and the publisher ends the track.
-		const again = peer.remote
-			.track("video")
-			.subscribe(everyRange({ ...history, ranges: [{ start: 2n, end: 3n }] }, topPolicy(history) ?? {}));
-		const got = take(again, 2);
-		await clock.advance(Duration.millis(100));
-		peer.track.finish();
-		expect(await first.recvGroup()).toBeUndefined();
-		let ended = false;
-		const end = datagrams.recv().then((datagram) => {
-			ended = true;
-			return datagram;
-		});
-		await clock.advance(Duration.millis(100));
-		expect(ended).toBe(true);
-		expect(await end).toBeUndefined();
-
-		answer();
-		expect(sorted(await got)).toEqual([
-			[2n, "old 2"],
-			[3n, "old 3"],
-		]);
-		first.close();
-		again.close();
-		datagrams.close();
-	} finally {
-		peer.close();
-		installed.close();
-	}
-});
 
 // A finished lite-07 copy asks upstream for a time start a reader waits on that the copy can't place,
 // while a recovery is still out: its subscription stays open for the run a reader is still owed, and
@@ -528,7 +424,7 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 // second reader ask for a run the copy evicted: the copy's tail settled what its subscription
 // owed, not this, so the run still goes upstream. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_reads_back_what_it_evicted`.
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_07_WIP])(
 	"copy fill: %s reads back what a finished copy evicted",
 	async (alpn) => {
 		const clock = new Manual();
@@ -789,7 +685,7 @@ test("copy fill: a group reset to make room ends", async () => {
 // its publisher for the head over FETCH once a bounded reader wants the group whole. The publisher
 // refused group 2 to the subscription and has it only once the FETCH asks. On lite-07 that refusal's
 // SUBSCRIBE_DROP reaches the copy after the head is asked, and leaves the head to its FETCH.
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_07_WIP])(
 	"%s: a bounded reader of a copy's headless group gets it whole over FETCH",
 	async (alpn) => {
 		// The copy the session receives, caught as its subscription starts.
@@ -870,10 +766,8 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 			for (let frame = await group.readFrame(); frame; frame = await group.readFrame())
 				got.push(dec.decode(frame.payload));
 			expect(got).toEqual(["c0", "c1", "c2", "c3", "c4"]);
-			// On lite-07, fills go over SUBSCRIBE (no FETCH); on lite-06, single-group fills use FETCH.
-			expect(fetched.slice(before).filter((group) => group === 2n)).toEqual(
-				alpn === Lite.ALPN_07_WIP ? [] : [2n],
-			);
+			// Fills go over SUBSCRIBE, never FETCH.
+			expect(fetched.slice(before).filter((group) => group === 2n)).toEqual([]);
 			bounded.close();
 			open.close();
 		} finally {

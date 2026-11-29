@@ -2482,7 +2482,9 @@ export class Subscriber {
 	// Serve the received copy's misses as its request handler, until the copy closes. A miss of more
 	// than one group is asked through a subscription (see `RangeFills`): on lite-07 the copy's own,
 	// and before it one of its own per run. Any other FETCHes its groups upstream one at a time,
-	// newest first for a descending reader, as the Rust `FillServeRun` does.
+	// newest first for a descending reader, as the Rust `FillServeRun` does. A lite-05/06 copy, keyed
+	// by time while its publisher numbers groups by sequence, refuses every miss with NOT_SUPPORTED,
+	// as the Rust `take_fill` does.
 	async #runFills(broadcast: Path.Valid, consumed: Consumed, entry: SubscribeEntry): Promise<void> {
 		const producer = entry.track;
 		const requests = producer.requests();
@@ -2506,8 +2508,17 @@ export class Subscriber {
 		try {
 			await framing;
 			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
-				// On lite-07, every fill goes through SUBSCRIBE (RangeFills); on lite-05/06,
-				// single-group fills use FETCH and multi-group fills use SUBSCRIBE.
+				// Lite-05/06 can't be asked by key.
+				if (this.version === Version.DRAFT_05 || this.version === Version.DRAFT_06) {
+					fill.refuseGroups(
+						fill.start,
+						fill.end,
+						new StreamError(StreamCode.NotSupported, { message: "lite-05/06 cannot be asked by key" }),
+					);
+					fill.close();
+					continue;
+				}
+				// On lite-07, every fill goes through SUBSCRIBE (RangeFills).
 				if (hasRanges(this.version) || fill.end - fill.start > 1n) {
 					fills.push(fill);
 					continue;
