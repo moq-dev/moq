@@ -4814,7 +4814,18 @@ export class Subscriber {
 			// past outside the window stays, for a range restored there later.
 			cutRun(this.#adopted, 0n, walked);
 			if (drift.scope) cutRun(this.#adopted, walked, passed);
-			else for (const run of this.#window.runs(walked, passed)) cutRun(this.#adopted, run.start, run.end);
+			else {
+				// One pass over the verdicts the span touches, however many disjoint runs the window has.
+				const adopted = this.#adopted;
+				const from = runsFrom(adopted, walked);
+				let to = from;
+				while (to < adopted.length && adopted[to].start < passed) to++;
+				const kept = subtractRuns(adopted.slice(from, to), this.#window.runs(walked, passed));
+				const same =
+					kept.length === to - from &&
+					kept.every((run, i) => run.start === adopted[from + i].start && run.end === adopted[from + i].end);
+				if (!same) this.#adopted = [...adopted.slice(0, from), ...kept, ...adopted.slice(to)];
+			}
 			const budget = drift.budget;
 			const coverage = this.#coverage();
 			this.#reopen(producer, fills, budget, coverage);
