@@ -377,7 +377,11 @@ impl MoqVideoEncoder {
 		let timestamp = frame.timestamp.try_into()?;
 		let (format, size) = (self.format, self.size);
 		codec(async move {
-			let frame = moq_video::Frame::new(format.surface(size, frame.data)?, timestamp);
+			// Off the async workers: converting a large RGBA frame takes milliseconds.
+			let surface = tokio::task::spawn_blocking(move || format.surface(size, frame.data))
+				.await
+				.map_err(|_| panic_error())??;
+			let frame = moq_video::Frame::new(surface, timestamp);
 			Ok::<_, MoqError>(sink.encode(frame).await?)
 		})
 		.await
@@ -469,14 +473,14 @@ fn spawn_codec<T: Send + 'static>(
 		fn send(mut self, value: T) {
 			let sender = self.0.take().expect("sent once");
 			// A runtime shutting down drops the closure unrun, which still ends the wait.
-			drop(tokio::task::spawn_blocking(move || drop(sender.send(value))));
+			drop(crate::ffi::runtime().spawn_blocking(move || drop(sender.send(value))));
 		}
 	}
 
 	impl<T: Send + 'static> Drop for Deliver<T> {
 		fn drop(&mut self) {
 			if let Some(sender) = self.0.take() {
-				drop(tokio::task::spawn_blocking(move || drop(sender)));
+				drop(crate::ffi::runtime().spawn_blocking(move || drop(sender)));
 			}
 		}
 	}
@@ -570,7 +574,7 @@ enum VideoPhase {
 
 impl MoqVideoProducer {
 	/// Take the producer for one call: `Busy` while another call holds it, `Closed` once it
-	/// finished.
+	/// finished or its broadcast closed.
 	fn lease(&self) -> Result<ProducerLease, MoqError> {
 		let mut phase = self.phase.lock().map_err(|_| panic_error())?;
 		match std::mem::replace(&mut *phase, VideoPhase::Closed) {
@@ -587,6 +591,11 @@ impl MoqVideoProducer {
 					producer: Some(producer),
 				})
 			}
+			// A broadcast close already ended the track, so the handle is closed.
+			busy @ VideoPhase::Busy { abort: Some(_), .. } => {
+				*phase = busy;
+				Err(MoqError::Closed)
+			}
 			busy @ VideoPhase::Busy { .. } => {
 				*phase = busy;
 				Err(MoqError::Busy)
@@ -599,8 +608,8 @@ impl MoqVideoProducer {
 	fn rung(&self) -> Result<moq_video::encode::Rung, MoqError> {
 		match &*self.phase.lock().map_err(|_| panic_error())? {
 			VideoPhase::Idle(producer) => Ok(producer.rung()),
-			VideoPhase::Busy { rung, .. } => Ok(rung.clone()),
-			VideoPhase::Closed => Err(MoqError::Closed),
+			VideoPhase::Busy { abort: None, rung, .. } => Ok(rung.clone()),
+			VideoPhase::Busy { .. } | VideoPhase::Closed => Err(MoqError::Closed),
 		}
 	}
 
@@ -718,8 +727,8 @@ impl MoqVideoProducer {
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
 		let demand = match &*self.phase.lock().map_err(|_| panic_error())? {
 			VideoPhase::Idle(producer) => producer.demand(),
-			VideoPhase::Busy { demand, .. } => demand.clone(),
-			VideoPhase::Closed => return Err(MoqError::Closed),
+			VideoPhase::Busy { abort: None, demand, .. } => demand.clone(),
+			VideoPhase::Busy { .. } | VideoPhase::Closed => return Err(MoqError::Closed),
 		};
 		Ok(MoqTrackDemand::new(demand))
 	}
@@ -744,7 +753,11 @@ impl MoqVideoProducer {
 		let timestamp = frame.timestamp.try_into()?;
 		let (format, size) = (self.format, self.size);
 		codec(async move {
-			let frame = moq_video::Frame::new(format.surface(size, frame.data)?, timestamp);
+			// Off the async workers: converting a large RGBA frame takes milliseconds.
+			let surface = tokio::task::spawn_blocking(move || format.surface(size, frame.data))
+				.await
+				.map_err(|_| panic_error())??;
+			let frame = moq_video::Frame::new(surface, timestamp);
 			Ok::<_, MoqError>(lease.producer().write(frame).await?)
 		})
 		.await
@@ -788,6 +801,7 @@ impl MoqVideoProducer {
 	/// openh264 cannot raise past its opening rate. That is not fatal: the encoder
 	/// keeps running at its current rate, so stop adapting rather than stop
 	/// publishing. An error saying the codec session ended means the encoder stopped.
+	/// `Busy` is not a refusal: a write is in flight, so try again on the next tick.
 	pub async fn set_bitrate(&self, bitrate: u64) -> Result<(), MoqError> {
 		let mut lease = self.lease()?;
 		codec(async move {
@@ -810,8 +824,8 @@ impl MoqVideoProducer {
 		let phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		let reservation = match &*phase {
 			VideoPhase::Idle(producer) => producer.reservation().clone(),
-			VideoPhase::Busy { reservation, .. } => reservation.upgrade()?,
-			VideoPhase::Closed => return None,
+			VideoPhase::Busy { abort: None, reservation, .. } => reservation.upgrade()?,
+			VideoPhase::Busy { .. } | VideoPhase::Closed => return None,
 		};
 		Some(Arc::new(MoqReservation::borrowed(&reservation)))
 	}
@@ -1556,8 +1570,8 @@ mod rung_tests {
 		ladder.low.write(picture()).await.unwrap();
 	}
 
-	/// A broadcast close during a call ends the track at once, and the handle once the call
-	/// hands the producer back.
+	/// A broadcast close during a call ends the track and closes the handle at once, before the
+	/// call hands the producer back.
 	#[tokio::test]
 	async fn a_close_during_a_call_ends_the_track_at_once() {
 		let ladder = ladder().await;
@@ -1568,6 +1582,8 @@ mod rung_tests {
 		let held = ladder.low.lease().unwrap();
 		crate::producer::Child::abort(&*ladder.low.phase, moq_net::Error::Unroutable);
 		assert!(track.is_closed(), "the track ended before the call returned");
+		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Closed)));
+		assert!(matches!(ladder.low.demand(), Err(MoqError::Closed)));
 		drop(held);
 		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Closed)));
 	}
