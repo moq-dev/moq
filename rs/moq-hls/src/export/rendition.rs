@@ -632,6 +632,15 @@ impl Rendition {
 			.clamp(MIN_SEGMENT_GROUPS, MAX_SEGMENT_GROUPS)
 	}
 
+	/// How many of a segment's groups one request fetches at once: as many as a segment holds at
+	/// the declared interval, so a row on it costs one round trip, while a row a publisher groups
+	/// finer is asked a window at a time.
+	fn prefetch(&self) -> usize {
+		let groups = self.segment.as_nanos() / self.interval.as_nanos().max(1);
+		let groups = u64::try_from(groups).unwrap_or(u64::MAX).min(self.max_groups());
+		usize::try_from(groups).unwrap_or(usize::MAX).max(1)
+	}
+
 	/// The advertised bitrate in bits per second, for the master playlist `BANDWIDTH` attribute
 	/// and the DASH `bandwidth`. Falls back to a per-kind default when the catalog carries none.
 	pub fn bandwidth(&self) -> u64 {
@@ -1625,17 +1634,21 @@ enum Fetching {
 		_binding: Arc<moq_mux::Binding>,
 		epoch: u64,
 		broadcast: moq_net::broadcast::Consumer,
-		_track: moq_net::track::Consumer,
+		track: moq_net::track::Consumer,
 		muxer: Muxer,
 		/// Every group's frames, accumulated into ONE fragment, so duration inference sees each
 		/// frame's true successor. A per-group fragment would mis-time the trailing sample of
 		/// every group (its real successor lives in the next group), audible on audio segments
 		/// that span many groups.
 		frames: Vec<moq_mux::container::Frame>,
-		/// The groups still to read, oldest first, each fetched by its key: a copy whose upstream
-		/// numbers groups by sequence answers that for a group it saw, never a span by time. All
-		/// are asked at once, so a row costs one round trip rather than one per group.
-		groups: std::collections::VecDeque<GroupRead>,
+		/// The groups being fetched, oldest first, each by its key: a copy whose upstream numbers
+		/// groups by sequence answers that for a group it saw, never a span by time. Up to
+		/// `window` are asked at once (see [`Rendition::prefetch`]), rather than one round trip
+		/// per group.
+		fetching: std::collections::VecDeque<GroupRead>,
+		/// The starts of the row's groups not yet asked for.
+		rest: std::vec::IntoIter<u64>,
+		window: usize,
 		/// Where the newest group read ends, as its GROUP_END says.
 		declared: Option<moq_net::Timestamp>,
 	},
@@ -1758,30 +1771,39 @@ impl Fetch {
 					if row.groups.first().is_none() {
 						return Poll::Ready(Ok(false));
 					}
-					let groups = row.groups.starts().map(|start| GroupRead::new(&track, start)).collect();
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
 						epoch: *epoch,
 						broadcast,
-						_track: track,
+						track,
 						muxer: rendition.muxer()?,
 						frames: Vec::new(),
-						groups,
+						fetching: Default::default(),
+						rest: row.groups.starts(),
+						window: rendition.prefetch(),
 						declared: None,
 					};
 				}
 				Fetching::Groups {
 					broadcast,
+					track,
 					muxer,
 					frames,
-					groups,
+					fetching,
+					rest,
+					window,
 					declared,
 					..
 				} => {
-					for later in groups.iter_mut().skip(1) {
+					while fetching.len() < *window
+						&& let Some(start) = rest.next()
+					{
+						fetching.push_back(GroupRead::new(track, start));
+					}
+					for later in fetching.iter_mut().skip(1) {
 						later.start(waiter);
 					}
-					let Some(read) = groups.front_mut() else {
+					let Some(read) = fetching.front_mut() else {
 						break;
 					};
 					let sequence = read.sequence;
@@ -1791,7 +1813,7 @@ impl Fetch {
 					};
 					let miss = match read {
 						Ok(()) => {
-							*declared = groups.pop_front().and_then(|read| read.declared());
+							*declared = fetching.pop_front().and_then(|read| read.declared());
 							continue;
 						}
 						Err(miss) => miss,
