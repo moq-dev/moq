@@ -50,7 +50,8 @@ val autoEncoder: EncoderKind = uniffi.moq.MoqVideoEncoderKind.Auto
 
 /**
  * Hardware only; fails if none is available. On Android this means MediaCodec, whose preferred
- * encoder is a software one on a device without hardware for the codec, such as an emulator.
+ * encoder is a software one on a device without hardware for the codec, such as an emulator. A
+ * device with no encoder for the codec at all fails.
  */
 val hardwareEncoder: EncoderKind = uniffi.moq.MoqVideoEncoderKind.Hardware
 
