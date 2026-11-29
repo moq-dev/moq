@@ -26,19 +26,42 @@ connection the application still holds. moq-quic reuses a freed
 `ConnectionHandle`, so `State` latches whether the endpoint heard Drained, and
 the driver and `State::drop` share the one report.
 
-What is still unknown is whether the mesh replay's `hung` relays (twice, a relay
+It did not remove kixel's stall. On 2026-11-29, with kixel's `moq` pinned at
+`e1034116c9` (this fix's merge,
+[kixel-ai/kixel.ai#386](https://github.com/kixel-ai/kixel.ai/pull/386)), kixel's
+load recipe still stalled 2 of 960 runs, against 4 of 896 before the fix: in
+each, a revoked device's embedded relay logged `drain ended with every session
+gone; exiting` and `Relay::run` never returned, the same shape as before. 640
+more runs with the trace points below caught no stall, so which step waits is
+not yet seen.
+
+The trace points, kept local: in `Relay::run` (`rs/moq-relay/src/relay.rs`), a
+`tracing::warn!` before and after `cluster.close().await` and after
+`server.close().await` and `peers.close().await`; in `wait_all_draining`
+(`rs/moq-tokio/src/quic/driver/endpoint.rs`), one on each pending poll logging
+`recv_state.connections.senders.len()`, `recv_state.connections.draining.len()`,
+`pending_accepts`, and `recv_state.incoming.len()`. A normal run logs, for
+example, `senders=3 draining=2` once, then `server.close done` 10 ms later. The
+reproducer is kixel's (`quest/m1/fleet/load-flakes.md` there): 16 copies each of
+`approval::cloud` and `approval::self_rooted` (`--test integration --exact`) at
+once, 10 rounds, beside 40 busy loops, gated as one command; a stall is a
+revoked device's daemon not logging `waiting for \`kixel up\`` within 20 s.
+Catch one with the trace points, find the step and the connection it waits on,
+and fix that step.
+
+Also unknown is whether the mesh replay's `hung` relays (twice, a relay
 still running 20 s after `drain deadline force-closed sessions; exiting`) were
 the same early driver exit. No hung relay is in hand to inspect, and the
 deterministic path (`rs/moq-relay/tests/integration/shutdown_signal.rs`'s
-straggler, force-closed at the deadline) exits. Whether kixel's hang was a driver
+straggler, force-closed at the deadline) exits. Whether kixel's earlier hangs were a driver
 panic (`moq_tokio::panic` "owned task panicked") is likewise unseen.
 
-If the nightly mesh replay (`test/mesh-replay/README.md`'s `hung`) or kixel's load
-tests still report a relay that logged the deadline line and kept running, take a
+If the nightly mesh replay (`test/mesh-replay/README.md`'s `hung`) still reports
+a relay that logged the deadline line and kept running, take a
 stack dump or a log line after each step of `Relay::run` (`cluster.close()`,
 `server.close()`, the peers listener's `close()`, the QUIC and io_uring workers'
 `shutdown()`) from it, and fix the step that waits; do not cap the whole shutdown
-with a timeout. Otherwise delete this quest.
+with a timeout.
 
 The earlier fix,
 [moq-dev/moq#9213](https://github.com/moq-dev/moq/pull/9213) (`3728b964d2`),
@@ -51,9 +74,10 @@ this quest (rejected: a separate quest for `Server::close()`), since both are a
 step of `Relay::run`'s shutdown that never ends; and ✅ no GitHub issue, since
 the maintainer plans moq's work as quests.
 
-## Waiting
-
-- moq-dev/moq: after the fix ships, the nightly mesh replay and kixel's load tests report no relay left running after its deadline line; check the nightly `hung` count, and delete this quest once none appears across several nights
+Decided 2026-11-29 (maintainer, kixel's `/quest-run`): ✅ the stall kixel still
+sees after the fix is tracked here (rejected: driving the moq-tokio fix from
+kixel's quest), so this quest is open work again rather than a wait for clean
+nights.
 
 ## Related
 
