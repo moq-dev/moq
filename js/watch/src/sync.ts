@@ -549,8 +549,9 @@ type Member = {
  * The group's playhead offset: the latest each member wants to trail is `place + cap`, the
  * earliest `place + target`. Picks the offset inside the most members' spans, so one member whose
  * clock is far off is the one left out rather than everyone else. On a tie, the spans holding the
- * member that joined first win: which of two clocks is wrong can't be told, but the page can put
- * the one it trusts first.
+ * member that linked first win: which of two clocks is wrong can't be told, but the page can put
+ * the one it trusts first. Between the same holders, the earlier offset wins, which costs the
+ * least delay.
  */
 function playhead(spans: { lo: number; hi: number }[]): number | undefined {
 	let best: { at: number; count: number; first: number } | undefined;
@@ -558,7 +559,11 @@ function playhead(spans: { lo: number; hi: number }[]): number | undefined {
 		const holding = spans.flatMap(({ lo, hi }, index) => (lo <= at && at <= hi ? [index] : []));
 		const count = holding.length;
 		const first = holding[0] ?? spans.length;
-		if (!best || count > best.count || (count === best.count && first < best.first)) best = { at, count, first };
+		const better =
+			!best ||
+			count > best.count ||
+			(count === best.count && (first < best.first || (first === best.first && at < best.at)));
+		if (better) best = { at, count, first };
 	}
 	return best?.at;
 }

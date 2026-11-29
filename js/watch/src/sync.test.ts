@@ -1364,6 +1364,27 @@ describe("group", () => {
 		for (const sync of [a, b.sync, group]) sync.close();
 	});
 
+	it("settles an even tie on the earlier playhead, whatever order the others joined in", async () => {
+		for (const order of [
+			["y", "z"],
+			["z", "y"],
+		]) {
+			const group = new Sync({ cap: Duration.millis(500) });
+			const x = member(group, 1000);
+			// Y and Z each measure a 500ms target and fit with X but not with each other.
+			const others = Object.fromEntries(order.map((name) => [name, member(group, 1000, 500)]));
+			await flush();
+			x.video.received(Duration.millis(1000), at(5000));
+			others.y.video.received(Duration.millis(1000), at(4600));
+			others.z.video.received(Duration.millis(1000), at(4770));
+			await flush();
+			// X with Y holds X 100ms; X with Z would hold it 270ms.
+			expect(x.sync.out.delay.peek()).toEqual(Duration.millis(100));
+
+			for (const sync of [x.sync, others.y.sync, others.z.sync, group]) sync.close();
+		}
+	});
+
 	it("never takes a member back past the cap", async () => {
 		const cap = new Signal(Duration.millis(500));
 		const group = new Sync({ cap });
