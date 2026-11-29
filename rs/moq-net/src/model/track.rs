@@ -6699,6 +6699,47 @@ impl Producer {
 		Ok(())
 	}
 
+	/// End the track as dropping its last producer does, except it is never asked for again: a
+	/// track nobody wants closes cleanly at its live edge, and one a reader still wants aborts
+	/// with [`Error::Dropped`]. A track whose end was declared ([`finish_at`](Self::finish_at))
+	/// is sealed at that end instead of aborted, so its readers end cleanly.
+	///
+	/// For a producer whose content the track's next producer could not continue, such as a log
+	/// riding one group, where dropping would hand a reader still wanting the track to that next
+	/// producer. Decided under the lock a reader joins the track under, so one joining after
+	/// [`Demand`] reported the track idle reads `Dropped` rather than the clean close. Ends the
+	/// track for every clone and [`Requests`], like [`abort`](Self::abort).
+	pub fn abandon(self) {
+		// Unlisted first, so the track leaves the listing before its name is free again. It
+		// finished if its producer declared its end.
+		let finished = self.state.read().outcome.end().is_some();
+		self.alive.unlist(finished);
+		// Publishing ends either way, and a closed track can't release it later.
+		if let Ok(mut state) = self.state.write() {
+			state.release_ingress();
+		}
+		match self.state.write_unwanted() {
+			kio::Unwanted::Idle(state) => Alive::close_unwanted(state),
+			kio::Unwanted::Wanted => {
+				let Ok(mut state) = self.modify() else { return };
+				match std::mem::take(&mut state.outcome) {
+					// As at a drop: groups still missing below the declared end can no longer
+					// arrive, so a reader waiting on one ends cleanly instead of with `Dropped`.
+					Outcome::Ending(end) => {
+						state.outcome = Outcome::Sealed(end);
+						state.close_cache();
+						state.close();
+					}
+					outcome => {
+						state.outcome = outcome;
+						commit_abort(state, Error::Dropped, None).abort();
+					}
+				}
+			}
+			kio::Unwanted::Closed => {}
+		}
+	}
+
 	/// Abort an unwanted track, returning the producer unchanged if consumers remain.
 	///
 	/// For a session that keeps serving a reader that joined since the track went idle on the
@@ -25184,6 +25225,27 @@ mod test {
 
 		// A group never produced below a later one is given up, and the end is clean.
 		assert_eq!(items(&mut ordered), ["group 0", "gap 1..2 (not found)", "group 2"]);
+	}
+
+	/// Abandoning a track a reader wants keeps the end it declared, as a drop does, even while
+	/// a clone survives: the reader ends cleanly short of it rather than with `Dropped`.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_abandon_keeps_a_declared_end() {
+		let mut producer = track_producer("test", Info::timed());
+		producer
+			.create_group(group::Info { start: 0 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		producer.finish_at(Position::group(3)).unwrap();
+
+		let mut ordered = producer.subscribe(replay()).ordered();
+		let kept = producer.clone();
+		producer.abandon();
+
+		assert_eq!(items(&mut ordered), ["group 0"]);
+		assert!(kept.is_closed());
 	}
 
 	/// A finished track ends both readers with nothing left in range, whether the range
