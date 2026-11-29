@@ -1,0 +1,45 @@
+# [L] Reconcile moq-net, @moq/net, and @moq/clock breaking APIs
+
+## Goal
+
+`moq-net`, `@moq/net`, and `@moq/clock` share consistent error codes, clock types, path validation, timeout representation, and non-shadowing exports across Rust and TypeScript before `0.22.0` freezes them.
+
+## Plan
+
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit):
+
+- ✅ Standardize application error codes on 0-based codes adding 64 on the wire in both Rust and JS (rejected: raw wire codes `>= 64` in both; leave as-is).
+- ✅ Unify `Auth.Grant.expires` on `Wall` in Rust and JS, and rename Rust `moq_net::time` to `clock` (rejected: `Wall` only keeping `time`; `Instant` in both; leave as-is).
+- ✅ Include foot-guns, renames, and collapsing `moq_net::Error` flat duplicates in `m2` (rejected: deferring `Error` collapse to `m3`; foot-guns only; Drop).
+
+Changes:
+
+1. **Application error codes and `Error` cleanup (`rs/moq-net/src/error.rs`, `js/net/src/error.ts`, `js/net/src/index.ts`):**
+   - Make JS `SessionCode` / `StreamCode` accept 0-based app codes (e.g. `SessionCode.app(code)` / `StreamCode.app(code)` adding 64 on the wire, matching Rust `SessionError::App(u16)` / `StreamError::App(u16)`).
+   - Add missing `StreamCode.WrongSize` (`0x37`) to `js/net/src/error.ts`.
+   - Collapse duplicate flat variants in `moq_net::Error` (`Cancel`, `NotFound`, `Unauthorized`, `Old`, `Evicted`, `Lagged`) into `Session(...)` / `Stream(...)`.
+   - Rename JS root `export * as Error` in `js/net/src/index.ts` (e.g. `Errors` or flat named error classes) so importing it does not shadow the global `Error`.
+2. **Clocks, time modules, and `Timestamp` parity (`rs/moq-net/src/auth.rs`, `rs/moq-net/src/lib.rs`, `js/net/src/time.ts`, `js/clock/src/until.ts`):**
+   - Change `rs/moq-net/src/auth.rs` `Grant::expires` from `Option<Instant>` to `Option<Wall>`, matching JS `Auth.Grant.expires?: Wall`.
+   - Rename Rust `moq_net::time` to `moq_net::clock` so it no longer inverts JS `Clock` (runtime) vs `Time` (media `Timestamp`/`Timescale`).
+   - Add `fromSecs`/`fromNanos`/`asSecs`/`asNanos` to JS `Timestamp`, replace the throwing `.value` getter on unscaled keys `> 2^53 - 1` with a safe method or `bigint`, and remove the module-global `let building` hack.
+   - Align `max_age` sub-millisecond wire rounding between `rs/moq-net/src/model/track.rs` (currently truncates) and `js/net/src/track.ts` (currently rounds up).
+   - Fix `@moq/clock` `until()` (`js/clock/src/until.ts`) so it does not resolve with an `Error` subclass (`Unsettled`) on timeout (move out of `@moq/clock` into test utilities, or return a discriminated result / reject cleanly).
+3. **Path, timeout, datagram, keep-alive, and version fixes:**
+   - Enforce `MAX_PARTS` (32) in Rust `Path::new` (`rs/moq-net/src/path/mod.rs`) and both `MAX_BYTES` and `MAX_PARTS` in JS `Path.from` (`js/net/src/path.ts`).
+   - Flip JS `Path.relative(base, target)` argument order to match `Path.resolve(base, rel)` and Node's `path.relative(from, to)`.
+   - Replace sentinel-zero timeouts (`Duration.ZERO` = unlimited) in `js/net/src/connection/{connect,accept,pool}.ts` with `Duration | null` (matching `Backoff.timeout` and `WebSocketProps.idleTimeout`).
+   - Rename `Versions::all()` (`rs/moq-net/src/version.rs`) to `Versions::default()` or `Versions::stable()` so it stops colliding with `Version::ALL` (which includes wip versions).
+   - Require `info` in JS `Datagram.Producer` construction (`js/net/src/datagram.ts`) so an unaccepted producer cannot be created.
+   - Allow JS `connect()` / `new Connection()` callers to disable WebTransport (e.g. `webtransport: false` or `{ enabled: false }`) so `keepAlive` is usable in browsers that support WebTransport.
+   - Return `Option<bandwidth::Rate>` from `transport::Metrics::estimated_send_rate` (`rs/moq-net/src/transport.rs`) instead of raw `u64`, and validate `KeepAlive::new` at construction.
+4. **Hide internal leaks:**
+   - Make `stats::Presence::{WIRE_FIELDS, wire_mut}` `pub(crate)` and drop redundant `Presence::routes_refused` (`rs/moq-net/src/stats.rs`).
+   - Move `server::Admission` / `Admitted` (`rs/moq-net/src/server.rs`, which reads `kio::clock::now()` directly) out of `moq-net` into `moq-tokio` (or take explicit `Instant`).
+   - Stop leaking `@internal` helpers via `export *` in `js/net/src/{index,varint,auth,meta,group,origin,track}.ts` (and remove the `Connection.Connection` stutter).
+
+Public API: breaking in `moq-net`, `@moq/net`, and `@moq/clock`. Wire: none (0-based app codes encode the same `64 + code` values on the wire).
+
+## Related
+
+- [The last error-variant matches outside moq-lite stop](/quest/m3/error-matches.md) - clean-end `Ok(None)` changes
