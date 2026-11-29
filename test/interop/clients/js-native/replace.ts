@@ -106,9 +106,11 @@ try {
 		const future = sequence + 1n;
 		// Turn down every fill: a relay moving its range below the replacement's first group asks
 		// for history the replacement no longer holds, and an unanswered fill holds back the
-		// subscription that asked. The group past the live edge is never one: its fetch waits.
+		// subscription that asked. A fetch of the group past the live edge reaching the publisher
+		// before the relay's subscription does asks for it too: kept, as the group written answers it.
 		const serving = (async () => {
 			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+				if (fill.start === future) continue;
 				assert(fill.start < sequence, `asked to fill ${fill.start}, past the replacement's ${sequence}`);
 				fill.close();
 			}

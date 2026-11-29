@@ -374,3 +374,28 @@ async fn a_waiting_fetch_is_asked_once_the_feed_drops_its_group() {
 		.expect("the fetch panicked");
 	drop(reader);
 }
+
+/// A relay copy whose only upstream range waits on a group past the live edge still answers a
+/// fetch of an older group it does not hold: that range never delivers it, so the fetch is
+/// filled rather than held until the later group is produced.
+#[kio::test]
+async fn a_history_fetch_beside_a_waiting_past_edge_fetch_is_filled() {
+	let up = "moq-lite-07-wip";
+	let fanned = fanned(up, up, 20, 3).await;
+	// The relay learns the live edge, group 19, by fetching it.
+	fetch_whole(&fanned.viewers[0], 19, up).await;
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	let past = fanned.viewers[1].track("video").unwrap().fetch_group(25, None);
+	let waiting = kio::clock::sim::spawn(async move { past.await.map(|_| ()) });
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	fetch_whole(&fanned.viewers[2], 5, up).await;
+	assert!(!waiting.is_finished(), "the fetch past the edge waits for its group");
+	for key in 20..=25 {
+		write_group(&fanned.track, key);
+	}
+	kio::clock::timeout(Duration::from_secs(5), waiting)
+		.await
+		.expect("the fetch past the edge stalled")
+		.expect("the fetch panicked")
+		.expect("group 25");
+}

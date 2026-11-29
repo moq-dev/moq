@@ -1600,7 +1600,9 @@ export class Publisher {
 					}
 					for (const id of retired) exact.delete(id);
 					for (const [id, range] of added) exact.set(id, exactRange(range));
-					hooks.fetches(track, exactRanges(exact.values()));
+					// An update editing no range leaves a fetch apart from the demand, as the Rust
+					// `Preferences::edit` does.
+					if (retired.length > 0 || add.length > 0) hooks.fetches(track, exactRanges(exact.values()));
 					hooks.editSubscriber(track, {
 						retire: [...retired, ...replaced.map(([id]) => id)],
 						add,

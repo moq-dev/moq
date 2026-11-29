@@ -551,6 +551,31 @@ async fn a_fetch_past_a_growing_archive_waits_for_its_group() {
 	not_found(ended.await.unwrap());
 }
 
+/// Retention pruning a growing archive's newest object before the reader lists again leaves a
+/// fetch past it waiting for the recording, rather than reading the pruned object as the
+/// group's absence.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_past_a_pruned_newest_object_waits_for_its_group() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (_indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
+	archive.prune("video", 0).await;
+	let fetching = {
+		let broadcast = broadcast.clone();
+		tokio::spawn(async move { fetch(&broadcast, "video", 1).await })
+	};
+	sleep(3 * REFRESH).await;
+	assert!(!fetching.is_finished(), "group 1 waits for the recording");
+
+	// Group 2 closes group 1.
+	archive.object("video", 0, vec![frames(true, 1, 0..1)]).await;
+	archive.object("video", 0, vec![frames(true, 2, 0..1)]).await;
+	assert_eq!(fetching.await.unwrap().unwrap(), expected(true, 1, 0..1));
+}
+
 /// Without markers, an archive whose producer stopped stays live.
 #[tokio::test(start_paused = true)]
 async fn an_archive_without_markers_stays_open() {

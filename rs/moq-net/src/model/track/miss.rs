@@ -950,8 +950,15 @@ impl Misses {
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
 		let (bound, awaited) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
-		// take nothing from a cache that does not reflect the feed.
-		if matches!(state.start, super::FeedStart::Pending(_)) || !state.readable() && bound.is_none() {
+		// take nothing from a cache that does not reflect the feed. A fetch still judges the
+		// groups no subscription feeds, which no start the feed resolves to delivers, so an
+		// upstream range waiting past the live edge holds back none of them.
+		let unresolved = match (&state.start, &state.fed) {
+			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed.clone()),
+			(super::FeedStart::Pending(_), _) => return asks,
+			_ => None,
+		};
+		if !state.readable() && bound.is_none() {
 			return asks;
 		}
 		// A received stale run this reader cannot trust is still asked for, though nothing above
@@ -972,7 +979,7 @@ impl Misses {
 		}
 		let mut target = move |span: RangeInclusive<u64>| {
 			let mut set = target(span);
-			for run in awaited.iter() {
+			for run in awaited.iter().chain(unresolved.iter().flat_map(RangeSet::iter)) {
 				set.remove(run.start..=run.end - 1);
 			}
 			set

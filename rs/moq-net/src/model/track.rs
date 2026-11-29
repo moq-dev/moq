@@ -9270,13 +9270,22 @@ impl Subscribing {
 			),
 			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone(), self.front())),
 		};
+		// A read naming every group it reads, as a lite-07 peer's fetch, counts as the fetch a
+		// FETCH would rather than as a subscription or viewer, whatever it changes to later.
+		let stats_sub = match self.subscription.read().fetches() {
+			true => {
+				self.stats.fetch();
+				stats::Subscription::default()
+			}
+			false => self.stats.subscribe(),
+		};
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
 			info,
 			inner,
 			stats: self.stats.clone(),
-			_stats_sub: self.stats.subscribe(),
+			_stats_sub: stats_sub,
 			largest: Reported::default(),
 			parks: false,
 			held: None,

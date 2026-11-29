@@ -6580,8 +6580,9 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 			}
 		} catch {}
 	})();
-	// A bounded SUBSCRIBE + FIN of group `key`, whose responses resolve once its stream ends.
-	const fetch = async (id: bigint, key: bigint) => {
+	// A bounded SUBSCRIBE + FIN of group `key`, whose responses resolve once its stream ends, sending
+	// `updates` before the FIN.
+	const fetch = async (id: bigint, key: bigint, updates: SubscribeUpdate[] = []) => {
 		const s = await Stream.open(pair.client, { version });
 		const msg = new Subscribe({
 			id,
@@ -6598,6 +6599,10 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 				await msg.encode(w, version);
 			}),
 		);
+		for (const update of updates) {
+			await update.encode(s.writer, version);
+			for (let i = 0; i < 5; i++) await yieldNow();
+		}
 		s.writer.close();
 		const responses = [];
 		for (let resp = await decodeSubscribeResponseMaybe(s.reader, version); resp; ) {
@@ -6607,12 +6612,14 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 		return responses;
 	};
 	try {
-		// 1) Group 0, and group 1, the newest, held whole: served from the cache, never demand.
-		for (const [id, key] of [
-			[0n, 0n],
-			[1n, 1n],
-		]) {
-			expect((await fetch(id, key)).some((resp) => "drop" in resp)).toBe(false);
+		// 1) Group 0, and group 1, the newest, held whole: served from the cache, never demand, nor
+		// once an update editing no range comes before the FIN.
+		const unedited = new SubscribeUpdate({ priority: 0, ranges: [] });
+		for (const [id, key, updates] of [
+			[0n, 0n, []],
+			[1n, 1n, [unedited]],
+		] as const) {
+			expect((await fetch(id, key, [...updates])).some((resp) => "drop" in resp)).toBe(false);
 		}
 		for (let i = 0; i < 5; i++) await yieldNow();
 		expect(served).toEqual([0n, 1n]);

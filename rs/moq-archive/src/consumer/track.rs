@@ -371,6 +371,8 @@ async fn serve_group<S: ObjectStore>(
 		(holding, after, timed, index.timescale)
 	};
 	let next = after.map_or(u64::MAX, |start| start.0);
+	// Past every group the index holds, which the recording may yet reach.
+	let ahead = after.is_none();
 
 	let mut objects = Vec::with_capacity(holding.len());
 	for (start, path) in &holding {
@@ -392,6 +394,9 @@ async fn serve_group<S: ObjectStore>(
 		};
 		match loaded {
 			Ok(object) => objects.push(object),
+			// Retention pruning the newest object says nothing of a group the recording has yet
+			// to reach.
+			Err(Error::NotFound(_)) if ahead => return false,
 			Err(Error::NotFound(_)) => {
 				fill.drop_groups(sequence..sequence + 1);
 				return true;
@@ -406,8 +411,6 @@ async fn serve_group<S: ObjectStore>(
 		}
 	}
 
-	// Past every group the index holds, which the recording may yet reach.
-	let ahead = after.is_none();
 	let Some(first) = objects.first() else {
 		if ahead {
 			return false;
