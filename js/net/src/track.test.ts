@@ -7732,7 +7732,7 @@ test("an arrival read keeps the gap below a late empty group it handed out", asy
 		putGroup(producer, 40n, 40);
 		expect(drainArrivals(reader)).toEqual([40n]);
 		await clock.advance(Duration.millis(100));
-		producer.createGroup(30n).finish();
+		hooks.createEmpty(producer, 30n).finish();
 		expect(drainArrivals(reader)).toEqual([30n]);
 		// 40 arrived a full budget ago, 30 only half of one.
 		await clock.advance(Duration.millis(100));
@@ -7762,7 +7762,7 @@ test("a closed reader's fold keeps the keys below a late group it kept the arriv
 		}
 		// 40 is past the budget by 60's arrival; 30 lands after it, still unread at the close.
 		await clock.advance(Duration.millis(250));
-		producer.createGroup(30n).finish();
+		hooks.createEmpty(producer, 30n).finish();
 		reader.close();
 		const delivered = new Delivered();
 		for (const key of [0n, 40n, 60n]) delivered.add(key);
@@ -7786,8 +7786,8 @@ test("a fold keeps the keys below a group outside the window ended at a gap's to
 		putGroup(producer, 0n, 0);
 		putGroup(producer, 60n, 60);
 		await clock.advance(Duration.millis(100));
-		producer.createGroup(40n).finish();
-		const ended = producer.createGroup(39n);
+		hooks.createEmpty(producer, 40n).finish();
+		const ended = hooks.createEmpty(producer, 39n);
 		ended.writeFrame(textFrame("x", Timestamp.fromMillis(39)));
 		ended.finishAt(40n);
 		// 60 arrived a full budget ago, 40 only half of one.
@@ -7816,7 +7816,7 @@ test("a fold keeps a group outside the window its own end keeps fresh", async ()
 		putGroup(producer, 0n, 0);
 		putGroup(producer, 200n, 150);
 		putGroup(producer, 230n, 160);
-		const ended = producer.createGroup(199n);
+		const ended = hooks.createEmpty(producer, 199n);
 		ended.writeFrame(textFrame("x", Timestamp.fromMillis(140)));
 		ended.finishAt(200n);
 		await clock.advance(Duration.millis(50));
@@ -7846,7 +7846,7 @@ test("a fold finds the successor of the groups outside the window once", async (
 		try {
 			const reader = producer.subscribe({ ranges: [{ start: 0n, end: 0n }, { start: count + 1n }] });
 			for (let key = 0n; key <= count + 2n; key++) {
-				const group = producer.createGroup(key);
+				const group = hooks.createEmpty(producer, key);
 				group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
 				if (key >= 1n && key <= count) group.finishAt(key + 1n);
 				else group.finish();
@@ -7936,7 +7936,7 @@ test("a fold writes off only keys stale by their own successor", async () => {
 						for (let key = 0n; key < KEYS; key++) before.push(hooks.handedOut(reader, key));
 						if (step.kind === "land" && !landed.has(step.key)) {
 							landed.add(step.key);
-							const group = producer.createGroup(step.key);
+							const group = hooks.createEmpty(producer, step.key);
 							if (step.form === "open") open.push(group);
 							else {
 								if (step.form === "stamped")
