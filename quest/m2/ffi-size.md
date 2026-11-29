@@ -2,8 +2,9 @@
 
 ## Goal
 
-Every SDK's `moq-ffi` native library is smaller by at least the three
-reductions below, with `just kt bench` (`dev.moq.FfiBench`) and the codec
+Every SDK's `moq-ffi` native library is smaller by at least the first two
+reductions below, and the third if the maintainer approves dropping
+`moq-transport` (Waiting), with `just kt bench` (`dev.moq.FfiBench`) and the codec
 benches unchanged, and a size check that reports each target's deflated size
 so growth shows up in review.
 
@@ -55,11 +56,12 @@ Rejected: `opt-level = "s"` or `"z"` (2.6x to 5.3x the CPU per MB at 1 MiB
 frames through the FFI), `panic = "abort"`, xz-compressed JVM libraries (a
 custom loader), and per-platform classifiers (Central counts every file).
 
-Even all three, about 12 MB together, leave a Kotlin release at about 79 MB,
-just over Maven Central's 78 MB monthly default, so the `0.22.0` cut still
-needs the higher limit [kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md)
-asks Sonatype for; these reductions buy headroom under it and a smaller
-download for every SDK.
+The first two save about 7 MB, leaving a Kotlin release at about 84 MB; the
+third, if approved, brings it to about 79 MB. Either way it stays over Maven
+Central's 78 MB monthly default, so the `0.22.0` cut still needs the higher
+limit [kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md) asks Sonatype for;
+these reductions buy headroom under it and a smaller download for every SDK,
+and the cut does not wait on the `moq-transport` decision.
 
 ## Waiting
 

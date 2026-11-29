@@ -34,6 +34,7 @@
 // and dry-runs work.
 
 import com.android.build.api.dsl.LibraryExtension
+import com.vanniktech.maven.publish.DeploymentValidation
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 // Plugin versions are pinned in the root build.gradle.kts (Kotlin, publish) and
@@ -141,7 +142,12 @@ if (androidEnabled) {
 }
 
 mavenPublishing {
-    publishToMavenCentral(automaticRelease = true)
+    // Wait until Central publishes the bindings: release-kt-ffi.yml publishes the
+    // wrapper right after, and its POM must resolve them.
+    publishToMavenCentral(
+        automaticRelease = true,
+        validateDeployment = DeploymentValidation.PUBLISHED,
+    )
     // Only sign when a key is actually configured. signAllPublications() registers a
     // *required* sign task, so calling it unconditionally makes publishToMavenLocal
     // fail ("no configured signatory") on dry-runs, which run without secrets.

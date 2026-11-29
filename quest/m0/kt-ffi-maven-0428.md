@@ -67,8 +67,9 @@ Shrinking does not close that gap without a throughput cost (measured on
 
 Decided 2026-11-28 (maintainer): ✅ land
 [ffi-size](/quest/m2/ffi-size.md)'s reductions, which keep throughput, before
-the cut, and ask Sonatype for a higher limit, since even all three leave a
-release at about 79 MB (rejected: dropping the x86_64 Android ABI, which costs
+the cut, and ask Sonatype for a higher limit, since a release stays over
+78 MB: about 84 MB after the first two, or 79 MB if the maintainer also
+approves dropping `moq-transport` (rejected: dropping the x86_64 Android ABI, which costs
 emulators and x86 Chromebooks the binding).
 
 An agent deletes this quest once Usage Center shows room for the cut's Kotlin
@@ -76,7 +77,7 @@ release in the month it lands, under every limit.
 
 ## Waiting
 
-- Maintainer (action): needed before the `0.22.0` cut, since even with `ffi-size`'s reductions a Kotlin release is about 79 MB, over the 78 MB default. Ask Sonatype to raise the Maven Central monthly publishing limits for namespace `dev.moq` (organization `moq`), since only the namespace owner can file it. Email central-support@sonatype.com with: the namespace and organization; that `dev.moq:moq-ffi` is the open-source Kotlin/Android binding of https://github.com/moq-dev/moq; that each release carries seven native libraries (three Android ABIs, Linux x86_64 and aarch64, macOS aarch64, Windows x86_64), about 91 MB from the next release on; that it now publishes once a month; and that 0.4.28 was refused on 2026-11-23 (deployment `f468fe76-8106-4203-9c19-d06aa8ec71e3`). Done when Sonatype confirms and https://central.sonatype.com/publishing/usage?org=moq&namespace=dev.moq shows the raised limits.
+- Maintainer (action): needed before the `0.22.0` cut, since even with all of `ffi-size`'s reductions a Kotlin release is about 79 MB, over the 78 MB default. Ask Sonatype to raise the Maven Central monthly publishing limits for namespace `dev.moq` (organization `moq`), since only the namespace owner can file it. Email central-support@sonatype.com with: the namespace and organization; that `dev.moq:moq-ffi` is the open-source Kotlin/Android binding of https://github.com/moq-dev/moq; that each release carries seven native libraries (three Android ABIs, Linux x86_64 and aarch64, macOS aarch64, Windows x86_64), about 91 MB from the next release on; that it now publishes once a month; and that 0.4.28 was refused on 2026-11-23 (deployment `f468fe76-8106-4203-9c19-d06aa8ec71e3`). Done when Sonatype confirms and https://central.sonatype.com/publishing/usage?org=moq&namespace=dev.moq shows the raised limits.
 - Maintainer (action): deferred by the maintainer on 2026-11-28 until the usage resets on 2026-12-01; publishing uses the `publish` Environment's credentials, which only protected refs reach. Skip it if `release-kt.yml` is on `main` by then and its December 1st run published the newest `moq-ffi` tag to Maven Central, which supersedes 0.4.28 for every consumer, since the wrapper floats on a version range. Otherwise republish `dev.moq:moq-ffi` 0.4.28: first check https://central.sonatype.com/publishing/usage?org=moq&namespace=dev.moq shows at least 75 MB and one release left this month, and drop deployment `f468fe76-8106-4203-9c19-d06aa8ec71e3` at https://central.sonatype.com/publishing/deployments if it is still listed as failed. Then run `gh workflow run release-kt-ffi.yml --repo moq-dev/moq --ref moq-ffi-v0.4.28`, follow the run with `gh run watch --repo moq-dev/moq <run-id>`, and check `curl -sI https://repo1.maven.org/maven2/dev/moq/moq-ffi/0.4.28/moq-ffi-0.4.28.pom` returns 200 (Central can take 30 minutes to sync).
 
 ## Related
