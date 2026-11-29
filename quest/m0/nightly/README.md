@@ -337,3 +337,47 @@ went to the [cost audit](/quest/m3/audit-cost.md).
 Today's run [46162157084](https://github.com/moq-dev/moq/actions/runs/46162157084) goes to the
 next triage; it already shows `moq-quic/wire` `wire_decode/padded/packets_64` +11.4% and a
 browser benchmark smoke `#writeFrame` error.
+
+Triaged 2026-11-29 (maintainer, /quest-plan), from Nightly
+[46162157084](https://github.com/moq-dev/moq/actions/runs/46162157084) (`f101d7908e`) and
+[46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323) (`3be969a376`, read while it
+was still running), scheduled TS [46165717865](https://github.com/moq-dev/moq/actions/runs/46165717865),
+Interop [46166329015](https://github.com/moq-dev/moq/actions/runs/46166329015), Smoke
+[46285975818](https://github.com/moq-dev/moq/actions/runs/46285975818), and Cache's pushes on
+11-28 and 11-29.
+
+Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
+- the session fuzzers' bystander check, which assumed publish order where `recv_group` hands out a backlog newest first, exposed by [moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)
+- the JS `drift` bench's decreasing timestamps ([moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794))
+- `publisher-update`'s 8192-range edit, one byte over a message since [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719)
+- the session bench's lite-06 fetch cells and the resume model's timestamps, both from [moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848)
+- miri's timeout on [moq-dev/moq#9800](https://github.com/moq-dev/moq/pull/9800)'s exhaustive path tests
+- RUSTSEC-2026-0620 (curve25519-dalek 5.1.0)
+
+New children:
+- [the flapping-peer drill's lost group](/quest/m0/nightly/drill-flapping-not-found.md)
+- [the drill-sensitivity mutation's lite-07 target](/quest/m0/nightly/drill-sensitivity-lite07.md)
+- [the amplification-limited handshake probe](/quest/m0/nightly/quic-amplification-probe.md), quinn `handshakeloss`
+- [the `wire_ack` creep](/quest/m0/nightly/wire-ack-creep.md)
+- [the moq-archive producer bench](/quest/m0/nightly/archive-producer-regression.md)
+- [the ARM TSan lane](/quest/m0/nightly/tsan-arm.md)
+- [B2 throttling](/quest/m0/nightly/b2-throttling.md)
+
+Owned elsewhere:
+- Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
+- Smoke's Kotlin cells, by `kt-maven-b2`.
+- Windows' CRLF crate names, by [moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545).
+- mutants, by [moq-dev/moq#9913](https://github.com/moq-dev/moq/pull/9913).
+
+Fixed on `main` since:
+- quic-go `handshakeloss`/`handshakecorruption`, listed as known by [moq-dev/moq#9445](https://github.com/moq-dev/moq/pull/9445), which has merged
+- the lite-07 fetch cells and the JS `publisher-update` hang ([moq-dev/moq#9855](https://github.com/moq-dev/moq/pull/9855))
+- TS long recovery ([moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856))
+- Gate's stale `cargo shear` ignores ([moq-dev/moq#9851](https://github.com/moq-dev/moq/pull/9851))
+- Interop's open-GOP fixture ([moq-dev/moq#9858](https://github.com/moq-dev/moq/pull/9858)) and Chromium lite-06 stream credit ([moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864))
+
+Accepted: `moq-audio/capture capture_fanout` +15 to 19%. [moq-dev/moq#9670](https://github.com/moq-dev/moq/pull/9670) added kio's `sim` feature to moq-audio's dev-dependencies, and Cargo applies dev-dependencies to bench builds; release builds never carry it.
+
+Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `moq-quic/sent_packets pto_probe_holes` +12.9%.
+
+Read [46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323)'s remaining jobs first at the next triage.
