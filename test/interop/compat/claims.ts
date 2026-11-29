@@ -1,11 +1,13 @@
 import { readFileSync } from "node:fs";
 
 /**
- * The scope a supported Rust CLI printed, each grant as prefixes. A released CLI prints
- * patterns: `p/**` is the prefix `p` and `**` the empty prefix, while a pattern without a
- * wildcard names one exact path, written here as `=p`.
+ * The scope a supported Rust CLI printed, each grant as prefixes. The current CLI prints
+ * JSON as `js/auth` does, each role a prefix list or `{"path", "rate"}`. A released CLI
+ * prints Rust debug output, and its patterns read as: `p/**` is the prefix `p` and `**` the
+ * empty prefix, while a pattern without a wildcard names one exact path, written here as `=p`.
  */
 export function scope(text: string): [string | undefined, string[], string[]] {
+	if (text.trimStart().startsWith("{")) return json(text);
 	// The CLI's internal Access wrapper exposes the same permission paths.
 	const compact = text.replace(/\s+/g, "");
 	const grant = (field: string) => {
@@ -20,6 +22,16 @@ export function scope(text: string): [string | undefined, string[], string[]] {
 		});
 	};
 	return [compact.match(/root:"([^"]*)"/)?.[1], grant("publish"), grant("subscribe")];
+}
+
+function json(text: string): [string | undefined, string[], string[]] {
+	const claims = JSON.parse(text);
+	const grant = (field: string): string[] => {
+		const role = claims[field];
+		if (role === undefined) throw new Error(`no ${field} in ${text}`);
+		return Array.isArray(role) ? role : role.path;
+	};
+	return [claims.root, grant("publish"), grant("subscribe")];
 }
 
 /**

@@ -16,12 +16,13 @@ import {
 // Lets the microtask flush and any timer-based follow-up run.
 const settle = () => yieldNow();
 
-// A conforming Getter this package did not create: no brand, just the three methods.
+// A conforming Getter this package did not create: no brand, just its methods.
 function adapter<T>(source: Getter<T>): Getter<T> {
 	return {
 		peek: () => source.peek(),
 		subscribe: (fn) => source.subscribe(fn),
 		changed: ((fn?: (value: T) => void) => (fn ? source.changed(fn) : source.changed())) as Getter<T>["changed"],
+		watch: (fn) => source.watch(fn),
 	};
 }
 
@@ -110,9 +111,32 @@ test("getter passes through a Signal from an older package version", () => {
 		peek: () => 3,
 		changed: (() => {}) as Getter<number>["changed"],
 		subscribe: () => () => {},
-	};
+		watch: () => () => {},
+	} as unknown as Getter<number>;
 
-	expect(getter(old as unknown as Getter<number>)).toBe(old);
+	expect(getter(old)).toBe(old);
+});
+
+test("getter adds watch to a readable that predates it", async () => {
+	// An older copy's Computed, or an adapter written before watch, has only the three methods.
+	const source = new Signal(1);
+	const old = {
+		[Symbol.for("@moq/signals.getter")]: true,
+		peek: () => source.peek(),
+		changed: ((fn?: (value: number) => void) =>
+			fn ? source.changed(fn) : source.changed()) as Getter<number>["changed"],
+		subscribe: (fn: (value: number) => void) => source.subscribe(fn),
+	} as unknown as Getter<number>;
+
+	const read = getter(old);
+	expect(read.peek()).toBe(1);
+	const seen: number[] = [];
+	const dispose = read.watch((value) => seen.push(value));
+	await settle();
+	source.set(2);
+	await settle();
+	expect(seen).toEqual([1, 2]);
+	dispose();
 });
 
 test("getter reuses a foreign readable instead of freezing it", async () => {
@@ -181,6 +205,10 @@ test("getter does not subscribe to a readable it reuses", () => {
 		peek: () => 1,
 		changed: (() => {}) as Getter<number>["changed"],
 		subscribe: () => {
+			subscribed++;
+			return () => {};
+		},
+		watch: () => {
 			subscribed++;
 			return () => {};
 		},
@@ -338,6 +366,35 @@ test("Derived changed() fires once and unsubscribes itself", async () => {
 	const next = max.changed();
 	a.set(11);
 	expect(await next).toBe(11);
+});
+
+test("Derived watch() delivers the current value once, then every change", async () => {
+	const source = new Signal(1);
+	const doubled = new Derived([source], (value) => value * 2);
+
+	const seen: number[] = [];
+	const dispose = doubled.watch((value) => seen.push(value));
+	await settle();
+	expect(seen).toEqual([2]);
+	source.set(2);
+	await settle();
+	expect(seen).toEqual([2, 4]);
+	dispose();
+
+	// A change before the first delivery is already in it, and its queued flush is relayed too,
+	// as Derived relays every source notification.
+	const early: number[] = [];
+	const stop = doubled.watch((value) => early.push(value));
+	source.set(3);
+	await settle();
+	expect(early).toEqual([6, 6]);
+	stop();
+
+	// Disposing right away cancels the first delivery.
+	const none: number[] = [];
+	doubled.watch((value) => none.push(value))();
+	await settle();
+	expect(none).toEqual([]);
 });
 
 test("an out Getter feeds another component's in end to end", () => {

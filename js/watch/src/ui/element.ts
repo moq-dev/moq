@@ -8,7 +8,7 @@
 
 import { Duration } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
+import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../element";
 import { bufferingIndicator } from "./components/buffering-indicator";
 import { centerPlay } from "./components/center-play";

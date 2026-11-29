@@ -92,7 +92,14 @@ export namespace Legacy {
 	export function packetDuration(config: AudioConfig): ((payload: Uint8Array) => Net.Clock.Duration | undefined) | undefined;
 }
 
-export * as Loc from "@moq/loc";
+export namespace Loc {
+	export class Format implements Format_1 {
+		constructor(kind?: "audio" | "video" | "data");
+		decode(frame: Uint8Array): Frame[];
+		end(frame: Frame): Net.Clock.Duration | undefined;
+		readonly kind: "audio" | "video" | "data";
+	}
+}
 
 export const MAX_AGE: Net.Clock.Duration;
 

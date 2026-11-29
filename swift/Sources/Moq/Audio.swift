@@ -4,13 +4,13 @@ import MoqFFI
 /// Native audio encoding, publication, and decoding.
 public enum Audio {
     /// The PCM layout (format, sample rate, channels) written to a `Producer`.
-    public typealias EncoderInput = AudioEncoderInput
+    public typealias EncoderInput = MoqFFI.MoqAudioEncoderInput
     /// The codec side: codec, rate, channels, bitrate, and frame duration.
-    public typealias EncoderOutput = AudioEncoderOutput
+    public typealias EncoderOutput = MoqFFI.MoqAudioEncoderOutput
     /// The PCM layout a `Consumer` delivers, how stale a group may get, and its playout delay.
-    public typealias DecoderOutput = AudioDecoderOutput
+    public typealias DecoderOutput = MoqFFI.MoqAudioDecoderOutput
     /// Interleaved PCM with its presentation timestamp.
-    public typealias Frame = AudioFrame
+    public typealias Frame = MoqFFI.MoqAudioFrame
     /// One item a `Consumer` reads, in delivery order: `.frame`, a `.gap` where media
     /// was lost, or an `.end` where the publisher stopped its encoder.
     public typealias Read = MoqAudioRead
@@ -19,9 +19,9 @@ public enum Audio {
     /// The packets an `Encoder` drains on finish and the padded samples to discard.
     public typealias EncoderFinish = MoqAudioEncoderFinished
     /// Selects the audio encoder codec. Build one with `Codec.opus()` or `Codec.aac()`.
-    public typealias Codec = AudioCodec
+    public typealias Codec = MoqFFI.MoqAudioCodec
     /// The PCM sample layout written to a `Producer` or delivered by a `Consumer`.
-    public typealias SampleFormat = AudioSampleFormat
+    public typealias SampleFormat = MoqFFI.MoqAudioSampleFormat
 
     /// Write side of a raw-audio track. PCM written here is encoded (e.g. to Opus)
     /// inside the FFI boundary per the `EncoderInput`/`EncoderOutput` given at construction.

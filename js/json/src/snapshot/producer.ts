@@ -51,6 +51,8 @@ export class Producer<T> {
 	#unwatch?: () => void;
 	// A scale-less refresh that waits for a key past the newest group's, which the next write answers.
 	#deferred = false;
+	// Whether the track already ended, cleanly or not, so a later finish or abort changes nothing.
+	#closed = false;
 
 	constructor(config: Producer.Config<T>) {
 		this.#track = config.track;
@@ -138,23 +140,14 @@ export class Producer<T> {
 		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Error.FrameTooLarge();
 
 		if (encoded.keyframe) {
-			// Opened before the previous group finishes, so a key at or before the newest group's is
-			// refused with the previous group still open.
-			const group = this.#track.appendGroup(at);
+			// Opened with its frame before the previous group finishes, so a key at or before the
+			// newest group's, or a frame the track refuses, leaves the previous group still open.
+			const group = this.#track.appendGroup({ payload: encoded.payload, timestamp: at });
 			this.#largest = group.start;
 
 			// The previous group is complete; no more frames will be appended to it.
 			this.#group?.finish();
 			this.#group = undefined;
-			try {
-				group.writeFrame({ payload: encoded.payload, timestamp: at });
-			} catch (err) {
-				// The group carries no frames, so close it rather than leaving it open on the track. A
-				// rejected frame doesn't close the track, and a consumer that already advanced into this
-				// group would otherwise block until some later update opened a newer one.
-				group.finish();
-				throw err;
-			}
 
 			if (this.#deltas) {
 				// Keep the group open so future deltas can be appended.
@@ -216,7 +209,16 @@ export class Producer<T> {
 		return this;
 	}
 
+	/**
+	 * Abort the track with `err`, so readers see the cause rather than a clean end. Idempotent, and
+	 * a no-op after {@link finish}.
+	 */
+	abort(err: Error): void {
+		this.#close(err);
+	}
+
 	#close(abort?: Error): void {
+		if (this.#closed) return;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
 		if (abort) this.#group?.abort(abort);
@@ -232,6 +234,8 @@ export class Producer<T> {
 			this.#track.finish();
 			this.#track.close();
 		}
+		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
+		this.#closed = true;
 	}
 }
 

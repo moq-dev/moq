@@ -548,7 +548,6 @@ pub struct Config {
 	///
 	/// This staggers the attempts within one connect; `--connect-timeout` bounds that
 	/// call as a whole.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "connect-race",
 		long = "connect-race",
@@ -570,7 +569,6 @@ pub struct Config {
 	/// The full answer is authoritative, including which family to try first, so
 	/// this is how long the IPv4-only one waits for it before going ahead alone.
 	/// Defaults to 50ms; `0s` dials as soon as any address resolves.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "connect-resolution-delay",
 		long = "connect-resolution-delay",
@@ -581,7 +579,7 @@ pub struct Config {
 	pub resolution_delay: Option<crate::cli::Duration>,
 
 	/// Maximum time for one connect, covering the dial and the MoQ
-	/// handshake. Defaults to 30 seconds; set to 0 to wait forever.
+	/// handshake. Defaults to 30 seconds; `none` waits forever, and zero is refused.
 	///
 	/// This has to live above the transports rather than inside one: QUIC bounds its
 	/// own dial, but the WebSocket fallback and the handshake that follows either
@@ -589,7 +587,6 @@ pub struct Config {
 	/// never speaks would hang the whole connect. The reconnect loop only re-arms
 	/// its backoff between attempts, so an attempt that never returns stalls the
 	/// retry loop indefinitely.
-	/// `None` uses the default; zero disables this duration.
 	#[usage(
 		name = "connect-timeout",
 		long = "connect-timeout",
@@ -597,7 +594,7 @@ pub struct Config {
 		setting = "connect.timeout"
 	)]
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub timeout: Option<crate::cli::Duration>,
+	pub timeout: Option<crate::cli::Bound>,
 
 	/// Restrict the client to specific MoQ protocol version(s).
 	///
@@ -759,8 +756,7 @@ impl Config {
 				.resolution_delay
 				.map(Into::into)
 				.unwrap_or(DEFAULT_RESOLUTION_DELAY),
-			// A configured zero turns the deadline off.
-			timeout: Some(self.timeout.map(Into::into).unwrap_or(DEFAULT_TIMEOUT)).filter(|timeout| !timeout.is_zero()),
+			timeout: self.timeout.map_or(Some(DEFAULT_TIMEOUT), Into::into),
 		}
 	}
 }
@@ -831,6 +827,6 @@ mod duration_tests {
 		timeout,
 		"--connect-timeout",
 		|c: &Config| c.resolve().timeout,
-		|d: std::time::Duration| Some(d).filter(|d| !d.is_zero())
+		Some
 	);
 }

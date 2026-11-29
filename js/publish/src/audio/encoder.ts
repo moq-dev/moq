@@ -3,16 +3,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
-import {
-	type Computed,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	type Readonlys,
-	readonlys,
-	Signal,
-} from "@moq/signals";
+import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets";
 import type { Broadcast } from "../broadcast";
 import { Estimator, type Order } from "../order";
@@ -128,21 +119,21 @@ export type EncoderProps = Inputs<EncoderInput> & {
 /** Signals the encoder derives. */
 export type EncoderOutput = {
 	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 	// The catalog config published for this rendition, `enabled: false` while disabled, or undefined
 	// while there's no capture.
-	catalog: Signal<Catalog.AudioConfig | undefined>;
+	catalog: Getter<Catalog.AudioConfig | undefined>;
 	// The head of the capture graph, so callers can tap the raw capture. Volume is applied to the
 	// PCM rather than in the graph, so this is pre-gain. Its context renders to no device where the
 	// browser supports `sinkId`, so nothing connected to its destination is heard. Undefined for a
 	// source that isn't a track.
-	root: Signal<AudioNode | undefined>;
+	root: Getter<AudioNode | undefined>;
 	// True while encoding capture: enabled and unmuted with a captured format and a track, which also
 	// takes a subscriber unless the broadcast's `onDemand` is `"off"`. Retained audio encoded for a
 	// subscriber while paused does not count.
-	active: Signal<boolean>;
+	active: Getter<boolean>;
 	// Cumulative output totals (frames, bytes) measured while serving, and the target bitrate.
-	stats: Signal<Stats>;
+	stats: Getter<Stats>;
 };
 
 // One configured encode chain. Rebuilt whenever the resolved config changes; the capture read loop
@@ -171,15 +162,15 @@ export class Encoder {
 	readonly in: Readonlys<EncoderInput>;
 
 	/** Linear gain applied before encoding, where 1 is unity. Each change ramps over 50 ms, so a mute is silent once it passes. */
-	volume: Signal<number>;
+	readonly volume: Signal<number>;
 	/**
 	 * Whether to send nothing, as push-to-talk does between presses. Unlike `enabled`, the rendition
 	 * stays enabled in the catalog and its subscribers stay attached, so the next audio reaches them
 	 * at once; each muted span is a declared end, which a player fills as intentional silence.
 	 */
-	muted: Signal<boolean>;
+	readonly muted: Signal<boolean>;
 	/** The live-editable codec selection plus its encoder settings. */
-	codec: Signal<Codec>;
+	readonly codec: Signal<Codec>;
 	/**
 	 * The time between join points: the minimum audio each group carries. The frame that reaches it
 	 * closes the group, so the relay sees it finish without waiting for the next, and frames still
@@ -187,7 +178,7 @@ export class Encoder {
 	 * the relay fewer streams but makes loss coarser: a viewer that falls behind skips a whole group.
 	 * A join that is not a positive, finite duration refuses the rendition.
 	 */
-	join: Signal<Duration>;
+	readonly join: Signal<Duration>;
 
 	/**
 	 * The capture supplying this rendition, or undefined while none is wired.
@@ -209,7 +200,7 @@ export class Encoder {
 	// republishes at once instead of probing again.
 	#probed?: { key: string; description?: Catalog.Hex };
 
-	readonly #out: EncoderOutput = {
+	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
 		catalog: new Signal<Catalog.AudioConfig | undefined>(undefined),
 		root: new Signal<AudioNode | undefined>(undefined),
@@ -217,7 +208,7 @@ export class Encoder {
 		stats: new Signal<Stats>({ frames: 0, bytes: 0 }),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<EncoderOutput> = this.#out;
 
 	// The encode chain currently publishing, or undefined while nothing is. The read loop pushes
 	// into this; frames that arrive while it's undefined are dropped, which the framer treats as a

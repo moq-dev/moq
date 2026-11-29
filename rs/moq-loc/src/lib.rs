@@ -28,7 +28,7 @@
 #![warn(missing_docs)]
 
 use bytes::{Buf, Bytes, BytesMut};
-use moq_net::{BoundsExceeded, DecodeError, EncodeError, varint};
+use moq_net::{BoundsExceeded, DecodeError, EncodeError, Timescale, varint};
 
 /// Property IDs recognized by this implementation.
 const PROP_TIMESCALE: u64 = 0x08;
@@ -51,9 +51,9 @@ pub struct Frame {
 
 	/// Per-frame timescale override (property 0x08).
 	///
-	/// `Some` when the frame carried an explicit timescale, `None` when it
+	/// `Some` when the frame carries an explicit timescale, `None` when it
 	/// relies on the catalog's default.
-	pub timescale: Option<u64>,
+	pub timescale: Option<Timescale>,
 
 	/// Codec bitstream payload (the bytes after the properties block).
 	pub payload: Bytes,
@@ -116,7 +116,7 @@ pub fn decode(mut buf: Bytes) -> Result<Frame, Error> {
 	let mut props = buf.split_to(properties_length);
 
 	let mut timestamp: Option<u64> = None;
-	let mut timescale: Option<u64> = None;
+	let mut timescale: Option<Timescale> = None;
 	let mut prev_type: u64 = 0;
 	let mut first = true;
 
@@ -134,12 +134,8 @@ pub fn decode(mut buf: Bytes) -> Result<Frame, Error> {
 			let value = varint::decode_quic(&mut props)?;
 			match abs {
 				PROP_TIMESTAMP | PROP_TIMESTAMP_DRAFT03 => timestamp = Some(value),
-				PROP_TIMESCALE => {
-					if value == 0 {
-						return Err(Error::MalformedProperties);
-					}
-					timescale = Some(value);
-				}
+				// A zero timescale would divide by zero.
+				PROP_TIMESCALE => timescale = Some(Timescale::new(value).map_err(|_| Error::MalformedProperties)?),
 				_ => {}
 			}
 		} else {
@@ -163,19 +159,24 @@ pub fn decode(mut buf: Bytes) -> Result<Frame, Error> {
 	})
 }
 
-/// Encode a LOC frame with a single 0x10 Timestamp property.
-///
-/// Per-frame 0x08 timescale is never emitted. The encoder relies on the
-/// catalog timescale to interpret `timestamp`.
-pub fn encode(timestamp: u64, payload: &[u8]) -> Result<Bytes, Error> {
+/// Encode a LOC frame: its 0x10 Timestamp property, preceded by a 0x08 Timescale
+/// property when [`Frame::timescale`] is set.
+pub fn encode(frame: &Frame) -> Result<Bytes, Error> {
+	// Properties are delta-encoded in ascending type order.
 	let mut props = BytesMut::with_capacity(16);
-	varint::encode_quic(PROP_TIMESTAMP, &mut props)?;
-	varint::encode_quic(timestamp, &mut props)?;
+	let mut prev_type = 0;
+	if let Some(timescale) = frame.timescale {
+		varint::encode_quic(PROP_TIMESCALE, &mut props)?;
+		varint::encode_quic(timescale.as_u64(), &mut props)?;
+		prev_type = PROP_TIMESCALE;
+	}
+	varint::encode_quic(PROP_TIMESTAMP - prev_type, &mut props)?;
+	varint::encode_quic(frame.timestamp, &mut props)?;
 
-	let mut out = BytesMut::with_capacity(props.len() + payload.len() + 8);
+	let mut out = BytesMut::with_capacity(props.len() + frame.payload.len() + 8);
 	varint::encode_quic(props.len() as u64, &mut out)?;
 	out.extend_from_slice(&props);
-	out.extend_from_slice(payload);
+	out.extend_from_slice(&frame.payload);
 
 	Ok(out.freeze())
 }
@@ -189,15 +190,41 @@ mod tests {
 		varint::encode_quic(value, buf).unwrap();
 	}
 
+	fn frame(timestamp: u64, timescale: Option<u64>, payload: &'static [u8]) -> Frame {
+		Frame {
+			timestamp,
+			timescale: timescale.map(|scale| Timescale::new(scale).unwrap()),
+			payload: Bytes::from_static(payload),
+		}
+	}
+
 	#[test]
 	fn roundtrip() {
-		let payload = Bytes::from_static(b"hello world");
-		let encoded = encode(12345, &payload).unwrap();
+		for timescale in [None, Some(1), Some(48_000), Some(90_000)] {
+			let input = frame(12345, timescale, b"hello world");
+			let decoded = decode(encode(&input).unwrap()).unwrap();
+			assert_eq!(decoded.timestamp, input.timestamp);
+			assert_eq!(decoded.timescale, input.timescale);
+			assert_eq!(decoded.payload, input.payload);
+		}
+	}
 
-		let frame = decode(encoded).unwrap();
-		assert_eq!(frame.timestamp, 12345);
-		assert_eq!(frame.timescale, None);
-		assert_eq!(frame.payload, payload);
+	#[test]
+	fn encode_timescale_before_timestamp() {
+		// 0x08 then a delta of 8 to reach 0x10, matching the hand-built frame below.
+		let encoded = encode(&frame(96_000, Some(48_000), b"payload")).unwrap();
+
+		let mut props = BytesMut::new();
+		write_varint(&mut props, PROP_TIMESCALE);
+		write_varint(&mut props, 48_000);
+		write_varint(&mut props, PROP_TIMESTAMP - PROP_TIMESCALE);
+		write_varint(&mut props, 96_000);
+		let mut expected = BytesMut::new();
+		write_varint(&mut expected, props.len() as u64);
+		expected.extend_from_slice(&props);
+		expected.extend_from_slice(b"payload");
+
+		assert_eq!(encoded, expected.freeze());
 	}
 
 	#[test]
@@ -216,7 +243,7 @@ mod tests {
 
 		let decoded = decode(frame.freeze()).unwrap();
 		assert_eq!(decoded.timestamp, 96_000);
-		assert_eq!(decoded.timescale, Some(48_000));
+		assert_eq!(decoded.timescale, Some(Timescale::new(48_000).unwrap()));
 		assert_eq!(decoded.payload, Bytes::from_static(b"payload"));
 	}
 
@@ -311,7 +338,7 @@ mod tests {
 	#[test]
 	fn encode_uses_draft04_timestamp() {
 		// The encoder emits 0x10, never the draft-03 id: the compat is decode-only.
-		let encoded = encode(7, b"x").unwrap();
+		let encoded = encode(&frame(7, None, b"x")).unwrap();
 		let props_len = encoded[0] as usize;
 		assert_eq!(encoded[1..=props_len][0], PROP_TIMESTAMP as u8);
 	}

@@ -16,7 +16,6 @@
 
 use crate::support;
 use support::AppendNext;
-use support::AtStart;
 
 use std::time::Duration;
 
@@ -50,7 +49,7 @@ async fn round(finish_broadcast: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>)
 	broadcast.announce().unwrap();
 
 	let subscriber = produce_origin(2);
-	let mut options = MockConnectOptions::new("moq-lite-05".parse::<Version>().unwrap());
+	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
 	options.server_publish = Some(publisher.consume());
 	options.client_subscribe = Some(subscriber.clone());
 	let pair: MockPair = connect_mock(options).await;
@@ -93,8 +92,7 @@ async fn round(finish_broadcast: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>)
 
 	// One frame and a textbook clean end, innermost first, with no await in between:
 	// nothing is served until the ending is done.
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), PAYLOAD).unwrap();
+	let group = track.append_next(PAYLOAD).unwrap();
 	group.finish().unwrap();
 	let track = track.finish().unwrap();
 	drop(track);

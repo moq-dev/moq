@@ -48,11 +48,11 @@ fn client(version: &str) -> moq_tokio::Client {
 }
 
 fn write(track: &track::Producer, tag: &str) {
-	let mut group = track
-		.append_group(Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
-		.unwrap();
-	group
-		.write_frame(Timestamp::from_millis(group.start).unwrap(), tag.as_bytes().to_vec())
+	let group = track
+		.append_group(
+			Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			tag.as_bytes().to_vec(),
+		)
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -244,15 +244,26 @@ async fn replacement(version: &str) {
 	write(&first.media, "A:1");
 	assert_eq!(read(&mut subscription).await, "A:1");
 
-	// FETCH cannot fill A's missing group from B, even though B has that group cached.
-	assert!(cold.fetch_group(2, None).await.is_err());
-	assert!(media.fetch_group(2, None).await.is_err());
+	// A fetch past A's live edge never reads B's group, though B has that group cached: on
+	// lite-07 it waits for A's own, as any SUBSCRIBE does, and an older FETCH is refused.
+	let mut cold_fetch = std::pin::pin!(cold.fetch_group(2, None));
+	let mut media_fetch = std::pin::pin!(media.fetch_group(2, None));
+	if version != LITE_07 {
+		assert!(cold_fetch.as_mut().await.is_err());
+		assert!(media_fetch.as_mut().await.is_err());
+	}
 	write(&first.media, "A:2");
 	assert_eq!(
 		read(&mut subscription).await,
 		"A:2",
-		"a refused FETCH leaves A's held reader live"
+		"a past-edge fetch leaves A's held reader live"
 	);
+	if version == LITE_07 {
+		for fetch in [cold_fetch, media_fetch] {
+			let mut group = fetch.await.unwrap();
+			assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"A:2");
+		}
+	}
 	let mut cached = media.fetch_group(0, None).await.unwrap();
 	assert_eq!(cached.read_frame().await.unwrap().unwrap().payload.as_ref(), b"A:0");
 	if let Ok(late) = pinned.track("late")
@@ -319,7 +330,6 @@ macro_rules! versions {
 
 versions! {
 	lite07: "moq-lite-07-wip",
-	lite06: "moq-lite-06",
 	ietf22: "moq-transport-22",
 }
 

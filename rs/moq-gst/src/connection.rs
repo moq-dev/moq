@@ -115,8 +115,14 @@ impl Settings {
 		connect.tls.insecure = Some(self.connect_tls_insecure);
 		connect.backoff.timeout = Some(moq_tokio::cli::Bound::NONE);
 		let mut quic = moq_tokio::quic::Config::default();
-		quic.idle_timeout = self.quic_idle_timeout.map(Into::into);
-		quic.ping_interval = self.quic_ping_interval.map(Into::into);
+		// The properties spell "off" and "derive" as zero, which moq-tokio refuses.
+		quic.idle_timeout = self
+			.quic_idle_timeout
+			.map(|timeout| (!timeout.is_zero()).then_some(timeout).into());
+		quic.ping_interval = self
+			.quic_ping_interval
+			.filter(|interval| !interval.is_zero())
+			.map(Into::into);
 		quic.keylog = self
 			.quic_keylog
 			.then(|| std::env::var_os("SSLKEYLOGFILE").unwrap_or_default().into());

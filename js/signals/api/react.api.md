@@ -2,9 +2,9 @@
 
 ```ts
 import { Getter } from "@moq/signals";
-import { Signal } from "@moq/signals";
+import { Setter } from "@moq/signals";
 
-export function useSignal<T>(signal: Signal<T>): [T, (value: T | ((prev: T) => T)) => void];
+export function useSignal<T>(signal: Getter<T> & Setter<T>): [T, (value: T) => void];
 
 export function useValue<T>(signal: Getter<T>): T;
 ```

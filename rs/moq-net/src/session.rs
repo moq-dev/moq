@@ -236,7 +236,7 @@ pub struct Session {
 /// Two handles are equal when they are clones of the same session.
 impl PartialEq for Session {
 	fn eq(&self, other: &Self) -> bool {
-		self.close.same_channel(&other.close)
+		self.close.is_clone(&other.close)
 	}
 }
 

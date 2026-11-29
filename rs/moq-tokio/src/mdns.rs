@@ -210,7 +210,7 @@ fn proof(secret: &Secret, context: &str, id: &Identity<'_>) -> String {
 
 /// Constant-time equality, for comparing a credential against the expected one
 /// without leaking it byte-by-byte through timing.
-pub fn ct_eq(a: &str, b: &str) -> bool {
+fn ct_eq(a: &str, b: &str) -> bool {
 	rind::constant_time::verify(a.as_bytes(), b.as_bytes()).is_ok()
 }
 
@@ -1241,10 +1241,8 @@ mod tests {
 	async fn daemon_probe() -> (Daemon, mdns_sd::Receiver<mdns_sd::DaemonEvent>) {
 		let daemon = Daemon(ServiceDaemon::new_with_port(0).expect("daemon"));
 		let monitor = daemon.0.monitor().expect("monitor");
-		assert_eq!(
-			daemon.0.status().expect("status").recv_async().await.expect("running"),
-			mdns_sd::DaemonStatus::Running,
-		);
+		let status = daemon.0.status().expect("status").recv_async().await.expect("running");
+		assert!(matches!(status, mdns_sd::DaemonStatus::Running(_)), "{status:?}");
 		(daemon, monitor)
 	}
 
@@ -1317,17 +1315,17 @@ mod tests {
 	async fn daemon_discovery_drop_stops_worker() {
 		let discovery = discovery(unique_app(), None, "cleanup").await.expect("advertise");
 		let monitor = discovery._daemon.0.monitor().expect("monitor");
-		assert_eq!(
-			discovery
-				._daemon
-				.0
-				.status()
-				.expect("status")
-				.recv_async()
-				.await
-				.expect("running"),
-			mdns_sd::DaemonStatus::Running,
-			"successful construction must retain the daemon",
+		let status = discovery
+			._daemon
+			.0
+			.status()
+			.expect("status")
+			.recv_async()
+			.await
+			.expect("running");
+		assert!(
+			matches!(status, mdns_sd::DaemonStatus::Running(_)),
+			"successful construction must retain the daemon: {status:?}",
 		);
 		drop(discovery);
 		stopped(monitor).await;

@@ -26,7 +26,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use bytes::Bytes;
 use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
-use qmux::{Session, Version};
+use qmux::Session;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -142,11 +142,10 @@ impl Tls {
 		// The relay's provider, so the TLS share matches what it pays.
 		let provider = moq_crypto::provider::provider();
 
-		let mut server = rustls::ServerConfig::builder_with_provider(provider.clone())
+		let server = rustls::ServerConfig::builder_with_provider(provider.clone())
 			.with_safe_default_protocol_versions()?
 			.with_no_client_auth()
 			.with_single_cert(vec![cert.clone()], key)?;
-		server.alpn_protocols = vec![Version::QMux02.alpn().as_bytes().to_vec()];
 
 		let mut roots = rustls::RootCertStore::empty();
 		roots.add(cert)?;

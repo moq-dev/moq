@@ -319,7 +319,7 @@ export class Renderer {
 
 			const sub = subscribeMedia(effect, {
 				broadcast: active,
-				track: Catalog.track(track, config),
+				track: Catalog.track(config, track),
 				priority: Catalog.PRIORITY.text,
 				delay: new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max })),
 			});

@@ -149,18 +149,18 @@ class TrackProducer:
         """Serve fetches for groups that are not currently cached."""
         return TrackRequests(self._inner.requests())
 
-    def append_group(self, start: Timestamp) -> GroupProducer:
-        """Start the next group at ``start``; write frames into it, then finish().
+    def append_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
+        """Start the next group with its first frame; write more frames into it, then finish().
 
-        ``start`` is converted to the track's timescale; on a scale-less track it is
-        :meth:`Timestamp.unscaled` at the group's key. A start at or before a group the
-        track holds is refused.
+        The group starts at the frame's ``timestamp``, converted to the track's timescale; on a
+        scale-less track it is :meth:`Timestamp.unscaled` at the group's key. A start at or
+        before a group the track holds is refused.
         """
-        return GroupProducer(self._inner.append_group(start._ffi()))
+        return GroupProducer(self._inner.append_group(Frame(payload, timestamp)._ffi()))
 
-    def create_group(self, start: int) -> GroupProducer:
-        """Create a group with an explicit start."""
-        return GroupProducer(self._inner.create_group(start))
+    def create_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
+        """Create a group at an explicit start, its first frame's ``timestamp``, for sparse or replayed groups."""
+        return GroupProducer(self._inner.create_group(Frame(payload, timestamp)._ffi()))
 
     def skip_groups(self, start: int, end: int) -> None:
         """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
@@ -300,6 +300,8 @@ class Fill:
         """Insert group ``start`` and return a producer for it.
 
         The first group starts at :attr:`start`'s frame, so its frames keep their indices.
+        On a timed track, frame 0 must be stamped at ``start``, the group's name, or its
+        write fails.
         """
         return GroupProducer(self._inner.accept(start))
 
@@ -328,12 +330,19 @@ class TrackRequests(_Stream[Fill]):
     def __init__(self, inner: MoqTrackRequests) -> None:
         self._inner = inner
 
-    async def _next(self) -> Fill:
+    async def _next(self) -> Fill | None:
         return await self.requested_fill()
 
-    async def requested_fill(self) -> Fill:
-        """Wait for the next fill."""
-        return Fill(await self._inner.requested_fill())
+    async def requested_fill(self) -> Fill | None:
+        """Wait for the next fill.
+
+        Raises the abort's error once the track is aborted. ``None`` is for a track no reader
+        can ask a fill of again, which this handler never sees yet: it holds the track open, so
+        a finished or released track keeps asking while readers do. Call :meth:`cancel` to stop
+        serving it.
+        """
+        fill = await self._inner.requested_fill()
+        return None if fill is None else Fill(fill)
 
     def cancel(self) -> None:
         """Cancel current and future fill waits."""
@@ -350,12 +359,14 @@ class BroadcastRequests(_Stream[TrackRequest]):
     def __init__(self, inner: MoqBroadcastRequests) -> None:
         self._inner = inner
 
-    async def _next(self) -> TrackRequest:
+    async def _next(self) -> TrackRequest | None:
         return await self.requested_track()
 
-    async def requested_track(self) -> TrackRequest:
-        """Await the next track a subscriber requested but that isn't published yet."""
-        return TrackRequest(await self._inner.requested_track())
+    async def requested_track(self) -> TrackRequest | None:
+        """Await the next track a subscriber requested but that isn't published yet,
+        or ``None`` once the broadcast closes."""
+        request = await self._inner.requested_track()
+        return None if request is None else TrackRequest(request)
 
     def datagrams(self) -> DatagramRequests:
         """Serve on-demand datagram tracks through their own request queue."""

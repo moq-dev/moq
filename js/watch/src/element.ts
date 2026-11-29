@@ -138,7 +138,7 @@ function parseEcho(value: string | null): string | undefined {
 	}
 }
 
-/** Parse the element's catalog-format attribute, refusing unknown formats. */
+/** Parse the element's catalog-format attribute, refusing unknown formats. @internal Exported for its test. */
 export function parseCatalogFormat(value: string | null): CatalogFormat | undefined {
 	if (value === null) return undefined;
 	const format = CATALOG_FORMATS.find((format) => format === value);
@@ -727,11 +727,12 @@ export default class MoqWatch extends HTMLElement {
 	}
 
 	/**
-	 * The active catalog. Assign directly when `catalogFormat` is `"manual"`;
-	 * for `"hang"` and `"msf"` this is overwritten by the fetch loop.
+	 * The catalog to play when `catalogFormat` is `"manual"`, as assigned; other formats ignore it.
+	 * The catalog actually played, fetched or manual and minus what this player cannot use, is
+	 * `broadcast.out.catalog`.
 	 */
 	get catalog(): Catalog.Root | undefined {
-		return this.broadcast.out.catalog.peek();
+		return this.#catalog.peek();
 	}
 
 	set catalog(value: Catalog.Root | undefined) {
