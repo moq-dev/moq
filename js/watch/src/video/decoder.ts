@@ -164,6 +164,12 @@ export class Decoder {
 	// The rendition on screen, held so we can cancel it when the selected one is ready.
 	#active = new Signal<Rendition | undefined>(undefined);
 	#selection = new Signal<Selection>({ kind: "none" });
+	/**
+	 * Whether a fatal failure is latched on the selected source, which shows nothing until another is
+	 * selected. Unlike `out.error`, never an outgoing rendition's.
+	 * @internal
+	 */
+	readonly failed: Getter<boolean> = new Derived([this.#selection], (selection) => selection.kind === "failed");
 	// The active track's arrival estimate from its container consumer.
 	#spread = new Signal<Duration | undefined>(undefined);
 	// The path of the media the last rendition read, and its identity. Every handle to one identity

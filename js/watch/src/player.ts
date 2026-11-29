@@ -287,7 +287,7 @@ export class Player {
 				effect.get(this.#videoEnabled) &&
 				effect.get(videoSource.out.config) !== undefined &&
 				!effect.get(this.video.out.ended) &&
-				!effect.get(this.video.out.error);
+				!effect.get(this.video.failed);
 			this.sync.video.set(video);
 		});
 

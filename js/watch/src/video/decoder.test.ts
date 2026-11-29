@@ -864,9 +864,11 @@ it("releases a failed video subscription and recovers only on a new source", asy
 		const before = close.mock.calls.length;
 		const resets = reset.mock.calls.length;
 		const failure = new DOMException("invalid encoded video", "EncodingError");
+		expect(playback.decoder.failed.peek()).toBe(false);
 		playback.fail(failure);
 		await microtasks();
 		expect(playback.decoder.out.error.peek()).toBe(failure);
+		expect(playback.decoder.failed.peek()).toBe(true);
 		expect(close.mock.calls.length).toBeGreaterThan(before);
 		// Video's arrivals stop holding the shared clock.
 		expect(reset.mock.calls.length).toBeGreaterThan(resets);
@@ -878,6 +880,7 @@ it("releases a failed video subscription and recovers only on a new source", asy
 		playback.republish();
 		await microtasks();
 		expect(playback.decoder.out.error.peek()).toBeUndefined();
+		expect(playback.decoder.failed.peek()).toBe(false);
 	} finally {
 		playback.close();
 		close.mockRestore();

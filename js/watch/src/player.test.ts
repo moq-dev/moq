@@ -241,7 +241,8 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 	}
 });
 
-test("Player stops placing its group's playhead once its video decoder fails", async () => {
+// The decoder latching a failure is covered in video/decoder.test.ts; the player reads `failed`.
+test("Player keeps placing its group's playhead through an outgoing rendition's error", async () => {
 	using _decoders = stubSupport({ video: () => true, audio: () => true });
 	const catalog = {
 		video: {
@@ -262,14 +263,17 @@ test("Player stops placing its group's playhead once its video decoder fails", a
 		video: { visible: "always" },
 	});
 	try {
-		while (player.video.source.out.config.peek() === undefined) await flush();
+		for (let i = 0; i < 100 && player.video.source.out.config.peek() === undefined; i++) {
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+		expect(player.video.source.out.config.peek()).toBeDefined();
 		await flush();
 		expect(player.sync.video.peek()).toBe(true);
 
-		// A fatal decode error, which the decoder latches until another source is selected.
+		// An outgoing rendition's error, which the selected one playing clears: video still shows.
 		(player.video.out.error as Signal<Error | undefined>).set(new DOMException("invalid", "EncodingError"));
 		await flush();
-		expect(player.sync.video.peek()).toBe(false);
+		expect(player.sync.video.peek()).toBe(true);
 	} finally {
 		player.close();
 	}
