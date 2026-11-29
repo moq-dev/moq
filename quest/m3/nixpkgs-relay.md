@@ -34,6 +34,10 @@ before it is submitted, with an `Assisted-by:` commit trailer naming the tool
 and model (`CONTRIBUTING.md`, "Automation/AI policy"). That is why the
 maintainer opens the PR rather than an agent.
 
+Decided 2026-11-29 (maintainer): ✅ start only after the `0.22.0` cut, so
+nixpkgs first packages a `moq-relay` 0.22 release rather than the pre-cut line.
+The CLI inherits this through its `Required` on this quest.
+
 Two stages, each its own PR here:
 
 1. Prepare. Use the existing kixelated/nixpkgs fork (it exists as of
@@ -58,6 +62,10 @@ Two stages, each its own PR here:
 The nixpkgs `moq` attribute is an unrelated Go mocking tool
 ([matryer/moq](https://github.com/matryer/moq)), which only matters for the
 CLI.
+
+## Required
+
+- [Cut and publish the prepared breaking release](/quest/m3/release/cut.md) - nixpkgs packages a `moq-relay` 0.22 tag, not the pre-cut line
 
 ## Related
 
