@@ -8,6 +8,8 @@ first output drops no frame that an export given the rate from the start would k
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 [moq-dev/moq#9636](https://github.com/moq-dev/moq/pull/9636) sends audio ahead in a padded
 multiplex as far as its decoder buffer fills at the multiplex rate (`audio_reach` in
 `rs/moq-mux/src/container/ts/export.rs`), within half the delay. A rate learned mid-stream grows
@@ -27,5 +29,19 @@ since only one second had passed when the rate arrived. Check that hypothesis fi
 bounding growth by the spare less the PES span that `Track::pack_start` gives at the delay.
 Reproduce it with a `paced_export` sweep over the `ffmpeg_*.ts` fixtures.
 
-This quest does not gate 0.22.0. It stays in m1 only while #9839 holds its claim; once that claim
-ends, move it to m3 with `quest mv`.
+Also found by the retroactive review of
+[moq-dev/moq#9636](https://github.com/moq-dev/moq/pull/9636) (the fixing PR lists it under
+`## Caused by`, with a regression test):
+
+- **The rate handoff is judged on decode time, not on the wire.** `lead_tables`
+  (`rs/moq-mux/src/container/ts/export.rs:3743-3747`) clears the switch once the unit leading the
+  new tables decodes past `rate_from` (newest old-keyed audio decode plus twice the growth plus
+  `PCR_INTERVAL`, `export.rs:2831`), but the schedule sends those tables at that unit's placement
+  (`schedule.rs:2185`). A keyframe 300 ms after the newest old-keyed audio with 500 ms of video
+  send-ahead puts the slower rate in force about 200 ms before audio sent 100 ms ahead is due, so
+  that audio misses its deadline. Gate the handoff on the leading unit's send slot against the
+  newest old-keyed audio's slot, or apply the Tables rate only once every PID's old-keyed units
+  are placed. Caused by [moq-dev/moq#9636](https://github.com/moq-dev/moq/pull/9636) (found by
+  reviewer).
+
+This quest does not gate 0.22.0.

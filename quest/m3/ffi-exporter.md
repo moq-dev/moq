@@ -145,13 +145,27 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     override of the library (a checkout builds from source instead), the
     `x86_64-apple-ios` simulator library (Intel Macs; the source build still
     maps it), and the `.sha256` release assets (`release.json` pins them).
-    Floors are Flutter's defaults, Android 24, iOS 13.0, and macOS 10.15, and
-    the Dart SDK stays at 3.10. List the changes in `moq_ffi`'s `MIGRATE.md`.
+    Floors are not Flutter's defaults: the build carries moq's Android API 26
+    (MediaCodec, checked today in `dart/moq_ffi/hook/build.dart`) and iOS 16.0
+    (the `IPHONEOS_DEPLOYMENT_TARGET` `release-ffi.yml` sets to avoid
+    `___chkstk_darwin` link errors) into rust2's pub builder and hook, the
+    Android check moving into the hook. Lower the iOS floor only after the
+    package links and runs at the lower target. macOS stays 10.15 and the Dart
+    SDK 3.10 (found re-reviewing
+    [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)). List the
+    changes in `moq_ffi`'s `MIGRATE.md`.
   - Decided 2026-11-25 (maintainer, /quest-run): ✅ `moq_ffi` accepts rust2's
     pub package as it is, losing these three, as for Python and Swift, so a
     pin bump stays a re-init and every binding ships one way (rejected:
     adding `x86_64-apple-ios` to rust2's builder; keeping moq's own hook
     beside the export's).
+  - The first exporter release has no API history: rust2's builder loads
+    `api.json` from the newest earlier `moq-ffi-v*` release, even across a
+    breaking bump, and stops when it is missing, and no UniFFI-era release
+    attached one. Before the first exporter release, attach to the latest
+    UniFFI-era `moq-ffi-v*` release the `api.json` an export of that tag
+    writes, so later releases keep the baseline check (found re-reviewing
+    [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)).
   - [Dart on iOS](/quest/m4/dart-ios.md)'s verdict then applies to rust2's
     package: dropping the iOS targets, if it comes to that, is a change in
     rust2's builder rather than in `release-dart-ffi.yml`.
@@ -223,7 +237,13 @@ generated layer is public API in most languages, counted 2026-11-16.
 So "wrapper APIs do not change" in the bullets above, carried over from the
 abandoned fork plan, is a property to measure, not assume: the switch's PR diffs each
 language's public API (`sh/api-diff`) and its Impact section lists every
-rename for the packages' `MIGRATE.md`. Reshapes that outlive the generator
+rename for the packages' `MIGRATE.md`. `sh/api-diff/ffi.sh` itself needs
+migrating in the switch PR: it downloads the Dart release's
+`*-x86_64-unknown-linux-gnu-libmoq_ffi.so` and runs `uniffi-bindgen-cpp` on
+both sides, and the switch deletes that asset and moq-ffi's UniFFI metadata.
+The switch diffs once against the last UniFFI binding surfaces, and later
+releases diff the exporter's API records (found re-reviewing
+[moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)). Reshapes that outlive the generator
 land before the cut instead: the open-set rule in `rs/moq-ffi/AGENTS.md`
 (selector objects, `Unknown` variants, and a null `max_age` for no limit) and
 the group rename; the switch keeps those shapes. The audit's other binding findings were not picked: the `Moq`
