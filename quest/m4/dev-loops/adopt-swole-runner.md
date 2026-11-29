@@ -26,10 +26,11 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- kixel-ai/swole: merge `swole test` ([kixel-ai/swole#56](https://github.com/kixel-ai/swole/pull/56)) and fast-linker `rustflags` merging ([kixel-ai/swole#61](https://github.com/kixel-ai/swole/pull/61)); check both PRs and the `swole` input in `flake.lock`
-- kixel-ai/quest: ship content-addressed `quest run` task caching for the polyglot checks ([kixel-ai/quest's CI epic](https://github.com/kixel-ai/quest/blob/main/quest/m0/ci/README.md)); check that epic and the `quest` input in `flake.lock`
+- kixel-ai/swole: merge fast-linker `rustflags` merging ([kixel-ai/swole#61](https://github.com/kixel-ai/swole/pull/61)), which unblocks item 1 alone; check the PR and the `swole` input in `flake.lock`
+- kixel-ai/swole: merge `swole test` ([kixel-ai/swole#56](https://github.com/kixel-ai/swole/pull/56)) and its cross-host test-result cache ([swole's `quest/m1/test/mbx-cache.md`](https://github.com/kixel-ai/swole/blob/main/quest/m1/test/mbx-cache.md)), which item 2 needs before nextest leaves, since without the cache another host reruns every passing batch; check that quest is gone from swole's tree and the `swole` input in `flake.lock`
+- kixel-ai/quest: ship cross-host task-result sharing ([kixel-ai/quest's `quest/m0/ci/task-cache-remote.md`](https://github.com/kixel-ai/quest/blob/main/quest/m0/ci/task-cache-remote.md), in [its CI epic](https://github.com/kixel-ai/quest/blob/main/quest/m0/ci/README.md)) for item 3's checks to reuse passes across hosts; local per-host task caching and per-crate digests already ship in the pinned `quest`, so item 3 can start on them; check that quest and the `quest` input in `flake.lock`
 
 ## Related
 
 - [Single cdylib FFI dev build and consolidated Rust integration test binaries](/quest/m4/dev-loops/ffi-and-test-linking.md) - reduces link count before `mold`/`lld` speeds up each link
-- [Incremental JS/TS builds, parallel local checks, and cached TypeDoc API checks](/quest/m4/dev-loops/js-incremental.md) - immediate `moq`-side JS speedup that feeds into `swole`'s shared JS/TS support
+- [Incremental JS/TS builds, parallel local checks, and cached TypeDoc API checks](/quest/m4/dev-loops/js-incremental.md) - immediate `moq`-side JS speedup that feeds into `kixel-ai/quest`'s shared cached checks

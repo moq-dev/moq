@@ -17,7 +17,8 @@ Guidance for the implementer, to confirm against the tree once #9854 lands:
 - **Retained heap.** swole reports `retained_bytes` per call: what the second call allocated less what it freed. Shape each bench so the call leaves behind exactly what the old measure counted, and declare `items` (or `bytes`) so swole divides it per unit:
   - `viewers` gains a `viewer_departed` bench: setup warms each broadcast, the call joins and leaves `viewers` viewers, and `items = viewers`, so retained bytes per item is the heap a departed viewer leaves.
   - `backing` restores its eviction cases: the call receives, evicts, and flushes `crossbeam_epoch` (`crossbeam_epoch::pin().flush()` until deferred frees run) before returning, so deferred frees don't read as retained.
-  - qmux `receive`, kio `task_capacity`, and moq-quic `receive_bursts` measure what the call keeps, with throughput declared per stream, task, or burst as the old tables did.
+  - qmux `receive` reports live heap bytes per session and moq-quic `receive_bursts` its `kept_b`: the server's heap growth per stream from a cold connection to the end of its first burst. Since swole counts the second call, set up a fresh cold connection per call (a by-value input) rather than measuring a warmed round, which can read zero when the first burst is what retained. Keep their existing timed workloads beside these.
+  - kio `task_capacity` measures what the call keeps, per task as its old table did.
 - **Worker counters.** Declare `swole::Counter` statics (`TURNS`, `PASSES`, `ENTERS`, `RX_DATAGRAMS`, names in `[a-z0-9_]` up to 28 bytes) and add each delta in `request_reply::rounds`, such as `TURNS.add(after.turns - before.turns)`, deleting the `eprintln!`.
 - Verify each restored measure moves when it should: revert the fix it guards (such as the 2 KiB frame copy `backing` checks) and confirm `retained_bytes` grows, then restore it.
 
