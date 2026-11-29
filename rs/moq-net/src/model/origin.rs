@@ -10441,7 +10441,7 @@ mod tests {
 			let subscriber = track.subscribe(None);
 			let consumer = track.consume();
 			track
-				.create_group(crate::group::Info { start: 0 })
+				.create_empty(crate::group::Info { start: 0 })
 				.unwrap()
 				.finish()
 				.unwrap();
