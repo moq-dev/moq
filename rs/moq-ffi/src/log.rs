@@ -5,6 +5,9 @@ use tracing::Level;
 
 /// Initialize logging with a level string: "error", "warn", "info", "debug", "trace", or "".
 ///
+/// A set `RUST_LOG` overrides it with levels and `target=level` directives; anything else
+/// in it is an error.
+///
 /// Returns an error if called more than once.
 #[uniffi::export]
 pub fn moq_log_level(level: String) -> Result<(), MoqError> {

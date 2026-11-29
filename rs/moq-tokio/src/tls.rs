@@ -745,7 +745,7 @@ impl<T: ?Sized + Send + Sync + 'static> ReloadState<T> {
 struct Reloading<T: ?Sized + Send + Sync + 'static> {
 	state: Arc<ReloadState<T>>,
 	// Holds the OS watcher alive for exactly as long as the TLS config.
-	_watcher: notify::RecommendedWatcher,
+	_watcher: crate::util::Watcher,
 }
 
 impl<T: ?Sized + Send + Sync + 'static> Reloading<T> {
@@ -763,9 +763,10 @@ impl<T: ?Sized + Send + Sync + 'static> Reloading<T> {
 		});
 
 		let reload = state.clone();
-		let watcher =
-			crate::watch::callback(paths, move || reload.reload()).map_err(|err| Error::Watch(err.to_string()))?;
-		state.resync();
+		let watcher = crate::util::watch(paths, move || reload.reload()).map_err(Error::Watch)?;
+		if cfg!(feature = "watch") {
+			state.resync();
+		}
 
 		Ok(Self {
 			state,
@@ -2123,6 +2124,7 @@ mod tests {
 		assert!(owner.upgrade().is_none(), "the final config releases the reload owner");
 	}
 
+	#[cfg(feature = "watch")]
 	#[tokio::test]
 	async fn shared_identity_keeps_a_valid_snapshot_through_rotation() {
 		let dir = tempfile::tempdir().unwrap();
@@ -2187,6 +2189,7 @@ mod tests {
 	}
 
 	/// Outside a runtime, file-backed certificates still reload, on the fallback runtime.
+	#[cfg(feature = "watch")]
 	#[test]
 	fn loading_outside_a_runtime_watches_on_the_fallback() {
 		let dir = tempfile::tempdir().unwrap();
@@ -2216,6 +2219,7 @@ mod tests {
 		.expect("file-backed certificates reload on the fallback runtime");
 	}
 
+	#[cfg(feature = "watch")]
 	#[tokio::test]
 	async fn an_unwatchable_identity_refuses_startup() {
 		let dir = tempfile::tempdir().unwrap();
@@ -2284,6 +2288,7 @@ mod tests {
 	use super::*;
 	use rustls::client::danger::ServerCertVerifier;
 	use rustls::pki_types::ServerName;
+	#[cfg(feature = "watch")]
 	use rustls::server::danger::ClientCertVerifier;
 
 	fn self_signed() -> CertificateDer<'static> {
@@ -2443,6 +2448,7 @@ mod tests {
 	/// keeps its task, an OS directory watch, and the certificate keys alive for the
 	/// rest of the process. The `Arc` is the observable half: while the task lives it
 	/// holds one, so a `Weak` that still upgrades is a watcher that never stopped.
+	#[cfg(feature = "watch")]
 	#[tokio::test]
 	async fn dropping_the_reload_guard_stops_the_watcher() {
 		let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
@@ -3066,6 +3072,7 @@ mod tests {
 		(cert, key)
 	}
 
+	#[cfg(feature = "watch")]
 	#[test]
 	fn client_certificate_reloads_for_new_handshakes() {
 		// A dedicated directory, not `/tmp`: see `reloadable_client_roots_disable_server_resumption`.
@@ -3189,6 +3196,7 @@ mod tests {
 		assert!(handshake_kinds(reloadable_client, reloadable).is_err());
 	}
 
+	#[cfg(feature = "watch")]
 	#[test]
 	fn custom_roots_reload_for_new_client_and_server_handshakes() {
 		let (ca_a, server_a, _, client_a, _) = signed_certificates();
@@ -3440,7 +3448,7 @@ impl rustls::server::ResolvesServerCert for ServeCerts {
 
 /// Holds the certificate reload watcher for as long as the listener that spawned it.
 ///
-/// The watcher parks in [`crate::watch::Files::changed`] and never returns on
+/// The watcher parks in `watch::Files::changed` and never returns on
 /// its own, so a listener that goes away without this leaves the task, the keys it
 /// holds, and an OS directory watch behind. An embedder that builds listeners
 /// repeatedly in one process would accumulate all three.
@@ -3464,6 +3472,7 @@ impl Reload {
 	/// The task runs on the caller's Tokio runtime, else the fallback, which must
 	/// outlive the listeners: a reload watcher that dies with a temporary runtime
 	/// would stop rotation silently.
+	#[cfg(feature = "watch")]
 	pub(crate) fn spawn(certs: Arc<ServeCerts>, config: Listen) -> Result<Self> {
 		let paths: Vec<PathBuf> = config.cert.iter().chain(config.key.iter()).cloned().collect();
 		if paths.is_empty() {
@@ -3486,6 +3495,12 @@ impl Reload {
 			)))),
 		})
 	}
+
+	/// Without the `watch` feature the certificates are read once, so there is nothing to hold.
+	#[cfg(not(feature = "watch"))]
+	pub(crate) fn spawn(_certs: Arc<ServeCerts>, _config: Listen) -> Result<Self> {
+		Ok(Self { _task: None })
+	}
 }
 
 /// Reload the certificates every time `watcher` reports a change.
@@ -3493,6 +3508,7 @@ impl Reload {
 /// Reacting to the filesystem means cert-manager, Kubernetes secret mounts, and
 /// `mv`-into-place rotate certs with no external signal. [`Reload::spawn`] owns
 /// registering the watch and is the only caller.
+#[cfg(feature = "watch")]
 async fn reload_certs(mut watcher: crate::watch::Files, certs: Arc<ServeCerts>, tls_config: Listen) {
 	loop {
 		watcher.changed().await;

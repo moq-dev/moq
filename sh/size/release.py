@@ -4,6 +4,8 @@ import datetime as dt
 import json
 import re
 import subprocess
+import sys
+import zlib
 from pathlib import Path
 
 # Each pattern must yield a shipping file, so a renamed or skipped release job fails loudly.
@@ -23,12 +25,14 @@ ARTIFACTS = [
 # What a consumer downloads: archives, packages and the Go mirror's staticlibs.
 # Bare binaries, .deb and .rpm repeat the archives; Go's .so and .dll ship inside the packages.
 SHIPPING = (".tar.gz", ".zip", ".whl", ".aar", ".jar", ".a", ".lib")
+# moq-ffi's shared library for every target, deflated as the jar, AAR and wheel store it, so
+# one target's growth shows apart from the package that bundles several.
+NATIVE = (".so", ".dylib", ".dll")
 VERSION = re.compile(r"[-_]v?\d+\.\d+\.\d+")
 
 
 def download(run, root):
-    native = [f"default-lib-{target}" for target in sorted(GO_TARGETS)]
-    patterns = [arg for pattern in [*ARTIFACTS, *native] for arg in ("--pattern", pattern)]
+    patterns = [arg for pattern in [*ARTIFACTS, "default-lib-*"] for arg in ("--pattern", pattern)]
     subprocess.run(["gh", "run", "download", str(run), "--dir", str(root), *patterns], check=True)
 
 
@@ -61,7 +65,17 @@ def sizes(root):
             found = True
         if not found:
             raise ValueError(f"no shipping files for {pattern} under {root}")
+    natives = sorted(path for path in Path(root).glob("default-lib-*/**/*") if path.name.endswith(NATIVE))
+    if not natives:
+        raise ValueError(f"no moq-ffi shared libraries under {root}")
+    for path in natives:
+        result[f"release/{path.relative_to(root).parts[0]}/{path.name}.deflated"] = deflated(path)
     return result
+
+
+def deflated(path):
+    """Bytes of `path` deflated at zlib's default level, which zip packages use."""
+    return len(zlib.compress(Path(path).read_bytes()))
 
 
 def seconds(run):
@@ -90,3 +104,9 @@ def seconds(run):
                 for step in steps
             )
     return result
+
+
+if __name__ == "__main__":
+    # `release.py LIBRARY...` reports each library's raw and deflated bytes.
+    for arg in sys.argv[1:]:
+        print(f"{Path(arg).stat().st_size:>12} {deflated(arg):>12}  {arg}")

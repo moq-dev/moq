@@ -340,6 +340,7 @@ async fn cert_sources_test() {
 
 /// Rotate the certificate files under a running listener and assert the served
 /// set follows, without the listener being rebuilt.
+#[cfg(feature = "watch")]
 async fn reload_test() {
 	let logs = crate::Logs::capture();
 	let dir = tempfile::tempdir().expect("tempdir");
@@ -1084,6 +1085,7 @@ async fn quic_cert_sources() {
 	cert_sources_test().await;
 }
 
+#[cfg(feature = "watch")]
 #[tokio::test]
 async fn quic_cert_reload() {
 	reload_test().await;

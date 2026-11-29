@@ -23,7 +23,7 @@ impl Deprecated {
 
 	/// Fold another section's findings in, so one message covers the whole config.
 	///
-	/// A finding already present is kept once: without a file, [`crate::cli::Merge`]
+	/// A finding already present is kept once: without a file, `cli::Merge`
 	/// hands back `parsed` as-is, so collecting from both it and the result sees
 	/// the same hidden fields twice.
 	pub fn extend(&mut self, other: Deprecated) {

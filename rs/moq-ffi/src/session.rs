@@ -79,7 +79,7 @@ pub struct MoqClientTls {
 	/// Skip certificate verification. Local development only.
 	#[uniffi(default = false)]
 	pub insecure: bool,
-	/// PEM root certificate files to trust instead of the platform roots.
+	/// PEM root certificate files to trust instead of the platform roots, read once by `MoqClient::new`.
 	#[uniffi(default = [])]
 	pub roots: Vec<String>,
 	/// Whether to also trust the platform roots. Null trusts them only when `roots` is empty.
@@ -92,7 +92,8 @@ pub struct MoqClientTls {
 	/// disabling verification.
 	#[uniffi(default = [])]
 	pub fingerprints: Vec<String>,
-	/// PEM certificate chain to present when the relay requires mTLS. Pair with `key`.
+	/// PEM certificate chain file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `key`.
 	#[uniffi(default = None)]
 	pub cert: Option<String>,
 	/// PEM private key to present when the relay requires mTLS. Pair with `cert`.

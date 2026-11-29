@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use serde_with::DisplayFromStr;
 use tracing::Level;
 use tracing::level_filters::LevelFilter;
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -46,22 +45,13 @@ impl Log {
 
 	/// Install this as the process-wide tracing subscriber.
 	///
-	/// `RUST_LOG` overrides the configured level. Logs go to stderr, or to
+	/// `RUST_LOG` overrides the configured level. Without the `env-filter` feature it
+	/// takes only levels and `target=level` directives, and errors on anything else.
+	/// Logs go to stderr, or to
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
 	pub fn init(&self) -> crate::Result<()> {
-		let filter = EnvFilter::builder()
-			.with_default_directive(self.level().into()) // Default to our -q/-v args
-			.from_env_lossy() // Allow overriding with RUST_LOG
-			.add_directive("h2=warn".parse()?)
-			.add_directive("moq_quic=info".parse()?)
-			.add_directive("moq_tokio::quic::driver=info".parse()?)
-			.add_directive("tungstenite=info".parse()?)
-			.add_directive("rustls=info".parse()?)
-			.add_directive("tracing::span=off".parse()?)
-			.add_directive("tracing::span::active=off".parse()?)
-			.add_directive("tokio=info".parse()?)
-			.add_directive("runtime=info".parse()?);
+		let filter = self.filter()?;
 
 		let registry = tracing_subscriber::registry();
 
@@ -89,7 +79,46 @@ impl Log {
 
 		Ok(())
 	}
+
+	/// `RUST_LOG`, else the configured level, under [`CAPS`].
+	#[cfg(feature = "env-filter")]
+	fn filter(&self) -> crate::Result<tracing_subscriber::EnvFilter> {
+		let mut filter = tracing_subscriber::EnvFilter::builder()
+			.with_default_directive(self.level().into())
+			.from_env_lossy();
+		for (target, level) in CAPS {
+			filter = filter.add_directive(format!("{target}={level}").parse()?);
+		}
+		Ok(filter)
+	}
+
+	/// `RUST_LOG`, else the configured level, under [`CAPS`].
+	#[cfg(not(feature = "env-filter"))]
+	fn filter(&self) -> crate::Result<tracing_subscriber::filter::Targets> {
+		use tracing_subscriber::filter::Targets;
+
+		let targets = match std::env::var("RUST_LOG") {
+			Ok(env) if !env.is_empty() => env.parse::<Targets>()?,
+			_ => Targets::new().with_default(self.level()),
+		};
+		Ok(CAPS
+			.into_iter()
+			.fold(targets, |targets, (target, level)| targets.with_target(target, level)))
+	}
 }
+
+/// Levels for noisy targets that apply whatever the configured level or `RUST_LOG` says.
+const CAPS: [(&str, LevelFilter); 9] = [
+	("h2", LevelFilter::WARN),
+	("moq_quic", LevelFilter::INFO),
+	("moq_tokio::quic::driver", LevelFilter::INFO),
+	("tungstenite", LevelFilter::INFO),
+	("rustls", LevelFilter::INFO),
+	("tracing::span", LevelFilter::OFF),
+	("tracing::span::active", LevelFilter::OFF),
+	("tokio", LevelFilter::INFO),
+	("runtime", LevelFilter::INFO),
+];
 
 /// A URL rendered without its credentials, for logging.
 ///

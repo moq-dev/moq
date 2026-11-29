@@ -28,6 +28,14 @@ test-support = ["kio/sim", "moq-quic/sim", "moq-net/test-support"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
 # extension: moq-relay's door for its own links, not a setting. Hidden from the docs.
 relay = ["moq-net/relay"]
+# Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
+# it, those files are read once at startup.
+watch = ["dep:notify"]
+# Merge a TOML config file under the command line and environment: `cli::Merge`.
+toml = ["dep:toml"]
+# Accept span and field directives in `RUST_LOG`, which need a regex engine. Without it,
+# `Log::init` takes only levels per target.
+env-filter = ["tracing-subscriber/env-filter"]
 
 [dependencies]
 bytes = "1"
@@ -50,7 +58,7 @@ moq-net = { workspace = true, features = ["async"] }
 # The QUIC state machine `quic::driver` drives; rind supplies its cryptography.
 moq-quic = { workspace = true, features = ["_quiesce"] }
 moq-sock = { workspace = true }
-notify = "8"
+notify = { version = "8", optional = true }
 qmux = { workspace = true }
 rand = "0.10.1"
 rcgen = { workspace = true }
@@ -73,9 +81,9 @@ tokio = { workspace = true, features = ["full"] }
 tokio-rustls = { workspace = true }
 # The WebSocket upgrade's HTTP handshake; qmux runs the frames after it.
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
-toml = { workspace = true }
+toml = { workspace = true, optional = true }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = "0.3"
 url = { version = "2", features = ["serde"] }
 usage-rs = { workspace = true, features = ["config"] }
 web-transport-proto = { workspace = true }
