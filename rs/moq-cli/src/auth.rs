@@ -911,6 +911,8 @@ impl Output {
 			use std::os::unix::fs::PermissionsExt;
 			file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
 		}
+		#[cfg(not(unix))]
+		let _ = self.secret;
 		file.set_len(0)?;
 		io::Write::write_all(&mut file, encoded.as_bytes()).context("failed to write key")
 	}
