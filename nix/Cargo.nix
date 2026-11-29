@@ -16303,6 +16303,10 @@ rec {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
+            features = [
+              "env-filter"
+              "watch"
+            ];
           }
           {
             name = "moq-video";
@@ -17969,6 +17973,11 @@ rec {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
+            features = [
+              "env-filter"
+              "toml"
+              "watch"
+            ];
           }
           {
             name = "procfs";
@@ -18095,6 +18104,10 @@ rec {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
+            features = [
+              "env-filter"
+              "watch"
+            ];
           }
           {
             name = "moq-video";
@@ -18278,6 +18291,11 @@ rec {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
+            features = [
+              "env-filter"
+              "toml"
+              "watch"
+            ];
           }
           {
             name = "moq-transcode";
@@ -18957,6 +18975,7 @@ rec {
           {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
+            features = [ "env-filter" ];
           }
           {
             name = "url";
@@ -20473,7 +20492,12 @@ rec {
             name = "moq-tokio";
             packageId = "moq-tokio";
             usesDefaultFeatures = false;
-            features = [ "relay" ];
+            features = [
+              "env-filter"
+              "relay"
+              "toml"
+              "watch"
+            ];
           }
           {
             name = "moq-uring";
@@ -21521,6 +21545,7 @@ rec {
           {
             name = "notify";
             packageId = "notify";
+            optional = true;
           }
           {
             name = "qmux";
@@ -21624,6 +21649,7 @@ rec {
           {
             name = "toml";
             packageId = "toml 1.2.1+spec-1.1.0";
+            optional = true;
           }
           {
             name = "tracing";
@@ -21637,7 +21663,6 @@ rec {
           {
             name = "tracing-subscriber";
             packageId = "tracing-subscriber";
-            features = [ "env-filter" ];
           }
           {
             name = "url";
@@ -21773,6 +21798,12 @@ rec {
           }
         ];
         features = {
+          "default" = [
+            "env-filter"
+            "toml"
+            "watch"
+          ];
+          "env-filter" = [ "tracing-subscriber/env-filter" ];
           "jemalloc" = [
             "dep:tikv-jemallocator"
             "dep:tikv-jemalloc-ctl"
@@ -21783,11 +21814,17 @@ rec {
             "moq-quic/sim"
             "moq-net/test-support"
           ];
+          "toml" = [ "dep:toml" ];
+          "watch" = [ "dep:notify" ];
         };
         resolvedDefaultFeatures = [
+          "default"
+          "env-filter"
           "jemalloc"
           "relay"
           "test-support"
+          "toml"
+          "watch"
         ];
       };
       "moq-transcode" = rec {

@@ -578,6 +578,12 @@ package-nfpm *args:
 package-ffi *args:
     rs/moq-ffi/build.sh "$@"
 
+# Report the raw and deflated bytes of moq-ffi's release libraries for each target (default:
+# the host), which Nightly tracks per target. Run it before and after a change that may grow them.
+[positional-arguments]
+ffi-size *targets:
+    sh/size/ffi.sh "$@"
+
 # Build and package libmoq.
 [positional-arguments]
 package-libmoq *args:
