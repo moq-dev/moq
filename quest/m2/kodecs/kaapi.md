@@ -19,7 +19,7 @@ Agent decisions (2026-11-29, /quest-plan):
   hosts ([kodecs repository](/quest/m2/kodecs/repo.md)). So does the
   2026-11-08 follow-up in [VA-API renderer tests](/quest/m4/vaapi-render-tests.md)
   that marks `rs/moq-vaapi`'s early-returning tests `#[ignore]`: carry it into
-  kodecs's quest tree and remove it there, leaving that quest to moq-video's
+  kodecs's quest tree and remove it from `vaapi-render-tests.md`, leaving that quest to moq-video's
   renderer and backend tests and moq-transcode's.
 - [shrink-bindgen](/quest/m4/shrink-bindgen.md) and the
   [vendor sync's vaapi child](/quest/m3/vendor-sync/vaapi.md) move to
