@@ -1,8 +1,8 @@
-# [M] Reduce ACK packet count with configurable max_ack_delay, tail-room piggybacking, and PTO STREAM duplication
+# [M] Reduce ACK packet count with configurable max_ack_delay and tail-room piggybacking
 
 ## Goal
 
-`moq-quic` emits far fewer standalone ACK packets without regressing tail-loss latency: `max_ack_delay` (default 50 ms) and `ack_eliciting_threshold` (default 1) are configurable without the 25 ms clamp, ACKs reserve tail room to piggyback onto outgoing `STREAM` packets once `max_ack_delay / 2` has elapsed (sending a dedicated ACK at `max_ack_delay`, and immediately on loss or ECN CE), `SendBuffer::fit` uses the exact length varint size instead of subtracting 8 bytes, ACK delay uses `self.arrival` rather than loop `now`, and PTO probes duplicate the oldest in-flight `STREAM` data instead of falling back to `PING`.
+`moq-quic` emits far fewer standalone ACK packets without regressing tail-loss latency: `max_ack_delay` (default 50 ms) and `ack_eliciting_threshold` (default 1) are configurable without the 25 ms clamp, ACKs reserve tail room to piggyback onto outgoing `STREAM` packets once `max_ack_delay / 2` has elapsed (sending a dedicated ACK at `max_ack_delay`, and immediately on loss or ECN CE), `SendBuffer::fit` uses the exact length varint size instead of subtracting 8 bytes, and ACK delay uses `self.arrival` rather than loop `now`. PTO probes already re-send the oldest in-flight `STREAM` data instead of falling back to `PING` ([moq-dev/moq#9453](https://github.com/moq-dev/moq/pull/9453)), so a longer `max_ack_delay` costs no extra round trip on tail loss.
 
 ## Plan
 
@@ -18,7 +18,6 @@ Guidance:
 - **Tail-room ACK piggybacking (`connection/mod.rs:4024-4067`, `spaces.rs:656-714`)**: Today `streams.write_frames` consumes up to `max_size` before `try_populate_acks`, leaving 0 bytes on full-MTU packets. When `pending_acks` has unacked packets and at least `max_ack_delay / 2` has elapsed since `earliest_ack_eliciting_since_last_ack_sent` (or whenever space naturally remains), reserve room (or write the ACK before filling the rest with `STREAM` frames) so the ACK rides on outgoing data instead of spawning a standalone ACK-only packet. Keep immediate dedicated ACKs on loss/reordering, ECN CE, `IMMEDIATE_ACK`, and `max_ack_delay` expiry.
 - **Exact `SendBuffer::fit` length varint (`send_buffer.rs:36-50`)**: Subtract the exact `VarInt::size` (1–2 bytes for <= 16 KiB packets) rather than `8`, eliminating avoidable 1–6 byte trailing STREAM splits.
 - **Accurate ACK delay (`connection/mod.rs:2594`)**: Pass `self.arrival.unwrap_or(now)` into `PendingAcks::insert_one` so event-loop scheduling lag isn't folded into peer RTT.
-- **PTO `STREAM` duplication (`spaces.rs:140-156`)**: In `maybe_queue_probe`, when no new data or control retransmits are queued, duplicate the oldest in-flight `STREAM` frame (reusing the `streams.write_duplicates` machinery from `bandwidth_probe`) before falling back to `PING`/`IMMEDIATE_ACK`, cutting tail-loss recovery by a full RTT.
 - **Verification**: Add sim tests measuring packet and ACK counts on bidirectional and unidirectional media streams (confirming fewer standalone ACKs and faster tail-loss recovery on bufferbloat links) and verify compatibility with existing interop tests.
 
 Public API: additive (new field(s) on `#[non_exhaustive] transport::Config`). Wire: none (standard RFC 9000 `max_ack_delay` transport parameter and `draft-ietf-quic-ack-frequency`).

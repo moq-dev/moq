@@ -2,8 +2,9 @@
 //
 // Publishes `dev.moq:moq-ffi` with both JVM and Android variants. This artifact
 // carries the UniFFI-generated Kotlin (`uniffi.moq.*`) plus the native libs;
-// it is auto-released on every `moq-ffi-v*` tag, so its version tracks the
-// `moq-ffi` crate. The ergonomic `dev.moq:moq` wrapper depends on it.
+// it is packaged on every `moq-ffi-v*` tag and published monthly from the
+// newest one, so its version tracks the `moq-ffi` crate. The ergonomic
+// `dev.moq:moq` wrapper depends on it.
 //
 // Source set hierarchy:
 //   commonMain                       (empty today; reserved for future K/N targets)
@@ -33,6 +34,7 @@
 // and dry-runs work.
 
 import com.android.build.api.dsl.LibraryExtension
+import com.vanniktech.maven.publish.DeploymentValidation
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 // Plugin versions are pinned in the root build.gradle.kts (Kotlin, publish) and
@@ -140,7 +142,12 @@ if (androidEnabled) {
 }
 
 mavenPublishing {
-    publishToMavenCentral(automaticRelease = true)
+    // Wait until Central publishes the bindings: release-kt-ffi.yml publishes the
+    // wrapper right after, and its POM must resolve them.
+    publishToMavenCentral(
+        automaticRelease = true,
+        validateDeployment = DeploymentValidation.PUBLISHED,
+    )
     // Only sign when a key is actually configured. signAllPublications() registers a
     // *required* sign task, so calling it unconditionally makes publishToMavenLocal
     // fail ("no configured signatory") on dry-runs, which run without secrets.

@@ -253,6 +253,19 @@ void main() {
     broadcast.close();
   });
 
+  test('a group finishes at its known end', () {
+    final broadcast = BroadcastProducer();
+    final track = broadcast.publishTrack(name: 'ends', info: null);
+    track.createGroup(start: 10).finishAt(end: 20);
+    // An end below the group's start is refused.
+    expect(
+      () => track.createGroup(start: 30).finishAt(end: 25),
+      throwsA(isA<MoqException>()),
+    );
+    track.finish();
+    broadcast.close();
+  });
+
   test('an omitted max age is zero and a null one sets none', () {
     final broadcast = BroadcastProducer();
     for (final (i, info) in [null, TrackInfo()].indexed) {
@@ -701,7 +714,7 @@ void main() {
         resolutionDelay: Duration.zero,
         quic: QuicConfig(
           idleTimeout: Duration(seconds: 5),
-          keepAlive: Duration.zero,
+          pingInterval: Duration.zero,
           gso: false,
           mtuDiscovery: true,
           congestionControl: CongestionControl.cubic(),

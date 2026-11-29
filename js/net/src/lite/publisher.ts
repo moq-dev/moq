@@ -154,7 +154,7 @@ export function frameHeader(
 	if (delta !== undefined) {
 		const unsigned = lengthFirst && !first;
 		// A lite-05/06 ingest may still carry a decreasing timestamp, which lite-07 can't encode.
-		if (unsigned && delta < 0n) throw new RangeError("timestamp below the previous frame");
+		if (unsigned && delta < 0n) throw new TimestampMismatch();
 		parts.push(encodeVarint(unsigned ? delta : zigzag(delta), version));
 	}
 	if (inflated !== undefined) parts.push(encodeVarint(inflated, version));
@@ -166,9 +166,10 @@ export function frameHeader(
  * Lite-07 GROUP_END, after a finished group's last frame: a zero `Payload Length`, where a frame
  * would start, then the group's exclusive `end` as a delta from `base`: the last timestamp the
  * stream carried, or the group's start when it carried none. A finished group's end is at or
- * above both, so the delta is never negative.
+ * above both, so an `end` below `base` throws {@link TimestampMismatch}.
  */
 function groupEnd(version: StreamVersion, end: bigint, base: bigint): Uint8Array {
+	if (end < base) throw new TimestampMismatch();
 	return concat([encodeVarint(0, version), encodeVarint(end - base, version)]);
 }
 

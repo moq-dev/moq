@@ -27,7 +27,7 @@ pub fn parse_versions(versions: &[String]) -> Result<Vec<moq_net::Version>, Erro
 pub struct Quic<'a> {
 	pub max_streams: Option<u64>,
 	pub idle_timeout_us: Option<u64>,
-	pub keep_alive_us: Option<u64>,
+	pub ping_interval_us: Option<u64>,
 	pub gso: Option<bool>,
 	pub mtu_discovery: Option<bool>,
 	pub congestion_control: Option<&'a str>,
@@ -41,7 +41,7 @@ impl Quic<'_> {
 		let mut quic = moq_tokio::quic::Config::default();
 		quic.max_streams = self.max_streams;
 		quic.idle_timeout = self.idle_timeout_us.map(micros);
-		quic.keep_alive = self.keep_alive_us.map(micros);
+		quic.ping_interval = self.ping_interval_us.map(micros);
 		quic.gso = self.gso;
 		quic.mtu_discovery = self.mtu_discovery;
 		if let Some(algorithm) = self.congestion_control {
@@ -184,7 +184,7 @@ pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config,
 		Quic {
 			max_streams: config.has_quic_max_streams.then_some(config.quic_max_streams),
 			idle_timeout_us: config.has_quic_idle_timeout.then_some(config.quic_idle_timeout_us),
-			keep_alive_us: config.has_quic_keep_alive.then_some(config.quic_keep_alive_us),
+			ping_interval_us: config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
 			gso: config.has_quic_gso.then_some(config.quic_gso),
 			mtu_discovery: config.has_quic_mtu_discovery.then_some(config.quic_mtu_discovery),
 			congestion_control: ffi::parse_str_optional(

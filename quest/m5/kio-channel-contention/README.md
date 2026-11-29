@@ -467,3 +467,15 @@ Decided (maintainer, 2026-11-01, cluster spike):
   control-plane cost. Weighing the two is for the planning to settle.
 - Rejected: calling relay-per-thread a no-win and leaving sharding to the
   replica spike alone, and restoring the no-sharding rule now.
+
+Decided (maintainer, 2026-11-28, `/quest-plan` 100x faster):
+
+- ✅ `relay-per-thread` (`quest/m5/kio-channel-contention/relay-per-thread.md`)
+  is superseded and deleted in favor of the
+  [lock-free SPMC fast-path spike](/quest/m4/relay-fast-path/spike.md) inside
+  the [relay data-plane fast path](/quest/m4/relay-fast-path/README.md) epic
+  (rejected: keeping `relay-per-thread` as a competing spike; leaving existing
+  perf quests untouched). A lock-free SPMC append log plus per-worker dense
+  live-subscriber slab avoids both the ~140k instructions per inter-worker
+  `moq-lite` hop and the `O(W^2)` announce heap. [Log adoption](/quest/m5/kio-channel-contention/log-adoption.md)
+  now requires that spike instead.

@@ -2,6 +2,7 @@ import { type Duration, type Instant, now, sleep } from "@moq/clock";
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
 import { insertRun, type Run, runGaps, runsFrom } from "./internal.ts";
 import { GRACE, Ledger, MAX_RUNS } from "./ledger.ts";
+import { max, min } from "./util/key.ts";
 
 /** How a {@link Tail} measures its grace. */
 export interface TailOptions {
@@ -10,6 +11,8 @@ export interface TailOptions {
 	 * wire accounts for it (lite-07, which names every start). Read each time it is needed.
 	 */
 	grace?: () => Duration | undefined;
+	/** Lite-07: the publisher names every start, so the ledger never folds a gap (see {@link Tail.lost}). */
+	proven?: boolean;
 }
 
 /** A group stream a {@link Tail} counts, from its header until it is read to its end. */
@@ -54,7 +57,7 @@ interface Held {
  */
 export class Tail {
 	// The keys accounted for, whose gaps fold once the grace stops waiting for them.
-	#ledger = new Ledger();
+	#ledger: Ledger;
 	// Group streams whose header arrived, and those still being read and holding the end.
 	#streams = 0;
 	#active = 0;
@@ -70,6 +73,7 @@ export class Tail {
 
 	constructor(options: TailOptions = {}) {
 		this.#grace = options.grace ?? (() => GRACE);
+		this.#ledger = new Ledger({ proven: options.proven });
 	}
 
 	/** Release what the tail keeps beside its ledger, once its subscription ended. */
@@ -215,6 +219,41 @@ export class Tail {
 	/** Whether every key in `[start, end)` is accounted for. */
 	covers(start: bigint, end: bigint): boolean {
 		return this.#ledger.covers(start, end);
+	}
+
+	/**
+	 * Whether a proven tail lost the proof for `owed`: a run it does not cover reaches below what
+	 * its ledger forgot, so it cannot tell a group still owed from one it forgot was accounted for.
+	 * What it owes above that is still waited for, since the wire can yet account for it. Mirrors the
+	 * Rust `Tail::lost`.
+	 */
+	lost(owed: { start: bigint; end: bigint }[]): boolean {
+		const below = this.#ledger.forgotten;
+		return (
+			below !== undefined && owed.some((run) => run.start < below && !this.covers(run.start, min(run.end, below)))
+		);
+	}
+
+	/**
+	 * Whether nothing still on the wire can change what `[start, end)` gets: every group at or above
+	 * what the ledger forgot is accounted for. Below that, {@link lost} says whether proof was lost.
+	 * Mirrors the Rust `Tail::answered`.
+	 */
+	answered(start: bigint, end: bigint): boolean {
+		return this.covers(max(start, this.#ledger.forgotten ?? 0n), end);
+	}
+
+	/**
+	 * What of `[start, end)` this tail spent on its subscription: what it accounts for, and everything
+	 * below what it forgot, which it may have been told of. A fill for any of it needs a fresh
+	 * subscription, since this one never reopens a group it delivered or dropped. Mirrors the Rust
+	 * `Tail::spent`.
+	 */
+	spent(start: bigint, end: bigint): Run[] {
+		const below = this.#ledger.forgotten ?? 0n;
+		const forgotten = min(end, below);
+		const spent: Run[] = start < forgotten ? [{ start, end: forgotten }] : [];
+		return [...spent, ...this.accounted(max(start, below), end)];
 	}
 
 	/**

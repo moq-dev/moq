@@ -434,7 +434,7 @@ impl<S: Stream> Export<S> {
 		// 1. Drain catalog updates.
 		while let Some(catalog) = self.catalog.as_mut() {
 			match catalog.poll_next(waiter)? {
-				Poll::Ready(Some(snapshot)) => self.update_catalog(snapshot.without_ext())?,
+				Poll::Ready(Some(snapshot)) => self.update_catalog(snapshot.value.without_ext())?,
 				Poll::Ready(None) => {
 					self.catalog = None;
 					break;

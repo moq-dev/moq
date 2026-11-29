@@ -21,12 +21,12 @@ func TestClientConfigFfiMapsZeroValuesToNativeDefaults(t *testing.T) {
 		t.Errorf("ClientConfig{}.ffi() = %+v, want the native defaults", got)
 	}
 
-	got, err = ClientConfig{Timeout: ptr(time.Duration(0)), QUIC: QUICConfig{KeepAlive: ptr(time.Duration(0))}}.ffi()
+	got, err = ClientConfig{Timeout: ptr(time.Duration(0)), QUIC: QUICConfig{PingInterval: ptr(time.Duration(0))}}.ffi()
 	if err != nil {
 		t.Fatalf("ffi() failed: %v", err)
 	}
-	if got.Timeout == nil || *got.Timeout != 0 || got.Quic.KeepAlive == nil || *got.Quic.KeepAlive != 0 {
-		t.Errorf("an explicit zero duration was dropped: timeout %v, keep-alive %v", got.Timeout, got.Quic.KeepAlive)
+	if got.Timeout == nil || *got.Timeout != 0 || got.Quic.PingInterval == nil || *got.Quic.PingInterval != 0 {
+		t.Errorf("an explicit zero duration was dropped: timeout %v, ping interval %v", got.Timeout, got.Quic.PingInterval)
 	}
 
 	if _, err := (ClientConfig{Race: ptr(-time.Millisecond)}).ffi(); err == nil {

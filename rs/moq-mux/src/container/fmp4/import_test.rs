@@ -1955,7 +1955,8 @@ async fn test_msf_catalog_roundtrip() {
 		.next()
 		.await
 		.expect("MSF catalog should decode")
-		.expect("MSF catalog should be present");
+		.expect("MSF catalog should be present")
+		.value;
 
 	// Same expectations as `test_bbb_catalog`, ensuring hang -> MSF -> hang preserves
 	// codec, geometry, and CMAF init data.
@@ -3510,7 +3511,7 @@ async fn webvtt_samples_become_timed_text_with_source_metadata() {
 		.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 250_000);
@@ -3638,7 +3639,7 @@ async fn webvtt_kind_and_lone_cr_terminators() {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(
@@ -3749,7 +3750,7 @@ async fn webvtt_sub_millisecond_cue_stays_positive() {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(&frame.payload[..], b"WEBVTT\n\n00:00:00.250 --> 00:00:00.251\nhi\n\n");
@@ -3767,7 +3768,7 @@ async fn imported_webvtt(payload: Vec<u8>) -> bytes::Bytes {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	reader.read_frame().await.unwrap().unwrap().payload
 }
@@ -3870,7 +3871,7 @@ async fn imported_ttml(
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	(config.clone(), reader.read_frame().await.unwrap().unwrap())
 }
@@ -3963,7 +3964,7 @@ async fn ttml_body_begins_at_the_serialized_frame_timestamp() {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 100_000_011);

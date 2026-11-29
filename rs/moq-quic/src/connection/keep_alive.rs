@@ -54,9 +54,14 @@ pub(crate) struct Liveness {
 }
 
 impl Liveness {
-	/// Start `config` on a connection whose idle timeout is `idle`, last hearing from the peer at
-	/// `heard`
-	pub(crate) fn new(config: KeepAlive, idle: Option<Duration>, heard: Instant) -> Result<Self, KeepAliveError> {
+	/// Start `config` at `now` on a connection whose idle timeout is `idle`, last hearing from the
+	/// peer at `heard`; already stale if `soft` passed since
+	pub(crate) fn new(
+		config: KeepAlive,
+		idle: Option<Duration>,
+		heard: Instant,
+		now: Instant,
+	) -> Result<Self, KeepAliveError> {
 		// Half of `soft` is the probe interval, which must not round to zero and rearm at once.
 		if (config.soft / 2).is_zero() || config.soft > config.hard {
 			return Err(KeepAliveError::Order);
@@ -69,11 +74,13 @@ impl Liveness {
 				idle,
 			});
 		}
-		Ok(Self {
+		let mut liveness = Self {
 			config,
 			heard,
 			stale: false,
-		})
+		};
+		liveness.expire(now);
+		Ok(liveness)
 	}
 
 	/// The peer was heard at `now`; returns whether that ended a stale stretch
@@ -85,12 +92,6 @@ impl Liveness {
 	/// How long to go unheard before probing
 	pub(crate) fn probe_after(&self) -> Duration {
 		self.config.soft / 2
-	}
-
-	/// How many probes a path that stays dead draws before `hard` closes it
-	pub(crate) fn probes_before_close(&self) -> u32 {
-		let probes = self.config.hard.as_nanos() / self.probe_after().as_nanos();
-		u32::try_from(probes).unwrap_or(u32::MAX)
 	}
 
 	/// When to probe a peer not heard from since
@@ -138,31 +139,31 @@ mod tests {
 		// Half of a 1 ns soft limit rounds to a zero probe interval.
 		for soft in [Duration::ZERO, Duration::from_nanos(1)] {
 			assert_eq!(
-				Liveness::new(KeepAlive::new(soft, ms(1)), idle, at(0)).unwrap_err(),
+				Liveness::new(KeepAlive::new(soft, ms(1)), idle, at(0), at(0)).unwrap_err(),
 				KeepAliveError::Order
 			);
 		}
-		Liveness::new(KeepAlive::new(Duration::from_nanos(2), ms(1)), idle, at(0)).unwrap();
+		Liveness::new(KeepAlive::new(Duration::from_nanos(2), ms(1)), idle, at(0), at(0)).unwrap();
 		assert_eq!(
-			Liveness::new(KeepAlive::new(ms(3), ms(2)), idle, at(0)).unwrap_err(),
+			Liveness::new(KeepAlive::new(ms(3), ms(2)), idle, at(0), at(0)).unwrap_err(),
 			KeepAliveError::Order
 		);
 		assert_eq!(
-			Liveness::new(KeepAlive::new(ms(2_000), ms(10_001)), idle, at(0)).unwrap_err(),
+			Liveness::new(KeepAlive::new(ms(2_000), ms(10_001)), idle, at(0), at(0)).unwrap_err(),
 			KeepAliveError::IdleTimeout {
 				hard: ms(10_001),
 				idle: ms(10_000)
 			}
 		);
 		// A hard limit equal to the idle timeout, or no idle timeout at all, is fine.
-		Liveness::new(KeepAlive::new(ms(2_000), ms(10_000)), idle, at(0)).unwrap();
-		Liveness::new(KeepAlive::new(ms(2_000), ms(60_000)), None, at(0)).unwrap();
+		Liveness::new(KeepAlive::new(ms(2_000), ms(10_000)), idle, at(0), at(0)).unwrap();
+		Liveness::new(KeepAlive::new(ms(2_000), ms(60_000)), None, at(0), at(0)).unwrap();
 	}
 
 	#[test]
 	fn turns_stale_after_soft_and_live_on_the_next_hearing() {
 		let ms = Duration::from_millis;
-		let mut liveness = Liveness::new(KeepAlive::new(ms(2_000), ms(10_000)), None, at(100)).unwrap();
+		let mut liveness = Liveness::new(KeepAlive::new(ms(2_000), ms(10_000)), None, at(100), at(100)).unwrap();
 		assert_eq!(liveness.probe_at(), at(1_100));
 		assert_eq!(liveness.stale_at(), Some(at(2_100)));
 		assert_eq!(liveness.silent_at(), at(10_100));
@@ -181,5 +182,15 @@ mod tests {
 		// Hearing while live is no edge, and an out-of-order instant never moves it back.
 		assert!(!liveness.heard(at(3_000)));
 		assert_eq!(liveness.silent_at(), at(14_000));
+	}
+
+	#[test]
+	fn starts_stale_once_soft_already_passed() {
+		let ms = Duration::from_millis;
+		let config = KeepAlive::new(ms(2_000), ms(10_000));
+		assert!(!Liveness::new(config, None, at(100), at(2_099)).unwrap().is_stale());
+		let liveness = Liveness::new(config, None, at(100), at(2_100)).unwrap();
+		assert!(liveness.is_stale());
+		assert_eq!(liveness.stale_at(), None);
 	}
 }
