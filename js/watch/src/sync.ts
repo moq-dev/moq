@@ -792,10 +792,11 @@ export class Sync {
 		const members = effect.get(this.#members).map((member) => {
 			const place = effect.get(member.place);
 			const target = this.#memberTarget(effect, member);
-			// Out of step at the last call, a member comes back only with a tenth of the cap to spare,
-			// so one hovering at the cap doesn't flip in and out with every small change, unless its
-			// own target leaves less than that. Peeked: the verdict is this pass's output.
-			const reach = member.verdict.peek().kind === "alone" ? Math.max(target, cap - cap / 10) : cap;
+			// Out of step at the last call, a member comes back only with a tenth of its slack under
+			// the cap to spare, so one hovering at the cap doesn't flip in and out with every small
+			// change, while one whose target nears the cap still has room. Never past the cap. Peeked:
+			// the verdict is this pass's output.
+			const reach = member.verdict.peek().kind === "alone" ? Math.min(cap, cap - (cap - target) / 10) : cap;
 			return { member, place, video: effect.get(member.video), target, reach };
 		});
 

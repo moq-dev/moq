@@ -1301,14 +1301,35 @@ describe("group", () => {
 			await flush();
 			expect(b.sync.out.outOfSync.peek()).toBe(true);
 
-			// B's publisher restarts, and its frames come back as fast as A's.
+			// B's publisher restarts, and its frames come back 100ms faster than A's.
 			b.video.reset();
-			b.video.received(Duration.millis(3000), at(7000));
+			b.video.received(Duration.millis(3000), at(6900));
 			await flush();
 			expect(b.sync.out.outOfSync.peek()).toBe(false);
 
 			for (const sync of [a.sync, b.sync, group]) sync.close();
 		}
+	});
+
+	it("never takes a member back past the cap", async () => {
+		const cap = new Signal(Duration.millis(500));
+		const group = new Sync({ cap });
+		// B joins first, and measures a 600ms target: past the cap, so it plays alone and owes the margin.
+		const b = member(group, 1000, 600);
+		const a = member(group, 1000);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+
+		// A lower cap can't make room for it.
+		cap.set(Duration.millis(490));
+		await flush();
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+
+		for (const sync of [a.sync, b.sync, group]) sync.close();
 	});
 
 	it("keeps the member that joined first when two can't play together", async () => {
