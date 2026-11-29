@@ -107,6 +107,10 @@ updates:
       # Pinned to the root flake's Chromium (sh/js/playwright.py), so it moves
       # with a nixpkgs bump rather than ahead of it.
       - dependency-name: "playwright"
+      # Solid 2 needs vite-plugin-solid 3, which has only prereleases so far.
+      # Lift this once vite-plugin-solid 3 is stable, porting demo/boy with it.
+      - dependency-name: "solid-js"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "uv"
     directory: "/"
