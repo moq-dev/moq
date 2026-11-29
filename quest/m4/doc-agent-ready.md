@@ -11,7 +11,9 @@ ones that fail. The scan runs once; nothing re-runs it.
 ## Plan
 
 - The scanner is a web form with no API, so drive it in a browser and record
-  the result, check by check, in the PR's `## Validation`.
+  the result, check by check, in the PR's `## Validation`. The scan is the
+  baseline: a fix reaches doc.moq.dev only at the next release, so verify each
+  fix against the PR's own build (`wrangler dev` with `curl`), not a rescan.
 - Fix each failing check that fits a docs site in this PR. Likely the only gap:
   no `Link` response header points agents at `/llms.txt` or a page's `.md` copy
   (`doc/worker.ts` already fronts every page and could add it).
