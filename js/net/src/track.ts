@@ -5205,9 +5205,15 @@ export class Subscriber {
 		const fills = fillsOf(producer);
 		// With no handler open, a wire fetch from a track's own publisher finds a group it skipped
 		// below its newest one not found, as a FETCH does, rather than wait on a group its producer
-		// moved past. Mirrors the Rust `TrackState::unfed`.
+		// moved past. A fill already out still brings what it covers. Mirrors the Rust
+		// `TrackState::unfed`.
 		if (!fills.serving && this.#wireFetch && !receivedCopy(producer)) {
-			const skipped = runGaps(this.#asked, start, end);
+			const skipped: Run[] = [];
+			for (const gap of runGaps(this.#asked, start, end)) {
+				const joined = fills.ask(gap.start, gap.end, asker);
+				for (const run of joined) insertRun(this.#asked, run.start, run.end);
+				skipped.push(...runGaps(joined, gap.start, gap.end));
+			}
 			for (const run of skipped) {
 				insertRun(this.#givenUp, run.start, run.end);
 				asker.refuse(run.start, run.end, new StreamError(StreamCode.NotFound, { message: "group not found" }));

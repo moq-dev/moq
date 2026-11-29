@@ -41502,6 +41502,42 @@ mod test {
 		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
 	}
 
+	/// A fetch waiting on a group above the newest held, below the largest the upstream
+	/// reported, asks for it once the feed stops covering it, though the feed's start stays.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_asks_a_group_its_feed_stops_covering() {
+		let (producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		let dynamic = producer.requests();
+		let mut group = producer.create_group(group::Info { start: 0 }).unwrap();
+		group
+			.write_frame(group.key_time(), bytes::Bytes::from_static(b"0"))
+			.unwrap();
+		group.finish().unwrap();
+		producer.report_largest(Position::group(2), false);
+		producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
+		let mut fetch = producer.subscribe(Subscription {
+			history: true,
+			placed: [(0, 1)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(1),
+				end: Some(1),
+				..Default::default()
+			}])
+		});
+		assert_eq!(read_now(&mut fetch, false), None, "the feed brings it");
+		assert!(dynamic.requested_fill().now_or_never().is_none(), "nothing is asked yet");
+		producer.set_fed(Fed::Groups([0..1, 2..3].into_iter().collect()));
+		assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("the uncovered group is asked")
+			.unwrap();
+		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+	}
+
 	/// On a copy no subscription feeds, a bounded read takes what the cache holds in its
 	/// window, idle or not, while an open read still waits for a feed to answer.
 	#[test]

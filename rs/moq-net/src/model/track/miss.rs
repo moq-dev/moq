@@ -1004,7 +1004,9 @@ impl Misses {
 			return asks;
 		}
 		let grace = state.miss_grace();
-		if self.judge_arrivals(state, id, at, view, &mut target, taken, drift, grace, ended) {
+		// A gap the feed stopped covering may lie above every arrival, where the arrival walk never
+		// reaches, so a change in what is awaited is judged whole.
+		if !reawait && self.judge_arrivals(state, id, at, view, &mut target, taken, drift, grace, ended) {
 			self.ledger_revision = ledger.revision();
 			return asks;
 		}

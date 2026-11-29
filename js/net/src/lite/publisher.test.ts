@@ -6441,16 +6441,30 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 			}
 		} catch {}
 	})();
-	try {
+	// The keys of the group streams that arrive.
+	const served: bigint[] = [];
+	const serveUni = (async () => {
+		const reader = pair.client.incomingUnidirectionalStreams.getReader();
+		try {
+			for (let next = await reader.read(); !next.done; next = await reader.read()) {
+				const r = new Reader(next.value, undefined, version);
+				await r.u53();
+				served.push((await GroupMessage.decode(r, version)).key);
+			}
+		} catch {}
+	})();
+	// A one-shot bounded SUBSCRIBE of group `key`, from its frame 1, once sent: its responses resolve
+	// once its stream ends.
+	const fetch = async (id: bigint, key: bigint) => {
 		const s = await Stream.open(pair.client, { version });
 		const msg = new Subscribe({
-			id: 0n,
+			id,
 			broadcast: Path.from("room"),
 			track: "value",
 			priority: 0,
 			order: "ascending",
 			maxDelay: null,
-			ranges: [{ start: { absolute: 3n, frame: 1 }, end: { absolute: 4n, frame: 0 } }],
+			ranges: [{ start: { absolute: key, frame: 1 }, end: { absolute: key + 1n, frame: 0 } }],
 		});
 		await s.writer.write(
 			await Writer.collect(version, async (w) => {
@@ -6459,26 +6473,56 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 			}),
 		);
 		s.writer.close();
-		// Asked before any group exists, group 3 may still be written, so it waits.
-		for (let i = 0; i < 5; i++) await yieldNow();
-		const group = track.createGroup(4n);
-		group.writeFrame({ payload: new TextEncoder().encode("4"), timestamp: Timestamp.unscaled(4n) });
+		const responses = (async () => {
+			const responses = [];
+			for (let resp = await decodeSubscribeResponseMaybe(s.reader, version); resp; ) {
+				responses.push(resp);
+				resp = await decodeSubscribeResponseMaybe(s.reader, version);
+			}
+			return responses;
+		})();
+		return { responses };
+	};
+	const write = (key: bigint) => {
+		const group = track.createGroup(key);
+		group.writeFrame({ payload: new TextEncoder().encode(`${key}`), timestamp: Timestamp.unscaled(key) });
+		group.writeFrame({ payload: new TextEncoder().encode(`${key}b`), timestamp: Timestamp.unscaled(key) });
 		group.finish();
-		const responses = [];
-		for (let resp = await decodeSubscribeResponseMaybe(s.reader, version); resp; ) {
-			responses.push(resp);
-			resp = await decodeSubscribeResponseMaybe(s.reader, version);
-		}
-		const drop = responses.find((resp) => "drop" in resp);
+	};
+	try {
+		// 1) Asked before any group exists, group 3 may still be written, so it waits until group 4 is.
+		const skipped = await fetch(0n, 3n);
+		for (let i = 0; i < 5; i++) await yieldNow();
+		write(4n);
+		const drop = (await skipped.responses).find((resp) => "drop" in resp);
 		expect(drop && "drop" in drop ? [drop.drop.start, drop.drop.end, drop.drop.error] : undefined).toEqual([
 			3n,
 			4n,
 			StreamCode.NotFound,
 		]);
+
+		// 2) A fill asked and still unanswered when the last handler closes brings its group to a later
+		// fetch too.
+		const requests = track.requests();
+		const first = await fetch(1n, 2n);
+		const fill = defined(await requests.requestedFill());
+		requests.close();
+		const second = await fetch(2n, 2n);
+		for (let i = 0; i < 5; i++) await yieldNow();
+		const filling = defined(fill.accept(2n));
+		filling.writeFrame({ payload: new TextEncoder().encode("2"), timestamp: Timestamp.unscaled(2n) });
+		filling.writeFrame({ payload: new TextEncoder().encode("2b"), timestamp: Timestamp.unscaled(2n) });
+		filling.finish();
+		fill.close();
+		for (const responses of [await first.responses, await second.responses]) {
+			expect(responses.some((resp) => "drop" in resp)).toBe(false);
+		}
+		expect(served.filter((key) => key === 2n)).toEqual([2n, 2n]);
 	} finally {
 		pair.client.close();
 		pair.server.close();
 		await serveBidi;
+		await serveUni;
 		publisher.close();
 		route.broadcast.close();
 		origin.close();
