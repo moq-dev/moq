@@ -18815,6 +18815,7 @@ rec {
             packageId = "moq-video";
             usesDefaultFeatures = false;
             features = [
+              "mediacodec"
               "nvidia"
               "vaapi"
             ];

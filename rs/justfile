@@ -178,6 +178,8 @@ macos-test:
     # AVFoundation, the reader behind QuickTime Player and Safari, lists a finished MP4's chapters.
     run just rs test -p moq-mux --lib -E 'test(=container::mp4::tests::apple_lists_the_chapters)'
     run just rs test -p moq-video --no-default-features -E 'test(encode::backend::videotoolbox::tests)'
+    # With the bindings' OpenH264 fallback in, automatic selection still opens VideoToolbox.
+    run just rs test -p moq-video --no-default-features --features openh264 -E 'test(=decode::decoder::tests::auto_prefers_hardware_over_openh264)'
     # Runner has no camera; these tests need none.
     run just rs test -p moq-video --no-default-features --features capture -E 'test(/^capture::avfoundation::tests::/)'
     run just rs test -p moq-video --no-default-features --features render -E 'test(/^render::export::/)'
@@ -247,12 +249,19 @@ x11-bench-ci:
 # capture backend.
 
 # Compile the Android backends, which the host-target check skips, and assert the
-# moq-ffi library links logcat: `Log::init` is silent on Android without it.
+# moq-ffi library links logcat (`Log::init` is silent on Android without it) and
+# MediaCodec (without it, video falls back to OpenH264), and carries its whole
+# C++ runtime rather than needing libc++_shared.so, which the AAR does not ship,
+# or leaving the C++ ABI undefined, as an exported RUSTFLAGS would by dropping
+# .cargo/config.toml's Android link flags.
 [positional-arguments]
 android *args:
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 check --locked -p moq-video --all-targets "$@"
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 -o target/android-jni build-ffi "$@"
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q __android_log_
+    nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType
+    ! readelf -d target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q 'libc++_shared'
+    ! nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'
 
 # Run moq-video's ignored MediaCodec tests on the Android device or emulator adb
 # reaches. Needs an NDK and the workspace-hack disabled, like `android`;
