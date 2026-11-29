@@ -263,6 +263,7 @@ If a relay reads an upstream Group stream at full speed into a large memory buff
 End-to-end backpressure emerges without wire changes when every relay along the path **paces** upstream reads against its fastest active reader:
 
 - Each hop stops reading from a Track's upstream Group streams once the Track's buffered bytes ahead of the fastest reader, summed across all its Groups, reach one pacing window (bounded by the transport's stream receive window).
+  Part of that window stays reserved for the earliest unread Group, so later Groups delivered first cannot starve the one the reader is waiting on.
 - For a 1-to-1 socket track there is only one reader, so "fastest reader" is that reader.
 - Backpressure therefore propagates hop by hop back to the sender, which pauses writes until the peer drains its stream.
 
