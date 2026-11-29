@@ -1,10 +1,10 @@
-# [M] Adopt swole's fast linker, test runner, and polyglot diff-scoped checks
+# [M] Adopt swole's fast linker and test runner, and quest's cached polyglot checks
 
 ## Goal
 
-Adopt the generic fast dev-loop capabilities from `kixel-ai/swole` in `moq`: enable `mold` (Linux) / `rust-lld` fast linking without breaking `swole`'s `rustflags` guard, replace `cargo nextest` + `.config/nextest.toml` with `swole test` (sharded parallel runner with cross-host `mbx-cache` test caching and `--no-clippy` local opt-out), and retire `sh/dispatch.sh`'s 905-line hand-rolled diff-routing, full-repo `markdown`/`shell`/`biome`/`justfile` scans, and whole-tree `memo` snapshots while preserving stacked-PR base resolution.
+Adopt the generic fast dev-loop capabilities from `kixel-ai/swole` and `kixel-ai/quest` in `moq`: enable fast linking now that `swole` merges Cargo-configured `rustflags` instead of refusing them, replace `cargo nextest` + `.config/nextest.toml` with `swole test` (sharded parallel runner with cross-host `mbx-cache` test caching and `--no-clippy` local opt-out), and retire `sh/dispatch.sh`'s 905-line hand-rolled diff-routing, full-repo `markdown`/`shell`/`biome`/`justfile` scans, and whole-tree `memo` snapshots while preserving stacked-PR base resolution.
 
-Non-goals: duplicating generic Rust runner, linker, or polyglot diff-scoped lint machinery inside `moq`; changing merge-queue policy (the queue keeps its existing gate semantics while benefiting from faster local and test execution).
+Non-goals: duplicating generic Rust runner, linker, or polyglot check machinery inside `moq`; changing merge-queue policy (the queue keeps its existing gate semantics while benefiting from faster local and test execution).
 
 ## Plan
 
@@ -12,11 +12,13 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 
 - ✅ Grow `kixel-ai/swole` into the shared fast runner across `moq`, `moq.pro`, `studio`, `hang.live`, `kixel.quest`, `rind`, and `rust2` (fast-linker `mold`/`lld` support alongside `RUSTFLAGS`, `swole test`, diff-scoped polyglot repo lints over `mbx-cache`, and incremental Bun/TS checks), then adopt it here rather than maintaining custom orchestration in `moq` (rejected: splitting between `swole` and `quest`; creating a new shared repo; keeping `swole` Rust-only and fixing `sh/dispatch.sh` only inside `moq`).
 
-What this quest wires into `moq` once `kixel-ai/swole` ships those capabilities (land in clean incremental PRs if `swole` ships them in stages):
+Superseded 2026-11-28 in `kixel-ai/swole` (maintainer, `/quest-plan`, recorded in swole's `quest/m0/fast-linker.md`), the newest decision: ✅ the shared polyglot check/lint/JS runner over `mbx-cache` moved from `swole` to `kixel-ai/quest`, which already owns `quest run` and `quest fmt`; its content-addressed task dispatcher is [kixel-ai/quest's CI epic](https://github.com/kixel-ai/quest/blob/main/quest/m0/ci/README.md) (rejected: adding a polyglot runner to `swole`). `swole` also dropped Git-diff benchmark selection ([kixel-ai/swole#58](https://github.com/kixel-ai/swole/pull/58) closed, [kixel-ai/swole#63](https://github.com/kixel-ai/swole/pull/63)) for content-addressed result reuse ([kixel-ai/swole#65](https://github.com/kixel-ai/swole/pull/65)), so nothing in `swole` is diff-scoped. `swole` keeps the fast linker ([kixel-ai/swole#61](https://github.com/kixel-ai/swole/pull/61)) and `swole test` ([kixel-ai/swole#56](https://github.com/kixel-ai/swole/pull/56)).
 
-1. **Fast linker (`mold` / `lld`)**: Add `mold` (Linux) to `flake.nix` and wire the linker config that `swole` supports (avoiding `.cargo/config.toml` `rustflags` conflicts and keeping `mbx` cache keys identical between local dev and CI). Verify UniFFI ELF metadata symbols remain intact for `moq-ffi` and release/Nix builds stay on the standard linker. Target: 3x to 8x faster link step (warm incremental `moq-net` / `moq-wire` edit drops from ~14 s to ~4 to 5 s).
+What this quest wires into `moq` once `kixel-ai/swole` and `kixel-ai/quest` ship those capabilities (land in clean incremental PRs as each ships):
+
+1. **Fast linker (`mold` / `lld`)**: After [kixel-ai/swole#61](https://github.com/kixel-ai/swole/pull/61), `swole` merges `.cargo/config.toml` `rustflags` and auto-selects bundled `rust-lld` only where `rustc` does not already default to it and no linker is configured, so first measure whether `rust-lld` (already the default on `x86_64-unknown-linux-gnu` since `rustc` 1.90) is enough before adding `mold` to `flake.nix` and configuring it, keeping `mbx` cache keys identical between local dev and CI. Verify UniFFI ELF metadata symbols remain intact for `moq-ffi` and release/Nix builds stay on the standard linker. Target: 3x to 8x faster link step (warm incremental `moq-net` / `moq-wire` edit drops from ~14 s to ~4 to 5 s).
 2. **`swole test` adoption**: Bump the `swole` flake input, replace `cargo nextest` + `sh/rs/nextest.sh` + `.config/nextest.toml` with `swole test` (preserving `io-uring` `--jobs 4` and exclusive `benchmark_socket_queues`/`v4l2` `--jobs 1` invocations per `swole`'s `quest/m1/test/README.md`), and remove hardcoded `NEXTEST_TEST_THREADS=4` in `sh/local.sh`.
-3. **Polyglot diff-scoped checks and caching**: Replace whole-tree `git write-tree` `memo` snapshots in `sh/dispatch.sh` with `swole`'s per-module content-hashed `mbx-cache` action caching, and switch repo-wide local lints (`markdown` copying every `.md` file to `/tmp`, `shell`, `biome`, `taplo`, `nixfmt`, `justfile`) to `swole`'s diff-scoped runner (keeping full-tree sweeps in `just ci --all` and Nightly). Preserve stacked-PR base resolution before retiring `sh/changed.sh`: when a stacked branch tracks its own pushed head (and may restore a file to `main` relative to its stack parent), local upstream resolution alone sees an empty or wrong diff, so pass an explicitly resolved PR base to `swole` and retain open-PR base metadata lookup (or a cached/configured stack base) when no base is supplied explicitly.
+3. **Polyglot checks and caching through `quest run`**: Replace whole-tree `git write-tree` `memo` snapshots in `sh/dispatch.sh` with `quest.toml` tasks that `quest run` (owned by [kixel-ai/quest's CI epic](https://github.com/kixel-ai/quest/blob/main/quest/m0/ci/README.md)) skips by content-addressed digest, per task and per crate, and move repo-wide local lints (`markdown` copying every `.md` file to `/tmp`, `shell`, `biome`, `taplo`, `nixfmt`, `justfile`) into those tasks (keeping full-tree sweeps in `just ci --all` and Nightly). Retire `sh/changed.sh` only if content-addressed skipping makes its diff unnecessary; while any task still selects by diff, preserve stacked-PR base resolution: when a stacked branch tracks its own pushed head (and may restore a file to `main` relative to its stack parent), local upstream resolution alone sees an empty or wrong diff, so keep the explicitly resolved PR base and open-PR base metadata lookup (or a cached/configured stack base).
 
 Measure before and after warm edit-to-pass wall and CPU times across (a) non-code `.md`/script edits (target ~15 to 60 s -> ~1 to 3 s), (b) warm Rust crate edits, and (c) cached re-runs.
 
@@ -24,7 +26,8 @@ Public API: none. Wire: none.
 
 ## Waiting
 
-- kixel-ai/swole: ship `swole test` (`quest/m1/test/`), fast-linker (`mold`/`lld`) support compatible with `swole`'s `RUSTFLAGS` handling, and the shared polyglot diff-scoped check/lint/JS runner over `mbx-cache`; check `kixel-ai/swole` releases and flake input `swole` in `flake.nix`
+- kixel-ai/swole: merge `swole test` ([kixel-ai/swole#56](https://github.com/kixel-ai/swole/pull/56)) and fast-linker `rustflags` merging ([kixel-ai/swole#61](https://github.com/kixel-ai/swole/pull/61)); check both PRs and the `swole` input in `flake.lock`
+- kixel-ai/quest: ship content-addressed `quest run` task caching for the polyglot checks ([kixel-ai/quest's CI epic](https://github.com/kixel-ai/quest/blob/main/quest/m0/ci/README.md)); check that epic and the `quest` input in `flake.lock`
 
 ## Related
 
