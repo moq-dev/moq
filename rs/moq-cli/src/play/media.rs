@@ -83,7 +83,7 @@ impl<O: Output> Media<O> {
 		output.send(event);
 	}
 
-	/// Follow the path for as long as the origin lasts: each instance that comes
+	/// Follow the path for as long as the origin lasts: each identity that comes
 	/// online replaces what is playing, and going offline lets what is playing
 	/// finish while waiting for the next one.
 	async fn play(mut self) -> anyhow::Result<()> {
@@ -107,11 +107,11 @@ impl<O: Output> Media<O> {
 					};
 					tracing::info!(
 						broadcast = %self.broadcast,
-						instance = ?broadcast.info().instance,
+						identity = ?broadcast.info().identity,
 						"online"
 					);
 
-					// Another instance's timeline is its own, so nothing of the old one carries over.
+					// Another identity's timeline is its own, so nothing of the old one carries over.
 					drop(playing.take());
 					self.presentation = self.presentation.reset(self.args.video_delay());
 					self.playhead = self.playhead.clone().reset();
@@ -134,7 +134,7 @@ impl<O: Output> Media<O> {
 		}
 	}
 
-	/// Play the instance handed out by the follower until its catalog and tracks end.
+	/// Play the identity handed out by the follower until its catalog and tracks end.
 	async fn play_broadcast(
 		&self,
 		broadcast: moq_net::broadcast::Consumer,
@@ -458,7 +458,7 @@ impl<O: Output> Media<O> {
 					// replaces, so the snapshot that matters lands while both halves
 					// are still running.
 					snapshot = catalogs.next(), if playback.following() => {
-						match snapshot.context("failed to read the catalog")? {
+						match snapshot.context("failed to read the catalog")?.map(|timed| timed.value) {
 							Some(mut snapshot) => {
 								// A disabled rendition stops now.
 								if video.running().is_some_and(|running| {
@@ -714,11 +714,10 @@ impl<O: Output> Media<O> {
 				// for the shared publisher subscription to rewind to.
 				let subscriber = track
 					.subscribe(
-						playout.subscription(
-							moq_net::track::Subscription::default()
-								.with_priority(hang::catalog::PRIORITY.video)
-								.with_ranges([moq_net::track::Range::ALL]),
-						),
+						playout
+							.subscription(moq_net::track::Subscription::default().with_ranges([
+								moq_net::track::Range::ALL.with_priority(hang::catalog::PRIORITY.video),
+							])),
 					)
 					.await?;
 				let format = catalog::hang::Container::try_from(&config)?;
@@ -822,7 +821,7 @@ where
 	// Each candidate's broadcast request, issued up front so every one is asked at once.
 	let mut bound = Vec::new();
 	for (name, config, reference) in candidates {
-		match source.bind(config.broadcast(), config.instance()) {
+		match source.bind(config.broadcast()) {
 			Ok(binding) => bound.push((name, config, reference, binding, Attempt::Waiting)),
 			Err(err) => reject(&name, &err),
 		}
@@ -1341,7 +1340,7 @@ async fn play_audio<O: Output>(
 			let ended = matches!(event, Ok(None));
 			let delay = consumer.delay();
 			let crossing = match &event {
-				Ok(Some(moq_audio::decode::Read::End { end })) => {
+				Ok(Some(moq_audio::decode::Read::End { end, .. })) => {
 					ends.push_back(Duration::try_from(*end)?);
 					None
 				}
@@ -1476,6 +1475,8 @@ async fn play_audio<O: Output>(
 				}
 				// Never queued: receive folds it into the next frame's crossing.
 				Ok(Some(moq_audio::decode::Read::Gap { .. })) => continue,
+				// A read this player predates has nothing to play.
+				Ok(Some(_)) => continue,
 				Ok(None) => break,
 				// One bad packet is that packet's problem: the decoder stays usable, so
 				// skip it rather than ending playback and taking the video window down
@@ -1782,7 +1783,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -1907,7 +1908,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		let jitter = Duration::from_millis(100);
 		// A budget past the ring the sink was sized for.
@@ -1978,7 +1979,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(min),
@@ -2062,7 +2063,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -2210,8 +2211,8 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let mut audio = moq_mux::container::Producer::new(audio, Container::Legacy(moq_mux::container::Kind::Audio));
-		let mut video = moq_mux::container::Producer::new(video, Container::Legacy(moq_mux::container::Kind::Video));
+		let mut audio = moq_mux::container::Producer::new(audio, Container::legacy(moq_mux::container::Kind::Audio));
+		let mut video = moq_mux::container::Producer::new(video, Container::legacy(moq_mux::container::Kind::Video));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -2250,7 +2251,7 @@ mod tests {
 			play_audio(consumer, audio_play, std::future::pending()).await.unwrap();
 		});
 		let video_task = tokio::spawn(video_play.run(
-			moq_mux::container::Consumer::new(subscriber, Container::Legacy(moq_mux::container::Kind::Video)),
+			moq_mux::container::Consumer::new(subscriber, Container::legacy(moq_mux::container::Kind::Video)),
 			Passthrough(None),
 		));
 		let mut shown = Vec::new();
@@ -2260,6 +2261,7 @@ mod tests {
 				video
 					.write(moq_mux::container::Frame {
 						timestamp: moq_net::Timestamp::from_millis(at).unwrap(),
+						decode: None,
 						duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
 						keyframe: index == 0,
 						payload: Bytes::from_static(b"picture"),
@@ -2350,8 +2352,8 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let mut audio = moq_mux::container::Producer::new(audio, Container::Legacy(moq_mux::container::Kind::Audio));
-		let mut video = moq_mux::container::Producer::new(video, Container::Legacy(moq_mux::container::Kind::Video));
+		let mut audio = moq_mux::container::Producer::new(audio, Container::legacy(moq_mux::container::Kind::Audio));
+		let mut video = moq_mux::container::Producer::new(video, Container::legacy(moq_mux::container::Kind::Video));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -2394,11 +2396,12 @@ mod tests {
 				.await;
 		});
 		let video_task = tokio::spawn(video_play.run(
-			moq_mux::container::Consumer::new(subscriber, Container::Legacy(moq_mux::container::Kind::Video)),
+			moq_mux::container::Consumer::new(subscriber, Container::legacy(moq_mux::container::Kind::Video)),
 			Buffered(Vec::new(), Default::default()),
 		));
 		let picture = |index: u64, keyframe: bool| moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_millis(index * 20).unwrap(),
+			decode: None,
 			duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
 			keyframe,
 			payload: Bytes::from_static(b"picture"),
@@ -2508,7 +2511,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		let mut options = moq_audio::decode::Options::new();
 		options.delay = moq_audio::decode::Delay {
 			min: Some(delay),
@@ -2545,6 +2548,7 @@ mod tests {
 		});
 		let pcm = |micros: u64, samples: usize, sample: f32| moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+			decode: None,
 			duration: Some(moq_net::Timestamp::from_scale(samples as u64, 44_100).unwrap()),
 			keyframe: true,
 			payload: std::iter::repeat_n(sample.to_le_bytes(), samples)
@@ -2586,7 +2590,7 @@ mod tests {
 		let track = broadcast
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio));
 		for index in 0..3 {
 			producer.write(packet(index, 0.25)).unwrap();
 		}
@@ -2681,7 +2685,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let video = moq_mux::container::Producer::new(video, Container::Legacy(moq_mux::container::Kind::Video));
+		let video = moq_mux::container::Producer::new(video, Container::legacy(moq_mux::container::Kind::Video));
 		let video_play = Video {
 			presentation: media.presentation.clone(),
 			frames: media.video.clone(),
@@ -2692,11 +2696,12 @@ mod tests {
 			delay: tokio::sync::watch::channel(None).1,
 		};
 		let video_task = tokio::spawn(video_play.run(
-			moq_mux::container::Consumer::new(subscriber, Container::Legacy(moq_mux::container::Kind::Video)),
+			moq_mux::container::Consumer::new(subscriber, Container::legacy(moq_mux::container::Kind::Video)),
 			Passthrough(None),
 		));
 		let picture = |millis: u64, keyframe: bool| moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_millis(millis).unwrap(),
+			decode: None,
 			duration: Some(moq_net::Timestamp::from_millis(20).unwrap()),
 			keyframe,
 			payload: Bytes::from_static(b"picture"),
@@ -2748,7 +2753,7 @@ mod tests {
 		catalog
 			.audio(
 				track,
-				Container::Legacy(moq_mux::container::Kind::Audio),
+				Container::legacy(moq_mux::container::Kind::Audio),
 				AudioConfig::new(AudioCodec::Pcm, SAMPLE_RATE, 1),
 			)
 			.unwrap()
@@ -2762,6 +2767,7 @@ mod tests {
 			.collect();
 		moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_scale(index * PACKET, SAMPLE_RATE as u64).unwrap(),
+			decode: None,
 			duration: None,
 			payload: Bytes::from(payload),
 			keyframe: true,
@@ -3099,7 +3105,7 @@ mod tests {
 				.broadcast()
 				.create_track(name, hang::container::track_info(hang::catalog::PRIORITY.audio))
 				.unwrap();
-			moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Audio))
+			moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Audio))
 		};
 		let (mut a, mut b) = (track("a"), track("b"));
 		let point = |catalog: &mut catalog::Producer, track: &str| {
@@ -3177,7 +3183,7 @@ mod tests {
 		}
 	}
 
-	/// Publish an audio-only broadcast at `room` under a fresh instance, returning what keeps
+	/// Publish an audio-only broadcast at `room` under a fresh identity, returning what keeps
 	/// it up and its one rendition.
 	fn publish(
 		origin: &moq_net::origin::Producer,
@@ -3193,7 +3199,7 @@ mod tests {
 		(route, catalog, audio)
 	}
 
-	/// Answer the next request through `claim` with one `audio` rendition, under a fresh instance.
+	/// Answer the next request through `claim` with one `audio` rendition, under a fresh identity.
 	async fn answer(
 		claim: &moq_net::origin::Claim,
 	) -> (
@@ -3245,7 +3251,7 @@ mod tests {
 		player.abort();
 	}
 
-	/// A restarted publisher announces a fresh instance while its old run still
+	/// A restarted publisher announces a fresh identity while its old run still
 	/// stands. The restart drops the old broadcast and plays the new one, whose
 	/// timeline starts over, instead of waiting for it to catch up.
 	#[tokio::test]
@@ -3293,7 +3299,7 @@ mod tests {
 		assert!(recorder.events().iter().any(|event| matches!(event, Event::Failed(_))));
 	}
 
-	/// A restart that overlaps the old route still replaces it: it is a new instance, and
+	/// A restart that overlaps the old route still replaces it: it is a new identity, and
 	/// the newest announcement at the exact path wins it.
 	#[tokio::test]
 	async fn an_overlapping_republish_plays_the_new_broadcast() {
@@ -3457,7 +3463,7 @@ mod tests {
 	}
 
 	/// The exact route goes while the old run still holds its delay, and a covering
-	/// route takes over under another instance. Playback reaches the covering route as
+	/// route takes over under another identity. Playback reaches the covering route as
 	/// a restart.
 	#[tokio::test]
 	async fn a_handoff_to_a_covering_route_plays_on_while_draining() {
@@ -3466,7 +3472,7 @@ mod tests {
 		const OLD: f32 = 0.25;
 		const NEW: f32 = 0.5;
 		let origin = moq_tokio::origin::spawn();
-		// One instance, served by the exact route and then answered again behind a covering one.
+		// One identity, served by the exact route and then answered again behind a covering one.
 		let (exact, exact_catalog, mut old) = publish(&origin);
 		let recorder = Recorder::default();
 		let player = tokio::spawn(media(&origin, Duration::from_millis(500), recorder.clone()).run());
@@ -3491,7 +3497,7 @@ mod tests {
 		drop((mirror, mirror_catalog, copy, pool, exact, exact_catalog, old));
 	}
 
-	/// Re-pricing the same instance is an update, which playback rides through on
+	/// Re-pricing the same identity is an update, which playback rides through on
 	/// one sink rather than starting over.
 	#[tokio::test]
 	async fn a_reprice_keeps_playing() {
@@ -3594,7 +3600,7 @@ mod tests {
 			.broadcast()
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut producer = moq_mux::container::Producer::new(track, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut producer = moq_mux::container::Producer::new(track, Container::legacy(moq_mux::container::Kind::Data));
 		let mut config = moq_video::encode::Config::new(64, 64, moq_video::FrameRate::new(30, 1).unwrap());
 		config.kind = moq_video::encode::Kind::Software;
 		config.join = Duration::from_secs(4);
@@ -3607,6 +3613,7 @@ mod tests {
 				producer
 					.write(moq_mux::container::Frame {
 						timestamp: encoded.timestamp,
+						decode: None,
 						duration: None,
 						payload: encoded.payload,
 						keyframe: index == 0,

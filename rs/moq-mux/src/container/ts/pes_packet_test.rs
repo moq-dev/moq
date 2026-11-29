@@ -247,7 +247,7 @@ async fn read_until(
 	let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let mut frames = Vec::new();
 	loop {

@@ -12,9 +12,8 @@ use jni::sys::{self, JNI_VERSION_1_6, jint};
 use jni::{Env, JavaVM, jni_sig, jni_str};
 
 /// Called by the JVM on `System.loadLibrary("moq_ffi")`. The name is fixed by
-/// the JNI spec, so it can't follow Rust's snake_case convention.
+/// the JNI spec; rustc exempts `no_mangle` items from its snake_case lint.
 #[unsafe(no_mangle)]
-#[expect(non_snake_case, reason = "the JNI spec names this symbol")]
 pub extern "system" fn JNI_OnLoad(vm: *mut sys::JavaVM, _reserved: *mut c_void) -> jint {
 	// SAFETY: per the JNI spec the JVM hands `JNI_OnLoad` a valid `JavaVM` pointer.
 	let vm = unsafe { JavaVM::from_raw(vm) };

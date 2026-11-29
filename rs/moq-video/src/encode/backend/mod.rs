@@ -459,13 +459,21 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 		if let Some(device) = config.input
 			&& (!attempt.hardware || !attempt.candidate.vulkan)
 		{
-			tried.push(format!("{name}: cannot import external Vulkan {device}"));
+			let reason = format!("{name}: cannot import external Vulkan {device}");
+			if attempt.hardware {
+				refused.push(reason.clone());
+			}
+			tried.push(reason);
 			continue;
 		}
 		match config.device.takes(attempt.candidate.drives) {
 			Ok(true) => {}
 			Ok(false) => {
-				tried.push(format!("{name}: does not open {}", config.device));
+				let reason = format!("{name}: does not open {}", config.device);
+				if attempt.hardware {
+					refused.push(reason.clone());
+				}
+				tried.push(reason);
 				continue;
 			}
 			// Telling whether this backend drives the named node failed, which
@@ -482,20 +490,17 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 		match (attempt.candidate.open)(config) {
 			Ok(backend) => {
 				// `Auto` returning a software encoder is otherwise invisible except for
-				// its CPU cost. Include runtime failures when hardware candidates existed.
+				// its CPU cost, so name each hardware candidate it fell past and why.
 				if !attempt.hardware && matches!(&config.kind, Kind::Auto) {
-					if refused.is_empty() {
-						tracing::warn!(
-							encoder = name,
-							"no hardware encoder available, falling back to software"
-						);
-					} else {
-						tracing::warn!(
-							encoder = name,
-							refused = %refused.join(", "),
-							"no hardware encoder available, falling back to software"
-						);
-					}
+					let refused = match refused.is_empty() {
+						true => "none in this build".to_owned(),
+						false => refused.join(", "),
+					};
+					tracing::warn!(
+						encoder = name,
+						%refused,
+						"no hardware encoder available, falling back to software"
+					);
 				}
 				return Ok(backend);
 			}
@@ -574,7 +579,11 @@ pub(crate) mod test_util {
 		#[cfg_attr(
 			all(
 				feature = "openh264",
-				not(any(apple, all(target_os = "linux", any(feature = "nvidia", feature = "vaapi"))))
+				not(any(
+					apple,
+					target_os = "windows",
+					all(target_os = "linux", any(feature = "nvidia", feature = "vaapi"))
+				))
 			),
 			expect(dead_code, reason = "only the hardware encoders' tests bound the peak")
 		)]
@@ -902,12 +911,37 @@ mod tests {
 		);
 	}
 
+	/// Hardware passed over for driving another device than the named one is
+	/// hardware the software pick fell past, so the warning names it too.
+	#[tracing_test::traced_test]
+	#[test]
+	fn falling_past_hardware_for_another_device_warns() {
+		const RENDER: Candidate = Candidate {
+			name: "render",
+			open: |_| panic!("opened a render backend for a codec node"),
+			drives: Drives::Render,
+			..WORKING
+		};
+
+		let mut config = config();
+		config.device = crate::Device::Video("/dev/video11".into());
+		select(vec![Attempt::hardware(&RENDER), Attempt::software(&WORKING)], &config).unwrap();
+		logs_assert(
+			|lines: &[&str]| match lines.iter().find(|line| line.contains("falling back to software")) {
+				Some(warning) if warning.contains("render: does not open codec node /dev/video11") => Ok(()),
+				Some(warning) => Err(format!("warning does not name the passed-over hardware: {warning}")),
+				None => Err("no fallback warning".to_owned()),
+			},
+		);
+	}
+
 	#[tracing_test::traced_test]
 	#[test]
 	fn auto_without_hardware_warns() {
 		let backend = select(vec![Attempt::software(&WORKING)], &config()).unwrap();
 		assert_eq!(backend.name(), "stub");
 		assert!(logs_contain("falling back to software"));
+		assert!(logs_contain("none in this build"));
 	}
 
 	#[tracing_test::traced_test]

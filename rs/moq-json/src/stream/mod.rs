@@ -49,6 +49,7 @@ mod test {
 	use serde_json::{Value, json};
 
 	use super::*;
+	use crate::on_demand::OnDemand;
 
 	/// The next key of a scale-less track, whose writes name their group keys: keys only have to
 	/// increase, so one counter serves every track a test writes.
@@ -91,6 +92,96 @@ mod test {
 		producer.append(&json!({ "n": 3 }), at).unwrap();
 		let _finished = producer.finish().unwrap();
 		assert_eq!(drain(consume(track)), vec![json!({ "n": 1 }), json!({ "n": 3 })]);
+	}
+
+	/// Serve a reader's lookup of the on-demand log with a producer, returning it and the reader.
+	fn serve(broadcast: &mut OnDemand) -> (Producer<Value>, moq_net::track::Subscriber) {
+		let (track, reader) = broadcast.serve();
+		(Producer::new(track, Config::default()), reader)
+	}
+
+	/// What a reader reads once it has read every record available: the log's end or its failure.
+	fn ending(mut consumer: Consumer<Value>) -> Poll<crate::Result<Option<crate::Timed<Value>>>> {
+		let waiter = kio::Waiter::noop();
+		loop {
+			match consumer.poll_next(&waiter) {
+				Poll::Ready(Ok(Some(_))) => continue,
+				other => return other,
+			}
+		}
+	}
+
+	/// A reader of a log dropped unfinished reads `Dropped`, in the group it holds too, and the
+	/// log is not asked for again: the next producer would start a second log the reader would
+	/// take for the rest of this one.
+	#[test]
+	fn a_log_dropped_while_read_ends_rather_than_restarting() {
+		let mut broadcast = OnDemand::new("log");
+		let (mut producer, mut groups) = serve(&mut broadcast);
+		producer.append(&json!({ "n": 1 }), key()).unwrap();
+
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
+			panic!("expected the log's group");
+		};
+		drop(producer);
+		let ended = loop {
+			match group.poll_read_frame(&waiter) {
+				Poll::Ready(Ok(Some(_))) => continue,
+				other => break other,
+			}
+		};
+		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
+		let next = groups.poll_recv_group(&waiter);
+		assert!(matches!(next, Poll::Ready(Err(moq_net::Error::Dropped))));
+		assert!(!broadcast.asked_again());
+	}
+
+	/// A log nobody reads any more ends cleanly when its producer drops unfinished, and a later
+	/// reader's lookup asks for a fresh log.
+	#[test]
+	fn an_unwanted_log_drops_cleanly() {
+		let mut broadcast = OnDemand::new("log");
+		let (mut producer, reader) = serve(&mut broadcast);
+		producer.append(&json!({ "n": 1 }), key()).unwrap();
+		drop(reader);
+		let demand = producer.demand();
+		assert!(!demand.wanted());
+
+		drop(producer);
+		let closed = demand.closed().now_or_never();
+		assert!(matches!(closed, Some(Ok(()))), "{closed:?}");
+		assert!(!broadcast.asked_again());
+
+		let (mut producer, reader) = serve(&mut broadcast);
+		producer.append(&json!({ "n": 2 }), key()).unwrap();
+		let _finished = producer.finish().unwrap();
+		assert_eq!(drain(consume(reader)), vec![json!({ "n": 2 })]);
+	}
+
+	/// A reader joining after the publisher saw the log go idle, but before it dropped the
+	/// producer, reads `Dropped` rather than being handed to a next producer, whose log would
+	/// start over.
+	#[test]
+	fn a_reader_joining_an_idle_drop_reads_dropped() {
+		let mut broadcast = OnDemand::new("log");
+		let (mut producer, reader) = serve(&mut broadcast);
+		producer.append(&json!({ "n": 1 }), key()).unwrap();
+		drop(reader);
+		let demand = producer.demand();
+		assert!(!demand.wanted());
+
+		let joined = broadcast.join();
+		drop(producer);
+		assert!(!broadcast.asked_again());
+		let ended = match joined.now_or_never().unwrap() {
+			Ok(reader) => ending(consume(reader)),
+			Err(err) => Poll::Ready(Err(err.into())),
+		};
+		assert!(
+			matches!(ended, Poll::Ready(Err(crate::Error::Net(moq_net::Error::Dropped)))),
+			"{ended:?}"
+		);
 	}
 
 	#[test]

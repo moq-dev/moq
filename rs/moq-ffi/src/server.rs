@@ -46,10 +46,10 @@ pub struct MoqServerConfig {
 /// The served TLS identity for a [`MoqServerConfig`].
 #[derive(Clone, Debug, Default, uniffi::Record)]
 pub struct MoqServerTls {
-	/// PEM certificate chain files, one per identity.
+	/// PEM certificate chain files, one per identity, read once when the server starts.
 	#[uniffi(default = [])]
 	pub cert: Vec<String>,
-	/// PEM private key files, paired with `cert` in order.
+	/// PEM private key files, paired with `cert` in order, read once when the server starts.
 	#[uniffi(default = [])]
 	pub key: Vec<String>,
 	/// Hostnames to generate a self-signed certificate for.

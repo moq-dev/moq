@@ -19,7 +19,12 @@ just test stream-credit --version moq-lite-07-wip --engine chromium --timeout 12
 Each run covers lite-07 and lite-06 in Chromium and Firefox, about 15 seconds
 per cell. `cargo build -p moq-relay` builds the relay from this checkout.
 `STREAM_CREDIT_PROFILE` picks its cargo profile, and `RELAY_BIN` points at a
-prebuilt relay instead. A failing run keeps its run directory: the relay log
+prebuilt relay instead. The scheduled Interop run uses `release`: on its 4-vCPU
+runner a debug relay takes about 1.4 cores, the host saturates, and the high tier
+misses groups past its 500 ms budget (7 of 72 lite-07 and lite-06 cells, against 0
+of 72 in release).
+A run on a starved host fails the same way, so check the host's load before
+reading a high-tier miss as a scheduling bug. A failing run keeps its run directory: the relay log
 (with the publisher's scheduling at debug level), and per cell the page's
 console, `report.json` with every group each track read, or `pending.json`
 with the tracks still open.
@@ -40,7 +45,10 @@ The driver plays every other part:
   Chromium or Firefox. It dials the relay over WebTransport only and subscribes
   to every track in three tiers of subscriber priority. A group that stops
   early for any reason but going stale (`OLD`) is fetched, as a reader that
-  still wants it would:
+  still wants it would. A lite-07 fetch is a one-shot subscription whose group
+  competes for the same cap, so the relay may reset it with TOO\_FAR\_BEHIND
+  as well, and the tab asks again, as the draft tells a subscriber that still
+  wants a preempted group to:
 
   | Tier | Priority | Tracks | Delay budget |
   | --- | --- | --- | --- |

@@ -27,7 +27,7 @@ fn quic() -> moq_tokio::quic::Config {
 /// A self-signed certificate on disk, which both relays load: workers refuse
 /// `listen.tls.generate`.
 fn certificate(dir: &Path) -> (PathBuf, PathBuf) {
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
 	let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
 	params.serial_number = Some(1u64.into());
 	let cert = params.self_signed(&key).expect("self-signed cert");
@@ -36,7 +36,7 @@ fn certificate(dir: &Path) -> (PathBuf, PathBuf) {
 	std::fs::write(&cert_path, cert.pem()).expect("write cert");
 	std::fs::write(
 		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.expect("write key");
 	(cert_path, key_path)
@@ -172,7 +172,7 @@ async fn a_relay_takes_over_across_backends() {
 /// third relay take over.
 async fn takes_over(from: Backend, to: Backend) {
 	kio::clock::host_time(); // real relays on real sockets
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = certificate(dir.path());
 
@@ -231,7 +231,7 @@ async fn takes_over(from: Backend, to: Backend) {
 		.expect("a third relay took over while the old one served");
 	assert!(format!("{refused:#}").contains("refused"), "{refused:#}");
 
-	// One instance of the node's stats at a time: the old relay's, so far.
+	// One identity of the node's stats at a time: the old relay's, so far.
 	let mut stats = new_origin.follow(".stats/node/test", None).unwrap();
 	assert!(
 		stats.available().now_or_never().is_none(),
@@ -258,7 +258,7 @@ async fn takes_over(from: Backend, to: Backend) {
 #[tokio::test]
 async fn the_old_relay_outlives_a_new_one_that_dies() {
 	kio::clock::host_time(); // real relays on real sockets
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = certificate(dir.path());
 	// Neither an idle session nor the drain deadline ends a session (see `NEVER`), so
@@ -384,20 +384,22 @@ fn stand_in(dir: &Path, cert: &Path, key: &Path, notify: &Path) -> StandIn {
 
 /// [`stand_in`], with a `drain_timeout` of `drain`.
 fn stand_in_draining(dir: &Path, cert: &Path, key: &Path, notify: &Path, drain: &str) -> StandIn {
-	let child = tokio::process::Command::new(env!("CARGO_BIN_EXE_moq-relay"))
-		.arg("--handoff-supervise")
-		.env_clear()
-		.env("MOQ_LISTEN", "127.0.0.1:0")
-		.env("MOQ_LISTEN_TLS_CERT", cert)
-		.env("MOQ_LISTEN_TLS_KEY", key)
-		.env("MOQ_RUNTIME_WORKERS", "1")
-		.env("MOQ_AUTH_PUBLIC", "")
-		.env("MOQ_HANDOFF_SOCKET", dir.join("handoff.sock"))
-		.env("NOTIFY_SOCKET", notify)
-		.env("MOQ_DRAIN_TIMEOUT", drain)
-		.kill_on_drop(true)
-		.spawn()
-		.expect("start the stand-in");
+	let child = tokio::process::Command::new(
+		std::env::var_os("CARGO_BIN_EXE_moq-relay").expect("cargo sets CARGO_BIN_EXE_moq-relay"),
+	)
+	.arg("--handoff-supervise")
+	.env_clear()
+	.env("MOQ_LISTEN", "127.0.0.1:0")
+	.env("MOQ_LISTEN_TLS_CERT", cert)
+	.env("MOQ_LISTEN_TLS_KEY", key)
+	.env("MOQ_RUNTIME_WORKERS", "1")
+	.env("MOQ_AUTH_PUBLIC", "")
+	.env("MOQ_HANDOFF_SOCKET", dir.join("handoff.sock"))
+	.env("NOTIFY_SOCKET", notify)
+	.env("MOQ_DRAIN_TIMEOUT", drain)
+	.kill_on_drop(true)
+	.spawn()
+	.expect("start the stand-in");
 	StandIn(child)
 }
 
@@ -444,21 +446,23 @@ async fn a_relay_no_successor_takes_over_from_drains() {
 /// Start a relay process with its config in the environment, serving QUIC on `port`
 /// with a shared reset key, and sessions that outlast the test unless closed.
 fn relay(dir: &Path, cert: &Path, key: &Path, port: u16, notify: &Path) -> tokio::process::Child {
-	tokio::process::Command::new(env!("CARGO_BIN_EXE_moq-relay"))
-		.env_clear()
-		.env("MOQ_LISTEN", format!("127.0.0.1:{port}"))
-		.env("MOQ_LISTEN_TLS_CERT", cert)
-		.env("MOQ_LISTEN_TLS_KEY", key)
-		.env("MOQ_LISTEN_RESET_SECRET", dir.join("reset.key"))
-		.env("MOQ_QUIC_IDLE_TIMEOUT", format!("{}s", NEVER.as_secs()))
-		.env("MOQ_DRAIN_TIMEOUT", format!("{}s", NEVER.as_secs()))
-		.env("MOQ_RUNTIME_WORKERS", "2")
-		.env("MOQ_AUTH_PUBLIC", "")
-		.env("MOQ_HANDOFF_SOCKET", dir.join("handoff.sock"))
-		.env("NOTIFY_SOCKET", notify)
-		.kill_on_drop(true)
-		.spawn()
-		.expect("start the relay")
+	tokio::process::Command::new(
+		std::env::var_os("CARGO_BIN_EXE_moq-relay").expect("cargo sets CARGO_BIN_EXE_moq-relay"),
+	)
+	.env_clear()
+	.env("MOQ_LISTEN", format!("127.0.0.1:{port}"))
+	.env("MOQ_LISTEN_TLS_CERT", cert)
+	.env("MOQ_LISTEN_TLS_KEY", key)
+	.env("MOQ_LISTEN_RESET_SECRET", dir.join("reset.key"))
+	.env("MOQ_QUIC_IDLE_TIMEOUT", format!("{}s", NEVER.as_secs()))
+	.env("MOQ_DRAIN_TIMEOUT", format!("{}s", NEVER.as_secs()))
+	.env("MOQ_RUNTIME_WORKERS", "2")
+	.env("MOQ_AUTH_PUBLIC", "")
+	.env("MOQ_HANDOFF_SOCKET", dir.join("handoff.sock"))
+	.env("NOTIFY_SOCKET", notify)
+	.kill_on_drop(true)
+	.spawn()
+	.expect("start the relay")
 }
 
 /// A new relay killed while the old one drains leaves its clients to the old one,
@@ -467,7 +471,7 @@ fn relay(dir: &Path, cert: &Path, key: &Path, port: u16, notify: &Path) -> tokio
 #[tokio::test]
 async fn a_killed_relay_s_clients_are_reset_by_the_one_it_replaced() {
 	kio::clock::host_time(); // real relays in real processes
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = certificate(dir.path());
 	std::fs::write(dir.path().join("reset.key"), "ab".repeat(32)).unwrap();
@@ -481,7 +485,7 @@ async fn a_killed_relay_s_clients_are_reset_by_the_one_it_replaced() {
 	let url = format!("https://127.0.0.1:{port}/handoff");
 	let mut quic = quic();
 	// Keeps sending, so a reset comes back at once.
-	quic.keep_alive = Some(Duration::from_millis(200).into());
+	quic.ping_interval = Some(Duration::from_millis(200).into());
 
 	let mut old = relay(dir.path(), &cert, &key, port, &notify_path);
 	ready(&notify, &mut old).await;
