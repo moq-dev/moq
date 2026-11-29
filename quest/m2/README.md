@@ -12,6 +12,8 @@ main into release.
 
 ## Plan
 
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` full-codebase API audit): ✅ added [api-audit](/quest/m2/api-audit/README.md) to `m2` for breaking public API fixes across Rust, TypeScript, `moq-ffi`, `libmoq`, and language wrappers, while placing non-breaking bug and validation fixes in `m3` ([api-audit-rust-and-ffi-fixes](/quest/m3/api-audit-rust-and-ffi-fixes.md), [api-audit-js-fixes](/quest/m3/api-audit-js-fixes.md)) and deferring the `moq-tokio` binary scaffolding split to [moq-tokio-bin-split](/quest/m3/moq-tokio-bin-split.md) (rejected: `m2` breaking only; dropping non-breaking fixes; splitting `moq-tokio` before `0.22.0`; replacing `MoqTrackInfo.max_age`/`MoqDelay.max` `Option<Duration>` with an enum).
+
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ added [proving strict lite-07 wire-affecting implicit invariants](/quest/m2/lite07-wire-invariants.md) to `m2` gating [lite07-finalize](/quest/m2/lite07-finalize.md), checking cache/gap-proof soundness, non-overlapping group spans and timestamps, range/drop/reset accounting, and peer-reachable wire bounds with `kio::model` and Verus before `lite-07` freezes, while the remaining core invariant proofs and Rust TLA+ retirement live in [m4/formal-invariants](/quest/m4/formal-invariants/README.md) (rejected: deferring all invariant proofs past `0.22.0`; pulling all non-wire or `moq-auth` invariants into `m2`).
 
 Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit of 100 recently merged PRs):
