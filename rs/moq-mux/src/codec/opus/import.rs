@@ -227,7 +227,7 @@ mod tests {
 			.unwrap();
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
+			crate::catalog::hang::Container::loc(crate::container::Kind::Data),
 		);
 		let frame = kio::clock::timeout(Duration::from_secs(1), media.read_frame())
 			.await

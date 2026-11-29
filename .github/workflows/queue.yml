@@ -28,7 +28,7 @@ jobs:
   # that workflow only at refs/heads/main: a PR's edit to queue-build.yml runs
   # only after it lands.
   build:
-    name: Queue build
+    name: Merge queue
     uses: moq-dev/moq/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] this repository's own main, the one ref its runner group admits
     # The build's report job posts the required `Queue` check run itself.
     permissions:

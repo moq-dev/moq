@@ -1943,7 +1943,7 @@ mod tests {
 		async fn reader(&self, delay: Delay) -> Consumer<Container> {
 			Consumer::new(
 				self.subscribe(delay).await,
-				Container::Legacy(crate::container::Kind::Data),
+				Container::legacy(crate::container::Kind::Data),
 			)
 		}
 	}
@@ -2046,7 +2046,7 @@ mod tests {
 
 	/// Append a finished group keyed by its first frame's time, as a container producer keys
 	/// them, so a live join measures it in the track's timescale and the publisher says no group
-	/// starts between it and the last (Container::Legacy(crate::container::Kind::Data) format).
+	/// starts between it and the last (Container::legacy(crate::container::Kind::Data) format).
 	fn append_timed(track: &mut moq_net::track::Producer, timestamps: &[Timestamp]) {
 		let mut group = track.append_group(timestamps[0]).unwrap();
 		for (timestamp, decode) in decoded(timestamps) {
@@ -2057,14 +2057,14 @@ mod tests {
 				keyframe: false,
 				duration: None,
 			};
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(&mut group, &[frame])
 				.unwrap();
 		}
 		group.finish().unwrap();
 	}
 
-	/// Write a finished group with explicit sequence and timestamps (Container::Legacy(crate::container::Kind::Data) format).
+	/// Write a finished group with explicit sequence and timestamps (Container::legacy(crate::container::Kind::Data) format).
 	fn write_group(track: &mut moq_net::track::Producer, sequence: u64, timestamps: &[Timestamp]) {
 		let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
 		for (timestamp, decode) in decoded(timestamps) {
@@ -2075,7 +2075,7 @@ mod tests {
 				keyframe: false,
 				duration: None,
 			};
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(&mut group, &[frame])
 				.unwrap();
 		}
@@ -2126,7 +2126,7 @@ mod tests {
 		max_delay: std::time::Duration,
 	) -> Consumer<Container> {
 		let control = track.control();
-		let mut consumer = Consumer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(track, Container::legacy(crate::container::Kind::Data));
 		consumer.set_delay(Delay {
 			max: Some(max_delay),
 			..Delay::default()
@@ -2158,7 +2158,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 0, &[ts(0)]);
 		let _track = track.finish().unwrap();
@@ -2174,7 +2174,7 @@ mod tests {
 
 	fn write_marker_group(track: &mut moq_net::track::Producer, sequence: u64, timestamp: Timestamp) {
 		let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
-		Container::Legacy(crate::container::Kind::Audio)
+		Container::legacy(crate::container::Kind::Audio)
 			.write(
 				&mut group,
 				&[Frame {
@@ -2221,9 +2221,9 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Audio));
+		let mut consumer = Consumer::new(subscription, Container::legacy(crate::container::Kind::Audio));
 		let mut head = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Audio)
+		Container::legacy(crate::container::Kind::Audio)
 			.write(
 				&mut head,
 				&[Frame {
@@ -2264,7 +2264,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Audio));
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Audio));
 		write_marker_group(&mut track, 16, ts(1_000_000));
 
 		let mut read = async || {
@@ -2290,9 +2290,9 @@ mod tests {
 		}]);
 		let mut reader = Consumer::new(
 			track.subscribe(subscription),
-			Container::Legacy(crate::container::Kind::Data),
+			Container::legacy(crate::container::Kind::Data),
 		);
-		let mut producer = crate::container::Producer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut producer = crate::container::Producer::new(track, Container::legacy(crate::container::Kind::Data));
 		let frame = |micros, payload: &'static [u8]| Frame {
 			timestamp: ts(micros),
 			decode: None,
@@ -2323,7 +2323,7 @@ mod tests {
 		}]);
 		let mut reader = Consumer::new(
 			track.subscribe(subscription),
-			Container::Legacy(crate::container::Kind::Data),
+			Container::legacy(crate::container::Kind::Data),
 		);
 		write_group(&mut track, 0, &[ts(0), ts(10_000)]);
 		let mut group = track.create_group(moq_net::group::Info { start: 20_000 }).unwrap();
@@ -2390,7 +2390,7 @@ mod tests {
 				)]),
 			)
 			.await;
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 		write_group(&mut copy.track, 0, &[ts(0)]);
 		carried().await;
 		assert!(matches!(
@@ -2443,7 +2443,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 		assert_eq!(reader.arrival(), None, "nothing read yet");
 
 		let first = kio::clock::now();
@@ -2486,7 +2486,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Audio));
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Audio));
 		reader.set_delay(
 			Delay::default()
 				.with_min(Duration::from_millis(50))
@@ -2558,7 +2558,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Audio)).live();
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Audio)).live();
 		assert!(matches!(
 			reader.read().await.unwrap(),
 			Some(Read::Frame { group: 4, .. })
@@ -2585,7 +2585,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Audio));
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Audio));
 		assert!(matches!(
 			reader.read().await.unwrap(),
 			Some(Read::Frame { group: 1, .. })
@@ -2672,7 +2672,7 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Audio));
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Audio));
 		carried().await;
 		assert!(reader.poll_read(&kio::Waiter::noop()).is_pending());
 		write_group(&mut track, 1, &[ts(20_000)]);
@@ -2702,7 +2702,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Audio)).live();
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Audio)).live();
 		// Group 3 holds no frame yet, so the start waits, though the publisher answered.
 		assert!(
 			kio::clock::timeout(Duration::from_millis(1), reader.read())
@@ -2721,7 +2721,7 @@ mod tests {
 			keyframe: false,
 			duration: None,
 		};
-		Container::Legacy(crate::container::Kind::Audio)
+		Container::legacy(crate::container::Kind::Audio)
 			.write(&mut open, &[frame])
 			.unwrap();
 		open.finish().unwrap();
@@ -2750,7 +2750,7 @@ mod tests {
 				)]),
 			)
 			.await;
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 		write_group(&mut copy.track, 0, &[ts(0)]);
 		carried().await;
 		assert!(matches!(
@@ -2794,7 +2794,7 @@ mod tests {
 					),
 				)
 				.await;
-			let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+			let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 			write_group(&mut copy.track, 0, &[ts(0)]);
 			carried().await;
 			assert!(matches!(
@@ -2826,7 +2826,7 @@ mod tests {
 				)]),
 			)
 			.await;
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 		reader.set_delay(
 			Delay::default()
 				.with_min(Duration::from_millis(100))
@@ -2893,7 +2893,7 @@ mod tests {
 				)]),
 			)
 			.await;
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 		write_group(&mut copy.track, 0, &[ts(0)]);
 		carried().await;
 		assert!(matches!(
@@ -2931,7 +2931,7 @@ mod tests {
 				)]),
 			)
 			.await;
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 		write_group(&mut copy.track, 0, &[ts(0)]);
 		copy.track.skip_groups(1..2);
 		carried().await;
@@ -2961,7 +2961,7 @@ mod tests {
 		let subscriber = copy
 			.subscribe_with(crate::container::test_util::within(Duration::from_secs(1)))
 			.await;
-		let mut reader = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 		reader.set_delay(
 			Delay::default()
 				.with_min(Duration::from_millis(100))
@@ -2988,7 +2988,7 @@ mod tests {
 			keyframe: false,
 			duration: None,
 		};
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(&mut stalled, &[frame])
 			.unwrap();
 		write_group(&mut copy.track, 1, &[ts(500_000)]);
@@ -3090,7 +3090,7 @@ mod tests {
 		}]);
 		let mut reader = Consumer::new(
 			track.subscribe(subscription),
-			Container::Legacy(crate::container::Kind::Data),
+			Container::legacy(crate::container::Kind::Data),
 		);
 		reader.max_delay = Duration::ZERO;
 		// The current group stays open, so only a skip moves past it.
@@ -3130,7 +3130,7 @@ mod tests {
 			crate::container::Kind::Audio,
 			crate::container::Kind::Video,
 		] {
-			let read = Container::Legacy(kind).decode(moq_net::frame::Frame::new(ts(0), Bytes::new()));
+			let read = Container::legacy(kind).decode(moq_net::frame::Frame::new(ts(0), Bytes::new()));
 			match kind {
 				crate::container::Kind::Data => assert!(matches!(read, Ok(frames) if frames.is_empty())),
 				_ => assert!(read.is_err(), "{kind:?}: {read:?}"),
@@ -3152,7 +3152,7 @@ mod tests {
 				}]);
 				let mut reader = Consumer::new(
 					track.subscribe(subscription),
-					Container::Legacy(crate::container::Kind::Data),
+					Container::legacy(crate::container::Kind::Data),
 				);
 				write_group(&mut track, 0, &[ts(0)]);
 				let mut group = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
@@ -3221,7 +3221,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Audio));
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Audio));
 		write_group(&mut track, 0, &[ts(0), ts(10_000)]);
 		write_group(&mut track, 2, &[ts(1_000_000), ts(1_010_000)]);
 		write_marker_group(&mut track, 3, ts(1_020_000));
@@ -3259,7 +3259,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Audio));
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Audio));
 		write_group(&mut track, 0, &[ts(0), ts(10_000)]);
 		track.skip_groups(1..1_000_000);
 		write_group(&mut track, 1_000_000, &[ts(1_000_000), ts(1_010_000)]);
@@ -3355,8 +3355,8 @@ mod tests {
 		let track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscription =
 			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
-		let wire = Container::Legacy(crate::container::Kind::Video);
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Video));
+		let wire = Container::legacy(crate::container::Kind::Video);
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Video));
 		for pictures in groups {
 			let start = pictures[0];
 			let mut group = track.create_group(moq_net::group::Info { start }).unwrap();
@@ -3448,8 +3448,8 @@ mod tests {
 		let track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscription =
 			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
-		let wire = Container::Legacy(crate::container::Kind::Video);
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Video));
+		let wire = Container::legacy(crate::container::Kind::Video);
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Video));
 		let frame = |micros: u64, keyframe| Frame {
 			timestamp: ts(micros),
 			decode: None,
@@ -3491,8 +3491,8 @@ mod tests {
 		let mut track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscription =
 			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
-		let wire = Container::Legacy(crate::container::Kind::Video);
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Video));
+		let wire = Container::legacy(crate::container::Kind::Video);
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Video));
 		let frame = |micros: u64, keyframe| Frame {
 			timestamp: ts(micros),
 			decode: None,
@@ -3534,7 +3534,7 @@ mod tests {
 		let mut track = track_producer("gaps", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscription =
 			track.subscribe(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Video));
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Video));
 		write_group(&mut track, 0, &[ts(0), ts(40_000)]);
 		for _ in 0..2 {
 			assert!(matches!(reader.read().await.unwrap(), Some(Read::Frame { .. })));
@@ -3563,11 +3563,11 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Audio));
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Audio));
 		reader.max_delay = Duration::ZERO;
 		// Group 0 stays open, and is read before the newer group lands: the skip comes after the start.
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Audio)
+		Container::legacy(crate::container::Kind::Audio)
 			.write(
 				&mut group,
 				&[Frame {
@@ -3598,8 +3598,8 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Video));
-		let wire = Container::Legacy(crate::container::Kind::Video);
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Video));
+		let wire = Container::legacy(crate::container::Kind::Video);
 		for (sequence, start) in [(0, 0), (1, 33_000)] {
 			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
 			let frame = |timestamp: u64, payload| Frame {
@@ -3636,7 +3636,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut reader = Consumer::new(subscription, Container::Legacy(crate::container::Kind::Audio));
+		let mut reader = Consumer::new(subscription, Container::legacy(crate::container::Kind::Audio));
 		write_group(&mut track, 0, &[ts(0), ts(20_000)]);
 		let mut group = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
 		let frame = |timestamp: u64, payload| Frame {
@@ -3646,7 +3646,7 @@ mod tests {
 			keyframe: false,
 			duration: None,
 		};
-		Container::Legacy(crate::container::Kind::Audio)
+		Container::legacy(crate::container::Kind::Audio)
 			.write(
 				&mut group,
 				&[frame(50_000, Bytes::new()), frame(40_000, Bytes::from_static(&[1]))],
@@ -3669,7 +3669,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Audio));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Audio));
 
 		write_group(&mut track, 0, &[ts(0)]);
 		write_marker_group(&mut track, 1, ts(10_000));
@@ -3692,7 +3692,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Audio));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Audio));
 
 		write_group(&mut track, 0, &[ts(0)]);
 		// Group 1 never arrives.
@@ -3719,7 +3719,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Audio));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Audio));
 
 		write_group(&mut track, 0, &[ts(0)]);
 		track
@@ -3756,7 +3756,7 @@ mod tests {
 		};
 		assert_eq!(edge.group, 1);
 		subscriber = subscriber.with_range(edge.group..);
-		let mut consumer = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Audio));
+		let mut consumer = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Audio));
 
 		write_group(&mut track, 2, &[ts(1_000_000), ts(1_600_000)]);
 		let _track = track.finish().unwrap();
@@ -3776,13 +3776,13 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Audio));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Audio));
 		// Keep transport filtering out of this test so it isolates the mux skip logic.
 		consumer.max_delay = Duration::ZERO;
 
 		// Group 0 stays open, and is read before the newer group lands: the skip comes after the start.
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Audio)
+		Container::legacy(crate::container::Kind::Audio)
 			.write(
 				&mut group,
 				&[Frame {
@@ -3813,7 +3813,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 0, &[ts(0), ts(33_000), ts(66_000)]);
 		let _track = track.finish().unwrap();
@@ -3839,7 +3839,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		// 5 groups, 20ms spacing. Total span = 80ms, well within the 500ms max delay.
 		for i in 0..5u64 {
@@ -3858,12 +3858,12 @@ mod tests {
 		tokio::time::pause();
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track = track.subscribe(crate::container::test_util::within(Duration::from_millis(100)));
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		// Group 0: 5 frames, NOT finished (blocks consumer)
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		for f in 0..5u64 {
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(
 					&mut group0,
 					&[Frame {
@@ -3906,7 +3906,7 @@ mod tests {
 		// Group 0 at ts 0 keeps timestamps monotonic with sequence (groups 1-9 follow at
 		// g*50 ms), so the test exercises age skipping and not rewind detection.
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -3949,7 +3949,7 @@ mod tests {
 		let mut consumer = container_max_delay_only(consumer_track, Duration::from_millis(100));
 
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -4002,7 +4002,7 @@ mod tests {
 				keyframe: false,
 				duration: None,
 			};
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(group, &[frame])
 				.unwrap();
 		};
@@ -4060,7 +4060,7 @@ mod tests {
 				write_group(&mut track, g, &timestamps);
 			}
 			let mut last = track.create_group(moq_net::group::Info { start: 5 }).unwrap();
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(
 					&mut last,
 					&[Frame {
@@ -4118,7 +4118,7 @@ mod tests {
 		};
 		drain(&mut consumer);
 		for frame in frames(4) {
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(
 					&mut fifth,
 					&[Frame {
@@ -4145,7 +4145,7 @@ mod tests {
 	#[kio::test]
 	async fn a_frame_below_the_previous_start_aborts() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut consumer = Consumer::new(track.subscribe(None), Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(track.subscribe(None), Container::legacy(crate::container::Kind::Data));
 		write_group(&mut track, 0, &[ts(100_000)]);
 		assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(100_000));
 		write_group(&mut track, 1, &[ts(133_000), ts(0)]);
@@ -4171,7 +4171,7 @@ mod tests {
 	#[kio::test]
 	async fn b_frames_within_a_group_are_accepted() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut consumer = Consumer::new(track.subscribe(None), Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(track.subscribe(None), Container::legacy(crate::container::Kind::Data));
 		write_group(&mut track, 0, &[ts(0), ts(66_000), ts(33_000)]);
 		let _track = track.finish().unwrap();
 		let frames = continuous_frames(&mut consumer).await;
@@ -4184,7 +4184,7 @@ mod tests {
 	#[kio::test]
 	async fn open_gop_leading_pictures_above_the_previous_group_are_accepted() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut consumer = Consumer::new(track.subscribe(None), Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(track.subscribe(None), Container::legacy(crate::container::Kind::Data));
 		write_group(&mut track, 0, &[ts(0), ts(33_000)]);
 		// Read the first group before the second arrives: a superseded group is skipped
 		// for latency, which is not what this checks.
@@ -4215,7 +4215,7 @@ mod tests {
 					},
 				)]),
 			),
-			Container::Legacy(crate::container::Kind::Audio),
+			Container::legacy(crate::container::Kind::Audio),
 		);
 		write_group(&mut track, 0, &[ts(0)]);
 		write_marker_group(&mut track, 1, ts(10_000));
@@ -4238,7 +4238,7 @@ mod tests {
 					}),
 				]))
 				.await,
-				Container::Legacy(crate::container::Kind::Audio),
+				Container::legacy(crate::container::Kind::Audio),
 			);
 		consumer.max_delay = Duration::from_millis(300);
 		write_group(&mut copy.track, 0, &[ts(0)]);
@@ -4252,7 +4252,7 @@ mod tests {
 			keyframe: true,
 			duration: None,
 		};
-		Container::Legacy(crate::container::Kind::Audio)
+		Container::legacy(crate::container::Kind::Audio)
 			.write(
 				&mut group,
 				&[
@@ -4283,7 +4283,7 @@ mod tests {
 	#[kio::test]
 	async fn a_zero_budget_idle_resume_reports_the_shed_marker_as_a_gap() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut consumer = Consumer::new(track.subscribe(None), Container::Legacy(crate::container::Kind::Audio));
+		let mut consumer = Consumer::new(track.subscribe(None), Container::legacy(crate::container::Kind::Audio));
 		consumer.max_delay = Duration::ZERO;
 		write_group(&mut track, 0, &[ts(0)]);
 		assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(0));
@@ -4297,11 +4297,11 @@ mod tests {
 	#[kio::test]
 	async fn a_zero_budget_skip_reports_a_contiguous_shed_marker_as_a_gap() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut consumer = Consumer::new(track.subscribe(None), Container::Legacy(crate::container::Kind::Audio));
+		let mut consumer = Consumer::new(track.subscribe(None), Container::legacy(crate::container::Kind::Audio));
 		consumer.max_delay = Duration::ZERO;
 
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Audio)
+		Container::legacy(crate::container::Kind::Audio)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -4326,7 +4326,7 @@ mod tests {
 	#[kio::test]
 	async fn a_later_frame_below_the_previous_group_start_aborts() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut consumer = Consumer::new(track.subscribe(None), Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(track.subscribe(None), Container::legacy(crate::container::Kind::Data));
 		write_group(&mut track, 0, &[ts(100_000)]);
 		assert_eq!(consumer.read_frame().await.unwrap().unwrap().timestamp, ts(100_000));
 		write_group(&mut track, 1, &[ts(200_000), ts(50_000)]);
@@ -4356,7 +4356,7 @@ mod tests {
 			keyframe: false,
 			duration: None,
 		};
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(group, &[frame])
 			.unwrap();
 	}
@@ -4376,7 +4376,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Video));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Video));
 
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		let media = |timestamp| Frame {
@@ -4386,11 +4386,11 @@ mod tests {
 			keyframe: false,
 			duration: None,
 		};
-		Container::Legacy(crate::container::Kind::Video)
+		Container::legacy(crate::container::Kind::Video)
 			.write(&mut group, &[media(ts(0))])
 			.unwrap();
 		write_marker(&mut group, ts(16_000)); // closes the first frame
-		Container::Legacy(crate::container::Kind::Video)
+		Container::legacy(crate::container::Kind::Video)
 			.write(&mut group, &[media(ts(33_000))])
 			.unwrap();
 		write_marker(&mut group, ts(50_000)); // the group's end
@@ -4415,11 +4415,11 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Video));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Video));
 
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		write_marker(&mut group, ts(20_000));
-		Container::Legacy(crate::container::Kind::Video)
+		Container::legacy(crate::container::Kind::Video)
 			.write(
 				&mut group,
 				&[Frame {
@@ -4454,10 +4454,10 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Video));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Video));
 
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Video)
+		Container::legacy(crate::container::Kind::Video)
 			.write(
 				&mut group,
 				&[Frame {
@@ -4494,7 +4494,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Loc(crate::container::Kind::Video));
+		let mut consumer = Consumer::new(consumer_track, Container::loc(crate::container::Kind::Video));
 
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		let media = Frame {
@@ -4504,10 +4504,10 @@ mod tests {
 			keyframe: true,
 			duration: None,
 		};
-		Container::Loc(crate::container::Kind::Video)
+		Container::loc(crate::container::Kind::Video)
 			.write(&mut group, &[media])
 			.unwrap();
-		Container::Loc(crate::container::Kind::Video)
+		Container::loc(crate::container::Kind::Video)
 			.write(
 				&mut group,
 				&[Frame {
@@ -4542,10 +4542,10 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -4587,7 +4587,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 0, &[ts(0)]);
 		write_group(&mut track, 1, &[ts(30_000)]);
@@ -4614,7 +4614,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let _track = track.finish().unwrap();
 
@@ -4640,7 +4640,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 0, &[ts(0), ts(10_000)]);
 		track.abort(moq_net::Error::Cancel).unwrap();
@@ -4668,7 +4668,7 @@ mod tests {
 	async fn gap_in_group_sequence_recovery() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track = track.subscribe(crate::container::test_util::within(Duration::from_millis(100)));
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 0, &[ts(0), ts(20_000)]);
 		write_group(&mut track, 1, &[ts(40_000), ts(60_000)]);
@@ -4686,7 +4686,7 @@ mod tests {
 	async fn gap_at_start_of_sequence() {
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track = track.subscribe(crate::container::test_util::within(Duration::from_millis(80)));
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 5, &[ts(0), ts(20_000)]);
 		write_group(&mut track, 7, &[ts(80_000), ts(100_000)]);
@@ -4719,8 +4719,8 @@ mod tests {
 			.subscribe(crate::container::test_util::within(Duration::from_secs(2)))
 			.await
 			.unwrap();
-		let format = Container::Legacy(crate::container::Kind::Data);
-		let mut consumer = Consumer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let format = Container::legacy(crate::container::Kind::Data);
+		let mut consumer = Consumer::new(track, Container::legacy(crate::container::Kind::Data));
 
 		let mut open = first_track.create_group(0u64.into()).unwrap();
 		format
@@ -4806,11 +4806,11 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		// Group 0: a frame the consumer reads, positioning it there.
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -4868,7 +4868,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		// Read group 0 first, positioning the cursor there before the newer groups
 		// arrive; otherwise delivery convicts group 0 and the cursor never meets the gap.
@@ -4912,7 +4912,7 @@ mod tests {
 				)]),
 			)
 			.await;
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		// Group 2's stream beats group 1's, which hasn't arrived at all yet.
 		write_group(&mut copy.track, 0, &[ts(0)]);
@@ -4957,7 +4957,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		// Group 0's stream opens first but carries no frames yet; group 1's frame wins.
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
@@ -4971,7 +4971,7 @@ mod tests {
 			"group 0's frames are within budget and must be waited for"
 		);
 
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -5010,7 +5010,7 @@ mod tests {
 		let consumer_track = track.subscribe(
 			playout.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 		);
-		playout.consumer(consumer_track, Container::Legacy(crate::container::Kind::Data))
+		playout.consumer(consumer_track, Container::legacy(crate::container::Kind::Data))
 	}
 
 	/// A reader of `copy` that starts `min` plus `warmup` behind the live edge and skips at `max`.
@@ -5027,7 +5027,7 @@ mod tests {
 				playout.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 			)
 			.await;
-		playout.consumer(subscriber, Container::Legacy(crate::container::Kind::Data))
+		playout.consumer(subscriber, Container::legacy(crate::container::Kind::Data))
 	}
 
 	/// The publisher sends the live edge first, newest first, yet the reader starts at the earlier
@@ -5159,7 +5159,7 @@ mod tests {
 				keyframe: false,
 				duration: None,
 			};
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(group, &[frame])
 				.unwrap();
 		};
@@ -5316,7 +5316,7 @@ mod tests {
 			},
 			Duration::ZERO,
 		)
-		.consumer(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		.consumer(consumer_track, Container::legacy(crate::container::Kind::Data));
 		assert!(
 			matches!(consumer.startup, Startup::Earliest),
 			"a local range names no start, so the start still reaches back"
@@ -5404,7 +5404,7 @@ mod tests {
 			delay.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 		);
 		let consumer = Playout::new(delay, Duration::from_millis(300))
-			.consumer(consumer_track, Container::Legacy(crate::container::Kind::Data));
+			.consumer(consumer_track, Container::legacy(crate::container::Kind::Data));
 		let subscription = subscribed(&consumer).subscription();
 		assert_eq!(
 			subscription.ranges,
@@ -5427,7 +5427,7 @@ mod tests {
 			track.subscribe(
 				playout.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 			),
-			Container::Legacy(crate::container::Kind::Data),
+			Container::legacy(crate::container::Kind::Data),
 		);
 		assert_eq!(
 			subscribed(&consumer).subscription().ranges,
@@ -5458,7 +5458,7 @@ mod tests {
 		let from_zero = moq_net::track::Subscription::default()
 			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
 		let subscriber = copy.subscribe_with(playout.subscription(from_zero)).await;
-		let mut consumer = playout.consumer(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = playout.consumer(subscriber, Container::legacy(crate::container::Kind::Data));
 		assert_eq!(
 			subscribed(&consumer).subscription().ranges,
 			[moq_net::track::Range::from(moq_net::track::Start::Time(0))],
@@ -5476,7 +5476,7 @@ mod tests {
 		tokio::time::pause();
 		let mut track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer_track = track.subscribe(moq_net::track::Subscription::default());
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 5, &[ts(5_000_000)]);
 		let frame = kio::clock::timeout(Duration::from_millis(50), consumer.read_frame())
@@ -5909,11 +5909,11 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let payload_bytes = vec![0x01, 0x02, 0x03, 0x04, 0x05];
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group,
 				&[Frame {
@@ -5956,10 +5956,10 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -6011,7 +6011,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let one_hour = 3_600_000_000u64;
 		write_group(&mut track, 0, &[ts(one_hour)]);
@@ -6035,7 +6035,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 0, &[ts(0)]);
 		let _track = track.finish().unwrap();
@@ -6066,11 +6066,11 @@ mod tests {
 			);
 		// max delay must exceed (group1_max - group0_min) = 100ms - 0ms = 100ms
 		// to avoid the age skip and test B-frame timestamp tracking.
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		for &timestamp in &[ts(0), ts(66_000), ts(33_000)] {
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(
 					&mut group0,
 					&[Frame {
@@ -6125,13 +6125,13 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 3, &[ts(0)]);
 		write_group(&mut track, 5, &[ts(150_000)]);
 
 		let mut group7 = track.create_group(moq_net::group::Info { start: 7 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group7,
 				&[Frame {
@@ -6146,7 +6146,7 @@ mod tests {
 
 		let finisher = tokio::spawn(async move {
 			kio::clock::sleep(Duration::from_millis(50)).await;
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(
 					&mut group7,
 					&[Frame {
@@ -6191,7 +6191,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let _group5 = track.create_group(moq_net::group::Info { start: 5 }).unwrap();
 		write_group(&mut track, 7, &[ts(210_000)]);
@@ -6231,7 +6231,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		// Sequence 0 never arrives; sequence 1's stream opens but never carries a frame.
 		let group1 = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
@@ -6269,7 +6269,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		// Group 0's stream is open but its frames lose the race; the track boundary
 		// arrives before them.
@@ -6285,7 +6285,7 @@ mod tests {
 		);
 
 		// Its frames land moments later, well within the 500ms budget.
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -6324,7 +6324,7 @@ mod tests {
 		]);
 		let mut consumer = Consumer::new(
 			track.subscribe(subscription),
-			Container::Legacy(crate::container::Kind::Data),
+			Container::legacy(crate::container::Kind::Data),
 		);
 		for sequence in [0, 5, 10] {
 			write_group(&mut track, sequence, &[ts(sequence * 100_000)]);
@@ -6357,7 +6357,7 @@ mod tests {
 			.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]));
 		let consumer_track = track.subscribe(subscription);
 		assert_eq!(consumer_track.floor(), Some(700_000));
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 		let _track = track.finish().unwrap();
 
 		let frames = read_all(&mut consumer).await.unwrap();
@@ -6380,7 +6380,7 @@ mod tests {
 					.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 			)
 			.await;
-		let mut consumer = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 		let _track = copy.track.finish().unwrap();
 
 		assert_eq!(items(&mut consumer).await, ["800000", "900000", "1000000"]);
@@ -6407,7 +6407,7 @@ mod tests {
 					.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 			)
 			.await;
-		let mut consumer = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 
 		let frame = Frame {
 			timestamp: ts(500_000),
@@ -6416,7 +6416,7 @@ mod tests {
 			keyframe: false,
 			duration: None,
 		};
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(&mut newest, &[frame])
 			.unwrap();
 		newest.finish().unwrap();
@@ -6436,7 +6436,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 100, &[ts(3_000_000)]);
 		let _track = track.finish().unwrap();
@@ -6461,7 +6461,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		// The track is far along and stays live (never finished); only the current
 		// group is served, and nothing else arrives.
@@ -6488,10 +6488,10 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -6533,10 +6533,10 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -6576,7 +6576,7 @@ mod tests {
 
 		// Group 0: stalled at ts=0, NOT finished
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group0,
 				&[Frame {
@@ -6639,7 +6639,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		group0.abort(moq_net::Error::Cancel).unwrap();
@@ -6667,7 +6667,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		for timestamp in [ts(0), ts(10_000)] {
@@ -6678,7 +6678,7 @@ mod tests {
 				keyframe: false,
 				duration: None,
 			};
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(&mut group0, &[frame])
 				.unwrap();
 		}
@@ -6713,7 +6713,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let mut group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		let first = Frame {
@@ -6723,7 +6723,7 @@ mod tests {
 			keyframe: false,
 			duration: None,
 		};
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(&mut group0, &[first])
 			.unwrap();
 		group0.abort(moq_net::Error::GroupTooLarge).unwrap();
@@ -6749,7 +6749,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		write_group(&mut track, 0, &[ts(0)]);
 
@@ -6786,7 +6786,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
 		let group0 = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		group0.finish().unwrap();
@@ -6814,9 +6814,9 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(consumer_track, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(consumer_track, Container::legacy(crate::container::Kind::Data));
 
-		// Write frames using Container::Legacy(crate::container::Kind::Data) encoding
+		// Write frames using Container::legacy(crate::container::Kind::Data) encoding
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		for i in 0..3u64 {
 			let frame = Frame {
@@ -6826,7 +6826,7 @@ mod tests {
 				keyframe: false,
 				duration: None,
 			};
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(&mut group, &[frame])
 				.unwrap();
 		}
@@ -6975,9 +6975,9 @@ mod tests {
 	#[kio::test]
 	async fn live_duration_marker_follows_an_immediately_delivered_frame() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut consumer = Consumer::new(track.subscribe(None), Container::Legacy(crate::container::Kind::Video));
+		let mut consumer = Consumer::new(track.subscribe(None), Container::legacy(crate::container::Kind::Video));
 		let mut group = track.append_group(Timestamp::from_micros(0).unwrap()).unwrap();
-		Container::Legacy(crate::container::Kind::Video)
+		Container::legacy(crate::container::Kind::Video)
 			.write(
 				&mut group,
 				&[Frame {
@@ -7009,7 +7009,7 @@ mod tests {
 		timestamp: Timestamp,
 	) -> moq_net::group::Producer {
 		let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group,
 				&[Frame {
@@ -7097,7 +7097,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Data));
 		consumer.set_max_buffer(MAX_BUFFER);
 
 		let _stalled = open_group(&mut track, 0, ts(0));
@@ -7128,7 +7128,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(subscriber, Container::Legacy(crate::container::Kind::Video));
+		let mut consumer = Consumer::new(subscriber, Container::legacy(crate::container::Kind::Video));
 		consumer.set_max_buffer(MAX_BUFFER);
 
 		let _stalled = open_group(&mut track, 0, ts(0));
@@ -7136,7 +7136,7 @@ mod tests {
 		for _ in 0..2_000 {
 			write_marker(&mut markers, ts(10_000));
 		}
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut markers,
 				&[Frame {
@@ -7199,7 +7199,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut consumer = Consumer::new(subscriber, Container::Loc(crate::container::Kind::Data));
+		let mut consumer = Consumer::new(subscriber, Container::loc(crate::container::Kind::Data));
 
 		let mut padded = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		for i in 0..8 {
@@ -7273,7 +7273,7 @@ mod tests {
 		));
 		let between = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
 		let mut later = track.create_group(moq_net::group::Info { start: 2 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut later,
 				&[Frame {
@@ -7348,7 +7348,7 @@ mod tests {
 		consumer.set_max_buffer(4096);
 		for sequence in 0..2u64 {
 			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(
 					&mut group,
 					&[Frame {
@@ -7441,11 +7441,11 @@ mod tests {
 		let track = track_producer("backpressured", timed());
 		let mut consumer = Consumer::new(
 			track.subscribe(moq_net::track::Subscription::default()),
-			Container::Legacy(crate::container::Kind::Data),
+			Container::legacy(crate::container::Kind::Data),
 		);
 		for sequence in 0..256 {
 			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
-			Container::Legacy(crate::container::Kind::Data)
+			Container::legacy(crate::container::Kind::Data)
 				.write(
 					&mut group,
 					&[Frame {
@@ -7481,11 +7481,11 @@ mod tests {
 					},
 				)]),
 			),
-			Container::Legacy(crate::container::Kind::Data),
+			Container::legacy(crate::container::Kind::Data),
 		);
 		write_group(&mut track, 0, &[ts(0)]);
 		let mut group = track.create_group(moq_net::group::Info { start: 1 }).unwrap();
-		Container::Legacy(crate::container::Kind::Data)
+		Container::legacy(crate::container::Kind::Data)
 			.write(
 				&mut group,
 				&[Frame {

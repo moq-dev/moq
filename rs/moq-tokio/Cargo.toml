@@ -48,7 +48,7 @@ moq-congestion = { workspace = true }
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true, features = ["async"] }
 # The QUIC state machine `quic::driver` drives; rind supplies its cryptography.
-moq-quic = { workspace = true }
+moq-quic = { workspace = true, features = ["_quiesce"] }
 moq-sock = { workspace = true }
 notify = "8"
 qmux = { workspace = true }

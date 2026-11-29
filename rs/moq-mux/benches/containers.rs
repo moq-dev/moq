@@ -69,7 +69,7 @@ async fn prepare(video: Video, payload: &Bytes) -> (moq_mux::Source, impl Stream
 			.unwrap();
 		let config = h264::config(payload).unwrap();
 		let mut publisher = catalog
-			.video(track, moq_mux::catalog::hang::Container::Legacy(Kind::Video), config)
+			.video(track, moq_mux::catalog::hang::Container::legacy(Kind::Video), config)
 			.unwrap();
 		for index in 0..frames {
 			publisher

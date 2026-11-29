@@ -47,7 +47,7 @@ export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${cargo_home%/}=/
 
 # Only single-threaded targets without I/O, and not targets made only of `iter_custom`, which
 # CodSpeed's Criterion skips; some still read the wall clock, so their counts move with the host's
-# load (quest/m0/repeatable-instruction-counts.md). Nightly still times them all.
+# load (quest/m3/repeatable-instruction-counts.md). Nightly still times them all.
 targets=(
     "kio tasks" "kio waiter"
     "moq-audio bus"
@@ -58,8 +58,7 @@ targets=(
     "moq-mux parameter_sets" "moq-mux sync" "moq-mux ts_programs" "moq-mux ts_schedule" "moq-mux ts_video"
     "moq-net announce" "moq-net auth" "moq-net bandwidth" "moq-net canonical" "moq-net codec" "moq-net frame"
     "moq-net interests" "moq-net priority" "moq-net retirement" "moq-net schedule" "moq-net stats"
-    "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
-    "moq-pattern matching"
+    "moq-net prefixes" "moq-net synced" "moq-net tail" "moq-net tracks" "moq-net varint" "moq-net viewers"
     "moq-quic endpoint" "moq-quic receive" "moq-quic sent_packets" "moq-quic streams"
     "moq-rtmp chunk_interleaving"
 )
