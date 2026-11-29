@@ -2138,8 +2138,10 @@ async fn a_dead_driver_reports_drained_once() {
 	let _guard = subscribe();
 
 	let factory = EndpointFactory::new();
-	let (server, client) = (factory.endpoint(), factory.endpoint());
-	let _first = client.dial(server.local_addr(), "localhost").unwrap();
+	// The first dial has an endpoint of its own, and outlives the test's accepts: dropping it
+	// sends an Initial close that the server would accept as a new attempt.
+	let (server, first_client, client) = (factory.endpoint(), factory.endpoint(), factory.endpoint());
+	let _first = first_client.dial(server.local_addr(), "localhost").unwrap();
 	let dead = server.accept().await.unwrap().accept().unwrap();
 	dead.poison();
 	timeout(Duration::from_secs(5), server.wait_all_draining())
