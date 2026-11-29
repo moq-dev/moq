@@ -23,7 +23,10 @@ No zone setting changes.
 
 - moq-dev/moq: the next release cut deploys `doc/`. Check with
   `curl https://doc.moq.dev/robots.txt`: the first line is `User-agent: *`
-  from the repository's file, not a Cloudflare comment.
+  from the repository's file, not a Cloudflare comment;
+  `https://doc.moq.dev/sitemap.xml` answers 200; and
+  `curl -H 'Accept: text/markdown' https://doc.moq.dev/concept/moq-lite`
+  answers `Content-Type: text/markdown`.
 
 ## Required
 
