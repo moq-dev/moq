@@ -172,8 +172,7 @@ async fn a_group_every_subscriber_caps_off_reads_on() {
 
 		// Each subscriber reads the first group, then stops reading, as one whose session is
 		// busy elsewhere would.
-		let mut first = relay.track.append_next().unwrap();
-		first.write_frame(first.at_start(), payload.clone()).unwrap();
+		let first = relay.track.append_next(payload.clone()).unwrap();
 		let first_key = first.start;
 		first.finish().unwrap();
 		for reader in [&mut subscriber, &mut capped] {
@@ -184,14 +183,14 @@ async fn a_group_every_subscriber_caps_off_reads_on() {
 				.expect("the first group");
 			assert_eq!(group.start, first_key, "{version}: the first group");
 		}
-		let mut group = relay.track.append_next().unwrap();
+		let mut group = relay.track.append_next(payload.clone()).unwrap();
 		let key = group.start;
 		let capped = capped.with_range(..key);
-		let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
 		let progress = written.clone();
 		let frames = payload.clone();
 		let writer = kio::clock::sim::spawn(async move {
-			for _ in 0..FRAMES {
+			for _ in 1..FRAMES {
 				let info = frame::Info {
 					size: MB as u64,
 					timestamp: Timestamp::ZERO,
