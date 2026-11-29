@@ -27,7 +27,8 @@
 //! A caller whose session landed on a fallback transport says so with
 //! [`Reconnect::fallback`]. The machine then asks for [`Action::Probe`]s of the preferred
 //! transport on a slow backoff and, once one gets through, moves to it through the same
-//! handover a GOAWAY uses, so nothing the old session carries drops.
+//! handover a GOAWAY uses: the old session drains, and on lite-07 its live tracks continue on
+//! the replacement. lite-05/06 carry no instance, so their tracks end when the old session does.
 
 mod dials;
 mod redirect;

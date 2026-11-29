@@ -26,6 +26,13 @@ Decided 2026-11-29 (maintainer, `/quest-plan` on legacy lite support):
   [moq-dev/moq#9377](https://github.com/moq-dev/moq/pull/9377) already asks a
   run of missed keys this way, so a single group is that run's one-key case.
   Reuse that path rather than adding a second one.
+- The SUBSCRIBE must give the same terminal answer FETCH does. A group the
+  upstream no longer holds on a still-live track must end as a miss
+  (`NotFound`, a 404 on relay `/fetch`), not park until the track finishes as
+  a capped SUBSCRIBE does today (`Fetching::poll` and the cap wait in
+  `rs/moq-net/src/model/track.rs`). If a lite-05/06 upstream gives the
+  bounded SUBSCRIBE no way to report that miss, keep FETCH for that case and
+  say so in the PR rather than turn a 404 into a timeout.
 - m3: it changes no API or behavior a release sees, so the cut does not wait
   on it.
 

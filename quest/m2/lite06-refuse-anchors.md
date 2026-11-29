@@ -11,8 +11,10 @@ emulation is deleted, likely including the lite-06 branches of `Anchors`, `start
 `rs/moq-net/src/lite/publisher.rs`, the `resolves_start` / `has_largest` /
 `resolves_anchors` / `has_ranges` branches they need, and their JS mirrors.
 
-Live subscriptions, by-key starts a released client sends (libmoq
-`group_start`/`group_end`), and lite-07 copies keep working unchanged.
+Live subscriptions over lite-05/06 copies and everything over lite-07 copies
+keep working unchanged. Re-keyed lite-05/06 copies already refuse by-key
+history as Live Only ([Key groups by frame 0](/quest/m2/group-frame-timestamps.md));
+this quest adds time-addressed requests to that refusal.
 
 ## Plan
 
@@ -44,4 +46,4 @@ fails with `NOT_SUPPORTED`. Wire: none.
 ## Required
 
 - [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - makes lite-07 the default, so only released peers still speak lite-06
-- [Key groups by frame 0](/quest/m2/group-frame-timestamps.md) - adds the `NOT_SUPPORTED` error and Live Only refusal this reuses
+- [Key groups by frame 0](/quest/m2/group-frame-timestamps.md) - adds the request-scoped `NOT_SUPPORTED` (0x30) stream error in the draft, Rust and JS ([moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848)), and the Live Only refusal this reuses
