@@ -645,8 +645,11 @@ impl Drop for MoqVideoProducer {
 		if matches!(*phase, VideoPhase::Busy { .. }) {
 			return;
 		}
-		let phase = std::mem::replace(&mut *phase, VideoPhase::Closed);
+		let released = std::mem::replace(&mut *phase, VideoPhase::Closed);
+		// Outside the lock: releasing the track wakes its readers, and a host may resume one
+		// inline that calls back into this producer or closes its broadcast.
 		drop(phase);
+		drop(released);
 	}
 }
 
