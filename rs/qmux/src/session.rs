@@ -442,7 +442,7 @@ impl poll::Session for Session {
 		// moq-quic wakes the driver to read the new deadline.
 		inner
 			.conn
-			.set_keep_alive(keep_alive)
+			.set_keep_alive(kio::clock::now(), keep_alive)
 			.map_err(|err| net::KeepAliveError::Refused(err.to_string()))
 	}
 

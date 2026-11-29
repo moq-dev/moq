@@ -317,7 +317,7 @@ fn quic() -> moq_tokio::quic::Config {
 	// for a dead one.
 	let mut quic = moq_tokio::quic::Config::default();
 	quic.idle_timeout = Some((Duration::from_secs(2)).into());
-	quic.keep_alive = Some((Duration::from_millis(250)).into());
+	quic.ping_interval = Some((Duration::from_millis(250)).into());
 	quic
 }
 

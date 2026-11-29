@@ -2754,7 +2754,7 @@ fn keep_alive() {
 	const IDLE_TIMEOUT: u64 = 10;
 	let server = server::Config {
 		transport: transport::Config {
-			keep_alive: Some(Duration::from_millis(IDLE_TIMEOUT / 2)),
+			ping_interval: Some(Duration::from_millis(IDLE_TIMEOUT / 2)),
 			idle_timeout: Some(Duration::from_millis(IDLE_TIMEOUT)),
 			..transport::Config::default()
 		},
@@ -2852,7 +2852,7 @@ fn keep_alive_explicit_cap_and_default() {
 		let mut server = server_config();
 		server.transport.idle_timeout = Some(IDLE);
 		let mut client = client_config();
-		client.transport.keep_alive = Some(keep_alive);
+		client.transport.ping_interval = Some(keep_alive);
 		let mut pair = Pair::new(Default::default(), server);
 		let (client_ch, server_ch) = pair.connect_with(client);
 		(pair, client_ch, server_ch)
@@ -2885,8 +2885,8 @@ fn keep_alive_derived_from_a_huge_peer_idle_timeout() {
 }
 
 #[test]
-fn keep_alive_interval_derivation() {
-	use transport::keep_alive_interval as interval;
+fn ping_interval_derivation() {
+	use transport::ping_interval as interval;
 	let secs = Duration::from_secs;
 	assert_eq!(interval(None, Some(secs(10))), secs(3));
 	assert_eq!(interval(None, None), secs(9));
@@ -3322,6 +3322,162 @@ fn tail_loss_probe_ended_short_ends_the_gso_batch() {
 	let server_stats = pair.server_conn_mut(server_ch).stats();
 	assert_eq!(server_stats.frame_rx.datagram, 1);
 	assert!(server_stats.frame_rx.stream > 0);
+}
+
+/// A tail loss probe re-sends the stream data in flight, so a probe that gets through delivers it
+/// while every ACK is lost
+#[test]
+fn tail_loss_probe_resends_stream_data() {
+	tail_loss_probe_resends(None);
+}
+
+/// The same when the lost packet also carried a control frame, which the probe re-sends alongside
+#[test]
+fn tail_loss_probe_resends_stream_data_and_control_frames() {
+	tail_loss_probe_resends(Some(ControlFrame::SamePacket));
+}
+
+/// The same when a later lost packet carried the control frame, which the older data must not crowd
+/// out of the probe
+#[test]
+fn tail_loss_probe_resends_older_stream_data_and_later_control_frames() {
+	tail_loss_probe_resends(Some(ControlFrame::LaterPacket));
+}
+
+/// Where a lost STOP_SENDING goes relative to the lost stream data
+#[derive(Clone, Copy, PartialEq)]
+enum ControlFrame {
+	SamePacket,
+	LaterPacket,
+}
+
+fn tail_loss_probe_resends(control: Option<ControlFrame>) {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+	let stopped = control.map(|_| {
+		let s = pair
+			.server_streams(server_ch)
+			.open(Dir::Uni, Default::default())
+			.unwrap();
+		pair.server_send(server_ch, s).write(&mut &b"hi"[..]).unwrap();
+		pair.drive();
+		assert_eq!(pair.client_streams(client_ch).accept(Dir::Uni), Some(s));
+		s
+	});
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &b"hello"[..]).unwrap();
+	pair.client_send(client_ch, s).finish().unwrap();
+	if control == Some(ControlFrame::LaterPacket) {
+		pair.drive_client();
+	}
+	if let Some(stopped) = stopped {
+		pair.client_recv(client_ch, stopped).stop(VarInt(42)).unwrap();
+	}
+	pair.drive_client();
+	// It is all lost, and so is every ACK the server sends from here on
+	let packets = if control == Some(ControlFrame::LaterPacket) {
+		2
+	} else {
+		1
+	};
+	assert_eq!(pair.server.inbound.len(), packets);
+	pair.server.inbound.clear();
+	pair.to_client.loss = 1.0;
+	let before = pair.server_conn_mut(server_ch).stats().frame_rx;
+
+	// Only the first probe reaches the server
+	let start = pair.time;
+	loop {
+		pair.drive_client();
+		if !pair.server.inbound.is_empty() {
+			break;
+		}
+		assert!(pair.step(), "the connection went idle");
+		assert!(pair.time - start < Duration::from_secs(10), "the client never probed");
+	}
+	pair.server.inbound.truncate(1);
+	pair.to_server.loss = 1.0;
+	while !pair.server.inbound.is_empty() {
+		assert!(pair.step(), "the connection went idle");
+	}
+
+	let after = pair.server_conn_mut(server_ch).stats().frame_rx;
+	assert!(after.stream > before.stream, "the first probe left out the data");
+	assert_eq!(
+		after.stop_sending - before.stop_sending,
+		u64::from(control.is_some()),
+		"the first probe left out the control frame"
+	);
+	assert_eq!(after.ping, before.ping, "the probe carried data, so it needed no PING");
+}
+
+/// Each probe of a PTO re-sends the next lost packet's control frames, even when the lost STREAM
+/// data is too large for one probe and spills into the next
+#[test]
+fn tail_loss_probes_resend_each_control_frame() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	pair.mtu = 1500;
+	let (client_ch, server_ch) = pair.connect();
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1452);
+	let stopped: Vec<_> = (0..2)
+		.map(|_| {
+			let s = pair
+				.server_streams(server_ch)
+				.open(Dir::Uni, Default::default())
+				.unwrap();
+			pair.server_send(server_ch, s).write(&mut &b"hi"[..]).unwrap();
+			s
+		})
+		.collect();
+	pair.drive();
+	for &s in &stopped {
+		assert_eq!(pair.client_streams(client_ch).accept(Dir::Uni), Some(s));
+	}
+
+	// A STOP_SENDING in each of two packets, then more STREAM data than a probe holds
+	for &s in &stopped {
+		pair.client_recv(client_ch, s).stop(VarInt(42)).unwrap();
+		pair.drive_client();
+	}
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &[42; 2000][..]).unwrap();
+	pair.drive_client();
+	// All of it is lost, and so is every ACK the server sends from here on
+	assert_eq!(pair.server.inbound.len(), 4);
+	pair.server.inbound.clear();
+	pair.to_client.loss = 1.0;
+	let before = pair.server_conn_mut(server_ch).stats().frame_rx;
+
+	// Only the first PTO's probes reach the server
+	let start = pair.time;
+	loop {
+		pair.drive_client();
+		if !pair.server.inbound.is_empty() {
+			break;
+		}
+		assert!(pair.step(), "the connection went idle");
+		assert!(pair.time - start < Duration::from_secs(10), "the client never probed");
+	}
+	pair.to_server.loss = 1.0;
+	while !pair.server.inbound.is_empty() {
+		assert!(pair.step(), "the connection went idle");
+	}
+
+	let after = pair.server_conn_mut(server_ch).stats().frame_rx;
+	assert_eq!(
+		after.stop_sending - before.stop_sending,
+		2,
+		"a probe left out a lost control frame"
+	);
 }
 
 // Respect max_datagrams when TLP happens
@@ -3857,6 +4013,48 @@ fn handshake_anti_deadlock_probe() {
 	pair.drive();
 	assert!(has_handshake_data(pair.client_conn_mut(client_ch)));
 	assert!(is_connected(pair.client_conn_mut(client_ch)));
+}
+
+/// A client that has heard only an ACK-only Initial, its ClientHello acknowledged and the server's
+/// flight lost, acknowledges it in its probe, so the server can declare that flight lost
+#[test]
+fn client_probe_acknowledges_ack_only_initial() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	// The server's flight is lost, and so is everything the client sends from here on
+	pair.client.inbound.clear();
+	pair.to_server.loss = 1.0;
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+
+	let mut ranges = crate::range_set::ArrayRangeSet::new();
+	ranges.insert(0..1);
+	let mut ack = Vec::new();
+	frame::Ack::encode(0, &ranges, None, false, &mut ack);
+	let now = pair.time;
+	let packet = pair
+		.server_conn_mut(server_ch)
+		.forge_packet(now, SpaceId::Initial, &ack);
+	pair.client.inbound.push_back((now, None, packet.as_slice().into()));
+	pair.client.drive(now, pair.server.addr);
+	pair.client.outbound.clear();
+
+	let before = pair.client_conn_mut(client_ch).stats().frame_tx;
+	let sent = |pair: &mut Pair| {
+		let stats = pair.client_conn_mut(client_ch).stats().frame_tx;
+		stats.ping + stats.crypto
+	};
+	let probes = sent(&mut pair);
+	while sent(&mut pair) == probes {
+		assert!(pair.step(), "the client never probed");
+	}
+	let after = pair.client_conn_mut(client_ch).stats().frame_tx;
+	assert!(
+		after.acks > before.acks,
+		"the probe left the ACK-only Initial unacknowledged"
+	);
 }
 
 /// The ack-eliciting frames the client has sent, which its probes carry
@@ -4435,6 +4633,64 @@ fn requeued_crypto_keeps_offset_order() {
 		}
 	}
 	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
+}
+
+/// A server lacking the client's Finished acknowledges the client's ACK-only Handshake packet in
+/// an ack-eliciting one, once: a client that only ACKs the server's PING otherwise never learns
+/// its Finished was lost, nor that its address is validated, so its PTO stays backed off (RFC 9002
+/// §6.2.1)
+#[test]
+fn server_acks_client_ack_only_handshake_packet() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	pair.latency = Duration::from_millis(10);
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	// The client's Finished is lost, with everything else it sends until the server's flight is in
+	while !is_connected(pair.client_conn_mut(client_ch)) {
+		pair.drive_server();
+		let arrival = pair.client.inbound.front().map(|(at, ..)| *at);
+		pair.time = min_opt(arrival, pair.server.next_wakeup()).unwrap();
+		pair.client.drive(pair.time, pair.server.addr);
+		pair.client.outbound.clear();
+	}
+	let server_ch = pair.server.assert_accept();
+
+	// The ACKs and PINGs the server sends for a client Handshake packet acknowledging all the
+	// client received and nothing else, as a client that does not re-send its Finished early sends
+	let client_acks = |pair: &mut Pair| {
+		let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Handshake);
+		let mut ranges = crate::range_set::ArrayRangeSet::new();
+		ranges.insert(0..largest + 1);
+		let mut ack = Vec::new();
+		frame::Ack::encode(0, &ranges, None, false, &mut ack);
+		let now = pair.time;
+		let packet = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Handshake, &ack);
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+		let before = pair.server_conn_mut(server_ch).stats().frame_tx;
+		// Well inside a round trip, past the pacing between the server's packets
+		let deadline = now.saturating_add(Duration::from_millis(5));
+		loop {
+			pair.drive_server();
+			match pair.server.next_wakeup() {
+				Some(wakeup) if wakeup <= deadline => pair.time = pair.time.max(wakeup),
+				_ => break,
+			}
+		}
+		// The client takes in the answer, but anything it sends back is lost
+		pair.time = deadline.saturating_add(pair.latency);
+		pair.client.drive(pair.time, pair.server.addr);
+		pair.client.outbound.clear();
+		let after = pair.server_conn_mut(server_ch).stats().frame_tx;
+		(after.acks - before.acks, after.ping - before.ping)
+	};
+
+	// The server holds no other client packet to acknowledge, so its ACK is of the forged one
+	assert_eq!(client_acks(&mut pair), (1, 1));
+	// Acknowledging that answer ends the exchange
+	assert_eq!(client_acks(&mut pair), (0, 0));
 }
 
 /// A short idle timeout does not cut the handshake to two Initial flights.
@@ -5055,9 +5311,10 @@ fn blackhole_after_mtu_change_repairs_itself() {
 	// Back to the base MTU
 	pair.mtu = 1200;
 
-	// The payload will be sent in a single packet, because the detected MTU was 1444, but it will
-	// be dropped because the link no longer supports that packet size!
-	let payload = vec![42; 1300];
+	// The payload is sent in packets of the detected MTU, which the link now drops. A loss probe,
+	// capped to the minimum MTU, gets one packet's data through, so it takes a payload of many
+	// packets for their losses to reveal the black hole.
+	let payload = vec![42; 13000];
 	let s = pair
 		.client_streams(client_ch)
 		.open(Dir::Uni, Default::default())
@@ -5072,8 +5329,8 @@ fn blackhole_after_mtu_change_repairs_itself() {
 	let recv = pair.server_recv(server_ch, s);
 	let buf = stream_chunks(recv);
 
-	// The whole packet arrived in the end
-	assert_eq!(buf.len(), 1300);
+	// The whole payload arrived in the end
+	assert_eq!(buf.len(), 13000);
 
 	// Sanity checks (black hole detected after 3 lost packets)
 	let client_stats = pair.client_conn_mut(client_ch).stats();
@@ -8223,12 +8480,12 @@ fn bbr_burst_after_long_idle_keeps_learned_bandwidth() {
 	// reset the sender's keep-alive timer and leave its controller nothing to sample.
 	let mut server = server_config();
 	server.transport.idle_timeout = None;
-	server.transport.keep_alive = Some(Duration::from_secs(3600));
+	server.transport.ping_interval = Some(Duration::from_secs(3600));
 	let mut pair = Pair::new(Default::default(), server);
 	pair.latency = Duration::from_millis(25);
 	let mut client_cfg = client_config();
 	client_cfg.transport.idle_timeout = None;
-	client_cfg.transport.keep_alive = Some(Duration::from_secs(10));
+	client_cfg.transport.ping_interval = Some(Duration::from_secs(10));
 	let (client_ch, server_ch) = pair.connect_with(client_cfg);
 	pair.to_server.bottleneck = Some(Bottleneck::new(BPS_LIMIT, 100_000, false));
 

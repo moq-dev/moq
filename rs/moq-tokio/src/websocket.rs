@@ -167,7 +167,7 @@ where
 		// The subprotocol names the QMux version; an upgrade without one has no wire format.
 		let alpn = options.link.alpn.as_deref().unwrap_or_default();
 		let mut upgraded = qmux::ws::Upgraded::new(io, alpn)
-			.with_keep_alive(qmux::ws::KeepAlive::default())
+			.with_ping(qmux::ws::Ping::default())
 			.with_session_config(crate::qmux_config(&options.quic));
 		if let Some(stats) = &options.socket_stats {
 			upgraded = upgraded.with_socket_stats(stats.clone());
@@ -419,7 +419,7 @@ pub struct Resolved {
 
 impl Resolved {
 	/// `session` with this idle timeout applied to both layers that enforce one: QMux's,
-	/// which only drafts 01 and later negotiate, and the WebSocket Ping keep-alive, which
+	/// which only drafts 01 and later negotiate, and the WebSocket [`Ping`](qmux::ws::Ping), which
 	/// covers `qmux-00` too. Off turns off both, and QMux's RTT probe, so a quiet session
 	/// sends nothing; it then reports no RTT.
 	fn session(&self, session: &qmux::Config) -> Session {
@@ -429,17 +429,17 @@ impl Resolved {
 			config.rtt_interval = None;
 		}
 		// A sixth keeps the 5s ping against the 30s default.
-		let keep_alive = self
+		let ping = self
 			.idle_timeout
-			.map(|timeout| qmux::ws::KeepAlive::new(timeout / 6, timeout));
-		Session { config, keep_alive }
+			.map(|timeout| qmux::ws::Ping::new(timeout / 6, timeout));
+		Session { config, ping }
 	}
 }
 
 /// What a dialed session runs with, from [`Resolved::session`].
 struct Session {
 	config: qmux::Config,
-	keep_alive: Option<qmux::ws::KeepAlive>,
+	ping: Option<qmux::ws::Ping>,
 }
 
 /// The fallback arm of the QUIC-vs-WebSocket race.
@@ -558,8 +558,8 @@ pub(crate) async fn connect(
 				.with_protocols(alpns.iter().map(|&a| (a, qmux_versions_for(a))))
 				.with_tls(Arc::new(tls.clone()))
 				.with_session_config(session.config.clone());
-			if let Some(keep_alive) = session.keep_alive {
-				client = client.with_keep_alive(keep_alive);
+			if let Some(ping) = session.ping {
+				client = client.with_ping(ping);
 			}
 			client
 				.connect(url.as_str())
@@ -606,8 +606,8 @@ async fn connect_tls_override(
 	let negotiated = upgrade(&mut stream, &request).await?;
 
 	let mut upgraded = qmux::ws::Upgraded::new(stream, &negotiated).with_session_config(session.config.clone());
-	if let Some(keep_alive) = session.keep_alive {
-		upgraded = upgraded.with_keep_alive(keep_alive);
+	if let Some(ping) = session.ping {
+		upgraded = upgraded.with_ping(ping);
 	}
 	if let Some(stats) = stats {
 		upgraded = upgraded.with_socket_stats(stats);
@@ -913,7 +913,7 @@ impl Listener {
 				.take()
 				.expect("successful upgrade selected a protocol");
 			let mut upgraded = qmux::ws::Upgraded::new(stream, &protocol)
-				.with_keep_alive(qmux::ws::KeepAlive::default())
+				.with_ping(qmux::ws::Ping::default())
 				.with_session_config(session);
 			if let Some(stats) = stats {
 				upgraded = upgraded.with_socket_stats(stats);
@@ -1691,14 +1691,14 @@ mod idle_timeout_tests {
 		);
 	}
 
-	/// The WebSocket Ping keep-alive follows the idle timeout, so turning it off leaves a
+	/// The WebSocket Ping follows the idle timeout, so turning it off leaves a
 	/// quiet session silent.
 	#[test]
-	fn the_keep_alive_follows_the_idle_timeout() {
+	fn the_ping_follows_the_idle_timeout() {
 		let session = crate::qmux_default();
-		let keep_alive = Config::default().resolve().session(&session).keep_alive.unwrap();
+		let ping = Config::default().resolve().session(&session).ping.unwrap();
 		assert_eq!(
-			(keep_alive.interval, keep_alive.timeout),
+			(ping.interval, ping.timeout),
 			(time::Duration::from_secs(5), time::Duration::from_secs(30))
 		);
 
@@ -1708,7 +1708,7 @@ mod idle_timeout_tests {
 		};
 		let session = off.resolve().session(&session);
 		assert_eq!(session.config.idle_timeout, None);
-		assert!(session.keep_alive.is_none());
+		assert!(session.ping.is_none());
 	}
 
 	/// IO that counts the bytes written through it.
@@ -1757,8 +1757,8 @@ mod idle_timeout_tests {
 		let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 		let mut client =
 			qmux::ws::Upgraded::new(Counted(client_io, sent.clone()), ALPN).with_session_config(session.config);
-		if let Some(keep_alive) = session.keep_alive {
-			client = client.with_keep_alive(keep_alive);
+		if let Some(ping) = session.ping {
+			client = client.with_ping(ping);
 		}
 		let mut quiet = crate::qmux_default();
 		quiet.idle_timeout = None;

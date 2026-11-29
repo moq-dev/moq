@@ -178,7 +178,7 @@ async fn stopping_the_group_closes_its_sessions() {
 	// Far past the wait below, so only a close on the wire can end the session.
 	let mut quic = moq_tokio::quic::Config::default();
 	quic.idle_timeout = Some((std::time::Duration::from_secs(600)).into());
-	quic.keep_alive = None;
+	quic.ping_interval = None;
 	let client = connect.init(quic).unwrap().with_reconnect(false);
 	let url: url::Url = format!("https://{addr}/").parse().unwrap();
 	let session = client.connect(url).established().await.expect("connect");
