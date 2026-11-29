@@ -188,6 +188,65 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 	.expect("timed out");
 }
 
+/// An origin with no fill handler answers a fetch of a group it skipped below its newest one
+/// as not found, as a lite-06 FETCH of it is, rather than wait on a group its producer moved
+/// past. A group past the newest one waits until it is written.
+#[kio::test]
+async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
+	kio::clock::timeout(TIMEOUT, async {
+		let publisher = origin(1, None);
+		let broadcast = publisher
+			.route("bcast", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track(
+				"video",
+				Info::default().with_timescale(Timescale::MILLI).with_max_age(None),
+			)
+			.unwrap();
+		broadcast.announce().unwrap();
+		let write = |key: u64| {
+			let mut group = track.create_group(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Timestamp::from_millis(key).unwrap(), format!("{key}").into_bytes())
+				.unwrap();
+			group.finish().unwrap();
+		};
+		write(4);
+
+		let viewer = origin(2, None);
+		let mut options = MockConnectOptions::new(LITE07.parse::<Version>().unwrap());
+		options.server_publish = Some(publisher.consume());
+		options.client_subscribe = Some(viewer.clone());
+		let pair = connect_mock(options).await;
+		let remote = viewer
+			.consume()
+			.follow("bcast", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+
+		let skipped = remote.track("video").unwrap().fetch_group(3, None).await;
+		assert!(skipped.is_err(), "group 3 was skipped");
+
+		let ahead = remote.clone();
+		let fetching = kio::clock::sim::spawn(async move { ahead.track("video").unwrap().fetch_group(6, None).await });
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!fetching.is_finished(), "group 6 may still be written");
+		write(6);
+		let mut fetched = fetching.await.unwrap().unwrap();
+		let frame = fetched.read_frame().await.unwrap().expect("group 6 frame");
+		assert_eq!(frame.payload.as_ref(), b"6");
+
+		drop((fetched, pair, broadcast, publisher, viewer));
+	})
+	.await
+	.expect("timed out");
+}
+
 /// Cancelling a pending one-shot SUBSCRIBE + immediate FIN sends STOP_SENDING and cancels
 /// the publisher's fill request promptly.
 #[kio::test]

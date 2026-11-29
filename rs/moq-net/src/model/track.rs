@@ -1843,7 +1843,12 @@ impl TrackState {
 	/// fetch's every miss, past its live edge too. A received copy's handler is its session,
 	/// which only an accepted copy is known not to be, and a logical track caches nothing.
 	pub(super) fn fills_fetches(&self) -> bool {
-		self.routes.is_none() && self.minted() && !self.anchors.received() && self.fills.read().has_handlers()
+		self.own_publisher() && self.fills.read().has_handlers()
+	}
+
+	/// Whether this is a track's own publisher's copy, which nothing feeds but its producer.
+	pub(super) fn own_publisher(&self) -> bool {
+		self.routes.is_none() && self.minted() && !self.anchors.received()
 	}
 
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or

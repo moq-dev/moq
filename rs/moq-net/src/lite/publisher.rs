@@ -12249,7 +12249,8 @@ mod serve_group_test {
 
 	/// Once a group gave way, each slot credit returns goes to the best group unread, whether it
 	/// gave way or never went out: a priority-5 group arriving late during the stall goes
-	/// before the newer priority-1 group a priority-9 one displaced.
+	/// before the newer priority-1 group a priority-9 one displaced. A relay's copy, since a
+	/// track's own publisher finds a group it skipped below its newest one not found.
 	#[kio::test]
 	async fn lite07_a_slot_goes_to_the_best_unread_group_once_one_gave_way() {
 		let mut track = track::Producer::new(
@@ -12257,6 +12258,7 @@ mod serve_group_test {
 			"test",
 			crate::track::Info::timed(),
 		);
+		track.received();
 		let gate = kio::Producer::new(false);
 		let session = SinkSession::gated_open_uni(gate.consume()).with_groups();
 		let log = session.log.clone();

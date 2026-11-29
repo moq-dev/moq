@@ -6418,3 +6418,69 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		origin.close();
 	}
 });
+
+test("lite-07 origin with no fill handler finds a fetched group it skipped not found", async () => {
+	// Mirrors the Rust `remove_fetch::an_origin_fetch_of_a_skipped_group_is_not_found`: a FETCH of
+	// the group is not found, so a bounded SUBSCRIBE of it is too, rather than wait on a group the
+	// producer moved past.
+	const version = Version.DRAFT_07;
+	const pair = createMockTransportPair(ALPN_07_WIP);
+	const origin = new OriginProducer();
+	const route = origin.route(Path.from("room"));
+	const track = defined(route.broadcast.createTrack("value", { maxAge: null }));
+	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
+	const serveBidi = (async () => {
+		const reader = pair.server.incomingBidirectionalStreams.getReader();
+		try {
+			for (;;) {
+				const next = await reader.read();
+				if (next.done) break;
+				const s = new Stream({ readable: next.value.readable, writable: next.value.writable, version });
+				if ((await s.reader.u53()) === 2)
+					void publisher.runSubscribe(await Subscribe.decode(s.reader, version), s);
+			}
+		} catch {}
+	})();
+	try {
+		const s = await Stream.open(pair.client, { version });
+		const msg = new Subscribe({
+			id: 0n,
+			broadcast: Path.from("room"),
+			track: "value",
+			priority: 0,
+			order: "ascending",
+			maxDelay: null,
+			ranges: [{ start: { absolute: 3n, frame: 1 }, end: { absolute: 4n, frame: 0 } }],
+		});
+		await s.writer.write(
+			await Writer.collect(version, async (w) => {
+				await w.u53(2);
+				await msg.encode(w, version);
+			}),
+		);
+		s.writer.close();
+		// Asked before any group exists, group 3 may still be written, so it waits.
+		for (let i = 0; i < 5; i++) await yieldNow();
+		const group = track.createGroup(4n);
+		group.writeFrame({ payload: new TextEncoder().encode("4"), timestamp: Timestamp.unscaled(4n) });
+		group.finish();
+		const responses = [];
+		for (let resp = await decodeSubscribeResponseMaybe(s.reader, version); resp; ) {
+			responses.push(resp);
+			resp = await decodeSubscribeResponseMaybe(s.reader, version);
+		}
+		const drop = responses.find((resp) => "drop" in resp);
+		expect(drop && "drop" in drop ? [drop.drop.start, drop.drop.end, drop.drop.error] : undefined).toEqual([
+			3n,
+			4n,
+			StreamCode.NotFound,
+		]);
+	} finally {
+		pair.client.close();
+		pair.server.close();
+		await serveBidi;
+		publisher.close();
+		route.broadcast.close();
+		origin.close();
+	}
+});

@@ -4804,8 +4804,11 @@ export class Subscriber {
 		const producer = this.#state.producer;
 		if (this.#resume || !producer || this.#left) return undefined;
 		const fills = fillsOf(producer);
+		// A wire fetch from a track's own publisher judges its holes with no handler open too, as
+		// a FETCH does: see #askRun.
+		const own = this.#wireFetch && !receivedCopy(producer);
 		// A fill already out can be joined even once its handler's handle closed.
-		if (fills.serving || fills.active) {
+		if (fills.serving || fills.active || own) {
 			drift ??= this.#drift();
 			const asker = this.#askerOf();
 			// A moving read floor retires only its prefix: what lies above it stays asked.
@@ -4845,7 +4848,7 @@ export class Subscriber {
 			const low = max(floor === undefined ? start : max(start, floor), passed);
 			// A track's own publisher whose fills serve history answers every hole of a wire fetch past
 			// its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
-			const fetches = this.#wireFetch && !receivedCopy(producer) && fills.serving;
+			const fetches = own && fills.serving;
 			const edge = fetches ? end : min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
@@ -5200,6 +5203,18 @@ export class Subscriber {
 	#askRun(start: bigint, end: bigint, asker: Asker): void {
 		const producer = this.#state.producer as Producer;
 		const fills = fillsOf(producer);
+		// With no handler open, a wire fetch from a track's own publisher finds a group it skipped
+		// below its newest one not found, as a FETCH does, rather than wait on a group its producer
+		// moved past. Mirrors the Rust `TrackState::unfed`.
+		if (!fills.serving && this.#wireFetch && !receivedCopy(producer)) {
+			const skipped = runGaps(this.#asked, start, end);
+			for (const run of skipped) {
+				insertRun(this.#givenUp, run.start, run.end);
+				asker.refuse(run.start, run.end, new StreamError(StreamCode.NotFound, { message: "group not found" }));
+			}
+			if (skipped.length > 0) this.#fillsMoved(skipped);
+			return;
+		}
 		// Asked before and missed again, unless a fill still brings it.
 		const again = intersect(this.#asked, start, end).flatMap((run) =>
 			runGaps([...fills.covered(run.start, run.end, asker)], run.start, run.end),
