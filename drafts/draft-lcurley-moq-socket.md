@@ -21,7 +21,6 @@ normative:
   moql: I-D.lcurley-moq-lite
 
 informative:
-  RFC768:
   RFC9000:
   RFC9293:
   moqhidden:
@@ -38,7 +37,7 @@ informative:
 This document describes how to build point-to-point client/server sockets over MoQ Transport {{moqt}} and moq-lite {{moql}} without any wire extensions.
 Endpoints advertise hidden role namespaces (`.server` and `.client`) and establish bidirectional sessions as pairs of unlisted tracks through a mutual subscription handshake.
 Because every session uses ordinary tracks, it traverses unmodified relays and CDNs, reuses namespace-prefix authorization, and supports arbitrary framing per direction.
-This document specifies the rendezvous and replay-protection convention, then illustrates it with reliable byte streams (TCP), unreliable datagrams (UDP), and the flow-control and relay-caching considerations they raise.
+This document specifies the rendezvous and replay-protection convention, then a reliable byte stream (TCP) mapping and the flow-control and relay-caching considerations it raises.
 
 --- note_Note_to_Readers
 
@@ -58,6 +57,9 @@ Namespace:
 Advertise:
 : Announcing a namespace so relays can route subscriptions to it (`PUBLISH_NAMESPACE` or `NAMESPACE` in {{moqt}}; `ANNOUNCE` in {{moql}}).
 
+Group ID:
+: A Group's sequence number in {{moqt}} and moq-lite-06, or its start in moq-lite versions that address Groups by start, where socket tracks are scale-less (`Timescale = 0`) so starts are bare numbers.
+
 Endpoint:
 : A participant that accepts connections (a **server**), initiates connections (a **client**), or both, identified by an **Endpoint ID**.
 
@@ -71,17 +73,17 @@ Unlisted track:
 # Introduction
 
 MoQ is built for 1-to-N, pull-based delivery: a publisher advertises a namespace and subscribers pull tracks through relays that cache and fan out groups.
-Many applications on the same network also need 1-to-1 client/server flows, such as RPCs, remote control, device access, or TCP and UDP tunnels.
+Many applications on the same network also need 1-to-1 client/server flows, such as RPCs, remote control, device access, or TCP tunnels.
 
 Adding a dedicated bidirectional primitive to MoQ requires every hop to implement new wire messages, routing, flow-control, and authorization rules, and locks traffic into one delivery model (either ordered bytes or a bespoke frame format).
 Instead, client/server flows can run directly over existing MoQ tracks:
 
 - No protocol extensions are required; sessions traverse unmodified relays and CDNs.
 - Ordinary namespace-prefix grants control which endpoints may listen and which may dial.
-- Each half of a session is a full MoQ track, so an application chooses ordered streams, prioritized groups, expiration budgets, or datagrams per protocol.
+- Each half of a session is a full MoQ track, so a protocol chooses its own framing, prioritization, and expiration per direction.
 
 The trade-off is one extra round trip during session setup (for mutual verification) and a namespace advertisement per active client.
-The rest of this document specifies the namespace layout, handshake, replay defenses, TCP and UDP mappings, and the flow-control behavior required for bulk streams through caching relays.
+The rest of this document specifies the namespace layout, handshake, replay defenses, a TCP mapping, and the flow-control behavior required for bulk streams through caching relays.
 
 
 # Namespaces and Roles {#namespaces}
@@ -96,25 +98,30 @@ A server typically uses a well-known name; a client uses an identity-derived or 
 Each endpoint uses up to two namespaces, one per role, placed under the reserved segments `.server` and `.client`:
 
 Role layout:
-: `<prefix>/.server/<id>` and `<prefix>/.client/<id>`, where `<prefix>` is a service-defined namespace prefix (possibly empty).
-  Putting the role before `<id>` lets simple prefix grants separately authorize listeners (`<prefix>/.server/<id>`) and dialers (`<prefix>/.client/<id>`).
+: A **server namespace** `<prefix>/.server/<id>` and a **client namespace** `<prefix>/.client/<id>`, where `<prefix>` is a service-defined namespace prefix (possibly empty).
+  Putting the role before `<id>` lets simple prefix grants separately authorize listeners and dialers.
 
 Owned layout:
-: `<prefix>/<id>/<service>/.server` and `<prefix>/<id>/<service>/.client`, used when each endpoint already holds a grant covering everything beneath `<prefix>/<id>`.
+: A server namespace `<prefix>/<id>/<service>/.server` and a client namespace `<prefix>/<id>/<service>/.client`, used when each endpoint already holds a grant covering everything beneath `<prefix>/<id>`.
+
+An acceptor advertises its server namespace followed by one more segment, its **incarnation**: 64 bits of cryptographically random entropy (16 lowercase hexadecimal characters), chosen afresh whenever the acceptor starts without the replay state of its previous incarnation ([Replay Protection](#replay)), such as at every process start.
 
 All endpoints participating in a service MUST agree on the layout.
 The examples below use the role layout; the owned layout is identical except for the namespace paths.
 
-## Hidden Namespaces and Lazy Advertisement
+## Hidden Namespaces and Discovery
 
-The leading `.` in `.server` and `.client` marks these namespaces as hidden from default discovery ({{moqhidden}}, and hidden broadcasts in {{moql}}).
-Applications that list broadcasts under `<prefix>` will not see socket endpoints, while relays still route explicit subscriptions to them normally.
+The leading `.` in `.server` and `.client` hides these namespaces from discovery of `<prefix>`: in {{moqt}} with the Hidden extension {{moqhidden}}, and in moq-lite versions that have hidden paths.
+Applications listing broadcasts under `<prefix>` therefore do not see socket endpoints, while relays route explicit subscriptions to them normally.
+Without those extensions the role namespaces are listed like any other.
 Hiding is a discovery convenience, not access control ([Security Considerations](#security)).
+
+An endpoint waiting for a peer's namespace MUST request discovery of a prefix that contains the role segment, such as the peer's server or client namespace itself, or opt in to hidden namespaces; a request for `<prefix>` alone never reports them.
 
 An endpoint SHOULD advertise each role namespace lazily:
 
-- Advertise `<prefix>/.client/<id>` on its first dial, not at startup.
-- Advertise `<prefix>/.server/<id>` when it starts accepting dials.
+- Advertise its client namespace on its first dial, not at startup.
+- Advertise its server namespace and incarnation when it starts accepting dials.
 
 A pure client therefore never advertises a server namespace, and a pure server never advertises a client namespace.
 
@@ -123,14 +130,15 @@ A pure client therefore never advertises a server namespace, and a pure server n
 
 ## Track Naming
 
-Both halves of a session use the exact same unlisted track name, once in `<prefix>/.client/<dialer>` and once in `<prefix>/.server/<acceptor>`:
+Both halves of a session use the exact same unlisted track name, once in the dialer's client namespace and once under the acceptor's incarnation:
 
 ~~~
 <protocol>/<dialer>/<acceptor>/<session>
 ~~~
 
 `<protocol>`:
-: A single path segment naming the framing carried on both tracks (for example `stream` or `datagram`).
+: A single path segment naming the framing carried on both tracks.
+  This document defines `stream` ([TCP](#tcp)).
 
 `<dialer>` and `<acceptor>`:
 : The Endpoint IDs of the initiating client and the listening server.
@@ -144,63 +152,68 @@ Session tracks MUST NOT be advertised in catalogs or track listings.
 ## Establishing a Session
 
 ~~~
-Dialer A (.client/A)                            Acceptor B (.server/B)
+Dialer A (.client/A)                            Acceptor B (.server/B/I)
   |                                               |
-  |  (reserve unlisted track T on .client/A)      |
-  |--- SUBSCRIBE .server/B, track T ------------->|
-  |                                               | (validate T, fresh,
-  |                                               |  not replayed)
+  |  (serve T on .client/A, first Group open)     |
+  |--- SUBSCRIBE .server/B/I, track T ----------->|
+  |                                               | (validate T, admit
+  |                                               |  it once)
   |<-- SUBSCRIBE .client/A, track T --------------|
-  |  (confirm A dialed T to B; serve half)        |
+  |  (confirm A dialed T to B)                    |
   |--- SUBSCRIBE_OK / SUBSCRIBE_START ----------->|
-  |                                               | (serve half)
+  |                                               | (serve T, first
+  |                                               |  Group open)
   |<-- SUBSCRIBE_OK / SUBSCRIBE_START ------------|
   |                                               |
   |<========== independent MoQ tracks ==========>|
 ~~~
 
-1. **Dial:** Dialer `A` waits until `<prefix>/.server/<B>` is advertised, mints `<session>`, reserves `T = <protocol>/<A>/<B>/<session>` on `<prefix>/.client/<A>`, and sends `SUBSCRIBE` for `T` to `<prefix>/.server/<B>`.
-   Minting `<session>` only once `B` is advertised ensures `<timestamp>` reflects when `B` can first hear the dial.
-2. **Validate:** Acceptor `B` receives the incoming `SUBSCRIBE` on `<prefix>/.server/<B>` and checks:
+1. **Dial:** Dialer `A` waits until `B` advertises an incarnation `I` under its server namespace (the most recently advertised, if several), mints `<session>`, starts serving `T = <protocol>/<A>/<B>/<session>` in its client namespace, and sends `SUBSCRIBE` for `T` to `<prefix>/.server/<B>/<I>`.
+2. **Validate:** Acceptor `B` receives the incoming `SUBSCRIBE` on its current incarnation and checks:
    - The track name parses into four valid segments with `<acceptor> == B` and `<dialer> != B`. Otherwise `B` rejects with `NOT_FOUND`.
    - `<protocol>` is recognized and matches what the listener expects. Otherwise `B` rejects with `UNSUPPORTED` or a protocol-mismatch application error code.
-   - `<session>` is fresh and has not been accepted before ([Replay Protection](#replay)). Otherwise `B` rejects with a non-retryable application error code.
-3. **Callback:** To accept, `B` sends `SUBSCRIBE` to `<prefix>/.client/<A>` for the same track name `T`.
-   Because `A`'s advertisement of `.client/<A>` can race with its dial across relays, `B` SHOULD wait for `.client/<A>` to become advertised for as long as `A`'s `SUBSCRIBE` remains open.
-4. **Confirm:** `A` serves `T` on `.client/<A>` only if it has an active dial matching `T`, and rejects any other request with `NOT_FOUND`.
-   Once `B`'s subscription to `.client/<A>` succeeds, `B` knows the holder of publish authority for `.client/<A>` actually dialed `B` with `<session>`, and `B` begins serving its half `T` on `.server/<B>`.
-5. **Open:** Once both subscriptions are answered, each endpoint writes to its own track producer and reads from the peer's track subscription.
+   - `T` passes admission ([Replay Protection](#replay)). Otherwise `B` rejects with a non-retryable application error code.
+3. **Callback:** To accept, `B` sends `SUBSCRIBE` to `A`'s client namespace for the same track name `T`.
+   Because `A`'s advertisement can race with its dial across relays, `B` SHOULD wait for `A`'s client namespace to become advertised for as long as `A`'s `SUBSCRIBE` remains open.
+4. **Confirm:** `A` answers a subscription to `T` only while its dial of `T` is active, and rejects any other request with `NOT_FOUND`.
+   Once the callback is answered, `B` knows the holder of publish authority for `A`'s client namespace actually dialed `B` with `<session>`, and `B` starts serving its half `T`, which answers `A`'s `SUBSCRIBE`.
+5. **Open:** Each endpoint writes to its own track as soon as it serves it, and reads from the peer's track once its subscription is answered.
+
+Each endpoint MUST open its half's first Group when it starts serving the half, before any application data and empty if it has none yet.
+A moq-lite publisher answers some subscriptions only once the Track holds a Group, so a half without one would leave the peer's subscription unanswered while each side waits for the other.
 
 ## Cancellation and Retries
 
 If the dialer cancels its `SUBSCRIBE` before acceptance, the acceptor abandons the pending dial and cancels its callback `SUBSCRIBE`.
-If the route to `.server/<B>` fails as unroutable before `B` requests `A`'s half, `A` MAY retry once `.server/<B>` is re-advertised, using a freshly minted `<session>`.
+If the dial fails as unroutable before `B` requests `A`'s half, `A` MAY retry with a freshly minted `<session>` once `B` advertises an incarnation.
 
 Once a session is rejected or either half is reset, endpoints MUST signal it with an application error code that relays do not retry; a clean half-close ([TCP](#tcp)) is not a reset.
-Retrying an ended half causes a relay to re-send `SUBSCRIBE` to `.server/<B>`, which is indistinguishable from a new dial without replay protection.
+Retrying an ended half causes a relay to re-send `SUBSCRIBE` to the acceptor, which is indistinguishable from a new dial without replay protection.
 
 
 # Replay Protection {#replay}
 
 Relays may retry a subscription when an intermediate hop drops.
-If an acceptor has already closed its half while the dialer's half is still open, a relay retrying `SUBSCRIBE` to `.server/<B>` would cause `B` to accept the same session a second time and replay the dialer's buffered bytes into a new connection.
+If an acceptor has already closed its half while the dialer's half is still open, a relay retrying `SUBSCRIBE` to the acceptor would cause it to accept the same session a second time and replay the dialer's buffered bytes into a new connection.
 
 An acceptor MUST accept each session at most once, using bounded memory:
 
 1. **Freshness window:** Choose a clock-skew budget `DIAL_AGE` (for example 60 to 120 seconds, covering clock skew between endpoints plus queueing delay).
-   Reject any dial where `|now - timestamp| > DIAL_AGE` using a non-retryable application error code.
-2. **Accepted set:** Record each accepted track name along with its `<timestamp>`.
-   Reject any duplicate request for a recorded track name with a non-retryable application error code.
+   Reject any dial where `|now - timestamp| > DIAL_AGE`.
+2. **Admission:** Before the callback, atomically check freshness, the floor, and capacity, and insert `T` with its `<timestamp>` into the accepted set unless already present.
+   Reject a dial whose `T` is already present, including one still awaiting its callback, so concurrent copies of a dial cannot both pass.
+   An entry stays even if its callback fails; the dialer retries with a fresh `<session>`.
 3. **Bounded eviction and monotonic floor:** Evict entries whose `<timestamp>` is older than `now - DIAL_AGE`.
    Maintain a monotonic `floor` equal to the largest evicted `<timestamp>`, and reject any dial with `<timestamp> <= floor`.
    The floor ensures that stepping the acceptor's wall clock backward cannot make a forgotten session appear fresh again.
-4. **Restart:** An acceptor that starts without this state MUST set `floor` to its current time before advertising `.server/<B>`.
-   Dialers mint `<session>` only once `B` is advertised, so no session it could have accepted before the restart passes the floor.
-5. **Capacity:** An acceptor MUST cap the accepted set and reject new dials while it is full, rather than evicting an entry that is still within `DIAL_AGE`.
+4. **Capacity:** An acceptor MUST cap the accepted set and reject new dials while it is full, rather than evicting an entry that is still within `DIAL_AGE`.
+5. **Incarnation:** The accepted set and floor belong to one incarnation.
+   An acceptor that starts without them advertises a new incarnation and never serves the old one again, so a dial retried toward a previous incarnation is unroutable rather than accepted twice.
 
+Every rejection uses a non-retryable application error code.
 State is therefore bounded by the cap, never by the lifetime number of sessions or by the acceptor's clock.
 
-Naming both `<dialer>` and `<acceptor>` in the track name independently prevents cross-acceptor replay: if `B` attempts to replay `A`'s dial to a third endpoint `C`, `C` rejects `<acceptor> != C`, and `A` never reserved `<protocol>/<A>/<C>/<session>`.
+Naming both `<dialer>` and `<acceptor>` in the track name independently prevents cross-acceptor replay: if `B` attempts to replay `A`'s dial to a third endpoint `C`, `C` rejects `<acceptor> != C`, and `A` never served `<protocol>/<A>/<C>/<session>`.
 
 
 # TCP over MoQ (`stream`) {#tcp}
@@ -209,9 +222,10 @@ A reliable, ordered byte stream with TCP semantics {{RFC9293}} maps onto a sessi
 
 ## Track Configuration and Framing
 
-- **Subscription:** Both sides subscribe reliably from the start of the track, with no expiration delay budget so late frames are waited for rather than skipped, and read Groups in ascending Group ID order whatever order they arrive in.
-- **Groups:** Each half carries one long-lived Group for the life of the connection (or rolling Groups when traversing relays with per-group size limits; see [Flow Control Considerations](#flow-control)).
-  The initial Group ID SHOULD be chosen randomly (for example a uniform 32-bit integer) so a hop retry or restarted endpoint can never splice bytes from a prior session into an active reader.
+- **Subscription:** Both sides subscribe reliably from the start of the track, and publish and subscribe without age-based expiration, so late Groups are waited for rather than skipped.
+- **Groups:** Each half carries one long-lived Group for the life of the connection, or rolling Groups ([Traversing Uncooperative Relays](#uncooperative)).
+  The initial Group ID SHOULD be chosen randomly (for example a uniform 32-bit integer), and each later Group takes the next consecutive Group ID.
+  Readers read Groups in ascending Group ID order whatever order they arrive in, each through its end before the next.
 - **Frames:** Each write produces one Frame.
   Writes larger than a bounded maximum frame size `MAX_FRAME` (64 KiB is a practical default matching typical socket copy buffers) MUST be split into multiple frames to limit per-frame serialization latency and relay cache slot granularity.
   Readers SHOULD return bytes as chunks of a frame arrive rather than buffering an entire frame.
@@ -219,9 +233,10 @@ A reliable, ordered byte stream with TCP semantics {{RFC9293}} maps onto a sessi
 ## Half-Close (FIN) and Reset (RST)
 
 Clean half-close (FIN):
-: To shut down its write half, an endpoint finishes its Group with an explicit end marker (for example `END_OF_GROUP` in {{moqt}}, or a declared end of `start + 1` in timestamp-addressed {{moql}}) and finishes the Track.
-  The peer reads EOF once all bytes before that end marker are consumed, while the reverse half remains open.
-  If a Group ends without the writer's explicit end marker, such as when a relay drops a partial copy, the reader MUST treat it as a connection reset rather than clean EOF.
+: To shut down its write half, an endpoint ends its current Group with the version's explicit end (`END_OF_GROUP` in {{moqt}}, `GROUP_END` in moq-lite versions that have it, or `FIN` in moq-lite-06) and then finishes the Track cleanly.
+  The peer reports EOF only once the Track has ended cleanly and it has read every Group from the initial Group up to the Track's end through that explicit end; the end of a Group alone is never EOF.
+  The reverse half remains open.
+  A Group that ends without its explicit end, such as when a relay drops a partial copy, and a Group ID skipped or dropped before the Track's end are a connection reset.
 
 Abrupt reset (RST):
 : To reset the stream, an endpoint aborts its write Track with a non-retryable application error code (for example `0` for an unspecified reset).
@@ -233,7 +248,7 @@ Abrupt reset (RST):
 
 Byte streams highlight a core mismatch between live media relays and TCP: media relays cache groups to decouple fast publishers from slow or late viewers, whereas TCP needs lossless end-to-end backpressure with bounded per-hop memory.
 
-## Hop-by-Hop QUIC Backpressure
+## Hop-by-Hop QUIC Backpressure {#backpressure}
 
 QUIC {{RFC9000}} stream flow control operates per hop, not end to end.
 If a relay reads an upstream Group stream at full speed into a large memory buffer regardless of downstream progress, a slow receiver causes the relay to fill its cache and evict frames (`EVICTED`), breaking the byte stream.
@@ -243,6 +258,8 @@ End-to-end backpressure emerges without wire changes when every relay along the 
 - Each hop stops reading from its upstream Group stream once buffered bytes ahead of the fastest reader reach a pacing window (bounded by the transport's stream receive window).
 - For a 1-to-1 socket track there is only one reader, so "fastest reader" is that reader.
 - Backpressure therefore propagates hop by hop back to the sender, which pauses writes until the peer drains its stream.
+
+A byte stream is lossless only across hops that pace this way and retain every unread byte within their pacing window.
 
 ## Relay Cache Footprint
 
@@ -255,64 +272,19 @@ To keep 1-to-1 flows lightweight without hurting media mid-group joins:
 - Where a protocol supports per-track retention bounds (such as `MAX_CACHE_DURATION` in {{moqt}} or a per-track tail bound), byte-stream tracks SHOULD advertise the smallest retention compatible with their flow-control window.
 - Local writers SHOULD use a modest pacing window ahead of their reader (for example 1 to 2 MiB) rather than half of a 32 MiB media cache.
 
-## Traversing Uncooperative Relays
+## Traversing Uncooperative Relays {#uncooperative}
 
-A generic relay may not pace upstream reads against readers, or may enforce a hard per-group size cap (aborting a multi-gigabyte single group with `GROUP_TOO_LARGE`).
-Two application-level techniques preserve reliability across such relays:
+A generic relay may enforce a hard per-group size cap, aborting a multi-gigabyte single group with `GROUP_TOO_LARGE`.
+Rolling Groups meet such caps: instead of one Group for the entire connection, the writer ends the current Group with its explicit end and opens the next consecutive Group ID after every N bytes (for example 1 MiB).
+Relays that only evict whole Groups can then also reclaim finished segments.
 
-Rolling groups:
-: Instead of one group for the entire connection, close the current Group and open the next consecutive Group ID after every N bytes (for example 1 MiB).
-  Each group stays below typical per-group caps, and relays that only evict whole groups can reclaim finished segments.
-  Readers reassemble Groups strictly in ascending Group ID order.
-  Clean FIN is signaled by finishing the Track after the final Group.
-
-Application-layer credit:
-: If a relay buffers upstream frames faster than the reader drains them and evicts unread data, the peer can send periodic byte-credit updates (similar to HTTP/2 or SSH `WINDOW_UPDATE` frames) on the reverse track.
-  The writer pauses once bytes written exceed the peer's credited offset, guaranteeing lossless end-to-end flow control even through relays that perform no backpressure of their own.
+Rolling Groups do not make a relay retain unread data: one that reads ahead of its reader can still evict or expire an unread Group even when every Group fits the cap.
+The reader then sees a missing or truncated Group and resets the connection ([Half-Close](#tcp)), so byte streams still need relays that pace as described in [Hop-by-Hop QUIC Backpressure](#backpressure).
 
 ## Dead-Reader Detection
 
 If the peer stops reading (drops its subscription) without closing its write half, flow control stops advancing.
-A writer MUST monitor subscriber demand on its write track and treat the loss of all subscribers as a connection reset rather than blocking indefinitely waiting for credit.
-
-
-# UDP over MoQ (`datagram`) {#udp}
-
-Unreliable datagram delivery {{RFC768}} maps onto a session with `<protocol> = "datagram"`.
-Unlike byte streams, UDP over MoQ involves trade-offs between payload size, head-of-line blocking, and connectionless state.
-
-## Wire Mappings
-
-Two mappings are practical, depending on payload size and transport support:
-
-One-frame Groups (QUIC streams):
-: Each datagram is written as its own Group containing a single Frame, starting from a random Group ID incremented by one per datagram.
-  This supports the full IPv4 UDP payload limit of 65,507 bytes and works across all MoQ transports (including stream-only bindings such as WebSocket).
-  Each datagram rides its own QUIC stream, avoiding cross-datagram head-of-line blocking while letting hop-by-hop QUIC retransmission recover brief packet loss.
-  To prevent stale datagrams from queuing during congestion, both publisher retention (`Max Age`) and subscriber delivery budget are set to a short late threshold `LATE` (for example 100 ms): once a newer datagram overtakes an older one by more than `LATE`, relays and readers drop the late datagram.
-  Readers MUST reject frames larger than the maximum datagram size or groups containing more than one frame as protocol violations.
-
-MoQ Datagrams:
-: Each datagram is sent on a native MoQ Datagram track ({{moqt}} / {{moql}}).
-  This avoids per-datagram stream overhead and provides true single-transmission unreliable delivery, but payloads are bounded by the path QUIC or WebTransport datagram MTU (typically around 1200 bytes) and fail over transports without datagram support.
-
-## Caveats
-
-UDP over MoQ introduces three edge cases that applications must handle explicitly:
-
-Latest-group retention:
-: MoQ caches normally protect a live track's newest Group from age-based eviction.
-  When a UDP flow goes idle, the last datagram remains cached indefinitely and may be delivered stale after a route switch or reconnect.
-  With one-frame Groups, a sender can write an empty Group (zero frames, ignored by readers) after an idle interval so the preceding datagram is superseded and ages out after `LATE`.
-
-Connectionless lifecycle:
-: UDP has no connect or close handshake.
-  A UDP-to-MoQ proxy must map source/destination tuples to synthetic sessions, accept dials lazily, and close idle track pairs after an inactivity timeout.
-  If a session resets unexpectedly, the proxy drops its mapping and re-dials on the next outgoing datagram.
-
-Congestion control:
-: Native MoQ Datagrams carry no built-in end-to-end loss feedback, so an unpaced sender can overwhelm a constrained hop without knowing packets are being dropped.
-  One-frame Groups inherit hop-by-hop QUIC congestion control and shed excess rate via `LATE`.
+A writer MUST monitor subscriber demand on its write track and treat the loss of all subscribers as a connection reset rather than blocking indefinitely.
 
 
 # Security Considerations {#security}
@@ -325,11 +297,11 @@ Separating `.server/` from `.client/` allows prefix grants to restrict which ide
 
 ## Spoofing and Replay
 
-The callback `SUBSCRIBE` to `<prefix>/.client/<dialer>` verifies that an entity authorized to publish `<prefix>/.client/<dialer>` actually initiated the dial.
+The callback `SUBSCRIBE` to the dialer's client namespace verifies that an entity authorized to publish it actually initiated the dial.
 An attacker who cannot publish under `<prefix>/.client/<A>` cannot complete a handshake claiming Endpoint ID `A`.
 
 Embedding both `<dialer>` and `<acceptor>` in the track name prevents a malicious acceptor `B` from replaying `A`'s dial to a third endpoint `C`.
-The timestamped `<session>`, `DIAL_AGE` window, accepted-session cache, and monotonic floor ([Replay Protection](#replay)) prevent an acceptor from accepting the same session twice across relay retries.
+The timestamped `<session>`, `DIAL_AGE` window, atomic admission, monotonic floor, and per-incarnation server namespace ([Replay Protection](#replay)) prevent an acceptor from accepting the same session twice across relay retries and restarts.
 
 ## Confidentiality and Untrusted Relays
 
@@ -341,7 +313,7 @@ When relays are not trusted for confidentiality or endpoint identity, applicatio
 
 ## Resource Exhaustion
 
-An attacker authorized to subscribe to `<prefix>/.server/<B>` can open many dials without completing them.
+An attacker authorized to subscribe to an acceptor's server namespace can open many dials without completing them, each holding an accepted-set entry until it ages out.
 Acceptors SHOULD bound the queue of pending unaccepted dials, remove dials whose subscriber cancels, and rate-limit handshakes per dialer.
 
 
@@ -355,4 +327,4 @@ This document makes no IANA requests.
 # Acknowledgments
 {:numbered="false"}
 
-This document was drafted with the assistance of Gemini, an AI assistant by Google.
+This document was drafted with the assistance of Gemini, an AI assistant by Google, and Claude, an AI assistant by Anthropic.
