@@ -823,7 +823,7 @@ fn keep_alive_turns_stale_then_live_then_closes() {
 		..config(Version::QMux02)
 	});
 	pair.server
-		.set_keep_alive(KeepAlive::new(ms(2_000), ms(10_000)))
+		.set_keep_alive(pair.now, KeepAlive::new(ms(2_000), ms(10_000)))
 		.unwrap();
 	let start = pair.now;
 
@@ -884,15 +884,17 @@ fn keep_alive_refusals() {
 	let secs = Duration::from_secs;
 	let mut pair = Pair::new(config(Version::QMux00));
 	assert_eq!(
-		pair.client.set_keep_alive(KeepAlive::new(secs(2), secs(10))),
+		pair.client.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(10))),
 		Err(KeepAliveError::Unsupported)
 	);
 	let mut pair = Pair::new(config(Version::QMux02));
 	assert!(matches!(
-		pair.client.set_keep_alive(KeepAlive::new(secs(2), secs(31))),
+		pair.client.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(31))),
 		Err(KeepAliveError::IdleTimeout { .. })
 	));
-	pair.client.set_keep_alive(KeepAlive::new(secs(2), secs(30))).unwrap();
+	pair.client
+		.set_keep_alive(pair.now, KeepAlive::new(secs(2), secs(30)))
+		.unwrap();
 }
 
 #[test]

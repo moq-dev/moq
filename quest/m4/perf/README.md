@@ -86,5 +86,6 @@ L-sized port; they are part of this line, not blockers of it.
 
 ## Related
 
+- [Relay data-plane 10x to 100x fast path](/quest/m4/relay-fast-path/README.md) - architectural 10x to 100x fast-path epic whose spike may fold or retire overlapping quests here (`relay-allocs`, `route-lock`, `quic-hot-path-allocs`, `cluster-route-memory`)
 - [kio channel contention](/quest/m5/kio-channel-contention/README.md) - workers spend less time blocked on kio channel-state mutexes
 - [Stream transports](/quest/m4/stream-transports/README.md) - qmux drives its own WebSocket and TCP sockets, then serves them from the io_uring workers

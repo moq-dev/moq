@@ -187,7 +187,7 @@ final class SmokeTests: XCTestCase {
             assertConfig({ _ = try Client(timeout: bad) }, "client timeout \(bad)")
             assertConfig({ _ = try Client(quic: QuicConfig(idleTimeout: bad)) }, "quic idle \(bad)")
             assertConfig({ _ = try Client(backoff: Backoff(initial: bad)) }, "backoff initial \(bad)")
-            assertConfig({ _ = try Server(quic: QuicConfig(keepAlive: bad)) }, "server keep-alive \(bad)")
+            assertConfig({ _ = try Server(quic: QuicConfig(pingInterval: bad)) }, "server ping interval \(bad)")
 
             let broadcast = try BroadcastProducer()
             var info = try broadcast.publishTrack(name: "info").consume().info()

@@ -15,7 +15,7 @@ use std::time::Duration;
 fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	let mut transport = driver::transport::Config::default();
 	transport.idle_timeout = quic.idle_timeout;
-	transport.keep_alive = quic.keep_alive;
+	transport.ping_interval = quic.ping_interval;
 	// MTU discovery is enabled by default; disable it unless asked.
 	if !quic.mtu_discovery {
 		transport.mtu = None;
@@ -81,10 +81,6 @@ pub enum Error {
 	/// The resolved transport settings are ones the QUIC stack refuses.
 	#[error("invalid quic config: {0}")]
 	Config(#[from] driver::ConfigError),
-
-	/// This CPU lacks a feature that rind, MoQ's cryptography, requires.
-	#[error(transparent)]
-	UnsupportedCpu(#[from] crate::crypto::UnsupportedCpu),
 
 	/// The qlog trace file couldn't be created, usually a missing directory.
 	#[error("failed to create qlog file")]
@@ -494,7 +490,7 @@ impl Client {
 
 				// Even a plaintext fetch builds reqwest's TLS stack, which panics without a
 				// process default when another crate in the graph builds it as `rustls-no-provider`.
-				crate::crypto::install_default()?;
+				crate::crypto::install_default();
 
 				let resp = reqwest::get(fingerprint.as_str())
 					.await

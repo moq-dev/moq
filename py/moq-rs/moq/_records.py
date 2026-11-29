@@ -406,8 +406,8 @@ class QuicConfig:
 
     ``max_streams`` caps the concurrent streams the peer may open toward this endpoint
     (0 is refused); MoQ opens one per group, so a subscriber to many tracks wants it
-    raised. ``idle_timeout`` is how long an idle connection survives, and ``keep_alive``
-    the ping interval (zero uses the default). ``gso`` and ``mtu_discovery`` leave the
+    raised. ``idle_timeout`` is how long an idle connection survives, and ``ping_interval``
+    how often an idle one sends a PING (zero uses the default). ``gso`` and ``mtu_discovery`` leave the
     choice to the backend when ``None``, and a ``None`` ``congestion_control`` runs BBR v3. ``qlog`` is a
     directory, which must exist, for qlog traces.
     ``keylog=True`` writes TLS session secrets to the file ``SSLKEYLOGFILE`` names, for
@@ -417,7 +417,7 @@ class QuicConfig:
 
     max_streams: int | None = None
     idle_timeout: timedelta | None = None
-    keep_alive: timedelta | None = None
+    ping_interval: timedelta | None = None
     gso: bool | None = None
     mtu_discovery: bool | None = None
     congestion_control: MoqCongestionControl | None = None
@@ -428,7 +428,7 @@ class QuicConfig:
         return MoqQuicConfig(
             max_streams=self.max_streams,
             idle_timeout=self.idle_timeout,
-            keep_alive=self.keep_alive,
+            ping_interval=self.ping_interval,
             gso=self.gso,
             mtu_discovery=self.mtu_discovery,
             congestion_control=self.congestion_control,

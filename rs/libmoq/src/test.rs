@@ -8159,8 +8159,8 @@ fn defaults_report_what_a_zeroed_config_dials() {
 		quic.idle_timeout.unwrap_or_default().as_micros() as u64
 	);
 	assert_eq!(
-		config.has_quic_keep_alive.then_some(config.quic_keep_alive_us),
-		quic.keep_alive.map(|d| d.as_micros() as u64)
+		config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
+		quic.ping_interval.map(|d| d.as_micros() as u64)
 	);
 
 	// The backend-dependent knobs have no single value to report, so they come
@@ -8182,20 +8182,20 @@ fn defaults_report_what_a_zeroed_config_dials() {
 	);
 }
 
-/// Presence flags preserve explicit zero durations; keep-alive zero resolves to the
-/// derived interval.
+/// Presence flags preserve explicit zero durations; a zero PING interval resolves to
+/// the derived one.
 #[test]
 fn zero_with_a_flag_set_is_a_real_value() {
 	let mut config = client_config();
-	config.quic_keep_alive_us = 0;
-	config.has_quic_keep_alive = true;
+	config.quic_ping_interval_us = 0;
+	config.has_quic_ping_interval = true;
 	assert_eq!(
-		parsed(&config).quic.keep_alive,
+		parsed(&config).quic.ping_interval,
 		Some((std::time::Duration::ZERO).into())
 	);
 
 	// Without the flag the same zero means nothing at all.
-	assert_eq!(parsed(&client_config()).quic.resolve().keep_alive, None);
+	assert_eq!(parsed(&client_config()).quic.resolve().ping_interval, None);
 }
 
 /// The backoff's `max` and `timeout` each read absent as the default, off as no bound, and

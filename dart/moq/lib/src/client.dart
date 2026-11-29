@@ -117,8 +117,8 @@ final class QuicConfig {
   /// How long an idle QUIC connection survives before it is dropped.
   final Duration? idleTimeout;
 
-  /// QUIC keep-alive ping interval; zero uses the default.
-  final Duration? keepAlive;
+  /// How often an idle QUIC connection sends a PING; zero uses the default.
+  final Duration? pingInterval;
 
   /// UDP generic segmentation offload; null leaves the choice to the backend.
   final bool? gso;
@@ -139,7 +139,7 @@ final class QuicConfig {
   const QuicConfig({
     this.maxStreams,
     this.idleTimeout,
-    this.keepAlive,
+    this.pingInterval,
     this.gso,
     this.mtuDiscovery,
     this.congestionControl,
@@ -150,7 +150,7 @@ final class QuicConfig {
   MoqQuicConfig get _ffi => MoqQuicConfig(
     maxStreams: maxStreams,
     idleTimeout: idleTimeout,
-    keepAlive: keepAlive,
+    pingInterval: pingInterval,
     gso: gso,
     mtuDiscovery: mtuDiscovery,
     congestionControl: congestionControl,
