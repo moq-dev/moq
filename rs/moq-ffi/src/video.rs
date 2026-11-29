@@ -62,10 +62,15 @@ impl MoqVideoPixelFormat {
 
 impl PixelFormat {
 	/// Wrap one picture of `size` in this layout, refusing a buffer of any other length.
-	fn surface(self, size: moq_video::Size, data: Vec<u8>) -> Result<moq_video::Surface, MoqError> {
+	///
+	/// I420 is wrapped in place; RGBA converts on the blocking pool, since a large frame takes
+	/// milliseconds that would stall an async worker.
+	async fn surface(self, size: moq_video::Size, data: Vec<u8>) -> Result<moq_video::Surface, MoqError> {
 		Ok(match self {
 			Self::I420 => moq_video::Surface::I420(moq_video::I420::new(size, data)?),
-			Self::Rgba => moq_video::Surface::rgba(&data, size)?,
+			Self::Rgba => tokio::task::spawn_blocking(move || moq_video::Surface::rgba(&data, size))
+				.await
+				.map_err(|_| panic_error())??,
 		})
 	}
 }
@@ -377,10 +382,7 @@ impl MoqVideoEncoder {
 		let timestamp = frame.timestamp.try_into()?;
 		let (format, size) = (self.format, self.size);
 		codec(async move {
-			// Off the async workers: converting a large RGBA frame takes milliseconds.
-			let surface = tokio::task::spawn_blocking(move || format.surface(size, frame.data))
-				.await
-				.map_err(|_| panic_error())??;
+			let surface = format.surface(size, frame.data).await?;
 			let frame = moq_video::Frame::new(surface, timestamp);
 			Ok::<_, MoqError>(sink.encode(frame).await?)
 		})
@@ -755,10 +757,7 @@ impl MoqVideoProducer {
 		let timestamp = frame.timestamp.try_into()?;
 		let (format, size) = (self.format, self.size);
 		codec(async move {
-			// Off the async workers: converting a large RGBA frame takes milliseconds.
-			let surface = tokio::task::spawn_blocking(move || format.surface(size, frame.data))
-				.await
-				.map_err(|_| panic_error())??;
+			let surface = format.surface(size, frame.data).await?;
 			let frame = moq_video::Frame::new(surface, timestamp);
 			Ok::<_, MoqError>(lease.producer().write(frame).await?)
 		})
