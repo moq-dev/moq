@@ -2,7 +2,7 @@
 
 ## Goal
 
-In Rust, `client.connect(url).await?` resolves only once the first session is established and returns the `Connection`, replacing the sync `Client::connect` plus `Connection::established()` pair. FFI `MoqClient::connect` resolves the same way, in every binding. The first connect still walks every candidate address, moving on when one fails. It returns `Err` once every address failed or the peer closed a session before establishing it, and is never retried, `Dials` included. Only an established session reconnects, and only when reconnect is enabled (still the default).
+In Rust, `client.connect(url).await?` resolves only once the first session is established and returns the `Connection`, replacing the sync `Client::connect` plus `Connection::established()` pair. FFI `MoqClient::connect` resolves the same way, in every binding. The first connect keeps today's address walk: an address that fails transiently moves on to the next, while a definitive peer refusal ends the walk with that error (`Verdict::Unusable`). It returns `Err` once the walk fails or the peer closes a session before establishing it, and is never retried, `Dials` included. Only an established session reconnects, and only when reconnect is enabled (still the default).
 
 Non-goals: wire changes, an awaitable first connect on JS's reactive `new Connection({ url })`, and libmoq's ABI, which stays additive-only and adapts internally.
 
