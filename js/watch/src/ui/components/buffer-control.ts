@@ -129,6 +129,16 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	let dragging = false;
 	let hasInteracted = false;
 
+	// Inside a `<moq-sync>`, the group's delay applies, so the element's own would only take effect
+	// once it falls out of step: the control shows the delay but doesn't set it.
+	const grouped = () => watch.sync.in.sync.peek() !== undefined;
+	parent.run((effect) => {
+		const disabled = effect.get(watch.sync.in.sync) !== undefined;
+		viz.setAttribute("aria-disabled", disabled.toString());
+		viz.tabIndex = disabled ? -1 : 0;
+		help.style.display = disabled || hasInteracted ? "none" : "";
+	});
+
 	parent.run((effect) => {
 		const delay = effect.get(watch.sync.out.delay).asMillis();
 		const pct = (delay / max) * 100;
@@ -154,6 +164,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	};
 
 	parent.event(viz, "mousedown", (e) => {
+		if (grouped()) return;
 		dragging = true;
 		viz.classList.add("buffer-visualization--dragging");
 		interact();
@@ -171,6 +182,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	});
 
 	parent.event(viz, "keydown", (e) => {
+		if (grouped()) return;
 		let delta = 0;
 		if (e.key === "ArrowRight" || e.key === "ArrowUp") {
 			delta = RANGE_STEP;
