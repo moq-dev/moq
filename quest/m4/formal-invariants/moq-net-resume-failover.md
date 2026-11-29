@@ -26,7 +26,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check failover and recovery liveness without TLC
+- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check `ResumeReader.tla`'s `PROPERTIES` and failover/recovery liveness without TLC
 
 ## Related
 

@@ -18,13 +18,13 @@ Scope:
    - Session, announce, and `Tracks` listing lifecycles (`PresentState`, synced mark liveness, `GoAway`/quiesce drain, local vs remote close parity, no abandoned streams holding credit).
    - `Demand` folding and subscriber tail cleanup under concurrent range updates, unsubscribes, and session aborts.
    - Cross-session isolation (a misbehaving peer or broken broadcast never panics, leaks unbounded state, or stalls unrelated broadcasts).
-3. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kio::model` tests match or exceed their coverage, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
+3. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kio::model` tests match or exceed their coverage, update dependent quests that still cite `SubscribeAccounting.tla` (`quest/m4/group-takeover.md`, `quest/m5/verus-subscribe.md`, `quest/m4/mutants-modelled.md`) to reference the replacement Rust checks, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
 
 Public API: none. Wire: none.
 
 ## Required
 
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - checks subscription progress and tail-settlement liveness without TLC
+- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - checks `SubscribeDedup.tla`'s `PROPERTIES` and relay dedup settlement liveness without TLC
 
 ## Related
 

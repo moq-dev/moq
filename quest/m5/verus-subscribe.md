@@ -2,17 +2,20 @@
 
 ## Goal
 
-Verus proves `SubscribeAccounting.tla`'s accounting invariants
-(`rs/moq-net/verify/subscribe/`) directly on the Rust code in
-`rs/moq-net/src/lite/publisher.rs`, `lite/subscriber.rs` (with `fills.rs` and
-`fit.rs`), and `src/tail.rs`. Plain builds compile no Verus crate, and a CI
-job checks the proof.
+Verus proves `moq-net`'s subscription accounting invariants (checked by
+`SubscribeAccounting.tla` today and replaced by `kio::model` in
+[moq-net-subscribe-machine](/quest/m4/formal-invariants/moq-net-subscribe-machine.md))
+directly on the Rust code in `rs/moq-net/src/lite/publisher.rs`,
+`lite/subscriber.rs` (with `fills.rs` and `fit.rs`), and `src/tail.rs`. Plain
+builds compile no Verus crate, and a CI job checks the proof.
 
 ## Plan
 
 Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups): ✅ m5,
 speculative (rejected: m4; drop it). No consumer needs a proof on the code
-yet, and the TLA+ model already checks the design.
+yet, and the model check (`SubscribeAccounting.tla` today, `kio::model` after
+[moq-net-subscribe-machine](/quest/m4/formal-invariants/moq-net-subscribe-machine.md))
+already checks the design.
 
 - The deleted `quest/m9/verus-kio-log.md` (removed in 0e5fe75cdd) planned
   this after kio's log proof, if that proof's cost was acceptable.

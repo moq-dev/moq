@@ -4,10 +4,11 @@
 
 moq-net's send credit (`rs/moq-net/src/transport/open.rs` and its cursor)
 becomes a pure `StateMachine` that the I/O code drives. Its `cargo test` runs
-kio's exhaustive BFS checker over the machine, checks `SendCredit.tla`'s
-invariants, and asserts TLC's distinct-state count on all four configs in
+kio's exhaustive BFS and liveness checker over the machine, checks `SendCredit.tla`'s
+invariants and `PROPERTIES`, asserts TLC's distinct-state count on all five configs in
 `rs/moq-net/verify/credit/` (`SendCredit`, `SendCreditPriority`,
-`SendCreditStreams`, `SendCreditLive`), so the code is its own model.
+`SendCreditStreams`, `SendCreditLive`, `SendCreditMixed`), and retires `SendCredit.tla`
+so the code is its own model.
 
 ## Plan
 
@@ -44,4 +45,8 @@ Guidance from kio#26's report:
   port with the session benches; the cost is per credit event, not per frame.
 
 Public API: none. Wire: none.
+
+## Required
+
+- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`
 
