@@ -143,6 +143,21 @@ m1 quest on 2026-10-22.
     archives. Keep the `i8` priority and optional timescale notes, and check
     the "Objects are keyed by timeline segment" entry's `Key::Segments`,
     `Store::get_segments`, and `Error::Span`, none of which exist on `main`.
+  - moq-c and libmoq (added 2026-11-29, from the pre-0.22 libmoq API audit;
+    `sh/migrate.sh` refused the edit in its PR): in `c/moq/MIGRATE.md`, drop
+    "Socket sessions", which
+    [moq-dev/moq#7883](https://github.com/moq-dev/moq/pull/7883) added and
+    [moq-dev/moq#9029](https://github.com/moq-dev/moq/pull/9029) removed
+    before any release. In its "Publishing goes through one `moq_route`
+    handle", since [moq-dev/moq#8292](https://github.com/moq-dev/moq/pull/8292)
+    `moq_origin_producer_requests` is `moq_origin_producer_claim`, whose
+    requests come from `moq_claim_requested`, not `moq_route_requested`, and
+    `moq_route_instance_id` is `moq_route_identity`. `rs/libmoq/MIGRATE.md`'s
+    section of the same name has the libmoq counterparts:
+    `moq_origin_requests` is `moq_origin_claim`, not
+    `moq_origin_route_prefix`, `moq_origin_requests_cancel` is
+    `moq_claim_free`, not `moq_route_free`, and `moq_route_instance` is
+    `moq_route_identity`.
 
 ## Required
 
