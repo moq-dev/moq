@@ -22,13 +22,14 @@ Scope and implementation guidance (`rs/moq-net/src/model/resume.rs`, `rs/moq-net
 
 1. **Logical-track skip record (Rust and JS):**
    - Keep one shared skip record on `resume::Producer` / `Route` (billed to the track's cache pool and bounded/reclaimed under pool pressure so peer-supplied sparse skips cannot grow memory unboundedly), and mirror it on JS `Route` (`js/net/src/resume.ts`).
+   - Treat any skip run evicted under pool pressure as **unknown** (never claiming it absent from the publisher): if a late or widened reader reaches an evicted span after the old route retired, query upstream for its verdict rather than letting `TrackRun::drop_unserved` synthesize `NOT_FOUND` for a group the publisher would answer with `SKIP`.
    - Seed every newly spliced copy with the logical track's known skips on `splice` / `serve_from`, and harvest skips from replaced/draining copies (including beyond a replaced copy's replacement cap and on zero-boundary switches where `boundary() == None`).
    - Consult the logical track's skips consistently across all cache queries (`hole_end`, `is_skipped`, `next_in_range`, `skipped_below`, `skipped_in`), including nested fronts reading another front's track, and wake drop polls when newly learned skips become reportable (including when a waiting time start resolves or ranges widen).
 2. **Publisher finish drain order (`rs/moq-net/src/lite/publisher.rs`):**
    - In `TrackRun`'s `Recv::Finished` arm, drain queued skip verdicts via `poll_forward_drop` before the `awaits_upstream` gate (so already-answered ranges are not withheld behind unrelated upstream waits) and before `drop_unserved` names any unserved runs `NOT_FOUND`.
 
 Validation:
-- Unit tests in Rust and JS covering: skips carried across a switch (with boundary and with zero boundary), skips beyond the replaced copy's cap, new readers joining after a splice, skips becoming reportable after range widening or time-start resolution, nested fronts (`is_skipped` / `hole_end` / `skipped_in` agreement), and bounded memory under sparse peer skips.
+- Unit tests in Rust and JS covering: skips carried across a switch (with boundary and with zero boundary), skips beyond the replaced copy's cap, new readers joining after a splice, skips becoming reportable after range widening or time-start resolution, nested fronts (`is_skipped` / `hole_end` / `skipped_in` agreement), bounded memory under sparse peer skips, and querying upstream (rather than synthesizing `NOT_FOUND`) after pool pressure evicts a skip entry.
 - Run `/verify-resume`, `just check`, and `just test interop --all`.
 
 Public API: none. Wire: none (`lite-07` already specifies that relays forward and cache `SUBSCRIBE_DROP(SKIP)`).
