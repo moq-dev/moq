@@ -622,11 +622,11 @@ mod tests {
 	/// query never panics, answers as it does for the path normalized, and agrees with each
 	/// member alone.
 	#[test]
-	#[cfg_attr(miri, ignore = "checks thousands of paths")]
 	fn agrees_with_members_on_any_path() {
 		let pieces = ["", "/", "a", "é", r"\/", r"\\", r"\"];
 		let mut paths = vec![String::new()];
-		for _ in 0..4 {
+		// Miri checks the shorter paths only: thousands of them take it past the test timeout.
+		for _ in 0..if cfg!(miri) { 2 } else { 4 } {
 			let longer: Vec<String> = paths
 				.iter()
 				.flat_map(|path| pieces.iter().map(move |piece| format!("{path}{piece}")))
@@ -668,13 +668,13 @@ mod tests {
 
 	/// Every operation agrees with a brute-force reading over a small universe of paths.
 	#[test]
-	#[cfg_attr(miri, ignore = "checks thousands of paths")]
 	fn agrees_with_brute_force() {
 		let universe = ["", "a", "a/b", "a/b/c", "a/c", "a-b", "b", "b/a"];
 		let paths: Vec<&str> = universe.to_vec();
-		// Every subset of a few members.
+		// Every subset of a few members; under Miri, a spread of them, since every pair is checked.
 		let members = ["", "a", "a/b", "a-b", "b/a"];
 		let sets: Vec<Prefixes> = (0..1u32 << members.len())
+			.step_by(if cfg!(miri) { 5 } else { 1 })
 			.map(|mask| {
 				(0..members.len())
 					.filter(|bit| mask & (1 << bit) != 0)
