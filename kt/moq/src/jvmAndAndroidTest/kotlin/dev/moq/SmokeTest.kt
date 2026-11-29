@@ -220,6 +220,7 @@ class SmokeTest {
             )
         moq.close()
         assertFailsWith<IllegalStateException> { moq.session.state() }
+        moq.close()
     }
 
     @Test

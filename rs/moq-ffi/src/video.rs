@@ -372,10 +372,15 @@ impl MoqVideoEncoder {
 
 	/// Submit one raw picture, whose access units `receive` returns.
 	pub async fn encode(&self, frame: MoqVideoFrame) -> Result<(), MoqError> {
-		let surface = self.format.surface(self.size, frame.data)?;
-		let frame = moq_video::Frame::new(surface, frame.timestamp.try_into()?);
+		// Lease before converting, so a frame that arrives while busy is dropped unconverted.
 		let mut sink = self.lease()?;
-		codec(async move { sink.encode(frame).await }).await
+		let timestamp = frame.timestamp.try_into()?;
+		let (format, size) = (self.format, self.size);
+		codec(async move {
+			let frame = moq_video::Frame::new(format.surface(size, frame.data)?, timestamp);
+			Ok::<_, MoqError>(sink.encode(frame).await?)
+		})
+		.await
 	}
 
 	/// Pop the oldest ready access unit, or none while the codec holds the rest; call until none.
@@ -419,7 +424,8 @@ where
 	T: Send + 'static,
 	E: Into<MoqError> + Send + 'static,
 {
-	codec_result(crate::ffi::runtime().spawn(call)).await
+	let (_, result) = spawn_codec(call);
+	codec_result(result).await
 }
 
 /// Open an encoder on the runtime's workers, as [`codec`] runs its calls, but stop it once its
@@ -440,18 +446,56 @@ where
 		}
 	}
 
-	let task = crate::ffi::runtime().spawn(open);
-	let stop = Stop(task.abort_handle());
-	let opened = codec_result(task).await;
+	let (task, result) = spawn_codec(open);
+	let stop = Stop(task);
+	let opened = codec_result(result).await;
 	drop(stop);
 	opened
 }
 
-async fn codec_result<T, E>(task: tokio::task::JoinHandle<Result<T, E>>) -> Result<T, MoqError>
+/// Spawn a codec call on the runtime, delivering its result from the blocking pool.
+///
+/// A worker must never run host code: UniFFI resumes the caller on the waking thread, and a
+/// continuation run there (Kotlin's `Dispatchers.Unconfined`) may block on work a worker owes,
+/// such as a server close. So the result, or its loss to a panic or abort, wakes the caller from
+/// a blocking-pool thread instead.
+fn spawn_codec<T: Send + 'static>(
+	call: impl Future<Output = T> + Send + 'static,
+) -> (tokio::task::AbortHandle, tokio::sync::oneshot::Receiver<T>) {
+	/// Hands the result, or its absence on drop, to the blocking pool to deliver.
+	struct Deliver<T: Send + 'static>(Option<tokio::sync::oneshot::Sender<T>>);
+
+	impl<T: Send + 'static> Deliver<T> {
+		fn send(mut self, value: T) {
+			let sender = self.0.take().expect("sent once");
+			// A runtime shutting down drops the closure unrun, which still ends the wait.
+			drop(tokio::task::spawn_blocking(move || drop(sender.send(value))));
+		}
+	}
+
+	impl<T: Send + 'static> Drop for Deliver<T> {
+		fn drop(&mut self) {
+			if let Some(sender) = self.0.take() {
+				drop(tokio::task::spawn_blocking(move || drop(sender)));
+			}
+		}
+	}
+
+	let (sender, receiver) = tokio::sync::oneshot::channel();
+	let deliver = Deliver(Some(sender));
+	let task = crate::ffi::runtime().spawn(async move {
+		let deliver = deliver;
+		let value = call.await;
+		deliver.send(value);
+	});
+	(task.abort_handle(), receiver)
+}
+
+async fn codec_result<T, E>(result: tokio::sync::oneshot::Receiver<Result<T, E>>) -> Result<T, MoqError>
 where
 	E: Into<MoqError>,
 {
-	crate::ffi::run(async move { task.await.map_err(|_| panic_error())?.map_err(Into::into) }).await
+	crate::ffi::run(async move { result.await.map_err(|_| panic_error())?.map_err(Into::into) }).await
 }
 
 /// Producer for a raw-video track.
@@ -695,10 +739,15 @@ impl MoqVideoProducer {
 	pub async fn write(&self, frame: MoqVideoFrame) -> Result<(), MoqError> {
 		// A buffer that isn't one picture at the configured size is rejected here,
 		// by the surface constructors, rather than reinterpreted.
-		let surface = self.format.surface(self.size, frame.data)?;
-		let frame = moq_video::Frame::new(surface, frame.timestamp.try_into()?);
+		// Lease before converting, so a frame that arrives while busy is dropped unconverted.
 		let mut lease = self.lease()?;
-		codec(async move { lease.producer().write(frame).await }).await
+		let timestamp = frame.timestamp.try_into()?;
+		let (format, size) = (self.format, self.size);
+		codec(async move {
+			let frame = moq_video::Frame::new(format.surface(size, frame.data)?, timestamp);
+			Ok::<_, MoqError>(lease.producer().write(frame).await?)
+		})
+		.await
 	}
 
 	/// Cut a new group at the next written frame.

@@ -205,7 +205,7 @@ client = moq.Client(
   `remove_section`. It holds the broadcast weakly; writes fail with `Error.Closed` after closing
   or releasing the broadcast. `.now()` returns its current media time as a `Timestamp` and fixes
   the clock for subsequent producers.
-- `media.CatalogConsumer.subscribe(broadcast)` streams catalog snapshots;
+- `await media.CatalogConsumer.subscribe(broadcast)` streams catalog snapshots;
   `await media.catalog(broadcast)` reads one snapshot and releases its subscription.
 - `await media.TrackConsumer.subscribe(broadcast, id, rendition, *, subscription=None)`
   decodes live media from a catalog rendition: its ID (catalog key) and its `Video` or `Audio`

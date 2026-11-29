@@ -277,7 +277,7 @@ encoder's track with `moq::VideoProducer::requested()` or
 was published with: `MalformedTrack` catches only a changed track info, not changed
 codec settings, which its readers decode with. With no handler, or once the
 producer serving that request is released too before another reader joins, the
-reader reads `Dropped`. A media container producer is the
+reader reads `Dropped` in process, or `Internal` across the wire. A media container producer is the
 exception: finish it, since releasing it unfinished ends its tracks with
 `Dropped`. A JSON stream or window that published a record also ends cleanly
 when released while nobody reads it, but a reader still reading reads `Dropped`

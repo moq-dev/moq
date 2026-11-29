@@ -18,6 +18,8 @@ internal constructor(
      */
     val session: Session
 ) : AutoCloseable {
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /**
      * Create a route at exactly [path], owning a new broadcast to fill.
      *
@@ -118,6 +120,9 @@ internal constructor(
      * handle. Never blocks, so it is safe on a UI thread.
      */
     override fun close() {
+        // One-shot: a second close (such as `use` after an explicit close) would hit a released
+        // handle.
+        if (!closed.compareAndSet(false, true)) return
         session.cancel(0u)
         session.close()
     }
