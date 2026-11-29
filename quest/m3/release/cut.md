@@ -323,7 +323,7 @@ candidate:
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
-- [Remove checks: write from self-hosted queue reporting and drop gh-readonly-queue from cache-write](/quest/m0/queue-report-isolation.md) - removes `checks: write` from shared PR runners and `gh-readonly-queue` from `cache-write`
+- [Drop the queue call's temporary checks: write grant and the unused moq-boy-v* publish policy](/quest/m0/queue-report-isolation.md) - removes the last `checks: write` grant from the shared self-hosted runner's queue workflows
 - [maven.moq.dev serves Kotlin, from 0.4.28 on](/quest/m0/kt-maven-b2.md) - the cut's Kotlin release has a repository with no monthly size limit
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
