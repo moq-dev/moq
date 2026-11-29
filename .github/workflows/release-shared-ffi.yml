@@ -46,6 +46,8 @@ jobs:
       reuse-native: true
     secrets: inherit
 
+  # Publishes the bindings and the tag's wrapper to maven.moq.dev from the tag's
+  # push run only, never from a Nightly that calls this coordinator.
   kotlin:
     name: Release Kotlin FFI
     needs: [native]
@@ -53,22 +55,12 @@ jobs:
     uses: ./.github/workflows/release-kt-ffi.yml
     with:
       reuse-native: true
-    secrets: inherit
-
-  # The wrapper publishes once its bindings are on Maven Central. Called rather
-  # than chained by workflow_run, so it runs as this tag, which the `publish`
-  # Environment admits, instead of as `main`. Status functions see every
-  # ancestor, so only the Kotlin publisher's own result gates it.
-  kotlin-lib:
-    name: Release Kotlin lib
-    needs: [kotlin]
-    if: ${{ always() && !cancelled() && github.ref_type == 'tag' && needs.kotlin.result == 'success' }}
-    uses: ./.github/workflows/release-kt-lib.yml
-    with:
-      dry-run: false
+      publish: ${{ github.event_name == 'push' }}
+    # Its jobs declare actions: read to read a dispatched tag's artifacts; a
+    # caller grants every permission a nested job declares, used or not.
     permissions:
       contents: read
-    secrets: inherit
+      actions: read
 
   swift:
     name: Release Swift FFI

@@ -283,8 +283,11 @@ jobs:
   release-shared-ffi:
     name: Release FFI
     uses: ./.github/workflows/release-shared-ffi.yml
+    # Its Kotlin jobs declare actions: read; a caller grants every permission a
+    # nested job declares, used or not.
     permissions:
       contents: write
+      actions: read
 
   release-dart-ffi:
     name: Release Dart FFI
