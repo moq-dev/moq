@@ -43,7 +43,7 @@ moq-congestion = { workspace = true, optional = true }
 # rind's rustls provider, which the transport crates share.
 moq-crypto = { workspace = true, features = ["provider"], optional = true }
 moq-net = { workspace = true, features = ["async"] }
-moq-quic = { workspace = true, features = [], optional = true }
+moq-quic = { workspace = true, features = ["_quiesce"], optional = true }
 moq-sock = { workspace = true }
 rustc-hash = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }

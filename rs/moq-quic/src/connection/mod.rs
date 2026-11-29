@@ -175,7 +175,8 @@ pub struct Connection {
 	path_counter: u64,
 	/// Whether MTU detection is supported in this environment
 	allow_mtud: bool,
-	prev_path: Option<(ConnectionId, PathData)>,
+	/// The path before a migration and the CID it used, boxed since most connections never migrate
+	prev_path: Option<Box<(ConnectionId, PathData)>>,
 	state: State,
 	side: ConnectionSide,
 	key_phase: bool,
@@ -535,7 +536,21 @@ impl Connection {
 	/// others. Ready once none is left open, or with the reason the connection was lost first. A
 	/// peer that keeps opening streams keeps this waiting, so bound the wait, and call
 	/// [`Self::abandon_quiesce`] when it runs out.
+	///
+	/// Behind the private `_quiesce` feature, outside semver: a WebTransport close's workaround
+	/// for a Chromium crash, which any release may remove once a shipping Chrome carries the fix.
+	#[cfg(feature = "_quiesce")]
 	pub fn poll_quiesce(&mut self, waiter: &kio::Waiter, code: VarInt, keep: &[StreamId]) -> Poll<Result<(), Error>> {
+		self.quiesce_poll(waiter, code, keep)
+	}
+
+	/// The body of `poll_quiesce`, compiled without the feature so the stream state it drives
+	/// needs no gates of its own.
+	#[cfg_attr(
+		not(feature = "_quiesce"),
+		allow(dead_code, reason = "only the _quiesce feature calls it")
+	)]
+	fn quiesce_poll(&mut self, waiter: &kio::Waiter, code: VarInt, keep: &[StreamId]) -> Poll<Result<(), Error>> {
 		if let Some(err) = self.streams.waits.lost() {
 			return Poll::Ready(Err(err.clone()));
 		}
@@ -568,7 +583,19 @@ impl Connection {
 	/// now the streams it stopped, send the writers' resets it held, and ask the peer to end the
 	/// streams it sends on, without waiting for the peer to acknowledge what was written. Until
 	/// this or a ready poll, those resets and stops stay held.
+	///
+	/// Behind the private `_quiesce` feature, like [`Self::poll_quiesce`].
+	#[cfg(feature = "_quiesce")]
 	pub fn abandon_quiesce(&mut self, code: VarInt, keep: &[StreamId]) {
+		self.quiesce_abandon(code, keep)
+	}
+
+	/// The body of `abandon_quiesce`; see [`Self::quiesce_poll`].
+	#[cfg_attr(
+		not(feature = "_quiesce"),
+		allow(dead_code, reason = "only the _quiesce feature calls it")
+	)]
+	fn quiesce_abandon(&mut self, code: VarInt, keep: &[StreamId]) {
 		let quiesced = self.streams.quiesced();
 		self.reset_quiesced(quiesced);
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
@@ -1438,7 +1465,7 @@ impl Connection {
 
 	/// Send PATH_CHALLENGE for a previous path if necessary
 	fn send_path_challenge(&mut self, now: Instant, buf: &mut Vec<u8>) -> Option<Transmit> {
-		let (prev_cid, prev_path) = self.prev_path.as_mut()?;
+		let (prev_cid, prev_path) = self.prev_path.as_deref_mut()?;
 		let challenge = prev_path.challenge.as_mut().filter(|challenge| challenge.pending)?;
 		challenge.pending = false;
 		let token = challenge.token;
@@ -1652,7 +1679,7 @@ impl Connection {
 				Timer::PathValidation => {
 					debug!("path validation failed");
 					match self.prev_path.take() {
-						Some((_, prev)) => self.fall_back(now, prev),
+						Some(prev) => self.fall_back(now, prev.1),
 						None => self.path.challenge = None,
 					}
 				}
@@ -1835,18 +1862,6 @@ impl Connection {
 		self.crypto.peer_identity()
 	}
 
-	/// Fill `output` with keying material exported from the TLS session (RFC 5705), using
-	/// `label` and `context` for domain separation
-	#[cfg(test)]
-	pub(crate) fn export_keying_material(
-		&self,
-		output: &mut [u8],
-		label: &[u8],
-		context: &[u8],
-	) -> Result<(), crypto::ExportKeyingMaterialError> {
-		self.crypto.export_keying_material(output, label, context)
-	}
-
 	/// Whether the connection is in the process of being established
 	///
 	/// If this returns `false`, the connection may be either established or closed, as
@@ -1920,7 +1935,7 @@ impl Connection {
 		}
 		self.bandwidth_probe.set_target(bytes_per_second);
 		bandwidth_probe::report_target(&mut *self.path.congestion, bytes_per_second);
-		if let Some((_, prev)) = &mut self.prev_path {
+		if let Some((_, prev)) = self.prev_path.as_deref_mut() {
 			bandwidth_probe::report_target(&mut *prev.congestion, bytes_per_second);
 		}
 	}
@@ -2139,7 +2154,9 @@ impl Connection {
 				ack_eliciting_acked |= info.ack_eliciting;
 				let this_path = info.path_generation == self.path.generation();
 				ecn_acked += u64::from(info.ecn && this_path);
-				self.spaces[space].ecn_prior_path |= info.ecn && !this_path;
+				if info.ecn && !this_path {
+					self.spaces[space].on_prior_path_acked(ack.ecn);
+				}
 
 				// Notify MTU discovery that a packet was acked, because it might be an MTU probe. One
 				// the peer's previous path sent stays that path's, which it may return to.
@@ -2233,7 +2250,9 @@ impl Connection {
 			for pn in spurious_losses {
 				// A late packet still carried its mark into the peer's counts
 				let lost = space.lost_packets.remove(pn).expect("listed above");
-				space.ecn_prior_path |= lost.ecn_path.is_some_and(|path| path != generation);
+				if lost.ecn_path.is_some_and(|path| path != generation) {
+					space.on_prior_path_acked(ack.ecn);
+				}
 				answered |= lost.congestion_path == Some(generation);
 			}
 		}
@@ -2266,7 +2285,6 @@ impl Connection {
 
 	/// Process a new ECN block from an in-order ACK
 	fn process_ecn(&mut self, now: Instant, space: SpaceId, newly_acked: u64, ecn: frame::EcnCounts) {
-		let prior_path = mem::take(&mut self.spaces[space].ecn_prior_path);
 		match self.spaces[space].detect_ecn(newly_acked, ecn) {
 			Err(e) => {
 				debug!("halting ECN due to verification failure: {}", e);
@@ -2277,7 +2295,7 @@ impl Connection {
 			}
 			Ok(false) => {}
 			// The marks may be the earlier path's, whose controller this path's never answers for
-			Ok(true) if prior_path => debug!("CE marks may belong to an earlier path"),
+			Ok(true) if ecn.ce <= self.spaces[space].ecn_prior_ce => debug!("CE marks may belong to an earlier path"),
 			// While the path validates, its controller hears no congestion signal, as it hears no
 			// ACK (see `on_packet_acked`): BBR3 would leave Startup with no bandwidth sample and
 			// pace at zero.
@@ -2474,7 +2492,7 @@ impl Connection {
 		let in_flight_mtu_probes = [
 			self.path.mtud.in_flight_mtu_probe(pn_space),
 			self.prev_path
-				.as_ref()
+				.as_deref()
 				.and_then(|(_, prev)| prev.mtud.in_flight_mtu_probe(pn_space)),
 		];
 		let rtt = self.path.rtt.conservative();
@@ -2603,7 +2621,7 @@ impl Connection {
 				self.datagrams().drop_oversized();
 			}
 			// The previous path's losses close their burst there, and judge only its own MTU
-			if let Some((_, prev)) = &mut self.prev_path
+			if let Some((_, prev)) = self.prev_path.as_deref_mut()
 				&& prev.mtud.black_hole_detected(now)
 			{
 				self.stats.path.black_holes_detected += 1;
@@ -3034,13 +3052,7 @@ impl Connection {
 				*token = Bytes::new();
 			}
 		}
-		let space = &mut self.spaces[space_id];
-		space.crypto = None;
-		space.time_of_last_ack_eliciting_packet = None;
-		space.loss_time = None;
-		// Its probes can never be sent, and one left owed would read as a probe in flight
-		space.loss_probes = 0;
-		let sent_packets = mem::take(&mut space.sent_packets);
+		let sent_packets = self.spaces[space_id].discard();
 		for packet in sent_packets.into_values() {
 			self.remove_in_flight(&packet);
 		}
@@ -3482,6 +3494,7 @@ impl Connection {
 					// Server-only
 					self.spaces[SpaceId::Data].pending.handshake_done = true;
 					self.discard_space(now, SpaceId::Handshake);
+					self.crypto.confirmed();
 					self.streams.waits.confirmed();
 					trace!("handshake confirmed");
 				}
@@ -3695,7 +3708,7 @@ impl Connection {
 						&& remote == self.path.remote
 					{
 						self.path.validated = true;
-						if let Some((_, prev_path)) = &mut self.prev_path {
+						if let Some((_, prev_path)) = self.prev_path.as_deref_mut() {
 							prev_path.challenge = None;
 						}
 						if challenge.short {
@@ -3712,7 +3725,7 @@ impl Connection {
 							// Kept only to fall back to while this path validates
 							self.prev_path = None;
 						}
-					} else if let Some((_, prev_path)) = &mut self.prev_path
+					} else if let Some((_, prev_path)) = self.prev_path.as_deref_mut()
 						&& remote == prev_path.remote
 						&& prev_path.challenge.is_some_and(|challenge| challenge.token == token)
 					{
@@ -3958,9 +3971,9 @@ impl Connection {
 		// The peer is back on the address validated before an apparent migration, which was
 		// spurious, as when an attacker forwards a copy of its packet (RFC 9000 §9.3.3). Return to
 		// that path, skipping validation and keeping its loss detection and congestion state (§9.3).
-		if let Some((_, prev)) = self.prev_path.take_if(|(_, prev)| prev.remote == remote) {
+		if let Some(prev) = self.prev_path.take_if(|prev| prev.1.remote == remote) {
 			trace!("returning to the previous path");
-			self.fall_back(now, prev);
+			self.fall_back(now, prev.1);
 			return;
 		}
 		self.path_counter = self.path_counter.wrapping_add(1);
@@ -3996,7 +4009,7 @@ impl Connection {
 			prev.challenge = Some(Challenge::new(self.rng.random()));
 			// We haven't updated the remote CID yet, this captures the remote CID we were using on
 			// the previous path.
-			self.prev_path = Some((self.rem_cids.active(), prev));
+			self.prev_path = Some(Box::new((self.rem_cids.active(), prev)));
 		}
 
 		self.timers.set(
@@ -4044,7 +4057,7 @@ impl Connection {
 	/// The path a packet sent on path `generation` counts against: the previous one if it went
 	/// there, otherwise the current one
 	fn sent_path(&mut self, generation: u64) -> &mut PathData {
-		match &mut self.prev_path {
+		match self.prev_path.as_deref_mut() {
 			Some((_, prev)) if prev.generation() == generation => prev,
 			_ => &mut self.path,
 		}
@@ -4646,6 +4659,20 @@ impl Connection {
 		buf
 	}
 
+	/// The packet number this connection sends next in `space`, and the largest the peer
+	/// acknowledged
+	#[cfg(test)]
+	pub(crate) fn packet_numbers(&self, space: SpaceId) -> (u64, Option<u64>) {
+		let space = &self.spaces[space];
+		(space.next_packet_number, space.largest_acked_packet)
+	}
+
+	/// The ECN codepoints counted on packets received in `space`, as this connection's ACKs report
+	#[cfg(test)]
+	pub(crate) fn ecn_counters(&self, space: SpaceId) -> frame::EcnCounts {
+		self.spaces[space].ecn_counters
+	}
+
 	/// Whether the path the peer moved away from is still kept to fall back to
 	#[cfg(test)]
 	pub(crate) fn has_prev_path(&self) -> bool {
@@ -4777,7 +4804,7 @@ impl Connection {
 			|| self.path.challenge.is_some_and(|challenge| challenge.pending)
 			|| self
 				.prev_path
-				.as_ref()
+				.as_deref()
 				.is_some_and(|(_, prev)| prev.challenge.is_some_and(|challenge| challenge.pending))
 			|| !self.path_responses.is_empty()
 	}
@@ -4787,7 +4814,7 @@ impl Connection {
 		// Visit known paths from newest to oldest to find the one `packet` was sent on
 		for path in [&mut self.path]
 			.into_iter()
-			.chain(self.prev_path.as_mut().map(|(_, data)| data))
+			.chain(self.prev_path.as_deref_mut().map(|(_, data)| data))
 		{
 			if path.remove_in_flight(packet) {
 				return;

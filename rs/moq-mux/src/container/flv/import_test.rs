@@ -142,7 +142,7 @@ async fn import_emits_frames() {
 		.unwrap();
 	let mut decoder = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = decoder.read_frame().await.unwrap().expect("a video frame");
 	assert!(frame.keyframe);
@@ -168,7 +168,7 @@ async fn public_container_preserves_loc_for_flv() {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut media = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
+		crate::catalog::hang::Container::loc(crate::container::Kind::Data),
 	);
 	let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 		.await
@@ -637,7 +637,7 @@ async fn config_churn_keeps_flat_state() {
 	for (track, label) in [(replaced, "replaced"), (live, "dropped")] {
 		let mut track = crate::container::Consumer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 		let frame = track.read_frame().await.unwrap();
 		assert_eq!(frame.expect(label).payload.as_ref(), &NALU, "{label}");
@@ -687,7 +687,7 @@ async fn import_enhanced_av1() {
 		.unwrap();
 	let mut decoder = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = decoder.read_frame().await.unwrap().expect("an AV1 frame");
 	assert!(frame.keyframe);
@@ -828,7 +828,7 @@ async fn import_reports_negative_pts_and_can_resume() {
 		.unwrap();
 	let mut decoder = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = decoder.read_frame().await.unwrap().expect("the good frame");
 	assert_eq!(frame.timestamp.as_millis().unwrap(), 10);
@@ -875,7 +875,7 @@ async fn import_enhanced_hvc1_applies_composition_time() {
 		.unwrap();
 	let mut decoder = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = decoder.read_frame().await.unwrap().expect("a video frame");
 	assert_eq!(frame.timestamp.as_millis().unwrap(), 17);
@@ -1384,9 +1384,9 @@ const ASC_HE_960: [u8; 4] = [0x2b, 0x11, 0x8a, 0x00];
 /// AudioSpecificConfig for AAC Main, 48 kHz, stereo: 1024 samples a packet, as AAC-LC.
 const ASC_MAIN: [u8; 2] = [0x09, 0x90];
 
-/// AudioSpecificConfig for ER AAC LD, 48 kHz, stereo, whose packets this importer states no
+/// AudioSpecificConfig for ER BSAC, 48 kHz, stereo, whose packets this importer states no
 /// duration for.
-const ASC_LD: [u8; 3] = [0xb9, 0x90, 0x00];
+const ASC_BSAC: [u8; 3] = [0xb1, 0x90, 0x00];
 
 /// An audio-only FLV of 24 ms MP3 frames (MPEG-1 Layer III, 48 kHz) at `timestamps` (ms).
 fn mp3_tags(timestamps: &[u32]) -> Vec<u8> {
@@ -1411,7 +1411,7 @@ async fn a_gap_before_the_first_spacing_keeps_the_next_timestamp() {
 	let published = audio_published(&mp3_tags(&[0, 72, 96, 120])).await;
 	assert_eq!(published, [0, 72_000, 96_000, 120_000]);
 
-	for asc in [&ASC_HE[..], &ASC_MAIN, &ASC_LD] {
+	for asc in [&ASC_HE[..], &ASC_MAIN, &ASC_BSAC] {
 		let published = audio_published(&aac_tags_with(asc, &[0, 85, 128, 170])).await;
 		assert_eq!(published, [0, 85_000, 128_000, 170_000], "{asc:x?}");
 	}
@@ -1452,7 +1452,7 @@ async fn groups_of(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<(
 /// declared as audio. One whose packets state theirs ends where they do, at the end of input too.
 #[tokio::test]
 async fn groups_end_only_where_their_audio_is_known_to() {
-	let groups = audio_groups(&aac_tags_with(&ASC_LD, &[0, 85, 128])).await;
+	let groups = audio_groups(&aac_tags_with(&ASC_BSAC, &[0, 85, 128])).await;
 	assert_eq!(groups, [(0, None), (128_000, None)]);
 
 	// 21.333 ms AAC-LC packets, the last ending at 85 ms, not one 64 ms spacing past it.
@@ -1464,7 +1464,10 @@ async fn groups_end_only_where_their_audio_is_known_to() {
 /// seek, or with no declared end when a packet's duration is unknown.
 #[tokio::test]
 async fn a_seek_declares_only_known_audio_ends() {
-	for (asc, ends) in [(&ASC_LD[..], [None, None]), (&ASC_48K, [Some(106_000), Some(321_000)])] {
+	for (asc, ends) in [
+		(&ASC_BSAC[..], [None, None]),
+		(&ASC_48K, [Some(106_000), Some(321_000)]),
+	] {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let consumer = broadcast.consume();
 		let catalog = crate::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();

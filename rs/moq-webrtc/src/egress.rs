@@ -115,7 +115,7 @@ impl EgressSource {
 	/// which takes the receiver via [`Self::take_writes`].
 	pub async fn new(source: moq_mux::Source) -> Result<Self> {
 		let mut consumer = source.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang).await?;
-		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?;
+		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?.value;
 		let (catalog_tx, catalog) = watch::channel(catalog);
 		let catalog_end = tokio::spawn(follow_catalog(consumer, catalog_tx));
 
@@ -215,7 +215,7 @@ async fn follow_catalog(mut consumer: moq_mux::catalog::Consumer<()>, tx: watch:
 		tokio::select! {
 			next = consumer.next() => match next {
 				Ok(Some(catalog)) => {
-					tx.send_replace(catalog);
+					tx.send_replace(catalog.value);
 				}
 				Ok(None) => return Ok(()),
 				Err(err) => {
@@ -874,13 +874,14 @@ mod tests {
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 		moq_mux::container::Producer::new(
 			broadcast.create_track(name, info).unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		)
 	}
 
 	fn frame(millis: u64, payload: &'static [u8], keyframe: bool) -> moq_mux::container::Frame {
 		moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_millis(millis).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(payload),
 			keyframe,
 			duration: None,
@@ -978,7 +979,7 @@ mod tests {
 			let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 			moq_mux::container::Producer::new(
 				broadcast.create_track(name, info).unwrap(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 			)
 		};
 		let mut a = track(&mut live.broadcast().clone(), "a");

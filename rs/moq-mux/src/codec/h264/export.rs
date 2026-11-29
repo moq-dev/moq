@@ -100,8 +100,11 @@ mod tests {
 	impl Stream for Once {
 		type Ext = ();
 
-		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<Catalog>>> {
-			Poll::Ready(Ok(self.0.take()))
+		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog>>>> {
+			Poll::Ready(Ok(self
+				.0
+				.take()
+				.map(|catalog| moq_json::Timed::new(catalog, moq_net::Timestamp::ZERO))))
 		}
 	}
 
@@ -138,12 +141,13 @@ mod tests {
 		}
 		let frame = crate::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(timestamp_us).unwrap(),
+			decode: None,
 			payload: payload.freeze(),
 			keyframe: false, // Legacy wire format drops this; Consumer reconstructs.
 			duration: None,
 		};
 		<crate::catalog::hang::Container as crate::container::Container>::write(
-			&crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			&crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 			group,
 			&[frame],
 		)

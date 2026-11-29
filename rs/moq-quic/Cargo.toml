@@ -21,6 +21,11 @@ sim = []
 # (`Controller::paces_probe`, `Controller::on_probe_target`). Meant for dev-dependencies.
 lab = ["moq-congestion/lab"]
 
+# Exposes `Connection::poll_quiesce` and `abandon_quiesce`, the wait moq-tokio's and
+# moq-uring's WebTransport closes make to avoid a Chromium crash. Private: the leading `_`
+# keeps it out of the API diff, and any release may remove it with that workaround.
+_quiesce = []
+
 # Exposes the `fuzz/` harness's target bodies, and the plaintext crypto the connection
 # target and the benches run on, through the `fuzz` module. rind keys the endpoint's
 # reset and token secrets. Off by default.
@@ -58,8 +63,9 @@ hex-literal = "1"
 kio = { path = "../kio", features = ["runtime", "sim"] }
 # The candidate controllers and BBR3's delay bound the simulated comparisons run.
 moq-congestion = { path = "../moq-congestion", features = ["lab"] }
-# The probe hooks GoogCC overrides, so the comparisons run it as it probes.
-moq-quic = { path = ".", features = ["lab"] }
+# The probe hooks GoogCC overrides, so the comparisons run it as it probes, and the
+# quiesce the tests drive.
+moq-quic = { path = ".", features = ["lab", "_quiesce"] }
 proptest = { workspace = true }
 rand_pcg = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }

@@ -317,7 +317,7 @@ impl<E: super::Catalog> Passthrough<E> {
 		let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
 		let media = catalog.media_raw(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		)?;
 		Ok(Self {
 			shift: catalog.timebase(),
@@ -712,6 +712,7 @@ impl<E: super::Catalog> Passthrough<E> {
 		}
 		self.media.write(crate::container::Frame {
 			timestamp,
+			decode: None,
 			duration: None,
 			payload: object.payload.freeze(),
 			keyframe: start.is_some(),

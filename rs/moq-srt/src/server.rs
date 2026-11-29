@@ -926,6 +926,7 @@ mod tests {
 	fn frame(micros: u64, payload: &[u8]) -> Frame {
 		Frame {
 			timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+			decode: None,
 			duration: None,
 			payload: Bytes::copy_from_slice(payload),
 			keyframe: false,
@@ -1105,7 +1106,7 @@ mod tests {
 			config.container = hang::catalog::Container::Legacy;
 			guard.audio.renditions.insert(track.name().to_string(), config);
 		}
-		let mut producer = Producer::new(track, MuxContainer::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = Producer::new(track, MuxContainer::legacy(moq_mux::container::Kind::Audio));
 
 		// 100ms audio frames in one-second groups.
 		fn write(producer: &mut Producer<MuxContainer>, count: u64, offset: u64) {
@@ -1113,6 +1114,7 @@ mod tests {
 				producer
 					.write(Frame {
 						timestamp: Timestamp::from_micros(offset + i * 100_000).unwrap(),
+						decode: None,
 						duration: None,
 						payload: Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
 						keyframe: i % 10 == 0,
@@ -1221,7 +1223,7 @@ mod tests {
 				.insert(track.to_string(), config);
 			let audio = moq_mux::container::Producer::new(
 				audio,
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
 			);
 			Self {
 				_route: route,
@@ -1236,6 +1238,7 @@ mod tests {
 				self.audio
 					.write(Frame {
 						timestamp: moq_net::Timestamp::from_micros(offset + i * 100_000).unwrap(),
+						decode: None,
 						duration: None,
 						payload: bytes::Bytes::from_iter((0..180u16).map(|b| (b ^ i as u16) as u8)),
 						keyframe: i % 10 == 0,
@@ -1261,6 +1264,7 @@ mod tests {
 		follow: Duration,
 		stitch: bool,
 	) -> (SrtSocket, tokio::task::JoinHandle<Result<()>>) {
+		kio::clock::host_time(); // real SRT sockets
 		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Duration::from_millis(300))
 			.await
 			.unwrap();
@@ -1377,7 +1381,6 @@ mod tests {
 	/// task and its socket until the follow runs out.
 	#[tokio::test]
 	async fn a_caller_hanging_up_during_the_follow_ends_the_egress() {
-		kio::clock::host_time(); // real SRT sockets
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		tokio::spawn(moq_net::time::run(driver));
 		let mut live = Identity::publish(&origin, "a.aac");

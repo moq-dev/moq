@@ -3,7 +3,7 @@
 //! Each MoQ frame carries the raw codec payload directly with no container prefix. Suitable for
 //! tracks without frame reordering (audio, text, data, or I/P-only video). Requires a timed track.
 
-use crate::container::{Container, Frame, Kind, legacy};
+use crate::container::{Container, Frame, Kind};
 
 /// Raw hang wire format configured for the track's media role.
 pub struct Wire(
@@ -29,6 +29,10 @@ impl Container for Wire {
 		self.0
 	}
 
+	fn decode_order(&self) -> bool {
+		true
+	}
+
 	fn finish_group(
 		&self,
 		group: &mut moq_net::group::Producer,
@@ -45,8 +49,12 @@ impl Container for Wire {
 	fn check(&self, frame: &Frame) -> Result<(), Self::Error> {
 		// A data track's zero-byte object is its discontinuity marker, so an empty frame has no
 		// encoding.
-		match self.0 == Kind::Data && frame.payload.is_empty() {
-			true => Err(crate::Error::EmptyRawPayload),
+		if self.0 == Kind::Data && frame.payload.is_empty() {
+			return Err(crate::Error::EmptyRawPayload);
+		}
+		// The transport timestamp is both times, so a reordered frame has no encoding.
+		match frame.decode.is_some_and(|decode| decode != frame.timestamp) {
+			true => Err(moq_net::Error::TimestampMismatch.into()),
 			false => Ok(()),
 		}
 	}
@@ -76,20 +84,12 @@ impl Container for Wire {
 
 		Ok(vec![Frame {
 			timestamp: frame.timestamp,
+			decode: None,
 			payload: frame.payload,
 			keyframe: false,
 			duration: None,
 		}])
 	}
-}
-
-/// Decode a raw audio frame while attaching codec-derived packet durations.
-pub(crate) fn decode_audio(audio: &legacy::Audio, frame: moq_net::frame::Frame) -> crate::Result<Vec<Frame>> {
-	let mut frames = Wire(Kind::Audio).decode(frame)?;
-	for frame in &mut frames {
-		frame.duration = audio.duration(&frame.payload);
-	}
-	Ok(frames)
 }
 
 #[cfg(test)]
@@ -144,10 +144,11 @@ mod tests {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("data", hang::container::track_info(0)).unwrap();
 		let consumer = broadcast.consume();
-		let mut producer = crate::container::Producer::new(track, Hang::Raw(Kind::Data))
+		let mut producer = crate::container::Producer::new(track, Hang::raw(Kind::Data))
 			.with_buffer(std::time::Duration::from_secs(1));
 		let cue = |millis: u64, payload: &'static [u8], keyframe: bool| Frame {
 			timestamp: Timestamp::from_millis(millis).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(payload),
 			keyframe,
 			duration: None,
@@ -161,7 +162,7 @@ mod tests {
 		let _finished = producer.finish().unwrap();
 
 		let group = consumer.track("data").unwrap().fetch_group(0, None).await.unwrap();
-		let mut group = crate::container::GroupConsumer::new(group, Hang::Raw(Kind::Data));
+		let mut group = crate::container::GroupConsumer::new(group, Hang::raw(Kind::Data));
 		for payload in [b"a", b"b", b"c"] {
 			assert_eq!(group.read().await.unwrap().unwrap().payload, payload.as_slice());
 		}

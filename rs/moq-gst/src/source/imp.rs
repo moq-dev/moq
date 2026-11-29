@@ -2522,6 +2522,7 @@ mod tests {
 		gst::init().unwrap();
 		let frame = moq_mux::container::Frame {
 			timestamp: Timestamp::from_scale(1 << 60, 1).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::new(),
 			keyframe: true,
 			duration: None,
@@ -2795,6 +2796,7 @@ mod session_tests {
 						let mut write = |index: usize, seconds: u64| {
 							tracks[index]
 								.write(moq_mux::container::Frame {
+									decode: None,
 									timestamp: moq_net::Timestamp::from_scale(seconds * scales[index], scales[index])
 										.unwrap(),
 									payload: bytes::Bytes::from_static(&[0xf8]),
@@ -3339,12 +3341,13 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![i as u8; 64]),
 					keyframe: i == 0,
 					duration: None,
@@ -3484,12 +3487,13 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut write = |i: u64| {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![i as u8; 64]),
 					keyframe: i == 0 || i == HEAD,
 					duration: None,
@@ -3627,12 +3631,13 @@ mod session_tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			video,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		for i in 0..FRAMES {
 			producer
 				.write(moq_mux::container::Frame {
 					timestamp: moq_net::Timestamp::from_micros(i * 33_000).unwrap(),
+					decode: None,
 					payload: bytes::Bytes::from(vec![i as u8; 64]),
 					keyframe: i == 0,
 					duration: None,
@@ -3685,9 +3690,10 @@ mod session_tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
-		let container = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let container = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let keyframe = moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::from(vec![0; 64]),
 			keyframe: true,
 			duration: None,
@@ -3947,7 +3953,7 @@ mod session_tests {
 			}
 			let video = moq_mux::container::Producer::new(
 				video,
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 			);
 			Self {
 				route: None,
@@ -3987,6 +3993,7 @@ mod session_tests {
 			let elapsed = (self.clock.time() - self.start).useconds();
 			moq_mux::container::Frame {
 				timestamp: moq_net::Timestamp::from_micros(elapsed).unwrap(),
+				decode: None,
 				payload: bytes::Bytes::from(vec![tag; 64]),
 				keyframe: true,
 				duration: None,
@@ -4395,8 +4402,8 @@ mod session_tests {
 
 	/// The announcements of the routes covering `path` on `origin`.
 	fn watch(origin: &moq_net::origin::Producer, path: &str) -> moq_net::origin::Routes {
-		let path = moq_net::Pattern::literal(path).unwrap();
-		origin.consume().filter(&path).unwrap().routes()
+		let prefix = moq_net::Prefixes::from(moq_net::Prefix::try_from(path).unwrap());
+		origin.consume().scope("", &prefix).unwrap().routes()
 	}
 
 	/// Follow `room` on `origin` past its start.
@@ -4697,7 +4704,7 @@ mod session_tests {
 		let element = element();
 		for cancelled in [false, true] {
 			let broadcast = moq_net::broadcast::Info::new().produce();
-			let legacy = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+			let legacy = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 			let producer = moq_mux::container::Producer::new(
 				broadcast.create_track("video", hang::container::track_info(0)).unwrap(),
 				legacy(),
@@ -4800,7 +4807,7 @@ mod session_tests {
 				.broadcast
 				.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 				.unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		));
 		first.route.as_ref().unwrap().announce().unwrap();
 		assert_eq!(
@@ -4953,7 +4960,7 @@ mod session_tests {
 					.unwrap();
 				let mut track = moq_mux::container::Consumer::new(
 					subscriber,
-					moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+					moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 				);
 				while track.read().await.unwrap().is_some() {}
 			};
@@ -5250,7 +5257,7 @@ mod session_tests {
 			.unwrap();
 		let moved = moq_mux::container::Producer::new(
 			moved,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		let mut left = room.video.replace(moved).unwrap();
 		room.catalog

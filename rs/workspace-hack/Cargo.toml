@@ -163,9 +163,7 @@ once_cell = { version = "1" }
 percent-encoding = { version = "2" }
 pkcs8 = { version = "0.11", default-features = false, features = ["pem"] }
 portable-atomic = { version = "1" }
-proc-macro2 = { version = "1" }
 proptest = { version = "1", default-features = false, features = ["handle-panics"] }
-quote = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa-build", "dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.13", default-features = false, features = ["gzip", "http2", "json", "rustls-no-provider", "stream"] }
@@ -261,6 +259,7 @@ objc2-core-video = { version = "0.3" }
 objc2-foundation = { version = "0.3" }
 objc2-metal = { version = "0.3" }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["CALayer", "CAMediaTiming", "CAMetalLayer", "objc2-core-foundation", "objc2-core-graphics", "objc2-metal", "std"] }
+proc-macro2 = { version = "1" }
 regex = { version = "1" }
 rustix = { version = "1", features = ["fs", "termios"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }
@@ -318,7 +317,9 @@ linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "io
 nix = { version = "0.31", features = ["net", "uio"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
+proc-macro2 = { version = "1" }
 quick-xml = { version = "0.41", features = ["overlapped-lists", "serialize"] }
+quote = { version = "1" }
 regex = { version = "1" }
 rustix = { version = "1", features = ["event", "net", "param", "pipe", "process", "shm", "system", "termios", "thread", "time"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }
@@ -415,7 +416,9 @@ linux-raw-sys = { version = "0.12", features = ["auxvec", "elf", "if_ether", "io
 nix = { version = "0.31", features = ["net", "uio"] }
 nom-15128469a54ed75a = { package = "nom", version = "7" }
 num-traits = { version = "0.2", default-features = false, features = ["libm"] }
+proc-macro2 = { version = "1" }
 quick-xml = { version = "0.41", features = ["overlapped-lists", "serialize"] }
+quote = { version = "1" }
 regex = { version = "1" }
 rustix = { version = "1", features = ["event", "net", "param", "pipe", "process", "shm", "system", "termios", "thread", "time"] }
 subtle = { version = "2", default-features = false, features = ["const-generics"] }

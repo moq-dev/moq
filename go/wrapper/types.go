@@ -36,10 +36,8 @@ type (
 	// Identity names one continuous stream at a path. Compare two with Eq: a session mints one
 	// for a route whose wire carries none, and it differs from a named identity with the same Text.
 	Identity = ffi.MoqIdentity
-	// Announce is a route over a prefix: the origin-relative Prefix, what each filter
-	// wildcard matched (Captures), and the RouteInfo serving it. It carries no broadcast;
-	// resolve a path with [OriginConsumer.Request]. Captures is a required slice,
-	// empty when the filter has no wildcards.
+	// Announce is a route over a prefix: the origin-relative Prefix and the RouteInfo
+	// serving it. It carries no broadcast; resolve a path with [OriginConsumer.Request].
 	Announce = ffi.MoqAnnounce
 	// AnnounceEvent is what an AnnounceConsumer yields: AnnounceEventPresent or AnnounceEventAbsent.
 	// Another publisher identity taking a path over keeps it present; see it with [OriginConsumer.Follow].
@@ -54,9 +52,12 @@ type (
 	// refused). Every start is the first frame of its group, and every end includes its whole
 	// group. A nil Start is no start, which the subscription's Delay places: a stated Min is a
 	// live join that far behind the live edge (zero is the latest group), and an unstated one
-	// reaches back as far as Max allows. A nil End keeps following the live edge.
+	// reaches back as far as Max allows. A nil End keeps following the live edge. Priority is
+	// how urgently its groups go out, higher first, and Order which of them comes first, nil for
+	// newest first. Before moq-lite-07 the publisher sends every range at the highest priority
+	// any asks, newest first.
 	Range = ffi.MoqRange
-	// Order is which of a subscription's groups comes first, as the publisher sends them and
+	// Order is which of a range's groups comes first, as the publisher sends them and
 	// RecvGroup returns those held. Before moq-lite-07 the publisher sends newest first whatever
 	// this asks.
 	Order = ffi.MoqOrder

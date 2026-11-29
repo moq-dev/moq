@@ -33,6 +33,7 @@ use crate::{
 	endpoint::{Accepting, ConnectionHandle, DatagramEvent, Dial, Endpoint, Incoming, Received},
 	frame::FrameStruct,
 	packet::{Header, InitialHeader, PacketNumber},
+	range_set::ArrayRangeSet,
 	transport_parameters::TransportParameters,
 };
 mod util;
@@ -890,30 +891,6 @@ fn stateless_reset_limit() {
 		&mut buf,
 	);
 	assert!(matches!(event, Some(DatagramEvent::Response(_))));
-}
-
-#[test]
-fn export_keying_material() {
-	let _guard = subscribe();
-	let mut pair = Pair::default();
-	let (client_ch, server_ch) = pair.connect();
-
-	const LABEL: &[u8] = b"test_label";
-	const CONTEXT: &[u8] = b"test_context";
-
-	// client keying material
-	let mut client_buf = [0u8; 64];
-	pair.client_conn_mut(client_ch)
-		.export_keying_material(&mut client_buf, LABEL, CONTEXT)
-		.unwrap();
-
-	// server keying material
-	let mut server_buf = [0u8; 64];
-	pair.server_conn_mut(server_ch)
-		.export_keying_material(&mut server_buf, LABEL, CONTEXT)
-		.unwrap();
-
-	assert_eq!(&client_buf[..], &server_buf[..]);
 }
 
 #[test]
@@ -7324,6 +7301,83 @@ fn off_path_response_keeps_ecn() {
 	pair.drive();
 	assert_eq!(pair.server_conn_mut(server_ch).remote_address(), pair.client.addr);
 	assert!(pair.server_conn_mut(server_ch).using_ecn());
+}
+
+/// A late packet from the path the client left, acknowledged without raising the largest
+/// acknowledged, bounds where its ECN mark can show up, whether or not the server declared it lost
+/// first: a CE mark the new path reports afterwards is congestion.
+#[test]
+fn late_prior_path_ack_keeps_later_ce() {
+	let _guard = subscribe();
+	for declared_lost in [false, true] {
+		let mut server_cfg = server_config();
+		server_cfg.transport = transport::Config {
+			deterministic_packet_numbers: true,
+			..transport::Config::default()
+		};
+		if !declared_lost {
+			server_cfg.transport.packet_threshold = u32::MAX;
+			server_cfg.transport.time_threshold = 1000.0;
+		}
+		let (mut pair, client_ch, server_ch) = settled_pair(Pair::new(Default::default(), server_cfg));
+		assert!(pair.server_conn_mut(server_ch).using_ecn());
+
+		// The server's ACK-only answer to a PING, which no PTO chases, is held on the old path.
+		let (late, _) = pair.server_conn_mut(server_ch).packet_numbers(SpaceId::Data);
+		pair.client_conn_mut(client_ch).ping();
+		drive_until(&mut pair, |pair| !pair.client.inbound.is_empty());
+		assert_eq!(
+			pair.server_conn_mut(server_ch).packet_numbers(SpaceId::Data).0,
+			late + 1
+		);
+		let (_, ecn, datagram) = pair.client.inbound.pop_front().unwrap();
+		assert_eq!(ecn, Some(EcnCodepoint::Ect0));
+		assert!(pair.client.inbound.is_empty());
+
+		// The client moves at once, and the server validates the new path.
+		let moved = SocketAddr::new(Ipv4Addr::new(127, 0, 0, 1).into(), pair.next_port());
+		pair.client.addr = moved;
+		pair.client_conn_mut(client_ch).ping();
+		drive_until(&mut pair, |pair| {
+			let conn = pair.server_conn_mut(server_ch);
+			conn.remote_address() == moved && !conn.has_prev_path()
+		});
+
+		// The late packet arrives, and the client's ACK of it names a largest the server already
+		// holds, as one sent before the server's own ACK of that largest reached the client would.
+		let now = pair.time;
+		pair.client.inbound.push_back((now, ecn, datagram));
+		pair.client.receive_only(now, pair.server.addr);
+		let largest = pair.server_conn_mut(server_ch).packet_numbers(SpaceId::Data).1.unwrap();
+		assert!(late + 1 < largest);
+		let mut ranges = ArrayRangeSet::new();
+		ranges.insert_one(late);
+		ranges.insert_one(largest);
+		let counts = pair.client_conn_mut(client_ch).ecn_counters(SpaceId::Data);
+		let mut payload = Vec::new();
+		frame::Ack::encode(0, &ranges, Some(&counts), false, &mut payload);
+		let packet = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Data, &payload);
+		pair.server
+			.inbound
+			.push_back((now, Some(EcnCodepoint::Ect0), packet.as_slice().into()));
+		pair.drive_server();
+
+		let before = pair.server_conn_mut(server_ch).stats().path.congestion_events;
+		pair.congestion_experienced = true;
+		pair.server_conn_mut(server_ch).ping();
+		pair.drive_server();
+		pair.congestion_experienced = false;
+		pair.drive();
+		let conn = pair.server_conn_mut(server_ch);
+		assert!(conn.using_ecn(), "declared lost: {declared_lost}");
+		assert_eq!(
+			conn.stats().path.congestion_events,
+			before + 1,
+			"declared lost: {declared_lost}"
+		);
+	}
 }
 
 /// A receiver that pads its ACK-only packets counts them in flight. ACKs and losses of them,

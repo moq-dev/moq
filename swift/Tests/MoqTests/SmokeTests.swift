@@ -101,8 +101,7 @@ final class SmokeTests: XCTestCase {
         let consumer = try track.consume(
             subscription: Subscription(
                 delay: Delay(min: 0, max: 10),
-                ranges: [Subscription.Range(start: .unscaled(0))],
-                order: .ascending
+                ranges: [Subscription.Range(start: .unscaled(0), order: .ascending)]
             ))
         var starts: [UInt64] = []
         for _ in 0..<3 {
@@ -488,16 +487,22 @@ final class SmokeTests: XCTestCase {
         try replacement.broadcast.close()
     }
 
-    func testAnnouncedPatternCaptures() async throws {
+    func testAnnouncedListsAPrefixAndRefusesAWildcard() async throws {
         let origin = OriginProducer()
-        let announced = try origin.consume().announced(prefix: "room", filter: "*/chat")
+        let announced = try origin.consume().announced(prefix: "room/alice")
+        let other = try origin.route(path: "room/bob/chat")
         let chat = try origin.route(path: "room/alice/chat")
 
         guard case .present(let update) = try await nextRoute(announced) else {
             return XCTFail("expected an announcement")
         }
         XCTAssertEqual(update.prefix, "room/alice/chat")
-        XCTAssertEqual(update.captures, ["alice"])
+        XCTAssertThrowsError(try origin.consume().announced(prefix: "room/*")) { error in
+            guard case MoqError.InvalidPrefix = error else {
+                return XCTFail("expected InvalidPrefix, got \(error)")
+            }
+        }
+        other.cancel()
         chat.cancel()
     }
 
@@ -520,14 +525,14 @@ final class SmokeTests: XCTestCase {
         let takeover = try await following.available()
         XCTAssertNotNil(takeover)
 
-        // The takeover was not listed, so the next event is the path going absent.
+        // The takeover was not listed, so the next event is the path going absent, and
+        // the absence retracts the identity it listed.
         try first.withdraw()
         try second.withdraw()
         guard case .absent(let absent) = try await nextRoute(announced) else {
             return XCTFail("expected the path to go absent")
         }
-        XCTAssertEqual(absent.route.identity, camera)
-        XCTAssertEqual(absent.route.identity.description, "camera")
+        XCTAssertEqual(absent.route.identity, first.identity)
 
         XCTAssertThrowsError(try Identity.parse(text: "")) { error in
             guard case MoqError.InvalidIdentity = error else {
