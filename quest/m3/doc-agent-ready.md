@@ -28,6 +28,7 @@ release.
   `skills/moq/SKILL.md` so the digest cannot drift.
 - Install command: switch `doc/setup/agent.md` and
   `doc/public/setup/agent/prompt.md` to `npx skills add https://doc.moq.dev`,
+  and replace the copy in `skills/README.md` with a link to `doc/setup/agent.md`,
   after confirming `npx skills add http://localhost:<port>` installs the skill
   from `wrangler dev`. If the CLI cannot
   ([vercel-labs/skills#985](https://github.com/vercel-labs/skills/issues/985)
@@ -40,7 +41,8 @@ release.
   server card, WebMCP, and ARD (the docs run no API or agent service).
 - Decided 2026-11-29 (maintainer, /quest-plan):
   - ✅ rewrite this quest and start now with the scan as baseline (rejected:
-    a separate skill quest, dropping the skill index).
+    a separate skill quest, dropping the skill index). It sits in m3 because
+    m4 waits on the cut.
   - ✅ switch the install command once verified locally (rejected: keep the
     GitHub command).
 
