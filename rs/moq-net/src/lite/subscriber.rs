@@ -14643,6 +14643,13 @@ impl TrackServe {
 				// reads, and the upstream counts it as a live viewer of the broadcast.
 				// A returning subscriber re-establishes from the current demand.
 				if let Sub::Active(mut active) = std::mem::replace(sub, Sub::None) {
+					// The copy is still held: what it cached goes stale from here, unless the
+					// subscription only filled it and never fed it live. Before the subscription
+					// goes, which cancels the groups its accept opened for streams still parked,
+					// so the copy lets go of those as of every group this feed left unfinished.
+					if active.demand.is_some() {
+						producer.set_idle();
+					}
 					self.subscriber.remove_subscribe(active.id);
 					if self.subscriber.version.keeps_subscribe_open() {
 						// On lite-07, a clean FIN means "no further updates; deliver what was
@@ -14655,11 +14662,6 @@ impl TrackServe {
 						let _ = active.stream.writer.finish();
 					}
 					tracing::debug!(track = %self.name, "subscribe canceled (idle)");
-					// The copy is still held: what it cached goes stale from here, unless the
-					// subscription only filled it and never fed it live.
-					if active.demand.is_some() {
-						producer.set_idle();
-					}
 				}
 				Ok(Begin::None)
 			}
@@ -17117,14 +17119,22 @@ impl ServeLoop {
 					}
 					// Ending lite-07's subscription drops a recovery still out, so its end waits for
 					// them, as a lite-07 track does. Before lite-07 the finished copy takes them over.
+					// The copy's own tail settles with the subscription's, which its readers wait on,
+					// whatever recovery is still out.
 					if settle
 						.poll(waiter, |tail| {
 							owed.as_ref()
 								.is_some_and(|owed| owed.iter().all(|owed| tail.covers(owed.clone())))
 						})
-						.is_ready() && (!serve.subscriber.version.has_ranges() || !self.range_fills.recovering())
+						.is_ready()
 					{
-						return Poll::Ready(ServeEnd::Finished);
+						if !serve.subscriber.version.has_ranges() {
+							return Poll::Ready(ServeEnd::Finished);
+						}
+						let _ = self.serving.finish_shared();
+						if !self.range_fills.recovering() {
+							return Poll::Ready(ServeEnd::Finished);
+						}
 					}
 					if self.fetches.is_empty()
 						&& self.range_fills.is_empty()
@@ -17278,12 +17288,17 @@ impl ServeLoop {
 
 					// A lite-07 track the publisher finished ends once its tail settles, and once
 					// every recovery delivered what the tail no longer waits for: ending drops it.
+					// The copy's own tail settles with the subscription's, which its readers wait on,
+					// whatever recovery is still out.
 					match self.poll_finishing(serve, waiter) {
 						Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
-						Poll::Ready(Ok(())) if !self.range_fills.recovering() => {
-							return Poll::Ready(ServeEnd::Finished);
+						Poll::Ready(Ok(())) => {
+							let _ = self.serving.finish_shared();
+							if !self.range_fills.recovering() {
+								return Poll::Ready(ServeEnd::Finished);
+							}
 						}
-						_ => {}
+						Poll::Pending => {}
 					}
 
 					// (3) Nobody holds this copy anymore. Its upstream subscription already
