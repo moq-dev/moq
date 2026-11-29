@@ -28,8 +28,10 @@ A blocked group is skipped, its unread frames given up, once the newest content 
 `max` sums with the catalog warmup while the reader warms.
 A third path skips a group with neither timestamp condition met: once the decoded-frame byte cap is full and the cursor's group stalls, the cursor moves on (the `Consumer` docs' pressure skip); tell it apart from a `max` skip in the reproduction.
 What remains open is why that fires early on a lossy link, not its unit.
+The reader is not the only layer that gives up: `Delay::subscription` carries `max` on the lite subscription (`Anchor::Live` in `rs/moq-net/src/lite/subscribe.rs`), so the publisher, or a relay serving it, expires a group that falls `max` behind the live edge and resets its stream before the reader sees the late frames.
+A reader-only test can inject frames the sender would already have dropped, so first find which layer gives the group up during an outage (a sender reset or the reader's skip), then reproduce it at that layer.
 
-Recommended order: first reproduce that skip in a test and find what it drops, then check whether [expire-by-higher-min](/quest/m3/expire-by-higher-min.md) already changes it, since it bounds a group that isn't whole by a higher group's lowest timestamp, keeping arrival age as a separate backstop that can still expire a superseded group; if it settles this, make this quest's test that quest's and delete this one.
+Recommended order: first reproduce that give-up in a test and find what it drops, then check whether [expire-by-higher-min](/quest/m3/expire-by-higher-min.md) already changes it, since it bounds a group that isn't whole by a higher group's lowest timestamp, keeping arrival age as a separate backstop that can still expire a superseded group; if it settles this, make this quest's test that quest's and delete this one.
 Reproduce with a deterministic test (a paused clock and a scripted late delivery), not the netem harness.
 
 Public API and wire: unknown until the cause is found; say which in the PR.
