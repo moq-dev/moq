@@ -720,7 +720,7 @@ impl Connection {
 		// If we need to send a probe, make sure we have something to send.
 		for space in SpaceId::iter() {
 			if space != SpaceId::Data {
-				self.spaces[space].maybe_queue_probe(false, false, &self.streams);
+				self.spaces[space].maybe_queue_probe(false, false, &mut self.streams);
 				continue;
 			}
 
@@ -730,7 +730,7 @@ impl Connection {
 				));
 			let request_immediate_ack = self.peer_supports_ack_frequency();
 
-			self.spaces[space].maybe_queue_probe(request_immediate_ack, has_ack_eliciting_data, &self.streams);
+			self.spaces[space].maybe_queue_probe(request_immediate_ack, has_ack_eliciting_data, &mut self.streams);
 		}
 
 		// Check whether we need to send a close message
