@@ -41708,7 +41708,11 @@ mod test {
 					..Default::default()
 				}])
 			});
-			assert_eq!(read_now(&mut fetch, false), None, "pending: {pending}: the feed brings it");
+			assert_eq!(
+				read_now(&mut fetch, false),
+				None,
+				"pending: {pending}: the feed brings it"
+			);
 			assert!(
 				dynamic.requested_fill().now_or_never().is_none(),
 				"pending: {pending}: nothing is asked yet"
@@ -41727,7 +41731,11 @@ mod test {
 				.now_or_never()
 				.expect("the uncovered group is asked")
 				.unwrap();
-			assert_eq!((fill.start(), fill.end()), (Position::group(1), 2), "pending: {pending}");
+			assert_eq!(
+				(fill.start(), fill.end()),
+				(Position::group(1), 2),
+				"pending: {pending}"
+			);
 		}
 	}
 
