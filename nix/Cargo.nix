@@ -1931,7 +1931,7 @@ rec {
           }
           {
             name = "synstructure";
-            packageId = "synstructure";
+            packageId = "synstructure 0.13.2";
           }
         ];
 
@@ -3872,10 +3872,10 @@ rec {
       };
       "boytacean" = rec {
         crateName = "boytacean";
-        version = "0.14.0";
+        version = "0.13.2";
         edition = "2021";
         crateBin = [ ];
-        sha256 = "0xwjipkycr76vfcdjnlvkm73q29ab54q1j3x6ca43kxa2j3kk132";
+        sha256 = "0l442dajiplncl9z77g3p52ryl118vvj8cbyi9vy61hzfypjzvid";
         type = [
           "cdylib"
           "rlib"
@@ -3908,17 +3908,11 @@ rec {
             packageId = "chrono";
           }
           {
-            name = "idna_adapter";
-            packageId = "idna_adapter";
-          }
-          {
             name = "regex";
             packageId = "regex";
           }
         ];
         features = {
-          "boytacean-cartridge" = [ "dep:boytacean-cartridge" ];
-          "cartridge" = [ "boytacean-cartridge/serial" ];
           "js-sys" = [ "dep:js-sys" ];
           "pyo3" = [ "dep:pyo3" ];
           "python" = [
@@ -3933,7 +3927,6 @@ rec {
             "wasm-bindgen"
             "js-sys"
             "boytacean-common/wasm"
-            "boytacean-cartridge/wasm"
           ];
           "wasm-bindgen" = [ "dep:wasm-bindgen" ];
         };
@@ -3944,9 +3937,9 @@ rec {
       };
       "boytacean-common" = rec {
         crateName = "boytacean-common";
-        version = "0.14.0";
+        version = "0.13.2";
         edition = "2021";
-        sha256 = "10lxwbdnmhb7j80viihvdfzd9r33fvnq6y4gds499ywhipq0cz2r";
+        sha256 = "1f9kfxm6rcs8rmkdyxxn95lps3z5gjrsksrsgj4xcglw6zsl2qjj";
         libName = "boytacean_common";
         authors = [
           "João Magalhães <joamag@gmail.com>"
@@ -3964,10 +3957,10 @@ rec {
       };
       "boytacean-encoding" = rec {
         crateName = "boytacean-encoding";
-        version = "0.14.0";
+        version = "0.13.2";
         edition = "2021";
         crateBin = [ ];
-        sha256 = "04cc6g1ig5mad1a94nr9bi9ry80bfsswxq556bf11hckp8fq9b2g";
+        sha256 = "0ra84nw24448nz3w8pk0fizah1s288084ic43m665il9fapjk7kb";
         libName = "boytacean_encoding";
         authors = [
           "João Magalhães <joamag@gmail.com>"
@@ -3988,9 +3981,9 @@ rec {
       };
       "boytacean-hashing" = rec {
         crateName = "boytacean-hashing";
-        version = "0.14.0";
+        version = "0.13.2";
         edition = "2021";
-        sha256 = "1kbghysqbmd2syqzlnk4q5nfq22pa97s29cx0sprvp357sdhgzx8";
+        sha256 = "1i9m2cfslm0x8ajdw19mindn0h3apxw34fh08pmabvhxd6b875jw";
         libName = "boytacean_hashing";
         authors = [
           "João Magalhães <joamag@gmail.com>"
@@ -14068,6 +14061,420 @@ rec {
         ];
 
       };
+      "icu_collections" = rec {
+        crateName = "icu_collections";
+        version = "2.3.0";
+        edition = "2024";
+        sha256 = "04x59h6vdq0cnpippim1nr471ivlsnnn470sj1d5v864h48d4s7s";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "displaydoc";
+            packageId = "displaydoc";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "potential_utf";
+            packageId = "potential_utf";
+            usesDefaultFeatures = false;
+            features = [ "zerovec" ];
+          }
+          {
+            name = "utf8_iter";
+            packageId = "utf8_iter";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "yoke";
+            packageId = "yoke";
+            usesDefaultFeatures = false;
+            features = [ "derive" ];
+          }
+          {
+            name = "zerofrom";
+            packageId = "zerofrom";
+            usesDefaultFeatures = false;
+            features = [ "derive" ];
+          }
+          {
+            name = "zerovec";
+            packageId = "zerovec";
+            usesDefaultFeatures = false;
+            features = [
+              "derive"
+              "yoke"
+            ];
+          }
+        ];
+        features = {
+          "alloc" = [
+            "serde?/alloc"
+            "zerovec/alloc"
+          ];
+          "databake" = [
+            "dep:databake"
+            "zerovec/databake"
+          ];
+          "serde" = [
+            "dep:serde"
+            "zerovec/serde"
+            "potential_utf/serde"
+            "alloc"
+          ];
+        };
+      };
+      "icu_locale_core" = rec {
+        crateName = "icu_locale_core";
+        version = "2.3.0";
+        edition = "2024";
+        sha256 = "1sqdj16wwl7h9y6r7j394av4kpdb7zryz9h169ffwbm9imc2hvnm";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "displaydoc";
+            packageId = "displaydoc";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "litemap";
+            packageId = "litemap";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "tinystr";
+            packageId = "tinystr";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "writeable";
+            packageId = "writeable";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "zerovec";
+            packageId = "zerovec";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        devDependencies = [
+          {
+            name = "litemap";
+            packageId = "litemap";
+            usesDefaultFeatures = false;
+            features = [ "testing" ];
+          }
+        ];
+        features = {
+          "alloc" = [
+            "litemap/alloc"
+            "tinystr/alloc"
+            "writeable/alloc"
+            "serde?/alloc"
+          ];
+          "databake" = [
+            "dep:databake"
+            "alloc"
+          ];
+          "serde" = [
+            "dep:serde"
+            "tinystr/serde"
+          ];
+          "zerovec" = [
+            "dep:zerovec"
+            "tinystr/zerovec"
+          ];
+        };
+        resolvedDefaultFeatures = [ "zerovec" ];
+      };
+      "icu_normalizer" = rec {
+        crateName = "icu_normalizer";
+        version = "2.3.0";
+        edition = "2024";
+        sha256 = "0vv43ixk2wmbxrx7kl33cwkhx1wdyb1q3pa18qkyshan4dgwzy8j";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "icu_collections";
+            packageId = "icu_collections";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "icu_normalizer_data";
+            packageId = "icu_normalizer_data";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "icu_properties";
+            packageId = "icu_properties";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "icu_provider";
+            packageId = "icu_provider";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "smallvec";
+            packageId = "smallvec";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "zerovec";
+            packageId = "zerovec";
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "compiled_data" = [
+            "dep:icu_normalizer_data"
+            "icu_properties?/compiled_data"
+            "icu_provider/baked"
+          ];
+          "datagen" = [
+            "serde"
+            "dep:databake"
+            "icu_properties"
+            "icu_collections/databake"
+            "zerovec/databake"
+            "icu_properties?/datagen"
+            "icu_provider/export"
+          ];
+          "default" = [
+            "compiled_data"
+            "utf8_iter"
+            "utf16_iter"
+          ];
+          "harfbuzz_traits" = [ "dep:harfbuzz-traits" ];
+          "icu_properties" = [ "dep:icu_properties" ];
+          "serde" = [
+            "dep:serde"
+            "icu_collections/serde"
+            "zerovec/serde"
+            "icu_properties?/serde"
+            "icu_provider/serde"
+          ];
+          "utf16_iter" = [
+            "dep:utf16_iter"
+            "dep:write16"
+          ];
+          "utf8_iter" = [ "dep:utf8_iter" ];
+        };
+        resolvedDefaultFeatures = [ "compiled_data" ];
+      };
+      "icu_normalizer_data" = rec {
+        crateName = "icu_normalizer_data";
+        version = "2.3.0";
+        edition = "2024";
+        sha256 = "1811h0ppb7lwq1q2492p5x6lcmlwmhbmkf69fhyvzcz0scgdlqqm";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+
+      };
+      "icu_properties" = rec {
+        crateName = "icu_properties";
+        version = "2.3.0";
+        edition = "2024";
+        sha256 = "0j51hi8qgf0l6a7qzvnwsc61598w2fpnsklicld6ci9immva4z3y";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "displaydoc";
+            packageId = "displaydoc";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "icu_collections";
+            packageId = "icu_collections";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "icu_locale_core";
+            packageId = "icu_locale_core";
+            usesDefaultFeatures = false;
+            features = [ "zerovec" ];
+          }
+          {
+            name = "icu_properties_data";
+            packageId = "icu_properties_data";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "icu_provider";
+            packageId = "icu_provider";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "zerotrie";
+            packageId = "zerotrie";
+            usesDefaultFeatures = false;
+            features = [
+              "yoke"
+              "zerofrom"
+            ];
+          }
+          {
+            name = "zerovec";
+            packageId = "zerovec";
+            usesDefaultFeatures = false;
+            features = [
+              "derive"
+              "yoke"
+            ];
+          }
+        ];
+        features = {
+          "alloc" = [
+            "zerovec/alloc"
+            "icu_collections/alloc"
+            "serde?/alloc"
+          ];
+          "compiled_data" = [
+            "dep:icu_properties_data"
+            "icu_provider/baked"
+          ];
+          "datagen" = [
+            "serde"
+            "dep:databake"
+            "zerovec/databake"
+            "icu_collections/databake"
+            "icu_locale_core/databake"
+            "zerotrie/databake"
+            "icu_provider/export"
+          ];
+          "default" = [ "compiled_data" ];
+          "harfbuzz_traits" = [ "dep:harfbuzz-traits" ];
+          "log" = [ "dep:log" ];
+          "serde" = [
+            "dep:serde"
+            "icu_locale_core/serde"
+            "zerovec/serde"
+            "icu_collections/serde"
+            "icu_provider/serde"
+            "zerotrie/serde"
+          ];
+          "unicode_bidi" = [ "dep:unicode-bidi" ];
+        };
+        resolvedDefaultFeatures = [ "compiled_data" ];
+      };
+      "icu_properties_data" = rec {
+        crateName = "icu_properties_data";
+        version = "2.3.0";
+        edition = "2024";
+        sha256 = "1akw1gp5rcaiz377xzsnkx8f92qax4kh3lfn9y4rcjj6q4wg1475";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+
+      };
+      "icu_provider" = rec {
+        crateName = "icu_provider";
+        version = "2.3.1";
+        edition = "2024";
+        sha256 = "0wrydhwprwgyka3r3sw6276syjnlw6fpqr2zsm2srvxv7afvnyyj";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "displaydoc";
+            packageId = "displaydoc";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "icu_locale_core";
+            packageId = "icu_locale_core";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "writeable";
+            packageId = "writeable";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "yoke";
+            packageId = "yoke";
+            usesDefaultFeatures = false;
+            features = [ "derive" ];
+          }
+          {
+            name = "zerofrom";
+            packageId = "zerofrom";
+            usesDefaultFeatures = false;
+            features = [ "derive" ];
+          }
+          {
+            name = "zerotrie";
+            packageId = "zerotrie";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "zerovec";
+            packageId = "zerovec";
+            usesDefaultFeatures = false;
+            features = [ "derive" ];
+          }
+        ];
+        features = {
+          "alloc" = [
+            "icu_locale_core/alloc"
+            "serde?/alloc"
+            "yoke/alloc"
+            "zerofrom/alloc"
+            "zerovec/alloc"
+            "zerotrie?/alloc"
+            "dep:stable_deref_trait"
+            "dep:writeable"
+          ];
+          "baked" = [
+            "dep:zerotrie"
+            "dep:writeable"
+          ];
+          "deserialize_bincode_1" = [
+            "serde"
+            "dep:bincode"
+            "std"
+          ];
+          "deserialize_json" = [
+            "serde"
+            "dep:serde_json"
+          ];
+          "deserialize_postcard_1" = [
+            "serde"
+            "dep:postcard"
+          ];
+          "export" = [
+            "serde"
+            "dep:erased-serde"
+            "dep:databake"
+            "std"
+            "sync"
+            "dep:postcard"
+            "zerovec/databake"
+          ];
+          "logging" = [ "dep:log" ];
+          "serde" = [
+            "dep:serde"
+            "yoke/serde"
+          ];
+          "std" = [ "alloc" ];
+        };
+        resolvedDefaultFeatures = [ "baked" ];
+      };
       "ident_case" = rec {
         crateName = "ident_case";
         version = "1.0.1";
@@ -14117,48 +14524,31 @@ rec {
       };
       "idna_adapter" = rec {
         crateName = "idna_adapter";
-        version = "1.1.0";
-        edition = "2021";
-        sha256 = "1y7h6x9cms3gic9iqcfznx1kdslnzbf5yjchq88rvj41mjq5k4i7";
+        version = "1.2.2";
+        edition = "2024";
+        sha256 = "0557p76l8hj35r9zn1yv7c6x1c0qbrsffmg80n0yy8361ly3fs6b";
         authors = [
           "The rust-url developers"
         ];
         dependencies = [
           {
-            name = "idna_mapping";
-            packageId = "idna_mapping";
-          }
-          {
-            name = "unicode-bidi";
-            packageId = "unicode-bidi";
+            name = "icu_normalizer";
+            packageId = "icu_normalizer";
             usesDefaultFeatures = false;
-            features = [ "hardcoded-data" ];
           }
           {
-            name = "unicode-normalization";
-            packageId = "unicode-normalization";
+            name = "icu_properties";
+            packageId = "icu_properties";
             usesDefaultFeatures = false;
           }
         ];
         features = {
+          "compiled_data" = [
+            "icu_normalizer/compiled_data"
+            "icu_properties/compiled_data"
+          ];
         };
         resolvedDefaultFeatures = [ "compiled_data" ];
-      };
-      "idna_mapping" = rec {
-        crateName = "idna_mapping";
-        version = "1.1.0";
-        edition = "2021";
-        sha256 = "14n7h4bb7i1l0vwkm3jvpgygdbr7v56jf6jl229k6jvab033kh8i";
-        authors = [
-          "The rust-url developers"
-        ];
-        dependencies = [
-          {
-            name = "unicode-joining-type";
-            packageId = "unicode-joining-type";
-          }
-        ];
-
       };
       "if-addrs" = rec {
         crateName = "if-addrs";
@@ -16475,6 +16865,25 @@ rec {
           "prctl"
           "system"
         ];
+      };
+      "litemap" = rec {
+        crateName = "litemap";
+        version = "0.8.3";
+        edition = "2021";
+        sha256 = "1bpgpj87560hmckh3875fbahpmfxbk4g8pzns84h3ykf3nfx3na7";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        features = {
+          "databake" = [ "dep:databake" ];
+          "default" = [ "alloc" ];
+          "serde" = [
+            "dep:serde_core"
+            "alloc"
+          ];
+          "testing" = [ "alloc" ];
+          "yoke" = [ "dep:yoke" ];
+        };
       };
       "litrs" = rec {
         crateName = "litrs";
@@ -38392,6 +38801,36 @@ rec {
         };
         resolvedDefaultFeatures = [ "alloc" ];
       };
+      "potential_utf" = rec {
+        crateName = "potential_utf";
+        version = "0.1.6";
+        edition = "2021";
+        sha256 = "0qbndl2fpphq7mph41m11vaixs05xrh1s451wxlgap4fdnybjgnq";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "zerovec";
+            packageId = "zerovec";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "alloc" = [
+            "serde_core?/alloc"
+            "writeable/alloc"
+            "zerovec?/alloc"
+          ];
+          "databake" = [ "dep:databake" ];
+          "default" = [ "alloc" ];
+          "serde" = [ "dep:serde_core" ];
+          "writeable" = [ "dep:writeable" ];
+          "zerovec" = [ "dep:zerovec" ];
+        };
+        resolvedDefaultFeatures = [ "zerovec" ];
+      };
       "powerfmt" = rec {
         crateName = "powerfmt";
         version = "0.2.0";
@@ -46617,6 +47056,19 @@ rec {
         };
         resolvedDefaultFeatures = [ "default" ];
       };
+      "stable_deref_trait" = rec {
+        crateName = "stable_deref_trait";
+        version = "1.2.1";
+        edition = "2015";
+        sha256 = "15h5h73ppqyhdhx6ywxfj88azmrpml9gl6zp3pwy2malqa6vxqkc";
+        authors = [
+          "Robert Grosse <n210241048576@gmail.com>"
+        ];
+        features = {
+          "default" = [ "std" ];
+          "std" = [ "alloc" ];
+        };
+      };
       "static_assertions" = rec {
         crateName = "static_assertions";
         version = "1.1.0";
@@ -47243,7 +47695,7 @@ rec {
           "futures-core"
         ];
       };
-      "synstructure" = rec {
+      "synstructure 0.13.2" = rec {
         crateName = "synstructure";
         version = "0.13.2";
         edition = "2018";
@@ -47265,6 +47717,52 @@ rec {
           {
             name = "syn";
             packageId = "syn 2.0.119";
+            usesDefaultFeatures = false;
+            features = [
+              "derive"
+              "parsing"
+              "printing"
+              "clone-impls"
+              "visit"
+              "extra-traits"
+            ];
+          }
+        ];
+        features = {
+          "default" = [ "proc-macro" ];
+          "proc-macro" = [
+            "proc-macro2/proc-macro"
+            "syn/proc-macro"
+            "quote/proc-macro"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "proc-macro"
+        ];
+      };
+      "synstructure 0.14.0" = rec {
+        crateName = "synstructure";
+        version = "0.14.0";
+        edition = "2018";
+        sha256 = "00kzyz38xqvs7x1dn6rp64y0ckly4m7ywf3qk3qkgqfzs3nh85wh";
+        authors = [
+          "Nika Layzell <nika@thelayzells.com>"
+        ];
+        dependencies = [
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "quote";
+            packageId = "quote";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "syn";
+            packageId = "syn 3.0.10";
             usesDefaultFeatures = false;
             features = [
               "derive"
@@ -48279,6 +48777,39 @@ rec {
           "no-std-float" = [ "libm" ];
         };
         resolvedDefaultFeatures = [ "std" ];
+      };
+      "tinystr" = rec {
+        crateName = "tinystr";
+        version = "0.8.4";
+        edition = "2021";
+        sha256 = "0hzncw8rgk4syla79qscfml46jm7ll1zdp7kdacc42cj8n8prqmi";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "displaydoc";
+            packageId = "displaydoc";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "zerovec";
+            packageId = "zerovec";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "alloc" = [
+            "serde_core?/alloc"
+            "zerovec?/alloc"
+          ];
+          "databake" = [ "dep:databake" ];
+          "default" = [ "alloc" ];
+          "serde" = [ "dep:serde_core" ];
+          "zerovec" = [ "dep:zerovec" ];
+        };
+        resolvedDefaultFeatures = [ "zerovec" ];
       };
       "tinytemplate" = rec {
         crateName = "tinytemplate";
@@ -50866,32 +51397,6 @@ rec {
         sha256 = "154smf048k84prsdgh09nkm2n0w0336v84jd4zikyn6v6jrqbspa";
 
       };
-      "unicode-bidi" = rec {
-        crateName = "unicode-bidi";
-        version = "0.3.18";
-        edition = "2018";
-        sha256 = "1xcxwbsqa24b8vfchhzyyzgj0l6bn51ib5v8j6krha0m77dva72w";
-        libName = "unicode_bidi";
-        authors = [
-          "The Servo Project Developers"
-        ];
-        features = {
-          "default" = [
-            "std"
-            "hardcoded-data"
-          ];
-          "flame" = [ "dep:flame" ];
-          "flame_it" = [
-            "flame"
-            "flamer"
-          ];
-          "flamer" = [ "dep:flamer" ];
-          "serde" = [ "dep:serde" ];
-          "smallvec" = [ "dep:smallvec" ];
-          "with_serde" = [ "serde" ];
-        };
-        resolvedDefaultFeatures = [ "hardcoded-data" ];
-      };
       "unicode-ident" = rec {
         crateName = "unicode-ident";
         version = "1.0.26";
@@ -50902,38 +51407,6 @@ rec {
           "David Tolnay <dtolnay@gmail.com>"
         ];
 
-      };
-      "unicode-joining-type" = rec {
-        crateName = "unicode-joining-type";
-        version = "1.0.0";
-        edition = "2018";
-        sha256 = "1071k2nh8ijg7q8nn619p0msnngrjadx9yc3vdzrcw092xw0ml6q";
-        libName = "unicode_joining_type";
-        authors = [
-          "YesLogic Pty. Ltd. <info@yeslogic.com>"
-        ];
-
-      };
-      "unicode-normalization" = rec {
-        crateName = "unicode-normalization";
-        version = "0.1.26";
-        edition = "2018";
-        sha256 = "0pd8b0kx8kf0zkfzhr1xn3q5kfwwgsn07q8ykaxb722j7nq3zkbm";
-        libName = "unicode_normalization";
-        authors = [
-          "kwantam <kwantam@gmail.com>"
-          "Manish Goregaokar <manishsmail@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "tinyvec";
-            packageId = "tinyvec";
-            features = [ "alloc" ];
-          }
-        ];
-        features = {
-          "default" = [ "std" ];
-        };
       };
       "unicode-segmentation" = rec {
         crateName = "unicode-segmentation";
@@ -59337,6 +59810,7 @@ rec {
               "extra-traits"
               "fold"
               "full"
+              "visit"
               "visit-mut"
             ];
           }
@@ -59349,6 +59823,7 @@ rec {
               "extra-traits"
               "fold"
               "full"
+              "visit"
               "visit-mut"
             ];
           }
@@ -59997,6 +60472,10 @@ rec {
             name = "dispatch2";
             packageId = "dispatch2";
             target = { target, features }: (target.name == "aarch64-apple-darwin");
+          }
+          {
+            name = "displaydoc";
+            packageId = "displaydoc";
           }
           {
             name = "either";
@@ -60828,25 +61307,11 @@ rec {
             rename = "syn-7b89eefb6aaa9bf3";
             features = [
               "extra-traits"
+              "fold"
               "full"
+              "visit"
               "visit-mut"
             ];
-          }
-          {
-            name = "syn";
-            packageId = "syn 3.0.10";
-            rename = "syn-7b89eefb6aaa9bf3";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
-            features = [ "fold" ];
-          }
-          {
-            name = "syn";
-            packageId = "syn 3.0.10";
-            rename = "syn-7b89eefb6aaa9bf3";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-            features = [ "fold" ];
           }
           {
             name = "time";
@@ -61281,6 +61746,19 @@ rec {
           }
         ];
 
+      };
+      "writeable" = rec {
+        crateName = "writeable";
+        version = "0.6.4";
+        edition = "2021";
+        sha256 = "1p3r4s4wbf3dksfpj3xyrn7id5p0f7r74mj6qx6ngjfd6cm2vn1s";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        features = {
+          "default" = [ "alloc" ];
+          "either" = [ "dep:either" ];
+        };
       };
       "x11-dl" = rec {
         crateName = "x11-dl";
@@ -62043,6 +62521,87 @@ rec {
           "time"
         ];
       };
+      "yoke" = rec {
+        crateName = "yoke";
+        version = "0.8.3";
+        edition = "2021";
+        sha256 = "1xgyj6c2lxj2bp891ynmhws87c6z7yyv2li1v0ss9di40hxf57vh";
+        authors = [
+          "Manish Goregaokar <manishsmail@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "stable_deref_trait";
+            packageId = "stable_deref_trait";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "yoke-derive";
+            packageId = "yoke-derive";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "zerofrom";
+            packageId = "zerofrom";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "alloc" = [
+            "stable_deref_trait/alloc"
+            "zerofrom/alloc"
+          ];
+          "default" = [
+            "alloc"
+            "zerofrom"
+          ];
+          "derive" = [
+            "dep:yoke-derive"
+            "zerofrom/derive"
+          ];
+          "zerofrom" = [ "dep:zerofrom" ];
+        };
+        resolvedDefaultFeatures = [
+          "derive"
+          "zerofrom"
+        ];
+      };
+      "yoke-derive" = rec {
+        crateName = "yoke-derive";
+        version = "0.8.4";
+        edition = "2021";
+        sha256 = "0wbdvvdv9birwxrr9ynxj0k7as0f0ci7ihhck34yi09nvgibv3pc";
+        procMacro = true;
+        libName = "yoke_derive";
+        authors = [
+          "Manish Goregaokar <manishsmail@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+          }
+          {
+            name = "quote";
+            packageId = "quote";
+          }
+          {
+            name = "syn";
+            packageId = "syn 3.0.10";
+            features = [
+              "fold"
+              "visit"
+            ];
+          }
+          {
+            name = "synstructure";
+            packageId = "synstructure 0.14.0";
+          }
+        ];
+
+      };
       "yuv" = rec {
         crateName = "yuv";
         version = "0.8.20";
@@ -62461,6 +63020,62 @@ rec {
         ];
 
       };
+      "zerofrom" = rec {
+        crateName = "zerofrom";
+        version = "0.1.8";
+        edition = "2021";
+        sha256 = "0wjjdj7gdmd0iq91gzkxl7dlv0nhkk80l4bmdpzh3a1yh48mmh0f";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "zerofrom-derive";
+            packageId = "zerofrom-derive";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "default" = [ "alloc" ];
+          "derive" = [ "dep:zerofrom-derive" ];
+        };
+        resolvedDefaultFeatures = [ "derive" ];
+      };
+      "zerofrom-derive" = rec {
+        crateName = "zerofrom-derive";
+        version = "0.1.8";
+        edition = "2021";
+        sha256 = "0jhdy4p9c6ja3dynsdck14g2iilq8ai5ch6nsi455x67ys1lcnzp";
+        procMacro = true;
+        libName = "zerofrom_derive";
+        authors = [
+          "Manish Goregaokar <manishsmail@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+          }
+          {
+            name = "quote";
+            packageId = "quote";
+          }
+          {
+            name = "syn";
+            packageId = "syn 3.0.10";
+            features = [
+              "fold"
+              "visit"
+            ];
+          }
+          {
+            name = "synstructure";
+            packageId = "synstructure 0.14.0";
+          }
+        ];
+
+      };
       "zeroize" = rec {
         crateName = "zeroize";
         version = "1.9.2";
@@ -62516,6 +63131,143 @@ rec {
               "extra-traits"
               "visit"
             ];
+          }
+        ];
+
+      };
+      "zerotrie" = rec {
+        crateName = "zerotrie";
+        version = "0.2.5";
+        edition = "2021";
+        sha256 = "0gss16krjzk22m57dz5hkdjg99ibj6pa41qr68na7w1jpp1nk8jf";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "displaydoc";
+            packageId = "displaydoc";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "yoke";
+            packageId = "yoke";
+            optional = true;
+            usesDefaultFeatures = false;
+            features = [ "derive" ];
+          }
+          {
+            name = "zerofrom";
+            packageId = "zerofrom";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        features = {
+          "alloc" = [ "zerovec?/alloc" ];
+          "databake" = [
+            "dep:databake"
+            "zerovec?/databake"
+          ];
+          "dense" = [ "dep:zerovec" ];
+          "litemap" = [
+            "dep:litemap"
+            "alloc"
+          ];
+          "serde" = [
+            "dep:serde_core"
+            "dep:litemap"
+            "alloc"
+            "litemap/serde"
+            "zerovec?/serde"
+          ];
+          "yoke" = [ "dep:yoke" ];
+          "zerofrom" = [ "dep:zerofrom" ];
+          "zerovec" = [ "dep:zerovec" ];
+        };
+        resolvedDefaultFeatures = [
+          "yoke"
+          "zerofrom"
+        ];
+      };
+      "zerovec" = rec {
+        crateName = "zerovec";
+        version = "0.11.8";
+        edition = "2021";
+        sha256 = "1n3xlvyba8riys9s8awy4xp533phqycr78nbsmvdkh86g3hn815v";
+        authors = [
+          "The ICU4X Project Developers"
+        ];
+        dependencies = [
+          {
+            name = "yoke";
+            packageId = "yoke";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "zerofrom";
+            packageId = "zerofrom";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "zerovec-derive";
+            packageId = "zerovec-derive";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
+        devDependencies = [
+          {
+            name = "yoke";
+            packageId = "yoke";
+            usesDefaultFeatures = false;
+            features = [ "derive" ];
+          }
+        ];
+        features = {
+          "alloc" = [ "serde?/alloc" ];
+          "databake" = [ "dep:databake" ];
+          "derive" = [ "dep:zerovec-derive" ];
+          "hashmap" = [
+            "dep:twox-hash"
+            "alloc"
+          ];
+          "schemars" = [
+            "dep:schemars"
+            "alloc"
+          ];
+          "serde" = [ "dep:serde" ];
+          "yoke" = [ "dep:yoke" ];
+        };
+        resolvedDefaultFeatures = [
+          "derive"
+          "yoke"
+        ];
+      };
+      "zerovec-derive" = rec {
+        crateName = "zerovec-derive";
+        version = "0.11.6";
+        edition = "2021";
+        sha256 = "1ni5j8v99x3fcf3l8kp64b7aq4vf8y22jshfq74xs9mxkp1nzprl";
+        procMacro = true;
+        libName = "zerovec_derive";
+        authors = [
+          "Manish Goregaokar <manishsmail@gmail.com>"
+        ];
+        dependencies = [
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+          }
+          {
+            name = "quote";
+            packageId = "quote";
+          }
+          {
+            name = "syn";
+            packageId = "syn 3.0.10";
+            features = [ "extra-traits" ];
           }
         ];
 
