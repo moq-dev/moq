@@ -419,6 +419,13 @@ impl Info {
 		}
 	}
 
+	/// Whether this copy answers only live subscriptions: its upstream can't be asked by key, so
+	/// a fetch, or a subscription naming a key, is refused with [`Error::Unsupported`]. Mirrors
+	/// the JS `Info.liveOnly`.
+	pub fn live_only(&self) -> bool {
+		self.legacy
+	}
+
 	/// The original moq-transport publisher's draft, or `None` for a native moq-lite track.
 	pub(crate) fn ietf(&self) -> Option<crate::ietf::Version> {
 		self.properties.as_ref().map(|properties| properties.version)

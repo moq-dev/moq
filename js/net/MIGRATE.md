@@ -174,8 +174,8 @@ Write timestamps at the track's own scale where the exact value matters.
 
 ### Group sequences are `bigint` ([#7681](https://github.com/moq-dev/moq/pull/7681))
 
-Every group sequence is a `bigint`, so a group ID past 2^53 decodes, relays, and encodes again instead of being refused: `Group.Producer`/`Consumer.sequence`, `Track.Position.group`, `Track.Bound`, an `absolute` `Track.Anchor`, `Track.Datagram.sequence`, `Track.Demand.wanted`, the `group` of `Ordered.readFrame()`, and the `sequence` that `createGroup`, `insertDatagram`, and `fetchGroup` take and `appendDatagram` returns.
-Write literals with an `n` (`track.createGroup(5n)`, `{ absolute: 10n }`), convert with `BigInt(n)`, and compare with `===` against another bigint: `5n === 5` is `false`. `Math.min` and `Math.max` refuse a bigint, and `JSON.stringify` throws on one.
+Every group sequence is a `bigint`, so a group ID past 2^53 decodes, relays, and encodes again instead of being refused: `Group.Producer`/`Consumer.sequence`, `Track.Position.group`, `Track.Bound`, an `absolute` `Track.Anchor`, `Track.Datagram.sequence`, `Track.Demand.wanted`, the `group` of `Ordered.readFrame()`, and the `sequence` that `insertDatagram` and `fetchGroup` take and `appendDatagram` returns.
+Write literals with an `n` (`track.fetchGroup(5n)`, `{ absolute: 10n }`), convert with `BigInt(n)`, and compare with `===` against another bigint: `5n === 5` is `false`. `Math.min` and `Math.max` refuse a bigint, and `JSON.stringify` throws on one.
 Frame indices, a `relative` anchor's count, and timestamps stay `number`. A number where a sequence belongs throws a `TypeError`, and a negative one a `RangeError`.
 
 ### `Subscription.maxDelay` is `delay: Track.Delay` ([#7597](https://github.com/moq-dev/moq/pull/7597))
@@ -229,7 +229,7 @@ Rename `Origin.Producer.dynamic(prefix)` to `requests(prefix)`, and the `Origin.
 
 `Auth.Auth` is `Auth.Credential`, and `Reservation.grant` is `Reservation.rate`.
 A connection's `bandwidth` allocator is `allocator`, mirroring Rust's `Session::allocator()`.
-`Track.Producer.writeGroup(group)` is `createGroup(sequence)`, which creates the group and returns it like `appendGroup()`: replace `const group = new Group.Producer(n); track.writeGroup(group);` with `const group = track.createGroup(n);`.
+`Track.Producer.writeGroup(group)` is `createGroup(frame)`, which creates the group keyed by its first frame and returns it like `appendGroup()`: replace `const group = new Group.Producer(n); track.writeGroup(group);` with `const group = track.createGroup({ payload, timestamp });`.
 A group can no longer be written before it joins a track, or join more than one track.
 
 ### One lifecycle vocabulary ([#6750](https://github.com/moq-dev/moq/pull/6750))

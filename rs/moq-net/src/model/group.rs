@@ -303,6 +303,10 @@ pub(super) struct GroupState {
 
 	// How far readers got, which each frame entering the log is measured against.
 	pace: Arc<Pace>,
+
+	// The highest timestamp among the frames shed from the front, which a stream resumed past
+	// them still raises a lower frame to (see [`Consumer::highest_below`]).
+	shed_high: Option<Timestamp>,
 }
 
 /// How far a group got toward its end; each step replaces the last.
@@ -1148,6 +1152,7 @@ impl GroupState {
 		while self.held() < end
 			&& let Some(entry) = self.front.pop_front()
 		{
+			self.shed_high = Some(self.shed_high.map_or(entry.frame.timestamp, |high| high.later(entry.frame.timestamp)));
 			freed += self.unhold(&entry);
 		}
 		// An adopted head's slots were billed by capacity, so the emptied deque frees them.
@@ -1159,6 +1164,7 @@ impl GroupState {
 		if base < end {
 			let (mut charged, mut payload, mut fields, mut shed) = (0, 0, 0, 0);
 			for entry in (base..end).map(|index| self.log.get(index as u64).expect("committed below the end")) {
+				self.shed_high = Some(self.shed_high.map_or(entry.frame.timestamp, |high| high.later(entry.frame.timestamp)));
 				shed = entry.end;
 				charged += self.entry_bytes(entry);
 				payload += entry.frame.payload.len() as u64;
@@ -4678,16 +4684,16 @@ impl Consumer {
 			.nth(index)
 	}
 
-	/// The highest timestamp of the frames below `index` this copy holds, in its track's
-	/// timescale: what a stream resumed at `index` raises a lower frame to, so a frame goes out
-	/// at one time whatever its stream's start. Only a lite-05/06 copy holds a decrease.
+	/// The highest timestamp of the frames below `index` this copy held, shed ones included, in
+	/// its track's timescale: what a stream resumed at `index` raises a lower frame to, so a frame
+	/// goes out at one time whatever its stream's start. Only a lite-05/06 copy holds a decrease.
 	#[cfg(feature = "async")]
 	pub(crate) fn highest_below(&self, index: u64) -> Option<Timestamp> {
 		let index = usize::try_from(index).ok()?;
 		let state = self.cursor.state.read();
-		state
-			.entries(0, index)
-			.map(|entry| entry.frame.timestamp)
+		let shed = state.shed_high.filter(|_| state.held() <= index);
+		(state.entries(0, index).map(|entry| entry.frame.timestamp))
+			.chain(shed)
 			.reduce(Timestamp::later)
 	}
 
@@ -8525,6 +8531,32 @@ mod test {
 		drop(state);
 		assert_eq!(copy.len.load(Ordering::Acquire), 4, "every slice inflated");
 		(group, copy, ends)
+	}
+
+	/// A stream resumed past frames the copy shed still raises a lower frame to the highest of
+	/// them, as one that started at frame 0 did.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_highest_below_counts_shed_frames() {
+		let cache = cache::Track::new(
+			cache::Pool::unbounded(),
+			Default::default(),
+			Default::default(),
+			kio::Weak::new(),
+		);
+		let legacy = track::Info {
+			legacy: true,
+			..track::Info::timed()
+		};
+		let mut group = Producer::new(Info::from(0u64), legacy, cache);
+		for at in [0, 40, 20] {
+			group.write_frame(Timestamp::from_millis(at).unwrap(), b"x".as_slice()).unwrap();
+		}
+		let consumer = group.consume();
+		assert_eq!(consumer.highest_below(2), Some(Timestamp::from_millis(40).unwrap()));
+		group.handle.state.write().ok().unwrap().shed_frames(2, true);
+		assert_eq!(consumer.highest_below(2), Some(Timestamp::from_millis(40).unwrap()));
+		assert_eq!(consumer.highest_below(3), Some(Timestamp::from_millis(40).unwrap()));
 	}
 
 	/// A taken-frame shed drops the inflated frames of the slices a reader took along with the
