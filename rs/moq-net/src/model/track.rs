@@ -415,8 +415,9 @@ enum Feed {
 		/// The newest object the ended feed left in the cache. Snapshotted, since the next
 		/// feed's groups can land before its answer is judged.
 		held: Option<Position>,
-		/// The lowest group going idle dropped while it was still open, which the arrivals
-		/// no longer count: the tail waits for it until the next feed answers, and a grace
+		/// The lowest group the tail still waited for when the feed went idle: one it dropped
+		/// open, which the arrivals no longer count, or one still in flight. No feed delivers
+		/// it while idle, so the tail waits for it until the next feed answers, and a grace
 		/// from then.
 		owed: Option<u64>,
 	},
@@ -4483,7 +4484,7 @@ impl TrackState {
 	/// end declared ahead of it is not cut off. Judged by the arrivals, not the cache, so an evicted group
 	/// counts as delivered, and the check costs the same however much is cached.
 	///
-	/// While the copy is idle with a group it dropped, no feed delivers that group, so it is
+	/// While the copy is idle owing a group, no feed delivers that group, so it is
 	/// not late yet: it is never given up until the next feed goes live, whose grace starts then.
 	fn tail_deadline(&self, fin: u64) -> Option<Option<crate::time::Instant>> {
 		let deadline = self.fed_tail_deadline(fin)?;
@@ -4555,6 +4556,20 @@ impl TrackState {
 		}
 		// Nothing opened the gap above the last arrival, so its grace runs from `active`.
 		check(floor..fin)
+	}
+
+	/// The lowest key below `fin` a received copy's pending tail still waits for, its grace
+	/// not yet passed.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn lowest_owed(&self, fin: u64) -> Option<u64> {
+		let active = self.outcome.end()?.tail.pending()?;
+		let grace = self.arrival_grace();
+		let now = self.cache.pool().now_wall();
+		self.arrivals
+			.gaps(self.tail_floor().min(fin)..fin)
+			.filter(|(gap, _)| self.drops.gaps(gap).next().is_some())
+			.find(|(_, opened)| opened.unwrap_or(active).checked_add(grace).is_none_or(|at| now < at))
+			.map(|(gap, _)| gap.start)
 	}
 
 	/// The lowest key a received copy's tail owes: where the feed starts, or before a
@@ -4665,15 +4680,27 @@ impl TrackState {
 		// read the cache as the whole track without it: the tail waits for it again, a grace
 		// from now, as for any group still to come below the end.
 		let now = self.cache.pool().now_wall();
-		let mut owed = None;
+		// A group still in flight, whose grace had yet to pass, is not late either: the cancel
+		// stopped it too. Nor is one an earlier idle dropped that no feed answered since.
+		let prior = match self.feed {
+			Feed::Idle { owed, .. } => owed,
+			Feed::Live { .. } | Feed::Answered { .. } => None,
+		};
+		let mut owed = self.final_key().and_then(|fin| self.lowest_owed(fin));
+		let mut forgot = false;
 		for key in open {
 			self.displace(key);
 			if self.arrivals.forget(key, now) {
-				owed = owed.or(Some(key));
+				forgot = true;
+				owed = Some(owed.map_or(key, |owed| owed.min(key)));
 			}
 		}
 		self.bill_arrivals();
-		if owed.is_some()
+		let owed = match (prior, owed) {
+			(Some(a), Some(b)) => Some(a.min(b)),
+			(a, b) => a.or(b),
+		};
+		if forgot
 			&& let Outcome::Ending(end) = &mut self.outcome
 			&& end.tail.is_received()
 		{
@@ -17519,30 +17546,58 @@ mod test {
 		}
 	}
 
-	/// A group an idle copy dropped below one that finished is not given up while it idles, so
-	/// a session abort after any grace still reads as an abort.
+	/// A group an idle copy still owed is not given up while it idles, so a session abort
+	/// after any grace still reads as an abort: one it dropped below a group that finished,
+	/// one still in flight when it went idle, and one dropped before a second feed went idle
+	/// unanswered.
 	#[test]
-	fn an_idle_copy_keeps_a_dropped_group_below_an_arrival() {
-		let mut producer = track_producer("test", Info::default());
-		producer.received();
-		elapse(&producer, Duration::ZERO);
-		framed(&producer, 0, 1).finish().unwrap();
-		let open = framed(&producer, 1, 1);
-		framed(&producer, 2, 1).finish().unwrap();
-		producer.finish_at(Position::group(3)).unwrap();
-		producer.set_idle();
-		drop(open);
-		elapse(&producer, Duration::from_secs(60));
+	fn an_idle_copy_keeps_what_it_owed_across_an_abort() {
+		#[derive(Clone, Copy, Debug)]
+		enum Case {
+			DroppedBelowArrival,
+			InFlight,
+			IdledTwice,
+		}
+		for case in [Case::DroppedBelowArrival, Case::InFlight, Case::IdledTwice] {
+			let mut producer = track_producer("test", Info::default());
+			producer.received();
+			elapse(&producer, Duration::ZERO);
+			framed(&producer, 0, 1).finish().unwrap();
+			let open = match case {
+				Case::DroppedBelowArrival => {
+					let open = framed(&producer, 1, 1);
+					framed(&producer, 2, 1).finish().unwrap();
+					producer.finish_at(Position::group(3)).unwrap();
+					Some(open)
+				}
+				Case::InFlight => {
+					producer.finish_at(Position::group(2)).unwrap();
+					None
+				}
+				Case::IdledTwice => {
+					let open = framed(&producer, 1, 1);
+					producer.finish_at(Position::group(2)).unwrap();
+					Some(open)
+				}
+			};
+			producer.set_idle();
+			drop(open);
+			if let Case::IdledTwice = case {
+				elapse(&producer, Duration::from_secs(60));
+				producer.set_idle();
+			}
+			elapse(&producer, Duration::from_secs(60));
 
-		let mut reader = producer.subscribe(Subscription::default());
-		producer.abort(Error::Cancel).unwrap();
-		let noop = kio::Waiter::noop();
-		loop {
-			match reader.poll_recv_group(&noop) {
-				Poll::Ready(Ok(Some(group))) => assert_ne!(group.start, 1, "group 1 was dropped"),
-				Poll::Ready(Ok(None)) => panic!("the copy never held group 1"),
-				Poll::Ready(Err(_)) => break,
-				Poll::Pending => panic!("an aborted track ends its readers"),
+			let mut reader = producer.subscribe(Subscription::default());
+			producer.abort(Error::Cancel).unwrap();
+			let noop = kio::Waiter::noop();
+			loop {
+				match reader.poll_recv_group(&noop) {
+					Poll::Ready(Ok(Some(group))) => assert_ne!(group.start, 1, "{case:?}: group 1 never arrived whole"),
+					Poll::Ready(Ok(None)) => panic!("{case:?}: the copy never held group 1"),
+					Poll::Ready(Err(_)) => break,
+					Poll::Pending => panic!("{case:?}: an aborted track ends its readers"),
+				}
 			}
 		}
 	}
