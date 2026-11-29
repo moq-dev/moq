@@ -157,18 +157,24 @@ impl PacketSpace {
 			return;
 		}
 
-		// Retransmit the control frames of the oldest in-flight packet that has any, and the STREAM
-		// data of the oldest that has any, which control frames come before in the probe
-		let mut queued = false;
+		// Retransmit the control frames of the oldest in-flight packets that have any, one packet's
+		// for each probe owed, ahead of the STREAM data that fills the rest. One call can queue
+		// probes for a whole batch, so taking only the oldest would let a STREAM replay too large
+		// for one probe crowd a later lost MAX_DATA out of the next.
+		let mut taken = 0;
 		for packet in self.sent_packets.values_mut() {
+			if taken == self.loss_probes {
+				break;
+			}
 			if !packet.retransmits.is_empty(streams) {
 				// Remove retransmitted data from the old packet so we don't end up retransmitting
 				// it *again* even if the copy we're sending now gets acknowledged.
 				self.pending |= mem::take(&mut packet.retransmits);
-				queued = true;
-				break;
+				taken += 1;
 			}
 		}
+		let mut queued = taken > 0;
+
 		// STREAM frames stay on the packet, so an ACK of either copy credits the data, and a later
 		// loss of the original resends only what neither ACK covered. A probe of only a PING leaves
 		// recovery to an ACK of it, which loss can withhold for many backed-off PTOs while this copy

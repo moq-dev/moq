@@ -3415,6 +3415,71 @@ fn tail_loss_probe_resends(control: Option<ControlFrame>) {
 	assert_eq!(after.ping, before.ping, "the probe carried data, so it needed no PING");
 }
 
+/// Each probe of a PTO re-sends the next lost packet's control frames, even when the lost STREAM
+/// data is too large for one probe and spills into the next
+#[test]
+fn tail_loss_probes_resend_each_control_frame() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	pair.mtu = 1500;
+	let (client_ch, server_ch) = pair.connect();
+	pair.drive();
+	assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1452);
+	let stopped: Vec<_> = (0..2)
+		.map(|_| {
+			let s = pair
+				.server_streams(server_ch)
+				.open(Dir::Uni, Default::default())
+				.unwrap();
+			pair.server_send(server_ch, s).write(&mut &b"hi"[..]).unwrap();
+			s
+		})
+		.collect();
+	pair.drive();
+	for &s in &stopped {
+		assert_eq!(pair.client_streams(client_ch).accept(Dir::Uni), Some(s));
+	}
+
+	// A STOP_SENDING in each of two packets, then more STREAM data than a probe holds
+	for &s in &stopped {
+		pair.client_recv(client_ch, s).stop(VarInt(42)).unwrap();
+		pair.drive_client();
+	}
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &[42; 2000][..]).unwrap();
+	pair.drive_client();
+	// All of it is lost, and so is every ACK the server sends from here on
+	assert_eq!(pair.server.inbound.len(), 4);
+	pair.server.inbound.clear();
+	pair.to_client.loss = 1.0;
+	let before = pair.server_conn_mut(server_ch).stats().frame_rx;
+
+	// Only the first PTO's probes reach the server
+	let start = pair.time;
+	loop {
+		pair.drive_client();
+		if !pair.server.inbound.is_empty() {
+			break;
+		}
+		assert!(pair.step(), "the connection went idle");
+		assert!(pair.time - start < Duration::from_secs(10), "the client never probed");
+	}
+	pair.to_server.loss = 1.0;
+	while !pair.server.inbound.is_empty() {
+		assert!(pair.step(), "the connection went idle");
+	}
+
+	let after = pair.server_conn_mut(server_ch).stats().frame_rx;
+	assert_eq!(
+		after.stop_sending - before.stop_sending,
+		2,
+		"a probe left out a lost control frame"
+	);
+}
+
 // Respect max_datagrams when TLP happens
 #[test]
 fn tail_loss_respect_max_datagrams() {
