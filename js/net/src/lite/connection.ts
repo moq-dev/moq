@@ -8,7 +8,17 @@ import type { Liveness } from "../connection/keep_alive.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, type Probe, type Stats, statsOf, type TransportStats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
-import { closeError, error, fromClose, ProtocolViolation, peerEnded, StreamCode, sessionCause } from "../error.ts";
+import {
+	closeError,
+	closeReason,
+	error,
+	fromClose,
+	ProtocolViolation,
+	peerEnded,
+	SessionCode,
+	StreamCode,
+	sessionCause,
+} from "../error.ts";
 import { type Cost, type Hop, randomHop } from "../hop.ts";
 import { IMPLEMENTATION } from "../implementation.ts";
 import { lines } from "../open.ts";
@@ -252,6 +262,8 @@ export class Connection implements Session {
 			void AnnounceStream.of(quic, version).broken.then((err) => {
 				if (this.#transportClosed || this.#phase.kind === "closed") return;
 				if (peerEnded(quic, err)) return this.#subscriber.announceFinished();
+				// Not a clean close: the peer learns that what this endpoint said was lost.
+				quic.close({ closeCode: SessionCode.Internal, reason: closeReason("announce stream failed") });
 				this.#fail(error(err));
 			});
 		}

@@ -1316,6 +1316,30 @@ test("an ANNOUNCE_REQUEST the peer stops leaves its reader and the session open"
 	}
 });
 
+// Over the WebSocket fallback, which reports a session's close as such, a code-0 stop is the peer's
+// internal error: what this side said is lost, so the session closes with INTERNAL, not cleanly.
+test("an Announce Stream the peer stops with code 0 over websocket closes moq-lite-07 with INTERNAL", async () => {
+	const pair = createMockTransportPair(ALPN_07_WIP);
+	Object.assign(pair.client, { transport: "websocket" });
+	const clientAnnounce = announceWriter(pair.client);
+	const down = new Producer();
+	const url = new URL("https://localhost/test");
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client }),
+		accept({ url, transport: pair.server, publish: down.consume() }),
+	]);
+	clientAnnounce.stop();
+	const listing = client.announced(ROOM);
+	try {
+		expect((await pair.client.closed).closeCode).toBe(SessionCode.Internal);
+	} finally {
+		listing.close();
+		client.abort();
+		server.abort();
+		down.close();
+	}
+});
+
 // The peer finishing its Announce Stream is leaving: its routes end, the session stays, and the
 // prefixes it asked for are still answered.
 test("a finished Announce Stream ends the peer's routes and keeps moq-lite-07 answering", async () => {
