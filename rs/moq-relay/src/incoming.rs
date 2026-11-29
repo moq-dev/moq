@@ -100,7 +100,7 @@ impl Incoming for moq_tokio::server::Request {
 	}
 
 	async fn reject(self, code: moq_net::SessionError) {
-		let _ = moq_tokio::server::Request::reject(self, code).await;
+		moq_tokio::server::Request::reject(self, code);
 	}
 
 	fn pacer(&self) -> Option<auth::Pacer> {

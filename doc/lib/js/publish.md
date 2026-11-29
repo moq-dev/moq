@@ -159,12 +159,12 @@ after that, and jumps with a suspend. Stamp your own tracks (e.g. text cues) wit
 
 ## Custom tracks
 
-`broadcast.net` is the underlying `Moq.Broadcast.Producer`, so an application
+`broadcast.out.active` is the underlying `Moq.Broadcast.Producer`, so an application
 can serve its own tracks alongside the media. It is recreated when the origin, name,
 `enabled`, or `maxAge` changes, so acquire it from an effect and create each
-track once per `net`. Names under a rendition's ID, such as `video/1`, are
+track once per producer. Names under a rendition's ID, such as `video/1`, are
 reserved for that rendition's replacement tracks. A track name always means
-the same content, so a track re-created on the same `net` throws on an append
+the same content, so a track re-created on the same producer throws on an append
 that would reuse its sequences:
 
 ```ts
@@ -172,7 +172,7 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 
 signals.run((effect) => {
-    const net = effect.get(broadcast.net);
+    const net = effect.get(broadcast.out.active);
     if (!net) return;
 
     // A live track always serves and keeps its newest group, so a late viewer

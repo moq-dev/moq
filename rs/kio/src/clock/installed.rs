@@ -29,6 +29,9 @@ static ANY: AtomicBool = AtomicBool::new(false);
 /// Inside that runtime, or a thread that entered it, [`now`](crate::clock::now) and
 /// [`wall`](crate::clock::wall) read this clock and timers fire only once
 /// [`advance`](Self::advance) reaches them. Clones share the clock.
+///
+/// Like `@moq/clock`'s `Installed`, it is what [`Manual::install`] returns, but it stays
+/// installed for the runtime's life: dropping it uninstalls nothing, so it has no `close`.
 #[derive(Clone)]
 pub struct Installed(Arc<Mutex<Timers>>);
 
@@ -36,7 +39,9 @@ impl Manual {
 	/// Make this clock the ambient clock of `runtime`, from its current instant and wall time.
 	///
 	/// Install before anything on the runtime reads the clock or arms a timer: those
-	/// already armed stay on the runtime's own clock.
+	/// already armed stay on the runtime's own clock. The install lasts as long as the
+	/// runtime: unlike `@moq/clock`'s, it is never undone, and the returned handle is how
+	/// the test moves the clock.
 	///
 	/// # Panics
 	///

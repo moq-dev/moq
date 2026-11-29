@@ -207,27 +207,38 @@ pypi_exists() {
     echo "PyPI ${dist}==${version}: exists=${exists}"
 }
 
-# Check whether a Maven Central artifact version exists. Writes
-# exists=true|false to $GITHUB_OUTPUT. A 404 means unpublished; any other
-# non-200 status is fatal so an outage does not look like a fresh version.
+# Check whether maven.moq.dev publishes an artifact version: its
+# maven-metadata.xml lists it, which infra/maven/upload.py writes only after
+# every file. Writes exists=true|false to $GITHUB_OUTPUT. A 404 means the
+# artifact has no versions; any other non-200 status is fatal so an outage does
+# not look like a fresh version.
 maven_exists() {
     local group="$1"
     local artifact="$2"
     local version="$3"
-    local url="https://repo1.maven.org/maven2/${group//.//}/${artifact}/${version}/${artifact}-${version}.pom"
+    local url="https://maven.moq.dev/${group//.//}/${artifact}/maven-metadata.xml"
 
-    local code
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --retry 3 --retry-connrefused "$url" 2>/dev/null || true)
+    local body code
+    body=$(mktemp)
+    # A transfer that dies mid-body exits nonzero even after a 200, and a
+    # truncated listing must not read as a missing version.
+    if ! code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 10 --retry 3 --retry-connrefused "$url"); then
+        rm -f "$body"
+        echo "Failed to fetch $url" >&2
+        exit 1
+    fi
 
     local exists
     case "$code" in
-        200) exists=true ;;
+        200) if grep -qF "<version>${version}</version>" "$body"; then exists=true; else exists=false; fi ;;
         404) exists=false ;;
         *)
+            rm -f "$body"
             echo "Unexpected status $code querying $url" >&2
             exit 1
             ;;
     esac
+    rm -f "$body"
 
     if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
         echo "exists=${exists}" >>"$GITHUB_OUTPUT"
@@ -240,7 +251,7 @@ maven_exists() {
 # the published moq-ffi, so releasing one while this is true can ship calls to
 # FFI API that no published moq-ffi has. Callers defer instead: release-plz
 # bumps and tags moq-ffi, and each language's FFI release then publishes its
-# wrapper (Kotlin's monthly, right after its bindings, via release-kt.yml). A
+# wrapper (Kotlin's beside its bindings, in release-kt-ffi.yml). A
 # tag missing from the checkout (which needs fetch-depth: 0) means that release
 # is mid-flight, so it counts too.
 # Writes unreleased=true|false to $GITHUB_OUTPUT.

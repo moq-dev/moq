@@ -251,8 +251,8 @@ function watched() {
 	decoder.queue_max = 0;
 	return {
 		presented,
-		received: stats?.frameCount ?? 0,
-		bytes: stats?.bytesReceived ?? 0,
+		received: stats?.frames ?? 0,
+		bytes: stats?.bytes ?? 0,
 		decoder: snapshot,
 		heap: heap.length ? heap[heap.length - 1][1] : null,
 	};

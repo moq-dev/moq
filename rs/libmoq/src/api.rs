@@ -1584,7 +1584,7 @@ pub struct moq_client_config {
 	/// The length in bytes of `bind`.
 	pub bind_len: usize,
 
-	/// How long a dial may take before it gives up.
+	/// How long a dial may take before it gives up, or zero to wait forever.
 	pub connect_timeout_us: u64,
 	/// Whether `connect_timeout_us` is present.
 	pub has_connect_timeout: bool,
@@ -2282,8 +2282,8 @@ pub extern "C" fn moq_session_request_reject(request: u32, code: u16) -> i32 {
 			401 | 403 => moq_net::SessionError::Unauthorized,
 			code => moq_net::SessionError::App(code),
 		};
-		// Rejecting only queues the close, so this never waits on the network.
-		Ok::<_, Error>(pollster::block_on(request.reject(reject))?)
+		request.reject(reject);
+		Ok::<_, Error>(())
 	})
 }
 

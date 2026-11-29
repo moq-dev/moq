@@ -11,7 +11,7 @@ from pathlib import Path
 
 LANGUAGES = {
     "go": ("Release Go FFI", "Publish to Go module mirror"),
-    "kotlin": ("Release Kotlin FFI", "Package and publish"),
+    "kotlin": ("Release Kotlin FFI", "Publish to maven.moq.dev"),
     "swift": ("Release Swift FFI", "Publish to Swift Package mirror"),
 }
 

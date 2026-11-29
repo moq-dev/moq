@@ -211,8 +211,8 @@ impl Builder {
 				certificates,
 				shutdown: crate::shutdown::Observer::disabled(),
 				sessions: crate::session::Registry::new(),
-				timeout: listen.resolved_timeout(),
-				server: listen.server(),
+				timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
+				server: listen.server().expect("the default listen config is valid"),
 				quic: Default::default(),
 			},
 			config,
@@ -227,13 +227,14 @@ impl Builder {
 	/// The timeout closes a connection that sits that long with no complete request in
 	/// flight, including one stalled in its TLS handshake or headers or idle in keep-alive,
 	/// bounds an HTTP request's auth admission (answering 502 past it), and bounds a
-	/// WebSocket's MoQ SETUP after the upgrade. Zero, or a timeout past the clock's range,
-	/// waits forever. Defaults to [`moq_tokio::listen::Config::default`].
-	pub fn with_listen(mut self, listen: &moq_tokio::listen::Config) -> Self {
-		self.state.timeout = listen.resolved_timeout();
-		self.state.server = listen.server();
+	/// WebSocket's MoQ SETUP after the upgrade. `none`, or a timeout past the clock's
+	/// range, waits forever; zero is refused. Defaults to
+	/// [`moq_tokio::listen::Config::default`].
+	pub fn with_listen(mut self, listen: &moq_tokio::listen::Config) -> anyhow::Result<Self> {
+		self.state.timeout = listen.resolved_timeout()?;
+		self.state.server = listen.server()?;
 		self.versions = listen.versions();
-		self
+		Ok(self)
 	}
 
 	/// Count accepted public connections in the relay drain and send WebSockets a GOAWAY.
@@ -638,7 +639,7 @@ fn build_https_config(
 /// Absent on platforms with no readable TCP info, and on any socket the read fails
 /// for; handlers extract `Option<Extension<SocketStats>>` accordingly.
 #[derive(Clone)]
-pub(crate) struct SocketStats(pub(crate) qmux::SharedSocketStats);
+pub(crate) struct SocketStats(pub(crate) moq_tokio::websocket::SocketStats);
 
 /// The client certificate HTTPS mTLS verified, inserted as a request extension.
 ///
@@ -790,18 +791,9 @@ impl<S: Send + 'static> Accept<crate::listener::Accepted, S> for WebAcceptor {
 	}
 }
 
-/// The kernel's view of `stream`, when this platform exposes one and there is a
-/// qmux session that could use it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// The kernel's view of `stream`, when this platform exposes one.
 fn socket_stats(stream: &tokio::net::TcpStream) -> Option<SocketStats> {
-	qmux::TcpStats::new(stream)
-		.ok()
-		.map(|s| SocketStats(std::sync::Arc::new(s)))
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn socket_stats(_stream: &tokio::net::TcpStream) -> Option<SocketStats> {
-	None
+	moq_tokio::websocket::SocketStats::new(stream).map(SocketStats)
 }
 
 /// Attaches connection facts to each request, handing the first upgrade its admission.
@@ -1229,7 +1221,7 @@ mod tests {
 	/// A listen config with `timeout`, where `None` waits forever.
 	fn listen(timeout: Option<std::time::Duration>) -> moq_tokio::listen::Config {
 		let mut listen = moq_tokio::listen::Config::default();
-		listen.timeout = Some(timeout.unwrap_or_default().into());
+		listen.timeout = Some(timeout.into());
 		listen
 	}
 
@@ -1920,19 +1912,6 @@ mod tests {
 			"the captured socket must reach the request, or qmux never sees it"
 		);
 
-		// The kernel measured this during the handshake, so it is readable already --
-		// which is what lets the Probe capability be decided at SETUP. Only where
-		// qmux actually reads a TCP info struct: elsewhere on unix it supplies an
-		// empty implementation and every metric is `None`, which is not a failure.
-		#[cfg(any(target_os = "linux", target_os = "macos"))]
-		{
-			let stats = service.socket.as_ref().unwrap();
-			assert!(
-				qmux::SocketStats::rtt(&*stats.0).is_some(),
-				"a connected TCP socket must report an RTT immediately"
-			);
-		}
-
 		drop(stream);
 	}
 
@@ -2369,6 +2348,7 @@ mod tests {
 			// No idle deadline, so a stalled connection outlives serving below.
 			let mut web = Builder::new(auth, cluster, certificates, config)
 				.with_listen(&listen(None))
+				.unwrap()
 				.build()
 				.bind()
 				.unwrap();
@@ -2536,6 +2516,7 @@ mod tests {
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		let web = Builder::new(auth, cluster, certificates, Config::default())
 			.with_listen(&listen(Some(std::time::Duration::MAX)))
+			.unwrap()
 			.build();
 		assert_eq!(web.state.timeout, None);
 	}
@@ -2563,6 +2544,7 @@ mod tests {
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		let web = Builder::new(auth, cluster, certificates, config)
 			.with_listen(&listen(Some(timeout)))
+			.unwrap()
 			.build()
 			.bind()
 			.unwrap();
@@ -2602,6 +2584,7 @@ mod tests {
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		let web = Builder::new(auth, cluster, certificates, config)
 			.with_listen(&listen(Some(timeout)))
+			.unwrap()
 			.build()
 			.bind()
 			.unwrap();
@@ -2780,6 +2763,7 @@ mod tests {
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		let web = Builder::new(auth, cluster, certificates, config)
 			.with_listen(&listen(None))
+			.unwrap()
 			.build()
 			.bind()
 			.unwrap();
@@ -2921,7 +2905,7 @@ mod tests {
 				let (ca, cert, key) = make_certs(&certs);
 				let mut config = crate::Config::default();
 				config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
-				config.listen.timeout = Some((std::time::Duration::ZERO).into());
+				config.listen.timeout = Some(moq_tokio::cli::Bound::NONE);
 				config.web.ws = true;
 				config.auth.public = vec![moq_auth::Prefix::all()];
 				config.drain_timeout = Some((DRAIN_WINDOW).into());

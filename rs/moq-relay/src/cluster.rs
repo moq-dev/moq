@@ -2030,7 +2030,8 @@ impl Cluster {
 		self.shared
 			.lan_auth
 			.get()
-			.map(|auth| moq_tokio::mdns::ct_eq(&auth.credential, presented))
+			// Constant time, so the comparison leaks nothing of the credential through timing.
+			.map(|auth| rind::constant_time::verify(auth.credential.as_bytes(), presented.as_bytes()).is_ok())
 	}
 
 	/// The grant a LAN peer gets once its membership proof checks out: everything,
