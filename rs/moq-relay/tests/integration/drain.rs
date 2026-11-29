@@ -45,7 +45,7 @@ async fn admit(observer: &shutdown::Observer, version: moq_net::Version, stalled
 			.await
 			.expect("relay handshake");
 		let request = Accepted::new(handshake, moq_auth::Transport::Quic);
-		Connection::new(request, crate::memory::cluster(), auth)
+		Connection::accepted(request, crate::memory::cluster(), auth)
 			.with_shutdown(observer)
 			.run()
 			.await;

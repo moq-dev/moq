@@ -47,11 +47,11 @@
 //! * `subscriptions_started` / `subscriptions_ended`: cumulative track-level
 //!   subscriptions opened/dropped (egress `track::Subscriber`, ingress
 //!   `track::Producer`).
-//! * `fetches`: cumulative one-shot group fetches *requested* by a calling
-//!   context, counted once per coalesced fetch at request time. A fetch that
-//!   resolves to `NotFound` still counts. Separate from `subscriptions_started`
-//!   and the viewer refcount; fetched payload still flows into `bytes` /
-//!   `frames` / `groups`.
+//! * `fetches`: cumulative group fetches *requested* by a calling context,
+//!   counted once per coalesced fetch at request time, a lite-07 subscription
+//!   naming every group it reads included. A fetch that resolves to `NotFound`
+//!   still counts. Separate from `subscriptions_started` and the viewer
+//!   refcount; fetched payload still flows into `bytes` / `frames` / `groups`.
 //! * `bytes` / `frames` / `groups`: cumulative payload counters bumped as
 //!   groups/frames are read (egress) or written (ingress) in the model. A
 //!   session's egress `bytes` / `frames` count only payload the peer
@@ -207,7 +207,7 @@ pub(crate) struct Counters {
 	announced_bytes: AtomicU64,
 	subscriptions_started: AtomicU64,
 	subscriptions_ended: AtomicU64,
-	// Cumulative one-shot group fetches requested by a calling context. Counted
+	// Cumulative group fetches requested by a calling context. Counted
 	// once per coalesced fetch, at request time rather than on resolution; does
 	// not touch `subscriptions_started` or the viewer refcount.
 	fetches: AtomicU64,
@@ -528,7 +528,7 @@ pub struct Traffic {
 	pub subscriptions_started: u64,
 	/// Cumulative track-level subscriptions closed.
 	pub subscriptions_ended: u64,
-	/// Cumulative one-shot group fetches requested. Counted once per coalesced fetch
+	/// Cumulative group fetches requested. Counted once per coalesced fetch
 	/// when the fetch is issued, so one that resolves to `NotFound` still counts.
 	/// Separate from `subscriptions_started` and the viewer refcount. Fetched payload still
 	/// flows into `bytes`/`frames`/`groups`.

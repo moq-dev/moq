@@ -911,3 +911,16 @@ test("finishing returns a value that publishes nothing", () => {
 	// @ts-expect-error a finished value takes no update
 	expect(() => finished.update({ a: 2 }, key())).toThrow();
 });
+
+test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Value>({ track });
+	const producer = new Producer<Value>({ track });
+	producer.update({ n: 0 }, key());
+	expect((await consumer.next())?.value).toEqual({ n: 0 });
+
+	const failure = new Error("source failed");
+	producer.abort(failure);
+	producer.finish();
+	await expect(consumer.next()).rejects.toBe(failure);
+});

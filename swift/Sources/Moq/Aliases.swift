@@ -1,6 +1,6 @@
 import MoqFFI
 
-// Plain data types (records + enums) and small objects (e.g. `AudioCodec`)
+// Plain data types (records + enums) and small objects (e.g. `Audio.Codec`)
 // are re-exported under de-prefixed names.
 // These carry no behavior, so a typealias keeps them in lockstep with the
 // `moq-ffi` crate automatically. The stateful handle types are fully wrapped
@@ -16,43 +16,6 @@ public typealias Frame = MoqFFI.MoqFrame
 /// A frame's header without its payload, as a metadata subscription reads it: the declared
 /// payload `size` in bytes (0 for an empty frame) and its timestamp.
 public typealias FrameHeader = MoqFFI.MoqFrameHeader
-/// One raw-audio frame: PCM samples in the configured layout plus a
-/// presentation timestamp.
-public typealias AudioFrame = MoqFFI.MoqAudioFrame
-/// The PCM layout (format, sample rate, channels) written to an `Audio.Producer`.
-public typealias AudioEncoderInput = MoqFFI.MoqAudioEncoderInput
-/// The codec-side audio encoder settings: codec, rate, channels,
-/// bitrate, and frame duration.
-public typealias AudioEncoderOutput = MoqFFI.MoqAudioEncoderOutput
-/// What a `VideoConsumer` decodes to: an optional resize, a delay, and
-/// whether frames keep the decoder's native surface.
-public typealias VideoDecoderOutput = MoqVideoDecoderOutput
-/// One decoded video frame, owning the decoder's surface until released;
-/// `pixels(format:)` converts it to packed CPU pixels.
-public typealias VideoDecodedFrame = Video.DecodedFrame
-/// The decoded PCM layout, its delay (playout and group staleness), and whether the
-/// playout delay is estimated.
-public typealias AudioDecoderOutput = MoqFFI.MoqAudioDecoderOutput
-/// A raw PCM sample format, mirroring WebCodecs `AudioData.format`.
-public typealias AudioSampleFormat = MoqFFI.MoqAudioSampleFormat
-/// Selects the audio encoder codec. Build one with `AudioCodec.opus()` or `AudioCodec.aac()`.
-public typealias AudioCodec = MoqFFI.MoqAudioCodec
-/// One raw video frame: pixels in the configured layout plus a presentation
-/// timestamp.
-public typealias VideoFrame = MoqFFI.MoqVideoFrame
-/// The pixel layout, resolution, and framerate written to a `Video.Producer`.
-public typealias VideoEncoderInput = MoqFFI.MoqVideoEncoderInput
-/// The codec-side video encoder settings: codec, bitrate,
-/// keyframe interval, and backend preference.
-public typealias VideoEncoderOutput = MoqFFI.MoqVideoEncoderOutput
-/// A CPU pixel layout (I420 or RGBA): fed to a `Video.Producer`, or delivered
-/// by a `Video.Consumer`.
-public typealias VideoPixelFormat = MoqFFI.MoqVideoPixelFormat
-/// Selects the video encoder codec. Build one with `VideoCodec.h264()` or `VideoCodec.h265()`.
-public typealias VideoCodec = MoqFFI.MoqVideoCodec
-/// Which encoder implementation to use: automatic, hardware, software, or one
-/// named backend.
-public typealias VideoEncoderBackend = MoqFFI.MoqVideoEncoderBackend
 /// A datagram payload with its own sequence and timestamp.
 public typealias Datagram = MoqFFI.MoqDatagram
 /// Names one continuous stream at a path: `Identity.parse(text:)` names one, only a session mints
@@ -145,6 +108,9 @@ public typealias ProtocolKind = MoqFFI.MoqProtocolKind
 
 /// A protocol failure: scope, verbatim wire code, kind, and a diagnostic message.
 public typealias ProtocolError = MoqFFI.MoqProtocolError
+
+/// What to do after a request failed: ask the same source again, find another route, or give up.
+public typealias Retry = MoqFFI.MoqRetry
 
 /// A location within a track: a group start and a frame index in it.
 public typealias Position = MoqFFI.MoqPosition

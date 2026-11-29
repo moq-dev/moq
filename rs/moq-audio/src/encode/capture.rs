@@ -641,7 +641,7 @@ mod tests {
 					.unwrap();
 				let source = moq_mux::Source::new(origin.consume(), remote);
 				let (broadcaster, export) =
-					moq_hls::export::Broadcaster::new(source, moq_hls::export::Config::default()).unwrap();
+					moq_hls::export::Broadcaster::new(source, moq_hls::export::Config::default());
 				tokio::spawn(export.run());
 
 				// The capture runs on, writing video only while the export wants it.

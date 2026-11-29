@@ -28,18 +28,21 @@ whose private rooms wait on it.
   and mint each participant's publish grant over its opaque path, so no
   signed claim carries a plaintext identity; the test checks the claims too.
 - A joiner cannot compute or decrypt a participant's one-way path without its
-  semantic name, so discovery needs a source of names; see Waiting.
+  semantic name, so discovery needs a source of names. Decided 2026-11-29
+  (maintainer, /quest-run): ✅ reversible participant paths. Under the room
+  prefix, a participant's path segment uses the same construction as the
+  epic's reversible track names, keyed from the room credential alone rather
+  than the participant's generation (which binds the name being recovered), so
+  a joiner decrypts each announced path to recover identity and kind. It reuses
+  existing primitives and leaks only the name's length rounded to 16 bytes;
+  for rooms it reverses the epic's "broadcast paths stay one-way" (rejected:
+  names from the application, which keeps paths one-way but makes every app run
+  a roster service).
 - Leave sender authenticity among holders of the same credential out of
   scope, as the epic does.
 - Cover discovery, join, leave and a restarted publisher under a new epoch in
   tests, with a check that relay-visible paths and payloads carry no
   plaintext names.
-
-## Waiting
-
-- Maintainer: How does a joiner of an encrypted room learn each participant's semantic name, which it needs to derive or decrypt that participant's opaque broadcast path, when the e2ee epic keeps broadcast paths one-way and rejects a publisher-written name directory?
-  - Reversible participant paths (Recommended) - under the room prefix, a participant's path segment uses the same construction as the epic's reversible track names, keyed from the room credential alone rather than the participant's generation (which binds the name being recovered), so a joiner decrypts each announced path to recover identity and kind; reuses existing primitives and leaks only the name's length rounded to 16 bytes, but reverses the epic's "broadcast paths stay one-way" for rooms
-  - Names from the application - the application hands every member's name to the room over its own authenticated channel, as it does the credential; keeps paths one-way but every app must run a roster service
 
 ## Required
 

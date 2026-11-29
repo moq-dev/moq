@@ -196,13 +196,13 @@ impl Serving {
 		let lease = match admitted {
 			Ok(lease) => lease,
 			Err(err) => {
-				request.reject(moq_net::SessionError::from(&err)).await.ok();
+				request.reject(moq_net::SessionError::from(&err));
 				return Err(anyhow::Error::new(err).context("session refused"));
 			}
 		};
 
 		// What the grant allows, as origin handles rooted where the session dialed.
-		let token = lease.token();
+		let token = lease.granted();
 		let publish = directions
 			.publish
 			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())
@@ -212,7 +212,7 @@ impl Serving {
 			.then(|| origin.scope(&token.root, &token.publish.path).ok())
 			.flatten();
 		if publish.is_none() && subscribe.is_none() {
-			request.reject(moq_net::SessionError::Unauthorized).await.ok();
+			request.reject(moq_net::SessionError::Unauthorized);
 			anyhow::bail!("grant allows nothing this endpoint serves at {}", token.root);
 		}
 
@@ -264,7 +264,7 @@ fn spawn_serve(tasks: &mut JoinSet<anyhow::Result<()>>, mut listener: moq_tokio:
 					return;
 				} else if serving.lan && !is_public_transport(request.transport(), serving.public_quic) {
 					tracing::debug!(path = %request.path(), "refusing a non-peer request on the LAN mesh listener");
-					request.reject(moq_net::SessionError::App(404)).await.ok();
+					request.reject(moq_net::SessionError::App(404));
 					return;
 				} else {
 					match moq_tokio::panic::isolate(serving.serve_client(request)).await {
@@ -1335,7 +1335,7 @@ mod tests {
 				let consumer = origin.consume();
 				let mut client = moq_tokio::connect::Config::default();
 				// Only the listener's deadline may end the undecided admission.
-				client.timeout = Some(Duration::ZERO.into());
+				client.timeout = Some(moq_tokio::cli::Bound::NONE);
 				let client = client
 					.init(Default::default())
 					.unwrap()
@@ -1380,8 +1380,8 @@ mod tests {
 		}
 
 		#[tokio::test]
-		async fn a_late_admission_within_the_deadline_or_with_zero_timeout_serves() {
-			for timeout in ["12s", "0"] {
+		async fn a_late_admission_within_the_deadline_or_without_one_serves() {
+			for timeout in ["12s", "none"] {
 				let mut listening = Listening::new(timeout).await;
 				let admission = listening.admissions.next().await.unwrap();
 				tokio::time::pause();

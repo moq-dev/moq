@@ -285,7 +285,7 @@ pub async fn export(origin: moq_net::origin::Consumer, args: ExportArgs, name: S
 
 	// Serving and recording share one server, which follows the publisher identities: a recording
 	// ends at what its identity listed once another takes the broadcast over.
-	let server = moq_hls::Server::new(scoped.clone(), config)?;
+	let server = moq_hls::Server::new(scoped.clone(), config);
 
 	let tls = args.tls.into_config()?;
 	let listen = match (args.listen, &args.output) {

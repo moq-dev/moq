@@ -74,7 +74,7 @@ async fn segments_match_their_manifests() {
 
 	let mut config = moq_hls::export::Config::default();
 	config.window = WINDOW;
-	let server = Server::new(pair.subscriber.consume(), config).expect("server");
+	let server = Server::new(pair.subscriber.consume(), config);
 	let app = server.router();
 	let mut seen = Seen::default();
 

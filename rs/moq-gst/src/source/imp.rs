@@ -5758,7 +5758,7 @@ mod session_tests {
 										dropping.send_modify(|dropped| *dropped += 1);
 									}
 									Admit::Refuse => {
-										request.reject(moq_net::SessionError::Unauthorized).await.unwrap();
+										request.reject(moq_net::SessionError::Unauthorized);
 										dropping.send_modify(|dropped| *dropped += 1);
 									}
 								}

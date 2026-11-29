@@ -18,7 +18,7 @@ Precedence is CLI, then env, then file, then defaults.
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
 version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-07-wip.
-timeout = "30s"                      # Handshake deadline. "0" waits forever.
+timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]
 secret = "/etc/moq/reset.key"        # File holding 64 hex chars. Omit for a random key.
@@ -112,8 +112,8 @@ Transport tuning, applied to accepted and dialed connections alike.
 [quic]
 congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
-idle_timeout = "10s"                 # Drop a connection after this long with nothing on it. Default.
-# ping_interval = "3s"               # PING interval; unset or "0s" derives it from the idle timeout.
+idle_timeout = "10s"                 # Drop a connection after this long with nothing on it; "none" never does. Default.
+# ping_interval = "3s"               # PING interval; unset derives it from the idle timeout.
 gso = true                           # UDP segmentation offload. Default.
 mtu_discovery = false                # Path MTU discovery. Default.
 receive_window = 4194304             # Whole-connection window, in bytes. Default (4 MiB).
@@ -136,7 +136,7 @@ sessions, and so its [cluster routes](/bin/relay/cluster#failure-detection).
 QUIC uses the smaller of the two endpoints' values, so this also bounds the
 other end.
 
-Leave `ping_interval` unset or set it to `"0s"` to derive it from the idle timeout both ends settle
+Leave `ping_interval` unset to derive it from the idle timeout both ends settle
 on: 3/10 of it, so 3s against the 10s default, and shorter against a peer that
 advertises a shorter `max_idle_timeout`. Changing `idle_timeout` then needs no
 matching change here. If neither end sets an idle timeout, pings still run every
@@ -326,7 +326,7 @@ credential to dial come from `[cluster]`, so the relay refuses to start with
 
 ```toml
 [connect]
-timeout = "30s"                      # Dial plus handshake. "0" waits forever.
+timeout = "30s"                      # Dial plus handshake. "none" waits forever; zero is refused.
 tls.root = ["ca.pem"]                # Trust these CAs (replaces system roots unless system_roots = true).
 tls.cert = "relay.pem"               # Present a client certificate (mTLS to peers and the auth API). Reloaded on change.
 tls.key = "relay.key"

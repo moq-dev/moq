@@ -210,7 +210,7 @@ fn proof(secret: &Secret, context: &str, id: &Identity<'_>) -> String {
 
 /// Constant-time equality, for comparing a credential against the expected one
 /// without leaking it byte-by-byte through timing.
-pub fn ct_eq(a: &str, b: &str) -> bool {
+fn ct_eq(a: &str, b: &str) -> bool {
 	rind::constant_time::verify(a.as_bytes(), b.as_bytes()).is_ok()
 }
 

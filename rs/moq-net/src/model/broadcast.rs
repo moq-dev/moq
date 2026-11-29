@@ -233,7 +233,7 @@ impl BroadcastState {
 	}
 
 	/// The track serving `key` now, published or requested, read without joining its demand.
-	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::ConsumerWeak<track::TrackState>> {
+	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::UncountedConsumer<track::TrackState>> {
 		if let Some(weak) = Self::live_track(state, key) {
 			return Some(weak.peek());
 		}
@@ -343,7 +343,7 @@ impl Producer {
 
 	/// A watch-only handle to whether anyone reads the broadcast. See [`Demand`].
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.alive.token.consume().weak(), self.state.clone())
+		Demand::new(self.alive.token.consume().uncounted(), self.state.clone())
 	}
 
 	/// Produce a new track and insert it into the broadcast, or `None` while a live track
@@ -608,7 +608,7 @@ impl Producer {
 
 	/// Return true if this is the same broadcast identity.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -998,7 +998,7 @@ impl Requests {
 
 	/// Return true if this is the same broadcast identity.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -1345,8 +1345,8 @@ impl Consumer {
 	pub(super) fn peek_track(
 		&self,
 		key: &track::Key,
-		ended: Option<&kio::ConsumerWeak<track::TrackState>>,
-	) -> Option<kio::ConsumerWeak<track::TrackState>> {
+		ended: Option<&kio::UncountedConsumer<track::TrackState>>,
+	) -> Option<kio::UncountedConsumer<track::TrackState>> {
 		let mut state = self.state.lock();
 		BroadcastState::peek(&mut state, key).or_else(|| ended.filter(|_| state.closing).cloned())
 	}
@@ -1374,7 +1374,7 @@ impl Consumer {
 
 	/// Check if this is the exact same identity of a broadcast.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 
 	/// Create a weak reference that doesn't keep the broadcast alive.
@@ -1384,7 +1384,7 @@ impl Consumer {
 	pub(super) fn weak(&self) -> WeakConsumer {
 		WeakConsumer {
 			info: self.info.clone(),
-			alive: self.alive.weak(),
+			alive: self.alive.uncounted(),
 			state: self.state.clone(),
 		}
 	}
@@ -1399,7 +1399,7 @@ impl Consumer {
 #[derive(Clone)]
 pub(super) struct WeakConsumer {
 	info: Arc<Info>,
-	alive: kio::ConsumerWeak<()>,
+	alive: kio::UncountedConsumer<()>,
 	state: kio::Shared<BroadcastState>,
 }
 
@@ -1421,7 +1421,7 @@ impl super::WeakEntry for WeakConsumer {
 	}
 
 	fn same_channel(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -1434,7 +1434,7 @@ impl super::WeakEntry for WeakConsumer {
 /// Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
-	alive: kio::ConsumerWeak<()>,
+	alive: kio::UncountedConsumer<()>,
 	state: kio::Shared<BroadcastState>,
 	// This handle's inbox in [`BroadcastState::demands`].
 	inbox: usize,
@@ -1453,7 +1453,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(alive: kio::ConsumerWeak<()>, state: kio::Shared<BroadcastState>) -> Self {
+	fn new(alive: kio::UncountedConsumer<()>, state: kio::Shared<BroadcastState>) -> Self {
 		let inbox = {
 			let mut state = state.lock();
 			let open = state

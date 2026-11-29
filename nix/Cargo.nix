@@ -7394,9 +7394,9 @@ rec {
       };
       "curve25519-dalek" = rec {
         crateName = "curve25519-dalek";
-        version = "5.0.0";
+        version = "5.1.0";
         edition = "2024";
-        sha256 = "08xwlnprkq6ibqvd19kcjb4v95r4bs73kh66r0d1qbly10rx7vmm";
+        sha256 = "0vsizwph4h6ysh5w5fkz064syiqm9yfymx8cmijys9knkddamhcl";
         libName = "curve25519_dalek";
         authors = [
           "Isis Lovecruft <isis@patternsinthevoid.net>"
@@ -12559,6 +12559,10 @@ rec {
           {
             name = "moq-json";
             packageId = "moq-json";
+          }
+          {
+            name = "moq-msf";
+            packageId = "moq-msf";
           }
           {
             name = "moq-net";
@@ -19026,10 +19030,6 @@ rec {
             ];
           }
           {
-            name = "pollster";
-            packageId = "pollster";
-          }
-          {
             name = "uniffi";
             packageId = "registry+https://github.com/rust-lang/crates.io-index#uniffi@0.32.2";
           }
@@ -19086,6 +19086,10 @@ rec {
             name = "moq-video";
             packageId = "moq-video";
             features = [ "openh264" ];
+          }
+          {
+            name = "pollster";
+            packageId = "pollster";
           }
           {
             name = "test-env";

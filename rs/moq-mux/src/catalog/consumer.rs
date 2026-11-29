@@ -61,12 +61,9 @@ pub(crate) struct Subscribing<E: CatalogExt> {
 }
 
 enum Pending<E: CatalogExt> {
-	/// The hang consumer subscribes itself; its track's info resolving rides on that
-	/// subscription, so a refused catalog fails here as it does for MSF.
-	Hang {
-		consumer: Option<Box<super::hang::Consumer<E>>>,
-		info: moq_net::track::Resolving,
-	},
+	/// The hang consumer subscribes itself and resolves on that subscription, so a refused
+	/// catalog fails here as it does for MSF.
+	Hang(Option<Box<super::hang::Consumer<E>>>),
 	Msf(moq_net::track::Subscribing),
 	Failed(crate::Error),
 }
@@ -76,10 +73,7 @@ impl<E: CatalogExt> Subscribing<E> {
 	pub(crate) fn new(broadcast: &moq_net::broadcast::Consumer, format: CatalogFormat) -> Self {
 		let pending = match format {
 			CatalogFormat::Hang => match broadcast.track(hang::Catalog::DEFAULT_NAME) {
-				Ok(track) => Pending::Hang {
-					consumer: Some(Box::new(super::hang::Consumer::new(track.clone()))),
-					info: track.info().into_inner(),
-				},
+				Ok(track) => Pending::Hang(Some(Box::new(super::hang::Consumer::new(track)))),
 				Err(err) => Pending::Failed(err.into()),
 			},
 			CatalogFormat::Msf => match broadcast.track(moq_msf::DEFAULT_NAME) {
@@ -93,8 +87,8 @@ impl<E: CatalogExt> Subscribing<E> {
 	/// The catalog consumer, once the track subscription is confirmed.
 	pub(crate) fn poll_ok(&mut self, waiter: &kio::Waiter) -> Poll<Result<Consumer<E>, crate::Error>> {
 		let inner = match &mut self.pending {
-			Pending::Hang { consumer, info } => {
-				ready!(info.poll_ok(waiter))?;
+			Pending::Hang(consumer) => {
+				ready!(consumer.as_mut().expect("resolves once").poll_info(waiter))?;
 				State::Hang(*consumer.take().expect("resolves once"))
 			}
 			Pending::Msf(subscribing) => State::Msf(super::msf::Consumer::new(ready!(subscribing.poll_ok(waiter))?)),

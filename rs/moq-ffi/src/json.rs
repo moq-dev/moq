@@ -81,7 +81,7 @@ impl TryFrom<MoqJsonWindowConfig> for moq_json::window::Config {
 		if let Some(records) = config.checkpoint_records {
 			let records = usize::try_from(records)
 				.ok()
-				.filter(|&records| records > 0)
+				.and_then(std::num::NonZeroUsize::new)
 				.ok_or_else(|| MoqError::JsonTrack {
 					reason: format!("invalid checkpoint_records: {records}"),
 				})?;
@@ -119,8 +119,8 @@ mod tests {
 /// reads the cached group first.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
-/// as `Internal`) with no request handler, or when this producer served such a request and no
+/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
+/// `Internal`) with no request handler, or when this producer served such a request and no
 /// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
@@ -319,7 +319,7 @@ impl MoqJsonSnapshotConsumer {
 /// Publishes an ordered log of JSON records, one record per append.
 ///
 /// Released unfinished, it ends its track cleanly while nobody wants it. Once it appended a record,
-/// a reader that still does reads `Dropped` (seen elsewhere as `Internal`), since another producer
+/// a reader that still does reads `Dropped` (a remote reader sees `Internal`), since another producer
 /// could not continue its log. Released before its first record, a reader that still wants it is
 /// served by the broadcast's next request for the track, or reads
 /// `Dropped` with no request handler, or when this producer served such a request and no reader
@@ -449,7 +449,7 @@ impl MoqJsonStreamConsumer {
 /// restated in a fresh group, by a task this producer runs until it is finished or dropped.
 ///
 /// Released unfinished, it ends its track cleanly while nobody wants it. Once it pushed a record, a
-/// reader that still does reads `Dropped` (seen elsewhere as `Internal`), since another producer
+/// reader that still does reads `Dropped` (a remote reader sees `Internal`), since another producer
 /// would number its records afresh. Released before its first record, a reader that still wants it
 /// is served by the broadcast's next request for the track, or reads
 /// `Dropped` with no request handler, or when this producer served such a request and no reader

@@ -81,6 +81,16 @@ pub struct Config {
 	pub cmaf: bool,
 }
 
+// The playlist URL may carry credentials in its userinfo or a signed query.
+impl std::fmt::Debug for Config {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Config")
+			.field("playlist", &crate::error::redact(&self.playlist).as_str())
+			.field("cmaf", &self.cmaf)
+			.finish()
+	}
+}
+
 impl Config {
 	/// Create an import configuration for `playlist`.
 	pub fn new(playlist: Url) -> Self {

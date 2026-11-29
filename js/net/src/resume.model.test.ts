@@ -39,7 +39,7 @@ const IDENTITIES: readonly Identity.Valid[] = [Identity.parse("first"), Identity
 const READERS = 4;
 const PATH = Path.from("room/alice");
 /** A budget spanning about three groups. */
-const SHORT = Duration.millis(30);
+const SHORT = Duration.millis(3);
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -642,7 +642,7 @@ class Model {
 		}
 		const until = Math.min(entry.written + more, frames(group));
 		while (entry.written < until) {
-			const timestamp = Timestamp.fromMillis(group * 10 + entry.written);
+			const timestamp = Timestamp.fromMillis(group);
 			writer.writeFrame({ payload: enc.encode(payload(identity, group, entry.written)), timestamp });
 			entry.written++;
 		}

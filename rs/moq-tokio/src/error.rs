@@ -96,9 +96,17 @@ pub enum Error {
 	#[error("{0}")]
 	Deprecated(crate::cli::Deprecated),
 
-	/// The idle timeout is longer than QUIC's millisecond varint can carry.
-	#[error("idle timeout must be under 2^62 milliseconds")]
+	/// The idle timeout is zero, or longer than QUIC's millisecond varint can carry.
+	#[error("quic.idle_timeout must be from 1ms to under 2^62 milliseconds, or \"none\" for no limit")]
 	IdleTimeoutRange,
+
+	/// The PING interval is zero.
+	#[error("quic.ping_interval must be non-zero; leave it unset to derive it from the idle timeout")]
+	PingIntervalZero,
+
+	/// A timeout that `none` turns off is zero. The payload names the setting.
+	#[error("{0} must be non-zero, or \"none\" for no limit")]
+	ZeroBound(&'static str),
 
 	/// A QUIC flow-control window is zero or too large to express. The payload names
 	/// which one.

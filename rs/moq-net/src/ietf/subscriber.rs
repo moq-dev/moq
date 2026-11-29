@@ -5252,7 +5252,7 @@ impl Linger {
 			id
 		};
 		let linger = crate::time::Deadline::new(&this.runtime);
-		idle.track.set_unfed(true);
+		idle.track.set_fed(crate::track::Fed::none());
 		let subscribed = idle
 			.track
 			.subscription()
@@ -5330,7 +5330,7 @@ impl Linger {
 				}
 				LingerStep::Subscribe => {
 					// Marked before the SUBSCRIBE goes out: a hole may arrive live from here.
-					idle.track.set_unfed(false);
+					idle.track.set_fed(crate::track::Fed::All);
 					return self.finish(this, true);
 				}
 				LingerStep::Expired => {

@@ -375,7 +375,7 @@ async fn fetched_copy(upstream_version: Version, version: Version) -> FetchedCop
 	options.client_subscribe = Some(relay.clone());
 	let upstream = connect_mock(options).await;
 
-	// The fetch learns Largest Object (2, 1) from TRACK_STATUS, and subscribes nowhere.
+	// The fetch learns Largest Object (2, 1) from TRACK_STATUS, and a FETCH subscribes nowhere.
 	let fetcher = produce_origin(3);
 	let mut options = MockConnectOptions::new(version);
 	options.server_publish = Some(relay.consume());
@@ -383,7 +383,21 @@ async fn fetched_copy(upstream_version: Version, version: Version) -> FetchedCop
 	let fetching = connect_mock(options).await;
 	let fetched = resolve(&fetcher).await;
 	assert_eq!(fetch(&fetched, 2).await.expect("fetch"), frames(2), "{version}");
-	assert!(track.subscription().is_none(), "{version}: the fetch subscribed");
+	match version.is_lite() {
+		// A lite-07 fetch is a bounded SUBSCRIBE, and the relay can't tell the group of the
+		// Largest Object TRACK_STATUS reported is whole, so it subscribes upstream for it
+		// until the fetch ends, leaving the copy unfed.
+		true => {
+			let mut watch = track.clone();
+			while watch.subscription().is_some() {
+				kio::clock::timeout(TIMEOUT, watch.subscription_changed())
+					.await
+					.expect("the fetch's subscription ends")
+					.unwrap();
+			}
+		}
+		false => assert!(track.subscription().is_none(), "{version}: the fetch subscribed"),
+	}
 
 	// The edge moves on, so an answer from the earlier report would be stale.
 	write_group(&track, 3);

@@ -131,7 +131,7 @@ impl Internal {
 			None => Vec::new(),
 		};
 		Self {
-			timeout: moq_tokio::listen::Config::default().resolved_timeout(),
+			timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
 			config,
 			stats,
 			nodes: None,
@@ -701,7 +701,7 @@ impl Scrape {
 				"Media groups skipped after drifting beyond a subscriber's latency budget.",
 				|c| c.stale.groups,
 			),
-			("moq_relay_fetches", "One-shot group fetches requested.", |c| c.fetches),
+			("moq_relay_fetches", "Group fetches requested.", |c| c.fetches),
 			("moq_relay_announces_started", "Broadcast announces started.", |c| {
 				c.announces_started
 			}),

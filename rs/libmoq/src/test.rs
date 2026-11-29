@@ -613,6 +613,45 @@ fn last_error_protocol_is_none_for_a_local_failure() {
 	};
 	assert!(unsafe { moq_error_protocol(&mut out) } < 0);
 	assert_eq!(out.scope, 99, "a non-protocol error must not write the record");
+	assert_eq!(moq_error_retry(), moq_retry::MOQ_RETRY_NEVER as i32);
+}
+
+/// A status callback reads the verdict for the error it delivers.
+#[test]
+fn last_error_retry_set_before_callback() {
+	use crate::ffi::OnStatus;
+
+	extern "C" fn capture(user_data: *mut c_void, code: i32) {
+		assert!(code < 0, "expected a negative status, got {code}");
+		unsafe { *(user_data as *mut i32) = moq_error_retry() };
+	}
+
+	let mut captured = 0;
+	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
+	cb.call(Err::<(), Error>(Error::Moq(moq_net::Error::Unroutable)));
+	assert_eq!(captured, moq_retry::MOQ_RETRY_REROUTE as i32);
+}
+
+/// A message quoting a NUL still replaces the last error, so its verdict is never stale.
+#[test]
+fn last_error_records_a_message_with_a_nul() {
+	use crate::ffi::OnStatus;
+
+	extern "C" fn capture(user_data: *mut c_void, _code: i32) {
+		let message = unsafe { std::ffi::CStr::from_ptr(moq_error()) }
+			.to_str()
+			.unwrap()
+			.to_owned();
+		unsafe { *(user_data as *mut (String, i32)) = (message, moq_error_retry()) };
+	}
+
+	let mut captured = (String::new(), 0);
+	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
+	cb.call(Err::<(), Error>(Error::Moq(moq_net::Error::Unroutable)));
+	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
+	cb.call(Err::<(), Error>(Error::UnknownFormat("a\0b".into())));
+	assert_eq!(captured.0, "unknown format: a\\0b");
+	assert_eq!(captured.1, moq_retry::MOQ_RETRY_NEVER as i32);
 }
 
 #[test]
@@ -1666,7 +1705,12 @@ fn raw_loc_video_uses_the_declared_catalog_container() {
 
 	let timestamp_us = 42_000;
 	let payload = b"codec frame";
-	let loc = moq_loc::encode(timestamp_us, payload).unwrap();
+	let loc = moq_loc::encode(&moq_loc::Frame {
+		timestamp: timestamp_us,
+		timescale: None,
+		payload: bytes::Bytes::from_static(payload),
+	})
+	.unwrap();
 	let group = id(track_group(track, &loc, micros(timestamp_us)));
 	assert_eq!(moq_publish_group_finish(group), 0);
 
@@ -2056,7 +2100,7 @@ fn publish_track_with_info_rejects_invalid_timescale() {
 		priority: 0,
 		max_age_us: 0,
 		max_age_unlimited: false,
-		timescale: 0,
+		timescale: u64::MAX,
 		timescale_present: true,
 		refresh: 0,
 		refresh_present: false,
@@ -2065,8 +2109,35 @@ fn publish_track_with_info_rejects_invalid_timescale() {
 		compression: 0,
 	};
 
-	assert!(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &info) } < 0);
+	assert_eq!(
+		unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), &info) },
+		MOQ_ERROR_TIMESTAMP_OVERFLOW
+	);
 	assert_eq!(moq_publish_close(broadcast), 0);
+}
+
+/// NULL and a zeroed struct keep the microsecond default; only a present zero is scale-less.
+#[test]
+fn track_info_timescale() {
+	let info = |timescale, timescale_present| moq_track_info {
+		timescale,
+		timescale_present,
+		..c_track_info(&moq_net::track::Info::default())
+	};
+	let timescale = |info: moq_track_info| moq_net::track::Info::try_from(&info).unwrap().timescale;
+
+	assert_eq!(
+		unsafe { crate::api::parse_track_info(std::ptr::null()) }
+			.unwrap()
+			.timescale,
+		Some(moq_net::Timescale::MICRO)
+	);
+	assert_eq!(timescale(info(0, false)), Some(moq_net::Timescale::MICRO));
+	assert_eq!(timescale(info(0, true)), None);
+	assert_eq!(
+		timescale(info(90_000, true)),
+		Some(moq_net::Timescale::new(90_000).unwrap())
+	);
 }
 
 /// A zeroed struct serves only the live edge, and the unlimited flag wins over a stated age,
@@ -2108,8 +2179,7 @@ fn track_info_max_age() {
 
 /// Raw frames, datagrams, and JSON values read back exactly the timestamp written: a 90 kHz
 /// tick that microseconds cannot express, a present zero, and a scale-less track's unscaled
-/// key. The C API only creates timed tracks, so the tracks and the JSON producer come from
-/// moq-net.
+/// key. The JSON producer comes from moq-net.
 #[test]
 fn timestamps_round_trip_exactly() {
 	let origin = id(moq_origin_create());
@@ -2139,7 +2209,13 @@ fn timestamps_round_trip_exactly() {
 				.unwrap()
 				.into()
 		};
-		let track = create(name);
+		// Through the C API: a present zero timescale is a scale-less track.
+		let c_info = moq_track_info {
+			timescale: scale.unwrap_or_default(),
+			timescale_present: true,
+			..c_track_info(&moq_net::track::Info::default())
+		};
+		let track = id(unsafe { moq_publish_track(broadcast, name.as_ptr().cast(), name.len(), &c_info) });
 		let datagram_track = id(unsafe {
 			moq_publish_datagrams(
 				broadcast,
@@ -3206,7 +3282,7 @@ fn subscription_ranges_parse() {
 
 /// An update with a scaled range time is refused at the call, keeping its ranges: a time
 /// is an unscaled key in the track's timescale, which the call can't check a scale
-/// against. The C API only publishes timed tracks, so the track comes from moq-net.
+/// against.
 #[test]
 fn raw_track_update_refuses_a_scaled_range_time() {
 	let origin = id(moq_origin_create());
@@ -3214,19 +3290,21 @@ fn raw_track_update_refuses_a_scaled_range_time() {
 	let broadcast = publish_broadcast(origin, path);
 
 	let track_name = b"data";
-	let track = State::lock()
-		.publish
-		.track(
-			Id::try_from(broadcast).unwrap(),
-			"data",
-			Some(moq_net::track::Info::default().with_timescale(None)),
-		)
-		.unwrap();
+	let info = moq_track_info {
+		timescale: 0,
+		timescale_present: true,
+		..c_track_info(&moq_net::track::Info::default())
+	};
+	let track =
+		id(unsafe { moq_publish_track(broadcast, track_name.as_ptr() as *const c_char, track_name.len(), &info) });
 	// A scale-less track has no time: each frame opens the group its unscaled key names.
 	let key = std::cell::Cell::new(0);
 	let write = |payload: &'static [u8]| {
-		let timestamp = moq_net::Timestamp::unscaled(key.replace(key.get() + 1));
-		State::lock().publish.track_frame(track, timestamp, payload).unwrap()
+		let timestamp = moq_timestamp::unscaled(key.replace(key.get() + 1));
+		assert_eq!(
+			unsafe { moq_publish_track_frame(track, payload.as_ptr(), payload.len(), &timestamp) },
+			0
+		);
 	};
 
 	let consume = request_broadcast(origin, path);
@@ -5123,7 +5201,7 @@ fn c_track_info(info: &moq_net::track::Info) -> moq_track_info {
 		max_age_us: info.max_age.map_or(0, |age| age.as_micros() as u64),
 		max_age_unlimited: info.max_age.is_none(),
 		timescale: info.timescale.map_or(0, |scale| scale.as_u64()),
-		timescale_present: info.timescale.is_some(),
+		timescale_present: true,
 		refresh: refresh.ratio.unwrap_or(0),
 		refresh_present: refresh.ratio.is_some(),
 		refresh_interval_us: refresh.interval.map_or(0, |interval| interval.as_micros() as u64),
@@ -8182,20 +8260,27 @@ fn defaults_report_what_a_zeroed_config_dials() {
 	);
 }
 
-/// Presence flags preserve explicit zero durations; a zero PING interval resolves to
-/// the derived one.
+/// A zero PING interval with its flag set derives it, as moq-tokio's unset one does, and a
+/// zero idle timeout turns it off, as moq-tokio's `none` does: moq-tokio refuses either zero.
 #[test]
-fn zero_with_a_flag_set_is_a_real_value() {
+fn zero_with_a_flag_set_maps_onto_moq_tokio() {
 	let mut config = client_config();
 	config.quic_ping_interval_us = 0;
 	config.has_quic_ping_interval = true;
-	assert_eq!(
-		parsed(&config).quic.ping_interval,
-		Some((std::time::Duration::ZERO).into())
-	);
+	config.quic_idle_timeout_us = 0;
+	config.has_quic_idle_timeout = true;
+	config.connect_timeout_us = 0;
+	config.has_connect_timeout = true;
+	let out = parsed(&config);
+	assert_eq!(out.connect.resolve().timeout, None);
+	let quic = out.quic;
+	assert!(quic.validate().is_ok());
+	let quic = quic.resolve();
+	assert_eq!(quic.ping_interval, None);
+	assert_eq!(quic.idle_timeout, None);
 
-	// Without the flag the same zero means nothing at all.
-	assert_eq!(parsed(&client_config()).quic.resolve().ping_interval, None);
+	// Without the flags the idle timeout is the default.
+	assert!(parsed(&client_config()).quic.resolve().idle_timeout.is_some());
 }
 
 /// The backoff's `max` and `timeout` each read absent as the default, off as no bound, and

@@ -2,7 +2,7 @@
 
 ## Goal
 
-Fix the non-breaking leaks, overflow, rendering, and validation bugs uncovered by the pre-`0.22.0` API audit across `@moq/publish`, `@moq/watch`, `@moq/room`, `@moq/video`, `@moq/signals`, `@moq/loc`, `@moq/obs`, `@moq/auth`, and `@moq/stats`.
+Fix the non-breaking leaks, overflow, rendering, and validation bugs uncovered by the pre-`0.22.0` API audit across `@moq/publish`, `@moq/watch`, `@moq/room`, `@moq/video`, `@moq/signals`, `@moq/obs`, `@moq/auth`, and `@moq/stats`.
 
 ## Plan
 
@@ -17,18 +17,15 @@ Items:
 2. **`@moq/room` (`js/room/src/{local,room}.ts`):**
    - Remove hardcoded `flip: true` on `Local`'s published `cameraBroadcast` (`local.ts:176`) so remote viewers do not see a mirrored feed.
    - Stop `Room` (`room.ts:58-73`) from tearing down and recreating every remote participant when `this.identity` changes.
-   - Replace `instanceof Signal` in `Local.#control` with `@moq/signals` branding so duplicate package copies do not break detection.
 3. **`@moq/video` (`js/video/src/renderer.ts`):**
    - Clone borrowed `VideoFrame` on ingress before scheduling `requestAnimationFrame` (closing it if cancelled) so callers closing the frame cannot trigger a rAF use-after-close.
 4. **`@moq/signals` (`js/signals/src/index.ts`):**
    - Make `Effect.subscribe` a no-op when closed (matching every other `Effect` method) instead of synchronously executing `fn(signal.peek())`.
    - Fix misleading warning messages (`"Signals was garbage collected..."` -> `Effect`, `"Effect.eventListener..."` -> `Effect.event`).
-5. **`@moq/loc` (`js/loc/src/index.ts`):**
-   - Short-circuit rescaling when `activeTimescale === DEFAULT_TIMESCALE` and use `BigInt` for `(timestamp * DEFAULT_TIMESCALE) / activeTimescale` so timestamps past ~2.5 hours at 1 MHz do not overflow 53-bit JS numbers.
-6. **`@moq/obs` and `@moq/publish` (`js/obs/src/`, `js/publish/src/source/file.ts`):**
+5. **`@moq/obs` and `@moq/publish` (`js/obs/src/`, `js/publish/src/source/file.ts`):**
    - Add an optional `AbortSignal` / connect timeout to `@moq/obs` `connect()` so a hanging socket can be cancelled, and add optional `token?: string` on `Source` (`addSource`).
    - Add `out.error` to `Publish.Source.File` instead of only logging decode failures to `console.error`.
-7. **`@moq/auth`, `@moq/stats`, `@moq/msf`, and `@moq/net` additive & validation fixes (`js/auth/src/contract.ts`, `js/auth/src/cli.ts`, `js/stats/src/{frame,track}.ts`, `js/msf/src/catalog.ts`, `js/net/src/error.ts`):**
+6. **`@moq/auth`, `@moq/stats`, `@moq/msf`, and `@moq/net` additive & validation fixes (`js/auth/src/contract.ts`, `js/auth/src/cli.ts`, `js/stats/src/{frame,track}.ts`, `js/msf/src/catalog.ts`, `js/net/src/error.ts`):**
    - Constrain `Request.end.duration` to finite non-negative numbers and `Peer.expires` to `UnixSecondsSchema`; fix `js/auth` CLI `--issued 0` and strict integer parsing in `parseUnixTimestamp`.
    - Constrain `js/stats` `counter` to non-negative integers and validate `epoch` in `bucketTrack`.
    - Add `generatedAt` and `isComplete` to `js/msf` `CatalogSchema` / `WireCatalogSchema`, export `DEFAULT_NAME = "catalog"`, and constrain `jitter` and `delay` to finite non-negative numbers.

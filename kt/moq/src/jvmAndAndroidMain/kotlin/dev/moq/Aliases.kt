@@ -278,58 +278,6 @@ typealias TrackRefresh = uniffi.moq.MoqTrackRefresh
  */
 typealias Compression = uniffi.moq.MoqCompression
 
-/** One audio frame: PCM payload bytes plus a presentation timestamp. */
-typealias AudioFrame = uniffi.moq.MoqAudioFrame
-
-/** Selects the audio encoder codec. Build one with `AudioCodec.opus()` or `AudioCodec.aac()`. */
-typealias AudioCodec = uniffi.moq.MoqAudioCodec
-
-/** A raw PCM sample format, mirroring WebCodecs `AudioData.format`. */
-typealias AudioSampleFormat = uniffi.moq.MoqAudioSampleFormat
-
-/** The PCM layout an audio decoder should decode to. */
-typealias AudioDecoderOutput = uniffi.moq.MoqAudioDecoderOutput
-
-/**
- * What a video decoder decodes to: an optional resize, a latency budget, and whether frames keep
- * the decoder's surface (macOS only; refused elsewhere).
- */
-typealias VideoDecoderOutput = uniffi.moq.MoqVideoDecoderOutput
-
-/**
- * One decoded video frame, owning the decoder's surface until closed; `pixels(format)` converts it
- * to packed CPU pixels.
- */
-typealias VideoDecodedFrame = dev.moq.video.DecodedFrame
-
-/** The PCM layout the caller feeds an audio producer. */
-typealias AudioEncoderInput = uniffi.moq.MoqAudioEncoderInput
-
-/**
- * The codec-side encoder configuration: codec, output rate/channels, bitrate, and frame duration.
- */
-typealias AudioEncoderOutput = uniffi.moq.MoqAudioEncoderOutput
-
-/** One video frame: pixels in the configured layout plus a presentation timestamp. */
-typealias VideoFrame = uniffi.moq.MoqVideoFrame
-
-/** Selects the video encoder codec. Build one with `VideoCodec.h264()` or `VideoCodec.h265()`. */
-typealias VideoCodec = uniffi.moq.MoqVideoCodec
-
-/**
- * A CPU pixel layout (I420 or RGBA): fed to a video producer, or read from a [VideoDecodedFrame].
- */
-typealias VideoPixelFormat = uniffi.moq.MoqVideoPixelFormat
-
-/** The pixel layout, resolution, and framerate the caller feeds a video producer. */
-typealias VideoEncoderInput = uniffi.moq.MoqVideoEncoderInput
-
-/** The video codec, bitrate, keyframe interval, and backend preference. */
-typealias VideoEncoderOutput = uniffi.moq.MoqVideoEncoderOutput
-
-/** Which encoder implementation to use: automatic, hardware, software, or one named backend. */
-typealias VideoEncoderBackend = uniffi.moq.MoqVideoEncoderBackend
-
 /** Divides one connection's send estimate among the tracks sharing it. */
 typealias Allocator = uniffi.moq.MoqAllocator
 
@@ -411,13 +359,16 @@ typealias ProtocolKind = uniffi.moq.MoqProtocolKind
 /** A protocol failure: scope, verbatim wire code, kind, and a diagnostic message. */
 typealias ProtocolError = uniffi.moq.MoqProtocolError
 
+/** Whether asking again can succeed after an error: `SAME`, `REROUTE`, or `NEVER`; see [retry]. */
+typealias Retry = uniffi.moq.MoqRetry
+
 // NOTE: Kotlin 2.0.21 can't resolve a sealed type's subtypes through a typealias.
 // `MoqException` is intentionally NOT aliased, so reference `uniffi.moq.MoqException.Closed`
 // directly. `dev.moq.media.Container` aliases `MoqContainer` for signatures, but its
 // variants still need the full name (`uniffi.moq.MoqContainer.Loc`). Enums
 // (DecodeStart) are fine: entry access through the alias works. Objects
-// (AudioCodec, AudioFormat, VideoPixelFormat, Compression) expose constructors
-// through the alias (`AudioFormat.opus()`).
+// (`dev.moq.audio.Codec`, `dev.moq.media.AudioFormat`, Compression) expose
+// constructors through the alias (`AudioFormat.opus()`).
 
 /** Writes live datagrams with an independent sequence counter and no cache. */
 typealias DatagramProducer = uniffi.moq.MoqDatagramProducer

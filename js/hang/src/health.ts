@@ -8,6 +8,7 @@
 import { Duration } from "@moq/clock";
 import type { Identity, Path } from "@moq/net";
 import type * as Echo from "./echo.ts";
+import { toWire } from "./snapshot.ts";
 import type * as Stats from "./stats.ts";
 
 /** A grade, ordered by severity with `unknown` below every graded one. */
@@ -151,7 +152,7 @@ export interface Rendition {
 	frames?: number;
 	/** Media payload bytes sent or received over the interval. */
 	bytes?: number;
-	/** Media bitrate over the interval, in bits per second. */
+	/** Media bitrate over the interval, in bits per second; absent past u64. */
 	bitrate?: number;
 }
 
@@ -165,14 +166,19 @@ export interface Health {
 	verdict: Verdict;
 	/** The report is older than `stale`, so every verdict is unknown. */
 	stale?: true;
-	/** Milliseconds the deltas span, as Rust serializes it; absent without a previous report to diff against. */
-	interval?: number;
+	/** The interval the deltas span; absent without a previous report to diff against. Serialize through {@link toJSON}. */
+	interval?: Duration;
 	/** Why the deltas started over instead of spanning the interval. */
 	reset?: Reset;
 	/** The reporting connection. */
 	transport: Connection;
 	/** Each rendition in the current report, keyed by its catalog ID. */
 	renditions: Record<string, Rendition>;
+}
+
+/** `health` as Rust serializes it, ready for `JSON.stringify`: `interval` in whole milliseconds. */
+export function toJSON(health: Health): unknown {
+	return toWire(health);
 }
 
 /**
@@ -246,7 +252,7 @@ const VIEWER: Kind<Echo.Rendition> = {
 			(r) => r.late,
 			(r) => r.errors,
 			(r) => r.stalls,
-			(r) => r.stalled,
+			(r) => r.stalled?.asMillis(),
 			(r) => r.underruns,
 		]),
 	evidence: (delta, thresholds) => {
@@ -257,7 +263,7 @@ const VIEWER: Kind<Echo.Rendition> = {
 				count(delta, counter),
 				count(delta, (r) => r.frames),
 			);
-		const stalled = delta && count(delta, (r) => r.stalled) / delta.interval.asMillis();
+		const stalled = delta && count(delta, (r) => r.stalled?.asMillis()) / delta.interval.asMillis();
 		return [
 			above(
 				"late",
@@ -300,7 +306,8 @@ function assess<R>(sample: Sample<Snapshot<R>>, kind: Kind<R>, thresholds: Thres
 			sent += bytes;
 			entry.frames = count(delta, kind.frames);
 			entry.bytes = bytes;
-			entry.bitrate = bitrate(bytes, interval);
+			const rate = bitrate(bytes, interval);
+			if (rate !== undefined) entry.bitrate = rate;
 		}
 		entries.push([id, entry]);
 	}
@@ -325,8 +332,7 @@ function assess<R>(sample: Sample<Snapshot<R>>, kind: Kind<R>, thresholds: Thres
 		transport,
 		renditions,
 	};
-	// Whole milliseconds, as Rust truncates the interval it serializes.
-	if (interval !== undefined) health.interval = Math.floor(interval.asMillis());
+	if (interval !== undefined) health.interval = interval;
 	if (reset) health.reset = reset;
 	if (sample.age.gt(thresholds.stale)) {
 		health.stale = true;
@@ -351,10 +357,7 @@ interface Link {
 function connection(link: Link, role: Role, thresholds: Thresholds): Connection {
 	const limits = thresholds.transport;
 	const previous = link.previous;
-	const fresh =
-		previous && (previous.age === undefined || Duration.millis(previous.age).le(thresholds.stale))
-			? previous
-			: undefined;
+	const fresh = previous && (previous.age === undefined || previous.age.le(thresholds.stale)) ? previous : undefined;
 	const lost = (counter: (t: Stats.Transport) => number | undefined) => {
 		const current = counter(link.current);
 		const previous = fresh && counter(fresh);
@@ -364,7 +367,7 @@ function connection(link: Link, role: Role, thresholds: Thresholds): Connection 
 	const lostPackets = lost((t) => t.lostPackets);
 
 	const rtt = { degraded: limits.rtt.degraded.asMillis(), unhealthy: limits.rtt.unhealthy.asMillis() };
-	const evidence = [above("rtt", link.current.rtt, rtt)];
+	const evidence = [above("rtt", link.current.rtt?.asMillis(), rtt)];
 	if (role === "publisher") {
 		const loss = lostBytes === undefined ? undefined : ratio(lostBytes, link.sent);
 		const rate = link.current.rate;
@@ -374,8 +377,7 @@ function connection(link: Link, role: Role, thresholds: Thresholds): Connection 
 	}
 
 	const result: Connection = { verdict: "unknown", evidence };
-	const age = link.current.age;
-	if (age !== undefined && Duration.millis(age).saturatingAdd(link.age).gt(thresholds.stale)) {
+	if (link.current.age?.saturatingAdd(link.age).gt(thresholds.stale)) {
 		result.stale = true;
 		for (const e of evidence) e.verdict = "unknown";
 	}
@@ -410,11 +412,10 @@ function ratio(count: number, of: number): number | undefined {
 	return of > 0 ? count / of : undefined;
 }
 
-// Rust saturates a bitrate at u64::MAX, which is 2 ** 64 as a double.
-const U64_MAX = 2 ** 64;
-
-function bitrate(bytes: number, interval: Duration): number {
-	return Math.min(Math.floor((bytes * 8000) / interval.asMillis()), U64_MAX);
+// Absent past u64, as Rust's: only an interval of a few nanoseconds reaches it, with no bitrate to report.
+function bitrate(bytes: number, interval: Duration): number | undefined {
+	const bits = Math.floor((bytes * 8000) / interval.asMillis());
+	return bits < 2 ** 64 ? bits : undefined;
 }
 
 function grade(input: Input, value: number | undefined, verdict: Verdict): Evidence {

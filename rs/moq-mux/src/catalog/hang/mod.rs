@@ -8,10 +8,11 @@
 
 mod consumer;
 mod container;
+#[cfg(test)]
 mod ext;
 
 pub use consumer::Consumer;
 pub use container::Wire;
 pub(crate) use container::supported;
-pub use ext::{CatalogExt, Extra};
 pub use hang::Catalog;
+pub use hang::catalog::{CatalogExt, Extra};

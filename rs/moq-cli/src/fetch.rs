@@ -47,6 +47,21 @@ pub async fn run(moq: MoqSide, args: Args, net: crate::Net) -> anyhow::Result<()
 	fetch(&moq, &args, &net, Instant::now().saturating_add(TIMEOUT), &mut stdout).await
 }
 
+/// Fetch one group of `track`: the one that starts at `start`, or the newest when `None`,
+/// with the live subscription that delivers it, when one does. Keep that while reading: the
+/// group carries no demand of its own (see [`moq_net::track::Subscriber::newest_group`]).
+async fn fetch_group(
+	track: &moq_net::track::Consumer,
+	start: Option<u64>,
+) -> moq_net::Result<(moq_net::group::Consumer, Option<moq_net::track::Subscriber>)> {
+	if let Some(start) = start {
+		return Ok((track.fetch_group(start, None).await?, None));
+	}
+	let mut subscriber = track.subscribe(None).await?;
+	let group = subscriber.newest_group().await?.ok_or(moq_net::Error::NotFound)?;
+	Ok((group, Some(subscriber)))
+}
+
 async fn fetch(
 	moq: &MoqSide,
 	args: &Args,
@@ -125,7 +140,7 @@ async fn fetch_from<C>(
 			.with_context(|| format!("broadcast `{}` not found", crate::display_name(path)))?
 			.context("went offline before serving")?;
 		let track = broadcast.track(&args.track)?;
-		let mut group = moq_relay::fetch_group(&track, args.group)
+		let (mut group, _feed) = fetch_group(&track, args.group)
 			.await
 			.with_context(|| match args.group {
 				Some(start) => format!("group {start} of `{}` not found", args.track),
@@ -494,14 +509,15 @@ mod tests {
 		if !test_env::Env::without(ENV).isolate() {
 			return;
 		}
-		for (query, expected) in [
-			("?group=1", (200, frames(1).concat())),
-			("", (200, frames(2).concat())),
-			("?group=99", (404, Vec::new())),
-		] {
+		kio::clock::host_time(); // real HTTP sockets
+		for (query, expected) in [("?group=1", (200, frames(1).concat())), ("", (200, frames(2).concat()))] {
 			let fixture = NetworkFixture::new().await;
 			assert_eq!(fixture.curl(query).await, expected);
 		}
+		// A group past the live edge of a track fed over lite-07 is waited for, not refused.
+		let fixture = NetworkFixture::new().await;
+		let waiting = kio::clock::timeout(Duration::from_secs(1), fixture.curl("?group=99")).await;
+		assert!(waiting.is_err(), "group 99 may still be produced: {waiting:?}");
 	}
 
 	/// Each `--json` line is the whole record and decodes to the frame's bytes.

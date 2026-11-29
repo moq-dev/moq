@@ -183,7 +183,7 @@ impl ListingState {
 
 	fn release(&mut self, key: usize, owner: Option<Owner>, queue: &kio::Shared<Queue>) {
 		// A replaced or ended reader already left, and its key may be another's now.
-		if !self.readers.get(key).is_some_and(|current| current.same_channel(queue)) {
+		if !self.readers.get(key).is_some_and(|current| current.is_clone(queue)) {
 			return;
 		}
 		self.readers.remove(key);
