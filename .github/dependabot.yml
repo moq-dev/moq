@@ -87,6 +87,11 @@ updates:
       # or those hosts age out; see the ashpd comment in rs/moq-video/Cargo.toml.
       - dependency-name: "ashpd"
         versions: [">=0.14"]
+      # boytacean 0.14 build-depends on idna_adapter ~1.1, which would hold the
+      # whole lock, relays included, on the older non-ICU IDNA mapping just for
+      # the moq-boy demo. Lift this once a release allows idna_adapter 1.2.
+      - dependency-name: "boytacean"
+        versions: [">=0.14"]
 
   - package-ecosystem: "bun"
     # Every infra/ directory is a standalone Worker with its own lockfile; the
