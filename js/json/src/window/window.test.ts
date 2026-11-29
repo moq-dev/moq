@@ -688,6 +688,15 @@ test("a record failing the consumer's schema rejects its read and every later on
 	await expect(consumer.next()).rejects.toThrow();
 });
 
+test("a decoder takes no frame after a schema failure", () => {
+	const decoder = new Decoder({ schema: z.object({ n: z.number() }) });
+	const group = decoder.group();
+	group.decode(new TextEncoder().encode('{"offset":0,"records":[{"n":"zero"},{"n":1}]}'));
+	expect(() => decoder.next()).toThrow();
+	expect(() => group.decode(new TextEncoder().encode('{"push":{"n":2}}'))).toThrow();
+	expect(() => decoder.next()).toThrow();
+});
+
 test("closing a consumer ends a pending read", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer<Rec>({ track: track.subscribe() });

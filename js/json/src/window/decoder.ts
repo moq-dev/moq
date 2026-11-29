@@ -81,6 +81,7 @@ export class Decoder<T> {
 
 		return {
 			decode: (payload) => {
+				if (this.#failed) throw this.#failed.error;
 				if (generation !== this.#generation) throw new Error("stale window group");
 				const frame = object(parse(payload), "window frame");
 
@@ -155,6 +156,8 @@ export class Decoder<T> {
 			return this.#schema.parse(value);
 		} catch (error) {
 			this.#failed = { error };
+			// Nothing is delivered after a failure, so hold nothing either.
+			this.#clearEvents();
 			throw error;
 		}
 	}

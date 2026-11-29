@@ -99,6 +99,17 @@ test("durations and walls parse as clock values", () => {
 	expect(echo.arrival?.wall).toEqual(Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + 1000));
 });
 
+test("writing a report keeps an extension's own JSON encoding", () => {
+	class Stamp {
+		toJSON(): string {
+			return "stamp";
+		}
+	}
+	expect(JSON.stringify(wire({ renditions: {}, note: { at: new Stamp() } }))).toBe(
+		'{"renditions":{},"note":{"at":"stamp"}}',
+	);
+});
+
 test("feedback discovery agrees with the Rust fixed track and final path suffix", () => {
 	expect({ track: Echo.TRACK, suffix: Echo.SUFFIX }).toEqual({ track: "feedback.json", suffix: ".echo" });
 	expect(Echo.isEcho(Path.from("room/alice.echo"))).toBe(true);

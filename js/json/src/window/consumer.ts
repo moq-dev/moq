@@ -80,7 +80,16 @@ export class Consumer<T> {
 
 			// Drain what the last frame produced before reading more, so every queued event is that
 			// frame's and shares its timestamp.
-			const event = this.#decoder.next();
+			let event: Event<T> | undefined;
+			try {
+				event = this.#decoder.next();
+			} catch (err) {
+				// A schema failure ends delivery for good: stop receiving what nobody will read.
+				this.#group?.close();
+				this.#group = undefined;
+				this.#track.close();
+				throw err;
+			}
 			// An event follows the frame that produced it, so that frame's timestamp is set.
 			if (event && this.#at) return { value: event, at: this.#at };
 

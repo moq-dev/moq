@@ -5,13 +5,18 @@ import { u53Schema } from "./catalog/integers.ts";
 
 /**
  * `value` as JSON carries it, as Rust serializes it: each `Duration` in whole milliseconds, each
- * `Wall` in milliseconds since the MoQ epoch, and each absent member omitted.
+ * `Wall` in milliseconds since the MoQ epoch, and each absent member of a plain object omitted.
  */
 export function toWire(value: unknown): unknown {
 	if (value instanceof Duration) return Math.floor(value.asMillis());
 	if (value instanceof Wall) return value.asUnixMillis() - MOQ_EPOCH_UNIX_MILLIS;
 	if (Array.isArray(value)) return value.map(toWire);
-	if (typeof value === "object" && value !== null) {
+	// Only plain objects are rebuilt; any other instance, such as a `Date`, keeps its own `toJSON`.
+	if (
+		typeof value === "object" &&
+		value !== null &&
+		[Object.prototype, null].includes(Object.getPrototypeOf(value))
+	) {
 		// fromEntries defines each key as its own property, so `__proto__` stays a key.
 		return Object.fromEntries(
 			Object.entries(value)
