@@ -1133,16 +1133,19 @@ async function through66(reader: Subscriber): Promise<(bigint | [bigint, bigint]
 // Mirrors the Rust `waiting_time_start::a_range_before_every_group_reads_past_it` and
 // `a_relayed_range_before_every_group_waits_for_its_drops`: no group starts at or before the time,
 // so both read the publisher's drops from past it, then the group, whichever subscribes first.
-test.each([false, true])("copy fill: a range before every group reads the same through a copy (copy first: %p)", async (copyFirst) => {
-	const peer = await bare();
-	try {
-		const direct = () => through66(peer.track.subscribe(BEFORE_EVERY_GROUP));
-		const copied = () => through66(peer.remote.track("value").subscribe(BEFORE_EVERY_GROUP));
-		const [first, second] = copyFirst ? [copied, direct] : [direct, copied];
-		const expected = [[11n, 21n], 66n];
-		expect(await first()).toEqual(expected);
-		expect(await second()).toEqual(expected);
-	} finally {
-		peer.close();
-	}
-});
+test.each([false, true])(
+	"copy fill: a range before every group reads the same through a copy (copy first: %p)",
+	async (copyFirst) => {
+		const peer = await bare();
+		try {
+			const direct = () => through66(peer.track.subscribe(BEFORE_EVERY_GROUP));
+			const copied = () => through66(peer.remote.track("value").subscribe(BEFORE_EVERY_GROUP));
+			const [first, second] = copyFirst ? [copied, direct] : [direct, copied];
+			const expected: (bigint | [bigint, bigint])[] = [[11n, 21n], 66n];
+			expect(await first()).toEqual(expected);
+			expect(await second()).toEqual(expected);
+		} finally {
+			peer.close();
+		}
+	},
+);
