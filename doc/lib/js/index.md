@@ -58,8 +58,8 @@ With a bundler, `bun add @moq/watch @moq/publish` and import the same
 registration). Add `/ui` for the ready-made control overlays. Every attribute
 is also a typed, reactive JS property, and the elements expose their internal
 pipeline (`broadcast`, `video`, `audio`, `signals`) for apps that want more.
-They work in React, Vue, Solid, and plain HTML alike; `@moq/signals` ships
-React and Solid adapters for the reactive state.
+They work in React, Vue, Solid, and plain HTML alike; see [Signals](./signals) for
+bridging the reactive state into a framework.
 
 ## JavaScript API
 
