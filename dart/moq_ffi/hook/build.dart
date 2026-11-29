@@ -255,7 +255,7 @@ String _target(CodeConfig code) {
     OS.android => switch (arch) {
       Architecture.arm => 'armv7-linux-androideabi',
       Architecture.arm64 => 'aarch64-linux-android',
-      Architecture.x64 => 'x86_64-linux-android',
+      // x86_64 Android serves only emulators; use an arm64 emulator image.
       _ => throw UnsupportedError('unsupported Android architecture: $arch'),
     },
     OS.iOS => switch ((arch, code.iOS.targetSdk)) {

@@ -5,8 +5,8 @@ use tracing::Level;
 
 /// Initialize logging with a level string: "error", "warn", "info", "debug", "trace", or "".
 ///
-/// A set `RUST_LOG` overrides it with levels and `target=level` directives; anything else
-/// in it is an error.
+/// A set `RUST_LOG` overrides it with levels, `target`, and `target=level` directives; a
+/// span or field filter, or anything else in it, is an error.
 ///
 /// Returns an error if called more than once.
 #[uniffi::export]

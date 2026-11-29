@@ -96,7 +96,8 @@ pub struct MoqClientTls {
 	/// `MoqClient::new`. Pair with `key`.
 	#[uniffi(default = None)]
 	pub cert: Option<String>,
-	/// PEM private key to present when the relay requires mTLS. Pair with `cert`.
+	/// PEM private key file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `cert`.
 	#[uniffi(default = None)]
 	pub key: Option<String>,
 	/// Server name to verify the certificate against (SNI), instead of the URL's host.

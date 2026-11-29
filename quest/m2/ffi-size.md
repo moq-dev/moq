@@ -6,7 +6,7 @@ Every SDK's `moq-ffi` native library is smaller by the first two reductions
 below, with `just kt bench` (`dev.moq.FfiBench`) and the codec benches
 unchanged apart from the accepted macOS arm64 large-frame shift below, and a
 size check that reports each target's deflated size so growth shows up in
-review. The bindings keep `moq-transport`.
+review. The bindings keep `moq-transport`, and no SDK ships Android x86_64.
 
 ## Plan
 
@@ -75,9 +75,15 @@ frames through the FFI), `panic = "abort"`, xz-compressed JVM libraries (a
 custom loader), and per-platform classifiers (Central counts every file).
 
 Together they save about 7.6 MB of a Kotlin release's 86.6 MB of libraries,
-leaving it at about 84 MB, still over Maven Central's 78 MB monthly default, so
-the `0.22.0` cut still needs the higher limit
-[kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md) asks Sonatype for.
+leaving it at about 84 MB, still over Maven Central's 78 MB monthly default.
+
+Decided 2026-11-28 (maintainer): ✅ drop Android x86_64 (rejected: keep one
+library with every ABI; a network-only variant; splitting moq-ffi). It serves
+only x86 emulators, and its AAR entries are 13.4 MB deflated (Nightly run
+46201248362), so a Kotlin release projects to about 71 MB, under 78 MB, and
+the higher limit [kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md) asks
+Sonatype for becomes optional. Every SDK drops it (Kotlin, Dart, and the
+shared build); emulators run an arm64 image.
 
 ## Related
 

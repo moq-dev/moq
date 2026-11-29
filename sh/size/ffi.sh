@@ -14,6 +14,10 @@ for target in "${targets[@]}"; do
 done
 printf '%12s %12s  %s\n' raw deflated library
 for target in "${targets[@]}"; do
-    find "$out" -path "*-$target/lib/*" \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) \
-        -exec python3 sh/size/release.py {} +
+    mapfile -t libs < <(find "$out" -path "*-$target/lib/*" \( -name '*.so' -o -name '*.dylib' -o -name '*.dll' \))
+    if [[ ${#libs[@]} -eq 0 ]]; then
+        echo "no moq-ffi shared library for $target under $out" >&2
+        exit 1
+    fi
+    python3 sh/size/release.py "${libs[@]}"
 done
