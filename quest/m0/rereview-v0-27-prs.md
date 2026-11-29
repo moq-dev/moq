@@ -41,7 +41,7 @@ Repository window:
 Steps:
 
 1. Enumerate every non-bot PR merged in `moq-dev/moq` starting at
-   PR #9589 (`chore(nix): bump quest to 556d816002`, merged `2026-11-25T07:44Z`) and continuing through `chore: bump quest to v0.30.0` and reviewer adoption of `v0.30.0` (using actual recorded review runs near both transitions, and recording open PRs at cutover whose `v0.27.0`–`v0.29.0` reviews carry past the pin bump so they are audited on merge unless re-reviewed under `v0.30.0` first).
+   PR #9589 (`chore(nix): bump quest to 556d816002`, merged `2026-11-25T07:44Z`) and continuing through #9804 (`chore: bump quest to v0.30.0`, merged `2026-11-27T23:01Z`), using actual recorded review runs near both transitions, and including PRs merged later whose last review ran under `v0.27.0`–`v0.29.0`.
 2. Inspect each PR's `quest review` commit statuses (across all of its
    commits, not only its final head SHA), `## Review` body record, and Kixel
    Quest review runs to compare its actual recorded seats and efforts against
@@ -53,6 +53,9 @@ Steps:
    - Rung 4 (`M high`, `L med`, `XL low`): Sol `xhigh` + Opus `high`
    - Rung 5 (`L high`, `XL med`): Sol `xhigh` + Opus `high`
    - Rung 6 (`XL high`): Sol `xhigh` + Opus `xhigh`
+
+   A one-seat rung's recorded fallback to its next eligible reviewer, such as
+   Opus when Sol was out of quota, fills that seat.
 
    Exclude only `moq-bot` pin bumps, pure `quest/` plan deletions (keep active
    quest/plan additions and edits), diffs already reverted or superseded on
@@ -69,10 +72,7 @@ Steps:
 4. Verify every reported `high` or `medium` finding against current `main`,
    drop false positives and already-fixed issues, and either fix small clear
    bugs directly (with tests) or file follow-up quests in `quest/` citing the
-   originating PR under `## Plan`. Put `## Caused by` in the body of every
-   merged PR that lands a fix (both direct fixes and fixes for follow-up
-   quests), where Quest's breakage tracker reads it.
-
-## Waiting
-
-- kixel-ai/quest: `v0.30.0` (the 7-rung reviewer ladder from https://github.com/kixel-ai/quest/pull/957) is published, this repository has merged `chore: bump quest to v0.30.0`, and reviewers have adopted `v0.30.0`. Check `flake.lock` and `gh release list --repo kixel-ai/quest` for `v0.30.0`.
+   originating PR under `## Plan`. Every PR that lands a fix, direct or for a
+   follow-up quest, lists the originating PR under `## Caused by` as
+   `- [moq-dev/moq#N](url) - what it got wrong (found by reviewer)`, where
+   Quest's breakage tracker reads it.
