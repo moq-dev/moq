@@ -4370,6 +4370,10 @@ impl Drop for Batch {
 }
 
 /// Consume a group, frame-by-frame.
+///
+/// A read's error belongs to this group alone, whatever it says: the track reads on, so a
+/// reader moves to the next group rather than matching the error. Only the track's own reads
+/// report that the track ended.
 pub struct Consumer {
 	cursor: Cursor,
 
@@ -4952,6 +4956,14 @@ impl Consumer {
 				Poll::Ready(Err(err)) => {
 					if let Some(recover) = self.recover_mut() {
 						recover.failed(index, &err);
+					}
+					// Gone stale while waiting, named by the budget that judged it as
+					// `poll_expiry` does.
+					if let Some(budget) = self.recover().and_then(|recover| recover.stale_under()) {
+						let _ = self.delivery.stale_under.set(budget);
+						if !self.delivery.stale_counted.swap(true, Ordering::Relaxed) {
+							self.stats.stale(self.cursor.unread_content());
+						}
 					}
 					// Nothing continues a group closed short, so it ends where it closed.
 					if closed {

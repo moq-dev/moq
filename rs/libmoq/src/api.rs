@@ -680,7 +680,7 @@ pub struct moq_frame {
 /// A frame's header without its payload, as a metadata subscription reads it
 /// ([moq_consume_meta]).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct moq_header {
 	/// The start of the frame's group, in its track's timescale, which names it within the track.
 	pub group: u64,
@@ -691,6 +691,82 @@ pub struct moq_header {
 	/// The presentation timestamp of the frame, or on a scale-less track its group's unscaled
 	/// key (`has_scale` false).
 	pub timestamp: moq_timestamp,
+}
+
+/// What a [moq_raw_read] or [moq_meta_read] holds.
+#[repr(C)]
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum moq_raw_read_kind {
+	/// A frame: its payload in a raw read, its header in a metadata read.
+	MOQ_RAW_READ_FRAME = 0,
+	/// Groups the reader read past: skipped, or failed after the reader took them. The track
+	/// reads on, unless the failure was the track's own end, which the terminal callback then
+	/// reports too.
+	MOQ_RAW_READ_GAP = 1,
+}
+
+/// Groups a raw or metadata reader read past, for a [moq_raw_read_kind::MOQ_RAW_READ_GAP] read.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct moq_raw_gap {
+	/// The first group read past, by its start.
+	pub start: u64,
+	/// One past the last group read past, by its start.
+	pub end: u64,
+	/// The negative libmoq code a read of those groups failed with.
+	pub code: i32,
+	/// Why, as UTF-8, NOT NULL terminated, valid as long as the read.
+	pub reason: *const c_char,
+	/// The length in bytes of `reason`.
+	pub reason_len: usize,
+	/// The session close or stream reset the failure carried, as [moq_error_protocol] reports
+	/// one. Valid only when `has_protocol` is set.
+	pub protocol: crate::moq_protocol_error,
+	/// Whether the failure carried a protocol error in `protocol`.
+	pub has_protocol: bool,
+}
+
+impl Default for moq_raw_gap {
+	fn default() -> Self {
+		Self {
+			start: 0,
+			end: 0,
+			code: 0,
+			reason: std::ptr::null(),
+			reason_len: 0,
+			protocol: crate::moq_protocol_error {
+				scope: 0,
+				code: 0,
+				kind: 0,
+			},
+			has_protocol: false,
+		}
+	}
+}
+
+/// One raw track read, from [moq_consume_track_read]; `kind` selects the filled field and the
+/// other is zeroed.
+#[repr(C)]
+pub struct moq_raw_read {
+	/// Frame or gap.
+	pub kind: moq_raw_read_kind,
+	/// The frame's payload and timestamp, for a frame read.
+	pub frame: moq_frame,
+	/// The groups read past, for a gap read.
+	pub gap: moq_raw_gap,
+}
+
+/// One metadata read, borrowed by a [moq_consume_meta] callback; `kind` selects the filled field
+/// and the other is zeroed.
+#[repr(C)]
+pub struct moq_meta_read {
+	/// Frame header or gap.
+	pub kind: moq_raw_read_kind,
+	/// The frame's header, for a frame read.
+	pub header: moq_header,
+	/// The groups read past, for a gap read.
+	pub gap: moq_raw_gap,
 }
 
 /// One encoded media read; `kind` selects the filled field and the others are zeroed.
@@ -1138,16 +1214,11 @@ unsafe fn route_options(
 /// meaning the defaults.
 #[repr(C)]
 pub struct moq_announce_config {
-	/// A literal path root, NOT NULL terminated. NULL when `prefix_len` is 0.
+	/// The prefix to list, covering it and every path beneath it, NOT NULL terminated.
+	/// NULL when `prefix_len` is 0, which lists every path.
 	pub prefix: *const c_char,
 	/// The length in bytes of `prefix`.
 	pub prefix_len: usize,
-
-	/// A pattern relative to `prefix`, NOT NULL terminated, or NULL for every
-	/// path beneath it. Empty is a valid exact filter.
-	pub filter: *const c_char,
-	/// The length in bytes of `filter`.
-	pub filter_len: usize,
 
 	/// Also list hidden paths: those with a segment starting with `.` below the prefix.
 	pub hidden: bool,
@@ -1173,12 +1244,6 @@ pub struct moq_announce_event {
 	pub prefix: *const c_char,
 	/// The length in bytes of `prefix`.
 	pub prefix_len: usize,
-
-	/// What each requested filter wildcard matched. Each string is NOT NULL terminated.
-	/// Empty when the filter has no wildcards; only full matches are listed.
-	pub captures: *const moq_string,
-	/// The number of entries in `captures`.
-	pub captures_len: usize,
 
 	/// Which event this is.
 	pub kind: moq_announce_kind,
@@ -2614,9 +2679,9 @@ pub extern "C" fn moq_broadcast_request_free(request: u32) -> i32 {
 	})
 }
 
-/// Learn about broadcasts matching a discovery filter under an origin.
+/// Learn about broadcasts announced under a prefix of an origin.
 ///
-/// `config` selects the paths; NULL lists every visible one. Delivered
+/// `config` selects the prefix; NULL lists every visible path. Delivered
 /// [moq_announce_event] prefixes remain relative to the origin.
 ///
 /// `on_announce` is invoked with a positive announced ID for each event (see
@@ -2644,28 +2709,23 @@ pub unsafe extern "C" fn moq_origin_announced(
 ) -> i32 {
 	ffi::enter(move || {
 		let origin = ffi::parse_id(origin)?;
-		let (filter, hidden) = match unsafe { config.as_ref() } {
-			None => (moq_net::Pattern::all(), false),
+		let (prefix, hidden) = match unsafe { config.as_ref() } {
+			None => (moq_net::Prefix::all(), false),
 			Some(config) => {
 				let prefix = unsafe { ffi::parse_str(config.prefix, config.prefix_len)? };
-				let filter = if config.filter.is_null() {
-					moq_net::Pattern::all()
-				} else {
-					unsafe { ffi::parse_str(config.filter, config.filter_len)? }.parse()?
-				};
-				(filter.rooted(prefix)?, config.hidden)
+				(prefix.parse()?, config.hidden)
 			}
 		};
 		let on_announce = unsafe { ffi::OnStatus::new(user_data, on_announce)? };
-		State::lock().origin.announced(origin, filter, hidden, on_announce)
+		State::lock().origin.announced(origin, prefix, hidden, on_announce)
 	})
 }
 
 /// Query information about a broadcast discovered by [moq_origin_announced].
 ///
-/// The destination is filled with the route information. The `prefix`, `captures`,
-/// and capture string pointers borrow the announcement's storage: copy them out
-/// before calling [moq_origin_announced_free], which invalidates them.
+/// The destination is filled with the route information. The `prefix` pointer borrows
+/// the announcement's storage: copy it out before calling [moq_origin_announced_free],
+/// which invalidates it.
 ///
 /// Returns a zero on success, or a negative code on failure.
 ///
@@ -4927,8 +4987,13 @@ pub extern "C" fn moq_consume_audio_cancel(track: u32) -> i32 {
 pub unsafe extern "C" fn moq_consume_read(read: u32, dst: *mut moq_media_read) -> i32 {
 	ffi::enter(move || {
 		let read = ffi::parse_id(read)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.read(read, dst)
+		if dst.is_null() {
+			return Err(Error::InvalidPointer);
+		}
+		let read = State::lock().consume.read(read)?;
+		// Written, not borrowed: C may pass an uninitialized struct, whose `kind` is no valid enum.
+		unsafe { dst.write(read) };
+		Ok(())
 	})
 }
 
@@ -4987,13 +5052,15 @@ pub extern "C" fn moq_consume_close(consume: u32) -> i32 {
 /// Subscribe to a raw track by name, delivering each frame's payload as-is.
 ///
 /// This is the counterpart to [moq_publish_track]: no catalog lookup or
-/// container parsing. `on_frame` is called with a positive raw frame ID for each
-/// frame in start order, then exactly once more with a terminal code: `0`
-/// (closed cleanly) or a negative error. After the terminal (`<= 0`) callback,
-/// `on_frame` is never called again and `user_data` is never touched again, so
-/// release `user_data` there. The terminal callback fires even after
-/// [moq_consume_track_cancel]. Read each frame with [moq_consume_track_frame] and
-/// release it with [moq_consume_track_frame_free]. Pass NULL for `subscription`
+/// container parsing. `on_read` is called with a positive read ID for each
+/// frame in start order, and for each gap: groups the reader read past, whether
+/// skipped or failed partway through, after which the track reads on. It is then
+/// called exactly once more with a terminal code: `0` (closed cleanly) or a
+/// negative error, which means only that the track itself ended. After the
+/// terminal (`<= 0`) callback, `on_read` is never called again and `user_data` is
+/// never touched again, so release `user_data` there. The terminal callback fires
+/// even after [moq_consume_track_cancel]. Read each with [moq_consume_track_read] and
+/// release it with [moq_consume_track_read_free]. Pass NULL for `subscription`
 /// to use moq-net defaults.
 ///
 /// Returns a non-zero handle to the track on success, or a negative code on failure.
@@ -5002,14 +5069,14 @@ pub extern "C" fn moq_consume_close(consume: u32) -> i32 {
 /// - The caller must ensure that name is a valid pointer to name_len bytes of data.
 /// - The caller must ensure that subscription is either NULL or a valid pointer to a [moq_subscription] struct,
 ///   whose `ranges` is NULL or points to `ranges_len` ranges.
-/// - The caller must keep `user_data` valid until the terminal (`<= 0`) `on_frame` callback.
+/// - The caller must keep `user_data` valid until the terminal (`<= 0`) `on_read` callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_consume_track(
 	broadcast: u32,
 	name: *const c_char,
 	name_len: usize,
 	subscription: *const moq_subscription,
-	on_frame: ffi::moq_status_callback,
+	on_read: ffi::moq_status_callback,
 	user_data: *mut c_void,
 ) -> i32 {
 	ffi::enter(move || {
@@ -5018,8 +5085,8 @@ pub unsafe extern "C" fn moq_consume_track(
 		let subscription = unsafe { subscription.as_ref() }
 			.map(|subscription| unsafe { parse_subscription(subscription) })
 			.transpose()?;
-		let on_frame = unsafe { ffi::OnStatus::new(user_data, on_frame)? };
-		State::lock().consume.raw_track(broadcast, name, subscription, on_frame)
+		let on_read = unsafe { ffi::OnStatus::new(user_data, on_read)? };
+		State::lock().consume.raw_track(broadcast, name, subscription, on_read)
 	})
 }
 
@@ -5049,34 +5116,39 @@ pub unsafe extern "C" fn moq_consume_track_update(track: u32, subscription: *con
 	})
 }
 
-/// Read a raw frame's payload delivered via the [moq_consume_track] callback.
+/// Read a frame or gap delivered via the [moq_consume_track] callback.
 ///
-/// Fills `dst.payload` / `dst.payload_size`; the pointer is valid until the
-/// frame is released with [moq_consume_track_frame_free], and so is `dst.timestamp`,
-/// the group's unscaled key on a scale-less track. `dst.keyframe` is reported as false because raw tracks
-/// do not parse codec metadata.
+/// A frame fills `dst.frame`: its payload, and its timestamp, the group's unscaled key on a
+/// scale-less track. `dst.frame.keyframe` is reported as false because raw tracks do not parse
+/// codec metadata. A gap fills `dst.gap`: the groups read past and why. Every pointer is valid
+/// until the read is released with [moq_consume_track_read_free].
 ///
 /// Returns a zero on success, or a negative code on failure.
 ///
 /// # Safety
-/// - The caller must ensure that `dst` is a valid pointer to a [moq_frame] struct.
+/// - The caller must ensure that `dst` is a valid pointer to a [moq_raw_read] struct.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn moq_consume_track_frame(frame: u32, dst: *mut moq_frame) -> i32 {
+pub unsafe extern "C" fn moq_consume_track_read(read: u32, dst: *mut moq_raw_read) -> i32 {
 	ffi::enter(move || {
-		let frame = ffi::parse_id(frame)?;
-		let dst = unsafe { dst.as_mut() }.ok_or(Error::InvalidPointer)?;
-		State::lock().consume.raw_frame(frame, dst)
+		let read = ffi::parse_id(read)?;
+		if dst.is_null() {
+			return Err(Error::InvalidPointer);
+		}
+		let read = State::lock().consume.raw_read(read)?;
+		// Written, not borrowed: C may pass an uninitialized struct, whose `kind` is no valid enum.
+		unsafe { dst.write(read) };
+		Ok(())
 	})
 }
 
-/// Free a raw frame delivered via the [moq_consume_track] callback, releasing its payload.
+/// Free a read delivered via the [moq_consume_track] callback, releasing its payload.
 ///
 /// Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
-pub extern "C" fn moq_consume_track_frame_free(frame: u32) -> i32 {
+pub extern "C" fn moq_consume_track_read_free(read: u32) -> i32 {
 	ffi::enter(move || {
-		let frame = ffi::parse_id(frame)?;
-		State::lock().consume.raw_frame_close(frame)
+		let read = ffi::parse_id(read)?;
+		State::lock().consume.raw_read_free(read)
 	})
 }
 
@@ -5127,10 +5199,10 @@ pub extern "C" fn moq_consume_track_refresh_cancel(refresh: u32) -> i32 {
 /// Stop a raw track consumer's background task.
 ///
 /// Returns immediately: zero on success, or a negative code if already closed.
-/// Does NOT free `user_data`; the [moq_consume_track] `on_frame` callback still
+/// Does NOT free `user_data`; the [moq_consume_track] `on_read` callback still
 /// fires once more with a terminal `0` (or a negative error), which is where
-/// `user_data` should be released. Frames already delivered via the callback
-/// remain valid until released with [moq_consume_track_frame_free].
+/// `user_data` should be released. Reads already delivered via the callback
+/// remain valid until released with [moq_consume_track_read_free].
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_consume_track_cancel(track: u32) -> i32 {
 	ffi::enter(move || {
@@ -5146,10 +5218,12 @@ pub extern "C" fn moq_consume_track_cancel(track: u32) -> i32 {
 /// subscription and drops the payload. To read the payload after all, subscribe to the track
 /// from the group reached.
 ///
-/// `on_header` is called with each frame's header, group by group in arrival order, borrowed
-/// only for the call: copy what you keep. It is then called exactly once more with a NULL header
-/// and a terminal code: `0` (closed cleanly) or a negative error. After the terminal callback,
-/// `on_header` is never called again and `user_data` is never touched again, so release
+/// `on_read` is called with a [moq_meta_read] for each frame's header, group by group in arrival
+/// order, and for each group that failed after it was received, a gap after which the track
+/// reads on. Each read is borrowed only for the call: copy what you keep. It is then
+/// called exactly once more with a NULL read and a terminal code: `0` (closed cleanly) or a
+/// negative error, which means only that the track itself ended. After the terminal callback,
+/// `on_read` is never called again and `user_data` is never touched again, so release
 /// `user_data` there. The terminal callback fires even after [moq_consume_meta_cancel]. Pass
 /// NULL for `subscription` to use the [moq_consume_track] defaults.
 ///
@@ -5159,14 +5233,14 @@ pub extern "C" fn moq_consume_track_cancel(track: u32) -> i32 {
 /// - The caller must ensure that name is a valid pointer to name_len bytes of data.
 /// - The caller must ensure that subscription is either NULL or a valid pointer to a [moq_subscription] struct,
 ///   whose `ranges` is NULL or points to `ranges_len` ranges.
-/// - The caller must keep `user_data` valid until the terminal (NULL header) `on_header` callback.
+/// - The caller must keep `user_data` valid until the terminal (NULL read) `on_read` callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_consume_meta(
 	broadcast: u32,
 	name: *const c_char,
 	name_len: usize,
 	subscription: *const moq_subscription,
-	on_header: ffi::moq_header_callback,
+	on_read: ffi::moq_meta_callback,
 	user_data: *mut c_void,
 ) -> i32 {
 	ffi::enter(move || {
@@ -5175,10 +5249,8 @@ pub unsafe extern "C" fn moq_consume_meta(
 		let subscription = unsafe { subscription.as_ref() }
 			.map(|subscription| unsafe { parse_subscription(subscription) })
 			.transpose()?;
-		let on_header = unsafe { ffi::OnHeader::new(user_data, on_header)? };
-		State::lock()
-			.consume
-			.meta_track(broadcast, name, subscription, on_header)
+		let on_read = unsafe { ffi::OnMeta::new(user_data, on_read)? };
+		State::lock().consume.meta_track(broadcast, name, subscription, on_read)
 	})
 }
 
@@ -5201,8 +5273,8 @@ pub unsafe extern "C" fn moq_consume_meta_update(meta: u32, subscription: *const
 /// Stop a metadata subscription's background task.
 ///
 /// Returns immediately: zero on success, or a negative code if already closed. Does NOT free
-/// `user_data`; the [moq_consume_meta] `on_header` callback still fires once more with a NULL
-/// header and a terminal `0` (or a negative error), which is where `user_data` should be released.
+/// `user_data`; the [moq_consume_meta] `on_read` callback still fires once more with a NULL
+/// read and a terminal `0` (or a negative error), which is where `user_data` should be released.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_consume_meta_cancel(meta: u32) -> i32 {
 	ffi::enter(move || {

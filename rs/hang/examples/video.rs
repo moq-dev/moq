@@ -94,7 +94,7 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	// Wrap in a Producer for keyframe-based group management.
 	let mut producer = moq_mux::container::Producer::new(
 		track,
-		moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 	);
 
 	// Not real frames of course. The first frame is a keyframe and starts the first group.

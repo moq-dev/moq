@@ -3132,6 +3132,7 @@ impl Reader {
 			judged: false,
 			excusing: false,
 			live: Arc::default(),
+			stale_under: None,
 		})
 	}
 
@@ -4105,6 +4106,9 @@ pub(super) struct Recover {
 	/// within the reader's window, kept across polls so each costs the groups that arrived
 	/// since; see [`Self::window`].
 	live: Arc<super::track::Live>,
+	/// The budget the group went stale under while waiting for a copy to continue it, which
+	/// names its drop as a stale one.
+	stale_under: Option<Duration>,
 }
 
 enum Fetch {
@@ -4131,6 +4135,7 @@ impl Clone for Recover {
 			judged: self.judged,
 			excusing: false,
 			live: self.live.clone(),
+			stale_under: None,
 		}
 	}
 }
@@ -4353,7 +4358,12 @@ impl Recover {
 				// copy does, unless none will come.
 				(None, Cause::Closed) if done || !route_lost(&self.copy) => return Poll::Ready(Err(Error::NotFound)),
 				(None, Cause::Cut) if staged.is_none() || done => return Poll::Ready(Err(Error::Evicted)),
-				(None, Cause::Cut) => return Poll::Pending,
+				// The track restages: a newer group the copy holds still makes this one stale.
+				(None, Cause::Cut) => {
+					let budget = ready!(self.poll_old(&self.copy, waiter));
+					self.stale_under = Some(budget);
+					return Poll::Ready(Err(Error::Old));
+				}
 				// Nothing serves: a failed copy waits for a route, unless none will come.
 				(None, _) => {
 					return match (failed, done) {
@@ -4394,19 +4404,30 @@ impl Recover {
 				};
 				return Poll::Ready(Err(failed.cloned().unwrap_or(fallback)));
 			}
-			// Judged within the reader's window, as a moved group is: the serving copy's
-			// subscription starts at the boundary, and newer groups it holds for others outside
-			// the window supersede nothing of the reader's.
-			if res.is_pending()
-				&& let Some(budget) = self.poll_budget(waiter)
-				&& serving
-					.poll_stale(self.key, budget.at(self.key), self.window(waiter), &self.live, waiter)
-					.is_ready()
-			{
+			if res.is_pending() {
+				let budget = ready!(self.poll_old(&serving, waiter));
+				self.stale_under = Some(budget);
 				return Poll::Ready(Err(Error::Old));
 			}
 			return res;
 		}
+	}
+
+	/// Poll for the group falling past the reader's budget on `copy`, resolving to the budget
+	/// the verdict is named by. Judged within the reader's window, as a moved group is: the
+	/// serving copy's subscription starts at the boundary, and newer groups it holds for others
+	/// outside the window supersede nothing of the reader's. A group with no reader has no
+	/// reader budget, so it waits for the stage to splice in or drop.
+	fn poll_old(&self, copy: &track::Consumer, waiter: &kio::Waiter) -> Poll<Duration> {
+		let Some(budget) = self.poll_budget(waiter) else {
+			return Poll::Pending;
+		};
+		copy.poll_stale(self.key, budget.at(self.key), self.window(waiter), &self.live, waiter)
+	}
+
+	/// The budget the group went stale under while waiting for a copy to continue it.
+	pub(super) fn stale_under(&self) -> Option<Duration> {
+		self.stale_under
 	}
 
 	/// Whether `serving`, the copy of route `generation`, failed or refused the fetch of the
@@ -4864,6 +4885,7 @@ impl kio::Task for Fetching {
 						judged: false,
 						excusing: false,
 						live: Arc::default(),
+						stale_under: None,
 					})))
 				}
 				// A finished track's last copy failed: the copy served after the end is already
@@ -6584,6 +6606,52 @@ mod test {
 		}
 	}
 
+	/// A group cut at a Position End while its parked track restages still goes stale: a newer
+	/// group on the copy being read supersedes it under the reader's budget, rather than the
+	/// reader waiting on the stage. A cache ceiling under that budget names the verdict, since
+	/// upstream may still hold the group.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_cut_group_goes_stale_while_its_track_restages() {
+		for (ceiling, named) in [(None, 1000), (Some(500), 500)] {
+			let routes = Producer::new();
+			let front = logical(&routes);
+			let broadcast = broadcast::Info {
+				cache_duration: ceiling.map(Duration::from_millis),
+				..Default::default()
+			};
+			let a = track::Producer::new(Arc::new(broadcast), "video", crate::track::Info::timed());
+			routes.serve(a.consume());
+			let mut sub = subscribe(&front, Duration::from_secs(1));
+			let mut cut = a.create_empty(group::Info { start: 0 }).unwrap();
+			cut.write_frame(ts(0), b"a".as_ref()).unwrap();
+			let mut reading = recv(&mut sub);
+			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+
+			routes.park();
+			let _staged = routes.stage(copy().consume());
+			cut.handle().bound_back();
+			cut.finish().unwrap();
+			assert!(
+				reading.read_frame().now_or_never().is_none(),
+				"waits for the staged copy"
+			);
+
+			// The group ends where the next starts, a full budget behind the newest.
+			for key in [1000, 3000] {
+				let mut newer = a.create_empty(group::Info { start: key }).unwrap();
+				newer.write_frame(ts(key), b"b".as_ref()).unwrap();
+				newer.finish().unwrap();
+			}
+			assert!(matches!(reading.read_frame().now_or_never(), Some(Err(Error::Old))));
+			assert_eq!(
+				reading.expired_under(),
+				Some(Duration::from_millis(named)),
+				"a stale drop, ceiling {ceiling:?}"
+			);
+		}
+	}
+
 	/// A copy whose end settled aborts cleanly for its readers, but its session ending still
 	/// says its route failed: a group it closed short reads on from the route replacing it. A
 	/// subscription reset alone leaves the route serving, so the close stands. Mirrors the JS
@@ -6625,6 +6693,37 @@ mod test {
 			reading.read_frame().now_or_never().is_none(),
 			"waits for the route replacing it"
 		);
+
+		let b = copy();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
+		for (ms, frame) in [(0, b"a"), (1, b"b")] {
+			whole.write_frame(ts(ms), frame.as_ref()).unwrap();
+		}
+		whole.finish_at(2).unwrap();
+		routes.serve(b.consume());
+		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
+		assert_eq!(read(&mut reading), None);
+	}
+
+	/// A group closed short on a copy whose session then fails waits for a route even while
+	/// none serves: the parked route may still be replaced.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_short_group_waits_for_a_route_after_its_parked_copy_fails() {
+		let routes = Producer::new();
+		let front = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut sub = subscribe(&front, HOUR);
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
+		short.write_frame(ts(0), b"a".as_ref()).unwrap();
+		let mut reading = recv(&mut sub);
+		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+		routes.park();
+		let finished = a.finish().unwrap();
+		short.finish().unwrap();
+		finished.abort(SessionError::Internal.into()).unwrap();
+		assert!(reading.read_frame().now_or_never().is_none(), "waits for a route");
 
 		let b = copy();
 		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
@@ -14568,6 +14667,19 @@ mod test {
 		assert!(sub.places_as_upstream(&noop));
 	}
 
+	/// A placed live join with no `max` is asked as a time start from where it was placed,
+	/// and keeps that time; one the copy's end leaves empty keeps none.
+	#[test]
+	fn a_placed_join_without_a_max_keeps_its_placed_time() {
+		let join = track::Range::from(track::Start::Live { min: None, max: None });
+		let (range, keep) = asked(&join, Some(5), None, None, None);
+		assert_eq!(range.start, track::Start::Time(5));
+		assert_eq!(keep, Some(5));
+		let (range, keep) = asked(&join, Some(5), None, Some(3), None);
+		assert!(range.is_empty());
+		assert_eq!(keep, None);
+	}
+
 	/// Every live reader counts toward the demand on a new copy however many readers came
 	/// and went, and the readers list tracks the live count rather than every reader there
 	/// ever was.
@@ -14609,6 +14721,8 @@ mod test {
 		assert_eq!(routes.subscription(demand.clone(), 2).start(), None);
 		assert_eq!(recv(&mut second).start, 5);
 		assert_eq!(routes.subscription(demand.clone(), 2).start(), Some(5));
+		// A third subscription not yet polled has no reader, so it still needs the oldest range.
+		assert_eq!(routes.subscription(demand.clone(), 3).start(), None);
 		write(&a, 10);
 		assert_eq!(recv(&mut first).start, 10);
 		// From the boundary, the largest group held: what the second reader lacks below it is

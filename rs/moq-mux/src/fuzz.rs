@@ -200,7 +200,7 @@ pub fn catalog(data: &[u8]) -> bool {
 		.expect("a fresh broadcast has no catalog");
 	let mut next: Box<dyn FnMut() -> Poll<CatalogUpdate>> = if selector & 1 == 0 {
 		let mut consumer = crate::catalog::hang::Consumer::<()>::new(track.consume());
-		Box::new(move || consumer.poll_next(&waiter).map_ok(|next| next.map(|timed| timed.value)))
+		Box::new(move || consumer.poll_next(&waiter))
 	} else {
 		let mut consumer = crate::catalog::msf::Consumer::<()>::new(track.subscribe(None));
 		Box::new(move || consumer.poll_next(&waiter))
@@ -220,7 +220,7 @@ pub fn catalog(data: &[u8]) -> bool {
 			return false;
 		}
 		match next() {
-			Poll::Ready(Ok(Some(catalog))) => accepted = containers(&catalog),
+			Poll::Ready(Ok(Some(catalog))) => accepted = containers(&catalog.value),
 			Poll::Ready(Ok(None)) | Poll::Pending => {}
 			Poll::Ready(Err(_)) => return false,
 		}
@@ -229,7 +229,7 @@ pub fn catalog(data: &[u8]) -> bool {
 }
 
 /// What a catalog consumer yields when polled.
-type CatalogUpdate = crate::Result<Option<crate::catalog::hang::Catalog<()>>>;
+type CatalogUpdate = crate::Result<Option<moq_json::Timed<crate::catalog::hang::Catalog<()>>>>;
 
 /// Build every audio and video rendition's container, returning whether all of them parsed.
 fn containers(catalog: &crate::catalog::hang::Catalog<()>) -> bool {

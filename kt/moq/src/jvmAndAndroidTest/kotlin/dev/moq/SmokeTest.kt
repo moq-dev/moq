@@ -1148,12 +1148,12 @@ class SmokeTest {
                     ->
                     assertNotNull(following.available()).close()
 
-                    // The takeover was not listed, so the next event is the path going absent.
+                    // The takeover was not listed, so the next event is the path going absent,
+                    // and the absence retracts the identity it listed.
                     first.withdraw()
                     second.withdraw()
                     val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                    assertEquals(camera, absent.announce.route.identity)
-                    assertEquals("camera", absent.announce.route.identity.toString())
+                    assertEquals(first.identity(), absent.announce.route.identity)
                 }
 
                 assertFailsWith<MoqException.InvalidIdentity> { Identity.parse("") }
@@ -1180,14 +1180,17 @@ class SmokeTest {
     }
 
     @Test
-    fun `announced pattern reports captures`() = runTest {
+    fun `announced lists a prefix and refuses a wildcard`() = runTest {
         OriginProducer(OriginConfig()).use { origin ->
-            val announced =
-                origin.consume().announced(AnnounceConfig(prefix = "room", filter = "*/chat"))
-            origin.route("room/alice/chat", RouteOptions()).use {
-                val update = assertIs<AnnounceEventPresent>(announced.nextRoute())
-                assertEquals("room/alice/chat", update.announce.prefix)
-                assertEquals(listOf("alice"), update.announce.captures)
+            val announced = origin.consume().announced(AnnounceConfig(prefix = "room/alice"))
+            origin.route("room/bob/chat", RouteOptions()).use {
+                origin.route("room/alice/chat", RouteOptions()).use {
+                    val update = assertIs<AnnounceEventPresent>(announced.nextRoute())
+                    assertEquals("room/alice/chat", update.announce.prefix)
+                }
+            }
+            assertFailsWith<MoqException.InvalidPrefix> {
+                origin.consume().announced(AnnounceConfig(prefix = "room/*"))
             }
         }
     }

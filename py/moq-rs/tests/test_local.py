@@ -457,7 +457,8 @@ async def test_following_restarts_on_a_new_identity():
     assert await asyncio.wait_for(following.available(), timeout=5.0) is not None
 
     # Another route is another stream: followers restart onto it, while the path stays
-    # present, so neither the re-price nor the restart is listed.
+    # present, so neither the re-price nor the restart is listed, and the absence retracts
+    # the identity the listing holds.
     first.set_cost(1)
     cam = moq.Identity.parse("cam")
     second = origin.route("identity", identity=cam, epoch=1)
@@ -467,7 +468,7 @@ async def test_following_restarts_on_a_new_identity():
     second.withdraw()
     absent = await next_route(announced)
     assert isinstance(absent, moq.AnnounceEventAbsent)
-    assert absent.announce.route.identity == cam
+    assert absent.announce.route.identity == first.identity
     following.cancel()
     first.broadcast.close()
     second.broadcast.close()
@@ -2008,24 +2009,22 @@ async def test_a_closed_route_leaves_its_replacement_alone():
     replacement.broadcast.close()
 
 
-async def test_announced_pattern_captures():
+async def test_announced_lists_a_prefix_and_refuses_a_wildcard():
     origin = moq.OriginProducer()
     consumer = origin.consume()
-    announced = consumer.announced("room", filter="*/chat")
+    announced = consumer.announced("room/alice")
 
-    # A claim at "room" could serve a match, but its own name is none, so it is not listed.
-    dynamic = origin.claim("room")
-
-    audio = origin.route("room/alice/audio")
+    other = origin.route("room/bob/chat")
     chat = origin.route("room/alice/chat")
     match = await next_route(announced)
     assert isinstance(match, moq.AnnounceEventPresent)
     assert match.announce.prefix == "room/alice/chat"
-    assert match.announce.captures == ["alice"]
+
+    with pytest.raises(moq.Error.InvalidPrefix):
+        consumer.announced("room/*")
 
     announced.cancel()
-    dynamic.cancel()
-    audio.broadcast.close()
+    other.broadcast.close()
     chat.broadcast.close()
 
 

@@ -1910,7 +1910,7 @@ mod tests {
 						.await
 						.unwrap();
 				let (name, mut subscriber, format) = loop {
-					let snapshot = catalog.next().await.unwrap().expect("a catalog");
+					let snapshot = catalog.next().await.unwrap().expect("a catalog").value;
 					if let Some((name, rendition)) = snapshot.video.renditions.iter().next() {
 						break (
 							name.clone(),
@@ -2043,7 +2043,7 @@ mod tests {
 				.await
 				.unwrap();
 			loop {
-				let snapshot = catalog.next().await.unwrap().expect("a catalog");
+				let snapshot = catalog.next().await.unwrap().expect("a catalog").value;
 				if let Some(name) = snapshot.video.renditions.keys().next() {
 					return name.clone();
 				}
@@ -2274,7 +2274,7 @@ mod tests {
 				.await
 				.unwrap();
 			loop {
-				let snapshot = catalog.next().await.unwrap().expect("a catalog");
+				let snapshot = catalog.next().await.unwrap().expect("a catalog").value;
 				if snapshot.video.renditions.len() == count {
 					return snapshot.video.renditions.into_iter().collect();
 				}

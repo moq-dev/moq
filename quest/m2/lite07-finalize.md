@@ -297,7 +297,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit)
 
 ## Required
 
-- [Route every lite-07 SUBSCRIBE through TrackRun and check expiry while restaging](/quest/m2/lite07-single-subscribe-engine.md) - eliminates the `OneShotFetch` vs `TrackRun` `FIN` timing race and Rust/JS `Largest` divergence before lite-07 freezes
+- [Route every lite-07 SUBSCRIBE through TrackRun](/quest/m2/lite07-single-subscribe-engine.md) - eliminates the `OneShotFetch` vs `TrackRun` `FIN` timing race and Rust/JS `Largest` divergence before lite-07 freezes
 - [Lite-07 timestamp mismatch egress, proven ledger bounds, and finish_at binding parity](/quest/m2/lite07-timestamp-mismatch-and-ledger.md) - sends terminal `TIMESTAMP_MISMATCH` (`0x39`) in Rust and JS, stops proven ledgers from forging gap proof, and closes draft/binding parity
 
 ## Related

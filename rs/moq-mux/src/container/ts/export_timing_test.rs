@@ -164,7 +164,7 @@ impl Live {
 			.audio
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		let audio = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Audio));
+		let audio = Producer::new(track, HangContainer::legacy(crate::container::Kind::Audio));
 
 		Self {
 			source: crate::source::announced(&consumer).await,
@@ -483,7 +483,7 @@ impl Live {
 
 /// Write one video frame to `group`.
 fn write_video(group: &mut Lazy, frame: Frame) {
-	HangContainer::Legacy(crate::container::Kind::Video)
+	HangContainer::legacy(crate::container::Kind::Video)
 		.write(&mut group.writer(), &[frame])
 		.unwrap();
 }
@@ -1103,7 +1103,7 @@ async fn a_successor_settles_held_video_across_a_skip_or_restart() {
 				// A microsecond before the keyframe that resumes: group starts strictly increase.
 				let at = live.tick * VIDEO_US - 1;
 				let mut marker = Lazy::appending(&live.video);
-				HangContainer::Legacy(crate::container::Kind::Video)
+				HangContainer::legacy(crate::container::Kind::Video)
 					.write(
 						&mut marker.writer(),
 						&[crate::container::test_util::raw_frame(at, b"", true)],

@@ -48,9 +48,9 @@ pub(super) struct PacketSpace {
 	/// distinguishing between ECN bleaching and counts having been updated by a near-simultaneous
 	/// ACK already processed in another space.
 	pub(super) ecn_feedback: frame::EcnCounts,
-	/// Whether a packet sent marked on an earlier path was acknowledged since the last ECN
-	/// feedback was read, so the next increase may hold its marks
-	pub(super) ecn_prior_path: bool,
+	/// The highest CE count reported by an ACK of a packet sent marked on an earlier path. Such a
+	/// packet's mark is counted by then, so only CE marks up to this count may be that path's.
+	pub(super) ecn_prior_ce: u64,
 
 	/// Incoming cryptographic handshake stream
 	pub(super) crypto_stream: Assembler,
@@ -88,7 +88,7 @@ impl PacketSpace {
 			lost_packets: Slots::default(),
 			ecn_counters: frame::EcnCounts::ZERO,
 			ecn_feedback: frame::EcnCounts::ZERO,
-			ecn_prior_path: false,
+			ecn_prior_ce: 0,
 
 			crypto_stream: Assembler::new(),
 			crypto_offset: 0,
@@ -208,6 +208,17 @@ impl PacketSpace {
 			.filter_map(|(_, packet)| packet.retransmits.get())
 			.flat_map(|retransmits| &retransmits.crypto)
 			.chain(&self.pending.crypto)
+	}
+
+	/// Records that an ACK carrying `ecn` acknowledged a packet sent marked on an earlier path.
+	///
+	/// Its counts bound where that packet's mark can show up, whether or not the ACK is read for
+	/// ECN, so nothing outlives it to hide a later increase. An ACK without counts bounds nothing;
+	/// a peer that drops them has ECN turned off by its next ACK of this path's marked packets.
+	pub(super) fn on_prior_path_acked(&mut self, ecn: Option<frame::EcnCounts>) {
+		if let Some(ecn) = ecn {
+			self.ecn_prior_ce = self.ecn_prior_ce.max(ecn.ce);
+		}
 	}
 
 	/// Verifies sanity of an ECN block and returns whether congestion was encountered.

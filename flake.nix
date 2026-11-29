@@ -298,9 +298,12 @@
             ruff
           ]
           # Apple's formatter, so `just swift check` checks formatting off macOS
-          # too. nixpkgs marks the Swift compiler it builds with broken on
-          # aarch64-linux, where the check skips instead.
-          ++ lib.optionals (!(stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isAarch64)) [
+          # too; the x86_64-linux merge queue is what enforces it. Elsewhere the
+          # check skips: nixpkgs marks the Swift compiler broken on aarch64-linux,
+          # and cache.nixos.org stopped carrying a Darwin swift-format, so a Mac
+          # would compile the whole Swift toolchain for one formatter; macOS uses
+          # Xcode's instead (sh/swift/format.sh).
+          ++ lib.optionals (stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64) [
             swift-format
           ];
 
@@ -739,6 +742,12 @@
                 # What sh/dispatch.sh checks before a scoped `just check` or `just
                 # fix`. IN_NIX_SHELL would also pass inside another project's shell.
                 IN_MOQ_DEV_SHELL = "1";
+
+                # Without it, stdenv links every binary with an RPATH to
+                # `<checkout>/outputs/out/lib`, which never exists, so the same
+                # code built in two checkouts differs by its path and counts
+                # different instructions (quest/m3/repeatable-instruction-counts.md).
+                NIX_NO_SELF_RPATH = "1";
 
                 # Local launchers need the exact build without evaluating the flake again.
                 # QUEST_* belongs to quest itself.

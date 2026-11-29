@@ -1,6 +1,7 @@
 //! Catalog stream trait.
 //!
-//! [`Stream`] yields a sequence of [`Catalog<E>`](super::hang::Catalog) snapshots. Both the
+//! [`Stream`] yields a sequence of [`Catalog<E>`](super::hang::Catalog) snapshots, each with the
+//! timestamp it takes effect at. Both the
 //! raw [`Consumer`](super::Consumer) and the rendition-selecting
 //! [`Select`](super::Select) wrapper implement it, so exporters can be written
 //! against the trait and the caller picks the selection policy.
@@ -16,8 +17,8 @@ use super::hang::{Catalog, CatalogExt};
 
 /// A stream of catalog snapshots.
 ///
-/// `poll_next` returns the next snapshot (a full catalog, not a delta), or
-/// `None` once the underlying track has ended. Late snapshots supersede
+/// `poll_next` returns the next snapshot (a full catalog, not a delta) with the timestamp it takes
+/// effect at, or `None` once the underlying track has ended. Late snapshots supersede
 /// earlier ones, so an implementation may drop intermediate snapshots.
 ///
 /// Stream types are required to be `Send + 'static` so they can be moved
@@ -26,12 +27,17 @@ pub trait Stream: Send + 'static {
 	/// The application extension carried by the yielded catalog (`()` for media-only).
 	type Ext: CatalogExt;
 
-	/// Poll for the next catalog snapshot, or `None` once the stream ends.
-	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Catalog<Self::Ext>>>>;
+	/// Poll for the next catalog snapshot and the timestamp it takes effect at on the broadcast's
+	/// media timeline, or `None` once the stream ends. A scale-less catalog track has no timeline:
+	/// there the timestamp is the group key (see [`moq_json::Timed`]), so apply it on arrival.
+	#[allow(clippy::type_complexity, reason = "the same shape every catalog consumer returns")]
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<Self::Ext>>>>>;
 
 	/// Wait for the next snapshot.
 	#[cfg(feature = "async")]
-	fn next(&mut self) -> impl std::future::Future<Output = crate::Result<Option<Catalog<Self::Ext>>>> + Send
+	fn next(
+		&mut self,
+	) -> impl std::future::Future<Output = crate::Result<Option<moq_json::Timed<Catalog<Self::Ext>>>>> + Send
 	where
 		Self: Sized,
 	{
@@ -52,7 +58,7 @@ pub trait Stream: Send + 'static {
 impl<S: Stream + ?Sized> Stream for Box<S> {
 	type Ext = S::Ext;
 
-	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Catalog<Self::Ext>>>> {
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<Self::Ext>>>>> {
 		(**self).poll_next(waiter)
 	}
 }

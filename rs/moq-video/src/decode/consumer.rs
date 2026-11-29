@@ -628,7 +628,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		// A keyframe opens a group, so this is three groups a second apart.
 		for index in 0..3u64 {
@@ -718,7 +718,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		for index in 0..3u64 {
 			producer
@@ -790,7 +790,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		let catalog = VideoConfig::new(hang::catalog::H264 {
 			inline: true,
@@ -893,7 +893,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		producer
 			.write(moq_mux::container::Frame {
@@ -990,7 +990,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		let wire = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let write = |stamps: &[u64]| {
 			let mut group = None;
 			let frames: Vec<_> = stamps
@@ -1056,7 +1056,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		let mut written = Vec::new();
 		for index in 0..2u64 {
@@ -1153,7 +1153,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		let wire = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let mut group = None;
 		let mut landed = std::collections::BTreeMap::new();
 		for (index, frame) in [0u64, 3, 1, 2].into_iter().enumerate() {
@@ -1207,7 +1207,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		let wire = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let mut group = None;
 		let frames: Vec<_> = (0..FRAMES)
 			.map(|index| moq_mux::container::Frame {
@@ -1245,7 +1245,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		let picture = |micros: u64, payload: &'static [u8]| moq_mux::container::Frame {
 			timestamp: Timestamp::from_micros(micros).unwrap(),
@@ -1335,7 +1335,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		let picture = |micros: u64| moq_mux::container::Frame {
 			timestamp: Timestamp::from_micros(micros).unwrap(),
@@ -1413,7 +1413,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		let wire = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let write = |stamps: &[u64]| {
 			let mut group = None;
 			let frames: Vec<_> = stamps
@@ -1470,7 +1470,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		let _finished = producer.finish().unwrap();
 
@@ -1537,7 +1537,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 
 		let mut encoder = Encoder::new(&config).unwrap();
@@ -1711,7 +1711,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		let wire = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		// A group's first frame is its keyframe, and a decoder that refused one drops the
 		// deltas behind it, so each access unit opens a group of its own.
 		let mut landed = Vec::new();
@@ -1772,7 +1772,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		let wire = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let mut group = None;
 		for keyframe in [true, false] {
 			wire.write(

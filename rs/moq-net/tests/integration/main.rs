@@ -27,6 +27,7 @@ mod drop_record;
 mod egress_stats;
 mod errored_end;
 mod extensions;
+mod failed_group;
 mod failover_chain;
 mod fastest_reader;
 mod fetch_cancel;

@@ -4,7 +4,7 @@
 //! followed by the raw codec payload. Presentation timestamp is `transport_timestamp + CTS`.
 //! Requires a timed track.
 
-use crate::container::{Container, Frame, Kind, legacy};
+use crate::container::{Container, Frame, Kind};
 
 /// CTS hang wire format configured for the track's media role.
 pub struct Wire(
@@ -78,15 +78,6 @@ impl Container for Wire {
 	}
 }
 
-/// Decode a CTS audio frame while attaching codec-derived packet durations.
-pub(crate) fn decode_audio(audio: &legacy::Audio, frame: moq_net::frame::Frame) -> crate::Result<Vec<Frame>> {
-	let mut frames = Wire(Kind::Audio).decode(frame)?;
-	for frame in &mut frames {
-		frame.duration = audio.duration(&frame.payload);
-	}
-	Ok(frames)
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -147,7 +138,7 @@ mod tests {
 		let track = broadcast
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut producer = crate::container::Producer::new(track, crate::catalog::hang::Container::Cts(Kind::Video))
+		let mut producer = crate::container::Producer::new(track, crate::catalog::hang::Container::cts(Kind::Video))
 			.with_buffer(std::time::Duration::from_secs(1));
 		let err = producer.write(Frame {
 			timestamp: Timestamp::from_millis(0).unwrap(),

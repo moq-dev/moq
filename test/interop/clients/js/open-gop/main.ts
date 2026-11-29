@@ -94,12 +94,16 @@ window.runRecovery = async (packets) => {
 		// skipping the keys between; any other leaves them unknown, as the recorded gap does.
 		let group: Moq.Group.Producer | undefined;
 		let recorded: number | undefined;
+		// A group's transport times never decrease, so a leading picture rides at the newest so far
+		// while its payload keeps its own presentation time, as `Container.Legacy.Producer` does.
+		let newest = 0;
 		for (const packet of packets) {
+			newest = recorded === packet.group ? Math.max(newest, packet.timestamp) : packet.timestamp;
 			const timestamp = Duration.micros(packet.timestamp);
 			const payload = Uint8Array.from(atob(packet.data), (c) => c.charCodeAt(0));
 			const frame = {
 				payload: Container.Legacy.encodeFrame(payload, timestamp),
-				timestamp: Moq.Time.Timestamp.fromMicros(packet.timestamp),
+				timestamp: Moq.Time.Timestamp.fromMicros(newest),
 			};
 			if (group && recorded === packet.group) {
 				group.writeFrame(frame);

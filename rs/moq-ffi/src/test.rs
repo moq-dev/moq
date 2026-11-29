@@ -548,12 +548,12 @@ async fn a_new_route_at_a_path_restarts_its_followers() {
 		.unwrap()
 		.unwrap();
 
-	// The next listed event is the path going absent under the new identity: the restart
-	// itself was never listed.
+	// The next listed event is the path going absent: the restart was never read, so the
+	// absence retracts the identity the listing holds.
 	first.withdraw().unwrap();
 	second.withdraw().unwrap();
 	match next_event(&announced).await {
-		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.identity), second.identity()),
+		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.identity), first.identity()),
 		other => panic!("expected an absence, got {other:?}"),
 	}
 
@@ -2956,6 +2956,36 @@ async fn raw_group_abort_reaches_consumer() {
 	assert!(consumer.read_frame().await.is_err());
 }
 
+/// A track's frame read passes a group its publisher aborted, as it does any failed group: only
+/// the track's own end ends the read.
+#[tokio::test]
+async fn track_read_frame_passes_an_aborted_group() {
+	let (_broadcast, track, consumer) = streaming_track();
+
+	// The read takes the open group, then waits on its first frame when the abort lands.
+	let cut = open_frame(&track, 0, 1);
+	let read = {
+		let consumer = consumer.clone();
+		spawn_parked(async move { consumer.read_frame().await }).await
+	};
+	wait_group_acquired(cut.group().demand()).await;
+	cut.abort(moq_net::Error::App(409)).unwrap();
+	let next = track
+		.append_group(moq_net::Timestamp::from_millis(1).unwrap(), b"next".as_slice())
+		.unwrap();
+	next.finish().unwrap();
+	let frame = kio::clock::timeout(TIMEOUT, read)
+		.await
+		.expect("the read never ended")
+		.unwrap()
+		.unwrap()
+		.expect("the group after the abort");
+	assert_eq!(frame.payload, b"next");
+
+	track.abort(moq_net::Error::App(410)).unwrap();
+	assert!(consumer.read_frame().await.is_err(), "the track's abort ends the read");
+}
+
 #[tokio::test]
 async fn dynamic_track_request_can_abort() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
@@ -3015,7 +3045,7 @@ async fn fetches_cached_media_group_and_decodes_container() {
 	let consumer = MoqBroadcastConsumer::new(broadcast.consume());
 	let mut media = moq_mux::container::Producer::new(
 		track,
-		moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 	);
 
 	media
@@ -4194,7 +4224,7 @@ async fn media_consumers_follow_a_rendition_track_in_a_sibling_broadcast() {
 			.unwrap();
 		let mut media = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		media
 			.write(moq_mux::container::Frame {
@@ -4272,16 +4302,15 @@ async fn media_consumers_follow_a_rendition_track_in_a_sibling_broadcast() {
 	source.close().unwrap();
 }
 
-/// Announcement filters do not re-root the origin, so relative broadcast references
-/// keep the same meaning as they have on the unfiltered consumer.
+/// An announcement prefix does not re-root the origin, so relative broadcast references
+/// keep the same meaning as they have on the whole consumer.
 #[tokio::test]
 async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
 	let announced = consumer
 		.announced(MoqAnnounceConfig {
-			prefix: "a/".into(),
-			filter: None,
+			prefix: "a".into(),
 			hidden: false,
 		})
 		.unwrap();
@@ -4297,11 +4326,6 @@ async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 		assert!(
 			matches!(prefix.as_str(), "a/pub" | "a/source"),
 			"covered prefix should stay relative to the origin: {prefix}"
-		);
-		assert_eq!(
-			announcement.captures,
-			vec![prefix.strip_prefix("a/").unwrap().to_string()],
-			"the implicit trailing glob captures the suffix beneath the literal prefix"
 		);
 		if prefix == "a/pub" {
 			break await_announced(&consumer, "a/pub").await;
@@ -4323,32 +4347,26 @@ async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 	source.close().unwrap();
 }
 
+/// A prefix lists itself and what lies beneath it, and refuses a wildcard loudly.
 #[tokio::test]
-async fn announced_filters_patterns_and_reports_captures() {
+async fn announced_lists_a_prefix_and_refuses_a_wildcard() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
-	for (filter, captures) in [("*/chat", vec!["alice"]), ("alice/chat", vec![])] {
-		let announced = consumer
-			.announced(MoqAnnounceConfig {
-				prefix: "room".into(),
-				filter: Some(filter.into()),
-				hidden: false,
-			})
-			.unwrap();
+	let announced = consumer
+		.announced(MoqAnnounceConfig {
+			prefix: "room/alice".into(),
+			hidden: false,
+		})
+		.unwrap();
+	let _other = create_announced(&origin, "room/bob/chat");
+	let _chat = create_announced(&origin, "room/alice/chat");
+	assert_eq!(next_announced(&announced).await.prefix, "room/alice/chat");
 
-		// A claim at `room` could serve a match, but its own name is none, so it is not listed.
-		let broad = serve(&origin, "room");
-		let chat = create_announced(&origin, "room/alice/chat");
-		let audio = create_announced(&origin, "room/alice/audio");
-		let update = next_announced(&announced).await;
-
-		assert_eq!(update.prefix, "room/alice/chat");
-		assert_eq!(update.captures, captures);
-
-		chat.close().unwrap();
-		audio.close().unwrap();
-		broad.cancel();
-	}
+	let wildcard = consumer.announced(MoqAnnounceConfig {
+		prefix: "room/*".into(),
+		hidden: false,
+	});
+	assert!(matches!(wildcard, Err(MoqError::InvalidPrefix { .. })));
 }
 
 /// A `.`-named broadcast is listed only when the config opts in or the prefix names it.
@@ -4367,7 +4385,6 @@ async fn announced_hides_dot_paths_unless_asked() {
 		let announced = consumer
 			.announced(MoqAnnounceConfig {
 				prefix: prefix.into(),
-				filter: None,
 				hidden,
 			})
 			.unwrap();
@@ -6116,48 +6133,6 @@ async fn raw_read_frame_keeps_group_across_cancelled_call() {
 			.unwrap()
 			.is_none()
 	);
-}
-
-/// An error on a pending group's first frame is terminal for that group: the
-/// next `read_frame` moves on rather than retrying the dead group.
-#[tokio::test]
-async fn raw_read_frame_drops_aborted_pending_group() {
-	let (_broadcast, mut track, consumer) = streaming_track();
-
-	let first = open_frame(&track, 0, 1);
-	let read = {
-		let consumer = consumer.clone();
-		tokio::spawn(async move { consumer.read_frame().await })
-	};
-	wait_group_acquired(first.group().demand()).await;
-	first.abort(moq_net::Error::App(409)).unwrap();
-
-	let err = kio::clock::timeout(TIMEOUT, read)
-		.await
-		.expect("timed out waiting for the aborted group")
-		.expect("read task panicked");
-	match err {
-		Err(MoqError::Protocol { details: protocol }) => {
-			assert_eq!(protocol.scope, crate::error::MoqErrorScope::Stream);
-			assert_eq!(protocol.code, 64 + 409);
-			assert_eq!(protocol.kind, crate::error::MoqProtocolKind::App);
-		}
-		Err(other) => panic!("expected Protocol App(409), got {other:?}"),
-		Ok(Some(_)) => panic!("aborted group returned a frame"),
-		Ok(None) => panic!("aborted group returned EOF"),
-	}
-
-	let payload = b"next".to_vec();
-	track
-		.write_frame(moq_net::Timestamp::from_millis(4).unwrap(), payload.clone())
-		.unwrap();
-	let frame = kio::clock::timeout(TIMEOUT, consumer.read_frame())
-		.await
-		.expect("timed out reading the group after an aborted pending group")
-		.unwrap()
-		.expect("an aborted pending group must not block later groups");
-	assert_eq!(frame.payload, payload);
-	assert_eq!(micros(frame.timestamp), 4_000);
 }
 
 /// `next_group` and `read_frame` share one ordered cursor. A cancelled

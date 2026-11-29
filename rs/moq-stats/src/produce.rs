@@ -33,7 +33,7 @@ pub struct Config {
 	/// advertised path is `<prefix>/node/<node>` (or `<prefix>/node` when
 	/// `node` is unset), announced under a fresh [`Identity`](moq_net::Identity) each time. Also the
 	/// registry's exclude prefix, so serving a stats broadcast doesn't generate
-	/// more stats.
+	/// more stats; [`Producer::new`] panics if it holds a `*`, which a prefix refuses.
 	pub prefix: Path,
 	/// Node suffix that disambiguates broadcasts from different relays sharing a
 	/// cluster origin. Set this on every node in multi-relay deployments. May be
@@ -182,11 +182,11 @@ impl Producer {
 	/// so the caller decides what a panic in it ends. With no origin the producer
 	/// is a no-op: its registry is disabled and the publisher returns at once.
 	///
-	/// # Panics
-	///
-	/// If `config.interval` is zero.
-	pub fn new(config: Config) -> (Self, Publisher) {
-		assert!(!config.interval.is_zero(), "publish interval must be non-zero");
+	/// Returns [`Error::ZeroInterval`](crate::Error::ZeroInterval) if `config.interval` is zero.
+	pub fn new(config: Config) -> crate::Result<(Self, Publisher)> {
+		if config.interval.is_zero() {
+			return Err(crate::Error::ZeroInterval);
+		}
 		let Config {
 			origin,
 			prefix,
@@ -206,11 +206,12 @@ impl Producer {
 				registry: Registry::disabled(),
 				_keepalive: None,
 			};
-			return (producer, Publisher(Run::Done));
+			return Ok((producer, Publisher(Run::Done)));
 		};
 
-		// The prefix is a literal path, so its subtree claim cannot fail.
-		let exclude = moq_net::Pattern::subtree(prefix.as_str()).expect("the stats prefix is a literal path");
+		// A grant prefix refuses a `*` until the pattern spelling of grants is gone; no stats
+		// prefix holds one.
+		let exclude: moq_net::Prefix = prefix.as_str().parse().expect("the stats prefix holds no `*`");
 		let mut registry = moq_net::stats::Config::new().with_exclude(exclude.clone());
 		if roots {
 			// Where a relay mounts each root's view: a read there counts as no root's traffic.
@@ -237,7 +238,7 @@ impl Producer {
 			registry,
 			_keepalive: Some(keepalive),
 		};
-		(producer, publisher)
+		Ok((producer, publisher))
 	}
 
 	/// The registry this producer drains. Hand sessions tier-scoped handles via
@@ -1616,7 +1617,8 @@ fn advertised_path(prefix: &Path, node: Option<&Path>) -> Result<Path, moq_net::
 
 /// Run a test producer's publisher on the ambient runtime.
 #[cfg(test)]
-pub(crate) fn spawned((producer, publisher): (Producer, Publisher)) -> Producer {
+pub(crate) fn spawned(built: crate::Result<(Producer, Publisher)>) -> Producer {
+	let (producer, publisher) = built.expect("a valid test config");
 	tokio::spawn(publisher.run());
 	producer
 }
@@ -1707,9 +1709,9 @@ mod tests {
 	}
 
 	#[test]
-	#[should_panic(expected = "interval must be non-zero")]
 	fn a_zero_interval_is_refused() {
-		let _ = Producer::new(Config::new().with_interval(Duration::ZERO));
+		let built = Producer::new(Config::new().with_interval(Duration::ZERO));
+		assert!(matches!(built, Err(crate::Error::ZeroInterval)));
 	}
 
 	/// A group closed because the next one starts ends where that one begins, so a
@@ -2426,7 +2428,8 @@ mod tests {
 			Config::new()
 				.with_origin(origin.clone())
 				.with_node(Path::from_static("sjc")),
-		);
+		)
+		.unwrap();
 		drop(stale);
 
 		let _newer = node_producer(&origin);
@@ -2449,7 +2452,8 @@ mod tests {
 			Config::new()
 				.with_origin(origin.clone())
 				.with_node(Path::from_static("sjc")),
-		);
+		)
+		.unwrap();
 		let task = tokio::spawn(publisher.run());
 		drive_tick().await;
 		let (_, broadcast) = announced(&origin).await;
