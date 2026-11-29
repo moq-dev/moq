@@ -102,8 +102,18 @@ try {
 		const continued: ReturnType<Moq.Track.Ordered["readFrame"]> = ordered.readFrame();
 		track.abort(new Moq.Error.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
 		track = replacement();
+		const requests = track.requests();
 		write(sequence);
 		const future = sequence + 1n;
+		// Turn down every fill: a relay moving its range below the replacement's first group asks
+		// for history the replacement no longer holds, and an unanswered fill holds back the
+		// subscription that asked. The group past the live edge is never one: its fetch waits.
+		const serving = (async () => {
+			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+				assert(fill.start < sequence, `asked to fill ${fill.start}, past the replacement's ${sequence}`);
+				fill.close();
+			}
+		})();
 		const next: Moq.Track.Ordered = subscribe(index + 1, sequence);
 		try {
 			// Explicitly fetch the group past the live edge so this always crosses a bounded
@@ -124,6 +134,9 @@ try {
 		} catch (err) {
 			next.close();
 			throw err;
+		} finally {
+			requests.close();
+			await serving;
 		}
 		ordered.close();
 		ordered = next;
