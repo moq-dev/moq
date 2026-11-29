@@ -4234,24 +4234,31 @@ export class Subscriber {
 	}
 
 	// Whether every key in `[start, end)`, cached or not, is stale under `drift`. Keys between two
-	// groups the track caches or let go of, or a closed reader kept the arrivals of, share a
-	// successor, so a verdict: each such stretch is judged by its newest key, and each group by its
-	// own, never key by key. A group landing late restarts the clock of the keys below it, and an
-	// unstamped one leaves their reach unbounded, so no group above them stands in for their own.
-	// Mirrors the Rust `TrackState::fresh_in`.
+	// groups that bound them, which the track caches or let go of within this reader's window, or a
+	// closed reader kept the arrivals of, share a successor, so a verdict: each such stretch is judged
+	// by its newest key, and each group by its own, never key by key. A group landing late restarts
+	// the clock of the keys below it, and an unstamped one leaves their reach unbounded, so no group
+	// above them stands in for their own. Mirrors the Rust `TrackState::drifted_through`.
 	#allStale(start: bigint, end: bigint, drift: Drift): boolean {
 		if (start >= end) return true;
 		if (!this.#staleAt(end - 1n, drift)) return false;
+		// Group `key` and the keys just below it, which it bounds. A failed group, or one outside the
+		// window, bounds nothing (see #after), so costs no verdict.
+		const stale = (key: bigint) => (key === start || this.#staleAt(key - 1n, drift)) && this.#staleAt(key, drift);
+		if (this.#arrivals) {
+			for (const { key } of this.#arrivals) if (key >= start && key < end && !stale(key)) return false;
+			return true;
+		}
+		const timeline = this.#state.timeline;
+		for (let i = timelineIndex(timeline, start); i < timeline.length && timeline[i].start < end; i++) {
+			const group = timeline[i];
+			if (!hooks.groupFailed(group) && this.#judges(group.start, drift.scope) && !stale(group.start))
+				return false;
+		}
 		const producer = this.#state.producer;
-		const sources = this.#arrivals
-			? [this.#arrivals.map((entry) => ({ start: entry.key }))]
-			: [this.#state.timeline, producer ? departedOf(producer) : []];
-		for (const groups of sources) {
-			for (let i = timelineIndex(groups, start); i < groups.length && groups[i].start < end; i++) {
-				const group = groups[i].start;
-				if (group > start && !this.#staleAt(group - 1n, drift)) return false;
-				if (!this.#staleAt(group, drift)) return false;
-			}
+		const departed = producer ? departedOf(producer) : [];
+		for (let i = timelineIndex(departed, start); i < departed.length && departed[i].start < end; i++) {
+			if (this.#judges(departed[i].start, drift.scope) && !stale(departed[i].start)) return false;
 		}
 		return true;
 	}

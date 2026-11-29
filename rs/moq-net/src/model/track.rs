@@ -2918,11 +2918,18 @@ impl TrackState {
 	/// servable successor's start, so an unstamped successor leaves the reach unbounded
 	/// until it presents its first frame, and so does having no successor in `servable`
 	/// at all. A successor the cache let go of still bounds it (see [`Self::departed_above`]).
-	fn reach(&self, key: u64, servable: &Servable) -> Option<Timestamp> {
+	///
+	/// `successor` finds [`Self::successor`], asked only once the group's own end does not bound it.
+	fn reach<'a>(
+		&'a self,
+		key: u64,
+		servable: &Servable,
+		successor: impl FnOnce() -> Option<&'a Slot>,
+	) -> Option<Timestamp> {
 		if let Some(end) = self.own_end(key) {
 			return Some(end);
 		}
-		let successor = self.successor(key, servable);
+		let successor = successor();
 		if let Some((_, gone)) = self.departed_above(key, servable, successor.map(|slot| slot.group.start)) {
 			return gone.start;
 		}
@@ -3012,8 +3019,9 @@ impl TrackState {
 	/// a group that lands between the two restarts the clock, and an aborted successor
 	/// hands it to the next one. The clock is read only once there is a successor,
 	/// so judging the newest group, the common case, costs no clock read.
-	fn superseded(&self, key: u64, servable: &Servable, budget: Duration) -> bool {
-		let arrival = self.arrival(key, servable);
+	///
+	/// `arrival` is what [`Self::arrival`] finds above `key`.
+	fn superseded(&self, key: u64, servable: &Servable, budget: Duration, arrival: Option<&Slot>) -> bool {
 		if let Some((_, gone)) = self.departed_above(key, servable, arrival.map(|slot| slot.group.start)) {
 			return self.aged(gone.arrived, budget);
 		}
@@ -3151,37 +3159,70 @@ impl TrackState {
 	/// Whether group `key`, cached or not, has a successor a full `budget` behind
 	/// the edge, or one that arrived a full `budget` ago.
 	fn drifted(&self, key: u64, edge: &Edge, budget: Duration) -> bool {
-		if self.superseded(key, &edge.servable, budget) {
+		let arrival = self.arrival(key, &edge.servable);
+		self.drifted_by(key, edge, budget, arrival, || self.successor(key, &edge.servable))
+	}
+
+	/// [`Self::drifted`], given what [`Self::arrival`] finds above `key` and how to find
+	/// [`Self::successor`], so a walk over many keys finds each group above them once.
+	fn drifted_by<'a>(
+		&'a self,
+		key: u64,
+		edge: &Edge,
+		budget: Duration,
+		arrival: Option<&'a Slot>,
+		successor: impl FnOnce() -> Option<&'a Slot>,
+	) -> bool {
+		if self.superseded(key, &edge.servable, budget, arrival) {
 			return true;
 		}
 		self.live_above(key, edge)
-			.is_some_and(|live| live.behind(self.reach(key, &edge.servable), budget))
+			.is_some_and(|live| live.behind(self.reach(key, &edge.servable, successor), budget))
 	}
 
-	/// The lowest key in `keys` that `delivered` lacks and that has not [`Self::drifted`] past
-	/// `budget`, as its own successor judges it, among the keys a group bounds: the last key, and
-	/// each group the track caches or let go of in `keys` or at its end, with the key just below
-	/// it. Every other key shares its successor with the next of those above it, so a verdict.
+	/// Whether every key in `keys` that `delivered` lacks has [`Self::drifted`] past `budget`,
+	/// as its own successor judges it. Keys between two groups the track caches or let go of
+	/// share a successor, so a verdict: it judges the newest key of each gap, and each such group
+	/// in `keys` or at its end with the key just below it, never key by key.
 	///
 	/// A group landing late restarts the clock of the keys below it, and an unstamped one leaves
 	/// their reach unbounded, so no group above them stands in for their own verdict.
-	fn fresh_in(&self, keys: ops::Range<u64>, delivered: &Delivered, edge: &Edge, budget: Duration) -> Option<u64> {
-		let fresh = |groups: &mut dyn Iterator<Item = u64>| {
-			groups
-				.flat_map(|group| [group.checked_sub(1), Some(group)])
-				.flatten()
-				.filter(|key| keys.contains(key) && !delivered.contains(*key))
-				.find(|key| !self.drifted(*key, edge, budget))
-		};
+	///
+	/// Judged lowest first, each group found above a key serves every key below it up to the
+	/// next, so header-only or aborted groups between cost one walk, not one per key.
+	fn drifted_through(&self, keys: ops::Range<u64>, delivered: &Delivered, edge: &Edge, budget: Duration) -> bool {
 		let bounds = keys.start..=keys.end;
-		let last = fresh(&mut keys.end.checked_sub(1).into_iter());
-		let cached = fresh(
-			&mut (self.lookup.range(bounds.clone()))
-				.filter(|(_, slot)| slot.succeeds())
-				.map(|(&key, _)| key),
-		);
-		let departed = fresh(&mut self.departed.range(bounds).map(|(&key, _)| key));
-		last.into_iter().chain(cached).chain(departed).min()
+		let groups = (self.lookup.range(bounds.clone()))
+			.filter(|(_, slot)| slot.succeeds())
+			.map(|(&key, _)| key)
+			.chain(self.departed.range(bounds).map(|(&key, _)| key));
+		let mut judged: Vec<u64> = (delivered.gaps(keys.clone()).map(|gap| gap.end - 1))
+			.chain(groups.flat_map(|group| [group.checked_sub(1), Some(group)]).flatten())
+			.filter(|key| keys.contains(key) && !delivered.contains(*key))
+			.collect();
+		judged.sort_unstable();
+		judged.dedup();
+		// The group each search found above the key it was asked from, which holds for any key
+		// from there up to just below that group.
+		type Found<'a> = Option<(u64, Option<&'a Slot>)>;
+		fn above<'a>(found: &mut Found<'a>, key: u64, find: impl FnOnce() -> Option<&'a Slot>) -> Option<&'a Slot> {
+			match *found {
+				Some((from, slot)) if from <= key && slot.is_none_or(|slot| key < slot.group.start) => slot,
+				_ => {
+					let slot = find();
+					*found = Some((key, slot));
+					slot
+				}
+			}
+		}
+		let (mut arrivals, mut successors): (Found, Found) = (None, None);
+		judged.into_iter().all(|key| {
+			let arrival = above(&mut arrivals, key, || self.arrival(key, &edge.servable));
+			let successors = &mut successors;
+			self.drifted_by(key, edge, budget, arrival, || {
+				above(successors, key, || self.successor(key, &edge.servable))
+			})
+		})
 	}
 
 	/// The edge that could convict group `key`: above it, and still holding the
@@ -12416,11 +12457,9 @@ impl Cursor {
 			if until <= delivered.floor() {
 				break;
 			}
-			// Unless a key below a group landing in between is fresh by that group: keep its gap.
-			if let Some(fresh) = state.fresh_in(delivered.floor()..until, delivered, &edge, budget) {
-				if let Some(run) = delivered.last_before(fresh) {
-					delivered.fold_below(run, judged);
-				}
+			// Unless a key below a group landing in between is fresh by that group: then every
+			// key sharing its successor stays owed, whichever runs lie between, so the batch waits.
+			if !state.drifted_through(delivered.floor()..until, delivered, &edge, budget) {
 				break;
 			}
 			delivered.fold_below(until, judged);
@@ -36917,6 +36956,52 @@ mod test {
 		assert!(!subscriber.record().delivered.contains(29), "29 is still owed");
 		write_group(&producer, 29);
 		assert_eq!(drain_groups(&mut subscriber), [29]);
+	}
+
+	/// A late group the cache let go of bounds every key below it down to the next group,
+	/// across the runs of aborted groups between, even with the key just below it handed out:
+	/// a fold that finds one of them fresh keeps them all.
+	#[test]
+	fn a_reader_keeps_every_key_a_departed_late_group_bounds() {
+		let budget = Duration::from_millis(200);
+		let producer = track_producer("test", None);
+		producer.received();
+		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+		let mut groups: Vec<group::Producer> = [0, 10, 20, 40]
+			.into_iter()
+			.map(|key| producer.create_group(group::Info { start: key }).unwrap())
+			.collect();
+		for group in &mut groups {
+			group.write_frame(Timestamp::unscaled(group.start), &b"x"[..]).unwrap();
+		}
+		assert_eq!(drain_groups(&mut subscriber), [40, 20, 10, 0]);
+		for group in groups.drain(1..3) {
+			group.abort(Error::Cancel).unwrap();
+		}
+		elapse(&producer, budget * 3 / 4);
+		let mut below = producer.create_group(group::Info { start: 12 }).unwrap();
+		below.write_frame(Timestamp::unscaled(12), &b"x"[..]).unwrap();
+		producer
+			.create_group(group::Info { start: 13 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert_eq!(drain_groups(&mut subscriber), [13, 12]);
+		below.abort(Error::Cancel).unwrap();
+		evict(&producer, 13);
+		elapse(&producer, budget / 4);
+		producer
+			.create_group(group::Info { start: 50 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert_eq!(drain_groups(&mut subscriber), [50]);
+		for key in [9, 11] {
+			assert!(
+				!subscriber.record().delivered.contains(key),
+				"{key} is fresh by 13's arrival"
+			);
+		}
 	}
 
 	/// What a reader's budget fold writes off, over random groups landing in any order (stamped,
