@@ -684,7 +684,7 @@ Call `pool.gc(now, &waiter)`, and call it again when the waiter wakes, since a p
 ### A replacement track owns its start sequence (#5068)
 
 `append_group` and `append_datagram` on a track that replaces an earlier producer of the same name return `Error::Duplicate` instead of continuing past the earlier producer's sequence.
-Pick the start yourself with `create_group(timestamp, payload)`, which keys the group at its first frame, or publish a new broadcast.
+Pick the start sequence yourself with `create_group(group::Info { sequence })`, or publish a new broadcast.
 
 ### Announcements are `Start`, `Update`, `End`, and `Restart` events
 

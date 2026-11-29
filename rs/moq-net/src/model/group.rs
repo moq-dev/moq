@@ -304,9 +304,10 @@ pub(super) struct GroupState {
 	// How far readers got, which each frame entering the log is measured against.
 	pace: Arc<Pace>,
 
-	// The highest timestamp among the frames shed from the front, which a stream resumed past
-	// them still raises a lower frame to (see [`Consumer::highest_below`]).
-	shed_high: Option<Timestamp>,
+	// The highest timestamp among the frames shed from the front, in its track's timescale, which
+	// a stream resumed past them still raises a lower frame to (see [`Consumer::highest_below`]).
+	// Kept as a bare value, as the frames' timestamps hold their track's scale.
+	shed_high: u64,
 }
 
 /// How far a group got toward its end; each step replaces the last.
@@ -1152,10 +1153,7 @@ impl GroupState {
 		while self.held() < end
 			&& let Some(entry) = self.front.pop_front()
 		{
-			self.shed_high = Some(
-				self.shed_high
-					.map_or(entry.frame.timestamp, |high| high.later(entry.frame.timestamp)),
-			);
+			self.shed_high = self.shed_high.max(entry.frame.timestamp.value());
 			freed += self.unhold(&entry);
 		}
 		// An adopted head's slots were billed by capacity, so the emptied deque frees them.
@@ -1167,10 +1165,7 @@ impl GroupState {
 		if base < end {
 			let (mut charged, mut payload, mut fields, mut shed) = (0, 0, 0, 0);
 			for entry in (base..end).map(|index| self.log.get(index as u64).expect("committed below the end")) {
-				self.shed_high = Some(
-					self.shed_high
-						.map_or(entry.frame.timestamp, |high| high.later(entry.frame.timestamp)),
-				);
+				self.shed_high = self.shed_high.max(entry.frame.timestamp.value());
 				shed = entry.end;
 				charged += self.entry_bytes(entry);
 				payload += entry.frame.payload.len() as u64;
@@ -4697,7 +4692,12 @@ impl Consumer {
 	pub(crate) fn highest_below(&self, index: u64) -> Option<Timestamp> {
 		let index = usize::try_from(index).ok()?;
 		let state = self.cursor.state.read();
-		let shed = state.shed_high.filter(|_| state.held() <= index);
+		let shed = (state.held() > state.offset && state.held() <= index)
+			.then(|| match self.timescale() {
+				Some(scale) => Timestamp::new(state.shed_high, scale).ok(),
+				None => Some(Timestamp::unscaled(state.shed_high)),
+			})
+			.flatten();
 		(state.entries(0, index).map(|entry| entry.frame.timestamp))
 			.chain(shed)
 			.reduce(Timestamp::later)
