@@ -502,16 +502,19 @@ fn read_uni(pair: &mut Pair, server_ch: ConnectionHandle, accepted: &mut Option<
 	read
 }
 
-/// On a round trip longer than half a `soft`, the next probe always leaves before the last one's
-/// ACK returns, and each pushes the PTO back, so only an ACK of a probe can reveal a lost stream
-/// packet sent before them
-#[test]
-fn probe_ack_detects_a_loss_the_pto_never_reaches() {
-	let _guard = subscribe();
-	let (mut pair, client_ch, server_ch) = connect();
+/// Whether a write lost just before the client goes quiet arrives, on a path with one-way
+/// `latency`, under a keep-alive with this `soft`. On a round trip longer than half a `soft`, the
+/// next probe always leaves before the last one's ACK returns, and each pushes the PTO back, so
+/// only an ACK of a probe can reveal the loss.
+fn lost_write_arrives(latency: Duration, soft: Duration) -> bool {
+	let mut pair = Pair::default();
+	let (client_ch, server_ch) = pair.connect();
+	let now = pair.time;
+	pair.client_conn_mut(client_ch)
+		.set_keep_alive(now, KeepAlive::new(soft, HARD))
+		.unwrap();
 	pair.drive();
-	// A 2 s round trip, twice the time between probes.
-	pair.latency = Duration::from_millis(1000);
+	pair.latency = latency;
 	let s = pair
 		.client_streams(client_ch)
 		.open(Dir::Uni, Default::default())
@@ -550,7 +553,25 @@ fn probe_ack_detects_a_loss_the_pto_never_reaches() {
 	run(&mut pair, end, |pair, _| {
 		read += read_uni(pair, server_ch, &mut accepted)
 	});
-	assert_eq!(read, written, "the lost write never arrived");
+	read == written
+}
+
+/// A 2 s round trip, twice the time between probes: the ACKs cover probes still tracked
+#[test]
+fn probe_ack_detects_a_loss_the_pto_never_reaches() {
+	let _guard = subscribe();
+	assert!(lost_write_arrives(Duration::from_millis(1000), SOFT));
+}
+
+/// A 600 ms round trip against a probe every 10 ms: probes roll out of the sent history before
+/// their ACKs return, and an ACK of only forgotten ones still reveals the loss
+#[test]
+fn forgotten_probe_ack_detects_a_loss() {
+	let _guard = subscribe();
+	assert!(lost_write_arrives(
+		Duration::from_millis(300),
+		Duration::from_millis(20)
+	));
 }
 
 /// Starting a keep-alive on a peer already unheard for `soft` reports it stale at once, as JS does,

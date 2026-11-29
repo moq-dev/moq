@@ -2123,6 +2123,13 @@ impl Connection {
 		}
 
 		if newly_acked.is_empty() {
+			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
+			// can reveal a loss: when `soft` is short against the round trip, probes roll out of the
+			// sent history before their ACKs return, while each new one pushes the PTO back.
+			if new_largest {
+				self.detect_lost_packets(now, space, true);
+				self.set_loss_detection_timer(now);
+			}
 			return Ok(());
 		}
 
