@@ -5,7 +5,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Time, Track } from "@moq/net";
 import { Effect } from "@moq/signals";
-import { CatalogProducer } from "./catalog.ts";
+import { CatalogProducer, serveCatalog } from "./catalog.ts";
 
 test("catalog producer seeds subscribers and fans out edits", async () => {
 	const catalog = new CatalogProducer();
@@ -17,7 +17,7 @@ test("catalog producer seeds subscribers and fans out edits", async () => {
 
 	const effect = new Effect();
 	const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-	catalog.serve(track, effect);
+	serveCatalog(catalog, track, effect);
 	const consumer = new Json.Snapshot.Consumer<Catalog.Root>({ track });
 
 	// A new subscriber is seeded with the current catalog.
@@ -57,7 +57,7 @@ test("catalog producer computes each entry version from the fields it uses", asy
 	const catalog = new CatalogProducer();
 	const effect = new Effect();
 	const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-	catalog.serve(track, effect);
+	serveCatalog(catalog, track, effect);
 	const consumer = new Json.Snapshot.Consumer<Catalog.Root>({ track });
 	const video = { codec: "avc1.64001f", container: { kind: "legacy" as const } };
 
@@ -82,7 +82,7 @@ test("catalog producer keeps an unknown container and projection across later ed
 	const catalog = new CatalogProducer();
 	const effect = new Effect();
 	const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-	catalog.serve(track, effect);
+	serveCatalog(catalog, track, effect);
 	const consumer = new Json.Snapshot.Consumer<unknown>({ track });
 	// A kind spelled like the parser's own wrapper tag, the case a re-encode would confuse.
 	const container = { kind: "unknown", magic: 7 };
@@ -115,7 +115,7 @@ test("catalog producer publishes every update as a snapshot group", async () => 
 
 	const effect = new Effect();
 	const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-	catalog.serve(track, effect);
+	serveCatalog(catalog, track, effect);
 	const subscriber = track.subscribe().ordered();
 
 	const first = await subscriber.nextGroup();
@@ -148,7 +148,7 @@ test("catalog producer advertises the page clock from the first snapshot", async
 
 	const effect = new Effect();
 	const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-	catalog.serve(track, effect);
+	serveCatalog(catalog, track, effect);
 	const consumer = new Json.Snapshot.Consumer<Catalog.Root>({ track });
 
 	// Before any rendition: a live-only publisher exposes its clock.
@@ -187,7 +187,7 @@ test("catalog producer omits the clock when the page's wall clock is unset", asy
 
 		const effect = new Effect();
 		const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-		catalog.serve(track, effect);
+		serveCatalog(catalog, track, effect);
 		const subscriber = track.subscribe().ordered();
 		const group = await subscriber.nextGroup();
 		expect(await group?.readJson()).toEqual({ video: { renditions: {} } });
@@ -206,13 +206,13 @@ test("a reconnecting subscriber is seeded with the full current catalog", async 
 
 	// The first subscription drains and ends...
 	const first = new Effect();
-	catalog.serve(new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI }), first);
+	serveCatalog(catalog, new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI }), first);
 	first.close();
 
 	// ...and a fresh subscription still gets the current catalog, not nothing.
 	const effect = new Effect();
 	const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-	catalog.serve(track, effect);
+	serveCatalog(catalog, track, effect);
 	const seeded = (await new Json.Snapshot.Consumer<Catalog.Root>({ track }).latest())?.value;
 	expect(seeded?.video).toEqual({ renditions: {} });
 	expect(seeded?.scte35).toEqual({ splices: [] });
@@ -384,7 +384,7 @@ describe("estimate publication window", () => {
 		const effect = new Effect();
 		scopes.push(effect);
 		const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-		producer.serve(track, effect);
+		serveCatalog(producer, track, effect);
 		const consumer = new Json.Snapshot.Consumer<Catalog.Root>({ track });
 		const estimate = (jitter: number) =>
 			producer.mutate((catalog) => {
@@ -473,7 +473,7 @@ describe("estimate publication window", () => {
 		const again = new Effect();
 		scopes.push(again);
 		const track = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-		producer.serve(track, again);
+		serveCatalog(producer, track, again);
 		const reader = new Json.Snapshot.Consumer<Catalog.Root>({ track });
 		await reader.latest();
 		estimate(3);

@@ -261,8 +261,10 @@ async fn spawn_ws_relay_with(
 		.copied()
 		.chain(["moq-lite-07-wip".parse().unwrap()])
 		.collect();
-	let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
+	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 		.with_listen(&listen)
+		.expect("valid listen config")
+		.build()
 		.bind()
 		.expect("bind web listener");
 	let port = web.addrs().http.expect("HTTP listener is configured").port();
@@ -1890,9 +1892,9 @@ async fn a_relay_without_an_auth_source_is_decided_by_the_embedder() {
 }
 
 /// A relay deciding admissions in process, listening on TCP with `timeout` as its
-/// handshake deadline, and a client connecting to it.
+/// handshake deadline (`None` for none), and a client connecting to it.
 async fn connect_through_embedded_admission(
-	timeout: Duration,
+	timeout: Option<Duration>,
 ) -> (
 	Relay,
 	auth::Admissions,
@@ -1917,7 +1919,7 @@ async fn connect_through_embedded_admission(
 async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 	let clock = crate::manual();
 	let deadline = Duration::from_secs(1);
-	let (relay, mut admissions, connecting) = connect_through_embedded_admission(deadline).await;
+	let (relay, mut admissions, connecting) = connect_through_embedded_admission(Some(deadline)).await;
 	let trigger = relay.shutdown_trigger().clone();
 	let running = tokio::spawn(relay.run());
 	let admission = admissions.next().await.expect("the admission is asked");
@@ -1953,7 +1955,7 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 #[tokio::test]
 async fn a_late_decision_within_the_deadline_admits() {
 	let wait = Duration::from_secs(11);
-	for timeout in [Duration::from_secs(30), Duration::ZERO] {
+	for timeout in [Some(Duration::from_secs(30)), None] {
 		let (relay, mut admissions, connecting) = connect_through_embedded_admission(timeout).await;
 		let trigger = relay.shutdown_trigger().clone();
 		let running = tokio::spawn(relay.run());

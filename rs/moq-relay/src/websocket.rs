@@ -60,7 +60,7 @@ pub(crate) async fn serve_ws(
 	options.link.alpn = Some(protocol.clone());
 	options.link.server_name = server_name.map(|Extension(ServerName(name))| name);
 	options.identity = mtls.map(|Extension(MtlsPeer(identity))| identity);
-	options.socket_stats = socket_stats.map(|Extension(stats)| stats.0);
+	options.socket = socket_stats.map(|Extension(stats)| stats.0);
 	options.quic = state.quic.clone();
 
 	let upgrade = hyper::upgrade::on(&mut request);

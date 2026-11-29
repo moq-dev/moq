@@ -796,7 +796,7 @@ test("a selected camera stays announced while real capture is reopening", async 
 		await publication.evaluate(({ publish }) => {
 			publish.remove();
 		});
-		await page.waitForFunction(({ publish }) => publish.broadcast.net.peek() === undefined, publication);
+		await page.waitForFunction(({ publish }) => publish.broadcast.out.active.peek() === undefined, publication);
 	} finally {
 		await browser.close();
 		await server.close();

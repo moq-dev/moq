@@ -11,6 +11,7 @@ export class Computed<T> implements Getter<T | undefined> {
 	close(): void;
 	peek(): T | undefined;
 	subscribe(fn: Subscriber<T | undefined>): Dispose;
+	watch(fn: Subscriber<T | undefined>): Dispose;
 }
 
 export class Derived<const S extends readonly Getter<unknown>[], T> implements Getter<T> {
@@ -20,6 +21,7 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 	changed(fn: Subscriber<T>): Dispose;
 	peek(): T;
 	subscribe(fn: Subscriber<T>): Dispose;
+	watch(fn: Subscriber<T>): Dispose;
 }
 
 export type Dispose = () => void;
@@ -61,6 +63,7 @@ export interface Getter<T> {
 	changed(fn: Subscriber<T>): Dispose;
 	peek(): T;
 	subscribe(fn: Subscriber<T>): Dispose;
+	watch(fn: Subscriber<T>): Dispose;
 }
 
 export type GetterInit<T> = T | Getter<T>;
@@ -80,6 +83,7 @@ export class Once<T> implements GetPromise<T> {
 	set(value: T): void;
 	subscribe(fn: (value: T | undefined) => void): Dispose;
 	then<R1 = T, R2 = never>(onFulfilled?: ((value: T) => R1 | PromiseLike<R1>) | null, onRejected?: ((reason: unknown) => R2 | PromiseLike<R2>) | null): PromiseLike<R1 | R2>;
+	watch(fn: (value: T | undefined) => void): Dispose;
 }
 
 export type Readonlys<T extends SignalMap> = { readonly [K in keyof T]: Getter<GetterType<T[K]>> };

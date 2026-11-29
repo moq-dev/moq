@@ -750,12 +750,6 @@ jobs:
       contents: read
       id-token: write
 
-  release-kt-lib:
-    name: Release Kotlin lib
-    uses: ./.github/workflows/release-kt-lib.yml
-    permissions:
-      contents: read
-
   release-py-ffi:
     name: Release Py FFI
     uses: ./.github/workflows/release-py-ffi.yml
@@ -775,11 +769,12 @@ jobs:
   release-shared-ffi:
     name: Release FFI
     uses: ./.github/workflows/release-shared-ffi.yml
-    # The coordinator's Dart job declares id-token for pub.dev; a caller grants every
-    # permission a nested job declares, used or not.
+    # The coordinator's Dart job declares id-token for pub.dev, and its Kotlin jobs
+    # actions: read; a caller grants every permission a nested job declares, used or not.
     permissions:
       contents: write
       id-token: write
+      actions: read
 
   release-libmoq:
     name: libmoq

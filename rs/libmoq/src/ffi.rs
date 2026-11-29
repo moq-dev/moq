@@ -6,7 +6,7 @@ use std::{
 
 use url::Url;
 
-use crate::{Error, Id, moq_protocol_error};
+use crate::{Error, Id, moq_protocol_error, moq_retry};
 
 /// A callback receiving a positive handle/value, zero on clean completion, or a negative error.
 ///
@@ -501,6 +501,7 @@ impl ReturnCode for Id {
 struct LastError {
 	message: CString,
 	protocol: Option<moq_protocol_error>,
+	retry: moq_retry,
 }
 
 thread_local! {
@@ -522,16 +523,15 @@ fn record_error<C: ReturnCode>(ret: &C) {
 }
 
 fn record(err: &Error) {
-	// CString::new fails only on an interior NUL, which our messages never
-	// contain; skip storing rather than truncating if it ever happens.
-	if let Ok(msg) = CString::new(err.to_string()) {
-		LAST_ERROR.with(|cell| {
-			*cell.borrow_mut() = Some(LastError {
-				message: msg,
-				protocol: err.protocol(),
-			});
+	// A message can quote peer input holding a NUL; escape it so the record always lands.
+	let message = CString::new(err.to_string().replace('\0', "\\0")).expect("NULs escaped");
+	LAST_ERROR.with(|cell| {
+		*cell.borrow_mut() = Some(LastError {
+			message,
+			protocol: err.protocol(),
+			retry: err.retry(),
 		});
-	}
+	});
 }
 
 /// Pointer to this thread's last error message, or null if none was recorded.
@@ -556,6 +556,11 @@ pub fn last_protocol(out: &mut moq_protocol_error) -> bool {
 		}
 		None => false,
 	})
+}
+
+/// This thread's last error's retry verdict, or None if no error was recorded.
+pub fn last_retry() -> Option<moq_retry> {
+	LAST_ERROR.with(|cell| cell.borrow().as_ref().map(|err| err.retry))
 }
 
 /// Parse an i32 handle into an Id.

@@ -128,7 +128,7 @@ impl Args {
 				let token = read_token(&token)?;
 				let payload = key.verify(&token)?;
 
-				println!("{payload:#?}");
+				println!("{}", serde_json::to_string_pretty(&claims_json(&payload))?);
 			}
 
 			Command::Sessions(filter) => filter.get("/sessions").await?,
@@ -398,7 +398,8 @@ pub struct Serve {
 	#[serde(skip)]
 	file: Option<PathBuf>,
 
-	/// Where to answer: a socket address, or `unix:<path>` for a unix socket.
+	/// Where to answer: a socket address, or a `unix:///path` URL for a unix socket, the
+	/// same URL a relay's `--auth-url` names it by.
 	#[usage(long, default = "127.0.0.1:4440", setting = "listen")]
 	listen: String,
 
@@ -450,7 +451,7 @@ pub struct Serve {
 
 	#[usage(flatten)]
 	#[serde(default)]
-	limit: SessionLimits,
+	limits: SessionLimits,
 }
 
 /// What an anonymous session may do.
@@ -503,14 +504,38 @@ struct MtlsRules {
 #[serde(deny_unknown_fields, default)]
 struct SessionLimits {
 	/// The most live sessions presenting one token. Needs `--revalidate`.
-	#[usage(name = "limit-token", long = "limit-token", setting = "limit.token")]
+	#[usage(name = "limits-token", long = "limits-token", setting = "limits.token")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	token: Option<usize>,
 
 	/// The most live sessions from one remote address. Needs `--revalidate`.
-	#[usage(name = "limit-remote", long = "limit-remote", setting = "limit.remote")]
+	#[usage(name = "limits-remote", long = "limits-remote", setting = "limits.remote")]
 	#[serde(skip_serializing_if = "Option::is_none")]
 	remote: Option<usize>,
+
+	/// The released spelling of [`Self::token`].
+	#[usage(name = "limit-token", long = "limit-token", hide = true)]
+	#[serde(skip)]
+	legacy_token: Option<usize>,
+
+	/// The released spelling of [`Self::remote`].
+	#[usage(name = "limit-remote", long = "limit-remote", hide = true)]
+	#[serde(skip)]
+	legacy_remote: Option<usize>,
+}
+
+impl SessionLimits {
+	/// The released spellings in use, each paired with what replaced it.
+	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
+		let mut found = moq_tokio::cli::Deprecated::default();
+		if self.legacy_token.is_some() {
+			found.flag("--limit-token", None, "--limits-token");
+		}
+		if self.legacy_remote.is_some() {
+			found.flag("--limit-remote", None, "--limits-remote");
+		}
+		found
+	}
 }
 
 /// Every setting `moq auth serve` merges from its file, declared for the merge's registry.
@@ -541,7 +566,7 @@ struct ServeSettings {
 	#[usage(cli("--expires"))]
 	expires: Option<String>,
 	#[usage(flatten)]
-	limit: LimitSettings,
+	limits: LimitSettings,
 }
 
 #[allow(
@@ -577,17 +602,19 @@ struct MtlsSettings {
 	reason = "declares the settings for the usage registry; nothing reads the fields"
 )]
 #[derive(usage_rs::Config)]
-#[usage(prefix = "limit")]
+#[usage(prefix = "limits")]
 struct LimitSettings {
-	#[usage(cli("--limit-token"))]
+	#[usage(cli("--limits-token"))]
 	token: Option<u64>,
-	#[usage(cli("--limit-remote"))]
+	#[usage(cli("--limits-remote"))]
 	remote: Option<u64>,
 }
 
 impl Serve {
 	/// These flags over the settings in [`file`](Self::file), read from disk now.
 	fn merged(&self, cli: &usage_rs::config::CliLayer, env: &usage_rs::config::EnvLayer) -> anyhow::Result<Self> {
+		let deprecated = self.limits.deprecated();
+		anyhow::ensure!(deprecated.is_empty(), "{deprecated}");
 		let value = self
 			.file
 			.as_ref()
@@ -623,9 +650,9 @@ impl Serve {
 		}
 		// Only a re-check tells the session table a slot is still live; without one,
 		// a relay that died without an `end` would hold its slots forever.
-		if (self.limit.token.is_some() || self.limit.remote.is_some()) && revalidate.is_none() {
+		if (self.limits.token.is_some() || self.limits.remote.is_some()) && revalidate.is_none() {
 			anyhow::bail!(
-				"--limit-token and --limit-remote need --revalidate, which ages out the slots of dead relays"
+				"--limits-token and --limits-remote need --revalidate, which ages out the slots of dead relays"
 			);
 		}
 		let mtls = &self.mtls;
@@ -658,26 +685,31 @@ impl Serve {
 		policy.tier = self.tier.clone();
 		policy.revalidate = revalidate;
 		policy.expires = expires;
-		policy.limits.token = self.limit.token;
-		policy.limits.remote = self.limit.remote;
+		policy.limits.token = self.limits.token;
+		policy.limits.remote = self.limits.remote;
 		Ok(policy)
 	}
 
 	/// Where to listen, refusing a non-loopback address without `--listen-secret`.
 	fn listener(&self) -> anyhow::Result<Listen> {
-		if let Some(path) = self.listen.strip_prefix("unix:") {
+		if self.listen.starts_with("unix:") {
+			// Parsed as a relay parses its `--auth-url`, so one string names the socket on both sides.
+			let path = url::Url::parse(&self.listen)
+				.ok()
+				.and_then(|url| url.to_file_path().ok())
+				.with_context(|| format!("--listen expects unix:///absolute/path, got {}", self.listen))?;
 			// A unix URL carries no userinfo for a client to send the secret from.
 			if self.listen_secret.is_some() {
 				anyhow::bail!(
 					"--listen-secret guards a TCP listener; a unix socket is guarded by its file permissions"
 				);
 			}
-			return Ok(Listen::Unix(path.into()));
+			return Ok(Listen::Unix(path));
 		}
 		let addr: SocketAddr = self
 			.listen
 			.parse()
-			.with_context(|| format!("--listen expects a socket address or unix:<path>, got {}", self.listen))?;
+			.with_context(|| format!("--listen expects a socket address or unix:///path, got {}", self.listen))?;
 		if !addr.ip().is_loopback() && self.listen_secret.is_none() {
 			anyhow::bail!(
 				"--listen {addr} is not a loopback address; pass --listen-secret, so only relays can record sessions and fill the session limits"
@@ -863,6 +895,41 @@ impl std::str::FromStr for UnixTimestamp {
 	}
 }
 
+/// The claims as `js/auth`'s `verify` writes them: the library's field names (`expires`, not
+/// the wire's `exp`), each role as its prefixes, or `{"path", "rate"}` when capped, and the
+/// times as unix seconds.
+fn claims_json(claims: &moq_auth::Claims) -> serde_json::Value {
+	let access = |access: &moq_auth::Access| {
+		let path: Vec<&str> = access.path.iter().map(Prefix::as_str).collect();
+		match access.rate {
+			None => serde_json::json!(path),
+			Some(rate) => serde_json::json!({ "path": path, "rate": rate }),
+		}
+	};
+	let seconds = |wall: kio::clock::Wall| wall.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_secs();
+
+	let mut out = serde_json::Map::new();
+	out.insert("root".into(), claims.root.clone().into());
+	for (name, role) in [("publish", &claims.publish), ("subscribe", &claims.subscribe)] {
+		if !role.path.is_empty() || role.rate.is_some() {
+			out.insert(name.into(), access(role));
+		}
+	}
+	for (name, wall) in [
+		("expires", claims.expires),
+		("issued", claims.issued),
+		("notBefore", claims.not_before),
+	] {
+		if let Some(wall) = wall {
+			out.insert(name.into(), seconds(wall).into());
+		}
+	}
+	if let Some(id) = &claims.id {
+		out.insert("id".into(), id.encode().into());
+	}
+	out.into()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -913,6 +980,29 @@ mod tests {
 			Command::Serve(serve) => serve,
 			other => panic!("expected serve, got {other:?}"),
 		}
+	}
+
+	/// `verify` writes what `js/auth` writes for the same token: library names and prefixes,
+	/// not the wire's `exp` and subtree patterns.
+	#[test]
+	fn claims_json_matches_js_auth() {
+		let claims = moq_auth::Claims::default()
+			.with_root("compat")
+			.with_publish(["video".parse().unwrap()])
+			.with_publish_rate(moq_auth::Rate::from_bps(1_000_000).unwrap())
+			.with_subscribe(["".parse().unwrap()])
+			.with_expires(kio::clock::Wall::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000))
+			.with_id(moq_auth::TokenId::decode("abc").unwrap());
+		assert_eq!(
+			claims_json(&claims),
+			serde_json::json!({
+				"root": "compat",
+				"publish": { "path": ["video"], "rate": 1_000_000 },
+				"subscribe": [""],
+				"expires": 1_800_000_000u64,
+				"id": "abc",
+			})
+		);
 	}
 
 	#[test]
@@ -969,6 +1059,21 @@ mod tests {
 		}
 	}
 
+	/// The released `--limit-*` spellings name their `--limits-*` replacement instead of
+	/// starting a server without the limits.
+	#[test]
+	fn released_limit_flags_name_their_replacement() {
+		for (old, new) in [
+			("--limit-token", "--limits-token"),
+			("--limit-remote", "--limits-remote"),
+		] {
+			let Err(err) = merged(&["moq", "auth", "serve", old, "3"]) else {
+				panic!("{old} must not start a server");
+			};
+			assert!(err.to_string().contains(&format!("{old} -> {new}")), "{err}");
+		}
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn a_non_utf8_path_merges_without_a_file() {
@@ -1003,22 +1108,38 @@ mod tests {
 		assert!(
 			matches!(serve(&["moq", "auth", "serve"]).listener(), Ok(Listen::Tcp(addr)) if addr.ip().is_loopback())
 		);
-		assert!(matches!(
-			serve(&["moq", "auth", "serve", "--listen", "unix:/run/moq-auth.sock"]).listener(),
-			Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
-		));
-		let err = serve(&[
-			"moq",
-			"auth",
-			"serve",
-			"--listen",
-			"unix:/run/moq-auth.sock",
-			"--listen-secret",
-			"secret.txt",
-		])
-		.listener()
-		.unwrap_err();
-		assert!(err.to_string().contains("unix socket"), "{err}");
+		// A Windows file URL needs a drive letter, so only unix paths resolve these.
+		#[cfg(unix)]
+		{
+			assert!(matches!(
+				serve(&["moq", "auth", "serve", "--listen", "unix:///run/moq-auth.sock"]).listener(),
+				Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
+			));
+			// The released spelling is the same URL.
+			assert!(matches!(
+				serve(&["moq", "auth", "serve", "--listen", "unix:/run/moq-auth.sock"]).listener(),
+				Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
+			));
+			let err = serve(&[
+				"moq",
+				"auth",
+				"serve",
+				"--listen",
+				"unix:///run/moq-auth.sock",
+				"--listen-secret",
+				"secret.txt",
+			])
+			.listener()
+			.unwrap_err();
+			assert!(err.to_string().contains("unix socket"), "{err}");
+		}
+		// A relay could not reach a relative path or a host, so neither listens.
+		for listen in ["unix:moq-auth.sock", "unix://host/moq-auth.sock"] {
+			let err = serve(&["moq", "auth", "serve", "--listen", listen])
+				.listener()
+				.unwrap_err();
+			assert!(err.to_string().contains("unix:///absolute/path"), "{listen}: {err}");
+		}
 		assert!(
 			serve(&["moq", "auth", "serve", "--listen", "nowhere"])
 				.listener()
@@ -1048,9 +1169,9 @@ mod tests {
 			"30s",
 			"--expires",
 			"2h",
-			"--limit-token",
+			"--limits-token",
 			"3",
-			"--limit-remote",
+			"--limits-remote",
 			"8",
 		])
 		.policy()
@@ -1085,8 +1206,8 @@ mod tests {
 			// The contract refuses a cadence without a bound.
 			(&["--revalidate", "1m"][..], "--revalidate needs --expires"),
 			// Only a re-check keeps a slot alive.
-			(&["--limit-token", "3"], "need --revalidate"),
-			(&["--limit-remote", "3", "--expires", "1h"], "need --revalidate"),
+			(&["--limits-token", "3"], "need --revalidate"),
+			(&["--limits-remote", "3", "--expires", "1h"], "need --revalidate"),
 			// A peer marking with nothing granted to certificates marks nobody.
 			(&["--mtls-link", "peer"], "--mtls-link needs"),
 		] {

@@ -16,7 +16,7 @@ async fn respond_serves_a_route_rewritten_into_scope() {
 	let server = pair.server();
 	let media = media_uri(&server.router(), "live").await;
 	let mut route = Route::parse(&format!("/tenant{media}")).expect("media route");
-	route.broadcast = route.broadcast.strip_prefix("tenant/").expect("scoped").to_string();
+	route.broadcast = moq_net::Path::new(route.broadcast.as_str().strip_prefix("tenant/").expect("scoped")).unwrap();
 
 	let deadline = kio::clock::now().saturating_add(TIMEOUT);
 	let body = loop {
@@ -58,7 +58,7 @@ async fn a_cursor_records_a_publisher_without_fetch() {
 			.expect("request timed out")
 			.expect("remote broadcast")
 			.unwrap();
-		let (broadcaster, driver) = Broadcaster::new(moq_mux::Source::new(origin, remote), Default::default()).unwrap();
+		let (broadcaster, driver) = Broadcaster::new(moq_mux::Source::new(origin, remote), Default::default());
 		tokio::spawn(driver.run());
 		// Recorded as soon as the catalog lists it with its records, as a recorder does.
 		let mut renditions = broadcaster.renditions();

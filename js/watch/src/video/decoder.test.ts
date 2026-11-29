@@ -740,7 +740,7 @@ for (const kind of ["legacy", "cmaf"] as const) {
 		try {
 			expect(playback.submitted).toEqual([1000, 1100, 1200]);
 			// Rejected payloads were still received, but never counted as frames.
-			expect(playback.decoder.out.stats.peek()).toMatchObject({ frameCount: 3, bytesReceived: 5 });
+			expect(playback.decoder.out.stats.peek()).toMatchObject({ frames: 3, bytes: 5 });
 			// Feedback counts every frame received, under the rendition's ID in the watched catalog.
 			expect(playback.decoder.feedback(Moq.Path.from("watched")).video).toMatchObject({
 				frames: 5,

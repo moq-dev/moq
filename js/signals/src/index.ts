@@ -37,6 +37,33 @@ export interface Getter<T> {
 
 	/** Calls `fn` every time the value changes. */
 	subscribe(fn: Subscriber<T>): Dispose;
+
+	/**
+	 * Calls `fn` with the current value on a microtask, and again every time it changes.
+	 * A {@link Signal} delivers a change before that first call once, as the first call.
+	 */
+	watch(fn: Subscriber<T>): Dispose;
+}
+
+// Implements {@link Getter.watch} over `peek` and `subscribe`. Over a batched source, a change made
+// before the first call is in it and is relayed again by the queued flush: a redundant call is the
+// cheaper failure, as {@link Derived} explains, since telling it apart from a later in-place write
+// takes the source's own batching.
+function watchVia<T>(source: Pick<Getter<T>, "peek" | "subscribe">, fn: Subscriber<T>): Dispose {
+	let initial = true;
+	const dispose = source.subscribe((value) => {
+		initial = false;
+		fn(value);
+	});
+	queueMicrotask(() => {
+		if (!initial) return;
+		initial = false;
+		fn(source.peek());
+	});
+	return () => {
+		initial = false;
+		dispose();
+	};
 }
 
 /** Write side of a signal: replace or transform the current value. */
@@ -318,6 +345,10 @@ class Changed<T> implements GetPromise<Awaited<T>> {
 		});
 	}
 
+	watch(fn: Subscriber<Awaited<T> | undefined>): Dispose {
+		return watchVia(this, fn);
+	}
+
 	#watch(fn: Listener): Dispose {
 		if (this.#result) return noop;
 		this.#listeners.add(fn);
@@ -432,6 +463,11 @@ export class Once<T> implements GetPromise<T> {
 	/** Calls `fn` when it settles (fires at most once). Returns a function to unsubscribe. */
 	subscribe(fn: (value: T | undefined) => void): Dispose {
 		return this.#signal.subscribe(fn);
+	}
+
+	/** Calls `fn` with the current value (`undefined` while pending) on a microtask, and again when it settles. */
+	watch(fn: (value: T | undefined) => void): Dispose {
+		return this.#signal.watch(fn);
 	}
 
 	/** Resolves with the settled value, immediately if it already settled. Never rejects on its own. */
@@ -605,8 +641,9 @@ export function readonlys<T extends SignalMap>(signals: T): Readonlys<T> {
  *
  * A readable is any {@link Getter}: a `Signal`, `Computed`, `Once`, or {@link Derived}
  * from this package (including another copy's branded `Signal`), a {@link readonlys}
- * output, or a foreign adapter with the same three methods. {@link getter} reuses those
- * as-is and wraps any other value in a fresh `Signal`. Shape is the discriminator, not a
+ * output, or a foreign adapter with the same methods. {@link getter} reuses those as-is,
+ * forwards one that lacks `watch` (an older copy's, or an adapter written before it) with
+ * `watch` added, and wraps any other value in a fresh `Signal`. Shape is the discriminator, not a
  * brand: an object whose `peek`, `subscribe`, and `changed` are functions is a readable,
  * including data that happens to carry those three functions. A plain object with a
  * `peek` data field is not.
@@ -615,9 +652,10 @@ export type GetterInit<T> = T | Getter<T>;
 
 /**
  * Builds a read-only {@link Getter} from a {@link GetterInit}: any existing {@link Getter}
- * is reused as-is, and any other value is wrapped in a fresh `Signal`.
+ * is reused as-is, a readable lacking `watch` is forwarded with it added, and any other value
+ * is wrapped in a fresh `Signal`.
  *
- * Does not wrap a readable or subscribe to it. Wrapping would freeze it into a constant;
+ * Never copies a readable or subscribes to it. Copying would freeze it into a constant;
  * a subscription here would leak because nothing owns it. Older copies of this package
  * brand `Signal` but not the readable; those still pass through. Runtime reuse is by
  * duck type: an object whose `peek`, `subscribe`, and `changed` are functions is treated
@@ -636,10 +674,22 @@ export type GetterInit<T> = T | Getter<T>;
  */
 export function getter<T>(value: GetterInit<T>): Getter<T> {
 	if (branded(value, GETTER_BRAND) || branded(value, SIGNAL_BRAND) || getterShaped(value)) {
-		return value as Getter<T>;
+		const readable = value as Getter<T>;
+		return typeof readable.watch === "function" ? readable : withWatch(readable);
 	}
 
 	return new Signal(value as T);
+}
+
+// Forwards a readable that predates `Getter.watch`, such as an older copy's Computed, adding it.
+function withWatch<T>(readable: Omit<Getter<T>, "watch">): Getter<T> {
+	return {
+		[GETTER_BRAND]: true,
+		peek: () => readable.peek(),
+		changed: ((fn?: Subscriber<T>) => (fn ? readable.changed(fn) : readable.changed())) as Getter<T>["changed"],
+		subscribe: (fn: Subscriber<T>) => readable.subscribe(fn),
+		watch: (fn: Subscriber<T>) => watchVia(readable, fn),
+	} as Getter<T>;
 }
 
 // Shape, not brand: a foreign adapter and an older unbranded readable both match.
@@ -1254,6 +1304,11 @@ export class Computed<T> implements Getter<T | undefined> {
 		return this.#signal.subscribe(fn);
 	}
 
+	/** Calls `fn` with the derived value on a microtask, and again every time it changes. */
+	watch(fn: Subscriber<T | undefined>): Dispose {
+		return this.#signal.watch(fn);
+	}
+
 	/**
 	 * Stops recomputing and tracking dependencies. Required for standalone computeds;
 	 * an `effect.computed()` is closed automatically with its parent effect.
@@ -1276,7 +1331,7 @@ export type GetterValues<S extends readonly Getter<unknown>[]> = { [K in keyof S
  * tracked automatically, and `fn` must be cheap and pure since it runs per read.
  *
  * Reach for it when a class wants to publish a small mapped view of its own state as part of
- * its public surface. A hand-written object with the same three methods also satisfies
+ * its public surface. A hand-written object with the same four methods also satisfies
  * {@link Getter} and is accepted by {@link getter}; this class is the packaged form of that
  * view, with sources named up front.
  *
@@ -1311,6 +1366,11 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 	/** Calls `fn` with the derived value every time any source notifies. */
 	subscribe(fn: Subscriber<T>): Dispose {
 		return this.#watch(fn);
+	}
+
+	/** Calls `fn` with the derived value on a microtask, and again every time any source notifies. */
+	watch(fn: Subscriber<T>): Dispose {
+		return watchVia(this, fn);
 	}
 
 	/** Resolves the next time the derived value changes. */

@@ -2843,7 +2843,7 @@ fn keep_alive_follows_the_local_idle_timeout() {
 }
 
 /// An explicit keep-alive no shorter than the negotiated idle timeout is capped at the derived
-/// interval, and zero uses that same default.
+/// interval, and an unset one uses that same default.
 #[test]
 fn keep_alive_explicit_cap_and_default() {
 	let _guard = subscribe();
@@ -2852,17 +2852,17 @@ fn keep_alive_explicit_cap_and_default() {
 		let mut server = server_config();
 		server.transport.idle_timeout = Some(IDLE);
 		let mut client = client_config();
-		client.transport.ping_interval = Some(keep_alive);
+		client.transport.ping_interval = keep_alive;
 		let mut pair = Pair::new(Default::default(), server);
 		let (client_ch, server_ch) = pair.connect_with(client);
 		(pair, client_ch, server_ch)
 	};
 
-	let (mut pair, client_ch, server_ch) = connect(Duration::from_secs(60));
+	let (mut pair, client_ch, server_ch) = connect(Some(Duration::from_secs(60)));
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
 
-	let (mut pair, client_ch, server_ch) = connect(Duration::ZERO);
+	let (mut pair, client_ch, server_ch) = connect(None);
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.len() >= 10, "{gaps:?}");
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
@@ -2890,9 +2890,7 @@ fn ping_interval_derivation() {
 	let secs = Duration::from_secs;
 	assert_eq!(interval(None, Some(secs(10))), secs(3));
 	assert_eq!(interval(None, None), secs(9));
-	assert_eq!(interval(Some(Duration::ZERO), None), secs(9));
 	assert_eq!(interval(None, Some(Duration::from_nanos(1))), Duration::from_nanos(1));
-	assert_eq!(interval(Some(Duration::ZERO), Some(secs(10))), secs(3));
 	assert_eq!(interval(Some(secs(5)), Some(secs(10))), secs(5));
 	assert_eq!(interval(Some(secs(10)), Some(secs(10))), secs(3));
 	assert_eq!(interval(Some(secs(60)), None), secs(60));

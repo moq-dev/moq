@@ -131,7 +131,7 @@ impl Internal {
 			None => Vec::new(),
 		};
 		Self {
-			timeout: moq_tokio::listen::Config::default().resolved_timeout(),
+			timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
 			config,
 			stats,
 			nodes: None,

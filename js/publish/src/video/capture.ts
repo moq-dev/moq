@@ -1,5 +1,5 @@
 import { Duration, Instant, now, sleepUntil } from "@moq/clock";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, race, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, race, Signal } from "@moq/signals";
 import { Fanout } from "../fanout";
 import * as MediaClock from "../media-clock";
 import { TrackProcessor } from "./processor";
@@ -14,17 +14,23 @@ export type CaptureInput = {
 	orientation: Getter<number>;
 };
 
+/** Constructor options for {@link Capture}. */
+export type CaptureProps = Inputs<CaptureInput>;
+
+// The captured dimensions and source scale of one frame.
+type CaptureDisplay = { width: number; height: number; scale?: number };
+
 /** Signals the capture derives. */
 export type CaptureOutput = {
 	// The captured frames, replaced whenever the source changes. Subscribe for a stream of your own,
 	// starting with a copy of the current picture; each reader owns the frames it receives and must
 	// close them.
-	frames: Signal<Fanout<VideoFrame> | undefined>;
+	frames: Getter<Fanout<VideoFrame> | undefined>;
 	// The captured dimensions and source scale, sampled together for each frame.
-	display: Signal<{ width: number; height: number; scale?: number } | undefined>;
+	display: Getter<{ width: number; height: number; scale?: number } | undefined>;
 	// Clockwise rotation needed to show the live frames upright. Frames never carry their own
 	// VideoFrame.rotation: it is moved here, so every reader applies exactly one turn.
-	rotation: Signal<number>;
+	rotation: Getter<number>;
 };
 
 /**
@@ -40,20 +46,20 @@ export class Capture {
 	/** The wired inputs, read-only. */
 	readonly in: Readonlys<CaptureInput>;
 
-	readonly #out: CaptureOutput = {
+	readonly #out = {
 		frames: new Signal<Fanout<VideoFrame> | undefined>(undefined),
-		display: new Signal<{ width: number; height: number; scale?: number } | undefined>(undefined),
+		display: new Signal<CaptureDisplay | undefined>(undefined),
 		rotation: new Signal(0),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<CaptureOutput> = this.#out;
 
 	// The turn the newest frame declared via VideoFrame.rotation, or undefined where unsupported.
 	#native = new Signal<number | undefined>(undefined);
 
 	#signals = new Effect();
 
-	constructor(props?: Inputs<CaptureInput>) {
+	constructor(props?: CaptureProps) {
 		this.in = {
 			source: getter(props?.source),
 			orientation: getter(props?.orientation ?? 0),
@@ -67,7 +73,7 @@ export class Capture {
 		const source = effect.get(this.in.source);
 		if (!source) return;
 
-		const fanout = new Frames(source, { output: this.#out, native: this.#native });
+		const fanout = new Frames(source, { display: this.#out.display, native: this.#native });
 		effect.cleanup(() => fanout.close());
 
 		effect.set(this.#out.frames, fanout, undefined);
@@ -117,7 +123,10 @@ class Frames extends Fanout<VideoFrame> {
 	// Copies handed to new readers and not yet read, released on close like the fanout's own queues.
 	readonly #unread = new Set<VideoFrame>();
 
-	constructor(source: Source, state: { output: CaptureOutput; native: Signal<number | undefined> }) {
+	constructor(
+		source: Source,
+		state: { display: Signal<CaptureDisplay | undefined>; native: Signal<number | undefined> },
+	) {
 		// Track capture rewrites timestamps onto our epoch; FrameSource already uses that clock.
 		const stream = "frames" in source ? source.frames : TrackProcessor(normalizeSource(source).track);
 		// Metadata is sampled only for a frame we pull, before it is held or distributed.
@@ -125,7 +134,7 @@ class Frames extends Fanout<VideoFrame> {
 			let frame = input;
 			try {
 				const scale = "frames" in source ? undefined : normalizeSource(source).scale;
-				state.output.display.set({ width: frame.codedWidth, height: frame.codedHeight, scale });
+				state.display.set({ width: frame.codedWidth, height: frame.codedHeight, scale });
 
 				// Readers would otherwise turn a tagged frame twice: once natively when drawing, again
 				// for `out.rotation`. The encoder would also copy it into its decoder config. A
