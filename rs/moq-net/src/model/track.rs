@@ -37243,7 +37243,7 @@ mod test {
 		assert_eq!(drain_groups(&mut subscriber), [40]);
 		elapse(&producer, budget / 2);
 		producer
-			.create_group(group::Info { start: 30 })
+			.create_empty(group::Info { start: 30 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -37268,7 +37268,7 @@ mod test {
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
 		let mut groups: Vec<group::Producer> = [0, 10, 20, 40]
 			.into_iter()
-			.map(|key| producer.create_group(group::Info { start: key }).unwrap())
+			.map(|key| producer.create_empty(group::Info { start: key }).unwrap())
 			.collect();
 		for group in &mut groups {
 			group.write_frame(Timestamp::unscaled(group.start), &b"x"[..]).unwrap();
@@ -37278,10 +37278,10 @@ mod test {
 			group.abort(Error::Cancel).unwrap();
 		}
 		elapse(&producer, budget * 3 / 4);
-		let mut below = producer.create_group(group::Info { start: 12 }).unwrap();
+		let mut below = producer.create_empty(group::Info { start: 12 }).unwrap();
 		below.write_frame(Timestamp::unscaled(12), &b"x"[..]).unwrap();
 		producer
-			.create_group(group::Info { start: 13 })
+			.create_empty(group::Info { start: 13 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -37290,7 +37290,7 @@ mod test {
 		evict(&producer, 13);
 		elapse(&producer, budget / 4);
 		producer
-			.create_group(group::Info { start: 50 })
+			.create_empty(group::Info { start: 50 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -37320,7 +37320,7 @@ mod test {
 		assert_eq!(drain_groups(&mut subscriber), [60, 0]);
 		elapse(&producer, budget / 2);
 		producer
-			.create_group(group::Info { start: 40 })
+			.create_empty(group::Info { start: 40 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -37353,7 +37353,7 @@ mod test {
 		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
 		write_group(&producer, 0);
 		for (key, first) in [(200, 150), (230, 160)] {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
 				.write_frame(Timestamp::from_millis(first).unwrap(), &b"x"[..])
 				.unwrap();
@@ -37369,7 +37369,7 @@ mod test {
 		fetched.finish_at(200).unwrap();
 		pending.await.unwrap();
 		elapse(&producer, budget / 2);
-		let mut edge = producer.create_group(group::Info { start: 300 }).unwrap();
+		let mut edge = producer.create_empty(group::Info { start: 300 }).unwrap();
 		edge.write_frame(Timestamp::from_millis(260).unwrap(), &b"x"[..])
 			.unwrap();
 		edge.finish().unwrap();
@@ -37436,7 +37436,7 @@ mod test {
 						let key = rng.random_range(0..KEYS);
 						// One the cache already let go of below its window is refused.
 						if landed.insert(key)
-							&& let Ok(mut group) = producer.create_group(group::Info { start: key })
+							&& let Ok(mut group) = producer.create_empty(group::Info { start: key })
 						{
 							let form = rng.random_range(0..4);
 							log.push(format!("land {key} form {form}"));
