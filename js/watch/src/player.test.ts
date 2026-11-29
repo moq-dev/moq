@@ -1,4 +1,5 @@
 import { expect, mock, test } from "bun:test";
+import { Duration, sleep } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
 import { Signal } from "@moq/signals";
@@ -264,7 +265,7 @@ test("Player keeps placing its group's playhead through an outgoing rendition's 
 	});
 	try {
 		for (let i = 0; i < 100 && player.video.source.out.config.peek() === undefined; i++) {
-			await new Promise((resolve) => setTimeout(resolve, 0));
+			await sleep(Duration.ZERO);
 		}
 		expect(player.video.source.out.config.peek()).toBeDefined();
 		await flush();
