@@ -14129,6 +14129,65 @@ mod test {
 		assert_eq!(group.unwrap().unwrap().start, 11);
 	}
 
+	/// A keyed update or edit is judged by the copy serving now: refused once the front fails
+	/// over to a Live Only copy, though its info is still the first copy's.
+	#[test]
+	fn a_keyed_update_follows_the_serving_copy() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		write(&a, 10);
+		routes.serve(a.consume());
+		let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
+		let keyed = track::Range::from(track::Start::Time(10_000));
+		sub.update(Subscription::default().with_ranges([keyed])).unwrap();
+
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		b.received();
+		routes.serve(b.consume());
+		write(&b, 11);
+		assert!(!sub.info().legacy);
+		assert!(matches!(
+			sub.update(Subscription::default().with_ranges([keyed])),
+			Err(Error::Unsupported)
+		));
+		let edit = track::Edit {
+			placed: Default::default(),
+			retire: Vec::new(),
+			add: vec![(1, keyed)],
+		};
+		assert!(matches!(sub.edit(edit), Err(Error::Unsupported)));
+	}
+
+	/// A front first served by a Live Only copy takes a keyed update once a fetchable copy
+	/// serves it.
+	#[test]
+	fn a_keyed_update_is_taken_after_failing_over_off_a_live_only_copy() {
+		let routes = Producer::new();
+		let logical = track::Request::new(Arc::new(broadcast::Info::default()), "video")
+			.routes(routes.consume())
+			.accept(crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			});
+		let a = copy();
+		write(&a, 10);
+		routes.serve(a.consume());
+		let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
+		assert!(sub.info().legacy);
+		let keyed = track::Range::from(track::Start::Time(10_000));
+		sub.update(Subscription::default().with_ranges([keyed])).unwrap();
+	}
+
 	/// The newest group read off a Live Only copy is the highest one there, though an
 	/// ascending subscription delivers the older first.
 	#[test]
@@ -14150,6 +14209,29 @@ mod test {
 		let mut sub = track.consume().subscribe(ascending).now_or_never().unwrap().unwrap();
 		let group = sub.newest_group().now_or_never().expect("cached");
 		assert_eq!(group.unwrap().unwrap().start, 11);
+	}
+
+	/// A Live Only copy that fails right after handing out a group still yields that group as
+	/// the newest, rather than the error.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_newest_group_off_a_live_only_copy_outlives_its_failure() {
+		let track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		track.received();
+		let mut sub = track.consume().subscribe(None).now_or_never().unwrap().unwrap();
+		write(&track, 10);
+		track
+			.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let group = sub.newest_group().now_or_never().expect("held");
+		assert_eq!(group.unwrap().unwrap().start, 10);
 	}
 
 	/// A live join stays where it was placed while a time end settles, though a later copy,

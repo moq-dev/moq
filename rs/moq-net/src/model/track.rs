@@ -15091,7 +15091,7 @@ impl Subscriber {
 		since: impl IntoIterator<Item = (u64, u64)>,
 		retune: bool,
 	) -> Result<()> {
-		if self.info.legacy && subscription.ranges.iter().any(Range::names_key) {
+		if subscription.ranges.iter().any(Range::names_key) && self.serving_live_only() {
 			return Err(Error::Unsupported);
 		}
 		let channel = match &self.inner {
@@ -15129,7 +15129,7 @@ impl Subscriber {
 	/// [`Self::edit`], each live join keyed in `since` noted as added at its tick before the
 	/// window places it: see [`Preferences::stamp`].
 	pub(super) fn edit_stamped(&mut self, edit: Edit, since: impl IntoIterator<Item = (u64, u64)>) -> Result<()> {
-		if self.info.legacy && edit.add.iter().any(|(_, range)| range.names_key()) {
+		if edit.add.iter().any(|(_, range)| range.names_key()) && self.serving_live_only() {
 			return Err(Error::Unsupported);
 		}
 		let channel = match &self.inner {
@@ -15219,12 +15219,12 @@ impl Subscriber {
 	/// Whether the copy serving now answers live subscriptions alone. Judged by that copy, not
 	/// this subscription's info: a front that switched routes keeps the info of the copy it
 	/// first served.
-	#[cfg(feature = "async")]
 	fn serving_live_only(&self) -> bool {
 		self.consume().peek_info().map_or(self.info.legacy, |info| info.legacy)
 	}
 
-	/// The highest group this subscription has ready, waiting for one when none is.
+	/// The highest group this subscription has ready, waiting for one when none is. A group in
+	/// hand is returned though the track ends or fails right after it.
 	#[cfg(feature = "async")]
 	async fn newest_received(&mut self) -> Result<Option<group::Consumer>> {
 		let mut newest: Option<group::Consumer> = None;
@@ -15236,10 +15236,9 @@ impl Subscriber {
 							newest = Some(group);
 						}
 					}
-					Poll::Ready(Ok(None)) => return Poll::Ready(Ok(newest.take())),
-					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-					Poll::Pending if newest.is_some() => return Poll::Ready(Ok(newest.take())),
-					Poll::Pending => return Poll::Pending,
+					Poll::Ready(Err(err)) if newest.is_none() => return Poll::Ready(Err(err)),
+					Poll::Pending if newest.is_none() => return Poll::Pending,
+					Poll::Ready(_) | Poll::Pending => return Poll::Ready(Ok(newest.take())),
 				}
 			}
 		})
