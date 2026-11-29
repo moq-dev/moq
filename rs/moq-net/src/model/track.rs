@@ -15192,8 +15192,7 @@ impl Subscriber {
 			false => channel.restate(subscription)?,
 		}
 		channel.stamp(since)?;
-		let fetches = channel.read().fetches();
-		self.joined(fetches);
+		self.joined();
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
@@ -15208,9 +15207,9 @@ impl Subscriber {
 	}
 
 	/// Count a fetch a change made live as a subscription and viewer from now on, its fetch
-	/// still counted.
-	fn joined(&mut self, fetches: bool) {
-		if !fetches && self.stats_sub.is_none() {
+	/// still counted. Once it counts as one, nothing changes that.
+	fn joined(&mut self) {
+		if self.stats_sub.is_none() && !self.preferences().read().fetches() {
 			self.stats_sub = Some(self.stats.subscribe());
 		}
 	}
@@ -15237,8 +15236,7 @@ impl Subscriber {
 		};
 		channel.edit(edit)?;
 		channel.stamp(since)?;
-		let fetches = channel.read().fetches();
-		self.joined(fetches);
+		self.joined();
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();

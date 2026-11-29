@@ -373,6 +373,13 @@ impl Range {
 		start && self.end == other.end
 	}
 
+	/// Whether this range, its start `placed` or not, reads only groups it names: empty, or
+	/// from an exact group (a lite-07 Position) through an end. Judged a range at a time, as
+	/// [`Subscription::exact_bounded`] judges every range.
+	pub(crate) fn exact_bounded(&self, placed: bool) -> bool {
+		self.is_empty() || placed && matches!(self.start, Start::Time(_)) && self.end.is_some_and(|end| end < u64::MAX)
+	}
+
 	/// Whether this range certainly delivers nothing, wherever the latest group lands.
 	pub(crate) fn is_empty(&self) -> bool {
 		matches!((self.start, self.end), (Start::Time(start), Some(end)) if end < start)

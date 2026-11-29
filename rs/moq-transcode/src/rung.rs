@@ -1674,6 +1674,59 @@ mod tests {
 		drop((asked, video));
 	}
 
+	/// With the source's edge unknown, a retired rung's drain keeps waiting on a fetch's source
+	/// group only while a reader still wants it: once the viewer leaves, the lookup ends, the
+	/// source's fill is withdrawn, and the drain finishes.
+	#[tokio::test(start_paused = true)]
+	async fn a_retired_fill_waiting_on_an_unknown_source_edge_ends_once_its_reader_leaves() {
+		let (rung, source, retire) = idle_rung();
+		// The source holds nothing yet, so its edge is unknown, and its handler leaves a group it
+		// has yet to produce unanswered.
+		let video = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let source_fills = video.requests();
+
+		let output = moq_net::broadcast::Info::default().produce();
+		let track = output
+			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let fills = track.requests();
+		let consumer = track.consume();
+		let fetching = tokio::spawn(async move { consumer.fetch_group(25, None).await.map(drop) });
+		let fill = fills.requested_fill().await.unwrap();
+		assert_eq!((fill.start().group, fill.end()), (25, 26));
+
+		let (drainer, draining) = Retire::channel();
+		let mut tasks = tokio::task::JoinSet::new();
+		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+		let mut asked = source_fills.requested_fill().await.unwrap();
+		assert_eq!(asked.start().group, 25);
+
+		retire.send(true).unwrap();
+		drainer.send(true).unwrap();
+		let wait = std::time::Duration::from_secs(60);
+		assert!(
+			kio::clock::timeout(wait, tasks.join_next()).await.is_err(),
+			"the drain waits for the source's group while the viewer wants it"
+		);
+
+		fetching.abort();
+		assert!(fetching.await.unwrap_err().is_cancelled());
+		kio::clock::timeout(wait, tasks.join_next())
+			.await
+			.expect("the drain finishes once the viewer leaves")
+			.unwrap()
+			.unwrap();
+		let withdrawn = async {
+			while asked.wanted_changed().await.is_some() {}
+		};
+		kio::clock::timeout(wait, withdrawn)
+			.await
+			.expect("the source's fill is withdrawn");
+		drop(video);
+	}
+
 	/// A reader's time start inside a source group gets that whole group, from its start, rather
 	/// than a drop because no group starts at the time itself, which would start it past the group.
 	#[tokio::test]

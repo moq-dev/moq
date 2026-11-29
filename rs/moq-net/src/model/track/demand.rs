@@ -724,6 +724,10 @@ pub(in crate::model) struct Prefs {
 	since: BTreeMap<u64, u64>,
 	/// How many ranges join live and follow the live edge: see [`Self::joins_live`].
 	joining: usize,
+	/// How many ranges read a group they don't name, and how many name a group to read: see
+	/// [`Self::fetches`].
+	inexact: usize,
+	named: usize,
 	/// Each range's policy, counted, those covering others first: see [`Self::policy`].
 	policies: BTreeMap<(std::cmp::Reverse<i8>, std::cmp::Reverse<super::Order>), (Policy, usize)>,
 	/// Bumped whenever the ranges change.
@@ -777,6 +781,8 @@ impl Prefs {
 			placed: BTreeMap::new(),
 			since: BTreeMap::new(),
 			joining: 0,
+			inexact: 0,
+			named: 0,
 			policies: BTreeMap::new(),
 			revision: 0,
 			log: VecDeque::new(),
@@ -808,9 +814,10 @@ impl Prefs {
 	}
 
 	/// Whether these preferences are a fetch: a [history](Subscription::history) read that
-	/// names every group it reads.
+	/// names every group it reads, as [`Subscription::exact_bounded`] judges. Counted as the
+	/// ranges change, so a change costs only the ranges it names.
 	pub(in crate::model) fn fetches(&self) -> bool {
-		self.history && self.subscription().exact_bounded()
+		self.history && !self.feed && self.inexact == 0 && self.named > 0
 	}
 
 	/// These preferences as a [`Subscription`], its ranges in key order. Costs every range.
@@ -953,10 +960,13 @@ impl Prefs {
 	}
 
 	/// Count `range` `by` more into [`Self::joining`], where a placed join waits on no live
-	/// edge, and into [`Self::policies`].
+	/// edge, into [`Self::fetches`]' tallies, and into [`Self::policies`].
 	fn count(&mut self, range: &Range, placed: Option<u64>, by: isize) {
 		let open = range.is_open() && placed.is_none();
 		self.joining = self.joining.wrapping_add_signed(by * isize::from(open));
+		let exact = range.exact_bounded(placed.is_some());
+		self.inexact = self.inexact.wrapping_add_signed(by * isize::from(!exact));
+		self.named = self.named.wrapping_add_signed(by * isize::from(exact && !range.is_empty()));
 		let policy = range.policy();
 		let (_, count) = self.policies.entry(policy.rank()).or_insert((policy, 0));
 		*count = count.wrapping_add_signed(by);
@@ -1035,6 +1045,8 @@ impl Prefs {
 		self.placed.clear();
 		self.since.clear();
 		self.joining = 0;
+		self.inexact = 0;
+		self.named = 0;
 		self.policies.clear();
 		for (key, range) in (0..).zip(next.ranges) {
 			self.insert(key, (range, next.placed.get(&key).copied()), tick);
@@ -1397,6 +1409,89 @@ mod tests {
 		}
 		drop(slots);
 		assert_eq!(producer.subscription(), None);
+	}
+
+	/// The fetch tallies a change keeps for the ranges it names agree with judging every range.
+	#[test]
+	fn counted_fetches_match_judging_every_range() {
+		let mut rng = rand::rngs::StdRng::seed_from_u64(0x6665746368);
+		let range = |rng: &mut rand::rngs::StdRng| {
+			let start = match rng.random_range(0..4) {
+				0 => Start::Oldest,
+				1 => Start::Live {
+					min: None,
+					max: None,
+				},
+				_ => Start::Time(rng.random_range(0..8)),
+			};
+			let end = match rng.random_range(0..5) {
+				0 => None,
+				1 => Some(u64::MAX),
+				_ => Some(rng.random_range(0..8)),
+			};
+			Range {
+				start,
+				end,
+				..Default::default()
+			}
+		};
+		let subscription = |rng: &mut rand::rngs::StdRng, history: bool| {
+			let ranges: Vec<Range> = (0..rng.random_range(0..4)).map(|_| range(rng)).collect();
+			let placed = (0..)
+				.zip(&ranges)
+				.filter(|_| rng.random_bool(0.7))
+				.map(|(index, range)| (index, range.time().unwrap_or(0)))
+				.collect();
+			Subscription {
+				ranges,
+				feed: rng.random_bool(0.2),
+				history,
+				placed,
+				..Default::default()
+			}
+		};
+		for seed in 0..200 {
+			let history = seed % 4 != 0;
+			let preferences = Preferences::from(subscription(&mut rng, history));
+			let mut next_key = 8;
+			for step in 0..50 {
+				match rng.random_range(0..6) {
+					0 => preferences.update(subscription(&mut rng, history)).unwrap(),
+					1 => preferences.restate(subscription(&mut rng, history)).unwrap(),
+					2 => {
+						let held = preferences.read().ranges.len() as u64;
+						preferences.rekey((0..held).map(|index| 100 * seed + index)).unwrap();
+					}
+					_ => {
+						let keys: Vec<u64> = preferences.read().ranges.keys().copied().collect();
+						let mut edit = Edit::default();
+						for key in &keys {
+							if rng.random_bool(0.3) {
+								edit.retire.push(*key);
+							}
+						}
+						for _ in 0..rng.random_range(0..3) {
+							let key = match keys.is_empty() || rng.random_bool(0.5) {
+								true => {
+									next_key += 1;
+									100_000 + next_key
+								}
+								false => keys[rng.random_range(0..keys.len())],
+							};
+							let added = range(&mut rng);
+							if rng.random_bool(0.7) {
+								edit.placed.insert(key, added.time().unwrap_or(0));
+							}
+							edit.add.push((key, added));
+						}
+						preferences.edit(edit).unwrap();
+					}
+				}
+				let prefs = preferences.read();
+				let expected = prefs.history && prefs.subscription().exact_bounded();
+				assert_eq!(prefs.fetches(), expected, "seed {seed} step {step}");
+			}
+		}
 	}
 
 	struct Count(AtomicUsize);
