@@ -6486,8 +6486,11 @@ impl OpenGroup {
 		// Stats (groups/frames/bytes) are counted in the model as the group is written,
 		// through the tagged `track::Producer`. A group the copy already holds arrived twice,
 		// and the model has one producer per group, so the second stream is refused.
-		let create =
-			|track: &mut track::Producer| track.claim_group(group::Info { start: key })?.ok_or(Error::Duplicate);
+		let create = |track: &mut track::Producer| {
+			track
+				.claim_unopened(group::Info { start: key })?
+				.ok_or(Error::Duplicate)
+		};
 
 		loop {
 			match self.step {
@@ -6581,9 +6584,9 @@ impl OpenGroup {
 						// A group delivered from its start stands alone, unless the fill already
 						// headed this very key: the publisher then served those objects
 						// twice, and the model has one producer per group. Refuse both unfinished
-						// pieces rather than cache a cut group as complete. On a timed track, a
-						// group's first object may sit past Object ID 0 when its DTS exceeds the
-						// Group ID, marked by FIRST_OBJECT.
+						// pieces rather than cache a cut group as complete. A stream claiming
+						// FIRST_OBJECT past Object ID 0 opens it too: the ingest refuses one whose
+						// first object misses a timed group's Group ID.
 						Some(id) if id == 0 || (header.flags.first_object && self.timestamp_ids) => {
 							let headed = matches!(*fill.read(), Fill::Ready { key: s, .. } if s == key);
 							if headed {
@@ -6695,6 +6698,8 @@ pub(crate) struct GroupIngest {
 	/// The track a Prior Group ID Gap skips keys on, none to ignore it.
 	pub(crate) track: Option<track::Producer>,
 	has_extensions: bool,
+	/// The stream claims the group's first object (FIRST_OBJECT).
+	first_object: bool,
 	timing: ObjectTiming,
 	version: Version,
 	prior_object: Option<u64>,
@@ -6738,6 +6743,7 @@ impl GroupIngest {
 		Self {
 			track: None,
 			has_extensions: group.flags.has_extensions,
+			first_object: group.flags.first_object,
 			timing: ObjectTiming {
 				timescale,
 				timestamp_ids: timescale.is_some() && version.timestamp_object_ids(),
@@ -7181,8 +7187,14 @@ impl RunFill {
 			producer.set_wire(wire)?;
 		}
 		let timing = self.timing;
+		let first = *next == 0;
 		Ok(FillStep::Payload(
-			FetchPayloadRecv::new(FetchPayload { decoded, timing, id }),
+			FetchPayloadRecv::new(FetchPayload {
+				decoded,
+				timing,
+				id,
+				first,
+			}),
 			id,
 		))
 	}
@@ -8115,7 +8127,12 @@ impl GroupFetchObjects {
 			} else {
 				writer.retain(id)?;
 				match writer.producer() {
-					Some(_) => FetchPayloadRead::Write(FetchPayloadRecv::new(FetchPayload { decoded, timing, id })),
+					Some(_) => FetchPayloadRead::Write(FetchPayloadRecv::new(FetchPayload {
+						decoded,
+						timing,
+						id,
+						first: next == 0,
+					})),
 					None => FetchPayloadRead::Skip(SkipPayload::new()),
 				}
 			};
@@ -8186,6 +8203,8 @@ struct FetchPayload {
 	decoded: super::object::Decoded,
 	timing: ObjectTiming,
 	id: u64,
+	/// Whether this is the group's first object, which a draft-23 group starts at.
+	first: bool,
 }
 
 /// Read one fetch object's length and payload into a group, after its header.
@@ -8212,8 +8231,17 @@ impl FetchPayloadRecv {
 		let payload: FetchPayload = self.payload.take().expect("a machine starts once");
 		producer.mark_gap(payload.id, payload.decoded.gap)?;
 		let size = wait!(Size => stream.poll_varint(waiter))?;
-		let FetchPayload { decoded, timing, id } = payload;
+		let FetchPayload {
+			decoded,
+			timing,
+			id,
+			first,
+		} = payload;
 		let timestamp = object_time(timing, producer.key, id, decoded.tie.unwrap_or(0))?;
+		// A draft-23 group starts at its first object's time, so that object sits at the Group ID.
+		if timing.timestamp_ids && first && timestamp.value() != producer.key {
+			return Poll::Ready(Err(Error::TimestampMismatch));
+		}
 		let plain = id == producer.frame_count() as u64 && decoded.properties.is_empty();
 		let fields = (!plain).then(|| {
 			std::sync::Arc::new(crate::model::object::Fields {
@@ -8335,7 +8363,7 @@ fn open_fill_group(
 	head: &mut Option<(u64, u64, crate::recv::Group)>,
 	key: u64,
 ) -> Result<bool, Error> {
-	let Some(producer) = track.claim_group(group::Info { start: key })? else {
+	let Some(producer) = track.claim_unopened(group::Info { start: key })? else {
 		return Ok(false);
 	};
 	producer.set_wire(group::Wire {
@@ -8465,6 +8493,16 @@ fn object_time(timing: ObjectTiming, key: u64, object_id: u64, tie: u64) -> Resu
 }
 
 impl GroupIngest {
+	/// A draft-23 group starts at its frame 0's time, so the Group ID is where its first
+	/// object sits: one this stream carries, by FIRST_OBJECT or at Object ID 0, must sit there.
+	fn check_first(&self, group: &crate::recv::Group, id: u64, timestamp: crate::Timestamp) -> Result<(), Error> {
+		let first = group.frame_count() == 0 && (self.first_object || id == 0);
+		match self.timing.timestamp_ids && first && timestamp.value() != group.start {
+			true => Err(Error::TimestampMismatch),
+			false => Ok(()),
+		}
+	}
+
 	/// Skip the `gap` keys just below the group at `key`, as an object's Prior Group ID Gap
 	/// says none of them will ever exist. Best effort: a publisher that sends none leaves
 	/// the keys to arrive or be given up. Once per group, since every object naming it must
@@ -8574,6 +8612,7 @@ impl GroupIngest {
 					}
 					let id = self.prior_object.expect("payload follows object ID");
 					let timestamp = object_time(self.timing, group.start, id, self.tie.unwrap_or(0))?;
+					self.check_first(group, id, timestamp)?;
 					let header = self.header(group, frame::Info { size, timestamp })?;
 					self.phase = IngestPhase::Admit { header };
 				}
@@ -8598,6 +8637,7 @@ impl GroupIngest {
 					if status == 0 {
 						let id = self.prior_object.expect("status follows object ID");
 						let timestamp = object_time(self.timing, group.start, id, self.tie.unwrap_or(0))?;
+						self.check_first(group, id, timestamp)?;
 						let header = self.header(group, frame::Info { size: 0, timestamp })?;
 						self.phase = IngestPhase::Admit { header };
 						continue;
@@ -15097,6 +15137,11 @@ mod stitch_tests {
 	/// publisher delivers nothing before it: that head is the fill's job. Each object
 	/// carries the Timestamp of its Object ID.
 	pub(super) fn tail_stream(key: u64, start: u64, payloads: &[&[u8]]) -> Vec<u8> {
+		subgroup_stream(key, start == 0, start, payloads)
+	}
+
+	/// [`tail_stream`], claiming FIRST_OBJECT as `first_object` says.
+	pub(super) fn subgroup_stream(key: u64, first_object: bool, start: u64, payloads: &[&[u8]]) -> Vec<u8> {
 		let mut buf = Vec::new();
 		ietf::GroupHeader {
 			track_alias: ALIAS,
@@ -15104,7 +15149,7 @@ mod stitch_tests {
 			sub_group_id: 0,
 			publisher_priority: 0,
 			flags: ietf::GroupFlags {
-				first_object: start == 0,
+				first_object,
 				has_extensions: true,
 				..Default::default()
 			},
@@ -16766,7 +16811,7 @@ mod stitch_tests {
 			"video",
 			track::Info::default().with_timescale(Timescale::MICRO),
 		);
-		let mut producer = track.create_group(group::Info { start: KEY }).unwrap();
+		let mut producer = track.create_empty(group::Info { start: KEY }).unwrap();
 		producer.write_frame(timestamp(0), b"head-0".as_slice()).unwrap();
 		let mut group = producer.consume();
 
@@ -16792,7 +16837,7 @@ mod stitch_tests {
 			"video",
 			track::Info::default().with_timescale(Timescale::MICRO),
 		);
-		let mut producer = track.create_group(group::Info { start: KEY }).unwrap();
+		let mut producer = track.create_empty(group::Info { start: KEY }).unwrap();
 		producer.write_frame(timestamp(0), b"head-0".as_slice()).unwrap();
 		let mut group = producer.consume();
 
@@ -16817,7 +16862,7 @@ mod stitch_tests {
 			"video",
 			track::Info::default().with_timescale(Timescale::MICRO),
 		);
-		let mut producer = track.create_group(group::Info { start: KEY }).unwrap();
+		let mut producer = track.create_empty(group::Info { start: KEY }).unwrap();
 		producer.write_frame(timestamp(0), b"head-0".as_slice()).unwrap();
 		let mut group = producer.consume();
 
@@ -17185,7 +17230,7 @@ mod stitch_tests {
 		let mut h = Harness::new(Fill::Done, vec![draft18_subgroup(KEY, true, 0, &[b"rewound"])]);
 		h.subscriber.version = Version::Draft18;
 		// Starts past the incoming group's first object, at `timestamp(0)`.
-		let mut before = h.track.create_group((KEY - 1).into()).unwrap();
+		let mut before = h.track.create_empty((KEY - 1).into()).unwrap();
 		before.write_frame(timestamp(4000), b"before".as_slice()).unwrap();
 		before.finish().unwrap();
 
@@ -17269,6 +17314,67 @@ mod stitch_tests {
 			]
 		);
 		assert!(matches!(*h.fill.read(), Fill::Done), "the head was claimed");
+	}
+
+	/// A draft-23 group starts at its frame 0's time, its Group ID, so a stream claiming its
+	/// first object past it is refused, and the track lives on.
+	#[kio::test]
+	async fn a_timed_group_whose_first_object_misses_its_group_id_is_refused() {
+		use futures::FutureExt;
+
+		let h = Harness::new(Fill::Done, vec![subgroup_stream(KEY, true, 3, &[b"late"])]);
+		h.subscriber.state.lock().subscribes.get_mut(&REQUEST).unwrap().timing =
+			ObjectTiming::timed(Some(Timescale::MICRO));
+		let mut consumer = h.track.subscribe(None);
+		let mut stream = h.stream().await;
+		let res = h.subscriber.clone().recv_group(&mut stream).await;
+		let mut group = consumer
+			.recv_group()
+			.now_or_never()
+			.expect("delivered")
+			.unwrap()
+			.unwrap();
+		let read = group.read_frame().now_or_never();
+		assert!(matches!(read, Some(Err(Error::TimestampMismatch))), "{res:?} {read:?}");
+		assert!(h.track.closed().now_or_never().is_none());
+	}
+
+	/// A joining FETCH's head is the group from its first object, so on a draft-23 timed track
+	/// that object sits at the Group ID: one stamped past it is refused before it lands.
+	#[kio::test]
+	async fn a_fetched_head_whose_first_object_misses_its_group_id_is_refused() {
+		use futures::FutureExt;
+
+		let mut buf = Vec::new();
+		crate::coding::Encoder::new(&mut buf, VERSION.into())
+			.varint(ietf::FetchHeader::TYPE)
+			.unwrap();
+		ietf::FetchHeader { request_id: REQUEST }
+			.encode(&mut crate::coding::Encoder::new(&mut buf, VERSION.into()), VERSION)
+			.unwrap();
+		ietf::FetchObject::Object {
+			subgroup: ietf::FetchSubgroup::Zero,
+			group: Some(KEY),
+			object: Some(3),
+			priority: Some(0),
+			properties: None,
+		}
+		.encode(&mut crate::coding::Encoder::new(&mut buf, VERSION.into()), VERSION)
+		.unwrap();
+		crate::coding::Encoder::new(&mut buf, VERSION.into()).varint(4).unwrap();
+		buf.extend_from_slice(b"late");
+
+		let h = Harness::new(Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))), vec![buf]);
+		let mut consumer = h.track.subscribe(None);
+		let mut stream = h.stream().await;
+		let res = h.subscriber.clone().recv_fill(&mut stream).await;
+		assert!(matches!(res, Err(Error::TimestampMismatch)), "{res:?}");
+		if let Some(Ok(Some(mut group))) = consumer.recv_group().now_or_never() {
+			assert!(
+				!matches!(group.read_frame().now_or_never(), Some(Ok(Some(_)))),
+				"nothing landed"
+			);
+		}
 	}
 
 	#[kio::test]
@@ -17590,7 +17696,7 @@ mod stitch_tests {
 				let dynamic = run.track.requests();
 				let consumer = run.track.consume();
 				run.track.start_at(last + 1).unwrap();
-				run.track.create_group((last + 1).into()).unwrap().finish().unwrap();
+				run.track.create_empty((last + 1).into()).unwrap().finish().unwrap();
 				// From group 0, which a time start names whatever is held, so the history below
 				// the feed is asked as a miss rather than looked up.
 				let mut reading = consumer
@@ -17689,7 +17795,7 @@ mod stitch_tests {
 			run.track.broadcast().pool.poll(now, &kio::Waiter::noop());
 			run.track.received();
 			run.track.start_at(3).unwrap();
-			run.track.create_group(3u64.into()).unwrap().finish().unwrap();
+			run.track.create_empty(3u64.into()).unwrap().finish().unwrap();
 			let requests = run.track.requests();
 			// From group 0, which a time start names whatever is held.
 			let mut reader = run
@@ -17736,7 +17842,7 @@ mod stitch_tests {
 			let dynamic = run.track.requests();
 			let consumer = run.track.consume();
 			run.track.start_at(7).unwrap();
-			run.track.create_group(7u64.into()).unwrap().finish().unwrap();
+			run.track.create_empty(7u64.into()).unwrap().finish().unwrap();
 			// From group 0, which a time start names whatever is held, so the history below
 			// the feed is asked as a miss rather than looked up.
 			let mut reading = consumer
@@ -19888,7 +19994,7 @@ mod new_group_tests {
 			let state = self.probe.state.lock();
 			let copy = state.subscribes.values().next().unwrap().producer.clone().unwrap();
 			drop(state);
-			let mut group = copy.create_group(group::Info { start: key }).unwrap();
+			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
 				.write_frame(crate::Timestamp::unscaled(group.start), b"key".as_slice())
 				.unwrap();

@@ -749,7 +749,8 @@ describe("ranges", () => {
 			ranges: [join(max, 11n)],
 			placed: placed(10n),
 		});
-		expect(asked([join(null)], 10n, undefined, at(8n))).toEqual({ ranges: [groups(10n)], placed: placed() });
+		// With no max too, so a Live Only copy, which refuses a time start, takes it.
+		expect(asked([join(null)], 10n, undefined, at(8n))).toEqual({ ranges: [join(null)], placed: placed(10n) });
 		expect(asked([groups(8n)], 10n, undefined, at(8n))).toEqual({ ranges: [groups(10n)], placed: placed() });
 		// Not yet resolved: asked as it is, for the copy to place.
 		expect(asked([join(max)], 10n, undefined, [])).toEqual({ ranges: [join(max)], placed: placed() });

@@ -1042,8 +1042,11 @@ impl FillGroups {
 	/// with no live subscription), and is ignored otherwise. Returns `None` if the group was
 	/// already answered or cached. Errors with [`Error::InvalidRange`] outside the fill,
 	/// [`Error::Skipped`] if the track skipped it, or the track's abort error.
+	///
+	/// A group is named by its frame 0's timestamp, so on a timed track writing frame 0 at any
+	/// other time is [`Error::TimestampMismatch`].
 	pub fn accept(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
-		self.inner.accept(key, info.into())
+		Ok(self.inner.accept(key, info.into())?.map(group::Producer::keyed))
 	}
 
 	/// Name `groups` as never to be delivered: the source no longer has them. Readers stop

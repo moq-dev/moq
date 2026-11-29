@@ -1752,7 +1752,7 @@ export class SubscribeDrop {
 	static hole(start: bigint, end: bigint, hole: Hole, unjudged: number | undefined, version: Version): SubscribeDrop {
 		if (hole.skip && hasSkip(version))
 			return SubscribeDrop.given(start, end, new StreamError(StreamCode.Skip), version);
-		if (hole.stale !== undefined && !hole.unjudged)
+		if (hole.stale !== undefined)
 			return SubscribeDrop.stale(start, end, hole.stale >= NO_MAX_DELAY ? undefined : hole.stale, version);
 		// The max age goes out only with an OLD code.
 		const drop = SubscribeDrop.given(start, end, hole.error, version);

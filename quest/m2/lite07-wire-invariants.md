@@ -28,10 +28,6 @@ Guidance:
 
 Public API: none expected. Wire: none unless a counterexample requires a `lite-07` fix before freeze.
 
-## Required
-
-- [Key groups by frame 0 and remove group timestamps from producer APIs](/quest/m2/group-frame-timestamps.md) - freezes frame-0 group keys and removes zigzag before auditing final lite-07 wire invariants
-
 ## Related
 
 - [Prove core implicit invariants and retire Rust TLA+ models](/quest/m4/formal-invariants/README.md) - covers the remaining core pillars and retires Rust `.tla` specs after 0.22.0

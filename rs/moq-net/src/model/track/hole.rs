@@ -21,8 +21,6 @@ pub(crate) enum Hole {
 		/// `None` when it followed the live edge or its end is not known to be the one it judged
 		/// under. A reader capped at the same end reads the groups the verdict rests on.
 		cap: Option<u64>,
-		/// Whether its staleness verdict names no budget: see [`Hole::unjudged`].
-		unjudged: bool,
 	},
 }
 
@@ -33,7 +31,6 @@ impl Hole {
 			error,
 			stale: None,
 			cap: None,
-			unjudged: false,
 		}
 	}
 
@@ -43,27 +40,7 @@ impl Hole {
 			error: StreamError::Old,
 			stale: Some(budget),
 			cap: None,
-			unjudged: false,
 		}
-	}
-
-	/// A group an upstream subscription judged stale under a budget its wire does not say, a
-	/// pre-lite-07 `SUBSCRIBE_DROP`: held as stale under no limit, so it settles every reader
-	/// of the groups above it, as that subscription was, but not a read naming only some
-	/// groups, such as a fetch, which asks for it again. Forwarded with no verdict of its own.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub fn unjudged() -> Self {
-		Self::Drop {
-			error: StreamError::Old,
-			stale: Some(Duration::MAX),
-			cap: None,
-			unjudged: true,
-		}
-	}
-
-	/// Whether this is an [unjudged](Self::unjudged) staleness verdict.
-	pub fn is_unjudged(&self) -> bool {
-		matches!(self, Self::Drop { unjudged: true, .. })
 	}
 
 	/// This verdict, judged within the exclusive group end `cap`.

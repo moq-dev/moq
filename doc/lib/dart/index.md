@@ -12,7 +12,7 @@ description: Futures and streams for Flutter via the moq package
 The [`moq`](https://pub.dev/packages/moq) package on pub.dev wraps the
 generated [`moq_ffi`](https://pub.dev/packages/moq_ffi) bindings in Dart
 futures and streams. A Native Assets hook supplies the Rust core for Android
-(API 24+), iOS (16+), Linux, macOS, and Windows. Flutter web is not supported,
+(API 26+), iOS (16+), Linux, macOS, and Windows. Flutter web is not supported,
 since it can't load a native library. The iOS library ships but has not yet
 been run in an iOS app, so treat iOS as untested.
 
@@ -134,8 +134,8 @@ final route = moq.route('live/camera'); // visible at once, under a fresh identi
 print(route.identity());
 final mine = route.broadcast();
 final track = mine.publishTrack(name: 'video', info: null);
-final group = track.appendGroup(start: Timestamp.unscaled(0));
-group.writeFrame(frame: Frame(payload: bytes, timestamp: Timestamp.unscaled(group.start())));
+// A group starts with its first frame, at that frame's timestamp.
+final group = track.appendGroup(frame: Frame(payload: bytes, timestamp: Timestamp.unscaled(0)));
 group.finish();
 track.finish();
 mine.close(); // ends the route too

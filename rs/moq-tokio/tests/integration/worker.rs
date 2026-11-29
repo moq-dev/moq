@@ -770,6 +770,7 @@ async fn dropping_the_group_with_work_in_flight_stops() {
 }
 
 /// Every member's next fresh handshake uses the fingerprint exposed by the group.
+#[cfg(feature = "watch")]
 #[tokio::test]
 async fn rotated_identity_reaches_every_worker() {
 	let _ = rind_rustls::default_provider().install_default();

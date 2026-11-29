@@ -357,8 +357,6 @@ export interface Hole {
 	 * reader capped at the same end reads the groups the verdict rests on, so it settles on it.
 	 */
 	cap?: bigint;
-	/** Whether its staleness verdict names no budget; see {@link unjudgedHole}. */
-	unjudged?: boolean;
 }
 
 /** A key never produced; see {@link Hole.skip}. */
@@ -369,16 +367,6 @@ export function skipHole(): Hole {
 /** A group judged stale under `budget` milliseconds, within the exclusive group end `cap` when it has one. */
 export function staleHole(budget: number, cap?: bigint): Hole {
 	return { error: new StreamError(StreamCode.Old, { message: "group is past the budget" }), stale: budget, cap };
-}
-
-/**
- * A group an upstream subscription judged stale under a budget its wire does not say, a pre-lite-07
- * `SUBSCRIBE_DROP`: held as stale under no limit, so it settles every reader of the groups above it,
- * as that subscription was, but not a read naming only some groups, such as a fetch, which asks for
- * it again. Forwarded with no verdict of its own. Mirrors the Rust `Hole::unjudged`.
- */
-export function unjudgedHole(): Hole {
-	return { ...staleHole(NO_MAX_DELAY), unjudged: true };
 }
 
 /** The groups a reader reads, and the exclusive end it stops at; undefined before its ranges resolve. */
@@ -437,7 +425,6 @@ export function sameHole(a: DropRun, b: DropRun): boolean {
 		!a.skip === !b.skip &&
 		a.stale === b.stale &&
 		a.cap === b.cap &&
-		!a.unjudged === !b.unjudged &&
 		!a.received === !b.received &&
 		!a.own === !b.own
 	);
@@ -464,7 +451,6 @@ export function insertDrop(
 		error: hole.error,
 		skip: hole.skip,
 		stale: hole.stale,
-		unjudged: hole.unjudged,
 		cap: hole.cap,
 		received: hole.received,
 		own: hole.own,
@@ -980,6 +966,16 @@ export const hooks: {
 	 */
 	appendNext: (producer: Producer) => GroupProducer;
 	/**
+	 * Create group `key` with no frame yet, as a received GROUP header opens it: for tests that
+	 * write its frames themselves. Mirrors the Rust `create_empty`.
+	 */
+	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/**
+	 * Append a group at `start` with no frame yet, as a received GROUP header opens it: for tests
+	 * that write its frames themselves. Mirrors the Rust `append_empty`.
+	 */
+	appendEmpty: (producer: Producer, start: Timestamp) => GroupProducer;
+	/**
 	 * Forget every run a received copy holds as stale: a new upstream subscription opened, whose
 	 * terms are new, so those groups are unknown again. Mirrors the Rust `supersede_stale`.
 	 */
@@ -1489,6 +1485,11 @@ export const hooks: {
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.
 	 */
 	bindGroupTimed: (group: GroupProducer, track: Info) => void;
+	/**
+	 * Refuse a timed frame 0 off the group's key, for a group handed out empty to a writer that
+	 * stamps frame 0 itself (a fill's): every other path creates the group from frame 0.
+	 */
+	keyGroup: (group: GroupProducer) => void;
 	/** Bind the group to its immutable track codec. */
 	bindGroupCompression: (group: GroupProducer, compressed: boolean) => void;
 	/** Admit a received stored slice without recompressing it. */
@@ -1746,6 +1747,12 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	appendNext: () => {
+		throw new Error("track.ts not loaded");
+	},
+	createEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
+	appendEmpty: () => {
 		throw new Error("track.ts not loaded");
 	},
 	producerLargest: () => {
@@ -2139,6 +2146,9 @@ export const hooks: {
 		throw new Error("group.ts not loaded");
 	},
 	bindGroupTimed: () => {
+		throw new Error("group.ts not loaded");
+	},
+	keyGroup: () => {
 		throw new Error("group.ts not loaded");
 	},
 	limitGroup: () => {

@@ -6,7 +6,7 @@
 use crate::support;
 use moq_net::{Version, origin, track};
 use std::time::Duration;
-use support::AppendNext;
+use support::AppendNext as _;
 use support::harness::{MockConnectOptions, connect_mock};
 
 fn origin(hop: u64) -> origin::Producer {
@@ -19,7 +19,7 @@ fn origin(hop: u64) -> origin::Producer {
 
 #[kio::test]
 async fn sequential_viewers_share_the_relays_fetched_groups() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-07-wip"] {
 		let version: Version = version.parse().unwrap();
 		let publisher = origin(1);
 		let broadcast = publisher.route("room", origin::RouteOptions::default()).unwrap();
@@ -53,14 +53,13 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 			viewers.push((viewer, pair, remote));
 		}
 		for round in 0..3 {
-			let mut group = track.append_next().unwrap();
-			let key = group.start;
-			group
-				.write_frame(
+			let group = track
+				.append_group(
 					moq_net::Timestamp::from_millis(round * 1000).unwrap(),
 					b"payload".as_ref(),
 				)
 				.unwrap();
+			let key = group.start;
 			group.finish().unwrap();
 			for (i, (_, _, remote)) in viewers.iter().enumerate() {
 				let mut group = remote.track("video").unwrap().fetch_group(key, None).await.unwrap();
@@ -99,54 +98,53 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 /// past what the relay's copy knows: the request the read makes, never a fill beside it.
 #[kio::test]
 async fn a_group_fetched_as_written_is_asked_upstream_once() {
-	// FETCH's lite stream type is 3 on lite-06; lite-07 asks with a bounded SUBSCRIBE (2).
-	for (version, kind) in [("moq-lite-06", 3), ("moq-lite-07-wip", 2)] {
-		let version: Version = version.parse().unwrap();
-		let publisher = origin(1);
-		let broadcast = publisher.route("room", origin::RouteOptions::default()).unwrap();
-		let track = broadcast
-			.broadcast()
-			.create_track(
-				"video",
-				track::Info::default()
-					.with_timescale(moq_net::Timescale::MILLI)
-					.with_max_age(None),
-			)
-			.unwrap();
-		let relay = origin(2);
-		let mut options = MockConnectOptions::new(version);
-		options.client_publish = Some(publisher.consume());
-		options.server_subscribe = Some(relay.clone());
-		let upstream = connect_mock(options).await;
-		let viewer = origin(3);
-		let mut options = MockConnectOptions::new(version);
-		options.server_publish = Some(relay.consume());
-		options.client_subscribe = Some(viewer.clone());
-		let _downstream = connect_mock(options).await;
-		let remote = viewer
-			.consume()
-			.follow("room", None)
-			.unwrap()
-			.available()
-			.await
-			.unwrap()
-			.unwrap();
-		for round in 0..5 {
-			let mut group = track.append_next().unwrap();
-			let key = group.start;
-			for _ in 0..4 {
-				group
-					.write_frame(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
-					.unwrap();
-			}
-			group.finish().unwrap();
-			let mut group = remote.track("video").unwrap().fetch_group(key, None).await.unwrap();
-			while group.read_frame().await.unwrap().is_some() {}
-			let asked = (upstream.server_transport.bidi_types().into_iter())
-				.filter(|found| *found == kind)
-				.count();
-			assert_eq!(asked, round + 1, "{version}: group {key}");
+	// Lite-07 asks with a bounded SUBSCRIBE (2). A copy received over lite-05/06 answers no fetch.
+	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let kind = 2;
+	let publisher = origin(1);
+	let broadcast = publisher.route("room", origin::RouteOptions::default()).unwrap();
+	let track = broadcast
+		.broadcast()
+		.create_track(
+			"video",
+			track::Info::default()
+				.with_timescale(moq_net::Timescale::MILLI)
+				.with_max_age(None),
+		)
+		.unwrap();
+	let relay = origin(2);
+	let mut options = MockConnectOptions::new(version);
+	options.client_publish = Some(publisher.consume());
+	options.server_subscribe = Some(relay.clone());
+	let upstream = connect_mock(options).await;
+	let viewer = origin(3);
+	let mut options = MockConnectOptions::new(version);
+	options.server_publish = Some(relay.consume());
+	options.client_subscribe = Some(viewer.clone());
+	let _downstream = connect_mock(options).await;
+	let remote = viewer
+		.consume()
+		.follow("room", None)
+		.unwrap()
+		.available()
+		.await
+		.unwrap()
+		.unwrap();
+	for round in 0..5 {
+		let mut group = track.append_next(b"payload".as_ref()).unwrap();
+		let key = group.start;
+		for _ in 1..4 {
+			group
+				.write_frame(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
+				.unwrap();
 		}
+		group.finish().unwrap();
+		let mut group = remote.track("video").unwrap().fetch_group(key, None).await.unwrap();
+		while group.read_frame().await.unwrap().is_some() {}
+		let asked = (upstream.server_transport.bidi_types().into_iter())
+			.filter(|found| *found == kind)
+			.count();
+		assert_eq!(asked, round + 1, "{version}: group {key}");
 	}
 }
 
@@ -177,11 +175,7 @@ async fn fanned(up: &str, down: &str, count: u64, viewers: usize) -> Fanned {
 		)
 		.unwrap();
 	for _ in 0..count {
-		let mut group = track.append_next().unwrap();
-		let key = group.start;
-		group
-			.write_frame(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
-			.unwrap();
+		let group = track.append_next(b"payload".as_ref()).unwrap();
 		group.finish().unwrap();
 	}
 	let relay = origin(2);
@@ -251,50 +245,47 @@ async fn read_groups(reader: &mut track::Subscriber, keys: std::ops::Range<u64>,
 /// of a group it leaves out, which that subscription never delivers.
 #[kio::test]
 async fn a_fetch_outside_the_relays_subscription_is_filled() {
-	for up in ["moq-lite-06", "moq-lite-07-wip"] {
-		let fanned = fanned(up, "moq-lite-07-wip", 3, 2).await;
-		// Group 0 alone, by time, so the relay subscribes upstream for it and learns of group 2.
-		let mut reader = fanned.viewers[0]
-			.track("video")
-			.unwrap()
-			.subscribe(track::Subscription::default().with_ranges([support::keys(0..=0)]))
-			.await
-			.unwrap();
-		read_groups(&mut reader, 0..1, up).await;
-		fetch_whole(&fanned.viewers[1], 1, up).await;
-		drop(reader);
-	}
+	let up = "moq-lite-07-wip";
+	let fanned = fanned(up, up, 3, 2).await;
+	// Group 0 alone, by time, so the relay subscribes upstream for it and learns of group 2.
+	let mut reader = fanned.viewers[0]
+		.track("video")
+		.unwrap()
+		.subscribe(track::Subscription::default().with_ranges([support::keys(0..=0)]))
+		.await
+		.unwrap();
+	read_groups(&mut reader, 0..1, up).await;
+	fetch_whole(&fanned.viewers[1], 1, up).await;
+	drop(reader);
 }
 
 /// A relay copy no reader subscribes to any more, still held by a fetch of its own, answers a
-/// lite-07 viewer's fetch of a group it holds, whatever version feeds it.
+/// lite-07 viewer's fetch of a group it holds.
 #[kio::test]
 async fn an_idle_relay_copy_answers_a_fetch() {
-	for up in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
-		let fanned = fanned(up, "moq-lite-07-wip", 4, 2).await;
-		// Asked of nothing that answers, so the relay's fetch of a later group holds its copy.
-		let _requests = fanned.track.requests();
-		let mut reader = fanned.viewers[0]
-			.track("video")
-			.unwrap()
-			.subscribe(track::Subscription::default().with_ranges([support::keys(0..)]))
-			.await
-			.unwrap();
-		// Older wires may start the relay's feed past the oldest group.
-		while kio::clock::timeout(Duration::from_secs(5), reader.recv_group())
-			.await
-			.unwrap_or_else(|_| panic!("{up}: group 3 never arrived"))
-			.unwrap()
-			.unwrap()
-			.start < 3
-		{}
-		let held = followed(&fanned.relay).await.track("video").unwrap();
-		let holding = kio::clock::sim::spawn(async move { held.fetch_group(9, None).await.map(|_| ()) });
-		drop(reader);
-		kio::clock::sleep(Duration::from_secs(1)).await;
-		fetch_whole(&fanned.viewers[1], 3, up).await;
-		holding.abort();
-	}
+	let up = "moq-lite-07-wip";
+	let fanned = fanned(up, up, 4, 2).await;
+	// Asked of nothing that answers, so the relay's fetch of a later group holds its copy.
+	let _requests = fanned.track.requests();
+	let mut reader = fanned.viewers[0]
+		.track("video")
+		.unwrap()
+		.subscribe(track::Subscription::default().with_ranges([support::keys(0..)]))
+		.await
+		.unwrap();
+	while kio::clock::timeout(Duration::from_secs(5), reader.recv_group())
+		.await
+		.unwrap_or_else(|_| panic!("{up}: group 3 never arrived"))
+		.unwrap()
+		.unwrap()
+		.start < 3
+	{}
+	let held = followed(&fanned.relay).await.track("video").unwrap();
+	let holding = kio::clock::sim::spawn(async move { held.fetch_group(9, None).await.map(|_| ()) });
+	drop(reader);
+	kio::clock::sleep(Duration::from_secs(1)).await;
+	fetch_whole(&fanned.viewers[1], 3, up).await;
+	holding.abort();
 }
 
 /// A cold relay asks its upstream once for an older group a viewer fetches: the request the
@@ -304,9 +295,9 @@ async fn an_idle_relay_copy_answers_a_fetch() {
 async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 	let fanned = fanned("moq-lite-07-wip", "moq-lite-07-wip", 0, 1).await;
 	for key in 4..10 {
-		let mut group = fanned.track.create_group(moq_net::group::Info { start: key }).unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
+		let group = fanned
+			.track
+			.create_group(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -339,9 +330,8 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 
 /// Write group `key` of `track` with one frame, as `fanned` does.
 fn write_group(track: &track::Producer, key: u64) {
-	let mut group = track.create_group(moq_net::group::Info { start: key }).unwrap();
-	group
-		.write_frame(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
+	let group = track
+		.create_group(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
 		.unwrap();
 	group.finish().unwrap();
 }
