@@ -26,11 +26,11 @@
 		"@moq/clock": "workspace:^",
 		"@moq/net": "workspace:^",
 		"commander": "^15.1.0",
-		"jose": "^6.2.17",
+		"jose": "^6.2.18",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.4",
+		"@types/bun": "^1.4.5",
 		"@types/node": "^26.6.6",
 		"typescript": "7.0.2"
 	}
