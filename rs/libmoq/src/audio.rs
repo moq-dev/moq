@@ -201,7 +201,35 @@ pub struct Audio {
 }
 
 impl Audio {
-	/// Track a built encoder under the broadcast's `children` and return its handle.
+	/// Encode PCM frames into an audio track and return its handle.
+	pub fn publish(
+		&mut self,
+		target: crate::publish::Target<'_>,
+		input: moq_audio::encode::Input,
+		options: moq_audio::encode::Options,
+		reserve: bool,
+	) -> Result<Id, Error> {
+		let producer = moq_audio::encode::Producer::new(target.producer, target.catalog.clone(), input, &options)?;
+		self.insert(target.children, producer, &options, reserve)
+	}
+
+	/// Encode PCM frames onto the track a subscriber's `request` asks for and return its handle.
+	pub(crate) fn publish_requested(
+		&mut self,
+		requested: crate::publish::Requested,
+		input: moq_audio::encode::Input,
+		options: moq_audio::encode::Options,
+		reserve: bool,
+	) -> Result<Id, Error> {
+		let crate::publish::Requested {
+			request,
+			catalog,
+			children,
+		} = requested;
+		let producer = moq_audio::encode::Producer::requested(request, catalog, input, &options)?;
+		self.insert(&children, producer, &options, reserve)
+	}
+
 	fn insert(
 		&mut self,
 		children: &crate::publish::Children,
@@ -398,20 +426,12 @@ pub unsafe extern "C" fn moq_encode_audio(
 		options.track = Some(name);
 
 		let allocator = ffi::parse_id_optional(allocator)?;
-		// Everything the producer needs from the global state, taken out of it, as
-		// moq_encode_video does: every other call would wait behind the encoder coming up.
-		let (mut producer, catalog, children) = {
-			let mut state = State::lock();
-			if let Some(id) = allocator {
-				options.bandwidth = state.bandwidth.allocator(id)?;
-			}
-			let target = state.publish.target(broadcast)?;
-			(target.producer.clone(), target.catalog.clone(), target.children.clone())
-		};
-		let encoder = moq_audio::encode::Producer::new(&mut producer, catalog, input, &options)?;
-		State::lock()
-			.audio
-			.insert(&children, encoder, &options, allocator.is_some())
+		let mut state = State::lock();
+		if let Some(id) = allocator {
+			options.bandwidth = state.bandwidth.allocator(id)?;
+		}
+		let State { publish, audio, .. } = &mut *state;
+		audio.publish(publish.target(broadcast)?, input, options, allocator.is_some())
 	})
 }
 
@@ -440,19 +460,17 @@ pub unsafe extern "C" fn moq_track_request_encode_audio(
 		let (input, mut options) = unsafe { encode_options(input, output)? };
 
 		let allocator = ffi::parse_id_optional(allocator)?;
-		// Under the lock, unlike moq_encode_audio: accepting the request and joining the
-		// broadcast's children must not race its close, which would strand the subscriber.
 		let mut state = State::lock();
 		if let Some(id) = allocator {
 			options.bandwidth = state.bandwidth.allocator(id)?;
 		}
-		let crate::publish::Requested {
-			request,
-			catalog,
-			children,
-		} = state.publish.track_request_take(request)?;
-		let encoder = moq_audio::encode::Producer::requested(request, catalog, input, &options)?;
-		state.audio.insert(&children, encoder, &options, allocator.is_some())
+		let State { publish, audio, .. } = &mut *state;
+		audio.publish_requested(
+			publish.track_request_take(request)?,
+			input,
+			options,
+			allocator.is_some(),
+		)
 	})
 }
 
