@@ -82,3 +82,10 @@ test("a bitrate past u64 is absent, as Rust's is", () => {
 	});
 	expect(health.renditions.video.bitrate).toBeUndefined();
 });
+
+test("a fractional interval serializes as whole milliseconds, as Rust's does", () => {
+	const c = cases.find((c) => (c.health as { interval?: number }).interval !== undefined);
+	if (!c) throw new Error("missing fixture");
+	const health = Health.toJSON(grade({ ...c, interval: c.interval + 0.5 })) as { interval: number };
+	expect(health.interval).toBe(c.interval);
+});

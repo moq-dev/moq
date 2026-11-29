@@ -88,7 +88,6 @@ export class Producer<T> {
 	// End the track with an error, so a consumer sees the failure rather than a clean end.
 	#abort(err: unknown): void {
 		if (this.#closed) return;
-		this.#closed = true;
 		const abort = err instanceof Error ? err : new Error(String(err));
 
 		// Close the group with the same error first. A consumer that already pulled it holds its own
@@ -97,6 +96,7 @@ export class Producer<T> {
 		this.#group?.abort(abort);
 		this.#group = undefined;
 		this.#track.abort(abort);
+		this.#closed = true;
 	}
 
 	/** Finish the track, closing the group, and return it as {@link Finished}. */

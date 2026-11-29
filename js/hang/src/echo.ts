@@ -9,7 +9,7 @@ import type { Path } from "@moq/net";
 import * as z from "zod/mini";
 import { MOQ_EPOCH_UNIX_MILLIS } from "./catalog/clock.ts";
 import { u53Schema } from "./catalog/integers.ts";
-import { millisSchema, renditionsSchema } from "./snapshot.ts";
+import { millisSchema, renditionsSchema, toWire } from "./snapshot.ts";
 import { TransportSchema } from "./stats.ts";
 
 /** The newest received media timestamp paired with its arrival wall time. */
@@ -54,7 +54,7 @@ export const RenditionSchema = z.object({
 });
 /** One rendition's delivery counters and latest playout measurements. */
 export type Rendition = z.infer<typeof RenditionSchema>;
-/** One cumulative viewer report, keyed by the catalog's rendition IDs. */
+/** One cumulative viewer report, keyed by the catalog's rendition IDs. Serialize a parsed one through {@link toJSON}. */
 export const SnapshotSchema = z.looseObject({
 	// Connection measurements; unavailable fields remain absent.
 	transport: z.optional(TransportSchema),
@@ -65,6 +65,11 @@ export const SnapshotSchema = z.looseObject({
 export type Snapshot = z.infer<typeof SnapshotSchema>;
 /** What a viewer writes for one report: {@link Snapshot} with plain numbers, durations in milliseconds and walls in milliseconds since the MoQ epoch. */
 export type SnapshotInput = z.input<typeof SnapshotSchema>;
+
+/** `snapshot` as its JSON carries it, durations in whole milliseconds and walls in milliseconds since the MoQ epoch, ready for `JSON.stringify`. */
+export function toJSON(snapshot: Snapshot): unknown {
+	return toWire(snapshot);
+}
 
 /** The suffix identifying viewer feedback broadcasts at announce time. */
 export const SUFFIX = ".echo";

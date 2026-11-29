@@ -5,7 +5,7 @@
  */
 import * as z from "zod/mini";
 import { u53Schema } from "./catalog/integers.ts";
-import { durationMeasurementSchema, measurementSchema, renditionsSchema } from "./snapshot.ts";
+import { durationMeasurementSchema, measurementSchema, renditionsSchema, toWire } from "./snapshot.ts";
 /** Transport gauges and cumulative loss counters known to the observer. */
 export const TransportSchema = z.object({
 	// Latest round-trip time, in milliseconds on the wire.
@@ -38,7 +38,7 @@ export const RenditionSchema = z.object({
 export type Rendition = z.infer<typeof RenditionSchema>;
 /** What a publisher writes for one rendition: {@link Rendition} with plain numbers. */
 export type RenditionInput = z.input<typeof RenditionSchema>;
-/** One cumulative publisher report, keyed by the catalog's rendition IDs. */
+/** One cumulative publisher report, keyed by the catalog's rendition IDs. Serialize a parsed one through {@link toJSON}. */
 export const SnapshotSchema = z.looseObject({
 	// Connection measurements; unavailable fields remain absent.
 	transport: z.optional(TransportSchema),
@@ -49,3 +49,8 @@ export const SnapshotSchema = z.looseObject({
 export type Snapshot = z.infer<typeof SnapshotSchema>;
 /** What a publisher writes for one report: {@link Snapshot} with plain numbers, durations in milliseconds. */
 export type SnapshotInput = z.input<typeof SnapshotSchema>;
+
+/** `snapshot` as its JSON carries it, durations back in whole milliseconds, ready for `JSON.stringify`. */
+export function toJSON(snapshot: Snapshot): unknown {
+	return toWire(snapshot);
+}

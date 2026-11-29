@@ -1,4 +1,4 @@
-//! The catalog producer with typed and untyped extensions.
+//! Round trips of hang catalog extensions through the catalog producer.
 
 use std::task::Poll;
 

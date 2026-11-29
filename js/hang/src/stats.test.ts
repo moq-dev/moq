@@ -7,15 +7,18 @@ import * as Echo from "./echo";
 import { toWire as wire } from "./snapshot";
 import * as Stats from "./stats";
 
-for (const [name, schema] of [
-	["../../../rs/hang/fixtures/stats-snapshot.json", Stats.SnapshotSchema],
-	["../../../rs/hang/fixtures/echo-snapshot.json", Echo.SnapshotSchema],
-	["../../../rs/hang/fixtures/stats-zero.json", Stats.SnapshotSchema],
-	["../../../rs/hang/fixtures/echo-zero.json", Echo.SnapshotSchema],
+for (const [name, roundTrip] of [
+	[
+		"../../../rs/hang/fixtures/stats-snapshot.json",
+		(input: unknown) => Stats.toJSON(Stats.SnapshotSchema.parse(input)),
+	],
+	["../../../rs/hang/fixtures/echo-snapshot.json", (input: unknown) => Echo.toJSON(Echo.SnapshotSchema.parse(input))],
+	["../../../rs/hang/fixtures/stats-zero.json", (input: unknown) => Stats.toJSON(Stats.SnapshotSchema.parse(input))],
+	["../../../rs/hang/fixtures/echo-zero.json", (input: unknown) => Echo.toJSON(Echo.SnapshotSchema.parse(input))],
 ] as const) {
 	test(`shared Rust fixture ${name} round trips through JS`, async () => {
 		const input = await Bun.file(new URL(name, import.meta.url)).json();
-		expect(wire(schema.parse(input))).toEqual(input);
+		expect(JSON.parse(JSON.stringify(roundTrip(input)))).toEqual(input);
 	});
 }
 

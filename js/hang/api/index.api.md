@@ -75,6 +75,7 @@ export namespace Echo {
 	}, $loose>;
 	export const TRACK: "feedback.json";
 	export function isEcho(path: Net.Path.Valid): boolean;
+	export function toJSON(snapshot: Echo.Snapshot): unknown;
 }
 
 export namespace Health {
@@ -204,5 +205,6 @@ export namespace Stats {
 		rate: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>>, ZodMiniTransform<U53 | undefined, U53 | null>>>;
 		rtt: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>>, ZodMiniTransform<Net.Clock.Duration | undefined, Net.Clock.Duration | null>>>;
 	}, $strip>;
+	export function toJSON(snapshot: Stats.Snapshot): unknown;
 }
 ```
