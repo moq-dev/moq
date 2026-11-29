@@ -244,7 +244,6 @@ impl Client {
 				wait: self.report_wait,
 				since: None,
 				held: Vec::new(),
-				keyframes: Default::default(),
 				bytes: 0,
 			})),
 		};
@@ -464,30 +463,6 @@ impl Video {
 		Ok(frames)
 	}
 
-	/// Whether one whole access unit opens on a keyframe by the splitter's reckoning, the frame
-	/// [`Ingest::publish`] starts a stream on. Split apart from the stream's own splitter, whose
-	/// state this leaves alone.
-	fn keyframe(&self, data: &[u8]) -> bool {
-		let pts = moq_net::Timestamp::ZERO;
-		let frames = match self {
-			Self::H264 { .. } => {
-				let mut split = h264::Split::new();
-				split.decode(data, pts).and_then(|mut frames| {
-					frames.extend(split.flush(pts)?);
-					Ok(frames)
-				})
-			}
-			Self::H265 { .. } => {
-				let mut split = h265::Split::new();
-				split.decode(data, pts).and_then(|mut frames| {
-					frames.extend(split.flush(pts)?);
-					Ok(frames)
-				})
-			}
-		};
-		frames.is_ok_and(|frames| frames.first().is_some_and(|frame| frame.keyframe))
-	}
-
 	/// Drop any access unit the splitter holds, keeping its parameter sets.
 	fn reset(&mut self) {
 		match self {
@@ -650,8 +625,8 @@ enum Timing {
 	Waiting(Box<Waiting>),
 	/// Placed: the timebase's zero is `reference`, in Unix microseconds, [`LEAD`] before the
 	/// earliest stream zero, so each stream's timestamps are its own moved by its zero's distance
-	/// from it.
-	Placed { reference: i128 },
+	/// from it. Placed `at` that instant, which a stream's wait for its first keyframe counts from.
+	Placed { reference: i128, at: kio::clock::Instant },
 }
 
 struct Waiting {
@@ -667,8 +642,6 @@ struct Waiting {
 	/// with the video parameters its stream had then, since retina strips in-band parameter sets
 	/// and a later frame may change the stream's.
 	held: Vec<(CodecItem, Option<VideoParameters>)>,
-	/// The streams `held` keeps a clean keyframe of, by the splitter's reckoning.
-	keyframes: std::collections::HashSet<usize>,
 	/// The payload and parameter set bytes `held` keeps.
 	bytes: usize,
 }
@@ -686,9 +659,8 @@ impl Timing {
 impl Waiting {
 	/// Hold a frame of `stream_id`, keeping only what a decoder needs: a video stream from its
 	/// latest random access point on, and audio from the first video held on in a session with
-	/// video, since audio waits for the video's first keyframe. `keyframe` says the splitter will
-	/// start the stream on it.
-	fn hold(&mut self, item: CodecItem, params: Option<VideoParameters>, video: bool, keyframe: bool) {
+	/// video, since audio waits for the video's first keyframe.
+	fn hold(&mut self, item: CodecItem, params: Option<VideoParameters>, video: bool) {
 		if let Some((stream_id, ..)) = media(&item) {
 			self.since.get_or_insert_with(kio::clock::now);
 			// Only a picture whole at once replaces what is held: a gradual-refresh recovery point,
@@ -697,10 +669,6 @@ impl Waiting {
 			if matches!(&item, CodecItem::VideoFrame(frame) if frame.is_random_access_point() && frame.loss() == 0) {
 				self.held
 					.retain(|(held, _)| media(held).is_none_or(|(id, ..)| id != stream_id));
-				self.keyframes.remove(&stream_id);
-			}
-			if keyframe {
-				self.keyframes.insert(stream_id);
 			}
 		}
 		self.held.push((item, params));
@@ -855,19 +823,9 @@ impl Ingest {
 			self.publish(item, params)?;
 			return Ok(None);
 		};
-		if let Some((stream_id, ..)) = media(&item)
-			&& let Some(stream) = self.streams.get(stream_id).and_then(Option::as_ref)
-		{
-			// Classified as publishing will, so a stream starting on a recovery point holds its
-			// keyframe too.
-			let keyframe = match (&item, &stream.track) {
-				(CodecItem::VideoFrame(frame), Track::Video(video)) => {
-					frame.loss() == 0 && video.keyframe(frame.data())
-				}
-				_ => false,
-			};
+		if media(&item).is_some_and(|(stream_id, ..)| self.streams.get(stream_id).is_some_and(Option::is_some)) {
 			let params = parameters(streams, &item).cloned();
-			waiting.hold(item, params, self.video, keyframe);
+			waiting.hold(item, params, self.video);
 		}
 		// Checked here too, not only when the pull loop wakes for it: a timeout polls the session
 		// first, so frames that keep arriving ready would hold that wake off.
@@ -926,7 +884,13 @@ impl Ingest {
 		}
 
 		// The session is placed: the catalog may go out.
-		let Timing::Waiting(waiting) = std::mem::replace(&mut self.timing, Timing::Placed { reference }) else {
+		let Timing::Waiting(waiting) = std::mem::replace(
+			&mut self.timing,
+			Timing::Placed {
+				reference,
+				at: kio::clock::now(),
+			},
+		) else {
 			unreachable!("only a waiting session is released");
 		};
 		let Waiting { gate, held, .. } = *waiting;
@@ -960,7 +924,7 @@ impl Ingest {
 			),
 			_ => return Ok(()),
 		};
-		let Timing::Placed { reference } = self.timing else {
+		let Timing::Placed { reference, .. } = self.timing else {
 			unreachable!("frames publish once the session is placed");
 		};
 		let Some(stream) = self.streams.get_mut(stream_id).and_then(Option::as_mut) else {
@@ -1037,29 +1001,27 @@ impl Ingest {
 		Ok(())
 	}
 
-	/// When the first video stream still owed a keyframe gives up: its first since `playing`, or
-	/// its next since a loss held it. A stream whose clean keyframe is held through a report wait
-	/// is owed none.
+	/// When the first video stream still owed a keyframe gives up: its first since the session
+	/// was placed (or since `playing`, while nothing is held), or its next since a loss held it.
 	fn keyframe_deadline(
 		&self,
 		playing: kio::clock::Instant,
 		timeout: std::time::Duration,
 	) -> Option<kio::clock::Instant> {
-		// A keyframe held through a report wait publishes when the wait ends, which runs on its
-		// own clock, so its stream is owed nothing.
-		let holds_keyframe = |stream_id| match &self.timing {
-			Timing::Waiting(waiting) => waiting.keyframes.contains(&stream_id),
-			Timing::Placed { .. } => false,
+		// Frames held for sender reports publish when the wait ends, on its own clock, so no
+		// keyframe is owed before then.
+		let first = match &self.timing {
+			Timing::Waiting(waiting) if waiting.since.is_some() => return None,
+			Timing::Waiting(_) => playing,
+			Timing::Placed { at, .. } => *at,
 		};
 		self.streams
 			.iter()
-			.enumerate()
-			.filter_map(|(stream_id, stream)| Some((stream_id, stream.as_ref()?)))
-			.filter(|(_, stream)| matches!(stream.track, Track::Video(_)))
-			.filter(|(stream_id, _)| !holds_keyframe(*stream_id))
-			.filter_map(|(_, stream)| match stream.held {
+			.flatten()
+			.filter(|stream| matches!(stream.track, Track::Video(_)))
+			.filter_map(|stream| match stream.held {
 				Some(held) => Some(held),
-				None if !stream.started => Some(playing),
+				None if !stream.started => Some(first),
 				None => None,
 			})
 			.map(|since| since.saturating_add(timeout))
@@ -2604,7 +2566,6 @@ mod tests {
 				wait: REPORT_INTERVAL,
 				since: None,
 				held: Vec::new(),
-				keyframes: Default::default(),
 				bytes: 0,
 			})),
 		};
