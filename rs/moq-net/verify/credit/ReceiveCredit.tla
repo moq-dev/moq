@@ -47,6 +47,8 @@ CONSTANTS
     Late,       \* a group's first reader may pick it up after its writer started, or every
                 \* cursor pass it over first
     Leave,      \* a group's last reader may leave
+    Reopen,     \* a group nobody was owed may be owed again: a cursor widens back onto it, or a
+                \* new reader picks it up after its readers left
     Plain,      \* streams read with `read()`, never leased
     Shrink      \* how far the connection window may shrink once, or 0
 
@@ -456,6 +458,16 @@ Drop(s) ==
     /\ woken' = [woken EXCEPT ![s] = woken[s] \/ pc[s] = "paused"]
     /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, charge, slot, wr, rd, refused>>
 
+\* A group nobody was owed is owed again before its writer finished: a cursor widens its ranges
+\* or raises its cap back onto it, or a new reader picks it up after its readers left. The gate
+\* closes again over whatever credit the stream was granted while it was open.
+Again(s) ==
+    /\ Reopen
+    /\ pc[s] # "done"
+    /\ held[s] = "gone"
+    /\ held' = [held EXCEPT ![s] = "late"]
+    /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, woken, charge, slot, wr, rd, refused>>
+
 Done == \A s \in Streams : pc[s] = "done"
 
 Init ==
@@ -484,7 +496,7 @@ System == \E s \in Streams : SystemOf(s)
 
 Next ==
     \/ System
-    \/ \E s \in Streams : Drop(s)
+    \/ \E s \in Streams : Drop(s) \/ Again(s)
     \/ ShrinkWindow
     \/ Done /\ UNCHANGED vars
 
