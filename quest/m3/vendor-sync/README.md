@@ -10,6 +10,11 @@ since the last run gets its own child.
 
 ## Plan
 
+Narrowed 2026-11-29 (maintainer, /quest-plan): the media crates useful
+without MoQ move to moq-dev/kodecs ([kodecs](/quest/m4/kodecs/README.md)),
+and each one's child here moves with it; the rule below still holds for the
+rest.
+
 Decided 2026-10-30 (maintainer). moq vendors upstream code in-tree rather than
 keeping forks in separate repositories, and cargo-deny cannot see an advisory
 in vendored code, so checking upstream is recurring work. One questline covers
