@@ -12,16 +12,16 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster): ✅ include `qmux` (
 
 Core design:
 
-1. **Encode once on ingest**: Cache immutable, reference-counted (`Bytes`) wire-framed group/frame body per active `moq-lite` wire version on `Group` (populated lazily on first viewer of that version). Per-viewer egress prepends only its 1 to 3 B `(type, subscribe_id)` varint prefix on the stack instead of re-encoding identical varint headers N times into fresh `Vec<u8>` buffers.
-2. **Concrete unboxed relay transport enum**: Replace mandatory `Server::handshake` boxing (`rs/moq-net/src/server.rs:452-457`, `rs/moq-net/src/transport/boxed.rs`, `rs/moq-net/src/transport/open.rs`) on the relay hot path with a concrete dispatch enum (`UringQuic`, `TokioQuic`, `QMux`, `Boxed` fallback). Eliminate the per-open `Box<dyn ErasedSend>`, `Arc<Listed>` mutex, `lines.listing` `HashMap<u64, Weak<Listed>>` insert/remove, and `SendWrapper`-checked `Local<T>` double-boxing on `io_uring` workers.
-3. **One-shot group push**: When the fast-path fanout delivers an already-complete group (such as `chat`, audio, or cached GOPs) and the peer's transport has stream and send-window credit, perform `open_uni + write_slices + finish` in one connection borrow without spawning a `GroupServe` task into `kio::Tasks`, allocating `Box<Objects>`, `Box<Billing<Offset>>`, or boxing stream offsets via `Box<dyn Any>`. Fall back cleanly to `GroupServe` whenever a group is still streaming or hits transport backpressure/reset accounting (`RESET_STREAM_AT` reliable size tracking).
+1. **Encode once in the session/egress layer (payload subscriptions only)**: Hold a per-group immutable, reference-counted (`Bytes`) wire-framed group/frame body cache in the session/egress layer (`moq-wire` or `moq-relay`, keyed by `(group identity, wire version)` rather than on `moq_net::Group`, so the data model stays free of wire encoding and aligns cleanly with [moq-wire](/quest/m3/moq-wire-crate.md)). Restrict this shared-buffer fast path strictly to whole-group **payload** subscriptions; keep `lite-07` `Meta` (headers-only) subscriptions on `GroupServe` so a metadata subscriber and a payload subscriber never receive each other's body. Per-viewer egress prepends only its 1 to 3 B `(type, subscribe_id)` varint prefix on the stack instead of re-encoding identical varint headers N times into fresh `Vec<u8>` buffers.
+2. **Monomorphized session path with concrete dispatch enum in `moq-relay`**: Because `moq-tokio`, `moq-uring`, and `qmux` all depend on `moq-net` (and will depend on `moq-wire`), neither `moq-net` nor `moq-wire` can name their concrete connection types without a Cargo cycle. Expose a generic/monomorphized `Session<T: Transport>` (or concrete egress hook) in `moq-net`/`moq-wire`, define the concrete dispatch enum (`UringQuic`, `TokioQuic`, `QMux`, `Boxed` fallback) up in `moq-relay`, and keep `Boxable` (`boxed.rs`) as the erased fallback for custom and IETF transports. This eliminates the per-open `Box<dyn ErasedSend>`, `Arc<Listed>` mutex, `lines.listing` `HashMap<u64, Weak<Listed>>` insert/remove, and `SendWrapper`-checked `Local<T>` double-boxing on relay workers.
+3. **One-shot group push**: When the fast-path fanout delivers an already-complete whole-group payload (such as `chat`, audio, or cached GOPs) and the peer's transport has stream and send-window credit, perform `open_uni + write_slices + finish` in one connection borrow without spawning a `GroupServe` task into `kio::Tasks`, allocating `Box<Objects>`, `Box<Billing<Offset>>`, or boxing stream offsets via `Box<dyn Any>`. Fall back cleanly to `GroupServe` whenever a group is still streaming, serves a `Meta` subscription, or hits transport backpressure/reset accounting (`RESET_STREAM_AT` reliable size tracking).
 
 Acceptance:
 
-- Before/after `just bench-fanout`, `just bench-profile instructions`, and `just bench-profile heap` across `quic`, `ws`, `wss`, `tcp`, and `tls` (`chat`, `fanout`, `video`), plus `SESSION_ALLOCS=1` (`rs/moq-net` / `rs/moq-relay` session benches) and `just test interop --all`.
-- Target: erase the ~100k `model` -> `session` gap in `bench-fanout`, drop steady-state heap allocations per delivered frame from 34 to 49 down to <=2 on complete groups, and cut session CPU across both QUIC and `qmux`.
+- Measure concrete unboxed transports with paired real-relay profiles (`just bench-profile instructions`, `just bench-profile heap`, and `just bench-relay` across `quic`, `ws`, `wss`, `tcp`, and `tls` on `chat`, `fanout`, and `video`), plus `SESSION_ALLOCS=1` (`rs/moq-net` / `rs/moq-relay` session benches) and `just test interop --all`. Keep `just bench-fanout` (`transport::memory`, which exercises the boxed fallback) as a fallback regression check rather than the unboxed measurement.
+- Target: drop steady-state heap allocations per delivered frame from 34 to 49 down to <=2 on complete payload groups, and cut session + erasure CPU from ~50k to 66k down to ~1.5k to 3k instructions/frame across QUIC and `qmux`.
 
-Public API: none (or internal-only workspace hooks between `moq-net`, `moq-tokio`, `moq-uring`, `qmux`, and `moq-relay`). Wire: none.
+Public API: none (internal workspace hooks between `moq-net`/`moq-wire`, `moq-tokio`, `moq-uring`, `qmux`, and `moq-relay`). Wire: none.
 
 ## Required
 
@@ -29,6 +29,7 @@ Public API: none (or internal-only workspace hooks between `moq-net`, `moq-tokio
 
 ## Related
 
+- [Move wire protocols and sessions out of moq-net into moq-wire](/quest/m3/moq-wire-crate.md) - keeps wire encoding and the per-group encoded-bytes cache out of `moq-net`'s data model
 - [The relay allocates less per delivered frame](/quest/m4/perf/relay-allocs.md) - earlier allocation profile that identified `boxed.rs` / `ErasedRecv::poll_lease` churn
 - [Stream transports](/quest/m4/stream-transports/README.md) - complementary `qmux` / `io_uring` TCP and WebSocket work
 - [Shared group serving and ingest](/quest/m4/shared-serve.md) - deduplicates `lite`/`ietf` serving logic

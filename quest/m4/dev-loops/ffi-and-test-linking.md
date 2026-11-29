@@ -17,12 +17,12 @@ Baseline (2026-11-28 audit, `.github/compile-time-audit.json`):
 Approach:
 
 1. **Single `cdylib`-only FFI dev build**:
-   - Build `moq-ffi` in dev/check lanes with `--crate-type cdylib` (skipping `staticlib` `libmoq_ffi.a` archiving), using dynamic linking for Go dev checks in `sh/go/` while keeping staticlib archiving strictly in release packaging scripts (`rs/moq-ffi/build.sh`, `rs/libmoq/build.sh`).
-   - Audit why `py` and `dart` require a separate `testing` feature build (`target/ffi-testing`): unify testing hooks behind runtime/env or a single dev feature set if safe (keeping release builds clean of test hooks), so `just ci` links `libmoq_ffi.so` once instead of twice.
+   - Audit every staticlib (`libmoq_ffi.a`) consumer in dev checks (`sh/swift/check.sh`, `sh/go/stage.sh`, `sh/cpp/ffi.py`, and `sh/c/`) and switch them to link dynamically against `libmoq_ffi.so`/`libmoq_ffi.dylib` in dev/check lanes (or keep `.a` strictly scoped to any lane that cannot link dynamically), while keeping full staticlib archiving in release packaging scripts (`rs/moq-ffi/build.sh`, `rs/libmoq/build.sh`).
+   - Audit why `py` and `dart` require a separate `testing` feature build (`target/ffi-testing`): unify testing hooks behind runtime/env or a single dev feature set if safe (keeping release builds clean of test hooks), so `just ci` links `libmoq_ffi` once instead of twice.
 2. **Consolidate integration test binaries**:
    - Audit every `rs/*/tests/*.rs` crate with more than one top-level test binary (leaving crates that already use a single `tests/integration/main.rs` untouched, and keeping tests with distinct `required-features` separate so default checks don't over-compile).
    - Merge sibling `tests/*.rs` files into a single `tests/integration/main.rs` module tree per crate so Cargo links 1 binary per crate instead of N.
-3. **Verify**: Measure before and after wall time, link time, and `mbx` hit rate on (a) a 1-line `moq-ffi` edit (`just check`) and (b) a workspace test compile (`cargo nextest run --no-run`), and verify full test count parity and all binding checks (`py`, `go`, `kt`, `c`, `cpp`, `dart`).
+3. **Verify**: Measure before and after wall time, link time, and `mbx` hit rate on (a) a 1-line `moq-ffi` edit (`just check`) and (b) a workspace test compile (`cargo nextest run --no-run`), and verify full test count parity across all binding checks (`py`, `go`, `kt`, `c`, `cpp`, `dart`, and `swift` on macOS).
 
 Public API: none. Wire: none.
 
