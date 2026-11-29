@@ -5196,7 +5196,13 @@ impl Body {
 /// The clock of a stream serving `group` from `frame_start`. On lite-07 a resumed stream raises a
 /// frame below those it omits to the highest of them, so a lite-05/06 copy's frame goes out at
 /// one time whatever its stream's start (see [`lite::Clock::resume_above`]).
-fn resume_clock(version: Version, stamp: Option<Stamp>, start: u64, group: &group::Consumer, frame_start: u64) -> lite::Clock {
+fn resume_clock(
+	version: Version,
+	stamp: Option<Stamp>,
+	start: u64,
+	group: &group::Consumer,
+	frame_start: u64,
+) -> lite::Clock {
 	let clock = lite::Clock::new(version, start, frame_start);
 	if !version.has_group_end() || frame_start == 0 {
 		return clock;

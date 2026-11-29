@@ -7595,7 +7595,7 @@ export class Subscriber {
 	 * while they held it throughout; ranges replaced off a group may forget it, so ranges holding
 	 * it again may hand it out again, as a new subscription would. An arrival reader can receive
 	 * the unread groups it still holds that the new ranges take in. Changing only a live join's {@link Live.max} keeps where it joined.
-	 * On a live-only copy (see {@link Info.liveOnly}) ranges naming a key throw `NOT_SUPPORTED`, changing
+	 * On a live-only copy (see `Info.liveOnly`) ranges naming a key throw `NOT_SUPPORTED`, changing
 	 * nothing. Mirrors the Rust `Subscriber::update`.
 	 */
 	update(options: Subscription) {

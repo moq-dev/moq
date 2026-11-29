@@ -22442,7 +22442,9 @@ impl TimedIds {
 	/// previous one, which the draft forbids and only a lite-05/06 copy holds, goes out at the
 	/// previous one, as on lite-07 (see `lite::Clock::encode_delta`).
 	fn next(&mut self, timestamp: crate::Timestamp) -> (u64, Option<u64>) {
-		let dts = self.prior.map_or(timestamp.value(), |(_, prior)| prior.max(timestamp.value()));
+		let dts = self
+			.prior
+			.map_or(timestamp.value(), |(_, prior)| prior.max(timestamp.value()));
 		let (id, tie) = super::object::timestamp_object_id(self.start, self.prior.map(|(id, _)| id), dts);
 		self.prior = Some((id, dts));
 		(id, (tie > 0).then_some(tie))
