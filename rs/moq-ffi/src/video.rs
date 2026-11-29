@@ -727,7 +727,9 @@ impl MoqVideoProducer {
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
 		let demand = match &*self.phase.lock().map_err(|_| panic_error())? {
 			VideoPhase::Idle(producer) => producer.demand(),
-			VideoPhase::Busy { abort: None, demand, .. } => demand.clone(),
+			VideoPhase::Busy {
+				abort: None, demand, ..
+			} => demand.clone(),
 			VideoPhase::Busy { .. } | VideoPhase::Closed => return Err(MoqError::Closed),
 		};
 		Ok(MoqTrackDemand::new(demand))
@@ -824,7 +826,11 @@ impl MoqVideoProducer {
 		let phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		let reservation = match &*phase {
 			VideoPhase::Idle(producer) => producer.reservation().clone(),
-			VideoPhase::Busy { abort: None, reservation, .. } => reservation.upgrade()?,
+			VideoPhase::Busy {
+				abort: None,
+				reservation,
+				..
+			} => reservation.upgrade()?,
 			VideoPhase::Busy { .. } | VideoPhase::Closed => return None,
 		};
 		Some(Arc::new(MoqReservation::borrowed(&reservation)))
