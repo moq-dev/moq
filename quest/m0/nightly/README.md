@@ -234,7 +234,7 @@ TS [45872586504](https://github.com/moq-dev/moq/actions/runs/45872586504). New c
 JS resume model's failed final group, the route sweep's job split, the bursty audio rows, and
 the 11-26 paired regressions; two Interop children went to
 [interop green](/quest/m0/interop-green/README.md), and the Pages deploy to
-[CI](/quest/m0/ci/README.md). The macOS moq-cli tarball's crc-fast link failure is fixed by
+[CI](/quest/m3/ci/README.md). The macOS moq-cli tarball's crc-fast link failure is fixed by
 [moq-dev/moq#9728](https://github.com/moq-dev/moq/pull/9728). Fixed on `main` since: the track
 bench ([moq-dev/moq#9635](https://github.com/moq-dev/moq/pull/9635); 11-26 failed only on its
 base), `widened_max_age` ([moq-dev/moq#9607](https://github.com/moq-dev/moq/pull/9607)),
@@ -314,16 +314,17 @@ Darwin `swift-format` at it or at nixpkgs-unstable's head
 ([moq-dev/moq#9857](https://github.com/moq-dev/moq/pull/9857)); Interop's open-GOP fixture,
 from [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)
 ([moq-dev/moq#9858](https://github.com/moq-dev/moq/pull/9858)); and the three easy surviving
-`resume.rs` mutants ([moq-dev/moq#9861](https://github.com/moq-dev/moq/pull/9861)). New child, in m3 by decision:
-[resume.rs's back-cut mutants](/quest/m3/resume-cut-mutants.md), the other 16. Since that quest
-sits in m3 by decision, this epic's passing run may fail a `mutants` shard only on a survivor that
-quest lists; any other missed mutant still fails it. Owned by open
+`resume.rs` mutants ([moq-dev/moq#9861](https://github.com/moq-dev/moq/pull/9861)). The remaining
+16 `resume.rs` back-cut mutants were initially split to `quest/m3/resume-cut-mutants.md`, which was
+deleted on 2026-11-28 when the maintainer decided to retire `cargo-mutants` completely
+([retire-mutants](/quest/m0/nightly/retire-mutants.md)), so `mutants` shard failures no longer gate
+this epic while that retirement lands. Owned by open
 PRs or quests: Windows' CRLF crate names
 ([moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545), a draft since 11-24),
 quic-interop's moq-quic client against quic-go `handshakeloss`, a runner miscount
 ([moq-dev/moq#9445](https://github.com/moq-dev/moq/pull/9445), which now conflicts with `main`),
 and Chromium lite-06 stream credit
-([lite-06 lost reset](/quest/m0/test-flakes-5/lite06-lost-reset-hang.md)). Dropped as
+([moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864) fixes it). Dropped as
 one-night failures (re-check if one repeats): `moq-relay/http_auth`'s paired
 `relay_http_admission` +10 to 15% (each night flags a different unrelated bench at that size),
 the TS congested path (passed on 11-28), and `relay_fill_javascript`'s lite-07

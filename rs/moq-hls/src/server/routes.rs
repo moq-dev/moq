@@ -378,7 +378,7 @@ mod tests {
 		let media = reserved
 			.video(
 				track.clone(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 				config,
 			)
 			.unwrap();
@@ -455,14 +455,14 @@ mod tests {
 		let mut video = reserved
 			.video(
 				secret.broadcast().create_track("video0", timed()).unwrap(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 				config,
 			)
 			.unwrap();
 		let mut audio = reserved
 			.audio(
 				broadcast.broadcast().create_track("audio0", timed()).unwrap(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 				hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
 			)
 			.unwrap();
@@ -756,7 +756,7 @@ mod tests {
 		let mut allowed = reserved
 			.video(
 				source.broadcast().create_track("video0", timed()).unwrap(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 				config,
 			)
 			.unwrap();
@@ -765,7 +765,7 @@ mod tests {
 		let mut denied = reserved
 			.video(
 				secret.broadcast().create_track("video1", timed()).unwrap(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 				config,
 			)
 			.unwrap();

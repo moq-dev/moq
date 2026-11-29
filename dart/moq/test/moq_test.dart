@@ -253,6 +253,19 @@ void main() {
     broadcast.close();
   });
 
+  test('a group finishes at its known end', () {
+    final broadcast = BroadcastProducer();
+    final track = broadcast.publishTrack(name: 'ends', info: null);
+    track.createGroup(start: 10).finishAt(end: 20);
+    // An end below the group's start is refused.
+    expect(
+      () => track.createGroup(start: 30).finishAt(end: 25),
+      throwsA(isA<MoqException>()),
+    );
+    track.finish();
+    broadcast.close();
+  });
+
   test('an omitted max age is zero and a null one sets none', () {
     final broadcast = BroadcastProducer();
     for (final (i, info) in [null, TrackInfo()].indexed) {
@@ -989,11 +1002,12 @@ void main() {
     expect(second.identity(), camera);
     (await following.available().timeout(timeout))!.dispose();
 
-    // The takeover was not listed, so the next event is the path going absent.
+    // The takeover was not listed, so the next event is the path going absent, and
+    // the absence retracts the identity it listed.
     first.withdraw();
     second.withdraw();
     final absent = await nextRoute(announced) as AnnounceEventAbsent;
-    expect(absent.announce.route.identity, camera);
+    expect(absent.announce.route.identity, first.identity());
 
     expect(
       () => Identity.parse(text: ''),
@@ -1030,11 +1044,12 @@ void main() {
     },
   );
 
-  test('announced pattern reports captures', () async {
+  test('announced lists a prefix and refuses a wildcard', () async {
     final origin = MoqOriginProducer(config: MoqOriginConfig());
     final announced = origin.consume().announced(
-      config: MoqAnnounceConfig(prefix: 'room', filter: '*/chat'),
+      config: MoqAnnounceConfig(prefix: 'room/alice'),
     );
+    final other = origin.route(path: 'room/bob/chat', options: RouteOptions());
     final route = origin.route(
       path: 'room/alice/chat',
       options: RouteOptions(),
@@ -1042,7 +1057,13 @@ void main() {
 
     final update = await nextRoute(announced) as AnnounceEventPresent;
     expect(update.announce.prefix, 'room/alice/chat');
-    expect(update.announce.captures, ['alice']);
+    expect(
+      () => origin.consume().announced(
+        config: MoqAnnounceConfig(prefix: 'room/*'),
+      ),
+      throwsA(isA<InvalidPrefixMoqException>()),
+    );
+    other.dispose();
     route.dispose();
   });
 

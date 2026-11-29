@@ -460,7 +460,7 @@ mod tests {
 		let mut track = catalog
 			.video(
 				raw,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
 				None,
 			)
 			.unwrap();

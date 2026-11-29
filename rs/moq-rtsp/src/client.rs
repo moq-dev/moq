@@ -1922,7 +1922,7 @@ mod tests {
 			&broadcast,
 			(
 				"0.hev1".to_string(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 			),
 		)
 		.await;

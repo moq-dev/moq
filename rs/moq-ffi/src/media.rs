@@ -1763,7 +1763,7 @@ mod read_tests {
 		let mut media = reader.reads.take(|_| Ok(())).unwrap();
 		let write = |micros: u64| {
 			let mut group = track.create_group(micros.into()).unwrap();
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio)
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio)
 				.write(
 					&mut group,
 					&[moq_mux::container::Frame {
@@ -1799,7 +1799,7 @@ mod read_tests {
 		let track = broadcast
 			.create_track("encoded", hang::container::track_info(0))
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio);
 		let reader = MoqMediaTrackConsumer::subscribe(
 			&MoqBroadcastConsumer::new(broadcast.consume()),
 			MoqMediaTrackConfig {

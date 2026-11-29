@@ -841,7 +841,7 @@ impl<S: Stream> Export<S> {
 			// 1. Drain catalog updates and (un)subscribe tracks accordingly.
 			while let Feed::Live(catalog) = &mut self.catalog {
 				match catalog.poll_next(waiter)? {
-					Poll::Ready(Some(snapshot)) => self.update_catalog(&snapshot.without_ext())?,
+					Poll::Ready(Some(snapshot)) => self.update_catalog(&snapshot.value.without_ext())?,
 					Poll::Ready(None) => {
 						self.catalog = Feed::Ended;
 						break;
