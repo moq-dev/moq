@@ -352,17 +352,8 @@ async fn fetch_killed(version: &str, kill: Kill) -> moq_net::Error {
 
 	let request = dynamic.requested_track().await.expect("the track request arrives");
 	let groups = request.requests();
-	let mut track = request.accept(timed());
-	// Lite-07 asks for a group not produced yet with a bounded SUBSCRIBE, which waits for it.
-	let fill = match version {
-		"moq-lite-07-wip" => {
-			while track.subscription().is_none() {
-				track.subscription_changed().await.expect("the fetch arrives");
-			}
-			None
-		}
-		_ => Some(groups.requested_fill().await.expect("the fetch arrives")),
-	};
+	let track = request.accept(timed());
+	let fill = groups.requested_fill().await.expect("the fetch arrives");
 
 	match kill {
 		Kill::Death => server.abort(moq_net::Error::Session(DEATH)),

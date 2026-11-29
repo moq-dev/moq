@@ -736,15 +736,24 @@ pub(in crate::model) struct Prefs {
 	base: u64,
 	/// The revision of the last whole replacement, which every reader behind places afresh.
 	restated: u64,
-	/// Whether these preferences count in the track's demand: all but a
-	/// [history](Subscription::history) read of what the track already reached, until any
-	/// change to them.
-	registered: bool,
-	/// A history read not yet judged: it counts in no demand until the track resolves (see
-	/// [`Preferences::settle`]), since a track still requested holds nothing to judge it by.
-	deferred: bool,
+	/// How these preferences count in the track's demand.
+	registration: Registration,
 	/// See [`Subscription::history`].
 	pub history: bool,
+}
+
+/// How a subscriber's preferences count in its track's demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Registration {
+	/// Counted until the subscriber leaves, whatever it changes to.
+	Joined,
+	/// A [history](Subscription::history) read counted until it is judged again once its
+	/// track resolves (see [`Preferences::settle`]), since a track still requested holds
+	/// nothing to judge it by. Any change joins it for good.
+	Pending,
+	/// Not counted: a history read of what the track already reached until any change, or
+	/// any read of a track already closed.
+	Apart,
 }
 
 /// What changed in a subscriber's ranges since a revision a reader saw.
@@ -773,8 +782,7 @@ impl Prefs {
 			log: VecDeque::new(),
 			base: 0,
 			restated: 0,
-			registered: false,
-			deferred: false,
+			registration: Registration::Apart,
 			history: value.history,
 		};
 		for (key, range) in (0..).zip(value.ranges) {
@@ -797,6 +805,12 @@ impl Prefs {
 			Some(group) => Joining::At(*group),
 			None => Joining::Since(self.since(key)),
 		}
+	}
+
+	/// Whether these preferences are a fetch: a [history](Subscription::history) read that
+	/// names every group it reads.
+	pub(in crate::model) fn fetches(&self) -> bool {
+		self.history && self.subscription().exact_bounded()
 	}
 
 	/// These preferences as a [`Subscription`], its ranges in key order. Costs every range.
@@ -1036,6 +1050,16 @@ struct Preference {
 	subscriptions: Option<SubscriptionsLock>,
 }
 
+impl Registration {
+	/// After a change, counted for good unless the track was closed, so nothing counts it.
+	fn joined<T>(wakes: &Option<T>) -> Self {
+		match wakes {
+			Some(_) => Self::Joined,
+			None => Self::Apart,
+		}
+	}
+}
+
 impl Preferences {
 	/// Join the track's demand with `value`, unless it is a [history](Subscription::history)
 	/// read of what the track already reached. One on a track still requested joins until
@@ -1052,11 +1076,13 @@ impl Preferences {
 				.and_then(|routes| routes.serving())
 				.is_some_and(|copy| copy.reached(&value));
 		let mut value = Prefs::new(value, join_tick());
-		value.deferred = shaped && !reached;
 		if let Some(subs) = subscriptions.as_ref().filter(|_| !reached) {
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(None, Some(value.contribution()), (&[], &ranges));
-			value.registered = true;
+			value.registration = match shaped {
+				true => Registration::Pending,
+				false => Registration::Joined,
+			};
 			wakes.wake();
 		}
 		Self(Arc::new(Preference {
@@ -1072,7 +1098,7 @@ impl Preferences {
 	pub(in crate::model) fn settle(&self, reached: impl FnOnce(&Subscription) -> bool) {
 		let subscription = {
 			let value = self.0.value.read();
-			if !value.deferred {
+			if value.registration != Registration::Pending {
 				return;
 			}
 			value.subscription()
@@ -1082,15 +1108,19 @@ impl Preferences {
 		let Ok(mut value) = self.0.value.write() else {
 			return;
 		};
-		// An update since changed it, which keeps it.
-		if !std::mem::take(&mut value.deferred) || !history || !value.registered {
+		// An update since changed it, which joined it.
+		if value.registration != Registration::Pending {
+			return;
+		}
+		if !history {
+			value.registration = Registration::Joined;
 			return;
 		}
 		let mut wakes = self.0.subscriptions.as_ref().map(|subs| {
 			let ranges = value.held();
 			subs.lock().replace(Some(value.contribution()), None, (&ranges, &[]))
 		});
-		value.registered = false;
+		value.registration = Registration::Apart;
 		drop(value);
 		if let Some(wakes) = &mut wakes {
 			wakes.wake();
@@ -1127,7 +1157,7 @@ impl Preferences {
 		}
 		// Found before taking the lock every subscriber shares. A history read joins the demand
 		// with whatever it changes to.
-		let registered = value.registered.then_some(contribution);
+		let registered = (value.registration != Registration::Apart).then_some(contribution);
 		let (gone, came) = match registered {
 			Some(_) => moved(&old, &new),
 			None => (Vec::new(), new),
@@ -1137,8 +1167,7 @@ impl Preferences {
 			.subscriptions
 			.as_ref()
 			.map(|subs| subs.lock().replace(registered, Some(next_contribution), (&gone, &came)));
-		value.registered |= wakes.is_some();
-		value.deferred = false;
+		value.registration = Registration::joined(&wakes);
 		value.replace(next, join_tick(), retune);
 		drop(value);
 		if let Some(wakes) = &mut wakes {
@@ -1180,7 +1209,7 @@ impl Preferences {
 		}
 		let next = value.contribution();
 		// A history read joins the demand with whatever it changes to.
-		let registered = value.registered.then_some(contribution);
+		let registered = (value.registration != Registration::Apart).then_some(contribution);
 		if registered.is_none() {
 			(gone, came) = (Vec::new(), value.held());
 		}
@@ -1189,8 +1218,7 @@ impl Preferences {
 			.subscriptions
 			.as_ref()
 			.map(|subs| subs.lock().replace(registered, Some(next), (&gone, &came)));
-		value.registered |= wakes.is_some();
-		value.deferred = false;
+		value.registration = Registration::joined(&wakes);
 		drop(value);
 		if let Some(wakes) = &mut wakes {
 			wakes.wake();
@@ -1242,7 +1270,7 @@ impl Drop for Preference {
 	fn drop(&mut self) {
 		if let Some(subs) = &self.subscriptions {
 			let value = self.value.read();
-			if !value.registered {
+			if value.registration == Registration::Apart {
 				return;
 			}
 			let ranges = value.held();

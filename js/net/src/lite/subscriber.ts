@@ -37,6 +37,7 @@ import {
 	removeRun,
 	runGaps,
 	staleHole,
+	unjudgedHole,
 } from "../internal.ts";
 import { GRACE } from "../ledger.ts";
 import type { Lister } from "../listing.ts";
@@ -3107,9 +3108,14 @@ export class Subscriber {
 					this.#dropped(entry, start, end);
 					// On lite-07 an OLD drop is stale, recorded under the max age it names it judged under: a
 					// reader wider than that does not settle on it, and asks for the group with a request of
-					// its own.
-					const stale = hasSkip(this.version) && toStreamCode(error) === StreamCode.Old;
-					const hole = stale ? staleHole(resp.drop.maxAge ?? NO_MAX_DELAY, entry.staleCap) : { error };
+					// its own. Before lite-07 it names no budget: judged under this subscription's, it holds for
+					// readers of every later group, while a fetch asks for the group again.
+					const old = toStreamCode(error) === StreamCode.Old;
+					const hole = !old
+						? { error }
+						: hasSkip(this.version)
+							? staleHole(resp.drop.maxAge ?? NO_MAX_DELAY, entry.staleCap)
+							: unjudgedHole();
 					hooks.dropTrackGroups(entry.track, start, end, hole);
 					entry.fills?.refuse(start, end, error);
 				}

@@ -1825,7 +1825,14 @@ class Reader implements ResumeSource {
 				if (open) {
 					// Report once without marking it delivered: a late fill may still land.
 					this.#drops = removeRun(this.#drops, open.start, open.end);
-					return { kind: "drop", ...open, error: run.error, skip: run.skip, stale: run.stale };
+					return {
+						kind: "drop",
+						...open,
+						error: run.error,
+						skip: run.skip,
+						stale: run.stale,
+						unjudged: run.unjudged,
+					};
 				}
 			}
 		}

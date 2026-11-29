@@ -6291,6 +6291,41 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		const pastResponses = await past;
 		expect(pastResponses.some((r) => "start" in r && r.start.start === 2000n)).toBe(true);
 		expect(pastResponses.some((r) => "drop" in r)).toBe(false);
+
+		// 6) With a fill handler open, the track's own publisher asks it for a Position past the
+		// live edge at once rather than wait. Mirrors the Rust `TrackState::fills_fetches`.
+		const requests = track.requests();
+		const servingFill = (async () => {
+			const fill = await requests.requestedFill();
+			if (!fill) throw new Error("expected a fill for group 3000");
+			expect(fill.start).toBe(3000n);
+			expect(fill.end).toBe(3001n);
+			const group = fill.accept(3000n);
+			if (group) {
+				group.writeFrame({
+					payload: new TextEncoder().encode("filled"),
+					timestamp: Timestamp.fromMillis(3000),
+				});
+				group.finishAt(4000n);
+			}
+			fill.close();
+		})();
+		try {
+			const filledGroup = readGroup();
+			const filledResponses = await oneShot(
+				8n,
+				{ absolute: 3000n, frame: 0 },
+				{ absolute: 3001n, frame: 0 },
+				true,
+			);
+			const filled = await filledGroup;
+			expect(filled.header.key).toBe(3000n);
+			expect(filled.frames).toEqual(["filled"]);
+			expect(filledResponses.some((r) => "start" in r && r.start.start === 3000n)).toBe(true);
+			await servingFill;
+		} finally {
+			requests.close();
+		}
 	} finally {
 		pair.client.close();
 		pair.server.close();

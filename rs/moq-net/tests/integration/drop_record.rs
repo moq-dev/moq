@@ -318,10 +318,12 @@ async fn a_lite06_hop_keeps_a_reported_group_dropped() {
 }
 
 /// [`a_lite06_hop_keeps_a_reported_group_dropped`] with the lite-06 hop upstream of a lite-07
-/// one: a lite-06 drop is final for the relay's copy, so the widened lite-07 viewer's own
-/// request for the group, a bounded SUBSCRIBE read from that copy like any other, ends on it.
+/// one: a lite-06 drop is final for the relay's subscription, but it was judged under that
+/// subscription's budget. The relay forwards it as a stale one, the widened viewer still wants
+/// it, and the group is fetched from the publisher, which still holds it, as the relay drills'
+/// FETCH recovery requires.
 #[kio::test]
-async fn a_lite06_upstream_drop_stays_dropped_for_a_widened_lite07_viewer() {
+async fn a_lite06_upstream_drop_is_fetched_for_a_widened_lite07_viewer() {
 	reported_drop_through([LITE06, LITE07]).await;
 }
 
@@ -345,9 +347,9 @@ async fn reported_drop_through(versions: [&str; 2]) {
 		write(&chain.source, 7, 7000);
 		assert_eq!(received(&mut first).await, BTreeSet::new(), "{name}");
 
-		// Lite-07 end to end, the widened reader still wants the stale group, which a request
-		// of its own fills from upstream; through any lite-06 hop the drop is final.
-		let want: BTreeSet<u64> = match versions.contains(&LITE06) {
+		// Over a lite-07 viewer hop the widened reader still wants the stale group, which a
+		// request of its own fills from upstream; over a lite-06 viewer hop the drop is final.
+		let want: BTreeSet<u64> = match versions[1] == LITE06 {
 			true => (0..GROUPS).filter(|key| *key != 7).collect(),
 			false => (0..GROUPS).collect(),
 		};
@@ -356,7 +358,7 @@ async fn reported_drop_through(versions: [&str; 2]) {
 		// viewer hop the join reaches back to the oldest group, so the re-offer serves those.
 		let widened = match versions[1] == LITE06 {
 			true => &want - &[5, 6, 8, 9].into(),
-			false => want.iter().copied().filter(|key| *key == 7).collect(),
+			false => [7].into(),
 		};
 		first.update(reading(B2, [Range::ALL])).unwrap();
 		assert_eq!(received(&mut first).await, widened, "{name}: the widened reader");

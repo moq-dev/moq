@@ -371,12 +371,12 @@ test("an origin's evicted drops cross the relay unchanged, and no update re-offe
 	reader.close();
 	await chained.close();
 });
-
-// Mirrors Rust `a_lite06_hop_keeps_a_reported_group_dropped` in
-// rs/moq-net/tests/integration/drop_record.rs.
+// Mirrors Rust `reported_drop_through` in rs/moq-net/tests/integration/drop_record.rs: its
+// `a_lite06_hop_keeps_a_reported_group_dropped` and, over a lite-07 viewer hop,
+// `a_lite06_upstream_drop_is_fetched_for_a_widened_lite07_viewer`.
 for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 	const name = down === Version.DRAFT_07 ? "lite-07" : "lite-06";
-	test(`through a lite-06 hop, a reported group stays dropped for every ${name} reader, and a shrink sends no drops`, async () => {
+	test(`through a lite-06 hop, a reported group ${down === Version.DRAFT_07 ? "is fetched for a wider" : "stays dropped for every"} ${name} reader, and a shrink sends no drops`, async () => {
 		using clock = manual();
 		const wire = tap();
 		const chained = await chain(Version.DRAFT_06, down);
@@ -397,12 +397,16 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 			["drop", 2n, 3n, 0],
 		]);
 
-		// A widened reader and a new one each find groups 1 and 2 still dropped, though the
-		// publisher holds them.
+		// Over a lite-06 viewer hop, a widened reader and a new one each find groups 1 and 2 still
+		// dropped, though the publisher holds them. Over a lite-07 one the relay forwards the drop as
+		// stale under the reader's budget, so each wider reader asks for the groups with a request of
+		// its own, which the relay fetches from the publisher, as in the Rust
+		// `a_lite06_upstream_drop_is_fetched_for_a_widened_lite07_viewer`.
+		const fetched = down === Version.DRAFT_07;
 		reader.update(withMax({ delay: { max: null } }));
 		const fresh = chained.remote.track("video").subscribe(WIDE);
-		expect(groupsOf(await drain(clock, fresh))).toEqual([0n, 3n, 4n]);
-		expect(groupsOf(await drain(clock, reader))).toEqual([]);
+		expect(groupsOf(await drain(clock, fresh))).toEqual(fetched ? [0n, 1n, 2n, 3n, 4n] : [0n, 3n, 4n]);
+		expect(groupsOf(await drain(clock, reader))).toEqual(fetched ? [1n, 2n] : []);
 
 		// A shrink sends no drops upstream, nor any new one downstream.
 		fresh.close();
@@ -422,9 +426,9 @@ for (const down of [Version.DRAFT_06, Version.DRAFT_07]) {
 	});
 }
 
-// Mirrors Rust `a_lite06_upstream_drop_stays_dropped_for_a_widened_lite07_viewer` in
+// Mirrors Rust `a_lite06_upstream_drop_is_fetched_for_a_widened_lite07_viewer` in
 // rs/moq-net/tests/integration/drop_record.rs.
-test("through a lite-06 upstream, a group reported dropped as it lands stays dropped for a widened lite-07 viewer", async () => {
+test("through a lite-06 upstream, a group reported dropped as it lands is fetched for a widened lite-07 viewer", async () => {
 	using clock = manual();
 	const chained = await chain(Version.DRAFT_06, Version.DRAFT_07);
 	for (let key = 0n; key < 10n; key++) {
@@ -438,20 +442,23 @@ test("through a lite-06 upstream, a group reported dropped as it lands stays dro
 	expect(groupsOf(await drain(clock, first))).toEqual([5n, 6n, 8n, 9n]);
 
 	// Group 7 lands once its successor is older than 3.5s by the clock, so the lite-06
-	// publisher reports it dropped, final for the relay's copy though the publisher still holds it.
+	// publisher reports it dropped, final for the relay's subscription but judged under its
+	// budget: the publisher still holds the group.
 	await clock.advance(Duration.millis(4500));
 	chained.write(7n, 7000);
 	expect(groupsOf(await drain(clock, first))).toEqual([]);
 
-	// The widened viewer's own request for group 7, a bounded SUBSCRIBE read from that copy like
-	// any other, ends on the final drop, as does a later reader's.
-	const want = [0n, 1n, 2n, 3n, 4n, 5n, 6n, 8n, 9n];
+	// The relay forwards the drop to the lite-07 viewer as a stale one, which holds only for a
+	// budget no wider than its own. Widening a lite-07 viewer's live join keeps where it started,
+	// past the groups the narrow max expired, so it takes back only the stale group above its
+	// start; a later reader reaches every group.
+	const all = [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n];
 	first.update(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
-	expect(groupsOf(await drain(clock, first))).toEqual([]);
+	expect(groupsOf(await drain(clock, first))).toEqual([7n]);
 	const second = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
-	expect(groupsOf(await drain(clock, second))).toEqual(want);
+	expect(groupsOf(await drain(clock, second))).toEqual(all);
 
 	chained.track.finish();
 	for (const reader of [first, second]) expect(groupsOf(await drain(clock, reader))).toEqual([]);

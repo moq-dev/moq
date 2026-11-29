@@ -697,6 +697,33 @@ impl FeedStart {
 	}
 }
 
+/// Which groups a subscription upstream feeds a copy, as its session last said: only those
+/// arrive without a fill.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Fed {
+	/// Every group it reaches: a track's own publisher's, or a copy whose subscription covers
+	/// whatever its readers ask.
+	#[default]
+	All,
+	/// Only these groups. None when its session holds no subscription for it, so nothing
+	/// reaches it but what fills answer.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	Groups(RangeSet<u64>),
+}
+
+impl Fed {
+	/// No subscription feeds the copy.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn none() -> Self {
+		Self::Groups(RangeSet::new())
+	}
+
+	/// Whether nothing reaches the copy but what fills answer.
+	fn is_none(&self) -> bool {
+		matches!(self, Self::Groups(groups) if groups.is_empty())
+	}
+}
+
 /// Whether a track is a copy received from a remote publisher, and what its readers' range
 /// starts resolve against. Each step replaces the last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1020,11 +1047,11 @@ pub(crate) struct TrackState {
 	// creation, and only a session's copy goes idle: when its upstream subscription ends
 	// with the copy still held, until the route's answer shows in the cache.
 	feed: Feed,
-	// No subscription feeds this copy: its session holds none upstream for it, so nothing
-	// reaches it but what fills answer. Set and cleared only by the session, from its own
-	// state, never judged from the cache. A bounded read's holes are then misses up to its
-	// end at once, with nothing to wait for (see [`Self::nothing_arrives`]).
-	unfed: bool,
+	// The groups a subscription upstream feeds this copy. Set only by the session, from its
+	// own state, never judged from the cache. A bounded read's holes in history the copy
+	// reached that no subscription feeds are misses at once, with nothing to wait for (see
+	// [`Self::nothing_arrives`] and `Misses::judge`).
+	fed: Fed,
 	// The route's live feed starts past a gap after everything cached, so the cache
 	// below this group is unjudgeable for readers with a finite delay budget.
 	live_floor: Option<u64>,
@@ -1799,14 +1826,21 @@ impl TrackState {
 					.all(|(_, hole)| hole.stale_budget().is_none_or(|stale| budget <= stale)))
 	}
 
-	/// Whether `subscription`, an [exact bounded](Subscription::exact_bounded) read, ends within
-	/// the [history reached](Self::reached_end). Fills answer such a read, so it needs no
-	/// subscription upstream.
+	/// Whether fills answer `subscription`, an [exact bounded](Subscription::exact_bounded)
+	/// read, so it needs no subscription upstream: it ends within the
+	/// [history reached](Self::reached_end), or the track's own publisher serves fetches.
 	fn reached(&self, subscription: &Subscription) -> bool {
 		subscription.exact_bounded()
-			&& subscription
-				.end()
-				.is_some_and(|end| end > 0 && self.reached_end().is_some_and(|reached| end <= reached))
+			&& subscription.end().is_some_and(|end| {
+				end > 0 && (self.fills_fetches() || self.reached_end().is_some_and(|reached| end <= reached))
+			})
+	}
+
+	/// Whether this is a track's own publisher's copy with a fill handler, which answers a
+	/// fetch's every miss, past its live edge too. A received copy's handler is its session,
+	/// which only an accepted copy is known not to be, and a logical track caches nothing.
+	pub(super) fn fills_fetches(&self) -> bool {
+		self.routes.is_none() && self.minted() && !self.anchors.received() && self.fills.read().has_handlers()
 	}
 
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or
@@ -4541,14 +4575,14 @@ impl TrackState {
 	/// Whether nothing more reaches the cache but what fills answer: the track was aborted,
 	/// reached its end, or its session holds no subscription that feeds it.
 	pub(super) fn nothing_arrives(&self) -> bool {
-		self.outcome.aborted().is_some() || self.is_complete() || self.unfed
+		self.outcome.aborted().is_some() || self.is_complete() || self.fed.is_none()
 	}
 
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
 	/// subscription feeds, whose groups in the window are the groups themselves however old
 	/// its live edge is. An open window still waits for the feed.
 	fn serves_bounded(&self, window: &Window) -> bool {
-		self.readable() || self.unfed && window.end().is_some()
+		self.readable() || self.fed.is_none() && window.end().is_some()
 	}
 
 	/// Whether the live edge reached `fin`, counting a gap up to it that was wholly given up
@@ -6405,7 +6439,9 @@ impl Producer {
 		}
 		let (runs, open, carried, cache): (_, Vec<group::Handle>, Vec<u64>, _) = match self.modify() {
 			Ok(mut state) => {
-				let stale = hole.stale_budget().is_some();
+				// A pre-lite-07 publisher never serves a group after dropping it, so an unjudged
+				// drop ends what is still arriving as a final one does.
+				let stale = hole.stale_budget().is_some() && !hole.is_unjudged();
 				let mut left = RangeSet::new();
 				left.insert(groups.clone());
 				let mut open = Vec::new();
@@ -6537,18 +6573,18 @@ impl Producer {
 		}
 	}
 
-	/// Whether a subscription feeds this copy: its session holds one upstream for it, or
-	/// none, so nothing reaches it but what fills answer. Only the session knows, from its
-	/// own state; the cache never tells. While unfed, a bounded read's holes are misses up
-	/// to its end at once, and it reads the cache whether or not the copy is idle.
+	/// Which groups a subscription upstream feeds this copy. Only the session knows, from its
+	/// own state; the cache never tells. A bounded read's holes in history the copy reached
+	/// that `fed` leaves out are misses at once, and while nothing feeds it, it reads the
+	/// cache whether or not the copy is idle.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn set_unfed(&self, unfed: bool) {
+	pub(crate) fn set_fed(&self, fed: Fed) {
 		// Unchanged wakes nobody: every write wakes the readers.
-		if self.state.read().unfed == unfed {
+		if self.state.read().fed == fed {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.unfed = unfed;
+			state.fed = fed;
 		}
 	}
 
@@ -8657,7 +8693,9 @@ impl Consumer {
 	/// (past the final key, or no [`Requests`] on the track), the handler's
 	/// rejection (a relay's upstream miss is [`StreamError::NotFound`](StreamError::NotFound)),
 	/// or the track's abort error if it's already closed. A miss queues a one-group [`FillGroups`],
-	/// which concurrent fetches of the same key join.
+	/// which concurrent fetches of the same key join. A key past the live edge of a track fed
+	/// over lite-07 waits for the group, as a subscription would; the track's own publisher
+	/// asks its [`Requests`] for it at once.
 	pub fn fetch_group(&self, key: u64, options: impl Into<Option<group::Fetch>>) -> kio::Pending<Fetching> {
 		self.fetching(
 			key,
@@ -11136,6 +11174,8 @@ struct Filter {
 	arrived: Vec<u64>,
 	/// The time starts [`Self::window`] looks up from the track's history, each asked once.
 	lookups: Vec<Lookup>,
+	/// Whether the window is a fetch, as of [`Self::resolved`]; see [`demand::Prefs::fetches`].
+	fetch: bool,
 }
 
 impl Cursor {
@@ -11160,6 +11200,7 @@ impl Cursor {
 			);
 			let filter = Filter {
 				window,
+				fetch: preferences.fetches(),
 				resolved: ranges_revision,
 				revision: 0,
 				stale: false,
@@ -11420,6 +11461,7 @@ impl Cursor {
 					Change::Edit(changes) => changes.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
 					Change::All(ranges) => ranges.iter().map(|(key, _)| *key).collect(),
 				};
+				self.filter.fetch = preferences.fetches();
 				(preferences.revision, change, since_of(&preferences, keys))
 			})
 		};
@@ -11664,7 +11706,10 @@ impl Cursor {
 			id,
 			None,
 			window.named(),
-			window.end(),
+			window.end().map(|end| miss::Bound {
+				end,
+				fetch: self.filter.fetch,
+			}),
 			target,
 			&self.record.delivered,
 			&drift,
@@ -12592,7 +12637,10 @@ impl Cursor {
 				(from, revision, cap),
 				window.missable_groups(),
 				window.named(),
-				window.end(),
+				window.end().map(|end| miss::Bound {
+					end,
+					fetch: self.filter.fetch,
+				}),
 				|span| {
 					let end = cap.map_or(*span.end(), |cap| (*span.end()).min(cap.saturating_sub(1)));
 					if cap == Some(0) || *span.start() > end {
@@ -37760,7 +37808,7 @@ mod test {
 		producer.start_at(3).unwrap();
 		write_group(&producer, 3);
 		// No subscription feeds the copy, so nothing below the start arrives but what a fill does.
-		producer.set_unfed(true);
+		producer.set_fed(Fed::none());
 		let terms = || {
 			Subscription::default()
 				.with_ranges([Range::groups(0..)])
@@ -41392,7 +41440,7 @@ mod test {
 			"an idle copy a feed may still answer asks nothing"
 		);
 
-		producer.set_unfed(true);
+		producer.set_fed(Fed::none());
 		assert_eq!(read_now(&mut reader, false), None, "the fill is out");
 		let fill = dynamic
 			.requested_fill()
@@ -41415,7 +41463,7 @@ mod test {
 	#[test]
 	fn an_unfed_copy_serves_a_bounded_read_from_its_cache() {
 		let producer = idle_copy();
-		producer.set_unfed(true);
+		producer.set_fed(Fed::none());
 		let mut bounded = producer.subscribe(replay().ordered(Order::Ascending).with_range(1..3));
 		assert_eq!(read_now(&mut bounded, false), Some(Some(1)));
 		assert_eq!(read_now(&mut bounded, false), Some(Some(2)));

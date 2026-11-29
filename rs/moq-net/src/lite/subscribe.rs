@@ -1399,6 +1399,10 @@ impl SubscribeDrop {
 		use crate::track::Hole;
 		match hole {
 			Hole::Skip if version.has_skip() => Self::new(groups, &StreamError::Skip, version),
+			hole if hole.is_unjudged() => Self {
+				max_age: unjudged,
+				..Self::new(groups, &hole.error(), version)
+			},
 			hole => match hole.stale_budget() {
 				Some(budget) => Self::stale(groups, crate::track::max_of(budget), version),
 				// The max age goes out only with an OLD code.

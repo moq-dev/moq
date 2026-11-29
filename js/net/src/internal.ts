@@ -357,6 +357,8 @@ export interface Hole {
 	 * reader capped at the same end reads the groups the verdict rests on, so it settles on it.
 	 */
 	cap?: bigint;
+	/** Whether its staleness verdict names no budget; see {@link unjudgedHole}. */
+	unjudged?: boolean;
 }
 
 /** A key never produced; see {@link Hole.skip}. */
@@ -367,6 +369,16 @@ export function skipHole(): Hole {
 /** A group judged stale under `budget` milliseconds, within the exclusive group end `cap` when it has one. */
 export function staleHole(budget: number, cap?: bigint): Hole {
 	return { error: new StreamError(StreamCode.Old, { message: "group is past the budget" }), stale: budget, cap };
+}
+
+/**
+ * A group an upstream subscription judged stale under a budget its wire does not say, a pre-lite-07
+ * `SUBSCRIBE_DROP`: held as stale under no limit, so it settles every reader of the groups above it,
+ * as that subscription was, but not a read naming only some groups, such as a fetch, which asks for
+ * it again. Forwarded with no verdict of its own. Mirrors the Rust `Hole::unjudged`.
+ */
+export function unjudgedHole(): Hole {
+	return { ...staleHole(NO_MAX_DELAY), unjudged: true };
 }
 
 /** The groups a reader reads, and the exclusive end it stops at; undefined before its ranges resolve. */
@@ -425,6 +437,7 @@ export function sameHole(a: DropRun, b: DropRun): boolean {
 		!a.skip === !b.skip &&
 		a.stale === b.stale &&
 		a.cap === b.cap &&
+		!a.unjudged === !b.unjudged &&
 		!a.received === !b.received &&
 		!a.own === !b.own
 	);
@@ -451,6 +464,7 @@ export function insertDrop(
 		error: hole.error,
 		skip: hole.skip,
 		stale: hole.stale,
+		unjudged: hole.unjudged,
 		cap: hole.cap,
 		received: hole.received,
 		own: hole.own,

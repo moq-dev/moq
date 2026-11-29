@@ -1,8 +1,8 @@
 #![cfg(feature = "async")]
 
 //! A lite-07 publisher, a relay, and two viewers, the way the interop replacement round
-//! drives them: the publisher writes group 66, a viewer fetches group 67, which waits past the
-//! live edge until the publisher writes it, and a viewer then subscribes from time 66.
+//! drives them: the publisher writes group 66, a viewer fetches group 67, which the publisher
+//! serves only from a fill, and a viewer then subscribes from time 66.
 
 use crate::WithMax as _;
 use crate::support;
@@ -16,7 +16,7 @@ use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The group a fetch asks for past the live edge.
+/// The group only a fill serves.
 const FILLED: u64 = 67;
 /// The group the time start resolves to, written live.
 const LIVE: u64 = 66;
@@ -54,8 +54,8 @@ struct Fixture {
 }
 
 impl Fixture {
-	/// A publisher whose scale-less track holds nothing, dropping every fill, a relay, and two
-	/// viewers of it.
+	/// A publisher whose scale-less track holds nothing, serving [`FILLED`] from a fill and
+	/// dropping every other fill, a relay, and two viewers of it.
 	async fn new() -> Self {
 		let publisher = origin(1);
 		let broadcast = publisher
@@ -67,7 +67,15 @@ impl Fixture {
 			.unwrap();
 		broadcast.announce().unwrap();
 		let requests = track.requests();
-		let serving = kio::clock::sim::spawn(async move { while requests.requested_fill().await.is_ok() {} });
+		let serving = kio::clock::sim::spawn(async move {
+			while let Ok(fill) = requests.requested_fill().await {
+				if (fill.start().group..fill.end()).contains(&FILLED)
+					&& let Ok(Some(group)) = fill.accept(FILLED, None)
+				{
+					write(group);
+				}
+			}
+		});
 
 		let relay = origin(2);
 		let mut links = vec![link(&publisher, &relay).await];
@@ -94,19 +102,15 @@ impl Fixture {
 		}
 	}
 
-	/// Fetch [`FILLED`] on viewer `index`, which waits past the live edge until the publisher
-	/// writes it, and read it whole.
+	/// Fetch [`FILLED`] on viewer `index` and read it whole.
 	async fn fetch(&self, index: usize) {
-		let track = self.viewers[index].track("value").unwrap();
-		let fetching = kio::clock::sim::spawn(async move { track.fetch_group(FILLED, None).await });
-		kio::clock::sleep(Duration::from_millis(100)).await;
-		assert!(!fetching.is_finished(), "a group not produced yet waits");
-		write(self.track.create_group(moq_net::group::Info { start: FILLED }).unwrap());
-		let mut fetched = kio::clock::timeout(TIMEOUT, fetching)
-			.await
-			.expect("fetch timeout")
-			.unwrap()
-			.unwrap();
+		let mut fetched = kio::clock::timeout(
+			TIMEOUT,
+			self.viewers[index].track("value").unwrap().fetch_group(FILLED, None),
+		)
+		.await
+		.expect("fetch timeout")
+		.unwrap();
 		let frame = kio::clock::timeout(TIMEOUT, fetched.read_frame())
 			.await
 			.expect("read timeout")
@@ -182,10 +186,10 @@ async fn a_waiting_time_start_reads_its_group_before_a_held_later_one() {
 	fixture.serving.abort();
 }
 
-/// A group another viewer's fetch waited for past the live edge reaches a subscription
-/// covering it.
+/// A group the publisher accepted from another viewer's fetch, past the live edge, reaches a
+/// subscription covering it.
 #[kio::test]
-async fn a_fetched_group_past_the_live_edge_reaches_a_subscription() {
+async fn a_filled_group_past_the_live_edge_reaches_a_subscription() {
 	let fixture = Fixture::new().await;
 	fixture.write_live();
 	fixture.fetch(1).await;

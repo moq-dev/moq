@@ -1768,7 +1768,7 @@ impl TrackState {
 		for hole in super::miss::holes(self, groups) {
 			// A group lost to the cache since it arrived is the source's to name too: the live
 			// feed delivers it no more.
-			let unfed = self.unfed(hole, now);
+			let unfed = self.unfed(hole, now, false);
 			for groups in unfed.never.iter().chain(unfed.lost.iter()) {
 				dropped.insert(groups.clone());
 			}

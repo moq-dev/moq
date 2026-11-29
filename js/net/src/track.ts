@@ -2145,7 +2145,8 @@ export class Producer {
 				// re-sent copy the subscriber refused leaves it: naming it given up would hide it from
 				// every reader. A stale drop settles only the readers its budget covers, so it leaves a
 				// group arriving too, which another subscription sharing the copy may be delivering.
-				if (hole.stale === undefined && closed === undefined) arriving.push(entry.group);
+				// A pre-lite-07 publisher never serves a group after dropping it, so an unjudged drop ends it too.
+				if ((hole.stale === undefined || hole.unjudged) && closed === undefined) arriving.push(entry.group);
 				else runs = removeRun(runs, key, key + 1n);
 			}
 		}
@@ -4839,7 +4840,10 @@ export class Subscriber {
 			const floor = fillFloor(producer, this.#window.start());
 			const { drops, refused } = this.#state;
 			const low = max(floor === undefined ? start : max(start, floor), passed);
-			const edge = min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
+			// A track's own publisher whose fills serve history answers every hole of a wire fetch, a
+			// bounded window, past its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
+			const fetches = this.#parks && this.#window.end() !== undefined && !receivedCopy(producer) && fills.serving;
+			const edge = fetches ? end : min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
 			const seen: Run[] = [];
@@ -6464,7 +6468,7 @@ export class Subscriber {
 		const [gap] = runGaps(this.#reported.overlapping(start, to), start, to);
 		if (!gap) return undefined;
 		this.#reported.set(gap.start, gap.end, { ...gap, kind: hole.skip ? "skip" : "dropped" });
-		return { kind: "drop", ...gap, error: hole.error, skip: hole.skip, stale: hole.stale };
+		return { kind: "drop", ...gap, error: hole.error, skip: hole.skip, stale: hole.stale, unjudged: hole.unjudged };
 	}
 
 	// The next run this cursor gave up and has not reported, without taking a group. From the
@@ -7057,6 +7061,7 @@ export class Subscriber {
 		if (drop.skip) hole.skip = true;
 		if (drop.stale !== undefined) hole.stale = drop.stale;
 		if (drop.cap !== undefined) hole.cap = drop.cap;
+		if (drop.unjudged) hole.unjudged = true;
 		this.#adopted = insertDrop(this.#adopted, start, end, hole);
 	}
 

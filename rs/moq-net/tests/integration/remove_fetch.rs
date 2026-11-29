@@ -188,10 +188,10 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 	.expect("timed out");
 }
 
-/// Cancelling a pending one-shot SUBSCRIBE + immediate FIN for a group not produced yet sends
-/// STOP_SENDING and withdraws the publisher's subscription demand promptly.
+/// Cancelling a pending one-shot SUBSCRIBE + immediate FIN sends STOP_SENDING and cancels
+/// the publisher's fill request promptly.
 #[kio::test]
-async fn one_shot_subscribe_fin_cancel_stops_pending_demand() {
+async fn one_shot_subscribe_fin_cancel_stops_pending_fill() {
 	kio::clock::timeout(TIMEOUT, async {
 		let publisher = origin(1, Some(cache::Pool::unbounded()));
 		let broadcast = publisher
@@ -202,7 +202,7 @@ async fn one_shot_subscribe_fin_cancel_stops_pending_demand() {
 			.create_track("video", Info::default().with_max_age(None))
 			.unwrap();
 		broadcast.announce().unwrap();
-		let mut demand = track.clone();
+		let requests = track.requests();
 
 		let viewer = origin(2, None);
 		let mut options = MockConnectOptions::new(LITE07.parse::<Version>().unwrap());
@@ -221,11 +221,9 @@ async fn one_shot_subscribe_fin_cancel_stops_pending_demand() {
 
 		let fetching =
 			kio::clock::sim::spawn(async move { remote.track("video").unwrap().fetch_group(42, None).await });
-		// A group past the live edge waits for the publisher to produce it, as any SUBSCRIBE does.
-		let asked = demand.subscription_changed().await.unwrap().expect("demand arrives");
-		assert_eq!(asked.ranges.len(), 1);
-		assert_eq!(asked.ranges[0].start, Start::Time(42));
-		assert_eq!(asked.ranges[0].end, Some(42));
+		let fill = requests.requested_fill().await.expect("fill arrives");
+		assert_eq!(fill.start().group, 42);
+		assert_eq!(fill.end(), 43);
 
 		// Dropping the caller sends STOP_SENDING on the one-shot SUBSCRIBE stream.
 		let server_resets = pair.server_transport.resets().len();
@@ -235,13 +233,12 @@ async fn one_shot_subscribe_fin_cancel_stops_pending_demand() {
 			pair.server_transport.resets().len() > server_resets,
 			"STOP_SENDING cancels the publisher's one-shot SUBSCRIBE"
 		);
-		assert!(track.subscription().is_none(), "the demand left with the SUBSCRIBE");
 		assert_eq!(
 			count_bidi(&pair.client_transport, FETCH),
 			0,
 			"lite-07 never sends FETCH"
 		);
-		drop((demand, pair, track, broadcast, publisher, viewer));
+		drop((fill, pair, track, broadcast, publisher, viewer));
 	})
 	.await
 	.expect("timed out");
@@ -396,8 +393,9 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 }
 
 /// Through a relay with a live subscription at group 66, fetching unproduced group 67 via
-/// one-shot SUBSCRIBE waits for the publisher to produce it (exact Position never falls back
-/// to group 66 on the relay's resume copy).
+/// one-shot SUBSCRIBE waits for the publisher to produce it, as the relay's live subscription
+/// covers it, rather than reach the fill handler (exact Position never falls back to group 66
+/// on the relay's resume copy).
 #[kio::test]
 async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 	kio::clock::timeout(TIMEOUT, async {

@@ -3,9 +3,8 @@
 //! A fetch-only reader's first FETCH goes upstream with the request for the track's info
 //! (TRACK on moq-lite, TRACK_STATUS on moq-transport) at every hop, rather than a round trip
 //! after it. The fetched group still waits for that info before it is handed out; see
-//! `model::resume`'s staged copies. On lite-07 the fetch is a bounded SUBSCRIBE, so a group
-//! the publisher has not produced yet reaches it as subscription demand, which the group
-//! answers once produced, as it would any subscription.
+//! `model::resume`'s staged copies. On lite-07 the fetch is a bounded SUBSCRIBE, which reaches
+//! the publisher as subscription demand until its info is answered, then as a fill.
 
 use crate::support;
 use support::AppendNext;
@@ -52,11 +51,25 @@ struct Held {
 	_links: Vec<MockPair>,
 }
 
-/// How the fetch reached the publisher: as a fill, or on lite-07 as subscription demand for a
-/// group not produced yet.
+/// How the fetch reached the publisher before its info was answered: as a fill, or on
+/// lite-07 as a bounded SUBSCRIBE, whose fill follows the info once the publisher's fill
+/// handler, `Requests`, is known to serve the track.
 enum Ask {
 	Fill(moq_net::track::FillGroups),
-	Subscribed,
+	Subscribed(moq_net::track::Requests),
+}
+
+impl Ask {
+	/// The fill for the fetched group, once the info is answered.
+	async fn fill(self, version: &str) -> moq_net::track::FillGroups {
+		match self {
+			Self::Fill(fill) => fill,
+			Self::Subscribed(requests) => kio::clock::timeout(TIMEOUT, requests.requested_fill())
+				.await
+				.unwrap_or_else(|_| panic!("{version}: the fill never followed the info"))
+				.unwrap(),
+		}
+	}
 }
 
 /// A publisher whose track is requested on demand, so the test decides when its info goes
@@ -97,6 +110,7 @@ async fn fetch_ahead(
 		.await
 		.expect("the info request arrives")
 		.unwrap();
+	let requests = request.requests();
 	let ask = match version == "moq-lite-07-wip".parse::<Version>().unwrap() {
 		true => {
 			while request.subscription().is_none() {
@@ -104,10 +118,10 @@ async fn fetch_ahead(
 					.await
 					.unwrap_or_else(|_| panic!("{version}: the SUBSCRIBE waited for the info"));
 			}
-			Ask::Subscribed
+			Ask::Subscribed(requests)
 		}
 		false => Ask::Fill(
-			kio::clock::timeout(TIMEOUT, request.requests().requested_fill())
+			kio::clock::timeout(TIMEOUT, requests.requested_fill())
 				.await
 				.unwrap_or_else(|_| panic!("{version}: the FETCH waited for the info"))
 				.unwrap(),
@@ -128,11 +142,9 @@ async fn the_first_fetch_goes_out_with_the_info_request() {
 	for version in VERSIONS {
 		for relays in [0, 1] {
 			let (request, ask, fetching, _held) = fetch_ahead(version, relays).await;
-			let track = request.accept(timed());
-			let mut group = match ask {
-				Ask::Fill(fill) => fill.accept(0, timed()).unwrap().expect("a fresh group"),
-				Ask::Subscribed => track.create_group(moq_net::group::Info { start: 0 }).unwrap(),
-			};
+			let _track = request.accept(timed());
+			let fill = ask.fill(version).await;
+			let mut group = fill.accept(0, timed()).unwrap().expect("a fresh group");
 			group.write_frame(group.at_start(), b"early".as_ref()).unwrap();
 			group.finish().unwrap();
 			let mut fetched = kio::clock::timeout(TIMEOUT, fetching)
