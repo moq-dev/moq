@@ -9,11 +9,12 @@ use std::{
 use tokio::sync::oneshot;
 
 use crate::decode::Read;
-use crate::ffi::OnStatus;
-use crate::task::Task;
+use crate::ffi::{OnMeta, OnStatus, ReturnCode};
+use crate::task::{Task, Terminal};
 use crate::{
-	Error, Id, NonZeroSlab, State, moq_audio_config, moq_datagram, moq_frame, moq_json_value, moq_json_window_event,
-	moq_json_window_kind, moq_section, moq_string, moq_timestamp, moq_video_config, moq_video_properties,
+	Error, Id, NonZeroSlab, State, moq_audio_config, moq_datagram, moq_frame, moq_header, moq_json_value,
+	moq_json_window_event, moq_json_window_kind, moq_meta_read, moq_raw_gap, moq_raw_read, moq_raw_read_kind,
+	moq_section, moq_string, moq_timestamp, moq_video_config, moq_video_properties,
 };
 
 struct DatagramTaskEntry {
@@ -40,29 +41,13 @@ struct ConsumeCatalog {
 	audio_codec: Vec<String>,
 	video_codec: Vec<String>,
 
-	/// Each rendition's broadcast reference and instance as strings, for the same reason.
-	audio_ref: Vec<Reference>,
-	video_ref: Vec<Reference>,
+	/// Each rendition's broadcast reference as a string, for the same reason.
+	audio_ref: Vec<Option<String>>,
+	video_ref: Vec<Option<String>>,
 
 	/// Section names and their JSON, serialized on the heap so the section iterator
 	/// and direct-lookup APIs can hand C borrowed pointers into stable storage.
 	sections: Vec<(String, String)>,
-}
-
-/// A rendition's reference, rendered once so C can borrow it.
-#[derive(Default)]
-struct Reference {
-	broadcast: Option<String>,
-	instance: Option<String>,
-}
-
-impl Reference {
-	fn new(broadcast: &Option<moq_net::path::Relative>, instance: &Option<moq_net::Instance>) -> Self {
-		Self {
-			broadcast: broadcast.as_ref().map(ToString::to_string),
-			instance: instance.as_ref().map(ToString::to_string),
-		}
-	}
 }
 
 /// Borrow an optional string as a C pointer and length, NULL when absent.
@@ -144,20 +129,14 @@ pub struct Rendition<C> {
 }
 
 impl<C: hang::catalog::Reference> Rendition<C> {
-	/// The broadcast serving the rendition, honoring its reference and instance like
+	/// The broadcast serving the rendition, honoring its reference like
 	/// [`moq_consume_video`](crate::moq_consume_video) does. Awaited inside the decode task.
 	pub(crate) async fn resolve(
 		broadcast: moq_net::broadcast::Consumer,
 		origin: Option<crate::origin::Consumer>,
 		config: &C,
 	) -> Result<moq_net::broadcast::Consumer, Error> {
-		resolve(
-			broadcast,
-			origin,
-			config.broadcast().cloned(),
-			config.instance().cloned(),
-		)
-		.await
+		resolve(broadcast, origin, config.broadcast().cloned()).await
 	}
 }
 
@@ -173,40 +152,31 @@ struct ConsumeBroadcast {
 	origin: Option<crate::origin::Consumer>,
 }
 
-/// The broadcast serving a rendition, honoring its catalog `broadcast` reference and `instance`.
+/// The broadcast serving a rendition, honoring its catalog `broadcast` reference.
 ///
 /// An absent or empty reference names the catalog's own broadcast; anything else resolves
 /// against that broadcast's path through the origin, which deduplicates the subscription the
-/// catalog itself already holds. A rendition naming an instance resolves through the origin
-/// even without a reference, so a broadcast proven to serve another stream is refused; a route
-/// over a wire that carries no instance cannot prove one, so there it is best effort. Awaited
-/// inside the track task, never under the state lock, so `origin` is cloned out rather than
-/// borrowed.
+/// catalog itself already holds. Awaited inside the track task, never under the state lock, so
+/// `origin` is cloned out rather than borrowed.
 pub(crate) async fn resolve(
 	broadcast: moq_net::broadcast::Consumer,
 	origin: Option<crate::origin::Consumer>,
 	reference: Option<moq_net::path::Relative>,
-	instance: Option<moq_net::Instance>,
 ) -> Result<moq_net::broadcast::Consumer, Error> {
-	let reference = reference.filter(|reference| !reference.is_empty());
-	// The catalog's own broadcast, with no instance to check, or none to prove: a standalone
-	// broadcast came through no route.
-	if reference.is_none() && (instance.is_none() || origin.is_none()) {
+	let Some(reference) = reference.filter(|reference| !reference.is_empty()) else {
 		return Ok(broadcast);
-	}
-	let origin = origin.ok_or_else(|| {
-		Error::UnresolvableBroadcast(reference.as_ref().map(|r| r.as_str().to_string()).unwrap_or_default())
-	})?;
+	};
+	let origin = origin.ok_or_else(|| Error::UnresolvableBroadcast(reference.as_str().to_string()))?;
 	let source = moq_mux::Source::new(origin.inner, broadcast);
 	origin
 		.driver
-		.watch(async { Ok(source.resolve(reference.as_ref(), instance.as_ref()).await?) })
+		.watch(async { Ok(source.resolve(Some(&reference)).await?) })
 		.await
 }
 
 /// A raw track task also accepts subscription updates and refreshes while it is running.
-struct RawTaskEntry {
-	task: Task,
+struct RawTaskEntry<C = OnStatus> {
+	task: Task<C>,
 	control: RawControl,
 	/// Dropped with the entry once the task ends, which ends its refresh waits.
 	alive: kio::Producer<()>,
@@ -254,6 +224,61 @@ impl<T> Timed<T> {
 	/// The timestamp pointer handed to C, never NULL.
 	fn timestamp(&self) -> *const moq_timestamp {
 		std::ptr::from_ref(&*self.timestamp)
+	}
+}
+
+/// A raw read buffered for C: a frame, or groups the reader read past.
+enum RawRead {
+	Frame(Timed<bytes::Bytes>),
+	Gap(RawGap),
+}
+
+/// Groups a raw or metadata reader read past, and why.
+struct RawGap {
+	range: std::ops::Range<u64>,
+	code: i32,
+	/// Kept beside the code so the pointer C borrows stays valid as long as the read.
+	reason: String,
+	protocol: Option<crate::moq_protocol_error>,
+}
+
+impl RawGap {
+	fn new(range: std::ops::Range<u64>, error: moq_net::Error) -> Self {
+		let error = Error::from(error);
+		Self {
+			range,
+			code: error.code(),
+			reason: error.to_string(),
+			protocol: error.protocol(),
+		}
+	}
+
+	/// A group that failed after the reader took it.
+	fn failed(group: &moq_net::group::Info, error: moq_net::Error) -> Self {
+		Self::new(group.start..group.start.saturating_add(1), error)
+	}
+
+	/// The C view, borrowing the reason.
+	fn to_c(&self) -> moq_raw_gap {
+		moq_raw_gap {
+			start: self.range.start,
+			end: self.range.end,
+			code: self.code,
+			reason: self.reason.as_ptr().cast(),
+			reason_len: self.reason.len(),
+			protocol: self.protocol.unwrap_or(moq_raw_gap::default().protocol),
+			has_protocol: self.protocol.is_some(),
+		}
+	}
+}
+
+/// An empty frame, for a read that holds none.
+fn no_frame() -> moq_frame {
+	moq_frame {
+		payload: std::ptr::null(),
+		payload_size: 0,
+		timestamp: std::ptr::null(),
+		keyframe: false,
 	}
 }
 
@@ -309,12 +334,15 @@ pub struct Consume {
 	/// Raw track consumer tasks (no media/container framing).
 	raw_task: NonZeroSlab<RawTaskEntry>,
 
-	/// Buffered raw frames ready for consumption.
-	raw_frame: NonZeroSlab<Timed<bytes::Bytes>>,
+	/// Buffered raw frames and gaps ready for consumption.
+	raw_read: NonZeroSlab<RawRead>,
 
 	/// Raw track refresh waits. Close withdraws the request; the task delivers one callback,
 	/// then removes itself.
 	raw_refresh: NonZeroSlab<Task>,
+
+	/// Metadata subscription tasks, which deliver each frame's header alone.
+	meta_task: NonZeroSlab<RawTaskEntry<OnMeta>>,
 
 	/// Live datagram consumer tasks, independent of stream-track readers.
 	datagram_task: NonZeroSlab<DatagramTaskEntry>,
@@ -446,13 +474,13 @@ impl Consume {
 				.audio
 				.renditions
 				.values()
-				.map(|config| Reference::new(&config.broadcast, &config.instance))
+				.map(|config| config.broadcast.as_ref().map(ToString::to_string))
 				.collect();
 			let video_ref = update
 				.video
 				.renditions
 				.values()
-				.map(|config| Reference::new(&config.broadcast, &config.instance))
+				.map(|config| config.broadcast.as_ref().map(ToString::to_string))
 				.collect();
 
 			// Serialize the untyped application sections to owned strings so the
@@ -498,8 +526,7 @@ impl Consume {
 			.ok_or(Error::NoIndex)?;
 		let codec = consume.video_codec.get(index).ok_or(Error::NoIndex)?;
 		let reference = consume.video_ref.get(index).ok_or(Error::NoIndex)?;
-		let (broadcast, broadcast_len) = lend(reference.broadcast.as_ref());
-		let (instance, instance_len) = lend(reference.instance.as_ref());
+		let (broadcast, broadcast_len) = lend(reference.as_ref());
 		let (track, track_len) = lend(config.track.as_ref());
 
 		*dst = moq_video_config {
@@ -525,8 +552,6 @@ impl Consume {
 			label_len: config.label.as_ref().map_or(0, String::len),
 			broadcast,
 			broadcast_len,
-			instance,
-			instance_len,
 			track,
 			track_len,
 		};
@@ -576,8 +601,7 @@ impl Consume {
 			.ok_or(Error::NoIndex)?;
 		let codec = consume.audio_codec.get(index).ok_or(Error::NoIndex)?;
 		let reference = consume.audio_ref.get(index).ok_or(Error::NoIndex)?;
-		let (broadcast, broadcast_len) = lend(reference.broadcast.as_ref());
-		let (instance, instance_len) = lend(reference.instance.as_ref());
+		let (broadcast, broadcast_len) = lend(reference.as_ref());
 		let (track, track_len) = lend(config.track.as_ref());
 
 		*dst = moq_audio_config {
@@ -606,8 +630,6 @@ impl Consume {
 			has_warmup: config.warmup.is_some(),
 			broadcast,
 			broadcast_len,
-			instance,
-			instance_len,
 			track,
 			track_len,
 		};
@@ -686,7 +708,6 @@ impl Consume {
 		// The rendition may live in a sibling broadcast, so resolve its reference rather than
 		// assuming the catalog's own broadcast serves the track.
 		let reference = config.broadcast().cloned();
-		let instance = config.instance().cloned();
 		let broadcast = consume.broadcast.clone();
 		let origin = consume.origin.clone();
 		let driver = origin.as_ref().map(|origin| origin.driver.clone()).unwrap_or_default();
@@ -701,12 +722,11 @@ impl Consume {
 						// The publisher must retain the history the decoder needs too.
 						let subscription = playout.subscription(
 							moq_net::track::Subscription::default()
-								.with_priority(C::PRIORITY)
-								.with_ranges([moq_net::track::Range::ALL]),
+								.with_ranges([moq_net::track::Range::ALL.with_priority(C::PRIORITY)]),
 						);
 						// Resolving a sibling broadcast can wait too, so the close races both steps.
 						let setup = async {
-							let broadcast = resolve(broadcast, origin, reference, instance).await?;
+							let broadcast = resolve(broadcast, origin, reference).await?;
 							Self::subscribe(&broadcast, &name, subscription).await
 						};
 						let Some(track) = Self::until_closed(&mut close, setup).await? else {
@@ -752,7 +772,7 @@ impl Consume {
 	}
 
 	/// Read the tagged media item; payload pointers borrow it until [`Self::read_free`].
-	pub fn read(&self, id: Id, dst: &mut crate::moq_media_read) -> Result<(), Error> {
+	pub fn read(&self, id: Id) -> Result<crate::moq_media_read, Error> {
 		let read = self.reads.get(id).ok_or(Error::FrameNotFound)?;
 		let (kind, gap, end) = read.info();
 		let frame = match read {
@@ -769,9 +789,7 @@ impl Consume {
 				keyframe: false,
 			},
 		};
-		*dst = crate::moq_media_read { kind, frame, gap, end };
-
-		Ok(())
+		Ok(crate::moq_media_read { kind, frame, gap, end })
 	}
 
 	pub fn read_free(&mut self, frame: Id) -> Result<(), Error> {
@@ -811,14 +829,15 @@ impl Consume {
 	/// Subscribe to a raw track by name, delivering each frame's payload as-is.
 	///
 	/// No catalog lookup or container parsing. This is the moq-net primitive for
-	/// non-media tracks. `on_frame` is called with a raw frame ID for each frame,
-	/// in start order. Frames must be released with [`Self::raw_frame_close`].
+	/// non-media tracks. `on_read` is called with a read ID for each frame, in start
+	/// order, and for each gap the reader read past. Reads must be released with
+	/// [`Self::raw_read_free`].
 	pub fn raw_track(
 		&mut self,
 		broadcast: Id,
 		name: &str,
 		subscription: RawSubscription,
-		on_frame: OnStatus,
+		on_read: OnStatus,
 	) -> Result<Id, Error> {
 		let context = self.broadcast.get(broadcast).ok_or(Error::BroadcastNotFound)?;
 		let driver = context
@@ -829,7 +848,7 @@ impl Consume {
 		let broadcast = context.broadcast.clone();
 		let name = name.to_string();
 
-		let (task, mut close) = Task::new(on_frame);
+		let (task, mut close) = Task::new(on_read);
 		let control = RawControl::Pending(None);
 		let id = self.raw_task.insert(RawTaskEntry {
 			task,
@@ -856,7 +875,7 @@ impl Consume {
 						Self::update_raw(&control, Self::raw_update(&control, subscription))?;
 					}
 				}
-				Self::run_raw(on_frame, track, close).await
+				Self::run_raw(on_read, track, close).await
 			}))
 			.await;
 
@@ -914,35 +933,45 @@ impl Consume {
 		// Deliver every frame in start order, reading all frames within each
 		// group rather than the one-frame-per-group convenience. This is the
 		// "raw track contents" model: the consumer sees exactly what the
-		// producer wrote, regardless of how it was grouped.
+		// producer wrote, regardless of how it was grouped. A group read past, skipped
+		// or failed partway, arrives as a gap, and only the track's own end ends this.
 		//
 		// `close` is a oneshot that panics if polled after completion, so a `Stop`
 		// must unwind the whole task rather than fall through to the outer loop.
 		loop {
-			let mut group = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::group::Consumer>, Error>> {
+			let item = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::track::Item>, Error>> {
 				if Pin::new(&mut close).poll(&mut waiter.context()).is_ready() {
 					return Poll::Ready(Ok(RawStep::Stop));
 				}
-				// The C API reports no gaps.
-				Poll::Ready(Ok(match ready!(track.poll_next_group(waiter))? {
-					Some(group) => RawStep::Item(group),
+				Poll::Ready(Ok(match ready!(track.poll_next_item(waiter))? {
+					Some(item) => RawStep::Item(item),
 					None => RawStep::End,
 				}))
 			})
 			.await?
 			{
-				RawStep::Item(group) => group,
+				RawStep::Item(item) => item,
 				// Track finished or the consumer was closed: nothing left to deliver.
 				RawStep::End | RawStep::Stop => return Ok(()),
 			};
 
-			if Self::run_group(callback, &mut group, &mut close).await? {
-				return Ok(());
+			match item {
+				moq_net::track::Item::Group(mut group) => {
+					if Self::run_group(callback, &mut group, &mut close).await? {
+						return Ok(());
+					}
+				}
+				moq_net::track::Item::Gap { range, error, .. } => {
+					Self::deliver_raw(callback, RawRead::Gap(RawGap::new(range, error)))?;
+				}
+				// An item this version does not know is nothing to deliver.
+				_ => {}
 			}
 		}
 	}
 
-	/// Deliver every frame of `group` in order, returning whether `close` fired.
+	/// Deliver every frame of `group` in order, then a gap if it failed, returning whether
+	/// `close` fired.
 	///
 	/// `close` is a oneshot that panics if polled after completion, so a `true` must unwind
 	/// the whole task.
@@ -952,29 +981,39 @@ impl Consume {
 		close: &mut oneshot::Receiver<()>,
 	) -> Result<bool, Error> {
 		loop {
-			let frame = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::frame::Frame>, Error>> {
+			let read = match kio::wait(|waiter| -> Poll<RawStep<RawRead>> {
 				if Pin::new(&mut *close).poll(&mut waiter.context()).is_ready() {
-					return Poll::Ready(Ok(RawStep::Stop));
+					return Poll::Ready(RawStep::Stop);
 				}
-				match ready!(group.poll_read_frame(waiter))? {
-					Some(frame) => Poll::Ready(Ok(RawStep::Item(frame))),
-					None => Poll::Ready(Ok(RawStep::End)),
-				}
+				Poll::Ready(match ready!(group.poll_read_frame(waiter)) {
+					Ok(Some(frame)) => RawStep::Item(RawRead::Frame(Timed::new(frame.payload, frame.timestamp))),
+					Ok(None) => RawStep::End,
+					// A failed group is that group's gap, whatever it failed with.
+					Err(err) => RawStep::Item(RawRead::Gap(RawGap::failed(group, err))),
+				})
 			})
-			.await?
+			.await
 			{
-				RawStep::Item(frame) => frame,
-				// Group fully read.
+				RawStep::Item(read) => read,
+				// Group read to its end.
 				RawStep::End => return Ok(false),
 				// Consumer closed mid-group: terminate without touching `close` again.
 				RawStep::Stop => return Ok(true),
 			};
 
-			// Hold the lock only to buffer the read; release it before the callback.
-			let frame = Timed::new(frame.payload, frame.timestamp);
-			let frame_id = State::lock().consume.raw_frame.insert(frame)?;
-			callback.call(Ok(frame_id));
+			let gap = matches!(read, RawRead::Gap(_));
+			Self::deliver_raw(callback, read)?;
+			if gap {
+				return Ok(false);
+			}
 		}
+	}
+
+	/// Buffer a raw read and hand its ID to C, holding the lock only to buffer it.
+	fn deliver_raw(callback: OnStatus, read: RawRead) -> Result<(), Error> {
+		let id = State::lock().consume.raw_read.insert(read)?;
+		callback.call(Ok(id));
+		Ok(())
 	}
 
 	pub fn raw_track_update(&mut self, track: Id, subscription: RawSubscription) -> Result<(), Error> {
@@ -1047,24 +1086,173 @@ impl Consume {
 			.close(Error::TrackNotFound)
 	}
 
-	/// Fill `dst` with a raw frame's payload. The pointer is valid until the
-	/// frame is released with [`Self::raw_frame_close`].
-	pub fn raw_frame(&self, frame: Id, dst: &mut moq_frame) -> Result<(), Error> {
-		let frame = self.raw_frame.get(frame).ok_or(Error::FrameNotFound)?;
+	/// Fill `dst` with a raw frame or gap. Its pointers are valid until the read is released
+	/// with [`Self::raw_read_free`].
+	pub fn raw_read(&self, read: Id) -> Result<moq_raw_read, Error> {
+		Ok(match self.raw_read.get(read).ok_or(Error::FrameNotFound)? {
+			RawRead::Frame(frame) => moq_raw_read {
+				kind: moq_raw_read_kind::MOQ_RAW_READ_FRAME,
+				frame: moq_frame {
+					payload: frame.item.as_ptr(),
+					payload_size: frame.item.len(),
+					timestamp: frame.timestamp(),
+					keyframe: false,
+				},
+				gap: moq_raw_gap::default(),
+			},
+			RawRead::Gap(gap) => moq_raw_read {
+				kind: moq_raw_read_kind::MOQ_RAW_READ_GAP,
+				frame: no_frame(),
+				gap: gap.to_c(),
+			},
+		})
+	}
 
-		*dst = moq_frame {
-			payload: frame.item.as_ptr(),
-			payload_size: frame.item.len(),
-			timestamp: frame.timestamp(),
-			keyframe: false,
-		};
-
+	pub fn raw_read_free(&mut self, read: Id) -> Result<(), Error> {
+		self.raw_read.remove(read).ok_or(Error::FrameNotFound)?;
 		Ok(())
 	}
 
-	pub fn raw_frame_close(&mut self, frame: Id) -> Result<(), Error> {
-		self.raw_frame.remove(frame).ok_or(Error::FrameNotFound)?;
+	/// Subscribe to a track's metadata by name, delivering each frame's header alone, group by
+	/// group in arrival order, and a gap for each group that failed partway, each borrowed for
+	/// its callback.
+	pub fn meta_track(
+		&mut self,
+		broadcast: Id,
+		name: &str,
+		subscription: RawSubscription,
+		on_read: OnMeta,
+	) -> Result<Id, Error> {
+		let context = self.broadcast.get(broadcast).ok_or(Error::BroadcastNotFound)?;
+		let driver = context
+			.origin
+			.as_ref()
+			.map(|origin| origin.driver.clone())
+			.unwrap_or_default();
+		let broadcast = context.broadcast.clone();
+		let name = name.to_string();
+
+		let (task, mut close) = Task::new(on_read);
+		let id = self.meta_task.insert(RawTaskEntry {
+			task,
+			control: RawControl::Pending(None),
+			alive: kio::Producer::new(()),
+		})?;
+
+		tokio::spawn(async move {
+			let res = crate::ffi::run(driver.watch(async move {
+				let subscribe = async {
+					let subscription = Self::raw_subscription(subscription);
+					Ok::<_, Error>(broadcast.meta(&name)?.subscribe(subscription).await?)
+				};
+				let Some(track) = Self::until_closed(&mut close, subscribe).await? else {
+					return Ok(());
+				};
+				let control = track.control();
+				// Go live under the lock, so no later update lands before the pending one.
+				if let Some(entry) = State::lock().consume.meta_task.get_mut(id) {
+					let pending = std::mem::replace(&mut entry.control, RawControl::Live(control.clone()));
+					if let RawControl::Pending(Some(subscription)) = pending {
+						Self::update_raw(&control, Self::raw_update(&control, subscription))?;
+					}
+				}
+				Self::run_meta(on_read, track, close).await
+			}))
+			.await;
+
+			// Deliver one final terminal callback (code <= 0), then drop the entry.
+			let entry = State::lock().consume.meta_task.remove(id);
+			if let Some(entry) = entry {
+				entry.task.callback.terminal(res);
+			}
+		});
+
+		Ok(id)
+	}
+
+	async fn run_meta(
+		callback: OnMeta,
+		mut track: moq_net::meta::Subscriber,
+		mut close: oneshot::Receiver<()>,
+	) -> Result<(), Error> {
+		// `close` is a oneshot that panics if polled after completion, so a `Stop` must unwind
+		// the whole task rather than fall through to the outer loop.
+		loop {
+			let mut group = match kio::wait(|waiter| -> Poll<Result<RawStep<moq_net::meta::Group>, Error>> {
+				if Pin::new(&mut close).poll(&mut waiter.context()).is_ready() {
+					return Poll::Ready(Ok(RawStep::Stop));
+				}
+				Poll::Ready(Ok(match ready!(track.poll_recv_group(waiter))? {
+					Some(group) => RawStep::Item(group),
+					None => RawStep::End,
+				}))
+			})
+			.await?
+			{
+				RawStep::Item(group) => group,
+				RawStep::End | RawStep::Stop => return Ok(()),
+			};
+
+			loop {
+				let header = match kio::wait(|waiter| -> Poll<RawStep<moq_net::Result<moq_net::frame::Info>>> {
+					if Pin::new(&mut close).poll(&mut waiter.context()).is_ready() {
+						return Poll::Ready(RawStep::Stop);
+					}
+					Poll::Ready(match ready!(group.poll_next_header(waiter)) {
+						Ok(Some(header)) => RawStep::Item(Ok(header)),
+						Ok(None) => RawStep::End,
+						Err(err) => RawStep::Item(Err(err)),
+					})
+				})
+				.await
+				{
+					RawStep::Item(header) => header,
+					RawStep::End => break,
+					RawStep::Stop => return Ok(()),
+				};
+
+				let read = match header {
+					Ok(header) => moq_meta_read {
+						kind: moq_raw_read_kind::MOQ_RAW_READ_FRAME,
+						header: moq_header {
+							group: group.start,
+							frame: group.index() - 1,
+							size: header.size,
+							timestamp: header.timestamp.into(),
+						},
+						gap: moq_raw_gap::default(),
+					},
+					// A failed group is that group's gap, whatever it failed with.
+					Err(err) => {
+						let gap = RawGap::failed(&group, err);
+						callback.read(&moq_meta_read {
+							kind: moq_raw_read_kind::MOQ_RAW_READ_GAP,
+							header: moq_header::default(),
+							gap: gap.to_c(),
+						});
+						break;
+					}
+				};
+				callback.read(&read);
+			}
+		}
+	}
+
+	pub fn meta_track_update(&mut self, meta: Id, subscription: RawSubscription) -> Result<(), Error> {
+		let entry = self.meta_task.get_mut(meta).ok_or(Error::TrackNotFound)?;
+		match &mut entry.control {
+			RawControl::Pending(pending) => *pending = Some(subscription),
+			RawControl::Live(control) => Self::update_raw(control, Self::raw_update(control, subscription))?,
+		}
 		Ok(())
+	}
+
+	pub fn meta_track_close(&mut self, meta: Id) -> Result<(), Error> {
+		self.meta_task
+			.get_mut(meta)
+			.ok_or(Error::TrackNotFound)?
+			.task
+			.close(Error::TrackNotFound)
 	}
 
 	/// Subscribe to a live datagram track by name.
@@ -1529,7 +1717,7 @@ mod read_tests {
 		let track = broadcast
 			.create_track("encoded", hang::container::track_info(0))
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio);
 		let consumer = moq_mux::container::Consumer::new(
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
@@ -1549,6 +1737,7 @@ mod read_tests {
 					&mut group,
 					&[moq_mux::container::Frame {
 						timestamp: timestamp(us),
+						decode: None,
 						payload,
 						keyframe: true,
 						duration: None,
@@ -1737,7 +1926,8 @@ mod tests {
 						max: max
 							.map(|max| max.saturating_add(warmup))
 							.filter(|max| *max != Duration::MAX),
-					})]
+					})
+					.with_priority(hang::catalog::PRIORITY.audio)]
 				);
 				consumer.cancel().await;
 			}

@@ -64,35 +64,35 @@ typedef OriginConsumer = MoqOriginConsumer;
 /// A requested broadcast not yet answered: serve a held broadcast, route a new one, or reject it.
 typedef BroadcastRequest = MoqBroadcastRequest;
 
-/// How a route advertises itself: hidden until announced, its static cost, and a stable [Instance].
+/// How a route advertises itself: hidden until announced, its static cost, and a stable [Identity].
 typedef RouteOptions = MoqRouteOptions;
 
 /// A stream of announce events under a prefix.
 typedef AnnounceConsumer = MoqAnnounceConsumer;
 
-/// A literal prefix, an optional relative pattern, and the hidden-path opt-in for announcement discovery.
+/// The prefix to list, with every path beneath it, and the hidden-path opt-in for announcement discovery.
 typedef AnnounceConfig = MoqAnnounceConfig;
 
-/// Follows a specific broadcast path across the publisher instances that serve it.
+/// Follows a specific broadcast path across the publisher identities that serve it.
 typedef Following = MoqFollowing;
 
-/// The read-only facts on a received route: a static cost, the stream's instance, and
+/// The read-only facts on a received route: a static cost, the stream's identity, and
 /// whether a usable path reaches it.
 typedef RouteInfo = MoqRouteInfo;
 
-/// One continuous stream at a path: `Instance.parse` names one, and only a session mints one.
+/// One continuous stream at a path: `Identity.parse` names one, and only a session mints one.
 ///
 /// Two are equal only when their text and minted flag both match, so pass an
-/// instance a route reported back as is, rather than re-parsing its text.
-typedef Instance = MoqInstance;
+/// identity a route reported back as is, rather than re-parsing its text.
+typedef Identity = MoqIdentity;
 
-/// A route over a prefix: its origin-relative path, required wildcard captures (empty without wildcards), and route metadata.
+/// A route over a prefix: its origin-relative path and route metadata.
 typedef Announce = MoqAnnounce;
 
 /// What an [AnnounceConsumer] yields: [AnnounceEventPresent] or
 /// [AnnounceEventAbsent].
 ///
-/// Another publisher instance taking a path over keeps it present: hold a
+/// Another publisher identity taking a path over keeps it present: hold a
 /// [Following] to see the broadcast change.
 typedef AnnounceEvent = MoqAnnounceEvent;
 
@@ -136,11 +136,20 @@ typedef GroupProducer = MoqGroupProducer;
 /// The read side of a single group: yields timestamped raw frames.
 typedef GroupConsumer = MoqGroupConsumer;
 
+/// The read side of a metadata subscription: yields a track's groups in arrival order, each frame as its header alone.
+typedef MetaConsumer = MoqMetaConsumer;
+
+/// One group of a metadata subscription: yields its frames' headers, without their payloads.
+typedef MetaGroup = MoqMetaGroup;
+
 /// A datagram payload with its own sequence and timestamp.
 typedef Datagram = MoqDatagram;
 
 /// A payload plus the timestamp it should be presented at.
 typedef Frame = MoqFrame;
+
+/// A frame's header without its payload: its declared size in bytes (0 for an empty frame) and timestamp.
+typedef FrameHeader = MoqFrameHeader;
 
 /// An exact media time: `value` units at `scale` units per second.
 ///
@@ -170,23 +179,13 @@ extension type Delay._(MoqDelay _delay) implements MoqDelay {
     : this._(MoqDelay(min: min, max: max));
 }
 
-/// Tunes how a track subscription is delivered: priority, delay, ranges, and group ordering.
+/// Tunes how a track subscription is delivered: delay, and ranges, each with its own priority
+/// and group ordering.
 extension type Subscription._(MoqSubscription _subscription)
     implements MoqSubscription {
   /// An omitted `delay` is a bare [Delay], so a bare `Subscription()` is moq-net's defaults.
-  Subscription({
-    int priority = 0,
-    MoqDelay? delay,
-    List<MoqRange>? ranges,
-    MoqOrder? order,
-  }) : this._(
-         MoqSubscription(
-           priority: priority,
-           delay: delay ?? Delay(),
-           ranges: ranges,
-           order: order,
-         ),
-       );
+  Subscription({MoqDelay? delay, List<MoqRange>? ranges})
+    : this._(MoqSubscription(delay: delay ?? Delay(), ranges: ranges));
 }
 
 /// moq-net's defaults, whose `delay` (no `min`, a zero `max`) starts at the newest group and skips a superseded one at once.
@@ -199,10 +198,13 @@ Subscription defaultSubscription() => Subscription._(moqSubscriptionDefaults());
 /// Every end includes its whole group. A null `start` is no start, which the subscription's
 /// [Delay] places: a stated `min` is a live join that far behind the live edge (zero is the
 /// latest group), and an unstated one reaches back as far as `max` allows. A null `end` keeps
-/// following the live edge.
+/// following the live edge. `priority` is how urgently its groups go out, higher first, and
+/// `order` which of them comes first, null for newest first. Before moq-lite-07 the publisher
+/// sends every range at the highest priority any asks, newest first.
 typedef Range = MoqRange;
 
-/// Which pending group the publisher sends first.
+/// Which of a range's groups comes first, as the publisher sends them and `recvGroup` returns
+/// those held. Before moq-lite-07 the publisher sends newest first whatever this asks.
 typedef Order = MoqOrder;
 
 /// A location within a track: a group start and a frame index in it.

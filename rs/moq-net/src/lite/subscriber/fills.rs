@@ -50,29 +50,29 @@ impl FillAsk {
 		}
 	}
 
-	/// The bounded ranges `groups` take on the wire, each ending before a group's first
-	/// frame, as `wire_ranges` ends an absolute one.
-	pub fn wire(groups: &RangeSet<u64>) -> impl Iterator<Item = lite::Range> + '_ {
-		groups.iter().map(|groups| lite::Range {
-			start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
-			end: Some(lite::Anchor::Absolute(Position::group(groups.end))),
+	/// The bounded ranges `groups` take on the wire at the fills' priority and order, each
+	/// ending before a group's first frame, as `wire_ranges` ends an absolute one. A fill's
+	/// range is its own, so the demand's ranges keep their priority and the live feed never
+	/// loosens for a fill: a group it drops as stale is recovered on its own (see
+	/// [`Recovery`]).
+	pub fn wire<'a>(&self, groups: &'a RangeSet<u64>) -> impl Iterator<Item = lite::Range> + 'a {
+		let policy = lite::Policy {
+			priority: self.priority,
+			order: self.order,
+		};
+		groups.iter().map(move |groups| {
+			lite::Range {
+				start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
+				end: Some(lite::Anchor::Absolute(Position::group(groups.end))),
+				..lite::Range::OPEN
+			}
+			.with_policy(policy)
 		})
 	}
 
-	/// `demand` asked with the fills' priority too. A fill's range is its own, so the demand's
-	/// live joins keep their budgets and the live feed never loosens for a fill: a group it
-	/// drops as stale is recovered on its own (see [`Recovery`]).
-	pub fn merge(&self, demand: Subscription) -> Subscription {
-		let priority = demand.priority.max(self.priority);
-		demand.with_priority(priority)
-	}
-
 	/// A subscription asking for the fills alone: no range of its own, so no floor.
-	pub fn subscription(&self) -> Subscription {
-		Subscription::default()
-			.with_ranges([])
-			.with_priority(self.priority)
-			.with_order(self.order)
+	pub fn subscription() -> Subscription {
+		Subscription::default().with_ranges([])
 	}
 }
 
@@ -136,14 +136,18 @@ impl RangeFills {
 		}
 	}
 
-	/// Take the held fills a FETCH asked or joined, which outlive the subscription; its tail
-	/// settles the rest.
-	pub fn take_fetches(&mut self) -> Vec<track::FillGroups> {
-		let (fetches, held) = std::mem::take(&mut self.held)
-			.into_iter()
-			.partition(|fill| fill.is_fetch());
-		self.held = held;
-		fetches
+	/// The fills of a copy whose subscription is over, each run on a subscription of its own,
+	/// which any version carries.
+	pub fn per_run() -> Self {
+		Self {
+			per_run: true,
+			..Default::default()
+		}
+	}
+
+	/// Take every held fill, which outlives the subscription that carried it.
+	pub fn take_held(&mut self) -> Vec<track::FillGroups> {
+		std::mem::take(&mut self.held)
 	}
 
 	/// TEMPORARY MIGRATION, see [`Recovery::walk`]: take the fills a stalled recovery handed back,
@@ -323,7 +327,8 @@ impl RangeFills {
 				self.refused.insert(gap, Refusal::skipped());
 			}
 		}
-		// The groups the subscription already accounted for, which it never sends again, are
+		// The groups the subscription already spent (accounted for, or forgot whether it did),
+		// which it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them
 		// while a fill could hold them: a fill holds the first to land until its reader takes
 		// it, so each recovery serves at least that one. Past that, the pool would evict a
@@ -344,7 +349,7 @@ impl RangeFills {
 				unfit.extend(fill.unfit());
 			}
 			for run in asked.iter() {
-				for gone in tail.accounted(run.clone()) {
+				for gone in tail.spent(run.clone()) {
 					for gap in self.recovering.gaps(&gone).collect::<Vec<_>>() {
 						for owed in self.unrefused(gap) {
 							for once in self.recovered.overlapping(&owed).cloned().collect::<Vec<_>>() {
@@ -497,7 +502,8 @@ impl RangeFills {
 
 		self.forget_answered();
 
-		// Each run goes out on its own subscription, asked again by the next pass, which polls it.
+		// Before lite-07, and on a finished copy, each run goes out on a subscription of its own:
+		// no active subscription carries fills.
 		if self.per_run && !ask.groups.is_empty() {
 			self.recover = std::mem::take(&mut ask.groups);
 			return self.poll(serve, serving, accounted, read, waiter);
@@ -520,8 +526,9 @@ impl RangeFills {
 		// A run stays asked whole while a fill still owes any of it, so the subscription
 		// changes once as a run is asked and once as it is done, and the streams of its
 		// answered groups keep arriving. One no fill owes stays while any of its streams is
-		// still being read, each group searched for once. The copy's own outcome says so: a
-		// reader's end would ask a flight for what the copy lacks, which nobody here reads.
+		// still being read and someone reads the track, each group searched for once. The
+		// copy's own outcome says so: a reader's end would ask a flight for what the copy
+		// lacks, which nobody here reads.
 		self.reading.retain(|_, group| group.poll_closed(waiter).is_pending());
 		let edge = serving.consume();
 		let mut groups = ask.groups.clone();
@@ -529,6 +536,9 @@ impl RangeFills {
 		for run in self.ask.groups.iter() {
 			if ask.groups.overlaps(run) {
 				groups.insert(run.clone());
+				continue;
+			}
+			if !read {
 				continue;
 			}
 			// Only the groups the cache holds, so a wide run costs what it holds.
@@ -592,7 +602,7 @@ impl RangeFills {
 
 /// Why the subscription that asked for groups will not deliver them.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Refusal {
+pub(super) struct Refusal {
 	err: StreamError,
 	/// Whether the source no longer has them, which the track records so no reader asks
 	/// again: only a genuine miss, which its publisher named. Anything else answers only the
@@ -638,17 +648,25 @@ impl Refusal {
 		}
 		match &self.err {
 			StreamError::NotFound if self.lost => fill.drop_groups(groups),
-			StreamError::NotFound => fill.refuse_groups(groups, Error::NotFound),
-			StreamError::Old => fill.refuse_groups(groups, Error::Old),
-			err => fill.refuse_groups(groups, Error::Stream(err.clone())),
+			_ => fill.refuse_groups(groups, self.error()),
+		}
+	}
+
+	/// The error a reader asking for the groups gets.
+	pub(super) fn error(&self) -> Error {
+		match &self.err {
+			StreamError::NotFound => Error::NotFound,
+			StreamError::Old => Error::Old,
+			err => Error::Stream(err.clone()),
 		}
 	}
 }
 
 /// A subscription asking again, with no max delay, for groups another one dropped as stale,
-/// which a fill still owes. It lives until each group arrives and its stream is read, or the
-/// publisher gives it up, then FINs and waits for the publisher's FIN in reply.
-struct Recovery {
+/// which a fill still owes, or, on a finished copy, for a time start it can't place. It lives
+/// until each group arrives and its stream is read, or the publisher gives it up, then FINs
+/// and waits for the publisher's FIN in reply.
+pub(super) struct Recovery {
 	serve: TrackServe,
 	/// The copy the recovered groups land in, which records what the publisher skipped.
 	serving: track::Producer,
@@ -657,6 +675,8 @@ struct Recovery {
 	/// Whether its range is final. Before lite-07 the subscription proves only the keys below
 	/// its start, so it asks open, then caps once at the first group that arrives.
 	capped: bool,
+	/// Lite-07: sent immediate FIN after SUBSCRIBE (one-shot, 1 RTT total).
+	one_shot: bool,
 	/// TEMPORARY MIGRATION, delete at the next version cut with [`Self::walk`]: armed once the
 	/// cap left keys below the first group unaccounted for.
 	stall: Option<Stall>,
@@ -675,6 +695,9 @@ struct Recovery {
 	/// The groups it refused and handed over, which it no longer covers, so a later request
 	/// for them asks again rather than waiting on its other streams.
 	released: RangeSet<u64>,
+	/// Where the publisher started its range, once it said: `None` inside for no group to
+	/// deliver.
+	start: Option<Option<u64>>,
 }
 
 enum RecoveryState {
@@ -693,7 +716,7 @@ enum RecoveryState {
 }
 
 impl Recovery {
-	fn new(serve: &TrackServe, serving: &track::Producer, groups: Range<u64>, priority: i8) -> Self {
+	pub(super) fn new(serve: &TrackServe, serving: &track::Producer, groups: Range<u64>, priority: i8) -> Self {
 		// Before lite-07 the start is the answer, which the publisher gives only once a group in
 		// range can start it, so the range stays open until the start caps it: only upstream
 		// knows which group it still holds past the run.
@@ -701,41 +724,101 @@ impl Recovery {
 		let end = (!one_start).then_some(groups.end);
 		let subscription = Subscription::default()
 			.with_ranges(track::Range::span(Some(groups.start), end))
-			.with_priority(priority)
-			.with_order(Order::Ascending);
-		let ranges = vec![lite::Range {
-			start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
-			end: end.map(|end| lite::Anchor::Absolute(Position::group(end))),
-		}];
+			.prioritized(priority)
+			.ordered(Order::Ascending);
+		let ranges = vec![
+			lite::Range {
+				start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
+				end: end.map(|end| lite::Anchor::Absolute(Position::group(end))),
+				..lite::Range::OPEN
+			}
+			.with_policy(lite::Policy {
+				priority,
+				order: Order::Ascending,
+			}),
+		];
+		Self::open(serve, serving, groups, subscription, ranges, !one_start)
+	}
+
+	/// Lite-07: a one-shot time-containment probe `[Time(time), Time(time)]` on a finished copy.
+	pub(super) fn probe(serve: &TrackServe, serving: &track::Producer, time: u64, priority: i8) -> Self {
+		let groups = time..time.saturating_add(1);
+		let subscription = Subscription::default()
+			.with_ranges([track::Range {
+				start: track::Start::Time(time),
+				end: Some(time),
+				..Default::default()
+			}])
+			.prioritized(priority)
+			.ordered(Order::Ascending);
+		let ranges = vec![
+			lite::Range {
+				start: Some(lite::Anchor::Time(time)),
+				end: Some(lite::Anchor::Time(time)),
+				..lite::Range::OPEN
+			}
+			.with_policy(lite::Policy {
+				priority,
+				order: Order::Ascending,
+			}),
+		];
+		Self::open(serve, serving, groups, subscription, ranges, true)
+	}
+
+	fn open(
+		serve: &TrackServe,
+		serving: &track::Producer,
+		groups: Range<u64>,
+		subscription: Subscription,
+		ranges: Vec<lite::Range>,
+		capped: bool,
+	) -> Self {
+		let one_shot = serve.subscriber.version.keeps_subscribe_open();
 		let copy = super::Accepted {
 			producer: serving.clone(),
 			framing: lite::Framing::new(serving.info(), serve.subscriber.version),
 		};
-		tracing::debug!(track = %serve.name, ?groups, "recovering stale groups");
+		tracing::debug!(track = %serve.name, ?groups, one_shot, "recovering groups");
 		// No max age: the groups it recovers are the ones a max age dropped.
 		let request = super::Request {
 			subscription,
 			ranges,
 			max_age: None,
 		};
-		let establish = serve.register(request, Some(copy));
+		let mut establish = serve.register(request, Some(copy));
+		establish.fin = one_shot;
 		Self {
 			serve: serve.clone(),
 			serving: serving.clone(),
 			id: establish.id,
 			groups,
-			capped: !one_start,
+			capped,
+			one_shot,
 			stall: None,
 			walk: RangeSet::new(),
 			state: RecoveryState::Establish(Box::new(establish)),
 			refused: Default::default(),
 			fresh: Default::default(),
 			released: Default::default(),
+			start: None,
+		}
+	}
+
+	/// Where the publisher started its range, once readers can read from there: it said no
+	/// group is left at or before its first key, or a start past that key, or the stream of
+	/// the group it starts at arrived. `None` inside for no group to deliver.
+	pub(super) fn landed(&self) -> Option<Option<u64>> {
+		let start = self.start?;
+		match (start, &self.state) {
+			(Some(group), RecoveryState::Active { sub, .. }) if group <= self.groups.start => {
+				sub.tail.read().first_group().is_some().then_some(start)
+			}
+			_ => Some(start),
 		}
 	}
 
 	/// Whether a stream of the subscription is still being read, which cancelling would cut.
-	fn reading(&self) -> bool {
+	pub(super) fn reading(&self) -> bool {
 		match &self.state {
 			RecoveryState::Active { sub, .. } => sub.tail.read().is_reading(),
 			_ => false,
@@ -744,10 +827,12 @@ impl Recovery {
 
 	/// End the subscription, refusing what is left of the groups with `err`, as nothing more
 	/// will arrive on it.
-	fn end(&mut self, err: StreamError) {
+	pub(super) fn end(&mut self, err: StreamError) {
 		let state = std::mem::replace(&mut self.state, RecoveryState::Done);
 		let mut owed = RangeSet::new();
-		owed.insert(self.groups.clone());
+		if !self.groups.is_empty() {
+			owed.insert(self.groups.clone());
+		}
 		if let RecoveryState::Active { sub, .. } = &state {
 			for arrived in sub.tail.read().accounted(self.groups.clone()) {
 				owed.remove(arrived);
@@ -767,24 +852,29 @@ impl Recovery {
 		match state {
 			RecoveryState::Establish(est) => est.abort(&Error::Cancel),
 			RecoveryState::Active {
-				sub,
-				finished: false,
+				mut sub,
+				finished,
 				draining: None,
-			} => sub.stream.writer.abort(&Error::Cancel),
+			} => {
+				if !finished {
+					sub.stream.writer.abort(&Error::Cancel);
+				}
+				sub.stream.reader.abort(&Error::Cancel);
+			}
 			_ => {}
 		}
 	}
 
 	/// Ready once the recovery is over, with the groups it refused, or with the protocol
 	/// violation its publisher committed, which the subscription's would be too.
-	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<RangeMap<u64, Refusal>, Error>> {
+	pub(super) fn poll(&mut self, waiter: &kio::Waiter) -> Poll<Result<RangeMap<u64, Refusal>, Error>> {
 		loop {
 			match &mut self.state {
 				RecoveryState::Establish(est) => match ready!(est.poll(waiter)) {
 					Ok(active) => {
 						self.state = RecoveryState::Active {
 							sub: Box::new(active),
-							finished: false,
+							finished: self.one_shot,
 							draining: None,
 						}
 					}
@@ -802,11 +892,17 @@ impl Recovery {
 						tracing::debug!(%err, "recovery subscribe write failed");
 					}
 					// The publisher is done, so only its streams still landing are waited for,
-					// at most the grace, before what is left is refused.
+					// at most the grace, before what is left is refused. A proven tail waits only
+					// for what lies above the runs it forgot: below them it lost proof, so that part
+					// is refused for the fill to ask again.
 					if let Some(settle) = draining {
 						let groups = self.groups.clone();
-						ready!(settle.poll(waiter, |tail| tail.covers(groups.clone())));
-						self.end(StreamError::NotFound);
+						ready!(settle.poll(waiter, |tail| tail.answered(groups.clone())));
+						let err = match active.tail.read().lost(std::slice::from_ref(&self.groups)) {
+							true => StreamError::Unroutable,
+							false => StreamError::NotFound,
+						};
+						self.end(err);
 						continue;
 					}
 					// TEMPORARY MIGRATION, see [`Recovery::walk`]: what is still owed once the
@@ -815,7 +911,9 @@ impl Recovery {
 						let tail = active.tail.read();
 						if stall.poll(&tail, waiter).is_ready() && !tail.covers(self.groups.clone()) {
 							let mut walk = RangeSet::new();
-							walk.insert(self.groups.clone());
+							if !self.groups.is_empty() {
+								walk.insert(self.groups.clone());
+							}
 							for arrived in tail.accounted(self.groups.clone()) {
 								walk.remove(arrived);
 							}
@@ -905,6 +1003,7 @@ impl Recovery {
 								Refusal::passing(StreamError::NotFound),
 							);
 							active.started = Some(start.start);
+							self.start = Some(start.start);
 							// Starting past the run answers all of it, so nothing more is asked.
 							if !self.capped && from >= groups.end {
 								self.capped = true;
@@ -912,15 +1011,17 @@ impl Recovery {
 							}
 						}
 						Recv::Message(lite::SubscribeResponse::Drop(dropped)) => {
-							given_up(dropped.groups.clone(), Refusal::dropped(dropped.error(version)));
-						}
-						// Never produced, such as the keys between two sparse group starts: the copy
-						// records the skip, as the subscription itself does, and a fill owing one
-						// is answered rather than asked again.
-						Recv::Message(lite::SubscribeResponse::Skip(skipped)) => {
-							if !skipped.groups.is_empty() {
-								self.serving.skip_received(skipped.groups.clone());
-								given_up(skipped.groups, Refusal::skipped());
+							let error = dropped.error(version);
+							if version.has_skip() && error == StreamError::Skip {
+								// Never produced, such as the keys between two sparse group starts: the copy
+								// records the skip, as the subscription itself does, and a fill owing one
+								// is answered rather than asked again.
+								if !dropped.groups.is_empty() {
+									self.serving.skip_received(dropped.groups.clone());
+									given_up(dropped.groups, Refusal::skipped());
+								}
+							} else {
+								given_up(dropped.groups.clone(), Refusal::dropped(error));
 							}
 						}
 						// Nothing at or past the track's end will be produced.
@@ -937,8 +1038,26 @@ impl Recovery {
 							tracing::warn!(?msg, "unexpected recovery subscribe response");
 							return Poll::Ready(Err(Error::ProtocolViolation));
 						}
-						// The publisher FINs in reply to ours, once the tail settled.
-						Recv::Ended if *finished => self.end(StreamError::NotFound),
+						// The publisher FINs in reply to ours. On one-shot SUBSCRIBE+FIN, QUIC does
+						// not order the bidi FIN behind uni Group Streams, so wait for any stream
+						// still arriving/reading before removing the subscription entry. Lite-07
+						// names every start without a grace timer.
+						Recv::Ended if *finished => {
+							let settled = {
+								let tail = active.tail.read();
+								tail.covers(groups.clone()) && !tail.is_reading()
+							};
+							if settled {
+								self.end(StreamError::NotFound);
+							} else {
+								let settle = Settle::new(&self.serve.subscriber.runtime, active.tail.consume());
+								let settle = match version.has_skip() {
+									true => settle,
+									false => settle.at_most(crate::tail::GRACE),
+								};
+								*draining = Some(Box::new(settle));
+							}
+						}
 						// Or once it finished the track, before every stream it opened landed.
 						Recv::Ended if active.end.is_some() => {
 							// At most the grace: no max delay bounds the tail's own, and before lite-07
@@ -1018,6 +1137,7 @@ fn cap(groups: &Range<u64>, active: &mut SubStream) -> Result<(), Error> {
 	let range = lite::Range {
 		start: Some(lite::Anchor::Absolute(Position::group(groups.start))),
 		end: Some(lite::Anchor::Absolute(Position::group(groups.end))),
+		..lite::Range::OPEN
 	};
 	let (edit, _) = active.live.edit_keyed(&[((), range)], |_| ())?;
 	super::buffer_update(active, edit)

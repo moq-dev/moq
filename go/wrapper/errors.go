@@ -79,10 +79,10 @@ var (
 	ErrUnsupportedConfig = ffi.ErrMoqErrorUnsupportedConfig
 	// ErrAlreadyCommitted is returned when a track already reading one way (arrival order, start order, or a typed reader) is asked to read another; subscribe again for a second cursor.
 	ErrAlreadyCommitted = ffi.ErrMoqErrorAlreadyCommitted
-	// ErrInvalidInstance is returned when an instance is empty.
-	ErrInvalidInstance = ffi.ErrMoqErrorInvalidInstance
-	// ErrInvalidPattern is returned when a path pattern is empty, has a doubled slash, or uses a reserved segment form.
-	ErrInvalidPattern = ffi.ErrMoqErrorInvalidPattern
+	// ErrInvalidIdentity is returned when an identity is empty or longer than 256 UTF-8 bytes.
+	ErrInvalidIdentity = ffi.ErrMoqErrorInvalidIdentity
+	// ErrInvalidPrefix is returned when a path prefix has an empty segment, a malformed escape, too many segments, or a "*".
+	ErrInvalidPrefix = ffi.ErrMoqErrorInvalidPrefix
 	// ErrUnresolvableBroadcast is returned when a referenced sibling broadcast cannot be resolved without an origin.
 	ErrUnresolvableBroadcast = ffi.ErrMoqErrorUnresolvableBroadcast
 	// ErrUnsupportedCatalog is returned when a catalog needs a newer moq-hang draft than this build reads; upgrade to read it.

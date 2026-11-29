@@ -27,6 +27,11 @@ pub(crate) fn grace(max_delay: Duration) -> Duration {
 	}
 }
 
+/// Maximum number of disjoint runs retained in a single [`Ledger`], bounding memory even when
+/// no grace expires gaps. Past it, an unproven ledger folds its oldest gap and a
+/// [proven](Ledger::proven) one forgets its lowest run (see [`Ledger::forgotten`]).
+pub(crate) const MAX_RUNS: usize = 4096;
+
 /// Heap a ledger keeps per run: the run, its age entry, and its two entries in [`Changes`].
 /// Doubled for half-full `BTreeMap` nodes, as the cache's own overheads are. A track bills
 /// its arrivals at this per run, so a peer fragmenting them costs what the cache would hold.
@@ -54,6 +59,12 @@ pub(crate) struct Ledger {
 	// Index both: one due gap must not make every arrival scan all the younger ones.
 	ages: BTreeSet<(Instant, u64)>,
 	grace: Duration,
+	// Lite-07: the publisher names every start, so a gap is never given up on. Folding one
+	// would claim groups were accounted for that never were.
+	proven: bool,
+	// Below this, a proven ledger forgot runs to stay within MAX_RUNS or pay pool debt, so a
+	// key there it does not cover may still have been accounted for.
+	forgotten: Option<u64>,
 	changes: Changes,
 }
 
@@ -107,13 +118,17 @@ impl Ledger {
 			runs: BTreeMap::new(),
 			ages: BTreeSet::new(),
 			grace,
+			proven: false,
+			forgotten: None,
 			changes: Changes::default(),
 		}
 	}
 
-	/// Change the grace, for a subscription whose max delay changed.
+	/// Change the grace, for a subscription whose max delay changed. A proven ledger keeps none.
 	pub fn set_grace(&mut self, grace: Duration) {
-		self.grace = grace;
+		if !self.proven {
+			self.grace = grace;
+		}
 	}
 
 	fn remove(&mut self, start: u64) -> Run {
@@ -123,7 +138,8 @@ impl Ledger {
 		run
 	}
 
-	/// Record `groups` as accounted for. Gaps fold only on [`Self::expire`].
+	/// Record `groups` as accounted for. Gaps fold only on [`Self::expire`], or past
+	/// [`MAX_RUNS`] on an unproven ledger; a proven one forgets its lowest run there instead.
 	pub fn account(&mut self, groups: Range<u64>, now: Instant) {
 		if groups.is_empty() {
 			return;
@@ -160,6 +176,7 @@ impl Ledger {
 			}
 		}
 		self.changes.insert(first..end);
+		while self.runs.len() > MAX_RUNS && self.give_up_oldest() {}
 	}
 
 	/// Account a live arrival, refreshing a cached incarnation even if its key was
@@ -193,9 +210,29 @@ impl Ledger {
 		}
 	}
 
+	/// Shed one run to bound the ledger, returning whether it did: fold the oldest gap, giving
+	/// up on it early, or on a proven ledger, which never gives up on a gap, forget the lowest
+	/// run, claiming less than it was told rather than more.
+	fn give_up_oldest(&mut self) -> bool {
+		if !self.proven {
+			return self.fold_oldest().is_some();
+		}
+		if self.runs.len() < 2 {
+			return false;
+		}
+		let (&start, _) = self.runs.first_key_value().expect("two runs");
+		let run = self.remove(start);
+		self.forgotten = Some(self.forgotten.map_or(run.end, |below| below.max(run.end)));
+		true
+	}
+
 	/// Fold the oldest gap into the runs around it however young, giving up on it early,
-	/// and return the keys it held; `None` when no gap is left to fold.
+	/// and return the keys it held; `None` when no gap is left to fold, or the ledger is
+	/// proven.
 	pub fn fold_oldest(&mut self) -> Option<Range<u64>> {
+		if self.proven {
+			return None;
+		}
 		let first = self.first()?;
 		let &(_, start) = self.ages.iter().find(|(_, start)| *start != first)?;
 		let run = self.remove(start);
@@ -260,9 +297,25 @@ impl Ledger {
 	}
 }
 
-// Gap timing shared by a subscription tail and its track's live arrivals.
+// What only a subscription tail and its track's live arrivals use: gap timing, and a proven tail.
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 impl Ledger {
+	/// A lite-07 ledger, whose publisher names every start: no gap ever folds, whatever the
+	/// grace or pool pressure, so it never claims a group it did not account for.
+	pub fn proven() -> Self {
+		Self {
+			proven: true,
+			..Self::new(Duration::MAX)
+		}
+	}
+
+	/// The exclusive end of the runs a proven ledger forgot, `None` while it forgot none: a key
+	/// below it that the ledger does not cover may have been accounted for, so nothing proves it
+	/// is still owed.
+	pub fn forgotten(&self) -> Option<u64> {
+		self.forgotten
+	}
+
 	/// How long a gap is waited for once a later group opened it.
 	pub fn grace(&self) -> Duration {
 		self.grace
@@ -571,5 +624,55 @@ mod tests {
 				assert_eq!(runs[0], 0..arrival.saturating_sub(retained) * 2 + 1);
 			}
 		}
+	}
+
+	#[test]
+	fn ledger_caps_run_count_at_max_runs_even_with_unbounded_grace() {
+		let start = Instant::now();
+		let mut ledger = Ledger::new(Duration::MAX);
+		let total = (MAX_RUNS + 128) as u64;
+		for i in 0..total {
+			ledger.account(i * 2..i * 2 + 1, start.saturating_add(Duration::from_millis(i)));
+			assert!(ledger.len() <= MAX_RUNS, "ledger grew past MAX_RUNS at i={i}");
+		}
+		assert_eq!(ledger.len(), MAX_RUNS);
+		// The newest gaps remain tracked individually while the oldest folded.
+		let newest = (total - 1) * 2;
+		assert!(ledger.covers(newest..newest + 1));
+		assert!(!ledger.covers(newest - 1..newest));
+	}
+
+	/// A proven ledger never folds a gap to stay within MAX_RUNS: it forgets its lowest run,
+	/// claiming less than it was told, and says how far it forgot.
+	#[test]
+	fn a_proven_ledger_forgets_its_lowest_run_past_max_runs_without_folding() {
+		let now = Instant::ZERO;
+		let mut ledger = Ledger::proven();
+		let cap = MAX_RUNS as u64;
+		for i in 0..cap {
+			ledger.account(i * 2..i * 2 + 1, now);
+		}
+		assert_eq!(ledger.len(), MAX_RUNS);
+		assert_eq!(ledger.forgotten(), None);
+
+		// One more run forgets the lowest, folding no gap.
+		ledger.account(cap * 2..cap * 2 + 1, now);
+		assert_eq!(ledger.len(), MAX_RUNS);
+		assert_eq!(ledger.forgotten(), Some(1));
+		assert!(!ledger.covers(0..1), "forgotten, not claimed");
+		for i in 1..cap {
+			assert!(!ledger.covers(i * 2 + 1..i * 2 + 2), "gap {} folded", i * 2 + 1);
+			assert!(ledger.covers(i * 2..i * 2 + 1));
+		}
+
+		// Neither grace nor pool pressure folds a gap: shedding forgets the lowest run too.
+		ledger.set_grace(Duration::ZERO);
+		ledger.expire(now.saturating_add(Duration::from_secs(3600)));
+		assert_eq!(ledger.fold_oldest(), None);
+		assert_eq!(ledger.len(), MAX_RUNS);
+		assert!(ledger.give_up_oldest());
+		assert_eq!(ledger.forgotten(), Some(3));
+		assert!(!ledger.covers(3..4) && !ledger.covers(2..3));
+		assert!(ledger.covers(4..5));
 	}
 }

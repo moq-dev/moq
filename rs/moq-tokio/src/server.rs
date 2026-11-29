@@ -2270,6 +2270,7 @@ mod tests {
 			Ok(())
 		}
 		fn reset(&mut self, _: u32) {}
+		fn reset_at(&mut self, _: &(), _: u32) {}
 		fn poll_closed(&self, _: &kio::Waiter) -> std::task::Poll<Result<(), ScriptedError>> {
 			std::task::Poll::Pending
 		}
@@ -2904,7 +2905,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let ca = dir.path().join("ca.pem");
 		let cert = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 			let mut params = rcgen::CertificateParams::new(["ca".to_string()])?;
 			params.serial_number = Some(1u64.into());
 			let cert = params.self_signed(&signing_key)?;
