@@ -588,6 +588,21 @@ function endGroup(end: WireAnchor): bigint | undefined {
 	return end.frame ? end.absolute + 1n : end.absolute;
 }
 
+/**
+ * Whether lite-07 `ranges` read only named groups, a fetch: each one empty, or from a Position up
+ * to an end, and at least one not empty. Mirrors the Rust `Subscription::exact_bounded`.
+ */
+export function exactRanges(ranges: Iterable<WireRange>): boolean {
+	let any = false;
+	for (const range of ranges) {
+		if (range.end === undefined) return false;
+		if (frameEmpty(range) || endGroup(range.end) === 0n) continue;
+		if (range.start?.absolute === undefined) return false;
+		any = true;
+	}
+	return any;
+}
+
 /** Whether a range ends at or before its start, frames included: empty, covering no group. */
 function frameEmpty(range: WireRange): boolean {
 	return range.end !== undefined && endsBefore(range.end, range.start);

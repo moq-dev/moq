@@ -116,9 +116,11 @@ try {
 		})();
 		const next: Moq.Track.Ordered = subscribe(index + 1, sequence);
 		try {
-			// Explicitly fetch the group past the live edge so this always crosses a bounded
-			// SUBSCRIBE in both directions. It waits for the group, as any SUBSCRIBE does, so the
-			// publisher writes it live once the fetch is out.
+			// Explicitly fetch the group past the live edge so the viewer's leg always carries a
+			// bounded SUBSCRIBE. The relay's subscription for `next` already covers the group, so
+			// nothing bounded goes upstream here; the CLI FETCH history rounds fetch from each
+			// publisher through the relay. It waits for the group, as any SUBSCRIBE does, so the publisher writes it live
+			// once the fetch is out.
 			const fetching: Promise<Moq.Group.Consumer> = active[index + 1].track("value").fetchGroup(future);
 			const [resumed] = await Promise.all([continued, reach(next, sequence)]);
 			check(resumed, sequence);

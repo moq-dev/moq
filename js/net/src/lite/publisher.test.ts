@@ -6199,8 +6199,8 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 
 	const oneShot = async (
 		id: bigint,
-		start: { absolute: bigint; frame: number },
-		end: { absolute: bigint; frame: number },
+		start: { absolute: bigint; frame: number } | { time: bigint },
+		end: { absolute: bigint; frame: number } | { time: bigint },
 		delayed = false,
 	) => {
 		const s = await Stream.open(pair.client, { version });
@@ -6295,9 +6295,11 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 		// 6) With a fill handler open, the track's own publisher asks it for a Position past the
 		// live edge at once rather than wait. Mirrors the Rust `TrackState::fills_fetches`.
 		const requests = track.requests();
+		const asked: bigint[] = [];
 		const servingFill = (async () => {
 			const fill = await requests.requestedFill();
 			if (!fill) throw new Error("expected a fill for group 3000");
+			asked.push(fill.start);
 			expect(fill.start).toBe(3000n);
 			expect(fill.end).toBe(3001n);
 			const group = fill.accept(3000n);
@@ -6323,6 +6325,25 @@ test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame sl
 			expect(filled.frames).toEqual(["filled"]);
 			expect(filledResponses.some((r) => "start" in r && r.start.start === 3000n)).toBe(true);
 			await servingFill;
+
+			// 7) A bounded range from a time names no group, so it is no fetch: past the live edge it
+			// waits for live production even with the fill handler open, as in Rust.
+			const timedGroup = readGroup();
+			const timed = oneShot(9n, { time: 5000n }, { time: 5000n }, true);
+			const stray = requests.requestedFill().then((fill) => {
+				if (fill) asked.push(fill.start);
+				fill?.close();
+			});
+			for (let i = 0; i < 5; i++) await yieldNow();
+			const g5 = track.createGroup(5000n);
+			g5.writeFrame({ payload: new TextEncoder().encode("timed"), timestamp: Timestamp.fromMillis(5000) });
+			g5.finishAt(6000n);
+			expect((await timedGroup).frames).toEqual(["timed"]);
+			await timed;
+			// The time start's own lookup may ask for a group below it; nothing asks for the group itself.
+			expect(asked).not.toContain(5000n);
+			requests.close();
+			await stray;
 		} finally {
 			requests.close();
 		}

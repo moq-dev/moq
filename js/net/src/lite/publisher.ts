@@ -67,6 +67,7 @@ import {
 	type Applied,
 	type Edge,
 	encodeSubscribeResponse,
+	exactRanges,
 	groupPolicy,
 	LiveRanges,
 	legacyStart,
@@ -1357,6 +1358,7 @@ export class Publisher {
 		}
 		// Parked past a bounded window's end: the peer reads this stream's end as the track's.
 		const track = hooks.parked(consumer.subscribe(subscription(ranges)));
+		if (hasRanges(this.version)) hooks.fetches(track, exactRanges(rangesOf(msg)));
 		serving(track);
 		if (watch.revoked()) {
 			track.close();
@@ -1582,6 +1584,7 @@ export class Publisher {
 						const at = range.start?.joined?.absolute ?? range.start?.absolute;
 						if (at !== undefined) placed.set(id, at);
 					}
+					hooks.fetches(track, exactRanges(requested.values()));
 					hooks.editSubscriber(track, {
 						retire: [...retired, ...replaced.map(([id]) => id)],
 						add,

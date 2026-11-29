@@ -3684,6 +3684,9 @@ export class Subscriber {
 	// Whether this reads one group for a FETCH, which has no budget of its own: the publisher's
 	// maxAge alone bounds it.
 	#fetch = false;
+	// Whether a lite-07 publisher reads only named groups for its peer, a fetch: see
+	// `hooks.fetches`.
+	#wireFetch = false;
 	// The first frame a fetch asks of its group: a copy starting past it lacks its head.
 	#fetchFrom = 0;
 	// The first frame a wire publisher serves of each group, which it reads whole from there. Set
@@ -4840,9 +4843,9 @@ export class Subscriber {
 			const floor = fillFloor(producer, this.#window.start());
 			const { drops, refused } = this.#state;
 			const low = max(floor === undefined ? start : max(start, floor), passed);
-			// A track's own publisher whose fills serve history answers every hole of a wire fetch, a
-			// bounded window, past its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
-			const fetches = this.#parks && this.#window.end() !== undefined && !receivedCopy(producer) && fills.serving;
+			// A track's own publisher whose fills serve history answers every hole of a wire fetch past
+			// its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
+			const fetches = this.#wireFetch && !receivedCopy(producer) && fills.serving;
 			const edge = fetches ? end : min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
@@ -5550,6 +5553,9 @@ export class Subscriber {
 		hooks.parked = (subscriber) => {
 			subscriber.#parks = true;
 			return subscriber;
+		};
+		hooks.fetches = (subscriber, fetches) => {
+			subscriber.#wireFetch = fetches;
 		};
 		hooks.wholeGroups = (subscriber, frameOf) => {
 			subscriber.#whole = frameOf;
