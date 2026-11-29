@@ -255,7 +255,14 @@ impl Consumer {
 	///
 	/// A player whose playout delay moves calls this to keep the subscription reaching as far
 	/// behind it. A read cancelled mid-decode picks it up before it next waits on the track.
+	///
+	/// A history subscription, [`Start::Oldest`] with no [`Delay::max`], reads every group in
+	/// order and ignores it: the transport delivers nothing past a missing group, so there is no
+	/// budget to skip at.
 	pub fn set_max_delay(&mut self, max: std::time::Duration) {
+		if self.options.start == Start::Oldest && self.options.delay.max.is_none() {
+			return;
+		}
 		self.options.delay = self.options.delay.with_max(max);
 		let delay = stated(&self.options);
 		match &mut self.slot {
@@ -331,6 +338,11 @@ impl Consumer {
 		};
 		if reader.released {
 			self.control = None;
+		}
+		let mut reader = reader;
+		// A delay moved while the read was decoding, which then returned without polling the track.
+		if let Some(delay) = self.retune.lock().take() {
+			reader.track.set_delay(delay);
 		}
 		// Left idle after an error, so the next read asks it again and gets the same answer.
 		self.slot = Slot::Idle(reader);
@@ -992,6 +1004,43 @@ mod tests {
 			.await
 			.unwrap()
 			.expect("the waiting read's picture");
+	}
+
+	/// A history subscription reads every group in order, so a moved max delay leaves it, and the
+	/// budget it reports, as they were.
+	#[tokio::test]
+	async fn a_history_subscription_ignores_a_moved_max_delay() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let published = broadcast
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let catalog = VideoConfig::new(hang::catalog::H264 {
+			inline: true,
+			profile: 0x42,
+			constraints: 0,
+			level: 30,
+		});
+		let options = Options {
+			decoder: Config {
+				backend: Backend::Named(probe::BUFFERED_NAME.into()),
+				..Config::new()
+			},
+			start: Start::Oldest,
+			delay: Delay {
+				max: None,
+				..Delay::default()
+			},
+			..Options::new()
+		};
+		let mut consumer = Consumer::new(&broadcast.consume(), &catalog, "video", options)
+			.await
+			.unwrap();
+		let before = published.subscription().unwrap();
+		let budget = consumer.max_delay();
+		consumer.set_max_delay(std::time::Duration::ZERO);
+		assert_eq!(consumer.options().delay.max, None);
+		assert_eq!(consumer.max_delay(), budget);
+		assert_eq!(published.subscription().unwrap(), before);
 	}
 
 	/// A read the container's error ends lets go of the subscription, so the handle kept for
