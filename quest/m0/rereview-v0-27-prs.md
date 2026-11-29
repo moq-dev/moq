@@ -45,7 +45,11 @@ Steps:
 2. Inspect each PR's `quest review` commit statuses (across all of its
    commits, not only its final head SHA), `## Review` body record, and Kixel
    Quest review runs to compare its actual recorded seats and efforts against
-   its `v0.30.0` `(size, risk)` rung:
+   its `v0.30.0` `(size, risk)` rung. Take the risk from `v0.30.0`'s
+   classification of the merged diff, which floors plan additions and edits
+   at medium; the historical tier is only evidence of what ran. Credit a
+   round only when the diff it reviewed (its recorded base to head) matches
+   the merged diff, or differs only by merges from the base:
    - Rung 0 (`XS low`): Sol `medium`
    - Rung 1 (`XS med`, `S low`): Sol `high`
    - Rung 2 (`XS high`, `S med`, `M low`): Sol `xhigh`
@@ -55,7 +59,8 @@ Steps:
    - Rung 6 (`XL high`): Sol `xhigh` + Opus `xhigh`
 
    A one-seat rung's recorded fallback to its next eligible reviewer, such as
-   Opus when Sol was out of quota, fills that seat.
+   Opus when Sol was out of quota, fills that seat only at the effort
+   `v0.30.0` gives that reviewer on that rung.
 
    Exclude only `moq-bot` pin bumps, pure `quest/` plan deletions (keep active
    quest/plan additions and edits), diffs already reverted or superseded on
