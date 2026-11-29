@@ -23,7 +23,8 @@ export default defineConfig({
 			// media-captions too: its browser build reads `window.VTTCue` on load, and only
 			// an external import lets a server runtime pick its `node` export instead. Its
 			// stylesheets stay bundled, since they are inlined as strings.
-			external: (id) => (id.startsWith("@moq/") && id !== "@moq/ui") || id === "media-captions",
+			external: (id) =>
+				(id.startsWith("@moq/") && id !== "@moq/ui" && !id.startsWith("@moq/ui/")) || id === "media-captions",
 		},
 		sourcemap: true,
 		target: "esnext",

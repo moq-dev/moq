@@ -12,8 +12,7 @@
 	"sideEffects": false,
 	"exports": {
 		".": "./src/index.ts",
-		"./react": "./src/react.ts",
-		"./dom": "./src/dom.ts"
+		"./react": "./src/react.ts"
 	},
 	"scripts": {
 		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
