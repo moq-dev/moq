@@ -76,11 +76,11 @@ impl Args {
 				}
 
 				// Derived before anything is written, so a symmetric key fails without leaving a file.
-				let public = public.map(|path| anyhow::Ok((key.public()?, path))).transpose()?;
-				write_key(&key, &private)?;
-				if let Some((public, path)) = public {
-					write_key(&public, &path)?;
+				// The public key goes first, so a failed write never replaces the signing key.
+				if let Some(path) = &public {
+					write_key(&key.public()?, path)?;
 				}
+				write_key(&key, &private)?;
 			}
 
 			Command::Sign {

@@ -55,9 +55,9 @@ program
 				base64url.encode(JSON.stringify(k.scope ? { ...k, scope: encodeGrants(k.scope) } : k));
 
 			// Derived before anything is written, so a symmetric key fails without leaving a file.
-			const publicKey = options.public === undefined ? undefined : Key.public(key);
+			// The public key goes first, so a failed write never replaces the signing key.
+			if (options.public !== undefined) output(options.public, encodeKey(Key.public(key)), false);
 			output(options.out, encodeKey(key), true);
-			if (publicKey) output(options.public, encodeKey(publicKey), false);
 		} catch (error) {
 			console.error("Error generating key:", error instanceof Error ? error.message : error);
 			process.exit(1);
