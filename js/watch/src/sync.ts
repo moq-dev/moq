@@ -800,7 +800,11 @@ export class Sync {
 		});
 
 		// Members playing video place the playhead; the rest only follow it. With none, all of them do.
-		const placed = members.flatMap((m) => (m.place === undefined ? [] : [{ ...m, place: m.place }]));
+		// Only a member that can hold some delay within its reach places it: one whose own target is
+		// past it plays alone, and leaves the playhead to the others.
+		const placed = members.flatMap((m) =>
+			m.place === undefined || m.target > m.reach ? [] : [{ ...m, place: m.place }],
+		);
 		const video = placed.filter((m) => m.video);
 		const spans = (video.length ? video : placed).map((m) => ({ lo: m.place + m.target, hi: m.place + m.reach }));
 		const at = playhead(spans);

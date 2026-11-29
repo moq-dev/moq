@@ -1024,6 +1024,25 @@ describe("group", () => {
 		for (const sync of [a.sync, group]) sync.close();
 	});
 
+	it("leaves the playhead to the others when a video member's own target is past the cap", async () => {
+		const group = new Sync({ cap: Duration.millis(500) });
+		// V shows video but measures a 600ms target, which no delay within the cap can hold.
+		const v = member(group, 1000, 600);
+		const audio = member(group, 1000);
+		audio.sync.video.set(false);
+		await flush();
+
+		v.video.received(Duration.millis(1000), at(5000));
+		audio.video.received(Duration.millis(1000), at(5200));
+		await flush();
+		// V plays alone; the audio member, the only one that fits, places the playhead at its own target.
+		expect(v.sync.out.outOfSync.peek()).toBe(true);
+		expect(audio.sync.out.outOfSync.peek()).toBe(false);
+		expect(audio.sync.out.delay.peek()).toEqual(Duration.millis(20));
+
+		for (const { sync } of [v, audio, { sync: group }]) sync.close();
+	});
+
 	it("lets a member without video follow the playhead but never place it", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		const a = member(group, 1000);
