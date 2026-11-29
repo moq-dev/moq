@@ -240,3 +240,37 @@ test("Player selects video from its viewer grant less audio, moving up as the gr
 		else delete (globalThis as { AudioContext?: unknown }).AudioContext;
 	}
 });
+
+test("Player stops placing its group's playhead once its video decoder fails", async () => {
+	using _decoders = stubSupport({ video: () => true, audio: () => true });
+	const catalog = {
+		video: {
+			renditions: {
+				"360p": Catalog.VideoConfigSchema.parse({
+					codec: "avc1.640028",
+					container: { kind: "legacy" },
+					codedWidth: 640,
+					codedHeight: 360,
+				}),
+			},
+		},
+	};
+	const player = new Player({
+		name: Path.from("live"),
+		catalogFormat: "manual",
+		catalog,
+		video: { visible: "always" },
+	});
+	try {
+		while (player.video.source.out.config.peek() === undefined) await flush();
+		await flush();
+		expect(player.sync.video.peek()).toBe(true);
+
+		// A fatal decode error, which the decoder latches until another source is selected.
+		(player.video.out.error as Signal<Error | undefined>).set(new DOMException("invalid", "EncodingError"));
+		await flush();
+		expect(player.sync.video.peek()).toBe(false);
+	} finally {
+		player.close();
+	}
+});

@@ -280,12 +280,14 @@ export class Player {
 			this.#tail.set(video || audio);
 		});
 
-		// Only a member showing video places a group's playhead; audio or captions alone follow it.
+		// Only a member showing video places a group's playhead; audio or captions alone follow it. A
+		// failed decoder shows nothing until another source is selected, so it lets go too.
 		this.#signals.run((effect) => {
 			const video =
 				effect.get(this.#videoEnabled) &&
 				effect.get(videoSource.out.config) !== undefined &&
-				!effect.get(this.video.out.ended);
+				!effect.get(this.video.out.ended) &&
+				!effect.get(this.video.out.error);
 			this.sync.video.set(video);
 		});
 
