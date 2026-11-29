@@ -62,6 +62,7 @@ mod multi_cdn;
 mod nested_claim;
 mod open_group_past_ceiling;
 mod partial_group;
+mod publisher_accounting;
 mod path_routes;
 mod quiet_catalog;
 mod range_anchors;

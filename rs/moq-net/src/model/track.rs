@@ -2272,27 +2272,20 @@ impl TrackState {
 	}
 
 	/// Settle an append at `key`: skip every key below it that this track's own
-	/// publisher never produced, from just past its previous append (before the first, from
-	/// the lowest it produced, or 0 when the append is its own track's first group), since
-	/// appending says it will not go back. The skip replaces a drop given there, as
-	/// [`Self::skip_groups`] does.
+	/// publisher never produced, from just past its previous append (or 0 before the first,
+	/// even when groups were created earlier), since appending says it will not go back. The
+	/// skip replaces a drop given there, as [`Self::skip_groups`] does.
 	///
-	/// A first group that is appended skips from 0: a reader asking from the oldest group of
-	/// an empty track is owed every key from 0, so a time-keyed track whose first group starts
-	/// at its wall-clock time would otherwise leave it waiting on keys no one will produce.
+	/// A reader asking from the oldest group is owed every key from 0, so a time-keyed track
+	/// whose first group starts at its wall-clock time would otherwise leave it waiting on keys
+	/// no one will produce. A received copy records nothing it produced, so it skips nothing
+	/// before its first append.
 	fn appended(&mut self, key: u64) {
-		// The append's own group is in `produced` already, so only one below it counts.
-		let first = self
-			.produced
-			.iter()
-			.next()
-			.map(|run| run.start)
-			.filter(|start| *start < key);
-		// A received copy records nothing it produced, so it skips below no first group.
 		let own = (!self.anchors.received()).then_some(0);
-		if let Some(from) = self.appended.or(first).or(own)
+		if let Some(from) = self.appended.or(own)
 			&& from < key
 		{
+			// The append's own group is in `produced` already.
 			let mut left = RangeSet::new();
 			left.insert(from..key);
 			for run in self.produced.iter() {
@@ -6092,9 +6085,8 @@ impl Producer {
 	/// doesn't match the track, or that its scale can't hold, is [`Error::TimestampMismatch`].
 	///
 	/// Appending says the producer will not go back, so it skips every start below the new
-	/// group that it never produced, from just past its previous append (before the first,
-	/// from the lowest group it created, or from 0 when it creates the track's first group), as
-	/// [`Self::skip_groups`] would, replacing any drop there: consecutive appends name the span
+	/// group that it never produced, from just past its previous append (from 0 before the
+	/// first, even after [`Self::create_group`]), as [`Self::skip_groups`] would, replacing any drop there: consecutive appends name the span
 	/// between their starts. Those starts are then final: creating one is refused. A start at
 	/// or before a group this track holds is [`Error::TimestampMismatch`], like a rewound frame.
 	///
@@ -38658,7 +38650,7 @@ mod test {
 	}
 
 	/// Appending says the producer will not go back: every key below the new group it
-	/// never produced since its first group is skipped, and readers are told at once.
+	/// never produced is skipped, down to 0, and readers are told at once.
 	#[test]
 	#[cfg(feature = "async")]
 	fn appending_skips_the_holes_below_it() {
@@ -38669,6 +38661,7 @@ mod test {
 		write_group(&producer, 5);
 		write_group(&producer, 7);
 		producer.append_next().unwrap().finish().unwrap();
+		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((0..2, Hole::Skip)));
 		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((3..5, Hole::Skip)));
 		assert_eq!(subscriber.poll_drop(&waiter), Poll::Ready((6..7, Hole::Skip)));
 		assert_eq!(drain_groups(&mut subscriber), [8, 7, 5, 2]);
@@ -38684,7 +38677,7 @@ mod test {
 			.iter()
 			.map(|(run, hole)| (run.clone(), hole.clone()))
 			.collect();
-		assert_eq!(skipped, [(3..5, Hole::Skip), (6..7, Hole::Skip), (9..10, Hole::Skip)]);
+		assert_eq!(skipped, [(0..2, Hole::Skip), (3..5, Hole::Skip), (6..7, Hole::Skip), (9..10, Hole::Skip)]);
 	}
 
 	/// An append's skip replaces a drop below it, whatever its error: the key was never
@@ -39529,17 +39522,24 @@ mod test {
 		assert!(copy.state.read().drops.is_empty());
 	}
 
-	/// Appending and a first group leave no gap, so they skip nothing; nor is anything below
-	/// a track's first group skipped when that group was created.
+	/// An append after a created first group skips from 0, not from the created group: the
+	/// producer said it will not go back, and nothing below the created group was produced.
 	#[test]
 	#[cfg(feature = "async")]
-	fn appending_and_a_first_group_skip_nothing() {
+	fn appending_after_a_created_group_skips_from_zero() {
 		let producer = track_producer("test", Info::timed());
 		let mut subscriber = producer.subscribe(replay().with_range(0..));
 		write_group(&producer, 3);
 		producer.append_next().unwrap().finish().unwrap();
-		assert!(producer.state.read().drops.is_empty());
-		assert!(drained_drops(&mut subscriber).is_empty());
+		let drops: Vec<_> = producer
+			.state
+			.read()
+			.drops
+			.iter()
+			.map(|(run, hole)| (run.clone(), hole.clone()))
+			.collect();
+		assert_eq!(drops, [(0..3, Hole::Skip)]);
+		assert_eq!(drained_drops(&mut subscriber), [(0, 3)]);
 	}
 
 	/// A received copy's groups land in any order, so a gap above its newest is still owed.

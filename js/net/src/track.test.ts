@@ -6186,6 +6186,17 @@ test("an appended first group skips everything below it", () => {
 	expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
 });
 
+// An append after a created first group skips from 0, not from the created group: nothing below it
+// was produced. Mirrors the Rust `appending_after_a_created_group_skips_from_zero`.
+test("an append after a created group skips from zero", () => {
+	const producer = new TrackProducer("test");
+	producer.accept({ maxAge: null });
+	const reader = producer.subscribe(withMax({ delay: { max: null } }));
+	hooks.createEmpty(producer, 3n).finish();
+	hooks.appendNext(producer).finish();
+	expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, skip: true });
+});
+
 // Creating a group says nothing about the gap it leaves: groups may be created out of order. An
 // append says the producer will not go back, so it skips every hole below it that was never
 // produced, around a drop already given and reported, which stays final. A received copy's groups arrive in any

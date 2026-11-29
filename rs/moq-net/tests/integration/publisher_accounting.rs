@@ -1,0 +1,347 @@
+#![cfg(feature = "async")]
+
+//! A publisher accounts for every group start, and a reader learns the same groups and gaps
+//! whether it reads the publisher directly, through a cold relay copy, or through a copy a
+//! latest-group reader warmed first.
+//!
+//! Each case runs a publisher script and reads the track from the oldest key with an ordered
+//! and an arrival reader, at zero, one, and two relay hops, warmed or not, and every read must
+//! match the case's expected items.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use moq_net::track::{Item, Order, Subscription};
+use moq_net::{Timescale, Timestamp, Version, cache, origin, track};
+
+use crate::WithMax as _;
+use crate::support::EveryRange as _;
+use crate::support::harness::{peer, spawn};
+use crate::support::keys;
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Long enough for every reader to park on whatever it still waits for.
+const SETTLE: Duration = Duration::from_secs(1);
+
+fn origin(hop: u64, pool: cache::Pool) -> origin::Producer {
+	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.pool = pool;
+	config.proxy = true;
+	let (origin, driver) = origin::Producer::new(config);
+	spawn(driver);
+	origin
+}
+
+fn at(key: u64) -> Timestamp {
+	Timestamp::from_millis(key).unwrap()
+}
+
+/// What a publisher does: before any reader looks, then once the readers parked.
+#[derive(Clone, Copy)]
+enum Step {
+	Create(u64),
+	Append(u64),
+	Finish,
+	/// Keep a `Requests` handle that refuses every fill.
+	Refuse,
+}
+
+struct Case {
+	name: &'static str,
+	/// The publisher's pool, so a small one evicts.
+	pool: fn() -> cache::Pool,
+	before: &'static [Step],
+	after: &'static [Step],
+	/// Everything the ordered reader reads before `after` runs.
+	early: &'static [&'static str],
+	/// Everything the ordered reader reads, ending with `end`.
+	ordered: &'static [&'static str],
+}
+
+struct Publisher {
+	producer: Option<track::Producer>,
+	finished: Option<track::Finished>,
+	requests: Vec<kio::clock::sim::JoinHandle<()>>,
+}
+
+impl Publisher {
+	fn run(&mut self, steps: &[Step]) {
+		for step in steps {
+			match *step {
+				Step::Create(key) => {
+					let group = match (&self.producer, &self.finished) {
+						(Some(producer), _) => producer.create_group(at(key), vec![0u8; 64]),
+						(None, Some(finished)) => finished.create_group(at(key), vec![0u8; 64]),
+						(None, None) => unreachable!(),
+					};
+					group.unwrap().finish().unwrap();
+				}
+				Step::Append(key) => {
+					let producer = self.producer.as_ref().unwrap();
+					producer.append_group(at(key), vec![0u8; 64]).unwrap().finish().unwrap();
+				}
+				Step::Finish => self.finished = Some(self.producer.take().unwrap().finish().unwrap()),
+				Step::Refuse => {
+					let requests = self.producer.as_ref().unwrap().requests();
+					self.requests.push(kio::clock::sim::spawn(async move {
+						while let Ok(fill) = requests.requested_fill().await {
+							fill.drop_groups(fill.start().group..fill.end());
+						}
+					}));
+				}
+			}
+		}
+	}
+}
+
+fn describe(item: &Item) -> String {
+	match item {
+		Item::Group(group) => format!("group {}", group.start),
+		Item::Gap { range, error, .. } => format!("gap {}..{} {error}", range.start, range.end),
+		_ => "another item".to_string(),
+	}
+}
+
+
+/// Coalesce adjacent gaps of the same kind, which a relay may split differently.
+fn coalesce(items: Vec<String>) -> Vec<String> {
+	let mut out: Vec<String> = Vec::new();
+	for item in items {
+		if let (Some(last), Some(next)) = (out.last().and_then(|l| parse_gap(l)), parse_gap(&item))
+			&& last.1 == next.0
+			&& last.2 == next.2
+		{
+			*out.last_mut().unwrap() = format!("gap {}..{} {}", last.0, next.1, last.2);
+			continue;
+		}
+		out.push(item);
+	}
+	out
+}
+
+fn parse_gap(item: &str) -> Option<(u64, u64, String)> {
+	let rest = item.strip_prefix("gap ")?;
+	let (range, kind) = rest.split_once(' ')?;
+	let (start, end) = range.split_once("..")?;
+	Some((start.parse().ok()?, end.parse().ok()?, kind.to_string()))
+}
+
+async fn remote(reader: &origin::Producer) -> moq_net::broadcast::Consumer {
+	let remote = reader.consume().follow("agent", None).unwrap().available().await;
+	remote.unwrap().expect("the broadcast resolves")
+}
+
+fn oldest() -> Subscription {
+	Subscription::default()
+		.with_ranges([keys(0..)])
+		.with_max(Duration::from_secs(3600))
+		.ordered(Order::Ascending)
+}
+
+/// The ordered reads before and after `after`, and the arrival reader's groups.
+async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
+	let version: Version = "moq-lite-07-wip".parse().unwrap();
+	let publisher = origin(1, (case.pool)());
+	let mut hops = vec![publisher.clone()];
+	let mut pairs = Vec::new();
+	for hop in 1..=links {
+		let next = origin(hop + 1, cache::Pool::unbounded());
+		pairs.push(peer(version, hops.last().unwrap(), &next).await);
+		hops.push(next);
+	}
+	let reader = hops.last().unwrap().clone();
+
+	let route = publisher.route("agent", origin::RouteOptions::hidden()).unwrap();
+	let info = track::Info::default()
+		.with_timescale(Timescale::MILLI)
+		.with_max_age(Some(Duration::from_secs(3600)));
+	let producer = route.broadcast().create_track("text", info).unwrap();
+	route.announce().unwrap();
+	let mut source = Publisher {
+		producer: Some(producer),
+		finished: None,
+		requests: Vec::new(),
+	};
+	source.run(case.before);
+
+	let broadcast = kio::clock::timeout(TIMEOUT, remote(&reader)).await.expect("resolves");
+	if warm {
+		let mut latest = broadcast
+			.track("text")
+			.unwrap()
+			.subscribe(Subscription::default())
+			.await
+			.unwrap()
+			.ordered();
+		let first = kio::clock::timeout(TIMEOUT, latest.next_item()).await;
+		assert!(matches!(first, Ok(Ok(Some(Item::Group(_))))), "{}: warm read", case.name);
+	}
+
+	let items = Arc::new(Mutex::new(Vec::new()));
+	let ordered = broadcast.track("text").unwrap().subscribe(oldest()).await.unwrap().ordered();
+	let ordered_task = {
+		let items = items.clone();
+		let mut ordered = ordered;
+		kio::clock::sim::spawn(async move {
+			loop {
+				let item = match ordered.next_item().await {
+					Ok(Some(item)) => describe(&item),
+					Ok(None) => "end".to_string(),
+					Err(err) => format!("error {err}"),
+				};
+				let done = !item.starts_with("group") && !item.starts_with("gap");
+				items.lock().unwrap().push(item);
+				if done {
+					return;
+				}
+			}
+		})
+	};
+	let arrivals = Arc::new(Mutex::new(Vec::new()));
+	let mut arrival = broadcast.track("text").unwrap().subscribe(oldest()).await.unwrap();
+	let arrival_task = {
+		let arrivals = arrivals.clone();
+		kio::clock::sim::spawn(async move {
+			loop {
+				let item = match arrival.recv_group().await {
+					Ok(Some(group)) => format!("group {}", group.start),
+					Ok(None) => "end".to_string(),
+					Err(err) => format!("error {err}"),
+				};
+				let done = !item.starts_with("group");
+				arrivals.lock().unwrap().push(item);
+				if done {
+					return;
+				}
+			}
+		})
+	};
+
+	kio::clock::sleep(SETTLE).await;
+	let early = items.lock().unwrap().clone();
+	source.run(case.after);
+	let finished = kio::clock::timeout(TIMEOUT, async {
+		ordered_task.await.unwrap();
+		arrival_task.await.unwrap();
+	})
+	.await;
+	let mut ordered = items.lock().unwrap().clone();
+	let mut arrived = arrivals.lock().unwrap().clone();
+	if finished.is_err() {
+		ordered.push("hang".to_string());
+		arrived.push("hang".to_string());
+	}
+	arrived.sort();
+	drop(pairs);
+	drop(source);
+	(coalesce(early), coalesce(ordered), arrived)
+}
+
+async fn check(case: Case) {
+	let mut wrong = Vec::new();
+	let want_arrived: Vec<String> = {
+		let mut groups: Vec<String> = case
+			.ordered
+			.iter()
+			.filter(|item| item.starts_with("group") || **item == "end")
+			.map(|item| item.to_string())
+			.collect();
+		groups.sort();
+		groups
+	};
+	for links in [0, 1, 2] {
+		for warm in [false, true] {
+			let (early, ordered, arrived) = read(&case, links, warm).await;
+			if early != case.early || ordered != case.ordered || arrived != want_arrived {
+				wrong.push(format!(
+					"{links} links, warm {warm}: early {early:?}, ordered {ordered:?}, arrived {arrived:?}"
+				));
+			}
+		}
+	}
+	assert!(
+		wrong.is_empty(),
+		"{}: want early {:?}, ordered {:?}; differing: {wrong:#?}",
+		case.name,
+		case.early,
+		case.ordered
+	);
+}
+
+fn unbounded() -> cache::Pool {
+	cache::Pool::unbounded()
+}
+
+/// A finished track whose only group was created far above 0: the keys below it were never
+/// produced.
+#[kio::test]
+async fn a_created_first_group() {
+	check(Case {
+		name: "created first",
+		pool: unbounded,
+		before: &[Step::Create(1000), Step::Finish],
+		after: &[],
+		early: &["gap 0..1000 not found", "group 1000", "end"],
+		ordered: &["gap 0..1000 not found", "group 1000", "end"],
+	})
+	.await;
+}
+
+/// An append after a created group says the producer will not go back, from 0: skipped keys
+/// are no gap.
+#[kio::test]
+async fn an_append_after_a_created_group_skips_from_zero() {
+	check(Case {
+		name: "created then appended",
+		pool: unbounded,
+		before: &[Step::Create(5), Step::Append(7)],
+		after: &[Step::Finish],
+		early: &["group 5", "group 7"],
+		ordered: &["group 5", "group 7", "end"],
+	})
+	.await;
+}
+
+/// Groups created out of order on an open track leave their gaps pending until the producer
+/// fills or finishes them.
+#[kio::test]
+async fn out_of_order_creates_stay_pending_until_finished() {
+	check(Case {
+		name: "out of order",
+		pool: unbounded,
+		before: &[Step::Create(2), Step::Create(5)],
+		after: &[Step::Create(4), Step::Finish],
+		early: &[],
+		ordered: &["gap 0..2 not found", "group 2", "gap 3..4 not found", "group 4", "group 5", "end"],
+	})
+	.await;
+}
+
+/// A fill handler refusing every key is what a reader learns of each missed key.
+#[kio::test]
+async fn a_refusing_handler_reports_not_found() {
+	check(Case {
+		name: "refusing handler",
+		pool: unbounded,
+		before: &[Step::Refuse, Step::Create(3), Step::Create(5)],
+		after: &[Step::Finish],
+		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
+		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+	})
+	.await;
+}
+
+/// A range from before the first group of a finished track.
+#[kio::test]
+async fn a_range_before_every_group() {
+	check(Case {
+		name: "before every group",
+		pool: unbounded,
+		before: &[Step::Append(10), Step::Append(11), Step::Finish],
+		after: &[],
+		early: &["group 10", "group 11", "end"],
+		ordered: &["group 10", "group 11", "end"],
+	})
+	.await;
+}
