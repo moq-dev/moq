@@ -455,15 +455,6 @@ export default class MoqWatch extends HTMLElement {
 		this.#connected = true;
 		const group = this.parentElement?.closest("moq-sync");
 		this.#shared.set(group instanceof MoqSync ? group.sync : undefined);
-		// A delay or lookahead refused inside a `<moq-sync>` may be valid outside it, and the reverse.
-		for (const name of ["delay", "lookahead"] as const) {
-			if (!this.#invalid.peek().has(name)) continue;
-			try {
-				this.attributeChangedCallback(name, null, this.getAttribute(name));
-			} catch {
-				// Still refused, and already reported when it was set.
-			}
-		}
 		this.#update();
 		this.style.display = "block";
 		this.style.position = "relative";
@@ -690,9 +681,6 @@ export default class MoqWatch extends HTMLElement {
 	set delay(value: Delay) {
 		if (!(value instanceof Duration) && value !== "auto" && value !== "instant")
 			throw invalidAttribute("delay", value, '"auto", "instant", or a Duration');
-		// Inside a `<moq-sync>`, a shared timeline can't honor "instant".
-		if (value === "instant" && this.#shared.peek())
-			throw invalidAttribute("delay", value, '"auto" or a duration inside <moq-sync>');
 		this.controls.delay.set(parseDelay(value instanceof Duration ? formatDuration(value) : value));
 		this.#accept("delay");
 	}
@@ -713,9 +701,6 @@ export default class MoqWatch extends HTMLElement {
 
 	set lookahead(value: Duration) {
 		if (!(value instanceof Duration)) throw invalidAttribute("lookahead", value, "a Duration");
-		// Inside a `<moq-sync>`, a shared timeline can't hold a lookahead.
-		if (!value.isZero() && this.#shared.peek())
-			throw invalidAttribute("lookahead", formatDuration(value), "zero inside <moq-sync>");
 		this.controls.lookahead.set(parseLookahead(formatDuration(value)));
 		this.#accept("lookahead");
 	}

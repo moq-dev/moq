@@ -87,14 +87,17 @@ test("importing the entrypoint registers <moq-sync>, which refuses an instant de
 	group.sync.close();
 });
 
-test("a delay refused inside <moq-sync> plays again once the element leaves it", () => {
+test("a delay refused inside <moq-sync> plays alone, reported, until the element leaves it", async () => {
 	require("./element");
+	const reported: unknown[] = [];
+	const report = globalThis.reportError;
+	globalThis.reportError = (error: unknown) => reported.push(error);
 	const MoqSync = registry.get("moq-sync") as unknown as new () => { sync: { close(): void } };
 	const MoqWatch = registry.get("moq-watch") as unknown as new () => {
 		parentElement: { closest(selector: string): unknown } | null;
 		connection: { enabled: { peek(): boolean } };
+		sync: { out: { error: { peek(): Error | undefined }; outOfSync: { peek(): boolean } } };
 		delay: unknown;
-		setAttribute(name: string, value: string): void;
 		attributeChangedCallback(name: string, oldValue: string | null, newValue: string | null): void;
 		connectedCallback(): void;
 		disconnectedCallback(): void;
@@ -102,22 +105,29 @@ test("a delay refused inside <moq-sync> plays again once the element leaves it",
 	};
 	const group = new MoqSync();
 	const watch = new MoqWatch();
-	watch.parentElement = { closest: () => group };
-	watch.connectedCallback();
-	expect(watch.connection.enabled.peek()).toBe(true);
+	try {
+		watch.parentElement = { closest: () => group };
+		watch.connectedCallback();
 
-	// Refused inside the group: the element stops, as for any invalid attribute.
-	watch.setAttribute("delay", "instant");
-	expect(() => watch.attributeChangedCallback("delay", null, "instant")).toThrow("inside <moq-sync>");
-	expect(watch.connection.enabled.peek()).toBe(false);
+		// Inside the group, "instant" is a valid delay the group can't honor: it plays alone and says why.
+		watch.attributeChangedCallback("delay", null, "instant");
+		await Promise.resolve();
+		expect(watch.delay).toBe("instant");
+		expect(watch.connection.enabled.peek()).toBe(true);
+		expect(watch.sync.out.error.peek()?.message).toContain('"instant"');
+		expect(watch.sync.out.outOfSync.peek()).toBe(true);
+		expect(reported).toEqual([watch.sync.out.error.peek()]);
 
-	// Moved out of the group, "instant" is valid again.
-	watch.disconnectedCallback();
-	watch.parentElement = null;
-	watch.connectedCallback();
-	expect(watch.delay).toBe("instant");
-	expect(watch.connection.enabled.peek()).toBe(true);
-
-	watch.signals.close();
-	group.sync.close();
+		// Moved out of the group, nothing refuses it.
+		watch.disconnectedCallback();
+		watch.parentElement = null;
+		watch.connectedCallback();
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(watch.sync.out.error.peek()).toBeUndefined();
+		expect(watch.sync.out.outOfSync.peek()).toBe(false);
+	} finally {
+		globalThis.reportError = report;
+		watch.signals.close();
+		group.sync.close();
+	}
 });
