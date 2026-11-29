@@ -1,0 +1,6 @@
+paths:
+  # GitHub's `queue: max` on serialized publishing jobs. actionlint learns it in
+  # https://github.com/rhysd/actionlint/pull/661, unreleased after 1.7.12.
+  .github/workflows/{release-kt-ffi,release-kt-lib}.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

@@ -3,14 +3,17 @@
 Cloudflare Workers and supporting scripts that back project-owned
 infrastructure.
 
-| Worker      | Domain          | R2 bucket       | What it serves                          |
+| Worker      | Domain          | Bucket          | What it serves                          |
 | ----------- | --------------- | --------------- | --------------------------------------- |
 | `infra/apt` | `apt.moq.dev`   | `apt-moq-dev`   | Debian/Ubuntu package repository        |
 | `infra/rpm` | `rpm.moq.dev`   | `rpm-moq-dev`   | Fedora/RHEL package repository          |
+| `infra/maven` | `maven.moq.dev` | `maven-moq-dev` (B2) | Maven repository for `dev.moq` Kotlin |
 
 Each worker is a standalone bun package with a `wrangler.jsonc` and a
 small TypeScript handler that proxies GETs out of the R2 bucket with
 appropriate `Content-Type` and `Cache-Control` headers for the file kind.
+`infra/maven` has no Worker: Cloudflare proxies its public B2 bucket,
+rewriting each path onto the bucket's download URL.
 
 ## Deploying a worker
 
@@ -118,3 +121,46 @@ Or trigger the GitHub Actions workflow manually:
 gh workflow run apt-repo.yml --ref release -f tag=moq-relay-v1.2.3
 gh workflow run rpm-repo.yml --ref release -f tag=moq-relay-v1.2.3
 ```
+
+## Bootstrapping the Maven repository
+
+`maven.moq.dev` serves `dev.moq:moq-ffi` and `dev.moq:moq` from the public
+`maven-moq-dev` bucket in Backblaze B2's `us-east-005` region, in the account
+that holds the mbx and Nix buckets. `release-kt-ffi.yml` and `release-kt-lib.yml`
+upload to it with `infra/maven/upload.py` (`kt/README.md`, Publishing). A
+public bucket answers `https://f005.backblazeb2.com/file/maven-moq-dev/<path>`
+to anyone, so the Cloudflare proxy only names it and keeps egress free.
+
+All of this runs once and is done, except where marked.
+
+1. **Create the bucket**, Public, with no lifecycle rules, so B2 keeps every
+   version of a file: an overwritten `maven-metadata.xml`, or a file a key hid,
+   stays recoverable. (Done 2026-11-28.)
+
+2. **Create its write key** with `listBuckets`, `listFiles`, `readFiles`, and
+   `writeFiles` on `maven-moq-dev` alone: it uploads, but cannot delete a
+   version or change the bucket. The console offers no such key, so create it
+   with `b2_create_key` from a key holding `writeKeys`, and put it straight
+   into the `publish` Environment, with no other copy. (Done 2026-11-28, key
+   `maven-write`.)
+
+   ```bash
+   gh secret set MAVEN_B2_ACCESS_KEY_ID --env publish --repo moq-dev/moq
+   gh secret set MAVEN_B2_SECRET_ACCESS_KEY --env publish --repo moq-dev/moq
+   ```
+
+   To rotate it, create a new key, replace both secrets, rerun a publish, then
+   delete the old key.
+
+3. **Serve it.** With a `CLOUDFLARE_API_TOKEN` that may edit moq.dev's DNS,
+   Transform Rules, and Config Rules:
+
+   ```bash
+   just infra maven serve
+   curl -sI https://maven.moq.dev/dev/moq/moq-ffi/maven-metadata.xml
+   ```
+
+   It proxies a CNAME to `f005.backblazeb2.com`, rewrites each path onto
+   `/file/maven-moq-dev`, and sets Full (Strict) TLS for the host, which
+   Cloudflare validates against B2's certificate for the CNAME target. Kixel's `cloudflare-admin-token` holds these
+   permissions on moq.dev. (Done 2026-11-29.)

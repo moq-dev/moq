@@ -14,6 +14,7 @@ test:
     python3 sh/gh/ffi.test.py
     bun test sh/gh/ffi.test.ts sh/gh/publish.test.ts
     python3 sh/rs/package-rename.test.py
+    python3 infra/maven/upload.test.py
     sh/go/publish-wrapper.test.sh
     bash .claude/hooks/direnv.test.sh
 
