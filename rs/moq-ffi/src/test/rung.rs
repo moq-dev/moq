@@ -56,10 +56,8 @@ async fn shaped_uplink_disables_and_resumes() {
 		..Default::default()
 	})
 	.unwrap();
-	let (publisher, receiver) = tokio::join!(client.connect(format!("https://{}/", shaper.addr())), async {
-		server.accept().await.unwrap().unwrap().accept(None, None).await
-	});
-	let publisher = publisher.unwrap();
+	let publisher = client.connect(format!("https://{}/", shaper.addr())).unwrap();
+	let receiver = server.accept().await.unwrap().unwrap().accept(None, None).await;
 	let receiver = receiver.unwrap();
 	let broadcast = create_announced(&publisher.publish(), "ladder");
 	let allocator = publisher.allocator();
@@ -93,9 +91,7 @@ async fn shaped_uplink_disables_and_resumes() {
 		tracks.push(track);
 	}
 	let remote = await_announced(&receiver.consume(), "ladder").await;
-	let catalog = MoqMediaCatalogConsumer::subscribe(&remote, Duration::ZERO)
-		.await
-		.unwrap();
+	let catalog = MoqMediaCatalogConsumer::subscribe(&remote, Duration::ZERO).unwrap();
 	let first = catalog.next().await.unwrap().expect("catalog ended");
 	let low = MoqMediaTrackConsumer::subscribe(
 		&remote,

@@ -1997,20 +1997,17 @@ impl MoqMediaCatalogConsumer {
 	/// playout delay instead, and reads in order every update it may still need: one stays
 	/// deliverable until it falls `delay` behind the live edge.
 	#[uniffi::constructor]
-	pub async fn subscribe(
+	pub fn subscribe(
 		broadcast: &MoqBroadcastConsumer,
 		delay: std::time::Duration,
 	) -> Result<Arc<MoqMediaCatalogConsumer>, MoqError> {
-		broadcast
-			.driver
-			.watch(async {
-				let consumer =
-					hang::catalog::Consumer::new(broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?, delay);
-				Ok(Arc::new(MoqMediaCatalogConsumer {
-					reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
-				}))
-			})
-			.await
+		broadcast.driver.check()?;
+		let _guard = crate::ffi::enter();
+		let consumer =
+			hang::catalog::Consumer::new(broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?, delay);
+		Ok(Arc::new(MoqMediaCatalogConsumer {
+			reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
+		}))
 	}
 }
 
@@ -2150,9 +2147,8 @@ mod catalog_tests {
 	async fn catalog_handle_updates_sections() {
 		let broadcast = MoqBroadcastProducer::new().unwrap();
 		let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
-		let consumer = MoqMediaCatalogConsumer::subscribe(&broadcast.consume().unwrap(), std::time::Duration::ZERO)
-			.await
-			.unwrap();
+		let consumer =
+			MoqMediaCatalogConsumer::subscribe(&broadcast.consume().unwrap(), std::time::Duration::ZERO).unwrap();
 		catalog.set_section("app".into(), "{\"value\":42}".into()).unwrap();
 		let snapshot = consumer.next().await.unwrap().unwrap();
 		assert_eq!(snapshot.sections["app"], "{\"value\":42}");
@@ -2188,7 +2184,6 @@ mod catalog_tests {
 				&MoqBroadcastConsumer::new(broadcast.consume()),
 				Duration::from_millis(delay),
 			)
-			.await
 			.unwrap();
 			for ms in [1_000, 2_000, 3_000] {
 				let at = moq_net::Timestamp::from_millis(ms).unwrap();

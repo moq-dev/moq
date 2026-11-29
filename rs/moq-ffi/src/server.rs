@@ -595,6 +595,18 @@ impl MoqRequest {
 			peer_implementation,
 		})
 	}
+
+	/// Answer the request by closing its session with `error`.
+	async fn refuse(&self, error: moq_net::SessionError) -> Result<(), MoqError> {
+		self.task
+			.run(move |state| async move {
+				let (request, answering) = state.request.take()?;
+				answering.settle(request.reject(error).await.map_err(|err| MoqError::Reject {
+					reason: format!("{err}"),
+				}))
+			})
+			.await
+	}
 }
 
 #[cfg(test)]
@@ -686,26 +698,20 @@ impl MoqRequest {
 			.await
 	}
 
-	/// Reject the established MoQ session with an application error code.
+	/// Reject the session with an application error code, sent verbatim in the app range.
 	///
-	/// Codes 401 and 403 map to the protocol's unauthorized error; every other
-	/// code is sent as an application error.
-	///
-	/// Returns `AlreadyResponded` if `accept()` or `reject()` has already been called, or that
-	/// call's error if it failed.
+	/// Returns `AlreadyResponded` if the request was already answered, or that answer's error
+	/// if it failed.
 	pub async fn reject(&self, code: u16) -> Result<(), MoqError> {
-		self.task
-			.run(move |state| async move {
-				let (request, answering) = state.request.take()?;
-				let reject = match code {
-					401 | 403 => moq_net::SessionError::Unauthorized,
-					code => moq_net::SessionError::App(code),
-				};
-				answering.settle(request.reject(reject).await.map_err(|err| MoqError::Reject {
-					reason: format!("{err}"),
-				}))
-			})
-			.await
+		self.refuse(moq_net::SessionError::App(code)).await
+	}
+
+	/// Reject the session as unauthorized: its credentials don't grant what it asked for.
+	///
+	/// Returns `AlreadyResponded` if the request was already answered, or that answer's error
+	/// if it failed.
+	pub async fn reject_unauthorized(&self) -> Result<(), MoqError> {
+		self.refuse(moq_net::SessionError::Unauthorized).await
 	}
 
 	/// Cancel any in-flight `accept()` or `reject()` call.
@@ -749,8 +755,7 @@ mod lifecycle_tests {
 					..Default::default()
 				})
 				.unwrap();
-				let connect =
-					crate::ffi::runtime().spawn(async move { client.connect(format!("https://{addr}")).await });
+				let connect = crate::ffi::runtime().spawn(async move { client.connect(format!("https://{addr}")) });
 				let request = pollster::block_on(server.accept()).unwrap().unwrap();
 				let peer = pollster::block_on(request.accept(None, None)).unwrap();
 				let session = pollster::block_on(connect).unwrap().unwrap();

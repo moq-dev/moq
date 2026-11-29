@@ -279,77 +279,110 @@ fn video_encoder_config(
 /// Submit pictures with [`encode`](Self::encode) and pop access units with
 /// [`receive`](Self::receive) until it returns none. At the end of input,
 /// [`flush`](Self::flush) and receive the rest before releasing it.
+///
+/// One call at a time: a call made while another is in flight fails with
+/// [`MoqError::Busy`], so an unawaited caller can never queue raw pictures without bound.
+/// Await each call before the next, and drop the pictures your source produces meanwhile.
 #[derive(uniffi::Object)]
 pub struct MoqVideoEncoder {
-	inner: std::sync::Mutex<moq_video::encode::Sink>,
+	/// `None` while a call holds the sink, or once a panic released it.
+	inner: std::sync::Mutex<Option<moq_video::encode::Sink>>,
 	format: PixelFormat,
 	size: moq_video::Size,
+}
+
+impl MoqVideoEncoder {
+	/// Take the sink for one call, or fail with `Busy` while another holds it.
+	fn lease(&self) -> Result<SinkLease<'_>, MoqError> {
+		let sink = self
+			.inner
+			.lock()
+			.map_err(|_| panic_error())?
+			.take()
+			.ok_or(MoqError::Busy)?;
+		Ok(SinkLease {
+			slot: &self.inner,
+			sink: Some(sink),
+		})
+	}
+}
+
+/// The sink, held by the one call running on a [`MoqVideoEncoder`] and handed back when dropped,
+/// whether the call finished or was cancelled. A cancelled call leaves the codec ahead of the
+/// caller, which [`Sink`](moq_video::encode::Sink) reports on the next call rather than here.
+struct SinkLease<'a> {
+	slot: &'a std::sync::Mutex<Option<moq_video::encode::Sink>>,
+	sink: Option<moq_video::encode::Sink>,
+}
+
+impl std::ops::Deref for SinkLease<'_> {
+	type Target = moq_video::encode::Sink;
+
+	fn deref(&self) -> &Self::Target {
+		self.sink.as_ref().expect("held until dropped")
+	}
+}
+
+impl std::ops::DerefMut for SinkLease<'_> {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		self.sink.as_mut().expect("held until dropped")
+	}
+}
+
+impl Drop for SinkLease<'_> {
+	fn drop(&mut self) {
+		// A sink a panic left mid-call is released, so later calls fail rather than reuse it.
+		let sink = self.sink.take().filter(|_| !std::thread::panicking());
+		*self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
+	}
 }
 
 #[uniffi::export]
 impl MoqVideoEncoder {
 	/// Create a codec-only encoder from input and output settings.
 	#[uniffi::constructor]
-	pub fn new(input: MoqVideoEncoderInput, output: MoqVideoEncoderOutput) -> Result<Arc<Self>, MoqError> {
+	pub async fn new(input: MoqVideoEncoderInput, output: MoqVideoEncoderOutput) -> Result<Arc<Self>, MoqError> {
 		let config = video_encoder_config(&input, &output)?;
-		let encoder = block_on(moq_video::encode::Sink::open(&config))?;
+		let encoder = crate::ffi::run(moq_video::encode::Sink::open(&config)).await?;
 		Ok(Arc::new(Self {
-			inner: std::sync::Mutex::new(encoder),
+			inner: std::sync::Mutex::new(Some(encoder)),
 			format: input.format.0,
 			size: config.size(),
 		}))
 	}
 
 	/// Submit one raw picture, whose access units `receive` returns.
-	pub fn encode(&self, frame: MoqVideoFrame) -> Result<(), MoqError> {
+	pub async fn encode(&self, frame: MoqVideoFrame) -> Result<(), MoqError> {
 		let surface = self.format.surface(self.size, frame.data)?;
 		let frame = moq_video::Frame::new(surface, frame.timestamp.try_into()?);
-		let mut guard = self.inner.lock().map_err(|_| panic_error())?;
-		block_on(guard.encode(frame))?;
-		Ok(())
+		let mut sink = self.lease()?;
+		crate::ffi::run(async move { sink.encode(frame).await }).await
 	}
 
 	/// Pop the oldest ready access unit, or none while the codec holds the rest; call until none.
 	pub fn receive(&self) -> Result<Option<MoqVideoPacket>, MoqError> {
-		let mut guard = self.inner.lock().map_err(|_| panic_error())?;
-		Ok(guard.receive()?.map(MoqVideoPacket::from))
+		let mut sink = self.lease()?;
+		Ok(sink.receive()?.map(MoqVideoPacket::from))
 	}
 
 	/// Force the next encoded picture to start a new group.
-	pub fn cut(&self) -> Result<(), MoqError> {
-		let mut guard = self.inner.lock().map_err(|_| panic_error())?;
-		block_on(guard.cut())?;
-		Ok(())
+	pub async fn cut(&self) -> Result<(), MoqError> {
+		let mut sink = self.lease()?;
+		crate::ffi::run(async move { sink.cut().await }).await
 	}
 
 	/// Retune the live encoder in bits per second.
-	pub fn set_bitrate(&self, bitrate: u64) -> Result<(), MoqError> {
-		let mut guard = self.inner.lock().map_err(|_| panic_error())?;
-		block_on(guard.set_bitrate(moq_net::bandwidth::Rate::from_bps(bitrate)))?;
-		Ok(())
+	pub async fn set_bitrate(&self, bitrate: u64) -> Result<(), MoqError> {
+		let mut sink = self.lease()?;
+		crate::ffi::run(async move { sink.set_bitrate(moq_net::bandwidth::Rate::from_bps(bitrate)).await }).await
 	}
 
 	/// Mark the end of input, so `receive` returns every access unit the codec still
 	/// holds. The encoder stays open: the next picture starts new input.
-	pub fn flush(&self) -> Result<(), MoqError> {
-		let mut guard = self.inner.lock().map_err(|_| panic_error())?;
-		block_on(guard.flush())?;
-		Ok(())
+	pub async fn flush(&self) -> Result<(), MoqError> {
+		let mut sink = self.lease()?;
+		crate::ffi::run(async move { sink.flush().await }).await
 	}
-}
-
-/// Wait out an encode-thread round trip from a synchronous export.
-///
-/// The producer methods are sync, matching every other write path here
-/// ([`MoqAudioProducer::write`](crate::audio::MoqAudioProducer::write) and the
-/// json ones), so this is where [`Sink`](moq_video::encode::Sink)'s futures stop.
-/// Blocking is also what paces the caller: a raw frame is megabytes, so a `write`
-/// free to run ahead of the codec would queue pictures without bound.
-///
-/// `pollster` rather than a tokio helper because those panic when the calling
-/// thread is driving a runtime, which the one dispatching a uniffi callback is.
-fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-	pollster::block_on(future)
 }
 
 fn panic_error() -> MoqError {
@@ -362,6 +395,11 @@ fn panic_error() -> MoqError {
 /// [`MoqVideoFrame`] whose `data` is in the pixel format declared by the [`MoqVideoEncoderInput`]
 /// passed at publish time.
 ///
+/// One call at a time: a call made while another is in flight fails with
+/// [`MoqError::Busy`], so an unawaited camera callback can never queue raw frames without
+/// bound. Await each [`write`](Self::write) before the next, and drop the frames your source
+/// produces meanwhile.
+///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
 /// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
 /// as `Internal`) with no request handler, or when this producer served such a request and no
@@ -369,13 +407,7 @@ fn panic_error() -> MoqError {
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
 pub struct MoqVideoProducer {
-	/// `None` once finished or aborted.
-	///
-	/// The encoder lives in a [`Sink`](moq_video::encode::Sink) inside the producer, which owns
-	/// the thread it runs on: uniffi hands this object to whichever thread the caller writes
-	/// from, and an encoder built on one thread and dropped on another unbalances the
-	/// per-thread COM apartment the Windows backend opens.
-	inner: std::sync::Mutex<Option<moq_video::encode::Producer>>,
+	phase: std::sync::Mutex<VideoPhase>,
 	format: PixelFormat,
 	/// The encoded resolution, from the publish config. Frames carry only pixels, so this is
 	/// what says how to read them.
@@ -386,19 +418,109 @@ pub struct MoqVideoProducer {
 	children: crate::producer::Children,
 }
 
+/// Where a video producer stands.
+///
+/// The encoder lives in a [`Sink`](moq_video::encode::Sink) inside the producer, which owns
+/// the thread it runs on: uniffi hands this object to whichever thread the caller writes
+/// from, and an encoder built on one thread and dropped on another unbalances the
+/// per-thread COM apartment the Windows backend opens.
+enum VideoPhase {
+	/// Ready for the next call. Boxed, since it dwarfs the other phases.
+	Idle(Box<moq_video::encode::Producer>),
+	/// A call holds the producer.
+	Busy {
+		/// A broadcast close that came during the call, applied when the call hands the
+		/// producer back.
+		abort: Option<moq_net::Error>,
+		/// The producer's claim when the call took it, for [`MoqVideoProducer::reservation`].
+		reservation: Arc<moq_net::bandwidth::Reservation>,
+	},
+	/// Finished, aborted, or released by a panic.
+	Closed,
+}
+
 impl MoqVideoProducer {
-	/// Run `f` on the open producer, failing with `Closed` once it finished.
-	fn with<R>(&self, f: impl FnOnce(&mut moq_video::encode::Producer) -> Result<R, MoqError>) -> Result<R, MoqError> {
-		let mut guard = self.inner.lock().map_err(|_| panic_error())?;
-		let producer = guard.as_mut().ok_or(MoqError::Closed)?;
-		f(producer)
+	/// Take the producer for one call: `Busy` while another call holds it, `Closed` once it
+	/// finished.
+	fn lease(&self) -> Result<ProducerLease<'_>, MoqError> {
+		let mut phase = self.phase.lock().map_err(|_| panic_error())?;
+		match std::mem::replace(&mut *phase, VideoPhase::Closed) {
+			VideoPhase::Idle(producer) => {
+				*phase = VideoPhase::Busy {
+					abort: None,
+					reservation: producer.reservation().clone(),
+				};
+				Ok(ProducerLease {
+					phase: &self.phase,
+					producer: Some(producer),
+				})
+			}
+			busy @ VideoPhase::Busy { .. } => {
+				*phase = busy;
+				Err(MoqError::Busy)
+			}
+			VideoPhase::Closed => Err(MoqError::Closed),
+		}
+	}
+
+	/// Read the producer between calls: `Busy` while one holds it, `Closed` once it finished.
+	fn with<R>(&self, f: impl FnOnce(&moq_video::encode::Producer) -> R) -> Result<R, MoqError> {
+		match &*self.phase.lock().map_err(|_| panic_error())? {
+			VideoPhase::Idle(producer) => Ok(f(producer)),
+			VideoPhase::Busy { .. } => Err(MoqError::Busy),
+			VideoPhase::Closed => Err(MoqError::Closed),
+		}
 	}
 
 	/// The bitrate the encoder produces at, or 0 while disabled.
 	#[cfg(test)]
 	pub(crate) fn applied_bitrate(&self) -> u64 {
-		self.with(|producer| Ok(producer.bitrate().map_or(0, moq_net::bandwidth::Rate::as_bps)))
+		self.with(|producer| producer.bitrate().map_or(0, moq_net::bandwidth::Rate::as_bps))
 			.unwrap()
+	}
+}
+
+/// The producer, held by the one call running on a [`MoqVideoProducer`] and handed back when
+/// dropped, whether the call finished or was cancelled. A finish consumes it, closing the handle.
+struct ProducerLease<'a> {
+	phase: &'a std::sync::Mutex<VideoPhase>,
+	/// `None` once a finish took it.
+	producer: Option<Box<moq_video::encode::Producer>>,
+}
+
+impl ProducerLease<'_> {
+	fn producer(&mut self) -> &mut moq_video::encode::Producer {
+		self.producer.as_mut().expect("held until taken")
+	}
+
+	/// Consume the producer, closing the handle once this lease drops.
+	fn take(&mut self) -> moq_video::encode::Producer {
+		*self.producer.take().expect("held until taken")
+	}
+}
+
+impl Drop for ProducerLease<'_> {
+	fn drop(&mut self) {
+		let _guard = crate::ffi::enter();
+		let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let abort = match std::mem::replace(&mut *phase, VideoPhase::Closed) {
+			VideoPhase::Busy { abort, .. } => abort,
+			_ => None,
+		};
+		let Some(producer) = self.producer.take() else { return };
+		match abort {
+			// The broadcast closed during the call, so the track ends with its cause.
+			Some(err) => {
+				drop(phase);
+				producer.abort(err);
+			}
+			// A producer a panic left mid-call is released rather than reused.
+			None if std::thread::panicking() => {
+				drop(phase);
+				drop(producer);
+			}
+			None => *phase = VideoPhase::Idle(producer),
+		}
 	}
 }
 
@@ -406,13 +528,20 @@ impl MoqVideoProducer {
 impl crate::producer::Child for MoqVideoProducer {
 	fn abort(&self, err: moq_net::Error) {
 		let _guard = crate::ffi::runtime().enter();
-		let producer = self
-			.inner
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.take();
-		if let Some(producer) = producer {
-			producer.abort(err);
+		let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		match std::mem::replace(&mut *phase, VideoPhase::Closed) {
+			VideoPhase::Idle(producer) => {
+				drop(phase);
+				producer.abort(err);
+			}
+			// The call in flight ends the track when it hands the producer back.
+			VideoPhase::Busy { reservation, .. } => {
+				*phase = VideoPhase::Busy {
+					abort: Some(err),
+					reservation,
+				}
+			}
+			VideoPhase::Closed => {}
 		}
 	}
 }
@@ -420,20 +549,21 @@ impl crate::producer::Child for MoqVideoProducer {
 impl Drop for MoqVideoProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::runtime().enter();
-		drop(
-			self.inner
-				.get_mut()
-				.unwrap_or_else(std::sync::PoisonError::into_inner)
-				.take(),
+		let phase = std::mem::replace(
+			self.phase.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner),
+			VideoPhase::Closed,
 		);
+		drop(phase);
 	}
 }
 
 #[uniffi::export]
 impl MoqVideoProducer {
 	/// A watch-only handle to whether this video track has subscribers.
+	///
+	/// Fails with `Busy` while another call is in flight.
 	pub fn demand(&self) -> Result<Arc<MoqTrackDemand>, MoqError> {
-		Ok(MoqTrackDemand::new(self.with(|producer| Ok(producer.demand()))?))
+		Ok(MoqTrackDemand::new(self.with(|producer| producer.demand())?))
 	}
 
 	/// Encode and publish one raw frame.
@@ -445,13 +575,16 @@ impl MoqVideoProducer {
 	///
 	/// Published against a [`MoqAllocator`], the encoder follows the bandwidth grant here,
 	/// before encoding, so it retunes between frames rather than mid-encode.
-	pub fn write(&self, frame: MoqVideoFrame) -> Result<(), MoqError> {
-		let _guard = crate::ffi::runtime().enter();
+	///
+	/// Fails with `Busy` while another call is in flight, so a source that outruns the
+	/// encoder drops the frame instead of queueing it.
+	pub async fn write(&self, frame: MoqVideoFrame) -> Result<(), MoqError> {
 		// A buffer that isn't one picture at the configured size is rejected here,
 		// by the surface constructors, rather than reinterpreted.
 		let surface = self.format.surface(self.size, frame.data)?;
 		let frame = moq_video::Frame::new(surface, frame.timestamp.try_into()?);
-		self.with(|producer| Ok(block_on(producer.write(frame))?))
+		let mut lease = self.lease()?;
+		crate::ffi::run(async move { lease.producer().write(frame).await }).await
 	}
 
 	/// Cut a new group at the next written frame.
@@ -470,8 +603,9 @@ impl MoqVideoProducer {
 	/// Fails when the selected encoder cannot force a keyframe (a V4L2 driver
 	/// without the control): nothing is queued, and groups keep falling at the
 	/// configured interval.
-	pub fn cut(&self) -> Result<(), MoqError> {
-		self.with(|producer| Ok(block_on(producer.cut())?))
+	pub async fn cut(&self) -> Result<(), MoqError> {
+		let mut lease = self.lease()?;
+		crate::ffi::run(async move { lease.producer().cut().await }).await
 	}
 
 	/// Retune the live encoder to `bitrate` bits per second, taking effect from
@@ -491,13 +625,15 @@ impl MoqVideoProducer {
 	/// openh264 cannot raise past its opening rate. That is not fatal: the encoder
 	/// keeps running at its current rate, so stop adapting rather than stop
 	/// publishing. An error saying the codec session ended means the encoder stopped.
-	pub fn set_bitrate(&self, bitrate: u64) -> Result<(), MoqError> {
-		let _guard = crate::ffi::runtime().enter();
-		self.with(|producer| {
-			Ok(block_on(
-				producer.set_bitrate(moq_net::bandwidth::Rate::from_bps(bitrate)),
-			)?)
+	pub async fn set_bitrate(&self, bitrate: u64) -> Result<(), MoqError> {
+		let mut lease = self.lease()?;
+		crate::ffi::run(async move {
+			lease
+				.producer()
+				.set_bitrate(moq_net::bandwidth::Rate::from_bps(bitrate))
+				.await
 		})
+		.await
 	}
 
 	/// This encoder's bandwidth reservation, if it was published against a
@@ -508,23 +644,29 @@ impl MoqVideoProducer {
 	/// instead, releasing the old claim, so read this again after [`write`](Self::write).
 	pub fn reservation(&self) -> Option<Arc<MoqReservation>> {
 		self.bandwidth.as_ref()?;
-		let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		Some(Arc::new(MoqReservation::borrowed(guard.as_ref()?.reservation())))
+		let phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let reservation = match &*phase {
+			VideoPhase::Idle(producer) => producer.reservation(),
+			VideoPhase::Busy { reservation, .. } => reservation,
+			VideoPhase::Closed => return None,
+		};
+		Some(Arc::new(MoqReservation::borrowed(reservation)))
 	}
 
 	/// Flush any frames the codec is still holding and finalize the track.
 	///
 	/// The broadcast keeps the finished track until it ends, so its finish still holds it.
-	pub fn finish(&self) -> Result<(), MoqError> {
-		let _guard = crate::ffi::runtime().enter();
-		// Held through the drain, so a racing broadcast close waits it out instead of
-		// missing a track that still publishes.
-		let mut inner = self.inner.lock().map_err(|_| panic_error())?;
-		let producer = inner.take().ok_or(MoqError::Closed)?;
-		// A failed drain already ended the track with an error, so readers see the failure
-		// rather than a truncated stream that looks complete.
-		self.children.keep(block_on(producer.finish())?);
-		Ok(())
+	pub async fn finish(&self) -> Result<(), MoqError> {
+		let mut lease = self.lease()?;
+		let children = self.children.clone();
+		crate::ffi::run(async move {
+			// A failed drain already ended the track with an error, so readers see the failure
+			// rather than a truncated stream that looks complete.
+			let finished = lease.take().finish().await?;
+			children.keep(finished);
+			Ok::<_, MoqError>(())
+		})
+		.await
 	}
 }
 
@@ -545,11 +687,11 @@ impl MoqVideoProducer {
 	/// the manual ceiling: it retunes the encoder and moves the reservation. Set
 	/// `options.lower` too for each rendition above the lowest of one source.
 	#[uniffi::constructor]
-	pub fn new(
+	pub async fn new(
 		catalog: &crate::media::MoqMediaCatalogProducer,
 		options: MoqVideoProducerOptions,
 	) -> Result<Arc<MoqVideoProducer>, MoqError> {
-		Self::open(catalog, None, options)
+		Self::open(catalog, None, options).await
 	}
 
 	/// Open a video track on the track a subscriber's `request` asks for, as [`new`](Self::new)
@@ -563,22 +705,21 @@ impl MoqVideoProducer {
 	/// must belong to the catalog's broadcast. A config this machine can't encode rejects the
 	/// request with `NotFound`.
 	#[uniffi::constructor]
-	pub fn requested(
+	pub async fn requested(
 		catalog: &crate::media::MoqMediaCatalogProducer,
 		request: Arc<crate::producer::MoqTrackRequest>,
 		options: MoqVideoProducerOptions,
 	) -> Result<Arc<MoqVideoProducer>, MoqError> {
-		Self::open(catalog, Some(request), options)
+		Self::open(catalog, Some(request), options).await
 	}
 }
 
 impl MoqVideoProducer {
-	fn open(
+	async fn open(
 		catalog: &crate::media::MoqMediaCatalogProducer,
 		request: Option<Arc<crate::producer::MoqTrackRequest>>,
 		options: MoqVideoProducerOptions,
 	) -> Result<Arc<MoqVideoProducer>, MoqError> {
-		let _guard = crate::ffi::runtime().enter();
 		let broadcast = catalog.broadcast()?;
 
 		let MoqVideoProducerOptions {
@@ -601,7 +742,7 @@ impl MoqVideoProducer {
 					reason: "a lower rendition needs a bandwidth allocator to follow".into(),
 				});
 			}
-			options.lower = Some(lower.with(|lower| Ok(lower.rung()))?);
+			options.lower = Some(lower.with(|lower| lower.rung())?);
 		}
 
 		// Out of the broadcast's lock, which the probe and the encoder open would hold for as
@@ -609,15 +750,16 @@ impl MoqVideoProducer {
 		let (target, catalog, children) = broadcast
 			.with_state(|state| Ok((state.broadcast.clone(), state.catalog.clone(), state.children.clone())))?;
 		let producer = match request {
-			None => block_on(moq_video::encode::Producer::new(&target, catalog, options))?,
-			Some(request) => request.answer_in(&children, |request| {
-				Ok(block_on(moq_video::encode::Producer::requested(
-					request, catalog, options,
-				))?)
-			})?,
+			None => crate::ffi::run(moq_video::encode::Producer::new(&target, catalog, options)).await?,
+			Some(request) => {
+				let (request, answering) = request.take_in(&children)?;
+				answering
+					.settle(crate::ffi::run(moq_video::encode::Producer::requested(request, catalog, options)).await)?
+			}
 		};
+		let _guard = crate::ffi::enter();
 		children.adopt(Arc::new(MoqVideoProducer {
-			inner: std::sync::Mutex::new(Some(producer)),
+			phase: std::sync::Mutex::new(VideoPhase::Idle(Box::new(producer))),
 			format: input.format.0,
 			size,
 			bandwidth,
@@ -1053,8 +1195,8 @@ mod finish_tests {
 	/// The codec-only encoder every wrapper exposes (`moq.video.Encoder` and
 	/// friends): a keyframe opens the stream, `cut` forces the next one, and
 	/// `flush` readies the tail without closing it.
-	#[test]
-	fn encoder_emits_keyframes_where_asked() {
+	#[tokio::test]
+	async fn encoder_emits_keyframes_where_asked() {
 		let (width, height) = (64u32, 48u32);
 		let encoder = MoqVideoEncoder::new(
 			MoqVideoEncoderInput {
@@ -1073,6 +1215,7 @@ mod finish_tests {
 				kind: MoqVideoEncoderKind::Software,
 			},
 		)
+		.await
 		.unwrap();
 		// NTSC frame times, which no microsecond count holds exactly.
 		let ntsc = |i: u64| MoqTimestamp {
@@ -1091,15 +1234,15 @@ mod finish_tests {
 			}
 		};
 		for i in 0..3 {
-			encoder.encode(picture(i)).unwrap();
+			encoder.encode(picture(i)).await.unwrap();
 			receive(&mut packets);
 		}
-		encoder.flush().unwrap();
+		encoder.flush().await.unwrap();
 		receive(&mut packets);
-		encoder.set_bitrate(250_000).unwrap();
-		encoder.cut().unwrap();
-		encoder.encode(picture(3)).unwrap();
-		encoder.flush().unwrap();
+		encoder.set_bitrate(250_000).await.unwrap();
+		encoder.cut().await.unwrap();
+		encoder.encode(picture(3)).await.unwrap();
+		encoder.flush().await.unwrap();
 		receive(&mut packets);
 
 		let keyframes: Vec<MoqTimestamp> = packets.iter().filter(|p| p.keyframe).map(|p| p.timestamp).collect();
@@ -1141,7 +1284,7 @@ mod rung_tests {
 		high: Arc<MoqVideoProducer>,
 	}
 
-	fn ladder() -> Ladder {
+	async fn ladder() -> Ladder {
 		let estimate = moq_net::bandwidth::Producer::new();
 		let bandwidth = Arc::new(MoqAllocator::new(moq_net::bandwidth::Allocator::new(
 			estimate.consume(),
@@ -1160,8 +1303,8 @@ mod rung_tests {
 				},
 			)
 		};
-		let low = publish("low", 500_000, None).unwrap();
-		let high = publish("high", 2_000_000, Some(low.clone())).unwrap();
+		let low = publish("low", 500_000, None).await.unwrap();
+		let high = publish("high", 2_000_000, Some(low.clone())).await.unwrap();
 		Ladder { broadcast, low, high }
 	}
 
@@ -1178,7 +1321,7 @@ mod rung_tests {
 	/// A rung sits one priority below its lower rendition, so the allocator fills that first.
 	#[tokio::test]
 	async fn a_rung_takes_the_priority_below_its_lower() {
-		let ladder = ladder();
+		let ladder = ladder().await;
 		assert_eq!(priority(&ladder.broadcast, "low").await, hang::catalog::PRIORITY.video);
 		assert_eq!(
 			priority(&ladder.broadcast, "high").await,
@@ -1189,7 +1332,7 @@ mod rung_tests {
 	/// A rung needs an allocator to follow and a ceiling above its lower rendition's.
 	#[tokio::test]
 	async fn a_rung_without_a_band_or_a_grant_is_refused() {
-		let ladder = ladder();
+		let ladder = ladder().await;
 		let catalog = crate::media::MoqMediaCatalogProducer::new(ladder.broadcast.clone()).unwrap();
 		let below = MoqVideoProducer::new(
 			&catalog,
@@ -1201,7 +1344,7 @@ mod rung_tests {
 				lower: Some(ladder.low.clone()),
 			},
 		);
-		assert!(below.is_err());
+		assert!(below.await.is_err());
 		let ungranted = MoqVideoProducer::new(
 			&catalog,
 			MoqVideoProducerOptions {
@@ -1212,11 +1355,56 @@ mod rung_tests {
 				lower: Some(ladder.high.clone()),
 			},
 		);
-		assert!(ungranted.is_err());
+		assert!(ungranted.await.is_err());
 		let names = ladder
 			.broadcast
 			.with_state(|state| Ok(state.catalog.snapshot().video.renditions.len()))
 			.unwrap();
 		assert_eq!(names, 2, "a refused rung advertised a track");
+	}
+
+	fn picture() -> MoqVideoFrame {
+		MoqVideoFrame {
+			timestamp: MoqTimestamp {
+				value: 0,
+				scale: Some(1_000_000),
+			},
+			data: vec![0x80; 320 * 240 * 3 / 2],
+		}
+	}
+
+	/// A call while another holds the producer fails with `Busy` rather than queueing a frame,
+	/// and the producer serves the next call once the first hands it back.
+	#[tokio::test]
+	async fn one_call_at_a_time() {
+		let ladder = ladder().await;
+		let held = ladder.low.lease().unwrap();
+		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Busy)));
+		assert!(matches!(ladder.low.cut().await, Err(MoqError::Busy)));
+		assert!(matches!(ladder.low.demand(), Err(MoqError::Busy)));
+		assert!(ladder.low.reservation().is_some(), "the claim reads through a call");
+		drop(held);
+		ladder.low.write(picture()).await.unwrap();
+	}
+
+	/// A broadcast close during a call ends the track once the call hands the producer back.
+	#[tokio::test]
+	async fn a_close_during_a_call_lands_after_it() {
+		let ladder = ladder().await;
+		let held = ladder.low.lease().unwrap();
+		crate::producer::Child::abort(&*ladder.low, moq_net::Error::Unroutable);
+		drop(held);
+		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Closed)));
+	}
+
+	/// A codec-only encoder takes one call at a time too.
+	#[tokio::test]
+	async fn encoder_takes_one_call_at_a_time() {
+		let encoder = MoqVideoEncoder::new(input(), output(500_000)).await.unwrap();
+		let held = encoder.lease().unwrap();
+		assert!(matches!(encoder.encode(picture()).await, Err(MoqError::Busy)));
+		assert!(matches!(encoder.receive(), Err(MoqError::Busy)));
+		drop(held);
+		encoder.encode(picture()).await.unwrap();
 	}
 }

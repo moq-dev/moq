@@ -510,16 +510,22 @@ impl MoqBroadcastRequests {
 	/// [`crate::media::MoqMediaTrackProducer::audio`], or reject it with
 	/// [`MoqTrackRequest::reject`]. The requesting subscriber stays pending until then.
 	///
-	/// Returns an error once the broadcast is closed or aborted.
-	pub async fn requested_track(&self) -> Result<Arc<MoqTrackRequest>, MoqError> {
+	/// Returns `None` once the broadcast closes, and an error if it fails.
+	pub async fn requested_track(&self) -> Result<Option<Arc<MoqTrackRequest>>, MoqError> {
 		// Hand back the un-accepted request, mirroring `moq_net::broadcast::Requests`: the caller
 		// accepts it (raw, at a chosen timescale) or publishes media onto it (importer accepts).
 		// The subscriber's subscribe stays pending until then.
 		let request = self
 			.reads
-			.wait(|inner, waiter| Poll::Ready(Ok(ready!(inner.requests.poll_requested_track(waiter))?)))
+			.wait(|inner, waiter| {
+				Poll::Ready(match ready!(inner.requests.poll_requested_track(waiter)) {
+					Ok(request) => Ok(Some(request)),
+					Err(moq_net::Error::Closed) => Ok(None),
+					Err(err) => Err(err.into()),
+				})
+			})
 			.await?;
-		Ok(Arc::new(MoqTrackRequest::new(request, self.children.clone())))
+		Ok(request.map(|request| Arc::new(MoqTrackRequest::new(request, self.children.clone()))))
 	}
 
 	/// Create an on-demand handler for datagram tracks.
@@ -554,12 +560,23 @@ impl MoqTrackRequests {
 	///
 	/// Cached groups are served without reaching this method. A reader's time start that no
 	/// cached group places asks for the group starting at that time, as any other.
-	pub async fn requested_fill(&self) -> Result<Arc<MoqFill>, MoqError> {
+	///
+	/// Returns `None` once every producer of the track is gone, and the abort's error if the
+	/// track was aborted.
+	pub async fn requested_fill(&self) -> Result<Option<Arc<MoqFill>>, MoqError> {
 		let fill = self
 			.reads
-			.wait(|requests, waiter| requests.poll_requested_fill(waiter).map_err(Into::into))
+			.wait(|requests, waiter| {
+				Poll::Ready(match ready!(requests.poll_requested_fill(waiter)) {
+					Ok(fill) => Ok(Some(fill)),
+					// moq-net reports a track whose producers all left without an abort as
+					// `Dropped`: no fill can be asked of it any more.
+					Err(moq_net::Error::Dropped) => Ok(None),
+					Err(err) => Err(err.into()),
+				})
+			})
 			.await?;
-		Ok(Arc::new(MoqFill::new(fill)))
+		Ok(fill.map(|fill| Arc::new(MoqFill::new(fill))))
 	}
 
 	/// Cancel all current and future `requested_fill()` calls.
@@ -702,12 +719,27 @@ impl MoqTrackRequest {
 		children: &Children,
 		f: impl FnOnce(moq_net::track::Request) -> Result<R, MoqError>,
 	) -> Result<R, MoqError> {
+		let (request, answering) = self.take_in(children)?;
+		answering.settle(f(request))
+	}
+
+	/// [`answer_in`](Self::answer_in) for an answer that awaits, settled through the returned guard.
+	pub(crate) fn take_in(
+		&self,
+		children: &Children,
+	) -> Result<
+		(
+			moq_net::track::Request,
+			crate::ffi::Answering<'_, moq_net::track::Request>,
+		),
+		MoqError,
+	> {
 		if !self.children.same(children) {
 			return Err(MoqError::Codec {
 				reason: "the request belongs to another broadcast".into(),
 			});
 		}
-		self.answer(f)
+		self.inner.take()
 	}
 }
 
