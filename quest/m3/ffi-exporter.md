@@ -93,8 +93,10 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   rust2's [release template](https://github.com/kixel-ai/rust2/blob/main/ffi/release/README.md)):
   moq-ffi's wheels and XCFramework come from rust2's shared `bindings.yml`
   builder, published by the `release.yml` that
-  `package.py init --manifest-path rs/moq-ffi/Cargo.toml --swift-mirror moq-dev/moq-swift-ffi`
-  writes at the rust2 commit moq pins, plus `features: openh264`. It publishes
+  `package.py init --manifest-path rs/moq-ffi/Cargo.toml --swift-mirror moq-dev/moq-swift-ffi --maven-group dev.moq`
+  writes at the rust2 commit moq pins, plus `features: openh264` (replacing the
+  generated Maven Central publish job with the `maven.moq.dev` B2 publish path
+  below). It publishes
   on the `moq-ffi-v*` tags moq already cuts. Register it as `moq-ffi`'s PyPI
   trusted publisher in place of `release-py-ffi.yml`, then delete
   `release-py-ffi.yml`, `release-swift-ffi.yml`,
@@ -175,10 +177,20 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   (shrinking `moq-ffi`'s AAR from 152.7 MB to 45.9 MB) and emits an
   `android-symbols` output plus a `<name>-android-symbols` artifact
   (`<crate>-<version>-android-symbols.zip`, with matching GNU build IDs).
-  `package.py init`'s `release.yml` template downloads that ZIP when
+  `package.py init`'s `release.yml` template (generated with
+  `--maven-group dev.moq`, which enables `bindings.yml`'s `maven` and
+  `android-symbols` outputs) downloads that ZIP when
   `android-symbols == 'true'`, attests it (provenance and Kotlin SBOM), and
   uploads it to the GitHub Release, with Maven publishing waiting on
   `github-release` so the stripped AAR ships only once its symbols are public.
+  - **Android API 26 floor:** `rust2`'s Kotlin/Android builder currently links
+    and generates the AAR manifest for API 24, whereas `moq-ffi`'s enabled
+    MediaCodec path (`rs/moq-video`) calls API 26 entry points such as
+    `AMediaCodec_setParameters`, matching `minSdk = 26` in
+    `kt/moq-ffi/build.gradle.kts` and `kt/moq/build.gradle.kts`. Preserve
+    Android API 26 for both the native NDK link and the AAR manifest (carrying
+    the API 26 floor into `rust2`'s Android builder, matching the Dart Android
+    floor above).
   - Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ fold `kixel-ai/rust2#1104`
     here rather than adding a separate `release.yml` sync quest, since `moq`
     has no `release.yml` or `rust2` pin until this switch lands and
@@ -191,11 +203,20 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     waiting on `github-release` so `android-symbols.zip` is public before the
     stripped AAR publishes (rejected: returning to Maven Central via `rust2`'s
     template, which still exceeds Central's 78 MB monthly quota past one
-    release a month even at 45.9 MB; deferring the choice). Consume
-    `bindings.yml`'s `<crate>-maven` artifact for `maven.moq.dev` (either via a
-    custom/B2 publish target in `rust2`'s template or a workflow job publishing
-    `<crate>-maven` after `github-release`) while `release.yml` hosts and
-    attests `android-symbols.zip` on the GitHub Release.
+    release a month even at 45.9 MB; deferring the choice).
+  - **Routing Kotlin publication to `maven.moq.dev`:** pass
+    `--maven-group dev.moq` to `package.py init` so `bindings.yml` builds
+    `<crate>-maven` and `<crate>-android-symbols`, and replace the generated
+    Maven Central publish job (which would otherwise push to Central) with a
+    two-stage B2 publish path (or add a custom/B2 publish mode to `rust2`'s
+    template so `release.yml` stays a clean `package.py init` re-init). Because
+    `rust2`'s `<crate>-maven` artifact carries checksums
+    without detached `.asc` PGP signatures and `infra/maven/upload.py` rejects
+    unsigned files (and refuses mismatched signatures on retry), sign and stage
+    `<crate>-maven` once into a signed staging artifact before the B2 upload
+    job, and have the upload job wait on `github-release` so retries reuse the
+    same signed files and the stripped AAR publishes only once
+    `android-symbols.zip` is live.
 - Zero-default durations (Decided 2026-11-03 (maintainer, follow-up planning after the 2026-11-03 /quest-afk and /quest-complete runs), from
   [moq-dev/moq#7697](https://github.com/moq-dev/moq/pull/7697)): the
   exporter gives generated duration fields a zero default, so a bare C++
