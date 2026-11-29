@@ -42437,7 +42437,7 @@ mod test {
 		producer.request_start(None).unwrap();
 		let mut reader = open(producer.subscribe(join));
 		for key in 10..13 {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group.write_frame(Timestamp::unscaled(key), &b"x"[..]).unwrap();
 			group.finish().unwrap();
 		}
