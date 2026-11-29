@@ -144,7 +144,8 @@ if (androidEnabled) {
         namespace = "dev.moq"
         compileSdk = 35
         defaultConfig {
-            minSdk = 24
+            // dev.moq:moq-ffi's floor: its MediaCodec video codec needs API 26.
+            minSdk = 26
         }
         compileOptions {
             sourceCompatibility = JavaVersion.VERSION_17

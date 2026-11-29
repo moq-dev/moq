@@ -570,19 +570,25 @@ mod tests {
 		assert_eq!(decoder.name(), expect_name);
 
 		let mut decoded = Vec::new();
+		let mut decode = |encoded: crate::encode::Encoded| {
+			decoded.extend(
+				decoder
+					.decode_all(encoded.payload, encoded.timestamp, encoded.keyframe)
+					.unwrap(),
+			);
+		};
 		for i in 0..10u64 {
-			let keyframe = i == 0;
-			if keyframe {
+			if i == 0 {
 				encoder.cut().unwrap();
 			}
 			// Distinct, spread-apart timestamps so a round-tripped value is unambiguous.
 			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
-				decoded.extend(
-					decoder
-						.decode_all(encoded.payload, encoded.timestamp, keyframe)
-						.unwrap(),
-				);
+				decode(encoded);
 			}
+		}
+		// A pipelined encoder (MediaCodec) still holds the last frames.
+		for encoded in encoder.flush_all().unwrap() {
+			decode(encoded);
 		}
 		decoded.extend(decoder.flush_all().unwrap());
 
@@ -1260,6 +1266,35 @@ mod tests {
 		)
 		.expect("videotoolbox decoder");
 		round_trip(h264_software_encoder(gray_size()), decoder, "videotoolbox");
+	}
+
+	/// With the OpenH264 fallback compiled in beside the platform's hardware
+	/// codec, automatic selection opens the hardware one to encode and to decode.
+	#[cfg(all(feature = "openh264", any(apple, all(target_os = "android", feature = "mediacodec"))))]
+	#[cfg_attr(
+		target_os = "android",
+		ignore = "needs an Android device or emulator: just rs android-test"
+	)]
+	#[test]
+	fn auto_prefers_hardware_over_openh264() {
+		let hardware = if cfg!(target_os = "android") {
+			"mediacodec"
+		} else {
+			"videotoolbox"
+		};
+		// The fallback opens here, so passing it over below is selection's choice.
+		assert_eq!(h264_software_encoder(gray_size()).name(), "openh264");
+
+		let size = gray_size();
+		let encoder = Encoder::new(&EncodeConfig::new(
+			size.width,
+			size.height,
+			crate::FrameRate::new(30, 1).unwrap(),
+		))
+		.expect("an automatic encoder");
+		assert_eq!(encoder.name(), hardware);
+		let decoder = backend::open(&Codec::H264.into(), &super::Config::new()).expect("an automatic decoder");
+		round_trip(encoder, decoder, hardware);
 	}
 
 	/// Encode `count` gray frames and decode them, returning the decoded pictures.

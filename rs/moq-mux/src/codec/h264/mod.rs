@@ -178,6 +178,10 @@ impl Sps {
 		}
 		let sps = read_sps(nal).ok_or(Error::SpsParse)?;
 		let (coded_width, coded_height) = sps.pixel_dimensions().map_err(|_| Error::SpsParse)?;
+		// A crop that removes the whole picture leaves nothing to decode.
+		if coded_width == 0 || coded_height == 0 {
+			return Err(Error::SpsParse);
+		}
 		Ok(Self {
 			profile: sps.profile_idc.into(),
 			// constraint_set0..5_flag; the two reserved bits after them stay clear.
@@ -423,14 +427,9 @@ impl Avcc {
 		let pps = record.picture_parameter_sets.into_iter().map(Bytes::from).collect();
 
 		// Resolution from the first parseable SPS.
-		let (mut coded_width, mut coded_height) = (None, None);
-		if let Some(first) = sps.first()
-			&& first.len() > 1
-			&& let Ok(parsed) = Sps::parse(first)
-		{
-			coded_width = Some(parsed.coded_width);
-			coded_height = Some(parsed.coded_height);
-		}
+		let parsed = sps.iter().find_map(|nal| Sps::parse(nal).ok());
+		let coded_width = parsed.as_ref().map(|sps| sps.coded_width);
+		let coded_height = parsed.as_ref().map(|sps| sps.coded_height);
 
 		Ok(Self {
 			profile: record.avc_profile_indication,

@@ -25,7 +25,7 @@ Decided 2026-11-29 (maintainer, `/quest-plan`):
 - ✅ Self-host a static Maven repository (rejected: staying on Maven Central
   and asking Sonatype to raise `dev.moq`'s 78 MB and 7-release monthly
   limits, which refused 0.4.28 and which a 0.22 release, about 84 MB even
-  after [ffi-size](/quest/m2/ffi-size.md), would exceed again).
+  after `ffi-size`, would exceed again).
 - ✅ Backblaze B2 (rejected: Cloudflare R2, as go.moq.dev uses), since Kixel
   has Backblaze credits, and the mbx and Nix caches already use B2.
 - ✅ Stop publishing to Maven Central (rejected: a monthly Central mirror
@@ -83,7 +83,3 @@ Guidance, the implementer's to settle:
 
 Public API: none. Packaging: breaking for Kotlin consumers, who add the
 repository line; say so in the PR's Impact.
-
-## Related
-
-- [Shrink moq-ffi's native libraries](/quest/m2/ffi-size.md) - smaller downloads; no longer a cut gate, since this quest removes the publishing limit it served
