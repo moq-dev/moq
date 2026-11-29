@@ -54,8 +54,16 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stor
 	let entries: Vec<_> = store.inner().list(Some(dir)).try_collect().await?;
 
 	// Every key read here comes from the listing: a store may refuse, rather than report missing,
-	// a GET of a key it does not hold.
-	let mut info = None;
+	// a GET of a key it does not hold. `.info` is decoded first, so an archive in another format
+	// version is refused as such, whatever its other keys look like. The producer writes it before
+	// anything else of its track.
+	let info_path = crate::path::push(dir, layout::TRACK_INFO)?;
+	if !entries.iter().any(|entry| entry.location == info_path) {
+		return Err(Error::NotFound(info_path.to_string()));
+	}
+	let info = Info::decode(&store.inner().get(&info_path).await?.bytes().await?)?;
+	let timed = info.timescale.is_some();
+
 	let mut objects: Vec<(Start, Path)> = Vec::new();
 	let mut end = None;
 	for entry in entries {
@@ -68,16 +76,11 @@ async fn load_track<S: ObjectStore>(store: &Store<S>, dir: &Path) -> Result<Stor
 			.filename()
 			.ok_or_else(|| Error::Path(entry.location.to_string()))?;
 		match Name::parse(filename)? {
-			Name::Info => info = Some(Info::decode(&store.inner().get(&entry.location).await?.bytes().await?)?),
+			Name::Info => {}
 			Name::End => end = Some(End::decode(&store.inner().get(&entry.location).await?.bytes().await?)?),
 			Name::Object(start) => objects.push((start, entry.location)),
 		}
 	}
-	// The producer writes `.info` before anything else of its track.
-	let Some(info) = info else {
-		return Err(Error::NotFound(crate::path::push(dir, layout::TRACK_INFO)?.to_string()));
-	};
-	let timed = info.timescale.is_some();
 	objects.sort();
 
 	let next = match objects.last() {

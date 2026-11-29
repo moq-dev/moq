@@ -65,8 +65,10 @@ pub struct Config {
 	///
 	/// For stores without conditional create, such as Backblaze B2, which refuses
 	/// `If-None-Match: *`. The promise covers every other process, including an earlier run on the
-	/// same prefix, which must have fully stopped: a second writer is then not detected as
-	/// [`Error::Conflict`], and may silently replace objects. Off by default.
+	/// same prefix: every PUT it issued must have settled, so use a fresh prefix when one's outcome
+	/// is unknown. It also needs a store that keeps keys differing only in case apart. A second
+	/// writer is then not detected as [`Error::Conflict`], and may silently replace objects. Off by
+	/// default.
 	pub exclusive: bool,
 }
 
