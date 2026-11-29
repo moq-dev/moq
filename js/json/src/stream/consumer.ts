@@ -82,14 +82,18 @@ export class Consumer<T> {
 		if (this.#reading) throw new Error("multiple calls to next not supported");
 		this.#reading = true;
 		return this.#read()
-			.catch((err: unknown) => {
-				// A read the close interrupted ends quietly, even if the track failed meanwhile.
-				if (this.#closed) return undefined;
-				throw err;
-			})
 			.finally(() => {
 				this.#reading = false;
-			});
+			})
+			.then(
+				// A read the close interrupted ends quietly, even with a record in hand or a failed
+				// track, so this check settles last.
+				(record) => (this.#closed ? undefined : record),
+				(err: unknown) => {
+					if (this.#closed) return undefined;
+					throw err;
+				},
+			);
 	}
 
 	async #read(): Promise<Timed<T> | undefined> {

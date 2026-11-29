@@ -298,3 +298,16 @@ test("closing a consumer after the track fails still ends a pending read", async
 	consumer.close();
 	expect(await next).toBeUndefined();
 });
+
+test("closing a consumer while a buffered record is in flight ends the read", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	producer.append({ n: 0 }, key());
+	producer.append({ n: 1 }, key());
+	expect((await consumer.next())?.value).toEqual({ n: 0 });
+	const next = consumer.next();
+	// Lands after the record is decoded but before the read settles.
+	queueMicrotask(() => consumer.close());
+	expect(await next).toBeUndefined();
+});

@@ -411,10 +411,9 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 	#[cfg(feature = "async")]
 	pub async fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Result<super::Consumer<E>> {
 		let track = broadcast.track(Catalog::DEFAULT_NAME)?;
-		// The consumer subscribes on creation, so the track's info resolves on that subscription
-		// instead of costing a separate round trip.
-		let consumer = super::Consumer::new(track.clone(), std::time::Duration::ZERO);
-		track.info().await?;
+		// Resolved on the consumer's own subscription, so a refusal fails here with no extra request.
+		let mut consumer = super::Consumer::new(track, std::time::Duration::ZERO);
+		consumer.info().await?;
 		Ok(consumer)
 	}
 
