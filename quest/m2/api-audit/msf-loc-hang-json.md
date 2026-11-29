@@ -10,6 +10,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit):
 
 - ✅ Fix `moq-loc` APIs in `m2`, including changing `rs/moq-loc` `encode` to take `&Frame` and making `@moq/loc` pure wire `encode`/`decode` with the hang adapter moved to `@moq/hang` (rejected: keeping `@moq/loc`'s stateful `Format` class; bugfixes only).
 - ✅ Take all `hang`, `@moq/hang`, and `moq-archive` breaking API cleanups in `m2` (rejected: deferring `moq-archive` or `CatalogExt` to `m3`).
+- Decided 2026-11-29 (maintainer, `/quest-plan` relitigation of [moq-dev/moq#9924](https://github.com/moq-dev/moq/pull/9924)): ✅ Keep `hang::Catalog::subscribe` `async` and make it await `SUBSCRIBE_OK` (`track.info().await?`, mirroring `moq_mux::catalog::Consumer::new` and `moq_net::track::Consumer::subscribe`) so a refused or missing catalog fails at subscribe time (reversing the 2026-11-28 plan item to make it sync; rejected: sync `Catalog::subscribe`).
 - ✅ Take all Rust and JS `moq-json` API and parity fixes in `m2` (rejected: splitting additive parity to `m3`; Drop).
 - Additive and non-breaking fixes (`moq_msf::Catalog::serialize` runtime error, `js/msf` `generatedAt`/`isComplete`/`DEFAULT_NAME` and `jitter`/`delay` validation, `js/loc` `BigInt` overflow, `hang::health` `Deserialize`, `Projection`/`AudioConfig` serialize checks, `moq-archive` `NotFound` handling, `moq-json` lock-poisoning consistency) live in [api-audit-rust-and-ffi-fixes](/quest/m3/api-audit-rust-and-ffi-fixes.md) and [api-audit-js-fixes](/quest/m3/api-audit-js-fixes.md) in `m3`.
 
@@ -19,7 +20,7 @@ Changes:
    - Change `rs/moq-loc::encode` to take `&Frame` (supporting `timescale`), symmetric with `decode`.
    - Reshape `@moq/loc` into pure wire `encode` / `decode` matching `rs/moq-loc`, and move the stateful `@moq/hang` `Format` adapter into `js/hang/src/container/loc.ts`.
 2. **`hang` / `@moq/hang` (`rs/hang/`, `rs/moq-mux/src/catalog/hang/`, `js/hang/`):**
-   - Remove unneeded `async` from `hang::Catalog::subscribe`.
+   - Keep `hang::Catalog::subscribe` `async` and make it await `track.info().await?` (`SUBSCRIBE_OK`) before returning `Consumer`, so a refused or missing catalog track fails on subscribe rather than on the first `next()`.
    - Replace the `u64::MAX` / `2 ** 64` saturation sentinel in `health::bitrate()` (`rs/hang/src/health.rs`, `js/hang/src/health.ts`) with `Option<u64>` / `number | undefined`.
    - Make `hang::catalog::Clock::wall` private (validated via constructor/setter).
    - Move `CatalogExt` and `Extra` (and reserved-key checks) from `moq-mux` into `hang` so `moq-mux` stops duplicating `hang`'s reserved keys.
