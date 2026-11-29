@@ -59,7 +59,7 @@ custom loader), and per-platform classifiers (Central counts every file).
 The first two save about 7 MB, leaving a Kotlin release at about 84 MB; the
 third, if approved, brings it to about 79 MB. Either way it stays over Maven
 Central's 78 MB monthly default, so the `0.22.0` cut still needs the higher
-limit [kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md) asks Sonatype for;
+limit [kt-ffi-maven-0428](/quest/m0/kt-maven-b2.md) asks Sonatype for;
 these reductions buy headroom under it and a smaller download for every SDK,
 and the cut does not wait on the `moq-transport` decision.
 
@@ -71,4 +71,4 @@ and the cut does not wait on the `moq-transport` decision.
 
 ## Related
 
-- [Kotlin moq-ffi releases fit Maven Central's publishing limits](/quest/m0/kt-ffi-maven-0428.md) - the monthly limit these reductions help fit
+- [Kotlin publishes to maven.moq.dev on Backblaze B2](/quest/m0/kt-maven-b2.md) - replaces Maven Central, so no publishing limit applies
