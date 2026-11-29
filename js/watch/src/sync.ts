@@ -398,6 +398,12 @@ export class Clock {
 		return position === undefined ? undefined : Duration.millis(Math.max(0, position));
 	}
 
+	// What a step of `position()` follows: the group's playhead while in step with one, which a move
+	// of the reference leaves alone, else the reference.
+	anchor(): number | undefined {
+		return this.lock ?? this.out.reference.peek();
+	}
+
 	// The media time due now in milliseconds, negative before media zero's turn.
 	position(): number | undefined {
 		if (!this.playing.peek()) return undefined;
@@ -862,6 +868,15 @@ export class Sync {
 	 */
 	position(): number | undefined {
 		return this.#clock.position();
+	}
+
+	/**
+	 * What a step of {@link Sync.position} follows, in milliseconds: the group's playhead while in step
+	 * with one, else the reference. A move of it steps the position by as much the other way.
+	 * @internal
+	 */
+	anchor(): number | undefined {
+		return this.#clock.anchor();
 	}
 
 	/** Stop and release everything this holds. */

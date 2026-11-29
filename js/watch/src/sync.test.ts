@@ -1385,6 +1385,36 @@ describe("group", () => {
 		}
 	});
 
+	it("steps neither its anchor nor its position when a joined member's reference moves", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5100));
+		await flush();
+		await clock.advance(Duration.millis(50));
+		const anchor = a.sync.anchor();
+		const position = a.sync.position();
+		expect(anchor).toBeDefined();
+
+		// A frame 70ms sooner than any before moves A's reference, not the group's playhead, so the
+		// audio ring reading the clock sees no step.
+		a.video.received(Duration.millis(1100), at(5030));
+		expect(a.sync.out.reference.peek()).toBe(3930);
+		expect(a.sync.anchor()).toBe(anchor);
+		expect(a.sync.position()).toBe(position);
+
+		// Alone, the anchor is the reference, and the position steps the other way with it.
+		const solo = new Sync();
+		const track = solo.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		track.received(Duration.millis(1000), at(5050));
+		expect(solo.anchor()).toBe(solo.out.reference.peek());
+
+		for (const sync of [a.sync, b.sync, solo, group]) sync.close();
+	});
+
 	it("never takes a member back past the cap", async () => {
 		const cap = new Signal(Duration.millis(500));
 		const group = new Sync({ cap });
