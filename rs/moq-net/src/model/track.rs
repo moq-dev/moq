@@ -15238,7 +15238,8 @@ impl Subscriber {
 					}
 					Poll::Ready(Ok(None)) => return Poll::Ready(Ok(newest.take())),
 					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-					Poll::Pending => return newest.take().map_or(Poll::Pending, |newest| Poll::Ready(Ok(Some(newest)))),
+					Poll::Pending if newest.is_some() => return Poll::Ready(Ok(newest.take())),
+					Poll::Pending => return Poll::Pending,
 				}
 			}
 		})
