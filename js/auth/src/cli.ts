@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import { closeSync, fchmodSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { closeSync, fchmodSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { wall } from "@moq/clock";
 import { Command, Option } from "commander";
 import { base64url } from "jose";
@@ -146,13 +146,30 @@ function randomKid(): string {
 /** Whether two output paths reach the same place: both stdout, or one file however spelled. */
 function sameDestination(a: string, b: string): boolean {
 	if (a === "-" || b === "-") return a === b;
-	if (resolve(a) === resolve(b)) return true;
 	try {
+		// Hard links share one file under two names.
 		const [x, y] = [statSync(a), statSync(b)];
 		return x.dev === y.dev && x.ino === y.ino;
 	} catch {
-		// A path that does not exist yet is a new file, distinct from the other.
-		return false;
+		const [x, y] = [realDestination(a), realDestination(b)];
+		return x !== undefined && x === y;
+	}
+}
+
+/**
+ * The path a write to `path` lands on, with symlinks resolved, even for a file that does not
+ * exist yet: its directory's real path joined with its name.
+ */
+function realDestination(path: string): string | undefined {
+	try {
+		return realpathSync(path);
+	} catch {
+		try {
+			const absolute = resolve(path);
+			return join(realpathSync(dirname(absolute)), basename(absolute));
+		} catch {
+			return undefined;
+		}
 	}
 }
 

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -145,10 +145,13 @@ describe("output", () => {
 
 		// Both keys in one place would leave the private key where the public one is published.
 		const shared = join(dir, "shared.jwk");
+		const alias = join(dir, "alias");
+		if (process.platform !== "win32") symlinkSync(dir, alias);
 		for (const args of [
 			["--public", "-"],
 			["--out", shared, "--public", shared],
 			["--out", shared, "--public", join(dir, ".", "shared.jwk")],
+			...(process.platform !== "win32" ? [["--out", shared, "--public", join(alias, "shared.jwk")]] : []),
 		]) {
 			const both = Bun.spawnSync(["bun", CLI, "generate", "--algorithm", "ES256", ...args]);
 			expect(both.exitCode, args.join(" ")).not.toBe(0);

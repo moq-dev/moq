@@ -815,11 +815,25 @@ fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
 	if is_dash(a) || is_dash(b) {
 		return is_dash(a) && is_dash(b);
 	}
-	if std::path::absolute(a).ok() == std::path::absolute(b).ok() {
-		return true;
+	#[cfg(unix)]
+	{
+		// Hard links share one file under two names.
+		use std::os::unix::fs::MetadataExt;
+		if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+			return a.dev() == b.dev() && a.ino() == b.ino();
+		}
 	}
-	// A path that does not exist yet is a new file, distinct from the other.
-	matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+	matches!((real_destination(a), real_destination(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// The path a write to `path` lands on, with symlinks resolved, even for a file that does not
+/// exist yet: its directory's real path joined with its name.
+fn real_destination(path: &std::path::Path) -> Option<PathBuf> {
+	if let Ok(real) = path.canonicalize() {
+		return Some(real);
+	}
+	let path = std::path::absolute(path).ok()?;
+	Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
 }
 
 fn write_key(key: &moq_auth::Key, path: &std::path::Path) -> anyhow::Result<()> {
@@ -1390,17 +1404,30 @@ link = "none"
 		let dir = tempfile::tempdir().unwrap();
 		let file = dir.path().join("key.jwk");
 		let file = file.to_str().unwrap();
+		// The same new file through a symlinked directory.
+		#[cfg(unix)]
+		let alias = {
+			let alias = dir.path().join("alias");
+			std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+			alias
+		};
+		#[cfg(not(unix))]
+		let alias = dir.path().to_path_buf();
+		let aliased = alias.join("key.jwk");
+		let aliased = aliased.to_str().unwrap();
 		let dir = dir.path().to_str().unwrap();
 		for args in [
 			&["--public", "-"][..],
 			&["--out", file, "--public", file],
+			&["--out", file, "--public", aliased],
 			&["--out-dir", dir, "--public-dir", dir],
 		] {
 			let argv = [&["moq", "auth", "generate", "--algorithm", "ES256"][..], args].concat();
 			let err = run(&argv).await.unwrap_err();
 			assert!(err.to_string().contains("same destination"), "{args:?}: {err}");
 		}
-		assert!(std::fs::read_dir(dir).unwrap().next().is_none(), "a key was written");
+		let written = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name());
+		assert!(written.filter(|name| name != "alias").count() == 0, "a key was written");
 	}
 
 	#[tokio::test]
