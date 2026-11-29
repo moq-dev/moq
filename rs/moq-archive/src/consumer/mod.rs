@@ -16,7 +16,8 @@
 //! the ones that listing found, and a read that finds an object gone lists the whole track at
 //! once, so a reader attached to a pruned archive indexes about what the store retains. Once the
 //! prefix holds `.end`, each track ends as recorded and refreshing stops. Without it the archive
-//! stays live, which is also how one whose producer stopped early reads.
+//! stays live, which is also how one whose producer stopped early, or whose publisher went offline
+//! without finishing its tracks, reads.
 //!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Producer) -> moq_archive::Result<()> {
