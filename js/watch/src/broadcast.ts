@@ -3,15 +3,7 @@ import * as Json from "@moq/json";
 import * as Msf from "@moq/msf";
 import type * as Moq from "@moq/net";
 import { Error as NetError, Path, Track } from "@moq/net";
-import {
-	Derived,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	type Readonlys,
-	Signal,
-} from "@moq/signals";
+import { Derived, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 
 import { toHang } from "./msf";
 
@@ -280,7 +272,6 @@ export type BroadcastOutput = {
 	// an include relists, is left out, and an include's own `include` is never expanded.
 	catalog: Getter<Catalog.Root | undefined>;
 };
-
 
 // What the catalog run reports, where "absent" means no handle to read; `#runStatus` turns that
 // into "connecting" or "offline".

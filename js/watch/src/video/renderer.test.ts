@@ -129,8 +129,15 @@ describe("Renderer", () => {
 			removeEventListener: (_: string, fn: () => void) => listeners.delete(fn),
 		};
 		// Drawing is beside the point here, so the canvas hands out no context.
-		const globals = { document: page, OffscreenCanvas: class { getContext = () => null; } };
-		const saved = Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const);
+		const globals = {
+			document: page,
+			OffscreenCanvas: class {
+				getContext = () => null;
+			},
+		};
+		const saved = Object.keys(globals).map(
+			(key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const,
+		);
 		for (const [key, value] of Object.entries(globals)) {
 			Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
 		}
