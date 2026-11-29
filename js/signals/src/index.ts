@@ -45,17 +45,29 @@ export interface Getter<T> {
 	watch(fn: Subscriber<T>): Dispose;
 }
 
-// Implements {@link Getter.watch} over `peek` and `subscribe`, for a readable with no batching of its own.
+// Implements {@link Getter.watch} over `peek` and `subscribe`, for a readable that may batch on its own.
 function watchVia<T>(source: Pick<Getter<T>, "peek" | "subscribe">, fn: Subscriber<T>): Dispose {
 	let initial = true;
+	// What the first call read, until the flushes already queued by then have run. A batched
+	// source notifies a change made before that read in one of them, repeating what it read.
+	let read: { value: T } | undefined;
 	const dispose = source.subscribe((value) => {
+		const first = read;
+		read = undefined;
 		initial = false;
+		if (first && Object.is(first.value, value)) return;
 		fn(value);
 	});
 	queueMicrotask(() => {
 		if (!initial) return;
 		initial = false;
-		fn(source.peek());
+		const value = source.peek();
+		read = { value };
+		// Queued before `fn` runs, so a write `fn` makes, even an in-place one, is still delivered.
+		queueMicrotask(() => {
+			read = undefined;
+		});
+		fn(value);
 	});
 	return () => {
 		initial = false;
@@ -649,9 +661,10 @@ export type GetterInit<T> = T | Getter<T>;
 
 /**
  * Builds a read-only {@link Getter} from a {@link GetterInit}: any existing {@link Getter}
- * is reused as-is, and any other value is wrapped in a fresh `Signal`.
+ * is reused as-is, a readable lacking `watch` is forwarded with it added, and any other value
+ * is wrapped in a fresh `Signal`.
  *
- * Does not wrap a readable or subscribe to it. Wrapping would freeze it into a constant;
+ * Never copies a readable or subscribes to it. Copying would freeze it into a constant;
  * a subscription here would leak because nothing owns it. Older copies of this package
  * brand `Signal` but not the readable; those still pass through. Runtime reuse is by
  * duck type: an object whose `peek`, `subscribe`, and `changed` are functions is treated
@@ -1327,7 +1340,7 @@ export type GetterValues<S extends readonly Getter<unknown>[]> = { [K in keyof S
  * tracked automatically, and `fn` must be cheap and pure since it runs per read.
  *
  * Reach for it when a class wants to publish a small mapped view of its own state as part of
- * its public surface. A hand-written object with the same three methods also satisfies
+ * its public surface. A hand-written object with the same four methods also satisfies
  * {@link Getter} and is accepted by {@link getter}; this class is the packaged form of that
  * view, with sources named up front.
  *

@@ -7,6 +7,8 @@ type Listener<T> = (value: T) => void;
 export class Observed<T> extends Signal<T> {
 	readonly wanted = new Signal(false);
 	#observers = 0;
+	// Set while Signal's own watch registers its listener, which is already one per call.
+	#watching = false;
 
 	#observe(): Dispose {
 		if (++this.#observers === 1) this.wanted.set(true);
@@ -20,16 +22,23 @@ export class Observed<T> extends Signal<T> {
 
 	override subscribe(fn: Listener<T>): Dispose {
 		const release = this.#observe();
-		const dispose = super.subscribe((value) => fn(value));
+		// A wrapper per call, so subscribing the same `fn` twice holds demand twice.
+		const dispose = super.subscribe(this.#watching ? fn : (value) => fn(value));
 		return () => {
 			dispose();
 			release();
 		};
 	}
 
-	// Signal's own watch owes its first call to the callback it registered, which `subscribe` wraps.
+	// Signal's own watch delivers its first call in the same flush as any change before it, but
+	// only to the exact listener it registered, so `subscribe` must not wrap that one.
 	override watch(fn: Listener<T>): Dispose {
-		return watchVia(this, fn);
+		this.#watching = true;
+		try {
+			return super.watch(fn);
+		} finally {
+			this.#watching = false;
+		}
 	}
 
 	override changed(): Promise<T>;

@@ -381,14 +381,27 @@ test("Derived watch() delivers the current value once, then every change", async
 	expect(seen).toEqual([2, 4]);
 	dispose();
 
-	// A change before the first delivery is already in it, and its queued flush is relayed too,
-	// as Derived relays every source notification.
+	// A change before the first delivery is already in it, so its queued flush is not repeated.
 	const early: number[] = [];
 	const stop = doubled.watch((value) => early.push(value));
 	source.set(3);
 	await settle();
-	expect(early).toEqual([6, 6]);
+	expect(early).toEqual([6]);
+	source.set(4);
+	await settle();
+	expect(early).toEqual([6, 8]);
 	stop();
+
+	// An in-place change after the first delivery still arrives, though it carries the same value.
+	const list = new Signal([1]);
+	const same = new Derived([list], (value) => value);
+	const lists: number[][] = [];
+	const stopList = same.watch((value) => lists.push([...value]));
+	await settle();
+	list.mutate((value) => value.push(2));
+	await settle();
+	expect(lists).toEqual([[1], [1, 2]]);
+	stopList();
 
 	// Disposing right away cancels the first delivery.
 	const none: number[] = [];

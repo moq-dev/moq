@@ -88,7 +88,8 @@ export class Local {
 	// The screen broadcast and its encoders run only while joined and sharing.
 	#screenPublished = new Signal(false);
 
-	#signals = new Effect();
+	// Created only once every switch is accepted, so a refused one leaves nothing to close.
+	#signals: Effect;
 
 	constructor(props: LocalProps) {
 		this.identity = getter(props.identity);
@@ -96,6 +97,7 @@ export class Local {
 		const cameraEnabled = knob("camera.enabled", props.camera?.enabled);
 		const microphoneEnabled = knob("microphone.enabled", props.microphone?.enabled);
 		const screenEnabled = knob("screen.enabled", props.screen?.enabled);
+		this.#signals = new Effect();
 		this.typing = new Signal(false);
 		this.chatting = new Signal(false);
 		this.user = userFields(props.user);
