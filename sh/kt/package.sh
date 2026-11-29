@@ -103,6 +103,16 @@ for entry in "${ANDROID_ABIS[@]}"; do
         continue
     fi
 
+    # rs/moq-ffi/build.sh checks a fresh build, but a tag's run may reuse a
+    # library built before the static runtime, which needs libc++_shared.so.
+    # Refuse it rather than publish an AAR that fails in System.loadLibrary.
+    needed=$(readelf -d "$src")
+    if grep -q 'libc++_shared' <<<"$needed"; then
+        echo "Error: $src needs libc++_shared.so, which the AAR does not ship." >&2
+        echo "       Stage this tag from a ref whose packager bundles it." >&2
+        exit 1
+    fi
+
     dest="$KT_DIR/moq-ffi/src/androidMain/jniLibs/$abi"
     mkdir -p "$dest"
     cp "$src" "$dest/"
