@@ -1509,9 +1509,10 @@ pub unsafe extern "C" fn moq_error_protocol(out: *mut moq_protocol_error) -> i32
 /// What to do after the most recent failed call on the calling thread: ask the same source
 /// again, find another route, or give up.
 ///
-/// Returns a positive [moq_retry] discriminant, or `MOQ_ERROR_NOT_FOUND` when no error has
-/// been recorded on this thread. Same lifetime as [moq_error]: only meaningful after a call
-/// returned a negative code, and read from inside a status callback for the error it delivers.
+/// Returns a positive [moq_retry](crate::moq_retry) discriminant, or `MOQ_ERROR_NOT_FOUND`
+/// when no error has been recorded on this thread. Same lifetime as [moq_error]: only
+/// meaningful after a call returned a negative code, and read from inside a status callback
+/// for the error it delivers.
 /// A session close answers `MOQ_RETRY_SAME` whatever its code, so check
 /// [moq_error_protocol] for an auth refusal first before reconnecting.
 #[unsafe(no_mangle)]
