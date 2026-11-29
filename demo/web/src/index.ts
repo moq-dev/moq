@@ -397,7 +397,7 @@ ui.run((effect) => {
 
 	const video = effect.get(watch.video.out.stats);
 	const audio = effect.get(watch.audio.out.stats);
-	const bytes = (video?.bytesReceived ?? 0) + (audio?.bytesReceived ?? 0);
+	const bytes = (video?.bytes ?? 0) + (audio?.bytes ?? 0);
 	renderRows($("network-info"), [["bytes received", bytes > 0 ? formatBytes(bytes) : undefined]]);
 });
 
@@ -522,9 +522,9 @@ viz.interval(() => {
 		const video = watch?.video.out.stats.peek();
 		const audio = watch?.audio.out.stats.peek();
 		prev = {
-			frames: video?.frameCount ?? 0,
-			videoBytes: video?.bytesReceived ?? 0,
-			audioBytes: audio?.bytesReceived ?? 0,
+			frames: video?.frames ?? 0,
+			videoBytes: video?.bytes ?? 0,
+			audioBytes: audio?.bytes ?? 0,
 			when: at,
 		};
 		for (const g of allGraphs) g.push(undefined);
@@ -533,9 +533,9 @@ viz.interval(() => {
 
 	const v = watch.video.out.stats.peek();
 	const a = watch.audio.out.stats.peek();
-	const videoBytes = v?.bytesReceived ?? 0;
-	const audioBytes = a?.bytesReceived ?? 0;
-	const frames = v?.frameCount ?? 0;
+	const videoBytes = v?.bytes ?? 0;
+	const audioBytes = a?.bytes ?? 0;
+	const frames = v?.frames ?? 0;
 	const elapsed = at.since(prev.when).asMillis();
 
 	const perSec = (delta: number) => (delta >= 0 ? (delta * 1000) / elapsed : undefined);

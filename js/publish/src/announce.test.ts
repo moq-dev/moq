@@ -93,7 +93,7 @@ test("a subscriber arriving at announce time sees every rendition in its first c
 	await settle();
 	expect(env.announcing.peek()).toBe(true);
 
-	const net = env.broadcast.net.peek();
+	const net = env.broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 	const subscriber = net.track(Broadcast.CATALOG_TRACK).subscribe({ ranges: [{}] });
 	const group = await subscriber.ordered().nextGroup();
@@ -170,7 +170,7 @@ test.each(["audio", "video"] as const)("enabling %s keeps the announcement while
 test("capture gaps keep the broadcast identity and its track sequences", async () => {
 	using env = setup();
 	await start(env);
-	const net = env.broadcast.net.peek();
+	const net = env.broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer");
 	const request = env.broadcast.in.origin.peek()?.follow(env.broadcast.in.name.peek());
 	if (!request) throw new Error("expected a follower");
@@ -198,7 +198,7 @@ test("capture gaps keep the broadcast identity and its track sequences", async (
 		expect(request.active.peek()?.identity).toBe(identity);
 
 		await start(env);
-		expect(env.broadcast.net.peek()).toBe(net);
+		expect(env.broadcast.out.active.peek()).toBe(net);
 		expect(env.audio.rendition.track.peek()).toBe(track);
 		expect(track.appendGroup(Time.Timestamp.fromMicros(1)).start).toBe(1n);
 

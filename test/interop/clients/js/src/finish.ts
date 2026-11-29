@@ -2,9 +2,8 @@
 import { Duration, sleep } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
+import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
-import { CatalogProducer } from "@moq/publish";
-import { Effect } from "@moq/signals";
 import { readFinish } from "../../js-native/finish";
 
 /** How long the publisher keeps its finished broadcast up for the late readers. */
@@ -121,18 +120,18 @@ export function finish(
 			encoder.close();
 		}
 		media.finish();
-		const catalog = new CatalogProducer();
-		catalog.mutate((root) => {
-			root.video = { renditions: { video: config } };
-		});
-		const serving = new Effect();
 		const catalogTrack = broadcast.createTrack(Catalog.TRACK, {
 			timescale: Moq.Time.Timescale.MILLI,
 			priority: Catalog.PRIORITY.catalog,
 		});
 		if (!catalogTrack) throw new Error("the track already exists");
-		catalog.serve(catalogTrack, serving);
-		serving.close();
+		// One snapshot, then the track finishes with the media.
+		const catalog = new Json.Snapshot.Producer<Catalog.Root>({ track: catalogTrack, deltas: false });
+		catalog.update(
+			Catalog.encode({ video: { renditions: { video: config } } }),
+			Json.next(catalogTrack, Moq.Time.Timestamp.now()),
+		);
+		catalog.finish();
 		broadcastRoute.announce();
 		// Keep the finished broadcast up for the late readers, then take it offline.
 		state.lingerUs = LINGER.asMicros();
