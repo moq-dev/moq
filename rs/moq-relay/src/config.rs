@@ -191,6 +191,17 @@ pub(crate) const fn registry() -> usage_rs::config::Registry {
 	Cli::SETTINGS_REGISTRY
 }
 
+/// What a relay command line asks for, from [`Config::parse_and_merge`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Parsed {
+	/// Run the relay with this configuration.
+	Run(Box<Config>),
+	/// Print this answer to `--help`, `--version`, or a shell completion request
+	/// to stdout and exit 0.
+	Answer(String),
+}
+
 impl Config {
 	/// Resolve the shutdown grace period after command-line overrides.
 	pub(crate) fn drain_timeout(&self) -> std::time::Duration {
@@ -202,24 +213,24 @@ impl Config {
 	/// Parses configuration from CLI arguments, optionally merging with a
 	/// TOML file specified via the positional `file` argument, and refuses any
 	/// `MOQ_*` variable the relay does not read. Also initializes the logger.
+	///
+	/// The binary's entry point: a command line asking for help, the version, or
+	/// a completion prints the answer and exits 0, as clap's `parse` does.
+	/// [`Self::parse_and_merge`] returns it instead.
 	pub fn load() -> anyhow::Result<Self> {
-		let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-		// `#[usage(completion)]` installs the `__complete_word__` interception in the
-		// generated `parse()`, which this loader does not use: without this the request
-		// would reach the ordinary grammar and be refused. Recognized before the parse,
-		// because a completion is not a command this binary runs.
-		if let Some(reply) = Cli::completion_request(args.get(1..).unwrap_or_default()) {
-			print!("{reply}");
-			std::process::exit(0);
-		}
-		let config = Self::parse_and_merge(args)?;
+		let config = match Self::parse_and_merge(std::env::args_os())? {
+			Parsed::Run(config) => *config,
+			Parsed::Answer(answer) => {
+				print!("{answer}");
+				std::process::exit(0);
+			}
+		};
 		config.log.init()?;
 		tracing::trace!(?config, "final config");
 		Ok(config)
 	}
 
-	/// Pure version of [`Self::load`] without logger init, so tests can drive
-	/// it with synthetic args and inspect the result.
+	/// Parse `args` (the program name first) without exiting or touching the logger.
 	///
 	/// Merge CLI, environment, then TOML, then declared defaults.
 	///
@@ -227,34 +238,52 @@ impl Config {
 	/// [`moq_tokio::cli::Merge`]. Presence comes from what the parser and the
 	/// environment actually supplied, so a file that sets a list to empty or a
 	/// bool to false survives.
-	pub fn parse_and_merge<I, T>(args: I) -> anyhow::Result<Self>
+	///
+	/// Help, version, and completion requests are questions rather than failures,
+	/// so they come back as [`Parsed::Answer`]; a wrong command line is an error.
+	pub fn parse_and_merge<I, T>(args: I) -> anyhow::Result<Parsed>
 	where
 		I: IntoIterator<Item = T>,
 		T: Into<std::ffi::OsString> + Clone,
 	{
 		let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+		// `#[usage(completion)]` installs the `__complete_word__` interception in the
+		// generated `parse()`, which this loader does not use: without this the request
+		// would reach the ordinary grammar and be refused.
+		if let Some(reply) = Cli::completion_request(args.get(1..).unwrap_or_default()) {
+			return Ok(Parsed::Answer(reply.to_string()));
+		}
 		let argv = args
 			.iter()
 			.skip(1)
 			.map(std::ffi::OsString::as_os_str)
 			.collect::<Vec<_>>();
-		// Help and version are questions rather than failures. Answered and exited
-		// here, because wrapping them renders an empty `anyhow` error and exits
-		// non-zero having printed nothing. A real failure still comes back as an
-		// error, so a caller that parses synthetic args keeps its Result.
 		let (cli, cli_layer) = match Cli::parse_from_with_settings(&argv) {
 			Ok(parsed) => parsed,
 			Err(err) => {
 				let answer = moq_tokio::cli::answer(spec(), Cli::command(), &argv, err);
 				if answer.is_question() {
-					answer.exit();
+					return Ok(Parsed::Answer(answer.message().to_string()));
 				}
 				anyhow::bail!("{}", answer.message());
 			}
 		};
 		let mut config = cli.config;
 		config.merge(&cli_layer)?;
-		Ok(config)
+		Ok(Parsed::Run(Box::new(config)))
+	}
+
+	/// [`Self::parse_and_merge`] for a test that expects a configuration.
+	#[cfg(test)]
+	pub(crate) fn parse<I, T>(args: I) -> anyhow::Result<Self>
+	where
+		I: IntoIterator<Item = T>,
+		T: Into<std::ffi::OsString> + Clone,
+	{
+		match Self::parse_and_merge(args)? {
+			Parsed::Run(config) => Ok(*config),
+			Parsed::Answer(answer) => anyhow::bail!("expected a configuration, got an answer: {answer}"),
+		}
 	}
 
 	/// Load this relay's optional file, merge explicit CLI and environment values, and refuse obsolete settings.
@@ -532,7 +561,7 @@ mod tests {
 		if !env.isolate() {
 			return;
 		}
-		let error = Config::parse_and_merge(["moq-relay"]).unwrap_err().to_string();
+		let error = Config::parse(["moq-relay"]).unwrap_err().to_string();
 		for (_, var, _, replacement) in OBSOLETE_ROLE_SOURCES {
 			assert!(error.contains(var) && error.contains(replacement), "{var}: {error}");
 		}
@@ -545,9 +574,7 @@ mod tests {
 			return;
 		}
 		for (flag, _, value, replacement) in OBSOLETE_ROLE_SOURCES {
-			let error = Config::parse_and_merge(["moq-relay", flag, value])
-				.unwrap_err()
-				.to_string();
+			let error = Config::parse(["moq-relay", flag, value]).unwrap_err().to_string();
 			assert!(error.contains(flag) && error.contains(replacement), "{error}");
 		}
 		let dir = tempfile::tempdir().unwrap();
@@ -557,8 +584,7 @@ mod tests {
 			("[cluster]\nconnect_api_tls_root = []", "[cluster.api] root"),
 		] {
 			std::fs::write(&path, body).unwrap();
-			let error =
-				Config::parse_and_merge([std::ffi::OsString::from("moq-relay"), path.clone().into()]).unwrap_err();
+			let error = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()]).unwrap_err();
 			assert!(error.to_string().contains(replacement), "{body}: {error}");
 		}
 	}
@@ -574,7 +600,7 @@ mod tests {
 		] {
 			let path = dir.path().join("relay.toml");
 			std::fs::write(&path, table).unwrap();
-			let parsed = Config::parse_and_merge([std::ffi::OsString::from("moq-relay"), path.into()]);
+			let parsed = Config::parse([std::ffi::OsString::from("moq-relay"), path.into()]);
 			assert!(parsed.is_err(), "{table}");
 		}
 	}
@@ -594,13 +620,13 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("limits.toml");
 		std::fs::write(&path, "[limits.client]\nannounces = 7\n[limits.peer]\nannounces = 90\n").unwrap();
-		let config = Config::parse_and_merge([std::ffi::OsString::from("moq-relay"), path.clone().into()]).unwrap();
+		let config = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()]).unwrap();
 		assert_eq!(config.limits.client.resolve().announces, 7);
 		assert_eq!(config.limits.peer.resolve().announces, 90);
 		// Clients are bounded by default; a peer link carrying every publisher is not.
 		assert_eq!(config.limits.client.resolve().live_edges, Some(256 << 20));
 		assert_eq!(config.limits.peer.resolve().live_edges, None);
-		let config = Config::parse_and_merge([
+		let config = Config::parse([
 			std::ffi::OsString::from("moq-relay"),
 			path.into(),
 			"--limits-client-announces=0".into(),
@@ -634,7 +660,7 @@ mod tests {
 			"[quic]\nmax_streams = 4\n[limits.peer.quic]\nmax_streams = 64\nsend_window = 1000\n",
 		)
 		.unwrap();
-		let config = Config::parse_and_merge([
+		let config = Config::parse([
 			std::ffi::OsString::from("moq-relay"),
 			path.into(),
 			"--limits-peer-quic-receive-window=2000".into(),
@@ -672,7 +698,7 @@ mod tests {
 			"--limits-peer-quic-send-window=0",
 		] {
 			assert!(
-				Config::parse_and_merge([std::ffi::OsString::from("moq-relay"), flag.into()]).is_err(),
+				Config::parse([std::ffi::OsString::from("moq-relay"), flag.into()]).is_err(),
 				"{flag} must be refused"
 			);
 		}
@@ -716,7 +742,7 @@ mod tests {
 		{
 			return;
 		}
-		let config = Config::parse_and_merge(["moq-relay"]).unwrap();
+		let config = Config::parse(["moq-relay"]).unwrap();
 		assert_eq!(
 			config.quic.congestion_control,
 			Some(moq_tokio::quic::CongestionControl::Unlimited)
@@ -732,8 +758,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("relay.toml");
 		std::fs::write(&path, "[quic]\ncongestion_control = \"delay\"\n").unwrap();
-		let err =
-			Config::parse_and_merge(["moq-relay", path.to_str().unwrap()]).expect_err("a family name must not boot");
+		let err = Config::parse(["moq-relay", path.to_str().unwrap()]).expect_err("a family name must not boot");
 		let err = format!("{err:#}");
 		for name in ["bbr", "cubic", "unlimited"] {
 			assert!(err.contains(name), "{err}");
@@ -795,21 +820,21 @@ mod tests {
 		}
 		let refusal = |config: Config| config.resolve().expect_err("must refuse").to_string();
 
-		let flags = Config::parse_and_merge(["moq-relay", "--connect", "https://peer.example/"]).unwrap();
+		let flags = Config::parse(["moq-relay", "--connect", "https://peer.example/"]).unwrap();
 		let err = refusal(flags);
 		assert!(err.contains(REFUSED_URL) && !err.contains("connect.tokens"), "{err}");
-		let flags = Config::parse_and_merge(["moq-relay", "--connect-token", "secret"]).unwrap();
+		let flags = Config::parse(["moq-relay", "--connect-token", "secret"]).unwrap();
 		let err = refusal(flags);
 		assert!(err.contains(REFUSED_TOKENS) && !err.contains("connect.url"), "{err}");
 
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("relay.toml");
 		std::fs::write(&path, "[connect]\nurl = 'https://peer.example/'\ntokens = ['secret']\n").unwrap();
-		let file = Config::parse_and_merge([std::ffi::OsString::from("moq-relay"), path.into()]).unwrap();
+		let file = Config::parse([std::ffi::OsString::from("moq-relay"), path.into()]).unwrap();
 		let err = refusal(file);
 		assert!(err.contains(REFUSED_URL) && err.contains(REFUSED_TOKENS), "{err}");
 
-		let rest = Config::parse_and_merge([
+		let rest = Config::parse([
 			"moq-relay",
 			"--connect-bind",
 			"[::]:0",
@@ -834,7 +859,7 @@ mod tests {
 		{
 			return;
 		}
-		let config = Config::parse_and_merge(["moq-relay"]).unwrap();
+		let config = Config::parse(["moq-relay"]).unwrap();
 		let err = config.resolve().expect_err("must refuse").to_string();
 		assert!(err.contains(REFUSED_URL) && err.contains(REFUSED_TOKENS), "{err}");
 	}
@@ -901,10 +926,10 @@ max_streams = 64
 			"[auth]\nroot = ['file.pem']\n[connect.tls]\nroot = ['mesh.pem']\n",
 		)
 		.unwrap();
-		let config = Config::parse_and_merge(["moq-relay", path.to_str().unwrap()]).unwrap();
+		let config = Config::parse(["moq-relay", path.to_str().unwrap()]).unwrap();
 		assert_eq!(config.auth.root, vec![std::path::PathBuf::from("env.pem")]);
 		assert_eq!(config.connect.tls.root, vec![std::path::PathBuf::from("mesh.pem")]);
-		let config = Config::parse_and_merge([
+		let config = Config::parse([
 			"moq-relay",
 			path.to_str().unwrap(),
 			"--auth-root",
@@ -930,7 +955,7 @@ max_streams = 64
 		if !test_env::Env::default().set("MOQ_AUTH_KEY", "root.jwk").isolate() {
 			return;
 		}
-		let err = Config::parse_and_merge(["moq-relay", "--auth-public", "anon"])
+		let err = Config::parse(["moq-relay", "--auth-public", "anon"])
 			.expect_err("must refuse")
 			.to_string();
 		assert!(err.contains("MOQ_AUTH_KEY"), "{err}");
@@ -941,7 +966,7 @@ max_streams = 64
 		if !test_env::Env::without(&["MOQ_AUTH_KEY"]).isolate() {
 			return;
 		}
-		let err = Config::parse_and_merge(["moq-relay", "--auth-public", "anon", "--auth-key", "root.jwk"])
+		let err = Config::parse(["moq-relay", "--auth-public", "anon", "--auth-key", "root.jwk"])
 			.expect_err("must refuse")
 			.to_string();
 		assert!(err.contains("--auth-key"), "{err}");
@@ -963,7 +988,7 @@ max_streams = 64
 		let path = dir.path().join("released-quic-table.toml");
 		std::fs::write(&path, "[server.quic]\nmax_streams = 4096\n").unwrap();
 
-		let err = Config::parse_and_merge([
+		let err = Config::parse([
 			std::ffi::OsString::from("moq-relay"),
 			std::ffi::OsString::from("--server-bind"),
 			std::ffi::OsString::from("[::]:4443"),
@@ -1177,7 +1202,7 @@ max_streams = 64
 				) {
 					continue;
 				}
-				let result = Config::parse_and_merge([std::ffi::OsString::from("moq-relay"), path.clone().into()]);
+				let result = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()]);
 				if path.file_name().unwrap() == "smoke-legacy.toml" {
 					let error = result.expect_err("the published legacy fixture must be refused");
 					assert!(error.to_string().contains("[server]"), "{}: {error}", path.display());
@@ -1205,7 +1230,7 @@ max_streams = 64
 			std::ffi::OsString::from("moq-relay"),
 			std::ffi::OsString::from("--stats-enabled"),
 		];
-		let config = Config::parse_and_merge(args).expect("config load");
+		let config = Config::parse(args).expect("config load");
 		assert!(config.stats.enabled);
 		let _ = cluster::Cluster::new(cluster::Options::default().with_stats(config.stats)).expect("stats build");
 	}
@@ -1230,7 +1255,7 @@ linger = "2m"
 		std::fs::write(&path, toml).unwrap();
 
 		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = Config::parse_and_merge(args).expect("config load");
+		let config = Config::parse(args).expect("config load");
 
 		assert!(
 			config.stats.enabled,
@@ -1247,7 +1272,7 @@ linger = "2m"
 			std::ffi::OsString::from("--stats-linger=30s"),
 			std::ffi::OsString::from("--stats-interval=250ms"),
 		];
-		let config = Config::parse_and_merge(args).expect("config load");
+		let config = Config::parse(args).expect("config load");
 		assert_eq!(config.stats.linger(), Some(std::time::Duration::from_secs(30)));
 		assert_eq!(config.stats.interval(), Some(std::time::Duration::from_millis(250)));
 	}
@@ -1283,7 +1308,7 @@ ws = false
 		std::fs::write(&path, toml.as_bytes()).unwrap();
 
 		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = Config::parse_and_merge(args).expect("config load");
+		let config = Config::parse(args).expect("config load");
 
 		assert_eq!(
 			config.runtime.workers,
@@ -1309,7 +1334,7 @@ ws = false
 			std::ffi::OsString::from("--web-ws=true"),
 			std::ffi::OsString::from("--connect-websocket-enabled=true"),
 		];
-		let config = Config::parse_and_merge(args).expect("config load");
+		let config = Config::parse(args).expect("config load");
 		assert!(config.runtime.pin);
 		assert_eq!(config.runtime.workers, crate::runtime::Workers::Auto);
 		assert!(config.web.ws);
@@ -1334,20 +1359,15 @@ ws = false
 		toml::to_string(&unset).expect("serialize None");
 	}
 
-	/// Help and version are answered, not wrapped as failures.
-	///
-	/// Usage renders those variants as an empty string through `render_failure`,
-	/// because the generated `parse()` is expected to take them first. This loader
-	/// parses twice for the TOML merge and never reaches that code, so wrapping
-	/// them exited non-zero having printed nothing.
+	/// Help and version come back as answers, not failures, and parsing them never exits.
 	#[test]
-	fn help_and_version_are_questions() {
+	fn help_and_version_are_answers() {
 		for flag in ["--help", "-h", "--version", "-V"] {
-			let argv = [std::ffi::OsStr::new(flag)];
-			let err = Cli::parse_from(&argv).unwrap_err();
-			let answer = moq_tokio::cli::answer(Cli::spec(), Cli::command(), &argv, err);
-			assert!(answer.is_question(), "{flag} was treated as a failure");
-			assert!(!answer.message().trim().is_empty(), "{flag} rendered nothing");
+			match Config::parse_and_merge(["moq-relay", flag]) {
+				Ok(Parsed::Answer(answer)) => assert!(!answer.trim().is_empty(), "{flag} rendered nothing"),
+				Ok(Parsed::Run(_)) => panic!("{flag} ran the relay"),
+				Err(err) => panic!("{flag} was treated as a failure: {err}"),
+			}
 		}
 	}
 
@@ -1465,7 +1485,7 @@ ws = false
 		if !env.isolate() {
 			return;
 		}
-		let error = Config::parse_and_merge(["moq-relay"]).unwrap_err().to_string();
+		let error = Config::parse(["moq-relay"]).unwrap_err().to_string();
 		assert!(error.contains("MOQ_LISTEN_TLS_CRET"), "{error}");
 		assert!(!error.contains("MOQ_CLUSTER_MAX_HOPS"), "{error}");
 	}
@@ -1537,7 +1557,7 @@ ws = false
 			std::fs::write(&path, case.toml).unwrap();
 			let mut args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
 			args.extend(case.cli.iter().map(std::ffi::OsString::from));
-			let config = Config::parse_and_merge(args).unwrap_or_else(|err| panic!("{}: {err}", case.name));
+			let config = Config::parse(args).unwrap_or_else(|err| panic!("{}: {err}", case.name));
 			(case.check)(&config);
 			let source = config
 				.source(case.key)
@@ -1816,7 +1836,7 @@ ws = false
 			return;
 		}
 
-		let config = Config::parse_and_merge([
+		let config = Config::parse([
 			"moq-relay",
 			"--auth-public-subscribe",
 			"demo",
@@ -1844,7 +1864,7 @@ ws = false
 		let path = dir.path().join("auth-public-toml.toml");
 		std::fs::write(&path, toml).unwrap();
 		let args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let config = Config::parse_and_merge(args).expect("toml load");
+		let config = Config::parse(args).expect("toml load");
 		assert_eq!(config.auth.public, vec!["anon".parse().unwrap()]);
 	}
 
@@ -1857,7 +1877,7 @@ ws = false
 		{
 			return;
 		}
-		let config = Config::parse_and_merge(["moq-relay"]).expect("env load");
+		let config = Config::parse(["moq-relay"]).expect("env load");
 		assert_eq!(
 			config.auth.public_subscribe,
 			vec!["from-env".parse().unwrap(), "other".parse().unwrap()]
@@ -1882,7 +1902,7 @@ ws = false
 			&["moq-relay", "--auth-public", ""][..],
 			&["moq-relay", "--auth-public="],
 		] {
-			let config = Config::parse_and_merge(args.iter().copied()).expect("cli load");
+			let config = Config::parse(args.iter().copied()).expect("cli load");
 			assert_eq!(everything(&config), all, "{args:?}");
 		}
 
@@ -1894,7 +1914,7 @@ ws = false
 			let path = dir.path().join(name);
 			std::fs::write(&path, body).unwrap();
 			let args = [std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-			let config = Config::parse_and_merge(args).expect("toml load");
+			let config = Config::parse(args).expect("toml load");
 			assert_eq!(everything(&config), all, "{body}");
 		}
 	}
@@ -1905,7 +1925,7 @@ ws = false
 		if !test_env::Env::without(PUBLIC_ENV).set("MOQ_AUTH_PUBLIC", "").isolate() {
 			return;
 		}
-		let config = Config::parse_and_merge(["moq-relay"]).expect("env load");
+		let config = Config::parse(["moq-relay"]).expect("env load");
 		assert_eq!(
 			everything(&config),
 			Some((moq_auth::Prefixes::all(), moq_auth::Prefixes::all()))
@@ -1919,14 +1939,14 @@ ws = false
 		if !test_env::Env::without(PUBLIC_ENV).isolate() {
 			return;
 		}
-		let err = Config::parse_and_merge(["moq-relay", "--auth-public", "anon/**"]).unwrap_err();
+		let err = Config::parse(["moq-relay", "--auth-public", "anon/**"]).unwrap_err();
 		assert!(format!("{err:#}").contains("`anon` covers `anon`"), "{err:#}");
 
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("wildcard.toml");
 		std::fs::write(&path, "[auth]\npublic = \"**\"\n").unwrap();
 		let args = [std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
-		let err = Config::parse_and_merge(args).unwrap_err();
+		let err = Config::parse(args).unwrap_err();
 		assert!(
 			format!("{err:#}").contains("the empty prefix covers every path"),
 			"{err:#}"
@@ -1949,7 +1969,7 @@ ws = false
 		std::fs::write(&path, body).unwrap();
 		let mut args = vec![std::ffi::OsString::from("moq-relay"), std::ffi::OsString::from(&path)];
 		args.extend(cli.iter().copied().map(std::ffi::OsString::from));
-		let config = Config::parse_and_merge(args).unwrap_or_else(|err| panic!("{name} parsed: {err}"));
+		let config = Config::parse(args).unwrap_or_else(|err| panic!("{name} parsed: {err}"));
 		match config.listen.init(Default::default()) {
 			Err(err) => assert!(err.to_string().contains(needle), "{name}: {err}"),
 			Ok(_) => panic!("{name} started"),
@@ -1967,8 +1987,8 @@ ws = false
 			return;
 		}
 
-		let err = Config::parse_and_merge(["moq-relay", "--listen-lb-nonce", "8"])
-			.expect_err("the flag pair is already required");
+		let err =
+			Config::parse(["moq-relay", "--listen-lb-nonce", "8"]).expect_err("the flag pair is already required");
 		assert!(err.to_string().contains("--listen-lb-id"), "{err}");
 
 		refuse_quic_lb("nonce.toml", "[listen.lb]\nnonce = 8\n", &[], "requires --listen-lb-id");
@@ -1977,12 +1997,11 @@ ws = false
 			let dir = tempfile::tempdir().unwrap();
 			let path = dir.path().join("typed.toml");
 			std::fs::write(&path, "[listen.lb]\nid = \"ab\"\nnonce = 8\n").unwrap();
-			let config =
-				Config::parse_and_merge([std::ffi::OsString::from("moq-relay"), path.clone().into()]).expect("typed");
+			let config = Config::parse([std::ffi::OsString::from("moq-relay"), path.clone().into()]).expect("typed");
 			let load_balancer = config.listen.lb;
 			assert_eq!(load_balancer.id, Some("ab".parse().unwrap()));
 			assert_eq!(load_balancer.nonce, Some(8));
-			let config = Config::parse_and_merge([
+			let config = Config::parse([
 				std::ffi::OsString::from("moq-relay"),
 				path.into(),
 				"--listen-lb-id".into(),
@@ -2004,7 +2023,7 @@ ws = false
 		{
 			return;
 		}
-		let err = Config::parse_and_merge(["moq-relay"]).expect_err("env nonce without id");
+		let err = Config::parse(["moq-relay"]).expect_err("env nonce without id");
 		assert!(err.to_string().contains("--listen-lb-id"), "{err}");
 	}
 
@@ -2018,7 +2037,7 @@ ws = false
 		{
 			return;
 		}
-		let err = Config::parse_and_merge(["moq-relay", "--listen-quic-lb-id", "ab"])
+		let err = Config::parse(["moq-relay", "--listen-quic-lb-id", "ab"])
 			.expect_err("released spellings are refused")
 			.to_string();
 		for line in [

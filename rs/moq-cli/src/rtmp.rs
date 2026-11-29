@@ -72,8 +72,8 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Re
 	tracing::info!(%addr, %name, "RTMP listening (import)");
 	notify_ready();
 
-	while let Some(request) = server.accept().await {
-		match request {
+	loop {
+		match server.accept().await {
 			Request::Publish(publish) => {
 				let origin = origin.clone();
 				let name = name.clone();
@@ -94,8 +94,6 @@ pub async fn listen_import(target: ImportTarget, addr: SocketAddr) -> anyhow::Re
 			_ => {}
 		}
 	}
-
-	Ok(())
 }
 
 /// Serve RTMP plays of `name` from the Origin; reject publishes (export).
@@ -110,8 +108,8 @@ pub async fn listen_export(
 	tracing::info!(%addr, %name, "RTMP listening (export)");
 	notify_ready();
 
-	while let Some(request) = server.accept().await {
-		match request {
+	loop {
+		match server.accept().await {
 			Request::Play(play) => {
 				let origin = origin.clone();
 				let name = name.clone();
@@ -133,8 +131,6 @@ pub async fn listen_export(
 			_ => {}
 		}
 	}
-
-	Ok(())
 }
 
 /// Dial a remote RTMP server and pull its play into the Origin under `target.name` (import).

@@ -22,36 +22,37 @@ use std::time::Duration;
 
 use srt_tokio::SrtSocket;
 
-use crate::server::{DEFAULT_LATENCY, configure, serve_publish, serve_subscribe, settled, track};
-use crate::{Export, Import, Result};
+use crate::server::{configure, serve_publish, serve_subscribe, settled, track};
+use crate::{Config, Export, Import, Result};
 
 /// An SRT caller that can publish a MoQ broadcast or pull a remote stream.
-///
-/// Construct via [`Client::new`], then set any other field.
 #[derive(Debug, Clone)]
-#[non_exhaustive]
 pub struct Client {
 	/// The remote SRT listener to call.
-	pub addr: SocketAddr,
-
-	/// The resource to request, sent as the stream id's `r=` value. Must not contain
-	/// `,` or `=`, which delimit the stream id.
-	pub resource: String,
-
-	/// SRT receive latency, negotiated at handshake time: the buffer that trades delay
-	/// for loss recovery. 500 ms by default. Both directions; [`publish`](Self::publish)
-	/// also uses it as the MPEG-TS release delay, but no less than a second.
-	pub latency: Duration,
+	addr: SocketAddr,
+	/// The resource to request, sent as the stream id's `r=` value.
+	resource: String,
+	/// The SRT receive latency, which [`publish`](Self::publish) also uses as the MPEG-TS
+	/// release delay, but no less than a second.
+	latency: Duration,
 }
 
 impl Client {
-	/// Dial `addr` for `resource`, with the default SRT latency (500ms).
-	pub fn new(addr: SocketAddr, resource: impl Into<String>) -> Self {
-		Self {
-			addr,
-			resource: resource.into(),
-			latency: DEFAULT_LATENCY,
+	/// Dial `addr` for `resource`, sent as the stream id's `r=` value, as `config` says.
+	///
+	/// Fails with [`Error::InvalidResource`](crate::Error::InvalidResource) if `resource`
+	/// contains `,` or `=`, which delimit the stream id.
+	pub fn new(addr: SocketAddr, resource: impl Into<String>, config: Config) -> Result<Self> {
+		let resource = resource.into();
+		if resource.contains([',', '=']) {
+			return Err(crate::Error::InvalidResource(resource));
 		}
+		let Config { latency } = config;
+		Ok(Self {
+			addr,
+			resource,
+			latency,
+		})
 	}
 
 	/// Push the [`Export`]'s broadcast out to the remote as MPEG-TS until the broadcast ends.
@@ -93,9 +94,6 @@ impl Client {
 	}
 
 	async fn call(&self, mode: Mode) -> Result<SrtSocket> {
-		if self.resource.contains([',', '=']) {
-			return Err(crate::Error::InvalidResource(self.resource.clone()));
-		}
 		let stream_id = format!("#!::r={},m={}", self.resource, mode.as_str());
 		let socket = SrtSocket::builder()
 			.latency(self.latency)
@@ -152,7 +150,9 @@ mod tests {
 
 	/// An SRT server on an ephemeral loopback port.
 	async fn loopback() -> (Server, SocketAddr) {
-		let server = Server::bind("127.0.0.1:0".parse().unwrap(), None).await.unwrap();
+		let server = Server::bind("127.0.0.1:0".parse().unwrap(), Config::default())
+			.await
+			.unwrap();
 		let addr = server.local_addr();
 		(server, addr)
 	}
@@ -183,7 +183,12 @@ mod tests {
 		});
 
 		// Caller: dial with m=publish, then drop (we only assert connect + routing).
-		let caller = tokio::spawn(async move { Client::new(addr, "cam0").call(Mode::Publish).await });
+		let caller = tokio::spawn(async move {
+			Client::new(addr, "cam0", Config::default())
+				.unwrap()
+				.call(Mode::Publish)
+				.await
+		});
 
 		let socket = kio::clock::timeout(Duration::from_secs(10), caller)
 			.await
@@ -223,7 +228,12 @@ mod tests {
 			(resource, is_play)
 		});
 
-		let caller = tokio::spawn(async move { Client::new(addr, "cam0").call(Mode::Request).await });
+		let caller = tokio::spawn(async move {
+			Client::new(addr, "cam0", Config::default())
+				.unwrap()
+				.call(Mode::Request)
+				.await
+		});
 
 		let socket = kio::clock::timeout(Duration::from_secs(10), caller)
 			.await
@@ -248,7 +258,7 @@ mod tests {
 	/// rejection packet, and the caller times out instead.
 	async fn rejected(mode: Mode, reason: Reject, code: i32) {
 		let (mut server, addr) = loopback().await;
-		let client = Client::new(addr, "cam0");
+		let client = Client::new(addr, "cam0", Config::default()).unwrap();
 
 		let (_, err) = tokio::join!(
 			async {
