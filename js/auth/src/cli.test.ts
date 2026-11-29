@@ -143,13 +143,23 @@ describe("output", () => {
 		run("generate", "--out", key, "--id", "chosen");
 		expect(JSON.parse(Buffer.from(await Bun.file(key).text(), "base64url").toString()).kid).toBe("chosen");
 
-		const both = Bun.spawnSync(["bun", CLI, "generate", "--algorithm", "ES256", "--public", "-"]);
-		expect(both.exitCode).not.toBe(0);
+		// Both keys in one place would leave the private key where the public one is published.
+		const shared = join(dir, "shared.jwk");
+		for (const args of [
+			["--public", "-"],
+			["--out", shared, "--public", shared],
+			["--out", shared, "--public", join(dir, ".", "shared.jwk")],
+		]) {
+			const both = Bun.spawnSync(["bun", CLI, "generate", "--algorithm", "ES256", ...args]);
+			expect(both.exitCode, args.join(" ")).not.toBe(0);
+			expect(both.stderr.toString()).toContain("same destination");
+		}
+		expect(await Bun.file(shared).exists()).toBe(false);
 		const symmetric = Bun.spawnSync(["bun", CLI, "generate", "--out", key, "--public", join(dir, "public.jwk")]);
 		expect(symmetric.exitCode).not.toBe(0);
 	});
 
-	test("verify writes the token's JSON payload", () => {
+	test("verify writes the verified claims as normalized JSON", () => {
 		const key = join(dir, "key.jwk");
 		const token = join(dir, "token.jwt");
 		run("generate", "--out", key);

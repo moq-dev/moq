@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { closeSync, fchmodSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, fchmodSync, openSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { wall } from "@moq/clock";
 import { Command, Option } from "commander";
 import { base64url } from "jose";
@@ -30,8 +31,8 @@ program
 	)
 	.action(async (options) => {
 		try {
-			if (options.out === "-" && options.public === "-") {
-				throw new Error("cannot write both keys to stdout; use --out or --public with a file path");
+			if (options.public !== undefined && sameDestination(options.out, options.public)) {
+				throw new Error("--out and --public name the same destination; give each key its own");
 			}
 			const algorithm = options.algorithm as Algorithm;
 			let key = await Key.generate(algorithm, options.id ?? randomKid());
@@ -55,8 +56,8 @@ program
 
 			// Derived before anything is written, so a symmetric key fails without leaving a file.
 			const publicKey = options.public === undefined ? undefined : Key.public(key);
-			if (publicKey) output(options.public, encodeKey(publicKey), false);
 			output(options.out, encodeKey(key), true);
+			if (publicKey) output(options.public, encodeKey(publicKey), false);
 		} catch (error) {
 			console.error("Error generating key:", error instanceof Error ? error.message : error);
 			process.exit(1);
@@ -111,7 +112,7 @@ program
 
 program
 	.command("verify")
-	.description("Verify a token, writing the payload to stdout")
+	.description("Verify a token, writing its verified claims to stdout as normalized JSON")
 	.requiredOption("--key <path>", "Path to the key file")
 	.option("--in <path>", "Path to read the token from. Use - for stdin.", "-")
 	.addOption(new Option("--root <root>", "Path to authorize the token against").hideHelp())
@@ -127,7 +128,7 @@ program
 			if (options.root !== undefined) {
 				Claims.authorize(claims, options.root);
 			}
-			// The token's JSON payload, as `moq auth verify` prints it.
+			// The verified claims, normalized, as `moq auth verify` prints it.
 			console.log(JSON.stringify(encodeClaims(claims), null, 2));
 		} catch (error) {
 			console.error("Error verifying token:", error instanceof Error ? error.message : error);
@@ -140,6 +141,19 @@ function randomKid(): string {
 	const bytes = new Uint8Array(8);
 	crypto.getRandomValues(bytes);
 	return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Whether two output paths reach the same place: both stdout, or one file however spelled. */
+function sameDestination(a: string, b: string): boolean {
+	if (a === "-" || b === "-") return a === b;
+	if (resolve(a) === resolve(b)) return true;
+	try {
+		const [x, y] = [statSync(a), statSync(b)];
+		return x.dev === y.dev && x.ino === y.ino;
+	} catch {
+		// A path that does not exist yet is a new file, distinct from the other.
+		return false;
+	}
 }
 
 /** Write `contents` to `path`, or to stdout for `-`, owner-only when it holds a private key. */

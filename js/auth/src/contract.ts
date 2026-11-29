@@ -243,7 +243,7 @@ export const GrantSchema = z.pipe(
 			 * TEMPORARY(0.22): set it to `true` beside any `link`, since a relay before 0.22 reads it in
 			 * place of `link`, as a plain peer even for an `upstream`: refuse such a relay (a request with
 			 * no `relay`) when that matters. Alone, `true` reads as `link: "peer"`. A grant that names a
-			 * `link` while this is `false` is refused. Removed at the next version migration.
+			 * `link` while this is `false` is refused, and parsing writes `true` beside any `link`. Removed at the next version migration.
 			 */
 			peer: z.optional(z.boolean()),
 		})

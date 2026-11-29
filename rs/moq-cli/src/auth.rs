@@ -60,29 +60,26 @@ impl Args {
 					})?;
 				}
 
-				let public_to_stdout = public.as_deref().is_some_and(is_dash);
-				let private_to_stdout = out_dir.is_none() && out.as_deref().is_none_or(is_dash);
-				if public_to_stdout && private_to_stdout {
+				// `-` is stdout, the default for the private key.
+				let named = |dir: Option<PathBuf>, path: Option<PathBuf>| match dir {
+					Some(dir) => Some(dir.join(format!("{id}.jwk"))),
+					None => path,
+				};
+				let public = named(public_dir, public);
+				let private = named(out_dir, out).unwrap_or_else(|| PathBuf::from("-"));
+				if let Some(public) = &public
+					&& same_destination(public, &private)
+				{
 					anyhow::bail!(
-						"cannot write both keys to stdout; use --out/--public with a file path, or --out-dir/--public-dir"
+						"--out and --public name the same destination; give each key its own file, or --out-dir/--public-dir their own directories"
 					);
 				}
 
-				if let Some(dir) = public_dir {
-					let path = dir.join(format!("{id}.jwk"));
-					write_key(&key.public()?, &path)?;
-				} else if let Some(path) = public {
-					write_key(&key.public()?, &path)?;
-				}
-
-				if let Some(dir) = out_dir {
-					let path = dir.join(format!("{id}.jwk"));
-					write_key(&key, &path)?;
-				} else if let Some(path) = out {
-					write_key(&key, &path)?;
-				} else {
-					let encoded = key.to_base64()?;
-					println!("{encoded}");
+				// Derived before anything is written, so a symmetric key fails without leaving a file.
+				let public = public.map(|path| anyhow::Ok((key.public()?, path))).transpose()?;
+				write_key(&key, &private)?;
+				if let Some((public, path)) = public {
+					write_key(&public, &path)?;
 				}
 			}
 
@@ -231,7 +228,7 @@ enum Command {
 	/// Ask a relay to re-check matching sessions now.
 	Revalidate(SessionFilter),
 
-	/// Verify a token, writing its JSON payload to stdout.
+	/// Verify a token, writing its verified claims to stdout as normalized JSON.
 	Verify {
 		/// Path to the key file. Use `-` for stdin (requires `--in` to be a file).
 		#[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("jwk", "json"))]
@@ -813,6 +810,18 @@ fn is_dash(path: &std::path::Path) -> bool {
 	path == std::path::Path::new("-")
 }
 
+/// Whether two output paths reach the same place: both stdout, or one file however spelled.
+fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
+	if is_dash(a) || is_dash(b) {
+		return is_dash(a) && is_dash(b);
+	}
+	if std::path::absolute(a).ok() == std::path::absolute(b).ok() {
+		return true;
+	}
+	// A path that does not exist yet is a new file, distinct from the other.
+	matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
 fn write_key(key: &moq_auth::Key, path: &std::path::Path) -> anyhow::Result<()> {
 	if is_dash(path) {
 		println!("{}", key.to_base64()?);
@@ -1374,14 +1383,24 @@ link = "none"
 		assert_eq!(written[0].file_name().unwrap().to_str().unwrap(), format!("{kid}.jwk"));
 	}
 
-	// Both halves on stdout would interleave into one unparseable blob, so it's
-	// rejected up front rather than written.
+	// Both halves in one place would interleave on stdout, or leave the private key in the
+	// file meant to be published, so it's rejected up front rather than written.
 	#[tokio::test]
-	async fn both_keys_to_stdout_is_rejected() {
-		let err = run(&["moq", "auth", "generate", "--algorithm", "ES256", "--public", "-"])
-			.await
-			.unwrap_err();
-		assert!(err.to_string().contains("cannot write both keys to stdout"), "{err}");
+	async fn both_keys_to_one_destination_is_rejected() {
+		let dir = tempfile::tempdir().unwrap();
+		let file = dir.path().join("key.jwk");
+		let file = file.to_str().unwrap();
+		let dir = dir.path().to_str().unwrap();
+		for args in [
+			&["--public", "-"][..],
+			&["--out", file, "--public", file],
+			&["--out-dir", dir, "--public-dir", dir],
+		] {
+			let argv = [&["moq", "auth", "generate", "--algorithm", "ES256"][..], args].concat();
+			let err = run(&argv).await.unwrap_err();
+			assert!(err.to_string().contains("same destination"), "{args:?}: {err}");
+		}
+		assert!(std::fs::read_dir(dir).unwrap().next().is_none(), "a key was written");
 	}
 
 	#[tokio::test]

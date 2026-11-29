@@ -116,10 +116,16 @@ impl KeySet {
 			.cloned()
 	}
 
-	/// Sign the claims with the first key in the set that supports signing.
+	/// Sign the claims with the first key in the set that supports signing. A set of several
+	/// keys signs only with one that has a `kid`, since it verifies only a token naming one.
 	pub fn sign(&self, payload: &Claims) -> crate::Result<String> {
+		let multiple = self.keys.len() > 1;
 		let key = self
-			.find_supported_key(&KeyOperation::Sign)
+			.keys
+			.iter()
+			.find(|key| {
+				key.operations.contains(&KeyOperation::Sign) && key.is_private() && (!multiple || key.kid.is_some())
+			})
 			.ok_or(KeyError::NoSigningKey)?;
 		key.sign(payload)
 	}
@@ -301,6 +307,26 @@ mod tests {
 		let result = set.sign(&claims);
 		assert!(result.is_err());
 		assert!(result.unwrap_err().to_string().contains("cannot find signing key"));
+	}
+
+	/// A set of several keys verifies only a token naming its key, so it never signs one
+	/// that cannot, and a lone key without a `kid` still signs.
+	#[test]
+	fn a_set_of_several_keys_signs_with_a_kid() {
+		let claims = create_test_claims();
+		let anonymous = Arc::new(create_test_key(None));
+		let set = KeySet {
+			keys: vec![anonymous.clone(), Arc::new(create_test_key(Some("1")))],
+		};
+		set.verify(&set.sign(&claims).unwrap()).unwrap();
+
+		let set = KeySet {
+			keys: vec![anonymous.clone(), Arc::new(create_test_key(None))],
+		};
+		assert!(set.sign(&claims).is_err());
+
+		let set = KeySet { keys: vec![anonymous] };
+		set.verify(&set.sign(&claims).unwrap()).unwrap();
 	}
 
 	#[test]

@@ -104,7 +104,7 @@ const claims = await Key.verify(key, token); // signature, kid, strict claims, a
 const permissions = Claims.authorize(claims, "rooms/meeting-123"); // prefixes relative to the path
 ```
 
-Or as a CLI, which prints the token's JSON payload as `moq auth verify` does:
+Or as a CLI, which prints the verified claims as normalized JSON (prefixes in their `room/**` subtree spelling), as `moq auth verify` does:
 
 ```bash
 moq-auth verify --key root.jwk --in alice.jwt

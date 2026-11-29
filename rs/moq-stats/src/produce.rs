@@ -17,7 +17,7 @@ use crate::{
 
 /// Settings for a [`Producer`]. Construct with [`Config::new`] and chain
 /// the `with_*` setters (e.g.
-/// `Config::new().with_origin(origin).with_prefix(".foo")`), then hand it
+/// `Config::new().with_origin(origin).with_prefix(".foo".parse()?)`), then hand it
 /// to [`Producer::new`].
 ///
 /// With no origin set the resulting producer is a no-op: its registry is
@@ -182,7 +182,8 @@ impl Producer {
 	/// so the caller decides what a panic in it ends. With no origin the producer
 	/// is a no-op: its registry is disabled and the publisher returns at once.
 	///
-	/// Returns [`Error::ZeroInterval`](crate::Error::ZeroInterval) if `config.interval` is zero.
+	/// Returns [`Error::ZeroInterval`](crate::Error::ZeroInterval) if `config.interval` is zero, and
+	/// [`Error::InvalidPrefix`](crate::Error::InvalidPrefix) if `config.prefix` is no broadcast path.
 	pub fn new(config: Config) -> crate::Result<(Self, Publisher)> {
 		if config.interval.is_zero() {
 			return Err(crate::Error::ZeroInterval);
@@ -209,7 +210,7 @@ impl Producer {
 			return Ok((producer, Publisher(Run::Done)));
 		};
 
-		let path = Path::new(prefix.as_str())?;
+		let path = Path::new(prefix.as_str()).map_err(crate::Error::InvalidPrefix)?;
 		let mut registry = moq_net::stats::Config::new().with_exclude(prefix.clone());
 		if roots {
 			// Where a relay mounts each root's view: a read there counts as no root's traffic.

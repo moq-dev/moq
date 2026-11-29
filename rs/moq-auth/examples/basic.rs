@@ -6,7 +6,7 @@ fn main() -> anyhow::Result<()> {
 	// Generate an HMAC key with a random key ID.
 	let key = moq_auth::Key::generate(moq_auth::Algorithm::HS256, Some(moq_auth::KeyId::random()))?;
 
-	// Serialize the key to a JWK JSON string.
+	// Serialize the key as base64url JWK JSON, the form `moq auth generate` writes.
 	let key_str = key.to_base64()?;
 	println!("Generated key:\n{key_str}\n");
 

@@ -339,7 +339,7 @@ pub enum Error {
 
 	/// A [`Producer`]'s prefix is not a valid broadcast path, such as one too long.
 	#[error("invalid stats prefix: {0}")]
-	InvalidPrefix(#[from] moq_net::path::Error),
+	InvalidPrefix(moq_net::path::Error),
 
 	/// An [`aggregate::Consumer`] was configured with a zero grace.
 	#[error("aggregate grace must be non-zero")]
