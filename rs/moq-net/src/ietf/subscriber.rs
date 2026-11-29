@@ -658,7 +658,7 @@ impl RangeWriter {
 			first_id: id,
 			extensions: true,
 			has_end: true,
-			fetchable,
+			hole: (!fetchable).then_some(0),
 			last: None,
 		}
 	}
@@ -6352,7 +6352,7 @@ impl RecvGroup {
 				first_id,
 				extensions: group.flags.has_extensions,
 				has_end: group.flags.has_end,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})?;
 		}
@@ -8372,7 +8372,7 @@ fn open_fill_group(
 		first_id: 0,
 		extensions: true,
 		has_end: true,
-		fetchable: true,
+		hole: None,
 		last: None,
 	})?;
 	*head = Some((key, 0, crate::recv::Group::new(producer)));
@@ -16165,7 +16165,7 @@ mod stitch_tests {
 			let mut group = consumer.recv_group().await.unwrap().unwrap();
 			assert_eq!(group.wire().unwrap().first_id, 6);
 			assert!(
-				group.wire().unwrap().fetchable,
+				group.wire().unwrap().fetchable(),
 				"a contiguous tail adds no gap to the FETCH head"
 			);
 			for id in [6, 8, 9] {
@@ -18075,7 +18075,7 @@ mod stitch_tests {
 
 		let mut group = fetch.await.expect("the group is cached");
 		let wire = group.wire().expect("relayed");
-		assert_eq!((wire.first_object, wire.first_id, wire.fetchable), (false, 66, true));
+		assert_eq!((wire.first_object, wire.first_id, wire.fetchable()), (false, 66, true));
 		assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"c");
 		assert!(group.read_frame().await.unwrap().is_none());
 	}

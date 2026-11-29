@@ -15778,7 +15778,7 @@ mod test {
 				first_id: 6,
 				extensions: false,
 				has_end: true,
-				fetchable: false,
+				hole: Some(0),
 				last: None,
 			})
 			.unwrap();
@@ -15846,7 +15846,7 @@ mod test {
 				first_id: 6,
 				extensions: false,
 				has_end: true,
-				fetchable: false,
+				hole: Some(0),
 				last: None,
 			})
 			.unwrap();
@@ -15892,7 +15892,7 @@ mod test {
 				first_id: 6,
 				extensions: false,
 				has_end: true,
-				fetchable: false,
+				hole: Some(0),
 				last: None,
 			})
 			.unwrap();
@@ -15990,7 +15990,7 @@ mod test {
 				first_id: 0,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();

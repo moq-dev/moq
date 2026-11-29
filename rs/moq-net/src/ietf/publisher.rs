@@ -532,11 +532,6 @@ impl FindFetch {
 					let info = ready!(resolving.poll_ok(waiter))?;
 					let cached = track.peek_group(self.key);
 					let wire = cached.as_ref().and_then(|group| group.wire());
-					if wire.as_ref().is_some_and(|wire| !wire.fetchable)
-						|| cached.as_ref().is_some_and(|group| misses_head(group, self.skip))
-					{
-						return Poll::Ready(Err(Error::Unsupported));
-					}
 					// Relayed Object IDs in the same scheme need not match ordinals; when relaying
 					// across dense and timed modes, translate via the frame ordinal or timed ID.
 					// An offset moq-lite or local copy cannot prove the timed IDs before it, so
@@ -545,6 +540,14 @@ impl FindFetch {
 					let same_mode = cached
 						.as_ref()
 						.is_some_and(|group| group_relayed_same_mode(group, timed_egress));
+					// Timed IDs translated from an ordinal copy hold up to its first hole, so the
+					// write refuses only a FETCH that reaches it.
+					let partial = timed_egress && !same_mode;
+					if wire.as_ref().is_some_and(|wire| !wire.fetchable() && !partial)
+						|| cached.as_ref().is_some_and(|group| misses_head(group, self.skip))
+					{
+						return Poll::Ready(Err(Error::Unsupported));
+					}
 					let frame_start = match (&wire, &cached, same_mode, timed_egress) {
 						(_, Some(group), true, _) => self.skip.min(group.first_frame()),
 						(Some(w), Some(group), false, _) if !w.first_object || group.first_frame() > 0 => 0,
@@ -7600,7 +7603,7 @@ impl FetchGroupWrite {
 		version: Version,
 		priority: u8,
 	) -> Result<Self, Error> {
-		if group.wire().is_some_and(|wire| !wire.fetchable) || misses_head(&group, slice.skip) {
+		if misses_head(&group, slice.skip) {
 			return Err(Error::Unsupported);
 		}
 		let same_mode = group_relayed_same_mode(&group, false);
@@ -7626,15 +7629,34 @@ impl FetchGroupWrite {
 	}
 
 	/// Emit moq-timestamp Object IDs when `timed`, refusing a group that starts past a frame
-	/// whose ID this copy cannot prove.
+	/// whose ID this copy cannot prove. Anything else refuses a copy missing an Object ID it
+	/// can't account for.
 	fn timed(mut self, timed: bool) -> Result<Self, Error> {
 		self.timed = timed && self.version.timestamp_object_ids() && self.group.timescale().is_some();
 		self.same_mode = group_relayed_same_mode(&self.group, self.timed);
-		if self.timed && !self.same_mode {
+		if !self.translating() && self.group.wire().is_some_and(|wire| !wire.fetchable()) {
+			return Err(Error::Unsupported);
+		}
+		if self.translating() {
 			self.ids = TimedIds::at(&self.group)?;
 			self.index = self.ids.next_min();
 		}
 		Ok(self)
+	}
+
+	/// Whether this fetch derives moq-timestamp IDs from frame timestamps rather than relay
+	/// the copy's own.
+	fn translating(&self) -> bool {
+		self.timed && !self.same_mode
+	}
+
+	/// Refuse the frame at `ordinal` once it lies at or past where this copy can derive IDs
+	/// ([`group::Consumer::unproven`]), or the end when the copy lacks an ID before it.
+	fn check_proven(&self, ordinal: u64) -> Result<(), Error> {
+		match self.translating() && self.group.unproven().is_some_and(|hole| ordinal >= hole) {
+			true => Err(Error::Unsupported),
+			false => Ok(()),
+		}
 	}
 
 	/// Follow the last object with `tail`: draft-23 (section 3.2.2) makes a publisher mark
@@ -7757,7 +7779,10 @@ impl FetchGroupWrite {
 			match &mut self.state {
 				FetchGroupState::Yield => {
 					ready!(self.budget.poll_yield(waiter));
-					if self.group.wire().is_some_and(|wire| !wire.fetchable)
+					if self
+						.group
+						.wire()
+						.is_some_and(|wire| !wire.fetchable() && !self.translating())
 						|| misses_head(&self.group, self.slice.skip)
 						|| (!self.same_mode
 							&& self
@@ -7793,6 +7818,7 @@ impl FetchGroupWrite {
 							if Self::capped(self.slice, self.index) {
 								return Poll::Ready(self.finish());
 							}
+							self.check_proven(self.group.index() - 1)?;
 							if self.index < self.slice.skip {
 								self.state = FetchGroupState::Skip(frame);
 								continue;
@@ -7815,7 +7841,10 @@ impl FetchGroupWrite {
 							self.index += 1;
 							self.state = FetchGroupState::Partial { frame, chunk: None };
 						}
-						FillStep::Done => return Poll::Ready(self.finish()),
+						FillStep::Done => {
+							self.check_proven(self.group.index())?;
+							return Poll::Ready(self.finish());
+						}
 					}
 				}
 				FetchGroupState::Batch { next, payload } => {
@@ -7837,12 +7866,14 @@ impl FetchGroupWrite {
 					if Self::capped(self.slice, self.index) {
 						return Poll::Ready(self.finish());
 					}
+					let ordinal = self.group.index() - (self.buf.len() - *next + 1) as u64;
 					let frame = frame.clone();
 					let (id, tie) = self.next_id(frame.fields.as_deref(), frame.frame.timestamp)?;
 					self.index = id;
 					if Self::capped(self.slice, self.index) {
 						return Poll::Ready(self.finish());
 					}
+					self.check_proven(ordinal)?;
 					if self.index < self.slice.skip {
 						self.index += 1;
 						self.group.keep_alive();
@@ -8209,6 +8240,15 @@ impl GroupServe {
 		self
 	}
 
+	/// Whether a stream can name the frame at `ordinal`, or the end once every frame is read:
+	/// always, unless it is `translating` moq-timestamp IDs from an ordinal copy and `ordinal`
+	/// lies at or past the copy's first hole ([`group::Consumer::unproven`]), whose IDs may
+	/// sit higher. The ID it derives there is still a lower bound, so a slice ending at or
+	/// below it was answered first.
+	fn proven(group: &group::Consumer, translating: bool, ordinal: u64) -> bool {
+		!translating || group.unproven().is_none_or(|hole| ordinal < hole)
+	}
+
 	fn bounded(mut self, bounds: kio::Consumer<ServeRange>, retired: Arc<AtomicBool>) -> Self {
 		self.bounds = Some(bounds);
 		self.retired = retired;
@@ -8526,6 +8566,9 @@ impl GroupServe {
 								if self.slice.until.is_some_and(|until| id >= until) {
 									break 'serve Ok(());
 								}
+								if !Self::proven(&self.group, self.timed && !self.same_mode, ordinal) {
+									break 'serve Err(Error::Unsupported);
+								}
 								if id < self.slice.skip {
 									continue;
 								}
@@ -8582,6 +8625,9 @@ impl GroupServe {
 										if self.slice.until.is_some_and(|until| id >= until) {
 											break 'serve Ok(());
 										}
+										if !Self::proven(&self.group, self.timed && !self.same_mode, ordinal) {
+											break 'serve Err(Error::Unsupported);
+										}
 										if id < self.slice.skip {
 											// The skipped partial frame still drains before the next object.
 											*frame = Some((next, false));
@@ -8612,6 +8658,10 @@ impl GroupServe {
 										}
 									}
 									Poll::Ready(Ok(None)) => {
+										if !Self::proven(&self.group, self.timed && !self.same_mode, self.group.index())
+										{
+											break 'serve Err(Error::Unsupported);
+										}
 										if !self.ended
 											&& let Some(end) = Self::end_object(
 												&self.group,
@@ -9385,7 +9435,7 @@ mod group_priority_test {
 				first_id: 3,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -13818,7 +13868,7 @@ mod serve_tests {
 						first_id: 5,
 						extensions: true,
 						has_end: true,
-						fetchable: true,
+						hole: None,
 						last: None,
 					})
 					.unwrap();
@@ -14179,7 +14229,7 @@ mod serve_tests {
 					first_id: 0,
 					extensions: true,
 					has_end: true,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
@@ -15431,7 +15481,7 @@ mod serve_tests {
 				first_id: 0,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -22395,6 +22445,10 @@ fn timed_end(group: &group::Consumer, frame: u64) -> Option<u64> {
 			_ => None,
 		};
 	}
+	// An ID this copy lacks before `frame` may sit between the last frame and the end.
+	if group.unproven().is_some_and(|hole| frame >= hole) {
+		return None;
+	}
 	group.timed_id(frame - 1).map(|id| id.saturating_add(1))
 }
 
@@ -23006,7 +23060,7 @@ mod range_tests {
 				first_id: 0,
 				extensions: false,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -23644,8 +23698,7 @@ mod compression_tests {
 	}
 
 	/// A draft-22 copy holding Objects 0 and 2 derives draft-23 timestamp IDs once a gap declares
-	/// Object 1 never existed; without that, it may lack a frame, so it derives none and its
-	/// streams refuse.
+	/// Object 1 never existed; without that, it may lack a frame, so it derives only frame 0's.
 	#[test]
 	fn a_legacy_copy_derives_timestamp_ids_across_declared_gaps() {
 		let mut info = track::Info::timed().with_timescale(Timescale::MILLI);
@@ -23663,7 +23716,7 @@ mod compression_tests {
 					first_id: 0,
 					extensions: true,
 					has_end: true,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
@@ -23694,7 +23747,120 @@ mod compression_tests {
 					assert_eq!(consumer.timed_id(1), Some(1), "{label}");
 					assert!(TimedIds::at(&consumer).is_ok(), "{label}");
 				}
-				false => assert!(matches!(TimedIds::at(&consumer), Err(Error::Unsupported)), "{label}"),
+				false => {
+					assert_eq!((consumer.timed_id(0), consumer.timed_id(1)), (Some(0), None), "{label}");
+					assert_eq!(consumer.unproven(), Some(1), "{label}");
+					assert!(TimedIds::at(&consumer).is_ok(), "{label}");
+				}
+			}
+		}
+	}
+
+	/// A draft-22 copy holding Objects 0, 1 and 3, missing Object 2 with no gap mark, serves a
+	/// draft-23 subscription or FETCH that ends before the frame after the hole, whose derived
+	/// ID (100) is a lower bound on its true one. One reaching past it, or to the group's end,
+	/// is refused rather than given IDs that could name another copy's frames.
+	#[kio::test]
+	async fn a_legacy_copy_serves_timestamp_ids_up_to_its_hole() {
+		use crate::lite::test_transport::{Log, SinkSend, SinkSession};
+
+		let mut info = track::Info::timed().with_timescale(Timescale::MILLI);
+		info.properties = Some(Arc::new(crate::model::object::TrackProperties {
+			version: Version::Draft22,
+			values: Vec::new(),
+		}));
+		let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info);
+		let mut group = track.create_empty(group::Info { start: 1000 }).unwrap();
+		group
+			.set_wire(group::Wire {
+				sparse: false,
+				first_object: true,
+				first_id: 0,
+				extensions: false,
+				has_end: true,
+				hole: None,
+				last: None,
+			})
+			.unwrap();
+		for (id, ms) in [(0, 1000), (1, 1033), (3, 1100)] {
+			group.mark_gap(id, None).unwrap();
+			let mut frame = group
+				.create_object(crate::frame::Header {
+					info: crate::frame::Info {
+						size: 1,
+						timestamp: Timestamp::from_millis(ms).unwrap(),
+					},
+					fields: Some(Arc::new(crate::model::object::Fields {
+						id,
+						properties: Default::default(),
+					})),
+					inflated: None,
+				})
+				.unwrap();
+			frame.write(bytes::Bytes::from_static(b"x")).unwrap();
+			group = frame.finish().unwrap();
+		}
+		let group = group.finish().unwrap();
+		assert_eq!(group.consume().unproven(), Some(2));
+
+		// The IDs a subscription stream wrote, or `None` when it was refused.
+		for (until, served) in [
+			(Some(34), Some(vec![0, 33])),
+			(Some(100), Some(vec![0, 33])),
+			(Some(101), None),
+			(None, None),
+		] {
+			let log = Log::default();
+			let mut serve = GroupServe::new(
+				crate::driver::Transport::new(SinkSession::new(log.clone())),
+				ietf::GroupHeader {
+					track_alias: 1,
+					group_id: 1000,
+					sub_group_id: 0,
+					publisher_priority: 128,
+					flags: Default::default(),
+				},
+				Rank::solo(kio::Producer::new(0i8).consume()),
+				group.consume(),
+				Version::Draft23,
+				GroupSlice { skip: 0, until },
+			)
+			.timed(true);
+			let res = kio::wait(|waiter| serve.poll_serve(waiter)).await;
+			let ids = res.is_ok().then(|| {
+				let written = log.writes.lock().unwrap().clone();
+				let mut r = crate::coding::Decoder::new(&written, Version::Draft23.into());
+				ietf::GroupHeader::decode(&mut r, Version::Draft23).unwrap();
+				let (mut ids, mut prior) = (Vec::new(), None);
+				while !r.is_empty() {
+					let delta = r.varint().unwrap();
+					let id = prior.map_or(delta, |prior: u64| prior + 1 + delta);
+					let properties = r.varint().unwrap();
+					r.slice(properties as usize).unwrap();
+					let size = r.varint().unwrap();
+					r.slice(size as usize).unwrap();
+					ids.push(id);
+					prior = Some(id);
+				}
+				ids
+			});
+			assert_eq!(ids, served, "subscription until {until:?}: {res:?}");
+
+			let stream = crate::transport::boxed::SendStream::new(SinkSend::new(Log::default()));
+			let mut writer = Writer::new(Ranked::new(stream, None), Version::Draft23);
+			let mut write = FetchGroupWrite::new(
+				group.consume(),
+				1000,
+				GroupSlice { skip: 0, until },
+				Version::Draft23,
+				0,
+			)
+			.and_then(|write| write.timed(true))
+			.unwrap();
+			let res = kio::wait(|waiter| write.poll(waiter, &mut writer)).await;
+			assert_eq!(res.is_ok(), served.is_some(), "fetch until {until:?}: {res:?}");
+			if let Err(err) = res {
+				assert!(matches!(err, Error::Unsupported), "fetch until {until:?}: {err:?}");
 			}
 		}
 	}
@@ -23718,7 +23884,7 @@ mod compression_tests {
 				first_id: 34,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -23773,7 +23939,7 @@ mod compression_tests {
 					first_id: 33,
 					extensions: true,
 					has_end: true,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
@@ -23896,7 +24062,7 @@ mod compression_tests {
 				first_id: 0,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -23970,7 +24136,7 @@ mod compression_tests {
 				first_id: 0,
 				extensions: false,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -24058,7 +24224,7 @@ mod compression_tests {
 				first_id: 0,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -24151,7 +24317,7 @@ mod compression_tests {
 				first_id: 33,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();

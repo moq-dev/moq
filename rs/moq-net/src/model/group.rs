@@ -959,8 +959,19 @@ pub(crate) struct Wire {
 	pub first_id: u64,
 	pub extensions: bool,
 	pub has_end: bool,
-	pub fetchable: bool,
+	/// The first frame of an ordinal copy that follows an Object ID it lacks with no gap mark.
+	/// The frames before it keep their place in the group; it and every frame after don't.
+	pub hole: Option<u64>,
 	pub last: Option<u64>,
+}
+
+#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+impl Wire {
+	/// Whether every Object ID this copy lacks is accounted for, so a FETCH of any part of it
+	/// gets what upstream would answer.
+	pub fn fetchable(&self) -> bool {
+		self.hole.is_none()
+	}
 }
 
 /// Where a group sits in presentation time.
@@ -1056,7 +1067,7 @@ impl GroupState {
 
 	/// Each frame's moq-timestamp Object ID and timestamp value in order, from frame 0 through
 	/// any in flight, for the group starting at `start`; `None` once this copy no longer holds
-	/// frame 0.
+	/// frame 0. Stops before [`Self::unproven`].
 	///
 	/// Derived from timestamps alone, so every copy holding frame 0 agrees on them, while a
 	/// copy without it cannot know where a run of tied timestamps pushed the IDs.
@@ -1068,17 +1079,18 @@ impl GroupState {
 			// Timestamp IDs skip ticks with no gap mark, so only a copy from the group's first
 			// object whose IDs match the derived ones vouches for holding every frame.
 			Some(wire) if timestamp_ids => wire.first_object && !wire.sparse,
-			// Ordinal IDs declare each skipped ID with a gap, so a copy whose gaps account for
-			// every ID it lacks, its head's included, holds every frame.
-			Some(wire) => wire.fetchable,
+			// Ordinal IDs declare each skipped ID with a gap, so the frames before the first ID
+			// a copy lacks unaccounted, its head's included, are every frame up to there.
+			Some(_) => true,
 		};
 		if self.held() != 0 || !whole {
 			return None;
 		}
+		let proven = self.unproven(timestamp_ids).map_or(usize::MAX, |hole| hole as usize);
 		let partial = self.partial.as_ref().map(|partial| partial.timestamp);
 		let stamps = self.entries(0, self.committed()).map(|entry| entry.frame.timestamp);
 		let mut prior: Option<(u64, u64)> = None;
-		Some(stamps.chain(partial).map(move |timestamp| {
+		Some(stamps.chain(partial).take(proven).map(move |timestamp| {
 			// A lower timestamp, which only a lite-05/06 copy holds, rides at the highest before
 			// it, as on lite-07 (see `lite::Clock::encode_delta`).
 			let dts = prior.map_or(timestamp.value(), |(_, high)| high.max(timestamp.value()));
@@ -1086,6 +1098,15 @@ impl GroupState {
 			prior = Some((id, dts));
 			(id, dts)
 		}))
+	}
+
+	/// The first frame whose moq-timestamp Object ID this ordinal copy can't derive: the
+	/// [hole](Wire::hole) after an Object ID it lacks unaccounted, which may have pushed the
+	/// IDs after it higher. `None` for a copy missing nothing, or one whose wire IDs are
+	/// timestamp IDs, which judges its head by its first ID instead.
+	#[cfg(feature = "async")]
+	fn unproven(&self, timestamp_ids: bool) -> Option<u64> {
+		self.wire().filter(|_| !timestamp_ids)?.hole
 	}
 
 	/// The committed frames held in `start..end`, in order.
@@ -3031,6 +3052,8 @@ impl Handle {
 		}
 		let mut state = modify(&self.state)?;
 		let offset = state.offset as u64;
+		// Called before the frame carrying `id` is written, so it lands here.
+		let next = state.next_index as u64;
 		if let Some(wire) = state.wire_mut() {
 			let missing = match wire.last {
 				None => id.checked_sub(offset).ok_or(Error::MalformedTrack)?,
@@ -3045,8 +3068,8 @@ impl Handle {
 			// A first object's gap may also cover IDs below where this copy starts. Timestamp
 			// Object IDs skip the ticks between frames with no Prior Object ID Gap, so a FETCH
 			// judges such a copy's missing head by its first ID instead (`ietf::publisher`).
-			if self.track.timestamp_ids() != Some(true) {
-				wire.fetchable &= missing == 0 || gap.is_some_and(|gap| gap >= missing);
+			if self.track.timestamp_ids() != Some(true) && missing > 0 && gap.is_none_or(|gap| gap < missing) {
+				wire.hole.get_or_insert(next);
 			}
 		}
 		Ok(())
@@ -4743,15 +4766,26 @@ impl Consumer {
 	}
 
 	/// The first frame whose moq-timestamp Object ID is at least `id`, or the next frame to be
-	/// written when none is yet; `None` when this copy no longer holds frame 0.
+	/// written when none is yet; `None` when this copy no longer holds frame 0, or can't derive
+	/// the IDs that far ([`Self::unproven`]).
 	#[cfg(feature = "async")]
 	pub(crate) fn timed_frame(&self, id: u64) -> Option<u64> {
 		let state = self.cursor.state.read();
-		let mut ids = state.timed_ids(self.start, self.timestamp_ids() == Some(true))?;
-		Some(match ids.position(|(timed, _)| timed >= id) {
-			Some(index) => index as u64,
-			None => state.next_index as u64,
-		})
+		let timestamp_ids = self.timestamp_ids() == Some(true);
+		let mut ids = state.timed_ids(self.start, timestamp_ids)?;
+		match ids.position(|(timed, _)| timed >= id) {
+			Some(index) => Some(index as u64),
+			None if state.unproven(timestamp_ids).is_some() => None,
+			None => Some(state.next_index as u64),
+		}
+	}
+
+	/// The first frame whose moq-timestamp Object ID this copy can't derive, though it holds
+	/// frame 0: an ordinal copy's frame after an Object ID it lacks with no gap mark, or the
+	/// frame count when that ID comes last. The frames before it keep their IDs.
+	#[cfg(feature = "async")]
+	pub(crate) fn unproven(&self) -> Option<u64> {
+		self.cursor.state.read().unproven(self.timestamp_ids() == Some(true))
 	}
 
 	/// Whether the group finished with every frame written, not cut short by its transport.
@@ -6469,7 +6503,7 @@ mod test {
 				first_id: 0,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -6548,12 +6582,12 @@ mod test {
 					first_id: 6,
 					extensions: true,
 					has_end: true,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
 			group.mark_gap(6, gap).unwrap();
-			assert_eq!(group.wire().unwrap().fetchable, fetchable, "{gap:?}");
+			assert_eq!(group.wire().unwrap().fetchable(), fetchable, "{gap:?}");
 		}
 	}
 
@@ -7268,7 +7302,7 @@ mod test {
 			first_id: 2,
 			extensions: true,
 			has_end: true,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		for wired_first in [true, false] {
@@ -7293,7 +7327,7 @@ mod test {
 			);
 			tail.mark_gap(2, None).unwrap();
 			assert!(
-				tail.handle.state.read().wire().unwrap().fetchable,
+				tail.handle.state.read().wire().unwrap().fetchable(),
 				"no gap below the stream"
 			);
 			tail.write_frame(crate::Timestamp::unscaled(tail.start), Bytes::from_static(b"c"))
@@ -7352,7 +7386,7 @@ mod test {
 			first_id: 2,
 			extensions: false,
 			has_end: true,
-			fetchable: true,
+			hole: None,
 			last: None,
 		})
 		.unwrap();

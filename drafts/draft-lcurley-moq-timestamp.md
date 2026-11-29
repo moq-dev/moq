@@ -125,6 +125,7 @@ A relay forwarding a timed track preserves `Group ID`, `Object ID`, and `TIMESTA
 An object's ID depends on every earlier object in its group, so a relay assigns them from the group's first object in order.
 Any copy of a group then yields the same Object ID and `TIMESTAMP_TIE` for each object, including after failing over to another upstream.
 A relay holding a group without its first object cannot derive them, so it fetches the missing prefix or refuses the request rather than guessing.
+Likewise, a relay holding a group that lacks a later object, such as one received with Object IDs missing and no gap declared, derives IDs only for the objects before it, and serves only what ends before that object.
 
 
 # Untimed Tracks and Age-Based Dropping
