@@ -1106,7 +1106,7 @@ mod tests {
 			config.container = hang::catalog::Container::Legacy;
 			guard.audio.renditions.insert(track.name().to_string(), config);
 		}
-		let mut producer = Producer::new(track, MuxContainer::Legacy(moq_mux::container::Kind::Audio));
+		let mut producer = Producer::new(track, MuxContainer::legacy(moq_mux::container::Kind::Audio));
 
 		// 100ms audio frames in one-second groups.
 		fn write(producer: &mut Producer<MuxContainer>, count: u64, offset: u64) {
@@ -1223,7 +1223,7 @@ mod tests {
 				.insert(track.to_string(), config);
 			let audio = moq_mux::container::Producer::new(
 				audio,
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
 			);
 			Self {
 				_route: route,

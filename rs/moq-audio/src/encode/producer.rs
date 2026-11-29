@@ -1966,7 +1966,7 @@ mod tests {
 				)
 				.await
 				.unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		// Chosen so the tail decides a whole packet: 8838 frames at 44.1 kHz is ~9620
@@ -2012,7 +2012,7 @@ mod tests {
 				.subscribe(moq_net::track::Subscription::default())
 				.await
 				.unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		// Too little to publish a packet, so it all sits in the resampler.
@@ -2055,7 +2055,7 @@ mod tests {
 				.subscribe(moq_net::track::Subscription::default())
 				.await
 				.unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		producer.write(&full_frame(1_000_000)).unwrap();

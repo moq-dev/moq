@@ -2173,7 +2173,7 @@ where
 			match catalog.poll_next(waiter)? {
 				Poll::Ready(Some(snapshot)) => {
 					self.program.cataloged = true;
-					self.program.held_catalog = Some(snapshot);
+					self.program.held_catalog = Some(snapshot.value);
 				}
 				Poll::Ready(None) => {
 					self.program.feed = Feed::Ended;
@@ -5472,7 +5472,7 @@ mod tests {
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let publisher = broadcast.create_track("video", hang::container::track_info(0)).unwrap();
-		let _publisher = Producer::new(publisher, Container::Legacy(MediaKind::Video));
+		let _publisher = Producer::new(publisher, Container::legacy(MediaKind::Video));
 		let source = crate::source::announced(&broadcast.consume()).await;
 		let source = super::ExportSource::for_stream(
 			&source,
@@ -5587,7 +5587,7 @@ mod tests {
 			let mut publishers = Vec::new();
 			for name in ["video", "audio"] {
 				let track = broadcast.create_track(name, hang::container::track_info(0)).unwrap();
-				publishers.push(Producer::new(track, Container::Legacy(MediaKind::Data)));
+				publishers.push(Producer::new(track, Container::legacy(MediaKind::Data)));
 			}
 			let source = crate::source::announced(&broadcast.consume()).await;
 			let mut tracks = Vec::new();

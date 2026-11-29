@@ -2229,7 +2229,7 @@ fn register_verbatim<E: catalog::Catalog>(
 	// published first would be stranded.
 	let media = catalog.media_raw(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	)?;
 
 	let mut guard = catalog.edit()?;
@@ -5593,7 +5593,7 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = Consumer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(track, Container::legacy(crate::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), reader.read_frame())
 			.await
 			.expect("cue read timed out")
@@ -6284,7 +6284,7 @@ pub(super) mod test {
 			.unwrap();
 		let mut reader = crate::container::Consumer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Audio),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Audio),
 		);
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
@@ -6348,7 +6348,7 @@ pub(super) mod test {
 		let track = consumer.track(&name).unwrap().subscribe(None).await.unwrap();
 		let mut reader = crate::container::Consumer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
@@ -7512,7 +7512,7 @@ pub(super) mod test {
 			.unwrap();
 		let mut reader = crate::container::Consumer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 		let published = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await;
 		assert!(
@@ -7911,7 +7911,7 @@ pub(super) mod test {
 			)
 			.await
 			.unwrap();
-		let mut reader = Consumer::new(track, Container::Legacy(crate::container::Kind::Data));
+		let mut reader = Consumer::new(track, Container::legacy(crate::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), reader.read_frame())
 			.await
 			.expect("cue read timed out")
@@ -8211,7 +8211,7 @@ pub(super) mod test {
 			},
 		)]);
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
-		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Container::Legacy(kind));
+		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Container::legacy(kind));
 		let mut frames = Vec::new();
 		let mut breaks = 0;
 		while let Ok(Ok(Some(read))) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read()).await {
@@ -9532,7 +9532,7 @@ pub(super) mod test {
 			},
 		)]);
 		let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
-		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Container::Legacy(kind));
+		let mut reader = crate::container::Consumer::new(track, crate::catalog::hang::Container::legacy(kind));
 		let mut frames = Vec::new();
 		while let Ok(Ok(Some(frame))) = kio::clock::timeout(Duration::from_millis(50), reader.read_frame()).await {
 			if !frame.payload.is_empty() {
@@ -11597,7 +11597,7 @@ pub(super) mod test {
 				.unwrap();
 			let mut reader = crate::container::Consumer::new(
 				track,
-				crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+				crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 			);
 			assert_eq!(reader.read_frame().await.unwrap().unwrap().payload.as_ref(), CUE);
 			import.handle_pmt(pmt(None)).unwrap();

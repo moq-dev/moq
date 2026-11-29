@@ -81,12 +81,12 @@ async fn main() -> anyhow::Result<()> {
 			.context("the track already exists")?;
 		let config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
 		// Each producer owns its catalog entry, so both stay alive until the reader is done.
-		let video_track = write(catalog.video(track, Container::Legacy(Kind::Video), config)?, video())?;
+		let video_track = write(catalog.video(track, Container::legacy(Kind::Video), config)?, video())?;
 		let track = broadcast
 			.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
 			.context("the track already exists")?;
 		let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
-		let audio_track = write(catalog.audio(track, Container::Legacy(Kind::Audio), config)?, audio())?;
+		let audio_track = write(catalog.audio(track, Container::legacy(Kind::Audio), config)?, audio())?;
 		catalog.finish()?;
 
 		let session = client
@@ -129,7 +129,8 @@ async fn main() -> anyhow::Result<()> {
 			let catalog = catalogs
 				.next()
 				.await?
-				.context("catalog ended before declaring its join interval")?;
+				.context("catalog ended before declaring its join interval")?
+				.value;
 			let renditions = catalog.video.renditions.len() + catalog.audio.renditions.len();
 			if catalog.sync.interval.is_some() && renditions == 2 {
 				break catalog;
