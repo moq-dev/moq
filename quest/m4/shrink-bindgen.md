@@ -1,10 +1,10 @@
-# [M] Allowlist checked-in bindgen bindings in moq-vaapi and moq-nvenc
+# [M] Allowlist checked-in bindgen bindings in moq-vaapi
 
 ## Goal
 
-Shrink the ~44k lines of checked-in bindgen bindings in `rs/moq-vaapi/src/bindings/libva.rs` (22.4k lines, only 24.4% of 1,556 pub items used) and `rs/moq-nvenc/src/sys/linux_sys/` (21.9k lines across `nvEncodeAPI.rs`, `cuviddec.rs`, `nvcuvid.rs`, only 12.6% of 849 pub items used) by regenerating them with explicit `bindgen` `--allowlist-*` filters covering only the symbols `moq-vaapi` and `moq-nvenc` actually use, while keeping all 7 native media crates in-tree, keeping runtime `dlopen`, and requiring no libva or CUDA SDK headers at build time.
+Shrink the checked-in bindgen bindings in `rs/moq-vaapi/src/bindings/libva.rs` (22.4k lines, only 24.4% of 1,556 pub items used) by regenerating it with explicit `bindgen` `--allowlist-*` filters covering only the symbols `moq-vaapi` uses and its 12 explicit `pub use bindings::{...}` re-exports in `rs/moq-vaapi/src/lib.rs`, while keeping all 7 native media crates in-tree, keeping runtime `dlopen`, requiring no libva SDK headers at build time, and preserving `moq-vaapi`'s public API unchanged.
 
-Non-goals: moving `moq-vaapi`, `moq-nvenc`, `moq-opus`, `moq-v4l`, `moq-video`, `moq-audio`, or `moq-transcode` out of this repository; adding build-time C header or GPU driver dependencies; breaking `moq-vaapi` or `moq-nvenc` public APIs (verify whether any `sys` / `bindings` items are publicly re-exported and preserve any intentionally public ones).
+Non-goals: moving `moq-vaapi`, `moq-nvenc`, `moq-opus`, `moq-v4l`, `moq-video`, `moq-audio`, or `moq-transcode` out of this repository; adding build-time C header or GPU driver dependencies; trimming `rs/moq-nvenc::sys` or `rs/moq-v4l::sys` (both crates publicly re-export `pub mod sys`, so allowlisting their raw bindings is a breaking public API change and would need a separate breaking quest if ever pursued).
 
 ## Plan
 
@@ -14,10 +14,8 @@ Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning):
 
 Implementation guidance:
 
-- **`rs/moq-vaapi`**: add explicit `--allowlist-function`, `--allowlist-type`, and `--allowlist-var` flags in `rs/moq-vaapi/bindgen.sh` matching every symbol used by `moq-vaapi` (and any public re-export), regenerate `rs/moq-vaapi/src/bindings/libva.rs`, and preserve the existing 32/64-bit VPP struct layout handling and `dlopen` `Va` struct.
-- **`rs/moq-nvenc`**: add a reproducible bindgen allowlist script (or update the existing generation path) for `src/sys/linux_sys/{nvEncodeAPI,cuviddec,nvcuvid}.rs` keeping only the symbols used by `moq-nvenc`'s safe wrappers (and any public items), preserving `dlopen` loading. Check whether the raw `src/sys/headers/*.h` files (6.1k lines) are needed at build time or only during regeneration; if only for regeneration, keep them only if the generation script reads them directly.
-- Also check `rs/moq-v4l` (7.2k lines) for any generated bindgen bloat worth trimming with the same allowlist approach.
-- Update [audit-code](/quest/m3/audit-code.md)'s 2026-11-11 vendored-surface baseline note to reflect that `moq-vaapi` and `moq-nvenc` generated bindings are now allowlisted to used symbols rather than full upstream headers.
-- Validate on Linux (and macOS/Windows cross-check where applicable) with `just check` and `moq-vaapi` / `moq-nvenc` / `moq-video` tests, and report before/after line counts in `## Validation`.
+- **`rs/moq-vaapi`**: `mod bindings` is private in `rs/moq-vaapi/src/lib.rs` with only 12 explicit `pub use bindings::{...}` items, so allowlisting `libva.rs` is non-breaking. Add explicit `--allowlist-function`, `--allowlist-type`, and `--allowlist-var` flags in `rs/moq-vaapi/bindgen.sh` matching every symbol used by `moq-vaapi` and those 12 public re-exports, regenerate `rs/moq-vaapi/src/bindings/libva.rs`, and preserve the existing 32/64-bit VPP struct layout handling and `dlopen` `Va` struct.
+- Update [audit-code](/quest/m3/audit-code.md)'s 2026-11-11 vendored-surface baseline note to reflect that `moq-vaapi`'s generated `libva.rs` bindings are allowlisted to used symbols rather than full upstream headers (leaving `moq-nvenc::sys` and `moq-v4l::sys` intact).
+- Validate on Linux (and cross-check where applicable) with `just check`, `just rs api-diff` (confirming zero public API changes in `moq-vaapi`), and `moq-vaapi` / `moq-video` tests, and report before/after line counts in `## Validation`.
 
-Public API: none (confirm with `just rs api-diff` that no public item in `moq-vaapi` or `moq-nvenc` is accidentally dropped). Wire: none.
+Public API: none. Wire: none.
