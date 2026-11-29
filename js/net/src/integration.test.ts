@@ -177,7 +177,7 @@ test("integration: lite draft-05", async () => {
 });
 
 test("integration: lite subscription options and updates reach the publisher", async () => {
-	const pair = createMockTransportPair(Lite.ALPN_05);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -205,7 +205,7 @@ test("integration: lite subscription options and updates reach the publisher", a
 	})();
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	// A floor of group 1, a concrete group on every draft.
+	// A floor of group 1.
 	const subscriber = remote.track("video").subscribe(
 		withMax({
 			priority: 3,
@@ -217,7 +217,6 @@ test("integration: lite subscription options and updates reach the publisher", a
 	expect(producer.subscription.peek()).toEqual(
 		withMax({
 			priority: 3,
-			// The negotiated lite-06 cannot state a minimum.
 			delay: { max: Duration.millis(250) },
 			order: "descending",
 			ranges: [{ start: 1n, end: 8n }],
@@ -351,7 +350,7 @@ test("integration: lite applies initial and updated group bounds", async () => {
 	const PENDING_ASSERT_MS = 20;
 	const UPDATE_TIMEOUT_MS = 1000;
 
-	const pair = createMockTransportPair(Lite.ALPN_05);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -391,12 +390,15 @@ test("integration: lite applies initial and updated group bounds", async () => {
 		expect(((await updated(subscriber.nextGroup())) as { start: bigint } | undefined)?.start).toBe(UPDATED_GROUP);
 		expect(await updated(subscriber.nextGroup())).toBeUndefined();
 
-		// An open range parks at the live edge instead.
+		// An open range parks at the live edge instead, after the open last group its start falls in.
 		subscriber.update(
 			withMax({
 				delay: { max: Duration.millis(REPLAY_LATENCY_MS) },
 				ranges: [{ start: GROUP_COUNT }],
 			}),
+		);
+		expect(((await updated(subscriber.nextGroup())) as { start: bigint } | undefined)?.start).toBe(
+			GROUP_COUNT - 1n,
 		);
 		expect(await settlesWithin(subscriber.nextGroup(), clock, Duration.millis(PENDING_ASSERT_MS))).toBe(false);
 	} finally {
@@ -413,7 +415,7 @@ test("integration: lite refuses an empty requested range on open and on update",
 	const REPLAY_LATENCY_MS = 5000;
 	const TIMEOUT_MS = 1000;
 
-	const pair = createMockTransportPair(Lite.ALPN_05);
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),

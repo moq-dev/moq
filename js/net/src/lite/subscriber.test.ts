@@ -4198,26 +4198,6 @@ test.each([
 	}
 });
 
-// Only a failed write defers to the responses: an update the wire can't carry still fails the
-// track. Lite-05 sends the start group plus one, past the largest u62 here.
-test("an update whose bound the wire can't carry fails the track", async () => {
-	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
-	const broadcast = subscriber.consume(Path.from("room"));
-	const track = broadcast.track("video").subscribe();
-	try {
-		await opened(0);
-		await answerTrackInfo(streams[0], Version.DRAFT_05);
-		await (await opened(1)).reading;
-		track.update({ ranges: [{ start: 2n ** 62n - 1n }] });
-		expect(await track.closed).toBeInstanceOf(RangeError);
-	} finally {
-		track.close();
-		broadcast.close();
-		subscriber.close();
-	}
-});
-
 // A lite-07 SUBSCRIBE_DROP whose Group End is not past its Group Start is a protocol violation.
 test("a lite-07 drop with an empty span closes the session", async () => {
 	const version = Version.DRAFT_07;

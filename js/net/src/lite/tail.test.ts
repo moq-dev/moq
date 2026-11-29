@@ -25,7 +25,7 @@ import {
 } from "./subscribe.ts";
 import { Subscriber } from "./subscriber.ts";
 import { TrackInfo, Track as TrackMessage } from "./track.ts";
-import { ALPN_05, hasLengthFirst, hasRanges, hasSkip, resolvesStart, Version } from "./version.ts";
+import { ALPN_05, hasLengthFirst, hasRanges, hasSkip, Version } from "./version.ts";
 
 // The subscription's max delay, which is also how long it waits for a group that never arrives.
 const GRACE = Duration.millis(100);
@@ -135,12 +135,13 @@ function answer(version: Version, start: bigint | undefined, id = 0n, largest: E
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (version) => {
-	test("the source start waits for SUBSCRIBE_START where it resolves the start", async () => {
+	// A lite-05/06 copy answers live subscriptions alone, so only lite-07 asks from a key.
+	test.if(hasRanges(version))("the source start waits for SUBSCRIBE_START where it resolves the start", async () => {
 		const { reader, respond } = await subscribed(version, GRACE, { start: 2n });
 		// The accepted copy registers once the SUBSCRIBE write resolves, which can trail the publisher
 		// reading it, so let that run before asking where the source starts.
 		await settle();
-		expect(hooks.sourceStart(reader)).toBe(resolvesStart(version) ? "pending" : undefined);
+		expect(hooks.sourceStart(reader)).toBe("pending");
 		await respond({ start: answer(version, 3n) });
 		await settle();
 		expect(hooks.sourceStart(reader)).toBe(3n);
@@ -368,7 +369,7 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		}
 	});
 
-	test("a floor below SUBSCRIBE_START owes nothing below it", async () => {
+	test.if(hasRanges(version))("a floor below SUBSCRIBE_START owes nothing below it", async () => {
 		using clock = manual();
 		const { subscriber, reader, respond, fin } = await subscribed(version, Duration.millis(60_000), {
 			start: 1n,
@@ -378,9 +379,8 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		group.finish();
 		await group.handled;
 		expect((await reader.recvGroup())?.start).toBe(3n);
-		// The reader still asks for the groups below, which nothing asks upstream for: a lite-05/06 copy
-		// can't be asked by key, and lite-07 asks its range from a time, which the start lands at group
-		// 3, so nothing below is owed.
+		// The reader still asks for the groups below, which nothing asks upstream for: lite-07 asks its
+		// range from a time, which the start lands at group 3, so nothing below is owed.
 		const ended = reader.recvGroup();
 		await respond({ end: new SubscribeEnd(4n) });
 		await fin();
@@ -388,10 +388,9 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 		expect(await reader.closed).toBeNull();
 	});
 
-	// Lite-07 answers the lowered range with a SUBSCRIBE_START of its own. Before it nothing answers
-	// an update, so the publisher may have sent its FIN before reading one: what it newly asked for
-	// below SUBSCRIBE_START is not waited for, which would hold the publisher's draining close.
-	test(`a lowered floor ${hasRanges(version) ? "owes the groups it newly asked for" : "owes nothing below SUBSCRIBE_START"}`, async () => {
+	// Lite-07 answers the lowered range with a SUBSCRIBE_START of its own, so what it newly asked for
+	// is waited for past the FIN.
+	test.if(hasRanges(version))("a lowered floor owes the groups it newly asked for", async () => {
 		using clock = manual();
 		const maxDelay = Duration.millis(60_000);
 		const { subscriber, respond, update, fin, subscriberFin } = await subscribed(version, maxDelay, {
@@ -410,17 +409,13 @@ describe.each([Version.DRAFT_05, Version.DRAFT_06, Version.DRAFT_07])("%s", (ver
 			.subscribe(withMax({ delay: { max: maxDelay }, ranges: [{ start: 1n }] }));
 		// Lite-07 retires the range and adds the lowered one, whose start SUBSCRIBE_START reports.
 		const lowered = await update();
-		if (hasRanges(version)) {
-			// A group key goes out as the time it starts at.
-			expect([lowered.remove, lowered.ranges]).toEqual([[0n], [{ start: { time: 1n } }]]);
-			await respond({ start: answer(version, 1n, 1n) });
-		}
+		// A group key goes out as the time it starts at.
+		expect([lowered.remove, lowered.ranges]).toEqual([[0n], [{ start: { time: 1n } }]]);
+		await respond({ start: answer(version, 1n, 1n) });
 		await respond({ end: new SubscribeEnd(4n) });
 		await fin();
 		// Long enough for a subscription that owed nothing more to have ended.
-		const finished = await settlesWithin(subscriberFin(), clock, Duration.millis(50));
-		expect(finished).toBe(!hasRanges(version));
-		if (!hasRanges(version)) return;
+		expect(await settlesWithin(subscriberFin(), clock, Duration.millis(50))).toBe(false);
 
 		// QUIC does not order streams, so the lowered groups land after the FIN.
 		for (const key of [1n, 2n]) {

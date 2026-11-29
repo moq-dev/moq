@@ -154,17 +154,14 @@ async function backlog(protocol: string, order: Order, update?: Order) {
 	const groups = [0, 1, 2].map(() => writeGroup(video));
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	const subscriber = remote.track("video").subscribe(
-		withMax({
-			delay: { max: MAX_DELAY },
-			order,
-			ranges: [{ start: 0n }],
-		}),
-	);
+	// A lite-05/06 copy answers live subscriptions alone, so it joins live, reaching back over the
+	// backlog its max covers.
+	const ranges = protocol === Lite.ALPN_06 ? {} : { ranges: [{ start: 0n }] };
+	const subscriber = remote.track("video").subscribe(withMax({ delay: { max: MAX_DELAY }, order, ...ranges }));
 	await receive(subscriber, groups.length);
 
 	if (update !== undefined) {
-		subscriber.update(withMax({ delay: { max: MAX_DELAY }, order: update, ranges: [{ start: 0n }] }));
+		subscriber.update(withMax({ delay: { max: MAX_DELAY }, order: update, ...ranges }));
 		await aggregate(video, (upstream) => upstream === update);
 	}
 

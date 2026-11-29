@@ -1,9 +1,9 @@
 // A received lite-07 copy asks its publisher for the groups its readers miss, as the Rust lite
 // subscriber's `RangeFills` does: through its subscription's ranges, and on a SUBSCRIBE of its own
-// for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy refuses
-// every miss with NOT_SUPPORTED.
+// for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy answers
+// live subscriptions alone.
 import { expect, spyOn, test } from "bun:test";
-import { Duration, Elapsed, sleep, timeout } from "@moq/clock";
+import { Duration, sleep, timeout } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { DEFAULT_EXPIRY } from "../cache.ts";
@@ -267,48 +267,35 @@ test("copy fill: lite-06 asks nothing below a start resolved from the budget, an
 // A lite-05/06 copy's groups are keyed by time while its publisher numbers them by sequence, so it
 // asks nothing upstream for what it evicted and refuses the miss with NOT_SUPPORTED, as the Rust
 // `take_fill` does.
-test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s refuses a miss with NOT_SUPPORTED", async (alpn) => {
-	const clock = new Manual();
-	const installed = clock.install();
+// A lite-05/06 copy answers live subscriptions alone, as the Rust copy does, so a range naming a key
+// is refused whether or not the copy holds the group: what a reader gets never depends on the cache.
+test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s refuses keyed history, warm or cold", async (alpn) => {
 	const peer = await peers(alpn);
 	try {
-		const history: Subscription = withMax({
-			ranges: [{ start: 0n }],
-			delay: { max: null },
-			order: "ascending",
-		});
-		const first = peer.remote.track("video").subscribe(history);
+		const keyed: Subscription = withMax({ ranges: [{ start: 3n }], delay: { max: null } });
+		const refused = async (reader: Subscriber) => {
+			const err = await reader.recvGroup().catch((err: unknown) => err);
+			expect(err).toBeInstanceOf(StreamError);
+			expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+		};
+
+		// Cold: the keyed request is the only one, so nothing is cached.
+		const cold = peer.remote.track("video").subscribe(keyed);
+		await refused(cold);
+
+		// Warm: a live reader holds the copy, which caches group 3 as it delivers it.
+		const live = peer.remote.track("video").subscribe();
 		for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
-		expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
-
-		// Both caches age out what nobody touched; only the live edge stays.
-		await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
-		write(hooks.createEmpty(peer.track, 4n), 4n, "live");
-		expect((await first.recvGroup())?.start).toBe(4n);
-		const before = peer.fetches();
-
-		// The same ranges, so nothing changes upstream: only a fill could bring what the copy lost. An
-		// ordered reader sees the miss refused as a gap.
-		const again = peer.remote.track("video").subscribe(history);
-		const ordered = again.ordered();
-		const seen: string[] = [];
-		for (;;) {
-			const item = await clock.drive(timeout(Duration.millis(2000), ordered.nextItem())).catch((err: unknown) => {
-				if (err instanceof Elapsed) return undefined;
-				throw err;
-			});
-			if (!item) break;
-			if (item.kind === "group") seen.push(`group ${item.group.start}`);
-			else
-				seen.push(`gap ${item.start}..${item.end} ${item.error instanceof StreamError ? item.error.code : -1}`);
+		for (let group = await live.recvGroup(); group?.start !== 3n; group = await live.recvGroup()) {
+			expect(group).toBeDefined();
 		}
-		expect(seen).toEqual([`gap 0..4 ${StreamCode.NotSupported}`, "group 4"]);
+		const before = peer.fetches();
+		const warm = peer.remote.track("video").subscribe(keyed);
+		await refused(warm);
 		expect(peer.fetches()).toBe(before);
-		first.close();
-		again.close();
+		live.close();
 	} finally {
 		peer.close();
-		installed.close();
 	}
 });
 
@@ -774,7 +761,6 @@ test.each([Lite.ALPN_07_WIP])(
 // Rust `position_group` does: a cache only makes things faster. A refused head drops the group.
 // Routed, the publisher serves a relay's front, whose route copy asks that route's handler.
 test.each([
-	[Lite.ALPN_06, "local"],
 	[Lite.ALPN_07_WIP, "local"],
 	[Lite.ALPN_07_WIP, "routed"],
 ] as const)("%s: a %s publisher fetches a headless group's head", async (alpn, via) => {

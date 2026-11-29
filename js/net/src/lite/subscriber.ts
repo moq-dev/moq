@@ -1744,7 +1744,10 @@ export class Subscriber {
 			// The setup ended as TRACK_INFO landed: the request is already rejected, so don't
 			// accept it again.
 			state.cancel.signal.throwIfAborted();
-			const model = this.#toModelInfo(answered.info);
+			// Lite-05/06 number groups by sequence, which the copy keys by frame 0: it answers live
+			// subscriptions alone, as one whose upstream said so does. Mirrors the Rust accept.
+			const legacy = this.version === Version.DRAFT_05 || this.version === Version.DRAFT_06;
+			const model = this.#toModelInfo(answered.info, legacy || answered.info.liveOnly);
 			const producer = request.accept(model);
 			const framing = {
 				compress: answered.info.compress,
@@ -1986,7 +1989,8 @@ export class Subscriber {
 	}
 
 	// Map the wire TRACK_INFO onto the model track.Info a producer/consumer holds.
-	#toModelInfo(info: TrackInfo): track.Info {
+	// `liveOnly` marks a copy that answers live subscriptions alone whatever its upstream said.
+	#toModelInfo(info: TrackInfo, liveOnly = info.liveOnly): track.Info {
 		return {
 			timescale: info.timescale ?? null,
 			// Publisher Max Age rides on the wire, so the local media-time budget
@@ -2000,8 +2004,8 @@ export class Subscriber {
 			compression: info.compress ? "deflate" : "none",
 			// Lite-05/06 timestamps may be send times, so the copy's groups skip the rewind check, as
 			// do those of a copy its upstream received that way, which answers live subscriptions alone.
-			...(hasMediaTime(this.version) && !info.liveOnly ? {} : { unchecked: true }),
-			...(info.liveOnly ? { liveOnly: true } : {}),
+			...(hasMediaTime(this.version) && !liveOnly ? {} : { unchecked: true }),
+			...(liveOnly ? { liveOnly: true } : {}),
 		};
 	}
 
