@@ -88,15 +88,6 @@ export function groupBounds(groups: Groups = {}): { start: bigint; end?: bigint 
 }
 
 /**
- * The announce-interest prefix a scope needs on a prefix-shaped wire: its literal head.
- * The peer echoes every suffix beneath it, and the caller filters what arrives. A pattern's
- * literal segments are spelled like a path's, so its head is always a path.
- */
-export function scopeHead(scope: Path.Pattern): Path.Valid {
-	return Path.from(scope.head);
-}
-
-/**
  * Whether a segment of `path` below `prefix` starts with `.`, which hides it from announce
  * discovery unless the request opts in. A path at or above the prefix never hides.
  */
@@ -290,16 +281,6 @@ export function within(path: Path.Valid, scopes: Iterable<Path.Prefixes | undefi
 		out = out ? out.intersect(beneath) : beneath;
 	}
 	return out;
-}
-
-/** Whether the announced prefix's subtree overlaps `scope`. */
-export function scopeOverlaps(scope: Path.Pattern, prefix: Path.Valid): boolean {
-	return scope.overlaps(Path.Pattern.subtree(prefix));
-}
-
-/** What `scope` captures from an exact announced prefix, if it pins every wildcard. */
-export function scopeCaptures(scope: Path.Pattern, prefix: Path.Valid): Path.Pattern[] | undefined {
-	return scope.captures(Path.Pattern.literal(prefix));
 }
 
 /** A half-open run of group keys, `[start, end)`. */
@@ -1206,6 +1187,14 @@ export const hooks: {
 	tryDrop: (subscriber: Subscriber) => (Recv & { kind: "drop" }) | undefined;
 	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
 	fillRuns: (subscriber: Subscriber) => number;
+	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
+	fillFloorSteps: (subscriber: Subscriber) => number;
+	/**
+	 * Where the subscriber's fill floor walks to now, beside the lowest key above its hand-out floor,
+	 * not handed out, that media time judged alone does not put past its widest budget, and whether a
+	 * group it holds has yet to start, which may stop the walk lower.
+	 */
+	fillFloor: (subscriber: Subscriber) => { walked: bigint; live: bigint; unstarted: boolean };
 	/**
 	 * Ask a route copy's fills for the keys of `unproven` a front's resumed reader owes that its
 	 * track cannot prove skipped, once its feed no longer waits for them, returning those its fills
@@ -1902,6 +1891,12 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	fillRuns: () => {
+		throw new Error("track.ts not loaded");
+	},
+	fillFloorSteps: () => {
+		throw new Error("track.ts not loaded");
+	},
+	fillFloor: () => {
 		throw new Error("track.ts not loaded");
 	},
 	askUnproven: () => {

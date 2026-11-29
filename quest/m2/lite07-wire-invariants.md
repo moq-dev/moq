@@ -32,7 +32,6 @@ Public API: none expected. Wire: none unless a counterexample requires a `lite-0
 
 - [Key groups by frame 0 and remove group timestamps from producer APIs](/quest/m2/group-frame-timestamps.md) - freezes frame-0 group keys and removes zigzag before auditing final lite-07 wire invariants
 - [Route every lite-07 SUBSCRIBE through TrackRun and check expiry while restaging](/quest/m2/lite07-single-subscribe-engine.md) - unifies the lite-07 subscribe engine before checking its accounting invariants
-- [Lite-07 timestamp mismatch egress, proven ledger bounds, and finish_at binding parity](/quest/m2/lite07-timestamp-mismatch-and-ledger.md) - lands the proven-ledger bound and egress fixes before proving ledger soundness
 
 ## Related
 

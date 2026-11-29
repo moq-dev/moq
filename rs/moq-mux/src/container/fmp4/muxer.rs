@@ -380,7 +380,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+		let mut producer = crate::container::Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 		producer.write(frame(10_000_000, true)).unwrap();
 		producer.write(frame(10_033_000, false)).unwrap();
 		let _finished = producer.finish().unwrap();
@@ -422,7 +422,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::Legacy(crate::container::Kind::Video));
+		let mut producer = crate::container::Producer::new(track, HangContainer::legacy(crate::container::Kind::Video));
 		producer.write(frame(10_000_000, true)).unwrap();
 		producer.write(frame(10_033_000, false)).unwrap();
 		producer.cut(Some(Timestamp::from_micros(10_066_000).unwrap())).unwrap();
@@ -445,7 +445,7 @@ mod tests {
 			.create_track("v", timed())
 			.unwrap();
 		let mut subscriber = track.subscribe(None).ordered();
-		let mut producer = crate::container::Producer::new(track, HangContainer::Legacy(crate::container::Kind::Data));
+		let mut producer = crate::container::Producer::new(track, HangContainer::legacy(crate::container::Kind::Data));
 		producer
 			.write(Frame {
 				timestamp: Timestamp::ZERO,

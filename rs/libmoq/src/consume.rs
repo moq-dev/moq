@@ -1717,7 +1717,7 @@ mod read_tests {
 		let track = broadcast
 			.create_track("encoded", hang::container::track_info(0))
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Audio);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio);
 		let consumer = moq_mux::container::Consumer::new(
 			track.subscribe(
 				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(

@@ -3132,6 +3132,7 @@ impl Reader {
 			judged: false,
 			excusing: false,
 			live: Arc::default(),
+			stale_under: None,
 		})
 	}
 
@@ -4105,6 +4106,9 @@ pub(super) struct Recover {
 	/// within the reader's window, kept across polls so each costs the groups that arrived
 	/// since; see [`Self::window`].
 	live: Arc<super::track::Live>,
+	/// The budget the group went stale under while waiting for a copy to continue it, which
+	/// names its drop as a stale one.
+	stale_under: Option<Duration>,
 }
 
 enum Fetch {
@@ -4131,6 +4135,7 @@ impl Clone for Recover {
 			judged: self.judged,
 			excusing: false,
 			live: self.live.clone(),
+			stale_under: None,
 		}
 	}
 }
@@ -4353,7 +4358,12 @@ impl Recover {
 				// copy does, unless none will come.
 				(None, Cause::Closed) if done || !route_lost(&self.copy) => return Poll::Ready(Err(Error::NotFound)),
 				(None, Cause::Cut) if staged.is_none() || done => return Poll::Ready(Err(Error::Evicted)),
-				(None, Cause::Cut) => return Poll::Pending,
+				// The track restages: a newer group the copy holds still makes this one stale.
+				(None, Cause::Cut) => {
+					let budget = ready!(self.poll_old(&self.copy, waiter));
+					self.stale_under = Some(budget);
+					return Poll::Ready(Err(Error::Old));
+				}
 				// Nothing serves: a failed copy waits for a route, unless none will come.
 				(None, _) => {
 					return match (failed, done) {
@@ -4394,19 +4404,30 @@ impl Recover {
 				};
 				return Poll::Ready(Err(failed.cloned().unwrap_or(fallback)));
 			}
-			// Judged within the reader's window, as a moved group is: the serving copy's
-			// subscription starts at the boundary, and newer groups it holds for others outside
-			// the window supersede nothing of the reader's.
-			if res.is_pending()
-				&& let Some(budget) = self.poll_budget(waiter)
-				&& serving
-					.poll_stale(self.key, budget.at(self.key), self.window(waiter), &self.live, waiter)
-					.is_ready()
-			{
+			if res.is_pending() {
+				let budget = ready!(self.poll_old(&serving, waiter));
+				self.stale_under = Some(budget);
 				return Poll::Ready(Err(Error::Old));
 			}
 			return res;
 		}
+	}
+
+	/// Poll for the group falling past the reader's budget on `copy`, resolving to the budget
+	/// the verdict is named by. Judged within the reader's window, as a moved group is: the
+	/// serving copy's subscription starts at the boundary, and newer groups it holds for others
+	/// outside the window supersede nothing of the reader's. A group with no reader has no
+	/// reader budget, so it waits for the stage to splice in or drop.
+	fn poll_old(&self, copy: &track::Consumer, waiter: &kio::Waiter) -> Poll<Duration> {
+		let Some(budget) = self.poll_budget(waiter) else {
+			return Poll::Pending;
+		};
+		copy.poll_stale(self.key, budget.at(self.key), self.window(waiter), &self.live, waiter)
+	}
+
+	/// The budget the group went stale under while waiting for a copy to continue it.
+	pub(super) fn stale_under(&self) -> Option<Duration> {
+		self.stale_under
 	}
 
 	/// Whether `serving`, the copy of route `generation`, failed or refused the fetch of the
@@ -4864,6 +4885,7 @@ impl kio::Task for Fetching {
 						judged: false,
 						excusing: false,
 						live: Arc::default(),
+						stale_under: None,
 					})))
 				}
 				// A finished track's last copy failed: the copy served after the end is already
@@ -6581,6 +6603,52 @@ mod test {
 				assert!(wake.0.load(std::sync::atomic::Ordering::Relaxed), "woken once dropped");
 				assert!(matches!(reading.poll_finished(&waiter), Poll::Ready(Ok(1))));
 			}
+		}
+	}
+
+	/// A group cut at a Position End while its parked track restages still goes stale: a newer
+	/// group on the copy being read supersedes it under the reader's budget, rather than the
+	/// reader waiting on the stage. A cache ceiling under that budget names the verdict, since
+	/// upstream may still hold the group.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_cut_group_goes_stale_while_its_track_restages() {
+		for (ceiling, named) in [(None, 1000), (Some(500), 500)] {
+			let routes = Producer::new();
+			let front = logical(&routes);
+			let broadcast = broadcast::Info {
+				cache_duration: ceiling.map(Duration::from_millis),
+				..Default::default()
+			};
+			let a = track::Producer::new(Arc::new(broadcast), "video", crate::track::Info::timed());
+			routes.serve(a.consume());
+			let mut sub = subscribe(&front, Duration::from_secs(1));
+			let mut cut = a.create_group(group::Info { start: 0 }).unwrap();
+			cut.write_frame(ts(0), b"a".as_ref()).unwrap();
+			let mut reading = recv(&mut sub);
+			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
+
+			routes.park();
+			let _staged = routes.stage(copy().consume());
+			cut.handle().bound_back();
+			cut.finish().unwrap();
+			assert!(
+				reading.read_frame().now_or_never().is_none(),
+				"waits for the staged copy"
+			);
+
+			// The group ends where the next starts, a full budget behind the newest.
+			for key in [1000, 3000] {
+				let mut newer = a.create_group(group::Info { start: key }).unwrap();
+				newer.write_frame(ts(key), b"b".as_ref()).unwrap();
+				newer.finish().unwrap();
+			}
+			assert!(matches!(reading.read_frame().now_or_never(), Some(Err(Error::Old))));
+			assert_eq!(
+				reading.expired_under(),
+				Some(Duration::from_millis(named)),
+				"a stale drop, ceiling {ceiling:?}"
+			);
 		}
 	}
 

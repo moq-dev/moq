@@ -15,7 +15,7 @@ main into release.
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ added [proving strict lite-07 wire-affecting implicit invariants](/quest/m2/lite07-wire-invariants.md) to `m2` gating [lite07-finalize](/quest/m2/lite07-finalize.md), checking cache/gap-proof soundness, non-overlapping group spans and timestamps, range/drop/reset accounting, and peer-reachable wire bounds with `kio::model` and Verus before `lite-07` freezes, while the remaining core invariant proofs and Rust TLA+ retirement live in [m4/formal-invariants](/quest/m4/formal-invariants/README.md) (rejected: deferring all invariant proofs past `0.22.0`; pulling all non-wire or `moq-auth` invariants into `m2`).
 
 Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit of 100 recently merged PRs):
-- ✅ Added six pre-0.22 wire, public-API, and behavior quests to `m2`: [routing every lite-07 SUBSCRIBE through TrackRun](/quest/m2/lite07-single-subscribe-engine.md) (deleting `#9687`'s `OneShotFetch` race), [lite-07 timestamp mismatch egress and proven ledger bounds](/quest/m2/lite07-timestamp-mismatch-and-ledger.md) (`#9794`, `#9686`), [clean unwanted drop in moq-json](/quest/m2/moq-json-unwanted-drop.md) (`#9550`), [unifying moq_mux::catalog consumers on Timed and hiding hang::Container audio variants](/quest/m2/catalog-timed-consumers-and-container.md) (`#9714`, `#9553`), [pre-cut API cleanup](/quest/m2/pre-cut-api-cleanup.md) (`#9832` private `cluster::Shared`, `#9835` `Result` constructors in `moq-stats`, `#9518` hidden `poll_quiesce`), and [KeepAlive API reconciliation and PING-only probes](/quest/m2/keep-alive-probes-and-api.md) (`#9698`); confirmed [moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)'s `broadcast.meta()` API stays as-is; verified [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719) fixed `#9607`'s stream-credit shedding vs age-expiry `OLD` drop bug; and pulled [hls-group-end-timing](/quest/m2/hls-group-end-timing.md) and [front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) back from `m3` (reversing `#9842` for those two).
+- ✅ Added six pre-0.22 wire, public-API, and behavior quests to `m2`: [routing every lite-07 SUBSCRIBE through TrackRun](/quest/m2/lite07-single-subscribe-engine.md) (deleting `#9687`'s `OneShotFetch` race), lite-07 timestamp mismatch egress and proven ledger bounds ([moq-dev/moq#9883](https://github.com/moq-dev/moq/pull/9883)) (`#9794`, `#9686`), [clean unwanted drop in moq-json](/quest/m2/moq-json-unwanted-drop.md) (`#9550`), unifying moq_mux::catalog consumers on Timed and hiding hang::Container audio variants ([moq-dev/moq#9875](https://github.com/moq-dev/moq/pull/9875)) (`#9714`, `#9553`), pre-cut API cleanup ([moq-dev/moq#9874](https://github.com/moq-dev/moq/pull/9874)) (`#9832` private `cluster::Shared`, `#9835` `Result` constructors in `moq-stats`, `#9518` hidden `poll_quiesce`), and [KeepAlive API reconciliation and PING-only probes](/quest/m2/keep-alive-probes-and-api.md) (`#9698`); confirmed [moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)'s `broadcast.meta()` API stays as-is; verified [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719) fixed `#9607`'s stream-credit shedding vs age-expiry `OLD` drop bug; and pulled [hls-group-end-timing](/quest/m2/hls-group-end-timing.md) and [front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) back from `m3` (reversing `#9842` for those two).
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
 to m2 hold only what the cut or lite-07 finalization needs, plus
@@ -38,7 +38,8 @@ Decided 2026-11-27 (maintainer, `/quest-plan`):
   bindings, removes `seek(start)`, exposes `drop_groups` in Rust and JS, omits
   lite-07's first `FRAME` delta at `Frame Start = 0`, removes zigzag from
   lite-07, and keeps `GROUP_END` as the last frame's exclusive end.
-- ✅ Added [delete `moq-pattern` and `@moq/pattern`](/quest/m2/delete-moq-pattern.md)
+- ✅ Added delete `moq-pattern` and `@moq/pattern`
+  ([moq-dev/moq#9800](https://github.com/moq-dev/moq/pull/9800))
   and removing `identity` from `hang::catalog` (landed)
   to `m2` before the `0.22.0` cut (rejected: defer either or both to `m3`;
   keep `moq-pattern` or catalog `identity`). Wildcards never transit the wire,
@@ -56,7 +57,7 @@ Decided 2026-11-26 (maintainer, pre-cut quest and consumer audit):
   `error-matches` `Ok(None)` before `0.22.0`; leaving all fences for the next
   API cut).
 - ✅ Moved three non-breaking quests out of m2 so they stop stalling m2 and the
-  five pre-cut release reviews: [TS export audio rate](/quest/m1/ts-export-audio-rate.md)
+  five pre-cut release reviews: [TS export audio rate](/quest/m3/ts-export-audio-rate.md)
   and [TS unpadded audio buffer](/quest/m3/ts-unpadded-audio-buffer.md) to m1 (moved on to m3
   2026-11-28),
   and kio's crates.io publish (since dropped: kio moved back into `rs/kio`) to m0 as a direct
