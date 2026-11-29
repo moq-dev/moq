@@ -18,7 +18,7 @@ export default defineConfig({
 			formats: ["es"],
 		},
 		rollupOptions: {
-			// Keep every published @moq dep (and its subpaths, e.g. @moq/signals/react) external
+			// Keep every published @moq dep (and its subpaths) external
 			// so consumers dedupe against their own copy instead of bundling ours. The private
 			// @moq/ui and its subpaths are never published, so they are bundled.
 			external: (id) => id.startsWith("@moq/") && id !== "@moq/ui" && !id.startsWith("@moq/ui/"),

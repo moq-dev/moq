@@ -123,8 +123,6 @@ such as `relay_auth_refresh`, is not attributable this way.
     Chromium's native `WebSocketStream` (`session.ts:936` already normalizes
     `ArrayBuffer`) and `Array.shift()` in `Scheduler.#datagrams` instead of
     `Queue`.
-  - `js/signals/src/react.ts:15-34`: `useValue` triggers a redundant synchronous
-    re-render on mount for `Derived` signals returning fresh objects.
 
 ## Required
 

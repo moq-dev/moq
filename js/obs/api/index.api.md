@@ -6,14 +6,12 @@ import { Getter } from "@moq/signals";
 
 export interface Config {
 	audio?: {
-		bitrate?: never;
-		bitrateBps?: number;
+		bitrate?: number;
 	};
 	destination: Destination;
 	profile?: string;
 	video?: {
-		bitrate?: never;
-		bitrateBps?: number;
+		bitrate?: number;
 		fps?: number;
 		size?: {
 			height: number;
