@@ -19,8 +19,9 @@ counts as published once its root's metadata lists it.
 A module whose every metadata file already lists its version must match the
 bucket's files exactly, as when a retry follows a failure after its metadata;
 its metadata is then rewritten, finishing what the failed attempt left. --reuse
-names a root to skip instead: the wrapper's hand-kept version is usually already
-published, and a rebuild's fresh signatures never match.
+names a root to skip instead, rewriting only its metadata's checksums: the
+wrapper's hand-kept version is usually already published, and a rebuild's fresh
+signatures never match.
 
 Environment:
   MAVEN_BUCKET  rclone destination (default b2:maven-moq-dev)
@@ -253,11 +254,13 @@ def upload(root, bucket, reuse, now):
     metadata = {coord: bucket.read(f"{publication.path}/{METADATA}") for coord, publication in publications.items()}
     pending = []
     published = set()
+    skipped = set()
     for module in grouped:
         root_publication = module[-1]
         if all(publication.version in listed(metadata[publication.coord], publication) for publication in module):
             if root_publication.coord in reuse:
                 print(f"{root_publication.coord}:{root_publication.version} is already published; skipping it")
+                skipped.add(root_publication.coord)
                 continue
             published.add(root_publication.coord)
         pending.append(module)
@@ -278,16 +281,22 @@ def upload(root, bucket, reuse, now):
                 bucket.put_immutable(publication.dir, directory)
 
     with tempfile.TemporaryDirectory() as scratch:
-        for module in pending:
+        for module in grouped:
+            reused = module[-1].coord in skipped
             for publication in module:
                 local = Path(scratch) / publication.path / METADATA
                 local.parent.mkdir(parents=True, exist_ok=True)
-                local.write_text(merge(metadata[publication.coord], publication, now))
+                # A skipped module's metadata stays as it is, but its checksums
+                # are rewritten in case the attempt that listed it died first.
+                text = metadata[publication.coord] if reused else merge(metadata[publication.coord], publication, now)
+                local.write_text(text)
                 write_checksums(local)
-                bucket.put(local, f"{publication.path}/{METADATA}")
+                if not reused:
+                    bucket.put(local, f"{publication.path}/{METADATA}")
                 for name in CHECKSUMS:
                     bucket.put(local.with_name(f"{METADATA}.{name}"), f"{publication.path}/{METADATA}.{name}")
-            print(f"published {module[-1].coord}:{module[-1].version}")
+            if not reused:
+                print(f"published {module[-1].coord}:{module[-1].version}")
 
 
 def configure(remote):

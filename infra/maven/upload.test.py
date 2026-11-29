@@ -167,6 +167,17 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(self.bucket.files["dev/moq/moq-jvm/0.5.3/moq-jvm-0.5.3.jar"], "jar")
         self.assertEqual(self.versions("moq-ffi"), ["0.4.28"])
 
+    def test_a_reused_wrapper_regains_its_metadata_checksums(self):
+        self.run_upload(self.stage("a", "moq", "0.5.3", ["jvm"]))
+        xml = "dev/moq/moq/maven-metadata.xml"
+        listed = self.bucket.files[xml]
+        # The attempt that listed it died before the checksums.
+        del self.bucket.files[f"{xml}.sha1"]
+        self.run_upload(self.stage("b", "moq", "0.5.3", ["jvm"], content="rebuilt"), reuse=["dev.moq:moq"])
+        self.assertEqual(self.bucket.files[xml], listed)
+        self.assertEqual(self.bucket.files[f"{xml}.sha1"], upload.CHECKSUMS["sha1"](listed.encode()).hexdigest())
+        self.assertEqual(self.bucket.files["dev/moq/moq-jvm/0.5.3/moq-jvm-0.5.3.jar"], "jar")
+
     def test_a_retry_resumes_an_interrupted_upload(self):
         root = self.stage("a", "moq-ffi", "0.4.28", ["jvm"])
         # The first attempt uploaded the variant's files, then died.
