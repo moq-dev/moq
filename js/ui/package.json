@@ -7,6 +7,7 @@
 	"private": true,
 	"exports": {
 		".": "./src/index.ts",
+		"./dom": "./src/dom.ts",
 		"./stats.css": "./src/stats.css"
 	},
 	"sideEffects": false,

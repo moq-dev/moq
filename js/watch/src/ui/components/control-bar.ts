@@ -1,5 +1,5 @@
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
+import * as DOM from "@moq/ui/dom";
 import { fullscreenButton, settingsButton } from "@moq/ui";
 import type MoqWatch from "../../element";
 import type { UiState } from "../state";

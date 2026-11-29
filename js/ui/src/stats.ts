@@ -1,4 +1,4 @@
-import * as DOM from "@moq/signals/dom";
+import * as DOM from "./dom";
 import { icon } from "./button";
 
 /** Which accent a {@link statCard} takes. */

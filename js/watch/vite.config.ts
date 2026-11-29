@@ -17,7 +17,7 @@ export default defineConfig({
 			formats: ["es"],
 		},
 		rollupOptions: {
-			// Keep every published @moq dep (and its subpaths, e.g. @moq/signals/dom) external
+			// Keep every published @moq dep (and its subpaths, e.g. @moq/signals/react) external
 			// so consumers dedupe against their own copy instead of bundling ours. The private
 			// @moq/ui is never published, so it is bundled.
 			// media-captions too: its browser build reads `window.VTTCue` on load, and only

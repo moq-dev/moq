@@ -37,6 +37,30 @@ export interface Getter<T> {
 
 	/** Calls `fn` every time the value changes. */
 	subscribe(fn: Subscriber<T>): Dispose;
+
+	/**
+	 * Calls `fn` with the current value on a microtask, and again every time it changes.
+	 * A {@link Signal} delivers a change before that first call once, as the first call.
+	 */
+	watch(fn: Subscriber<T>): Dispose;
+}
+
+// Implements {@link Getter.watch} over `peek` and `subscribe`, for a readable with no batching of its own.
+function watchVia<T>(source: Pick<Getter<T>, "peek" | "subscribe">, fn: Subscriber<T>): Dispose {
+	let initial = true;
+	const dispose = source.subscribe((value) => {
+		initial = false;
+		fn(value);
+	});
+	queueMicrotask(() => {
+		if (!initial) return;
+		initial = false;
+		fn(source.peek());
+	});
+	return () => {
+		initial = false;
+		dispose();
+	};
 }
 
 /** Write side of a signal: replace or transform the current value. */
@@ -318,6 +342,10 @@ class Changed<T> implements GetPromise<Awaited<T>> {
 		});
 	}
 
+	watch(fn: Subscriber<Awaited<T> | undefined>): Dispose {
+		return watchVia(this, fn);
+	}
+
 	#watch(fn: Listener): Dispose {
 		if (this.#result) return noop;
 		this.#listeners.add(fn);
@@ -432,6 +460,11 @@ export class Once<T> implements GetPromise<T> {
 	/** Calls `fn` when it settles (fires at most once). Returns a function to unsubscribe. */
 	subscribe(fn: (value: T | undefined) => void): Dispose {
 		return this.#signal.subscribe(fn);
+	}
+
+	/** Calls `fn` with the current value (`undefined` while pending) on a microtask, and again when it settles. */
+	watch(fn: (value: T | undefined) => void): Dispose {
+		return this.#signal.watch(fn);
 	}
 
 	/** Resolves with the settled value, immediately if it already settled. Never rejects on its own. */
@@ -1254,6 +1287,11 @@ export class Computed<T> implements Getter<T | undefined> {
 		return this.#signal.subscribe(fn);
 	}
 
+	/** Calls `fn` with the derived value on a microtask, and again every time it changes. */
+	watch(fn: Subscriber<T | undefined>): Dispose {
+		return this.#signal.watch(fn);
+	}
+
 	/**
 	 * Stops recomputing and tracking dependencies. Required for standalone computeds;
 	 * an `effect.computed()` is closed automatically with its parent effect.
@@ -1311,6 +1349,11 @@ export class Derived<const S extends readonly Getter<unknown>[], T> implements G
 	/** Calls `fn` with the derived value every time any source notifies. */
 	subscribe(fn: Subscriber<T>): Dispose {
 		return this.#watch(fn);
+	}
+
+	/** Calls `fn` with the derived value on a microtask, and again every time any source notifies. */
+	watch(fn: Subscriber<T>): Dispose {
+		return watchVia(this, fn);
 	}
 
 	/** Resolves the next time the derived value changes. */

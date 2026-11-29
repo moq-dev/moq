@@ -1,4 +1,5 @@
 import { type Dispose, type Getter, Signal } from "@moq/signals";
+import { watchVia } from "./watch.ts";
 
 type Listener<T> = (value: T) => void;
 
@@ -105,5 +106,9 @@ export class Follow<T> implements Getter<T | undefined> {
 		stopSource = this.#source.changed(changed);
 		stopInner = this.#source.peek()?.changed(changed);
 		return dispose;
+	}
+
+	watch(fn: Listener<T | undefined>): Dispose {
+		return watchVia(this, fn);
 	}
 }

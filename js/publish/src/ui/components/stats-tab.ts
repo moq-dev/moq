@@ -1,6 +1,6 @@
 import { Duration, Instant, now } from "@moq/clock";
 import type { Effect, Getter } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
+import * as DOM from "@moq/ui/dom";
 import { formatBitrate, formatFps, formatHz, graph, statCard, statLine } from "@moq/ui";
 import type MoqPublish from "../../element";
 import { audio as audioIcon, video as videoIcon, wifi as wifiIcon } from "../icons";

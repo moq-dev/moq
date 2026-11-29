@@ -1,6 +1,6 @@
 import type { Catalog } from "@moq/hang";
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
+import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../../element";
 import { check, icon } from "../icons";
 
