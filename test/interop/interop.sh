@@ -1668,8 +1668,9 @@ run_round() {
 run_finish_client() {
     local lang="$1" role="$2" broadcast="$3" url="$4" ack="${5:-}" version limit read_limit
     version=$(cell_version "$lang")
-    # Late readers take the finished tail from the relay's history.
-    [[ -n "$version" || "$role" != publish ]] || version=$(history_version)
+    # Late readers take the finished tail from the relay's history, which their own copy refuses
+    # over moq-lite-05/06, so readers pin lite-07 like the publisher.
+    [[ -n "$version" ]] || version=$(history_version)
     # Setup and the read phase each have a deadline. The latter includes the real media linger.
     read_limit=$(awk -v t="$TIMEOUT" 'BEGIN { print t * 2 }')
     limit=$(awk -v t="$TIMEOUT" 'BEGIN { print t * 4 }')
