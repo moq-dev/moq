@@ -49,7 +49,7 @@ Steps:
    classification of the merged diff, which floors plan additions and edits
    at medium; the historical tier is only evidence of what ran. Credit a
    round only when the diff it reviewed (its recorded base to head) matches
-   the merged diff, or differs only by merges from the base:
+   the merged diff, after any merges from the base:
    - Rung 0 (`XS low`): Sol `medium`
    - Rung 1 (`XS med`, `S low`): Sol `high`
    - Rung 2 (`XS high`, `S med`, `M low`): Sol `xhigh`
