@@ -41,7 +41,8 @@ async fn spawn_relay(auth: auth::Config) -> (u16, tokio::task::JoinHandle<()>) {
 	let mut web_config = web::Config::default();
 	web_config.ws = true;
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
-	let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
+	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
+		.build()
 		.bind()
 		.expect("bind web listener");
 	let port = web.addrs().http.expect("HTTP listener is configured").port();

@@ -21,6 +21,10 @@ pub enum Error {
 	/// The RTMP handshake or session state machine failed.
 	#[error("rtmp session: {0}")]
 	Session(String),
+
+	/// The client cannot play the broadcast, as the rejection sent to it said.
+	#[error("unsupported: {0}")]
+	Unsupported(String),
 }
 
 impl From<std::io::Error> for Error {

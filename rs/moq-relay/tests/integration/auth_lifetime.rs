@@ -261,9 +261,10 @@ async fn spawn_ws_relay_with(
 		.copied()
 		.chain(["moq-lite-07-wip".parse().unwrap()])
 		.collect();
-	let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
+	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 		.with_listen(&listen)
 		.expect("valid listen config")
+		.build()
 		.bind()
 		.expect("bind web listener");
 	let port = web.addrs().http.expect("HTTP listener is configured").port();
