@@ -76,12 +76,13 @@ implementer's choice:
   maintainer decided to resync on.
 - **Fail on sustained drift, or on drops resync can't fix.** These are two
   separate conditions:
-  - Keep the rate-based drift failure, computed on the fit with phase-step
-    samples excluded, and make it count the gap in both directions, not only
-    the rate's own (`lost * slow.signum()`). A source running fast gains
-    lead with its frames arriving early, never late, so only this check
-    catches it. The existing `drift` test (400 ppm against a 500 ms buffer)
-    must still fail.
+  - Keep today's signed rate-based drift failure (`lost * slow.signum()`),
+    computed on the fit with phase-step samples excluded. It already handles
+    fast and slow sources. A fast source gains lead with its frames arriving
+    early, never late, so only this check catches it. Counting the gap in
+    both directions would fail a fast source after a pause the buffer
+    absorbs. `a_source_past_the_drift_limit_fails` (±40 and ±400 ppm) must
+    still fail at all four rates.
   - Separately, fail when frames keep missing their deadlines after a
     resync.
 
