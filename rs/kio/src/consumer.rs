@@ -7,7 +7,7 @@ use crate::{
 	Closed, Counts,
 	channel::{Channel, Ref},
 	waiter::*,
-	weak::UncountedConsumer,
+	weak::ConsumerPassive,
 };
 
 /// The consuming side of a shared state channel.
@@ -168,13 +168,13 @@ impl<T> Consumer<T> {
 		Arc::ptr_eq(&self.state, &other.state)
 	}
 
-	/// Create an [`UncountedConsumer`] for this state.
+	/// Create an [`ConsumerPassive`] for this state.
 	///
 	/// Does not affect ref counts, so it won't prevent auto-close when all
 	/// producers are dropped. It can only mint more consumers, never a
 	/// producer, so read-only access stays read-only.
-	pub fn uncounted(&self) -> UncountedConsumer<T> {
-		UncountedConsumer {
+	pub fn passive(&self) -> ConsumerPassive<T> {
+		ConsumerPassive {
 			state: self.state.clone(),
 			counts: self.counts.clone(),
 		}
