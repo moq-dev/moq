@@ -12601,6 +12601,10 @@ rec {
             packageId = "moq-json";
           }
           {
+            name = "moq-msf";
+            packageId = "moq-msf";
+          }
+          {
             name = "moq-net";
             packageId = "moq-net";
           }

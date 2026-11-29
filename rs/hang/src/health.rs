@@ -455,7 +455,9 @@ fn assess<S: Kind>(sample: &Sample<'_, S>, thresholds: &Thresholds) -> Health {
 				evidence,
 				frames,
 				bytes,
-				bitrate: bytes.zip(interval).and_then(|(bytes, interval)| bitrate(bytes, interval)),
+				bitrate: bytes
+					.zip(interval)
+					.and_then(|(bytes, interval)| bitrate(bytes, interval)),
 			},
 		);
 	}

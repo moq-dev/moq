@@ -162,16 +162,26 @@ mod test {
 	#[test]
 	fn set_refuses_reserved_names() {
 		let mut extra = Extra::default();
-		extra.set("transcript", serde_json::json!({ "track": "transcript.json" })).unwrap();
-		assert_eq!(extra.get("transcript"), Some(&serde_json::json!({ "track": "transcript.json" })));
+		extra
+			.set("transcript", serde_json::json!({ "track": "transcript.json" }))
+			.unwrap();
+		assert_eq!(
+			extra.get("transcript"),
+			Some(&serde_json::json!({ "track": "transcript.json" }))
+		);
 
 		// Every hang root, the retired keys, and every MSF root.
-		let hang = ["version", "video", "audio", "sync", "text", "json", "binary", "stats", "echo", "include"];
+		let hang = [
+			"version", "video", "audio", "sync", "text", "json", "binary", "stats", "echo", "include",
+		];
 		let retired = ["archive", "clock", "media", "timeline"];
 		let msf = ["generatedAt", "isComplete", "tracks", "initDataList"];
 		for name in hang.into_iter().chain(retired).chain(msf) {
 			assert!(
-				matches!(extra.set(name, serde_json::json!({})), Err(crate::Error::ReservedSection(_))),
+				matches!(
+					extra.set(name, serde_json::json!({})),
+					Err(crate::Error::ReservedSection(_))
+				),
 				"{name} must be refused",
 			);
 		}

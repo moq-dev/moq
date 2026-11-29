@@ -540,7 +540,10 @@ mod tests {
 		std::fs::create_dir_all(&stored).unwrap();
 		std::fs::write(
 			stored.join(".info"),
-			moq_archive::Info::new(0, Some(moq_net::Timescale::new(90_000).unwrap())).unwrap().encode().unwrap(),
+			moq_archive::Info::new(0, Some(moq_net::Timescale::new(90_000).unwrap()))
+				.unwrap()
+				.encode()
+				.unwrap(),
 		)
 		.unwrap();
 		let good = publish(&origin, "live/b", Timescale::MILLI);

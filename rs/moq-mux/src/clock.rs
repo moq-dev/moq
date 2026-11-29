@@ -567,7 +567,10 @@ mod tests {
 		// Before 2020 cannot be named on the wire; saturating to the epoch would lie.
 		assert!(Clock::at(epoch(), Wall::UNIX_EPOCH).is_err());
 		assert!(Clock::at(epoch(), moq_epoch() - Duration::from_micros(1)).is_err());
-		assert_eq!(Clock::at(epoch(), moq_epoch()).unwrap().wall().unwrap().wall().value(), 0);
+		assert_eq!(
+			Clock::at(epoch(), moq_epoch()).unwrap().wall().unwrap().wall().value(),
+			0
+		);
 	}
 
 	#[test]

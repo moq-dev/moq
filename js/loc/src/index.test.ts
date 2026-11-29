@@ -23,7 +23,8 @@ function concat(...parts: Uint8Array[]): Uint8Array {
 test("encode and decode round-trip with and without a timescale", () => {
 	const payload = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
 	for (const timescale of [undefined, Time.Timescale(1), Time.Timescale(48_000), Time.Timescale(90_000)]) {
-		const frame = timescale === undefined ? { timestamp: 12_345, payload } : { timestamp: 12_345, timescale, payload };
+		const frame =
+			timescale === undefined ? { timestamp: 12_345, payload } : { timestamp: 12_345, timescale, payload };
 		expect(decode(encode(frame))).toEqual(frame);
 	}
 });
@@ -43,7 +44,9 @@ test("encode writes the timescale before the timestamp, delta-encoded", () => {
 		Varint.encode(PROP_TIMESTAMP - PROP_TIMESCALE),
 		Varint.encode(96_000),
 	);
-	expect(encode({ timestamp: 96_000, timescale: Time.Timescale(48_000), payload })).toEqual(buildFrame(props, payload));
+	expect(encode({ timestamp: 96_000, timescale: Time.Timescale(48_000), payload })).toEqual(
+		buildFrame(props, payload),
+	);
 });
 
 test("decode reads the raw timestamp and per-frame timescale", () => {

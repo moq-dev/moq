@@ -351,10 +351,7 @@ interface Link {
 function connection(link: Link, role: Role, thresholds: Thresholds): Connection {
 	const limits = thresholds.transport;
 	const previous = link.previous;
-	const fresh =
-		previous && (previous.age === undefined || previous.age.le(thresholds.stale))
-			? previous
-			: undefined;
+	const fresh = previous && (previous.age === undefined || previous.age.le(thresholds.stale)) ? previous : undefined;
 	const lost = (counter: (t: Stats.Transport) => number | undefined) => {
 		const current = counter(link.current);
 		const previous = fresh && counter(fresh);
@@ -374,8 +371,7 @@ function connection(link: Link, role: Role, thresholds: Thresholds): Connection 
 	}
 
 	const result: Connection = { verdict: "unknown", evidence };
-	const age = link.current.age;
-	if (age !== undefined && age.saturatingAdd(link.age).gt(thresholds.stale)) {
+	if (link.current.age?.saturatingAdd(link.age).gt(thresholds.stale)) {
 		result.stale = true;
 		for (const e of evidence) e.verdict = "unknown";
 	}

@@ -7,8 +7,8 @@
 import { Wall } from "@moq/clock";
 import type { Path } from "@moq/net";
 import * as z from "zod/mini";
-import { u53Schema } from "./catalog/integers.ts";
 import { MOQ_EPOCH_UNIX_MILLIS } from "./catalog/clock.ts";
+import { u53Schema } from "./catalog/integers.ts";
 import { millisSchema, renditionsSchema } from "./snapshot.ts";
 import { TransportSchema } from "./stats.ts";
 

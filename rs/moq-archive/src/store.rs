@@ -81,8 +81,8 @@ impl<T: ObjectStore> Store<T> {
 
 #[cfg(test)]
 mod tests {
-	use object_store::memory::InMemory;
 	use moq_net::Timescale;
+	use object_store::memory::InMemory;
 
 	use super::*;
 
@@ -151,7 +151,9 @@ mod tests {
 			.await
 			.unwrap();
 		assert!(matches!(
-			store.put_info("video", &Info::new(1, Some(Timescale::new(1_000).unwrap())).unwrap()).await,
+			store
+				.put_info("video", &Info::new(1, Some(Timescale::new(1_000).unwrap())).unwrap())
+				.await,
 			Err(Error::Priority {
 				existing: 0,
 				intended: 1

@@ -23,7 +23,10 @@ export type U53 = number & z.core.$brand<"u53">;
 /**
  * Branded type for nonzero 53-bit unsigned integers: a timescale, which zero cannot express.
  */
-export const nonzeroU53Schema: z.ZodMiniType<U53, number> = z.number().check(z.int(), z.positive(), z.lte(Number.MAX_SAFE_INTEGER)).brand("u53");
+export const nonzeroU53Schema: z.ZodMiniType<U53, number> = z
+	.number()
+	.check(z.int(), z.positive(), z.lte(Number.MAX_SAFE_INTEGER))
+	.brand("u53");
 
 /**
  * Convenience function to create a u8 value
