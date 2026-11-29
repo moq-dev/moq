@@ -187,11 +187,7 @@ impl Connection {
 		if !self.paths.get(id).is_some_and(|p| p.is_open()) {
 			return Err(path::AbandonError::Unknown);
 		}
-		if !self
-			.paths
-			.values()
-			.any(|p| p.id != id && p.is_open() && p.state() == State::Live)
-		{
+		if self.last_live(id) {
 			return Err(path::AbandonError::Last);
 		}
 		self.abandon(now, id, Reason::Local, TransportErrorCode::APPLICATION_ABANDON_PATH);
@@ -392,19 +388,30 @@ impl Connection {
 			cids.reset_token = None;
 		}
 		self.report(path);
-
-		if !self.paths.values().any(Path::is_open) {
-			debug!("no path left open");
-			self.kill(TransportError::NO_VIABLE_PATH("every path abandoned").into());
-			return;
-		}
+		debug_assert!(
+			self.paths.values().any(Path::is_open),
+			"the last open path was abandoned"
+		);
 		self.choose_data_path();
 	}
 
-	/// Abandon `path`, which heard nothing for the idle timeout, unless it is the last open
-	/// path, which the connection's own idle timer ends
+	/// Whether every path but `path` is closed, so abandoning it would leave the connection none
+	pub(super) fn last_open(&self, path: PathId) -> bool {
+		!self.paths.values().any(|p| p.id != path && p.is_open())
+	}
+
+	/// Whether no path but `path` is live to carry the connection
+	fn last_live(&self, path: PathId) -> bool {
+		!self
+			.paths
+			.values()
+			.any(|p| p.id != path && p.is_open() && p.state() == State::Live)
+	}
+
+	/// Abandon `path`, which heard nothing for the idle timeout, unless no other path is live to
+	/// take over, when the connection's own idle timer decides
 	pub(super) fn on_path_idle(&mut self, now: Instant, path: PathId) {
-		if self.paths.values().any(|p| p.id != path && p.is_open()) {
+		if !self.last_live(path) {
 			self.abandon(now, path, Reason::TimedOut, TransportErrorCode::PATH_UNSTABLE_OR_POOR);
 		}
 	}
@@ -647,7 +654,18 @@ impl Connection {
 	}
 
 	/// Handle the peer's PATH_ABANDON of `path` with `code`
-	pub(super) fn received_path_abandon(&mut self, now: Instant, path: PathId, code: VarInt) {
+	///
+	/// Fails, closing the connection, when it abandons the last open path (RFC 10069 section 3.4),
+	/// which then still carries the CONNECTION_CLOSE.
+	pub(super) fn received_path_abandon(
+		&mut self,
+		now: Instant,
+		path: PathId,
+		code: VarInt,
+	) -> Result<(), TransportError> {
+		if self.paths.get(path).is_some_and(Path::is_open) && self.last_open(path) {
+			return Err(TransportError::NO_VIABLE_PATH("peer abandoned the last path"));
+		}
 		match self.paths.get_mut(path) {
 			Some(p) => match &mut p.lifecycle {
 				// Answered with a PATH_ABANDON of our own (RFC 10069 section 3.4)
@@ -671,6 +689,7 @@ impl Connection {
 			// Late, for a path already freed
 			None => {}
 		}
+		Ok(())
 	}
 
 	/// Handle the peer's PATH_STATUS_AVAILABLE or PATH_STATUS_BACKUP for `path`, ignoring one

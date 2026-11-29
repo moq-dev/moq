@@ -5,11 +5,12 @@
 //! queues the ops drop, duplicate, reorder, corrupt, and inject into; time only moves
 //! when an op says so. Both sides run [`Plaintext`] crypto, so the handshake is cheap and
 //! a corrupted or injected packet reaches the frame layer instead of failing to decrypt.
+//! Both negotiate multipath, and the client opens extra paths from addresses of its own.
 
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
 	net::{Ipv6Addr, SocketAddr},
-	num::NonZeroU64,
+	num::{NonZeroU8, NonZeroU64},
 	task::Poll,
 };
 
@@ -23,7 +24,7 @@ use crate::{
 	endpoint::{self, ConnectionHandle, DatagramEvent, Dial, Endpoint, Received},
 	frame::{self, Frame},
 	packet::{FixedLengthConnectionIdParser, PartialDecode},
-	recv,
+	path, recv,
 	sim::Rules,
 	transport,
 };
@@ -48,8 +49,12 @@ const RECEIVE_WINDOW: u32 = 4 * MAX_WRITE as u32;
 fn transport() -> transport::Config {
 	let mut transport = transport::Config::default();
 	transport.limits.receive_window = NonZeroU64::new(RECEIVE_WINDOW.into());
+	transport.max_paths = NonZeroU8::new(MAX_PATHS);
 	transport
 }
+
+/// The paths either side keeps at once
+const MAX_PATHS: u8 = 3;
 
 /// Which endpoint an op acts on, or which one's inbound queue it touches.
 #[derive(Arbitrary, Debug, Clone, Copy)]
@@ -176,6 +181,34 @@ enum Op {
 	Advance {
 		millis: u16,
 	},
+	/// The client opens a path from the local end `local` wraps to, which sends from an address
+	/// of its own.
+	OpenPath {
+		local: u8,
+		backup: bool,
+	},
+	/// Abandon the path whose ID `path` wraps to, among those still held.
+	AbandonPath {
+		who: Who,
+		path: u8,
+	},
+	/// Change how this side wants the path `path` wraps to used.
+	PathStatus {
+		who: Who,
+		path: u8,
+		backup: bool,
+	},
+}
+
+/// The address the client's path from `local` sends from: its own address, a port per local end
+fn path_addr(addr: SocketAddr, local: path::Local) -> SocketAddr {
+	SocketAddr::new(addr.ip(), addr.port().wrapping_add(local.0 as u16))
+}
+
+/// The path `index` wraps to among those `conn` holds
+fn nth_path(conn: &Connection, index: u8) -> Option<path::Id> {
+	let count = conn.paths().count();
+	conn.paths().nth(usize::from(index) % count.max(1))
 }
 
 /// What one side has written to a stream: its length so far and whether it finished.
@@ -191,6 +224,8 @@ struct Inbound {
 	data: BytesMut,
 	/// The first byte a tamper op may have changed, tainting it once the connection takes it.
 	tampered: Option<usize>,
+	/// Where it came from: the other side's address, or one of the client's path addresses.
+	from: SocketAddr,
 }
 
 struct Peer {
@@ -336,6 +371,7 @@ impl Wire {
 			to.inbound.push_back(Inbound {
 				data: BytesMut::from(datagram),
 				tampered: None,
+				from,
 			});
 		}
 	}
@@ -444,16 +480,16 @@ impl Pair {
 		let (peer, other, wire) = self.split(side);
 		let mut buf = Vec::new();
 		for _ in 0..count {
-			let Some(Inbound { data, tampered }) = peer.inbound.pop_front() else {
+			let Some(Inbound { data, tampered, from }) = peer.inbound.pop_front() else {
 				break;
 			};
-			wire.rules.received(now, other.addr, peer.addr, &data);
+			wire.rules.received(now, from, peer.addr, &data);
 			// Only what the connection takes can deliver frames; the endpoint drops the rest.
 			let tampered = tampered.map(|from| (data.clone(), from));
 			let event = peer.endpoint.handle(
 				now,
 				Received {
-					remote: other.addr,
+					remote: from,
 					local_ip: None,
 					ecn: None,
 					data,
@@ -483,6 +519,7 @@ impl Pair {
 				}
 				Some(DatagramEvent::Response(transmit)) => {
 					let data = &buf[..transmit.size];
+					// A stateless reset goes back to whichever of its addresses the peer used
 					wire.send(now, peer.addr, other, data, transmit.segment_size);
 				}
 				None => {}
@@ -517,6 +554,11 @@ impl Pair {
 			}
 			while let Some(transmit) = conn.transmit(now, MAX_DATAGRAMS, &mut buf) {
 				progress = true;
+				// A path the client opened leaves from an address of its own
+				let from = match transmit.local {
+					Some(local) => path_addr(from, local),
+					None => from,
+				};
 				wire.send(now, from, other, &buf[..transmit.size], transmit.segment_size);
 				buf.clear();
 			}
@@ -747,10 +789,50 @@ impl Pair {
 				}
 			}
 			Op::Inject { to, data } => {
+				let from = match to {
+					Who::Client => self.server.addr,
+					Who::Server => self.client.addr,
+				};
 				self.peer(to).inbound.push_back(Inbound {
 					data: BytesMut::from(&data[..]),
 					tampered: Some(0),
+					from,
 				});
+			}
+			Op::OpenPath { local, backup } => {
+				let now = self.now;
+				let open = path::Open {
+					local: path::Local(u32::from(local % MAX_PATHS) + 1),
+					remote: self.server.addr,
+					status: if backup {
+						path::Status::Backup
+					} else {
+						path::Status::Available
+					},
+				};
+				if let Some(conn) = self.client.conn() {
+					let _ = conn.open_path(now, open);
+				}
+			}
+			Op::AbandonPath { who, path } => {
+				let now = self.now;
+				if let Some(conn) = self.peer(who).conn()
+					&& let Some(id) = nth_path(conn, path)
+				{
+					let _ = conn.abandon_path(now, id);
+				}
+			}
+			Op::PathStatus { who, path, backup } => {
+				if let Some(conn) = self.peer(who).conn()
+					&& let Some(id) = nth_path(conn, path)
+				{
+					let status = if backup {
+						path::Status::Backup
+					} else {
+						path::Status::Available
+					};
+					let _ = conn.set_path_status(id, status);
+				}
 			}
 			Op::Tick => self.tick(),
 			Op::Advance { millis } => {

@@ -779,6 +779,13 @@ fn transport(receive_window: VarInt, send_window: u64, probe: bool) -> transport
 	transport.limits.send_window = Some(NonZeroU64::new(send_window).expect("zero send window"));
 	transport.datagram.receive_buffer = Some(DATAGRAM_BUFFER);
 	transport.datagram.send_buffer = DATAGRAM_BUFFER;
+	// `MOQ_QUIC_BENCH_PATHS` negotiates multipath with that path limit, to measure what it costs
+	// a connection on one path; unset, both ends refuse it, as by default
+	transport.max_paths = std::env::var("MOQ_QUIC_BENCH_PATHS").ok().map(|paths| {
+		paths
+			.parse()
+			.expect("MOQ_QUIC_BENCH_PATHS is a path count from 1 to 255")
+	});
 	transport
 }
 

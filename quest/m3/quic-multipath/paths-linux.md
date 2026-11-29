@@ -27,9 +27,10 @@ Recommended:
 - Config nests under `[quic]` with typed fields (an interface and a role
   per entry), not `name=role` strings, per `AGENTS.md`. A setting the
   platform cannot honor stops startup.
-- The session handle follows the path lifecycle enum from the
-  [protocol quest](/quest/m3/quic-multipath/core.md), and per-path stats
-  join the session's stats beside the totals.
+- The session handle follows moq-quic's path lifecycle (`path::State`,
+  `Connection::poll_path_event`), and per-path stats
+  (`Connection::path_stats`) join the session's stats beside the totals,
+  which `Stats::path` already sums over the paths.
 - Every path reaches the relay that holds the connection, as the epic's
   Plan lays out. An extra path goes to the address the handshake reached,
   never to a fresh DNS answer. An interface of the other address family
@@ -62,6 +63,3 @@ Wire: none beyond the protocol quest's.
 
 - linux - interface selection and the namespace tests are Linux-only
 
-## Required
-
-- [moq-quic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - the protocol, roles, and path API the driver exposes

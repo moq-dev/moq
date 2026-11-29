@@ -90,7 +90,8 @@ Recommended, open to review:
     `preferred_address` of that family, the one other address known to be
     the same relay.
 
-The children run in order: [the protocol](/quest/m3/quic-multipath/core.md),
+The children run in order: the protocol, which landed in moq-quic (its
+README's Multipath section), then
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).
 

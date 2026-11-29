@@ -17,8 +17,7 @@ Recommended: `moq_sock::udp`'s Windows send path already writes an
 `IN_PKTINFO` with a zero interface index. Check whether Windows routes a
 send by that index; if it does not, bind a socket per path with
 `IP_UNICAST_IF`, which the
-[protocol quest](/quest/m3/quic-multipath/core.md)'s opaque local handle
-allows.
+opaque local handle of moq-quic's multipath (`path::Local`) allows.
 
 Test on a Windows host with two interfaces: the second path validates, and
 disabling the sending interface leaves the session open.

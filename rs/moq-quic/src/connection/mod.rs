@@ -650,17 +650,30 @@ impl Connection {
 		// date its wait from here.
 		self.observe_waits(now);
 		let data = self.choose_data_path();
+		if self.paths.len() == 1 {
+			return self.transmit_on(now, data, true, max_datagrams, buf);
+		}
 		// The paths that carry no data send only their own frames, such as a challenge or a probe,
-		// so they go first and the data path cannot starve them
-		if self.paths.len() > 1 {
-			let others: Vec<PathId> = self.paths.ids().filter(|&id| id != data).collect();
-			for path in others {
-				if let Some(transmit) = self.transmit_on(now, path, false, max_datagrams, buf) {
-					return Some(transmit);
+		// so they go first and the data path cannot starve them. Each wakes the connection when its
+		// own pacer would, so the earliest of their pacing times stands.
+		let others: Vec<PathId> = self.paths.ids().filter(|&id| id != data).collect();
+		let mut pacing = None;
+		for path in others {
+			let transmit = self.transmit_on(now, path, false, max_datagrams, buf);
+			pacing = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min();
+			self.timers.stop(Timer::Pacing);
+			if transmit.is_some() {
+				if let Some(at) = pacing {
+					self.timers.set(Timer::Pacing, at);
 				}
+				return transmit;
 			}
 		}
-		self.transmit_on(now, data, true, max_datagrams, buf)
+		let transmit = self.transmit_on(now, data, true, max_datagrams, buf);
+		if let Some(at) = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min() {
+			self.timers.set(Timer::Pacing, at);
+		}
+		transmit
 	}
 
 	/// The packets to transmit now on `path`, which carries the connection's data, retransmissions,
@@ -831,7 +844,8 @@ impl Connection {
 		let mut pacing_until = None;
 
 		// Whatever still holds a send back sets the pacing timer again, so one that has since
-		// cleared, as when the data it held was reset, wakes nobody
+		// cleared, as when the data it held was reset, wakes nobody. `transmit` keeps the earliest
+		// of the paths'.
 		self.timers.stop(Timer::Pacing);
 
 		// Iterate over all spaces and find data to send
@@ -1828,16 +1842,24 @@ impl Connection {
 				}
 				PathTimer::PathValidation => {
 					debug!(%path, "path validation failed");
-					match p.prev.take() {
-						Some(prev) => self.fall_back(now, path, prev.1),
-						// A path of its own that never validated is of no use (RFC 10069 section 3.1)
-						None if path != PathId::ZERO => self.abandon(
+					if let Some(prev) = p.prev.take() {
+						self.fall_back(now, path, prev.1);
+					} else if path == PathId::ZERO {
+						p.data.challenge = None;
+					} else if self.last_open(path) {
+						// A path of its own that never validated is of no use, and with no other
+						// path left, neither is the connection (RFC 10069 section 3.1)
+						self.close_inner(
+							now,
+							Close::Connection(TransportError::NO_VIABLE_PATH("no path validated").into()),
+						);
+					} else {
+						self.abandon(
 							now,
 							path,
 							crate::path::Reason::ValidationFailed,
-							TransportErrorCode::NO_ERROR,
-						),
-						None => p.data.challenge = None,
+							TransportErrorCode::PATH_UNSTABLE_OR_POOR,
+						);
 					}
 				}
 				PathTimer::KeepAlive if self.liveness.is_some() => self.probe(now, path),
@@ -3164,7 +3186,10 @@ impl Connection {
 			self.timers.set(Timer::KeepAliveProbe, at);
 			return None;
 		}
-		self.timers.stop(Timer::KeepAliveProbe);
+		// Another path's probe the cap held back still needs its wake
+		if !self.paths.values().any(|p| p.id != path && p.keep_alive_probe) {
+			self.timers.stop(Timer::KeepAliveProbe);
+		}
 		let p = &mut self.paths[path];
 		p.keep_alive_probe = false;
 		if p.keep_alive_probes_sent.len() >= MAX_TRACKED_PROBES
@@ -4244,7 +4269,7 @@ impl Connection {
 				}
 				Frame::PathAbandon(frame) => {
 					let abandoned = self.frame_path(frame.path)?;
-					self.received_path_abandon(now, abandoned, frame.error_code);
+					self.received_path_abandon(now, abandoned, frame.error_code)?;
 				}
 				Frame::PathStatus(frame) => {
 					let id = self.frame_path(frame.path)?;
