@@ -24,7 +24,7 @@ js-listing-synced-order and release-attest-backport from m0; and
 hls-group-end-timing from m2.
 
 Amended 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit):
-[owed-group-pass-over](/quest/m0/owed-group-pass-over.md),
+`owed-group-pass-over`,
 [go-module-proxy](/quest/m0/go-module-proxy.md), and
 [kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md) moved back to `m0`;
 [front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) and

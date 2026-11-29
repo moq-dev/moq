@@ -1,0 +1,37 @@
+# [XL] Slab-pooled zero-copy moq-quic, concrete AEAD, and worker-fused TX
+
+## Goal
+
+Collapse `moq-quic` and `moq-uring` transport, crypto, and driver CPU from ~50k instructions/frame down to ~3k to 6k instructions/frame on `chat`/`fanout` and lift single-core bulk GSO video throughput to 15 to 40+ Gbps/core, without changing RFC 9000 wire behavior or breaking `moq-tokio` on non-Linux hosts.
+
+Non-goals: kernel bypass via `AF_XDP` (owned by [AF_XDP QUIC](/quest/m5/quic-af-xdp.md)); changing QUIC wire protocol or public `moq-tokio` API.
+
+## Plan
+
+Baseline (2026-11-28 audit): QUIC + TLS + sockets cost ~49.8k to 51.0k instructions/frame in `chat`/`fanout` (23 to 27% of the current relay, and ~80%+ once [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md) and [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md) land).
+
+Workstreams (measure each with `rs/moq-quic/benches/`, `just bench-runtime`, and `just bench-profile instructions`; drop any sub-change that shows no measurable win):
+
+1. **Concrete 1-RTT cipher enum**: Replace double-boxed `Box<Box<dyn rustls::quic::PacketKey>>` and `HeaderKey` (`rs/moq-quic/src/crypto/rustls.rs:180-186, 451-479`) with a concrete enum (`Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`) invoking `rind` in-place with zero vtable indirection per packet.
+2. **Slab-pooled QUIC streams and O(1) scheduler**: Replace `FxHashMap<StreamId, Option<Box<Send>>>`, per-stream `VecDeque`/`RangeSet` churn, `Waits::streams` `FxHashMap` `shrink_to_fit()` thrashing, and the 5-`BTreeMap` `Schedule` (`rs/moq-quic/src/connection/streams/schedule.rs:71-195`) with a pooled `Slab<Send>`, an inline 1-packet stream fast path (no `VecDeque`/`RangeSet` heap allocs for single-packet groups), and an O(1) priority-bucket queue. Also strip per-packet `trace_span!` (`packet_builder.rs:88`) and RNG calls where unnecessary.
+3. **Zero-copy RX and driver fast path (`moq-uring`)**:
+   - Accept borrowed `&mut [u8]` slices from the `io_uring` provided-buffer ring into `Endpoint::handle` for in-place 1-RTT decryption (eliminating `BytesMut::from(packet.payload())` at `rs/moq-uring/src/quic/driver/endpoint.rs:300`), while keeping receive-budget accounting bounded so a retained slice cannot pin an entire GRO batch.
+   - Stop snapshotting `conn.stats()` + BBR3 metrics on every RX/TX (`connection.rs:898`, `endpoint.rs:351`); compute/export stats lazily or per tick.
+   - Cache per-connection `SendHdr`/`sockaddr_storage`/CMSG templates instead of zeroing and rebuilding them per `sendmsg` (`rs/moq-uring/src/udp.rs:1245-1354`), and drive `poll_transmit` directly from the worker's fanout batch instead of bouncing through 2,000 separate `kio::Tasks` `Driver` wakeups.
+   - Coordinate fixed-fd/registered TX buffer and `SENDMSG_ZC` payload-size gating with [QUIC I/O boundary](/quest/m5/quic-io-boundary.md), [SENDMSG_ZC](/quest/m5/3201-moq-uring-use-sendmsg-zc-for-large-udp-gso-trains.md), and [Registered TX buffers](/quest/m5/3204-moq-uring-register-tx-pool-buffers-for-zero-copy-sends.md).
+
+Coordinate with [Eliminate per-packet and per-ACK hot-path allocations in moq-quic](/quest/m4/perf/quic-hot-path-allocs.md): absorb its overlapping `Schedule`, `SendBuffer`, and double-boxed crypto items or land them first if that quest starts earlier.
+
+Acceptance:
+
+- Before/after `just bench-profile instructions` (`chat`, `fanout`, `video` on `io-uring-workers` and `tokio-workers`), `just bench-runtime`, `just rs quic-sim`, and `just test interop --all`.
+- Target: transport layer drops from ~50k to ~3k to 6k instructions/frame, and `moq-tokio` inherits all `moq-quic` state-machine and crypto wins.
+
+Public API: none (`moq-quic` is in-tree; internal trait/buffer boundaries may break). Wire: none.
+
+## Related
+
+- [Eliminate per-packet and per-ACK hot-path allocations and copies in moq-quic](/quest/m4/perf/quic-hot-path-allocs.md) - narrower allocation fixes that overlap items 1 and 2
+- [Redesign the QUIC I/O boundary around io_uring](/quest/m5/quic-io-boundary.md) - earlier `m5` boundary redesign coordinated with item 3
+- [QUIC connection lock and packet dispatch profile](/quest/m4/perf/quic-lock-contention.md) - `moq-tokio` driver contention profile
+- [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace reaches this ceiling

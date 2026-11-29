@@ -60,3 +60,8 @@ Require this quest and build on its transmit contract, so the contract is
 settled once; registering buffers stays with #3204, which measures whether
 it pays. Report relay CPU per Gbps before and after on
 the same workloads.
+
+## Related
+
+- [Slab-pooled zero-copy moq-quic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - coordinates the `moq-quic`/`moq-uring` RX zero-copy and transmit boundary in `m4`
+- [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace reaches its ceiling

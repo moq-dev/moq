@@ -118,9 +118,9 @@ pub struct MoqQuicConfig {
 	/// How long an idle connection survives before it is dropped.
 	#[uniffi(default = None)]
 	pub idle_timeout: Option<Duration>,
-	/// Keep-alive ping interval; zero or unset derives it from the idle timeout.
+	/// PING interval; zero or unset derives it from the idle timeout.
 	#[uniffi(default = None)]
-	pub keep_alive: Option<Duration>,
+	pub ping_interval: Option<Duration>,
 	/// UDP generic segmentation offload: batches sends into one syscall.
 	#[uniffi(default = None)]
 	pub gso: Option<bool>,
@@ -174,7 +174,7 @@ impl From<MoqQuicConfig> for moq_tokio::quic::Config {
 		let mut quic = Self::default();
 		quic.max_streams = config.max_streams;
 		quic.idle_timeout = config.idle_timeout.map(Into::into);
-		quic.keep_alive = config.keep_alive.map(Into::into);
+		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
 		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0);
@@ -295,7 +295,7 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 			max_streams: Some(quic.max_streams),
 			idle_timeout: Some(quic.idle_timeout.unwrap_or_default()),
 			// Unset: derived from the idle timeout the peers negotiate.
-			keep_alive: quic.keep_alive,
+			ping_interval: quic.ping_interval,
 			..Default::default()
 		},
 		websocket: MoqWebSocketConfig {

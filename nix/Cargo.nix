@@ -18130,6 +18130,11 @@ rec {
             rename = "criterion";
           }
           {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
+          }
+          {
             name = "moq-hls";
             packageId = "moq-hls";
             usesDefaultFeatures = false;
