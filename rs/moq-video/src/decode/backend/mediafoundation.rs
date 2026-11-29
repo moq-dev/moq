@@ -83,8 +83,6 @@ pub(crate) struct MediaFoundation {
 	/// from `open` until the stream change that carries the stream's own.
 	width: u32,
 	height: u32,
-	/// True once the NV12 output type is set (at open).
-	output_configured: bool,
 	/// Whether the MFT allocates its own output samples (true in DXVA mode: each
 	/// output is a GPU texture from the decoder's pool). Cached from
 	/// `GetOutputStreamInfo`.
@@ -146,7 +144,6 @@ impl MediaFoundation {
 			device,
 			width: 0,
 			height: 0,
-			output_configured: false,
 			provides_samples: false,
 			output_size: 0,
 			sample_index: 0,
@@ -231,7 +228,6 @@ impl MediaFoundation {
 				}
 				self.read_frame_size(&media)?;
 				self.read_output_info()?;
-				self.output_configured = true;
 				return Ok(());
 			}
 			index += 1;
@@ -321,16 +317,11 @@ impl MediaFoundation {
 	}
 
 	/// Pull every frame the MFT has ready, stopping when it asks for more input.
-	/// No-op until the output type is configured (the decoder rejects
-	/// `ProcessOutput` before then).
 	///
 	/// Reports whether the decoder got anywhere, which is not the same as whether
 	/// it handed back a picture: renegotiating the output type is progress too, and
 	/// it produces no frame.
 	fn drain_output(&mut self) -> Result<bool, Error> {
-		if !self.output_configured {
-			return Ok(false);
-		}
 		let mut progressed = false;
 		while self.process_output()? {
 			progressed = true;
@@ -482,13 +473,6 @@ impl Backend for MediaFoundation {
 		remember_timestamp(&mut self.pending, sample_time, timestamp);
 		self.sample_index += 1;
 
-		// The decoder only reports the picture size once it has parsed the first
-		// access unit's SPS, so the output type is configured here rather than at
-		// open time.
-		if !self.output_configured {
-			self.configure_output()?;
-		}
-
 		self.drain_output()?;
 		Ok(())
 	}
@@ -500,11 +484,6 @@ impl Backend for MediaFoundation {
 	fn flush(&mut self) -> Result<(), Error> {
 		// Whatever the drain does, the next access unit opens a new stream.
 		self.discontinuity = true;
-		if !self.output_configured {
-			self.pending.clear();
-			return Ok(());
-		}
-
 		let drained = unsafe { self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0) }
 			.map_err(|e| mf_err("drain", e))
 			.and_then(|()| self.drain_output());
