@@ -2,6 +2,7 @@ import type * as Moq from "@moq/net";
 import type { Time } from "@moq/net";
 
 import { frameTime, startsPast } from "../time.ts";
+import type { Span } from "./decoder.ts";
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
 /**
@@ -16,6 +17,10 @@ export interface Finished<T> {
 	readonly window: T[];
 	/** Absolute index of the oldest retained record; see {@link Producer.offset}. */
 	readonly offset: number;
+	/** Absolute index the next record would have taken; see {@link Producer.end}. */
+	readonly end: number;
+	/** The window's absolute indices; see {@link Producer.range}. */
+	readonly range: Span;
 	/**
 	 * Mirrors the Rust `window::Finished::abort`, and like it changes nothing a reader sees: every group
 	 * finished, so readers still draining get the rest of the window and its clean end, not `err`.
@@ -98,6 +103,16 @@ export class Producer<T> {
 	/** Absolute index of the oldest retained record. */
 	get offset(): number {
 		return this.#encoder.offset;
+	}
+
+	/** Absolute index the next pushed record will take. */
+	get end(): number {
+		return this.#encoder.end;
+	}
+
+	/** Absolute index of the oldest retained record, and of the next to be pushed. */
+	get range(): Span {
+		return this.#encoder.range;
 	}
 
 	/**

@@ -45,6 +45,7 @@ export class Consumer<T> {
 	#reading = false;
 	// Whether the log's one group has been taken, so a second is a rolled log rather than the first.
 	#taken = false;
+	#closed = false;
 	// The in-flight `recvGroup`, tagged for the race and built once: a frame read that wins leaves it
 	// outstanding, a second call would take a second group off the track, and tagging it per read
 	// would chain a reaction onto it for every record in the log. Cleared only when the group it
@@ -63,21 +64,47 @@ export class Consumer<T> {
 		this.#decoder = new Decoder({ schema: config.schema });
 	}
 
+	/** End the consumer's subscription; a pending or later read returns `undefined`. Idempotent. */
+	close(): void {
+		if (this.#closed) return;
+		this.#closed = true;
+		this.#group?.close();
+		this.#group = undefined;
+		this.#track.close();
+	}
+
 	/** Get the next record with its frame's timestamp, or `undefined` once the track ends. */
 	next(): Promise<Timed<T> | undefined> {
 		// One reader at a time. Two concurrent calls await the same `recvGroup`, so the second would
 		// take the first's group for a rolled log and fail a perfectly good one.
+		// A closed consumer has ended, even while a canceled read is still unwinding.
+		if (this.#closed) return Promise.resolve(undefined);
 		if (this.#reading) throw new Error("multiple calls to next not supported");
 		this.#reading = true;
-		return this.#read().finally(() => {
-			this.#reading = false;
-		});
+		return this.#read()
+			.finally(() => {
+				this.#reading = false;
+			})
+			.then(
+				// A read the close interrupted ends quietly, even with a record in hand or a failed
+				// track, so this check settles last.
+				(record) => (this.#closed ? undefined : record),
+				(err: unknown) => {
+					if (this.#closed) return undefined;
+					throw err;
+				},
+			);
 	}
 
 	async #read(): Promise<Timed<T> | undefined> {
 		for (;;) {
+			if (this.#closed) return undefined;
 			if (!this.#group) {
 				const { group } = await this.#recvGroup();
+				if (this.#closed) {
+					group?.close();
+					return undefined;
+				}
 				if (!group) return undefined;
 				// The resolved `#pending` is the whole record of the failure: it is left in place, so
 				// every later read arrives back here and throws again rather than reading on.
@@ -91,6 +118,7 @@ export class Consumer<T> {
 			}
 
 			const frame = await this.#readFrame(this.#group);
+			if (this.#closed) return undefined;
 			if (frame) return { value: this.#decoder.decode(frame.payload), at: frame.timestamp };
 
 			// The log's one group is exhausted. Keep reading the track so a clean end still
@@ -112,6 +140,10 @@ export class Consumer<T> {
 		const frame = group.readFrame();
 		const winner = await race([frame.then((frame) => ({ frame }) as const), this.#recvGroup()]);
 		if ("frame" in winner) return winner.frame;
+		if (this.#closed) {
+			winner.group?.close();
+			return undefined;
+		}
 
 		if (winner.group) {
 			// Close both rather than drain the rest of a log that has already lost records. Closing the

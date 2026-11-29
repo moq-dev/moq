@@ -25,6 +25,7 @@ bytes = { workspace = true }
 hex = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 moq-json = { workspace = true }
+moq-msf = { workspace = true }
 moq-net = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

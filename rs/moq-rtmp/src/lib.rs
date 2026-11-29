@@ -39,14 +39,14 @@
 //!
 //! RTMPS (RTMP over TLS) is supported two ways:
 //!
-//! - **Let the gateway terminate TLS**: call
-//!   `Server::with_tls` with a `rustls::ServerConfig`, and the listener serves
+//! - **Let the gateway terminate TLS**: call [`Server::with_tls`] with
+//!   [`Tls::Optional`] and a `rustls::ServerConfig`, and the listener serves
 //!   `rtmps://` alongside `rtmp://` on the same port, telling them apart by the
-//!   client's first byte. Call [`Server::with_plaintext`] with `false` to refuse
-//!   the plaintext clients and serve `rtmps://` only.
+//!   client's first byte. [`Tls::Required`] refuses the plaintext clients and
+//!   serves `rtmps://` only.
 //! - **Bring your own transport**: accept the connection and complete the TLS
 //!   handshake yourself (any [`Stream`]: a `tokio_rustls` stream, a custom
-//!   socket, a test pipe), then hand the established stream to [`accept_stream`].
+//!   socket, a test pipe), then hand the established stream to [`Request::handshake`].
 //!   Useful when an existing TLS terminator, proxy, or non-TCP transport already
 //!   owns the socket. When that transport is a `TcpStream`, call
 //!   [`configure_socket`] on it first: [`Server`] does, and its keepalive is what
@@ -75,4 +75,4 @@ const DEFAULT_DELAY: Duration = Duration::from_millis(500);
 
 pub use dial::{Client, Connect, Pull, Push};
 pub use error::{Error, Result};
-pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, accept_stream, configure_socket};
+pub use server::{Conn, Export, Import, Play, Publish, Request, Server, Stream, Tls, configure_socket};

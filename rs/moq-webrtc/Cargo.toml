@@ -14,7 +14,7 @@ categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
 default = ["server"]
-# The bundled axum routers and the `pub use axum`. An embedder that owns its HTTP
+# The bundled axum routers. An embedder that owns its HTTP
 # stack and calls `whip::accept` / `whep::accept` drops them with
 # `default-features = false`.
 server = ["dep:axum"]
