@@ -15,8 +15,7 @@ streams once more before the capsule. A stream opened after that last poll,
 while the capsule write waits on the CONNECT stream's flow credit, escapes it
 and reaches the browser unended.
 
-Decision (maintainer, 2026-11-29, on
-[moq-dev/moq#9586](https://github.com/moq-dev/moq/pull/9586)): ✅ option 1,
+Decision ([maintainer, 2026-11-29](https://github.com/moq-dev/moq/pull/9586#issuecomment-7263290522)): ✅ option 1,
 moq-quic opens a stream already ended once a quiesce has begun: the writer
 sees `Stopped(code)` at once and the stream goes out only as a reset with the
 quiesce's code (rejected: option 2, making moq-net fail a track whose group
@@ -24,8 +23,11 @@ could not open and then refusing opens once the close begins; option 3,
 accepting the race until Chromium 589817008 ships).
 
 - Record in `StreamsState` that a quiesce has begun, with its code, and have
-  the open paths create the send half already stopped and queue its reset, so
-  the stream counts as quiesced and the existing wait covers it.
+  the open paths create the send half already stopped and queue its reset.
+  No later poll of the wait sees such a stream: what keeps it from the browser
+  is that only its RESET_STREAM goes out, never the WebTransport stream header,
+  which moq-tokio writes lazily with the first data
+  (`rs/moq-tokio/src/quic/web/session.rs`). Check moq-uring does the same.
 - Refusing opens instead was tried and breaks moq-net: the publisher's open of
   a final group fails, yet the track still ends clean, so the subscriber
   silently loses the group
