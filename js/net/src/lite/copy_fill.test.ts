@@ -1,11 +1,9 @@
-// A received copy asks its publisher for the groups its readers miss, over lite FETCH, as the Rust
-// lite subscriber's `FillServeRun` does, or for more than one group, as its `RangeFills` does:
-// on lite-07 through its subscription's ranges, and on a SUBSCRIBE of its own for what that
-// subscription already delivered, as its `Recovery` does, and before lite-07 on a SUBSCRIBE of its
-// own per run: below where the copy's feed started, by the copy's start rule, and inside the copy,
-// once it evicted what it received.
+// A received lite-07 copy asks its publisher for the groups its readers miss, as the Rust lite
+// subscriber's `RangeFills` does: through its subscription's ranges, and on a SUBSCRIBE of its own
+// for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy answers
+// live subscriptions alone.
 import { expect, spyOn, test } from "bun:test";
-import { Duration, Elapsed, sleep, timeout } from "@moq/clock";
+import { Duration, sleep, timeout } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Producer as BroadcastProducer } from "../broadcast.ts";
 import { DEFAULT_EXPIRY } from "../cache.ts";
@@ -89,7 +87,7 @@ async function peers(alpn: string, timed = false, answered?: Promise<unknown>) {
 function write(group: ReturnType<Producer["createGroup"]>, key: bigint, kind: string): void {
 	group.writeFrame({
 		payload: enc.encode(`${kind} ${key}`),
-		timestamp: Timestamp.fromMillis(Number(key) * 1000),
+		timestamp: Timestamp.fromMillis(Number(key)),
 	});
 	group.finish();
 }
@@ -111,25 +109,13 @@ async function take(reader: Subscriber, count: number): Promise<Map<bigint, stri
 	return got;
 }
 
-// Whether `reader` hands out no group once every pending task has settled: `clock` fires the
-// deadline only after draining them.
-async function idle(clock: Manual, reader: Subscriber): Promise<boolean> {
-	try {
-		(await clock.drive(timeout(Duration.millis(200), reader.recvGroup())))?.close();
-		return false;
-	} catch (err) {
-		if (err instanceof Elapsed) return true;
-		throw err;
-	}
-}
-
 // Groups 0 to 4, one per second: a group is as old as the start of the one after it, so a
 // reader with a half-second budget starts at group 3, on lite-06 and later.
 const NARROW: Subscription = withMax({ delay: { max: Duration.millis(500) } });
 const WIDE: Subscription = withMax({ delay: { max: null }, order: "ascending" });
 
 function populate(track: Producer): void {
-	for (let key = 0n; key < 5n; key++) write(track.createGroup(key), key, "live");
+	for (let key = 0n; key < 5n; key++) write(hooks.createEmpty(track, key), key, "live");
 }
 
 // What `take` read, in sequence order.
@@ -171,7 +157,7 @@ function joining(ms: number): Subscription {
 // track's groups are: a live join measures back from the newest in the same time.
 function populateTimed(track: Producer): void {
 	for (let key = 0n; key < 5_000n; key += 1_000n) {
-		const group = track.createGroup(key);
+		const group = hooks.createEmpty(track, key);
 		group.writeFrame({ payload: enc.encode(`live ${key}`), timestamp: Timestamp.fromMillis(Number(key)) });
 		group.finish();
 	}
@@ -278,38 +264,42 @@ test("copy fill: lite-06 asks nothing below a start resolved from the budget, an
 	}
 });
 
-test("copy fill: lite-05 fills below the live edge only what a reader's ranges name", async () => {
-	const clock = new Manual();
-	const installed = clock.install();
-	const peer = await peers(Lite.ALPN_05);
+// A lite-05/06 copy's groups are keyed by time while its publisher numbers them by sequence, so it
+// asks nothing upstream for what it evicted and refuses the miss with NOT_SUPPORTED, as the Rust
+// `take_fill` does.
+// A lite-05/06 copy answers live subscriptions alone, as the Rust copy does, so a range naming a key
+// is refused whether or not the copy holds the group: what a reader gets never depends on the cache.
+test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s refuses keyed history, warm or cold", async (alpn) => {
+	const peer = await peers(alpn);
 	try {
-		populate(peer.track);
-		const live = peer.remote.track("video").subscribe(NARROW);
-		expect((await live.recvGroup())?.start).toBe(4n);
+		const keyed: Subscription = withMax({ ranges: [{ start: 3n }], delay: { max: null } });
+		const refused = async (reader: Subscriber) => {
+			const err = await reader.recvGroup().catch((err: unknown) => err);
+			expect(err).toBeInstanceOf(StreamError);
+			expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+		};
+
+		// Cold: the keyed request is the only one, so nothing is cached.
+		const cold = peer.remote.track("video").subscribe(keyed);
+		await refused(cold);
+
+		// Warm: a live reader holds the copy, which caches group 3 as it delivers it.
+		const live = peer.remote.track("video").subscribe();
+		for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
+		for (let group = await live.recvGroup(); group?.start !== 3n; group = await live.recvGroup()) {
+			expect(group).toBeDefined();
+		}
 		const before = peer.fetches();
-
-		// Reaching back to the oldest group names no floor, so the live edge bounds it.
-		const oldest = peer.remote.track("video").subscribe(WIDE);
-		expect((await oldest.recvGroup())?.start).toBe(4n);
-		expect(await idle(clock, oldest)).toBe(true);
+		const warm = peer.remote.track("video").subscribe(keyed);
+		await refused(warm);
 		expect(peer.fetches()).toBe(before);
-
-		// A floor the ranges name is filled.
-		const named = peer.remote
-			.track("video")
-			.subscribe(everyRange({ ...WIDE, ranges: [{ start: 0n }] }, topPolicy(WIDE) ?? {}));
-		expect(sorted(await take(named, 5))).toEqual(ALL);
-		expect(peer.fetches()).toBeGreaterThan(before);
 		live.close();
-		oldest.close();
-		named.close();
 	} finally {
 		peer.close();
-		installed.close();
 	}
 });
 
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_07_WIP])(
 	"copy fill: %s fills what the copy evicted from the publisher's archive",
 	async (alpn) => {
 		const clock = new Manual();
@@ -322,22 +312,18 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 				order: "ascending",
 			});
 			const first = peer.remote.track("video").subscribe(history);
-			for (let key = 0n; key < 4n; key++) write(peer.track.createGroup(key), key, "live");
-			// Before lite-07 a subscription carries no order and is served newest first, so only
-			// the set of groups is fixed.
+			for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
 			expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
 
 			// Both caches age out what nobody touched, a prune slice past the window; only the
 			// live edge stays.
 			await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
-			write(peer.track.createGroup(4n), 4n, "live");
+			write(hooks.createEmpty(peer.track, 4n), 4n, "live");
 			expect((await first.recvGroup())?.start).toBe(4n);
 			const before = peer.fetches();
 
-			// The same ranges, so nothing changes upstream: only a fill brings what the copy lost, on
-			// lite-07 one SUBSCRIBE for the run, its groups and its miss. Before lite-07 a SUBSCRIBE
-			// waits only for the group it starts at, so at most one per group the run holds: how many
-			// depends on what lands before its range is capped there.
+			// The same ranges, so nothing changes upstream: only a fill brings what the copy lost, one
+			// SUBSCRIBE for the run, its groups and its miss.
 			const again = peer.remote.track("video").subscribe(history);
 			const got = await take(again, 4);
 			expect(sorted(got)).toEqual([
@@ -346,8 +332,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 				[3n, "old 3"],
 				[4n, "live 4"],
 			]);
-			if (alpn === Lite.ALPN_07_WIP) expect(peer.fetches()).toBe(before + 1);
-			else expect(peer.fetches()).toBeLessThanOrEqual(before + 3);
+			expect(peer.fetches()).toBe(before + 1);
 			first.close();
 			again.close();
 		} finally {
@@ -356,119 +341,6 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 		}
 	},
 );
-
-// The publisher finishes the track while a lite-05/06 copy still recovers a run it evicted, on a
-// subscription of its own: the copy's subscription FINs, but the copy stays open until upstream
-// answered the run, even once that run's FIN beats its group streams, so the reader still gets it.
-// Mirrors the Rust
-// `lite06_fill_walk::a_recovery_outlives_the_finished_subscription`.
-test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s recovers a run past the track's finish", async (alpn) => {
-	const clock = new Manual();
-	const installed = clock.install();
-	let answer = () => {};
-	const peer = await peers(
-		alpn,
-		false,
-		new Promise<void>((resolve) => {
-			answer = resolve;
-		}),
-	);
-	try {
-		const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
-		const first = peer.remote.track("video").subscribe(history);
-		for (let key = 0n; key < 4n; key++) write(peer.track.createGroup(key), key, "live");
-		expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
-
-		// Both caches age out what nobody touched; only the live edge stays.
-		await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
-		write(peer.track.createGroup(4n), 4n, "live");
-		expect((await first.recvGroup())?.start).toBe(4n);
-
-		// The run goes out on a recovery the archive holds, and the publisher ends the track.
-		const again = peer.remote
-			.track("video")
-			.subscribe(everyRange({ ...history, ranges: [{ start: 2n, end: 3n }] }, topPolicy(history) ?? {}));
-		const got = take(again, 2);
-		await clock.advance(Duration.millis(100));
-		peer.track.finish();
-		await clock.advance(Duration.secs(60));
-
-		// Upstream answers and, the track being over, FINs the run's subscription before its group
-		// streams land, as QUIC may deliver them, within the grace.
-		peer.server.holdUnis();
-		answer();
-		await clock.advance(Duration.millis(500));
-		while (peer.server.heldUnis() > 0) peer.server.releaseOldestUni();
-		expect(sorted(await got)).toEqual([
-			[2n, "old 2"],
-			[3n, "old 3"],
-		]);
-		first.close();
-		again.close();
-	} finally {
-		peer.close();
-		installed.close();
-	}
-});
-
-// The publisher finishes the track while a lite-05/06 copy still recovers a run it evicted: the
-// copy ends at once, the datagrams its subscription carried with it, and the recovery still lands.
-// Mirrors the tail case of the Rust
-// `finished_copy_history::a_finished_copy_reads_back_what_it_evicted`.
-test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s ends a copy while its recovery is out", async (alpn) => {
-	const clock = new Manual();
-	const installed = clock.install();
-	let answer = () => {};
-	const peer = await peers(
-		alpn,
-		false,
-		new Promise<void>((resolve) => {
-			answer = resolve;
-		}),
-	);
-	try {
-		const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
-		const first = peer.remote.track("video").subscribe(history);
-		for (let key = 0n; key < 4n; key++) write(peer.track.createGroup(key), key, "live");
-		expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
-		const datagrams = peer.remote.datagrams("video");
-		await datagrams.info();
-
-		// Both caches age out what nobody touched; only the live edge stays.
-		await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
-		write(peer.track.createGroup(4n), 4n, "live");
-		expect((await first.recvGroup())?.start).toBe(4n);
-
-		// The run goes out on a recovery the archive holds, and the publisher ends the track.
-		const again = peer.remote
-			.track("video")
-			.subscribe(everyRange({ ...history, ranges: [{ start: 2n, end: 3n }] }, topPolicy(history) ?? {}));
-		const got = take(again, 2);
-		await clock.advance(Duration.millis(100));
-		peer.track.finish();
-		expect(await first.recvGroup()).toBeUndefined();
-		let ended = false;
-		const end = datagrams.recv().then((datagram) => {
-			ended = true;
-			return datagram;
-		});
-		await clock.advance(Duration.millis(100));
-		expect(ended).toBe(true);
-		expect(await end).toBeUndefined();
-
-		answer();
-		expect(sorted(await got)).toEqual([
-			[2n, "old 2"],
-			[3n, "old 3"],
-		]);
-		first.close();
-		again.close();
-		datagrams.close();
-	} finally {
-		peer.close();
-		installed.close();
-	}
-});
 
 // A finished lite-07 copy asks upstream for a time start a reader waits on that the copy can't place,
 // while a recovery is still out: its subscription stays open for the run a reader is still owed, and
@@ -488,12 +360,12 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 	try {
 		const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
 		const first = peer.remote.track("video").subscribe(history);
-		for (let key = 0n; key < 4n; key++) write(peer.track.createGroup(key), key, "live");
+		for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
 		expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
 
 		// Both caches age out what nobody touched; only the live edge stays.
 		await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
-		write(peer.track.createGroup(4n), 4n, "live");
+		write(hooks.createEmpty(peer.track, 4n), 4n, "live");
 		expect((await first.recvGroup())?.start).toBe(4n);
 
 		// A run the copy evicted goes out on a recovery the archive holds, and the publisher ends the
@@ -528,40 +400,37 @@ test("copy fill: a finished lite-07 copy asks for a time it cannot place", async
 // second reader ask for a run the copy evicted: the copy's tail settled what its subscription
 // owed, not this, so the run still goes upstream. Mirrors the Rust
 // `finished_copy_history::a_finished_copy_reads_back_what_it_evicted`.
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
-	"copy fill: %s reads back what a finished copy evicted",
-	async (alpn) => {
-		const clock = new Manual();
-		const installed = clock.install();
-		const peer = await peers(alpn);
-		try {
-			const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
-			const first = peer.remote.track("video").subscribe(history);
-			for (let key = 0n; key < 4n; key++) write(peer.track.createGroup(key), key, "live");
-			expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
+test.each([Lite.ALPN_07_WIP])("copy fill: %s reads back what a finished copy evicted", async (alpn) => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const peer = await peers(alpn);
+	try {
+		const history: Subscription = everyRange({ ranges: [{ start: 0n }] }, { order: "ascending" });
+		const first = peer.remote.track("video").subscribe(history);
+		for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
+		expect(sorted(await take(first, 4)).map(([key]) => key)).toEqual([0n, 1n, 2n, 3n]);
 
-			// Both caches age out what nobody touched; only the live edge stays.
-			await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
-			write(peer.track.createGroup(4n), 4n, "live");
-			peer.track.finish();
-			expect((await first.recvGroup())?.start).toBe(4n);
-			expect(await first.recvGroup()).toBeUndefined();
+		// Both caches age out what nobody touched; only the live edge stays.
+		await clock.advance(DEFAULT_EXPIRY.add(Duration.millis(10_000)));
+		write(hooks.createEmpty(peer.track, 4n), 4n, "live");
+		peer.track.finish();
+		expect((await first.recvGroup())?.start).toBe(4n);
+		expect(await first.recvGroup()).toBeUndefined();
 
-			const again = peer.remote
-				.track("video")
-				.subscribe(everyRange({ ...history, ranges: [{ start: 2n, end: 3n }] }, topPolicy(history) ?? {}));
-			expect(sorted(await take(again, 2))).toEqual([
-				[2n, "old 2"],
-				[3n, "old 3"],
-			]);
-			first.close();
-			again.close();
-		} finally {
-			peer.close();
-			installed.close();
-		}
-	},
-);
+		const again = peer.remote
+			.track("video")
+			.subscribe(everyRange({ ...history, ranges: [{ start: 2n, end: 3n }] }, topPolicy(history) ?? {}));
+		expect(sorted(await take(again, 2))).toEqual([
+			[2n, "old 2"],
+			[3n, "old 3"],
+		]);
+		first.close();
+		again.close();
+	} finally {
+		peer.close();
+		installed.close();
+	}
+});
 
 // Resolve once nobody reads `group` any more.
 async function unwanted(group: { demand(): { wanted: { peek(): boolean; changed(): Promise<boolean> } } }) {
@@ -578,7 +447,7 @@ test("copy fill: a filled group stops downloading once every reader left or pass
 	]);
 	const publication = origin.route(Path.from("room"));
 	const track = defined(publication.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	write(track.createGroup(1n), 1n, "live");
+	write(hooks.createEmpty(track, 1n), 1n, "live");
 	// The archive answers group 0 with one frame and keeps it open.
 	const requests = track.requests();
 	const fills: FillGroups[] = [];
@@ -647,7 +516,7 @@ test("copy fill: a filled group nobody holds any more stops downloading", async 
 	]);
 	const publication = origin.route(Path.from("room"));
 	const track = defined(publication.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	write(track.createGroup(1n), 1n, "live");
+	write(hooks.createEmpty(track, 1n), 1n, "live");
 	// The archive answers group 0 with one frame and never finishes it.
 	const requests = track.requests();
 	const fills: FillGroups[] = [];
@@ -683,7 +552,7 @@ test("copy fill: a filled group nobody holds any more stops downloading", async 
 		// source loses its last reader.
 		group?.close();
 		history.close();
-		write(track.createGroup(2n), 2n, "live");
+		write(hooks.createEmpty(track, 2n), 2n, "live");
 		expect((await live.nextGroup())?.start).toBe(2n);
 		await clock.drive(
 			timeout(
@@ -720,7 +589,7 @@ test("copy fill: a group reset to make room ends", async () => {
 	]);
 	const publication = origin.route(Path.from("room"));
 	const track = defined(publication.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	write(track.createGroup(2n), 2n, "live");
+	write(hooks.createEmpty(track, 2n), 2n, "live");
 	// The archive answers group 0 with one frame and keeps it open, so its stream is still open, and
 	// group 1 whole.
 	const requests = track.requests();
@@ -789,7 +658,7 @@ test("copy fill: a group reset to make room ends", async () => {
 // its publisher for the head over FETCH once a bounded reader wants the group whole. The publisher
 // refused group 2 to the subscription and has it only once the FETCH asks. On lite-07 that refusal's
 // SUBSCRIBE_DROP reaches the copy after the head is asked, and leaves the head to its FETCH.
-test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_07_WIP])(
 	"%s: a bounded reader of a copy's headless group gets it whole over FETCH",
 	async (alpn) => {
 		// The copy the session receives, caught as its subscription starts.
@@ -826,7 +695,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 		]);
 		const broadcast = origin.route(Path.from("room")).broadcast;
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-		write(track.createGroup(3n), 3n, "live");
+		write(hooks.createEmpty(track, 3n), 3n, "live");
 		// The archive has group 2 once `archived`, and never refuses it as lost.
 		let archived = false;
 		const requests = track.requests();
@@ -839,7 +708,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 					}
 					const group = defined(fill.accept(key));
 					for (let frame = 0; frame < 5; frame++)
-						group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2000) });
+						group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
 					group.finish();
 				}
 				fill.close();
@@ -853,7 +722,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 			if (!copy) throw new Error("no copy");
 			const tail = hooks.receiveGroup(copy, { start: 2n, offset: 3 });
 			for (const frame of [3, 4])
-				tail.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2000) });
+				tail.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
 			tail.finish();
 			archived = true;
 			const before = fetched.length;
@@ -870,10 +739,8 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 			for (let frame = await group.readFrame(); frame; frame = await group.readFrame())
 				got.push(dec.decode(frame.payload));
 			expect(got).toEqual(["c0", "c1", "c2", "c3", "c4"]);
-			// On lite-07, fills go over SUBSCRIBE (no FETCH); on lite-06, single-group fills use FETCH.
-			expect(fetched.slice(before).filter((group) => group === 2n)).toEqual(
-				alpn === Lite.ALPN_07_WIP ? [] : [2n],
-			);
+			// Fills go over SUBSCRIBE, never FETCH.
+			expect(fetched.slice(before).filter((group) => group === 2n)).toEqual([]);
 			bounded.close();
 			open.close();
 		} finally {
@@ -894,7 +761,6 @@ test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 // Rust `position_group` does: a cache only makes things faster. A refused head drops the group.
 // Routed, the publisher serves a relay's front, whose route copy asks that route's handler.
 test.each([
-	[Lite.ALPN_06, "local"],
 	[Lite.ALPN_07_WIP, "local"],
 	[Lite.ALPN_07_WIP, "routed"],
 ] as const)("%s: a %s publisher fetches a headless group's head", async (alpn, via) => {
@@ -939,9 +805,9 @@ test.each([
 		const track = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 		const tail = hooks.receiveGroup(track, { start: 2n, offset: 3 });
 		for (const frame of [3, 4])
-			tail.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2000) });
+			tail.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
 		tail.finish();
-		write(track.createGroup(3n), 3n, "live");
+		write(hooks.createEmpty(track, 3n), 3n, "live");
 		const requests = track.requests();
 		void (async () => {
 			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
@@ -952,7 +818,7 @@ test.each([
 					}
 					const group = defined(fill.accept(key));
 					for (let frame = 0; frame < 5; frame++)
-						group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2000) });
+						group.writeFrame({ payload: enc.encode(`c${frame}`), timestamp: Timestamp.fromMillis(2) });
 					group.finish();
 				}
 				fill.close();
@@ -1047,7 +913,7 @@ test.each([
 			// Created rather than appended: like a publisher that cannot say, the track never
 			// declares the keys between its group starts skipped.
 			const start = index * GROUP;
-			const group = track.createGroup(BigInt(start));
+			const group = hooks.createEmpty(track, BigInt(start));
 			for (let frame = 0; frame < FRAMES; frame++) {
 				group.writeFrame({
 					payload: enc.encode("frame"),

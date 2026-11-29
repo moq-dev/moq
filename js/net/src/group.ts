@@ -315,6 +315,8 @@ export class Producer {
 	// keeps its mirrors open for the duplicate that takes over to tee into.
 	#holds = 0;
 
+	// Whether a timed frame 0 must sit at the group's key (see `hooks.keyGroup`).
+	#keyed = false;
 	// A metadata copy, holding each frame's header alone (see `hooks.metaGroup`).
 	#meta = false;
 
@@ -430,6 +432,9 @@ export class Producer {
 			group.#meta = true;
 		};
 		hooks.groupMeta = (group) => group.#meta;
+		hooks.keyGroup = (group) => {
+			group.#keyed = true;
+		};
 		hooks.writeGroupHeader = (group, timestamp, size) => group.#writeHeader(timestamp, size);
 		hooks.groupCacheBytes = (group) => group.#state.flate?.bytes ?? group.#state.cacheBytes;
 		hooks.groupFrameCount = (group) => group.#state.total.peek();
@@ -632,6 +637,7 @@ export class Producer {
 					if (this.#open !== open) throw new Error("group is closed");
 					this.#open = undefined;
 					this.#writeFrame({ payload, timestamp });
+					return this;
 				},
 				abort: (error) => this.abort(error),
 			});
@@ -661,6 +667,7 @@ export class Producer {
 				// Wake whole-frame readers waiting for it to complete.
 				this.#state.frames.mutate(() => {});
 				for (const mirror of this.#mirrors?.keys() ?? []) mirror.frames.mutate(() => {});
+				return this;
 			},
 			abort: (error) => this.abort(error),
 		});
@@ -723,8 +730,8 @@ export class Producer {
 		checkTimed(this.#state.track, this.#state.start, frame);
 		// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
 		// moq-transport Object ID as their offset from the start. An unchecked copy is exempt: a
-		// lite-05/06 publisher may stamp decreasing presentation times, and lite-07 egress refuses
-		// that group instead.
+		// lite-05/06 publisher may stamp decreasing presentation times, which lite-07 and moq-transport
+		// egress send at the highest time before them.
 		const { latest, track } = this.#state;
 		if (latest !== undefined && frame.timestamp.scale !== undefined && !track?.unchecked) {
 			// Compared as the wire carries them, at the track's timescale rounded down.
@@ -737,6 +744,16 @@ export class Producer {
 		if (this.#limit !== undefined && this.#state.total.peek() >= this.#limit) {
 			throw new Error(`frame ${this.#state.total.peek()} is past the track's end`);
 		}
+		// A keyed group's timed frame 0 sits at its key, which names the group, or lite-07 could
+		// not carry it.
+		if (
+			this.#keyed &&
+			this.#state.total.peek() === 0 &&
+			track?.timescale != null &&
+			frame.timestamp.scale !== undefined &&
+			BigInt(floorAt(frame.timestamp, track.timescale)) !== this.#state.start
+		)
+			throw new TimestampMismatch();
 		// Frame 0 must fit between its neighbors in every track it joined, checked before
 		// any of them records it, so a refusal leaves the group and its tracks as they were.
 		if (this.#admits && frame.timestamp.scale !== undefined && this.#state.total.peek() === 0) {

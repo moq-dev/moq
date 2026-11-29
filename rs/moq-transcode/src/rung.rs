@@ -171,19 +171,24 @@ impl Drop for Serving {
 }
 
 /// An incomplete group is cancelled even when its async writer is abandoned.
-struct Writing(Option<moq_net::group::Producer>);
+///
+/// `None` is a live group not claimed yet: it is created with its first encoded frame, so
+/// until then there is nothing to end.
+/// The output group once claimed, and the source group's start it mirrors, which frame 0 is
+/// stamped at.
+struct Writing(Option<moq_net::group::Producer>, u64);
 
 impl Writing {
 	fn finish(mut self) -> moq_net::Result<()> {
-		self.0.take().expect("owned group").finish().map(drop)
+		self.0.take().map_or(Ok(()), |group| group.finish().map(drop))
 	}
 
 	fn finish_at(mut self, end: u64) -> moq_net::Result<()> {
-		self.0.take().expect("owned group").finish_at(end).map(drop)
+		self.0.take().map_or(Ok(()), |group| group.finish_at(end).map(drop))
 	}
 
 	fn abort(mut self, err: moq_net::Error) -> moq_net::Result<()> {
-		self.0.take().expect("owned group").abort(err)
+		self.0.take().map_or(Ok(()), |group| group.abort(err))
 	}
 }
 
@@ -511,14 +516,15 @@ async fn live(rung: &Rung, producer: &mut moq_net::track::Producer) -> Result<En
 					if !want.now(edge) {
 						break 'session;
 					}
-					// Mirror the source group so fetches and rendition
-					// switches map 1:1.
-					let info = moq_net::group::Info { start };
-					// `None`: a fetch task is already serving this group (a
-					// consumer fetched a group at the live edge before the live
-					// loop reached it). The fetch is authoritative and its group
-					// reaches every subscriber through the shared track cache, so
-					// skip it here. Residual: if that fetch then fails and aborts
+					// Mirror the source group so fetches and rendition switches map
+					// 1:1: its first encoded frame, the IDR at the source's frame 0,
+					// claims the same start.
+					//
+					// A fetch task already serving this group (a consumer fetched a
+					// group at the live edge before the live loop reached it) is
+					// authoritative and its group reaches every subscriber through
+					// the shared track cache, so skip it here before spending the
+					// encoder on it. Residual: if that fetch then fails and aborts
 					// the group, this rung skips one GOP until the next keyframe.
 					//
 					// The two paths stay separate writers on purpose. This one
@@ -530,32 +536,34 @@ async fn live(rung: &Rung, producer: &mut moq_net::track::Producer) -> Result<En
 					// or give up the shared decode, and the track cache already
 					// settles who writes a group: the first `claim_group` or
 					// `accept` wins, and the other gets `None`.
-					current = producer.claim_group(info)?.map(|output| Writing(Some(output)));
+					current = (!producer.has_group(start)).then_some(Writing(None, start));
 				}
 				Some(Item::Frame(frame)) => {
 					// No open group: attached mid-group, skipped a duplicate, or
 					// recovering from a lost group. Wait for the next boundary, unless
 					// nobody is left to serve it.
-					let Some(output) = &mut current else {
+					if current.is_none() {
 						if leaving {
 							break 'session;
 						}
 						continue;
-					};
+					}
 
 					// The feed decodes at the source's native size; the encoder sizes
 					// this rung's copy on its own thread. Supported GPU paths feed the
 					// encoder without touching the CPU. The resize carries the source's
 					// color space across, which is what the encoder signals.
 					encoder.encode(rung, frame).await?;
-					drain(output, &active, &mut encoder)?;
+					claim_drain(&mut current, producer, &active, &mut encoder)?;
 				}
 				Some(Item::End(end)) => {
-					if let Some(mut output) = current.take() {
+					if current.is_some() {
 						// The source group is complete, so this one has to be too: a
 						// hardware encoder is still holding its last frames.
 						encoder.flush().await?;
-						drain(&mut output, &active, &mut encoder)?;
+						claim_drain(&mut current, producer, &active, &mut encoder)?;
+					}
+					if let Some(output) = current.take() {
 						match end {
 							Some(end) => output.finish_at(end)?,
 							None => output.finish()?,
@@ -836,7 +844,7 @@ async fn fetch(rung: &Rung, fill: &moq_net::track::FillGroups, sequence: u64, li
 	// live path is idle. Reference counted, so overlapping the live session
 	// bills the rendition once rather than twice.
 	let active = rung.active.attach(&rung.rendition);
-	transcode_group(pipeline, &container, &mut source, Writing(Some(output)), &active).await?;
+	transcode_group(pipeline, &container, &mut source, Writing(Some(output), key), &active).await?;
 	Ok(())
 }
 
@@ -1108,6 +1116,33 @@ fn drain(
 	Ok(())
 }
 
+/// [`drain`] into the live group, claiming it with the first frame. Another writer that claimed
+/// the start first, a fetch, wins: this rung's copy is dropped, and `current` with it.
+fn claim_drain(
+	current: &mut Option<Writing>,
+	producer: &moq_net::track::Producer,
+	active: &crate::active::Guard,
+	encoder: &mut Encoder,
+) -> Result<(), Error> {
+	while let Some(encoded) = encoder.receive()? {
+		let Some(output) = current else { continue };
+		if output.0.is_some() {
+			write(output, active, encoded)?;
+			continue;
+		}
+		let size = encoded.payload.len() as u64;
+		let start = key_time(output.1, producer.info().timescale)?;
+		match producer.claim_group(start, encode(encoded)?)? {
+			Some(group) => {
+				output.0 = Some(group);
+				active.produced(1, size);
+			}
+			None => *current = None,
+		}
+	}
+	Ok(())
+}
+
 /// Append one encoded frame to the output group in the legacy hang framing,
 /// metering it once it reached the track.
 ///
@@ -1120,13 +1155,38 @@ fn write(
 	encoded: moq_video::encode::Encoded,
 ) -> Result<(), Error> {
 	let size = encoded.payload.len() as u64;
-	let frame = hang::container::Frame {
-		timestamp: encoded.timestamp,
-		payload: encoded.payload,
-	};
-	frame.write_to(output)?;
+	match output.latest() {
+		// Frame 0 rides at the group's key, which names the group; its prefix keeps the
+		// picture's presentation time, which a composition offset can put past the key.
+		None => {
+			let start = key_time(output.start, output.timescale())?;
+			output.write_frame(start, encode(encoded)?)?;
+		}
+		Some(_) => hang::container::Frame {
+			timestamp: encoded.timestamp,
+			payload: encoded.payload,
+		}
+		.write_to(output)?,
+	}
 	active.produced(1, size);
 	Ok(())
+}
+
+/// Group `start` as a timestamp in the output track's timescale, the source's.
+fn key_time(start: u64, timescale: Option<moq_net::Timescale>) -> Result<moq_net::Timestamp, Error> {
+	let timescale = timescale.expect("a rung's output track is timed");
+	Ok(moq_net::Timestamp::new(start, timescale)?)
+}
+
+/// `encoded` in the hang framing, its presentation time in the prefix.
+fn encode(encoded: moq_video::encode::Encoded) -> Result<bytes::Bytes, Error> {
+	let mut buf = bytes::BytesMut::with_capacity(8 + encoded.payload.len());
+	hang::container::Frame {
+		timestamp: encoded.timestamp,
+		payload: encoded.payload,
+	}
+	.encode(&mut buf)?;
+	Ok(buf.freeze())
 }
 
 /// Decode -> resize -> encode for one fetched group of one rung.
@@ -1300,6 +1360,7 @@ fn scale_hint(size: moq_video::Size, output: moq_video::Output) -> Option<moq_vi
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::testing::*;
 	use moq_video::Output;
 
 	/// A 160x120 software rung of an idle source, with the source and the
@@ -1356,6 +1417,62 @@ mod tests {
 		(rung, source, trigger)
 	}
 
+	/// A transcoded frame 0 rides at the source group's key, which a fill's group requires,
+	/// even when a composition offset puts its picture later; the prefix keeps the picture's time.
+	#[tokio::test(start_paused = true)]
+	async fn frame_0_rides_at_the_source_key() {
+		let (rung, _source, _retire) = idle_rung();
+		let timed =
+			hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(moq_net::Timescale::MILLI);
+		let output = moq_net::broadcast::Info::default().produce();
+		let mut track = output.create_track("video/120p", timed).unwrap();
+		let fills = track.requests();
+		let mut reader =
+			track.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
+					start: moq_net::track::Start::Time(5),
+					end: None,
+					..Default::default()
+				}]),
+			);
+		// A live group past it, so the reader asks for the history before it.
+		track.start_at(10).unwrap();
+		track
+			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+			.unwrap()
+			.finish()
+			.unwrap();
+		// Reading is what asks.
+		let _ = reader.poll_recv_group(&kio::Waiter::noop());
+		let fill = fills.requested_fill().await.unwrap();
+		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
+		let active = rung.active.attach(&rung.rendition);
+		let encoded = |ms| {
+			moq_video::encode::Encoded::new(
+				moq_net::Timestamp::from_millis(ms).unwrap(),
+				bytes::Bytes::from_static(b"x"),
+				false,
+			)
+		};
+		write(&mut group, &active, encoded(7)).unwrap();
+		write(&mut group, &active, encoded(6)).unwrap();
+		let millis = |ts: moq_net::Timestamp| ts.convert(moq_net::Timescale::MILLI).unwrap().value();
+		assert_eq!(
+			group.latest().map(millis),
+			Some(6),
+			"a later frame never rides below the key"
+		);
+
+		let mut read = group.consume();
+		group.finish().unwrap();
+		let mut stamps = Vec::new();
+		while let Some(frame) = read.read_frame().await.unwrap() {
+			let prefix = hang::container::Frame::decode(frame.payload).unwrap().timestamp;
+			stamps.push((millis(frame.timestamp), millis(prefix)));
+		}
+		assert_eq!(stamps, [(5, 7), (6, 6)]);
+	}
+
 	/// A group every reader narrowed past releases the fill's one-at-a-time fetch rather than
 	/// holding it until the group is transcoded.
 	#[tokio::test(start_paused = true)]
@@ -1380,8 +1497,8 @@ mod tests {
 		};
 		let mut reader = track.subscribe(ascending(7));
 		track.start_at(10).unwrap();
-		let mut live = track.create_group(moq_net::group::Info { start: 10 }).unwrap();
-		live.write_frame(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+		let live = track
+			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
 			.unwrap();
 		live.finish().unwrap();
 		let waiter = kio::Waiter::noop();
@@ -1504,39 +1621,6 @@ mod tests {
 		drop(video);
 	}
 
-	/// Write `count` gray 320x240 frames at 30 fps from frame `first` into `group`, opening on a
-	/// keyframe, each stamped at its index in microseconds.
-	fn write_frames(group: &mut moq_net::group::Producer, first: u64, count: u64) {
-		let mut encoder = moq_video::encode::Encoder::new(&{
-			let mut config = moq_video::encode::Config::new(320, 240, moq_video::FrameRate::new(30, 1).unwrap());
-			config.backend = moq_video::encode::Backend::Software;
-			config
-		})
-		.unwrap();
-		let gray = vec![0x80u8; 320 * 240 * 4];
-		let mut write = |encoder: &mut moq_video::encode::Encoder| {
-			while let Some(encoded) = encoder.receive().unwrap() {
-				hang::container::Frame {
-					timestamp: encoded.timestamp,
-					payload: encoded.payload,
-				}
-				.write_to(group)
-				.unwrap();
-			}
-		};
-		for index in first..first + count {
-			let surface = moq_video::Surface::rgba(&gray, moq_video::Size::new(320, 240)).unwrap();
-			let timestamp = moq_net::Timestamp::from_micros(index * FRAME).unwrap();
-			encoder.encode(&moq_video::Frame::new(timestamp, surface)).unwrap();
-			write(&mut encoder);
-		}
-		encoder.flush().unwrap();
-		write(&mut encoder);
-	}
-
-	/// One frame at 30 fps, in the source's microseconds.
-	const FRAME: u64 = 33_333;
-
 	/// A reader's time start inside a source group gets that whole group, from its start, rather
 	/// than a drop because no group starts at the time itself, which would start it past the group.
 	#[tokio::test]
@@ -1546,13 +1630,9 @@ mod tests {
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
 		let video = source.create_track("video", info.clone()).unwrap();
 		// Media-timed groups: three frames at 0, then the live group two seconds on.
-		let mut first = video.append_group(moq_net::Timestamp::from_micros(0).unwrap()).unwrap();
-		write_frames(&mut first, 0, 3);
+		let first = media_group(&video, Open::Append, frames(0, 3));
 		first.finish().unwrap();
-		let mut live = video
-			.append_group(moq_net::Timestamp::from_micros(60 * FRAME).unwrap())
-			.unwrap();
-		write_frames(&mut live, 60, 1);
+		let live = media_group(&video, Open::Append, frames(60, 1));
 		live.finish().unwrap();
 
 		let output = moq_net::broadcast::Info::default().produce();
@@ -1567,11 +1647,7 @@ mod tests {
 			..Range::default()
 		}]));
 		track.start_at(60 * FRAME).unwrap();
-		track
-			.create_group(moq_net::group::Info { start: 60 * FRAME })
-			.unwrap()
-			.finish()
-			.unwrap();
+		stand_in(&track, 60 * FRAME).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let std::task::Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 		let fill = fills.requested_fill().await.unwrap();
@@ -1610,28 +1686,18 @@ mod tests {
 		let info = hang::container::track_info(hang::catalog::PRIORITY.video);
 		let video = source.create_track("video", info.clone()).unwrap();
 		// A group a second in, ending whole two frames later, then the live group at two seconds.
-		let mut paused = video.create_group(moq_net::group::Info { start: 30 * FRAME }).unwrap();
-		write_frames(&mut paused, 30, 2);
+		let paused = media_group(&video, Open::Create, frames(30, 2));
 		paused.finish_at(32 * FRAME).unwrap();
-		let mut live = video.create_group(moq_net::group::Info { start: 60 * FRAME }).unwrap();
-		write_frames(&mut live, 60, 1);
+		let live = media_group(&video, Open::Create, frames(60, 1));
 		live.finish().unwrap();
 
 		let output = moq_net::broadcast::Info::default().produce();
 		let track = output.create_track("video/120p", info).unwrap();
 		let fills = track.requests();
 		// The reader's cache already holds an older group at 0.
-		track
-			.create_group(moq_net::group::Info { start: 0 })
-			.unwrap()
-			.finish()
-			.unwrap();
+		stand_in(&track, 0).finish().unwrap();
 		let time = 40 * FRAME;
-		track
-			.create_group(moq_net::group::Info { start: 60 * FRAME })
-			.unwrap()
-			.finish()
-			.unwrap();
+		stand_in(&track, 60 * FRAME).finish().unwrap();
 		let mut reader = track
 			.subscribe(Subscription::default().with_ranges([Range {
 				start: Start::Time(time),
@@ -1671,14 +1737,9 @@ mod tests {
 		let video = source.create_track("video", info.clone()).unwrap();
 		let source_fills = video.requests();
 		// Media-timed groups at two seconds and an hour, with nothing below two seconds held.
-		let mut held = video.create_group(moq_net::group::Info { start: 60 * FRAME }).unwrap();
-		write_frames(&mut held, 60, 1);
+		let held = media_group(&video, Open::Create, frames(60, 1));
 		held.finish().unwrap();
-		video
-			.create_group(moq_net::group::Info { start: HOUR })
-			.unwrap()
-			.finish()
-			.unwrap();
+		stand_in(&video, HOUR).finish().unwrap();
 
 		let output = moq_net::broadcast::Info::default().produce();
 		let mut track = output.create_track("video/120p", info).unwrap();
@@ -1690,11 +1751,7 @@ mod tests {
 			..Range::default()
 		}]));
 		track.start_at(HOUR).unwrap();
-		track
-			.create_group(moq_net::group::Info { start: HOUR })
-			.unwrap()
-			.finish()
-			.unwrap();
+		stand_in(&track, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 		let start = fills.requested_fill().await.unwrap();
@@ -1741,13 +1798,15 @@ mod tests {
 			.unwrap();
 		let empty = held == Held::Empty;
 		if !empty {
-			let first = video.append_group(moq_net::Timestamp::from_micros(0).unwrap()).unwrap();
+			let first = video
+				.append_group(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
+				.unwrap();
 			match held {
 				Held::Paused => drop(first.finish_at(1_000_000).unwrap()),
 				_ => drop(first.finish().unwrap()),
 			}
 			video
-				.append_group(moq_net::Timestamp::from_micros(HOUR).unwrap())
+				.append_group(moq_net::Timestamp::from_micros(HOUR).unwrap(), bytes::Bytes::new())
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -1767,11 +1826,7 @@ mod tests {
 			.with_order(order)]),
 		);
 		track.start_at(HOUR).unwrap();
-		track
-			.create_group(moq_net::group::Info { start: HOUR })
-			.unwrap()
-			.finish()
-			.unwrap();
+		stand_in(&track, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 		let start = fills.requested_fill().await.unwrap();
@@ -1799,7 +1854,7 @@ mod tests {
 			// As a media producer's first group does, saying nothing came before it.
 			video.skip_groups(0..HOUR + 1);
 			video
-				.append_group(moq_net::Timestamp::from_micros(HOUR + 1).unwrap())
+				.append_group(moq_net::Timestamp::from_micros(HOUR + 1).unwrap(), bytes::Bytes::new())
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -1849,8 +1904,8 @@ mod tests {
 			.with_order(moq_net::track::Order::Ascending)]),
 		);
 		track.start_at(10).unwrap();
-		let mut live = track.create_group(moq_net::group::Info { start: 10 }).unwrap();
-		live.write_frame(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+		let live = track
+			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
 			.unwrap();
 		live.finish().unwrap();
 		let waiter = kio::Waiter::noop();
@@ -1863,9 +1918,8 @@ mod tests {
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 
 		// The live path delivers group 7, and the reader never reads again to pick it up.
-		let mut seven = track.create_group(moq_net::group::Info { start: 7 }).unwrap();
-		seven
-			.write_frame(moq_net::Timestamp::from_millis(7).unwrap(), &b"x"[..])
+		let seven = track
+			.create_group(moq_net::Timestamp::from_millis(7).unwrap(), &b"x"[..])
 			.unwrap();
 		seven.finish().unwrap();
 
@@ -2138,7 +2192,7 @@ mod tests {
 		let track = broadcast
 			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
+		let mut group = stand_in(&track, 0);
 		let guard = active.attach(&active.rendition(&rung));
 
 		// The second frame cannot be expressed in the container's timescale, so it

@@ -62,7 +62,7 @@ moq-net = { workspace = true, features = ["async"] }
 # The QUIC state machine `quic::driver` drives; rind supplies its cryptography.
 moq-quic = { workspace = true, features = ["_quiesce"] }
 moq-sock = { workspace = true }
-notify = { version = "8", optional = true }
+notify = { version = "9", optional = true }
 qmux = { workspace = true }
 rand = "0.10.1"
 rcgen = { workspace = true }

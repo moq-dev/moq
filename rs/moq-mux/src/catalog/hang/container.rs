@@ -154,7 +154,7 @@ impl Container for Wire {
 
 	fn finish_group(
 		&self,
-		group: &mut moq_net::group::Producer,
+		group: &mut crate::container::Writer<'_>,
 		end: Option<moq_net::Timestamp>,
 	) -> Result<(), Self::Error> {
 		match &self.0 {
@@ -166,7 +166,7 @@ impl Container for Wire {
 		}
 	}
 
-	fn write(&self, group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error> {
+	fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 		match &self.0 {
 			Format::Legacy(kind, _) => legacy::Wire(*kind).write(group, frames),
 			Format::Cmaf(cmaf) => cmaf.write(group, frames).map_err(Into::into),
