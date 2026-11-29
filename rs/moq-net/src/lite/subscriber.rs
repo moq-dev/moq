@@ -307,6 +307,10 @@ impl Rekey {
 	/// stamps an untimed track with send times, so a group may tie a neighbor, whichever arrived
 	/// first. It is then keyed just past the group numbered before it, or just below the one
 	/// after, when that leaves room between them; a number keyed already keeps its key.
+	///
+	/// Limit: with no free key between its neighbors the group is refused and lost without a
+	/// reported gap. Accepted: media groups at microsecond timescale can't tie, and a lost
+	/// catalog or snapshot group is superseded by the next.
 	fn place(&self, seq: u64, key: u64) -> u64 {
 		let below = self.runs.range(..=seq).next_back().map(|(_, run)| *run);
 		if below.is_some_and(|run| seq <= run.last) {
