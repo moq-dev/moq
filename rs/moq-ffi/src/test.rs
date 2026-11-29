@@ -7281,7 +7281,9 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	assert_eq!(defaults.resolution_delay, Some(connect.resolution_delay));
 
 	// Reading the defaults back through the conversion `new` uses lands on the same values.
-	let quic = moq_tokio::quic::Config::try_from(defaults.quic.clone()).unwrap().resolve();
+	let quic = moq_tokio::quic::Config::try_from(defaults.quic.clone())
+		.unwrap()
+		.resolve();
 	let unset = moq_tokio::quic::Config::default().resolve();
 	assert_eq!(quic.max_streams, unset.max_streams);
 	assert_eq!(quic.idle_timeout, unset.idle_timeout);
@@ -7398,8 +7400,14 @@ fn a_timeout_is_unset_unlimited_or_a_nonzero_value() {
 	};
 	assert!(client(None, true).is_ok());
 	assert!(client(Some(Duration::from_secs(1)), false).is_ok());
-	assert!(matches!(client(Some(Duration::ZERO), false), Err(MoqError::Config { .. })));
-	assert!(matches!(client(Some(Duration::from_secs(1)), true), Err(MoqError::Config { .. })));
+	assert!(matches!(
+		client(Some(Duration::ZERO), false),
+		Err(MoqError::Config { .. })
+	));
+	assert!(matches!(
+		client(Some(Duration::from_secs(1)), true),
+		Err(MoqError::Config { .. })
+	));
 }
 
 /// Every listed version is one `versions` accepts.
