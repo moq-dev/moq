@@ -415,6 +415,10 @@ enum Feed {
 		/// The newest object the ended feed left in the cache. Snapshotted, since the next
 		/// feed's groups can land before its answer is judged.
 		held: Option<Position>,
+		/// The lowest group going idle dropped while it was still open, which the arrivals
+		/// no longer count: the tail waits for it until the next feed answers, and a grace
+		/// from then.
+		owed: Option<u64>,
 	},
 	/// The route answered that its feed reaches group `from`, which the cache cannot show
 	/// yet: until it can, the newest group cached would read as the live edge.
@@ -3557,8 +3561,9 @@ impl TrackState {
 	/// Fold every gap in the arrivals a subscription's grace stopped waiting for: the grace
 	/// the session's tail uses, from the max delay the track's subscribers ask for.
 	fn fold_arrivals(&mut self, now: crate::time::Instant) {
-		// Only a gap folds, so an in-order feed never reads the subscriptions.
-		if self.arrivals.has_gaps() {
+		// Only a gap folds, so an in-order feed never reads the subscriptions. While idle no
+		// feed delivers, so a group dropped going idle is not late until the next one answers.
+		if self.arrivals.has_gaps() && !matches!(self.feed, Feed::Idle { .. }) {
 			self.arrivals.set_grace(self.arrival_grace());
 			self.arrivals.expire(now);
 		}
@@ -4478,13 +4483,13 @@ impl TrackState {
 	/// end declared ahead of it is not cut off. Judged by the arrivals, not the cache, so an evicted group
 	/// counts as delivered, and the check costs the same however much is cached.
 	///
-	/// While the copy is idle no feed delivers, so nothing it misses is late yet: it is never
-	/// given up until the next feed goes live, whose grace starts then.
+	/// While the copy is idle with a group it dropped, no feed delivers that group, so it is
+	/// not late yet: it is never given up until the next feed goes live, whose grace starts then.
 	fn tail_deadline(&self, fin: u64) -> Option<Option<crate::time::Instant>> {
 		let deadline = self.fed_tail_deadline(fin)?;
 		match self.feed {
-			Feed::Idle { .. } => Some(None),
-			Feed::Live { .. } | Feed::Answered { .. } => Some(deadline),
+			Feed::Idle { owed: Some(_), .. } => Some(None),
+			Feed::Idle { owed: None, .. } | Feed::Live { .. } | Feed::Answered { .. } => Some(deadline),
 		}
 	}
 
@@ -4660,17 +4665,20 @@ impl TrackState {
 		// read the cache as the whole track without it: the tail waits for it again, a grace
 		// from now, as for any group still to come below the end.
 		let now = self.cache.pool().now_wall();
-		if !open.is_empty()
+		let mut owed = None;
+		for key in open {
+			self.displace(key);
+			if self.arrivals.forget(key, now) {
+				owed = owed.or(Some(key));
+			}
+		}
+		self.bill_arrivals();
+		if owed.is_some()
 			&& let Outcome::Ending(end) = &mut self.outcome
 			&& end.tail.is_received()
 		{
 			end.tail = TailState::Pending(now);
 		}
-		for key in open {
-			self.displace(key);
-			self.arrivals.forget(key, now);
-		}
-		self.bill_arrivals();
 		// Largest names an object, so an empty group holds nothing to judge.
 		let held = self
 			.lookup
@@ -4683,7 +4691,7 @@ impl TrackState {
 					frame: slot.group.last_data_object()?,
 				})
 			});
-		self.feed = Feed::Idle { newest, held };
+		self.feed = Feed::Idle { newest, held, owed };
 		// The next feed's answer, or its first group, says afresh where the live feed is.
 		match &mut self.edge {
 			EdgeSource::Answer { answered } => *answered = false,
@@ -4786,13 +4794,15 @@ impl TrackState {
 	/// readers wait until the cache shows it.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn answered(&mut self, largest: Option<Position>, start: Option<u64>, reaches: bool) {
-		if !matches!(self.feed, Feed::Idle { .. }) {
+		let Feed::Idle { owed, .. } = self.feed else {
 			return;
+		};
+		// A group dropped going idle is waited for from now: no feed delivered it while idle.
+		if let Some(owed) = owed {
+			let now = self.cache.pool().now_wall();
+			self.arrivals.demand(owed..u64::MAX, now);
+			self.refresh_tail(now);
 		}
-		// What the tail still misses is waited for from now: no feed delivered while idle.
-		let now = self.cache.pool().now_wall();
-		self.arrivals.demand(0..u64::MAX, now);
-		self.refresh_tail(now);
 		// An answer past the newest group still cached leaves a gap after it.
 		let cached = self.idle_cached();
 		// A feed asked from the cache's head resends what follows it, newest first on a
@@ -5913,15 +5923,10 @@ impl Producer {
 	pub(crate) fn finish_shared(&self) -> Result<()> {
 		let mut state = self.modify()?;
 		let end = Position::group(state.next_key());
-		// An idle copy's session has no feed: a group it dropped going idle never came, so its
-		// tail stays waiting for the next feed.
-		let idle = matches!(state.feed, Feed::Idle { .. });
 		if let Outcome::Ending(declared) = &mut state.outcome
 			&& declared.tail.is_received()
 		{
-			if !(idle && declared.tail.pending().is_some()) {
-				declared.tail = TailState::Settled;
-			}
+			declared.tail = TailState::Settled;
 			let fin = declared.at.final_key();
 			state.latch_settled();
 			if let Some(fin) = fin {
@@ -17512,6 +17517,49 @@ mod test {
 				"{case:?}: then the track ends"
 			);
 		}
+	}
+
+	/// A group an idle copy dropped below one that finished is not given up while it idles, so
+	/// a session abort after any grace still reads as an abort.
+	#[test]
+	fn an_idle_copy_keeps_a_dropped_group_below_an_arrival() {
+		let mut producer = track_producer("test", Info::default());
+		producer.received();
+		elapse(&producer, Duration::ZERO);
+		framed(&producer, 0, 1).finish().unwrap();
+		let open = framed(&producer, 1, 1);
+		framed(&producer, 2, 1).finish().unwrap();
+		producer.finish_at(Position::group(3)).unwrap();
+		producer.set_idle();
+		drop(open);
+		elapse(&producer, Duration::from_secs(60));
+
+		let mut reader = producer.subscribe(Subscription::default());
+		producer.abort(Error::Cancel).unwrap();
+		let noop = kio::Waiter::noop();
+		loop {
+			match reader.poll_recv_group(&noop) {
+				Poll::Ready(Ok(Some(group))) => assert_ne!(group.start, 1, "group 1 was dropped"),
+				Poll::Ready(Ok(None)) => panic!("the copy never held group 1"),
+				Poll::Ready(Err(_)) => break,
+				Poll::Pending => panic!("an aborted track ends its readers"),
+			}
+		}
+	}
+
+	/// A finish from the feed after an idle copy's, one that delivered no group, settles the
+	/// tail: the dropped group is not coming.
+	#[test]
+	fn an_idle_copy_settles_on_a_finish_with_no_group() {
+		let mut producer = track_producer("test", Info::default());
+		producer.received();
+		elapse(&producer, Duration::ZERO);
+		let open = framed(&producer, 0, 1);
+		producer.finish_at(Position::group(1)).unwrap();
+		producer.set_idle();
+		drop(open);
+		producer.finish_shared().unwrap();
+		assert!(producer.modify().unwrap().is_complete(), "the tail settled");
 	}
 
 	/// A live join's answer places a reader's live join where it says the feed is, even once
