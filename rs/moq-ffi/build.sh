@@ -108,7 +108,7 @@ can_run_on_host() {
 build_target() {
     local target="$1"
     # The shared default build (.cargo/config.toml): releases carry the OpenH264
-    # software fallback, the only encoder on API-24 Android and the Apple
+    # software fallback, for when no hardware codec opens, as on the Apple
     # simulators.
     local cargo_args=(build-ffi --release --message-format=json-render-diagnostics --target-dir "$TARGET_BASE_DIR" --manifest-path "$WORKSPACE_DIR/Cargo.toml")
     echo "Building moq-ffi for $target..."
@@ -124,8 +124,9 @@ build_target() {
     local messages
     if is_android "$target"; then
         # cargo-ndk consumes Cargo's artifact messages. It always passes an
-        # explicit target, so its output directory is unambiguous.
-        (cd "$WORKSPACE_DIR" && cargo ndk --target "$target" --platform 24 -- "${cargo_args[@]}")
+        # explicit target, so its output directory is unambiguous. API 26 is
+        # MediaCodec's floor, matching kt/'s minSdk.
+        (cd "$WORKSPACE_DIR" && cargo ndk --target "$target" --platform 26 -- "${cargo_args[@]}")
         BUILT_LIBRARY="$TARGET_BASE_DIR/$target/release/libmoq_ffi.so"
         return
     else

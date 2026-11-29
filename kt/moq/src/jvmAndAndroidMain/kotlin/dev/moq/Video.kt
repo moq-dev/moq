@@ -17,7 +17,7 @@ val softwareEncoder: VideoEncoderKind = uniffi.moq.MoqVideoEncoderKind.Software
 
 /**
  * A specific backend these bindings compile: `"videotoolbox"` (macOS, iOS), `"mediafoundation"`
- * (Windows), or `"openh264"` (software, everywhere). Naming one this build lacks fails with a
- * no-encoder error.
+ * (Windows), `"mediacodec"` (Android), or `"openh264"` (software, everywhere). Naming one this
+ * build lacks fails with a no-encoder error.
  */
 fun namedEncoder(name: String): VideoEncoderKind = uniffi.moq.MoqVideoEncoderKind.Named(name)

@@ -117,9 +117,9 @@ Future<_Resolved> _build(Uri workspace, String target, String library) async {
   final android = target.contains('-android');
 
   // Android needs the NDK's linker and sysroot, which only cargo-ndk sets up.
-  // This mirrors rs/moq-ffi/build.sh.
+  // This mirrors rs/moq-ffi/build.sh, including API 26, MediaCodec's floor.
   final args = android
-      ? ['ndk', '--target', target, '--platform', '24', '--', ...cargoArgs]
+      ? ['ndk', '--target', target, '--platform', '26', '--', ...cargoArgs]
       : [
           ...cargoArgs,
           if (!native) ...['--target', target],

@@ -40,6 +40,7 @@ runner=CARGO_TARGET_$(tr 'a-z-' 'A-Z_' <<<"$triple")_RUNNER
 export "$runner=$PWD/sh/rs/android-test.sh --run"
 
 # API 26 is the floor the `mediacodec` feature builds against (see moq-video's
-# Cargo.toml), matching `just rs android`.
-exec bash sh/local.sh cargo ndk -t "$abi" --platform 26 test --locked -p moq-video --lib "$@" \
-    -- --ignored backend::mediacodec::tests::
+# Cargo.toml), matching `just rs android`. `openh264` is in, as in the bindings,
+# so the automatic selection test shows MediaCodec ranks ahead of it.
+exec bash sh/local.sh cargo ndk -t "$abi" --platform 26 test --locked -p moq-video --features openh264 --lib "$@" \
+    -- --ignored backend::mediacodec::tests:: decoder::tests::auto_prefers_hardware_over_openh264
