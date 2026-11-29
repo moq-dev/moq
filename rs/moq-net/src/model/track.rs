@@ -1797,28 +1797,22 @@ impl TrackState {
 					.all(|(_, hole)| hole.stale_budget().is_none_or(|stale| budget <= stale)))
 	}
 
-	/// Whether `subscription` reads only history this track already reached: every range
-	/// starts at an exact group (a lite-07 Position) and ends below the newest key the track
-	/// holds or its upstream reported, or at that group once it is held whole, and nothing
-	/// asks for the live feed or waits on an upstream answer to place a start. Fills answer
-	/// such a read, so it needs no subscription upstream. The newest group may still be
-	/// growing, which only a feed delivers.
+	/// Whether `subscription`, an [exact bounded](Subscription::exact_bounded) read, ends below
+	/// the newest key the track holds or its upstream reported, or at that group once it is
+	/// held whole. Fills answer such a read, so it needs no subscription upstream. The newest
+	/// group may still be growing, which only a feed delivers.
 	fn reached(&self, subscription: &Subscription) -> bool {
-		let exact = (0..).zip(&subscription.ranges).all(|(index, range)| {
-			range.is_empty() || matches!(range.start, Start::Time(_)) && subscription.placed.contains_key(&index)
-		});
-		if !exact
-			|| subscription.feed
-			|| !subscription.asks.is_empty()
-			|| !subscription.joins.is_empty()
-			|| subscription.start().is_none()
-		{
+		if !subscription.exact_bounded() {
 			return false;
 		}
 		let Some(last) = subscription.end().and_then(|end| end.checked_sub(1)) else {
 			return false;
 		};
-		let Some(newest) = self.max_key.max(self.object_edge.map(|((group, _), _)| group)) else {
+		let newest = (self.max_key)
+			.max(self.newest_produced)
+			.max(self.cache.largest().map(|largest| largest.group))
+			.max(self.object_edge.map(|((group, _), _)| group));
+		let Some(newest) = newest else {
 			return false;
 		};
 		last < newest
@@ -8563,6 +8557,15 @@ impl Consumer {
 		routes.serving()
 	}
 
+	/// Whether `subscription` reads only history the track this handle reads already
+	/// reached; see [`TrackState::reached`].
+	pub(super) fn reached(&self, subscription: &Subscription) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.reached(subscription);
+		}
+		self.with_state(|state| state.is_some_and(|state| state.read().reached(subscription)))
+	}
+
 	/// Ask the identity this handle reads for a new group; see [`Subscriber::ask`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn ask(&self, ask: Ask) {
@@ -9017,6 +9020,14 @@ impl Subscribing {
 			.map_err(|e| e.outcome.aborted().cloned().unwrap_or(Error::Dropped))??;
 
 		let resume = self.state.read().routes.clone();
+		// Resolved, so a history read is judged now: a logical track asks the copy serving it
+		// too, which holds what the front has not read yet.
+		self.subscription.settle(|subscription| {
+			self.state.read().reached(subscription)
+				|| (resume.as_ref())
+					.and_then(|routes| routes.serving())
+					.is_some_and(|copy| copy.reached(subscription))
+		});
 		let inner = match resume {
 			Some(resume) => Inner::Resume(
 				Box::new(resume.subscribe(self.subscription.clone())),

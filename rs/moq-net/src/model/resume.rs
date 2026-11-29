@@ -573,7 +573,10 @@ impl Consumer {
 		let (mirrored, revision) = {
 			let prefs = subscription.read();
 			// Only the ranges: the first sync mirrors the scalars, before it asks any copy.
-			let mut mirrored = Mirrored::default();
+			let mut mirrored = Mirrored {
+				history: prefs.history,
+				..Default::default()
+			};
 			for (key, range) in prefs.ranges() {
 				mirrored.insert(key, range, prefs.joining(key));
 			}
@@ -2037,6 +2040,8 @@ impl Fold {
 #[derive(Clone, Default)]
 struct Mirrored {
 	feed: bool,
+	/// See [`Subscription::history`]: each copy judges the reader's read against what it holds.
+	history: bool,
 	ranges: BTreeMap<u64, track::Range>,
 	/// How each live join range is placed in the reader's own preferences: at the group it was
 	/// already placed at, which each copy is asked to place it at too, or from the join tick it
@@ -2093,7 +2098,7 @@ impl Mirrored {
 		Subscription {
 			ranges,
 			feed: self.feed,
-			history: false,
+			history: self.history,
 			resume: None,
 			placed: BTreeMap::new(),
 			cap: None,

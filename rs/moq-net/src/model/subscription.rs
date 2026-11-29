@@ -625,6 +625,21 @@ impl Subscription {
 		floor
 	}
 
+	/// Whether every range starts at an exact group (a lite-07 Position) and ends, and nothing
+	/// asks for the live feed or waits on an upstream answer to place a start: a read whose
+	/// groups are named outright, which history can answer whole.
+	pub(crate) fn exact_bounded(&self) -> bool {
+		let exact = (0..).zip(&self.ranges).all(|(index, range)| {
+			range.is_empty() || matches!(range.start, Start::Time(_)) && self.placed.contains_key(&index)
+		});
+		exact
+			&& !self.feed
+			&& self.asks.is_empty()
+			&& self.joins.is_empty()
+			&& self.start().is_some()
+			&& self.end().is_some()
+	}
+
 	/// Each range with the time it starts from: its own, or the group a live join was
 	/// [placed](Self::placed) at.
 	pub(crate) fn times(&self) -> impl Iterator<Item = (&Range, Option<u64>)> + '_ {

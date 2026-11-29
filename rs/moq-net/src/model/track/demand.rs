@@ -736,9 +736,15 @@ pub(in crate::model) struct Prefs {
 	base: u64,
 	/// The revision of the last whole replacement, which every reader behind places afresh.
 	restated: u64,
-	/// Whether these preferences count in the track's demand: all but a read of history the
-	/// track already reached (see [`reads_history`]), until any change to them.
+	/// Whether these preferences count in the track's demand: all but a
+	/// [history](Subscription::history) read of what the track already reached, until any
+	/// change to them.
 	registered: bool,
+	/// A history read not yet judged: it counts in no demand until the track resolves (see
+	/// [`Preferences::settle`]), since a track still requested holds nothing to judge it by.
+	deferred: bool,
+	/// See [`Subscription::history`].
+	pub history: bool,
 }
 
 /// What changed in a subscriber's ranges since a revision a reader saw.
@@ -768,6 +774,8 @@ impl Prefs {
 			base: 0,
 			restated: 0,
 			registered: false,
+			deferred: false,
+			history: value.history,
 		};
 		for (key, range) in (0..).zip(value.ranges) {
 			prefs.insert(key, (range, value.placed.get(&key).copied()), tick);
@@ -796,7 +804,7 @@ impl Prefs {
 		Subscription {
 			ranges: self.ranges.values().copied().collect(),
 			feed: self.feed,
-			history: false,
+			history: self.history,
 			resume: self.resume,
 			placed: self.placed_by_index(),
 			cap: self.cap,
@@ -1029,13 +1037,20 @@ struct Preference {
 }
 
 impl Preferences {
+	/// Join the track's demand with `value`, unless it is a [history](Subscription::history)
+	/// read of what the track already reached. One on a track still requested joins until
+	/// the track resolves: see [`Self::settle`].
 	pub(super) fn register(state: kio::Ref<'_, TrackState>, value: Subscription) -> Self {
 		let subscriptions = (!state.is_closed()).then(|| state.subscriptions.clone());
-		// A history read of what the track already reached adds no demand.
-		let history = value.history && state.reached(&value);
+		let shaped = value.history && value.exact_bounded();
+		let reached = shaped && state.reached(&value);
+		// A logical track asks the copy serving it too, which holds what the front has not read.
+		let routes = (shaped && !reached).then(|| state.routes.clone()).flatten();
 		drop(state);
+		let reached = reached || routes.and_then(|routes| routes.serving()).is_some_and(|copy| copy.reached(&value));
 		let mut value = Prefs::new(value, join_tick());
-		if let Some(subs) = subscriptions.as_ref().filter(|_| !history) {
+		value.deferred = shaped && !reached;
+		if let Some(subs) = subscriptions.as_ref().filter(|_| !reached) {
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(None, Some(value.contribution()), (&[], &ranges));
 			value.registered = true;
@@ -1045,6 +1060,38 @@ impl Preferences {
 			value: kio::Producer::new(value),
 			subscriptions,
 		}))
+	}
+
+	/// Judge a history read again once its track resolved, as one registered while the
+	/// track was still requested held nothing to judge it by: one reading only what `reached`
+	/// says the track already holds leaves the demand. The publisher saw it in the meantime,
+	/// which keeps the request's SUBSCRIBE on the wire with its TRACK at every hop.
+	pub(in crate::model) fn settle(&self, reached: impl FnOnce(&Subscription) -> bool) {
+		let subscription = {
+			let value = self.0.value.read();
+			if !value.deferred {
+				return;
+			}
+			value.subscription()
+		};
+		// Judged unlocked: it reads the track, whose readers take this lock.
+		let history = reached(&subscription);
+		let Ok(mut value) = self.0.value.write() else {
+			return;
+		};
+		// An update since changed it, which keeps it.
+		if !std::mem::take(&mut value.deferred) || !history || !value.registered {
+			return;
+		}
+		let mut wakes = self.0.subscriptions.as_ref().map(|subs| {
+			let ranges = value.held();
+			subs.lock().replace(Some(value.contribution()), None, (&ranges, &[]))
+		});
+		value.registered = false;
+		drop(value);
+		if let Some(wakes) = &mut wakes {
+			wakes.wake();
+		}
 	}
 
 	/// Replace every preference, as [`super::Subscriber::update`] does: replaced ranges are
@@ -1087,6 +1134,7 @@ impl Preferences {
 				.replace(registered, Some(next_contribution), (&gone, &came))
 		});
 		value.registered |= wakes.is_some();
+		value.deferred = false;
 		value.replace(next, join_tick(), retune);
 		drop(value);
 		if let Some(wakes) = &mut wakes {
@@ -1138,6 +1186,7 @@ impl Preferences {
 			.as_ref()
 			.map(|subs| subs.lock().replace(registered, Some(next), (&gone, &came)));
 		value.registered |= wakes.is_some();
+		value.deferred = false;
 		drop(value);
 		if let Some(wakes) = &mut wakes {
 			wakes.wake();
