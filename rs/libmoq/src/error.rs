@@ -546,6 +546,7 @@ fn stream_kind(err: &moq_net::StreamError) -> moq_protocol_kind {
 		moq_net::StreamError::TimestampMismatch => MOQ_PROTOCOL_KIND_TIMESTAMP_MISMATCH,
 		moq_net::StreamError::Skip => MOQ_PROTOCOL_KIND_SKIP,
 		moq_net::StreamError::Unauthorized => MOQ_PROTOCOL_KIND_UNAUTHORIZED,
+		moq_net::StreamError::NotSupported => MOQ_PROTOCOL_KIND_UNSUPPORTED,
 		moq_net::StreamError::App(_) => MOQ_PROTOCOL_KIND_APP,
 		moq_net::StreamError::Unknown(_) => MOQ_PROTOCOL_KIND_UNKNOWN,
 		_ => MOQ_PROTOCOL_KIND_UNKNOWN,
@@ -682,6 +683,7 @@ mod tests {
 			(moq_net::StreamError::ControlTimeout, MOQ_PROTOCOL_KIND_CONTROL_TIMEOUT),
 			(moq_net::StreamError::GroupTooLarge, MOQ_PROTOCOL_KIND_GROUP_TOO_LARGE),
 			(moq_net::StreamError::Skip, MOQ_PROTOCOL_KIND_SKIP),
+			(moq_net::StreamError::NotSupported, MOQ_PROTOCOL_KIND_UNSUPPORTED),
 		] {
 			assert_eq!(super::from_stream(&err).kind, kind as u32, "{err:?}");
 		}

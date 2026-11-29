@@ -155,7 +155,8 @@ m1 quest on 2026-10-22.
     `moq_route_instance_id` is `moq_route_identity`. `rs/libmoq/MIGRATE.md`'s
     section of the same name has the libmoq counterparts:
     `moq_origin_requests` is `moq_origin_claim`, not
-    `moq_origin_route_prefix`, and `moq_route_instance` is
+    `moq_origin_route_prefix`, `moq_origin_requests_cancel` is
+    `moq_claim_free`, not `moq_route_free`, and `moq_route_instance` is
     `moq_route_identity`.
 
 ## Required
