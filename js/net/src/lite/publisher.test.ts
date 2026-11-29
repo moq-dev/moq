@@ -6114,8 +6114,10 @@ test("a lite-07 request naming a node is served here", async () => {
 
 // Lite-07: Position matches exact group (including 0), never falling back to an earlier group's
 // span; a Position End frame slice closes the Group Stream with bare FIN (no GROUP_END) and the
-// Subscribe Stream cleanly on one-shot SUBSCRIBE + immediate FIN.
-test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame slice without GROUP_END", async () => {
+// Subscribe Stream cleanly on SUBSCRIBE + FIN, whether the FIN shares the SUBSCRIBE's packet or
+// follows it, and a Position past the live edge waits for its group. Mirrors the Rust
+// `position_zero_and_exact_group_match`.
+test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame slice without GROUP_END", async () => {
 	const version = Version.DRAFT_07;
 	const pair = createMockTransportPair(ALPN_07_WIP);
 	const origin = new OriginProducer();
@@ -6126,6 +6128,10 @@ test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame s
 		g0.writeFrame({ payload: new TextEncoder().encode(`f${i}`), timestamp: Timestamp.fromMillis(i * 100) });
 	}
 	g0.finishAt(1000n);
+	// Appended, so the keys between it and group 0 were never produced.
+	const g1 = track.appendGroup(Timestamp.fromMillis(1000));
+	g1.writeFrame({ payload: new TextEncoder().encode("g1"), timestamp: Timestamp.fromMillis(1000) });
+	g1.finishAt(2000n);
 
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 	const serveBidi = (async () => {
@@ -6173,6 +6179,7 @@ test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame s
 		id: bigint,
 		start: { absolute: bigint; frame: number },
 		end: { absolute: bigint; frame: number },
+		delayed = false,
 	) => {
 		const s = await Stream.open(pair.client, { version });
 		const msg = new Subscribe({
@@ -6190,6 +6197,8 @@ test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame s
 		});
 		// The write may yield to the budget first, so close only once the transport took it.
 		await s.writer.write(bytes);
+		// A delayed FIN lands once the publisher is already serving the SUBSCRIBE.
+		if (delayed) for (let i = 0; i < 5; i++) await yieldNow();
 		s.writer.close();
 		const responses = [];
 		for (;;) {
@@ -6236,60 +6245,30 @@ test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame s
 		expect(exactEndResponses.some((r) => "start" in r && r.start.start === 0n)).toBe(true);
 		expect(exactEndResponses.some((r) => "drop" in r)).toBe(false);
 
-		// 4) Delayed subscriber FIN (arriving after SUBSCRIBE, as on WebTransport/QUIC when
-		// write and close land in separate STREAM frames) still hands off to one-shot fetch
-		// and triggers the track's fill handler.
-		const requests = track.requests();
-		const servingFill = (async () => {
-			const fill = await requests.requestedFill();
-			if (!fill) throw new Error("expected fill for group 2000");
-			expect(fill.start).toBe(2000n);
-			expect(fill.end).toBe(2001n);
-			const group = fill.accept(2000n);
-			if (group) {
-				group.writeFrame({
-					payload: new TextEncoder().encode("late-fin"),
-					timestamp: Timestamp.fromMillis(2000),
-				});
-				group.finishAt(3000n);
-			}
-			fill.close();
-		})();
-		try {
-			const delayedGroup = readGroup();
-			const s = await Stream.open(pair.client, { version });
-			const msg = new Subscribe({
-				id: 3n,
-				broadcast: Path.from("room"),
-				track: "video",
-				priority: 0,
-				order: "ascending",
-				maxDelay: null,
-				ranges: [{ start: { absolute: 2000n, frame: 0 }, end: { absolute: 2001n, frame: 0 } }],
-			});
-			const bytes = await Writer.collect(version, async (w) => {
-				await w.u53(2);
-				await msg.encode(w, version);
-			});
-			await s.writer.write(bytes);
-			// Yield so the publisher enters #runTrack before the FIN frame lands.
-			for (let i = 0; i < 5; i++) await yieldNow();
-			s.writer.close();
-			const delayedResponses = [];
-			for (;;) {
-				const resp = await decodeSubscribeResponseMaybe(s.reader, version);
-				if (!resp) break;
-				delayedResponses.push(resp);
-			}
-			const delayed = await delayedGroup;
-			expect(delayed.header.key).toBe(2000n);
-			expect(delayed.frames).toEqual(["late-fin"]);
-			expect(delayed.sawGroupEnd).toBe(true);
-			expect(delayedResponses.some((r) => "start" in r && r.start.start === 2000n)).toBe(true);
-			await servingFill;
-		} finally {
-			requests.close();
-		}
+		// 4) A FIN arriving after the SUBSCRIBE, as when the write and close land in separate STREAM
+		// frames, gets the same responses as one in the SUBSCRIBE's packet.
+		const sameGroup = readGroup();
+		const same = await oneShot(5n, { absolute: 1000n, frame: 0 }, { absolute: 1001n, frame: 0 });
+		expect((await sameGroup).frames).toEqual(["g1"]);
+		const lateGroup = readGroup();
+		const late = await oneShot(6n, { absolute: 1000n, frame: 0 }, { absolute: 1001n, frame: 0 }, true);
+		expect((await lateGroup).frames).toEqual(["g1"]);
+		expect(late).toEqual(same);
+
+		// 5) A Position past the live edge waits for its group, served once written live.
+		const pastGroup = readGroup();
+		const past = oneShot(7n, { absolute: 2000n, frame: 0 }, { absolute: 2001n, frame: 0 }, true);
+		for (let i = 0; i < 5; i++) await yieldNow();
+		const g2 = track.createGroup(2000n);
+		g2.writeFrame({ payload: new TextEncoder().encode("live"), timestamp: Timestamp.fromMillis(2000) });
+		g2.finishAt(3000n);
+		const live = await pastGroup;
+		expect(live.header.key).toBe(2000n);
+		expect(live.frames).toEqual(["live"]);
+		expect(live.sawGroupEnd).toBe(true);
+		const pastResponses = await past;
+		expect(pastResponses.some((r) => "start" in r && r.start.start === 2000n)).toBe(true);
+		expect(pastResponses.some((r) => "drop" in r)).toBe(false);
 	} finally {
 		pair.client.close();
 		pair.server.close();
