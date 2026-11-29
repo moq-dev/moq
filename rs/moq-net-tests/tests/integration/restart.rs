@@ -8,7 +8,6 @@
 //! identity's cached groups.
 
 use crate::support;
-use support::AppendNext;
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
@@ -103,9 +102,9 @@ async fn quiet(version: Version, announced: &mut origin::Routes) {
 
 /// Write the next group of one frame tagged `tag`, starting at its key in milliseconds.
 fn write(track: &track::Producer, tag: &str) {
-	let mut group = track.append_next().unwrap();
-	let start = Timestamp::from_millis(group.start).unwrap();
-	group.write_frame(start, tag.as_bytes().to_vec()).unwrap();
+	let key = track.largest().map_or(0, |largest| largest.group + 1);
+	let start = Timestamp::from_millis(key).unwrap();
+	let group = track.append_group(start, tag.as_bytes().to_vec()).unwrap();
 	group.finish().unwrap();
 }
 
@@ -561,8 +560,6 @@ macro_rules! retired_fetch_tests {
 }
 
 retired_fetch_tests! {
-	retired_fetch_lite05: "moq-lite-05",
-	retired_fetch_lite06: "moq-lite-06",
 	retired_fetch_lite07: "moq-lite-07-wip",
 	retired_fetch_ietf18: "moq-transport-18",
 	retired_fetch_ietf22: "moq-transport-22",

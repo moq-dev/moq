@@ -19,6 +19,7 @@ import {
 	StreamCode,
 	Stream as StreamError,
 	sessionCause,
+	TimestampMismatch,
 	unauthorized,
 } from "../error.ts";
 import { type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
@@ -2114,12 +2115,18 @@ export class Subscriber {
 					gapped = true;
 					skipPrior(track, group.groupId, frame.groupGap);
 				}
+				const head = priorObject === undefined;
 				const objectId =
 					priorObject === undefined ? BigInt(frame.idDelta) : priorObject + 1n + BigInt(frame.idDelta);
 				priorObject = objectId;
 				const timestamp = sparse
 					? objectTime(timescale, group.groupId, objectId, frame.tie ?? 0n)
 					: objectTime(timescale, group.groupId);
+				// A draft-23 group starts at its first object's time: one this stream carries, by
+				// FIRST_OBJECT or at Object ID 0, sits at the Group ID.
+				if (sparse && head && (group.flags.firstObject || objectId === 0n) && objectId !== (frame.tie ?? 0n)) {
+					throw new TimestampMismatch();
+				}
 				if (frame.payload) open().writeFrame({ payload: frame.payload, timestamp });
 				else if (!(await receiveFrame(stream, open(), { size: frame.streamed ?? 0, timestamp }))) break;
 			}
@@ -2288,6 +2295,9 @@ export class Subscriber {
 				const timestamp = timestampIds
 					? objectTime(timescale, join.key, oid, object.tie ?? 0n)
 					: objectTime(timescale, join.key);
+				// The head starts the group, so on a draft-23 timed track its first object sits at
+				// the Group ID.
+				if (first && timestampIds && oid !== (object.tie ?? 0n)) throw new TimestampMismatch();
 				if (first) {
 					producer = join.open(() => hooks.receiveGroup(track, { start: join.key, offset: 0 }));
 					if (!producer) {
