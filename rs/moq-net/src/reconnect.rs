@@ -1274,7 +1274,8 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 
 		// Hand over gracefully however the backoff scores this session. The old one keeps
 		// serving until it closes or overstays, so its routes stay attached and live tracks
-		// splice onto the replacement at a group boundary.
+		// splice onto the replacement at a group boundary. Only on lite-07: lite-05/06 carry no
+		// instance, so a front stays pinned to the drained session and its tracks end with it.
 		tracing::info!(peer = %Shown(&url), "upstream GOAWAY; migrating");
 		if let Some(old) = self.predecessor.take() {
 			old.retire();

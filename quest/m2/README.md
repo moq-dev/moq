@@ -171,6 +171,18 @@ allowed inside a value. Not reopened: AUTH_ERROR's retry codes (2026-11-14)
 and AUTH_OK's rate fields, which wait for lite-08
 ([rate grant](/quest/m5/rate-grant.md)).
 
+Decided 2026-11-29 (maintainer, /quest-plan on legacy lite support): on
+lite-05/06, keep what released clients use and refuse the rest with
+`NOT_SUPPORTED` rather than emulate it (now a `rs/moq-net/AGENTS.md` rule).
+The cut waits on
+[refusing time-addressed subscriptions over a lite-05/06 copy](/quest/m2/lite06-refuse-anchors.md),
+so that emulation never ships; filling a group from a lite-05/06 upstream
+moves to a bounded SUBSCRIBE in
+[m3](/quest/m3/lite06-fetch-as-subscribe.md). The datagram bridge stays
+(2026-11-01), since a released binding user relies on it and it is small. A
+lite-06 subscription surviving a GOAWAY handover is won't-fix: lite-07
+carries the instance that splice needs.
+
 Decided 2026-11-20 (maintainer, /quest-plan of a pre-cut audit of the
 lite-07 and hang-04 wire changes): the cut also waits on what that audit
 found. Each fix is so that a subscription, frame, or catalog entry means
