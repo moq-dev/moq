@@ -66,11 +66,8 @@ pub struct Client {
 	/// dials here; the QUIC backend captures its own copy from the config.
 	failover_delay: std::time::Duration,
 	resolution_delay: std::time::Duration,
-	/// The TLS settings a `tls://` dial builds from when it runs, so a client
-	/// that only dials plaintext `tcp://` never needs a crypto provider.
-	tcp_tls: crate::tls::Connect,
 	websocket: crate::websocket::Config,
-	/// The TLS server name override used by the WebSocket fallback.
+	/// The TLS server name override used by the `tls://` and WebSocket dials.
 	tls_host_name: Option<String>,
 	/// Only the TLS-based dials read this; the plaintext qmux transports have none.
 	tls: rustls::ClientConfig,
@@ -144,7 +141,6 @@ impl Client {
 		let resolved = config.resolve();
 		let failover_delay = resolved.race;
 		let resolution_delay = resolved.resolution_delay;
-		let tcp_tls = config.tls.clone();
 		let tls_host_name = config.tls.host_name.clone();
 		let client_cert = config.tls.has_client_cert();
 		let mut policy = moq_net::reconnect::Config::default();
@@ -177,7 +173,6 @@ impl Client {
 			client_cert,
 			failover_delay,
 			resolution_delay,
-			tcp_tls,
 			websocket: config.websocket,
 			tls_host_name,
 			tls,
@@ -506,7 +501,8 @@ impl Client {
 			let session = crate::tcp::connect_tls(
 				url,
 				&self.versions.alpns(),
-				&self.tcp_tls,
+				&self.tls,
+				self.tls_host_name.as_deref(),
 				&self.qmux,
 				self.failover_delay,
 				self.resolution_delay,

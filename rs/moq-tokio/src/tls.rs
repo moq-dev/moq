@@ -416,8 +416,8 @@ pub struct Connect {
 	/// roots are only loaded when no custom root is given, so passing a root
 	/// replaces them; set `--connect-tls-system-roots` to trust both (e.g. to reach a
 	/// local relay with a private CA and a remote one with a public CA).
-	/// With the `watch` feature, files are hot reloaded for new connections, retaining
-	/// the last valid roots if a rotation is temporarily missing or malformed.
+	/// Files are hot reloaded for new connections, retaining the last valid roots
+	/// if a rotation is temporarily missing or malformed.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	#[usage(
 		name = "connect-tls-root",
@@ -482,7 +482,7 @@ pub struct Connect {
 	/// PEM file containing the client certificate chain for mTLS.
 	///
 	/// Only certificates are extracted; any private keys in the file are ignored.
-	/// Must be paired with `--connect-tls-key`. With the `watch` feature, both files
+	/// Must be paired with `--connect-tls-key`. Both files
 	/// are hot reloaded for new connections, retaining the last valid pair while a
 	/// rotation is missing, malformed, or mismatched. Dialing `http://`, `ws://`,
 	/// `tcp://`, or `unix://` with a client certificate fails, since none can present it.
@@ -1000,8 +1000,9 @@ impl Connect {
 		if let Some(name) = &self.host_name {
 			server_name(name)?;
 		}
-		let reloadable = self.cert.is_some()
-			|| matches!(&verification, Verification::Roots { custom, .. } if !custom.paths.is_empty());
+		let reloadable = cfg!(feature = "watch")
+			&& (self.cert.is_some()
+				|| matches!(&verification, Verification::Roots { custom, .. } if !custom.paths.is_empty()));
 
 		// Allow TLS 1.2 in addition to 1.3 for WebSocket compatibility.
 		// QUIC always negotiates TLS 1.3 regardless of this setting.
@@ -1275,8 +1276,7 @@ pub struct Listen {
 	/// do not present a certificate are unaffected.
 	///
 	/// Plain-TLS listeners also use these roots
-	/// for optional mTLS. With the `watch` feature, root files are hot reloaded for new
-	/// handshakes.
+	/// for optional mTLS. Root files are hot reloaded for new handshakes.
 	#[usage(
 		long = "listen-tls-root",
 		name = "listen-tls-root",
@@ -1417,9 +1417,9 @@ impl Listen {
 	}
 
 	/// Disable cached client authentication when client authorization can change,
-	/// as reloaded client roots do.
+	/// as reloaded client roots do. Without the `watch` feature nothing reloads.
 	pub(crate) fn disable_resumption(&self, tls: &mut rustls::ServerConfig) {
-		if !self.root.is_empty() {
+		if cfg!(feature = "watch") && !self.root.is_empty() {
 			tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
 			tls.send_tls13_tickets = 0;
 		}
@@ -2990,6 +2990,7 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(feature = "watch")]
 	fn reloadable_roots_disable_session_resumption() {
 		use std::io::Write;
 
@@ -3060,6 +3061,7 @@ mod tests {
 
 	/// Write a fresh self-signed client certificate and its key as `cert.pem` and
 	/// `key.pem` in `dir`, returning both paths.
+	#[cfg(feature = "watch")]
 	fn write_client_pair(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
 		let signing = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).unwrap();
@@ -3121,6 +3123,7 @@ mod tests {
 	}
 
 	#[test]
+	#[cfg(feature = "watch")]
 	fn reloadable_client_roots_disable_server_resumption() {
 		let (ca_a, server_cert, server_key, client_cert, client_key) = signed_certificates();
 		let (ca_b, _, _, _, _) = signed_certificates();
