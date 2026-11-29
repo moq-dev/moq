@@ -622,6 +622,7 @@ mod tests {
 	/// query never panics, answers as it does for the path normalized, and agrees with each
 	/// member alone.
 	#[test]
+	#[cfg_attr(miri, ignore = "checks thousands of paths")]
 	fn agrees_with_members_on_any_path() {
 		let pieces = ["", "/", "a", "é", r"\/", r"\\", r"\"];
 		let mut paths = vec![String::new()];
@@ -667,6 +668,7 @@ mod tests {
 
 	/// Every operation agrees with a brute-force reading over a small universe of paths.
 	#[test]
+	#[cfg_attr(miri, ignore = "checks thousands of paths")]
 	fn agrees_with_brute_force() {
 		let universe = ["", "a", "a/b", "a/b/c", "a/c", "a-b", "b", "b/a"];
 		let paths: Vec<&str> = universe.to_vec();
