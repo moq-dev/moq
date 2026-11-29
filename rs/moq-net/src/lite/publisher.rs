@@ -6863,8 +6863,8 @@ impl TrackRun {
 					// start, so its groups from there are owed, and delivery now starts there too.
 					// So does a range naming a group on a copy that places it as its upstream
 					// answered. One reaching back there starts where the copy's feed does, once the
-					// copy knows. Any other range starts no earlier than delivery, unless this hop names the
-					// keys of one that leaves empty (see `Self::history_start`).
+					// copy knows. Any other range starts no earlier than delivery, unless that leaves it
+					// empty (see `Self::history_start`).
 					let start = match asked.joins {
 						Some(budget) => self.track.join_start(resolved.start, budget),
 						None if per_range && resolved.floored => resolved.start,
@@ -6873,7 +6873,7 @@ impl TrackRun {
 							Poll::Pending if finished => resolved.start.max(from),
 							Poll::Pending => continue,
 						},
-						None => self.history_start(resolved, from),
+						None => Self::history_start(resolved, from),
 					};
 					let started = resolved.end.is_none_or(|end| end > start);
 					if started {
@@ -7552,7 +7552,7 @@ impl TrackRun {
 				Some(resolved) => match asked.joins {
 					Some(budget) => (self.track.join_start(resolved.start, budget), resolved.end),
 					None if reaches && !resolved.floored => continue,
-					None => (self.history_start(resolved, start), resolved.end),
+					None => (Self::history_start(resolved, start), resolved.end),
 				},
 				// A time start still waiting at or below the floor, as an update before the start
 				// leaves one: whichever group contains it is out of range, so the range starts
@@ -7568,16 +7568,13 @@ impl TrackRun {
 	}
 
 	/// Where a history range resolved to `resolved` starts once delivery starts at `from`: no
-	/// earlier, unless that leaves it nothing to deliver while this hop names every key from
-	/// one in it through its end that it will not deliver. Then it starts there, so its
-	/// subscriber waits for those drops rather than read the range as empty. A hop that names none, as a live publisher with no
-	/// history handler names no gap, leaves the range empty, as its own readers pass over it.
-	fn history_start(&self, resolved: track::Resolved, from: u64) -> u64 {
+	/// earlier, unless that leaves it nothing to deliver. Then it starts at its own start, as a
+	/// publisher names every key of a range it was asked that it will not deliver, so its
+	/// subscriber waits for those drops rather than read the range as empty.
+	fn history_start(resolved: track::Resolved, from: u64) -> u64 {
 		let start = resolved.start.max(from);
 		match resolved.end {
-			Some(end) if end <= start => (self.track)
-				.first_reported(resolved.start..end, resolved.floored)
-				.unwrap_or(start),
+			Some(end) if end <= start => resolved.start,
 			_ => start,
 		}
 	}

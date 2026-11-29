@@ -762,8 +762,6 @@ export interface ResumeSource {
 	placesAsUpstream(): boolean;
 	/** Whether the serving copy knows where the live feed is; see `hooks.knowsEdge`. */
 	knowsEdge(): boolean;
-	/** The lowest key of `[start, end)` from which the serving copy reports every loss; see `hooks.firstReported`. */
-	firstReported(start: bigint, end: bigint, lookedUp: boolean): bigint | undefined;
 	/** The logical track's declared exclusive end, as the first copy to know it declared it. */
 	end(): Position | undefined;
 	/** The longest run of keys just below `key` any copy knows were never produced. */
@@ -1150,14 +1148,6 @@ export const hooks: {
 	 * `track::Subscriber::places_as_upstream`; assigned by `track.ts`.
 	 */
 	placesAsUpstream: (subscriber: Subscriber) => boolean;
-	/**
-	 * The lowest key of `[start, end)` from which the subscriber's drops report the loss of every key
-	 * through `end`, should no group land there: with `lookedUp`, a range whose start a history
-	 * lookup placed, any on a local track a history handler serves, which asks it for every key it
-	 * misses; else the start of the recorded drops and skips reaching `end` unbroken. Mirrors the
-	 * Rust `track::Subscriber::first_reported`; assigned by `track.ts`.
-	 */
-	firstReported: (subscriber: Subscriber, start: bigint, end: bigint, lookedUp: boolean) => bigint | undefined;
 	/**
 	 * Whether this hop knows where the live feed is: always on a track's own publisher, and on a
 	 * received copy once its upstream said so or the track ended; assigned by `track.ts`. A relay
@@ -1877,9 +1867,6 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	knowsEdge: () => {
-		throw new Error("track.ts not loaded");
-	},
-	firstReported: () => {
 		throw new Error("track.ts not loaded");
 	},
 	bufferedLargest: () => {

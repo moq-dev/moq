@@ -365,9 +365,10 @@ export interface Range {
  *   serves it, from the starts of the groups it holds. When none does, a hop whose fill handler
  *   serves its history asks it for the group containing the time (see {@link FillGroups.floor}),
  *   reading nothing until it answers, and starts past the time once it says no group starts at or
- *   before it; otherwise, or when the handler can't tell, it reaches back to the oldest group. While no group is held at all it waits for one, reading only the groups from
- *   its time meanwhile. A relay copy that can't tell which group contains a time asks its upstream
- *   and waits for the answer.
+ *   before it; otherwise, or when the handler can't tell, it reaches back to the oldest group. While
+ *   no group is held at all it waits for one, reading only the groups from its time meanwhile. A
+ *   relay copy that can't tell which group contains a time asks its upstream and waits for the
+ *   answer.
  * - `{ live }`, a live join `min` behind the live edge, whose groups go stale `max` behind it; see
  *   {@link Live}.
  */
@@ -5536,14 +5537,6 @@ export class Subscriber {
 			const filling = subscriber.#filling();
 			if (filling === undefined) return floor;
 			return floor === undefined ? filling : min(floor, filling);
-		};
-		hooks.firstReported = (subscriber, start, end, lookedUp) => {
-			if (subscriber.#resume) return subscriber.#resume.firstReported(start, end, lookedUp);
-			if (start >= end) return undefined;
-			const producer = subscriber.#state.producer;
-			if (lookedUp && producer && !receivedCopy(producer) && fillsOf(producer).serving) return start;
-			const run = subscriber.#state.drops.keysAt(end - 1n);
-			return run && max(run.start, start);
 		};
 		hooks.placesAsUpstream = (subscriber) => {
 			if (subscriber.#resume) return subscriber.#resume.placesAsUpstream();
