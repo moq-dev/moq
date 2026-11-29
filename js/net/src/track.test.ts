@@ -7680,6 +7680,36 @@ test("a closed reader's fold keeps the keys below a late group it kept the arriv
 	}
 });
 
+// A cached group outside the reader's window, ended by its own end at a gap's top, judges no key
+// below it: those share the late unstamped group above as successor, which leaves their reach
+// unbounded. Mirrors the Rust `a_reader_keeps_the_keys_below_a_fetched_group_ended_in_a_gap`.
+test("a fold keeps the keys below a group outside the window ended at a gap's top", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+	try {
+		const reader = producer.subscribe({ ranges: [{ start: 0n, end: 20n }, { start: 40n }] });
+		putGroup(producer, 0n, 0);
+		putGroup(producer, 60n, 60);
+		await clock.advance(Duration.millis(100));
+		producer.createGroup(40n).finish();
+		const ended = producer.createGroup(39n);
+		ended.writeFrame(textFrame("x", Timestamp.fromMillis(39)));
+		ended.finishAt(40n);
+		// 60 arrived a full budget ago, 40 only half of one.
+		await clock.advance(Duration.millis(100));
+		putGroup(producer, 300n, 300);
+		const delivered = new Delivered();
+		for (const key of [0n, 40n, 60n, 300n]) delivered.add(key);
+		hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(200), ranges: undefined });
+		expect(delivered.has(38n)).toBe(false);
+		reader.close();
+	} finally {
+		producer.close();
+		installed.close();
+	}
+});
+
 // What an arrival read's budget fold writes off, over random groups landing in any order (stamped,
 // empty, or yet to start), groups starting, the clock moving, budgets moving, and the cache evicting,
 // is only what each key's own successor puts past the budget then: a reader that folded asks for no

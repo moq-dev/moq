@@ -3909,31 +3909,32 @@ export class Subscriber {
 	//
 	// Judged by its successor alone, so the group need not be in this track: evicted, held
 	// from another copy, or outliving this subscriber. Once closed, only the wall clock judges
-	// it, from the arrivals kept at close.
-	#staleAt(key: bigint, drift: Drift, wake = false, held?: Superseded): boolean {
+	// it, from the arrivals kept at close. Without `own`, judged as a key this track does not hold,
+	// so its own end bounds nothing.
+	#staleAt(key: bigint, drift: Drift, wake = false, held?: Superseded, own = true): boolean {
 		const arrival = this.#arrivals ? undefined : this.#arrival(key, drift.end, drift.scope);
 		const gone = this.#arrivals ? undefined : this.#departedAbove(key, drift.end, arrival?.start, drift.scope);
 		let arrived = this.#arrivals
 			? this.#keptSupersededAt(key, drift, held)
 			: (gone?.arrived ?? this.#supersededAt(arrival, drift, held));
 		// A group finished whole ages from its own end without a successor.
-		if (arrived === undefined && !this.#arrivals) arrived = this.#endedAt(key);
+		if (arrived === undefined && own && !this.#arrivals) arrived = this.#endedAt(key);
 		if (arrived === undefined) return false;
 		const budget = drift.budget.at(key);
 		// Plain arithmetic: an unenforced budget is infinite, which no duration brand holds.
 		const deadline = arrived.since(Instant.ZERO).asNanos() + budget * 1_000_000;
 		if (now().since(Instant.ZERO).asNanos() >= deadline) return true;
 		if (wake) this.#wakeAt(deadline);
-		return this.#staleByMedia(key, drift);
+		return this.#staleByMedia(key, drift, own);
 	}
 
 	// Whether the live edge presents a full budget past where group `key` could still reach. Unlike
 	// the wall clock, which judges a key by when its successor arrived, this only grows with the key's
 	// age, since timestamps never rewind: a key past it has every key below past it too. A closed
 	// subscriber keeps no timeline to bound the reach with, and only a live edge above `key` convicts.
-	#staleByMedia(key: bigint, drift: Drift): boolean {
+	#staleByMedia(key: bigint, drift: Drift, own = true): boolean {
 		if (this.#arrivals || drift.presentation === undefined || drift.presentation.key <= key) return false;
-		const reach = this.#reach(key, drift.end, drift.scope);
+		const reach = this.#reach(key, drift.end, drift.scope, own);
 		return reach !== undefined && drift.presentation.at - reach >= drift.budget.at(key);
 	}
 
@@ -3983,11 +3984,11 @@ export class Subscriber {
 	}
 
 	// The furthest presentation time, in milliseconds, group `key` could still reach: its own
-	// end once finished whole, else where its immediate successor below `end` begins, undefined
-	// when nothing proves where it stops. Mirrors the Rust `TrackState::reach`.
-	#reach(key: bigint, end: bigint | undefined, scope?: Scope): number | undefined {
-		const own = this.#held(key)?.end;
-		if (own !== undefined) return this.#presented(own);
+	// end once finished whole, which counts only with `own`, else where its immediate successor below
+	// `end` begins, undefined when nothing proves where it stops. Mirrors the Rust `TrackState::reach`.
+	#reach(key: bigint, end: bigint | undefined, scope?: Scope, own = true): number | undefined {
+		const ended = own ? this.#held(key)?.end : undefined;
+		if (ended !== undefined) return this.#presented(ended);
 		const successor = this.#successor(key, end, scope);
 		const gone = this.#departedAbove(key, end, successor?.start, scope);
 		if (gone) return gone.first?.asMillis();
@@ -4235,29 +4236,40 @@ export class Subscriber {
 
 	// Whether every key in `[start, end)`, cached or not, is stale under `drift`. Keys between two
 	// groups that bound them, which the track caches or let go of within this reader's window, or a
-	// closed reader kept the arrivals of, share a successor, so a verdict: each such stretch is judged
-	// by its newest key, and each group by its own, never key by key. A group landing late restarts
-	// the clock of the keys below it, and an unstamped one leaves their reach unbounded, so no group
-	// above them stands in for their own. Mirrors the Rust `TrackState::drifted_through`.
+	// closed reader kept the arrivals of, share a successor, so it judges the newest key and the key
+	// just below each such group, as one the track does not hold. A group the track holds is at least
+	// as stale as that, its own end bounding it no later than its successor, so one verdict covers
+	// every key in the stretch, held or not, never key by key. A group landing late restarts the clock
+	// of the keys below it, and an unstamped one leaves their reach unbounded, so no group above them
+	// stands in for their own. Mirrors the Rust `TrackState::drifted_through`.
 	#allStale(start: bigint, end: bigint, drift: Drift): boolean {
 		if (start >= end) return true;
-		if (!this.#staleAt(end - 1n, drift)) return false;
-		// Group `key` and the keys just below it, which it bounds. A failed group, or one outside the
-		// window, bounds nothing (see #after), so costs no verdict.
-		const stale = (key: bigint) => (key === start || this.#staleAt(key - 1n, drift)) && this.#staleAt(key, drift);
+		// The keys just below group `key`, which it bounds. A failed group, or one outside the window,
+		// bounds nothing (see #after), so costs no verdict.
+		const stale = (key: bigint) => key <= start || this.#staleAt(key - 1n, drift, false, undefined, false);
+		if (!stale(end)) return false;
 		if (this.#arrivals) {
-			for (const { key } of this.#arrivals) if (key >= start && key < end && !stale(key)) return false;
+			const arrivals = this.#arrivals;
+			let low = 0;
+			let high = arrivals.length;
+			while (low < high) {
+				const mid = (low + high) >>> 1;
+				if (arrivals[mid].key <= start) low = mid + 1;
+				else high = mid;
+			}
+			for (let i = low; i < arrivals.length && arrivals[i].key < end; i++)
+				if (!stale(arrivals[i].key)) return false;
 			return true;
 		}
 		const timeline = this.#state.timeline;
-		for (let i = timelineIndex(timeline, start); i < timeline.length && timeline[i].start < end; i++) {
+		for (let i = timelineIndex(timeline, start + 1n); i < timeline.length && timeline[i].start < end; i++) {
 			const group = timeline[i];
 			if (!hooks.groupFailed(group) && this.#judges(group.start, drift.scope) && !stale(group.start))
 				return false;
 		}
 		const producer = this.#state.producer;
 		const departed = producer ? departedOf(producer) : [];
-		for (let i = timelineIndex(departed, start); i < departed.length && departed[i].start < end; i++) {
+		for (let i = timelineIndex(departed, start + 1n); i < departed.length && departed[i].start < end; i++) {
 			if (this.#judges(departed[i].start, drift.scope) && !stale(departed[i].start)) return false;
 		}
 		return true;
