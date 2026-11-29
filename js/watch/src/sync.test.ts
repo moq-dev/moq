@@ -1173,6 +1173,111 @@ describe("group", () => {
 
 		for (const sync of [a, b.sync, group]) sync?.close();
 	});
+
+	it("keeps the member setting the playhead in step when its reference moves earlier near the cap", async () => {
+		const group = new Sync({ delay: Duration.millis(490), cap: Duration.millis(500) });
+		const a = member(group, 1000);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(490));
+
+		// 20ms sooner than any before: against the old playhead A would need 510ms, past the cap.
+		a.video.received(Duration.millis(1100), at(5080));
+		await flush();
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(490));
+
+		for (const sync of [a.sync, group]) sync.close();
+	});
+
+	it("presents nothing early when the member setting the playhead moves its reference later", async () => {
+		const group = new Sync({ delay: Duration.millis(300) });
+		const a = member(group, 1000);
+		const b = new Sync({ sync: group, clock: zero(1000) });
+		const audio = b.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const video = b.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		// B trails A by 100ms, and its audio, which holds its reference, arrives 40ms before its video.
+		audio.received(Duration.millis(1000), at(5100));
+		video.received(Duration.millis(1000), at(5140));
+		await flush();
+		expect(b.out.delay.peek()).toEqual(Duration.millis(300));
+
+		// B's video frame 800 is due at 5100 - 1000 + 800 + 300 = 5200.
+		const parked = video.wait(Duration.millis(800));
+		await clock.advance(Duration.millis(10));
+		// The audio track ends: B's reference moves 40ms later, to its video's.
+		audio.reset();
+		await flush();
+		expect(Bun.peek.status(parked)).toBe("pending");
+		expect(b.out.outOfSync.peek()).toBe(false);
+		// The group follows B 40ms later, so the frame comes due 40ms later, never sooner.
+		expect(b.out.delay.peek()).toEqual(Duration.millis(300));
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(440));
+		await clock.advance(Duration.millis(229));
+		expect(Bun.peek.status(parked)).toBe("pending");
+		await clock.advance(Duration.millis(1));
+		expect(await parked).toBe(true);
+
+		for (const sync of [a.sync, b, group]) sync.close();
+	});
+
+	it("gives a member that receives nothing, as captions alone, the playhead in its own media time", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		// C's clock started 50ms after A's, and it holds a track that never receives, as captions do.
+		const c = new Sync({ sync: group, clock: zero(1050) });
+		c.track({ target: new Signal<Duration | undefined>(Duration.millis(500)) });
+		await flush();
+		expect(c.now()).toBeUndefined();
+		a.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		await clock.advance(Duration.millis(220));
+		expect(a.sync.now()).toEqual(Duration.millis(1200));
+		expect(c.now()).toEqual(Duration.millis(1150));
+		expect(c.out.outOfSync.peek()).toBe(false);
+		// It follows without placing: A's delay is still its own target, not C's 500ms.
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+
+		for (const sync of [a.sync, c, group]) sync.close();
+	});
+
+	it("keeps the member that joined first when two can't play together", async () => {
+		const group = new Sync({ cap: Duration.millis(500) });
+		// A joins first, though its clock reads 2s behind B's.
+		const a = member(group, 1000);
+		const b = member(group, 3000);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+
+		for (const sync of [a.sync, b.sync, group]) sync.close();
+	});
+
+	it("reports a refusal once, however the group changes while it holds", async () => {
+		const cap = new Signal(Duration.secs(10));
+		const group = new Sync({ cap });
+		const sync = new Sync({ sync: group, clock: zero(1000), delay: "instant" });
+		await flush();
+		const refused = sync.out.error.peek();
+		expect(refused?.message).toContain('"instant"');
+		let reports = 0;
+		const dispose = sync.out.error.subscribe(() => reports++);
+		cap.set(Duration.secs(9));
+		await flush();
+		cap.set(Duration.secs(8));
+		await flush();
+		expect(reports).toBe(0);
+		expect(sync.out.error.peek()).toBe(refused);
+
+		dispose();
+		for (const s of [sync, group]) s.close();
+	});
 });
 
 describe("clock corpus", () => {

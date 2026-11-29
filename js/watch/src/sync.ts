@@ -202,8 +202,9 @@ export class Clock {
 	// The furthest playhead a skip has jumped to on this timeline. A frame below it was passed over.
 	floor: number | undefined;
 
-	// Whether the delay holds a group's playhead rather than a delay behind this clock's reference.
-	joined = false;
+	// In step with a group: the group's playhead, as a reference with no delay behind it. The delay
+	// is then whatever puts the reference there, so a reference that moves leaves the playhead alone.
+	lock: number | undefined;
 
 	// Releases parked waits on `close()`.
 	readonly closed = new Signal(false);
@@ -266,6 +267,7 @@ export class Clock {
 		if (current === undefined) {
 			this.out.reference.set(ref);
 			this.owner = part;
+			this.hold(ref);
 			return false;
 		}
 
@@ -290,11 +292,8 @@ export class Clock {
 		this.owner = part;
 
 		// In step with a group, the playhead is the group's: an earlier reference moves the delay with
-		// it, so nothing skips, and the group settles the delay from there.
-		if (this.joined) {
-			this.out.delay.set(Duration.millis(delay + current - reference));
-			return late;
-		}
+		// it, so nothing skips.
+		if (this.hold(reference)) return late;
 
 		// The playhead now sits at `timestamp - cap`, plus however long this frame waited between
 		// ingress and here. "instant" has no cap, so every newer frame would pass over whatever is
@@ -323,7 +322,17 @@ export class Clock {
 		const earliest = this.earliest();
 		if (earliest?.anchor === undefined) return;
 		this.owner = earliest;
-		if (earliest.anchor > current) this.out.reference.set(earliest.anchor);
+		if (earliest.anchor <= current) return;
+		this.out.reference.set(earliest.anchor);
+		this.hold(earliest.anchor);
+	}
+
+	// In step with a group, set the delay that puts `reference` at the group's playhead. Reports
+	// whether it did.
+	hold(reference: number): boolean {
+		if (this.lock === undefined) return false;
+		this.out.delay.set(Duration.millis(Math.max(0, this.lock - reference)));
+		return true;
 	}
 
 	// End one track's timeline: its parked frames drop and it releases its part of the reference.
@@ -349,6 +358,7 @@ export class Clock {
 		// to the survivor's puts its frames ahead of the playhead again, except those its own skips
 		// passed over; moving forward is a skip.
 		this.floor = earliest.floor;
+		if (this.hold(reference)) return;
 		if (current !== undefined && reference < current && this.in.delay.peek() !== "instant") {
 			this.floor = wall() - reference - this.out.delay.peek().asMillis();
 		}
@@ -391,6 +401,8 @@ export class Clock {
 	// The media time due now in milliseconds, negative before media zero's turn.
 	position(): number | undefined {
 		if (!this.playing.peek()) return undefined;
+		// In step with a group, its playhead places this member's media time, received anything or not.
+		if (this.lock !== undefined) return wall() - this.lock;
 		const reference = this.out.reference.peek();
 		if (reference === undefined) return undefined;
 		return wall() - reference - this.out.delay.peek().asMillis();
@@ -513,27 +525,37 @@ export class Track {
 }
 
 /**
+ * The group's call on one member: `waiting` before the group has a playhead, `joined` to play at
+ * the playhead `at` on the group's timeline, `alone` when that is out of its reach.
+ */
+type Verdict = { kind: "waiting" } | { kind: "joined"; at: number } | { kind: "alone" };
+
+/**
  * What a group member offers its group: its earliest arrival on the group's timeline (its
- * reference less its clock's PTS zero), and the delay it needs held behind that.
+ * reference less its clock's PTS zero), and the delay it needs held behind that. The group alone
+ * writes its verdict.
  */
 type Member = {
-	reference: Getter<number | undefined>;
+	place: Getter<number | undefined>;
 	target: Getter<Duration>;
 	video: Getter<boolean>;
-	// Out of step at its last check: it rejoins only with a tenth of the cap to spare.
-	margin: Signal<boolean>;
+	verdict: Signal<Verdict>;
 };
 
 /**
- * The group's playhead offset: the latest each member wants to trail is `reference + cap`, the
- * earliest `reference + target`. Picks the offset inside the most members' spans, the earliest on a
- * tie, so one member whose clock is far off is the one left out rather than everyone else.
+ * The group's playhead offset: the latest each member wants to trail is `place + cap`, the
+ * earliest `place + target`. Picks the offset inside the most members' spans, so one member whose
+ * clock is far off is the one left out rather than everyone else. On a tie, the spans holding the
+ * member that joined first win: which of two clocks is wrong can't be told, but the page can put
+ * the one it trusts first.
  */
 function playhead(spans: { lo: number; hi: number }[]): number | undefined {
-	let best: { at: number; count: number } | undefined;
+	let best: { at: number; count: number; first: number } | undefined;
 	for (const { lo: at } of spans) {
-		const count = spans.filter(({ lo, hi }) => lo <= at && at <= hi).length;
-		if (!best || count > best.count || (count === best.count && at < best.at)) best = { at, count };
+		const holding = spans.flatMap(({ lo, hi }, index) => (lo <= at && at <= hi ? [index] : []));
+		const count = holding.length;
+		const first = holding[0] ?? spans.length;
+		if (!best || count > best.count || (count === best.count && first < best.first)) best = { at, count, first };
 	}
 	return best?.at;
 }
@@ -552,15 +574,10 @@ export class Sync {
 	// The largest registered playout target, at most DELAY_MAX: the "auto" delay alone, and what this
 	// asks of a group.
 	#target = new Signal<Duration>(Duration.ZERO);
-	// As a member: the delay the group's playhead puts this at, or undefined while playing alone.
-	#joined = new Signal<Duration | undefined>(undefined);
-	// As a group: who plays in step, and the playhead offset on the group's timeline.
+	// As a member: the group's playhead as a reference of this clock, or undefined while playing alone.
+	#lock = new Signal<number | undefined>(undefined);
+	// As a group: its members, in the order they joined.
 	#members = new Signal<Member[]>([]);
-	#playhead = new Signal<number | undefined>(undefined);
-	// As a member: out of step at its last check, kept across re-registering with its group, and
-	// dropped for another group, which it owes nothing.
-	#margin = new Signal(false);
-	#marginGroup: Sync | undefined;
 
 	/**
 	 * Whether this member's video is playing. Only such members place the group's playhead; one with
@@ -581,6 +598,7 @@ export class Sync {
 
 		this.#signals.run(this.#runInstant.bind(this));
 		this.#signals.run(this.#runTarget.bind(this));
+		this.#signals.run(this.#runRefusal.bind(this));
 		this.#signals.run(this.#runMember.bind(this));
 		this.#signals.run(this.#runPlayhead.bind(this));
 		this.#signals.run(this.#runDelay.bind(this));
@@ -669,44 +687,51 @@ export class Sync {
 	// A fixed delay is taken literally and "auto" holds the deepest track's target, so every track
 	// plays from one clock. A member in step with its group holds the group's playhead instead.
 	#runDelay(effect: Effect): void {
-		const joined = effect.get(this.#joined);
+		const lock = effect.get(this.#lock);
+		const reference = lock === undefined ? undefined : effect.get(this.#clock.out.reference);
 		const mode = effect.get(this.in.delay);
 
+		this.#clock.lock = lock;
 		let delay = Duration.ZERO;
-		if (joined) {
-			delay = joined;
+		if (lock !== undefined && reference !== undefined) {
+			delay = Duration.millis(Math.max(0, lock - reference));
 		} else if (mode instanceof Duration) {
 			delay = mode;
 		} else if (mode === "auto") {
 			delay = effect.get(this.#target);
 		}
 
-		this.#clock.joined = joined !== undefined;
 		this.#clock.out.delay.set(delay);
 	}
 
-	// Join the group, if any: offer this member's place on the group's timeline, then hold whatever
-	// delay puts its frames at the group's playhead, or play alone when that is outside its reach.
+	// Why the group refuses this member, if it does. Kept while the reason holds, so a change
+	// elsewhere in the group doesn't report it again.
+	#runRefusal(effect: Effect): void {
+		const group = effect.get(this.in.sync);
+		const reason =
+			group && !effect.get(group.#clock.closed)
+				? this.#refusal(
+						group,
+						[effect.get(this.in.delay), effect.get(this.in.lookahead)],
+						[effect.get(group.in.delay), effect.get(group.in.lookahead), effect.get(group.in.cap)],
+					)
+				: undefined;
+		const error = this.#clock.out.error;
+		if (reason !== error.peek()?.message) error.set(reason === undefined ? undefined : new Error(reason));
+	}
+
+	// Join the group, if any: offer this member's place on the group's timeline, and play where the
+	// group's verdict puts it.
 	#runMember(effect: Effect): void {
 		const out = this.#clock.out;
 		const group = effect.get(this.in.sync);
 		// A closed shared sync places no playhead: its members play alone, as if unlinked.
 		if (!group || effect.get(group.#clock.closed)) return;
-		if (group !== this.#marginGroup) {
-			this.#marginGroup = group;
-			this.#margin.set(false);
-		}
 
-		const error = this.#refusal(
-			group,
-			[effect.get(this.in.delay), effect.get(this.in.lookahead)],
-			[effect.get(group.in.delay), effect.get(group.in.lookahead), effect.get(group.in.cap)],
-		);
-		effect.set(out.error, error, undefined);
 		// Without a clock, this broadcast has no place on the group's timeline.
 		const clock = effect.get(this.in.clock);
 		effect.set(out.outOfSync, true, false);
-		if (error || !clock) return;
+		if (effect.get(out.error) || !clock) return;
 
 		// PTS zero on the group's timeline. Only differences between members matter, so the
 		// viewer's own wall clock never enters, and a step in it moves nothing.
@@ -723,44 +748,30 @@ export class Sync {
 			if (current !== undefined || !nested.get(this.video)) place.set(current);
 		});
 		const member: Member = {
-			reference: place,
+			place,
 			target: this.#target,
 			video: this.video,
-			margin: this.#margin,
+			verdict: new Signal<Verdict>({ kind: "waiting" }),
 		};
 		group.#members.update((members) => [...members, member]);
 		effect.cleanup(() => group.#members.update((members) => members.filter((other) => other !== member)));
 
 		effect.run((nested) => {
-			const at = nested.get(group.#playhead);
-			const ours = nested.get(reference);
-			// Nothing received yet: nothing to align, and nothing out of step either.
-			if (at === undefined || ours === undefined) {
-				nested.set(out.outOfSync, false, true);
-				return;
-			}
-			// The same sums the playhead was placed with, so the member that set it is exactly in reach.
-			const [lo, hi] = group.#span(nested, member, ours);
-			const inStep = lo <= at && at <= hi;
-			member.margin.set(!inStep);
-			if (!inStep) return;
-			// Forced: an earlier reference already moved the clock's delay, and the group's delay
-			// lands again even when it equals the last one, as for the member setting the playhead.
-			this.#joined.set(Duration.millis(at - ours), true);
-			nested.cleanup(() => this.#joined.set(undefined));
-			nested.set(out.outOfSync, false, true);
+			const verdict = nested.get(member.verdict);
+			nested.set(out.outOfSync, verdict.kind === "alone", true);
+			if (verdict.kind === "joined") nested.set(this.#lock, verdict.at + zero, undefined);
 		});
 	}
 
 	// Why `group` won't take this member, if it won't.
-	#refusal(group: Sync, own: [Delay, Duration], shared: [Delay, Duration, Duration]): Error | undefined {
-		if (group === this) return new Error("Watch.Sync: a sync can't be its own group");
-		if (own[0] === "instant") return new Error('Watch.Sync: a grouped member can\'t use delay "instant"');
-		if (!own[1].isZero()) return new Error("Watch.Sync: a grouped member can't hold a lookahead");
-		if (shared[0] === "instant") return new Error('Watch.Sync: a group can\'t use delay "instant"');
-		if (!shared[1].isZero()) return new Error("Watch.Sync: a group can't hold a lookahead");
+	#refusal(group: Sync, own: [Delay, Duration], shared: [Delay, Duration, Duration]): string | undefined {
+		if (group === this) return "Watch.Sync: a sync can't be its own group";
+		if (own[0] === "instant") return 'Watch.Sync: a grouped member can\'t use delay "instant"';
+		if (!own[1].isZero()) return "Watch.Sync: a grouped member can't hold a lookahead";
+		if (shared[0] === "instant") return 'Watch.Sync: a group can\'t use delay "instant"';
+		if (!shared[1].isZero()) return "Watch.Sync: a group can't hold a lookahead";
 		if (shared[0] instanceof Duration && shared[0].gt(shared[2])) {
-			return new Error("Watch.Sync: a group's delay can't exceed its cap");
+			return "Watch.Sync: a group's delay can't exceed its cap";
 		}
 		return undefined;
 	}
@@ -772,31 +783,36 @@ export class Sync {
 		return (mode instanceof Duration ? mode : effect.get(member.target)).asMillis();
 	}
 
-	// Where on the group's timeline a member at `reference` can play in step: no sooner than its
-	// target, and no later than the cap, less a tenth while it has to earn its way back, so one
-	// hovering at the cap doesn't flip in and out with every small change.
-	#span(effect: Effect, member: Member, reference: number): [number, number] {
-		const cap = effect.get(this.in.cap).asMillis();
-		const reach = effect.get(member.margin) ? cap - cap / 10 : cap;
-		return [reference + this.#memberTarget(effect, member), reference + reach];
-	}
-
-	// As a group: place the playhead where the most members can play in step.
+	// As a group: place the playhead where the most members can play in step, and in the same pass
+	// tell every member whether it does, from the very places and targets the playhead came from.
 	#runPlayhead(effect: Effect): void {
-		if (effect.get(this.in.delay) === "instant") {
-			this.#playhead.set(undefined);
-			return;
-		}
-		const members = effect.get(this.#members);
-		// Members playing video place the playhead; the rest only follow it. With none, all of them do.
-		const video = members.filter((member) => effect.get(member.video));
-		const spans = (video.length ? video : members).flatMap((member) => {
-			const reference = effect.get(member.reference);
-			if (reference === undefined) return [];
-			const [lo, hi] = this.#span(effect, member, reference);
-			return [{ lo, hi }];
+		if (effect.get(this.in.delay) === "instant") return;
+		const cap = effect.get(this.in.cap).asMillis();
+		const members = effect.get(this.#members).map((member) => {
+			const place = effect.get(member.place);
+			const target = this.#memberTarget(effect, member);
+			// Out of step at the last call, a member comes back only with a tenth of the cap to spare,
+			// so one hovering at the cap doesn't flip in and out with every small change. Peeked: the
+			// verdict is this pass's output.
+			const reach = member.verdict.peek().kind === "alone" ? cap - cap / 10 : cap;
+			return { member, place, video: effect.get(member.video), target, reach };
 		});
-		this.#playhead.set(playhead(spans));
+
+		// Members playing video place the playhead; the rest only follow it. With none, all of them do.
+		const placed = members.flatMap((m) => (m.place === undefined ? [] : [{ ...m, place: m.place }]));
+		const video = placed.filter((m) => m.video);
+		const spans = (video.length ? video : placed).map((m) => ({ lo: m.place + m.target, hi: m.place + m.reach }));
+		const at = playhead(spans);
+
+		for (const { member, place, target, reach } of members) {
+			let verdict: Verdict;
+			if (at === undefined) verdict = { kind: "waiting" };
+			// Nothing received, as captions alone: it follows the playhead without placing it.
+			else if (place === undefined || (place + target <= at && at <= place + reach))
+				verdict = { kind: "joined", at };
+			else verdict = { kind: "alone" };
+			member.verdict.set(verdict);
+		}
 	}
 
 	/**
