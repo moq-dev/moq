@@ -82,8 +82,10 @@ jobs:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
 
+      # A dry-run stages whatever is published, so it never asks maven.moq.dev.
       - name: Check wrapper publication
         id: wrapper
+        if: ${{ !inputs.dry-run }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: just gh release maven-exists dev.moq moq "$VERSION"
@@ -92,13 +94,14 @@ jobs:
       # wrapper's POM range resolves to an older moq-ffi without them.
       - name: Check bindings publication
         id: bindings
-        if: steps.wrapper.outputs.exists != 'true' && steps.ffi-diff.outputs.unreleased != 'true'
+        if: ${{ !inputs.dry-run && steps.wrapper.outputs.exists != 'true' && steps.ffi-diff.outputs.unreleased != 'true' }}
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
         run: just gh release maven-exists dev.moq moq-ffi "$FFI_VERSION"
 
       - name: Decide publish
         id: decide
+        if: ${{ !inputs.dry-run }}
         env:
           VERSION: ${{ steps.version.outputs.version }}
           FFI_VERSION: ${{ steps.ffi.outputs.version }}

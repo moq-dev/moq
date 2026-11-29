@@ -25,6 +25,11 @@ class Bucket:
     def read(self, path):
         return self.files.get(path)
 
+    def verify(self, local, directory):
+        for path in sorted(local.iterdir()):
+            if self.files.get(f"{directory}/{path.name}") != path.read_text():
+                raise RuntimeError(f"differs: {directory}/{path.name}")
+
     def put_immutable(self, local, directory):
         for path in sorted(local.iterdir()):
             key = f"{directory}/{path.name}"
@@ -48,14 +53,23 @@ class UploadTest(unittest.TestCase):
         self.scratch = Path(directory.name)
         self.bucket = Bucket()
 
-    def stage(self, name, artifact, version, variants=(), signed=True, content="jar"):
-        """A Gradle-like Kotlin Multiplatform root with its variants, under scratch/name."""
+    def stage(self, name, artifact, version, variants=(), signed=True, content="jar", depends=None):
+        """A Gradle-like Kotlin Multiplatform root with its variants, under scratch/name.
+
+        `depends` names an artifact each module's POM depends on, variant to variant."""
         root = self.scratch / name
-        for module in (artifact, *(f"{artifact}-{variant}" for variant in variants)):
+        for suffix in ("", *(f"-{variant}" for variant in variants)):
+            module = f"{artifact}{suffix}"
             directory = root / "dev/moq" / module / version
             directory.mkdir(parents=True)
             (directory.parent / "maven-metadata-local.xml").write_text("local")
-            files = {f"{module}-{version}.pom": "pom", f"{module}-{version}.jar": content}
+            dependency = (
+                f"<dependency><groupId>dev.moq</groupId><artifactId>{depends}{suffix}</artifactId></dependency>"
+                if depends
+                else ""
+            )
+            pom = f'<project xmlns="http://maven.apache.org/POM/4.0.0"><dependencies>{dependency}</dependencies></project>'
+            files = {f"{module}-{version}.pom": pom, f"{module}-{version}.jar": content}
             available = [
                 {"available-at": {"group": "dev.moq", "module": f"{artifact}-{v}", "version": version}}
                 for v in variants
@@ -107,11 +121,42 @@ class UploadTest(unittest.TestCase):
         self.assertIn("<release>0.4.29</release>", text)
         self.assertIn("<lastUpdated>20261128120000</lastUpdated>", text)
 
-    def test_a_published_version_is_refused(self):
+    def test_prereleases_order_numeric_identifiers_as_numbers(self):
+        versions = ["0.5.0-rc.10", "0.5.0", "0.5.0-rc.9", "0.5.0-rc", "0.5.0-rc.a", "0.4.29"]
+        self.assertEqual(
+            sorted(versions, key=upload.version_key),
+            ["0.4.29", "0.5.0-rc", "0.5.0-rc.9", "0.5.0-rc.10", "0.5.0-rc.a", "0.5.0"],
+        )
+
+    def test_a_dependency_is_listed_before_its_dependent(self):
+        root = self.stage("a", "moq", "0.5.4", ["jvm"], depends="moq-ffi")
+        self.stage("a", "moq-ffi", "0.4.29", ["jvm"])
+        self.stage("a", "moq-api", "0.1.0")
+        self.run_upload(root)
+        roots = [
+            key
+            for key in self.bucket.order
+            if key in ("dev/moq/moq-ffi/maven-metadata.xml", "dev/moq/moq-jvm/maven-metadata.xml")
+        ]
+        self.assertEqual(roots, ["dev/moq/moq-ffi/maven-metadata.xml", "dev/moq/moq-jvm/maven-metadata.xml"])
+
+    def test_a_retry_after_the_metadata_finishes_the_rest(self):
+        # The first attempt published moq-ffi, then died before its metadata
+        # checksums and the wrapper.
+        self.run_upload(self.stage("ffi", "moq-ffi", "0.4.29", ["jvm"]))
+        for key in [key for key in self.bucket.files if key.endswith(".xml.sha1")]:
+            del self.bucket.files[key]
+        root = self.stage("a", "moq", "0.5.4", ["jvm"], depends="moq-ffi")
+        self.stage("a", "moq-ffi", "0.4.29", ["jvm"])
+        self.run_upload(root)
+        self.assertEqual(self.versions("moq"), ["0.5.4"])
+        self.assertIn("dev/moq/moq-ffi/maven-metadata.xml.sha1", self.bucket.files)
+
+    def test_a_different_bundle_cannot_republish_a_version(self):
         self.run_upload(self.stage("a", "moq-ffi", "0.4.28", ["jvm"]))
         before = dict(self.bucket.files)
-        with self.assertRaisesRegex(upload.UploadError, "dev.moq:moq-ffi:0.4.28 is already published"):
-            self.run_upload(self.stage("b", "moq-ffi", "0.4.28", ["jvm"]))
+        with self.assertRaisesRegex(RuntimeError, "differs"):
+            self.run_upload(self.stage("b", "moq-ffi", "0.4.28", ["jvm"], content="rebuilt"))
         self.assertEqual(self.bucket.files, before)
 
     def test_a_reused_wrapper_is_skipped_but_its_bindings_publish(self):
@@ -121,6 +166,17 @@ class UploadTest(unittest.TestCase):
         self.run_upload(root, reuse=["dev.moq:moq"])
         self.assertEqual(self.bucket.files["dev/moq/moq-jvm/0.5.3/moq-jvm-0.5.3.jar"], "jar")
         self.assertEqual(self.versions("moq-ffi"), ["0.4.28"])
+
+    def test_a_reused_wrapper_regains_its_metadata_checksums(self):
+        self.run_upload(self.stage("a", "moq", "0.5.3", ["jvm"]))
+        xml = "dev/moq/moq/maven-metadata.xml"
+        listed = self.bucket.files[xml]
+        # The attempt that listed it died before the checksums.
+        del self.bucket.files[f"{xml}.sha1"]
+        self.run_upload(self.stage("b", "moq", "0.5.3", ["jvm"], content="rebuilt"), reuse=["dev.moq:moq"])
+        self.assertEqual(self.bucket.files[xml], listed)
+        self.assertEqual(self.bucket.files[f"{xml}.sha1"], upload.CHECKSUMS["sha1"](listed.encode()).hexdigest())
+        self.assertEqual(self.bucket.files["dev/moq/moq-jvm/0.5.3/moq-jvm-0.5.3.jar"], "jar")
 
     def test_a_retry_resumes_an_interrupted_upload(self):
         root = self.stage("a", "moq-ffi", "0.4.28", ["jvm"])
