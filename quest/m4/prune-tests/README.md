@@ -21,5 +21,4 @@ This epic has no work of its own beyond its four child quests and completes when
 ## Related
 
 - [Split moq-net unit tests out of rs/moq-net/src](/quest/m3/split-moq-net-tests.md) - orthogonal compile-time split of `moq-net` tests
-- [Retire cargo-mutants workflow, config, and scripts](/quest/m0/nightly/retire-mutants.md) - removes the gate that drove mutant-killing unit test bloat
 - [Audit test coverage](/quest/m3/audit-tests.md) - tracks coverage baselines after pruning

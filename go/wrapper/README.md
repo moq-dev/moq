@@ -92,9 +92,14 @@ session sends the viewers' summed ceilings as its PROBE target, which
 `moq.ErrOutOfRange`. Holding a viewer requests PROBE, so `Close()` it once
 the broadcast stops being watched.
 
+`Listen` gives each accepted session its own origins unless `WithServerPublishOrigin` or
+`WithServerConsumeOrigin` shares one; create routes on a shared publish origin to serve
+them to every session. `WithServerQUIC` takes the same `QUICConfig` as `ClientConfig.QUIC`.
 Incoming server requests expose the query-free `Path()` before `Accept()`. It
 is consistent across transports and returns an empty string for the root or
 missing path. `Query()` returns the encoded query and may contain credentials.
+`Reject(ctx, code)` refuses a request with an application code, and
+`RejectUnauthorized(ctx)` refuses its credentials.
 
 Media lives in `moq.dev/moq/media`. `NewAudioTrackProducer` / `NewVideoTrackProducer`
 take a broadcast, a `Named` or `Requested` target, and an `AudioInit` / `VideoInit`.
@@ -160,17 +165,19 @@ plain one.
 
 All FFI errors come back as the `moq.Error` type. The error variants are
 re-exported as sentinels (`moq.ErrClosed`, `moq.ErrUnauthorized`, ...) so you can
-`errors.Is` against them without importing `moq.dev/moq-ffi`. Two helpers cover the
+`errors.Is` against them without importing `moq.dev/moq-ffi`. Helpers cover the
 common cases: `moq.IsShutdown(err)` (a stream ended because it was cancelled or
-the session closed, i.e. not a real failure) and `moq.IsAuthError(err)` (HTTP
-401/403, an expired or malformed token, or a protocol refusal). Both ask moq-ffi,
-so every binding classifies alike; a bare sentinel is not a native error and
-matches neither.
+the session closed, i.e. not a real failure), `moq.IsAuth(err)` (HTTP
+401/403, an expired or malformed token, or a protocol refusal), and
+`moq.RetryOf(err)` (`RetrySame`, `RetryReroute`, or `RetryNever`: whether asking
+again may succeed). `moq.ProtocolErrorOf(err)` returns the peer's protocol code.
+These ask moq-ffi, so every binding classifies alike; a bare sentinel is not a
+native error and matches none of them.
 
 Every call that can block takes a `context.Context` and aborts cleanly when it is
 cancelled, leaving nothing running in the background. A one-shot call (a subscribe,
-a fetch, `Request`, `Resolve`, `WantedChanged`, `Server.Accept`) aborts on
-its own and leaves the object usable, a stream read included; a range loop over a consumer's stream cancels the stream when its context ends, while `Route.All` and `Server.All` leave the route advertised and the listener open.
+a fetch, `Request`, `media.Resolve`, `WantedChanged`, `Server.Accept`) aborts on
+its own and leaves the object usable, a stream read included; a range loop over a consumer's stream or a `Claim` cancels it when its context ends (a break leaves a claim advertised), while `Server.All` leaves the listener open.
 See the package doc for details.
 
 ## Raw datagrams

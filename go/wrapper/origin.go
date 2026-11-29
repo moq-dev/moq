@@ -218,9 +218,9 @@ func (c *Claim) Requested(ctx context.Context) (*BroadcastRequest, error) {
 }
 
 // All ranges over requested broadcasts until the claim ends, a call errors, or
-// the loop breaks. Ending ctx stops the loop but leaves the claim advertised.
+// the loop breaks. A break leaves the claim advertised; ending ctx retracts it.
 func (c *Claim) All(ctx context.Context) iter.Seq2[*BroadcastRequest, error] {
-	return bridge.Seq(ctx, nil, c.Requested)
+	return bridge.Seq(ctx, c.inner.Cancel, c.Requested)
 }
 
 // Cancel retracts the claim now, rather than when the collector reclaims it.

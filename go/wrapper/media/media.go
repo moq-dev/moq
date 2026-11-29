@@ -332,6 +332,26 @@ func NewGroupConsumer(group *moq.GroupConsumer, rendition Rendition) (*GroupCons
 	return &GroupConsumer{inner: inner}, nil
 }
 
+// Resolve returns the broadcast serving rendition. The rendition's Broadcast reference, nil or
+// empty, names broadcast itself; anything else names a sibling relative to it (e.g. "./source").
+// Call it on a rendition that carries a reference before moq.BroadcastConsumer.SubscribeTrack or
+// FetchGroup, which take a track name rather than a rendition: the rendition's Track, or its ID
+// when nil. NewTrackConsumer, FetchGroup, audio.Subscribe, and video.Subscribe resolve it
+// themselves.
+//
+// Errors if broadcast came from a local producer rather than an origin, since a standalone
+// broadcast has no sibling to name.
+func Resolve(ctx context.Context, broadcast *moq.BroadcastConsumer, rendition Rendition) (*moq.BroadcastConsumer, error) {
+	if err := bridge.Rendition(rendition); err != nil {
+		return nil, err
+	}
+	inner, err := bridge.BroadcastConsumer(broadcast).Resolve(ctx, rendition)
+	if err != nil {
+		return nil, err
+	}
+	return bridge.NewBroadcastConsumer(inner).(*moq.BroadcastConsumer), nil
+}
+
 // VideoRendition selects the video rendition the catalog lists under id.
 func VideoRendition(id string, config Video) Rendition {
 	return RenditionVideo{Id: id, Config: config}

@@ -28,7 +28,8 @@
 // read (any Next, RecvGroup, ReadFrame) may lose the item it was about to
 // return. A range loop over a consumer's stream (All, Groups, Frames) is the
 // exception: when its context ends, it cancels the stream too, since the loop
-// is done with it. Route.All and Server.All leave the route advertised and the
-// listener open. Calls that own a session or listener (Dial, Listen, a session's
-// Closed) tear it down when cancelled.
+// is done with it. Claim.All likewise retracts its claim when ctx ends, though a
+// break leaves it advertised, while Server.All leaves the listener open. Calls
+// that own a session or listener (Listen, a session's Closed) tear it down when
+// cancelled.
 package moq

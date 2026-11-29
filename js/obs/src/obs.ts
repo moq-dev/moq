@@ -31,6 +31,9 @@ const START_TIMEOUT = Duration.secs(30);
 
 // libobs holds at most this many video encoders per output (MAX_OUTPUT_VIDEO_ENCODERS), one per rendition.
 const MAX_RENDITIONS = 10;
+// Lowest bitrates in bits per second, above what a caller passing kbps would write.
+const MIN_VIDEO_BPS = 10_000;
+const MIN_AUDIO_BPS = 6_000;
 
 /** How to reach OBS. */
 export interface ConnectProps {
@@ -79,16 +82,12 @@ export interface Config {
 		size?: { width: number; height: number };
 		/** Whole frames per second. */
 		fps?: number;
-		/** The top rendition's bitrate in bits per second, rounded to the whole kbps OBS stores. */
-		bitrateBps?: number;
-		/** Renamed to `bitrateBps`, in bits per second instead of kbps. */
-		bitrate?: never;
+		/** The top rendition's bitrate in bits per second (at least 10,000), rounded to the whole kbps OBS stores. */
+		bitrate?: number;
 	};
 	audio?: {
-		/** The audio bitrate in bits per second, rounded to the whole kbps OBS stores. */
-		bitrateBps?: number;
-		/** Renamed to `bitrateBps`, in bits per second instead of kbps. */
-		bitrate?: never;
+		/** The audio bitrate in bits per second (at least 6,000), rounded to the whole kbps OBS stores. */
+		bitrate?: number;
 	};
 }
 
@@ -273,12 +272,8 @@ export class Obs {
 		if (destination.kind === "moq") this.#requirePlugin();
 		const fps = config.video?.fps;
 		if (fps !== undefined && (!Number.isInteger(fps) || fps < 1)) throw new RangeError(`invalid fps: ${fps}`);
-		// A caller still passing the old kbps `bitrate` would otherwise publish at the profile's bitrate.
-		for (const media of [config.video, config.audio]) {
-			if (media && "bitrate" in media) throw new TypeError("`bitrate` is now `bitrateBps`, in bits per second");
-		}
-		const videoKbps = kbps(config.video?.bitrateBps);
-		const audioKbps = kbps(config.audio?.bitrateBps);
+		const videoKbps = kbps(config.video?.bitrate, MIN_VIDEO_BPS);
+		const audioKbps = kbps(config.audio?.bitrate, MIN_AUDIO_BPS);
 		const size = config.video?.size;
 		if (size && !(fits(size.width) && fits(size.height))) {
 			throw new RangeError(
@@ -580,12 +575,14 @@ function fits(side: number): boolean {
 	return Number.isInteger(side) && side >= MIN_SIDE && side <= MAX_SIDE;
 }
 
-// The whole kbps OBS stores for a bitrate in bits per second; at least 1.
-function kbps(bps: number | undefined): number | undefined {
+// The whole kbps OBS stores for a bitrate in bits per second. The floor is what catches a caller
+// passing kbps (`6000`, `128`), which would otherwise stream at a thousandth of the rate.
+function kbps(bps: number | undefined, min: number): number | undefined {
 	if (bps === undefined) return undefined;
-	const rounded = Math.round(bps / 1000);
-	if (!Number.isFinite(bps) || rounded < 1) throw new RangeError(`invalid bitrate: ${bps} bps, must be at least 500`);
-	return rounded;
+	if (!Number.isFinite(bps) || bps < min) {
+		throw new RangeError(`invalid bitrate: ${bps}, must be bits per second, at least ${min}`);
+	}
+	return Math.round(bps / 1000);
 }
 
 // Compares dotted versions numerically; a missing part counts as 0.

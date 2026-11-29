@@ -280,15 +280,24 @@ impl MoqDatagramRequests {
 
 #[uniffi::export]
 impl MoqDatagramRequests {
-	/// Wait for the next datagram track requested by a consumer.
-	pub async fn requested(&self) -> Result<Arc<MoqDatagramRequest>, MoqError> {
+	/// Wait for the next datagram track requested by a consumer, or `None` once the broadcast
+	/// closes.
+	pub async fn requested(&self) -> Result<Option<Arc<MoqDatagramRequest>>, MoqError> {
 		let request = self
 			.inner
-			.wait(|requests, waiter| Poll::Ready(Ok(ready!(requests.poll_requested(waiter))?)))
+			.wait(|requests, waiter| {
+				Poll::Ready(match ready!(requests.poll_requested(waiter)) {
+					Ok(request) => Ok(Some(request)),
+					Err(moq_net::Error::Closed) => Ok(None),
+					Err(err) => Err(err.into()),
+				})
+			})
 			.await?;
-		Ok(Arc::new(MoqDatagramRequest {
-			inner: OneShot::new(request),
-			children: self.children.clone(),
+		Ok(request.map(|request| {
+			Arc::new(MoqDatagramRequest {
+				inner: OneShot::new(request),
+				children: self.children.clone(),
+			})
 		}))
 	}
 

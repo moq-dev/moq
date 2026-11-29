@@ -303,6 +303,13 @@ impl Producer {
 		self.publisher.demand()
 	}
 
+	/// A handle that aborts the published track without keeping it open, so an owner can end
+	/// it while a [`write`](Self::write) still holds this producer. Like [`demand`](Self::demand),
+	/// read it again after a write.
+	pub fn abort_handle(&self) -> moq_net::track::AbortHandle {
+		self.publisher.abort_handle()
+	}
+
 	/// This rendition's place in a simulcast ladder, for the next rendition up to take as its
 	/// [`Options::lower`].
 	pub fn rung(&self) -> Rung {
