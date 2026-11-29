@@ -6,7 +6,7 @@
 /// instead of waited on forever. Fails before returning when the group can never
 /// be served: [`moq_net::Error::NotFound`] locally, including a track that ends
 /// before any group, or [`moq_net::StreamError::NotFound`] from upstream.
-pub async fn fetch_group(
+pub(crate) async fn fetch_group(
 	track: &moq_net::track::Consumer,
 	start: Option<u64>,
 ) -> moq_net::Result<moq_net::group::Consumer> {

@@ -76,8 +76,9 @@ impl Fixture {
 		// measurement take.
 		let mut listen = moq_tokio::listen::Config::default();
 		listen.timeout = Some(std::time::Duration::ZERO.into());
-		let web = web::Web::new(auth, cluster, certificates, config)
+		let web = web::Builder::new(auth, cluster, certificates, config)
 			.with_listen(&listen)
+			.build()
 			.bind()
 			.unwrap();
 		let addr = web.addrs().http.unwrap();

@@ -47,6 +47,26 @@ pub async fn run(moq: MoqSide, args: Args, net: crate::Net) -> anyhow::Result<()
 	fetch(&moq, &args, &net, Instant::now().saturating_add(TIMEOUT), &mut stdout).await
 }
 
+/// Fetch one group of `track`: the one that starts at `start`, or the newest when `None`.
+///
+/// The newest needs a live subscription to learn its start, since a fetch can only
+/// retrieve a start already known; once known it is fetched rather than read off the
+/// subscription, so an evicted group comes from upstream instead of being waited on.
+async fn fetch_group(
+	track: &moq_net::track::Consumer,
+	start: Option<u64>,
+) -> moq_net::Result<moq_net::group::Consumer> {
+	if let Some(start) = start {
+		return track.fetch_group(start, None).await;
+	}
+	// The largest names the newest group, even an empty one, possibly before it arrives.
+	let mut subscriber = track.subscribe(None).await?;
+	match subscriber.largest().await {
+		Some(largest) => track.fetch_group(largest.group, None).await,
+		None => Err(moq_net::Error::NotFound),
+	}
+}
+
 async fn fetch(
 	moq: &MoqSide,
 	args: &Args,
@@ -125,7 +145,7 @@ async fn fetch_from<C>(
 			.with_context(|| format!("broadcast `{}` not found", crate::display_name(path)))?
 			.context("went offline before serving")?;
 		let track = broadcast.track(&args.track)?;
-		let mut group = moq_relay::fetch_group(&track, args.group)
+		let mut group = fetch_group(&track, args.group)
 			.await
 			.with_context(|| match args.group {
 				Some(start) => format!("group {start} of `{}` not found", args.track),

@@ -359,7 +359,7 @@ mod uring {
 		config.runtime.pin = false;
 		config.runtime.io_uring = true;
 		let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-		let port = relay.addr().expect("workers bound an address").port();
+		let port = relay.quic_addr().expect("workers bound an address").port();
 		Some((relay, port, dir))
 	}
 

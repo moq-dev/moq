@@ -9,7 +9,7 @@
 //! moq-transport and the SETUP-negotiated versions run through
 //! [`moq_uring::transport::Local`], since their drivers need `Send`.
 //!
-//! Each accepted session runs through the same [`Connection`] as the tokio
+//! Each accepted session runs through the same [`Connection`](crate::Connection) as the tokio
 //! listeners. The split of work mirrors the relay's topology: a worker owns
 //! everything transport-shaped (the handshake, the session's protocol machine),
 //! while authentication and session supervision run on the shared tokio runtime,
@@ -27,7 +27,7 @@ use anyhow::Context as _;
 use futures::FutureExt as _;
 use tracing::Instrument;
 
-use crate::{Connection, auth, cluster, shutdown};
+use crate::{auth, cluster, shutdown};
 
 /// A stop signal a worker parks on, wakeable from the shared runtime.
 #[derive(Default)]
@@ -649,7 +649,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 	true
 }
 
-/// Accept one connection on its worker, then serve it through [`Connection`].
+/// Accept one connection on its worker, then serve it through [`Connection`](crate::Connection).
 async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Connection, serve: Serve) {
 	let remote = conn.remote_address();
 	// Like the tokio listener, a connection that never reaches its SETUP is no session.
@@ -659,7 +659,7 @@ async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Conn
 		// `isolate` logged the panic; only this handshake is lost.
 		None => return,
 	};
-	Connection::new(request, serve.cluster.clone(), serve.auth.clone())
+	crate::connection::Serving::new(request, serve.cluster.clone(), serve.auth.clone())
 		.with_id(serve.cluster.next_connection_id())
 		.with_shutdown(serve.shutdown.clone())
 		.with_sessions(serve.sessions.clone())
@@ -770,11 +770,11 @@ pub(crate) struct Request {
 	/// The latest caps the lease paced, `None` until it paces any. The lease lives on the
 	/// shared runtime, so a task on this worker applies them to the connection.
 	caps: kio::Producer<Option<auth::Caps>>,
-	/// What [`ok`](crate::incoming::Sealed::ok) applies before answering SETUP.
+	/// What [`ok`](crate::incoming::Incoming::ok) applies before answering SETUP.
 	quic_limits: moq_quic::Limits,
 }
 
-impl crate::incoming::Sealed for Request {
+impl crate::incoming::Incoming for Request {
 	/// Spawned on the worker by [`ok`](Self::ok).
 	type Driver = ();
 
@@ -1164,7 +1164,7 @@ mod tests {
 		config.runtime.io_uring = true;
 		config.drain_timeout = Some(window.into());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
-		let port = relay.addr().unwrap().port();
+		let port = relay.quic_addr().unwrap().port();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();
@@ -1232,7 +1232,7 @@ mod tests {
 		config.runtime.io_uring = true;
 		config.drain_timeout = Some(std::time::Duration::from_millis(100).into());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
-		let port = relay.addr().unwrap().port();
+		let port = relay.quic_addr().unwrap().port();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();

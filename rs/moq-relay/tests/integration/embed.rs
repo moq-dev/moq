@@ -520,7 +520,7 @@ async fn embedded_listener_health_reaches_metrics() {
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	config.drain_timeout = Some((Duration::ZERO).into());
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
-	let internal = relay.internal().addr().expect("internal listener bound");
+	let internal = relay.ops().addr().expect("internal listener bound");
 	let trigger = relay.shutdown_trigger().clone();
 	let health = moq_tokio::accept::Health::new("embedded");
 	let ready = relay.ready();

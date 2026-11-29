@@ -1437,9 +1437,9 @@ link = "none"
 		request.query = Some("jwt=secret".into());
 		let _reg = sessions.register(request);
 
-		let mut internal_config = moq_relay::internal::Config::default();
+		let mut internal_config = moq_relay::ops::Config::default();
 		internal_config.listen = Some("127.0.0.1:0".parse().unwrap());
-		let internal = moq_relay::internal::Internal::new(internal_config, moq_net::stats::Registry::disabled())
+		let internal = moq_relay::ops::Ops::new(internal_config, moq_net::stats::Registry::disabled())
 			.with_sessions(sessions)
 			.bind()
 			.expect("bind internal listener");

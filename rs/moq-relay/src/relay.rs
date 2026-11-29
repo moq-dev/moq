@@ -25,7 +25,7 @@ use std::task::Poll;
 use anyhow::Context;
 use axum::Router;
 
-use crate::{Config, Connection, auth, auth::Admissions, cluster, internal, shutdown, web};
+use crate::{Config, Connection, auth, auth::Admissions, cluster, ops, shutdown, web};
 
 /// A handle that waits until a relay has finished startup.
 #[derive(Clone)]
@@ -63,7 +63,7 @@ enum Startup {
 /// The accessors borrow, and [`Self::run`] consumes the relay, so clone the
 /// application handles ([`Self::cluster`], [`Self::auth`],
 /// [`Self::stats`], [`Self::shutdown`], [`Self::shutdown_trigger`]) first,
-/// then mount extra routes with [`Self::with_web`] / [`Self::with_internal`].
+/// then mount extra routes with [`Self::with_web`] / [`Self::with_ops`].
 /// An application that decides admissions itself leaves `[auth]` empty and
 /// takes [`Self::admissions`]. `run` is the serving loop; it returns after
 /// [`shutdown::Trigger::start`] drains the sessions, with the sockets released
@@ -92,7 +92,7 @@ pub struct Relay {
 	/// The cluster's origin, cache, and stats work, polled for as long as [`Self::run`]
 	/// runs. `None` only once `run` took it.
 	driver: Option<cluster::Driver>,
-	internal: internal::Internal,
+	ops: ops::Ops,
 	web: web::Web,
 	addr: Option<std::net::SocketAddr>,
 	shutdown: shutdown::Observer,
@@ -102,8 +102,8 @@ pub struct Relay {
 	signals: bool,
 	/// Replacement for the default public router. `None` serves [`web::Web::routes`].
 	web_routes: Option<Router>,
-	/// Replacement for the default ops router. `None` serves [`internal::Internal::routes`].
-	internal_routes: Option<Router>,
+	/// Replacement for the default ops router. `None` serves [`ops::Ops::routes`].
+	ops_routes: Option<Router>,
 	/// Live sessions on this node, listed and nudged from the internal listener.
 	sessions: crate::session::Registry,
 	/// The thread-per-core QUIC workers, already bound and waiting to be split
@@ -331,12 +331,13 @@ impl Relay {
 			Some(addr) => sockets.tcp(crate::handoff::Role::WebHttps, addr)?,
 			None => None,
 		};
-		let web = web::Web::new(auth.clone(), cluster.clone(), certificates, config.web)
+		let web = web::Builder::new(auth.clone(), cluster.clone(), certificates, config.web)
 			.with_shutdown(shutdown.clone())
 			.with_listen(&config.listen)
 			.with_quic(&config.quic)
 			.with_sessions(sessions.clone())
-			.with_tls_acceptor(server.tls_acceptor());
+			.with_tls_acceptor(server.tls_acceptor())
+			.build();
 		let web = web.with_bound(http, https)?.bind()?;
 		// `bind`, not `listen`: the TCP/Unix accept loops handshake as soon as
 		// they run, and `load` is not yet willing to take a session. `run`
@@ -356,7 +357,7 @@ impl Relay {
 			Some(addr) => sockets.tcp(crate::handoff::Role::Internal, addr)?,
 			None => None,
 		};
-		let internal = internal::Internal::new(config.internal, cluster.stats.clone())
+		let ops = ops::Ops::new(config.internal, cluster.stats.clone())
 			.with_bound(held)?
 			.with_timeout(handshake_timeout)
 			.with_cluster(&cluster)
@@ -365,14 +366,14 @@ impl Relay {
 			.with_listeners(web.accept_health())
 			.with_listeners(server.accept_health())
 			.bind()?;
-		let internal = internal.with_demux(demux.as_ref().map(|demux| demux.counters().clone()));
+		let ops = ops.with_demux(demux.as_ref().map(|demux| demux.counters().clone()));
 		// Bound but not yet serving: registering here (rather than after the
 		// threads start) is what gives every worker a series from the first
 		// scrape, including one that is about to fail setup.
 		#[cfg(uring)]
-		let internal = match uring.as_ref() {
-			Some(uring) => internal.with_uring(uring.metrics()),
-			None => internal,
+		let ops = match uring.as_ref() {
+			Some(uring) => ops.with_uring(uring.metrics()),
+			None => ops,
 		};
 
 		// Last, once every listener holds its socket: the handoff socket itself.
@@ -397,14 +398,14 @@ impl Relay {
 			admissions,
 			cluster,
 			driver: Some(driver),
-			internal,
+			ops,
 			web,
 			addr,
 			shutdown,
 			shutdown_trigger,
 			signals: true,
 			web_routes: None,
-			internal_routes: None,
+			ops_routes: None,
 			sessions,
 			workers,
 			#[cfg(uring)]
@@ -427,19 +428,14 @@ impl Relay {
 		&self.config
 	}
 
-	/// The QUIC bind address, or `None` for a stream-only server (no QUIC).
-	pub fn addr(&self) -> Option<std::net::SocketAddr> {
-		self.addr
-	}
-
 	/// The cluster listener's bound address, or `None` unless `cluster.listen.bind` is set.
 	pub fn cluster_addr(&self) -> Option<std::net::SocketAddr> {
 		self.peers.as_ref().and_then(moq_tokio::Listener::local_addr)
 	}
 
-	/// The QUIC bind address, or an error for a stream-only relay.
-	pub fn quic_addr(&self) -> anyhow::Result<std::net::SocketAddr> {
-		self.addr.context("relay has no QUIC listener")
+	/// The QUIC bind address, or `None` for a stream-only relay (no QUIC).
+	pub fn quic_addr(&self) -> Option<std::net::SocketAddr> {
+		self.addr
 	}
 
 	/// The actual bound HTTP and HTTPS addresses, including ephemeral ports.
@@ -516,9 +512,9 @@ impl Relay {
 	}
 
 	/// The internal (ops) surface: `/metrics`, `/health`, `/nodes`, `/sessions`.
-	/// Call [`internal::Internal::routes`] and hand extras to [`Self::with_internal`].
-	pub fn internal(&self) -> &internal::Internal {
-		&self.internal
+	/// Call [`ops::Ops::routes`] and hand extras to [`Self::with_ops`].
+	pub fn ops(&self) -> &ops::Ops {
+		&self.ops
 	}
 
 	/// Live sessions on this node. Clone it onto an embedder's own listeners so
@@ -530,7 +526,7 @@ impl Relay {
 	/// Report embedder-owned listeners at the relay's `/metrics` endpoint.
 	#[must_use = "the relay with the extra listeners is returned"]
 	pub fn with_listeners(mut self, health: impl IntoIterator<Item = moq_tokio::accept::Health>) -> Self {
-		self.internal = self.internal.with_listeners(health);
+		self.ops = self.ops.with_listeners(health);
 		self
 	}
 
@@ -551,12 +547,12 @@ impl Relay {
 	/// Serve `routes` on the internal (ops) listener instead of the relay's
 	/// default ops router.
 	///
-	/// Build `routes` from [`internal::Internal::routes`] plus extras;
+	/// Build `routes` from [`ops::Ops::routes`] plus extras;
 	/// this replaces the router, so a bare `Router::new()` drops `/metrics`,
 	/// `/health`, `/nodes`, and `/sessions`. [`Self::run`] still owns the listener.
 	#[must_use = "the relay with the extra routes is returned"]
-	pub fn with_internal(mut self, routes: Router) -> Self {
-		self.internal_routes = Some(routes);
+	pub fn with_ops(mut self, routes: Router) -> Self {
+		self.ops_routes = Some(routes);
 		self
 	}
 
@@ -582,7 +578,7 @@ impl Relay {
 	/// released and every worker joined.
 	///
 	/// This is also the embedding loop. Extra routes go on via [`Self::with_web`]
-	/// / [`Self::with_internal`] before calling this; cloned handles outlive it.
+	/// / [`Self::with_ops`] before calling this; cloned handles outlive it.
 	pub async fn run(mut self) -> anyhow::Result<()> {
 		// Held past `run_inner`, so a waiter sees the failure before the close.
 		let ready = self.ready.clone();
@@ -623,13 +619,13 @@ impl Relay {
 			auth,
 			admissions,
 			cluster,
-			internal,
+			ops,
 			web,
 			shutdown,
 			shutdown_trigger,
 			signals,
 			web_routes,
-			internal_routes,
+			ops_routes,
 			sessions,
 			workers,
 			#[cfg(uring)]
@@ -640,7 +636,7 @@ impl Relay {
 		} = self;
 
 		let web_routes = web_routes.unwrap_or_else(|| web.routes());
-		let internal_routes = internal_routes.unwrap_or_else(|| internal.routes());
+		let ops_routes = ops_routes.unwrap_or_else(|| ops.routes());
 
 		// Nobody configured and nobody took over: refuse before binding is
 		// reported ready, the way a missing source refuses a binary.
@@ -854,7 +850,7 @@ impl Relay {
 		let result = tokio::select! {
 			Err(err) = Box::pin(started.run()) => Err(err).context("cluster failed"),
 			Err(err) = Box::pin(until_handed(handed.clone(), web.serve(web_routes))) => Err(err).context("web server failed"),
-			Err(err) = until_handed(handed.clone(), internal.serve(internal_routes)) => Err(err).context("internal server failed"),
+			Err(err) = until_handed(handed.clone(), ops.serve(ops_routes)) => Err(err).context("ops server failed"),
 			Err(err) = serve_shared => Err(err).context("server failed"),
 			Err(err) = serve_peers => Err(err).context("cluster listener failed"),
 			Err(err) = Box::pin(handoff) => Err(err).context("handoff failed"),

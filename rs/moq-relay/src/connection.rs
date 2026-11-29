@@ -29,10 +29,72 @@ impl From<auth::Error> for Rejection {
 /// Build with [`new`](Self::new), attach the optional knobs, then call
 /// [`run`](Self::run) to admit the request through its lease, wire up
 /// publish/subscribe origins, and serve the session until it closes.
-///
-/// The request is a moq-tokio [`Request`](moq_tokio::server::Request), an io_uring
-/// worker's, or an in-memory accepted session when the `test-support` feature is enabled.
-pub struct Connection<R: Incoming = moq_tokio::server::Request> {
+pub struct Connection(Request);
+
+/// The requests a [`Connection`] serves: a moq-tokio one, or an in-memory accepted
+/// session with `test-support`. An io_uring worker's runs through [`Serving`] itself,
+/// since its future is not `Send`.
+enum Request {
+	Tokio(Serving<moq_tokio::server::Request>),
+	#[cfg(feature = "test-support")]
+	Accepted(Serving<crate::incoming::Accepted>),
+}
+
+impl Connection {
+	/// Wrap an accepted request, resolving origins through `cluster` and
+	/// its grant through `auth`.
+	pub fn new(request: moq_tokio::server::Request, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+		Self(Request::Tokio(Serving::new(request, cluster, auth)))
+	}
+
+	/// Wrap an in-memory accepted session, as [`new`](Self::new) does a moq-tokio request.
+	#[cfg(feature = "test-support")]
+	pub fn accepted(request: crate::incoming::Accepted, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+		Self(Request::Accepted(Serving::new(request, cluster, auth)))
+	}
+
+	/// Set the identifier this connection logs under. Defaults to 0.
+	pub fn with_id(self, id: u64) -> Self {
+		self.map(|lifecycle| lifecycle.with_id(id))
+	}
+
+	/// Attach the relay-wide shutdown broadcast so the session drains with a
+	/// GOAWAY when it fires. Without it the session is cut off on process exit.
+	pub fn with_shutdown(self, shutdown: crate::shutdown::Observer) -> Self {
+		self.map(|lifecycle| lifecycle.with_shutdown(shutdown))
+	}
+
+	/// Register this session in the node's live table after it is admitted.
+	/// Without it the session is served but cannot be listed or nudged.
+	pub fn with_sessions(self, sessions: crate::session::Registry) -> Self {
+		self.map(|lifecycle| lifecycle.with_sessions(sessions))
+	}
+
+	/// Admits and serves this connection until it closes, then logs the close. A panic
+	/// ends only this connection, as an error.
+	pub fn run(self) -> impl std::future::Future<Output = ()> + Send {
+		let Self(request) = self;
+		async move {
+			match request {
+				Request::Tokio(serving) => serving.run().await,
+				#[cfg(feature = "test-support")]
+				Request::Accepted(serving) => serving.run().await,
+			}
+		}
+	}
+
+	fn map(self, lifecycle: impl FnOnce(Lifecycle) -> Lifecycle) -> Self {
+		let Self(request) = self;
+		Self(match request {
+			Request::Tokio(serving) => Request::Tokio(serving.map(lifecycle)),
+			#[cfg(feature = "test-support")]
+			Request::Accepted(serving) => Request::Accepted(serving.map(lifecycle)),
+		})
+	}
+}
+
+/// A [`Connection`] over any [`Incoming`] request, including an io_uring worker's.
+pub(crate) struct Serving<R: Incoming> {
 	request: R,
 	lifecycle: Lifecycle,
 }
@@ -42,46 +104,45 @@ pub struct Connection<R: Incoming = moq_tokio::server::Request> {
 struct Lifecycle {
 	id: u64,
 	span: tracing::Span,
+	remote: Option<std::net::SocketAddr>,
 	cluster: cluster::Cluster,
 	auth: auth::Auth,
 	shutdown: crate::shutdown::Observer,
 	sessions: Option<crate::session::Registry>,
 }
 
-impl<R: Incoming> Connection<R> {
+impl<R: Incoming> Serving<R> {
 	/// Wrap an accepted request, resolving origins through `cluster` and
 	/// its grant through `auth`.
-	pub fn new(request: R, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
+	pub(crate) fn new(request: R, cluster: cluster::Cluster, auth: auth::Auth) -> Self {
 		Self {
-			lifecycle: Lifecycle::new(cluster, auth, 0, request.remote()),
+			lifecycle: Lifecycle::new(cluster, auth, request.remote()),
 			request,
 		}
 	}
 
-	/// Set the identifier this connection logs under. Defaults to 0.
-	pub fn with_id(mut self, id: u64) -> Self {
-		self.lifecycle.id = id;
-		self.lifecycle.span = span(id, self.request.remote());
+	/// See [`Connection::with_id`].
+	pub(crate) fn with_id(self, id: u64) -> Self {
+		self.map(|lifecycle| lifecycle.with_id(id))
+	}
+
+	/// See [`Connection::with_shutdown`].
+	pub(crate) fn with_shutdown(self, shutdown: crate::shutdown::Observer) -> Self {
+		self.map(|lifecycle| lifecycle.with_shutdown(shutdown))
+	}
+
+	/// See [`Connection::with_sessions`].
+	pub(crate) fn with_sessions(self, sessions: crate::session::Registry) -> Self {
+		self.map(|lifecycle| lifecycle.with_sessions(sessions))
+	}
+
+	fn map(mut self, lifecycle: impl FnOnce(Lifecycle) -> Lifecycle) -> Self {
+		self.lifecycle = lifecycle(self.lifecycle);
 		self
 	}
 
-	/// Attach the relay-wide shutdown broadcast so the session drains with a
-	/// GOAWAY when it fires. Without it the session is cut off on process exit.
-	pub fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
-		self.lifecycle = self.lifecycle.with_shutdown(shutdown);
-		self
-	}
-
-	/// Register this session in the node's live table after it is admitted.
-	/// Without it the session is served but cannot be listed or nudged.
-	pub fn with_sessions(mut self, sessions: crate::session::Registry) -> Self {
-		self.lifecycle = self.lifecycle.with_sessions(sessions);
-		self
-	}
-
-	/// Admits and serves this connection until it closes, then logs the close. A panic
-	/// ends only this connection, as an error.
-	pub fn run(self) -> impl std::future::Future<Output = ()> {
+	/// See [`Connection::run`].
+	pub(crate) fn run(self) -> impl std::future::Future<Output = ()> {
 		let Self { request, lifecycle } = self;
 		let shared = request.shared().cloned();
 		// Boxed before the task is built, so it is freed once the session starts: the task holds
@@ -211,15 +272,22 @@ fn span(id: u64, remote: Option<std::net::SocketAddr>) -> tracing::Span {
 }
 
 impl Lifecycle {
-	fn new(cluster: cluster::Cluster, auth: auth::Auth, id: u64, remote: Option<std::net::SocketAddr>) -> Self {
+	fn new(cluster: cluster::Cluster, auth: auth::Auth, remote: Option<std::net::SocketAddr>) -> Self {
 		Self {
-			id,
-			span: span(id, remote),
+			id: 0,
+			span: span(0, remote),
+			remote,
 			cluster,
 			auth,
 			shutdown: crate::shutdown::Observer::disabled(),
 			sessions: None,
 		}
+	}
+
+	fn with_id(mut self, id: u64) -> Self {
+		self.id = id;
+		self.span = span(id, self.remote);
+		self
 	}
 
 	fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
@@ -502,7 +570,7 @@ mod tests {
 		let _logging = tracing::subscriber::set_default(subscriber);
 		let cluster = cluster::Cluster::spawn(cluster::Options::default()).unwrap();
 		let (auth, _admissions) = auth::Auth::embedded("test");
-		let lifecycle = Lifecycle::new(cluster, auth, 42, None);
+		let lifecycle = Lifecycle::new(cluster, auth, None).with_id(42);
 		let supervision = async {
 			panic!("injected supervision panic");
 			#[expect(
