@@ -15,7 +15,7 @@ Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ a new m0 nightly quest (reje
 
 Constraints: telling a transient SlowDown apart from an auth failure by matching mbx's detail text breaks AGENTS.md's "never match on errors", and a retry loop around `mbx doctor` is the kind of workaround the rules forbid. Prefer cutting the burst at its source: stagger or share the probe across the fan-out, and cut the publisher's request fan-out (`nix copy --to` and `nix path-info --store` reach B2 directly, bypassing the CI substituter). Ask upstream for a typed throttled verdict in `mbx doctor`, or for longer backoff that honours Retry-After on 503 SlowDown, then bump the pin.
 
-Decided 2026-11-29 (maintainer, `/quest-plan` pick): ✅ the implementer may open an issue or PR on jdx/mr-boxington asking `mbx doctor` to report throttling separately from a bad key, after reading that repository's AI policy and skipping it if the policy bans LLM-written posts (rejected: keeping the fix on our side only).
+Decided 2026-11-29 (maintainer, `/quest-plan` pick): ✅ the implementer may open an issue or PR on jdx/mr-boxington asking `mbx doctor` to report throttling separately from a bad key, after reading that repository's AI policy and skipping it if the policy bans LLM-written posts (rejected: keeping the fix on our side only). Before posting, search that repository for an existing issue, PR, or discussion ([discussion #950](https://github.com/jdx/mr-boxington/discussions/950) included) and comment there rather than open a duplicate (decided 2026-11-29, maintainer via `/quest-run`; rejected: the maintainer approving each post).
 
 ## Related
 
