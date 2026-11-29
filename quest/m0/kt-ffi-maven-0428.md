@@ -25,15 +25,16 @@ classifiers would not lower the total.
 
 Decided 2026-11-28 (maintainer): ✅ publish Kotlin once a month (rejected:
 only on minor bumps; every tag, after Sonatype raises the limit). Each tag's
-Release FFI run packages Kotlin without publishing it. On the 1st,
-`release-kt.yml` dispatches `release-kt-ffi.yml` on the newest `moq-ffi-v*`
-tag unless Maven Central has it, and that run publishes the bindings. On the
-2nd, once they have synced, it dispatches `release-kt-lib.yml` on `release`,
-which publishes the `dev.moq:moq` wrapper's `moq.version` if it is missing and
-its bindings are published, so a wrapper bump that needs new bindings ships
-the day after them. The wrapper keeps its own push trigger on `release`: it is
-0.3 MB, versioned by hand, and publishes there only against bindings already on
-Central.
+Release FFI run packages Kotlin without publishing it. `release-kt.yml` runs
+daily. On the 1st, it dispatches `release-kt-ffi.yml` on the newest
+`moq-ffi-v*` tag unless Maven Central has it, and that run publishes the
+bindings. Every day, it dispatches `release-kt-lib.yml` when the
+`dev.moq:moq` wrapper's `moq.version` is missing: on `release` while the
+newest tag's bindings are published, else on the newest tag whose bindings
+are. So a wrapper bump that needs new bindings ships the day after they sync,
+including after a retried upload. The wrapper keeps its own push trigger on
+`release`: it is 0.3 MB, versioned by hand, and publishes there only against
+bindings already on Central.
 
 Tags take the new workflows when the cut merges `main` into `release`. Until
 then, `release`'s per-tag publish keeps running and is refused once a month's

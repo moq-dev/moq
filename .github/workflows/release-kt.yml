@@ -5,22 +5,24 @@ name: Release Kotlin
 # fit about 78 MB a month (kt/README.md, Publishing to Maven Central).
 #
 # - On the 1st, after the monthly usage resets, it dispatches release-kt-ffi.yml
-#   on the newest `moq-ffi-v*` tag unless Maven Central already has that version,
-#   so a month with no new tag spends nothing.
-# - On the 2nd, once those bindings have synced to Maven Central, it dispatches
-#   release-kt-lib.yml on `release`, which publishes the `dev.moq:moq` wrapper's
-#   newest `moq.version` if it is missing and its bindings are published.
-# - A dispatch does the first when the newest tag is missing and the second
-#   otherwise, such as for a fix that cannot wait for the month (it spends that
-#   month's budget) or to retry a refused wrapper.
+#   on the newest `moq-ffi-v*` release tag unless Maven Central already has that
+#   version, so a month with no new tag spends nothing.
+# - Every day, it publishes the `dev.moq:moq` wrapper once its bindings are on
+#   Maven Central: it dispatches release-kt-lib.yml on `release` while the newest
+#   tag's bindings are published, else on the newest tag whose bindings are,
+#   whenever that ref's `moq.version` is missing. So a wrapper ships the day
+#   after its bindings, including after a retried bindings upload, and a newer
+#   unpublished tag does not hold back a wrapper an older one carries.
+# - A dispatch does the same at once: the bindings step when the newest tag is
+#   missing, such as for a fix that cannot wait for the month (it spends that
+#   month's budget) or to retry a refused upload.
 #
 # Dispatched rather than called: the `publish` Environment admits `release` and
 # the release tags but not `main`, where a scheduled run executes.
 
 on:
   schedule:
-    - cron: "0 12 1 * *"
-    - cron: "0 12 2 * *"
+    - cron: "0 12 * * *"
   workflow_dispatch:
 
 permissions:
@@ -46,35 +48,56 @@ jobs:
       - uses: ./.github/actions/just
 
       # Final releases only: version order puts a prerelease after its release.
-      - name: Find the newest tag
-        id: tag
+      # Walks back from the newest tag to the newest one whose bindings are on
+      # Maven Central; unpublished tags are at most a month of patches.
+      - name: Find the newest and newest published tags
+        id: tags
         env:
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: |
-          tag=$(git ls-remote --tags --refs "$REPO_URL" 'moq-ffi-v*' | sed 's#.*refs/tags/##' |
-            grep -E '^moq-ffi-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1)
-          if [[ -z "$tag" ]]; then
+          mapfile -t tags < <(git ls-remote --tags --refs "$REPO_URL" 'moq-ffi-v*' | sed 's#.*refs/tags/##' |
+            grep -E '^moq-ffi-v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V -r)
+          if [[ ${#tags[@]} -eq 0 ]]; then
             echo "::error::no moq-ffi-v* release tag found"
             exit 1
           fi
-          echo "tag=$tag" >>"$GITHUB_OUTPUT"
-          echo "version=${tag#moq-ffi-v}" >>"$GITHUB_OUTPUT"
-
-      - name: Check Maven Central
-        id: central
-        env:
-          VERSION: ${{ steps.tag.outputs.version }}
-        run: just gh release maven-exists dev.moq moq-ffi "$VERSION"
+          echo "newest=${tags[0]}" >>"$GITHUB_OUTPUT"
+          for tag in "${tags[@]}"; do
+            if GITHUB_OUTPUT='' just gh release maven-exists dev.moq moq-ffi "${tag#moq-ffi-v}" | grep -q 'exists=true$'; then
+              echo "published=$tag" >>"$GITHUB_OUTPUT"
+              break
+            fi
+          done
 
       - name: Dispatch the bindings
-        if: github.event.schedule != '0 12 2 * *' && steps.central.outputs.exists != 'true'
+        if: steps.tags.outputs.published != steps.tags.outputs.newest
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: gh workflow run release-kt-ffi.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          TAG: ${{ steps.tags.outputs.newest }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule && "$(date -u +%d)" != 01 ]]; then
+            echo "Bindings publish only on the 1st; $TAG waits for next month."
+            exit 0
+          fi
+          gh workflow run release-kt-ffi.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
 
       - name: Dispatch the wrapper
-        if: github.event.schedule != '0 12 1 * *' && steps.central.outputs.exists == 'true'
+        if: steps.tags.outputs.published != ''
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run release-kt-lib.yml --repo "$GITHUB_REPOSITORY" --ref release
+          NEWEST: ${{ steps.tags.outputs.newest }}
+          PUBLISHED: ${{ steps.tags.outputs.published }}
+        run: |
+          ref=release
+          [[ "$PUBLISHED" == "$NEWEST" ]] || ref="$PUBLISHED"
+          version=$(gh api "repos/$GITHUB_REPOSITORY/contents/kt/gradle.properties?ref=$ref" --jq .content |
+            base64 -d | sed -n 's/^moq\.version=//p' | head -n1)
+          if [[ -z "$version" ]]; then
+            echo "::error::moq.version not found in kt/gradle.properties at $ref"
+            exit 1
+          fi
+          if GITHUB_OUTPUT='' just gh release maven-exists dev.moq moq "$version" | grep -q 'exists=true$'; then
+            echo "dev.moq:moq:$version (at $ref) is already published."
+            exit 0
+          fi
+          gh workflow run release-kt-lib.yml --repo "$GITHUB_REPOSITORY" --ref "$ref"

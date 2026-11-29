@@ -18,9 +18,11 @@ name: Release Kotlin lib
 # has changes since its release tag, or while that tag's moq-ffi is not on
 # Maven Central: the wrapper could call FFI API that no published moq-ffi has.
 # Kotlin bindings publish once a month on the 1st (release-kt.yml), which
-# dispatches this on `release` the next day, once they have synced, so a bump
-# that waited for them ships then. A wrapper bump against bindings already on
-# Maven Central still publishes on its push: it is about 0.3 MB.
+# checks daily and dispatches this on `release` (or on the newest tag whose
+# bindings are published, while `release` waits on newer ones) whenever that
+# ref's `moq.version` is missing, so a bump that waited for them ships the day
+# after. A wrapper bump against bindings already on Maven Central still
+# publishes on its push: it is about 0.3 MB.
 
 on:
   push:
@@ -35,7 +37,7 @@ on:
       - "sh/gh/release.sh"
   # Manual trigger so a wrapper bump can be published once the bindings it
   # depends on land on Maven Central (the guard below skips otherwise). Only a
-  # dispatch on `release` publishes.
+  # dispatch on `release` or a `moq-ffi-v*` tag publishes.
   workflow_dispatch:
   # A called run inherits its caller's event, which can be a dispatch on
   # `release`, so every call is a dry-run: the Release gate and Nightly only
@@ -123,7 +125,7 @@ jobs:
             echo "dev.moq:moq:${VERSION} not published yet; moq-ffi ${FFI_VERSION} available; will publish."
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::dev.moq:moq-ffi:${FFI_VERSION} is not on Maven Central yet; skipping wrapper publish; release-kt.yml dispatches this again after the monthly bindings release."
+            echo "::warning::dev.moq:moq-ffi:${FFI_VERSION} is not on Maven Central yet; skipping wrapper publish; release-kt.yml dispatches this again the day after they publish."
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
           fi
 
@@ -132,11 +134,13 @@ jobs:
     needs: [check-version]
     # PRs and calls always run (dry-run). Pushes publish only when the version
     # is new and its bindings are published, as does a dispatch, but only on
-    # `release`.
+    # `release` or a `moq-ffi-v*` tag (release-kt.yml's fallback while
+    # `release` waits on unpublished bindings).
     if: >-
       github.event_name == 'pull_request' || inputs.dry-run ||
       (needs.check-version.outputs.should_publish == 'true' &&
-       (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/release'))
+       (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/release' ||
+        startsWith(github.ref, 'refs/tags/moq-ffi-v')))
     # Only publishing runs share the serialized group. GitHub keeps a single
     # pending run per group and drops the older one, so a PR or a no-op push
     # sharing it silently cancelled a queued release. Scoped to this job so runs
