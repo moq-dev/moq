@@ -232,6 +232,11 @@ impl Delivered {
 		}
 	}
 
+	/// The last run starting below `key`.
+	pub fn last_before(&self, key: u64) -> Option<u64> {
+		self.runs.range(..key).next_back().map(|(start, _)| *start)
+	}
+
 	/// One past the last key of the run holding `key`, if it was handed out.
 	pub fn run_end(&self, key: u64) -> Option<u64> {
 		self.runs
@@ -362,6 +367,11 @@ mod test {
 			delivered.insert(key);
 		}
 		assert_eq!(delivered.above_gap(), Some(3));
+		assert_eq!(delivered.last_before(0), None);
+		assert_eq!(delivered.last_before(3), None);
+		assert_eq!(delivered.last_before(5), Some(3));
+		assert_eq!(delivered.last_before(9), Some(5));
+		assert_eq!(delivered.last_before(13), Some(12));
 		delivered.forget_below(0);
 		assert_eq!(delivered.runs(), 4);
 

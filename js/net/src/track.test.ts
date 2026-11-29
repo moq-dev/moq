@@ -4,6 +4,7 @@ import { Manual } from "@moq/clock/test";
 import { race } from "@moq/signals";
 import fc from "fast-check";
 import { DEFAULT_EXPIRY, Pool } from "./cache.ts";
+import { Delivered } from "./delivered.ts";
 import { joinTick } from "./demand.ts";
 import { Runs } from "./drops.ts";
 import { ProtocolViolation, Skipped, StreamCode, StreamError, TimestampMismatch, TooFarBehind } from "./error.ts";
@@ -18,7 +19,7 @@ import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import { authoredInfo, type Range, Subscription, Producer as TrackProducer } from "./track.ts";
 import { unwanted } from "./util/demand.ts";
-import { rangesStart, union } from "./window.ts";
+import { Budget, rangesStart, union } from "./window.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -7647,6 +7648,32 @@ test("an arrival read keeps the gap below a late empty group it handed out", asy
 		putGroup(producer, 29n, 29);
 		expect(drainArrivals(reader)).toEqual([29n]);
 		reader.close();
+	} finally {
+		producer.close();
+		installed.close();
+	}
+});
+
+// A closed reader judges a gap by the arrivals it kept: a group that landed late inside the gap still
+// bounds the keys below it, so a fold under the group above leaves them owed.
+test("a closed reader's fold keeps the keys below a late group it kept the arrival of", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+	try {
+		const reader = producer.subscribe(latest(Duration.millis(200)));
+		for (const key of [0n, 40n, 60n]) {
+			putGroup(producer, key, Number(key));
+			expect(drainArrivals(reader)).toEqual([key]);
+		}
+		// 40 is past the budget by 60's arrival; 30 lands after it, still unread at the close.
+		await clock.advance(Duration.millis(250));
+		producer.createGroup(30n).finish();
+		reader.close();
+		const delivered = new Delivered();
+		for (const key of [0n, 40n, 60n]) delivered.add(key);
+		hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(200), ranges: undefined });
+		expect(delivered.has(29n)).toBe(false);
 	} finally {
 		producer.close();
 		installed.close();

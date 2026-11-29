@@ -4234,15 +4234,19 @@ export class Subscriber {
 	}
 
 	// Whether every key in `[start, end)`, cached or not, is stale under `drift`. Keys between two
-	// groups the track caches or let go of share a successor, so a verdict: each such stretch is
-	// judged by its newest key, and each group by its own, never key by key. A group landing late
-	// restarts the clock of the keys below it, and an unstamped one leaves their reach unbounded, so
-	// no group above them stands in for their own. Mirrors the Rust `TrackState::all_drifted`.
+	// groups the track caches or let go of, or a closed reader kept the arrivals of, share a
+	// successor, so a verdict: each such stretch is judged by its newest key, and each group by its
+	// own, never key by key. A group landing late restarts the clock of the keys below it, and an
+	// unstamped one leaves their reach unbounded, so no group above them stands in for their own.
+	// Mirrors the Rust `TrackState::fresh_in`.
 	#allStale(start: bigint, end: bigint, drift: Drift): boolean {
 		if (start >= end) return true;
 		if (!this.#staleAt(end - 1n, drift)) return false;
 		const producer = this.#state.producer;
-		for (const groups of [this.#state.timeline, producer ? departedOf(producer) : []]) {
+		const sources = this.#arrivals
+			? [this.#arrivals.map((entry) => ({ start: entry.key }))]
+			: [this.#state.timeline, producer ? departedOf(producer) : []];
+		for (const groups of sources) {
 			for (let i = timelineIndex(groups, start); i < groups.length && groups[i].start < end; i++) {
 				const group = groups[i].start;
 				if (group > start && !this.#staleAt(group - 1n, drift)) return false;

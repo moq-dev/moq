@@ -3158,21 +3158,30 @@ impl TrackState {
 			.is_some_and(|live| live.behind(self.reach(key, &edge.servable), budget))
 	}
 
-	/// Whether every key in `keys`, cached or not, has [`Self::drifted`] past `budget`.
+	/// The lowest key in `keys` that `delivered` lacks and that has not [`Self::drifted`] past
+	/// `budget`, as its own successor judges it, among the keys a group bounds: the last key, and
+	/// each group the track caches or let go of in `keys` or at its end, with the key just below
+	/// it. Every other key shares its successor with the next of those above it, so a verdict.
 	///
-	/// Keys between two groups the track caches or let go of share a successor, so a verdict:
-	/// each such stretch is judged by its newest key, and each group by its own, never key by
-	/// key. A group landing late restarts the clock of the keys below it, and an unstamped one
-	/// leaves their reach unbounded, so no group above them stands in for their own.
-	fn all_drifted(&self, keys: ops::Range<u64>, edge: &Edge, budget: Duration) -> bool {
-		let Some(last) = keys.end.checked_sub(1).filter(|last| *last >= keys.start) else {
-			return true;
+	/// A group landing late restarts the clock of the keys below it, and an unstamped one leaves
+	/// their reach unbounded, so no group above them stands in for their own verdict.
+	fn fresh_in(&self, keys: ops::Range<u64>, delivered: &Delivered, edge: &Edge, budget: Duration) -> Option<u64> {
+		let fresh = |groups: &mut dyn Iterator<Item = u64>| {
+			groups
+				.flat_map(|group| [group.checked_sub(1), Some(group)])
+				.flatten()
+				.filter(|key| keys.contains(key) && !delivered.contains(*key))
+				.find(|key| !self.drifted(*key, edge, budget))
 		};
-		let groups = (self.lookup.range(keys.clone()).map(|(&key, _)| key))
-			.chain(self.departed.range(keys.clone()).map(|(&key, _)| key));
-		std::iter::once(last)
-			.chain(groups.flat_map(|group| [group.saturating_sub(1).max(keys.start), group]))
-			.all(|key| self.drifted(key, edge, budget))
+		let bounds = keys.start..=keys.end;
+		let last = fresh(&mut keys.end.checked_sub(1).into_iter());
+		let cached = fresh(
+			&mut (self.lookup.range(bounds.clone()))
+				.filter(|(_, slot)| slot.succeeds())
+				.map(|(&key, _)| key),
+		);
+		let departed = fresh(&mut self.departed.range(bounds).map(|(&key, _)| key));
+		last.into_iter().chain(cached).chain(departed).min()
 	}
 
 	/// The edge that could convict group `key`: above it, and still holding the
@@ -12363,39 +12372,61 @@ impl Cursor {
 	/// holds, which the budget never judged, a range added later owes again (see
 	/// [`Delivered::fold_below`]).
 	///
-	/// One edge for every gap judged, and one split for every gap forgotten.
+	/// One edge for every group judged, so forgetting N gaps never resolves it N times.
 	fn forget_past_budget(&self, delivered: &mut Delivered, terms: FoldTerms, keep: Option<u64>) {
-		let (Some(_), Some(end)) = (delivered.above_gap(), delivered.end()) else {
+		if delivered.above_gap().is_none() {
 			return;
-		};
+		}
 		let owed = self.filter.owed.first().map(|run| *run.start());
 		let state = self.state.read();
 		let kept = (self.record.skipped.lowest().into_iter()).chain(owed).chain(keep).min();
 		let budgets = terms.budget.clamped(state.max_age_bound());
 		let edge = state.drift_edge(&self.servable);
-		let mut forget = None;
-		for gap in delivered.gaps(delivered.floor()..end) {
-			// Judged under a budget at least as wide as any its keys or the group above get.
-			let budget = (budgets.runs(gap.start..gap.end + 1).into_iter())
+		let now = state.cache.pool().now_wall();
+		let judged = terms.ranges.as_ref();
+		while let Some(oldest) = delivered.above_gap() {
+			// The gap below takes this verdict only judged under a budget at least as wide as its own.
+			let budget = (budgets.runs(delivered.floor()..oldest + 1).into_iter())
 				.map(|(_, budget)| budget)
 				.fold(Duration::ZERO, Duration::max);
-			// The group above must be stale too: keys stale only by the newest group's arrival
-			// stay owed, so a group landing late below it still restarts their clock for a fill
-			// to ask. Its verdict bounds none of theirs, though, so each is judged by its own.
-			let until = kept.map_or(gap.end, |kept| kept.min(gap.end));
-			if until <= gap.start
-				|| !state.drifted(gap.end, &edge, budget)
-				|| !state.all_drifted(gap.start..until, &edge, budget)
+			// Either clock, as `drifted` judges a group: without a successor, neither.
+			let Some(arrival) = state.arrival(oldest, &edge.servable) else {
+				break;
+			};
+			let shared = if now.saturating_duration_since(arrival.arrived) >= budget {
+				arrival.group.start
+			} else if let Some(successor) = state.successor(oldest, &edge.servable)
+				&& let Some(live) = state.live_above(oldest, &edge)
+				&& live.behind(successor.group.timestamp(), budget)
 			{
+				successor.group.start.min(live.key)
+			} else {
+				break;
+			};
+			// Nor does a group above it under a wider budget, nor any after.
+			let shared = (budgets.runs(oldest..shared).into_iter())
+				.find(|(_, wider)| *wider > budget)
+				.map_or(shared, |(run, _)| run.start);
+			// Every delivered run below this successor shares its verdict. Retire
+			// them in one split, including the highest run, rather than once per gap.
+			let last = delivered
+				.last_before(shared)
+				.expect("the oldest run is below its successor");
+			let until = kept.map_or(last, |kept| kept.min(last));
+			if until <= delivered.floor() {
 				break;
 			}
-			forget = Some(until);
-			if until < gap.end {
+			// Unless a key below a group landing in between is fresh by that group: keep its gap.
+			if let Some(fresh) = state.fresh_in(delivered.floor()..until, delivered, &edge, budget) {
+				if let Some(run) = delivered.last_before(fresh) {
+					delivered.fold_below(run, judged);
+				}
 				break;
 			}
-		}
-		if let Some(forget) = forget {
-			delivered.fold_below(forget, terms.ranges.as_ref());
+			delivered.fold_below(until, judged);
+			if until < last {
+				break;
+			}
 		}
 	}
 
