@@ -1057,8 +1057,8 @@ mod tests {
 	/// Subscribe to `name` from its first group, before it finishes and leaves the broadcast.
 	async fn subscribe(
 		broadcast: &moq_net::broadcast::Producer,
-		(name, container): (String, moq_mux::catalog::hang::Container),
-	) -> moq_mux::container::Consumer<moq_mux::catalog::hang::Container> {
+		(name, container): (String, moq_mux::catalog::hang::Wire),
+	) -> moq_mux::container::Consumer<moq_mux::catalog::hang::Wire> {
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
 			moq_net::track::Start::Live {
 				min: Some(Duration::from_secs(60)),
@@ -1077,7 +1077,7 @@ mod tests {
 
 	/// Every frame left on a track, failing unless it finishes cleanly.
 	async fn frames(
-		mut reader: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+		mut reader: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	) -> Vec<moq_mux::container::Frame> {
 		let mut frames = Vec::new();
 		within("the track to finish", async {
@@ -1091,12 +1091,12 @@ mod tests {
 		frames
 	}
 
-	fn video_track(snapshot: &moq_mux::catalog::hang::Catalog) -> (String, moq_mux::catalog::hang::Container) {
+	fn video_track(snapshot: &moq_mux::catalog::hang::Catalog) -> (String, moq_mux::catalog::hang::Wire) {
 		let (name, config) = snapshot.video.renditions.iter().next().unwrap();
 		(name.clone(), config.try_into().unwrap())
 	}
 
-	fn audio_track(snapshot: &moq_mux::catalog::hang::Catalog) -> (String, moq_mux::catalog::hang::Container) {
+	fn audio_track(snapshot: &moq_mux::catalog::hang::Catalog) -> (String, moq_mux::catalog::hang::Wire) {
 		let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
 		(name.clone(), config.try_into().unwrap())
 	}
@@ -1917,7 +1917,7 @@ mod tests {
 			&broadcast,
 			(
 				"0.hev1".to_string(),
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 			),
 		)
 		.await;

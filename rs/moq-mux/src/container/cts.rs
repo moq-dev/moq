@@ -137,7 +137,7 @@ mod tests {
 		let track = broadcast
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut producer = crate::container::Producer::new(track, crate::catalog::hang::Container::cts(Kind::Video))
+		let mut producer = crate::container::Producer::new(track, crate::catalog::hang::Wire::cts(Kind::Video))
 			.with_buffer(std::time::Duration::from_secs(1));
 		let err = producer.write(Frame {
 			timestamp: Timestamp::from_millis(0).unwrap(),

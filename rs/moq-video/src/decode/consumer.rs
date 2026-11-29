@@ -20,23 +20,26 @@ pub use moq_mux::container::Delay;
 /// The decoded counterpart of [`moq_mux::container::Read`], and the same shape
 /// `moq_audio::decode::Read` has, so a player handles loss and ends alike for
 /// every media type.
+#[non_exhaustive]
 pub enum Read {
 	/// A decoded picture.
 	Frame(Frame),
 	/// Media after what was already read was lost: a group was skipped or never arrived.
 	/// The decoder was drained first, so every picture from before the loss precedes it.
 	///
-	/// The span is an upper bound, in the scale of the media that follows.
+	/// The span is an upper bound, and `timestamp` is in the scale of the media that follows.
+	#[non_exhaustive]
 	Gap {
 		/// The furthest presentation point already read.
 		timestamp: moq_net::Timestamp,
 		/// How long until the next picture resumes.
-		duration: moq_net::Timestamp,
+		duration: std::time::Duration,
 	},
 	/// The publisher stopped its encoder: it paused, switched source, or finished.
 	///
 	/// The decoder was drained first, so the stopped encoder's last pictures precede it
 	/// rather than waiting for the next one. What follows comes from a fresh encoder.
+	#[non_exhaustive]
 	End {
 		/// Where the stopped encoder's media stops.
 		end: moq_net::Timestamp,
@@ -119,6 +122,17 @@ impl Options {
 	}
 }
 
+/// The delay a subscription for `options` states: a [`Start::Latest`] join holds the min, unstated
+/// as zero, and a [`Start::Oldest`] one states none.
+fn stated(options: &Options) -> Delay {
+	let mut delay = options.delay;
+	delay.min = match options.start {
+		Start::Oldest => None,
+		Start::Latest => delay.min.or(Some(std::time::Duration::ZERO)),
+	};
+	delay
+}
+
 /// Subscribe to a moq-mux video track and emit decoded frames.
 ///
 /// The codec/backend are fixed at construction; [`read`](Self::read) returns
@@ -133,6 +147,12 @@ pub struct Consumer {
 	name: String,
 	/// When the access unit behind the latest picture returned arrived.
 	arrival: Option<Instant>,
+	options: Options,
+	/// The publisher's max age, which bounds [`Consumer::max_delay`].
+	max_age: Option<std::time::Duration>,
+	/// A delay [`Consumer::set_max_delay`] moved while a read held the reader, applied once it
+	/// hands the reader back.
+	retune: Option<Delay>,
 }
 
 /// Access units a [`Reader`] remembers the arrival of while its decoder holds them.
@@ -167,7 +187,7 @@ struct Reader {
 	/// so the codec would otherwise migrate between executor workers and
 	/// unbalance the per-thread COM apartment the Windows backend opens.
 	decoder: Sink,
-	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	/// Pictures a single access unit or drain decoded to, and the boundary behind
 	/// them, that `read` hasn't returned yet. One AU yields one picture in the
 	/// low-delay path, but a backend may hand back more, so we buffer to keep
@@ -198,18 +218,47 @@ impl Consumer {
 		name: impl Into<String>,
 		options: Options,
 	) -> Result<Self, Error> {
-		let (reader, control) = Reader::open(broadcast, catalog, &name.into(), &options).await?;
+		let (reader, control, max_age) = Reader::open(broadcast, catalog, &name.into(), &options).await?;
 		Ok(Self {
 			name: reader.decoder.name().to_owned(),
 			control: Some(control),
+			max_age,
 			slot: Slot::Idle(Box::new(reader)),
 			arrival: None,
+			options,
+			retune: None,
 		})
 	}
 
 	/// The decoder backend name in use, e.g. `"videotoolbox"` or `"openh264"`.
 	pub fn name(&self) -> &str {
 		&self.name
+	}
+
+	/// The options this consumer was built with, with any [`set_max_delay`](Self::set_max_delay)
+	/// applied.
+	pub fn options(&self) -> &Options {
+		&self.options
+	}
+
+	/// How far a group may fall behind the live edge before it is skipped: [`Delay::max`],
+	/// clamped to the track's max age.
+	pub fn max_delay(&self) -> std::time::Duration {
+		let max = self.options.delay.max.unwrap_or(std::time::Duration::MAX);
+		max.min(self.max_age.unwrap_or(std::time::Duration::MAX))
+	}
+
+	/// Move [`Delay::max`] mid-stream, updating the subscription in place.
+	///
+	/// A player whose playout delay moves calls this to keep the subscription reaching as far
+	/// behind it. A read in flight finishes under the previous one.
+	pub fn set_max_delay(&mut self, max: std::time::Duration) {
+		self.options.delay = self.options.delay.with_max(max);
+		let delay = stated(&self.options);
+		match &mut self.slot {
+			Slot::Idle(reader) => reader.track.set_delay(delay),
+			Slot::Busy(_) => self.retune = Some(delay),
+		}
 	}
 
 	/// Move the subscription priority mid-stream, updating the subscription in place
@@ -277,6 +326,10 @@ impl Consumer {
 		if reader.released {
 			self.control = None;
 		}
+		let mut reader = reader;
+		if let Some(delay) = self.retune.take() {
+			reader.track.set_delay(delay);
+		}
 		// Left idle after an error, so the next read asks it again and gets the same answer.
 		self.slot = Slot::Idle(reader);
 		let Some((read, arrival)) = result? else {
@@ -320,7 +373,7 @@ impl Reader {
 		catalog: &VideoConfig,
 		name: &str,
 		options: &Options,
-	) -> Result<(Self, moq_net::track::Control), Error> {
+	) -> Result<(Self, moq_net::track::Control, Option<std::time::Duration>), Error> {
 		let decoder = Sink::open(catalog, &options.decoder).await.map_err(|err| match err {
 			// Only a codec or description this build cannot decode is a refusal of the
 			// rendition. Backend and worker faults keep their own variants.
@@ -341,12 +394,7 @@ impl Reader {
 		// the publisher to rewind for everyone reading. A playout stating no minimum joins at the
 		// latest group. `Start::Oldest` states none, which reaches back as far as the max delay
 		// allows.
-		let mut delay = options.delay;
-		delay.min = match options.start {
-			Start::Oldest => None,
-			Start::Latest => delay.min.or(Some(std::time::Duration::ZERO)),
-		};
-		let playout = moq_mux::container::Playout::new(delay, std::time::Duration::ZERO);
+		let playout = moq_mux::container::Playout::new(stated(options), std::time::Duration::ZERO);
 		let track = broadcast.track(hang::catalog::Reference::track(catalog, name))?;
 		// The whole delay from the first request, as the container keeps it, so the publisher
 		// never sees a stated zero min before the container's update.
@@ -362,11 +410,12 @@ impl Reader {
 			subscriber.largest().await;
 		}
 		let control = subscriber.control();
+		let max_age = subscriber.info().max_age;
 		let track = subscriber;
 		// The catalog says how the track is framed, and it is not always the legacy
 		// wire: `moq import fmp4` publishes CMAF. Reading a moof+mdat fragment as a
 		// varint timestamp plus a payload decodes to garbage rather than failing.
-		let container = moq_mux::catalog::hang::Container::try_from(catalog)?;
+		let container = moq_mux::catalog::hang::Wire::try_from(catalog)?;
 		// On a cold network join the live edge's stream often lands first. The container starts
 		// at the group covering the live edge less the min delay, waiting for it.
 		let track = playout.consumer(track, container);
@@ -381,7 +430,7 @@ impl Reader {
 			recover: true,
 			leading_floor: None,
 		};
-		Ok((reader, control))
+		Ok((reader, control, max_age))
 	}
 
 	/// The next item this decoder alone produces, with its access unit's arrival
@@ -536,9 +585,9 @@ mod tests {
 		producer
 	}
 	use super::*;
-	use crate::decode::Kind;
+	use crate::decode::Backend;
 	use crate::decode::backend::probe;
-	use crate::encode::{Config as EncodeConfig, Encoder, Kind as EncodeKind, Publisher as EncodePublisher};
+	use crate::encode::{Config as EncodeConfig, Encoder, Backend as EncodeBackend, Publisher as EncodePublisher};
 	use moq_mux::container::Container as _;
 
 	#[tokio::test]
@@ -549,7 +598,7 @@ mod tests {
 		let source_catalog =
 			moq_mux::catalog::Producer::new(&mut source_broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let config = EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let rendition = config.probe().await.unwrap();
@@ -561,7 +610,7 @@ mod tests {
 		for index in 0..2 {
 			encoder.cut().unwrap();
 			let surface = crate::Surface::rgba(&rgba, crate::Size::new(320, 240)).unwrap();
-			let frame = crate::Frame::new(surface, moq_net::Timestamp::from_micros(index * 33_333).unwrap());
+			let frame = crate::Frame::new(moq_net::Timestamp::from_micros(index * 33_333).unwrap(), surface);
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				producer.publish(&encoded).unwrap();
 			}
@@ -597,7 +646,7 @@ mod tests {
 			name,
 			Options {
 				decoder: Config {
-					kind: Kind::Software,
+					backend: Backend::Software,
 					..Config::new()
 				},
 				..Options::new()
@@ -628,7 +677,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		// A keyframe opens a group, so this is three groups a second apart.
 		for index in 0..3u64 {
@@ -656,7 +705,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::BUFFERED_NAME.into()),
+					backend: Backend::Named(probe::BUFFERED_NAME.into()),
 					..Config::new()
 				},
 				start: Start::Latest,
@@ -718,7 +767,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		for index in 0..3u64 {
 			producer
@@ -747,7 +796,7 @@ mod tests {
 				decoder: Config {
 					// The buffered probe rather than the plain one: the plain probe's
 					// event log is process-wide and belongs to the thread-affinity test.
-					kind: Kind::Named(probe::BUFFERED_NAME.into()),
+					backend: Backend::Named(probe::BUFFERED_NAME.into()),
 					..Config::new()
 				},
 				// A budget that keeps every group fresh, so the start policy is the
@@ -790,7 +839,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		let catalog = VideoConfig::new(hang::catalog::H264 {
 			inline: true,
@@ -800,7 +849,7 @@ mod tests {
 		});
 		let options = Options {
 			decoder: Config {
-				kind: Kind::Named(probe::BUFFERED_NAME.into()),
+				backend: Backend::Named(probe::BUFFERED_NAME.into()),
 				..Config::new()
 			},
 			..Options::new()
@@ -858,7 +907,7 @@ mod tests {
 		});
 		let options = Options {
 			decoder: Config {
-				kind: Kind::Named(probe::BUFFERED_NAME.into()),
+				backend: Backend::Named(probe::BUFFERED_NAME.into()),
 				..Config::new()
 			},
 			..Options::new()
@@ -894,7 +943,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		producer
 			.write(moq_mux::container::Frame {
@@ -914,7 +963,7 @@ mod tests {
 			level: 30,
 		});
 		let decoder = Config {
-			kind: Kind::Named(probe::NATIVE_NAME.into()),
+			backend: Backend::Named(probe::NATIVE_NAME.into()),
 			output: crate::Output::Cpu,
 			scale_hint: Some(crate::Size::new(160, 120)),
 			..Default::default()
@@ -979,7 +1028,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::BUFFERED_NAME.into()),
+					backend: Backend::Named(probe::BUFFERED_NAME.into()),
 					..Config::new()
 				},
 				delay: Delay {
@@ -991,7 +1040,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let write = |sequence, stamps: &[u64]| {
 			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
 			let frames: Vec<_> = stamps
@@ -1056,7 +1105,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		let mut written = Vec::new();
 		for index in 0..2u64 {
@@ -1086,7 +1135,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::BUFFERED_NAME.into()),
+					backend: Backend::Named(probe::BUFFERED_NAME.into()),
 					..Config::new()
 				},
 				..Options::new()
@@ -1140,7 +1189,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(decoder.into()),
+					backend: Backend::Named(decoder.into()),
 					..Config::new()
 				},
 				delay: Delay {
@@ -1153,7 +1202,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		let mut landed = std::collections::BTreeMap::new();
 		for (index, frame) in [0u64, 3, 1, 2].into_iter().enumerate() {
@@ -1194,7 +1243,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::HOLDING_NAME.into()),
+					backend: Backend::Named(probe::HOLDING_NAME.into()),
 					..Config::new()
 				},
 				delay: Delay {
@@ -1207,7 +1256,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		let frames: Vec<_> = (0..FRAMES)
 			.map(|index| moq_mux::container::Frame {
@@ -1244,7 +1293,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let picture = |micros: u64, payload: &'static [u8]| moq_mux::container::Frame {
 			timestamp: Timestamp::from_micros(micros).unwrap(),
@@ -1269,7 +1318,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::BUFFERED_NAME.into()),
+					backend: Backend::Named(probe::BUFFERED_NAME.into()),
 					..Config::new()
 				},
 				delay: Delay {
@@ -1290,7 +1339,7 @@ mod tests {
 					format!(
 						"gap {}+{}",
 						timestamp.as_micros().unwrap(),
-						duration.as_micros().unwrap()
+						duration.as_micros()
 					)
 				}
 				Some(Read::End { end }) => format!("end {}", end.as_micros().unwrap()),
@@ -1334,7 +1383,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
 		let picture = |micros: u64| moq_mux::container::Frame {
 			timestamp: Timestamp::from_micros(micros).unwrap(),
@@ -1361,7 +1410,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::FAILING_FLUSH_NAME.into()),
+					backend: Backend::Named(probe::FAILING_FLUSH_NAME.into()),
 					..Config::new()
 				},
 				delay: Delay {
@@ -1400,7 +1449,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::FAILING_FLUSH_NAME.into()),
+					backend: Backend::Named(probe::FAILING_FLUSH_NAME.into()),
 					..Config::new()
 				},
 				delay: Delay {
@@ -1412,7 +1461,7 @@ mod tests {
 		)
 		.await
 		.unwrap();
-		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let write = |sequence, stamps: &[u64]| {
 			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
 			let frames: Vec<_> = stamps
@@ -1468,7 +1517,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		let _finished = producer.finish().unwrap();
 
@@ -1484,7 +1533,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::BLOCKING_FLUSH_NAME.into()),
+					backend: Backend::Named(probe::BLOCKING_FLUSH_NAME.into()),
 					..Config::new()
 				},
 				..Options::new()
@@ -1523,7 +1572,7 @@ mod tests {
 	async fn the_track_ending_drains_the_decoder() {
 		const FRAMES: u64 = 5;
 		let config = EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let catalog = config.probe().await.expect("probe the software encoder");
@@ -1535,7 +1584,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 
 		let mut encoder = Encoder::new(&config).unwrap();
@@ -1547,7 +1596,7 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			let surface = crate::Surface::rgba(&rgba, crate::Size::new(320, 240)).unwrap();
-			let frame = crate::Frame::new(surface, moq_net::Timestamp::from_micros(index * 33_333).unwrap());
+			let frame = crate::Frame::new(moq_net::Timestamp::from_micros(index * 33_333).unwrap(), surface);
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				let before = Instant::now();
 				producer
@@ -1566,7 +1615,7 @@ mod tests {
 
 		let decode = Options {
 			decoder: Config {
-				kind: Kind::Named("vaapi".into()),
+				backend: Backend::Named("vaapi".into()),
 				..Config::new()
 			},
 			..Options::new()
@@ -1634,7 +1683,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::IMMEDIATE_NAME.into()),
+					backend: Backend::Named(probe::IMMEDIATE_NAME.into()),
 					..Config::new()
 				},
 				start: Start::Latest,
@@ -1671,7 +1720,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::REFUSING_NAME.into()),
+					backend: Backend::Named(probe::REFUSING_NAME.into()),
 					..Config::new()
 				},
 				..Options::new()
@@ -1696,7 +1745,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::IMMEDIATE_NAME.into()),
+					backend: Backend::Named(probe::IMMEDIATE_NAME.into()),
 					..Config::new()
 				},
 				delay: Delay {
@@ -1709,7 +1758,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		// A group's first frame is its keyframe, and a decoder that refused one drops the
 		// deltas behind it, so each access unit opens a group of its own.
 		let mut landed = Vec::new();
@@ -1759,7 +1808,7 @@ mod tests {
 			"video",
 			Options {
 				decoder: Config {
-					kind: Kind::Named(probe::HOLDING_NAME.into()),
+					backend: Backend::Named(probe::HOLDING_NAME.into()),
 					..Config::new()
 				},
 				delay: Delay {
@@ -1772,7 +1821,7 @@ mod tests {
 		.await
 		.unwrap();
 
-		let wire = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let wire = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut group = track.create_group(moq_net::group::Info { start: 0 }).unwrap();
 		for keyframe in [true, false] {
 			wire.write(

@@ -113,8 +113,8 @@ impl Rung {
 		Pipeline::new(self, session).await
 	}
 
-	fn container(&self) -> Result<moq_mux::catalog::hang::Container, Error> {
-		Ok(moq_mux::catalog::hang::Container::try_from(&self.config)?)
+	fn container(&self) -> Result<moq_mux::catalog::hang::Wire, Error> {
+		Ok(moq_mux::catalog::hang::Wire::try_from(&self.config)?)
 	}
 
 	/// An encoder producing this rung's rendition, scaling what it is fed to the
@@ -1041,7 +1041,7 @@ fn abandon(sequence: u64) -> Result<(), Error> {
 /// feed instead; see [`live`].)
 async fn transcode_group(
 	pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	source: &mut moq_net::group::Consumer,
 	mut output: Writing,
 	active: &crate::active::Guard,
@@ -1063,7 +1063,7 @@ async fn transcode_group(
 
 async fn transcode_group_inner(
 	mut pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	source: &mut moq_net::group::Consumer,
 	output: &mut moq_net::group::Producer,
 	active: &crate::active::Guard,
@@ -1339,8 +1339,14 @@ mod tests {
 			config,
 			scale: hang::container::TIMESCALE,
 			transcode: crate::Config {
-				encoder: moq_video::encode::Kind::Software,
-				decoder: moq_video::decode::Kind::Software,
+				encoder: crate::Encoder {
+					backend: moq_video::encode::Backend::Software,
+					..Default::default()
+				},
+				decoder: crate::Decoder {
+					backend: moq_video::decode::Backend::Software,
+					..Default::default()
+				},
 				..Default::default()
 			},
 			active,
@@ -1503,7 +1509,7 @@ mod tests {
 	fn write_frames(group: &mut moq_net::group::Producer, first: u64, count: u64) {
 		let mut encoder = moq_video::encode::Encoder::new(&{
 			let mut config = moq_video::encode::Config::new(320, 240, moq_video::FrameRate::new(30, 1).unwrap());
-			config.kind = moq_video::encode::Kind::Software;
+			config.backend = moq_video::encode::Backend::Software;
 			config
 		})
 		.unwrap();
@@ -1521,7 +1527,7 @@ mod tests {
 		for index in first..first + count {
 			let surface = moq_video::Surface::rgba(&gray, moq_video::Size::new(320, 240)).unwrap();
 			let timestamp = moq_net::Timestamp::from_micros(index * FRAME).unwrap();
-			encoder.encode(&moq_video::Frame::new(surface, timestamp)).unwrap();
+			encoder.encode(&moq_video::Frame::new(timestamp, surface)).unwrap();
 			write(&mut encoder);
 		}
 		encoder.flush().unwrap();
@@ -2138,13 +2144,13 @@ mod tests {
 		// The second frame cannot be expressed in the container's timescale, so it
 		// fails to write while the first is already on the group.
 		let good = moq_video::encode::Encoded::new(
-			Bytes::from_static(b"hello"),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			Bytes::from_static(b"hello"),
 			true,
 		);
 		let bad = moq_video::encode::Encoded::new(
-			Bytes::from_static(b"world"),
 			moq_net::Timestamp::from_secs(1 << 60).unwrap(),
+			Bytes::from_static(b"world"),
 			false,
 		);
 

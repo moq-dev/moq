@@ -168,7 +168,7 @@ memory type index, while DMA-BUF memory carries its DRM modifier and explicit
 plane offsets and row pitches, including producer padding.
 
 Set `encode::Config::input` to the image's device before opening or probing the
-encoder. `Kind::Auto` selects an importing backend on that device and refuses
+encoder. `Backend::Auto` selects an importing backend on that device and refuses
 unsupported devices without a CPU fallback. Feed each published image through
 `Surface::Vulkan`; NVENC privately imports it into CUDA, shares one full-size
 NV12 conversion per capture and color space, and scales each rendition on the

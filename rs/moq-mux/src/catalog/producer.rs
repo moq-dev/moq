@@ -1891,7 +1891,7 @@ mod test {
 		let mut late = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				None,
 			)
 			.unwrap();
@@ -2356,7 +2356,7 @@ mod test {
 		let info = catalog.track_info(hang::catalog::PRIORITY.audio);
 
 		let net = broadcast.create_track("audio0", info.clone()).unwrap();
-		let wire = crate::catalog::hang::Container::try_from(&config).unwrap();
+		let wire = crate::catalog::hang::Wire::try_from(&config).unwrap();
 		let err = catalog.audio(net, wire, config.clone()).err();
 		assert!(
 			matches!(err, Some(crate::Error::Moq(moq_net::Error::Unsupported))),
@@ -2366,7 +2366,7 @@ mod test {
 
 		config.container = Container::Raw;
 		let net = broadcast.create_track("audio0", info).unwrap();
-		let wire = crate::catalog::hang::Container::try_from(&config).unwrap();
+		let wire = crate::catalog::hang::Wire::try_from(&config).unwrap();
 		let _audio = catalog.audio(net, wire, config).unwrap();
 		assert_eq!(audio(&catalog), ["audio0"]);
 	}
@@ -2524,14 +2524,14 @@ mod test {
 		broadcast: &mut moq_net::broadcast::Producer,
 		catalog: &Producer,
 		starts: &[u64],
-	) -> crate::container::Producer<crate::catalog::hang::Container, VideoConfig> {
+	) -> crate::container::Producer<crate::catalog::hang::Wire, VideoConfig> {
 		let net = broadcast
 			.create_track("video0", catalog.track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let mut video = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				VideoConfig::new(hang::catalog::VideoCodec::VP8),
 			)
 			.unwrap();
@@ -2562,7 +2562,7 @@ mod test {
 			.with_interval(std::time::Duration::from_secs(4))
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				VideoConfig::new(hang::catalog::VideoCodec::VP8),
 			)
 			.unwrap();
@@ -2642,7 +2642,7 @@ mod test {
 		let _text = catalog
 			.text(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 				hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt),
 			)
 			.unwrap();
@@ -2713,7 +2713,7 @@ mod test {
 			let mut video = catalog
 				.video(
 					track,
-					crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+					crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 					VideoConfig::new(hang::catalog::VideoCodec::VP8),
 				)
 				.unwrap();
@@ -3340,7 +3340,7 @@ mod test {
 		let mut video = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				VideoConfig::new(hang::catalog::VideoCodec::VP8),
 			)
 			.unwrap();
@@ -3538,7 +3538,7 @@ mod test {
 		let mut video = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				None,
 			)
 			.unwrap();
@@ -3577,7 +3577,7 @@ mod test {
 		let mut audio = catalog
 			.audio(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Audio),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio),
 				None,
 			)
 			.unwrap();

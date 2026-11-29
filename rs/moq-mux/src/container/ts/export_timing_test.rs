@@ -20,7 +20,7 @@ use kio::clock::Instant;
 use moq_net::Timestamp;
 use mpeg2ts::ts::{ReadTsPacket, TsPacketReader, TsPayload};
 
-use crate::catalog::hang::Container as HangContainer;
+use crate::catalog::hang::Wire as HangWire;
 use crate::container::ts::Export;
 use crate::container::ts::export::PCR_INTERVAL;
 use crate::container::ts::stats::Export as Stats;
@@ -81,7 +81,7 @@ struct Live {
 	/// Whether the open group has stalled, and the stalled groups, kept open.
 	stalling: bool,
 	stalled: Vec<moq_net::group::Producer>,
-	audio: Producer<HangContainer>,
+	audio: Producer<HangWire>,
 	source: crate::Source,
 	/// Media time per unit of the receivers' clock: above 1 the source runs fast.
 	scale: f64,
@@ -162,7 +162,7 @@ impl Live {
 			.audio
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		let audio = Producer::new(track, HangContainer::legacy(crate::container::Kind::Audio));
+		let audio = Producer::new(track, HangWire::legacy(crate::container::Kind::Audio));
 
 		Self {
 			source: crate::source::announced(&consumer).await,
@@ -483,7 +483,7 @@ impl Live {
 
 /// Write one video frame to `group`.
 fn write_video(group: &mut moq_net::group::Producer, frame: Frame) {
-	HangContainer::legacy(crate::container::Kind::Video)
+	HangWire::legacy(crate::container::Kind::Video)
 		.write(group, &[frame])
 		.unwrap();
 }
@@ -1103,7 +1103,7 @@ async fn a_successor_settles_held_video_across_a_skip_or_restart() {
 				// A microsecond before the keyframe that resumes: group starts strictly increase.
 				let at = live.tick * VIDEO_US - 1;
 				let mut marker = live.video.append_group(Timestamp::from_micros(at).unwrap()).unwrap();
-				HangContainer::legacy(crate::container::Kind::Video)
+				HangWire::legacy(crate::container::Kind::Video)
 					.write(&mut marker, &[crate::container::test_util::raw_frame(at, b"", true)])
 					.unwrap();
 				marker.finish().unwrap();

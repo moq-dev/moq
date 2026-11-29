@@ -118,7 +118,7 @@ impl<F: Container> GroupConsumer<F> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::catalog::hang::Container as Hang;
+	use crate::catalog::hang::Wire as Hang;
 
 	/// A millisecond track: the frames written here carry timestamps. It sets no max age, so a
 	/// group finished whole stays readable after its span has passed.

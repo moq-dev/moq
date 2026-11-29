@@ -40,13 +40,13 @@ pub enum Read {
 	/// loss with [`Read::Frame`]s first, so the gap covers only the rest, and a shorter loss
 	/// reads as no gap at all. A loss across a declared [`Read::End`] is never concealed.
 	///
-	/// The span is an upper bound, in the scale of the frame that follows.
+	/// The span is an upper bound, and `timestamp` is in the scale of the frame that follows.
 	#[non_exhaustive]
 	Gap {
 		/// The furthest presentation point already read.
 		timestamp: moq_net::Timestamp,
 		/// How long until the next frame resumes.
-		duration: moq_net::Timestamp,
+		duration: Duration,
 	},
 	/// The publisher stopped its encoder: it paused, switched source, or finished.
 	///
@@ -153,7 +153,7 @@ impl Options {
 /// [`read`](Self::read) returns [`Read`] events carrying decoded samples and track boundaries.
 pub struct Consumer {
 	decoder: Decoder,
-	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	/// The subscription's preferences, for a priority change, until the track ends: holding them
 	/// past that would keep the publisher's demand the container released.
 	control: Option<moq_net::track::Control>,
@@ -315,7 +315,7 @@ impl Consumer {
 		// The catalog says how the track is framed, and it is not always the legacy
 		// wire: `moq import fmp4` publishes CMAF. Reading a moof+mdat fragment as a
 		// varint timestamp plus a payload decodes to garbage rather than failing.
-		let container = moq_mux::catalog::hang::Container::try_from(catalog)?;
+		let container = moq_mux::catalog::hang::Wire::try_from(catalog)?;
 		// The start reaches the playout delay plus the warmup back, while the container skips at
 		// the max delay alone.
 		let track = playout.consumer(track, container);
@@ -483,7 +483,7 @@ impl Consumer {
 				// Behind whatever the resampler held from before the loss.
 				Some(Encoded::Gap { timestamp, duration }) => {
 					self.started = true;
-					let resume = timestamp.checked_add(duration)?;
+					let resume = resume(timestamp, duration)?;
 					// Groups lost past a declared end were the fresh encoder's, so the packet
 					// after them still comes from it, and decodes as its first, unprimed: a wire
 					// before lite-07 names the run the publisher skipped across its silence a
@@ -505,7 +505,7 @@ impl Consumer {
 					}
 					self.ready.push_back(Read::Gap {
 						timestamp,
-						duration: resume.checked_sub(timestamp)?,
+						duration: resume.checked_sub(timestamp)?.try_into()?,
 					});
 					continue;
 				}
@@ -552,7 +552,7 @@ impl Consumer {
 					);
 					self.ready.push_back(Read::Gap {
 						timestamp: start,
-						duration: timestamp.checked_sub(start)?,
+						duration: timestamp.checked_sub(start)?.try_into()?,
 					});
 				}
 			}
@@ -1071,6 +1071,17 @@ fn discontinuous(expected: moq_net::Timestamp, timestamp: moq_net::Timestamp) ->
 	Ok(expected.as_scale(scale)?.abs_diff(timestamp.as_scale(scale)?) > tolerance)
 }
 
+/// Where a gap from `timestamp` lasting `duration` resumes, in the timestamp's scale.
+///
+/// The span came from whole ticks of that scale, truncated to nanoseconds, so rounding it up
+/// recovers them exactly for any scale no finer than a nanosecond.
+fn resume(timestamp: moq_net::Timestamp, duration: Duration) -> Result<moq_net::Timestamp, Error> {
+	let scale = timestamp.scale().ok_or(moq_net::TimeOverflow)?;
+	let ticks = (duration.as_nanos() * scale.as_u64() as u128).div_ceil(1_000_000_000);
+	let ticks = u64::try_from(ticks).map_err(|_| moq_net::TimeOverflow)?;
+	Ok(timestamp.checked_add(moq_net::Timestamp::new(ticks, scale)?)?)
+}
+
 /// The later of two timestamps on one timeline, `a` when they don't compare.
 fn later(a: moq_net::Timestamp, b: moq_net::Timestamp) -> moq_net::Timestamp {
 	if b > a { b } else { a }
@@ -1298,7 +1309,7 @@ mod tests {
 			let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, rate, 8);
 			let mut producer = moq_mux::container::Producer::new(
 				track,
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 			);
 			let mut consumer = Consumer::new(
 				&broadcast.consume(),
@@ -1373,7 +1384,7 @@ mod tests {
 		catalog.warmup = Some(Duration::from_millis(80));
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		// Joined mid-stream: the track's first packet needs no warmup.
 		producer.seek(1).unwrap();
@@ -1488,7 +1499,7 @@ mod tests {
 		let mut demand = track.demand();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut write = |packet: u64| {
 			producer
@@ -1573,7 +1584,7 @@ mod tests {
 		broadcast.announce().unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		// Joined mid-stream: the track's first packet needs no warmup.
 		producer.seek(1).unwrap();
@@ -1649,7 +1660,7 @@ mod tests {
 		catalog.warmup = Some(Duration::from_secs(3600));
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		producer.seek(1).unwrap();
 		let ceiling = moq_mux::container::DELAY_MAX.as_micros() as u64;
@@ -1744,7 +1755,7 @@ mod tests {
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track.clone(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		for (start, packets) in [(0, 5), (1_000_000, 6)] {
 			for packet in 0..packets {
@@ -1801,7 +1812,7 @@ mod tests {
 		catalog.warmup = Some(Duration::from_millis(80));
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		// Joined mid-stream: the track's first packet needs no warmup.
 		producer.seek(1).unwrap();
@@ -1856,7 +1867,7 @@ mod tests {
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		producer.seek(group).unwrap();
 		let pcm = vec![0.25f32; encoder.frame_size()];
@@ -1939,7 +1950,7 @@ mod tests {
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let frames = encoder.frame_size() as u64;
 		for packet in 0..20 {
@@ -1994,7 +2005,7 @@ mod tests {
 					Event::Frame(frame.timestamp.as_micros().unwrap(), pcm.len(), rms)
 				}
 				Read::Gap { timestamp, duration } => {
-					Event::Gap(timestamp.as_micros().unwrap(), duration.as_micros().unwrap())
+					Event::Gap(timestamp.as_micros().unwrap(), duration.as_micros())
 				}
 				Read::End { end } => Event::End(end.as_micros().unwrap()),
 			});
@@ -2145,7 +2156,7 @@ mod tests {
 		catalog.warmup = Some(Duration::from_millis(80));
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		for packet in 0..7 {
 			let payload = if packet == 0 {
@@ -2198,7 +2209,7 @@ mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 44_100, 1);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -2286,7 +2297,7 @@ mod tests {
 		for sample in samples {
 			data.extend_from_slice(&sample.to_le_bytes());
 		}
-		producer.write(&Frame::new(data.into(), Timestamp::ZERO)).unwrap();
+		producer.write(&Frame::new(Timestamp::ZERO, data.into())).unwrap();
 
 		let frame = next_frame(&mut consumer).await.unwrap().expect("decoded frame");
 		let samples = Format::F32.as_interleaved_f32(&frame.data, 2).unwrap();
@@ -2312,7 +2323,7 @@ mod tests {
 		let catalog = opus_catalog(moq_mux::codec::opus::Config::new(44_100, 1).with_pre_skip(312));
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", Options::new())
 			.await
@@ -2348,7 +2359,7 @@ mod tests {
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
 		let options = Options {
@@ -2381,7 +2392,7 @@ mod tests {
 				Read::Gap { timestamp, duration } => format!(
 					"gap {}+{}",
 					timestamp.as_micros().unwrap(),
-					duration.as_micros().unwrap()
+					duration.as_micros()
 				),
 				Read::End { end } => format!("end {}", end.as_micros().unwrap()),
 			});
@@ -2400,7 +2411,7 @@ mod tests {
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 44_100, 1);
 		let mut consumer = Consumer::new(
@@ -2478,7 +2489,7 @@ mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 44_100, 1);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		let mut consumer = Consumer::new(
@@ -2544,7 +2555,7 @@ mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 44_100, 1);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		let mut consumer = Consumer::new(
@@ -2618,7 +2629,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -2702,7 +2713,7 @@ mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, rate, 1);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -2764,7 +2775,7 @@ mod tests {
 		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&broadcast.consume(),
@@ -2943,7 +2954,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -3053,7 +3064,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -3156,7 +3167,7 @@ mod tests {
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let pcm = vec![0.25f32; encoder.frame_size()];
 		for epoch in 0..2u64 {
@@ -3238,7 +3249,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		let origin = Instant::now();
@@ -3372,7 +3383,7 @@ mod tests {
 		};
 		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", options).await.unwrap();
 
-		let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
 		let payload: Bytes = vec![0u8; 160 * size_of::<f32>()].into();
 		let start = kio::clock::now();
 		let mut series = Vec::new();
@@ -3484,7 +3495,7 @@ mod tests {
 		};
 		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", options).await.unwrap();
 
-		let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
 		let payload: Bytes = vec![0u8; 160 * size_of::<f32>()].into();
 		let start = kio::clock::now();
 		for &(at, sequence, media) in events {
@@ -3561,7 +3572,7 @@ mod tests {
 			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 			.unwrap();
 		route.announce().unwrap();
-		let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
 		let payload: Bytes = vec![0u8; 160 * size_of::<f32>()].into();
 		let write = |sequence: u64| {
 			let mut group = track.create_group(moq_net::group::Info { start: sequence }).unwrap();
@@ -3667,7 +3678,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", Options::new())
 			.await
@@ -3771,7 +3782,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -3829,7 +3840,7 @@ mod tests {
 		let subscriber = broadcast.consume();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 		let mut consumer = Consumer::new(
 			&subscriber,
@@ -3903,7 +3914,7 @@ mod tests {
 
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::loc(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::loc(moq_mux::container::Kind::Audio),
 		);
 		let max_delay = std::time::Duration::from_millis(250);
 		let mut consumer = Consumer::new(
@@ -3971,7 +3982,7 @@ mod tests {
 		// A CMAF track counts in its init's ticks.
 		let info = hang::container::track_info(hang::catalog::PRIORITY.audio).with_timescale(muxer.timescale());
 		let track = broadcast.create_track("audio", info).unwrap();
-		let container = moq_mux::catalog::hang::Container::try_from(&catalog).unwrap();
+		let container = moq_mux::catalog::hang::Wire::try_from(&catalog).unwrap();
 		let mut producer = moq_mux::container::Producer::new(track, container);
 
 		let mut consumer = Consumer::new(&subscriber, &catalog, "audio", Options::new())

@@ -7,7 +7,7 @@ use moq_net::Timestamp;
 /// A live single-track Legacy broadcast. All producers stay open, so an
 /// exporter sees a stream that has not ended.
 pub(crate) struct Live {
-	pub(crate) track: crate::container::Producer<crate::catalog::hang::Container>,
+	pub(crate) track: crate::container::Producer<crate::catalog::hang::Wire>,
 	pub(crate) catalog: crate::catalog::Producer,
 	consumer: moq_net::broadcast::Consumer,
 	broadcast: moq_net::broadcast::Producer,
@@ -45,7 +45,7 @@ impl Live {
 		} else {
 			crate::container::Kind::Audio
 		};
-		let format = crate::catalog::hang::Container::legacy(kind);
+		let format = crate::catalog::hang::Wire::legacy(kind);
 		Self {
 			track: crate::container::Producer::new(track, format),
 			catalog,
@@ -60,7 +60,7 @@ impl Live {
 		&mut self,
 		name: &str,
 		insert: impl FnOnce(&mut crate::catalog::Producer, String),
-	) -> crate::container::Producer<crate::catalog::hang::Container> {
+	) -> crate::container::Producer<crate::catalog::hang::Wire> {
 		let name = self.broadcast.unique_name(name);
 		let track = self
 			.broadcast
@@ -69,7 +69,7 @@ impl Live {
 		insert(&mut self.catalog, track.name().to_string());
 		crate::container::Producer::new(
 			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 		)
 	}
 
@@ -169,11 +169,11 @@ impl Metered {
 pub(crate) struct Moving {
 	pub(crate) catalog: crate::catalog::Producer,
 	/// `live`'s track `a`, the one the rendition starts on.
-	pub(crate) a: crate::container::Producer<crate::catalog::hang::Container>,
+	pub(crate) a: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// `live`'s track `b`.
-	pub(crate) b: crate::container::Producer<crate::catalog::hang::Container>,
+	pub(crate) b: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// `other`'s track `a`.
-	pub(crate) other: crate::container::Producer<crate::catalog::hang::Container>,
+	pub(crate) other: crate::container::Producer<crate::catalog::hang::Wire>,
 	origin: moq_net::origin::Producer,
 	_broadcasts: [moq_net::origin::Route; 2],
 }
@@ -192,7 +192,7 @@ impl Moving {
 		let track = |broadcast: &mut moq_net::broadcast::Producer, name: &str| {
 			let info = hang::container::track_info(hang::catalog::PRIORITY.video);
 			let track = broadcast.create_track(name, info).unwrap();
-			let wire = crate::catalog::hang::Container::legacy(crate::container::Kind::Video);
+			let wire = crate::catalog::hang::Wire::legacy(crate::container::Kind::Video);
 			crate::container::Producer::new(track, wire)
 		};
 		let mut moving = Self {
@@ -314,10 +314,10 @@ pub(crate) async fn published<E>(
 ) -> std::collections::BTreeMap<String, Vec<u128>> {
 	let mut containers = Vec::new();
 	for (name, config) in &catalog.video.renditions {
-		containers.push((name.clone(), crate::catalog::hang::Container::try_from(config).unwrap()));
+		containers.push((name.clone(), crate::catalog::hang::Wire::try_from(config).unwrap()));
 	}
 	for (name, config) in &catalog.audio.renditions {
-		containers.push((name.clone(), crate::catalog::hang::Container::try_from(config).unwrap()));
+		containers.push((name.clone(), crate::catalog::hang::Wire::try_from(config).unwrap()));
 	}
 
 	let mut out = std::collections::BTreeMap::new();

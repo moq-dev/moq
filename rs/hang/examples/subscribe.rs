@@ -131,7 +131,7 @@ async fn play(broadcast: moq_net::broadcast::Consumer) -> anyhow::Result<()> {
 		)
 		.await?;
 	let mut ordered =
-		moq_mux::container::Consumer::new(track_consumer, moq_mux::catalog::hang::Container::try_from(config)?);
+		moq_mux::container::Consumer::new(track_consumer, moq_mux::catalog::hang::Wire::try_from(config)?);
 
 	// Read frames in latency-bounded presentation order.
 	while let Some(read) = ordered.read().await? {

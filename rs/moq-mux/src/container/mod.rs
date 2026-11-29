@@ -7,7 +7,7 @@
 //! Each submodule implements one format. The wire-level ones implement
 //! the [`Container`] trait, so [`Producer<C>`] and [`Consumer<C>`] can
 //! be generic over the choice. The catalog announces a container per
-//! track; [`catalog::hang::Container`](crate::catalog::hang::Container)
+//! track; [`catalog::hang::Wire`](crate::catalog::hang::Wire)
 //! dispatches the right implementation at runtime.
 
 use bytes::Bytes;
@@ -68,13 +68,13 @@ pub enum Read {
 	/// evicted, or never arrived. A decoder resumes from here without the references or
 	/// state that media built. Joining mid-track is not a gap: nothing was read before it.
 	///
-	/// The span is an upper bound, in the scale of the item that follows.
+	/// The span is an upper bound, and `timestamp` is in the scale of the item that follows.
 	Gap {
 		/// The furthest presentation point already read. Without a per-frame duration this
 		/// is the last frame's timestamp, one frame early.
 		timestamp: moq_net::Timestamp,
 		/// How long until the next item resumes, so it also covers any declared pause.
-		duration: moq_net::Timestamp,
+		duration: std::time::Duration,
 	},
 	/// The publisher declared that its media stops at `end`: it paused, switched source, or
 	/// finished. Frames that follow from the same `group` are the stopped encoder's final

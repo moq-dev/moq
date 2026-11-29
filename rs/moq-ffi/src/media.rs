@@ -1035,7 +1035,7 @@ struct MediaProducer {
 
 /// An importer for a container, which may publish several tracks.
 struct ContainerProducer {
-	import: moq_mux::import::Container<Extra>,
+	import: moq_mux::import::Demuxer<Extra>,
 }
 
 /// A byte-stream importer for one codec track, where frame boundaries are inferred.
@@ -1217,7 +1217,7 @@ impl MoqMediaContainerProducer {
 			))
 		})?;
 		let native = moq_mux::import::ContainerInit::new(init.format.0, init.data).with_timebase(timebase);
-		let import = moq_mux::import::Container::new(target, reserved, &native).map_err(|err| MoqError::Codec {
+		let import = moq_mux::import::Demuxer::new(target, reserved, &native).map_err(|err| MoqError::Codec {
 			reason: format!("init failed: {err}"),
 		})?;
 
@@ -1630,9 +1630,9 @@ fn media_frame(mut frame: moq_mux::container::Frame) -> MoqMediaFrame {
 fn media_container(
 	container: MoqContainer,
 	kind: moq_mux::container::Kind,
-) -> Result<moq_mux::catalog::hang::Container, MoqError> {
+) -> Result<moq_mux::catalog::hang::Wire, MoqError> {
 	let container: hang::catalog::Container = container.try_into()?;
-	moq_mux::catalog::hang::Container::new(&container, kind).map_err(|e| MoqError::Codec {
+	moq_mux::catalog::hang::Wire::new(&container, kind).map_err(|e| MoqError::Codec {
 		reason: format!("invalid container: {e}"),
 	})
 }
@@ -1677,7 +1677,7 @@ impl From<moq_mux::container::Read> for MoqMediaRead {
 			},
 			moq_mux::container::Read::Gap { timestamp, duration } => Self::Gap {
 				timestamp: timestamp.into(),
-				duration: crate::ffi::gap(duration),
+				duration: crate::ffi::duration(duration),
 			},
 			moq_mux::container::Read::End { end, .. } => Self::End { end: end.into() },
 		}
@@ -1687,7 +1687,7 @@ impl From<moq_mux::container::Read> for MoqMediaRead {
 /// Reads encoded frames and the breaks between them from a live media track.
 #[derive(uniffi::Object)]
 pub struct MoqMediaTrackConsumer {
-	reads: Polled<moq_mux::container::Consumer<moq_mux::catalog::hang::Container>>,
+	reads: Polled<moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>>,
 }
 
 #[cfg(test)]
@@ -1763,7 +1763,7 @@ mod read_tests {
 		let mut media = reader.reads.take(|_| Ok(())).unwrap();
 		let write = |micros: u64| {
 			let mut group = track.create_group(micros.into()).unwrap();
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio)
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio)
 				.write(
 					&mut group,
 					&[moq_mux::container::Frame {
@@ -1799,7 +1799,7 @@ mod read_tests {
 		let track = broadcast
 			.create_track("encoded", hang::container::track_info(0))
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio);
+		let format = || moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio);
 		let reader = MoqMediaTrackConsumer::subscribe(
 			&MoqBroadcastConsumer::new(broadcast.consume()),
 			MoqMediaTrackConfig {
@@ -1900,13 +1900,13 @@ mod read_tests {
 #[derive(uniffi::Object)]
 pub struct MoqMediaGroupConsumer {
 	start: u64,
-	reads: Polled<moq_mux::container::GroupConsumer<moq_mux::catalog::hang::Container>>,
+	reads: Polled<moq_mux::container::GroupConsumer<moq_mux::catalog::hang::Wire>>,
 }
 
 impl MoqMediaGroupConsumer {
 	fn from_inner(
 		group: moq_net::group::Consumer,
-		container: moq_mux::catalog::hang::Container,
+		container: moq_mux::catalog::hang::Wire,
 		driver: crate::ffi::Background,
 	) -> Self {
 		let inner = moq_mux::container::GroupConsumer::new(group, container);
@@ -2292,10 +2292,10 @@ mod timebase_tests {
 					.video
 					.renditions
 					.into_iter()
-					.map(|(name, config)| (name, moq_mux::catalog::hang::Container::try_from(&config).unwrap()))
+					.map(|(name, config)| (name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap()))
 					.chain(
 						snapshot.audio.renditions.into_iter().map(|(name, config)| {
-							(name, moq_mux::catalog::hang::Container::try_from(&config).unwrap())
+							(name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap())
 						}),
 					);
 			for (name, container) in containers {

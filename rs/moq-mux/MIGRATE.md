@@ -101,7 +101,7 @@ Replace `update(&value)` and `update(Timed::from(&value).at(at))` with `update(&
 
 ### fMP4 decode errors are terminal
 
-After `container::fmp4::Import::decode` fails, later decodes, cuts, seeks and discontinuities return that error without reading input or changing tracks, including through `import::Container`.
+After `container::fmp4::Import::decode` fails, later decodes, cuts, seeks and discontinuities return that error without reading input or changing tracks, including through `import::Demuxer`.
 Replace the importer to resume instead of feeding it another box or segment. `finish()` still ends the tracks with the accepted media and does not reset the error.
 HLS replaces a refused importer immediately; transient fetch failures still keep their retry budget.
 

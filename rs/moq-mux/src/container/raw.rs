@@ -140,7 +140,7 @@ mod tests {
 	/// and the cues buffered in that group still flush with the ones that follow.
 	#[tokio::test]
 	async fn a_refused_empty_payload_leaves_the_group_and_buffer() {
-		type Hang = crate::catalog::hang::Container;
+		type Hang = crate::catalog::hang::Wire;
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("data", hang::container::track_info(0)).unwrap();
 		let consumer = broadcast.consume();

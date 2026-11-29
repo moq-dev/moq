@@ -126,7 +126,7 @@ pub struct Passthrough<E: super::Catalog = super::Ext> {
 	reservation: Option<crate::catalog::Reserved<E>>,
 	/// Shifts every object's PCR time onto the catalog clock, anchored by the first object.
 	shift: crate::catalog::Timebase<E>,
-	media: crate::container::Producer<crate::catalog::hang::Container>,
+	media: crate::container::Producer<crate::catalog::hang::Wire>,
 	/// The section as last written to the catalog, `None` before the first group.
 	section: Option<Section<E>>,
 
@@ -317,7 +317,7 @@ impl<E: super::Catalog> Passthrough<E> {
 		let track = broadcast.unique_track(".m2ts", catalog.track_info(hang::catalog::PRIORITY.video));
 		let media = catalog.media_raw(
 			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 		)?;
 		Ok(Self {
 			shift: catalog.timebase(),

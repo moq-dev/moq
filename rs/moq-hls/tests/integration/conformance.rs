@@ -70,7 +70,7 @@ async fn segments_match_their_manifests() {
 		moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default().with_catalog(seeded))
 			.expect("catalog");
 	let init = moq_mux::import::ContainerInit::new(moq_mux::import::ContainerFormat::Ts, Bytes::new());
-	let mut import = moq_mux::import::Container::new(broadcast, catalog.reserve(), &init).expect("import");
+	let mut import = moq_mux::import::Demuxer::new(broadcast, catalog.reserve(), &init).expect("import");
 
 	let mut config = moq_hls::export::Config::default();
 	config.window = WINDOW;

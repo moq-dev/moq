@@ -531,7 +531,7 @@ fn avcc_level(level: u8) -> Vec<u8> {
 type Keepalive = (
 	moq_net::broadcast::Producer,
 	crate::catalog::Producer,
-	Vec<crate::container::Finished<crate::catalog::hang::Container>>,
+	Vec<crate::container::Finished<crate::catalog::hang::Wire>>,
 );
 
 /// Build a broadcast with two H.264 video renditions plus one AAC audio rendition,
@@ -574,7 +574,7 @@ fn build_multitrack_broadcast() -> (moq_net::broadcast::Consumer, Vec<Vec<u8>>, 
 
 		let mut video = Producer::new(
 			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 		);
 		video
 			.write(crate::container::Frame {
@@ -601,7 +601,7 @@ fn build_multitrack_broadcast() -> (moq_net::broadcast::Consumer, Vec<Vec<u8>>, 
 		.insert(audio_track.name().to_string(), audio_config);
 	let mut audio = crate::container::Producer::new(
 		audio_track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	audio
 		.write(crate::container::Frame {
@@ -762,7 +762,7 @@ async fn export_without_multitrack_keeps_best_audio_rendition() {
 				.insert(track.name().to_string(), config);
 			let mut audio = Producer::new(
 				track,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 			);
 			audio
 				.write(crate::container::Frame {
@@ -903,7 +903,7 @@ async fn export_rebinds_to_a_better_rendition_before_the_header() {
 		.insert(small.name().to_string(), config);
 	let _small = Producer::new(
 		small,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 
 	let mut exporter = open_export(crate::source::announced(&consumer).await).await;
@@ -935,7 +935,7 @@ async fn export_rebinds_to_a_better_rendition_before_the_header() {
 		.insert(large.name().to_string(), config);
 	let mut large = Producer::new(
 		large,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	large
 		.write(crate::container::Frame {
@@ -1000,7 +1000,7 @@ async fn export_unbinds_a_rendition_disabled_before_the_header() {
 		.insert(small_name.clone(), config);
 	let mut small = Producer::new(
 		small,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 
 	// The large rendition starts disabled.
@@ -1026,7 +1026,7 @@ async fn export_unbinds_a_rendition_disabled_before_the_header() {
 		.insert(large_name.clone(), config);
 	let mut large = Producer::new(
 		large,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 
 	let mut exporter = open_export(crate::source::announced(&consumer).await).await;
@@ -1113,7 +1113,7 @@ async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
 		asc: &'static [u8],
 		sample_rate: u32,
 		bitrate: u64,
-	) -> Producer<crate::catalog::hang::Container> {
+	) -> Producer<crate::catalog::hang::Wire> {
 		let track = producer.create_track(name, timed()).unwrap();
 		let mut config = AudioConfig::new(AAC { profile: 2 }, sample_rate, 2);
 		config.container = Container::Legacy;
@@ -1127,7 +1127,7 @@ async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
 			.insert(track.name().to_string(), config);
 		Producer::new(
 			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 		)
 	}
 
@@ -1151,7 +1151,7 @@ async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
 		.insert(video.name().to_string(), config);
 	let _video = Producer::new(
 		video,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 
 	let mut exporter = open_export(crate::source::announced(&consumer).await).await;
@@ -1184,7 +1184,7 @@ async fn export_rebinds_to_a_better_audio_rendition_before_the_header() {
 		.insert(large.name().to_string(), config);
 	let _large = Producer::new(
 		large,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 
 	let header = kio::clock::timeout(Duration::from_millis(100), exporter.next())
@@ -1296,7 +1296,7 @@ async fn export_authors_dts_and_composition_time_for_reordered_avc() {
 
 	let mut video = crate::container::Producer::new(
 		video_track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	let video_frame = |timestamp_ms: u64, payload: &'static [u8], keyframe| crate::container::Frame {
 		timestamp: Timestamp::from_millis(timestamp_ms).unwrap(),
@@ -1313,7 +1313,7 @@ async fn export_authors_dts_and_composition_time_for_reordered_avc() {
 
 	let mut audio = crate::container::Producer::new(
 		audio_track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	audio
 		.write(crate::container::Frame {
@@ -1402,7 +1402,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]], open: bool) -> anyhow::
 	};
 	let mut video = crate::container::Producer::new(
 		video_track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	for stamps in groups {
 		for (index, &micros) in stamps.iter().enumerate() {
@@ -1420,7 +1420,7 @@ async fn export_declared(reorder: u8, groups: &[&[u64]], open: bool) -> anyhow::
 	}
 	let mut audio = crate::container::Producer::new(
 		audio_track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	audio.write(frame(20_000, &[0xde, 0xad], true)).unwrap();
 	let _finished = audio.finish().unwrap();
@@ -1547,7 +1547,7 @@ async fn a_reorder_declared_after_the_header_raises_the_shift() {
 	};
 	let mut video = crate::container::Producer::new(
 		video_track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	video.write(frame(0, true)).unwrap();
 
@@ -1696,7 +1696,7 @@ async fn a_track_leaving_the_catalog_is_read_to_its_end() {
 		catalog.audio.renditions.insert(audio_name.clone(), audio_config);
 	}
 
-	let legacy = || crate::catalog::hang::Container::legacy(crate::container::Kind::Data);
+	let legacy = || crate::catalog::hang::Wire::legacy(crate::container::Kind::Data);
 	let mut video = crate::container::Producer::new(video_track, legacy());
 	let mut audio = crate::container::Producer::new(audio_track, legacy());
 	let frame = |timestamp_ms: u64, payload: &'static [u8], keyframe| crate::container::Frame {
@@ -1774,7 +1774,7 @@ async fn a_failed_rendition_continues_on_its_replacement() {
 		audio_config.container = Container::Legacy;
 		audio_config.description = Some(Bytes::from_static(&ASC));
 
-		let legacy = || crate::catalog::hang::Container::legacy(crate::container::Kind::Data);
+		let legacy = || crate::catalog::hang::Wire::legacy(crate::container::Kind::Data);
 		let mut add = |name: &str, video: bool| {
 			let track = producer.create_track(producer.unique_name(name), timed()).unwrap();
 			let mut modify = catalog.modify(catalog.next_timestamp()).unwrap();
@@ -1876,7 +1876,7 @@ async fn a_replacement_declaring_reorder_raises_the_shift() {
 	audio_config.container = Container::Legacy;
 	audio_config.description = Some(Bytes::from_static(&ASC));
 
-	let legacy = || crate::catalog::hang::Container::legacy(crate::container::Kind::Data);
+	let legacy = || crate::catalog::hang::Wire::legacy(crate::container::Kind::Data);
 	let add_video =
 		|producer: &mut moq_net::broadcast::Producer, catalog: &mut crate::catalog::Producer, config: &VideoConfig| {
 			let track = producer.create_track(producer.unique_name(".avc1"), timed()).unwrap();
@@ -1971,7 +1971,7 @@ async fn a_continued_track_wakes_the_export() {
 			.insert(name.to_string(), config);
 		crate::container::Producer::new(
 			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 		)
 	};
 	// Named so the name order alone would bind the other one.
@@ -2030,7 +2030,7 @@ async fn a_track_failing_before_its_config_leaves_the_header_to_the_rest() {
 	let mut producer = moq_net::broadcast::Info::new().produce();
 	let consumer = producer.consume();
 	let mut catalog = crate::catalog::Producer::new(&mut producer, crate::catalog::Config::default()).unwrap();
-	let legacy = || crate::catalog::hang::Container::legacy(crate::container::Kind::Data);
+	let legacy = || crate::catalog::hang::Wire::legacy(crate::container::Kind::Data);
 
 	let video = producer.create_track(producer.unique_name(".avc3"), timed()).unwrap();
 	let mut config = VideoConfig::new(H264 {

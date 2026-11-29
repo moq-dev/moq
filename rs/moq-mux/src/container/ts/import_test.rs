@@ -94,7 +94,7 @@ async fn public_container_preserves_loc_for_ts() {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut media = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::loc(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::loc(crate::container::Kind::Data),
 	);
 	let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 		.await
@@ -266,7 +266,7 @@ async fn import_opus_frames() {
 		.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	let mut frames = Vec::new();
 	while let Ok(res) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read_frame()).await {
@@ -552,7 +552,7 @@ async fn survives_midstream_join() {
 		.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	let mut frames = Vec::new();
 	while let Ok(Ok(Some(frame))) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read_frame()).await
@@ -614,7 +614,7 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 		.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 	);
 	let mut cues = Vec::new();
 	while let Ok(Ok(Some(frame))) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read_frame()).await

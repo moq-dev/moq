@@ -176,8 +176,8 @@ struct Record {
 }
 
 enum Media {
-	Video(crate::container::Producer<crate::catalog::hang::Container, VideoConfig>),
-	Audio(crate::container::Producer<crate::catalog::hang::Container, AudioConfig>),
+	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
+	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
 }
 
 impl Media {
@@ -700,7 +700,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Build the media producer before publishing the rendition. It is fallible (its
 		// timeline track can collide), and a rendition published for a track we then fail
 		// to produce would be advertised to consumers but never served.
-		let wire = crate::catalog::hang::Container::new(
+		let wire = crate::catalog::hang::Wire::new(
 			&self.container,
 			match kind {
 				TrackKind::Video => crate::container::Kind::Video,
@@ -2345,7 +2345,7 @@ mod tests {
 				)]);
 				let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
 				let mut reader =
-					crate::container::Consumer::new(track, crate::catalog::hang::Container::try_from(config).unwrap());
+					crate::container::Consumer::new(track, crate::catalog::hang::Wire::try_from(config).unwrap());
 				let mut frames = 0;
 				while reader
 					.read_frame()

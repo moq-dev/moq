@@ -24,7 +24,7 @@
 //!   under this name instead of falling through to openh264. MediaCodec hands
 //!   back the device's preferred encoder, which is the hardware one wherever
 //!   there is one. The visible consequence is that
-//!   [`Kind::Hardware`](crate::encode::Kind::Hardware) cannot be enforced here:
+//!   [`Backend::Hardware`](crate::encode::Backend::Hardware) cannot be enforced here:
 //!   this backend sits in the hardware table and answers even where the device
 //!   has only a software encoder.
 //!
@@ -345,7 +345,7 @@ impl MediaCodec {
 				} else {
 					unit
 				};
-				self.ready.push_back(Encoded::new(payload, timestamp, keyframe));
+				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 
 			if flags & FLAG_END_OF_STREAM != 0 {
@@ -781,7 +781,7 @@ mod tests {
 
 		let size = config.size();
 		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-		let frame = Frame::new(crate::Surface::I420(i420), timestamp(0));
+		let frame = Frame::new(timestamp(0), crate::Surface::I420(i420));
 
 		// One frame into a codec that just started, so it lands before the codec may
 		// have handed out an input buffer, and it must not be dropped for that.
@@ -805,7 +805,7 @@ mod tests {
 		let mut run = |frames: std::ops::Range<u64>| {
 			let mut encoded = Vec::new();
 			for index in frames {
-				let frame = Frame::new(crate::Surface::I420(i420.clone()), timestamp(index * 33_333));
+				let frame = Frame::new(timestamp(index * 33_333), crate::Surface::I420(i420.clone()));
 				encoded.extend(backend.encode_all(&frame, index == 0).unwrap());
 			}
 			encoded.extend(backend.flush_all().unwrap());

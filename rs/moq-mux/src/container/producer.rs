@@ -56,7 +56,7 @@ fn moved(frame: &mut Frame, source: moq_net::Timestamp, at: moq_net::Timestamp) 
 /// A producer for media tracks that manages group boundaries.
 ///
 /// Generic over `C: Container` to support different container encodings
-/// (Legacy, CMAF, LOC). Use [`catalog::hang::Container`](crate::catalog::hang::Container)
+/// (Legacy, CMAF, LOC). Use [`catalog::hang::Wire`](crate::catalog::hang::Wire)
 /// to dispatch on the catalog at runtime.
 ///
 /// ## Group Management
@@ -230,7 +230,7 @@ impl Streamed {
 	}
 }
 
-impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Container, R> {
+impl<R: Clone + Send + 'static> Producer<crate::catalog::hang::Wire, R> {
 	/// Open a `frame` of `size` payload bytes, written through the returned [`Streamed`] as they
 	/// arrive, for a source that learns a frame's size before its bytes. The frame's own payload
 	/// is ignored.
@@ -337,10 +337,10 @@ trait Rendition<R>: Send {
 	fn supply_bitrate(&mut self, bitrate: u64) -> crate::Result<()>;
 	fn fresh(
 		&self,
-		container: crate::catalog::hang::Container,
+		container: crate::catalog::hang::Wire,
 		info: moq_net::track::Info,
 		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Container, R>>;
+	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>>;
 }
 
 impl<E, R> Rendition<R> for crate::catalog::tracks::Rendition<E, R>
@@ -354,10 +354,10 @@ where
 
 	fn fresh(
 		&self,
-		container: crate::catalog::hang::Container,
+		container: crate::catalog::hang::Wire,
 		info: moq_net::track::Info,
 		interval: Option<std::time::Duration>,
-	) -> crate::Result<Producer<crate::catalog::hang::Container, R>> {
+	) -> crate::Result<Producer<crate::catalog::hang::Wire, R>> {
 		self.fresh(container, info, interval)
 	}
 
@@ -540,7 +540,7 @@ where
 	}
 }
 
-impl Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig> {
+impl Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig> {
 	/// Publish a decoder change under a fresh raw track name.
 	pub(crate) fn reconfigure(&mut self, config: hang::catalog::VideoConfig) -> crate::Result<()> {
 		let rendition = self.rendition.as_ref().ok_or(crate::Error::NotPublished)?;
@@ -552,7 +552,7 @@ impl Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig> {
 		if previous.same_identity(&config) {
 			return self.set(config);
 		}
-		let container = crate::catalog::hang::Container::try_from(&config)?;
+		let container = crate::catalog::hang::Wire::try_from(&config)?;
 		let interval = self.member.as_ref().and_then(|member| member.interval());
 		let mut next = rendition.fresh(container, self.inner.info().clone(), interval)?;
 		next.buffer_duration = self.buffer_duration;
@@ -625,7 +625,7 @@ where
 	///
 	/// A [decode-order](super::Container::decode_order) container measures it from each frame's
 	/// [`decode`](Frame::decode) time; for the others, a caller that demuxed one supplies it.
-	pub fn reorder(&mut self, delay: moq_net::Timestamp) {
+	pub fn reorder(&mut self, delay: std::time::Duration) {
 		self.estimator.reorder(delay);
 	}
 
@@ -996,6 +996,7 @@ where
 		self.reordered |= self.presented.is_some_and(|previous| presentation < previous);
 		self.presented = Some(presentation);
 		if let Ok(delay) = presentation.checked_sub(decode)
+			&& let Ok(delay) = std::time::Duration::try_from(delay)
 			&& !delay.is_zero()
 		{
 			self.estimator.reorder(delay);
@@ -1550,7 +1551,7 @@ where
 /// and a catalog rendition it owns leaves the catalog.
 ///
 /// ```compile_fail,E0599
-/// # fn cannot_write(track: moq_mux::container::Finished<moq_mux::catalog::hang::Container>) {
+/// # fn cannot_write(track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire>) {
 /// track.discontinuity().unwrap();
 /// # }
 /// ```
@@ -1608,7 +1609,7 @@ impl<C: Container, R> std::ops::Deref for Producer<C, R> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::catalog::hang::Container;
+	use crate::catalog::hang::Wire;
 	use moq_net::Timestamp;
 
 	/// Mint a standalone track for tests via a throwaway broadcast, since tracks are
@@ -1665,7 +1666,7 @@ mod tests {
 	#[tokio::test]
 	async fn writes_measure_bitrate_without_inventing_jitter() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		// 25ms frames of 5 kB, a keyframe every 10, over more than the bitrate window.
 		for i in 0..80u64 {
@@ -1685,12 +1686,12 @@ mod tests {
 	fn a_streamed_reordered_frame_is_raised_or_refused() {
 		use crate::container::Kind;
 		for (container, raised) in [
-			(Container::legacy(Kind::Video), true),
-			(Container::raw(Kind::Video), false),
+			(Wire::legacy(Kind::Video), true),
+			(Wire::raw(Kind::Video), false),
 		] {
 			let track = track_producer("video", hang::container::track_info(hang::catalog::PRIORITY.video));
 			let mut producer = Producer::new(track, container);
-			let stream = |producer: &mut Producer<Container>, at: u64, keyframe: bool| {
+			let stream = |producer: &mut Producer<Wire>, at: u64, keyframe: bool| {
 				let mut streamed = producer.open(frame(at, keyframe), 2)?;
 				streamed.write(&[0xDE, 0xAD])?;
 				producer.commit(streamed)
@@ -1704,7 +1705,7 @@ mod tests {
 		}
 	}
 
-	type Rendition = Producer<Container, hang::catalog::VideoConfig>;
+	type Rendition = Producer<Wire, hang::catalog::VideoConfig>;
 
 	/// Video renditions sharing one catalog, each opened with a keyframe at 0.
 	fn renditions(names: &[&str]) -> (moq_net::broadcast::Producer, crate::catalog::Producer, Vec<Rendition>) {
@@ -1717,7 +1718,7 @@ mod tests {
 				.unwrap();
 			let config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
 			let mut track = catalog
-				.video(net, Container::legacy(crate::container::Kind::Video), config)
+				.video(net, Wire::legacy(crate::container::Kind::Video), config)
 				.unwrap();
 			track.write(frame(0, true)).unwrap();
 			tracks.push(track);
@@ -1758,7 +1759,7 @@ mod tests {
 			config.coded_height = Some(360);
 			slow.reconfigure(config.clone()).unwrap();
 			let name = slow.name().to_string();
-			tracks[1].reorder(Timestamp::from_millis(100).unwrap());
+			tracks[1].reorder(std::time::Duration::from_millis(100));
 			for i in 1..40u64 {
 				tracks[0].write(frame(i * 40_000 + 200_000, true)).unwrap();
 				tracks[1].write(frame(i * 40_000, true)).unwrap();
@@ -1868,7 +1869,7 @@ mod tests {
 	async fn a_passthrough_producer_ratchets_its_bandwidth_claim() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let _sub = track.subscribe(None);
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data))
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data))
 			.with_bandwidth(moq_net::bandwidth::Allocator::unlimited());
 
 		producer.write(sized_frame(0, true, 100_000)).unwrap();
@@ -1927,7 +1928,7 @@ mod tests {
 		let (_passthrough_broadcast, passthrough) = video_track();
 		let _passthrough_sub = passthrough.subscribe(None);
 		let mut producer =
-			Producer::new(passthrough, Container::legacy(crate::container::Kind::Data)).with_bandwidth(allocator);
+			Producer::new(passthrough, Wire::legacy(crate::container::Kind::Data)).with_bandwidth(allocator);
 
 		producer.write(sized_frame(0, true, 100_000)).unwrap();
 		producer.write(sized_frame(500_000, false, 100_000)).unwrap();
@@ -1951,7 +1952,7 @@ mod tests {
 	#[tokio::test]
 	async fn per_frame_groups_still_measure_bitrate() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		// 40ms packets of 5 kB: 1 Mbps.
 		for i in 0..40u64 {
@@ -1968,7 +1969,7 @@ mod tests {
 	#[tokio::test]
 	async fn unbounded_data_cuts_measure_to_the_next_item() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		// 250 bytes every 40 ms, 50 kbps: first as two items 10 ms apart, then one item at a time.
 		producer.write(sized_frame(0, true, 125)).unwrap();
@@ -1993,7 +1994,7 @@ mod tests {
 	#[tokio::test]
 	async fn seeks_measure_the_last_frame() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 		for group in 0..40u64 {
 			// Five 20 ms packets of 250 bytes (100 kbps), then a seek 100 ms past their end.
 			let start = group * 200_000;
@@ -2008,7 +2009,7 @@ mod tests {
 	#[tokio::test]
 	async fn grouped_unbounded_cuts_measure_the_last_frame() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 		for i in 0..200u64 {
 			// 20 ms packets of 250 bytes: 100 kbps.
 			producer.write(sized_frame(i * 20_000, i % 5 == 0, 250)).unwrap();
@@ -2024,7 +2025,7 @@ mod tests {
 	#[tokio::test]
 	async fn discontinuity_is_not_measured_across() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.write(sized_frame(0, true, 5_000)).unwrap();
 		producer.discontinuity().unwrap();
@@ -2090,16 +2091,16 @@ mod tests {
 				.any(|f| f.timestamp.as_micros().unwrap() == self.0 as u128)
 			{
 				true => Err(moq_net::Error::FrameTooLarge.into()),
-				false => Container::legacy(crate::container::Kind::Video).write(group, frames),
+				false => Wire::legacy(crate::container::Kind::Video).write(group, frames),
 			}
 		}
 
 		fn decode(&self, frame: moq_net::frame::Frame) -> Result<Vec<Frame>, Self::Error> {
-			Container::legacy(crate::container::Kind::Video).decode(frame)
+			Wire::legacy(crate::container::Kind::Video).decode(frame)
 		}
 
 		fn end(&self, frame: &Frame) -> Option<Timestamp> {
-			Container::legacy(crate::container::Kind::Video).end(frame)
+			Wire::legacy(crate::container::Kind::Video).end(frame)
 		}
 
 		fn kind(&self) -> Kind {
@@ -2111,7 +2112,7 @@ mod tests {
 			group: &mut moq_net::group::Producer,
 			end: Option<Timestamp>,
 		) -> Result<(), Self::Error> {
-			Container::legacy(crate::container::Kind::Video).finish_group(group, end)
+			Wire::legacy(crate::container::Kind::Video).finish_group(group, end)
 		}
 	}
 
@@ -2133,13 +2134,13 @@ mod tests {
 	#[tokio::test]
 	async fn reorder_raises_the_measured_jitter() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(16_000, false)).unwrap();
 		assert_eq!(producer.estimate().jitter, None, "PTS spacing alone is not flush delay");
 
-		producer.reorder(Timestamp::from_micros(48_000).unwrap());
+		producer.reorder(std::time::Duration::from_millis(48));
 		assert_eq!(
 			producer.estimate().jitter,
 			Some(std::time::Duration::from_millis(48)),
@@ -2181,7 +2182,7 @@ mod tests {
 					},
 				)]),
 			);
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(10_000, false)).unwrap();
@@ -2208,7 +2209,7 @@ mod tests {
 	#[test]
 	fn discontinuity_moves_the_live_edge_off_stale_content() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		let stale = producer.track().largest().map(|largest| largest.group);
@@ -2227,7 +2228,7 @@ mod tests {
 		for (end, marker) in [(Some(25_000), 25_000), (None, 20_000)] {
 			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+			let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 
 			producer.write(frame(0, true)).unwrap();
 			assert_eq!(producer.live_edge(), None, "no group has ended yet");
@@ -2253,7 +2254,7 @@ mod tests {
 	async fn keyframe_closes_group_immediately() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.write(frame(0, true)).unwrap(); // first frame must be a keyframe
 		producer.write(frame(10_000, false)).unwrap();
@@ -2272,7 +2273,7 @@ mod tests {
 	async fn needs_keyframe_drives_audio_grouping() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		// Drive grouping off `needs_keyframe`, as the audio importers do: the first frame of each
 		// group is a keyframe, the rest are not, so they accumulate into ONE group...
@@ -2312,7 +2313,7 @@ mod tests {
 	async fn cut_writes_a_duration_marker_at_the_callers_bound() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(10_000, false)).unwrap();
@@ -2333,7 +2334,7 @@ mod tests {
 	async fn audio_cut_writes_no_duration_marker() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(20_000, false)).unwrap();
@@ -2363,7 +2364,7 @@ mod tests {
 	async fn loc_cut_writes_a_duration_marker_at_the_callers_bound() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::loc(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::loc(crate::container::Kind::Video));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(10_000, false)).unwrap();
@@ -2384,7 +2385,7 @@ mod tests {
 	async fn loc_audio_writes_no_duration_marker() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::loc(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::loc(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(20_000, false)).unwrap();
@@ -2405,7 +2406,7 @@ mod tests {
 	async fn loc_data_writes_no_duration_marker() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::loc(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::loc(crate::container::Kind::Data));
 
 		producer.write(frame(0, true)).unwrap();
 		producer
@@ -2425,7 +2426,7 @@ mod tests {
 	async fn cut_closes_immediately() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(10_000, false)).unwrap();
@@ -2442,7 +2443,7 @@ mod tests {
 	#[test]
 	fn first_frame_must_be_keyframe() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		let err = producer.write(frame(0, false)).unwrap_err();
 		assert!(matches!(err, crate::Error::MissingKeyframe(_)));
@@ -2464,7 +2465,7 @@ mod tests {
 	async fn seek_uses_explicit_start() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.write(frame(0, true)).unwrap(); // start 0
 		producer.seek(42).unwrap();
@@ -2481,7 +2482,7 @@ mod tests {
 		for frames in [&[0][..], &[0, 20_000, 40_000, 60_000, 80_000]] {
 			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+			let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 			producer.seek(1_000_000).unwrap();
 			for (i, &timestamp) in frames.iter().enumerate() {
@@ -2501,7 +2502,7 @@ mod tests {
 	async fn cut_at_the_source_end_below_a_moved_keyframe() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		for timestamp in [0, 20_000, 40_000, 60_000, 80_000] {
 			producer.write(frame(timestamp, true)).unwrap();
@@ -2526,7 +2527,7 @@ mod tests {
 	#[tokio::test]
 	async fn cut_below_a_later_frame_of_a_moved_group() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.cut(Some(Timestamp::from_micros(40_000).unwrap())).unwrap();
@@ -2561,7 +2562,7 @@ mod tests {
 	async fn seek_clears_pending_after_use() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Data));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Data));
 
 		producer.seek(5).unwrap();
 		producer.write(frame(0, true)).unwrap(); // start 5
@@ -2577,7 +2578,7 @@ mod tests {
 	async fn discontinuity_after_a_seek_takes_its_start() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 
 		producer.write(frame(0, true)).unwrap();
 		producer.seek(100_000).unwrap();
@@ -2743,7 +2744,7 @@ mod tests {
 	async fn duration_marker_uses_cadence_not_batching_delay() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.burst(std::time::Duration::from_secs(1)).unwrap();
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(20_000, false)).unwrap();
@@ -2756,7 +2757,7 @@ mod tests {
 	async fn reordered_group_does_not_mark_the_decode_tail_with_the_presentation_end() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		for (index, timestamp) in [0, 120_000, 40_000, 80_000].into_iter().enumerate() {
 			producer.write(frame(timestamp, index == 0)).unwrap();
 		}
@@ -2777,7 +2778,7 @@ mod tests {
 	async fn duration_marker_follows_a_slower_cadence() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		for (index, timestamp) in [0, 16_000, 32_000, 65_000, 98_000].into_iter().enumerate() {
 			producer.write(frame(timestamp, index == 0)).unwrap();
 		}
@@ -2789,7 +2790,7 @@ mod tests {
 	async fn an_unknown_tail_at_the_previous_endpoint_uses_current_cadence() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		let mut first = frame(0, true);
 		first.duration = Some(Timestamp::from_micros(40_000).unwrap());
 		producer.write(first).unwrap();
@@ -2802,7 +2803,7 @@ mod tests {
 	async fn backwards_cut_is_rejected_before_flushing_or_closing() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let mut consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video))
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video))
 			.with_buffer(std::time::Duration::from_secs(1));
 		producer.write(frame(20_000, true)).unwrap();
 		let mut group = consumer.recv_group().await.unwrap().unwrap();
@@ -2831,7 +2832,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_rewound_keyframe_is_refused() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(20_000, true)).unwrap();
 		producer.write(frame(30_000, false)).unwrap();
 		let err = producer.write(frame(0, true)).unwrap_err();
@@ -2858,7 +2859,7 @@ mod tests {
 	async fn a_keyframe_overlapping_the_open_group_continues_it() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(133_000, false)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
@@ -2879,7 +2880,7 @@ mod tests {
 	async fn a_leading_picture_at_or_before_the_previous_group_is_dropped() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
 		producer.write(frame(133_000, false)).unwrap();
@@ -2901,7 +2902,7 @@ mod tests {
 	async fn a_keyframe_overlapping_a_closed_group_is_dropped() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(133_000, false)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
@@ -2923,7 +2924,7 @@ mod tests {
 	async fn a_keyframe_at_the_previous_group_start_continues_it() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(120_000, true)).unwrap();
@@ -2935,7 +2936,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_frame_below_the_previous_group_start_is_refused() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(133_000, false)).unwrap();
 		producer.write(frame(200_000, true)).unwrap();
@@ -2947,7 +2948,7 @@ mod tests {
 	async fn b_frames_within_a_group_are_accepted() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		for (index, timestamp) in [0, 66_000, 33_000].into_iter().enumerate() {
 			producer.write(frame(timestamp, index == 0)).unwrap();
 		}
@@ -2960,7 +2961,7 @@ mod tests {
 	async fn open_gop_leading_pictures_above_the_previous_group_are_accepted() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(33_000, false)).unwrap();
 		producer.write(frame(66_000, true)).unwrap();
@@ -2998,7 +2999,7 @@ mod tests {
 			.run(&stream, |frames| {
 				let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 				let mut consumer = track.subscribe(replay());
-				let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+				let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 				let mut accepted = Vec::new();
 				for (index, (offset, keyframe, cut)) in frames.into_iter().enumerate() {
 					if cut {
@@ -3088,7 +3089,7 @@ mod tests {
 	async fn duration_marker_resets_after_discontinuity() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(1_000_000, true)).unwrap();
 		producer.write(frame(1_010_000, false)).unwrap();
 		producer.discontinuity().unwrap();
@@ -3106,7 +3107,7 @@ mod tests {
 	async fn a_prompt_resume_after_a_discontinuity_is_not_a_rewind() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let subscriber = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(1_000_000, true)).unwrap();
 		producer.write(frame(1_040_000, false)).unwrap();
 		producer.discontinuity().unwrap();
@@ -3115,7 +3116,7 @@ mod tests {
 		let _finished = producer.finish().unwrap();
 
 		let mut consumer =
-			crate::container::Consumer::new(subscriber, Container::legacy(crate::container::Kind::Video));
+			crate::container::Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Video));
 		let mut timestamps = Vec::new();
 		while let Some(frame) = consumer.read_frame().await.unwrap() {
 			timestamps.push(frame.timestamp.as_micros().unwrap());
@@ -3172,7 +3173,7 @@ mod tests {
 		for (end, at) in [(Some(25_000), 25_000), (None, 20_000)] {
 			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+			let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 			producer.write(frame(0, true)).unwrap();
 			producer.write(frame(10_000, false)).unwrap();
 			producer.cut(end.map(|us| Timestamp::from_micros(us).unwrap())).unwrap();
@@ -3218,7 +3219,7 @@ mod tests {
 		for (kind, timestamps, below, end) in cases {
 			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::legacy(kind));
+			let mut producer = Producer::new(track, Wire::legacy(kind));
 			for (index, timestamp) in timestamps.iter().enumerate() {
 				producer.write(frame(*timestamp, index == 0)).unwrap();
 			}
@@ -3248,7 +3249,7 @@ mod tests {
 	async fn a_keyframe_below_an_estimated_end_starts_at_it() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
 		producer.cut(None).unwrap();
@@ -3285,7 +3286,7 @@ mod tests {
 		] {
 			let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.audio));
 			let consumer = track.subscribe(replay());
-			let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Audio));
+			let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Audio));
 			for i in 0..6 {
 				let frame = Frame {
 					duration: Some(Timestamp::from_micros(duration).unwrap()),
@@ -3309,7 +3310,7 @@ mod tests {
 	async fn a_frame_at_a_moved_keyframes_timestamp_moves_with_it() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
 		producer.cut(None).unwrap();
@@ -3333,7 +3334,7 @@ mod tests {
 	async fn a_seek_inside_what_the_track_holds_starts_past_it() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(66_000, false)).unwrap();
 		// The group ends whole one 66ms frame past its last, at 132ms, which holds the seek.
@@ -3360,7 +3361,7 @@ mod tests {
 	async fn a_seek_moved_past_a_span_takes_its_keyframe_along() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(66_000, false)).unwrap();
 		// The group ends whole at 132ms, past the seek and the keyframe after it.
@@ -3389,7 +3390,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_seek_below_the_latest_start_refuses_an_overlapping_keyframe() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(100_000, true)).unwrap();
 		producer.write(frame(166_000, false)).unwrap();
 		producer.seek(90_000).unwrap();
@@ -3439,7 +3440,7 @@ mod tests {
 	async fn a_frame_published_below_a_moved_keyframe_reorders_its_group() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(100_000, false)).unwrap();
 		producer.cut(Some(Timestamp::from_micros(232_000).unwrap())).unwrap();
@@ -3459,7 +3460,7 @@ mod tests {
 	async fn a_seek_caps_the_estimated_end_at_its_start() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		producer.write(frame(0, true)).unwrap();
 		producer.write(frame(66_000, false)).unwrap();
 		// One 66ms frame past the last is 132ms, past the seek.
@@ -3485,7 +3486,7 @@ mod tests {
 	async fn open_gop_spans_hold_no_other_start() {
 		let track = track_producer("test", hang::container::track_info(hang::catalog::PRIORITY.video));
 		let consumer = track.subscribe(replay());
-		let mut producer = Producer::new(track, Container::legacy(crate::container::Kind::Video));
+		let mut producer = Producer::new(track, Wire::legacy(crate::container::Kind::Video));
 		// Decode order, in milliseconds: each keyframe's leading pictures reference the P-frame
 		// before it.
 		let decode_order = [

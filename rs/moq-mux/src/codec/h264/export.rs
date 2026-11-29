@@ -146,8 +146,8 @@ mod tests {
 			keyframe: false, // Legacy wire format drops this; Consumer reconstructs.
 			duration: None,
 		};
-		<crate::catalog::hang::Container as crate::container::Container>::write(
-			&crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		<crate::catalog::hang::Wire as crate::container::Container>::write(
+			&crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 			group,
 			&[frame],
 		)

@@ -114,7 +114,7 @@ impl MoqVideoCodec {
 /// VAAPI, which dlopen their driver at runtime and drop out of `Auto` when it is
 /// absent.
 #[derive(Clone, uniffi::Enum)]
-pub enum MoqVideoEncoderKind {
+pub enum MoqVideoEncoderBackend {
 	/// Prefer a platform hardware encoder, falling back to software with a logged
 	/// warning that names why each hardware one was skipped.
 	Auto,
@@ -136,13 +136,13 @@ pub enum MoqVideoEncoderKind {
 	},
 }
 
-impl From<MoqVideoEncoderKind> for moq_video::encode::Kind {
-	fn from(k: MoqVideoEncoderKind) -> Self {
-		match k {
-			MoqVideoEncoderKind::Auto => Self::Auto,
-			MoqVideoEncoderKind::Hardware => Self::Hardware,
-			MoqVideoEncoderKind::Software => Self::Software,
-			MoqVideoEncoderKind::Named { name } => Self::Named(name),
+impl From<MoqVideoEncoderBackend> for moq_video::encode::Backend {
+	fn from(backend: MoqVideoEncoderBackend) -> Self {
+		match backend {
+			MoqVideoEncoderBackend::Auto => Self::Auto,
+			MoqVideoEncoderBackend::Hardware => Self::Hardware,
+			MoqVideoEncoderBackend::Software => Self::Software,
+			MoqVideoEncoderBackend::Named { name } => Self::Named(name),
 		}
 	}
 }
@@ -197,8 +197,8 @@ pub struct MoqVideoEncoderOutput {
 	#[uniffi(default = None)]
 	pub join: Option<std::time::Duration>,
 	/// Encoder implementation preference. Pass
-	/// [`MoqVideoEncoderKind::Auto`] unless you need a specific backend.
-	pub kind: MoqVideoEncoderKind,
+	/// [`MoqVideoEncoderBackend::Auto`] unless you need a specific backend.
+	pub backend: MoqVideoEncoderBackend,
 }
 
 /// Input, codec settings, and publication ownership for a video producer.
@@ -266,7 +266,7 @@ fn video_encoder_config(
 	let framerate = input.framerate.try_into()?;
 	let mut config = moq_video::encode::Config::new(input.width, input.height, framerate);
 	config.codec = output.codec.inner;
-	config.kind = output.kind.clone().into();
+	config.backend = output.backend.clone().into();
 	config.bitrate = output.bitrate.map(moq_net::bandwidth::Rate::from_bps);
 	if let Some(join) = output.join {
 		config.join = join;
@@ -303,7 +303,7 @@ impl MoqVideoEncoder {
 	/// Submit one raw picture, whose access units `receive` returns.
 	pub fn encode(&self, frame: MoqVideoFrame) -> Result<(), MoqError> {
 		let surface = self.format.surface(self.size, frame.data)?;
-		let frame = moq_video::Frame::new(surface, frame.timestamp.try_into()?);
+		let frame = moq_video::Frame::new(frame.timestamp.try_into()?, surface);
 		let mut guard = self.inner.lock().map_err(|_| panic_error())?;
 		block_on(guard.encode(frame))?;
 		Ok(())
@@ -450,7 +450,7 @@ impl MoqVideoProducer {
 		// A buffer that isn't one picture at the configured size is rejected here,
 		// by the surface constructors, rather than reinterpreted.
 		let surface = self.format.surface(self.size, frame.data)?;
-		let frame = moq_video::Frame::new(surface, frame.timestamp.try_into()?);
+		let frame = moq_video::Frame::new(frame.timestamp.try_into()?, surface);
 		self.with(|producer| Ok(block_on(producer.write(frame))?))
 	}
 
@@ -774,18 +774,22 @@ pub enum MoqVideoRead {
 	},
 }
 
-impl From<moq_video::decode::Read> for MoqVideoRead {
-	fn from(read: moq_video::decode::Read) -> Self {
-		match read {
+impl MoqVideoRead {
+	/// The binding's read for `read`, or `None` for a kind this binding predates.
+	fn new(read: moq_video::decode::Read) -> Option<Self> {
+		Some(match read {
 			moq_video::decode::Read::Frame(frame) => Self::Frame {
 				frame: Arc::new(MoqVideoDecodedFrame { frame }),
 			},
-			moq_video::decode::Read::Gap { timestamp, duration } => Self::Gap {
+			moq_video::decode::Read::Gap {
+				timestamp, duration, ..
+			} => Self::Gap {
 				timestamp: timestamp.into(),
-				duration: crate::ffi::gap(duration),
+				duration: crate::ffi::duration(duration),
 			},
-			moq_video::decode::Read::End { end } => Self::End { end: end.into() },
-		}
+			moq_video::decode::Read::End { end, .. } => Self::End { end: end.into() },
+			_ => return None,
+		})
 	}
 }
 
@@ -795,7 +799,15 @@ struct VideoConsumerInner {
 
 impl VideoConsumerInner {
 	async fn next(&mut self) -> Result<Option<MoqVideoRead>, MoqError> {
-		Ok(self.consumer.read().await?.map(MoqVideoRead::from))
+		loop {
+			let Some(read) = self.consumer.read().await? else {
+				return Ok(None);
+			};
+			// A read this binding predates carries nothing it can report.
+			if let Some(read) = MoqVideoRead::new(read) {
+				return Ok(Some(read));
+			}
+		}
 	}
 }
 
@@ -1016,7 +1028,7 @@ mod finish_tests {
 			codec: MoqVideoCodec::h264(),
 			bitrate: None,
 			join: None,
-			kind: MoqVideoEncoderKind::Software,
+			backend: MoqVideoEncoderBackend::Software,
 		};
 		for (numerator, denominator) in [(30_000, 1001), (60_000, 2002), (24_000, 1001)] {
 			let config = video_encoder_config(
@@ -1070,7 +1082,7 @@ mod finish_tests {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(500_000),
 				join: None,
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 		)
 		.unwrap();
@@ -1131,7 +1143,7 @@ mod rung_tests {
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
-			kind: MoqVideoEncoderKind::Software,
+			backend: MoqVideoEncoderBackend::Software,
 		}
 	}
 

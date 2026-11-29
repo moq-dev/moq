@@ -52,7 +52,7 @@ impl VideoEncoder {
 		// encoders can reject such tiny resolutions.
 		let mut config =
 			moq_video::encode::Config::new(WIDTH, HEIGHT, moq_video::FrameRate::new(FRAMERATE, 1).unwrap());
-		config.kind = moq_video::encode::Kind::Software;
+		config.backend = moq_video::encode::Backend::Software;
 
 		// The rendition is probed before the emulator has run a frame, so a viewer can discover
 		// (and unpause) a moq-boy that has published nothing.
