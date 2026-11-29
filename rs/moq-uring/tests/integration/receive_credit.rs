@@ -19,7 +19,10 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
-use moq_net::{Timestamp, frame, origin, track::Subscription};
+use moq_net::{
+	Timestamp, frame, origin,
+	track::{Range, Subscription},
+};
 use moq_uring::{Config, Error, Worker, quic, udp};
 
 const ALPN: &str = "moq-lite-06";
@@ -152,12 +155,12 @@ fn partial_frame_gives_way() {
 			)
 			.await
 			.expect("broadcast resolves")
-			.expect("the first change is an instance");
+			.expect("the first change is an identity");
 			let subscribe = |name: &str, priority: i8| {
 				let track = remote.track(name).expect("track");
 				async move {
 					track
-						.subscribe(Subscription::default().with_priority(priority))
+						.subscribe(Subscription::default().with_ranges([Range::default().with_priority(priority)]))
 						.await
 						.expect("subscribe")
 				}
@@ -166,12 +169,9 @@ fn partial_frame_gives_way() {
 			let mut high_sub = within(&handle, "the high subscription", subscribe("high", 100)).await;
 
 			// Three quarters of the window, held by a frame that never finishes.
-			let group = low
-				.append_group(Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap())
-				.expect("low group");
-			let timestamp = Timestamp::from_millis(group.start).unwrap();
-			let mut low_frame = group
-				.create_frame(frame::Info {
+			let timestamp = Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap();
+			let mut low_frame = low
+				.append_frame(frame::Info {
 					size: WINDOW as u64,
 					timestamp,
 				})
@@ -198,30 +198,23 @@ fn partial_frame_gives_way() {
 
 			// Half the window, which only fits once the low frame lets go.
 			let payload = Bytes::from(vec![2u8; WINDOW / 2]);
-			let mut high_group = high
+			let high_group = high
 				.append_group(
 					moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
-				.expect("high group");
-			high_group
-				.write_frame(
-					moq_net::Timestamp::from_millis(high_group.start).unwrap(),
 					payload.clone(),
 				)
-				.expect("high frame");
+				.expect("high group");
 			high_group.finish().expect("finish high");
 			assert_eq!(next_frame(&handle, &mut high_sub).await, payload);
 
 			// The session survives, and the low track keeps delivering what fits.
 			drop(low_frame);
-			let mut group = low
+			let group = low
 				.append_group(
 					moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					&b"after"[..],
 				)
 				.expect("after group");
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), &b"after"[..])
-				.expect("after frame");
 			group.finish().expect("finish after");
 			assert_eq!(next_frame(&handle, &mut low_sub).await, &b"after"[..]);
 
@@ -265,7 +258,9 @@ fn javascript_partial_frame_gives_way() {
 		.expect("socket");
 	let endpoint = quic::Endpoint::new(quic::endpoint::Config::default().with_server(server), sock).expect("endpoint");
 
-	let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/receive-credit/sender.ts");
+	let script =
+		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+			.join("../../test/receive-credit/sender.ts");
 	let mut child = std::process::Command::new("bun")
 		.arg(script)
 		.arg(format!("https://{}/", endpoint.local_addr()))
@@ -315,12 +310,12 @@ fn javascript_partial_frame_gives_way() {
 			)
 			.await
 			.expect("broadcast resolves")
-			.expect("the first change is an instance");
+			.expect("the first change is an identity");
 			let subscribe = |name: &str, priority: i8| {
 				let track = remote.track(name).expect("track");
 				async move {
 					track
-						.subscribe(Subscription::default().with_priority(priority))
+						.subscribe(Subscription::default().with_ranges([Range::default().with_priority(priority)]))
 						.await
 						.expect("subscribe")
 				}

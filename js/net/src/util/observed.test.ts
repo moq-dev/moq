@@ -115,3 +115,39 @@ test("independent observers may share a callback", async () => {
 	second();
 	expect(value.wanted.peek()).toBe(false);
 });
+
+test("watching delivers the current value first and holds demand until disposed", async () => {
+	const observed = new Observed(1);
+	const seen: number[] = [];
+	const dispose = observed.watch((value) => seen.push(value));
+	expect(observed.wanted.peek()).toBe(true);
+	await Promise.resolve();
+	expect(seen).toEqual([1]);
+	observed.set(2);
+	await Promise.resolve();
+	expect(seen).toEqual([1, 2]);
+	dispose();
+	expect(observed.wanted.peek()).toBe(false);
+});
+
+test("a report before the first watch call is delivered once, directly or through a Follow", async () => {
+	const observed = new Observed(1);
+	const direct: number[] = [];
+	const followed: (number | undefined)[] = [];
+	const stopDirect = observed.watch((value) => direct.push(value));
+	const stopFollow = new Follow(new Signal<Getter<number> | undefined>(observed)).watch((value) =>
+		followed.push(value),
+	);
+	observed.set(2);
+	await flush();
+	expect(direct).toEqual([2]);
+	expect(followed).toEqual([2]);
+	observed.set(3);
+	await flush();
+	expect(direct).toEqual([2, 3]);
+	expect(followed).toEqual([2, 3]);
+	stopDirect();
+	expect(observed.wanted.peek()).toBe(true);
+	stopFollow();
+	expect(observed.wanted.peek()).toBe(false);
+});

@@ -25,10 +25,9 @@ pub struct Pair {
 }
 
 impl Pair {
-	/// Connect on the default moq-lite version.
+	/// Connect on moq-lite-07: HLS reads segments by time, which a moq-lite-05/06 copy refuses.
 	pub async fn connect() -> Self {
-		let version = *moq_net::Versions::default().iter().next().expect("a default version");
-		Self::new(version, Default::default()).await
+		Self::new("moq-lite-07-wip".parse().unwrap(), Default::default()).await
 	}
 
 	/// Connect on `version`, with the publisher's origin built from `config`.
@@ -72,7 +71,7 @@ impl Pair {
 
 	/// An HLS server exporting everything the subscriber receives.
 	pub fn server(&self) -> Server {
-		Server::new(self.subscriber.consume(), Default::default()).unwrap()
+		Server::new(self.subscriber.consume(), Default::default())
 	}
 
 	/// Drop the publisher's session, as a publisher that lost its connection would.
@@ -111,7 +110,7 @@ impl Publisher {
 		let media = reserved
 			.video(
 				track,
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 				video_config(),
 			)
 			.expect("rendition");
@@ -182,6 +181,7 @@ pub fn frame(second: u64, payload: u8) -> moq_mux::container::Frame {
 	bytes.extend_from_slice(&[payload; 8]);
 	moq_mux::container::Frame {
 		timestamp: moq_net::Timestamp::from_secs(second).expect("timestamp"),
+		decode: None,
 		payload: bytes.into(),
 		keyframe,
 		duration: None,
@@ -266,7 +266,7 @@ pub fn numbers(playlist: &str) -> Vec<u64> {
 		.collect()
 }
 
-/// The media playlist URI the master playlist of `path` lists for [`TRACK`], under its instance.
+/// The media playlist URI the master playlist of `path` lists for [`TRACK`], under its identity.
 pub async fn media_uri(app: &axum::Router, path: &str) -> String {
 	let master = listed(app, &format!("/{path}/master.m3u8"), TRACK).await;
 	let line = master

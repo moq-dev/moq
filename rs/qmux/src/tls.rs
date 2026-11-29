@@ -68,23 +68,28 @@ impl Client {
 
 	/// Connect to `addr` and start a client session. `server_name` is used for
 	/// SNI and certificate verification.
+	///
+	/// The TCP connect, the TLS handshake, and the wait for the peer's transport parameters
+	/// share one [`handshake_timeout`](crate::Config::handshake_timeout).
 	pub async fn connect(
 		&self,
 		addr: impl ToSocketAddrs,
 		server_name: &str,
 	) -> Result<(Session, Driver<Stream<tokio_rustls::client::TlsStream<TcpStream>>>), Error> {
-		moq_crypto::cpu::check()?;
-		let stream = TcpStream::connect(&addr).await?;
-		// Adopt the socket before TLS takes ownership; the kernel's view of the TCP
-		// connection is the same either side of the encryption.
-		let socket_stats = crate::tcp::adopt(&stream)?;
-
+		let deadline = self.session.handshake_deadline()?;
 		let server_name = rustls::pki_types::ServerName::try_from(server_name)
 			.map_err(|_| Error::InvalidServerName)?
 			.to_owned();
 
 		let entries = self.protocols.iter().map(|(a, vs)| (a.as_str(), vs.as_slice()));
 		let prefixed = alpn::build(entries, self.require_protocol);
+		// Refuse a config any offered version would refuse before dialing.
+		self.session.check_offered(&prefixed)?;
+
+		let stream = crate::config::within(deadline, TcpStream::connect(&addr)).await??;
+		// Adopt the socket before TLS takes ownership; the kernel's view of the TCP
+		// connection is the same either side of the encryption.
+		let socket_stats = crate::tcp::adopt(&stream)?;
 
 		let mut config = (*self.config).clone();
 		config.alpn_protocols = prefixed.iter().map(|s| s.as_bytes().to_vec()).collect();
@@ -92,7 +97,7 @@ impl Client {
 		tracing::debug!(?prefixed, "TLS connecting");
 
 		let connector = TlsConnector::from(Arc::new(config));
-		let tls_stream = connector.connect(server_name, stream).await?;
+		let tls_stream = crate::config::within(deadline, connector.connect(server_name, stream)).await??;
 
 		let negotiated = tls_stream.get_ref().1.alpn_protocol();
 		let negotiated_str = negotiated.and_then(|a| std::str::from_utf8(a).ok());
@@ -107,7 +112,11 @@ impl Client {
 			return Err(Error::InvalidProtocol(negotiated_str.unwrap_or("<none>").to_string()));
 		}
 
-		let session_config = self.session.clone().with_negotiated(version, protocol);
+		let session_config = self
+			.session
+			.clone()
+			.with_negotiated(version, protocol)
+			.until(deadline)?;
 		let handshake = Handshake::new(tls_stream.get_ref().1.peer_certificates(), None);
 		let mut transport = Stream::new(tls_stream);
 		if let Some(stats) = socket_stats {
@@ -119,26 +128,54 @@ impl Client {
 	}
 }
 
-/// A QMux server that accepts TLS connections.
+/// A QMux server over TLS that accepts `(alpn, versions)` entries.
 ///
-/// Selection of an offered ALPN happens inside rustls based on the
-/// `alpn_protocols` already set on the supplied `rustls::ServerConfig`; the QMux
-/// wire-format version is then derived from the negotiated ALPN. Callers
-/// building that ALPN list should use `{version.prefix()}{alpn}` for each
-/// supported pair (e.g. `"qmux-01.moq-lite-04"`).
+/// Mirrors [`Client`]: each entry's `versions` slice is expanded into the TLS ALPN list as
+/// `{v.prefix()}{alpn}` per version (empty = every QMux draft this crate knows about), and
+/// the bare version ALPNs (`qmux-02`, `qmux-01`, `qmux-00`) are accepted as well unless
+/// [`require_protocol`](Server::require_protocol) is set. The `alpn_protocols` field on the
+/// supplied `rustls::ServerConfig` is ignored and rebuilt from the entries; rustls picks
+/// one of them, and the chosen ALPN determines the QMux wire-format version.
 #[derive(Clone)]
 pub struct Server {
 	config: Arc<rustls::ServerConfig>,
+	protocols: Vec<(String, Vec<Version>)>,
+	require_protocol: bool,
 	session: Config,
 }
 
 impl Server {
-	/// Create a TLS server from the given `rustls::ServerConfig`.
+	/// Start building a TLS server with the given `rustls::ServerConfig`.
 	pub fn new(config: Arc<rustls::ServerConfig>) -> Self {
 		Self {
 			config,
+			protocols: Vec::new(),
+			require_protocol: false,
 			session: Config::default(),
 		}
+	}
+
+	/// Accept `alpn` under the listed QMux wire-format versions.
+	///
+	/// Pass `&[v]` to pin to one version, `&[v1, v2]` to enumerate, or `&[]`
+	/// to expand to every QMux draft this crate knows about.
+	pub fn with_protocol(mut self, alpn: &str, versions: &[Version]) -> Self {
+		self.protocols.push((alpn.to_string(), versions.to_vec()));
+		self
+	}
+
+	/// Accept multiple `(alpn, versions)` entries in preference order.
+	pub fn with_protocols<'a>(mut self, entries: impl IntoIterator<Item = (&'a str, &'a [Version])>) -> Self {
+		self.protocols
+			.extend(entries.into_iter().map(|(a, vs)| (a.to_string(), vs.to_vec())));
+		self
+	}
+
+	/// Accept only the prefixed `(alpn, version)` pairs, refusing the bare version ALPNs
+	/// (`qmux-02`, `qmux-01`, `qmux-00`) accepted by default.
+	pub fn require_protocol(mut self) -> Self {
+		self.require_protocol = true;
+		self
 	}
 
 	/// Use `config` for every session setting except the wire-format version
@@ -148,11 +185,17 @@ impl Server {
 		self
 	}
 
+	/// The ALPNs this server accepts, in preference order.
+	fn alpns(&self) -> Vec<String> {
+		let entries = self.protocols.iter().map(|(a, vs)| (a.as_str(), vs.as_slice()));
+		alpn::build(entries, self.require_protocol)
+	}
+
 	/// Accept a TLS connection over an established TCP stream, disabling Nagle on it.
 	///
 	/// This awaits both the TLS handshake and the QMux handshake (the peer's
-	/// transport parameters, bounded by the session's
-	/// [`handshake_timeout`](crate::Config::handshake_timeout)). Run each accept
+	/// transport parameters), which share the session's
+	/// [`handshake_timeout`](crate::Config::handshake_timeout). Run each accept
 	/// on its own task so a slow or non-cooperative peer can't stall your
 	/// `listener.accept()` loop.
 	///
@@ -163,10 +206,16 @@ impl Server {
 		&self,
 		stream: TcpStream,
 	) -> Result<(Session, Driver<Stream<tokio_rustls::server::TlsStream<TcpStream>>>), Error> {
+		let deadline = self.session.handshake_deadline()?;
+		let alpns = self.alpns();
+		// Refuse a config any accepted version would refuse before the handshake.
+		self.session.check_offered(&alpns)?;
 		let socket_stats = crate::tcp::adopt(&stream)?;
-		let acceptor = TlsAcceptor::from(self.config.clone());
-		let tls_stream = acceptor.accept(stream).await?;
-		self.accept_established(tls_stream, socket_stats).await
+		let mut config = (*self.config).clone();
+		config.alpn_protocols = alpns.into_iter().map(String::into_bytes).collect();
+		let acceptor = TlsAcceptor::from(Arc::new(config));
+		let tls_stream = crate::config::within(deadline, acceptor.accept(stream)).await??;
+		self.establish(tls_stream, socket_stats, deadline).await
 	}
 
 	/// Accept a session over a TLS stream whose handshake the caller already ran,
@@ -174,7 +223,9 @@ impl Server {
 	///
 	/// The ALPN that handshake negotiated names the wire-format version, and the
 	/// session reports the client's certificate chain and SNI as an
-	/// [`accept`](Self::accept)ed one does. `socket_stats` reports on the TCP
+	/// [`accept`](Self::accept)ed one does. The caller's handshake chose that ALPN, so
+	/// of the protocol settings only [`require_protocol`](Self::require_protocol) applies,
+	/// refusing a bare version. `socket_stats` reports on the TCP
 	/// connection underneath; take it before TLS wraps the socket, as
 	/// [`accept`](Self::accept) does.
 	pub async fn accept_established<T>(
@@ -185,13 +236,35 @@ impl Server {
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 	{
+		self.establish(stream, socket_stats, self.session.handshake_deadline()?)
+			.await
+	}
+
+	/// Start a session over a finished TLS handshake, waiting for the peer's parameters until
+	/// `deadline`.
+	async fn establish<T>(
+		&self,
+		stream: tokio_rustls::server::TlsStream<T>,
+		socket_stats: Option<crate::SharedSocketStats>,
+		deadline: Option<kio::clock::Instant>,
+	) -> Result<(Session, Driver<Stream<tokio_rustls::server::TlsStream<T>>>), Error>
+	where
+		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+	{
 		let conn = stream.get_ref().1;
 		let negotiated = conn.alpn_protocol().and_then(|a| std::str::from_utf8(a).ok());
 		tracing::debug!(?negotiated, "TLS accepted, negotiated ALPN");
 		let (version, protocol) = alpn::parse(negotiated)?;
 		tracing::debug!(?version, ?protocol, "parsed ALPN");
+		if self.require_protocol && protocol.is_none() {
+			return Err(Error::InvalidProtocol(negotiated.unwrap_or("<none>").to_string()));
+		}
 
-		let session_config = self.session.clone().with_negotiated(version, protocol);
+		let session_config = self
+			.session
+			.clone()
+			.with_negotiated(version, protocol)
+			.until(deadline)?;
 		let handshake = Handshake::new(conn.peer_certificates(), conn.server_name());
 		let mut transport = Stream::new(stream);
 		if let Some(stats) = socket_stats {
@@ -240,5 +313,42 @@ impl Session {
 	/// client sent none, on a [`Client`] session, or off TLS.
 	pub fn server_name(&self) -> Option<&str> {
 		self.tls.as_ref()?.server_name.as_deref()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A TLS client that connects but never says hello fails the accept at the session's
+	/// handshake deadline, rather than holding it open.
+	#[tokio::test(start_paused = true)]
+	async fn a_silent_tls_client_times_out_the_handshake() {
+		use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+		params.serial_number = Some(1u64.into());
+		let cert = params.self_signed(&signing_key).unwrap();
+		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+		let config = rustls::ServerConfig::builder_with_provider(moq_crypto::provider::provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
+			.with_no_client_auth()
+			.with_single_cert(vec![CertificateDer::from(cert.der().to_vec())], key)
+			.unwrap();
+		let server = Server::new(Arc::new(config));
+
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+		let (socket, _) = listener.accept().await.unwrap();
+		let start = kio::clock::now();
+		let accepted = server.accept(socket).await;
+		assert!(
+			matches!(accepted, Err(Error::HandshakeTimeout)),
+			"{:?}",
+			accepted.map(|_| ())
+		);
+		assert_eq!(kio::clock::now() - start, Config::default().handshake_timeout.unwrap());
 	}
 }

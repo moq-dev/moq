@@ -20,6 +20,10 @@ The current FFmpeg path stamps each decoded picture with its own presentation
 timestamp, not the input packet's, and drains delayed pictures at clean media
 EOF; a reordered H.264 scenario in `cpp/obs/test/moq-source-test.cpp` covers
 both. The replacement keeps that behavior, covered with reordered video.
+That scenario's "media breaks preserve decoder tail and subscription ownership" test is flaky
+today (`pending > 0` and the checks after it failed in 1 of 3 local runs): it waits for the
+first output frame, then expects the decoder to still hold reordered ones, which the decode
+thread may already have drained. Its replacement waits on held frames instead.
 
 ## Related
 

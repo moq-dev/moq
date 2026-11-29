@@ -45,7 +45,7 @@ impl Live {
 		} else {
 			crate::container::Kind::Audio
 		};
-		let format = crate::catalog::hang::Container::Legacy(kind);
+		let format = crate::catalog::hang::Container::legacy(kind);
 		Self {
 			track: crate::container::Producer::new(track, format),
 			catalog,
@@ -69,7 +69,7 @@ impl Live {
 		insert(&mut self.catalog, track.name().to_string());
 		crate::container::Producer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		)
 	}
 
@@ -192,7 +192,7 @@ impl Moving {
 		let track = |broadcast: &mut moq_net::broadcast::Producer, name: &str| {
 			let info = hang::container::track_info(hang::catalog::PRIORITY.video);
 			let track = broadcast.create_track(name, info).unwrap();
-			let wire = crate::catalog::hang::Container::Legacy(crate::container::Kind::Video);
+			let wire = crate::catalog::hang::Container::legacy(crate::container::Kind::Video);
 			crate::container::Producer::new(track, wire)
 		};
 		let mut moving = Self {
@@ -253,6 +253,7 @@ pub(crate) fn marked_frame(index: u64, mark: u8) -> crate::container::Frame {
 	payload.extend_from_slice(&nal);
 	crate::container::Frame {
 		timestamp: Timestamp::from_micros(index * 1_000_000 / 30).unwrap(),
+		decode: None,
 		payload: payload.freeze(),
 		keyframe,
 		duration: None,
@@ -285,6 +286,7 @@ pub(crate) fn video_frame(timestamp_us: u64, keyframe: bool) -> crate::container
 	}
 	crate::container::Frame {
 		timestamp: Timestamp::from_micros(timestamp_us).unwrap(),
+		decode: None,
 		payload: payload.freeze(),
 		keyframe,
 		duration: None,
@@ -295,6 +297,7 @@ pub(crate) fn video_frame(timestamp_us: u64, keyframe: bool) -> crate::container
 pub(crate) fn raw_frame(timestamp_us: u64, payload: &'static [u8], keyframe: bool) -> crate::container::Frame {
 	crate::container::Frame {
 		timestamp: Timestamp::from_micros(timestamp_us).unwrap(),
+		decode: None,
 		payload: Bytes::from_static(payload),
 		keyframe,
 		duration: None,
@@ -356,7 +359,7 @@ impl Clocks {
 		let mut clocks = Vec::new();
 		while let std::task::Poll::Ready(catalog) = self.0.poll_next(&waiter) {
 			let Some(catalog) = catalog.unwrap() else { break };
-			clocks.push(catalog.sync.clock);
+			clocks.push(catalog.value.sync.clock);
 		}
 		clocks
 	}
@@ -633,10 +636,89 @@ impl std::task::Wake for Woken {
 /// sequence, not their time, so a join placed by time alone would land on the newest. Oldest
 /// first, as the tests read them back.
 pub(crate) fn within(max: std::time::Duration) -> moq_net::track::Subscription {
-	moq_net::track::Subscription::default()
-		.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: None,
-			max: Some(max),
-		})])
-		.with_order(moq_net::track::Order::Ascending)
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		min: None,
+		max: Some(max),
+	})
+	.with_order(moq_net::track::Order::Ascending)])
+}
+
+/// A group a test writes, created on its track by its first frame and keyed by that frame's
+/// timestamp: out of order with [`Self::new`], or skipping what it passes with [`Self::appending`].
+pub(crate) struct Lazy {
+	track: moq_net::track::Producer,
+	group: Option<moq_net::group::Producer>,
+	open: crate::container::writer::Open,
+}
+
+impl Lazy {
+	/// A group on `track` that `create_group` makes with its first frame.
+	pub(crate) fn new(track: &moq_net::track::Producer) -> Self {
+		Self {
+			track: track.clone(),
+			group: None,
+			open: crate::container::writer::Open::Create,
+		}
+	}
+
+	/// A group on `track` that `append_group` makes with its first frame.
+	pub(crate) fn appending(track: &moq_net::track::Producer) -> Self {
+		Self {
+			open: crate::container::writer::Open::Append,
+			..Self::new(track)
+		}
+	}
+
+	/// A group on `track` that follows the newest group with nothing between, created out of order.
+	pub(crate) fn following(track: &moq_net::track::Producer) -> Self {
+		Self {
+			open: crate::container::writer::Open::Follow,
+			..Self::new(track)
+		}
+	}
+
+	/// Where a container writes this group's frames.
+	pub(crate) fn writer(&mut self) -> crate::container::Writer<'_> {
+		crate::container::Writer::opening(&self.track, &mut self.group, self.open)
+	}
+
+	/// Write a frame, creating the group with it when it is the first.
+	pub(crate) fn write_frame<B: moq_net::IntoBytes>(
+		&mut self,
+		timestamp: moq_net::Timestamp,
+		data: B,
+	) -> moq_net::Result<()> {
+		self.writer().write_frame(timestamp, data)
+	}
+
+	/// The group, once its first frame created it.
+	pub(crate) fn into_inner(self) -> moq_net::group::Producer {
+		self.group.expect("a group is created by its first frame")
+	}
+
+	pub(crate) fn finish(self) -> moq_net::Result<moq_net::group::Finished> {
+		self.into_inner().finish()
+	}
+
+	pub(crate) fn finish_at(self, end: u64) -> moq_net::Result<moq_net::group::Finished> {
+		self.into_inner().finish_at(end)
+	}
+
+	pub(crate) fn abort(self, err: moq_net::Error) -> moq_net::Result<()> {
+		self.into_inner().abort(err)
+	}
+}
+
+impl std::ops::Deref for Lazy {
+	type Target = moq_net::group::Producer;
+
+	fn deref(&self) -> &Self::Target {
+		self.group.as_ref().expect("a group is created by its first frame")
+	}
+}
+
+impl std::ops::DerefMut for Lazy {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		self.group.as_mut().expect("a group is created by its first frame")
+	}
 }

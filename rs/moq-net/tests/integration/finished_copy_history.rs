@@ -9,14 +9,14 @@ use crate::support;
 use std::time::Duration;
 
 use moq_net::track::Subscription;
-use moq_net::{Timestamp, Version, group, origin, track};
+use moq_net::{Timestamp, Version, origin, track};
 use support::harness::{MockConnectOptions, connect_mock};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 #[kio::test]
 async fn a_finished_copy_reads_back_what_it_evicted() {
-	for version in ["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-07-wip"] {
 		for during_tail in [true, false] {
 			read_back(version.parse().unwrap(), during_tail).await;
 		}
@@ -41,15 +41,14 @@ async fn read_back(version: Version, during_tail: bool) {
 		.create_track(
 			"video",
 			track::Info::default()
-				.with_timescale(moq_net::Timescale::MILLI)
+				.with_timescale(moq_net::Timescale::SECOND)
 				.with_max_age(None),
 		)
 		.unwrap();
 	broadcast.announce().unwrap();
 	let write = |start: u64| {
-		let mut group = track.create_group(group::Info { start }).unwrap();
-		group
-			.write_frame(Timestamp::from_millis(start * 1000).unwrap(), &b"x"[..])
+		let group = track
+			.create_group(Timestamp::new(start, moq_net::Timescale::SECOND).unwrap(), &b"x"[..])
 			.unwrap();
 		group.finish().unwrap()
 	};
@@ -268,8 +267,7 @@ async fn place_time(ask: Ask) {
 	// Each group starts at its own media time, and appending skips the keys between.
 	let write = |seconds: u64| {
 		let start = Timestamp::from_millis(seconds * 1000).unwrap();
-		let mut group = track.append_group(start).unwrap();
-		group.write_frame(start, &b"x"[..]).unwrap();
+		let group = track.append_group(start, &b"x"[..]).unwrap();
 		group.finish().unwrap()
 	};
 
@@ -397,12 +395,15 @@ async fn place_time(ask: Ask) {
 	let mut group = group.unwrap().expect("the group containing it");
 	assert_eq!(group.start, 15_000, "{ask:?}");
 	if ask == Ask::Abandoned {
-		// Every reader leaves.
-		let resets = upstream.client_transport.resets().len();
+		// Every reader leaves. On lite-07 one-shot SUBSCRIBE + FIN, cancelling sends STOP_SENDING
+		// on the receive half, so the publisher resets the delivering stream on its side.
+		let client_resets = upstream.client_transport.resets().len();
+		let server_resets = upstream.server_transport.resets().len();
 		drop((group, second, first, last));
 		kio::clock::sleep(Duration::from_millis(100)).await;
 		assert!(
-			upstream.client_transport.resets().len() > resets,
+			upstream.client_transport.resets().len() > client_resets
+				|| upstream.server_transport.resets().len() > server_resets,
 			"the copy nobody reads cancels the range still delivering its group"
 		);
 		drop((broadcast, upstream, publisher, relay, written, ended));

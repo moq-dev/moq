@@ -49,6 +49,7 @@ mod test {
 	use serde_json::{Value, json};
 
 	use super::*;
+	use crate::on_demand::OnDemand;
 
 	/// The next key of a scale-less track, whose writes name their group keys: keys only have to
 	/// increase, so one counter serves every track a test writes.
@@ -91,6 +92,96 @@ mod test {
 		producer.append(&json!({ "n": 3 }), at).unwrap();
 		let _finished = producer.finish().unwrap();
 		assert_eq!(drain(consume(track)), vec![json!({ "n": 1 }), json!({ "n": 3 })]);
+	}
+
+	/// Serve a reader's lookup of the on-demand log with a producer, returning it and the reader.
+	fn serve(broadcast: &mut OnDemand) -> (Producer<Value>, moq_net::track::Subscriber) {
+		let (track, reader) = broadcast.serve();
+		(Producer::new(track, Config::default()), reader)
+	}
+
+	/// What a reader reads once it has read every record available: the log's end or its failure.
+	fn ending(mut consumer: Consumer<Value>) -> Poll<crate::Result<Option<crate::Timed<Value>>>> {
+		let waiter = kio::Waiter::noop();
+		loop {
+			match consumer.poll_next(&waiter) {
+				Poll::Ready(Ok(Some(_))) => continue,
+				other => return other,
+			}
+		}
+	}
+
+	/// A reader of a log dropped unfinished reads `Dropped`, in the group it holds too, and the
+	/// log is not asked for again: the next producer would start a second log the reader would
+	/// take for the rest of this one.
+	#[test]
+	fn a_log_dropped_while_read_ends_rather_than_restarting() {
+		let mut broadcast = OnDemand::new("log");
+		let (mut producer, mut groups) = serve(&mut broadcast);
+		producer.append(&json!({ "n": 1 }), key()).unwrap();
+
+		let waiter = kio::Waiter::noop();
+		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
+			panic!("expected the log's group");
+		};
+		drop(producer);
+		let ended = loop {
+			match group.poll_read_frame(&waiter) {
+				Poll::Ready(Ok(Some(_))) => continue,
+				other => break other,
+			}
+		};
+		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
+		let next = groups.poll_recv_group(&waiter);
+		assert!(matches!(next, Poll::Ready(Err(moq_net::Error::Dropped))));
+		assert!(!broadcast.asked_again());
+	}
+
+	/// A log nobody reads any more ends cleanly when its producer drops unfinished, and a later
+	/// reader's lookup asks for a fresh log.
+	#[test]
+	fn an_unwanted_log_drops_cleanly() {
+		let mut broadcast = OnDemand::new("log");
+		let (mut producer, reader) = serve(&mut broadcast);
+		producer.append(&json!({ "n": 1 }), key()).unwrap();
+		drop(reader);
+		let demand = producer.demand();
+		assert!(!demand.wanted());
+
+		drop(producer);
+		let closed = demand.closed().now_or_never();
+		assert!(matches!(closed, Some(Ok(()))), "{closed:?}");
+		assert!(!broadcast.asked_again());
+
+		let (mut producer, reader) = serve(&mut broadcast);
+		producer.append(&json!({ "n": 2 }), key()).unwrap();
+		let _finished = producer.finish().unwrap();
+		assert_eq!(drain(consume(reader)), vec![json!({ "n": 2 })]);
+	}
+
+	/// A reader joining after the publisher saw the log go idle, but before it dropped the
+	/// producer, reads `Dropped` rather than being handed to a next producer, whose log would
+	/// start over.
+	#[test]
+	fn a_reader_joining_an_idle_drop_reads_dropped() {
+		let mut broadcast = OnDemand::new("log");
+		let (mut producer, reader) = serve(&mut broadcast);
+		producer.append(&json!({ "n": 1 }), key()).unwrap();
+		drop(reader);
+		let demand = producer.demand();
+		assert!(!demand.wanted());
+
+		let joined = broadcast.join();
+		drop(producer);
+		assert!(!broadcast.asked_again());
+		let ended = match joined.now_or_never().unwrap() {
+			Ok(reader) => ending(consume(reader)),
+			Err(err) => Poll::Ready(Err(err.into())),
+		};
+		assert!(
+			matches!(ended, Poll::Ready(Err(crate::Error::Net(moq_net::Error::Dropped)))),
+			"{ended:?}"
+		);
 	}
 
 	#[test]
@@ -269,29 +360,23 @@ mod test {
 		);
 	}
 
-	/// A timed track whose first group starts at 0 but whose first frame is at ten seconds, so a
-	/// group a frame at [`rewound`] opens is published by `append_group` and then refused by
-	/// `write_frame` for starting before that frame. That stands in for any post-`append_group`
-	/// write failure (the reported one is a frame over moq-net's 32 MB per-group cache) without
-	/// allocating 32 MB to provoke it.
-	fn rejecting_track() -> moq_net::track::Producer {
+	/// A producer on a timed track whose log opened at ten seconds, so a record at [`rewound`]
+	/// lands in the published group and is refused there for presenting before the record ahead
+	/// of it. That stands in for any write failure inside the log's group (the reported one is a
+	/// frame over moq-net's 32 MB per-group cache) without allocating 32 MB to provoke it.
+	fn rejecting_producer() -> Producer<Value> {
 		let track = moq_net::broadcast::Info::new()
 			.produce()
 			.create_track("test", timed())
 			.unwrap();
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		group
-			.write_frame(
-				moq_net::Timestamp::from_millis(10_000).unwrap(),
-				bytes::Bytes::from_static(b"{}"),
-			)
+		let mut producer = Producer::<Value>::new(track, Config::default());
+		producer
+			.append(&json!({ "n": 0 }), moq_net::Timestamp::from_millis(10_000).unwrap())
 			.unwrap();
-		group.finish().unwrap();
-		track
+		producer
 	}
 
-	/// Past [`rejecting_track`]'s first group start but before its first frame, so an append at it
-	/// gets as far as a published group before it fails.
+	/// Before [`rejecting_producer`]'s first record, so an append at it fails inside the group.
 	fn rewound() -> moq_net::Timestamp {
 		moq_net::Timestamp::from_millis(1_000).unwrap()
 	}
@@ -301,9 +386,8 @@ mod test {
 	/// indistinguishable from a whole one.
 	#[test]
 	fn a_failed_write_aborts_the_track() {
-		let track = rejecting_track();
-		let mut subscriber = track.subscribe(None);
-		let mut producer = Producer::<Value>::new(track, Config::default());
+		let mut producer = rejecting_producer();
+		let mut subscriber = producer.consume();
 
 		assert!(matches!(
 			producer.append(&json!({ "n": 1 }), rewound()),
@@ -319,8 +403,7 @@ mod test {
 	/// The track ends with the group, so nothing opens a second one and splits the log.
 	#[test]
 	fn a_failed_write_ends_the_track() {
-		let track = rejecting_track();
-		let mut producer = Producer::<Value>::new(track, Config::default());
+		let mut producer = rejecting_producer();
 
 		assert!(matches!(
 			producer.append(&json!({ "n": 1 }), rewound()),
@@ -381,13 +464,11 @@ mod test {
 		let subscriber = track.subscribe(subscription);
 
 		// Both groups stay open, the way a publisher writing to two at once leaves them.
-		let mut first = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		first
-			.write_frame(moq_net::Timestamp::from_millis(0).unwrap(), br#"{"n":0}"#.as_slice())
+		let mut first = track
+			.append_group(moq_net::Timestamp::from_millis(0).unwrap(), br#"{"n":0}"#.as_slice())
 			.unwrap();
-		let mut second = track.append_group(moq_net::Timestamp::from_millis(1).unwrap()).unwrap();
-		second
-			.write_frame(moq_net::Timestamp::from_millis(1).unwrap(), br#"{"n":1}"#.as_slice())
+		let _second = track
+			.append_group(moq_net::Timestamp::from_millis(1).unwrap(), br#"{"n":1}"#.as_slice())
 			.unwrap();
 
 		let mut consumer = consume(subscriber);

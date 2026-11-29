@@ -3,16 +3,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
-import {
-	type Computed,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	type Readonlys,
-	readonlys,
-	Signal,
-} from "@moq/signals";
+import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets";
 import type { Broadcast } from "../broadcast";
 import { Estimator, type Order } from "../order";
@@ -121,28 +112,28 @@ export type EncoderProps = Inputs<EncoderInput> & {
 	// Codec selection plus encoder settings. Defaults to "opus".
 	codec?: Codec | Signal<Codec>;
 
-	// The time between join points: a frame opens a group once it is this far past the last one's start. Defaults to 20 ms.
+	// The time between join points: the frame that brings a group to this much audio closes it. Defaults to 100 ms.
 	join?: Duration | Signal<Duration>;
 };
 
 /** Signals the encoder derives. */
 export type EncoderOutput = {
 	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 	// The catalog config published for this rendition, `enabled: false` while disabled, or undefined
 	// while there's no capture.
-	catalog: Signal<Catalog.AudioConfig | undefined>;
+	catalog: Getter<Catalog.AudioConfig | undefined>;
 	// The head of the capture graph, so callers can tap the raw capture. Volume is applied to the
 	// PCM rather than in the graph, so this is pre-gain. Its context renders to no device where the
 	// browser supports `sinkId`, so nothing connected to its destination is heard. Undefined for a
 	// source that isn't a track.
-	root: Signal<AudioNode | undefined>;
+	root: Getter<AudioNode | undefined>;
 	// True while encoding capture: enabled and unmuted with a captured format and a track, which also
 	// takes a subscriber unless the broadcast's `onDemand` is `"off"`. Retained audio encoded for a
 	// subscriber while paused does not count.
-	active: Signal<boolean>;
+	active: Getter<boolean>;
 	// Cumulative output totals (frames, bytes) measured while serving, and the target bitrate.
-	stats: Signal<Stats>;
+	stats: Getter<Stats>;
 };
 
 // One configured encode chain. Rebuilt whenever the resolved config changes; the capture read loop
@@ -171,22 +162,23 @@ export class Encoder {
 	readonly in: Readonlys<EncoderInput>;
 
 	/** Linear gain applied before encoding, where 1 is unity. Each change ramps over 50 ms, so a mute is silent once it passes. */
-	volume: Signal<number>;
+	readonly volume: Signal<number>;
 	/**
 	 * Whether to send nothing, as push-to-talk does between presses. Unlike `enabled`, the rendition
 	 * stays enabled in the catalog and its subscribers stay attached, so the next audio reaches them
 	 * at once; each muted span is a declared end, which a player fills as intentional silence.
 	 */
-	muted: Signal<boolean>;
+	readonly muted: Signal<boolean>;
 	/** The live-editable codec selection plus its encoder settings. */
-	codec: Signal<Codec>;
+	readonly codec: Signal<Codec>;
 	/**
-	 * The time between join points: a frame opens the next group once it is at least this far past
-	 * the open group's start, closing the previous one. Defaults to 20 ms. A longer join costs the
-	 * relay fewer streams but makes loss coarser: a viewer that falls behind skips a whole group. A
-	 * join that is not a positive, finite duration refuses the rendition.
+	 * The time between join points: the minimum audio each group carries. The frame that reaches it
+	 * closes the group, so the relay sees it finish without waiting for the next, and frames still
+	 * forward as they are encoded. Defaults to 100 ms ({@link Container.JOIN}). A longer join costs
+	 * the relay fewer streams but makes loss coarser: a viewer that falls behind skips a whole group.
+	 * A join that is not a positive, finite duration refuses the rendition.
 	 */
-	join: Signal<Duration>;
+	readonly join: Signal<Duration>;
 
 	/**
 	 * The capture supplying this rendition, or undefined while none is wired.
@@ -208,7 +200,7 @@ export class Encoder {
 	// republishes at once instead of probing again.
 	#probed?: { key: string; description?: Catalog.Hex };
 
-	readonly #out: EncoderOutput = {
+	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
 		catalog: new Signal<Catalog.AudioConfig | undefined>(undefined),
 		root: new Signal<AudioNode | undefined>(undefined),
@@ -216,7 +208,7 @@ export class Encoder {
 		stats: new Signal<Stats>({ frames: 0, bytes: 0 }),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<EncoderOutput> = this.#out;
 
 	// The encode chain currently publishing, or undefined while nothing is. The read loop pushes
 	// into this; frames that arrive while it's undefined are dropped, which the framer treats as a
@@ -246,7 +238,7 @@ export class Encoder {
 	#history: Duration | undefined;
 
 	// The last valid join, which #runConfig validates.
-	#join = Duration.micros(20_000);
+	#join = Container.JOIN;
 	// How far apart groups start under the resolved config, a whole number of frames, which the
 	// broadcast may declare as the catalog's join interval (see groupSpacing).
 	#spacing = new Signal<Duration | undefined>(undefined);
@@ -297,7 +289,7 @@ export class Encoder {
 		this.volume = Signal.from(props?.volume ?? 1);
 		this.muted = Signal.from(props?.muted ?? false);
 		this.codec = Signal.from<Codec>(props?.codec ?? "opus");
-		this.join = Signal.from(props?.join ?? Duration.millis(20));
+		this.join = Signal.from(props?.join ?? Container.JOIN);
 
 		// Only the capture graph has a node to expose.
 		this.#signals.run((effect) => {
@@ -714,6 +706,7 @@ export class Encoder {
 		// The parent owns the config subscription before the async codec scope is opened.
 		const resolved = this.#config.peek();
 		if (!resolved) return;
+		const duration = frameDuration(resolved);
 		// A stopped rendition stops holding the others' delay back.
 		effect.cleanup(() => order.leave(this.#estimator));
 		effect.spawn(async () => {
@@ -782,13 +775,22 @@ export class Encoder {
 						const live = this.#live;
 						if (live && (this.#floor === undefined || timestamp.ge(this.#floor))) {
 							// Every audio frame decodes on its own, so any of them can open a group: the
-							// first one at or past the minimum after the open group's start. Frames forward
-							// as they are written rather than waiting for the group to fill. A dropped
-							// group leaves a gap for the codec's PLC.
-							const keyframe =
-								live.start === undefined || timestamp.saturatingSub(live.start).ge(this.#join);
-							if (keyframe) live.start = timestamp;
+							// first after a cut, or one a gap put past the join. The frame that brings the
+							// group to the join closes it, so the relay sees it finish without waiting for
+							// the next. Frames forward as they are written rather than waiting for the group
+							// to fill. A dropped group leaves a gap for the codec's PLC.
+							const open = live.start;
+							const start =
+								open !== undefined && timestamp.saturatingSub(open).lt(this.#join) ? open : timestamp;
+							const keyframe = start !== open;
 							live.producer.encode(frame, timestamp, keyframe);
+							const end = timestamp.add(duration);
+							if (end.saturatingSub(start).ge(this.#join)) {
+								live.producer.cut(end);
+								live.start = undefined;
+							} else {
+								live.start = start;
+							}
 							const history = this.#history !== undefined && timestamp.lt(this.#history);
 							if (!history && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
 								this.#estimate.set({ ...this.#estimator.estimate });

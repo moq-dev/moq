@@ -8,6 +8,9 @@ import { Effect } from "@moq/signals";
 // Estimate-only edits publish at most this often.
 const ESTIMATE_INTERVAL = Duration.millis(1000);
 
+/** Serve `catalog` on `track` until `effect` closes; for {@link Broadcast}, which owns the catalog track. */
+export let serveCatalog: (catalog: CatalogProducer, track: Moq.Track.Producer, effect: Effect) => void;
+
 /**
  * A stable catalog producer that fans out to one or more network tracks.
  *
@@ -76,12 +79,13 @@ export class CatalogProducer {
 		for (const output of this.#outputs.keys()) output.update(this.#wire, at);
 	}
 
-	/**
-	 * Serve a track: seed it with the current catalog, then forward updates.
-	 *
-	 * Create the track with `compression: "deflate"`: catalog JSON is small and repetitive.
-	 */
-	serve(track: Moq.Track.Producer, effect: Effect): void {
+	static {
+		serveCatalog = (catalog, track, effect) => catalog.#serve(track, effect);
+	}
+
+	// Serve a track: seed it with the current catalog, then forward updates.
+	// Create the track with `compression: "deflate"`: catalog JSON is small and repetitive.
+	#serve(track: Moq.Track.Producer, effect: Effect): void {
 		const output = new Json.Snapshot.Producer<Catalog.Root>({ track, deltas: false });
 		output.update(this.#wire, Json.next(track, Time.Timestamp.now()));
 
@@ -131,7 +135,7 @@ function advertised(catalog: Catalog.Root, field: "jitter" | "delay"): [string, 
 	return Object.entries(sections).flatMap(([section, tracks]) =>
 		Object.entries((tracks ?? {}) as Record<string, Advertised>).map(
 			([id, config]): [string, number | undefined] => [
-				JSON.stringify([section, id, config.broadcast, Catalog.track(id, config)]),
+				JSON.stringify([section, id, config.broadcast, Catalog.track(config, id)]),
 				config[field],
 			],
 		),

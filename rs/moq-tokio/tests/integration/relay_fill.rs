@@ -190,7 +190,9 @@ impl Running {
 		.await?;
 		let downstream_serve = Serving(downstream_serve);
 
-		let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/relay-fill/relay.ts");
+		let script =
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+				.join("../../test/relay-fill/relay.ts");
 		let mut child = tokio::process::Command::new("bun")
 			.arg(script)
 			.arg(upstream.as_str())
@@ -240,8 +242,7 @@ async fn relay(version: Version) -> anyhow::Result<()> {
 		)
 		.expect("a free name");
 	for sequence in 0..GROUPS {
-		let mut group = track.create_group(moq_net::group::Info { start: sequence })?;
-		group.write_frame(
+		let group = track.create_group(
 			Timestamp::from_millis(sequence * 1000)?,
 			format!("group {sequence}").into_bytes(),
 		)?;
@@ -308,11 +309,18 @@ async fn relay(version: Version) -> anyhow::Result<()> {
 		"{version}: the FETCH read the wrong group"
 	);
 	let counted = relay.fetches().await?;
-	anyhow::ensure!(
-		counted == forwarded + 1,
-		"{version}: the relay counted {counted} forwarded FETCHes, not {}",
-		forwarded + 1
-	);
+	if version.alpn() == "moq-lite-07-wip" {
+		anyhow::ensure!(
+			counted == 0,
+			"{version}: lite-07 must serve fetch via bounded SUBSCRIBE, not {counted} legacy FETCHes"
+		);
+	} else {
+		anyhow::ensure!(
+			counted == forwarded + 1,
+			"{version}: the relay counted {counted} forwarded FETCHes, not {}",
+			forwarded + 1
+		);
+	}
 
 	drop((first, below, inside));
 	running.stop().await.with_context(|| version.to_string())?;
@@ -349,13 +357,13 @@ fn table_subscription(ask: &serde_json::Value) -> Subscription {
 			.map(|range| Range {
 				start: start(range),
 				end: range.get("end").and_then(serde_json::Value::as_u64),
+				order: moq_net::track::Order::Ascending,
+				..Default::default()
 			})
 			.collect(),
-		None => vec![Range::ALL],
+		None => vec![Range::ALL.with_order(moq_net::track::Order::Ascending)],
 	};
-	Subscription::default()
-		.with_order(moq_net::track::Order::Ascending)
-		.with_ranges(ranges)
+	Subscription::default().with_ranges(ranges)
 }
 
 /// The group starts `subscriber` hands out, until it has `want` of them, each within
@@ -407,10 +415,10 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 	for start in starts {
 		let time = Timestamp::from_millis(start)?;
 		let mut group = match append {
-			true => track.append_group(time)?,
-			false => track.create_group(moq_net::group::Info { start })?,
+			true => track.append_group(time, b"x".to_vec())?,
+			false => track.create_group(time, b"x".to_vec())?,
 		};
-		for frame in 0..frames {
+		for frame in 1..frames {
 			group.write_frame(Timestamp::from_millis(start + frame)?, b"x".to_vec())?;
 		}
 		match span {

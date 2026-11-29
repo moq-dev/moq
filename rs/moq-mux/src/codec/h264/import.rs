@@ -186,17 +186,6 @@ impl Import {
 		self.track.abort(err);
 	}
 
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the importer back
-	/// unchanged when a reader does; see
-	/// [`Producer::abort_unwanted`](crate::container::Producer::abort_unwanted).
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the importer back to keep serving without allocating on an idle check"
-	)]
-	pub fn abort_unwanted(self, err: moq_net::Error) -> std::result::Result<(), Self> {
-		self.track.abort_unwanted(err).map_err(|track| Self { track, ..self })
-	}
-
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> Result<()> {
 		self.track.cut(end)?;
@@ -229,12 +218,6 @@ impl Import {
 	/// [`Producer::report_bitrate`](crate::container::Producer::report_bitrate).
 	pub fn report_bitrate(&self, bitrate: moq_net::bandwidth::Rate) {
 		self.track.report_bitrate(bitrate);
-	}
-
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.track.seek(start)?;
-		Ok(())
 	}
 
 	/// Record a frame's reorder delay (`PTS - DTS`) so the catalog `jitter` reflects the
@@ -355,8 +338,10 @@ pub(crate) fn config_from_avcc(avcc_bytes: &[u8]) -> Result<hang::catalog::Video
 	});
 	config.coded_width = avcc.coded_width;
 	config.coded_height = avcc.coded_height;
-	config.interlaced = avcc.sps.first().and_then(|sps| super::sps_interlaced(sps)) == Some(true);
-	if let Some(vui) = avcc.sps.first().and_then(|sps| super::sps_vui(sps)) {
+	// The same SPS the coded size came from: the first that parses.
+	let sps = avcc.sps.iter().find(|nal| Sps::parse(nal).is_ok());
+	config.interlaced = sps.and_then(|sps| super::sps_interlaced(sps)) == Some(true);
+	if let Some(vui) = sps.and_then(|sps| super::sps_vui(sps)) {
 		vui.apply(&mut config);
 	}
 	config.description = Some(Bytes::copy_from_slice(avcc_bytes));

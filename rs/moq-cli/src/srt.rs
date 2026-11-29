@@ -52,14 +52,14 @@ pub struct ExportArgs {
 	#[usage(flatten)]
 	pub endpoint: Args,
 
-	/// How long to wait for the same publisher instance, or with `--stitch` a replacement, to
+	/// How long to wait for the same publisher identity, or with `--stitch` a replacement, to
 	/// come back once the broadcast ends (e.g. `10s`), then carry on with the same stream.
-	/// Zero follows only an instance already serving. A replacement ends the stream unless
+	/// Zero follows only an identity already serving. A replacement ends the stream unless
 	/// `--stitch` is passed.
 	#[usage(long, default = "0s")]
 	pub follow: moq_tokio::cli::Duration,
 
-	/// Follow another publisher instance that replaces the broadcast, as a full program switch
+	/// Follow another publisher identity that replaces the broadcast, as a full program switch
 	/// on the same SRT connection.
 	#[usage(long)]
 	pub stitch: bool,
@@ -73,6 +73,13 @@ impl ImportArgs {
 			TsProgram::All => moq_srt::Program::All,
 		})
 	}
+}
+
+/// The library config for `--latency`.
+fn config(latency: Duration) -> moq_srt::Config {
+	let mut config = moq_srt::Config::default();
+	config.latency = latency;
+	config
 }
 
 /// Point a multi-program refusal at the flag that resolves it.
@@ -100,7 +107,7 @@ pub async fn listen_import(
 ) -> anyhow::Result<()> {
 	let ImportTarget { origin, name, ingest } = target;
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr, latency).await?;
+	let mut server = Server::bind(addr, config(latency)).await?;
 	tracing::info!(%addr, %name, "SRT listening (import)");
 	notify_ready();
 
@@ -140,7 +147,7 @@ pub async fn listen_export(
 	args: ExportArgs,
 ) -> anyhow::Result<()> {
 	let name = moq_net::Path::new(&name)?;
-	let mut server = Server::bind(addr, Duration::from(args.endpoint.latency)).await?;
+	let mut server = Server::bind(addr, config(args.endpoint.latency.into())).await?;
 	let (follow, stitch) = (args.follow.into(), args.stitch);
 	tracing::info!(%addr, %name, "SRT listening (export)");
 	notify_ready();
@@ -183,8 +190,7 @@ pub async fn connect_import(
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "SRT client pulling");
 	notify_ready();
 
-	let mut client = moq_srt::Client::new(addr, resource);
-	client.latency = latency;
+	let client = moq_srt::Client::new(addr, resource, config(latency)).map_err(suggest_program)?;
 	let mut import = Import::new(&target.origin, name);
 	import.ingest = target.ingest;
 	import.program = program;
@@ -203,8 +209,7 @@ pub async fn connect_export(
 	tracing::info!(url = %RedactedUrl::new(&url), %name, "SRT client pushing");
 	notify_ready();
 
-	let mut client = moq_srt::Client::new(addr, resource);
-	client.latency = args.endpoint.latency.into();
+	let client = moq_srt::Client::new(addr, resource, config(args.endpoint.latency.into()))?;
 	let mut export = Export::new(&origin, name);
 	export.follow = args.follow.into();
 	export.stitch = args.stitch;

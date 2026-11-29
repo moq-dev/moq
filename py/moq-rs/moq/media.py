@@ -221,32 +221,11 @@ class TrackProducer:
     def cut(self) -> None:
         """Draw a group boundary here.
 
-        Audio has no boundary of its own (every packet is independently
-        decodable), so this is the only thing that gives it groups: call it
-        after every frame for one group (one QUIC stream) the relay forwards
-        without waiting, or at a segment cadence to align with video. Video
-        groups at its own keyframes and needs this only to override that.
+        Audio closes a group (one QUIC stream) on its own once it holds about
+        100 ms, and video at its keyframes, so this only closes one early,
+        such as at a segment boundary.
         """
         self._inner.cut()
-
-    def seek(self, start: int) -> None:
-        """Draw a group boundary and number the next group ``start``.
-
-        :meth:`cut` with an explicit start, for a publisher whose group
-        numbers have to be deterministic: two encoders aligning per GOP so a
-        consumer can fail over between them.
-        """
-        self._inner.seek(start)
-
-    def abort_unwanted(self, error_code: int) -> bool:
-        """Abort this track with an application error code, but only while nobody wants it.
-
-        Call it once :meth:`TrackDemand.wanted_changed` returns ``False``. Returns ``True`` once
-        the track is closed, and ``False``, leaving the track open, when a reader joined since;
-        keep serving and wait for the next ``None`` on a fresh ``demand()``: one that already
-        returned ``None`` misses a reader that came and went, and waits on.
-        """
-        return self._inner.abort_unwanted(error_code)
 
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers."""
@@ -275,10 +254,6 @@ class ContainerProducer:
         (MKV, TS, FLV) ignore it.
         """
         self._inner.cut()
-
-    def seek(self, start: int) -> None:
-        """Start a new segment and number its groups ``start``."""
-        self._inner.seek(start)
 
     def finish(self) -> None:
         """Finish every track this container publishes."""
@@ -319,16 +294,6 @@ class TrackStreamProducer:
         itself enabled, at the next keyframe in the stream.
         """
         self._inner.set_enabled(enabled)
-
-    def abort_unwanted(self, error_code: int) -> bool:
-        """Abort this track with an application error code, but only while nobody wants it.
-
-        Call it once :meth:`TrackDemand.wanted_changed` returns ``False``. Returns ``True`` once
-        the track is closed, and ``False``, leaving the track open, when a reader joined since;
-        keep serving and wait for the next ``None`` on a fresh ``demand()``: one that already
-        returned ``None`` misses a reader that came and went, and waits on.
-        """
-        return self._inner.abort_unwanted(error_code)
 
     def finish(self) -> None:
         """Finish publishing and flush a clean end to subscribers."""
@@ -392,16 +357,18 @@ class GroupConsumer(_Stream[MediaFrame]):
     async context manager that cancels on exit.
     """
 
-    def __init__(self, group: _subscribe.GroupConsumer, container: Container) -> None:
-        """Decode ``group`` with the track's container, as each frame lands.
+    def __init__(self, group: _subscribe.GroupConsumer, id: str, rendition: Video | Audio) -> None:
+        """Decode ``group`` with the catalog rendition ``id``'s container and media role, as each frame lands.
 
+        Only the rendition's role and container are used, since ``group`` is
+        already the track's; the role tells an endpoint marker from a frame.
         Frame timestamps are container media time, not the transport's. Which
         groups arrive, and how long a stalled one stays readable, is the
         subscription's ``delay.max``. Takes over ``group``, whose handle is
         closed afterward; raises ``Error.AlreadyCommitted`` if it has already
         read a frame.
         """
-        self._inner = MoqMediaGroupConsumer(group._inner, container)
+        self._inner = MoqMediaGroupConsumer(group._inner, _rendition(id, rendition))
 
     @classmethod
     def _from_inner(cls, inner: MoqMediaGroupConsumer) -> GroupConsumer:

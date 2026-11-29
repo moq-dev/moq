@@ -31,13 +31,10 @@ const MAX_BACKWARD: std::time::Duration = std::time::Duration::from_secs(1);
 /// lands anywhere in a 32-bit range, hours away.
 const MAX_FORWARD: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long a request may go unanswered, or the session without a frame, before it counts as
-/// stuck. retina's keepalives only prove the server answers, not that the camera sends media.
+/// The default [`Config::timeout`].
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long every video stream may go without a keyframe after PLAY. One that never sends any
-/// would withhold the catalog while the session's other streams keep [`TIMEOUT`] from firing.
-/// Generous, since a camera's "smart" codec can stretch the keyframe interval well past 10s.
+/// The default [`Config::keyframe_timeout`].
 const KEYFRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long after its first frame a session waits for every stream's RTCP sender report: RFC 3550's
@@ -75,8 +72,35 @@ pub enum End {
 	/// The session's RTP timeline jumped, so its tracks finished before the jump.
 	///
 	/// Its timestamps no longer continue the broadcast's, so the caller finishes the
-	/// broadcast and restarts every session sharing it under a fresh instance.
+	/// broadcast and restarts every session sharing it under a fresh identity.
 	Jumped,
+}
+
+/// How a [`Client`] decides a session is stuck.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Config {
+	/// How long a request may go unanswered, or the session without a frame, before it
+	/// counts as stuck. retina's keepalives only prove the server answers, not that the
+	/// camera sends media. 10 s by default.
+	pub timeout: std::time::Duration,
+
+	/// How long every video stream may go without a keyframe: from PLAY while no frame has
+	/// arrived, from the end of the up to 5 s wait for sender reports once one has, and from a
+	/// lost packet that left a started stream waiting for its next. One that never sends any
+	/// would withhold the catalog while the session's other streams keep
+	/// [`timeout`](Self::timeout) from firing. 30 s by default: generous, since a camera's
+	/// "smart" codec can stretch the keyframe interval well past 10 s.
+	pub keyframe_timeout: std::time::Duration,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			timeout: TIMEOUT,
+			keyframe_timeout: KEYFRAME_TIMEOUT,
+		}
+	}
 }
 
 /// An RTSP source to pull, such as an IP camera's stream URL.
@@ -88,8 +112,10 @@ pub struct Client {
 	/// The URL without its userinfo.
 	url: Url,
 	creds: Option<Credentials>,
-	/// [`TIMEOUT`], lengthened by tests so only [`KEYFRAME_TIMEOUT`] fires.
+	/// [`Config::timeout`].
 	timeout: std::time::Duration,
+	/// [`Config::keyframe_timeout`].
+	keyframe_timeout: std::time::Duration,
 	/// [`MAX_FORWARD`], shortened by tests.
 	max_forward: std::time::Duration,
 	/// [`REPORT_INTERVAL`], shortened by tests.
@@ -97,8 +123,12 @@ pub struct Client {
 }
 
 impl Client {
-	/// Pull from `url`, taking any credentials out of its userinfo.
-	pub fn new(mut url: Url) -> Result<Self> {
+	/// Pull from `url`, taking any credentials out of its userinfo, as `config` says.
+	pub fn new(mut url: Url, config: Config) -> Result<Self> {
+		let Config {
+			timeout,
+			keyframe_timeout,
+		} = config;
 		if url.scheme() != "rtsp" {
 			return Err(Error::InvalidUrl(format!(
 				"expected the rtsp scheme, got {}",
@@ -131,7 +161,8 @@ impl Client {
 		Ok(Self {
 			url,
 			creds,
-			timeout: TIMEOUT,
+			timeout,
+			keyframe_timeout,
 			max_forward: MAX_FORWARD,
 			report_wait: REPORT_INTERVAL,
 		})
@@ -243,7 +274,10 @@ impl Client {
 						};
 						let config = aac::config(params.extra_data())?;
 						let track = broadcast.unique_track(".aac", catalog.track_info(hang::catalog::PRIORITY.audio));
-						Track::Aac(Box::new(aac::Import::new(track, reserved.clone(), config)?))
+						Track::Aac {
+							import: Box::new(aac::Import::new(track, reserved.clone(), config)?),
+							join: moq_mux::container::Join::default(),
+						}
 					}
 				};
 				ingest.streams[*index] = Some(Stream {
@@ -279,10 +313,17 @@ impl Client {
 			// Measured from the last frame, so RTCP reports alone cannot keep a dead camera alive.
 			let mut deadline = playing.saturating_add(self.timeout);
 			let end = loop {
+				// A video stream still owed its first keyframe fails the session on its own clock,
+				// which may come before the inactivity deadline.
+				let keyframe = ingest.keyframe_deadline(playing, self.keyframe_timeout);
 				// A report wait that ends first releases the frames it held, with or without another.
 				let due = ingest.timing.due().filter(|due| *due < deadline);
-				let item = match kio::clock::timeout_at(due.unwrap_or(deadline), session.next()).await {
+				let wake = [due, keyframe].into_iter().flatten().fold(deadline, std::cmp::min);
+				let item = match kio::clock::timeout_at(wake, session.next()).await {
 					Ok(item) => item,
+					Err(_) if keyframe.is_some_and(|at| at <= wake) => {
+						return Err(Error::Stalled(self.keyframe_timeout));
+					}
 					Err(_) if due.is_some() => {
 						ingest.expire(false)?;
 						continue;
@@ -301,8 +342,12 @@ impl Client {
 				if ingest.push(item, session.streams())?.is_some() {
 					break End::Jumped;
 				}
-				if ingest.awaiting_keyframe(playing, KEYFRAME_TIMEOUT) {
-					return Err(Error::Stalled(KEYFRAME_TIMEOUT));
+				// Checked here too, since frames that keep arriving win every timed read.
+				if ingest
+					.keyframe_deadline(playing, self.keyframe_timeout)
+					.is_some_and(|at| at <= kio::clock::now())
+				{
+					return Err(Error::Stalled(self.keyframe_timeout));
 				}
 			};
 			if end == End::Jumped {
@@ -352,7 +397,11 @@ enum Kind {
 
 enum Track {
 	Video(Box<Video>),
-	Aac(Box<aac::Import>),
+	Aac {
+		import: Box<aac::Import>,
+		/// Where the open group closes.
+		join: moq_mux::container::Join,
+	},
 }
 
 impl Track {
@@ -363,7 +412,7 @@ impl Track {
 				Video::H264 { import, .. } => import.finish().map(drop),
 				Video::H265 { import, .. } => import.finish().map(drop),
 			},
-			Self::Aac(import) => import.finish().map(drop),
+			Self::Aac { import, .. } => import.finish().map(drop),
 		}
 	}
 
@@ -373,7 +422,7 @@ impl Track {
 				Video::H264 { import, .. } => import.abort(err),
 				Video::H265 { import, .. } => import.abort(err),
 			},
-			Self::Aac(import) => import.abort(err),
+			Self::Aac { import, .. } => import.abort(err),
 		}
 	}
 }
@@ -498,23 +547,18 @@ impl Stream {
 	/// Whether the stream's sender report settles its placement, or it no longer needs one.
 	///
 	/// A later frame only lowers the bound, so a report capturing frames too long before they
-	/// arrived may still agree with the arrivals once live frames follow a replayed burst: the wait
-	/// goes on for it while a replay, at most one group and so at most [`KEYFRAME_TIMEOUT`] old,
-	/// could explain the gap. A camera clock further behind, or ahead (never set reads as 2036),
-	/// never comes to agree.
+	/// arrived may still agree with the arrivals once live frames follow a replayed burst. A report
+	/// that never agrees, from a camera clock set wrong, settles nothing either: the stream waits out
+	/// the report interval as without one, since a replay drains for a while and holds the bound
+	/// late until it is over.
 	fn reported(&self) -> bool {
-		let latest = MAX_CAPTURE_LATENCY.as_micros() as i128;
-		let replayed = latest + KEYFRAME_TIMEOUT.as_micros() as i128;
 		match self.clock {
 			StreamClock::Placed(_) => true,
 			StreamClock::Unplaced { report: None, .. } => false,
 			StreamClock::Unplaced {
 				report: Some(report),
 				bound,
-			} => bound.is_none_or(|bound| {
-				let gap = bound - report;
-				gap <= latest || gap > replayed
-			}),
+			} => bound.is_none_or(|bound| usable(report, bound)),
 		}
 	}
 
@@ -583,8 +627,8 @@ enum Timing {
 	Waiting(Box<Waiting>),
 	/// Placed: the timebase's zero is `reference`, in Unix microseconds, [`LEAD`] before the
 	/// earliest stream zero, so each stream's timestamps are its own moved by its zero's distance
-	/// from it.
-	Placed { reference: i128 },
+	/// from it. Placed `at` that instant, which a stream's wait for its first keyframe counts from.
+	Placed { reference: i128, at: kio::clock::Instant },
 }
 
 struct Waiting {
@@ -616,11 +660,13 @@ impl Timing {
 
 impl Waiting {
 	/// Hold a frame of `stream_id`, keeping only what a decoder needs: a video stream from its
-	/// latest keyframe on, and audio from the first video held on in a session with video, since
-	/// audio waits for the video's first keyframe.
+	/// latest random access point on, and audio from the first video held on in a session with
+	/// video, since audio waits for the video's first keyframe.
 	fn hold(&mut self, item: CodecItem, params: Option<VideoParameters>, video: bool) {
 		if let Some((stream_id, ..)) = media(&item) {
 			self.since.get_or_insert_with(kio::clock::now);
+			// Only a picture whole at once replaces what is held: a gradual-refresh recovery point,
+			// which retina calls no random access point, is whole only once its refresh completes.
 			// A damaged keyframe publishes nothing, so it never evicts a clean group held before it.
 			if matches!(&item, CodecItem::VideoFrame(frame) if frame.is_random_access_point() && frame.loss() == 0) {
 				self.held
@@ -831,7 +877,7 @@ impl Ingest {
 
 		// A host whose wall clock is unset has no wall to place on: the timebase then anchors on the
 		// first frame's arrival, as any importer's does.
-		if kio::clock::wall() >= kio::clock::Wall::MOQ_EPOCH {
+		if kio::clock::wall() >= moq_net::time::EPOCH {
 			let wall = u64::try_from(reference)
 				.ok()
 				.and_then(|micros| kio::clock::Wall::UNIX_EPOCH.checked_add(std::time::Duration::from_micros(micros)))
@@ -840,7 +886,13 @@ impl Ingest {
 		}
 
 		// The session is placed: the catalog may go out.
-		let Timing::Waiting(waiting) = std::mem::replace(&mut self.timing, Timing::Placed { reference }) else {
+		let Timing::Waiting(waiting) = std::mem::replace(
+			&mut self.timing,
+			Timing::Placed {
+				reference,
+				at: kio::clock::now(),
+			},
+		) else {
 			unreachable!("only a waiting session is released");
 		};
 		let Waiting { gate, held, .. } = *waiting;
@@ -853,13 +905,15 @@ impl Ingest {
 
 	/// Publish one depacketized item under its stream's video `params`.
 	fn publish(&mut self, item: CodecItem, params: Option<&VideoParameters>) -> Result<()> {
-		let (stream_id, timestamp, data, changed, loss) = match &item {
+		// An audio frame's length in clock units, so the frame that fills a group closes it.
+		let (stream_id, timestamp, data, changed, loss, length) = match &item {
 			CodecItem::VideoFrame(frame) => (
 				frame.stream_id(),
 				frame.timestamp(),
 				frame.data(),
 				frame.has_new_parameters(),
 				frame.loss(),
+				None,
 			),
 			CodecItem::AudioFrame(frame) => (
 				frame.stream_id(),
@@ -868,10 +922,11 @@ impl Ingest {
 				false,
 				// AAC packets decode alone, and the decoder conceals a lost one.
 				0,
+				Some(frame.frame_length().get()),
 			),
 			_ => return Ok(()),
 		};
-		let Timing::Placed { reference } = self.timing else {
+		let Timing::Placed { reference, .. } = self.timing else {
 			unreachable!("frames publish once the session is placed");
 		};
 		let Some(stream) = self.streams.get_mut(stream_id).and_then(Option::as_mut) else {
@@ -926,7 +981,7 @@ impl Ingest {
 				}
 				video.decode(frames)?;
 			}
-			Track::Aac(import) => {
+			Track::Aac { import, join } => {
 				if !stream.started {
 					// Audio waits for the first keyframe too.
 					if self.video && !self.started {
@@ -935,25 +990,44 @@ impl Ingest {
 					stream.started = true;
 				}
 				import.decode(data, Some(pts))?;
-				// Each packet its own group (one QUIC stream), so relays forward it at once.
-				import.cut(None)?;
+				// Each packet forwards as it is written; its group closes once it carries a join.
+				let length = moq_net::Timestamp::from_scale(length.map_or(0, u64::from), u64::from(rate));
+				let end = length
+					.and_then(|length| pts.checked_add(length))
+					.map_err(moq_mux::Error::from)?;
+				if let Some(end) = join.fill(pts, end) {
+					import.cut(Some(end))?;
+				}
 			}
 		}
 		Ok(())
 	}
 
-	/// Whether a video stream has waited longer than `timeout` for a keyframe: its first since
-	/// `playing`, or its next since a loss held it. A session waiting for a sender report holds
-	/// its keyframes, so that wait counts too.
-	fn awaiting_keyframe(&self, playing: kio::clock::Instant, timeout: std::time::Duration) -> bool {
-		self.streams.iter().flatten().any(|stream| {
-			let since = match stream.held {
-				Some(held) => held,
-				None if !stream.started => playing,
-				None => return false,
-			};
-			matches!(stream.track, Track::Video(_)) && since.elapsed() > timeout
-		})
+	/// When the first video stream still owed a keyframe gives up: its first since the session
+	/// was placed (or since `playing`, while nothing is held), or its next since a loss held it.
+	fn keyframe_deadline(
+		&self,
+		playing: kio::clock::Instant,
+		timeout: std::time::Duration,
+	) -> Option<kio::clock::Instant> {
+		// Frames held for sender reports publish when the wait ends, on its own clock, so no
+		// keyframe is owed before then.
+		let first = match &self.timing {
+			Timing::Waiting(waiting) if waiting.since.is_some() => return None,
+			Timing::Waiting(_) => playing,
+			Timing::Placed { at, .. } => *at,
+		};
+		self.streams
+			.iter()
+			.flatten()
+			.filter(|stream| matches!(stream.track, Track::Video(_)))
+			.filter_map(|stream| match stream.held {
+				Some(held) => Some(held),
+				None if !stream.started => Some(first),
+				None => None,
+			})
+			.map(|since| since.saturating_add(timeout))
+			.min()
 	}
 
 	/// Flush every track and end it cleanly, reporting the first failure.
@@ -1003,7 +1077,7 @@ mod tests {
 
 	/// A client whose session is placed on its first frame, unless a test waits for sender reports.
 	fn client(url: Url) -> Client {
-		Client::new(url).unwrap().waiting(Duration::ZERO)
+		Client::new(url, Config::default()).unwrap().waiting(Duration::ZERO)
 	}
 
 	impl Client {
@@ -1029,7 +1103,12 @@ mod tests {
 		let mut updates = catalog.consume().unwrap();
 		within("the catalog", async {
 			loop {
-				let snapshot = updates.next().await.expect("catalog update").expect("catalog open");
+				let snapshot = updates
+					.next()
+					.await
+					.expect("catalog update")
+					.expect("catalog open")
+					.value;
 				if snapshot.video.renditions.len() == video && snapshot.audio.renditions.len() == audio {
 					return snapshot;
 				}
@@ -1297,7 +1376,7 @@ mod tests {
 
 	/// Two sessions (a camera's SD and HD URLs) publish renditions of one broadcast. When one
 	/// session's timeline jumps, the caller ends the broadcast and restarts both under a fresh
-	/// instance, each new broadcast with its own catalog.
+	/// identity, each new broadcast with its own catalog.
 	#[tokio::test]
 	async fn two_sessions_restart_together_on_a_jump() {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
@@ -1320,7 +1399,7 @@ mod tests {
 					let mut catalog =
 						moq_mux::catalog::Producer::new(&mut broadcast.clone(), Default::default()).unwrap();
 					published_tx
-						.send((route.instance(), broadcast.clone(), catalog.clone()))
+						.send((route.identity(), broadcast.clone(), catalog.clone()))
 						.unwrap();
 					// The first session to return ends the run; dropping the other's pull
 					// finishes its tracks.
@@ -1336,10 +1415,10 @@ mod tests {
 			}
 		});
 
-		let mut instances = Vec::new();
+		let mut identities = Vec::new();
 		for run in 0..2 {
-			let (instance, broadcast, catalog) = within("the broadcast", published.recv()).await.unwrap();
-			instances.push(instance);
+			let (identity, broadcast, catalog) = within("the broadcast", published.recv()).await.unwrap();
+			identities.push(identity);
 			let mut sd_session = within("SD PLAY", sd.accept(500)).await;
 			let mut hd_session = within("HD PLAY", hd.accept(9000)).await;
 			sd_session.video(0, 500, &[fake::H264_IDR]).await;
@@ -1366,7 +1445,7 @@ mod tests {
 		let ends = within("the caller", caller).await.unwrap();
 		assert_eq!(ends[0], End::Jumped);
 		assert_eq!(ends[1], End::Closed);
-		assert_ne!(instances[1], instances[0], "the restart mints a fresh instance");
+		assert_ne!(identities[1], identities[0], "the restart mints a fresh identity");
 	}
 
 	/// Credentials come out of the URL, never reach a log, and still authenticate.
@@ -1497,6 +1576,104 @@ mod tests {
 		);
 	}
 
+	/// A camera that answers PLAY and sends nothing fails on a keyframe timeout shorter than
+	/// the inactivity one, rather than waiting out the longer.
+	#[tokio::test]
+	async fn a_silent_camera_stalls_on_the_shorter_keyframe_timeout() {
+		let clock = manual();
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (broadcast, catalog) = broadcast();
+		let mut client = client(server.url());
+		client.keyframe_timeout = Duration::from_secs(2);
+		let mut pull = tokio::spawn(async move { client.pull(&broadcast, &catalog).await });
+
+		let _session = within("PLAY", server.accept(0)).await;
+		// Short of the 10 s inactivity timeout, so only the keyframe deadline can end it.
+		let err = within("the pull", async {
+			for _ in 0..9 {
+				// Driver turns, so the pull reads the PLAY reply and reaches its timed read: on
+				// this current-thread runtime a yield resumes only after the I/O driver polls.
+				for _ in 0..20 {
+					tokio::task::yield_now().await;
+				}
+				if pull.is_finished() {
+					return (&mut pull).await.unwrap().unwrap_err();
+				}
+				clock.advance(Duration::from_secs(1));
+			}
+			panic!("the pull outlived its keyframe timeout")
+		})
+		.await;
+		assert!(
+			matches!(err, Error::Stalled(timeout) if timeout == Duration::from_secs(2)),
+			"{err}"
+		);
+	}
+
+	/// A keyframe held while the session waits for sender reports is owed to no keyframe
+	/// timeout shorter than that wait: it publishes when the wait ends, and only inactivity
+	/// ends the quiet session after it.
+	#[tokio::test]
+	async fn a_keyframe_held_for_reports_satisfies_the_keyframe_timeout() {
+		let clock = manual();
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (broadcast, catalog) = broadcast();
+		let mut client = client(server.url()).waiting(super::REPORT_INTERVAL);
+		client.keyframe_timeout = Duration::from_secs(2);
+		let mut pull = tokio::spawn(async move { client.pull(&broadcast, &catalog).await });
+
+		let mut session = within("PLAY", server.accept(0)).await;
+		session.video(0, 0, &[fake::H264_IDR]).await;
+		held_past_keyframe_timeout(&clock, &mut pull).await;
+	}
+
+	/// A camera opening on a gradual-refresh recovery point, which retina calls no random access
+	/// point but the splitter publishes from, holds its keyframe through the report wait too.
+	#[tokio::test]
+	async fn a_recovery_point_held_for_reports_satisfies_the_keyframe_timeout() {
+		let clock = manual();
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (broadcast, catalog) = broadcast();
+		let mut client = client(server.url()).waiting(super::REPORT_INTERVAL);
+		client.keyframe_timeout = Duration::from_secs(2);
+		let mut pull = tokio::spawn(async move { client.pull(&broadcast, &catalog).await });
+
+		let mut session = within("PLAY", server.accept(0)).await;
+		// recovery_frame_cnt = 1.
+		session
+			.video(0, 0, &[&[0x06, 0x06, 0x01, 0x40, 0x80], fake::H264_SLICE])
+			.await;
+		held_past_keyframe_timeout(&clock, &mut pull).await;
+	}
+
+	/// Run a pull holding a keyframe for sender reports past its 2 s keyframe timeout, asserting
+	/// only the inactivity timeout ends it.
+	async fn held_past_keyframe_timeout(
+		clock: &kio::clock::Installed,
+		pull: &mut tokio::task::JoinHandle<Result<End>>,
+	) {
+		let err = within("the pull", async {
+			for second in 0..20 {
+				// Driver turns, so the pull reads what was sent and reaches its timed read: on
+				// this current-thread runtime a yield resumes only after the I/O driver polls.
+				for _ in 0..20 {
+					tokio::task::yield_now().await;
+				}
+				if pull.is_finished() {
+					assert!(second >= 10, "ended after {second} s, before the inactivity timeout");
+					return pull.await.unwrap().unwrap_err();
+				}
+				clock.advance(Duration::from_secs(1));
+			}
+			panic!("the pull outlived its inactivity timeout")
+		})
+		.await;
+		assert!(
+			matches!(err, Error::Stalled(timeout) if timeout == super::TIMEOUT),
+			"{err}"
+		);
+	}
+
 	/// A stream that pauses, such as motion-triggered video beside continuous audio, returns as
 	/// far ahead as it paused, which continues the timeline rather than jumping it.
 	#[tokio::test]
@@ -1616,6 +1793,31 @@ mod tests {
 			"the clean group publishes, the lossy keyframe does not"
 		);
 		assert!(frames[0].keyframe && !frames[1].keyframe);
+	}
+
+	/// A gradual-refresh recovery point during a report wait leaves the IDR held before it to
+	/// publish: its pictures are whole only once the refresh completes, which an IDR's are at once.
+	#[tokio::test]
+	async fn a_gradual_refresh_keeps_the_held_idr() {
+		kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (broadcast, catalog, pull) = pull(client(server.url()).waiting(10 * WAIT));
+
+		let mut session = within("PLAY", server.accept(0)).await;
+		let captured = wall_now();
+		session.video(0, 0, &[fake::H264_IDR]).await;
+		// recovery_frame_cnt = 1.
+		session
+			.video(0, FRAME, &[&[0x06, 0x06, 0x01, 0x40, 0x80], fake::H264_SLICE])
+			.await;
+		session.report(0, 0, ntp(captured)).await;
+		let snapshot = catalog_with(&catalog, 1, 0).await;
+		let reader = subscribe(&broadcast, video_track(&snapshot)).await;
+		session.close().await;
+		assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
+
+		let frames = frames(reader).await;
+		assert_eq!(frames.len(), 2, "the IDR publishes ahead of the recovery point");
 	}
 
 	/// A camera resetting its RTP clock during a report wait ends the pull with `Jumped`, rather
@@ -1775,12 +1977,12 @@ mod tests {
 	}
 
 	/// A camera whose clock was never set reports NTP time zero, which no later frame brings
-	/// closer: no waiting on it either.
+	/// closer: the stream is timed at its arrivals once the wait is over, as without a report.
 	#[tokio::test]
-	async fn a_camera_clock_never_set_ends_the_wait() {
+	async fn a_camera_clock_never_set_is_timed_at_arrival() {
 		kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 		let server = Server::bind(vec![Media::H265]).await;
-		let client = client(server.url()).waiting(10 * WAIT);
+		let client = client(server.url()).waiting(Duration::from_millis(200));
 		let (broadcast, catalog, pull) = pull(client);
 
 		let mut session = within("PLAY", server.accept(0)).await;
@@ -1802,12 +2004,12 @@ mod tests {
 	}
 
 	/// A camera clock that booted at a past date reports captures years before their arrival,
-	/// further than any replay explains: no waiting on it either.
+	/// further than any replay explains: the stream is timed at its arrivals once the wait is over.
 	#[tokio::test]
-	async fn a_camera_clock_in_the_past_ends_the_wait() {
+	async fn a_camera_clock_in_the_past_is_timed_at_arrival() {
 		kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
 		let server = Server::bind(vec![Media::H265]).await;
-		let client = client(server.url()).waiting(10 * WAIT);
+		let client = client(server.url()).waiting(Duration::from_millis(200));
 		let (broadcast, catalog, pull) = pull(client);
 
 		let mut session = within("PLAY", server.accept(0)).await;
@@ -1901,7 +2103,7 @@ mod tests {
 			&broadcast,
 			(
 				"0.hev1".to_string(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 			),
 		)
 		.await;
@@ -2192,6 +2394,80 @@ mod tests {
 		assert_eq!(wall_of(&snapshot, &video[1]), captured + 8_000_000);
 	}
 
+	/// A replayed group arrives faster than the live pace, so its first frames look captured as they
+	/// arrived: with a report too far off to time it, the stream waits out the report interval and
+	/// is timed on its live frames, or every frame would land after it arrived.
+	#[tokio::test]
+	async fn a_replay_with_a_wrong_camera_clock_publishes_nothing_in_the_future() {
+		kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
+		let server = Server::bind(vec![Media::H265]).await;
+		let (broadcast, catalog, pull) = pull(client(server.url()).waiting(Duration::from_millis(500)));
+
+		let mut session = within("PLAY", server.accept(0)).await;
+		// The replayed keyframe was captured 300 ms before the live start, which is now.
+		let live = 27_000;
+		let sent = wall_now();
+		session.video(0, 0, H265_KEYFRAME).await;
+		session.video(0, FRAME, &[fake::H265_TRAIL]).await;
+		// A camera clock 15 min ahead.
+		session.report(0, 0, ntp(sent + 900_000_000)).await;
+		session.video(0, live, &[fake::H265_TRAIL]).await;
+		let snapshot = catalog_with(&catalog, 1, 0).await;
+		let listed = wall_now();
+		let video = subscribe(&broadcast, video_track(&snapshot)).await;
+		session.close().await;
+		assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
+
+		let video = frames(video).await;
+		assert_eq!(video.len(), 3, "the replayed group publishes, then the live frame");
+		for frame in &video {
+			let wall = wall_of(&snapshot, frame);
+			assert!(
+				wall <= listed,
+				"timed {} µs after the catalog was listed",
+				wall - listed
+			);
+		}
+	}
+
+	/// The same replay, on exact arrivals: a report too far off to time the stream settles nothing,
+	/// so the replay alone can't place it, and the live frame's arrival puts the replayed keyframe
+	/// exactly as far before it as their timestamps are apart.
+	#[test]
+	fn a_replay_with_a_wrong_camera_clock_is_placed_on_its_live_frames() {
+		let (broadcast, catalog) = broadcast();
+		let track = broadcast.unique_track(".aac", catalog.track_info(hang::catalog::PRIORITY.audio));
+		let config = aac::config(fake::AAC_CONFIG).unwrap();
+		let mut stream = Stream {
+			track: Track::Aac {
+				import: Box::new(aac::Import::new(track, catalog.reserve(), config).unwrap()),
+				join: moq_mux::container::Join::default(),
+			},
+			last: None,
+			started: false,
+			held: None,
+			opened: None,
+			fresh: true,
+			clock: StreamClock::Unplaced {
+				report: None,
+				bound: None,
+			},
+		};
+		let rate = 90_000;
+		let start: i128 = 1_800_000_000_000_000;
+		// The replayed keyframe and the next frame, 40 ms later, arrive together.
+		stream.arrived(0, rate, start);
+		stream.arrived(3_600, rate, start + 1_000);
+		// A camera clock 15 min ahead.
+		stream.report(start + 900_000_000);
+		assert!(!stream.reported(), "a report far from the replay settles nothing");
+
+		// The first live frame, captured 300 ms after the replayed keyframe, arrives 5 ms later.
+		stream.arrived(27_000, rate, start + 5_000);
+		assert!(!stream.reported(), "nor from the live frames");
+		assert_eq!(stream.place(0), Some(start + 5_000 - 300_000));
+	}
+
 	/// Two streams whose first packets came a second apart each count from their own: each lands
 	/// where its own sender report says it was captured.
 	#[tokio::test]
@@ -2269,7 +2545,10 @@ mod tests {
 		let config = aac::config(fake::AAC_CONFIG).unwrap();
 		let mut ingest = Ingest {
 			streams: vec![Some(Stream {
-				track: Track::Aac(Box::new(aac::Import::new(track, catalog.reserve(), config).unwrap())),
+				track: Track::Aac {
+					import: Box::new(aac::Import::new(track, catalog.reserve(), config).unwrap()),
+					join: moq_mux::container::Join::default(),
+				},
 				last: None,
 				started: false,
 				held: None,
@@ -2338,7 +2617,7 @@ mod tests {
 	#[test]
 	fn only_rtsp_urls_are_accepted() {
 		assert!(matches!(
-			Client::new("http://camera/stream".parse().unwrap()),
+			Client::new("http://camera/stream".parse().unwrap(), Config::default()),
 			Err(Error::InvalidUrl(_))
 		));
 	}

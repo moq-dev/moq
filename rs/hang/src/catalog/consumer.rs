@@ -21,14 +21,14 @@ pub struct Consumer<E = ()> {
 impl<E: DeserializeOwned + Default> Consumer<E> {
 	/// Read a catalog track, compressed or not, for a reader playing `delay` behind the live edge.
 	///
-	/// Subscribes to it at [`Catalog::default_subscription`]'s priority. A zero `delay` reads only
+	/// Subscribes to it at the catalog's priority, as [`Catalog::default_subscription`] does. A zero `delay` reads only
 	/// the newest catalog, for a reader that applies each on arrival. A reader that holds each update
 	/// until its media reaches the update's timestamp passes its playout delay instead, and reads
 	/// every update in order that it may still need: an update stays deliverable until it falls
 	/// `delay` behind the live edge. See [`moq_json::snapshot::Consumer::new`].
 	pub fn new(track: moq_net::track::Consumer, delay: std::time::Duration) -> Self {
 		let mut config = moq_json::snapshot::consumer::Config::default();
-		config.priority = Catalog::default_subscription().priority;
+		config.priority = crate::catalog::PRIORITY.catalog;
 		config.delay = delay;
 		Self {
 			base: track.broadcast().path.clone(),
@@ -36,6 +36,15 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 			holds: !delay.is_zero(),
 			_ext: std::marker::PhantomData,
 		}
+	}
+
+	/// Wait for the consumer's subscription to resolve, returning the catalog track's info.
+	///
+	/// Fails with [`Error::Moq`](crate::Error::Moq) if the catalog is refused or missing, on the
+	/// same subscription the reads use; see [`moq_json::snapshot::Consumer::poll_info`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
+		Poll::Ready(ready!(self.inner.poll_info(waiter)).map_err(json_error))
 	}
 
 	/// Get the next catalog update and its timestamp, or `None` when the track ends.
@@ -58,11 +67,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 			true => ready!(self.inner.poll_next(waiter)),
 			false => ready!(self.inner.poll_latest(waiter)),
 		};
-		let next = next.map_err(|err| match err {
-			// A transport failure stays typed so callers can tell a lost source from a bad catalog.
-			moq_json::Error::Net(err) => crate::Error::Moq(err),
-			err => crate::Error::Json(err.to_string()),
-		})?;
+		let next = next.map_err(json_error)?;
 		let Some(moq_json::Timed { value, at }) = next else {
 			return Poll::Ready(Ok(None));
 		};
@@ -70,6 +75,14 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		catalog.check_renditions()?;
 		check_resolvable(&self.base, &catalog)?;
 		Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, at))))
+	}
+}
+
+fn json_error(err: moq_json::Error) -> crate::Error {
+	match err {
+		// A transport failure stays typed so callers can tell a lost source from a bad catalog.
+		moq_json::Error::Net(err) => crate::Error::Moq(err),
+		err => crate::Error::Json(err.to_string()),
 	}
 }
 
@@ -151,8 +164,7 @@ mod test {
 				.unwrap();
 			let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
 			let published = serde_json::json!({ "echo": { "path": reference } }).to_string();
-			let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-			group.write_frame(moq_net::Timestamp::ZERO, published).unwrap();
+			let group = track.append_group(moq_net::Timestamp::ZERO, published).unwrap();
 			group.finish().unwrap();
 			let result = consumer.next().await;
 			if accepted {
@@ -177,8 +189,7 @@ mod test {
 				crate::catalog::AudioConfig::new(crate::catalog::AudioCodec::Opus, 48_000, channels),
 			);
 			let at = moq_net::Timestamp::from_millis(ms).unwrap();
-			let mut group = track.append_group(at).unwrap();
-			group.write_frame(at, published.to_json().unwrap()).unwrap();
+			let group = track.append_group(at, published.to_json().unwrap()).unwrap();
 			group.finish().unwrap();
 			assert_eq!(
 				consumer.next().await.unwrap(),
@@ -210,11 +221,8 @@ mod test {
 			for ms in [1_000, 2_000, 3_000] {
 				let mut catalog = Catalog::<()>::default();
 				catalog.sync.interval = Some(std::time::Duration::from_millis(ms));
-				let mut group = track
-					.append_group(moq_net::Timestamp::from_millis(ms).unwrap())
-					.unwrap();
-				group
-					.write_frame(moq_net::Timestamp::from_millis(ms).unwrap(), catalog.to_json().unwrap())
+				let group = track
+					.append_group(moq_net::Timestamp::from_millis(ms).unwrap(), catalog.to_json().unwrap())
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -226,6 +234,19 @@ mod test {
 			}
 			assert_eq!(read, expected, "a {delay}ms delay");
 		}
+	}
+
+	#[tokio::test]
+	async fn a_refused_catalog_fails_the_subscribe() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let request = broadcast.reserve_track(Catalog::DEFAULT_NAME).unwrap();
+		let consumer = broadcast.consume();
+		let subscribing = Catalog::<()>::subscribe(&consumer);
+		request.reject(moq_net::Error::NotFound);
+		assert!(matches!(
+			subscribing.await,
+			Err(crate::Error::Moq(moq_net::Error::NotFound))
+		));
 	}
 
 	#[tokio::test]
@@ -249,9 +270,8 @@ mod test {
 			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 			.unwrap();
 		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		group
-			.write_frame(moq_net::Timestamp::ZERO, r#"{"version":5,"video":[]}"#)
+		let group = track
+			.append_group(moq_net::Timestamp::ZERO, r#"{"version":5,"video":[]}"#)
 			.unwrap();
 		group.finish().unwrap();
 		assert!(matches!(

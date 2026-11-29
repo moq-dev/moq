@@ -4,18 +4,24 @@
  * @module
  */
 
+import { Wall } from "@moq/clock";
 import type { Path } from "@moq/net";
 import * as z from "zod/mini";
+import { MOQ_EPOCH_UNIX_MILLIS } from "./catalog/clock.ts";
 import { u53Schema } from "./catalog/integers.ts";
-import { renditionsSchema } from "./snapshot.ts";
+import { millisSchema, renditionsSchema, toWire } from "./snapshot.ts";
 import { TransportSchema } from "./stats.ts";
 
 /** The newest received media timestamp paired with its arrival wall time. */
 export const ArrivalSchema = z.object({
-	// Media timestamp in milliseconds.
-	timestamp: u53Schema,
-	// Arrival milliseconds since the MoQ epoch.
-	wall: u53Schema,
+	// Media timestamp, in milliseconds on the wire.
+	timestamp: millisSchema,
+	// Arrival wall time, in milliseconds since the MoQ epoch on the wire.
+	wall: z.pipe(
+		// Bounded so the Unix time it shifts to stays an exact integer.
+		z.number().check(z.int(), z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER - MOQ_EPOCH_UNIX_MILLIS)),
+		z.transform((millis) => Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + millis)),
+	),
 });
 /** The newest received media timestamp and its wall-clock arrival. */
 export type Arrival = z.infer<typeof ArrivalSchema>;
@@ -34,8 +40,8 @@ export const RenditionSchema = z.object({
 	errors: z.optional(u53Schema),
 	// Cumulative playout stalls.
 	stalls: z.optional(u53Schema),
-	// Cumulative stalled duration in milliseconds.
-	stalled: z.optional(u53Schema),
+	// Cumulative time stalled, in milliseconds on the wire.
+	stalled: z.optional(millisSchema),
 	// Cumulative audio buffer underruns.
 	underruns: z.optional(u53Schema),
 	// The newest received media timestamp and its arrival wall time.
@@ -48,7 +54,7 @@ export const RenditionSchema = z.object({
 });
 /** One rendition's delivery counters and latest playout measurements. */
 export type Rendition = z.infer<typeof RenditionSchema>;
-/** One cumulative viewer report, keyed by the catalog's rendition IDs. */
+/** One cumulative viewer report, keyed by the catalog's rendition IDs. Serialize a parsed one through {@link toJSON}. */
 export const SnapshotSchema = z.looseObject({
 	// Connection measurements; unavailable fields remain absent.
 	transport: z.optional(TransportSchema),
@@ -57,8 +63,13 @@ export const SnapshotSchema = z.looseObject({
 });
 /** One viewer report, with application or container sections flattened beside it. */
 export type Snapshot = z.infer<typeof SnapshotSchema>;
-/** What a viewer writes for one report: {@link Snapshot} with plain numbers. */
+/** What a viewer writes for one report: {@link Snapshot} with plain numbers, durations in milliseconds and walls in milliseconds since the MoQ epoch. */
 export type SnapshotInput = z.input<typeof SnapshotSchema>;
+
+/** `snapshot` as its JSON carries it, durations in whole milliseconds and walls in whole milliseconds since the MoQ epoch, ready for `JSON.stringify`. */
+export function toJSON(snapshot: Snapshot): unknown {
+	return toWire(snapshot);
+}
 
 /** The suffix identifying viewer feedback broadcasts at announce time. */
 export const SUFFIX = ".echo";

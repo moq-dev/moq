@@ -4,8 +4,6 @@
 //! that pad's own streaming thread, so this type is touched from one thread and needs no generation
 //! tagging or cross-thread failure map.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 
@@ -109,10 +107,8 @@ pub(super) struct Closed {
 /// An audio or video pad, published through a codec importer.
 struct Media {
 	track: import::Track,
-	/// Audio is independently decodable, so bound its groups by media time instead of keyframes.
+	/// Audio resumes on any frame, since the importer rolls its groups by media time.
 	audio: bool,
-	/// The media time of the first packet in the current audio group.
-	group_start: Option<Duration>,
 	/// Apply a timeline break before the next valid frame, using the normal write error path.
 	discontinuity: bool,
 	/// Video can start or resume mid-GOP, so deltas drop until a keyframe opens a group. Stays set:
@@ -130,16 +126,6 @@ impl Media {
 		if std::mem::take(&mut self.discontinuity) {
 			self.track.discontinuity()?;
 			self.keyframe = !self.audio;
-			self.group_start = None;
-		}
-		let timestamp = Duration::from_micros(micros);
-		if self.audio
-			&& self
-				.group_start
-				.is_some_and(|start| timestamp.saturating_sub(start) >= Duration::from_millis(20))
-		{
-			self.track.cut(None)?;
-			self.group_start = None;
 		}
 		let ts = hang::container::Timestamp::from_micros(micros).ok();
 		match self.track.decode(data, ts) {
@@ -148,13 +134,9 @@ impl Media {
 				// A rejected delta leaves its group open; later deltas cannot decode across that gap.
 				self.track.cut(None)?;
 				self.keyframe = !self.audio;
-				self.group_start = None;
 				return Ok(false);
 			}
 			result => result?,
-		}
-		if self.audio {
-			self.group_start.get_or_insert(timestamp);
 		}
 		Ok(true)
 	}
@@ -223,6 +205,7 @@ impl Text {
 
 		self.producer.write(moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(start_micros)?,
+			decode: None,
 			duration: None,
 			payload: Bytes::from(payload.into_bytes()),
 			keyframe: true,
@@ -664,7 +647,6 @@ impl Pad {
 		let media = Media {
 			track,
 			audio,
-			group_start: None,
 			discontinuity: false,
 			keyframe: !audio,
 			pre_skip,
@@ -704,7 +686,7 @@ impl Pad {
 		// this track and dropping the rendition removes it again.
 		let producer = reserved.text(
 			producer,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 			config,
 		)?;
 
@@ -1404,6 +1386,7 @@ pub(crate) fn h264_keyframe_au() -> Bytes {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::time::Duration;
 
 	/// Local producers, no network: a broadcast plus its catalog, exactly what the element holds.
 	fn producers() -> (moq_net::broadcast::Producer, moq_mux::catalog::Producer) {
@@ -1545,7 +1528,7 @@ mod tests {
 		pad.place_wall(&buffer, buffer.pts(), sample).unwrap();
 		let mut consumer = moq_mux::container::Consumer::new(
 			futures::executor::block_on(broadcast.consume().track("camera").unwrap().subscribe(None)).unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		let pushed = pad.push_buffer(h264_keyframe_au(), Some(gst::ClockTime::from_seconds(3)), None, None);
 		assert_eq!(pushed, Ok(PushOutcome::Published));
@@ -1781,53 +1764,61 @@ mod tests {
 		builder.build()
 	}
 
+	/// The buffer that brings a group to 100 ms closes it, timed by the packet itself whether or not
+	/// the buffer states its duration.
 	#[tokio::test(start_paused = true)]
-	async fn audio_groups_carry_twenty_milliseconds() {
+	async fn audio_groups_carry_one_hundred_milliseconds() {
 		gst::init().unwrap();
-		let (broadcast, catalog) = producers();
-		let consumer = broadcast.consume();
-		let mut pad = Pad::new();
-		pad.observe_caps(
-			&broadcast,
-			&catalog,
-			producer_options(&opus_caps(1, None, None), Some("audio")),
-		);
-		pad.observe_segment(time_segment());
-		let mut track = consumer
-			.track("audio")
-			.unwrap()
-			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(1)),
-						max: Some(Duration::from_secs(1)),
-					})])
-					.with_order(moq_net::track::Order::Ascending),
-			)
-			.await
-			.unwrap();
-		for index in 0..17 {
-			assert_eq!(
-				pad.push_buffer(
-					Bytes::from_static(&[0x80, 0xff, 0xfe]),
-					Some(gst::ClockTime::from_useconds(100_000 + index * 2_500)),
-					None,
-					None
-				)
-				.unwrap(),
-				PushOutcome::Published
+		for (duration, expected) in [
+			(Some(gst::ClockTime::from_useconds(2_500)), [40, 40, 10]),
+			(None, [40, 40, 10]),
+		] {
+			let (broadcast, catalog) = producers();
+			let consumer = broadcast.consume();
+			let mut pad = Pad::new();
+			pad.observe_caps(
+				&broadcast,
+				&catalog,
+				producer_options(&opus_caps(1, None, None), Some("audio")),
 			);
-		}
-		pad.finalize().unwrap();
-		for expected in [8, 8, 1] {
-			let mut group = track.recv_group().await.unwrap().unwrap();
-			let mut count = 0;
-			while group.read_frame().await.unwrap().is_some() {
-				count += 1;
+			pad.observe_segment(time_segment());
+			let mut track = consumer
+				.track("audio")
+				.unwrap()
+				.subscribe(
+					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+						moq_net::track::Start::Live {
+							min: Some(Duration::from_secs(1)),
+							max: Some(Duration::from_secs(1)),
+						},
+					)
+					.with_order(moq_net::track::Order::Ascending)]),
+				)
+				.await
+				.unwrap();
+			for index in 0..90 {
+				assert_eq!(
+					pad.push_buffer(
+						Bytes::from_static(&[0x80, 0xff, 0xfe]),
+						Some(gst::ClockTime::from_useconds(100_000 + index * 2_500)),
+						duration,
+						None
+					)
+					.unwrap(),
+					PushOutcome::Published
+				);
 			}
-			assert_eq!(count, expected);
+			pad.finalize().unwrap();
+			for expected in expected {
+				let mut group = track.recv_group().await.unwrap().unwrap();
+				let mut count = 0;
+				while group.read_frame().await.unwrap().is_some() {
+					count += 1;
+				}
+				assert_eq!(count, expected, "{duration:?}");
+			}
+			assert!(track.recv_group().await.unwrap().is_none());
 		}
-		assert!(track.recv_group().await.unwrap().is_none());
 	}
 
 	fn published_opus(
@@ -2264,7 +2255,7 @@ mod tests {
 			.unwrap();
 		let mut media = moq_mux::container::Consumer::new(
 			subscriber,
-			moq_mux::catalog::hang::Container::Loc(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::loc(moq_mux::container::Kind::Data),
 		);
 		let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read())
 			.await

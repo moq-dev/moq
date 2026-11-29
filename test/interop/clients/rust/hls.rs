@@ -47,6 +47,7 @@ fn write<R: Clone + Send + 'static>(
 		}
 		for (ms, keyframe) in part {
 			producer.write(Frame {
+				decode: None,
 				timestamp: moq_net::Timestamp::from_millis(ms)?,
 				payload: bytes::Bytes::from_static(&[1]),
 				keyframe,
@@ -68,6 +69,8 @@ async fn main() -> anyhow::Result<()> {
 	let path = &args[3];
 	let mut config = moq_tokio::connect::Config::default();
 	config.websocket.enabled = Some(false);
+	// The reader takes each rendition's groups from history, which a moq-lite-05/06 copy never serves.
+	config.version = vec!["moq-lite-07-wip".parse().map_err(anyhow::Error::msg)?];
 	let client = config.init(Default::default())?.with_reconnect(false);
 	let origin = moq_tokio::origin::spawn();
 
@@ -80,12 +83,12 @@ async fn main() -> anyhow::Result<()> {
 			.context("the track already exists")?;
 		let config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
 		// Each producer owns its catalog entry, so both stay alive until the reader is done.
-		let video_track = write(catalog.video(track, Container::Legacy(Kind::Video), config)?, video())?;
+		let video_track = write(catalog.video(track, Container::legacy(Kind::Video), config)?, video())?;
 		let track = broadcast
 			.create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
 			.context("the track already exists")?;
 		let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
-		let audio_track = write(catalog.audio(track, Container::Legacy(Kind::Audio), config)?, audio())?;
+		let audio_track = write(catalog.audio(track, Container::legacy(Kind::Audio), config)?, audio())?;
 		catalog.finish()?;
 
 		let session = client
@@ -128,7 +131,8 @@ async fn main() -> anyhow::Result<()> {
 			let catalog = catalogs
 				.next()
 				.await?
-				.context("catalog ended before declaring its join interval")?;
+				.context("catalog ended before declaring its join interval")?
+				.value;
 			let renditions = catalog.video.renditions.len() + catalog.audio.renditions.len();
 			if catalog.sync.interval.is_some() && renditions == 2 {
 				break catalog;

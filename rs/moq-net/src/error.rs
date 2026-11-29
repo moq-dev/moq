@@ -148,6 +148,11 @@ pub enum StreamError {
 	#[error("delivery timeout")]
 	DeliveryTimeout,
 
+	/// The request asks what the publisher can't serve on this track, such as a time or
+	/// position on a track that answers live subscriptions alone.
+	#[error("not supported")]
+	NotSupported,
+
 	/// A control request took too long to be answered. The stream counterpart to
 	/// [`SessionError::Timeout`], which covers the same condition at session scope.
 	#[error("control timeout")]
@@ -161,7 +166,8 @@ pub enum StreamError {
 	#[error("too far behind")]
 	TooFarBehind,
 
-	/// The track's content could not be parsed.
+	/// The track's content could not be parsed, or a track asked for again was accepted with
+	/// info other than what its readers already hold.
 	#[error("malformed track")]
 	MalformedTrack,
 
@@ -242,6 +248,7 @@ impl StreamError {
 			Self::Unroutable => 0x36,
 			Self::WrongSize => 0x37,
 			Self::FrameTooLarge => 0x38,
+			Self::NotSupported => 0x30,
 			Self::TimestampMismatch => 0x39,
 			Self::Skip => 0x3a,
 			Self::Unauthorized => 0x3b,
@@ -267,6 +274,7 @@ impl StreamError {
 			0x4 => Self::GoingAway,
 			0x5 => Self::TooFarBehind,
 			0x12 => Self::MalformedTrack,
+			0x30 => Self::NotSupported,
 			0x31 => Self::ControlTimeout,
 			0x32 => Self::GroupTooLarge,
 			0x33 => Self::NotFound,
@@ -329,10 +337,10 @@ pub enum Error {
 	#[error(transparent)]
 	BoundsExceeded(#[from] coding::BoundsExceeded),
 
-	/// A path holds a segment no pattern can spell (`*` or `**`), so it can never
-	/// be announced or matched.
-	#[error("invalid path: {0}")]
-	InvalidPath(#[from] crate::InvalidPattern),
+	/// A path holds a `*`, which no [`Prefix`](crate::Prefix) can name, so it could never be
+	/// listed or granted on its own.
+	#[error("path contains a `*`")]
+	InvalidPath,
 
 	/// A published broadcast or route contains a literal `.` or `..` segment.
 	#[error("broadcast path contains a navigation segment")]
@@ -431,8 +439,11 @@ pub enum Error {
 	#[error("unknown ALPN: {0}")]
 	UnknownAlpn(String),
 
-	/// The producer was dropped without finishing or aborting, so the content is incomplete:
-	/// released by its owner, as a binding's garbage collector does, with no cause to report.
+	/// The producer was dropped without finishing or aborting, so the content is incomplete,
+	/// with no cause to report. A track's reader sees it only when no request handler can serve
+	/// the track again, when the producer that served such a request drops too before another
+	/// reader joins, or when the next producer could not continue it (a JSON log or window): a
+	/// track nobody wants ends cleanly when its last producer drops.
 	#[error("dropped without a finish or abort")]
 	Dropped,
 
@@ -441,7 +452,7 @@ pub enum Error {
 	Closed,
 
 	/// The reader asked for a frame the group never held: below
-	/// [`crate::group::Producer::start_at`]. Named from the consumer's side; distinct
+	/// `crate::group::Producer::start_at`. Named from the consumer's side; distinct
 	/// from [`Self::Evicted`], for frames the group held but shed from its front or
 	/// dropped whole under memory pressure.
 	#[error("lagged")]
@@ -512,9 +523,15 @@ pub enum Error {
 	/// Session and stream unknowns are [`Self::Session`] / [`Self::Stream`], not this.
 	#[error("remote error: code={0}")]
 	Remote(u32),
-	/// The underlying connection reached its transport idle deadline.
+	/// The underlying connection reached its transport idle deadline, or a
+	/// [`KeepAlive`](crate::transport::KeepAlive)'s hard limit.
 	#[error("transport idle timeout")]
 	IdleTimeout,
+
+	/// The transport refused the session's [`KeepAlive`](crate::transport::KeepAlive), so the
+	/// session never opened.
+	#[error("keep-alive: {0}")]
+	KeepAlive(crate::transport::KeepAliveError),
 }
 
 impl Error {
@@ -596,6 +613,21 @@ impl Error {
 		self.retry() != Retry::Never
 	}
 
+	/// Whether the session carrying the request is ending, rather than one stream failing on a
+	/// session that serves on: only then does another route take over. Mirrors `closing` in
+	/// `js/net/src/resume.ts`.
+	pub(crate) fn closing(&self) -> bool {
+		matches!(
+			self,
+			Self::Transport(_)
+				| Self::IdleTimeout
+				| Self::Session(_)
+				| Self::GoingAway
+				| Self::GoawayTimeout
+				| Self::Stream(StreamError::Session(_) | StreamError::GoingAway)
+		)
+	}
+
 	/// Whether a source lost its route to the content: only another route continues it.
 	pub(crate) fn unroutable(&self) -> bool {
 		self.retry() == Retry::Reroute
@@ -661,7 +693,7 @@ impl From<&Error> for SessionError {
 			Error::Cancel | Error::Closed | Error::GoingAway => Self::Cancel,
 			Error::Unauthorized => Self::Unauthorized,
 			Error::Expired => Self::Expired,
-			Error::Unsupported => Self::Unsupported,
+			Error::Unsupported | Error::KeepAlive(_) => Self::Unsupported,
 			Error::Version | Error::UnknownAlpn(_) => Self::Version,
 			Error::TooManyRequests => Self::TooManyRequests,
 			Error::GoawayTimeout => Self::GoawayTimeout,
@@ -675,7 +707,7 @@ impl From<&Error> for SessionError {
 			| Error::Encode(_)
 			| Error::WrongSize
 			| Error::BoundsExceeded(_)
-			| Error::InvalidPath(_)
+			| Error::InvalidPath
 			| Error::NavigationSegment
 			| Error::Path(_) => Self::ProtocolViolation,
 			Error::App(app) => Self::App(*app),
@@ -738,7 +770,7 @@ impl From<&Error> for StreamError {
 			// Our own parse failure is, from the peer's side, a malformed track.
 			Error::Decode(_)
 			| Error::BoundsExceeded(_)
-			| Error::InvalidPath(_)
+			| Error::InvalidPath
 			| Error::NavigationSegment
 			| Error::Path(_)
 			| Error::MalformedTrack => Self::MalformedTrack,
@@ -758,9 +790,11 @@ impl From<&Error> for StreamError {
 			| Error::GoawayTimeout
 			| Error::ProtocolViolation
 			| Error::UnexpectedMessage => Self::Session(SessionError::from(err)),
-			// No stream code says so: an unknown stream type, a request only moq-transport
-			// can make, or a fault on our own side.
-			Error::Unsupported
+			// A request this side can't serve, such as an unknown stream type or a by-time
+			// request of a live-only track.
+			Error::Unsupported => Self::NotSupported,
+			// No stream code says so: a fault on our own side.
+			Error::KeepAlive(_)
 			| Error::UnsupportedExtension
 			| Error::InvalidRange
 			| Error::InvalidJoiningRequestId
@@ -853,6 +887,7 @@ mod tests {
 			(StreamError::GoingAway, 0x4),
 			(StreamError::TooFarBehind, 0x5),
 			(StreamError::MalformedTrack, 0x12),
+			(StreamError::NotSupported, 0x30),
 			(StreamError::ControlTimeout, 0x31),
 			(StreamError::GroupTooLarge, 0x32),
 			(StreamError::NotFound, 0x33),

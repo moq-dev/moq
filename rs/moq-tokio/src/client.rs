@@ -66,11 +66,8 @@ pub struct Client {
 	/// dials here; the QUIC backend captures its own copy from the config.
 	failover_delay: std::time::Duration,
 	resolution_delay: std::time::Duration,
-	/// The TLS settings a `tls://` dial builds from when it runs, so a client
-	/// that only dials plaintext `tcp://` never needs a crypto provider.
-	tcp_tls: crate::tls::Connect,
 	websocket: crate::websocket::Config,
-	/// The TLS server name override used by the WebSocket fallback.
+	/// The TLS server name override used by the `tls://` and WebSocket dials.
 	tls_host_name: Option<String>,
 	/// Only the TLS-based dials read this; the plaintext qmux transports have none.
 	tls: rustls::ClientConfig,
@@ -124,6 +121,9 @@ impl Client {
 		quic.validate()?;
 		config.backoff.validate()?;
 		config.websocket.validate()?;
+		if config.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
+			return Err(Error::ZeroBound("connect.timeout"));
+		}
 
 		// Only the rustls-backed transports use this. The plaintext qmux
 		// transports must not require a rustls crypto provider.
@@ -144,7 +144,6 @@ impl Client {
 		let resolved = config.resolve();
 		let failover_delay = resolved.race;
 		let resolution_delay = resolved.resolution_delay;
-		let tcp_tls = config.tls.clone();
 		let tls_host_name = config.tls.host_name.clone();
 		let client_cert = config.tls.has_client_cert();
 		let mut policy = moq_net::reconnect::Config::default();
@@ -177,7 +176,6 @@ impl Client {
 			client_cert,
 			failover_delay,
 			resolution_delay,
-			tcp_tls,
 			websocket: config.websocket,
 			tls_host_name,
 			tls,
@@ -230,7 +228,7 @@ impl Client {
 	}
 
 	/// Price the links this client dials; see [`moq_net::Client::with_cost`].
-	pub fn with_cost(mut self, cost: u64) -> Self {
+	pub fn with_cost(mut self, cost: impl Into<moq_net::origin::Cost>) -> Self {
 		self.moq = self.moq.with_cost(cost);
 		self
 	}
@@ -506,7 +504,8 @@ impl Client {
 			let session = crate::tcp::connect_tls(
 				url,
 				&self.versions.alpns(),
-				&self.tcp_tls,
+				&self.tls,
+				self.tls_host_name.as_deref(),
 				&self.qmux,
 				self.failover_delay,
 				self.resolution_delay,
@@ -734,6 +733,19 @@ mod tests {
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
 		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
+	}
+
+	/// `none` turns the connect deadline off; a zero one, which used to, is refused.
+	#[tokio::test]
+	async fn a_zero_connect_timeout_is_refused() {
+		let config = crate::connect::Config {
+			timeout: Some(std::time::Duration::ZERO.into()),
+			..Default::default()
+		};
+		assert!(matches!(
+			config.init(Default::default()),
+			Err(Error::ZeroBound("connect.timeout"))
+		));
 	}
 
 	/// A client certificate refuses every scheme that can't present it, before dialing.
@@ -1213,14 +1225,12 @@ mod tests {
 			.broadcast()
 			.create_track("video", timed())
 			.expect("failed to create track");
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"hello".as_ref(),
 			)
 			.expect("failed to append group");
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-			.expect("failed to write frame");
 		group.finish().expect("failed to finish group");
 
 		let ws_listener = crate::websocket::Listener::bind("[::]:0".parse().unwrap())
@@ -1440,9 +1450,9 @@ mod tests {
 		assert!(matches!(value, super::TransportRace::Quic("quic")));
 	}
 
-	/// A peer that completes the TCP handshake and then never speaks: the QUIC arm
-	/// gives up on its own, but the WebSocket arm has no deadline of its own, so the
-	/// race stays pending forever. Without the connect timeout this test hangs.
+	/// A peer that completes the TCP handshake and then never speaks: both arms give up
+	/// on their own handshake timeouts, but an attempt must still end at the connect
+	/// timeout when that is shorter. Without the connect timeout this test hangs.
 	///
 	/// That is what wedged a publisher against a livelocked relay: [`Connection`] only
 	/// re-arms its backoff (and checks its give-up timeout) *between* attempts, so an
@@ -1452,7 +1462,8 @@ mod tests {
 		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let addr = listener.local_addr().unwrap();
 
-		let timeout = crate::connect::DEFAULT_TIMEOUT;
+		// Shorter than qmux's handshake timeout, which would otherwise end the attempt first.
+		let timeout = std::time::Duration::from_secs(5);
 		let mut config = crate::connect::Config {
 			timeout: Some((timeout).into()),
 			..Default::default()

@@ -422,6 +422,14 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 		self.poll_with_maybe(waiter, true, |r| r.varint())
 	}
 
+	/// The next varint without consuming it, or `None` if the stream closes cleanly first.
+	pub fn poll_varint_peek_maybe(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<u64>, Error>>
+	where
+		V: Into<Form> + Copy,
+	{
+		self.poll_with_maybe(waiter, false, |r| r.varint())
+	}
+
 	/// The next varint without consuming it.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_varint_peek(&mut self, waiter: &kio::Waiter) -> Poll<Result<u64, Error>>
@@ -604,7 +612,7 @@ impl<S: RecvStream, V: StreamCodes> Reader<S, V> {
 	where
 		S: Pause,
 	{
-		self.frame = header.info.size;
+		self.frame = group.payload(header);
 		let window = self.stream.window();
 		let paced = group.poll_admit(waiter, header, window);
 		self.poll_pace(waiter, paced, || group.room(window), 0)

@@ -135,7 +135,8 @@ types, and the vectors regenerate once):
   sentence.
 - Per-group keys: add the group's wire ID (its start, after
   [lite-07 addresses groups by start](https://github.com/moq-dev/moq/pull/8908))
-  to `key_info`. For datagram tracks recommend the sequence's high bits as
+  to `key_info`. For datagram tracks recommend the timestamp identity's high bits
+  (after [dropping datagram sequences](/quest/m2/datagram-drop-sequence.md)) as
   the key index, so one HKDF-Expand covers a run of datagrams; settle the
   split in the PR and bench it with `benches/protect.rs`. Then delete
   `Exhausted`, both counters, failed-open accounting, and the consuming
@@ -174,7 +175,7 @@ types, and the vectors regenerate once):
   Rust form, and the datagram allowance is 28 bytes, not the epic's 24.
 - Publish: remove `publish = false` and the READMEs' unpublished notes,
   give `rs/moq-e2ee` a `MIGRATE.md` for users of crates.io's 0.0.25 (the
-  entries `rs/moq-crypto/MIGRATE.md` held before the crate move, in
+  entries `moq-crypto`'s old MIGRATE.md held before the crate move, in
   `git show 6488ce6b87:rs/moq-crypto/MIGRATE.md`, with their paths back to
   `moq_e2ee::`, plus this format's breaks), and restore the doc rows
   [the crate move](https://github.com/moq-dev/moq/pull/8947) dropped, still marked

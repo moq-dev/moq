@@ -298,6 +298,16 @@ pinned_version() {
     [[ "$VERSION" == auto ]] || printf '%s' "$VERSION"
 }
 
+# The version a case reading a finished track's history pins in this pass, or nothing to skip it:
+# a relay's copy over moq-lite-05/06 serves live media alone, so the `auto` pass pins lite-07.
+history_version() {
+    case "$VERSION" in
+        auto) printf '%s' moq-lite-07-wip ;;
+        moq-lite-05 | moq-lite-06) ;;
+        *) printf '%s' "$VERSION" ;;
+    esac
+}
+
 # The one version <lang> offers in this pass, or nothing for its defaults.
 # shellcheck disable=SC2329  # reached from functions 'harness_spawn' invokes
 cell_version() {
@@ -332,10 +342,12 @@ SUITE=interop
 [[ "$NEGATIVE" -eq 0 ]] || SUITE=interop-negative
 [[ "$MEDIA" -eq 0 ]] || SUITE=media
 
-# The lite drafts the finite-track drop lanes cross between Rust and Node.
-DROP_VERSIONS=(moq-lite-05 moq-lite-06 moq-lite-07-wip)
-# The lite drafts the compressed-track lanes cross: lite-07 carries the flag, lite-06 gets inflated bytes.
-COMPRESS_VERSIONS=(moq-lite-07-wip moq-lite-06)
+# The lite drafts the finite-track drop lanes cross between Rust and Node. They read the track
+# from group 0, which a relay's copy over moq-lite-05/06 cannot serve.
+DROP_VERSIONS=(moq-lite-07-wip)
+# The lite drafts the compressed-track lanes cross: lite-07 carries the flag. They read from group 0
+# too; the compressed catalog lanes cover a lite-06 reader of inflated bytes.
+COMPRESS_VERSIONS=(moq-lite-07-wip)
 # The compressed catalog's concurrent readers: lite-07 carries the flag, and lite-06 and a
 # moq-transport reader that does not offer FLATE share the relay's one inflated copy.
 CATALOG_VERSIONS=(moq-lite-07-wip moq-lite-06 moq-transport-22)
@@ -529,8 +541,11 @@ plan_pass() {
         fi
     done
     [[ "$VERSION" == auto ]] || return 0
+    record "not run" case=meta publisher=rust subscriber=rust version=moq-lite-07-wip
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
+        record "not run" case=meta publisher=rust subscriber="$runtime" version=moq-lite-07-wip
+        record "not run" case=meta publisher="$runtime" subscriber=rust version=moq-lite-07-wip
         for version in "${COMPRESS_VERSIONS[@]}"; do
             record "not run" case=compress publisher=rust subscriber="$runtime" version="$version"
             record "not run" case=compress publisher="$runtime" subscriber=rust version="$version"
@@ -1653,6 +1668,9 @@ run_round() {
 run_finish_client() {
     local lang="$1" role="$2" broadcast="$3" url="$4" ack="${5:-}" version limit read_limit
     version=$(cell_version "$lang")
+    # Late readers take the finished tail from the relay's history, which their own copy refuses
+    # over moq-lite-05/06, so readers pin lite-07 like the publisher.
+    [[ -n "$version" ]] || version=$(history_version)
     # Setup and the read phase each have a deadline. The latter includes the real media linger.
     read_limit=$(awk -v t="$TIMEOUT" 'BEGIN { print t * 2 }')
     limit=$(awk -v t="$TIMEOUT" 'BEGIN { print t * 4 }')
@@ -1705,17 +1723,24 @@ run_finish_gst() {
     # A finished track's last group ages out its max delay after it ends, so moqsrc's 1 s default
     # drops the tail whenever gst-launch takes longer than that to start. Like the other finish
     # readers it grants the whole read phase: how late it joins is not the delivery under test.
+    # moqsrc reports a rendition it could not subscribe or read only to its GStreamer debug
+    # category, and its subscriptions only at debug, so both go to the log a failure prints.
     GST_PLUGIN_PATH_1_0="$GST_PLUGIN_DIR" GST_REGISTRY_1_0="$HARNESS_RUN/gst-run-registry.bin" \
+        GST_DEBUG="moq-src:6" GST_DEBUG_NO_COLOR=1 RUST_LOG="info,${RUST_LOG:+$RUST_LOG,}gstmoq=debug,moq_net::lite=debug" \
         gst-launch-1.0 -v moqsrc name=s url="$url" broadcast="$broadcast" max-delay="$((window * 1000))" ${version:+connect-version="$version"} connect-websocket-enabled=false \
         s.video_0 ! identity name=frames silent=false ! fakesink >"$out" 2>&1 &
     pid=$!
     count=0
     until ((count >= 10)); do
         if ! kill -0 "$pid" 2>/dev/null || ((SECONDS >= deadline)); then
+            if kill -0 "$pid" 2>/dev/null; then
+                echo "gst: $count of 10 finished frames before the deadline"
+            else
+                echo "gst: $count of 10 finished frames before gst-launch exited"
+            fi
             kill -KILL "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
-            echo "gst: $count of 10 finished frames before the deadline"
-            tail -n 20 "$out"
+            cat "$out"
             return 1
         fi
         sleep 0.1
@@ -1767,12 +1792,17 @@ finish_marker() {
 run_finishes() {
     local pub sub name broadcast grant pid ack ack_fd reader_fd i started late
     # moq-transport does not deliver a finished broadcast's late tail, withdrawal, and
-    # same-session health across clients, so a pinned moq-transport pass records the case as
-    # skipped rather than red.
-    if [[ "$VERSION" == moq-transport-* ]]; then
+    # same-session health across clients, and a relay's moq-lite-05/06 copy holds no late tail, so
+    # those pinned passes record the case as skipped rather than red.
+    local unsupported=""
+    case "$VERSION" in
+        moq-transport-*) unsupported="moq-transport finish: not supported" ;;
+        moq-lite-05 | moq-lite-06) unsupported="a moq-lite-05/06 copy serves live media alone" ;;
+    esac
+    if [[ -n "$unsupported" ]]; then
         for pub in "${PUB_LIST[@]}"; do
             for sub in "${SUB_LIST[@]}"; do
-                record skip case=finish publisher="$pub" subscriber="$sub" detail="moq-transport finish: not supported"
+                record skip case=finish publisher="$pub" subscriber="$sub" detail="$unsupported"
             done
         done
         return
@@ -1976,6 +2006,16 @@ run_tail_pair() {
     local pub="$1" sub="$2" kind="${3:-tail}" version="${4:-}" pid subscriber_pid started=$SECONDS from read
     local name="${kind// /-}-$1-$2${4:+-$4}" label="$kind${4:+ $4}"
     local fifo="$LOGS/tail-ack" broadcast="$name-$$-$RANDOM" mode="" want='tail clean end=4 groups=0,1,2,3 bytes=1048576'
+    local cell=(case="$kind" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
+    # A tail reads from group 0, the relay's history.
+    if [[ -z "$version" && "$kind" == tail ]]; then
+        version=$(history_version)
+        if [[ -z "$version" ]]; then
+            echo "  SKIP  $label $pub -> $sub (a moq-lite-05/06 copy serves live media alone)"
+            record skip "${cell[@]}" detail="a moq-lite-05/06 copy serves live media alone"
+            return
+        fi
+    fi
     [[ -n "$version" ]] || version=$(pinned_version)
     # moq-net subscribes over moq-transport from the largest group, which can be past group 0 by
     # the time the relay answers, so the reader takes any contiguous run through the last group.
@@ -1991,8 +2031,10 @@ run_tail_pair() {
         want="track status answered"
     elif [[ "$kind" == compress ]]; then
         mode="compress"
+    elif [[ "$kind" == meta ]]; then
+        mode="meta"
+        want='tail meta clean end=4 groups=0,1,2,3 frames=4'
     fi
-    local cell=(case="$kind" publisher="$pub" subscriber="$sub" log="$LOGS/$name-sub.log")
     [[ -z "${4:-}" ]] || cell+=(version="$version")
     if is_broken "$pub" || is_broken "$sub"; then
         echo "  FAIL  $label $pub -> $sub (client unavailable)"
@@ -2127,13 +2169,19 @@ run_fetch_round() {
         record skip "${cell[@]}" detail="a JS publisher refuses moq-transport FETCH"
         return
     fi
+    # The group comes from the relay's history.
+    version=$(history_version)
+    if [[ -z "$version" ]]; then
+        echo "  SKIP  $label $pub -> $sub (a moq-lite-05/06 copy serves live media alone)"
+        record skip "${cell[@]}" detail="a moq-lite-05/06 copy serves live media alone"
+        return
+    fi
     if is_broken "$pub" || is_broken "$sub"; then
         echo "  FAIL  $label $pub -> $sub (client unavailable)"
         record fail "${cell[@]}" detail="client unavailable"
         overall=1
         return
     fi
-    version=$(pinned_version)
     from=$(relay_next_line)
     mkfifo "$fifo"
     exec 9<>"$fifo"
@@ -2429,7 +2477,7 @@ run_replacement_case() {
     # Judged by its printed marker, as run_native is: the addon can crash during Bun's exit
     # teardown after every assertion has passed.
     harness_wait "$HARNESS_PID" || true
-    if grep -qx 'replacement automatic=64 immediate=2 resumed=2 missing-group-fetch=2' "$LOGS/$name.log"; then
+    if grep -qx 'replacement automatic=64 immediate=2 resumed=2 past-edge-fetch=2' "$LOGS/$name.log"; then
         echo "  PASS  track replacement $runtime ($transport)"
         record pass "${cell[@]}" seconds=$((SECONDS - started))
     else
@@ -2547,7 +2595,10 @@ run_hls_grid() {
     mkfifo "$fifo"
     exec 9<>"$fifo"
     for publisher in rust "$runtime"; do
-        harness_spawn "$name-$publisher-pub" "$LOGS/$name-$publisher-pub.log" run_hls_publisher "$fifo" "$publisher" "$(token_url --publish "$broadcast-$publisher")" "$broadcast-$publisher"
+        # A native JS publisher defaults to moq-lite-06, whose relay copy serves live media alone.
+        local version=()
+        [[ "$publisher" == rust ]] || version=("$(history_version)")
+        harness_spawn "$name-$publisher-pub" "$LOGS/$name-$publisher-pub.log" run_hls_publisher "$fifo" "$publisher" "$(token_url --publish "$broadcast-$publisher")" "$broadcast-$publisher" ${version[@]+"${version[@]}"}
         pid="$HARNESS_PID"
         harness_spawn "$name-$publisher-read" "$LOGS/$name-$publisher-read.log" timeout -k 3 "$TIMEOUT" "$EXAMPLES/interop-hls" read "$(token_url --subscribe "$broadcast-$publisher")" "$broadcast-$publisher"
         harness_wait "$HARNESS_PID" || why="${why:-$publisher groups unreadable}"
@@ -2619,8 +2670,9 @@ run_tails() {
             fi
         fi
     done
-    # The compress, compressed catalog, and drop lanes pin their own versions.
+    # The compress, metadata, compressed catalog, and drop lanes pin their own versions.
     [[ "$VERSION" == auto ]] || return 0
+    run_tail_pair rust rust meta moq-lite-07-wip
     for runtime in js-native-node js-native-bun; do
         needs "$runtime" || continue
         run_replacement_case "$runtime" websocket
@@ -2629,6 +2681,8 @@ run_tails() {
             run_tail_pair rust "$runtime" compress "$version"
             run_tail_pair "$runtime" rust compress "$version"
         done
+        run_tail_pair rust "$runtime" meta moq-lite-07-wip
+        run_tail_pair "$runtime" rust meta moq-lite-07-wip
         run_catalog_fanout "$runtime"
         run_hls_grid "$runtime"
         if [[ "$COMPAT" -eq 0 ]]; then

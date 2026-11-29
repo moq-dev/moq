@@ -32,7 +32,7 @@ fn client() -> moq_tokio::Client {
 
 /// The relay's web stack with WebSocket and the HTTP routes, admitting through `auth`.
 async fn spawn_relay(auth: auth::Config) -> (u16, tokio::task::JoinHandle<()>) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let auth = auth
 		.init("test", &moq_tokio::tls::Connect::default(), false)
 		.expect("auth init");
@@ -41,7 +41,8 @@ async fn spawn_relay(auth: auth::Config) -> (u16, tokio::task::JoinHandle<()>) {
 	let mut web_config = web::Config::default();
 	web_config.ws = true;
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
-	let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
+	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
+		.build()
 		.bind()
 		.expect("bind web listener");
 	let port = web.addrs().http.expect("HTTP listener is configured").port();
@@ -66,12 +67,12 @@ async fn publish(url: url::Url, name: &str) -> Box<dyn std::any::Any> {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		)
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	let session = kio::clock::timeout(
 		TIMEOUT,
 		client()

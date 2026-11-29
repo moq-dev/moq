@@ -141,7 +141,6 @@ impl Relay {
 	/// the cache governor and stats publisher, is only stored, and no session is admitted until
 	/// [`Self::run`] drives both.
 	pub async fn load(config: Config) -> anyhow::Result<Self> {
-		moq_tokio::crypto::check()?;
 		// Keep the large debug state machine off the embedder's main-thread stack.
 		Box::pin(Self::load_inner(config.resolve()?)).await
 	}
@@ -175,7 +174,7 @@ impl Relay {
 
 		// Every listener shares admission ownership before its workers can accept.
 		let (shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
-		let handshake_timeout = config.listen.resolved_timeout();
+		let handshake_timeout = config.listen.resolved_timeout()?;
 
 		// Before anything binds: a relay already serving hands over its sockets, which
 		// every listener below takes in place of binding its own.
@@ -309,7 +308,7 @@ impl Relay {
 		cluster_options.client = config.limits.client;
 		cluster_options.peer = config.limits.peer;
 		cluster_options.shutdown = Some(shutdown.clone());
-		// The node's stats broadcast has one instance at a time: the relay this one
+		// The node's stats broadcast has one identity at a time: the relay this one
 		// replaces keeps it until it exits, and its last counters are read first.
 		let alone = sockets.replacing().then(|| {
 			let (alone, hold) = tokio::sync::oneshot::channel();
@@ -332,12 +331,13 @@ impl Relay {
 			Some(addr) => sockets.tcp(crate::handoff::Role::WebHttps, addr)?,
 			None => None,
 		};
-		let web = web::Web::new(auth.clone(), cluster.clone(), certificates, config.web)
+		let web = web::Builder::new(auth.clone(), cluster.clone(), certificates, config.web)
 			.with_shutdown(shutdown.clone())
-			.with_listen(&config.listen)
+			.with_listen(&config.listen)?
 			.with_quic(&config.quic)
 			.with_sessions(sessions.clone())
-			.with_tls_acceptor(server.tls_acceptor());
+			.with_tls_acceptor(server.tls_acceptor())
+			.build();
 		let web = web.with_bound(http, https)?.bind()?;
 		// `bind`, not `listen`: the TCP/Unix accept loops handshake as soon as
 		// they run, and `load` is not yet willing to take a session. `run`
@@ -428,19 +428,14 @@ impl Relay {
 		&self.config
 	}
 
-	/// The QUIC bind address, or `None` for a stream-only server (no QUIC).
-	pub fn addr(&self) -> Option<std::net::SocketAddr> {
-		self.addr
-	}
-
 	/// The cluster listener's bound address, or `None` unless `cluster.listen.bind` is set.
 	pub fn cluster_addr(&self) -> Option<std::net::SocketAddr> {
 		self.peers.as_ref().and_then(moq_tokio::Listener::local_addr)
 	}
 
-	/// The QUIC bind address, or an error for a stream-only relay.
-	pub fn quic_addr(&self) -> anyhow::Result<std::net::SocketAddr> {
-		self.addr.context("relay has no QUIC listener")
+	/// The QUIC bind address, or `None` for a stream-only relay (no QUIC).
+	pub fn quic_addr(&self) -> Option<std::net::SocketAddr> {
+		self.addr
 	}
 
 	/// The actual bound HTTP and HTTPS addresses, including ephemeral ports.
@@ -494,7 +489,7 @@ impl Relay {
 	/// The cluster holds it, so publishing lasts as long as the cluster and its
 	/// driver do, whether or not this handle is cloned.
 	pub fn stats(&self) -> &moq_stats::Producer {
-		&self.cluster.stats_producer
+		&self.cluster.shared.stats_producer
 	}
 
 	/// Graceful-shutdown signal shared by every accepted session and web handler.
@@ -591,7 +586,7 @@ impl Relay {
 		// panic is reported like any critical task's, so the cluster's `run` returns
 		// it and `run_inner` still tears down on the way out.
 		let mut driver = self.driver.take().expect("only run takes the driver");
-		let critical = self.cluster.critical.clone();
+		let critical = self.cluster.shared.critical.clone();
 		let driving = kio::wait(move |waiter| {
 			if let Poll::Ready(Err(err)) = driver.poll(waiter) {
 				critical.fail(err);
@@ -1103,7 +1098,7 @@ mod tests {
 		config.listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());
 		let mut relay = super::Relay::load(config).await.unwrap().with_signals(false);
 		let _admissions = relay.admissions().unwrap();
-		relay.cluster().critical.fail(anyhow::anyhow!("injected"));
+		relay.cluster().shared.critical.fail(anyhow::anyhow!("injected"));
 
 		let err = relay.run().await.expect_err("the relay kept running");
 		assert_eq!(err.root_cause().to_string(), "injected");

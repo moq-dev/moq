@@ -30,6 +30,7 @@ pub use crate::quic::driver::runtime::AsyncUdpSocket;
 use crate::quic::driver::{
 	ConnectionEvent, IO_LOOP_BOUND, Instant, RECV_TIME_BOUND, VarInt,
 	connection::Connecting,
+	events,
 	forward::Forward,
 	runtime::{Slot, wrap_udp_socket},
 	udp_transmit,
@@ -269,8 +270,9 @@ impl Endpoint {
 	///
 	/// Every connection closes with `error_code` and `reason`; see [`Connection::close()`].
 	/// The wait does not sit out each connection's closing period, which only repeats the
-	/// close to a peer that already has it. Dropping the future without awaiting it still
-	/// closes the connections, and the socket is released once they finish.
+	/// close to a peer that already has it, and a connection whose driver stopped has no close
+	/// left to send. Dropping the future without awaiting it still closes the connections, and
+	/// the socket is released once they finish.
 	///
 	/// [`Connection::close()`]: crate::quic::driver::connection::Connection::close
 	pub fn close(&self, error_code: VarInt, reason: &str) -> impl Future<Output = ()> + Send + 'static {
@@ -724,7 +726,7 @@ fn proto_ecn(ecn: moq_sock::udp::EcnCodepoint) -> moq_quic::EcnCodepoint {
 #[derive(Debug)]
 struct ConnectionSet {
 	/// Senders for communicating with the endpoint's connections
-	senders: FxHashMap<ConnectionHandle, mpsc::UnboundedSender<ConnectionEvent>>,
+	senders: FxHashMap<ConnectionHandle, events::Sender>,
 	/// The connections in `senders` that are no longer active: closed by the peer, or past
 	/// their closing period
 	draining: FxHashSet<ConnectionHandle>,
@@ -760,7 +762,7 @@ impl ConnectionSet {
 		slot: Arc<Slot>,
 		runtime: &crate::runtime::Spawner,
 	) -> Connecting {
-		let (send, recv) = mpsc::unbounded_channel();
+		let (send, recv) = events::channel();
 		match &self.lifecycle {
 			Lifecycle::Running => {
 				self.senders.insert(handle, send);

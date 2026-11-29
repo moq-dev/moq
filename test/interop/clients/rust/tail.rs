@@ -43,17 +43,33 @@ fn write(track: &mut moq_net::track::Producer, mode: Option<&str>) -> anyhow::Re
 	// Declare the end before the final group's payload is even available.
 	track.finish_at(moq_net::track::Position::group(GROUPS))?;
 	for sequence in 0..GROUPS {
-		let mut group = track.append_group(at(sequence))?;
 		if mode == Some("drop") && sequence == 1 {
-			group.abort(moq_net::Error::App(1))?;
+			// Cut while its first frame is still arriving.
+			let size = frames(sequence, mode)[0].len() as u64;
+			let frame = track.append_frame(moq_net::frame::Info {
+				timestamp: at(sequence),
+				size,
+			})?;
+			frame.abort(moq_net::Error::App(1))?;
 			continue;
 		}
-		for frame in frames(sequence, mode) {
-			group.write_frame(at(sequence), frame)?;
-		}
-		group.finish()?;
+		append(track, sequence, frames(sequence, mode))?.finish()?;
 	}
 	Ok(())
+}
+
+/// Append group `sequence` with `frames`, its first frame creating it.
+fn append(
+	track: &moq_net::track::Producer,
+	sequence: u64,
+	frames: impl IntoIterator<Item = Vec<u8>>,
+) -> anyhow::Result<moq_net::group::Producer> {
+	let mut frames = frames.into_iter();
+	let mut group = track.append_group(at(sequence), frames.next().context("a group has a frame")?)?;
+	for frame in frames {
+		group.write_frame(at(sequence), frame)?;
+	}
+	Ok(group)
 }
 
 /// Where group `sequence` starts: its key, in the track's milliseconds, which the groups count up
@@ -83,14 +99,14 @@ async fn main() -> anyhow::Result<()> {
 	let args: Vec<_> = std::env::args().collect();
 	ensure!(
 		(4..=6).contains(&args.len()),
-		"usage: interop-tail publish|subscribe URL BROADCAST [VERSION [drop|join|cached|compress|datagram|status|late]]"
+		"usage: interop-tail publish|subscribe URL BROADCAST [VERSION [drop|join|cached|compress|datagram|status|late|meta]]"
 	);
 	let url: url::Url = args[2].parse()?;
 	let mode = args.get(5).map(String::as_str);
 	ensure!(
 		matches!(
 			mode,
-			None | Some("drop" | "join" | "cached" | "compress" | "datagram" | "status" | "late")
+			None | Some("drop" | "join" | "cached" | "compress" | "datagram" | "status" | "late" | "meta")
 		),
 		"unknown mode: {mode:?}"
 	);
@@ -101,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
 	let datagram = mode == Some("datagram");
 	let status = mode == Some("status");
 	let late = mode == Some("late");
+	let meta = mode == Some("meta");
 	let mut commands = tokio::io::BufReader::new(tokio::io::stdin()).lines();
 	let mut config = moq_tokio::connect::Config::default();
 	// An empty version offers the defaults, so a mode can follow it.
@@ -165,11 +182,7 @@ async fn main() -> anyhow::Result<()> {
 				}
 				let mut head = None;
 				if late {
-					let mut group = track.append_group(at(0))?;
-					for frame in frames(0, mode).into_iter().take(LATE_HEAD) {
-						group.write_frame(at(0), frame)?;
-					}
-					head = Some(group);
+					head = Some(append(&track, 0, frames(0, mode).into_iter().take(LATE_HEAD))?);
 				}
 				let session = client
 					.clone()
@@ -189,11 +202,7 @@ async fn main() -> anyhow::Result<()> {
 					}
 					group.finish()?;
 					for sequence in 1..LATE_GROUPS {
-						let mut group = track.append_group(at(sequence))?;
-						for frame in frames(sequence, mode) {
-							group.write_frame(at(sequence), frame)?;
-						}
-						group.finish()?;
+						append(&track, sequence, frames(sequence, mode))?.finish()?;
 					}
 					_finished = Some(track.finish()?);
 				} else if !cached {
@@ -244,6 +253,36 @@ async fn main() -> anyhow::Result<()> {
 					println!("datagram {sequence}");
 				}
 				eprintln!("datagram clean groups=0,1,2,3 bytes=3600");
+				session.close().await?;
+				client.close().await;
+				return Ok(());
+			}
+			if meta {
+				// A metadata subscription: every group, each frame's declared size, no payload.
+				let options = moq_net::track::Subscription::default()
+					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
+				let mut track = broadcast.meta("tail")?.subscribe(Some(options)).await?;
+				let mut seen = Vec::new();
+				while let Some(mut group) = track.recv_group().await? {
+					let sequence = group.start;
+					ensure!(sequence < GROUPS, "unexpected group {sequence}");
+					for (index, want) in frames(sequence, mode).iter().enumerate() {
+						let header = group.next_header().await?.context("short group")?;
+						ensure!(
+							header.size == want.len() as u64,
+							"wrong size of frame {index} in group {sequence}"
+						);
+					}
+					ensure!(group.next_header().await?.is_none(), "extra frame in group {sequence}");
+					seen.push(sequence);
+				}
+				seen.sort_unstable();
+				ensure!(seen == (0..GROUPS).collect::<Vec<_>>(), "wrong groups: {seen:?}");
+				ensure!(
+					track.finished().await? == moq_net::track::Position::group(GROUPS),
+					"wrong declared end"
+				);
+				eprintln!("tail meta clean end=4 groups=0,1,2,3 frames=4");
 				session.close().await?;
 				client.close().await;
 				return Ok(());

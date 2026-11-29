@@ -1,9 +1,10 @@
 # `@moq/net`
 
 ```ts
+import { Prefixes } from "@moq/net/prefix";
+
 export namespace Announce {
 	export interface Announce {
-		captures: Path.Pattern[] | undefined;
 		prefix: Path.Valid;
 		route: Origin.RouteInfo;
 	}
@@ -35,8 +36,8 @@ export namespace Auth {
 	}
 	export interface Grant {
 		expires?: Clock.Wall;
-		publish: Path.Prefixes;
-		subscribe: Path.Prefixes;
+		publish: Prefixes;
+		subscribe: Prefixes;
 	}
 	export class Handle {
 		constructor();
@@ -91,7 +92,8 @@ export namespace Broadcast {
 		close(): void;
 		get closed(): Signals.GetPromise<null>;
 		datagrams(name: string): Datagram.Consumer;
-		get instance(): Instance.Valid | undefined;
+		get identity(): Identity.Valid | undefined;
+		meta(name: string): Meta.Consumer;
 		get path(): Path.Valid;
 		track(name: string): Track.Consumer;
 		tracks(): Broadcast.Tracks;
@@ -139,7 +141,9 @@ export * as Clock from "@moq/clock";
 export namespace Connection {
 	export interface AcceptProps {
 		consume?: Origin.Producer;
+		cost?: Origin.Cost;
 		implementation?: string;
+		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration;
@@ -161,7 +165,9 @@ export namespace Connection {
 	export interface ConnectProps {
 		auth?: Auth.Handle;
 		consume?: Origin.Producer;
+		cost?: Origin.Cost;
 		implementation?: string;
+		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		signal?: AbortSignal;
 		timeout?: Clock.Duration;
@@ -194,6 +200,11 @@ export namespace Connection {
 		handover?: Clock.Duration;
 		redirect?: Connection.Redirect;
 	}
+	export interface KeepAlive {
+		hard: Clock.Duration;
+		soft: Clock.Duration;
+	}
+	export type Liveness = "live" | "stale";
 	export interface Probe {
 		estimatedRecvRate?: number;
 		rtt?: Clock.Duration;
@@ -201,8 +212,10 @@ export namespace Connection {
 	export interface Props {
 		backoff?: Connection.Backoff;
 		consume?: Origin.Producer;
+		cost?: Origin.Cost;
 		enabled?: boolean | Signals.Signal<boolean>;
 		goaway?: Connection.Handover;
+		keepAlive?: Connection.KeepAlive;
 		publish?: Origin.Consumer;
 		share?: boolean;
 		signal?: never;
@@ -218,11 +231,12 @@ export namespace Connection {
 	export type Redirect = "follow" | "same-host" | "ignore";
 	export interface Session {
 		abort(): void;
-		announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 		readonly auth: Auth.Handle;
 		close(): Promise<void>;
 		readonly closed: Signals.GetPromise<Error | null>;
 		readonly draining: Signals.GetPromise<Connection.Goaway>;
+		readonly liveness: Signals.Getter<Connection.Liveness> | undefined;
 		readonly peerImplementation: Promise<string | undefined>;
 		readonly probe: Signals.Getter<Connection.Probe>;
 		stats(): Promise<Connection.Stats>;
@@ -262,7 +276,7 @@ export class Connection {
 	constructor(props?: Connection.Props);
 	static readonly accept: ({ ... }: Connection.AcceptProps) => Promise<Connection.Session>;
 	readonly allocator: Signals.Getter<Bandwidth.Handle | undefined>;
-	announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+	announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 	answered(): Promise<void>;
 	readonly auth: Signals.Getter<Auth.Handle | undefined>;
 	static readonly certificateHash: (cert: string | BufferSource) => Promise<Uint8Array<ArrayBuffer>>;
@@ -274,6 +288,7 @@ export class Connection {
 	readonly error: Signals.Getter<Error | undefined>;
 	readonly failure: Signals.Getter<Error | undefined>;
 	static readonly isWebTransportSupported: () => boolean;
+	readonly liveness: Signals.Getter<Connection.Liveness | undefined>;
 	readonly origin: Signals.Getter<Origin.Table | undefined>;
 	readonly probe: Signals.Getter<Connection.Probe | undefined>;
 	stats(): Promise<Connection.Stats | undefined>;
@@ -402,7 +417,7 @@ export namespace Frame {
 	}
 	export class Producer {
 		abort(error: Error): void;
-		finish(): void;
+		finish(): Group.Producer;
 		get remaining(): number;
 		readonly size: number;
 		readonly timestamp: Time.Timestamp;
@@ -461,19 +476,39 @@ export namespace Group {
 	}
 }
 
-export namespace Instance {
+export namespace Identity {
 	export interface Minted {
 		get text(): string;
 		toString(): string;
 	}
 	export type Named = string & {
-		readonly _brand: "instance";
+		readonly _brand: "identity";
 	};
-	export type Valid = Instance.Named | Instance.Minted;
-	export function isMinted(instance: Instance.Valid): instance is Instance.Minted;
-	export function parse(text: string): Instance.Named;
-	export function random(): Instance.Named;
-	export function text(instance: Instance.Valid): string;
+	export type Valid = Identity.Named | Identity.Minted;
+	export function isMinted(identity: Identity.Valid): identity is Identity.Minted;
+	export function parse(text: string): Identity.Named;
+	export function random(): Identity.Named;
+	export function text(identity: Identity.Valid): string;
+}
+
+export namespace Meta {
+	export class Consumer {
+		readonly name: string;
+		subscribe(options?: Track.Subscription): Meta.Subscriber;
+	}
+	export class Group {
+		close(): void;
+		get index(): number;
+		nextHeader(): Promise<Frame.Info | undefined>;
+		readonly start: bigint;
+	}
+	export class Subscriber {
+		close(abort?: Error): void;
+		finished(): Promise<Track.Position>;
+		info(): Promise<Track.Info>;
+		recvGroup(): Promise<Meta.Group | undefined>;
+		update(options: Track.Subscription): void;
+	}
 }
 
 export namespace Origin {
@@ -482,14 +517,14 @@ export namespace Origin {
 		announce(): void;
 		get announced(): boolean;
 		close(): void;
-		get instance(): Instance.Valid;
+		get identity(): Identity.Valid;
 		requested(): AsyncIterableIterator<Origin.Request>;
 		setAuth(auth?: Auth.Credential): void;
 		setCost(cost: Origin.Cost): void;
 		withdraw(): void;
 	}
 	export class Consumer implements Origin.Reader {
-		announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 		get closed(): Signals.GetPromise<Error | null>;
 		get discovery(): Signals.Getter<boolean | undefined>;
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
@@ -497,7 +532,7 @@ export namespace Origin {
 	}
 	export type Cost = bigint;
 	export interface FollowOptions {
-		instance?: Instance.Valid;
+		identity?: Identity.Valid;
 	}
 	export class Following {
 		readonly active: Signals.Getter<Broadcast.Consumer | undefined>;
@@ -507,7 +542,7 @@ export namespace Origin {
 	}
 	export class Producer implements Origin.Table {
 		constructor();
-		announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 		claim(prefix: Path.Valid, options?: Origin.RouteOptions): Origin.Claim;
 		close(abort?: Error): void;
 		get closed(): Signals.GetPromise<Error | null>;
@@ -516,10 +551,11 @@ export namespace Origin {
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
 		request(path: Path.Valid, options?: Origin.RequestOptions): Origin.Requesting;
 		route(path: Path.Valid, options?: Origin.RouteOptions): Origin.Route;
-		scope(root: Path.Valid, prefixes: Path.Prefixes): Origin.Producer;
+		scope(root: Path.Valid, prefixes: Prefixes): Origin.Producer;
+		withPriority(priority: number): Origin.Producer;
 	}
 	export interface Reader {
-		announced(filter?: Path.Pattern, options?: Announce.Options): Announce.Consumer;
+		announced(prefix?: Path.Valid, options?: Announce.Options): Announce.Consumer;
 		readonly closed: Signals.GetPromise<Error | null>;
 		readonly discovery: Signals.Getter<boolean | undefined>;
 		follow(path: Path.Valid, options?: Origin.FollowOptions): Origin.Following;
@@ -533,7 +569,7 @@ export namespace Origin {
 		unwanted(): Promise<void>;
 	}
 	export interface RequestOptions {
-		instance?: Instance.Valid;
+		identity?: Identity.Valid;
 	}
 	export class Requesting {
 		readonly active: Signals.Getter<Broadcast.Consumer | undefined>;
@@ -548,7 +584,7 @@ export namespace Origin {
 		get announced(): boolean;
 		readonly broadcast: Broadcast.Producer;
 		close(): void;
-		get instance(): Instance.Valid;
+		get identity(): Identity.Valid;
 		setAuth(auth?: Auth.Credential): void;
 		setCost(cost: Origin.Cost): void;
 		withdraw(): void;
@@ -556,15 +592,15 @@ export namespace Origin {
 	export interface RouteInfo {
 		readonly available: boolean;
 		readonly cost: Origin.Cost;
-		readonly instance?: Instance.Valid;
+		readonly identity?: Identity.Valid;
 	}
 	export interface RouteOptions {
 		auth?: Auth.Credential;
 		cost?: Origin.Cost;
 		hidden?: boolean;
-		instance?: {
+		identity?: {
 			epoch: bigint;
-			id: Instance.Valid;
+			id: Identity.Valid;
 		};
 	}
 	export interface Table extends Origin.Reader {
@@ -574,23 +610,17 @@ export namespace Origin {
 }
 
 export namespace Path {
-	export { InvalidPattern } from "@moq/pattern";
-	export { InvalidPrefix } from "@moq/pattern";
-	export { Pattern } from "@moq/pattern";
-	export { Patterns } from "@moq/pattern";
-	export { Prefix } from "@moq/pattern";
-	export { Prefixes } from "@moq/pattern";
+	export { InvalidPrefix } from "@moq/net/prefix";
+	export { Prefix } from "@moq/net/prefix";
+	export { Prefixes } from "@moq/net/prefix";
 	export type Relative = string & {
 		__brand: "Relative";
 	};
-	export { Segment } from "@moq/pattern";
-	export { Specificity } from "@moq/pattern";
 	export type Valid = string & {
 		__brand: "Name";
 	};
-	export { compareSpecificity } from "@moq/pattern";
 	export function empty(): Path.Valid;
-	export { escape } from "@moq/pattern";
+	export { escape } from "@moq/net/prefix";
 	export function from(...paths: string[]): Path.Valid;
 	export function hasPrefix(prefix: Path.Valid, path: Path.Valid): boolean;
 	export function head(path: Path.Valid, n: number): Path.Valid | undefined;
@@ -601,7 +631,7 @@ export namespace Path {
 	export function resolve(base: Path.Valid, rel: Path.Relative): Path.Valid;
 	export function stripPrefix(prefix: Path.Valid, path: Path.Valid): Path.Valid | null;
 	export function tryResolve(base: Path.Valid, rel: Path.Relative): Path.Valid | undefined;
-	export { unescape } from "@moq/pattern";
+	export { unescape } from "@moq/net/prefix";
 }
 
 export const SessionCode: ((code: number) => SessionCode) & {
@@ -635,6 +665,7 @@ export const StreamCode: ((code: number) => StreamCode) & {
 	readonly Internal: StreamCode;
 	readonly MalformedTrack: StreamCode;
 	readonly NotFound: StreamCode;
+	readonly NotSupported: StreamCode;
 	readonly Old: StreamCode;
 	readonly SessionClosed: StreamCode;
 	readonly Skip: StreamCode;
@@ -724,7 +755,8 @@ export namespace Track {
 		abort(error: Error): void;
 		close(): void;
 		readonly closed: Signals.GetPromise<Error | null>;
-		createGroup(key: bigint): Group.Producer;
+		createFrame(info: Frame.Info): Frame.Producer;
+		createGroup(frame: Group.Frame): Group.Producer;
 		info(): Promise<Track.Info>;
 		readonly name: string;
 		requests(): Track.Requests;
@@ -795,11 +827,14 @@ export namespace Track {
 		constructor(name: string);
 		abort(error: Error): void;
 		accept(info?: Track.InfoInit): this;
-		appendGroup(start: Time.Timestamp): Group.Producer;
+		appendFrame(info: Frame.Info): Frame.Producer;
+		appendGroup(frame: Group.Frame): Group.Producer;
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
-		createGroup(key: bigint): Group.Producer;
+		createFrame(info: Frame.Info): Frame.Producer;
+		createGroup(frame: Group.Frame): Group.Producer;
 		demand(): Track.Demand;
+		dropGroups(start: bigint, end: bigint, error: Error): void;
 		fail(error: Error): Track.Finished;
 		finish(): Track.Finished;
 		finishAt(end: Track.Position): void;
@@ -816,6 +851,8 @@ export namespace Track {
 	}
 	export interface Range {
 		end?: bigint;
+		order?: Track.Order;
+		priority?: number;
 		start?: Track.Start;
 	}
 	export interface Refresh {
@@ -840,6 +877,7 @@ export namespace Track {
 		finished(): Promise<Track.Position>;
 		floor(): bigint | undefined;
 		info(): Promise<Track.Info>;
+		isSkipped(start: bigint, end: bigint): boolean;
 		largest(): Promise<Track.Position | undefined>;
 		readonly name: string;
 		ordered(): Track.Ordered;
@@ -853,8 +891,6 @@ export namespace Track {
 		default(): Track.Subscription;
 	};
 	export interface Subscription {
-		order?: Track.Order;
-		priority?: number;
 		ranges?: Track.Range[];
 	}
 	export function rescale(info: {

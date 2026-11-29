@@ -212,7 +212,7 @@ async fn spawn_relay_config(
 	cluster: cluster::Cluster,
 	mut config: moq_tokio::listen::Config,
 ) -> (u16, tokio::task::JoinHandle<()>) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
 	// Opt in to lite-07 beside the defaults, so a client pinned to it can reach the AUTH stream.
 	config.version = moq_net::Versions::all()
@@ -249,7 +249,7 @@ async fn spawn_ws_relay_with(
 	auth: moq_relay::auth::Auth,
 	cluster: cluster::Cluster,
 ) -> (u16, tokio::task::JoinHandle<()>) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 
 	let mut web_config = web::Config::default();
 	web_config.ws = true;
@@ -261,8 +261,10 @@ async fn spawn_ws_relay_with(
 		.copied()
 		.chain(["moq-lite-07-wip".parse().unwrap()])
 		.collect();
-	let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
+	let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 		.with_listen(&listen)
+		.expect("valid listen config")
+		.build()
 		.bind()
 		.expect("bind web listener");
 	let port = web.addrs().http.expect("HTTP listener is configured").port();
@@ -302,12 +304,12 @@ async fn connect_and_round_trip(url: &url::Url) -> (moq_tokio::Connection, moq_t
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		)
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 
 	let pub_session = kio::clock::timeout(
@@ -409,7 +411,7 @@ async fn spawn_quic_relay_with(
 	root: Option<std::path::PathBuf>,
 	cluster: cluster::Cluster,
 ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let mut config = moq_tokio::listen::Config::default();
 	config.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.tls.generate = vec!["localhost".into()];
@@ -773,14 +775,12 @@ async fn a_moved_tier_retags_the_live_session() {
 	let mut track_sub = bc.track("video").unwrap().subscribe(None).await.expect("subscribe");
 
 	let mut round_trip = async |payload: &'static [u8]| {
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				payload,
 			)
 			.expect("append group");
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-			.expect("write frame");
 		group.finish().expect("finish group");
 		let mut group = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
 			.await
@@ -918,16 +918,14 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 			);
 		}
 		let send = |index: usize, sequence: u64| {
-			let mut group = tracks[index]
+			let group = tracks[index]
 				.1
 				.append_group(
 					moq_net::Timestamp::from_millis(tracks[index].1.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
+					b"media".as_ref(),
 				)
 				.expect("append group");
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"media".as_ref())
-				.expect("write frame");
 			let group = group.finish().expect("finish group");
 			assert_eq!(group.start, sequence);
 		};
@@ -1075,12 +1073,12 @@ async fn http_routes_hold_a_lease() {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		)
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	let pub_session = kio::clock::timeout(
 		TIMEOUT,
 		client()
@@ -1337,7 +1335,7 @@ async fn the_drain_waits_for_a_closed_session_to_report_its_end() {
 /// with a client certificate, and over WebSocket where none can be presented.
 #[tokio::test]
 async fn a_certificate_admits_only_what_the_server_grants() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
 
@@ -1435,7 +1433,7 @@ async fn an_mtls_client_ingests_here() {
 /// asks nobody for a certificate, so the same peer dialing it arrives anonymous.
 #[tokio::test]
 async fn the_cluster_listener_requires_a_certificate() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
 
@@ -1449,7 +1447,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 	tokio::spawn(async move { server.serve(listener).await });
 
 	// The cluster listener serves its own identity, apart from the public one.
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
 	let served = rcgen::CertificateParams::new(vec!["localhost".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -1463,7 +1461,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 	std::fs::write(&cert, served.pem()).expect("write cert");
 	std::fs::write(
 		&cert_key,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.expect("write key");
 
@@ -1558,7 +1556,7 @@ async fn the_cluster_listener_requires_a_certificate() {
 /// entering from, admitted by `moq auth serve` with the peer link role when requested,
 /// or `None` when it entered here.
 async fn mtls_route_source(mtls_peer: bool) -> Option<u64> {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (root, client_cert, client_key) = signed_client(dir.path());
 
@@ -1608,7 +1606,7 @@ async fn mtls_route_source(mtls_peer: bool) -> Option<u64> {
 }
 
 fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-	let ca_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca keypair");
+	let ca_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca keypair");
 	let mut ca_params = rcgen::CertificateParams::new(Vec::new())
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -1622,7 +1620,7 @@ fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathB
 		.push(rcgen::DnType::CommonName, "moq test ca");
 	let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("self-signed ca");
 
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
 	let mut params = rcgen::CertificateParams::new(vec!["client.localhost".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -1640,7 +1638,7 @@ fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathB
 	std::fs::write(&cert_path, cert.pem()).expect("write client cert");
 	std::fs::write(
 		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.expect("write client key");
 	(root_path, cert_path, key_path)
@@ -1859,7 +1857,7 @@ async fn closes_at_expires(clock: &kio::clock::Installed, consumer: moq_auth::le
 /// decider's grant admits sessions through the assembled relay.
 #[tokio::test]
 async fn a_relay_without_an_auth_source_is_decided_by_the_embedder() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let config = || {
 		let mut config = Config::default();
 		config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
@@ -1894,15 +1892,15 @@ async fn a_relay_without_an_auth_source_is_decided_by_the_embedder() {
 }
 
 /// A relay deciding admissions in process, listening on TCP with `timeout` as its
-/// handshake deadline, and a client connecting to it.
+/// handshake deadline (`None` for none), and a client connecting to it.
 async fn connect_through_embedded_admission(
-	timeout: Duration,
+	timeout: Option<Duration>,
 ) -> (
 	Relay,
 	auth::Admissions,
 	tokio::task::JoinHandle<moq_tokio::Result<moq_tokio::Connection>>,
 ) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let mut config = Config::default();
 	config.listen.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
 	config.listen.timeout = Some((timeout).into());
@@ -1921,7 +1919,7 @@ async fn connect_through_embedded_admission(
 async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 	let clock = crate::manual();
 	let deadline = Duration::from_secs(1);
-	let (relay, mut admissions, connecting) = connect_through_embedded_admission(deadline).await;
+	let (relay, mut admissions, connecting) = connect_through_embedded_admission(Some(deadline)).await;
 	let trigger = relay.shutdown_trigger().clone();
 	let running = tokio::spawn(relay.run());
 	let admission = admissions.next().await.expect("the admission is asked");
@@ -1957,7 +1955,7 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 #[tokio::test]
 async fn a_late_decision_within_the_deadline_admits() {
 	let wait = Duration::from_secs(11);
-	for timeout in [Duration::from_secs(30), Duration::ZERO] {
+	for timeout in [Some(Duration::from_secs(30)), None] {
 		let (relay, mut admissions, connecting) = connect_through_embedded_admission(timeout).await;
 		let trigger = relay.shutdown_trigger().clone();
 		let running = tokio::spawn(relay.run());
@@ -2121,14 +2119,9 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 			.unwrap()
 			.unwrap();
 		let mut b_sub = b_read.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut group = b_track
+		let group = b_track
 			.append_group(
 				moq_net::Timestamp::from_millis(b_track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			)
-			.unwrap();
-		group
-			.write_frame(
-				moq_net::Timestamp::from_millis(group.start).unwrap(),
 				b"new prefix".as_ref(),
 			)
 			.unwrap();
@@ -2152,14 +2145,9 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 			"{scheme}: {:?}",
 			ended.as_ref().err()
 		);
-		let mut group = a_track
+		let group = a_track
 			.append_group(
 				moq_net::Timestamp::from_millis(a_track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			)
-			.unwrap();
-		group
-			.write_frame(
-				moq_net::Timestamp::from_millis(group.start).unwrap(),
 				b"original prefix".as_ref(),
 			)
 			.unwrap();

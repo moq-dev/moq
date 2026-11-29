@@ -121,6 +121,8 @@ func (r *TrackRequest) Requests() (*TrackRequests, error) {
 }
 
 // Accept accepts the request as a raw track. For media, pass the request as media.Requested to an importer constructor.
+// A track asked for again, because its producer was closed while read, must be accepted with
+// the info it was published with: another ends the track, and the producer's writes fail.
 func (r *TrackRequest) Accept(info *TrackInfo) (*TrackProducer, error) {
 	ffiInfo, err := trackInfoFFI(info)
 	if err != nil {
@@ -160,8 +162,8 @@ func (d *TrackDemand) Wanted() bool {
 }
 
 // WantedChanged blocks until Wanted changes and returns it. The first call returns at once.
-// End a track nobody wants with TrackProducer.AbortUnwanted, which keeps it for a
-// reader that joined since.
+// End a track nobody wants by closing its producer once this returns false: a
+// reader that joined since is served by the next request for the track while a request handler is live.
 func (d *TrackDemand) WantedChanged(ctx context.Context) (bool, error) {
 	return d.inner.WantedChanged(ctx)
 }
@@ -198,20 +200,22 @@ func (t *TrackProducer) Requests() (*TrackRequests, error) {
 	return &TrackRequests{inner: inner}, nil
 }
 
-// AppendGroup starts the next group at start, converted to the track's timescale
-// (on a scale-less track, Unscaled at the group's key); write frames into it, then
-// Finish. A start at or before a group the track holds is refused.
-func (t *TrackProducer) AppendGroup(start Timestamp) (*GroupProducer, error) {
-	inner, err := t.inner.AppendGroup(start)
+// AppendGroup starts the next group with frame as its first frame, starting at the
+// frame's timestamp converted to the track's timescale (on a scale-less track, Unscaled
+// at the group's key); write more frames into it, then Finish. A start at or before a
+// group the track holds is refused.
+func (t *TrackProducer) AppendGroup(frame Frame) (*GroupProducer, error) {
+	inner, err := t.inner.AppendGroup(frame)
 	if err != nil {
 		return nil, err
 	}
 	return &GroupProducer{inner: inner}, nil
 }
 
-// CreateGroup creates a group with an explicit start.
-func (t *TrackProducer) CreateGroup(start uint64) (*GroupProducer, error) {
-	inner, err := t.inner.CreateGroup(start)
+// CreateGroup creates a group at an explicit start, its first frame's timestamp, for
+// sparse or replayed groups.
+func (t *TrackProducer) CreateGroup(frame Frame) (*GroupProducer, error) {
+	inner, err := t.inner.CreateGroup(frame)
 	if err != nil {
 		return nil, err
 	}
@@ -241,14 +245,10 @@ func (t *TrackProducer) Abort(errorCode uint16) error {
 	return t.inner.Abort(errorCode)
 }
 
-// AbortUnwanted closes the track with an application error code, but only while
-// nobody wants it: call it once TrackDemand.WantedChanged returns false. It returns
-// true once the track is closed, and false, leaving the track open, when a reader
-// joined since; keep serving and wait for the next nil on a fresh Demand():
-// one that already returned nil misses a reader that came and went, and waits on.
-func (t *TrackProducer) AbortUnwanted(errorCode uint16) (bool, error) {
-	return t.inner.AbortUnwanted(errorCode)
-}
+// Close releases the producer on the calling goroutine without finishing its track: a
+// track nobody wants ends cleanly, and a reader that joined since is served by the next
+// request for it while a request handler is live. The producer is unusable afterwards.
+func (t *TrackProducer) Close() { t.inner.Destroy() }
 
 // Consume reads directly from this producer's track. subscription tunes delivery
 // (delivery priority, group range); pass nil for defaults.
@@ -400,7 +400,8 @@ func (f *Fill) WantedChanged(ctx context.Context) (*uint64, error) {
 }
 
 // Accept inserts group start and returns a producer for it. The first group
-// starts at Start's frame, so its frames keep their indices.
+// starts at Start's frame, so its frames keep their indices. On a timed track,
+// frame 0 must be stamped at start, the group's name, or its write fails.
 func (f *Fill) Accept(start uint64) (*GroupProducer, error) {
 	inner, err := f.inner.Accept(start)
 	if err != nil {

@@ -79,7 +79,7 @@ pub struct MoqClientTls {
 	/// Skip certificate verification. Local development only.
 	#[uniffi(default = false)]
 	pub insecure: bool,
-	/// PEM root certificate files to trust instead of the platform roots.
+	/// PEM root certificate files to trust instead of the platform roots, read once by `MoqClient::new`.
 	#[uniffi(default = [])]
 	pub roots: Vec<String>,
 	/// Whether to also trust the platform roots. Null trusts them only when `roots` is empty.
@@ -92,10 +92,12 @@ pub struct MoqClientTls {
 	/// disabling verification.
 	#[uniffi(default = [])]
 	pub fingerprints: Vec<String>,
-	/// PEM certificate chain to present when the relay requires mTLS. Pair with `key`.
+	/// PEM certificate chain file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `key`.
 	#[uniffi(default = None)]
 	pub cert: Option<String>,
-	/// PEM private key to present when the relay requires mTLS. Pair with `cert`.
+	/// PEM private key file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `cert`.
 	#[uniffi(default = None)]
 	pub key: Option<String>,
 	/// Server name to verify the certificate against (SNI), instead of the URL's host.
@@ -118,9 +120,9 @@ pub struct MoqQuicConfig {
 	/// How long an idle connection survives before it is dropped.
 	#[uniffi(default = None)]
 	pub idle_timeout: Option<Duration>,
-	/// Keep-alive ping interval; zero or unset derives it from the idle timeout.
+	/// PING interval; zero or unset derives it from the idle timeout.
 	#[uniffi(default = None)]
-	pub keep_alive: Option<Duration>,
+	pub ping_interval: Option<Duration>,
 	/// UDP generic segmentation offload: batches sends into one syscall.
 	#[uniffi(default = None)]
 	pub gso: Option<bool>,
@@ -173,8 +175,14 @@ impl From<MoqQuicConfig> for moq_tokio::quic::Config {
 	fn from(config: MoqQuicConfig) -> Self {
 		let mut quic = Self::default();
 		quic.max_streams = config.max_streams;
-		quic.idle_timeout = config.idle_timeout.map(Into::into);
-		quic.keep_alive = config.keep_alive.map(Into::into);
+		// This API spells "none" and "derive" as zero, which moq-tokio refuses.
+		quic.idle_timeout = config
+			.idle_timeout
+			.map(|timeout| (!timeout.is_zero()).then_some(timeout).into());
+		quic.ping_interval = config
+			.ping_interval
+			.filter(|interval| !interval.is_zero())
+			.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
 		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0);
@@ -295,7 +303,7 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 			max_streams: Some(quic.max_streams),
 			idle_timeout: Some(quic.idle_timeout.unwrap_or_default()),
 			// Unset: derived from the idle timeout the peers negotiate.
-			keep_alive: quic.keep_alive,
+			ping_interval: quic.ping_interval,
 			..Default::default()
 		},
 		websocket: MoqWebSocketConfig {
@@ -365,7 +373,10 @@ impl Client {
 		}
 		connect.version = parse_versions(&config.versions)?;
 		connect.tokens = parse_tokens(config.tokens)?;
-		connect.timeout = config.timeout.map(Into::into);
+		// Zero waits forever here, `none` in moq-tokio.
+		connect.timeout = config
+			.timeout
+			.map(|timeout| (!timeout.is_zero()).then_some(timeout).into());
 		connect.race = config.race.map(Into::into);
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
 

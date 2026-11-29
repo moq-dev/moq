@@ -12,7 +12,6 @@ import {
 	type Inputs,
 	Once,
 	type Readonlys,
-	readonlys,
 	Signal,
 } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
@@ -70,10 +69,10 @@ export type DecoderProps = Inputs<DecoderInput> & {
 /** Cumulative video statistics since the decoder started. */
 export interface Stats {
 	/** Number of decoded frames. */
-	frameCount: number;
+	frames: number;
 
 	/** Number of encoded bytes received. */
-	bytesReceived: number;
+	bytes: number;
 
 	/** Frames that arrived after their playout time. */
 	late: number;
@@ -92,48 +91,48 @@ export interface Stats {
 }
 
 // The running totals before anything is counted.
-const EMPTY: Stats = { frameCount: 0, bytesReceived: 0, late: 0, errors: 0, stalls: 0, stalled: Duration.ZERO };
+const EMPTY: Stats = { frames: 0, bytes: 0, late: 0, errors: 0, stalls: 0, stalled: Duration.ZERO };
 
 /** Signals the decoder derives. */
 export type DecoderOutput = {
 	/** Fatal decode failure, cleared when another source is selected. */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 	/**
 	 * The current frame to render.
 	 *
 	 * @internal Feeds the renderer; a `VideoFrame` cannot leave the decoding thread.
 	 */
-	frame: Signal<VideoFrame | undefined>;
+	frame: Getter<VideoFrame | undefined>;
 
 	/**
 	 * Whether the current frame weaves two fields, per the rendition that decoded it.
 	 *
 	 * @internal Feeds the renderer.
 	 */
-	interlaced: Signal<boolean>;
+	interlaced: Getter<boolean>;
 
 	// The timestamp of the current frame.
-	timestamp: Signal<Duration | undefined>;
+	timestamp: Getter<Duration | undefined>;
 
 	// The display size of the video in pixels, ideally sourced from the catalog.
-	display: Signal<{ width: number; height: number } | undefined>;
+	display: Getter<{ width: number; height: number } | undefined>;
 
-	stalled: Signal<boolean>;
+	stalled: Getter<boolean>;
 
 	// Whether the publisher finished the selected rendition and the clock reached its last picture.
-	ended: Signal<boolean>;
+	ended: Getter<boolean>;
 
-	stats: Signal<Stats | undefined>;
+	stats: Getter<Stats | undefined>;
 
 	/**
 	 * The rendition delay Sync must cover while switching tracks.
 	 *
 	 * @internal Feeds the decoder's playout target.
 	 */
-	jitter: Signal<Duration | undefined>;
+	jitter: Getter<Duration | undefined>;
 
 	// Combined buffered ranges (network jitter + decode buffer)
-	buffered: Signal<Container.BufferedRanges>;
+	buffered: Getter<Container.BufferedRanges>;
 };
 
 /** Downloads video from a track and decodes it into {@link VideoFrame}s with WebCodecs. */
@@ -147,7 +146,7 @@ export class Decoder {
 	// Video's hold on the clock: its target, startup span, arrivals, and paced frames.
 	readonly #clock: Track;
 
-	readonly #out: DecoderOutput = {
+	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
 		frame: new Signal<VideoFrame | undefined>(undefined),
 		interlaced: new Signal<boolean>(false),
@@ -160,16 +159,16 @@ export class Decoder {
 		buffered: new Signal<Container.BufferedRanges>([]),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<DecoderOutput> = this.#out;
 
 	// The rendition on screen, held so we can cancel it when the selected one is ready.
 	#active = new Signal<Rendition | undefined>(undefined);
 	#selection = new Signal<Selection>({ kind: "none" });
 	// The active track's arrival estimate from its container consumer.
 	#spread = new Signal<Duration | undefined>(undefined);
-	// The path of the media the last rendition read, and its instance. Every handle to one instance
-	// shares `closed`, so it identifies the instance where the handle itself does not.
-	#instance?: { path: Moq.Path.Valid; closed: unknown };
+	// The path of the media the last rendition read, and its identity. Every handle to one identity
+	// shares `closed`, so it identifies the identity where the handle itself does not.
+	#stream?: { path: Moq.Path.Valid; closed: unknown };
 	// The consumer the last released rendition read, and its path, so a rendition resumed after a pause
 	// or a hidden tab continues its arrival estimate: the viewer's stop says nothing about the path.
 	#retired?: { path: Moq.Path.Valid; consumer: Container.Consumer };
@@ -274,17 +273,17 @@ export class Decoder {
 		const enabled = effect.get(this.in.enabled);
 		const broadcast = effect.get(this.source.in.broadcast);
 		const track = effect.get(this.source.out.track);
-		const identity = effect.get(this.#identity);
+		const playback = effect.get(this.#identity);
 		const selection = this.#selection.peek();
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source
 		// broadcast instead of the catalog's own broadcast. A disabled decoder resolves it only to
 		// tell whether a failure's source is still selected.
 		const active: Moq.Broadcast.Consumer | undefined =
-			broadcast && track && identity && (enabled || selection.kind === "failed")
-				? broadcast.relativeBroadcast(effect, identity.broadcast, identity.instance)
+			broadcast && track && playback && (enabled || selection.kind === "failed")
+				? broadcast.relativeBroadcast(effect, playback.broadcast)
 				: undefined;
-		const key = identity && JSON.stringify(identity);
+		const key = playback && JSON.stringify(playback);
 
 		// A failure belongs to its source: selecting another clears it, even while disabled. Without a
 		// latched failure, any error shown is an outgoing rendition's, which a selection change clears.
@@ -302,7 +301,7 @@ export class Decoder {
 			if (this.#selection.peek().kind === "selected") this.#selection.set({ kind: "none" });
 		};
 
-		if (!enabled || !broadcast || !track || !identity) {
+		if (!enabled || !broadcast || !track || !playback) {
 			deselect();
 			// Close the active track when disabled (e.g. paused or not visible).
 			// The pending cleanup won't do this because it was already promoted to #active.
@@ -332,12 +331,12 @@ export class Decoder {
 		if (this.#selection.peek().kind === "failed") return;
 
 		// A republish of the media this rendition reads (the catalog's own broadcast, or the one a
-		// `broadcast` override names) is another instance, whose timeline starts over. Waiting for
+		// `broadcast` override names) is another identity, whose timeline starts over. Waiting for
 		// it to catch up to the old picture would freeze video until it passed the old timestamps,
-		// so switch at once and re-anchor the clock. A rendition switch within one instance, or a
+		// so switch at once and re-anchor the clock. A rendition switch within one identity, or a
 		// switch to another path, still waits.
-		const republished = this.#instance?.path === active.path && this.#instance.closed !== active.closed;
-		this.#instance = { path: active.path, closed: active.closed };
+		const republished = this.#stream?.path === active.path && this.#stream.closed !== active.closed;
+		this.#stream = { path: active.path, closed: active.closed };
 		if (republished) this.sync.reset();
 
 		// Only a rendition read from the same path continues the outgoing arrival estimate, or the one
@@ -352,8 +351,8 @@ export class Decoder {
 			clock: this.#clock,
 			broadcast: active,
 			track,
-			name: Catalog.track(track, identity),
-			config: identity.decoder,
+			name: Catalog.track(playback, track),
+			config: playback.decoder,
 			identity: key,
 			stats: this.#out.stats,
 			tally: this.#tally,
@@ -689,8 +688,8 @@ class Rendition {
 		const arrived = arrivedAt(frame.arrival);
 		this.tally.arrive(this.key, timestamp, arrived);
 		this.#count({ frames: 1, bytes, late: late ? 1 : 0 }, (stats) => ({
-			frameCount: stats.frameCount + (accepted ? 1 : 0),
-			bytesReceived: stats.bytesReceived + bytes,
+			frames: stats.frames + (accepted ? 1 : 0),
+			bytes: stats.bytes + bytes,
 			late: stats.late + (late ? 1 : 0),
 			arrival: { timestamp, wall: arrived },
 		}));
@@ -808,7 +807,11 @@ class Rendition {
 		const format =
 			this.config.container.kind === "loc"
 				? new Container.Loc.Format("video")
-				: new Container.Legacy.Format(this.config);
+				: this.config.container.kind === "raw"
+					? new Container.Raw.Format(this.config)
+					: this.config.container.kind === "cts"
+						? new Container.Cts.Format(this.config)
+						: new Container.Legacy.Format(this.config);
 		const consumer = this.#consume(effect, sub, format);
 
 		// Combine network jitter buffer with decode buffer

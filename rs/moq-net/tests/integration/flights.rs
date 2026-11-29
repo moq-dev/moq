@@ -24,7 +24,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// 48 MiB of 16 KiB frames: half again the live tail.
 const FRAMES: u32 = 3_000;
 
-const VERSIONS: &[&str] = &["moq-lite-05", "moq-lite-06", "moq-lite-07-wip"];
+const VERSIONS: &[&str] = &["moq-lite-07-wip"];
 
 /// Frame `index`: 16 KiB naming its index.
 fn numbered(index: u32) -> Bytes {
@@ -166,8 +166,8 @@ async fn moq_transport_relays_a_cold_finished_group() {
 	route.announce().unwrap();
 	let (written, ended) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
 	serve(track.requests(), written, ended, true);
-	let mut group = track.append_next().unwrap();
-	for index in 0..FRAMES {
+	let mut group = track.append_next(numbered(0)).unwrap();
+	for index in 1..FRAMES {
 		group
 			.write_frame(moq_net::Timestamp::unscaled(group.start), numbered(index))
 			.unwrap();
@@ -187,7 +187,7 @@ async fn moq_transport_relays_a_cold_finished_group() {
 		.await
 		.expect("resolve timeout")
 		.expect("broadcast resolves")
-		.expect("an instance");
+		.expect("an identity");
 	let mut fetched = kio::clock::timeout(TIMEOUT, remote.track("data").unwrap().fetch_group(0, None))
 		.await
 		.expect("fetch timeout")
@@ -244,7 +244,7 @@ async fn chain(version: &str, replay: Replay) {
 		.await
 		.expect("resolve timeout")
 		.expect("broadcast resolves")
-		.expect("an instance");
+		.expect("an identity");
 	let subscription = || {
 		track::Subscription::default()
 			.with_ranges([crate::support::keys(0..)])
@@ -256,9 +256,7 @@ async fn chain(version: &str, replay: Replay) {
 		.expect("subscribe");
 
 	// The live reader at the bottom of the chain keeps up with the publisher.
-	let mut live = track.append_next().unwrap();
-	live.write_frame(moq_net::Timestamp::unscaled(live.start), numbered(0))
-		.unwrap();
+	let mut live = track.append_next(numbered(0)).unwrap();
 	let mut reader = kio::clock::timeout(TIMEOUT, live_sub.recv_group())
 		.await
 		.expect("group timeout")

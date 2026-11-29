@@ -207,20 +207,20 @@ export function attach(el: MoqWatch, tones: number[] = []): () => void {
 		const state: Sample = {
 			seq: seq++,
 			broadcastActive: el.broadcast.out.active.peek() !== undefined,
-			// Its text: a minted instance is an object, which JSON would print as {}.
-			broadcastInstance: instanceText(el.broadcast.out.active.peek()?.instance),
+			// Its text: a minted identity is an object, which JSON would print as {}.
+			broadcastIdentity: identityText(el.broadcast.out.active.peek()?.identity),
 			broadcastStatus: el.broadcast.out.status.peek(),
 			userActivated: navigator.userActivation.hasBeenActive,
-			at: performance.now(),
+			at: performance.timeOrigin + performance.now(),
 			...readCanvas(el.querySelector("canvas")),
-			videoFrames: el.video.out.stats.peek()?.frameCount ?? 0,
+			videoFrames: el.video.out.stats.peek()?.frames ?? 0,
 			videoTimestamp: el.video.out.timestamp.peek()?.asMillis(),
 			videoCodedWidth: el.video.out.frame.peek()?.codedWidth,
 			videoCodedHeight: el.video.out.frame.peek()?.codedHeight,
-			videoTrack: el.catalog?.video?.renditions.video?.track ?? "video",
-			videoCodec: el.catalog?.video?.renditions.video?.codec,
-			hasAudio: el.catalog?.audio !== undefined,
-			audioBytes: el.audio.out.stats.peek()?.bytesReceived ?? 0,
+			videoTrack: el.broadcast.out.catalog.peek()?.video?.renditions.video?.track ?? "video",
+			videoCodec: el.broadcast.out.catalog.peek()?.video?.renditions.video?.codec,
+			hasAudio: el.broadcast.out.catalog.peek()?.audio !== undefined,
+			audioBytes: el.audio.out.stats.peek()?.bytes ?? 0,
 			audioContext: el.audio.out.context.peek()?.state,
 			audioTimestamp: el.audio.out.timestamp.peek()?.asMillis(),
 			audioStalled: el.audio.out.stalled.peek(),
@@ -255,7 +255,7 @@ export function attach(el: MoqWatch, tones: number[] = []): () => void {
 	return () => self.clearInterval(timer);
 }
 
-// The instance's text: both kinds stringify to it.
-function instanceText(instance: { toString(): string } | undefined): string | undefined {
-	return instance === undefined ? undefined : String(instance);
+// The identity's text: both kinds stringify to it.
+function identityText(identity: { toString(): string } | undefined): string | undefined {
+	return identity === undefined ? undefined : String(identity);
 }

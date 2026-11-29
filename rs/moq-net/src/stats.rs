@@ -47,11 +47,11 @@
 //! * `subscriptions_started` / `subscriptions_ended`: cumulative track-level
 //!   subscriptions opened/dropped (egress `track::Subscriber`, ingress
 //!   `track::Producer`).
-//! * `fetches`: cumulative one-shot group fetches *requested* by a calling
-//!   context, counted once per coalesced fetch at request time. A fetch that
-//!   resolves to `NotFound` still counts. Separate from `subscriptions_started`
-//!   and the viewer refcount; fetched payload still flows into `bytes` /
-//!   `frames` / `groups`.
+//! * `fetches`: cumulative group fetches *requested* by a calling context,
+//!   counted once per coalesced fetch at request time, a lite-07 subscription
+//!   naming every group it reads included. A fetch that resolves to `NotFound`
+//!   still counts. Separate from `subscriptions_started` and the viewer
+//!   refcount; fetched payload still flows into `bytes` / `frames` / `groups`.
 //! * `bytes` / `frames` / `groups`: cumulative payload counters bumped as
 //!   groups/frames are read (egress) or written (ingress) in the model. A
 //!   session's egress `bytes` / `frames` count only payload the peer
@@ -155,7 +155,7 @@
 //!
 //! # Cycles
 //!
-//! A [`Registry`] built with excluded patterns ([`Config::exclude`]) returns
+//! A [`Registry`] built with excluded prefixes ([`Config::exclude`]) returns
 //! empty handles (whose bumps no-op) for any path they match. The `moq-stats`
 //! publisher excludes its own top-level subtree this way, breaking the feedback
 //! loop where serving a stats broadcast would itself generate more stats
@@ -174,7 +174,7 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Pattern, Patterns, time::Instant, util::SendCell};
+use crate::{Path, Prefix, Prefixes, time::Instant, util::SendCell};
 
 mod outcomes;
 mod routes;
@@ -207,7 +207,7 @@ pub(crate) struct Counters {
 	announced_bytes: AtomicU64,
 	subscriptions_started: AtomicU64,
 	subscriptions_ended: AtomicU64,
-	// Cumulative one-shot group fetches requested by a calling context. Counted
+	// Cumulative group fetches requested by a calling context. Counted
 	// once per coalesced fetch, at request time rather than on resolution; does
 	// not touch `subscriptions_started` or the viewer refcount.
 	fetches: AtomicU64,
@@ -311,9 +311,9 @@ pub struct Content {
 impl Content {
 	/// Fold another readout into this one, counter by counter.
 	pub(crate) fn add(&mut self, other: Self) {
-		self.bytes += other.bytes;
-		self.frames += other.frames;
-		self.groups += other.groups;
+		self.bytes = self.bytes.saturating_add(other.bytes);
+		self.frames = self.frames.saturating_add(other.frames);
+		self.groups = self.groups.saturating_add(other.groups);
 	}
 }
 
@@ -528,7 +528,7 @@ pub struct Traffic {
 	pub subscriptions_started: u64,
 	/// Cumulative track-level subscriptions closed.
 	pub subscriptions_ended: u64,
-	/// Cumulative one-shot group fetches requested. Counted once per coalesced fetch
+	/// Cumulative group fetches requested. Counted once per coalesced fetch
 	/// when the fetch is issued, so one that resolves to `NotFound` still counts.
 	/// Separate from `subscriptions_started` and the viewer refcount. Fetched payload still
 	/// flows into `bytes`/`frames`/`groups`.
@@ -556,19 +556,19 @@ pub struct Traffic {
 impl Traffic {
 	/// Fold another readout into this one, counter by counter.
 	pub fn add(&mut self, other: Traffic) {
-		self.announces_started += other.announces_started;
-		self.announces_ended += other.announces_ended;
-		self.announced_bytes += other.announced_bytes;
-		self.broadcasts_started += other.broadcasts_started;
-		self.broadcasts_ended += other.broadcasts_ended;
-		self.subscriptions_started += other.subscriptions_started;
-		self.subscriptions_ended += other.subscriptions_ended;
-		self.fetches += other.fetches;
-		self.bytes += other.bytes;
-		self.frames += other.frames;
-		self.groups += other.groups;
-		self.datagrams += other.datagrams;
-		self.inflated += other.inflated;
+		self.announces_started = self.announces_started.saturating_add(other.announces_started);
+		self.announces_ended = self.announces_ended.saturating_add(other.announces_ended);
+		self.announced_bytes = self.announced_bytes.saturating_add(other.announced_bytes);
+		self.broadcasts_started = self.broadcasts_started.saturating_add(other.broadcasts_started);
+		self.broadcasts_ended = self.broadcasts_ended.saturating_add(other.broadcasts_ended);
+		self.subscriptions_started = self.subscriptions_started.saturating_add(other.subscriptions_started);
+		self.subscriptions_ended = self.subscriptions_ended.saturating_add(other.subscriptions_ended);
+		self.fetches = self.fetches.saturating_add(other.fetches);
+		self.bytes = self.bytes.saturating_add(other.bytes);
+		self.frames = self.frames.saturating_add(other.frames);
+		self.groups = self.groups.saturating_add(other.groups);
+		self.datagrams = self.datagrams.saturating_add(other.datagrams);
+		self.inflated = self.inflated.saturating_add(other.inflated);
 		self.stale.add(other.stale);
 	}
 
@@ -691,23 +691,23 @@ impl Presence {
 	pub fn add(&mut self, other: Presence) {
 		self.sessions_refused.add(other.sessions_refused);
 		self.sessions_failed.add(other.sessions_failed);
-		self.requests += other.requests;
-		self.wire_tx += other.wire_tx;
-		self.wire_rx += other.wire_rx;
-		self.wire_lost += other.wire_lost;
-		self.cwnd_blocked_us += other.cwnd_blocked_us;
-		self.pacing_blocked_us += other.pacing_blocked_us;
-		self.credit_stalls += other.credit_stalls;
-		self.credit_stalled_us += other.credit_stalled_us;
-		self.credit_held_readers_us += other.credit_held_readers_us;
-		self.credit_held_evicted_us += other.credit_held_evicted_us;
-		self.sessions_started += other.sessions_started;
-		self.sessions_ended += other.sessions_ended;
-		self.sent_bytes += other.sent_bytes;
-		self.received_bytes += other.received_bytes;
+		self.requests = self.requests.saturating_add(other.requests);
+		self.wire_tx = self.wire_tx.saturating_add(other.wire_tx);
+		self.wire_rx = self.wire_rx.saturating_add(other.wire_rx);
+		self.wire_lost = self.wire_lost.saturating_add(other.wire_lost);
+		self.cwnd_blocked_us = self.cwnd_blocked_us.saturating_add(other.cwnd_blocked_us);
+		self.pacing_blocked_us = self.pacing_blocked_us.saturating_add(other.pacing_blocked_us);
+		self.credit_stalls = self.credit_stalls.saturating_add(other.credit_stalls);
+		self.credit_stalled_us = self.credit_stalled_us.saturating_add(other.credit_stalled_us);
+		self.credit_held_readers_us = self.credit_held_readers_us.saturating_add(other.credit_held_readers_us);
+		self.credit_held_evicted_us = self.credit_held_evicted_us.saturating_add(other.credit_held_evicted_us);
+		self.sessions_started = self.sessions_started.saturating_add(other.sessions_started);
+		self.sessions_ended = self.sessions_ended.saturating_add(other.sessions_ended);
+		self.sent_bytes = self.sent_bytes.saturating_add(other.sent_bytes);
+		self.received_bytes = self.received_bytes.saturating_add(other.received_bytes);
 		self.announces_peak = self.announces_peak.max(other.announces_peak);
 		self.subscriptions_peak = self.subscriptions_peak.max(other.subscriptions_peak);
-		self.routes_refused += other.routes_refused;
+		self.routes_refused = self.routes_refused.saturating_add(other.routes_refused);
 		self.routes.add(other.routes);
 	}
 
@@ -1006,16 +1006,16 @@ pub struct SessionEntry {
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct Config {
-	/// Patterns whose broadcasts are not tracked: a matching path gets an empty
-	/// handle whose bumps no-op. A publisher excludes its own stats subtree
-	/// (`.stats/**`) this way, breaking the stats-of-stats feedback loop. Empty
+	/// Prefixes whose broadcasts are not tracked: a path at or beneath one gets an
+	/// empty handle whose bumps no-op. A publisher excludes its own stats subtree
+	/// (`.stats`) this way, breaking the stats-of-stats feedback loop. Empty
 	/// (the default) tracks everything.
-	pub exclude: Patterns,
-	/// Patterns matched against a path relative to the counting session's root:
-	/// a match under that root is not tracked for that session. A relay that
-	/// presents each root's stats under the root excludes that subtree this way.
-	/// Empty (the default) excludes nothing.
-	pub exclude_rooted: Patterns,
+	pub exclude: Prefixes,
+	/// Prefixes matched against a path relative to the counting session's root:
+	/// a path at or beneath one under that root is not tracked for that session. A
+	/// relay that presents each root's stats under the root excludes that subtree
+	/// this way. Empty (the default) excludes nothing.
+	pub exclude_rooted: Prefixes,
 }
 
 impl Config {
@@ -1024,17 +1024,17 @@ impl Config {
 		Self::default()
 	}
 
-	/// Add a pattern to exclude from tracking. May be chained to exclude
-	/// several.
-	pub fn with_exclude(mut self, pattern: Pattern) -> Self {
-		self.exclude.insert(pattern);
+	/// Add a prefix to exclude from tracking, with its subtree. May be chained to
+	/// exclude several.
+	pub fn with_exclude(mut self, prefix: Prefix) -> Self {
+		self.exclude.insert(prefix);
 		self
 	}
 
-	/// Add a pattern to exclude under each session's root. May be chained to
+	/// Add a prefix to exclude under each session's root. May be chained to
 	/// exclude several. See [`Self::exclude_rooted`].
-	pub fn with_exclude_rooted(mut self, pattern: Pattern) -> Self {
-		self.exclude_rooted.insert(pattern);
+	pub fn with_exclude_rooted(mut self, prefix: Prefix) -> Self {
+		self.exclude_rooted.insert(prefix);
 		self
 	}
 }
@@ -1045,11 +1045,11 @@ impl Config {
 /// [`Registry::report`] to publish the counters as MoQ broadcasts.
 #[derive(Clone)]
 pub struct Registry {
-	/// Paths these patterns match get empty handles (bumps no-op); see
+	/// Paths at or beneath these get empty handles (bumps no-op); see
 	/// [`Config::exclude`].
-	exclude: Patterns,
+	exclude: Prefixes,
 	/// The same, relative to the counting session's root; see [`Config::exclude_rooted`].
-	exclude_rooted: Patterns,
+	exclude_rooted: Prefixes,
 	/// `None` for a disabled registry: bumps are dropped and nothing is tracked.
 	shared: Option<Arc<Shared>>,
 }
@@ -1129,8 +1129,8 @@ impl Registry {
 	/// Build a no-op registry: every handle is empty and all bumps are dropped.
 	pub fn disabled() -> Self {
 		Self {
-			exclude: Patterns::new(),
-			exclude_rooted: Patterns::new(),
+			exclude: Prefixes::new(),
+			exclude_rooted: Prefixes::new(),
 			shared: None,
 		}
 	}
@@ -2657,7 +2657,7 @@ mod tests {
 	}
 
 	fn test_stats() -> Registry {
-		Registry::new(Config::new().with_exclude(Pattern::subtree(".stats").unwrap()))
+		Registry::new(Config::new().with_exclude(".stats".parse().unwrap()))
 	}
 
 	#[test]
@@ -3323,7 +3323,7 @@ mod tests {
 	/// and no other, and a session's rows stay under its root across a retag.
 	#[test]
 	fn rooted_exclusion_follows_the_session_root() {
-		let stats = Registry::new(Config::new().with_exclude_rooted(Pattern::subtree(".stats").unwrap()));
+		let stats = Registry::new(Config::new().with_exclude_rooted(".stats".parse().unwrap()));
 		let tier = Tier::default();
 		let path = crate::Path::from_static;
 		let rooted = stats

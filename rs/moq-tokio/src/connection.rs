@@ -2021,7 +2021,7 @@ mod tests {
 
 	/// A client that trusts the self-signed [`live`] listener.
 	fn client() -> Client {
-		crate::crypto::install_default().unwrap();
+		crate::crypto::install_default();
 
 		let mut config = crate::connect::Config::default();
 		config.tls.insecure = Some(true);
@@ -2325,7 +2325,7 @@ mod tests {
 		// jumps to it whenever the runtime idles. Linux and macOS refuse a loopback
 		// connect inside the call, but Windows reports it later, after retrying the
 		// SYN, so the connect deadline or the Happy Eyeballs stagger would fire first.
-		config.timeout = Some((Duration::ZERO).into());
+		config.timeout = Some(crate::cli::Bound::NONE);
 		config.race = Some((Duration::ZERO).into());
 		let client = config.init(Default::default()).expect("build client");
 
@@ -2866,7 +2866,7 @@ mod tests {
 	/// The sockets are real but the clock is manual, so the cap passes only when the
 	/// test moves it: a slow host cannot close the drained session before it delivers.
 	/// Over moq-lite-06 the subscription stays on the drained session, since each
-	/// session's announcement serves an instance of its own.
+	/// session's announcement serves an identity of its own.
 	#[tokio::test]
 	async fn a_fleet_drain_redials_through_a_fresh_resolve() {
 		use futures::FutureExt;
@@ -2909,9 +2909,8 @@ mod tests {
 			.unwrap();
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
 
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref())
+		let group = track
+			.append_group(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref())
 			.unwrap();
 		group.finish().unwrap();
 		let g0 = sub.recv_group().await.unwrap().unwrap();
@@ -2933,9 +2932,8 @@ mod tests {
 			.await
 			.expect("never redialed through the fresh resolve");
 
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(1).unwrap()).unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref())
+		let group = track
+			.append_group(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref())
 			.unwrap();
 		group.finish().unwrap();
 		let mut g1 = sub.recv_group().await.unwrap().unwrap();
@@ -2997,13 +2995,11 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g0".as_ref(),
 			)
-			.unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"g0".as_ref())
 			.unwrap();
 		group.finish().unwrap();
 		let g0 = kio::clock::timeout(WAIT, sub.recv_group())
@@ -3058,13 +3054,11 @@ mod tests {
 		);
 		assert!(monitor.stats().is_some());
 
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g1".as_ref(),
 			)
-			.unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"g1".as_ref())
 			.unwrap();
 		group.finish().unwrap();
 		let g1 = kio::clock::timeout(WAIT, sub.recv_group())
@@ -3512,13 +3506,11 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g0".as_ref(),
 			)
-			.unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"g0".as_ref())
 			.unwrap();
 		group.finish().unwrap();
 		let g0 = kio::clock::timeout(WAIT, sub.recv_group())
@@ -3546,13 +3538,11 @@ mod tests {
 		assert!(connection.connected(), "the move went through a disconnect");
 		assert!(!crate::websocket::won(&url), "the race still skips QUIC's head start");
 
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g1".as_ref(),
 			)
-			.unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"g1".as_ref())
 			.unwrap();
 		group.finish().unwrap();
 		let mut g1 = kio::clock::timeout(WAIT, sub.recv_group())

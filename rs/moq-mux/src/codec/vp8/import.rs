@@ -82,6 +82,7 @@ impl Import {
 		let pts = self.track.timestamp(pts)?;
 		self.track.write(Frame {
 			timestamp: pts,
+			decode: None,
 			payload: frame.into_bytes(),
 			keyframe: header.keyframe,
 			duration: None,
@@ -111,17 +112,6 @@ impl Import {
 		self.track.abort(err);
 	}
 
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the importer back
-	/// unchanged when a reader does; see
-	/// [`Producer::abort_unwanted`](crate::container::Producer::abort_unwanted).
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the importer back to keep serving without allocating on an idle check"
-	)]
-	pub fn abort_unwanted(self, err: moq_net::Error) -> std::result::Result<(), Self> {
-		self.track.abort_unwanted(err).map_err(|track| Self { track, ..self })
-	}
-
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		self.track.cut(end)?;
@@ -138,12 +128,6 @@ impl Import {
 	/// disables it, so viewers select another rendition rather than wait for frames.
 	pub fn set_enabled(&mut self, enabled: bool) -> crate::Result<()> {
 		self.catalog.set_enabled(&mut self.track, enabled)
-	}
-
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		self.track.seek(start)?;
-		Ok(())
 	}
 }
 
@@ -217,7 +201,7 @@ mod tests {
 
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
+			crate::catalog::hang::Container::loc(crate::container::Kind::Data),
 		);
 		let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 			.await

@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 use tracing::{Instrument, Span, debug_span};
 
 use crate::quic::driver::{
-	ConnectionEvent, Duration, Instant, VarInt, mutex::Mutex, recv, runtime::Slot, send, udp_transmit,
+	ConnectionEvent, Duration, IO_LOOP_BOUND, Instant, VarInt, events, mutex::Mutex, recv, runtime::Slot, send,
+	udp_transmit,
 };
 use moq_congestion::Controller;
 pub use moq_quic::connection::{Error, Stats};
@@ -48,7 +49,7 @@ impl Connecting {
 		handle: ConnectionHandle,
 		conn: moq_quic::connection::Connection,
 		endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-		conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+		conn_events: events::Receiver,
 		slot: Arc<Slot>,
 		runtime: &crate::runtime::Spawner,
 	) -> Self {
@@ -224,15 +225,18 @@ impl Drop for ConnectionDriver {
 	fn drop(&mut self) {
 		// Nothing drives the connection anymore, so no close goes out and no timer fires: publish
 		// its end now rather than leave every waiter hanging. After a normal end it is already
-		// published, and this keeps it.
+		// published, and this keeps it. The endpoint hears the end too, since the application can
+		// hold the connection long after, and an endpoint closing meanwhile would wait on it.
 		if let Some(mut conn) = self.conn.state.lock_for_drop() {
 			match conn.inner.error().cloned() {
 				Some(reason) => conn.publish(reason),
 				None => conn.terminate(internal("connection driver stopped")),
 			}
+			conn.report_drained();
 		} else if let Some(mut conn) = self.conn.state.poisoned() {
 			// A panic poisoned the state: fail every waiter, so it reaches the poisoned lock.
 			conn.terminate(internal("connection driver panicked"));
+			conn.report_drained();
 		}
 	}
 }
@@ -571,6 +575,16 @@ impl Connection {
 	pub fn set_limits(&self, limits: moq_quic::Limits) -> Result<(), moq_quic::LimitsError> {
 		self.0.state.lock().inner.set_limits(limits)
 	}
+
+	/// See [`moq_quic::connection::Connection::set_keep_alive`]
+	pub fn set_keep_alive(&self, keep_alive: moq_quic::KeepAlive) -> Result<(), moq_quic::KeepAliveError> {
+		self.0.state.lock().inner.set_keep_alive(Instant::now(), keep_alive)
+	}
+
+	/// See [`moq_quic::connection::Connection::poll_stale`]
+	pub fn poll_stale(&self, waiter: &kio::Waiter, stale: bool) -> Poll<bool> {
+		self.0.state.lock().inner.poll_stale(waiter, stale)
+	}
 }
 
 /// Open a stream in `dir`, or wait for the peer to allow another
@@ -667,7 +681,7 @@ pub(crate) struct State {
 	handle: ConnectionHandle,
 	timer: Option<kio::clock::Sleep>,
 	timer_deadline: Option<Instant>,
-	conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+	conn_events: events::Receiver,
 	endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
 	/// The terminal error [`Connection::poll_closed`] reports, set once by the driver: moq-quic's
 	/// reason, once any CONNECTION_CLOSE it owes is on the socket, or why the driver stopped,
@@ -677,6 +691,9 @@ pub(crate) struct State {
 	/// anything sent it.
 	closed: Option<Error>,
 	closed_waiters: kio::WaiterList,
+	/// Whether the endpoint has been told this connection is drained, which it must hear exactly
+	/// once: moq-quic hands a freed handle to the next connection, so a repeat would remove that one.
+	drained_reported: bool,
 	/// The endpoint's socket, sent through without keeping it open
 	slot: Arc<Slot>,
 	send_buffer: Vec<u8>,
@@ -690,7 +707,7 @@ impl State {
 		inner: moq_quic::connection::Connection,
 		handle: ConnectionHandle,
 		endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
-		conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
+		conn_events: events::Receiver,
 		slot: Arc<Slot>,
 	) -> Self {
 		Self {
@@ -702,6 +719,7 @@ impl State {
 			endpoint_events,
 			closed: None,
 			closed_waiters: kio::WaiterList::new(),
+			drained_reported: false,
 			slot,
 			send_buffer: Vec::new(),
 			buffered_transmit: None,
@@ -773,14 +791,27 @@ impl State {
 
 	fn forward_endpoint_events(&mut self) {
 		while let Some(event) = self.inner.poll_endpoint_events() {
+			self.drained_reported |= event.is_drained();
 			// If the endpoint driver is gone, noop.
 			let _ = self.endpoint_events.send((self.handle, event));
 		}
 	}
 
+	/// Tell the endpoint this connection is done, unless it already heard so.
+	///
+	/// Nothing sends one later, so it frees the connection's slot and stops the endpoint's
+	/// `close` waiting on it, even while the application still holds the handle.
+	fn report_drained(&mut self) {
+		if !std::mem::replace(&mut self.drained_reported, true) {
+			let _ = self.endpoint_events.send((self.handle, EndpointEvent::drained()));
+		}
+	}
+
 	/// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
 	fn process_conn_events(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
-		loop {
+		// A backlog the endpoint keeps refilling must not hold this worker (and the connection
+		// lock) from the timer, the socket, and other tasks, as tokio's channel budget kept it.
+		for _ in 0..IO_LOOP_BOUND {
 			match self.conn_events.poll_recv(cx) {
 				#[cfg(test)]
 				Poll::Ready(Some(ConnectionEvent::Rebind)) => {
@@ -803,6 +834,8 @@ impl State {
 				}
 			}
 		}
+		cx.waker().wake_by_ref();
+		Ok(())
 	}
 
 	fn drive_timer(&mut self, cx: &mut Context<'_>) -> bool {
@@ -912,10 +945,8 @@ impl State {
 
 impl Drop for State {
 	fn drop(&mut self) {
-		if !self.inner.is_drained() {
-			// Ensure the endpoint can tidy up
-			let _ = self.endpoint_events.send((self.handle, EndpointEvent::drained()));
-		}
+		// Ensure the endpoint can tidy up
+		self.report_drained();
 	}
 }
 

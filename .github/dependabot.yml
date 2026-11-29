@@ -87,6 +87,11 @@ updates:
       # or those hosts age out; see the ashpd comment in rs/moq-video/Cargo.toml.
       - dependency-name: "ashpd"
         versions: [">=0.14"]
+      # boytacean 0.14 build-depends on idna_adapter ~1.1, which would hold the
+      # whole lock, relays included, on the older non-ICU IDNA mapping just for
+      # the moq-boy demo. Lift this once a release allows idna_adapter 1.2.
+      - dependency-name: "boytacean"
+        versions: [">=0.14"]
 
   - package-ecosystem: "bun"
     # Every infra/ directory is a standalone Worker with its own lockfile; the
@@ -107,6 +112,13 @@ updates:
       # Pinned to the root flake's Chromium (sh/js/playwright.py), so it moves
       # with a nixpkgs bump rather than ahead of it.
       - dependency-name: "playwright"
+      # Declares the libav.js runtime js/libav/package.nix builds, so it moves
+      # with that version rather than ahead of it.
+      - dependency-name: "@libav.js/types"
+      # Solid 2 needs vite-plugin-solid 3, which has only prereleases so far.
+      # Lift this once vite-plugin-solid 3 is stable, porting demo/boy with it.
+      - dependency-name: "solid-js"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "uv"
     directory: "/"

@@ -36,8 +36,8 @@ default = ["mediacodec", "nvidia", "v4l2", "vaapi"]
 # a packaging decision rather than a build cost. moq-cli's `capture` turns it on.
 capture = ["dep:moq-v4l", "dep:x11rb", "dep:zune-jpeg"]
 # Android MediaCodec encode/decode and its AHardwareBuffer frame surface. Kept
-# behind a feature because these NDK entry points require API 26, while the
-# language-binding artifacts still support API 24 and disable default features.
+# behind a feature because these NDK entry points require API 26, so a consumer
+# building for an older floor can leave it out.
 mediacodec = ["dep:ndk"]
 # The NVIDIA codecs on Linux: the NVENC encoder and the NVDEC decoder. One
 # feature because they are one dependency stack (cudarc + moq-nvenc, plus a
@@ -288,7 +288,7 @@ criterion = { package = "bench-harness", path = "../bench-harness" }
 # `poll!`, to cancel an `encode::Sink` request exactly where a `select!` would.
 futures = { workspace = true }
 # `Manual::install`, a clock the capture-loop tests move while the encoder thread works.
-kio = { workspace = true, features = ["manual"] }
+kio = { path = "../kio", features = ["manual"] }
 # `clock_gettime`, so the GPU workload test can report CPU time next to wall
 # latency. std has no CPU clock and the dependency is optional at build time.
 libc = { workspace = true }

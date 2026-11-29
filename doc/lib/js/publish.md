@@ -134,13 +134,14 @@ follow through the catalog. For
 simulcast, drop the element and register several encoders on a
 `Publish.Broadcast`, as below.
 
-Audio groups carry at least 20 ms by default, packing shorter codec frames
-together. `el.audio.join` changes that minimum; a join shorter than a frame
-puts every frame in its own group, and zero is refused. A longer join lets a
+Audio groups carry at least 100 ms by default, so a relay keeps one stream per
+100 ms rather than one per codec frame; the frame that fills a group closes it.
+`el.audio.join` changes that minimum; a join shorter than a frame puts every
+frame in its own group, and zero is refused. A longer join lets a
 relay keep fewer streams, at the cost of coarser loss: a viewer that falls
 behind skips a whole group. Frames still forward as they are encoded.
 A reader that skips a superseded group at once (a zero `delay.max`, the default
-subscription) loses a 20 ms group whenever jitter delivers it to a relay together
+subscription) loses a group whenever jitter delivers it to a relay together
 with its successor; give that reader a `delay.max` of at least the path's jitter
 rather than lengthening the join. In a room, `Local` takes the same knob as
 `microphone.join` and `screen.audio.join`.
@@ -158,12 +159,12 @@ after that, and jumps with a suspend. Stamp your own tracks (e.g. text cues) wit
 
 ## Custom tracks
 
-`broadcast.net` is the underlying `Moq.Broadcast.Producer`, so an application
+`broadcast.out.active` is the underlying `Moq.Broadcast.Producer`, so an application
 can serve its own tracks alongside the media. It is recreated when the origin, name,
 `enabled`, or `maxAge` changes, so acquire it from an effect and create each
-track once per `net`. Names under a rendition's ID, such as `video/1`, are
+track once per producer. Names under a rendition's ID, such as `video/1`, are
 reserved for that rendition's replacement tracks. A track name always means
-the same content, so a track re-created on the same `net` throws on an append
+the same content, so a track re-created on the same producer throws on an append
 that would reuse its sequences:
 
 ```ts
@@ -171,7 +172,7 @@ import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 
 signals.run((effect) => {
-    const net = effect.get(broadcast.net);
+    const net = effect.get(broadcast.out.active);
     if (!net) return;
 
     // A live track always serves and keeps its newest group, so a late viewer

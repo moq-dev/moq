@@ -41,16 +41,16 @@ pub enum Role {
 pub struct Observer {
 	/// The publisher's media broadcast, or the viewer's echo broadcast.
 	pub path: moq_net::Path,
-	/// The reporting broadcast's instance, when it was resolved through an origin.
+	/// The reporting broadcast's identity, when it was resolved through an origin.
 	#[serde_as(as = "Option<serde_with::DisplayFromStr>")]
 	#[serde(skip_serializing_if = "Option::is_none")]
-	pub instance: Option<moq_net::Instance>,
+	pub identity: Option<moq_net::Identity>,
 }
 
 impl Observer {
 	/// Name the broadcast a report was read from.
-	pub fn new(path: moq_net::Path, instance: Option<moq_net::Instance>) -> Self {
-		Self { path, instance }
+	pub fn new(path: moq_net::Path, identity: Option<moq_net::Identity>) -> Self {
+		Self { path, identity }
 	}
 }
 
@@ -120,9 +120,9 @@ pub struct Limits<T> {
 /// unimpaired and 80 ms round-trip links kept RTT at most 107 ms and headroom above 4.6; a 12 Mb/s
 /// link kept headroom at 1.67 or more and lost at most 0.23% of media bytes with delivery intact;
 /// a 10 Mb/s link fell to 1.35. The RTT limits double ITU-T G.114's one-way delays for interactive
-/// use. No CLI reporter emits the rendition counters, so their shares are not measured; a 1% rise
-/// in time spent buffering cost viewers of a 90-minute live event over three minutes of watching
-/// (Dobrian et al., SIGCOMM 2011).
+/// use. The rendition shares are not measured against real traffic; a 1% rise in time spent
+/// buffering cost viewers of a 90-minute live event over three minutes of watching (Dobrian et al.,
+/// SIGCOMM 2011).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Thresholds {
@@ -207,7 +207,7 @@ impl Default for Thresholds {
 pub enum Reset {
 	/// A cumulative counter went down.
 	Decrease,
-	/// The reporting broadcast's path or instance changed.
+	/// The reporting broadcast's path or identity changed.
 	Replaced,
 }
 
@@ -278,7 +278,7 @@ pub struct Rendition {
 	/// Media payload bytes sent or received over the interval.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub bytes: Option<u64>,
-	/// Media bitrate over the interval, in bits per second.
+	/// Media bitrate over the interval, in bits per second; `None` past `u64`.
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub bitrate: Option<u64>,
 }
@@ -455,7 +455,9 @@ fn assess<S: Kind>(sample: &Sample<'_, S>, thresholds: &Thresholds) -> Health {
 				evidence,
 				frames,
 				bytes,
-				bitrate: bytes.zip(interval).map(|(bytes, interval)| bitrate(bytes, interval)),
+				bitrate: bytes
+					.zip(interval)
+					.and_then(|(bytes, interval)| bitrate(bytes, interval)),
 			},
 		);
 	}
@@ -465,7 +467,7 @@ fn assess<S: Kind>(sample: &Sample<'_, S>, thresholds: &Thresholds) -> Health {
 		previous: previous.map(S::transport),
 		age: sample.age,
 		sent,
-		media: interval.map(|interval| bitrate(sent, interval)),
+		media: interval.and_then(|interval| bitrate(sent, interval)),
 	};
 	let transport = connection(&link, S::ROLE, thresholds);
 	let mut health = Health {
@@ -573,9 +575,10 @@ fn ratio(count: u64, of: u64) -> Option<f64> {
 	(of > 0).then(|| count as f64 / of as f64)
 }
 
-fn bitrate(bytes: u64, interval: Duration) -> u64 {
+// `None` past u64, which only an interval of a few nanoseconds reaches: no bitrate to report.
+fn bitrate(bytes: u64, interval: Duration) -> Option<u64> {
 	let bits = u128::from(bytes) * 8 * 1_000_000_000;
-	u64::try_from(bits / interval.as_nanos()).unwrap_or(u64::MAX)
+	u64::try_from(bits / interval.as_nanos()).ok()
 }
 
 fn above(input: Input, value: Option<f64>, limits: &Limits<f64>) -> Evidence {
@@ -633,7 +636,7 @@ mod tests {
 	#[derive(Deserialize)]
 	struct Named {
 		path: String,
-		instance: Option<String>,
+		identity: Option<String>,
 	}
 
 	fn cases() -> Vec<Case> {
@@ -641,12 +644,12 @@ mod tests {
 	}
 
 	fn report<S: DeserializeOwned>(fixture: &Fixture) -> Report<S> {
-		let instance = fixture
+		let identity = fixture
 			.observer
-			.instance
+			.identity
 			.as_deref()
-			.map(|instance| instance.parse().unwrap());
-		let observer = Observer::new(moq_net::Path::new(&fixture.observer.path).unwrap(), instance);
+			.map(|identity| identity.parse().unwrap());
+		let observer = Observer::new(moq_net::Path::new(&fixture.observer.path).unwrap(), identity);
 		Report::new(observer, serde_json::from_value(fixture.snapshot.clone()).unwrap())
 	}
 
@@ -704,7 +707,7 @@ mod tests {
 	}
 
 	#[test]
-	fn counters_near_the_limit_saturate() {
+	fn counters_near_the_limit_saturate_and_an_overflowing_bitrate_is_absent() {
 		let snapshot = |frames: u64, bytes| {
 			let rendition = stats::Rendition {
 				frames,
@@ -731,7 +734,9 @@ mod tests {
 		let sample = Sample::new(&current, Duration::ZERO).with_previous(&previous, Duration::from_secs(1));
 		let health = publisher(&sample, &Thresholds::default());
 		assert_eq!(health.renditions["0.avc3"].bytes, Some(u64::MAX));
+		// 2^64 bytes a second is more bits than a u64 holds, so neither bitrate nor headroom is graded.
+		assert_eq!(health.renditions["0.avc3"].bitrate, None);
 		assert_eq!(health.transport.evidence[2].input, Input::Headroom);
-		assert_eq!(health.transport.evidence[2].verdict, Verdict::Unhealthy);
+		assert_eq!(health.transport.evidence[2].verdict, Verdict::Unknown);
 	}
 }

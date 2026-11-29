@@ -59,10 +59,16 @@ impl Version {
 	/// Whether the version has lite-05's dedicated TRACK stream and related stream
 	/// layout changes.
 	///
-	/// This is the common feature boundary for TRACK_INFO, FETCH streams,
+	/// This is the common feature boundary for TRACK_INFO,
 	/// SUBSCRIBE_START/END, and per-frame timestamp prefixes.
 	pub(crate) fn has_track_stream(self) -> bool {
 		!matches!(self, Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04)
+	}
+
+	/// Whether the session supports the FETCH control stream (0x3). Present in lite-05 and
+	/// lite-06 only; lite-07 removes FETCH in favor of bounded SUBSCRIBE ranges.
+	pub(crate) fn has_fetch(self) -> bool {
+		matches!(self, Self::Lite05 | Self::Lite06)
 	}
 
 	/// Whether the PROBE message carries the RTT field. Added in lite-04; lite-03
@@ -263,9 +269,9 @@ impl Version {
 	}
 
 	/// Whether a Group or Fetch Stream ends a finished group with GROUP_END, its end counted
-	/// from the stream's highest timestamp, and a closed one with a bare FIN, and counts its
-	/// first FRAME's timestamp from the group's start. Added in lite-07; earlier versions end
-	/// every group with a bare FIN and count the first timestamp from 0.
+	/// from the stream's last timestamp, and a closed one with a bare FIN, and counts its
+	/// first FRAME's unsigned timestamp delta from the group's start. Added in lite-07; earlier
+	/// versions end every group with a bare FIN and zigzag-encode signed deltas from 0.
 	pub(crate) fn has_group_end(self) -> bool {
 		!matches!(
 			self,
@@ -305,6 +311,16 @@ impl Version {
 		)
 	}
 
+	/// Whether an `OLD` SUBSCRIBE_DROP carries the `Max Age` its groups were judged stale
+	/// under. Added in lite-07; before it a subscriber can't tell which reader a stale drop
+	/// settles.
+	pub(crate) fn has_judged_drop(self) -> bool {
+		!matches!(
+			self,
+			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
+		)
+	}
+
 	/// Whether SUBSCRIBE_DROP distinguishes keys declared never produced (`SKIP`) from
 	/// groups that existed. Added in lite-07; earlier versions carry no skip code.
 	pub(crate) fn has_skip(self) -> bool {
@@ -323,10 +339,10 @@ impl Version {
 		)
 	}
 
-	/// Whether announcements carry their instance and epoch, and track requests the
-	/// instance they pin. Added in lite-07. Older versions carry nothing, so the
-	/// receiving session mints an instance for each announcement.
-	pub(crate) fn has_instance(self) -> bool {
+	/// Whether announcements carry their identity and epoch, and track requests the
+	/// identity they pin. Added in lite-07. Older versions carry nothing, so the
+	/// receiving session mints an identity for each announcement.
+	pub(crate) fn has_identity(self) -> bool {
 		!matches!(
 			self,
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
@@ -378,6 +394,14 @@ impl Version {
 		)
 	}
 
+	/// Whether a received copy keys each group by its frame 0's timestamp rather than the
+	/// group's wire key: Lite05/06 number groups by sequence while stamping every frame, so a
+	/// group's key is the timestamp leading its stream. Earlier versions carry no timestamps,
+	/// keying every frame by its group, and later ones key groups by time.
+	pub(crate) fn rekeys(self) -> bool {
+		matches!(self, Self::Lite05 | Self::Lite06)
+	}
+
 	/// Whether discovery streams end their initial set with SYNCED rather than a count.
 	pub(crate) fn has_synced(self) -> bool {
 		!matches!(
@@ -394,6 +418,15 @@ impl Version {
 		!matches!(
 			self,
 			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05
+		)
+	}
+
+	/// Whether SUBSCRIBE carries a `Meta` byte, and a metadata subscription's FRAMEs their
+	/// header alone. Added in lite-07; an earlier subscription always carries the payload.
+	pub(crate) fn has_meta(self) -> bool {
+		!matches!(
+			self,
+			Self::Lite01 | Self::Lite02 | Self::Lite03 | Self::Lite04 | Self::Lite05 | Self::Lite06
 		)
 	}
 

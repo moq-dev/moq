@@ -47,6 +47,21 @@ pub async fn run(moq: MoqSide, args: Args, net: crate::Net) -> anyhow::Result<()
 	fetch(&moq, &args, &net, Instant::now().saturating_add(TIMEOUT), &mut stdout).await
 }
 
+/// Fetch one group of `track`: the one that starts at `start`, or the newest when `None`,
+/// with the live subscription that delivers it, when one does. Keep that while reading: the
+/// group carries no demand of its own (see [`moq_net::track::Subscriber::newest_group`]).
+async fn fetch_group(
+	track: &moq_net::track::Consumer,
+	start: Option<u64>,
+) -> moq_net::Result<(moq_net::group::Consumer, Option<moq_net::track::Subscriber>)> {
+	if let Some(start) = start {
+		return Ok((track.fetch_group(start, None).await?, None));
+	}
+	let mut subscriber = track.subscribe(None).await?;
+	let group = subscriber.newest_group().await?.ok_or(moq_net::Error::NotFound)?;
+	Ok((group, Some(subscriber)))
+}
+
 async fn fetch(
 	moq: &MoqSide,
 	args: &Args,
@@ -125,7 +140,7 @@ async fn fetch_from<C>(
 			.with_context(|| format!("broadcast `{}` not found", crate::display_name(path)))?
 			.context("went offline before serving")?;
 		let track = broadcast.track(&args.track)?;
-		let mut group = moq_relay::fetch_group(&track, args.group)
+		let (mut group, _feed) = fetch_group(&track, args.group)
 			.await
 			.with_context(|| match args.group {
 				Some(start) => format!("group {start} of `{}` not found", args.track),
@@ -202,11 +217,12 @@ mod tests {
 
 			let data = broadcast.broadcast().create_track("data", timed()).expect("data track");
 			for sequence in 0..3 {
-				let mut group = data
-					.append_group(moq_net::Timestamp::from_millis(sequence).unwrap())
-					.expect("group");
 				let at = moq_net::Timestamp::from_millis(sequence).expect("timestamp");
-				for frame in frames(sequence) {
+				let mut frames = frames(sequence).into_iter();
+				let mut group = data
+					.append_group(at, frames.next().expect("a group has frames"))
+					.expect("group");
+				for frame in frames {
 					group.write_frame(at, frame).expect("frame");
 				}
 				group.finish().expect("close");
@@ -216,11 +232,9 @@ mod tests {
 				.create_track("empty", timed())
 				.expect("empty track");
 			let live = broadcast.broadcast().create_track("live", timed()).expect("live track");
-			let mut open = live
-				.append_group(moq_net::Timestamp::from_millis(0).unwrap())
+			let open = live
+				.append_group(moq_net::Timestamp::ZERO, b"first".as_ref())
 				.expect("open group");
-			open.write_frame(moq_net::Timestamp::ZERO, b"first".as_ref())
-				.expect("frame");
 
 			Self {
 				origin,
@@ -247,8 +261,9 @@ mod tests {
 
 	/// A running relay with a publisher attached, and the flags that reach it.
 	struct NetworkFixture {
-		/// `--connect` and the TLS pin for the relay's generated certificate.
-		connect: [String; 4],
+		/// `--connect`, the TLS pin for the relay's generated certificate, and moq-lite-07,
+		/// since a moq-lite-05/06 copy refuses a group asked by key.
+		connect: [String; 6],
 		/// The relay's HTTP listener, for comparing against `/fetch`.
 		http: std::net::SocketAddr,
 		/// Kept so the published broadcast, its tracks, and the open group stay live.
@@ -260,7 +275,7 @@ mod tests {
 	impl NetworkFixture {
 		/// Publish [`Fixture`]'s `demo` through a relay that also holds `.hidden`.
 		async fn new() -> Self {
-			moq_tokio::crypto::install_default().unwrap();
+			moq_tokio::crypto::install_default();
 			let fixture = moq_relay::test_relay().await.expect("test relay");
 			// A dot-prefixed broadcast on the relay itself, like its `.stats`, which
 			// announce listings hide unless asked for by name.
@@ -271,12 +286,9 @@ mod tests {
 				.route(".hidden", moq_net::origin::RouteOptions::default())
 				.expect("hidden broadcast");
 			let secret = hidden.broadcast().create_track("data", timed()).expect("hidden track");
-			let mut group = secret
-				.append_group(moq_net::Timestamp::from_millis(0).unwrap())
+			let group = secret
+				.append_group(moq_net::Timestamp::ZERO, b"secret".as_ref())
 				.expect("group");
-			group
-				.write_frame(moq_net::Timestamp::ZERO, b"secret".as_ref())
-				.expect("frame");
 			group.finish().expect("close");
 
 			let ready = fixture.relay.ready();
@@ -288,6 +300,8 @@ mod tests {
 				fixture.url.to_string(),
 				"--connect-tls-fingerprint".to_string(),
 				fixture.fingerprint.clone(),
+				"--connect-version".to_string(),
+				"moq-lite-07-wip".to_string(),
 			];
 
 			let publisher = Fixture::new().await;
@@ -495,14 +509,15 @@ mod tests {
 		if !test_env::Env::without(ENV).isolate() {
 			return;
 		}
-		for (query, expected) in [
-			("?group=1", (200, frames(1).concat())),
-			("", (200, frames(2).concat())),
-			("?group=99", (404, Vec::new())),
-		] {
+		kio::clock::host_time(); // real HTTP sockets
+		for (query, expected) in [("?group=1", (200, frames(1).concat())), ("", (200, frames(2).concat()))] {
 			let fixture = NetworkFixture::new().await;
 			assert_eq!(fixture.curl(query).await, expected);
 		}
+		// A group past the live edge of a track fed over lite-07 is waited for, not refused.
+		let fixture = NetworkFixture::new().await;
+		let waiting = kio::clock::timeout(Duration::from_secs(1), fixture.curl("?group=99")).await;
+		assert!(waiting.is_err(), "group 99 may still be produced: {waiting:?}");
 	}
 
 	/// Each `--json` line is the whole record and decodes to the frame's bytes.

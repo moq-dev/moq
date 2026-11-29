@@ -164,7 +164,7 @@ where
 	caught_up: Option<kio::clock::Instant>,
 }
 
-/// Input and mux state belonging to one publisher instance. The release clock
+/// Input and mux state belonging to one publisher identity. The release clock
 /// stays on the export so a replacement cannot discard the program still playing.
 struct Program<S: Stream>
 where
@@ -180,15 +180,15 @@ where
 	/// A snapshot arrived on `catalog` since it was subscribed.
 	cataloged: bool,
 	feed: Feed,
-	/// The instance of the broadcast being exported, `None` for one not resolved through an
+	/// The identity of the broadcast being exported, `None` for one not resolved through an
 	/// origin.
-	instance: Option<moq_net::Instance>,
+	identity: Option<moq_net::Identity>,
 	/// The PMT `version_number` the program's first tables go out at, advanced by each switch to
-	/// another instance so a demux that caches tables by version reads the new ones.
+	/// another identity so a demux that caches tables by version reads the new ones.
 	version: VersionNumber,
 	/// The PAT's, advanced by each switch alike.
 	pat_version: VersionNumber,
-	/// After a switch to another instance, the PIDs whose first packet is queued flagging the
+	/// After a switch to another identity, the PIDs whose first packet is queued flagging the
 	/// break. `None` for an export that never switched.
 	flagged: Option<HashSet<u16>>,
 	/// How long after its decode time each frame goes out.
@@ -1624,7 +1624,7 @@ where
 		source.isolate();
 		// The jitter buffer drops what a join trims or what arrives late, so only what goes out counts.
 		source.bill();
-		let instance = source.broadcast().info().instance.clone();
+		let identity = source.broadcast().info().identity.clone();
 		Self {
 			id: 0,
 			expected: Vec::new(),
@@ -1633,7 +1633,7 @@ where
 			catalog: Some(catalog),
 			cataloged: false,
 			feed: Feed::Live,
-			instance,
+			identity,
 			version: VersionNumber::default(),
 			pat_version: VersionNumber::default(),
 			flagged: None,
@@ -1705,8 +1705,8 @@ where
 	/// video track that dropped one resumes at its next keyframe. A source whose clock runs
 	/// further off ours than 13818-1 lets the PCR follow fails the export once it has used half
 	/// the delay, where a brief network stall only drops what it made late. Every track is
-	/// subscribed with the whole delay as its min and max, so a relay resets a group only once it
-	/// is that old. The export skips a stalled group once it falls the whole delay behind the
+	/// subscribed with the whole delay as its max, so a relay resets a group only once it is that
+	/// old; a live export joins at the edge, and a replay reaches back the whole delay. The export skips a stalled group once it falls the whole delay behind the
 	/// newest content (see [`Consumer`](crate::container::Consumer)), so a stall shorter than the
 	/// delay loses nothing, while a group whose tail never arrives makes the start of the next one
 	/// late.
@@ -2140,6 +2140,7 @@ where
 		self.number(&mut out);
 		Ok(Some(Frame {
 			timestamp,
+			decode: None,
 			duration: None,
 			payload: Bytes::from(out),
 			keyframe: false,
@@ -2172,7 +2173,7 @@ where
 			match catalog.poll_next(waiter)? {
 				Poll::Ready(Some(snapshot)) => {
 					self.program.cataloged = true;
-					self.program.held_catalog = Some(snapshot);
+					self.program.held_catalog = Some(snapshot.value);
 				}
 				Poll::Ready(None) => {
 					self.program.feed = Feed::Ended;
@@ -2321,7 +2322,7 @@ where
 	/// The program playing failed with `err`. Only a publisher that left is survivable: its
 	/// input stops at once, as a follow that runs out stops it, but what it already buffered
 	/// goes out on schedule. Without a replacement, the export then reports `err`. A
-	/// [`Follower`](super::Follower) carries on into the same instance returning meanwhile
+	/// [`Follower`](super::Follower) carries on into the same identity returning meanwhile
 	/// ([`Self::departed`]), whose tracks read on from where they stopped while that output
 	/// plays out, and otherwise waits for a return only after the old output has ended.
 	///
@@ -2752,9 +2753,11 @@ where
 			track.kind = kind;
 			self.refresh(name, track, pid, entry.descriptors.clone());
 		}
-		// Every audio track follows the rate, a listed one too. Once the clock runs, a frame keyed
-		// further ahead has that much less of the delay to arrive in, so the send-ahead grows by
-		// no more than the frames have had to spare over the last second, less a slot.
+		// Every audio track follows the rate, a listed one too. Once the clock is anchored, a frame
+		// keyed further ahead has that much less of the delay to arrive in, so the send-ahead grows
+		// by no more than the frames have had to spare over the last second (or since the anchor,
+		// in the first), less a slot. Until then it grows freely, as before the tables: what it
+		// takes comes out of the delay, and no send-ahead reaches past half of it.
 		//
 		// Frames already keyed for less send-ahead would reach the new rate with too little of
 		// it, so a rate that sends audio further ahead waits twice that send-ahead past the
@@ -2762,16 +2765,25 @@ where
 		// ([`Track::release_key`]), and the frames keyed before it are due by the time the first
 		// of those goes out.
 		let window = schedule::slot(self.program.delay.as_nanos());
-		let spare = match self.program.psi {
-			None => self.program.delay,
-			Some(_) => self
-				.jitter
-				.margin()
-				.and_then(|margin| Duration::try_from_secs_f64(margin).ok())
-				.map_or(Duration::ZERO, |margin| margin.saturating_sub(PCR_INTERVAL)),
+		// A replacement acquires its own clock beside the one playing, so it reads its own engine.
+		let engine = match self.program.id == self.active_program {
+			true => Some(&*self.jitter),
+			false => self.jitter.replacement_engine(),
 		};
+		let engine = engine.filter(|_| self.program.psi.is_some());
+		let spare = match engine.and_then(|engine| engine.spare_seen()) {
+			None => self.program.delay,
+			Some(seen) => {
+				Duration::try_from_secs_f64(seen).map_or(Duration::ZERO, |seen| seen.saturating_sub(PCR_INTERVAL))
+			}
+		};
+		// The least spare over a whole second below a slot: the delay is shorter than the source
+		// sends its audio ahead, not a moment's late arrival.
+		let short = engine
+			.and_then(|engine| engine.margin())
+			.filter(|&margin| margin < PCR_INTERVAL.as_secs_f64());
 		let mut grown = Duration::ZERO;
-		for track in self.program.tracks.values_mut() {
+		for (name, track) in self.program.tracks.iter_mut() {
 			if let Some(buffer) = track
 				.buffer
 				.as_mut()
@@ -2784,11 +2796,25 @@ where
 				}
 				let before = audio_reach(buffer, previous, self.program.delay).min(buffer.reach);
 				let reach = audio_reach(buffer, self.program.mux_rate, self.program.delay);
-				buffer.reach = reach.min(before + spare);
 				let before = Buffer {
 					reach: before,
 					..*buffer
 				};
+				// A rate that needs the audio further ahead than such a delay lets it go would miss its
+				// deadlines.
+				let wanted = Buffer { reach, ..*buffer };
+				if let Some(margin) = short.filter(|_| self.program.mux_rate != previous)
+					&& schedule::ahead(Some(&wanted), window) > schedule::ahead(Some(&before), window)
+				{
+					bail_unsupported!(
+						"MPEG-TS multiplex rate {} b/s arrived mid-stream, but the {:?} delay is shorter than the source sends audio track '{name}' ahead: its frames had {:.0} ms to spare over the last second, less than the {:?} slot sending it ahead for the rate takes; raise the delay",
+						self.program.mux_rate.unwrap_or_default(),
+						self.program.delay,
+						margin * 1e3,
+						PCR_INTERVAL,
+					);
+				}
+				buffer.reach = reach.min(before.reach + spare);
 				if schedule::ahead(Some(buffer), window) > schedule::ahead(Some(&before), window) {
 					grown = grown.max(buffer.reach);
 				}
@@ -2831,7 +2857,7 @@ where
 	/// Point each stale track this snapshot lists at the returned broadcast.
 	///
 	/// The PIDs and PMT stay as announced. A track the returned catalog does not list stays
-	/// stale, silent on its PID. The same instance carries the same content, so each track reads
+	/// stale, silent on its PID. The same identity carries the same content, so each track reads
 	/// on right after the last frame it read ([`ExportSource::resuming`]): nothing is replayed,
 	/// and a frame that comes too late drops as any other does. A track that read nothing starts
 	/// at the live edge instead, its playhead jumping from wherever the old subscription stopped,
@@ -3060,20 +3086,20 @@ where
 		&self.selected().source
 	}
 
-	/// The instance of the broadcast being exported, `None` for one not resolved through an
+	/// The identity of the broadcast being exported, `None` for one not resolved through an
 	/// origin.
-	pub(super) fn instance(&self) -> Option<&moq_net::Instance> {
-		self.selected().instance.as_ref()
+	pub(super) fn identity(&self) -> Option<&moq_net::Identity> {
+		self.selected().identity.as_ref()
 	}
 
 	/// Carry on into `broadcast`, using the caller's replacement `catalog` stream.
 	///
-	/// The same stream (an equal instance) continues: the program and
+	/// The same stream (an equal identity) continues: the program and
 	/// its PSI carry on, and its catalog resubscribes each track as it lists it, so a gap is a
 	/// skip like any other. A track it adds or drops revises the PMT, as any catalog update
 	/// does.
 	///
-	/// Another instance, or a broadcast without one, opens a fresh jitter generation.
+	/// Another identity, or a broadcast without one, opens a fresh jitter generation.
 	/// [`Follower`](super::Follower) keeps feeding the old program until the new clock and
 	/// first media are usable, bounded by its follow window. Then what the old program
 	/// already released goes out before the new PMT, and what it still buffers is dropped,
@@ -3094,7 +3120,7 @@ where
 		}
 	}
 
-	/// Leave the instance carried on into while what it buffered went out, which went before
+	/// Leave the identity carried on into while what it buffered went out, which went before
 	/// serving its catalog: as if its publisher left with `err` ([`Self::leave`]).
 	pub(super) fn depart(&mut self, err: crate::Error) -> crate::Result<()> {
 		self.leave(err)
@@ -3112,17 +3138,17 @@ where
 		catalog: S,
 		follow: Duration,
 	) -> Result<(), crate::Error> {
-		tracing::debug!(target: "moq_mux::container::ts::handoff", phase = "follow", now = ?kio::clock::now(), program = self.program.id, pending = ?self.pending.as_ref().map(|pending| pending.id), old_instance = ?self.program.instance, new_instance = ?broadcast.info().instance, ?follow);
+		tracing::debug!(target: "moq_mux::container::ts::handoff", phase = "follow", now = ?kio::clock::now(), program = self.program.id, pending = ?self.pending.as_ref().map(|pending| pending.id), old_identity = ?self.program.identity, new_identity = ?broadcast.info().identity, ?follow);
 		if self.pending.is_some()
-			&& self.program.instance.is_some()
-			&& broadcast.info().instance == self.program.instance
+			&& self.program.identity.is_some()
+			&& broadcast.info().identity == self.program.identity
 		{
 			self.cancel_pending();
 			self.program.source.priority(0)?;
 			self.follow_until = None;
 			self.follow_timer = None;
 		}
-		let same = self.selected().instance.is_some() && broadcast.info().instance == self.selected().instance;
+		let same = self.selected().identity.is_some() && broadcast.info().identity == self.selected().identity;
 		if !same {
 			self.cancel_pending();
 			let next = self.replacement(self.program.source.switched(broadcast), catalog);
@@ -3321,7 +3347,7 @@ where
 			.reduce(crate::container::earlier)
 	}
 
-	/// Whether `pid`'s next packet is its first since a switch to another instance, so it has
+	/// Whether `pid`'s next packet is its first since a switch to another identity, so it has
 	/// to flag the break. The PCR PID's first packet always opens a slot with its PCR, flagged
 	/// on its own ([`Self::lay`]).
 	fn breaks(&mut self, pid: u16) -> bool {
@@ -3611,7 +3637,7 @@ where
 			if track.read == Read::Live {
 				track.release(holder, &mut self.jitter, true)?;
 			}
-			// Replaced, so neither a return of its name nor a same-instance return reads it on.
+			// Replaced, so neither a return of its name nor a same-identity return reads it on.
 			track.read = Read::Ended;
 			return Ok(false);
 		}
@@ -3632,7 +3658,7 @@ where
 			.tracks
 			.iter()
 			.filter(|(_, track)| {
-				// A track the same instance's return has yet to resubscribe stays, silent on its PID.
+				// A track the same identity's return has yet to resubscribe stays, silent on its PID.
 				!track.cataloged
 					&& matches!(track.read, Read::Ended | Read::Withdrawn)
 					&& track.pack.is_none()
@@ -3753,7 +3779,7 @@ where
 	/// Set the program tables as they stand on the schedule, which every copy of them still to
 	/// begin lays. A NIT acquired or lost after the tables went out revises the PAT's network
 	/// entry, at the PAT's next version. The first copy after a switch to another
-	/// instance flags the break on each table PID that owes one ([`Self::breaks`]).
+	/// identity flags the break on each table PID that owes one ([`Self::breaks`]).
 	fn restate(&mut self) -> Result<()> {
 		let network = self.carries_nit();
 		let psi = self.program.psi.as_ref().context("PSI not built")?;
@@ -4270,6 +4296,7 @@ where
 			self.number(&mut payload);
 			let frame = Frame {
 				timestamp: slot_stamp(slot.index)?,
+				decode: None,
 				duration: None,
 				payload: Bytes::from(payload),
 				keyframe: slot.keyframe,
@@ -4772,7 +4799,8 @@ fn video_kind(config: &VideoConfig, name: &str) -> Result<Kind> {
 }
 
 /// The delay a track subscription states for an export running `delay` behind: all of it, as both
-/// bounds, so a relay resets a group only once it is that old.
+/// bounds, so a relay resets a group only once it is that old and a replay reaches back that far.
+/// A live start joins at the edge whatever the min ([`ExportSource::live`]).
 pub(super) fn subscribed(delay: Duration) -> crate::container::Delay {
 	crate::container::Delay::default().with_min(delay).with_max(delay)
 }
@@ -5323,8 +5351,8 @@ fn is_complete_section(section: &[u8]) -> bool {
 
 fn ensure_raw(container: &Container, kind: &str, name: &str) -> Result<()> {
 	match container {
-		// TS carries raw codec payloads, like the Legacy varint and LOC formats.
-		Container::Legacy | Container::Loc => Ok(()),
+		// TS carries raw codec payloads, like Legacy, LOC, Raw, and CTS formats.
+		Container::Legacy | Container::Loc | Container::Raw | Container::Cts => Ok(()),
 		Container::Cmaf { .. } => bail_unsupported!("TS export does not support CMAF {kind} track '{name}'"),
 		Container::Unknown(unknown) => bail_unsupported!(
 			"TS export does not support container '{}' on {kind} track '{name}'",
@@ -5444,7 +5472,7 @@ mod tests {
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let publisher = broadcast.create_track("video", hang::container::track_info(0)).unwrap();
-		let _publisher = Producer::new(publisher, Container::Legacy(MediaKind::Video));
+		let _publisher = Producer::new(publisher, Container::legacy(MediaKind::Video));
 		let source = crate::source::announced(&broadcast.consume()).await;
 		let source = super::ExportSource::for_stream(
 			&source,
@@ -5458,6 +5486,7 @@ mod tests {
 			let mut pending = super::Pending {
 				frame: super::Frame {
 					timestamp: ms(at),
+					decode: None,
 					duration: None,
 					payload: bytes::Bytes::new(),
 					keyframe,
@@ -5558,7 +5587,7 @@ mod tests {
 			let mut publishers = Vec::new();
 			for name in ["video", "audio"] {
 				let track = broadcast.create_track(name, hang::container::track_info(0)).unwrap();
-				publishers.push(Producer::new(track, Container::Legacy(MediaKind::Data)));
+				publishers.push(Producer::new(track, Container::legacy(MediaKind::Data)));
 			}
 			let source = crate::source::announced(&broadcast.consume()).await;
 			let mut tracks = Vec::new();
@@ -5578,6 +5607,7 @@ mod tests {
 			}
 			let frame = |at| super::Frame {
 				timestamp: ms(at),
+				decode: None,
 				duration: None,
 				payload: bytes::Bytes::from_static(b"frame"),
 				keyframe: at % 600 == 0,
@@ -5666,6 +5696,7 @@ mod tests {
 		packet.extend_from_slice(&[0x01, 0x52, 0xf2]);
 		let frame = super::Frame {
 			timestamp: ms(0),
+			decode: None,
 			payload: packet.clone().into(),
 			keyframe: true,
 			duration: None,
@@ -5712,6 +5743,7 @@ mod tests {
 					}
 					let frame = super::Frame {
 						timestamp: ms(0),
+						decode: None,
 						payload: payload.into(),
 						keyframe,
 						duration: None,

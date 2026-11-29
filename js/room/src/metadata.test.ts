@@ -17,15 +17,13 @@ test("track names match the hang catalog section", () => {
 	expect({ ...TRACK }).toEqual({
 		user: "hang/user.json",
 		preview: "hang/preview.json",
-		chat: "hang/chat.json",
-		location: "hang/location.json",
 	});
 });
 
 test("metadata updates keep the same track and reach an existing subscriber", async () => {
 	const net = new Net.Broadcast.Producer();
 	const catalog = new Signal<ExtendedCatalog>({});
-	const broadcast = { net: new Signal(net), catalog } as unknown as Publish.Broadcast;
+	const broadcast = { out: { active: new Signal(net) }, catalog } as unknown as Publish.Broadcast;
 	const user = userFields({ name: "Alice" });
 	const effect = new Effect();
 	try {
@@ -149,8 +147,9 @@ test("an unrelated catalog update keeps the metadata subscriptions", async () =>
 		expect(names.at(-1)).toBe("Alice");
 		const seen = [names.length, previews.length];
 
-		// A new rendition and an app's chat entry leave both track names alone.
-		catalog.set({ video: { renditions: {} }, hang: { ...hang, chat: { track: TRACK.chat } } });
+		// A new rendition and an app's own entry leave both track names alone.
+		const extra = { ...hang, chat: { track: "hang/chat.json" } };
+		catalog.set({ video: { renditions: {} }, hang: extra });
 		await flush();
 		expect([names.length, previews.length]).toEqual(seen);
 

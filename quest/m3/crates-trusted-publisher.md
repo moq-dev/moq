@@ -22,7 +22,10 @@ eight crates remain. Corrected 2026-11-25: `kio` and `kio-macros` moved to
 belong to `kixel-ai/kio` (tracked in
 [kixel-ai/kio `quest/m1/crates-io-publish.md`](https://github.com/kixel-ai/kio/blob/main/quest/m1/crates-io-publish.md))
 and `moq-dev/moq`'s `release-rs.yml` no longer publishes them; seven crates
-remain.
+remain. Corrected 2026-11-27: `kio` and `kio-macros` moved back into `rs/kio`,
+so `release-rs.yml` publishes them again. Done 2026-11-27 (maintainer):
+`kio` and `kio-macros` trust `moq-dev/moq`, `release-rs.yml`, environment
+`publish`, and no longer `kixel-ai/kio`; seven crates remain.
 
 ## Waiting
 
@@ -57,11 +60,10 @@ each with repository `moq-dev/moq`, workflow `release-rs.yml`, and environment
 `publish` (the job runs in it). Already on crates.io (30): hang, kio, libmoq,
 moq-archive, moq-audio, moq-auth, moq-boy, moq-cli, moq-ffi, moq-gst, moq-hls,
 moq-json, moq-loc, moq-msf, moq-mux, moq-native, moq-net, moq-nvenc,
-moq-pattern, moq-relay, moq-rtmp, moq-sock, moq-srt, moq-stats,
+moq-pattern (deleted before 0.22, so it needs none), moq-relay, moq-rtmp, moq-sock, moq-srt, moq-stats,
 moq-tokio, moq-transcode, moq-uring, moq-v4l, moq-video, qmux. Not yet
-published (7), so their first publish needs the token and they get a trusted
-publisher after it: kio-macros (moved to `kixel-ai/kio` on 2026-11-25, along
-with `kio`), moq-c, moq-congestion, moq-crypto,
+published (6), so their first publish needs the token and they get a trusted
+publisher after it: moq-c, moq-congestion, moq-crypto,
 moq-quic, moq-rtsp, moq-webrtc. moq-crypto became publishable in
 [moq-dev/moq#7733](https://github.com/moq-dev/moq/pull/7733). `CARGO_REGISTRY_TOKEN` is revoked only after all of them have one.
 Settings pages need a crates.io login, so the check is a `release-rs.yml` run

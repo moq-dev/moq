@@ -10,7 +10,8 @@ use std::{
 };
 
 use super::super::subscription::{Joining, max_of};
-use super::{JoinAsk, Order, Position, Range, Start, Subscription, TrackState, clamp_combined};
+use super::{JoinAsk, Position, Range, Start, Subscription, TrackState, clamp_combined};
+use crate::model::subscription::Policy;
 
 mod ranges;
 use ranges::Ranges;
@@ -93,16 +94,20 @@ impl Drop for SubscriptionsGuard<'_> {
 #[derive(Default)]
 pub(super) struct Subscriptions {
 	count: usize,
+	/// Each non-empty range's priority, counted.
 	priority: BTreeMap<i8, usize>,
 	/// Each non-empty range's staleness budget, counted: a history range's is the widest of all.
 	max_delay: BTreeMap<Duration, usize>,
 	ranges: Ranges,
 	/// The live joins already placed (see [`Subscription::placed`]), by the group each was
-	/// placed at and its end, with each one's staleness budget counted. Kept out of
-	/// [`Self::ranges`]: a placed join starts where it was placed, whatever its lag, so it
+	/// placed at, its end, and its policy, with each one's staleness budget counted. Kept out
+	/// of [`Self::ranges`]: a placed join starts where it was placed, whatever its lag, so it
 	/// merges with no other range.
-	placed: BTreeMap<(u64, Option<u64>), BTreeMap<Duration, usize>>,
-	descending: usize,
+	placed: BTreeMap<Placed, BTreeMap<Duration, usize>>,
+	/// History ranges placed at an exact group (lite-07 Position), by group, end, and policy.
+	/// Kept out of [`Self::ranges`] so they never trigger time-containment lookup, and out of
+	/// [`Self::placed`] so publisher max-age clamping never expires them.
+	exact: BTreeMap<Placed, usize>,
 	/// Subscribers that need the live feed; see [`Subscription::feed`].
 	feed: usize,
 	/// Where resuming subscribers resume; see [`Subscription::resume`].
@@ -180,30 +185,49 @@ pub(super) enum Requested {
 }
 
 /// Everything the aggregate holds besides its ranges.
-type Scalars = (i8, Order, bool, Option<Position>, Option<Position>);
+type Scalars = (bool, Option<Position>, Option<Position>);
+
+/// A range placed at a group: the group, the range's end, and its policy.
+type Placed = (u64, Option<u64>, Policy);
 
 impl Subscriptions {
 	pub(super) fn combined(&self) -> Option<Subscription> {
-		let (priority, order, feed, resume, cap) = self.scalars()?;
+		let (feed, resume, cap) = self.scalars()?;
 		let mut ranges = self.ranges.union();
 		let mut placed = BTreeMap::new();
-		// Each placed join once under the widest `max` asked of it; its lag places nothing.
-		for (&(group, end), budgets) in &self.placed {
+		// Each placed join once per policy under the widest `max` asked of it; its lag places
+		// nothing.
+		for (&(group, end, policy), budgets) in &self.placed {
 			let (budget, _) = budgets.last_key_value().expect("a counted placed join");
 			placed.insert(ranges.len() as u64, group);
-			ranges.push(Range {
-				start: Start::Live {
-					min: Some(Duration::ZERO),
-					max: max_of(*budget),
-				},
-				end,
-			});
+			ranges.push(
+				Range {
+					start: Start::Live {
+						min: Some(Duration::ZERO),
+						max: max_of(*budget),
+					},
+					end,
+					..Range::ALL
+				}
+				.with_policy(policy),
+			);
+		}
+		// Each exact-group history range once per policy, placed at its exact group.
+		for &(group, end, policy) in self.exact.keys() {
+			placed.insert(ranges.len() as u64, group);
+			ranges.push(
+				Range {
+					start: Start::Time(group),
+					end,
+					..Range::ALL
+				}
+				.with_policy(policy),
+			);
 		}
 		Some(Subscription {
-			priority,
 			ranges,
-			order,
 			feed,
+			history: false,
 			resume,
 			placed,
 			cap,
@@ -325,12 +349,11 @@ impl Subscriptions {
 
 	/// [`Self::combined`] without its ranges, costing none of them.
 	pub(super) fn terms(&self) -> Option<Subscription> {
-		let (priority, order, feed, resume, cap) = self.scalars()?;
+		let (feed, resume, cap) = self.scalars()?;
 		Some(Subscription {
-			priority,
 			ranges: Vec::new(),
-			order,
 			feed,
+			history: false,
 			resume,
 			placed: BTreeMap::new(),
 			cap,
@@ -349,12 +372,6 @@ impl Subscriptions {
 	fn scalars(&self) -> Option<Scalars> {
 		(self.count != 0).then(|| {
 			(
-				*self.priority.last_key_value().unwrap().0,
-				if self.descending == 0 {
-					Order::Ascending
-				} else {
-					Order::Descending
-				},
 				self.feed != 0,
 				// A subscriber asking for the whole group outweighs any resuming one.
 				match self.resuming == self.count {
@@ -520,21 +537,22 @@ impl Subscriptions {
 		moved: (&[Held], &[Held]),
 	) -> kio::WaiterList {
 		let prev = self.scalars();
+		let urgent = self.priority.last_key_value().map(|(priority, _)| *priority);
 		let mut reshaped = false;
 		// New ranges count before old ones leave, so a range both hold never reads as gone.
 		let (gone, came) = moved;
 		for (range, _) in came.iter().filter(|(range, _)| !range.is_empty()) {
 			add(&mut self.max_delay, range.budget());
+			add(&mut self.priority, range.priority);
 		}
 		for (range, _) in gone.iter().filter(|(range, _)| !range.is_empty()) {
 			remove(&mut self.max_delay, range.budget());
+			remove(&mut self.priority, range.priority);
 		}
 		if let Some(new) = &new {
-			add(&mut self.priority, new.priority);
 			for held in came {
 				reshaped |= self.add_range(held);
 			}
-			self.descending += usize::from(new.order == Order::Descending);
 			self.feed += usize::from(new.feed);
 			if let Some(resume) = new.resume {
 				add(&mut self.resumes, resume);
@@ -547,11 +565,9 @@ impl Subscriptions {
 			self.count += 1;
 		}
 		if let Some(old) = &old {
-			remove(&mut self.priority, old.priority);
 			for held in gone {
 				reshaped |= self.remove_range(held);
 			}
-			self.descending -= usize::from(old.order == Order::Descending);
 			self.feed -= usize::from(old.feed);
 			if let Some(resume) = old.resume {
 				remove(&mut self.resumes, resume);
@@ -565,7 +581,7 @@ impl Subscriptions {
 		}
 		let priority = self.priority.last_key_value().map(|(priority, _)| *priority);
 		if let Some(account) = &self.account
-			&& prev.map(|prev| prev.0) != priority
+			&& urgent != priority
 		{
 			account.set_subscriber(priority);
 		}
@@ -585,7 +601,16 @@ impl Subscriptions {
 		let Some(group) = placed else {
 			return self.ranges.add(*range);
 		};
-		let budgets = self.placed.entry((*group, range.end)).or_default();
+		if matches!(range.start, Start::Time(_)) {
+			if range.is_empty() {
+				return false;
+			}
+			let key = (*group, range.end, range.policy());
+			let count = self.exact.entry(key).or_default();
+			*count += 1;
+			return *count == 1;
+		}
+		let budgets = self.placed.entry((*group, range.end, range.policy())).or_default();
 		let widest = budgets.last_key_value().map(|(budget, _)| *budget);
 		add(budgets, range.budget());
 		widest != budgets.last_key_value().map(|(budget, _)| *budget)
@@ -596,7 +621,20 @@ impl Subscriptions {
 		let Some(group) = placed else {
 			return self.ranges.remove(*range);
 		};
-		let key = (*group, range.end);
+		if matches!(range.start, Start::Time(_)) {
+			if range.is_empty() {
+				return false;
+			}
+			let key = (*group, range.end, range.policy());
+			let count = self.exact.get_mut(&key).expect("a counted exact range");
+			*count -= 1;
+			if *count == 0 {
+				self.exact.remove(&key);
+				return true;
+			}
+			return false;
+		}
+		let key = (*group, range.end, range.policy());
 		let budgets = self.placed.get_mut(&key).expect("a counted placed join");
 		let widest = budgets.last_key_value().map(|(budget, _)| *budget);
 		remove(budgets, range.budget());
@@ -652,8 +690,6 @@ fn remove<T: Ord>(counts: &mut BTreeMap<T, usize>, value: T) -> bool {
 /// What one subscriber adds to the aggregate besides its ranges.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Contribution {
-	priority: i8,
-	order: Order,
 	feed: bool,
 	resume: Option<Position>,
 	cap: Option<Position>,
@@ -669,16 +705,12 @@ pub(crate) struct Edit {
 	/// The group each live join among `add` was already placed at, by its key: see
 	/// [`Subscription::placed`].
 	pub placed: BTreeMap<u64, u64>,
-	pub priority: i8,
-	pub order: Order,
 }
 
 /// A subscriber's preferences as the model holds them: the ranges by the key each was given,
 /// so an [`Edit`] costs only what it names, with a log of the keys recent changes touched so
 /// a reader catches up on those alone.
 pub(in crate::model) struct Prefs {
-	pub priority: i8,
-	pub order: Order,
 	pub feed: bool,
 	pub resume: Option<Position>,
 	pub cap: Option<Position>,
@@ -692,6 +724,12 @@ pub(in crate::model) struct Prefs {
 	since: BTreeMap<u64, u64>,
 	/// How many ranges join live and follow the live edge: see [`Self::joins_live`].
 	joining: usize,
+	/// How many ranges read a group they don't name, and how many name a group to read: see
+	/// [`Self::fetches`].
+	inexact: usize,
+	named: usize,
+	/// Each range's policy, counted, those covering others first: see [`Self::policy`].
+	policies: BTreeMap<(std::cmp::Reverse<i8>, std::cmp::Reverse<super::Order>), (Policy, usize)>,
 	/// Bumped whenever the ranges change.
 	pub revision: u64,
 	/// The keys each change since `base` touched, by revision. Held to twice the ranges, so a
@@ -702,6 +740,24 @@ pub(in crate::model) struct Prefs {
 	base: u64,
 	/// The revision of the last whole replacement, which every reader behind places afresh.
 	restated: u64,
+	/// How these preferences count in the track's demand.
+	registration: Registration,
+	/// See [`Subscription::history`].
+	pub history: bool,
+}
+
+/// How a subscriber's preferences count in its track's demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Registration {
+	/// Counted until the subscriber leaves, whatever it changes to.
+	Joined,
+	/// A [history](Subscription::history) read counted until it is judged again once its
+	/// track resolves (see [`Preferences::settle`]), since a track still requested holds
+	/// nothing to judge it by. Any change joins it for good.
+	Pending,
+	/// Not counted: a history read of what the track already reached until any change, or
+	/// any read of a track already closed.
+	Apart,
 }
 
 /// What changed in a subscriber's ranges since a revision a reader saw.
@@ -718,8 +774,6 @@ impl Prefs {
 	/// `value`, its live join ranges added at join tick `tick`.
 	fn new(value: Subscription, tick: u64) -> Self {
 		let mut prefs = Self {
-			priority: value.priority,
-			order: value.order,
 			feed: value.feed,
 			resume: value.resume,
 			cap: value.cap,
@@ -727,10 +781,15 @@ impl Prefs {
 			placed: BTreeMap::new(),
 			since: BTreeMap::new(),
 			joining: 0,
+			inexact: 0,
+			named: 0,
+			policies: BTreeMap::new(),
 			revision: 0,
 			log: VecDeque::new(),
 			base: 0,
 			restated: 0,
+			registration: Registration::Apart,
+			history: value.history,
 		};
 		for (key, range) in (0..).zip(value.ranges) {
 			prefs.insert(key, (range, value.placed.get(&key).copied()), tick);
@@ -754,19 +813,30 @@ impl Prefs {
 		}
 	}
 
+	/// Whether these preferences are a fetch: a [history](Subscription::history) read that
+	/// names every group it reads, as [`Subscription::exact_bounded`] judges. Counted as the
+	/// ranges change, so a change costs only the ranges it names.
+	pub(in crate::model) fn fetches(&self) -> bool {
+		self.history && !self.feed && self.inexact == 0 && self.named > 0
+	}
+
 	/// These preferences as a [`Subscription`], its ranges in key order. Costs every range.
 	pub fn subscription(&self) -> Subscription {
 		Subscription {
-			priority: self.priority,
 			ranges: self.ranges.values().copied().collect(),
-			order: self.order,
 			feed: self.feed,
+			history: self.history,
 			resume: self.resume,
 			placed: self.placed_by_index(),
 			cap: self.cap,
 			asks: Vec::new(),
 			joins: Vec::new(),
 		}
+	}
+
+	/// Whether any range names a group by key; see [`Range::names_key`].
+	pub(in crate::model) fn names_key(&self) -> bool {
+		self.ranges.values().any(Range::names_key)
 	}
 
 	/// The group each placed join was placed at, by its index in key order, as
@@ -823,7 +893,8 @@ impl Prefs {
 		let retired = ranges.keys().filter(|key| !self.ranges.contains_key(key)).copied();
 		let moved = self.ranges.iter().filter_map(|(key, range)| {
 			let held = (ranges.get(key), joining.get(key).copied());
-			(held != (Some(range), range.join().map(|_| self.joining(*key)))).then_some(*key)
+			let expected = (range.join().is_some() || self.placed.contains_key(key)).then(|| self.joining(*key));
+			(held != (Some(range), expected)).then_some(*key)
 		});
 		retired.chain(moved).collect()
 	}
@@ -840,10 +911,16 @@ impl Prefs {
 		Changes::Keys(self.log.range(from..).map(|(_, key)| *key).collect())
 	}
 
+	/// The priority and order these ranges ask as a whole: see [`Policy::top`].
+	pub fn policy(&self) -> Policy {
+		self.policies
+			.values()
+			.next()
+			.map_or_else(Policy::default, |(policy, _)| *policy)
+	}
+
 	fn contribution(&self) -> Contribution {
 		Contribution {
-			priority: self.priority,
-			order: self.order,
 			feed: self.feed,
 			resume: self.resume,
 			cap: self.cap,
@@ -882,10 +959,22 @@ impl Prefs {
 		Some((range, placed))
 	}
 
-	/// Count `range` `by` more into [`Self::joining`]: a placed join waits on no live edge.
+	/// Count `range` `by` more into [`Self::joining`], where a placed join waits on no live
+	/// edge, into [`Self::fetches`]' tallies, and into [`Self::policies`].
 	fn count(&mut self, range: &Range, placed: Option<u64>, by: isize) {
 		let open = range.is_open() && placed.is_none();
 		self.joining = self.joining.wrapping_add_signed(by * isize::from(open));
+		let exact = range.exact_bounded(placed.is_some());
+		self.inexact = self.inexact.wrapping_add_signed(by * isize::from(!exact));
+		self.named = self
+			.named
+			.wrapping_add_signed(by * isize::from(exact && !range.is_empty()));
+		let policy = range.policy();
+		let (_, count) = self.policies.entry(policy.rank()).or_insert((policy, 0));
+		*count = count.wrapping_add_signed(by);
+		if *count == 0 {
+			self.policies.remove(&policy.rank());
+		}
 	}
 
 	/// Note that the ranges keyed `keys` changed.
@@ -931,8 +1020,7 @@ impl Prefs {
 	/// `retune`, ranges that change only a live join's `max` keep their keys, so each stays
 	/// where it joined; without, as a restated subscription, every range is placed afresh.
 	fn replace(&mut self, next: Subscription, tick: u64, retune: bool) {
-		(self.priority, self.order, self.feed, self.resume, self.cap) =
-			(next.priority, next.order, next.feed, next.resume, next.cap);
+		(self.feed, self.resume, self.cap) = (next.feed, next.resume, next.cap);
 		let placed = self.placed_by_index();
 		if self.ranges.values().eq(&next.ranges) && placed == next.placed {
 			return;
@@ -940,15 +1028,17 @@ impl Prefs {
 		let retunes = retune
 			&& self.ranges.len() == next.ranges.len()
 			&& placed == next.placed
-			&& (self.ranges.values().zip(&next.ranges))
-				.all(|(old, new)| old == new || (new.join().is_some() && old.join() == new.join()));
+			&& (self.ranges.values().zip(&next.ranges)).all(|(old, new)| old.retunes(new));
 		if retunes {
 			let changed: Vec<(u64, Range)> = (self.ranges.iter().zip(&next.ranges))
 				.filter(|((_, old), new)| old != new)
 				.map(|((key, _), new)| (*key, *new))
 				.collect();
 			for &(key, range) in &changed {
-				self.ranges.insert(key, range);
+				let placed = self.placed.get(&key).copied();
+				self.count(&range, placed, 1);
+				let old = self.ranges.insert(key, range).expect("a retuned range");
+				self.count(&old, placed, -1);
 			}
 			self.touched(changed.into_iter().map(|(key, _)| key));
 			return;
@@ -957,6 +1047,9 @@ impl Prefs {
 		self.placed.clear();
 		self.since.clear();
 		self.joining = 0;
+		self.inexact = 0;
+		self.named = 0;
+		self.policies.clear();
 		for (key, range) in (0..).zip(next.ranges) {
 			self.insert(key, (range, next.placed.get(&key).copied()), tick);
 		}
@@ -976,20 +1069,81 @@ struct Preference {
 	subscriptions: Option<SubscriptionsLock>,
 }
 
+impl Registration {
+	/// After a change, counted for good unless the track was closed, so nothing counts it.
+	fn joined<T>(wakes: &Option<T>) -> Self {
+		match wakes {
+			Some(_) => Self::Joined,
+			None => Self::Apart,
+		}
+	}
+}
+
 impl Preferences {
+	/// Join the track's demand with `value`, unless it is a [history](Subscription::history)
+	/// read of what the track already reached. One on a track still requested joins until
+	/// the track resolves: see [`Self::settle`].
 	pub(super) fn register(state: kio::Ref<'_, TrackState>, value: Subscription) -> Self {
 		let subscriptions = (!state.is_closed()).then(|| state.subscriptions.clone());
+		let shaped = value.history && value.exact_bounded();
+		let reached = shaped && state.reached(&value);
+		// A logical track asks the copy serving it too, which holds what the front has not read.
+		let routes = (shaped && !reached).then(|| state.routes.clone()).flatten();
 		drop(state);
-		let value = Prefs::new(value, join_tick());
-		if let Some(subs) = &subscriptions {
+		let reached = reached
+			|| routes
+				.and_then(|routes| routes.serving())
+				.is_some_and(|copy| copy.reached(&value));
+		let mut value = Prefs::new(value, join_tick());
+		if let Some(subs) = subscriptions.as_ref().filter(|_| !reached) {
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(None, Some(value.contribution()), (&[], &ranges));
+			value.registration = match shaped {
+				true => Registration::Pending,
+				false => Registration::Joined,
+			};
 			wakes.wake();
 		}
 		Self(Arc::new(Preference {
 			value: kio::Producer::new(value),
 			subscriptions,
 		}))
+	}
+
+	/// Judge a history read again once its track resolved, as one registered while the
+	/// track was still requested held nothing to judge it by: one reading only what `reached`
+	/// says the track already holds leaves the demand. The publisher saw it in the meantime,
+	/// which keeps the request's SUBSCRIBE on the wire with its TRACK at every hop.
+	pub(in crate::model) fn settle(&self, reached: impl FnOnce(&Subscription) -> bool) {
+		let subscription = {
+			let value = self.0.value.read();
+			if value.registration != Registration::Pending {
+				return;
+			}
+			value.subscription()
+		};
+		// Judged unlocked: it reads the track, whose readers take this lock.
+		let history = reached(&subscription);
+		let Ok(mut value) = self.0.value.write() else {
+			return;
+		};
+		// An update since changed it, which joined it.
+		if value.registration != Registration::Pending {
+			return;
+		}
+		if !history {
+			value.registration = Registration::Joined;
+			return;
+		}
+		let mut wakes = self.0.subscriptions.as_ref().map(|subs| {
+			let ranges = value.held();
+			subs.lock().replace(Some(value.contribution()), None, (&ranges, &[]))
+		});
+		value.registration = Registration::Apart;
+		drop(value);
+		if let Some(wakes) = &mut wakes {
+			wakes.wake();
+		}
 	}
 
 	/// Replace every preference, as [`super::Subscriber::update`] does: replaced ranges are
@@ -1009,8 +1163,6 @@ impl Preferences {
 		let old = value.held();
 		let contribution = value.contribution();
 		let next_contribution = Contribution {
-			priority: next.priority,
-			order: next.order,
 			feed: next.feed,
 			resume: next.resume,
 			cap: next.cap,
@@ -1022,12 +1174,19 @@ impl Preferences {
 		if contribution == next_contribution && old == new {
 			return Ok(());
 		}
-		// Found before taking the lock every subscriber shares.
-		let (gone, came) = moved(&old, &new);
-		let mut wakes = self.0.subscriptions.as_ref().map(|subs| {
-			subs.lock()
-				.replace(Some(contribution), Some(next_contribution), (&gone, &came))
-		});
+		// Found before taking the lock every subscriber shares. A history read joins the demand
+		// with whatever it changes to.
+		let registered = (value.registration != Registration::Apart).then_some(contribution);
+		let (gone, came) = match registered {
+			Some(_) => moved(&old, &new),
+			None => (Vec::new(), new),
+		};
+		let mut wakes = self
+			.0
+			.subscriptions
+			.as_ref()
+			.map(|subs| subs.lock().replace(registered, Some(next_contribution), (&gone, &came)));
+		value.registration = Registration::joined(&wakes);
 		value.replace(next, join_tick(), retune);
 		drop(value);
 		if let Some(wakes) = &mut wakes {
@@ -1041,12 +1200,7 @@ impl Preferences {
 	pub(in crate::model) fn edit(&self, edit: Edit) -> crate::Result<()> {
 		let mut value = self.0.value.write().map_err(|_| crate::Error::Closed)?;
 		let contribution = value.contribution();
-		let scalars = Contribution {
-			priority: edit.priority,
-			order: edit.order,
-			..contribution
-		};
-		if contribution == scalars && edit.retire.is_empty() && edit.add.is_empty() {
+		if edit.retire.is_empty() && edit.add.is_empty() {
 			return Ok(());
 		}
 		let tick = join_tick();
@@ -1069,16 +1223,21 @@ impl Preferences {
 			came.push(held);
 			touched.push(key);
 		}
-		(value.priority, value.order) = (edit.priority, edit.order);
 		if !touched.is_empty() {
 			value.touched(touched);
 		}
 		let next = value.contribution();
+		// A history read joins the demand with whatever it changes to.
+		let registered = (value.registration != Registration::Apart).then_some(contribution);
+		if registered.is_none() {
+			(gone, came) = (Vec::new(), value.held());
+		}
 		let mut wakes = self
 			.0
 			.subscriptions
 			.as_ref()
-			.map(|subs| subs.lock().replace(Some(contribution), Some(next), (&gone, &came)));
+			.map(|subs| subs.lock().replace(registered, Some(next), (&gone, &came)));
+		value.registration = Registration::joined(&wakes);
 		drop(value);
 		if let Some(wakes) = &mut wakes {
 			wakes.wake();
@@ -1110,7 +1269,7 @@ impl Preferences {
 	}
 
 	pub(in crate::model) fn same_channel(&self, other: &Self) -> bool {
-		self.0.value.same_channel(&other.0.value)
+		self.0.value.is_clone(&other.0.value)
 	}
 	pub(in crate::model) fn read(&self) -> kio::Ref<'_, Prefs> {
 		self.0.value.read()
@@ -1130,6 +1289,9 @@ impl Drop for Preference {
 	fn drop(&mut self) {
 		if let Some(subs) = &self.subscriptions {
 			let value = self.value.read();
+			if value.registration == Registration::Apart {
+				return;
+			}
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(Some(value.contribution()), None, (&ranges, &[]));
 			wakes.wake();
@@ -1158,6 +1320,7 @@ mod tests {
 		let range = |start| Range {
 			start: Start::Time(start),
 			end: None,
+			..Default::default()
 		};
 		let sorted = |(mut gone, mut came): (Vec<Range>, Vec<Range>)| {
 			gone.sort();
@@ -1199,6 +1362,11 @@ mod tests {
 				.map(|_| Range {
 					start: start(&mut rng),
 					end: rng.random_bool(0.5).then(|| rng.random_range(0..8)),
+					priority: rng.random_range(0..3),
+					order: match rng.random_bool(0.5) {
+						true => super::super::Order::Ascending,
+						false => super::super::Order::Descending,
+					},
 				})
 				.collect();
 			// Some live joins already placed, as a route switch asks them.
@@ -1209,14 +1377,9 @@ mod tests {
 				}
 			}
 			let next = Subscription {
-				priority: rng.random_range(0..8),
 				ranges,
-				order: if rng.random_bool(0.5) {
-					Order::Ascending
-				} else {
-					Order::Descending
-				},
 				feed: rng.random_bool(0.25),
+				history: false,
 				resume: rng
 					.random_bool(0.5)
 					.then(|| Position::new(rng.random_range(0..8), rng.random_range(1..4))),
@@ -1250,6 +1413,86 @@ mod tests {
 		assert_eq!(producer.subscription(), None);
 	}
 
+	/// The fetch tallies a change keeps for the ranges it names agree with judging every range.
+	#[test]
+	fn counted_fetches_match_judging_every_range() {
+		let mut rng = rand::rngs::StdRng::seed_from_u64(0x6665746368);
+		let range = |rng: &mut rand::rngs::StdRng| {
+			let start = match rng.random_range(0..4) {
+				0 => Start::Oldest,
+				1 => Start::Live { min: None, max: None },
+				_ => Start::Time(rng.random_range(0..8)),
+			};
+			let end = match rng.random_range(0..5) {
+				0 => None,
+				1 => Some(u64::MAX),
+				_ => Some(rng.random_range(0..8)),
+			};
+			Range {
+				start,
+				end,
+				..Default::default()
+			}
+		};
+		let subscription = |rng: &mut rand::rngs::StdRng, history: bool| {
+			let ranges: Vec<Range> = (0..rng.random_range(0..4)).map(|_| range(rng)).collect();
+			let placed = (0..)
+				.zip(&ranges)
+				.filter(|_| rng.random_bool(0.7))
+				.map(|(index, range)| (index, range.time().unwrap_or(0)))
+				.collect();
+			Subscription {
+				ranges,
+				feed: rng.random_bool(0.2),
+				history,
+				placed,
+				..Default::default()
+			}
+		};
+		for seed in 0..200 {
+			let history = seed % 4 != 0;
+			let preferences = Preferences::from(subscription(&mut rng, history));
+			let mut next_key = 8;
+			for step in 0..50 {
+				match rng.random_range(0..6) {
+					0 => preferences.update(subscription(&mut rng, history)).unwrap(),
+					1 => preferences.restate(subscription(&mut rng, history)).unwrap(),
+					2 => {
+						let held = preferences.read().ranges.len() as u64;
+						preferences.rekey((0..held).map(|index| 100 * seed + index)).unwrap();
+					}
+					_ => {
+						let keys: Vec<u64> = preferences.read().ranges.keys().copied().collect();
+						let mut edit = Edit::default();
+						for key in &keys {
+							if rng.random_bool(0.3) {
+								edit.retire.push(*key);
+							}
+						}
+						for _ in 0..rng.random_range(0..3) {
+							let key = match keys.is_empty() || rng.random_bool(0.5) {
+								true => {
+									next_key += 1;
+									100_000 + next_key
+								}
+								false => keys[rng.random_range(0..keys.len())],
+							};
+							let added = range(&mut rng);
+							if rng.random_bool(0.7) {
+								edit.placed.insert(key, added.time().unwrap_or(0));
+							}
+							edit.add.push((key, added));
+						}
+						preferences.edit(edit).unwrap();
+					}
+				}
+				let prefs = preferences.read();
+				let expected = prefs.history && prefs.subscription().exact_bounded();
+				assert_eq!(prefs.fetches(), expected, "seed {seed} step {step}");
+			}
+		}
+	}
+
 	struct Count(AtomicUsize);
 	impl Wake for Count {
 		fn wake(self: Arc<Self>) {
@@ -1265,7 +1508,7 @@ mod tests {
 		let broadcast = crate::broadcast::Info::default().produce();
 		let mut producer = broadcast.create_track("demand", None).unwrap();
 		// History from the oldest group covers every range the weak reader adds.
-		let strong = producer.subscribe(Subscription::default().with_ranges([Range::ALL]).with_priority(10));
+		let strong = producer.subscribe(Subscription::default().with_ranges([Range::ALL.with_priority(10)]));
 		let count = Arc::new(Count(AtomicUsize::new(0)));
 		let waiter = kio::Waiter::new(std::task::Waker::from(count.clone()));
 		assert!(producer.poll_subscription_changed(&waiter).is_ready());
@@ -1273,9 +1516,9 @@ mod tests {
 		let mut weak = producer.subscribe(
 			Subscription::default()
 				.with_range(100..200)
-				.with_order(Order::Ascending),
+				.ordered(super::super::Order::Ascending),
 		);
-		weak.update(Subscription::default().with_priority(5)).unwrap();
+		weak.update(Subscription::default().prioritized(5)).unwrap();
 		drop(weak);
 		assert_eq!(count.0.load(Ordering::SeqCst), 0);
 		drop(strong);
@@ -1290,16 +1533,16 @@ mod tests {
 	fn controls_and_pending_subscriptions_share_one_contribution() {
 		let broadcast = crate::broadcast::Info::default().produce();
 		let producer = broadcast.create_track("demand", None).unwrap();
-		let pending = producer.consume().subscribe(Subscription::default().with_priority(3));
+		let pending = producer.consume().subscribe(Subscription::default().prioritized(3));
 		let Poll::Ready(Ok(subscriber)) = pending.poll_ok(&kio::Waiter::noop()) else {
 			panic!("known track");
 		};
 		let control = subscriber.control();
 		drop(pending);
 		drop(subscriber);
-		assert_eq!(producer.subscription().unwrap().priority, 3);
-		control.update(Subscription::default().with_priority(8)).unwrap();
-		assert_eq!(producer.subscription().unwrap().priority, 8);
+		assert_eq!(producer.subscription().unwrap().policy().priority, 3);
+		control.update(Subscription::default().prioritized(8)).unwrap();
+		assert_eq!(producer.subscription().unwrap().policy().priority, 8);
 		drop(control);
 		assert_eq!(producer.subscription(), None);
 	}

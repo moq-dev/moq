@@ -323,7 +323,7 @@ pub(super) struct Join {
 	held: RangeSet<u64>,
 	// Counts this reader in the fill's demand; `None` only while dropping.
 	outcome: Option<kio::Consumer<Outcome>>,
-	attempt: kio::ProducerWeak<Outcome>,
+	attempt: kio::UncountedProducer<Outcome>,
 	// What this reader asks the fill with, counted in its asks.
 	asking: Asking,
 	asks: kio::Shared<Asks>,
@@ -373,7 +373,7 @@ impl Drop for Join {
 
 impl Join {
 	fn is_ours(&self, pending: &Pending) -> bool {
-		pending.result.weak().same_channel(&self.attempt)
+		pending.result.uncounted().is_clone(&self.attempt)
 	}
 
 	/// The part of the fill the reader still reads.
@@ -554,7 +554,7 @@ impl FillState {
 				held: RangeSet::from_iter([groups.clone()]),
 				groups,
 				outcome: Some(pending.result.consume()),
-				attempt: pending.result.weak(),
+				attempt: pending.result.uncounted(),
 				asking: ask.asking,
 				asks: pending.asks.clone(),
 				front: false,
@@ -587,7 +587,7 @@ impl FillState {
 				groups: groups.clone(),
 				held: RangeSet::from_iter([groups.clone()]),
 				outcome: Some(result.consume()),
-				attempt: result.weak(),
+				attempt: result.uncounted(),
 				asking: ask.asking,
 				asks: asks.clone(),
 				front: false,
@@ -675,7 +675,7 @@ impl FillState {
 			held: RangeSet::from_iter([groups.clone()]),
 			groups,
 			outcome: Some(pending.result.consume()),
-			attempt: pending.result.weak(),
+			attempt: pending.result.uncounted(),
 			asking,
 			asks: pending.asks.clone(),
 			front: false,
@@ -710,7 +710,7 @@ impl FillState {
 			groups: groups.clone(),
 			held: RangeSet::from_iter([groups.clone()]),
 			outcome: Some(result.consume()),
-			attempt: result.weak(),
+			attempt: result.uncounted(),
 			asking,
 			asks: asks.clone(),
 			front: true,
@@ -1000,6 +1000,13 @@ impl FillGroups {
 		self.inner.floor.is_some()
 	}
 
+	/// Whether this fill asks for a separate flight copy of one group rather than the shared
+	/// cache slot.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn is_flight(&self) -> bool {
+		self.inner.flight
+	}
+
 	/// The frame group `key` starts from: [`start`](Self::start)'s frame for the first
 	/// group, 0 for the rest.
 	pub fn frame_start(&self, key: u64) -> u64 {
@@ -1035,8 +1042,11 @@ impl FillGroups {
 	/// with no live subscription), and is ignored otherwise. Returns `None` if the group was
 	/// already answered or cached. Errors with [`Error::InvalidRange`] outside the fill,
 	/// [`Error::Skipped`] if the track skipped it, or the track's abort error.
+	///
+	/// A group is named by its frame 0's timestamp, so on a timed track writing frame 0 at any
+	/// other time is [`Error::TimestampMismatch`].
 	pub fn accept(&self, key: u64, info: impl Into<Option<Info>>) -> Result<Option<group::Producer>> {
-		self.inner.accept(key, info.into())
+		Ok(self.inner.accept(key, info.into())?.map(group::Producer::keyed))
 	}
 
 	/// Name `groups` as never to be delivered: the source no longer has them. Readers stop
@@ -1761,7 +1771,7 @@ impl TrackState {
 		for hole in super::miss::holes(self, groups) {
 			// A group lost to the cache since it arrived is the source's to name too: the live
 			// feed delivers it no more.
-			let unfed = self.unfed(hole, now);
+			let unfed = self.unfed(hole, now, false);
 			for groups in unfed.never.iter().chain(unfed.lost.iter()) {
 				dropped.insert(groups.clone());
 			}
@@ -1873,5 +1883,12 @@ impl GroupFill {
 	/// is recorded, as a stale verdict under that age.
 	pub(crate) fn reject(self, err: Error) {
 		self.inner.reject(self.key..self.key + 1, err);
+	}
+
+	/// Declare the group never produced (SUBSCRIBE_DROP with SKIP), so waiting readers pass
+	/// over it without recording a loss.
+	pub(crate) fn skip(self) {
+		let owed = self.inner.owed(self.key..self.key + 1);
+		self.inner.drop_groups(&owed, Error::Skipped, super::Hole::Skip);
 	}
 }

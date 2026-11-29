@@ -43,7 +43,7 @@ export type PlayerInput = {
 		/** Desired video rendition or quality limits. */
 		target: Getter<Video.Target | undefined>;
 		/** Canvas to paint video into. */
-		canvas: Getter<HTMLCanvasElement | undefined>;
+		canvas: Getter<Video.Canvas | undefined>;
 		/** Canvas visibility policy for video downloads. */
 		visible: Getter<Video.Visible>;
 		/** Which graphics API paints the canvas. */
@@ -217,7 +217,7 @@ export class Player {
 		});
 
 		this.emitter = new Audio.Emitter({
-			source: this.audio,
+			decoder: this.audio,
 			volume: this.in.audio.volume,
 			muted: this.in.audio.muted,
 			paused: this.in.paused,

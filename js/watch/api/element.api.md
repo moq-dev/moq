@@ -108,5 +108,4 @@ export class MoqSync extends HTMLElement {
 	readonly sync: Sync;
 }
 
-export function parseCatalogFormat(value: string | null): CatalogFormat | undefined;
 ```
