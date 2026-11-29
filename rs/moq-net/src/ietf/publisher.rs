@@ -403,21 +403,17 @@ fn poll_settle(
 	timed: bool,
 ) -> Poll<Result<Option<u64>, (Error, String)>> {
 	let key = range.start.group;
+	// Past the hole its last ID only bounds the end from below, so only a range ending by the
+	// last proven ID is answered, with its own cap.
+	if let Some(proven) = proven_end(group, timed) {
+		return Poll::Ready(match range.until(key) {
+			Some(until) if until <= proven => Ok(None),
+			_ => Err((Error::Unsupported, "FETCH reaches an Object ID this copy lacks".into())),
+		});
+	}
 	match group.poll_closed(waiter) {
 		// FETCH objects carry no status, so a status object only bounds the frames before it.
 		Poll::Ready(Ok(())) => {
-			// Its last ID only bounds the end from below, so a bounded range keeps its cap and
-			// the write refuses it if it reaches the hole.
-			if timed
-				&& group.timescale().is_some()
-				&& !group_relayed_same_mode(group, timed)
-				&& group.unproven().is_some()
-			{
-				return Poll::Ready(match range.until(key) {
-					Some(_) => Ok(None),
-					None => Err((Error::Unsupported, "FETCH reaches an Object ID this copy lacks".into())),
-				});
-			}
 			let end = match group.end_object().filter(|_| group_relayed_same_mode(group, timed)) {
 				Some(end) => end.id,
 				None => group_last_id(group, timed).map_or(0, |last| last.saturating_add(1)),
@@ -5231,8 +5227,10 @@ impl FetchOpen {
 		// and the answer then ends there. A one-group range reaches it only in the group that
 		// holds it, read past it.
 		let timed = version.timestamp_object_ids();
+		// A copy with a hole only estimates its Largest Object, which could end the answer early.
 		let largest = fetch_largest(&track, joined, timed)
 			.filter(|_| ietf::FetchOk::id(version) != ietf::FetchOk::ID)
+			.filter(|largest| largest.group != key || proven_end(&group, timed).is_none())
 			.filter(|largest| largest.group == key && until.is_none_or(|until| largest.object < until));
 
 		// Capped only where the range ends inside the group: a finished group read to its end
@@ -22427,6 +22425,19 @@ fn group_last_id(group: &group::Consumer, timed: bool) -> Option<u64> {
 	}
 }
 
+/// One past the last moq-timestamp Object ID a `timed` egress can prove for `group`, when it
+/// derives them from an ordinal copy with a hole ([`group::Consumer::unproven`]): the
+/// object it lacks could take any ID past it. `None` for any other copy.
+fn proven_end(group: &group::Consumer, timed: bool) -> Option<u64> {
+	if !timed || group.timescale().is_none() || group_relayed_same_mode(group, timed) {
+		return None;
+	}
+	Some(match group.unproven()? {
+		0 => 0,
+		hole => group.timed_id(hole - 1)?.saturating_add(1),
+	})
+}
+
 /// Whether [`group_last_id`] is the group's exact last Object ID on this egress rather than
 /// the lower bound a timed copy without frame 0 answers.
 fn group_last_id_exact(group: &group::Consumer, timed: bool) -> bool {
@@ -23814,10 +23825,11 @@ mod compression_tests {
 		}
 		let group = group.finish().unwrap();
 		assert_eq!(group.consume().unproven(), Some(2));
+		assert_eq!(proven_end(&group.consume(), true), Some(34));
 
-		// FETCH_OK keeps a bounded range's cap, though the copy's last ID only bounds the end
-		// from below, and refuses an unbounded one.
-		for (end, settled) in [(34, true), (0, false)] {
+		// FETCH_OK keeps a range's cap when it ends by the last proven ID plus one, though the
+		// copy's last ID only bounds the end from below, and refuses any other.
+		for (end, settled) in [(34, true), (35, false), (0, false)] {
 			let range = FetchRange {
 				start: Location { group: 1000, object: 0 },
 				end: Location {
