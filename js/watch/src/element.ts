@@ -857,6 +857,8 @@ export class MoqSync extends HTMLElement {
 	}
 
 	set delay(value: Delay) {
+		if (!(value instanceof Duration) && typeof value !== "string")
+			throw new Error(`moq-sync: invalid delay="${value}", expected "auto" or a Duration`);
 		this.controls.delay.set(parseGroupDelay(value instanceof Duration ? formatDuration(value) : value));
 	}
 
