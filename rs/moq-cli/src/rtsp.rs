@@ -16,10 +16,26 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30);
 /// RTSP import args.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
+#[usage(group("rtsp-mode", required))]
 pub struct ImportArgs {
 	/// Pull `rtsp://[user:pass@]host[:port]/path`, such as an IP camera's stream.
-	#[usage(name = "rtsp-connect", long = "connect", value_name = "URL")]
-	pub connect: Url,
+	#[usage(long = "rtsp-connect", value_name = "URL", group = "rtsp-mode")]
+	pub connect: Option<Url>,
+
+	/// The released `--connect`, refused by name: the MoQ side's `--connect` is another endpoint.
+	#[usage(name = "rtsp-legacy-connect", long = "connect", hide = true, group = "rtsp-mode")]
+	legacy_connect: Option<String>,
+}
+
+impl ImportArgs {
+	/// The released endpoint spellings in use, each paired with what replaced it.
+	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
+		let mut found = moq_tokio::cli::Deprecated::default();
+		if self.legacy_connect.is_some() {
+			found.flag("--connect", None, "--rtsp-connect");
+		}
+		found
+	}
 }
 
 /// Pull `url` into the Origin as `target.name` until a fatal error, reconnecting with backoff.

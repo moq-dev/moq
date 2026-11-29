@@ -9,7 +9,7 @@ sent further and further ahead of its decode time.
 ## Plan
 
 Found 2026-11-17 while chasing a spurious `the source's clock runs ... ppm off ours` from
-`moq import webrtc --connect <whep> -- export rtmp --connect <rtmp>` (the quest that fixed it
+`moq import webrtc --webrtc-connect <whep> -- export rtmp --rtmp-connect <rtmp>` (the quest that fixed it
 deleted its file). `FlvTrack::empty` is when the source last returned `Pending`, and
 `Export::fill` uses it as every frame's `arrived` (`rs/moq-mux/src/container/flv/export.rs`),
 ignoring `Event::Frame { arrived }`, which carries the time the frame landed in the cache. A track

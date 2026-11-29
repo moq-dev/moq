@@ -11,7 +11,7 @@ use url::Url;
 
 use crate::moq::{ImportTarget, notify_ready};
 
-/// RTMP endpoint args: exactly one of `--connect` (dial) / `--listen` (bind).
+/// RTMP endpoint args: exactly one of `--rtmp-connect` (dial) / `--rtmp-listen` (bind).
 /// The parent direction fixes whether that dial/bind pushes or pulls. Import uses
 /// this directly; export wraps it in [`ExportArgs`] for the egress-only knobs.
 #[derive(usage_rs::Args, Clone)]
@@ -20,13 +20,35 @@ use crate::moq::{ImportTarget, notify_ready};
 pub struct Args {
 	/// Dial `rtmp://host[:1935]/<app>/<key>` or `rtmps://host[:443]/<app>/<key>`,
 	/// trusting the system's root certificates for RTMPS.
-	#[usage(name = "rtmp-connect", long = "connect", value_name = "URL", group = "rtmp-mode")]
+	#[usage(long = "rtmp-connect", value_name = "URL", group = "rtmp-mode")]
 	pub connect: Option<Url>,
 
 	/// Bind an RTMP listener, bridging the single `--broadcast` (the RTMP app/key
 	/// is accepted but not used for routing).
-	#[usage(name = "rtmp-listen", long = "listen", value_name = "ADDR", group = "rtmp-mode")]
+	#[usage(long = "rtmp-listen", value_name = "ADDR", group = "rtmp-mode")]
 	pub listen: Option<SocketAddr>,
+
+	/// The released `--connect`, refused by name: the MoQ side's `--connect` is another endpoint.
+	#[usage(name = "rtmp-legacy-connect", long = "connect", hide = true, group = "rtmp-mode")]
+	legacy_connect: Option<String>,
+
+	/// The released `--listen`, refused by name: the MoQ side's `--listen` is another listener.
+	#[usage(name = "rtmp-legacy-listen", long = "listen", hide = true, group = "rtmp-mode")]
+	legacy_listen: Option<String>,
+}
+
+impl Args {
+	/// The released endpoint spellings in use, each paired with what replaced it.
+	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
+		let mut found = moq_tokio::cli::Deprecated::default();
+		if self.legacy_connect.is_some() {
+			found.flag("--connect", None, "--rtmp-connect");
+		}
+		if self.legacy_listen.is_some() {
+			found.flag("--listen", None, "--rtmp-listen");
+		}
+		found
+	}
 }
 
 /// RTMP export args: the endpoint plus egress-only tuning. Split from the import
@@ -53,7 +75,7 @@ pub struct ExportArgs {
 
 impl ExportArgs {
 	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
+		let mut found = self.endpoint.deprecated();
 		if self.max_age.is_some() {
 			found.flag("--max-age", None, "--delay");
 		}

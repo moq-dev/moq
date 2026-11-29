@@ -406,19 +406,15 @@ impl Invocation {
 					output.display()
 				);
 			}
-			if let Some(stdout) = export.sink.container() {
+			if let Some(stdout) = export.sink.container()
+				&& matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265)
+			{
 				anyhow::ensure!(
-					stdout.follow.is_zero() || matches!(stdout.format, SubscribeFormat::Ts),
-					"--linger is gone, and following a broadcast's return needs an output that can mark the restart: only `export ts --follow` can"
+					export.select.video != Some(crate::subscribe::Mode::Off),
+					"--video off leaves nothing for a video elementary stream; pick a container format"
 				);
-				if matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265) {
-					anyhow::ensure!(
-						export.select.video != Some(crate::subscribe::Mode::Off),
-						"--video off leaves nothing for a video elementary stream; pick a container format"
-					);
-					if let Some(flag) = export.select.audio_flag() {
-						anyhow::bail!("a video elementary stream has no audio; remove {flag}");
-					}
+				if let Some(flag) = export.select.audio_flag() {
+					anyhow::bail!("a video elementary stream has no audio; remove {flag}");
 				}
 			}
 			if let Some(sink) = export.sink.ignores_selection()
@@ -828,8 +824,16 @@ impl Import {
 		if self.latency_max.is_some() {
 			found.flag("--latency-max", None, "--max-age");
 		}
-		if let ImportSource::Rtc(_) = &self.source {
-			found.flag("import rtc", None, "import webrtc");
+		match &self.source {
+			ImportSource::Rtmp(rtmp) => found.extend(rtmp.deprecated()),
+			ImportSource::Srt(srt) => found.extend(srt.endpoint.deprecated()),
+			ImportSource::Rtsp(rtsp) => found.extend(rtsp.deprecated()),
+			ImportSource::Webrtc(webrtc) => found.extend(webrtc.deprecated()),
+			ImportSource::Rtc(webrtc) => {
+				found.flag("import rtc", None, "import webrtc");
+				found.extend(webrtc.deprecated());
+			}
+			_ => {}
 		}
 		#[cfg(feature = "capture")]
 		if let ImportSource::Capture(capture) = &self.source {
@@ -853,13 +857,14 @@ pub enum ImportSource {
 	Flv,
 	/// Follow a remote live HLS / LL-HLS playlist (http/https URL or local file) into MoQ.
 	Hls(crate::hls::ImportArgs),
-	/// RTMP: pull a remote play (`--connect`) or accept incoming publishes (`--listen`).
+	/// RTMP: pull a remote play (`--rtmp-connect`) or accept incoming publishes (`--rtmp-listen`).
 	Rtmp(crate::rtmp::Args),
-	/// SRT: pull a remote stream (`--connect`) or accept incoming publishes (`--listen`).
+	/// SRT: pull a remote stream (`--srt-connect`) or accept incoming publishes (`--srt-listen`).
 	Srt(crate::srt::ImportArgs),
-	/// RTSP: pull an IP camera's stream (`--connect`), reconnecting on failure.
+	/// RTSP: pull an IP camera's stream (`--rtsp-connect`), reconnecting on failure.
 	Rtsp(crate::rtsp::ImportArgs),
-	/// WebRTC: WHEP client pulling a remote (`--connect`) or WHIP server accepting publishes (`--listen`).
+	/// WebRTC: WHEP client pulling a remote (`--webrtc-connect`) or WHIP server accepting
+	/// publishes (`--webrtc-listen`).
 	Webrtc(crate::webrtc::Args),
 	/// The released spelling of [`Self::Webrtc`].
 	#[usage(hide = true)]
@@ -1073,7 +1078,12 @@ impl Export {
 			ExportSink::H264(args) | ExportSink::H265(args) => found.extend(args.deprecated()),
 			ExportSink::Rtmp(rtmp) => found.extend(rtmp.deprecated()),
 			ExportSink::Hls(hls) => found.extend(hls.deprecated()),
-			ExportSink::Rtc(_) => found.flag("export rtc", None, "export webrtc"),
+			ExportSink::Srt(srt) => found.extend(srt.endpoint.deprecated()),
+			ExportSink::Webrtc(webrtc) => found.extend(webrtc.deprecated()),
+			ExportSink::Rtc(webrtc) => {
+				found.flag("export rtc", None, "export webrtc");
+				found.extend(webrtc.deprecated());
+			}
 			_ => {}
 		}
 		found
@@ -1100,11 +1110,12 @@ pub enum ExportSink {
 	H265(Container),
 	/// Serve HLS / LL-HLS and DASH over HTTP.
 	Hls(crate::hls::ExportArgs),
-	/// RTMP: push to a remote (`--connect`) or serve plays (`--listen`).
+	/// RTMP: push to a remote (`--rtmp-connect`) or serve plays (`--rtmp-listen`).
 	Rtmp(crate::rtmp::ExportArgs),
-	/// SRT: push to a remote (`--connect`) or serve requests (`--listen`).
+	/// SRT: push to a remote (`--srt-connect`) or serve requests (`--srt-listen`).
 	Srt(crate::srt::ExportArgs),
-	/// WebRTC: WHIP client pushing to a remote (`--connect`) or WHEP server serving plays (`--listen`).
+	/// WebRTC: WHIP client pushing to a remote (`--webrtc-connect`) or WHEP server serving plays
+	/// (`--webrtc-listen`).
 	Webrtc(crate::webrtc::Args),
 	/// The released spelling of [`Self::Webrtc`].
 	#[usage(hide = true)]
@@ -1152,8 +1163,8 @@ impl ExportSink {
 	pub fn container(&self) -> Option<ContainerSink> {
 		let container = |format, container: &Container| ContainerSink {
 			format,
-			max_delay: container.max_delay.into(),
-			follow: container.linger.into(),
+			max_delay: container.delay.into(),
+			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
 			mux_rate: None,
@@ -1163,7 +1174,7 @@ impl ExportSink {
 		let buffered = |format, args: &Buffered| ContainerSink {
 			format,
 			max_delay: args.delay.into(),
-			follow: args.linger.into(),
+			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
 			mux_rate: None,
@@ -1208,8 +1219,7 @@ pub struct ContainerSink {
 	/// The staleness budget, also the FLV/MKV release delay and how far behind the source `ts`
 	/// runs (`--delay`).
 	pub max_delay: Duration,
-	/// How long to wait for the broadcast to come back (`ts` only; the others refuse their
-	/// hidden `--linger`).
+	/// How long to wait for the broadcast to come back (`ts` only).
 	pub follow: Duration,
 	/// Follow a replacement as a program switch (`ts` only).
 	pub stitch: bool,
@@ -1225,20 +1235,16 @@ pub struct ContainerSink {
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 pub struct Container {
-	/// How far a group may fall behind the live edge before it is skipped (e.g. `500ms`, `1s`).
+	/// How far behind the live edge the output may run (e.g. `500ms`, `1s`). Frames are
+	/// written as soon as they are read, and a group that falls this far behind is skipped.
 	#[usage(long, default = "500ms")]
-	pub max_delay: moq_tokio::cli::Duration,
+	pub delay: moq_tokio::cli::Duration,
 
-	/// The released spelling of `export ts --follow`, accepted only to refuse a nonzero value:
-	/// only TS can mark where a returned broadcast restarts.
-	#[usage(long, default = "0s", hide = true)]
-	pub linger: moq_tokio::cli::Duration,
-
-	/// The released spelling of [`Self::max_delay`].
+	/// The released spelling of [`Self::delay`].
 	#[usage(long = "max-age", hide = true)]
 	max_age: Option<moq_tokio::cli::Duration>,
 
-	/// The released spelling of [`Self::max_delay`], before `--max-age`.
+	/// The released spelling of [`Self::delay`], before `--max-age`.
 	#[usage(long = "latency-max", hide = true)]
 	latency_max: Option<moq_tokio::cli::Duration>,
 }
@@ -1247,10 +1253,10 @@ impl Container {
 	fn deprecated(&self) -> moq_tokio::cli::Deprecated {
 		let mut found = moq_tokio::cli::Deprecated::default();
 		if self.max_age.is_some() {
-			found.flag("--max-age", None, "--max-delay");
+			found.flag("--max-age", None, "--delay");
 		}
 		if self.latency_max.is_some() {
-			found.flag("--latency-max", None, "--max-delay");
+			found.flag("--latency-max", None, "--delay");
 		}
 		found
 	}
@@ -1265,10 +1271,6 @@ pub struct Buffered {
 	/// drops none as late, but still skips a stalled group once a newer one is ready.
 	#[usage(long, default = "500ms")]
 	pub delay: moq_tokio::cli::Duration,
-	/// The released spelling of `export ts --follow`, accepted only to refuse a nonzero value:
-	/// only TS can mark a broadcast restart.
-	#[usage(long, default = "0s", hide = true)]
-	pub linger: moq_tokio::cli::Duration,
 	/// An older spelling of the staleness setting.
 	#[usage(long = "max-age", hide = true)]
 	max_age: Option<moq_tokio::cli::Duration>,
@@ -1420,7 +1422,7 @@ mod tests {
 	}
 
 	/// Only TS can mark where a returned broadcast restarts, so only `export ts` follows one.
-	/// The released `--linger` points there, as a rename on `ts` and a refusal elsewhere.
+	/// The released `--linger` is a rename on `ts` and unknown elsewhere.
 	#[test]
 	fn follow_is_ts_only() {
 		let parse = |format: &str, flag: &str, value: &str| {
@@ -1433,16 +1435,7 @@ mod tests {
 		assert!(err.to_string().contains("--linger -> --follow"), "{err}");
 		for format in ["fmp4", "mkv", "flv", "h264", "h265"] {
 			assert!(parse(format, "--follow", "10s").is_err(), "{format} takes no --follow");
-			let err = parse(format, "--linger", "10s")
-				.unwrap()
-				.validate()
-				.unwrap_err()
-				.to_string();
-			assert!(err.contains("export ts --follow"), "{format}: {err}");
-			assert!(
-				parse(format, "--linger", "0s").unwrap().validate().is_ok(),
-				"{format}: a zero --linger is always fine"
-			);
+			assert!(parse(format, "--linger", "0s").is_err(), "{format} takes no --linger");
 		}
 	}
 
@@ -1599,7 +1592,7 @@ mod tests {
 			"moq",
 			"export",
 			"rtmp",
-			"--connect",
+			"--rtmp-connect",
 			"rtmp://localhost/live/key",
 			"--delay",
 			"2s",
@@ -1621,7 +1614,7 @@ mod tests {
 		for format in ["flv", "mkv", "rtmp"] {
 			let mut argv = vec!["moq", "export", format, "--max-delay", "2s"];
 			if format == "rtmp" {
-				argv.extend(["--connect", "rtmp://localhost/live/key"]);
+				argv.extend(["--rtmp-connect", "rtmp://localhost/live/key"]);
 			}
 			let err = Invocation::try_parse_from(argv)
 				.err()
@@ -1801,9 +1794,9 @@ mod tests {
 		let sinks = [
 			["ts"].as_slice(),
 			&["hls", "--hls-listen", "127.0.0.1:8080"],
-			&["rtmp", "--listen", "127.0.0.1:1935"],
-			&["srt", "--listen", "127.0.0.1:9000"],
-			&["webrtc", "--listen", "127.0.0.1:8443"],
+			&["rtmp", "--rtmp-listen", "127.0.0.1:1935"],
+			&["srt", "--srt-listen", "127.0.0.1:9000"],
+			&["webrtc", "--webrtc-listen", "127.0.0.1:8443"],
 			&["archive", "file:///tmp/archive"],
 		];
 		for sink in sinks {
@@ -1828,11 +1821,11 @@ mod tests {
 	#[test]
 	fn webrtc_media_flags_need_the_listener() {
 		for flag in [["--udp-bind", "[::]:5000"], ["--public-addr", "203.0.113.1:5000"]] {
-			let listen = [&["webrtc", "--listen", "127.0.0.1:8443"][..], &flag].concat();
+			let listen = [&["webrtc", "--webrtc-listen", "127.0.0.1:8443"][..], &flag].concat();
 			export(&listen).unwrap().validate().unwrap();
-			let connect = [&["webrtc", "--connect", "http://remote/whip"][..], &flag].concat();
+			let connect = [&["webrtc", "--webrtc-connect", "http://remote/whip"][..], &flag].concat();
 			let err = export(&connect).err().expect("a dialer took a listener flag");
-			assert!(err.to_string().contains("--listen"), "{flag:?}: {err}");
+			assert!(err.to_string().contains("--webrtc-listen"), "{flag:?}: {err}");
 		}
 	}
 
@@ -1858,8 +1851,8 @@ mod tests {
 			for source in [
 				["ts", "--program", "all"].as_slice(),
 				&["hls", "http://origin/master.m3u8"],
-				&["rtmp", "--listen", "127.0.0.1:1935"],
-				&["rtsp", "--connect", "rtsp://camera/stream"],
+				&["rtmp", "--rtmp-listen", "127.0.0.1:1935"],
+				&["rtsp", "--rtsp-connect", "rtsp://camera/stream"],
 			] {
 				let err = import(flags, source).validate().unwrap_err().to_string();
 				assert!(err.contains(flags[0]), "{flags:?} {source:?}: {err}");
@@ -2013,15 +2006,16 @@ mod tests {
 		assert!(matches!(format(&[]), Some(PublishFormat::Ts { program: None })));
 	}
 
-	/// `--udp-bind` and `--public-addr` configure the server's shared socket, so a `--connect` client refuses them.
+	/// `--udp-bind` and `--public-addr` configure the server's shared socket, so a `--webrtc-connect` client refuses them.
 	#[test]
 	fn webrtc_socket_flags_require_listen() {
 		for verb in ["import", "export"] {
 			let url = "http://127.0.0.1:8443/live";
 			for flag in [["--public-addr", "1.2.3.4:5"], ["--udp-bind", "0.0.0.0:0"]] {
 				assert!(
-					Invocation::try_parse_from(["moq", verb, "webrtc", "--connect", url, flag[0], flag[1]]).is_err(),
-					"{verb} webrtc --connect {}",
+					Invocation::try_parse_from(["moq", verb, "webrtc", "--webrtc-connect", url, flag[0], flag[1]])
+						.is_err(),
+					"{verb} webrtc --webrtc-connect {}",
 					flag[0]
 				);
 			}
@@ -2030,13 +2024,13 @@ mod tests {
 					"moq",
 					verb,
 					"webrtc",
-					"--listen",
+					"--webrtc-listen",
 					"127.0.0.1:8443",
 					"--public-addr",
 					"1.2.3.4:5"
 				])
 				.is_ok(),
-				"{verb} webrtc --listen --public-addr"
+				"{verb} webrtc --webrtc-listen --public-addr"
 			);
 		}
 	}
@@ -2044,8 +2038,8 @@ mod tests {
 	/// `import srt` takes the same `--program` as `import ts`; `export srt` has no program to pick.
 	#[test]
 	fn import_srt_takes_a_program() {
-		let cli =
-			Invocation::try_parse_from(["moq", "import", "srt", "--listen", "[::]:9000", "--program", "all"]).unwrap();
+		let cli = Invocation::try_parse_from(["moq", "import", "srt", "--srt-listen", "[::]:9000", "--program", "all"])
+			.unwrap();
 		let Command::Import(import) = &cli.stages[0] else {
 			panic!("an import stage");
 		};
@@ -2056,7 +2050,8 @@ mod tests {
 		assert!(args.endpoint.listen.is_some());
 
 		assert!(
-			Invocation::try_parse_from(["moq", "export", "srt", "--listen", "[::]:9000", "--program", "2"]).is_err()
+			Invocation::try_parse_from(["moq", "export", "srt", "--srt-listen", "[::]:9000", "--program", "2"])
+				.is_err()
 		);
 	}
 
@@ -2067,7 +2062,7 @@ mod tests {
 			"moq",
 			"export",
 			"srt",
-			"--listen",
+			"--srt-listen",
 			"[::]:9000",
 			"--follow",
 			"10s",
@@ -2083,7 +2078,7 @@ mod tests {
 		assert_eq!(Duration::from(args.follow), Duration::from_secs(10));
 		assert!(args.stitch);
 		assert!(
-			Invocation::try_parse_from(["moq", "import", "srt", "--listen", "[::]:9000", "--stitch"]).is_err(),
+			Invocation::try_parse_from(["moq", "import", "srt", "--srt-listen", "[::]:9000", "--stitch"]).is_err(),
 			"an ingest has nothing to follow"
 		);
 	}
@@ -2373,14 +2368,14 @@ mod tests {
 			"--broadcast",
 			"cam1.hang",
 			"rtmp",
-			"--listen",
+			"--rtmp-listen",
 			"0.0.0.0:1935",
 			"--",
 			"import",
 			"--broadcast",
 			"cam2.hang",
 			"rtmp",
-			"--listen",
+			"--rtmp-listen",
 			"0.0.0.0:1936",
 			"--",
 			"export",
@@ -2555,14 +2550,14 @@ mod tests {
 			"--broadcast",
 			"a.hang",
 			"rtmp",
-			"--listen",
+			"--rtmp-listen",
 			"127.0.0.1:1935",
 			"--",
 			"import",
 			"--broadcast",
 			"b.hang",
 			"srt",
-			"--listen",
+			"--srt-listen",
 			"127.0.0.1:9000",
 		])
 		.unwrap();
@@ -2608,9 +2603,16 @@ mod tests {
 		};
 		assert_eq!(import.max_age, Some(Duration::from_secs(5).into()));
 
-		let cli =
-			Invocation::try_parse_from(["moq", "import", "--max-age", "5s", "rtmp", "--listen", "127.0.0.1:1935"])
-				.unwrap();
+		let cli = Invocation::try_parse_from([
+			"moq",
+			"import",
+			"--max-age",
+			"5s",
+			"rtmp",
+			"--rtmp-listen",
+			"127.0.0.1:1935",
+		])
+		.unwrap();
 		let Command::Import(import) = &cli.stages[0] else {
 			panic!("expected import")
 		};
@@ -2634,9 +2636,9 @@ mod tests {
 	}
 
 	/// A publisher's freshness bound is `--max-age` on `import`; a subscriber's staleness budget is
-	/// `--max-delay` for immediate exports and `--delay` for buffered exports.
+	/// `--delay` on every export.
 	#[test]
-	fn export_staleness_is_max_delay_and_import_freshness_is_max_age() {
+	fn export_staleness_is_delay_and_import_freshness_is_max_age() {
 		let export = |args: &[&str]| {
 			let mut argv = vec!["moq", "export", "--broadcast", "b"];
 			argv.extend_from_slice(args);
@@ -2652,15 +2654,15 @@ mod tests {
 
 		for format in ["fmp4", "h264", "h265"] {
 			assert_eq!(stdout(&[format]), Duration::from_millis(500), "{format}");
-			assert_eq!(
-				stdout(&[format, "--max-delay", "2s"]),
-				Duration::from_secs(2),
-				"{format}"
+			assert_eq!(stdout(&[format, "--delay", "2s"]), Duration::from_secs(2), "{format}");
+			assert!(
+				export(&[format, "--max-delay", "2s"]).is_err(),
+				"{format} spells it --delay"
 			);
 			let Err(err) = export(&[format, "--max-age", "2s"]) else {
 				panic!("{format}: --max-age must not start a run");
 			};
-			assert!(err.to_string().contains("--max-age -> --max-delay"), "{format}: {err}");
+			assert!(err.to_string().contains("--max-age -> --delay"), "{format}: {err}");
 		}
 
 		for format in ["flv", "mkv"] {
@@ -2680,7 +2682,7 @@ mod tests {
 		assert_eq!(stdout(&["ts", "--delay", "2s"]), Duration::from_secs(2));
 		assert!(export(&["ts", "--max-delay", "2s"]).is_err(), "ts spells it --delay");
 
-		let rtmp = |flag: &str| export(&["rtmp", "--connect", "rtmp://example.com/live/key", flag, "2s"]);
+		let rtmp = |flag: &str| export(&["rtmp", "--rtmp-connect", "rtmp://example.com/live/key", flag, "2s"]);
 		let cli = rtmp("--delay").unwrap();
 		let Command::Export(export_rtmp) = &cli.stages[0] else {
 			panic!("expected export")
@@ -2726,7 +2728,7 @@ mod tests {
 				"room",
 				verb,
 				"rtc",
-				"--listen",
+				"--webrtc-listen",
 				"127.0.0.1:8443",
 			];
 			let Err(err) = Invocation::try_parse_from(argv) else {

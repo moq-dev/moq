@@ -13,14 +13,14 @@ RTMP (HEVC, AV1, VP9, Opus, AC-3, E-AC-3, multitrack) work in each direction.
 ```bash
 # Accept an OBS push and publish it to a relay.
 # In OBS: server rtmp://host:1935/live, any stream key.
-moq --connect https://relay.example.com/anon --broadcast live.hang import rtmp --listen '[::]:1935'
+moq --rtmp-connect https://relay.example.com/anon --broadcast live.hang import rtmp --rtmp-listen '[::]:1935'
 
 # Serve the broadcast to RTMP players
-moq --connect https://relay.example.com/anon --broadcast live.hang export rtmp --listen '[::]:1935'
+moq --connect https://relay.example.com/anon --broadcast live.hang export rtmp --rtmp-listen '[::]:1935'
 ffplay rtmp://localhost:1935/live
 
 # Restream to Twitch
-moq --connect https://relay.example.com/anon --broadcast live.hang export rtmp --connect 'rtmp://live.twitch.tv/app/<key>'
+moq --connect https://relay.example.com/anon --broadcast live.hang export rtmp --rtmp-connect 'rtmp://live.twitch.tv/app/<key>'
 ```
 
 A listener bridges exactly one `--broadcast` and ignores the RTMP app and
@@ -53,10 +53,10 @@ highest bitrate) in a codec it advertised, and one audio rendition, the highest
 bitrate (then sample rate, then channels) in a codec it advertised. A push
 carries the best of each.
 
-Implemented in pure Rust (no librtmp). `--connect` dials `rtmp://` or
+Implemented in pure Rust (no librtmp). `--rtmp-connect` dials `rtmp://` or
 `rtmps://` (port 443 by default, trusting the system's root certificates), and
 advertises a `tcUrl` of the URL's scheme, host, port, and app, never the stream
-key. `--listen` speaks plaintext `rtmp://` only; the library adds RTMPS on the
+key. `--rtmp-listen` speaks plaintext `rtmp://` only; the library adds RTMPS on the
 same port when the embedder supplies a TLS config, and can refuse plaintext
 there. FLAC enhanced-audio payloads are dropped because the FLV import does not
 map them. MP3 works in both legacy and enhanced audio tags.
