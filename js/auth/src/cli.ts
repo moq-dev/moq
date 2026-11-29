@@ -3,10 +3,10 @@
 import {
 	closeSync,
 	constants,
-	existsSync,
 	fchmodSync,
 	fstatSync,
 	ftruncateSync,
+	lstatSync,
 	openSync,
 	readFileSync,
 	unlinkSync,
@@ -66,7 +66,8 @@ program
 
 			// Both halves in one place would leave the signing key where the public one is
 			// published. Each file is created, then the two are compared by identity, which
-			// catches every alias of one file (a symlink, a hard link, a case-folded name).
+			// catches every alias of one file (a symlink, a hard link, a case-folded name, or
+			// stdout redirected into the other file).
 			const outputs: Output[] = [];
 			try {
 				const pub = options.public !== undefined ? create(options.public, false) : undefined;
@@ -75,7 +76,7 @@ program
 				outputs.push(out);
 				if (pub && same(pub, out)) {
 					if (pub.created) unlinkSync(options.public);
-					throw new Error("--out and --public name the same destination; give each key its own");
+					throw new Error("--out and --public name the same destination; give each key its own file");
 				}
 
 				// The public key goes first, so a failed write never replaces the signing key.
@@ -181,16 +182,18 @@ interface Output {
 /** Open `path` for a key, or stdout for `-`, without writing anything yet. */
 function create(path: string, secret: boolean): Output {
 	if (path === "-") return { created: false, secret };
-	const created = !existsSync(path);
+	// Without following a symlink, so a refusal never removes one the operator made.
+	const created = lstatSync(path, { throwIfNoEntry: false }) === undefined;
 	const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT, secret ? 0o600 : 0o666);
 	return { fd, created, secret };
 }
 
-/** Whether both are stdout, or both are one file however it was named. */
+/** Whether both are stdout, or both are one file however it was named, stdout included. */
 function same(a: Output, b: Output): boolean {
-	if (a.fd === undefined || b.fd === undefined) return a.fd === b.fd;
-	// Bigints, since a Windows file index can exceed a double's precision.
-	const [x, y] = [fstatSync(a.fd, { bigint: true }), fstatSync(b.fd, { bigint: true })];
+	if (a.fd === undefined && b.fd === undefined) return true;
+	// Bigints, since a Windows file index can exceed a double's precision. Descriptor 1 is
+	// stdout, borrowed rather than opened, so nothing closes it.
+	const [x, y] = [fstatSync(a.fd ?? 1, { bigint: true }), fstatSync(b.fd ?? 1, { bigint: true })];
 	return x.dev === y.dev && x.ino === y.ino;
 }
 

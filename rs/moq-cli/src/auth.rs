@@ -69,14 +69,15 @@ impl Args {
 
 				// Both halves in one place would leave the signing key where the public one is
 				// published. Each file is created, then the two are compared by identity, which
-				// catches every alias of one file (a symlink, a hard link, a case-folded name).
+				// catches every alias of one file (a symlink, a hard link, a case-folded name, or
+				// stdout redirected into the other file).
 				// The public key is derived first, so a symmetric key fails without leaving a file.
 				let public = named(public_dir, public)
-					.map(|path| anyhow::Ok((key.public()?, Output::create(&path)?, path)))
+					.map(|path| anyhow::Ok((key.public()?, Output::create(&path, false)?, path)))
 					.transpose()?;
-				let output = Output::create(&private)?;
+				let output = Output::create(&private, true)?;
 				if let Some((_, public, path)) = &public
-					&& public.is(&output)
+					&& public.is(&output)?
 				{
 					if public.created {
 						std::fs::remove_file(path)?;
@@ -829,18 +830,29 @@ struct Output {
 }
 
 impl Output {
-	fn create(path: &std::path::Path) -> anyhow::Result<Self> {
+	/// Open `path` for a key, or stdout for `-`, creating a missing file owner-only when `secret`.
+	fn create(path: &std::path::Path, secret: bool) -> anyhow::Result<Self> {
 		if is_dash(path) {
 			return Ok(Self {
 				handle: None,
 				created: false,
 			});
 		}
-		let created = !path.try_exists()?;
-		let file = std::fs::OpenOptions::new()
-			.write(true)
-			.create(true)
-			.truncate(false)
+		// Without following a symlink, so a refusal never removes one the operator made.
+		let created = std::fs::symlink_metadata(path).is_err();
+		let mut options = std::fs::OpenOptions::new();
+		options.write(true).create(true).truncate(false);
+		// Owner-only from the start: chmod before the write would not revoke a descriptor another
+		// user opened in between.
+		#[cfg(unix)]
+		if secret {
+			use std::os::unix::fs::OpenOptionsExt;
+			options.mode(0o600);
+		}
+		// Windows has no mode bits; the file inherits the directory's ACL.
+		#[cfg(not(unix))]
+		let _ = secret;
+		let file = options
 			.open(path)
 			.with_context(|| format!("failed to create {}", path.display()))?;
 		Ok(Self {
@@ -849,9 +861,13 @@ impl Output {
 		})
 	}
 
-	/// Whether both are stdout, or both are one file however it was named.
-	fn is(&self, other: &Self) -> bool {
-		self.handle == other.handle
+	/// Whether both are stdout, or both are one file however it was named, stdout included.
+	fn is(&self, other: &Self) -> anyhow::Result<bool> {
+		Ok(match (&self.handle, &other.handle) {
+			(None, None) => true,
+			(Some(a), Some(b)) => a == b,
+			(Some(file), None) | (None, Some(file)) => *file == same_file::Handle::stdout()?,
+		})
 	}
 }
 
@@ -1437,15 +1453,23 @@ link = "none"
 			],
 			vec!["--out-dir".to_string(), path(""), "--public-dir".to_string(), path("")],
 		];
-		// The same new file through a symlinked directory.
+		// The same new file through a symlinked directory, and through a dangling symlink whose
+		// target the refusal creates but whose link it keeps, since the operator made it.
 		#[cfg(unix)]
 		{
 			std::os::unix::fs::symlink(dir.path(), path("alias")).unwrap();
+			std::os::unix::fs::symlink(path("target.jwk"), path("dangling.jwk")).unwrap();
 			cases.push(vec![
 				"--out".to_string(),
 				file.clone(),
 				"--public".to_string(),
 				path("alias/key.jwk"),
+			]);
+			cases.push(vec![
+				"--out".to_string(),
+				path("target.jwk"),
+				"--public".to_string(),
+				path("dangling.jwk"),
 			]);
 		}
 		// The same new file under a case-folded name, where the filesystem folds case.
@@ -1467,11 +1491,33 @@ link = "none"
 		let mut written: Vec<_> = std::fs::read_dir(dir.path())
 			.unwrap()
 			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
-			.filter(|name| name != "alias")
+			.filter(|name| !["alias", "dangling.jwk", "target.jwk"].contains(&name.as_str()))
 			.collect();
 		written.sort();
 		assert_eq!(written, ["link.jwk", "linked.jwk"], "a file was left behind");
 		assert_eq!(std::fs::read_to_string(&linked).unwrap(), "", "a key was written");
+		#[cfg(unix)]
+		{
+			assert!(std::fs::symlink_metadata(path("dangling.jwk")).unwrap().is_symlink());
+			assert_eq!(
+				std::fs::read_to_string(path("target.jwk")).unwrap(),
+				"",
+				"a key was written"
+			);
+		}
+	}
+
+	// chmod after creating would not revoke a descriptor another user opened in between.
+	#[cfg(unix)]
+	#[test]
+	fn a_secret_output_is_created_owner_only() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("key.jwk");
+		let _output = Output::create(&path, true).unwrap();
+		let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+		assert_eq!(mode, 0o600);
 	}
 
 	#[tokio::test]

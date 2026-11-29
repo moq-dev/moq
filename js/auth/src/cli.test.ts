@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	chmodSync,
+	closeSync,
 	existsSync,
 	linkSync,
+	lstatSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
@@ -167,9 +170,15 @@ describe("output", () => {
 			["--out", shared, "--public", join(dir, ".", "shared.jwk")],
 			["--out", linked, "--public", join(dir, "link.jwk")],
 		];
+		// The same new file through a symlinked directory, and through a dangling symlink whose
+		// target the refusal creates but whose link it keeps, since the operator made it.
+		const dangling = join(dir, "dangling.jwk");
+		const target = join(dir, "target.jwk");
 		if (process.platform !== "win32") {
 			symlinkSync(dir, alias);
+			symlinkSync(target, dangling);
 			cases.push(["--out", shared, "--public", join(alias, "shared.jwk")]);
+			cases.push(["--out", target, "--public", dangling]);
 		}
 		// The same new file under a case-folded name, where the filesystem folds case.
 		if (existsSync(join(dir, "LINKED.JWK"))) cases.push(["--out", join(dir, "Shared.jwk"), "--public", shared]);
@@ -178,9 +187,24 @@ describe("output", () => {
 			expect(both.exitCode, args.join(" ")).not.toBe(0);
 			expect(both.stderr.toString()).toContain("same destination");
 		}
-		const left = readdirSync(dir).filter((name) => name !== "alias");
-		expect(left.sort()).toEqual(["key.jwk", "link.jwk", "linked.jwk"]);
+		// Stdout, where the private key goes by default, redirected into the public key's file.
+		const redirected = join(dir, "redirected.jwk");
+		const fd = openSync(redirected, "w");
+		const into = Bun.spawnSync(["bun", CLI, "generate", "--algorithm", "ES256", "--public", redirected], {
+			stdout: fd,
+		});
+		closeSync(fd);
+		expect(into.exitCode).not.toBe(0);
+		expect(into.stderr.toString()).toContain("same destination");
+		expect(readFileSync(redirected, "utf-8")).toBe("");
+
+		const left = readdirSync(dir).filter((name) => !["alias", "dangling.jwk", "target.jwk"].includes(name));
+		expect(left.sort()).toEqual(["key.jwk", "link.jwk", "linked.jwk", "redirected.jwk"]);
 		expect(readFileSync(linked, "utf-8")).toBe("");
+		if (process.platform !== "win32") {
+			expect(lstatSync(dangling).isSymbolicLink()).toBe(true);
+			expect(readFileSync(target, "utf-8")).toBe("");
+		}
 		const symmetric = Bun.spawnSync(["bun", CLI, "generate", "--out", key, "--public", join(dir, "public.jwk")]);
 		expect(symmetric.exitCode).not.toBe(0);
 	});
