@@ -954,7 +954,7 @@ impl Misses {
 		// groups no subscription feeds, which no start the feed resolves to delivers, so an
 		// upstream range waiting past the live edge holds back none of them.
 		let unresolved = match (&state.start, &state.fed) {
-			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed.clone()),
+			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
 			(super::FeedStart::Pending(_), _) => return asks,
 			_ => None,
 		};
@@ -978,8 +978,15 @@ impl Misses {
 			self.awaited = awaited.clone();
 		}
 		let mut target = move |span: RangeInclusive<u64>| {
+			let fed = *span.start()..span.end().saturating_add(1);
 			let mut set = target(span);
-			for run in awaited.iter().chain(unresolved.iter().flat_map(RangeSet::iter)) {
+			for run in awaited.iter() {
+				set.remove(run.start..=run.end - 1);
+			}
+			for run in unresolved
+				.into_iter()
+				.flat_map(|unresolved| unresolved.overlapping(&fed))
+			{
 				set.remove(run.start..=run.end - 1);
 			}
 			set

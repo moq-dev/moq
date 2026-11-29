@@ -7043,7 +7043,7 @@ impl Producer {
 			inner: Inner::Plain(Cursor::new(self.state.consume(), subscription, None)),
 			// A producer-side (in-process) subscribe is not egress: stay untagged.
 			stats: stats::Scope::default(),
-			_stats_sub: stats::Subscription::default(),
+			stats_sub: Some(stats::Subscription::default()),
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -8399,6 +8399,11 @@ impl Consumer {
 	pub fn subscribe(&self, subscription: impl Into<Option<Subscription>>) -> kio::Pending<Subscribing> {
 		let (state, subscription) = self.resolve(Some(&subscription.into().unwrap_or_default()));
 		let subscription = subscription.expect("a subscription was requested");
+		// A read naming every group it reads, as a lite-07 peer's fetch, counts as the fetch a
+		// FETCH would, as it is requested, rather than as a subscription or viewer.
+		if subscription.read().fetches() {
+			self.stats.fetch();
+		}
 
 		kio::Pending::new(Subscribing {
 			name: self.name.clone(),
@@ -9270,22 +9275,16 @@ impl Subscribing {
 			),
 			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone(), self.front())),
 		};
-		// A read naming every group it reads, as a lite-07 peer's fetch, counts as the fetch a
-		// FETCH would rather than as a subscription or viewer, whatever it changes to later.
-		let stats_sub = match self.subscription.read().fetches() {
-			true => {
-				self.stats.fetch();
-				stats::Subscription::default()
-			}
-			false => self.stats.subscribe(),
-		};
+		// A fetch counted as one when it was requested, and counts as a subscription and viewer
+		// only once a change makes it live (see `Subscriber::joined`).
+		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
 			info,
 			inner,
 			stats: self.stats.clone(),
-			_stats_sub: stats_sub,
+			stats_sub,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -9664,8 +9663,9 @@ pub struct Subscriber {
 	// (no-op) for an untagged track.
 	stats: stats::Scope,
 	// The subscription guard: bumps `subscriptions` (and the egress viewer refcount)
-	// while held, closing them on drop. Empty (no-op) for an untagged track.
-	_stats_sub: stats::Subscription,
+	// while held, closing them on drop. Empty (no-op) for an untagged track, and none
+	// while the subscriber is a fetch, which counted in `fetches` instead.
+	stats_sub: Option<stats::Subscription>,
 	largest: Reported,
 	/// Whether a read past a bounded window's end parks rather than ending: a wire
 	/// publisher's, whose peer would read the end of its stream as the track's.
@@ -15192,6 +15192,8 @@ impl Subscriber {
 			false => channel.restate(subscription)?,
 		}
 		channel.stamp(since)?;
+		let fetches = channel.read().fetches();
+		self.joined(fetches);
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
@@ -15203,6 +15205,14 @@ impl Subscriber {
 		// Retire the gaps the ranges left behind now, not on the next read.
 		self.settle_record(None);
 		Ok(())
+	}
+
+	/// Count a fetch a change made live as a subscription and viewer from now on, its fetch
+	/// still counted.
+	fn joined(&mut self, fetches: bool) {
+		if !fetches && self.stats_sub.is_none() {
+			self.stats_sub = Some(self.stats.subscribe());
+		}
 	}
 
 	/// Apply `edit` to this subscriber's preferences, costing the ranges it names: only the
@@ -15227,6 +15237,8 @@ impl Subscriber {
 		};
 		channel.edit(edit)?;
 		channel.stamp(since)?;
+		let fetches = channel.read().fetches();
+		self.joined(fetches);
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
@@ -41964,5 +41976,69 @@ mod test {
 			"after dropping 10, skipped 11..20 finishes immediately"
 		);
 		assert!(dynamic.requested_fill().now_or_never().is_none());
+	}
+
+	/// A read naming every group it reads, as a lite-07 peer's fetch, counts once in `fetches`
+	/// as it is requested, even one its track then refuses, and as a subscription and viewer
+	/// too once a change makes it live.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
+		let registry = stats::Registry::new(stats::Config::new());
+		let scope = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(crate::Path::from_static("")))
+			.egress(crate::Path::from_static("room"));
+		// Fetches, subscriptions opened, and viewers opened.
+		let counts = || {
+			(registry.snapshot().traffic().into_iter())
+				.filter(|(_, role, _)| *role == stats::Role::Publisher)
+				.fold((0, 0, 0), |(fetches, subscriptions, viewers), (_, _, traffic)| {
+					(
+						fetches + traffic.fetches,
+						subscriptions + traffic.subscriptions_started,
+						viewers + traffic.broadcasts_started,
+					)
+				})
+		};
+		let fetch = || Subscription {
+			history: true,
+			placed: [(0, 0)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(0),
+				end: Some(0),
+				..Default::default()
+			}])
+		};
+
+		let request = Request::new(Arc::new(broadcast::Info::default()), "missing");
+		let refused = request.consume().with_stats(scope.clone()).subscribe(fetch());
+		request.reject(Error::NotFound);
+		assert!(refused.await.is_err());
+		assert_eq!(counts(), (1, 0, 0), "a refused fetch still counts");
+
+		let producer = track_producer("test", Info::timed());
+		producer
+			.create_group(Timestamp::ZERO, b"0".as_ref())
+			.unwrap()
+			.finish()
+			.unwrap();
+		let mut subscriber = producer.consume().with_stats(scope).subscribe(fetch()).await.unwrap();
+		assert_eq!(counts(), (2, 0, 0));
+		subscriber
+			.edit(Edit {
+				retire: Vec::new(),
+				add: vec![(
+					1,
+					Range {
+						start: Start::Time(1),
+						end: None,
+						..Default::default()
+					},
+				)],
+				placed: BTreeMap::new(),
+			})
+			.unwrap();
+		assert_eq!(counts(), (2, 1, 1), "made live, it counts as a viewer too");
 	}
 }
