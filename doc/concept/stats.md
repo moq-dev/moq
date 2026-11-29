@@ -418,7 +418,7 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
 | `announced_bytes` | The broadcast name's length, summed over each announce and unannounce. Not part of `bytes`. |
 | `broadcasts_started` / `broadcasts_ended` | On egress (`publisher`), a session's first subscription to the broadcast and its last one closing. Started minus ended is the viewer count. Ingress (`subscriber`) leaves both at zero: it does not count viewers. |
 | `subscriptions_started` / `subscriptions_ended` | Track subscriptions opened and closed. |
-| `fetches` | One-shot group fetches requested, including ones that found nothing. Their payload counts in `bytes`, `frames`, and `groups`. |
+| `fetches` | Group fetches requested, including ones that found nothing: a `FETCH`, or a `moq-lite-07-wip` subscription naming every group it reads, which counts in neither `subscriptions_started` nor the viewer count. Their payload counts in `bytes`, `frames`, and `groups`. |
 | `bytes` / `frames` / `groups` | Payload delivered. `bytes` includes datagram payloads. |
 | `datagrams` | Datagrams of datagram tracks delivered. A datagram belongs to no group, so it counts in neither `groups` nor `frames`. |
 | `inflated` | Bytes inflated from compressed groups for plain readers, counted once per group however many share the copy. Not part of `bytes`, which counts payload as stored or sent. |

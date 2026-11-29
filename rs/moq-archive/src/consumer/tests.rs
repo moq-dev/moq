@@ -516,6 +516,66 @@ async fn a_growing_archive_is_followed() {
 	assert_eq!(next(&mut c).await.unwrap(), (0, expected(false, 0, 0..1)));
 }
 
+/// A fetch past the newest group a growing archive stored waits for the recording to reach it
+/// rather than finding it not found. One the recording passes over, or ends before, is then not
+/// found.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_past_a_growing_archive_waits_for_its_group() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
+
+	let (broadcast, _run) = serve(&archive.store).await;
+	let fetching = |sequence| {
+		let broadcast = broadcast.clone();
+		tokio::spawn(async move { fetch(&broadcast, "video", sequence).await })
+	};
+	let (next, passed, ended) = (fetching(1), fetching(2), fetching(4));
+	sleep(3 * REFRESH).await;
+	assert!(
+		!next.is_finished() && !passed.is_finished() && !ended.is_finished(),
+		"each waits for the recording"
+	);
+
+	// Group 3 closes group 1, and the recording never stored group 2.
+	archive.object("video", 0, vec![frames(true, 1, 0..2)]).await;
+	archive.object("video", 0, vec![frames(true, 3, 0..1)]).await;
+	assert_eq!(next.await.unwrap().unwrap(), expected(true, 1, 0..2));
+	not_found(passed.await.unwrap());
+	sleep(3 * REFRESH).await;
+	assert!(!ended.is_finished(), "group 4 still waits for the recording");
+
+	// The recording ends past group 4 without storing it.
+	archive.end("video", End::Finish(At { group: 6, frame: 0 })).await;
+	archive.complete().await;
+	not_found(ended.await.unwrap());
+}
+
+/// Retention pruning a growing archive's newest object before the reader lists again leaves a
+/// fetch past it waiting for the recording, rather than reading the pruned object as the
+/// group's absence.
+#[tokio::test(start_paused = true)]
+async fn a_fetch_past_a_pruned_newest_object_waits_for_its_group() {
+	let archive = Archive::new();
+	archive.track("video", 0, true).await;
+	archive.object("video", 0, vec![frames(true, 0, 0..1)]).await;
+
+	let broadcast = broadcast::Info::new().produce();
+	let (_indexes, _run) = open(&archive.store, &broadcast, Config::default().with_cache(0)).await;
+	archive.prune("video", 0).await;
+	let fetching = {
+		let broadcast = broadcast.clone();
+		tokio::spawn(async move { fetch(&broadcast, "video", 1).await })
+	};
+	sleep(3 * REFRESH).await;
+	assert!(!fetching.is_finished(), "group 1 waits for the recording");
+
+	// Group 2 closes group 1.
+	archive.object("video", 0, vec![frames(true, 1, 0..1)]).await;
+	archive.object("video", 0, vec![frames(true, 2, 0..1)]).await;
+	assert_eq!(fetching.await.unwrap().unwrap(), expected(true, 1, 0..1));
+}
+
 /// Without markers, an archive whose producer stopped stays live.
 #[tokio::test(start_paused = true)]
 async fn an_archive_without_markers_stays_open() {

@@ -767,14 +767,18 @@ async fn fetch(rung: &Rung, fill: &moq_net::track::FillGroups, sequence: u64, li
 	// A reader's time start asks for the group containing the time, which may start below it, as
 	// far down as the fill's floor. The key alone names no group there, so the source places it.
 	let time = fill.is_time_start() && sequence == fill.start().group && fill.floor() < sequence;
+	// A key past the source's newest group waits for the source to produce it.
+	let newest = track.clone().poll_largest(&kio::Waiter::noop());
+	let ahead = matches!(newest, std::task::Poll::Ready(Some(largest)) if sequence > largest.group);
 	let mut retire = rung.retire.clone();
 	let located = tokio::select! {
 		biased;
 		_ = fill.unwanted(sequence) => return abandon(sequence),
 		located = locate(&track, fill, sequence, time) => located,
-		// Placing a time waits on the source's next group while it holds none, which a retired
-		// rung's drain can't. Nothing says the source lacks it, so it is refused, not dropped.
-		() = retire.fired(), if time => {
+		// Placing a time waits on the source's next group while it holds none, and a key past its
+		// newest group on the source producing it, which a retired rung's drain can't. Nothing
+		// says the source lacks it, so it is refused, not dropped.
+		() = retire.fired(), if time || ahead => {
 			refuse(moq_net::Error::Cancel);
 			return Ok(());
 		}
@@ -1612,6 +1616,112 @@ mod tests {
 			.expect("the fill is done")
 			.unwrap()
 			.unwrap();
+		drop(video);
+	}
+
+	/// A fetch of a key past the source's newest group waits for the source to produce it, but a
+	/// retired rung's drain can't: the fetch is refused, not named lost, and the drain finishes.
+	#[tokio::test(start_paused = true)]
+	async fn a_retired_fill_refuses_a_group_past_the_source_edge() {
+		let (rung, source, retire) = idle_rung();
+		let video = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		// The source's handler leaves a group it has yet to produce unanswered, as a recording does.
+		let source_fills = video.requests();
+		video
+			.append_group(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
+			.unwrap()
+			.finish()
+			.unwrap();
+
+		let output = moq_net::broadcast::Info::default().produce();
+		let track = output
+			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let fills = track.requests();
+		let consumer = track.consume();
+		let fetching = tokio::spawn(async move { consumer.fetch_group(1, None).await.map(drop) });
+		let fill = fills.requested_fill().await.unwrap();
+		assert_eq!((fill.start().group, fill.end()), (1, 2));
+
+		let (drainer, draining) = Retire::channel();
+		let mut tasks = tokio::task::JoinSet::new();
+		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+		let asked = source_fills.requested_fill().await.unwrap();
+		assert_eq!(asked.start().group, 1);
+		let wait = std::time::Duration::from_secs(5);
+		assert!(
+			kio::clock::timeout(wait, tasks.join_next()).await.is_err(),
+			"the fill waits for the source's group"
+		);
+
+		retire.send(true).unwrap();
+		drainer.send(true).unwrap();
+		kio::clock::timeout(wait, tasks.join_next())
+			.await
+			.expect("the drain finishes")
+			.unwrap()
+			.unwrap();
+		let fetched = kio::clock::timeout(wait, fetching)
+			.await
+			.expect("the fetch is answered")
+			.unwrap();
+		assert!(
+			matches!(fetched, Err(moq_net::Error::Cancel)),
+			"refused, not lost: {fetched:?}"
+		);
+		drop((asked, video));
+	}
+
+	/// With the source's edge unknown, a retired rung's drain keeps waiting on a fetch's source
+	/// group only while a reader still wants it: once the viewer leaves, the lookup ends, the
+	/// source's fill is withdrawn, and the drain finishes.
+	#[tokio::test(start_paused = true)]
+	async fn a_retired_fill_waiting_on_an_unknown_source_edge_ends_once_its_reader_leaves() {
+		let (rung, source, retire) = idle_rung();
+		// The source holds nothing yet, so its edge is unknown, and its handler leaves a group it
+		// has yet to produce unanswered.
+		let video = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let source_fills = video.requests();
+
+		let output = moq_net::broadcast::Info::default().produce();
+		let track = output
+			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let fills = track.requests();
+		let consumer = track.consume();
+		let fetching = tokio::spawn(async move { consumer.fetch_group(25, None).await.map(drop) });
+		let fill = fills.requested_fill().await.unwrap();
+		assert_eq!((fill.start().group, fill.end()), (25, 26));
+
+		let (drainer, draining) = Retire::channel();
+		let mut tasks = tokio::task::JoinSet::new();
+		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+		let mut asked = source_fills.requested_fill().await.unwrap();
+		assert_eq!(asked.start().group, 25);
+
+		retire.send(true).unwrap();
+		drainer.send(true).unwrap();
+		let wait = std::time::Duration::from_secs(60);
+		assert!(
+			kio::clock::timeout(wait, tasks.join_next()).await.is_err(),
+			"the drain waits for the source's group while the viewer wants it"
+		);
+
+		fetching.abort();
+		assert!(fetching.await.unwrap_err().is_cancelled());
+		kio::clock::timeout(wait, tasks.join_next())
+			.await
+			.expect("the drain finishes once the viewer leaves")
+			.unwrap()
+			.unwrap();
+		let withdrawn = async { while asked.wanted_changed().await.is_some() {} };
+		kio::clock::timeout(wait, withdrawn)
+			.await
+			.expect("the source's fill is withdrawn");
 		drop(video);
 	}
 

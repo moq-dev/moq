@@ -28,10 +28,6 @@ Guidance:
 
 Public API: none expected. Wire: none unless a counterexample requires a `lite-07` fix before freeze.
 
-## Required
-
-- [Route every lite-07 SUBSCRIBE through TrackRun and check expiry while restaging](/quest/m2/lite07-single-subscribe-engine.md) - unifies the lite-07 subscribe engine before checking its accounting invariants
-
 ## Related
 
 - [Prove core implicit invariants and retire Rust TLA+ models](/quest/m4/formal-invariants/README.md) - covers the remaining core pillars and retires Rust `.tla` specs after 0.22.0

@@ -188,6 +188,64 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 	.expect("timed out");
 }
 
+/// An origin with no fill handler answers a fetch of a group it skipped below its newest one
+/// as not found, as a lite-06 FETCH of it is, rather than wait on a group its producer moved
+/// past. A group past the newest one waits until it is written.
+#[kio::test]
+async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
+	kio::clock::timeout(TIMEOUT, async {
+		let publisher = origin(1, None);
+		let broadcast = publisher
+			.route("bcast", moq_net::origin::RouteOptions::default())
+			.unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track(
+				"video",
+				Info::default().with_timescale(Timescale::MILLI).with_max_age(None),
+			)
+			.unwrap();
+		broadcast.announce().unwrap();
+		let write = |key: u64| {
+			let group = track
+				.create_group(Timestamp::from_millis(key).unwrap(), format!("{key}").into_bytes())
+				.unwrap();
+			group.finish().unwrap();
+		};
+		write(4);
+
+		let viewer = origin(2, None);
+		let mut options = MockConnectOptions::new(LITE07.parse::<Version>().unwrap());
+		options.server_publish = Some(publisher.consume());
+		options.client_subscribe = Some(viewer.clone());
+		let pair = connect_mock(options).await;
+		let remote = viewer
+			.consume()
+			.follow("bcast", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+
+		let skipped = remote.track("video").unwrap().fetch_group(3, None).await;
+		assert!(skipped.is_err(), "group 3 was skipped");
+
+		let ahead = remote.clone();
+		let fetching = kio::clock::sim::spawn(async move { ahead.track("video").unwrap().fetch_group(6, None).await });
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!fetching.is_finished(), "group 6 may still be written");
+		write(6);
+		let mut fetched = fetching.await.unwrap().unwrap();
+		let frame = fetched.read_frame().await.unwrap().expect("group 6 frame");
+		assert_eq!(frame.payload.as_ref(), b"6");
+
+		drop((fetched, pair, broadcast, publisher, viewer));
+	})
+	.await
+	.expect("timed out");
+}
+
 /// Cancelling a pending one-shot SUBSCRIBE + immediate FIN sends STOP_SENDING and cancels
 /// the publisher's fill request promptly.
 #[kio::test]
@@ -393,10 +451,11 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 }
 
 /// Through a relay with a live subscription at group 66, fetching unproduced group 67 via
-/// one-shot SUBSCRIBE reaches the publisher's fill handler (exact Position never falls back
-/// to group 66 on the relay's resume copy).
+/// one-shot SUBSCRIBE waits for the publisher to produce it, as the relay's live subscription
+/// covers it, rather than reach the fill handler (exact Position never falls back to group 66
+/// on the relay's resume copy).
 #[kio::test]
-async fn relay_exact_position_fetch_past_live_edge_reaches_fill_handler() {
+async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 	kio::clock::timeout(TIMEOUT, async {
 		let publisher = origin(1, Some(cache::Pool::unbounded()));
 		let broadcast = publisher
@@ -407,7 +466,6 @@ async fn relay_exact_position_fetch_past_live_edge_reaches_fill_handler() {
 			.create_track("value", Info::default().with_max_age(None))
 			.unwrap();
 		broadcast.announce().unwrap();
-		let requests = track.requests();
 
 		let g66 = track.create_group(Timestamp::unscaled(66), b"66".as_slice()).unwrap();
 		g66.finish().unwrap();
@@ -450,24 +508,18 @@ async fn relay_exact_position_fetch_past_live_edge_reaches_fill_handler() {
 		let g = live.recv_group().await.unwrap().expect("group 66");
 		assert_eq!(g.start, 66);
 
-		let serve = kio::clock::sim::spawn(async move {
-			while let Ok(fill) = requests.requested_fill().await {
-				if fill.start().group == 67 {
-					assert_eq!(fill.end(), 68);
-					if let Some(mut g67) = fill.accept(67, None).unwrap() {
-						g67.write_frame(Timestamp::unscaled(67), b"67".as_slice()).unwrap();
-						g67.finish().unwrap();
-					}
-					break;
-				}
-			}
-		});
+		let track_name = remote.track("value").unwrap();
+		let fetching = kio::clock::sim::spawn(async move { track_name.fetch_group(67, None).await });
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert!(!fetching.is_finished(), "nothing answers a group not produced yet");
 
-		let mut fetched = remote.track("value").unwrap().fetch_group(67, None).await.unwrap();
+		let g67 = track.create_group(Timestamp::unscaled(67), b"67".as_slice()).unwrap();
+		g67.finish().unwrap();
+
+		let mut fetched = fetching.await.unwrap().unwrap();
 		assert_eq!(fetched.start, 67);
 		let f = fetched.read_frame().await.unwrap().expect("frame 67");
 		assert_eq!(f.payload.as_ref(), b"67");
-		serve.await.unwrap();
 		assert_eq!(count_bidi(&upstream.client_transport, FETCH), 0);
 		assert_eq!(count_bidi(&downstream.client_transport, FETCH), 0);
 

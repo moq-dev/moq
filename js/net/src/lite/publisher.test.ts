@@ -6147,8 +6147,10 @@ test("a lite-07 request naming a node is served here", async () => {
 
 // Lite-07: Position matches exact group (including 0), never falling back to an earlier group's
 // span; a Position End frame slice closes the Group Stream with bare FIN (no GROUP_END) and the
-// Subscribe Stream cleanly on one-shot SUBSCRIBE + immediate FIN.
-test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame slice without GROUP_END", async () => {
+// Subscribe Stream cleanly on SUBSCRIBE + FIN, whether the FIN shares the SUBSCRIBE's packet or
+// follows it, and a Position past the live edge waits for its group. Mirrors the Rust
+// `position_zero_and_exact_group_match`.
+test("lite-07 bounded SUBSCRIBE Position matches exact group and closes frame slice without GROUP_END", async () => {
 	const version = Version.DRAFT_07;
 	const pair = createMockTransportPair(ALPN_07_WIP);
 	const origin = new OriginProducer();
@@ -6159,6 +6161,9 @@ test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame s
 		g0.writeFrame({ payload: new TextEncoder().encode(`f${i}`), timestamp: Timestamp.fromMillis(i * 100) });
 	}
 	g0.finishAt(1000n);
+	// Appended, so the keys between it and group 0 were never produced.
+	const g1 = track.appendGroup(textFrame("g1", Timestamp.fromMillis(1000)));
+	g1.finishAt(2000n);
 
 	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
 	const serveBidi = (async () => {
@@ -6205,8 +6210,10 @@ test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame s
 
 	const oneShot = async (
 		id: bigint,
-		start: { absolute: bigint; frame: number },
-		end: { absolute: bigint; frame: number },
+		start: { absolute: bigint; frame: number } | { time: bigint },
+		end: { absolute: bigint; frame: number } | { time: bigint },
+		delayed = false,
+		more: { start: { time: bigint }; end: { time: bigint } }[] = [],
 	) => {
 		const s = await Stream.open(pair.client, { version });
 		const msg = new Subscribe({
@@ -6216,7 +6223,7 @@ test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame s
 			priority: 0,
 			order: "ascending",
 			maxDelay: null,
-			ranges: [{ start, end }],
+			ranges: [{ start, end }, ...more],
 		});
 		const bytes = await Writer.collect(version, async (w) => {
 			await w.u53(2);
@@ -6224,6 +6231,8 @@ test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame s
 		});
 		// The write may yield to the budget first, so close only once the transport took it.
 		await s.writer.write(bytes);
+		// A delayed FIN lands once the publisher is already serving the SUBSCRIBE.
+		if (delayed) for (let i = 0; i < 5; i++) await yieldNow();
 		s.writer.close();
 		const responses = [];
 		for (;;) {
@@ -6270,64 +6279,367 @@ test("lite-07 one-shot SUBSCRIBE Position matches exact group and closes frame s
 		expect(exactEndResponses.some((r) => "start" in r && r.start.start === 0n)).toBe(true);
 		expect(exactEndResponses.some((r) => "drop" in r)).toBe(false);
 
-		// 4) Delayed subscriber FIN (arriving after SUBSCRIBE, as on WebTransport/QUIC when
-		// write and close land in separate STREAM frames) still hands off to one-shot fetch
-		// and triggers the track's fill handler.
+		// 4) A FIN arriving after the SUBSCRIBE, as when the write and close land in separate STREAM
+		// frames, gets the same responses as one in the SUBSCRIBE's packet.
+		const sameGroup = readGroup();
+		const same = await oneShot(5n, { absolute: 1000n, frame: 0 }, { absolute: 1001n, frame: 0 });
+		expect((await sameGroup).frames).toEqual(["g1"]);
+		const lateGroup = readGroup();
+		const late = await oneShot(6n, { absolute: 1000n, frame: 0 }, { absolute: 1001n, frame: 0 }, true);
+		expect((await lateGroup).frames).toEqual(["g1"]);
+		expect(late).toEqual(same);
+
+		// 5) A Position past the live edge waits for its group, served once written live.
+		const pastGroup = readGroup();
+		const past = oneShot(7n, { absolute: 2000n, frame: 0 }, { absolute: 2001n, frame: 0 }, true);
+		for (let i = 0; i < 5; i++) await yieldNow();
+		const g2 = track.createGroup(textFrame("live", Timestamp.fromMillis(2000)));
+		g2.finishAt(3000n);
+		const live = await pastGroup;
+		expect(live.header.key).toBe(2000n);
+		expect(live.frames).toEqual(["live"]);
+		expect(live.sawGroupEnd).toBe(true);
+		const pastResponses = await past;
+		expect(pastResponses.some((r) => "start" in r && r.start.start === 2000n)).toBe(true);
+		expect(pastResponses.some((r) => "drop" in r)).toBe(false);
+
+		// 6) With a fill handler open, the track's own publisher asks it for a Position past the
+		// live edge at once rather than wait. Mirrors the Rust `TrackState::fills_fetches`.
 		const requests = track.requests();
+		const asked: bigint[] = [];
 		const servingFill = (async () => {
 			const fill = await requests.requestedFill();
-			if (!fill) throw new Error("expected fill for group 2000");
-			expect(fill.start).toBe(2000n);
-			expect(fill.end).toBe(2001n);
-			const group = fill.accept(2000n);
+			if (!fill) throw new Error("expected a fill for group 3000");
+			asked.push(fill.start);
+			expect(fill.start).toBe(3000n);
+			expect(fill.end).toBe(3001n);
+			const group = fill.accept(3000n);
 			if (group) {
 				group.writeFrame({
-					payload: new TextEncoder().encode("late-fin"),
-					timestamp: Timestamp.fromMillis(2000),
+					payload: new TextEncoder().encode("filled"),
+					timestamp: Timestamp.fromMillis(3000),
 				});
-				group.finishAt(3000n);
+				group.finishAt(4000n);
 			}
 			fill.close();
 		})();
 		try {
-			const delayedGroup = readGroup();
+			const filledGroup = readGroup();
+			const filledResponses = await oneShot(
+				8n,
+				{ absolute: 3000n, frame: 0 },
+				{ absolute: 3001n, frame: 0 },
+				true,
+			);
+			const filled = await filledGroup;
+			expect(filled.header.key).toBe(3000n);
+			expect(filled.frames).toEqual(["filled"]);
+			expect(filledResponses.some((r) => "start" in r && r.start.start === 3000n)).toBe(true);
+			await servingFill;
+
+			// 7) A bounded range from a time names no group, so it is no fetch: past the live edge it
+			// waits for live production even with the fill handler open, as in Rust.
+			const timedGroup = readGroup();
+			const timed = oneShot(9n, { time: 5000n }, { time: 5000n }, true);
+			const stray = requests.requestedFill().then((fill) => {
+				if (fill) asked.push(fill.start);
+				fill?.close();
+			});
+			for (let i = 0; i < 5; i++) await yieldNow();
+			const g5 = track.createGroup(textFrame("timed", Timestamp.fromMillis(5000)));
+			g5.finishAt(6000n);
+			expect((await timedGroup).frames).toEqual(["timed"]);
+			await timed;
+			// The time start's own lookup may ask for a group below it; nothing asks for the group itself.
+			expect(asked).not.toContain(5000n);
+			requests.close();
+			await stray;
+		} finally {
+			requests.close();
+		}
+
+		const more = track.requests();
+		const askedMore: bigint[] = [];
+		const servingMore = (async () => {
+			for (let fill = await more.requestedFill(); fill; fill = await more.requestedFill()) {
+				askedMore.push(fill.start);
+				if (fill.start === 8000n) {
+					const group = fill.accept(8000n);
+					group?.writeFrame({
+						payload: new TextEncoder().encode("filled8"),
+						timestamp: Timestamp.fromMillis(8000),
+					});
+					group?.finishAt(9000n);
+				}
+				fill.close();
+			}
+		})();
+		try {
+			// 8) An empty range beside a Position leaves the request a fetch, which the handler answers.
+			const emptyGroup = readGroup();
+			await oneShot(10n, { absolute: 8000n, frame: 0 }, { absolute: 8001n, frame: 0 }, true, [
+				{ start: { time: 3000n }, end: { time: 2000n } },
+			]);
+			expect((await emptyGroup).frames).toEqual(["filled8"]);
+
+			// 9) A time start pinned to the group it resolved to by a priority-only update is still no
+			// fetch: a group past the live edge waits for live production.
 			const s = await Stream.open(pair.client, { version });
 			const msg = new Subscribe({
-				id: 3n,
+				id: 11n,
 				broadcast: Path.from("room"),
 				track: "video",
 				priority: 0,
 				order: "ascending",
 				maxDelay: null,
-				ranges: [{ start: { absolute: 2000n, frame: 0 }, end: { absolute: 2001n, frame: 0 } }],
+				ranges: [{ start: { time: 8000n }, end: { absolute: 10500n, frame: 0 } }],
 			});
-			const bytes = await Writer.collect(version, async (w) => {
-				await w.u53(2);
-				await msg.encode(w, version);
-			});
-			await s.writer.write(bytes);
-			// Yield so the publisher enters #runTrack before the FIN frame lands.
+			await s.writer.write(
+				await Writer.collect(version, async (w) => {
+					await w.u53(2);
+					await msg.encode(w, version);
+				}),
+			);
+			expect((await readGroup()).header.key).toBe(8000n);
+			await new SubscribeUpdate({ priority: 1, ranges: [] }).encode(s.writer, version);
 			for (let i = 0; i < 5; i++) await yieldNow();
+			const pinnedGroup = readGroup();
+			// Nothing asked for the groups past the edge before one is written.
+			expect(askedMore).toEqual([8000n]);
+			const g10 = track.createGroup(textFrame("live10", Timestamp.fromMillis(10000)));
+			g10.finishAt(10500n);
+			const pinned = await pinnedGroup;
+			expect(pinned.header.key).toBe(10000n);
+			expect(pinned.frames).toEqual(["live10"]);
 			s.writer.close();
-			const delayedResponses = [];
-			for (;;) {
-				const resp = await decodeSubscribeResponseMaybe(s.reader, version);
-				if (!resp) break;
-				delayedResponses.push(resp);
-			}
-			const delayed = await delayedGroup;
-			expect(delayed.header.key).toBe(2000n);
-			expect(delayed.frames).toEqual(["late-fin"]);
-			expect(delayed.sawGroupEnd).toBe(true);
-			expect(delayedResponses.some((r) => "start" in r && r.start.start === 2000n)).toBe(true);
-			await servingFill;
+			while (await decodeSubscribeResponseMaybe(s.reader, version)) {}
 		} finally {
-			requests.close();
+			more.close();
+			await servingMore;
 		}
 	} finally {
 		pair.client.close();
 		pair.server.close();
 		await serveBidi;
+		publisher.close();
+		route.broadcast.close();
+		origin.close();
+	}
+});
+
+test("lite-07 origin with no fill handler finds a fetched group it skipped not found", async () => {
+	// Mirrors the Rust `remove_fetch::an_origin_fetch_of_a_skipped_group_is_not_found`: a FETCH of
+	// the group is not found, so a bounded SUBSCRIBE of it is too, rather than wait on a group the
+	// producer moved past.
+	const version = Version.DRAFT_07;
+	const pair = createMockTransportPair(ALPN_07_WIP);
+	const origin = new OriginProducer();
+	const route = origin.route(Path.from("room"));
+	const track = defined(route.broadcast.createTrack("value", { maxAge: null }));
+	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
+	const serveBidi = (async () => {
+		const reader = pair.server.incomingBidirectionalStreams.getReader();
+		try {
+			for (;;) {
+				const next = await reader.read();
+				if (next.done) break;
+				const s = new Stream({ readable: next.value.readable, writable: next.value.writable, version });
+				if ((await s.reader.u53()) === 2)
+					void publisher.runSubscribe(await Subscribe.decode(s.reader, version), s);
+			}
+		} catch {}
+	})();
+	// The keys of the group streams that arrive.
+	const served: bigint[] = [];
+	const serveUni = (async () => {
+		const reader = pair.client.incomingUnidirectionalStreams.getReader();
+		try {
+			for (let next = await reader.read(); !next.done; next = await reader.read()) {
+				const r = new Reader(next.value, undefined, version);
+				await r.u53();
+				served.push((await GroupMessage.decode(r, version)).key);
+			}
+		} catch {}
+	})();
+	// A one-shot bounded SUBSCRIBE of group `key`, from its frame 1, once sent: its responses resolve
+	// once its stream ends.
+	const fetch = async (id: bigint, key: bigint) => {
+		const s = await Stream.open(pair.client, { version });
+		const msg = new Subscribe({
+			id,
+			broadcast: Path.from("room"),
+			track: "value",
+			priority: 0,
+			order: "ascending",
+			maxDelay: null,
+			ranges: [{ start: { absolute: key, frame: 1 }, end: { absolute: key + 1n, frame: 0 } }],
+		});
+		await s.writer.write(
+			await Writer.collect(version, async (w) => {
+				await w.u53(2);
+				await msg.encode(w, version);
+			}),
+		);
+		s.writer.close();
+		const responses = (async () => {
+			const responses = [];
+			for (let resp = await decodeSubscribeResponseMaybe(s.reader, version); resp; ) {
+				responses.push(resp);
+				resp = await decodeSubscribeResponseMaybe(s.reader, version);
+			}
+			return responses;
+		})();
+		return { responses };
+	};
+	const write = (key: bigint) => {
+		const group = track.createGroup(textFrame(`${key}`, Timestamp.unscaled(key)));
+		group.writeFrame({ payload: new TextEncoder().encode(`${key}b`), timestamp: Timestamp.unscaled(key) });
+		group.finish();
+	};
+	try {
+		// 1) Asked before any group exists, group 3 may still be written, so it waits until group 4 is.
+		const skipped = await fetch(0n, 3n);
+		for (let i = 0; i < 5; i++) await yieldNow();
+		write(4n);
+		const drop = (await skipped.responses).find((resp) => "drop" in resp);
+		expect(drop && "drop" in drop ? [drop.drop.start, drop.drop.end, drop.drop.error] : undefined).toEqual([
+			3n,
+			4n,
+			StreamCode.NotFound,
+		]);
+
+		// 2) A fill asked and still unanswered when the last handler closes brings its group to a later
+		// fetch too.
+		const requests = track.requests();
+		const first = await fetch(1n, 2n);
+		const fill = defined(await requests.requestedFill());
+		requests.close();
+		const second = await fetch(2n, 2n);
+		for (let i = 0; i < 5; i++) await yieldNow();
+		const filling = defined(fill.accept(2n));
+		filling.writeFrame({ payload: new TextEncoder().encode("2"), timestamp: Timestamp.unscaled(2n) });
+		filling.writeFrame({ payload: new TextEncoder().encode("2b"), timestamp: Timestamp.unscaled(2n) });
+		filling.finish();
+		fill.close();
+		for (const responses of [await first.responses, await second.responses]) {
+			expect(responses.some((resp) => "drop" in resp)).toBe(false);
+		}
+		expect(served.filter((key) => key === 2n)).toEqual([2n, 2n]);
+	} finally {
+		pair.client.close();
+		pair.server.close();
+		await serveBidi;
+		await serveUni;
+		publisher.close();
+		route.broadcast.close();
+		origin.close();
+	}
+});
+
+test("lite-07 origin counts a fetch of the history it holds as no demand", async () => {
+	// Mirrors the Rust `Preferences::register`: a fetch of what the track already holds reads the cache
+	// alone, so a publisher gating work on `Demand.wanted`, such as an idle encoder, never sees it. One
+	// past the newest group waits for live production, which it then asks for.
+	const version = Version.DRAFT_07;
+	const pair = createMockTransportPair(ALPN_07_WIP);
+	const origin = new OriginProducer();
+	const route = origin.route(Path.from("room"));
+	const track = defined(route.broadcast.createTrack("value", { maxAge: null }));
+	const write = (key: bigint) => {
+		const group = track.createGroup(textFrame(`${key}`, Timestamp.unscaled(key)));
+		group.finish();
+	};
+	write(0n);
+	write(1n);
+	const wanted: boolean[] = [];
+	const watching = track.demand().wanted.subscribe((value) => wanted.push(value));
+	const live: boolean[] = [];
+	const watchingLive = track.subscription.subscribe((value) => live.push(value !== undefined));
+	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
+	const serveBidi = (async () => {
+		const reader = pair.server.incomingBidirectionalStreams.getReader();
+		try {
+			for (;;) {
+				const next = await reader.read();
+				if (next.done) break;
+				const s = new Stream({ readable: next.value.readable, writable: next.value.writable, version });
+				if ((await s.reader.u53()) === 2)
+					void publisher.runSubscribe(await Subscribe.decode(s.reader, version), s);
+			}
+		} catch {}
+	})();
+	// The keys of the group streams that arrive.
+	const served: bigint[] = [];
+	const serveUni = (async () => {
+		const reader = pair.client.incomingUnidirectionalStreams.getReader();
+		try {
+			for (let next = await reader.read(); !next.done; next = await reader.read()) {
+				const r = new Reader(next.value, undefined, version);
+				await r.u53();
+				served.push((await GroupMessage.decode(r, version)).key);
+			}
+		} catch {}
+	})();
+	// A bounded SUBSCRIBE + FIN of group `key`, whose responses resolve once its stream ends, sending
+	// `updates` before the FIN.
+	const fetch = async (id: bigint, key: bigint, updates: SubscribeUpdate[] = []) => {
+		const s = await Stream.open(pair.client, { version });
+		const msg = new Subscribe({
+			id,
+			broadcast: Path.from("room"),
+			track: "value",
+			priority: 0,
+			order: "ascending",
+			maxDelay: null,
+			ranges: [{ start: { absolute: key, frame: 0 }, end: { absolute: key + 1n, frame: 0 } }],
+		});
+		await s.writer.write(
+			await Writer.collect(version, async (w) => {
+				await w.u53(2);
+				await msg.encode(w, version);
+			}),
+		);
+		for (const update of updates) {
+			await update.encode(s.writer, version);
+			for (let i = 0; i < 5; i++) await yieldNow();
+		}
+		s.writer.close();
+		const responses = [];
+		for (let resp = await decodeSubscribeResponseMaybe(s.reader, version); resp; ) {
+			responses.push(resp);
+			resp = await decodeSubscribeResponseMaybe(s.reader, version);
+		}
+		return responses;
+	};
+	try {
+		// 1) Group 0, and group 1, the newest, held whole: served from the cache, never demand, nor
+		// once an update editing no range comes before the FIN.
+		const unedited = new SubscribeUpdate({ priority: 0, ranges: [] });
+		for (const [id, key, updates] of [
+			[0n, 0n, []],
+			[1n, 1n, [unedited]],
+		] as const) {
+			expect((await fetch(id, key, [...updates])).some((resp) => "drop" in resp)).toBe(false);
+		}
+		for (let i = 0; i < 5; i++) await yieldNow();
+		expect(served).toEqual([0n, 1n]);
+		expect(wanted).not.toContain(true);
+		expect(live).not.toContain(true);
+
+		// 2) Group 2, past the newest, waits for live production, and asks for it.
+		const past = fetch(2n, 2n);
+		for (let i = 0; i < 5; i++) await yieldNow();
+		expect(track.demand().wanted.peek()).toBe(true);
+		write(2n);
+		expect((await past).some((resp) => "drop" in resp)).toBe(false);
+		expect(served).toEqual([0n, 1n, 2n]);
+	} finally {
+		watching();
+		watchingLive();
+		pair.client.close();
+		pair.server.close();
+		await serveBidi;
+		await serveUni;
 		publisher.close();
 		route.broadcast.close();
 		origin.close();

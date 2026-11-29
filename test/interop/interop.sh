@@ -2477,7 +2477,7 @@ run_replacement_case() {
     # Judged by its printed marker, as run_native is: the addon can crash during Bun's exit
     # teardown after every assertion has passed.
     harness_wait "$HARNESS_PID" || true
-    if grep -qx 'replacement automatic=64 immediate=2 resumed=2 missing-group-fetch=2' "$LOGS/$name.log"; then
+    if grep -qx 'replacement automatic=64 immediate=2 resumed=2 past-edge-fetch=2' "$LOGS/$name.log"; then
         echo "  PASS  track replacement $runtime ($transport)"
         record pass "${cell[@]}" seconds=$((SECONDS - started))
     else
