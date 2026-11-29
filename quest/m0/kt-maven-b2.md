@@ -34,6 +34,10 @@ Decided 2026-11-29 (maintainer, `/quest-plan`):
   cadence, whose only reason was Central's limits).
 - ✅ Keep shipping the Android x86_64 ABI (rejected: dropping it, which only
   served Central's size limit).
+- ✅ ffi-size no longer gates the cut, so it belongs in m3 (rejected: keeping
+  it in m2). [moq-dev/moq#9900](https://github.com/moq-dev/moq/pull/9900)
+  claims it and deletes it on landing; if that PR hasn't landed by the cut,
+  release its claim and `quest mv` it to `quest/m3/`.
 
 Guidance, the implementer's to settle:
 
@@ -46,9 +50,16 @@ Guidance, the implementer's to settle:
   Android variants, and the wrapper) into a local Maven directory, then upload
   that bundle: every artifact file first, every `maven-metadata.xml` last. A
   version counts as published only once every publication's metadata lists
-  it. A retry uploads the same staged bundle: a file already present must
-  match its checksum or the run fails, and nothing is replaced. A version
-  that every metadata file already lists is refused. Give CI a B2
+  it. Artifact files (jars, AARs, POMs, `.module`, signatures, checksums) are
+  immutable: a retry uploads the same staged bundle, and a file already
+  present must match its checksum or the run fails. `maven-metadata.xml` is
+  the one file rewritten, by merging the new version into the existing list,
+  never dropping one. A version that every metadata file already lists is
+  refused.
+- The `dev.moq:moq` wrapper is versioned by hand, so most `moq-ffi` tags
+  carry a wrapper version that's already published. Publish the wrapper only
+  when its version is new, and skip it otherwise; an existing version with
+  different bytes fails the run. Give CI a B2
   application key scoped to the bucket that can write but not delete. Keep
   the GPG signatures and checksums Gradle writes, since the signing key
   already exists.
@@ -74,4 +85,4 @@ repository line; say so in the PR's Impact.
 
 ## Related
 
-- [Shrink moq-ffi's native libraries](/quest/m2/ffi-size.md) - smaller downloads; with this quest it no longer needs to fit a publishing limit, and [moq-dev/moq#9900](https://github.com/moq-dev/moq/pull/9900) finishes it before the cut
+- [Shrink moq-ffi's native libraries](/quest/m2/ffi-size.md) - smaller downloads; no longer a cut gate, since this quest removes the publishing limit it served
