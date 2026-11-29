@@ -582,10 +582,14 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			// Distinct, spread-apart timestamps so a round-tripped value is unambiguous.
-			encoder.encode_all(&gray_frame(i)).unwrap().into_iter().for_each(&mut decode);
+			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
+				decode(encoded);
+			}
 		}
 		// A pipelined encoder (MediaCodec) still holds the last frames.
-		encoder.flush_all().unwrap().into_iter().for_each(&mut decode);
+		for encoded in encoder.flush_all().unwrap() {
+			decode(encoded);
+		}
 		decoded.extend(decoder.flush_all().unwrap());
 
 		assert!(!decoded.is_empty(), "decoder produced no frames");
@@ -1273,13 +1277,21 @@ mod tests {
 	)]
 	#[test]
 	fn auto_prefers_hardware_over_openh264() {
-		let hardware = if cfg!(target_os = "android") { "mediacodec" } else { "videotoolbox" };
+		let hardware = if cfg!(target_os = "android") {
+			"mediacodec"
+		} else {
+			"videotoolbox"
+		};
 		// The fallback opens here, so passing it over below is selection's choice.
 		assert_eq!(h264_software_encoder(gray_size()).name(), "openh264");
 
 		let size = gray_size();
-		let encoder = Encoder::new(&EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap()))
-			.expect("an automatic encoder");
+		let encoder = Encoder::new(&EncodeConfig::new(
+			size.width,
+			size.height,
+			crate::FrameRate::new(30, 1).unwrap(),
+		))
+		.expect("an automatic encoder");
 		assert_eq!(encoder.name(), hardware);
 		let decoder = backend::open(&Codec::H264.into(), &super::Config::new()).expect("an automatic decoder");
 		round_trip(encoder, decoder, hardware);
