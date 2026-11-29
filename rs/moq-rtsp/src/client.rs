@@ -2253,7 +2253,10 @@ mod tests {
 		let track = broadcast.unique_track(".aac", catalog.track_info(hang::catalog::PRIORITY.audio));
 		let config = aac::config(fake::AAC_CONFIG).unwrap();
 		let mut stream = Stream {
-			track: Track::Aac(Box::new(aac::Import::new(track, catalog.reserve(), config).unwrap())),
+			track: Track::Aac {
+				import: Box::new(aac::Import::new(track, catalog.reserve(), config).unwrap()),
+				join: moq_mux::container::Join::default(),
+			},
 			last: None,
 			started: false,
 			held: None,
