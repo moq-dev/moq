@@ -387,7 +387,10 @@ impl<S: ObjectStore> Track<S> {
 		let store = self.shared.store.inner();
 		for (path, bytes) in std::mem::take(&mut self.puts) {
 			let payload = PutPayload::from(bytes.clone());
-			match store.put_opts(&path, payload, self.shared.config.put_mode().into()).await {
+			match store
+				.put_opts(&path, payload, self.shared.config.put_mode().into())
+				.await
+			{
 				Ok(_) => {}
 				// Written already, by an earlier attempt that failed to report success. Only a
 				// create collides, so an exclusive producer never reads here.

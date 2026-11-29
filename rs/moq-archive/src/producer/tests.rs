@@ -912,7 +912,11 @@ async fn a_failed_put_fails_the_recording() {
 async fn a_failed_resume_listing_writes_nothing() {
 	let store = store();
 	store
-		.put_info("video", &Info::new(0, Some(1000)).unwrap(), object_store::PutMode::Create)
+		.put_info(
+			"video",
+			&Info::new(0, Some(1000)).unwrap(),
+			object_store::PutMode::Create,
+		)
 		.await
 		.unwrap();
 	store.inner().fail_lists();
@@ -993,12 +997,20 @@ async fn an_exclusive_producer_records_and_resumes_without_conditional_create() 
 	sleep(SECOND).await;
 	task.abort();
 	assert!(task.await.unwrap_err().is_cancelled());
-	assert_eq!(keys(&store).await, ["video/.info".to_string(), format!("video/{}", key(0, 0))]);
+	assert_eq!(
+		keys(&store).await,
+		["video/.info".to_string(), format!("video/{}", key(0, 0))]
+	);
 
 	// A member a newer writer added survives the resume.
 	let info = br#"{"version":2,"priority":0,"timescale":1000,"added":true}"#;
 	let info_path = object_store::path::Path::from("rec/video/.info");
-	store.inner().fork().put(&info_path, info.to_vec().into()).await.unwrap();
+	store
+		.inner()
+		.fork()
+		.put(&info_path, info.to_vec().into())
+		.await
+		.unwrap();
 
 	group(&video, 1, &[(1000, "b")]);
 	let task = spawn(&store, &broadcast, config);

@@ -7,8 +7,8 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-	CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions,
-	PutMode, PutOptions, PutPayload, PutResult,
+	CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+	PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
 /// One call made against a [`Mock`].

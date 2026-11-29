@@ -145,14 +145,18 @@ mod tests {
 			.await
 			.unwrap();
 		assert!(matches!(
-			store.put_info("video", &Info::new(1, Some(1_000)).unwrap(), PutMode::Create).await,
+			store
+				.put_info("video", &Info::new(1, Some(1_000)).unwrap(), PutMode::Create)
+				.await,
 			Err(Error::Priority {
 				existing: 0,
 				intended: 1
 			})
 		));
 		assert!(matches!(
-			store.put_info("video", &Info::new(0, Some(2_000)).unwrap(), PutMode::Create).await,
+			store
+				.put_info("video", &Info::new(0, Some(2_000)).unwrap(), PutMode::Create)
+				.await,
 			Err(Error::TimescaleMismatch {
 				existing: Some(1000),
 				intended: Some(2000)

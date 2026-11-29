@@ -229,6 +229,7 @@ async fn recordings_are_byte_identical_on_every_backend() {
 			.any(|request| request.uri.path().contains("chat%252Ejson")),
 		"a percent-encoded key survives URL encoding"
 	);
+	drop(requests);
 
 	let limited = Server::new(true).await;
 	record(&limited.store, Config::default().with_exclusive(true)).await;
