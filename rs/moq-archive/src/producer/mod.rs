@@ -9,7 +9,8 @@
 //! what it writes.
 //!
 //! A producer started under a prefix that already holds objects resumes each track at the frame
-//! after its last stored one, and one under a prefix holding `.end` records nothing.
+//! after its last stored one, and one under a prefix holding `.end` records nothing. It learns
+//! what the prefix holds by listing it, and reads only listed keys.
 //!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Consumer) -> moq_archive::Result<()> {
@@ -39,7 +40,7 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt, StreamExt};
 use moq_net::broadcast::{Listed, TracksEvent};
 use moq_net::{StreamError, broadcast};
-use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutPayload};
 
 use crate::layout::{self, End};
 use crate::path::push;
@@ -59,6 +60,14 @@ pub struct Config {
 	pub flush: Duration,
 	/// Prune old objects (a DVR), or keep everything when `None` (an archive).
 	pub dvr: Option<Dvr>,
+	/// The host guarantees this producer is the prefix's only writer, so `.info` and objects are
+	/// written with plain overwriting PUTs instead of create-only ones.
+	///
+	/// For stores without conditional create, such as Backblaze B2, which refuses
+	/// `If-None-Match: *`. The promise covers every other process, including an earlier run on the
+	/// same prefix, which must have fully stopped: a second writer is then not detected as
+	/// [`Error::Conflict`], and may silently replace objects. Off by default.
+	pub exclusive: bool,
 }
 
 impl Default for Config {
@@ -67,6 +76,7 @@ impl Default for Config {
 			duration: Duration::from_secs(2),
 			flush: Duration::from_secs(4),
 			dvr: None,
+			exclusive: false,
 		}
 	}
 }
@@ -88,6 +98,20 @@ impl Config {
 	pub fn with_dvr(mut self, dvr: impl Into<Option<Dvr>>) -> Self {
 		self.dvr = dvr.into();
 		self
+	}
+
+	/// Set [`exclusive`](Self::exclusive).
+	pub fn with_exclusive(mut self, exclusive: bool) -> Self {
+		self.exclusive = exclusive;
+		self
+	}
+
+	/// How `.info` and objects are written.
+	fn put_mode(&self) -> PutMode {
+		match self.exclusive {
+			true => PutMode::Overwrite,
+			false => PutMode::Create,
+		}
 	}
 }
 

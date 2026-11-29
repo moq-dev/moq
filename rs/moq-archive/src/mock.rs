@@ -8,7 +8,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
 	CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMultipartOptions,
-	PutOptions, PutPayload, PutResult,
+	PutMode, PutOptions, PutPayload, PutResult,
 };
 
 /// One call made against a [`Mock`].
@@ -43,6 +43,11 @@ struct State {
 	unordered: bool,
 	/// PUTs whose path contains any of these wait until [`Mock::release`].
 	holds: Vec<String>,
+	/// Create-only PUTs are not implemented, as on a store without conditional writes.
+	no_create: bool,
+	/// GETs of a missing key are refused rather than reported Not Found, as under a key scoped to
+	/// a prefix.
+	deny_missing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +136,16 @@ impl Mock {
 
 	pub fn unordered(&self) -> &Self {
 		self.state().unordered = true;
+		self
+	}
+
+	pub fn no_create(&self) -> &Self {
+		self.state().no_create = true;
+		self
+	}
+
+	pub fn deny_missing(&self) -> &Self {
+		self.state().deny_missing = true;
 		self
 	}
 
@@ -230,6 +245,9 @@ impl ObjectStore for Mock {
 		if self.state().fail_puts.iter().any(|p| location.as_ref().contains(p)) {
 			return Err(unsupported("put"));
 		}
+		if self.state().no_create && matches!(opts.mode, PutMode::Create) {
+			return Err(unsupported("conditional put"));
+		}
 		self.wait_held(location).await;
 		self.inner.put_opts(location, payload, opts).await
 	}
@@ -265,7 +283,12 @@ impl ObjectStore for Mock {
 				source: "outage".into(),
 			});
 		}
-		self.inner.get_opts(location, options).await
+		match self.inner.get_opts(location, options).await {
+			Err(object_store::Error::NotFound { path, source }) if self.state().deny_missing => {
+				Err(object_store::Error::PermissionDenied { path, source })
+			}
+			got => got,
+		}
 	}
 
 	fn delete_stream(

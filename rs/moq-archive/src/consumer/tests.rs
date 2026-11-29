@@ -4,7 +4,7 @@ use bytes::Bytes;
 use kio::clock::{sleep, timeout};
 use moq_net::track::{Order, Position, Subscription};
 use moq_net::{Timescale, Timestamp, broadcast, group, track};
-use object_store::ObjectStoreExt;
+use object_store::{ObjectStoreExt, PutMode};
 use tokio::task::JoinHandle;
 
 use super::*;
@@ -29,7 +29,7 @@ impl Archive {
 	/// A timed track, timescale 1000, or an untimed one.
 	async fn track(&self, track: &str, priority: i8, timed: bool) {
 		let info = Info::new(priority, timed.then_some(1000)).unwrap();
-		self.store.put_info(track, &info).await.unwrap();
+		self.store.put_info(track, &info, PutMode::Create).await.unwrap();
 	}
 
 	/// Store one object whose first entry starts at `frame_start`.

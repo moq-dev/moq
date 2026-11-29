@@ -75,6 +75,14 @@ Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting
 long groups between frames when needed. Groups, frame positions, timestamps,
 and payloads survive storage.
+The recorder writes `.info` and data objects create-only (`If-None-Match: *`
+on S3), so a second recorder on the same prefix fails instead of replacing
+what the first stored.
+A store without conditional create, such as Backblaze B2, refuses those writes:
+there, a host that guarantees each prefix has only one recorder at a time sets
+`producer::Config::exclusive`, which writes with plain PUTs and gives up that
+detection. The recorder learns what a prefix holds by listing it, so a store
+that refuses a missing key's GET instead of reporting it missing works too.
 With DVR pruning enabled, old superseded objects are deleted after the retention
 window and grace; the newest object of each track stays. Pruning runs only while
 the recorder runs: once a recording completes or its recorder stops, objects not
