@@ -15195,22 +15195,54 @@ impl Subscriber {
 	}
 
 	/// The newest group: fetched once [`Self::poll_largest`] names it, so one already evicted
-	/// is retrieved from upstream, or read off this subscription when the copy serving it
-	/// answers live subscriptions alone and can't be fetched from. `None` when the track ends
-	/// before any group. Keep this subscriber while reading the group, which carries no demand
-	/// of its own: dropped, the feed may end before the group's last frames arrive.
+	/// is retrieved from upstream, or, when the copy serving it answers live subscriptions alone
+	/// and can't be fetched from, the highest group this subscription has ready, whatever its
+	/// order. `None` when the track ends before any group. Keep this subscriber while reading
+	/// the group, which carries no demand of its own: dropped, the feed may end before the
+	/// group's last frames arrive.
 	#[cfg(feature = "async")]
 	pub async fn newest_group(&mut self) -> Result<Option<group::Consumer>> {
-		// Judged by the copy serving now, not this subscription's info: a front that switched
-		// routes keeps the info of the copy it first served.
+		if self.serving_live_only() {
+			return self.newest_received().await;
+		}
+		let Some(largest) = kio::wait(|waiter| self.poll_largest(waiter)).await else {
+			return Ok(None);
+		};
+		// A Live Only copy failed over to while waiting can name the largest; it refuses a fetch.
+		if self.serving_live_only() {
+			return self.newest_received().await;
+		}
 		let track = self.consume().with_stats(self.stats.clone());
-		if track.peek_info().map_or(self.info.legacy, |info| info.legacy) {
-			return kio::wait(|waiter| self.poll_recv_group(waiter)).await;
-		}
-		match kio::wait(|waiter| self.poll_largest(waiter)).await {
-			Some(largest) => track.fetch_group(largest.group, None).await.map(Some),
-			None => Ok(None),
-		}
+		track.fetch_group(largest.group, None).await.map(Some)
+	}
+
+	/// Whether the copy serving now answers live subscriptions alone. Judged by that copy, not
+	/// this subscription's info: a front that switched routes keeps the info of the copy it
+	/// first served.
+	#[cfg(feature = "async")]
+	fn serving_live_only(&self) -> bool {
+		self.consume().peek_info().map_or(self.info.legacy, |info| info.legacy)
+	}
+
+	/// The highest group this subscription has ready, waiting for one when none is.
+	#[cfg(feature = "async")]
+	async fn newest_received(&mut self) -> Result<Option<group::Consumer>> {
+		let mut newest: Option<group::Consumer> = None;
+		kio::wait(|waiter| {
+			loop {
+				match self.poll_recv_group(waiter) {
+					Poll::Ready(Ok(Some(group))) => {
+						if newest.as_ref().is_none_or(|newest| group.start > newest.start) {
+							newest = Some(group);
+						}
+					}
+					Poll::Ready(Ok(None)) => return Poll::Ready(Ok(newest.take())),
+					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+					Poll::Pending => return newest.take().map_or(Poll::Pending, |newest| Poll::Ready(Ok(Some(newest)))),
+				}
+			}
+		})
+		.await
 	}
 
 	/// Whether `position`, the largest, ended there: its group finished or closed, or its

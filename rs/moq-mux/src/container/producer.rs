@@ -693,8 +693,8 @@ where
 	/// This is the publisher-side counterpart to the consumer's max delay, and the one
 	/// knob here that genuinely *adds* delay. A batch's oldest frame reaches the transport
 	/// as late as the batch's span, so the catalog advertises that span as `jitter`. A group a
-	/// keyframe closes ends only once the next group's first batch flushes, up to `duration`
-	/// later, since a CMAF fragment may start that group below the keyframe.
+	/// keyframe closes ends only once the next group's first batch flushes or the producer ends,
+	/// since a CMAF fragment may start that group below the keyframe.
 	pub fn with_buffer(mut self, duration: std::time::Duration) -> Self {
 		self.buffer_duration = duration;
 		self

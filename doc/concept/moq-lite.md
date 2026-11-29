@@ -264,11 +264,13 @@ per-request token, so there an announcement rides the session's scope.
 A subscriber names a broadcast and track. Delivery starts at the oldest group
 it can still use, which at the default budget is the latest one, so every group
 must begin at a point a fresh subscriber can decode from (a keyframe, a full
-JSON snapshot). A moq-transport publisher starts at the latest group whatever
-the budget, so a subscription there reads older groups only from a starting group
-it names. One over moq-lite 05 or 06 reads none: the relay that received the copy
-over them refuses history with `NOT_SUPPORTED`, and a relay downstream of it serves
-only what it already caches. Groups can also be fetched by start, which is how the
+JSON snapshot). A moq-lite 05 or moq-transport publisher starts at the latest
+group whatever the budget, so a subscription there reads older groups only from a
+starting group it names. Over moq-lite 05 or 06, only such keyed history is
+refused: the relay that received the copy over them answers a named starting group,
+a time, or a fetch with `NOT_SUPPORTED`, and a relay downstream of it serves those
+only from what it already caches. A live join over moq-lite 06 still gets the
+backlog its budget reaches. Groups can also be fetched by start, which is how the
 [HLS gateway](/bin/hls) and the relay's [HTTP fetch](/bin/relay/http) serve
 history.
 
@@ -425,8 +427,8 @@ below its predecessor fails, so a stream with B-frames stamps decode time and
 carries presentation time in its payload, as hang's `cts` container does.
 moq-lite 07 sends each later one as an unsigned delta. moq-lite 05 and 06 number
 groups by sequence, so a copy received over them keys each group by its frame 0's
-timestamp and serves live subscriptions only: it refuses a history or time
-request and a fetch, which need moq-lite 07 end to end. A receiver passes on the
+timestamp and serves live joins only: it refuses a request that names a group or
+a time, and a fetch, which need moq-lite 07 end to end. A receiver passes on the
 timestamps within a group it
 gets over moq-lite 05 and 06 without checking them, since an older publisher
 stamps an untimed track there with send times, which look like media time, and an

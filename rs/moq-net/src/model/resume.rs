@@ -14099,6 +14099,59 @@ mod test {
 		assert_eq!(group.unwrap().unwrap().start, 11);
 	}
 
+	/// A request waiting for the newest group on a fetchable copy with none yet reads it off
+	/// the subscription once a Live Only copy, failed over to mid-wait, names it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_newest_group_rechecks_the_serving_copy_after_waiting() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
+		let mut newest = Box::pin(sub.newest_group());
+		assert!(newest.as_mut().now_or_never().is_none(), "no group yet");
+
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		b.received();
+		routes.serve(b.consume());
+		write(&b, 11);
+		let group = newest.as_mut().now_or_never().expect("named");
+		assert_eq!(group.unwrap().unwrap().start, 11);
+	}
+
+	/// The newest group read off a Live Only copy is the highest one there, though an
+	/// ascending subscription delivers the older first.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_newest_group_off_a_live_only_copy_ignores_delivery_order() {
+		let track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		track.received();
+		for sequence in [10, 11] {
+			write(&track, sequence);
+		}
+		let ascending = Subscription::default().with_ranges([track::Range::ALL.with_order(track::Order::Ascending)]);
+		let mut sub = track.consume().subscribe(ascending).now_or_never().unwrap().unwrap();
+		let group = sub.newest_group().now_or_never().expect("cached");
+		assert_eq!(group.unwrap().unwrap().start, 11);
+	}
+
 	/// A live join stays where it was placed while a time end settles, though a later copy,
 	/// asked before the reader read anything, resolves it at its own latest group.
 	#[test]
