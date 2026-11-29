@@ -1926,22 +1926,16 @@ impl Publish {
 		children.insert(&mut self.datagrams, entry, Child::Datagrams)
 	}
 
-	pub fn datagrams_append(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<u64, Error> {
+	pub fn datagrams_write(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<(), Error> {
 		Ok(self
 			.datagrams
 			.get_mut(track)
 			.ok_or(Error::TrackNotFound)?
 			.producer
-			.append(timestamp, bytes::Bytes::copy_from_slice(payload))?)
-	}
-
-	pub fn datagrams_insert(&mut self, track: Id, datagram: moq_net::datagram::Datagram) -> Result<(), Error> {
-		Ok(self
-			.datagrams
-			.get_mut(track)
-			.ok_or(Error::TrackNotFound)?
-			.producer
-			.insert(datagram)?)
+			.write(moq_net::datagram::Datagram::new(
+				timestamp,
+				bytes::Bytes::copy_from_slice(payload),
+			))?)
 	}
 
 	pub fn datagrams_priority(&self, track: Id) -> Result<Option<i8>, Error> {

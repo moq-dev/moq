@@ -219,7 +219,7 @@ pub struct MoqAudio {
 /// republish exactly. Writing one past the bounds below is refused with [`MoqError::TimeOverflow`].
 ///
 /// A scale-less track has no time, so there `scale` is null and `value` is the frame's group
-/// key (a datagram's sequence), as [`moq_net::Timestamp::unscaled`].
+/// key (a datagram's key), as [`moq_net::Timestamp::unscaled`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct MoqTimestamp {
 	/// The time in `scale` units, at most `2^61 - 1`, or the group key when unscaled.
@@ -294,14 +294,12 @@ pub struct MoqMediaFrame {
 	pub keyframe: bool,
 }
 
-/// A datagram payload with its own sequence and timestamp.
+/// A datagram payload keyed by its timestamp.
 #[derive(uniffi::Record)]
 pub struct MoqDatagram {
-	/// The datagram track's own sequence number.
-	#[uniffi(default = 0)]
-	pub sequence: u64,
-	/// Presentation timestamp, or the [unscaled](MoqTimestamp::unscaled) sequence on a
-	/// scale-less track, on both publish and receive.
+	/// The datagram's key: its presentation timestamp, or a bare
+	/// [unscaled](MoqTimestamp::unscaled) key on a scale-less track, on both publish and
+	/// receive. The same key always carries the same payload.
 	pub timestamp: MoqTimestamp,
 	/// Datagram payload; keep it well below the path MTU so each hop can carry it.
 	pub payload: Vec<u8>,

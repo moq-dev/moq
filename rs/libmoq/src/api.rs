@@ -555,7 +555,7 @@ pub struct moq_json_snapshot_config {
 /// `2^61 - 1` fails with `MOQ_ERROR_TIMESTAMP_OVERFLOW`.
 ///
 /// A scale-less track has no time, so there `has_scale` is false and `value` is the frame's
-/// group key, or a datagram's sequence. Zero-initialized, it is the unscaled key 0.
+/// group key, or a datagram's key. Zero-initialized, it is the unscaled key 0.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct moq_timestamp {
@@ -568,7 +568,7 @@ pub struct moq_timestamp {
 }
 
 impl moq_timestamp {
-	/// The scale-less timestamp at group key (or datagram sequence) `key`.
+	/// The scale-less timestamp at group key (or datagram key) `key`.
 	#[cfg(test)]
 	pub(crate) const fn unscaled(key: u64) -> Self {
 		Self {
@@ -791,13 +791,9 @@ pub struct moq_datagram {
 	/// The length in bytes of `payload`.
 	pub payload_size: usize,
 
-	/// The presentation timestamp of the datagram, or on a scale-less track its unscaled
-	/// sequence (`has_scale` false). Never NULL; valid as long as `payload`. A write requires
-	/// one too.
+	/// The datagram's key: its presentation timestamp, or on a scale-less track a bare
+	/// unscaled key (`has_scale` false). Never NULL; valid as long as `payload`.
 	pub timestamp: *const moq_timestamp,
-
-	/// The datagram track's own sequence number.
-	pub sequence: u64,
 }
 
 /// Publisher-side raw track properties.
@@ -3840,33 +3836,27 @@ pub unsafe extern "C" fn moq_publish_track_frame(
 	})
 }
 
-/// Append a datagram to a producer from [crate::moq_publish_datagrams], returning its sequence.
+/// Write a datagram to a producer from [crate::moq_publish_datagrams], keyed by its timestamp.
 ///
 /// Keep the payload well below the path MTU. No stream fallback is available. The
-/// timestamp must match the track; a scale-less track has no time, so there it is the
-/// unscaled sequence to write (`has_scale` false). NULL fails with
-/// `MOQ_ERROR_INVALID_POINTER`.
+/// timestamp must match the track; a scale-less track has no time, so there it is a bare
+/// unscaled key (`has_scale` false). The same timestamp must always carry the same payload:
+/// new content takes a fresh one. NULL fails with `MOQ_ERROR_INVALID_POINTER`.
 ///
 /// # Safety
-/// `payload` must point to `payload_size` bytes, `timestamp` must be valid,
-/// and `out_sequence` must be NULL or writable.
+/// `payload` must point to `payload_size` bytes and `timestamp` must be valid.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn moq_publish_datagrams_append(
-	track: u32,
+pub unsafe extern "C" fn moq_publish_datagrams_write(
+	datagrams: u32,
 	payload: *const u8,
 	payload_size: usize,
 	timestamp: *const moq_timestamp,
-	out_sequence: *mut u64,
 ) -> i32 {
 	ffi::enter(move || {
-		let track = ffi::parse_id(track)?;
+		let datagrams = ffi::parse_id(datagrams)?;
 		let payload = unsafe { ffi::parse_slice(payload, payload_size)? };
 		let timestamp = unsafe { ffi::parse_timestamp(timestamp)? };
-		let sequence = State::lock().publish.datagrams_append(track, timestamp, payload)?;
-		if let Some(out) = unsafe { out_sequence.as_mut() } {
-			*out = sequence;
-		}
-		Ok(())
+		State::lock().publish.datagrams_write(datagrams, timestamp, payload)
 	})
 }
 
@@ -5346,8 +5336,8 @@ pub unsafe extern "C" fn moq_consume_datagrams(
 /// Read a datagram delivered via the [moq_consume_datagrams] callback.
 ///
 /// Fills `dst.payload` / `dst.payload_size` (valid until the datagram is released with
-/// [moq_consume_datagram_free]), plus `dst.timestamp` (the unscaled sequence on a scale-less
-/// track, and valid as long as the payload) and `dst.sequence`.
+/// [moq_consume_datagram_free]), plus `dst.timestamp` (a bare unscaled key on a scale-less
+/// track, and valid as long as the payload).
 ///
 /// Returns a zero on success, or a negative code on failure.
 ///

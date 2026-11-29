@@ -2284,13 +2284,7 @@ fn timestamps_round_trip_exactly() {
 		wait_datagram_reader(datagram_track);
 		assert_eq!(
 			unsafe {
-				moq_publish_datagrams_append(
-					datagram_track,
-					payload.as_ptr(),
-					payload.len(),
-					timestamp,
-					std::ptr::null_mut(),
-				)
+				moq_publish_datagrams_write(datagram_track, payload.as_ptr(), payload.len(), timestamp)
 			},
 			0
 		);
@@ -2299,7 +2293,6 @@ fn timestamps_round_trip_exactly() {
 			payload: std::ptr::null(),
 			payload_size: 0,
 			timestamp: &tick,
-			sequence: 0,
 		};
 		assert_eq!(unsafe { moq_consume_datagram(datagram_id, &mut datagram) }, 0);
 		assert_eq!(read_timestamp(datagram.timestamp), written, "{name} datagram");
@@ -2568,7 +2561,7 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 	let payload = b"on demand";
 	assert_eq!(
 		unsafe {
-			moq_publish_datagrams_append(track, payload.as_ptr(), payload.len(), &micros(7), std::ptr::null_mut())
+			moq_publish_datagrams_write(track, payload.as_ptr(), payload.len(), &micros(7))
 		},
 		0
 	);
@@ -2577,14 +2570,13 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 		payload: std::ptr::null(),
 		payload_size: 0,
 		timestamp: std::ptr::null(),
-		sequence: u64::MAX,
 	};
 	assert_eq!(unsafe { moq_consume_datagram(dg_id, &mut datagram) }, 0);
 	assert_eq!(
 		unsafe { std::slice::from_raw_parts(datagram.payload, datagram.payload_size) },
 		payload
 	);
-	assert_eq!(datagram.sequence, 0);
+	assert_eq!(read_timestamp(datagram.timestamp), micros(7));
 	assert_eq!(moq_consume_datagram_free(dg_id), 0);
 
 	// The reader leaving is the demand leaving.
@@ -2636,16 +2628,14 @@ fn a_datagram_only_track_is_read() {
 		.block_on(async { kio::clock::timeout(TIMEOUT, reader).await })
 		.expect("no datagram reader arrived");
 
-	assert_eq!(
-		datagrams.append(moq_net::Timestamp::unscaled(0), &b"only"[..]).unwrap(),
-		0
-	);
+	datagrams
+		.write(moq_net::datagram::Datagram::new(moq_net::Timestamp::unscaled(0), &b"only"[..]))
+		.unwrap();
 	let dg_id = id(dg_cb.recv());
 	let mut datagram = moq_datagram {
 		payload: std::ptr::null(),
 		payload_size: 0,
 		timestamp: std::ptr::null(),
-		sequence: u64::MAX,
 	};
 	assert_eq!(unsafe { moq_consume_datagram(dg_id, &mut datagram) }, 0);
 	assert_eq!(
@@ -2694,11 +2684,8 @@ fn raw_track_datagram_publish_consume() {
 
 	wait_datagram_reader(track);
 	let payload = b"hello datagram";
-	let mut sequence: u64 = u64::MAX;
 	assert_eq!(
-		unsafe {
-			moq_publish_datagrams_append(track, payload.as_ptr(), payload.len(), &micros(120_000), &mut sequence)
-		},
+		unsafe { moq_publish_datagrams_write(track, payload.as_ptr(), payload.len(), &micros(120_000)) },
 		0
 	);
 
@@ -2707,13 +2694,11 @@ fn raw_track_datagram_publish_consume() {
 		payload: std::ptr::null(),
 		payload_size: 0,
 		timestamp: std::ptr::null(),
-		sequence: 0,
 	};
 	assert_eq!(unsafe { moq_consume_datagram(dg_id, &mut datagram) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(datagram.payload, datagram.payload_size) };
 	assert_eq!(received, payload);
 	assert_eq!(read_timestamp(datagram.timestamp), micros(120_000));
-	assert_eq!(datagram.sequence, sequence);
 	assert_eq!(moq_consume_datagram_free(dg_id), 0);
 
 	assert_eq!(moq_consume_datagrams_cancel(consumer), 0);

@@ -1242,14 +1242,18 @@ async fn raw_track_datagram_roundtrip() {
 	let payload = b"hello datagram".to_vec();
 
 	// A local reader receives what is sent after it was created, before its first read.
-	let sequence = track.append(us(123_456), payload.clone()).unwrap();
+	track
+		.write(MoqDatagram {
+			timestamp: us(123_456),
+			payload: payload.clone(),
+		})
+		.unwrap();
 	let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
 		.await
 		.expect("timed out waiting for datagram")
 		.unwrap()
 		.expect("expected a datagram");
 
-	assert_eq!(datagram.sequence, sequence);
 	assert_eq!(micros(datagram.timestamp), 123_456);
 	assert_eq!(datagram.payload, payload);
 }
@@ -2666,7 +2670,12 @@ async fn requested_datagrams_outlive_the_broadcast_handle() {
 	assert_eq!(request.name().unwrap(), "events");
 	assert_eq!(request.priority().unwrap(), Some(0));
 	let producer = request.accept(None).unwrap();
-	producer.append(MoqTimestamp::unscaled(0), b"beep".to_vec()).unwrap();
+	producer
+		.write(MoqDatagram {
+			timestamp: MoqTimestamp::unscaled(0),
+			payload: b"beep".to_vec(),
+		})
+		.unwrap();
 	assert_eq!(consumer.recv().await.unwrap().unwrap().payload, b"beep");
 }
 
@@ -6711,13 +6720,13 @@ async fn datagrams_cross_a_default_connection() {
 	assert_eq!(consumer.info().await.unwrap().timescale, Some(90_000));
 	producer.priority_changed(None).await.unwrap();
 	producer
-		.append(
-			MoqTimestamp {
+		.write(MoqDatagram {
+			timestamp: MoqTimestamp {
 				value: 1,
 				scale: Some(90_000),
 			},
-			b"tick".to_vec(),
-		)
+			payload: b"tick".to_vec(),
+		})
 		.unwrap();
 	let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
 		.await
@@ -6761,7 +6770,12 @@ async fn requested_datagrams_cross(versions: Vec<String>, negotiated: &str) {
 		.expect("the requests ended");
 	let producer = request.accept(None).unwrap();
 	consumer.info().await.unwrap();
-	producer.append(MoqTimestamp::unscaled(0), b"only".to_vec()).unwrap();
+	producer
+		.write(MoqDatagram {
+			timestamp: MoqTimestamp::unscaled(0),
+			payload: b"only".to_vec(),
+		})
+		.unwrap();
 	let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
 		.await
 		.unwrap()
@@ -10636,7 +10650,12 @@ async fn datagram_demand_is_independent_and_aggregates_priority() {
 	let demand = stream.demand().unwrap();
 	let producer = broadcast.create_datagrams("events".into(), None).unwrap();
 	assert_eq!(producer.priority().unwrap(), None);
-	producer.append(MoqTimestamp::unscaled(0), b"before".to_vec()).unwrap();
+	producer
+		.write(MoqDatagram {
+			timestamp: MoqTimestamp::unscaled(0),
+			payload: b"before".to_vec(),
+		})
+		.unwrap();
 	let first = broadcast.consume().unwrap().datagrams("events".into()).unwrap();
 	let second = producer.consume().unwrap();
 	first.set_priority(-5).unwrap();
@@ -10644,20 +10663,20 @@ async fn datagram_demand_is_independent_and_aggregates_priority() {
 	assert_eq!(producer.priority().unwrap(), Some(10));
 	assert!(!demand.wanted());
 	producer
-		.insert(MoqDatagram {
-			sequence: 7,
+		.write(MoqDatagram {
 			timestamp: MoqTimestamp::unscaled(7),
 			payload: b"seven".to_vec(),
 		})
 		.unwrap();
 	let received = first.recv().await.unwrap().unwrap();
-	assert_eq!(received.sequence, 7);
 	assert_eq!(received.timestamp, MoqTimestamp::unscaled(7));
 	assert_eq!(received.payload, b"seven");
-	assert_eq!(
-		producer.append(MoqTimestamp::unscaled(8), b"eight".to_vec()).unwrap(),
-		8
-	);
+	producer
+		.write(MoqDatagram {
+			timestamp: MoqTimestamp::unscaled(8),
+			payload: b"eight".to_vec(),
+		})
+		.unwrap();
 	second.cancel();
 	assert_eq!(producer.priority_changed(Some(10)).await.unwrap(), Some(-5));
 	stream.finish().unwrap();
