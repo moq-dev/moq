@@ -6,8 +6,9 @@ Every `moq-ffi-v*` tag publishes `dev.moq:moq-ffi` (JVM jar and Android AAR)
 and the matching `dev.moq:moq` wrapper to a static Maven repository: a public
 Backblaze B2 bucket served at `https://maven.moq.dev` through Cloudflare.
 Consumers add `maven("https://maven.moq.dev")` to their Gradle repositories.
-`moq-ffi` 0.4.28 and every newer tag are on it, and a smoke build resolves
-`dev.moq:moq` from it.
+`moq-ffi` 0.4.28 and every newer tag are on it, and the existing Kotlin smoke
+lane resolves `dev.moq:moq` only from `maven.moq.dev`, so it fails when a B2
+release is missing instead of passing on the last Central one.
 
 Maven Central publishing stops: the Sonatype portal and signing steps, the
 monthly `release-kt.yml` run from
@@ -38,10 +39,14 @@ Guidance, the implementer's to settle:
 - Gradle's `maven-publish` can write to `s3://` repositories, and B2 speaks
   S3 (`s3.us-east-005.backblazeb2.com`, as `.github/actions/rust-cache`
   uses). Publish straight to the bucket rather than adding an upload script.
-- A published version is immutable: refuse to upload a version whose `.pom`
-  already exists, and give CI a B2 application key scoped to the bucket that
-  can write but not delete. Keep the GPG signatures and checksums Gradle
-  writes, since the signing key already exists.
+- A published version is immutable, and a failed upload is resumable. Upload
+  every file of the version first and `maven-metadata.xml` last, so a version
+  counts as published only once the metadata lists it. A retry re-uploads the
+  same staged bundle: a file already present must match its checksum or the
+  run fails. A version the metadata already lists is refused. Give CI a B2
+  application key scoped to the bucket that can write but not delete. Keep
+  the GPG signatures and checksums Gradle writes, since the signing key
+  already exists.
 - Serve `maven.moq.dev` through Cloudflare (proxied, so egress is free under
   the Bandwidth Alliance), rewriting paths onto the bucket's
   `/file/<bucket>/` URL. Create the bucket, the scoped key, and the DNS record
@@ -53,12 +58,15 @@ Guidance, the implementer's to settle:
   workflow.
 - `release` still runs the Central workflows until the cut merges `main`
   into it. Backport the new publish workflow to `release` (`RELEASE.md`
-  allows fixes), so 0.4.x tags publish now instead of failing at Central, then
-  dispatch it for 0.4.28.
+  allows fixes), so 0.4.x tags publish now instead of failing at Central.
+  Dispatching on a tag runs that tag's own workflow, which still targets
+  Central, so the backfill runs the new publisher from a protected ref with
+  the tag as an input and builds (or downloads the Release FFI artifacts of)
+  that tag; use it for 0.4.28.
 
 Public API: none. Packaging: breaking for Kotlin consumers, who add the
 repository line; say so in the PR's Impact.
 
 ## Related
 
-- [Shrink moq-ffi's native libraries](/quest/m2/ffi-size.md) - smaller downloads, no longer needed to fit a publishing limit
+- [Shrink moq-ffi's native libraries](/quest/m2/ffi-size.md) - smaller downloads; with this quest it no longer needs to fit a publishing limit, and [moq-dev/moq#9900](https://github.com/moq-dev/moq/pull/9900) finishes it before the cut
