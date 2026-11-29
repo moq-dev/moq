@@ -12,7 +12,7 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use moq_net::transport::memory;
 
-use crate::{Accepted, Connection, auth, cluster};
+use crate::{Accepted, auth, cluster};
 
 /// The one-way latency of every link a [`Net`] routes, so a broadcast reaches each
 /// relay over its shortest path first, as on a network, rather than over every path
@@ -252,7 +252,7 @@ impl Net {
 			.unwrap_or_default()
 	}
 
-	/// Serve `name` as a relay: every link it accepts runs a relay [`Connection`] for
+	/// Serve `name` as a relay: every link it accepts runs a relay [`Connection`](crate::Connection) for
 	/// `cluster` through `auth`, draining with `shutdown`. The returned stream yields
 	/// once per link accepted.
 	pub fn relay(
@@ -275,8 +275,8 @@ impl Net {
 						return;
 					};
 					let request = Accepted::new(handshake, moq_auth::Transport::Quic);
-					Connection::new(request, cluster, auth)
-						.with_shutdown(shutdown)
+					crate::connection::Serving::new(request, cluster, auth)
+						.map(|lifecycle| lifecycle.with_shutdown(shutdown))
 						.run()
 						.await;
 				}));

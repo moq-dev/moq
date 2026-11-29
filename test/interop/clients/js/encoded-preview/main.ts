@@ -1,6 +1,7 @@
 /** Real WebCodecs preview across config changes and controlled codec failures. @module */
-import { Preview, Signals } from "@moq/publish";
+import { Signals } from "@moq/publish";
 import { Fanout } from "../../../../../js/publish/src/fanout";
+import { Transcode } from "../../../../../js/publish/src/preview-transcode";
 
 const NativeEncoder = VideoEncoder,
 	NativeDecoder = VideoDecoder;
@@ -50,7 +51,7 @@ const config = new Signals.Signal<VideoEncoderConfig>({
 	latencyMode: "realtime",
 	hardwareAcceleration: "prefer-software",
 });
-const transcode = new Preview.Transcode({ source, config });
+const transcode = new Transcode({ source, config });
 let timestamp = 0;
 const settle = async () => {
 	for (let i = 0; i < 5; i++) await new Promise<void>((r) => queueMicrotask(r));

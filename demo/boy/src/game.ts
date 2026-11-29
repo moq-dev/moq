@@ -187,7 +187,7 @@ export class Game {
 		this.#signals.run(this.#runAudioPaused.bind(this, audioPaused));
 
 		this.audioEmitter = new Watch.Audio.Emitter({
-			source: this.audioDecoder,
+			decoder: this.audioDecoder,
 			volume: this.volume,
 			muted: this.userMuted,
 			paused: audioPaused,

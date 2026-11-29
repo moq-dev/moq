@@ -1,5 +1,5 @@
 import { Effect, Signal } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
+import * as DOM from "./dom";
 
 /** How well a feature works: natively, through a fallback, or not at all. */
 export type Level = "full" | "partial" | "none";

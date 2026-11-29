@@ -35,7 +35,7 @@ export async function readFinish(
 						? new Container.Loc.Format("video")
 						: undefined;
 			if (!format) throw new Error("unsupported finish media container");
-			const subscription = broadcast.track(Catalog.track(name, config)).subscribe({ ranges: [{ start: 0n }] });
+			const subscription = broadcast.track(Catalog.track(config, name)).subscribe({ ranges: [{ start: 0n }] });
 			const media = new Container.Consumer(subscription, { format, delay: { min: null, max: maxDelay } });
 			let count = 0;
 			try {

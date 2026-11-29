@@ -59,8 +59,26 @@ impl Reject {
 }
 
 /// Default SRT receive latency: the negotiated buffer that trades delay for loss
-/// recovery. Override per-server with [`Server::bind`]'s `latency` argument.
-pub(crate) const DEFAULT_LATENCY: Duration = Duration::from_millis(500);
+/// recovery. Override with [`Config::latency`].
+const DEFAULT_LATENCY: Duration = Duration::from_millis(500);
+
+/// How a [`Server`] listens or a [`Client`](crate::Client) calls.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Config {
+	/// SRT receive latency, negotiated at handshake time: the buffer that trades delay
+	/// for loss recovery. 500 ms by default. It doubles as the MPEG-TS egress delay,
+	/// for a [`Play`] or a client's publish, but no less than a second.
+	pub latency: Duration,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			latency: DEFAULT_LATENCY,
+		}
+	}
+}
 
 /// SRT payload size for egress: 7 MPEG-TS packets (7 x 188), the de-facto
 /// standard for TS-over-SRT and a clean fit under the typical SRT MTU.
@@ -234,13 +252,10 @@ pub struct Server {
 }
 
 impl Server {
-	/// Bind an SRT listener on `addr` (SRT has no well-known port; 9000 is common).
-	///
-	/// `latency` is the SRT receive latency, negotiated at handshake time; pass
-	/// `None` for a sensible default (500ms). It doubles as the egress delay for
-	/// [`Play`] requests, but no less than a second.
-	pub async fn bind(addr: SocketAddr, latency: impl Into<Option<Duration>>) -> Result<Self> {
-		let latency = latency.into().unwrap_or(DEFAULT_LATENCY);
+	/// Bind an SRT listener on `addr` (SRT has no well-known port; 9000 is common), as
+	/// `config` says.
+	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
+		let Config { latency } = config;
 
 		// srt-tokio refuses to listen on port 0 and never reports the port it bound,
 		// so bind the UDP socket first (with srt-tokio's own buffer sizing) and hand
@@ -764,9 +779,14 @@ mod tests {
 	async fn accepted_socket_sends_a_burst_larger_than_srt_tokio_default() {
 		// TSBPD holds every payload for the negotiated latency before releasing it, so
 		// ask for a short one: this asserts buffering, not delay.
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Duration::from_millis(50))
-			.await
-			.unwrap();
+		let mut server = Server::bind(
+			"127.0.0.1:0".parse().unwrap(),
+			Config {
+				latency: Duration::from_millis(50),
+			},
+		)
+		.await
+		.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()
@@ -844,9 +864,14 @@ mod tests {
 		kio::clock::host_time(); // real SRT sockets
 		const MESSAGES: u64 = 64;
 		const PAYLOAD: u64 = SRT_PAYLOAD as u64;
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Duration::from_millis(50))
-			.await
-			.unwrap();
+		let mut server = Server::bind(
+			"127.0.0.1:0".parse().unwrap(),
+			Config {
+				latency: Duration::from_millis(50),
+			},
+		)
+		.await
+		.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()
@@ -1126,7 +1151,9 @@ mod tests {
 			}
 		}
 
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), LATENCY).await.unwrap();
+		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
+			.await
+			.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()
@@ -1265,9 +1292,14 @@ mod tests {
 		stitch: bool,
 	) -> (SrtSocket, tokio::task::JoinHandle<Result<()>>) {
 		kio::clock::host_time(); // real SRT sockets
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Duration::from_millis(300))
-			.await
-			.unwrap();
+		let mut server = Server::bind(
+			"127.0.0.1:0".parse().unwrap(),
+			Config {
+				latency: Duration::from_millis(300),
+			},
+		)
+		.await
+		.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from moq_ffi import (
@@ -224,8 +225,9 @@ class Claim(_Stream[BroadcastRequest]):
 
     Hold it for as long as the claim should stay advertised: dropping or cancelling it
     retracts it and rejects the requests still waiting. Iterate it with ``async for`` for its
-    :class:`BroadcastRequest` values; usable as an async context manager that cancels the
-    claim on exit.
+    :class:`BroadcastRequest` values: a ``break`` leaves the claim advertised, and cancelling the
+    iterating task while it waits retracts it. Usable as an async context manager that cancels
+    the claim on exit.
     """
 
     def __init__(self, inner: MoqClaim) -> None:
@@ -267,7 +269,13 @@ class Claim(_Stream[BroadcastRequest]):
         self._inner.set_auth(None if credential is None else credential._inner)
 
     async def _next(self) -> BroadcastRequest | None:
-        return await self.requested()
+        # Breaking out of `async for` leaves the claim advertised; cancelling the task while it
+        # waits retracts it, as in every binding.
+        try:
+            return await self.requested()
+        except asyncio.CancelledError:
+            self.cancel()
+            raise
 
     async def requested(self) -> BroadcastRequest | None:
         """Await the next broadcast a consumer requests beneath this claim.

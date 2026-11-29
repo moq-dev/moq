@@ -48,7 +48,7 @@ async fn serve(case: Case) -> Server {
 			tokio::spawn(async move {
 				match case {
 					Case::Reject => {
-						request.reject(moq_net::SessionError::App(CODE)).await.ok();
+						request.reject(moq_net::SessionError::App(CODE));
 					}
 					Case::Abort | Case::AbortThenDrop => {
 						let Ok(session) = request.ok().await else {

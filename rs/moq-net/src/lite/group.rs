@@ -26,20 +26,25 @@ impl Group {
 /// from, and what GROUP_END's `End` counts from, as raw wire values.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Clock {
-	/// The previous FRAME's timestamp, or what the first counts from. On lite-07 a group's
-	/// timestamps never decrease, so this is also what GROUP_END counts from.
+	/// The previous FRAME's timestamp, or what the first counts from. On lite-07 that is the
+	/// highest so far, since a lower one rides at it, so this is also what GROUP_END counts from.
 	prev: u64,
-	/// Whether later deltas are unsigned (lite-07) rather than zigzag-encoded signed values.
+	/// Whether deltas are unsigned (lite-07) rather than zigzag-encoded signed values.
 	unsigned: bool,
-	/// Whether the next FRAME is the stream's first, whose delta is always zigzag-encoded.
-	first: bool,
+	/// Whether the next FRAME is lite-07's frame 0, which carries no delta: a group starts at
+	/// its first frame's timestamp.
+	implicit: bool,
+	/// Lite-07: the lowest timestamp the next FRAME goes out at, the highest so far, including
+	/// the frames a stream from a later Frame Start omits.
+	floor: u64,
 }
 
 impl Clock {
-	/// A stream of the group starting at `start`. Lite-07 counts the first FRAME's delta from
-	/// that start, signed since a group's first frame may present before its key, and every later
-	/// one unsigned from the frame before; earlier versions zigzag-encode signed deltas from 0.
-	pub fn new(version: Version, start: u64) -> Self {
+	/// A stream of the group starting at `start`, from frame `frame_start`. Lite-07 omits frame
+	/// 0's delta, since it sits at the group's start, and counts every other delta unsigned from
+	/// the frame before, or from the start for a stream's first; earlier versions zigzag-encode
+	/// signed deltas from 0.
+	pub fn new(version: Version, start: u64, frame_start: u64) -> Self {
 		let unsigned = version.has_group_end();
 		let prev = match unsigned {
 			true => start,
@@ -48,42 +53,69 @@ impl Clock {
 		Self {
 			prev,
 			unsigned,
-			first: true,
+			implicit: unsigned && frame_start == 0,
+			floor: prev,
 		}
 	}
 
-	/// Whether the next delta is unsigned.
-	fn unsigned(&self) -> bool {
-		self.unsigned && !self.first
+	/// Raise the next FRAME to at least `high`, the highest timestamp of the frames a stream
+	/// from a later Frame Start omits, so a lower frame goes out at the same time as on a
+	/// stream from frame 0. Only lite-07 raises, and a group never decreases but on a lite-05/06
+	/// copy.
+	pub fn resume_above(mut self, high: u64) -> Self {
+		if self.unsigned && !self.implicit {
+			self.floor = self.floor.max(high);
+		}
+		self
 	}
 
-	/// The wire `Timestamp Delta` of the next FRAME, at `timestamp`, advancing the clock.
+	/// The wire `Timestamp Delta` of the next FRAME, at `timestamp`, advancing the clock: `None`
+	/// for lite-07's frame 0, which carries none.
 	///
-	/// [`crate::Error::TimestampMismatch`] below the previous timestamp after the first FRAME on
-	/// lite-07, which only an unchecked lite-05/06 copy holds (see
-	/// [`crate::group::Producer::write_frame`]); [`crate::Error::BoundsExceeded`] for a signed
-	/// delta outside `i64`.
-	pub fn encode_delta(&mut self, timestamp: u64) -> Result<u64, crate::Error> {
-		let delta = match self.unsigned() {
-			true => timestamp
-				.checked_sub(self.prev)
-				.ok_or(crate::Error::TimestampMismatch)?,
-			false => {
+	/// On lite-07 a later frame below the highest before it rides at that timestamp, since deltas
+	/// are unsigned: only a lite-05/06 copy holds one (see [`crate::group::Producer::write_frame`]),
+	/// whose B-frames may decrease, and its other viewers keep the times it received. See
+	/// [`Self::resume_above`] for a stream from a later Frame Start.
+	///
+	/// [`Error::TimestampMismatch`] for frame 0 away from its group's start;
+	/// [`Error::BoundsExceeded`] outside `i64` before lite-07.
+	pub fn encode_delta(&mut self, timestamp: u64) -> Result<Option<u64>, crate::Error> {
+		let (delta, timestamp) = match (self.implicit, self.unsigned) {
+			(true, _) if timestamp != self.prev => return Err(crate::Error::TimestampMismatch),
+			(true, _) => (None, timestamp),
+			(false, true) => {
+				let timestamp = timestamp.max(self.floor);
+				self.floor = timestamp;
+				(Some(timestamp - self.prev), timestamp)
+			}
+			(false, false) => {
 				let signed = (timestamp as i128 - self.prev as i128)
 					.try_into()
 					.map_err(|_| crate::Error::BoundsExceeded(BoundsExceeded))?;
-				crate::coding::varint::zigzag(signed)
+				(Some(crate::coding::varint::zigzag(signed)), timestamp)
 			}
 		};
 		self.prev = timestamp;
-		self.first = false;
+		self.implicit = false;
 		Ok(delta)
+	}
+
+	/// Whether the next FRAME carries no `Timestamp Delta`: lite-07's frame 0. Its timestamp is
+	/// then [`Self::decode_implicit`].
+	pub fn implicit(&self) -> bool {
+		self.implicit
+	}
+
+	/// The timestamp of lite-07's frame 0, its group's start, advancing the clock.
+	pub fn decode_implicit(&mut self) -> u64 {
+		self.implicit = false;
+		self.prev
 	}
 
 	/// The timestamp of the next FRAME, which carries wire `delta`, advancing the clock; `None`
 	/// when it falls outside 64 bits.
 	pub fn decode_delta(&mut self, delta: u64) -> Option<u64> {
-		let timestamp = match self.unsigned() {
+		let timestamp = match self.unsigned {
 			true => self.prev.checked_add(delta)?,
 			false => {
 				let delta = crate::coding::varint::unzigzag(delta);
@@ -91,7 +123,7 @@ impl Clock {
 			}
 		};
 		self.prev = timestamp;
-		self.first = false;
+		self.implicit = false;
 		Some(timestamp)
 	}
 

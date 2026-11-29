@@ -18,13 +18,13 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` full-codebase 
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ added [proving strict lite-07 wire-affecting implicit invariants](/quest/m2/lite07-wire-invariants.md) to `m2` gating [lite07-finalize](/quest/m2/lite07-finalize.md), checking cache/gap-proof soundness, non-overlapping group spans and timestamps, range/drop/reset accounting, and peer-reachable wire bounds with `kio::model` and Verus before `lite-07` freezes, while the remaining core invariant proofs and Rust TLA+ retirement live in [m4/formal-invariants](/quest/m4/formal-invariants/README.md) (rejected: deferring all invariant proofs past `0.22.0`; pulling all non-wire or `moq-auth` invariants into `m2`).
 
 Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit of 100 recently merged PRs):
-- ✅ Added six pre-0.22 wire, public-API, and behavior quests to `m2`: [routing every lite-07 SUBSCRIBE through TrackRun](/quest/m2/lite07-single-subscribe-engine.md) (deleting `#9687`'s `OneShotFetch` race), lite-07 timestamp mismatch egress and proven ledger bounds ([moq-dev/moq#9883](https://github.com/moq-dev/moq/pull/9883)) (`#9794`, `#9686`), clean unwanted drop in moq-json ([moq-dev/moq#9882](https://github.com/moq-dev/moq/pull/9882)) (`#9550`), unifying moq_mux::catalog consumers on Timed and hiding hang::Container audio variants ([moq-dev/moq#9875](https://github.com/moq-dev/moq/pull/9875)) (`#9714`, `#9553`), pre-cut API cleanup ([moq-dev/moq#9874](https://github.com/moq-dev/moq/pull/9874)) (`#9832` private `cluster::Shared`, `#9835` `Result` constructors in `moq-stats`, `#9518` hidden `poll_quiesce`), and KeepAlive API reconciliation and PING-only probes ([moq-dev/moq#9876](https://github.com/moq-dev/moq/pull/9876)) (`#9698`); confirmed [moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)'s `broadcast.meta()` API stays as-is; verified [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719) fixed `#9607`'s stream-credit shedding vs age-expiry `OLD` drop bug; and pulled [hls-group-end-timing](/quest/m2/hls-group-end-timing.md) and [front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) back from `m3` (reversing `#9842` for those two).
+- ✅ Added six pre-0.22 wire, public-API, and behavior quests to `m2`: routing every lite-07 SUBSCRIBE through TrackRun (deleting `#9687`'s `OneShotFetch` race), lite-07 timestamp mismatch egress and proven ledger bounds ([moq-dev/moq#9883](https://github.com/moq-dev/moq/pull/9883)) (`#9794`, `#9686`), clean unwanted drop in moq-json ([moq-dev/moq#9882](https://github.com/moq-dev/moq/pull/9882)) (`#9550`), unifying moq_mux::catalog consumers on Timed and hiding hang::Container audio variants ([moq-dev/moq#9875](https://github.com/moq-dev/moq/pull/9875)) (`#9714`, `#9553`), pre-cut API cleanup ([moq-dev/moq#9874](https://github.com/moq-dev/moq/pull/9874)) (`#9832` private `cluster::Shared`, `#9835` `Result` constructors in `moq-stats`, `#9518` hidden `poll_quiesce`), and KeepAlive API reconciliation and PING-only probes ([moq-dev/moq#9876](https://github.com/moq-dev/moq/pull/9876)) (`#9698`); confirmed [moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)'s `broadcast.meta()` API stays as-is; verified [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719) fixed `#9607`'s stream-credit shedding vs age-expiry `OLD` drop bug; and pulled [hls-group-end-timing](/quest/m2/hls-group-end-timing.md) and [front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) back from `m3` (reversing `#9842` for those two).
 
 Decided 2026-11-28 (maintainer, [moq-dev/moq#9881](https://github.com/moq-dev/moq/pull/9881)):
 ✅ added `ffi-size` to `m2`: `main`'s Kotlin release is
 91 MB against Maven Central's 78 MB monthly default, so the cut needs its
 reductions as well as the higher limit
-[kt-ffi-maven-0428](/quest/m0/kt-maven-b2.md) asks Sonatype for
+`kt-ffi-maven-0428` asks Sonatype for
 (rejected: leaving it in `m3`).
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
@@ -40,7 +40,7 @@ typed superseded group end (additive) stays only while its PR claims it.
 
 Decided 2026-11-27 (maintainer, `/quest-plan`):
 
-- ✅ Added [key groups by frame 0 and remove group timestamps from producer APIs](/quest/m2/group-frame-timestamps.md)
+- ✅ Added key groups by frame 0 and remove group timestamps from producer APIs
   to `m2` gating [lite07-finalize](/quest/m2/lite07-finalize.md) after
   timestamp-ids ([moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)) (rejected: folding into
   [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794); dropping).
@@ -174,14 +174,19 @@ allowed inside a value. Not reopened: AUTH_ERROR's retry codes (2026-11-14)
 and AUTH_OK's rate fields, which wait for lite-08
 ([rate grant](/quest/m5/rate-grant.md)).
 
+Decided 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes, superseding the earlier 2026-11-29 `lite-05/06` `FETCH` note below):
+- ✅ Added three core `moq-net` correctness quests to `m2`, gating [lite07-wire-invariants](/quest/m2/lite07-wire-invariants.md) and thus [lite07-finalize](/quest/m2/lite07-finalize.md): [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md) (keeping `create_group` with `handlers == 0` immediately returning `NotFound` and `append_group` skipping from `0`, absorbing deleted `quest/m1/created-first-group-relay-parity.md` and `quest/m1/relayed-refused-fill-gap.md`), [moq-net-proven-tail-and-idle](/quest/m2/moq-net-proven-tail-and-idle.md) (proven `TrackState::arrivals`, unified non-`07` wait timer, tail-level `joins_answered` / `is_complete`, and sound idle teardown, absorbing deleted `quest/m3/proven-copy-arrivals-never-fold.md`), and [moq-net-logical-track-skips](/quest/m2/moq-net-logical-track-skips.md) (bounded logical-track skip retention across route switches in Rust and JS) (rejected: parallel in `m2`; `m3`; breaking `create_group` API removal).
+- ✅ Split dropping `lite-05/06` frame timestamps and deleting `Rekey` into [drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md) (`m0`, unblocked, fixing the Smoke Nightly `interop-runner` Group ID rewrite immediately; mapping wire sequence <-> unscaled group key and deleting Rust `Rekey`, `Info::legacy`, and deleted `quest/m3/js-rekey.md`), and expanded [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md) (`m2`, waiting on `lite07-finalize`) to drop all `lite-05/06` `FETCH` (client and server) as a planned compat break (deleting `quest/m3/lite06-fetch-as-subscribe.md`) and delete legacy anchor emulation, while keeping full `moq-transport` (IETF) interop and the `lite-05/06` datagram bridge (rejected: keeping `Rekey`; keeping server-side `FetchServe`; keeping both `FETCH` halves).
+- ✅ Supersedes and closes seven open PRs once this plan merges: [moq-dev/moq#9784](https://github.com/moq-dev/moq/pull/9784), [moq-dev/moq#9945](https://github.com/moq-dev/moq/pull/9945), [moq-dev/moq#9762](https://github.com/moq-dev/moq/pull/9762), [moq-dev/moq#9764](https://github.com/moq-dev/moq/pull/9764), [moq-dev/moq#9943](https://github.com/moq-dev/moq/pull/9943), [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830), and [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) (keeping [moq-dev/moq#9935](https://github.com/moq-dev/moq/pull/9935) for IETF interop).
+
 Decided 2026-11-29 (maintainer, /quest-plan on legacy lite support): on
 lite-05/06, keep what released clients use and refuse the rest with
 `NOT_SUPPORTED` rather than emulate it (now a `rs/moq-net/AGENTS.md` rule).
 The cut waits on
-[refusing time-addressed subscriptions over a lite-05/06 copy](/quest/m2/lite06-refuse-anchors.md),
-so that emulation never ships; filling a group from a lite-05/06 upstream
-moves to a bounded SUBSCRIBE in
-[m3](/quest/m3/lite06-fetch-as-subscribe.md). The datagram bridge stays
+[simplifying lite-05/06](/quest/m2/lite06-refuse-anchors.md),
+so that emulation never ships (expanded above to also drop `lite-05/06`
+timestamps, `Rekey`, and all `lite-05/06` `FETCH`, deleting the earlier
+`m3` bounded-SUBSCRIBE `FETCH` quest). The datagram bridge stays
 (2026-11-01), since a released binding user relies on it and it is small. A
 lite-06 subscription surviving a GOAWAY handover is won't-fix: lite-07
 carries the instance that splice needs.

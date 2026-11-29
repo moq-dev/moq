@@ -25,16 +25,20 @@ await for (final event in announced.updates()) {
 ```
 
 To serve instead of connect, `Server.listen` binds a socket and streams the
-sessions that arrive:
+sessions that arrive. Each session gets its own origins unless you pass one, so
+serve broadcasts from an explicit `publish` origin:
 
 ```dart
+final origin = OriginProducer(config: OriginConfig());
 final server = await Server.listen(
-  options: const ListenOptions(
+  options: ListenOptions(
     bind: '127.0.0.1:4443',
-    tlsGenerate: ['localhost'],
+    tlsGenerate: const ['localhost'],
+    publish: origin,
   ),
 );
-final route = server.route('live'); // hold it: disposing the route retracts it
+// Hold the route: disposing it retracts it.
+final route = origin.route(path: 'live', options: RouteOptions());
 await for (final request in server.requests()) {
   final session = await request.accept();
   print(session.state().connects);
@@ -48,8 +52,8 @@ Types are spelled without the `Moq` prefix (`Session`, `BroadcastProducer`,
 `Backoff`). Spans cross as a `Duration` (`stats.rtt`), and media times as an
 exact `Timestamp` with `toDuration()`; a track without a timescale has no
 time, so its frames carry `Timestamp.unscaled(groupKey)` instead (a datagram,
-its sequence). The lower-level generated API
-remains available through the re-exported `moq_ffi` package.
+its sequence). This package exports only the generated types its API names;
+depend on `moq_ffi` directly for the rest of the raw bindings.
 
 Flutter Web is not supported. Browser applications should use the TypeScript
 packages under `@moq/*`.

@@ -114,7 +114,6 @@ func ExampleClient_Route() {
 // Connect with pinned TLS material and read a stats snapshot.
 func ExampleClient_Session_stats() {
 	ctx := context.Background()
-
 	systemRoots := true
 	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{
 		TLS: moq.ClientTLS{
@@ -162,6 +161,29 @@ func ExampleListen() {
 	}
 }
 
+// Serve one broadcast to every session. Without a publish origin, each session gets its own.
+func ExampleWithServerPublishOrigin() {
+	ctx := context.Background()
+
+	origin := moq.NewOriginProducer()
+	server, err := moq.Listen(ctx, "127.0.0.1:4443", moq.WithTLSGenerate("localhost"), moq.WithServerPublishOrigin(origin))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer server.Close()
+
+	route, err := origin.Route("clock", moq.RouteOptions{})
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer route.Cancel()
+	// Publish tracks on route.Broadcast() here.
+
+	if err := server.Serve(ctx); err != nil && !moq.IsShutdown(err) {
+		log.Fatal(err)
+	}
+}
+
 // Drive the accept loop directly to decide which sessions to admit.
 func ExampleServer_All() {
 	ctx := context.Background()
@@ -180,9 +202,10 @@ func ExampleServer_All() {
 			log.Fatal(err)
 		}
 
-		// Reject anything that didn't arrive over QUIC.
-		if req.Transport() != moq.TransportQUIC {
-			_ = req.Reject(ctx, 403)
+		// Refuse a request with no query, where this server expects its token (`?jwt=`).
+		// A real server verifies the token before accepting.
+		if req.Query() == nil {
+			_ = req.RejectUnauthorized(ctx)
 			continue
 		}
 

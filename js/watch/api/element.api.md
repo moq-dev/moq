@@ -91,6 +91,4 @@ export default class extends HTMLElement {
 	get volume(): number;
 	set volume(value: number);
 }
-
-export function parseCatalogFormat(value: string | null): CatalogFormat | undefined;
 ```

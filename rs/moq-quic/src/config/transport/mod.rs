@@ -50,8 +50,9 @@ pub struct Config {
 	/// Maximum duration of inactivity to accept before timing out the connection, or `None` for
 	/// no timeout
 	///
-	/// The true idle timeout is the minimum of this and the peer's own. Must fit a QUIC varint in
-	/// milliseconds. Defaults to 30 seconds, as RFC 9308 section 3.2 recommends.
+	/// The true idle timeout is the minimum of this and the peer's own. Must be at least a
+	/// millisecond and fit a QUIC varint in milliseconds, since the wire's zero means none. Defaults to 30 seconds, as
+	/// RFC 9308 section 3.2 recommends.
 	///
 	/// **WARNING**: If a peer or its network path malfunctions or acts maliciously, an infinite
 	/// idle timeout can result in permanently hung futures!
@@ -67,8 +68,8 @@ pub struct Config {
 	/// handshake costs no more than an idle connection.
 	pub handshake_timeout: Duration,
 
-	/// Period of inactivity before sending a PING, `None` (the default) to derive it from the
-	/// negotiated idle timeout; zero also uses the default
+	/// Period of inactivity before sending a PING, or `None` (the default) to derive it from the
+	/// negotiated idle timeout. Zero is refused.
 	///
 	/// PINGs keep an inactive but otherwise healthy connection from timing out. Only one side of
 	/// any given connection needs to send them for the connection to be preserved. The derived interval is under a third of the idle timeout both peers settled
@@ -206,9 +207,12 @@ impl Config {
 		self.limits.validate()?;
 		if self
 			.idle_timeout
-			.is_some_and(|timeout| VarInt::try_from(timeout.as_millis()).is_err())
+			.is_some_and(|timeout| timeout.as_millis() == 0 || VarInt::try_from(timeout.as_millis()).is_err())
 		{
 			return Err(ConfigError::IdleTimeout);
+		}
+		if self.ping_interval.is_some_and(|interval| interval.is_zero()) {
+			return Err(ConfigError::PingInterval);
 		}
 		let mtu = INITIAL_MTU..=MAX_UDP_PAYLOAD;
 		if !mtu.contains(&self.initial_mtu)
@@ -268,7 +272,7 @@ impl Config {
 pub fn ping_interval(configured: Option<Duration>, idle_timeout: Option<Duration>) -> Duration {
 	// 3/10 leaves a lost PING room for another and its probe retransmits.
 	let derived = (idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT) * 3 / 10).max(Duration::from_nanos(1));
-	match configured.filter(|interval| !interval.is_zero()) {
+	match configured {
 		Some(interval) if idle_timeout.is_none_or(|timeout| interval < timeout) => interval,
 		_ => derived,
 	}
@@ -384,5 +388,20 @@ mod tests {
 		assert_eq!(config.validate(), Ok(()));
 		config.mtu.as_mut().unwrap().minimum_change = 0;
 		assert_eq!(config.validate(), Err(ConfigError::Mtu));
+	}
+
+	/// `None` is how to leave these unset; a zero would read as a setting it is not.
+	#[test]
+	fn validate_refuses_zero_timers() {
+		let config = Config {
+			idle_timeout: Some(Duration::ZERO),
+			..Config::default()
+		};
+		assert_eq!(config.validate(), Err(ConfigError::IdleTimeout));
+		let config = Config {
+			ping_interval: Some(Duration::ZERO),
+			..Config::default()
+		};
+		assert_eq!(config.validate(), Err(ConfigError::PingInterval));
 	}
 }

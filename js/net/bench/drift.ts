@@ -11,28 +11,8 @@ export async function run(): Promise<void> {
 	const payload = new Uint8Array([7]);
 	const iterations = 2000;
 	const warmup = 20;
-	const offsets = [0, 80, 40];
+	const offsets = [0, 40, 80];
 	try {
-		// The same reordered-PTS verdict runs here in Chromium before timing any work.
-		// No publisher limit, so the reader's own 80 ms max alone judges the reordered tail: a live join
-		// reaching back past every group, so it takes each still within that max.
-		const check = new Track.Producer("reordered").accept({ timescale: Time.Timescale.MILLI, maxAge: null });
-		// Ascending, so the first group read is the oldest the max keeps.
-		const reader = check.subscribe({
-			ranges: [{ start: { live: { min: null, max: Duration.millis(80) } }, order: "ascending" }],
-		});
-		try {
-			for (const timestamps of [[0], [100], [150, 200, 160]]) {
-				const group = hooks.appendNext(check);
-				for (const ms of timestamps) group.writeFrame({ payload, timestamp: Time.Timestamp.fromMillis(ms) });
-				group.finish();
-			}
-			if ((await reader.recvGroup())?.start !== 1n) throw new Error("B-frame tail rewound the drift edge");
-		} finally {
-			reader.close();
-			check.finish();
-			check.close();
-		}
 		console.log("time_mode,retained,publishers,readers,ns_per_frame");
 		for (const retained of [1, 64, 1024])
 			for (const publishers of [1, 4])
@@ -100,7 +80,7 @@ export async function run(): Promise<void> {
 								}
 								// A frameless candidate beyond one owed group keeps the ordered
 								// cursor parked while frames advance its presentation edge.
-								track.createGroup(BigInt(retained + 2));
+								hooks.createEmpty(track, BigInt(retained + 2));
 								waiting.push(...ordered);
 							}
 							let start = 0;

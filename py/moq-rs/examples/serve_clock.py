@@ -19,8 +19,10 @@ import moq
 
 
 async def run(bind: str, broadcast_name: str, track_name: str, host: str) -> None:
-    async with moq.Server(bind, tls_generate=[host]) as server:
-        route = server.route(broadcast_name, hidden=True)
+    # Every session is served from this origin; without one, each gets its own empty origin.
+    origin = moq.OriginProducer()
+    async with moq.Server(bind, tls_generate=[host], publish=origin) as server:
+        route = origin.route(broadcast_name, hidden=True)
         track = route.broadcast.publish_track(track_name, moq.TrackInfo(timescale=1_000_000))
         route.announce()
         print(f"serving {broadcast_name!r} track={track_name!r} on https://{server.local_addr}")
@@ -32,8 +34,7 @@ async def run(bind: str, broadcast_name: str, track_name: str, host: str) -> Non
             while True:
                 now = datetime.now(timezone.utc).replace(microsecond=0)
                 timestamp = moq.Timestamp(int(now.timestamp()), 1)
-                group = track.append_group(timestamp)
-                group.write_frame(now.strftime("%Y-%m-%d %H:%M:").encode(), timestamp)
+                group = track.append_group(now.strftime("%Y-%m-%d %H:%M:").encode(), timestamp)
 
                 current_minute = now.minute
                 while now.minute == current_minute:

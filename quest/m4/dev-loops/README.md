@@ -2,7 +2,7 @@
 
 ## Goal
 
-Cut local edit-compile-test and `just check` turnaround across Rust, FFI, JS/TS, and Nix by 5x to 25x (targeting ~3 to 5 s for warm incremental Rust and JS edits, and ~1 to 3 s for diff-scoped local lints), while moving generic cross-repo runner, linker, caching, and polyglot diff-scoped lint capabilities into `kixel-ai/swole` so `moq`, `moq.pro`, `studio`, `hang.live`, `kixel.quest`, `rind`, and `rust2` all share one fast tool.
+Cut local edit-compile-test and `just check` turnaround across Rust, FFI, JS/TS, and Nix by 5x to 25x (targeting ~3 to 5 s for warm incremental Rust and JS edits, and ~1 to 3 s for diff-scoped local lints), while moving generic cross-repo runner, linker, caching, and polyglot lint capabilities into `kixel-ai/swole` (Rust) and `kixel-ai/quest` (polyglot checks) so `moq`, `moq.pro`, `studio`, `hang.live`, `kixel.quest`, `rind`, and `rust2` all share one fast tool.
 
 Non-goals: changing GitHub merge-queue policy, runner concurrency, or `rs_cross` CI scope (explicitly left unchanged); building custom `moq`-only test runners or test caches that duplicate `kixel-ai/swole`; repeating previously rejected experiments (Cranelift, `--jobs-frontend=8`, thin LTO for release, `BTreeMap` key sharing).
 
@@ -14,13 +14,14 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 - Rust compile/link overhaul: ✅ full Rust overhaul ([split-moq-net-tests](/quest/m3/split-moq-net-tests.md) + [moq-wire split](/quest/m3/moq-wire-crate.md) + fast linker `mold`/`lld` + single `cdylib` FFI dev build + integration test binary consolidation), with anything generic planned and implemented in `kixel-ai/swole` (rejected: keeping `moq-net` one crate; skipping Rust build changes).
 - Workflow, queue, and JS/TS scope: ✅ local `just check`/Nix and incremental JS/TS only, leaving merge queue policy unchanged (rejected: changing merge queue batching/CI policy; merge queue only).
 - Cross-repo shared tooling home: ✅ grow `kixel-ai/swole` into the shared fast runner across `moq`, `moq.pro`, `studio`, `hang.live`, `kixel.quest`, `rind`, and `rust2` (fast-linker `mold`/`lld` support alongside `RUSTFLAGS`, `swole test`, diff-scoped polyglot repo lints over `mbx-cache`, and incremental Bun/TS checks), keeping `kixel-ai/quest` focused on quests and CPU admission, and keeping `moq`-specific wins here (rejected: splitting between `swole` and `quest`; creating a brand-new shared CLI repo; keeping `swole` Rust-only and optimizing only inside `moq`).
+  Superseded 2026-11-28 in `kixel-ai/swole` (maintainer, `/quest-plan`, swole's `quest/m0/fast-linker.md`): the polyglot check/lint/JS runner over `mbx-cache` moved to `kixel-ai/quest`, which owns `quest run` ([its CI epic](https://github.com/kixel-ai/quest/blob/main/quest/m0/ci/README.md)), and caches by content rather than by diff; `swole` keeps the fast linker and `swole test`.
 
 Children in this epic cover the `moq`-specific wins and the adoption of `kixel-ai/swole`:
 
 1. [Single cdylib FFI dev build and consolidated Rust integration test binaries](/quest/m4/dev-loops/ffi-and-test-linking.md)
 2. [Incremental JS/TS builds, parallel local checks, and cached TypeDoc API checks](/quest/m4/dev-loops/js-incremental.md)
 3. [Layered Nix devShells and workspace-hack diet](/quest/m4/dev-loops/nix-shells-and-hakari.md)
-4. [Adopt swole's fast linker, test runner, and polyglot diff-scoped checks](/quest/m4/dev-loops/adopt-swole-runner.md) (waits on `kixel-ai/swole`)
+4. [Adopt swole's fast linker and test runner, and quest's cached polyglot checks](/quest/m4/dev-loops/adopt-swole-runner.md) (waits on `kixel-ai/swole` and `kixel-ai/quest`)
 
 Once all children merge, record a before/after table of warm incremental Rust (`moq-net`, `moq-wire`, `moq-ffi`), JS (`@moq/net`), and non-code `just check` wall and CPU times in the closing PR.
 

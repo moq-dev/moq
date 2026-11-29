@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Assemble the dev.moq:moq-ffi Kotlin bindings package and stage it for
-# publication. (The dev.moq:moq wrapper is pure Kotlin and published
-# separately by release-kt-lib.yml.)
+# Assemble the dev.moq:moq-ffi Kotlin bindings package and stage it, with the
+# dev.moq:moq wrapper built on it, in $OUTPUT_DIR/maven-local for
+# infra/maven/upload.py. Both are signed when ORG_GRADLE_PROJECT_signingInMemoryKey
+# is set.
 #
 # Designed to run after the workflow has placed per-target moq-ffi
 # native libs into $LIB_DIR (one subdir per cargo target) and the
@@ -102,6 +103,17 @@ for entry in "${ANDROID_ABIS[@]}"; do
         continue
     fi
 
+    # rs/moq-ffi/build.sh checks a fresh build, but a tag's run may reuse a
+    # library built before the static runtime, which needs libc++_shared.so.
+    # Refuse it rather than publish an AAR that fails in System.loadLibrary. A
+    # needed library's name sits in the ELF's string table, so a byte search
+    # finds it without an ELF reader, which macOS lacks.
+    if LC_ALL=C grep -qaF 'libc++_shared.so' "$src"; then
+        echo "Error: $src needs libc++_shared.so, which the AAR does not ship." >&2
+        echo "       Stage this tag from a ref whose packager bundles it." >&2
+        exit 1
+    fi
+
     dest="$KT_DIR/moq-ffi/src/androidMain/jniLibs/$abi"
     mkdir -p "$dest"
     cp "$src" "$dest/"
@@ -158,4 +170,4 @@ GRADLE_CMD="$(type -P "$gradle_name")" || {
     exit 1
 }
 
-"$GRADLE_CMD" -p "$KT_DIR" "${GRADLE_ARGS[@]}" :moq-ffi:assemble :moq-ffi:publishToMavenLocal
+"$GRADLE_CMD" -p "$KT_DIR" "${GRADLE_ARGS[@]}" :moq-ffi:assemble :moq-ffi:publishToMavenLocal :moq:publishToMavenLocal

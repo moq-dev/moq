@@ -110,16 +110,18 @@ func (r *BroadcastRequests) Datagrams() (*DatagramRequests, error) {
 // DatagramRequests serves on-demand datagram tracks through their own queue.
 type DatagramRequests struct{ inner *ffi.MoqDatagramRequests }
 
-// Requested waits for the next datagram track requested by a consumer.
+// Requested waits for the next datagram track requested by a consumer, returning (nil, nil)
+// once the broadcast closes.
 func (r *DatagramRequests) Requested(ctx context.Context) (*DatagramRequest, error) {
-	inner, err := bridge.CallHandle(ctx, nil, r.inner.Requested)
-	if err != nil {
+	inner, err := bridge.Call(ctx, nil, r.inner.Requested)
+	if err != nil || inner == nil {
 		return nil, err
 	}
-	return &DatagramRequest{inner: inner}, nil
+	return &DatagramRequest{inner: *inner}, nil
 }
 
-// All ranges over on-demand datagram requests.
+// All ranges over on-demand datagram requests until the broadcast closes, a call errors, or
+// the loop breaks.
 func (r *DatagramRequests) All(ctx context.Context) iter.Seq2[*DatagramRequest, error] {
 	return bridge.Seq(ctx, r.inner.Cancel, r.Requested)
 }

@@ -91,7 +91,7 @@ test("publishes feedback where the catalog solicits it and follows the solicitat
 		await flush();
 		expect([...paths]).toEqual(["room/viewers/alice.echo"]);
 		expect((await read(origin, "room/viewers/alice.echo", clock)) as unknown).toEqual({
-			transport: { rtt: 20 },
+			transport: { rtt: Duration.millis(20) },
 			renditions: { video: { frames: 2, bytes: 20 }, audio: { underruns: 1 } },
 		});
 

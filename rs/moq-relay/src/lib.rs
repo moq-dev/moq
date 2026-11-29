@@ -62,9 +62,8 @@ fn configured_tier(label: Option<String>) -> Result<moq_net::stats::Tier, moq_ne
 
 pub use config::*;
 pub use connection::*;
-pub use fetch::*;
 #[cfg(feature = "test-support")]
-pub use incoming::{Accepted, Incoming};
+pub use incoming::Accepted;
 pub use relay::*;
 #[cfg(feature = "test-support")]
 pub use test_support::*;

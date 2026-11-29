@@ -1,6 +1,6 @@
 import { Duration } from "@moq/clock";
 import type * as Catalog from "@moq/hang/catalog";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast";
 import { SupportProbe } from "../support-probe";
 import { decoderConfigKey } from "./config";
@@ -20,24 +20,27 @@ export type SourceInput = {
 	target: Getter<Target | undefined>;
 };
 
+/** Constructor options for {@link Source}. */
+export type SourceProps = Inputs<SourceInput>;
+
 /** Signals the source derives. */
 export type SourceOutput = {
-	catalog: Signal<Catalog.Audio | undefined>;
-	available: Signal<Record<string, Catalog.AudioConfig>>;
+	catalog: Getter<Catalog.Audio | undefined>;
+	available: Getter<Record<string, Catalog.AudioConfig>>;
 
 	// Why no rendition can be chosen, or undefined while healthy or still probing. A
 	// `NotSupportedError` means the browser can decode none of the catalog's renditions.
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 
-	track: Signal<string | undefined>;
-	config: Signal<Catalog.AudioConfig | undefined>;
+	track: Getter<string | undefined>;
+	config: Getter<Catalog.AudioConfig | undefined>;
 
 	/**
 	 * The jitter the selected rendition advertises: a floor on the decoder's playout target.
 	 *
 	 * @internal Feeds the decoder.
 	 */
-	jitter: Signal<Duration | undefined>;
+	jitter: Getter<Duration | undefined>;
 };
 
 /**
@@ -51,7 +54,7 @@ export class Source {
 	// Renditions the WebCodecs decoder, or its polyfill, cannot play are filtered out.
 	#probe = new SupportProbe<Catalog.AudioConfig>("audio", { supported, key: decoderConfigKey });
 
-	readonly #out: SourceOutput = {
+	readonly #out = {
 		catalog: new Signal<Catalog.Audio | undefined>(undefined),
 		available: new Signal<Record<string, Catalog.AudioConfig>>({}),
 		error: this.#probe.error,
@@ -60,13 +63,13 @@ export class Source {
 		jitter: new Signal<Duration | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<SourceOutput> = this.#out;
 	/** Whether rendition support is still being resolved. @internal */
 	readonly pending: Getter<boolean> = this.#probe.pending;
 
 	#signals = new Effect();
 
-	constructor(props?: Inputs<SourceInput>) {
+	constructor(props?: SourceProps) {
 		this.in = {
 			broadcast: getter(props?.broadcast),
 			target: getter(props?.target),

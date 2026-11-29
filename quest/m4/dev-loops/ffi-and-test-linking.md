@@ -28,5 +28,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Adopt swole's fast linker, test runner, and polyglot diff-scoped checks](/quest/m4/dev-loops/adopt-swole-runner.md) - adds `mold`/`lld` on top of fewer link invocations
+- [Adopt swole's fast linker and test runner, and quest's cached polyglot checks](/quest/m4/dev-loops/adopt-swole-runner.md) - adds `mold`/`lld` on top of fewer link invocations
 - [Audit build and CI cost](/quest/m3/audit-cost.md) - tracks link and build CPU baselines
