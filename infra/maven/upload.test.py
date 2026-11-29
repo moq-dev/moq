@@ -81,7 +81,8 @@ class UploadTest(unittest.TestCase):
         self.run_upload(self.stage("a", "moq-ffi", "0.4.28", ["jvm", "android"]))
         order = self.bucket.order
         metadata = [key for key in order if "maven-metadata" in key]
-        self.assertTrue(all(order.index(key) > max(order.index(k) for k in order if "/0.4.28/" in k) for key in metadata))
+        last_artifact = max(order.index(key) for key in order if "/0.4.28/" in key)
+        self.assertTrue(all(order.index(key) > last_artifact for key in metadata))
         self.assertEqual(
             [key for key in metadata if key.endswith(".xml")],
             [
@@ -92,9 +93,7 @@ class UploadTest(unittest.TestCase):
         )
         self.assertNotIn("dev/moq/moq-ffi/maven-metadata-local.xml", self.bucket.files)
         jar = "dev/moq/moq-ffi-jvm/0.4.28/moq-ffi-jvm-0.4.28.jar"
-        self.assertEqual(
-            self.bucket.files[f"{jar}.sha1"], upload.CHECKSUMS["sha1"](b"jar").hexdigest()
-        )
+        self.assertEqual(self.bucket.files[f"{jar}.sha1"], upload.CHECKSUMS["sha1"](b"jar").hexdigest())
         self.assertIn(f"{jar}.asc.sha256", self.bucket.files)
         self.assertEqual(self.versions("moq-ffi"), ["0.4.28"])
 

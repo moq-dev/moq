@@ -125,8 +125,6 @@ jobs:
     # can run from any branch.
     environment: ${{ needs.source.outputs.publish == 'true' && 'publish' || '' }}
     env:
-      LIB_PREFIX: ${{ needs.source.outputs.reuse-native == 'true' && 'default' || 'kotlin' }}
-      BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
       BUILD_VERSION: ${{ needs.source.outputs.version || needs.ffi.outputs.version }}
 
     steps:
@@ -171,6 +169,9 @@ jobs:
 
       - name: Select native artifacts
         id: native
+        env:
+          LIB_PREFIX: ${{ needs.source.outputs.reuse-native == 'true' && 'default' || 'kotlin' }}
+          BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
         run: just gh ffi pattern
 
       # A github-token makes the download read another run's artifacts; without
@@ -184,6 +185,9 @@ jobs:
           github-token: ${{ needs.source.outputs.tag != '' && github.token || '' }}
 
       - name: Flatten lib layout
+        env:
+          LIB_PREFIX: ${{ needs.source.outputs.reuse-native == 'true' && 'default' || 'kotlin' }}
+          BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
         run: just gh ffi stage
 
       - name: Download bindings

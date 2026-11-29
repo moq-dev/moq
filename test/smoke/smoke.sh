@@ -114,19 +114,19 @@ needs() {
 
 TMP=$(mktemp -d)
 RELAY_PID=""
-PY=""             # python interpreter with moq-rs installed (set in prepare)
-GO_SMOKE=""       # compiled Go client binary (set in prepare)
-SWIFT_SMOKE=""    # compiled Swift client binary (set in prepare)
-KOTLIN_SMOKE=""   # Kotlin run script from `gradle installDist` (set in prepare)
-KOTLIN_FFI_VERSION=""  # dev.moq:moq-ffi the newest moq-ffi-v* tag published (kotlin_resolve)
-KOTLIN_MOQ_VERSION=""  # dev.moq:moq that tag carries (kotlin_resolve)
-C_SMOKE=""        # C client, hand-rolled -I/-L/-l build (set in prepare)
-C_PC_SMOKE=""     # C client, built via pkg-config + moq.pc (set in prepare)
-C_CMAKE_SMOKE=""  # C client, built via the shipped CMake package (set in prepare)
-LIBMOQ_ROOT=""    # extracted libmoq prebuilt tarball root, shared by the 3 C builds
-LIBMOQ_OS_LIBS="" # system libs for the hand-rolled C build (set in libmoq_fetch)
-GST_PLUGIN_DIR="" # dir holding the moq-gst plugin (libgstmoq.{so,dylib}; set in prepare)
-BROKEN_LANGS=""   # clients whose public package failed to install/build
+PY=""                 # python interpreter with moq-rs installed (set in prepare)
+GO_SMOKE=""           # compiled Go client binary (set in prepare)
+SWIFT_SMOKE=""        # compiled Swift client binary (set in prepare)
+KOTLIN_SMOKE=""       # Kotlin run script from `gradle installDist` (set in prepare)
+KOTLIN_FFI_VERSION="" # dev.moq:moq-ffi the newest moq-ffi-v* tag published (kotlin_resolve)
+KOTLIN_MOQ_VERSION="" # dev.moq:moq that tag carries (kotlin_resolve)
+C_SMOKE=""            # C client, hand-rolled -I/-L/-l build (set in prepare)
+C_PC_SMOKE=""         # C client, built via pkg-config + moq.pc (set in prepare)
+C_CMAKE_SMOKE=""      # C client, built via the shipped CMake package (set in prepare)
+LIBMOQ_ROOT=""        # extracted libmoq prebuilt tarball root, shared by the 3 C builds
+LIBMOQ_OS_LIBS=""     # system libs for the hand-rolled C build (set in libmoq_fetch)
+GST_PLUGIN_DIR=""     # dir holding the moq-gst plugin (libgstmoq.{so,dylib}; set in prepare)
+BROKEN_LANGS=""       # clients whose public package failed to install/build
 
 mark_broken() {
     # A client whose published package won't install/build fails only its own

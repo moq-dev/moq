@@ -5,7 +5,7 @@ description: Coroutines and Flow for Android and the JVM via dev.moq:moq
 
 # Kotlin
 
-[![maven.moq.dev](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fmaven.moq.dev%2Fdev%2Fmoq%2Fmoq%2Fmaven-metadata.xml&label=maven.moq.dev)](https://maven.moq.dev/dev/moq/moq/maven-metadata.xml)
+[![maven.moq.dev](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fmaven.moq.dev%2Fdev%2Fmoq%2Fmoq%2Fmaven-metadata.xml\&label=maven.moq.dev)](https://maven.moq.dev/dev/moq/moq/maven-metadata.xml)
 
 `dev.moq:moq` on maven.moq.dev: a Kotlin Multiplatform wrapper with a
 `Moq.connect(...)` facade, `Flow`s for every live sequence, and structured

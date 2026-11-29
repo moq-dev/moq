@@ -203,7 +203,9 @@ class Rclone:
         )
 
     def put(self, local, path):
-        self.run("copyto", str(local), f"{self.remote}/{path}", "--checksum", "--header-upload", f"Cache-Control: {MUTABLE}")
+        self.run(
+            "copyto", str(local), f"{self.remote}/{path}", "--checksum", "--header-upload", f"Cache-Control: {MUTABLE}"
+        )
 
 
 def upload(root, bucket, reuse, now):
@@ -213,7 +215,7 @@ def upload(root, bucket, reuse, now):
     if unknown:
         raise UploadError(f"--reuse names no staged root: {', '.join(sorted(unknown))}")
 
-    metadata = {publication.coord: bucket.read(f"{publication.path}/{METADATA}") for publication in publications.values()}
+    metadata = {coord: bucket.read(f"{publication.path}/{METADATA}") for coord, publication in publications.items()}
     pending = []
     for module in grouped:
         root_publication = module[-1]

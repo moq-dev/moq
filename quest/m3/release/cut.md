@@ -324,7 +324,7 @@ candidate:
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
 - [Remove checks: write from self-hosted queue reporting and drop gh-readonly-queue from cache-write](/quest/m0/queue-report-isolation.md) - removes `checks: write` from shared PR runners and `gh-readonly-queue` from `cache-write`
-- [Kotlin publishes to maven.moq.dev on Backblaze B2](/quest/m0/kt-maven-b2.md) - the cut's Kotlin release has a repository with no monthly size limit; `quest/m2/ffi-size.md` no longer gates the cut, so move it to m3 if it is still open
+- [maven.moq.dev serves Kotlin, from 0.4.28 on](/quest/m0/kt-maven-b2.md) - the cut's Kotlin release has a repository with no monthly size limit; `quest/m2/ffi-size.md` no longer gates the cut, so move it to m3 if it is still open
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed

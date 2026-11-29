@@ -71,4 +71,4 @@ and the cut does not wait on the `moq-transport` decision.
 
 ## Related
 
-- [Kotlin publishes to maven.moq.dev on Backblaze B2](/quest/m0/kt-maven-b2.md) - replaces Maven Central, so no publishing limit applies
+- [maven.moq.dev serves Kotlin, from 0.4.28 on](/quest/m0/kt-maven-b2.md) - replaces Maven Central, so no publishing limit applies
