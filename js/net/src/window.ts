@@ -537,7 +537,7 @@ function placedAt(joining: Joining | undefined): bigint | undefined {
  * `ranges` as a copy asked from `floor` through the exclusive `end` asks for them, and the group each
  * live join among them is {@link Subscription.placed | placed} at, by index: as {@link clamped} places
  * them, except a live join with a max, which stays itself, placed at the group {@link clamped} starts
- * it at. As a time start it would read as history, whose groups never go stale. A join `placed`
+ * it at. As a time start it would read as history, whose groups never go stale. A range `placed`
  * already starts no earlier than where it was placed, and stays placed whatever the bounds. A time
  * that settled past itself, no group starting at or before it, is placed at the start
  * {@link clamped} gives it too: asked there as a time, a lookup would move past that key again.
@@ -573,6 +573,8 @@ export function asked(
 			continue;
 		}
 		if (typeof start !== "object" || start.live.max === null || typeof clamp.start !== "bigint" || isEmpty(clamp)) {
+			// One placed already stays placed where it now starts, as a nested front asks it again.
+			if (group !== undefined && typeof clamp.start === "bigint" && !isEmpty(clamp)) at.set(index, clamp.start);
 			out.push(clamp);
 			continue;
 		}

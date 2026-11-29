@@ -2387,6 +2387,65 @@ test("lite draft-07: a time start a copy's oldest range covers waits for an answ
 	}
 });
 
+// A relay's copy over a wire that may never name a start names the keys a range answered below where
+// delivery resolved owes once its reader stops waiting for them, but not those from a group still
+// streaming among them on: its GROUP_END tells the starts inside its span. The keys below that group
+// go out at once, whether the copy's upstream named them or ended its feed without. Mirrors the Rust
+// `lite07_owed_keys_wait_for_a_group_streaming_among_them`.
+test.each([true, false])(
+	"lite draft-07: owed keys wait for a group streaming among them (upstream names the prefix: %p)",
+	async (namesPrefix) => {
+		using clock = manual();
+		const version = Version.DRAFT_07;
+		const sub = await servedSubscription({ version, ranges: [{ start: { absolute: 5000n } }] });
+		const notFound = { error: new StreamError(StreamCode.NotFound) };
+		const next = async () => {
+			const resp = await decodeSubscribeResponse(sub.client.reader, version);
+			if ("start" in resp) return { start: [resp.start.id, resp.start.start] };
+			if ("drop" in resp) return { drop: [resp.drop.start, resp.drop.end] };
+			throw new Error(`unexpected ${Object.keys(resp)}`);
+		};
+		try {
+			hooks.receiveTrack(sub.track);
+			hooks.startTrack(sub.track, { start: 5000n });
+			hooks.answerEdge(sub.track);
+			sub.serve(5000n);
+			expect(await sub.servedSequence()).toBe(5000n);
+			expect(await next()).toEqual({ start: [0n, 5000n] });
+			// A range below where delivery resolved, which the copy asks its upstream for anew.
+			await replayUpdate({
+				priority: 0,
+				ranges: [{ start: { absolute: 4500n }, end: { absolute: 4900n } }],
+			}).encode(sub.client.writer, version);
+			hooks.startTrack(sub.track, { start: 4500n, requested: 4500n });
+			expect(await next()).toEqual({ start: [1n, 4500n] });
+
+			// The peer never reads the end of group 4700's stream.
+			void sub.stall();
+			const group = sub.track.createGroup(4700n);
+			group.writeFrame(textFrame("x", Timestamp.fromMillis(4700)));
+			group.finishAt(4800n);
+			expect(await sub.servedHeader()).toBe(4700n);
+			if (namesPrefix) hooks.dropTrackGroups(sub.track, 4500n, 4700n, notFound);
+			hooks.dropTrackGroups(sub.track, 4800n, 4900n, notFound);
+			if (namesPrefix) expect(await next()).toEqual({ drop: [4500n, 4700n] });
+			expect(await next()).toEqual({ drop: [4800n, 4900n] });
+			if (!namesPrefix) {
+				const prefix = next();
+				expect(await settlesWithin(prefix, clock, IDLE_MS)).toBe(false);
+				// The upstream ends the copy's feed, never having named them.
+				hooks.cacheTrack(sub.track);
+				expect(await settlesWithin(prefix, clock)).toBe(true);
+				expect(await prefix).toEqual({ drop: [4500n, 4700n] });
+			}
+			// The rest waits for the group's stream, which never ends.
+			expect(await settlesWithin(next(), clock, IDLE_MS)).toBe(false);
+		} finally {
+			await sub.close();
+		}
+	},
+);
+
 // A copy whose feed start resolved before its upstream said where the live edge is resolves delivery
 // with no range answered: a range following the edge waits for it. A skip given up meanwhile waits
 // for that START too, since a subscriber reads none before the first. Mirrors the Rust

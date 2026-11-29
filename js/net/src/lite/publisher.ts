@@ -2567,21 +2567,25 @@ export class Publisher {
 		// With nothing left to hand out, no group a range owes below where delivery resolved is still to
 		// go out, so the keys the copy no longer waits for are due to be named. A group still streaming
 		// among them tells the starts inside its span with its GROUP_END, which the copy may not know
-		// yet, so they wait for its stream to end. Takes the due keys off `owed`, arming the park for
-		// the rest when none is due. Synchronous, so nothing changes unwatched before the park. Mirrors
-		// the Rust `TrackRun::name_owed`.
+		// yet, so the keys from the lowest such group on wait for its stream to end, while those below
+		// it are due at once. Takes the due keys off `owed`, arming the park for the rest when none is
+		// due. Synchronous, so nothing changes unwatched before the park. Mirrors the Rust
+		// `TrackRun::name_owed`.
 		const dueOwed = (): Run[] => {
 			const due: Run[] = [];
 			if (owed.size === 0) return due;
 			let streams = false;
 			for (const [id, keys] of [...owed]) {
-				if ([...streaming].some((start) => start >= keys.start && start < keys.end)) {
-					streams = true;
-					continue;
+				let held: bigint | undefined;
+				for (const start of streaming) {
+					if (start >= keys.start && start < keys.end && (held === undefined || start < held)) held = start;
 				}
-				if (hooks.owes(track, keys.start, keys.end)) continue;
-				owed.delete(id);
-				due.push(keys);
+				streams ||= held !== undefined;
+				const end = held ?? keys.end;
+				if (end <= keys.start || hooks.owes(track, keys.start, end)) continue;
+				if (held === undefined) owed.delete(id);
+				else owed.set(id, { start: held, end: keys.end });
+				due.push({ start: keys.start, end });
 			}
 			if (due.length > 0) return due;
 			// The check armed a wait on time (see `hooks.owes`), which the wait armed earlier this pass,

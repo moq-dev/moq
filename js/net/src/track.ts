@@ -839,8 +839,8 @@ class TrackState {
 	// One-shot group reads need FETCH, even when metadata has not reported a live edge. A failed
 	// fill answer is a fetch's outcome, as a Rust fetch hears its fill's, so it is not withheld.
 	fetch = false;
-	// Bumped when a wire subscription declares or resolves where its live feed starts, so a
-	// publisher holding its first group for that answer wakes.
+	// Bumped when a wire subscription declares or resolves where its live feed starts, or ends, so a
+	// publisher holding its first group for that answer, or a reader waiting on the feed, wakes.
 	startChanged = new Signal(0);
 	latest?: bigint;
 	// One past the highest group received, including evicted content.
@@ -1750,8 +1750,12 @@ export class Producer {
 		hooks.cacheTrack = (producer) => {
 			producer.#wire = undefined;
 			producer.#placing++;
-			// Nothing feeds the tail anymore, so it owes nothing and readers end at the boundary.
-			for (const state of [producer.#state, ...producer.#sinks]) state.owed.set(false);
+			// Nothing feeds the tail anymore, so it owes nothing and readers end at the boundary. A reader
+			// waiting on a gap the feed owed wakes to stop waiting.
+			for (const state of [producer.#state, ...producer.#sinks]) {
+				state.owed.set(false);
+				state.startChanged.update((rev) => rev + 1);
+			}
 			producer.#endLargest();
 		};
 		hooks.refuseLive = (producer, edge, error) => {

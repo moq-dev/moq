@@ -795,6 +795,34 @@ describe("ranges", () => {
 		});
 	});
 
+	// A range placed already, as a time an outer front placed past itself or a live join with no
+	// max, is asked from where it was placed and stays placed there, as a nested front asks it
+	// again; one its bounds leave empty is placed nowhere. Mirrors the Rust
+	// `a_placed_range_keeps_its_placed_time`.
+	test("a placed range keeps its placed time", () => {
+		const placed = (group?: bigint) => new Map(group === undefined ? [] : [[0, group]]);
+		// An outer front placed `Time(10)..=20` at 11, no group starting at or before 10.
+		const nested = [range(time(11n), time(20n))];
+		const settled = [{ start: 11n, end: 21n, floored: true }];
+		expect(asked(nested, undefined, undefined, [], placed(11n))).toEqual({ ranges: nested, placed: placed(11n) });
+		expect(asked(nested, undefined, 15n, settled, placed(11n))).toEqual({
+			ranges: [range(time(11n), time(14n))],
+			placed: placed(11n),
+		});
+		expect(asked(nested, 13n, undefined, settled, placed(11n))).toEqual({
+			ranges: [range(time(13n), time(20n))],
+			placed: placed(13n),
+		});
+		expect(asked(nested, 25n, undefined, settled, placed(11n)).placed).toEqual(placed());
+		const join: Range = { start: { live: { min: null, max: null } } };
+		expect(asked([join], undefined, undefined, [], placed(5n))).toEqual({
+			ranges: [groups(5n)],
+			placed: placed(5n),
+		});
+		const capped = asked([join], undefined, 3n, [], placed(5n));
+		expect(isEmpty(capped.ranges[0]) && capped.placed.size === 0).toBe(true);
+	});
+
 	test("ranges are checked rather than served widened", () => {
 		expect(rangesOf([range(time(1n))])).toEqual([range(time(1n))]);
 		expect(() => rangesOf([{ start: -1n }])).toThrow(TypeError);

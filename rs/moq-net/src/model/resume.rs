@@ -14701,9 +14701,10 @@ mod test {
 	}
 
 	/// A placed live join with no `max` is asked as a time start from where it was placed,
-	/// and keeps that time; one the copy's end leaves empty keeps none.
+	/// and keeps that time; one the copy's end leaves empty keeps none. So does a time an outer
+	/// front placed past itself, as a nested front asks it again.
 	#[test]
-	fn a_placed_join_without_a_max_keeps_its_placed_time() {
+	fn a_placed_range_keeps_its_placed_time() {
 		let join = track::Range::from(track::Start::Live { min: None, max: None });
 		let (range, keep) = asked(&join, Some(5), None, None, None);
 		assert_eq!(range.start, track::Start::Time(5));
@@ -14711,6 +14712,27 @@ mod test {
 		let (range, keep) = asked(&join, Some(5), None, Some(3), None);
 		assert!(range.is_empty());
 		assert_eq!(keep, None);
+
+		// An outer front placed `Time(10)..=20` at 11, no group starting at or before 10.
+		let nested = track::Range {
+			start: track::Start::Time(11),
+			end: Some(20),
+			..Default::default()
+		};
+		let settled = Some(Resolved {
+			start: 11,
+			end: Some(21),
+			floored: true,
+		});
+		assert_eq!(asked(&nested, Some(11), None, None, None), (nested, Some(11)));
+		let (range, keep) = asked(&nested, Some(11), None, Some(15), settled);
+		assert_eq!(
+			(range.start, range.end, keep),
+			(track::Start::Time(11), Some(14), Some(11))
+		);
+		let (range, keep) = asked(&nested, Some(11), Some(13), None, settled);
+		assert_eq!((range.start, keep), (track::Start::Time(13), Some(13)));
+		assert_eq!(asked(&nested, Some(11), Some(25), None, settled).1, None);
 	}
 
 	/// Every live reader counts toward the demand on a new copy however many readers came

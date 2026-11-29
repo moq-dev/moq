@@ -6286,11 +6286,15 @@ impl Ranges {
 			.collect()
 	}
 
-	/// Range `id` owes no key below where delivery resolved any more.
-	fn settle(&mut self, id: u64) {
-		if let Some(state @ RangeState::Started(Some(_))) = self.states.get_mut(&id) {
-			*state = RangeState::Started(None);
-			self.owing -= 1;
+	/// Range `id` owes no key below `through` any more, and none at all once that reaches its end.
+	fn settle(&mut self, id: u64, through: u64) {
+		match self.states.get_mut(&id) {
+			Some(RangeState::Started(Some(owed))) if through < owed.end => owed.start = owed.start.max(through),
+			Some(state @ RangeState::Started(Some(_))) => {
+				*state = RangeState::Started(None);
+				self.owing -= 1;
+			}
+			_ => {}
 		}
 	}
 
@@ -7664,9 +7668,10 @@ impl TrackRun {
 	/// copy's reader no longer waits for: no fill of its is out for one, and its live feed lands
 	/// none within the copy's arrival grace. What its upstream delivered or named went out
 	/// already, so only the rest is named. A group still streaming among them tells the starts
-	/// inside its span with its GROUP_END, which the copy may not know yet, so they wait for its
-	/// stream to end. Parks `waiter` until that grace folds, or that stream ends. Returns whether
-	/// any was buffered.
+	/// inside its span with its GROUP_END, which the copy may not know yet, so the keys from the
+	/// lowest such group on wait for its stream to end, while those below it go out at once.
+	/// Parks `waiter` until that grace folds, or that stream ends. Returns whether any was
+	/// buffered.
 	fn name_owed(
 		&mut self,
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
@@ -7677,12 +7682,16 @@ impl TrackRun {
 		};
 		let mut named = false;
 		for (id, owed) in ranges.owed() {
-			let keys = owed.start..owed.end;
-			if self.children.iter().any(|serve| keys.contains(&serve.key)) || self.track.owes(keys.clone(), waiter) {
+			let streaming = (self.children.iter())
+				.map(|serve| serve.key)
+				.filter(|key| (owed.start..owed.end).contains(key))
+				.min();
+			let keys = owed.start..streaming.unwrap_or(owed.end);
+			if keys.is_empty() || self.track.owes(keys.clone(), waiter) {
 				continue;
 			}
 			if let Some(ranges) = self.answer.ranges() {
-				ranges.settle(id);
+				ranges.settle(id, keys.end);
 			}
 			named |= self.drop_range(keys, &Hole::drop(StreamError::NotFound), writer)?;
 		}
@@ -13325,11 +13334,20 @@ mod serve_group_test {
 	}
 
 	/// A relay's copy over a wire that may never name a start names the keys a range answered
-	/// below where delivery resolved owes once its reader stops waiting for them, but not while a
-	/// group among them still streams, though the copy holds it whole: its GROUP_END tells the
-	/// starts inside its span.
+	/// below where delivery resolved owes once its reader stops waiting for them, but not those
+	/// from a group still streaming among them on, though the copy holds it whole: its GROUP_END
+	/// tells the starts inside its span. The keys below that group go out at once, whether the
+	/// copy's upstream named them or ended its feed without.
 	#[kio::test]
 	async fn lite07_owed_keys_wait_for_a_group_streaming_among_them() {
+		owed_keys_around_a_streaming_group(true).await;
+		owed_keys_around_a_streaming_group(false).await;
+	}
+
+	/// See `lite07_owed_keys_wait_for_a_group_streaming_among_them`: the copy's upstream drops the
+	/// keys past group 4700, and those before it only when `names_prefix`.
+	#[expect(clippy::single_range_in_vec_init, reason = "the drops are a list, here one")]
+	async fn owed_keys_around_a_streaming_group(names_prefix: bool) {
 		let mut track = track::Producer::new(
 			Arc::new(broadcast::Info::default()),
 			"test",
@@ -13345,7 +13363,8 @@ mod serve_group_test {
 		let gate = kio::Producer::new(false);
 		let (mut run, mut writer, log) = lite07_run(SinkSession::gated_uni(gate.consume()), subscriber);
 		asked(&mut run, &bounds.ranges);
-		let waiter = kio::Waiter::noop();
+		let woken = Arc::new(Woken::default());
+		let waiter = kio::Waiter::new(std::task::Waker::from(woken.clone()));
 		track.start_resolved(5000).unwrap();
 		write_group(&mut track, 5000, 5000);
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
@@ -13362,6 +13381,14 @@ mod serve_group_test {
 				})
 				.collect()
 		};
+		let owed = |run: &mut TrackRun| -> Option<Vec<(u64, Range<u64>)>> {
+			let ranges = run.answer.ranges()?;
+			Some(
+				(ranges.owed().into_iter())
+					.map(|(id, owed)| (id, owed.start..owed.end))
+					.collect(),
+			)
+		};
 		let answered = responses(&mut writer, &log).await;
 		assert_eq!(starts(&answered), [(0, Some(5000)), (1, Some(4500))], "{answered:?}");
 		assert_eq!(drops(&answered), [], "the copy still waits: {answered:?}");
@@ -13372,25 +13399,36 @@ mod serve_group_test {
 			.unwrap();
 		group.finish_at(4800).unwrap();
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
-		// The copy's upstream drops the rest, so it waits for none of the range's keys.
-		track.drop_groups(4500..4700, StreamError::NotFound);
+		if names_prefix {
+			track.drop_groups(4500..4700, StreamError::NotFound);
+		}
 		track.drop_groups(4800..4901, StreamError::NotFound);
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
+		let named = match names_prefix {
+			true => [4500..4700, 4800..4901],
+			false => {
+				let waiting = responses(&mut writer, &log).await;
+				assert_eq!(drops(&waiting), [4800..4901], "the copy still waits: {waiting:?}");
+				// The upstream ends the copy's feed, never having named them.
+				woken.0.store(false, Ordering::Relaxed);
+				track.set_idle();
+				assert!(woken.0.load(Ordering::Relaxed), "the feed ending wakes the run");
+				while run.poll_step(&mut writer, &waiter).is_ready() {}
+				[4800..4901, 4500..4700]
+			}
+		};
 		assert!(!run.track.owes(4500..4901, &waiter), "the copy stopped waiting");
 		let streaming = responses(&mut writer, &log).await;
-		assert_eq!(drops(&streaming), [4500..4700, 4800..4901], "{streaming:?}");
+		assert_eq!(drops(&streaming), named, "while the group streams: {streaming:?}");
+		assert_eq!(owed(&mut run), Some(vec![(1, 4700..4901)]), "held for the stream");
 
 		*gate.write().ok().unwrap() = true;
 		for _ in 0..100 {
 			let _ = run.poll_step(&mut writer, &waiter);
 		}
 		let ended = responses(&mut writer, &log).await;
-		assert_eq!(drops(&ended), [4500..4700, 4800..4901], "{ended:?}");
-		assert_eq!(
-			run.answer.ranges().map(|ranges| ranges.owed().len()),
-			Some(0),
-			"settled"
-		);
+		assert_eq!(drops(&ended), named, "{ended:?}");
+		assert_eq!(owed(&mut run), Some(Vec::new()), "settled");
 	}
 
 	/// A copy fed over a wire before lite-07, whose answers say nothing of the live edge, learns
