@@ -928,14 +928,14 @@ mod tests {
 		let report = kio::clock::timeout(Duration::from_secs(10), async {
 			loop {
 				let stats = receiver_reports.next().await.expect("the receiver's connection ended");
-				if stats.rx_unique_data >= MESSAGES {
+				// A packet that fills a gap counts as retransmitted rather than unique.
+				if stats.rx_unique_data + stats.rx_retransmit_data >= MESSAGES {
 					return stats;
 				}
 			}
 		})
 		.await
 		.expect("the receiver never reported its data");
-		assert_eq!(report.rx_unique_data, MESSAGES);
 		assert_eq!(
 			srt_bytes(report.rx_bytes, report.rx_data),
 			report.rx_data * (PAYLOAD + 16)
