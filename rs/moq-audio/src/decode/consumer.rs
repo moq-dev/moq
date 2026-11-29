@@ -379,7 +379,14 @@ impl Consumer {
 	///
 	/// A player whose playout delay moves calls this to keep the subscription reaching as far
 	/// behind it, as `moq play` keeps it at the delay plus its time stretch.
+	///
+	/// A history subscription, [`Start::Oldest`] with no [`Delay::max`], reads every group in
+	/// order and ignores it: the transport delivers nothing past a missing group, so there is no
+	/// budget to skip at.
 	pub fn set_max_delay(&mut self, max: std::time::Duration) {
+		if self.options.start == Start::Oldest && self.options.delay.max.is_none() {
+			return;
+		}
 		self.options.delay = self.options.delay.with_max(max);
 		self.track.set_delay(self.stated());
 		self.max_delay = max.min(self.max_age.unwrap_or(std::time::Duration::MAX));
@@ -1282,6 +1289,38 @@ mod tests {
 
 		consumer.set_max_delay(Duration::from_secs(9));
 		assert_eq!(consumer.max_delay(), Duration::from_secs(5));
+	}
+
+	/// A history subscription reads every group in order, so a moved max delay leaves it, and the
+	/// budget it reports, as they were.
+	#[tokio::test(start_paused = true)]
+	async fn a_history_subscription_ignores_a_moved_max_delay() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let track = broadcast
+			.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
+			.unwrap();
+		let catalog = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 1);
+		let mut consumer = Consumer::new(
+			&broadcast.consume(),
+			&catalog,
+			"audio",
+			Options {
+				start: Start::Oldest,
+				delay: Delay {
+					max: None,
+					..Delay::default()
+				},
+				..Options::new()
+			},
+		)
+		.await
+		.unwrap();
+		let before = track.subscription().unwrap();
+		let budget = consumer.max_delay();
+		consumer.set_max_delay(Duration::ZERO);
+		assert_eq!(consumer.options().delay.max, None);
+		assert_eq!(consumer.max_delay(), budget);
+		assert_eq!(track.subscription().unwrap(), before);
 	}
 
 	#[tokio::test(start_paused = true)]

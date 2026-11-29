@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
 - [**breaking**] `Frame::new` takes `(timestamp, data)`, in field order.
 - [**breaking**] `decode::Read::Gap::duration` is a `std::time::Duration`.
+- `decode::Consumer::set_max_delay` leaves a history subscription (`Start::Oldest` with no `Delay::max`) unchanged, as `moq_video` does: it reads every group in order, so there is no budget to skip at.
 - `decode::Consumer` conceals lost SILK and hybrid Opus packets (speech, the
   `Voice` encoder kind, low bitrates) as it already did CELT ones, instead of
   reading the loss as a `Read::Gap`. Opus now encodes and decodes through
