@@ -44,8 +44,11 @@ CONSTANTS
     W,          \* the connection receive window
     SW,         \* the stream receive window
     Ahead,      \* `pace::AHEAD`, the most a writer runs ahead of its fastest reader
-    Late,       \* a group's first reader may arrive after its writer started
-    Leave,      \* a group's last reader may leave it
+    Late,       \* a group's first reader may pick it up after its writer started, or every
+                \* cursor pass it over first
+    Leave,      \* a group's last reader may leave
+    Reopen,     \* a group nobody was owed may be owed again: a cursor widens back onto it, or a
+                \* new reader picks it up after its readers left
     Plain,      \* streams read with `read()`, never leased
     Shrink      \* how far the connection window may shrink once, or 0
 
@@ -93,7 +96,8 @@ VARIABLES
     \* the group
     wr,         \* units its writer wrote
     rd,         \* where the last frame its fastest reader took ends
-    held,       \* whether a reader holds it: "late" (none yet), "held", or "gone"
+    held,       \* whether a reader is owed it: "late" (none picked it up yet, and some cursor
+                \* admits it), "held", or "gone"
     \* history
     refused     \* some pause was refused
 
@@ -220,7 +224,7 @@ PausedTotal(ch) == SumTo(LAMBDA s: IF ch[s] = None THEN 0 ELSE ch[s], N)
 Room(s, w) ==
     LET lead == w - rd[s]
         room == IF lead <= PaceWindow THEN PaceWindow - lead
-                ELSE IF held[s] = "held" THEN 0 ELSE None
+                ELSE IF held[s] # "gone" THEN 0 ELSE None
     IN IF room = None THEN None ELSE Max(room - FrameLen, 0)
 
 \* `Budgeted::shape`: let the peer send what the group has `room` for, at least the `unsealed`
@@ -233,13 +237,13 @@ Shape(r, sl, room, unsealed) ==
        ELSE r
 
 \* The pace gate, `w` units in: at a frame's start the admit gate, counting the whole next
-\* frame; inside one, `Frame::poll_ready`, counting what of it is in. Open once no reader holds
-\* the group (`poll_unwanted`).
+\* frame; inside one, `Frame::poll_ready`, counting what of it is in. Open once no reader is
+\* owed the group (`Handle::poll_unowed`): one not yet picked up is owed from the start.
 Paced(s, w) ==
     LET inside == w % FrameLen
         committed == w - inside
         partial == IF inside = 0 THEN FrameLen ELSE inside
-    IN held[s] = "held" /\ rd[s] < committed /\ committed + partial - rd[s] > PaceWindow
+    IN held[s] # "gone" /\ rd[s] < committed /\ committed + partial - rd[s] > PaceWindow
 
 \* `Frame::unsealed` once `w` units of a frame are in: the rest of the segment being written.
 Unsealed(w) ==
@@ -425,12 +429,25 @@ Take(s) ==
     /\ woken' = [woken EXCEPT ![s] = woken[s] \/ pc[s] = "paused"]
     /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, charge, slot, wr, held, refused>>
 
-\* The group's first reader arrives, starting where readers got even.
+\* The group's first reader picks it up, starting where readers got even. The track hands every
+\* group a cursor admits to that cursor, which keeps reading, so one eventually does, unless
+\* every cursor passes it over first (`PassOver`).
 Arrive(s) ==
     /\ pc[s] # "done"
     /\ held[s] = "late"
     /\ held' = [held EXCEPT ![s] = "held"]
     /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, woken, charge, slot, wr, rd, refused>>
+
+\* Before one picked the group up, the last cursor admitting it lets it go: it narrows its ranges
+\* or lowers its cap off the group, or leaves, the track's last subscriber included, while others
+\* that never admitted it may stay. Nobody is owed the group now (`Admits::poll_passed`), and the
+\* move wakes the writer's pace gate. A late group is eventually picked up or passed over.
+PassOver(s) ==
+    /\ pc[s] # "done"
+    /\ held[s] = "late"
+    /\ held' = [held EXCEPT ![s] = "gone"]
+    /\ woken' = [woken EXCEPT ![s] = woken[s] \/ pc[s] = "paused"]
+    /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, charge, slot, wr, rd, refused>>
 
 \* The group's last reader leaves, which the writer's pace gate watches for.
 Drop(s) ==
@@ -440,6 +457,16 @@ Drop(s) ==
     /\ held' = [held EXCEPT ![s] = "gone"]
     /\ woken' = [woken EXCEPT ![s] = woken[s] \/ pc[s] = "paused"]
     /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, charge, slot, wr, rd, refused>>
+
+\* A group nobody was owed is owed again before its writer finished: a cursor widens its ranges
+\* or raises its cap back onto it, or a new reader picks it up after its readers left. The gate
+\* closes again over whatever credit the stream was granted while it was open.
+Again(s) ==
+    /\ Reopen
+    /\ pc[s] # "done"
+    /\ held[s] = "gone"
+    /\ held' = [held EXCEPT ![s] = "late"]
+    /\ UNCHANGED <<q, credited, shrink, stuckWaiting, pc, woken, charge, slot, wr, rd, refused>>
 
 Done == \A s \in Streams : pc[s] = "done"
 
@@ -461,15 +488,15 @@ Init ==
                                        [] OTHER -> {"held"}
     /\ refused = FALSE
 
-\* The steps weak fairness covers: all but a reader arriving or leaving, or the window shrinking,
-\* which may never happen.
+\* The steps weak fairness covers: all but a reader leaving, or the window shrinking, which may
+\* never happen.
 SystemOf(s) == Send(s) \/ Transmit(s) \/ Accept(s) \/ Step(s) \/ HandBack(s) \/ Write(s) \/ Take(s)
-               \/ Read(s)
+               \/ Read(s) \/ Arrive(s) \/ PassOver(s)
 System == \E s \in Streams : SystemOf(s)
 
 Next ==
     \/ System
-    \/ \E s \in Streams : Arrive(s) \/ Drop(s)
+    \/ \E s \in Streams : Drop(s) \/ Again(s)
     \/ ShrinkWindow
     \/ Done /\ UNCHANGED vars
 
@@ -543,6 +570,7 @@ Enabled(s) ==
     \/ pc[s] \in {"loop", "paused"} /\ woken[s]
     \/ pc[s] \in {"out", "write"}
     \/ pc[s] # "done" /\ held[s] = "held" /\ rd[s] + FrameLen <= wr[s] - (wr[s] % FrameLen)
+    \/ pc[s] # "done" /\ held[s] = "late"
 
 Guarded == (\E s \in Streams : Enabled(s)) = ENABLED System
 

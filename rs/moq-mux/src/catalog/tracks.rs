@@ -1689,7 +1689,7 @@ mod tests {
 			let mut track = reserved
 				.track(
 					net,
-					crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+					crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 					None,
 				)
 				.unwrap();
@@ -1702,6 +1702,7 @@ mod tests {
 				track
 					.write(crate::container::Frame {
 						timestamp: ts(i * 40_000),
+						decode: None,
 						duration: None,
 						payload: bytes::Bytes::from(vec![0u8; 5_000]),
 						keyframe: true,

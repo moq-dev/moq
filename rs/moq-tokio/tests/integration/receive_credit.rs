@@ -16,7 +16,10 @@
 use std::{process::Stdio, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use moq_net::{Timestamp, frame, track::Subscription};
+use moq_net::{
+	Timestamp, frame,
+	track::{Range, Subscription},
+};
 use moq_tokio::quic::{driver, web};
 use tokio::io::AsyncWriteExt;
 
@@ -85,7 +88,7 @@ async fn setup_served(
 	profile: Option<moq_shaper::Profile>,
 	quic: moq_tokio::quic::Config,
 ) -> Setup {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let version: moq_net::Version = version.parse().expect("version");
 
 	let publisher = moq_tokio::origin::spawn();
@@ -197,7 +200,7 @@ async fn subscribe(remote: &moq_net::broadcast::Consumer, name: &str, priority: 
 		remote
 			.track(name)
 			.unwrap()
-			.subscribe(Subscription::default().with_priority(priority)),
+			.subscribe(Subscription::default().with_ranges([Range::default().with_priority(priority)])),
 	)
 	.await
 	.expect("subscribe timeout")
@@ -450,19 +453,19 @@ struct Reversed {
 }
 
 async fn reversed(version: &str) -> Reversed {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let version: moq_net::Version = version.parse().expect("version");
 	let alpn = version.alpn().as_bytes().to_vec();
 
 	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(["localhost".to_string()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
 		Ok(rcgen::CertifiedKey { cert, signing_key })
 	})()
 	.expect("certificate");
-	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.to_pkcs8().secret_pkcs8_der().to_vec());
+	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
 	let mut tls = rustls::ServerConfig::builder()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key.into())
@@ -671,9 +674,10 @@ async fn groups_waiting_for_track_info_give_way_first() {
 
 	// Subscription 1, sent alongside a TRACK whose TRACK_INFO the publisher holds back.
 	let mut requests = setup.broadcast.broadcast().requests();
-	let every = Subscription::default()
-		.with_order(moq_net::track::Order::Ascending)
-		.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
+	let every =
+		Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))
+				.with_order(moq_net::track::Order::Ascending)]);
 	let waiting = tokio::spawn({
 		let remote = setup.remote.clone();
 		async move { remote.track("parked").unwrap().subscribe(every).await }
@@ -889,12 +893,12 @@ async fn javascript_exhausts(
 /// declared twice that size. The receiver evicts it, a high-priority frame completes, and a
 /// later low group arrives.
 async fn javascript_partial_frame_gives_way(version: &str) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let version: moq_net::Version = version.parse().expect("version");
 
 	// The sender pins this certificate, so it needs no name or CA.
 	let rcgen::CertifiedKey { cert, signing_key } = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(["localhost".to_string()])?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
@@ -904,7 +908,7 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let pem = dir.path().join("cert.pem");
 	std::fs::write(&pem, cert.pem()).expect("write certificate");
-	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.to_pkcs8().secret_pkcs8_der().to_vec());
+	let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
 	let mut tls = rustls::ServerConfig::builder()
 		.with_no_client_auth()
 		.with_single_cert(vec![cert.der().clone()], key.into())
@@ -919,7 +923,9 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	.expect("endpoint");
 	let port = endpoint.local_addr().port();
 
-	let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/receive-credit/sender.ts");
+	let script =
+		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+			.join("../../test/receive-credit/sender.ts");
 	let child = tokio::process::Command::new("bun")
 		.arg(script)
 		.arg(format!("https://127.0.0.1:{port}/"))
@@ -966,7 +972,9 @@ async fn javascript_partial_frame_gives_way_websocket(version: &str) {
 
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
 	let port = listener.local_addr().expect("addr").port();
-	let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/receive-credit/sender.ts");
+	let script =
+		std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+			.join("../../test/receive-credit/sender.ts");
 	let child = tokio::process::Command::new("bun")
 		.arg(script)
 		.arg(format!("http://127.0.0.1:{port}/"))
@@ -1339,7 +1347,6 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
 
 	fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
 		rind_rustls::default_provider()
-			.unwrap()
 			.signature_verification_algorithms
 			.supported_schemes()
 	}

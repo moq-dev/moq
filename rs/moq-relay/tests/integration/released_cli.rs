@@ -63,6 +63,7 @@ const RELEASED: &[(&str, Option<&str>)] = &[
 	("listen-quic-lb-id", Some("MOQ_LISTEN_QUIC_LB_ID")),
 	("listen-quic-lb-nonce", Some("MOQ_LISTEN_QUIC_LB_NONCE")),
 	("log-level", Some("MOQ_LOG_LEVEL")),
+	("quic-keep-alive", Some("MOQ_QUIC_KEEP_ALIVE")),
 	("server-bind", Some("MOQ_SERVER_BIND")),
 	("server-max-streams", Some("MOQ_SERVER_QUIC_MAX_STREAMS")),
 	("server-preferred-v4", Some("MOQ_SERVER_PREFERRED_V4")),

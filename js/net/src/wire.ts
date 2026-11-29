@@ -16,6 +16,7 @@ import type * as Identity from "./identity.ts";
 import type { Lister, Tracks } from "./listing.ts";
 import type * as origin from "./origin.ts";
 import type * as Path from "./path.ts";
+import type { Timescale } from "./time.ts";
 import type * as track from "./track.ts";
 import { checkName } from "./util/utf8.ts";
 
@@ -31,8 +32,11 @@ export interface Broadcast {
 	subscribe(name: string, options?: track.Subscription): track.Subscriber;
 	/** The track's properties; `hold` keeps the track wanted until it aborts, the way a held TRACK stream does, and aborting it before the answer abandons the lookup. */
 	resolveTrackInfo(name: string, hold?: AbortSignal): Promise<track.Info>;
-	/** The newest frame the track's cache holds, read without subscribing; `undefined` while it holds none. */
-	largest(name: string): track.Position | undefined;
+	/**
+	 * The newest frame the track's cache holds, read without subscribing; `undefined` while it holds
+	 * none. With `timescale`, its `frame` is that frame's moq-timestamp Object ID at that scale.
+	 */
+	largest(name: string, timescale?: Timescale): track.Position | undefined;
 	/** Fetch one group; absent when the session's version has no FETCH, so callers never ask. */
 	fetchGroup?(name: string, key: bigint, options?: track.FetchGroupOptions): Promise<GroupConsumer>;
 	requested(): Promise<track.Request | undefined>;
@@ -41,6 +45,11 @@ export interface Broadcast {
 	tracks(owner?: object): Tracks;
 	/** Answer the broadcast's listings, as a session does with its peer's; throws while another answers. */
 	lister(): Lister;
+	/**
+	 * The operations a metadata reader resolves names through, each name's metadata copy, where the
+	 * handle keeps those apart from the payload copies; undefined elsewhere. See {@link metaWireOf}.
+	 */
+	meta?(): Broadcast | undefined;
 }
 
 /** Receives one change to the watched prefixes: `prefix` is now (or no longer) wanted. */
@@ -61,7 +70,7 @@ export interface OriginProducer {
 	 * ask their peer for announcements under exactly these. Returns the unsubscribe.
 	 */
 	interests(listener: InterestListener): Dispose;
-	/** Whether an advertised prefix overlaps the handle's allowed paths. */
+	/** Whether an advertised prefix is nameable here and overlaps the handle's allowed paths. */
 	accepts(prefix: Path.Valid): boolean;
 	/** Land a route a peer announced, taken as given and never forwarded back to a peer. */
 	receive(prefix: Path.Valid, route?: Partial<WireRoute>): origin.Claim;
@@ -223,4 +232,21 @@ export function trackOf(name: string, source: broadcast.Producer | broadcast.Con
 	if (!makeTrack) throw new Error("track module is not loaded");
 	checkName(name);
 	return makeTrack(name, wireOf(source));
+}
+
+/**
+ * The view a metadata reader resolves names through: the metadata copies where the handle keeps
+ * them apart (a lite-07 session's broadcast, or an origin front), and otherwise the payload
+ * copies, whose headers it takes. Mirrors the Rust `broadcast::Consumer::track_meta`.
+ */
+export function metaWireOf(source: broadcast.Producer | broadcast.Consumer): Broadcast {
+	const view = wireOf(source);
+	return view.meta?.() ?? view;
+}
+
+/** {@link trackOf} for a metadata reader, resolving the copy {@link metaWireOf} picks. */
+export function trackMetaOf(name: string, source: broadcast.Producer | broadcast.Consumer): track.Consumer {
+	if (!makeTrack) throw new Error("track module is not loaded");
+	checkName(name);
+	return makeTrack(name, metaWireOf(source));
 }

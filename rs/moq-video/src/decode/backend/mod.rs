@@ -448,9 +448,11 @@ fn select(stream: &Stream, attempts: Vec<Attempt>, config: &Config) -> Result<Bo
 		match (attempt.candidate.open)(stream, config) {
 			Ok(backend) => {
 				// Same reasoning as the encode side: a compiled-in hardware decoder that
-				// fails to open is otherwise invisible, since `Auto` hands back a
-				// working software decoder and says nothing above DEBUG.
-				if !attempt.hardware && !skipped.is_empty() {
+				// fails to open, or is passed over for another device, is otherwise
+				// invisible, since `Auto` hands back a working software decoder and says
+				// nothing above DEBUG.
+				if !attempt.hardware && !(skipped.is_empty() && passed.is_empty()) {
+					let skipped: Vec<&str> = skipped.iter().chain(&passed).map(String::as_str).collect();
 					tracing::warn!(
 						decoder = name,
 						skipped = %skipped.join(", "),
@@ -585,6 +587,31 @@ mod tests {
 					Ok(())
 				}
 				Some(warning) => Err(format!("warning does not name the refusal: {warning}")),
+				None => Err("no fallback warning".to_owned()),
+			},
+		);
+	}
+
+	/// Hardware passed over for driving another device than the named one is
+	/// hardware the software pick fell past, so the warning names it too.
+	#[tracing_test::traced_test]
+	#[test]
+	fn falling_past_hardware_for_another_device_warns() {
+		const RENDER: Candidate = Candidate {
+			name: "render",
+			open: |_, _| panic!("opened a render backend for a codec node"),
+			drives: Drives::Render,
+			..WORKING
+		};
+
+		let mut config = Config::new();
+		config.device = crate::Device::Video("/dev/video11".into());
+		let attempts = vec![Attempt::hardware(&RENDER), Attempt::software(&WORKING)];
+		select(&Codec::H264.into(), attempts, &config).unwrap();
+		logs_assert(
+			|lines: &[&str]| match lines.iter().find(|line| line.contains("falling back to software")) {
+				Some(warning) if warning.contains("render: does not open codec node /dev/video11") => Ok(()),
+				Some(warning) => Err(format!("warning does not name the passed-over hardware: {warning}")),
 				None => Err("no fallback warning".to_owned()),
 			},
 		);

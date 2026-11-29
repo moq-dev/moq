@@ -101,8 +101,7 @@ final class SmokeTests: XCTestCase {
         let consumer = try track.consume(
             subscription: Subscription(
                 delay: Delay(min: 0, max: 10),
-                ranges: [Subscription.Range(start: .unscaled(0))],
-                order: .ascending
+                ranges: [Subscription.Range(start: .unscaled(0), order: .ascending)]
             ))
         var starts: [UInt64] = []
         for _ in 0..<3 {
@@ -189,7 +188,7 @@ final class SmokeTests: XCTestCase {
             assertConfig({ _ = try Client(timeout: bad) }, "client timeout \(bad)")
             assertConfig({ _ = try Client(quic: QuicConfig(idleTimeout: bad)) }, "quic idle \(bad)")
             assertConfig({ _ = try Client(backoff: Backoff(initial: bad)) }, "backoff initial \(bad)")
-            assertConfig({ _ = try Server(quic: QuicConfig(keepAlive: bad)) }, "server keep-alive \(bad)")
+            assertConfig({ _ = try Server(quic: QuicConfig(pingInterval: bad)) }, "server ping interval \(bad)")
 
             let broadcast = try BroadcastProducer()
             var info = try broadcast.publishTrack(name: "info").consume().info()
@@ -488,16 +487,22 @@ final class SmokeTests: XCTestCase {
         try replacement.broadcast.close()
     }
 
-    func testAnnouncedPatternCaptures() async throws {
+    func testAnnouncedListsAPrefixAndRefusesAWildcard() async throws {
         let origin = OriginProducer()
-        let announced = try origin.consume().announced(prefix: "room", filter: "*/chat")
+        let announced = try origin.consume().announced(prefix: "room/alice")
+        let other = try origin.route(path: "room/bob/chat")
         let chat = try origin.route(path: "room/alice/chat")
 
         guard case .present(let update) = try await nextRoute(announced) else {
             return XCTFail("expected an announcement")
         }
         XCTAssertEqual(update.prefix, "room/alice/chat")
-        XCTAssertEqual(update.captures, ["alice"])
+        XCTAssertThrowsError(try origin.consume().announced(prefix: "room/*")) { error in
+            guard case MoqError.InvalidPrefix = error else {
+                return XCTFail("expected InvalidPrefix, got \(error)")
+            }
+        }
+        other.cancel()
         chat.cancel()
     }
 
@@ -520,14 +525,14 @@ final class SmokeTests: XCTestCase {
         let takeover = try await following.available()
         XCTAssertNotNil(takeover)
 
-        // The takeover was not listed, so the next event is the path going absent.
+        // The takeover was not listed, so the next event is the path going absent, and
+        // the absence retracts the identity it listed.
         try first.withdraw()
         try second.withdraw()
         guard case .absent(let absent) = try await nextRoute(announced) else {
             return XCTFail("expected the path to go absent")
         }
-        XCTAssertEqual(absent.route.identity, camera)
-        XCTAssertEqual(absent.route.identity.description, "camera")
+        XCTAssertEqual(absent.route.identity, first.identity)
 
         XCTAssertThrowsError(try Identity.parse(text: "")) { error in
             guard case MoqError.InvalidIdentity = error else {
@@ -692,6 +697,31 @@ final class SmokeTests: XCTestCase {
         XCTAssertEqual(frame?.payload, Data("cached".utf8))
         let end = try await fetched.readFrame()
         XCTAssertNil(end)
+    }
+
+    func testMetadataSubscriptionReadsFrameHeaders() async throws {
+        let broadcast = try BroadcastProducer()
+        let track = try broadcast.publishTrack(name: "video", info: TrackInfo(maxAge: 0, timescale: 1_000_000))
+        let meta = try await broadcast.consume().subscribeMeta(name: "video")
+        XCTAssertEqual(meta.info().timescale, 1_000_000)
+
+        let group = try track.appendGroup(start: micros(0))
+        try group.writeFrame(Data("key".utf8), timestamp: micros(0))
+        try group.writeFrame(Data(), timestamp: micros(1))
+        try group.finish()
+        try track.finish()
+
+        var starts: [UInt64] = []
+        var headers: [FrameHeader] = []
+        for try await group in meta {
+            starts.append(group.start)
+            for try await header in group {
+                headers.append(header)
+            }
+        }
+        XCTAssertEqual(starts, [0])
+        XCTAssertEqual(headers.map(\.size), [3, 0])
+        XCTAssertEqual(headers.map(\.timestamp), [micros(0), micros(1)])
     }
 
     func testJsonSnapshotRoundTrip() async throws {

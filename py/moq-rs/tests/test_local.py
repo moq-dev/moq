@@ -197,11 +197,7 @@ def test_publish_media_lifecycle():
 
 
 def test_publish_media_cut_and_seek():
-    """Audio has no keyframes, so `cut` is the only thing that bounds its groups.
-
-    Without it every packet lands in one group that never closes, which strands
-    late subscribers and the timeline alike.
-    """
+    """Audio closes its own groups at 100 ms; `cut` and `seek` still close one early."""
     broadcast = moq.BroadcastProducer()
     media = moq.media.TrackProducer.audio(
         broadcast, moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=opus_head())
@@ -462,7 +458,8 @@ async def test_following_restarts_on_a_new_identity():
     assert await asyncio.wait_for(following.available(), timeout=5.0) is not None
 
     # Another route is another stream: followers restart onto it, while the path stays
-    # present, so neither the re-price nor the restart is listed.
+    # present, so neither the re-price nor the restart is listed, and the absence retracts
+    # the identity the listing holds.
     first.set_cost(1)
     cam = moq.Identity.parse("cam")
     second = origin.route("identity", identity=cam, epoch=1)
@@ -472,7 +469,7 @@ async def test_following_restarts_on_a_new_identity():
     second.withdraw()
     absent = await next_route(announced)
     assert isinstance(absent, moq.AnnounceEventAbsent)
-    assert absent.announce.route.identity == cam
+    assert absent.announce.route.identity == first.identity
     following.cancel()
     first.broadcast.close()
     second.broadcast.close()
@@ -597,13 +594,39 @@ async def test_publish_track_info_and_subscription():
     info = moq.TrackInfo(priority=5, max_age=timedelta(seconds=2))
     track = broadcast.publish_track("status", info)
 
-    consumer = track.consume(moq.Subscription(priority=3))
+    consumer = track.consume(moq.Subscription(ranges=[moq.Range(priority=3)]))
     track.write_frame(b"ready", moq.Timestamp.unscaled(0))
 
     frame = await asyncio.wait_for(consumer.read_frame(), timeout=5.0)
     assert frame is not None
     assert frame.payload == b"ready"
     track.finish()
+
+
+async def test_subscribe_meta_reads_headers():
+    """A metadata subscription iterates groups and their headers, an empty frame as size 0."""
+    broadcast = moq.BroadcastProducer()
+    track = broadcast.publish_track("video", moq.TrackInfo(timescale=1_000_000))
+    meta = await broadcast.consume().subscribe_meta("video")
+    assert meta.info().timescale == 1_000_000
+
+    group = track.append_group(moq.Timestamp(0, 1_000_000))
+    group.write_frame(b"key", moq.Timestamp(0, 1_000_000))
+    group.write_frame(b"", moq.Timestamp(1, 1_000_000))
+    group.finish()
+    track.finish()
+
+    async with meta:
+        groups = [(group.start, [header async for header in group]) async for group in meta]
+    assert groups == [
+        (
+            0,
+            [
+                moq.FrameHeader(size=3, timestamp=moq.Timestamp(0, 1_000_000)),
+                moq.FrameHeader(size=0, timestamp=moq.Timestamp(1, 1_000_000)),
+            ],
+        )
+    ]
 
 
 def test_track_info_keeps_native_default_priority():
@@ -1331,8 +1354,7 @@ async def test_ascending_subscription_reads_a_cached_backlog_oldest_first():
     consumer = track.consume(
         moq.Subscription(
             delay=moq.Delay(max=timedelta(seconds=10)),
-            ranges=[moq.Range(start=moq.Timestamp.unscaled(0))],
-            order=moq.Order.ASCENDING,
+            ranges=[moq.Range(start=moq.Timestamp.unscaled(0), order=moq.Order.ASCENDING)],
         )
     )
     starts = []
@@ -1357,8 +1379,7 @@ async def test_range_time_starts_at_the_group_containing_it():
     consumer = track.consume(
         moq.Subscription(
             delay=moq.Delay(max=timedelta(seconds=10)),
-            ranges=[moq.Range(start=start)],
-            order=moq.Order.ASCENDING,
+            ranges=[moq.Range(start=start, order=moq.Order.ASCENDING)],
         )
     )
     group = await asyncio.wait_for(consumer.recv_group(), timeout=5.0)
@@ -1377,7 +1398,7 @@ async def test_delay_min_places_a_range_with_no_start():
 
     async def first(min: timedelta | None) -> int:
         consumer = track.consume(
-            moq.Subscription(delay=moq.Delay(min=min, max=None), ranges=[moq.Range()], order=moq.Order.ASCENDING)
+            moq.Subscription(delay=moq.Delay(min=min, max=None), ranges=[moq.Range(order=moq.Order.ASCENDING)])
         )
         group = await asyncio.wait_for(consumer.recv_group(), timeout=5.0)
         assert group is not None
@@ -2068,24 +2089,22 @@ async def test_a_closed_route_leaves_its_replacement_alone():
     replacement.broadcast.close()
 
 
-async def test_announced_pattern_captures():
+async def test_announced_lists_a_prefix_and_refuses_a_wildcard():
     origin = moq.OriginProducer()
     consumer = origin.consume()
-    announced = consumer.announced("room", filter="*/chat")
+    announced = consumer.announced("room/alice")
 
-    # A claim at "room" could serve a match, but its own name is none, so it is not listed.
-    dynamic = origin.claim("room")
-
-    audio = origin.route("room/alice/audio")
+    other = origin.route("room/bob/chat")
     chat = origin.route("room/alice/chat")
     match = await next_route(announced)
     assert isinstance(match, moq.AnnounceEventPresent)
     assert match.announce.prefix == "room/alice/chat"
-    assert match.announce.captures == ["alice"]
+
+    with pytest.raises(moq.Error.InvalidPrefix):
+        consumer.announced("room/*")
 
     announced.cancel()
-    dynamic.cancel()
-    audio.broadcast.close()
+    other.broadcast.close()
     chat.broadcast.close()
 
 

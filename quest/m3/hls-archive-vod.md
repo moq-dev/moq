@@ -17,7 +17,7 @@ playlist instead of `2 * segment_length`.
 Decided 2026-11-26 (maintainer, `/quest-plan` of the HLS audit):
 
 - ✅ Gate archive/VOD indexing in `moq-hls` on metadata-only subscriptions
-  ([subscribe-meta.md](/quest/m2/subscribe-meta.md)) backed by header-only
+  ([moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)) backed by header-only
   archive reads so playlist rendering never downloads media payloads for
   catalog-described renditions (rejected: lazy per-rendition full-object scan
   before metadata-only; synthetic fixed-grid VOD playlist without scanning
@@ -55,7 +55,10 @@ Scope:
      metadata-only subscription (`Start::Oldest` or `Anchor::Time(start)`).
      Pauses and group extents come from wire `GROUP_END` and
      `SUBSCRIBE_DROP(SKIP)` plus tiny-size candidate marker probing when
-     ambiguous (matching `hls-server-lifecycle.md`), and codec changes come
+     ambiguous (matching `hls-server-lifecycle.md`, accounting for LOC
+     variable-length headers and bounding archive marker probes to single-frame
+     byte ranges rather than whole-group fetches; noted from
+     [moq-dev/moq#9699](https://github.com/moq-dev/moq/pull/9699)), and codec changes come
      from the archived catalog; retain targeted keyframe probing in `moq-hls`
      only for inline-parameter-set video renditions that can resize without a
      catalog update. Media payload bytes for catalog-described renditions are
@@ -68,8 +71,4 @@ Scope:
      downloads only payload bytes covering that segment's groups.
 
 Public API: additive VOD/range playlist API in `moq-hls`. Wire: none beyond
-[subscribe-meta.md](/quest/m2/subscribe-meta.md).
-
-## Required
-
-- [Metadata-only subscriptions](/quest/m2/subscribe-meta.md) - metadata-only subscriber API so archive playlist rendering downloads zero media payloads
+metadata subscriptions.

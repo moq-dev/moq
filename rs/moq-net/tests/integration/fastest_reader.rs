@@ -38,6 +38,7 @@ fn origin(hop: u64) -> origin::Producer {
 struct Relay {
 	track: track::Producer,
 	subscriber: track::Subscriber,
+	remote: moq_net::broadcast::Consumer,
 	_broadcast: origin::Route,
 	pair: MockPair,
 	_origins: [origin::Producer; 2],
@@ -75,6 +76,7 @@ async fn relay(version: &str) -> Relay {
 	Relay {
 		track,
 		subscriber,
+		remote,
 		_broadcast: broadcast,
 		pair,
 		_origins: [publisher, relay],
@@ -138,6 +140,83 @@ async fn idle_reader(version: &str, window: ReceiveWindow, expected: std::ops::R
 		.await
 		.expect("end timeout");
 	assert!(matches!(end, Ok(None)), "{version}: {end:?}");
+}
+
+/// A group no subscriber's cap admits is owed to nobody, so the relay reads it on rather
+/// than pausing until it expires: one subscriber caps below a group mid-ingest, before
+/// picking it up, while the other's cap never held it. Both still ask upstream for it, since
+/// a cap is local.
+#[kio::test]
+async fn a_group_every_subscriber_caps_off_reads_on() {
+	use moq_net::frame;
+
+	const FRAMES: usize = 30;
+	let payload = Bytes::from(vec![7u8; MB]);
+	for version in VERSIONS {
+		let relay = relay(version).await;
+		relay.pair.server_transport.set_receive_window(Some(ReceiveWindow::new(
+			std::num::NonZeroU64::new(4 * MB as u64),
+			MB as u64,
+		)));
+		let mut subscriber = relay.subscriber;
+		let mut capped = kio::clock::timeout(
+			TIMEOUT,
+			relay
+				.remote
+				.track("data")
+				.unwrap()
+				.subscribe(track::Subscription::default().with_max(Duration::from_secs(3600))),
+		)
+		.await
+		.expect("subscribe timeout")
+		.expect("subscribe");
+
+		// Each subscriber reads the first group, then stops reading, as one whose session is
+		// busy elsewhere would.
+		let mut first = relay.track.append_next().unwrap();
+		first.write_frame(first.at_start(), payload.clone()).unwrap();
+		let first_key = first.start;
+		first.finish().unwrap();
+		for reader in [&mut subscriber, &mut capped] {
+			let group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+				.await
+				.expect("group timeout")
+				.unwrap()
+				.expect("the first group");
+			assert_eq!(group.start, first_key, "{version}: the first group");
+		}
+		let mut group = relay.track.append_next().unwrap();
+		let key = group.start;
+		let capped = capped.with_range(..key);
+		let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let progress = written.clone();
+		let frames = payload.clone();
+		let writer = kio::clock::sim::spawn(async move {
+			for _ in 0..FRAMES {
+				let info = frame::Info {
+					size: MB as u64,
+					timestamp: Timestamp::ZERO,
+				};
+				group.ready(&info).await;
+				group.write_frame(group.at_start(), frames.clone()).unwrap();
+				progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			}
+			group.finish().unwrap();
+		});
+
+		// Simulated time moves only once every task parks: the relay paused the group, owed to
+		// the subscriber that admits it and has yet to pick it up.
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let parked = written.load(std::sync::atomic::Ordering::Relaxed);
+		assert!(parked < FRAMES, "{version}: the relay never paused the group");
+
+		let _narrowed = subscriber.with_range(..key);
+		kio::clock::timeout(TIMEOUT, writer)
+			.await
+			.unwrap_or_else(|_| panic!("{version}: the relay kept pausing a group nobody admits"))
+			.unwrap();
+		drop(capped);
+	}
 }
 
 /// A paused stream is not read, so the relay watches it for a reset instead: a publisher

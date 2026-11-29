@@ -251,7 +251,7 @@ PR).
 
 Decided 2026-11-24 (maintainer, /quest-plan of the exhaustive `moq-net`
 subscribe/fetch audit): ✅ the cut waits on
-[Redesign lite-07 subscribe and fetch](/quest/m2/lite07-subscribe/README.md)
+the lite-07 subscribe and fetch redesign (finished with [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719))
 (rejected: bugfixes only without wire changes; drop). That epic freezes
 `Previous Delta` on `GROUP` headers, requires `RESET_STREAM_AT` for opened
 Group Streams (superseding the 2026-11-14 `SUBSCRIBE_DROP` note for publisher
@@ -268,25 +268,40 @@ the Identity rename and 256-byte cap ([moq-dev/moq#9720](https://github.com/moq-
 (renaming `Instance` to `Identity`, capping it at 256 UTF-8 bytes for public
 keys, and hashing it in `moq-hls` URLs; rejected: keeping `Instance`, 1024-byte
 cap, raw URLs, no wire cap) and on
-[metadata-only subscriptions](/quest/m2/subscribe-meta-wire.md) plus its
-[subscriber API](/quest/m2/subscribe-meta.md) (reversing the 2026-11-25
+metadata-only subscriptions ([moq-dev/moq#9758](https://github.com/moq-dev/moq/pull/9758)) plus its
+subscriber API ([moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793)) (reversing the 2026-11-25
 deferral to `m3` / lite-08 because `moq-hls` live and archive/VOD indexing is
 an immediate consumer and `moq_subscription` changes the C ABI; rejected:
 moving only the wire into `m2`, leaving both in `m3`).
 
 Decided 2026-11-25 (maintainer, the pick round on
 [moq-dev/moq#9553](https://github.com/moq-dev/moq/pull/9553)): ✅ the cut waits
-for [unsigned lite timestamp deltas](/quest/m2/timestamp-ids.md), so lite-07's
+for unsigned lite timestamp deltas, so lite-07's
 `FRAME` timestamp deltas freeze unsigned, so the timestamps they produce never
 decrease (rejected: the next wip version after the cut).
 
+Decided 2026-11-27 (maintainer, on
+[moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)): ✅ Every
+first-party decoder reads `cts` while lite-07 publishers keep writing `legacy`;
+publishers switch to `cts` with [lite-08](/quest/m4/cts-encoders.md)
+(rejected: first-party encoders on `cts` for lite-07).
+
+Decided 2026-11-27 (maintainer, `/quest-plan` following the frame-0 design pass
+on [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)): ✅ the cut
+also waits for [keying groups by frame 0](/quest/m2/group-frame-timestamps.md),
+which creates published groups eagerly from frame 0, omits the first `FRAME`
+delta at `Frame Start = 0`, removes zigzag from lite-07, and drops `seek(start)`
+before 0.22 (rejected: folding it into #9794; dropping it).
+
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ the cut also waits for [routing every lite-07 SUBSCRIBE through TrackRun](/quest/m2/lite07-single-subscribe-engine.md) (deleting `OneShotFetch` / `#serveOneShotFetch` to eliminate `#9687`'s `FIN` timing race and Rust/JS `Largest` divergence) and lite-07 timestamp mismatch egress and proven ledger bounds (fixing `#9794`'s `MALFORMED_TRACK`/`INTERNAL_ERROR` egress codes and `#9686`'s proven-ledger gap folding and draft clarity).
+
+Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants): ✅ the cut also waits on [proving strict lite-07 wire-affecting implicit invariants](/quest/m2/lite07-wire-invariants.md) with `kio::model` and Verus (cache/gap-proof soundness, non-overlapping group spans and timestamps, per-range subscription/drop/reset accounting, and peer-reachable wire bounds) so wire flaws are caught before freeze (rejected: moving all invariant proofs after `0.22.0`; checking all non-wire `moq-net` or `moq-auth` invariants before freeze).
+
 ## Required
 
-- [Redesign lite-07 subscribe and fetch](/quest/m2/lite07-subscribe/README.md) - GROUP_END and SUBSCRIBE_DROP(SKIP) gap accounting, RESET_STREAM_AT, FETCH removal, per-range Priority and Order, and judged OLD drops freeze into lite-07
-- [moq-timestamp-03 Object IDs and unsigned lite timestamp deltas](/quest/m2/timestamp-ids.md) - lite-07 `FRAME` timestamps freeze as unsigned decode-order deltas, refused at the producer when backwards, with first-party encoders on `cts`
-- [Metadata mode on the lite-07 wire, served](/quest/m2/subscribe-meta-wire.md) - relays forward metadata demand upstream and both libraries read the payload-less FRAME, whose Meta byte and layout are already on lite-07
-- [The lite-07 draft's TRACKS SYNCED matches relays](/quest/m2/tracks-synced-draft.md) - the draft stops saying a relay sends SYNCED before its upstream syncs
-- [Metadata-only subscriptions](/quest/m2/subscribe-meta.md) - Rust, JS, and C/binding metadata subscriber API lands before the cut so the C ABI does not break right after 0.22
+- [Key groups by frame 0 and remove group timestamps from producer APIs](/quest/m2/group-frame-timestamps.md) - omits lite-07's first `FRAME` delta at `Frame Start = 0`, removes zigzag completely, and creates groups from frame 0 across every language before 0.22
+- [Route every lite-07 SUBSCRIBE through TrackRun](/quest/m2/lite07-single-subscribe-engine.md) - eliminates the `OneShotFetch` vs `TrackRun` `FIN` timing race and Rust/JS `Largest` divergence before lite-07 freezes
+- [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants.md) - extracts and proves strict lite-07 wire-affecting invariants (or fixes counterexamples) with `kio::model` and Verus before the wire freezes
 
 ## Related
 

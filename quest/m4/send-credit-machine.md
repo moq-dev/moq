@@ -4,10 +4,11 @@
 
 moq-net's send credit (`rs/moq-net/src/transport/open.rs` and its cursor)
 becomes a pure `StateMachine` that the I/O code drives. Its `cargo test` runs
-kio's exhaustive BFS checker over the machine, checks `SendCredit.tla`'s
-invariants, and asserts TLC's distinct-state count on all four configs in
+kio's exhaustive BFS and liveness checker over the machine, checks `SendCredit.tla`'s
+invariants and `PROPERTIES`, asserts TLC's distinct-state count on all five configs in
 `rs/moq-net/verify/credit/` (`SendCredit`, `SendCreditPriority`,
-`SendCreditStreams`, `SendCreditLive`), so the code is its own model.
+`SendCreditStreams`, `SendCreditLive`, `SendCreditMixed`), and retires `SendCredit.tla`
+so the code is its own model.
 
 ## Plan
 
@@ -16,20 +17,23 @@ verification tooling nobody waits on.
 
 - ✅ Port it (rejected: drop it, which would also drop kio's model-check
   quest). [kixel-ai/kio#26](https://github.com/kixel-ai/kio/pull/26) showed
-  kio's `lab/pure-machine` SendCredit machine reaches exactly TLC's state
+  kio's [`lab/pure-machine`](https://github.com/kixel-ai/kio/tree/ce495aa3581085836b7aaf7e955c22d1b0f8c859/lab/pure-machine) SendCredit machine (left in
+  the archived kio repository; start the port from it) reaches exactly TLC's state
   counts, 250 to 2,900 times faster than single-worker TLC.
 - ✅ Keep `SendCredit.tla` as the design doc and run TLC only when the spec
   changes (rejected: retire TLC and delete the spec once the Rust machine
-  matches). The spec stays the readable statement of the rules. `sh/tla.sh`
-  already skips an exhaustive config whose spec, config, and TLC are unchanged,
-  so Nightly's `credit` leg (about 35 minutes) needs no workflow change.
-- ✅ The checker comes from kio's `model` feature, a dev-dependency
-  ([kixel-ai/kio `quest/m2/model-check.md`](https://github.com/kixel-ai/kio/blob/main/quest/m2/model-check.md);
-  rejected: a copy in moq-net, which every later consumer would copy again).
-  Bumping moq's kio dependency to a crates.io release with it is part of
-  this quest: after the release cut, moq depends on kio from crates.io
-  ([kio crates.io](/quest/m0/kio-crates-io.md)), and a git pin would block
-  publishing.
+  matches). Superseded 2026-11-28 (maintainer, `/quest-plan` on finding and
+  proving implicit invariants): ✅ retire and delete `SendCredit.tla` (and its
+  `SendCredit*.cfg` configs) once the pure Rust `kio::model` machine matches
+  its coverage and distinct-state counts, as part of retiring all Rust `.tla`
+  specs under `rs/moq-net/verify/` (rejected: keeping `.tla` specs alongside
+  `kio::model`). Delete `.agents/skills/verify-credit/` once both
+  `SendCredit.tla` and `ReceiveCredit.tla`
+  ([quic-and-congestion](/quest/m4/formal-invariants/quic-and-congestion.md))
+  are retired.
+- ✅ The checker comes from kio's `model` feature (`rs/kio/src/model.rs`), a
+  dev-dependency (rejected: a copy in moq-net, which every later consumer
+  would copy again).
 
 Guidance from kio#26's report:
 
@@ -42,10 +46,7 @@ Guidance from kio#26's report:
 
 Public API: none. Wire: none.
 
-## Waiting
-
-- kixel-ai/kio: a crates.io release of kio has the `model` feature, once `quest/m2/model-check.md` (which starts once this quest exists) lands on kio's `main` and release-plz publishes it. Check: `curl -sA kio-check https://crates.io/api/v1/crates/kio | jq '.versions[0].features | has("model")'` prints `true`.
-
 ## Required
 
-- [kio crates.io](/quest/m0/kio-crates-io.md) - moq depends on a crates.io kio release, so this quest's bump only moves to one with the `model` feature
+- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`
+

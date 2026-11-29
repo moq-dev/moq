@@ -157,7 +157,7 @@ impl Media {
 	) -> moq_mux::Result<Self> {
 		let rel = reference.broadcast();
 		let mut handle = Handle {
-			binding: Arc::new(source.bind(rel, reference.identity())?),
+			binding: Arc::new(source.bind(rel)?),
 			track: None,
 		};
 		if !lazy && let Poll::Ready(Ok(broadcast)) = handle.binding.poll_broadcast(&kio::Waiter::noop()) {
@@ -595,12 +595,12 @@ impl Rendition {
 	}
 
 	/// Whether this rendition follows `previous` onto the same media track: the same track name in
-	/// the same broadcast and identity, whose group sequences continue across the two.
+	/// the same broadcast, whose group sequences continue across the two.
 	fn continues(&self, previous: &Rendition) -> bool {
 		use hang::catalog::Reference;
 		let source = |rendition: &Rendition| match &rendition.config {
-			Config::Video(config) => (config.broadcast().cloned(), config.identity().cloned()),
-			Config::Audio(config) => (config.broadcast().cloned(), config.identity().cloned()),
+			Config::Video(config) => config.broadcast().cloned(),
+			Config::Audio(config) => config.broadcast().cloned(),
 		};
 		self.track() == previous.track() && source(self) == source(previous)
 	}
@@ -859,9 +859,7 @@ impl Rendition {
 			return None;
 		};
 		let size = |config: &VideoConfig| config.coded_width.zip(config.coded_height);
-		let same_track = successor.track(&self.name) == self.track()
-			&& successor.broadcast() == current.broadcast()
-			&& successor.identity() == current.identity();
+		let same_track = successor.track(&self.name) == self.track() && successor.broadcast() == current.broadcast();
 		let resized = claim.resized?;
 		let (unplaced, _) = claim.unplaced?;
 		let resizes = size(successor).is_some_and(|size| size == resized.size) && size(successor) != size(current);
@@ -1765,10 +1763,10 @@ impl Fetch {
 					let range = moq_net::track::Range {
 						start: moq_net::track::Start::Time(first),
 						end: Some(last),
+						order: moq_net::track::Order::Ascending,
+						..Default::default()
 					};
-					let subscription = moq_net::track::Subscription::default()
-						.with_ranges([range])
-						.with_order(moq_net::track::Order::Ascending);
+					let subscription = moq_net::track::Subscription::default().with_ranges([range]);
 					let span = Span::Subscribing(track.subscribe(subscription).into_inner());
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
@@ -3408,6 +3406,7 @@ mod tests {
 	fn sample(ms: u64, duration_ms: Option<u64>, payload: &'static [u8]) -> moq_mux::container::Frame {
 		moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
+			decode: None,
 			payload: Bytes::from_static(payload),
 			keyframe: ms == 0,
 			duration: duration_ms.map(|ms| moq_net::Timestamp::from_millis(ms).unwrap()),

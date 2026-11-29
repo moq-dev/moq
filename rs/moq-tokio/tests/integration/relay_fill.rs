@@ -190,7 +190,9 @@ impl Running {
 		.await?;
 		let downstream_serve = Serving(downstream_serve);
 
-		let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test/relay-fill/relay.ts");
+		let script =
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+				.join("../../test/relay-fill/relay.ts");
 		let mut child = tokio::process::Command::new("bun")
 			.arg(script)
 			.arg(upstream.as_str())
@@ -356,13 +358,13 @@ fn table_subscription(ask: &serde_json::Value) -> Subscription {
 			.map(|range| Range {
 				start: start(range),
 				end: range.get("end").and_then(serde_json::Value::as_u64),
+				order: moq_net::track::Order::Ascending,
+				..Default::default()
 			})
 			.collect(),
-		None => vec![Range::ALL],
+		None => vec![Range::ALL.with_order(moq_net::track::Order::Ascending)],
 	};
-	Subscription::default()
-		.with_order(moq_net::track::Order::Ascending)
-		.with_ranges(ranges)
+	Subscription::default().with_ranges(ranges)
 }
 
 /// The group starts `subscriber` hands out, until it has `want` of them, each within

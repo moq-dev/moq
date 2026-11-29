@@ -45,6 +45,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeoutOrNull
@@ -348,6 +349,39 @@ class SmokeTest {
     }
 
     @Test
+    fun `a metadata subscription reads frame headers`() = runTest {
+        BroadcastProducer().use { broadcast ->
+            val track =
+                broadcast.publishTrack(
+                    "video",
+                    TrackInfo(maxAge = java.time.Duration.ZERO, timescale = 1_000_000uL),
+                )
+            val meta = broadcast.consume().subscribeMeta("video", null)
+            assertEquals(1_000_000uL, meta.info().timescale)
+
+            val group = track.appendGroup(Timestamp(0uL, 1_000_000uL))
+            group.writeFrame(
+                Frame(payload = "key".encodeToByteArray(), timestamp = Timestamp(0uL, 1_000_000uL))
+            )
+            group.writeFrame(Frame(payload = ByteArray(0), timestamp = Timestamp(1uL, 1_000_000uL)))
+            group.finish()
+            track.finish()
+
+            val groups = meta.groupsAsArrived().map { it.start() to it.headers().toList() }.toList()
+            assertEquals(
+                listOf(
+                    0uL to
+                        listOf(
+                            FrameHeader(size = 3uL, timestamp = Timestamp(0uL, 1_000_000uL)),
+                            FrameHeader(size = 0uL, timestamp = Timestamp(1uL, 1_000_000uL)),
+                        )
+                ),
+                groups,
+            )
+        }
+    }
+
+    @Test
     fun `a default subscription skips superseded groups at once`() {
         assertNull(Subscription.default().delay.min)
         assertEquals(java.time.Duration.ZERO, Subscription.default().delay.max)
@@ -376,8 +410,8 @@ class SmokeTest {
                                 min = java.time.Duration.ZERO,
                                 max = java.time.Duration.ofSeconds(10),
                             ),
-                        ranges = listOf(Range(start = Timestamp.unscaled(0uL))),
-                        order = Order.ASCENDING,
+                        ranges =
+                            listOf(Range(start = Timestamp.unscaled(0uL), order = Order.ASCENDING)),
                     )
                 )
             val starts = List(3) { checkNotNull(consumer.recvGroup()).start() }
@@ -1134,12 +1168,12 @@ class SmokeTest {
                     ->
                     assertNotNull(following.available()).close()
 
-                    // The takeover was not listed, so the next event is the path going absent.
+                    // The takeover was not listed, so the next event is the path going absent,
+                    // and the absence retracts the identity it listed.
                     first.withdraw()
                     second.withdraw()
                     val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                    assertEquals(camera, absent.announce.route.identity)
-                    assertEquals("camera", absent.announce.route.identity.toString())
+                    assertEquals(first.identity(), absent.announce.route.identity)
                 }
 
                 assertFailsWith<MoqException.InvalidIdentity> { Identity.parse("") }
@@ -1166,14 +1200,17 @@ class SmokeTest {
     }
 
     @Test
-    fun `announced pattern reports captures`() = runTest {
+    fun `announced lists a prefix and refuses a wildcard`() = runTest {
         OriginProducer(OriginConfig()).use { origin ->
-            val announced =
-                origin.consume().announced(AnnounceConfig(prefix = "room", filter = "*/chat"))
-            origin.route("room/alice/chat", RouteOptions()).use {
-                val update = assertIs<AnnounceEventPresent>(announced.nextRoute())
-                assertEquals("room/alice/chat", update.announce.prefix)
-                assertEquals(listOf("alice"), update.announce.captures)
+            val announced = origin.consume().announced(AnnounceConfig(prefix = "room/alice"))
+            origin.route("room/bob/chat", RouteOptions()).use {
+                origin.route("room/alice/chat", RouteOptions()).use {
+                    val update = assertIs<AnnounceEventPresent>(announced.nextRoute())
+                    assertEquals("room/alice/chat", update.announce.prefix)
+                }
+            }
+            assertFailsWith<MoqException.InvalidPrefix> {
+                origin.consume().announced(AnnounceConfig(prefix = "room/*"))
             }
         }
     }
@@ -1211,6 +1248,17 @@ class SmokeTest {
             track.finishAt(5uL)
             track.createGroup(4uL).finish()
             assertFailsWith<MoqException> { track.createGroup(5uL) }
+            track.finish()
+        }
+    }
+
+    /** A group finishes at its known end, and an end below its start is refused. */
+    @Test
+    fun `raw group finishes at a known end`() {
+        BroadcastProducer().use { broadcast ->
+            val track = broadcast.publishTrack("ends", null)
+            track.createGroup(10uL).finishAt(20uL)
+            assertFailsWith<MoqException> { track.createGroup(30uL).finishAt(25uL) }
             track.finish()
         }
     }

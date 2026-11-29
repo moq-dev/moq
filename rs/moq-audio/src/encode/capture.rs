@@ -617,7 +617,7 @@ mod tests {
 					.with_interval(Duration::from_secs(2))
 					.video(
 						net,
-						moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+						moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 						config,
 					)
 					.unwrap();
@@ -665,6 +665,7 @@ mod tests {
 						video
 							.write(moq_mux::container::Frame {
 								timestamp: catalog.timestamp(None).unwrap(),
+								decode: None,
 								payload: bytes::Bytes::copy_from_slice(payload),
 								keyframe,
 								duration: None,

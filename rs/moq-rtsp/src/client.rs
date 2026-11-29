@@ -838,7 +838,7 @@ impl Ingest {
 
 		// A host whose wall clock is unset has no wall to place on: the timebase then anchors on the
 		// first frame's arrival, as any importer's does.
-		if kio::clock::wall() >= kio::clock::Wall::MOQ_EPOCH {
+		if kio::clock::wall() >= moq_net::time::EPOCH {
 			let wall = u64::try_from(reference)
 				.ok()
 				.and_then(|micros| kio::clock::Wall::UNIX_EPOCH.checked_add(std::time::Duration::from_micros(micros)))
@@ -1922,7 +1922,7 @@ mod tests {
 			&broadcast,
 			(
 				"0.hev1".to_string(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 			),
 		)
 		.await;

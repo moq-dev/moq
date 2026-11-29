@@ -74,7 +74,7 @@ connection and those keep serving a relay whose accept loop is gone.
 
 A dropped runtime sends no `CONNECTION_CLOSE`, exactly like a killed process, so
 the clients discover the loss through the QUIC idle timeout. The drills set that
-to two seconds (and the keep-alive well inside it), which is what keeps a crash
+to two seconds (and the PING interval well inside it), which is what keeps a crash
 bounded rather than fast.
 
 The replacement relay binds a fresh ephemeral port, never the dead one's: in

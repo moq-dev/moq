@@ -4,7 +4,8 @@
 //! [`media::MoqMediaTrackProducer`](crate::media::MoqMediaTrackProducer): that one
 //! takes already-encoded frames, this one takes raw pictures and runs the H.264
 //! / H.265 encode inside the FFI boundary (VideoToolbox on macOS and iOS, Media
-//! Foundation on Windows, openh264 as the software fallback; no ffmpeg).
+//! Foundation on Windows, MediaCodec on Android, NVENC or VAAPI on Linux, and
+//! openh264 as the software fallback; no ffmpeg).
 //!
 //! Pixel format, resolution, and framerate are fixed at publish time via
 //! [`MoqVideoEncoderInput`], so each [`MoqVideoFrame`] carries only pixels and a
@@ -109,19 +110,24 @@ impl MoqVideoCodec {
 /// Which encoder implementation to use.
 ///
 /// These bindings compile VideoToolbox (macOS, iOS), Media Foundation (Windows),
-/// openh264 (software, everywhere), and on Linux NVENC and VAAPI, which dlopen
-/// their driver at runtime and drop out of `Auto` when it is absent.
+/// MediaCodec (Android), openh264 (software, everywhere), and on Linux NVENC and
+/// VAAPI, which dlopen their driver at runtime and drop out of `Auto` when it is
+/// absent.
 #[derive(Clone, uniffi::Enum)]
 pub enum MoqVideoEncoderKind {
-	/// Prefer a platform hardware encoder, falling back to software.
+	/// Prefer a platform hardware encoder, falling back to software with a logged
+	/// warning that names why each hardware one was skipped.
 	Auto,
-	/// Hardware only; fails if none is available.
+	/// Hardware only; fails if none is available. On Android this means
+	/// MediaCodec, whichever codec the device prefers: a device with no hardware
+	/// encoder for the codec, such as an emulator, gets its software MediaCodec
+	/// encoder rather than a failure.
 	Hardware,
 	/// Software only (openh264, H.264 only).
 	Software,
 	/// A specific backend that moq-ffi compiles: `"videotoolbox"` (macOS, iOS),
-	/// `"mediafoundation"` (Windows), `"nvenc"` / `"vaapi"` (Linux), or
-	/// `"openh264"` (software, everywhere).
+	/// `"mediafoundation"` (Windows), `"mediacodec"` (Android), `"nvenc"` /
+	/// `"vaapi"` (Linux), or `"openh264"` (software, everywhere).
 	/// Naming one this build lacks fails with a no-encoder error, so reach for
 	/// this only when [`Auto`](Self::Auto) picks the wrong one.
 	Named {
@@ -898,13 +904,10 @@ impl MoqVideoConsumer {
 		// Reject the codec and output before resolving: resolving reaches the origin, which can
 		// invoke a dynamic handler and open an upstream subscription we would immediately drop.
 		let reference = catalog_video.broadcast.clone();
-		let identity = catalog_video.identity.clone();
 		let cfg = video_config(catalog_video)?;
 		let mut options = moq_video::decode::Options::default();
 		options.decoder.output = decoder_output(output.surface, HAS_SURFACE)?;
-		let resolved = broadcast
-			.resolve_inner(reference.as_deref(), identity.as_deref())
-			.await?;
+		let resolved = broadcast.resolve_inner(reference.as_deref()).await?;
 
 		options.decoder.scale_hint = output.resize.map(|size| moq_video::Size::new(size.width, size.height));
 		options.delay = output.delay.map(Into::into).unwrap_or_default();
@@ -962,7 +965,6 @@ mod decode_tests {
 			preference: 0,
 			label: None,
 			broadcast: None,
-			identity: None,
 			track: None,
 			codec: codec.to_string(),
 			description: None,
