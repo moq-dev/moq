@@ -2576,6 +2576,12 @@ class Reader implements ResumeSource {
 		return serving !== undefined && hooks.provenTrack(serving.sub);
 	}
 
+	/** Whether the serving route's copy names every start it will never hold, `true` while none serves. */
+	namesEveryStart(): boolean {
+		const serving = this.#serving();
+		return serving === undefined || hooks.namesEveryStart(serving.sub);
+	}
+
 	owes(start: bigint, end: bigint): boolean {
 		for (const copy of this.#copies) {
 			const from = copy.backfill || copy.floor === undefined ? start : max(start, copy.floor);

@@ -5828,6 +5828,11 @@ export class Subscriber {
 			const producer = subscriber.#state.producer;
 			return producer !== undefined && provenOf(producer);
 		};
+		hooks.namesEveryStart = (subscriber) => {
+			if (subscriber.#resume) return subscriber.#resume.namesEveryStart();
+			const producer = subscriber.#state.producer;
+			return producer === undefined || !receivedCopy(producer) || provenOf(producer);
+		};
 		hooks.resumeSubscriber = (name, subscription, source) => {
 			const state = new TrackState(subscription ?? Subscription.default());
 			const subscriber = new Subscriber(name, state);

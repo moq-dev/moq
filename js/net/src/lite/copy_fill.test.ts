@@ -1152,3 +1152,67 @@ test.each([false, true])(
 		}
 	},
 );
+
+// The same publisher feeding a JS relay over `up`, which serves a lite-07 viewer from its received
+// copy, the track keeping groups for `maxAge`. Mirrors the Rust `waiting_time_start` relay.
+async function relayed(up: string, maxAge: Duration) {
+	const path = Path.from("room");
+	const upstream = createMockTransportPair(up);
+	const downstream = createMockTransportPair(Lite.ALPN_07_WIP);
+	const source = new OriginProducer();
+	const relay = new OriginProducer();
+	const sessions = await Promise.all([
+		connectSession({ url, transport: upstream.client, publish: source.consume() }),
+		acceptSession({ transport: upstream.server, url }),
+		acceptSession({ transport: downstream.server, url, publish: relay.consume() }),
+		connectSession({ url, transport: downstream.client }),
+	]);
+	const claim = relay.claim(path);
+	const serving = (async () => {
+		for await (const request of claim.requested()) request.serve(wireOf(sessions[1]).consume(request.path));
+	})();
+	const broadcast = source.route(path).broadcast;
+	const track = defined(broadcast.createTrack("value", { maxAge }));
+	const requests = track.requests();
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) fill.close();
+	})();
+	const live = track.createGroup(66n);
+	live.writeFrame({ payload: enc.encode("66"), timestamp: Timestamp.unscaled(66n) });
+	live.finish();
+	const remote = wireOf(sessions[3]).consume(path);
+	return {
+		track,
+		remote,
+		async close() {
+			remote.close();
+			requests.close();
+			broadcast.close();
+			claim.close();
+			await serving;
+			for (const session of sessions) session.abort();
+			source.close();
+			relay.close();
+		},
+	};
+}
+
+// Mirrors the Rust `waiting_time_start::a_range_before_every_group_relayed_from_lite_06_reads_past_it_at_once`:
+// a lite-06 publisher names drops only from the group it resolves a time to, past the key the relay's
+// copy places that time at, so the relay names that key itself once its copy's reader no longer waits
+// for it: at once, rather than once the track's max age gives up on it.
+test("copy fill: a range before every group relayed from lite-06 reads past it at once", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const peer = await relayed(Lite.ALPN_06, Duration.millis(3_000));
+	try {
+		expect(await through66(clock, peer.track.subscribe(BEFORE_EVERY_GROUP))).toEqual([[11n, 21n], 66n]);
+		const start = clock.now();
+		const read = await through66(clock, peer.remote.track("value").subscribe(BEFORE_EVERY_GROUP));
+		expect(read).toEqual([[10n, 11n], [11n, 21n], 66n]);
+		expect(clock.now().since(start).asMillis()).toBe(0);
+	} finally {
+		await peer.close();
+		installed.close();
+	}
+});

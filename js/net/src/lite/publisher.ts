@@ -2086,6 +2086,22 @@ export class Publisher {
 				if (range) unstarted.set(id, asked(range));
 			}
 		}
+		// Lite-07: the keys each range was answered for below where delivery starts, by Range ID, as a
+		// history range ending there is (see `historyStart`), on a copy whose wire may never name them,
+		// so its subscriber may wait on keys no upstream names: once the copy's reader no longer waits
+		// for them, which its arrival grace bounds by the subscription's max age and the track's, this
+		// hop names them. Mirrors the Rust `Owed`.
+		const owed = new Map<bigint, Run>();
+		// Record what range `id`, resolved to `range` and answered at `at` while delivery starts at
+		// `from`, owes below it; nothing on a local track or a copy whose wire names every start, which
+		// accounts for each one itself. Mirrors the Rust `TrackRun::owed`.
+		const owe = (id: bigint, at: bigint | undefined, range: Resolved, from: bigint) => {
+			if (at === undefined || at >= from || hooks.namesEveryStart(track)) return;
+			const end = range.end === undefined ? from : min(range.end, from);
+			if (at < end) owed.set(id, { start: at, end });
+		};
+		// How owed keys are named, as the Rust `TrackRun::name_owed` names them: not found.
+		const owedHole: Hole = { error: new StreamError(StreamCode.NotFound, { message: "group not found" }) };
 		// Lite-07: the narrowest max age asked while drops given up were held, for delivery to resolve
 		// or for the first SUBSCRIBE_START, undefined with none held. An unjudged OLD among them names
 		// no wider, since a widening since never judged it. Mirrors the Rust `Ranges::held_narrowest`.
@@ -2132,7 +2148,8 @@ export class Publisher {
 		// Where a history range resolved to `range` starts once delivery starts at `from`: no earlier,
 		// unless that leaves it nothing to deliver. Then it starts at its own start, as a publisher
 		// names every key of a range it was asked that it will not deliver, so its subscriber waits for
-		// those drops rather than read the range as empty. Mirrors the Rust `TrackRun::history_start`.
+		// those drops rather than read the range as empty. A copy whose wire may never name them names
+		// them itself (see `owed`). Mirrors the Rust `TrackRun::history_start`.
 		const historyStart = (range: Resolved, from: bigint): bigint => {
 			const start = max(range.start, from);
 			return range.end !== undefined && range.end <= start ? range.start : start;
@@ -2176,6 +2193,7 @@ export class Publisher {
 				unstarted.delete(id);
 				const at = range.end === undefined || range.end > start ? start : undefined;
 				if (at !== undefined) lowerFrom(at);
+				owe(id, at, range, from);
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
 			}
 			// A range an update added before this start is answered with it, before the drops held
@@ -2328,6 +2346,7 @@ export class Publisher {
 					} else start = historyStart(range, from);
 					if (range.end !== undefined && range.end <= start) start = undefined;
 					else lowerFrom(start);
+					owe(id, start, range, from);
 				}
 				unstarted.delete(id);
 				if (!(await sendStart(new SubscribeStart({ id, start, largest })))) return false;
@@ -2592,8 +2611,12 @@ export class Publisher {
 							finished = false;
 							const update = control.update;
 							if (hasRanges(this.version)) {
-								// A range retired before its start resolved is owed no SUBSCRIBE_START.
-								for (const id of control.applied.retired) unstarted.delete(id);
+								// A range retired before its start resolved is owed no SUBSCRIBE_START, and
+								// one retired since owes no key, as shrinking sends no drops.
+								for (const id of control.applied.retired) {
+									unstarted.delete(id);
+									owed.delete(id);
+								}
 								for (const [id, range] of control.applied.added) unstarted.set(id, asked(range));
 							}
 							console.debug(`subscribe update: broadcast=${broadcast} track=${track.name}`);
@@ -2684,6 +2707,32 @@ export class Publisher {
 						if (!endSent && hooks.subscriberEnd(track) !== undefined && declareEarly()) {
 							if (!(await sendEnd())) return false;
 							continue;
+						}
+						// With nothing left to hand out, no group a range owes below where delivery starts is
+						// still to go out, so the keys the copy no longer waits for are named. Mirrors the
+						// Rust `TrackRun::name_owed`.
+						if (owed.size > 0) {
+							let settled = false;
+							for (const [id, keys] of [...owed]) {
+								if (hooks.owes(track, keys.start, keys.end)) continue;
+								owed.delete(id);
+								settled = true;
+								if (!(await drop(keys.start, keys.end, owedHole))) return false;
+							}
+							if (settled) continue;
+							// The check armed a wait on time (see `hooks.owes`), which the wait armed earlier
+							// this pass, before it, does not watch.
+							if (armed) {
+								const early = armed;
+								const late = armSubscription(controls, track, drops);
+								armed = {
+									woke: Promise.race([early.woke, late.woke]),
+									dispose: () => {
+										early.dispose();
+										late.dispose();
+									},
+								};
+							}
 						}
 						// Lite-07 keeps a covered subscription open for an update. One none of whose groups
 						// can be served has no group to resolve its start: answer it now, as the Rust

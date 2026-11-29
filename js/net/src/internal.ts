@@ -792,6 +792,8 @@ export interface ResumeSource {
 	owes(start: bigint, end: bigint): boolean;
 	/** Whether the serving route's copy names every start on its wire; see `hooks.provenTrack`. */
 	proven(): boolean;
+	/** Whether the serving route's copy names every start it will never hold; see `hooks.namesEveryStart`. */
+	namesEveryStart(): boolean;
 	/** Where the run of keys from `key` the serving copy says no group arrives at ends; see `hooks.holeEnd`. */
 	holeEnd(key: bigint, dropped: boolean): bigint | undefined;
 	/** Where the group the serving copy holds whole at `key` ends; see `hooks.wholeEnd`. */
@@ -1132,6 +1134,14 @@ export const hooks: {
 	proveTrack: (producer: Producer) => void;
 	/** Whether {@link proveTrack} marked the copy a subscriber reads, or its serving route's; assigned by `track.ts`. */
 	provenTrack: (subscriber: Subscriber) => boolean;
+	/**
+	 * Whether the track a subscriber reads names every start it will never hold: a local track's
+	 * publisher does, as does a copy {@link proveTrack} marked, while a copy fed by an older wire
+	 * learns only the starts its upstream happened to drop. A front's reader asks the copy serving it,
+	 * and says `true` while none does. Mirrors the Rust `track::Subscriber::names_every_start`;
+	 * assigned by `track.ts`.
+	 */
+	namesEveryStart: (subscriber: Subscriber) => boolean;
 	/** Snapshot the latest group key for wire positioning; assigned by `track.ts`. */
 	latestKey: (subscriber: Subscriber) => bigint | undefined;
 	/** How many groups arrived on the subscriber's copy so far; assigned by `track.ts`. */
@@ -1852,6 +1862,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	provenTrack: () => {
+		throw new Error("track.ts not loaded");
+	},
+	namesEveryStart: () => {
 		throw new Error("track.ts not loaded");
 	},
 	latestKey: () => {
