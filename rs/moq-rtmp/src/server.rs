@@ -2477,9 +2477,10 @@ mod tests {
 			let Request::Play(play) = request else {
 				panic!("expected a play request");
 			};
+			// The refusal reaches the viewer and the caller both.
 			play.accept(Export::new(&consumer, moq_net::Path::from_static("live/cam0")))
 				.await
-				.unwrap();
+				.unwrap_err();
 		});
 
 		let stream = TcpStream::connect(addr).await.unwrap();
@@ -2832,7 +2833,7 @@ mod tests {
 		let server_task = tokio::spawn(async move {
 			play.accept(Export::new(&consumer, moq_net::Path::from_static("live/missing")))
 				.await
-				.unwrap();
+				.unwrap_err();
 		});
 
 		tokio::task::yield_now().await;

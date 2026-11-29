@@ -660,9 +660,12 @@ async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Conn
 		None => return,
 	};
 	crate::connection::Serving::new(request, serve.cluster.clone(), serve.auth.clone())
-		.with_id(serve.cluster.next_connection_id())
-		.with_shutdown(serve.shutdown.clone())
-		.with_sessions(serve.sessions.clone())
+		.map(|lifecycle| {
+			lifecycle
+				.with_id(serve.cluster.next_connection_id())
+				.with_shutdown(serve.shutdown.clone())
+				.with_sessions(serve.sessions.clone())
+		})
 		.run()
 		.await;
 }

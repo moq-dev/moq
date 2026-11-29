@@ -34,6 +34,13 @@ pub struct Connection(Request);
 /// The requests a [`Connection`] serves: a moq-tokio one, or an in-memory accepted
 /// session with `test-support`. An io_uring worker's runs through [`Serving`] itself,
 /// since its future is not `Send`.
+#[cfg_attr(
+	feature = "test-support",
+	expect(
+		clippy::large_enum_variant,
+		reason = "the in-memory variant exists only in tests, and each session holds one Connection"
+	)
+)]
 enum Request {
 	Tokio(Serving<moq_tokio::server::Request>),
 	#[cfg(feature = "test-support")]
@@ -101,7 +108,7 @@ pub(crate) struct Serving<R: Incoming> {
 
 /// Shared owner of admission, supervision and the connection's log span.
 #[derive(Clone)]
-struct Lifecycle {
+pub(crate) struct Lifecycle {
 	id: u64,
 	span: tracing::Span,
 	remote: Option<std::net::SocketAddr>,
@@ -121,22 +128,8 @@ impl<R: Incoming> Serving<R> {
 		}
 	}
 
-	/// See [`Connection::with_id`].
-	pub(crate) fn with_id(self, id: u64) -> Self {
-		self.map(|lifecycle| lifecycle.with_id(id))
-	}
-
-	/// See [`Connection::with_shutdown`].
-	pub(crate) fn with_shutdown(self, shutdown: crate::shutdown::Observer) -> Self {
-		self.map(|lifecycle| lifecycle.with_shutdown(shutdown))
-	}
-
-	/// See [`Connection::with_sessions`].
-	pub(crate) fn with_sessions(self, sessions: crate::session::Registry) -> Self {
-		self.map(|lifecycle| lifecycle.with_sessions(sessions))
-	}
-
-	fn map(mut self, lifecycle: impl FnOnce(Lifecycle) -> Lifecycle) -> Self {
+	/// Configure the session's bookkeeping, as [`Connection`]'s builders do.
+	pub(crate) fn map(mut self, lifecycle: impl FnOnce(Lifecycle) -> Lifecycle) -> Self {
 		self.lifecycle = lifecycle(self.lifecycle);
 		self
 	}
@@ -284,18 +277,18 @@ impl Lifecycle {
 		}
 	}
 
-	fn with_id(mut self, id: u64) -> Self {
+	pub(crate) fn with_id(mut self, id: u64) -> Self {
 		self.id = id;
 		self.span = span(id, self.remote);
 		self
 	}
 
-	fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
+	pub(crate) fn with_shutdown(mut self, shutdown: crate::shutdown::Observer) -> Self {
 		self.shutdown = shutdown;
 		self
 	}
 
-	fn with_sessions(mut self, sessions: crate::session::Registry) -> Self {
+	pub(crate) fn with_sessions(mut self, sessions: crate::session::Registry) -> Self {
 		self.sessions = Some(sessions);
 		self
 	}

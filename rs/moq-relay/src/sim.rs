@@ -276,7 +276,7 @@ impl Net {
 					};
 					let request = Accepted::new(handshake, moq_auth::Transport::Quic);
 					crate::connection::Serving::new(request, cluster, auth)
-						.with_shutdown(shutdown)
+						.map(|lifecycle| lifecycle.with_shutdown(shutdown))
 						.run()
 						.await;
 				}));
