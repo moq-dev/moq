@@ -7563,17 +7563,16 @@ impl TrackRun {
 	}
 
 	/// Where a history range resolved to `resolved` starts once delivery starts at `from`: no
-	/// earlier, unless that leaves it nothing to deliver while this hop reports the loss of keys
-	/// in it, as it does once a range starts there. Then it starts at the first, so its
+	/// earlier, unless that leaves it nothing to deliver. Then it starts at its own start, since
+	/// this hop accounts for every key of a range it was asked, a group or a drop, so its
 	/// subscriber waits for those drops rather than read the range as empty.
 	fn history_start(&self, resolved: track::Resolved, from: u64) -> u64 {
 		let start = resolved.start.max(from);
 		match resolved.end {
-			Some(end) if end <= start => self.track.first_reported(resolved.start..end).unwrap_or(start),
+			Some(end) if end <= start => resolved.start,
 			_ => start,
 		}
 	}
-
 	/// Lite-07: whether the track is a relay's copy that places each range only where its
 	/// upstream would, from that upstream's answer for it or groups proving it, so a range it
 	/// placed waits on no other. A copy that places ranges from whatever groups it holds, or a

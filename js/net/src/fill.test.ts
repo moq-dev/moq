@@ -1640,8 +1640,12 @@ function timed(): { broadcast: BroadcastProducer; track: Producer } {
 
 // Answer each time start with `lookup(time)`, dropping it when that is undefined, as a handler whose
 // index holds none there does, and serve every other fill from the archive. Returns the time starts'
-// times, in milliseconds.
-function lookups(requests: Requests, lookup: (time: bigint) => bigint | undefined): bigint[] {
+// times, in milliseconds, and records each other fill's keys in `asked`.
+function lookups(
+	requests: Requests,
+	lookup: (time: bigint) => bigint | undefined,
+	asked: [bigint, bigint][] = [],
+): bigint[] {
 	const times: bigint[] = [];
 	void (async () => {
 		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
@@ -1660,6 +1664,7 @@ function lookups(requests: Requests, lookup: (time: bigint) => bigint | undefine
 				fill.close();
 				continue;
 			}
+			asked.push([fill.start, fill.end]);
 			for (let key = fill.wanted(); key !== undefined; key = fill.wanted()) {
 				const group = defined(fill.accept(key));
 				group.writeFrame({
@@ -2210,19 +2215,25 @@ test("fill: a lookup's answer is read at once, before its first frame: its key i
 	broadcast.close();
 });
 
-test("fill: a time start dropped from 0 starts the range at its time, asking nothing below it", async () => {
+test("fill: a time start dropped from 0 starts the range past its time, asking nothing at or below it", async () => {
 	const { broadcast, track } = timed();
 	const requests = track.requests();
-	const times = lookups(requests, () => undefined);
+	const asked: [bigint, bigint][] = [];
+	const times = lookups(requests, () => undefined, asked);
 
 	// Mirrors the Rust `a_time_start_before_the_cache_asks_nothing_below_it`: no group starts at or
-	// before the time, so the range reads from it, and the archive fills from 3, past the key dropped.
+	// before the time, so the range reads from past it, and the archive fills from 3.
 	const reader = track.subscribe(fromTime(2n));
 	const ordered = reader.ordered();
-	const got: bigint[] = [];
-	for (let i = 0; i < 3; i++) got.push((await ordered.nextGroup())?.start ?? -1n);
+	const got: (bigint | [bigint, bigint])[] = [];
+	for (let i = 0; i < 3; i++) {
+		const item = await ordered.nextItem();
+		got.push(item?.kind === "group" ? item.group.start : item ? [item.start, item.end] : -1n);
+	}
+	// The lookup's own drop of key 2 is no gap: the range starts past it.
 	expect(got).toEqual([3n, 4n, 5n]);
 	expect(times).toEqual([2n]);
+	expect(asked).toEqual([[3n, 5n]]);
 
 	reader.close();
 	requests.close();

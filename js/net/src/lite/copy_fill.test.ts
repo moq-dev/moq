@@ -1076,3 +1076,73 @@ test.each([
 		installed.close();
 	}
 });
+
+// A JS publisher whose scale-less track holds only group 66, and whose archive holds nothing, so
+// every fill closes unanswered, and a JS copy of it. Mirrors the Rust `waiting_time_start` fixture.
+async function bare() {
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const origin = new OriginProducer();
+	const [client, server] = await Promise.all([
+		connectSession({ url, transport: pair.client }),
+		acceptSession({ transport: pair.server, url, publish: origin.consume() }),
+	]);
+	const broadcast = origin.route(Path.from("room")).broadcast;
+	const track = defined(broadcast.createTrack("value", { maxAge: null }));
+	const requests = track.requests();
+	void (async () => {
+		for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) fill.close();
+	})();
+	const live = track.createGroup(66n);
+	live.writeFrame({ payload: enc.encode("66"), timestamp: Timestamp.unscaled(66n) });
+	live.finish();
+	const remote = wireOf(client).consume(Path.from("room"));
+	return {
+		track,
+		remote,
+		close() {
+			remote.close();
+			requests.close();
+			broadcast.close();
+			client.abort();
+			server.abort();
+			origin.close();
+		},
+	};
+}
+
+// From a time before every group through a time before the only one, and from that group on.
+const BEFORE_EVERY_GROUP: Subscription = withMax({
+	ranges: [{ start: 10n, end: 20n }, { start: 66n }],
+	delay: { max: null },
+	order: "ascending",
+});
+
+// The items `reader` hands out through group 66, a gap as its keys.
+async function through66(reader: Subscriber): Promise<(bigint | [bigint, bigint])[]> {
+	const ordered = reader.ordered();
+	const got: (bigint | [bigint, bigint])[] = [];
+	while (got.at(-1) !== 66n) {
+		const item = await timeout(Duration.millis(5_000), ordered.nextItem());
+		if (!item) throw new Error(`ended after ${got}`);
+		got.push(item.kind === "group" ? item.group.start : [item.start, item.end]);
+	}
+	reader.close();
+	return got;
+}
+
+// Mirrors the Rust `waiting_time_start::a_range_before_every_group_reads_past_it` and
+// `a_relayed_range_before_every_group_waits_for_its_drops`: no group starts at or before the time,
+// so both read the publisher's drops from past it, then the group, whichever subscribes first.
+test.each([false, true])("copy fill: a range before every group reads the same through a copy (copy first: %p)", async (copyFirst) => {
+	const peer = await bare();
+	try {
+		const direct = () => through66(peer.track.subscribe(BEFORE_EVERY_GROUP));
+		const copied = () => through66(peer.remote.track("value").subscribe(BEFORE_EVERY_GROUP));
+		const [first, second] = copyFirst ? [copied, direct] : [direct, copied];
+		const expected = [[11n, 21n], 66n];
+		expect(await first()).toEqual(expected);
+		expect(await second()).toEqual(expected);
+	} finally {
+		peer.close();
+	}
+});

@@ -1317,8 +1317,8 @@ export class Window {
 				span.floored = true;
 			} else if (found.kind === "dropped") {
 				// A floor is one past the group held below the time, which then holds it; from 0, no
-				// group starts at or before it, so the span reads from the time on.
-				span.start = found.floor > 0n ? found.floor - 1n : at;
+				// group starts at or before it, so the span reads from past the time.
+				span.start = found.floor > 0n ? found.floor - 1n : at + 1n;
 				span.floored = true;
 			} else {
 				const containing = holdings.containing(at, this.#budgetOf(key));

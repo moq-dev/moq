@@ -480,11 +480,11 @@ describe("Window", () => {
 
 		window = new Window([range(time(500n))], 9000n, held);
 		expect(window.lookups()).toEqual([{ time: 500n, floor: 0n }]);
-		// A drop from 0 says no group starts at or before it, so it reads from the time on.
+		// A drop from 0 says no group starts at or before it, so it reads from past the time.
 		expect(window.found(500n, { kind: "dropped", floor: 0n }, held)).toBe(true);
-		expect(window.resolved()).toEqual([{ start: 500n, end: undefined, floored: true }]);
-		expect(window.contains(4000n)).toBe(true);
-		expect(window.missable(0n).some((run) => run.start < 500n)).toBe(false);
+		expect(window.resolved()).toEqual([{ start: 501n, end: undefined, floored: true }]);
+		expect(window.contains(4000n) && !window.contains(500n)).toBe(true);
+		expect(window.missable(0n).some((run) => run.start < 501n)).toBe(false);
 		// A group below the time held since is none of the answer's.
 		held.held.add(200n);
 		expect(window.contains(200n)).toBe(false);

@@ -809,7 +809,7 @@ A Time `End` includes the Group containing it; a Position `End` is exclusive, st
 `Anchor Type` values (any other -> `PROTOCOL_VIOLATION`):
 
 - `0x0` **None**: no fields. As `Start`, oldest held Group; as `End`, unbounded (live edge).
-- `0x1` **Time**: `Timestamp (i)`. Names the Group whose span holds `Timestamp` (if in a gap past a finished Group's `End`, `Start` lands at the next Group and `End` stops at the finished Group).
+- `0x1` **Time**: `Timestamp (i)`. Names the Group whose span holds `Timestamp` (if in a gap past a finished Group's `End`, `Start` lands at the next Group and `End` stops at the finished Group; if no Group starts at or before `Timestamp`, `Start` lands at `Timestamp + 1`).
 - `0x2` **Position**: `Timestamp (i), Frame (i)`. Names only the Group starting exactly at `Timestamp`, never an earlier Group whose span holds it. As `Start`, delivery starts at frame `Frame` of that Group (`0` = its beginning); as `End`, it stops before `(Timestamp, Frame)`, so `Frame = 0` excludes that Group and every later one.
 - `0x3` **Live** (`Start` only; as `End` -> `PROTOCOL_VIOLATION`): `Min Age opt(i), Max Age opt(i)`. Joins at the Group containing `live_edge - Min Age` (in ms, or arrival age if scale-less; `0` = no lag limit -> from oldest; `1` = 0 ms -> latest Group), never starting at a Group expired by `Max Age` (ms, `0` = unlimited, `1` = latest only).
 - `0x4` **Joined** (`Start` only; as `End` -> `PROTOCOL_VIOLATION`): `Timestamp (i), Frame (i), Max Age opt(i)`. Pre-placed live join starting at `(Timestamp, Frame)` (`Frame = 0` = whole Group) with staleness budget `Max Age`, used when resuming a live join on a new subscription.
@@ -863,6 +863,7 @@ SUBSCRIBE_START Message {
 
 Unassigned or already-resolved `Range ID`, invalid `Largest Type`/`Largest Ended`, or `Largest Type = Unknown` on a live-following Range (`Start = Live` or `End = None`) -> `PROTOCOL_VIOLATION`.
 Retired `Range ID`s are ignored.
+A Range covering any start is answered with a `Range Start`, its own start when every start it covers lies below where delivery starts, so the subscriber waits for each start to be delivered or dropped; `Range Start = 0` answers only a Range covering none.
 Relays learn `Largest` only from upstream (never from cache); on a known-empty Track, `Start = None` answers `Empty` with `Range Start = 1` immediately, while other Starts wait for a Group.
 `Largest Ended = 1` indicates the largest Group finished or closed (not aborted).
 
@@ -1110,6 +1111,7 @@ This document has no IANA actions.
 - Added `SUBSCRIBE.Meta` for a metadata subscription (`0x1`), fixed for its life, whose `FRAME`s carry no `Inflated Size` or payload, `Payload Length` being the inflated size + 1. A relay serves one from a payload copy or a metadata subscription upstream, from the Track's one payload subscription only where its upstream cannot carry the mode, and never serves a payload reader from metadata.
 - A publisher that resets a Group Stream with `RESET_STREAM_AT` whose Reliable Size covers the `GROUP` message, over QUIC or QMux, names no such Group in `SUBSCRIBE_DROP`; any other reset, including every reset over WebTransport, may lose the `GROUP` message, so the publisher names the Group with the reset's error, and a reset that may cut a `GROUP_END` names its inner starts again with `SKIP`. A stopped Group Stream is named in `SUBSCRIBE_DROP` only with `EVICTED`, before its `GROUP` message was acknowledged.
 - A reset of the Announce Stream closes the session unless the transport cannot tell the reset from the session closing.
+- A history Range covering any start is always answered with a `Range Start`, its own when below where delivery starts, rather than `0`; a `Time` Start before every Group lands at `Timestamp + 1`.
 
 ## moq-lite-06
 {:numbered="false"}

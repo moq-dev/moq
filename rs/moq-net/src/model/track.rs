@@ -2133,20 +2133,6 @@ impl TrackState {
 		gone.then_some(run.end)
 	}
 
-	/// The lowest key in `keys` whose loss this track reports, should no group land there: any
-	/// on a local track a history handler serves, which asks it for every key it misses and
-	/// records what it drops, else the lowest recorded dropped or skipped.
-	fn first_reported(&self, keys: ops::Range<u64>) -> Option<u64> {
-		if keys.is_empty() {
-			return None;
-		}
-		if !self.anchors.received() && self.fills.read().has_handlers() {
-			return Some(keys.start);
-		}
-		let (run, _) = self.drops.overlapping(&keys).next()?;
-		Some(run.start.max(keys.start))
-	}
-
 	/// The runs of `keys` outside every whole group's span, where a group may still start:
 	/// none starts inside one (see [`Self::span_end`]).
 	fn outside_spans(&self, keys: ops::Range<u64>) -> Vec<ops::Range<u64>> {
@@ -8741,15 +8727,6 @@ impl Consumer {
 		self.with_state(|state| state?.read().hole_end(key, dropped))
 	}
 
-	/// The lowest key in `keys` whose loss this track reports; see [`Subscriber::first_reported`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn first_reported(&self, keys: ops::Range<u64>) -> Option<u64> {
-		if let Some(serving) = self.serving() {
-			return serving.first_reported(keys);
-		}
-		self.with_state(|state| state?.read().first_reported(keys))
-	}
-
 	/// The parts of `groups` the publisher declared skipped, never to be produced. Parks
 	/// `waiter` until a change here while some of `groups` is not.
 	pub(super) fn skipped_in(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> RangeSet<u64> {
@@ -14139,17 +14116,6 @@ impl Subscriber {
 				logical.record.untell(range.clone());
 				resume.untell(range);
 			}
-		}
-	}
-
-	/// The lowest key in `keys` whose loss this subscriber's drops report, should no group
-	/// land there: any on a local track a history handler serves, else the lowest the track
-	/// recorded dropped or skipped.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn first_reported(&self, keys: ops::Range<u64>) -> Option<u64> {
-		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().first_reported(keys),
-			Inner::Resume(resume, _) => resume.first_reported(keys),
 		}
 	}
 

@@ -2129,6 +2129,15 @@ export class Publisher {
 		// waits for where its whole feed starts. Mirrors the Rust `TrackRun::per_range`.
 		const perRange = () => hasRanges(this.version) && hooks.placesAsUpstream(track);
 
+		// Where a history range resolved to `range` starts once delivery starts at `from`: no earlier,
+		// unless that leaves it nothing to deliver. Then it starts at its own start, since this hop
+		// accounts for every key of a range it was asked, a group or a drop, so its subscriber waits
+		// for those drops rather than read the range as empty. Mirrors the Rust `TrackRun::history_start`.
+		const historyStart = (range: Resolved, from: bigint): bigint => {
+			const start = max(range.start, from);
+			return range.end !== undefined && range.end <= start ? range.start : start;
+		};
+
 		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up
 		// above it while it was held back. Before lite-07 the one start answers the subscription. On
 		// lite-07 each of the SUBSCRIBE's ranges resolved there is answered now; one still waiting, or
@@ -2163,7 +2172,7 @@ export class Publisher {
 				const budget = unstarted.get(id)?.joins;
 				if (budget === undefined && reaches && !range.floored) continue;
 				const start =
-					budget !== undefined ? hooks.joinStart(track, range.start, budget) : max(range.start, from);
+					budget !== undefined ? hooks.joinStart(track, range.start, budget) : historyStart(range, from);
 				unstarted.delete(id);
 				const at = range.end === undefined || range.end > start ? start : undefined;
 				if (at !== undefined) lowerFrom(at);
@@ -2315,7 +2324,7 @@ export class Publisher {
 						const source = hooks.sourceStart(track);
 						if (source === "pending" && !finished) continue;
 						start = max(range.start, source === "pending" ? from : (source ?? from));
-					} else start = max(range.start, from);
+					} else start = historyStart(range, from);
 					if (range.end !== undefined && range.end <= start) start = undefined;
 					else lowerFrom(start);
 				}
