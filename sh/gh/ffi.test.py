@@ -182,6 +182,13 @@ print((root / "jobs").read_text())
         # A native request must share host units, even when --target was
         # explicitly passed to the packager. A cross request must keep its
         # triple and linker.
+        # An NDK whose tools report an Android library carrying its C++ runtime.
+        ndk = self.root / "ndk/toolchains/llvm/prebuilt/host/bin"
+        ndk.mkdir(parents=True)
+        for name in ["llvm-nm", "llvm-readelf"]:
+            (ndk / name).write_text("#!/bin/sh\n")
+            (ndk / name).chmod(0o755)
+        self.env["ANDROID_NDK_HOME"] = str(self.root / "ndk")
         for host, target, configured in [
             ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-gnu", False),
             ("aarch64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", False),
