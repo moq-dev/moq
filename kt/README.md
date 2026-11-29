@@ -4,7 +4,7 @@ Ergonomic Kotlin wrappers around the [moq-ffi](../rs/moq-ffi) UniFFI bindings fo
 
 Two Kotlin Multiplatform artifacts (JVM + Android variants under each coordinate):
 
-- **`dev.moq:moq-ffi`**: the raw UniFFI bindings (`uniffi.moq.*`) plus the native libs. Auto-released on every `moq-ffi-v*` tag, so its version tracks the `moq-ffi` crate.
+- **`dev.moq:moq-ffi`**: the raw UniFFI bindings (`uniffi.moq.*`) plus the native libs. Released once a month from the newest `moq-ffi-v*` tag, so its version tracks the `moq-ffi` crate (see [Publishing to Maven Central](#publishing-to-maven-central)).
 - **`dev.moq:moq`**: the ergonomic wrapper layered on top. Versioned independently and published only when its version changes. It depends on `moq-ffi` via a floating range, so adding the wrapper transitively pulls the newest bindings patch.
 
 Most apps want `dev.moq:moq`. Reach for `dev.moq:moq-ffi` directly only if you want the raw FFI surface without the wrapper.
@@ -30,16 +30,15 @@ import kotlinx.coroutines.flow.collect
 
 // connect() wires up an internal origin and returns a live connection.
 Moq.connect("https://relay.example.com").use { moq ->
-    moq.announced(AnnounceConfig(prefix = "demos/", filter = "*/camera")).updates().collect { event ->
+    moq.announced(AnnounceConfig(prefix = "demos")).updates().collect { event ->
         // The listing reports each path once while it stays present, even as its publisher
         // restarts; `moq.follow(path)` hands out each new run, or null once it goes offline.
         val announce = when (event) {
             is AnnounceEventPresent -> event.announce
             else -> return@collect
         }
-        // Prefix stays origin-relative; captures reports what * matched.
+        // Prefix stays origin-relative: every path at or beneath `demos`.
         println("got broadcast ${announce.prefix}")
-        println("captures ${announce.captures}")
 
         val catalog = dev.moq.media.catalog(moq.request(announce.prefix))
         println("catalog: $catalog")
@@ -57,7 +56,7 @@ The `dev.moq` package is intentionally thin: Kotlin has extension functions, so 
 - **Typealiases** (`Aliases.kt`): re-export the `Moq*`-prefixed FFI types under clean `dev.moq` names (`OriginProducer`, `BroadcastConsumer`, `Frame`, ...), so you import `dev.moq.*` only. `MoqException` is not aliased because Kotlin can't resolve its subtypes through a typealias; use `uniffi.moq.*` for it.
 - **Flow extensions** (`Flows.kt`): `updates()`, `groups()`, and `frames()` turn the pull-based consumers into coroutine `Flow`s with cancellation wired through.
 - **Media** (`dev.moq.media`): catalog, importers, and container consumers, with `catalog(broadcast)` for a one-shot catalog read and `frames()` for container-decoded media.
-- **Fetched media**: `dev.moq.media.GroupConsumer.fetch(...).frames()` streams the decoded frames of one retained group, then completes. `dev.moq.media.GroupConsumer(group, container)` decodes a raw group instead, such as one from `recvGroup()` for arrival-order reads.
+- **Fetched media**: `dev.moq.media.GroupConsumer.fetch(...).frames()` streams the decoded frames of one retained group, then completes. `dev.moq.media.GroupConsumer(group, rendition)` decodes a raw group with a catalog rendition's container and role instead, such as one from `recvGroup()` for arrival-order reads.
 - **Timestamp conversions** (`Timestamp.kt`): media timestamps are exact `Timestamp(value, scale)` records. A scale-less track has no time, so its frames carry `Timestamp.unscaled(groupKey)` (a datagram, its sequence), whose `scale` is null. `Duration.toTimestamp()` builds one exactly at nanosecond scale, and `Timestamp.toDuration()` reads one back as a `kotlin.time.Duration`, rounded down to a whole nanosecond, throwing on an unscaled one. Durations such as `stats.rtt` are already `java.time.Duration`.
 - **`logLevel(...)`**: configures native Rust tracing without importing the raw bindings package.
 - **Datagram tracks**: create with `BroadcastProducer.createDatagrams(name, info)` and subscribe with `BroadcastConsumer.datagrams(name)`. The separate producer uses `append(timestamp, payload)` / `insert(Datagram)`, where an unscaled timestamp names the sequence, and its consumer uses `recv()` / the `datagrams()` flow. Aggregate demand is `priority()` / `priorityChanged(last)`; on-demand requests come from `BroadcastRequests.datagrams()`. Keep payloads below the path MTU; delivery needs a datagram-capable transport and lite-05 or newer, with no stream fallback.
@@ -66,7 +65,7 @@ The `dev.moq` package is intentionally thin: Kotlin has extension functions, so 
 ## Versioning
 
 - `moqffi.version` (gradle.properties): the bindings version. CI overrides it from the `moq-ffi-v*` tag; only used for local dev otherwise.
-- `moq.version` (gradle.properties): the wrapper version, the source of truth. **Bump this by hand** to ship a new wrapper. `release-kt-lib.yml` reads it, checks whether `dev.moq:moq:<version>` is already on Maven Central, and publishes only if it isn't. If `rs/moq-ffi` changed since its last `moq-ffi-v*` tag, it waits and publishes after its Kotlin publisher succeeds in the next Release FFI run. Must stay `>= 0.3.0` (the line continues from the pre-split `dev.moq:moq` releases).
+- `moq.version` (gradle.properties): the wrapper version, the source of truth. **Bump this by hand** to ship a new wrapper. `release-kt-lib.yml` reads it, checks whether `dev.moq:moq:<version>` is already on Maven Central, and publishes only if it isn't. If `rs/moq-ffi` changed since its last `moq-ffi-v*` tag, or that tag's bindings are not on Maven Central yet, it waits: the monthly run publishes the newest tag's wrapper right after its bindings, and a bump made after that tag ships by dispatching `release-kt-lib.yml` on `release` once its bindings are on Maven Central. Must stay `>= 0.3.0` (the line continues from the pre-split `dev.moq:moq` releases).
 
 ## Local development
 
@@ -122,3 +121,7 @@ Both `release-kt-ffi.yml` (bindings) and `release-kt-lib.yml` (wrapper) use [`co
    - Secret `SIGNING_PASSWORD`
 
 Both workflows wire the four secrets as `ORG_GRADLE_PROJECT_{mavenCentralUsername,mavenCentralPassword,signingInMemoryKey,signingInMemoryKeyPassword}` so the plugin picks them up automatically. The publish tasks are `:moq-ffi:publishAndReleaseToMavenCentral` and `:moq:publishAndReleaseToMavenCentral`.
+
+Maven Central [limits each organization's monthly publishing](https://central.sonatype.org/publish/maven-central-publishing-limits/), and [Usage Center](https://central.sonatype.com/publishing/usage) shows `dev.moq`'s usage against its limits. A `moq-ffi` release carries seven native libraries: about 74 MB from `release` today, which the default limits (about 78 MB and 7 releases a month) fit once a month, and 91 MB from `main`, which unwinds panics, so after the next cut even one release a month needs a higher limit or a smaller package. Kotlin therefore publishes monthly rather than per tag: each `moq-ffi-v*` tag's Release FFI run only packages it. On the 1st, `release-kt.yml` dispatches `release-kt-ffi.yml` on the newest tag unless Maven Central has it. That run publishes the bindings and then calls `release-kt-lib.yml` for the tag's wrapper, which publishes its `moq.version` if it is missing; the run fails if either half does, and `alert.yml` reports it. Dispatching `release-kt.yml` yourself (`gh workflow run release-kt.yml --repo moq-dev/moq`) dispatches the newest tag even when its bindings are published, to ship a fix sooner or retry a failed half; it spends that month's budget when the bindings are missing, so check Usage Center first.
+
+The plugin reports a deployment the portal rejects as `Failed to stop service 'maven-central-build-service'`; the portal's reason follows `Deployment <id> failed validation` in the same log. A rejected deployment publishes nothing. When validation rejects the upload's content, such as its POM, fix it and release a new version. When the cause lies outside the upload, such as a usage limit, upload again once it clears by dispatching `release-kt.yml`, or `release-kt-ffi.yml` on an older tag: the run skips bindings Maven Central already has, then publishes the wrapper if it is missing. A tag cut before `release-kt.yml` existed runs its own older `release-kt-ffi.yml`, which has no wrapper step: once its bindings are on Maven Central, dispatch `release-kt-lib.yml` on `release` (`gh workflow run release-kt-lib.yml --repo moq-dev/moq --ref release`) for the wrapper. A newer tag or `moq.version` since the refusal supersedes the refused one, which then never publishes.

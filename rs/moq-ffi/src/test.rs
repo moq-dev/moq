@@ -9,7 +9,7 @@ use crate::consumer::MoqTrackConsumer;
 use crate::consumer::{MoqDelay, MoqOrder, MoqRange, MoqSubscription, moq_subscription_defaults};
 use crate::datagram::*;
 use crate::error::{MoqError, MoqProtocolError, MoqProtocolKind};
-use crate::instance::MoqInstance;
+use crate::identity::MoqIdentity;
 use crate::json::{
 	MoqJsonSnapshotConfig, MoqJsonSnapshotConsumer, MoqJsonSnapshotProducer, MoqJsonStreamConsumer,
 	MoqJsonStreamProducer, MoqJsonWindowConfig, MoqJsonWindowConsumer, MoqJsonWindowEvent, MoqJsonWindowProducer,
@@ -248,7 +248,7 @@ async fn await_announced(consumer: &MoqOriginConsumer, path: &str) -> Arc<MoqBro
 		.await
 		.unwrap_or_else(|_| panic!("timed out waiting for {path} to be announced"))
 		.unwrap()
-		.expect("the first change is an instance")
+		.expect("the first change is an identity")
 }
 
 /// A broadcast and the route that keeps it announced.
@@ -307,7 +307,6 @@ fn rendition(id: &str, container: MoqContainer) -> MoqRendition {
 			preference: 0,
 			label: None,
 			broadcast: None,
-			instance: None,
 			track: None,
 			codec: "avc1.64001f".into(),
 			description: None,
@@ -321,15 +320,25 @@ fn rendition(id: &str, container: MoqContainer) -> MoqRendition {
 	}
 }
 
-/// A rendition whose catalog `broadcast` field names `reference`, served under `instance`.
-fn referencing(reference: Option<&str>, instance: Option<&str>) -> MoqRendition {
+/// A rendition whose catalog `broadcast` field names `reference`.
+fn referencing(reference: Option<&str>) -> MoqRendition {
 	let mut rendition = rendition("video", MoqContainer::Legacy);
 	let MoqRendition::Video { config, .. } = &mut rendition else {
 		unreachable!()
 	};
 	config.broadcast = reference.map(Into::into);
-	config.instance = instance.map(Into::into);
 	rendition
+}
+
+/// The `audio` rendition, an Opus track in `container`.
+fn audio_rendition(container: MoqContainer) -> MoqRendition {
+	let mut config = sibling_audio("audio");
+	config.broadcast = None;
+	config.container = container;
+	MoqRendition::Audio {
+		id: "audio".into(),
+		config,
+	}
 }
 
 /// An Opus rendition whose catalog `broadcast` field names `reference`.
@@ -339,7 +348,6 @@ fn sibling_audio(reference: &str) -> crate::media::MoqAudio {
 	MoqAudio {
 		label: None,
 		broadcast: Some(reference.to_string()),
-		instance: None,
 		track: None,
 		codec: "opus".to_string(),
 		description: None,
@@ -420,51 +428,51 @@ async fn route_options_reach_the_announced_route() {
 		.unwrap();
 
 	// Reading an advertisement preserves its static production price and the route's
-	// instance.
+	// identity.
 	let announced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
 	let info = next_announced(&announced).await.route;
 	assert_eq!(info.cost, 9);
-	assert_eq!(Some(info.instance), route.instance_id());
+	assert_eq!(Some(info.identity), route.identity());
 
 	// Re-pricing changes the route in place: the listing never reports it, but a fresh
-	// listing reads the new price under the same instance.
+	// listing reads the new price under the same identity.
 	route.set_cost(4).unwrap();
 	let repriced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
 	let info = next_announced(&repriced).await.route;
 	assert_eq!(info.cost, 4);
-	assert_eq!(Some(info.instance), route.instance_id());
+	assert_eq!(Some(info.identity), route.identity());
 
 	route.broadcast().close().unwrap();
 }
 
 #[tokio::test]
-async fn route_options_name_an_instance_or_refuse() {
+async fn route_options_name_an_identity_or_refuse() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
 	let announced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
 
-	// A stable instance is served as named.
+	// A stable identity is served as named.
 	let route = origin
 		.route(
-			"instance-route".into(),
+			"identity-route".into(),
 			MoqRouteOptions {
-				instance: Some(MoqInstance::parse("cam".into()).unwrap()),
+				identity: Some(MoqIdentity::parse("cam".into()).unwrap()),
 				epoch: 3,
 				..Default::default()
 			},
 		)
 		.unwrap();
-	let served = route.instance_id().unwrap();
+	let served = route.identity().unwrap();
 	assert_eq!(served.text(), "cam");
 	assert!(!served.is_minted());
-	assert_eq!(next_announced(&announced).await.route.instance, served);
+	assert_eq!(next_announced(&announced).await.route.identity, served);
 
-	// An instance is never empty, and text never names a minted one.
+	// An identity is never empty, and text never names a minted one.
 	assert!(matches!(
-		MoqInstance::parse(String::new()),
-		Err(MoqError::InvalidInstance { .. })
+		MoqIdentity::parse(String::new()),
+		Err(MoqError::InvalidIdentity { .. })
 	));
-	assert!(!MoqInstance::parse("~cam".into()).unwrap().is_minted());
+	assert!(!MoqIdentity::parse("~cam".into()).unwrap().is_minted());
 
 	route.cancel();
 }
@@ -474,28 +482,28 @@ async fn a_new_route_at_a_path_restarts_its_followers() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
 	let announced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
-	let following = consumer.follow("instance-route".into(), None).unwrap();
-	let first = origin.route("instance-route".into(), Default::default()).unwrap();
+	let following = consumer.follow("identity-route".into(), None).unwrap();
+	let first = origin.route("identity-route".into(), Default::default()).unwrap();
 	let announce = next_announced(&announced).await;
-	assert_eq!(Some(announce.route.instance), first.instance_id());
+	assert_eq!(Some(announce.route.identity), first.identity());
 	following.available().await.unwrap().unwrap();
 
-	// A new run of the same publisher is a new route with its own instance: followers
+	// A new run of the same publisher is a new route with its own identity: followers
 	// restart onto it, while the path stays listed.
-	let second = origin.route("instance-route".into(), Default::default()).unwrap();
-	assert_ne!(first.instance_id(), second.instance_id());
+	let second = origin.route("identity-route".into(), Default::default()).unwrap();
+	assert_ne!(first.identity(), second.identity());
 	kio::clock::timeout(TIMEOUT, following.available())
 		.await
-		.expect("the new instance is handed out")
+		.expect("the new identity is handed out")
 		.unwrap()
 		.unwrap();
 
-	// The next listed event is the path going absent under the new instance: the restart
-	// itself was never listed.
+	// The next listed event is the path going absent: the restart was never read, so the
+	// absence retracts the identity the listing holds.
 	first.withdraw().unwrap();
 	second.withdraw().unwrap();
 	match next_event(&announced).await {
-		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.instance), second.instance_id()),
+		MoqAnnounceEvent::Absent { announce } => assert_eq!(Some(announce.route.identity), first.identity()),
 		other => panic!("expected an absence, got {other:?}"),
 	}
 
@@ -1239,7 +1247,6 @@ async fn raw_track_update_does_not_wait_for_pending_read() {
 
 	consumer
 		.update(MoqSubscription {
-			priority: 10,
 			delay: MoqDelay {
 				min: Some(Duration::ZERO),
 				max: Some(Duration::from_millis(25)),
@@ -1247,8 +1254,8 @@ async fn raw_track_update_does_not_wait_for_pending_read() {
 			ranges: Some(vec![MoqRange {
 				start: Some(MoqTimestamp::unscaled(0)),
 				end: None,
+				..Default::default()
 			}]),
-			order: None,
 		})
 		.unwrap();
 
@@ -1278,13 +1285,11 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let track = broadcast.publish_track("status".into(), Some(timed_info())).unwrap();
 	let subscription = |min: u64, ranges: Option<Vec<MoqRange>>| MoqSubscription {
-		priority: 0,
 		delay: MoqDelay {
 			min: Some(Duration::from_secs(min)),
 			max: None,
 		},
 		ranges,
-		order: None,
 	};
 	let consumer = track.consume(Some(subscription(1, None))).unwrap();
 	let joined = |min: u64, end: Option<u64>| Range {
@@ -1293,6 +1298,7 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 			max: None,
 		},
 		end,
+		..Default::default()
 	};
 	assert_eq!(consumer.control.subscription().ranges, [joined(1, None)]);
 
@@ -1306,8 +1312,13 @@ async fn raw_track_update_keeps_the_join_a_range_was_subscribed_with() {
 	let bounded = MoqRange {
 		start: None,
 		end: Some(MoqTimestamp::unscaled(5_000_000)),
+		..Default::default()
 	};
-	let open = MoqRange { start: None, end: None };
+	let open = MoqRange {
+		start: None,
+		end: None,
+		..Default::default()
+	};
 	consumer.update(subscription(2, Some(vec![open, bounded]))).unwrap();
 	assert_eq!(
 		consumer.control.subscription().ranges,
@@ -1397,6 +1408,57 @@ async fn whole_media_frames_require_the_callers_timestamp() {
 			timestamp: us(0),
 		})
 		.unwrap();
+	media.finish().unwrap();
+	broadcast.close().unwrap();
+}
+
+/// Every binding's whole-frame audio closes a group on the frame that brings it to 100 ms without
+/// calling `cut`, and an explicit `cut` still closes one early.
+#[tokio::test(start_paused = true)]
+async fn audio_groups_close_at_one_hundred_milliseconds() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let media = MoqMediaTrackProducer::audio(
+		&broadcast,
+		MoqMediaTarget::Named {
+			name: Some("mic".into()),
+		},
+		audio_init(MoqAudioFormat::opus(), opus_head()),
+	)
+	.unwrap();
+	let track = subscribe(&broadcast, "mic").await;
+
+	// TOC config 1, code 0: one 20 ms SILK frame.
+	let packet = vec![1 << 3, 0, 0];
+	let mut next = 0;
+	for (frames, cut) in [(5, false), (3, true), (5, false)] {
+		for _ in 0..frames {
+			media
+				.write_frame(MoqFrame {
+					payload: packet.clone(),
+					timestamp: us(next * 20_000),
+				})
+				.unwrap();
+			next += 1;
+		}
+		if cut {
+			media.cut().unwrap();
+		}
+		let group = kio::clock::timeout(TIMEOUT, track.recv_group())
+			.await
+			.expect("timed out waiting for a group")
+			.unwrap()
+			.expect("expected a group");
+		let mut read = 0;
+		while kio::clock::timeout(TIMEOUT, group.read_frame())
+			.await
+			.expect("the group closes without another write")
+			.unwrap()
+			.is_some()
+		{
+			read += 1;
+		}
+		assert_eq!(read, frames);
+	}
 	media.finish().unwrap();
 	broadcast.close().unwrap();
 }
@@ -2179,8 +2241,7 @@ async fn track_request_demand_survives_accept() {
 	demand.until_wanted().await.unwrap();
 	consumer.cancel();
 	demand.until_unwanted().await.unwrap();
-	// Released unfinished, the track ends dropped, which its watcher reports as `Closed`, as a
-	// track released without an abort.
+	// Released unfinished and unwanted, the track ends, which its watcher reports as `Closed`.
 	drop(track);
 	broadcast.close().unwrap();
 	let Err(err) = demand.until_wanted().await else {
@@ -2189,275 +2250,346 @@ async fn track_request_demand_survives_accept() {
 	assert!(matches!(err, MoqError::Closed), "{err:?}");
 }
 
-/// An on-demand track ends once unwanted, but a reader that joined first keeps it, and a later
-/// reader requests it afresh.
-#[tokio::test]
-async fn abort_unwanted_keeps_a_late_reader() {
-	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let dynamic = broadcast.requests().unwrap();
-	let consumer = broadcast.consume().unwrap();
-	let first = {
-		let consumer = consumer.clone();
-		tokio::spawn(async move { consumer.subscribe_track("events".into(), None).await })
-	};
-	let track = dynamic.requested_track().await.unwrap().accept(None).unwrap();
-	let demand = track.demand().unwrap();
-	first.await.unwrap().unwrap().cancel();
-	demand.until_unwanted().await.unwrap();
+/// A producer handle as a test releases it.
+type Released = Box<dyn std::any::Any>;
 
-	// A reader joins after the publisher saw nobody wanted the track.
-	let late = consumer.subscribe_track("events".into(), None).await.unwrap();
-	assert!(!track.abort_unwanted(7).unwrap());
-	track.append_group(MoqTimestamp::unscaled(0)).unwrap().finish().unwrap();
-	let group = kio::clock::timeout(TIMEOUT, late.recv_group())
-		.await
-		.expect("timed out waiting for the late reader's group")
-		.unwrap();
-	assert!(group.is_some());
-
-	// The publisher's demand loop sees the reader come and go; then the same teardown
-	// commits, and later calls find the handle closed.
-	demand.until_wanted().await.unwrap();
-	drop(group);
-	late.cancel();
-	demand.until_unwanted().await.unwrap();
-	assert!(track.abort_unwanted(7).unwrap());
-	assert!(matches!(track.abort_unwanted(7), Err(MoqError::Closed)));
-	assert!(matches!(
-		track.append_group(MoqTimestamp::unscaled(1)),
-		Err(MoqError::Closed)
-	));
-
-	// The next reader asks the publisher again instead of finding the aborted track.
-	let next = tokio::spawn(async move { consumer.subscribe_track("events".into(), None).await });
-	let request = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
-		.await
-		.expect("timed out waiting for the track to be requested again")
-		.unwrap();
-	assert_eq!(request.name().unwrap(), "events");
-	request.reject(404).unwrap();
-	assert!(next.await.unwrap().is_err());
-
-	// A finished track is kept for its readers the same way.
-	let finished = broadcast.publish_track("status".into(), None).unwrap();
-	let reader = finished.consume(None).unwrap();
-	finished.finish().unwrap();
-	assert!(!finished.abort_unwanted(7).unwrap());
-	reader.cancel();
-	assert!(finished.abort_unwanted(7).unwrap());
-}
-
-/// Every typed producer ends an idle track with `abort_unwanted`, but keeps it for a reader that
-/// joined since, which reads what is written next; once that reader leaves the abort commits and
-/// the handle is closed.
-///
-/// The reader leaves before the publisher's watcher sees it arrive, so that watcher, still on
-/// null, never wakes: the publisher waits for the next null on a fresh `demand()` instead.
-async fn typed_abort_unwanted(
+/// Releasing a producer ends an on-demand track: cleanly while nobody wants it, so a later reader
+/// asks for it afresh, and by handing a reader that joined since the publisher saw it idle to the
+/// broadcast's next request for the track.
+async fn release_ends_on_demand(
 	broadcast: &MoqBroadcastProducer,
-	demand: impl Fn() -> Arc<crate::demand::MoqTrackDemand>,
-	abort: impl Fn() -> Result<bool, MoqError>,
-	write: impl FnOnce(),
+	dynamic: &MoqBroadcastRequests,
+	publish: impl Fn(&str) -> (Arc<crate::demand::MoqTrackDemand>, Released),
+	name: &str,
 ) {
-	let watcher = demand();
-	let name = watcher.name();
-	kio::clock::timeout(TIMEOUT, watcher.until_unwanted())
+	let idle = format!("{name}-idle");
+	let (demand, producer) = publish(&idle);
+	kio::clock::timeout(TIMEOUT, demand.until_unwanted())
 		.await
 		.expect("timed out waiting for the track to start unwanted")
 		.unwrap();
+	drop(producer);
+	let closed = kio::clock::timeout(TIMEOUT, kio::wait(|waiter| demand.inner().poll_closed(waiter)))
+		.await
+		.unwrap_or_else(|_| panic!("timed out waiting for {idle} to close"));
+	assert!(closed.is_ok(), "{idle} ended with {closed:?}");
+	let again = {
+		let consumer = broadcast.consume().unwrap();
+		let idle = idle.clone();
+		tokio::spawn(async move { consumer.subscribe_track(idle, None).await })
+	};
+	let request = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
+		.await
+		.unwrap_or_else(|_| panic!("timed out waiting for {idle} to be requested again"))
+		.unwrap();
+	assert_eq!(request.name().unwrap(), idle);
+	request.reject(404).unwrap();
+	let again = kio::clock::timeout(TIMEOUT, again)
+		.await
+		.unwrap_or_else(|_| panic!("timed out waiting for {idle}'s rejection"));
+	assert!(again.unwrap().is_err());
 
-	// A reader joins after the publisher saw nobody wanted the track.
-	let late = subscribe(broadcast, &name).await;
-	assert!(!abort().unwrap(), "{name} aborted under a reader");
-	write();
+	// A reader joins after the publisher saw nobody wanted the track, then the publisher releases.
+	let (demand, producer) = publish(name);
+	kio::clock::timeout(TIMEOUT, demand.until_unwanted())
+		.await
+		.expect("timed out waiting for the track to start unwanted")
+		.unwrap();
+	let late = kio::clock::timeout(TIMEOUT, subscribe(broadcast, name))
+		.await
+		.unwrap_or_else(|_| panic!("timed out subscribing to {name}"));
+	drop(producer);
+	let request = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
+		.await
+		.unwrap_or_else(|_| panic!("timed out waiting for {name} to be requested again"))
+		.unwrap();
+	assert_eq!(request.name().unwrap(), name);
+	// The info the reader holds: a renewal accepted with another aborts the track.
+	let next = request.accept(Some(late.info())).unwrap();
+	next.append_group(us(0)).unwrap().finish().unwrap();
 	let group = kio::clock::timeout(TIMEOUT, late.recv_group())
 		.await
 		.unwrap_or_else(|_| panic!("timed out waiting for {name}'s group"))
 		.unwrap();
 	assert!(group.is_some(), "{name} ended under a reader");
 
-	// The reader leaves before the publisher's watcher looks again.
+	// Released while the reader still holds it, the next producer would be asked for again too.
 	drop(group);
 	late.cancel();
-	let fresh = demand();
-	kio::clock::timeout(TIMEOUT, fresh.until_unwanted())
+	let demand = next.demand().unwrap();
+	kio::clock::timeout(TIMEOUT, demand.until_unwanted())
 		.await
 		.expect("timed out waiting for the reader to leave")
 		.unwrap();
-	let stale = std::pin::pin!(watcher.wanted_changed());
-	let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-	assert!(
-		stale.poll(&mut cx).is_pending(),
-		"{name}'s old watcher saw the reader come and go"
-	);
-	assert!(abort().unwrap(), "{name} kept with nobody reading");
-	assert!(matches!(abort(), Err(MoqError::Closed)), "{name} still open");
+}
+
+/// The microphone a test publishes: mono 48 kHz PCM encoded to Opus in 20 ms frames.
+fn microphone(track: Option<String>) -> crate::audio::MoqAudioProducerOptions {
+	crate::audio::MoqAudioProducerOptions {
+		input: crate::audio::MoqAudioEncoderInput {
+			format: crate::audio::MoqAudioSampleFormat::F32,
+			sample_rate: 48_000,
+			channels: 1,
+		},
+		output: crate::audio::MoqAudioEncoderOutput {
+			codec: crate::audio::MoqAudioCodec::opus(),
+			sample_rate: None,
+			channels: None,
+			bitrate: None,
+			frame_duration: Some(Duration::from_millis(20)),
+		},
+		track,
+		bandwidth: None,
+	}
+}
+
+/// The camera a test publishes: 320x240 RGBA at 30 fps, encoded by openh264.
+fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
+	crate::video::MoqVideoProducerOptions {
+		input: crate::video::MoqVideoEncoderInput {
+			format: crate::video::MoqVideoPixelFormat::rgba(),
+			width: 320,
+			height: 240,
+			framerate: crate::video::MoqVideoFrameRate {
+				numerator: 30,
+				denominator: 1,
+			},
+		},
+		output: crate::video::MoqVideoEncoderOutput {
+			codec: crate::video::MoqVideoCodec::h264(),
+			bitrate: None,
+			join: None,
+			kind: crate::video::MoqVideoEncoderKind::Software,
+		},
+		track,
+		bandwidth: None,
+		lower: None,
+	}
+}
+
+/// Wait for `name`'s reader to be handed to the broadcast's next request for it.
+async fn renewal(dynamic: &MoqBroadcastRequests, name: &str) -> Arc<crate::producer::MoqTrackRequest> {
+	let request = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
+		.await
+		.unwrap_or_else(|_| panic!("timed out waiting for {name} to be requested again"))
+		.unwrap();
+	assert_eq!(request.name().unwrap(), name);
+	request
+}
+
+/// Wait for the next group `reader` reads, which must come.
+async fn next_group(reader: &MoqTrackConsumer, name: &str) {
+	let group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+		.await
+		.unwrap_or_else(|_| panic!("timed out waiting for {name}'s group"))
+		.unwrap();
+	assert!(group.is_some(), "{name} ended under a reader");
+}
+
+/// A native encoder serves a track asked for again after its producer was released while read,
+/// published with the options it was first published with, and the reader reads what it encodes.
+#[tokio::test]
+async fn native_encoders_serve_a_renewal() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let dynamic = broadcast.requests().unwrap();
+	let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+
+	let audio = crate::audio::MoqAudioProducer::new(&catalog, microphone(Some("microphone".into()))).unwrap();
+	let late = subscribe(&broadcast, "microphone").await;
+	drop(audio);
+	let request = renewal(&dynamic, "microphone").await;
+	let audio = crate::audio::MoqAudioProducer::requested(&catalog, request, microphone(None)).unwrap();
+	for index in 0..3 {
+		let frame = crate::audio::MoqAudioFrame {
+			timestamp: us(index * 20_000),
+			data: vec![0; 960 * 4],
+		};
+		audio.write(frame).unwrap();
+	}
+	next_group(&late, "microphone").await;
+
+	let video = crate::video::MoqVideoProducer::new(&catalog, camera(Some("camera".into()))).unwrap();
+	let late = subscribe(&broadcast, "camera").await;
+	drop(video);
+	let request = renewal(&dynamic, "camera").await;
+	let video = crate::video::MoqVideoProducer::requested(&catalog, request, camera(None)).unwrap();
+	let frame = crate::video::MoqVideoFrame {
+		timestamp: us(0),
+		data: vec![0x80; 320 * 240 * 4],
+	};
+	video.write(frame).unwrap();
+	video.finish().unwrap();
+	next_group(&late, "camera").await;
+}
+
+/// A native encoder serving a renewal with another track info than its readers hold fails,
+/// rather than advertise a rendition the track will never carry, and its reader ends.
+#[tokio::test]
+async fn native_encoders_refuse_a_renewal_they_would_change() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let dynamic = broadcast.requests().unwrap();
+	let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+
+	for name in ["microphone", "camera"] {
+		let track = broadcast.publish_track(name.into(), Some(timed_info())).unwrap();
+		let reader = subscribe(&broadcast, name).await;
+		drop(track);
+		let request = renewal(&dynamic, name).await;
+		let served = match name {
+			"microphone" => crate::audio::MoqAudioProducer::requested(&catalog, request, microphone(None)).map(drop),
+			_ => crate::video::MoqVideoProducer::requested(&catalog, request, camera(None)).map(drop),
+		};
+		assert!(served.is_err(), "{name} served a renewal it changed");
+		let ended = kio::clock::timeout(TIMEOUT, reader.recv_group())
+			.await
+			.unwrap_or_else(|_| panic!("timed out waiting for {name} to end"));
+		assert!(ended.is_err(), "{name}'s reader did not end");
+	}
+}
+
+/// A requested encoder refuses a request it would publish wrong, rejecting it:
+/// one naming another track, or one from another broadcast, whose readers would never find the
+/// catalog's rendition.
+#[tokio::test]
+async fn native_encoders_refuse_a_request_they_cannot_serve() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let dynamic = broadcast.requests().unwrap();
+	let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
+	let other = MoqBroadcastProducer::new().unwrap();
+	let elsewhere = MoqMediaCatalogProducer::new(other.clone()).unwrap();
+
+	let pending = {
+		let consumer = broadcast.consume().unwrap();
+		tokio::spawn(async move { consumer.subscribe_track("camera".into(), None).await })
+	};
+	let request = renewal(&dynamic, "camera").await;
+	assert!(crate::video::MoqVideoProducer::requested(&elsewhere, request.clone(), camera(None)).is_err());
+	assert!(crate::audio::MoqAudioProducer::requested(&elsewhere, request.clone(), microphone(None)).is_err());
+	assert!(crate::video::MoqVideoProducer::requested(&catalog, request, camera(Some("other".into()))).is_err());
+	let pending = kio::clock::timeout(TIMEOUT, pending)
+		.await
+		.expect("timed out waiting for the rejection");
+	assert!(pending.unwrap().is_err());
 }
 
 #[tokio::test]
-async fn typed_abort_unwanted_keeps_a_late_reader() {
+async fn release_ends_every_on_demand_producer() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let dynamic = broadcast.requests().unwrap();
 	let named = |name: &str| MoqMediaTarget::Named {
 		name: Some(name.into()),
 	};
 
-	let media = MoqMediaTrackProducer::audio(
+	release_ends_on_demand(
 		&broadcast,
-		named("media"),
-		audio_init(MoqAudioFormat::opus(), opus_head()),
-	)
-	.unwrap();
-	typed_abort_unwanted(
-		&broadcast,
-		|| media.demand().unwrap(),
-		|| media.abort_unwanted(7),
-		|| {
-			media
-				.write_frame(MoqFrame {
-					payload: b"opus frame".to_vec(),
-					timestamp: us(0),
-				})
-				.unwrap()
+		&dynamic,
+		|name| {
+			let track = broadcast.publish_track(name.into(), Some(timed_info())).unwrap();
+			(track.demand().unwrap(), Box::new(track))
 		},
-	)
-	.await;
-	assert!(matches!(
-		media.write_frame(MoqFrame {
-			payload: b"opus frame".to_vec(),
-			timestamp: us(20_000)
-		}),
-		Err(MoqError::Closed)
-	));
-
-	let stream = MoqMediaTrackStreamProducer::video(
-		&broadcast,
-		named("stream"),
-		video_init(MoqVideoFormat::h264(), Vec::new()),
-	)
-	.unwrap();
-	typed_abort_unwanted(
-		&broadcast,
-		|| stream.demand().unwrap(),
-		|| stream.abort_unwanted(7),
-		|| {
-			// A second keyframe delimits the first access unit.
-			let mut keyframe = h264_init();
-			keyframe.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
-			stream.write(keyframe.repeat(2)).unwrap();
-		},
+		"raw",
 	)
 	.await;
 
-	let audio = crate::audio::MoqAudioProducer::new(
-		&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
-		crate::audio::MoqAudioProducerOptions {
-			input: crate::audio::MoqAudioEncoderInput {
-				format: crate::audio::MoqAudioSampleFormat::F32,
-				sample_rate: 48_000,
-				channels: 1,
-			},
-			output: crate::audio::MoqAudioEncoderOutput {
-				codec: crate::audio::MoqAudioCodec::opus(),
-				sample_rate: None,
-				channels: None,
-				bitrate: None,
-				frame_duration: Some(Duration::from_millis(20)),
-			},
-			track: Some("microphone".into()),
-			bandwidth: None,
-		},
-	)
-	.unwrap();
-	typed_abort_unwanted(
+	release_ends_on_demand(
 		&broadcast,
-		|| audio.demand().unwrap(),
-		|| audio.abort_unwanted(7),
-		|| {
-			audio
-				.write(crate::audio::MoqAudioFrame {
-					timestamp: us(0),
-					data: vec![0; 960 * std::mem::size_of::<f32>()],
-				})
-				.unwrap()
-		},
-	)
-	.await;
-
-	let video = crate::video::MoqVideoProducer::new(
-		&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
-		crate::video::MoqVideoProducerOptions {
-			input: crate::video::MoqVideoEncoderInput {
-				format: crate::video::MoqVideoPixelFormat::rgba(),
-				width: 320,
-				height: 240,
-				framerate: crate::video::MoqVideoFrameRate {
-					numerator: 30,
-					denominator: 1,
-				},
-			},
-			output: crate::video::MoqVideoEncoderOutput {
-				codec: crate::video::MoqVideoCodec::h264(),
-				bitrate: None,
-				join: None,
-				kind: crate::video::MoqVideoEncoderKind::Software,
-			},
-			track: Some("camera".into()),
-			bandwidth: None,
-			lower: None,
-		},
-	)
-	.unwrap();
-	typed_abort_unwanted(
-		&broadcast,
-		|| video.demand().unwrap(),
-		|| video.abort_unwanted(7),
-		|| {
-			// A backend that pipelines readies an earlier frame's output.
-			for i in 0..5u64 {
-				video
-					.write(crate::video::MoqVideoFrame {
-						timestamp: us(i * 1_000_000 / 30),
-						data: vec![0x80; 320 * 240 * 4],
-					})
+		&dynamic,
+		|name| {
+			let media =
+				MoqMediaTrackProducer::audio(&broadcast, named(name), audio_init(MoqAudioFormat::opus(), opus_head()))
 					.unwrap();
-			}
+			(media.demand().unwrap(), Box::new(media))
 		},
+		"media",
 	)
 	.await;
 
-	let track = broadcast.publish_track("snapshot".into(), Some(timed_info())).unwrap();
-	let snapshot = MoqJsonSnapshotProducer::new(&broadcast, &track, MoqJsonSnapshotConfig { deltas: true }).unwrap();
-	typed_abort_unwanted(
+	release_ends_on_demand(
 		&broadcast,
-		|| snapshot.demand().unwrap(),
-		|| snapshot.abort_unwanted(7),
-		|| snapshot.update("1".into(), us(0)).unwrap(),
-	)
-	.await;
-
-	let track = broadcast.publish_track("log".into(), Some(timed_info())).unwrap();
-	let log = MoqJsonStreamProducer::new(&broadcast, &track).unwrap();
-	typed_abort_unwanted(
-		&broadcast,
-		|| log.demand().unwrap(),
-		|| log.abort_unwanted(7),
-		|| log.append("1".into(), us(0)).unwrap(),
-	)
-	.await;
-
-	let track = broadcast.publish_track("window".into(), Some(timed_info())).unwrap();
-	let window = MoqJsonWindowProducer::new(
-		&track,
-		MoqJsonWindowConfig {
-			checkpoint_records: None,
+		&dynamic,
+		|name| {
+			let stream = MoqMediaTrackStreamProducer::video(
+				&broadcast,
+				named(name),
+				video_init(MoqVideoFormat::h264(), Vec::new()),
+			)
+			.unwrap();
+			(stream.demand().unwrap(), Box::new(stream))
 		},
+		"stream",
 	)
-	.unwrap();
-	typed_abort_unwanted(
+	.await;
+
+	release_ends_on_demand(
 		&broadcast,
-		|| window.demand().unwrap(),
-		|| window.abort_unwanted(7),
-		|| window.push("1".into(), us(0)).unwrap(),
+		&dynamic,
+		|name| {
+			let audio = crate::audio::MoqAudioProducer::new(
+				&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
+				microphone(Some(name.into())),
+			)
+			.unwrap();
+			(audio.demand().unwrap(), Box::new(audio))
+		},
+		"microphone",
+	)
+	.await;
+
+	release_ends_on_demand(
+		&broadcast,
+		&dynamic,
+		|name| {
+			let video = crate::video::MoqVideoProducer::new(
+				&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
+				camera(Some(name.into())),
+			)
+			.unwrap();
+			(video.demand().unwrap(), Box::new(video))
+		},
+		"camera",
+	)
+	.await;
+
+	release_ends_on_demand(
+		&broadcast,
+		&dynamic,
+		|name| {
+			let track = broadcast.publish_track(name.into(), Some(timed_info())).unwrap();
+			let snapshot =
+				MoqJsonSnapshotProducer::new(&broadcast, &track, MoqJsonSnapshotConfig { deltas: true }).unwrap();
+			(snapshot.demand().unwrap(), Box::new(snapshot))
+		},
+		"snapshot",
+	)
+	.await;
+
+	release_ends_on_demand(
+		&broadcast,
+		&dynamic,
+		|name| {
+			let track = broadcast.publish_track(name.into(), Some(timed_info())).unwrap();
+			let log = MoqJsonStreamProducer::new(&broadcast, &track).unwrap();
+			(log.demand().unwrap(), Box::new(log))
+		},
+		"log",
+	)
+	.await;
+
+	release_ends_on_demand(
+		&broadcast,
+		&dynamic,
+		|name| {
+			let track = broadcast.publish_track(name.into(), Some(timed_info())).unwrap();
+			let window = MoqJsonWindowProducer::new(
+				&track,
+				MoqJsonWindowConfig {
+					checkpoint_records: None,
+				},
+			)
+			.unwrap();
+			(window.demand().unwrap(), Box::new(window))
+		},
+		"window",
 	)
 	.await;
 }
@@ -2802,6 +2934,41 @@ async fn raw_group_abort_reaches_consumer() {
 	assert!(consumer.read_frame().await.is_err());
 }
 
+/// A track's frame read passes a group its publisher aborted, as it does any failed group: only
+/// the track's own end ends the read.
+#[tokio::test]
+async fn track_read_frame_passes_an_aborted_group() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("aborted".into(), Some(timed_info())).unwrap();
+	let consumer = track.consume(None).unwrap();
+
+	// The read takes the open group, then waits on its first frame when the abort lands.
+	let cut = track.append_group(us(0)).unwrap();
+	let read = {
+		let consumer = consumer.clone();
+		spawn_parked(async move { consumer.read_frame().await }).await
+	};
+	wait_group_acquired(&cut).await;
+	cut.abort(409).unwrap();
+	let next = track.append_group(us(1)).unwrap();
+	next.write_frame(MoqFrame {
+		payload: b"next".to_vec(),
+		timestamp: us(1),
+	})
+	.unwrap();
+	next.finish().unwrap();
+	let frame = kio::clock::timeout(TIMEOUT, read)
+		.await
+		.expect("the read never ended")
+		.unwrap()
+		.unwrap()
+		.expect("the group after the abort");
+	assert_eq!(frame.payload, b"next");
+
+	track.abort(410).unwrap();
+	assert!(consumer.read_frame().await.is_err(), "the track's abort ends the read");
+}
+
 #[tokio::test]
 async fn dynamic_track_request_can_abort() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
@@ -2872,12 +3039,13 @@ async fn fetches_cached_media_group_and_decodes_container() {
 	let consumer = MoqBroadcastConsumer::new(broadcast.consume());
 	let mut media = moq_mux::container::Producer::new(
 		track,
-		moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 	);
 
 	media
 		.write(moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(1_000_000).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::from_static(b"keyframe"),
 			keyframe: true,
 			duration: None,
@@ -2886,6 +3054,7 @@ async fn fetches_cached_media_group_and_decodes_container() {
 	media
 		.write(moq_mux::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(1_020_000).unwrap(),
+			decode: None,
 			payload: bytes::Bytes::from_static(b"delta"),
 			keyframe: false,
 			duration: None,
@@ -2964,6 +3133,7 @@ async fn fetch_media_group_decodes_multiple_cmaf_samples() {
 		media
 			.write(moq_mux::container::Frame {
 				timestamp: moq_net::Timestamp::from_micros(timestamp_us).unwrap(),
+				decode: None,
 				payload,
 				keyframe,
 				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
@@ -3060,7 +3230,7 @@ async fn recv_raw_group(track: &MoqTrackConsumer) -> Arc<MoqGroupConsumer> {
 
 async fn recv_media_group(track: &MoqTrackConsumer) -> Arc<MoqMediaGroupConsumer> {
 	let group = recv_raw_group(track).await;
-	MoqMediaGroupConsumer::new(&group, MoqContainer::Legacy).unwrap()
+	MoqMediaGroupConsumer::new(&group, audio_rendition(MoqContainer::Legacy)).unwrap()
 }
 
 async fn next_media(group: &MoqMediaGroupConsumer) -> Result<Option<MoqMediaFrame>, MoqError> {
@@ -3123,7 +3293,7 @@ async fn media_group_takes_over_an_unread_group() {
 	let raw = recv_raw_group(&consumer).await;
 	assert!(raw.read_frame().await.unwrap().is_some());
 	assert!(matches!(
-		MoqMediaGroupConsumer::new(&raw, MoqContainer::Legacy),
+		MoqMediaGroupConsumer::new(&raw, audio_rendition(MoqContainer::Legacy)),
 		Err(MoqError::AlreadyCommitted)
 	));
 	assert!(
@@ -3134,7 +3304,7 @@ async fn media_group_takes_over_an_unread_group() {
 	let mut group = track.append_group(moq_net::Timestamp::from_micros(1).unwrap()).unwrap();
 	write_legacy(&mut group, 3, 1_040_000, b"c");
 	let raw = recv_raw_group(&consumer).await;
-	let media = MoqMediaGroupConsumer::new(&raw, MoqContainer::Legacy).unwrap();
+	let media = MoqMediaGroupConsumer::new(&raw, audio_rendition(MoqContainer::Legacy)).unwrap();
 	assert!(matches!(raw.read_frame().await, Err(MoqError::Cancelled)));
 	assert_eq!(
 		next_media(&media).await.unwrap().expect("expected a frame").payload,
@@ -3153,11 +3323,46 @@ async fn media_group_fails_loudly_on_bad_containers() {
 
 	let raw = recv_raw_group(&consumer).await;
 	assert!(matches!(
-		MoqMediaGroupConsumer::new(&raw, MoqContainer::Cmaf { init: Vec::new() }),
+		MoqMediaGroupConsumer::new(&raw, audio_rendition(MoqContainer::Cmaf { init: Vec::new() })),
 		Err(MoqError::Codec { .. })
 	));
-	let media = MoqMediaGroupConsumer::new(&raw, MoqContainer::Legacy).unwrap();
+	let media = MoqMediaGroupConsumer::new(&raw, audio_rendition(MoqContainer::Legacy)).unwrap();
 	assert!(next_media(&media).await.is_err());
+}
+
+/// A group decodes with its rendition's media role, whether wrapped or fetched, so a CTS video
+/// group's offset-only endpoint object ends the group rather than reading as an empty frame.
+#[tokio::test]
+async fn media_group_decodes_endpoints_by_role() {
+	let (broadcast, track, consumer) = legacy_track().await;
+	let mut group = track.append_group(moq_net::Timestamp::from_micros(0).unwrap()).unwrap();
+	// A zero CTS before the payload, then an endpoint object carrying only its CTS.
+	write_raw(&mut group, 0, bytes::Bytes::from_static(&[0x00, b'a']));
+	write_raw(&mut group, 20_000, bytes::Bytes::from_static(&[0x00]));
+	group.finish().unwrap();
+
+	// A video rendition of the track `legacy_track` names `audio`.
+	let video = rendition("audio", MoqContainer::Cts);
+	let raw = recv_raw_group(&consumer).await;
+	let wrapped = MoqMediaGroupConsumer::new(&raw, video.clone()).unwrap();
+	let fetched = MoqMediaGroupConsumer::fetch(
+		&MoqBroadcastConsumer::new(broadcast.consume()),
+		MoqMediaGroupConfig {
+			rendition: video,
+			start: 0,
+			options: None,
+		},
+	)
+	.await
+	.unwrap();
+	for media in [wrapped, fetched] {
+		let frame = next_media(&media).await.unwrap().expect("expected a frame");
+		assert_eq!(frame.payload, b"a");
+		assert!(
+			next_media(&media).await.unwrap().is_none(),
+			"the endpoint is not a frame"
+		);
+	}
 }
 
 #[tokio::test]
@@ -3989,11 +4194,12 @@ async fn media_consumers_follow_a_rendition_track_in_a_sibling_broadcast() {
 			.unwrap();
 		let mut media = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		media
 			.write(moq_mux::container::Frame {
 				timestamp: moq_net::Timestamp::from_micros(0).unwrap(),
+				decode: None,
 				payload: bytes::Bytes::from_static(payload),
 				keyframe: true,
 				duration: None,
@@ -4066,16 +4272,15 @@ async fn media_consumers_follow_a_rendition_track_in_a_sibling_broadcast() {
 	source.close().unwrap();
 }
 
-/// Announcement filters do not re-root the origin, so relative broadcast references
-/// keep the same meaning as they have on the unfiltered consumer.
+/// An announcement prefix does not re-root the origin, so relative broadcast references
+/// keep the same meaning as they have on the whole consumer.
 #[tokio::test]
 async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
 	let announced = consumer
 		.announced(MoqAnnounceConfig {
-			prefix: "a/".into(),
-			filter: None,
+			prefix: "a".into(),
 			hidden: false,
 		})
 		.unwrap();
@@ -4092,11 +4297,6 @@ async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 			matches!(prefix.as_str(), "a/pub" | "a/source"),
 			"covered prefix should stay relative to the origin: {prefix}"
 		);
-		assert_eq!(
-			announcement.captures,
-			vec![prefix.strip_prefix("a/").unwrap().to_string()],
-			"the implicit trailing glob captures the suffix beneath the literal prefix"
-		);
 		if prefix == "a/pub" {
 			break await_announced(&consumer, "a/pub").await;
 		}
@@ -4104,7 +4304,7 @@ async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 
 	await_announced(&consumer, "a/source").await;
 
-	let sibling = kio::clock::timeout(TIMEOUT, broadcast.resolve(referencing(Some("./source"), None)))
+	let sibling = kio::clock::timeout(TIMEOUT, broadcast.resolve(referencing(Some("./source"))))
 		.await
 		.expect("timed out resolving the reference")
 		.unwrap();
@@ -4117,32 +4317,26 @@ async fn followed_broadcasts_resolve_siblings_under_the_prefix() {
 	source.close().unwrap();
 }
 
+/// A prefix lists itself and what lies beneath it, and refuses a wildcard loudly.
 #[tokio::test]
-async fn announced_filters_patterns_and_reports_captures() {
+async fn announced_lists_a_prefix_and_refuses_a_wildcard() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
-	for (filter, captures) in [("*/chat", vec!["alice"]), ("alice/chat", vec![])] {
-		let announced = consumer
-			.announced(MoqAnnounceConfig {
-				prefix: "room".into(),
-				filter: Some(filter.into()),
-				hidden: false,
-			})
-			.unwrap();
+	let announced = consumer
+		.announced(MoqAnnounceConfig {
+			prefix: "room/alice".into(),
+			hidden: false,
+		})
+		.unwrap();
+	let _other = create_announced(&origin, "room/bob/chat");
+	let _chat = create_announced(&origin, "room/alice/chat");
+	assert_eq!(next_announced(&announced).await.prefix, "room/alice/chat");
 
-		// A claim at `room` could serve a match, but its own name is none, so it is not listed.
-		let broad = serve(&origin, "room");
-		let chat = create_announced(&origin, "room/alice/chat");
-		let audio = create_announced(&origin, "room/alice/audio");
-		let update = next_announced(&announced).await;
-
-		assert_eq!(update.prefix, "room/alice/chat");
-		assert_eq!(update.captures, captures);
-
-		chat.close().unwrap();
-		audio.close().unwrap();
-		broad.cancel();
-	}
+	let wildcard = consumer.announced(MoqAnnounceConfig {
+		prefix: "room/*".into(),
+		hidden: false,
+	});
+	assert!(matches!(wildcard, Err(MoqError::InvalidPrefix { .. })));
 }
 
 /// A `.`-named broadcast is listed only when the config opts in or the prefix names it.
@@ -4161,7 +4355,6 @@ async fn announced_hides_dot_paths_unless_asked() {
 		let announced = consumer
 			.announced(MoqAnnounceConfig {
 				prefix: prefix.into(),
-				filter: None,
 				hidden,
 			})
 			.unwrap();
@@ -4181,13 +4374,13 @@ async fn resolve_rejects_a_reference_without_an_origin() {
 
 	// An absent or empty reference still names this broadcast, so it needs no origin. A reference
 	// made only of slashes is refused rather than read as the empty one.
-	consumer.resolve(referencing(None, None)).await.unwrap();
-	consumer.resolve(referencing(Some(""), None)).await.unwrap();
-	assert!(consumer.resolve(referencing(Some("/"), None)).await.is_err());
+	consumer.resolve(referencing(None)).await.unwrap();
+	consumer.resolve(referencing(Some(""))).await.unwrap();
+	assert!(consumer.resolve(referencing(Some("/"))).await.is_err());
 
 	// Reported in normalized form, matching `EscapingBroadcast` and libmoq: it names what the
 	// resolver actually tried to reach, not the caller's spelling of it.
-	match consumer.resolve(referencing(Some("./source"), None)).await {
+	match consumer.resolve(referencing(Some("./source"))).await {
 		Err(MoqError::UnresolvableBroadcast { reason: reference }) => assert_eq!(reference, "source"),
 		Err(err) => panic!("wrong error for an unresolvable reference: {err:?}"),
 		Ok(_) => panic!("a standalone broadcast cannot resolve a sibling"),
@@ -4207,7 +4400,7 @@ async fn resolve_returns_a_broadcast_that_resolves_further_references() {
 	let broadcast = await_announced(&consumer, "a/pub").await;
 	await_announced(&consumer, "a/source").await;
 
-	let sibling = kio::clock::timeout(TIMEOUT, broadcast.resolve(referencing(Some("./source"), None)))
+	let sibling = kio::clock::timeout(TIMEOUT, broadcast.resolve(referencing(Some("./source"))))
 		.await
 		.expect("timed out resolving the reference")
 		.unwrap();
@@ -4220,7 +4413,7 @@ async fn resolve_returns_a_broadcast_that_resolves_further_references() {
 		.unwrap();
 
 	// And it can follow a reference of its own, back to where we started.
-	let back = kio::clock::timeout(TIMEOUT, sibling.resolve(referencing(Some("./pub"), None)))
+	let back = kio::clock::timeout(TIMEOUT, sibling.resolve(referencing(Some("./pub"))))
 		.await
 		.expect("timed out resolving back")
 		.unwrap();
@@ -4228,80 +4421,6 @@ async fn resolve_returns_a_broadcast_that_resolves_further_references() {
 
 	catalog.close().unwrap();
 	source.close().unwrap();
-}
-
-/// A reference's instance names the instance it expects: a broadcast proven to serve another fails
-/// the rendition, while an unnamed reference, or a route that cannot prove its instance, reads
-/// whichever instance resolves.
-#[tokio::test]
-async fn resolve_honors_the_reference_instance() {
-	async fn resolve(
-		broadcast: &MoqBroadcastConsumer,
-		reference: &str,
-		instance: Option<&str>,
-	) -> Result<Arc<MoqBroadcastConsumer>, MoqError> {
-		kio::clock::timeout(TIMEOUT, broadcast.resolve(referencing(Some(reference), instance)))
-			.await
-			.expect("timed out resolving the reference")
-	}
-
-	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
-	let consumer = origin.consume();
-	let served = moq_net::Instance::random().to_string();
-	let other = moq_net::Instance::random().to_string();
-	let options = MoqRouteOptions {
-		instance: Some(MoqInstance::parse(served.clone()).unwrap()),
-		..Default::default()
-	};
-
-	let catalog_route = origin.route("a/pub".into(), options.clone()).unwrap();
-	let catalog = catalog_route.broadcast();
-	let source_route = origin.route("a/source".into(), options).unwrap();
-	let source = source_route.broadcast();
-	let _video = source.publish_track("video".into(), None).unwrap();
-	let plain = create_announced(&origin, "a/plain");
-
-	let broadcast = await_announced(&consumer, "a/pub").await;
-	await_announced(&consumer, "a/source").await;
-	await_announced(&consumer, "a/plain").await;
-
-	let matching = resolve(&broadcast, "./source", Some(&served)).await.unwrap();
-	assert_eq!(matching.inner().info().path.as_str(), "a/source");
-	resolve(&broadcast, "./source", None).await.unwrap();
-	// A broadcast that minted its own instance is another stream than the one named.
-	assert!(matches!(
-		resolve(&broadcast, "./plain", Some(&other)).await,
-		Err(MoqError::Mux { reason }) if reason.contains("serves instance")
-	));
-
-	assert!(matches!(
-		resolve(&broadcast, "./source", Some(&other)).await,
-		Err(MoqError::Mux { reason }) if reason.contains("serves instance")
-	));
-	// Without a broadcast, the instance names the catalog's own stream.
-	resolve(&broadcast, "", Some(&served)).await.unwrap();
-	assert!(matches!(
-		resolve(&broadcast, "", Some(&other)).await,
-		Err(MoqError::Mux { reason }) if reason.contains("serves instance")
-	));
-	assert!(matches!(
-		resolve(&broadcast, "./source", Some("")).await,
-		Err(MoqError::InvalidInstance { .. })
-	));
-
-	// The rendition-based consumers read the instance off the rendition.
-	let config = MoqMediaTrackConfig {
-		rendition: referencing(Some("./source"), Some(&other)),
-		subscription: None,
-	};
-	let subscribed = kio::clock::timeout(TIMEOUT, MoqMediaTrackConsumer::subscribe(&broadcast, config))
-		.await
-		.expect("timed out subscribing to the rendition");
-	assert!(matches!(subscribed, Err(MoqError::Mux { reason }) if reason.contains("serves instance")));
-
-	catalog.close().unwrap();
-	source.close().unwrap();
-	plain.close().unwrap();
 }
 
 #[tokio::test]
@@ -4322,10 +4441,7 @@ async fn announce_and_withdraw_toggle_discovery() {
 			}
 		}
 	}
-	assert_eq!(
-		Some(wait_live(&announced, true).await.route.instance),
-		route.instance_id()
-	);
+	assert_eq!(Some(wait_live(&announced, true).await.route.identity), route.identity());
 
 	route.withdraw().unwrap();
 	wait_live(&announced, false).await;
@@ -4338,10 +4454,7 @@ async fn announce_and_withdraw_toggle_discovery() {
 
 	// Announcing again brings the same stream back.
 	route.announce().unwrap();
-	assert_eq!(
-		Some(wait_live(&announced, true).await.route.instance),
-		route.instance_id()
-	);
+	assert_eq!(Some(wait_live(&announced, true).await.route.identity), route.identity());
 	kio::clock::timeout(TIMEOUT, consumer.request("live".into(), None))
 		.await
 		.expect("timed out requesting the reannounced broadcast")
@@ -5630,12 +5743,12 @@ async fn dynamic_broadcast_request() {
 	let job = request.route(hidden()).unwrap();
 	let served = job.broadcast();
 	let track = served.publish_track("status".into(), Some(timed_info())).unwrap();
-	// Only announce answers the requester, under the claim's instance and after admission.
-	let instance = job.instance_id().unwrap();
+	// Only announce answers the requester, under the claim's identity and after admission.
+	let identity = job.identity().unwrap();
 	job.announce().unwrap();
-	// A re-price keeps the instance the answer was announced under.
+	// A re-price keeps the identity the answer was announced under.
 	job.set_cost(7).unwrap();
-	assert_eq!(job.instance_id(), Some(instance.clone()));
+	assert_eq!(job.identity(), Some(identity.clone()));
 	assert!(matches!(request.path(), Err(MoqError::AlreadyResponded)));
 
 	let broadcast = kio::clock::timeout(TIMEOUT, requesting)
@@ -5661,12 +5774,12 @@ async fn dynamic_broadcast_request() {
 	assert_eq!(frame.payload, payload);
 	assert_eq!(micros(frame.timestamp), 20_000);
 
-	// The job carried the claim's instance, and its end moves the claim on.
-	assert_eq!(dynamic.instance_id(), instance);
+	// The job carried the claim's identity, and its end moves the claim on.
+	assert_eq!(dynamic.identity(), identity);
 	track.finish().unwrap();
 	served.close().unwrap();
 	job.cancel();
-	assert_ne!(dynamic.instance_id(), instance);
+	assert_ne!(dynamic.identity(), identity);
 }
 
 /// A prefix serves requests beneath it; cancelling the handle
@@ -6069,53 +6182,6 @@ async fn raw_read_frame_keeps_group_across_cancelled_call() {
 			.unwrap()
 			.is_none()
 	);
-}
-
-/// An error on a pending group's first frame is terminal for that group: the
-/// next `read_frame` moves on rather than retrying the dead group.
-#[tokio::test]
-async fn raw_read_frame_drops_aborted_pending_group() {
-	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let track = broadcast.publish_track("status".into(), Some(timed_info())).unwrap();
-	let consumer = track.consume(None).unwrap();
-
-	let first = track.append_group(us(0)).unwrap();
-	let read = {
-		let consumer = consumer.clone();
-		tokio::spawn(async move { consumer.read_frame().await })
-	};
-	wait_group_acquired(&first).await;
-	first.abort(409).unwrap();
-
-	let err = kio::clock::timeout(TIMEOUT, read)
-		.await
-		.expect("timed out waiting for the aborted group")
-		.expect("read task panicked");
-	match err {
-		Err(MoqError::Protocol { details: protocol }) => {
-			assert_eq!(protocol.scope, crate::error::MoqErrorScope::Stream);
-			assert_eq!(protocol.code, 64 + 409);
-			assert_eq!(protocol.kind, crate::error::MoqProtocolKind::App);
-		}
-		Err(other) => panic!("expected Protocol App(409), got {other:?}"),
-		Ok(Some(_)) => panic!("aborted group returned a frame"),
-		Ok(None) => panic!("aborted group returned EOF"),
-	}
-
-	let payload = b"next".to_vec();
-	track
-		.write_frame(MoqFrame {
-			payload: payload.clone(),
-			timestamp: us(4_000),
-		})
-		.unwrap();
-	let frame = kio::clock::timeout(TIMEOUT, consumer.read_frame())
-		.await
-		.expect("timed out reading the group after an aborted pending group")
-		.unwrap()
-		.expect("an aborted pending group must not block later groups");
-	assert_eq!(frame.payload, payload);
-	assert_eq!(micros(frame.timestamp), 4_000);
 }
 
 /// `next_group` and `read_frame` share one ordered cursor. A cancelled
@@ -6697,7 +6763,7 @@ async fn requested_datagrams_cross(versions: Vec<String>, negotiated: &str) {
 }
 
 /// A replacement session from the same publisher re-announces every route while the old one
-/// is still open, as a GOAWAY drain does. Under another instance that is another instance: the
+/// is still open, as a GOAWAY drain does. Under another identity that is another identity: the
 /// next `available()` hands it out, and reading it carries on past the old session's close.
 #[tokio::test]
 async fn follow_follows_a_minted_replacement() {
@@ -6777,8 +6843,8 @@ async fn follow_follows_a_minted_replacement() {
 }
 
 /// A foreign cancel only drops the `available()` future, so a caller retrying after a timeout
-/// keeps the same handle. Dropped while the instance is covered but not yet served, the retry
-/// must still hand that instance out rather than wait for another.
+/// keeps the same handle. Dropped while the identity is covered but not yet served, the retry
+/// must still hand that identity out rather than wait for another.
 #[tokio::test]
 async fn follow_retries_a_dropped_wait() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
@@ -6798,13 +6864,13 @@ async fn follow_retries_a_dropped_wait() {
 	let served = request.route(MoqRouteOptions::default()).unwrap();
 	kio::clock::timeout(TIMEOUT, retry)
 		.await
-		.expect("the retry waited for another instance")
+		.expect("the retry waited for another identity")
 		.unwrap()
 		.unwrap();
 	served.broadcast().close().unwrap();
 }
 
-/// Another instance taking over while `available()` resolves is the one it hands out, and
+/// Another identity taking over while `available()` resolves is the one it hands out, and
 /// nothing follows it. `dynamic_at` is where the route the wait first resolves through covers
 /// the path: above it, the takeover's restart lands while resolving; at it, the origin holds
 /// that restart. The hold runs on the FFI driver's clock, so moq-net's follow tests prove on a
@@ -6816,7 +6882,7 @@ async fn follow_hands_out_a_takeover_once(dynamic_at: &str) {
 
 	let waiting = followed.clone();
 	let first = tokio::spawn(async move { waiting.available().await });
-	// The wait is on the dynamic route's answer when the exact path takes over under another instance.
+	// The wait is on the dynamic route's answer when the exact path takes over under another identity.
 	let _unanswered = kio::clock::timeout(TIMEOUT, requested(&dynamic))
 		.await
 		.expect("the wait never asked for the broadcast")
@@ -6848,14 +6914,14 @@ async fn follow_hands_out_a_held_takeover_once() {
 }
 
 /// An end is a gap that ended every request on the old route, even when a claim above the path
-/// answers under the same instance. So the stream serving the path afterwards is handed out
-/// again, though its instance is the one the caller still holds.
+/// answers under the same identity. So the stream serving the path afterwards is handed out
+/// again, though its identity is the one the caller still holds.
 #[tokio::test]
-async fn follow_hands_out_the_instance_again_after_an_end() {
+async fn follow_hands_out_the_identity_again_after_an_end() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let followed = origin.consume().follow("live".into(), None).unwrap();
 	let options = MoqRouteOptions {
-		instance: Some(MoqInstance::wrap(moq_net::Instance::random())),
+		identity: Some(MoqIdentity::wrap(moq_net::Identity::random())),
 		..Default::default()
 	};
 	let first_route = origin.route("live".into(), options.clone()).unwrap();
@@ -6865,7 +6931,7 @@ async fn follow_hands_out_the_instance_again_after_an_end() {
 		.unwrap()
 		.unwrap();
 
-	// The path goes unserved, then a covering claim answers under the same instance.
+	// The path goes unserved, then a covering claim answers under the same identity.
 	first_route.withdraw().unwrap();
 	let end = kio::clock::timeout(TIMEOUT, followed.available())
 		.await
@@ -6876,64 +6942,64 @@ async fn follow_hands_out_the_instance_again_after_an_end() {
 	let again = tokio::spawn(async move { followed.available().await });
 	let request = kio::clock::timeout(TIMEOUT, requested(&dynamic))
 		.await
-		.expect("the instance never asked the route above the path")
+		.expect("the identity never asked the route above the path")
 		.unwrap();
 	let served = request.route(options).unwrap();
 
 	let again = kio::clock::timeout(TIMEOUT, again)
 		.await
-		.expect("the instance was never handed out again")
+		.expect("the identity was never handed out again")
 		.unwrap()
 		.unwrap()
-		.expect("the instance, not an end");
+		.expect("the identity, not an end");
 	assert_eq!(
-		again.inner().info().instance,
-		first.inner().info().instance,
-		"the claim above did not answer the same instance"
+		again.inner().info().identity,
+		first.inner().info().identity,
+		"the claim above did not answer the same identity"
 	);
 	drop((served, dynamic));
 	first_route.broadcast().close().unwrap();
 }
 
-/// An instance pins both resolutions to one publisher instance: a request for another one is
+/// An identity pins both resolutions to one publisher identity: a request for another one is
 /// unroutable, and a follower never hands out another one taking over.
 #[tokio::test]
-async fn an_instance_pins_request_and_follow() {
+async fn an_identity_pins_request_and_follow() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let consumer = origin.consume();
-	let instance = MoqInstance::wrap(moq_net::Instance::random());
+	let identity = MoqIdentity::wrap(moq_net::Identity::random());
 	let first = origin
 		.route(
 			"live".into(),
 			MoqRouteOptions {
-				instance: Some(instance.clone()),
+				identity: Some(identity.clone()),
 				..Default::default()
 			},
 		)
 		.unwrap();
 
-	let pinned = kio::clock::timeout(TIMEOUT, consumer.request("live".into(), Some(instance.clone())))
+	let pinned = kio::clock::timeout(TIMEOUT, consumer.request("live".into(), Some(identity.clone())))
 		.await
-		.expect("timed out requesting the pinned instance")
+		.expect("timed out requesting the pinned identity")
 		.unwrap();
-	assert_eq!(pinned.inner().info().instance.as_ref(), Some(&instance.0));
+	assert_eq!(pinned.inner().info().identity.as_ref(), Some(&identity.0));
 	let err = kio::clock::timeout(
 		TIMEOUT,
-		consumer.request("live".into(), Some(MoqInstance::wrap(moq_net::Instance::random()))),
+		consumer.request("live".into(), Some(MoqIdentity::wrap(moq_net::Identity::random()))),
 	)
 	.await
-	.expect("timed out requesting another instance")
+	.expect("timed out requesting another identity")
 	.err()
-	.expect("another instance is unroutable");
+	.expect("another identity is unroutable");
 	assert_protocol(
 		&err,
 		crate::error::MoqErrorScope::Stream,
 		crate::error::MoqProtocolKind::Unroutable,
 	);
-	let followed = consumer.follow("live".into(), Some(instance.clone())).unwrap();
+	let followed = consumer.follow("live".into(), Some(identity.clone())).unwrap();
 	kio::clock::timeout(TIMEOUT, followed.available())
 		.await
-		.expect("timed out following the pinned instance")
+		.expect("timed out following the pinned identity")
 		.unwrap()
 		.unwrap();
 	let second = origin.route("live".into(), MoqRouteOptions::default()).unwrap();
@@ -6943,29 +7009,29 @@ async fn an_instance_pins_request_and_follow() {
 		.await
 		.expect("timed out requesting the takeover")
 		.unwrap();
-	assert_ne!(takeover.inner().info().instance.as_ref(), Some(&instance.0));
-	// Another instance taking over ends the pinned follow, which hands out nothing else.
+	assert_ne!(takeover.inner().info().identity.as_ref(), Some(&identity.0));
+	// Another identity taking over ends the pinned follow, which hands out nothing else.
 	let ended = kio::clock::timeout(TIMEOUT, followed.available())
 		.await
 		.expect("timed out waiting for the pinned follow's end")
 		.unwrap();
-	assert!(ended.is_none(), "the follower handed out another instance");
+	assert!(ended.is_none(), "the follower handed out another identity");
 	let next = std::pin::pin!(followed.available());
 	assert!(
 		next.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
 			.is_pending(),
-		"the follower handed out another instance"
+		"the follower handed out another identity"
 	);
 	drop(takeover);
 	first.broadcast().close().unwrap();
 	second.broadcast().close().unwrap();
 }
 
-/// A route that crossed lite-06 carries an instance its session minted. The announcement
-/// reports it minted, and passing that instance back pins request and follow to its stream,
-/// while its text names another, named instance that nothing serves.
+/// A route that crossed lite-06 carries an identity its session minted. The announcement
+/// reports it minted, and passing that identity back pins request and follow to its stream,
+/// while its text names another, named identity that nothing serves.
 #[tokio::test]
-async fn a_minted_instance_pins_request_and_follow() {
+async fn a_minted_identity_pins_request_and_follow() {
 	let server_origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let versions = vec!["moq-lite-06".to_string()];
 	let server = MoqServer::new(MoqServerConfig {
@@ -7004,29 +7070,29 @@ async fn a_minted_instance_pins_request_and_follow() {
 
 	let consumer = viewer.consume();
 	let announced = consumer.announced(MoqAnnounceConfig::default()).unwrap();
-	let minted = next_announced(&announced).await.route.instance;
+	let minted = next_announced(&announced).await.route.identity;
 	assert!(minted.is_minted());
 
 	let pinned = kio::clock::timeout(TIMEOUT, consumer.request("live".into(), Some(minted.clone())))
 		.await
-		.expect("timed out requesting the minted instance")
+		.expect("timed out requesting the minted identity")
 		.unwrap();
-	assert_eq!(pinned.inner().info().instance.as_ref(), Some(&minted.0));
+	assert_eq!(pinned.inner().info().identity.as_ref(), Some(&minted.0));
 	let followed = consumer.follow("live".into(), Some(minted.clone())).unwrap();
 	let resolved = kio::clock::timeout(TIMEOUT, followed.available())
 		.await
-		.expect("timed out following the minted instance")
+		.expect("timed out following the minted identity")
 		.unwrap()
-		.expect("the minted instance");
-	assert_eq!(resolved.inner().info().instance.as_ref(), Some(&minted.0));
+		.expect("the minted identity");
+	assert_eq!(resolved.inner().info().identity.as_ref(), Some(&minted.0));
 
-	let named = MoqInstance::parse(minted.text()).unwrap();
+	let named = MoqIdentity::parse(minted.text()).unwrap();
 	assert_ne!(named, minted);
 	let err = kio::clock::timeout(TIMEOUT, consumer.request("live".into(), Some(named)))
 		.await
 		.expect("timed out requesting the named text")
 		.err()
-		.expect("the same text, named, is another instance");
+		.expect("the same text, named, is another identity");
 	assert_protocol(
 		&err,
 		crate::error::MoqErrorScope::Stream,
@@ -7036,10 +7102,10 @@ async fn a_minted_instance_pins_request_and_follow() {
 }
 
 /// Dropping a handed-out handle changes nothing about the path, so the follower hands out
-/// nothing until another instance takes it over. moq-net's follow tests prove on a simulated
+/// nothing until another identity takes it over. moq-net's follow tests prove on a simulated
 /// clock that nothing comes past the origin's update hold either.
 #[tokio::test]
-async fn follow_waits_for_another_instance_after_a_dropped_takeover() {
+async fn follow_waits_for_another_identity_after_a_dropped_takeover() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let dynamic = serve(&origin, "live");
 	let followed = origin.consume().follow("live".into(), None).unwrap();
@@ -7071,7 +7137,7 @@ async fn follow_waits_for_another_instance_after_a_dropped_takeover() {
 	let next = create_announced(&origin, "live");
 	kio::clock::timeout(TIMEOUT, available)
 		.await
-		.expect("the next instance was never handed out")
+		.expect("the next identity was never handed out")
 		.unwrap()
 		.unwrap();
 	takeover.close().unwrap();
@@ -7210,7 +7276,7 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	let unset = moq_tokio::quic::Config::default().resolve();
 	assert_eq!(quic.max_streams, unset.max_streams);
 	assert_eq!(quic.idle_timeout, unset.idle_timeout);
-	assert_eq!(quic.keep_alive, unset.keep_alive);
+	assert_eq!(quic.ping_interval, unset.ping_interval);
 	assert_eq!(defaults.websocket.enabled, Some(true));
 	let backoff = moq_tokio::connection::Backoff::default();
 	assert_eq!(defaults.backoff.initial, Some(backoff.initial()));
@@ -7443,7 +7509,7 @@ async fn client_connects_with_every_knob_set() {
 		quic: MoqQuicConfig {
 			max_streams: Some(64),
 			idle_timeout: Some(Duration::from_secs(5)),
-			keep_alive: Some(Duration::ZERO),
+			ping_interval: Some(Duration::ZERO),
 			gso: Some(false),
 			mtu_discovery: Some(true),
 			congestion_control: Some(MoqCongestionControl::cubic()),
@@ -9447,22 +9513,20 @@ async fn ascending_subscription_reads_a_cached_backlog_oldest_first() {
 	}
 
 	let subscription = MoqSubscription {
-		priority: 0,
 		delay: MoqDelay {
 			min: Some(Duration::ZERO),
 			max: Some(Duration::from_secs(10)),
 		},
 		ranges: Some(vec![MoqRange {
 			start: Some(MoqTimestamp::unscaled(0)),
-			end: None,
+			order: Some(MoqOrder::Ascending),
+			..Default::default()
 		}]),
-		order: Some(MoqOrder::Ascending),
 	};
 	let converted = moq_net::track::Subscription::try_from(subscription.clone()).unwrap();
-	assert_eq!(converted.order, moq_net::track::Order::Ascending);
 	assert_eq!(
 		converted.ranges,
-		vec![moq_net::track::Range::from(moq_net::track::Start::Time(0))]
+		vec![moq_net::track::Range::from(moq_net::track::Start::Time(0)).with_order(moq_net::track::Order::Ascending)]
 	);
 
 	let consumer = track.consume(Some(subscription)).unwrap();
@@ -9501,9 +9565,10 @@ async fn delay_min_places_a_range_with_no_start() {
 		let consumer = track
 			.consume(Some(MoqSubscription {
 				delay: MoqDelay { min, max: None },
-				ranges: Some(vec![MoqRange { start: None, end: None }]),
-				order: Some(MoqOrder::Ascending),
-				..moq_subscription_defaults()
+				ranges: Some(vec![MoqRange {
+					order: Some(MoqOrder::Ascending),
+					..Default::default()
+				}]),
 			}))
 			.unwrap();
 		kio::clock::timeout(TIMEOUT, consumer.recv_group())
@@ -9903,23 +9968,24 @@ async fn range_times_select_the_containing_groups() {
 
 	let time = |timestamp_us| Some(MoqTimestamp::unscaled(timestamp_us));
 	let subscription = |ranges| MoqSubscription {
-		priority: 0,
 		delay: MoqDelay {
 			min: Some(Duration::ZERO),
 			max: Some(Duration::from_secs(10)),
 		},
 		ranges,
-		order: Some(MoqOrder::Ascending),
 	};
 	let between = |start, end: Option<u64>| {
 		subscription(Some(vec![MoqRange {
 			start: time(start),
 			end: end.and_then(time),
+			order: Some(MoqOrder::Ascending),
+			..Default::default()
 		}]))
 	};
 	let scaled = MoqRange {
 		start: Some(us(1_500)),
 		end: None,
+		..Default::default()
 	};
 	assert!(matches!(
 		scaled.resolve(),
@@ -9928,13 +9994,18 @@ async fn range_times_select_the_containing_groups() {
 	let scaled_end = MoqRange {
 		start: None,
 		end: Some(us(1_500)),
+		..Default::default()
 	};
 	assert!(matches!(
 		scaled_end.resolve(),
 		Err(MoqError::Protocol { details }) if details.kind == MoqProtocolKind::TimestampMismatch
 	));
 	// No start is the range a subscription's delay places.
-	let joined = MoqRange { start: None, end: None };
+	let joined = MoqRange {
+		start: None,
+		end: None,
+		..Default::default()
+	};
 	assert_eq!(joined.resolve().unwrap(), moq_net::track::Range::ALL);
 
 	// Every group a read hands out before it ends, by start. Start order ends at the first
@@ -9956,12 +10027,14 @@ async fn range_times_select_the_containing_groups() {
 	let migrated = MoqRange {
 		start: time(1_500),
 		end: time(1_999),
+		..Default::default()
 	};
 	assert_eq!(
 		migrated.resolve().unwrap(),
 		moq_net::track::Range {
 			start: moq_net::track::Start::Time(1_500),
 			end: Some(1_999),
+			..Default::default()
 		}
 	);
 	// An exclusive end at 0 asked for nothing: an empty list, unlike the omitted default.
@@ -10542,7 +10615,6 @@ async fn video_subscribe_configuration_boundary() {
 			preference: 0,
 			label: None,
 			broadcast: None,
-			instance: None,
 			track: None,
 			coded: None,
 			display_aspect: None,
@@ -10869,4 +10941,44 @@ async fn group_calls_wake_ready_after_unlocking() {
 	group.abort(1).unwrap();
 	let result = parked.result.lock().unwrap().take();
 	assert!(matches!(result, Some(Err(MoqError::Closed))), "{result:?}");
+}
+
+/// A metadata subscription reads each frame's declared size and timestamp, an empty frame as
+/// size 0, and ends the group and the track where the payload reads would.
+#[tokio::test]
+async fn subscribe_meta_reads_headers() {
+	let broadcast = MoqBroadcastProducer::new().unwrap();
+	let track = broadcast.publish_track("video".into(), Some(timed_info())).unwrap();
+	let meta = broadcast
+		.consume()
+		.unwrap()
+		.subscribe_meta("video".into(), None)
+		.await
+		.unwrap();
+	let group = track.append_group(us(0)).unwrap();
+	for (at, payload) in [(0, &b"key"[..]), (1, b"")] {
+		group
+			.write_frame(MoqFrame {
+				payload: payload.to_vec(),
+				timestamp: us(at),
+			})
+			.unwrap();
+	}
+	group.finish().unwrap();
+
+	let read = kio::clock::timeout(TIMEOUT, meta.recv_group())
+		.await
+		.unwrap()
+		.unwrap()
+		.expect("a group");
+	assert_eq!(read.start(), 0);
+	let mut headers = Vec::new();
+	while let Some(header) = kio::clock::timeout(TIMEOUT, read.next_header()).await.unwrap().unwrap() {
+		headers.push((header.size, micros(header.timestamp)));
+	}
+	assert_eq!(headers, [(3, 0), (0, 1)]);
+
+	track.finish().unwrap();
+	let end = kio::clock::timeout(TIMEOUT, meta.recv_group()).await.unwrap().unwrap();
+	assert!(end.is_none(), "the track finished");
 }

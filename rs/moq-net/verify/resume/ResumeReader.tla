@@ -22,6 +22,12 @@
 (* route no longer served evicts, up to MaxEvicts groups in all, and a     *)
 (* group a route evicted is owed only by the routes still holding it: a    *)
 (* cursor of its own would ask a fill for it, which is not modelled.       *)
+(*                                                                         *)
+(* A publisher may skip a group: declare it never produced, which is final *)
+(* for the track whichever route carries it. Routes learn it one by one    *)
+(* (`Skip`, up to MaxSkips route-group pairs in all), so one route may     *)
+(* still wait for a group another proved skipped. The reader waits on no   *)
+(* copy for a group a copy it holds declared skipped (`Retain::skipped`).  *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -31,7 +37,8 @@ CONSTANTS
     MaxSwitches,  \* front switches to a live route other than a failed one
     Hold,         \* whether the reader holds a group while it reads it, keeping its copy
     MaxEvicts,    \* groups the caches of routes no longer served evict, in all
-    ReArm         \* whether an eviction re-arms the backfill; FALSE only to see a rule fail
+    MaxSkips,     \* groups a route learns the publisher skipped, summed over routes
+    ReArm         \* whether a group a copy stops draining re-arms the backfill; FALSE only to see a rule fail
 
 Groups == 0 .. G - 1
 Tracks == 1 .. MaxTracks
@@ -49,7 +56,7 @@ Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 Max2(a, b) == IF a >= b THEN a ELSE b
 
 VARIABLES
-    trk,       \* trk[t]: route t's track: made, failed, fin, arr (arrival order), and gone (evicted)
+    trk,       \* trk[t]: route t's track: made, failed, fin, arr (arrival order), gone (evicted), and skp (declared skipped)
     front,     \* the front: cur (serving track), gen, end, switches
     rd,        \* the reader (`Reader`), see Init
     reading    \* groups handed out and still read, each holding its copy's lease
@@ -60,22 +67,26 @@ vars == <<trk, front, rd, reading>>
 Arrived(t) == {trk[t].arr[i] : i \in 1 .. Len(trk[t].arr)}
 \* The groups its cache still holds.
 Landed(t) == Arrived(t) \ trk[t].gone
-\* `track::Consumer::evicted`: how many groups its cache evicted so far.
-Evicted(t) == Cardinality(trk[t].gone)
 \* How many groups the caches of every route evicted, counting each route's own.
 Evictions == Cardinality(UNION {{<<u, g>> : g \in trk[u].gone} : u \in Tracks})
 Live(t) == trk[t].made /\ ~trk[t].failed
+\* The groups some route learned the publisher skipped: never produced, so no
+\* route lands one.
+AllSkips == UNION {trk[u].skp : u \in Tracks}
+\* How many groups the routes learned skipped, counting each route's own.
+Skips == Cardinality(UNION {{<<u, g>> : g \in trk[u].skp} : u \in Tracks})
 \* `track::Consumer::latest_key` (`TrackState::max_key`): the newest group the
 \* track got, which an eviction keeps.
 Latest(t) == IF Arrived(t) = {} THEN None ELSE Max(Arrived(t))
 
 \* `TrackState::is_complete`: the end is declared and the tail holds every group
-\* from where the feed starts (its first arrival) up to it. Sealing records what
-\* the track held then: a group landing below the end afterwards is not owed.
+\* from where the feed starts (its first arrival) up to it, or knows it skipped
+\* (`reaches`). Sealing records what the track held then: a group landing below
+\* the end afterwards is not owed.
 Seal(x) ==
     LET got == {x.arr[i] : i \in 1 .. Len(x.arr)} IN
     IF /\ ~x.whole /\ x.fin
-       /\ \A g \in Min(got) .. G - 1 : g \in got
+       /\ \A g \in Min(got) .. G - 1 : g \in got \/ g \in x.skp
         THEN [x EXCEPT !.whole = TRUE, !.held = got]
         ELSE x
 \* What a track owes its readers: what it held once complete, else all it holds.
@@ -94,11 +105,11 @@ Admits(floor, until, g) ==
     /\ g >= (IF floor = None THEN 0 ELSE floor)
     /\ (until = NoBound \/ g <= until)
 
-\* `drains` is `Copy::drains`: the track's eviction count when `BackfillGaps`
-\* last left the copy a group to drain, else None.
+\* `drains` is `Copy::drains`: the groups `BackfillGaps` left the copy to drain
+\* that the reader still lacked when last looked at.
 NewCopy(id, t, gen, floor, rep, until) ==
     [id |-> id, t |-> t, gen |-> gen, floor |-> floor, rep |-> rep,
-     until |-> until, done |-> "no", drained |-> 0, took |-> {}, drains |-> None]
+     until |-> until, done |-> "no", drained |-> 0, took |-> {}, drains |-> {}]
 
 \* The wire asks for [floor, until] instead (`Copy::cap`, or `Copy::send` on a
 \* reuse or a widening; neither reopens a drained copy): the cursor
@@ -136,12 +147,15 @@ Peek(c, dlv) ==
 Covers(dlv, lo, hi) == \A g \in lo .. hi - 1 : g \in dlv
 
 \* `TrackState::may_land`: a group in [lo, hi) the reader lacks may still land
-\* on the track, below its declared end. Without a floor, only from its lowest
-\* arrival on. The hour's budget is also the grace a gap is waited for.
+\* on the track, below its declared end, unless the track knows it skipped
+\* (`find_landable` walks only the gaps no drop covers). Without a floor, only
+\* from its lowest arrival on. The hour's budget is also the grace a gap is
+\* waited for.
 MayLand(t, lo, hi, floored, dlv) ==
     /\ Live(t)
     /\ \E g \in lo .. (IF hi > G THEN G ELSE hi) - 1 :
         /\ g \notin dlv
+        /\ g \notin trk[t].skp
         /\ g \notin Arrived(t)
         /\ floored \/ (Arrived(t) # {} /\ g >= Min(Arrived(t)))
 
@@ -195,7 +209,7 @@ Sync(r, f) ==
         IF at # 0 THEN
             \* Returning to a route reuses its copy, from the boundary.
             LET c == reps[at]
-                c2 == Window([c EXCEPT !.gen = f.gen, !.rep = FALSE, !.done = "no", !.drains = None],
+                c2 == Window([c EXCEPT !.gen = f.gen, !.rep = FALSE, !.done = "no", !.drains = {}],
                              Max2(c.floor, bnd), NoBound)
                 rest == [j \in 1 .. Len(reps) - 1 |-> IF j < at THEN reps[j] ELSE reps[j + 1]]
             IN [r EXCEPT !.gen = f.gen, !.resumed = TRUE, !.copies = rest \o <<c2>>]
@@ -229,10 +243,30 @@ Backfill(r, lo, hi) ==
                                  \o <<NewCopy(r.next, newest.t, newest.gen, lo, TRUE, hi - 1)>>
                                  \o <<newest>>]
 
+\* `Copy::may_drain`: a replaced copy still read, holding group `g` under its
+\* cap, on a route that did not fail.
+DrainsBy(c, g) ==
+    /\ c.rep /\ c.done = "no"
+    /\ Start(c) <= g /\ g < End(c)
+    /\ ~trk[c.t].failed
+    /\ g \in Landed(c.t)
+
+\* `Reader::rescan_drains`: a group `BackfillGaps` left a copy to drain, which
+\* the reader still lacks, that no longer drains there (its route evicted it,
+\* or the copy ran out or failed) re-arms the walk. Checked only on a pass with
+\* nothing to hand out.
+Rescan(r) ==
+    LET n == Len(r.copies)
+        owed(i) == r.copies[i].drains \ r.dlv
+        lost(i) == ReArm /\ \E g \in owed(i) : ~DrainsBy(r.copies[i], g)
+    IN [r EXCEPT !.copies = [i \in 1 .. n |->
+                    [r.copies[i] EXCEPT !.drains = IF lost(i) THEN {} ELSE owed(i)]],
+                 !.resumed = @ \/ \E i \in 1 .. n : lost(i)]
+
 \* `Reader::backfill_gaps`: after a switch, ask the serving route for what the
 \* reader lacks below its copy's resume point, from the lowest gap no replaced
-\* copy still drains: a live one holding it under its cap. Each copy left a
-\* group under that gap records its track's eviction count (`Copy::drains`).
+\* copy still drains: a live one holding it under its cap. Each group under that
+\* gap joins the drains of the first copy that drains it (`Copy::drains`).
 BackfillGaps(r) ==
     IF ~r.resumed THEN r
     ELSE
@@ -242,28 +276,23 @@ BackfillGaps(r) ==
         IF n = 0 \/ r.copies[n].floor = None THEN r1
         ELSE
             LET at == r.copies[n].floor
-                drainsBy(i, g) ==
-                    LET c == r.copies[i] IN
-                    /\ c.rep /\ c.done = "no"
-                    /\ Start(c) <= g /\ g < End(c)
-                    /\ ~trk[c.t].failed
-                    /\ g \in Landed(c.t)
+                drainsBy(i, g) == DrainsBy(r.copies[i], g)
                 drains(g) == \E i \in 1 .. n : drainsBy(i, g)
                 gaps == {g \in 0 .. at - 1 : g \notin r.dlv /\ ~drains(g)}
                 below == IF gaps = {} THEN at ELSE Min(gaps)
                 \* The first copy that drains each group under the lowest gap, as
                 \* the walk finds it.
-                left == {Min({i \in 1 .. n : drainsBy(i, g)}) : g \in {h \in 0 .. below - 1 : h \notin r.dlv}}
+                left(i) == {g \in 0 .. below - 1 :
+                                g \notin r.dlv /\ i = Min({j \in 1 .. n : drainsBy(j, g)})}
                 r2 == [r1 EXCEPT !.copies = [i \in 1 .. n |->
-                        [r.copies[i] EXCEPT !.drains = IF i \in left THEN Evicted(r.copies[i].t) ELSE None]]]
+                        [r.copies[i] EXCEPT !.drains = @ \cup left(i)]]]
             IN IF gaps = {} THEN r2 ELSE Backfill(r2, Min(gaps), at)
 
 \* The copy loop of `poll_first`: peek each copy, keeping the first group in
 \* Group Order, here the highest; a tie goes to the newer copy. A copy that ran out cleanly is read again
 \* once a group arrived on it since (`Copy::drained`); one arriving on the
 \* serving copy, which resumed at a floor, may be under it (`late`), as may
-\* what a replaced copy that just failed still had to drain, or one whose
-\* cache evicted since `BackfillGaps` left it a group to drain.
+\* what a replaced copy that just failed still had to drain.
 RECURSIVE Scan(_, _, _, _, _, _)
 Scan(cs, dlv, gen, i, best, late) ==
     IF i > Len(cs) THEN [cs |-> cs, best |-> best, late |-> late]
@@ -278,12 +307,11 @@ Scan(cs, dlv, gen, i, best, late) ==
             THEN Scan(cs, dlv, gen, i + 1, best, late)
         ELSE
             LET p == Peek(c, dlv)
-                lost == ReArm /\ c.rep /\ c.drains # None /\ c.drains # Evicted(c.t)
-                cs2 == [cs EXCEPT ![i] = IF lost THEN [p.c EXCEPT !.drains = None] ELSE p.c]
+                cs2 == [cs EXCEPT ![i] = p.c]
                 better == p.g # None /\ (best.g = None \/ p.g >= best.g)
             IN Scan(cs2, dlv, gen, i + 1,
                     IF better THEN [i |-> i, g |-> p.g] ELSE best,
-                    late \/ (reopens /\ serves) \/ (c.rep /\ p.c.done = "err") \/ lost)
+                    late \/ (reopens /\ serves) \/ (c.rep /\ p.c.done = "err"))
 
 NoBest == [i |-> 0, g |-> None]
 
@@ -295,32 +323,41 @@ Take(r, b) ==
               !.dup = @ \/ b.g \in r.dlv,
               !.dlv = @ \cup {b.g}]
 
+\* What the reader's copies declared skipped under their own bounds
+\* (`Copy::skipped_in` clips to `Copy::end`), which `Reader::let_go` takes once,
+\* from every copy it holds, as `Retain::skipped`.
+Known(r) == UNION {{g \in trk[r.copies[i].t].skp : g < End(r.copies[i])} : i \in 1 .. Len(r.copies)}
+
 \* `Copy::retains` for a replaced copy: "wait" while it may still deliver a
 \* group the reader lacks under its cap, "keep" while it backs a group being
-\* read, else "no". The hour's budget never passes, so neither `since` (from
-\* the serving copy's edge or `Reader::drained`) nor `expired` is modelled.
-Retains(c, dlv) ==
+\* read, else "no". A group any copy the reader holds declared skipped is
+\* waited for on none, whether or not this copy may still land it. The hour's
+\* budget never passes, so neither `since` (from the serving copy's edge or
+\* `Reader::drained`) nor `expired` is modelled.
+Retains(c, dlv, known) ==
     LET backs(g) == g \in Landed(c.t)
                     \/ MayLand(c.t, g, g + 1, c.floor # None /\ c.floor <= g, {})
     IN
     IF /\ c.done = "no" /\ Bounded(c)
-       /\ \/ MayLand(c.t, Start(c), End(c), c.floor # None, dlv)
+       /\ \/ MayLand(c.t, Start(c), End(c), c.floor # None, dlv \cup known)
           \/ HasUnread(c, End(c), dlv)
         THEN "wait"
     ELSE IF \E x \in reading : x.cid = c.id \/ backs(x.g)
         THEN "keep"
     ELSE "no"
 
-\* `Reader::let_go`: drop the replaced copies nothing needs; whether any waits.
+\* `Reader::let_go`: drop the replaced copies nothing needs; whether any waits,
+\* and whether one it dropped was left a group to drain, which re-arms the walk.
 LetGo(r) ==
     LET n == Len(r.copies)
         ret == [i \in 1 .. n |->
-                    IF r.copies[i].rep THEN Retains(r.copies[i], r.dlv) ELSE "serving"]
+                    IF r.copies[i].rep THEN Retains(r.copies[i], r.dlv, Known(r)) ELSE "serving"]
         kept == {i \in 1 .. n : ret[i] # "no"}
         order == CHOOSE s \in [1 .. Cardinality(kept) -> kept] :
                     \A a, b \in 1 .. Cardinality(kept) : a < b => s[a] < s[b]
     IN [copies |-> [k \in 1 .. Cardinality(kept) |-> r.copies[order[k]]],
-        waits |-> \E i \in 1 .. n : ret[i] = "wait"]
+        waits |-> \E i \in 1 .. n : ret[i] = "wait",
+        gaveUp |-> ReArm /\ \E i \in 1 .. n : ret[i] = "no" /\ r.copies[i].drains \ r.dlv # {}]
 
 \* `Reader::poll_end`, with `poll_first`'s guard: a drained serving copy ends
 \* the track only once no copy it replaced may still deliver below the end.
@@ -344,10 +381,17 @@ Pass(r1) ==
     IF sc.best.g # None THEN [r |-> Take(r2, sc.best), cid |-> r2.copies[sc.best.i].id, g |-> sc.best.g]
     ELSE IF sc.late THEN Pass(BackfillGaps(r2))
     ELSE
-        LET drained == \E c \in Serving(r2) : c.done = "ok"
-            lg == LetGo(r2)
-            r4 == [r2 EXCEPT !.copies = lg.copies]
-        IN [r |-> [r4 EXCEPT !.ended = PollEnd(r4, drained, lg.waits)], cid |-> 0, g |-> None]
+        \* Nothing to hand out: only now are the drains rescanned.
+        LET r3 == Rescan(r2)
+        IN
+        IF r3.resumed THEN Pass(BackfillGaps(r3))
+        ELSE
+        LET drained == \E c \in Serving(r3) : c.done = "ok"
+            lg == LetGo(r3)
+            r4 == [r3 EXCEPT !.copies = lg.copies]
+        IN
+        IF lg.gaveUp THEN Pass(BackfillGaps([r4 EXCEPT !.resumed = TRUE]))
+        ELSE [r |-> [r4 EXCEPT !.ended = PollEnd(r4, drained, lg.waits)], cid |-> 0, g |-> None]
 
 Poll(r) == Pass(BackfillGaps(Sync(r, front)))
 
@@ -368,7 +412,7 @@ Carried ==
 \* The groups the reader lacks that a replaced copy it still holds has unread,
 \* or may still get by the rule `may_land` applies, within what it asks for.
 Late(r) ==
-    {g \in Groups \ r.dlv :
+    {g \in Groups \ (r.dlv \cup AllSkips) :
         \E i \in 1 .. Len(r.copies) :
             LET c == r.copies[i] IN
             /\ c.rep /\ c.done = "no"
@@ -383,7 +427,7 @@ Late(r) ==
 
 Init ==
     /\ trk = [t \in Tracks |-> [made |-> t = 1, failed |-> FALSE, fin |-> FALSE, arr |-> <<>>,
-                                gone |-> {}, whole |-> FALSE, held |-> {}]]
+                                gone |-> {}, skp |-> {}, whole |-> FALSE, held |-> {}]]
     /\ front = [cur |-> 1, gen |-> 1, end |-> "open", switches |-> 0]
     \* Subscribed to the serving copy at once (`Consumer::subscribe`).
     /\ rd = [gen |-> 1, next |-> 2, newest |-> None, dlv |-> {}, resumed |-> TRUE,
@@ -408,7 +452,20 @@ Down(t) ==
 Land(t, g) ==
     /\ Live(t)
     /\ g \notin Arrived(t)
+    /\ g \notin AllSkips
     /\ trk' = [trk EXCEPT ![t] = Seal([@ EXCEPT !.arr = Append(@, g)])]
+    /\ UNCHANGED <<front, rd, reading>>
+
+\* A route learns the publisher skipped a group: it was never produced, so no
+\* route holds it, or lands it from now on. The last group stays, for the end
+\* to be declared at (`Skipped::insert`, `TrackState::skip_groups`).
+Skip(t, g) ==
+    /\ Live(t)
+    /\ g < G - 1
+    /\ g \notin trk[t].skp
+    /\ \A u \in Tracks : g \notin Arrived(u)
+    /\ Skips < MaxSkips
+    /\ trk' = [trk EXCEPT ![t] = Seal([@ EXCEPT !.skp = @ \cup {g}])]
     /\ UNCHANGED <<front, rd, reading>>
 
 \* A route declares the end at G once it holds the last group (`Op::End`).
@@ -489,7 +546,7 @@ Done ==
 
 Next ==
     \/ \E t \in Tracks : Up(t) \/ Down(t) \/ Finish(t) \/ Settle(t) \/ Serve(t)
-    \/ \E t \in Tracks, g \in Groups : Land(t, g) \/ Evict(t, g)
+    \/ \E t \in Tracks, g \in Groups : Land(t, g) \/ Evict(t, g) \/ Skip(t, g)
     \/ FrontFinish \/ FrontFail
     \/ Read
     \/ \E x \in reading : Drop(x)
@@ -532,10 +589,11 @@ CleanEndIsDeclared == rd.ended = "ok" => \E t \in Tracks : trk[t].fin
 \* front's to replace.
 FailsOnlyUnroutable == rd.ended = "err" => front.end = "err"
 
-\* Once the serving route's copy is complete and the reader holds every group,
-\* a poll ends the read rather than parking on another route.
+\* Once the serving route's copy is complete and the reader holds every group
+\* bar those a copy it holds declared skipped under its bound, a poll ends the
+\* read rather than parking on another route.
 QuietIsSettled ==
-    (rd.ended = "no" /\ trk[front.cur].whole /\ rd.dlv = Groups) => Poll(rd).r # rd
+    (rd.ended = "no" /\ trk[front.cur].whole /\ rd.dlv \cup Known(rd) = Groups) => Poll(rd).r # rd
 
 \* Flapping between routes keeps at most a route's own copy and one backfill
 \* of it still subscribed, however many times it flaps. A drained copy waits
@@ -553,6 +611,6 @@ TypeOK ==
     /\ rd.ended \in {"no", "ok", "err"}
     /\ rd.dlv \subseteq Groups
     /\ \A i \in 1 .. Len(rd.copies) : rd.copies[i].done \in {"no", "ok", "err"}
-    /\ \A t \in Tracks : trk[t].gone \subseteq Arrived(t)
+    /\ \A t \in Tracks : trk[t].gone \subseteq Arrived(t) /\ trk[t].skp \subseteq Groups
 
 =============================================================================

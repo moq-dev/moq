@@ -343,8 +343,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn run() -> anyhow::Result<()> {
 	// The transport, reqwest, axum-server, and object_store all read rustls's process default.
-	// A CPU rind cannot run on fails here, naming the feature it lacks.
-	moq_tokio::crypto::install_default()?;
+	moq_tokio::crypto::install_default();
 
 	let mut cli = Invocation::parse().await;
 	cli.log.init()?;
@@ -615,9 +614,9 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 		let mut stdin = None;
 		let mut stdout = None;
 
-		// Each run publishes its own content and therefore mints its own instance.
-		let instance = moq_net::Instance::random();
-		tracing::info!(%instance, "publisher instance");
+		// Each run publishes its own content and therefore mints its own identity.
+		let identity = moq_net::Identity::random();
+		tracing::info!(%identity, "publisher identity");
 
 		for stage in stages {
 			let name = stage.broadcast(&moq);
@@ -634,7 +633,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 						.transpose()?
 						.map(hang::catalog::Echo::new);
 					if let Some(mut publish) =
-						spawn_import(&origin, import, name, instance.clone(), bandwidth.clone(), &mut tasks)?
+						spawn_import(&origin, import, name, identity.clone(), bandwidth.clone(), &mut tasks)?
 					{
 						// Before `run` declares a track, so the `stats` and `echo` sections ride the
 						// first catalog.
@@ -748,7 +747,7 @@ fn display_name(name: &str) -> &str {
 
 /// Route one stage's source INTO the shared Origin, exposing it to the MoQ network.
 ///
-/// The sources announced once per run take `instance`; the ingest gateways and
+/// The sources announced once per run take `identity`; the ingest gateways and
 /// `ts --program all` mint their own per connection or program.
 ///
 /// Returns the pipeline that has to run on the caller's thread, for the sources
@@ -757,7 +756,7 @@ fn spawn_import(
 	origin: &moq_net::origin::Producer,
 	import: Import,
 	name: String,
-	instance: moq_net::Instance,
+	identity: moq_net::Identity,
 	bandwidth: moq_net::bandwidth::Allocator,
 	tasks: &mut JoinSet<anyhow::Result<()>>,
 ) -> anyhow::Result<Option<Publish>> {
@@ -796,7 +795,7 @@ fn spawn_import(
 			let name = require_broadcast(name, "import ts --program all")?;
 			Publish::ts_programs(origin.clone(), moq_net::Path::new(&name)?, config)
 		} else {
-			Publish::stdin(origin, &name, instance, &format, config)?
+			Publish::stdin(origin, &name, identity, &format, config)?
 		}
 		.with_linger(ingest.linger);
 		publish.announce()?;
@@ -805,7 +804,7 @@ fn spawn_import(
 		match import.source {
 			ImportSource::Hls(hls) => {
 				warn_if_missing_format(&name);
-				tasks.spawn(hls::import(target(name), hls, instance));
+				tasks.spawn(hls::import(target(name), hls, identity));
 			}
 			ImportSource::Rtmp(rtmp) => {
 				if let Some(addr) = rtmp.listen {
@@ -841,7 +840,7 @@ fn spawn_import(
 						},
 					));
 				} else if let Some(url) = webrtc.connect {
-					tasks.spawn(webrtc::connect_import(target(name), url, instance));
+					tasks.spawn(webrtc::connect_import(target(name), url, identity));
 				}
 			}
 			ImportSource::Archive(args) => {
@@ -850,7 +849,7 @@ fn spawn_import(
 					import.max_age.is_none(),
 					"`--max-age` does not apply to `import archive`"
 				);
-				tasks.spawn(archive::import(origin.clone(), name, args, instance));
+				tasks.spawn(archive::import(origin.clone(), name, args, identity));
 			}
 			#[cfg(feature = "capture")]
 			ImportSource::Capture(capture) => {
@@ -858,7 +857,7 @@ fn spawn_import(
 				let route = origin
 					.route(
 						&name,
-						moq_net::origin::RouteOptions::hidden().with_instance(instance, 0),
+						moq_net::origin::RouteOptions::hidden().with_identity(identity, 0),
 					)
 					.context("failed to create broadcast")?;
 				let mut publish = Publish::capture(route, &capture, ingest.bandwidth.clone(), ingest.max_age)?;
@@ -1292,7 +1291,7 @@ mod tests {
 
 		impl Listening {
 			async fn new(timeout: &str) -> Self {
-				moq_tokio::crypto::install_default().unwrap();
+				moq_tokio::crypto::install_default();
 				let cli = Invocation::try_parse_from([
 					"moq",
 					"--listen-tcp-bind",
@@ -1563,7 +1562,7 @@ mod tests {
 	/// drop without its close.
 	#[tokio::test]
 	async fn a_stream_bind_failure_starts_no_dial() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupy a port");
 		let addr = occupied.local_addr().expect("occupied address").to_string();
 		let invocation = Invocation::try_parse_from([
@@ -1677,7 +1676,7 @@ mod tests {
 	/// client TLS the way the relay does rather than refuse after validate.
 	#[tokio::test]
 	async fn cluster_api_url_http_attaches_client_tls() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		let invocation =
 			Invocation::try_parse_from(["moq", "--cluster-api-url", "https://api.example/peers", "import", "ts"])
 				.expect("parse");
@@ -1702,7 +1701,7 @@ mod tests {
 	/// port with a WAN cluster peer starts instead of colliding with itself.
 	#[tokio::test]
 	async fn a_fixed_connect_bind_with_a_cluster_peer_starts() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		// Borrow a free port from the OS, then hand it to `--connect-bind`.
 		let bind = std::net::UdpSocket::bind("127.0.0.1:0")
 			.expect("probe socket")

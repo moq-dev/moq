@@ -141,6 +141,15 @@ pub struct ResolvedSettings {
 	pub connect: moq_tokio::connect::Config,
 	/// The shared QUIC properties resolved before startup.
 	pub quic: moq_tokio::quic::Config,
+	/// How long a published group stays cached with nobody reading it.
+	pub cache_expiry: std::time::Duration,
+}
+
+/// The origin the sink publishes on: a cache pool with the sink's idle window.
+pub(super) fn origin_config(settings: &ResolvedSettings) -> moq_net::origin::Config {
+	let mut config = moq_net::origin::Config::default();
+	config.pool = moq_net::cache::Pool::new(moq_net::cache::Config::default().with_expiry(settings.cache_expiry));
+	config
 }
 
 /// Builds the connect configuration with the sink's TLS and backoff overrides.
@@ -276,15 +285,15 @@ impl Session {
 		// Producer setup may touch tokio time (group eviction), so run it inside the runtime context.
 		let _rt = RUNTIME.enter();
 
-		let origin = moq_tokio::origin::spawn();
-		// Each run is a new stream under a fresh instance, which the route mints: a restarted
+		let origin = moq_tokio::origin::spawn_config(origin_config(&settings));
+		// Each run is a new stream under a fresh identity, which the route mints: a restarted
 		// pipeline never resumes viewers into the old run's group sequence. Reconnects keep it.
 		let route = origin.route(&settings.broadcast, moq_net::origin::RouteOptions::default())?;
 		gst::info!(
 			CAT,
-			"publishing {} under instance {}",
+			"publishing {} under identity {}",
 			settings.broadcast,
-			route.instance()
+			route.identity()
 		);
 		let catalog =
 			moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;
@@ -576,6 +585,7 @@ mod tests {
 			broadcast: "test".into(),
 			connect: crate::connection::Settings::default().resolve().unwrap().0,
 			quic: Default::default(),
+			cache_expiry: moq_net::cache::DEFAULT_EXPIRY,
 		};
 		let (session, registration, route, _) = Session::start(settings, glib::WeakRef::new()).unwrap();
 		registration.mark_registered();
@@ -588,20 +598,20 @@ mod tests {
 		(session, connection)
 	}
 
-	fn announced_instance(route: &moq_net::origin::Route) -> moq_net::Instance {
+	fn announced_identity(route: &moq_net::origin::Route) -> moq_net::Identity {
 		assert!(route.is_announced());
-		route.instance()
+		route.identity()
 	}
 
-	// Under one instance, a restart whose old route lingers would resume viewers into the old run's groups.
+	// Under one identity, a restart whose old route lingers would resume viewers into the old run's groups.
 	#[test]
-	fn each_run_announces_a_new_instance() {
+	fn each_run_announces_a_new_identity() {
 		let (first, first_broadcast) = started_with_broadcast();
-		let first_instance = announced_instance(&first_broadcast);
+		let first_identity = announced_identity(&first_broadcast);
 		first.stop();
 
 		let (second, second_broadcast) = started_with_broadcast();
-		assert_ne!(announced_instance(&second_broadcast), first_instance);
+		assert_ne!(announced_identity(&second_broadcast), first_identity);
 		second.stop();
 	}
 

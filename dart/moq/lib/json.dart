@@ -45,6 +45,8 @@ typedef SnapshotConfig = MoqJsonSnapshotConfig;
 typedef SnapshotConsumerConfig = MoqJsonSnapshotConsumerConfig;
 
 /// Publishes a lossless stream of JSON records on a track it takes over.
+/// Disposed unfinished, it ends its track cleanly while nobody reads it; once
+/// it appended a record, a reader still reading reads `Dropped`.
 typedef StreamProducer = MoqJsonStreamProducer;
 
 /// Consumes a lossless stream of JSON records from a track it takes over.
@@ -55,7 +57,9 @@ typedef StreamConsumer = MoqJsonStreamConsumer;
 typedef Value = MoqJsonValue;
 
 /// Publishes a sliding window of JSON records on a track it takes over, pushed
-/// at the back and popped from the front.
+/// at the back and popped from the front. Disposed unfinished, it ends its
+/// track cleanly while nobody reads it; once it pushed a record, a reader still
+/// reading reads `Dropped`.
 typedef WindowProducer = MoqJsonWindowProducer;
 
 /// Consumes each push, pop, and skip of a JSON window from a track it takes

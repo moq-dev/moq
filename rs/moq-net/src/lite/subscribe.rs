@@ -15,9 +15,9 @@ use crate::track::Order;
 pub struct Subscribe<'a> {
 	pub id: u64,
 	pub broadcast: Path,
-	/// The instance the subscriber expects; see [`crate::origin::RouteInfo::instance`].
+	/// The identity the subscriber expects; see [`crate::origin::RouteInfo::identity`].
 	/// Lite07+ only.
-	pub instance: Option<crate::Instance>,
+	pub identity: Option<crate::Identity>,
 	/// The forwarding node whose claim the request follows, or `None` for whichever the
 	/// publisher selects. Lite07+ only.
 	pub node: Option<crate::route::NodeId>,
@@ -34,6 +34,10 @@ pub struct Subscribe<'a> {
 	/// Which pending group to send first. Lite07+ only; earlier wires decode as
 	/// [`Order::Descending`] and cannot ask for anything else.
 	pub order: Order,
+	/// Whether each frame is delivered as its header alone, without its payload, for the
+	/// subscription's whole life. Lite07+ only: an earlier wire cannot carry it, so
+	/// encoding one there fails rather than asking for the payload.
+	pub meta: bool,
 }
 
 impl Subscribe<'_> {
@@ -42,13 +46,36 @@ impl Subscribe<'_> {
 		Subscribe {
 			id: self.id,
 			broadcast: self.broadcast,
-			instance: self.instance,
+			identity: self.identity,
 			node: self.node,
 			track: Cow::Owned(self.track.into_owned()),
 			priority: self.priority,
 			max_delay: self.max_delay,
 			ranges: self.ranges,
 			order: self.order,
+			meta: self.meta,
+		}
+	}
+}
+
+pub(crate) use crate::track::Policy;
+
+/// A lite-07 SUBSCRIBE_UPDATE's change to a live range in place, which keeps where it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retune {
+	/// Its new priority and order.
+	pub policy: Policy,
+	/// A live join's new max age, `None` for no limit; always `None` for any other range.
+	pub max: Option<std::time::Duration>,
+}
+
+#[cfg(test)]
+impl Retune {
+	/// A retune of a live join's max age alone, at the default priority and order.
+	pub(crate) fn max(max: Option<std::time::Duration>) -> Self {
+		Self {
+			policy: Policy::default(),
+			max,
 		}
 	}
 }
@@ -56,10 +83,9 @@ impl Subscribe<'_> {
 /// One end of a [`Range`], as the wire carries it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Anchor {
-	/// A position: a start delivers from it, and an end stops just before it. Either end may
-	/// fall partway through a group. A group's start is its time, so lite-07 sends one at a
-	/// group's first frame as an [`Anchor::Time`], an end as the time just before it, and one
-	/// partway through a group as its Position type.
+	/// A position: a start delivers from it, and an end stops just before it. Matches the
+	/// named group exactly (never falling back to an earlier group whose span contains it).
+	/// Frame may be 0 (whole group from frame 0, or exclusive end before that group's frame 0).
 	Absolute(crate::track::Position),
 	/// The group containing this time in the track's timescale (the highest start at or
 	/// below it), included as an end. Lite07+ only.
@@ -95,11 +121,59 @@ pub struct Range {
 	pub start: Option<Anchor>,
 	/// Where delivery stops, or `None` to follow the live edge.
 	pub end: Option<Anchor>,
+	/// How urgently this range's groups go out, higher first. Lite07+ carries one per range;
+	/// earlier wires carry [`Subscribe::priority`] for the whole subscription instead.
+	pub priority: i8,
+	/// Which of this range's pending groups goes out first. Lite07+ carries one per range;
+	/// earlier wires carry [`Subscribe::order`] for the whole subscription instead.
+	pub order: Order,
 }
 
 impl Range {
-	/// Everything from the oldest group the max age allows onward.
-	pub const OPEN: Self = Self { start: None, end: None };
+	/// Everything from the oldest group the max age allows onward, at the default priority and
+	/// order.
+	pub const OPEN: Self = Self {
+		start: None,
+		end: None,
+		priority: 0,
+		order: Order::Descending,
+	};
+
+	/// This range's span at `policy`'s priority and order.
+	pub(crate) fn with_policy(self, policy: Policy) -> Self {
+		Self {
+			priority: policy.priority,
+			order: policy.order,
+			..self
+		}
+	}
+
+	/// This range's priority and order.
+	pub(crate) fn policy(&self) -> Policy {
+		Policy {
+			priority: self.priority,
+			order: self.order,
+		}
+	}
+
+	/// Whether `other` asks for the same span, whatever its policy and live join's max age:
+	/// the edit a SUBSCRIBE_UPDATE retunes in place rather than placing afresh.
+	fn retunes(&self, other: &Self) -> bool {
+		let start = match (self.start, other.start) {
+			(Some(Anchor::Live { min, .. }), Some(Anchor::Live { min: other, .. })) => min == other,
+			(Some(Anchor::Joined { at, .. }), Some(Anchor::Joined { at: other, .. })) => at == other,
+			(start, other) => start == other,
+		};
+		start && self.end == other.end
+	}
+
+	/// This range's live join max age, `None` for one that is not a live join.
+	fn max(&self) -> Option<Option<std::time::Duration>> {
+		match self.start {
+			Some(Anchor::Live { max, .. } | Anchor::Joined { max, .. }) => Some(max),
+			_ => None,
+		}
+	}
 
 	/// Whether the range follows the live edge, starting at it or never ending, so its
 	/// SUBSCRIBE_START always carries a Largest.
@@ -133,6 +207,7 @@ impl Range {
 					None => Position::group(group + 1),
 				})
 			}),
+			..Self::OPEN
 		}
 	}
 }
@@ -142,52 +217,100 @@ impl<'a> Message<'a> for Subscribe<'a> {
 	fn decode_msg(r: &mut Decoder<'a>, version: Version) -> Result<Self, DecodeError> {
 		let id = r.varint()?;
 		let broadcast = Path::decode(r, version)?;
-		let instance = super::instance::decode_pin(r, version)?;
-		let node = super::instance::decode_node(r, version)?;
+		let identity = super::identity::decode_pin(r, version)?;
+		let node = super::identity::decode_node(r, version)?;
 		let track = Cow::Borrowed(r.str()?);
-		let priority = super::priority::from_wire(r.u8()?);
 
-		let (order, max_delay, ranges) = match version {
-			Version::Lite01 | Version::Lite02 => (Order::Descending, None, vec![Range::OPEN]),
+		// An older wire's one priority and order apply to its one range.
+		let (priority, order, max_delay, ranges) = match version {
+			Version::Lite01 | Version::Lite02 => {
+				let priority = super::priority::from_wire(r.u8()?);
+				let range = Range::OPEN.with_policy(Policy {
+					priority,
+					order: Order::Descending,
+				});
+				(priority, Order::Descending, None, vec![range])
+			}
+			// Each range carries its own priority and order.
+			_ if version.has_ranges() => {
+				let ranges = decode_ranges(r, version)?;
+				let policy = Policy::top(ranges.iter().map(Range::policy));
+				(policy.priority, policy.order, None, ranges)
+			}
 			_ => {
+				let priority = super::priority::from_wire(r.u8()?);
 				let order = decode_order(r, version)?;
 				let max_delay = decode_max_delay(r, version)?;
-				(order, max_delay, decode_ranges(r, version)?)
+				let ranges = decode_ranges(r, version)?;
+				let ranges = stamped(ranges, Policy { priority, order });
+				(priority, order, max_delay, ranges)
 			}
 		};
+		let meta = decode_meta(r, version)?;
 		Ok(Self {
 			id,
 			broadcast,
-			instance,
+			identity,
 			node,
 			track,
 			priority,
 			max_delay,
 			ranges,
 			order,
+			meta,
 		})
 	}
 
 	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
 		w.varint(self.id)?;
 		self.broadcast.encode(w, version)?;
-		super::instance::encode_pin(w, version, self.instance.as_ref())?;
-		super::instance::encode_node(w, version, self.node)?;
+		super::identity::encode_pin(w, version, self.identity.as_ref())?;
+		super::identity::encode_node(w, version, self.node)?;
 		w.string(&self.track)?;
-		w.u8(super::priority::to_wire(self.priority));
 
 		match version {
 			// No field carries a range: the publisher serves the live edge.
-			Version::Lite01 | Version::Lite02 => {}
+			Version::Lite01 | Version::Lite02 => w.u8(super::priority::to_wire(self.priority)),
+			// Each range carries its own priority and order.
+			_ if version.has_ranges() => encode_ranges(w, version, &self.ranges)?,
 			_ => {
+				w.u8(super::priority::to_wire(self.priority));
 				encode_order(w, version, self.order)?;
 				encode_max_delay(w, version, self.max_delay)?;
 				encode_ranges(w, version, &self.ranges)?;
 			}
 		}
-
-		Ok(())
+		encode_meta(w, version, self.meta)
 	}
+}
+
+/// `ranges` at `policy`, the one an older wire carries for the whole subscription.
+fn stamped(ranges: Vec<Range>, policy: Policy) -> Vec<Range> {
+	ranges.into_iter().map(|range| range.with_policy(policy)).collect()
+}
+
+/// Decode SUBSCRIBE's trailing `Meta` byte, lite-07's only: 1 for headers alone, 0 for the
+/// payload, anything else malformed. An earlier wire always asks for the payload.
+fn decode_meta(r: &mut Decoder<'_>, version: Version) -> Result<bool, DecodeError> {
+	if !version.has_meta() {
+		return Ok(false);
+	}
+	match r.u8()? {
+		0 => Ok(false),
+		1 => Ok(true),
+		_ => Err(DecodeError::InvalidValue),
+	}
+}
+
+/// Encode the inverse of [`decode_meta`], failing for a metadata subscription on a wire
+/// that cannot carry one.
+fn encode_meta(w: &mut Encoder<'_>, version: Version, meta: bool) -> Result<(), EncodeError> {
+	if version.has_meta() {
+		w.u8(meta.into());
+	} else if meta {
+		return Err(EncodeError::Version);
+	}
+	Ok(())
 }
 
 /// What lite03-06 send for no `Subscriber Max Age` limit, which their bare milliseconds can't
@@ -254,7 +377,11 @@ fn decode_ranges(r: &mut Decoder<'_>, version: Version) -> Result<Vec<Range>, De
 			None => crate::track::Position::group(group + 1),
 		})
 	});
-	Ok(vec![Range { start, end }])
+	Ok(vec![Range {
+		start,
+		end,
+		..Range::OPEN
+	}])
 }
 
 /// Encode the inverse of [`decode_ranges`].
@@ -302,17 +429,39 @@ fn decode_range_list(r: &mut Decoder<'_>) -> Result<Vec<Range>, DecodeError> {
 	// count the bytes can't back runs out before it costs anything.
 	let mut ranges = Vec::new();
 	for _ in 0..count {
+		let policy = decode_policy(r)?;
 		let start = decode_anchor(r, false)?;
 		let end = decode_anchor(r, true)?;
-		ranges.push(Range { start, end });
+		ranges.push(
+			Range {
+				start,
+				end,
+				..Range::OPEN
+			}
+			.with_policy(policy),
+		);
 	}
 	Ok(ranges)
+}
+
+/// Decode a lite-07 range's or retune's `Priority` then `Group Order`.
+fn decode_policy(r: &mut Decoder<'_>) -> Result<Policy, DecodeError> {
+	let priority = super::priority::from_wire(r.u8()?);
+	let order = decode_order(r, Version::Lite07)?;
+	Ok(Policy { priority, order })
+}
+
+/// Encode the inverse of [`decode_policy`].
+fn encode_policy(w: &mut Encoder<'_>, policy: Policy) -> Result<(), EncodeError> {
+	w.u8(super::priority::to_wire(policy.priority));
+	encode_order(w, Version::Lite07, policy.order)
 }
 
 /// Encode the inverse of [`decode_range_list`].
 fn encode_range_list(w: &mut Encoder<'_>, ranges: &[Range]) -> Result<(), EncodeError> {
 	w.varint(ranges.len() as u64)?;
 	for range in ranges {
+		encode_policy(w, range.policy())?;
 		for (anchor, end) in [(range.start, false), (range.end, true)] {
 			let (kind, values) = wire_anchor(anchor, end)?;
 			w.varint(kind)?;
@@ -334,15 +483,17 @@ pub(super) fn range_size(range: &Range, form: Form) -> Option<usize> {
 			.flatten()
 			.try_fold(size(kind)?, |total, value| Some(total + size(*value)?))
 	};
-	Some(anchor(range.start, false)? + anchor(range.end, true)?)
+	// Its priority and order, a byte each.
+	Some(2 + anchor(range.start, false)? + anchor(range.end, true)?)
 }
 
 /// Decode one lite-07 range end: its type, then the fields that type carries. Type 0 is no
-/// anchor, a start the max age places and the live edge as an end. Type 2 is a position
-/// partway through a group, never at frame 0, which type 1 says. Type 3, a live join's lag then
-/// its max age, each in milliseconds plus one with zero for no limit, is a start only,
-/// so `end` refuses it. So is type 4, a live join already placed: its group's start, a frame
-/// that may be 0, then its max age as type 3 carries it.
+/// anchor, a start the max age places and the live edge as an end. Type 1 is a presentation
+/// time (containment lookup, inclusive as an end). Type 2 is a position (exact group match,
+/// exclusive as an end), whose frame may be 0. Type 3, a live join's lag then its max age,
+/// each in milliseconds plus one with zero for no limit, is a start only, so `end` refuses it.
+/// So is type 4, a live join already placed: its group's start, a frame that may be 0, then
+/// its max age as type 3 carries it.
 fn decode_anchor(r: &mut Decoder<'_>, end: bool) -> Result<Option<Anchor>, DecodeError> {
 	Ok(match r.varint()? {
 		0 => None,
@@ -350,9 +501,6 @@ fn decode_anchor(r: &mut Decoder<'_>, end: bool) -> Result<Option<Anchor>, Decod
 		2 => {
 			let group = r.varint()?;
 			let frame = r.varint()?;
-			if frame == 0 {
-				return Err(DecodeError::InvalidValue);
-			}
 			Some(Anchor::Absolute(crate::track::Position { group, frame }))
 		}
 		3 if !end => Some(Anchor::Live {
@@ -372,36 +520,26 @@ fn decode_anchor(r: &mut Decoder<'_>, end: bool) -> Result<Option<Anchor>, Decod
 
 /// The lite-07 type and values of a range's start or `end`, the inverse of [`decode_anchor`].
 ///
-/// An absolute position at a group's first frame goes out as its group's time: a start as
-/// is, and an exclusive end as the inclusive time just before it, an end at group 0 holding
-/// nothing a time can say. One partway through a group goes out as a position, its group's
-/// start then the frame: a start from that frame, an end before it. A live join goes out as its
-/// lag then its max age, each in milliseconds rounded up, plus one so zero says no limit, and one already placed as its
-/// position then its max age, each only as a start.
+/// An absolute position always goes out as type 2 (its group's start then its frame, which
+/// may be 0): a start from that exact group/frame, an exclusive end just before it. A time
+/// anchor goes out as type 1 (containment lookup, inclusive as an end). A live join goes out
+/// as its lag then its max age, each in milliseconds rounded up, plus one so zero says no
+/// limit, and one already placed as its position then its max age, each only as a start.
 fn wire_anchor(anchor: Option<Anchor>, end: bool) -> Result<(u64, [Option<u64>; 3]), EncodeError> {
-	// Plus one, so zero says no limit.
-	let millis = |limit: Option<std::time::Duration>| {
-		limit.map_or(0, |limit| crate::track::live_millis(limit).saturating_add(1))
-	};
+	let millis = wire_millis;
 	Ok(match anchor {
 		None => (0, [None, None, None]),
 		Some(Anchor::Time(time)) => (1, [Some(time), None, None]),
+		Some(Anchor::Absolute(position)) => (2, [Some(position.group), Some(position.frame), None]),
 		Some(Anchor::Live { .. } | Anchor::Joined { .. }) if end => return Err(EncodeError::InvalidState),
 		Some(Anchor::Live { min, max }) => (3, [Some(millis(min)), Some(millis(max)), None]),
 		Some(Anchor::Joined { at, max }) => (4, [Some(at.group), Some(at.frame), Some(millis(max))]),
-		Some(Anchor::Absolute(position)) if position.frame != 0 => {
-			(2, [Some(position.group), Some(position.frame), None])
-		}
-		Some(Anchor::Absolute(position)) if end => (
-			1,
-			[
-				Some(position.group.checked_sub(1).ok_or(EncodeError::InvalidState)?),
-				None,
-				None,
-			],
-		),
-		Some(Anchor::Absolute(position)) => (1, [Some(position.group), None, None]),
 	})
+}
+
+/// A lite-07 age limit in whole milliseconds, rounded up, plus one so zero says no limit.
+fn wire_millis(limit: Option<std::time::Duration>) -> u64 {
+	limit.map_or(0, |limit| crate::track::live_millis(limit).saturating_add(1))
 }
 
 /// Step over the retired `Ordered` byte on a version whose layout still has it.
@@ -793,8 +931,12 @@ impl<'a> Message<'a> for SubscribeUpdate {
 			_ => {}
 		}
 
-		let priority = super::priority::from_wire(r.u8()?);
-		let order = decode_order(r, version)?;
+		// Lite-07 carries a priority and order per range, which the publisher reads off the
+		// live ranges once it applies the edit.
+		let (priority, order) = match version.has_ranges() {
+			true => (0, Order::Descending),
+			false => (super::priority::from_wire(r.u8()?), decode_order(r, version)?),
+		};
 		let max_delay = decode_max_delay(r, version)?;
 		let ranges = match version.has_ranges() {
 			true => {
@@ -806,11 +948,14 @@ impl<'a> Message<'a> for SubscribeUpdate {
 				let add = decode_range_list(r)?;
 				let mut retune = Vec::new();
 				for _ in 0..r.varint()? {
-					retune.push((r.varint()?, r.varint_opt()?.map(std::time::Duration::from_millis)));
+					let id = r.varint()?;
+					let policy = decode_policy(r)?;
+					let max = r.varint_opt()?.map(std::time::Duration::from_millis);
+					retune.push((id, Retune { policy, max }));
 				}
 				RangeEdit::Edit { remove, add, retune }
 			}
-			false => RangeEdit::Replace(decode_ranges(r, version)?),
+			false => RangeEdit::Replace(stamped(decode_ranges(r, version)?, Policy { priority, order })),
 		};
 
 		let wanted_group = match version.has_refresh() {
@@ -835,8 +980,10 @@ impl<'a> Message<'a> for SubscribeUpdate {
 			_ => {}
 		}
 
-		w.u8(super::priority::to_wire(self.priority));
-		encode_order(w, version, self.order)?;
+		if !version.has_ranges() {
+			w.u8(super::priority::to_wire(self.priority));
+			encode_order(w, version, self.order)?;
+		}
 		encode_max_delay(w, version, self.max_delay)?;
 		match (&self.ranges, version.has_ranges()) {
 			(RangeEdit::Edit { remove, add, retune }, true) => {
@@ -846,9 +993,10 @@ impl<'a> Message<'a> for SubscribeUpdate {
 				}
 				encode_range_list(w, add)?;
 				w.varint(retune.len() as u64)?;
-				for (id, max) in retune {
+				for (id, retune) in retune {
 					w.varint(*id)?;
-					w.varint_opt(max.map(crate::track::live_millis))?;
+					encode_policy(w, retune.policy)?;
+					w.varint_opt(retune.max.map(crate::track::live_millis))?;
 				}
 			}
 			(RangeEdit::Replace(ranges), false) => encode_ranges(w, version, ranges)?,
@@ -868,12 +1016,12 @@ pub enum RangeEdit {
 	/// Before lite-07: the whole list, replacing the live one.
 	Replace(Vec<Range>),
 	/// Lite-07: retire the ranges with these Range IDs, then add these, each taking the next
-	/// Range ID, then give each live join named in `retune` that max age in place, keeping
-	/// where it was placed.
+	/// Range ID, then give each live range named in `retune` that priority and order, and a
+	/// live join that max age, in place, keeping where it was placed.
 	Edit {
 		remove: Vec<u64>,
 		add: Vec<Range>,
-		retune: Vec<(u64, Option<std::time::Duration>)>,
+		retune: Vec<(u64, Retune)>,
 	},
 }
 
@@ -1037,17 +1185,19 @@ impl LiveRanges {
 				}
 				// Retuned before the adds, so a retune names a range live before this edit.
 				let mut retuned: Vec<(u64, Range)> = Vec::with_capacity(retune.len().min(self.live.len()));
-				for (id, max) in retune {
-					// Each live join once: one retuned twice in an edit says nothing a single one doesn't.
+				for (id, retune) in retune {
+					// Each range once: one retuned twice in an edit says nothing a single one doesn't.
 					if retuned.iter().any(|(tuned, _)| *tuned == id) {
 						return Err(DecodeError::InvalidValue);
 					}
 					let mut range = self.remove(id).ok_or(DecodeError::InvalidValue)?;
-					let Some(Anchor::Live { max: live, .. } | Anchor::Joined { max: live, .. }) = &mut range.start
-					else {
-						return Err(DecodeError::InvalidValue);
-					};
-					*live = max;
+					match &mut range.start {
+						Some(Anchor::Live { max: live, .. } | Anchor::Joined { max: live, .. }) => *live = retune.max,
+						// Only a live join has a max age to change.
+						_ if retune.max.is_some() => return Err(DecodeError::InvalidValue),
+						_ => {}
+					}
+					range = range.with_policy(retune.policy);
 					self.insert(id, range);
 					retuned.push((id, range));
 				}
@@ -1140,24 +1290,26 @@ impl LiveRanges {
 			})
 			.copied()
 			.collect();
-		// A live join wanted again under another max age, its placement kept.
+		// A range wanted again under another priority or order, or a live join under another
+		// max age, its placement kept.
 		let mut retune = Vec::new();
 		remove.retain(|&id| {
 			let key = key_of(id);
 			let live = self.live[&id];
-			let found = added.iter().enumerate().find_map(|(index, (wanted_key, range))| {
-				let max = match (live.start, range.start) {
-					(Some(Anchor::Live { min, .. }), Some(Anchor::Live { min: wanted, max })) if wanted == min => max,
-					(Some(Anchor::Joined { at, .. }), Some(Anchor::Joined { at: wanted, max })) if wanted == at => max,
-					_ => return None,
-				};
-				(*wanted_key == key && range.end == live.end).then_some((index, max))
-			});
-			let Some((index, max)) = found else {
+			let found = (added.iter()).position(|(wanted_key, range)| *wanted_key == key && live.retunes(range));
+			let Some(index) = found else {
 				return true;
 			};
 			let (_, range) = added.remove(index);
-			retune.push((id, range, max));
+			let max = range.max().flatten();
+			retune.push((
+				id,
+				range,
+				Retune {
+					policy: range.policy(),
+					max,
+				},
+			));
 			false
 		});
 		let add: Vec<Range> = added.iter().map(|(_, range)| *range).collect();
@@ -1201,11 +1353,19 @@ pub struct SubscribeDrop {
 	/// Why the groups were given up: a stream error code on lite-07 and later, or an
 	/// application-specific code before, where 0 means simply unavailable.
 	pub error: u64,
+
+	/// Lite-07 with `OLD`: the `Max Age` the groups were judged stale under, or `None` for the
+	/// publisher's own, which settles every reader. Ignored for any other drop.
+	pub max_age: Option<std::time::Duration>,
 }
 
 #[cfg(feature = "async")]
 impl SubscribeDrop {
 	/// Name `groups` given up with `err`, as `version` carries it.
+	///
+	/// An `OLD` drop named here depends on no reader's `Max Age`, so it settles every reader as
+	/// the publisher's own does. [`Self::stale`] names the one a staleness verdict was judged
+	/// under.
 	pub fn new(groups: std::ops::Range<u64>, err: &StreamError, version: Version) -> Self {
 		Self {
 			groups,
@@ -1213,6 +1373,39 @@ impl SubscribeDrop {
 			error: match version.has_drop_code() {
 				true => version.encode_stream_code(err).into(),
 				false => 0,
+			},
+			max_age: None,
+		}
+	}
+
+	/// Name `groups` judged stale under `max_age`, `None` for the publisher's own.
+	pub fn stale(groups: std::ops::Range<u64>, max_age: Option<std::time::Duration>, version: Version) -> Self {
+		Self {
+			max_age,
+			..Self::new(groups, &StreamError::Old, version)
+		}
+	}
+
+	/// Name `groups` given up as `hole`: lite-07 skips what was never produced with `SKIP`,
+	/// and earlier versions drop it as not found. A stale verdict names the budget it was
+	/// judged under, no limit being the publisher's own max age; an `OLD` drop with no verdict
+	/// of its own, such as one whose upstream stream was reset as old, names `unjudged`.
+	pub(crate) fn given_up(
+		groups: std::ops::Range<u64>,
+		hole: &crate::track::Hole,
+		unjudged: Option<std::time::Duration>,
+		version: Version,
+	) -> Self {
+		use crate::track::Hole;
+		match hole {
+			Hole::Skip if version.has_skip() => Self::new(groups, &StreamError::Skip, version),
+			hole => match hole.stale_budget() {
+				Some(budget) => Self::stale(groups, crate::track::max_of(budget), version),
+				// The max age goes out only with an OLD code.
+				None => Self {
+					max_age: unjudged,
+					..Self::new(groups, &hole.error(), version)
+				},
 			},
 		}
 	}
@@ -1268,7 +1461,11 @@ impl<'a> Message<'a> for SubscribeDrop {
 
 		let groups = decode_groups(r, version)?;
 		let error = r.varint()?;
-		Ok(Self { groups, error })
+		let max_age = match is_stale_code(version, error) {
+			true => r.varint_opt()?.map(std::time::Duration::from_millis),
+			false => None,
+		};
+		Ok(Self { groups, error, max_age })
 	}
 
 	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
@@ -1281,9 +1478,18 @@ impl<'a> Message<'a> for SubscribeDrop {
 
 		encode_groups(w, &self.groups, version)?;
 		w.varint(self.error)?;
+		if is_stale_code(version, self.error) {
+			w.varint(wire_millis(self.max_age))?;
+		}
 
 		Ok(())
 	}
+}
+
+/// Whether a SUBSCRIBE_DROP with Error Code `error` carries the `Max Age` it was judged
+/// under: an `OLD` drop on lite-07 and later.
+fn is_stale_code(version: Version, error: u64) -> bool {
+	version.has_judged_drop() && error == u64::from(StreamError::Old.to_code())
 }
 
 /// A response message on the subscribe stream, prefixed with a type discriminator
@@ -1388,6 +1594,7 @@ mod test {
 				let msg = SubscribeDrop {
 					groups: groups.clone(),
 					error: 0,
+					max_age: None,
 				};
 				let data = msg.encode_bytes(version).unwrap();
 				assert_eq!(SubscribeDrop::decode_slice(&data, version).unwrap().0.groups, groups);
@@ -1405,6 +1612,7 @@ mod test {
 			let msg = SubscribeDrop {
 				groups: groups.clone(),
 				error: skip,
+				max_age: None,
 			};
 			let data = msg.encode_bytes(Version::Lite07).unwrap();
 			let decoded = SubscribeDrop::decode_slice(&data, Version::Lite07).unwrap().0;
@@ -1422,6 +1630,7 @@ mod test {
 			SubscribeDrop {
 				groups: 3..3,
 				error: skip,
+				max_age: None,
 			}
 			.encode_bytes(Version::Lite07)
 			.is_err()
@@ -1430,6 +1639,7 @@ mod test {
 			let reversed = SubscribeDrop {
 				groups: std::ops::Range { start: 3, end: 1 },
 				error: 0,
+				max_age: None,
 			};
 			assert!(reversed.encode_bytes(version).is_err());
 		}
@@ -1556,7 +1766,11 @@ mod test {
 
 	#[test]
 	fn subscribe_drop_is_restored_on_lite07() {
-		let resp = SubscribeResponse::Drop(SubscribeDrop { groups: 1..4, error: 7 });
+		let resp = SubscribeResponse::Drop(SubscribeDrop {
+			groups: 1..4,
+			error: 7,
+			max_age: None,
+		});
 		let mut buf = Vec::new();
 		resp.encode(&mut Encoder::new(&mut buf, Version::Lite07.into()), Version::Lite07)
 			.unwrap();
@@ -1572,6 +1786,35 @@ mod test {
 		}
 	}
 
+	/// A lite-07 OLD drop carries the max age it was judged under, in milliseconds plus one, so
+	/// zero names the publisher's own. No other drop, and no earlier version, carries one.
+	#[cfg(feature = "async")]
+	#[test]
+	fn a_lite07_old_drop_carries_its_judged_max_age() {
+		let old = u64::from(StreamError::Old.to_code());
+		for (max_age, wire) in [
+			(None, 0u8),
+			(Some(std::time::Duration::ZERO), 1),
+			(Some(std::time::Duration::from_millis(9)), 10),
+		] {
+			let msg = SubscribeDrop::stale(1..4, max_age, Version::Lite07);
+			let buf = msg.encode_bytes(Version::Lite07).unwrap();
+			assert_eq!(buf.as_ref(), [4, 1, 4, old as u8, wire]);
+			let decoded = SubscribeDrop::decode_slice(&buf, Version::Lite07).unwrap().0;
+			assert_eq!(decoded, msg);
+		}
+		// A drop depending on no budget settles every reader.
+		assert_eq!(
+			SubscribeDrop::new(1..4, &StreamError::Old, Version::Lite07).max_age,
+			None
+		);
+		let skip = SubscribeDrop::new(1..4, &StreamError::Skip, Version::Lite07);
+		assert_eq!(skip.encode_bytes(Version::Lite07).unwrap().as_ref(), [3, 1, 4, 0x3a]);
+		let lite06 = SubscribeDrop::stale(1..4, Some(std::time::Duration::from_millis(9)), Version::Lite06);
+		let buf = lite06.encode_bytes(Version::Lite06).unwrap();
+		assert_eq!(buf.as_ref(), [3, 1, 3, 0]);
+	}
+
 	/// Lite-07 carries skips in SUBSCRIBE_DROP with error code SKIP (0x3a); type 3 is unknown.
 	#[test]
 	fn subscribe_drop_skip_and_type_3_unknown() {
@@ -1579,6 +1822,7 @@ mod test {
 		let resp = SubscribeResponse::Drop(SubscribeDrop {
 			groups: 1..4,
 			error: skip,
+			max_age: None,
 		});
 		let buf = resp.encode_bytes(Version::Lite07).unwrap();
 		assert_eq!(buf.as_ref(), [2, 3, 1, 4, 0x3a]);
@@ -1599,7 +1843,11 @@ mod test {
 
 	#[test]
 	fn subscribe_drop_is_type_2_on_lite05() {
-		let resp = SubscribeResponse::Drop(SubscribeDrop { groups: 1..4, error: 0 });
+		let resp = SubscribeResponse::Drop(SubscribeDrop {
+			groups: 1..4,
+			error: 0,
+			max_age: None,
+		});
 		let mut buf = Vec::new();
 		resp.encode(&mut Encoder::new(&mut buf, Version::Lite05.into()), Version::Lite05)
 			.unwrap();
@@ -1615,7 +1863,11 @@ mod test {
 
 	#[test]
 	fn subscribe_drop_is_type_1_on_lite04() {
-		let resp = SubscribeResponse::Drop(SubscribeDrop { groups: 1..4, error: 0 });
+		let resp = SubscribeResponse::Drop(SubscribeDrop {
+			groups: 1..4,
+			error: 0,
+			max_age: None,
+		});
 		let mut buf = Vec::new();
 		resp.encode(&mut Encoder::new(&mut buf, Version::Lite04.into()), Version::Lite04)
 			.unwrap();
@@ -1631,7 +1883,7 @@ mod test {
 	fn subscribe_sample() -> Subscribe<'static> {
 		Subscribe {
 			order: crate::track::Order::Descending,
-			instance: None,
+			identity: None,
 			node: None,
 			id: 1,
 			broadcast: Path::from_static("room"),
@@ -1642,7 +1894,9 @@ mod test {
 			ranges: vec![Range {
 				start: absolute(7, 0),
 				end: absolute(10, 0),
+				..Range::OPEN
 			}],
+			meta: false,
 		}
 	}
 
@@ -1653,6 +1907,7 @@ mod test {
 			ranges: vec![Range {
 				start: absolute(7, 4),
 				end: absolute(9, 3),
+				..Range::OPEN
 			}],
 			..subscribe_sample()
 		}
@@ -1665,6 +1920,15 @@ mod test {
 		crate::coding::decode_from(&mut buf.as_slice(), version, Subscribe::decode_msg)
 			.unwrap()
 			.into_owned()
+	}
+
+	/// `ranges` as a wire before lite-07 decodes them: at `msg`'s one priority and order.
+	fn legacy(msg: &Subscribe<'_>, ranges: impl IntoIterator<Item = Range>) -> Vec<Range> {
+		let policy = Policy {
+			priority: msg.priority,
+			order: msg.order,
+		};
+		ranges.into_iter().map(|range| range.with_policy(policy)).collect()
 	}
 
 	fn encode(msg: &Subscribe<'_>, version: Version) -> Result<Vec<u8>, EncodeError> {
@@ -1697,7 +1961,10 @@ mod test {
 	#[test]
 	fn subscribe_frame_bounds_roundtrip() {
 		let msg = framed_sample();
-		assert_eq!(roundtrip(&msg, Version::Lite06).ranges, msg.ranges);
+		assert_eq!(
+			roundtrip(&msg, Version::Lite06).ranges,
+			legacy(&msg, msg.ranges.clone())
+		);
 	}
 
 	/// The whole-group defaults are what a version without the fields decodes to, so
@@ -1709,6 +1976,7 @@ mod test {
 		msg.ranges = vec![Range {
 			start: None,
 			end: absolute(10, 0),
+			..Range::OPEN
 		}];
 
 		let lite05 = encode(&msg, Version::Lite05).unwrap();
@@ -1733,7 +2001,7 @@ mod test {
 			Subscribe::decode_msg(r, v)
 		})
 		.unwrap();
-		assert_eq!(got.ranges, msg.ranges);
+		assert_eq!(got.ranges, legacy(&msg, msg.ranges.clone()));
 	}
 
 	/// Lite06 carries the raw floor; pre-06 wires encode the key + 1 with 0 meaning
@@ -1745,12 +2013,19 @@ mod test {
 		msg.ranges = vec![Range {
 			start: absolute(7, 0),
 			end: None,
+			..Range::OPEN
 		}];
 
 		let lite05 = encode(&msg, Version::Lite05).unwrap();
 		let lite06 = encode(&msg, Version::Lite06).unwrap();
-		assert_eq!(roundtrip(&msg, Version::Lite05).ranges, msg.ranges);
-		assert_eq!(roundtrip(&msg, Version::Lite06).ranges, msg.ranges);
+		assert_eq!(
+			roundtrip(&msg, Version::Lite05).ranges,
+			legacy(&msg, msg.ranges.clone())
+		);
+		assert_eq!(
+			roundtrip(&msg, Version::Lite06).ranges,
+			legacy(&msg, msg.ranges.clone())
+		);
 		// The raw byte differs: 7 on the wire, not 7 + 1.
 		assert_ne!(lite05, lite06);
 
@@ -1765,16 +2040,19 @@ mod test {
 			Subscribe::decode_msg(r, v)
 		})
 		.unwrap();
-		assert_eq!(got.ranges, [Range::OPEN]);
+		assert_eq!(got.ranges, legacy(&msg, [Range::OPEN]));
 
 		// On the pre-06 wire an explicit group 0 is key + 1, distinct from an
 		// absent start (the latest group).
 		let explicit = encode(&msg, Version::Lite05).unwrap();
-		assert_eq!(roundtrip(&msg, Version::Lite05).ranges, msg.ranges);
+		assert_eq!(
+			roundtrip(&msg, Version::Lite05).ranges,
+			legacy(&msg, msg.ranges.clone())
+		);
 		msg.ranges = vec![Range::OPEN];
 		let latest = encode(&msg, Version::Lite05).unwrap();
 		assert_ne!(explicit, latest);
-		assert_eq!(roundtrip(&msg, Version::Lite05).ranges, [Range::OPEN]);
+		assert_eq!(roundtrip(&msg, Version::Lite05).ranges, legacy(&msg, [Range::OPEN]));
 		assert_eq!(encode(&msg, Version::Lite06).unwrap(), absent);
 	}
 
@@ -1784,7 +2062,10 @@ mod test {
 	fn frame_start_may_qualify_group_zero_on_lite06() {
 		let mut msg = framed_sample();
 		msg.ranges[0].start = absolute(0, 4);
-		assert_eq!(roundtrip(&msg, Version::Lite06).ranges, msg.ranges);
+		assert_eq!(
+			roundtrip(&msg, Version::Lite06).ranges,
+			legacy(&msg, msg.ranges.clone())
+		);
 	}
 
 	/// Silently widening to the whole group would deliver frames the caller excluded.
@@ -1824,14 +2105,17 @@ mod test {
 			Range {
 				start: None,
 				end: Some(Anchor::Time(2)),
+				..Range::OPEN
 			},
 			Range {
 				start: Some(Anchor::Time(1_500)),
 				end: Some(Anchor::Time(3_500)),
+				..Range::OPEN
 			},
 			Range {
 				start: Some(Anchor::Time(0)),
 				end: Some(Anchor::Time(u64::MAX)),
+				..Range::OPEN
 			},
 		];
 		assert_eq!(roundtrip(&msg, Version::Lite07).ranges, msg.ranges);
@@ -1854,65 +2138,75 @@ mod test {
 		assert_eq!(resolved, msg.ranges);
 	}
 
-	/// Lite-07 has no absolute anchor: a group's position goes out as its start's time, an
-	/// exclusive end as the inclusive time before it, so the publisher reads the same groups.
+	/// Lite-07 carries `Anchor::Absolute` as Position (type 2), allowing frame 0 and exact
+	/// group 0 without underflow (separate from `Anchor::Time`, type 1).
 	#[test]
-	fn lite07_sends_an_absolute_anchor_as_a_time() {
+	fn lite07_roundtrips_position_at_frame_zero() {
 		let mut msg = subscribe_sample();
 		msg.ranges = vec![Range {
 			start: absolute(7, 0),
 			end: absolute(10, 0),
+			..Range::OPEN
 		}];
-		assert_eq!(
-			roundtrip(&msg, Version::Lite07).ranges,
-			[Range {
-				start: Some(Anchor::Time(7)),
-				end: Some(Anchor::Time(9)),
-			}]
-		);
-		// Nothing comes before group 0, so an end there is refused, as on the older wires.
-		msg.ranges[0] = Range {
+		assert_eq!(roundtrip(&msg, Version::Lite07).ranges, msg.ranges);
+		let wire = encode(&msg, Version::Lite07).unwrap();
+		// The count, priority 0 and descending, then type 2, group 7, frame 0, then type 2,
+		// group 10, frame 0, then a payload `Meta`.
+		assert!(wire.ends_with(&[1, 0x80, 0, 2, 7, 0, 2, 10, 0, 0]), "{wire:?}");
+
+		// Group 0 works cleanly without underflow: [Position(0, 0), Position(1, 0)) and
+		// even an empty [None, Position(0, 0)).
+		msg.ranges = vec![Range {
+			start: absolute(0, 0),
+			end: absolute(1, 0),
+			..Range::OPEN
+		}];
+		assert_eq!(roundtrip(&msg, Version::Lite07).ranges, msg.ranges);
+		msg.ranges = vec![Range {
 			start: None,
 			end: absolute(0, 0),
-		};
-		assert!(matches!(encode(&msg, Version::Lite07), Err(EncodeError::InvalidState)));
+			..Range::OPEN
+		}];
+		assert_eq!(roundtrip(&msg, Version::Lite07).ranges, msg.ranges);
 	}
 
-	/// A lite-07 start may fall partway through a group, as its Position type: the group's
-	/// start, then the frame, and so may an end, which stops before that frame. A Position at
-	/// frame 0, which a Time says, is refused.
+	/// A lite-07 start or end may be a Position (type 2), at frame 0 or partway through a group.
 	#[test]
 	fn lite07_starts_and_ends_partway_through_a_group() {
 		let mut msg = framed_sample();
 		assert_eq!(roundtrip(&msg, Version::Lite07).ranges, msg.ranges);
 		let framed = encode(&msg, Version::Lite07).unwrap();
-		// Type 2, start 7, frame 4, then type 2, start 9, frame 3, which it stops before.
-		assert!(framed.ends_with(&[1, 2, 7, 4, 2, 9, 3]), "{framed:?}");
-		assert_eq!(range_size(&msg.ranges[0], Version::Lite07.into()), Some(6));
+		// The policy, then type 2, start 7, frame 4, then type 2, start 9, frame 3, which it
+		// stops before, then a payload `Meta`.
+		assert!(framed.ends_with(&[1, 0x80, 0, 2, 7, 4, 2, 9, 3, 0]), "{framed:?}");
+		assert_eq!(range_size(&msg.ranges[0], Version::Lite07.into()), Some(8));
 		msg.ranges = vec![Range {
 			start: absolute(7, 4),
 			end: None,
+			..Range::OPEN
 		}];
 		assert_eq!(roundtrip(&msg, Version::Lite07).ranges, msg.ranges);
 		let position = encode(&msg, Version::Lite07).unwrap();
-		// Type 2, start 7, frame 4, then no end.
-		assert!(position.ends_with(&[1, 2, 7, 4, 0]), "{position:?}");
+		// The policy, then type 2, start 7, frame 4, then no end, then a payload `Meta`.
+		assert!(position.ends_with(&[1, 0x80, 0, 2, 7, 4, 0, 0]), "{position:?}");
 		assert_eq!(
 			range_size(&msg.ranges[0], Version::Lite07.into()),
-			Some(4),
+			Some(6),
 			"the size a range takes counts both fields"
 		);
 
 		let decode = |tail: &[u8]| {
 			let mut wire = position.clone();
-			wire.truncate(position.len() - 5);
+			wire.truncate(position.len() - 8);
+			wire.extend_from_slice(&[1, 0x80, 0]);
 			wire.extend_from_slice(tail);
+			wire.push(0);
 			crate::coding::decode_from(&mut wire.as_slice(), Version::Lite07, Subscribe::decode_msg).map(|_| ())
 		};
-		assert!(decode(&[1, 2, 7, 4, 0]).is_ok());
-		assert!(matches!(decode(&[1, 2, 7, 0, 0]), Err(DecodeError::InvalidValue)));
-		assert!(decode(&[1, 1, 7, 2, 9, 4]).is_ok());
-		assert!(matches!(decode(&[1, 1, 7, 2, 9, 0]), Err(DecodeError::InvalidValue)));
+		assert!(decode(&[2, 7, 4, 0]).is_ok());
+		assert!(decode(&[2, 7, 0, 0]).is_ok());
+		assert!(decode(&[1, 7, 2, 9, 4]).is_ok());
+		assert!(decode(&[1, 7, 2, 9, 0]).is_ok());
 	}
 
 	/// An update sends only the ranges that changed, and the publisher resolves the same list,
@@ -1924,14 +2218,17 @@ mod test {
 			Range {
 				start: Some(Anchor::Time(1)),
 				end: Some(Anchor::Time(4)),
+				..Range::OPEN
 			},
 			Range {
 				start: Some(Anchor::Time(3)),
 				end: None,
+				..Range::OPEN
 			},
 			Range {
 				start: Some(Anchor::Time(9_000)),
 				end: None,
+				..Range::OPEN
 			},
 		);
 		let mut sent = LiveRanges::new(version, &[a, b]);
@@ -1994,6 +2291,7 @@ mod test {
 		let one = Range {
 			start: absolute(1 << 40, 1 << 40),
 			end: absolute(1 << 41, 1 << 40),
+			..Range::OPEN
 		};
 		// Each update fits in a message, but together they would not fit in a SUBSCRIBE.
 		let mut refused = false;
@@ -2014,6 +2312,7 @@ mod test {
 		let range = |group| Range {
 			start: absolute(group, 0),
 			end: None,
+			..Range::OPEN
 		};
 		let first = live
 			.apply(RangeEdit::Edit {
@@ -2056,6 +2355,7 @@ mod test {
 			.map(|group| Range {
 				start: absolute(group << 20, 0),
 				end: absolute((group << 20) + 1, 0),
+				..Range::OPEN
 			})
 			.collect();
 		assert!(matches!(live.edit(&wide), Err(EncodeError::TooLarge)));
@@ -2082,9 +2382,9 @@ mod test {
 
 		msg.ranges = vec![Range::OPEN];
 		let mut buf = encode(&msg, version).unwrap();
-		// The list is last: a count of one, then two anchors of type 0.
-		let at = buf.len() - 3;
-		assert_eq!(&buf[at..], [1, 0, 0]);
+		// The list is last before `Meta`: a count of one, the policy, then two anchors of type 0.
+		let at = buf.len() - 6;
+		assert_eq!(&buf[at..], [1, 0x80, 0, 0, 0, 0]);
 		buf[at] = 0;
 		buf.truncate(at + 1);
 		assert!(matches!(
@@ -2095,8 +2395,9 @@ mod test {
 		// Type 2 was a relative anchor before lite-07 dropped it, and is a Position now, a start
 		// or an end; type 3 is Live and type 4 Joined, each a start only; type 5 is assigned to
 		// nothing, as a start or an end. Each closes the session with a PROTOCOL_VIOLATION.
-		let starts = [5].map(|kind| (2, kind));
-		let ends = [3, 4, 5].map(|kind| (1, kind));
+		// Each anchor's type counts back from the end, past the trailing `Meta`.
+		let starts = [5].map(|kind| (3, kind));
+		let ends = [3, 4, 5].map(|kind| (2, kind));
 		for (back, kind) in starts.into_iter().chain(ends) {
 			let mut buf = encode(&msg, version).unwrap();
 			let at = buf.len() - back;
@@ -2105,6 +2406,25 @@ mod test {
 			assert!(matches!(err, DecodeError::InvalidValue), "{back} {kind}");
 			let session = crate::SessionError::from(&crate::Error::Decode(err));
 			assert!(matches!(session, crate::SessionError::ProtocolViolation));
+		}
+	}
+
+	/// Lite-07's trailing `Meta` byte roundtrips, any value but 0 or 1 is a PROTOCOL_VIOLATION,
+	/// and an older wire, which has none, refuses to carry a metadata subscription.
+	#[test]
+	fn meta_is_lite07s_trailing_byte() {
+		let mut msg = subscribe_sample();
+		msg.meta = true;
+		assert!(roundtrip(&msg, Version::Lite07).meta);
+		let mut buf = encode(&msg, Version::Lite07).unwrap();
+		assert_eq!(buf.last(), Some(&1));
+		*buf.last_mut().unwrap() = 2;
+		let err = crate::coding::decode_from(&mut buf.as_slice(), Version::Lite07, Subscribe::decode_msg).unwrap_err();
+		assert!(matches!(err, DecodeError::InvalidValue));
+		let session = crate::SessionError::from(&crate::Error::Decode(err));
+		assert!(matches!(session, crate::SessionError::ProtocolViolation));
+		for version in [Version::Lite05, Version::Lite06] {
+			assert!(matches!(encode(&msg, version), Err(EncodeError::Version)), "{version}");
 		}
 	}
 
@@ -2117,10 +2437,12 @@ mod test {
 			vec![Range {
 				start: Some(Anchor::Time(1_500)),
 				end: None,
+				..Range::OPEN
 			}],
 			vec![Range {
 				start: None,
 				end: Some(Anchor::Time(1)),
+				..Range::OPEN
 			}],
 		];
 		for version in [Version::Lite03, Version::Lite05, Version::Lite06] {
@@ -2211,6 +2533,7 @@ mod test {
 				max,
 			}),
 			end: None,
+			..Range::OPEN
 		};
 		for (max, wire) in [
 			(None, None),
@@ -2236,6 +2559,7 @@ mod test {
 				max,
 			}),
 			end: Some(Anchor::Time(9_000)),
+			..Range::OPEN
 		};
 		for (range, wire) in [
 			(joined(1_500, 0, None), joined(1_500, 0, None)),
@@ -2251,24 +2575,26 @@ mod test {
 			assert_eq!(roundtrip(&msg, Version::Lite07).ranges, vec![wire], "{range:?}");
 		}
 
-		// The count, the type, group, frame, and max age plus one, then the end's type and time,
-		// 251 and 9000 each in two bytes.
+		// The count, the policy, the type, group, frame, and max age plus one, then the end's
+		// type and time, 251 and 9000 each in two bytes, then a payload `Meta`.
 		let mut msg = subscribe_sample();
 		msg.ranges = vec![joined(5, 0, Some(ms(250)))];
 		let buf = encode(&msg, Version::Lite07).unwrap();
-		let tail = [1, 4, 5, 0, 0x80, 251, 1, 0xa3, 0x28];
+		let tail = [1, 0x80, 0, 4, 5, 0, 0x80, 251, 1, 0xa3, 0x28, 0];
 		assert_eq!(&buf[buf.len() - tail.len()..], tail);
 
 		// An end can't be a join, placed or not.
 		msg.ranges = vec![Range {
 			start: None,
 			end: joined(5, 0, None).start,
+			..Range::OPEN
 		}];
 		assert!(matches!(encode(&msg, Version::Lite07), Err(EncodeError::InvalidState)));
 
 		msg.ranges = vec![Range {
 			start: joined(5, 1, None).start,
 			end: None,
+			..Range::OPEN
 		}];
 		for version in [Version::Lite03, Version::Lite05, Version::Lite06] {
 			assert!(matches!(encode(&msg, version), Err(EncodeError::Version)), "{version}");
@@ -2287,6 +2613,7 @@ mod test {
 				max,
 			}),
 			end: None,
+			..Range::OPEN
 		};
 		let mut sent = LiveRanges::new(version, &[joined(5, Some(ms(500)))]);
 		let mut live_side = LiveRanges::new(version, &[joined(5, Some(ms(500)))]);
@@ -2296,7 +2623,7 @@ mod test {
 			RangeEdit::Edit {
 				remove: vec![],
 				add: vec![],
-				retune: vec![(0, None)],
+				retune: vec![(0, Retune::max(None))],
 			}
 		);
 		live_side.apply(edit).unwrap();
@@ -2326,10 +2653,12 @@ mod test {
 				max,
 			}),
 			end: None,
+			..Range::OPEN
 		};
 		let time = Range {
 			start: Some(Anchor::Time(5)),
 			end: None,
+			..Range::OPEN
 		};
 		let mut sent = LiveRanges::new(version, &[live(100, Some(ms(500))), time]);
 		let mut live_side = LiveRanges::new(version, &[live(100, Some(ms(500))), time]);
@@ -2340,7 +2669,7 @@ mod test {
 			RangeEdit::Edit {
 				remove: vec![],
 				add: vec![],
-				retune: vec![(0, Some(ms(2000)))],
+				retune: vec![(0, Retune::max(Some(ms(2000))))],
 			}
 		);
 		let update = SubscribeUpdate {
@@ -2379,16 +2708,27 @@ mod test {
 			add: vec![],
 			retune,
 		};
+		let max = |max| Retune::max(max);
 		assert!(
-			live_side.clone().apply(retune(vec![(1, None)])).is_err(),
-			"a time start"
+			live_side.clone().apply(retune(vec![(1, max(Some(ms(5))))])).is_err(),
+			"a time start has no max age"
 		);
-		assert!(live_side.clone().apply(retune(vec![(0, None)])).is_err(), "retired");
 		assert!(
-			live_side.clone().apply(retune(vec![(2, None), (2, None)])).is_err(),
+			live_side.clone().apply(retune(vec![(1, max(None))])).is_ok(),
+			"but takes a new policy"
+		);
+		assert!(
+			live_side.clone().apply(retune(vec![(0, max(None))])).is_err(),
+			"retired"
+		);
+		assert!(
+			live_side
+				.clone()
+				.apply(retune(vec![(2, max(None)), (2, max(None))]))
+				.is_err(),
 			"twice"
 		);
-		assert!(live_side.apply(retune(vec![(2, None)])).is_ok());
+		assert!(live_side.apply(retune(vec![(2, max(None))])).is_ok());
 	}
 
 	/// Lite-07 carries a live join's lag as a start Anchor in whole milliseconds, rounded up,
@@ -2400,6 +2740,7 @@ mod test {
 		let live = |min| Range {
 			start: Some(Anchor::Live { min, max: None }),
 			end: Some(Anchor::Time(9)),
+			..Range::OPEN
 		};
 		for (min, wire) in [
 			(ms(0), ms(0)),
@@ -2438,8 +2779,9 @@ mod test {
 				max: None,
 			}),
 			end: None,
+			..Range::OPEN
 		}];
-		assert_eq!(roundtrip(&msg, Version::Lite06).ranges, vec![Range::OPEN]);
+		assert_eq!(roundtrip(&msg, Version::Lite06).ranges, legacy(&msg, [Range::OPEN]));
 
 		// A live end is refused both ways.
 		msg.ranges = vec![Range {
@@ -2448,11 +2790,14 @@ mod test {
 				min: ms(250),
 				max: None,
 			}),
+			..Range::OPEN
 		}];
 		assert!(msg.encode_bytes(Version::Lite07).is_err());
 		let mut buf = Vec::new();
 		let mut w = Encoder::new(&mut buf, Version::Lite07.into());
 		w.varint(1).unwrap();
+		w.u8(0x80);
+		w.u8(0);
 		for value in [0, 3, 250] {
 			w.varint(value).unwrap();
 		}
@@ -2462,41 +2807,81 @@ mod test {
 		));
 	}
 
-	/// Lite-07 carries `Group Order` right after the priority, on SUBSCRIBE and
-	/// SUBSCRIBE_UPDATE alike, and refuses a value it does not define.
+	/// Lite-07 carries each range's `Priority` then `Group Order`, on a SUBSCRIBE's ranges and
+	/// a SUBSCRIBE_UPDATE's retunes alike, and refuses an order it does not define.
 	#[test]
-	fn group_order_roundtrips_on_lite07() {
+	fn range_policy_roundtrips_on_lite07() {
 		use crate::track::Order;
 
 		let version = Version::Lite07;
 		for order in [Order::Ascending, Order::Descending] {
+			let policy = Policy { priority: -3, order };
 			let mut msg = subscribe_sample();
-			msg.order = order;
-			assert_eq!(roundtrip(&msg, version).order, order);
+			msg.ranges = vec![Range::OPEN.with_policy(policy)];
+			let got = roundtrip(&msg, version);
+			assert_eq!(got.ranges[0].policy(), policy);
+			// The subscription as a whole runs at its one range's policy.
+			assert_eq!((got.priority, got.order), (policy.priority, policy.order));
 
 			let update = SubscribeUpdate {
 				wanted_group: None,
-				priority: 3,
-				max_delay: Some(std::time::Duration::from_millis(250)),
-				ranges: LiveRanges::new(version, &[Range::OPEN]).unchanged(),
-				order,
+				priority: 0,
+				max_delay: None,
+				ranges: RangeEdit::Edit {
+					remove: Vec::new(),
+					add: Vec::new(),
+					retune: vec![(0, Retune { policy, max: None })],
+				},
+				order: Order::Descending,
 			};
 			let mut buf = Vec::new();
 			update
 				.encode_msg(&mut Encoder::new(&mut buf, version.into()), version)
 				.unwrap();
-			// The priority, then the order.
-			assert_eq!(buf[1], u8::from(order == Order::Ascending));
+			// The retune ends the edit: its Range ID, priority, order, then no max age, then no
+			// wanted group.
+			let at = buf.len() - 5;
+			assert_eq!(
+				&buf[at..],
+				[
+					0,
+					super::super::priority::to_wire(-3),
+					u8::from(order == Order::Ascending),
+					0,
+					0
+				]
+			);
 			let got = crate::coding::decode_buf(&mut buf.as_slice(), version, |r, v| SubscribeUpdate::decode_msg(r, v))
 				.unwrap();
-			assert_eq!(got.order, order);
+			assert_eq!(got.ranges, update.ranges);
 
-			buf[1] = 2;
+			buf[at + 2] = 2;
 			assert!(matches!(
 				crate::coding::decode_buf(&mut buf.as_slice(), version, |r, v| SubscribeUpdate::decode_msg(r, v)),
 				Err(DecodeError::InvalidValue)
 			));
 		}
+
+		// Ranges at different policies: the subscription runs at the highest priority, newest
+		// first if any range there asks so.
+		let mut msg = subscribe_sample();
+		msg.ranges = vec![
+			Range::OPEN.with_policy(Policy {
+				priority: 1,
+				order: Order::Ascending,
+			}),
+			Range {
+				start: absolute(7, 0),
+				end: absolute(10, 0),
+				..Range::OPEN
+			}
+			.with_policy(Policy {
+				priority: 5,
+				order: Order::Ascending,
+			}),
+		];
+		let got = roundtrip(&msg, version);
+		assert_eq!((got.priority, got.order), (5, Order::Ascending));
 	}
 
 	/// No earlier wire has `Group Order`, so an ascending subscription falls back to
@@ -2510,6 +2895,7 @@ mod test {
 			msg.ranges = vec![Range {
 				start: absolute(7, 0),
 				end: absolute(10, 0),
+				..Range::OPEN
 			}];
 			let descending = encode(&msg, version).unwrap();
 			msg.order = Order::Ascending;

@@ -611,11 +611,19 @@ fn a_pipeline_description_names_the_track() {
 fn a_pipeline_description_configures_quic_timeouts() {
 	init();
 	let sink = gst::parse::launch(
-		"moqsink url=https://127.0.0.1:1 broadcast=test quic-idle-timeout=15000 quic-keep-alive=2000",
+		"moqsink url=https://127.0.0.1:1 broadcast=test quic-idle-timeout=15000 quic-ping-interval=2000",
 	)
 	.expect("parse the description");
 	assert_eq!(sink.property::<u64>("quic-idle-timeout"), 15_000);
-	assert_eq!(sink.property::<u64>("quic-keep-alive"), 2_000);
+	assert_eq!(sink.property::<u64>("quic-ping-interval"), 2_000);
+}
+
+#[test]
+fn a_pipeline_description_configures_the_cache_expiry() {
+	init();
+	let sink = gst::parse::launch("moqsink url=https://127.0.0.1:1 broadcast=test cache-expiry=3000")
+		.expect("parse the description");
+	assert_eq!(sink.property::<u64>("cache-expiry"), 3_000);
 }
 
 #[test]
@@ -1555,10 +1563,10 @@ fn a_failed_first_connect_errors_without_retrying() {
 fn parsed_connection_properties_are_shared_and_validated() {
 	init();
 	for factory in ["moqsink", "moqsrc"] {
-		let element = gst::parse::launch(&format!("{factory} url=https://127.0.0.1:1 broadcast=test connect-version=moq-lite-99 quic-idle-timeout=15000 quic-keep-alive=0"))
+		let element = gst::parse::launch(&format!("{factory} url=https://127.0.0.1:1 broadcast=test connect-version=moq-lite-99 quic-idle-timeout=15000 quic-ping-interval=0"))
 			.expect("parse the shared property syntax");
 		assert_eq!(element.property::<u64>("quic-idle-timeout"), 15_000);
-		assert_eq!(element.property::<u64>("quic-keep-alive"), 0);
+		assert_eq!(element.property::<u64>("quic-ping-interval"), 0);
 		assert_eq!(element.set_state(gst::State::Paused), Err(gst::StateChangeError));
 		element.set_state(gst::State::Null).unwrap();
 	}

@@ -9,7 +9,7 @@ use rangemap::{RangeMap, RangeSet};
 use super::cache;
 use super::delivered::Delivered;
 use super::skipped::Skipped;
-use super::subscription::{Cover, minus};
+use super::subscription::{Accounted, Cover, minus};
 use super::track::Hole;
 
 /// Heap a record keeps per run: its widest entry, doubled for half-full `BTreeMap` nodes as
@@ -128,6 +128,11 @@ impl Record {
 		key < self.floor || self.reported.contains_key(&key)
 	}
 
+	/// Whether `key` was folded into the settled prefix, so it stays told for good.
+	pub fn folded(&self, key: u64) -> bool {
+		key < self.floor
+	}
+
 	/// The parts of `range` the wire was told nothing of.
 	pub fn untold(&self, range: Range<u64>) -> RangeSet<u64> {
 		let range = range.start.max(self.floor)..range.end;
@@ -153,6 +158,16 @@ impl Record {
 	}
 }
 
+impl Accounted for Record {
+	fn first_gap(&self, range: &Range<u64>) -> Option<u64> {
+		let range = range.start.max(self.floor)..range.end;
+		if range.is_empty() {
+			return None;
+		}
+		self.reported.gaps(&range).next().map(|gap| gap.start)
+	}
+}
+
 /// Where a reader stands, which shapes what its record's fold settles.
 #[derive(Clone, Default)]
 pub(super) struct Standing {
@@ -160,6 +175,9 @@ pub(super) struct Standing {
 	pub from: u64,
 	/// The group this read hands out, which its publisher has yet to tell its wire of.
 	pub handed: Option<u64>,
+	/// A group handed out earlier that its publisher holds while it waits for stream credit,
+	/// and may still give back unread, which then takes back what it told its wire.
+	pub held: Option<u64>,
 	/// The groups the reader's ranges hold, once nothing in them is left to place: `None`
 	/// while a live join waits or a start is still being looked up, when no gap can be known
 	/// to lie outside them.
@@ -260,6 +278,10 @@ impl Record {
 		let moved = reader.ranges.is_some() && reader.ranges != self.retired;
 		if moved {
 			self.retired = reader.ranges.clone();
+			// What a fold counted as handed out before any range held it, the ranges now owe.
+			if let Some(ranges) = &reader.ranges {
+				self.delivered.reopen(ranges);
+			}
 		}
 		let bytes = (self.runs() + beside.runs()) * RUN_OVERHEAD;
 		let bill = match &mut self.bill {
@@ -409,7 +431,7 @@ impl Record {
 	/// Settle everything below `floor` for good.
 	fn raise(&mut self, floor: u64) {
 		self.floor = floor;
-		self.delivered.forget_below(floor);
+		self.delivered.settle_below(floor);
 		self.skipped.forget(0..floor);
 		self.written_off.remove(0..floor);
 		self.pending.remove(0..floor);
@@ -538,11 +560,14 @@ impl Record {
 				}
 			};
 			// The group this read hands out stays above: its publisher has yet to tell its wire
-			// of it, and would take one below the floor as told already.
-			let next = match reader.handed {
-				Some(handed) if end <= handed && handed < next => handed,
-				_ => next,
-			};
+			// of it, and would take one below the floor as told already. So does one it holds,
+			// whose report it may still take back.
+			let next = [reader.handed, reader.held]
+				.into_iter()
+				.flatten()
+				.filter(|key| end <= *key && *key < next)
+				.min()
+				.unwrap_or(next);
 			if next <= end {
 				break;
 			}

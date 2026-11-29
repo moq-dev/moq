@@ -37,7 +37,7 @@ pub use driver::{Connection, recv, send};
 pub use endpoint::Endpoint;
 /// The flow-control limits and bitrate caps a live connection can change; see
 /// [`Connection::set_limits`].
-pub use moq_quic::{Limits, LimitsError, Rate};
+pub use moq_quic::{KeepAlive, KeepAliveError, Limits, LimitsError, Rate};
 /// Stream identity, and the varint every QUIC code is.
 pub use moq_quic::{VarInt, stream};
 
@@ -82,9 +82,6 @@ pub enum Error {
 	/// A lease wanted more than the connection receive window can hold.
 	#[error("want exceeds the receive window")]
 	TooLarge,
-	/// This CPU lacks a feature that rind, MoQ's cryptography, requires.
-	#[error(transparent)]
-	UnsupportedCpu(#[from] moq_crypto::cpu::UnsupportedCpu),
 	/// The socket died underneath the connection.
 	#[error("socket error: {0}")]
 	Io(String),

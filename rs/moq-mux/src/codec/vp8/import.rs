@@ -82,6 +82,7 @@ impl Import {
 		let pts = self.track.timestamp(pts)?;
 		self.track.write(Frame {
 			timestamp: pts,
+			decode: None,
 			payload: frame.into_bytes(),
 			keyframe: header.keyframe,
 			duration: None,
@@ -109,17 +110,6 @@ impl Import {
 	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
 	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
-	}
-
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the importer back
-	/// unchanged when a reader does; see
-	/// [`Producer::abort_unwanted`](crate::container::Producer::abort_unwanted).
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the importer back to keep serving without allocating on an idle check"
-	)]
-	pub fn abort_unwanted(self, err: moq_net::Error) -> std::result::Result<(), Self> {
-		self.track.abort_unwanted(err).map_err(|track| Self { track, ..self })
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -217,7 +207,7 @@ mod tests {
 
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
+			crate::catalog::hang::Container::loc(crate::container::Kind::Data),
 		);
 		let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 			.await

@@ -4,10 +4,36 @@
 
 Work that follows the next breaking release and has someone waiting on it:
 release execution after the cut, quests a named consumer needs, including downstream deployments, and bug fixes in
-shipped code. Additive, API, and wire work mix here; the cut after m2's sorts
-them by kind into m1, m2, and m3.
+shipped code, plus every m0 to m2 quest that need not block the `0.22.0`
+cut, which ships later in a patch version. Additive, API, and wire work mix
+here; the cut after m2's sorts them by kind into m1, m2, and m3.
 
 ## Plan
+
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` full-codebase API audit): ✅ placed the audit's non-breaking bug and validation fixes ([api-audit-rust-and-ffi-fixes](/quest/m3/api-audit-rust-and-ffi-fixes.md), [api-audit-js-fixes](/quest/m3/api-audit-js-fixes.md)) and deferred `moq-tokio` binary scaffolding split ([moq-tokio-bin-split](/quest/m3/moq-tokio-bin-split.md)) in `m3`, keeping only breaking `0.22.0` API changes in [m2/api-audit](/quest/m2/api-audit/README.md) (rejected: bundling non-breaking fixes into `m2`; splitting `moq-tokio` before `0.22.0`).
+
+Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
+to m2 hold only what the cut or lite-07 finalization needs, plus
+semver-breaking API or wire changes; every other quest moved to m3 and ships
+later in a patch version (rejected: moving only m1; keeping all of m0 as an
+ops bucket). The [questline](/quest/README.md) states the rule.
+
+Moved here: audit-instructions, front-drop-with-next-group, go-module-proxy,
+mediacodec-resume-after-flush, owed-group-pass-over,
+quic-ack-packing-and-pto-duplication, quic-path-return, split-moq-net-tests,
+tracks-limit, ts-unpadded-audio-buffer, and vr-demo-try from m1;
+js-listing-synced-order and release-attest-backport from m0; and
+hls-group-end-timing from m2.
+
+Amended 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit):
+`owed-group-pass-over`,
+[go-module-proxy](/quest/m0/go-module-proxy.md), and
+[kt-ffi-maven-0428](/quest/m0/kt-maven-b2.md) moved back to `m0`;
+[front-drop-with-next-group](/quest/m2/front-drop-with-next-group.md) and
+[hls-group-end-timing](/quest/m2/hls-group-end-timing.md) moved back to `m2`;
+`js-listing-synced-order` was deleted (already fixed on `main`); and
+[time-placement-predecessor](/quest/m3/time-placement-predecessor.md) moved up
+from `m4` for `moq-transcode` rungs.
 
 Decided 2026-11-05 (maintainer, milestone re-cut): the old m2 ("later work")
 split in half by priority into m3 and m4. A quest joined m3 when a named

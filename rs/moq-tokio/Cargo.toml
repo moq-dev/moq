@@ -13,6 +13,9 @@ keywords = ["quic", "http3", "webtransport", "media", "live"]
 categories = ["multimedia", "network-programming", "web-programming"]
 
 [features]
+# A long-running process's file handling. The workspace dependency turns defaults off, so
+# each workspace crate names what it uses; moq-ffi leaves these off to stay small.
+default = ["env-filter", "toml", "watch"]
 jemalloc = ["dep:tikv-jemallocator", "dep:tikv-jemalloc-ctl"]
 # Test support, for dev-dependencies only: production builds never compile it, and it
 # can change in any release. It publishes `quic::driver`, the Tokio QUIC stack under the
@@ -28,6 +31,15 @@ test-support = ["kio/sim", "moq-quic/sim", "moq-net/test-support"]
 # The `ietf` field of `connect::Config` and `listen::Config`, which offers the lite-07 `ietf`
 # extension: moq-relay's door for its own links, not a setting. Hidden from the docs.
 relay = ["moq-net/relay"]
+# Reload TLS files and QUIC-LB peers when they change on disk, and publish `watch`. Without
+# it, those files are read once at startup.
+watch = ["dep:notify"]
+# Read TOML files: a config file merged under the command line and environment
+# (`cli::Merge`), and a QUIC-LB peers file.
+toml = ["dep:toml"]
+# Accept span and field directives in `RUST_LOG` through `EnvFilter`, which needs a regex
+# engine. Without it, `Log::init` deliberately takes only levels and `target=level`.
+env-filter = ["tracing-subscriber/env-filter"]
 
 [dependencies]
 bytes = "1"
@@ -44,13 +56,13 @@ humantime-serde = { workspace = true }
 kio = { workspace = true, features = ["async", "runtime"] }
 mdns-sd = { workspace = true }
 moq-congestion = { workspace = true }
-# rind's rustls provider and the `UnsupportedCpu` error, re-exported as `crypto`. Needs no moq-net.
+# rind's rustls provider, re-exported as `crypto`. Needs no moq-net.
 moq-crypto = { workspace = true, features = ["provider"] }
 moq-net = { workspace = true, features = ["async"] }
 # The QUIC state machine `quic::driver` drives; rind supplies its cryptography.
-moq-quic = { workspace = true }
+moq-quic = { workspace = true, features = ["_quiesce"] }
 moq-sock = { workspace = true }
-notify = "8"
+notify = { version = "8", optional = true }
 qmux = { workspace = true }
 rand = "0.10.1"
 rcgen = { workspace = true }
@@ -73,9 +85,9 @@ tokio = { workspace = true, features = ["full"] }
 tokio-rustls = { workspace = true }
 # The WebSocket upgrade's HTTP handshake; qmux runs the frames after it.
 tokio-tungstenite = { workspace = true, features = ["handshake"] }
-toml = { workspace = true }
+toml = { workspace = true, optional = true }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = "0.3"
 url = { version = "2", features = ["serde"] }
 usage-rs = { workspace = true, features = ["config"] }
 web-transport-proto = { workspace = true }
@@ -102,7 +114,7 @@ criterion = { package = "bench-harness", path = "../bench-harness" }
 # Use the channel type behind `mdns_sd::Receiver` so the mDNS readiness gate can
 # be driven with synthetic daemon events.
 flume = "0.12"
-kio = { workspace = true, features = ["manual", "sim"] }
+kio = { path = "../kio", features = ["manual", "sim"] }
 # The integration tests build congestion controllers directly, including the candidates the
 # real-socket comparisons run.
 moq-congestion = { path = "../moq-congestion", features = ["lab"] }
