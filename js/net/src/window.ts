@@ -500,13 +500,8 @@ export function clamped(
 	if (floor === undefined && end === undefined) return [...ranges];
 	return ranges.map((range, index) => {
 		const at = resolved[index];
-		// A time no group starts at or before resolves one past it, which the asked time resolves to
-		// again, while a time asked there, as a floor at or below there would raise it to, would be
-		// looked up afresh and move past it.
-		const past = typeof range.start === "bigint" && at?.start === range.start + 1n;
-		const keep = past && (floor === undefined || (at !== undefined && floor <= at.start));
-		let start = at && !past ? at.start : range.start;
-		if (floor !== undefined && typeof start === "bigint" && !keep) start = max(start, floor);
+		let start = at ? at.start : range.start;
+		if (floor !== undefined && typeof start === "bigint") start = max(start, floor);
 		let requested = range.end;
 		if (requested !== undefined && at?.end !== undefined) {
 			if (at.end === 0n) return EMPTY;
@@ -543,8 +538,10 @@ function placedAt(joining: Joining | undefined): bigint | undefined {
  * live join among them is {@link Subscription.placed | placed} at, by index: as {@link clamped} places
  * them, except a live join with a max, which stays itself, placed at the group {@link clamped} starts
  * it at. As a time start it would read as history, whose groups never go stale. A join `placed`
- * already starts no earlier than where it was placed, and stays placed whatever the bounds. Mirrors
- * the Rust `Range::asked` and the resume `asked`.
+ * already starts no earlier than where it was placed, and stays placed whatever the bounds. A time
+ * that settled past itself, no group starting at or before it, is placed at the start
+ * {@link clamped} gives it too: asked there as a time, a lookup would move past that key again.
+ * Mirrors the Rust `Range::asked` and the resume `asked`.
  */
 export function asked(
 	ranges: readonly Range[],
@@ -564,6 +561,17 @@ export function asked(
 						resolved[index] ?? { start: group, floored: true },
 					])[0];
 		const start = range.start;
+		const settled = resolved[index]?.start;
+		const past =
+			typeof start === "bigint" &&
+			(floor !== undefined || end !== undefined) &&
+			settled !== undefined &&
+			settled > start;
+		if (past && typeof clamp.start === "bigint" && !isEmpty(clamp)) {
+			at.set(index, clamp.start);
+			out.push(clamp);
+			continue;
+		}
 		if (typeof start !== "object" || start.live.max === null || typeof clamp.start !== "bigint" || isEmpty(clamp)) {
 			out.push(clamp);
 			continue;

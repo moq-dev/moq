@@ -10492,32 +10492,54 @@ mod tests {
 		);
 	}
 
-	/// A time a lookup placed one past itself, kept as asked from a floor at that key, goes out
-	/// from the frame a switch resumes at when it resumes that group mid-way, and as the time
-	/// otherwise.
+	/// A time that settled one past itself goes out placed there (see `Range::asked`), from the
+	/// frame a switch resumes that group at, while one not settled goes out as its time whatever
+	/// group a switch resumes mid-way: only its own lookup says which group it starts at.
 	#[test]
 	fn a_time_placed_past_itself_resumes_mid_group() {
-		let mut past = Subscription {
-			ranges: vec![track::Range::from(crate::track::Start::Time(10))],
-			..Default::default()
-		};
-		let from = |start| {
+		use crate::track::Start;
+		let one = |start, end| {
 			Some(vec![lite::Range {
 				start: Some(start),
-				end: None,
+				end,
 				..lite::Range::OPEN
 			}])
 		};
-		past.resume = Some(Position::new(11, 0));
-		assert_eq!(wire_ranges(&past, true), from(lite::Anchor::Time(10)));
-		past.resume = Some(Position::new(11, 2));
+		let mut placed = Subscription {
+			ranges: vec![track::Range::from(Start::Time(11))],
+			placed: [(0, 11)].into(),
+			resume: Some(Position::new(11, 2)),
+			..Default::default()
+		};
+		let mid = lite::Anchor::Absolute(Position::new(11, 2));
+		assert_eq!(wire_ranges(&placed, true), one(mid, None));
+		assert_eq!(wire_ranges(&placed, false), one(mid, None));
+		placed.resume = Some(Position::new(12, 2));
 		assert_eq!(
-			wire_ranges(&past, true),
-			from(lite::Anchor::Absolute(Position::new(11, 2)))
+			wire_ranges(&placed, true),
+			one(lite::Anchor::Absolute(Position::group(11)), None)
+		);
+
+		// Before any group was handed out, `Time(10)..=10` is not settled, and may hold group 10.
+		let unsettled = Subscription {
+			ranges: vec![track::Range {
+				start: Start::Time(10),
+				end: Some(10),
+				..Default::default()
+			}],
+			resume: Some(Position::new(11, 2)),
+			..Default::default()
+		};
+		assert_eq!(
+			wire_ranges(&unsettled, true),
+			one(lite::Anchor::Time(10), Some(lite::Anchor::Time(10)))
 		);
 		assert_eq!(
-			wire_ranges(&past, false),
-			from(lite::Anchor::Absolute(Position::new(11, 2)))
+			wire_ranges(&unsettled, false),
+			one(
+				lite::Anchor::Absolute(Position::group(10)),
+				Some(lite::Anchor::Absolute(Position::group(11)))
+			)
 		);
 	}
 
@@ -12573,13 +12595,6 @@ fn wire_ranges(subscription: &Subscription, ranged: bool) -> Option<Vec<lite::Ra
 		Some(resume) if resume.group == group => resume,
 		_ => Position::group(group),
 	};
-	// A time a lookup placed one past itself is asked as itself from a floor at that key (see
-	// `Range::clamped`), so a switch resuming mid-group one past it resumes that group, the only
-	// one such a time can start at.
-	let past = |time: u64| match subscription.resume {
-		Some(resume) if resume.frame != 0 && resume.group == time.saturating_add(1) => Some(resume),
-		_ => None,
-	};
 	for (index, range) in (0..).zip(&subscription.ranges) {
 		if range.is_empty() {
 			continue;
@@ -12596,13 +12611,11 @@ fn wire_ranges(subscription: &Subscription, ranged: bool) -> Option<Vec<lite::Ra
 			(track::Start::Live { min, max }, None) => Some(lite::Anchor::Live { min, max }),
 			// Exact group placement (Position) or pre-lite-07 wire (which has no Time anchor).
 			(track::Start::Time(_), Some(group)) => Some(lite::Anchor::Absolute(resumed(*group))),
-			(track::Start::Time(time), None) if !ranged => {
-				Some(lite::Anchor::Absolute(past(time).unwrap_or_else(|| resumed(time))))
-			}
+			(track::Start::Time(time), None) if !ranged => Some(lite::Anchor::Absolute(resumed(time))),
 			// Lite-07 Time anchor: containment lookup, unless resuming mid-group at that exact start.
 			(track::Start::Time(time), None) => match subscription.resume {
 				Some(resume) if resume.group == time && resume.frame != 0 => Some(lite::Anchor::Absolute(resume)),
-				_ => Some(past(time).map_or(lite::Anchor::Time(time), lite::Anchor::Absolute)),
+				_ => Some(lite::Anchor::Time(time)),
 			},
 		};
 		// A switch caps the copy it replaces where the new one resumes, before a frame of the

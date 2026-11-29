@@ -719,11 +719,6 @@ describe("ranges", () => {
 			range(time(3n), time(6n)),
 		]);
 		expect(clamped([range(time(1n), time(5n))], 2n, 9n, [])).toEqual([range(time(2n), time(5n))]);
-		// A time placed one past itself is asked as itself, even from a floor at that key, while a
-		// floor past it raises it. Mirrors the Rust `a_time_placed_past_itself_is_asked_as_itself`.
-		const past = [{ start: 11n, end: 21n, floored: true }];
-		expect(clamped([range(time(10n), time(20n))], 11n, undefined, past)).toEqual([range(time(10n), time(20n))]);
-		expect(clamped([range(time(10n), time(20n))], 13n, undefined, past)).toEqual([range(time(13n), time(20n))]);
 		// A cap of 0, or a resolved end of 0, holds nothing.
 		expect(clamped([groups(1n)], undefined, 0n, [])).toEqual([EMPTY]);
 		expect(clamped([range(undefined, time(4n))], 0n, undefined, [{ start: 0n, end: 0n, floored: false }])).toEqual([
@@ -765,6 +760,38 @@ describe("ranges", () => {
 		expect(asked([join(max)], undefined, undefined, [], placed(6n))).toEqual({
 			ranges: [join(max)],
 			placed: placed(6n),
+		});
+	});
+
+	// A time a lookup placed one past itself, no group starting at or before it, is asked placed
+	// exactly where it settled, which a lookup of that key as a time would move past again. Mirrors
+	// the Rust `a_time_placed_past_itself_is_asked_placed_there`.
+	test("a time placed past itself is asked placed there", () => {
+		const placed = (group?: bigint) => new Map(group === undefined ? [] : [[0, group]]);
+		const past = [{ start: 11n, end: 21n, floored: true }];
+		const history = [range(time(10n), time(20n))];
+		expect(asked(history, undefined, 15n, past)).toEqual({
+			ranges: [range(time(11n), time(14n))],
+			placed: placed(11n),
+		});
+		// So is one a resume floor raises, from that floor.
+		expect(asked(history, 11n, undefined, past)).toEqual({
+			ranges: [range(time(11n), time(20n))],
+			placed: placed(11n),
+		});
+		expect(asked(history, 13n, undefined, past)).toEqual({
+			ranges: [range(time(13n), time(20n))],
+			placed: placed(13n),
+		});
+		// One a floor past its end empties is placed nowhere.
+		expect(asked(history, 25n, undefined, past).placed).toEqual(placed());
+		// Unbounded, it is asked as it is: its time resolves there again.
+		expect(asked(history, undefined, undefined, past)).toEqual({ ranges: history, placed: placed() });
+		// A time a group placed at or below itself is asked from that group, as a time.
+		const below = [{ start: 8n, end: 21n, floored: true }];
+		expect(asked(history, undefined, 15n, below)).toEqual({
+			ranges: [range(time(8n), time(14n))],
+			placed: placed(),
 		});
 	});
 

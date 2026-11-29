@@ -2552,6 +2552,50 @@ export class Publisher {
 		let armed: { woke: Promise<void>; dispose: Dispose } | undefined;
 		// Park until the subscription changes, from the wait armed this pass if any.
 		const park = () => armed?.woke ?? waitForSubscription(controls, track, drops);
+		// Also wake the park for `wait`, registered after the wait armed this pass, if any, which does
+		// not watch what `wait` does.
+		const parkAlso = (wait: { woke: Promise<void>; dispose: Dispose }) => {
+			const early = armed ?? armSubscription(controls, track, drops);
+			armed = {
+				woke: Promise.race([early.woke, wait.woke]),
+				dispose: () => {
+					early.dispose();
+					wait.dispose();
+				},
+			};
+		};
+		// With nothing left to hand out, no group a range owes below where delivery resolved is still to
+		// go out, so the keys the copy no longer waits for are due to be named. A group still streaming
+		// among them tells the starts inside its span with its GROUP_END, which the copy may not know
+		// yet, so they wait for its stream to end. Takes the due keys off `owed`, arming the park for
+		// the rest when none is due. Synchronous, so nothing changes unwatched before the park. Mirrors
+		// the Rust `TrackRun::name_owed`.
+		const dueOwed = (): Run[] => {
+			const due: Run[] = [];
+			if (owed.size === 0) return due;
+			let streams = false;
+			for (const [id, keys] of [...owed]) {
+				if ([...streaming].some((start) => start >= keys.start && start < keys.end)) {
+					streams = true;
+					continue;
+				}
+				if (hooks.owes(track, keys.start, keys.end)) continue;
+				owed.delete(id);
+				due.push(keys);
+			}
+			if (due.length > 0) return due;
+			// The check armed a wait on time (see `hooks.owes`), which the wait armed earlier this pass,
+			// before it, does not watch.
+			if (armed) parkAlso(armSubscription(controls, track, drops));
+			if (streams) {
+				let dispose!: Dispose;
+				const woke = new Promise<void>((resolve) => {
+					dispose = groupEnded.changed(() => resolve());
+				});
+				parkAlso({ woke, dispose });
+			}
+			return due;
+		};
 		let unsubscribe!: () => void;
 		const unsubscribed = new Promise<void>((resolve) => {
 			unsubscribe = resolve;
@@ -2715,31 +2759,10 @@ export class Publisher {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
-						// With nothing left to hand out, no group a range owes below where delivery resolved is
-						// still to go out, so the keys the copy no longer waits for are named. Mirrors the
-						// Rust `TrackRun::name_owed`.
-						if (owed.size > 0) {
-							let settled = false;
-							for (const [id, keys] of [...owed]) {
-								if (hooks.owes(track, keys.start, keys.end)) continue;
-								owed.delete(id);
-								settled = true;
-								if (!(await drop(keys.start, keys.end, owedHole))) return false;
-							}
-							if (settled) continue;
-							// The check armed a wait on time (see `hooks.owes`), which the wait armed earlier
-							// this pass, before it, does not watch.
-							if (armed) {
-								const early = armed;
-								const late = armSubscription(controls, track, drops);
-								armed = {
-									woke: Promise.race([early.woke, late.woke]),
-									dispose: () => {
-										early.dispose();
-										late.dispose();
-									},
-								};
-							}
+						{
+							const due = dueOwed();
+							for (const keys of due) if (!(await drop(keys.start, keys.end, owedHole))) return false;
+							if (due.length > 0) continue;
 						}
 						// Lite-07 keeps a covered subscription open for an update. One none of whose groups
 						// can be served has no group to resolve its start: answer it now, as the Rust

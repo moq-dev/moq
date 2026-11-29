@@ -45,7 +45,9 @@ pub struct Subscription {
 	/// there: a route switch asks a new copy for a join an earlier copy placed, which starts at
 	/// that group as a time start would and still goes stale past its `max`. Its lag places
 	/// nothing. moq-lite-07 carries one as a `Joined` start; older wires as a time start under
-	/// the one max age, which takes its `max` (see [`Self::start`] and [`Self::max_age`]).
+	/// the one max age, which takes its `max` (see [`Self::start`] and [`Self::max_age`]). A
+	/// time start placed here (see [`Range::asked`]) starts at exactly that group, as a
+	/// moq-lite-07 Position start does.
 	pub(crate) placed: BTreeMap<u64, u64>,
 	/// Where a range ending at that group stops: before this frame, rather than through the
 	/// group's end. A route switch capping the copy it replaces where the new one resumes (see
@@ -706,20 +708,12 @@ impl Range {
 	/// becomes the bound.
 	pub(super) fn clamped(&self, floor: Option<u64>, end: Option<u64>, resolved: Option<Resolved>) -> Self {
 		let resolved = resolved.filter(|_| floor.is_some() || end.is_some());
-		// A time no group starts at or before resolves one past it, which the asked time resolves
-		// to again, while a time asked there, as a floor at or below there would raise it to,
-		// would be looked up afresh and move past it.
-		let past = match (resolved, self.start) {
-			(Some(resolved), Start::Time(time)) => resolved.start == time.saturating_add(1),
-			_ => false,
-		};
-		let keep = past && floor.is_none_or(|floor| resolved.is_some_and(|resolved| floor <= resolved.start));
 		let start = match resolved {
-			Some(resolved) if !past => Start::Time(resolved.start),
-			_ => self.start,
+			Some(resolved) => Start::Time(resolved.start),
+			None => self.start,
 		};
 		let start = match (start, floor) {
-			(Start::Time(start), Some(floor)) if !keep => Start::Time(start.max(floor)),
+			(Start::Time(start), Some(floor)) => Start::Time(start.max(floor)),
 			(start, _) => start,
 		};
 		let requested = match (self.end, resolved.and_then(|resolved| resolved.end)) {
@@ -744,6 +738,10 @@ impl Range {
 	/// group it is [placed](Subscription::placed) at: as [`Self::clamped`] places it, except a
 	/// live join with a `max`, which stays itself, placed at the group [`Self::clamped`] starts
 	/// it at. As a time start it would read as history, whose groups never go stale.
+	///
+	/// A time that settled past itself, no group starting at or before it, is placed at the
+	/// start [`Self::clamped`] gives it too: asked there as a time, a lookup would move past
+	/// that key again.
 	pub(super) fn asked(
 		&self,
 		floor: Option<u64>,
@@ -751,6 +749,10 @@ impl Range {
 		resolved: Option<Resolved>,
 	) -> (Self, Option<u64>) {
 		let clamped = self.clamped(floor, end, resolved);
+		let past = match (self.start, resolved) {
+			(Start::Time(time), Some(resolved)) => (floor.is_some() || end.is_some()) && resolved.start > time,
+			_ => false,
+		};
 		match (self.start, clamped.start) {
 			(Start::Live { max: Some(_), .. }, Start::Time(group)) if !clamped.is_empty() => (
 				Self {
@@ -760,6 +762,7 @@ impl Range {
 				},
 				Some(group),
 			),
+			(Start::Time(_), Start::Time(group)) if past && !clamped.is_empty() => (clamped, Some(group)),
 			_ => (clamped, None),
 		}
 	}
@@ -1175,11 +1178,11 @@ mod tests {
 		assert!(join(Some(max), None).asked(None, Some(8), at(8, None)).0.is_empty());
 	}
 
-	/// A time a lookup placed one past itself, no group starting at or before it, is asked as
-	/// that time, which resolves there again, rather than as the key past it, which a lookup
-	/// would move past again.
+	/// A time a lookup placed one past itself, no group starting at or before it, is asked
+	/// placed exactly where it settled, which a lookup of that key as a time would move past
+	/// again.
 	#[test]
-	fn a_time_placed_past_itself_is_asked_as_itself() {
+	fn a_time_placed_past_itself_is_asked_placed_there() {
 		let time = |time, end| Range {
 			start: Start::Time(time),
 			end,
@@ -1192,18 +1195,22 @@ mod tests {
 		});
 		assert_eq!(
 			time(10, Some(20)).asked(None, Some(15), past),
-			(time(10, Some(14)), None)
+			(time(11, Some(14)), Some(11))
 		);
-		// So is one a resume floor at that key would raise, while a floor past it raises it.
+		// So is one a resume floor raises, from that floor.
 		assert_eq!(
 			time(10, Some(20)).asked(Some(11), None, past),
-			(time(10, Some(20)), None)
+			(time(11, Some(20)), Some(11))
 		);
 		assert_eq!(
 			time(10, Some(20)).asked(Some(13), None, past),
-			(time(13, Some(20)), None)
+			(time(13, Some(20)), Some(13))
 		);
-		// A time a group placed below itself is asked from that group.
+		// One a floor past its end empties is placed nowhere.
+		assert_eq!(time(10, Some(20)).asked(Some(25), None, past).1, None);
+		// Unbounded, it is asked as it is: its time resolves there again.
+		assert_eq!(time(10, Some(20)).asked(None, None, past), (time(10, Some(20)), None));
+		// A time a group placed at or below itself is asked from that group, as a time.
 		let below = Some(Resolved {
 			start: 8,
 			end: Some(21),

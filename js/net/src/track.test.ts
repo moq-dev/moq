@@ -5478,6 +5478,25 @@ test("an end refined after the subscription ended owes no tail", async () => {
 	producer.close();
 });
 
+// A copy fed by an older wire learns only the starts its upstream dropped, and its feed ending
+// names none of the rest: only a local track, or a copy proven to name them, names every start.
+test("a copy names every start only once proven, its feed ended or not", () => {
+	const local = new TrackProducer("test");
+	const own = local.subscribe();
+	expect(hooks.namesEveryStart(own)).toBe(true);
+	const copy = receivedTrack();
+	const reader = copy.subscribe();
+	expect(hooks.namesEveryStart(reader)).toBe(false);
+	hooks.cacheTrack(copy);
+	expect(hooks.namesEveryStart(reader)).toBe(false);
+	hooks.proveTrack(copy);
+	expect(hooks.namesEveryStart(reader)).toBe(true);
+	own.close();
+	reader.close();
+	local.close();
+	copy.close();
+});
+
 test("without a declared start, the first arrival stands in for it", async () => {
 	const producer = new TrackProducer("test");
 	const reader = producer.subscribe({ ranges: [{}] });

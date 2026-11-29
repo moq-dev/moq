@@ -1043,6 +1043,9 @@ let reofferKeys: (producer: Producer, sink: TrackState, keys: readonly bigint[])
 // Whether a group may still land on the producer's live feed; assigned in its static block.
 let mayLand: (producer: Producer, land: Land) => boolean;
 let provenOf: (producer: Producer) => boolean;
+// Whether some wire subscription ever fed the producer, its feed since ended or not; assigned in
+// its static block.
+let copyOf: (producer: Producer) => boolean;
 // Take a sink that just became a fetch out of the producer's live aggregate; assigned in its
 // static block.
 let unlive: (producer: Producer, sink: TrackState) => void;
@@ -1904,6 +1907,7 @@ export class Producer {
 			producer.#proven = true;
 		};
 		provenOf = (producer) => producer.#proven;
+		copyOf = (producer) => producer.#copy;
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
 		hooks.trackReleased = (producer) => producer.#state.closed;
 		hooks.trackFinished = (producer) => producer.#state.end.peek() !== undefined;
@@ -5831,7 +5835,8 @@ export class Subscriber {
 		hooks.namesEveryStart = (subscriber) => {
 			if (subscriber.#resume) return subscriber.#resume.namesEveryStart();
 			const producer = subscriber.#state.producer;
-			return producer === undefined || !receivedCopy(producer) || provenOf(producer);
+			// A copy's feed ending says nothing of the starts its wire never named.
+			return producer === undefined || !copyOf(producer) || provenOf(producer);
 		};
 		hooks.resumeSubscriber = (name, subscription, source) => {
 			const state = new TrackState(subscription ?? Subscription.default());
