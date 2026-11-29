@@ -7075,6 +7075,35 @@ mod tests {
 	/// The priority the reader a recovery is for reads at.
 	const RECOVERY_PRIORITY: i8 = 3;
 
+	/// A track served over `session` at `version`.
+	fn serve_over(session: crate::lite::test_transport::ScriptedSession, version: Version) -> TrackServe {
+		let subscriber = Subscriber::new(SubscriberConfig {
+			runtime: crate::time::sim(),
+			session: crate::driver::Transport::new(session.clone()),
+			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			recv_bandwidth: None,
+			version,
+			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
+			peer_node: None,
+			cost: None,
+			going_away: Default::default(),
+			auth: crate::auth::Link::new(false),
+			announces: Default::default(),
+			viewers: Default::default(),
+		});
+		TrackServe {
+			validity: Default::default(),
+			route: None,
+			source: None,
+			subscriber,
+			path: Path::from_static("room"),
+			identity: None,
+			node: None,
+			name: "video".to_string(),
+			meta: false,
+		}
+	}
+
 	/// A lite-06 copy over `session` whose reader owes `missing`, its run already recovered on a
 	/// SUBSCRIBE of its own.
 	struct Recovering {
@@ -7091,31 +7120,7 @@ mod tests {
 
 	fn recovering(session: crate::lite::test_transport::ScriptedSession, missing: Missing) -> Recovering {
 		let version = Version::Lite06;
-		let subscriber = Subscriber::new(SubscriberConfig {
-			runtime: crate::time::sim(),
-			session: crate::driver::Transport::new(session.clone()),
-			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-			recv_bandwidth: None,
-			version,
-			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
-			cost: None,
-			going_away: Default::default(),
-			auth: crate::auth::Link::new(false),
-			announces: Default::default(),
-			viewers: Default::default(),
-		});
-		let serve = TrackServe {
-			validity: Default::default(),
-			route: None,
-			source: None,
-			subscriber,
-			path: Path::from_static("room"),
-			identity: None,
-			node: None,
-			name: "video".to_string(),
-			meta: false,
-		};
+		let serve = serve_over(session.clone(), version);
 		let waiter = kio::Waiter::noop();
 		let copy = crate::track::Producer::new(
 			std::sync::Arc::new(crate::broadcast::Info::default()),
@@ -7158,9 +7163,8 @@ mod tests {
 		}
 	}
 
-	/// Encode lite-06 subscribe `responses`.
-	fn lite06_responses(responses: impl IntoIterator<Item = lite::SubscribeResponse>) -> Vec<u8> {
-		let version = Version::Lite06;
+	/// Encode subscribe `responses` at `version`.
+	fn encode_responses(version: Version, responses: impl IntoIterator<Item = lite::SubscribeResponse>) -> Vec<u8> {
 		let mut bytes = Vec::new();
 		for response in responses {
 			response
@@ -7191,11 +7195,14 @@ mod tests {
 	/// for the keys between. Once the grace passes, the fill owing them goes to FETCH instead.
 	#[kio::test]
 	async fn a_stalled_recovery_walks_its_keys() {
-		let responses = lite06_responses([lite::SubscribeResponse::Start(lite::SubscribeStart {
-			id: 0,
-			start: Some(2),
-			largest: lite::Edge::Unknown,
-		})]);
+		let responses = encode_responses(
+			Version::Lite06,
+			[lite::SubscribeResponse::Start(lite::SubscribeStart {
+				id: 0,
+				start: Some(2),
+				largest: lite::Edge::Unknown,
+			})],
+		);
 		let Recovering {
 			serve,
 			copy,
@@ -7230,14 +7237,17 @@ mod tests {
 	/// after the grace, even when no max delay bounds the copy's own.
 	#[kio::test]
 	async fn a_drained_recovery_gives_up_a_missing_key() {
-		let responses = lite06_responses([
-			lite::SubscribeResponse::Start(lite::SubscribeStart {
-				id: 0,
-				start: Some(2),
-				largest: lite::Edge::Unknown,
-			}),
-			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6, error: None }),
-		]);
+		let responses = encode_responses(
+			Version::Lite06,
+			[
+				lite::SubscribeResponse::Start(lite::SubscribeStart {
+					id: 0,
+					start: Some(2),
+					largest: lite::Edge::Unknown,
+				}),
+				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6, error: None }),
+			],
+		);
 		let Recovering {
 			serve,
 			copy,
@@ -7256,6 +7266,69 @@ mod tests {
 		kio::clock::sleep(crate::tail::GRACE * 2).await;
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		assert!(!fills.recovering(), "the drained recovery gave up group 2");
+	}
+
+	/// A lite-07 recovery whose proven tail forgot its lowest run still waits, after the publisher's
+	/// FIN, for the groups above what it forgot, which may still land; only the part below is
+	/// refused, with a retryable UNROUTABLE.
+	#[kio::test]
+	async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
+		let version = Version::Lite07;
+		let responses = encode_responses(
+			version,
+			[lite::SubscribeResponse::Start(lite::SubscribeStart {
+				id: 0,
+				start: Some(2),
+				largest: lite::Edge::Unknown,
+			})],
+		);
+		let serve = serve_over(crate::lite::test_transport::ScriptedSession::eof(responses), version);
+		let copy = crate::track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+		);
+		let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
+		let waiter = kio::Waiter::noop();
+		assert!(
+			recovery.poll(&waiter).is_pending(),
+			"the subscription is being established"
+		);
+		let tail = {
+			let subscribes = serve.subscriber.subscribes.lock();
+			let (_, entry) = subscribes.iter().next().expect("the recovery subscribed");
+			entry.tail.clone()
+		};
+		// Group 2 lands, then enough disjoint runs from 6 on that the tail forgets 2.
+		if let Ok(mut tail) = tail.write() {
+			let now = serve.subscriber.runtime.now();
+			tail.account(2..3, now);
+			for i in 0..crate::ledger::MAX_RUNS as u64 {
+				tail.account(6 + i * 2..7 + i * 2, now);
+			}
+		}
+		assert!(tail.read().lost(std::slice::from_ref(&(2..6))), "group 2 was forgotten");
+
+		// The FIN is read with 3..6 still on the wire.
+		assert!(recovery.poll(&waiter).is_pending(), "3..6 may still land");
+
+		// 3..6 lands, joining the run from 6.
+		if let Ok(mut tail) = tail.write() {
+			tail.account(3..6, serve.subscriber.runtime.now());
+		}
+		let Poll::Ready(Ok(refused)) = recovery.poll(&waiter) else {
+			panic!("everything above what it forgot is accounted for");
+		};
+		let refused: Vec<_> = refused
+			.iter()
+			.map(|(groups, refusal)| (groups.clone(), refusal.error()))
+			.collect();
+		assert_eq!(refused.len(), 1, "{refused:?}");
+		assert_eq!(refused[0].0, 2..3);
+		assert!(
+			matches!(refused[0].1, Error::Stream(crate::StreamError::Unroutable)),
+			"{refused:?}"
+		);
 	}
 
 	/// On lite-07 an OLD drop is final, recorded as a stale verdict under the max age it names:

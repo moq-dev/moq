@@ -892,11 +892,12 @@ impl Recovery {
 						tracing::debug!(%err, "recovery subscribe write failed");
 					}
 					// The publisher is done, so only its streams still landing are waited for,
-					// at most the grace, before what is left is refused. A proven tail that forgot
-					// what it still owes can never settle, so the fill is sent to ask again.
+					// at most the grace, before what is left is refused. A proven tail waits only
+					// for what lies above the runs it forgot: below them it lost proof, so that part
+					// is refused for the fill to ask again.
 					if let Some(settle) = draining {
-						let groups = std::slice::from_ref(&self.groups);
-						ready!(settle.poll(waiter, |tail| tail.covers(groups[0].clone()) || tail.lost(groups)));
+						let groups = self.groups.clone();
+						ready!(settle.poll(waiter, |tail| tail.answered(groups.clone())));
 						let err = match active.tail.read().lost(std::slice::from_ref(&self.groups)) {
 							true => StreamError::Unroutable,
 							false => StreamError::NotFound,

@@ -235,6 +235,15 @@ export class Tail {
 	}
 
 	/**
+	 * Whether nothing still on the wire can change what `[start, end)` gets: every group at or above
+	 * what the ledger forgot is accounted for. Below that, {@link lost} says whether proof was lost.
+	 * Mirrors the Rust `Tail::answered`.
+	 */
+	answered(start: bigint, end: bigint): boolean {
+		return this.covers(max(start, this.#ledger.forgotten ?? 0n), end);
+	}
+
+	/**
 	 * What of `[start, end)` this tail spent on its subscription: what it accounts for, and everything
 	 * below what it forgot, which it may have been told of. A fill for any of it needs a fresh
 	 * subscription, since this one never reopens a group it delivered or dropped. Mirrors the Rust

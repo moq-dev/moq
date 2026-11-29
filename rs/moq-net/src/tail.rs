@@ -81,6 +81,14 @@ impl Tail {
 		})
 	}
 
+	/// Whether nothing still on the wire can change what `groups` gets: every group at or above what
+	/// the ledger [forgot](Ledger::forgotten) is accounted for. Below that, [`Self::lost`] says
+	/// whether proof was lost.
+	pub fn answered(&self, groups: Range<u64>) -> bool {
+		let below = self.ledger.forgotten().unwrap_or(0);
+		self.covers(groups.start.max(below)..groups.end)
+	}
+
 	/// What of `groups` this tail has spent on its subscription: what it accounts for, and everything
 	/// below what it forgot, which it may have been told of. A fill for any of it needs a fresh
 	/// subscription, since this one never reopens a group it delivered or dropped.

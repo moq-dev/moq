@@ -2802,12 +2802,14 @@ export class Subscriber {
 					// one-shot FIN on lite-07), before every uni Group Stream it opened may have
 					// landed: wait for those before refusing what is left, at most the grace before
 					// lite-07, whose tail has none, and a stream silent that long is given up on. A proven
-					// tail that forgot what it still owes can never settle, so the fill is sent to ask again.
+					// tail waits only for what lies above the runs it forgot: below them it lost proof, so
+					// that part is refused for the fill to ask again.
 					const lost = () => entry.tail.lost([groups]);
 					if (!covered() || entry.tail.reading) {
 						const drained = new Once<null>();
 						try {
-							await race([entry.tail.drain(() => covered() || lost(), drained, GRACE), leaving]);
+							const answered = () => entry.tail.answered(groups.start, groups.end);
+							await race([entry.tail.drain(answered, drained, GRACE), leaving]);
 						} finally {
 							drained.set(null);
 						}
