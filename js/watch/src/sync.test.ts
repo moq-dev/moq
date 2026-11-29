@@ -1311,6 +1311,59 @@ describe("group", () => {
 		}
 	});
 
+	it("keeps the margin a member owes when its clock reads the same in other units", async () => {
+		const cap = new Signal(Duration.millis(480));
+		const group = new Sync({ cap });
+		const clock = new Signal<Catalog.Clock>(zero(1000));
+		const a = new Sync({ sync: group, clock });
+		const video = a.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const b = member(group, 1000);
+		const c = member(group, 1000);
+		await flush();
+		// B and C trail A by 470ms: A would hold 490ms, past the 480ms cap, so it plays alone and owes
+		// the margin.
+		video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5470));
+		c.video.received(Duration.millis(1000), at(5470));
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(true);
+		cap.set(Duration.millis(530));
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(true);
+
+		// The same PTS zero in milliseconds: A still owes the margin.
+		clock.set({ wall: Catalog.u53(1000), timescale: 1000 });
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(true);
+
+		for (const sync of [a, b.sync, c.sync, group]) sync.close();
+	});
+
+	it("ranks members by when they linked, not when their clock arrived or changed", async () => {
+		const group = new Sync({ cap: Duration.millis(500) });
+		// A links first, though its clock arrives after B's, which reads 2s ahead of it.
+		const clock = new Signal<Catalog.Clock | undefined>(undefined);
+		const a = new Sync({ sync: group, clock });
+		const video = a.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const b = member(group, 3000);
+		await flush();
+		clock.set(zero(1000));
+		await flush();
+		video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+
+		// The same PTS zero in milliseconds keeps A first.
+		clock.set({ wall: Catalog.u53(1000), timescale: 1000 });
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+
+		for (const sync of [a, b.sync, group]) sync.close();
+	});
+
 	it("never takes a member back past the cap", async () => {
 		const cap = new Signal(Duration.millis(500));
 		const group = new Sync({ cap });

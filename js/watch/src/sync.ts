@@ -526,9 +526,10 @@ export class Track {
 
 /**
  * The group's call on one member: `waiting` before the group has a playhead, `joined` to play at
- * the playhead `at` on the group's timeline, `alone` when that is out of its reach.
+ * the playhead `at` on the group's timeline, `alone` when that is out of its reach, `apart` when it
+ * has no place on the timeline at all (no clock, or refused), which owes nothing to come back.
  */
-type Verdict = { kind: "waiting" } | { kind: "joined"; at: number } | { kind: "alone" };
+type Verdict = { kind: "waiting" } | { kind: "joined"; at: number } | { kind: "alone" } | { kind: "apart" };
 
 /**
  * What a group member offers its group: its earliest arrival on the group's timeline (its
@@ -536,6 +537,8 @@ type Verdict = { kind: "waiting" } | { kind: "joined"; at: number } | { kind: "a
  * writes its verdict.
  */
 type Member = {
+	// PTS zero on the group's timeline, undefined without a clock or while the group refuses it.
+	zero: Getter<number | undefined>;
 	place: Getter<number | undefined>;
 	target: Getter<Duration>;
 	video: Getter<boolean>;
@@ -729,38 +732,42 @@ export class Sync {
 		// A closed shared sync places no playhead: its members play alone, as if unlinked.
 		if (!group || effect.get(group.#clock.closed)) return;
 
-		// Without a clock, this broadcast has no place on the group's timeline.
-		const clock = effect.get(this.in.clock);
-		effect.set(out.outOfSync, true, false);
-		if (effect.get(out.error) || !clock) return;
-
-		// PTS zero on the group's timeline. Only differences between members matter, so the
-		// viewer's own wall clock never enters, and a step in it moves nothing.
-		const zero = (clock.wall * 1000) / clock.timescale;
-		const reference = new Derived([out.reference], (reference) =>
-			reference === undefined ? undefined : reference - zero,
-		);
-		// What the group sees: a member showing video keeps its place while its timeline restarts, as
-		// when its publisher does, so the others don't jump ahead and back. One that stops showing
-		// video, as a hidden tile, lets go at once.
-		const place = new Signal<number | undefined>(undefined);
-		effect.run((nested) => {
-			const current = nested.get(reference);
-			if (current !== undefined || !nested.get(this.video)) place.set(current);
-		});
+		// Registered once per group, so it keeps its place in line and any margin it owes while its
+		// clock or refusal changes.
 		const member: Member = {
-			place,
+			zero: new Signal<number | undefined>(undefined),
+			place: new Signal<number | undefined>(undefined),
 			target: this.#target,
 			video: this.video,
 			verdict: new Signal<Verdict>({ kind: "waiting" }),
 		};
+		const zero = member.zero as Signal<number | undefined>;
+		const place = member.place as Signal<number | undefined>;
 		group.#members.update((members) => [...members, member]);
 		effect.cleanup(() => group.#members.update((members) => members.filter((other) => other !== member)));
 
+		// PTS zero on the group's timeline. Only differences between members matter, so the viewer's
+		// own wall clock never enters, and a step in it moves nothing. Without a clock, or refused,
+		// this broadcast has no place on the group's timeline.
+		effect.run((nested) => {
+			const clock = nested.get(this.in.clock);
+			zero.set(clock && !nested.get(out.error) ? (clock.wall * 1000) / clock.timescale : undefined);
+		});
+		// What the group sees: a member showing video keeps its place while its timeline restarts, as
+		// when its publisher does, so the others don't jump ahead and back. One that stops showing
+		// video, as a hidden tile, lets go at once.
+		effect.run((nested) => {
+			const at = nested.get(zero);
+			const reference = nested.get(out.reference);
+			const current = at === undefined || reference === undefined ? undefined : reference - at;
+			if (current !== undefined || at === undefined || !nested.get(this.video)) place.set(current);
+		});
+
 		effect.run((nested) => {
 			const verdict = nested.get(member.verdict);
-			nested.set(out.outOfSync, verdict.kind === "alone", true);
-			if (verdict.kind === "joined") nested.set(this.#lock, verdict.at + zero, undefined);
+			const at = nested.get(zero);
+			nested.set(out.outOfSync, verdict.kind === "alone" || verdict.kind === "apart", false);
+			if (verdict.kind === "joined" && at !== undefined) nested.set(this.#lock, verdict.at + at, undefined);
 		});
 	}
 
@@ -790,6 +797,7 @@ export class Sync {
 		if (effect.get(this.in.delay) === "instant") return;
 		const cap = effect.get(this.in.cap).asMillis();
 		const members = effect.get(this.#members).map((member) => {
+			const apart = effect.get(member.zero) === undefined;
 			const place = effect.get(member.place);
 			const target = this.#memberTarget(effect, member);
 			// Out of step at the last call, a member comes back only with a tenth of its slack under
@@ -797,22 +805,23 @@ export class Sync {
 			// change, while one whose target nears the cap still has room. Never past the cap. Peeked:
 			// the verdict is this pass's output.
 			const reach = member.verdict.peek().kind === "alone" ? Math.min(cap, cap - (cap - target) / 10) : cap;
-			return { member, place, video: effect.get(member.video), target, reach };
+			return { member, apart, place, video: effect.get(member.video), target, reach };
 		});
 
 		// Members playing video place the playhead; the rest only follow it. With none, all of them do.
 		// Only a member that can hold some delay within its reach places it: one whose own target is
 		// past it plays alone, and leaves the playhead to the others.
 		const placed = members.flatMap((m) =>
-			m.place === undefined || m.target > m.reach ? [] : [{ ...m, place: m.place }],
+			m.apart || m.place === undefined || m.target > m.reach ? [] : [{ ...m, place: m.place }],
 		);
 		const video = placed.filter((m) => m.video);
 		const spans = (video.length ? video : placed).map((m) => ({ lo: m.place + m.target, hi: m.place + m.reach }));
 		const at = playhead(spans);
 
-		for (const { member, place, target, reach } of members) {
+		for (const { member, apart, place, target, reach } of members) {
 			let verdict: Verdict;
-			if (at === undefined) verdict = { kind: "waiting" };
+			if (apart) verdict = { kind: "apart" };
+			else if (at === undefined) verdict = { kind: "waiting" };
 			// Nothing received, as captions alone: it follows the playhead without placing it.
 			else if (place === undefined || (place + target <= at && at <= place + reach))
 				verdict = { kind: "joined", at };

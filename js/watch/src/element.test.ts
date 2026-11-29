@@ -139,7 +139,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 
 		// Inside the group, "instant" is a valid delay the group can't honor: it plays alone and says why.
 		watch.attributeChangedCallback("delay", null, "instant");
-		await Promise.resolve();
+		for (let i = 0; i < 5; i++) await Promise.resolve();
 		expect(watch.delay).toBe("instant");
 		expect(watch.connection.enabled.peek()).toBe(true);
 		expect(watch.sync.out.error.peek()?.message).toContain('"instant"');
