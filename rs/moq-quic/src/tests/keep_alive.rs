@@ -295,6 +295,58 @@ fn late_straggler_probes_through_the_extended_deadline() {
 	}
 }
 
+/// The client's CUBIC window once it detects the first loss after healing a 6 s outage that
+/// began just as it sent some data. The round trip puts its PTO past a quarter of `soft`, so the
+/// PTO sends one probe of its own before the keep-alive's, which push the PTO back, send the
+/// rest of the outage's.
+fn window_after_outage(keep_alive: bool) -> u64 {
+	let mut pair = Pair::default();
+	pair.latency = Duration::from_millis(300);
+	let mut config = client_config();
+	config.transport = cubic_transport();
+	let (client_ch, _) = pair.connect_with(config);
+	if keep_alive {
+		let now = pair.time;
+		pair.client_conn_mut(client_ch)
+			.set_keep_alive(now, KeepAlive::new(SOFT, HARD))
+			.unwrap();
+	}
+	pair.drive();
+
+	pair.to_server = collapsed();
+	pair.to_client = collapsed();
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	pair.client_send(client_ch, s).write(&mut &[0u8; 4000][..]).unwrap();
+	let outage = pair.time.saturating_add(Duration::from_secs(6));
+	run(&mut pair, outage, |_, _| {});
+
+	pair.to_server = Link::default();
+	pair.to_client = Link::default();
+	let losses = pair.client_conn_mut(client_ch).stats().path.congestion_events;
+	let mut window = None;
+	let healed = pair.time.saturating_add(SOFT);
+	run(&mut pair, healed, |pair, _| {
+		let conn = pair.client_conn_mut(client_ch);
+		if window.is_none() && conn.stats().path.congestion_events > losses {
+			window = Some(conn.in_flight_and_window().1);
+		}
+	});
+	window.expect("a loss detected after healing")
+}
+
+/// An outage's keep-alive probes are declared lost with the rest of what it swallowed, so it
+/// still reads as persistent congestion and collapses the window, as it does without them
+#[test]
+fn outage_with_probes_is_persistent_congestion() {
+	let _guard = subscribe();
+	let without = window_after_outage(false);
+	let with = window_after_outage(true);
+	assert!(with <= without, "window {with} with a keep-alive, {without} without");
+}
+
 /// Bytes a backlogged client holds in flight past its congestion window after `secs` of a peer
 /// that pings it every `3/4 soft` but, hearing nothing, acknowledges nothing
 fn unacknowledged_excess(keep_alive: bool, secs: u64) -> u64 {
@@ -332,13 +384,13 @@ fn unacknowledged_excess(keep_alive: bool, secs: u64) -> u64 {
 }
 
 /// A peer that keeps talking but never acknowledges draws a probe per half `soft` for as long as
-/// it goes on, yet each forgets the one before it, so at most one PING-only packet stays past the
-/// congestion window and the sent history cannot grow without bound
+/// it goes on, yet only the latest 32 stay tracked, so they hold at most that many PING-only
+/// packets past the congestion window and the sent history cannot grow without bound
 #[test]
 fn unacknowledging_peer_keeps_probes_within_the_window() {
 	let _guard = subscribe();
 	// Over 28 s the keep-alive draws about 18 probes from a peer pinging every 1.5 s.
-	let bound = unacknowledged_excess(false, 28) + PING_ONLY;
+	let bound = unacknowledged_excess(false, 28) + 32 * PING_ONLY;
 	let excess = unacknowledged_excess(true, 28);
 	assert!(excess <= bound, "{excess} bytes past the window, past {bound}");
 }
@@ -450,11 +502,11 @@ fn read_uni(pair: &mut Pair, server_ch: ConnectionHandle, accepted: &mut Option<
 	read
 }
 
-/// On a round trip longer than half a `soft`, each probe forgets the one before it ahead of that
-/// one's ACK, so every ACK the quiet peer sends covers only forgotten probes. It still reveals a
-/// lost stream packet sent before them, which the PTO never would: each probe pushes it back.
+/// On a round trip longer than half a `soft`, the next probe always leaves before the last one's
+/// ACK returns, and each pushes the PTO back, so only an ACK of a probe can reveal a lost stream
+/// packet sent before them
 #[test]
-fn ack_of_a_forgotten_probe_still_detects_loss() {
+fn probe_ack_detects_a_loss_the_pto_never_reaches() {
 	let _guard = subscribe();
 	let (mut pair, client_ch, server_ch) = connect();
 	pair.drive();

@@ -224,9 +224,10 @@ pub struct Connection {
 	heard: Instant,
 	/// The keep-alive owes a PING-only probe that skips the congestion window and pacer
 	keep_alive_probe: bool,
-	/// The packet number of the latest keep-alive probe; the next one forgets it, so a peer that
-	/// never acknowledges leaves at most one in the sent history
-	keep_alive_probe_sent: Option<u64>,
+	/// The packet numbers of the latest [`MAX_TRACKED_PROBES`] keep-alive probes, oldest first;
+	/// the next one forgets the oldest, so a peer that never acknowledges leaves no more than that
+	/// many in the sent history
+	keep_alive_probes_sent: VecDeque<u64>,
 	/// The time we send next bundled ACK
 	///
 	/// The goal is to wait long enough for the peer to acknowledge our previous
@@ -385,7 +386,7 @@ impl Connection {
 			liveness: None,
 			heard: now,
 			keep_alive_probe: false,
-			keep_alive_probe_sent: None,
+			keep_alive_probes_sent: VecDeque::new(),
 			timers: TimerTable::default(),
 			authentication_failures: 0,
 			early_1rtt: Vec::new(),
@@ -686,10 +687,6 @@ impl Connection {
 		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
 		let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
 
-		// Whatever still holds a send back sets the pacing timer again, so one that has since
-		// cleared, as when the data it held was reset, wakes nobody
-		self.timers.stop(Timer::Pacing);
-
 		// A closing endpoint sends only CONNECTION_CLOSE (RFC 9000 §10.2.1), so a challenge the
 		// previous path still owes stays unsent.
 		if !self.state.is_closed()
@@ -788,6 +785,10 @@ impl Connection {
 		// When the pacer releases data ready to send it held back; a held bandwidth probe
 		// resends data already in flight, so it is not one.
 		let mut pacing_until = None;
+
+		// Whatever still holds a send back sets the pacing timer again, so one that has since
+		// cleared, as when the data it held was reset, wakes nobody
+		self.timers.stop(Timer::Pacing);
 
 		// Iterate over all spaces and find data to send
 		let mut space_idx = 0;
@@ -1666,6 +1667,7 @@ impl Connection {
 					}
 				}
 				Timer::Pacing => trace!("pacing timer expired"),
+				Timer::KeepAliveProbe => trace!("send rate cap allows the keep-alive probe"),
 				Timer::PushNewCid => {
 					// Update `retire_prior_to` field in NEW_CONNECTION_ID frame
 					let num_new_cid = self.local_cid_state.on_cid_timeout().into();
@@ -2121,13 +2123,6 @@ impl Connection {
 		}
 
 		if newly_acked.is_empty() {
-			// An ACK of only forgotten keep-alive probes still raises the largest acknowledged, which
-			// can reveal a loss: on a round trip past half a `soft`, every ACK the peer sends may cover
-			// only forgotten probes, while each new probe pushes the PTO back.
-			if new_largest {
-				self.detect_lost_packets(now, space, true);
-				self.set_loss_detection_timer(now);
-			}
 			return Ok(());
 		}
 
@@ -2859,9 +2854,10 @@ impl Connection {
 	/// can fall past `hard`, so the probe skips both, as a PTO's probe skips the window; the send
 	/// rate cap, a local policy rather than the path's, still holds it. It carries
 	/// only a PING, never stream data, so what it adds is a few dozen bytes per half `soft` until
-	/// `hard` closes the connection. Each forgets the one before it, which nothing would ever
-	/// remove from a peer that keeps talking without acknowledging, so the sent history holds at
-	/// most one however long that goes on; an ACK of a forgotten one still proves the peer heard.
+	/// `hard` closes the connection. They stay tracked, so an outage's probes are declared lost
+	/// with the rest and count toward persistent congestion, but only the latest
+	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
+	/// without acknowledging. An ACK of a forgotten one still proves the peer heard.
 	fn send_keep_alive_probe(&mut self, now: Instant, buf: &mut Vec<u8>) -> Option<Transmit> {
 		if !self.keep_alive_probe || self.spaces[SpaceId::Data].crypto.is_none() {
 			return None;
@@ -2877,11 +2873,13 @@ impl Connection {
 			.as_mut()
 			.and_then(|cap| cap.delay(now, KEEP_ALIVE_PROBE_SIZE))
 		{
-			self.timers.set(Timer::Pacing, at);
+			self.timers.set(Timer::KeepAliveProbe, at);
 			return None;
 		}
+		self.timers.stop(Timer::KeepAliveProbe);
 		self.keep_alive_probe = false;
-		if let Some(old) = self.keep_alive_probe_sent.take()
+		if self.keep_alive_probes_sent.len() >= MAX_TRACKED_PROBES
+			&& let Some(old) = self.keep_alive_probes_sent.pop_front()
 			&& let Some(packet) = self.spaces[SpaceId::Data].sent_packets.remove(old)
 		{
 			self.remove_in_flight(&packet);
@@ -2902,7 +2900,7 @@ impl Connection {
 		trace!("sending keep-alive probe");
 		buf.write(frame::FrameType::PING);
 		self.stats.frame_tx.ping += 1;
-		self.keep_alive_probe_sent = Some(builder.exact_number);
+		self.keep_alive_probes_sent.push_back(builder.exact_number);
 		builder.finish_and_track(
 			now,
 			self,
@@ -5247,6 +5245,11 @@ const MIN_PACKET_SPACE: usize = MAX_HANDSHAKE_HEADER_SIZE + 32;
 ///
 /// An unvalidated path's datagram may be this small, as one answering a migrated peer's PING.
 const MIN_SHORT_PACKET_SPACE: usize = 1 + MAX_CID_SIZE + 4 + 32;
+
+/// The most keep-alive probes kept in the sent history: every probe of an outage up to `hard`
+/// unless `soft` is under a sixteenth of it, and under 1.5 KB past the congestion
+/// window from a peer that keeps talking without acknowledging
+const MAX_TRACKED_PROBES: usize = 32;
 
 /// The most a keep-alive probe takes, which the send rate cap must allow before it goes: a short
 /// header, a PING with the padding header protection may need, and a 16-byte AEAD tag
