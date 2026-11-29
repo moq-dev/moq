@@ -209,6 +209,24 @@ describe("output", () => {
 		expect(symmetric.exitCode).not.toBe(0);
 	});
 
+	test("generate writes a public key into a pipe", () => {
+		if (process.platform === "win32") return;
+		const key = join(dir, "key.jwk");
+		// Through `| cat`, since Bun's own stdout pipe is a socket that `/dev/stdout` cannot open.
+		const piped = Bun.spawnSync([
+			"sh",
+			"-c",
+			'bun "$0" generate --algorithm ES256 --out "$1" --public /dev/stdout | cat',
+			CLI,
+			key,
+		]);
+		expect(piped.stderr.toString()).toBe("");
+		expect(piped.exitCode).toBe(0);
+		const printed = piped.stdout.toString().trim();
+		expect(JSON.parse(Buffer.from(printed, "base64url").toString()).d).toBeUndefined();
+		expect(JSON.parse(Buffer.from(readFileSync(key, "utf-8"), "base64url").toString()).d).toBeDefined();
+	});
+
 	test("verify writes the verified claims as normalized JSON", () => {
 		const key = join(dir, "key.jwk");
 		const token = join(dir, "token.jwt");

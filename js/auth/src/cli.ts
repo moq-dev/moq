@@ -209,9 +209,13 @@ function write(output: Output, contents: string) {
 		console.log(contents);
 		return;
 	}
-	// Windows has no equivalent of the mode bits, so the file inherits the directory's ACL.
-	if (output.secret && process.platform !== "win32") fchmodSync(output.fd, 0o600);
-	ftruncateSync(output.fd);
+	// A pipe or FIFO (`--public /dev/stdout | cmd`) keeps nothing to tighten or truncate, and
+	// ftruncate fails on one.
+	if (fstatSync(output.fd).isFile()) {
+		// Windows has no equivalent of the mode bits, so the file inherits the directory's ACL.
+		if (output.secret && process.platform !== "win32") fchmodSync(output.fd, 0o600);
+		ftruncateSync(output.fd);
+	}
 	// writeFileSync loops until every byte lands, unlike writeSync's single short-write-prone call.
 	writeFileSync(output.fd, contents);
 }

@@ -904,16 +904,20 @@ impl Output {
 			return Ok(());
 		};
 		let mut file = handle.as_file();
-		// The open's mode only applies to a new file; tighten an existing one before the write.
-		// Windows has no mode bits; the file inherits the directory's ACL.
-		#[cfg(unix)]
-		if self.secret {
-			use std::os::unix::fs::PermissionsExt;
-			file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+		// A pipe or FIFO (`--public /dev/stdout | cmd`) keeps nothing to tighten or truncate, and
+		// truncating one fails.
+		if file.metadata()?.is_file() {
+			// The open's mode only applies to a new file; tighten an existing one before the write.
+			// Windows has no mode bits; the file inherits the directory's ACL.
+			#[cfg(unix)]
+			if self.secret {
+				use std::os::unix::fs::PermissionsExt;
+				file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+			}
+			file.set_len(0)?;
 		}
 		#[cfg(not(unix))]
 		let _ = self.secret;
-		file.set_len(0)?;
 		io::Write::write_all(&mut file, encoded.as_bytes()).context("failed to write key")
 	}
 
@@ -1595,6 +1599,23 @@ link = "none"
 		let _output = Output::create(&path, true).unwrap();
 		let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
 		assert_eq!(mode, 0o600);
+	}
+
+	// `--public /dev/stdout | cmd` hands the CLI a pipe, which cannot be truncated.
+	#[cfg(unix)]
+	#[test]
+	fn a_key_writes_into_a_pipe() {
+		use std::io::Read;
+		use std::os::fd::AsRawFd;
+
+		let (mut reader, writer) = std::io::pipe().unwrap();
+		let path = PathBuf::from(format!("/dev/fd/{}", writer.as_raw_fd()));
+		let key = moq_auth::Key::generate(Algorithm::ES256, None).unwrap();
+		Output::create(&path, false).unwrap().write(&key).unwrap();
+		drop(writer);
+		let mut written = String::new();
+		reader.read_to_string(&mut written).unwrap();
+		assert_eq!(written, key.to_base64().unwrap());
 	}
 
 	#[tokio::test]
