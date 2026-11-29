@@ -46,7 +46,8 @@ impl Log {
 	/// Install this as the process-wide tracing subscriber.
 	///
 	/// `RUST_LOG` overrides the configured level. Without the `env-filter` feature it
-	/// takes only levels and `target=level` directives, and errors on anything else.
+	/// takes only levels, `target=level`, and field-presence `target[{field}]=level`
+	/// directives, and errors on anything else.
 	/// Logs go to stderr, or to
 	/// logcat on Android. Errors if a subscriber is already installed, so call
 	/// it once at startup.
@@ -102,8 +103,9 @@ impl Log {
 /// The `Targets` filter for a `RUST_LOG` value, else `level`, under [`CAPS`].
 ///
 /// Empty directives, such as a trailing comma leaves, are skipped: `Targets` would read
-/// one as a global `error`. A span or field filter is an error rather than a target name
-/// that matches nothing.
+/// one as a global `error`. `Targets` applies field-presence filters (`target[{field}]`),
+/// but would read a span filter (`target[span]`) as a target name that matches nothing,
+/// so that is an error.
 #[cfg_attr(
 	feature = "env-filter",
 	allow(dead_code, reason = "only the build without env-filter logs through it")
@@ -117,9 +119,13 @@ fn targets(rust_log: Option<&str>, level: LevelFilter) -> crate::Result<tracing_
 		.map(str::trim)
 		.filter(|directive| !directive.is_empty())
 		.collect();
-	if let Some(directive) = directives.iter().find(|directive| directive.contains(['[', '{'])) {
+	let span = |directive: &&&str| {
+		let selector = directive.split('=').next().unwrap_or_default();
+		selector.replacen("[{", "", 1).contains(['[', '{'])
+	};
+	if let Some(directive) = directives.iter().find(span) {
 		return Err(crate::Error::Directive(format!(
-			"{directive}: span and field filters need the moq-tokio `env-filter` feature"
+			"{directive}: span filters need the moq-tokio `env-filter` feature"
 		)));
 	}
 	let targets = match directives.is_empty() {
@@ -219,8 +225,20 @@ mod tests {
 	#[test]
 	fn targets_refuse_what_they_cannot_apply() {
 		// `Targets` would read a span filter as a target name that matches nothing.
-		assert!(targets(Some("info,moq_net[session]=debug"), LevelFilter::INFO).is_err());
-		assert!(targets(Some("moq_net=loud"), LevelFilter::INFO).is_err());
+		for rust_log in [
+			"info,moq_net[session]=debug",
+			"moq_net[session{id}]=debug",
+			"moq_net=loud",
+		] {
+			assert!(targets(Some(rust_log), LevelFilter::INFO).is_err(), "{rust_log}");
+		}
+	}
+
+	#[test]
+	fn targets_keep_field_presence_filters() {
+		let filter = targets(Some("info,moq_net::client[{version}]=debug"), LevelFilter::ERROR).unwrap();
+		assert!(filter.would_enable("moq_ffi", &tracing::Level::INFO));
+		assert!(filter.to_string().contains("moq_net::client[{version}]=debug"));
 	}
 
 	fn redact(url: &str) -> String {

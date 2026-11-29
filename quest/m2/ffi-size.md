@@ -45,7 +45,7 @@ The reductions:
 2. Drop dependencies the bindings never use: `EnvFilter`'s regex,
    `notify`, and `toml`, behind `moq-tokio`'s `env-filter`, `watch`, and
    `toml` features, which `moq-ffi` leaves off. Without them `RUST_LOG` takes
-   only `target=level` directives and TLS files are read once. 3.2% of each
+   only `target=level` and field-presence directives and TLS files are read once. 3.2% of each
    deflated library. `reqwest` and `hyper` (0.39 MiB) stay: an `http://` relay
    URL fetches its `/certificate.sha256` with them, and the Kotlin smoke lane
    uses it.
