@@ -1370,7 +1370,9 @@ void main() {
     broadcast.close();
   });
 
-  test('a video write while another is in flight is busy', () async {
+  // A failed call carries its retry verdict and shutdown flag: a write after the finish finds
+  // the producer closed.
+  test('a video write after its finish is closed', () async {
     final broadcast = BroadcastProducer();
     final video = await moq_video.Producer.open(
       catalog: moq_media.CatalogProducer(broadcast: broadcast),
@@ -1393,20 +1395,16 @@ void main() {
       data: Uint8List(320 * 240 * 4),
     );
 
-    // The first write holds the encoder until it returns, so the second fails
-    // at once instead of queueing its picture.
-    final first = video.write(frame: picture(0));
+    await video.write(frame: picture(0));
+    await video.finish();
     await expectLater(
       video.write(frame: picture(1)),
       throwsA(
-        isA<BusyMoqException>()
+        isA<ClosedMoqException>()
             .having((error) => error.retry, 'retry', Retry.same)
-            .having((error) => error.isShutdown, 'isShutdown', isFalse),
+            .having((error) => error.isShutdown, 'isShutdown', isTrue),
       ),
     );
-    await first;
-    await video.write(frame: picture(1));
-    await video.finish();
     broadcast.close();
   });
 
