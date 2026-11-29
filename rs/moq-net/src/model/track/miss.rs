@@ -925,8 +925,12 @@ impl Misses {
 	) -> RangeSet<u64> {
 		let mut asks = RangeSet::new();
 		// On a copy no subscription feeds, a bounded window's holes are misses up to its
-		// end, since no feed will deliver them nor produce anything to judge them below.
-		let bound = bound.filter(|_| state.unfed).and_then(|end| end.checked_sub(1));
+		// end, since no feed will deliver them nor produce anything to judge them below. Only
+		// within the history the copy reached: a key past it may yet be produced, which the
+		// subscription the read asks for delivers (see `TrackState::reached`).
+		let bound = (bound.filter(|_| state.unfed))
+			.map(|end| state.reached_end().map_or(end, |reached| end.min(reached)))
+			.and_then(|end| end.checked_sub(1));
 		// The feed's start is unknown until the serving session resolves it, and readers
 		// take nothing from a cache that does not reflect the feed.
 		if matches!(state.start, super::FeedStart::Pending(_)) || !state.readable() && bound.is_none() {

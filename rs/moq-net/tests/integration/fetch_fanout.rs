@@ -94,3 +94,58 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 		assert!(track.subscription().is_none());
 	}
 }
+
+/// A relay asks its upstream once for each group a viewer fetches the moment it is written,
+/// past what the relay's copy knows: the request the read makes, never a fill beside it.
+#[kio::test]
+async fn a_group_fetched_as_written_is_asked_upstream_once() {
+	// FETCH's lite stream type is 3 on lite-06; lite-07 asks with a bounded SUBSCRIBE (2).
+	for (version, kind) in [("moq-lite-06", 3), ("moq-lite-07-wip", 2)] {
+		let version: Version = version.parse().unwrap();
+		let publisher = origin(1);
+		let broadcast = publisher.route("room", origin::RouteOptions::default()).unwrap();
+		let track = broadcast
+			.broadcast()
+			.create_track(
+				"video",
+				track::Info::default()
+					.with_timescale(moq_net::Timescale::MILLI)
+					.with_max_age(None),
+			)
+			.unwrap();
+		let relay = origin(2);
+		let mut options = MockConnectOptions::new(version);
+		options.client_publish = Some(publisher.consume());
+		options.server_subscribe = Some(relay.clone());
+		let upstream = connect_mock(options).await;
+		let viewer = origin(3);
+		let mut options = MockConnectOptions::new(version);
+		options.server_publish = Some(relay.consume());
+		options.client_subscribe = Some(viewer.clone());
+		let _downstream = connect_mock(options).await;
+		let remote = viewer
+			.consume()
+			.follow("room", None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		for round in 0..5 {
+			let mut group = track.append_next().unwrap();
+			let key = group.start;
+			for _ in 0..4 {
+				group
+					.write_frame(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
+					.unwrap();
+			}
+			group.finish().unwrap();
+			let mut group = remote.track("video").unwrap().fetch_group(key, None).await.unwrap();
+			while group.read_frame().await.unwrap().is_some() {}
+			let asked = (upstream.server_transport.bidi_types().into_iter())
+				.filter(|found| *found == kind)
+				.count();
+			assert_eq!(asked, round + 1, "{version}: group {key}");
+		}
+	}
+}

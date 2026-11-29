@@ -1797,29 +1797,27 @@ impl TrackState {
 					.all(|(_, hole)| hole.stale_budget().is_none_or(|stale| budget <= stale)))
 	}
 
-	/// Whether `subscription`, an [exact bounded](Subscription::exact_bounded) read, ends below
-	/// the newest key the track holds or its upstream reported, or at that group once it is
-	/// held whole. Fills answer such a read, so it needs no subscription upstream. The newest
-	/// group may still be growing, which only a feed delivers.
+	/// Whether `subscription`, an [exact bounded](Subscription::exact_bounded) read, ends within
+	/// the [history reached](Self::reached_end). Fills answer such a read, so it needs no
+	/// subscription upstream.
 	fn reached(&self, subscription: &Subscription) -> bool {
-		if !subscription.exact_bounded() {
-			return false;
-		}
-		let Some(last) = subscription.end().and_then(|end| end.checked_sub(1)) else {
-			return false;
-		};
+		subscription.exact_bounded()
+			&& subscription
+				.end()
+				.is_some_and(|end| end > 0 && self.reached_end().is_some_and(|reached| end <= reached))
+	}
+
+	/// The end, exclusive, of the history this track reached: below the newest key it holds or
+	/// its upstream reported, and that group too once it is held whole. The newest group may
+	/// still be growing, which only a feed delivers, and a key past it may yet be produced.
+	fn reached_end(&self) -> Option<u64> {
 		let newest = (self.max_key)
 			.max(self.newest_produced)
 			.max(self.cache.largest().map(|largest| largest.group))
-			.max(self.object_edge.map(|((group, _), _)| group));
-		let Some(newest) = newest else {
-			return false;
-		};
-		last < newest
-			|| last == newest
-				&& self
-					.covering_group(newest, 0)
-					.is_some_and(|group| group.live_first_frame() == Some(0) && group.is_finished())
+			.max(self.object_edge.map(|((group, _), _)| group))?;
+		let whole = (self.covering_group(newest, 0))
+			.is_some_and(|group| group.live_first_frame() == Some(0) && group.is_finished());
+		Some(newest.saturating_add(whole.into()))
 	}
 
 	/// The upstream publisher's Largest Object, unless a frame or group received since its
