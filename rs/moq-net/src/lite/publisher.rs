@@ -15326,7 +15326,7 @@ mod serve_group_test {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::lite::test_transport::{Close, ScriptedSession, SinkSend, SinkSession};
+	use crate::lite::test_transport::{Close, ScriptedSession, Sent, SinkSend, SinkSession};
 	use crate::model::ProduceTest;
 	use crate::{broadcast, coding::Encode};
 	use futures::FutureExt;
@@ -17115,6 +17115,122 @@ mod tests {
 			1,
 			"a new priority did not reach the groups"
 		);
+	}
+
+	/// When a lite-07 subscriber's FIN lands relative to its bounded SUBSCRIBE.
+	#[derive(Clone, Copy, Debug)]
+	enum Fin {
+		/// In the SUBSCRIBE's own packet.
+		WithSubscribe,
+		/// While the track resolves.
+		Resolving,
+		/// Once the subscription runs.
+		Running,
+	}
+
+	/// What the publisher sends for a bounded SUBSCRIBE of group 3 whose FIN lands `fin`: the
+	/// subscribe stream's bytes, then each group stream's, by stream.
+	async fn bounded_subscribe(fin: Fin) -> Vec<(usize, Sent)> {
+		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
+		let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
+		let mut dynamic = broadcast.broadcast().requests();
+		broadcast.announce().unwrap();
+
+		let peer_setup = crate::lite::PeerSetup::new(false, crate::transport::Address::Setup);
+		peer_setup.set(crate::lite::Setup::default()).unwrap();
+		let (_, goaway) = crate::goaway::Handle::new(true);
+		let version = Version::Lite07;
+		let groups = ScriptedSession::new(Vec::new()).with_groups();
+		let publisher = Publisher::new(PublisherConfig {
+			estimate: kio::Producer::default().weak(),
+			runtime: crate::time::sim(),
+			session: crate::driver::Transport::new(groups.clone()),
+			origin: origin.consume(),
+			version,
+			peer_setup,
+			goaway,
+			peer_node: None,
+			subscriptions: Default::default(),
+			auth: crate::auth::Link::new(false),
+			peer_grant: Default::default(),
+			client: false,
+		});
+
+		let position = |group| Some(lite::Anchor::Absolute(track::Position { group, frame: 0 }));
+		let mut script = Vec::new();
+		lite::Subscribe {
+			order: crate::track::Order::Ascending,
+			identity: None,
+			node: None,
+			id: 0,
+			broadcast: crate::Path::from_static("room"),
+			track: "video".into(),
+			priority: 0,
+			max_delay: None,
+			ranges: vec![lite::Range {
+				start: position(3),
+				end: position(4),
+				priority: 0,
+				order: crate::track::Order::Ascending,
+			}],
+			meta: false,
+		}
+		.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
+		.unwrap();
+		let session = ScriptedSession::new(script);
+		if let Fin::WithSubscribe = fin {
+			session.close(Close::Fin);
+		}
+		let (send, recv) = kio::wait(|waiter| {
+			<ScriptedSession as crate::transport::poll::Session>::poll_open_bi(&session, waiter, Default::default())
+		})
+		.await
+		.unwrap();
+		let stream = Stream::<Transport, Version> {
+			writer: Writer::new(crate::transport::boxed::SendStream::new(send), version),
+			reader: crate::coding::Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
+		};
+		let mut serve = RequestServe::<SubscribeServe>::new(publisher.shared.clone(), stream);
+		assert!(!drive(&mut serve).await, "{fin:?}: ended before its track resolved");
+		if let Fin::Resolving = fin {
+			session.close(Close::Fin);
+			assert!(!drive(&mut serve).await, "{fin:?}: ended before its track resolved");
+		}
+		let track = dynamic
+			.requested_track()
+			.now_or_never()
+			.expect("track requested")
+			.unwrap()
+			.accept(crate::track::Info::timed());
+		for key in [0, 3, 5] {
+			let mut group = track.create_group(group::Info { start: key }).unwrap();
+			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			group.finish().unwrap();
+		}
+		if let Fin::Running = fin {
+			assert!(!drive(&mut serve).await, "{fin:?}: ended before its FIN");
+			session.close(Close::Fin);
+		}
+		assert!(drive(&mut serve).await, "{fin:?}: still serving");
+
+		let mut sent = session.log.trail();
+		sent.extend(groups.log.trail().into_iter().map(|(id, sent)| (id + 1, sent)));
+		sent
+	}
+
+	/// A lite-07 bounded SUBSCRIBE answers alike whenever its FIN lands: the one engine serving
+	/// every SUBSCRIBE sends the same START, group, and end, whether the FIN shares the
+	/// SUBSCRIBE's packet or follows it while the track resolves or once it runs.
+	#[kio::test]
+	async fn a_subscriber_fin_answers_alike_whenever_it_lands() {
+		let with = bounded_subscribe(Fin::WithSubscribe).await;
+		assert!(
+			with.iter().any(|(id, sent)| *id > 0 && matches!(sent, Sent::Write(_))),
+			"no group went out: {with:?}"
+		);
+		for fin in [Fin::Resolving, Fin::Running] {
+			assert_eq!(bounded_subscribe(fin).await, with, "{fin:?}");
+		}
 	}
 
 	/// A cold relay fills a bounded request from the group's head, so its cache does not
