@@ -1705,7 +1705,12 @@ fn raw_loc_video_uses_the_declared_catalog_container() {
 
 	let timestamp_us = 42_000;
 	let payload = b"codec frame";
-	let loc = moq_loc::encode(timestamp_us, payload).unwrap();
+	let loc = moq_loc::encode(&moq_loc::Frame {
+		timestamp: timestamp_us,
+		timescale: None,
+		payload: bytes::Bytes::from_static(payload),
+	})
+	.unwrap();
 	let group = id(track_group(track, &loc, micros(timestamp_us)));
 	assert_eq!(moq_publish_group_finish(group), 0);
 

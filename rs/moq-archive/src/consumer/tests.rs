@@ -28,7 +28,7 @@ impl Archive {
 
 	/// A timed track, timescale 1000, or an untimed one.
 	async fn track(&self, track: &str, priority: i8, timed: bool) {
-		let info = Info::new(priority, timed.then_some(1000)).unwrap();
+		let info = Info::new(priority, timed.then_some(Timescale::MILLI)).unwrap();
 		self.store.put_info(track, &info).await.unwrap();
 	}
 
@@ -754,7 +754,7 @@ async fn an_empty_or_unrecognized_prefix_is_refused() {
 		let archive = Archive::new();
 		archive.raw("video/.info", info).await;
 		archive.raw(key, b"x").await;
-		assert_eq!(open(archive.store.clone()).await, Some(Error::Version(version)));
+		assert!(matches!(open(archive.store.clone()).await, Some(Error::Version(v)) if v == version));
 	}
 
 	// A directory that is not a canonical track name.

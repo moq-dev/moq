@@ -1,16 +1,8 @@
-import * as z from "zod/mini";
-
-/** Schema for a catalog track reference, identified by name. */
-export const TrackSchema = z.object({
-	name: z.string(),
-});
-/** A catalog track reference, identified by name. */
-export type Track = z.infer<typeof TrackSchema>;
-
 /**
  * The name of an entry's track in its broadcast: its `track` when set, otherwise its ID (its key
- * in the catalog). Every reader subscribes through this so the two never diverge.
+ * in the catalog). Every reader subscribes through this so the two never diverge. Mirrors Rust's
+ * `Reference::track`.
  */
-export function track(id: string, config: { track?: string }): string {
+export function track(config: { track?: string }, id: string): string {
 	return config.track ?? id;
 }

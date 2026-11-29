@@ -81,7 +81,7 @@ impl TryFrom<MoqJsonWindowConfig> for moq_json::window::Config {
 		if let Some(records) = config.checkpoint_records {
 			let records = usize::try_from(records)
 				.ok()
-				.filter(|&records| records > 0)
+				.and_then(std::num::NonZeroUsize::new)
 				.ok_or_else(|| MoqError::JsonTrack {
 					reason: format!("invalid checkpoint_records: {records}"),
 				})?;

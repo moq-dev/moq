@@ -198,10 +198,6 @@ pub enum Error {
 	/// mapping, or a catalog root `clock` would change or clear the producer's fixed clock.
 	#[error("timestamp cannot be mapped onto the broadcast clock: {0}")]
 	UnmappableTimestamp(String),
-	/// Tried to set an application catalog section whose name collides with a
-	/// reserved media section (`video`/`audio`).
-	#[error("reserved catalog section: {0}")]
-	ReservedSection(String),
 
 	/// A rendition declared a container `kind` this build does not recognize, so its
 	/// frames cannot be parsed. Such a rendition must be ignored, not guessed at.

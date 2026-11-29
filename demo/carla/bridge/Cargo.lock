@@ -551,6 +551,7 @@ dependencies = [
  "hex",
  "kio",
  "moq-json",
+ "moq-msf",
  "moq-net",
  "serde",
  "serde_json",

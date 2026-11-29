@@ -29,6 +29,15 @@ impl<E: CatalogExt> Consumer<E> {
 		}
 	}
 
+	/// Wait for the consumer's subscription to resolve, returning the catalog track's info.
+	///
+	/// Fails with [`Error::Moq`](crate::Error::Moq) if the catalog is refused or missing; see
+	/// [`hang::catalog::Consumer::poll_info`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
+		self.inner.poll_info(waiter).map(|info| info.map_err(lift))
+	}
+
 	/// Get the next catalog update and the timestamp it takes effect at, or `None` once the track ends.
 	///
 	/// The timestamp is on the broadcast's media timeline: a derivative republishing that media
@@ -40,13 +49,16 @@ impl<E: CatalogExt> Consumer<E> {
 	/// [`Error::Moq`](crate::Error::Moq).
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<moq_json::Timed<Catalog<E>>>>> {
-		self.inner.poll_next(waiter).map(|next| match next {
-			Ok(next) => Ok(next),
-			// Lifted to this crate's variants, which `Source` reports for the same faults.
-			Err(hang::Error::Moq(err)) => Err(crate::Error::Moq(err)),
-			Err(hang::Error::EscapingBroadcast(rel)) => Err(crate::Error::EscapingBroadcast(rel)),
-			Err(err) => Err(crate::Error::Hang(err)),
-		})
+		self.inner.poll_next(waiter).map(|next| next.map_err(lift))
+	}
+}
+
+/// Lift a hang error to this crate's variants, which `Source` reports for the same faults.
+fn lift(err: hang::Error) -> crate::Error {
+	match err {
+		hang::Error::Moq(err) => crate::Error::Moq(err),
+		hang::Error::EscapingBroadcast(rel) => crate::Error::EscapingBroadcast(rel),
+		err => crate::Error::Hang(err),
 	}
 }
 

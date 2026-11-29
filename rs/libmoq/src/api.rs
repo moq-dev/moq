@@ -4560,11 +4560,10 @@ pub unsafe extern "C" fn moq_publish_json_window(
 		let name = unsafe { ffi::parse_str(name, name_len)? };
 		let config = unsafe { config.as_ref() }.ok_or(Error::InvalidPointer)?;
 		let mut producer = moq_json::window::Config::default();
-		if config.checkpoint_records > 0 {
-			let records = usize::try_from(config.checkpoint_records)
-				.map_err(|_| Error::InvalidConfig(format!("checkpoint_records {}", config.checkpoint_records)))?;
-			producer = producer.with_checkpoint_records(records);
-		}
+		let records = usize::try_from(config.checkpoint_records)
+			.map_err(|_| Error::InvalidConfig(format!("checkpoint_records {}", config.checkpoint_records)))?;
+		// Zero is the C ABI's "unbounded".
+		producer.checkpoint_records = std::num::NonZeroUsize::new(records);
 		State::lock().publish.json_window(broadcast, name, producer)
 	})
 }

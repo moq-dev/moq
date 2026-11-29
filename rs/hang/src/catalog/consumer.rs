@@ -38,6 +38,15 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		}
 	}
 
+	/// Wait for the consumer's subscription to resolve, returning the catalog track's info.
+	///
+	/// Fails with [`Error::Moq`](crate::Error::Moq) if the catalog is refused or missing, on the
+	/// same subscription the reads use; see [`moq_json::snapshot::Consumer::poll_info`].
+	#[cfg_attr(feature = "async", kio::wrapper)]
+	pub fn poll_info(&mut self, waiter: &kio::Waiter) -> Poll<Result<moq_net::track::Info>> {
+		Poll::Ready(ready!(self.inner.poll_info(waiter)).map_err(json_error))
+	}
+
 	/// Get the next catalog update and its timestamp, or `None` when the track ends.
 	///
 	/// The update takes effect at `at` on the broadcast's media timeline, so a caller holds one it
@@ -58,11 +67,7 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 			true => ready!(self.inner.poll_next(waiter)),
 			false => ready!(self.inner.poll_latest(waiter)),
 		};
-		let next = next.map_err(|err| match err {
-			// A transport failure stays typed so callers can tell a lost source from a bad catalog.
-			moq_json::Error::Net(err) => crate::Error::Moq(err),
-			err => crate::Error::Json(err.to_string()),
-		})?;
+		let next = next.map_err(json_error)?;
 		let Some(moq_json::Timed { value, at }) = next else {
 			return Poll::Ready(Ok(None));
 		};
@@ -70,6 +75,14 @@ impl<E: DeserializeOwned + Default> Consumer<E> {
 		catalog.check_renditions()?;
 		check_resolvable(&self.base, &catalog)?;
 		Poll::Ready(Ok(Some(moq_json::Timed::new(catalog, at))))
+	}
+}
+
+fn json_error(err: moq_json::Error) -> crate::Error {
+	match err {
+		// A transport failure stays typed so callers can tell a lost source from a bad catalog.
+		moq_json::Error::Net(err) => crate::Error::Moq(err),
+		err => crate::Error::Json(err.to_string()),
 	}
 }
 
@@ -221,6 +234,19 @@ mod test {
 			}
 			assert_eq!(read, expected, "a {delay}ms delay");
 		}
+	}
+
+	#[tokio::test]
+	async fn a_refused_catalog_fails_the_subscribe() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let request = broadcast.reserve_track(Catalog::DEFAULT_NAME).unwrap();
+		let consumer = broadcast.consume();
+		let subscribing = Catalog::<()>::subscribe(&consumer);
+		request.reject(moq_net::Error::NotFound);
+		assert!(matches!(
+			subscribing.await,
+			Err(crate::Error::Moq(moq_net::Error::NotFound))
+		));
 	}
 
 	#[tokio::test]

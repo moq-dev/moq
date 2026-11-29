@@ -351,7 +351,7 @@ export class Decoder {
 			clock: this.#clock,
 			broadcast: active,
 			track,
-			name: Catalog.track(track, playback),
+			name: Catalog.track(playback, track),
 			config: playback.decoder,
 			identity: key,
 			stats: this.#out.stats,

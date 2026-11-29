@@ -443,14 +443,7 @@ pub(super) fn info(info: &Info) -> Result<track::Info> {
 	Ok(track::Info::default()
 		.with_priority(info.priority)
 		.with_max_age(None)
-		.with_timescale(timescale(info)?))
-}
-
-/// A stored track's timescale, `None` when untimed.
-pub(super) fn timescale(info: &Info) -> Result<Option<Timescale>> {
-	info.timescale
-		.map(|timescale| Timescale::new(timescale).map_err(|_| Error::Timescale(timescale)))
-		.transpose()
+		.with_timescale(info.timescale))
 }
 
 /// Whether a stored frame's timestamp is below the newest before it in its group. An archive
