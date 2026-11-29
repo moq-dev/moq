@@ -434,7 +434,7 @@ pub(super) struct Head {
 /// nothing, and the frames go with the last reader holding this. A loan (see
 /// [`Self::lent`]) holds a head with no copy behind it.
 pub(super) struct Handoff {
-	state: Option<kio::ConsumerWeak<GroupState>>,
+	state: Option<kio::UncountedConsumer<GroupState>>,
 	salvaged: Mutex<Option<Salvage>>,
 }
 
@@ -3616,7 +3616,7 @@ impl Handle {
 	/// Whether `other` is a handle to this same group.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 
 	/// Whether the group opened its first frame or finished, so the track counts it as
@@ -3800,7 +3800,7 @@ impl Handle {
 	/// [`abort_unwanted`](Self::abort_unwanted): the closed check and the count share its
 	/// lock, so a consumer either exists in time to decline the abort or is never made.
 	pub(super) fn try_consume(&self) -> Option<Consumer> {
-		let state = self.state.weak().try_consume()?;
+		let state = self.state.uncounted().try_consume()?;
 		self.hold();
 		Some(self.consumer(state))
 	}
@@ -3915,7 +3915,7 @@ impl Handle {
 	pub(crate) fn demand(&self) -> Demand {
 		Demand {
 			key: self.info.start,
-			state: self.state.weak(),
+			state: self.state.uncounted(),
 			prev: None,
 		}
 	}
@@ -4013,7 +4013,7 @@ fn settle(poll: Poll<std::result::Result<Result<()>, kio::Ref<'_, GroupState>>>)
 /// current value.
 pub struct Demand {
 	key: u64,
-	state: kio::ProducerWeak<GroupState>,
+	state: kio::UncountedProducer<GroupState>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -4060,7 +4060,11 @@ impl Demand {
 	/// Resolves once the group's outcome is final: `Ok` once finished, or the abort error.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
-		settle(self.state.consume_weak().poll(waiter, |state| state.poll_outcome()))
+		settle(
+			self.state
+				.consume_uncounted()
+				.poll(waiter, |state| state.poll_outcome()),
+		)
 	}
 
 	fn abort_reason(&self) -> Error {
@@ -4824,7 +4828,7 @@ impl Consumer {
 			return handoff;
 		}
 		let shared = Arc::new(Handoff {
-			state: Some(self.cursor.state.weak()),
+			state: Some(self.cursor.state.uncounted()),
 			salvaged: Mutex::default(),
 		});
 		*handoff = Arc::downgrade(&shared);

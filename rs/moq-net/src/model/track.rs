@@ -1826,7 +1826,7 @@ impl TrackState {
 
 	/// [`Self::ask`] for a [`Subscriber::refresh`] caller, who waits for the request to be
 	/// sent and withdraws it by dropping the [`Refreshing`].
-	fn request(state: &kio::ConsumerWeak<TrackState>) -> Refreshing {
+	fn request(state: &kio::UncountedConsumer<TrackState>) -> Refreshing {
 		let Some((at, subscriptions)) = Self::admit(state.read(), Ask::Refresh) else {
 			return Refreshing::done();
 		};
@@ -6834,7 +6834,7 @@ impl Producer {
 
 	/// Return true if this is the same track.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 
 	/// Create a weak reference that doesn't prevent auto-close.
@@ -6856,7 +6856,7 @@ impl Producer {
 	/// handle is weak, so holding one neither keeps the track alive nor pins its
 	/// cached groups.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.weak())
+		Demand::new(self.name.clone(), self.state.uncounted())
 	}
 
 	/// Get a consumer handle for this in-process track.
@@ -6864,7 +6864,7 @@ impl Producer {
 	/// Unlike a wire subscription, the info is already known, so a subscription
 	/// opened from this handle resolves immediately.
 	pub fn consume(&self) -> Consumer {
-		Consumer::new(self.name.clone(), self.state.weak().consume_weak())
+		Consumer::new(self.name.clone(), self.state.uncounted().consume_uncounted())
 	}
 
 	/// Subscribing to this in-process track, resolving synchronously.
@@ -7125,7 +7125,7 @@ impl Requests {
 
 	/// Watch subscriber demand without keeping the track alive.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.weak())
+		Demand::new(self.name.clone(), self.state.uncounted())
 	}
 }
 
@@ -7580,7 +7580,7 @@ impl AbortHandle {
 #[derive(Clone)]
 pub(super) struct TrackWeak {
 	key: Key,
-	state: kio::ProducerWeak<TrackState>,
+	state: kio::UncountedProducer<TrackState>,
 }
 
 impl TrackWeak {
@@ -7588,7 +7588,7 @@ impl TrackWeak {
 		let meta = state.read().meta;
 		Self {
 			key: Key { name, meta },
-			state: state.weak(),
+			state: state.uncounted(),
 		}
 	}
 
@@ -7618,8 +7618,8 @@ impl TrackWeak {
 	}
 
 	/// Read the cached track without joining its demand.
-	pub(super) fn peek(&self) -> kio::ConsumerWeak<TrackState> {
-		self.state.consume_weak()
+	pub(super) fn peek(&self) -> kio::UncountedConsumer<TrackState> {
+		self.state.consume_uncounted()
 	}
 
 	/// The broadcast lookup key (clone is a refcount bump, and the same name `Arc` is shared
@@ -7642,7 +7642,7 @@ impl TrackWeak {
 	/// Closes the state like [`Producer::abort`], so a [`Request`] still held by the
 	/// publisher can't `accept` its way back to life afterwards.
 	pub(super) fn reject(&self, err: Error) -> bool {
-		let Some(producer) = self.state.produce() else {
+		let Some(producer) = self.state.upgrade() else {
 			return false;
 		};
 		let Ok(mut state) = producer.write() else {
@@ -7700,7 +7700,7 @@ impl TrackWeak {
 	/// lookup either gets a consumer in time to keep it, or finds it closed and asks
 	/// afresh. True once the track is gone.
 	pub(super) fn abort_unwanted(&self, err: Error) -> bool {
-		let Some(producer) = self.state.produce() else {
+		let Some(producer) = self.state.upgrade() else {
 			return true;
 		};
 		match producer.write_unwanted() {
@@ -7740,7 +7740,7 @@ impl super::WeakEntry for TrackWeak {
 	}
 
 	fn same_channel(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -7758,7 +7758,7 @@ impl super::WeakEntry for TrackWeak {
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
 	name: Arc<str>,
-	state: kio::ProducerWeak<TrackState>,
+	state: kio::UncountedProducer<TrackState>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -7770,7 +7770,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(name: Arc<str>, state: kio::ProducerWeak<TrackState>) -> Self {
+	fn new(name: Arc<str>, state: kio::UncountedProducer<TrackState>) -> Self {
 		Self {
 			name,
 			state,
@@ -7882,7 +7882,7 @@ impl Demand {
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		TrackState::settle(
 			self.state
-				.consume_weak()
+				.consume_uncounted()
 				.poll(waiter, |state| state.poll_outcome(waiter)),
 		)
 	}
@@ -7968,7 +7968,7 @@ pub(super) enum DemandState {
 /// A watch-only handle to a track's live arrivals.
 // Legacy fetch batches share one ledger read per poll.
 pub(crate) struct Arrivals {
-	state: kio::ConsumerWeak<TrackState>,
+	state: kio::UncountedConsumer<TrackState>,
 }
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -7976,7 +7976,7 @@ impl Arrivals {
 	/// Whether both handles watch the same track.
 	// A fetch batch may share only one track's arrival ledger.
 	pub(crate) fn same_channel(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 
 	/// Read the ledger and wake its owner when arrivals or terminal bounds change.
@@ -8095,19 +8095,19 @@ pub struct Consumer {
 #[derive(Clone)]
 enum Source {
 	/// One track instance, from its producer or request.
-	Track(kio::ConsumerWeak<TrackState>),
+	Track(kio::UncountedConsumer<TrackState>),
 	/// Whatever the broadcast serves under the name when a request is made, asking for
 	/// the track only then. Once the broadcast has ended, the track it served when the
 	/// handle was made, if any: a handle already handed out keeps reading it. Boxed so the
 	/// handle stays small.
-	Broadcast(Box<broadcast::Consumer>, Option<kio::ConsumerWeak<TrackState>>),
+	Broadcast(Box<broadcast::Consumer>, Option<kio::UncountedConsumer<TrackState>>),
 }
 
 impl Consumer {
 	/// Whether these handles resolve to the same cached track, without subscribing.
 	pub(super) fn same_channel(&self, other: &Self) -> bool {
 		self.with_state(|left| {
-			other.with_state(|right| left.zip(right).is_some_and(|(left, right)| left.same_channel(right)))
+			other.with_state(|right| left.zip(right).is_some_and(|(left, right)| left.is_clone(right)))
 		})
 	}
 
@@ -8122,7 +8122,7 @@ impl Consumer {
 		self.with_state(|state| state?.read().outcome.end()?.error.clone())
 	}
 
-	fn new(name: Arc<str>, state: kio::ConsumerWeak<TrackState>) -> Self {
+	fn new(name: Arc<str>, state: kio::UncountedConsumer<TrackState>) -> Self {
 		let (broadcast, meta) = {
 			let state = state.read();
 			(state.broadcast.clone(), state.meta)
@@ -8144,7 +8144,7 @@ impl Consumer {
 		key: Key,
 		info: Arc<broadcast::Info>,
 		broadcast: broadcast::Consumer,
-		current: Option<kio::ConsumerWeak<TrackState>>,
+		current: Option<kio::UncountedConsumer<TrackState>>,
 	) -> Self {
 		Self {
 			name: key.name,
@@ -8178,7 +8178,7 @@ impl Consumer {
 
 	/// Run `f` on the track instance this handle reads now, without joining its consumer
 	/// count: `None` when an open broadcast serves nothing under the name now.
-	fn with_state<R>(&self, f: impl FnOnce(Option<&kio::ConsumerWeak<TrackState>>) -> R) -> R {
+	fn with_state<R>(&self, f: impl FnOnce(Option<&kio::UncountedConsumer<TrackState>>) -> R) -> R {
 		match &self.source {
 			Source::Track(state) => f(Some(state)),
 			Source::Broadcast(broadcast, current) => f(broadcast.peek_track(&self.key(), current.as_ref()).as_ref()),
@@ -9168,7 +9168,7 @@ impl Resolving {
 			name: self.name.clone(),
 			meta: self.state.read().meta,
 			broadcast: self.broadcast.clone(),
-			source: Source::Track(self.state.weak()),
+			source: Source::Track(self.state.uncounted()),
 			stats: self.stats.clone(),
 			largest: None,
 		}
@@ -9366,7 +9366,7 @@ impl Fetching {
 		// Hand back a consumer sitting where the caller asked rather than at the group's
 		// own start. Coverage was checked first, so this can only skip frames they excluded.
 		let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
-			state: state.weak(),
+			state: state.uncounted(),
 			cache,
 			reading: Reading::new(state.clone()),
 			key,
@@ -9719,7 +9719,7 @@ impl Drift {
 
 /// Keeps one handed-out group tied to the subscription whose cursor selected it.
 struct GroupExpiry {
-	state: kio::ConsumerWeak<TrackState>,
+	state: kio::UncountedConsumer<TrackState>,
 	/// The track's cache account, whose wakes judge a group with nothing above it without
 	/// locking `state`.
 	cache: Arc<cache::Track>,
@@ -9743,7 +9743,7 @@ enum Successors {
 
 /// Keeps one fetched group tied to the publisher's max age.
 struct FetchExpiry {
-	state: kio::ConsumerWeak<TrackState>,
+	state: kio::UncountedConsumer<TrackState>,
 	/// See [`GroupExpiry::cache`].
 	cache: Arc<cache::Track>,
 	reading: Reading,
@@ -9762,7 +9762,7 @@ impl Reading {
 	}
 
 	/// The same hold on the copy a reader moved to, unless the group already ended.
-	fn moved(&self, track: &kio::ConsumerWeak<TrackState>) -> Self {
+	fn moved(&self, track: &kio::UncountedConsumer<TrackState>) -> Self {
 		let held = self.0.lock().unwrap_or_else(PoisonError::into_inner).is_some();
 		Self(Mutex::new(held.then(|| track.consume())))
 	}
@@ -12402,7 +12402,7 @@ impl Cursor {
 	fn deliver(&self, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		group.with_expiry(Arc::new(GroupExpiry {
-			state: self.state.weak(),
+			state: self.state.uncounted(),
 			cache: self.cache.clone(),
 			reading: Reading::new(self.state.clone()),
 			subscription: self.subscription.consume(),
@@ -13396,8 +13396,8 @@ pub struct Control {
 /// The track a reader's refresh asks: its own, or for a front's reader, the copy serving it.
 #[derive(Clone)]
 enum Target {
-	Plain(kio::ConsumerWeak<TrackState>),
-	Front(kio::ConsumerWeak<TrackState>),
+	Plain(kio::UncountedConsumer<TrackState>),
+	Front(kio::UncountedConsumer<TrackState>),
 }
 
 impl Target {
@@ -13412,15 +13412,15 @@ impl Target {
 /// What a [`Control`] needs to republish a plain cursor's [`Published`] window.
 #[derive(Clone)]
 struct Republish {
-	state: kio::ConsumerWeak<TrackState>,
-	published: kio::ProducerWeak<Published>,
+	state: kio::UncountedConsumer<TrackState>,
+	published: kio::UncountedProducer<Published>,
 }
 
 impl Republish {
 	/// Resolve the ranges in `preferences` as the cursor will, and publish them under the
 	/// cap the cursor holds then, unless the cursor already published them or newer.
 	fn publish(&self, preferences: &Preferences) {
-		let Some(published) = self.published.produce() else {
+		let Some(published) = self.published.upgrade() else {
 			return;
 		};
 		let (ranges, since, revision) = {
@@ -13520,8 +13520,8 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn consume(&self) -> Consumer {
 		let state = match &self.inner {
-			Inner::Plain(cursor) => cursor.state.weak(),
-			Inner::Resume(_, logical) => logical.state.weak(),
+			Inner::Plain(cursor) => cursor.state.uncounted(),
+			Inner::Resume(_, logical) => logical.state.uncounted(),
 		};
 		Consumer::new(self.name.clone(), state)
 	}
@@ -13532,8 +13532,8 @@ impl Subscriber {
 			Inner::Plain(cursor) => Control {
 				subscription: cursor.subscription.clone(),
 				republish: Some(Republish {
-					state: cursor.state.weak(),
-					published: cursor.published.weak(),
+					state: cursor.state.uncounted(),
+					published: cursor.published.uncounted(),
 				}),
 				mirror: None,
 				target: self.target(),
@@ -13549,8 +13549,8 @@ impl Subscriber {
 
 	fn target(&self) -> Target {
 		match &self.inner {
-			Inner::Plain(cursor) => Target::Plain(cursor.state.weak()),
-			Inner::Resume(_, logical) => Target::Front(logical.state.weak()),
+			Inner::Plain(cursor) => Target::Plain(cursor.state.uncounted()),
+			Inner::Resume(_, logical) => Target::Front(logical.state.uncounted()),
 		}
 	}
 
@@ -14281,7 +14281,7 @@ impl Subscriber {
 	/// Whether `other` was cloned from this subscriber (shares the same underlying state).
 	pub fn is_clone(&self, other: &Self) -> bool {
 		match (&self.inner, &other.inner) {
-			(Inner::Plain(a), Inner::Plain(b)) => a.state.same_channel(&b.state),
+			(Inner::Plain(a), Inner::Plain(b)) => a.state.is_clone(&b.state),
 			(Inner::Resume(a, _), Inner::Resume(b, _)) => a.subscription().same_channel(b.subscription()),
 			_ => false,
 		}
@@ -15213,7 +15213,7 @@ pub struct Refreshing {
 /// logical track is open, it asks the copy serving next, so only the logical track closing
 /// rejects it.
 struct Failover {
-	logical: kio::ConsumerWeak<TrackState>,
+	logical: kio::UncountedConsumer<TrackState>,
 	routes: super::resume::Consumer,
 	/// The route generation of the copy last asked.
 	asked: u64,
@@ -15266,7 +15266,7 @@ impl Failover {
 
 /// A caller's claim on a pending request: [`Refreshing`] without the parked waiter.
 struct Ticket {
-	state: kio::ConsumerWeak<TrackState>,
+	state: kio::UncountedConsumer<TrackState>,
 	subscriptions: SubscriptionsLock,
 	epoch: u64,
 }
@@ -15289,7 +15289,7 @@ impl Refreshing {
 	}
 
 	/// A request on the logical track `logical`, asking the copy its routes serve.
-	fn front(logical: &kio::ConsumerWeak<TrackState>) -> Self {
+	fn front(logical: &kio::UncountedConsumer<TrackState>) -> Self {
 		let Some(routes) = logical.read().routes.clone() else {
 			return Self::done();
 		};
@@ -16057,7 +16057,7 @@ impl Request {
 
 	/// A [`Consumer`] for the eventual track, usable before the request is accepted.
 	pub fn consume(&self) -> Consumer {
-		Consumer::new(self.name.clone(), self.state.weak().consume_weak())
+		Consumer::new(self.name.clone(), self.state.uncounted().consume_uncounted())
 	}
 
 	/// Create a [`Requests`] handle that serves on-demand fetches of uncached
@@ -16069,7 +16069,7 @@ impl Request {
 
 	/// Watch subscriber demand without keeping the track alive.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.weak())
+		Demand::new(self.name.clone(), self.state.uncounted())
 	}
 
 	/// Join the eventual track's demand, for a request made through its broadcast.
@@ -16079,8 +16079,8 @@ impl Request {
 	}
 
 	/// Read the eventual track without joining its demand.
-	pub(super) fn peek(&self) -> kio::ConsumerWeak<TrackState> {
-		self.state.weak().consume_weak()
+	pub(super) fn peek(&self) -> kio::UncountedConsumer<TrackState> {
+		self.state.uncounted().consume_uncounted()
 	}
 
 	/// Mark this request as taken by a dynamic handler, which alone decides its answer.

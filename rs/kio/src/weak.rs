@@ -14,7 +14,7 @@ use crate::{
 /// A handle that keeps neither the channel open nor its state alive
 /// ([`Producer::downgrade`](crate::Producer::downgrade)).
 ///
-/// Unlike [`ProducerWeak`], which keeps the state allocated so it stays readable after
+/// Unlike [`UncountedProducer`], which keeps the state allocated so it stays readable after
 /// the channel closes, this drops with the last real handle. That makes it the one
 /// handle you can store *inside* the state it points at (a child holding a link back to
 /// its parent, say) without the two keeping each other alive forever.
@@ -43,13 +43,13 @@ impl<T> Weak<T> {
 	/// This counts: while the returned producer lives the channel stays open, and
 	/// dropping it can be what finally closes it.
 	pub fn upgrade(&self) -> Option<Producer<T>> {
-		// Reuse `produce`'s increment-then-check ordering, which is what keeps the
+		// Reuse `UncountedProducer::upgrade`'s increment-then-check ordering, which is what keeps the
 		// last `Producer::drop` from closing the channel out from under us.
-		ProducerWeak {
+		UncountedProducer {
 			state: self.state.upgrade()?,
 			counts: self.counts.clone(),
 		}
-		.produce()
+		.upgrade()
 	}
 
 	/// Read the state while another handle keeps it allocated, even once the channel
@@ -84,22 +84,23 @@ impl<T> std::fmt::Debug for Weak<T> {
 	}
 }
 
-/// A weak handle from the producing side ([`Producer::weak`](crate::Producer::weak)).
+/// A producing-side handle that counts as neither a producer nor a consumer
+/// ([`Producer::uncounted`](crate::Producer::uncounted)).
 ///
-/// Holds no ref count, so it never keeps the channel open. Upgrade it to a [`Producer`]
-/// while the channel is live, or create a [`Consumer`] to read even after closure.
+/// It never keeps the channel open. Upgrade it to a [`Producer`] while the channel is
+/// live, or create a [`Consumer`] to read even after closure.
 ///
 /// It does keep the state *allocated*, which is what lets it read a closed channel's final
 /// value. Reach for [`Weak`] instead when the handle is stored inside that same state.
 #[derive(Debug)]
-pub struct ProducerWeak<T> {
+pub struct UncountedProducer<T> {
 	pub(crate) state: Arc<Channel<T>>,
 	pub(crate) counts: Arc<Counts>,
 }
 
-impl<T> ProducerWeak<T> {
+impl<T> UncountedProducer<T> {
 	/// Upgrade to a [`Producer`], returning `None` if the channel is already closed.
-	pub fn produce(&self) -> Option<Producer<T>> {
+	pub fn upgrade(&self) -> Option<Producer<T>> {
 		{
 			// Registering under the same lock that guards `closed` is what makes the
 			// returned producer keep the channel open: a concurrent last-producer drop
@@ -122,9 +123,9 @@ impl<T> ProducerWeak<T> {
 		crate::consumer::consume(&self.state, &self.counts)
 	}
 
-	/// Create a [`ConsumerWeak`], which reads the state without joining the consumer count.
-	pub fn consume_weak(&self) -> ConsumerWeak<T> {
-		ConsumerWeak {
+	/// Create an [`UncountedConsumer`], which reads the state without joining the consumer count.
+	pub fn consume_uncounted(&self) -> UncountedConsumer<T> {
+		UncountedConsumer {
 			state: self.state.clone(),
 			counts: self.counts.clone(),
 		}
@@ -180,12 +181,12 @@ impl<T> ProducerWeak<T> {
 	}
 
 	/// Returns `true` if both handles share the same underlying state.
-	pub fn same_channel(&self, other: &Self) -> bool {
+	pub fn is_clone(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.state, &other.state)
 	}
 }
 
-impl<T> Clone for ProducerWeak<T> {
+impl<T> Clone for UncountedProducer<T> {
 	fn clone(&self) -> Self {
 		Self {
 			state: self.state.clone(),
@@ -194,17 +195,19 @@ impl<T> Clone for ProducerWeak<T> {
 	}
 }
 
-/// A weak handle from the consuming side ([`Consumer::weak`](crate::Consumer::weak)).
+/// A consuming-side handle that counts as neither a producer nor a consumer
+/// ([`Consumer::uncounted`](crate::Consumer::uncounted)).
 ///
-/// Holds no ref count, so it never keeps the channel open. Unlike [`ProducerWeak`] it can
-/// only mint more [`Consumer`]s, so a read-only handle can never grow write access.
+/// It never keeps the channel open and is never demand. Like [`UncountedProducer`] it keeps
+/// the state allocated, but it can only mint more [`Consumer`]s, so a read-only handle can
+/// never grow write access.
 #[derive(Debug)]
-pub struct ConsumerWeak<T> {
+pub struct UncountedConsumer<T> {
 	pub(crate) state: Arc<Channel<T>>,
 	pub(crate) counts: Arc<Counts>,
 }
 
-impl<T> ConsumerWeak<T> {
+impl<T> UncountedConsumer<T> {
 	/// Create a consumer that can read the final value even after the channel closes.
 	pub fn consume(&self) -> Consumer<T> {
 		crate::consumer::consume(&self.state, &self.counts)
@@ -241,12 +244,12 @@ impl<T> ConsumerWeak<T> {
 	}
 
 	/// Returns `true` if both handles share the same underlying state.
-	pub fn same_channel(&self, other: &Self) -> bool {
+	pub fn is_clone(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.state, &other.state)
 	}
 }
 
-impl<T> Clone for ConsumerWeak<T> {
+impl<T> Clone for UncountedConsumer<T> {
 	fn clone(&self) -> Self {
 		Self {
 			state: self.state.clone(),
@@ -263,38 +266,41 @@ mod test {
 	/// Both check closure before the consumer count, so neither reports `Ok(())` for a
 	/// channel that is merely out of consumers because it's dead.
 	#[tokio::test]
-	async fn weak_and_producer_agree_once_closed() {
+	async fn uncounted_and_producer_agree_once_closed() {
 		let producer = Producer::new(0u32);
-		let weak = producer.weak();
+		let uncounted = producer.uncounted();
 
 		// No consumers were ever created, and the channel is now closed.
-		producer.close().ok().expect("open");
+		producer.close().expect("open");
 
 		for last in [false, true] {
 			assert_eq!(producer.wanted_changed(last).await, Err(Closed));
-			assert_eq!(crate::wait(|w| weak.poll_wanted_changed(w, last)).await, Err(Closed));
+			assert_eq!(
+				crate::wait(|w| uncounted.poll_wanted_changed(w, last)).await,
+				Err(Closed)
+			);
 		}
 	}
 
 	/// While the channel is open the two handles still agree on the consumer count.
 	#[tokio::test]
-	async fn weak_and_producer_agree_while_open() {
+	async fn uncounted_and_producer_agree_while_open() {
 		let producer = Producer::new(0u32);
-		let weak = producer.weak();
+		let uncounted = producer.uncounted();
 
 		assert!(!producer.wanted());
-		assert!(!weak.wanted());
+		assert!(!uncounted.wanted());
 
 		let consumer = producer.consume();
 		assert_eq!(producer.wanted_changed(false).await, Ok(true));
-		assert_eq!(crate::wait(|w| weak.poll_wanted_changed(w, false)).await, Ok(true));
+		assert_eq!(crate::wait(|w| uncounted.poll_wanted_changed(w, false)).await, Ok(true));
 
 		drop(consumer);
-		assert_eq!(crate::wait(|w| weak.poll_wanted_changed(w, true)).await, Ok(false));
+		assert_eq!(crate::wait(|w| uncounted.poll_wanted_changed(w, true)).await, Ok(false));
 	}
 
 	/// A state holding a handle back to itself is still deallocated once the last real
-	/// handle drops. `ProducerWeak` would keep it (and everything it owns) alive forever.
+	/// handle drops. `UncountedProducer` would keep it (and everything it owns) alive forever.
 	#[test]
 	fn weak_breaks_a_self_reference() {
 		struct Node {
@@ -406,10 +412,10 @@ mod test {
 		assert!(consumer.is_closed(), "dropping the last one closes it");
 	}
 
-	/// A weak consumer waits on the value without counting as a reader, so the producer
+	/// An uncounted consumer waits on the value without counting as a reader, so the producer
 	/// never sees demand from it.
 	#[test]
-	fn consumer_weak_polls_without_demand() {
+	fn uncounted_consumer_polls_without_demand() {
 		struct Count(std::sync::atomic::AtomicUsize);
 		impl std::task::Wake for Count {
 			fn wake(self: Arc<Self>) {
@@ -418,7 +424,7 @@ mod test {
 		}
 
 		let producer = Producer::new(0u32);
-		let weak = producer.consume().weak();
+		let uncounted = producer.consume().uncounted();
 		assert!(!producer.wanted());
 
 		let count = Arc::new(Count(Default::default()));
@@ -430,27 +436,31 @@ mod test {
 				Poll::Pending
 			}
 		};
-		assert!(weak.poll(&waiter, changed).is_pending());
-		assert!(!producer.wanted(), "a weak poll counted as a reader");
+		assert!(uncounted.poll(&waiter, changed).is_pending());
+		assert!(!producer.wanted(), "an uncounted poll counted as a reader");
 
 		*producer.write().ok().expect("open") = 3;
-		assert_eq!(count.0.load(Ordering::Relaxed), 1, "the write missed the weak waiter");
-		assert!(matches!(weak.poll(&waiter, changed), Poll::Ready(Ok(3))));
+		assert_eq!(
+			count.0.load(Ordering::Relaxed),
+			1,
+			"the write missed the uncounted waiter"
+		);
+		assert!(matches!(uncounted.poll(&waiter, changed), Poll::Ready(Ok(3))));
 	}
 
 	#[tokio::test]
-	async fn consumer_weak_reads_and_observes_close() {
+	async fn uncounted_consumer_reads_and_observes_close() {
 		let producer = Producer::new(7u32);
 		let consumer = producer.consume();
-		let weak = consumer.weak();
+		let uncounted = consumer.uncounted();
 
-		assert_eq!(*weak.read(), 7);
-		assert!(!weak.is_closed());
+		assert_eq!(*uncounted.read(), 7);
+		assert!(!uncounted.is_closed());
 
 		// Dropping the last producer closes the channel, resolving `closed()`.
 		drop(producer);
-		weak.closed().await;
-		assert!(weak.is_closed());
-		assert!(weak.read().is_closed());
+		uncounted.closed().await;
+		assert!(uncounted.is_closed());
+		assert!(uncounted.read().is_closed());
 	}
 }
