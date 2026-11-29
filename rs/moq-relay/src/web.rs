@@ -211,14 +211,15 @@ impl Web {
 		config: Config,
 	) -> Self {
 		let listen = moq_tokio::listen::Config::default();
+		let server = listen.server().expect("the default listen config is valid");
 		let state = Arc::new(WebState {
 			auth,
 			cluster,
 			certificates,
 			shutdown: crate::shutdown::Observer::disabled(),
 			sessions: crate::session::Registry::new(),
-			timeout: listen.resolved_timeout(),
-			server: listen.server(),
+			timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
+			server,
 			quic: Default::default(),
 		});
 		Self {
@@ -333,14 +334,15 @@ impl Web {
 	/// The timeout closes a connection that sits that long with no complete request in
 	/// flight, including one stalled in its TLS handshake or headers or idle in keep-alive,
 	/// bounds an HTTP request's auth admission (answering 502 past it), and bounds a
-	/// WebSocket's MoQ SETUP after the upgrade. Zero, or a timeout past the clock's range,
-	/// waits forever. Defaults to [`moq_tokio::listen::Config::default`].
-	pub fn with_listen(mut self, listen: &moq_tokio::listen::Config) -> Self {
+	/// WebSocket's MoQ SETUP after the upgrade. `none`, or a timeout past the clock's
+	/// range, waits forever; zero is refused. Defaults to
+	/// [`moq_tokio::listen::Config::default`].
+	pub fn with_listen(mut self, listen: &moq_tokio::listen::Config) -> anyhow::Result<Self> {
 		let state = Arc::get_mut(&mut self.state).expect("with_listen called after routes were built");
-		state.timeout = listen.resolved_timeout();
-		state.server = listen.server();
+		state.timeout = listen.resolved_timeout()?;
+		state.server = listen.server()?;
 		self.versions = listen.versions();
-		self
+		Ok(self)
 	}
 
 	/// A live handle to the accept-loop health of the HTTP/HTTPS listeners, for an
@@ -2322,6 +2324,7 @@ mod tests {
 			// No idle deadline, so a stalled connection outlives serving below.
 			let mut web = Web::new(auth, cluster, certificates, config)
 				.with_listen(&listen(None))
+				.unwrap()
 				.bind()
 				.unwrap();
 			let incoming = rtmp.then(|| web.rtmp().expect("taken once"));
@@ -2484,7 +2487,8 @@ mod tests {
 		let (_, cert, _) = make_certs(&dir);
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		let web = Web::new(auth, cluster, certificates, Config::default())
-			.with_listen(&listen(Some(std::time::Duration::MAX)));
+			.with_listen(&listen(Some(std::time::Duration::MAX)))
+			.unwrap();
 		assert_eq!(web.state.timeout, None);
 	}
 
@@ -2511,6 +2515,7 @@ mod tests {
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		let web = Web::new(auth, cluster, certificates, config)
 			.with_listen(&listen(Some(timeout)))
+			.unwrap()
 			.bind()
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
@@ -2549,6 +2554,7 @@ mod tests {
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		let web = Web::new(auth, cluster, certificates, config)
 			.with_listen(&listen(Some(timeout)))
+			.unwrap()
 			.bind()
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");
@@ -2723,6 +2729,7 @@ mod tests {
 		let certificates = moq_tokio::tls::Certificates::from_pem(&std::fs::read(&cert).unwrap()).unwrap();
 		let web = Web::new(auth, cluster, certificates, config)
 			.with_listen(&listen(None))
+			.unwrap()
 			.bind()
 			.unwrap();
 		let http = web.addrs().http.expect("the HTTP listener is configured");

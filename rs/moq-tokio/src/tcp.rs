@@ -243,7 +243,7 @@ async fn connect_addrs(
 /// server that reads each ClientHello so HTTPS and `tls://` share its port.
 ///
 /// From [`crate::Server::tls_acceptor`]: the listen TLS identity, offering the
-/// same `qmux-01.<protocol>` ALPNs as a [`Listener`] serving `tls://`.
+/// same `qmux-01.<protocol>` ALPNs as the server's own `tls://` listener.
 #[derive(Clone)]
 pub struct TlsAcceptor {
 	config: std::sync::Arc<rustls::ServerConfig>,
@@ -285,7 +285,7 @@ impl TlsAcceptor {
 	///
 	/// The negotiated ALPN picks the qmux wire format. The request reports the
 	/// socket's addresses, the SNI, the negotiated ALPN, and a client certificate
-	/// the config's verifier accepted, as a [`Listener`] serving `tls://` does.
+	/// the config's verifier accepted, as the server's own `tls://` listener does.
 	/// The listen timeout bounds the handshake from this call, and `active` keeps
 	/// the connection counted toward the drain.
 	pub async fn accept<T>(
@@ -325,7 +325,9 @@ impl TlsAcceptor {
 }
 
 /// Listens for incoming qmux connections on a TCP port, plaintext or TLS.
-pub struct Listener {
+///
+/// Crate-private: embedders serve TCP through [`crate::server::Config`].
+pub(crate) struct Listener {
 	listener: tokio::net::TcpListener,
 	protocols: Vec<String>,
 	health: crate::accept::Health,
@@ -383,12 +385,6 @@ impl Listener {
 		self.session = crate::qmux_config(quic);
 		self.tls = self.tls.map(|tls| tls.with_session_config(self.session.clone()));
 		self
-	}
-
-	/// A live handle to this listener's accept-loop health, for an embedder that
-	/// publishes it (see [`crate::accept`]).
-	pub fn accept_health(&self) -> crate::accept::Health {
-		self.health.clone()
 	}
 
 	/// Report into `health` instead of the one this listener made for itself.

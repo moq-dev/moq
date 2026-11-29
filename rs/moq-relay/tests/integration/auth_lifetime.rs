@@ -263,6 +263,7 @@ async fn spawn_ws_relay_with(
 		.collect();
 	let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
 		.with_listen(&listen)
+		.expect("valid listen config")
 		.bind()
 		.expect("bind web listener");
 	let port = web.addrs().http.expect("HTTP listener is configured").port();

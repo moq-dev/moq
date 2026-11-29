@@ -62,9 +62,11 @@ impl crate::listen::Config {
 
 	/// The moq-net server every listener accepts sessions with: its versions, the
 	/// extensions and implementation its SETUP offers, and its accept deadline.
-	pub fn server(&self) -> moq_net::Server {
+	///
+	/// Refuses a zero timeout, as [`resolved_timeout`](Self::resolved_timeout) does.
+	pub fn server(&self) -> crate::Result<moq_net::Server> {
 		let mut server = moq_net::Server::new()
-			.with_timeout(self.resolved_timeout())
+			.with_timeout(self.resolved_timeout()?)
 			.with_versions(self.versions());
 		#[cfg(feature = "relay")]
 		{
@@ -77,7 +79,7 @@ impl crate::listen::Config {
 		if let Some(implementation) = &self.implementation {
 			server = server.with_implementation(implementation);
 		}
-		server
+		Ok(server)
 	}
 
 	/// Whether a QUIC, TCP, or Unix bind is explicitly configured.
@@ -421,7 +423,7 @@ impl Server {
 
 		let tls_stream = tls.map(|tls| TcpTls::new(&config, &versions, tls)).transpose()?;
 
-		let mut moq = config.server().with_stats(stats);
+		let mut moq = config.server()?.with_stats(stats);
 		if let Some(window) = window {
 			moq = moq.with_receive_window(window);
 		}

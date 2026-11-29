@@ -1584,7 +1584,7 @@ pub struct moq_client_config {
 	/// The length in bytes of `bind`.
 	pub bind_len: usize,
 
-	/// How long a dial may take before it gives up.
+	/// How long a dial may take before it gives up, or zero to wait forever.
 	pub connect_timeout_us: u64,
 	/// Whether `connect_timeout_us` is present.
 	pub has_connect_timeout: bool,

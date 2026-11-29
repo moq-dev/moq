@@ -8211,7 +8211,11 @@ fn zero_with_a_flag_set_maps_onto_moq_tokio() {
 	config.has_quic_ping_interval = true;
 	config.quic_idle_timeout_us = 0;
 	config.has_quic_idle_timeout = true;
-	let quic = parsed(&config).quic;
+	config.connect_timeout_us = 0;
+	config.has_connect_timeout = true;
+	let out = parsed(&config);
+	assert_eq!(out.connect.resolve().timeout, None);
+	let quic = out.quic;
 	assert!(quic.validate().is_ok());
 	let quic = quic.resolve();
 	assert_eq!(quic.ping_interval, None);

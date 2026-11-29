@@ -78,6 +78,7 @@ impl Fixture {
 		listen.timeout = Some(moq_tokio::cli::Bound::NONE);
 		let web = web::Web::new(auth, cluster, certificates, config)
 			.with_listen(&listen)
+			.unwrap()
 			.bind()
 			.unwrap();
 		let addr = web.addrs().http.unwrap();

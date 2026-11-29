@@ -123,7 +123,10 @@ pub unsafe fn parse_client(config: Option<&moq_client_config>) -> Result<Config,
 		out.connect.bind = Some(addr);
 	}
 	if config.has_connect_timeout {
-		out.connect.timeout = Some((std::time::Duration::from_micros(config.connect_timeout_us)).into());
+		// The C ABI spells "wait forever" as zero, which moq-tokio refuses.
+		let timeout =
+			(config.connect_timeout_us > 0).then(|| std::time::Duration::from_micros(config.connect_timeout_us));
+		out.connect.timeout = Some(timeout.into());
 	}
 	if config.has_failover_delay {
 		out.connect.race = Some((std::time::Duration::from_micros(config.failover_delay_us)).into());

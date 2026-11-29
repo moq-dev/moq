@@ -18,7 +18,7 @@ Precedence is CLI, then env, then file, then defaults.
 [listen]
 bind = "[::]:443"                    # QUIC (UDP), as --listen. Omit for a stream-only relay.
 version = ["moq-lite-05"]            # Restrict accepted versions. Omit for all but moq-lite-07-wip.
-timeout = "30s"                      # Handshake deadline. "0" waits forever.
+timeout = "30s"                      # Handshake deadline. "none" waits forever; zero is refused.
 
 [listen.reset]
 secret = "/etc/moq/reset.key"        # File holding 64 hex chars. Omit for a random key.
@@ -326,7 +326,7 @@ credential to dial come from `[cluster]`, so the relay refuses to start with
 
 ```toml
 [connect]
-timeout = "30s"                      # Dial plus handshake. "0" waits forever.
+timeout = "30s"                      # Dial plus handshake. "none" waits forever; zero is refused.
 tls.root = ["ca.pem"]                # Trust these CAs (replaces system roots unless system_roots = true).
 tls.cert = "relay.pem"               # Present a client certificate (mTLS to peers and the auth API). Reloaded on change.
 tls.key = "relay.key"

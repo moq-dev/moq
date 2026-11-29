@@ -160,7 +160,7 @@ impl Workers {
 			reset_secret,
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
-		let moq = server.listen.server();
+		let moq = server.listen.server()?;
 		let quic = &server.quic;
 		for (configured, setting) in [
 			(preferred_v4.is_some(), "listen.preferred_v4"),
@@ -492,8 +492,7 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 		);
 		tracing::info!(dir = %dir.display(), "writing qlog");
 	}
-	// The uring transport spells "no idle timeout" as zero.
-	transport.idle_timeout = quic.idle_timeout.unwrap_or_default();
+	transport.idle_timeout = quic.idle_timeout;
 	transport.ping_interval = quic.ping_interval;
 	transport.mtu_discovery = quic.mtu_discovery;
 	// `[quic]` resolves every limit, defaults included, so both runtimes run

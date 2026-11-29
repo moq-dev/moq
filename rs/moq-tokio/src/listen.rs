@@ -473,9 +473,7 @@ impl Config {
 	}
 
 	pub(crate) fn validate(&self) -> crate::Result<()> {
-		if self.resolved_timeout().is_some_and(|timeout| timeout.is_zero()) {
-			return Err(crate::Error::ZeroBound("listen.timeout"));
-		}
+		self.resolved_timeout()?;
 		if self.tcp.tls == Some(true) && self.tcp.bind.is_none() {
 			return Err(crate::Error::NoBackend("--listen-tcp-tls requires --listen-tcp-bind"));
 		}
@@ -560,9 +558,14 @@ impl Config {
 
 	/// How long an accepted connection has to finish its handshake, or `None` to wait
 	/// forever: for `none`, and for a timeout too long for the clock to reach.
-	pub fn resolved_timeout(&self) -> Option<std::time::Duration> {
+	///
+	/// Refuses a zero timeout, which once meant `none`.
+	pub fn resolved_timeout(&self) -> crate::Result<Option<std::time::Duration>> {
 		let timeout: Option<std::time::Duration> = self.timeout.map_or(Some(DEFAULT_TIMEOUT), Into::into);
-		timeout.filter(|&timeout| kio::clock::now().checked_add(timeout).is_some())
+		if timeout.is_some_and(|timeout| timeout.is_zero()) {
+			return Err(crate::Error::ZeroBound("listen.timeout"));
+		}
+		Ok(timeout.filter(|&timeout| kio::clock::now().checked_add(timeout).is_some()))
 	}
 
 	/// The QUIC listener settings, for a runtime outside this crate to map.
@@ -608,7 +611,7 @@ impl Config {
 			bind: bind.clone(),
 			versions: self.versions(),
 			implementation: implementation.clone(),
-			timeout: self.resolved_timeout(),
+			timeout: self.resolved_timeout()?,
 			tls: tls.clone(),
 			preferred_v4: *preferred_v4,
 			preferred_v6: *preferred_v6,
@@ -664,8 +667,13 @@ mod tests {
 			config.validate(),
 			Err(crate::Error::ZeroBound("listen.timeout"))
 		));
+		// Embedders that map the config themselves, skipping validation, are refused too.
+		assert!(matches!(
+			config.server(),
+			Err(crate::Error::ZeroBound("listen.timeout"))
+		));
 		config.timeout = Some(crate::cli::Bound::NONE);
-		assert_eq!(config.resolved_timeout(), None);
+		assert_eq!(config.resolved_timeout().unwrap(), None);
 		assert!(config.validate().is_ok());
 	}
 
@@ -979,26 +987,30 @@ peers = "peers.toml"
 	#[test]
 	fn timeout_defaults_and_disables() {
 		let secs = std::time::Duration::from_secs;
-		assert_eq!(Config::default().resolved_timeout(), Some(DEFAULT_TIMEOUT));
-		assert_eq!(config_from(["test"]).resolved_timeout(), Some(DEFAULT_TIMEOUT));
+		assert_eq!(Config::default().resolved_timeout().unwrap(), Some(DEFAULT_TIMEOUT));
+		assert_eq!(config_from(["test"]).resolved_timeout().unwrap(), Some(DEFAULT_TIMEOUT));
 		assert_eq!(
-			config_from(["test", "--listen-timeout", "3s"]).resolved_timeout(),
+			config_from(["test", "--listen-timeout", "3s"])
+				.resolved_timeout()
+				.unwrap(),
 			Some(secs(3))
 		);
 		assert_eq!(
-			config_from(["test", "--listen-timeout", "none"]).resolved_timeout(),
+			config_from(["test", "--listen-timeout", "none"])
+				.resolved_timeout()
+				.unwrap(),
 			None
 		);
 
 		let config: Config = toml::from_str(r#"timeout = "4s""#).expect("parse");
-		assert_eq!(config.resolved_timeout(), Some(secs(4)));
+		assert_eq!(config.resolved_timeout().unwrap(), Some(secs(4)));
 
 		// Past the clock's range is forever, not a panic on the first accept.
 		let config = Config {
 			timeout: Some((std::time::Duration::MAX).into()),
 			..Default::default()
 		};
-		assert_eq!(config.resolved_timeout(), None);
+		assert_eq!(config.resolved_timeout().unwrap(), None);
 	}
 }
 
@@ -1010,8 +1022,9 @@ mod duration_tests {
 		Config,
 		timeout,
 		"--listen-timeout",
-		|c: &Config| c.resolved_timeout(),
-		Some
+		// A zero, which once meant no deadline, is refused.
+		|c: &Config| c.resolved_timeout().map_err(|_| ()),
+		|value: std::time::Duration| if value.is_zero() { Err(()) } else { Ok(Some(value)) }
 	);
 }
 
