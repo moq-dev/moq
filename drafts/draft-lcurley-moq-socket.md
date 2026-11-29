@@ -176,7 +176,7 @@ Dialer A (.client/A)                            Acceptor B (.server/B)
 If the dialer cancels its `SUBSCRIBE` before acceptance, the acceptor abandons the pending dial and cancels its callback `SUBSCRIBE`.
 If the route to `.server/<B>` fails as unroutable before `B` requests `A`'s half, `A` MAY retry once `.server/<B>` is re-advertised, using a freshly minted `<session>`.
 
-Once a session is rejected or either half ends, endpoints MUST signal resets with an application error code that relays do not retry.
+Once a session is rejected or either half is reset, endpoints MUST signal it with an application error code that relays do not retry; a clean half-close ([TCP](#tcp)) is not a reset.
 Retrying an ended half causes a relay to re-send `SUBSCRIBE` to `.server/<B>`, which is indistinguishable from a new dial without replay protection.
 
 
@@ -194,8 +194,11 @@ An acceptor MUST accept each session at most once, using bounded memory:
 3. **Bounded eviction and monotonic floor:** Evict entries whose `<timestamp>` is older than `now - DIAL_AGE`.
    Maintain a monotonic `floor` equal to the largest evicted `<timestamp>`, and reject any dial with `<timestamp> <= floor`.
    The floor ensures that stepping the acceptor's wall clock backward cannot make a forgotten session appear fresh again.
+4. **Restart:** An acceptor that starts without this state MUST set `floor` to its current time before advertising `.server/<B>`.
+   Dialers mint `<session>` only once `B` is advertised, so no session it could have accepted before the restart passes the floor.
+5. **Capacity:** An acceptor MUST cap the accepted set and reject new dials while it is full, rather than evicting an entry that is still within `DIAL_AGE`.
 
-State is therefore bounded by the number of sessions accepted within `DIAL_AGE`, never by the lifetime number of sessions.
+State is therefore bounded by the cap, never by the lifetime number of sessions or by the acceptor's clock.
 
 Naming both `<dialer>` and `<acceptor>` in the track name independently prevents cross-acceptor replay: if `B` attempts to replay `A`'s dial to a third endpoint `C`, `C` rejects `<acceptor> != C`, and `A` never reserved `<protocol>/<A>/<C>/<session>`.
 
@@ -206,7 +209,7 @@ A reliable, ordered byte stream with TCP semantics {{RFC9293}} maps onto a sessi
 
 ## Track Configuration and Framing
 
-- **Subscription:** Both sides subscribe reliably, in ascending group order, from the start of the track, with no expiration delay budget so late frames are waited for rather than skipped.
+- **Subscription:** Both sides subscribe reliably from the start of the track, with no expiration delay budget so late frames are waited for rather than skipped, and read Groups in ascending Group ID order whatever order they arrive in.
 - **Groups:** Each half carries one long-lived Group for the life of the connection (or rolling Groups when traversing relays with per-group size limits; see [Flow Control Considerations](#flow-control)).
   The initial Group ID SHOULD be chosen randomly (for example a uniform 32-bit integer) so a hop retry or restarted endpoint can never splice bytes from a prior session into an active reader.
 - **Frames:** Each write produces one Frame.
