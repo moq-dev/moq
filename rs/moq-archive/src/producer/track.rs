@@ -163,9 +163,7 @@ impl<S: ObjectStore> Track<S> {
 			Some(next) => Range::from(Start::Time(next.group)),
 			None => Range::ALL,
 		};
-		let subscription = Subscription::default()
-			.with_order(Order::Ascending)
-			.with_ranges([range]);
+		let subscription = Subscription::default().with_ranges([range.with_order(Order::Ascending)]);
 
 		let subscribed = match self.shared.broadcast.track(&self.name) {
 			Ok(track) => track.subscribe(subscription).await,
@@ -179,7 +177,7 @@ impl<S: ObjectStore> Track<S> {
 				return Ok(error(&err));
 			}
 		};
-		// The listing's info may describe an instance the name no longer resolves to, so the
+		// The listing's info may describe an identity the name no longer resolves to, so the
 		// subscribed one's properties are what its frames are stored under.
 		self.properties(subscriber.info()).await?;
 

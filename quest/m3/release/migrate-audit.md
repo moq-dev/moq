@@ -53,6 +53,18 @@ m1 quest on 2026-10-22.
   a group received over moq-transport is checked too, since its time is its
   Group ID, and only a moq-lite-05/06 copy keeps its timestamps unchecked,
   so "serves both on" becomes "serves it on".
+  And [moq-dev/moq#8432](https://github.com/moq-dev/moq/pull/8432) (rind 0.4)
+  deleted `UnsupportedCpu` and `cpu::check`, and made `provider()` return
+  `Provider` and `install_default()` return `()`, none of which any release
+  published: drop the "Shared unsupported CPU error" sections of
+  `rs/moq-auth`, `rs/moq-hls`, and `rs/moq-rtmp`'s `MIGRATE.md`, the
+  CPU-specific text in those and in `rs/moq-tokio`, `rs/moq-uring`,
+  `rs/qmux`, and `rs/moq-relay`'s, and the `?` after `provider()`,
+  `install_default()`, and `rind_rustls::default_provider()`; and point
+  moq-auth's rind link at `kixel-ai/rind`. Keep moq-tokio's other provider
+  notes: `crypto` re-exports moq-crypto's `provider`, `install_default()`
+  keeps an already-installed provider (now returning `()`), and
+  `tls::Error::NoCryptoProvider` is removed.
 - Run the API-diff report on the cut PR and read the diff of the
   hand-written binding wrappers (`py/moq-rs`, `kt/moq`, `dart/moq`,
   `go/wrapper`, `swift`, `cpp/moq`, `cpp/obs`) and of each binary's flags,

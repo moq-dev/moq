@@ -476,8 +476,11 @@ impl Window {
 	) -> Self {
 		let ranges: BTreeMap<u64, Range> = ranges.into_iter().collect();
 		let joining = (ranges.iter())
-			.filter(|(_, range)| range.join().is_some())
-			.map(|(key, _)| (*key, joining(*key)))
+			.filter(|(_, range)| range.join().is_some() || matches!(range.start, Start::Time(_)))
+			.filter_map(|(&key, range)| {
+				let join = joining(key);
+				(range.join().is_some() || matches!(join, Joining::At(_))).then_some((key, join))
+			})
 			.collect();
 		let mut window = Self {
 			ranges: BTreeMap::new(),
@@ -508,7 +511,8 @@ impl Window {
 
 	/// Retire the ranges keyed `retired`, then resolve `added`, leaving every other range
 	/// where it resolved. A key added again replaces its range, but a live join added again
-	/// with only its `max` changed keeps where it started. Costs the ranges edited, never the
+	/// with only its `max` or policy changed keeps where it started, as does any other range
+	/// with only its policy changed. Costs the ranges edited, never the
 	/// rest.
 	pub fn edit(
 		&mut self,
@@ -534,12 +538,16 @@ impl Window {
 			Joining::At(group) => Some(group),
 			Joining::Since(_) => None,
 		};
+		// A live join keeps where it started whatever its `max`, and any range whose policy
+		// alone moved keeps where it resolved.
 		let retuned: BTreeSet<u64> = (added.iter())
 			.filter(|(key, range)| {
-				range
-					.join()
-					.is_some_and(|join| self.ranges.get(key).and_then(Range::join) == Some(join))
-					&& self.joining.get(key).copied().and_then(placed) == placed(joining(*key))
+				let old = self.ranges.get(key);
+				let kept = match range.join() {
+					Some(join) => old.and_then(Range::join) == Some(join),
+					None => old.is_some_and(|old| old != range && old.with_policy(range.policy()) == *range),
+				};
+				kept && self.joining.get(key).copied().and_then(placed) == placed(joining(*key))
 			})
 			.map(|(key, _)| *key)
 			.collect();
@@ -569,8 +577,11 @@ impl Window {
 			self.retire(key);
 			self.ranges.insert(key, range);
 			self.count_budget(&range);
-			if range.join().is_some() {
-				self.joining.insert(key, joining(key));
+			if range.join().is_some() || matches!(range.start, Start::Time(_)) {
+				let join = joining(key);
+				if range.join().is_some() || matches!(join, Joining::At(_)) {
+					self.joining.insert(key, join);
+				}
 			}
 			if !range.is_empty() {
 				self.place_range(key, latest, holdings);
@@ -628,6 +639,40 @@ impl Window {
 			.collect()
 	}
 
+	/// The range keyed `key`, as given.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn range(&self, key: u64) -> Option<&Range> {
+		self.ranges.get(&key)
+	}
+
+	/// Each range with the groups it reads, as [`Self::covering`] counts them: a placed span's
+	/// run, or every group up to its end for a range not placed yet.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn reads(&self) -> impl Iterator<Item = (&Range, ops::RangeInclusive<u64>)> + '_ {
+		let placed = (self.spans.iter()).filter_map(|(id, span)| Some((self.ranges.get(id)?, span.groups.clone()?)));
+		let unplaced = (self.pending.iter().chain(&self.reaching)).filter_map(|id| {
+			let range = self.ranges.get(id).filter(|range| !range.is_empty())?;
+			Some((range, 0..=range.end.unwrap_or(u64::MAX)))
+		});
+		placed.chain(unplaced)
+	}
+
+	/// The ranges covering group `key`, by key, each with the budget `range` of its key gives: a
+	/// range not yet placed may cover any group up to its end, as in [`Self::budget`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub fn covering<'a>(&self, key: u64, range: impl Fn(u64) -> Option<&'a Range>) -> Vec<(u64, Duration)> {
+		let placed = (self.spans.iter())
+			.filter(|(_, span)| span.groups.as_ref().is_some_and(|run| run.contains(&key)))
+			.map(|(id, _)| *id);
+		let unplaced = (self.pending.iter().chain(&self.reaching))
+			.copied()
+			.filter(|id| range(*id).is_some_and(|range| !range.is_empty() && range.end.is_none_or(|last| last >= key)));
+		placed
+			.chain(unplaced)
+			.filter_map(|id| range(id).map(|range| (id, range.budget())))
+			.collect()
+	}
+
 	/// [`Self::budget`] with each range's staleness taken from `ranges`, by key, rather than
 	/// from the range it was placed as: a front's reader places a live join where a copy
 	/// resolved it, as a time start, and the join's groups still go stale past its `max`.
@@ -673,7 +718,6 @@ impl Window {
 
 	/// The time starts still waiting on the groups held: what a received copy asks its
 	/// upstream to place.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub fn asks(&self) -> impl Iterator<Item = u64> + '_ {
 		let mut last = None;
 		self.waiting
@@ -710,19 +754,25 @@ impl Window {
 		self.waiting.last().is_some_and(|&(time, _)| time > floor)
 	}
 
-	/// The times in `times` of the time starts still waiting on the groups held. The group
-	/// containing each starts at or before its time, so one at or past a read's floor and
-	/// below a group may still land between them.
-	pub fn waiting_in<R: ops::RangeBounds<u64> + 'static>(&self, times: R) -> impl Iterator<Item = u64> + '_ {
+	/// The times in `times` of the time starts not yet resolved: waiting on the groups held,
+	/// or on a lookup of the track's history. The group containing each starts at or before
+	/// its time, so one at or past a read's floor and below a group may still land between
+	/// them. Unsorted, and a time two spans share comes twice.
+	pub fn unresolved_in<R: ops::RangeBounds<u64> + Clone + 'static>(
+		&self,
+		times: R,
+	) -> impl Iterator<Item = u64> + '_ {
 		let from = match times.start_bound() {
 			ops::Bound::Included(&start) => start,
 			ops::Bound::Excluded(&start) => start.saturating_add(1),
 			ops::Bound::Unbounded => 0,
 		};
-		self.waiting
-			.range((from, 0)..)
-			.map(|&(time, _)| time)
-			.take_while(move |time| times.contains(time))
+		let looked = times.clone();
+		let waiting =
+			(self.waiting.range((from, 0)..).map(|&(time, _)| time)).take_while(move |time| times.contains(time));
+		let looking =
+			(self.looking.range((from, 0)..).map(|&(time, _)| time)).take_while(move |time| looked.contains(time));
+		waiting.chain(looking)
 	}
 
 	/// Resolve what the groups now held settle: live joins once `latest` exists or an
@@ -815,10 +865,11 @@ impl Window {
 		self.groups.contains(key)
 	}
 
-	/// The lowest group in range, `None` while an anchor waits. Nothing in range floors
-	/// nowhere: group 0.
+	/// The lowest group in range, `None` while an anchor waits, a time start's lookup included:
+	/// it may resolve to a group below every one in range. Nothing in range floors nowhere:
+	/// group 0.
 	pub fn floor(&self) -> Option<u64> {
-		match self.is_pending() || self.unplaced() {
+		match self.is_pending() || self.unplaced() || !self.looking.is_empty() {
 			true => None,
 			false => Some(self.groups.lowest().unwrap_or(0)),
 		}
@@ -901,6 +952,21 @@ impl Window {
 		keys
 	}
 
+	/// Whether a range not yet placed may still come to hold group `key`: placed, it starts at
+	/// or below the group its time or live edge falls in, which may be `key` or one below. A
+	/// time at or past `end`, where group `key` is known to end, falls in a later group, however
+	/// far the range got placing it.
+	pub fn may_hold(&self, key: u64, end: Option<u64>) -> bool {
+		let before = |time: u64| end.is_none_or(|end| time < end);
+		let reaches = |k: &u64| {
+			self.ranges
+				.get(k)
+				.is_some_and(|range| range.end.is_none_or(|end| end >= key) && range.time().is_none_or(before))
+		};
+		self.pending.iter().chain(&self.reaching).any(reaches)
+			|| (self.waiting.iter().chain(&self.looking)).any(|(time, k)| before(*time) && reaches(k))
+	}
+
 	/// Each time start that names no group yet, with its range's end: waiting on a first
 	/// group, reaching back past every group held, waiting on one, or looking one up. Costs
 	/// those, nothing once every time start names a group.
@@ -968,6 +1034,12 @@ impl Window {
 		self.from(&self.groups, from)
 	}
 
+	/// The groups the placed ranges name from `from` on, lowest first: unlike [`Self::runs`],
+	/// a live join still waiting on a first group names none of them.
+	pub fn placed(&self, from: u64) -> impl Iterator<Item = ops::RangeInclusive<u64>> + '_ {
+		self.groups.runs(from)
+	}
+
 	/// The groups in range from `from` on that a miss may ask for, lowest first: all of
 	/// them but those starting before a time start that fell before every group held.
 	pub fn missable(&self, from: u64) -> impl Iterator<Item = ops::RangeInclusive<u64>> + '_ {
@@ -978,6 +1050,12 @@ impl Window {
 		let all = self.is_pending().then_some(from..=u64::MAX);
 		let runs = (!self.is_pending()).then(|| groups.runs(from));
 		all.into_iter().chain(runs.into_iter().flatten())
+	}
+
+	/// The groups the ranges placed so far hold, as [`Self::holds`] judges, even while an anchor
+	/// still waits.
+	pub fn held(&self) -> &Cover {
+		&self.groups
 	}
 
 	/// The groups in range, `None` while a live join waits on a first group and every group is.
@@ -1094,6 +1172,8 @@ impl Window {
 		// Every end includes its group.
 		let end = range.end.and_then(|end| end.checked_add(1));
 		let (anchor, asks) = match range.start {
+			// Exact group placement (lite-07 Position): never falls back to an earlier group.
+			Start::Time(_) if let Some(Joining::At(group)) = self.joining.get(&key) => (Some(*group), false),
 			Start::Time(time) => (Some(time), true),
 			// The oldest group held.
 			Start::Oldest => (None, false),
@@ -1638,7 +1718,11 @@ mod tests {
 			Some(time) => Start::Time(time),
 			None => Start::Oldest,
 		};
-		Range { start, end: end.into() }
+		Range {
+			start,
+			end: end.into(),
+			..Default::default()
+		}
 	}
 
 	/// A live join `min` behind the live edge, or with no lag limit for `None`.
@@ -1649,6 +1733,7 @@ mod tests {
 				max: None,
 			},
 			end: end.into(),
+			..Default::default()
 		}
 	}
 
@@ -1894,6 +1979,7 @@ mod tests {
 				max,
 			},
 			end,
+			..Default::default()
 		};
 		let ranges: BTreeMap<u64, Range> = [
 			(0, join(40, Some(narrow), None)),
@@ -1967,6 +2053,7 @@ mod tests {
 		let history = Range {
 			start: Start::Time(5001),
 			end: Some(8999),
+			..Default::default()
 		};
 		let max = Duration::from_secs(1);
 		let join = Range::from(Start::Live {

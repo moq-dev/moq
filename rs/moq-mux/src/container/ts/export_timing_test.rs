@@ -162,7 +162,7 @@ impl Live {
 			.audio
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		let audio = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Audio));
+		let audio = Producer::new(track, HangContainer::legacy(crate::container::Kind::Audio));
 
 		Self {
 			source: crate::source::announced(&consumer).await,
@@ -319,6 +319,7 @@ impl Live {
 		};
 		Frame {
 			timestamp: Timestamp::from_micros(presented.strict_add_signed(self.offset)).unwrap(),
+			decode: None,
 			duration: None,
 			payload: length_prefixed(&[&slice]),
 			keyframe,
@@ -392,6 +393,7 @@ impl Live {
 		self.audio
 			.write(Frame {
 				timestamp: Timestamp::from_micros((index * AUDIO_US).strict_add_signed(self.offset)).unwrap(),
+				decode: None,
 				duration: None,
 				payload: audio_payload(index),
 				keyframe: index.is_multiple_of(AUDIO_GROUP),
@@ -481,7 +483,7 @@ impl Live {
 
 /// Write one video frame to `group`.
 fn write_video(group: &mut moq_net::group::Producer, frame: Frame) {
-	HangContainer::Legacy(crate::container::Kind::Video)
+	HangContainer::legacy(crate::container::Kind::Video)
 		.write(group, &[frame])
 		.unwrap();
 }
@@ -986,7 +988,7 @@ async fn an_unmarked_step_while_acquiring_keeps_the_export_rendering() {
 
 // A publisher that dies leaves the last video frames it sent held for their DTS, and nothing
 // settles them until frames come again. Where the receiver is not told the source changed (a
-// replacement on a protocol under another instance, or the other half of a 1+1 pair), those come on the
+// replacement on a protocol under another identity, or the other half of a 1+1 pair), those come on the
 // same timeline after the silence. In the field the held frames then went into a schedule that had
 // already gone past them, and the export ended on a missed decode deadline.
 
@@ -1101,7 +1103,7 @@ async fn a_successor_settles_held_video_across_a_skip_or_restart() {
 				// A microsecond before the keyframe that resumes: group starts strictly increase.
 				let at = live.tick * VIDEO_US - 1;
 				let mut marker = live.video.append_group(Timestamp::from_micros(at).unwrap()).unwrap();
-				HangContainer::Legacy(crate::container::Kind::Video)
+				HangContainer::legacy(crate::container::Kind::Video)
 					.write(&mut marker, &[crate::container::test_util::raw_frame(at, b"", true)])
 					.unwrap();
 				marker.finish().unwrap();

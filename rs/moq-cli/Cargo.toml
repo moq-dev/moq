@@ -123,7 +123,7 @@ moq-relay = { workspace = true }
 moq-rtmp = { workspace = true }
 moq-rtsp = { workspace = true }
 moq-srt = { workspace = true }
-moq-tokio = { workspace = true }
+moq-tokio = { workspace = true, features = ["env-filter", "toml", "watch"] }
 moq-transcode = { workspace = true, optional = true }
 moq-video = { workspace = true, optional = true }
 moq-webrtc = { workspace = true }

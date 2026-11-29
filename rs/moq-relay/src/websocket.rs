@@ -674,15 +674,15 @@ mod tests {
 	}
 
 	/// Regression: a WebSocket peer that goes silent without closing must be
-	/// reaped by the keep-alive, not held open forever.
+	/// reaped by the WebSocket Ping timeout, not held open forever.
 	///
-	/// Without `with_keep_alive` on the server's upgrade, nothing in the stack
+	/// Without `with_ping` on the server's upgrade, nothing in the stack
 	/// bounds this: qmux's handshake timeout has already passed, WebSocket has no
 	/// idle timeout of its own, and the OS won't probe for hours. The session --
 	/// and every broadcast announced through it -- would live until the process
 	/// restarts. Time is paused, so the 5s ping / 30s deadline elapse instantly.
 	#[tokio::test(start_paused = true)]
-	async fn keep_alive_reaps_a_silent_peer() {
+	async fn ping_reaps_a_silent_peer() {
 		let alpn = format!("{}{}", preferred_qmux_prefix(), newest_moq_alpn());
 		let (server_io, client_io) = tokio::io::duplex(1 << 16);
 		let frozen = Arc::new(AtomicBool::new(false));

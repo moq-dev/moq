@@ -24,7 +24,7 @@ bytes = { workspace = true }
 humantime = { workspace = true }
 kio = { workspace = true, features = ["runtime"] }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true }
+moq-tokio = { workspace = true, features = ["env-filter", "toml", "watch"] }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
