@@ -4312,7 +4312,8 @@ export class Subscriber {
 	#allStale(start: bigint, end: bigint, drift: Drift): boolean {
 		if (start >= end) return true;
 		// The keys just below group `key`, which it bounds. A failed group, or one outside the window,
-		// bounds nothing (see #after), so costs no verdict.
+		// bounds nothing (see #after), so judges no keys below it, though an explicit end still judges
+		// the group itself.
 		const walk = this.#walk(drift);
 		const missing = { own: false, walk };
 		const stale = (key: bigint) => key <= start || this.#staleAt(key - 1n, drift, false, undefined, missing);
