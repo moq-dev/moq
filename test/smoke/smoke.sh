@@ -291,11 +291,14 @@ maven_release() {
 # carries, and the newest stable wrapper, which a wrapper-only release from
 # `release` may have moved past the tag's. Reading the bindings from the
 # repository rather than the GitHub Release tests a publish that lands before its
-# Release record. Every publication's maven-metadata.xml must list its version,
+# Release record. The wrapper the newest GitHub Release's tag carries must be
+# listed too, so a newer publish cannot hide one that stopped short of it. Every
+# publication's maven-metadata.xml must list its version,
 # which the uploader writes only once all its files are up, so a missing or
 # half-uploaded release fails here instead of smoke-testing an older one.
 kotlin_resolve() {
     local release released tag props tagged artifact version metadata
+    local wrappers=() versions=()
     release=$("$SMOKE_DIR/release.sh" moq-ffi-v) || return 1
     released=$(jq -er '.tag_name' <<<"$release") || return 1
     released=${released#moq-ffi-v}
@@ -309,30 +312,38 @@ kotlin_resolve() {
         echo "maven.moq.dev names no stable dev.moq:moq-ffi release" >&2
         return 1
     fi
-    tag="moq-ffi-v$KOTLIN_FFI_VERSION"
-    props=$(curl -sSf --retry 3 --max-time 30 "https://raw.githubusercontent.com/moq-dev/moq/$tag/kt/gradle.properties") || return 1
-    tagged=$(sed -n 's/^moq\.version=//p' <<<"$props" | head -n1)
-    if [[ -z "$tagged" ]]; then
-        echo "no moq.version in $tag's kt/gradle.properties" >&2
-        return 1
-    fi
-    for artifact in moq-ffi-jvm moq-ffi-android moq moq-jvm moq-android; do
-        case $artifact in
-            moq-ffi*) version=$KOTLIN_FFI_VERSION ;;
-            *) version=$tagged ;;
-        esac
-        metadata=$(maven_metadata "$artifact") || return 1
-        if ! grep -qF "<version>$version</version>" <<<"$metadata"; then
-            echo "maven.moq.dev lists no dev.moq:$artifact:$version" >&2
+    # The wrapper the published bindings' tag carries, then the newest GitHub
+    # Release's when that is an older tag.
+    for version in "$KOTLIN_FFI_VERSION" "$released"; do
+        tag="moq-ffi-v$version"
+        props=$(curl -sSf --retry 3 --max-time 30 "https://raw.githubusercontent.com/moq-dev/moq/$tag/kt/gradle.properties") || return 1
+        tagged=$(sed -n 's/^moq\.version=//p' <<<"$props" | head -n1)
+        if [[ -z "$tagged" ]]; then
+            echo "no moq.version in $tag's kt/gradle.properties" >&2
             return 1
         fi
+        wrappers+=("$tagged")
+        [[ "$released" != "$KOTLIN_FFI_VERSION" ]] || break
+    done
+    for artifact in moq-ffi-jvm moq-ffi-android moq moq-jvm moq-android; do
+        case $artifact in
+            moq-ffi*) versions=("$KOTLIN_FFI_VERSION") ;;
+            *) versions=("${wrappers[@]}") ;;
+        esac
+        metadata=$(maven_metadata "$artifact") || return 1
+        for version in "${versions[@]}"; do
+            if ! grep -qF "<version>$version</version>" <<<"$metadata"; then
+                echo "maven.moq.dev lists no dev.moq:$artifact:$version" >&2
+                return 1
+            fi
+        done
         [[ $artifact != moq ]] || KOTLIN_MOQ_VERSION=$(maven_release <<<"$metadata")
     done
     if [[ -z "$KOTLIN_MOQ_VERSION" ]]; then
         echo "maven.moq.dev names no stable dev.moq:moq release" >&2
         return 1
     fi
-    echo "kotlin: dev.moq:moq-ffi:$KOTLIN_FFI_VERSION and dev.moq:moq:$KOTLIN_MOQ_VERSION ($tag carries dev.moq:moq:$tagged)"
+    echo "kotlin: dev.moq:moq-ffi:$KOTLIN_FFI_VERSION and dev.moq:moq:$KOTLIN_MOQ_VERSION (listed: dev.moq:moq ${wrappers[*]})"
 }
 
 # Hand-rolled build: -I/-L/-l with system libs we hardcode here. The baseline
