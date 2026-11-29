@@ -4815,16 +4815,21 @@ export class Subscriber {
 			cutRun(this.#adopted, 0n, walked);
 			if (drift.scope) cutRun(this.#adopted, walked, passed);
 			else {
-				// One pass over the verdicts the span touches, however many disjoint runs the window has.
+				// Only when a window run meets a verdict, and then in one pass over the verdicts the span
+				// touches: a probe costs the window's runs, not the verdicts kept outside them.
 				const adopted = this.#adopted;
-				const from = runsFrom(adopted, walked);
-				let to = from;
-				while (to < adopted.length && adopted[to].start < passed) to++;
-				const kept = subtractRuns(adopted.slice(from, to), this.#window.runs(walked, passed));
-				const same =
-					kept.length === to - from &&
-					kept.every((run, i) => run.start === adopted[from + i].start && run.end === adopted[from + i].end);
-				if (!same) this.#adopted = [...adopted.slice(0, from), ...kept, ...adopted.slice(to)];
+				const runs = this.#window.runs(walked, passed);
+				const meets = (run: Run) => {
+					const at = runsFrom(adopted, run.start);
+					return at < adopted.length && adopted[at].start < run.end;
+				};
+				if (runs.some(meets)) {
+					const from = runsFrom(adopted, walked);
+					let to = from;
+					while (to < adopted.length && adopted[to].start < passed) to++;
+					const kept = subtractRuns(adopted.slice(from, to), runs);
+					this.#adopted = [...adopted.slice(0, from), ...kept, ...adopted.slice(to)];
+				}
 			}
 			const budget = drift.budget;
 			const coverage = this.#coverage();
