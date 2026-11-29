@@ -54,11 +54,12 @@ Guidance, the implementer's to settle:
   immutable: a retry uploads the same staged bundle, and a file already
   present must match its checksum or the run fails. `maven-metadata.xml` is
   the one file rewritten, by merging the new version into the existing list,
-  never dropping one. A version that every metadata file already lists is
+  never dropping one, together with its own checksum files. A version that every metadata file already lists is
   refused.
 - The `dev.moq:moq` wrapper is versioned by hand, so most `moq-ffi` tags
   carry a wrapper version that's already published. Publish the wrapper only
-  when its version is new, and skip it otherwise; an existing version with
+  when its version is new. It counts as reused when its version is already in
+  the wrapper's `maven-metadata.xml`, and is then skipped; reused with
   different bytes fails the run. Give CI a B2
   application key scoped to the bucket that can write but not delete. Keep
   the GPG signatures and checksums Gradle writes, since the signing key
