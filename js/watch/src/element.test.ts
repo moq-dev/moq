@@ -36,7 +36,12 @@ globalThis.MutationObserver = class {
 	observe() {}
 	disconnect() {}
 } as unknown as typeof MutationObserver;
-globalThis.document = { createElement: () => ({ style: {} }) } as unknown as Document;
+// Every node the elements add to the document's head.
+const head: { textContent?: string }[] = [];
+globalThis.document = {
+	createElement: () => ({ style: {} }),
+	head: { append: (node: { textContent?: string }) => head.push(node) },
+} as unknown as Document;
 // Later test files share this process and tell a worker by `document` being undefined.
 afterAll(() => Reflect.deleteProperty(globalThis, "document"));
 globalThis.customElements = {
@@ -85,6 +90,25 @@ test("importing the entrypoint registers <moq-sync>, which refuses an instant de
 	expect(group.cap.asMillis()).toBe(2000);
 	expect(() => group.attributeChangedCallback("cap", null, "soon")).toThrow('cap="soon"');
 	group.sync.close();
+});
+
+test("<moq-sync> lays out as its children by default, which the page's own CSS overrides", () => {
+	require("./element");
+	const MoqSync = registry.get("moq-sync") as unknown as new () => {
+		style: { display?: string };
+		connectedCallback(): void;
+		sync: { close(): void };
+	};
+	const grid = new MoqSync();
+	grid.style.display = "grid";
+	grid.connectedCallback();
+	expect(grid.style.display).toBe("grid");
+	const plain = new MoqSync();
+	plain.connectedCallback();
+	expect(plain.style.display).toBeUndefined();
+	// One default rule for every <moq-sync>, with no specificity for any page rule to beat.
+	expect(head.map((node) => node.textContent)).toEqual([":where(moq-sync) { display: contents; }"]);
+	for (const group of [grid, plain]) group.sync.close();
 });
 
 test("a delay refused inside <moq-sync> plays alone, reported, until the element leaves it", async () => {

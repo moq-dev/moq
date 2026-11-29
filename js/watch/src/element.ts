@@ -807,11 +807,15 @@ function parseCap(value: string | null): Duration {
 	throw new Error(`moq-sync: invalid cap="${value}", expected a duration like "10s"`);
 }
 
+// Whether the document holds `<moq-sync>`'s default style yet.
+let syncStyled = false;
+
 /**
  * The `<moq-sync>` element: plays every `<moq-watch>` inside it in step, showing the same capture
  * instant, aligned through each broadcast's catalog `sync.clock`. A member that can't keep up
  * within the `cap` plays alone and carries an `out-of-sync` attribute until it fits again. Lays out
- * as its children alone (`display: contents`), so it can wrap the cells of a CSS grid.
+ * as its children alone (`display: contents`) by default, so it can wrap the cells of a CSS grid;
+ * the page's own CSS overrides that, as to make it the grid.
  */
 export class MoqSync extends HTMLElement {
 	/** The attributes the browser reports changes to. */
@@ -828,7 +832,12 @@ export class MoqSync extends HTMLElement {
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
-		this.style.display = "contents";
+		if (syncStyled) return;
+		syncStyled = true;
+		// A default with no specificity, so any rule the page sets on `<moq-sync>` wins.
+		const style = document.createElement("style");
+		style.textContent = ":where(moq-sync) { display: contents; }";
+		document.head.append(style);
 	}
 
 	/** Called by the browser when an observed attribute changes. */
