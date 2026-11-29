@@ -18349,6 +18349,10 @@ rec {
             features = [ "std" ];
           }
           {
+            name = "same-file";
+            packageId = "same-file";
+          }
+          {
             name = "sd-notify";
             packageId = "sd-notify";
             target = { target, features }: (target."unix" or false);

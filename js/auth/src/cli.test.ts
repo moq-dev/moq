@@ -1,5 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	linkSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -146,18 +157,30 @@ describe("output", () => {
 		// Both keys in one place would leave the private key where the public one is published.
 		const shared = join(dir, "shared.jwk");
 		const alias = join(dir, "alias");
-		if (process.platform !== "win32") symlinkSync(dir, alias);
-		for (const args of [
+		// One existing file under two names.
+		const linked = join(dir, "linked.jwk");
+		writeFileSync(linked, "");
+		linkSync(linked, join(dir, "link.jwk"));
+		const cases = [
 			["--public", "-"],
 			["--out", shared, "--public", shared],
 			["--out", shared, "--public", join(dir, ".", "shared.jwk")],
-			...(process.platform !== "win32" ? [["--out", shared, "--public", join(alias, "shared.jwk")]] : []),
-		]) {
+			["--out", linked, "--public", join(dir, "link.jwk")],
+		];
+		if (process.platform !== "win32") {
+			symlinkSync(dir, alias);
+			cases.push(["--out", shared, "--public", join(alias, "shared.jwk")]);
+		}
+		// The same new file under a case-folded name, where the filesystem folds case.
+		if (existsSync(join(dir, "LINKED.JWK"))) cases.push(["--out", join(dir, "Shared.jwk"), "--public", shared]);
+		for (const args of cases) {
 			const both = Bun.spawnSync(["bun", CLI, "generate", "--algorithm", "ES256", ...args]);
 			expect(both.exitCode, args.join(" ")).not.toBe(0);
 			expect(both.stderr.toString()).toContain("same destination");
 		}
-		expect(await Bun.file(shared).exists()).toBe(false);
+		const left = readdirSync(dir).filter((name) => name !== "alias");
+		expect(left.sort()).toEqual(["key.jwk", "link.jwk", "linked.jwk"]);
+		expect(readFileSync(linked, "utf-8")).toBe("");
 		const symmetric = Bun.spawnSync(["bun", CLI, "generate", "--out", key, "--public", join(dir, "public.jwk")]);
 		expect(symmetric.exitCode).not.toBe(0);
 	});

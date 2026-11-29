@@ -65,20 +65,30 @@ impl Args {
 					Some(dir) => Some(dir.join(format!("{id}.jwk"))),
 					None => path,
 				};
-				let public = named(public_dir, public);
 				let private = named(out_dir, out).unwrap_or_else(|| PathBuf::from("-"));
-				if let Some(public) = &public
-					&& same_destination(public, &private)
+
+				// Both halves in one place would leave the signing key where the public one is
+				// published. Each file is created, then the two are compared by identity, which
+				// catches every alias of one file (a symlink, a hard link, a case-folded name).
+				// The public key is derived first, so a symmetric key fails without leaving a file.
+				let public = named(public_dir, public)
+					.map(|path| anyhow::Ok((key.public()?, Output::create(&path)?, path)))
+					.transpose()?;
+				let output = Output::create(&private)?;
+				if let Some((_, public, path)) = &public
+					&& public.is(&output)
 				{
+					if public.created {
+						std::fs::remove_file(path)?;
+					}
 					anyhow::bail!(
 						"--out and --public name the same destination; give each key its own file, or --out-dir/--public-dir their own directories"
 					);
 				}
 
-				// Derived before anything is written, so a symmetric key fails without leaving a file.
 				// The public key goes first, so a failed write never replaces the signing key.
-				if let Some(path) = &public {
-					write_key(&key.public()?, path)?;
+				if let Some((public, _, path)) = &public {
+					write_key(public, path)?;
 				}
 				write_key(&key, &private)?;
 			}
@@ -810,30 +820,39 @@ fn is_dash(path: &std::path::Path) -> bool {
 	path == std::path::Path::new("-")
 }
 
-/// Whether two output paths reach the same place: both stdout, or one file however spelled.
-fn same_destination(a: &std::path::Path, b: &std::path::Path) -> bool {
-	if is_dash(a) || is_dash(b) {
-		return is_dash(a) && is_dash(b);
-	}
-	#[cfg(unix)]
-	{
-		// Hard links share one file under two names.
-		use std::os::unix::fs::MetadataExt;
-		if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-			return a.dev() == b.dev() && a.ino() == b.ino();
-		}
-	}
-	matches!((real_destination(a), real_destination(b)), (Some(a), Some(b)) if a == b)
+/// A destination for a key, opened without truncating anything so it can be compared first.
+struct Output {
+	/// The file, or `None` for stdout.
+	handle: Option<same_file::Handle>,
+	/// Whether this run created the file, so a refusal can remove it again.
+	created: bool,
 }
 
-/// The path a write to `path` lands on, with symlinks resolved, even for a file that does not
-/// exist yet: its directory's real path joined with its name.
-fn real_destination(path: &std::path::Path) -> Option<PathBuf> {
-	if let Ok(real) = path.canonicalize() {
-		return Some(real);
+impl Output {
+	fn create(path: &std::path::Path) -> anyhow::Result<Self> {
+		if is_dash(path) {
+			return Ok(Self {
+				handle: None,
+				created: false,
+			});
+		}
+		let created = !path.try_exists()?;
+		let file = std::fs::OpenOptions::new()
+			.write(true)
+			.create(true)
+			.truncate(false)
+			.open(path)
+			.with_context(|| format!("failed to create {}", path.display()))?;
+		Ok(Self {
+			handle: Some(same_file::Handle::from_file(file)?),
+			created,
+		})
 	}
-	let path = std::path::absolute(path).ok()?;
-	Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
+
+	/// Whether both are stdout, or both are one file however it was named.
+	fn is(&self, other: &Self) -> bool {
+		self.handle == other.handle
+	}
 }
 
 fn write_key(key: &moq_auth::Key, path: &std::path::Path) -> anyhow::Result<()> {
@@ -1398,36 +1417,61 @@ link = "none"
 	}
 
 	// Both halves in one place would interleave on stdout, or leave the private key in the
-	// file meant to be published, so it's rejected up front rather than written.
+	// file meant to be published, so it's rejected before any key is written.
 	#[tokio::test]
 	async fn both_keys_to_one_destination_is_rejected() {
 		let dir = tempfile::tempdir().unwrap();
-		let file = dir.path().join("key.jwk");
-		let file = file.to_str().unwrap();
+		let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+		let (file, linked, link) = (path("key.jwk"), path("linked.jwk"), path("link.jwk"));
+		// One existing file under two names.
+		std::fs::write(&linked, "").unwrap();
+		std::fs::hard_link(&linked, &link).unwrap();
+		let mut cases = vec![
+			vec!["--public".to_string(), "-".to_string()],
+			vec!["--out".to_string(), file.clone(), "--public".to_string(), file.clone()],
+			vec![
+				"--out".to_string(),
+				linked.clone(),
+				"--public".to_string(),
+				link.clone(),
+			],
+			vec!["--out-dir".to_string(), path(""), "--public-dir".to_string(), path("")],
+		];
 		// The same new file through a symlinked directory.
 		#[cfg(unix)]
-		let alias = {
-			let alias = dir.path().join("alias");
-			std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
-			alias
-		};
-		#[cfg(not(unix))]
-		let alias = dir.path().to_path_buf();
-		let aliased = alias.join("key.jwk");
-		let aliased = aliased.to_str().unwrap();
-		let dir = dir.path().to_str().unwrap();
-		for args in [
-			&["--public", "-"][..],
-			&["--out", file, "--public", file],
-			&["--out", file, "--public", aliased],
-			&["--out-dir", dir, "--public-dir", dir],
-		] {
-			let argv = [&["moq", "auth", "generate", "--algorithm", "ES256"][..], args].concat();
+		{
+			std::os::unix::fs::symlink(dir.path(), path("alias")).unwrap();
+			cases.push(vec![
+				"--out".to_string(),
+				file.clone(),
+				"--public".to_string(),
+				path("alias/key.jwk"),
+			]);
+		}
+		// The same new file under a case-folded name, where the filesystem folds case.
+		if std::fs::exists(path("LINKED.JWK")).unwrap() {
+			cases.push(vec![
+				"--out".to_string(),
+				path("Key.jwk"),
+				"--public".to_string(),
+				file.clone(),
+			]);
+		}
+
+		for args in &cases {
+			let mut argv = vec!["moq", "auth", "generate", "--algorithm", "ES256"];
+			argv.extend(args.iter().map(String::as_str));
 			let err = run(&argv).await.unwrap_err();
 			assert!(err.to_string().contains("same destination"), "{args:?}: {err}");
 		}
-		let written = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name());
-		assert!(written.filter(|name| name != "alias").count() == 0, "a key was written");
+		let mut written: Vec<_> = std::fs::read_dir(dir.path())
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+			.filter(|name| name != "alias")
+			.collect();
+		written.sort();
+		assert_eq!(written, ["link.jwk", "linked.jwk"], "a file was left behind");
+		assert_eq!(std::fs::read_to_string(&linked).unwrap(), "", "a key was written");
 	}
 
 	#[tokio::test]

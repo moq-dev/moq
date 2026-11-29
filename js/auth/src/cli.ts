@@ -1,7 +1,17 @@
 #!/usr/bin/env node
 
-import { closeSync, fchmodSync, openSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import {
+	closeSync,
+	constants,
+	existsSync,
+	fchmodSync,
+	fstatSync,
+	ftruncateSync,
+	openSync,
+	readFileSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { wall } from "@moq/clock";
 import { Command, Option } from "commander";
 import { base64url } from "jose";
@@ -31,9 +41,6 @@ program
 	)
 	.action(async (options) => {
 		try {
-			if (options.public !== undefined && sameDestination(options.out, options.public)) {
-				throw new Error("--out and --public name the same destination; give each key its own");
-			}
 			const algorithm = options.algorithm as Algorithm;
 			let key = await Key.generate(algorithm, options.id ?? randomKid());
 			if (options.publish || options.subscribe) {
@@ -54,10 +61,29 @@ program
 			const encodeKey = (k: { scope?: Scope }): string =>
 				base64url.encode(JSON.stringify(k.scope ? { ...k, scope: encodeGrants(k.scope) } : k));
 
-			// Derived before anything is written, so a symmetric key fails without leaving a file.
-			// The public key goes first, so a failed write never replaces the signing key.
-			if (options.public !== undefined) output(options.public, encodeKey(Key.public(key)), false);
-			output(options.out, encodeKey(key), true);
+			// Derived before anything is created, so a symmetric key fails without leaving a file.
+			const publicKey = options.public !== undefined ? encodeKey(Key.public(key)) : undefined;
+
+			// Both halves in one place would leave the signing key where the public one is
+			// published. Each file is created, then the two are compared by identity, which
+			// catches every alias of one file (a symlink, a hard link, a case-folded name).
+			const outputs: Output[] = [];
+			try {
+				const pub = options.public !== undefined ? create(options.public, false) : undefined;
+				if (pub) outputs.push(pub);
+				const out = create(options.out, true);
+				outputs.push(out);
+				if (pub && same(pub, out)) {
+					if (pub.created) unlinkSync(options.public);
+					throw new Error("--out and --public name the same destination; give each key its own");
+				}
+
+				// The public key goes first, so a failed write never replaces the signing key.
+				if (pub && publicKey !== undefined) write(pub, publicKey);
+				write(out, encodeKey(key));
+			} finally {
+				for (const output of outputs) if (output.fd !== undefined) closeSync(output.fd);
+			}
 		} catch (error) {
 			console.error("Error generating key:", error instanceof Error ? error.message : error);
 			process.exit(1);
@@ -143,62 +169,48 @@ function randomKid(): string {
 	return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-/** Whether two output paths reach the same place: both stdout, or one file however spelled. */
-function sameDestination(a: string, b: string): boolean {
-	if (a === "-" || b === "-") return a === b;
-	try {
-		// Hard links share one file under two names.
-		const [x, y] = [statSync(a), statSync(b)];
-		return x.dev === y.dev && x.ino === y.ino;
-	} catch {
-		const [x, y] = [realDestination(a), realDestination(b)];
-		return x !== undefined && x === y;
-	}
+/** A destination for a key: stdout, or a file opened without truncating it so it can be compared first. */
+interface Output {
+	fd?: number;
+	/** Whether this run created the file, so a refusal can remove it again. */
+	created: boolean;
+	/** It will hold a private key, so it's restricted to the owner on Unix. */
+	secret: boolean;
+}
+
+/** Open `path` for a key, or stdout for `-`, without writing anything yet. */
+function create(path: string, secret: boolean): Output {
+	if (path === "-") return { created: false, secret };
+	const created = !existsSync(path);
+	const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT, secret ? 0o600 : 0o666);
+	return { fd, created, secret };
+}
+
+/** Whether both are stdout, or both are one file however it was named. */
+function same(a: Output, b: Output): boolean {
+	if (a.fd === undefined || b.fd === undefined) return a.fd === b.fd;
+	// Bigints, since a Windows file index can exceed a double's precision.
+	const [x, y] = [fstatSync(a.fd, { bigint: true }), fstatSync(b.fd, { bigint: true })];
+	return x.dev === y.dev && x.ino === y.ino;
 }
 
 /**
- * The path a write to `path` lands on, with symlinks resolved, even for a file that does not
- * exist yet: its directory's real path joined with its name.
- */
-function realDestination(path: string): string | undefined {
-	try {
-		return realpathSync(path);
-	} catch {
-		try {
-			const absolute = resolve(path);
-			return join(realpathSync(dirname(absolute)), basename(absolute));
-		} catch {
-			return undefined;
-		}
-	}
-}
-
-/** Write `contents` to `path`, or to stdout for `-`, owner-only when it holds a private key. */
-function output(path: string, contents: string, secret: boolean) {
-	if (path === "-") console.log(contents);
-	else if (secret) writePrivateFileSync(path, contents);
-	else writeFileSync(path, contents, "utf-8");
-}
-
-/**
- * Write a file holding private key material, restricted to the owner on Unix.
+ * Replace an output's contents with `contents`, owner-only when it holds a private key.
  *
  * The `mode` on open(2) only applies when the file is created, and is masked by the umask either
  * way. Chmod the handle before writing so overwriting an existing world-readable key tightens it
  * and the secret never sits in a readable file.
  */
-function writePrivateFileSync(path: string, contents: string) {
-	const fd = openSync(path, "w", 0o600);
-	try {
-		// Windows has no equivalent of the mode bits, so the file inherits the directory's ACL.
-		if (process.platform !== "win32") {
-			fchmodSync(fd, 0o600);
-		}
-		// writeFileSync loops until every byte lands, unlike writeSync's single short-write-prone call.
-		writeFileSync(fd, contents);
-	} finally {
-		closeSync(fd);
+function write(output: Output, contents: string) {
+	if (output.fd === undefined) {
+		console.log(contents);
+		return;
 	}
+	// Windows has no equivalent of the mode bits, so the file inherits the directory's ACL.
+	if (output.secret && process.platform !== "win32") fchmodSync(output.fd, 0o600);
+	ftruncateSync(output.fd);
+	// writeFileSync loops until every byte lands, unlike writeSync's single short-write-prone call.
+	writeFileSync(output.fd, contents);
 }
 
 function parseUnixTimestamp(value: string): number {
