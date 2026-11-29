@@ -30,8 +30,8 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     `CidGenerator`) in place of calling `moq_sock::shard::bind`.
 - **`moq-uring` and `moq-relay/src/uring.rs`**:
   - Allow `io_uring` relay workers to accept caller-supplied
-    `Vec<std::net::UdpSocket>` (matching `runtime.workers` count; fail loud on
-    mismatch) in place of binding a `moq_sock::shard` group itself.
+    `Vec<std::net::UdpSocket>` in place of binding a `moq_sock::shard` group
+    itself.
 - **`moq-relay` (`rs/moq-relay/src/relay.rs`)**:
   - Add an additive `#[non_exhaustive]` `Sockets` struct (default empty) with
     optional fields for `quic` (single socket or worker vec), `cluster`
@@ -39,13 +39,21 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
     `tcp` (`TcpListener`), `unix` (`UnixListener`), and `internal`
     (`TcpListener`), and `Relay::load_with_sockets(config, sockets)` (leaving
     `Relay::load(config)` unchanged and additive).
-  - Fail loud at load if (a) `config.handoff.socket.is_some()` while any
-    external socket is supplied, (b) an external socket is supplied for a
-    listener whose matching config bind is unset (avoiding silently ignored
-    sockets), or (c) worker socket count disagrees with `runtime.workers`.
+  - When a caller supplies a worker socket vector and `runtime.workers` is
+    unset, derive the worker count from the supplied vector before running
+    runtime config validation (so multi-worker tokio and `io_uring` select
+    their worker mode automatically without requiring a redundant
+    `runtime.workers` flag). Fail loud at load if (a)
+    `config.handoff.socket.is_some()` while any external socket is supplied,
+    (b) an external socket is supplied for a listener whose matching config
+    bind is unset (avoiding silently ignored sockets), (c) an explicit
+    `runtime.workers` disagrees with the supplied worker socket vector's
+    length, or (d) an empty worker socket vector is supplied.
   - Never unlink an externally bound Unix socket path (matching `Streams::unix`
     in `moq-tokio`).
 - **Tests**: integration tests supplying pre-bound `SO_REUSEPORT` sockets on
   single-socket tokio (`--listen` + `--cluster-listen` + `--web-https-listen`),
-  multi-worker tokio, and Linux `io_uring` workers, plus refusal tests for
-  `handoff.socket` conflict, unset bind mismatch, and worker count mismatch.
+  multi-worker tokio, and Linux `io_uring` workers (including with
+  `runtime.workers` unset so the count derives from the socket vector), plus
+  refusal tests for `handoff.socket` conflict, unset bind mismatch, empty
+  worker vector, and explicit `runtime.workers` count mismatch.
