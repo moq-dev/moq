@@ -1,6 +1,6 @@
 # Breaking API Audit (`release` -> `0.22.0`)
 
-Internal audit and justification of every breaking change between `origin/release` (`b163cab90b`, merge base `d0b086e71b`) and `main` (`3be969a376`: 4,833 commits, 594 `!` commits), plus the six open pre-0.22 API audit PRs (`#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`), the unstarted `m2` audit quests (`net-and-clock.md`, `binding-zero-timeouts.md`), and the follow-up relitigation quests (`frame-writes.md`, `kio-passive-handles.md`, `js-obs-bitrate-and-signals-react.md`).
+Internal audit and justification of every breaking change between `origin/release` (`b163cab90b`, merge base `d0b086e71b`) and `main` (`3be969a376`: 4,833 commits, 594 `!` commits), plus the six open pre-0.22 API audit PRs (`#9919`, `#9920`, `#9922`, `#9923`, `#9924`, `#9930`), the unstarted `m2` audit quests (`net-and-clock.md`, `binding-zero-timeouts.md`), and the follow-up relitigation quests (`frame-writes.md`, `js-obs-bitrate-and-signals-react.md`).
 
 Generated from a live `just api-diff` across all 72 tracked surfaces (31 Rust crates, 39 JS entrypoints, `moq.h`, `moq-ffi` UniFFI), manual inspection of non-diffed surfaces (CLI flags, NixOS options, GStreamer properties, hand-written wrappers, wire/catalog/archive formats), and a source audit of downstream consumers (`moq.pro`, `hang.live`, `kixel.ai`, `studio`, `moq.dev`).
 
@@ -156,7 +156,7 @@ Based on `just api-diff` (against crates.io releases, `origin/release` JS API re
 - **`@moq/clock` (new)**:
   - Keep `until()` exported, fixing timeout handling to reject with `Unsettled` or return a discriminated result (`net-and-clock.md`).
 - **`kio` (`0.6.4` -> `0.7.0`, exempt)**:
-  - Moved back into `rs/kio` (`#9770`), opt-in `async` feature (`#7506`), `same_channel` -> `is_clone`, `Producer::close() -> Result<(), Closed>`, `ProducerWeak`/`ConsumerWeak` -> `ProducerPassive`/`ConsumerPassive` (`passive()`, `consume_passive()`, `#9931`).
+  - Moved back into `rs/kio` (`#9770`), opt-in `async` feature (`#7506`), `same_channel` -> `is_clone`, `Producer::close() -> Result<(), Closed>`, `ProducerWeak`/`ConsumerWeak` -> `ProducerPassive`/`ConsumerPassive` (`passive()`, `consume_passive()`, `#9931` + `#9964`).
 - **`qmux` (`0.7.0` -> `0.8.0`, exempt) & `@moq/qmux` (`0.4.0`, exempt)**:
   - Caller-spawned session driver (`#7494`), credit leasing & flow control (`#7624`), `uds` -> `unix`, `tls::Server` ALPN builders, `Error::ConnectionClosed` -> `ApplicationClosed`, `handshake_timeout: Some(ZERO)` refused (`#9931`). **Justification**: aligns transport error vocabulary with `moq-quic` and eliminates hidden spawned tasks.
 - **`moq-tokio` (`0.19.38` -> `0.22.0`) & `moq-uring` (`0.0.26` -> `0.22.0`) & `moq-sock` (`0.2.0` -> `0.22.0`)**:
