@@ -173,14 +173,15 @@ mkdir -p "$PKG_STAGE/Sources/MoqFFI"
 
 cp "$BINDINGS_DIR/moq.swift" "$PKG_STAGE/Sources/MoqFFI/Generated.swift"
 
-# Dual-license files lifted from the workspace root so the mirror isn't
-# licenseless. Both files are required by the MIT OR Apache-2.0 grant.
-for license in LICENSE-MIT LICENSE-APACHE; do
-    [[ -f "$WORKSPACE_DIR/$license" ]] || {
-        echo "Error: missing $WORKSPACE_DIR/$license" >&2
+# Dual-license files lifted from the workspace root, plus the BSD notice of the
+# vendored Opus (rs/moq-opus) that moq-ffi links, which binary redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE rs/moq-opus/LICENSE:LICENSE-OPUS; do
+    src="$WORKSPACE_DIR/${license%%:*}"
+    [[ -f "$src" ]] || {
+        echo "Error: missing $src" >&2
         exit 1
     }
-    cp "$WORKSPACE_DIR/$license" "$PKG_STAGE/$license"
+    cp "$src" "$PKG_STAGE/${license##*:}"
 done
 
 # Minimal consumer-facing README. The full developer README lives in the
