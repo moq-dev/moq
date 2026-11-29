@@ -8425,7 +8425,8 @@ impl Consumer {
 
 	/// Poll for group `key` falling a full `budget`, clamped to this track's max age,
 	/// behind its live edge, as a reader would judge it, whether the track holds it or not;
-	/// see `TrackState::drifted`. Parks in this track's expiry index, so only a change that
+	/// see `TrackState::drifted`, resolving to the budget the verdict is named by (see
+	/// `TrackState::stale_name`). Parks in this track's expiry index, so only a change that
 	/// can make the group stale, or land it here, wakes it. Pending for good once the track closes.
 	///
 	/// Judged within `within`, a reader's groups and its exclusive cap (see
@@ -8438,17 +8439,17 @@ impl Consumer {
 		within: Option<(Option<Cover>, Option<u64>)>,
 		live: &Arc<Live>,
 		waiter: &kio::Waiter,
-	) -> Poll<()> {
+	) -> Poll<Duration> {
 		let servable = Servable::within(within, live);
 		self.with_state(|state| {
 			let Some(state) = state else {
 				return Poll::Pending;
 			};
 			let state = state.read();
-			let budget = clamp_max_delay(budget, state.max_age_bound());
+			let clamped = clamp_max_delay(budget, state.max_age_bound());
 			state.cache.wakes().watch_held(key, waiter);
-			match state.poll_drifted(key, &servable, budget, None, waiter) {
-				true => Poll::Ready(()),
+			match state.poll_drifted(key, &servable, clamped, None, waiter) {
+				true => Poll::Ready(state.stale_name(budget)),
 				false => Poll::Pending,
 			}
 		})

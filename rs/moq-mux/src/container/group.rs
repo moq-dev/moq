@@ -145,14 +145,14 @@ mod tests {
 		let track = broadcast.create_track("media", timed()).unwrap();
 		let consumer = broadcast.consume();
 
-		let mut media = crate::container::Producer::new(track, Hang::Legacy(crate::container::Kind::Data));
+		let mut media = crate::container::Producer::new(track, Hang::legacy(crate::container::Kind::Data));
 		media.write(frame(1_000_000, b"keyframe", true)).unwrap();
 		media.write(frame(1_020_000, b"delta", false)).unwrap();
 		let _finished = media.finish().unwrap();
 
 		// The group starts at its keyframe, a second in, in the track's milliseconds.
 		let group = consumer.track("media").unwrap().fetch_group(1_000, None).await.unwrap();
-		let mut group = GroupConsumer::new(group, Hang::Legacy(crate::container::Kind::Data));
+		let mut group = GroupConsumer::new(group, Hang::legacy(crate::container::Kind::Data));
 		assert_eq!(group.start(), 1_000);
 
 		let first = group.read().await.unwrap().unwrap();
@@ -216,7 +216,7 @@ mod tests {
 		let track = broadcast.create_track("media", timed()).unwrap();
 		let consumer = broadcast.consume();
 
-		let mut media = crate::container::Producer::new(track, Hang::Legacy(crate::container::Kind::Video));
+		let mut media = crate::container::Producer::new(track, Hang::legacy(crate::container::Kind::Video));
 		media.write(frame(1_000_000, b"keyframe", true)).unwrap();
 		media.write(frame(1_020_000, b"delta", false)).unwrap();
 		media
@@ -225,7 +225,7 @@ mod tests {
 		let _finished = media.finish().unwrap();
 
 		let group = consumer.track("media").unwrap().fetch_group(1_000, None).await.unwrap();
-		let mut group = GroupConsumer::new(group, Hang::Legacy(crate::container::Kind::Video));
+		let mut group = GroupConsumer::new(group, Hang::legacy(crate::container::Kind::Video));
 
 		let first = group.read().await.unwrap().unwrap();
 		assert_eq!(first.payload, b"keyframe".as_slice());
@@ -246,9 +246,9 @@ mod tests {
 
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();
-		let format = Hang::Legacy(crate::container::Kind::Video);
+		let format = Hang::legacy(crate::container::Kind::Video);
 		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		let mut live = GroupConsumer::new(group.consume(), Hang::Legacy(crate::container::Kind::Video));
+		let mut live = GroupConsumer::new(group.consume(), Hang::legacy(crate::container::Kind::Video));
 
 		format
 			.write(&mut group, &[frame(1_000_000, b"keyframe", true)])
@@ -271,9 +271,9 @@ mod tests {
 	async fn a_frame_before_a_malformed_object_is_returned_first() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("media", timed()).unwrap();
-		let format = Hang::Legacy(crate::container::Kind::Video);
+		let format = Hang::legacy(crate::container::Kind::Video);
 		let mut group = track.append_group(moq_net::Timestamp::from_millis(0).unwrap()).unwrap();
-		let mut live = GroupConsumer::new(group.consume(), Hang::Legacy(crate::container::Kind::Video));
+		let mut live = GroupConsumer::new(group.consume(), Hang::legacy(crate::container::Kind::Video));
 
 		format
 			.write(&mut group, &[frame(1_000_000, b"keyframe", true)])
