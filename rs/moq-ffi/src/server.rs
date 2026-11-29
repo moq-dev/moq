@@ -701,9 +701,8 @@ impl MoqRequest {
 					401 | 403 => moq_net::SessionError::Unauthorized,
 					code => moq_net::SessionError::App(code),
 				};
-				answering.settle(request.reject(reject).await.map_err(|err| MoqError::Reject {
-					reason: format!("{err}"),
-				}))
+				request.reject(reject);
+				answering.settle(Ok(()))
 			})
 			.await
 	}

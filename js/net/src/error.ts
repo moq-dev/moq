@@ -91,6 +91,8 @@ export const StreamCode = Object.freeze(
 		TooFarBehind: 0x5 as StreamCode,
 		/** The track's content could not be parsed. */
 		MalformedTrack: 0x12 as StreamCode,
+		/** The request asks what the publisher can't serve on this track, such as a time on a live-only one. */
+		NotSupported: 0x30 as StreamCode,
 		/** The peer took too long to answer a control request. */
 		ControlTimeout: 0x31 as StreamCode,
 		/** The requested broadcast or track does not exist at the peer. */

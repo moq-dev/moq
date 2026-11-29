@@ -1,10 +1,26 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, mock, test } from "bun:test";
 import * as Net from "@moq/net";
-import { Signal } from "@moq/signals";
+import { type Getter, getter, Signal } from "@moq/signals";
+import type { RemoteProps } from "./remote.ts";
 
-// Vite's worklet loader is not available in Bun; discovery does not start audio.
-mock.module("../../watch/src/audio/render-worklet.ts?worklet", () => ({ default: async () => "blob:fake-render" }));
-const { Remote } = await import("./remote.ts");
+// Stands in for a Remote, which would start a player on each path, and records what Room feeds it.
+class FakeRemote {
+	static created: FakeRemote[] = [];
+	readonly camera: Getter<Net.Path.Valid | undefined>;
+	readonly screen: Getter<Net.Path.Valid | undefined>;
+	closed = false;
+
+	constructor(props: RemoteProps) {
+		this.camera = getter(props.camera);
+		this.screen = getter(props.screen);
+		FakeRemote.created.push(this);
+	}
+
+	close() {
+		this.closed = true;
+	}
+}
+mock.module("./remote.ts", () => ({ Remote: FakeRemote }));
 const { Room } = await import("./room.ts");
 
 async function flush() {
@@ -35,19 +51,20 @@ test("room restores the announce prefix and reconciles local identity changes", 
 			},
 		}),
 	} as unknown as Net.Connection;
-	const attach = spyOn(Remote.prototype, "attach").mockImplementation(() => {});
 	const identity = new Signal(Net.Path.from("alice"));
 	const room = new Room({ connection, identity, prefix: Net.Path.from("room-a") });
 	try {
 		await flush();
-		expect(attach).toHaveBeenCalledWith("camera", Net.Path.from("room-a/bob/camera.hang"));
 		expect(room.remotes.peek().has(Net.Path.from("bob"))).toBe(true);
+		const [bob] = FakeRemote.created;
+		expect(bob.camera.peek()).toBe(Net.Path.from("room-a/bob/camera.hang"));
+		expect(bob.screen.peek()).toBeUndefined();
 		identity.set(Net.Path.from("bob"));
 		await flush();
 		expect(streams).toHaveLength(2);
 		expect(room.remotes.peek().size).toBe(0);
+		expect(bob.closed).toBe(true);
 	} finally {
 		room.close();
-		attach.mockRestore();
 	}
 });

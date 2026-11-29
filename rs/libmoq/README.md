@@ -74,7 +74,7 @@ int32_t moq_server_close(uint32_t server);
 int32_t moq_session_request_path(uint32_t request, moq_string *dst);
 int32_t moq_session_request_query(uint32_t request, moq_string *dst);
 int32_t moq_session_request_accept(uint32_t request, uint32_t origin_publish, uint32_t origin_consume, moq_state_callback on_state, void *user_data);
-int32_t moq_session_request_reject(uint32_t request, uint32_t reason, uint16_t code);
+int32_t moq_session_request_reject(uint32_t request, uint16_t code);
 int32_t moq_session_request_free(uint32_t request);
 
 // Origin
@@ -132,7 +132,8 @@ int32_t moq_publish_container_finish(uint32_t container);
 int32_t moq_publish_media_finish(uint32_t media);
 int32_t moq_publish_media_frame(uint32_t media, const uint8_t *payload, uintptr_t payload_size, moq_timestamp timestamp);
 int32_t moq_publish_track(uint32_t broadcast, const char *name, uintptr_t name_len, const moq_track_info *info);
-int32_t moq_publish_track_group(uint32_t track, const moq_timestamp *start);
+int32_t moq_publish_track_group(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
+int32_t moq_publish_track_create_group(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_track_frame(uint32_t track, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_frame(uint32_t group, const uint8_t *payload, uintptr_t payload_size, const moq_timestamp *timestamp);
 int32_t moq_publish_group_start(uint32_t group, uint64_t *dst);

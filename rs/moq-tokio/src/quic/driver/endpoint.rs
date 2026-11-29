@@ -270,8 +270,9 @@ impl Endpoint {
 	///
 	/// Every connection closes with `error_code` and `reason`; see [`Connection::close()`].
 	/// The wait does not sit out each connection's closing period, which only repeats the
-	/// close to a peer that already has it. Dropping the future without awaiting it still
-	/// closes the connections, and the socket is released once they finish.
+	/// close to a peer that already has it, and a connection whose driver stopped has no close
+	/// left to send. Dropping the future without awaiting it still closes the connections, and
+	/// the socket is released once they finish.
 	///
 	/// [`Connection::close()`]: crate::quic::driver::connection::Connection::close
 	pub fn close(&self, error_code: VarInt, reason: &str) -> impl Future<Output = ()> + Send + 'static {

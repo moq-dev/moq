@@ -761,7 +761,7 @@ async fn an_application_close_is_delivered() {
 
 		for err in [server.closed().await, watcher.closed().await] {
 			assert!(
-				matches!(&err, Error::ConnectionClosed { code: 42, reason } if reason == "bye"),
+				matches!(&err, Error::ApplicationClosed { code: 42, reason } if reason == "bye"),
 				"{version:?}: got {err:?}"
 			);
 		}
@@ -780,7 +780,7 @@ async fn a_close_ends_an_unfinished_read_after_its_data() {
 	client.close(42, "bye");
 	assert!(matches!(
 		server.closed().await,
-		Error::ConnectionClosed { code: 42, .. }
+		Error::ApplicationClosed { code: 42, .. }
 	));
 
 	let mut data = BytesMut::new();
@@ -792,7 +792,7 @@ async fn a_close_ends_an_unfinished_read_after_its_data() {
 		}
 	};
 	assert_eq!(&data[..], b"tail");
-	assert!(matches!(err, Error::ConnectionClosed { code: 42, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 42, .. }), "got {err:?}");
 	drop(send);
 }
 
@@ -807,10 +807,13 @@ async fn a_local_close_ends_parked_waits() {
 	assert!(futures_poll_once(&mut reading).await.is_none());
 
 	server.close(42, "bye");
-	assert!(matches!(accepting.await, Err(Error::ConnectionClosed { code: 42, .. })));
+	assert!(matches!(
+		accepting.await,
+		Err(Error::ApplicationClosed { code: 42, .. })
+	));
 	let read = reading.await;
 	assert!(
-		matches!(read, Err(Error::ConnectionClosed { code: 42, .. })),
+		matches!(read, Err(Error::ApplicationClosed { code: 42, .. })),
 		"got {read:?}"
 	);
 }
@@ -820,7 +823,7 @@ async fn dropping_the_last_handle_closes_the_session() {
 	let (client, server) = pair(config(Version::QMux01), config(Version::QMux01)).await;
 	drop(client);
 	let err = server.closed().await;
-	assert!(matches!(err, Error::ConnectionClosed { code: 0, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 0, .. }), "got {err:?}");
 }
 
 /// A close stuck behind a peer that stopped reading gives up after [`CLOSE_TIMEOUT`]
@@ -839,7 +842,7 @@ async fn a_close_behind_a_stalled_peer_is_bounded() {
 	let start = kio::clock::now();
 	client.close(5, "stalled");
 	let err = client.closed().await;
-	assert!(matches!(err, Error::ConnectionClosed { code: 5, .. }), "got {err:?}");
+	assert!(matches!(err, Error::ApplicationClosed { code: 5, .. }), "got {err:?}");
 	assert!(
 		start.elapsed() <= CLOSE_TIMEOUT + Duration::from_millis(10),
 		"took {:?}",
@@ -1188,7 +1191,7 @@ async fn an_application_close_drains_the_peer() {
 		raw.shutdown().await.unwrap();
 		let err = session.closed().await;
 		assert!(
-			matches!(err, Error::ConnectionClosed { code: 42, .. }),
+			matches!(err, Error::ApplicationClosed { code: 42, .. }),
 			"{version:?}: got {err:?}"
 		);
 	}

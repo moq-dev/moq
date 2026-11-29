@@ -248,7 +248,7 @@ pub(crate) async fn connect(url: Url, protocols: &[&str], session: &qmux::Config
 	let mut config = session.clone();
 	config.version = WIRE_VERSION;
 	config.protocol = qmux::Protocol::Negotiate(protocols.iter().map(|p| (*p).to_owned()).collect());
-	qmux::uds::connect(path, config)
+	qmux::unix::connect(path, config)
 		.await
 		.map(crate::spawn_qmux)
 		.map_err(|err| Error::Connect(crate::error::message(err)))
@@ -388,7 +388,7 @@ impl Listener {
 				)
 				.into());
 			}
-			let session = qmux::uds::accept(stream, config)
+			let session = qmux::unix::accept(stream, config)
 				.await
 				.map(crate::spawn_qmux)
 				.map_err(|err| Error::Accept(crate::error::message(err)))?;

@@ -1,5 +1,5 @@
 import { Duration } from "@moq/clock";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Decoder } from "./decoder";
 
 // How long a volume change ramps for.
@@ -20,28 +20,28 @@ export type EmitterInput = {
 /** Constructor properties for {@link Emitter}. */
 export type EmitterProps = Inputs<EmitterInput> & {
 	/** Decoder supplying PCM. */
-	source: Decoder;
+	decoder: Decoder;
 };
 
 /** Signals the emitter derives. */
 export type EmitterOutput = {
 	// Whether audio should be downloaded. Wired into the decoder's `enabled` input by the owner.
-	enabled: Signal<boolean>;
+	enabled: Getter<boolean>;
 };
 
 /** A helper that emits audio directly to the speakers. */
 export class Emitter {
 	/** The decoder supplying samples. */
-	readonly source: Decoder;
+	readonly decoder: Decoder;
 
 	/** The wired inputs, read-only. */
 	readonly in: Readonlys<EmitterInput>;
 
-	readonly #out: EmitterOutput = {
+	readonly #out = {
 		enabled: new Signal<boolean>(false),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<EmitterOutput> = this.#out;
 
 	#signals = new Effect();
 
@@ -49,7 +49,7 @@ export class Emitter {
 	#gain = new Signal<GainNode | undefined>(undefined);
 
 	constructor(props: EmitterProps) {
-		this.source = props.source;
+		this.decoder = props.decoder;
 		this.in = {
 			volume: getter(props?.volume ?? 0.5),
 			muted: getter(props?.muted ?? false),
@@ -63,7 +63,7 @@ export class Emitter {
 		});
 
 		this.#signals.run((effect) => {
-			const root = effect.get(this.source.out.root);
+			const root = effect.get(this.decoder.out.root);
 			if (!root) return;
 
 			// Seed the level without subscribing: rebuilding the node on a volume change would jump

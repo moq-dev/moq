@@ -145,7 +145,9 @@ export class TrackInfo {
 			await w.u53(this.refresh === undefined ? 0 : this.refresh + 1);
 			await w.u62(this.refreshInterval === undefined ? 0n : BigInt(this.refreshInterval) + 1n);
 		}
-		if (hasCompression(version)) await w.u53(this.compress ? COMPRESSION_DEFLATE : COMPRESSION_NONE);
+		if (hasCompression(version)) {
+			await w.u53(this.compress ? COMPRESSION_DEFLATE : COMPRESSION_NONE);
+		}
 	}
 
 	static async #decode(r: Reader, version: Version): Promise<TrackInfo> {

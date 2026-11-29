@@ -1,0 +1,5 @@
+set fallback
+
+# Serve the maven-moq-dev bucket at maven.moq.dev (DNS and path rewrite); see cloudflare.sh.
+serve:
+    ./cloudflare.sh

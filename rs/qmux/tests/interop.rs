@@ -159,7 +159,7 @@ async fn scenario(version: Version, ours_is_client: bool) {
 		theirs.close(43, "done");
 		let err = ours.closed().await;
 		assert!(
-			matches!(&err, qmux::Error::ConnectionClosed { code: 43, reason } if reason == "done"),
+			matches!(&err, qmux::Error::ApplicationClosed { code: 43, reason } if reason == "done"),
 			"{label}: {err:?}"
 		);
 	}

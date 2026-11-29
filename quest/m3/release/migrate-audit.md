@@ -89,6 +89,14 @@ m1 quest on 2026-10-22.
   that found lost `Sync` on JSON consumers, fMP4/HLS importers, video decode
   consumers, and relay state). Restore an accidental loss at its source;
   otherwise the migration note says how to share the type instead.
+  Concrete `Sync` losses reported by `just api-diff` on 2026-11-29 (recorded
+  in [BREAKING.md](/BREAKING.md), decided 2026-11-29 to verify here rather
+  than in a separate `m2` quest): `moq-json` `window::{Group, Consumer,
+  Decoder}` and `stream::{Consumer, Decoder}`, `moq-mux::container::fmp4::Import`,
+  `moq-hls::Import`, `moq-video::decode::Consumer`, and `moq-relay::{Cache,
+  cluster::Options, auth::Lease}`. Start from [BREAKING.md](/BREAKING.md)
+  plus the final `just api-diff` when generating the `0.22.0` transition
+  sections.
 - Compile-check the code in every `MIGRATE.md` section the cut ships against
   the candidate. Nothing else builds it.
 - Required by the cut, after m2's breaking work has landed.

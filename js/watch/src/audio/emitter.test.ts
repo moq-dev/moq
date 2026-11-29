@@ -42,7 +42,7 @@ async function setup(level = 0.5, silenced = false) {
 	const source = { out: { root: new Signal({ context, connect: () => {} }) } } as unknown as Decoder;
 	const volume = new Signal(level);
 	const muted = new Signal(silenced);
-	const emitter = new Emitter({ source, volume, muted });
+	const emitter = new Emitter({ decoder: source, volume, muted });
 	await settle();
 	return { emitter, volume, muted, node: nodes[0] };
 }

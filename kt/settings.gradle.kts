@@ -1,7 +1,7 @@
 // Two KMP modules:
 //   :moq-ffi  publishes `dev.moq:moq-ffi`: the UniFFI bindings + native libs,
-//             packaged on every `moq-ffi-v*` tag and published monthly from the
-//             newest one (version tracks the crate; kt/README.md).
+//             published to maven.moq.dev on every `moq-ffi-v*` tag (version
+//             tracks the crate; kt/README.md).
 //   :moq      publishes `dev.moq:moq`: the ergonomic wrapper layered on top,
 //             versioned independently and published when `moq.version` changes.
 

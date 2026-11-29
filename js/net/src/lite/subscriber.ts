@@ -1744,7 +1744,10 @@ export class Subscriber {
 			// The setup ended as TRACK_INFO landed: the request is already rejected, so don't
 			// accept it again.
 			state.cancel.signal.throwIfAborted();
-			const model = this.#toModelInfo(answered.info);
+			// Lite-05/06 number groups by sequence, which the copy keys by frame 0: it answers live
+			// subscriptions alone, as one whose upstream said so does. Mirrors the Rust accept.
+			const legacy = this.version === Version.DRAFT_05 || this.version === Version.DRAFT_06;
+			const model = this.#toModelInfo(answered.info, legacy);
 			const producer = request.accept(model);
 			const framing = {
 				compress: answered.info.compress,
@@ -1986,7 +1989,8 @@ export class Subscriber {
 	}
 
 	// Map the wire TRACK_INFO onto the model track.Info a producer/consumer holds.
-	#toModelInfo(info: TrackInfo): track.Info {
+	// `liveOnly` marks a copy that answers live subscriptions alone, received over lite-05/06.
+	#toModelInfo(info: TrackInfo, liveOnly = false): track.Info {
 		return {
 			timescale: info.timescale ?? null,
 			// Publisher Max Age rides on the wire, so the local media-time budget
@@ -2000,6 +2004,7 @@ export class Subscriber {
 			compression: info.compress ? "deflate" : "none",
 			// Lite-05/06 timestamps may be send times, so the copy's groups skip the rewind check.
 			...(hasMediaTime(this.version) ? {} : { unchecked: true }),
+			...(liveOnly ? { liveOnly: true } : {}),
 		};
 	}
 
@@ -2480,7 +2485,9 @@ export class Subscriber {
 	// Serve the received copy's misses as its request handler, until the copy closes. A miss of more
 	// than one group is asked through a subscription (see `RangeFills`): on lite-07 the copy's own,
 	// and before it one of its own per run. Any other FETCHes its groups upstream one at a time,
-	// newest first for a descending reader, as the Rust `FillServeRun` does.
+	// newest first for a descending reader, as the Rust `FillServeRun` does. A lite-05/06 copy, keyed
+	// by time while its publisher numbers groups by sequence, refuses every miss with NOT_SUPPORTED,
+	// as the Rust `take_fill` does.
 	async #runFills(broadcast: Path.Valid, consumed: Consumed, entry: SubscribeEntry): Promise<void> {
 		const producer = entry.track;
 		const requests = producer.requests();
@@ -2504,8 +2511,17 @@ export class Subscriber {
 		try {
 			await framing;
 			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
-				// On lite-07, every fill goes through SUBSCRIBE (RangeFills); on lite-05/06,
-				// single-group fills use FETCH and multi-group fills use SUBSCRIBE.
+				// Lite-05/06 can't be asked by key.
+				if (this.version === Version.DRAFT_05 || this.version === Version.DRAFT_06) {
+					fill.refuseGroups(
+						fill.start,
+						fill.end,
+						new StreamError(StreamCode.NotSupported, { message: "lite-05/06 cannot be asked by key" }),
+					);
+					fill.close();
+					continue;
+				}
+				// On lite-07, every fill goes through SUBSCRIBE (RangeFills).
 				if (hasRanges(this.version) || fill.end - fill.start > 1n) {
 					fills.push(fill);
 					continue;
@@ -3644,6 +3660,7 @@ export class Subscriber {
 					scale: entry.timescale,
 					compress: entry.compress,
 					lengthFirst: hasLengthFirst(this.version),
+					frameStart: group.frameStart,
 				};
 				const end = await untilAbandoned(target.producer, readFrames(stream, target.producer, format));
 				if (end === undefined) target.producer.finish();
@@ -3720,7 +3737,12 @@ export class Subscriber {
 			// Released once this copy took the group, so the failed copy's readers find it.
 			arriving?.release();
 
-			const format = { scale: timescale, compress: entry.compress, lengthFirst: hasLengthFirst(this.version) };
+			const format = {
+				scale: timescale,
+				compress: entry.compress,
+				lengthFirst: hasLengthFirst(this.version),
+				frameStart: group.frameStart,
+			};
 			const frames = readFrames(stream, producer, format);
 			// A stream the subscription's end gave up on, as one whose reset the browser lost, fails like
 			// a reset, so the reader may fetch what it still wants.

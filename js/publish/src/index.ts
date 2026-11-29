@@ -18,14 +18,14 @@ export * as Signals from "@moq/signals";
 export { assets } from "./assets";
 /** Audio capture and encoding. */
 export * as Audio from "./audio";
-export * from "./broadcast";
-export * from "./catalog";
+export { Broadcast, type BroadcastInput, type BroadcastOutput, type BroadcastProps, type OnDemand } from "./broadcast";
+export type { CatalogProducer } from "./catalog";
 export type { Fanout } from "./fanout";
 /** The page's media clock, which every timestamp this package publishes is stamped on. */
 export * as MediaClock from "./media-clock";
 /** The local canvas preview. */
 export * as Preview from "./preview";
-export * from "./rendition";
+export { type Kind, Rendition } from "./rendition";
 /** Capture sources: camera, microphone, screen, and file. */
 export * as Source from "./source";
 /** Video capture and encoding. */

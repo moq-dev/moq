@@ -3,7 +3,7 @@ import { Duration, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Once } from "@moq/signals";
 import type * as announce from "../announced.ts";
-import { ProtocolViolation, StreamCode, Stream as StreamError } from "../error.ts";
+import { ProtocolViolation, StreamCode, Stream as StreamError, TimestampMismatch } from "../error.ts";
 import { type Hop, toHop, UNKNOWN_HOP } from "../hop.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair, manual, settlesWithin } from "../mock.ts";
@@ -871,6 +871,23 @@ test("a received frame's time is Group ID + Object ID - TIMESTAMP_TIE in ID_TIME
 		expect(frame?.timestamp).toEqual(new Timestamp(7 + i, Timescale.MICRO));
 	}
 	expect(track.closed.peek()).toBeUndefined();
+	track.close();
+});
+
+test("a draft-23 group whose first object misses its Group ID is refused, not the track", async () => {
+	const { subscriber, track } = await subscribeTrack({
+		version: Version.DRAFT_23,
+		properties: { timescale: Timescale.MICRO },
+	});
+	// FIRST_OBJECT, but at Object ID 3: time 7 + 3, past the group's start.
+	const reader = new Reader(undefined, new Uint8Array([3, 0, 1, 42]), Version.DRAFT_23);
+	const stop = spyOn(reader, "stop");
+	await subscriber.handleGroup(stampedGroup(7n), reader);
+
+	expect(stop).toHaveBeenCalledTimes(1);
+	expect(stop.mock.calls[0][0]).toBeInstanceOf(TimestampMismatch);
+	expect(track.closed.peek()).toBeUndefined();
+	stop.mockRestore();
 	track.close();
 });
 

@@ -7,8 +7,7 @@ secrets. It builds each default-feature target once and uploads
 `just rs package-ffi --bindings-only --library PATH` instead of compiling
 moq-ffi again. Package workflows select only their own targets and keep their
 own binding names, outputs, publisher steps and credentials. Kotlin's tag run
-only packages it: Maven Central's monthly limits fit at most one release a month, so
-`release-kt.yml` publishes the newest tag monthly (`kt/README.md`). Manual calls and
+publishes the bindings and the wrapper to maven.moq.dev (`kt/README.md`). Manual calls and
 Go's and Dart's PR dry-runs stay standalone. Dart reuses the shared libraries
 and builds only the two Apple targets (`x86_64-apple-darwin`, `x86_64-apple-ios`)
 the shared build lacks, failing if any of its eleven libraries is missing.
