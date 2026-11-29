@@ -85,8 +85,10 @@ pub struct Config {
 	/// camera sends media. 10 s by default.
 	pub timeout: std::time::Duration,
 
-	/// How long every video stream may go without a keyframe after PLAY. One that never
-	/// sends any would withhold the catalog while the session's other streams keep
+	/// How long every video stream may go without a keyframe: from PLAY while no frame has
+	/// arrived, from the end of the up to 5 s wait for sender reports once one has, and from a
+	/// lost packet that left a started stream waiting for its next. One that never sends any
+	/// would withhold the catalog while the session's other streams keep
 	/// [`timeout`](Self::timeout) from firing. 30 s by default: generous, since a camera's
 	/// "smart" codec can stretch the keyframe interval well past 10 s.
 	pub keyframe_timeout: std::time::Duration,
