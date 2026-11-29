@@ -421,9 +421,10 @@ static void moq_source_reconnect(struct moq_source *ctx)
 	// worker behind the same staleness check as every other continuation.
 	auto on_connect =
 		moq_source_current<moq::expected<std::shared_ptr<moq::Session>>>(ctx, conn, moq_source_on_connect);
-	ctx->worker.Executor()([on_connect = std::move(on_connect), result = conn->client->connect(conn->url)]() mutable {
-		on_connect(std::move(result));
-	});
+	ctx->worker.Executor()(
+		[on_connect = std::move(on_connect), result = conn->client->connect(conn->url)]() mutable {
+			on_connect(std::move(result));
+		});
 }
 
 static void moq_source_on_connect(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
