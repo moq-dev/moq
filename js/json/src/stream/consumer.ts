@@ -81,9 +81,15 @@ export class Consumer<T> {
 		if (this.#closed) return Promise.resolve(undefined);
 		if (this.#reading) throw new Error("multiple calls to next not supported");
 		this.#reading = true;
-		return this.#read().finally(() => {
-			this.#reading = false;
-		});
+		return this.#read()
+			.catch((err: unknown) => {
+				// A read the close interrupted ends quietly, even if the track failed meanwhile.
+				if (this.#closed) return undefined;
+				throw err;
+			})
+			.finally(() => {
+				this.#reading = false;
+			});
 	}
 
 	async #read(): Promise<Timed<T> | undefined> {

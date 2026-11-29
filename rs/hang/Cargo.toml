@@ -17,7 +17,7 @@ features = ["async"]
 
 [features]
 default = []
-# Generated async wrappers for the poll methods. Enable where you `.await` them.
+# Generated async wrappers for the poll methods, and `Catalog::subscribe`. Enable where you `.await` them.
 async = ["kio/async"]
 
 [dependencies]

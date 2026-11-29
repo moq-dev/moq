@@ -97,7 +97,9 @@ async fn import_delivers_the_catalog_finish_at_eof() {
 	let broadcast = running(&mut child, "the broadcast", consumer.request("demo", None))
 		.await
 		.expect("announced broadcast resolves");
-	let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).expect("subscribe to the catalog");
+	let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast)
+		.await
+		.expect("subscribe to the catalog");
 
 	// The relay is serving the catalog before stdin ends, so the finish is queued on a
 	// live subscription when the process exits.
@@ -169,7 +171,13 @@ async fn a_short_import_drains_its_media_to_a_waiting_subscriber() {
 	let broadcast = running(&mut child, "the broadcast", consumer.request("demo", None))
 		.await
 		.expect("announced broadcast resolves");
-	let mut catalogs = hang::catalog::Catalog::<()>::subscribe(&broadcast).expect("subscribe to the catalog");
+	let mut catalogs = running(
+		&mut child,
+		"the catalog subscription",
+		hang::catalog::Catalog::<()>::subscribe(&broadcast),
+	)
+	.await
+	.expect("subscribe to the catalog");
 
 	let catalog = kio::clock::timeout(TIMEOUT, catalogs.next())
 		.await

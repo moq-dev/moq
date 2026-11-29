@@ -46,9 +46,8 @@ jobs:
       reuse-native: true
     secrets: inherit
 
-  # Packages Kotlin without publishing it: Maven Central's monthly limits fit
-  # about one release a month, so release-kt.yml publishes the newest tag, and
-  # the wrapper after it, once a month.
+  # Publishes to maven.moq.dev from the tag's push run only, never from a
+  # Nightly that calls this coordinator, whatever ref that Nightly runs on.
   kotlin:
     name: Release Kotlin FFI
     needs: [native]
@@ -56,6 +55,12 @@ jobs:
     uses: ./.github/workflows/release-kt-ffi.yml
     with:
       reuse-native: true
+      publish: ${{ github.event_name == 'push' }}
+    # Its jobs declare actions: read to read a dispatched tag's artifacts; a
+    # caller grants every permission a nested job declares, used or not.
+    permissions:
+      contents: read
+      actions: read
 
   # Dart ships these targets plus two Apple ones it builds itself, and publishes
   # to pub.dev from this tag run.

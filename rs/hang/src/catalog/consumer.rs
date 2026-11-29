@@ -149,7 +149,7 @@ mod test {
 			let track = broadcast
 				.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 				.unwrap();
-			let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).unwrap();
+			let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
 			let published = serde_json::json!({ "echo": { "path": reference } }).to_string();
 			let group = track.append_group(moq_net::Timestamp::ZERO, published).unwrap();
 			group.finish().unwrap();
@@ -168,7 +168,7 @@ mod test {
 		let track = broadcast
 			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 			.unwrap();
-		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).unwrap();
+		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
 		for (channels, ms) in [(1, 1_500), (2, 3_000)] {
 			let mut published = Catalog::default();
 			published.audio.renditions.insert(
@@ -224,12 +224,25 @@ mod test {
 	}
 
 	#[tokio::test]
+	async fn a_refused_catalog_fails_the_subscribe() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let request = broadcast.reserve_track(Catalog::DEFAULT_NAME).unwrap();
+		let consumer = broadcast.consume();
+		let subscribing = Catalog::<()>::subscribe(&consumer);
+		request.reject(moq_net::Error::NotFound);
+		assert!(matches!(
+			subscribing.await,
+			Err(crate::Error::Moq(moq_net::Error::NotFound))
+		));
+	}
+
+	#[tokio::test]
 	async fn a_lost_track_is_a_transport_error() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast
 			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 			.unwrap();
-		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).unwrap();
+		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
 		track.abort(moq_net::Error::Cancel).unwrap();
 		assert!(matches!(
 			consumer.next().await,
@@ -243,7 +256,7 @@ mod test {
 		let track = broadcast
 			.create_track(Catalog::DEFAULT_NAME, Catalog::default_track_info())
 			.unwrap();
-		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).unwrap();
+		let mut consumer = Catalog::<()>::subscribe(&broadcast.consume()).await.unwrap();
 		let group = track
 			.append_group(moq_net::Timestamp::ZERO, r#"{"version":5,"video":[]}"#)
 			.unwrap();

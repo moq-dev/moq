@@ -8187,20 +8187,27 @@ fn defaults_report_what_a_zeroed_config_dials() {
 	);
 }
 
-/// Presence flags preserve explicit zero durations; a zero PING interval resolves to
-/// the derived one.
+/// A zero PING interval with its flag set derives it, as moq-tokio's unset one does, and a
+/// zero idle timeout turns it off, as moq-tokio's `none` does: moq-tokio refuses either zero.
 #[test]
-fn zero_with_a_flag_set_is_a_real_value() {
+fn zero_with_a_flag_set_maps_onto_moq_tokio() {
 	let mut config = client_config();
 	config.quic_ping_interval_us = 0;
 	config.has_quic_ping_interval = true;
-	assert_eq!(
-		parsed(&config).quic.ping_interval,
-		Some((std::time::Duration::ZERO).into())
-	);
+	config.quic_idle_timeout_us = 0;
+	config.has_quic_idle_timeout = true;
+	config.connect_timeout_us = 0;
+	config.has_connect_timeout = true;
+	let out = parsed(&config);
+	assert_eq!(out.connect.resolve().timeout, None);
+	let quic = out.quic;
+	assert!(quic.validate().is_ok());
+	let quic = quic.resolve();
+	assert_eq!(quic.ping_interval, None);
+	assert_eq!(quic.idle_timeout, None);
 
-	// Without the flag the same zero means nothing at all.
-	assert_eq!(parsed(&client_config()).quic.resolve().ping_interval, None);
+	// Without the flags the idle timeout is the default.
+	assert!(parsed(&client_config()).quic.resolve().idle_timeout.is_some());
 }
 
 /// The backoff's `max` and `timeout` each read absent as the default, off as no bound, and

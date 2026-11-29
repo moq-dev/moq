@@ -728,6 +728,7 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		let catalog = hang::catalog::Catalog::<ts::Ext>::subscribe(&broadcast)
+			.await
 			.unwrap()
 			.next()
 			.await

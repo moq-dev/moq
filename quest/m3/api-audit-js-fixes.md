@@ -17,7 +17,6 @@ Items:
 2. **`@moq/room` (`js/room/src/{local,room}.ts`):**
    - Remove hardcoded `flip: true` on `Local`'s published `cameraBroadcast` (`local.ts:176`) so remote viewers do not see a mirrored feed.
    - Stop `Room` (`room.ts:58-73`) from tearing down and recreating every remote participant when `this.identity` changes.
-   - Replace `instanceof Signal` in `Local.#control` with `@moq/signals` branding so duplicate package copies do not break detection.
 3. **`@moq/video` (`js/video/src/renderer.ts`):**
    - Clone borrowed `VideoFrame` on ingress before scheduling `requestAnimationFrame` (closing it if cancelled) so callers closing the frame cannot trigger a rAF use-after-close.
 4. **`@moq/signals` (`js/signals/src/index.ts`):**

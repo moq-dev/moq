@@ -1,7 +1,4 @@
-/**
- * How a frame is shown: deinterlaced if needed, then rotated clockwise, then optionally mirrored.
- * `RendererInput.presentation` spells out the same shape, keeping this name off the public API.
- */
+/** How a frame is shown: deinterlaced if needed, then rotated clockwise, then optionally mirrored. */
 export type Presentation = {
 	/** Clockwise rotation in degrees, rounded to the nearest quarter-turn. Defaults to 0. */
 	rotation?: number;
@@ -31,12 +28,8 @@ function normalizeRotation(rotation = 0): Rotation {
 	return ((Math.round(normalized / 90) % 4) * 90) as Rotation;
 }
 
-// The shape is spelled out, like `RendererInput.display`, keeping `Dimensions` off the public API.
 /** Swap a width and height when a clockwise rotation, rounded to a quarter-turn, turns them sideways. */
-export function rotateDimensions(
-	dimensions: { width: number; height: number },
-	rotation = 0,
-): { width: number; height: number } {
+export function rotateDimensions(dimensions: Dimensions, rotation = 0): Dimensions {
 	const normalized = normalizeRotation(rotation);
 	return normalized === 90 || normalized === 270
 		? { width: dimensions.height, height: dimensions.width }

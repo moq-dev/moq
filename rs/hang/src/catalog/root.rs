@@ -406,11 +406,16 @@ impl<E: DeserializeOwned + Default> Catalog<E> {
 	///
 	/// For a reader that applies each update on arrival; one that holds updates until their
 	/// timestamp builds a [`Consumer`](super::Consumer) with its playout delay.
-	pub fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Result<super::Consumer<E>> {
-		Ok(super::Consumer::new(
-			broadcast.track(Catalog::DEFAULT_NAME)?,
-			std::time::Duration::ZERO,
-		))
+	///
+	/// Fails here, not on the first read, when the catalog track is refused or missing.
+	#[cfg(feature = "async")]
+	pub async fn subscribe(broadcast: &moq_net::broadcast::Consumer) -> Result<super::Consumer<E>> {
+		let track = broadcast.track(Catalog::DEFAULT_NAME)?;
+		// The consumer subscribes on creation, so the track's info resolves on that subscription
+		// instead of costing a separate round trip.
+		let consumer = super::Consumer::new(track.clone(), std::time::Duration::ZERO);
+		track.info().await?;
+		Ok(consumer)
 	}
 
 	/// Parse a catalog from a slice of bytes.

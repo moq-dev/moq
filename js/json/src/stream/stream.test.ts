@@ -289,3 +289,12 @@ test("closing a consumer ends a pending read", async () => {
 	expect(await consumer.next()).toBeUndefined();
 	consumer.close();
 });
+
+test("closing a consumer after the track fails still ends a pending read", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const next = consumer.next();
+	track.abort(new Error("source failed"));
+	consumer.close();
+	expect(await next).toBeUndefined();
+});

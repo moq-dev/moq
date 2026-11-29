@@ -1152,7 +1152,7 @@ impl Preferences {
 	}
 
 	pub(in crate::model) fn same_channel(&self, other: &Self) -> bool {
-		self.0.value.same_channel(&other.0.value)
+		self.0.value.is_clone(&other.0.value)
 	}
 	pub(in crate::model) fn read(&self) -> kio::Ref<'_, Prefs> {
 		self.0.value.read()
