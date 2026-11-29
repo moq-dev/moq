@@ -406,6 +406,18 @@ fn poll_settle(
 	match group.poll_closed(waiter) {
 		// FETCH objects carry no status, so a status object only bounds the frames before it.
 		Poll::Ready(Ok(())) => {
+			// Its last ID only bounds the end from below, so a bounded range keeps its cap and
+			// the write refuses it if it reaches the hole.
+			if timed
+				&& group.timescale().is_some()
+				&& !group_relayed_same_mode(group, timed)
+				&& group.unproven().is_some()
+			{
+				return Poll::Ready(match range.until(key) {
+					Some(_) => Ok(None),
+					None => Err((Error::Unsupported, "FETCH reaches an Object ID this copy lacks".into())),
+				});
+			}
 			let end = match group.end_object().filter(|_| group_relayed_same_mode(group, timed)) {
 				Some(end) => end.id,
 				None => group_last_id(group, timed).map_or(0, |last| last.saturating_add(1)),
@@ -7813,12 +7825,12 @@ impl FetchGroupWrite {
 					match step {
 						FillStep::Batch => self.state = FetchGroupState::Batch { next: 0, payload: None },
 						FillStep::Partial(frame) => {
+							self.check_proven(self.group.index() - 1)?;
 							let (id, tie) = self.next_id(frame.fields.as_deref(), frame.timestamp)?;
 							self.index = id;
 							if Self::capped(self.slice, self.index) {
 								return Poll::Ready(self.finish());
 							}
-							self.check_proven(self.group.index() - 1)?;
 							if self.index < self.slice.skip {
 								self.state = FetchGroupState::Skip(frame);
 								continue;
@@ -7868,12 +7880,12 @@ impl FetchGroupWrite {
 					}
 					let ordinal = self.group.index() - (self.buf.len() - *next + 1) as u64;
 					let frame = frame.clone();
+					self.check_proven(ordinal)?;
 					let (id, tie) = self.next_id(frame.fields.as_deref(), frame.frame.timestamp)?;
 					self.index = id;
 					if Self::capped(self.slice, self.index) {
 						return Poll::Ready(self.finish());
 					}
-					self.check_proven(ordinal)?;
 					if self.index < self.slice.skip {
 						self.index += 1;
 						self.group.keep_alive();
@@ -8242,9 +8254,9 @@ impl GroupServe {
 
 	/// Whether a stream can name the frame at `ordinal`, or the end once every frame is read:
 	/// always, unless it is `translating` moq-timestamp IDs from an ordinal copy and `ordinal`
-	/// lies at or past the copy's first hole ([`group::Consumer::unproven`]), whose IDs may
-	/// sit higher. The ID it derives there is still a lower bound, so a slice ending at or
-	/// below it was answered first.
+	/// lies at or past the copy's first hole ([`group::Consumer::unproven`]). The object it
+	/// lacks there could take any ID past the last proven one, so only a slice ending at or
+	/// below that ID plus one, which stops before reading the hole, is answered.
 	fn proven(group: &group::Consumer, translating: bool, ordinal: u64) -> bool {
 		!translating || group.unproven().is_none_or(|hole| ordinal < hole)
 	}
@@ -8562,12 +8574,12 @@ impl GroupServe {
 									(ordinal, Some(None))
 								};
 								*batch_pos += 1;
+								if !Self::proven(&self.group, self.timed && !self.same_mode, ordinal) {
+									break 'serve Err(Error::Unsupported);
+								}
 								self.next_min_id = id.saturating_add(1);
 								if self.slice.until.is_some_and(|until| id >= until) {
 									break 'serve Ok(());
-								}
-								if !Self::proven(&self.group, self.timed && !self.same_mode, ordinal) {
-									break 'serve Err(Error::Unsupported);
 								}
 								if id < self.slice.skip {
 									continue;
@@ -8621,12 +8633,12 @@ impl GroupServe {
 										} else {
 											(ordinal, Some(None))
 										};
+										if !Self::proven(&self.group, self.timed && !self.same_mode, ordinal) {
+											break 'serve Err(Error::Unsupported);
+										}
 										self.next_min_id = id.saturating_add(1);
 										if self.slice.until.is_some_and(|until| id >= until) {
 											break 'serve Ok(());
-										}
-										if !Self::proven(&self.group, self.timed && !self.same_mode, ordinal) {
-											break 'serve Err(Error::Unsupported);
 										}
 										if id < self.slice.skip {
 											// The skipped partial frame still drains before the next object.
@@ -23757,9 +23769,9 @@ mod compression_tests {
 	}
 
 	/// A draft-22 copy holding Objects 0, 1 and 3, missing Object 2 with no gap mark, serves a
-	/// draft-23 subscription or FETCH that ends before the frame after the hole, whose derived
-	/// ID (100) is a lower bound on its true one. One reaching past it, or to the group's end,
-	/// is refused rather than given IDs that could name another copy's frames.
+	/// draft-23 subscription or FETCH that ends by the last proven ID plus one (34). Object 2
+	/// could have any ID past 33, so one reaching further, or to the group's end, is refused
+	/// rather than missing it or naming frames with IDs other copies give to different ones.
 	#[kio::test]
 	async fn a_legacy_copy_serves_timestamp_ids_up_to_its_hole() {
 		use crate::lite::test_transport::{Log, SinkSend, SinkSession};
@@ -23803,11 +23815,36 @@ mod compression_tests {
 		let group = group.finish().unwrap();
 		assert_eq!(group.consume().unproven(), Some(2));
 
+		// FETCH_OK keeps a bounded range's cap, though the copy's last ID only bounds the end
+		// from below, and refuses an unbounded one.
+		for (end, settled) in [(34, true), (0, false)] {
+			let range = FetchRange {
+				start: Location { group: 1000, object: 0 },
+				end: Location {
+					group: 1000,
+					object: end,
+				},
+			};
+			let res = poll_settle(
+				&kio::Waiter::noop(),
+				&track.consume(),
+				&range,
+				&group.consume(),
+				false,
+				true,
+			);
+			match settled {
+				true => assert!(matches!(res, Poll::Ready(Ok(None))), "end {end}"),
+				false => assert!(matches!(res, Poll::Ready(Err((Error::Unsupported, _)))), "end {end}"),
+			}
+		}
+
 		// The IDs a subscription stream wrote, or `None` when it was refused.
 		for (until, served) in [
+			(Some(33), Some(vec![0])),
 			(Some(34), Some(vec![0, 33])),
-			(Some(100), Some(vec![0, 33])),
-			(Some(101), None),
+			(Some(35), None),
+			(Some(100), None),
 			(None, None),
 		] {
 			let log = Log::default();
