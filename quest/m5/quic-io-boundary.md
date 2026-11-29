@@ -14,7 +14,7 @@ Decided in the 2026-09-30 plan: commit to the redesign, but start only after
 a `moq-quic` profile shows where ingress and egress spend their time
 (`just bench-profile cpu` on `io-uring-workers`).
 `moq-quic` is moq-uring's only backend, so the io_uring relay profiles the
-[perf epic](/quest/m9/perf/README.md) cites (such as
+[perf epic](/quest/m4/perf/README.md) cites (such as
 [moq-dev/moq#7505](https://github.com/moq-dev/moq/pull/7505)'s) are `moq-quic`
 profiles, but none recorded so far splits ingress and egress across this
 boundary; take that profile first. moq-uring already avoids every other copy
@@ -60,3 +60,8 @@ Require this quest and build on its transmit contract, so the contract is
 settled once; registering buffers stays with #3204, which measures whether
 it pays. Report relay CPU per Gbps before and after on
 the same workloads.
+
+## Related
+
+- [Slab-pooled zero-copy moq-quic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - coordinates the `moq-quic`/`moq-uring` RX zero-copy and transmit boundary in `m4`
+- [Opt-in Linux AF_XDP QUIC UMEM backend and multi-buffer VAES](/quest/m5/quic-af-xdp.md) - kernel-bypass follow-on once userspace reaches its ceiling

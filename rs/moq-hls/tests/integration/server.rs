@@ -174,7 +174,7 @@ async fn a_sibling_resolves_through_a_client_session() {
 		let source = moq_mux::Source::new(origin, broadcast);
 		let sibling = kio::clock::timeout(
 			TIMEOUT,
-			source.resolve(Some(&moq_net::path::Relative::new("./source").unwrap()), None),
+			source.resolve(Some(&moq_net::path::Relative::new("./source").unwrap())),
 		)
 		.await
 		.expect("sibling resolve timed out")
@@ -206,7 +206,7 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	let mut media = reserved
 		.video(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 			config,
 		)
 		.unwrap();

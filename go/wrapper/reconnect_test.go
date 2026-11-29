@@ -328,7 +328,7 @@ func TestDialConnectionOptions(t *testing.T) {
 		ResolutionDelay: ptr(time.Duration(0)),
 		QUIC: moq.QUICConfig{
 			IdleTimeout:       ptr(5 * time.Second),
-			KeepAlive:         ptr(time.Duration(0)),
+			PingInterval:      ptr(time.Duration(0)),
 			GSO:               ptr(false),
 			MTUDiscovery:      ptr(true),
 			CongestionControl: moq.CubicCongestionControl(),

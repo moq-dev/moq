@@ -268,9 +268,9 @@ async fn serve(mode: Mode, io: DuplexStream, book: Rc<Book>) {
 	let config = config(mode.version);
 	let accepted = match mode.websocket {
 		true => {
-			// With the keep-alive the relay's WebSocket listener sets (moq-tokio's `websocket`).
+			// With the Pings the relay's WebSocket listener sets (moq-tokio's `websocket`).
 			ws::Upgraded::new(io, mode.version.alpn())
-				.with_keep_alive(ws::KeepAlive::default())
+				.with_ping(ws::Ping::default())
 				.with_session_config(config)
 				.accept()
 				.await

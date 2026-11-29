@@ -1640,8 +1640,10 @@ async fn video_continuing_a_seeked_group_keeps_its_leading_pictures() {
 }
 
 /// A sync-led fragment that continues the open group keeps a leading picture below the group's
-/// start but past the groups before it, passthrough or unwrapped: only a fragment that opens a
-/// group is a restart when it dips below the latest group's start.
+/// start but past the groups before it when unwrapped: only a fragment that opens a group is a
+/// restart when it dips below the latest group's start. Passed through, the fragment is stamped at
+/// its earliest presentation time, which would take its group's timestamps backwards, so it is
+/// refused.
 #[tokio::test]
 async fn video_continuing_keeps_a_leading_picture_below_its_start() {
 	let (_, (video_id, video_scale), _) = bbb_init();
@@ -1661,10 +1663,16 @@ async fn video_continuing_keeps_a_leading_picture_below_its_start() {
 		let catalog = crate::catalog::Producer::new(&mut broadcast, crate::catalog::Config::default()).unwrap();
 		let mut fmp4 = crate::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(passthrough);
 		fmp4.decode(&init).unwrap();
-		for (dts, samples) in fragments {
+		for (index, (dts, samples)) in fragments.into_iter().enumerate() {
 			let entries: Vec<_> = samples.iter().map(|&(cts, flags)| (cts * tick, flags, 0xA)).collect();
-			fmp4.decode(&video_fragment(video_id, dts * tick, tick, &entries))
-				.unwrap();
+			let result = fmp4.decode(&video_fragment(video_id, dts * tick, tick, &entries));
+			match passthrough && index == 2 {
+				true => assert!(result.is_err(), "a passed-through fragment below its group's latest"),
+				false => result.unwrap(),
+			}
+		}
+		if passthrough {
+			continue;
 		}
 		let _finished = fmp4.finish().unwrap();
 		let [video, _] = published(&consumer, &catalog).await;
@@ -1994,7 +2002,8 @@ async fn test_msf_catalog_roundtrip() {
 		.next()
 		.await
 		.expect("MSF catalog should decode")
-		.expect("MSF catalog should be present");
+		.expect("MSF catalog should be present")
+		.value;
 
 	// Same expectations as `test_bbb_catalog`, ensuring hang -> MSF -> hang preserves
 	// codec, geometry, and CMAF init data.
@@ -2055,6 +2064,7 @@ fn info(track_id: u32, timescale: moq_net::Timescale, sequence_number: u32) -> s
 fn sample(timestamp_us: u64, keyframe: bool, duration_us: Option<u64>) -> crate::container::Frame {
 	crate::container::Frame {
 		timestamp: moq_net::Timestamp::from_micros(timestamp_us).unwrap(),
+		decode: None,
 		payload: bytes::Bytes::from_static(&[0xDE, 0xAD]),
 		keyframe,
 		duration: duration_us.map(|d| moq_net::Timestamp::from_micros(d).unwrap()),
@@ -3548,7 +3558,7 @@ async fn webvtt_samples_become_timed_text_with_source_metadata() {
 		.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 250_000);
@@ -3676,7 +3686,7 @@ async fn webvtt_kind_and_lone_cr_terminators() {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(
@@ -3787,7 +3797,7 @@ async fn webvtt_sub_millisecond_cue_stays_positive() {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(&frame.payload[..], b"WEBVTT\n\n00:00:00.250 --> 00:00:00.251\nhi\n\n");
@@ -3805,7 +3815,7 @@ async fn imported_webvtt(payload: Vec<u8>) -> bytes::Bytes {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	reader.read_frame().await.unwrap().unwrap().payload
 }
@@ -3900,7 +3910,7 @@ async fn imported_ttml(
 ) -> (hang::catalog::TextConfig, crate::container::Frame) {
 	let mut input = ttml_init("http://www.w3.org/ns/ttml", "", 1000);
 	input.extend(webvtt_fragment(100_000, &[TTML.as_bytes().to_vec()], 4000));
-	let mut importer = super::Import::new(broadcast, timebase.reserve());
+	let mut importer = super::Import::new(broadcast, catalog.reserve()).with_timebase(timebase);
 	importer.decode(&input).unwrap();
 	let _finished = importer.finish().unwrap();
 	let snapshot = catalog.snapshot();
@@ -3908,7 +3918,7 @@ async fn imported_ttml(
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	(config.clone(), reader.read_frame().await.unwrap().unwrap())
 }
@@ -4001,7 +4011,7 @@ async fn ttml_body_begins_at_the_serialized_frame_timestamp() {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 100_000_011);

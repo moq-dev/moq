@@ -122,7 +122,6 @@ pub(crate) fn client_config(config: &client::Config) -> Result<moq_quic::client:
 
 /// Serve as `config` says.
 pub(crate) fn server_config(config: &server::Config) -> Result<moq_quic::server::Config, Error> {
-	moq_crypto::cpu::check()?;
 	let mut server = moq_quic::server::Config::new(config.tls.clone());
 	server.transport = transport_config(&config.transport)?;
 	with_qlog(&mut server.transport, &config.transport, qlog::Side::Server);
@@ -149,7 +148,7 @@ fn transport_config(config: &transport::Config) -> Result<moq_quic::transport::C
 	let mut transport = moq_quic::transport::Config::default();
 	transport.idle_timeout = Some(config.idle_timeout);
 	transport.handshake_timeout = config.handshake_timeout;
-	transport.keep_alive = config.keep_alive;
+	transport.ping_interval = config.ping_interval;
 	// Our defaults where the caller set none, rather than moq-quic's; the rate caps pass through.
 	transport.limits = config.limits;
 	let limits = &mut transport.limits;

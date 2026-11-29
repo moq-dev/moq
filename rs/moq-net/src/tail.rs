@@ -4,9 +4,10 @@
 //! but QUIC does not order streams, so one opened before the end can still reach us after
 //! it. The subscriber keeps the subscription routable until each owed group is accounted
 //! for, or a grace expires for a group whose stream was reset before its header arrived.
-//! A lite-07 publisher resets after the header (reliable reset) or names the group in a
-//! drop, so there the grace covers only a GROUP_END such a reset cut, and a peer whose
-//! transport lost the header anyway.
+//! A lite-07 publisher names every start: a group's GROUP_END proves its span, SUBSCRIBE_DROP
+//! with SKIP names any other start it declared empty, a reset delivers the header (reliable reset) or
+//! names the group in a drop, and SUBSCRIBE_END names every start past the last group. So a lite-07 tail waits for no
+//! grace: it settles once everything owed is accounted for.
 //!
 //! A stream whose header arrived is read to its end whatever the grace says: a group ends
 //! on its own stream's FIN or reset, never because its track ended. A lost datagram is not
@@ -59,6 +60,48 @@ impl Tail {
 		}
 	}
 
+	/// A lite-07 tail, whose publisher names every start: no gap ages out, whatever max delay
+	/// its subscription asks or pool pressure, so it settles only once everything owed is
+	/// accounted for.
+	pub fn proven() -> Self {
+		Self {
+			ledger: Ledger::proven(),
+			..Self::new(Duration::MAX)
+		}
+	}
+
+	/// Whether a proven tail lost the proof for `owed`: a range it does not cover reaches below
+	/// what its ledger [forgot](Ledger::forgotten), so it cannot tell a group still owed from one
+	/// it forgot was accounted for, and waiting could never settle. What it owes above that is still
+	/// waited for, since the wire can yet account for it.
+	pub fn lost(&self, owed: &[Range<u64>]) -> bool {
+		self.ledger.forgotten().is_some_and(|below| {
+			owed.iter()
+				.any(|owed| owed.start < below && !self.covers(owed.start..owed.end.min(below)))
+		})
+	}
+
+	/// Whether nothing still on the wire can change what `groups` gets: every group at or above what
+	/// the ledger [forgot](Ledger::forgotten) is accounted for. Below that, [`Self::lost`] says
+	/// whether proof was lost.
+	pub fn answered(&self, groups: Range<u64>) -> bool {
+		let below = self.ledger.forgotten().unwrap_or(0);
+		self.covers(groups.start.max(below)..groups.end)
+	}
+
+	/// What of `groups` this tail has spent on its subscription: what it accounts for, and everything
+	/// below what it forgot, which it may have been told of. A fill for any of it needs a fresh
+	/// subscription, since this one never reopens a group it delivered or dropped.
+	pub fn spent(&self, groups: Range<u64>) -> impl Iterator<Item = Range<u64>> + '_ {
+		let below = self.ledger.forgotten().unwrap_or(0);
+		let forgotten = groups.start..groups.end.min(below);
+		let rest = groups.start.max(below)..groups.end;
+		(!forgotten.is_empty())
+			.then_some(forgotten)
+			.into_iter()
+			.chain(self.accounted(rest))
+	}
+
 	/// Record that the publisher's FIN ended the track.
 	pub fn end(&mut self) {
 		self.ended = true;
@@ -69,7 +112,7 @@ impl Tail {
 		self.ended
 	}
 
-	/// Change the grace, for a subscription whose max delay changed.
+	/// Change the grace, for a subscription whose max delay changed. A proven tail keeps none.
 	pub fn set_grace(&mut self, grace: Duration) {
 		self.ledger.set_grace(grace);
 	}
@@ -88,6 +131,8 @@ impl Tail {
 	/// Bill the ledger's gaps, then pay what the pool is owed from them: fold the oldest gaps
 	/// early, giving up on them as the grace passing would, until the debt is paid or none is
 	/// left. The run they split is the subscription's own, so an in-order feed bills nothing.
+	/// A proven tail folds none, so its gaps stay billed, bounded by [`crate::ledger::MAX_RUNS`]:
+	/// pool debt never costs it proof.
 	fn rebill(&mut self) {
 		let Some(bill) = &mut self.bill else {
 			return;
@@ -287,6 +332,60 @@ mod tests {
 
 		drop(reading);
 		settled.await;
+	}
+
+	/// A proven tail waits for what it owes however long that takes, and settles once it has it.
+	#[kio::test]
+	async fn a_proven_tail_waits_out_no_grace() {
+		let runtime = crate::time::sim();
+		let tail = kio::Producer::new(Tail::proven());
+		if let Ok(mut tail) = tail.write() {
+			tail.set_grace(GRACE);
+			tail.account(0..1, runtime.now());
+		}
+		let mut settle = Settle::new(&runtime, tail.consume());
+		let mut settled = std::pin::pin!(kio::wait(|waiter| settle.poll(waiter, |tail| tail.covers(0..3))));
+
+		kio::clock::sleep(GRACE * 100).await;
+		if let Ok(mut tail) = tail.write() {
+			tail.expire(runtime.now());
+		}
+		assert!(futures::poll!(settled.as_mut()).is_pending(), "1 and 2 are still owed");
+
+		if let Ok(mut tail) = tail.write() {
+			tail.account(1..3, runtime.now());
+		}
+		settled.await;
+	}
+
+	/// A proven tail past MAX_RUNS forgets its lowest runs rather than folding a gap: a range
+	/// reaching below what it forgot has lost its proof, while one above still settles.
+	#[test]
+	fn a_proven_tail_loses_proof_only_below_what_it_forgot() {
+		let lost = |tail: &Tail, owed: Range<u64>| tail.lost(std::slice::from_ref(&owed));
+		let now = Instant::ZERO;
+		let mut tail = Tail::proven();
+		let cap = crate::ledger::MAX_RUNS as u64;
+		for i in 0..=cap {
+			tail.account(i * 2..i * 2 + 1, now);
+		}
+		// The lowest run, 0..1, was forgotten; 1..2 was never named.
+		assert!(lost(&tail, 0..1), "forgotten");
+		assert!(!lost(&tail, 1..2), "a gap above what it forgot is still waited for");
+		assert!(lost(&tail, 0..2), "reaches below what it forgot");
+		let top = cap * 2;
+		assert!(!lost(&tail, top..top + 1), "above what it forgot");
+		assert!(tail.covers(top..top + 1));
+		assert!(!lost(&tail, top + 1..top + 2), "still owed, and waited for");
+
+		// Everything below what it forgot is spent, as is what it still accounts for above.
+		let spent: Vec<_> = tail.spent(0..5).collect();
+		assert_eq!(spent, [0..1, 2..3, 4..5]);
+
+		// Once a merging arrival covers the forgotten prefix again, what it owes above that is still on
+		// the wire, so it has not lost proof.
+		tail.account(0..2, now);
+		assert!(!lost(&tail, 0..4), "only 3 is owed, above what it forgot");
 	}
 
 	/// A stream that outlives the grace still reaches `complete` once it finishes.

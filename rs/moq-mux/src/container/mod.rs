@@ -18,6 +18,7 @@ pub use declared::ReorderError;
 mod decode;
 mod group;
 mod input;
+mod join;
 mod producer;
 mod source;
 #[cfg(test)]
@@ -25,17 +26,20 @@ pub(crate) mod test_util;
 mod text;
 mod ttml;
 
+pub mod cts;
 pub mod flv;
 pub mod fmp4;
 pub mod legacy;
 pub mod loc;
 pub mod mkv;
 pub mod mp4;
+pub mod raw;
 pub mod ts;
 
 pub use consumer::{Consumer, DELAY_MAX, Delay, Playout};
 pub use group::GroupConsumer;
 pub(crate) use input::Input;
+pub use join::Join;
 pub use producer::{Finished, Guard, Producer};
 pub(crate) use source::{ExportSource, Resume};
 
@@ -101,6 +105,17 @@ pub struct Frame {
 	/// order. B-frames may have non-monotonic presentation timestamps.
 	pub timestamp: moq_net::Timestamp,
 
+	/// Decode timestamp, when it differs from [`timestamp`](Self::timestamp), or `None` when the
+	/// frame decodes at its presentation time.
+	///
+	/// A [decode-order](Container::decode_order) container writes each frame to the transport at
+	/// its decode time and groups by it: `raw`, which therefore refuses a reordered frame, and
+	/// `cts`, which this build still only reads (a decoded `cts` frame reports it). Other
+	/// containers ignore it: they carry the presentation time in the payload and stamp the
+	/// transport with the newest one so far in the group, since a group's timestamps never
+	/// decrease.
+	pub decode: Option<moq_net::Timestamp>,
+
 	/// Sample duration in the frame's own scale, when the container reports it.
 	///
 	/// CMAF carries a per-sample duration (trun sample-duration). Legacy and LOC
@@ -153,6 +168,18 @@ pub(crate) fn later(a: moq_net::Timestamp, b: moq_net::Timestamp) -> moq_net::Ti
 /// The earlier of two timestamps, `a` when they don't compare; see [`later`].
 pub(crate) fn earlier(a: moq_net::Timestamp, b: moq_net::Timestamp) -> moq_net::Timestamp {
 	if b < a { b } else { a }
+}
+
+/// The decode time `delay` before `presentation`, in its scale, or the timeline's zero for a
+/// picture that decodes before it, so decode times stay in order and never pass a presentation time.
+pub(crate) fn decode_time(
+	presentation: moq_net::Timestamp,
+	delay: moq_net::Timestamp,
+) -> Result<moq_net::Timestamp, moq_net::Error> {
+	let scale = presentation.scale().ok_or(moq_net::Error::TimestampMismatch)?;
+	let delay = delay.convert(scale).map_err(|_| moq_net::Error::TimestampMismatch)?;
+	moq_net::Timestamp::new(presentation.value().saturating_sub(delay.value()), scale)
+		.map_err(|_| moq_net::Error::TimestampMismatch)
 }
 
 /// Stamp `frame` with the duration that ends at `bound`, unless it already has one.
@@ -251,6 +278,29 @@ pub trait Container {
 	/// The media role, when this format represents an audio or video track.
 	fn kind(&self) -> Kind {
 		Kind::Data
+	}
+
+	/// Whether the transport carries each frame's [`decode`](Frame::decode) time, so a
+	/// [`Producer`] groups frames by it. Otherwise the producer ignores decode times and the
+	/// payload carries each frame's presentation time.
+	fn decode_order(&self) -> bool {
+		false
+	}
+
+	/// Refuse a format this build can read but not write, before a producer is built for it.
+	///
+	/// A catalog checks this before advertising a rendition, so a consumer never sees one whose
+	/// first write would fail.
+	fn writable(&self) -> Result<(), Self::Error> {
+		Ok(())
+	}
+
+	/// Refuse a frame this format has no encoding for, by default any frame of an unwritable format.
+	///
+	/// A [`Producer`] checks each frame on entry, before it cuts a group or buffers anything, so a
+	/// refused frame leaves the open group and the buffered frames as they were.
+	fn check(&self, _frame: &Frame) -> Result<(), Self::Error> {
+		self.writable()
 	}
 
 	/// Write any format-specific endpoint before the producer closes the group.

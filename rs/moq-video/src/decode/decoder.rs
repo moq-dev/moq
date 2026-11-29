@@ -772,11 +772,12 @@ mod tests {
 			.insert("video".to_string(), config);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		producer
 			.write(moq_mux::container::Frame {
 				timestamp: Timestamp::from_micros(0).unwrap(),
+				decode: None,
 				duration: Some(Timestamp::from_micros(33_333).unwrap()),
 				payload: hevc_keyframe(),
 				keyframe: true,

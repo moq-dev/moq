@@ -320,10 +320,10 @@ rec {
       # File a bug if you depend on any for non-debug work!
       debug = internal.debugCrate { inherit packageId; };
     };
-    "moq-pattern" = rec {
-      packageId = "moq-pattern";
+    "moq-opus" = rec {
+      packageId = "moq-opus";
       build = internal.buildRustCrateWithFeatures {
-        packageId = "moq-pattern";
+        packageId = "moq-opus";
       };
 
       # Debug support which might change between releases.
@@ -3503,17 +3503,6 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "log";
-            packageId = "log";
-            optional = true;
-          }
-          {
-            name = "prettyplease";
-            packageId = "prettyplease";
-            optional = true;
-            features = [ "verbatim" ];
-          }
-          {
             name = "proc-macro2";
             packageId = "proc-macro2";
           }
@@ -3566,10 +3555,7 @@ rec {
           "static" = [ "clang-sys/static" ];
         };
         resolvedDefaultFeatures = [
-          "default"
           "experimental"
-          "logging"
-          "prettyplease"
           "runtime"
         ];
       };
@@ -5872,7 +5858,7 @@ rec {
           "std"
         ];
       };
-      "const-oid 0.10.2" = rec {
+      "const-oid" = rec {
         crateName = "const-oid";
         version = "0.10.2";
         edition = "2024";
@@ -5885,19 +5871,6 @@ rec {
           "arbitrary" = [ "dep:arbitrary" ];
         };
         resolvedDefaultFeatures = [ "db" ];
-      };
-      "const-oid 0.9.6" = rec {
-        crateName = "const-oid";
-        version = "0.9.6";
-        edition = "2021";
-        sha256 = "1y0jnqaq7p2wvspnx7qj76m7hjcqpz73qzvr9l2p9n2s51vr6if2";
-        libName = "const_oid";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        features = {
-          "arbitrary" = [ "dep:arbitrary" ];
-        };
       };
       "const-str" = rec {
         crateName = "const-str";
@@ -6183,31 +6156,6 @@ rec {
           "link" = [ "core-foundation/link" ];
         };
         resolvedDefaultFeatures = [ "link" ];
-      };
-      "core-models" = rec {
-        crateName = "core-models";
-        version = "0.0.7";
-        edition = "2021";
-        sha256 = "0bwmn6rg0s8ynb7ki9yqlsjxr6s3iiamxa6g2sc493sj979l8czf";
-        libName = "core_models";
-        authors = [
-          "Cryspen"
-        ];
-        dependencies = [
-          {
-            name = "hax-lib";
-            packageId = "hax-lib 0.3.7";
-          }
-          {
-            name = "pastey";
-            packageId = "pastey";
-          }
-          {
-            name = "rand";
-            packageId = "rand 0.10.3";
-          }
-        ];
-
       };
       "core_affinity" = rec {
         crateName = "core_affinity";
@@ -6795,45 +6743,6 @@ rec {
           }
         ];
 
-      };
-      "crabgrind" = rec {
-        crateName = "crabgrind";
-        version = "0.3.1";
-        edition = "2021";
-        sha256 = "112ascid663ffs4k65pxl73jj6adig46slx6azcf265lqhfq0p03";
-        buildDependencies = [
-          {
-            name = "bindgen";
-            packageId = "bindgen";
-            optional = true;
-          }
-          {
-            name = "cc";
-            packageId = "cc";
-            optional = true;
-          }
-          {
-            name = "pkg-config";
-            packageId = "pkg-config";
-            optional = true;
-          }
-          {
-            name = "rustversion";
-            packageId = "rustversion";
-          }
-        ];
-        features = {
-          "default" = [ "valgrind" ];
-          "valgrind" = [
-            "dep:cc"
-            "dep:bindgen"
-            "dep:pkg-config"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "valgrind"
-        ];
       };
       "crc" = rec {
         crateName = "crc";
@@ -7532,6 +7441,12 @@ rec {
             usesDefaultFeatures = false;
             features = [ "const-generics" ];
           }
+          {
+            name = "zeroize";
+            packageId = "zeroize";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
         ];
         buildDependencies = [
           {
@@ -7560,7 +7475,11 @@ rec {
           "serde" = [ "dep:serde" ];
           "zeroize" = [ "dep:zeroize" ];
         };
-        resolvedDefaultFeatures = [ "precomputed-tables" ];
+        resolvedDefaultFeatures = [
+          "alloc"
+          "precomputed-tables"
+          "zeroize"
+        ];
       };
       "curve25519-dalek-derive" = rec {
         crateName = "curve25519-dalek-derive";
@@ -7862,57 +7781,7 @@ rec {
         features = {
         };
       };
-      "der 0.7.10" = rec {
-        crateName = "der";
-        version = "0.7.10";
-        edition = "2021";
-        sha256 = "1jyxacyxdx6mxbkfw99jz59dzvcd9k17rq01a7xvn1dr6wl87hg7";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "const-oid";
-            packageId = "const-oid 0.9.6";
-            optional = true;
-          }
-          {
-            name = "zeroize";
-            packageId = "zeroize";
-            optional = true;
-            usesDefaultFeatures = false;
-          }
-        ];
-        features = {
-          "alloc" = [ "zeroize?/alloc" ];
-          "arbitrary" = [
-            "dep:arbitrary"
-            "const-oid?/arbitrary"
-            "std"
-          ];
-          "bytes" = [
-            "dep:bytes"
-            "alloc"
-          ];
-          "derive" = [ "dep:der_derive" ];
-          "flagset" = [ "dep:flagset" ];
-          "oid" = [ "dep:const-oid" ];
-          "pem" = [
-            "dep:pem-rfc7468"
-            "alloc"
-            "zeroize"
-          ];
-          "std" = [ "alloc" ];
-          "time" = [ "dep:time" ];
-          "zeroize" = [ "dep:zeroize" ];
-        };
-        resolvedDefaultFeatures = [
-          "alloc"
-          "oid"
-          "zeroize"
-        ];
-      };
-      "der 0.8.3" = rec {
+      "der" = rec {
         crateName = "der";
         version = "0.8.3";
         edition = "2024";
@@ -7923,7 +7792,7 @@ rec {
         dependencies = [
           {
             name = "const-oid";
-            packageId = "const-oid 0.10.2";
+            packageId = "const-oid";
             optional = true;
           }
           {
@@ -8528,7 +8397,7 @@ rec {
           }
           {
             name = "const-oid";
-            packageId = "const-oid 0.10.2";
+            packageId = "const-oid";
             optional = true;
           }
           {
@@ -8582,7 +8451,7 @@ rec {
           }
           {
             name = "der";
-            packageId = "der 0.8.3";
+            packageId = "der";
             optional = true;
           }
           {
@@ -8601,7 +8470,7 @@ rec {
           }
           {
             name = "pkcs8";
-            packageId = "pkcs8 0.11.0";
+            packageId = "pkcs8";
             optional = true;
             features = [ "pem" ];
           }
@@ -8616,12 +8485,12 @@ rec {
           }
           {
             name = "signature";
-            packageId = "signature 3.0.0";
+            packageId = "signature";
             optional = true;
           }
           {
             name = "spki";
-            packageId = "spki 0.8.1";
+            packageId = "spki";
             optional = true;
           }
           {
@@ -12965,257 +12834,6 @@ rec {
           "serde_impl" = [ "serde" ];
         };
       };
-      "hax-lib 0.3.7" = rec {
-        crateName = "hax-lib";
-        version = "0.3.7";
-        edition = "2021";
-        sha256 = "1i00cl1wq4f3mp6rq0fq51gqjzasqpbk2k06372fazpr4yr3r8q1";
-        libName = "hax_lib";
-        authors = [
-          "hax Authors"
-        ];
-        dependencies = [
-          {
-            name = "hax-lib-macros";
-            packageId = "hax-lib-macros 0.3.7";
-            optional = true;
-          }
-          {
-            name = "num-bigint";
-            packageId = "num-bigint";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target."hax" or false);
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target."hax" or false);
-          }
-        ];
-        features = {
-          "default" = [ "macros" ];
-          "macros" = [ "dep:hax-lib-macros" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "macros"
-        ];
-      };
-      "hax-lib 0.4.2" = rec {
-        crateName = "hax-lib";
-        version = "0.4.2";
-        edition = "2021";
-        sha256 = "1gxi0kd31pzl6m2s4pjkarcplxvbf1varr322qrlr2ayj7ygqfzv";
-        libName = "hax_lib";
-        authors = [
-          "hax Authors"
-        ];
-        dependencies = [
-          {
-            name = "hax-lib-macros";
-            packageId = "hax-lib-macros 0.4.2";
-            optional = true;
-          }
-          {
-            name = "num-bigint";
-            packageId = "num-bigint";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target."hax" or false);
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-            usesDefaultFeatures = false;
-            target = { target, features }: (target."hax" or false);
-          }
-        ];
-        features = {
-          "default" = [ "macros" ];
-          "macros" = [ "dep:hax-lib-macros" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "macros"
-        ];
-      };
-      "hax-lib-macros 0.3.7" = rec {
-        crateName = "hax-lib-macros";
-        version = "0.3.7";
-        edition = "2021";
-        sha256 = "0lcbj2qa2q1xg69q2d4k7h4skkx10pk2xx611hyryghmbxd87ni8";
-        procMacro = true;
-        libName = "hax_lib_macros";
-        authors = [
-          "hax Authors"
-        ];
-        dependencies = [
-          {
-            name = "hax-lib-macros-types";
-            packageId = "hax-lib-macros-types 0.3.7";
-            target = { target, features }: (target."hax" or false);
-          }
-          {
-            name = "proc-macro-error2";
-            packageId = "proc-macro-error2";
-            target = { target, features }: (target."hax" or false);
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            features = [
-              "full"
-              "visit"
-              "visit-mut"
-            ];
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            target = { target, features }: (target."hax" or false);
-            features = [
-              "full"
-              "visit-mut"
-              "visit"
-            ];
-          }
-        ];
-
-      };
-      "hax-lib-macros 0.4.2" = rec {
-        crateName = "hax-lib-macros";
-        version = "0.4.2";
-        edition = "2021";
-        sha256 = "0bi7f2ibpxrrqy29ffk54ggsbq1v8cx47yj7814x38fb1yci143f";
-        procMacro = true;
-        libName = "hax_lib_macros";
-        authors = [
-          "hax Authors"
-        ];
-        dependencies = [
-          {
-            name = "hax-lib-macros-types";
-            packageId = "hax-lib-macros-types 0.4.2";
-            target = { target, features }: (target."hax" or false);
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            features = [
-              "full"
-              "visit"
-              "visit-mut"
-            ];
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            target = { target, features }: (target."hax" or false);
-            features = [
-              "full"
-              "visit-mut"
-              "visit"
-            ];
-          }
-        ];
-
-      };
-      "hax-lib-macros-types 0.3.7" = rec {
-        crateName = "hax-lib-macros-types";
-        version = "0.3.7";
-        edition = "2021";
-        sha256 = "1jrgl0j2pws2dzmjn7aria63fzp29qnq9fm9lhcf0vldlbljglzf";
-        libName = "hax_lib_macros_types";
-        authors = [
-          "hax Authors"
-        ];
-        dependencies = [
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [
-              "derive"
-              "rc"
-            ];
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
-          }
-          {
-            name = "uuid";
-            packageId = "uuid";
-            features = [ "v4" ];
-          }
-        ];
-        features = {
-          "schemars" = [ "dep:schemars" ];
-        };
-      };
-      "hax-lib-macros-types 0.4.2" = rec {
-        crateName = "hax-lib-macros-types";
-        version = "0.4.2";
-        edition = "2021";
-        sha256 = "08659k2macn7yqsa50wqlj64ip4f132q0c9j0xxz8bdrmsjy6lz0";
-        libName = "hax_lib_macros_types";
-        authors = [
-          "hax Authors"
-        ];
-        dependencies = [
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "serde";
-            packageId = "serde";
-            features = [
-              "derive"
-              "rc"
-            ];
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
-          }
-          {
-            name = "uuid";
-            packageId = "uuid";
-            features = [ "v4" ];
-          }
-        ];
-        features = {
-          "schemars" = [ "dep:schemars" ];
-        };
-      };
       "heck" = rec {
         crateName = "heck";
         version = "0.5.0";
@@ -16014,20 +15632,20 @@ rec {
       };
       "jsonwebtoken" = rec {
         crateName = "jsonwebtoken";
-        version = "11.1.0";
+        version = "12.0.0";
         edition = "2024";
-        sha256 = "1q85gr3cgqfvijqnmb5771ch95lbgnrpv69ryrd5y7nqh95f2pz7";
+        sha256 = "12yfyjw5qbgi9yv9z0yg6b7jdhqi5haw3rnwxb2gba2zxdssjizk";
         authors = [
           "Vincent Prouillet <hello@vincentprouillet.com>"
         ];
         dependencies = [
           {
             name = "base64";
-            packageId = "base64 0.22.1";
+            packageId = "base64 0.23.1";
           }
           {
             name = "getrandom";
-            packageId = "getrandom 0.2.17";
+            packageId = "getrandom 0.4.3";
             target = { target, features }: ("wasm32" == target."arch" or null);
           }
           {
@@ -16037,7 +15655,7 @@ rec {
           }
           {
             name = "pem";
-            packageId = "pem 3.0.6";
+            packageId = "pem";
             optional = true;
           }
           {
@@ -16051,8 +15669,11 @@ rec {
           }
           {
             name = "signature";
-            packageId = "signature 2.2.0";
-            features = [ "std" ];
+            packageId = "signature";
+            features = [
+              "alloc"
+              "rand_core"
+            ];
           }
           {
             name = "simple_asn1";
@@ -16073,7 +15694,6 @@ rec {
             "dep:hmac"
             "dep:p256"
             "dep:p384"
-            "dep:rand"
             "dep:rsa"
             "dep:sha2"
           ];
@@ -16191,6 +15811,8 @@ rec {
             name = "futures";
             packageId = "futures";
             optional = true;
+            usesDefaultFeatures = false;
+            features = [ "std" ];
           }
           {
             name = "kio-macros";
@@ -16301,6 +15923,7 @@ rec {
           "default"
           "macros"
           "manual"
+          "model"
           "runtime"
           "serde"
           "sim"
@@ -16330,7 +15953,7 @@ rec {
           }
           {
             name = "syn";
-            packageId = "syn 2.0.119";
+            packageId = "syn 3.0.6";
             features = [
               "full"
               "visit-mut"
@@ -16455,38 +16078,6 @@ rec {
           "std"
         ];
       };
-      "libcrux-aes" = rec {
-        crateName = "libcrux-aes";
-        version = "0.0.10";
-        edition = "2021";
-        sha256 = "1mfl3wprp7lw36yi4p1x8kqb7h87bqnswd5f3irxh2qsa4jm0hfd";
-        libName = "libcrux_aes";
-        authors = [
-          "Cryspen"
-        ];
-        dependencies = [
-          {
-            name = "libcrux-intrinsics";
-            packageId = "libcrux-intrinsics";
-          }
-          {
-            name = "libcrux-platform";
-            packageId = "libcrux-platform";
-          }
-          {
-            name = "libcrux-secrets";
-            packageId = "libcrux-secrets";
-          }
-          {
-            name = "libcrux-traits";
-            packageId = "libcrux-traits";
-          }
-        ];
-        features = {
-          "simd128" = [ "libcrux-intrinsics/simd128" ];
-          "simd256" = [ "libcrux-intrinsics/simd256" ];
-        };
-      };
       "libcrux-hacl-rs" = rec {
         crateName = "libcrux-hacl-rs";
         version = "0.0.6";
@@ -16505,30 +16096,6 @@ rec {
         features = {
         };
         resolvedDefaultFeatures = [ "alloc" ];
-      };
-      "libcrux-intrinsics" = rec {
-        crateName = "libcrux-intrinsics";
-        version = "0.0.9";
-        edition = "2021";
-        sha256 = "0w7s607qskz945zyibfadydf659scklh5safx08s66blkhn750ny";
-        libName = "libcrux_intrinsics";
-        authors = [
-          "Cryspen"
-        ];
-        dependencies = [
-          {
-            name = "core-models";
-            packageId = "core-models";
-            target = { target, features }: (target."hax" or false);
-          }
-          {
-            name = "hax-lib";
-            packageId = "hax-lib 0.4.2";
-            target = { target, features }: (target."hax" or false);
-          }
-        ];
-        features = {
-        };
       };
       "libcrux-macros" = rec {
         crateName = "libcrux-macros";
@@ -16549,23 +16116,6 @@ rec {
             name = "syn";
             packageId = "syn 3.0.6";
             features = [ "full" ];
-          }
-        ];
-
-      };
-      "libcrux-platform" = rec {
-        crateName = "libcrux-platform";
-        version = "0.0.4";
-        edition = "2021";
-        sha256 = "01i26ia9akj8637czhsm5243llp8fixyxmk26xx8cd2xqglbxy4b";
-        libName = "libcrux_platform";
-        authors = [
-          "Cryspen"
-        ];
-        dependencies = [
-          {
-            name = "libc";
-            packageId = "libc";
           }
         ];
 
@@ -16592,88 +16142,6 @@ rec {
         features = {
         };
         resolvedDefaultFeatures = [ "expose-hacl" ];
-      };
-      "libcrux-secrets" = rec {
-        crateName = "libcrux-secrets";
-        version = "0.0.7";
-        edition = "2021";
-        sha256 = "1kdgwj5bn03y80p8l5yx1kf3vfg9jb3n5w9z45qjfvsrnd3vmi03";
-        libName = "libcrux_secrets";
-        authors = [
-          "Cryspen"
-        ];
-        dependencies = [
-          {
-            name = "crabgrind";
-            packageId = "crabgrind";
-            target = { target, features }: (target."valgrind_ct_test" or false);
-          }
-          {
-            name = "hax-lib";
-            packageId = "hax-lib 0.4.2";
-            target = { target, features }: (target."hax" or false);
-          }
-        ];
-        features = {
-        };
-      };
-      "libcrux-sha2" = rec {
-        crateName = "libcrux-sha2";
-        version = "0.0.9";
-        edition = "2021";
-        sha256 = "0wbdapm1b2bl569q4v6dclgnq60i3xfxkx2aycfs8xlmzkc3bal6";
-        libName = "libcrux_sha2";
-        authors = [
-          "Cryspen"
-        ];
-        dependencies = [
-          {
-            name = "libcrux-hacl-rs";
-            packageId = "libcrux-hacl-rs";
-          }
-          {
-            name = "libcrux-macros";
-            packageId = "libcrux-macros";
-          }
-          {
-            name = "libcrux-traits";
-            packageId = "libcrux-traits";
-          }
-        ];
-        devDependencies = [
-          {
-            name = "libcrux-traits";
-            packageId = "libcrux-traits";
-            features = [ "generic-tests" ];
-          }
-        ];
-        features = {
-        };
-        resolvedDefaultFeatures = [ "expose-hacl" ];
-      };
-      "libcrux-traits" = rec {
-        crateName = "libcrux-traits";
-        version = "0.0.9";
-        edition = "2021";
-        sha256 = "1i5vcqrvb09wv7zbwdpxzrxy8c5q54b0bsxfalrprsw06xfbnn49";
-        libName = "libcrux_traits";
-        authors = [
-          "Cryspen"
-        ];
-        dependencies = [
-          {
-            name = "libcrux-secrets";
-            packageId = "libcrux-secrets";
-          }
-          {
-            name = "rand";
-            packageId = "rand 0.10.3";
-            usesDefaultFeatures = false;
-          }
-        ];
-        features = {
-          "check-secret-independence" = [ "libcrux-secrets/check-secret-independence" ];
-        };
       };
       "libfuzzer-sys" = rec {
         crateName = "libfuzzer-sys";
@@ -18024,6 +17492,10 @@ rec {
             packageId = "moq-net";
           }
           {
+            name = "moq-opus";
+            packageId = "moq-opus";
+          }
+          {
             name = "objc2";
             packageId = "objc2 0.6.5";
             optional = true;
@@ -18115,16 +17587,17 @@ rec {
             packageId = "tracing";
             optional = true;
           }
-          {
-            name = "unsafe-libopus";
-            packageId = "unsafe-libopus";
-          }
         ];
         devDependencies = [
           {
             name = "bench-harness";
             packageId = "bench-harness";
             rename = "criterion";
+          }
+          {
+            name = "kio";
+            packageId = "kio";
+            features = [ "sim" ];
           }
           {
             name = "moq-hls";
@@ -18235,17 +17708,16 @@ rec {
           {
             name = "moq-crypto";
             packageId = "moq-crypto";
+            optional = true;
             usesDefaultFeatures = false;
-            features = [ "cpu" ];
           }
           {
-            name = "moq-pattern";
-            packageId = "moq-pattern";
-            features = [ "serde" ];
+            name = "moq-net";
+            packageId = "moq-net";
           }
           {
             name = "pkcs1";
-            packageId = "pkcs1 0.8.0";
+            packageId = "pkcs1";
             features = [
               "alloc"
               "std"
@@ -18253,7 +17725,7 @@ rec {
           }
           {
             name = "pkcs8";
-            packageId = "pkcs8 0.11.0";
+            packageId = "pkcs8";
           }
           {
             name = "rand";
@@ -18273,7 +17745,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
-            features = [ "wipe" ];
+            usesDefaultFeatures = false;
           }
           {
             name = "rind-jsonwebtoken";
@@ -18388,6 +17860,7 @@ rec {
           "client" = [
             "async"
             "dep:reqwest"
+            "dep:moq-crypto"
             "moq-crypto/provider"
             "dep:rustls"
             "dep:rustls-platform-verifier"
@@ -19126,7 +18599,7 @@ rec {
             name = "rind";
             packageId = "rind";
             optional = true;
-            features = [ "wipe" ];
+            usesDefaultFeatures = false;
           }
           {
             name = "rind-rustls";
@@ -19139,10 +18612,6 @@ rec {
             optional = true;
             usesDefaultFeatures = false;
             features = [ "std" ];
-          }
-          {
-            name = "thiserror";
-            packageId = "thiserror 2.0.21";
           }
         ];
         devDependencies = [
@@ -19190,19 +18659,13 @@ rec {
             packageId = "kio";
           }
           {
-            name = "moq-crypto";
-            packageId = "moq-crypto";
-            usesDefaultFeatures = false;
-            features = [ "cpu" ];
-          }
-          {
             name = "moq-net";
             packageId = "moq-net";
           }
           {
             name = "rind";
             packageId = "rind";
-            features = [ "wipe" ];
+            usesDefaultFeatures = false;
           }
           {
             name = "thiserror";
@@ -19601,8 +19064,8 @@ rec {
           {
             name = "moq-crypto";
             packageId = "moq-crypto";
+            optional = true;
             usesDefaultFeatures = false;
-            features = [ "cpu" ];
           }
           {
             name = "moq-mux";
@@ -19632,7 +19095,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
-            features = [ "wipe" ];
+            usesDefaultFeatures = false;
           }
           {
             name = "serde";
@@ -19729,6 +19192,7 @@ rec {
           "async" = [
             "kio/async"
             "moq-mux/async"
+            "dep:moq-crypto"
             "moq-crypto/provider"
           ];
           "default" = [ "server" ];
@@ -20321,11 +19785,6 @@ rec {
             features = [ "macros" ];
           }
           {
-            name = "moq-pattern";
-            packageId = "moq-pattern";
-            features = [ "serde" ];
-          }
-          {
             name = "num_enum";
             packageId = "num_enum";
           }
@@ -20470,11 +19929,6 @@ rec {
             requiredFeatures = [ ];
           }
           {
-            name = "pattern";
-            path = "fuzz_targets/pattern.rs";
-            requiredFeatures = [ ];
-          }
-          {
             name = "request";
             path = "fuzz_targets/request.rs";
             requiredFeatures = [ ];
@@ -20601,50 +20055,48 @@ rec {
         ];
 
       };
-      "moq-pattern" = rec {
-        crateName = "moq-pattern";
-        version = "0.1.2";
-        edition = "2024";
+      "moq-opus" = rec {
+        crateName = "moq-opus";
+        version = "0.1.0";
+        edition = "2021";
         src = lib.cleanSourceWith {
           filter = sourceFilter;
-          src = ../rs/moq-pattern;
+          src = ../rs/moq-opus;
         };
-        libName = "moq_pattern";
-        authors = [
-          "Luke Curley"
-        ];
+        libName = "moq_opus";
         dependencies = [
           {
-            name = "serde";
-            packageId = "serde";
+            name = "arrayref";
+            packageId = "arrayref";
+          }
+          {
+            name = "hex";
+            packageId = "hex";
             optional = true;
-            features = [ "derive" ];
+          }
+          {
+            name = "num-complex";
+            packageId = "num-complex";
+          }
+          {
+            name = "num-traits";
+            packageId = "num-traits";
+          }
+          {
+            name = "thiserror";
+            packageId = "thiserror 2.0.21";
           }
         ];
         devDependencies = [
-          {
-            name = "bench-harness";
-            packageId = "bench-harness";
-            rename = "criterion";
-          }
-          {
-            name = "moq-pattern";
-            packageId = "moq-pattern";
-            features = [ "serde" ];
-          }
-          {
-            name = "serde_json";
-            packageId = "serde_json";
-          }
           {
             name = "workspace-hack";
             packageId = "workspace-hack";
           }
         ];
         features = {
-          "serde" = [ "dep:serde" ];
+          "ent-dump" = [ "dep:hex" ];
         };
-        resolvedDefaultFeatures = [ "serde" ];
+        resolvedDefaultFeatures = [ "ent-dump" ];
       };
       "moq-quic" = rec {
         crateName = "moq-quic";
@@ -20704,7 +20156,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
-            features = [ "wipe" ];
+            usesDefaultFeatures = false;
           }
           {
             name = "rustc-hash";
@@ -20775,7 +20227,10 @@ rec {
           {
             name = "moq-quic";
             packageId = "moq-quic";
-            features = [ "lab" ];
+            features = [
+              "lab"
+              "_quiesce"
+            ];
           }
           {
             name = "proptest";
@@ -20826,6 +20281,7 @@ rec {
           "lab" = [ "moq-congestion/lab" ];
         };
         resolvedDefaultFeatures = [
+          "_quiesce"
           "default"
           "fuzz"
           "lab"
@@ -21063,7 +20519,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
-            features = [ "wipe" ];
+            usesDefaultFeatures = false;
           }
           {
             name = "rustls";
@@ -21238,7 +20694,7 @@ rec {
           }
           {
             name = "pem";
-            packageId = "pem 4.0.0";
+            packageId = "pem";
           }
           {
             name = "rcgen";
@@ -21338,12 +20794,6 @@ rec {
             features = [ "runtime" ];
           }
           {
-            name = "moq-crypto";
-            packageId = "moq-crypto";
-            usesDefaultFeatures = false;
-            features = [ "cpu" ];
-          }
-          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];
@@ -21359,7 +20809,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
-            features = [ "wipe" ];
+            usesDefaultFeatures = false;
           }
           {
             name = "rustls";
@@ -22062,6 +21512,7 @@ rec {
             name = "moq-quic";
             packageId = "moq-quic";
             usesDefaultFeatures = false;
+            features = [ "_quiesce" ];
           }
           {
             name = "moq-sock";
@@ -22093,7 +21544,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
-            features = [ "wipe" ];
+            usesDefaultFeatures = false;
           }
           {
             name = "rind-rcgen";
@@ -22259,7 +21710,7 @@ rec {
           }
           {
             name = "pem";
-            packageId = "pem 4.0.0";
+            packageId = "pem";
           }
           {
             name = "rcgen";
@@ -22364,6 +21815,10 @@ rec {
             name = "kio";
             packageId = "kio";
             features = [ "async" ];
+          }
+          {
+            name = "moq-json";
+            packageId = "moq-json";
           }
           {
             name = "moq-mux";
@@ -22554,6 +22009,7 @@ rec {
             optional = true;
             usesDefaultFeatures = false;
             target = { target, features }: ("linux" == target."os" or null);
+            features = [ "_quiesce" ];
           }
           {
             name = "moq-sock";
@@ -22667,7 +22123,7 @@ rec {
           }
           {
             name = "pem";
-            packageId = "pem 4.0.0";
+            packageId = "pem";
           }
           {
             name = "rcgen";
@@ -23354,7 +22810,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
-            features = [ "wipe" ];
+            usesDefaultFeatures = false;
           }
           {
             name = "tokio";
@@ -38104,42 +37560,7 @@ rec {
           "std" = [ "password-hash/std" ];
         };
       };
-      "pem 3.0.6" = rec {
-        crateName = "pem";
-        version = "3.0.6";
-        edition = "2021";
-        sha256 = "1glia9vv51wx79cysqxgdha6g1bwbbr20bfhijlk2nxw4qycac0x";
-        authors = [
-          "Jonathan Creekmore <jonathan@thecreekmores.org>"
-        ];
-        dependencies = [
-          {
-            name = "base64";
-            packageId = "base64 0.22.1";
-            usesDefaultFeatures = false;
-            features = [ "alloc" ];
-          }
-          {
-            name = "serde_core";
-            packageId = "serde_core";
-            optional = true;
-            usesDefaultFeatures = false;
-          }
-        ];
-        features = {
-          "default" = [ "std" ];
-          "serde" = [ "dep:serde_core" ];
-          "std" = [
-            "base64/std"
-            "serde_core?/std"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "std"
-        ];
-      };
-      "pem 4.0.0" = rec {
+      "pem" = rec {
         crateName = "pem";
         version = "4.0.0";
         edition = "2021";
@@ -38640,55 +38061,7 @@ rec {
         ];
 
       };
-      "pkcs1 0.7.5" = rec {
-        crateName = "pkcs1";
-        version = "0.7.5";
-        edition = "2021";
-        sha256 = "0zz4mil3nchnxljdfs2k5ab1cjqn7kq5lqp62n9qfix01zqvkzy8";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "der";
-            packageId = "der 0.7.10";
-            features = [ "oid" ];
-          }
-          {
-            name = "pkcs8";
-            packageId = "pkcs8 0.10.2";
-            optional = true;
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "spki";
-            packageId = "spki 0.7.3";
-          }
-        ];
-        features = {
-          "alloc" = [
-            "der/alloc"
-            "zeroize"
-            "pkcs8?/alloc"
-          ];
-          "pem" = [
-            "alloc"
-            "der/pem"
-            "pkcs8?/pem"
-          ];
-          "pkcs8" = [ "dep:pkcs8" ];
-          "std" = [
-            "der/std"
-            "alloc"
-          ];
-          "zeroize" = [ "der/zeroize" ];
-        };
-        resolvedDefaultFeatures = [
-          "alloc"
-          "zeroize"
-        ];
-      };
-      "pkcs1 0.8.0" = rec {
+      "pkcs1" = rec {
         crateName = "pkcs1";
         version = "0.8.0";
         edition = "2024";
@@ -38699,12 +38072,12 @@ rec {
         dependencies = [
           {
             name = "der";
-            packageId = "der 0.8.3";
+            packageId = "der";
             features = [ "oid" ];
           }
           {
             name = "spki";
-            packageId = "spki 0.8.1";
+            packageId = "spki";
           }
         ];
         features = {
@@ -38729,67 +38102,7 @@ rec {
           "zeroize"
         ];
       };
-      "pkcs8 0.10.2" = rec {
-        crateName = "pkcs8";
-        version = "0.10.2";
-        edition = "2021";
-        sha256 = "1dx7w21gvn07azszgqd3ryjhyphsrjrmq5mmz1fbxkj5g0vv4l7r";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "der";
-            packageId = "der 0.7.10";
-            features = [ "oid" ];
-          }
-          {
-            name = "spki";
-            packageId = "spki 0.7.3";
-          }
-        ];
-        features = {
-          "3des" = [
-            "encryption"
-            "pkcs5/3des"
-          ];
-          "alloc" = [
-            "der/alloc"
-            "der/zeroize"
-            "spki/alloc"
-          ];
-          "des-insecure" = [
-            "encryption"
-            "pkcs5/des-insecure"
-          ];
-          "encryption" = [
-            "alloc"
-            "pkcs5/alloc"
-            "pkcs5/pbes2"
-            "rand_core"
-          ];
-          "getrandom" = [ "rand_core/getrandom" ];
-          "pem" = [
-            "alloc"
-            "der/pem"
-            "spki/pem"
-          ];
-          "pkcs5" = [ "dep:pkcs5" ];
-          "rand_core" = [ "dep:rand_core" ];
-          "sha1-insecure" = [
-            "encryption"
-            "pkcs5/sha1-insecure"
-          ];
-          "std" = [
-            "alloc"
-            "der/std"
-            "spki/std"
-          ];
-          "subtle" = [ "dep:subtle" ];
-        };
-        resolvedDefaultFeatures = [ "alloc" ];
-      };
-      "pkcs8 0.11.0" = rec {
+      "pkcs8" = rec {
         crateName = "pkcs8";
         version = "0.11.0";
         edition = "2024";
@@ -38800,12 +38113,12 @@ rec {
         dependencies = [
           {
             name = "der";
-            packageId = "der 0.8.3";
+            packageId = "der";
             features = [ "oid" ];
           }
           {
             name = "spki";
-            packageId = "spki 0.8.1";
+            packageId = "spki";
           }
         ];
         features = {
@@ -39307,52 +38620,6 @@ rec {
           "default"
         ];
       };
-      "prettyplease" = rec {
-        crateName = "prettyplease";
-        version = "0.2.37";
-        edition = "2021";
-        links = "prettyplease02";
-        sha256 = "0azn11i1kh0byabhsgab6kqs74zyrg69xkirzgqyhz6xmjnsi727";
-        authors = [
-          "David Tolnay <dtolnay@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            usesDefaultFeatures = false;
-            features = [ "full" ];
-          }
-        ];
-        devDependencies = [
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            usesDefaultFeatures = false;
-            features = [
-              "clone-impls"
-              "extra-traits"
-              "parsing"
-              "printing"
-              "visit-mut"
-            ];
-          }
-        ];
-        features = {
-          "verbatim" = [ "syn/parsing" ];
-        };
-        resolvedDefaultFeatures = [ "verbatim" ];
-      };
       "proc-macro-crate" = rec {
         crateName = "proc-macro-crate";
         version = "3.5.0";
@@ -39371,75 +38638,6 @@ rec {
           }
         ];
 
-      };
-      "proc-macro-error-attr2" = rec {
-        crateName = "proc-macro-error-attr2";
-        version = "2.0.0";
-        edition = "2021";
-        sha256 = "1ifzi763l7swl258d8ar4wbpxj4c9c2im7zy89avm6xv6vgl5pln";
-        procMacro = true;
-        libName = "proc_macro_error_attr2";
-        authors = [
-          "CreepySkeleton <creepy-skeleton@yandex.ru>"
-          "GnomedDev <david2005thomas@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-        ];
-
-      };
-      "proc-macro-error2" = rec {
-        crateName = "proc-macro-error2";
-        version = "2.0.1";
-        edition = "2021";
-        sha256 = "00lq21vgh7mvyx51nwxwf822w2fpww1x0z8z0q47p8705g2hbv0i";
-        libName = "proc_macro_error2";
-        authors = [
-          "CreepySkeleton <creepy-skeleton@yandex.ru>"
-          "GnomedDev <david2005thomas@gmail.com>"
-        ];
-        dependencies = [
-          {
-            name = "proc-macro-error-attr2";
-            packageId = "proc-macro-error-attr2";
-          }
-          {
-            name = "proc-macro2";
-            packageId = "proc-macro2";
-          }
-          {
-            name = "quote";
-            packageId = "quote";
-          }
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            optional = true;
-            usesDefaultFeatures = false;
-          }
-        ];
-        devDependencies = [
-          {
-            name = "syn";
-            packageId = "syn 2.0.119";
-            features = [ "full" ];
-          }
-        ];
-        features = {
-          "default" = [ "syn-error" ];
-          "syn-error" = [ "dep:syn" ];
-        };
-        resolvedDefaultFeatures = [
-          "default"
-          "syn-error"
-        ];
       };
       "proc-macro2" = rec {
         crateName = "proc-macro2";
@@ -40021,8 +39219,8 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "rustls-native-certs";
-            packageId = "rustls-native-certs";
+            name = "rustls-platform-verifier";
+            packageId = "rustls-platform-verifier";
           }
           {
             name = "thiserror";
@@ -40045,7 +39243,7 @@ rec {
             features = [
               "connect"
               "handshake"
-              "rustls-tls-native-roots"
+              "__rustls-tls"
             ];
           }
           {
@@ -40830,7 +40028,7 @@ rec {
         dependencies = [
           {
             name = "pem";
-            packageId = "pem 4.0.0";
+            packageId = "pem";
             optional = true;
           }
           {
@@ -42597,9 +41795,9 @@ rec {
       };
       "rind" = rec {
         crateName = "rind";
-        version = "0.3.2";
+        version = "0.4.0";
         edition = "2024";
-        sha256 = "1mbh8981cvpbzr5pllrxd94hisqcp35p6fqcigks5pw3av76l1af";
+        sha256 = "1qy9rlh1bl0s5p3ci065ib90hb6g5g3wcaj73ih2kd33yhap7i1p";
         dependencies = [
           {
             name = "cfg-if";
@@ -42614,9 +41812,15 @@ rec {
               (
                 (target."rind_portable" or false)
                 || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
                 || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
               );
-            features = [ "precomputed-tables" ];
+            features = [
+              "alloc"
+              "precomputed-tables"
+              "zeroize"
+            ];
           }
           {
             name = "fiat-crypto";
@@ -42627,6 +41831,8 @@ rec {
               (
                 (target."rind_portable" or false)
                 || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
                 || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
               );
           }
@@ -42648,18 +41854,6 @@ rec {
               );
           }
           {
-            name = "libcrux-aes";
-            packageId = "libcrux-aes";
-            usesDefaultFeatures = false;
-            target =
-              { target, features }:
-              (
-                (target."rind_portable" or false)
-                || ("big" == target."endian" or null)
-                || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
-              );
-          }
-          {
             name = "libcrux-hacl-rs";
             packageId = "libcrux-hacl-rs";
             target =
@@ -42667,6 +41861,8 @@ rec {
               (
                 (target."rind_portable" or false)
                 || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
                 || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
               );
             features = [ "alloc" ];
@@ -42679,6 +41875,8 @@ rec {
               (
                 (target."rind_portable" or false)
                 || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
                 || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
               );
           }
@@ -42690,60 +41888,53 @@ rec {
               (
                 (target."rind_portable" or false)
                 || ("big" == target."endian" or null)
+                || (("aarch64" == target."arch" or null) && (!(builtins.elem "neon" targetFeatures)))
+                || (("x86_64" == target."arch" or null) && (!(builtins.elem "sse2" targetFeatures)))
                 || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
               );
             features = [ "expose-hacl" ];
-          }
-          {
-            name = "libcrux-sha2";
-            packageId = "libcrux-sha2";
-            target =
-              { target, features }:
-              (
-                (target."rind_portable" or false)
-                || ("big" == target."endian" or null)
-                || (
-                  !(
-                    ("x86_64" == target."arch" or null)
-                    || ("aarch64" == target."arch" or null)
-                    || ("arm" == target."arch" or null)
-                  )
-                )
-              );
-            features = [ "expose-hacl" ];
-          }
-          {
-            name = "libcrux-traits";
-            packageId = "libcrux-traits";
-            target =
-              { target, features }:
-              (
-                (target."rind_portable" or false)
-                || ("big" == target."endian" or null)
-                || (!(("x86_64" == target."arch" or null) || ("aarch64" == target."arch" or null)))
-              );
           }
         ];
         devDependencies = [
+          {
+            name = "curve25519-dalek";
+            packageId = "curve25519-dalek";
+            usesDefaultFeatures = false;
+            features = [ "precomputed-tables" ];
+          }
           {
             name = "fiat-crypto";
             packageId = "fiat-crypto";
             usesDefaultFeatures = false;
           }
+          {
+            name = "getrandom";
+            packageId = "getrandom 0.4.3";
+            target =
+              { target, features }: (!((target."miri" or false) || (builtins.elem "wasm" target."family")));
+            features = [ "sys_rng" ];
+          }
+          {
+            name = "libc";
+            packageId = "libc";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target."unix" or false);
+          }
         ];
         features = {
           "__ctgrind" = [ "dep:crabgrind" ];
+          "default" = [
+            "ml-dsa"
+            "slh-dsa"
+          ];
+          "zeroize" = [ "dep:zeroize" ];
         };
-        resolvedDefaultFeatures = [
-          "default"
-          "wipe"
-        ];
       };
       "rind-dimpl" = rec {
         crateName = "rind-dimpl";
-        version = "0.9.3";
+        version = "0.9.4";
         edition = "2024";
-        sha256 = "1xgs7pi0p79fwmim1174m04b74fwcpj0hdjjw3vc7sbpcqw63gmd";
+        sha256 = "0r8ivagklh8yn78kds1r2xadb1ii3mi0c97g6kfhmsd486llr8xw";
         libName = "rind_dimpl";
         dependencies = [
           {
@@ -42755,6 +41946,13 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
+          }
+          {
+            name = "rustls-pki-types";
+            packageId = "rustls-pki-types";
+            usesDefaultFeatures = false;
+            features = [ "std" ];
           }
           {
             name = "x509-cert";
@@ -42777,9 +41975,9 @@ rec {
       };
       "rind-jsonwebtoken" = rec {
         crateName = "rind-jsonwebtoken";
-        version = "11.0.3";
+        version = "12.0.0";
         edition = "2024";
-        sha256 = "1y0wqd87lb4wp1y7vihwlqfw3fsfwjr5pi2i7ak2fa9l3n6y1r09";
+        sha256 = "1hl7dk8qaqjza1wcghfi1lgpylk75qqmyr7a4lvqbpw5r6bc2jps";
         libName = "rind_jsonwebtoken";
         dependencies = [
           {
@@ -42789,13 +41987,13 @@ rec {
           }
           {
             name = "pkcs1";
-            packageId = "pkcs1 0.7.5";
+            packageId = "pkcs1";
             usesDefaultFeatures = false;
-            features = [ "alloc" ];
           }
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
         ];
         devDependencies = [
@@ -42810,9 +42008,9 @@ rec {
       };
       "rind-object-store" = rec {
         crateName = "rind-object-store";
-        version = "0.14.3";
+        version = "0.14.4";
         edition = "2024";
-        sha256 = "1fjx4m3rin3sx8sh7nb5dn6vlpkjgvjv8qwwq1rnnlh2v9z0jdxa";
+        sha256 = "09sdvvnlk91fkxc8giz57dn7lagkm0g4dcpnp9zkdz7xd01dnyg2";
         libName = "rind_object_store";
         dependencies = [
           {
@@ -42824,6 +42022,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "rustls-pki-types";
@@ -42848,11 +42047,17 @@ rec {
       };
       "rind-rcgen" = rec {
         crateName = "rind-rcgen";
-        version = "0.14.3";
+        version = "0.14.4";
         edition = "2024";
-        sha256 = "0nzlda9vpd75b5wxr3yszx9d5wa6p6y8f1ha2nl666wy4bd3wr1r";
+        sha256 = "1y15d0z3qfqfyz9yafm5y2g36kn83jizyidsdvfpwb15kd48vs1m";
         libName = "rind_rcgen";
         dependencies = [
+          {
+            name = "base64ct";
+            packageId = "base64ct";
+            optional = true;
+            features = [ "alloc" ];
+          }
           {
             name = "rcgen";
             packageId = "rcgen";
@@ -42861,6 +42066,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "rustls-pki-types";
@@ -42879,27 +42085,34 @@ rec {
             features = [ "aws_lc_rs" ];
           }
         ];
-
+        features = {
+          "default" = [ "pem" ];
+          "pem" = [
+            "dep:base64ct"
+            "rcgen/pem"
+          ];
+        };
+        resolvedDefaultFeatures = [
+          "default"
+          "pem"
+        ];
       };
       "rind-rustls" = rec {
         crateName = "rind-rustls";
-        version = "0.23.3";
+        version = "0.23.4";
         edition = "2024";
-        sha256 = "1pdx5pjjqnkrxqrw77lyvzfvcw83f4m1mqj6kmsm29rh5l4in8wi";
+        sha256 = "01x1l67bglw4bhq2y9kxh0d4hl1ym60crid99adpg9i5xg1vay3a";
         libName = "rind_rustls";
         dependencies = [
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "rustls";
             packageId = "rustls";
             usesDefaultFeatures = false;
-            features = [
-              "std"
-              "tls12"
-            ];
           }
         ];
         devDependencies = [
@@ -42907,6 +42120,7 @@ rec {
             name = "rustls";
             packageId = "rustls";
             usesDefaultFeatures = false;
+            target = { target, features }: (!(builtins.elem "wasm" target."family"));
             features = [
               "aws-lc-rs"
               "ring"
@@ -42914,14 +42128,24 @@ rec {
           }
         ];
         features = {
+          "default" = [
+            "std"
+            "tls12"
+          ];
+          "std" = [ "rustls/std" ];
+          "tls12" = [ "rustls/tls12" ];
         };
-        resolvedDefaultFeatures = [ "default" ];
+        resolvedDefaultFeatures = [
+          "default"
+          "std"
+          "tls12"
+        ];
       };
       "rind-str0m" = rec {
         crateName = "rind-str0m";
-        version = "0.25.2";
+        version = "0.25.3";
         edition = "2024";
-        sha256 = "0n29g7z05migsaxj2rf41gf7g0ljygv22k8j3r1f4kbvmbns73fr";
+        sha256 = "0xxbsxiiwpv79k2k570wpid8scp1ydgc41sh9l5s5jqnls4jmalx";
         libName = "rind_str0m";
         dependencies = [
           {
@@ -42937,6 +42161,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "rind-dimpl";
@@ -45437,7 +44662,7 @@ rec {
           }
           {
             name = "der";
-            packageId = "der 0.8.3";
+            packageId = "der";
             optional = true;
             features = [ "oid" ];
           }
@@ -46553,37 +45778,7 @@ rec {
         ];
 
       };
-      "signature 2.2.0" = rec {
-        crateName = "signature";
-        version = "2.2.0";
-        edition = "2021";
-        sha256 = "1pi9hd5vqfr3q3k49k37z06p7gs5si0in32qia4mmr1dancr6m3p";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "rand_core";
-            packageId = "rand_core 0.6.4";
-            optional = true;
-            usesDefaultFeatures = false;
-          }
-        ];
-        features = {
-          "derive" = [ "dep:derive" ];
-          "digest" = [ "dep:digest" ];
-          "rand_core" = [ "dep:rand_core" ];
-          "std" = [
-            "alloc"
-            "rand_core?/std"
-          ];
-        };
-        resolvedDefaultFeatures = [
-          "alloc"
-          "std"
-        ];
-      };
-      "signature 3.0.0" = rec {
+      "signature" = rec {
         crateName = "signature";
         version = "3.0.0";
         edition = "2024";
@@ -46591,10 +45786,22 @@ rec {
         authors = [
           "RustCrypto Developers"
         ];
+        dependencies = [
+          {
+            name = "rand_core";
+            packageId = "rand_core 0.10.1";
+            optional = true;
+            usesDefaultFeatures = false;
+          }
+        ];
         features = {
           "digest" = [ "dep:digest" ];
           "rand_core" = [ "dep:rand_core" ];
         };
+        resolvedDefaultFeatures = [
+          "alloc"
+          "rand_core"
+        ];
       };
       "simd-adler32" = rec {
         crateName = "simd-adler32";
@@ -47340,52 +46547,7 @@ rec {
           ];
         };
       };
-      "spki 0.7.3" = rec {
-        crateName = "spki";
-        version = "0.7.3";
-        edition = "2021";
-        sha256 = "17fj8k5fmx4w9mp27l970clrh5qa7r5sjdvbsln987xhb34dc7nr";
-        authors = [
-          "RustCrypto Developers"
-        ];
-        dependencies = [
-          {
-            name = "base64ct";
-            packageId = "base64ct";
-            optional = true;
-            usesDefaultFeatures = false;
-          }
-          {
-            name = "der";
-            packageId = "der 0.7.10";
-            features = [ "oid" ];
-          }
-        ];
-        features = {
-          "alloc" = [
-            "base64ct?/alloc"
-            "der/alloc"
-          ];
-          "arbitrary" = [
-            "std"
-            "dep:arbitrary"
-            "der/arbitrary"
-          ];
-          "base64" = [ "dep:base64ct" ];
-          "fingerprint" = [ "sha2" ];
-          "pem" = [
-            "alloc"
-            "der/pem"
-          ];
-          "sha2" = [ "dep:sha2" ];
-          "std" = [
-            "der/std"
-            "alloc"
-          ];
-        };
-        resolvedDefaultFeatures = [ "alloc" ];
-      };
-      "spki 0.8.1" = rec {
+      "spki" = rec {
         crateName = "spki";
         version = "0.8.1";
         edition = "2024";
@@ -47402,7 +46564,7 @@ rec {
           }
           {
             name = "der";
-            packageId = "der 0.8.3";
+            packageId = "der";
             features = [ "oid" ];
           }
         ];
@@ -49796,11 +48958,6 @@ rec {
             usesDefaultFeatures = false;
           }
           {
-            name = "rustls-native-certs";
-            packageId = "rustls-native-certs";
-            optional = true;
-          }
-          {
             name = "rustls-pki-types";
             packageId = "rustls-pki-types";
             optional = true;
@@ -49891,9 +49048,7 @@ rec {
           "default"
           "handshake"
           "rustls"
-          "rustls-native-certs"
           "rustls-pki-types"
-          "rustls-tls-native-roots"
           "stream"
           "tokio-rustls"
         ];
@@ -51709,9 +50864,9 @@ rec {
       };
       "trybuild" = rec {
         crateName = "trybuild";
-        version = "1.0.122";
+        version = "1.0.125";
         edition = "2024";
-        sha256 = "1f0i7hi6dj1abh0j31gjsgr8kdl0rhh1f11j46zkyf84sy99rnv2";
+        sha256 = "0ic282cy8pb39f3vrm3isdnzlj02y7sfi454xqg8zlhlxsab8f4q";
         authors = [
           "David Tolnay <dtolnay@gmail.com>"
         ];
@@ -52058,34 +51213,6 @@ rec {
           "cli" = [ "dep:uniffi" ];
         };
         resolvedDefaultFeatures = [ "cli" ];
-      };
-      "unsafe-libopus" = rec {
-        crateName = "unsafe-libopus";
-        version = "0.2.0";
-        edition = "2021";
-        sha256 = "0wzbfqirg86cmfx79izc1rili2c7if65q8bv7hs11janfa740my7";
-        libName = "unsafe_libopus";
-        authors = [
-          "DCNick3"
-        ];
-        dependencies = [
-          {
-            name = "arrayref";
-            packageId = "arrayref";
-          }
-          {
-            name = "num-complex";
-            packageId = "num-complex";
-          }
-          {
-            name = "num-traits";
-            packageId = "num-traits";
-          }
-        ];
-        features = {
-          "ent-dump" = [ "hex" ];
-          "hex" = [ "dep:hex" ];
-        };
       };
       "untrusted" = rec {
         crateName = "untrusted";
@@ -59483,7 +58610,7 @@ rec {
           }
           {
             name = "const-oid";
-            packageId = "const-oid 0.10.2";
+            packageId = "const-oid";
             usesDefaultFeatures = false;
             features = [ "db" ];
           }
@@ -59543,7 +58670,7 @@ rec {
           }
           {
             name = "der";
-            packageId = "der 0.8.3";
+            packageId = "der";
             usesDefaultFeatures = false;
             features = [
               "derive"
@@ -59663,6 +58790,10 @@ rec {
             packageId = "fs-err";
             usesDefaultFeatures = false;
             features = [ "tokio" ];
+          }
+          {
+            name = "futures";
+            packageId = "futures";
           }
           {
             name = "futures-channel";
@@ -60140,7 +59271,7 @@ rec {
           }
           {
             name = "pkcs8";
-            packageId = "pkcs8 0.11.0";
+            packageId = "pkcs8";
             usesDefaultFeatures = false;
             features = [ "pem" ];
           }
@@ -60191,12 +59322,6 @@ rec {
             name = "quote";
             packageId = "quote";
             target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
-          }
-          {
-            name = "rcgen";
-            packageId = "rcgen";
-            usesDefaultFeatures = false;
-            features = [ "pem" ];
           }
           {
             name = "regex";
@@ -60303,11 +59428,6 @@ rec {
             ];
           }
           {
-            name = "security-framework-sys";
-            packageId = "security-framework-sys";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
             name = "semver";
             packageId = "semver";
             features = [ "serde" ];
@@ -60358,6 +59478,15 @@ rec {
             ];
           }
           {
+            name = "signature";
+            packageId = "signature";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "rand_core"
+            ];
+          }
+          {
             name = "siphasher";
             packageId = "siphasher";
           }
@@ -60383,13 +59512,41 @@ rec {
           }
           {
             name = "spki";
-            packageId = "spki 0.8.1";
+            packageId = "spki";
             usesDefaultFeatures = false;
             features = [ "pem" ];
           }
           {
             name = "subtle";
             packageId = "subtle";
+          }
+          {
+            name = "subtle";
+            packageId = "subtle";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "const-generics" ];
+          }
+          {
+            name = "subtle";
+            packageId = "subtle";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "const-generics" ];
+          }
+          {
+            name = "subtle";
+            packageId = "subtle";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "const-generics" ];
+          }
+          {
+            name = "subtle";
+            packageId = "subtle";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "const-generics" ];
           }
           {
             name = "syn";
@@ -60466,7 +59623,7 @@ rec {
           {
             name = "tokio-tungstenite";
             packageId = "tokio-tungstenite";
-            features = [ "rustls-tls-native-roots" ];
+            features = [ "__rustls-tls" ];
           }
           {
             name = "tokio-util";
@@ -60769,13 +59926,10 @@ rec {
               "Win32_NetworkManagement_IpHelper"
               "Win32_NetworkManagement_Ndis"
               "Win32_Networking_WinSock"
-              "Win32_Security_Authentication_Identity"
-              "Win32_Security_Credentials"
               "Win32_Security_Cryptography"
               "Win32_Storage_FileSystem"
               "Win32_System_Console"
               "Win32_System_IO"
-              "Win32_System_LibraryLoader"
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"
@@ -60941,7 +60095,7 @@ rec {
           }
           {
             name = "const-oid";
-            packageId = "const-oid 0.10.2";
+            packageId = "const-oid";
             usesDefaultFeatures = false;
             features = [ "db" ];
           }
@@ -61001,7 +60155,7 @@ rec {
           }
           {
             name = "der";
-            packageId = "der 0.8.3";
+            packageId = "der";
             usesDefaultFeatures = false;
             features = [
               "derive"
@@ -61135,6 +60289,10 @@ rec {
             packageId = "fs-err";
             usesDefaultFeatures = false;
             features = [ "tokio" ];
+          }
+          {
+            name = "futures";
+            packageId = "futures";
           }
           {
             name = "futures-channel";
@@ -61612,7 +60770,7 @@ rec {
           }
           {
             name = "pkcs8";
-            packageId = "pkcs8 0.11.0";
+            packageId = "pkcs8";
             usesDefaultFeatures = false;
             features = [ "pem" ];
           }
@@ -61623,6 +60781,17 @@ rec {
           {
             name = "proc-macro2";
             packageId = "proc-macro2";
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+          }
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+          }
+          {
+            name = "proc-macro2";
+            packageId = "proc-macro2";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
           }
           {
             name = "proptest";
@@ -61651,12 +60820,12 @@ rec {
           {
             name = "quote";
             packageId = "quote";
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
           }
           {
-            name = "rcgen";
-            packageId = "rcgen";
-            usesDefaultFeatures = false;
-            features = [ "pem" ];
+            name = "quote";
+            packageId = "quote";
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
           }
           {
             name = "regex";
@@ -61763,11 +60932,6 @@ rec {
             ];
           }
           {
-            name = "security-framework-sys";
-            packageId = "security-framework-sys";
-            target = { target, features }: (target.name == "aarch64-apple-darwin");
-          }
-          {
             name = "semver";
             packageId = "semver";
             features = [ "serde" ];
@@ -61818,6 +60982,15 @@ rec {
             ];
           }
           {
+            name = "signature";
+            packageId = "signature";
+            usesDefaultFeatures = false;
+            features = [
+              "alloc"
+              "rand_core"
+            ];
+          }
+          {
             name = "siphasher";
             packageId = "siphasher";
           }
@@ -61843,13 +61016,41 @@ rec {
           }
           {
             name = "spki";
-            packageId = "spki 0.8.1";
+            packageId = "spki";
             usesDefaultFeatures = false;
             features = [ "pem" ];
           }
           {
             name = "subtle";
             packageId = "subtle";
+          }
+          {
+            name = "subtle";
+            packageId = "subtle";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-apple-darwin");
+            features = [ "const-generics" ];
+          }
+          {
+            name = "subtle";
+            packageId = "subtle";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "aarch64-unknown-linux-gnu");
+            features = [ "const-generics" ];
+          }
+          {
+            name = "subtle";
+            packageId = "subtle";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-pc-windows-msvc");
+            features = [ "const-generics" ];
+          }
+          {
+            name = "subtle";
+            packageId = "subtle";
+            usesDefaultFeatures = false;
+            target = { target, features }: (target.name == "x86_64-unknown-linux-gnu");
+            features = [ "const-generics" ];
           }
           {
             name = "syn";
@@ -61924,7 +61125,7 @@ rec {
           {
             name = "tokio-tungstenite";
             packageId = "tokio-tungstenite";
-            features = [ "rustls-tls-native-roots" ];
+            features = [ "__rustls-tls" ];
           }
           {
             name = "tokio-util";
@@ -62227,13 +61428,10 @@ rec {
               "Win32_NetworkManagement_IpHelper"
               "Win32_NetworkManagement_Ndis"
               "Win32_Networking_WinSock"
-              "Win32_Security_Authentication_Identity"
-              "Win32_Security_Credentials"
               "Win32_Security_Cryptography"
               "Win32_Storage_FileSystem"
               "Win32_System_Console"
               "Win32_System_IO"
-              "Win32_System_LibraryLoader"
               "Win32_System_Memory"
               "Win32_System_Pipes"
               "Win32_System_SystemInformation"
@@ -62835,12 +62033,12 @@ rec {
         dependencies = [
           {
             name = "const-oid";
-            packageId = "const-oid 0.10.2";
+            packageId = "const-oid";
             features = [ "db" ];
           }
           {
             name = "der";
-            packageId = "der 0.8.3";
+            packageId = "der";
             features = [
               "alloc"
               "derive"
@@ -62850,7 +62048,7 @@ rec {
           }
           {
             name = "spki";
-            packageId = "spki 0.8.1";
+            packageId = "spki";
             features = [ "alloc" ];
           }
         ];

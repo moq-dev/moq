@@ -70,8 +70,9 @@ pub enum Error {
 	#[error("idle timeout")]
 	IdleTimeout,
 
-	/// The peer never sent its transport parameters.
-	#[error("handshake timeout: peer never sent transport parameters")]
+	/// The handshake (TCP, TLS, WebSocket upgrade, and transport parameters) outlasted
+	/// [`Config::handshake_timeout`](crate::Config::handshake_timeout).
+	#[error("handshake timeout")]
 	HandshakeTimeout,
 
 	/// An application protocol name that is not an HTTP token, or an ALPN that names no
@@ -97,10 +98,6 @@ pub enum Error {
 	/// The transport's I/O failed.
 	#[error(transparent)]
 	Io(Arc<std::io::Error>),
-
-	/// This CPU lacks a feature that rind, MoQ's cryptography, requires.
-	#[error(transparent)]
-	UnsupportedCpu(#[from] moq_crypto::cpu::UnsupportedCpu),
 
 	/// The WebSocket failed.
 	#[error(transparent)]
