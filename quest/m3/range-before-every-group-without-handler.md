@@ -1,4 +1,4 @@
-# [M] A time start before every group hangs on a track with no history handler
+# [M] A range before every group hangs on a track with no history handler
 
 ## Goal
 
@@ -14,7 +14,9 @@ at 62c0ec81fa, with the `waiting_time_start` integration fixture in `rs/moq-net/
 minus its `requests()` handler, a publisher holding only group 66 and a reader with ranges
 `Time(10)..=20` and `Time(66)..` (ascending, no max age) hand out nothing within 5 s, directly at
 the publisher and through a relay, in either order. The same fixture with a handler that drops
-every fill reads `[Err(11..21), Ok(66)]` everywhere.
+every fill reads `[Err(11..21), Ok(66)]` everywhere. With ranges `Oldest..=20` and `Time(66)..`
+instead, the direct reader reads `[Ok(66)]` while the relayed one hands out nothing, though the
+publisher answers the first range with no start.
 
 `Start::Time`'s doc (`rs/moq-net/src/model/subscription.rs`) says a time no held group places,
 with no handler to ask, reaches back to the oldest group. `Window::found`'s unanswered branch
