@@ -118,6 +118,8 @@ PY=""             # python interpreter with moq-rs installed (set in prepare)
 GO_SMOKE=""       # compiled Go client binary (set in prepare)
 SWIFT_SMOKE=""    # compiled Swift client binary (set in prepare)
 KOTLIN_SMOKE=""   # Kotlin run script from `gradle installDist` (set in prepare)
+KOTLIN_FFI_VERSION=""  # dev.moq:moq-ffi the newest moq-ffi-v* tag published (kotlin_resolve)
+KOTLIN_MOQ_VERSION=""  # dev.moq:moq that tag carries (kotlin_resolve)
 C_SMOKE=""        # C client, hand-rolled -I/-L/-l build (set in prepare)
 C_PC_SMOKE=""     # C client, built via pkg-config + moq.pc (set in prepare)
 C_CMAKE_SMOKE=""  # C client, built via the shipped CMake package (set in prepare)
@@ -272,6 +274,37 @@ libmoq_fetch() {
     echo "libmoq $tag ($target)"
     fetch_tarball "$url" "$TMP/libmoq" || return 1
     LIBMOQ_ROOT="$TMP/libmoq/moq-$ver-$target"
+}
+
+# The exact Kotlin release the newest moq-ffi-v* tag published to maven.moq.dev:
+# its bindings, and the wrapper version that tag carries. Every publication's
+# maven-metadata.xml must list it, which the uploader writes only once all its
+# files are up, so a missing or half-uploaded release fails here instead of
+# smoke-testing an older one.
+kotlin_resolve() {
+    local release tag props artifact version metadata
+    release=$("$SMOKE_DIR/release.sh" moq-ffi-v) || return 1
+    tag=$(jq -er '.tag_name' <<<"$release") || return 1
+    KOTLIN_FFI_VERSION=${tag#moq-ffi-v}
+    props=$(curl -sSf --retry 3 --max-time 30 "https://raw.githubusercontent.com/moq-dev/moq/$tag/kt/gradle.properties") || return 1
+    KOTLIN_MOQ_VERSION=$(sed -n 's/^moq\.version=//p' <<<"$props" | head -n1)
+    if [[ -z "$KOTLIN_MOQ_VERSION" ]]; then
+        echo "no moq.version in $tag's kt/gradle.properties" >&2
+        return 1
+    fi
+    echo "kotlin: dev.moq:moq-ffi:$KOTLIN_FFI_VERSION and dev.moq:moq:$KOTLIN_MOQ_VERSION ($tag)"
+    for artifact in moq-ffi moq-ffi-jvm moq-ffi-android moq moq-jvm moq-android; do
+        case $artifact in
+            moq-ffi*) version=$KOTLIN_FFI_VERSION ;;
+            *) version=$KOTLIN_MOQ_VERSION ;;
+        esac
+        metadata=$(curl -sSf --retry 3 --max-time 30 --max-filesize 1048576 \
+            "https://maven.moq.dev/dev/moq/$artifact/maven-metadata.xml") || return 1
+        if ! grep -qF "<version>$version</version>" <<<"$metadata"; then
+            echo "maven.moq.dev lists no dev.moq:$artifact:$version" >&2
+            return 1
+        fi
+    done
 }
 
 # Hand-rolled build: -I/-L/-l with system libs we hardcode here. The baseline
@@ -585,12 +618,14 @@ if needs swift; then
 fi
 
 if needs kotlin; then
-    echo "building kotlin client (dev.moq:moq from Google's Maven Central mirror)..."
+    echo "building kotlin client (dev.moq:moq from maven.moq.dev)..."
     KOTLIN_SMOKE="$CLIENTS/kotlin/build/install/smoke/bin/smoke"
-    # `latest.release` + disabled dynamic-version caching resolves the newest each run.
     if ! have gradle; then
         mark_broken kotlin "gradle not found"
-    elif (cd "$CLIENTS/kotlin" && gradle --quiet --console=plain installDist) >"$TMP/kotlin-build.log" 2>&1; then :; else
+    elif ! kotlin_resolve; then
+        mark_broken kotlin "the newest moq-ffi release is not fully on maven.moq.dev"
+    elif (cd "$CLIENTS/kotlin" && gradle --quiet --console=plain \
+        -Psmoke.moq="$KOTLIN_MOQ_VERSION" -Psmoke.moqffi="$KOTLIN_FFI_VERSION" installDist) >"$TMP/kotlin-build.log" 2>&1; then :; else
         mark_broken kotlin "gradle installDist failed"
         sed 's/^/        /' "$TMP/kotlin-build.log" >&2 || true
     fi

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Assemble the dev.moq:moq-ffi Kotlin bindings package and stage it for
-# publication. (The dev.moq:moq wrapper is pure Kotlin and published
-# separately by release-kt-lib.yml.)
+# Assemble the dev.moq:moq-ffi Kotlin bindings package and stage it, with the
+# dev.moq:moq wrapper built on it, in $OUTPUT_DIR/maven-local for
+# infra/maven/upload.py. Both are signed when ORG_GRADLE_PROJECT_signingInMemoryKey
+# is set.
 #
 # Designed to run after the workflow has placed per-target moq-ffi
 # native libs into $LIB_DIR (one subdir per cargo target) and the
@@ -180,4 +181,4 @@ GRADLE_CMD="$(type -P "$gradle_name")" || {
     exit 1
 }
 
-"$GRADLE_CMD" -p "$KT_DIR" "${GRADLE_ARGS[@]}" :moq-ffi:assemble :moq-ffi:publishToMavenLocal
+"$GRADLE_CMD" -p "$KT_DIR" "${GRADLE_ARGS[@]}" :moq-ffi:assemble :moq-ffi:publishToMavenLocal :moq:publishToMavenLocal

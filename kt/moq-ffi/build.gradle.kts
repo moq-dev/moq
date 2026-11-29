@@ -2,9 +2,8 @@
 //
 // Publishes `dev.moq:moq-ffi` with both JVM and Android variants. This artifact
 // carries the UniFFI-generated Kotlin (`uniffi.moq.*`) plus the native libs;
-// it is packaged on every `moq-ffi-v*` tag and published monthly from the
-// newest one, so its version tracks the `moq-ffi` crate. The ergonomic
-// `dev.moq:moq` wrapper depends on it.
+// it is published to maven.moq.dev on every `moq-ffi-v*` tag, so its version
+// tracks the `moq-ffi` crate. The ergonomic `dev.moq:moq` wrapper depends on it.
 //
 // Source set hierarchy:
 //   commonMain                       (empty today; reserved for future K/N targets)
@@ -27,14 +26,14 @@
 // so that repo needs to be reachable; the actual `apply` only runs when
 // the flag is set.
 //
-// Publishing uses com.vanniktech.maven.publish; CI runs
-// `:moq-ffi:publishAndReleaseToMavenCentral`. Credentials come from env vars
+// Publishing uses com.vanniktech.maven.publish for the POM, sources, and
+// signatures. sh/kt/package.sh stages the publications with publishToMavenLocal,
+// and infra/maven/upload.py uploads them. The signing key comes from env vars
 // set by release-kt-ffi.yml (ORG_GRADLE_PROJECT_*). Signing is only wired up
 // when a key is present (see mavenPublishing below), so keyless local builds
 // and dry-runs work.
 
 import com.android.build.api.dsl.LibraryExtension
-import com.vanniktech.maven.publish.DeploymentValidation
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 // Plugin versions are pinned in the root build.gradle.kts (Kotlin, publish) and
@@ -142,12 +141,6 @@ if (androidEnabled) {
 }
 
 mavenPublishing {
-    // Wait until Central publishes the bindings: release-kt-ffi.yml publishes the
-    // wrapper right after, and its POM must resolve them.
-    publishToMavenCentral(
-        automaticRelease = true,
-        validateDeployment = DeploymentValidation.PUBLISHED,
-    )
     // Only sign when a key is actually configured. signAllPublications() registers a
     // *required* sign task, so calling it unconditionally makes publishToMavenLocal
     // fail ("no configured signatory") on dry-runs, which run without secrets.

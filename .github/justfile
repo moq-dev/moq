@@ -119,6 +119,7 @@ test:
     slot; run python3 sh/rs/package-rename.test.py & pids+=($!)
     slot; run python3 sh/dart/build.test.py & pids+=($!)
     slot; run python3 sh/kt/gradle.test.py & pids+=($!)
+    slot; run python3 infra/maven/upload.test.py & pids+=($!)
     slot; run python3 sh/rs/select.test.py & pids+=($!)
     slot; run python3 sh/rs/config.test.py & pids+=($!)
     slot; run python3 sh/rs/hakari.test.py & pids+=($!)

@@ -12,6 +12,7 @@ infrastructure.
 | `infra/nix` | `nix.moq.dev`   | `nix-moq-dev`, `nix-ci-moq-dev` (B2) | Nix binary cache   |
 | `infra/corpus` | `corpus.moq.dev` | `corpus-moq-dev`, `corpus-private-moq-dev` | Video-quality corpus |
 | `infra/go`  | `go.moq.dev`    | `go-moq-dev`    | Go module proxy for `moq.dev/moq-ffi`   |
+| `infra/maven` | `maven.moq.dev` | `maven-moq-dev` (B2) | Maven repository for `dev.moq` Kotlin |
 
 Each worker is a standalone bun package with a `wrangler.jsonc` and a
 small TypeScript handler. The apt, rpm, and go workers proxy GETs out of the R2
@@ -21,7 +22,8 @@ B2 buckets, signing each read. The
 moq.sh worker serves `install.sh` from its bundle at every path, with the
 newest `moq-cli` release filled in as the default version.
 `infra/mbx` has no Worker: CI reaches its Backblaze B2 bucket directly
-through mbx's S3 client. `infra/corpus` has none either: R2 serves the open bucket on its custom
+through mbx's S3 client. `infra/maven` has none either: Cloudflare proxies its
+public B2 bucket, rewriting each path onto the bucket's download URL. `infra/corpus` has none either: R2 serves the open bucket on its custom
 domain, and CI reads the private one over S3.
 
 ## Deploying a worker
@@ -108,7 +110,7 @@ domain, and signing key already exist. To stand them up the first time:
 
 3. **Reuse the project GPG signing key** that's already stored in the
    `SIGNING_KEY` / `SIGNING_PASSWORD` Actions secrets (also used by the
-   Maven Central / Kotlin release workflow). The apt/rpm publish scripts
+   Kotlin release workflows). The apt/rpm publish scripts
    import the key into an ephemeral keyring and auto-detect the long key
    id, so no separate `KEY_ID` secret is needed.
 
@@ -144,7 +146,7 @@ domain, and signing key already exist. To stand them up the first time:
      object read/write on both buckets.
    - `R2_ACCOUNT_ID`: the Cloudflare account id.
    - `SIGNING_KEY` and `SIGNING_PASSWORD`: already configured for the
-     Maven Central release workflow; the apt/rpm publishers reuse them.
+     Kotlin release workflows; the apt/rpm publishers reuse them.
 
 After this, every release that publishes a `.deb` or `.rpm` (one of the
 `moq-relay-v*`, `moq-cli-v*`, `moq-gst-v*` tags)
@@ -435,6 +437,48 @@ old one in `flake.nix`. Drop the old key once nothing signed with it matters:
 never for released ones unless they are re-signed, and for CI paths only after
 emptying `nix-ci-moq-dev`, since the refresh keeps the newest cached commit's
 paths, with their old signatures, indefinitely. The next Cache push refills it.
+
+## Bootstrapping the Maven repository
+
+`maven.moq.dev` serves `dev.moq:moq-ffi` and `dev.moq:moq` from the public
+`maven-moq-dev` bucket in Backblaze B2's `us-east-005` region, in the account
+that holds the mbx and Nix buckets. `release-kt-ffi.yml` and `release-kt-lib.yml`
+upload to it with `infra/maven/upload.py` (`kt/README.md`, Publishing). A
+public bucket answers `https://f005.backblazeb2.com/file/maven-moq-dev/<path>`
+to anyone, so the Cloudflare proxy only names it and keeps egress free.
+
+All of this runs once and is done, except where marked.
+
+1. **Create the bucket**, Public, with no lifecycle rules, so B2 keeps every
+   version of a file: an overwritten `maven-metadata.xml`, or a file a key hid,
+   stays recoverable. (Done 2026-11-28.)
+
+2. **Create its write key** with `listBuckets`, `listFiles`, `readFiles`, and
+   `writeFiles` on `maven-moq-dev` alone: it uploads, but cannot delete a
+   version or change the bucket. The console offers no such key, so create it
+   with `b2_create_key` from a key holding `writeKeys`, and put it straight
+   into the `publish` Environment, with no other copy. (Done 2026-11-28, key
+   `maven-write`.)
+
+   ```bash
+   gh secret set MAVEN_B2_ACCESS_KEY_ID --env publish --repo moq-dev/moq
+   gh secret set MAVEN_B2_SECRET_ACCESS_KEY --env publish --repo moq-dev/moq
+   ```
+
+   To rotate it, create a new key, replace both secrets, rerun a publish, then
+   delete the old key.
+
+3. **Serve it.** With a `CLOUDFLARE_API_TOKEN` that may edit moq.dev's DNS,
+   Transform Rules, and Config Rules:
+
+   ```bash
+   just infra maven serve
+   curl -sI https://maven.moq.dev/dev/moq/moq-ffi/maven-metadata.xml
+   ```
+
+   It proxies a CNAME to `f005.backblazeb2.com`, rewrites each path onto
+   `/file/maven-moq-dev`, and sets Full TLS for the host, since B2's
+   certificate names its own.
 
 ## Bootstrapping the Go module proxy
 
