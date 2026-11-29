@@ -38,7 +38,7 @@ whose private rooms wait on it.
 ## Waiting
 
 - Maintainer: How does a joiner of an encrypted room learn each participant's semantic name, which it needs to derive or decrypt that participant's opaque broadcast path, when the e2ee epic keeps broadcast paths one-way and rejects a publisher-written name directory?
-  - Reversible participant paths (Recommended) - under the room prefix, a participant's path segment uses the same construction as the epic's reversible track names, so a joiner decrypts each announced path to recover identity and kind; reuses existing primitives and leaks only the name's length rounded to 16 bytes, but reverses the epic's "broadcast paths stay one-way" for rooms
+  - Reversible participant paths (Recommended) - under the room prefix, a participant's path segment uses the same construction as the epic's reversible track names, keyed from the room credential alone rather than the participant's generation (which binds the name being recovered), so a joiner decrypts each announced path to recover identity and kind; reuses existing primitives and leaks only the name's length rounded to 16 bytes, but reverses the epic's "broadcast paths stay one-way" for rooms
   - Names from the application - the application hands every member's name to the room over its own authenticated channel, as it does the credential; keeps paths one-way but every app must run a roster service
 
 ## Required
