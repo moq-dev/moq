@@ -211,7 +211,7 @@ rcgen = { version = "0.14", default-features = false }
 # default-features off so each consumer picks its own TLS backend and body
 # features; nothing here wants the default native-tls stack.
 reqwest = { version = "0.13", default-features = false }
-rind = "0.4.0"
+rind = { version = "0.4.0", default-features = false }
 rind-jsonwebtoken = "12.0.0"
 rind-object-store = "0.14.4"
 rind-rcgen = "0.14.4"

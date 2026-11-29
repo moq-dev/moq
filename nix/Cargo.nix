@@ -17740,6 +17740,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "rind-jsonwebtoken";
@@ -18593,6 +18594,7 @@ rec {
             name = "rind";
             packageId = "rind";
             optional = true;
+            usesDefaultFeatures = false;
           }
           {
             name = "rind-rustls";
@@ -18658,6 +18660,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "thiserror";
@@ -19087,6 +19090,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "serde";
@@ -20147,6 +20151,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "rustc-hash";
@@ -20509,6 +20514,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "rustls";
@@ -20798,6 +20804,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "rustls";
@@ -21532,6 +21539,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "rind-rcgen";
@@ -22797,6 +22805,7 @@ rec {
           {
             name = "rind";
             packageId = "rind";
+            usesDefaultFeatures = false;
           }
           {
             name = "tokio";
@@ -41915,11 +41924,6 @@ rec {
           ];
           "zeroize" = [ "dep:zeroize" ];
         };
-        resolvedDefaultFeatures = [
-          "default"
-          "ml-dsa"
-          "slh-dsa"
-        ];
       };
       "rind-dimpl" = rec {
         crateName = "rind-dimpl";

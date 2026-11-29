@@ -13,10 +13,6 @@ leave it unset. A `KeySet` refuses two keys sharing a `kid`, and a JWK refuses a
 whose root `path::validate` refuses, such as `/demo`; give each key its own `kid` and
 spell scope roots without boundary slashes.
 
-### Shared unsupported CPU error
-
-`Error::UnsupportedCpu` now carries `moq_crypto::cpu::UnsupportedCpu` instead of a `String`. Use its `Display` implementation for the missing feature message. Core builds still need no rustls.
-
 ### `Peer` carries the certificate chain
 
 `Peer` gains `chain`: the SHA-256 of the leaf and of each certificate it provably
@@ -50,12 +46,11 @@ Enrollment JSON, stored device IDs, tokens, and signed content keep their format
 
 ### Crypto runs on rind (#7570)
 
-Signing, verifying, key generation, and the HTTP clients' TLS run on [rind](https://github.com/moq-dev/rind), a pure-Rust library, instead of aws-lc-rs, `p256`, and `p384`.
+Signing, verifying, key generation, and the HTTP clients' TLS run on [rind](https://github.com/kixel-ai/rind), a pure-Rust library, instead of aws-lc-rs, `p256`, and `p384`.
 Token, JWK, and key formats are unchanged.
 
 - `Error` no longer implements `From` for `aws_lc_rs::error::{Unspecified, KeyRejected}` or `p256::elliptic_curve::{Error, pkcs8::Error}`: convert those errors in your own code, since moq-auth no longer produces them.
 - `KeyError::MissingEcX` and `KeyError::MissingEcY` are removed, since nothing returned them. Drop any match arms on them.
-- Building a `Key`, or a `Client` given no TLS config, on a CPU that rind refuses fails with the new `Error::UnsupportedCpu`, which names the missing feature.
 - A private EC JWK whose `d` does not match its `x` and `y` now fails `Key::sign`, instead of signing tokens its own public key can't verify.
 - moq-auth installs rind's jsonwebtoken provider unless the process installed one first, so to use another provider, install it before building a `Key`.
 - `Client::new(url, None)` uses rind's TLS with the platform's roots. Pass a `rustls::ClientConfig` to use a different provider.

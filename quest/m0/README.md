@@ -18,7 +18,7 @@ later in a patch version (rejected: moving only m1; keeping all of m0 as an
 ops bucket). The [questline](/quest/README.md) states the rule.
 
 Here, js-listing-synced-order and release-attest-backport moved. The
-interop-green and nightly epics and rind-adapters stay as cut blockers, and
+interop-green and nightly epics stay as cut blockers, and
 the test-flakes-5 epic stays because its interop finish-lane flakes fail the
 Interop run the cut's gate runs. The ci epic and repeatable-instruction-counts
 moved to m3 on 2026-11-28, once their claims ended (#9837, #9574).

@@ -28,7 +28,6 @@ not forced cuts. No protocol wire change.
 
 ### Transport and HTTP cryptography use rind
 
-The relay checks rind CPU support at startup, including `Relay::load` for embedders.
 Its HTTP clients and HTTPS listener use rustls without enabling another crypto provider.
 x86\_64 CPUs without crypto extensions and aarch64 Raspberry Pi 4, CM4, and Zero 2 W remain supported through rind's software paths; aarch64 requires NEON and armv7 remains supported.
 No configuration or wire format changes.
