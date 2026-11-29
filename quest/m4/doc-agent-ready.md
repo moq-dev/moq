@@ -1,30 +1,49 @@
-# [S] doc.moq.dev passes isitagentready.com's docs-site checks
+# [M] doc.moq.dev advertises its agent resources and publishes the MoQ skill
 
 ## Goal
 
-Once the deployed doc worker serves the Markdown copies, sitemap, and
-robots.txt, a scan of `https://doc.moq.dev` on
-[isitagentready.com](https://isitagentready.com) with the "Content Site" profile
-passes every check that fits a documentation site, and this quest's PR fixes the
-ones that fail. The scan runs once; nothing re-runs it.
+doc.moq.dev closes the two docs-site gaps isitagentready.com found that the
+0.22 cut does not: pages carry `Link` headers pointing agents at the site's
+agent resources, and `/.well-known/agent-skills/index.json` publishes
+`skills/moq/SKILL.md`, so `npx skills add https://doc.moq.dev` installs the
+skill deployed with the docs. The fixes land on `main` and ship with the next
+release.
 
 ## Plan
 
-- The scanner is a web form with no API, so drive it in a browser and record
-  the result, check by check, in the PR's `## Validation`. The scan is the
-  baseline: a fix reaches doc.moq.dev only at the next release, so verify each
-  fix against the PR's own build (`wrangler dev` with `curl`), not a rescan.
-- Fix each failing check that fits a docs site in this PR. Likely the only gap:
-  no `Link` response header points agents at `/llms.txt` or a page's `.md` copy
-  (`doc/worker.ts` already fronts every page and could add it).
-- Skip Search for Agents: the maintainer dropped it on 2026-11-28 because the
-  zone toggle indexes `https://moq.dev` rather than the docs subdomain, and
-  `/.well-known/search` is a Cloudflare convention no major agent reads yet.
-  Skip the commerce, OAuth, MCP, and A2A checks, since the docs have no API.
-  Name each skipped check and its reason in the PR.
-- Decided 2026-11-28 (maintainer, /quest-plan): ✅ scan once and fix gaps
-  (rejected: scan once and report only, drop).
+- Baseline: the maintainer's 2026-11-29 scan of the live site ("Content
+  Site" profile). robots.txt, sitemap, Markdown negotiation, AI bot rules, and
+  Content Signals failed only because `release` lacks the doc worker;
+  [doc-markdown.md](/quest/m3/release/doc-markdown.md) checks them after the
+  cut. Fix nothing for them here.
+- Link headers: `doc/worker.ts` already fronts every page; add a `Link`
+  header with each page's Markdown copy (`rel="alternate"; type="text/markdown"`)
+  and `/llms.txt`, using registered relations where one fits.
+- Agent skills: generate `index.json` at doc build per the
+  [Agent Skills Discovery v0.2.0 draft](https://github.com/cloudflare/agent-skills-discovery-rfc)
+  (`$schema`, and per skill `name`, `type: "skill-md"`, `description` from the
+  SKILL.md frontmatter, `url`, `digest: "sha256:<hex>"` over the served
+  bytes), and serve the SKILL.md beside it at
+  `/.well-known/agent-skills/moq/SKILL.md`. Derive both from
+  `skills/moq/SKILL.md` so the digest cannot drift.
+- Install command: switch `doc/setup/agent.md` and
+  `doc/public/setup/agent/prompt.md` to `npx skills add https://doc.moq.dev`,
+  after confirming `npx skills add http://localhost:<port>` installs the skill
+  from `wrangler dev`. If the CLI cannot
+  ([vercel-labs/skills#985](https://github.com/vercel-labs/skills/issues/985)
+  reported a miss), keep `npx skills add moq-dev/moq` and say why in the PR.
+- Verify against the PR's own build (`wrangler dev` with `curl`), not a
+  rescan, since fixes reach doc.moq.dev only at the next release.
+- Skip, and name in the PR with this reason: Search for Agents (dropped
+  2026-11-28: the zone toggle indexes `https://moq.dev`, not the docs, and
+  no major agent reads `/.well-known/search`), and DNS-AID, API catalog, MCP
+  server card, WebMCP, and ARD (the docs run no API or agent service).
+- Decided 2026-11-29 (maintainer, /quest-plan):
+  - ✅ rewrite this quest and start now with the scan as baseline (rejected:
+    a separate skill quest, dropping the skill index).
+  - ✅ switch the install command once verified locally (rejected: keep the
+    GitHub command).
 
-## Required
+## Related
 
-- [doc.moq.dev's robots.txt](/quest/m3/release/doc-markdown.md) - the deployed worker serves robots.txt, the sitemap, and Markdown negotiation
+- [doc.moq.dev's robots.txt](/quest/m3/release/doc-markdown.md) - the cut fixes the rest of the scan
