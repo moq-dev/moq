@@ -45,23 +45,31 @@ run):
   past it ... reads as the rate") accepts this behaviour, and needs
   rewriting.
 - **Mature export:** with 120 s of flat floors the fit keeps the true rate.
-  `steer`'s failure check counts only loss in the rate's own direction
-  (`lost * slow.signum()`). A source running fast (the fixture paces 100 to
-  200 ppm off) has a negative `slow`, so a lag counts as gain and never
-  fails. Each frame is then `Push::Late` forever, logged from
+  `steer`'s failure check runs only while that rate is out of tolerance
+  (`MAX_DRIFT`), and then counts only loss in the rate's own direction
+  (`lost * slow.signum()`). A source within 30 ppm never reaches the check.
+  A source running fast past it (the fixture paces 100 to 200 ppm off) has a
+  negative `slow`, so a lag counts as gain and never fails. Either way, each
+  frame is `Push::Late` until the clock pulls the gap back at 30 ppm, which
+  takes hours. The only sign is a log line per frame from
   `container/ts/release.rs`.
 
 Guidance:
 
-- Add a third branch to `jumps`, mirroring the forward one: a frame that is
-  late, and arrived more than `delay` plus the allowed drift later than its
-  decode step permits, opens a new generation. The existing `hold` and
-  `acquired` machinery then re-anchors on the newest frame, `--delay` behind
-  it. In passthrough the output keeps the source's own PCR, so it pauses
-  where the source did and continues.
-- Make the failure check in `steer` count the whole gap, in either
-  direction, once it passes delay/2. Then no lag, whatever the fit says, can
-  leave the export silently dropping.
+- Add a third branch to `jumps`, mirroring the forward one. A frame whose
+  arrival lags its decode step by more than delay/2 plus what the allowed
+  drift explains opens a new generation, whether or not it is late. A 1 s
+  pause under a 2 s delay leaves every frame on time, but it must still
+  count as a step, or the fit reads the cliff as a rate. The existing `hold`
+  and `acquired` machinery then re-anchors on the newest frame, `--delay`
+  behind it. In passthrough the output keeps the source's own PCR, so it
+  pauses where the source did and continues. A lag under that threshold is
+  absorbed by the slack and steered off as today.
+- Move the failure check in `steer` outside the out-of-tolerance gate, and
+  have it count the whole gap, in either direction, once it passes delay/2.
+  Then no lag, whatever the fit says, can leave the export silently
+  dropping. Since step detection fires first at that threshold, the check
+  sees only a gap that resync couldn't explain.
 - Both changes run in `push`/`steer` as frames arrive. Neither needs a
   timer or watchdog.
 

@@ -37,9 +37,10 @@ Guidance:
   which lets tests mock time. Replace `srt-tokio`'s socket layer with the
   smallest driver that serves `Server` and `Dial` on a `tokio` UDP socket;
   srt-demux later points it at the shared socket.
-- Expose the negotiated latency on the connection. `ts.rs` notes that
-  `srt-tokio` hides it, so a play reuses the locally configured latency
-  instead.
+- Expose the negotiated latency on the connection, without using it yet.
+  `ts.rs` notes that `srt-tokio` hides it, so a play reuses the locally
+  configured latency. Switching the export delay to the negotiated value is
+  a behaviour change, and stays out of this quest.
 - Fix in place, without working around, what the fork turns up as you go.
   Treat every parsed field as hostile and bound every buffer by design.
 - Validation: `moq-srt`'s integration tests, plus a run against

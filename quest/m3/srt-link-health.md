@@ -44,9 +44,11 @@ Guidance:
   Make the line's fields structured `tracing` fields.
 - Test on loopback with `moq-shaper` in front of SRT, impairing with
   bufferbloat (a rate cap that queues until it drops) per AGENTS.md rather
-  than netem random loss. First case: a cap a little above the bitrate with a
-  long latency, so retransmits climb and too-late drops stay 0. Second case:
-  a cap well below the bitrate with a short latency, so too-late drops climb.
+  than netem random loss. A paced sender under the cap never fills the
+  queue, so send controlled bursts that overflow the shaper's queue budget,
+  and assert that the shaper actually dropped packets. First case: a long
+  latency, so retransmits climb and too-late drops stay 0. Second case: a
+  short latency with the cap well below the bitrate, so too-late drops climb.
   Assert direction only, and mock time where the fork's driver allows it.
 
 ## Required

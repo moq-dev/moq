@@ -7,8 +7,8 @@ with `pic_order_cnt_type == 2` and no VUI `bitstream_restriction`, adding
 `max_num_reorder_frames = 0` and `max_dec_frame_buffering =
 max(1, max_num_ref_frames)`. Decoders then output each picture as it
 decodes: Chrome's hardware decoder on macOS, VideoToolbox, Safari's HLS,
-and gstreamer viewers. The catalog's `reorder` reads 0 for these streams.
-Concretely: the reporter's camera plays in `<moq-watch>` with no
+and gstreamer viewers. The catalog's `reorder` still follows the SPS as the
+camera sent it. Concretely: the reporter's camera plays in `<moq-watch>` with no
 once-per-GOP stalls. Out of scope: avcC passthrough (fMP4, MKV, the `avc1`
 `initialize` path), and SPSs with `pic_order_cnt_type` 0 or 1, since for
 those the SPS alone proves nothing.
@@ -45,13 +45,23 @@ Guidance:
      prevention.
 - The other restriction fields take the values the spec infers when they
   are absent. Check which edition says 15 or 16 for `log2_max_mv_length_*`.
+- Derive the catalog (`Vui::apply`, `sps_reorder`) from the SPS as sent,
+  not the rewritten one. A track's declared `reorder` is immutable, and a
+  later SPS declaring a larger depth is refused. So publishing the
+  synthesized 0 would make a live feed that later switches to a
+  B-frame SPS fail the import, or leave paced exports rejecting reordered
+  frames. The rewrite is a decoder hint for this SPS only, while catalog
+  `reorder` promises a bound for the whole track.
 - Leave the SPS as sent when `max(1, max_num_ref_frames)` exceeds the
   level's DPB limit (`codec/video.rs`).
-- Move the `unescape`, `escape`, and `BitWriter` helpers from
-  `moq-video`'s openh264 `output_order.rs` (added in
-  [moq-dev/moq#9230](https://github.com/moq-dev/moq/pull/9230)) into
-  `moq-mux`'s `codec/annexb.rs`. Have openh264's relabelling reuse them
-  rather than keep two copies.
+- Share the bit tools rather than add another copy:
+  - Move the `unescape` and `escape` helpers from `moq-video`'s openh264
+    `output_order.rs` (added in
+    [moq-dev/moq#9230](https://github.com/moq-dev/moq/pull/9230)) into
+    `moq-mux`'s `codec/annexb.rs`.
+  - Merge its `BitWriter` with the one in `codec/aac/mod.rs` into a
+    codec-neutral module.
+  - Have openh264's relabelling reuse them.
 - The output is no longer byte-identical to the camera's SPS. Say so in the
   PR.
 
