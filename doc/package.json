@@ -4,12 +4,12 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "vitepress dev --open",
-		"build": "vitepress build",
+		"dev": "bun vitepress dev --open",
+		"build": "bun vitepress build",
 		"check": "bun check --no-script",
 		"test": "bun test ./.vitepress ./concept/audio-jitter",
-		"preview": "vitepress preview",
-		"deploy": "vitepress build && wrangler deploy"
+		"preview": "bun vitepress preview",
+		"deploy": "bun run build && bun wrangler deploy"
 	},
 	"devDependencies": {
 		"@types/bun": "^1.4.4",
