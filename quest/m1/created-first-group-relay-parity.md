@@ -34,4 +34,4 @@ give that answer, and the reproduction becomes the regression test.
 ## Related
 
 - [Test an oldest reader behind a relay copy a latest reader filled first](/quest/m4/time-keyed-warmed-relay-test.md) - the appended-group case, which already reads the same through a relay
-- [moq-dev/moq#9529](https://github.com/moq-dev/moq/pull/9529) adds `quest/m1/relayed-refused-fill-gap.md` - the converse: a relayed reader reports a gap that a direct reader does not
+- [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830) - the converse, a relayed reader reporting a gap that a direct reader does not, settled there

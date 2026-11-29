@@ -865,14 +865,19 @@ type StartAnswer =
 	  }
 	| { kind: "started"; from: bigint }
 	| { kind: "unresolved"; served?: bigint; skipped: Runs<DropRun> }
-	| { kind: "withheld"; from: bigint; held: [bigint, bigint, Hole][] }
-	| { kind: "answered"; from: bigint };
+	| { kind: "withheld"; from: bigint; resolved: bigint; held: [bigint, bigint, Hole][] }
+	| { kind: "answered"; from: bigint; resolved: bigint };
 
 /** What `version` has said of where delivery starts before anything resolved it. */
 function startAnswer(version: Version): StartAnswer {
 	if (!hasTrackStream(version)) return { kind: "legacy" };
 	const skipped = new Runs<DropRun>(sameHole);
 	return hasRanges(version) ? { kind: "unresolved", skipped } : { kind: "waiting", skipped };
+}
+
+/** Where lite-07 delivery resolved, before any range lowered it. */
+function answerResolved(answer: StartAnswer): bigint | undefined {
+	return answer.kind === "withheld" || answer.kind === "answered" ? answer.resolved : undefined;
 }
 
 /** Where delivery starts once `answer` resolved it. */
@@ -2086,17 +2091,19 @@ export class Publisher {
 				if (range) unstarted.set(id, asked(range));
 			}
 		}
-		// Lite-07: the keys each range was answered for below where delivery starts, by Range ID, as a
+		// Lite-07: the keys each range was answered for below where delivery resolved, by Range ID, as a
 		// history range ending there is (see `historyStart`), on a copy whose wire may never name them,
 		// so its subscriber may wait on keys no upstream names: once the copy's reader no longer waits
 		// for them, which its arrival grace bounds by the subscription's max age and the track's, this
 		// hop names them. Mirrors the Rust `Owed`.
 		const owed = new Map<bigint, Run>();
-		// Record what range `id`, resolved to `range` and answered at `at` while delivery starts at
-		// `from`, owes below it; nothing on a local track or a copy whose wire names every start, which
-		// accounts for each one itself. Mirrors the Rust `TrackRun::owed`.
-		const owe = (id: bigint, at: bigint | undefined, range: Resolved, from: bigint) => {
-			if (at === undefined || at >= from || hooks.namesEveryStart(track)) return;
+		// Record what range `id`, resolved to `range` and answered at `at`, owes below where delivery
+		// resolved, rather than where it starts now, which a range answered earlier, or an update, may
+		// have lowered over keys the copy's feed never covered; nothing on a local track or a copy whose
+		// wire names every start, which accounts for each one itself. Mirrors the Rust `TrackRun::owed`.
+		const owe = (id: bigint, at: bigint | undefined, range: Resolved) => {
+			const from = answerResolved(answer);
+			if (at === undefined || from === undefined || at >= from || hooks.namesEveryStart(track)) return;
 			const end = range.end === undefined ? from : min(range.end, from);
 			if (at < end) owed.set(id, { start: at, end });
 		};
@@ -2116,8 +2123,8 @@ export class Publisher {
 		const sendStart = async (start: SubscribeStart): Promise<boolean> => {
 			if (!(await controls.response(encodeSubscribeResponse(stream, { start }, this.version)))) return false;
 			if (answer.kind !== "withheld") return true;
-			const { from, held } = answer;
-			answer = { kind: "answered", from };
+			const { from, resolved, held } = answer;
+			answer = { kind: "answered", from, resolved };
 			// Empty while delivery resolves, whose own held drops go out after its starts.
 			if (held.length === 0) return true;
 			for (const [low, high, hole] of held) {
@@ -2171,7 +2178,7 @@ export class Publisher {
 			}
 			if (answer.kind !== "unresolved") throw new Error(`delivery resolves once, not when ${answer.kind}`);
 			const { skipped } = answer;
-			answer = { kind: "withheld", from, held: [] };
+			answer = { kind: "withheld", from, resolved: from, held: [] };
 			const largest = edge(position);
 			const ids = [...unstarted.keys()].filter((id) => id < initial && controls.holds(id));
 			const resolution = hooks.servingResolvedKeys(track, ids);
@@ -2193,7 +2200,7 @@ export class Publisher {
 				unstarted.delete(id);
 				const at = range.end === undefined || range.end > start ? start : undefined;
 				if (at !== undefined) lowerFrom(at);
-				owe(id, at, range, from);
+				owe(id, at, range);
 				if (!(await sendStart(new SubscribeStart({ id, start: at, largest })))) return false;
 			}
 			// A range an update added before this start is answered with it, before the drops held
@@ -2346,7 +2353,7 @@ export class Publisher {
 					} else start = historyStart(range, from);
 					if (range.end !== undefined && range.end <= start) start = undefined;
 					else lowerFrom(start);
-					owe(id, start, range, from);
+					owe(id, start, range);
 				}
 				unstarted.delete(id);
 				if (!(await sendStart(new SubscribeStart({ id, start, largest })))) return false;
@@ -2377,7 +2384,7 @@ export class Publisher {
 		// `TrackRun::answer_empty`.
 		const answerEmpty = () => {
 			unstarted.clear();
-			answer = { kind: "answered", from: 0n };
+			answer = { kind: "answered", from: 0n, resolved: 0n };
 		};
 
 		// The message naming `[start, end)` given up as `hole`: lite-07 skips what was never produced
@@ -2708,7 +2715,7 @@ export class Publisher {
 							if (!(await sendEnd())) return false;
 							continue;
 						}
-						// With nothing left to hand out, no group a range owes below where delivery starts is
+						// With nothing left to hand out, no group a range owes below where delivery resolved is
 						// still to go out, so the keys the copy no longer waits for are named. Mirrors the
 						// Rust `TrackRun::name_owed`.
 						if (owed.size > 0) {

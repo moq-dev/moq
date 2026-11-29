@@ -1119,14 +1119,23 @@ const BEFORE_EVERY_GROUP: Subscription = withMax({
 
 // The items `reader` hands out through group 66, a gap as its keys, `clock` driving any grace.
 async function through66(clock: Manual, reader: Subscriber): Promise<(bigint | [bigint, bigint])[]> {
-	const ordered = reader.ordered();
+	const got = await through(clock, reader.ordered(), 66n);
+	reader.close();
+	return got;
+}
+
+// The items `ordered` hands out through group `last`, a gap as its keys, `clock` driving any grace.
+async function through(
+	clock: Manual,
+	ordered: ReturnType<Subscriber["ordered"]>,
+	last: bigint,
+): Promise<(bigint | [bigint, bigint])[]> {
 	const got: (bigint | [bigint, bigint])[] = [];
-	while (got.at(-1) !== 66n) {
+	while (got.at(-1) !== last) {
 		const item = await clock.drive(timeout(Duration.millis(5_000), ordered.nextItem()));
 		if (!item) throw new Error(`ended after ${got}`);
 		got.push(item.kind === "group" ? item.group.start : [item.start, item.end]);
 	}
-	reader.close();
 	return got;
 }
 
@@ -1197,10 +1206,12 @@ async function relayed(up: string, maxAge: Duration) {
 	};
 }
 
-// Mirrors the Rust `waiting_time_start::a_range_before_every_group_relayed_from_lite_06_reads_past_it_at_once`:
+// Like the Rust `waiting_time_start::a_range_before_every_group_relayed_from_lite_06_reads_past_it_at_once`:
 // a lite-06 publisher names drops only from the group it resolves a time to, past the key the relay's
 // copy places that time at, so the relay names that key itself once its copy's reader no longer waits
-// for it: at once, rather than once the track's max age gives up on it.
+// for it: at once, rather than once the track's max age gives up on it. This relay serves its received
+// copy, and its viewer reports the publisher's drops past that key as a gap too, which the Rust
+// viewer of a relay serving its front passes over.
 test("copy fill: a range before every group relayed from lite-06 reads past it at once", async () => {
 	const clock = new Manual();
 	const installed = clock.install();
@@ -1211,6 +1222,37 @@ test("copy fill: a range before every group relayed from lite-06 reads past it a
 		const read = await through66(clock, peer.remote.track("value").subscribe(BEFORE_EVERY_GROUP));
 		expect(read).toEqual([[10n, 11n], [11n, 21n], 66n]);
 		expect(clock.now().since(start).asMillis()).toBe(0);
+	} finally {
+		await peer.close();
+		installed.close();
+	}
+});
+
+// Mirrors the Rust `waiting_time_start::a_range_added_before_every_group_relayed_from_lite_06_reads_past_it_at_once`:
+// a range an update adds once delivery started reads past what the copy's feed never names, waiting
+// on nothing, then the next group.
+test("copy fill: a range an update adds before every group relayed from lite-06 reads past it at once", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const peer = await relayed(Lite.ALPN_06, Duration.millis(3_000));
+	try {
+		const added: Subscription = withMax({
+			ranges: [{ start: 10n, end: 20n }, { start: 30n, end: 40n }, { start: 66n }],
+			delay: { max: null },
+			order: "ascending",
+		});
+		expect(await through66(clock, peer.track.subscribe(BEFORE_EVERY_GROUP))).toEqual([[11n, 21n], 66n]);
+		const reader = peer.remote.track("value").subscribe(BEFORE_EVERY_GROUP);
+		const ordered = reader.ordered();
+		expect(await through(clock, ordered, 66n)).toEqual([[10n, 11n], [11n, 21n], 66n]);
+		const start = clock.now();
+		reader.update(added);
+		const later = peer.track.createGroup(70n);
+		later.writeFrame({ payload: enc.encode("70"), timestamp: Timestamp.unscaled(70n) });
+		later.finish();
+		expect(await through(clock, ordered, 70n)).toEqual([[67n, 70n], 70n]);
+		expect(clock.now().since(start).asMillis()).toBe(0);
+		reader.close();
 	} finally {
 		await peer.close();
 		installed.close();

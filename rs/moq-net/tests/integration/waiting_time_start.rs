@@ -308,6 +308,33 @@ async fn a_range_before_every_group_relayed_from_lite_06_reads_past_it_at_once()
 	assert_eq!(elapsed, Duration::ZERO);
 }
 
+/// The same for a range an update adds once the first ranges lowered where delivery starts: the
+/// reader reads past what the copy's feed never names, waiting on nothing, then the next group.
+#[kio::test]
+async fn a_range_added_before_every_group_relayed_from_lite_06_reads_past_it_at_once() {
+	let fixture = Fixture::over("moq-lite-06", Some(CEILING)).await;
+	fixture.write_live();
+	let mut direct = fixture.track.subscribe(before_every_group()).ordered();
+	assert_eq!(read_through(&mut direct, LIVE).await, BEFORE_EVERY_GROUP);
+	let mut reader = fixture.read_on(0, before_every_group()).await;
+	assert_eq!(read_through(&mut reader, LIVE).await, [Err(10..11), Ok(LIVE)]);
+	let start = kio::clock::now();
+	let mut added = before_every_group();
+	added.ranges.insert(
+		1,
+		Range {
+			start: moq_net::track::Start::Time(30),
+			end: Some(40),
+			..Default::default()
+		},
+	);
+	reader.update(added).unwrap();
+	write(fixture.track.create_group(moq_net::group::Info { start: 70 }).unwrap());
+	assert_eq!(read_through(&mut reader, 70).await, [Ok(FILLED), Err(68..70), Ok(70)]);
+	assert_eq!(kio::clock::now() - start, Duration::ZERO);
+	fixture.serving.abort();
+}
+
 /// A lite-05 publisher names no drop, so the relay's copy waits for the range's groups as long
 /// as the relay keeps one, then reads past them.
 #[kio::test]

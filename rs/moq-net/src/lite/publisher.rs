@@ -6082,7 +6082,7 @@ struct Ranges {
 	states: std::collections::BTreeMap<u64, RangeState>,
 	/// How many of `states` still wait, so a pass with none waiting costs nothing.
 	waiting: usize,
-	/// How many of `states` still owe keys below where delivery starts, so a pass with none
+	/// How many of `states` still owe keys below where delivery resolved, so a pass with none
 	/// owing costs nothing.
 	owing: usize,
 	delivery: Delivery,
@@ -6098,11 +6098,11 @@ enum RangeState {
 	/// No SUBSCRIBE_START yet: the range as it was asked.
 	Waiting(Unstarted),
 	/// Answered by its SUBSCRIBE_START, or by SUBSCRIBE_END at group 0 on a track that ended
-	/// before its first group, with the keys it still owes below where delivery starts.
+	/// before its first group, with the keys it still owes below where delivery resolved.
 	Started(Option<Owed>),
 }
 
-/// The keys a range was answered for below where delivery starts, as a history range ending
+/// The keys a range was answered for below where delivery resolved, as a history range ending
 /// there is (see [`TrackRun::history_start`]), on a copy whose wire does not name every start,
 /// so its subscriber may wait on keys no upstream names: once the copy's reader no longer waits
 /// for one, which its arrival grace bounds by the subscription's max age and the track's, this
@@ -6126,9 +6126,14 @@ enum Delivery {
 	},
 	/// Delivery starts at `from`, but no range is answered yet, as one following an edge this
 	/// hop does not know leaves it: the drops given up since, sent after the first START.
-	Withheld { from: u64, held: RangeMap<u64, Hole> },
+	/// `resolved` is where it resolved, before any range lowered it.
+	Withheld {
+		from: u64,
+		resolved: u64,
+		held: RangeMap<u64, Hole>,
+	},
 	/// A range is answered, so drops go out as they are given up.
-	Answered { from: u64 },
+	Answered { from: u64, resolved: u64 },
 }
 
 impl Answer {
@@ -6217,13 +6222,21 @@ impl Delivery {
 	fn from(&self) -> Option<u64> {
 		match self {
 			Self::Unresolved { .. } => None,
-			Self::Withheld { from, .. } | Self::Answered { from } => Some(*from),
+			Self::Withheld { from, .. } | Self::Answered { from, .. } => Some(*from),
+		}
+	}
+
+	/// Where delivery resolved, before any range lowered it.
+	fn resolved(&self) -> Option<u64> {
+		match self {
+			Self::Unresolved { .. } => None,
+			Self::Withheld { resolved, .. } | Self::Answered { resolved, .. } => Some(*resolved),
 		}
 	}
 
 	/// Lower where delivery starts to `start`, once resolved.
 	fn lower(&mut self, start: u64) {
-		if let Self::Withheld { from, .. } | Self::Answered { from } = self {
+		if let Self::Withheld { from, .. } | Self::Answered { from, .. } = self {
 			*from = (*from).min(start);
 		}
 	}
@@ -6247,7 +6260,7 @@ impl Ranges {
 		}
 	}
 
-	/// Mark range `id` answered, owing `owed` below where delivery starts.
+	/// Mark range `id` answered, owing `owed` below where delivery resolved.
 	fn answer(&mut self, id: u64, owed: Option<Owed>) {
 		if let Some(state) = self.states.get_mut(&id) {
 			match state {
@@ -6260,7 +6273,7 @@ impl Ranges {
 		}
 	}
 
-	/// The keys each range still owes below where delivery starts, by Range ID.
+	/// The keys each range still owes below where delivery resolved, by Range ID.
 	fn owed(&self) -> Vec<(u64, Owed)> {
 		if self.owing == 0 {
 			return Vec::new();
@@ -6273,7 +6286,7 @@ impl Ranges {
 			.collect()
 	}
 
-	/// Range `id` owes no key below where delivery starts any more.
+	/// Range `id` owes no key below where delivery resolved any more.
 	fn settle(&mut self, id: u64) {
 		if let Some(state @ RangeState::Started(Some(_))) = self.states.get_mut(&id) {
 			*state = RangeState::Started(None);
@@ -7279,7 +7292,7 @@ impl TrackRun {
 		if self.poll_forward_drop(false, writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
-		// With nothing left to hand out, no group a range owes below where delivery starts is
+		// With nothing left to hand out, no group a range owes below where delivery resolved is
 		// still to go out, so the keys the copy no longer waits for are named.
 		if self.opening.is_none() && self.name_owed(writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
@@ -7340,7 +7353,7 @@ impl TrackRun {
 		for id in ranges.waiting_ids() {
 			ranges.answer(id, None);
 		}
-		ranges.delivery = Delivery::Answered { from: 0 };
+		ranges.delivery = Delivery::Answered { from: 0, resolved: 0 };
 	}
 
 	/// Whether a bounded subscription still unanswered has given up every group its ranges
@@ -7516,9 +7529,12 @@ impl TrackRun {
 		};
 		ranges.answer(start.id, owed);
 		let held = match &mut ranges.delivery {
-			Delivery::Withheld { from, held } => {
+			Delivery::Withheld { from, resolved, held } => {
 				let held = std::mem::take(held);
-				ranges.delivery = Delivery::Answered { from: *from };
+				ranges.delivery = Delivery::Answered {
+					from: *from,
+					resolved: *resolved,
+				};
 				held
 			}
 			_ => return Ok(()),
@@ -7628,21 +7644,23 @@ impl TrackRun {
 		}
 	}
 
-	/// The keys `start` answers its range for below where delivery starts, on a copy whose
+	/// The keys `start` answers its range for below where delivery resolved, on a copy whose
 	/// wire may never name them (see [`Owed`]); `None` on a local track or a copy whose wire
-	/// names every start, which accounts for each one itself.
+	/// names every start, which accounts for each one itself. Measured from where delivery
+	/// resolved rather than where it starts now, which a range answered earlier may have
+	/// lowered: a range answered later may still start below where the copy's feed does.
 	fn owed(&mut self, start: &lite::SubscribeStart) -> Option<Owed> {
 		let at = start.start?;
-		let from = self.answer.from()?;
+		let from = self.answer.ranges()?.delivery.resolved()?;
 		if at >= from || self.track.names_every_start(&kio::Waiter::noop()) {
 			return None;
 		}
-		let resolved = self.track.resolved_keys([start.id]).pop().flatten()?;
-		let end = resolved.end.map_or(from, |end| end.min(from));
+		let range = self.track.resolved_keys([start.id]).pop().flatten()?;
+		let end = range.end.map_or(from, |end| end.min(from));
 		(at < end).then_some(Owed { start: at, end })
 	}
 
-	/// Name the keys each range owes below where delivery starts (see [`Owed`]) that the
+	/// Name the keys each range owes below where delivery resolved (see [`Owed`]) that the
 	/// copy's reader no longer waits for: no fill of its is out for one, and its live feed lands
 	/// none within the copy's arrival grace. What its upstream delivered or named went out
 	/// already, so only the rest is named. Parks `waiter` until that grace folds. Returns
@@ -7893,6 +7911,7 @@ impl TrackRun {
 			Answer::Ranges(ranges) => {
 				let held = Delivery::Withheld {
 					from: start,
+					resolved: start,
 					held: RangeMap::new(),
 				};
 				match std::mem::replace(&mut ranges.delivery, held) {

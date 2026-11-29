@@ -501,10 +501,12 @@ export function clamped(
 	return ranges.map((range, index) => {
 		const at = resolved[index];
 		// A time no group starts at or before resolves one past it, which the asked time resolves to
-		// again, while a time asked there would be looked up afresh and move past it.
+		// again, while a time asked there, as a floor at or below there would raise it to, would be
+		// looked up afresh and move past it.
 		const past = typeof range.start === "bigint" && at?.start === range.start + 1n;
+		const keep = past && (floor === undefined || (at !== undefined && floor <= at.start));
 		let start = at && !past ? at.start : range.start;
-		if (floor !== undefined && typeof start === "bigint") start = max(start, floor);
+		if (floor !== undefined && typeof start === "bigint" && !keep) start = max(start, floor);
 		let requested = range.end;
 		if (requested !== undefined && at?.end !== undefined) {
 			if (at.end === 0n) return EMPTY;

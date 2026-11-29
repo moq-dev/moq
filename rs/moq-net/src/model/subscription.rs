@@ -706,16 +706,20 @@ impl Range {
 	/// becomes the bound.
 	pub(super) fn clamped(&self, floor: Option<u64>, end: Option<u64>, resolved: Option<Resolved>) -> Self {
 		let resolved = resolved.filter(|_| floor.is_some() || end.is_some());
-		let start = match (resolved, self.start) {
-			// A time no group starts at or before resolves one past it, which the asked time
-			// resolves to again, while a time asked there would be looked up afresh and move
-			// past it.
-			(Some(resolved), Start::Time(time)) if resolved.start == time.saturating_add(1) => self.start,
-			(Some(resolved), _) => Start::Time(resolved.start),
-			(None, _) => self.start,
+		// A time no group starts at or before resolves one past it, which the asked time resolves
+		// to again, while a time asked there, as a floor at or below there would raise it to,
+		// would be looked up afresh and move past it.
+		let past = match (resolved, self.start) {
+			(Some(resolved), Start::Time(time)) => resolved.start == time.saturating_add(1),
+			_ => false,
+		};
+		let keep = past && floor.is_none_or(|floor| resolved.is_some_and(|resolved| floor <= resolved.start));
+		let start = match resolved {
+			Some(resolved) if !past => Start::Time(resolved.start),
+			_ => self.start,
 		};
 		let start = match (start, floor) {
-			(Start::Time(start), Some(floor)) => Start::Time(start.max(floor)),
+			(Start::Time(start), Some(floor)) if !keep => Start::Time(start.max(floor)),
 			(start, _) => start,
 		};
 		let requested = match (self.end, resolved.and_then(|resolved| resolved.end)) {
@@ -1189,6 +1193,15 @@ mod tests {
 		assert_eq!(
 			time(10, Some(20)).asked(None, Some(15), past),
 			(time(10, Some(14)), None)
+		);
+		// So is one a resume floor at that key would raise, while a floor past it raises it.
+		assert_eq!(
+			time(10, Some(20)).asked(Some(11), None, past),
+			(time(10, Some(20)), None)
+		);
+		assert_eq!(
+			time(10, Some(20)).asked(Some(13), None, past),
+			(time(13, Some(20)), None)
 		);
 		// A time a group placed below itself is asked from that group.
 		let below = Some(Resolved {

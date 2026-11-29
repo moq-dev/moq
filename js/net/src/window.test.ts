@@ -719,6 +719,11 @@ describe("ranges", () => {
 			range(time(3n), time(6n)),
 		]);
 		expect(clamped([range(time(1n), time(5n))], 2n, 9n, [])).toEqual([range(time(2n), time(5n))]);
+		// A time placed one past itself is asked as itself, even from a floor at that key, while a
+		// floor past it raises it. Mirrors the Rust `a_time_placed_past_itself_is_asked_as_itself`.
+		const past = [{ start: 11n, end: 21n, floored: true }];
+		expect(clamped([range(time(10n), time(20n))], 11n, undefined, past)).toEqual([range(time(10n), time(20n))]);
+		expect(clamped([range(time(10n), time(20n))], 13n, undefined, past)).toEqual([range(time(13n), time(20n))]);
 		// A cap of 0, or a resolved end of 0, holds nothing.
 		expect(clamped([groups(1n)], undefined, 0n, [])).toEqual([EMPTY]);
 		expect(clamped([range(undefined, time(4n))], 0n, undefined, [{ start: 0n, end: 0n, floored: false }])).toEqual([
