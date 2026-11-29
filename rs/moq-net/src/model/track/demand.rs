@@ -1047,7 +1047,10 @@ impl Preferences {
 		// A logical track asks the copy serving it too, which holds what the front has not read.
 		let routes = (shaped && !reached).then(|| state.routes.clone()).flatten();
 		drop(state);
-		let reached = reached || routes.and_then(|routes| routes.serving()).is_some_and(|copy| copy.reached(&value));
+		let reached = reached
+			|| routes
+				.and_then(|routes| routes.serving())
+				.is_some_and(|copy| copy.reached(&value));
 		let mut value = Prefs::new(value, join_tick());
 		value.deferred = shaped && !reached;
 		if let Some(subs) = subscriptions.as_ref().filter(|_| !reached) {
@@ -1129,10 +1132,11 @@ impl Preferences {
 			Some(_) => moved(&old, &new),
 			None => (Vec::new(), new),
 		};
-		let mut wakes = self.0.subscriptions.as_ref().map(|subs| {
-			subs.lock()
-				.replace(registered, Some(next_contribution), (&gone, &came))
-		});
+		let mut wakes = self
+			.0
+			.subscriptions
+			.as_ref()
+			.map(|subs| subs.lock().replace(registered, Some(next_contribution), (&gone, &came)));
 		value.registered |= wakes.is_some();
 		value.deferred = false;
 		value.replace(next, join_tick(), retune);

@@ -311,7 +311,8 @@ async fn a_fetched_untimed_frame_arrives_untimed() {
 		let mut group = match version {
 			"moq-lite-07-wip" => track.create_group(moq_net::group::Info { start: 3 }).unwrap(),
 			_ => {
-				let request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
+				let request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await
+				{
 					futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
 					futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
 				};

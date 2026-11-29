@@ -2316,12 +2316,7 @@ impl Request for TracksServe {
 		msg.node
 	}
 
-	fn start(
-		shared: &Shared,
-		_: Self::Message,
-		_: &str,
-		broadcast: crate::broadcast::Consumer,
-	) -> Result<Self, Error> {
+	fn start(shared: &Shared, _: Self::Message, _: &str, broadcast: crate::broadcast::Consumer) -> Result<Self, Error> {
 		Ok(Self {
 			tracks: broadcast.tracks_as(shared.lister)?,
 		})
@@ -16616,7 +16611,8 @@ mod tests {
 						meta: false,
 					};
 					let mut serve =
-						SubscribeServe::start(&publisher.shared, msg, "video", broadcast.broadcast().consume()).unwrap();
+						SubscribeServe::start(&publisher.shared, msg, "video", broadcast.broadcast().consume())
+							.unwrap();
 					let mut writer = Writer::new(
 						crate::transport::boxed::SendStream::new(SinkSend::new(Log::default())),
 						version,
