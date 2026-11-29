@@ -239,7 +239,7 @@ with the suites above.
 
 Decided 2026-11-16 (maintainer, /quest-plan of the pre-cut audit):
 
-- ✅ The cut waits on [the rind 0.4 adapters](/quest/m0/rind-adapters.md)
+- ✅ The cut waits on the rind 0.4 adapters
   ([moq-dev/moq#8432](https://github.com/moq-dev/moq/pull/8432)), so the
   `UnsupportedCpu` error that exists only for rind 0.3 is never published.
 - ✅ The FFI's `abort_unwanted`
@@ -323,7 +323,6 @@ candidate:
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
-- [rind 0.4 adapters](/quest/m0/rind-adapters.md) - `UnsupportedCpu`, which exists only for rind 0.3, never publishes
 - [Remove checks: write from self-hosted queue reporting and drop gh-readonly-queue from cache-write](/quest/m0/queue-report-isolation.md) - removes `checks: write` from shared PR runners and `gh-readonly-queue` from `cache-write`
 - [Kotlin moq-ffi releases fit Maven Central's publishing limits](/quest/m0/kt-ffi-maven-0428.md) - Kotlin publishes monthly, and Maven Central has room for the cut's 91 MB Kotlin release, above the 78 MB monthly default
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
