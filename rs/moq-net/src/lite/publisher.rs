@@ -6082,6 +6082,9 @@ struct Ranges {
 	states: std::collections::BTreeMap<u64, RangeState>,
 	/// How many of `states` still wait, so a pass with none waiting costs nothing.
 	waiting: usize,
+	/// How many of `states` still owe keys below where delivery starts, so a pass with none
+	/// owing costs nothing.
+	owing: usize,
 	delivery: Delivery,
 	/// The narrowest max age the subscription asked while drops given up were held, for
 	/// delivery to resolve or for the first SUBSCRIBE_START, `Duration::MAX` with none held. An
@@ -6095,8 +6098,19 @@ enum RangeState {
 	/// No SUBSCRIBE_START yet: the range as it was asked.
 	Waiting(Unstarted),
 	/// Answered by its SUBSCRIBE_START, or by SUBSCRIBE_END at group 0 on a track that ended
-	/// before its first group.
-	Started,
+	/// before its first group, with the keys it still owes below where delivery starts.
+	Started(Option<Owed>),
+}
+
+/// The keys a range was answered for below where delivery starts, as a history range ending
+/// there is (see [`TrackRun::history_start`]), on a copy whose wire does not name every start,
+/// so its subscriber may wait on keys no upstream names: once the copy's reader no longer waits
+/// for one, which its arrival grace bounds by the subscription's max age and the track's, this
+/// hop names it.
+#[derive(Clone, Copy, Debug)]
+struct Owed {
+	start: u64,
+	end: u64,
 }
 
 /// Where a lite-07 subscription's delivery starts, and what holds the drops a subscriber
@@ -6130,6 +6144,7 @@ impl Answer {
 			(true, true) => Self::Ranges(Ranges {
 				states: Default::default(),
 				waiting: 0,
+				owing: 0,
 				delivery: Delivery::Unresolved {
 					served: None,
 					skipped: RangeMap::new(),
@@ -6222,20 +6237,47 @@ impl Ranges {
 		self.waiting += 1;
 	}
 
-	/// Forget range `id`: one retired before its start resolved is owed no SUBSCRIBE_START.
+	/// Forget range `id`: one retired before its start resolved is owed no SUBSCRIBE_START, and
+	/// one retired since owes no key, as shrinking sends no drops.
 	fn retire(&mut self, id: u64) {
-		if let Some(RangeState::Waiting(_)) = self.states.remove(&id) {
-			self.waiting -= 1;
+		match self.states.remove(&id) {
+			Some(RangeState::Waiting(_)) => self.waiting -= 1,
+			Some(RangeState::Started(Some(_))) => self.owing -= 1,
+			_ => {}
 		}
 	}
 
-	/// Mark range `id` answered.
-	fn answer(&mut self, id: u64) {
+	/// Mark range `id` answered, owing `owed` below where delivery starts.
+	fn answer(&mut self, id: u64, owed: Option<Owed>) {
 		if let Some(state) = self.states.get_mut(&id) {
-			if matches!(state, RangeState::Waiting(_)) {
-				self.waiting -= 1;
+			match state {
+				RangeState::Waiting(_) => self.waiting -= 1,
+				RangeState::Started(Some(_)) => self.owing -= 1,
+				RangeState::Started(None) => {}
 			}
-			*state = RangeState::Started;
+			self.owing += usize::from(owed.is_some());
+			*state = RangeState::Started(owed);
+		}
+	}
+
+	/// The keys each range still owes below where delivery starts, by Range ID.
+	fn owed(&self) -> Vec<(u64, Owed)> {
+		if self.owing == 0 {
+			return Vec::new();
+		}
+		(self.states.iter())
+			.filter_map(|(id, state)| match state {
+				RangeState::Started(Some(owed)) => Some((*id, *owed)),
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// Range `id` owes no key below where delivery starts any more.
+	fn settle(&mut self, id: u64) {
+		if let Some(state @ RangeState::Started(Some(_))) = self.states.get_mut(&id) {
+			*state = RangeState::Started(None);
+			self.owing -= 1;
 		}
 	}
 
@@ -6243,7 +6285,7 @@ impl Ranges {
 	fn waiting(&self) -> impl Iterator<Item = (u64, Unstarted)> + '_ {
 		self.states.iter().filter_map(|(id, state)| match state {
 			RangeState::Waiting(asked) => Some((*id, *asked)),
-			RangeState::Started => None,
+			RangeState::Started(_) => None,
 		})
 	}
 
@@ -7237,6 +7279,11 @@ impl TrackRun {
 		if self.poll_forward_drop(false, writer, waiter)? {
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
+		// With nothing left to hand out, no group a range owes below where delivery starts is
+		// still to go out, so the keys the copy no longer waits for are named.
+		if self.opening.is_none() && self.name_owed(writer, waiter)? {
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
 		// A bounded subscription none of whose groups can be served has no group to resolve
 		// its start: answer it now, with the drops held for that start, so the subscriber
 		// learns every group's fate without a FIN.
@@ -7291,7 +7338,7 @@ impl TrackRun {
 			return;
 		};
 		for id in ranges.waiting_ids() {
-			ranges.answer(id);
+			ranges.answer(id, None);
 		}
 		ranges.delivery = Delivery::Answered { from: 0 };
 	}
@@ -7463,10 +7510,11 @@ impl TrackRun {
 		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
 	) -> Result<(), Error> {
 		writer.buffer(&lite::SubscribeResponse::Start(start.clone()))?;
+		let owed = self.owed(&start);
 		let Some(ranges) = self.answer.ranges() else {
 			return Ok(());
 		};
-		ranges.answer(start.id);
+		ranges.answer(start.id, owed);
 		let held = match &mut ranges.delivery {
 			Delivery::Withheld { from, held } => {
 				let held = std::mem::take(held);
@@ -7570,13 +7618,55 @@ impl TrackRun {
 	/// Where a history range resolved to `resolved` starts once delivery starts at `from`: no
 	/// earlier, unless that leaves it nothing to deliver. Then it starts at its own start, as a
 	/// publisher names every key of a range it was asked that it will not deliver, so its
-	/// subscriber waits for those drops rather than read the range as empty.
+	/// subscriber waits for those drops rather than read the range as empty. A copy whose wire
+	/// may never name them names them itself (see [`Owed`]).
 	fn history_start(resolved: track::Resolved, from: u64) -> u64 {
 		let start = resolved.start.max(from);
 		match resolved.end {
 			Some(end) if end <= start => resolved.start,
 			_ => start,
 		}
+	}
+
+	/// The keys `start` answers its range for below where delivery starts, on a copy whose
+	/// wire may never name them (see [`Owed`]); `None` on a local track or a copy whose wire
+	/// names every start, which accounts for each one itself.
+	fn owed(&mut self, start: &lite::SubscribeStart) -> Option<Owed> {
+		let at = start.start?;
+		let from = self.answer.from()?;
+		if at >= from || self.track.names_every_start(&kio::Waiter::noop()) {
+			return None;
+		}
+		let resolved = self.track.resolved_keys([start.id]).pop().flatten()?;
+		let end = resolved.end.map_or(from, |end| end.min(from));
+		(at < end).then_some(Owed { start: at, end })
+	}
+
+	/// Name the keys each range owes below where delivery starts (see [`Owed`]) that the
+	/// copy's reader no longer waits for: no fill of its is out for one, and its live feed lands
+	/// none within the copy's arrival grace. What its upstream delivered or named went out
+	/// already, so only the rest is named. Parks `waiter` until that grace folds. Returns
+	/// whether any was buffered.
+	fn name_owed(
+		&mut self,
+		writer: &mut Writer<crate::transport::boxed::SendStream, Version>,
+		waiter: &kio::Waiter,
+	) -> Result<bool, Error> {
+		let Some(ranges) = self.answer.ranges() else {
+			return Ok(false);
+		};
+		let mut named = false;
+		for (id, owed) in ranges.owed() {
+			let keys = owed.start..owed.end;
+			if self.track.owes(keys.clone(), waiter) {
+				continue;
+			}
+			if let Some(ranges) = self.answer.ranges() {
+				ranges.settle(id);
+			}
+			named |= self.drop_range(keys, &Hole::drop(StreamError::NotFound), writer)?;
+		}
+		Ok(named)
 	}
 
 	/// Lite-07: whether the track is a relay's copy that places each range only where its

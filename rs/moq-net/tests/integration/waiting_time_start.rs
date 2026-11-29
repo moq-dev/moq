@@ -2,7 +2,8 @@
 
 //! A lite-07 publisher, a relay, and two viewers, the way the interop replacement round
 //! drives them: the publisher writes group 66, a viewer fetches group 67, which the publisher
-//! serves only from a fill, and a viewer then subscribes from time 66.
+//! serves only from a fill, and a viewer then subscribes from time 66. Some cases feed the
+//! relay over an older wire instead.
 
 use crate::WithMax as _;
 use crate::support;
@@ -22,15 +23,25 @@ const FILLED: u64 = 67;
 const LIVE: u64 = 66;
 
 fn origin(hop: u64) -> moq_net::origin::Producer {
+	caching_origin(hop, None)
+}
+
+/// An origin at `hop` keeping no group longer than `cache_duration`.
+fn caching_origin(hop: u64, cache_duration: Option<Duration>) -> moq_net::origin::Producer {
 	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
 	config.proxy = true;
+	config.cache_duration = cache_duration;
 	let (producer, driver) = moq_net::origin::Producer::new(config);
 	support::harness::spawn(driver);
 	producer
 }
 
 async fn link(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer) -> MockPair {
-	let mut options = MockConnectOptions::new("moq-lite-07-wip".parse::<Version>().unwrap());
+	link_over("moq-lite-07-wip", from, to).await
+}
+
+async fn link_over(version: &str, from: &moq_net::origin::Producer, to: &moq_net::origin::Producer) -> MockPair {
+	let mut options = MockConnectOptions::new(version.parse::<Version>().unwrap());
 	options.server_publish = Some(from.consume());
 	options.client_subscribe = Some(to.clone());
 	connect_mock(options).await
@@ -57,6 +68,12 @@ impl Fixture {
 	/// A publisher whose scale-less track holds nothing, serving [`FILLED`] from a fill and
 	/// dropping every other fill, a relay, and two viewers of it.
 	async fn new() -> Self {
+		Self::over("moq-lite-07-wip", None).await
+	}
+
+	/// The same, with the relay's copy coming over `upstream` and the relay keeping no group
+	/// longer than `cache_duration`.
+	async fn over(upstream: &str, cache_duration: Option<Duration>) -> Self {
 		let publisher = origin(1);
 		let broadcast = publisher
 			.route("bcast", moq_net::origin::RouteOptions::hidden())
@@ -77,8 +94,8 @@ impl Fixture {
 			}
 		});
 
-		let relay = origin(2);
-		let mut links = vec![link(&publisher, &relay).await];
+		let relay = caching_origin(2, cache_duration);
+		let mut links = vec![link_over(upstream, &publisher, &relay).await];
 		let mut viewers = Vec::new();
 		let mut origins = vec![publisher, relay.clone()];
 		for hop in 3..5 {
@@ -129,6 +146,11 @@ impl Fixture {
 				..Default::default()
 			}])
 			.ordered(Order::Ascending);
+		self.read_on(index, subscription).await
+	}
+
+	/// An ordered reader of `subscription` on viewer `index`.
+	async fn read_on(&self, index: usize, subscription: Subscription) -> moq_net::track::Ordered {
 		kio::clock::timeout(
 			TIMEOUT,
 			self.viewers[index].track("value").unwrap().subscribe(subscription),
@@ -238,17 +260,7 @@ async fn a_range_before_every_group_reads_past_it() {
 	fixture.write_live();
 	let mut direct = fixture.track.subscribe(before_every_group()).ordered();
 	assert_eq!(read_through(&mut direct, LIVE).await, BEFORE_EVERY_GROUP);
-	let mut reader = kio::clock::timeout(
-		TIMEOUT,
-		fixture.viewers[0]
-			.track("value")
-			.unwrap()
-			.subscribe(before_every_group()),
-	)
-	.await
-	.expect("subscribe timeout")
-	.unwrap()
-	.ordered();
+	let mut reader = fixture.read_on(0, before_every_group()).await;
 	assert_eq!(read_through(&mut reader, LIVE).await, BEFORE_EVERY_GROUP);
 	fixture.serving.abort();
 }
@@ -259,21 +271,58 @@ async fn a_range_before_every_group_reads_past_it() {
 async fn a_relayed_range_before_every_group_waits_for_its_drops() {
 	let fixture = Fixture::new().await;
 	fixture.write_live();
-	let mut reader = kio::clock::timeout(
-		TIMEOUT,
-		fixture.viewers[0]
-			.track("value")
-			.unwrap()
-			.subscribe(before_every_group()),
-	)
-	.await
-	.expect("subscribe timeout")
-	.unwrap()
-	.ordered();
+	let mut reader = fixture.read_on(0, before_every_group()).await;
 	assert_eq!(read_through(&mut reader, LIVE).await, BEFORE_EVERY_GROUP);
 	let mut direct = fixture.track.subscribe(before_every_group()).ordered();
 	assert_eq!(read_through(&mut direct, LIVE).await, BEFORE_EVERY_GROUP);
 	fixture.serving.abort();
+}
+
+/// How long a relay keeps a group, bounding how long its copy over a wire that may never name a
+/// start below delivery waits for one.
+const CEILING: Duration = Duration::from_secs(3);
+
+/// What a viewer reads of [`before_every_group`] through a relay whose copy comes over
+/// `upstream` and keeps no group longer than [`CEILING`], and how long after subscribing it
+/// read the last item.
+async fn read_relayed_over(upstream: &str) -> (Vec<Result<u64, std::ops::Range<u64>>>, Duration) {
+	let fixture = Fixture::over(upstream, Some(CEILING)).await;
+	fixture.write_live();
+	let mut direct = fixture.track.subscribe(before_every_group()).ordered();
+	assert_eq!(read_through(&mut direct, LIVE).await, BEFORE_EVERY_GROUP);
+	let start = kio::clock::now();
+	let mut reader = fixture.read_on(0, before_every_group()).await;
+	let items = read_through(&mut reader, LIVE).await;
+	let elapsed = kio::clock::now() - start;
+	fixture.serving.abort();
+	(items, elapsed)
+}
+
+/// A lite-06 publisher names drops only from the group it resolves a time to, past the key the
+/// relay's copy places that time at, so the relay names that key itself once its copy's reader
+/// no longer waits for it: at once, as the publisher's drops past it reach the copy.
+#[kio::test]
+async fn a_range_before_every_group_relayed_from_lite_06_reads_past_it_at_once() {
+	let (items, elapsed) = read_relayed_over("moq-lite-06").await;
+	assert_eq!(items, [Err(10..11), Ok(LIVE)]);
+	assert_eq!(elapsed, Duration::ZERO);
+}
+
+/// A lite-05 publisher names no drop, so the relay's copy waits for the range's groups as long
+/// as the relay keeps one, then reads past them.
+#[kio::test]
+async fn a_range_before_every_group_relayed_from_lite_05_reads_past_it_after_the_ceiling() {
+	let (items, elapsed) = read_relayed_over("moq-lite-05").await;
+	assert_eq!(items, BEFORE_EVERY_GROUP);
+	assert_eq!(elapsed, CEILING);
+}
+
+/// The same from a moq-transport publisher.
+#[kio::test]
+async fn a_range_before_every_group_relayed_from_moq_transport_reads_past_it_after_the_ceiling() {
+	let (items, elapsed) = read_relayed_over("moq-transport-18").await;
+	assert_eq!(items, [Ok(LIVE)]);
+	assert_eq!(elapsed, CEILING);
 }
 
 /// An ordered reader at the publisher waits for the history lookup of a time start before

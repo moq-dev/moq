@@ -13847,7 +13847,7 @@ impl Subscriber {
 	/// has yet to answer, one whose head a bounded window asked for, or one this received
 	/// copy's live feed owes within its arrival grace (see `TrackState::owed`). Parks `waiter`
 	/// until that grace folds. A front's logical track asks the route copies it keeps.
-	pub(super) fn owes(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> bool {
+	pub(crate) fn owes(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> bool {
 		let cursor = match &self.inner {
 			Inner::Plain(cursor) => cursor,
 			Inner::Resume(resume, _) => return resume.owes(groups, waiter),
@@ -14433,6 +14433,21 @@ impl Subscriber {
 					.collect()
 			}
 			Inner::Resume(resume, _) => resume.resolved_keys(keys),
+		}
+	}
+
+	/// Whether the track this subscriber reads names every start it will never hold: a local
+	/// track's publisher does, as does a copy whose wire does (see [`Producer::proven`]), while a
+	/// copy fed by an older wire learns only the starts its upstream happened to drop. A front's
+	/// logical track asks the copy serving it, and says `true` while none does.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn names_every_start(&mut self, waiter: &kio::Waiter) -> bool {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				let state = cursor.state.read();
+				!state.anchors.received() || state.proven
+			}
+			Inner::Resume(resume, _) => resume.names_every_start(waiter),
 		}
 	}
 
