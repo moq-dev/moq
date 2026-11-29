@@ -584,6 +584,8 @@ export class Sync {
 	#target = new Signal<Duration>(Duration.ZERO);
 	// As a member: the group's playhead as a reference of this clock, or undefined while playing alone.
 	#lock = new Signal<number | undefined>(undefined);
+	// As a member: why the group refuses it, which `out.error` reports.
+	#reason: string | undefined;
 	// As a group: its members, in the order they joined.
 	#members = new Signal<Member[]>([]);
 
@@ -725,8 +727,9 @@ export class Sync {
 						[effect.get(group.in.delay), effect.get(group.in.lookahead), effect.get(group.in.cap)],
 					)
 				: undefined;
-		const error = this.#clock.out.error;
-		if (reason !== error.peek()?.message) error.set(reason === undefined ? undefined : new Error(reason));
+		if (reason === this.#reason) return;
+		this.#reason = reason;
+		this.#clock.out.error.set(reason === undefined ? undefined : new Error(reason));
 	}
 
 	// Join the group, if any: offer this member's place on the group's timeline, and play where the
