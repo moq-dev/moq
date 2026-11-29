@@ -11,7 +11,7 @@ stop timeout and then be killed, slowing every restart by that timeout.
 
 The same holds for every exit of `Relay::run` (`rs/moq-relay/src/relay.rs`),
 not only the deadline's: an embedded relay that retires, as a revoked kixel
-device's does, returns once its sessions are gone, and `Server::close()`
+device's does, returns once its sessions are gone, and `Listener::close()`
 (`rs/moq-tokio/src/server.rs`) keeps its promise to release the socket even
 while the application holds sessions.
 
@@ -21,7 +21,7 @@ The embedded relay's hang is fixed: a connection whose driver ends for any
 reason (a panic `panic::isolate` caught, its task dropped by its runtime, a
 failed socket poll, a dead endpoint) now tells its endpoint it is drained
 (`ConnectionDriver::drop`, `rs/moq-tokio/src/quic/driver/connection.rs`), exactly
-once, so `Server::close()` no longer waits in `wait_all_draining` on a
+once, so `Listener::close()` no longer waits in `wait_all_draining` on a
 connection the application still holds. moq-quic reuses a freed
 `ConnectionHandle`, so `State` latches whether the endpoint heard Drained, and
 the driver and `State::drop` share the one report.
