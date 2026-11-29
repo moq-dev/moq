@@ -24,7 +24,9 @@ whose private rooms wait on it.
   protected naming, so no room metadata is relay-visible.
 - The room prefix is relay-visible too: `Room` takes a connection whose URL
   and token root already carry it (`js/room/src/room.ts`). Derive an opaque
-  prefix from the room credential, so a room's name never reaches the URL.
+  prefix from the room credential, so a room's name never reaches the URL,
+  and mint each participant's publish grant over its opaque path, so no
+  signed claim carries a plaintext identity; the test checks the claims too.
 - A joiner cannot compute or decrypt a participant's one-way path without its
   semantic name, so discovery needs a source of names; see Waiting.
 - Leave sender authenticity among holders of the same credential out of

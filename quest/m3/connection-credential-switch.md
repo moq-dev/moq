@@ -2,10 +2,13 @@
 
 ## Goal
 
-When a `@moq/net` connection's credential changes and the negotiated version
+When a `@moq/net` connection's credential changes and the live session
 cannot carry it in band, the client establishes the session on the new
 credential before it closes the old one, so a room participant's broadcasts
-stay announced and watched throughout.
+stay announced throughout, as a second client observes.
+Viewers' subscriptions on lite-06 may stay pinned to the old session's route,
+so closing it may still end them; whether they carry over is for the
+reproduction to measure, not a promise of this quest.
 
 ## Plan
 
@@ -30,8 +33,11 @@ refuses.
   drain in `js/net/src/connection/` (see `migrate.test.ts` and
   `reload.test.ts`). Replace the credential before the old token expires, so
   the relay never closes the old session first.
-- Keep in-band renewal as the path whenever the version carries it; this is
-  the fallback for versions that cannot.
+- Keep in-band renewal as the path whenever the session carries it; this is
+  the fallback when it cannot, by version or because the token rides the URL
+  (`urlAuth`, which needs a redial even on lite-07).
+- Verify from a second client that the broadcast stays announced through the
+  handover.
 
 Related: [room participants survive your own connection
 blip](/quest/m3/room-keep-through-blip.md) keeps remotes on screen through a
