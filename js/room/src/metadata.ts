@@ -168,7 +168,7 @@ function serveSnapshot<T>(
 	value: (effect: Effect) => T,
 ): void {
 	effect.run((effect) => {
-		const net = effect.get(broadcast.net);
+		const net = effect.get(broadcast.out.active);
 		if (!net) return;
 
 		// A day-long cache so a late joiner still replays the latest value. Each value is stamped

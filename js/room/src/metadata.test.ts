@@ -23,7 +23,7 @@ test("track names match the hang catalog section", () => {
 test("metadata updates keep the same track and reach an existing subscriber", async () => {
 	const net = new Net.Broadcast.Producer();
 	const catalog = new Signal<ExtendedCatalog>({});
-	const broadcast = { net: new Signal(net), catalog } as unknown as Publish.Broadcast;
+	const broadcast = { out: { active: new Signal(net) }, catalog } as unknown as Publish.Broadcast;
 	const user = userFields({ name: "Alice" });
 	const effect = new Effect();
 	try {
