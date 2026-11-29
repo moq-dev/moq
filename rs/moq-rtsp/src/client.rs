@@ -244,6 +244,7 @@ impl Client {
 				wait: self.report_wait,
 				since: None,
 				held: Vec::new(),
+				keyframes: Default::default(),
 				bytes: 0,
 			})),
 		};
@@ -463,6 +464,30 @@ impl Video {
 		Ok(frames)
 	}
 
+	/// Whether one whole access unit opens on a keyframe by the splitter's reckoning, the frame
+	/// [`Ingest::publish`] starts a stream on. Split apart from the stream's own splitter, whose
+	/// state this leaves alone.
+	fn keyframe(&self, data: &[u8]) -> bool {
+		let pts = moq_net::Timestamp::ZERO;
+		let frames = match self {
+			Self::H264 { .. } => {
+				let mut split = h264::Split::new();
+				split.decode(data, pts).and_then(|mut frames| {
+					frames.extend(split.flush(pts)?);
+					Ok(frames)
+				})
+			}
+			Self::H265 { .. } => {
+				let mut split = h265::Split::new();
+				split.decode(data, pts).and_then(|mut frames| {
+					frames.extend(split.flush(pts)?);
+					Ok(frames)
+				})
+			}
+		};
+		frames.is_ok_and(|frames| frames.first().is_some_and(|frame| frame.keyframe))
+	}
+
 	/// Drop any access unit the splitter holds, keeping its parameter sets.
 	fn reset(&mut self) {
 		match self {
@@ -642,6 +667,8 @@ struct Waiting {
 	/// with the video parameters its stream had then, since retina strips in-band parameter sets
 	/// and a later frame may change the stream's.
 	held: Vec<(CodecItem, Option<VideoParameters>)>,
+	/// The streams `held` keeps a clean keyframe of, by the splitter's reckoning.
+	keyframes: std::collections::HashSet<usize>,
 	/// The payload and parameter set bytes `held` keeps.
 	bytes: usize,
 }
@@ -657,24 +684,16 @@ impl Timing {
 }
 
 impl Waiting {
-	/// Whether a clean keyframe of `stream_id` is held, to publish once the session is placed.
-	fn holds_keyframe(&self, stream_id: usize) -> bool {
-		self.held.iter().any(|(held, _)| {
-			matches!(held, CodecItem::VideoFrame(frame)
-				if frame.stream_id() == stream_id && frame.is_random_access_point() && frame.loss() == 0)
-		})
-	}
-
 	/// Hold a frame of `stream_id`, keeping only what a decoder needs: a video stream from its
-	/// latest keyframe on, and audio from the first video held on in a session with video, since
-	/// audio waits for the video's first keyframe.
-	fn hold(&mut self, item: CodecItem, params: Option<VideoParameters>, video: bool) {
+	/// latest clean `keyframe` on, and audio from the first video held on in a session with video,
+	/// since audio waits for the video's first keyframe.
+	fn hold(&mut self, item: CodecItem, params: Option<VideoParameters>, video: bool, keyframe: bool) {
 		if let Some((stream_id, ..)) = media(&item) {
 			self.since.get_or_insert_with(kio::clock::now);
-			// A damaged keyframe publishes nothing, so it never evicts a clean group held before it.
-			if matches!(&item, CodecItem::VideoFrame(frame) if frame.is_random_access_point() && frame.loss() == 0) {
+			if keyframe {
 				self.held
 					.retain(|(held, _)| media(held).is_none_or(|(id, ..)| id != stream_id));
+				self.keyframes.insert(stream_id);
 			}
 		}
 		self.held.push((item, params));
@@ -829,9 +848,19 @@ impl Ingest {
 			self.publish(item, params)?;
 			return Ok(None);
 		};
-		if media(&item).is_some_and(|(stream_id, ..)| self.streams.get(stream_id).is_some_and(Option::is_some)) {
+		if let Some((stream_id, ..)) = media(&item)
+			&& let Some(stream) = self.streams.get(stream_id).and_then(Option::as_ref)
+		{
+			// Classified as publishing will, so a stream starting on a recovery point holds its
+			// keyframe too. A damaged keyframe publishes nothing, so it never evicts a clean group.
+			let keyframe = match (&item, &stream.track) {
+				(CodecItem::VideoFrame(frame), Track::Video(video)) => {
+					frame.loss() == 0 && video.keyframe(frame.data())
+				}
+				_ => false,
+			};
 			let params = parameters(streams, &item).cloned();
-			waiting.hold(item, params, self.video);
+			waiting.hold(item, params, self.video, keyframe);
 		}
 		// Checked here too, not only when the pull loop wakes for it: a timeout polls the session
 		// first, so frames that keep arriving ready would hold that wake off.
@@ -1001,9 +1030,9 @@ impl Ingest {
 		Ok(())
 	}
 
-	/// Whether a video stream has waited longer than `timeout` for a keyframe: its first since
-	/// `playing`, or its next since a loss held it. A session waiting for a sender report holds
-	/// its keyframes, so that wait counts too.
+	/// When the first video stream still owed a keyframe gives up: its first since `playing`, or
+	/// its next since a loss held it. A stream whose clean keyframe is held through a report wait
+	/// is owed none.
 	fn keyframe_deadline(
 		&self,
 		playing: kio::clock::Instant,
@@ -1012,7 +1041,7 @@ impl Ingest {
 		// A keyframe held through a report wait publishes when the wait ends, which runs on its
 		// own clock, so its stream is owed nothing.
 		let holds_keyframe = |stream_id| match &self.timing {
-			Timing::Waiting(waiting) => waiting.holds_keyframe(stream_id),
+			Timing::Waiting(waiting) => waiting.keyframes.contains(&stream_id),
 			Timing::Placed { .. } => false,
 		};
 		self.streams
@@ -1624,6 +1653,34 @@ mod tests {
 
 		let mut session = within("PLAY", server.accept(0)).await;
 		session.video(0, 0, &[fake::H264_IDR]).await;
+		held_past_keyframe_timeout(&clock, &mut pull).await;
+	}
+
+	/// A camera opening on a gradual-refresh recovery point, which retina calls no random access
+	/// point but the splitter publishes from, holds its keyframe through the report wait too.
+	#[tokio::test]
+	async fn a_recovery_point_held_for_reports_satisfies_the_keyframe_timeout() {
+		let clock = manual();
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (broadcast, catalog) = broadcast();
+		let mut client = client(server.url()).waiting(super::REPORT_INTERVAL);
+		client.keyframe_timeout = Duration::from_secs(2);
+		let mut pull = tokio::spawn(async move { client.pull(&broadcast, &catalog).await });
+
+		let mut session = within("PLAY", server.accept(0)).await;
+		// recovery_frame_cnt = 1.
+		session
+			.video(0, 0, &[&[0x06, 0x06, 0x01, 0x40, 0x80], fake::H264_SLICE])
+			.await;
+		held_past_keyframe_timeout(&clock, &mut pull).await;
+	}
+
+	/// Run a pull holding a keyframe for sender reports past its 2 s keyframe timeout, asserting
+	/// only the inactivity timeout ends it.
+	async fn held_past_keyframe_timeout(
+		clock: &kio::clock::Installed,
+		pull: &mut tokio::task::JoinHandle<Result<End>>,
+	) {
 		let err = within("the pull", async {
 			for second in 0..20 {
 				// Driver turns, so the pull reads what was sent and reaches its timed read: on
@@ -1633,7 +1690,7 @@ mod tests {
 				}
 				if pull.is_finished() {
 					assert!(second >= 10, "ended after {second} s, before the inactivity timeout");
-					return (&mut pull).await.unwrap().unwrap_err();
+					return pull.await.unwrap().unwrap_err();
 				}
 				clock.advance(Duration::from_secs(1));
 			}
@@ -2515,6 +2572,7 @@ mod tests {
 				wait: REPORT_INTERVAL,
 				since: None,
 				held: Vec::new(),
+				keyframes: Default::default(),
 				bytes: 0,
 			})),
 		};
