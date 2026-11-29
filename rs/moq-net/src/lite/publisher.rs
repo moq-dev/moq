@@ -17217,7 +17217,7 @@ mod tests {
 		let version = Version::Lite07;
 		let groups = ScriptedSession::new(Vec::new()).with_groups();
 		let publisher = Publisher::new(PublisherConfig {
-			estimate: kio::Producer::default().weak(),
+			estimate: kio::Producer::default().uncounted(),
 			runtime: crate::time::sim(),
 			session: crate::driver::Transport::new(groups.clone()),
 			origin: origin.consume(),

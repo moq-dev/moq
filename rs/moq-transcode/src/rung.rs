@@ -1718,9 +1718,7 @@ mod tests {
 			.expect("the drain finishes once the viewer leaves")
 			.unwrap()
 			.unwrap();
-		let withdrawn = async {
-			while asked.wanted_changed().await.is_some() {}
-		};
+		let withdrawn = async { while asked.wanted_changed().await.is_some() {} };
 		kio::clock::timeout(wait, withdrawn)
 			.await
 			.expect("the source's fill is withdrawn");

@@ -66,8 +66,8 @@ import { Probe } from "./probe.ts";
 import {
 	type Applied,
 	type Edge,
-	encodeSubscribeResponse,
 	ExactRanges,
+	encodeSubscribeResponse,
 	groupPolicy,
 	LiveRanges,
 	legacyStart,

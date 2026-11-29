@@ -966,7 +966,9 @@ impl Prefs {
 		self.joining = self.joining.wrapping_add_signed(by * isize::from(open));
 		let exact = range.exact_bounded(placed.is_some());
 		self.inexact = self.inexact.wrapping_add_signed(by * isize::from(!exact));
-		self.named = self.named.wrapping_add_signed(by * isize::from(exact && !range.is_empty()));
+		self.named = self
+			.named
+			.wrapping_add_signed(by * isize::from(exact && !range.is_empty()));
 		let policy = range.policy();
 		let (_, count) = self.policies.entry(policy.rank()).or_insert((policy, 0));
 		*count = count.wrapping_add_signed(by);
@@ -1418,10 +1420,7 @@ mod tests {
 		let range = |rng: &mut rand::rngs::StdRng| {
 			let start = match rng.random_range(0..4) {
 				0 => Start::Oldest,
-				1 => Start::Live {
-					min: None,
-					max: None,
-				},
+				1 => Start::Live { min: None, max: None },
 				_ => Start::Time(rng.random_range(0..8)),
 			};
 			let end = match rng.random_range(0..5) {
