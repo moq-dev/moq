@@ -15,7 +15,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit):
 Changes:
 
 1. **`@moq/obs` (`js/obs/src/obs.ts`):**
-   - Change `Config.video` and `Config.audio` bitrate from kbps to **bps** and rename the field (e.g. `bitrateBps`, or a typed bitrate object) so callers still passing kbps fail at compile time instead of silently publishing at 1/1000 of the intended rate.
+   - Change `Config.video` and `Config.audio` bitrate from kbps to **bps** under a renamed field (e.g. `bitrateBps`, or a typed bitrate object), declare `bitrate?: never` on the TS config types, and reject a legacy `bitrate` property at runtime before modifying the OBS profile so neither typed variables nor JS callers silently publish at the profile's old bitrate.
    - Type `Stats.bitrate` as optional `bitrate?: number`, and remove `public static Obs.make` from the public class surface.
 2. **`@moq/room` (`js/room/src/`):**
    - Namespace the 21 low-level metadata and path exports instead of dumping them at package root.
