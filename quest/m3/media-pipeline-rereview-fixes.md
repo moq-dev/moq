@@ -45,13 +45,14 @@ The fixing PR lists each culprit under `## Caused by`.
   `rendition.rs:2234` drops untimed groups too. On a 2 s grid an edge that misses the group at
   2.0 s lists segment 1 as one group while a complete edge lists two at the same URL, so caches
   serve different bytes under one URL. Read groups through `poll_next_item`, and on an ordered gap
-  verdict or a skipped untimed group, use the grid's placement rules to mark every segment the
-  missing group could belong to not whole (an off-grid group before a line can belong to the next
-  segment when its successor starts past it), so only segments whose full membership is proven
-  are listed. Timed group keys are timestamps, so
+  verdict or a skipped untimed group, mark not whole every segment the missing group could change:
+  each segment it could itself belong to (an off-grid group before a line can belong to the next
+  segment when its successor starts past it), and each segment holding a group still pending
+  placement at the gap, since the missing group may have been that group's true successor
+  (`rs/moq-hls/src/export/grid.rs:307`). Only segments whose full membership is proven are listed. Timed group keys are timestamps, so
   unused values between two keys are not loss: never infer a gap from key arithmetic. Test one
-  dropped group, one normal timestamp jump, and a lost group that starts before a line and belongs
-  to the segment after it. Caused by
+  dropped group, one normal timestamp jump, a lost group that starts before a line and belongs
+  to the segment after it, and a lost group that was a pending predecessor's true successor. Caused by
   [moq-dev/moq#9700](https://github.com/moq-dev/moq/pull/9700) (found by reviewer).
 - **A publisher clock can panic playlist rendering.** `Clock::wall_clock` bounds a segment start
   only by `Wall`'s range (`rs/hang/src/catalog/clock.rs:95`), so a catalog wall near the end of
