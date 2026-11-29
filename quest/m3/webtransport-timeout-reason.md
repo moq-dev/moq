@@ -7,6 +7,8 @@ reports `IdleTimeout`, as it does over raw QUIC, instead of a normal close.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Found by the retroactive review of [moq-dev/moq#9698](https://github.com/moq-dev/moq/pull/9698).
 The fixing PR lists it under `## Caused by` and adds a test that expires the keep-alive on a
 WebTransport session and checks the reported reason.

@@ -11,6 +11,8 @@ the paused clock.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 The fixing PR lists each culprit under `## Caused by`.
 
 - **Matroska audio jumps forward after a gap.** With neither `BlockDuration` nor

@@ -46,9 +46,12 @@ retry on `Node`, cleared by a fresh listing `Added` or a route event. A second
 failure while the track stays listed leaves the node waiting until the listing or
 route changes: a track that fails twice in a row without being re-announced is
 broken at its publisher, and retrying it would need a timer loop this crate
-avoids. Test that a valid snapshot after `fail_traffic` on the same track
+avoids. Decided 2026-11-29 (maintainer, /quest-run): the spent retry also clears when the aggregate
+accepts a newer valid snapshot from that node, so only consecutive failures with
+no progress between them are limited to one retry. Test that a valid snapshot after `fail_traffic` on the same track
 advances the aggregate, and that a second failure waits until the track is
-listed again and then advances
+listed again and then advances, and that a failure after a retry recovered and
+a newer snapshot was accepted retries again
 (found re-reviewing [moq-dev/moq#9723](https://github.com/moq-dev/moq/pull/9723)).
 
 Public API: none beyond the loud refusal of zero values. Wire: none.

@@ -19,7 +19,10 @@ earlier trigger instead (found re-reviewing
 standby reported and the active route has not delivered counts as lag from
 when the standby reported it, so it triggers once the budget elapses even if
 the track then goes quiet, rather than waiting for a later frame's
-timestamp to widen the gap.
+timestamp to widen the gap. Decided 2026-11-29 (maintainer, /quest-run): only a frame the active reader
+still owes ages: one the active route gives up as stale while it keeps
+delivering newer groups on time clears its evidence. Test a stale drop
+followed by timely delivery that triggers no handover.
 
 ## Plan
 

@@ -41,8 +41,9 @@ Recommended:
   nothing in flight has no loss-detection deadline, so its NAT mapping or
   idle deadline would lapse before the primary fails: give each backup a
   bounded keep-alive (a `PING` under half of min(idle timeout, NAT
-  timeout)) to keep its NAT mapping, and no other timer. As in RFC 9000's
-  idle timer, only a packet received on the path resets its idle deadline,
+  timeout)) to keep its NAT mapping, and no other timer. As a per-path policy
+  for abandoning an unanswered backup, only a packet received on the path
+  resets its idle deadline,
   so a backup whose PINGs go unanswered is still abandoned (found re-reviewing [moq-dev/moq#9736](https://github.com/moq-dev/moq/pull/9736)).
 - Bound what a peer can make this end hold by the local maximum path count:
   paths, connection IDs per path, and per-path recovery state all scale with

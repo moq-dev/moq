@@ -10,6 +10,8 @@ and decoder init and reset.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Found by the retroactive review of PRs merged under quest v0.27.0 to v0.29.0. None misbehaves on
 today's compiler, but each is undefined behavior behind a safe API that decodes network packets,
 so the optimizer may break it at any time. The fixing PR lists each culprit under

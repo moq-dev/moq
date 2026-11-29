@@ -10,6 +10,8 @@ when a key can come back. No public API or wire change.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Found by the retroactive reviews of PRs merged under quest `v0.27.0` to
 `v0.29.0` ([moq-dev/moq#9917](https://github.com/moq-dev/moq/pull/9917)), each verified
 against main at `c77db46fb6`. The fixing PR lists every originating PR below

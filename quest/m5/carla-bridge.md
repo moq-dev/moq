@@ -53,8 +53,12 @@ probe opens the camera's own backend with a CPU picture.
   encoder before dropping it. A backend may also hold a submitted frame
   until a later submission, so when capture pauses with a subscriber still
   connected, flush the in-flight frames at that idle boundary without
-  dropping the encoder, signalled by the sim's tick stopping rather than a
-  timer; test a pause after a few submissions publishes them all.
+  dropping the encoder. Decided 2026-11-29 (maintainer, /quest-run): the boundary is a per-source
+  pause or detach event the sim sends after that camera's final frame
+  submission, not the world tick stopping, since another camera or a driver
+  can keep the shared world ticking (`demo/carla/bridge/src/stream.rs:181`,
+  `demo/carla/sim/moq_carla_sim/world.py:757`); test that a detached
+  camera's tail publishes while the world keeps ticking.
 - Codec (H.264 and H.265): the probe's SPS/PPS filter becomes codec-generic.
   - The worker names each rendition's codec in its request, and
     `Event::Config` echoes it.

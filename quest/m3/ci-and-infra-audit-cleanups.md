@@ -12,6 +12,8 @@ Small infra and CI loose ends surfaced by the 2026-11-28 audit and the retroacti
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ batch these four non-blocking infra/CI cleanups in `m3`.
 
 Caused by [moq-dev/moq#9519](https://github.com/moq-dev/moq/pull/9519), [moq-dev/moq#9520](https://github.com/moq-dev/moq/pull/9520), [moq-dev/moq#9625](https://github.com/moq-dev/moq/pull/9625), [moq-dev/moq#9632](https://github.com/moq-dev/moq/pull/9632), [moq-dev/moq#9555](https://github.com/moq-dev/moq/pull/9555), [moq-dev/moq#9755](https://github.com/moq-dev/moq/pull/9755), and [moq-dev/moq#9517](https://github.com/moq-dev/moq/pull/9517).

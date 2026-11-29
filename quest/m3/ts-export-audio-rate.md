@@ -8,6 +8,8 @@ first output drops no frame that an export given the rate from the start would k
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 [moq-dev/moq#9636](https://github.com/moq-dev/moq/pull/9636) sends audio ahead in a padded
 multiplex as far as its decoder buffer fills at the multiplex rate (`audio_reach` in
 `rs/moq-mux/src/container/ts/export.rs`), within half the delay. A rate learned mid-stream grows

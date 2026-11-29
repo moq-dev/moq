@@ -12,6 +12,8 @@ and non-nested where both apply. No public API or wire change.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Found by the retroactive reviews of PRs merged under quest `v0.27.0` to
 `v0.29.0` ([moq-dev/moq#9917](https://github.com/moq-dev/moq/pull/9917)), each verified
 against main at `c77db46fb6`. The fixing PR lists every originating PR below
@@ -84,7 +86,13 @@ reviewer)`, and adds one regression test per bug.
    (`Subscriber::lowest_owed`) and the serving copy's bound
    (`record.skipped.lowest()`), so a single-copy reader is covered too; test a
    single-copy reader whose skipped group no copy caches being refetched
-   after the budget widens.
+   after the budget widens. Decided 2026-11-29 (maintainer, /quest-run): bound the retained skip
+   proof so a narrow reader skipping sparse keys on a long-lived track with
+   no max age cannot grow it for the subscription's life or pin the delivery
+   fold (`rs/moq-net/src/model/track.rs:12726`): retire the oldest runs past
+   the bound, and treat a retired span as unknown rather than delivered, so a
+   later widening re-asks upstream for it. Test a reader past the bound
+   widening over a retired span.
    Caused by [moq-dev/moq#9750](https://github.com/moq-dev/moq/pull/9750) (found by reviewer)
 
 Public API: none. Wire: none.

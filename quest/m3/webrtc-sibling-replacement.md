@@ -26,7 +26,11 @@ timestamp past the playhead (found re-reviewing
 [moq-dev/moq#9850](https://github.com/moq-dev/moq/pull/9850)). Timestamps belong to the
 broadcast's timeline, so compute that offset once per replacement broadcast from the first line
 to hand over and apply it to every line following that broadcast, keeping the audio and video
-separation the new publisher gave them.
+separation the new publisher gave them. Decided 2026-11-29 (maintainer, /quest-run): choose that shared offset against every
+affected line's cutover playhead: the largest playhead plus one frame, less each line's first
+replacement timestamp, taken over the lines, so each line's first replacement frame advances it
+while the A/V separation holds. Test audio switching first while the old video line has already
+played past where its first replacement keyframe would land.
 
 Tests, beside the existing "moved to a sibling broadcast" case and with the catalog unchanged: an
 overlapping takeover, a disappear-then-return, a replacement whose first keyframe starts below

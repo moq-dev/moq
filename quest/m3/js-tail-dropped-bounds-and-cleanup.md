@@ -6,6 +6,8 @@ In `@moq/net`, `Tail.#dropped` retains drop ranges covering live/owed spans inst
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ track both non-breaking JS subscriber fixes in `m3`.
 
 Caused by [moq-dev/moq#9740](https://github.com/moq-dev/moq/pull/9740) (5 rounds, 3 decisions taken while away, including an unfiled Follow-up for leaked `runGroup` streams).
@@ -28,9 +30,9 @@ Added 2026-11-29 by the retroactive reviews of PRs merged under quest `v0.27.0` 
    - Caused by [moq-dev/moq#9740](https://github.com/moq-dev/moq/pull/9740) (found by reviewer).
 5. **A code-less Firefox reset bypasses the drop's verdict (`js/net/src/lite/subscriber.ts:3752-3753`):**
    - On a live subscription, `runGroup` aborts the producer with Firefox's bare `TypeError` at once, and the later `SUBSCRIBE_DROP` cannot replace it (`js/net/src/track.ts:2143`); a bare error is `Retry.Never` (`js/net/src/error.ts:452`), so `Recover.#excuses` (`js/net/src/resume.ts:3102-3105`) never reaches `OLD` recovery for a wider reader. The fill path already waits for the drop (`subscriber.ts:2286-2290`, `:3658-3660`).
-   - On lite-07, when the error is neither a `StreamError` nor a `SessionError`, hold the abort on that subscription's reading entry until a drop names the key (abort with its cause) or the subscription closes (abort with the kept error), keyed per subscription so another stream delivering the same group stays usable. Hold only when the stream reset before its GROUP header arrived: a reset after the header accounts for the group, so the publisher sends no drop for it, and that path aborts at once with the kept error rather than waiting for the subscription to close.
+   - On lite-07, when the error is neither a `StreamError` nor a `SessionError`, hold the abort on that subscription's reading entry until a drop names the key (abort with its cause) or the subscription closes (abort with the kept error), keyed per subscription so another stream delivering the same group stays usable. Decided 2026-11-29 (maintainer, /quest-run): the hold covers a reset after the GROUP header too: over WebTransport the publisher still sends `SUBSCRIBE_DROP(OLD)` for a group whose header it sent (`drafts/draft-lcurley-moq-lite.md:300`), so the post-header reset also waits for that verdict or the subscription closing (Sol's review finding, fixed as it recommended).
    - Caused by [moq-dev/moq#9743](https://github.com/moq-dev/moq/pull/9743) and [moq-dev/moq#9768](https://github.com/moq-dev/moq/pull/9768) (found by reviewer).
 
-Tests: JS unit tests in `js/net` covering >4096 drops with a live older span, verifying `stream.stop` is called on a final drop without a browser reset, and one regression test each for items 3 to 5 (an `OLD` drop with a lost reset, a final drop overtaking its header, a code-less reset followed by an `OLD` drop, and a code-less reset after the header with no drop, whose readers end at once).
+Tests: JS unit tests in `js/net` covering >4096 drops with a live older span, verifying `stream.stop` is called on a final drop without a browser reset, and one regression test each for items 3 to 5 (an `OLD` drop with a lost reset, a final drop overtaking its header, a code-less reset followed by an `OLD` drop, and a decoded GROUP header followed by a code-less reset and then an `OLD` drop, which a wider reader recovers).
 
 Public API: none. Wire: none.

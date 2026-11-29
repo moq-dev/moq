@@ -7,6 +7,8 @@ release artifact that links `moq-opus` carries its BSD notice (`rs/moq-opus/LICE
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Found by the retroactive review of PRs merged under quest v0.27.0 to v0.29.0. Both are release
 configuration the cut needs; the fixing PR lists each culprit under `## Caused by`.
 
@@ -30,5 +32,10 @@ configuration the cut needs; the fixing PR lists each culprit under `## Caused b
   `sh/rs/package-windows.sh`), the Python wheels, and the Kotlin and npm binding artifacts with
   `cargo tree -i moq-opus` too. Caused by
   [moq-dev/moq#9578](https://github.com/moq-dev/moq/pull/9578) (found by reviewer).
+
+Decided 2026-11-29 (maintainer, /quest-run): moq-opus stays BSD-3-Clause and ships its notice (rejected:
+relicensing it to MIT/Apache). A c2rust translation is a derivative of libopus, so relicensing
+needs a clean-room rewrite or the copyright holders' consent; BSD-3-Clause is permissive and
+compatible with the workspace's MIT/Apache licenses.
 
 Public API: none. Wire: none.

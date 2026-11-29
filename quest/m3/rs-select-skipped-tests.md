@@ -9,6 +9,8 @@ tests compiled away. `sh/rs/select.test.py` covers both.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Found by the retroactive review of PRs merged under quest v0.27.0 to v0.29.0. It sits in m3, not m0: Nightly's `just gate` runs the full suite, so a skipped test still surfaces within a day. The fixing PR
 lists each culprit under `## Caused by` and adds a `select.test.py` case per bug.
 

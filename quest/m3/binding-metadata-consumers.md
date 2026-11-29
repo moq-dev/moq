@@ -8,6 +8,8 @@ later groups' headers while one group stalls.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Found by the retroactive review of [moq-dev/moq#9793](https://github.com/moq-dev/moq/pull/9793).
 The fixing PR lists it under `## Caused by` and adds a test per bug.
 

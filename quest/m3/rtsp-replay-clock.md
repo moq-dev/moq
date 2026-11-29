@@ -9,6 +9,8 @@ pull.
 
 ## Plan
 
+Decided 2026-11-29 (maintainer, /quest-run): ✅ keep the re-review findings this quest tracks (rejected: drop them).
+
 Found by the retroactive review of [moq-dev/moq#9633](https://github.com/moq-dev/moq/pull/9633),
 which moved RTSP ingest onto `Timebase::shift`. The fixing PR lists it under `## Caused by` and
 adds a test per bug (a camera with RTP-Info but no sender report, a replayed keyframe with a
