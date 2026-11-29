@@ -47,28 +47,27 @@ test("tag runs reach their publishers without workflow_run", async () => {
 	expect(Object.keys(winget.on)).toEqual(["workflow_dispatch"]);
 	expect(winget.jobs.publish.environment).toBe("${{ github.ref_type == 'tag' && 'publish' || '' }}");
 
-	// Kotlin publishes monthly: the tag coordinator only packages it. The daily
-	// schedule dispatches the newest tag's bindings on the 1st and the wrapper on
-	// `release` or a published tag, each a ref the `publish` Environment admits.
+	// Kotlin publishes monthly: the tag coordinator only packages it. The
+	// schedule dispatches the newest tag, a ref the `publish` Environment admits,
+	// and that run publishes the bindings and then calls the wrapper.
 	const shared = await read("release-shared-ffi");
 	expect(shared.jobs["kotlin-lib"]).toBeUndefined();
 	expect(shared.jobs.kotlin.with).toEqual({ "reuse-native": true });
 	const ffi = await read("release-kt-ffi");
 	expect(ffi.jobs.package.environment).toBe("${{ inputs.publish && github.ref_type == 'tag' && 'publish' || '' }}");
+	expect(ffi.jobs.wrapper.uses).toBe("./.github/workflows/release-kt-lib.yml");
+	expect(ffi.jobs.wrapper.needs).toEqual(["package"]);
+	expect(ffi.jobs.wrapper.if).toBe("inputs.publish && github.ref_type == 'tag'");
+	expect(ffi.jobs.wrapper.with).toEqual({ "dry-run": false });
 	const monthly = await read("release-kt");
 	expect(Object.keys(monthly.on).sort()).toEqual(["schedule", "workflow_dispatch"]);
-	const runs = (monthly.jobs.dispatch.steps ?? []).map((step) => (step as { run?: string }).run ?? "").join("\n");
+	const runs = (monthly.jobs.dispatch.steps ?? []).map((step) => (step as { run?: string }).run ?? "");
 	expect(runs).toContain('gh workflow run release-kt-ffi.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"');
-	expect(runs).toContain('gh workflow run release-kt-lib.yml --repo "$GITHUB_REPOSITORY" --ref "$ref"');
-	expect(runs).toContain("ref=release");
-	// Every call is a dry-run: a call inherits its caller's event, which can be
-	// a Nightly dispatched on a tag, so only a push or a dispatch on `release` or
-	// a `moq-ffi-v*` tag publishes.
 	const kt = await read("release-kt-lib");
 	expect(kt.on.workflow_run).toBeUndefined();
-	expect(kt.jobs.publish.if).not.toContain("toJSON");
-	expect(kt.jobs.publish.if).toContain("github.ref == 'refs/heads/release'");
-	expect(kt.jobs.publish.if).toContain("startsWith(github.ref, 'refs/tags/moq-ffi-v')");
+	// The call inherits its caller's event, which can be a Nightly dispatched
+	// on the tag; its non-dry input, not the event, lets it publish.
+	expect(kt.jobs.publish.if).toContain("toJSON(inputs.dry-run) == 'false'");
 });
 
 test("release dispatches name a release ref", async () => {

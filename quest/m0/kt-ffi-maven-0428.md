@@ -25,21 +25,26 @@ classifiers would not lower the total.
 
 Decided 2026-11-28 (maintainer): ✅ publish Kotlin once a month (rejected:
 only on minor bumps; every tag, after Sonatype raises the limit). Each tag's
-Release FFI run packages Kotlin without publishing it. `release-kt.yml` runs
-daily. On the 1st, it dispatches `release-kt-ffi.yml` on the newest
-`moq-ffi-v*` tag unless Maven Central has it, and that run publishes the
-bindings. Every day, it dispatches `release-kt-lib.yml` when the
-`dev.moq:moq` wrapper's `moq.version` is missing: on `release` while the
-newest tag's bindings are published, else on the newest tag whose bindings
-are. So a wrapper bump that needs new bindings ships the day after they sync,
-including after a retried upload. The wrapper keeps its own push trigger on
-`release`: it is 0.3 MB, versioned by hand, and publishes there only against
-bindings already on Central.
+Release FFI run packages Kotlin without publishing it. On the 1st,
+`release-kt.yml` dispatches `release-kt-ffi.yml` on the newest `moq-ffi-v*`
+tag unless Maven Central has it. That run publishes the bindings and then
+calls `release-kt-lib.yml` for the tag's `dev.moq:moq` wrapper, and fails,
+with an alert, if either half does; a manual dispatch of `release-kt.yml`
+retries it. The wrapper keeps its own push trigger on `release`: it is 0.3 MB,
+versioned by hand, and publishes there only against bindings already on
+Central.
+
+Decided 2026-11-28 (maintainer): ✅ keep the monthly run to one bindings
+publish followed by its tag's wrapper, with manual recovery (rejected: a daily
+check that publishes whatever wrapper is missing, from `release` or an older
+published tag, whose fallbacks could skip an eligible wrapper or publish stale
+source under a pending version).
 
 Tags take the new workflows when the cut merges `main` into `release`. Until
 then, `release`'s per-tag publish keeps running and is refused once a month's
 budget is spent, while the monthly run publishes the newest tag with that
-tag's own `release-kt-ffi.yml`.
+tag's own `release-kt-ffi.yml`, which does not call the wrapper: dispatch
+`release-kt-lib.yml` on `release` after it.
 
 The cut grows the release: `main`'s Kotlin package is 91.4 MB (Nightly run
 46184281161's `kotlin-package`), about 13% from unwinding, which
@@ -60,21 +65,20 @@ Shrinking does not close that gap without a throughput cost (measured on
 | `panic = "abort"` | -13% | a caught panic aborts the host app |
 | xz-compressed JVM natives | -30%, JVM only | a custom loader |
 
-[ffi-size](/quest/m3/ffi-size.md) holds the reductions that keep throughput,
-about 12 MB a release together.
+Decided 2026-11-28 (maintainer): ✅ land
+[ffi-size](/quest/m2/ffi-size.md)'s reductions, which keep throughput, before
+the cut, and ask Sonatype for a higher limit, since even all three leave a
+release at about 79 MB (rejected: dropping the x86_64 Android ABI, which costs
+emulators and x86 Chromebooks the binding).
 
 An agent deletes this quest once Usage Center shows room for the cut's Kotlin
 release in the month it lands, under every limit.
 
 ## Waiting
 
-- Maintainer: after the `0.22.0` cut, one Kotlin release is 91.4 MB, above Maven Central's default 78 MB a month, so the monthly run would be refused every month. How should it fit? Unwinding, turned on in https://github.com/moq-dev/moq/pull/5447 to contain panics, is about 13% of it; the reductions in `quest/m3/ffi-size.md` that keep throughput save about 12 MB together, still about 80 MB, and one of them drops `moq-transport` from the bindings.
-  - Ask Sonatype for a higher limit (Recommended) - the only option with headroom for growth, and it costs no platform, throughput, or panic safety; the request below is ready to send
-  - Drop the x86_64 Android ABI and move `ffi-size` to `m0` - about 72 MB with the stripping and dependency reductions landed before the cut, but emulators and x86 Chromebooks lose the binding
-  - Drop the x86_64 Android ABI alone - saves 13.4 MB, to 78.0 MB, exactly at the limit with no room for growth
-- Maintainer (action): deferred by the maintainer on 2026-11-28 in favor of reducing usage; take it if they pick the higher limit above. Ask Sonatype to raise the Maven Central monthly publishing limits for namespace `dev.moq` (organization `moq`), since only the namespace owner can file it. Email central-support@sonatype.com with: the namespace and organization; that `dev.moq:moq-ffi` is the open-source Kotlin/Android binding of https://github.com/moq-dev/moq; that each release carries seven native libraries (three Android ABIs, Linux x86_64 and aarch64, macOS aarch64, Windows x86_64), about 91 MB from the next release on; that it now publishes once a month; and that 0.4.28 was refused on 2026-11-23 (deployment `f468fe76-8106-4203-9c19-d06aa8ec71e3`). Done when Sonatype confirms and https://central.sonatype.com/publishing/usage?org=moq&namespace=dev.moq shows the raised limits.
+- Maintainer (action): needed before the `0.22.0` cut, since even with `ffi-size`'s reductions a Kotlin release is about 79 MB, over the 78 MB default. Ask Sonatype to raise the Maven Central monthly publishing limits for namespace `dev.moq` (organization `moq`), since only the namespace owner can file it. Email central-support@sonatype.com with: the namespace and organization; that `dev.moq:moq-ffi` is the open-source Kotlin/Android binding of https://github.com/moq-dev/moq; that each release carries seven native libraries (three Android ABIs, Linux x86_64 and aarch64, macOS aarch64, Windows x86_64), about 91 MB from the next release on; that it now publishes once a month; and that 0.4.28 was refused on 2026-11-23 (deployment `f468fe76-8106-4203-9c19-d06aa8ec71e3`). Done when Sonatype confirms and https://central.sonatype.com/publishing/usage?org=moq&namespace=dev.moq shows the raised limits.
 - Maintainer (action): deferred by the maintainer on 2026-11-28 until the usage resets on 2026-12-01; publishing uses the `publish` Environment's credentials, which only protected refs reach. Skip it if `release-kt.yml` is on `main` by then and its December 1st run published the newest `moq-ffi` tag to Maven Central, which supersedes 0.4.28 for every consumer, since the wrapper floats on a version range. Otherwise republish `dev.moq:moq-ffi` 0.4.28: first check https://central.sonatype.com/publishing/usage?org=moq&namespace=dev.moq shows at least 75 MB and one release left this month, and drop deployment `f468fe76-8106-4203-9c19-d06aa8ec71e3` at https://central.sonatype.com/publishing/deployments if it is still listed as failed. Then run `gh workflow run release-kt-ffi.yml --repo moq-dev/moq --ref moq-ffi-v0.4.28`, follow the run with `gh run watch --repo moq-dev/moq <run-id>`, and check `curl -sI https://repo1.maven.org/maven2/dev/moq/moq-ffi/0.4.28/moq-ffi-0.4.28.pom` returns 200 (Central can take 30 minutes to sync).
 
 ## Related
 
-- [Shrink moq-ffi's native libraries](/quest/m3/ffi-size.md) - the size reductions that keep throughput
+- [Shrink moq-ffi's native libraries](/quest/m2/ffi-size.md) - the size reductions that keep throughput

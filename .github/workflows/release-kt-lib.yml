@@ -17,12 +17,11 @@ name: Release Kotlin lib
 # Those bindings come from this checkout, so a push is deferred while rs/moq-ffi
 # has changes since its release tag, or while that tag's moq-ffi is not on
 # Maven Central: the wrapper could call FFI API that no published moq-ffi has.
-# Kotlin bindings publish once a month on the 1st (release-kt.yml), which
-# checks daily and dispatches this on `release` (or on the newest tag whose
-# bindings are published, while `release` waits on newer ones) whenever that
-# ref's `moq.version` is missing, so a bump that waited for them ships the day
-# after. A wrapper bump against bindings already on Maven Central still
-# publishes on its push: it is about 0.3 MB.
+# Kotlin publishes once a month (release-kt.yml): release-kt-ffi.yml calls this
+# right after it publishes a tag's bindings, or finds them published, and it
+# publishes the wrapper from that tag's commit. A deferred bump ships with the
+# first monthly tag that carries it, or sooner by dispatching this on
+# `release` once its bindings are on Maven Central.
 
 on:
   push:
@@ -37,11 +36,12 @@ on:
       - "sh/gh/release.sh"
   # Manual trigger so a wrapper bump can be published once the bindings it
   # depends on land on Maven Central (the guard below skips otherwise). Only a
-  # dispatch on `release` or a `moq-ffi-v*` tag publishes.
+  # dispatch on `release` publishes.
   workflow_dispatch:
   # A called run inherits its caller's event, which can be a dispatch on
-  # `release`, so every call is a dry-run: the Release gate and Nightly only
-  # check that the wrapper would build and publish.
+  # `release`, so the caller says it is a dry-run rather than the event.
+  # release-kt-ffi.yml's call after it publishes on a `moq-ffi-v*` tag is the
+  # only non-dry call.
   workflow_call:
     inputs:
       dry-run:
@@ -82,12 +82,19 @@ jobs:
       - name: Resolve FFI version
         id: ffi
         run: |
-          VERSION=$(grep '^version' rs/moq-ffi/Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          if [[ "$GITHUB_REF" == refs/tags/moq-ffi-v* ]]; then
+            VERSION="${GITHUB_REF_NAME#moq-ffi-v}"
+          else
+            VERSION=$(grep '^version' rs/moq-ffi/Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      # Dry-runs check this too, so they show whether merging would publish.
+      # On an FFI tag release-kt-ffi.yml calls this only after its publish
+      # step succeeded, so the tag is published. PRs run it too, so the
+      # dry-run shows whether merging would publish.
       - name: Check for unreleased FFI changes
         id: ffi-diff
+        if: "!startsWith(github.ref, 'refs/tags/moq-ffi-v')"
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
         run: just gh release ffi-unreleased "$FFI_VERSION"
@@ -102,7 +109,7 @@ jobs:
       # wrapper's POM range resolves to an older moq-ffi without them.
       - name: Check bindings publication
         id: bindings
-        if: steps.wrapper.outputs.exists != 'true' && steps.ffi-diff.outputs.unreleased != 'true'
+        if: "!startsWith(github.ref, 'refs/tags/moq-ffi-v') && steps.wrapper.outputs.exists != 'true' && steps.ffi-diff.outputs.unreleased != 'true'"
         env:
           FFI_VERSION: ${{ steps.ffi.outputs.version }}
         run: just gh release maven-exists dev.moq moq-ffi "$FFI_VERSION"
@@ -121,26 +128,28 @@ jobs:
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
           elif [[ "$FFI_UNRELEASED" == "true" ]]; then
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
-          elif [[ "$BINDINGS_EXISTS" == "true" ]]; then
+          elif [[ "$GITHUB_REF" == refs/tags/moq-ffi-v* || "$BINDINGS_EXISTS" == "true" ]]; then
             echo "dev.moq:moq:${VERSION} not published yet; moq-ffi ${FFI_VERSION} available; will publish."
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::dev.moq:moq-ffi:${FFI_VERSION} is not on Maven Central yet; skipping wrapper publish; release-kt.yml dispatches this again the day after they publish."
+            echo "::warning::dev.moq:moq-ffi:${FFI_VERSION} is not on Maven Central yet; skipping wrapper publish until it lands (then re-run this workflow)."
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
           fi
 
   publish:
     name: Publish wrapper
     needs: [check-version]
-    # PRs and calls always run (dry-run). Pushes publish only when the version
-    # is new and its bindings are published, as does a dispatch, but only on
-    # `release` or a `moq-ffi-v*` tag (release-kt.yml's fallback while
-    # `release` waits on unpublished bindings).
+    # PRs and nightly always run (dry-run). Pushes publish only when the version
+    # is new, as does release-kt-ffi.yml's non-dry call under the dispatch it
+    # inherits on a `moq-ffi-v*` tag. toJSON tells
+    # that call's `false` from a direct dispatch's null, which `== false`
+    # equates: a direct dispatch publishes only on `release`, whose
+    # check-version verifies the bindings rather than trusting a tag.
     if: >-
       github.event_name == 'pull_request' || inputs.dry-run ||
       (needs.check-version.outputs.should_publish == 'true' &&
        (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/release' ||
-        startsWith(github.ref, 'refs/tags/moq-ffi-v')))
+        toJSON(inputs.dry-run) == 'false'))
     # Only publishing runs share the serialized group. GitHub keeps a single
     # pending run per group and drops the older one, so a PR or a no-op push
     # sharing it silently cancelled a queued release. Scoped to this job so runs

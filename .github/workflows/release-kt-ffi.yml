@@ -2,9 +2,11 @@ name: Release Kotlin FFI
 
 # Packages the `dev.moq:moq-ffi` artifact (UniFFI bindings + native libs) on
 # every `moq-ffi-v*` tag, and publishes it only when dispatched on one. Maven
-# Central's monthly limits fit about one 74 MB release a month, so
-# release-kt.yml dispatches the newest tag monthly; its version still tracks
-# the crate. The ergonomic `dev.moq:moq` wrapper follows from release-kt-lib.yml.
+# Central's monthly limits fit at most one release a month, so release-kt.yml
+# dispatches the newest tag monthly; its version still tracks the crate. Once
+# the bindings are on Maven Central, it publishes the tag's `dev.moq:moq`
+# wrapper through release-kt-lib.yml, so dispatching this on the tag again
+# retries whichever half failed.
 
 on:
   # The tag coordinator supplies shared default-feature artifacts. Manual
@@ -154,3 +156,14 @@ jobs:
         with:
           name: kotlin-package
           path: release-out/*
+
+  # Then the wrapper as of the same tag. Its own check publishes only a
+  # `moq.version` Maven Central lacks, so a tag that kept the last version is a
+  # no-op.
+  wrapper:
+    name: Publish wrapper
+    needs: [package]
+    if: inputs.publish && github.ref_type == 'tag'
+    uses: ./.github/workflows/release-kt-lib.yml
+    with:
+      dry-run: false

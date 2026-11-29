@@ -55,6 +55,12 @@ Rejected: `opt-level = "s"` or `"z"` (2.6x to 5.3x the CPU per MB at 1 MiB
 frames through the FFI), `panic = "abort"`, xz-compressed JVM libraries (a
 custom loader), and per-platform classifiers (Central counts every file).
 
+Even all three, about 12 MB together, leave a Kotlin release at about 79 MB,
+just over Maven Central's 78 MB monthly default, so the `0.22.0` cut still
+needs the higher limit [kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md)
+asks Sonatype for; these reductions buy headroom under it and a smaller
+download for every SDK.
+
 ## Waiting
 
 - Maintainer: may the bindings drop `moq-transport` support to save about 5% of each native library (1.18 MiB of 22 MiB of code, about 4.5 MB of a 91 MB Kotlin release)? Without it, a Kotlin, Swift, Python, Go, Dart, or C++ app could connect only to relays that speak `moq-lite`.
