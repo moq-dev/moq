@@ -35,19 +35,47 @@ gone; exiting` and `Relay::run` never returned, the same shape as before. 640
 more runs with the trace points below caught no stall, so which step waits is
 not yet seen.
 
-The trace points, kept local: in `Relay::run` (`rs/moq-relay/src/relay.rs`), a
-`tracing::warn!` before and after `cluster.close().await` and after
-`server.close().await` and `peers.close().await`; in `wait_all_draining`
-(`rs/moq-tokio/src/quic/driver/endpoint.rs`), one on each pending poll logging
-`recv_state.connections.senders.len()`, `recv_state.connections.draining.len()`,
-`pending_accepts`, and `recv_state.incoming.len()`. A normal run logs, for
-example, `senders=3 draining=2` once, then `server.close done` 10 ms later. The
-reproducer is kixel's (`quest/m1/fleet/load-flakes.md` there): 16 copies each of
-`approval::cloud` and `approval::self_rooted` (`--test integration --exact`) at
-once, 10 rounds, beside 40 busy loops, gated as one command; a stall is a
-revoked device's daemon not logging `waiting for \`kixel up\`` within 20 s.
-Catch one with the trace points, find the step and the connection it waits on,
-and fix that step.
+The earlier trace points (only aggregate counts: `senders`, `draining`,
+`pending_accepts`, `incoming`) cannot tell which connection is stuck or why,
+and 640 traced runs caught no stall (at ~0.2% per run, a few hundred clean runs
+prove nothing).
+
+Updated 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes and
+drain-exit audit): ✅ keep this quest in `m3` and replace aggregate-count-only
+tracing with automatic per-connection stall diagnostics and direct hypothesis
+testing (rejected: keeping count-only trace points).
+
+Diagnostic and fix plan:
+1. **Automatic stall watchdog and per-connection state dump:** instrument
+   `Relay::run` (`rs/moq-relay/src/relay.rs`) and `wait_all_draining`
+   (`rs/moq-tokio/src/quic/driver/endpoint.rs`) with a watchdog (e.g. after 5 s
+   in shutdown) that logs:
+   - Which `Relay::run` shutdown step is active (`cluster.close`,
+     `server.close` / `streams.shutdown` / `quic.shutdown`, `peers.close`,
+     `workers.shutdown`, `uring.shutdown`).
+   - For every non-drained connection in `senders`: its `ConnectionHandle`,
+     side (client/server), whether `ConnectionEvent::Close` was sent and
+     processed, its `moq-quic` state and `Timer::Close` (`3 * pto`) deadline,
+     and when its `ConnectionDriver` was last polled.
+   - A tokio task dump (`tokio::runtime::Handle::dump`, under `tokio_unstable`
+     in the repro run) to show where the stuck task is parked.
+2. **Test the dismissed hypotheses directly:**
+   - A `ConnectionDriver` that is still alive (not dropped) but never polled
+     again due to a missed wakeup or `Timer::Close` / `3 * pto` wait when the
+     peer stops echoing `CONNECTION_CLOSE` (`rs/moq-quic/src/connection/mod.rs:1789-1806`).
+   - `EndpointDriver` (`rs/moq-tokio/src/quic/driver/endpoint.rs:147-154`)
+     lacking `panic::isolate`, and the `Endpoint::poll_accept` -> `Incoming::accept`
+     handoff window before `pending_accepts` is incremented.
+3. **Verification standards:**
+   - Size any loaded-repro run budget to the observed ~0.2% failure rate (at
+     least ~1,500+ runs for 95% confidence, or capture via the automatic
+     watchdog), using kixel's reproducer (`quest/m1/fleet/load-flakes.md` there:
+     16 copies each of `approval::cloud` and `approval::self_rooted`, 10
+     rounds, beside 40 busy loops; stall = revoked daemon not logging
+     `waiting for \`kixel up\`` within 20 s).
+   - Write deterministic unit tests with mocked time (not 5 s real-socket
+     timeouts) and assert any handle-reuse invariant directly.
+   - Do not cap the whole shutdown with a timeout.
 
 Also unknown is whether the mesh replay's `hung` relays (twice, a relay
 still running 20 s after `drain deadline force-closed sessions; exiting`) were

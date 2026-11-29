@@ -174,14 +174,19 @@ allowed inside a value. Not reopened: AUTH_ERROR's retry codes (2026-11-14)
 and AUTH_OK's rate fields, which wait for lite-08
 ([rate grant](/quest/m5/rate-grant.md)).
 
+Decided 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes, superseding the earlier 2026-11-29 `lite-05/06` `FETCH` note below):
+- ✅ Added three core `moq-net` correctness quests to `m2`, gating [lite07-wire-invariants](/quest/m2/lite07-wire-invariants.md) and thus [lite07-finalize](/quest/m2/lite07-finalize.md): [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md) (keeping `create_group` with `handlers == 0` immediately returning `NotFound` and `append_group` skipping from `0`, absorbing deleted `quest/m1/created-first-group-relay-parity.md` and `quest/m1/relayed-refused-fill-gap.md`), [moq-net-proven-tail-and-idle](/quest/m2/moq-net-proven-tail-and-idle.md) (proven `TrackState::arrivals`, unified non-`07` wait timer, tail-level `joins_answered` / `is_complete`, and sound idle teardown, absorbing deleted `quest/m3/proven-copy-arrivals-never-fold.md`), and [moq-net-logical-track-skips](/quest/m2/moq-net-logical-track-skips.md) (bounded logical-track skip retention across route switches in Rust and JS) (rejected: parallel in `m2`; `m3`; breaking `create_group` API removal).
+- ✅ Expanded [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md) (still waiting on `lite07-finalize`) to drop `lite-05/06` frame timestamps completely (mapping wire sequence <-> unscaled group key and deleting Rust `Rekey`, `Info::legacy`, and deleted `quest/m3/js-rekey.md`) and drop all `lite-05/06` `FETCH` (client and server) as a planned compat break (deleting `quest/m3/lite06-fetch-as-subscribe.md`), while keeping full `moq-transport` (IETF) interop and the `lite-05/06` datagram bridge (rejected: keeping `Rekey`; keeping server-side `FetchServe`; keeping both `FETCH` halves).
+- ✅ Supersedes and closes seven open PRs once this plan merges: [moq-dev/moq#9784](https://github.com/moq-dev/moq/pull/9784), [moq-dev/moq#9945](https://github.com/moq-dev/moq/pull/9945), [moq-dev/moq#9762](https://github.com/moq-dev/moq/pull/9762), [moq-dev/moq#9764](https://github.com/moq-dev/moq/pull/9764), [moq-dev/moq#9943](https://github.com/moq-dev/moq/pull/9943), [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830), and [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) (keeping [moq-dev/moq#9935](https://github.com/moq-dev/moq/pull/9935) for IETF interop).
+
 Decided 2026-11-29 (maintainer, /quest-plan on legacy lite support): on
 lite-05/06, keep what released clients use and refuse the rest with
 `NOT_SUPPORTED` rather than emulate it (now a `rs/moq-net/AGENTS.md` rule).
 The cut waits on
-[refusing time-addressed subscriptions over a lite-05/06 copy](/quest/m2/lite06-refuse-anchors.md),
-so that emulation never ships; filling a group from a lite-05/06 upstream
-moves to a bounded SUBSCRIBE in
-[m3](/quest/m3/lite06-fetch-as-subscribe.md). The datagram bridge stays
+[simplifying lite-05/06](/quest/m2/lite06-refuse-anchors.md),
+so that emulation never ships (expanded above to also drop `lite-05/06`
+timestamps, `Rekey`, and all `lite-05/06` `FETCH`, deleting the earlier
+`m3` bounded-SUBSCRIBE `FETCH` quest). The datagram bridge stays
 (2026-11-01), since a released binding user relies on it and it is small. A
 lite-06 subscription surviving a GOAWAY handover is won't-fix: lite-07
 carries the instance that splice needs.
