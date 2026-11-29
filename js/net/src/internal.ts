@@ -966,6 +966,16 @@ export const hooks: {
 	 */
 	appendNext: (producer: Producer) => GroupProducer;
 	/**
+	 * Create group `key` with no frame yet, as a received GROUP header opens it: for tests that
+	 * write its frames themselves. Mirrors the Rust `create_empty`.
+	 */
+	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/**
+	 * Append a group at `start` with no frame yet, as a received GROUP header opens it: for tests
+	 * that write its frames themselves. Mirrors the Rust `append_empty`.
+	 */
+	appendEmpty: (producer: Producer, start: Timestamp) => GroupProducer;
+	/**
 	 * Forget every run a received copy holds as stale: a new upstream subscription opened, whose
 	 * terms are new, so those groups are unknown again. Mirrors the Rust `supersede_stale`.
 	 */
@@ -1299,6 +1309,12 @@ export const hooks: {
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
 	/**
+	 * Mark whether a lite-07 publisher's reader is a fetch, reading only named groups, which a
+	 * track's own fill handler answers past the live edge too. Mirrors the Rust
+	 * `Prefs::fetches`.
+	 */
+	fetches: (subscriber: Subscriber, fetches: boolean) => void;
+	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
 	 * up once none can supply them. Through a front, each route copy asks its own fill. A cache only
@@ -1469,6 +1485,11 @@ export const hooks: {
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.
 	 */
 	bindGroupTimed: (group: GroupProducer, track: Info) => void;
+	/**
+	 * Refuse a timed frame 0 off the group's key, for a group handed out empty to a writer that
+	 * stamps frame 0 itself (a fill's): every other path creates the group from frame 0.
+	 */
+	keyGroup: (group: GroupProducer) => void;
 	/** Bind the group to its immutable track codec. */
 	bindGroupCompression: (group: GroupProducer, compressed: boolean) => void;
 	/** Admit a received stored slice without recompressing it. */
@@ -1728,6 +1749,12 @@ export const hooks: {
 	appendNext: () => {
 		throw new Error("track.ts not loaded");
 	},
+	createEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
+	appendEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
 	producerLargest: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -1956,6 +1983,9 @@ export const hooks: {
 	parked: () => {
 		throw new Error("track.ts not loaded");
 	},
+	fetches: () => {
+		throw new Error("track.ts not loaded");
+	},
 	wholeGroups: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -2116,6 +2146,9 @@ export const hooks: {
 		throw new Error("group.ts not loaded");
 	},
 	bindGroupTimed: () => {
+		throw new Error("group.ts not loaded");
+	},
+	keyGroup: () => {
 		throw new Error("group.ts not loaded");
 	},
 	limitGroup: () => {

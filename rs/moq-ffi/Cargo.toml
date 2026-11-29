@@ -47,9 +47,6 @@ moq-tokio = { workspace = true }
 # the wrappers still link GPU-less and start driverless. MediaCodec needs API 26,
 # the Android floor every build here targets.
 moq-video = { workspace = true, features = ["mediacodec", "nvidia", "vaapi"] }
-# Blocking on `encode::Sink` from the synchronous producer exports; see
-# `video::block_on` for why not a tokio helper.
-pollster = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
@@ -72,6 +69,8 @@ moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test
 # The video tests encode with OpenH264, the one encoder a GPU-less host has, so
 # they turn it on without the `openh264` feature.
 moq-video = { path = "../moq-video", features = ["openh264"] }
+# Blocks on a call from a plain foreign thread, as a host without an executor does.
+pollster = { workspace = true }
 # Runs the key log tests with `SSLKEYLOGFILE` set or unset, in a child process.
 test-env = { path = "../test-env" }
 tokio = { workspace = true, features = ["test-util"] }

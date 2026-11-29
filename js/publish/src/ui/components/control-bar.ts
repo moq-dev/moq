@@ -1,6 +1,6 @@
 import type { Effect } from "@moq/signals";
-import * as DOM from "@moq/signals/dom";
 import { fullscreenButton, settingsButton } from "@moq/ui";
+import * as DOM from "@moq/ui/dom";
 import type MoqPublish from "../../element";
 import type { UiState } from "../state";
 import { audioToggle } from "./audio-toggle";

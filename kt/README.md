@@ -4,17 +4,28 @@ Ergonomic Kotlin wrappers around the [moq-ffi](../rs/moq-ffi) UniFFI bindings fo
 
 Two Kotlin Multiplatform artifacts (JVM + Android variants under each coordinate):
 
-- **`dev.moq:moq-ffi`**: the raw UniFFI bindings (`uniffi.moq.*`) plus the native libs. Released once a month from the newest `moq-ffi-v*` tag, so its version tracks the `moq-ffi` crate (see [Publishing to Maven Central](#publishing-to-maven-central)).
+- **`dev.moq:moq-ffi`**: the raw UniFFI bindings (`uniffi.moq.*`) plus the native libs. Released on every `moq-ffi-v*` tag, so its version tracks the `moq-ffi` crate (see [Publishing](#publishing)).
 - **`dev.moq:moq`**: the ergonomic wrapper layered on top. Versioned independently and published only when its version changes. It depends on `moq-ffi` via a floating range, so adding the wrapper transitively pulls the newest bindings patch.
 
 Most apps want `dev.moq:moq`. Reach for `dev.moq:moq-ffi` directly only if you want the raw FFI surface without the wrapper.
 
+Both publish to the Maven repository at `https://maven.moq.dev`. Releases through `dev.moq:moq` 0.5.3 and `dev.moq:moq-ffi` 0.4.27 are also on Maven Central, which no longer receives new ones.
+
 ## Install
 
 ```kotlin ignore
+// settings.gradle.kts. A build.gradle.kts with its own `repositories` block
+// overrides this list by default, so add maven.moq.dev to that block instead.
+dependencyResolutionManagement {
+    repositories {
+        maven("https://maven.moq.dev")
+        mavenCentral()
+    }
+}
+
 // build.gradle.kts
 dependencies {
-    implementation("dev.moq:moq:0.5.1")
+    implementation("dev.moq:moq:<version>")   // latest: https://maven.moq.dev/dev/moq/moq/maven-metadata.xml
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
 }
 ```
@@ -46,7 +57,7 @@ Moq.connect("https://relay.example.com").use { moq ->
 }
 ```
 
-`Moq.connect(url, ClientConfig(...))` builds the `MoqClient` from the config record, wires the publish + consume origins, and hands back a `Moq` you can `use {}`. However a Flow extension's collection ends, by cancellation, an exception, or the stream's end, its `onCompletion` hook calls the native consumer's `cancel()`, so collect each one once. `Server.requests()` and `Claim.requestedBroadcasts()` are the exceptions: ending them leaves the server listening and the claim advertised.
+`Moq.connect(url, ClientConfig(...))` builds the `MoqClient` from the config record, wires the publish + consume origins, and hands back a `Moq` you can `use {}`. However a Flow extension's collection ends, by cancellation, an exception, or the stream's end, its `onCompletion` hook calls the native consumer's `cancel()`, so collect each one once. `Server.requests()` and `Claim.requestedBroadcasts()` are the exceptions: ending them leaves the server listening and the claim advertised, except that cancelling `requestedBroadcasts()` while it waits retracts the claim, as in every binding.
 
 ### What the wrapper adds
 
@@ -65,7 +76,7 @@ The `dev.moq` package is intentionally thin: Kotlin has extension functions, so 
 ## Versioning
 
 - `moqffi.version` (gradle.properties): the bindings version. CI overrides it from the `moq-ffi-v*` tag; only used for local dev otherwise.
-- `moq.version` (gradle.properties): the wrapper version, the source of truth. **Bump this by hand** to ship a new wrapper. `release-kt-lib.yml` reads it, checks whether `dev.moq:moq:<version>` is already on Maven Central, and publishes only if it isn't. If `rs/moq-ffi` changed since its last `moq-ffi-v*` tag, or that tag's bindings are not on Maven Central yet, it waits: the monthly run publishes the newest tag's wrapper right after its bindings, and a bump made after that tag ships by dispatching `release-kt-lib.yml` on `release` once its bindings are on Maven Central. Must stay `>= 0.3.0` (the line continues from the pre-split `dev.moq:moq` releases).
+- `moq.version` (gradle.properties): the wrapper version, the source of truth. **Bump this by hand** to ship a new wrapper. Each `moq-ffi-v*` tag publishes its own `moq.version` beside its bindings unless maven.moq.dev already lists it. A bump that lands on `release` between tags ships through `release-kt-lib.yml`, which publishes it if `rs/moq-ffi` is unchanged since its last tag and that tag's bindings are on maven.moq.dev; otherwise the next tag ships it. Must stay `>= 0.3.0` (the line continues from the pre-split `dev.moq:moq` releases).
 
 ## Local development
 
@@ -100,28 +111,18 @@ kt/
 
 The native/UniFFI layer stays in a single `dev.moq:moq-ffi` artifact because uniffi-linked libraries can't be split across separately packaged artifacts (the Python `moq-rs` wheel is one umbrella for the same reason). That constraint is about the *native* layer; the pure-Kotlin `dev.moq:moq` wrapper sits cleanly on top of it as its own artifact because it ships no native code.
 
-## Publishing to Maven Central
+## Publishing
 
-Both `release-kt-ffi.yml` (bindings) and `release-kt-lib.yml` (wrapper) use [`com.vanniktech.maven.publish`](https://vanniktech.github.io/gradle-maven-publish-plugin/) to upload to the [Sonatype Central Portal](https://central.sonatype.com) and trigger the release automatically. Required setup (one-time):
+`https://maven.moq.dev` is a static Maven repository: the public `maven-moq-dev` Backblaze B2 bucket, served through Cloudflare (`infra/README.md`, Bootstrapping the Maven repository).
 
-1. Register at https://central.sonatype.com and claim the `dev.moq` namespace (TXT record on `moq.dev` with the verification key). The auto-verified alternative `io.github.moq-dev` works without DNS setup but changes artifact coordinates.
-2. Account menu -> Generate User Token. Save the username/password (one-time view).
-3. Create a GPG signing key (the passphrase becomes `SIGNING_PASSWORD`):
-   ```
-   gpg --full-generate-key                       # RSA 4096, 4y expiry
-   gpg --list-secret-keys --keyid-format=long    # find <KEYID>
-   gpg --armor --export-secret-keys <KEYID> > signing-key.asc
-   gpg --keyserver keys.openpgp.org --send-keys <KEYID>
-   gpg --keyserver keyserver.ubuntu.com --send-keys <KEYID>
-   ```
-4. In `moq-dev/moq` -> Settings -> Secrets and variables -> Actions:
-   - Secret `MAVEN_CENTRAL_USERNAME`
-   - Secret `MAVEN_CENTRAL_PASSWORD`
-   - Secret `SIGNING_KEY` (full contents of `signing-key.asc`, including the BEGIN/END lines)
-   - Secret `SIGNING_PASSWORD`
+Every `moq-ffi-v*` tag's Release FFI run calls `release-kt-ffi.yml`, which stages `dev.moq:moq-ffi` and the tag's `dev.moq:moq` wrapper into one local Maven directory (`sh/kt/package.sh`), signed with the project's GPG key (`SIGNING_KEY`, `SIGNING_PASSWORD`). Its publish job then uploads that bundle with `infra/maven/upload.py`, using the bucket's write key (`MAVEN_B2_ACCESS_KEY_ID`, `MAVEN_B2_SECRET_ACCESS_KEY`), which can write but not delete. All four secrets live in the `publish` Environment.
 
-Both workflows wire the four secrets as `ORG_GRADLE_PROJECT_{mavenCentralUsername,mavenCentralPassword,signingInMemoryKey,signingInMemoryKeyPassword}` so the plugin picks them up automatically. The publish tasks are `:moq-ffi:publishAndReleaseToMavenCentral` and `:moq:publishAndReleaseToMavenCentral`.
+The upload publishes one module at a time, `moq-ffi` before the wrapper that depends on it: a module's artifact files, with their checksums, go up before its `maven-metadata.xml` files, variants before the root. A version counts as published once its root's metadata lists it, and a wrapper that fails to upload never holds back the `moq-ffi` before it. A published file never changes: one the bucket already holds must match, so rerunning the failed publish job resumes the same staged bundle, even after its metadata. The wrapper is skipped when maven.moq.dev already lists its version. The daily Smoke on `main` has a Kotlin cell that builds against the newest stable wrapper and bindings on maven.moq.dev, resolved from there only, and fails if the newest `moq-ffi-v*` release or any version it checks is missing from their metadata.
 
-Maven Central [limits each organization's monthly publishing](https://central.sonatype.org/publish/maven-central-publishing-limits/), and [Usage Center](https://central.sonatype.com/publishing/usage) shows `dev.moq`'s usage against its limits. A `moq-ffi` release carries seven native libraries: about 74 MB from `release` today, which the default limits (about 78 MB and 7 releases a month) fit once a month, and 91 MB from `main`, which unwinds panics, so after the next cut even one release a month needs a higher limit or a smaller package. Kotlin therefore publishes monthly rather than per tag: each `moq-ffi-v*` tag's Release FFI run only packages it. On the 1st, `release-kt.yml` dispatches `release-kt-ffi.yml` on the newest tag unless Maven Central has it. That run publishes the bindings and then calls `release-kt-lib.yml` for the tag's wrapper, which publishes its `moq.version` if it is missing; the run fails if either half does, and `alert.yml` reports it. Dispatching `release-kt.yml` yourself (`gh workflow run release-kt.yml --repo moq-dev/moq`) dispatches the newest tag even when its bindings are published, to ship a fix sooner or retry a failed half; it spends that month's budget when the bindings are missing, so check Usage Center first.
+Retry a failed publish only by rerunning that run's publish job: any other run restages the bundle with fresh signatures, which the bucket refuses for files it already holds. A module version an attempt left half-uploaded fails every other run's upload of it, before that run writes any of its files, until the attempt's publish job is rerun, which is the only way to finish that version. For the wrapper, bumping `moq.version` lets the next version publish, leaving the stuck one unlisted. Dispatching `release-kt-ffi.yml` on a tag runs that tag's own workflow, so publish a tag no run ever staged, such as one cut before this publisher existed, from `release` instead, naming it; the run stages the tag's `kt/` sources with the libraries and bindings its Release FFI run built:
 
-The plugin reports a deployment the portal rejects as `Failed to stop service 'maven-central-build-service'`; the portal's reason follows `Deployment <id> failed validation` in the same log. A rejected deployment publishes nothing. When validation rejects the upload's content, such as its POM, fix it and release a new version. When the cause lies outside the upload, such as a usage limit, upload again once it clears by dispatching `release-kt.yml`, or `release-kt-ffi.yml` on an older tag: the run skips bindings Maven Central already has, then publishes the wrapper if it is missing. A tag cut before `release-kt.yml` existed runs its own older `release-kt-ffi.yml`, which has no wrapper step: once its bindings are on Maven Central, dispatch `release-kt-lib.yml` on `release` (`gh workflow run release-kt-lib.yml --repo moq-dev/moq --ref release`) for the wrapper. A newer tag or `moq.version` since the refusal supersedes the refused one, which then never publishes.
+```sh
+gh workflow run release-kt-ffi.yml --repo moq-dev/moq --ref release -f tag=moq-ffi-v0.4.28
+```
+
+The same dispatch with `-f publish=false` from any branch stages without uploading. A tag built before the Android library carried its C++ runtime statically (0.4.28 and older) stages only from a ref whose packager still ships `libc++_shared.so`, such as `release` before the 0.22 cut; newer packagers refuse its Android libraries.

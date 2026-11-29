@@ -79,12 +79,16 @@ export interface Config {
 		size?: { width: number; height: number };
 		/** Whole frames per second. */
 		fps?: number;
-		/** The top rendition's bitrate in kbps. */
-		bitrate?: number;
+		/** The top rendition's bitrate in bits per second, rounded to the whole kbps OBS stores. */
+		bitrateBps?: number;
+		/** Renamed to `bitrateBps`, in bits per second instead of kbps. */
+		bitrate?: never;
 	};
 	audio?: {
-		/** The audio bitrate in kbps. */
-		bitrate?: number;
+		/** The audio bitrate in bits per second, rounded to the whole kbps OBS stores. */
+		bitrateBps?: number;
+		/** Renamed to `bitrateBps`, in bits per second instead of kbps. */
+		bitrate?: never;
 	};
 }
 
@@ -108,8 +112,8 @@ export type StreamState = "stopped" | "starting" | "live" | "reconnecting" | "st
 export interface Stats {
 	/** Bytes the output has sent since it last (re)started. */
 	bytes: number;
-	/** Bits per second over the last second; `undefined` until two samples exist. */
-	bitrate: number | undefined;
+	/** Bits per second over the last second; absent until two samples exist. */
+	bitrate?: number;
 	/** How congested the output is, from 0 to 1, as OBS's status bar shows it. */
 	congestion: number;
 	frames: {
@@ -185,7 +189,7 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 		const version = VersionResponse.parse(await session.request("GetVersion"));
 		const kinds = InputKinds.parse(await session.request("GetInputKindList", { unversioned: true }));
 		const status = StreamStatus.parse(await session.request("GetStreamStatus"));
-		return Obs.make(
+		return makeObs(
 			session,
 			{ obs: version.obsVersion, websocket: version.obsWebSocketVersion },
 			kinds.inputKinds.includes("moq_source"),
@@ -196,6 +200,9 @@ export async function connect(props: ConnectProps = {}): Promise<Obs> {
 		throw error;
 	}
 }
+
+// Builds an `Obs` for `connect`, which the private constructor otherwise keeps out of reach.
+let makeObs: (session: Session, version: Version, plugin: boolean, stream: StreamState) => Obs;
 
 /** A connection to the OBS on this machine. */
 export class Obs {
@@ -219,9 +226,8 @@ export class Obs {
 	/** Settles with `null` after {@link close}, or the error that ended the connection, such as OBS quitting. */
 	readonly closed: GetPromise<Error | null>;
 
-	/** Wrap a connected session. @internal Use {@link connect}. */
-	static make(session: Session, version: Version, plugin: boolean, stream: StreamState): Obs {
-		return new Obs(session, version, plugin, stream);
+	static {
+		makeObs = (session, version, plugin, stream) => new Obs(session, version, plugin, stream);
 	}
 
 	private constructor(session: Session, version: Version, plugin: boolean, stream: StreamState) {
@@ -267,10 +273,12 @@ export class Obs {
 		if (destination.kind === "moq") this.#requirePlugin();
 		const fps = config.video?.fps;
 		if (fps !== undefined && (!Number.isInteger(fps) || fps < 1)) throw new RangeError(`invalid fps: ${fps}`);
-		for (const kbps of [config.video?.bitrate, config.audio?.bitrate]) {
-			if (kbps !== undefined && (!Number.isInteger(kbps) || kbps < 1))
-				throw new RangeError(`invalid bitrate: ${kbps}`);
+		// A caller still passing the old kbps `bitrate` would otherwise publish at the profile's bitrate.
+		for (const media of [config.video, config.audio]) {
+			if (media && "bitrate" in media) throw new TypeError("`bitrate` is now `bitrateBps`, in bits per second");
 		}
+		const videoKbps = kbps(config.video?.bitrateBps);
+		const audioKbps = kbps(config.audio?.bitrateBps);
 		const size = config.video?.size;
 		if (size && !(fits(size.width) && fits(size.height))) {
 			throw new RangeError(
@@ -371,8 +379,8 @@ export class Obs {
 			["SimpleOutput", "UseAdvanced", "true"],
 			["SimpleOutput", "x264Settings", options],
 		];
-		if (config.video?.bitrate !== undefined) live.push(["SimpleOutput", "VBitrate", String(config.video.bitrate)]);
-		if (config.audio?.bitrate !== undefined) live.push(["SimpleOutput", "ABitrate", String(config.audio.bitrate)]);
+		if (videoKbps !== undefined) live.push(["SimpleOutput", "VBitrate", String(videoKbps)]);
+		if (audioKbps !== undefined) live.push(["SimpleOutput", "ABitrate", String(audioKbps)]);
 
 		if (stale.length > 0) await this.#setParameter(...PENDING, "true");
 
@@ -548,7 +556,8 @@ export class Obs {
 				const seconds = previous ? at.since(previous.at).asSecs() : 0;
 				this.#stats.set({
 					bytes: status.outputBytes,
-					bitrate: sent !== undefined && seconds > 0 ? (sent * 8) / seconds : undefined,
+					// Absent rather than `undefined` until a sample pair exists, so `"bitrate" in stats` narrows.
+					...(sent !== undefined && seconds > 0 ? { bitrate: (sent * 8) / seconds } : {}),
 					congestion: status.outputCongestion,
 					frames: {
 						total: status.outputTotalFrames,
@@ -569,6 +578,14 @@ const MAX_SIDE = 4096;
 
 function fits(side: number): boolean {
 	return Number.isInteger(side) && side >= MIN_SIDE && side <= MAX_SIDE;
+}
+
+// The whole kbps OBS stores for a bitrate in bits per second; at least 1.
+function kbps(bps: number | undefined): number | undefined {
+	if (bps === undefined) return undefined;
+	const rounded = Math.round(bps / 1000);
+	if (!Number.isFinite(bps) || rounded < 1) throw new RangeError(`invalid bitrate: ${bps} bps, must be at least 500`);
+	return rounded;
 }
 
 // Compares dotted versions numerically; a missing part counts as 0.

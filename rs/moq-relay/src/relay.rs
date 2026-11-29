@@ -174,7 +174,7 @@ impl Relay {
 
 		// Every listener shares admission ownership before its workers can accept.
 		let (shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
-		let handshake_timeout = config.listen.resolved_timeout();
+		let handshake_timeout = config.listen.resolved_timeout()?;
 
 		// Before anything binds: a relay already serving hands over its sockets, which
 		// every listener below takes in place of binding its own.
@@ -331,12 +331,13 @@ impl Relay {
 			Some(addr) => sockets.tcp(crate::handoff::Role::WebHttps, addr)?,
 			None => None,
 		};
-		let web = web::Web::new(auth.clone(), cluster.clone(), certificates, config.web)
+		let web = web::Builder::new(auth.clone(), cluster.clone(), certificates, config.web)
 			.with_shutdown(shutdown.clone())
-			.with_listen(&config.listen)
+			.with_listen(&config.listen)?
 			.with_quic(&config.quic)
 			.with_sessions(sessions.clone())
-			.with_tls_acceptor(server.tls_acceptor());
+			.with_tls_acceptor(server.tls_acceptor())
+			.build();
 		let web = web.with_bound(http, https)?.bind()?;
 		// `bind`, not `listen`: the TCP/Unix accept loops handshake as soon as
 		// they run, and `load` is not yet willing to take a session. `run`
@@ -427,19 +428,14 @@ impl Relay {
 		&self.config
 	}
 
-	/// The QUIC bind address, or `None` for a stream-only server (no QUIC).
-	pub fn addr(&self) -> Option<std::net::SocketAddr> {
-		self.addr
-	}
-
 	/// The cluster listener's bound address, or `None` unless `cluster.listen.bind` is set.
 	pub fn cluster_addr(&self) -> Option<std::net::SocketAddr> {
 		self.peers.as_ref().and_then(moq_tokio::Listener::local_addr)
 	}
 
-	/// The QUIC bind address, or an error for a stream-only relay.
-	pub fn quic_addr(&self) -> anyhow::Result<std::net::SocketAddr> {
-		self.addr.context("relay has no QUIC listener")
+	/// The QUIC bind address, or `None` for a stream-only relay (no QUIC).
+	pub fn quic_addr(&self) -> Option<std::net::SocketAddr> {
+		self.addr
 	}
 
 	/// The actual bound HTTP and HTTPS addresses, including ephemeral ports.

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Signal } from "@moq/signals";
 import { Fanout } from "./fanout";
-import { Transcode } from "./preview";
+import { Transcode } from "./preview-transcode";
 
 const encoders: Encoder[] = [];
 const decoders: Decoder[] = [];

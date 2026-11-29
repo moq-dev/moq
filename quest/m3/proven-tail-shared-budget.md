@@ -18,5 +18,5 @@ Tests: in Rust and JS, two proven tails over the pool target lead to only the co
 
 ## Related
 
-- [A proven copy's arrivals never fold a gap its upstream would still answer](/quest/m3/proven-copy-arrivals-never-fold.md): the same rule for the copy's arrivals ledger
+- [Enforce proven lite-07 accounting, unified non-07 wait timer, and sound idle and live-join completion](/quest/m2/moq-net-proven-tail-and-idle.md): the same rule for the copy's arrivals ledger
 - [Steady broadcast memory growth](/quest/m1/steady-broadcast-growth.md)

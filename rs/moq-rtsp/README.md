@@ -23,7 +23,7 @@ not continue the old broadcast: finish it and publish a fresh one under a new
 identity.
 
 ```rust
-let client = moq_rtsp::Client::new("rtsp://admin:secret@192.168.1.64/stream1".parse()?)?;
+let client = moq_rtsp::Client::new("rtsp://admin:secret@192.168.1.64/stream1".parse()?, Default::default())?;
 
 loop {
 	// Each route mints a fresh identity.

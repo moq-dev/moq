@@ -1047,7 +1047,7 @@ impl Link {
 	/// under the session's scope: `auth` came from another handle, it ended here, or
 	/// requests carry no token on this version.
 	pub(crate) fn token(&self, auth: &Credential) -> Option<Bytes> {
-		if !auth.presented.state.same_channel(self.state()) {
+		if !auth.presented.state.is_clone(self.state()) {
 			return None;
 		}
 		self.read(|link, _| {

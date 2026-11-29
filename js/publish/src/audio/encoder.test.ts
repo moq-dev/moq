@@ -318,18 +318,23 @@ async function setup(order = new Order(), codec?: Codec, join?: Duration) {
 	const appended: ReturnType<typeof track.appendGroup>[] = [];
 	const writes = { onWrite: undefined as (() => void) | undefined };
 	const appendGroup = track.appendGroup.bind(track);
-	track.appendGroup = (start) => {
-		const group = appendGroup(start);
+	track.appendGroup = (first) => {
+		const group = appendGroup(first);
 		appended.push(group);
 		const index = groups.push(0) - 1;
-		const writeFrame = group.writeFrame.bind(group);
-		group.writeFrame = (frame) => {
+		const record = (frame: Moq.Group.Frame) => {
 			const [timestamp, payload] = Moq.Varint.decode(frame.payload);
 			written.push([timestamp, payload.byteLength]);
 			groups[index]++;
+		};
+		record(first);
+		const writeFrame = group.writeFrame.bind(group);
+		group.writeFrame = (frame) => {
+			record(frame);
 			writeFrame(frame);
 			writes.onWrite?.();
 		};
+		writes.onWrite?.();
 		return group;
 	};
 
@@ -1089,12 +1094,12 @@ test("a refused join withdraws its group spacing", async () => {
 	});
 	try {
 		await settle();
-		expect(broadcast.join.peek()).toEqual(Duration.millis(40));
+		expect(broadcast.out.join.peek()).toEqual(Duration.millis(40));
 
 		encoder.join.set(Duration.millis(0));
 		name.set(Moq.Path.from("renamed.hang"));
 		await settle();
-		expect(broadcast.join.peek()).toEqual(Duration.millis(20));
+		expect(broadcast.out.join.peek()).toEqual(Duration.millis(20));
 	} finally {
 		encoder.close();
 		broadcast.close();
@@ -1176,7 +1181,7 @@ test("audio failure stays local through demand changes and capture format re-arm
 	try {
 		await configuring;
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		announced = broadcast.in.origin.peek()?.follow(broadcast.in.name.peek());
 		const epoch = announced?.active.peek()?.identity;
@@ -1188,7 +1193,9 @@ test("audio failure stays local through demand changes and capture format re-arm
 		await settle();
 		const siblingTrack = sibling.track.peek();
 		if (!siblingTrack) throw new Error("expected demanded sibling track");
-		expect(siblingTrack.appendGroup(Moq.Time.Timestamp.fromMicros(0)).start).toBe(0n);
+		expect(
+			siblingTrack.appendGroup({ payload: new Uint8Array(), timestamp: Moq.Time.Timestamp.fromMicros(0) }).start,
+		).toBe(0n);
 		await push(0, 1); // 60 ms, so one open group
 		expect((await subscriber.largest())?.group).toBe(0n);
 		catalog = new Json.Snapshot.Consumer<Catalog.Root>({ track: net.track(Broadcast.CATALOG_TRACK) });
@@ -1215,9 +1222,11 @@ test("audio failure stays local through demand changes and capture format re-arm
 		expect(encoder.out.error.peek()).toBe(failure);
 		expect(encoder.out.catalog.peek()?.enabled).toBe(false);
 		expect(FakeAudioEncoder.instances).toHaveLength(instances);
-		expect(broadcast.net.peek()).toBe(net);
+		expect(broadcast.out.active.peek()).toBe(net);
 		expect(announced?.active.peek()?.identity).toBe(epoch);
-		expect(siblingTrack.appendGroup(Moq.Time.Timestamp.fromMicros(1)).start).toBe(1n);
+		expect(
+			siblingTrack.appendGroup({ payload: new Uint8Array(), timestamp: Moq.Time.Timestamp.fromMicros(1) }).start,
+		).toBe(1n);
 
 		const reconfiguring = configured();
 		capture.out.format.set({ sampleRate: 48_000, channelCount: 2 });
@@ -1235,9 +1244,11 @@ test("audio failure stays local through demand changes and capture format re-arm
 		expect((await recovered.largest())?.group).toBe(60_000n);
 		expect(encoder.out.active.peek()).toBe(true);
 		expect(recovered.closed.peek()).toBeUndefined();
-		expect(broadcast.net.peek()).toBe(net);
+		expect(broadcast.out.active.peek()).toBe(net);
 		expect(announced?.active.peek()?.identity).toBe(epoch);
-		expect(siblingTrack.appendGroup(Moq.Time.Timestamp.fromMicros(2)).start).toBe(2n);
+		expect(
+			siblingTrack.appendGroup({ payload: new Uint8Array(), timestamp: Moq.Time.Timestamp.fromMicros(2) }).start,
+		).toBe(2n);
 	} finally {
 		subscriber?.close();
 		siblingSubscriber?.close();
@@ -1260,7 +1271,7 @@ test("an audio failure without demand still recovers under a fresh track name", 
 	try {
 		await configuring;
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		const live = FakeAudioEncoder.instances.at(-1);
 		if (!live) throw new Error("expected audio encoder without demand");
@@ -1281,7 +1292,7 @@ test("an audio failure without demand still recovers under a fresh track name", 
 		expect(config?.track).toBeDefined();
 		expect(config?.track).not.toBe("audio");
 		expect(encoder.out.error.peek()).toBeUndefined();
-		expect(broadcast.net.peek()).toBe(net);
+		expect(broadcast.out.active.peek()).toBe(net);
 	} finally {
 		catalog?.close();
 		encoder.close();
@@ -1305,7 +1316,7 @@ test.each(["failure first", "config first"])(
 		try {
 			await configuring;
 			await settle();
-			const net = broadcast.net.peek();
+			const net = broadcast.out.active.peek();
 			if (!net) throw new Error("expected network broadcast");
 			const live = FakeAudioEncoder.instances.at(-1);
 			if (!live) throw new Error("expected idle audio encoder");
@@ -1322,7 +1333,7 @@ test.each(["failure first", "config first"])(
 			expect(encoder.out.error.peek()).toBeUndefined();
 			// Encoding resumes on the fresh track without waiting for a subscriber.
 			expect(encoder.out.active.peek()).toBe(true);
-			expect(broadcast.net.peek()).toBe(net);
+			expect(broadcast.out.active.peek()).toBe(net);
 		} finally {
 			catalog?.close();
 			encoder.close();
@@ -1352,7 +1363,7 @@ test.each([undefined, "off", "all"] as const)(
 		try {
 			await configuring;
 			await settle();
-			const net = broadcast.net.peek();
+			const net = broadcast.out.active.peek();
 			if (!net) throw new Error("expected network broadcast");
 			expect(encoder.out.active.peek()).toBe(onDemand === "off");
 
@@ -1409,7 +1420,7 @@ test("an audio-only broadcast declares its group spacing as the join interval", 
 	try {
 		await configuring;
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		expect(encoder.out.active.peek()).toBe(false);
 
@@ -1445,7 +1456,7 @@ test("a backlog encode refusal aborts its rendition when demand arrives", async 
 		using _encode = spyOn(live, "encode").mockImplementation(() => {
 			throw failure;
 		});
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		// A live-edge budget would leave the retained frame unencoded.
 		subscriber = net.track("audio").subscribe({ ranges: [{}] });
@@ -1484,7 +1495,7 @@ test("default audio replays the last second after three seconds without a subscr
 		}
 		expect(encoder.out.stats.peek().frames).toBe(0);
 		expect(encoder.out.active.peek()).toBe(false);
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
 		await settle();
@@ -1545,7 +1556,7 @@ for (const [name, subscription] of [
 				await feed.drain();
 				await clock.advance(Duration.millis(20));
 			}
-			const net = broadcast.net.peek();
+			const net = broadcast.out.active.peek();
 			if (!net) throw new Error("expected network broadcast");
 			// At 3000 ms, a 130 ms budget still wants the frames ending after 2870 ms: 143 onward.
 			late = net.track("audio").subscribe(subscription);
@@ -1592,7 +1603,7 @@ for (const [name, subscription] of [
 				await feed.drain();
 				await clock.advance(Duration.millis(20));
 			}
-			const net = broadcast.net.peek();
+			const net = broadcast.out.active.peek();
 			if (!net) throw new Error("expected network broadcast");
 			late = net.track("audio").subscribe(subscription);
 			await settle();
@@ -1622,7 +1633,7 @@ test("demand without a subscription keeps the retention for the subscription tha
 	try {
 		await configuring;
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		// A first viewer leaves group 0 in the cache for the fetch to find.
 		const first = net.track("audio").subscribe({ ranges: [{}] });
@@ -1682,7 +1693,7 @@ test.each([0, 1])("the group open when the subscriber leaves ends for a fetch (c
 	try {
 		await configuring;
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		viewer = net.track("audio").subscribe({ ranges: [{}] });
 		await settle();
@@ -1746,7 +1757,7 @@ test("subscription churn with no new audio owes one group end", async () => {
 	try {
 		await configuring;
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		viewer = net.track("audio").subscribe({ ranges: [{}] });
 		await settle();
@@ -1805,7 +1816,7 @@ test("replayed raw audio raises no catalog delay", async () => {
 		}
 		// Video already wrote up to the live edge.
 		new Estimator().write(150 * 20_000, broadcast.order, true);
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
 		await settle();
@@ -1843,7 +1854,7 @@ test("expired raw audio ends the epoch before the replay resumes", async () => {
 	try {
 		await configuring;
 		await settle();
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		let index = 0;
 		const push = async (count: number) => {
@@ -1930,7 +1941,7 @@ test.each([false, true])("audio retained before a disable is encoded on demand (
 		expect(encoder.out.stats.peek().frames).toBe(0);
 		if (expire) await clock.advance(Duration.millis(1100));
 
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
 		await settle();
@@ -1998,7 +2009,7 @@ test("audio retained across a disable and re-enable is served before the break",
 		await push(200_000, 3);
 		expect(encoder.out.stats.peek().frames).toBe(0);
 
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
 		await settle(20);
@@ -2077,7 +2088,7 @@ test("a capture gap inside replayed audio keeps every frame on both sides of it"
 		await push(200_000, 4);
 		expect(encoder.out.stats.peek().frames).toBe(0);
 
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
 		await settle(20);
@@ -2154,7 +2165,7 @@ test("a capture gap without retention resumes the audio after it", async () => {
 				await clock.advance(Duration.millis(20));
 			}
 		};
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		subscriber = net.track("audio").subscribe();
 		await settle();
@@ -2214,7 +2225,7 @@ test("every disable retained before demand gets its own break", async () => {
 		enabled.set(false);
 		await settle();
 
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
 		await settle(20);
@@ -2269,7 +2280,7 @@ test("a break after expired history keeps the resumed audio flowing", async () =
 		await settle();
 		await push(2_000_000, 3);
 
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
 		await settle(20);
@@ -2320,7 +2331,7 @@ test("demand between a re-enable and the resumed audio still breaks after the re
 		enabled.set(true);
 		await settle();
 
-		const net = broadcast.net.peek();
+		const net = broadcast.out.active.peek();
 		if (!net) throw new Error("expected network broadcast");
 		late = net.track("audio").subscribe(within(1000));
 		await settle(20);

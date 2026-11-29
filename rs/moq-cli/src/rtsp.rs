@@ -27,7 +27,7 @@ pub struct ImportArgs {
 /// Each run is its own broadcast under a fresh identity, with a fresh catalog starting on a
 /// keyframe: a new session's RTP time restarts, so it never splices onto the old one.
 pub async fn connect_import(target: ImportTarget, url: Url) -> anyhow::Result<()> {
-	let client = moq_rtsp::Client::new(url.clone())?;
+	let client = moq_rtsp::Client::new(url.clone(), Default::default())?;
 	let url = RedactedUrl::new(&url);
 	tracing::info!(%url, name = %target.name, "RTSP client pulling");
 	notify_ready();

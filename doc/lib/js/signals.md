@@ -49,8 +49,9 @@ Components follow one shape: `in` (wired inputs), `out` (read-only derived
 state), and public writable knobs. An input accepts a raw value, a signal, or
 another component's output interchangeably.
 
-Adapters: `@moq/signals/react` (`useValue`, `useSignal`) and `@moq/signals/dom` for building reactive
-DOM without a framework, which is what the UI overlays use.
+React adapter: `@moq/signals/react` (`useValue`, `useSignal`). `useSignal` takes any
+readable and writable pair, and its setter stores what it is given; call `update` to
+transform a value.
 
 ```tsx
 import { useValue } from "@moq/signals/react";

@@ -12,7 +12,6 @@ import {
 	type Inputs,
 	Once,
 	type Readonlys,
-	readonlys,
 	Signal,
 } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
@@ -70,10 +69,10 @@ export type DecoderProps = Inputs<DecoderInput> & {
 /** Cumulative video statistics since the decoder started. */
 export interface Stats {
 	/** Number of decoded frames. */
-	frameCount: number;
+	frames: number;
 
 	/** Number of encoded bytes received. */
-	bytesReceived: number;
+	bytes: number;
 
 	/** Frames that arrived after their playout time. */
 	late: number;
@@ -92,48 +91,48 @@ export interface Stats {
 }
 
 // The running totals before anything is counted.
-const EMPTY: Stats = { frameCount: 0, bytesReceived: 0, late: 0, errors: 0, stalls: 0, stalled: Duration.ZERO };
+const EMPTY: Stats = { frames: 0, bytes: 0, late: 0, errors: 0, stalls: 0, stalled: Duration.ZERO };
 
 /** Signals the decoder derives. */
 export type DecoderOutput = {
 	/** Fatal decode failure, cleared when another source is selected. */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 	/**
 	 * The current frame to render.
 	 *
 	 * @internal Feeds the renderer; a `VideoFrame` cannot leave the decoding thread.
 	 */
-	frame: Signal<VideoFrame | undefined>;
+	frame: Getter<VideoFrame | undefined>;
 
 	/**
 	 * Whether the current frame weaves two fields, per the rendition that decoded it.
 	 *
 	 * @internal Feeds the renderer.
 	 */
-	interlaced: Signal<boolean>;
+	interlaced: Getter<boolean>;
 
 	// The timestamp of the current frame.
-	timestamp: Signal<Duration | undefined>;
+	timestamp: Getter<Duration | undefined>;
 
 	// The display size of the video in pixels, ideally sourced from the catalog.
-	display: Signal<{ width: number; height: number } | undefined>;
+	display: Getter<{ width: number; height: number } | undefined>;
 
-	stalled: Signal<boolean>;
+	stalled: Getter<boolean>;
 
 	// Whether the publisher finished the selected rendition and the clock reached its last picture.
-	ended: Signal<boolean>;
+	ended: Getter<boolean>;
 
-	stats: Signal<Stats | undefined>;
+	stats: Getter<Stats | undefined>;
 
 	/**
 	 * The rendition delay Sync must cover while switching tracks.
 	 *
 	 * @internal Feeds the decoder's playout target.
 	 */
-	jitter: Signal<Duration | undefined>;
+	jitter: Getter<Duration | undefined>;
 
 	// Combined buffered ranges (network jitter + decode buffer)
-	buffered: Signal<Container.BufferedRanges>;
+	buffered: Getter<Container.BufferedRanges>;
 };
 
 /** Downloads video from a track and decodes it into {@link VideoFrame}s with WebCodecs. */
@@ -147,7 +146,7 @@ export class Decoder {
 	// Video's hold on the clock: its target, startup span, arrivals, and paced frames.
 	readonly #clock: Track;
 
-	readonly #out: DecoderOutput = {
+	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
 		frame: new Signal<VideoFrame | undefined>(undefined),
 		interlaced: new Signal<boolean>(false),
@@ -160,7 +159,7 @@ export class Decoder {
 		buffered: new Signal<Container.BufferedRanges>([]),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<DecoderOutput> = this.#out;
 
 	// The rendition on screen, held so we can cancel it when the selected one is ready.
 	#active = new Signal<Rendition | undefined>(undefined);
@@ -352,7 +351,7 @@ export class Decoder {
 			clock: this.#clock,
 			broadcast: active,
 			track,
-			name: Catalog.track(track, playback),
+			name: Catalog.track(playback, track),
 			config: playback.decoder,
 			identity: key,
 			stats: this.#out.stats,
@@ -689,8 +688,8 @@ class Rendition {
 		const arrived = arrivedAt(frame.arrival);
 		this.tally.arrive(this.key, timestamp, arrived);
 		this.#count({ frames: 1, bytes, late: late ? 1 : 0 }, (stats) => ({
-			frameCount: stats.frameCount + (accepted ? 1 : 0),
-			bytesReceived: stats.bytesReceived + bytes,
+			frames: stats.frames + (accepted ? 1 : 0),
+			bytes: stats.bytes + bytes,
 			late: stats.late + (late ? 1 : 0),
 			arrival: { timestamp, wall: arrived },
 		}));

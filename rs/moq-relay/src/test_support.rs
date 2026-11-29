@@ -1,5 +1,6 @@
 //! A programmatic relay fixture for downstream integration tests.
 
+use anyhow::Context as _;
 use std::net::SocketAddr;
 
 use crate::{Config, Relay};
@@ -36,7 +37,7 @@ pub async fn test_relay() -> anyhow::Result<TestRelay> {
 	config.auth.public = vec![moq_auth::Prefix::all()];
 
 	let relay = Relay::load(config).await?.with_signals(false);
-	let quic = relay.quic_addr()?;
+	let quic = relay.quic_addr().context("relay has no QUIC listener")?;
 	let http = relay.web_addrs().http.expect("HTTP listener was configured");
 	let fingerprint = relay
 		.web()

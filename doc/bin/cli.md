@@ -69,7 +69,7 @@ none and are closed the same way. A second
 signal exits immediately; `--drain-timeout 0s` closes sessions immediately.
 Pending handshakes and admission requests share the same drain window, and an
 open stdin pipe does not keep the process alive afterward. Admission is part of
-the handshake, so `--listen-timeout` (default `30s`) bounds it too; `0s` leaves admission without
+the handshake, so `--listen-timeout` (default `30s`) bounds it too; `none` leaves admission without
 a deadline.
 
 `moq import --help` lists the sources and `moq import rtmp --help` a specific
@@ -352,9 +352,10 @@ moq ... fetch video/hd --group 42000 --json
 
 Writes one group of a track to stdout over MoQ, the counterpart of the relay's
 HTTP `/fetch`: the newest, or the one that starts at `--group` in the track's
-timescale. It exits non-zero when the broadcast or group is not found. [Inspect a
-relay](/bin/inspect) walks through `announced` and `fetch` next to their `curl`
-equivalents.
+timescale. It exits non-zero when the broadcast or group is not found. A group
+past the live edge of a track fed over `moq-lite-07-wip` is waited for until it
+is produced, for up to 30 seconds. [Inspect a relay](/bin/inspect) walks through
+`announced` and `fetch` next to their `curl` equivalents.
 
 ## Archive
 
@@ -396,7 +397,8 @@ priority. Each track is live from its newest stored group and serves older
 groups from the store on request, with no max age, so the whole recording stays
 reachable. A recording still being made is followed, checked every `--refresh`
 (default 1 s), until `export archive` marks it complete; one whose export
-stopped early stays live. It refuses a prefix with no recording, or with keys
+stopped early stays live, so a fetch past its newest stored group waits for one
+that never comes until the reader gives up. It refuses a prefix with no recording, or with keys
 `export archive` does not write.
 
 Broadcast path segments are percent-encoded as one key segment each. When passing a stored

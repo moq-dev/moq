@@ -265,11 +265,11 @@ impl Clock {
 	pub(crate) fn exact(wall: hang::catalog::Clock) -> crate::Result<hang::catalog::Clock> {
 		let unmappable = |why: &str| crate::Error::UnmappableTimestamp(format!("root clock {wall:?} {why}"));
 		let scale = wall
-			.wall
+			.wall()
 			.scale()
 			.ok_or_else(|| unmappable("has no timescale"))?
 			.as_u64() as u128;
-		let scaled = wall.wall.value() as u128 * Self::TIMESCALE.as_u64() as u128;
+		let scaled = wall.wall().value() as u128 * Self::TIMESCALE.as_u64() as u128;
 		if !scaled.is_multiple_of(scale) {
 			return Err(unmappable("is no whole microsecond"));
 		}
@@ -294,7 +294,7 @@ impl Clock {
 	fn mapped(&self, zero: hang::catalog::Clock, unmappable: impl Fn(&str) -> crate::Error) -> crate::Result<Self> {
 		let now = set(self.source.wall()).ok_or_else(|| unmappable("needs the host wall clock, which is unset"))?;
 		// Saturating would stamp everything early by the skew without saying so.
-		let zero_micros = zero.wall.as_micros().map_err(|_| unmappable("has no timescale"))?;
+		let zero_micros = zero.wall().as_micros().map_err(|_| unmappable("has no timescale"))?;
 		let reading =
 			u64::try_from(moq_micros(now) - zero_micros as i128).map_err(|_| unmappable("puts PTS zero after now"))?;
 		Ok(Self {
@@ -308,7 +308,7 @@ impl Clock {
 	///
 	/// Pure in the stored mapping, like [`wall_clock`](Self::wall_clock), and refused without one.
 	pub(crate) fn reading(&self, wall: Wall) -> crate::Result<i128> {
-		Ok(moq_micros(wall) - self.mapping()?.wall.as_micros()? as i128)
+		Ok(moq_micros(wall) - self.mapping()?.wall().as_micros()? as i128)
 	}
 
 	/// The wall mapping, refused when the broadcast has none.
@@ -550,12 +550,12 @@ mod tests {
 	fn section_advertises_wall_in_clock_timescale() {
 		// PTS zero at exactly the moq epoch advertises 0.
 		let clock = Clock::at(epoch(), moq_epoch()).unwrap();
-		assert_eq!(clock.wall().unwrap().wall.value(), 0);
-		assert_eq!(clock.wall().unwrap().wall.scale(), Some(Clock::TIMESCALE));
+		assert_eq!(clock.wall().unwrap().wall().value(), 0);
+		assert_eq!(clock.wall().unwrap().wall().scale(), Some(Clock::TIMESCALE));
 
 		// A second later is a second's worth of clock units.
 		let clock = Clock::at(epoch(), moq_epoch() + Duration::from_secs(1)).unwrap();
-		assert_eq!(clock.wall().unwrap().wall.value(), 1_000_000);
+		assert_eq!(clock.wall().unwrap().wall().value(), 1_000_000);
 	}
 
 	#[test]
@@ -567,7 +567,10 @@ mod tests {
 		// Before 2020 cannot be named on the wire; saturating to the epoch would lie.
 		assert!(Clock::at(epoch(), Wall::UNIX_EPOCH).is_err());
 		assert!(Clock::at(epoch(), moq_epoch() - Duration::from_micros(1)).is_err());
-		assert_eq!(Clock::at(epoch(), moq_epoch()).unwrap().wall().unwrap().wall.value(), 0);
+		assert_eq!(
+			Clock::at(epoch(), moq_epoch()).unwrap().wall().unwrap().wall().value(),
+			0
+		);
 	}
 
 	#[test]

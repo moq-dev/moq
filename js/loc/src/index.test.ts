@@ -1,24 +1,17 @@
 import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
-import { Varint } from "@moq/net";
-import { Format } from "./index.ts";
+import { Time, Varint } from "@moq/net";
+import { decode, encode } from "./index.ts";
 
 const PROP_TIMESCALE = 0x08;
 const PROP_TIMESTAMP = 0x10;
 const PROP_TIMESTAMP_DRAFT03 = 0x06;
 
 function buildFrame(props: Uint8Array, payload: Uint8Array): Uint8Array {
-	const lenBytes = Varint.encode(props.byteLength);
-	const out = new Uint8Array(lenBytes.byteLength + props.byteLength + payload.byteLength);
-	out.set(lenBytes, 0);
-	out.set(props, lenBytes.byteLength);
-	out.set(payload, lenBytes.byteLength + props.byteLength);
-	return out;
+	return concat(Varint.encode(props.byteLength), props, payload);
 }
 
 function concat(...parts: Uint8Array[]): Uint8Array {
-	const total = parts.reduce((n, p) => n + p.byteLength, 0);
-	const out = new Uint8Array(total);
+	const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
 	let offset = 0;
 	for (const part of parts) {
 		out.set(part, offset);
@@ -27,58 +20,49 @@ function concat(...parts: Uint8Array[]): Uint8Array {
 	return out;
 }
 
-test("Format treats an empty payload as a duration marker", () => {
-	const props = concat(Varint.encode(PROP_TIMESTAMP), Varint.encode(33_000));
-	const frame = buildFrame(props, new Uint8Array());
-	const fmt = new Format("video");
-	const [decoded] = fmt.decode(frame);
-	expect(decoded.payload.byteLength).toBe(0);
-	expect(fmt.end(decoded)).toEqual(Duration.micros(33_000));
-});
-
-test("Format preserves empty data payloads", () => {
-	const props = concat(Varint.encode(PROP_TIMESTAMP), Varint.encode(33_000));
-	const fmt = new Format();
-	const [decoded] = fmt.decode(buildFrame(props, new Uint8Array()));
-	expect(decoded.payload.byteLength).toBe(0);
-	expect(fmt.end(decoded)).toBeUndefined();
-});
-
-test("Format decodes no frame from a data track's empty object and throws on a media track's", () => {
-	expect(new Format("data").decode(new Uint8Array(0))).toEqual([]);
-	expect(() => new Format("video").decode(new Uint8Array(0))).toThrow();
-});
-
-test("Format decodes timestamp at default microseconds timescale", () => {
-	const props = concat(Varint.encode(PROP_TIMESTAMP), Varint.encode(12_345));
+test("encode and decode round-trip with and without a timescale", () => {
 	const payload = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
-	const frame = buildFrame(props, payload);
-
-	const fmt = new Format();
-	const [decoded] = fmt.decode(frame);
-
-	expect(decoded.timestamp).toEqual(Duration.micros(12_345));
-	expect(decoded.payload).toEqual(payload);
-	expect(decoded.keyframe).toBe(false);
+	for (const timescale of [undefined, Time.Timescale(1), Time.Timescale(48_000), Time.Timescale(90_000)]) {
+		const frame =
+			timescale === undefined ? { timestamp: 12_345, payload } : { timestamp: 12_345, timescale, payload };
+		expect(decode(encode(frame))).toEqual(frame);
+	}
 });
 
-test("Format honors per-frame timescale property", () => {
-	// timestamp = 96000 at per-frame timescale 48000 -> 2 seconds = 2_000_000 micros
+test("encode writes only the timestamp property without a timescale", () => {
+	const payload = new Uint8Array([0xaa]);
+	expect(encode({ timestamp: 7, payload })).toEqual(
+		buildFrame(concat(Varint.encode(PROP_TIMESTAMP), Varint.encode(7)), payload),
+	);
+});
+
+test("encode writes the timescale before the timestamp, delta-encoded", () => {
+	const payload = new Uint8Array([0xaa]);
 	const props = concat(
 		Varint.encode(PROP_TIMESCALE),
 		Varint.encode(48_000),
-		Varint.encode(PROP_TIMESTAMP - PROP_TIMESCALE), // delta to 0x10
+		Varint.encode(PROP_TIMESTAMP - PROP_TIMESCALE),
 		Varint.encode(96_000),
 	);
-	const frame = buildFrame(props, new Uint8Array());
-
-	const fmt = new Format();
-	const [decoded] = fmt.decode(frame);
-
-	expect(decoded.timestamp).toEqual(Duration.micros(2_000_000));
+	expect(encode({ timestamp: 96_000, timescale: Time.Timescale(48_000), payload })).toEqual(
+		buildFrame(props, payload),
+	);
 });
 
-test("Format skips unknown odd-typed properties", () => {
+test("decode reads the raw timestamp and per-frame timescale", () => {
+	const props = concat(
+		Varint.encode(PROP_TIMESCALE),
+		Varint.encode(48_000),
+		Varint.encode(PROP_TIMESTAMP - PROP_TIMESCALE),
+		Varint.encode(96_000),
+	);
+	const frame = decode(buildFrame(props, new Uint8Array()));
+	expect(frame.timestamp).toBe(96_000);
+	expect(frame.timescale).toBe(Time.Timescale(48_000));
+	expect(frame.payload.byteLength).toBe(0);
+});
+
+test("decode skips unknown odd-typed properties", () => {
 	// 0x0d video config bytes [1,2,3], then 0x10 (delta 3) timestamp
 	const props = concat(
 		Varint.encode(0x0d),
@@ -88,70 +72,51 @@ test("Format skips unknown odd-typed properties", () => {
 		Varint.encode(10),
 	);
 	const payload = new Uint8Array([0xaa]);
-	const frame = buildFrame(props, payload);
-
-	const fmt = new Format();
-	const [decoded] = fmt.decode(frame);
-
-	expect(decoded.timestamp).toEqual(Duration.micros(10));
-	expect(decoded.payload).toEqual(payload);
+	expect(decode(buildFrame(props, payload))).toEqual({ timestamp: 10, payload });
 });
 
-test("Format throws when the timestamp property is missing", () => {
-	const props = concat(Varint.encode(PROP_TIMESCALE), Varint.encode(1000));
-	const frame = buildFrame(props, new Uint8Array([0xff]));
-
-	const fmt = new Format();
-	expect(() => fmt.decode(frame)).toThrow(/timestamp/);
-});
-
-test("Format rejects zero per-frame timescale", () => {
-	const props = concat(
-		Varint.encode(PROP_TIMESCALE),
-		Varint.encode(0),
-		Varint.encode(PROP_TIMESTAMP - PROP_TIMESCALE),
-		Varint.encode(10),
-	);
-	const frame = buildFrame(props, new Uint8Array([0xaa]));
-
-	const fmt = new Format();
-	expect(() => fmt.decode(frame)).toThrow(/timescale/);
-});
-
-test("Format throws when properties_length exceeds frame size", () => {
-	const lenBytes = Varint.encode(100);
-	const buf = new Uint8Array(lenBytes.byteLength + 1);
-	buf.set(lenBytes, 0);
-	buf[lenBytes.byteLength] = 0x10;
-
-	const fmt = new Format();
-	expect(() => fmt.decode(buf)).toThrow();
-});
-
-test("Format decodes the draft-03 timestamp property", () => {
-	const props = concat(Varint.encode(PROP_TIMESTAMP_DRAFT03), Varint.encode(4242));
-	const payload = new Uint8Array([0x01]);
-	const frame = buildFrame(props, payload);
-
-	const fmt = new Format();
-	const [decoded] = fmt.decode(frame);
-
-	expect(decoded.timestamp).toEqual(Duration.micros(4242));
-	expect(decoded.payload).toEqual(payload);
-});
-
-test("Format skips an unknown property whose value needs all 62 bits", () => {
+test("decode skips an unknown property whose value needs all 62 bits", () => {
 	const props = concat(
 		Varint.encode(0x02),
 		Varint.encode(2n ** 62n - 1n),
 		Varint.encode(PROP_TIMESTAMP - 0x02),
 		Varint.encode(1_000),
 	);
-	const [decoded] = new Format().decode(buildFrame(props, new Uint8Array([1])));
-	expect(decoded.timestamp).toEqual(Duration.micros(1_000));
+	expect(decode(buildFrame(props, new Uint8Array([1]))).timestamp).toBe(1_000);
 });
 
-test("Format rejects a timestamp past 2^53 - 1 instead of rounding", () => {
+test("decode reads the draft-03 timestamp property", () => {
+	const props = concat(Varint.encode(PROP_TIMESTAMP_DRAFT03), Varint.encode(4242));
+	expect(decode(buildFrame(props, new Uint8Array([0x01]))).timestamp).toBe(4242);
+});
+
+test("decode throws when the timestamp property is missing", () => {
+	const props = concat(Varint.encode(PROP_TIMESCALE), Varint.encode(1000));
+	expect(() => decode(buildFrame(props, new Uint8Array([0xff])))).toThrow(/timestamp/);
+	expect(() => decode(buildFrame(new Uint8Array(), new Uint8Array([0xff])))).toThrow(/timestamp/);
+});
+
+test("decode rejects a zero per-frame timescale", () => {
+	const props = concat(
+		Varint.encode(PROP_TIMESCALE),
+		Varint.encode(0),
+		Varint.encode(PROP_TIMESTAMP - PROP_TIMESCALE),
+		Varint.encode(10),
+	);
+	expect(() => decode(buildFrame(props, new Uint8Array([0xaa])))).toThrow(/timescale/);
+});
+
+test("decode throws when properties_length exceeds frame size", () => {
+	expect(() => decode(concat(Varint.encode(100), new Uint8Array([0x10])))).toThrow();
+});
+
+test("decode rejects a timestamp past 2^53 - 1 instead of rounding", () => {
 	const props = concat(Varint.encode(PROP_TIMESTAMP), Varint.encode(2n ** 53n));
-	expect(() => new Format().decode(buildFrame(props, new Uint8Array()))).toThrow(/larger than 53-bits/);
+	expect(() => decode(buildFrame(props, new Uint8Array()))).toThrow(/larger than 53-bits/);
+});
+
+test("encode refuses a timestamp decode could not read back", () => {
+	for (const timestamp of [2 ** 53, -1, 1.5]) {
+		expect(() => encode({ timestamp, payload: new Uint8Array() })).toThrow(RangeError);
+	}
 });

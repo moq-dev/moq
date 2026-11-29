@@ -41,8 +41,8 @@ struct Wire {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Clock {
-	/// The wall-clock time of PTS zero since the moq epoch.
-	pub wall: moq_net::Timestamp,
+	// Private so every value passes `new`'s range and timescale checks.
+	wall: moq_net::Timestamp,
 }
 
 impl Clock {
@@ -62,6 +62,11 @@ impl Clock {
 			return Err(crate::Error::InvalidTimescale(scale.as_u64()));
 		}
 		Ok(Self { wall })
+	}
+
+	/// The wall-clock time of PTS zero since the moq epoch.
+	pub fn wall(&self) -> moq_net::Timestamp {
+		self.wall
 	}
 
 	/// The wall-clock time of `pts` under this fixed mapping.
@@ -132,7 +137,7 @@ mod test {
 	#[test]
 	fn defaults_timescale_to_micros() {
 		let decoded: Clock = serde_json::from_str(r#"{"wall":1000}"#).unwrap();
-		assert_eq!(decoded.wall, moq_net::Timestamp::from_micros(1000).unwrap());
+		assert_eq!(decoded.wall(), moq_net::Timestamp::from_micros(1000).unwrap());
 		assert_eq!(
 			serde_json::to_string(&decoded).unwrap(),
 			r#"{"wall":1000,"timescale":1000000}"#

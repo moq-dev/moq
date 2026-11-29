@@ -66,6 +66,7 @@ import { Probe } from "./probe.ts";
 import {
 	type Applied,
 	type Edge,
+	ExactRanges,
 	encodeSubscribeResponse,
 	groupPolicy,
 	LiveRanges,
@@ -136,10 +137,9 @@ function subscribed(front: broadcast.Consumer, msg: Subscribe): track.Consumer {
  * A frame's fields ahead of its payload, built in memory for one write: a stream write is far
  * costlier than a varint, and a backlog pays it for every frame. The timestamp `delta` is present
  * when the track is stamped, and `inflated` when the frame was decompressed. Lite-07 leads with the
- * size plus one, leaving 0 for GROUP_END, and carries a delta after the stream's `first` unsigned,
- * since a group's timestamps never decrease; the first counts from the group's start, which a
- * group's first frame may precede, so it is zigzagged as every delta is before lite-07, whose
- * header ends with the size.
+ * size plus one, leaving 0 for GROUP_END, and carries each delta unsigned, since a group's
+ * timestamps never decrease, omitting frame 0's (`implicit`): a group starts at its first frame.
+ * Before lite-07 every delta is zigzagged and the header ends with the size.
  */
 export function frameHeader(
 	version: StreamVersion,
@@ -147,19 +147,29 @@ export function frameHeader(
 	inflated: number | undefined,
 	size: number,
 	lengthFirst: boolean,
-	first: boolean,
+	implicit: boolean,
 ) {
 	const parts: Uint8Array[] = [];
 	if (lengthFirst) parts.push(encodeVarint(size + 1, version));
 	if (delta !== undefined) {
-		const unsigned = lengthFirst && !first;
-		// A lite-05/06 ingest may still carry a decreasing timestamp, which lite-07 can't encode.
-		if (unsigned && delta < 0n) throw new TimestampMismatch();
-		parts.push(encodeVarint(unsigned ? delta : zigzag(delta), version));
+		// Frame 0 away from its group's start is something lite-07 can't carry.
+		if (lengthFirst && implicit && delta !== 0n) throw new TimestampMismatch();
+		if (!(lengthFirst && implicit)) parts.push(encodeVarint(lengthFirst ? delta : zigzag(delta), version));
 	}
 	if (inflated !== undefined) parts.push(encodeVarint(inflated, version));
 	if (!lengthFirst) parts.push(encodeVarint(size, version));
 	return concat(parts);
+}
+
+/**
+ * The wire time a frame at `ts` goes out at, after frames whose highest time is `floor`, those a
+ * resumed stream omits included. Lite-07's deltas are unsigned, so a lower one, which only a
+ * lite-05/06 copy holds (a B-frame), rides at `floor`, the same whatever its stream's start; that
+ * copy's other viewers keep the times it received. Frame 0 (`implicit`) never moves: it sits at its
+ * group's start. Mirrors the Rust `Clock::encode_delta`.
+ */
+function rideAbove(version: Version, ts: bigint, floor: bigint, implicit: boolean): bigint {
+	return hasGroupEnd(version) && !implicit && ts < floor ? floor : ts;
 }
 
 /**
@@ -419,8 +429,6 @@ type SubscriptionControlOptions = {
 	live: LiveRanges;
 	/** Apply an update, with the ranges it retired and added by Range ID on lite-07. */
 	apply: (update: SubscribeUpdate, applied: Applied) => void;
-	/** Pre-started `reader.done()` check from one-shot detection, if any. */
-	firstDone?: Promise<boolean>;
 };
 
 /**
@@ -568,19 +576,13 @@ class SubscriptionControls {
 		this.#changed.update((value) => value + 1);
 	}
 
-	async #decode({ reader, version, live, apply, quic, firstDone }: SubscriptionControlOptions) {
+	async #decode({ reader, version, live, apply, quic }: SubscriptionControlOptions) {
 		try {
 			// Runs until the peer's half ends, even past our own FIN: a lite-05+ publisher waits
 			// for that end, and every other teardown stops the reader.
-			for (let first = firstDone; ; first = undefined) {
-				let update: SubscribeUpdate | undefined;
-				if (first !== undefined) {
-					if (await first) break;
-					update = await SubscribeUpdate.decode(reader, version);
-				} else {
-					update = await SubscribeUpdate.decodeMaybe(reader, version);
-					if (!update) break;
-				}
+			for (;;) {
+				const update = await SubscribeUpdate.decodeMaybe(reader, version);
+				if (!update) break;
 				// Each lite-07 update edits the live ranges, which only the stream's history names.
 				const edit = live.apply(update);
 				// Lite-07 carries a priority and order per range, which rank each group by the ranges
@@ -740,31 +742,6 @@ class Unpinned {
 	due(latest: bigint): bigint[] {
 		return this.#dues.through(latest).flatMap((due) => [...(this.#byDue.get(due) ?? [])]);
 	}
-}
-
-/**
- * Extracts `(group, startFrame, endFrame)` for a lite-07 single-group Position SUBSCRIBE:
- * `[Position(G, f1), Position(G + 1, 0))` for a whole group from `f1`, or
- * `[Position(G, f1), Position(G, f2))` with `f2 > f1` for a frame slice (`endFrame` inclusive).
- */
-function singleGroupPosition(
-	msg: Subscribe,
-	version: Version,
-): { group: bigint; startFrame: number; endFrame?: number } | undefined {
-	if (!keepsSubscribeOpen(version) || !msg.ranges || msg.ranges.length !== 1) return undefined;
-	const range = msg.ranges[0];
-	const start = range.start?.absolute;
-	const end = range.end?.absolute;
-	if (start === undefined || end === undefined) return undefined;
-	const startFrame = range.start?.frame ?? 0;
-	const endFrame = range.end?.frame ?? 0;
-	if (endFrame === 0 && end === start + 1n) {
-		return { group: start, startFrame };
-	}
-	if (end === start && endFrame > startFrame) {
-		return { group: start, startFrame, endFrame: endFrame - 1 };
-	}
-	return undefined;
 }
 
 /**
@@ -1372,26 +1349,6 @@ export class Publisher {
 			return;
 		}
 
-		// Lite-07 one-shot single-group Position SUBSCRIBE + immediate subscriber FIN:
-		// serve via `fetchGroup` on the internal model while speaking standard lite-07
-		// SUBSCRIBE responses on the wire (1 RTT, no live subscription created).
-		let firstDone: Promise<boolean> | undefined;
-		const oneShot = singleGroupPosition(msg, this.version);
-		if (oneShot) {
-			firstDone = stream.reader.done();
-			const fin = await race([
-				firstDone.then(
-					(done) => done,
-					() => false,
-				),
-				yieldNow().then(() => undefined),
-			]);
-			if (fin === true) {
-				await this.#serveOneShotFetch(front, msg, oneShot, stream, watch, left.signal);
-				return;
-			}
-		}
-
 		const consumer = subscribed(front, msg);
 		// The live joins already placed, which start where they were placed.
 		const absent = legacyStart(this.version, msg.maxDelay);
@@ -1410,6 +1367,10 @@ export class Publisher {
 		}
 		// Parked past a bounded window's end: the peer reads this stream's end as the track's.
 		const track = hooks.parked(consumer.subscribe(subscription(ranges)));
+		// Lite-07: how each live range counts toward a fetch, as its subscriber asked it: pinning a
+		// time start to the group it resolved to leaves it no fetch.
+		const exact = new ExactRanges(rangesOf(msg));
+		if (hasRanges(this.version)) hooks.fetches(track, exact.fetches());
 		serving(track);
 		if (watch.revoked()) {
 			track.close();
@@ -1452,25 +1413,7 @@ export class Publisher {
 			// priority.
 			let info: track.Info;
 			try {
-				if (oneShot && firstDone !== undefined) {
-					const earlyFin = new Promise<"one-shot">((resolve) => {
-						void firstDone.then(
-							(done) => {
-								if (done) resolve("one-shot");
-							},
-							() => {},
-						);
-					});
-					const resolved = await race([untilAborted(track.info(), left.signal), earlyFin]);
-					if (resolved === "one-shot") {
-						track.close();
-						await this.#serveOneShotFetch(front, msg, oneShot, stream, watch, left.signal);
-						return;
-					}
-					info = resolved;
-				} else {
-					info = await untilAborted(track.info(), left.signal);
-				}
+				info = await untilAborted(track.info(), left.signal);
 			} catch (err) {
 				if (
 					hasDatagrams(this.version) &&
@@ -1595,7 +1538,6 @@ export class Publisher {
 				writer: stream.writer,
 				version: this.version,
 				live: new LiveRanges(this.version, asked),
-				firstDone,
 				apply: (update, { retired, added, retuned }) => {
 					legacyPriority.set(update.priority);
 					if (wireOf(front).localDatagrams) legacy?.setPriority(update.priority);
@@ -1654,6 +1596,11 @@ export class Publisher {
 						const at = range.start?.joined?.absolute ?? range.start?.absolute;
 						if (at !== undefined) placed.set(id, at);
 					}
+					for (const id of retired) exact.delete(id);
+					for (const [id, range] of added) exact.set(id, range);
+					// An update editing no range leaves a fetch apart from the demand, as the Rust
+					// `Preferences::edit` does.
+					if (retired.length > 0 || add.length > 0) hooks.fetches(track, exact.fetches());
 					hooks.editSubscriber(track, {
 						retire: [...retired, ...replaced.map(([id]) => id)],
 						add,
@@ -1661,7 +1608,7 @@ export class Publisher {
 					});
 				},
 			});
-			const result = await this.#runTrack(track, stream.writer, controls, {
+			const finished = await this.#runTrack(track, stream.writer, controls, {
 				sub: msg.id,
 				broadcast: msg.broadcast,
 				stamp,
@@ -1673,17 +1620,8 @@ export class Publisher {
 				bounds,
 				initial: BigInt(asked.length),
 				requested,
-				oneShot: oneShot !== undefined,
 				maxAge: info.maxAge?.asMillis(),
 			});
-			if (result === "one-shot" && oneShot) {
-				track.close();
-				legacy?.close();
-				await Promise.all([datagrams, controls.decoding]);
-				await this.#serveOneShotFetch(front, msg, oneShot, stream, watch, left.signal);
-				return;
-			}
-			const finished = result === true;
 
 			console.debug(`publish done: broadcast=${msg.broadcast} track=${track.name}`);
 			// A lite-05+ subscriber FINs once it has read the tail, so leave its half open and
@@ -1706,164 +1644,6 @@ export class Publisher {
 			legacy?.close(e);
 			stream.abort(e);
 			await Promise.all([datagrams, controls?.decoding]);
-		}
-	}
-
-	/**
-	 * Serves a lite-07 one-shot single-group Position SUBSCRIBE + immediate subscriber FIN via
-	 * `fetchGroup` on the internal model while speaking standard lite-07 SUBSCRIBE on the wire.
-	 */
-	async #serveOneShotFetch(
-		front: broadcast.Consumer,
-		msg: Subscribe,
-		req: { group: bigint; startFrame: number; endFrame?: number },
-		stream: Stream,
-		watch: { revoked: () => boolean },
-		signal: AbortSignal,
-	) {
-		const hold = new AbortController();
-		const holding = AbortSignal.any([signal, hold.signal]);
-		let fetched: group.Consumer | undefined;
-		let released = false;
-		let abandon: Error | undefined;
-		const releaseFetched = (reason: Error) => {
-			if (fetched && !released) {
-				released = true;
-				hooks.releaseGroupReader(fetched, reason);
-			}
-		};
-		let givenUp: GivenUp | undefined;
-		const onAbort = () => {
-			abandon ??= error(signal.reason ?? new StreamError(StreamCode.Cancel));
-			releaseFetched(abandon);
-		};
-		signal.addEventListener("abort", onAbort, { once: true });
-		try {
-			// Start info lookup and fetch concurrently so a pipelined one-shot SUBSCRIBE
-			// reaches upstream before TRACK_INFO resolves, while a refused track still resets.
-			const infoPromise = this.#resolveTrackInfo(front, msg.track, holding, true);
-			const options: track.FetchGroupOptions & broadcast.FetchFrom = {
-				priority: msg.priority,
-				signal,
-				frameStart: req.startFrame,
-				held: true,
-			};
-			const groupPromise = subscribed(front, msg).fetchGroup(req.group, options);
-			// Track the resolved group immediately so a failure, revoke, or abort before
-			// `await groupPromise` still releases it without unhandled rejections.
-			groupPromise.then(
-				(group) => {
-					fetched = group;
-					if (abandon) releaseFetched(abandon);
-				},
-				() => {},
-			);
-
-			let info: TrackInfoMessage;
-			try {
-				info = await infoPromise;
-			} finally {
-				hold.abort();
-			}
-			if (watch.revoked()) {
-				abandon ??= unauthorized(msg.broadcast);
-				releaseFetched(abandon);
-				return;
-			}
-
-			try {
-				fetched = await groupPromise;
-			} catch (err: unknown) {
-				const e = error(err);
-				if (signal.aborted || watch.revoked()) throw e;
-				await encodeSubscribeResponse(
-					stream.writer,
-					{ start: new SubscribeStart({ id: 0n, start: req.group, largest: "unknown" }) },
-					this.version,
-				);
-				await encodeSubscribeResponse(
-					stream.writer,
-					{ drop: SubscribeDrop.given(req.group, req.group + 1n, e, this.version) },
-					this.version,
-				);
-				stream.writer.close();
-				await acknowledged(stream.writer);
-				return;
-			}
-
-			if (watch.revoked() || signal.aborted) {
-				abandon ??= error(signal.reason ?? unauthorized(msg.broadcast));
-				releaseFetched(abandon);
-				return;
-			}
-
-			await encodeSubscribeResponse(
-				stream.writer,
-				{ start: new SubscribeStart({ id: 0n, start: req.group, largest: "unknown" }) },
-				this.version,
-			);
-
-			const order = sendOrder({ priority: msg.priority, publisher: info.priority });
-			const priority: Pick<Priority, "reserve" | "add" | "remove"> = {
-				reserve: () => ({ rank: () => order, release: () => {} }),
-				add: (w) => w.setPriority(order),
-				remove: () => {},
-			};
-			const unsubscribed = signal.aborted
-				? Promise.resolve()
-				: new Promise<void>((resolve) => {
-						signal.addEventListener("abort", () => resolve(), { once: true });
-					});
-			const pendingCuts: Run[] = [];
-			givenUp = new GivenUp(fetched);
-			const runOptions: RunGroup = {
-				sub: msg.id,
-				group: fetched,
-				givenUp,
-				stamp: stamping(this.version, info),
-				compress: info.compress,
-				meta: msg.meta,
-				priority,
-				unsubscribed,
-				start: req.startFrame,
-				end: req.endFrame,
-				cut: (start, end) => pendingCuts.push({ start, end }),
-			};
-			const writer = await this.#openGroup(runOptions);
-			let failed: Error | undefined;
-			try {
-				failed = writer instanceof Error ? writer : await this.#serveGroup(writer, runOptions);
-			} finally {
-				givenUp.close();
-			}
-			if (watch.revoked() || signal.aborted) return;
-
-			for (const { start, end } of pendingCuts) {
-				await encodeSubscribeResponse(
-					stream.writer,
-					{ drop: SubscribeDrop.given(start, end, new StreamError(StreamCode.Skip), this.version) },
-					this.version,
-				);
-			}
-			if (failed) {
-				const end = max(fetched.end ?? fetched.start, fetched.start + 1n);
-				await encodeSubscribeResponse(
-					stream.writer,
-					{ drop: SubscribeDrop.given(fetched.start, end, failed, this.version) },
-					this.version,
-				);
-			}
-			stream.writer.close();
-			await acknowledged(stream.writer);
-		} catch (err: unknown) {
-			// Nothing here decodes: an error is the served group's, which ends only this fetch.
-			const e = servedError(error(err));
-			abandon ??= e;
-			releaseFetched(e);
-			stream.abort(e);
-		} finally {
-			signal.removeEventListener("abort", onAbort);
-			hold.abort();
 		}
 	}
 
@@ -2032,14 +1812,11 @@ export class Publisher {
 			initial: bigint;
 			// Live ranges currently requested on this subscription.
 			requested: Requested;
-			// Lite-07 single-group Position request eligible for one-shot fetch handoff if
-			// subscriber FIN arrives after SUBSCRIBE (e.g. in a separate QUIC STREAM frame).
-			oneShot?: boolean;
 			// The track's Publisher Max Age in milliseconds, undefined for none: no subscriber
 			// budget reaches past it.
 			maxAge?: number;
 		},
-	): Promise<boolean | "one-shot"> {
+	): Promise<boolean> {
 		const { sub, broadcast, stamp, publisher, compress, meta, named, bounds, initial, requested } = serving;
 		// What the wire was told of each key: served, or given up, and how. Kept in the
 		// reader's own record, which its drops consult too. Undefined before lite-05.
@@ -2065,10 +1842,6 @@ export class Publisher {
 			if (answer.kind === "started" || answer.kind === "withheld" || answer.kind === "answered")
 				answer.from = min(answer.from, start);
 		};
-		// Whether no group was served or held yet, so a late FIN can still hand the request to a fetch.
-		const untouched = () =>
-			(answer.kind === "waiting" && !answer.first) ||
-			(answer.kind === "unresolved" && answer.served === undefined);
 		// What this hop knows of the largest position, `position` the newest it saw: nothing on a
 		// relay's copy its upstream has yet to answer, whatever its cache holds. Mirrors the Rust
 		// `TrackRun::largest`.
@@ -2512,7 +2285,6 @@ export class Publisher {
 		let finished = false;
 		// Lite-07: the subscriber cleanly FIN'd its send half (no further updates).
 		let peerFin = false;
-		let canHandOff = Boolean(serving.oneShot);
 		let armed: { woke: Promise<void>; dispose: Dispose } | undefined;
 		// Park until the subscription changes, from the wait armed this pass if any.
 		const park = () => armed?.woke ?? waitForSubscription(controls, track, drops);
@@ -2555,16 +2327,6 @@ export class Publisher {
 					switch (control.kind) {
 						case "fin":
 							peerFin = true;
-							if (
-								canHandOff &&
-								untouched() &&
-								!endSent &&
-								groups.size === 0 &&
-								pendingDrops.length === 0 &&
-								pendingCuts.length === 0
-							) {
-								return "one-shot";
-							}
 							// Already finished and waiting for updates or FIN: close cleanly now.
 							if (finished) return true;
 							continue;
@@ -2577,7 +2339,6 @@ export class Publisher {
 						case "error":
 							throw control.error;
 						case "update": {
-							canHandOff = false;
 							// An update may reach the finished track's history, so it is served again.
 							finished = false;
 							const update = control.update;
@@ -2696,7 +2457,7 @@ export class Publisher {
 							if (empty === false) return false;
 							if (empty) continue;
 						}
-						// Lite-07 one-shot SUBSCRIBE + FIN: once every bounded range is resolved,
+						// Lite-07 SUBSCRIBE + FIN: once every bounded range is resolved,
 						// accounted for, and every group stream has finished, close cleanly.
 						if (
 							keepsSubscribeOpen(this.version) &&
@@ -2806,7 +2567,7 @@ export class Publisher {
 						if (!drain) return false;
 						if (pendingDrops.length > 0 || pendingCuts.length > 0) continue;
 						// Lite-07 keeps the stream open past SUBSCRIBE_END until the subscriber FINs
-						// (unless the subscriber already FIN'd for a one-shot SUBSCRIBE).
+						// (unless the subscriber already FIN'd a bounded SUBSCRIBE).
 						if (keepsSubscribeOpen(this.version) && !peerFin) {
 							finished = true;
 							if (!controls.pending()) await waitForControl(controls);
@@ -3308,16 +3069,20 @@ export class Publisher {
 		// as `startFrame`. Skipping the head here is the only thing keeping those numbers
 		// honest; a group that ends before we reach it can't be served at all.
 		if (hooks.groupIndex(group) > startFrame) throw new Error(`group lacks frame ${startFrame}`);
+		// Lite-07 counts the first delta from the group's start, and GROUP_END from the last frame.
+		let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
+		// The highest timestamp so far, the frames skipped included, which `rideAbove` raises to.
+		let floor = prevTs;
 		while (hooks.groupIndex(group) < startFrame) {
 			const skipped = await race([hooks.readGroupFrame(group, compress), stream.closed]);
 			if (!skipped) {
 				throw new Error(`fetch group ended before the requested start ${startFrame}`);
 			}
+			if (stamp !== undefined) floor = max(floor, wireTime(skipped.frame.timestamp, stamp));
 		}
 
-		// Lite-07 counts the first delta from the group's start, and GROUP_END from the last frame.
-		let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
-		let first = true;
+		// Lite-07 omits frame 0's delta: the group starts at it.
+		let implicit = startFrame === 0;
 		for (let index = startFrame; endFrame === undefined || index <= endFrame; index++) {
 			const read = await race([hooks.readGroupFrame(group, compress), stream.closed]);
 			if (!read) break;
@@ -3325,9 +3090,10 @@ export class Publisher {
 
 			let delta: bigint | undefined;
 			if (stamp !== undefined) {
-				const ts = wireTime(frame.timestamp, stamp);
+				const ts = rideAbove(this.version, wireTime(frame.timestamp, stamp), floor, implicit);
 				delta = ts - prevTs;
 				prevTs = ts;
+				floor = max(floor, ts);
 			}
 
 			const header = frameHeader(
@@ -3336,9 +3102,9 @@ export class Publisher {
 				read.inflated,
 				readSize(read),
 				hasLengthFirst(this.version),
-				first,
+				implicit,
 			);
-			first = false;
+			implicit = false;
 			const chunks = read.chunks;
 			// One budget race covers the frame's header and payload.
 			await write(async () => {
@@ -3445,10 +3211,13 @@ export class Publisher {
 			});
 			if (hasReliableReset(this.version)) held = stream.hold();
 
-			// Lite-07 counts the first delta from the group's start, whatever frame the stream starts
-			// at, and GROUP_END from the last timestamp sent.
+			// Lite-07 omits frame 0's delta, since the group starts at it, counts a later stream's first
+			// delta from the group's start, and GROUP_END from the last timestamp sent.
 			let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
-			let first = true;
+			// The highest timestamp so far, the frames below the start included, which `rideAbove`
+			// raises to.
+			let floor = prevTs;
+			let implicit = startFrame === 0;
 			// Whether the cursor ever reached the requested start, which decides how the
 			// end of the group is read below. A received tail may already begin there.
 			let reached = hooks.groupIndex(group) === startFrame;
@@ -3516,6 +3285,7 @@ export class Publisher {
 				// numbers what it gets from `startFrame`.
 				if (read.index < startFrame) {
 					nextUnsent = Math.max(nextUnsent, read.index + 1);
+					if (stamp !== undefined) floor = max(floor, wireTime(read.frame.timestamp, stamp));
 					continue;
 				}
 				const stop = stops?.at.peek().get(group.start);
@@ -3527,22 +3297,23 @@ export class Publisher {
 				let delta: bigint | undefined;
 				if (stamp !== undefined) {
 					// Convert each frame to the track's wire timescale.
-					const ts = wireTime(read.frame.timestamp, stamp);
+					const ts = rideAbove(this.version, wireTime(read.frame.timestamp, stamp), floor, implicit);
 					delta = ts - prevTs;
 					prevTs = ts;
+					floor = max(floor, ts);
 				}
 
 				const header = options.meta
-					? frameHeader(stream.version, delta, undefined, read.inflated ?? readSize(read), true, first)
+					? frameHeader(stream.version, delta, undefined, read.inflated ?? readSize(read), true, implicit)
 					: frameHeader(
 							stream.version,
 							delta,
 							read.inflated,
 							readSize(read),
 							hasLengthFirst(this.version),
-							first,
+							implicit,
 						);
-				first = false;
+				implicit = false;
 				// A metadata FRAME is its header: the frame's bytes are never read, so nothing waits for them.
 				const chunks = options.meta ? undefined : read.chunks;
 				const payload = options.meta || chunks ? undefined : read.frame.payload;
@@ -3554,8 +3325,9 @@ export class Publisher {
 				});
 			}
 
-			// Lite-07 ends a finished group with GROUP_END.
-			const end = hasGroupEnd(this.version) && whole ? group.end : undefined;
+			// Lite-07 ends a finished group with GROUP_END, after one frame at least on a stream from
+			// frame 0, since a group starts at its first frame.
+			const end = hasGroupEnd(this.version) && whole && !(implicit && startFrame === 0) ? group.end : undefined;
 			if (end !== undefined) {
 				options.ended?.(end);
 				spanEnd = end;

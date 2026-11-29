@@ -343,7 +343,7 @@ mod tests {
 			assert_eq!(
 				Route::parse(url.path()).unwrap(),
 				Route {
-					broadcast: "live".into(),
+					broadcast: moq_net::Path::from_static("live"),
 					include: None,
 					resource: Resource::Media {
 						token: identity.into(),

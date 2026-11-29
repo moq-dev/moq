@@ -10,6 +10,7 @@ import { lengthLeadingOnes, parts, split } from "../util/varint.ts";
 import {
 	withPolicy as atPolicy,
 	EMPTY,
+	isEmpty,
 	liveMillis,
 	rangeBudget,
 	policyOf as rangePolicy,
@@ -586,6 +587,61 @@ export function rangeBounds(range: WireRange): [bigint | undefined, bigint | und
 function endGroup(end: WireAnchor): bigint | undefined {
 	if (end.absolute === undefined) return undefined;
 	return end.frame ? end.absolute + 1n : end.absolute;
+}
+
+/**
+ * How one lite-07 range, as its subscriber asked it, counts toward a fetch: `undefined` when it
+ * covers no group, else whether it names its groups, from a Position up to an end. See
+ * {@link ExactRanges}.
+ */
+function exactRange(range: WireRange): boolean | undefined {
+	if (isEmpty(requestedRange(range))) return undefined;
+	return range.start?.absolute !== undefined && range.end !== undefined;
+}
+
+/**
+ * How a lite-07 subscription's live ranges, as its subscriber asked them, count toward a fetch,
+ * by Range ID, tallied as they come and go so an edit costs only the ranges it names. Mirrors
+ * the Rust `Prefs::fetches`.
+ */
+export class ExactRanges {
+	#ranges = new Map<bigint, boolean | undefined>();
+	// How many ranges read a group they don't name, and how many name a group to read.
+	#inexact = 0;
+	#named = 0;
+
+	/** The ranges a SUBSCRIBE asked, keyed by their positions, which are their Range IDs. */
+	constructor(ranges: readonly WireRange[]) {
+		for (const [id, range] of ranges.entries()) this.set(BigInt(id), range);
+	}
+
+	/** Hold `range` under `id`, replacing any range held there. */
+	set(id: bigint, range: WireRange): void {
+		this.delete(id);
+		const exact = exactRange(range);
+		this.#ranges.set(id, exact);
+		this.#count(exact, 1);
+	}
+
+	/** Drop the range held under `id`, if any. */
+	delete(id: bigint): void {
+		if (!this.#ranges.has(id)) return;
+		this.#count(this.#ranges.get(id), -1);
+		this.#ranges.delete(id);
+	}
+
+	/**
+	 * Whether the ranges read only named groups, a fetch: none of them other ranges, and at least
+	 * one not empty. Mirrors the Rust `Subscription::exact_bounded`.
+	 */
+	fetches(): boolean {
+		return this.#inexact === 0 && this.#named > 0;
+	}
+
+	#count(exact: boolean | undefined, by: number): void {
+		if (exact === false) this.#inexact += by;
+		if (exact === true) this.#named += by;
+	}
 }
 
 /** Whether a range ends at or before its start, frames included: empty, covering no group. */

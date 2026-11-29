@@ -1,5 +1,5 @@
 /// Errors produced by the WebRTC <-> MoQ gateway.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
 	/// An SDP offer or answer failed to parse or was missing something required.
@@ -33,7 +33,7 @@ pub enum Error {
 
 	/// I/O error on the media socket (bind, send, or receive).
 	#[error("io error: {0}")]
-	Io(#[from] std::io::Error),
+	Io(#[source] std::sync::Arc<std::io::Error>),
 
 	/// The request named a broadcast path that is not a valid [`moq_net::Path`].
 	#[error("invalid path: {0}")]
@@ -70,6 +70,12 @@ pub enum Error {
 	/// An internal video bridge could not be initialized.
 	#[error("video bridge initialization failed")]
 	BridgeFailed,
+}
+
+impl From<std::io::Error> for Error {
+	fn from(err: std::io::Error) -> Self {
+		Self::Io(std::sync::Arc::new(err))
+	}
 }
 
 impl From<reqwest::Error> for Error {

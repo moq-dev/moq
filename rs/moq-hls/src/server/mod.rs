@@ -185,15 +185,15 @@ impl Server {
 	/// Build a server reading broadcasts from `origin`, which it watches whole while it
 	/// lives. Every request is served; gate access by layering middleware onto
 	/// [`router`](Self::router).
-	pub fn new(origin: moq_net::origin::Consumer, config: Config) -> crate::Result<Self> {
-		Ok(Self {
+	pub fn new(origin: moq_net::origin::Consumer, config: Config) -> Self {
+		Self {
 			inner: Arc::new(Inner {
 				_watch: origin.clone().with_hidden(true).announced(),
 				origin,
 				config,
 				broadcasts: Mutex::new(HashMap::new()),
 			}),
-		})
+		}
 	}
 
 	/// The axum router for the HLS endpoints, ready to nest or wrap in middleware.
@@ -407,7 +407,7 @@ mod tests {
 		// An origin with no broadcasts: a request that reaches the handlers 404s, so a 401
 		// proves the middleware rejected it first.
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Config::default()).unwrap();
+		let server = Server::new(origin.consume(), Config::default());
 		let app = server.router().layer(middleware::from_fn(gate));
 
 		let denied = app
@@ -441,7 +441,7 @@ mod tests {
 		use tower::ServiceExt;
 
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Config::default()).unwrap();
+		let server = Server::new(origin.consume(), Config::default());
 		let app = Router::new().nest("/hls", server.router());
 
 		let response = app
@@ -465,7 +465,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn unannounced_broadcast_answers_without_waiting() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Config::default()).unwrap();
+		let server = Server::new(origin.consume(), Config::default());
 
 		let start = kio::clock::now();
 		assert!(server.broadcaster("live").await.is_none());
@@ -488,7 +488,7 @@ mod tests {
 	#[tokio::test]
 	async fn broadcaster_replaces_finished_cached_identity() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Config::default()).unwrap();
+		let server = Server::new(origin.consume(), Config::default());
 		let stale = closed_broadcaster().await;
 
 		server
@@ -520,7 +520,7 @@ mod tests {
 		settle().await;
 
 		for _ in 0..4 {
-			let server = Server::new(origin.consume(), Config::default()).unwrap();
+			let server = Server::new(origin.consume(), Config::default());
 			let broadcaster = server.broadcaster("live").await.expect("broadcast announced");
 			let released = broadcaster.downgrade();
 			drop(broadcaster);
@@ -529,7 +529,7 @@ mod tests {
 			assert_eq!(released.strong_count(), 0, "the dropped server kept its broadcaster");
 		}
 
-		let server = Server::new(origin.consume(), Config::default()).unwrap();
+		let server = Server::new(origin.consume(), Config::default());
 		let held = server.broadcaster("live").await.expect("broadcast announced");
 		drop(server);
 		settle().await;
@@ -555,7 +555,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn a_replaced_identity_serves_until_it_closes() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Config::default()).unwrap();
+		let server = Server::new(origin.consume(), Config::default());
 		let old = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
@@ -592,7 +592,7 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn an_identity_gone_before_the_follower_runs_is_forgotten() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Config::default()).unwrap();
+		let server = Server::new(origin.consume(), Config::default());
 		let publication = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");
@@ -611,7 +611,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_closed_current_identity_keeps_the_open_ones() {
 		let origin = produce_origin();
-		let server = Server::new(origin.consume(), Config::default()).unwrap();
+		let server = Server::new(origin.consume(), Config::default());
 		let _old = origin
 			.route("live", moq_net::origin::RouteOptions::default())
 			.expect("publish allowed");

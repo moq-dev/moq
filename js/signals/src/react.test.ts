@@ -96,10 +96,10 @@ test("useValue moves its subscription when the component switches signals", asyn
 	expect(b.active).toBe(0);
 });
 
-test("useSignal's setter takes values and functional updates", async () => {
+test("useSignal's setter stores values as given", async () => {
 	const signal = new Counted(1);
 	const seen: number[] = [];
-	let setter: ((value: number | ((prev: number) => number)) => void) | undefined;
+	let setter: ((value: number) => void) | undefined;
 	const View = ({ source }: { source: Signal<number> }) => {
 		const [value, set] = useSignal(source);
 		seen.push(value);
@@ -116,19 +116,36 @@ test("useSignal's setter takes values and functional updates", async () => {
 	expect(signal.peek()).toBe(5);
 	expect(seen.at(-1)).toBe(5);
 
-	// Both updates read the value the previous one wrote, not the rendered one.
-	await write(() => {
-		set((prev) => prev + 1);
-		set((prev) => prev * 2);
-	});
-	expect(signal.peek()).toBe(12);
-	expect(seen.at(-1)).toBe(12);
-
 	// The setter is stable across renders of the same signal.
 	expect(setter).toBe(set);
 
 	await act(async () => root.unmount());
 	expect(signal.active).toBe(0);
+});
+
+test("useSignal stores a function value instead of calling it", async () => {
+	const first = () => "first";
+	const second = () => "second";
+	const signal = new Signal<() => string>(first);
+	let setter: ((value: () => string) => void) | undefined;
+	const seen: (() => string)[] = [];
+	const View = ({ source }: { source: Signal<() => string> }) => {
+		const [value, set] = useSignal(source);
+		seen.push(value);
+		setter = set;
+		return null;
+	};
+
+	const root = await mount(createElement(View, { source: signal }));
+	const set = setter;
+	if (!set) throw new Error("the component never rendered");
+	expect(seen.at(-1)).toBe(first);
+
+	await write(() => set(second));
+	expect(signal.peek()).toBe(second);
+	expect(seen.at(-1)).toBe(second);
+
+	await act(async () => root.unmount());
 });
 
 test("useValue re-renders after an in-place mutate", async () => {

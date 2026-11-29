@@ -7,7 +7,7 @@ use futures::{
 };
 use moq_net::{SessionError, auth, setup::Role};
 
-use super::{Caps, Grant, Pacer, Source, Token, caps, lease};
+use super::{Caps, Grant, Granted, Pacer, Source, caps, lease};
 
 /// A connection owns its lifecycle while each credential owns only its grant.
 pub(super) struct Refresh {
@@ -16,7 +16,7 @@ pub(super) struct Refresh {
 	requests_open: bool,
 	owner: lease::Consumer,
 	source: Option<Source>,
-	admitted: Token,
+	admitted: Granted,
 	stats: moq_net::stats::Session,
 	role: Option<Role>,
 	/// Boxed because a connection holds one almost always, and a B-tree leaf reserves

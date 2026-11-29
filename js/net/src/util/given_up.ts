@@ -1,6 +1,7 @@
 import { type Dispose, type GetPromise, race } from "@moq/signals";
 import type { Consumer as GroupConsumer } from "../group.ts";
 import { hooks } from "../internal.ts";
+import { watchVia } from "./watch.ts";
 
 // Why to stop writing `group`: the subscription's budget gave it up, or it failed for good
 // before it was read whole (evicted, or its copy aborted with no route to continue it). Through
@@ -71,6 +72,10 @@ export class GivenUp implements GetPromise<Error> {
 		if (this.#stop) return () => {};
 		this.#listeners.add(fn);
 		return () => this.#listeners.delete(fn);
+	}
+
+	watch(fn: (value: Error | undefined) => void): Dispose {
+		return watchVia(this, fn);
 	}
 
 	changed(): Promise<Error | undefined>;

@@ -6,7 +6,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Json from "@moq/json";
 import { Time, Track } from "@moq/net";
 import { Effect } from "@moq/signals";
-import { CatalogProducer } from "../src/catalog";
+import { CatalogProducer, serveCatalog } from "../src/catalog";
 
 async function measure(tracks: number, viewers: number, clock: Manual) {
 	const scope = new Effect();
@@ -26,7 +26,7 @@ async function measure(tracks: number, viewers: number, clock: Manual) {
 		};
 	});
 	const output = new Track.Producer("catalog.json").accept({ timescale: Time.Timescale.MILLI });
-	catalog.serve(output, scope);
+	serveCatalog(catalog, output, scope);
 	const subscribers = Array.from({ length: viewers }, () => {
 		return {
 			catalog: new Json.Snapshot.Consumer<Catalog.Root>({ track: output }),

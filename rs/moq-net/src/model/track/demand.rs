@@ -227,6 +227,7 @@ impl Subscriptions {
 		Some(Subscription {
 			ranges,
 			feed,
+			history: false,
 			resume,
 			placed,
 			cap,
@@ -352,6 +353,7 @@ impl Subscriptions {
 		Some(Subscription {
 			ranges: Vec::new(),
 			feed,
+			history: false,
 			resume,
 			placed: BTreeMap::new(),
 			cap,
@@ -722,6 +724,10 @@ pub(in crate::model) struct Prefs {
 	since: BTreeMap<u64, u64>,
 	/// How many ranges join live and follow the live edge: see [`Self::joins_live`].
 	joining: usize,
+	/// How many ranges read a group they don't name, and how many name a group to read: see
+	/// [`Self::fetches`].
+	inexact: usize,
+	named: usize,
 	/// Each range's policy, counted, those covering others first: see [`Self::policy`].
 	policies: BTreeMap<(std::cmp::Reverse<i8>, std::cmp::Reverse<super::Order>), (Policy, usize)>,
 	/// Bumped whenever the ranges change.
@@ -734,6 +740,24 @@ pub(in crate::model) struct Prefs {
 	base: u64,
 	/// The revision of the last whole replacement, which every reader behind places afresh.
 	restated: u64,
+	/// How these preferences count in the track's demand.
+	registration: Registration,
+	/// See [`Subscription::history`].
+	pub history: bool,
+}
+
+/// How a subscriber's preferences count in its track's demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Registration {
+	/// Counted until the subscriber leaves, whatever it changes to.
+	Joined,
+	/// A [history](Subscription::history) read counted until it is judged again once its
+	/// track resolves (see [`Preferences::settle`]), since a track still requested holds
+	/// nothing to judge it by. Any change joins it for good.
+	Pending,
+	/// Not counted: a history read of what the track already reached until any change, or
+	/// any read of a track already closed.
+	Apart,
 }
 
 /// What changed in a subscriber's ranges since a revision a reader saw.
@@ -757,11 +781,15 @@ impl Prefs {
 			placed: BTreeMap::new(),
 			since: BTreeMap::new(),
 			joining: 0,
+			inexact: 0,
+			named: 0,
 			policies: BTreeMap::new(),
 			revision: 0,
 			log: VecDeque::new(),
 			base: 0,
 			restated: 0,
+			registration: Registration::Apart,
+			history: value.history,
 		};
 		for (key, range) in (0..).zip(value.ranges) {
 			prefs.insert(key, (range, value.placed.get(&key).copied()), tick);
@@ -785,17 +813,30 @@ impl Prefs {
 		}
 	}
 
+	/// Whether these preferences are a fetch: a [history](Subscription::history) read that
+	/// names every group it reads, as [`Subscription::exact_bounded`] judges. Counted as the
+	/// ranges change, so a change costs only the ranges it names.
+	pub(in crate::model) fn fetches(&self) -> bool {
+		self.history && !self.feed && self.inexact == 0 && self.named > 0
+	}
+
 	/// These preferences as a [`Subscription`], its ranges in key order. Costs every range.
 	pub fn subscription(&self) -> Subscription {
 		Subscription {
 			ranges: self.ranges.values().copied().collect(),
 			feed: self.feed,
+			history: self.history,
 			resume: self.resume,
 			placed: self.placed_by_index(),
 			cap: self.cap,
 			asks: Vec::new(),
 			joins: Vec::new(),
 		}
+	}
+
+	/// Whether any range names a group by key; see [`Range::names_key`].
+	pub(in crate::model) fn names_key(&self) -> bool {
+		self.ranges.values().any(Range::names_key)
 	}
 
 	/// The group each placed join was placed at, by its index in key order, as
@@ -919,10 +960,15 @@ impl Prefs {
 	}
 
 	/// Count `range` `by` more into [`Self::joining`], where a placed join waits on no live
-	/// edge, and into [`Self::policies`].
+	/// edge, into [`Self::fetches`]' tallies, and into [`Self::policies`].
 	fn count(&mut self, range: &Range, placed: Option<u64>, by: isize) {
 		let open = range.is_open() && placed.is_none();
 		self.joining = self.joining.wrapping_add_signed(by * isize::from(open));
+		let exact = range.exact_bounded(placed.is_some());
+		self.inexact = self.inexact.wrapping_add_signed(by * isize::from(!exact));
+		self.named = self
+			.named
+			.wrapping_add_signed(by * isize::from(exact && !range.is_empty()));
 		let policy = range.policy();
 		let (_, count) = self.policies.entry(policy.rank()).or_insert((policy, 0));
 		*count = count.wrapping_add_signed(by);
@@ -1001,6 +1047,8 @@ impl Prefs {
 		self.placed.clear();
 		self.since.clear();
 		self.joining = 0;
+		self.inexact = 0;
+		self.named = 0;
 		self.policies.clear();
 		for (key, range) in (0..).zip(next.ranges) {
 			self.insert(key, (range, next.placed.get(&key).copied()), tick);
@@ -1021,20 +1069,81 @@ struct Preference {
 	subscriptions: Option<SubscriptionsLock>,
 }
 
+impl Registration {
+	/// After a change, counted for good unless the track was closed, so nothing counts it.
+	fn joined<T>(wakes: &Option<T>) -> Self {
+		match wakes {
+			Some(_) => Self::Joined,
+			None => Self::Apart,
+		}
+	}
+}
+
 impl Preferences {
+	/// Join the track's demand with `value`, unless it is a [history](Subscription::history)
+	/// read of what the track already reached. One on a track still requested joins until
+	/// the track resolves: see [`Self::settle`].
 	pub(super) fn register(state: kio::Ref<'_, TrackState>, value: Subscription) -> Self {
 		let subscriptions = (!state.is_closed()).then(|| state.subscriptions.clone());
+		let shaped = value.history && value.exact_bounded();
+		let reached = shaped && state.reached(&value);
+		// A logical track asks the copy serving it too, which holds what the front has not read.
+		let routes = (shaped && !reached).then(|| state.routes.clone()).flatten();
 		drop(state);
-		let value = Prefs::new(value, join_tick());
-		if let Some(subs) = &subscriptions {
+		let reached = reached
+			|| routes
+				.and_then(|routes| routes.serving())
+				.is_some_and(|copy| copy.reached(&value));
+		let mut value = Prefs::new(value, join_tick());
+		if let Some(subs) = subscriptions.as_ref().filter(|_| !reached) {
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(None, Some(value.contribution()), (&[], &ranges));
+			value.registration = match shaped {
+				true => Registration::Pending,
+				false => Registration::Joined,
+			};
 			wakes.wake();
 		}
 		Self(Arc::new(Preference {
 			value: kio::Producer::new(value),
 			subscriptions,
 		}))
+	}
+
+	/// Judge a history read again once its track resolved, as one registered while the
+	/// track was still requested held nothing to judge it by: one reading only what `reached`
+	/// says the track already holds leaves the demand. The publisher saw it in the meantime,
+	/// which keeps the request's SUBSCRIBE on the wire with its TRACK at every hop.
+	pub(in crate::model) fn settle(&self, reached: impl FnOnce(&Subscription) -> bool) {
+		let subscription = {
+			let value = self.0.value.read();
+			if value.registration != Registration::Pending {
+				return;
+			}
+			value.subscription()
+		};
+		// Judged unlocked: it reads the track, whose readers take this lock.
+		let history = reached(&subscription);
+		let Ok(mut value) = self.0.value.write() else {
+			return;
+		};
+		// An update since changed it, which joined it.
+		if value.registration != Registration::Pending {
+			return;
+		}
+		if !history {
+			value.registration = Registration::Joined;
+			return;
+		}
+		let mut wakes = self.0.subscriptions.as_ref().map(|subs| {
+			let ranges = value.held();
+			subs.lock().replace(Some(value.contribution()), None, (&ranges, &[]))
+		});
+		value.registration = Registration::Apart;
+		drop(value);
+		if let Some(wakes) = &mut wakes {
+			wakes.wake();
+		}
 	}
 
 	/// Replace every preference, as [`super::Subscriber::update`] does: replaced ranges are
@@ -1065,12 +1174,19 @@ impl Preferences {
 		if contribution == next_contribution && old == new {
 			return Ok(());
 		}
-		// Found before taking the lock every subscriber shares.
-		let (gone, came) = moved(&old, &new);
-		let mut wakes = self.0.subscriptions.as_ref().map(|subs| {
-			subs.lock()
-				.replace(Some(contribution), Some(next_contribution), (&gone, &came))
-		});
+		// Found before taking the lock every subscriber shares. A history read joins the demand
+		// with whatever it changes to.
+		let registered = (value.registration != Registration::Apart).then_some(contribution);
+		let (gone, came) = match registered {
+			Some(_) => moved(&old, &new),
+			None => (Vec::new(), new),
+		};
+		let mut wakes = self
+			.0
+			.subscriptions
+			.as_ref()
+			.map(|subs| subs.lock().replace(registered, Some(next_contribution), (&gone, &came)));
+		value.registration = Registration::joined(&wakes);
 		value.replace(next, join_tick(), retune);
 		drop(value);
 		if let Some(wakes) = &mut wakes {
@@ -1111,11 +1227,17 @@ impl Preferences {
 			value.touched(touched);
 		}
 		let next = value.contribution();
+		// A history read joins the demand with whatever it changes to.
+		let registered = (value.registration != Registration::Apart).then_some(contribution);
+		if registered.is_none() {
+			(gone, came) = (Vec::new(), value.held());
+		}
 		let mut wakes = self
 			.0
 			.subscriptions
 			.as_ref()
-			.map(|subs| subs.lock().replace(Some(contribution), Some(next), (&gone, &came)));
+			.map(|subs| subs.lock().replace(registered, Some(next), (&gone, &came)));
+		value.registration = Registration::joined(&wakes);
 		drop(value);
 		if let Some(wakes) = &mut wakes {
 			wakes.wake();
@@ -1147,7 +1269,7 @@ impl Preferences {
 	}
 
 	pub(in crate::model) fn same_channel(&self, other: &Self) -> bool {
-		self.0.value.same_channel(&other.0.value)
+		self.0.value.is_clone(&other.0.value)
 	}
 	pub(in crate::model) fn read(&self) -> kio::Ref<'_, Prefs> {
 		self.0.value.read()
@@ -1167,6 +1289,9 @@ impl Drop for Preference {
 	fn drop(&mut self) {
 		if let Some(subs) = &self.subscriptions {
 			let value = self.value.read();
+			if value.registration == Registration::Apart {
+				return;
+			}
 			let ranges = value.held();
 			let mut wakes = subs.lock().replace(Some(value.contribution()), None, (&ranges, &[]));
 			wakes.wake();
@@ -1254,6 +1379,7 @@ mod tests {
 			let next = Subscription {
 				ranges,
 				feed: rng.random_bool(0.25),
+				history: false,
 				resume: rng
 					.random_bool(0.5)
 					.then(|| Position::new(rng.random_range(0..8), rng.random_range(1..4))),
@@ -1285,6 +1411,86 @@ mod tests {
 		}
 		drop(slots);
 		assert_eq!(producer.subscription(), None);
+	}
+
+	/// The fetch tallies a change keeps for the ranges it names agree with judging every range.
+	#[test]
+	fn counted_fetches_match_judging_every_range() {
+		let mut rng = rand::rngs::StdRng::seed_from_u64(0x6665746368);
+		let range = |rng: &mut rand::rngs::StdRng| {
+			let start = match rng.random_range(0..4) {
+				0 => Start::Oldest,
+				1 => Start::Live { min: None, max: None },
+				_ => Start::Time(rng.random_range(0..8)),
+			};
+			let end = match rng.random_range(0..5) {
+				0 => None,
+				1 => Some(u64::MAX),
+				_ => Some(rng.random_range(0..8)),
+			};
+			Range {
+				start,
+				end,
+				..Default::default()
+			}
+		};
+		let subscription = |rng: &mut rand::rngs::StdRng, history: bool| {
+			let ranges: Vec<Range> = (0..rng.random_range(0..4)).map(|_| range(rng)).collect();
+			let placed = (0..)
+				.zip(&ranges)
+				.filter(|_| rng.random_bool(0.7))
+				.map(|(index, range)| (index, range.time().unwrap_or(0)))
+				.collect();
+			Subscription {
+				ranges,
+				feed: rng.random_bool(0.2),
+				history,
+				placed,
+				..Default::default()
+			}
+		};
+		for seed in 0..200 {
+			let history = seed % 4 != 0;
+			let preferences = Preferences::from(subscription(&mut rng, history));
+			let mut next_key = 8;
+			for step in 0..50 {
+				match rng.random_range(0..6) {
+					0 => preferences.update(subscription(&mut rng, history)).unwrap(),
+					1 => preferences.restate(subscription(&mut rng, history)).unwrap(),
+					2 => {
+						let held = preferences.read().ranges.len() as u64;
+						preferences.rekey((0..held).map(|index| 100 * seed + index)).unwrap();
+					}
+					_ => {
+						let keys: Vec<u64> = preferences.read().ranges.keys().copied().collect();
+						let mut edit = Edit::default();
+						for key in &keys {
+							if rng.random_bool(0.3) {
+								edit.retire.push(*key);
+							}
+						}
+						for _ in 0..rng.random_range(0..3) {
+							let key = match keys.is_empty() || rng.random_bool(0.5) {
+								true => {
+									next_key += 1;
+									100_000 + next_key
+								}
+								false => keys[rng.random_range(0..keys.len())],
+							};
+							let added = range(&mut rng);
+							if rng.random_bool(0.7) {
+								edit.placed.insert(key, added.time().unwrap_or(0));
+							}
+							edit.add.push((key, added));
+						}
+						preferences.edit(edit).unwrap();
+					}
+				}
+				let prefs = preferences.read();
+				let expected = prefs.history && prefs.subscription().exact_bounded();
+				assert_eq!(prefs.fetches(), expected, "seed {seed} step {step}");
+			}
+		}
 	}
 
 	struct Count(AtomicUsize);
