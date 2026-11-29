@@ -306,12 +306,18 @@ async fn a_fetched_untimed_frame_arrives_untimed() {
 			futures::future::Either::Right(_) => panic!("nothing answered the track"),
 		};
 		let groups = request.requests();
-		let _track = request.accept(untimed());
-		let request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
-			futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
-			futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
+		let track = request.accept(untimed());
+		// Lite-07 asks with a bounded SUBSCRIBE, which waits for a group not produced yet.
+		let mut group = match version {
+			"moq-lite-07-wip" => track.create_group(moq_net::group::Info { start: 3 }).unwrap(),
+			_ => {
+				let request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
+					futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
+					futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
+				};
+				request.accept(3, timed()).unwrap().expect("a fresh group")
+			}
 		};
-		let mut group = request.accept(3, timed()).unwrap().expect("a fresh group");
 		group
 			.write_frame(
 				moq_net::Timestamp::unscaled(group.start),

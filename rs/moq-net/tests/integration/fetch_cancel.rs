@@ -197,12 +197,18 @@ async fn a_refetch_within_the_linger_stays_on_the_relay(version: &str) {
 		futures::future::Either::Right(_) => panic!("nothing answered the track"),
 	};
 	let groups = request.requests();
-	let _track = request.accept(timed());
-	let request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
-		futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
-		futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
+	let track = request.accept(timed());
+	// Lite-07 asks with a bounded SUBSCRIBE, which waits for a group not produced yet.
+	let mut group = match version.to_string().as_str() {
+		"moq-lite-07-wip" => track.create_group(moq_net::group::Info { start: 0 }).unwrap(),
+		_ => {
+			let request = match futures::future::select(std::pin::pin!(groups.requested_fill()), &mut waiting).await {
+				futures::future::Either::Left((request, _)) => request.expect("the fetch reaches the publisher"),
+				futures::future::Either::Right(_) => panic!("nothing answered the fetch"),
+			};
+			request.accept(0, timed()).unwrap().expect("a fresh group")
+		}
 	};
-	let mut group = request.accept(0, timed()).unwrap().expect("a fresh group");
 	group
 		.write_frame(group.at_start(), Bytes::from_static(b"segment"))
 		.unwrap();

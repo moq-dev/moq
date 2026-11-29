@@ -3,7 +3,9 @@
 //! A fetch-only reader's first FETCH goes upstream with the request for the track's info
 //! (TRACK on moq-lite, TRACK_STATUS on moq-transport) at every hop, rather than a round trip
 //! after it. The fetched group still waits for that info before it is handed out; see
-//! `model::resume`'s staged copies.
+//! `model::resume`'s staged copies. On lite-07 the fetch is a bounded SUBSCRIBE, so a group
+//! the publisher has not produced yet reaches it as subscription demand, which the group
+//! answers once produced, as it would any subscription.
 
 use crate::support;
 use support::AppendNext;
@@ -50,6 +52,13 @@ struct Held {
 	_links: Vec<MockPair>,
 }
 
+/// How the fetch reached the publisher: as a fill, or on lite-07 as subscription demand for a
+/// group not produced yet.
+enum Ask {
+	Fill(moq_net::track::FillGroups),
+	Subscribed,
+}
+
 /// A publisher whose track is requested on demand, so the test decides when its info goes
 /// out; a reader `relays` hops away fetches its group 0. Returns the publisher's pending
 /// request once the fetch reached it, before anything answered the info.
@@ -58,7 +67,7 @@ async fn fetch_ahead(
 	relays: u64,
 ) -> (
 	moq_net::track::Request,
-	moq_net::track::FillGroups,
+	Ask,
 	kio::clock::sim::JoinHandle<Result<moq_net::group::Consumer, Error>>,
 	Held,
 ) {
@@ -84,20 +93,32 @@ async fn fetch_ahead(
 		.unwrap();
 	let fetching = kio::clock::sim::spawn(async move { remote.track("video").unwrap().fetch_group(0, None).await });
 
-	let request = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
+	let mut request = kio::clock::timeout(TIMEOUT, dynamic.requested_track())
 		.await
 		.expect("the info request arrives")
 		.unwrap();
-	let fill = kio::clock::timeout(TIMEOUT, request.requests().requested_fill())
-		.await
-		.unwrap_or_else(|_| panic!("{version}: the FETCH waited for the info"))
-		.unwrap();
+	let ask = match version == "moq-lite-07-wip".parse::<Version>().unwrap() {
+		true => {
+			while request.subscription().is_none() {
+				kio::clock::timeout(TIMEOUT, request.subscription_changed())
+					.await
+					.unwrap_or_else(|_| panic!("{version}: the SUBSCRIBE waited for the info"));
+			}
+			Ask::Subscribed
+		}
+		false => Ask::Fill(
+			kio::clock::timeout(TIMEOUT, request.requests().requested_fill())
+				.await
+				.unwrap_or_else(|_| panic!("{version}: the FETCH waited for the info"))
+				.unwrap(),
+		),
+	};
 	let held = Held {
 		_publisher: publisher,
 		_broadcast: broadcast,
 		_links: links,
 	};
-	(request, fill, fetching, held)
+	(request, ask, fetching, held)
 }
 
 /// The FETCH is on the wire before the info is answered, at every hop, and the group comes
@@ -106,9 +127,12 @@ async fn fetch_ahead(
 async fn the_first_fetch_goes_out_with_the_info_request() {
 	for version in VERSIONS {
 		for relays in [0, 1] {
-			let (request, fill, fetching, _held) = fetch_ahead(version, relays).await;
-			let _track = request.accept(timed());
-			let mut group = fill.accept(0, timed()).unwrap().expect("a fresh group");
+			let (request, ask, fetching, _held) = fetch_ahead(version, relays).await;
+			let track = request.accept(timed());
+			let mut group = match ask {
+				Ask::Fill(fill) => fill.accept(0, timed()).unwrap().expect("a fresh group"),
+				Ask::Subscribed => track.create_group(moq_net::group::Info { start: 0 }).unwrap(),
+			};
 			group.write_frame(group.at_start(), b"early".as_ref()).unwrap();
 			group.finish().unwrap();
 			let mut fetched = kio::clock::timeout(TIMEOUT, fetching)
@@ -131,14 +155,14 @@ async fn the_first_fetch_goes_out_with_the_info_request() {
 async fn a_refused_info_fails_the_fetch_sent_with_it() {
 	for version in VERSIONS {
 		for relays in [0, 1] {
-			let (request, fill, fetching, _held) = fetch_ahead(version, relays).await;
+			let (request, ask, fetching, _held) = fetch_ahead(version, relays).await;
 			request.reject(Error::NotFound);
 			let res = kio::clock::timeout(TIMEOUT, fetching)
 				.await
 				.unwrap_or_else(|_| panic!("{version}, {relays} relays: the fetch never ended"))
 				.expect("fetch panicked");
 			assert!(res.is_err(), "{version}, {relays} relays: fetched past a refused info");
-			drop(fill);
+			drop(ask);
 		}
 	}
 }

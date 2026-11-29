@@ -188,10 +188,10 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 	.expect("timed out");
 }
 
-/// Cancelling a pending one-shot SUBSCRIBE + immediate FIN sends STOP_SENDING and cancels
-/// the publisher's fill request promptly.
+/// Cancelling a pending one-shot SUBSCRIBE + immediate FIN for a group not produced yet sends
+/// STOP_SENDING and withdraws the publisher's subscription demand promptly.
 #[kio::test]
-async fn one_shot_subscribe_fin_cancel_stops_pending_fill() {
+async fn one_shot_subscribe_fin_cancel_stops_pending_demand() {
 	kio::clock::timeout(TIMEOUT, async {
 		let publisher = origin(1, Some(cache::Pool::unbounded()));
 		let broadcast = publisher
@@ -202,7 +202,7 @@ async fn one_shot_subscribe_fin_cancel_stops_pending_fill() {
 			.create_track("video", Info::default().with_max_age(None))
 			.unwrap();
 		broadcast.announce().unwrap();
-		let requests = track.requests();
+		let mut demand = track.clone();
 
 		let viewer = origin(2, None);
 		let mut options = MockConnectOptions::new(LITE07.parse::<Version>().unwrap());
@@ -221,9 +221,11 @@ async fn one_shot_subscribe_fin_cancel_stops_pending_fill() {
 
 		let fetching =
 			kio::clock::sim::spawn(async move { remote.track("video").unwrap().fetch_group(42, None).await });
-		let fill = requests.requested_fill().await.expect("fill arrives");
-		assert_eq!(fill.start().group, 42);
-		assert_eq!(fill.end(), 43);
+		// A group past the live edge waits for the publisher to produce it, as any SUBSCRIBE does.
+		let asked = demand.subscription_changed().await.unwrap().expect("demand arrives");
+		assert_eq!(asked.ranges.len(), 1);
+		assert_eq!(asked.ranges[0].start, Start::Time(42));
+		assert_eq!(asked.ranges[0].end, Some(42));
 
 		// Dropping the caller sends STOP_SENDING on the one-shot SUBSCRIBE stream.
 		let server_resets = pair.server_transport.resets().len();
@@ -233,12 +235,13 @@ async fn one_shot_subscribe_fin_cancel_stops_pending_fill() {
 			pair.server_transport.resets().len() > server_resets,
 			"STOP_SENDING cancels the publisher's one-shot SUBSCRIBE"
 		);
+		assert!(track.subscription().is_none(), "the demand left with the SUBSCRIBE");
 		assert_eq!(
 			count_bidi(&pair.client_transport, FETCH),
 			0,
 			"lite-07 never sends FETCH"
 		);
-		drop((fill, pair, track, broadcast, publisher, viewer));
+		drop((demand, pair, track, broadcast, publisher, viewer));
 	})
 	.await
 	.expect("timed out");
@@ -393,10 +396,10 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 }
 
 /// Through a relay with a live subscription at group 66, fetching unproduced group 67 via
-/// one-shot SUBSCRIBE reaches the publisher's fill handler (exact Position never falls back
+/// one-shot SUBSCRIBE waits for the publisher to produce it (exact Position never falls back
 /// to group 66 on the relay's resume copy).
 #[kio::test]
-async fn relay_exact_position_fetch_past_live_edge_reaches_fill_handler() {
+async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 	kio::clock::timeout(TIMEOUT, async {
 		let publisher = origin(1, Some(cache::Pool::unbounded()));
 		let broadcast = publisher
@@ -407,7 +410,6 @@ async fn relay_exact_position_fetch_past_live_edge_reaches_fill_handler() {
 			.create_track("value", Info::default().with_max_age(None))
 			.unwrap();
 		broadcast.announce().unwrap();
-		let requests = track.requests();
 
 		let mut g66 = track.create_group(moq_net::group::Info { start: 66 }).unwrap();
 		g66.write_frame(Timestamp::unscaled(66), b"66".as_slice()).unwrap();
@@ -451,24 +453,19 @@ async fn relay_exact_position_fetch_past_live_edge_reaches_fill_handler() {
 		let g = live.recv_group().await.unwrap().expect("group 66");
 		assert_eq!(g.start, 66);
 
-		let serve = kio::clock::sim::spawn(async move {
-			while let Ok(fill) = requests.requested_fill().await {
-				if fill.start().group == 67 {
-					assert_eq!(fill.end(), 68);
-					if let Some(mut g67) = fill.accept(67, None).unwrap() {
-						g67.write_frame(Timestamp::unscaled(67), b"67".as_slice()).unwrap();
-						g67.finish().unwrap();
-					}
-					break;
-				}
-			}
-		});
+		let track_name = remote.track("value").unwrap();
+		let fetching = kio::clock::sim::spawn(async move { track_name.fetch_group(67, None).await });
+		kio::clock::sleep(Duration::from_millis(100)).await;
+		assert!(!fetching.is_finished(), "nothing answers a group not produced yet");
 
-		let mut fetched = remote.track("value").unwrap().fetch_group(67, None).await.unwrap();
+		let mut g67 = track.create_group(moq_net::group::Info { start: 67 }).unwrap();
+		g67.write_frame(Timestamp::unscaled(67), b"67".as_slice()).unwrap();
+		g67.finish().unwrap();
+
+		let mut fetched = fetching.await.unwrap().unwrap();
 		assert_eq!(fetched.start, 67);
 		let f = fetched.read_frame().await.unwrap().expect("frame 67");
 		assert_eq!(f.payload.as_ref(), b"67");
-		serve.await.unwrap();
 		assert_eq!(count_bidi(&upstream.client_transport, FETCH), 0);
 		assert_eq!(count_bidi(&downstream.client_transport, FETCH), 0);
 
