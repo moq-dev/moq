@@ -334,6 +334,7 @@ impl Connection {
 			rem_cid_set: side.is_server(),
 			expected_token: Bytes::new(),
 			client_hello: None,
+			ack_heard: false,
 		});
 		let mut rng = StdRng::from_seed(rng_seed);
 		let path = PathData::new(remote, allow_mtud, None, 0, now, rng.random(), &config);
@@ -2167,6 +2168,9 @@ impl Connection {
 		for packet in newly_acked.elts() {
 			if let Some(info) = self.spaces[space].sent_packets.remove(packet) {
 				if let Some(acked) = info.largest_acked {
+					if let State::Handshake(state) = &mut self.state {
+						state.ack_heard |= space == SpaceId::Handshake;
+					}
 					// Assume ACKs for all packets below the largest acknowledged in `packet` have
 					// been received. This can cause the peer to spuriously retransmit if some of
 					// our earlier ACKs were lost, but allows for simpler state tracking. See
@@ -3529,6 +3533,7 @@ impl Connection {
 					expected_token: Bytes::new(),
 					rem_cid_set: false,
 					client_hello: None,
+					ack_heard: false,
 				});
 				Ok(())
 			}
@@ -3693,6 +3698,22 @@ impl Connection {
 			if self.spaces[space].crypto_stream.bytes_read() == read {
 				self.recover_crypto_early(now, Missing::Ours);
 			}
+		} else if space == SpaceId::Handshake
+			&& self.side.is_server()
+			&& let State::Handshake(state) = &self.state
+			&& !state.ack_heard
+			&& !self.spaces[space].has_in_flight()
+			&& self.spaces[space].pending.crypto.is_empty()
+		{
+			// A client's ACK-only packet before its Finished, leaving it holding our whole flight,
+			// such as its answer to our PING. We have nothing left to send that would carry an
+			// ACK, and until we acknowledge one of its Handshake packets it cannot declare a lost
+			// Finished lost, and keeps its PTO backed off as if we had not validated its address
+			// (RFC 9002 §6.2.1, §6.2.2.1), which can hold the Finished past a handshake timeout.
+			// RFC 9000 §13.2.1 forbids answering a non-ack-eliciting packet with another, so the
+			// ACK rides with a PING; the exchange ends once the client acknowledges one.
+			self.spaces[space].pending_acks.set_immediate_ack_required();
+			self.spaces[space].ping_pending = true;
 		}
 
 		self.write_crypto();
@@ -4725,6 +4746,12 @@ impl Connection {
 		Some(packet.payload.to_vec())
 	}
 
+	/// The largest packet number received in `space`
+	#[cfg(test)]
+	pub(crate) fn largest_received(&self, space: SpaceId) -> u64 {
+		self.spaces[space].rx_packet
+	}
+
 	/// Encrypts `payload` as this connection's next packet in `space`, untracked, so tests can
 	/// send frames a correct peer never would
 	#[cfg(test)]
@@ -5231,6 +5258,9 @@ mod state {
 		///
 		/// Only set for clients
 		pub(super) client_hello: Option<Bytes>,
+		/// The peer acknowledged a Handshake packet carrying our ACK, so it knows we validated its
+		/// address and which of its Handshake packets we lack
+		pub(super) ack_heard: bool,
 	}
 
 	#[derive(Clone)]
