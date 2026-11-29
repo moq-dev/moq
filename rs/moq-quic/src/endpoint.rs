@@ -213,7 +213,7 @@ impl Endpoint {
 		} = received;
 		// Partially decode packet or short-circuit if unable
 		let datagram_len = data.len();
-		let event = match PartialDecode::new(
+		let mut event = match PartialDecode::new(
 			data,
 			&FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
 			self.config.grease_quic_bit,
@@ -298,7 +298,6 @@ impl Endpoint {
 							.checked_add(size)
 							.is_some_and(|n| n <= config.incoming_buffer_size_total)
 					{
-						let mut event = event;
 						event.detach();
 						incoming_buffer.datagrams.push(event);
 						incoming_buffer.total_bytes += size;
@@ -307,13 +306,13 @@ impl Endpoint {
 
 					None
 				}
-				RouteDatagramTo::Connection(ch, path) => Some(DatagramEvent::ConnectionEvent(
-					ch,
-					ConnectionEvent(ConnectionEventInner::Datagram(DatagramConnectionEvent {
-						path,
-						..event
-					})),
-				)),
+				RouteDatagramTo::Connection(ch, path) => {
+					event.path = path;
+					Some(DatagramEvent::ConnectionEvent(
+						ch,
+						ConnectionEvent(ConnectionEventInner::Datagram(event)),
+					))
+				}
 			}
 		} else if event.first_decode.initial_header().is_some() {
 			// Potentially create a new connection

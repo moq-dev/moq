@@ -140,7 +140,7 @@ impl Connection {
 			.find(|&id| !self.paths.contains(id) && !mp.is_retired(id));
 		let Some(id) = id else {
 			if mp.remote_max <= mp.local_max {
-				self.spaces[SpaceId::Data].pending.paths_blocked = true;
+				self.spaces[SpaceId::Data].pending.multipath_mut().paths_blocked = true;
 				self.streams.waits.wake_transmit();
 			}
 			return Err(path::OpenError::Limit);
@@ -156,12 +156,12 @@ impl Connection {
 		path.local = Some(open.local);
 		if open.status != Status::Available {
 			path.status = (open.status, 1);
-			self.spaces[SpaceId::Data].pending.path_status(id);
+			self.spaces[SpaceId::Data].pending.multipath_mut().status(id);
 		}
 		self.insert_path(now, path);
 		if self.cids.get(id).is_none_or(|cids| cids.remote.is_none()) {
 			trace!(%id, "path waits for the peer's connection ID");
-			self.spaces[SpaceId::Data].pending.path_cids_blocked.push(id);
+			self.spaces[SpaceId::Data].pending.multipath_mut().cids_blocked(id);
 		}
 		debug!(%id, remote = %open.remote, "opening path");
 		self.streams.waits.wake_transmit();
@@ -173,7 +173,7 @@ impl Connection {
 		let path = self.paths.get_mut(id).filter(|p| p.is_open()).ok_or(path::Unknown)?;
 		if path.status.0 != status {
 			path.status = (status, path.status.1 + 1);
-			self.spaces[SpaceId::Data].pending.path_status(id);
+			self.spaces[SpaceId::Data].pending.multipath_mut().status(id);
 			self.streams.waits.wake_transmit();
 		}
 		Ok(())
@@ -382,7 +382,7 @@ impl Connection {
 		let pending = &mut self.spaces[SpaceId::Data].pending;
 		p.spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
 		pending.forget_path(path);
-		pending.abandon_path(path, VarInt::from(code));
+		pending.multipath_mut().abandon(path, VarInt::from(code));
 		if let Some(cids) = self.cids.get_mut(path) {
 			cids.remote = None;
 			cids.reset_token = None;
@@ -462,7 +462,7 @@ impl Connection {
 		mp.retired.insert_one(u64::from(path.0));
 		if let Some(max) = mp.local_max.next() {
 			mp.local_max = max;
-			self.spaces[SpaceId::Data].pending.max_path_id = true;
+			self.spaces[SpaceId::Data].pending.multipath_mut().max_path_id = true;
 		}
 		self.issue_path_cids(now);
 	}
@@ -683,7 +683,8 @@ impl Connection {
 				debug!(%path, "peer abandoned an unused path");
 				self.spaces[SpaceId::Data]
 					.pending
-					.abandon_path(path, VarInt::from(TransportErrorCode::NO_ERROR));
+					.multipath_mut()
+					.abandon(path, VarInt::from(TransportErrorCode::NO_ERROR));
 				self.retire_path_id(now, path);
 			}
 			// Late, for a path already freed
@@ -744,13 +745,13 @@ impl Connection {
 			cids,
 			stats,
 		} = frames;
-		let Some(mp) = multipath else {
+		let (Some(mp), Some(pending)) = (multipath, pending.multipath.as_deref_mut()) else {
 			return;
 		};
 
 		// PATH_ABANDON, until the path is freed
 		while buf.len() + frame::PathAbandon::SIZE_BOUND < max_size {
-			let Some((path, error_code)) = pending.path_abandon.pop() else {
+			let Some((path, error_code)) = pending.abandon.pop() else {
 				break;
 			};
 			if !paths.contains(path) && !mp.is_retired(path) {
@@ -762,13 +763,17 @@ impl Connection {
 				error_code,
 			}
 			.encode(buf);
-			sent.retransmits.get_or_create().path_abandon.push((path, error_code));
+			sent.retransmits
+				.get_or_create()
+				.multipath_mut()
+				.abandon
+				.push((path, error_code));
 			stats.path_abandon += 1;
 		}
 
 		// PATH_STATUS_AVAILABLE and PATH_STATUS_BACKUP, each path's latest
 		while buf.len() + frame::PathStatus::SIZE_BOUND < max_size {
-			let Some(path) = pending.path_status.pop() else {
+			let Some(path) = pending.status.pop() else {
 				break;
 			};
 			let Some(p) = paths.get(path).filter(|p| p.is_open()) else {
@@ -782,7 +787,7 @@ impl Connection {
 				status,
 			}
 			.encode(buf);
-			sent.retransmits.get_or_create().path_status.push(path);
+			sent.retransmits.get_or_create().multipath_mut().status.push(path);
 			stats.path_status += 1;
 		}
 
@@ -791,7 +796,7 @@ impl Connection {
 			pending.max_path_id = false;
 			trace!(max = %mp.local_max, "MAX_PATH_ID");
 			frame::encode_path_limit(frame::FrameType::MAX_PATH_ID, mp.local_max.into(), buf);
-			sent.retransmits.get_or_create().max_path_id = true;
+			sent.retransmits.get_or_create().multipath_mut().max_path_id = true;
 			stats.max_path_id += 1;
 		}
 
@@ -800,13 +805,13 @@ impl Connection {
 			pending.paths_blocked = false;
 			trace!(max = %mp.remote_max, "PATHS_BLOCKED");
 			frame::encode_path_limit(frame::FrameType::PATHS_BLOCKED, mp.remote_max.into(), buf);
-			sent.retransmits.get_or_create().paths_blocked = true;
+			sent.retransmits.get_or_create().multipath_mut().paths_blocked = true;
 			stats.paths_blocked += 1;
 		}
 
 		// PATH_CIDS_BLOCKED, while the path still has none of the peer's CIDs
 		while buf.len() + frame::PATH_LIMIT_SIZE_BOUND < max_size {
-			let Some(path) = pending.path_cids_blocked.pop() else {
+			let Some(path) = pending.cids_blocked.pop() else {
 				break;
 			};
 			if cids.get(path).is_none_or(|cids| cids.remote.is_some()) {
@@ -814,7 +819,7 @@ impl Connection {
 			}
 			trace!(%path, "PATH_CIDS_BLOCKED");
 			frame::encode_path_cids_blocked(path.into(), VarInt(0), buf);
-			sent.retransmits.get_or_create().path_cids_blocked.push(path);
+			sent.retransmits.get_or_create().multipath_mut().cids_blocked.push(path);
 			stats.path_cids_blocked += 1;
 		}
 	}

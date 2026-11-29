@@ -232,14 +232,15 @@ impl PacketBuilder {
 
 		p.data.sent(exact_number, packet, &mut p.spaces[space_id]);
 		p.stats.sent_packets += 1;
+		if size != 0 && ack_eliciting {
+			p.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
+			if space_id == SpaceId::Data {
+				p.heard_since_sent = false;
+			}
+		}
 		conn.reset_keep_alive(now, path);
 		if size != 0 {
 			if ack_eliciting {
-				let p = &mut conn.paths[path];
-				p.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
-				if space_id == SpaceId::Data {
-					p.heard_since_sent = false;
-				}
 				if conn.permit_idle_reset {
 					conn.reset_idle_timeout(now, space_id);
 				}

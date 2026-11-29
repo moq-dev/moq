@@ -1,6 +1,7 @@
 use std::{
 	cmp,
 	collections::VecDeque,
+	mem,
 	net::{IpAddr, SocketAddr},
 };
 
@@ -416,72 +417,115 @@ pub(super) enum Lifecycle {
 	},
 }
 
-/// A small map keyed by path ID, kept in ID order
+/// A small map keyed by path ID, kept in ID order, never empty
 ///
-/// It holds no more entries than the local path limit, so a scan beats hashing.
+/// It holds no more entries than the local path limit, so a scan beats hashing. The lowest ID's
+/// entry sits inline: without multipath it is the only one, and the send and receive paths look
+/// a path up dozens of times per packet, so finding it costs one comparison and no indirection.
+/// A connection keeps an open path, and that path's connection IDs, for as long as it lives, so
+/// neither of its maps ever empties.
 #[derive(Debug)]
-pub(super) struct PathMap<T>(Vec<(PathId, T)>);
-
-impl<T> Default for PathMap<T> {
-	fn default() -> Self {
-		Self(Vec::new())
-	}
+pub(super) struct PathMap<T> {
+	first: (PathId, T),
+	/// The entries after the first, in ID order
+	rest: Vec<(PathId, T)>,
 }
 
 impl<T> PathMap<T> {
-	pub(super) fn get(&self, id: PathId) -> Option<&T> {
-		self.0.iter().find(|(p, _)| *p == id).map(|(_, x)| x)
+	pub(super) fn new(id: PathId, value: T) -> Self {
+		Self {
+			first: (id, value),
+			rest: Vec::new(),
+		}
 	}
 
+	#[inline]
+	pub(super) fn get(&self, id: PathId) -> Option<&T> {
+		match &self.first {
+			(first, x) if *first == id => Some(x),
+			_ => self.rest.iter().find(|(p, _)| *p == id).map(|(_, x)| x),
+		}
+	}
+
+	#[inline]
 	pub(super) fn get_mut(&mut self, id: PathId) -> Option<&mut T> {
-		self.0.iter_mut().find(|(p, _)| *p == id).map(|(_, x)| x)
+		match &mut self.first {
+			(first, x) if *first == id => Some(x),
+			_ => self.rest.iter_mut().find(|(p, _)| *p == id).map(|(_, x)| x),
+		}
 	}
 
 	pub(super) fn contains(&self, id: PathId) -> bool {
-		self.0.iter().any(|(p, _)| *p == id)
+		self.get(id).is_some()
 	}
 
 	/// Insert `value` for `id`, which must be absent
 	pub(super) fn insert(&mut self, id: PathId, value: T) -> &mut T {
-		let at = self.0.partition_point(|(p, _)| *p < id);
-		debug_assert!(self.0.get(at).is_none_or(|(p, _)| *p != id), "{id} inserted twice");
-		self.0.insert(at, (id, value));
-		&mut self.0[at].1
+		debug_assert!(!self.contains(id), "{id} inserted twice");
+		if id < self.first.0 {
+			let old = mem::replace(&mut self.first, (id, value));
+			self.rest.insert(0, old);
+			return &mut self.first.1;
+		}
+		let at = self.rest.partition_point(|(p, _)| *p < id);
+		self.rest.insert(at, (id, value));
+		&mut self.rest[at].1
 	}
 
+	/// Remove `id`'s entry, unless it is the last, which the map keeps
 	pub(super) fn remove(&mut self, id: PathId) -> Option<T> {
-		let at = self.0.iter().position(|(p, _)| *p == id)?;
-		Some(self.0.remove(at).1)
+		if self.first.0 != id {
+			let at = self.rest.iter().position(|(p, _)| *p == id)?;
+			return Some(self.rest.remove(at).1);
+		}
+		debug_assert!(!self.rest.is_empty(), "removing {id}, the last entry");
+		if self.rest.is_empty() {
+			return None;
+		}
+		let next = self.rest.remove(0);
+		Some(mem::replace(&mut self.first, next).1)
+	}
+
+	fn entries(&self) -> impl Iterator<Item = &(PathId, T)> {
+		std::iter::once(&self.first).chain(&self.rest)
 	}
 
 	pub(super) fn ids(&self) -> impl Iterator<Item = PathId> + '_ {
-		self.0.iter().map(|(p, _)| *p)
+		self.entries().map(|(p, _)| *p)
 	}
 
 	pub(super) fn values(&self) -> impl Iterator<Item = &T> {
-		self.0.iter().map(|(_, x)| x)
+		self.entries().map(|(_, x)| x)
 	}
 
 	pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-		self.0.iter_mut().map(|(_, x)| x)
+		std::iter::once(&mut self.first).chain(&mut self.rest).map(|(_, x)| x)
 	}
 
 	pub(super) fn len(&self) -> usize {
-		self.0.len()
+		1 + self.rest.len()
 	}
 }
 
 impl<T> std::ops::Index<PathId> for PathMap<T> {
 	type Output = T;
+	#[inline]
 	fn index(&self, id: PathId) -> &T {
-		self.get(id).unwrap_or_else(|| panic!("no {id}"))
+		self.get(id).unwrap_or_else(|| missing(id))
 	}
 }
 
 impl<T> std::ops::IndexMut<PathId> for PathMap<T> {
+	#[inline]
 	fn index_mut(&mut self, id: PathId) -> &mut T {
-		self.get_mut(id).unwrap_or_else(|| panic!("no {id}"))
+		self.get_mut(id).unwrap_or_else(|| missing(id))
 	}
+}
+
+#[cold]
+#[inline(never)]
+fn missing(id: PathId) -> ! {
+	panic!("no {id}")
 }
 
 /// Congestion metrics as described in [`recovery_metrics_updated`].
@@ -734,6 +778,31 @@ mod tests {
 
 	const PATH: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 443);
 	const OTHER: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 4433);
+
+	/// The map stays in ID order whichever entry comes and goes, the inline first one included.
+	#[test]
+	fn path_map_keeps_id_order() {
+		let mut map = PathMap::new(PathId(3), 13);
+		for id in [1, 5, 0, 4] {
+			*map.insert(PathId(id), id) += 10;
+		}
+		let ids = |map: &PathMap<u32>| map.ids().map(|id| id.0).collect::<Vec<_>>();
+		assert_eq!(ids(&map), [0, 1, 3, 4, 5]);
+		assert_eq!(map.values().copied().collect::<Vec<_>>(), [10, 11, 13, 14, 15]);
+
+		assert_eq!(map.remove(PathId(0)), Some(10));
+		assert_eq!(map.remove(PathId(4)), Some(14));
+		assert_eq!(map.remove(PathId(2)), None);
+		assert_eq!(ids(&map), [1, 3, 5]);
+		assert_eq!(map[PathId(1)], 11);
+		assert_eq!(map.get(PathId(0)), None);
+
+		assert_eq!(map.remove(PathId(1)), Some(11));
+		assert_eq!(map.remove(PathId(5)), Some(15));
+		assert_eq!((ids(&map), map.len()), (vec![3], 1));
+		map.insert(PathId(7), 7);
+		assert_eq!(ids(&map), [3, 7]);
+	}
 
 	/// Two challenges on the current path before we transmit, as ngtcp2 sends when validating a
 	/// rebound client, are both answered, oldest first.

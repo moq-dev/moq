@@ -413,16 +413,8 @@ pub(crate) struct Retransmits {
 	pub(super) retire_cids: Vec<(PathId, u64)>,
 	pub(super) ack_frequency: bool,
 	pub(super) handshake_done: bool,
-	/// Each path to send PATH_ABANDON for, with its error code
-	pub(super) path_abandon: Vec<(PathId, VarInt)>,
-	/// Each path whose latest status to send
-	pub(super) path_status: Vec<PathId>,
-	/// Whether a MAX_PATH_ID with the current limit is due
-	pub(super) max_path_id: bool,
-	/// Whether a PATHS_BLOCKED with the peer's current limit is due
-	pub(super) paths_blocked: bool,
-	/// Each path to send PATH_CIDS_BLOCKED for
-	pub(super) path_cids_blocked: Vec<PathId>,
+	/// RFC 10069's own frames, boxed so a connection without multipath carries one empty pointer
+	pub(super) multipath: Option<Box<PathFrames>>,
 	/// For each enqueued NEW_TOKEN frame, a copy of the path's remote address
 	///
 	/// There are 2 reasons this is unusual:
@@ -456,24 +448,17 @@ impl Retransmits {
 		Ok(())
 	}
 
-	/// Queue `path`'s PATH_ABANDON, once
-	pub(super) fn abandon_path(&mut self, path: PathId, code: VarInt) {
-		if !self.path_abandon.iter().any(|&(p, _)| p == path) {
-			self.path_abandon.push((path, code));
-		}
-	}
-
-	/// Queue `path`'s latest status, once
-	pub(super) fn path_status(&mut self, path: PathId) {
-		if !self.path_status.contains(&path) {
-			self.path_status.push(path);
-		}
+	/// The multipath frames queued, made on first use
+	pub(super) fn multipath_mut(&mut self) -> &mut PathFrames {
+		self.multipath.get_or_insert_default()
 	}
 
 	/// Drop what is queued only for `path`, which is gone
 	pub(super) fn forget_path(&mut self, path: PathId) {
-		self.path_status.retain(|&p| p != path);
-		self.path_cids_blocked.retain(|&p| p != path);
+		if let Some(frames) = &mut self.multipath {
+			frames.status.retain(|&p| p != path);
+			frames.cids_blocked.retain(|&p| p != path);
+		}
 		self.new_cids.retain(|cid| cid.path != path);
 		self.retire_cids.retain(|&(p, _)| p != path);
 	}
@@ -499,17 +484,59 @@ impl Retransmits {
 			&& !self.ack_frequency
 			&& !self.handshake_done
 			&& self.new_tokens.is_empty()
-			&& self.path_abandon.is_empty()
-			&& self.path_status.is_empty()
-			&& !self.max_path_id
-			&& !self.paths_blocked
-			&& self.path_cids_blocked.is_empty()
+			&& self.multipath.as_deref().is_none_or(PathFrames::is_empty)
 	}
 
 	/// Ensure `pending_retired` cannot grow without bound
 	///
 	/// Limit is somewhat arbitrary but very permissive.
 	const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::LEN as u64 * 10;
+}
+
+/// RFC 10069's frames due, each at most once
+#[derive(Debug, Default, Clone)]
+pub(super) struct PathFrames {
+	/// Each path to send PATH_ABANDON for, with its error code
+	pub(super) abandon: Vec<(PathId, VarInt)>,
+	/// Each path whose latest status to send
+	pub(super) status: Vec<PathId>,
+	/// Whether a MAX_PATH_ID with the current limit is due
+	pub(super) max_path_id: bool,
+	/// Whether a PATHS_BLOCKED with the peer's current limit is due
+	pub(super) paths_blocked: bool,
+	/// Each path to send PATH_CIDS_BLOCKED for
+	pub(super) cids_blocked: Vec<PathId>,
+}
+
+impl PathFrames {
+	/// Queue `path`'s PATH_ABANDON, once
+	pub(super) fn abandon(&mut self, path: PathId, code: VarInt) {
+		if !self.abandon.iter().any(|&(p, _)| p == path) {
+			self.abandon.push((path, code));
+		}
+	}
+
+	/// Queue `path`'s latest status, once
+	pub(super) fn status(&mut self, path: PathId) {
+		if !self.status.contains(&path) {
+			self.status.push(path);
+		}
+	}
+
+	/// Queue `path`'s PATH_CIDS_BLOCKED, once
+	pub(super) fn cids_blocked(&mut self, path: PathId) {
+		if !self.cids_blocked.contains(&path) {
+			self.cids_blocked.push(path);
+		}
+	}
+
+	fn is_empty(&self) -> bool {
+		self.abandon.is_empty()
+			&& self.status.is_empty()
+			&& !self.max_path_id
+			&& !self.paths_blocked
+			&& self.cids_blocked.is_empty()
+	}
 }
 
 /// Queue CRYPTO frames in offset order, so the lowest the peer may be missing goes first
@@ -543,17 +570,18 @@ impl ::std::ops::BitOrAssign for Retransmits {
 		self.ack_frequency |= rhs.ack_frequency;
 		self.handshake_done |= rhs.handshake_done;
 		self.new_tokens.extend_from_slice(&rhs.new_tokens);
-		for (path, code) in rhs.path_abandon {
-			self.abandon_path(path, code);
-		}
-		for path in rhs.path_status {
-			self.path_status(path);
-		}
-		self.max_path_id |= rhs.max_path_id;
-		self.paths_blocked |= rhs.paths_blocked;
-		for path in rhs.path_cids_blocked {
-			if !self.path_cids_blocked.contains(&path) {
-				self.path_cids_blocked.push(path);
+		if let Some(rhs) = rhs.multipath {
+			let frames = self.multipath_mut();
+			for (path, code) in rhs.abandon {
+				frames.abandon(path, code);
+			}
+			for path in rhs.status {
+				frames.status(path);
+			}
+			frames.max_path_id |= rhs.max_path_id;
+			frames.paths_blocked |= rhs.paths_blocked;
+			for path in rhs.cids_blocked {
+				frames.cids_blocked(path);
 			}
 		}
 	}

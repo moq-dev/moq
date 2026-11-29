@@ -255,21 +255,6 @@ impl Frame {
 		}
 	}
 
-	/// Whether RFC 10069 defines it, so only a connection that negotiated multipath accepts it
-	pub(crate) fn is_multipath(&self) -> bool {
-		match self {
-			Self::Ack(ack) => ack.path.is_some(),
-			Self::NewConnectionId(x) => x.path.is_some(),
-			Self::RetireConnectionId { path, .. } => path.is_some(),
-			Self::PathAbandon(_)
-			| Self::PathStatus(_)
-			| Self::MaxPathId(_)
-			| Self::PathsBlocked(_)
-			| Self::PathCidsBlocked { .. } => true,
-			_ => false,
-		}
-	}
-
 	pub(crate) fn is_ack_eliciting(&self) -> bool {
 		!matches!(*self, Self::Ack(_) | Self::Padding | Self::Close(_))
 	}
@@ -764,6 +749,8 @@ impl NewToken {
 pub(crate) struct Iter {
 	bytes: Bytes,
 	last_ty: Option<FrameType>,
+	/// Whether RFC 10069's frames decode, rather than fail as unknown types
+	multipath: bool,
 }
 
 impl Iter {
@@ -778,7 +765,26 @@ impl Iter {
 		Ok(Self {
 			bytes: payload,
 			last_ty: None,
+			multipath: true,
 		})
+	}
+
+	/// Decode RFC 10069's frames only when `negotiated`: to a connection that did not negotiate
+	/// multipath they are unknown frame types
+	pub(crate) fn multipath(mut self, negotiated: bool) -> Self {
+		self.multipath = negotiated;
+		self
+	}
+
+	/// The path ID, or path ID limit, that every multipath frame starts with
+	///
+	/// Checked here rather than per frame, so the frames of a connection without multipath pay
+	/// nothing for it.
+	fn path_field(&mut self) -> Result<VarInt, IterErr> {
+		if !self.multipath {
+			return Err(IterErr::InvalidFrameId);
+		}
+		Ok(self.bytes.get()?)
 	}
 
 	/// Decode the next frame and report its encoded size, including its header.
@@ -868,7 +874,7 @@ impl Iter {
 				sequence: self.bytes.get_var()?,
 			},
 			FrameType::PATH_RETIRE_CONNECTION_ID => Frame::RetireConnectionId {
-				path: Some(self.bytes.get()?),
+				path: Some(self.path_field()?),
 				sequence: self.bytes.get_var()?,
 			},
 			FrameType::ACK
@@ -878,7 +884,7 @@ impl Iter {
 			| FrameType::PATH_ACK
 			| FrameType::PATH_ACK_ECN => {
 				let path = match ty {
-					FrameType::PATH_ACK | FrameType::PATH_ACK_ECN => Some(self.bytes.get()?),
+					FrameType::PATH_ACK | FrameType::PATH_ACK_ECN => Some(self.path_field()?),
 					_ => None,
 				};
 				let largest = self.bytes.get_var()?;
@@ -916,7 +922,7 @@ impl Iter {
 			FrameType::PATH_RESPONSE => Frame::PathResponse(self.bytes.get()?),
 			FrameType::NEW_CONNECTION_ID | FrameType::PATH_NEW_CONNECTION_ID => {
 				let path = match ty {
-					FrameType::PATH_NEW_CONNECTION_ID => Some(self.bytes.get()?),
+					FrameType::PATH_NEW_CONNECTION_ID => Some(self.path_field()?),
 					_ => None,
 				};
 				let sequence = self.bytes.get_var()?;
@@ -963,21 +969,21 @@ impl Iter {
 			}),
 			FrameType::IMMEDIATE_ACK => Frame::ImmediateAck,
 			FrameType::PATH_ABANDON => Frame::PathAbandon(PathAbandon {
-				path: self.bytes.get()?,
+				path: self.path_field()?,
 				error_code: self.bytes.get()?,
 			}),
 			FrameType::PATH_STATUS_AVAILABLE | FrameType::PATH_STATUS_BACKUP => Frame::PathStatus(PathStatus {
-				path: self.bytes.get()?,
+				path: self.path_field()?,
 				sequence: self.bytes.get()?,
 				status: match ty {
 					FrameType::PATH_STATUS_BACKUP => crate::path::Status::Backup,
 					_ => crate::path::Status::Available,
 				},
 			}),
-			FrameType::MAX_PATH_ID => Frame::MaxPathId(self.bytes.get()?),
-			FrameType::PATHS_BLOCKED => Frame::PathsBlocked(self.bytes.get()?),
+			FrameType::MAX_PATH_ID => Frame::MaxPathId(self.path_field()?),
+			FrameType::PATHS_BLOCKED => Frame::PathsBlocked(self.path_field()?),
 			FrameType::PATH_CIDS_BLOCKED => Frame::PathCidsBlocked {
-				path: self.bytes.get()?,
+				path: self.path_field()?,
 				next: self.bytes.get()?,
 			},
 			_ => {
@@ -1730,7 +1736,7 @@ mod test {
 			assert_eq!(ack.path, Some(VarInt(7)));
 			assert_eq!(ack.ecn, (i == 0).then_some(ecn));
 			assert_eq!(ack.iter().collect::<Vec<_>>(), [12..=12, 3..=8]);
-			assert!(frame.is_multipath() && !frame.is_ack_eliciting());
+			assert!(!frame.is_ack_eliciting());
 		}
 		assert_matches!(
 			&frames[2],
@@ -1779,22 +1785,65 @@ mod test {
 				next: VarInt(3)
 			}
 		);
-		assert!(frames[2..].iter().all(|f| f.is_multipath() && f.is_ack_eliciting()));
+		assert!(frames[2..].iter().all(Frame::is_ack_eliciting));
 	}
 
-	/// The frames RFC 9000 defines stay outside the extension, even where a multipath one shares
-	/// their shape
+	/// Without multipath, each of RFC 10069's frames is an unknown type, while the RFC 9000 frames
+	/// that share their shape still decode
 	#[test]
-	fn plain_frames_are_not_multipath() {
-		let mut buf = Vec::new();
+	fn multipath_frames_need_multipath() {
 		let mut ranges = ArrayRangeSet::new();
 		ranges.insert(0..1);
-		Ack::encode(None, 0, &ranges, None, false, &mut buf);
-		encode_retire_connection_id(None, 0, &mut buf);
-		FrameType::PING.encode(&mut buf);
-		let frames = frames(buf);
-		assert_eq!(frames.len(), 3);
-		assert!(frames.iter().all(|f| !f.is_multipath()));
+		let cid = |path| NewConnectionId {
+			path,
+			sequence: 1,
+			retire_prior_to: 0,
+			id: ConnectionId::new(&[0xab; 8]),
+			reset_token: [0xcd; RESET_TOKEN_SIZE].into(),
+		};
+		let encoded = |encode: &dyn Fn(&mut Vec<u8>)| {
+			let mut buf = Vec::new();
+			encode(&mut buf);
+			Bytes::from(buf)
+		};
+		let decodes = |buf: &Bytes| Iter::new(buf.clone()).unwrap().multipath(false).all(|f| f.is_ok());
+
+		let plain = [
+			encoded(&|buf| Ack::encode(None, 0, &ranges, None, false, buf)),
+			encoded(&|buf| cid(None).encode(buf)),
+			encoded(&|buf| encode_retire_connection_id(None, 0, buf)),
+			encoded(&|buf| FrameType::PING.encode(buf)),
+		];
+		assert!(plain.iter().all(decodes));
+
+		let path = Some(crate::path::Id(1));
+		let multipath = [
+			encoded(&|buf| Ack::encode(path, 0, &ranges, None, false, buf)),
+			encoded(&|buf| cid(Some(VarInt(1))).encode(buf)),
+			encoded(&|buf| encode_retire_connection_id(Some(VarInt(1)), 0, buf)),
+			encoded(&|buf| {
+				PathAbandon {
+					path: VarInt(1),
+					error_code: VarInt(0),
+				}
+				.encode(buf)
+			}),
+			encoded(&|buf| {
+				PathStatus {
+					path: VarInt(1),
+					sequence: VarInt(0),
+					status: crate::path::Status::Backup,
+				}
+				.encode(buf)
+			}),
+			encoded(&|buf| encode_path_limit(FrameType::MAX_PATH_ID, VarInt(1), buf)),
+			encoded(&|buf| encode_path_limit(FrameType::PATHS_BLOCKED, VarInt(1), buf)),
+			encoded(&|buf| encode_path_cids_blocked(VarInt(1), VarInt(0), buf)),
+		];
+		for buf in &multipath {
+			assert!(!decodes(buf), "{buf:x?}");
+			assert!(Iter::new(buf.clone()).unwrap().all(|f| f.is_ok()), "{buf:x?}");
+		}
 	}
 
 	#[test]

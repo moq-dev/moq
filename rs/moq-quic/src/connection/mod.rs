@@ -315,10 +315,8 @@ impl Connection {
 		let data = PathData::new(remote, allow_mtud, None, 0, now, rng.random(), &config);
 		let mut path = Path::new(PathId::ZERO, data, now, packet_number_filter);
 		path.local_ip = local_ip;
-		let mut paths = PathMap::default();
-		paths.insert(PathId::ZERO, path);
-		let mut cids = PathMap::default();
-		cids.insert(
+		let paths = PathMap::new(PathId::ZERO, path);
+		let cids = PathMap::new(
 			PathId::ZERO,
 			Cids::new(
 				CidState::new(
@@ -687,13 +685,15 @@ impl Connection {
 		max_datagrams: usize,
 		buf: &mut Vec<u8>,
 	) -> Option<Transmit> {
+		let p = &self.paths[path];
 		// An abandoned path sends nothing more (RFC 10069 section 3.4); its acknowledgements ride
 		// the data path
-		if !self.paths[path].is_open() {
+		if !p.is_open() {
 			return None;
 		}
 		// Neither can a path without a connection ID of the peer's to send to yet
 		let dst_cid = self.cids.get(path)?.remote.as_ref()?.active();
+		let mtu = p.data.current_mtu();
 		let max_datagrams = match self.config.segmentation_offload {
 			false => 1,
 			true => max_datagrams,
@@ -702,31 +702,30 @@ impl Connection {
 		// which for a GSO batch is its datagram count. Controllers that don't compute one leave
 		// the batch bounded only by what the caller offered.
 		// <https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-06.html#section-5.6.3>
-		let max_datagrams = match self.paths[path].data.congestion.burst() {
+		let max_datagrams = match p.data.congestion.burst() {
 			Some(send_quantum) => {
-				let datagrams = send_quantum / u64::from(self.paths[path].data.current_mtu());
+				let datagrams = send_quantum / u64::from(mtu);
 				max_datagrams.min(usize::try_from(datagrams).unwrap_or(usize::MAX).max(1))
 			}
 			None => max_datagrams,
 		};
 		// Rechecked per call since MTU discovery can grow the segments. A lone datagram above the
 		// limit is left to the socket: only an IPv6 path configured past it can carry one.
-		let max_datagrams =
-			max_datagrams.min((MAX_TRANSMIT_SIZE / usize::from(self.paths[path].data.current_mtu())).max(1));
+		let max_datagrams = max_datagrams.min((MAX_TRANSMIT_SIZE / usize::from(mtu)).max(1));
 
 		let mut num_datagrams = 0;
 		// Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
 		// packets, this can be earlier than the start of the current QUIC packet.
 		let mut datagram_start = 0;
-		let mut segment_size = usize::from(self.paths[path].data.current_mtu());
+		let mut segment_size = usize::from(mtu);
 		// No datagram may outgrow what the anti-amplification limit has left (RFC 9000 §8.1). A
 		// smaller one still goes out, so a path MTU past the whole budget cannot stall the
 		// handshake.
-		if let Some(budget) = self.paths[path].data.anti_amplification_budget() {
+		if let Some(budget) = p.data.anti_amplification_budget() {
 			segment_size = segment_size.min(usize::try_from(budget).unwrap_or(usize::MAX));
 		}
 		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
-		let min_mtu = Ord::min(self.config.min_mtu, self.paths[path].data.current_mtu());
+		let min_mtu = Ord::min(self.config.min_mtu, mtu);
 
 		// A closing endpoint sends only CONNECTION_CLOSE (RFC 9000 §10.2.1), so a challenge the
 		// previous path still owes stays unsent.
@@ -743,15 +742,17 @@ impl Connection {
 
 		// If we need to send a probe, make sure we have something to send.
 		for space in SpaceId::iter() {
+			let p = &self.paths[path];
+			if p.spaces[space].loss_probes == 0 {
+				continue;
+			}
 			if space != SpaceId::Data {
 				let pending = &mut self.spaces[space].pending;
 				self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, data, &mut self.streams);
 				continue;
 			}
 
-			let pn = self.paths[path]
-				.packet_number_filter
-				.peek(&self.paths[path].spaces[SpaceId::Data]);
+			let pn = p.packet_number_filter.peek(&p.spaces[SpaceId::Data]);
 			let has_ack_eliciting_data = self.can_send_1rtt(
 				path,
 				data,
@@ -866,10 +867,17 @@ impl Connection {
 			// handle large fixed-size frames, which only exist in 1-RTT (application datagrams). We
 			// don't account for coalesced packets potentially occupying space because frames can
 			// always spill into the next datagram.
-			let pn = self.paths[path]
-				.packet_number_filter
-				.peek(&self.paths[path].spaces[SpaceId::Data]);
-			let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, Some(pn)));
+			let pn = match space_id {
+				SpaceId::Data => {
+					let p = &self.paths[path];
+					Some(p.packet_number_filter.peek(&p.spaces[SpaceId::Data]))
+				}
+				_ => None,
+			};
+			let frame_space_1rtt = match pn {
+				Some(pn) => segment_size.saturating_sub(self.predict_1rtt_overhead(path, Some(pn))),
+				None => 0,
+			};
 
 			// Is there data or a close message to send in this space?
 			let can_send = self.space_can_send(path, data, space_id, frame_space_1rtt);
@@ -950,16 +958,13 @@ impl Connection {
 				let padded = space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
 				let datagram = segment_size.max(min_packet_space(space_id) + tag_len);
 				let built = (segment_size * num_datagrams) as u64;
-				if self.paths[path]
-					.data
-					.anti_amplification_blocked(built + datagram as u64)
-				{
+				let p = &mut self.paths[path];
+				if p.data.anti_amplification_blocked(built + datagram as u64) {
 					trace!("blocked by anti-amplification");
 					break;
 				}
 				if padded
-					&& self.paths[path]
-						.data
+					&& p.data
 						.anti_amplification_blocked(built + datagram.max(usize::from(min_mtu)) as u64)
 				{
 					trace!("Initial blocked by anti-amplification");
@@ -976,15 +981,14 @@ impl Connection {
 				// (see https://github.com/quinn-rs/quinn/issues/2785)
 				// A padded Initial counts in flight even when it carries only an ACK (RFC 9002
 				// §2), so the window holds it too, though the pacer lets an ACK out at once.
-				if (ack_eliciting || padded) && self.paths[path].spaces[space_id].loss_probes == 0 && !close {
+				if (ack_eliciting || padded) && p.spaces[space_id].loss_probes == 0 && !close {
 					debug_assert!(untracked_bytes <= segment_size as u64);
 
 					// A bandwidth probe held back leaves the sender limited by the probe, as
 					// `Ready::Blocked` does, not by the window or the pacer: only data it has to
 					// send counts for those.
 					let bytes_to_send = segment_size as u64 + untracked_bytes;
-					if self.paths[path].data.in_flight.bytes + bytes_to_send > self.paths[path].data.congestion.window()
-					{
+					if p.data.in_flight.bytes + bytes_to_send > p.data.congestion.window() {
 						send_blocked = true;
 						cwnd_blocked |= !bandwidth_probe;
 						trace!("blocked by congestion control");
@@ -997,9 +1001,7 @@ impl Connection {
 						held = true;
 					}
 					// Check whether the next datagram is blocked by pacing
-					else if ack_eliciting
-						&& let Some(delay) = self.paths[path].data.congestion.pace(now, bytes_to_send)
-					{
+					else if ack_eliciting && let Some(delay) = p.data.congestion.pace(now, bytes_to_send) {
 						self.timers.set(Timer::Pacing, delay);
 						send_blocked = true;
 						if !bandwidth_probe {
@@ -1111,8 +1113,7 @@ impl Connection {
 						// first datagram or potentially pad it to `min_mtu`.
 						// A probe's duplicates split to fit any segment.
 						if space_id == SpaceId::Data && !bandwidth_probe {
-							let frame_space_1rtt =
-								segment_size.saturating_sub(self.predict_1rtt_overhead(path, Some(pn)));
+							let frame_space_1rtt = segment_size.saturating_sub(self.predict_1rtt_overhead(path, pn));
 							if self.space_can_send(path, data, space_id, frame_space_1rtt).is_empty() {
 								break;
 							}
@@ -1429,17 +1430,17 @@ impl Connection {
 		}
 
 		if cwnd_blocked {
-			self.paths[path].data.congestion.on_cwnd_limited();
+			p.data.congestion.on_cwnd_limited();
 		}
 		// A full window outranks the pacer: the pacer only matters once the window opens. The
 		// check charged a packet still being built a whole segment, so the window is full only if
 		// the finished packets left no room for another.
-		let limit = match (cwnd_blocked && self.paths[path].data.window_full(), pacing_until) {
+		let limit = match (cwnd_blocked && p.data.window_full(), pacing_until) {
 			(true, _) => Some(CongestionLimit::Window),
 			(false, Some(until)) => Some(CongestionLimit::Pacing { until }),
 			(false, None) => None,
 		};
-		self.paths[path].congestion_wait = limit.map(|limit| (now, limit));
+		p.congestion_wait = limit.map(|limit| (now, limit));
 
 		// Send MTU probe if necessary. Only probe validated paths: probes bypass the
 		// anti-amplification check above, and until a migrated path is validated, its budget is
@@ -1448,11 +1449,11 @@ impl Connection {
 		// the probe too.
 		if buf.is_empty()
 			&& self.state.is_established()
-			&& self.paths[path].data.validated
-			&& self.paths[path].data.challenge.is_none()
+			&& p.data.validated
+			&& p.data.challenge.is_none()
 			&& !send_blocked
 			&& !rate_blocked
-			&& let Some(probe_size) = self.paths[path].data.mtud.poll_transmit(now)
+			&& let Some(probe_size) = p.data.mtud.poll_transmit(now)
 			&& self.mtu_probe_cleared(now, path, probe_size)
 		{
 			let space_id = SpaceId::Data;
@@ -1491,11 +1492,10 @@ impl Connection {
 		}
 
 		trace!("sending {} bytes in {} datagrams", buf.len(), num_datagrams);
-		self.paths[path].data.total_sent = self.paths[path].data.total_sent.saturating_add(buf.len() as u64);
-
 		self.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
 
-		let p = &self.paths[path];
+		let p = &mut self.paths[path];
+		p.data.total_sent = p.data.total_sent.saturating_add(buf.len() as u64);
 		Some(Transmit {
 			remote: p.data.remote,
 			size: buf.len(),
@@ -1619,6 +1619,7 @@ impl Connection {
 			can_send.other |= self.can_send_1rtt(path, data, frame_space_1rtt);
 			// The data path acknowledges for the abandoned paths, which send nothing more
 			can_send.acks |= data
+				&& self.paths.len() > 1
 				&& self
 					.paths
 					.values()
@@ -1680,12 +1681,13 @@ impl Connection {
 				// If this packet could initiate a migration and we're a client or a server that
 				// forbids migration, drop the datagram. This could be relaxed to heuristically
 				// permit NAT-rebinding-like migration.
-				if remote != self.paths[path].data.remote && !self.side.remote_may_migrate() {
+				let p = &self.paths[path];
+				if remote != p.data.remote && !self.side.remote_may_migrate() {
 					trace!("discarding packet from unrecognized peer {}", remote);
 					return;
 				}
 
-				let was_anti_amplification_blocked = self.paths[path].data.anti_amplification_blocked(1);
+				let was_anti_amplification_blocked = p.data.anti_amplification_blocked(1);
 
 				self.stats.udp_rx.datagrams += 1;
 				self.stats.udp_rx.bytes += first_decode.len() as u64;
@@ -2587,14 +2589,14 @@ impl Connection {
 	}
 
 	fn on_loss_detection_timeout(&mut self, now: Instant, path: PathId) {
-		if let Some((_, pn_space)) = self.loss_time_and_space(path) {
+		if let Some((_, pn_space)) = Self::loss_time_and_space(&self.paths[path]) {
 			// Time threshold loss Detection
 			self.detect_lost_packets(now, path, pn_space, false);
 			self.set_loss_detection_timer(now, path);
 			return;
 		}
 
-		let Some((_, space)) = self.pto_time_and_space(now, path) else {
+		let Some((_, space)) = self.pto_time_and_space(now, &self.paths[path]) else {
 			error!(%path, "PTO expired while unset");
 			return;
 		};
@@ -2889,15 +2891,13 @@ impl Connection {
 		}
 	}
 
-	fn loss_time_and_space(&self, path: PathId) -> Option<(Instant, SpaceId)> {
-		let p = &self.paths[path];
+	fn loss_time_and_space(p: &Path) -> Option<(Instant, SpaceId)> {
 		SpaceId::iter()
 			.filter_map(|id| Some((p.spaces[id].loss_time?, id)))
 			.min_by_key(|&(time, _)| time)
 	}
 
-	fn pto_time_and_space(&self, now: Instant, path: PathId) -> Option<(Instant, SpaceId)> {
-		let p = &self.paths[path];
+	fn pto_time_and_space(&self, now: Instant, p: &Path) -> Option<(Instant, SpaceId)> {
 		let backoff = 2u32.pow(p.pto_count.min(MAX_BACKOFF_EXPONENT));
 		let mut duration = p.data.rtt.pto_base() * backoff;
 
@@ -2961,56 +2961,49 @@ impl Connection {
 			return;
 		}
 
-		// An abandoned path recovers nothing more: what it had in flight went to the others
-		if !self.paths[path].is_open() {
-			self.paths[path].timers.stop(PathTimer::LossDetection);
-			return;
-		}
-
-		if let Some((loss_time, _)) = self.loss_time_and_space(path) {
+		let p = &self.paths[path];
+		let deadline = if !p.is_open() {
+			// An abandoned path recovers nothing more: what it had in flight went to the others
+			None
+		} else if let Some((loss_time, _)) = Self::loss_time_and_space(p) {
 			// Time threshold loss detection.
-			self.paths[path].timers.set(PathTimer::LossDetection, loss_time);
-			return;
-		}
-
-		if self.paths[path].data.anti_amplification_blocked(1) {
+			Some(loss_time)
+		} else if p.data.anti_amplification_blocked(1) {
 			// We wouldn't be able to send anything, so don't bother.
-			self.paths[path].timers.stop(PathTimer::LossDetection);
-			return;
-		}
-
-		if self.paths[path].data.in_flight.ack_eliciting == 0 && self.peer_completed_address_validation() {
+			None
+		} else if p.data.in_flight.ack_eliciting == 0 && self.peer_completed_address_validation() {
 			// There is nothing to detect lost, so no timer is set. However, the client needs to arm
 			// the timer if the server might be blocked by the anti-amplification limit.
-			self.paths[path].timers.stop(PathTimer::LossDetection);
-			return;
-		}
-
-		// Determine which PN space to arm PTO for.
-		// Calculate PTO duration
-		match self.pto_time_and_space(now, path) {
-			Some((timeout, _)) => self.paths[path].timers.set(PathTimer::LossDetection, timeout),
-			None => self.paths[path].timers.stop(PathTimer::LossDetection),
+			None
+		} else {
+			// Determine which PN space to arm PTO for.
+			self.pto_time_and_space(now, p).map(|(timeout, _)| timeout)
+		};
+		let timers = &mut self.paths[path].timers;
+		match deadline {
+			Some(at) => timers.set(PathTimer::LossDetection, at),
+			None => timers.stop(PathTimer::LossDetection),
 		}
 	}
 
 	/// Probe Timeout of `path`
 	fn pto(&self, path: PathId, space: SpaceId) -> Duration {
-		let max_ack_delay = match space {
-			SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
-			SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
-		};
-		self.paths[path].data.rtt.pto_base() + max_ack_delay
+		self.paths[path].data.rtt.pto_base() + self.pto_ack_delay(space)
 	}
 
-	/// The longest probe timeout of the open paths, or of path 0 alone without multipath, which
-	/// the waits for late packets of every path take (RFC 10069 sections 2.5 and 2.6)
+	/// The longest probe timeout of the connection's paths, which the waits for late packets of
+	/// every path take (RFC 10069 sections 2.5 and 2.6)
 	fn max_pto(&self, space: SpaceId) -> Duration {
-		self.paths
-			.ids()
-			.map(|path| self.pto(path, space))
-			.max()
-			.expect("a connection keeps a path until it closes")
+		let base = self.paths.values().map(|p| p.data.rtt.pto_base()).max();
+		base.expect("a connection keeps a path until it closes") + self.pto_ack_delay(space)
+	}
+
+	/// The peer's ACK delay a probe timeout in `space` allows for
+	fn pto_ack_delay(&self, space: SpaceId) -> Duration {
+		match space {
+			SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
+			SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
+		}
 	}
 
 	fn on_packet_authenticated(
@@ -3035,7 +3028,10 @@ impl Connection {
 				self.streams.waits.wake_stale();
 			}
 			self.arm_liveness(Some(path));
-			self.reset_path_idle(now, path);
+			// Without multipath, the connection's idle timer covers its one path
+			if self.multipath.is_some() {
+				self.reset_path_idle(now, path);
+			}
 		}
 		self.reset_keep_alive(now, path);
 		self.reset_idle_timeout(now, space_id);
@@ -3091,10 +3087,9 @@ impl Connection {
 		}
 	}
 
-	/// Restart `path`'s own idle timer, after which a multipath connection abandons it; without
-	/// multipath, the connection's idle timer covers its one path
+	/// Restart `path`'s own idle timer, after which a multipath connection abandons it
 	fn reset_path_idle(&mut self, now: Instant, path: PathId) {
-		let Some(timeout) = self.idle_timeout.filter(|_| self.multipath.is_some()) else {
+		let Some(timeout) = self.idle_timeout else {
 			return;
 		};
 		let pto = self.pto(path, SpaceId::Data);
@@ -4040,15 +4035,9 @@ impl Connection {
 		let mut close = None;
 		let payload_len = payload.len();
 		let mut ack_eliciting = false;
-		let mut frames = frame::Iter::new(payload)?;
+		let mut frames = frame::Iter::new(payload)?.multipath(self.multipath.is_some());
 		while let Some((result, frame_size)) = frames.next_with_size() {
 			let frame = result?;
-			// RFC 10069's frames are unknown types to a connection that did not negotiate it
-			if frame.is_multipath() && self.multipath.is_none() {
-				let mut err = TransportError::FRAME_ENCODING_ERROR("multipath frame without multipath");
-				err.frame = Some(frame.ty());
-				return Err(err);
-			}
 			let span = match frame {
 				Frame::Padding => continue,
 				_ => Some(trace_span!("frame", ty = %frame.ty())),
@@ -5301,6 +5290,7 @@ impl Connection {
 	/// its own challenges and responses
 	///
 	/// See also `self.space(SpaceId::Data).can_send()`
+	#[inline]
 	fn can_send_1rtt(&self, path: PathId, data: bool, max_size: usize) -> bool {
 		let p = &self.paths[path];
 		(data && (self.streams.can_send_frames(max_size) || self.streams.owes_streams_blocked()))
