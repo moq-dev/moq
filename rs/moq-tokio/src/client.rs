@@ -121,6 +121,9 @@ impl Client {
 		quic.validate()?;
 		config.backoff.validate()?;
 		config.websocket.validate()?;
+		if config.resolve().timeout.is_some_and(|timeout| timeout.is_zero()) {
+			return Err(Error::ZeroBound("connect.timeout"));
+		}
 
 		// Only the rustls-backed transports use this. The plaintext qmux
 		// transports must not require a rustls crypto provider.
@@ -225,7 +228,7 @@ impl Client {
 	}
 
 	/// Price the links this client dials; see [`moq_net::Client::with_cost`].
-	pub fn with_cost(mut self, cost: u64) -> Self {
+	pub fn with_cost(mut self, cost: impl Into<moq_net::origin::Cost>) -> Self {
 		self.moq = self.moq.with_cost(cost);
 		self
 	}
@@ -730,6 +733,19 @@ mod tests {
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
 		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
+	}
+
+	/// `none` turns the connect deadline off; a zero one, which used to, is refused.
+	#[tokio::test]
+	async fn a_zero_connect_timeout_is_refused() {
+		let config = crate::connect::Config {
+			timeout: Some(std::time::Duration::ZERO.into()),
+			..Default::default()
+		};
+		assert!(matches!(
+			config.init(Default::default()),
+			Err(Error::ZeroBound("connect.timeout"))
+		));
 	}
 
 	/// A client certificate refuses every scheme that can't present it, before dialing.

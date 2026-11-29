@@ -21,7 +21,7 @@
 //! | Module | Entry point |
 //! | --- | --- |
 //! | [`tcp`] | [`tcp::connect`], [`tcp::accept`] |
-//! | `uds` (Unix only) | `uds::connect`, `uds::accept` |
+//! | `unix` (Unix only) | `unix::connect`, `unix::accept` |
 //! | [`tls`] | [`tls::Client`], [`tls::Server`] |
 //! | [`ws`] | [`ws::Client`], [`ws::Server`], [`ws::Upgraded`] |
 //! | [`transport`] | [`transport::Transport`] |
@@ -52,7 +52,7 @@ pub mod tcp;
 
 /// Unix domain socket transport.
 #[cfg(unix)]
-pub mod uds;
+pub mod unix;
 
 /// TLS over TCP transport.
 pub mod tls;

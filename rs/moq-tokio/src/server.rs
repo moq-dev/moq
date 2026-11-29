@@ -1427,9 +1427,8 @@ impl Request {
 
 	/// Reject the session. The transport is already accepted, so this closes the
 	/// just-established MoQ session with `code` rather than answering the transport handshake.
-	pub async fn reject(self, code: moq_net::SessionError) -> crate::Result<()> {
+	pub fn reject(self, code: moq_net::SessionError) {
 		self.handshake.close(code.into());
-		Ok(())
 	}
 
 	/// Publish the given origin to the session.
@@ -1664,8 +1663,9 @@ impl Request {
 		self.handshake.peer_implementation()
 	}
 
-	/// The credential a moq-transport client presented in its SETUP's `AUTHORIZATION
-	/// TOKEN` option, unverified. moq-lite sessions return `None`.
+	/// The connection credential the client presented in its SETUP, unverified:
+	/// moq-transport's `AUTHORIZATION TOKEN` option, or moq-lite-07's Token parameter.
+	/// Older moq-lite versions carry none, so they return `None`.
 	///
 	/// Like [`query`](Self::query), it can hold a credential. Avoid logging it.
 	pub fn token(&self) -> Option<&moq_net::setup::Token> {
@@ -1955,7 +1955,7 @@ mod tests {
 				let mut config = qmux::Config::new(qmux::Version::QMux01);
 				config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]);
 				let session = crate::spawn_qmux(
-					qmux::uds::connect(&path, config)
+					qmux::unix::connect(&path, config)
 						.await
 						.expect("allowed peer negotiates"),
 				);
@@ -2010,7 +2010,7 @@ mod tests {
 		tokio::select! {
 			biased;
 			_ = stalled.read_to_end(&mut remaining) => panic!("first handshake ended before second completed"),
-			result = qmux::uds::connect(&path, { let mut config = qmux::Config::new(qmux::Version::QMux01); config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]); config }) => {
+			result = qmux::unix::connect(&path, { let mut config = qmux::Config::new(qmux::Version::QMux01); config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]); config }) => {
 				let _session = result.expect("second handshake completes");
 			}
 		}

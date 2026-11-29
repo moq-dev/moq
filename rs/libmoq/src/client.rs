@@ -37,11 +37,12 @@ pub struct Quic<'a> {
 
 impl Quic<'_> {
 	pub fn parse(self) -> Result<moq_tokio::quic::Config, Error> {
-		let micros = |us: u64| std::time::Duration::from_micros(us).into();
+		let micros = std::time::Duration::from_micros;
 		let mut quic = moq_tokio::quic::Config::default();
 		quic.max_streams = self.max_streams;
-		quic.idle_timeout = self.idle_timeout_us.map(micros);
-		quic.ping_interval = self.ping_interval_us.map(micros);
+		// The C ABI spells "none" and "derive" as zero, which moq-tokio refuses.
+		quic.idle_timeout = self.idle_timeout_us.map(|us| (us > 0).then(|| micros(us)).into());
+		quic.ping_interval = self.ping_interval_us.filter(|&us| us > 0).map(|us| micros(us).into());
 		quic.gso = self.gso;
 		quic.mtu_discovery = self.mtu_discovery;
 		if let Some(algorithm) = self.congestion_control {

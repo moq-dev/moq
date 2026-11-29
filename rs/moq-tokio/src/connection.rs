@@ -2325,7 +2325,7 @@ mod tests {
 		// jumps to it whenever the runtime idles. Linux and macOS refuse a loopback
 		// connect inside the call, but Windows reports it later, after retrying the
 		// SYN, so the connect deadline or the Happy Eyeballs stagger would fire first.
-		config.timeout = Some((Duration::ZERO).into());
+		config.timeout = Some(crate::cli::Bound::NONE);
 		config.race = Some((Duration::ZERO).into());
 		let client = config.init(Default::default()).expect("build client");
 

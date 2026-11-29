@@ -368,8 +368,8 @@ impl Listener {
 		})
 	}
 
-	/// Serve TLS with `config`, built from `serve` with an ALPN list that already
-	/// names each `qmux-01.<protocol>` pair to accept.
+	/// Serve TLS with `config`, built from `serve`, accepting each `qmux-01.<protocol>`
+	/// pair of [`with_protocols`](Self::with_protocols).
 	pub(crate) fn with_tls(mut self, serve: crate::tls::Serve, config: std::sync::Arc<rustls::ServerConfig>) -> Self {
 		self.tls = Some(qmux::tls::Server::new(config).with_session_config(self.session.clone()));
 		self.serve = Some(serve);
@@ -419,12 +419,8 @@ impl Listener {
 
 	/// Accept the next connection, performing the TLS (when configured) and qmux
 	/// handshakes.
-	///
-	/// A failed `accept(2)` is handled here rather than yielded: it is classified,
-	/// counted, logged, and paced by [`accept_health`](Self::accept_health), then
-	/// retried, because the caller has no better answer than to ask again. A
-	/// per-connection *handshake* failure is still returned as an error.
-	pub async fn accept(&self) -> Result<qmux::Session> {
+	#[cfg(test)]
+	pub(crate) async fn accept(&self) -> Result<qmux::Session> {
 		crate::runtime::scope(async move { self.accept_pending().await.await.map(|(session, _)| session) }).await
 	}
 
@@ -437,7 +433,11 @@ impl Listener {
 		let mut config = self.session.clone();
 		config.version = WIRE_VERSION;
 		config.protocol = qmux::Protocol::Negotiate(self.protocols.clone());
-		let tls = self.tls.clone();
+		// The ALPN names the wire format too, so only the prefixed pairs are accepted.
+		let tls = self.tls.clone().map(|tls| {
+			tls.with_protocols(self.protocols.iter().map(|alpn| (alpn.as_str(), &[WIRE_VERSION][..])))
+				.require_protocol()
+		});
 		async move {
 			let session = match tls {
 				Some(tls) => tls.accept(stream).await.map(crate::spawn_qmux),

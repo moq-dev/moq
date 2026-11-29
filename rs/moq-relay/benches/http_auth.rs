@@ -75,7 +75,7 @@ impl Fixture {
 		// No admission timeout, so held requests stay waiting however long setup and the
 		// measurement take.
 		let mut listen = moq_tokio::listen::Config::default();
-		listen.timeout = Some(std::time::Duration::ZERO.into());
+		listen.timeout = Some(moq_tokio::cli::Bound::NONE);
 		let web = web::Web::new(auth, cluster, certificates, config)
 			.with_listen(&listen)
 			.bind()

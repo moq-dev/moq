@@ -6,37 +6,6 @@ How to update your code for each breaking change, newest first.
 
 Everything below breaks code written against `0.6.4`, the last release.
 
-### `ProducerWeak` and `ConsumerWeak` renamed to `UncountedProducer` and `UncountedConsumer` ([moq-dev/moq#9931](https://github.com/moq-dev/moq/pull/9931))
-
-Both keep the channel's state allocated, unlike `Weak`, so "weak" named the wrong
-property: what they lack is a place in the producer and consumer counts. Behavior is
-unchanged. Rename:
-
-| Before | After |
-| --- | --- |
-| `ProducerWeak<T>` | `UncountedProducer<T>` |
-| `ConsumerWeak<T>` | `UncountedConsumer<T>` |
-| `Producer::weak()` | `Producer::uncounted()` |
-| `Consumer::weak()` | `Consumer::uncounted()` |
-| `ProducerWeak::produce()` | `UncountedProducer::upgrade()`, like `Weak::upgrade()` |
-| `ProducerWeak::consume_weak()` | `UncountedProducer::consume_uncounted()` |
-
-`Weak` and `Producer::downgrade()` are unchanged: reach for them when the handle is
-stored inside the state it points at.
-
-### `same_channel` renamed to `is_clone` ([moq-dev/moq#9931](https://github.com/moq-dev/moq/pull/9931))
-
-`Producer`, `Consumer`, `UncountedProducer`, `UncountedConsumer`, `Shared`, and `Queue`
-name the identity check `is_clone`, as `Lock` already did. Rename each
-`a.same_channel(&b)` to `a.is_clone(&b)`.
-
-### `Producer::close` returns `Closed` ([moq-dev/moq#9931](https://github.com/moq-dev/moq/pull/9931))
-
-`Producer::close()` returns `Result<(), Closed>` instead of handing back a read guard
-on an already-closed channel, which held the channel's lock for as long as the caller
-kept the result. Code that only checked `is_ok()`/`is_err()` compiles unchanged; call
-`read()` for the final state.
-
 ### `Wall::MOQ_EPOCH` removed and `MOQ_SIM_SEED` renamed ([kixel-ai/kio#22](https://github.com/kixel-ai/kio/pull/22))
 
 kio no longer names MoQ.
