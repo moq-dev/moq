@@ -10421,6 +10421,46 @@ mod tests {
 		drop(reader);
 	}
 
+	/// Abandoning a track at its declared end ends the publisher's session too, whether a
+	/// reader still wants the track or only holds it: the reader keeps the groups, not the session.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_abandoned_track_releases_its_session() {
+		for wanted in [true, false] {
+			let registry = stats::Registry::new(stats::Config::new());
+			let producer = origin(1).produce().with_stats(
+				registry
+					.tier(stats::Tier::default())
+					.session(crate::stats::SessionInfo::new(crate::Path::from_static("room"))),
+			);
+			let route = producer.route("room/alice", RouteOptions::default()).unwrap();
+			let mut track = route
+				.broadcast()
+				.create_track("video", crate::track::Info::timed())
+				.unwrap();
+			let subscriber = track.subscribe(None);
+			let consumer = track.consume();
+			track
+				.create_group(crate::group::Info { start: 0 })
+				.unwrap()
+				.finish()
+				.unwrap();
+			track.finish_at(crate::track::Position::group(3)).unwrap();
+			let subscriber = wanted.then_some(subscriber);
+
+			track.abandon();
+			drop((route, producer));
+			let active: u64 = registry
+				.snapshot()
+				.sessions()
+				.into_iter()
+				.map(|(_, presence)| presence.active())
+				.sum();
+			assert_eq!(active, 0, "the publisher's session ended (wanted: {wanted})");
+			drop((subscriber, consumer));
+		}
+	}
+
 	/// A route that turns up later is filtered the same way as the replay.
 	#[kio::test]
 	async fn hidden_route_announced_later_stays_hidden() {
