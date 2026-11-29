@@ -3,8 +3,8 @@
 ## Goal
 
 The operational work the `0.22.0` cut needs now: passing Nightly, Interop,
-and Video runs, which the cut's release gate runs, the test flakes that turn
-them red, and the rind 0.4 adapters. CI cost and `release`-line backports
+and Video runs, which the cut's release gate runs, and the test flakes that turn
+them red. CI cost and `release`-line backports
 that need not block the cut live in m3, including the ci epic.
 
 ## Plan
