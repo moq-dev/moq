@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Serve the public maven-moq-dev B2 bucket at https://maven.moq.dev: a proxied
 # CNAME to the bucket's download host, a rewrite of every path onto its
-# /file/maven-moq-dev/ URL, and Full TLS to B2, whose certificate names its own
-# host rather than maven.moq.dev. Proxied, B2's egress to Cloudflare is free.
+# /file/maven-moq-dev/ URL, and Full (Strict) TLS to B2, so Cloudflare validates
+# B2's certificate, which covers the CNAME target rather than maven.moq.dev,
+# whatever the zone's default mode. Proxied, B2's egress to Cloudflare is free.
 # Safe to rerun: it updates the record and its two rules in place.
 #
 # Environment:
@@ -84,8 +85,8 @@ rule http_request_transform "$(jq -n --arg match "$match" --arg prefix "/file/$B
 }')"
 rule http_config_settings "$(jq -n --arg match "$match" '{
     ref: "maven_moq_dev_tls",
-    description: "maven.moq.dev: B2 presents its own certificate",
+    description: "maven.moq.dev: validate the B2 origin certificate",
     expression: $match,
     action: "set_config",
-    action_parameters: {ssl: "full"}
+    action_parameters: {ssl: "strict"}
 }')"

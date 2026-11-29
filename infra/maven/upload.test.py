@@ -12,7 +12,7 @@ spec = importlib.util.spec_from_file_location("upload", Path(__file__).with_name
 upload = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(upload)
 
-NOW = dt.datetime(2026, 11, 28, 12, 0, 0, tzinfo=dt.UTC)
+NOW = dt.datetime(2026, 11, 28, 12, 0, 0, tzinfo=dt.timezone.utc)
 
 
 class Bucket:

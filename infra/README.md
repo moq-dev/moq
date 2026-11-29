@@ -477,8 +477,8 @@ All of this runs once and is done, except where marked.
    ```
 
    It proxies a CNAME to `f005.backblazeb2.com`, rewrites each path onto
-   `/file/maven-moq-dev`, and sets Full TLS for the host, since B2's
-   certificate names its own. Kixel's `cloudflare-admin-token` holds these
+   `/file/maven-moq-dev`, and sets Full (Strict) TLS for the host, which
+   Cloudflare validates against B2's certificate for the CNAME target. Kixel's `cloudflare-admin-token` holds these
    permissions on moq.dev. (Done 2026-11-29.)
 
 ## Bootstrapping the Go module proxy

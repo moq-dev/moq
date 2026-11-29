@@ -339,7 +339,7 @@ def main():
     remote = os.environ.get("MAVEN_BUCKET", "b2:maven-moq-dev")
     try:
         configure(remote)
-        upload(args.dir, Rclone(remote), set(args.reuse), dt.datetime.now(dt.UTC))
+        upload(args.dir, Rclone(remote), set(args.reuse), dt.datetime.now(dt.timezone.utc))
     except UploadError as error:
         sys.exit(f"error: {error}")
     except subprocess.CalledProcessError as error:
