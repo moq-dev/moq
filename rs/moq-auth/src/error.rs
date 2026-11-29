@@ -169,6 +169,10 @@ pub enum Error {
 	#[error("invalid auth URL: {0}")]
 	InvalidUrl(String),
 
+	/// An auth server's listen secret is empty, which any relay would present.
+	#[error("the listen secret is empty")]
+	EmptySecret,
+
 	/// A JWK or claims document couldn't be parsed or serialized.
 	#[error("{0}")]
 	Json(String),

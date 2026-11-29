@@ -73,8 +73,8 @@ impl KeySet {
 		Ok(serde_json::from_str(&json)?)
 	}
 
-	/// Encode the set as JSON.
-	pub fn to_str(&self) -> crate::Result<String> {
+	/// Encode the set as JSON, the form [`to_file`](Self::to_file) writes.
+	pub fn to_json(&self) -> crate::Result<String> {
 		Ok(serde_json::to_string(&self)?)
 	}
 
@@ -83,7 +83,7 @@ impl KeySet {
 	/// A set holding any private key is written owner-only (mode `0600` on Unix), including when
 	/// it overwrites a file that was more permissive.
 	pub fn to_file<P: AsRef<Path>>(&self, path: P) -> crate::Result<()> {
-		let json = serde_json::to_string(&self)?;
+		let json = self.to_json()?;
 		let private = self.keys.iter().any(|key| key.is_private());
 		crate::fs::write(path.as_ref(), &json, private)?;
 		Ok(())
@@ -196,7 +196,7 @@ mod tests {
 			keys: vec![Arc::new(key1), Arc::new(key2)],
 		};
 
-		let json = set.to_str().unwrap();
+		let json = set.to_json().unwrap();
 		let deserialized = KeySet::from_str(&json).unwrap();
 
 		assert_eq!(deserialized.keys.len(), 2);

@@ -44,6 +44,15 @@ for (const [name, permissions, changes] of [
 	});
 }
 
+test("verifies the current CLI's JSON payload", () => {
+	const payload = (grant: object) => JSON.stringify({ root: "compat", ...grant }, null, 2);
+	expect(() => verify(payload({ publish: ["video/**"], subscribe: ["**"] }))).not.toThrow();
+	expect(() => verify(payload({ publish: { path: ["video/**"], rate: 8000 }, subscribe: ["**"] }))).not.toThrow();
+	expect(() => verify(payload({ publish: ["audio/**"], subscribe: ["**"] }))).toThrow("token scope changed");
+	expect(() => verify(payload({ publish: ["video"], subscribe: ["**"] }))).toThrow("token scope changed");
+	expect(() => verify(payload({ subscribe: ["**"] }))).toThrow("no publish");
+});
+
 test("a released verifier that read a prefix as one exact path fails", () => {
 	const exact = 'publish: Patterns([Pattern("video"),]), subscribe: Patterns([Pattern(""),]),';
 	expect(() => verify(claims(exact))).toThrow("token scope changed");

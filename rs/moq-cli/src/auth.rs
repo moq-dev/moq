@@ -81,7 +81,7 @@ impl Args {
 				} else if let Some(path) = out {
 					write_key(&key, &path)?;
 				} else {
-					let encoded = key.to_str()?;
+					let encoded = key.to_base64()?;
 					println!("{encoded}");
 				}
 			}
@@ -128,7 +128,7 @@ impl Args {
 				let token = read_token(&token)?;
 				let payload = key.verify(&token)?;
 
-				println!("{payload:#?}");
+				println!("{}", serde_json::to_string_pretty(&payload)?);
 			}
 
 			Command::Sessions(filter) => filter.get("/sessions").await?,
@@ -231,7 +231,7 @@ enum Command {
 	/// Ask a relay to re-check matching sessions now.
 	Revalidate(SessionFilter),
 
-	/// Verify a token, writing the payload to stdout.
+	/// Verify a token, writing its JSON payload to stdout.
 	Verify {
 		/// Path to the key file. Use `-` for stdin (requires `--in` to be a file).
 		#[usage(long, value_hint = usage_rs::ValueHint::FilePath, extensions("jwk", "json"))]
@@ -754,7 +754,7 @@ impl Serve {
 		let listen = serve.listener()?;
 		let mut server = moq_auth::serve::Server::new(serve.policy()?)?;
 		if let Some(secret) = serve.secret()? {
-			server = server.with_secret(secret);
+			server = server.with_secret(secret)?;
 		}
 		let reload = self.reload(&serve, &server, cli);
 		let auth = async {
@@ -815,7 +815,7 @@ fn is_dash(path: &std::path::Path) -> bool {
 
 fn write_key(key: &moq_auth::Key, path: &std::path::Path) -> anyhow::Result<()> {
 	if is_dash(path) {
-		println!("{}", key.to_str()?);
+		println!("{}", key.to_base64()?);
 		Ok(())
 	} else {
 		key.to_file(path)
@@ -1217,7 +1217,7 @@ link = "none"
 			["".parse().unwrap()].into_iter().collect()
 		);
 
-		session.event = moq_auth::Event::Revalidate;
+		session.event = moq_auth::Event::Revalidate { auth: None };
 		write(&format!("[mtls.certificates.{leaf}]\npublish = [\"alice\"]"));
 		serve.apply(&server, &cli, &env).unwrap();
 		let narrowed = ["alice".parse().unwrap()].into_iter().collect();

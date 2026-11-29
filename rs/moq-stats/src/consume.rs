@@ -7,20 +7,6 @@ use serde::de::DeserializeOwned;
 
 use crate::{PrefixFrame, PresenceFrame, Result, TotalsFrame, prefix_track, presence_track, totals_track};
 
-/// Configuration for a [`Consumer`]. Empty for now; construct with
-/// [`Config::new`]. The struct is `#[non_exhaustive]`, so new options stay
-/// additive.
-#[derive(Debug, Clone, Default)]
-#[non_exhaustive]
-pub struct Config {}
-
-impl Config {
-	/// A config with default settings.
-	pub fn new() -> Self {
-		Self::default()
-	}
-}
-
 /// Reads one published stats broadcast (a `<prefix>/node/<node>` announce),
 /// yielding typed frames per track.
 ///
@@ -34,7 +20,7 @@ pub struct Consumer {
 impl Consumer {
 	/// Wrap a stats broadcast. The broadcast is whatever the announce at a
 	/// stats path resolved to; parse the path with [`crate::parse_node_path`].
-	pub fn new(broadcast: broadcast::Consumer, _config: Config) -> Self {
+	pub fn new(broadcast: broadcast::Consumer) -> Self {
 		Self { broadcast }
 	}
 
@@ -42,7 +28,7 @@ impl Consumer {
 	/// handshake, failing with its error.
 	pub fn totals(&self) -> Result<TotalsConsumer> {
 		Ok(TotalsConsumer {
-			inner: self.subscribe(&totals_track())?,
+			inner: self.subscribe(totals_track())?,
 		})
 	}
 
@@ -296,7 +282,7 @@ mod tests {
 		drive_tick().await;
 
 		let broadcast = announced(&origin).await;
-		let consumer = Consumer::new(broadcast.consume(), Config::new());
+		let consumer = Consumer::new(broadcast.consume());
 
 		let mut totals = consumer.totals().expect("subscribe totals");
 		let frame = totals.next().await.expect("read").expect("frame");

@@ -672,7 +672,11 @@ impl Decider {
 				// exchange and a panic unwinds only the session being admitted.
 				Ok(Box::pin(async move {
 					Ok(match connection {
-						Some(connection) => client.attach(&connection, request).await?,
+						Some(connection) => {
+							// An attachment always carries the token it attaches.
+							let token = request.token.ok_or(Error::Refused(Default::default()))?;
+							client.attach(&connection, token).await?
+						}
 						None => client.connect(request).await?,
 					})
 				}))

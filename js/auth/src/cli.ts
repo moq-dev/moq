@@ -8,20 +8,20 @@ import type { Algorithm } from "./algorithm.ts";
 import { Claims, prefixes, type Scope, ScopeSchema } from "./claims.ts";
 import { Key } from "./key.ts";
 import * as Path from "./path.ts";
-import { encodeGrants } from "./wire.ts";
+import { VERSION } from "./version.ts";
+import { encodeClaims, encodeGrants } from "./wire.ts";
 
 const program = new Command();
 
-program.name("moq-auth").description("Generate, sign, and verify tokens for moq-relay").version("0.1.0");
+program.name("moq-auth").description("Generate, sign, and verify tokens for moq-relay").version(VERSION);
 
 program
 	.command("generate")
-	.description("Generate a new signing key")
-	.requiredOption("--out <path>", "Path to save the key")
+	.description("Generate a new signing key, written as base64url-encoded JSON")
+	.option("--out <path>", "Path to save the key. Use - for stdout.", "-")
 	.option("--algorithm <algorithm>", "Algorithm to use", "HS256")
 	.option("--id <id>", "Key ID (randomly generated if not provided)")
-	.option("--public <path>", "Path to save the public key (for asymmetric algorithms)")
-	.option("--base64", "Output as base64url instead of JSON", false)
+	.option("--public <path>", "Path to save the public key (asymmetric algorithms only). Use - for stdout.")
 	.option("--root <root>", "Root path for the optional key scope", "")
 	.option("--publish <prefix...>", 'Publish prefixes the key may grant, each with its subtree ("" for everything)')
 	.option(
@@ -30,8 +30,11 @@ program
 	)
 	.action(async (options) => {
 		try {
+			if (options.out === "-" && options.public === "-") {
+				throw new Error("cannot write both keys to stdout; use --out or --public with a file path");
+			}
 			const algorithm = options.algorithm as Algorithm;
-			let key = await Key.generate(algorithm, options.id);
+			let key = await Key.generate(algorithm, options.id ?? randomKid());
 			if (options.publish || options.subscribe) {
 				// Parse rather than cast, so a useless scope fails here like it does
 				// in the Rust CLI instead of writing an unusable key to disk. Flags take
@@ -47,24 +50,13 @@ program
 				key = { ...key, scope };
 			}
 
-			const encodeKey = (k: { scope?: Scope }): string => {
-				const json = JSON.stringify(k.scope ? { ...k, scope: encodeGrants(k.scope) } : k, null, 2);
-				if (options.base64) {
-					return base64url.encode(json);
-				}
-				return json;
-			};
+			const encodeKey = (k: { scope?: Scope }): string =>
+				base64url.encode(JSON.stringify(k.scope ? { ...k, scope: encodeGrants(k.scope) } : k));
 
-			writePrivateFileSync(options.out, encodeKey(key));
-			console.log(`Generated ${algorithm} key: ${options.out}`);
-
-			if (options.public && key.kty !== "oct") {
-				const publicKey = Key.public(key);
-				writeFileSync(options.public, encodeKey(publicKey), "utf-8");
-				console.log(`Generated public key: ${options.public}`);
-			} else if (options.public && key.kty === "oct") {
-				console.error("Warning: Cannot save public key for symmetric (oct) algorithm");
-			}
+			// Derived before anything is written, so a symmetric key fails without leaving a file.
+			const publicKey = options.public === undefined ? undefined : Key.public(key);
+			if (publicKey) output(options.public, encodeKey(publicKey), false);
+			output(options.out, encodeKey(key), true);
 		} catch (error) {
 			console.error("Error generating key:", error instanceof Error ? error.message : error);
 			process.exit(1);
@@ -135,12 +127,27 @@ program
 			if (options.root !== undefined) {
 				Claims.authorize(claims, options.root);
 			}
-			console.log(JSON.stringify(claims, null, 2));
+			// The token's JSON payload, as `moq auth verify` prints it.
+			console.log(JSON.stringify(encodeClaims(claims), null, 2));
 		} catch (error) {
 			console.error("Error verifying token:", error instanceof Error ? error.message : error);
 			process.exit(1);
 		}
 	});
+
+/** A random key ID: 16 hex characters, as `moq auth generate` assigns. */
+function randomKid(): string {
+	const bytes = new Uint8Array(8);
+	crypto.getRandomValues(bytes);
+	return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Write `contents` to `path`, or to stdout for `-`, owner-only when it holds a private key. */
+function output(path: string, contents: string, secret: boolean) {
+	if (path === "-") console.log(contents);
+	else if (secret) writePrivateFileSync(path, contents);
+	else writeFileSync(path, contents, "utf-8");
+}
 
 /**
  * Write a file holding private key material, restricted to the owner on Unix.

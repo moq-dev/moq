@@ -140,7 +140,7 @@ impl Consumer {
 	/// without a handshake.
 	pub fn totals(&self) -> TotalsConsumer {
 		TotalsConsumer {
-			inner: self.merged(totals_track()),
+			inner: self.merged(totals_track().to_string()),
 		}
 	}
 

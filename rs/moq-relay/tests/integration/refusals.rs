@@ -255,7 +255,7 @@ async fn refused_only_stats_depth_one_has_root_totals_and_shared_embedder_metric
 	.unwrap()
 	.unwrap()
 	.unwrap();
-	let consumer = moq_stats::Consumer::new(broadcast, Default::default());
+	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
 	kio::clock::timeout(TIMEOUT, async {
 		loop {
@@ -315,7 +315,7 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 		.await
 		.unwrap()
 		.unwrap();
-	let consumer = moq_stats::Consumer::new(broadcast, Default::default());
+	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
 	for (index, error) in [moq_net::Error::Cancel, moq_net::Error::App(42)]
 		.into_iter()

@@ -115,6 +115,51 @@ describe("sign", () => {
 	});
 });
 
+// The same formats `moq auth generate` and `moq auth verify` write.
+describe("output", () => {
+	let dir: string;
+
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "moq-auth-cli-"));
+	});
+
+	afterEach(() => {
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	function stdout(...args: string[]): string {
+		const result = Bun.spawnSync(["bun", CLI, ...args]);
+		expect(result.stderr.toString()).toBe("");
+		expect(result.exitCode).toBe(0);
+		return result.stdout.toString();
+	}
+
+	test("generate writes base64url JSON with a random kid, to stdout by default", async () => {
+		const printed = stdout("generate").trim();
+		expect(printed).toMatch(/^[A-Za-z0-9_-]+$/);
+		expect(JSON.parse(Buffer.from(printed, "base64url").toString()).kid).toMatch(/^[0-9a-f]{16}$/);
+
+		const key = join(dir, "key.jwk");
+		run("generate", "--out", key, "--id", "chosen");
+		expect(JSON.parse(Buffer.from(await Bun.file(key).text(), "base64url").toString()).kid).toBe("chosen");
+
+		const both = Bun.spawnSync(["bun", CLI, "generate", "--algorithm", "ES256", "--public", "-"]);
+		expect(both.exitCode).not.toBe(0);
+		const symmetric = Bun.spawnSync(["bun", CLI, "generate", "--out", key, "--public", join(dir, "public.jwk")]);
+		expect(symmetric.exitCode).not.toBe(0);
+	});
+
+	test("verify writes the token's JSON payload", () => {
+		const key = join(dir, "key.jwk");
+		const token = join(dir, "token.jwt");
+		run("generate", "--out", key);
+		writeFileSync(token, stdout("sign", "--key", key, "--publish", "room", "--subscribe", "", "--unbounded"));
+		expect(stdout("verify", "--key", key, "--in", token)).toBe(
+			`${JSON.stringify({ publish: ["room/**"], subscribe: ["**"] }, null, 2)}\n`,
+		);
+	});
+});
+
 describe("grants", () => {
 	let dir: string;
 
@@ -145,7 +190,7 @@ describe("grants", () => {
 	test("a key scope is written as the subtree patterns every release reads", async () => {
 		const key = join(dir, "scoped.jwk");
 		run("generate", "--out", key, "--root", "demo", "--publish", "room", "--subscribe", "");
-		expect(JSON.parse(await Bun.file(key).text()).scope).toEqual({
+		expect(JSON.parse(Buffer.from(await Bun.file(key).text(), "base64url").toString()).scope).toEqual({
 			root: "demo",
 			publish: ["room/**"],
 			subscribe: ["**"],

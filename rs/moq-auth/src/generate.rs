@@ -53,7 +53,6 @@ fn generate_rsa_key() -> crate::Result<KeyMaterial> {
 			dp: key.exponent1.as_bytes().to_vec(),
 			dq: key.exponent2.as_bytes().to_vec(),
 			qi: key.coefficient.as_bytes().to_vec(),
-			oth: None,
 		}),
 	})
 }
