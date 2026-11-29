@@ -8,7 +8,7 @@
 //! The reader can be cloned, in which case each reader receives a copy of each frame. (fanout)
 //!
 //! Frames are numbered from 0 in write order. A group can be short at its front or its
-//! back but never in the middle: [Producer::start_at] starts it later, so a handle can
+//! back but never in the middle: `Producer::start_at` starts it later, so a handle can
 //! carry the tail of a group whose leading frames came from somewhere else, and
 //! [Producer::finish] ends it wherever writing stopped. [Consumer::with_range] bounds a reader to a sub-range the same way [`track::Subscriber`]
 //! bounds group keys.
@@ -2913,7 +2913,7 @@ impl Producer {
 	/// One past the index of the last frame written (completed or in-flight), which is
 	/// also the index the next frame will get.
 	///
-	/// Counts any frames the group [started past](Producer::start_at), so it's the group's
+	/// Counts any frames the group started past, so it's the group's
 	/// logical length rather than the number of frames this handle holds.
 	pub fn frame_count(&self) -> usize {
 		self.handle.frame_count()
@@ -2994,7 +2994,7 @@ impl Finished {
 		self.handle.close_aborted(err)
 	}
 
-	/// The number of frames the group holds, counting any it [started past](Producer::start_at).
+	/// The number of frames the group holds, counting any it started past.
 	pub fn frame_count(&self) -> usize {
 		self.handle.frame_count()
 	}
@@ -3395,7 +3395,7 @@ impl Handle {
 	/// One past the index of the last frame written (completed or in-flight), which is
 	/// also the index the next frame will get.
 	///
-	/// Counts any frames the group [started past](Producer::start_at), so it's the group's
+	/// Counts any frames the group started past, so it's the group's
 	/// logical length rather than the number of frames this handle holds.
 	// Sessions observe a group while its sole writer belongs to a frame.
 	pub(crate) fn frame_count(&self) -> usize {
@@ -4795,7 +4795,7 @@ impl Consumer {
 		self.cursor.poll(waiter, |state| state.poll_outcome())
 	}
 
-	/// The index of the first frame the group holds (see [`Producer::start_at`]).
+	/// The index of the first frame the group holds (see `Producer::start_at`).
 	pub(crate) fn first_frame(&self) -> u64 {
 		self.cursor.state.read().offset as u64
 	}
@@ -5219,7 +5219,7 @@ impl Consumer {
 	///
 	/// `2..=5` includes frames 2 through 5; `2..5` excludes frame 5, and `..0` is the empty
 	/// range. The start skips ahead, clamped *up* to the group's first available frame:
-	/// frames the group never held (see [`Producer::start_at`]) can't be returned, so read
+	/// frames the group never held (see `Producer::start_at`) can't be returned, so read
 	/// [`Self::index`] back to learn where the cursor landed. A start below the cursor is
 	/// ignored, since those frames may already have been handed out. The end is assigned:
 	/// reads past it end cleanly (`None`), as if the group finished there, and an omitted
@@ -5250,7 +5250,7 @@ impl Consumer {
 	/// Advance the read cursor to `index`, skipping every frame below it.
 	///
 	/// Unlike [`Self::with_range`], this does not clamp past a requested frame the group
-	/// never held. A [`Producer::start_at`] floor above `index` makes a read fetch the
+	/// never held. A `Producer::start_at` floor above `index` makes a read fetch the
 	/// frames below it, from a front's route or the track's [`crate::track::Requests`]
 	/// handlers, and surfaces as [`Error::Lagged`] when neither can serve them.
 	pub fn skip_to(&mut self, index: u64) {

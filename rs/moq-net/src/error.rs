@@ -452,7 +452,7 @@ pub enum Error {
 	Closed,
 
 	/// The reader asked for a frame the group never held: below
-	/// [`crate::group::Producer::start_at`]. Named from the consumer's side; distinct
+	/// `crate::group::Producer::start_at`. Named from the consumer's side; distinct
 	/// from [`Self::Evicted`], for frames the group held but shed from its front or
 	/// dropped whole under memory pressure.
 	#[error("lagged")]

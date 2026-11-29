@@ -11,7 +11,7 @@ use crate::import::track::Written;
 ///
 /// Every Opus packet is independently decodable, so [`decode`](Self::decode) marks only the first
 /// frame of each group a keyframe (the rest extend it): frames accumulate into the current group
-/// until the caller [`cut`](Self::cut)s or [`seek`](Self::seek)s. The
+/// until the caller [`cut`](Self::cut)s. The
 /// [`import::Track`](crate::import::Track) facade cuts once a group (one QUIC stream) holds 100 ms,
 /// as [`Join`](crate::container::Join) says. Opus' packet loss concealment handles drops.
 pub struct Import {
@@ -95,7 +95,7 @@ impl Import {
 	///
 	/// Opus is independently decodable, so the packet is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
-	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
+	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<moq_net::Timestamp>) -> crate::Result<()> {
 		self.write(frame.into_bytes(), pts).map(|_| ())
 	}

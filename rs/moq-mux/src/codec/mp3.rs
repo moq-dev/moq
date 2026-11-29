@@ -109,7 +109,7 @@ pub(crate) fn duration(data: &[u8]) -> Option<Timestamp> {
 ///
 /// Every MP3 frame is independently decodable, so [`decode`](Self::decode) marks only the first
 /// frame of each group a keyframe (the rest extend it): frames accumulate into the current group
-/// until the caller [`cut`](Self::cut)s or [`seek`](Self::seek)s. The
+/// until the caller [`cut`](Self::cut)s. The
 /// [`import::Track`](crate::import::Track) facade cuts once a group holds 100 ms. MP3 carries its
 /// config in band, so the rendition has no out-of-band description.
 pub struct Import {
@@ -182,7 +182,7 @@ impl Import {
 	///
 	/// MP3 is independently decodable, so the frame is marked a keyframe only when it starts a group
 	/// (see [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it
-	/// extends the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
+	/// extends the current group. The caller bounds groups via [`cut`](Self::cut).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<Timestamp>) -> crate::Result<()> {
 		self.write(frame.into_bytes(), pts).map(|_| ())
 	}

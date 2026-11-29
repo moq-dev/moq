@@ -923,7 +923,7 @@ impl MoqTrackProducer {
 	///
 	/// The group starts at `frame`'s timestamp, converted to the track's timescale as
 	/// [`write_frame`](Self::write_frame) does; a scale-less track takes the
-	/// [unscaled](MoqTimestamp::unscaled) group key. A timestamp at or before a group the track
+	/// [unscaled](crate::media::MoqTimestamp::unscaled) group key. A timestamp at or before a group the track
 	/// holds, or one that doesn't match the track, is refused with
 	/// [`MoqProtocolKind::TimestampMismatch`](crate::error::MoqProtocolKind::TimestampMismatch).
 	pub fn append_group(&self, frame: MoqFrame) -> Result<Arc<MoqGroupProducer>, MoqError> {
