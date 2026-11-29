@@ -12,11 +12,15 @@ A published version is immutable. Every artifact file goes up first, with the
 signature. A file the bucket already holds must match, as when a retry uploads
 the same staged bundle again, or the upload fails. Then each maven-metadata.xml
 is merged, never dropping a version, and rewritten: a module's variants before
-its root. A version counts as published once its root's metadata lists it.
+its root, and a module after every staged module its POMs depend on, so a
+consumer never resolves a version whose dependency is not listed yet. A version
+counts as published once its root's metadata lists it.
 
-A module whose every metadata file already lists its version is refused, unless
---reuse names its root, which skips it instead: the wrapper's hand-kept version
-is usually already published.
+A module whose every metadata file already lists its version must match the
+bucket's files exactly, as when a retry follows a failure after its metadata;
+its metadata is then rewritten, finishing what the failed attempt left. --reuse
+names a root to skip instead: the wrapper's hand-kept version is usually already
+published, and a rebuild's fresh signatures never match.
 
 Environment:
   MAVEN_BUCKET  rclone destination (default b2:maven-moq-dev)
@@ -70,8 +74,11 @@ def version_key(version):
     if not match:
         raise UploadError(f"not a release version: {version}")
     major, minor, patch, pre = match.groups()
-    # A prerelease sorts before its release.
-    return (int(major), int(minor), int(patch), pre is None, pre or "")
+    # A prerelease sorts before its release; within one, numeric identifiers
+    # compare as numbers and before alphanumeric ones, as SemVer orders them.
+    parts = pre.split(".") if pre else []
+    identifiers = tuple((0, int(part), "") if part.isdigit() else (1, 0, part) for part in parts)
+    return (int(major), int(minor), int(patch), pre is None, identifiers)
 
 
 def discover(root):
@@ -96,8 +103,19 @@ def discover(root):
     return publications
 
 
+def dependencies(publication):
+    """The group:artifact coordinates the publication's POM depends on."""
+    pom = ET.parse(publication.dir / f"{publication.artifact}-{publication.version}.pom").getroot()
+    return {
+        f"{dependency.findtext('{*}groupId')}:{dependency.findtext('{*}artifactId')}"
+        for dependency in pom.iterfind(".//{*}dependencies/{*}dependency")
+    }
+
+
 def modules(publications):
-    """Each root with its variants, variants first, so the root's metadata goes last."""
+    """Each root with its variants, variants first, so the root's metadata goes last.
+
+    A module follows every staged module it depends on."""
     variants = {}
     for publication in publications.values():
         module = publication.dir / f"{publication.artifact}-{publication.version}.module"
@@ -115,11 +133,24 @@ def modules(publications):
                 )
             variants.setdefault(publication.coord, set()).add(coord)
     claimed = set().union(*variants.values())
-    return [
-        [*(publications[coord] for coord in sorted(variants.get(root, ()))), publications[root]]
+    grouped = {
+        root: [*(publications[coord] for coord in sorted(variants.get(root, ()))), publications[root]]
         for root in sorted(publications)
         if root not in claimed
-    ]
+    }
+    owner = {publication.coord: root for root, module in grouped.items() for publication in module}
+    needs = {
+        root: {owner[dep] for publication in module for dep in dependencies(publication) if dep in owner} - {root}
+        for root, module in grouped.items()
+    }
+    ordered = []
+    while needs:
+        ready = [root for root, deps in needs.items() if deps <= set(ordered)]
+        if not ready:
+            raise UploadError(f"staged modules depend on each other: {', '.join(sorted(needs))}")
+        ordered.append(ready[0])
+        del needs[ready[0]]
+    return [grouped[root] for root in ordered]
 
 
 def listed(text, publication):
@@ -190,6 +221,10 @@ class Rclone:
             return None
         return self.run("cat", f"{self.remote}/{path}")
 
+    def verify(self, local, directory):
+        """Fail unless the bucket holds each of the directory's files unchanged."""
+        self.run("check", str(local), f"{self.remote}/{directory}", "--one-way")
+
     def put_immutable(self, local, directory):
         """Upload a directory's files, refusing to replace a different one."""
         self.run(
@@ -217,13 +252,14 @@ def upload(root, bucket, reuse, now):
 
     metadata = {coord: bucket.read(f"{publication.path}/{METADATA}") for coord, publication in publications.items()}
     pending = []
+    published = set()
     for module in grouped:
         root_publication = module[-1]
         if all(publication.version in listed(metadata[publication.coord], publication) for publication in module):
-            if root_publication.coord not in reuse:
-                raise UploadError(f"{root_publication.coord}:{root_publication.version} is already published")
-            print(f"{root_publication.coord}:{root_publication.version} is already published; skipping it")
-            continue
+            if root_publication.coord in reuse:
+                print(f"{root_publication.coord}:{root_publication.version} is already published; skipping it")
+                continue
+            published.add(root_publication.coord)
         pending.append(module)
 
     for module in pending:
@@ -233,8 +269,13 @@ def upload(root, bucket, reuse, now):
                 write_checksums(path.with_name(f"{path.name}.asc"))
     for module in pending:
         for publication in module:
-            print(f"uploading {publication.coord}:{publication.version}")
-            bucket.put_immutable(publication.dir, f"{publication.path}/{publication.version}")
+            directory = f"{publication.path}/{publication.version}"
+            if module[-1].coord in published:
+                print(f"checking {publication.coord}:{publication.version}, which is already published")
+                bucket.verify(publication.dir, directory)
+            else:
+                print(f"uploading {publication.coord}:{publication.version}")
+                bucket.put_immutable(publication.dir, directory)
 
     with tempfile.TemporaryDirectory() as scratch:
         for module in pending:

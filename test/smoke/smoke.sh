@@ -119,7 +119,7 @@ GO_SMOKE=""           # compiled Go client binary (set in prepare)
 SWIFT_SMOKE=""        # compiled Swift client binary (set in prepare)
 KOTLIN_SMOKE=""       # Kotlin run script from `gradle installDist` (set in prepare)
 KOTLIN_FFI_VERSION="" # dev.moq:moq-ffi the newest moq-ffi-v* tag published (kotlin_resolve)
-KOTLIN_MOQ_VERSION="" # dev.moq:moq that tag carries (kotlin_resolve)
+KOTLIN_MOQ_VERSION="" # newest stable dev.moq:moq on maven.moq.dev (kotlin_resolve)
 C_SMOKE=""            # C client, hand-rolled -I/-L/-l build (set in prepare)
 C_PC_SMOKE=""         # C client, built via pkg-config + moq.pc (set in prepare)
 C_CMAKE_SMOKE=""      # C client, built via the shipped CMake package (set in prepare)
@@ -280,9 +280,10 @@ libmoq_fetch() {
 # its bindings, and the wrapper version that tag carries. Every publication's
 # maven-metadata.xml must list it, which the uploader writes only once all its
 # files are up, so a missing or half-uploaded release fails here instead of
-# smoke-testing an older one.
+# smoke-testing an older one. The client then builds against the newest stable
+# wrapper, which a wrapper-only release from `release` may have moved past the tag's.
 kotlin_resolve() {
-    local release tag props artifact version metadata
+    local release tag props artifact version metadata wrapper=""
     release=$("$SMOKE_DIR/release.sh" moq-ffi-v) || return 1
     tag=$(jq -er '.tag_name' <<<"$release") || return 1
     KOTLIN_FFI_VERSION=${tag#moq-ffi-v}
@@ -304,7 +305,16 @@ kotlin_resolve() {
             echo "maven.moq.dev lists no dev.moq:$artifact:$version" >&2
             return 1
         fi
+        [[ $artifact != moq ]] || wrapper=$(sed -n 's:.*<release>\(.*\)</release>.*:\1:p' <<<"$metadata" | head -n1)
     done
+    if [[ -z "$wrapper" ]]; then
+        echo "maven.moq.dev names no stable dev.moq:moq release" >&2
+        return 1
+    fi
+    if [[ "$wrapper" != "$KOTLIN_MOQ_VERSION" ]]; then
+        echo "kotlin: newest stable dev.moq:moq is $wrapper"
+        KOTLIN_MOQ_VERSION=$wrapper
+    fi
 }
 
 # Hand-rolled build: -I/-L/-l with system libs we hardcode here. The baseline

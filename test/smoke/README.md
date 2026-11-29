@@ -33,7 +33,7 @@ CI runs the matrix nightly, on pushes to `main` that touch `test/smoke/`, and on
 | Browser | publish, subscribe | npm [`@moq/watch`](https://www.npmjs.com/package/@moq/watch) + [`@moq/publish`](https://www.npmjs.com/package/@moq/publish), via vite, esbuild, or [jsDelivr](https://www.jsdelivr.com/) |
 | Native JS | subscribe | npm [`@moq/net`](https://www.npmjs.com/package/@moq/net) + [`@moq/hang`](https://www.npmjs.com/package/@moq/hang) under node and bun |
 | Swift | subscribe | SPM [`moq-dev/moq-swift`](https://github.com/moq-dev/moq-swift), macOS |
-| Kotlin | subscribe | [`dev.moq:moq`](https://maven.moq.dev/dev/moq/moq/maven-metadata.xml) from maven.moq.dev, at the exact release the newest `moq-ffi-v*` tag published |
+| Kotlin | subscribe | [`dev.moq:moq`](https://maven.moq.dev/dev/moq/moq/maven-metadata.xml) from maven.moq.dev: the newest stable wrapper, on the exact bindings the newest `moq-ffi-v*` tag published |
 | C | subscribe | [`libmoq`](https://github.com/moq-dev/moq/releases) release tarball, linked by hand, pkg-config, or CMake |
 | GStreamer | subscribe | [`moq-gst`](https://github.com/moq-dev/moq/releases?q=moq-gst) plugin against system GStreamer |
 
