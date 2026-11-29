@@ -355,7 +355,8 @@ done.
      "conditions": {"ref_name": {"exclude": [], "include": [
        "refs/tags/moq-relay-v*", "refs/tags/moq-cli-v*",
        "refs/tags/libmoq-v*", "refs/tags/moq-gst-v*",
-       "refs/tags/moq-ffi-v*", "refs/tags/moq-dart-v*"
+       "refs/tags/moq-ffi-v*", "refs/tags/moq-dart-v*",
+       "refs/tags/c-v*", "refs/tags/cpp-v*"
      ]}},
      "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}],
      "bypass_actors": [
