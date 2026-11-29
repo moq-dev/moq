@@ -33,6 +33,16 @@ globalThis.HTMLElement = class {
 		return this.root ?? document;
 	}
 } as unknown as typeof HTMLElement;
+// The globals stubbed below, restored once this file is done: later test files share the process,
+// and tell a worker by `document` being undefined.
+const stubbed = ["document", "ResizeObserver", "MutationObserver"] as const;
+const originals = stubbed.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+afterAll(() => {
+	for (const [name, descriptor] of originals) {
+		if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+		else Reflect.deleteProperty(globalThis, name);
+	}
+});
 globalThis.ResizeObserver = class {
 	observe() {}
 	disconnect() {}
@@ -53,8 +63,6 @@ globalThis.document = {
 		},
 	},
 } as unknown as Document;
-// Later test files share this process and tell a worker by `document` being undefined.
-afterAll(() => Reflect.deleteProperty(globalThis, "document"));
 globalThis.customElements = {
 	define: (name: string, ctor: CustomElementConstructor) => {
 		registry.set(name, ctor);
