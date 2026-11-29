@@ -178,6 +178,10 @@ impl Sps {
 		}
 		let sps = read_sps(nal).ok_or(Error::SpsParse)?;
 		let (coded_width, coded_height) = sps.pixel_dimensions().map_err(|_| Error::SpsParse)?;
+		// A crop that removes the whole picture leaves nothing to decode.
+		if coded_width == 0 || coded_height == 0 {
+			return Err(Error::SpsParse);
+		}
 		Ok(Self {
 			profile: sps.profile_idc.into(),
 			// constraint_set0..5_flag; the two reserved bits after them stay clear.

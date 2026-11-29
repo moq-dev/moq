@@ -228,6 +228,29 @@ fn h264_size_comes_from_the_sps() {
 	assert_eq!((config.coded_width, config.coded_height), (Some(320), Some(240)));
 }
 
+/// An avc3 picture resizes in band, so its entry's size stays the ceiling unless the SPS exceeds it.
+#[test]
+fn avc3_size_keeps_the_entry_ceiling() {
+	for ((width, height), expected) in [((640, 480), (640, 480)), ((320, 239), (320, 240))] {
+		let avcc = mp4_atom::Avcc::new(
+			crate::codec::h264::fixtures::SPS_FIELD,
+			crate::codec::h264::fixtures::PPS,
+		)
+		.unwrap();
+		let config = video_config(mp4_atom::Codec::Avc3(mp4_atom::Avc3 {
+			avcc,
+			visual: mp4_atom::Visual {
+				width,
+				height,
+				..Default::default()
+			},
+			..Default::default()
+		}));
+		let expected = (Some(expected.0), Some(expected.1));
+		assert_eq!((config.coded_width, config.coded_height), expected);
+	}
+}
+
 /// An avcC whose first SPS is malformed takes its size and field coding from the next SPS that
 /// parses, not from the sample entry.
 #[test]
