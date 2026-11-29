@@ -365,7 +365,7 @@ New children:
 
 Owned elsewhere:
 - Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
-- Smoke's Kotlin cells, by [kt-maven-b2](/quest/m0/kt-maven-b2.md).
+- Smoke's Kotlin cells, by `kt-maven-b2`.
 - Windows' CRLF crate names, by [moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545).
 - mutants, by [moq-dev/moq#9913](https://github.com/moq-dev/moq/pull/9913).
 
