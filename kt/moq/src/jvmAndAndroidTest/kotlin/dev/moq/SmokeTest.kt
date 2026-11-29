@@ -1239,8 +1239,10 @@ class SmokeTest {
     fun `raw group finishes at a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("ends", null)
-            track.createGroup(10uL).finishAt(20uL)
-            assertFailsWith<MoqException> { track.createGroup(30uL).finishAt(25uL) }
+            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
+            assertFailsWith<MoqException> {
+                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
+            }
             track.finish()
         }
     }
