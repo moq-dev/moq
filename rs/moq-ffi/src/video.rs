@@ -1508,7 +1508,11 @@ mod rung_tests {
 	/// A close still ends the track of a call whose handle was released while it ran.
 	#[tokio::test]
 	async fn a_close_reaches_a_call_its_handle_left() {
-		let Ladder { broadcast, low, high: _high } = ladder().await;
+		let Ladder {
+			broadcast,
+			low,
+			high: _high,
+		} = ladder().await;
 		let track = match &*low.phase.lock().unwrap() {
 			VideoPhase::Idle(producer) => producer.abort_handle(),
 			_ => unreachable!("idle before the call"),
