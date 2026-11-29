@@ -9,9 +9,9 @@
 diff --git a/rs/moq-net/src/lite/subscriber.rs b/rs/moq-net/src/lite/subscriber.rs
 --- a/rs/moq-net/src/lite/subscriber.rs
 +++ b/rs/moq-net/src/lite/subscriber.rs
-@@ -10562,6 +10562,11 @@
- 			match &mut self.state {
- 				FetchRunState::Open { request } => {
+@@ -17763,6 +17763,11 @@
+ 						return Poll::Ready(());
+ 					};
  					ready!(self.gate.poll_ready(waiter));
 +					// MUTATION: never send the FETCH, so nothing ever answers it.
 +					if request.is_some() {

@@ -148,8 +148,8 @@ pub enum StreamError {
 	#[error("delivery timeout")]
 	DeliveryTimeout,
 
-	/// The request asks what the publisher can't serve on this track, such as a time or
-	/// position on a track that answers live subscriptions alone.
+	/// The request asks what the publisher can't serve on this track, such as a time, or a
+	/// group it never saw, on a copy whose upstream numbers groups by sequence.
 	#[error("not supported")]
 	NotSupported,
 
@@ -791,7 +791,7 @@ impl From<&Error> for StreamError {
 			| Error::ProtocolViolation
 			| Error::UnexpectedMessage => Self::Session(SessionError::from(err)),
 			// A request this side can't serve, such as an unknown stream type or a by-time
-			// request of a live-only track.
+			// request of a lite-05/06 copy.
 			Error::Unsupported => Self::NotSupported,
 			// No stream code says so: a fault on our own side.
 			Error::KeepAlive(_)

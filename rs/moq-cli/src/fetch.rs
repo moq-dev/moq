@@ -128,7 +128,7 @@ async fn fetch_from<C>(
 		let mut group = moq_relay::fetch_group(&track, args.group)
 			.await
 			.with_context(|| match args.group {
-				Some(start) => format!("group {start} of `{}` not found", args.track),
+				Some(start) => format!("failed to fetch group {start} of `{}`", args.track),
 				None => format!("no group of `{}` found", args.track),
 			})?;
 
@@ -404,7 +404,7 @@ mod tests {
 
 		let (result, out) = fixture.fetch(&["data", "--group", "99"], TIMEOUT).await;
 		let err = result.expect_err("group 99 does not exist");
-		assert_eq!(err.to_string(), "group 99 of `data` not found", "{err:#}");
+		assert_eq!(err.to_string(), "failed to fetch group 99 of `data`", "{err:#}");
 		assert!(out.is_empty());
 	}
 

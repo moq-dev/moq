@@ -1112,6 +1112,11 @@ async fn serve_fetch(
 			) => {
 				return Err(StatusCode::NOT_FOUND);
 			}
+			// The track's copy can't ask its upstream for that group: a lite-05/06 copy that
+			// never saw it, whose upstream numbers groups by sequence rather than time.
+			Err(moq_net::Error::Unsupported | moq_net::Error::Stream(moq_net::StreamError::NotSupported)) => {
+				return Err(StatusCode::NOT_IMPLEMENTED);
+			}
 			Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
 		};
 

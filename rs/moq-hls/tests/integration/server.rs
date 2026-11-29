@@ -186,7 +186,8 @@ async fn a_sibling_resolves_through_a_client_session() {
 /// and its playlist ends there rather than failing.
 #[tokio::test(start_paused = true)]
 async fn a_disconnected_sibling_publisher_ends_the_playlist() {
-	let pair = Pair::connect().await;
+	// Over moq-lite-05/06 the master never lists a sibling's rendition, before any segment is read.
+	let pair = Pair::new("moq-lite-07-wip".parse().unwrap(), Default::default()).await;
 	let catalog_broadcast = pair
 		.publisher
 		.route("room/live", moq_net::origin::RouteOptions::default())

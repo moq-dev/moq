@@ -268,9 +268,9 @@ JSON snapshot). A moq-lite 05 or moq-transport publisher starts at the latest
 group whatever the budget, so a subscription there reads older groups only from a
 starting group it names. Over moq-lite 05 or 06, only such keyed history is
 refused: the relay that received the copy over them answers a named starting group,
-a time, or a fetch with `NOT_SUPPORTED`, and a relay downstream of it serves those
-only from what it already caches. A live join over moq-lite 06 still gets the
-backlog its budget reaches. Groups can also be fetched by start, which is how the
+a time, or a fetch of a group it never saw arrive with `NOT_SUPPORTED`, and a
+relay downstream of it serves those only from what it already caches. A live join
+over moq-lite 06 still gets the backlog its budget reaches. Groups can also be fetched by start, which is how the
 [HLS gateway](/bin/hls) and the relay's [HTTP fetch](/bin/relay/http) serve
 history.
 
@@ -427,11 +427,12 @@ below its predecessor fails, so a stream with B-frames stamps decode time and
 carries presentation time in its payload, as hang's `cts` container does.
 moq-lite 07 sends each later one as an unsigned delta. moq-lite 05 and 06 number
 groups by sequence, so a copy received over them keys each group by its frame 0's
-timestamp and serves live joins only: it refuses a request that names a group or
-a time, and a fetch, which need moq-lite 07 end to end. A receiver passes on the
-timestamps within a group it
-gets over moq-lite 05 and 06 without checking them, since an older publisher
-stamps an untimed track there with send times, which look like media time, and an
+timestamp and serves live joins: it refuses a subscription that names a group or
+a time, which needs moq-lite 07 end to end. It fetches a group it holds, or one it
+saw arrive by the sequence number it arrived under, and refuses any other. A
+receiver passes on the timestamps within a group it gets over moq-lite 05 and 06
+without checking them, since an older publisher stamps an untimed track there with
+send times, which look like media time, and an
 older group fetched later would look like a rewind. A relay serves them on to
 moq-lite 05 and 06, while a moq-lite 07 or moq-transport draft-23 subscriber gets
 an error for a group whose timestamps decrease. On moq-transport draft-23 and later, a timed frame's

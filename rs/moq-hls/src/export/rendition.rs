@@ -1625,17 +1625,16 @@ enum Fetching {
 		_binding: Arc<moq_mux::Binding>,
 		epoch: u64,
 		broadcast: moq_net::broadcast::Consumer,
-		_track: moq_net::track::Consumer,
+		track: moq_net::track::Consumer,
 		muxer: Muxer,
 		/// Every group's frames, accumulated into ONE fragment, so duration inference sees each
 		/// frame's true successor. A per-group fragment would mis-time the trailing sample of
 		/// every group (its real successor lives in the next group), audible on audio segments
 		/// that span many groups.
 		frames: Vec<moq_mux::container::Frame>,
-		/// One subscription to the row's span, its groups delivered oldest first.
-		span: Span,
-		/// The groups still to read, by start.
-		groups: std::iter::Peekable<std::vec::IntoIter<u64>>,
+		/// The groups still to read, by start, each fetched by its key: a copy whose upstream
+		/// numbers groups by sequence answers that for a group it saw, never a span by time.
+		groups: std::vec::IntoIter<u64>,
 		group: Option<GroupRead>,
 		/// Where the newest group read ends, as its GROUP_END says.
 		declared: Option<moq_net::Timestamp>,
@@ -1756,36 +1755,26 @@ impl Fetch {
 					else {
 						return Poll::Ready(Ok(false));
 					};
-					// One request for the whole row, rather than a round trip per group.
-					let (Some(first), Some(last)) = (row.groups.first(), row.groups.last()) else {
+					if row.groups.first().is_none() {
 						return Poll::Ready(Ok(false));
-					};
-					let range = moq_net::track::Range {
-						start: moq_net::track::Start::Time(first),
-						end: Some(last),
-						order: moq_net::track::Order::Ascending,
-						..Default::default()
-					};
-					let subscription = moq_net::track::Subscription::default().with_ranges([range]);
-					let span = Span::Subscribing(track.subscribe(subscription).into_inner());
+					}
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
 						epoch: *epoch,
 						broadcast,
-						_track: track,
+						track,
 						muxer: rendition.muxer()?,
 						frames: Vec::new(),
-						span,
-						groups: row.groups.starts().peekable(),
+						groups: row.groups.starts(),
 						group: None,
 						declared: None,
 					};
 				}
 				Fetching::Groups {
 					broadcast,
+					track,
 					muxer,
 					frames,
-					span,
 					groups,
 					group,
 					declared,
@@ -1793,26 +1782,10 @@ impl Fetch {
 				} => {
 					let read = match group {
 						Some(read) => read,
-						None => {
-							let Some(&sequence) = groups.peek() else {
-								break;
-							};
-							match ready!(span.poll_group(waiter, sequence, broadcast))? {
-								Ok(next) => {
-									groups.next();
-									group.insert(GroupRead::read(next))
-								}
-								Err(miss) => {
-									tracing::warn!(
-										segment = row.segment,
-										group = sequence,
-										err = %miss,
-										"abandoning an advertised segment: a group is unavailable"
-									);
-									return Poll::Ready(Ok(false));
-								}
-							}
-						}
+						None => match groups.next() {
+							Some(sequence) => group.insert(GroupRead::new(track, sequence)),
+							None => break,
+						},
 					};
 					let sequence = read.sequence;
 					let read = match &mut self.sizing {
@@ -2921,56 +2894,6 @@ impl InitRead {
 	}
 }
 
-/// A subscription to a row's span of groups, read oldest first.
-#[allow(
-	clippy::large_enum_variant,
-	reason = "one per segment request, and the reading variant is the working state"
-)]
-enum Span {
-	Subscribing(moq_net::track::Subscribing),
-	Reading(moq_net::track::Ordered),
-}
-
-impl Span {
-	/// The group starting at `sequence`, passing any older one the span starts at, or the error
-	/// saying it is unservable, as [`GroupRead::poll`] does.
-	fn poll_group(
-		&mut self,
-		waiter: &kio::Waiter,
-		sequence: u64,
-		broadcast: &moq_net::broadcast::Consumer,
-	) -> Poll<Result<std::result::Result<moq_net::group::Consumer, moq_net::Error>>> {
-		let unservable = |err: moq_net::Error| match is_unservable(&err, broadcast) {
-			true => Ok(Err(err)),
-			false => Err(err.into()),
-		};
-		if let Self::Subscribing(subscribing) = self {
-			match ready!(subscribing.poll_ok(waiter)) {
-				Ok(subscriber) => *self = Self::Reading(subscriber.ordered()),
-				Err(err) => return Poll::Ready(unservable(err)),
-			}
-		}
-		let Self::Reading(ordered) = self else {
-			unreachable!("subscribed above");
-		};
-		loop {
-			let item = match ready!(ordered.poll_next_item(waiter)) {
-				Ok(item) => item,
-				Err(err) => return Poll::Ready(unservable(err)),
-			};
-			return Poll::Ready(match item {
-				// The group containing the span's start, when the one starting there is gone.
-				Some(moq_net::track::Item::Group(group)) if group.start < sequence => continue,
-				Some(moq_net::track::Item::Group(group)) if group.start == sequence => Ok(Ok(group)),
-				Some(moq_net::track::Item::Gap { range, .. }) if range.end <= sequence => continue,
-				Some(moq_net::track::Item::Gap { range, error, .. }) if range.contains(&sequence) => unservable(error),
-				// Past it, or the span ended without it: it is gone.
-				_ => Ok(Err(moq_net::Error::NotFound)),
-			});
-		}
-	}
-}
-
 /// Fetches one group, then reads its frames through a muxer.
 struct GroupRead {
 	sequence: u64,
@@ -2987,14 +2910,6 @@ impl GroupRead {
 		Self {
 			sequence,
 			state: GroupReading::Fetching(track.fetch_group(sequence, None).into_inner()),
-		}
-	}
-
-	/// Read `group`, already delivered.
-	fn read(group: moq_net::group::Consumer) -> Self {
-		Self {
-			sequence: group.start,
-			state: GroupReading::Reading(group, Vec::new()),
 		}
 	}
 

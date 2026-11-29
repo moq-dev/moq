@@ -233,10 +233,11 @@ pub struct Info {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) properties: Option<Arc<crate::model::object::TrackProperties>>,
 	/// Whether this is a copy received over lite-05/06, whose publisher numbers groups by
-	/// sequence: each group is keyed by its frame 0's timestamp as it arrives, so the copy answers
-	/// only live subscriptions (its upstream knows no timestamp key to ask by), and its frames skip
-	/// the rewind check, since a released publisher may stamp send times or B-frames'
-	/// presentation times.
+	/// sequence: each group is keyed by its frame 0's timestamp as it arrives. Its upstream knows
+	/// no timestamp key to ask by, so the copy refuses a subscription naming a key or a time, and
+	/// answers a fetch only for a group it holds or one whose sequence number it saw (see
+	/// [`Producer::number`]). Its frames skip the rewind check, since a released publisher may
+	/// stamp send times or B-frames' presentation times.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) legacy: bool,
 }
@@ -893,6 +894,11 @@ pub(crate) struct TrackState {
 	// The newest live group the cache let go of, by key, and its newest frame: the live edge a
 	// join measures stays where its publisher reached once the cache lets the newest group go.
 	departed_edge: Option<(u64, Timestamp)>,
+	// A lite-05/06 copy's sequence numbers: the one its upstream sent each group under, by key,
+	// which a fill asks that upstream for the group by (see [`Self::number`]). Filled through the
+	// read guard a session holds, so it needs its own lock, never contended.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	numbers: Mutex<BTreeMap<u64, u64>>,
 
 	// The key of the newest cached group: the live edge, protected from
 	// eviction by never entering the eviction order until no producer remains.
@@ -3603,6 +3609,42 @@ impl TrackState {
 		(resume, OpenGroups { groups, err })
 	}
 
+	/// Record that a lite-05/06 upstream sent group `key` under sequence number `seq`, so a fill
+	/// of that group can ask it by that number once the cache no longer holds it.
+	///
+	/// Every cached group keeps its number. Past twice as many numbers as the cache holds groups,
+	/// the lowest of the departed are forgotten, so the record grows with the cache and never with
+	/// what passed through it; a group whose number is forgotten is refused, as one never seen is.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn number(&self, key: u64, seq: u64) {
+		let mut numbers = self.numbers.lock().unwrap_or_else(PoisonError::into_inner);
+		numbers.insert(key, seq);
+		let excess = numbers.len().saturating_sub(2 * self.lookup.len());
+		if excess == 0 {
+			return;
+		}
+		let departed: Vec<u64> = numbers
+			.keys()
+			.copied()
+			.filter(|key| !self.lookup.contains_key(key))
+			.take(excess)
+			.collect();
+		for key in departed {
+			numbers.remove(&key);
+		}
+	}
+
+	/// The sequence number a lite-05/06 upstream sent group `key` under, if this copy saw it and
+	/// still remembers (see [`Self::number`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn number_of(&self, key: u64) -> Option<u64> {
+		self.numbers
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.get(&key)
+			.copied()
+	}
+
 	/// Take `key` out of the cache, along with its checked start.
 	fn remove_slot(&mut self, key: u64) -> Option<Slot> {
 		let slot = self.lookup.remove(&key)?;
@@ -5851,6 +5893,13 @@ impl Producer {
 	pub(crate) fn create_group_at(&self, group: group::Info, start: u64, passed: ops::Range<u64>) -> Result<Received> {
 		let received = self.create_group_inner(group, Admit::Received(start), passed)?;
 		Ok(received.expect("a received copy is refused or held, never passed over"))
+	}
+
+	/// Record that a lite-05/06 upstream sent group `key` under sequence number `seq`, which a
+	/// fill of it asks that upstream by (see [`FillGroups::number`]).
+	#[cfg(feature = "async")]
+	pub(crate) fn number(&self, key: u64, seq: u64) {
+		self.state.read().number(key, seq);
 	}
 
 	fn create_group_inner(&self, info: group::Info, admit: Admit, passed: ops::Range<u64>) -> Result<Option<Received>> {
@@ -8759,7 +8808,6 @@ impl Consumer {
 				frame_end,
 				priority: options.priority,
 				judges_drift: true,
-				by_key: true,
 				result: None,
 				hit: Some(Box::new(group)),
 				stats: self.stats.clone(),
@@ -8780,7 +8828,6 @@ impl Consumer {
 				frame_end,
 				priority: options.priority,
 				judges_drift: true,
-				by_key: true,
 				result: None,
 				hit: None,
 				stats: self.stats.clone(),
@@ -9334,9 +9381,6 @@ pub struct Fetching {
 	// Whether this fetch refuses a group the publisher's max age expired, judged across the
 	// whole cache. A cursor's head fill leaves it to the cursor, which judges its window.
 	judges_drift: bool,
-	// Whether the caller names the group by key, which a legacy copy refuses (see
-	// `Info::legacy`), rather than a cursor reading its subscription's own groups.
-	by_key: bool,
 	// The fill this fetch joined; `None` on a cache hit, or when no handler existed to
 	// queue on. Boxed: a miss already allocates, and the handle stays small.
 	result: Option<Box<fill::Join>>,
@@ -9386,7 +9430,6 @@ impl Fetching {
 			frame_end: request.end,
 			priority: request.options.priority,
 			judges_drift: true,
-			by_key: true,
 			result,
 			hit,
 			stats,
@@ -9396,10 +9439,9 @@ impl Fetching {
 
 	/// Leave staleness to the caller, a cursor filling a head: it judges the group against
 	/// its own window when it hands it out, where a newer group outside that window
-	/// supersedes nothing. Its subscription already placed the group, so it names no key.
+	/// supersedes nothing.
 	fn unjudged(mut self) -> Self {
 		self.judges_drift = false;
-		self.by_key = false;
 		self
 	}
 }
@@ -9441,10 +9483,6 @@ impl Fetching {
 		if let Some(resume) = &mut self.resume {
 			let group = ready!(kio::Task::poll(&mut **resume, waiter))?;
 			return Poll::Ready(Ok(group.with_meter(self.stats.meter())));
-		}
-		// Whatever the cache holds, as a cold copy could never ask its upstream.
-		if self.by_key && self.state.read().info.as_ref().is_some_and(|info| info.legacy) {
-			return Poll::Ready(Err(Error::Unsupported));
 		}
 		let (state, fills, key, frame_start, result) = (
 			&self.state,
@@ -15195,54 +15233,23 @@ impl Subscriber {
 	}
 
 	/// The newest group: fetched once [`Self::poll_largest`] names it, so one already evicted
-	/// is retrieved from upstream, or, when the copy serving it answers live subscriptions alone
-	/// and can't be fetched from, the highest group this subscription has ready, whatever its
-	/// order. `None` when the track ends before any group. Keep this subscriber while reading
-	/// the group, which carries no demand of its own: dropped, the feed may end before the
-	/// group's last frames arrive.
+	/// is retrieved from upstream. `None` when the track ends before any group. Keep this
+	/// subscriber while reading the group, which carries no demand of its own: dropped, the feed
+	/// may end before the group's last frames arrive.
 	#[cfg(feature = "async")]
 	pub async fn newest_group(&mut self) -> Result<Option<group::Consumer>> {
-		if self.serving_live_only() {
-			return self.newest_received().await;
-		}
 		let Some(largest) = kio::wait(|waiter| self.poll_largest(waiter)).await else {
 			return Ok(None);
 		};
-		// A Live Only copy failed over to while waiting can name the largest; it refuses a fetch.
-		if self.serving_live_only() {
-			return self.newest_received().await;
-		}
 		let track = self.consume().with_stats(self.stats.clone());
 		track.fetch_group(largest.group, None).await.map(Some)
 	}
 
-	/// Whether the copy serving now answers live subscriptions alone. Judged by that copy, not
-	/// this subscription's info: a front that switched routes keeps the info of the copy it
-	/// first served.
+	/// Whether the copy serving now refuses a subscription naming a key or a time (see
+	/// [`Info::legacy`]). Judged by that copy, not this subscription's info: a front that
+	/// switched routes keeps the info of the copy it first served.
 	fn serving_live_only(&self) -> bool {
 		self.consume().peek_info().map_or(self.info.legacy, |info| info.legacy)
-	}
-
-	/// The highest group this subscription has ready, waiting for one when none is. A group in
-	/// hand is returned though the track ends or fails right after it.
-	#[cfg(feature = "async")]
-	async fn newest_received(&mut self) -> Result<Option<group::Consumer>> {
-		let mut newest: Option<group::Consumer> = None;
-		kio::wait(|waiter| {
-			loop {
-				match self.poll_recv_group(waiter) {
-					Poll::Ready(Ok(Some(group))) => {
-						if newest.as_ref().is_none_or(|newest| group.start > newest.start) {
-							newest = Some(group);
-						}
-					}
-					Poll::Ready(Err(err)) if newest.is_none() => return Poll::Ready(Err(err)),
-					Poll::Pending if newest.is_none() => return Poll::Pending,
-					Poll::Ready(_) | Poll::Pending => return Poll::Ready(Ok(newest.take())),
-				}
-			}
-		})
-		.await
 	}
 
 	/// Whether `position`, the largest, ended there: its group finished or closed, or its
@@ -16996,13 +17003,12 @@ mod test {
 		assert_eq!(reader.poll_largest(&noop), Poll::Ready(None));
 	}
 
-	/// A copy a transport bound cut short finishes only its own range, so the largest group
-	/// may still grow and the stream stays open past the end.
-	/// A legacy copy's upstream can't be asked by key, so the copy refuses a fetch, or a
-	/// subscription naming a key, whatever it holds: a cold copy would answer the same.
+	/// A legacy copy's upstream can't be asked by key or time, so the copy refuses a
+	/// subscription naming one, whatever it holds: a cold copy would answer the same. A fetch
+	/// of a group it holds is answered.
 	#[kio::test]
 	#[cfg(feature = "async")]
-	async fn a_legacy_copy_refuses_requests_by_key() {
+	async fn a_legacy_copy_refuses_subscriptions_by_key() {
 		let mut producer = track_producer(
 			"test",
 			Info {
@@ -17012,8 +17018,8 @@ mod test {
 		);
 		producer.write_frame(Timestamp::ZERO, &b"a"[..]).unwrap();
 		let consumer = producer.consume();
-		let fetched = consumer.fetch_group(0, None).await;
-		assert!(matches!(fetched, Err(Error::Unsupported)), "{:?}", fetched.err());
+		let fetched = consumer.fetch_group(0, None).await.unwrap();
+		assert_eq!(fetched.start, 0);
 		let history = consumer.subscribe(Subscription::default().with_range(0..)).await;
 		assert!(matches!(history, Err(Error::Unsupported)), "{:?}", history.err());
 
@@ -17023,6 +17029,30 @@ mod test {
 		assert_eq!(live.recv_group().await.unwrap().unwrap().start, 0);
 	}
 
+	/// A lite-05/06 copy keeps the number of every group it holds, and of departed ones only
+	/// about as many as it holds, forgetting the oldest first: churn can't grow the record.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_copy_keeps_as_many_departed_numbers_as_it_holds_groups() {
+		let producer = track_producer("test", Info::timed());
+		// Two groups held at a time: each arrives, then the one two below it is evicted.
+		for key in 0..8u64 {
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
+			group.write_frame(group.key_time(), &b"a"[..]).unwrap();
+			group.finish().unwrap();
+			producer.number(key, key + 100);
+			if let Some(old) = key.checked_sub(2) {
+				producer.evict(old);
+			}
+		}
+		let numbers: Vec<_> = (0..8).map(|key| producer.state.read().number_of(key)).collect();
+		let kept: Vec<_> = (2..8).map(|key| Some(key + 100)).collect();
+		assert_eq!(numbers[..2], [None, None]);
+		assert_eq!(numbers[2..], kept[..]);
+	}
+
+	/// A copy a transport bound cut short finishes only its own range, so the largest group
+	/// may still grow and the stream stays open past the end.
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_finished_bounded_copy_keeps_the_largest_open() {

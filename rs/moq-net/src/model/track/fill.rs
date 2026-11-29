@@ -1391,6 +1391,18 @@ impl FillGroups {
 		self.inner.finish_track_at(final_key);
 	}
 
+	/// The sequence number a lite-05/06 upstream sent the fill's one group under, which it is
+	/// asked for by: `None` for a fill of several groups, or of one the copy never saw (see
+	/// [`super::Producer::number`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn number(&self) -> Option<u64> {
+		let key = self.inner.start.group;
+		match self.inner.end == key.checked_add(1)? {
+			true => self.inner.state.read().number_of(key),
+			false => None,
+		}
+	}
+
 	/// A handle on group `key` alone, for a session serving the fill one group at a time.
 	/// It keeps what the readers ask now, which is what its source gets asked.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -1828,6 +1840,13 @@ impl GroupFill {
 	/// The group key to fetch.
 	pub(crate) fn key(&self) -> u64 {
 		self.key
+	}
+
+	/// The sequence number a lite-05/06 upstream sent the group under, which it is asked for by,
+	/// if the copy saw it (see [`super::Producer::number`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn number(&self) -> Option<u64> {
+		self.inner.state.read().number_of(self.key)
 	}
 
 	/// The delivery priority the readers asked for when the group was taken.

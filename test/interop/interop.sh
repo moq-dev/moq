@@ -50,7 +50,7 @@ source "$INTEROP_DIR/../lib/harness.sh"
 
 # Captured before the parse below consumes it, so the rerun command carries every
 # flag and every environment override this run was actually given.
-RERUN="$(harness_env INTEROP_TIMEOUT INTEROP_FPS INTEROP_SIZE INTEROP_PORT INTEROP_PROFILE RELAY_BIN CLI_BIN INTEROP_SUB_MOQ INTEROP_VERSION INTEROP_COMPAT_CLIENT INTEROP_DECODE INTEROP_PUB_LIVE INTEROP_PUB_ANNEXB INTEROP_FETCH_DATA INTEROP_FETCH_TRACK)just test interop$(harness_argv "$@")"
+RERUN="$(harness_env INTEROP_TIMEOUT INTEROP_FPS INTEROP_SIZE INTEROP_PORT INTEROP_PROFILE RELAY_BIN CLI_BIN INTEROP_SUB_MOQ INTEROP_VERSION INTEROP_COMPAT_CLIENT INTEROP_DECODE INTEROP_PUB_LIVE INTEROP_PUB_ANNEXB INTEROP_FETCH_DATA INTEROP_FETCH_TRACK INTEROP_FETCH_READERS)just test interop$(harness_argv "$@")"
 
 PUBLISHERS="rust"
 SUBSCRIBERS="rust"
@@ -1358,15 +1358,17 @@ run_subscriber() {
                 # Discover the track from the decoded catalog, never today's naming
                 # convention, and a group live demand is filling.
                 observe_group "$broadcast" || return
-                local track group binary index=0
+                local track group binary readers outputs=()
                 { read -r track && read -r group; } <"$HARNESS_RUN/$broadcast.track" || return
-                # Both readers FETCH that group by its observed ID, which waits for it to finish.
-                for binary in "$MOQ" "${INTEROP_SUB_MOQ:-$MOQ}"; do
+                # Each reader FETCHes that group by its observed ID, which waits for it to finish:
+                # both CLIs, or the colon-separated binaries INTEROP_FETCH_READERS names.
+                IFS=: read -r -a readers <<<"${INTEROP_FETCH_READERS:-$MOQ:${INTEROP_SUB_MOQ:-$MOQ}}"
+                for binary in "${readers[@]}"; do
+                    outputs+=("$HARNESS_RUN/$broadcast.${#outputs[@]}.json")
                     timeout -k 3 "$TIMEOUT" "$binary" --connect "$URL" ${INTEROP_VERSION:+--connect-version "$INTEROP_VERSION"} \
-                        --broadcast "$broadcast" fetch "$track" --group "$group" --json >"$HARNESS_RUN/$broadcast.$index.json" || return
-                    index=$((index + 1))
+                        --broadcast "$broadcast" fetch "$track" --group "$group" --json >"${outputs[-1]}" || return
                 done
-                python3 - "$HARNESS_RUN/$broadcast.0.json" "$HARNESS_RUN/$broadcast.1.json" <<'PYCODE'
+                python3 - "${outputs[@]}" <<'PYCODE'
 import base64, json, sys
 outputs=[]
 sequence=None
@@ -1380,7 +1382,7 @@ for path in sys.argv[1:]:
         assert frame["group"] == sequence and frame["frame"] == index and frame["size"] == len(payload), frame
         payloads.append(payload)
     outputs.append(payloads)
-assert outputs[0] == outputs[1], "current/released FETCH changed the immutable group's payloads"
+assert all(output == outputs[0] for output in outputs), "current/released FETCH changed the immutable group's payloads"
 PYCODE
                 return
             fi

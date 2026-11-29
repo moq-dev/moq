@@ -184,11 +184,22 @@ cell() {
     [[ -z "$planned" ]] || printf '%s\t%s\t%s\n' "$planned" "$result" "$name" >>"$HARNESS_RUN/measured"
 }
 
+# The current CLI reads `fetch --group N` as the group starting at timestamp N, which a
+# moq-lite-05/06 session can't ask its upstream for: those drafts number groups by sequence, so
+# its copy refuses a group it never saw. On them only released CLIs FETCH the observed ID.
+current_fetches_by_id() {
+    case "$1" in
+        moq-lite-05 | moq-lite-06) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
 fetch() {
-    local relay="$1" pub="$2" sub="$3" js="$4" version="$5"
+    local relay="$1" pub="$2" sub="$3" js="$4" version="$5" readers="$2:$3"
+    current_fetches_by_id "$version" || readers="$RELEASED"
     RELAY_BIN="$relay" CLI_BIN="$pub" INTEROP_SUB_MOQ="$sub" INTEROP_VERSION="$version" \
-        INTEROP_COMPAT_CLIENT="$js" INTEROP_FETCH_TRACK=1 INTEROP_PUB_ANNEXB="$(annexb_import "$pub")" \
-        bash "$DIR/interop.sh" --publishers rust --subscribers rust
+        INTEROP_COMPAT_CLIENT="$js" INTEROP_FETCH_TRACK=1 INTEROP_FETCH_READERS="$readers" \
+        INTEROP_PUB_ANNEXB="$(annexb_import "$pub")" bash "$DIR/interop.sh" --publishers rust --subscribers rust
 }
 
 # TEMPORARY migration, delete once the released CLI names it `h264`: releases before
@@ -257,8 +268,14 @@ while read -r version <&3; do
             # Drive JS publication from actual subscriber demand: the publisher's own JS
             # subscribes and observes the group, which the opposite Rust CLI then
             # FETCHes by ID. Reading the newest group races its live delivery.
-            cell js-publish "$version" "$relay_source" "$source" env RELAY_BIN="$relay" CLI_BIN="$pub" INTEROP_SUB_MOQ="$sub" INTEROP_VERSION="$version" \
-                INTEROP_COMPAT_CLIENT="$own_js" INTEROP_FETCH_DATA=1 bash "$DIR/interop.sh" --publishers js-native --subscribers rust
+            if [[ "$sub" == "$CURRENT" ]] && ! current_fetches_by_id "$version"; then
+                echo "SKIP $version relay=$relay_source publisher=$source js-publish: the current CLI can't FETCH by ID here"
+                record skip case="js-publish relay=$relay_source" publisher="$source" subscriber=current transport=auto version="$version" detail="the current CLI can't FETCH by ID on this draft"
+                skipped=$((skipped + 1))
+            else
+                cell js-publish "$version" "$relay_source" "$source" env RELAY_BIN="$relay" CLI_BIN="$pub" INTEROP_SUB_MOQ="$sub" INTEROP_VERSION="$version" \
+                    INTEROP_COMPAT_CLIENT="$own_js" INTEROP_FETCH_DATA=1 bash "$DIR/interop.sh" --publishers js-native --subscribers rust
+            fi
             # Both Rust sources fetch the same group and compare exact payloads. The
             # publisher's own JS finds the group, so a catalog break fails only the
             # media cell.

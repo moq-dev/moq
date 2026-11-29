@@ -14054,9 +14054,8 @@ mod test {
 		assert!(matches!(got[..], [Ok(11), Ok(9), Ok(8)]), "{got:?}");
 	}
 
-	/// The newest group is fetched from a copy that can be, and read off the subscription once
-	/// the front switched to a Live Only copy, whose fetch is refused though the subscription's
-	/// info, the first copy's, says nothing of it.
+	/// The newest group is fetched from the copy serving now, a Live Only one after the front
+	/// switched, though the subscription's info is still the first copy's.
 	#[test]
 	#[cfg(feature = "async")]
 	fn the_newest_group_follows_the_serving_copy() {
@@ -14092,10 +14091,6 @@ mod test {
 		}
 		let (sub, group) = newest(&logical);
 		assert!(!sub.info().legacy);
-		assert!(matches!(
-			logical.consume().fetch_group(11, None).now_or_never(),
-			Some(Err(Error::Unsupported))
-		));
 		assert_eq!(group.unwrap().unwrap().start, 11);
 	}
 

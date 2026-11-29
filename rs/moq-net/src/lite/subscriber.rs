@@ -553,10 +553,10 @@ struct Accepted {
 /// stream then takes its own.
 #[derive(Default)]
 struct Parked {
-	/// The headers still waiting on the accept, by ticket, in arrival order, each already
-	/// holding its [`Reading`] so its group start is accounted for even if reset or evicted
-	/// while parked.
-	waiting: Vec<(u64, lite::Group, Reading)>,
+	/// The headers still waiting on the accept, by ticket, in arrival order, each with its key on
+	/// the wire and already holding its [`Reading`] so its group start is accounted for even if
+	/// reset or evicted while parked.
+	waiting: Vec<(u64, lite::Group, u64, Reading)>,
 	/// What the accept opened for each, until its stream takes it.
 	opened: HashMap<u64, Result<Open, Error>>,
 	next: u64,
@@ -689,7 +689,7 @@ impl TrackEntry {
 		};
 		let opened: Vec<_> = waiting
 			.into_iter()
-			.map(|(ticket, _, reading)| (ticket, Ok(Open::Fill(reading))))
+			.map(|(ticket, _, _, reading)| (ticket, Ok(Open::Fill(reading))))
 			.collect();
 		if let Ok(mut state) = parked.write() {
 			state.opened.extend(opened);
@@ -730,7 +730,7 @@ impl TrackEntry {
 			Ok(mut state) => {
 				let ticket = state.next;
 				state.next += 1;
-				state.waiting.push((ticket, hdr.clone(), reading));
+				state.waiting.push((ticket, hdr.clone(), wire, reading));
 				ticket
 			}
 			Err(_) => unreachable!("open while the entry holds it"),
@@ -749,7 +749,7 @@ impl TrackEntry {
 			None => Vec::new(),
 		};
 		for (from, keys, gone) in holes {
-			if waiting.iter().any(|(_, hdr, _)| hdr.key == from) {
+			if waiting.iter().any(|(_, hdr, _, _)| hdr.key == from) {
 				gone.apply(&copy.producer, keys);
 			}
 		}
@@ -759,7 +759,7 @@ impl TrackEntry {
 		};
 		let opened: Vec<_> = waiting
 			.into_iter()
-			.map(|(ticket, hdr, reading)| (ticket, self.open_with_reading(&hdr, reading, version, now)))
+			.map(|(ticket, hdr, wire, reading)| (ticket, self.open_with_reading(&hdr, wire, reading, version, now)))
 			.collect();
 		if let Ok(mut state) = parked.write() {
 			state.opened.extend(opened);
@@ -795,9 +795,9 @@ impl TrackEntry {
 				let key = state
 					.waiting
 					.iter()
-					.find(|(waiting, _, _)| *waiting == ticket)
-					.map(|(_, hdr, _)| hdr.key);
-				state.waiting.retain(|(waiting, _, _)| *waiting != ticket);
+					.find(|(waiting, _, _, _)| *waiting == ticket)
+					.map(|(_, hdr, _, _)| hdr.key);
+				state.waiting.retain(|(waiting, _, _, _)| *waiting != ticket);
 				let opened = state.opened.remove(&ticket);
 				(opened, state.opened.is_empty() && state.waiting.is_empty(), key)
 			}
@@ -835,12 +835,15 @@ impl TrackEntry {
 		// is written, through the tagged `track::Producer`. The track counts
 		// it as content once its first frame lands.
 		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
+		if version.rekeys() {
+			producer.number(hdr.key, wire);
+		}
 		// The subscription's end waits until this stream is read. Counted
 		// whatever the cache said, since the publisher counts every stream it
 		// opens (a resubscribe resends a cached group), and only after the
 		// cache holds the group, so a fetch held for the feed that sees it
-		// accounted also finds it. A lite-05/06 stream counted on arrival instead, as the
-		// copy refuses fetches.
+		// accounted also finds it. A lite-05/06 stream counted on arrival instead, while it
+		// waits for the frame 0 that keys it: its fills go by FETCH, never waiting on the feed.
 		let reading = match held {
 			Some(held) => held,
 			None => Reading::open(&self.tail, Some(wire), now),
@@ -948,10 +951,12 @@ impl TrackEntry {
 		}
 	}
 
-	/// Open the group for a parked stream whose [`Reading`] was already opened on arrival.
+	/// Open the group for a parked stream whose [`Reading`] was already opened on arrival, `wire`
+	/// its key on the wire.
 	fn open_with_reading(
 		&mut self,
 		hdr: &lite::Group,
+		wire: u64,
 		reading: Reading,
 		version: Version,
 		now: crate::time::Instant,
@@ -963,6 +968,9 @@ impl TrackEntry {
 		};
 		let group_info = group::Info { start: hdr.key };
 		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
+		if version.rekeys() {
+			producer.number(hdr.key, wire);
+		}
 		self.finish_open(hdr, version, received, reading, now)
 	}
 
@@ -9234,6 +9242,52 @@ mod tests {
 		}
 	}
 
+	/// Group `key`, its frame at `at`, arrived on the wire as `wire` and was evicted since, so a
+	/// fetch of it misses.
+	fn seen_and_evicted(track: &track::Producer, key: u64, at: crate::Timestamp, wire: u64) {
+		let mut group = track.create_empty(group::Info { start: key }).unwrap();
+		group.write_frame(at, b"x".as_slice()).unwrap();
+		group.finish().unwrap();
+		track.number(key, wire);
+		track.evict(key);
+	}
+
+	/// A lite-05/06 copy, keyed by time while its upstream numbers groups by sequence, fetches a
+	/// group it saw by the number it arrived under, and refuses one it never saw without asking.
+	#[kio::test]
+	async fn a_lite06_fetch_asks_by_the_number_the_group_arrived_under() {
+		for version in [Version::Lite05, Version::Lite06] {
+			let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
+			let serve = serve_over(session.clone(), version);
+			let info = track::Info::default().with_timescale(crate::Timescale::MILLI);
+			let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info.clone());
+			let dynamic = track.requests();
+			let waiter = kio::Waiter::noop();
+			seen_and_evicted(&track, 4000, crate::Timestamp::from_millis(4000).unwrap(), 4);
+
+			let _fetch = track.consume().fetch_group(4000, None);
+			let request = dynamic.requested_fill_group().await.unwrap();
+			let mut run = FetchServeRun::new(serve.clone(), request, FetchInfo::Known(info.clone()));
+			assert!(kio::Task::poll(&mut run, &waiter).is_pending(), "{version}");
+			let sent = sent(&session.log, 0);
+			let mut wire = sent.as_slice();
+			assert_eq!(
+				crate::coding::decode_buf(&mut wire, version, |r, v| lite::ControlType::decode(r, v)).unwrap(),
+				lite::ControlType::Fetch,
+				"{version}"
+			);
+			let msg = crate::coding::decode_from(&mut wire, version, lite::Fetch::decode).unwrap();
+			assert_eq!(msg.group, 4, "{version}: asked by its sequence number, not its key");
+
+			let never = track.consume().fetch_group(5000, None);
+			let request = dynamic.requested_fill_group().await.unwrap();
+			let mut run = FetchServeRun::new(serve, request, FetchInfo::Known(info));
+			assert!(kio::Task::poll(&mut run, &waiter).is_ready(), "{version}");
+			assert!(matches!(never.await, Err(Error::Unsupported)), "{version}");
+			assert_eq!(session.log.bi_opens(), 1, "{version}: the unseen group asks nothing");
+		}
+	}
+
 	#[kio::test]
 	async fn a_claimed_fetch_waits_only_while_wanted() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
@@ -9268,6 +9322,8 @@ mod tests {
 				let info = track::Info::default().with_timescale(None);
 				let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info.clone());
 				let dynamic = track.requests();
+				// A lite-05/06 copy fetches only a group it saw arrive.
+				seen_and_evicted(&track, 4, crate::Timestamp::unscaled(4), 4);
 				let fetch = track.consume().fetch_group(4, None);
 				let request = dynamic.requested_fill_group().await.unwrap();
 				let mut run = FetchServeRun::new(serve, request, FetchInfo::Known(info));
@@ -15307,14 +15363,20 @@ impl FinishedServe {
 
 	/// On lite-07, whole-group fills go on one-shot bounded SUBSCRIBEs (`RangeFills`) and
 	/// frame slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE). A lite-05/06 copy,
-	/// keyed by time while its publisher numbers groups by sequence, refuses every fill.
+	/// keyed by time while its publisher numbers groups by sequence, fetches a single group it
+	/// saw by the number it arrived under, and refuses any other fill.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		let Some(serving) = &self.serving else {
 			return;
 		};
-		// Lite05/06 can't be asked by key.
 		if serve.subscriber.version.rekeys() {
-			fill.refuse(Error::Unsupported);
+			match fill.number() {
+				Some(_) => {
+					let info = FetchInfo::Known(serving.info().clone());
+					self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
+				}
+				None => fill.refuse(Error::Unsupported),
+			}
 			return;
 		}
 		let ranged = serve.subscriber.version.has_ranges();
@@ -15719,7 +15781,8 @@ impl TrackServeRun {
 					// SUBSCRIBE via RangeFills once TRACK_INFO lands) and single whole-group fills
 					// when a pipelined SUBSCRIBE is already opening (so they deduplicate onto it).
 					while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(waiter) {
-						// Lite05/06 can't be asked by key.
+						// Lite05/06 can't be asked by key, and the copy saw no group yet to ask
+						// by the number it arrived under.
 						if self.serve.subscriber.version.rekeys() {
 							fill.refuse(Error::Unsupported);
 						} else if self.serve.subscriber.version.has_ranges()
@@ -15766,7 +15829,7 @@ impl TrackServeRun {
 					match res {
 						Ok((mut info, held)) => {
 							// Lite05/06 number groups by sequence, which the copy keys by frame 0:
-							// it answers live subscriptions alone, as one whose upstream said so does.
+							// it refuses what names a key it can't ask that upstream by.
 							info.legacy |= self.serve.subscriber.version.rekeys();
 							// Before the accept, so a relay serving the track on sees it.
 							self.datagrams = SharedDatagrams::new(&self.serve, &info);
@@ -16385,12 +16448,18 @@ impl ServeLoop {
 	/// Serve a reader's or a fetch's `fill`:
 	/// - On lite-07: whole-group fills ride the active subscription (or one-shot bounded
 	///   SUBSCRIBE) via `range_fills`; frame slices / flights use one-shot SUBSCRIBE (`SubFillRun`).
-	/// - On lite-05/06: multi-group fills use `range_fills`, single groups / slices use FETCH.
+	/// - On lite-05/06: a single group the copy saw is fetched by the number it arrived under;
+	///   any other fill is refused, as that upstream can't be asked by key.
 	/// - Before lite-05: wait on the live feed.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
-		// Lite05/06 can't be asked by key.
 		if serve.subscriber.version.rekeys() {
-			fill.refuse(Error::Unsupported);
+			match fill.number() {
+				Some(_) => {
+					let info = FetchInfo::Known(self.serving.info().clone());
+					self.fetches.push(FillServeRun::new(serve.clone(), fill, info));
+				}
+				None => fill.refuse(Error::Unsupported),
+			}
 			return;
 		}
 		if serve.subscriber.version.has_ranges() {
@@ -17528,6 +17597,9 @@ struct FetchServeRun {
 	session: Transport,
 	info: FetchInfo,
 	group: u64,
+	/// The group's number on the wire: its key, or on lite-05/06 the sequence number it arrived
+	/// under, `None` once the copy forgot it.
+	wire: Option<u64>,
 	state: FetchRunState,
 	/// Holds the session busy until the fetch ends.
 	_working: crate::session::Working,
@@ -17575,6 +17647,10 @@ impl FetchServeRun {
 	fn new(serve: TrackServe, request: track::GroupFill, info: FetchInfo) -> Self {
 		let session = serve.subscriber.session.clone();
 		let group = request.key();
+		let wire = match serve.subscriber.version.rekeys() {
+			true => request.number(),
+			false => Some(group),
+		};
 		Self {
 			open: Default::default(),
 			validity: serve.validity.start(),
@@ -17584,6 +17660,7 @@ impl FetchServeRun {
 			session,
 			info,
 			group,
+			wire,
 			state: FetchRunState::Open { request: Some(request) },
 		}
 	}
@@ -17678,6 +17755,13 @@ impl kio::Task for FetchServeRun {
 
 			match &mut self.state {
 				FetchRunState::Open { request } => {
+					// Lite-05/06 asks by the number the copy saw the group arrive under, which it
+					// never saw or has forgotten.
+					let Some(wire) = self.wire else {
+						request.take().expect("request pending").reject(Error::Unsupported);
+						self.state = FetchRunState::Done;
+						return Poll::Ready(());
+					};
 					ready!(self.gate.poll_ready(waiter));
 					// The fill already has readers holding its demand. Backpressure keeps their
 					// owned request alive; abandoning it above releases this wait too.
@@ -17698,7 +17782,7 @@ impl kio::Task for FetchServeRun {
 
 					// Only once the stream opens: credit and its header can wait, and
 					// re-polls this state, so logging before it repeats per poll.
-					tracing::debug!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, group = self.group, "fetch started");
+					tracing::debug!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, group = self.group, wire, "fetch started");
 
 					let request = request.take().expect("request pending");
 
@@ -17729,7 +17813,7 @@ impl kio::Task for FetchServeRun {
 						broadcast: self.serve.path.clone(),
 						track: self.serve.name.as_str().into(),
 						priority: request.priority(),
-						group: self.group,
+						group: wire,
 						start_frame: frame_start,
 						// A bounded plain copy keeps this provenance in the cache; older wires
 						// and compressed groups widen to a complete representation.
