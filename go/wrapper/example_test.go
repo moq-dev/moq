@@ -113,6 +113,7 @@ func ExampleClient_Route() {
 
 // Connect with pinned TLS material and read a stats snapshot.
 func ExampleClient_Session_stats() {
+	ctx := context.Background()
 	systemRoots := true
 	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{
 		TLS: moq.ClientTLS{

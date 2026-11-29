@@ -571,7 +571,7 @@ void main() {
     final accepted = accept(server);
 
     final client = await Moq.connect(
-      'https://$address',
+      'https://${server.localAddr}',
       options: ConnectOptions(
         tls: ClientTls(insecure: true),
         bind: '127.0.0.1:0',
