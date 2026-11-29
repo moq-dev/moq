@@ -73,16 +73,18 @@ type BroadcastRequests struct {
 	inner *ffi.MoqBroadcastRequests
 }
 
-// RequestedTrack waits for the next subscriber-requested track.
+// RequestedTrack waits for the next subscriber-requested track, returning (nil, nil) once
+// the broadcast closes.
 func (d *BroadcastRequests) RequestedTrack(ctx context.Context) (*TrackRequest, error) {
-	inner, err := bridge.CallHandle(ctx, nil, d.inner.RequestedTrack)
-	if err != nil {
+	inner, err := bridge.Call(ctx, nil, d.inner.RequestedTrack)
+	if err != nil || inner == nil {
 		return nil, err
 	}
-	return &TrackRequest{inner: inner}, nil
+	return &TrackRequest{inner: *inner}, nil
 }
 
-// All ranges over subscriber-requested tracks until the dynamic source ends.
+// All ranges over subscriber-requested tracks until the broadcast closes, a call errors, or
+// the loop breaks.
 func (d *BroadcastRequests) All(ctx context.Context) iter.Seq2[*TrackRequest, error] {
 	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedTrack)
 }
@@ -330,16 +332,18 @@ type TrackRequests struct {
 	inner *ffi.MoqTrackRequests
 }
 
-// RequestedFill waits for the next fill.
+// RequestedFill waits for the next fill, returning (nil, nil) once the track closes without an
+// abort, or its cause once it is aborted. This handler holds the track open, so a finished or
+// released track keeps asking while readers do: Cancel it to stop serving.
 func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
-	inner, err := bridge.CallHandle(ctx, nil, d.inner.RequestedFill)
-	if err != nil {
+	inner, err := bridge.Call(ctx, nil, d.inner.RequestedFill)
+	if err != nil || inner == nil {
 		return nil, err
 	}
-	return &Fill{inner: inner}, nil
+	return &Fill{inner: *inner}, nil
 }
 
-// All ranges over fills until the dynamic source ends.
+// All ranges over fills until the track ends, a call errors, or the loop breaks.
 func (d *TrackRequests) All(ctx context.Context) iter.Seq2[*Fill, error] {
 	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedFill)
 }

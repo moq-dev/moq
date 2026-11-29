@@ -89,13 +89,13 @@ type ClientTLS struct {
 	HostName string
 }
 
-// QUICConfig tunes the QUIC transport. Nil fields leave the choice to the
-// library or backend.
+// QUICConfig tunes the QUIC transport of a client (ClientConfig.QUIC) or server
+// (WithServerQUIC). Zero and nil fields leave the choice to the library or backend.
 type QUICConfig struct {
 	// MaxStreams caps the concurrent QUIC streams the peer may open toward this
 	// connection; zero keeps the default. MoQ opens a stream per group, and for
-	// a subscriber those arrive from the relay, so a client subscribing to many
-	// tracks wants this raised.
+	// a subscriber those arrive from the peer, so an endpoint subscribing to
+	// many tracks wants this raised.
 	MaxStreams uint64
 	// IdleTimeout is how long an idle connection survives before it is dropped.
 	IdleTimeout *time.Duration
@@ -110,8 +110,37 @@ type QUICConfig struct {
 	// Qlog is a directory, which must exist, to write qlog traces into.
 	Qlog string
 	// Keylog writes TLS session secrets to the file SSLKEYLOGFILE names, for
-	// decrypting a capture. Without SSLKEYLOGFILE the dial fails.
+	// decrypting a capture. Without SSLKEYLOGFILE, Dial or Listen fails.
 	Keylog bool
+}
+
+func (q QUICConfig) ffi() (ffi.MoqQuicConfig, error) {
+	// The generated converter panics on a negative duration.
+	if err := bridge.NonNegative(q.IdleTimeout, "QUIC idle timeout"); err != nil {
+		return ffi.MoqQuicConfig{}, err
+	}
+	if err := bridge.NonNegative(q.PingInterval, "QUIC ping interval"); err != nil {
+		return ffi.MoqQuicConfig{}, err
+	}
+	// The native side refuses zero streams and an empty qlog directory, and reads a null
+	// keylog as off, so Go's zero values map to null.
+	cfg := ffi.MoqQuicConfig{
+		IdleTimeout:       q.IdleTimeout,
+		PingInterval:      q.PingInterval,
+		Gso:               q.GSO,
+		MtuDiscovery:      q.MTUDiscovery,
+		CongestionControl: optional(q.CongestionControl),
+	}
+	if q.MaxStreams != 0 {
+		cfg.MaxStreams = &q.MaxStreams
+	}
+	if q.Qlog != "" {
+		cfg.Qlog = &q.Qlog
+	}
+	if q.Keylog {
+		cfg.Keylog = &q.Keylog
+	}
+	return cfg, nil
 }
 
 // WebSocketConfig is the WebSocket fallback, raced against QUIC for http(s) URLs.
@@ -137,8 +166,6 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		{"connect timeout", c.Timeout},
 		{"race", c.Race},
 		{"resolution delay", c.ResolutionDelay},
-		{"QUIC idle timeout", c.QUIC.IdleTimeout},
-		{"QUIC ping interval", c.QUIC.PingInterval},
 		{"websocket delay", c.WebSocket.Delay},
 	} {
 		if err := bridge.NonNegative(d.value, d.name); err != nil {
@@ -152,15 +179,9 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		}
 		return &s
 	}
-	// The native side refuses zero streams and reads a null keylog as off, so
-	// Go's zero values map to null like the strings above.
-	var maxStreams *uint64
-	if c.QUIC.MaxStreams != 0 {
-		maxStreams = &c.QUIC.MaxStreams
-	}
-	var keylog *bool
-	if c.QUIC.Keylog {
-		keylog = &c.QUIC.Keylog
+	quic, err := c.QUIC.ffi()
+	if err != nil {
+		return ffi.MoqClientConfig{}, err
 	}
 	cfg := ffi.MoqClientConfig{
 		Bind:            str(c.Bind),
@@ -178,16 +199,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 			Key:          str(c.TLS.Key),
 			HostName:     str(c.TLS.HostName),
 		},
-		Quic: ffi.MoqQuicConfig{
-			MaxStreams:        maxStreams,
-			IdleTimeout:       c.QUIC.IdleTimeout,
-			PingInterval:      c.QUIC.PingInterval,
-			Gso:               c.QUIC.GSO,
-			MtuDiscovery:      c.QUIC.MTUDiscovery,
-			CongestionControl: optional(c.QUIC.CongestionControl),
-			Qlog:              str(c.QUIC.Qlog),
-			Keylog:            keylog,
-		},
+		Quic:           quic,
 		Websocket:      ffi.MoqWebSocketConfig{Enabled: c.WebSocket.Enabled, Delay: c.WebSocket.Delay},
 		Once:           c.Once,
 		Backoff:        backoff,
@@ -251,12 +263,12 @@ type Client struct {
 	closeErr  error
 }
 
-// Dial starts a MoQ connection and returns without waiting for its first native dial to succeed. Cancel ctx
-// to abort an in-flight connect. Until the peer has accepted a session's credential or drained a session with a GOAWAY
+// Dial starts a MoQ connection and returns without waiting for its first native dial to
+// succeed; Close stops it. Until the peer has accepted a session's credential or drained a session with a GOAWAY
 // (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed
 // dial or a closed session, such as a refused credential, closes the session with its error (see Session.Closed)
 // rather than retrying.
-func Dial(ctx context.Context, url string, config ClientConfig) (*Client, error) {
+func Dial(url string, config ClientConfig) (*Client, error) {
 	native, err := config.ffi()
 	if err != nil {
 		return nil, err
@@ -268,9 +280,7 @@ func Dial(ctx context.Context, url string, config ClientConfig) (*Client, error)
 	}
 	c := &Client{inner: inner}
 
-	session, err := bridge.CallHandle(ctx, inner.Cancel, func(ctx context.Context) (*ffi.MoqSession, error) {
-		return inner.Connect(ctx, url)
-	})
+	session, err := inner.Connect(url)
 	if err != nil {
 		inner.Cancel()
 		return nil, err

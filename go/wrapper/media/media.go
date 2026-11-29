@@ -262,11 +262,11 @@ func NewContainerProducer(broadcast *moq.BroadcastProducer, init ContainerInit) 
 // each on arrival. A reader that holds each update until its media reaches the update's
 // Timestamp passes its playout delay instead, and reads in order every update it may still
 // need: one stays deliverable until it falls delay behind the live edge.
-func NewCatalogConsumer(ctx context.Context, broadcast *moq.BroadcastConsumer, delay time.Duration) (*CatalogConsumer, error) {
+func NewCatalogConsumer(broadcast *moq.BroadcastConsumer, delay time.Duration) (*CatalogConsumer, error) {
 	if err := bridge.NonNegative(&delay, "catalog delay"); err != nil {
 		return nil, err
 	}
-	inner, err := ffi.MoqMediaCatalogConsumerSubscribe(ctx, bridge.BroadcastConsumer(broadcast), delay)
+	inner, err := ffi.MoqMediaCatalogConsumerSubscribe(bridge.BroadcastConsumer(broadcast), delay)
 	if err != nil {
 		return nil, err
 	}
@@ -330,6 +330,26 @@ func NewGroupConsumer(group *moq.GroupConsumer, rendition Rendition) (*GroupCons
 		return nil, err
 	}
 	return &GroupConsumer{inner: inner}, nil
+}
+
+// Resolve returns the broadcast serving rendition. The rendition's Broadcast reference, nil or
+// empty, names broadcast itself; anything else names a sibling relative to it (e.g. "./source").
+// Call it on a rendition that carries a reference before moq.BroadcastConsumer.SubscribeTrack or
+// FetchGroup, which take a track name rather than a rendition: the rendition's Track, or its ID
+// when nil. NewTrackConsumer, FetchGroup, audio.Subscribe, and video.Subscribe resolve it
+// themselves.
+//
+// Errors if broadcast came from a local producer rather than an origin, since a standalone
+// broadcast has no sibling to name.
+func Resolve(ctx context.Context, broadcast *moq.BroadcastConsumer, rendition Rendition) (*moq.BroadcastConsumer, error) {
+	if err := bridge.Rendition(rendition); err != nil {
+		return nil, err
+	}
+	inner, err := bridge.BroadcastConsumer(broadcast).Resolve(ctx, rendition)
+	if err != nil {
+		return nil, err
+	}
+	return bridge.NewBroadcastConsumer(inner).(*moq.BroadcastConsumer), nil
 }
 
 // VideoRendition selects the video rendition the catalog lists under id.
@@ -698,7 +718,7 @@ func (c *CatalogConsumer) Cancel() {
 
 // CatalogSnapshot reads the first catalog snapshot and releases its subscription.
 func CatalogSnapshot(ctx context.Context, broadcast *moq.BroadcastConsumer) (*Catalog, error) {
-	consumer, err := NewCatalogConsumer(ctx, broadcast, 0)
+	consumer, err := NewCatalogConsumer(broadcast, 0)
 	if err != nil {
 		return nil, err
 	}

@@ -332,11 +332,14 @@ bool MoQOutput::Start()
 
 	// NOTE: You could publish the same broadcasts to multiple sessions if you want (redundant ingest).
 	next->started = std::chrono::steady_clock::now();
-	next->pending = next->client->connect(server).then(
-		worker.Executor(), Current<moq::expected<std::shared_ptr<moq::Session>>>(
-					   next, [this](const std::shared_ptr<Attempt> &current, auto result) {
-						   OnConnect(current, std::move(result));
-					   }));
+	// The connect returns at once, dialing in the background. Its result still reports on
+	// the worker, behind the same staleness check, so a failure waits for the output to
+	// commit like any other continuation.
+	auto on_connect = Current<moq::expected<std::shared_ptr<moq::Session>>>(
+		next, [this](const std::shared_ptr<Attempt> &current, auto result) { OnConnect(current, std::move(result)); });
+	worker.Executor()([on_connect = std::move(on_connect), result = next->client->connect(server)]() mutable {
+		on_connect(std::move(result));
+	});
 
 	obs_output_begin_data_capture(output, 0);
 

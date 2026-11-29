@@ -57,7 +57,7 @@ func TestRefusesNegativeDurations(t *testing.T) {
 	if _, err := media.NewTrackConsumer(ctx, nil, media.TrackConfig{Rendition: rendition}); err == nil {
 		t.Fatal("a negative jitter was subscribed, want an error")
 	}
-	if _, err := (&moq.BroadcastConsumer{}).Resolve(ctx, rendition); err == nil {
+	if _, err := media.Resolve(ctx, &moq.BroadcastConsumer{}, rendition); err == nil {
 		t.Fatal("a negative jitter was resolved, want an error")
 	}
 	warmup := media.AudioRendition("audio", media.Audio{Warmup: &negative})
@@ -124,7 +124,7 @@ func TestHoldingCatalogReaderReadsEveryUpdateWithinItsDelay(t *testing.T) {
 		{0, []string{"2"}},
 		{time.Minute, []string{"1", "2"}},
 	} {
-		reader, err := media.NewCatalogConsumer(ctx, consumer, tc.delay)
+		reader, err := media.NewCatalogConsumer(consumer, tc.delay)
 		if err != nil {
 			t.Fatal(err)
 		}

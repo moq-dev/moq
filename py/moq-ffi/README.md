@@ -21,8 +21,9 @@ import moq_ffi
 
 
 async def main() -> None:
-    client = moq_ffi.MoqClient()
-    session = await client.connect("https://cdn.moq.dev/anon")
+    client = moq_ffi.MoqClient(moq_ffi.MoqClientConfig())
+    session = client.connect("https://cdn.moq.dev/anon")
+    await session.closed()
 
 
 asyncio.run(main())

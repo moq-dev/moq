@@ -40,7 +40,7 @@ async def main() -> int:
 
     client = moq.MoqClient(moq.MoqClientConfig(bind="127.0.0.1:0", tls=moq.MoqClientTls(insecure=True)))
 
-    client_session = await client.connect(f"https://{addr}")
+    client_session = client.connect(f"https://{addr}")
     server_session = await accept_task
 
     print("client connected, ok")

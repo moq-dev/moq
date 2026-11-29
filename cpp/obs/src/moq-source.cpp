@@ -417,9 +417,13 @@ static void moq_source_reconnect(struct moq_source *ctx)
 
 	LOG_INFO("Connecting to MoQ server: %s", MoQRedactUrl(conn->url).c_str());
 
-	conn->session_call = conn->client->connect(conn->url).then(
-		ctx->worker.Executor(),
-		moq_source_current<moq::expected<std::shared_ptr<moq::Session>>>(ctx, conn, moq_source_on_connect));
+	// The connect returns at once, dialing in the background; its result reports on the
+	// worker behind the same staleness check as every other continuation.
+	auto on_connect =
+		moq_source_current<moq::expected<std::shared_ptr<moq::Session>>>(ctx, conn, moq_source_on_connect);
+	ctx->worker.Executor()([on_connect = std::move(on_connect), result = conn->client->connect(conn->url)]() mutable {
+		on_connect(std::move(result));
+	});
 }
 
 static void moq_source_on_connect(struct moq_source *ctx, const std::shared_ptr<Connection> &conn,
@@ -489,11 +493,8 @@ static void moq_source_on_broadcast(struct moq_source *ctx, const std::shared_pt
 	conn->pending_video.reset();
 	conn->pending_audio.reset();
 
-	conn->catalog_call =
-		moq::MediaCatalogConsumer::subscribe(conn->consumer, {})
-			.then(ctx->worker.Executor(),
-			      moq_source_identity_current<moq::expected<std::shared_ptr<moq::MediaCatalogConsumer>>>(
-				      ctx, conn, moq_source_on_catalogs));
+	// Already on the worker under ctx->mutex, and subscribing returns at once.
+	moq_source_on_catalogs(ctx, conn, moq::MediaCatalogConsumer::subscribe(conn->consumer, {}));
 	moq_source_next_broadcast(ctx, conn);
 }
 

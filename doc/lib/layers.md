@@ -102,7 +102,7 @@ PCM encoded and decoded inside the binding: `Producer` for a published track,
 | Go | `moq.dev/moq/audio` | `audio.Producer` |
 | Kotlin | `dev.moq.audio` | `dev.moq.audio.Producer` |
 | Swift | `Audio` | `Audio.Producer` |
-| Dart | none | |
+| Dart | `package:moq/audio.dart` | `audio.Producer` |
 | C++ | `moq::Audio*` | `moq::AudioProducer` |
 | C | `moq_encode_audio_*`, `moq_decode_audio_*` | `moq_encode_audio` |
 
@@ -118,6 +118,6 @@ track, `Consumer` for a decoded one, and the codec-only `Encoder`.
 | Go | `moq.dev/moq/video` | `video.Producer` |
 | Kotlin | `dev.moq.video` | `dev.moq.video.Producer` |
 | Swift | `Video` | `Video.Producer` |
-| Dart | none | |
+| Dart | `package:moq/video.dart` | `video.Producer` |
 | C++ | `moq::Video*` | `moq::VideoProducer` |
 | C | `moq_encode_video_*`, `moq_decode_video_*` | `moq_encode_video` |

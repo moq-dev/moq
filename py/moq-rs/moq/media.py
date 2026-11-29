@@ -13,15 +13,7 @@ from moq_ffi import (
     MoqAudioInit as AudioInit,
 )
 from moq_ffi import (
-    MoqCatalog as Catalog,
-)
-from moq_ffi import (
-    MoqContainer as Container,
-)
-from moq_ffi import (
-    MoqContainerFormat as ContainerFormat,
-)
-from moq_ffi import (
+    MoqCatalog,
     MoqContainerInit,
     MoqError,
     MoqMediaCatalogConsumer,
@@ -40,6 +32,12 @@ from moq_ffi import (
     MoqMediaTrackStreamProducer,
     MoqRendition,
     MoqVideoInit,
+)
+from moq_ffi import (
+    MoqContainer as Container,
+)
+from moq_ffi import (
+    MoqContainerFormat as ContainerFormat,
 )
 from moq_ffi import MoqDecodeStart as DecodeStart
 from moq_ffi import MoqDimensions as Dimensions
@@ -143,6 +141,39 @@ class MediaFrame:
 
 Read = MediaFrame | Gap | End
 """One encoded frame, a lost span, or an encoder end, in delivery order."""
+
+
+@dataclass(frozen=True)
+class Catalog:
+    """A catalog snapshot describing the broadcast's media renditions.
+
+    ``video`` and ``audio`` map catalog IDs to renditions. ``display``, ``rotation`` (clockwise
+    degrees), and ``flip`` (horizontal, after rotation) are ``None`` when unspecified.
+    ``sections`` holds the application's top-level catalog keys beyond ``video`` and ``audio``,
+    each value a JSON string to parse yourself. ``timestamp`` is when the catalog takes effect on
+    the media timeline: it describes media at and after it. On a scale-less catalog track it is
+    the :meth:`Timestamp.unscaled` group key, and the catalog applies on arrival.
+    """
+
+    video: dict[str, Video]
+    audio: dict[str, Audio]
+    display: Dimensions | None
+    rotation: float | None
+    flip: bool | None
+    sections: dict[str, str]
+    timestamp: Timestamp
+
+    @staticmethod
+    def _from_ffi(catalog: MoqCatalog) -> Catalog:
+        return Catalog(
+            video=catalog.video,
+            audio=catalog.audio,
+            display=catalog.display,
+            rotation=catalog.rotation,
+            flip=catalog.flip,
+            sections=catalog.sections,
+            timestamp=Timestamp._from_ffi(catalog.timestamp),
+        )
 
 
 class CatalogProducer:
@@ -426,7 +457,7 @@ class CatalogConsumer(_Stream[Catalog]):
     """
 
     @classmethod
-    async def subscribe(cls, broadcast: BroadcastConsumer, *, delay: timedelta = timedelta(0)) -> CatalogConsumer:
+    def subscribe(cls, broadcast: BroadcastConsumer, *, delay: timedelta = timedelta(0)) -> CatalogConsumer:
         """Subscribe to the broadcast's catalog updates, for a reader playing ``delay`` behind the live edge.
 
         A zero ``delay`` reads only the newest catalog, for a reader that applies each on arrival. A
@@ -434,13 +465,14 @@ class CatalogConsumer(_Stream[Catalog]):
         playout delay instead, and reads in order every update it may still need: one stays
         deliverable until it falls ``delay`` behind the live edge.
         """
-        return cls(await MoqMediaCatalogConsumer.subscribe(broadcast._inner, delay))
+        return cls(MoqMediaCatalogConsumer.subscribe(broadcast._inner, delay))
 
     def __init__(self, inner: MoqMediaCatalogConsumer) -> None:
         self._inner = inner
 
     async def _next(self) -> Catalog | None:
-        return await self._inner.next()
+        catalog = await self._inner.next()
+        return None if catalog is None else Catalog._from_ffi(catalog)
 
     def cancel(self) -> None:
         """Cancel the catalog subscription and stop delivering updates."""
@@ -449,7 +481,7 @@ class CatalogConsumer(_Stream[Catalog]):
 
 async def catalog(broadcast: BroadcastConsumer) -> Catalog:
     """Read the first catalog snapshot, then release the subscription."""
-    consumer = await CatalogConsumer.subscribe(broadcast)
+    consumer = CatalogConsumer.subscribe(broadcast)
     try:
         return await anext(consumer)
     except StopAsyncIteration:

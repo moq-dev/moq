@@ -2404,7 +2404,7 @@ async fn native_encoders_serve_a_renewal() {
 	}
 	next_group(&late, "microphone").await;
 
-	let video = crate::video::MoqVideoProducer::new(&catalog, camera(Some("camera".into())))
+	let video = crate::video::MoqVideoProducer::open(&catalog, camera(Some("camera".into())))
 		.await
 		.unwrap();
 	let late = subscribe(&broadcast, "camera").await;
@@ -2550,7 +2550,7 @@ async fn release_ends_every_on_demand_producer() {
 		&dynamic,
 		|name| {
 			// Blocks as a host without an executor would; the open runs off this thread.
-			let video = pollster::block_on(crate::video::MoqVideoProducer::new(
+			let video = pollster::block_on(crate::video::MoqVideoProducer::open(
 				&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 				camera(Some(name.into())),
 			))
@@ -4711,7 +4711,7 @@ async fn video_raw_publish_consume() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let broadcast = create_announced(&origin, "video-raw-test");
 
-	let video = crate::video::MoqVideoProducer::new(
+	let video = crate::video::MoqVideoProducer::open(
 		&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::video::MoqVideoProducerOptions {
 			input: MoqVideoEncoderInput {
@@ -4839,7 +4839,7 @@ async fn video_decode_frame_ownership() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let broadcast = create_announced(&origin, "video-decode-frame");
 
-	let video = crate::video::MoqVideoProducer::new(
+	let video = crate::video::MoqVideoProducer::open(
 		&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::video::MoqVideoProducerOptions {
 			input: MoqVideoEncoderInput {
@@ -4992,7 +4992,7 @@ async fn video_decode_start() {
 
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let broadcast = create_announced(&origin, "video-decode-start");
-	let video = crate::video::MoqVideoProducer::new(
+	let video = crate::video::MoqVideoProducer::open(
 		&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::video::MoqVideoProducerOptions {
 			input: MoqVideoEncoderInput {
@@ -5114,7 +5114,7 @@ async fn video_raw_publish_from_many_threads() {
 	let origin = MoqOriginProducer::new(MoqOriginConfig::default());
 	let broadcast = create_announced(&origin, "video-raw-threads");
 
-	let video = crate::video::MoqVideoProducer::new(
+	let video = crate::video::MoqVideoProducer::open(
 		&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::video::MoqVideoProducerOptions {
 			input: MoqVideoEncoderInput {
@@ -5219,7 +5219,7 @@ async fn video_raw_publish_rejects_bad_frames() {
 
 	// A zero framerate is rejected before any track is advertised.
 	assert!(
-		crate::video::MoqVideoProducer::new(
+		crate::video::MoqVideoProducer::open(
 			&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 			crate::video::MoqVideoProducerOptions {
 				input: MoqVideoEncoderInput {
@@ -5241,7 +5241,7 @@ async fn video_raw_publish_rejects_bad_frames() {
 
 	// So is a zero join, which would open no group.
 	assert!(
-		crate::video::MoqVideoProducer::new(
+		crate::video::MoqVideoProducer::open(
 			&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 			crate::video::MoqVideoProducerOptions {
 				input: input(320, 240),
@@ -5258,7 +5258,7 @@ async fn video_raw_publish_rejects_bad_frames() {
 		.is_err()
 	);
 
-	let video = crate::video::MoqVideoProducer::new(
+	let video = crate::video::MoqVideoProducer::open(
 		&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::video::MoqVideoProducerOptions {
 			input: input(320, 240),
@@ -8455,7 +8455,7 @@ async fn video_encoder_follows_a_shrinking_grant() {
 	)));
 
 	let broadcast = MoqBroadcastProducer::new().unwrap();
-	let video = crate::video::MoqVideoProducer::new(
+	let video = crate::video::MoqVideoProducer::open(
 		&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::video::MoqVideoProducerOptions {
 			input: MoqVideoEncoderInput {
@@ -8548,7 +8548,7 @@ async fn set_bitrate_caps_a_later_bandwidth_grant() {
 	)));
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let (input, output) = software_camera(4_000_000);
-	let video = crate::video::MoqVideoProducer::new(
+	let video = crate::video::MoqVideoProducer::open(
 		&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::video::MoqVideoProducerOptions {
 			input,
@@ -8599,7 +8599,7 @@ async fn finish_releases_a_reservation_the_caller_keeps() {
 	)));
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let (input, output) = software_camera(4_000_000);
-	let video = crate::video::MoqVideoProducer::new(
+	let video = crate::video::MoqVideoProducer::open(
 		&crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::video::MoqVideoProducerOptions {
 			input,

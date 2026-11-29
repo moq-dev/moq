@@ -328,12 +328,18 @@ class TrackRequests(_Stream[Fill]):
     def __init__(self, inner: MoqTrackRequests) -> None:
         self._inner = inner
 
-    async def _next(self) -> Fill:
+    async def _next(self) -> Fill | None:
         return await self.requested_fill()
 
-    async def requested_fill(self) -> Fill:
-        """Wait for the next fill."""
-        return Fill(await self._inner.requested_fill())
+    async def requested_fill(self) -> Fill | None:
+        """Wait for the next fill, or ``None`` once the track closes without an abort.
+
+        Raises the abort's error once the track is aborted. This handler holds the track
+        open, so a finished or released track keeps asking while readers do: call
+        :meth:`cancel` to stop serving it.
+        """
+        fill = await self._inner.requested_fill()
+        return None if fill is None else Fill(fill)
 
     def cancel(self) -> None:
         """Cancel current and future fill waits."""
@@ -350,12 +356,14 @@ class BroadcastRequests(_Stream[TrackRequest]):
     def __init__(self, inner: MoqBroadcastRequests) -> None:
         self._inner = inner
 
-    async def _next(self) -> TrackRequest:
+    async def _next(self) -> TrackRequest | None:
         return await self.requested_track()
 
-    async def requested_track(self) -> TrackRequest:
-        """Await the next track a subscriber requested but that isn't published yet."""
-        return TrackRequest(await self._inner.requested_track())
+    async def requested_track(self) -> TrackRequest | None:
+        """Await the next track a subscriber requested but that isn't published yet,
+        or ``None`` once the broadcast closes."""
+        request = await self._inner.requested_track()
+        return None if request is None else TrackRequest(request)
 
     def datagrams(self) -> DatagramRequests:
         """Serve on-demand datagram tracks through their own request queue."""

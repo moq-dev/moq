@@ -180,31 +180,45 @@ final class WebSocketConfig {
 /// way [ConnectOptions.versions] takes them.
 List<String> versions() => moqVersions();
 
+/// Start native logging at `error`, `warn`, `info`, `debug`, or `trace` (empty
+/// for `info`); a set `RUST_LOG` overrides it. Throws on a second call.
+void logLevel(String level) => moqLogLevel(level: level);
+
 /// A MoQ session with publishing and subscription conveniences.
 final class Moq {
   final Client _client;
 
-  /// The connecting or connected raw MoQ session.
+  /// The connecting or connected raw MoQ session, disposed by [close].
   final Session session;
+
+  Future<void>? _closing;
 
   Moq._(this.session, this._client);
 
-  /// Connect to a relay at [url].
+  /// Start connecting to a relay at [url], returning at once.
+  ///
+  /// The dial runs in the background: watch `session.state()` for its
+  /// progress, and await `session.closed()` for the error a failed first dial
+  /// or a refused credential ends it with. A config the native side cannot use
+  /// throws here.
   ///
   /// With neither [ConnectOptions.publish] nor [ConnectOptions.consume]
   /// given, both sides of the session share one origin, so a broadcast
   /// announced here is discoverable through [announced]. Wiring either
   /// side opts out and isolates the two directions.
-  static Future<Moq> connect(
+  static Moq connect(
     String url, {
     ConnectOptions options = const ConnectOptions(),
-  }) async {
+  }) {
     final client = Client(config: options._ffi);
     try {
-      final session = await client.connect(url: url);
-      return Moq._(session, client);
+      return Moq._(client.connect(url: url), client);
     } catch (_) {
-      client.cancel();
+      try {
+        client.cancel();
+      } finally {
+        client.dispose();
+      }
       rethrow;
     }
   }
@@ -266,7 +280,7 @@ final class Moq {
   /// The credentials every dial presents ([ConnectOptions.tokens]), to
   /// replace while running.
   ///
-  /// [Tokens.set_] replaces them, such as before the current ones expire: the
+  /// [TokensSet.set] replaces them, such as before the current ones expire: the
   /// next dial presents them, and a live session with in-band AUTH presents
   /// them at once, withdrawing each replaced token once its replacements are
   /// answered, even when one is refused. An empty token throws
@@ -281,16 +295,25 @@ final class Moq {
   /// verdict. An empty token throws `ConfigMoqException`.
   Credential credential(String token) => session.credential(token: token);
 
-  /// Drain within one second, then stop the client.
+  /// Drain within one second, then stop the client and release [session] and
+  /// the client's native handles. Calling it again returns the same future.
   ///
   /// `moq-lite-05` and newer wait for the peer to receive finished tails; older
-  /// Lite versions and IETF wait only for transport ACKs.
-  Future<void> close() async {
+  /// Lite versions and IETF wait only for transport ACKs. Handles this returned
+  /// earlier, such as [tokens] or [announced], stay yours to release.
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
     try {
       session.shutdown();
       await session.closed();
     } finally {
-      _client.cancel();
+      try {
+        _client.cancel();
+      } finally {
+        session.dispose();
+        _client.dispose();
+      }
     }
   }
 }

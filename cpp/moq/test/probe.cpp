@@ -123,6 +123,7 @@ void datagram_tracks()
 	auto consumer = ok(source->datagrams("events"), "datagram consumer");
 	ok(consumer->set_priority(12), "priority update");
 	auto request = ok(datagrams->requested().get(), "datagram request");
+	CHECK(request != nullptr);
 	CHECK(ok(request->name(), "request name") == "events");
 	auto producer = ok(request->accept(std::nullopt), "accept datagrams");
 	CHECK(ok(producer->priority(), "aggregate priority") == 12);
@@ -219,7 +220,7 @@ void audio_roundtrip()
 {
 	auto broadcast = ok(moq::BroadcastProducer::init(), "audio broadcast");
 	auto receiver = ok(broadcast->consume(), "audio receiver");
-	auto catalogs = ok(moq::MediaCatalogConsumer::subscribe(receiver, {}).get(), "audio catalog consumer");
+	auto catalogs = ok(moq::MediaCatalogConsumer::subscribe(receiver, {}), "audio catalog consumer");
 	auto catalog = ok(moq::MediaCatalogProducer::init(broadcast), "audio catalog producer");
 	moq::AudioEncoderInput input{moq::AudioSampleFormat::kF32, 48000, 2};
 	moq::AudioEncoderOutput output{};
@@ -317,11 +318,10 @@ void minted_identity()
 	client_config.implementation = moq::IMPLEMENTATION;
 	auto client = ok(moq::Client::init(client_config), "lite-06 client init");
 	auto accepting = server->accept();
-	auto connecting = client->connect("https://" + addr);
+	auto session = ok(client->connect("https://" + addr), "lite-06 connect");
 	auto request = ok(accepting.get(), "lite-06 accept");
 	CHECK(request != nullptr);
 	auto served = ok(request->accept(nullptr, nullptr).get(), "lite-06 request accept");
-	auto session = ok(connecting.get(), "lite-06 connect");
 
 	auto consumer = session->consume();
 	auto announced = ok(consumer->announced({}), "announced");
@@ -422,22 +422,22 @@ int main()
 	auto server = ok(moq::Server::init(server_config), "server init");
 	auto addr = ok(server->listen().get(), "listen");
 
-	// Both halves of the handshake are futures, so they run concurrently while this
-	// thread blocks on one at a time.
+	// The server's accept is a future and the client dials in the background, so the
+	// handshake runs while this thread blocks on the accept.
 	moq::ClientConfig client_config;
 	client_config.tls.insecure = true;
 	client_config.versions = server_config.versions;
 	client_config.implementation = moq::IMPLEMENTATION;
 	auto client = ok(moq::Client::init(client_config), "client init");
 	auto accepting = server->accept();
-	auto connecting = client->connect("https://" + addr);
+	// Connecting returns at once and dials in the background.
+	auto session = ok(client->connect("https://" + addr), "connect");
 	auto request = ok(accepting.get(), "accept");
 	CHECK(request != nullptr);
 	// The package names itself ahead of moq-ffi, so a server can tell bindings apart.
 	auto implementation = request->peer_implementation();
 	CHECK(implementation && implementation->rfind("moq-cpp/", 0) == 0);
 	auto served = ok(request->accept(nullptr, nullptr).get(), "request accept");
-	auto session = ok(connecting.get(), "connect");
 
 	// Subscriber: resolve the announced broadcast and subscribe to its track.
 	auto announced = ok(session->consume()->follow("probe", nullptr), "follow");
@@ -521,7 +521,7 @@ int main()
 
 	auto closed = ok(moq::Client::init({}), "client init");
 	closed->cancel();
-	auto refused = closed->connect("https://" + addr).get();
+	auto refused = closed->connect("https://" + addr);
 	CHECK(!refused);
 	CHECK(std::holds_alternative<moq::Error::kCancelled>(refused.error().get_variant()));
 

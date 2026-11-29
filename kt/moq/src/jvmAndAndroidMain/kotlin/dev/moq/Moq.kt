@@ -12,9 +12,11 @@ package dev.moq
  */
 class Moq
 internal constructor(
-    /** The connecting or connected session. Use it for [Session.closed]/[Session.shutdown]. */
-    val session: Session,
-    private val client: Client,
+    /**
+     * The connecting or connected session, owned by this [Moq]: [close] releases it. Use it for
+     * [Session.closed]/[Session.shutdown].
+     */
+    val session: Session
 ) : AutoCloseable {
     /**
      * Create a route at exactly [path], owning a new broadcast to fill.
@@ -104,22 +106,27 @@ internal constructor(
 
     /**
      * Request a draining close now; await `session.closed()` for its result, then [close] to
-     * release the client. `moq-lite-05` and newer wait for the peer to receive finished tails;
+     * release the session. `moq-lite-05` and newer wait for the peer to receive finished tails;
      * older Lite versions and IETF wait only for transport ACKs.
      */
     fun shutdown() {
         session.shutdown()
     }
 
-    /** Cancel immediately and release the client. */
+    /**
+     * Cancel the session immediately, aborting a drain [shutdown] started, and release its native
+     * handle. Never blocks, so it is safe on a UI thread.
+     */
     override fun close() {
         session.cancel(0u)
-        client.cancel()
+        session.close()
     }
 
     companion object {
         /**
-         * Connect to a relay at [url] and return a connecting [Moq] connection.
+         * Connect to a relay at [url] and return a connecting [Moq] connection at once, without
+         * waiting for the dial: await `session.closed()` or watch `session.state()` for its
+         * outcome.
          *
          * [config] carries the TLS trust, bind address, protocol versions, QUIC and WebSocket
          * tuning, reconnect pacing, and origins; every field has a default. A value the native side
@@ -129,15 +136,11 @@ internal constructor(
          * origin, so a broadcast announced on this connection is discoverable via its own
          * [announced] (loopback). Wiring either side opts out and isolates the two directions.
          */
-        suspend fun connect(url: String, config: ClientConfig = ClientConfig()): Moq {
-            val client = Client(config.copy(implementation = implementation(config.implementation)))
-            try {
-                return Moq(client.connect(url), client)
-            } catch (e: Throwable) {
-                // connect() failed: don't leak the client handle.
-                client.cancel()
-                throw e
+        fun connect(url: String, config: ClientConfig = ClientConfig()): Moq =
+            // The session owns its dial and reconnects once started, so the client is released
+            // as soon as it hands the session back.
+            Client(config.copy(implementation = implementation(config.implementation))).use {
+                Moq(it.connect(url))
             }
-        }
     }
 }

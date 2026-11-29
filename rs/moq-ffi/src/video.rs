@@ -339,9 +339,12 @@ impl Drop for SinkLease<'_> {
 
 #[uniffi::export]
 impl MoqVideoEncoder {
-	/// Create a codec-only encoder from input and output settings.
+	/// Open a codec-only encoder from input and output settings.
+	///
+	/// Named `open` rather than `new`, since UniFFI's Kotlin and Python bindings have no async
+	/// primary constructor.
 	#[uniffi::constructor]
-	pub async fn new(input: MoqVideoEncoderInput, output: MoqVideoEncoderOutput) -> Result<Arc<Self>, MoqError> {
+	pub async fn open(input: MoqVideoEncoderInput, output: MoqVideoEncoderOutput) -> Result<Arc<Self>, MoqError> {
 		let config = video_encoder_config(&input, &output)?;
 		let encoder = crate::ffi::run(moq_video::encode::Sink::open(&config)).await?;
 		Ok(Arc::new(Self {
@@ -686,15 +689,18 @@ impl MoqVideoProducer {
 	/// Rust capture encoder uses. [`set_bitrate`](MoqVideoProducer::set_bitrate) is
 	/// the manual ceiling: it retunes the encoder and moves the reservation. Set
 	/// `options.lower` too for each rendition above the lowest of one source.
+	///
+	/// Named `open` rather than `new`, since UniFFI's Kotlin and Python bindings have no async
+	/// primary constructor.
 	#[uniffi::constructor]
-	pub async fn new(
+	pub async fn open(
 		catalog: &crate::media::MoqMediaCatalogProducer,
 		options: MoqVideoProducerOptions,
 	) -> Result<Arc<MoqVideoProducer>, MoqError> {
-		Self::open(catalog, None, options).await
+		Self::start(catalog, None, options).await
 	}
 
-	/// Open a video track on the track a subscriber's `request` asks for, as [`new`](Self::new)
+	/// Open a video track on the track a subscriber's `request` asks for, as [`open`](Self::open)
 	/// does on a track of its own.
 	///
 	/// This is how an on-demand publisher serves a track asked for again after its producer was
@@ -710,12 +716,12 @@ impl MoqVideoProducer {
 		request: Arc<crate::producer::MoqTrackRequest>,
 		options: MoqVideoProducerOptions,
 	) -> Result<Arc<MoqVideoProducer>, MoqError> {
-		Self::open(catalog, Some(request), options).await
+		Self::start(catalog, Some(request), options).await
 	}
 }
 
 impl MoqVideoProducer {
-	async fn open(
+	async fn start(
 		catalog: &crate::media::MoqMediaCatalogProducer,
 		request: Option<Arc<crate::producer::MoqTrackRequest>>,
 		options: MoqVideoProducerOptions,
@@ -1198,7 +1204,7 @@ mod finish_tests {
 	#[tokio::test]
 	async fn encoder_emits_keyframes_where_asked() {
 		let (width, height) = (64u32, 48u32);
-		let encoder = MoqVideoEncoder::new(
+		let encoder = MoqVideoEncoder::open(
 			MoqVideoEncoderInput {
 				format: MoqVideoPixelFormat::i420(),
 				width,
@@ -1292,7 +1298,7 @@ mod rung_tests {
 		let broadcast = crate::producer::MoqBroadcastProducer::new().unwrap();
 		let catalog = crate::media::MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
 		let publish = |track: &str, bitrate, lower| {
-			MoqVideoProducer::new(
+			MoqVideoProducer::open(
 				&catalog,
 				MoqVideoProducerOptions {
 					input: input(),
@@ -1334,7 +1340,7 @@ mod rung_tests {
 	async fn a_rung_without_a_band_or_a_grant_is_refused() {
 		let ladder = ladder().await;
 		let catalog = crate::media::MoqMediaCatalogProducer::new(ladder.broadcast.clone()).unwrap();
-		let below = MoqVideoProducer::new(
+		let below = MoqVideoProducer::open(
 			&catalog,
 			MoqVideoProducerOptions {
 				input: input(),
@@ -1345,7 +1351,7 @@ mod rung_tests {
 			},
 		);
 		assert!(below.await.is_err());
-		let ungranted = MoqVideoProducer::new(
+		let ungranted = MoqVideoProducer::open(
 			&catalog,
 			MoqVideoProducerOptions {
 				input: input(),
@@ -1400,7 +1406,7 @@ mod rung_tests {
 	/// A codec-only encoder takes one call at a time too.
 	#[tokio::test]
 	async fn encoder_takes_one_call_at_a_time() {
-		let encoder = MoqVideoEncoder::new(input(), output(500_000)).await.unwrap();
+		let encoder = MoqVideoEncoder::open(input(), output(500_000)).await.unwrap();
 		let held = encoder.lease().unwrap();
 		assert!(matches!(encoder.encode(picture()).await, Err(MoqError::Busy)));
 		assert!(matches!(encoder.receive(), Err(MoqError::Busy)));

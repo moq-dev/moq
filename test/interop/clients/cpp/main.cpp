@@ -153,7 +153,7 @@ std::shared_ptr<moq::Session> connect(const std::string &url, const Dial &dial, 
         config.websocket.enabled = false;
     }
     auto client = ok(moq::Client::init(config), "client init");
-    open_session = until(client->connect(url), deadline, "connect");
+    open_session = ok(client->connect(url), "connect");
     if (dial.grant) {
         auto grants = open_session->grants();
         auto grant = grants->grant();
@@ -392,7 +392,7 @@ int subscribe(
     // The catalog is a live track. A lazy publisher (e.g. the browser, which only encodes on
     // demand) may announce a rendition in a later update rather than the first snapshot, so
     // wait for a catalog that has both video and audio. A finished fixture has video only.
-    auto catalogs = until(moq::MediaCatalogConsumer::subscribe(consumer, {}), read_deadline, "catalog consumer");
+    auto catalogs = ok(moq::MediaCatalogConsumer::subscribe(consumer, {}), "catalog consumer");
     std::optional<moq::Catalog> catalog;
     while (!catalog || catalog->video.empty() || (!finish && catalog->audio.empty())) {
         catalog = until(catalogs->next(), read_deadline, "catalog");
