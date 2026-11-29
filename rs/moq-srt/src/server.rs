@@ -858,7 +858,7 @@ mod tests {
 
 	/// A play's connection counts at least the SRT packets of the payload it sent.
 	/// srt-protocol's own data-only counters give the ground truth: payload plus a 16 byte SRT
-	/// header, once the 28 byte IP and UDP estimate is gone.
+	/// header per packet, retransmits included, once the 28 byte IP and UDP estimate is gone.
 	#[tokio::test]
 	async fn wire_covers_the_payload_a_connection_carried() {
 		kio::clock::host_time(); // real SRT sockets
@@ -910,28 +910,36 @@ mod tests {
 		let report = kio::clock::timeout(Duration::from_secs(10), async {
 			loop {
 				let stats = sender_reports.next().await.expect("the sender's connection ended");
-				if stats.tx_data >= MESSAGES {
+				if stats.tx_unique_data >= MESSAGES {
 					return stats;
 				}
 			}
 		})
 		.await
 		.expect("the sender never reported its data");
-		// Loopback loses nothing, so every data packet went out once.
-		assert_eq!(report.tx_data, MESSAGES);
-		assert_eq!(srt_bytes(report.tx_bytes, report.tx_data), MESSAGES * (PAYLOAD + 16));
-		// The receiver counts the same packets on its own.
+		// A late ACK under load makes SRT retransmit even on loopback, and the data counters count
+		// every copy, so each packet sent carries the payload and its SRT header.
+		assert_eq!(report.tx_unique_data, MESSAGES);
+		assert_eq!(
+			srt_bytes(report.tx_bytes, report.tx_data),
+			report.tx_data * (PAYLOAD + 16)
+		);
+		// The receiver counts the packets it got on its own.
 		let report = kio::clock::timeout(Duration::from_secs(10), async {
 			loop {
 				let stats = receiver_reports.next().await.expect("the receiver's connection ended");
-				if stats.rx_data >= MESSAGES {
+				if stats.rx_unique_data >= MESSAGES {
 					return stats;
 				}
 			}
 		})
 		.await
 		.expect("the receiver never reported its data");
-		assert_eq!(srt_bytes(report.rx_bytes, report.rx_data), MESSAGES * (PAYLOAD + 16));
+		assert_eq!(report.rx_unique_data, MESSAGES);
+		assert_eq!(
+			srt_bytes(report.rx_bytes, report.rx_data),
+			report.rx_data * (PAYLOAD + 16)
+		);
 
 		drop((sender, receiver));
 		for task in tracking {
