@@ -602,7 +602,11 @@ impl<S: Stream> Publish<S> {
 		let mut publisher = match Publisher::new(origin, path.as_str(), ingest.catalog()) {
 			Ok(publisher) => publisher,
 			Err(err) => {
-				self.reject("broadcast unavailable").await?;
+				// Best effort, so a publisher that hung up does not hide why it was refused.
+				let peer = self.peer;
+				if let Err(reject) = self.reject("broadcast unavailable").await {
+					tracing::debug!(%peer, %reject, "failed to send the RTMP publish rejection");
+				}
 				return Err(err.into());
 			}
 		};
@@ -729,9 +733,13 @@ impl<S: Stream> Play<S> {
 			broadcast: path,
 			delay,
 		} = export;
-		let Ok(mut following) = origin.follow(&path, None) else {
-			tracing::debug!(peer = %self.peer, %path, "play broadcast unavailable");
-			return self.refuse("stream not found", moq_net::Error::NotFound.into()).await;
+		// The player hears "stream not found" whatever the cause; the caller gets the cause.
+		let mut following = match origin.follow(&path, None) {
+			Ok(following) => following,
+			Err(err) => {
+				tracing::debug!(peer = %self.peer, %path, %err, "play broadcast unavailable");
+				return self.refuse("stream not found", err.into()).await;
+			}
 		};
 		// Wait for the broadcast before telling the client playback started. Feed the
 		// client's bytes through the session (not discard them) so its deserializer
@@ -753,9 +761,16 @@ impl<S: Stream> Play<S> {
 				}
 			}
 		};
-		let Ok(Some(broadcast)) = broadcast else {
-			tracing::debug!(peer = %self.peer, %path, "play broadcast unavailable");
-			return self.refuse("stream not found", moq_net::Error::NotFound.into()).await;
+		let broadcast = match broadcast {
+			Ok(Some(broadcast)) => broadcast,
+			Ok(None) => {
+				tracing::debug!(peer = %self.peer, %path, "play broadcast unavailable");
+				return self.refuse("stream not found", moq_net::Error::NotFound.into()).await;
+			}
+			Err(err) => {
+				tracing::debug!(peer = %self.peer, %path, %err, "play broadcast unavailable");
+				return self.refuse("stream not found", err.into()).await;
+			}
 		};
 
 		// Resolve the catalog and reject the play up front if the client can't handle its
@@ -790,8 +805,7 @@ impl<S: Stream> Play<S> {
 			Ok(select) => select,
 			Err(reason) => {
 				tracing::debug!(peer = %self.peer, %path, %reason, "rejecting RTMP play: unsupported client capabilities");
-				self.reject(&reason).await?;
-				return Err(crate::Error::Unsupported(reason));
+				return self.refuse(&reason.clone(), crate::Error::Unsupported(reason)).await;
 			}
 		};
 
@@ -871,9 +885,13 @@ impl<S: Stream> Play<S> {
 	}
 
 	/// Reject the play with `reason`, then fail with `err`: what [`accept`](Self::accept)
-	/// returns when it cannot serve.
+	/// returns when it cannot serve. The rejection is best effort, since a player that hung
+	/// up must not hide why it was refused.
 	async fn refuse(self, reason: &str, err: crate::Error) -> Result<()> {
-		self.reject(reason).await?;
+		let peer = self.peer;
+		if let Err(reject) = self.reject(reason).await {
+			tracing::debug!(%peer, %reject, "failed to send the RTMP play rejection");
+		}
 		Err(err)
 	}
 

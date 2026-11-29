@@ -33,7 +33,7 @@ pub enum Error {
 
 	/// I/O error on the media socket (bind, send, or receive).
 	#[error("io error: {0}")]
-	Io(std::sync::Arc<std::io::Error>),
+	Io(#[source] std::sync::Arc<std::io::Error>),
 
 	/// The request named a broadcast path that is not a valid [`moq_net::Path`].
 	#[error("invalid path: {0}")]

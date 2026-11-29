@@ -69,7 +69,7 @@ const MAX_INIT_BYTES: usize = 4 * 1024 * 1024;
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Configuration for the HLS import loop.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Config {
 	/// The master or media playlist URL to import. Local files use a `file://` URL.
@@ -79,6 +79,16 @@ pub struct Config {
 	/// Republish each fMP4 fragment whole as CMAF instead of splitting it into one Legacy frame per
 	/// sample. See [`fmp4::Import::with_cmaf`](moq_mux::container::fmp4::Import::with_cmaf).
 	pub cmaf: bool,
+}
+
+// The playlist URL may carry credentials in its userinfo or a signed query.
+impl std::fmt::Debug for Config {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Config")
+			.field("playlist", &crate::error::redact(&self.playlist).as_str())
+			.field("cmaf", &self.cmaf)
+			.finish()
+	}
 }
 
 impl Config {

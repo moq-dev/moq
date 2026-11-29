@@ -12,7 +12,8 @@
 //!   with the LAN, and join a cluster all at once.
 //! - `import` routes media INTO MoQ from one source; `export` routes it OUT to
 //!   one sink. The verb fixes the data direction (and thus, for the
-//!   bidirectional gateways, whether `--connect`/`--listen` push or pull).
+//!   bidirectional gateways, whether `--rtmp-connect`/`--rtmp-listen` and their
+//!   siblings push or pull).
 //! - `devices` and `token` touch no network at all, so they're the verbs that take
 //!   no MoQ side. That's why the requirement is enforced per-verb
 //!   ([`MoqSide::validate`]) rather than by the parser: an argument group can't be
@@ -482,10 +483,10 @@ fn parse_error(
 pub struct MoqSide {
 	/// The default broadcast name for every stage that doesn't name its own.
 	///
-	/// Optional for the point endpoints (stdin/stdout, HLS import, and the
-	/// `--connect` dials), which default to the root broadcast at the connection
-	/// path; required by the `--listen` endpoints and `hls export`, which bridge one
-	/// named broadcast.
+	/// Optional for the point endpoints (stdin/stdout, HLS import, and the gateway
+	/// dials such as `--rtmp-connect`), which default to the root broadcast at the
+	/// connection path; required by the gateway listeners such as `--rtmp-listen` and
+	/// `hls export`, which bridge one named broadcast.
 	#[usage(long, help_heading = "MoQ")]
 	pub broadcast: Option<String>,
 

@@ -311,10 +311,17 @@ impl Client {
 			// Measured from the last frame, so RTCP reports alone cannot keep a dead camera alive.
 			let mut deadline = playing.saturating_add(self.timeout);
 			let end = loop {
+				// A video stream still owed its first keyframe fails the session on its own clock,
+				// which may come before the inactivity deadline.
+				let keyframe = ingest.keyframe_deadline(playing, self.keyframe_timeout);
 				// A report wait that ends first releases the frames it held, with or without another.
 				let due = ingest.timing.due().filter(|due| *due < deadline);
-				let item = match kio::clock::timeout_at(due.unwrap_or(deadline), session.next()).await {
+				let wake = [due, keyframe].into_iter().flatten().fold(deadline, std::cmp::min);
+				let item = match kio::clock::timeout_at(wake, session.next()).await {
 					Ok(item) => item,
+					Err(_) if keyframe.is_some_and(|at| at <= wake) => {
+						return Err(Error::Stalled(self.keyframe_timeout));
+					}
 					Err(_) if due.is_some() => {
 						ingest.expire(false)?;
 						continue;
@@ -333,7 +340,11 @@ impl Client {
 				if ingest.push(item, session.streams())?.is_some() {
 					break End::Jumped;
 				}
-				if ingest.awaiting_keyframe(playing, self.keyframe_timeout) {
+				// Checked here too, since frames that keep arriving win every timed read.
+				if ingest
+					.keyframe_deadline(playing, self.keyframe_timeout)
+					.is_some_and(|at| at <= kio::clock::now())
+				{
 					return Err(Error::Stalled(self.keyframe_timeout));
 				}
 			};
@@ -985,15 +996,22 @@ impl Ingest {
 	/// Whether a video stream has waited longer than `timeout` for a keyframe: its first since
 	/// `playing`, or its next since a loss held it. A session waiting for a sender report holds
 	/// its keyframes, so that wait counts too.
-	fn awaiting_keyframe(&self, playing: kio::clock::Instant, timeout: std::time::Duration) -> bool {
-		self.streams.iter().flatten().any(|stream| {
-			let since = match stream.held {
-				Some(held) => held,
-				None if !stream.started => playing,
-				None => return false,
-			};
-			matches!(stream.track, Track::Video(_)) && since.elapsed() > timeout
-		})
+	fn keyframe_deadline(
+		&self,
+		playing: kio::clock::Instant,
+		timeout: std::time::Duration,
+	) -> Option<kio::clock::Instant> {
+		self.streams
+			.iter()
+			.flatten()
+			.filter(|stream| matches!(stream.track, Track::Video(_)))
+			.filter_map(|stream| match stream.held {
+				Some(held) => Some(held),
+				None if !stream.started => Some(playing),
+				None => None,
+			})
+			.map(|since| since.saturating_add(timeout))
+			.min()
 	}
 
 	/// Flush every track and end it cleanly, reporting the first failure.
@@ -1538,6 +1556,40 @@ mod tests {
 		.await;
 		assert!(
 			matches!(err, Error::Stalled(timeout) if timeout == KEYFRAME_TIMEOUT),
+			"{err}"
+		);
+	}
+
+	/// A camera that answers PLAY and sends nothing fails on a keyframe timeout shorter than
+	/// the inactivity one, rather than waiting out the longer.
+	#[tokio::test]
+	async fn a_silent_camera_stalls_on_the_shorter_keyframe_timeout() {
+		let clock = manual();
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (broadcast, catalog) = broadcast();
+		let mut client = client(server.url());
+		client.keyframe_timeout = Duration::from_secs(2);
+		let mut pull = tokio::spawn(async move { client.pull(&broadcast, &catalog).await });
+
+		let _session = within("PLAY", server.accept(0)).await;
+		// Short of the 10 s inactivity timeout, so only the keyframe deadline can end it.
+		let err = within("the pull", async {
+			for _ in 0..9 {
+				// Driver turns, so the pull reads the PLAY reply and reaches its timed read: on
+				// this current-thread runtime a yield resumes only after the I/O driver polls.
+				for _ in 0..20 {
+					tokio::task::yield_now().await;
+				}
+				if pull.is_finished() {
+					return (&mut pull).await.unwrap().unwrap_err();
+				}
+				clock.advance(Duration::from_secs(1));
+			}
+			panic!("the pull outlived its keyframe timeout")
+		})
+		.await;
+		assert!(
+			matches!(err, Error::Stalled(timeout) if timeout == Duration::from_secs(2)),
 			"{err}"
 		);
 	}

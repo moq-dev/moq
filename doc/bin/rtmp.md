@@ -13,7 +13,7 @@ RTMP (HEVC, AV1, VP9, Opus, AC-3, E-AC-3, multitrack) work in each direction.
 ```bash
 # Accept an OBS push and publish it to a relay.
 # In OBS: server rtmp://host:1935/live, any stream key.
-moq --rtmp-connect https://relay.example.com/anon --broadcast live.hang import rtmp --rtmp-listen '[::]:1935'
+moq --connect https://relay.example.com/anon --broadcast live.hang import rtmp --rtmp-listen '[::]:1935'
 
 # Serve the broadcast to RTMP players
 moq --connect https://relay.example.com/anon --broadcast live.hang export rtmp --rtmp-listen '[::]:1935'

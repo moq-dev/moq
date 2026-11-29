@@ -128,8 +128,7 @@ impl Args {
 				let token = read_token(&token)?;
 				let payload = key.verify(&token)?;
 
-				// The token's own claims as JSON, as `js/auth` writes them.
-				println!("{}", serde_json::to_string_pretty(&payload)?);
+				println!("{}", serde_json::to_string_pretty(&claims_json(&payload))?);
 			}
 
 			Command::Sessions(filter) => filter.get("/sessions").await?,
@@ -896,6 +895,41 @@ impl std::str::FromStr for UnixTimestamp {
 	}
 }
 
+/// The claims as `js/auth`'s `verify` writes them: the library's field names (`expires`, not
+/// the wire's `exp`), each role as its prefixes, or `{"path", "rate"}` when capped, and the
+/// times as unix seconds.
+fn claims_json(claims: &moq_auth::Claims) -> serde_json::Value {
+	let access = |access: &moq_auth::Access| {
+		let path: Vec<&str> = access.path.iter().map(Prefix::as_str).collect();
+		match access.rate {
+			None => serde_json::json!(path),
+			Some(rate) => serde_json::json!({ "path": path, "rate": rate }),
+		}
+	};
+	let seconds = |wall: kio::clock::Wall| wall.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_secs();
+
+	let mut out = serde_json::Map::new();
+	out.insert("root".into(), claims.root.clone().into());
+	for (name, role) in [("publish", &claims.publish), ("subscribe", &claims.subscribe)] {
+		if !role.path.is_empty() || role.rate.is_some() {
+			out.insert(name.into(), access(role));
+		}
+	}
+	for (name, wall) in [
+		("expires", claims.expires),
+		("issued", claims.issued),
+		("notBefore", claims.not_before),
+	] {
+		if let Some(wall) = wall {
+			out.insert(name.into(), seconds(wall).into());
+		}
+	}
+	if let Some(id) = &claims.id {
+		out.insert("id".into(), id.encode().into());
+	}
+	out.into()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -946,6 +980,29 @@ mod tests {
 			Command::Serve(serve) => serve,
 			other => panic!("expected serve, got {other:?}"),
 		}
+	}
+
+	/// `verify` writes what `js/auth` writes for the same token: library names and prefixes,
+	/// not the wire's `exp` and subtree patterns.
+	#[test]
+	fn claims_json_matches_js_auth() {
+		let claims = moq_auth::Claims::default()
+			.with_root("compat")
+			.with_publish(["video".parse().unwrap()])
+			.with_publish_rate(moq_auth::Rate::from_bps(1_000_000).unwrap())
+			.with_subscribe(["".parse().unwrap()])
+			.with_expires(kio::clock::Wall::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000))
+			.with_id(moq_auth::TokenId::decode("abc").unwrap());
+		assert_eq!(
+			claims_json(&claims),
+			serde_json::json!({
+				"root": "compat",
+				"publish": { "path": ["video"], "rate": 1_000_000 },
+				"subscribe": [""],
+				"expires": 1_800_000_000u64,
+				"id": "abc",
+			})
+		);
 	}
 
 	#[test]

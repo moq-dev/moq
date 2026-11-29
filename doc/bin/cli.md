@@ -26,13 +26,13 @@ install. It needs an ARMv7 CPU, so not a Pi 1, Zero, or Zero W.
 | `import` | `ts`, `fmp4`, `flv`, `h264` | Read a container from stdin (usually FFmpeg). |
 | `import` | `capture` | Capture a camera, display, window, or app plus a microphone, and encode natively. |
 | `import` | `hls <url>` | Follow a remote live HLS playlist. |
-| `import` | `rtmp`, `srt`, `webrtc` | Accept pushes (`--listen`) or pull from a remote (`--connect`). |
+| `import` | `rtmp`, `srt`, `webrtc` | Accept pushes (`--rtmp-listen`, `--srt-listen`, `--webrtc-listen`) or pull from a remote (`--rtmp-connect`, `--srt-connect`, `--webrtc-connect`). |
 | `import` | `rtsp --rtsp-connect <url>` | Pull an IP camera's stream. |
 | `import` | `archive <url>` | Replay a recording from an object store. |
 | `export` | `fmp4`, `mkv`, `ts`, `flv`, `h264`, `h265` | Write a container to stdout. |
 | `export` | `mp4 --output <file>` | Record a regular MP4 that stays playable if the recording is cut short. |
 | `export` | `hls --hls-listen`, `hls --output <dir>` | Serve the broadcast as HLS over HTTP, record it to a directory, or both. |
-| `export` | `rtmp`, `srt`, `webrtc` | Serve plays (`--listen`) or push to a remote (`--connect`). |
+| `export` | `rtmp`, `srt`, `webrtc` | Serve plays (`--rtmp-listen`, `--srt-listen`, `--webrtc-listen`) or push to a remote (`--rtmp-connect`, `--srt-connect`, `--webrtc-connect`). |
 | `export` | `archive <url>` | Record every broadcast under the prefix into an object store. |
 | `play` | | Decode and play in a native window with sound. |
 | `transcode` | | Publish a just-in-time rendition ladder next to a broadcast. |
@@ -531,8 +531,8 @@ top. A frame arriving after its deadline is dropped, and video resumes at its
 next keyframe. The delay also bounds how stale a group may get, so `--delay 0`
 writes each frame as soon as it is read and drops none as late, but still skips
 a stalled group once a newer one is ready.
-Every export refuses the released `--max-age` spelling with a migration
-message. The output follows the source's clock within what ISO/IEC 13818-1
+The container and RTMP exports refuse the released `--max-age` spelling with a
+migration message. The output follows the source's clock within what ISO/IEC 13818-1
 allows a TS PCR. A source further off fails the export, naming its rate, once
 it has used half the delay; a brief network stall only drops what it made late.
 A timeline that steps further than the delay absorbs with no restart marker, as

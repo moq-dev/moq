@@ -80,13 +80,16 @@ impl Connection {
 	/// Admits and serves this connection until it closes, then logs the close. A panic
 	/// ends only this connection, as an error.
 	pub fn run(self) -> impl std::future::Future<Output = ()> + Send {
+		// Picked before the task is built, so the task never holds the admission request:
+		// [`Serving::run`] boxes it into the startup future, freed once the session starts.
 		let Self(request) = self;
-		async move {
-			match request {
-				Request::Tokio(serving) => serving.run().await,
-				#[cfg(feature = "test-support")]
-				Request::Accepted(serving) => serving.run().await,
-			}
+		match request {
+			#[cfg(not(feature = "test-support"))]
+			Request::Tokio(serving) => serving.run(),
+			#[cfg(feature = "test-support")]
+			Request::Tokio(serving) => futures::future::Either::Left(serving.run()),
+			#[cfg(feature = "test-support")]
+			Request::Accepted(serving) => futures::future::Either::Right(serving.run()),
 		}
 	}
 
