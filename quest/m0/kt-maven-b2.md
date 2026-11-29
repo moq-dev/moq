@@ -7,8 +7,9 @@ and the matching `dev.moq:moq` wrapper to a static Maven repository: a public
 Backblaze B2 bucket served at `https://maven.moq.dev` through Cloudflare.
 Consumers add `maven("https://maven.moq.dev")` to their Gradle repositories.
 `moq-ffi` 0.4.28 and every newer tag are on it, and the existing Kotlin smoke
-lane resolves `dev.moq:moq` only from `maven.moq.dev`, so it fails when a B2
-release is missing instead of passing on the last Central one.
+lane resolves the exact version each release just published, only from
+`maven.moq.dev`, so it fails when that B2 release is missing or incomplete
+instead of passing on an earlier one.
 
 Maven Central publishing stops: the Sonatype portal and signing steps, the
 monthly `release-kt.yml` run from
@@ -38,12 +39,16 @@ Guidance, the implementer's to settle:
 
 - Gradle's `maven-publish` can write to `s3://` repositories, and B2 speaks
   S3 (`s3.us-east-005.backblazeb2.com`, as `.github/actions/rust-cache`
-  uses). Publish straight to the bucket rather than adding an upload script.
-- A published version is immutable, and a failed upload is resumable. Upload
-  every file of the version first and `maven-metadata.xml` last, so a version
-  counts as published only once the metadata lists it. A retry re-uploads the
-  same staged bundle: a file already present must match its checksum or the
-  run fails. A version the metadata already lists is refused. Give CI a B2
+  uses). Prefer it, or the S3 CLI, for the staged upload below over a bespoke
+  uploader.
+- A published version is immutable, and a failed upload is resumable. Stage
+  the whole release first (every publication: the `moq-ffi` root, its JVM and
+  Android variants, and the wrapper) into a local Maven directory, then upload
+  that bundle: every artifact file first, every `maven-metadata.xml` last. A
+  version counts as published only once every publication's metadata lists
+  it. A retry uploads the same staged bundle: a file already present must
+  match its checksum or the run fails, and nothing is replaced. A version
+  that every metadata file already lists is refused. Give CI a B2
   application key scoped to the bucket that can write but not delete. Keep
   the GPG signatures and checksums Gradle writes, since the signing key
   already exists.
