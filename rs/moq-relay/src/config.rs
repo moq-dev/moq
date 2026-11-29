@@ -1,7 +1,7 @@
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::{auth, cache, cluster, ops, stats, web};
+use crate::{auth, cache, cluster, internal, stats, web};
 
 /// Top-level relay configuration, as a composable args group.
 ///
@@ -93,7 +93,7 @@ pub struct Config {
 	/// `internal.listen` is set.
 	#[usage(flatten)]
 	#[serde(default)]
-	pub internal: ops::Config,
+	pub internal: internal::Config,
 
 	/// Handing this relay's sockets to the relay that replaces it, so an upgrade
 	/// serves the new process beside the old one. Disabled unless `handoff.socket` is set.

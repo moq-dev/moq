@@ -5,8 +5,8 @@ description: SRT contribution and playback
 
 # SRT
 
-`moq import srt` accepts SRT pushes (`--srt-listen`) or pulls from a remote SRT
-source (`--srt-connect`); `moq export srt` serves SRT to players or pushes to a
+`moq import srt` accepts SRT pushes (`--listen`) or pulls from a remote SRT
+source (`--connect`); `moq export srt` serves SRT to players or pushes to a
 remote. The payload is MPEG-TS, so the same codecs and behavior as
 [`import ts`](/bin/ts) apply: H.264/H.265 video and AAC, MP2, AC-3, E-AC-3, or
 Opus audio. A lost or flagged-corrupt packet drops only its unit and the session
@@ -16,14 +16,14 @@ session with the cause.
 
 ```bash
 # Accept a contribution feed and publish it
-moq --connect https://relay.example.com/anon --broadcast event.hang import srt --srt-listen '[::]:9000'
+moq --connect https://relay.example.com/anon --broadcast event.hang import srt --listen '[::]:9000'
 
 # Serve a broadcast to SRT players
-moq --connect https://relay.example.com/anon --broadcast event.hang export srt --srt-listen '[::]:9000'
+moq --connect https://relay.example.com/anon --broadcast event.hang export srt --listen '[::]:9000'
 ffplay srt://localhost:9000
 
 # Pull from a remote encoder
-moq --connect https://relay.example.com/anon --broadcast event.hang import srt --srt-connect 'srt://encoder.example.com:9000?streamid=live/cam'
+moq --connect https://relay.example.com/anon --broadcast event.hang import srt --connect 'srt://encoder.example.com:9000?streamid=live/cam'
 ```
 
 Each connection publishes under a fresh
@@ -42,12 +42,12 @@ picks one, as for [`import ts`](/bin/ts#programs-and-changes). SRT has no
 passthrough mode.
 
 ```bash
-moq --connect https://relay.example.com/anon --broadcast event.hang import srt --srt-listen '[::]:9000' --program all
+moq --connect https://relay.example.com/anon --broadcast event.hang import srt --listen '[::]:9000' --program all
 ```
 
 `--latency` (default 500 ms) sets the SRT receive buffer and doubles as the
 export's delay, like `export ts --delay` in the [CLI](/bin/cli#export), but no
 less than that flag's 1 s default: the send-ahead that fills a receiver's
-buffers comes out of the delay. A frame arriving later than that is dropped. A `--srt-connect` URL needs a
+buffers comes out of the delay. A frame arriving later than that is dropped. A `--connect` URL needs a
 `streamid` query or a path; a listener bridges one `--broadcast` and ignores
 the stream id it is offered. The library is [`moq-srt`](https://docs.rs/moq-srt).

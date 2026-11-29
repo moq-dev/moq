@@ -1108,15 +1108,31 @@ mod tests {
 		assert!(
 			matches!(serve(&["moq", "auth", "serve"]).listener(), Ok(Listen::Tcp(addr)) if addr.ip().is_loopback())
 		);
-		assert!(matches!(
-			serve(&["moq", "auth", "serve", "--listen", "unix:///run/moq-auth.sock"]).listener(),
-			Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
-		));
-		// The released spelling is the same URL.
-		assert!(matches!(
-			serve(&["moq", "auth", "serve", "--listen", "unix:/run/moq-auth.sock"]).listener(),
-			Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
-		));
+		// A Windows file URL needs a drive letter, so only unix paths resolve these.
+		#[cfg(unix)]
+		{
+			assert!(matches!(
+				serve(&["moq", "auth", "serve", "--listen", "unix:///run/moq-auth.sock"]).listener(),
+				Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
+			));
+			// The released spelling is the same URL.
+			assert!(matches!(
+				serve(&["moq", "auth", "serve", "--listen", "unix:/run/moq-auth.sock"]).listener(),
+				Ok(Listen::Unix(path)) if path == std::path::Path::new("/run/moq-auth.sock")
+			));
+			let err = serve(&[
+				"moq",
+				"auth",
+				"serve",
+				"--listen",
+				"unix:///run/moq-auth.sock",
+				"--listen-secret",
+				"secret.txt",
+			])
+			.listener()
+			.unwrap_err();
+			assert!(err.to_string().contains("unix socket"), "{err}");
+		}
 		// A relay could not reach a relative path or a host, so neither listens.
 		for listen in ["unix:moq-auth.sock", "unix://host/moq-auth.sock"] {
 			let err = serve(&["moq", "auth", "serve", "--listen", listen])
@@ -1124,18 +1140,6 @@ mod tests {
 				.unwrap_err();
 			assert!(err.to_string().contains("unix:///absolute/path"), "{listen}: {err}");
 		}
-		let err = serve(&[
-			"moq",
-			"auth",
-			"serve",
-			"--listen",
-			"unix:///run/moq-auth.sock",
-			"--listen-secret",
-			"secret.txt",
-		])
-		.listener()
-		.unwrap_err();
-		assert!(err.to_string().contains("unix socket"), "{err}");
 		assert!(
 			serve(&["moq", "auth", "serve", "--listen", "nowhere"])
 				.listener()
@@ -1554,9 +1558,9 @@ link = "none"
 		request.query = Some("jwt=secret".into());
 		let _reg = sessions.register(request);
 
-		let mut internal_config = moq_relay::ops::Config::default();
+		let mut internal_config = moq_relay::internal::Config::default();
 		internal_config.listen = Some("127.0.0.1:0".parse().unwrap());
-		let internal = moq_relay::ops::Ops::new(internal_config, moq_net::stats::Registry::disabled())
+		let internal = moq_relay::internal::Internal::new(internal_config, moq_net::stats::Registry::disabled())
 			.with_sessions(sessions)
 			.bind()
 			.expect("bind internal listener");

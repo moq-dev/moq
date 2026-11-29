@@ -808,7 +808,7 @@ fn spawn_import(
 			}
 			ImportSource::Rtmp(rtmp) => {
 				if let Some(addr) = rtmp.listen {
-					let name = require_broadcast(name, "import rtmp --rtmp-listen")?;
+					let name = require_broadcast(name, "import rtmp --listen")?;
 					tasks.spawn(rtmp::listen_import(target(name), addr));
 				} else if let Some(url) = rtmp.connect {
 					tasks.spawn(rtmp::connect_import(target(name), url));
@@ -818,20 +818,18 @@ fn spawn_import(
 				let program = srt.program();
 				let srt = srt.endpoint;
 				if let Some(addr) = srt.listen {
-					let name = require_broadcast(name, "import srt --srt-listen")?;
+					let name = require_broadcast(name, "import srt --listen")?;
 					tasks.spawn(srt::listen_import(target(name), addr, srt.latency.into(), program));
 				} else if let Some(url) = srt.connect {
 					tasks.spawn(srt::connect_import(target(name), url, srt.latency.into(), program));
 				}
 			}
 			ImportSource::Rtsp(rtsp) => {
-				if let Some(url) = rtsp.connect {
-					tasks.spawn(rtsp::connect_import(target(name), url));
-				}
+				tasks.spawn(rtsp::connect_import(target(name), rtsp.connect));
 			}
 			ImportSource::Webrtc(webrtc) | ImportSource::Rtc(webrtc) => {
 				if let Some(addr) = webrtc.listen {
-					let name = require_broadcast(name, "import webrtc --webrtc-listen")?;
+					let name = require_broadcast(name, "import webrtc --listen")?;
 					tasks.spawn(webrtc::listen_import(
 						target(name),
 						webrtc::Listen {
@@ -923,7 +921,7 @@ fn spawn_export(
 			ExportSink::Rtmp(rtmp) => {
 				let delay = rtmp.delay.into();
 				if let Some(addr) = rtmp.endpoint.listen {
-					let name = require_broadcast(name, "export rtmp --rtmp-listen")?;
+					let name = require_broadcast(name, "export rtmp --listen")?;
 					tasks.spawn(rtmp::listen_export(origin.consume(), addr, name, delay));
 				} else if let Some(url) = rtmp.endpoint.connect {
 					tasks.spawn(rtmp::connect_export(origin.consume(), url, name, delay));
@@ -931,7 +929,7 @@ fn spawn_export(
 			}
 			ExportSink::Srt(srt) => {
 				if let Some(addr) = srt.endpoint.listen {
-					let name = require_broadcast(name, "export srt --srt-listen")?;
+					let name = require_broadcast(name, "export srt --listen")?;
 					tasks.spawn(srt::listen_export(origin.consume(), addr, name, srt));
 				} else if let Some(url) = srt.endpoint.connect.clone() {
 					tasks.spawn(srt::connect_export(origin.consume(), url, name, srt));
@@ -939,7 +937,7 @@ fn spawn_export(
 			}
 			ExportSink::Webrtc(webrtc) | ExportSink::Rtc(webrtc) => {
 				if let Some(addr) = webrtc.listen {
-					let name = require_broadcast(name, "export webrtc --webrtc-listen")?;
+					let name = require_broadcast(name, "export webrtc --listen")?;
 					tasks.spawn(webrtc::listen_export(
 						origin.consume(),
 						name,

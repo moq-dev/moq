@@ -183,7 +183,7 @@ async fn takes_over(from: Backend, to: Backend) {
 	let addr = old.quic_addr().unwrap();
 	let tcp = old.tcp_addr().unwrap();
 	let http = old.web_addrs().http.unwrap();
-	let internal = old.ops().addr().unwrap();
+	let internal = old.internal().addr().unwrap();
 	let old_stats = old.cluster().stats.clone();
 	// Holds the old relay's drain open, as a session that stays to the deadline would:
 	// a client leaves on GOAWAY at once.
@@ -203,7 +203,7 @@ async fn takes_over(from: Backend, to: Backend) {
 	assert_eq!(new.quic_addr(), Some(addr));
 	assert_eq!(new.tcp_addr(), Some(tcp));
 	assert_eq!(new.web_addrs().http, Some(http));
-	assert_eq!(new.ops().addr(), Some(internal));
+	assert_eq!(new.internal().addr(), Some(internal));
 	let new_stats = new.cluster().stats.clone();
 	let new_origin = new.cluster().origin.consume();
 	let trigger = new.shutdown_trigger().clone();

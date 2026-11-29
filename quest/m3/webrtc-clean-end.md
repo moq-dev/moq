@@ -3,10 +3,10 @@
 ## Goal
 
 A broadcast that ends cleanly on one side of a WebRTC session ends cleanly
-on the other. moq-webrtc's WHIP client (`moq export webrtc --webrtc-connect`) ends
+on the other. moq-webrtc's WHIP client (`moq export webrtc --connect`) ends
 its resource with a `DELETE`, so the WHIP server finishes the ingested
 broadcast and serves it for its linger. Its WHEP client
-(`moq import webrtc --webrtc-connect`) finishes its output when the server closes
+(`moq import webrtc --connect`) finishes its output when the server closes
 cleanly, keeping the frames it already received, instead of aborting it.
 
 ## Plan

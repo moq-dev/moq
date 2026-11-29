@@ -384,7 +384,7 @@ async fn a_drain_ends_once_every_session_leaves_inner() {
 	config.internal.listen = Some("127.0.0.1:0".parse().expect("parse addr"));
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.tcp_addr().expect("TCP listener bound").port();
-	let internal = relay.ops().addr().expect("internal listener bound").port();
+	let internal = relay.internal().addr().expect("internal listener bound").port();
 	let trigger = relay.shutdown_trigger().clone();
 	let run = tokio::spawn(relay.run());
 

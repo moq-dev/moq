@@ -26,13 +26,13 @@ install. It needs an ARMv7 CPU, so not a Pi 1, Zero, or Zero W.
 | `import` | `ts`, `fmp4`, `flv`, `h264` | Read a container from stdin (usually FFmpeg). |
 | `import` | `capture` | Capture a camera, display, window, or app plus a microphone, and encode natively. |
 | `import` | `hls <url>` | Follow a remote live HLS playlist. |
-| `import` | `rtmp`, `srt`, `webrtc` | Accept pushes (`--rtmp-listen`, `--srt-listen`, `--webrtc-listen`) or pull from a remote (`--rtmp-connect`, `--srt-connect`, `--webrtc-connect`). |
-| `import` | `rtsp --rtsp-connect <url>` | Pull an IP camera's stream. |
+| `import` | `rtmp`, `srt`, `webrtc` | Accept pushes (`--listen`) or pull from a remote (`--connect`). |
+| `import` | `rtsp --connect <url>` | Pull an IP camera's stream. |
 | `import` | `archive <url>` | Replay a recording from an object store. |
 | `export` | `fmp4`, `mkv`, `ts`, `flv`, `h264`, `h265` | Write a container to stdout. |
 | `export` | `mp4 --output <file>` | Record a regular MP4 that stays playable if the recording is cut short. |
 | `export` | `hls --hls-listen`, `hls --output <dir>` | Serve the broadcast as HLS over HTTP, record it to a directory, or both. |
-| `export` | `rtmp`, `srt`, `webrtc` | Serve plays (`--rtmp-listen`, `--srt-listen`, `--webrtc-listen`) or push to a remote (`--rtmp-connect`, `--srt-connect`, `--webrtc-connect`). |
+| `export` | `rtmp`, `srt`, `webrtc` | Serve plays (`--listen`) or push to a remote (`--connect`). |
 | `export` | `archive <url>` | Record every broadcast under the prefix into an object store. |
 | `play` | | Decode and play in a native window with sound. |
 | `transcode` | | Publish a just-in-time rendition ladder next to a broadcast. |
@@ -120,7 +120,7 @@ such as two of a camera's URLs as renditions of one broadcast.
 
 ```bash
 moq --connect https://relay.example.com/anon --broadcast camera.hang \
-    import rtsp --rtsp-connect rtsp://admin:secret@192.168.1.64/stream1
+    import rtsp --connect rtsp://admin:secret@192.168.1.64/stream1
 ```
 
 ## Export
@@ -416,7 +416,7 @@ over one connection:
 
 ```bash
 moq --connect https://relay.example.com/anon \
-    import --broadcast event.hang srt --srt-listen 0.0.0.0:9000 \
+    import --broadcast event.hang srt --listen 0.0.0.0:9000 \
     -- export --broadcast event.hang hls --hls-listen 0.0.0.0:8080 \
     -- export --broadcast event.hang archive file:///recordings
 ```
@@ -503,9 +503,8 @@ See [Authentication](/bin/relay/auth).
 `import --max-age` (default 30 s) tells relays how long a superseded media group stays
 fresh and fetchable, which the [HLS gateway](/bin/hls) depends on. `import archive`
 refuses it: a replay advertises no max age, and the archive's retention bounds what it serves. `export fmp4`, `export mp4`,
-`export h264`, and `export h265` take `--delay` (default 500 ms): how far a stalled group
-may fall behind the live edge before *this* consumer skips it, writing each frame as soon as
-it is read. Raising
+`export h264`, and `export h265` take `--max-delay` (default 500 ms): how far a stalled group
+may fall behind the live edge before *this* consumer skips it. Raising
 `--max-age` never delays playback.
 At stdin EOF, `import` keeps the finished broadcast announced for
 `--linger` (default 30 s) from the end, so a subscriber that arrives late, such
@@ -518,9 +517,9 @@ broadcast at once. A reconnect publishes a new
 [identity](/concept/moq-lite#publisher-identities) at the same path, which takes over
 the path while the old broadcast finishes its linger. `import rtsp` redials
 after every session, so it closes each run at once and refuses `--linger`, as
-do `import archive`, `import capture`, and a WHEP pull (`import webrtc --webrtc-connect`).
+do `import archive`, `import capture`, and a WHEP pull (`import webrtc --connect`).
 
-`export ts`, `export flv`, `export rtmp`, and `export mkv` hold output to that `--delay`, like an SRT
+`export ts`, `export flv`, `export rtmp`, and `export mkv` take `--delay` instead, like an SRT
 receiver's latency, all tracks in decode order, so two exporters of one broadcast
 emit the same order. FLV and MKV mux each frame that long after its decode time
 (default 500 ms). TS output runs that far behind the source (default 1 s): the
@@ -531,8 +530,8 @@ top. A frame arriving after its deadline is dropped, and video resumes at its
 next keyframe. The delay also bounds how stale a group may get, so `--delay 0`
 writes each frame as soon as it is read and drops none as late, but still skips
 a stalled group once a newer one is ready.
-The container and RTMP exports refuse the released `--max-age` spelling with a
-migration message. The output follows the source's clock within what ISO/IEC 13818-1
+FLV, MKV and RTMP refuse the released `--max-age` spelling with a migration
+message. The output follows the source's clock within what ISO/IEC 13818-1
 allows a TS PCR. A source further off fails the export, naming its rate, once
 it has used half the delay; a brief network stall only drops what it made late.
 A timeline that steps further than the delay absorbs with no restart marker, as

@@ -8,9 +8,9 @@
 //! Today it serves:
 //! - `/metrics` - this node's own traffic counters as OpenMetrics text
 //!   exposition, plus the accept-loop health of its TCP listeners
-//!   ([`with_listeners`](Ops::with_listeners)) and the per-worker health of
+//!   ([`with_listeners`](Internal::with_listeners)) and the per-worker health of
 //!   its io_uring runtime, and the
-//!   progress of a shutdown drain ([`with_shutdown`](Ops::with_shutdown)). A distinct plane
+//!   progress of a shutdown drain ([`with_shutdown`](Internal::with_shutdown)). A distinct plane
 //!   from both the customer `web` surface and the MoQ `.stats` broadcast: the same
 //!   atomics, but a different transport and audience (an ops scraper, not a
 //!   customer or the dashboard/billing aggregators). The runtime counters are
@@ -48,7 +48,7 @@ use prometheus_client::{
 	metrics::{MetricType, counter::ConstCounter, gauge::ConstGauge},
 };
 
-/// One io_uring worker's counters, as `Ops::with_uring` takes them.
+/// One io_uring worker's counters, as `Internal::with_uring` takes them.
 ///
 /// Uninhabited when the relay is built without the io_uring listener, so the
 /// list is always empty there and the renderer skips itself, rather than
@@ -88,7 +88,7 @@ pub struct Config {
 
 /// The internal (ops) service: a plain-HTTP server over the node's stats
 /// registry ([`moq_net::stats::Registry`]).
-pub struct Ops {
+pub struct Internal {
 	timeout: Option<std::time::Duration>,
 	config: Config,
 	stats: moq_net::stats::Registry,
@@ -116,7 +116,7 @@ struct InternalState {
 	shutdown: Option<crate::shutdown::Observer>,
 }
 
-impl Ops {
+impl Internal {
 	/// Create the service from its config and the node's stats registry.
 	pub fn new(config: Config, stats: moq_net::stats::Registry) -> Self {
 		// This listener registers itself: it is the one rendering the counters, and
@@ -258,7 +258,7 @@ impl Ops {
 
 	/// Build the ops router (`/metrics`, `/health`, `/nodes`, `/sessions`),
 	/// returning a state-erased [`Router`] an embedder can extend (`merge`/`nest`
-	/// its own ops routes) before handing it to [`crate::Relay::with_ops`] or
+	/// its own ops routes) before handing it to [`crate::Relay::with_internal`] or
 	/// [`serve`](Self::serve).
 	///
 	/// Anything merged in inherits this listener's "unauthenticated,
@@ -297,7 +297,7 @@ impl Ops {
 	/// resolves), so it drops cleanly into a `select!` as a disabled no-op -
 	/// mirroring how the relay treats other optional services.
 	pub async fn serve(self, app: Router) -> anyhow::Result<()> {
-		let Ops {
+		let Internal {
 			listener,
 			health,
 			timeout,
@@ -1238,7 +1238,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn internal_http2_checks_authority_without_a_host_header() {
-		let internal = Ops::new(
+		let internal = Internal::new(
 			Config {
 				listen: Some("127.0.0.1:0".parse().unwrap()),
 			},
@@ -1283,7 +1283,7 @@ mod tests {
 		use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 		for listen in ["127.0.0.1:0", "0.0.0.0:0", "[::1]:0", "[::]:0"] {
-			let internal = Ops::new(
+			let internal = Internal::new(
 				Config {
 					listen: Some(listen.parse().unwrap()),
 				},
@@ -1415,7 +1415,7 @@ mod tests {
 		}
 	}
 
-	/// An `Config` whose listener is enabled, so `Ops` registers its own.
+	/// An `Config` whose listener is enabled, so `Internal` registers its own.
 	fn listening() -> Config {
 		Config {
 			listen: Some("127.0.0.1:0".parse().unwrap()),
@@ -1431,7 +1431,7 @@ mod tests {
 	/// Both halves are silent in exactly the way that reads as healthy.
 	#[test]
 	fn absent_listeners_are_not_reported_as_healthy() {
-		let disabled = Ops::new(Config::default(), moq_net::stats::Registry::disabled());
+		let disabled = Internal::new(Config::default(), moq_net::stats::Registry::disabled());
 		let body = render_metrics(
 			&moq_net::stats::Registry::disabled().snapshot(),
 			&disabled.listeners,
@@ -1443,7 +1443,7 @@ mod tests {
 		);
 
 		// What a stream-only relay looks like: no web, one tcp.
-		let stream_only = Ops::new(listening(), moq_net::stats::Registry::disabled())
+		let stream_only = Internal::new(listening(), moq_net::stats::Registry::disabled())
 			.with_listeners(None)
 			.with_listeners([moq_tokio::accept::Health::new("tcp")]);
 		let body = render_metrics(
@@ -1472,7 +1472,7 @@ mod tests {
 	#[test]
 	fn accept_metrics_list_every_listener_from_zero() {
 		let web = moq_tokio::accept::Health::new("web");
-		let internal = Ops::new(listening(), moq_net::stats::Registry::disabled()).with_listeners([web.clone()]);
+		let internal = Internal::new(listening(), moq_net::stats::Registry::disabled()).with_listeners([web.clone()]);
 
 		let body = render_metrics(
 			&moq_net::stats::Registry::disabled().snapshot(),
@@ -1530,7 +1530,7 @@ mod tests {
 			moq_uring::metrics::Metrics::default(),
 			moq_uring::metrics::Metrics::default(),
 		];
-		let internal = Ops::new(listening(), moq_net::stats::Registry::disabled()).with_uring(workers);
+		let internal = Internal::new(listening(), moq_net::stats::Registry::disabled()).with_uring(workers);
 		let body = render_metrics(
 			&moq_net::stats::Registry::disabled().snapshot(),
 			&internal.listeners,
@@ -1634,7 +1634,7 @@ mod tests {
 	/// is behind it.
 	#[test]
 	fn absent_uring_workers_are_not_reported() {
-		let internal = Ops::new(listening(), moq_net::stats::Registry::disabled());
+		let internal = Internal::new(listening(), moq_net::stats::Registry::disabled());
 		let body = render_metrics(
 			&moq_net::stats::Registry::disabled().snapshot(),
 			&internal.listeners,
@@ -1651,7 +1651,7 @@ mod tests {
 	async fn serve_hosts_merged_routes_alongside_the_defaults() {
 		moq_tokio::crypto::install_default();
 		let listen = Some("127.0.0.1:0".parse().unwrap());
-		let internal = Ops::new(Config { listen }, moq_net::stats::Registry::disabled())
+		let internal = Internal::new(Config { listen }, moq_net::stats::Registry::disabled())
 			.bind()
 			.expect("bind internal listener");
 		let addr = internal.addr().expect("internal listener is configured");
@@ -1686,7 +1686,7 @@ mod tests {
 	/// an arm immediately and tearing the rest of the process down with it.
 	#[tokio::test(start_paused = true)]
 	async fn serve_stays_pending_without_a_listen_address() {
-		let internal = Ops::new(Config::default(), moq_net::stats::Registry::disabled());
+		let internal = Internal::new(Config::default(), moq_net::stats::Registry::disabled());
 		let app = internal.routes();
 
 		let elapsed = kio::clock::timeout(std::time::Duration::from_secs(60), internal.serve(app)).await;

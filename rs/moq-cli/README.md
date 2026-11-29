@@ -30,8 +30,8 @@ Separate additional stages with `--` to bridge several broadcasts (or both direc
 
 ```bash
 moq --connect https://relay.example.com/anon \
-    import --broadcast cam1.hang rtmp --rtmp-listen 0.0.0.0:1935 \
-    -- import --broadcast cam2.hang rtmp --rtmp-listen 0.0.0.0:1936
+    import --broadcast cam1.hang rtmp --listen 0.0.0.0:1935 \
+    -- import --broadcast cam2.hang rtmp --listen 0.0.0.0:1936
 ```
 
 ### Publish to a remote relay

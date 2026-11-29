@@ -682,10 +682,10 @@ struct Publisher {
 }
 
 impl Publisher {
-	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> anyhow::Result<Self> {
+	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> crate::Result<Self> {
 		let route = origin
 			.route(path, moq_net::origin::RouteOptions::default())
-			.map_err(|err| anyhow::anyhow!("broadcast '{path}' could not be published: {err}"))?;
+			.inspect_err(|err| tracing::debug!(%path, %err, "RTMP broadcast could not be published"))?;
 		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), config)?;
 		let mut importer = FlvImport::new(route.broadcast().clone(), catalog.reserve());
 
@@ -706,7 +706,7 @@ impl Publisher {
 
 	/// Flush any buffered media and finish every track, the catalog included, keeping the
 	/// finished broadcast up for `linger`.
-	fn finish(self, linger: Duration) -> anyhow::Result<moq_mux::Linger<impl Sized>> {
+	fn finish(self, linger: Duration) -> crate::Result<moq_mux::Linger<impl Sized>> {
 		let Self {
 			importer,
 			mut catalog,
@@ -720,7 +720,7 @@ impl Publisher {
 	}
 
 	/// Flush any buffered media and finish the catalog, then end the broadcast so the origin unannounces it at once.
-	fn close(mut self) -> anyhow::Result<()> {
+	fn close(mut self) -> crate::Result<()> {
 		// Held until the broadcast closes, so the route retracts before the tracks drop.
 		let _importer = self.importer.finish()?;
 		self.catalog.finish()?;

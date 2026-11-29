@@ -62,7 +62,7 @@ async fn start(config: Config) -> Running {
 	let origin = relay.cluster().origin.consume();
 	let quic = relay.quic_addr().expect("quic listener bound");
 	let http = relay.web_addrs().http.expect("http listener bound");
-	let internal = relay.ops().addr().expect("internal listener bound");
+	let internal = relay.internal().addr().expect("internal listener bound");
 	let trigger = relay.shutdown_trigger().clone();
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());

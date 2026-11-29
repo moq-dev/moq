@@ -1,6 +1,6 @@
 //! WebRTC (WHIP/WHEP) endpoints. Direction picks the HTTP role:
-//! - import `--webrtc-listen` = WHIP server (accept publishes); `--webrtc-connect` = WHEP client (pull).
-//! - export `--webrtc-listen` = WHEP server (serve plays); `--webrtc-connect` = WHIP client (push).
+//! - import `--listen` = WHIP server (accept publishes); `--connect` = WHEP client (pull).
+//! - export `--listen` = WHEP server (serve plays); `--connect` = WHIP client (push).
 
 use std::net::SocketAddr;
 
@@ -11,55 +11,33 @@ use url::Url;
 
 use crate::moq::{ImportTarget, notify_ready};
 
-/// WebRTC endpoint args: exactly one of `--webrtc-connect` (WHIP/WHEP client) /
-/// `--webrtc-listen` (WHIP/WHEP server). The parent direction picks WHIP vs WHEP.
+/// WebRTC endpoint args: exactly one of `--connect` (WHIP/WHEP client) /
+/// `--listen` (WHIP/WHEP server). The parent direction picks WHIP vs WHEP.
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[usage(group("webrtc-mode", required))]
 pub struct Args {
 	/// Dial a remote WHIP/WHEP endpoint URL.
-	#[usage(long = "webrtc-connect", value_name = "URL", group = "webrtc-mode")]
+	#[usage(name = "webrtc-connect", long = "connect", value_name = "URL", group = "webrtc-mode")]
 	pub connect: Option<Url>,
 
 	/// Bind an HTTP listener for WHIP/WHEP, scoped to the single `--broadcast`
 	/// (peers reach it at `http://host:port/<broadcast>`).
-	#[usage(long = "webrtc-listen", value_name = "ADDR", group = "webrtc-mode")]
+	#[usage(name = "webrtc-listen", long = "listen", value_name = "ADDR", group = "webrtc-mode")]
 	pub listen: Option<SocketAddr>,
 
 	/// Shared UDP socket for ICE/media (one port for all sessions), bound at startup.
-	#[usage(long, requires = "--webrtc-listen", default = "[::]:0")]
+	#[usage(long, requires = "--listen", default = "[::]:0")]
 	pub udp_bind: SocketAddr,
 
 	/// Public UDP address(es) advertised as ICE host candidates, as given (repeatable).
 	/// Port 0 advertises the `--udp-bind` port.
-	#[usage(long, requires = "--webrtc-listen")]
+	#[usage(long, requires = "--listen")]
 	pub public_addr: Vec<SocketAddr>,
 
 	/// Browser CORS policy for the WHIP/WHEP listener.
 	#[usage(flatten)]
 	pub cors: crate::web::Cors,
-
-	/// The released `--connect`, refused by name: the MoQ side's `--connect` is another endpoint.
-	#[usage(name = "webrtc-legacy-connect", long = "connect", hide = true, group = "webrtc-mode")]
-	legacy_connect: Option<String>,
-
-	/// The released `--listen`, refused by name: the MoQ side's `--listen` is another listener.
-	#[usage(name = "webrtc-legacy-listen", long = "listen", hide = true, group = "webrtc-mode")]
-	legacy_listen: Option<String>,
-}
-
-impl Args {
-	/// The released endpoint spellings in use, each paired with what replaced it.
-	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.legacy_connect.is_some() {
-			found.flag("--connect", None, "--webrtc-connect");
-		}
-		if self.legacy_listen.is_some() {
-			found.flag("--listen", None, "--webrtc-listen");
-		}
-		found
-	}
 }
 
 /// HTTP and ICE settings shared by the WHIP and WHEP listeners.

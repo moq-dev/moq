@@ -57,7 +57,7 @@ async fn wire_sources(io_uring: bool) {
 	let addr = relay.quic_addr().unwrap();
 	let tcp = relay.tcp_addr().unwrap();
 	let ws = relay.web_addrs().http.unwrap();
-	let metrics = format!("http://{}/metrics", relay.ops().addr().unwrap());
+	let metrics = format!("http://{}/metrics", relay.internal().addr().unwrap());
 	let registry = relay.cluster().stats.clone();
 	let trigger = relay.shutdown_trigger().clone();
 	let ready = relay.ready();

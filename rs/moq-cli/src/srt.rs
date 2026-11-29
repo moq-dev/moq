@@ -12,27 +12,19 @@ use url::Url;
 use crate::args::TsProgram;
 use crate::moq::{ImportTarget, notify_ready};
 
-/// SRT endpoint args: exactly one of `--srt-connect` (dial) / `--srt-listen` (bind).
+/// SRT endpoint args: exactly one of `--connect` (dial) / `--listen` (bind).
 #[derive(usage_rs::Args, Clone)]
 #[usage(unknown_flags = "error", args_override_self = false)]
 #[usage(group("srt-mode", required))]
 pub struct Args {
 	/// Dial `srt://host:port?streamid=...`.
-	#[usage(long = "srt-connect", value_name = "URL", group = "srt-mode")]
+	#[usage(name = "srt-connect", long = "connect", value_name = "URL", group = "srt-mode")]
 	pub connect: Option<Url>,
 
 	/// Bind an SRT listener, bridging the single `--broadcast` (the SRT stream id
 	/// is accepted but not used for routing).
-	#[usage(long = "srt-listen", value_name = "ADDR", group = "srt-mode")]
+	#[usage(name = "srt-listen", long = "listen", value_name = "ADDR", group = "srt-mode")]
 	pub listen: Option<SocketAddr>,
-
-	/// The released `--connect`, refused by name: the MoQ side's `--connect` is another endpoint.
-	#[usage(name = "srt-legacy-connect", long = "connect", hide = true, group = "srt-mode")]
-	legacy_connect: Option<String>,
-
-	/// The released `--listen`, refused by name: the MoQ side's `--listen` is another listener.
-	#[usage(name = "srt-legacy-listen", long = "listen", hide = true, group = "srt-mode")]
-	legacy_listen: Option<String>,
 
 	/// SRT receive latency: the buffering delay traded for loss-recovery headroom.
 	#[usage(long, default = "500ms")]
@@ -71,20 +63,6 @@ pub struct ExportArgs {
 	/// on the same SRT connection.
 	#[usage(long)]
 	pub stitch: bool,
-}
-
-impl Args {
-	/// The released endpoint spellings in use, each paired with what replaced it.
-	pub(crate) fn deprecated(&self) -> moq_tokio::cli::Deprecated {
-		let mut found = moq_tokio::cli::Deprecated::default();
-		if self.legacy_connect.is_some() {
-			found.flag("--connect", None, "--srt-connect");
-		}
-		if self.legacy_listen.is_some() {
-			found.flag("--listen", None, "--srt-listen");
-		}
-		found
-	}
 }
 
 impl ImportArgs {

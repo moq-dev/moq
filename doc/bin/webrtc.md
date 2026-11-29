@@ -12,14 +12,14 @@ MoQ broadcasts.
 
 | Command | Role | Media flow |
 | --- | --- | --- |
-| `import webrtc --webrtc-listen` | WHIP server | Browsers publish to you |
-| `import webrtc --webrtc-connect <url>` | WHEP client | Pull from a remote WebRTC source (a camera, an SFU) |
-| `export webrtc --webrtc-listen` | WHEP server | Serve a broadcast to WebRTC players |
-| `export webrtc --webrtc-connect <url>` | WHIP client | Push a broadcast to a remote WHIP endpoint |
+| `import webrtc --listen` | WHIP server | Browsers publish to you |
+| `import webrtc --connect <url>` | WHEP client | Pull from a remote WebRTC source (a camera, an SFU) |
+| `export webrtc --listen` | WHEP server | Serve a broadcast to WebRTC players |
+| `export webrtc --connect <url>` | WHIP client | Push a broadcast to a remote WHIP endpoint |
 
 ```bash
-moq --connect https://relay.example.com/anon --broadcast cam.hang import webrtc --webrtc-listen '[::]:8080'
-moq --connect https://relay.example.com/anon --broadcast cam.hang export webrtc --webrtc-listen '[::]:8080'
+moq --connect https://relay.example.com/anon --broadcast cam.hang import webrtc --listen '[::]:8080'
+moq --connect https://relay.example.com/anon --broadcast cam.hang export webrtc --listen '[::]:8080'
 ```
 
 Peers reach the broadcast at `http://host:8080/<broadcast>`. Opus, H.264,
@@ -45,12 +45,12 @@ reconnects while its stale session lingers replaces it at once.
 An export stays on the publisher it started with. A replacement publisher never
 reaches its session, so timestamps and codec state never reset mid-session.
 Once the original publisher leaves, the session ends with an error, and the
-player or `export webrtc --webrtc-connect` must reconnect to reach the replacement. A
+player or `export webrtc --connect` must reconnect to reach the replacement. A
 publisher that ends cleanly, such as an RTMP `deleteStream`, ends the session
 cleanly once its last frames are sent: the peer connection closes with an RTCP BYE
 and a DTLS close\_notify, which a browser reports as its `RTCDtlsTransport` state
 turning `closed`.
-`--webrtc-connect` runs until its session ends.
+`--connect` runs until its session ends.
 
 Built on [str0m](https://github.com/algesten/str0m), with DTLS and SRTP on [rind](https://github.com/kixel-ai/rind); the library is
 [`moq-webrtc`](https://github.com/moq-dev/moq/tree/main/rs/moq-webrtc).

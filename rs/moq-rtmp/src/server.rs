@@ -607,7 +607,7 @@ impl<S: Stream> Publish<S> {
 				if let Err(reject) = self.reject("broadcast unavailable").await {
 					tracing::debug!(%peer, %reject, "failed to send the RTMP publish rejection");
 				}
-				return Err(err.into());
+				return Err(err);
 			}
 		};
 
@@ -1521,7 +1521,7 @@ struct Publisher {
 impl Publisher {
 	/// Open a broadcast at `path` under a fresh identity and prime the importer with
 	/// the FLV file header, so subsequent tags decode against an initialized demuxer.
-	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> anyhow::Result<Self> {
+	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> crate::Result<Self> {
 		let route = origin.route(path, moq_net::origin::RouteOptions::default())?;
 		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), config)?;
 		let mut importer = FlvImport::new(route.broadcast().clone(), catalog.reserve());
@@ -1544,7 +1544,7 @@ impl Publisher {
 
 	/// Flush any buffered media and finish every track, the catalog included, keeping the
 	/// finished broadcast up for `linger`.
-	fn finish(self, linger: Duration) -> anyhow::Result<moq_mux::Linger<impl Sized>> {
+	fn finish(self, linger: Duration) -> crate::Result<moq_mux::Linger<impl Sized>> {
 		let Self {
 			importer,
 			mut catalog,
@@ -1563,7 +1563,7 @@ impl Publisher {
 
 	/// Flush any buffered media, finish the catalog, close out the broadcast's open groups, and end
 	/// the broadcast so the origin unannounces it immediately.
-	fn close(mut self) -> anyhow::Result<()> {
+	fn close(mut self) -> crate::Result<()> {
 		// Held until the broadcast closes, so the route retracts before the tracks drop.
 		let _importer = self.importer.finish()?;
 		self.catalog.finish()?;

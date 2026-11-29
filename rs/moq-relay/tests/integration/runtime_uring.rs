@@ -904,7 +904,7 @@ async fn uring_refusals_reach_metrics() {
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.quic_addr().expect("workers bound an address").port();
-	let internal = relay.ops().addr().expect("internal listener bound");
+	let internal = relay.internal().addr().expect("internal listener bound");
 	let ready = relay.ready();
 	let running = tokio::spawn(relay.run());
 	ready.wait().await.expect("relay ready");

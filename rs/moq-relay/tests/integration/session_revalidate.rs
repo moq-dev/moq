@@ -15,7 +15,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use moq_auth::{Event, Grant, Prefixes, Request};
 use moq_relay::session::{Filter, List, Nudged};
-use moq_relay::{Connection, auth, cluster, ops, web};
+use moq_relay::{Connection, auth, cluster, internal, web};
 
 /// Bounds a wait on the host clock. Under `crate::manual()` it never fires, and nextest's
 /// `terminate-after` bounds the test instead.
@@ -163,9 +163,9 @@ impl Fixture {
 	async fn spawn(auth: moq_relay::auth::Auth, websocket: bool) -> Self {
 		let _ = rind_rustls::default_provider().install_default();
 		let sessions = moq_relay::session::Registry::new();
-		let mut internal_config = ops::Config::default();
+		let mut internal_config = internal::Config::default();
 		internal_config.listen = Some("127.0.0.1:0".parse().unwrap());
-		let internal = ops::Ops::new(internal_config, moq_net::stats::Registry::disabled())
+		let internal = internal::Internal::new(internal_config, moq_net::stats::Registry::disabled())
 			.with_sessions(sessions.clone())
 			.bind()
 			.expect("bind internal listener");

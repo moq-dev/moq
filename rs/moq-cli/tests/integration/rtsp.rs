@@ -43,7 +43,7 @@ fn import(url: &str, fingerprint: &str, rtsp: &str) -> Child {
 			"camera",
 			"import",
 			"rtsp",
-			"--rtsp-connect",
+			"--connect",
 			rtsp,
 		])
 		.env("RUST_LOG", "info")
