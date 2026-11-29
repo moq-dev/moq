@@ -53,6 +53,15 @@ fn moved(frame: &mut Frame, source: moq_net::Timestamp, at: moq_net::Timestamp) 
 	Ok(())
 }
 
+/// A buffered group a keyframe closed, finished once the group after it is created: at `end`, or
+/// at that group's start when its first batch starts below `end`, as a CMAF fragment carrying an
+/// open GOP's leading pictures does.
+struct Closing {
+	group: moq_net::group::Producer,
+	/// Where the group ends, in the track's timescale.
+	end: moq_net::Timestamp,
+}
+
 /// A group a keyframe opened, which the track creates with the container's first frame.
 struct Open {
 	/// The group on the track, `None` until its first frame is written.
@@ -103,6 +112,8 @@ pub struct Producer<C: Container, R = ()> {
 	inner: moq_net::track::Producer,
 	container: C,
 	group: Option<Open>,
+	/// The group before [`group`](Self::group), while buffering keeps that one from the track.
+	closing: Option<Closing>,
 	buffer: Vec<Frame>,
 
 	buffer_duration: std::time::Duration,
@@ -412,6 +423,7 @@ impl<C: Container> Producer<C> {
 			inner: track,
 			container,
 			group: None,
+			closing: None,
 			buffer: Vec::new(),
 			buffer_duration: std::time::Duration::ZERO,
 			member: None,
@@ -458,6 +470,7 @@ where
 			inner: track,
 			container,
 			group: None,
+			closing: None,
 			buffer: Vec::new(),
 			buffer_duration: std::time::Duration::ZERO,
 			member: None,
@@ -933,7 +946,7 @@ where
 		// A keyframe cuts the previous group, its timestamp the boundary where that group's content
 		// ends.
 		if keyframe {
-			self.cut(Some(timestamp))?;
+			self.close_at(Some(timestamp), true)?;
 		}
 
 		// Start a new group if needed; the first frame of a group must be a keyframe.
@@ -1054,18 +1067,23 @@ where
 	/// the source timestamp of a keyframe [`write`](Self::write) moved past an earlier group's end
 	/// is the source's: the group ends at the moved keyframe instead.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> crate::Result<()> {
+		self.close_at(end, false)
+	}
+
+	/// [`cut`](Self::cut) at `end`, where a keyframe opens the `next` group straight after.
+	fn close_at(&mut self, end: Option<moq_net::Timestamp>, next: bool) -> crate::Result<()> {
 		let bound = self.bound(end)?;
 		let marker_at = bound.or_else(|| self.estimated_end());
 		// Without a bound, the group's media still lasts past its last frame's timestamp. A data item
 		// has no cadence to last for, so its estimate stays out of the bitrate.
 		let measured = end.or(marker_at.filter(|_| self.container.kind() != Kind::Data));
-		self.close(measured, bound, marker_at, None)
+		self.close(measured, bound, marker_at, None, next)
 	}
 
 	/// Close the current group without declaring where it ends, for a source that can't tell where
 	/// its last frame stops. The next write must be a keyframe.
 	pub(crate) fn cut_unended(&mut self) -> crate::Result<()> {
-		self.close(None, None, None, None)
+		self.close(None, None, None, None, false)
 	}
 
 	/// Where a group cut at `end` ends: there, or at its moved keyframe when only that frame
@@ -1100,6 +1118,7 @@ where
 		bound: Option<moq_net::Timestamp>,
 		marker_at: Option<moq_net::Timestamp>,
 		whole: Option<moq_net::Timestamp>,
+		next: bool,
 	) -> crate::Result<()> {
 		// Before the flush, which can fail: an unbounded cut leaves the measurement open to fold
 		// into the next group anyway, so cutting often costs the catalog nothing.
@@ -1123,10 +1142,13 @@ where
 		// Media ends whole where its last frame does, as the duration marker says. A data track's
 		// items have no cadence to estimate that from.
 		let estimated = tail_end.filter(|_| self.container.kind() != Kind::Data);
-		if let Err(err) = self.close_group(whole.or(end).or(estimated), tail_end, reached) {
+		if let Err(err) = self.close_group(whole.or(end).or(estimated), tail_end, reached, next) {
 			// A group that fails to close fails with the cause, rather than staying open for the next
-			// write to continue.
+			// write to continue. The one before it was whole.
 			self.buffer.clear();
+			if let Some(Closing { group, end }) = self.closing.take() {
+				let _ = group.finish_at(end.value());
+			}
 			if let Some(Open {
 				created: Some(group), ..
 			}) = self.group.take()
@@ -1139,14 +1161,18 @@ where
 	}
 
 	/// Flush the buffer into the open group and finish it, raising the live edge to `reached`. With
-	/// a `bound`, the group ends whole there rather than only closing.
+	/// a `bound`, the group ends whole there rather than only closing. While buffering, a group a
+	/// keyframe closes for the `next` one waits as [`closing`](Self::closing) for the next group's
+	/// start.
 	fn close_group(
 		&mut self,
 		bound: Option<moq_net::Timestamp>,
 		tail_end: Option<moq_net::Timestamp>,
 		reached: Option<moq_net::Timestamp>,
+		next: bool,
 	) -> crate::Result<()> {
 		self.flush_buffer(tail_end)?;
+		self.settle()?;
 		// A group whose first frame was never written holds nothing to end.
 		if let Some(Open { created: Some(_), .. }) = &self.group {
 			let open = self.group.as_mut().unwrap();
@@ -1155,6 +1181,10 @@ where
 		}
 		if let Some(group) = self.group.take().and_then(|open| open.created) {
 			match bound.and_then(|bound| crate::start::end(&self.inner, group.start, bound)) {
+				Some(end) if next && !self.buffer_duration.is_zero() => {
+					self.closing = Some(Closing { group, end });
+					self.ended = Some(end);
+				}
 				Some(end) => {
 					group.finish_at(end.value())?;
 					self.ended = Some(end);
@@ -1168,6 +1198,26 @@ where
 				self.raise_live_edge(end);
 			}
 		}
+		Ok(())
+	}
+
+	/// Finish the [`closing`](Self::closing) group at its End, or at the open group's start once
+	/// the track created that below it.
+	fn settle(&mut self) -> crate::Result<()> {
+		let Some(Closing { group, mut end }) = self.closing.take() else {
+			return Ok(());
+		};
+		let created = (self.group.as_ref())
+			.and_then(|open| open.created.as_ref())
+			.map(|open| open.start);
+		if let Some(start) = created
+			&& start < end.value()
+			&& let Some(scale) = end.scale()
+		{
+			end = moq_net::Timestamp::new(start, scale)?;
+		}
+		group.finish_at(end.value())?;
+		self.ended = Some(end);
 		Ok(())
 	}
 
@@ -1288,7 +1338,7 @@ where
 				Some(crate::start::before(&self.inner, edge, floor)?.1)
 			}
 		};
-		self.close(None, None, None, marker)?;
+		self.close(None, None, None, marker, false)?;
 		// Nothing is measured across the break: the frames still open on this side have no end, and
 		// the gap to the far side is not a frame duration.
 		self.estimator.discontinuity();
@@ -1379,6 +1429,7 @@ where
 
 		self.container
 			.write(&mut Writer::new(&self.inner, &mut open.created), &self.buffer)?;
+		self.settle()?;
 		// The batch reaches the transport at once, so its earliest frame is as late as the span to its
 		// latest. That is jitter, not delay: the latest frame isn't late at all.
 		let span = self.buffered_span();
@@ -1454,6 +1505,9 @@ where
 	/// frames are discarded, not flushed. Consumes the producer.
 	pub fn abort(mut self, err: moq_net::Error) {
 		self.buffer.clear();
+		if let Some(Closing { group, .. }) = self.closing.take() {
+			let _ = group.abort(err.clone());
+		}
 		if let Some(Open {
 			created: Some(group), ..
 		}) = self.group.take()
@@ -1613,6 +1667,51 @@ mod tests {
 		}
 		groups.sort();
 		assert_eq!(groups, [(1, 2), (3, 1)]);
+	}
+
+	/// A buffered CMAF group whose open-GOP leading pictures present below its keyframe starts
+	/// at the fragment's earliest presentation time, so the group before it ends there rather
+	/// than at the keyframe, and the two spans never overlap.
+	#[tokio::test]
+	async fn a_buffered_open_gop_group_starts_where_the_one_before_ended() {
+		let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+		config.coded_width = Some(320);
+		config.coded_height = Some(240);
+		let muxer = crate::container::fmp4::Muxer::video(&config).unwrap();
+		let init = muxer.init().unwrap().expect("VP8 init should be available");
+		let cmaf = hang::catalog::Container::Cmaf { init };
+		let format = crate::catalog::hang::Container::new(&cmaf, crate::container::Kind::Video).unwrap();
+		let info = hang::container::track_info(hang::catalog::PRIORITY.video).with_timescale(muxer.timescale());
+		let track = track_producer("video", info);
+		let consumer = track.consume();
+		let mut producer = Producer::new(track, format).with_buffer(std::time::Duration::from_secs(10));
+		// The keyframe at 100ms is followed by leading pictures presenting at 93ms and 96ms, after
+		// the group before it.
+		for (ms, keyframe) in [(0, true), (40, false), (90, false), (100, true), (93, false), (96, false)] {
+			producer.write(frame(ms * 1000, keyframe)).unwrap();
+		}
+		let _producer = producer.finish().unwrap();
+
+		let from_zero = moq_net::track::Subscription::default()
+			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]);
+		let mut reader = consumer.subscribe(from_zero).await.unwrap();
+		let mut groups = Vec::new();
+		while let Some(mut group) = reader.recv_group().await.unwrap() {
+			while group.read_frame().await.unwrap().is_some() {}
+			groups.push((group.start, group.end()));
+		}
+		groups.sort();
+		let ms = |ms: u64| {
+			moq_net::Timestamp::from_millis(ms)
+				.unwrap()
+				.convert(muxer.timescale())
+				.unwrap()
+				.value()
+		};
+		// The group before ends where the fragment's earliest picture starts the next.
+		assert_eq!(groups.len(), 2, "{groups:?}");
+		assert_eq!(groups[0], (0, Some(ms(93))), "{groups:?}");
+		assert_eq!(groups[1].0, ms(93), "{groups:?}");
 	}
 
 	/// The catalog estimate falls out of the writes themselves: a publisher never records anything
