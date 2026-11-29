@@ -129,13 +129,14 @@ step plays alone instead, at its own delay, and carries an `out-of-sync`
 attribute you can style, until it fits again. So does a broadcast without a
 `sync.clock`, and one whose clock is far off, since the group follows whichever
 playhead the most members agree on. A member that receives nothing yet, or is
-hidden by `visible`, neither holds the group back nor leaves it: it joins at the
-shared playhead once frames arrive. Only members showing video place the
-playhead; one playing only audio follows it when it can and plays alone
-otherwise, and one showing only captions always follows it. A member that
-dropped out comes back only once it fits with a tenth of the cap to spare, or
-at its own target when that is closer to the cap, so one hovering at the cap
-doesn't flicker in and out. The group compares the members' `sync.clock`s with each other only, never
+hidden by `visible`, neither holds the group back nor leaves it: once frames
+arrive, it joins at the shared playhead if it has a `sync.clock` and fits
+within the cap, and plays alone otherwise. Only members showing video, with a
+decoder that hasn't failed, place the playhead; one playing only audio follows
+it when it can and plays alone otherwise, and one with a `sync.clock` showing
+only captions always follows it. A member that dropped out comes back only once
+it fits with a tenth of its slack under the cap to spare, so one hovering at the
+cap doesn't flicker in and out. The group compares the members' `sync.clock`s with each other only, never
 with the viewer's clock, so a viewer whose clock is off or steps changes
 nothing. `delay="instant"` is refused on
 `<moq-sync>`. A `<moq-watch>` inside one with `delay="instant"` or a `lookahead`
@@ -155,7 +156,9 @@ old with the default cap. One whose clock runs behind holds the whole group back
 by as much while the playhead stays within the others' reach; otherwise the
 playhead follows the most members and the one left over plays alone. Between
 two members that can't play together, which clock is wrong can't be told, so
-the one that joined first keeps its place: put the camera you trust first.
+the one linked to the group first keeps its place: a `<moq-watch>` links when
+it connects inside a `<moq-sync>`, so in static markup that is document order,
+and you can put the camera you trust first.
 
 Without the element, pass one shared `Watch.Sync` as `sync` to each
 [`Player`](#without-the-element). `player.sync` stays the player's own clock,

@@ -107,7 +107,7 @@ or has no `sync.clock`, plays alone and carries an `out-of-sync` attribute. A me
 `<moq-sync>` overrides its default `display: contents`, as to make it the grid. A camera clock that is off stays in step while the group's
 playhead falls within that member's reach, from its own target to the cap: one ahead shows images
 that much older, one behind holds the whole group back; between two members that can't play
-together, the one that joined first keeps its place. In JavaScript, pass one shared `Sync` as each `Player`'s `sync`.
+together, the one linked first (in static markup, the first in document order) keeps its place. In JavaScript, pass one shared `Sync` as each `Player`'s `sync`.
 
 ## JavaScript API
 
