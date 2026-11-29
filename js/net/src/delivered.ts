@@ -28,6 +28,8 @@ export class Delivered {
 	// range added later owes each it holds (see {@link reopen}). Always within `#runs`, and never
 	// more runs than {@link foldBelow} leaves. Mirrors the Rust `Delivered::unjudged`.
 	#unjudged: Delivered | undefined;
+	// How many times {@link remove} took keys back.
+	#removals = 0;
 
 	// The index of the run containing or preceding `key`, or -1 when none starts at or below it.
 	#below(key: bigint): number {
@@ -80,6 +82,7 @@ export class Delivered {
 	/** Forget that any key in `[start, end)` was handed out, splitting the runs it cuts. */
 	remove(start: bigint, end: bigint): void {
 		if (start >= end) return;
+		this.#removals++;
 		this.#unjudged?.remove(start, end);
 		// The runs reaching into it, `first` through `last`, keep only what lies outside it.
 		let first = this.#below(start);
@@ -207,15 +210,15 @@ export class Delivered {
 		return first[0] === 0n ? this.#runs[1]?.[0] : first[0];
 	}
 
-	/** The lowest key handed out above a gap past `key`. */
-	nextAboveGap(key: bigint): bigint | undefined {
-		return this.#runs[this.#below(key) + 1]?.[0];
-	}
-
 	/** One past the last key of the run holding `key`, if it was handed out. */
 	runEnd(key: bigint): bigint | undefined {
 		const index = this.#below(key);
 		return index >= 0 && key <= this.#runs[index][1] ? this.#runs[index][1] + 1n : undefined;
+	}
+
+	/** How many times a key was taken back, so a memo of what it covers knows to start over. */
+	get removals(): number {
+		return this.#removals;
 	}
 
 	/** How many runs it holds: one per gap, plus the floor, plus one per run folded unjudged. */

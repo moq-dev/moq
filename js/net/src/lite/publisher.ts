@@ -151,9 +151,8 @@ export function frameHeader(
 	const parts: Uint8Array[] = [];
 	if (lengthFirst) parts.push(encodeVarint(size + 1, version));
 	if (delta !== undefined) {
-		// Frame 0 away from its group's start, or a lite-05/06 ingest's decreasing timestamp, is
-		// something lite-07 can't carry.
-		if (lengthFirst && (implicit ? delta !== 0n : delta < 0n)) throw new TimestampMismatch();
+		// Frame 0 away from its group's start is something lite-07 can't carry.
+		if (lengthFirst && implicit && delta !== 0n) throw new TimestampMismatch();
 		if (!(lengthFirst && implicit)) parts.push(encodeVarint(lengthFirst ? delta : zigzag(delta), version));
 	}
 	if (inflated !== undefined) parts.push(encodeVarint(inflated, version));
@@ -162,12 +161,22 @@ export function frameHeader(
 }
 
 /**
+ * The wire time a frame at `ts` goes out at after one at `prev`. Lite-07's deltas are unsigned, so a
+ * lower one, which only a lite-05/06 copy holds (a B-frame), rides at `prev`; that copy's other
+ * viewers keep the times it received. Frame 0 (`implicit`) never moves: it sits at its group's start.
+ */
+function rideAbove(version: Version, ts: bigint, prev: bigint, implicit: boolean): bigint {
+	return hasGroupEnd(version) && !implicit && ts < prev ? prev : ts;
+}
+
+/**
  * Lite-07 GROUP_END, after a finished group's last frame: a zero `Payload Length`, where a frame
  * would start, then the group's exclusive `end` as a delta from `base`: the last timestamp the
  * stream carried, or the group's start when it carried none. A finished group's end is at or
- * above both, so the delta is never negative.
+ * above both, so an `end` below `base` throws {@link TimestampMismatch}.
  */
 function groupEnd(version: StreamVersion, end: bigint, base: bigint): Uint8Array {
+	if (end < base) throw new TimestampMismatch();
 	return concat([encodeVarint(0, version), encodeVarint(end - base, version)]);
 }
 
@@ -3326,7 +3335,7 @@ export class Publisher {
 
 			let delta: bigint | undefined;
 			if (stamp !== undefined) {
-				const ts = wireTime(frame.timestamp, stamp);
+				const ts = rideAbove(this.version, wireTime(frame.timestamp, stamp), prevTs, implicit);
 				delta = ts - prevTs;
 				prevTs = ts;
 			}
@@ -3528,7 +3537,7 @@ export class Publisher {
 				let delta: bigint | undefined;
 				if (stamp !== undefined) {
 					// Convert each frame to the track's wire timescale.
-					const ts = wireTime(read.frame.timestamp, stamp);
+					const ts = rideAbove(this.version, wireTime(read.frame.timestamp, stamp), prevTs, implicit);
 					delta = ts - prevTs;
 					prevTs = ts;
 				}

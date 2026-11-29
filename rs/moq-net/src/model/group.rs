@@ -1585,8 +1585,8 @@ impl GroupState {
 	/// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
 	/// moq-transport Object ID as their offset from the group's start: a frame below its
 	/// predecessor is [`Error::TimestampMismatch`]. A [legacy](track::Info::legacy) copy is exempt, since a
-	/// released lite-05/06 publisher may stamp decreasing presentation times, and the lite-07
-	/// egress refuses that group instead.
+	/// released lite-05/06 publisher may stamp decreasing presentation times: a lite-07 egress
+	/// raises such a frame to the one before it, and a moq-transport egress refuses the group.
 	///
 	/// On a [keyed](Producer::keyed) group, a timed frame 0 off the group's `key` is
 	/// [`Error::TimestampMismatch`] too, since lite-07 could not carry it.

@@ -854,6 +854,8 @@ async function servedSubscription(
 		meta?: boolean;
 		// The track's compression, none when unset.
 		compression?: "deflate";
+		// Mark the track a lite-05/06 copy, whose timestamps may decrease.
+		unchecked?: boolean;
 	} = {},
 ) {
 	const version = options.version ?? Version.DRAFT_05;
@@ -885,7 +887,12 @@ async function servedSubscription(
 		broadcast = publish(origin, Path.from("test"));
 	}
 	// Unset is no publisher limit: these fixtures serve superseded groups.
-	const info = { timescale: Timescale.MILLI, maxAge: options.maxAge ?? null, compression: options.compression };
+	const info = {
+		timescale: Timescale.MILLI,
+		maxAge: options.maxAge ?? null,
+		compression: options.compression,
+		unchecked: options.unchecked,
+	};
 	let track = options.pending ? undefined : defined(broadcast.createTrack("video", info));
 	for (const key of options.prefill ?? []) {
 		if (!track) throw new Error("a pending track holds nothing to prefill");
@@ -1548,6 +1555,21 @@ test("lite-07 GROUP_END counts from the last frame", async () => {
 			endDelta: 33n,
 			end: 1133n,
 		});
+	} finally {
+		await sub.close();
+	}
+});
+
+// A relayed lite-05/06 copy may hold a timestamp below its predecessor (a B-frame), which lite-07's
+// unsigned deltas can't carry: that frame goes out at its predecessor's timestamp, and the copy keeps
+// its own. Mirrors the Rust `lite07_raises_a_decreasing_timestamp_to_the_frame_before`.
+test("lite-07 raises a decreasing timestamp to the frame before", async () => {
+	const sub = await servedSubscription({ version: Version.DRAFT_07, startGroup: 0n, unchecked: true });
+	try {
+		const group = hooks.createEmpty(sub.track, 1000n);
+		for (const ms of [1000, 1040, 1020]) group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
+		group.finishAt(1050n);
+		expect(await sub.servedGroup()).toMatchObject({ times: [1000n, 1040n, 1040n], endDelta: 10n, end: 1050n });
 	} finally {
 		await sub.close();
 	}

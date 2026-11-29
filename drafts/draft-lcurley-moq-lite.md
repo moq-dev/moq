@@ -117,7 +117,7 @@ A Group ends in one of three states:
 ## Frame {#frame}
 Frames within a Group are indexed sequentially from `0` in write order, implied by position from `GROUP`'s `Frame Start`.
 Each frame carries a transport timestamp `< 2^61` in the Track's `Timescale` (larger values are a malformed Track), used by moq-lite for [expiration](#expiration).
-A Group's timestamps never decrease in write order.
+A Group's timestamps never decrease in write order; a publisher holding one that does, such as a relay's copy received over an earlier version, sends each such frame at its predecessor's timestamp.
 Whether a timestamp is a presentation or a decode time is up to the payload format: one with B-frames stamps decode time and carries the composition offset in its payload, as hang's `cts` container does.
 When `Timescale = 0` (scale-less), frames carry no timestamp delta and inherit their Group's start.
 
@@ -203,7 +203,7 @@ Unrecognized codes MUST be treated as unspecified errors (never inferred as auth
 | `0x36` | `UNROUTABLE` | No route to broadcast, or upstream serving session ended. |
 | `0x37` | `WRONG_SIZE` | Frame payload length disagreed with declared size. |
 | `0x38` | `FRAME_TOO_LARGE` | Frame exceeded receiver payload limit. |
-| `0x39` | `TIMESTAMP_MISMATCH` | A frame timestamp out of order with its Group's other frames or a neighboring Group's. |
+| `0x39` | `TIMESTAMP_MISMATCH` | A frame or `GROUP_END` timestamp out of order with its Group's other frames or a neighboring Group's. Terminal: a retry carries the same timestamps. |
 | `0x3A` | `SKIP` | Publisher declared it will never produce a Group at these starts ({{subscribe-skip}}); final, ends no reader, and relays cache it. |
 | `0x3B` | `UNAUTHORIZED` | Request outside active authorization scope (session stays up). |
 
@@ -895,6 +895,7 @@ SUBSCRIBE_DROP Message {
 ~~~
 
 Names a half-open span `[Group Start, Group End)` the publisher will not deliver: Groups given up as aborted, evicted, or expired `OLD`, before their `GROUP` message was sent or with a reset that may lose it ([Group Stream](#group-stream)), starts it declared it will never produce as `SKIP` ({{subscribe-skip}}), and `NOT_FOUND` for undeclared gaps.
+Groups may be created out of order, so a gap alone is not `NOT_FOUND` while the Track is live: a publisher with no source to ask about an undeclared gap names it only once it knows the Track's end ({{subscribe-end}}), while a relay forwards what its upstream answers.
 For every start in range, a publisher MUST send a Group Stream, cover it inside a `GROUP_END` span, or name it in `SUBSCRIBE_DROP`, and SHOULD name a start as soon as it gives it up or skips it.
 A Group Stream the subscriber stopped (`STOP_SENDING`) with `EVICTED` before the publisher's transport acknowledged its `GROUP` message, which the subscriber may have discarded unread, is named in a drop with `EVICTED`; no other stop is, since the subscriber sent it knowing the Group or wanting none of it.
 Dropping a whole held Group names `[start, max(End, start + 1))`.

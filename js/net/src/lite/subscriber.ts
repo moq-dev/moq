@@ -1850,7 +1850,10 @@ export class Subscriber {
 			// Before lite-07, the effective max delay is the stopgap grace: the wrong clock (it
 			// bounds presentation-time drift), but it is how long the subscriber was willing to wait
 			// for a late group anyway, and no longer than the publisher keeps one fresh.
-			tail: new Tail({ grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)) }),
+			tail: new Tail({
+				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
+				proven: hasSkip(this.version),
+			}),
 			requested: msg.startGroup,
 			floor: msg.startGroup,
 			asked: [...asked.ranges],
@@ -2209,7 +2212,7 @@ export class Subscriber {
 				staleCap: key + 1n,
 				compress: info.compress,
 				timescale: info.timescale ?? 0,
-				tail: new Tail({ grace: () => undefined }),
+				tail: new Tail({ grace: () => undefined, proven: true }),
 				requested: key,
 				floor: key,
 				asked: [],
@@ -2612,7 +2615,10 @@ export class Subscriber {
 			staleCap: capOf(live),
 			compress: copy.compress,
 			timescale: copy.timescale,
-			tail: new Tail({ grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)) }),
+			tail: new Tail({
+				grace: () => (hasSkip(this.version) ? undefined : hooks.tailGrace(producer)),
+				proven: hasSkip(this.version),
+			}),
 			requested: msg.startGroup,
 			floor: msg.startGroup,
 			asked: ranges,
@@ -2785,15 +2791,23 @@ export class Subscriber {
 					// The publisher FINs once done (unprompted before lite-07, or in reply to our
 					// one-shot FIN on lite-07), before every uni Group Stream it opened may have
 					// landed: wait for those before refusing what is left, at most the grace before
-					// lite-07, whose tail has none, and a stream silent that long is given up on.
+					// lite-07, whose tail has none, and a stream silent that long is given up on. A proven
+					// tail waits only for what lies above the runs it forgot: below them it lost proof, so
+					// that part is refused for the fill to ask again.
+					const lost = () => entry.tail.lost([groups]);
 					if (!covered() || entry.tail.reading) {
 						const drained = new Once<null>();
 						try {
-							await race([entry.tail.drain(covered, drained, GRACE), leaving]);
+							const answered = () => entry.tail.answered(groups.start, groups.end);
+							await race([entry.tail.drain(answered, drained, GRACE), leaving]);
 						} finally {
 							drained.set(null);
 						}
 					}
+					if (lost())
+						failed = new StreamError(StreamCode.Unroutable, {
+							message: "recovery tail forgot runs it still owes",
+						});
 					opened.close();
 				}
 			} catch (err) {
@@ -3171,7 +3185,16 @@ export class Subscriber {
 	async #finishTail(stream: Stream, entry: SubscribeEntry): Promise<void> {
 		for (;;) {
 			const sent = entry.sent;
-			await this.#settleTail(entry);
+			try {
+				await this.#settleTail(entry);
+			} catch (err: unknown) {
+				// The tail lost its proof: this route cannot prove the track's end, so the track ends
+				// with the error for another to resume, as the Rust subscriber gives it back.
+				const e = error(err);
+				entry.track.abort(e);
+				stream.abort(e);
+				return;
+			}
 			if (entry.sent !== sent) continue;
 			// Fills still ask through this subscription, which a FIN would leave no way to update.
 			if (!entry.fills || entry.fills.isEmpty() || hooks.trackReleased(entry.track).peek() !== undefined) break;
@@ -3193,9 +3216,44 @@ export class Subscriber {
 	// key, such as a lost datagram, still waits out the grace. Streams whose
 	// headers arrived keep reading until their own FIN or reset, or, with a grace, until they go
 	// quiet for it: a browser can lose a stream's reset.
+	//
+	// A lite-07 tail that forgot runs it still owes can never settle, so it throws
+	// {@link StreamCode.Unroutable} instead.
 	async #settleTail(entry: SubscribeEntry): Promise<void> {
 		const { tail, track } = entry;
-		await tail.drain(() => this.#covered(entry), hooks.trackReleased(track));
+		await tail.drain(() => this.#covered(entry) || this.#lost(entry), hooks.trackReleased(track));
+		if (this.#lost(entry)) {
+			throw new StreamError(StreamCode.Unroutable, { message: "subscription tail forgot runs it still owes" });
+		}
+	}
+
+	// Whether a lite-07 tail lost the proof for what it is owed (see `Tail.lost`).
+	#lost(entry: SubscribeEntry): boolean {
+		const owed = hasRanges(this.version) ? this.#owed(entry) : undefined;
+		return owed !== undefined && entry.tail.lost(owed);
+	}
+
+	// The groups a lite-07 subscription the publisher ended is owed, or undefined while nothing
+	// says yet. Lite-07 answers each range with its own SUBSCRIBE_START, even once the track ended,
+	// unless nothing was asked below the end. Each range the publisher holds is then owed from the
+	// start its SUBSCRIBE_START named, which accounts for a skipped prefix and resolves a live join
+	// or a time start; one whose SUBSCRIBE_START is still on its way owes what nothing says yet.
+	#owed(entry: SubscribeEntry): { start: bigint; end: bigint }[] | undefined {
+		if (entry.end === undefined) return undefined;
+		const held = wireHeld(hooks.requested(entry.track).peek() ?? {});
+		const ranges = placedAsTimes(held.ranges, held.placed);
+		const end = min(entry.end, wireSpan(ranges).end ?? entry.end);
+		if (entry.start === undefined) return end > (rangesStart(ranges) ?? 0n) ? undefined : [];
+		const owed: track.Range[] = [];
+		for (const [id, range] of entry.live.entries()) {
+			if (!entry.starts.has(id)) return undefined;
+			const at = entry.starts.get(id);
+			if (at === undefined) continue;
+			const model = requestedRange(range);
+			owed.push({ ...model, start: at });
+		}
+		// Each starts at the group its publisher reported starting it at.
+		return new Window(owed, entry.track.largest()?.group, AT_KEYS).runs(0n, end);
 	}
 
 	// Whether the groups received and dropped account for every group the demand is owed once
@@ -3207,23 +3265,8 @@ export class Subscriber {
 		const ranges = placedAsTimes(held.ranges, held.placed);
 		const end = min(entry.end, wireSpan(ranges).end ?? entry.end);
 		const floor = rangesStart(ranges);
-		// Lite-07 answers each range with its own SUBSCRIBE_START, even once the track ended, unless
-		// nothing was asked below the end. Each range the publisher holds is then owed from the start
-		// its SUBSCRIBE_START named, which accounts for a skipped prefix and resolves a live join or a
-		// time start; one whose SUBSCRIBE_START is still on its way owes what nothing says yet.
 		if (hasRanges(this.version)) {
-			if (entry.start === undefined) return !(end > (floor ?? 0n));
-			const owed: track.Range[] = [];
-			for (const [id, range] of entry.live.entries()) {
-				if (!entry.starts.has(id)) return false;
-				const at = entry.starts.get(id);
-				if (at === undefined) continue;
-				const model = requestedRange(range);
-				owed.push({ ...model, start: at });
-			}
-			// Each starts at the group its publisher reported starting it at.
-			const window = new Window(owed, entry.track.largest()?.group, AT_KEYS);
-			return window.runs(0n, end).every((run) => entry.tail.covers(run.start, run.end));
+			return this.#owed(entry)?.every((run) => entry.tail.covers(run.start, run.end)) ?? false;
 		}
 		// Without SUBSCRIBE_START the publisher served no group at all. Otherwise each group is owed
 		// from the floor the demand last asked for, or where SUBSCRIBE_START resolved a live-edge one,

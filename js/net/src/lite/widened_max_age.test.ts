@@ -5,7 +5,6 @@ import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
-import { hooks } from "../internal.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -39,12 +38,12 @@ for (const [version, alpn] of [
 		const origin = new OriginProducer();
 		const publication = origin.route(Path.from("room"));
 		const broadcast = publication.broadcast;
-		const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-		// One group per second, so a budget picks how far back a reader reaches.
+		const producer = defined(broadcast.createTrack("video", { timescale: Timescale.SECOND, maxAge: null }));
+		// One group per second, keyed by its frame 0, so a budget picks how far back a reader reaches.
 		for (let key = 0; key < 10; key++) {
-			const group = hooks.appendNext(producer);
-			group.writeFrame({ payload: new Uint8Array([key]), timestamp: Timestamp.fromMillis(key * 1000) });
-			group.finish();
+			producer
+				.appendGroup({ payload: new Uint8Array([key]), timestamp: new Timestamp(key, Timescale.SECOND) })
+				.finish();
 		}
 
 		const [client, server] = await Promise.all([

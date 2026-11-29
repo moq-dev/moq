@@ -9583,6 +9583,48 @@ mod serve_group_test {
 		}
 	}
 
+	/// A relayed lite-05/06 copy may hold a timestamp below its predecessor (a B-frame), which
+	/// lite-07's unsigned deltas can't carry: that frame goes out at its predecessor's timestamp,
+	/// and the copy keeps its own. Mirrors the JS
+	/// `lite-07 raises a decreasing timestamp to the frame before`.
+	#[kio::test]
+	async fn lite07_raises_a_decreasing_timestamp_to_the_frame_before() {
+		let log = Log::default();
+		let subscription = lite07_subscription(SinkSession::new(log.clone()));
+		let track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
+		for at in [0, 40, 20] {
+			group
+				.write_frame(Timestamp::from_millis(at).unwrap(), b"x".as_slice())
+				.unwrap();
+		}
+		group.finish_at(50).unwrap();
+		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+		let consumer = track.consume().peek_group(0).unwrap();
+		subscription.serve_group(0, 0, handle, consumer.clone()).await.unwrap();
+
+		let (bytes, fin) = first_stream(&log);
+		assert!(fin);
+		// Frame 0 with no delta, then 40 and a raised 0, then GROUP_END 10 past the highest.
+		let frames: &[u8] = &[2, b'x', 2, 40, b'x', 2, 0, b'x', 0, 10];
+		assert!(bytes.ends_with(frames), "{bytes:?}");
+		assert!(log.resets().is_empty());
+
+		let mut held = consumer;
+		let mut stamps = Vec::new();
+		while let Some(Ok(Some(frame))) = held.read_frame().now_or_never() {
+			stamps.push(frame.timestamp.value());
+		}
+		assert_eq!(stamps, [0, 40, 20], "the copy keeps the times it received");
+	}
+
 	/// A metadata subscription's Group Stream carries each frame's header alone: its plain
 	/// size plus one and its timestamp delta, with no payload, so an empty frame's 1 stays
 	/// apart from GROUP_END's 0. A compressed frame names its declared plain size and is

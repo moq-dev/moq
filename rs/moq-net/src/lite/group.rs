@@ -26,8 +26,8 @@ impl Group {
 /// from, and what GROUP_END's `End` counts from, as raw wire values.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Clock {
-	/// The previous FRAME's timestamp, or what the first counts from. On lite-07 a group's
-	/// timestamps never decrease, so this is also what GROUP_END counts from.
+	/// The previous FRAME's timestamp, or what the first counts from. On lite-07 that is the
+	/// highest so far, since a lower one rides at it, so this is also what GROUP_END counts from.
 	prev: u64,
 	/// Whether deltas are unsigned (lite-07) rather than zigzag-encoded signed values.
 	unsigned: bool,
@@ -57,24 +57,25 @@ impl Clock {
 	/// The wire `Timestamp Delta` of the next FRAME, at `timestamp`, advancing the clock: `None`
 	/// for lite-07's frame 0, which carries none.
 	///
-	/// [`Error::TimestampMismatch`] when it doesn't fit: frame 0 away from its group's start, or a
-	/// later frame below the one before on lite-07, which a group never holds (see
-	/// [`crate::group::Producer::write_frame`]); [`Error::BoundsExceeded`] outside `i64` before
-	/// lite-07.
+	/// On lite-07 a later frame below the one before rides at that one's timestamp, since deltas
+	/// are unsigned: only a lite-05/06 copy holds one (see [`crate::group::Producer::write_frame`]),
+	/// whose B-frames may decrease, and its other viewers keep the times it received.
+	///
+	/// [`Error::TimestampMismatch`] for frame 0 away from its group's start;
+	/// [`Error::BoundsExceeded`] outside `i64` before lite-07.
 	pub fn encode_delta(&mut self, timestamp: u64) -> Result<Option<u64>, crate::Error> {
-		let delta = match (self.implicit, self.unsigned) {
+		let (delta, timestamp) = match (self.implicit, self.unsigned) {
 			(true, _) if timestamp != self.prev => return Err(crate::Error::TimestampMismatch),
-			(true, _) => None,
-			(false, true) => Some(
-				timestamp
-					.checked_sub(self.prev)
-					.ok_or(crate::Error::TimestampMismatch)?,
-			),
+			(true, _) => (None, timestamp),
+			(false, true) => {
+				let timestamp = timestamp.max(self.prev);
+				(Some(timestamp - self.prev), timestamp)
+			}
 			(false, false) => {
 				let signed = (timestamp as i128 - self.prev as i128)
 					.try_into()
 					.map_err(|_| crate::Error::BoundsExceeded(BoundsExceeded))?;
-				Some(crate::coding::varint::zigzag(signed))
+				(Some(crate::coding::varint::zigzag(signed)), timestamp)
 			}
 		};
 		self.prev = timestamp;
