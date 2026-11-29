@@ -14,7 +14,8 @@ which carries the native binaries for Android (arm64-v8a, armeabi-v7a,
 x86\_64) and desktop JVM (Linux x86\_64/aarch64, macOS arm64, Windows x64).
 
 ```kotlin ignore
-// settings.gradle.kts, or `repositories` in build.gradle.kts
+// settings.gradle.kts. A build.gradle.kts with its own `repositories` block
+// overrides this list by default, so add maven.moq.dev to that block instead.
 dependencyResolutionManagement {
     repositories {
         maven("https://maven.moq.dev")

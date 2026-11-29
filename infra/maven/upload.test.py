@@ -179,10 +179,10 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(self.bucket.files["dev/moq/moq-jvm/0.5.3/moq-jvm-0.5.3.jar"], "jar")
 
     def test_a_half_uploaded_wrapper_does_not_hold_back_its_bindings(self):
-        # A wrapper-only publish uploaded the wrapper's root files, then died.
+        # A wrapper-only publish uploaded the wrapper's first variant, then died.
         wrapper = self.stage("old", "moq", "0.5.4", ["jvm"], depends="moq-ffi")
-        root = upload.discover(wrapper)["dev.moq:moq"]
-        self.bucket.put_immutable(root.dir, "dev/moq/moq/0.5.4")
+        variant = upload.discover(wrapper)["dev.moq:moq-jvm"]
+        self.bucket.put_immutable(variant.dir, "dev/moq/moq-jvm/0.5.4")
         # The next tag restages the same wrapper version with fresh signatures.
         staged = self.stage("a", "moq", "0.5.4", ["jvm"], content="rebuilt", depends="moq-ffi")
         self.stage("a", "moq-ffi", "0.4.29", ["jvm"])

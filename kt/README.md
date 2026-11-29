@@ -14,7 +14,8 @@ Both publish to the Maven repository at `https://maven.moq.dev`. Releases throug
 ## Install
 
 ```kotlin ignore
-// settings.gradle.kts
+// settings.gradle.kts. A build.gradle.kts with its own `repositories` block
+// overrides this list by default, so add maven.moq.dev to that block instead.
 dependencyResolutionManagement {
     repositories {
         maven("https://maven.moq.dev")
