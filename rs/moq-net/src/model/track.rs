@@ -3158,6 +3158,23 @@ impl TrackState {
 			.is_some_and(|live| live.behind(self.reach(key, &edge.servable), budget))
 	}
 
+	/// Whether every key in `keys`, cached or not, has [`Self::drifted`] past `budget`.
+	///
+	/// Keys between two groups the track caches or let go of share a successor, so a verdict:
+	/// each such stretch is judged by its newest key, and each group by its own, never key by
+	/// key. A group landing late restarts the clock of the keys below it, and an unstamped one
+	/// leaves their reach unbounded, so no group above them stands in for their own.
+	fn all_drifted(&self, keys: ops::Range<u64>, edge: &Edge, budget: Duration) -> bool {
+		let Some(last) = keys.end.checked_sub(1).filter(|last| *last >= keys.start) else {
+			return true;
+		};
+		let groups = (self.lookup.range(keys.clone()).map(|(&key, _)| key))
+			.chain(self.departed.range(keys.clone()).map(|(&key, _)| key));
+		std::iter::once(last)
+			.chain(groups.flat_map(|group| [group.saturating_sub(1).max(keys.start), group]))
+			.all(|key| self.drifted(key, edge, budget))
+	}
+
 	/// The edge that could convict group `key`: above it, and still holding the
 	/// servable incarnation it was resolved from. It was resolved under an earlier lock,
 	/// and failing safe (delivering) is right, since the next poll resolves a fresh edge.
@@ -12338,60 +12355,47 @@ impl Cursor {
 		self.retire_written_off();
 	}
 
-	/// Forget the gaps in `delivered` below each group past `budget` now, whether this track
-	/// holds it or not: one landing there would be written off. A group skipped as stale is
-	/// not forgotten, since a wider budget owes it again, and neither is one a widening still
-	/// owes, which a newest-first re-offer has yet to judge, nor any gap at or above `keep`.
-	/// A gap no range holds, which the budget never judged, a range added later owes again
-	/// (see [`Delivered::fold_below`]).
+	/// Forget the gaps in `delivered` below each group past the budget of `terms` now whose
+	/// every key is past it too, as its own successor judges it, whether this track holds it or
+	/// not: one landing there would be written off. A group skipped as stale is not forgotten,
+	/// since a wider budget owes it again, and neither is one a widening still owes, which a
+	/// newest-first re-offer has yet to judge, nor any gap at or above `keep`. A gap no range
+	/// holds, which the budget never judged, a range added later owes again (see
+	/// [`Delivered::fold_below`]).
 	///
-	/// One edge for every group judged, so forgetting N gaps never resolves it N times.
+	/// One edge for every gap judged, and one split for every gap forgotten.
 	fn forget_past_budget(&self, delivered: &mut Delivered, terms: FoldTerms, keep: Option<u64>) {
-		if delivered.above_gap().is_none() {
+		let (Some(_), Some(end)) = (delivered.above_gap(), delivered.end()) else {
 			return;
-		}
+		};
 		let owed = self.filter.owed.first().map(|run| *run.start());
 		let state = self.state.read();
 		let kept = (self.record.skipped.lowest().into_iter()).chain(owed).chain(keep).min();
 		let budgets = terms.budget.clamped(state.max_age_bound());
 		let edge = state.drift_edge(&self.servable);
-		let now = state.cache.pool().now_wall();
-		let judged = terms.ranges.as_ref();
-		while let Some(oldest) = delivered.above_gap() {
-			// The gap below takes this verdict only judged under a budget at least as wide as its own.
-			let budget = (budgets.runs(delivered.floor()..oldest + 1).into_iter())
+		let mut forget = None;
+		for gap in delivered.gaps(delivered.floor()..end) {
+			// Judged under a budget at least as wide as any its keys or the group above get.
+			let budget = (budgets.runs(gap.start..gap.end + 1).into_iter())
 				.map(|(_, budget)| budget)
 				.fold(Duration::ZERO, Duration::max);
-			// Either clock, as `drifted` judges a group: without a successor, neither.
-			let Some(arrival) = state.arrival(oldest, &edge.servable) else {
-				break;
-			};
-			let shared = if now.saturating_duration_since(arrival.arrived) >= budget {
-				arrival.group.start
-			} else if let Some(successor) = state.successor(oldest, &edge.servable)
-				&& let Some(live) = state.live_above(oldest, &edge)
-				&& live.behind(successor.group.timestamp(), budget)
+			// The group above must be stale too: keys stale only by the newest group's arrival
+			// stay owed, so a group landing late below it still restarts their clock for a fill
+			// to ask. Its verdict bounds none of theirs, though, so each is judged by its own.
+			let until = kept.map_or(gap.end, |kept| kept.min(gap.end));
+			if until <= gap.start
+				|| !state.drifted(gap.end, &edge, budget)
+				|| !state.all_drifted(gap.start..until, &edge, budget)
 			{
-				successor.group.start.min(live.key)
-			} else {
-				break;
-			};
-			// Nor does a group above it under a wider budget, nor any after.
-			let shared = (budgets.runs(oldest..shared).into_iter())
-				.find(|(_, wider)| *wider > budget)
-				.map_or(shared, |(run, _)| run.start);
-			// Every delivered run below this successor shares its verdict. Retire
-			// them in one split, including the highest run, rather than once per gap.
-			let last = delivered
-				.last_before(shared)
-				.expect("the oldest run is below its successor");
-			if let Some(kept) = kept
-				&& kept < last
-			{
-				delivered.fold_below(kept, judged);
 				break;
 			}
-			delivered.fold_below(last, judged);
+			forget = Some(until);
+			if until < gap.end {
+				break;
+			}
+		}
+		if let Some(forget) = forget {
+			delivered.fold_below(forget, terms.ranges.as_ref());
 		}
 	}
 
@@ -36852,6 +36856,149 @@ mod test {
 			[11],
 			"the gap below fresh group 12 remains"
 		);
+	}
+
+	/// A reader's fold judges a gap by its own successor: an empty group landing late, after
+	/// the group above it, bounds nothing below it and restarts their wall clock, so the keys
+	/// below it stay owed after the group above goes stale, as a reader that never folded
+	/// judges them.
+	#[test]
+	fn a_reader_keeps_the_gap_below_a_late_empty_group_it_handed_out() {
+		let budget = Duration::from_millis(200);
+		let producer = track_producer("test", Info::timed());
+		producer.received();
+		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+		write_group(&producer, 0);
+		assert_eq!(drain_groups(&mut subscriber), [0]);
+		write_group(&producer, 40);
+		assert_eq!(drain_groups(&mut subscriber), [40]);
+		elapse(&producer, budget / 2);
+		producer
+			.create_group(group::Info { start: 30 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		assert_eq!(drain_groups(&mut subscriber), [30]);
+		// 40 arrived a full budget ago, 30 only half of one.
+		elapse(&producer, budget / 2);
+		write_group(&producer, 300);
+		assert_eq!(drain_groups(&mut subscriber), [300]);
+		assert!(!subscriber.record().delivered.contains(29), "29 is still owed");
+		write_group(&producer, 29);
+		assert_eq!(drain_groups(&mut subscriber), [29]);
+	}
+
+	/// What a reader's budget fold writes off, over random groups landing in any order (stamped,
+	/// empty, or yet to start), groups starting, the clock moving, budgets moving, and the cache
+	/// evicting, is only what each key's own successor puts past the budget then: a reader that
+	/// folded asks for no fewer keys than one that judges each key alone.
+	#[test]
+	fn a_fold_writes_off_only_keys_stale_by_their_own_successor() {
+		use rand::{RngExt, SeedableRng};
+		const KEYS: u64 = 120;
+		let mut rng = rand::rngs::StdRng::seed_from_u64(0x666f6c64);
+		for _ in 0..200 {
+			// A max age at or under the budget writes a group off for good, and a cache shorter
+			// than the budget lets go of groups still bounding the keys below them.
+			let max_age = [None, Some(50), Some(100)][rng.random_range(0..3)].map(Duration::from_millis);
+			let expiry = Duration::from_millis([150, 400][rng.random_range(0..2)]);
+			let producer = Producer::new(
+				Arc::new(broadcast::Info {
+					pool: cache::Pool::new(cache::Config::default().with_expiry(expiry)),
+					..Default::default()
+				}),
+				"test",
+				Info::timed().with_max_age(max_age),
+			);
+			producer.received();
+			let budgets = [20, 50, 100, 250].map(Duration::from_millis);
+			let mut subscriber = producer.subscribe(Subscription::default().with_max(budgets[1]));
+			// Each key that has drifted past the reader's budget now, as it judges that key alone.
+			let stale = |subscriber: &Subscriber, key: u64| {
+				let Inner::Plain(cursor) = &subscriber.inner else {
+					unreachable!("a plain reader");
+				};
+				let Poll::Ready(Ok(drift)) = cursor.poll_drift(&cursor.servable, &kio::Waiter::noop()) else {
+					return false;
+				};
+				let (state, budget) = (cursor.state.read(), drift.budget.at(key));
+				key < state.cache_floor(budget) || state.drifted(key, &drift.edge, budget)
+			};
+			// A key the reader wrote off as stale itself stays so until a wider budget offers it
+			// again: only what a fold writes off unseen is judged here.
+			let written_off = |subscriber: &Subscriber, seen: &mut BTreeSet<u64>| {
+				for run in subscriber.record().written_off.iter() {
+					seen.extend(run.start..run.end.min(KEYS));
+				}
+			};
+			let mut seen = BTreeSet::new();
+			let mut handed = BTreeSet::new();
+			let mut landed = BTreeSet::new();
+			let mut open = Vec::new();
+			let mut log: Vec<String> = Vec::new();
+			for _ in 0..80 {
+				written_off(&subscriber, &mut seen);
+				let before: Vec<bool> = (0..KEYS)
+					.map(|key| subscriber.record().delivered.contains(key))
+					.collect();
+				match rng.random_range(0..10) {
+					0..6 => {
+						let key = rng.random_range(0..KEYS);
+						// One the cache already let go of below its window is refused.
+						if landed.insert(key)
+							&& let Ok(mut group) = producer.create_group(group::Info { start: key })
+						{
+							let form = rng.random_range(0..4);
+							log.push(format!("land {key} form {form}"));
+							match form {
+								0 => {
+									group.finish().unwrap();
+								}
+								1 => open.push(group),
+								_ => {
+									group
+										.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+										.unwrap();
+									group.finish().unwrap();
+								}
+							}
+						}
+					}
+					6 if !open.is_empty() => {
+						let mut group: group::Producer = open.swap_remove(rng.random_range(0..open.len()));
+						log.push(format!("start {}", group.start));
+						// The cache may have let it go meanwhile.
+						if rng.random_bool(0.5) {
+							let _ = group.write_frame(Timestamp::from_millis(group.start).unwrap(), &b"x"[..]);
+						}
+						let _ = group.finish();
+					}
+					6..9 => {
+						let ms = rng.random_range(1..300);
+						log.push(format!("elapse {ms}"));
+						elapse(&producer, Duration::from_millis(ms));
+					}
+					_ => {
+						let budget = budgets[rng.random_range(0..budgets.len())];
+						log.push(format!("budget {budget:?}"));
+						subscriber.update(Subscription::default().with_max(budget)).unwrap();
+					}
+				}
+				let drained = drain_groups(&mut subscriber);
+				log.push(format!("  drained={drained:?}"));
+				handed.extend(drained);
+				written_off(&subscriber, &mut seen);
+				for key in 0..KEYS {
+					if !before[key as usize]
+						&& subscriber.record().delivered.contains(key)
+						&& !handed.contains(&key)
+						&& !seen.contains(&key)
+					{
+						assert!(stale(&subscriber, key), "the fold wrote off fresh key {key}: {log:#?}");
+					}
+				}
+			}
+		}
 	}
 
 	/// An untimed sparse feed whose groups all arrive within the budget keeps every gap

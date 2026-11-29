@@ -223,19 +223,13 @@ impl Delivered {
 		self.runs.insert(0, last);
 	}
 
-	/// The lowest key handed out above a gap: once it is past the reader's budget,
-	/// so is the gap, since a timed track refuses a group whose start rewinds.
+	/// The lowest key handed out above a gap.
 	pub fn above_gap(&self) -> Option<u64> {
 		let mut runs = self.runs.keys();
 		match runs.next()? {
 			0 => runs.next().copied(),
 			first => Some(*first),
 		}
-	}
-
-	/// The last run starting below `key`.
-	pub fn last_before(&self, key: u64) -> Option<u64> {
-		self.runs.range(..key).next_back().map(|(start, _)| *start)
 	}
 
 	/// One past the last key of the run holding `key`, if it was handed out.
@@ -368,11 +362,6 @@ mod test {
 			delivered.insert(key);
 		}
 		assert_eq!(delivered.above_gap(), Some(3));
-		assert_eq!(delivered.last_before(0), None);
-		assert_eq!(delivered.last_before(3), None);
-		assert_eq!(delivered.last_before(5), Some(3));
-		assert_eq!(delivered.last_before(9), Some(5));
-		assert_eq!(delivered.last_before(13), Some(12));
 		delivered.forget_below(0);
 		assert_eq!(delivered.runs(), 4);
 

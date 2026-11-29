@@ -4182,52 +4182,74 @@ export class Subscriber {
 		this.#stoppedReading(passed, floor);
 	}
 
-	// Forget the gaps in `delivered` below each group past the budget of `terms` now, whether this
-	// track holds it or not: one landing there would be written off. A group skipped as stale is
-	// not forgotten, since a wider budget offers it again, and neither is one still buffered unread:
-	// it may have arrived after a newer one, so its own successor may be fresh. A gap no range of
-	// `terms` holds, which the budget never judged, a range added later owes again (see
-	// `Delivered.foldBelow`). Mirrors the Rust `Cursor::forget_past_budget` keeping what the
-	// arrivals still owe. No gap at or above `keep` is forgotten either.
+	// Forget the gaps in `delivered` below each group past the budget of `terms` now whose every key
+	// is past it too, as its own successor judges it, whether this track holds it or not: one landing
+	// there would be written off. A group skipped as stale is not forgotten, since a wider budget
+	// offers it again, and neither is one still buffered unread: it may have arrived after a newer
+	// one, so its own successor may be fresh. A gap no range of `terms` holds, which the budget never
+	// judged, a range added later owes again (see `Delivered.foldBelow`). Mirrors the Rust
+	// `Cursor::forget_past_budget` keeping what the arrivals still owe. No gap at or above `keep` is
+	// forgotten either.
 	#forgetPastBudget(delivered: Delivered, terms = this.#foldTerms(), keep?: bigint): void {
-		if (delivered.aboveGap() === undefined) return;
-		// One edge for every group judged, so forgetting N gaps never resolves it N times.
+		const end = delivered.end();
+		if (delivered.aboveGap() === undefined || end === undefined) return;
+		// One edge for every gap judged, and one split for every gap forgotten.
 		const own = this.#drift();
 		const drift = { ...own, budget: terms.budget.clamped(own.bound) };
-		// Found once a gap is stale, so a hand-out that forgets nothing never scans #skipped. A
-		// skip whose group left the cache can never be offered again, so it is forgotten here
-		// rather than holding the gaps above it forever.
-		let skipped: bigint | undefined;
+		// Found once a gap's group above is stale, so a hand-out that forgets nothing never scans
+		// #skipped. A skip whose group left the cache can never be offered again, so it is forgotten
+		// here rather than holding the gaps above it forever.
+		let kept: bigint | undefined;
 		let scanned = false;
-		let forgot: bigint | undefined;
-		for (let oldest = delivered.aboveGap(); oldest !== undefined; oldest = delivered.aboveGap()) {
-			// The gap below takes this verdict only judged under a budget at least as wide as its own.
-			let widest = drift.budget.at(oldest);
-			for (const gap of delivered.gaps(0n, oldest)) {
-				for (const [, budget] of drift.budget.runs(gap.start, gap.end)) widest = Math.max(widest, budget);
-			}
-			if (!this.#staleAt(oldest, { ...drift, budget: Budget.uniform(widest) })) break;
+		let forget: bigint | undefined;
+		for (const gap of delivered.gaps(delivered.runEnd(0n) ?? 0n, end)) {
+			// Judged under a budget at least as wide as any its keys or the group above get.
+			let widest = 0;
+			for (const [, budget] of drift.budget.runs(gap.start, gap.end + 1n)) widest = Math.max(widest, budget);
+			const judged = { ...drift, budget: Budget.uniform(widest) };
+			// The group above must be stale too: keys stale only by the newest group's arrival stay
+			// owed, so a group landing late below it still restarts their clock for a fill to ask. Its
+			// verdict bounds none of theirs, though, so each is judged by its own.
+			if (!this.#staleAt(gap.end, judged)) break;
 			if (!scanned) {
 				scanned = true;
 				const producer = this.#state.producer;
 				for (const key of this.#skipped.keys()) {
 					if (producer && !cachedHolds(producer, key)) this.#skipped.delete(key);
-					else skipped = min(skipped ?? key, key);
+					else kept = min(kept ?? key, key);
 				}
 				const owed = this.#lowestBuffered(delivered);
-				if (owed !== undefined) skipped = min(skipped ?? owed, owed);
-				if (keep !== undefined) skipped = min(skipped ?? keep, keep);
+				if (owed !== undefined) kept = min(kept ?? owed, owed);
+				if (keep !== undefined) kept = min(kept ?? keep, keep);
 			}
-			if (skipped !== undefined && skipped < oldest) {
-				delivered.foldBelow(skipped, terms.ranges);
-				forgot = skipped;
-				break;
-			}
-			delivered.foldBelow(oldest, terms.ranges);
-			forgot = oldest;
+			const until = kept === undefined ? gap.end : min(kept, gap.end);
+			if (until <= gap.start || !this.#allStale(gap.start, until, judged)) break;
+			forget = until;
+			if (until < gap.end) break;
 		}
+		if (forget === undefined) return;
+		delivered.foldBelow(forget, terms.ranges);
 		// A buffered group in a gap forgotten here is never handed out.
-		if (forgot !== undefined && delivered === this.#delivered) this.#judge(0n, forgot);
+		if (delivered === this.#delivered) this.#judge(0n, forget);
+	}
+
+	// Whether every key in `[start, end)`, cached or not, is stale under `drift`. Keys between two
+	// groups the track caches or let go of share a successor, so a verdict: each such stretch is
+	// judged by its newest key, and each group by its own, never key by key. A group landing late
+	// restarts the clock of the keys below it, and an unstamped one leaves their reach unbounded, so
+	// no group above them stands in for their own. Mirrors the Rust `TrackState::all_drifted`.
+	#allStale(start: bigint, end: bigint, drift: Drift): boolean {
+		if (start >= end) return true;
+		if (!this.#staleAt(end - 1n, drift)) return false;
+		const producer = this.#state.producer;
+		for (const groups of [this.#state.timeline, producer ? departedOf(producer) : []]) {
+			for (let i = timelineIndex(groups, start); i < groups.length && groups[i].start < end; i++) {
+				const group = groups[i].start;
+				if (group > start && !this.#staleAt(group - 1n, drift)) return false;
+				if (!this.#staleAt(group, drift)) return false;
+			}
+		}
+		return true;
 	}
 
 	// The lowest group buffered unread within this reader's range and window, not in `delivered`. With
