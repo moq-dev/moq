@@ -45,7 +45,7 @@ impl Live {
 		} else {
 			crate::container::Kind::Audio
 		};
-		let format = crate::catalog::hang::Container::Legacy(kind);
+		let format = crate::catalog::hang::Container::legacy(kind);
 		Self {
 			track: crate::container::Producer::new(track, format),
 			catalog,
@@ -69,7 +69,7 @@ impl Live {
 		insert(&mut self.catalog, track.name().to_string());
 		crate::container::Producer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		)
 	}
 
@@ -192,7 +192,7 @@ impl Moving {
 		let track = |broadcast: &mut moq_net::broadcast::Producer, name: &str| {
 			let info = hang::container::track_info(hang::catalog::PRIORITY.video);
 			let track = broadcast.create_track(name, info).unwrap();
-			let wire = crate::catalog::hang::Container::Legacy(crate::container::Kind::Video);
+			let wire = crate::catalog::hang::Container::legacy(crate::container::Kind::Video);
 			crate::container::Producer::new(track, wire)
 		};
 		let mut moving = Self {
@@ -253,6 +253,7 @@ pub(crate) fn marked_frame(index: u64, mark: u8) -> crate::container::Frame {
 	payload.extend_from_slice(&nal);
 	crate::container::Frame {
 		timestamp: Timestamp::from_micros(index * 1_000_000 / 30).unwrap(),
+		decode: None,
 		payload: payload.freeze(),
 		keyframe,
 		duration: None,
@@ -285,6 +286,7 @@ pub(crate) fn video_frame(timestamp_us: u64, keyframe: bool) -> crate::container
 	}
 	crate::container::Frame {
 		timestamp: Timestamp::from_micros(timestamp_us).unwrap(),
+		decode: None,
 		payload: payload.freeze(),
 		keyframe,
 		duration: None,
@@ -295,6 +297,7 @@ pub(crate) fn video_frame(timestamp_us: u64, keyframe: bool) -> crate::container
 pub(crate) fn raw_frame(timestamp_us: u64, payload: &'static [u8], keyframe: bool) -> crate::container::Frame {
 	crate::container::Frame {
 		timestamp: Timestamp::from_micros(timestamp_us).unwrap(),
+		decode: None,
 		payload: Bytes::from_static(payload),
 		keyframe,
 		duration: None,
@@ -356,7 +359,7 @@ impl Clocks {
 		let mut clocks = Vec::new();
 		while let std::task::Poll::Ready(catalog) = self.0.poll_next(&waiter) {
 			let Some(catalog) = catalog.unwrap() else { break };
-			clocks.push(catalog.sync.clock);
+			clocks.push(catalog.value.sync.clock);
 		}
 		clocks
 	}
@@ -633,10 +636,9 @@ impl std::task::Wake for Woken {
 /// sequence, not their time, so a join placed by time alone would land on the newest. Oldest
 /// first, as the tests read them back.
 pub(crate) fn within(max: std::time::Duration) -> moq_net::track::Subscription {
-	moq_net::track::Subscription::default()
-		.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
-			min: None,
-			max: Some(max),
-		})])
-		.with_order(moq_net::track::Order::Ascending)
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		min: None,
+		max: Some(max),
+	})
+	.with_order(moq_net::track::Order::Ascending)])
 }

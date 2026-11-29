@@ -843,7 +843,7 @@ mod test {
 				.await
 				.unwrap();
 
-		let catalog = consumer.next().await.unwrap().expect("catalog published");
+		let catalog = consumer.next().await.unwrap().expect("catalog published").value;
 		assert_eq!(
 			catalog.ext.mpegts, expected,
 			"the mpegts section survives the MSF track"

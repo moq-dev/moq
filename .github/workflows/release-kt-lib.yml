@@ -15,11 +15,13 @@ name: Release Kotlin lib
 # because JNA is compileOnly.
 #
 # Those bindings come from this checkout, so a push is deferred while rs/moq-ffi
-# has changes since its release tag: the wrapper could call FFI API that no
-# published moq-ffi has. The FFI coordinator (release-shared-ffi.yml) calls
-# this workflow after its Kotlin publisher succeeds, then publishes from that
-# tag's commit. The call runs as the tag, which the `publish` Environment
-# admits, rather than as `main` under workflow_run.
+# has changes since its release tag, or while that tag's moq-ffi is not on
+# Maven Central: the wrapper could call FFI API that no published moq-ffi has.
+# Kotlin publishes once a month (release-kt.yml): release-kt-ffi.yml calls this
+# right after it publishes a tag's bindings, or finds them published, and it
+# publishes the wrapper from that tag's commit. A deferred bump ships with the
+# first monthly tag that carries it, or sooner by dispatching this on
+# `release` once its bindings are on Maven Central.
 
 on:
   push:
@@ -37,8 +39,9 @@ on:
   # dispatch on `release` publishes.
   workflow_dispatch:
   # A called run inherits its caller's event, which can be a dispatch on
-  # `release`, so the caller says it is a dry-run rather than the event. The
-  # FFI coordinator's call on a `moq-ffi-v*` tag is the only non-dry call.
+  # `release`, so the caller says it is a dry-run rather than the event.
+  # release-kt-ffi.yml's call after it publishes on a `moq-ffi-v*` tag is the
+  # only non-dry call.
   workflow_call:
     inputs:
       dry-run:
@@ -86,8 +89,8 @@ jobs:
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      # On an FFI tag the coordinator calls this only after its Kotlin
-      # publisher succeeded, so the tag is published. PRs run it too, so the
+      # On an FFI tag release-kt-ffi.yml calls this only after its publish
+      # step succeeded, so the tag is published. PRs run it too, so the
       # dry-run shows whether merging would publish.
       - name: Check for unreleased FFI changes
         id: ffi-diff
@@ -137,8 +140,8 @@ jobs:
     name: Publish wrapper
     needs: [check-version]
     # PRs and nightly always run (dry-run). Pushes publish only when the version
-    # is new, as does the FFI coordinator's non-dry call under any event it
-    # inherits, such as a Nightly dispatched on a `moq-ffi-v*` tag. toJSON tells
+    # is new, as does release-kt-ffi.yml's non-dry call under the dispatch it
+    # inherits on a `moq-ffi-v*` tag. toJSON tells
     # that call's `false` from a direct dispatch's null, which `== false`
     # equates: a direct dispatch publishes only on `release`, whose
     # check-version verifies the bindings rather than trusting a tag.

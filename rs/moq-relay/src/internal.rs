@@ -244,8 +244,8 @@ impl Internal {
 	/// Attach the relay cluster used to serve the `/nodes` topology snapshot and
 	/// the refused-session counts at `/metrics`.
 	pub fn with_cluster(mut self, cluster: &crate::cluster::Cluster) -> Self {
-		self.nodes = Some(cluster.nodes.clone());
-		self.refusals = Some(cluster.refusals.clone());
+		self.nodes = Some(cluster.shared.nodes.clone());
+		self.refusals = Some(cluster.shared.refusals.clone());
 		self
 	}
 
@@ -1649,7 +1649,7 @@ mod tests {
 	/// and forking both the socket options and the disabled-listener contract.
 	#[tokio::test]
 	async fn serve_hosts_merged_routes_alongside_the_defaults() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		let listen = Some("127.0.0.1:0".parse().unwrap());
 		let internal = Internal::new(Config { listen }, moq_net::stats::Registry::disabled())
 			.bind()

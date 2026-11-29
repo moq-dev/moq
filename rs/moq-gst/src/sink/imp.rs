@@ -761,8 +761,9 @@ impl MoqSink {
 			if lifecycle.media.is_failed() {
 				return Ok(gst::FlowSuccess::Ok);
 			}
-			let outcome = lifecycle.media.place_wall(&buffer, sample).and_then(|()| {
-				let pts = lifecycle.media.timeline_pts(&buffer)?;
+			// Once per buffer: an Opus packet's advances the pre-skip it clips.
+			let outcome = lifecycle.media.timeline_pts(&buffer).and_then(|pts| {
+				lifecycle.media.place_wall(&buffer, pts, sample)?;
 				lifecycle
 					.media
 					.push_buffer(data, pts, duration, current_running_time)
@@ -1386,7 +1387,7 @@ mod tests {
 				.wall
 				.place(
 					&gst::Buffer::new(),
-					Duration::ZERO,
+					gst::Signed::Positive(gst::ClockTime::ZERO),
 					super::super::wall::Sample {
 						running: Some(gst::ClockTime::ZERO),
 						wall: kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(1_735_689_600),
@@ -1488,7 +1489,9 @@ mod tests {
 		catalog: &mut moq_mux::catalog::Consumer,
 	) -> std::task::Poll<moq_mux::Result<Option<moq_mux::catalog::hang::Catalog>>> {
 		use moq_mux::catalog::Stream;
-		catalog.poll_next(&kio::Waiter::noop())
+		catalog
+			.poll_next(&kio::Waiter::noop())
+			.map_ok(|next| next.map(|timed| timed.value))
 	}
 
 	#[test]
@@ -1518,7 +1521,7 @@ mod tests {
 		assert_eq!(
 			first.sync.clock.unwrap().wall.as_micros().unwrap(),
 			(kio::clock::Wall::UNIX_EPOCH + std::time::Duration::from_secs(1_735_689_600))
-				.saturating_duration_since(kio::clock::Wall::MOQ_EPOCH)
+				.saturating_duration_since(moq_net::time::EPOCH)
 				.as_micros(),
 		);
 	}
@@ -1561,7 +1564,7 @@ mod tests {
 			assert_eq!(
 				clock.wall.as_micros().unwrap(),
 				(kio::clock::Wall::UNIX_EPOCH + std::time::Duration::from_secs(zero))
-					.saturating_duration_since(kio::clock::Wall::MOQ_EPOCH)
+					.saturating_duration_since(moq_net::time::EPOCH)
 					.as_micros()
 			);
 			for (name, kind, expected) in [
@@ -1570,7 +1573,7 @@ mod tests {
 			] {
 				let subscriber = futures::executor::block_on(broadcast.track(name).unwrap().subscribe(None)).unwrap();
 				let mut consumer =
-					moq_mux::container::Consumer::new(subscriber, moq_mux::catalog::hang::Container::Legacy(kind));
+					moq_mux::container::Consumer::new(subscriber, moq_mux::catalog::hang::Container::legacy(kind));
 				let std::task::Poll::Ready(Ok(Some(read))) = consumer.poll_read(&kio::Waiter::noop()) else {
 					panic!("published media frame")
 				};
@@ -2611,7 +2614,7 @@ mod tests {
 			"cache-expiry",
 			"connect-tls-insecure",
 			"quic-idle-timeout",
-			"quic-keep-alive",
+			"quic-ping-interval",
 			"quic-keylog",
 		] {
 			assert!(
@@ -2619,7 +2622,7 @@ mod tests {
 				"{name} does not declare MUTABLE_READY"
 			);
 		}
-		for (name, value) in [("quic-idle-timeout", 10_000), ("quic-keep-alive", 0)] {
+		for (name, value) in [("quic-idle-timeout", 10_000), ("quic-ping-interval", 0)] {
 			assert_eq!(spec(&sink, name).value_type(), u64::static_type());
 			assert_eq!(sink.property::<u64>(name), value);
 		}
@@ -2660,22 +2663,22 @@ mod tests {
 		sink.set_property("url", "https://relay.example.com/anon");
 		sink.set_property("broadcast", "test");
 		sink.set_property("quic-idle-timeout", 15_000u64);
-		sink.set_property("quic-keep-alive", 3_000u64);
+		sink.set_property("quic-ping-interval", 3_000u64);
 
 		let resolved = ResolvedSettings::try_from(sink.imp().settings.lock().unwrap().clone()).unwrap();
 		let quic = super::super::session::quic_config(&resolved).resolve();
 		assert_eq!(quic.idle_timeout, Some(Duration::from_secs(15)));
-		assert_eq!(quic.keep_alive, Some(Duration::from_secs(3)));
+		assert_eq!(quic.ping_interval, Some(Duration::from_secs(3)));
 		assert!(!sink.property::<bool>("quic-keylog"));
 		assert!(quic.keylog.is_none());
 
-		sink.set_property("quic-keep-alive", 0u64);
+		sink.set_property("quic-ping-interval", 0u64);
 		sink.set_property("quic-idle-timeout", 0u64);
 		sink.set_property("quic-keylog", true);
 		let resolved = ResolvedSettings::try_from(sink.imp().settings.lock().unwrap().clone()).unwrap();
 		let quic = super::super::session::quic_config(&resolved).resolve();
 		assert_eq!(quic.idle_timeout, None);
-		assert_eq!(quic.keep_alive, None);
+		assert_eq!(quic.ping_interval, None);
 		assert!(quic.keylog.is_some());
 	}
 
@@ -2741,14 +2744,14 @@ mod tests {
 		sink.set_property("url", "https://127.0.0.1:1");
 		sink.set_property("broadcast", "before");
 		sink.set_property("quic-idle-timeout", 15_000u64);
-		sink.set_property("quic-keep-alive", 3_000u64);
+		sink.set_property("quic-ping-interval", 3_000u64);
 		sink.set_property("cache-expiry", 3_000u64);
 		assert_eq!(sink.property::<String>("broadcast"), "before");
 
 		sink.set_state(gst::State::Paused).unwrap();
 		sink.set_property("broadcast", "after");
 		sink.set_property("quic-idle-timeout", 20_000u64);
-		sink.set_property("quic-keep-alive", 4_000u64);
+		sink.set_property("quic-ping-interval", 4_000u64);
 		sink.set_property("cache-expiry", 4_000u64);
 		assert_eq!(
 			sink.property::<String>("broadcast"),
@@ -2756,18 +2759,18 @@ mod tests {
 			"a write above READY must not be stored: it would read back without taking effect"
 		);
 		assert_eq!(sink.property::<u64>("quic-idle-timeout"), 15_000);
-		assert_eq!(sink.property::<u64>("quic-keep-alive"), 3_000);
+		assert_eq!(sink.property::<u64>("quic-ping-interval"), 3_000);
 		assert_eq!(sink.property::<u64>("cache-expiry"), 3_000);
 
 		// MUTABLE_READY means configurable on every run, not just before the first.
 		sink.set_state(gst::State::Ready).unwrap();
 		sink.set_property("broadcast", "after");
 		sink.set_property("quic-idle-timeout", 20_000u64);
-		sink.set_property("quic-keep-alive", 4_000u64);
+		sink.set_property("quic-ping-interval", 4_000u64);
 		sink.set_property("cache-expiry", 4_000u64);
 		assert_eq!(sink.property::<String>("broadcast"), "after");
 		assert_eq!(sink.property::<u64>("quic-idle-timeout"), 20_000);
-		assert_eq!(sink.property::<u64>("quic-keep-alive"), 4_000);
+		assert_eq!(sink.property::<u64>("quic-ping-interval"), 4_000);
 		assert_eq!(sink.property::<u64>("cache-expiry"), 4_000);
 		sink.set_state(gst::State::Null).unwrap();
 	}

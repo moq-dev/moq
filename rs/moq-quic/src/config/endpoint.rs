@@ -53,12 +53,16 @@ pub struct Config {
 	/// desired.
 	pub grease_quic_bit: bool,
 
-	/// Minimum interval between outgoing stateless reset packets, or `None` for the default
+	/// Minimum interval between outgoing stateless reset packets to one source address, or `None`
+	/// for the default
+	///
+	/// Sources share a fixed table of slots, so a flood from enough spoofed addresses still
+	/// silences everyone, though one address silences only the few that share its slot.
 	///
 	/// Defaults to 20ms, or 1ms with a [`reset_secret`](Self::reset_secret), since a restart
-	/// leaves every peer waiting on a reset at once: 1000 a second resets 2,000 connections in 2s,
-	/// where 20ms takes 40s. A reset is always smaller than the packet that drew it, so this never
-	/// amplifies.
+	/// leaves every peer waiting on a reset at once, and peers sharing one address slot (e.g. behind
+	/// a NAT) wait on each other: 1ms resets 2,000 connections behind one address in 2s, where 20ms
+	/// takes 40s. A reset is always smaller than the packet that drew it, so this never amplifies.
 	///
 	/// Limits the impact of attacks which flood an endpoint with garbage packets, e.g.
 	/// [ISAKMP/IKE amplification]. Larger values provide a stronger defense, but may delay
@@ -119,16 +123,18 @@ impl Config {
 		use crate::cid_generator::HashedConnectionIdGenerator;
 
 		self.validate()?;
-		moq_crypto::cpu::check()?;
 
 		let (reset_key, cid_key, min_reset_interval): (Arc<dyn HmacKey>, _, _) = match &self.reset_secret {
 			Some(secret) => {
-				let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[]).extract(secret);
-				let reset_key = prk.expand(&[b"moq-quic reset key"], &hmac::HMAC_SHA256);
+				let prk = hkdf::Salt::new(&hkdf::HKDF_SHA256, &[])
+					.extract(secret)
+					.expect("rind's HKDF never fails");
+				let reset_key = prk
+					.expand(&[b"moq-quic reset key"], &hmac::HMAC_SHA256)
+					.expect("rind's HKDF never fails");
 
 				let mut cid_key = [0; 8];
-				prk.expand(&[b"moq-quic cid key"], cid_key.len())
-					.fill(&mut cid_key)
+				prk.fill(&[b"moq-quic cid key"], &mut cid_key)
 					.expect("8 bytes fit HKDF-SHA256");
 				(
 					Arc::new(hmac::Key::from(reset_key)),
