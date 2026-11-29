@@ -56,13 +56,18 @@ nothing, so a driver that ends early while something still holds the connection
 exactly that state. A probe reproduced it on `main`: a server holds the
 `Connecting` from `incoming.accept()`, poisons it so its driver panics, and
 `server.close(..)` never returns; a driver that keeps running always drains
-within 3 PTO through its close timer, and a send error does not end one early.
+within 3 PTO through its close timer, and a failed send does not end one early
+(`Slot::poll_send` swallows all but an unreachable peer's, which moq-quic
+handles; only an error from the socket's writability poll would).
 Whether kixel's hang was a driver panic (it logs `moq_tokio::panic` "owned task
 panicked") or another early exit is not yet known.
 
 So start at `server.close()`: make a connection whose driver ends, for any
-reason, count as drained to its endpoint, and rule that in or out as the cause
-of the mesh replay's `hung` relays before looking at the later steps.
+reason, count as drained to its endpoint exactly once (`State::drop` still sends
+its own Drained, and moq-quic's endpoint reuses a freed `ConnectionHandle`, so a
+second Drained would remove the connection that took it), and rule that in or
+out as the cause of the mesh replay's `hung` relays before looking at the later
+steps.
 Decided 2026-11-29 (maintainer, kixel's `/quest-run`): ✅ fold kixel's hang into
 this quest (rejected: a separate quest for `Server::close()`), since both are a
 step of `Relay::run`'s shutdown that never ends; and ✅ no GitHub issue, since
