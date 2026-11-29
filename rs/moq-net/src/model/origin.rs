@@ -10605,7 +10605,11 @@ mod tests {
 				.unwrap();
 			let subscriber = track.subscribe(None);
 			let consumer = track.consume();
-			track.create_group(crate::group::Info { start: 0 }).unwrap().finish().unwrap();
+			track
+				.create_group(crate::group::Info { start: 0 })
+				.unwrap()
+				.finish()
+				.unwrap();
 			track.finish_at(crate::track::Position::group(3)).unwrap();
 			let subscriber = wanted.then_some(subscriber);
 
