@@ -695,9 +695,9 @@ async fn markers_wait_for_the_listing_to_end() {
 	broadcast.close();
 	finished(task).await;
 	assert_eq!(end(&store, "video").await, Some(End::Finish(At { group: 1, frame: 2 })));
-	// An error end is recorded, and the broadcast still completes.
+	// An error end is recorded, but only finished content completes the broadcast.
 	assert_eq!(end(&store, "audio").await, Some(End::Error(64 + 7)));
-	assert!(complete(&store).await);
+	assert!(!complete(&store).await);
 }
 
 /// A track that ends with an error records that error, though every group below the end stays.
@@ -849,6 +849,53 @@ async fn a_stopped_producer_writes_no_marker() {
 	assert_eq!(objects(&store, "video", true).await.len(), 1);
 	assert_eq!(end(&store, "video").await, None);
 	assert!(!complete(&store).await);
+}
+
+/// A publisher going offline without finishing its tracks leaves the archive growing, so the
+/// same broadcast recorded again once it returns continues it, and finishing completes it.
+#[tokio::test(start_paused = true)]
+async fn an_offline_broadcast_stays_open_and_a_restart_continues_it() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	let task = spawn(&store, &broadcast, config().with_flush(SECOND));
+	subscribed(&video).await;
+	group(&video, 0, &[(0, "a")]);
+	settle().await;
+	sleep(SECOND).await;
+	broadcast.close();
+	drop(video);
+	finished(task).await;
+	assert!(matches!(end(&store, "video").await, Some(End::Error(_))));
+	assert!(!complete(&store).await);
+
+	let broadcast = broadcast::Info::new().produce();
+	let video = broadcast.create_track("video", timed()).unwrap();
+	group(&video, 1, &[(1000, "b")]);
+	let task = spawn(&store, &broadcast, config().with_flush(SECOND));
+	settle().await;
+	sleep(SECOND).await;
+	let _video = video.finish().unwrap();
+	broadcast.close();
+	finished(task).await;
+	let stored = objects(&store, "video", true).await;
+	assert_eq!(stored.keys().cloned().collect::<Vec<_>>(), [key(0, 0), key(1, 0)]);
+	// The last run's end replaces the stored one.
+	assert_eq!(end(&store, "video").await, Some(End::Finish(At { group: 2, frame: 0 })));
+	assert!(complete(&store).await);
+}
+
+/// A broadcast that goes offline before listing any track finished nothing, so it leaves no
+/// `.end` that would stop its return from being recorded.
+#[tokio::test(start_paused = true)]
+async fn a_broadcast_without_tracks_stays_open() {
+	let store = store();
+	let broadcast = broadcast::Info::new().produce();
+	let task = spawn(&store, &broadcast, config());
+	settle().await;
+	broadcast.close();
+	finished(task).await;
+	assert!(keys(&store).await.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

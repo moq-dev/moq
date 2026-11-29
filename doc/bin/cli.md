@@ -395,8 +395,9 @@ track, the catalog included, with its original groups, frames, timescale, and
 priority. Each track is live from its newest stored group and serves older
 groups from the store on request, with no max age, so the whole recording stays
 reachable. A recording still being made is followed, checked every `--refresh`
-(default 1 s), until `export archive` marks it complete; one whose export
-stopped early stays live. It refuses a prefix with no recording, or with keys
+(default 1 s), until `export archive` marks it complete once every track
+finished; one whose export stopped early, or whose publisher went offline
+without finishing its tracks, stays live. It refuses a prefix with no recording, or with keys
 `export archive` does not write.
 
 Broadcast path segments are percent-encoded as one key segment each. When passing a stored

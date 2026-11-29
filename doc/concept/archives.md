@@ -55,7 +55,10 @@ already lost or evicted before it subscribed.
 Pick a distinct store prefix for each publisher identity, such as its broadcast
 path and [identity](/concept/identity). Restarting a recorder on the same identity
 and prefix resumes after each track's last stored frame, with whatever the publisher
-still caches from there: an interruption longer than its max age leaves a gap. A prefix already marked complete
+still caches from there: an interruption longer than its max age leaves a gap. The same
+holds when the publisher goes offline and returns under its identity: a recording is marked
+complete only once every track finished cleanly, so one whose publisher closed without
+finishing its tracks, or aborted one, keeps growing. A prefix already marked complete
 records nothing. Never append a new publisher run that restarts its
 group starts to an old prefix. `moq export archive` makes this choice for you.
 
@@ -69,7 +72,8 @@ segment. Within one broadcast prefix:
   timed track a group's start is its time, so the sorted key listing is the
   index, with no manifest or timeline object.
 - Each track's `end` records its final position or stream error. The broadcast's
-  `.end` marks the recording complete, after its track markers are written.
+  `.end` marks the recording complete, after its track markers are written, and
+  only when every track finished cleanly.
 
 Objects coalesce content by duration, using media time for timed tracks and
 wall time for untimed ones. A flush deadline also stores idle tracks, splitting
@@ -104,7 +108,7 @@ periodically listed for new tracks and objects, and each track is listed whole
 again as it grows, or once a read finds an object gone, so a server attached to
 a pruned recording tracks what the store retains. Once `.end` appears, refreshing
 stops and tracks end as recorded; without it, including when a recorder stopped
-early, the archive stays live. Empty or unrecognized prefixes are refused.
+early or the publisher went offline, the archive stays live. Empty or unrecognized prefixes are refused.
 
 A time range the served track's cache can't resolve is looked up from the stored
 keys: its start reaches the stored group containing that time, however old, or

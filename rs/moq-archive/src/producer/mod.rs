@@ -9,7 +9,8 @@
 //! what it writes.
 //!
 //! A producer started under a prefix that already holds objects resumes each track at the frame
-//! after its last stored one, and one under a prefix holding `.end` records nothing.
+//! after its last stored one, and one under a prefix holding `.end` records nothing. Since only
+//! finished tracks write `.end`, a broadcast that went offline continues when recorded again.
 //!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Consumer) -> moq_archive::Result<()> {
@@ -108,7 +109,7 @@ impl Dvr {
 	}
 }
 
-/// Records every track of one broadcast until the broadcast ends.
+/// Records every track of one broadcast until the broadcast closes.
 pub struct Producer<S> {
 	shared: Arc<Shared<S>>,
 }
@@ -134,7 +135,12 @@ impl<S: ObjectStore> Producer<S> {
 		}
 	}
 
-	/// Record until the broadcast ends, then write each track's `end` and the broadcast's `.end`.
+	/// Record until the broadcast closes, then write each track's `end`, and the broadcast's `.end`
+	/// once every track it recorded finished.
+	///
+	/// A track that ended with an error, as each one does when its publisher goes offline without
+	/// finishing it, leaves the archive growing without `.end`, so a producer run again on the
+	/// prefix continues it and replaces that track's `end` once the track ends again.
 	///
 	/// Returns at once, recording nothing, when the prefix already holds `.end`, or when TRACKS
 	/// is refused with not found, since the path names no broadcast. Any other refusal, a store
@@ -222,8 +228,14 @@ impl<S: ObjectStore> Producer<S> {
 				store.inner().put(&path, PutPayload::from(end.encode()?)).await?;
 			}
 		}
-		// A stored track that ended unseen, or was never listed again, may still grow.
-		let complete = ends.values().all(Option::is_some) && stored.values().all(|track| track.end.is_some());
+		// A broadcast has no finished state, so only content its publisher finished completes it.
+		// A track that errored, as every unfinished one does when its publisher goes offline, or a
+		// stored one that ended unseen, may continue once the broadcast returns. So may one with
+		// no tracks at all.
+		let finished = |end: &Option<End>| matches!(end, Some(End::Finish(_)));
+		let complete = !(ends.is_empty() && stored.is_empty())
+			&& ends.values().all(finished)
+			&& stored.values().all(|track| finished(&track.end));
 		if complete {
 			let path = push(store.prefix(), layout::BROADCAST_END)?;
 			store.inner().put(&path, PutPayload::new()).await?;

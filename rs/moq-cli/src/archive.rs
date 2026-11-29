@@ -247,7 +247,7 @@ impl Running {
 	}
 }
 
-/// Record one publisher identity until its broadcast ends, unless another recording has it.
+/// Record one publisher identity until its broadcast closes, unless another recording has it.
 async fn record(
 	request: impl Future<Output = Result<moq_net::broadcast::Consumer, moq_net::Error>>,
 	identity: Identity,

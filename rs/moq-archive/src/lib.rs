@@ -21,8 +21,10 @@
 //! - `<track>/end`: how the track's last run ended, `{"finish":{"group":5,"frame":0}}` for a
 //!   clean end at that exclusive position or `{"error":52}` for the stream error code. It sorts
 //!   after every object key, and DVR pruning never deletes it.
-//! - `.end`, empty: the broadcast ended and no track will be added. It is written after every
-//!   track's `end`; without it the archive is still growing, or its producer stopped early.
+//! - `.end`, empty: the recording is complete, since every track ended with a clean finish. It
+//!   is written after every track's `end`; without it the archive is still growing, its producer
+//!   stopped early, or the publisher went offline or failed a track, and recording the broadcast
+//!   again continues it.
 //!
 //! `<track>` is the track name percent-encoded as one segment: everything but `A-Z a-z 0-9 _ -`
 //! is escaped with uppercase hex, so a name holding `/` stays one segment and none starts with
