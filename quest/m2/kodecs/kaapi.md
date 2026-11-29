@@ -16,7 +16,7 @@ Agent decisions (2026-11-29, /quest-plan):
 - Move with history (`git filter-repo --path rs/moq-vaapi`), keep
   `bindgen.sh` and the checked-in bindings, and restart at `0.1.0`.
 - The crate-level VA-API hardware tests move with it and run on kodecs's GPU
-  hosts ([kodecs repository](/quest/m4/kodecs/repo.md)); moq-video's VA-API
+  hosts ([kodecs repository](/quest/m2/kodecs/repo.md)); moq-video's VA-API
   backend tests stay here ([VA-API renderer tests](/quest/m4/vaapi-render-tests.md)).
 - [shrink-bindgen](/quest/m4/shrink-bindgen.md) and the
   [vendor sync's vaapi child](/quest/m3/vendor-sync/vaapi.md) move to
@@ -30,6 +30,6 @@ new crate name. Wire: none.
 
 ## Required
 
-- [kodecs repository](/quest/m4/kodecs/repo.md) - somewhere to publish kaapi from
-- [k264](/quest/m4/kodecs/k264.md) - replaces kaapi's H.264 parser
-- [k265](/quest/m4/kodecs/k265.md) - replaces kaapi's H.265 parser
+- [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish kaapi from
+- [k264](/quest/m2/kodecs/k264.md) - replaces kaapi's H.264 parser
+- [k265](/quest/m2/kodecs/k265.md) - replaces kaapi's H.265 parser

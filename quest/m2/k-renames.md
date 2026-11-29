@@ -7,12 +7,13 @@ and the vendored Opus under their new names, `kuic`, `kongest`, and `kopus`,
 so no `moq-quic`, `moq-congestion`, or `moq-opus` ever reaches crates.io and
 none of them needs a pointer release. All three stay in this repository for
 now: kuic and kongest permanently, kopus until
-[kodecs](/quest/m4/kodecs/kopus.md) moves it.
+[kodecs](/quest/m2/kodecs/kopus.md) moves it, which may land first and take
+the rename with it.
 
 Non-goals: moving any crate out of the repository, changing any API beyond
 the crate names, and renaming crates already on crates.io (`moq-vaapi`,
 `moq-nvenc`, and `moq-v4l` are renamed when they move to
-[kodecs](/quest/m4/kodecs/README.md)).
+[kodecs](/quest/m2/kodecs/README.md)).
 
 ## Plan
 
@@ -63,4 +64,4 @@ moq-tokio, moq-uring, and moq-audio APIs don't change. Wire: none.
 
 ## Related
 
-- [kodecs](/quest/m4/kodecs/README.md) - later moves kopus to moq-dev/kodecs
+- [kodecs](/quest/m2/kodecs/README.md) - moves kopus to moq-dev/kodecs before the cut

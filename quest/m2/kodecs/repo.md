@@ -39,4 +39,4 @@ publish.
 
 ## Related
 
-- [kodecs](/quest/m4/kodecs/README.md) - the epic this sets up
+- [kodecs](/quest/m2/kodecs/README.md) - the epic this sets up
