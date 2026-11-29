@@ -24,7 +24,7 @@ Decided 2026-11-28 (maintainer, [moq-dev/moq#9881](https://github.com/moq-dev/mo
 ✅ added `ffi-size` to `m2`: `main`'s Kotlin release is
 91 MB against Maven Central's 78 MB monthly default, so the cut needs its
 reductions as well as the higher limit
-[kt-ffi-maven-0428](/quest/m0/kt-maven-b2.md) asks Sonatype for
+`kt-ffi-maven-0428` asks Sonatype for
 (rejected: leaving it in `m3`).
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0

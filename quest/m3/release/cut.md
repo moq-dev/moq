@@ -324,7 +324,6 @@ candidate:
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
 - [Drop the queue call's temporary checks: write grant](/quest/m0/queue-report-isolation.md) - removes the last `checks: write` grant from the shared self-hosted runner's queue workflows
-- [maven.moq.dev serves Kotlin, from 0.4.28 on](/quest/m0/kt-maven-b2.md) - the cut's Kotlin release has a repository with no monthly size limit
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed
