@@ -143,7 +143,7 @@ describe("Renderer", () => {
 		}
 
 		// No IntersectionObserver exists here: an offscreen canvas must never ask for one.
-		const canvas = new globals.OffscreenCanvas() as OffscreenCanvas;
+		const canvas = new globals.OffscreenCanvas() as unknown as OffscreenCanvas;
 		const decoder = {
 			out: {
 				display: new Signal(undefined),
