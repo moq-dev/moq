@@ -803,7 +803,8 @@ pub struct moq_datagram {
 /// Publisher-side raw track properties.
 ///
 /// A null [moq_publish_track] `info` pointer uses the moq-net defaults, including a zero max
-/// age, and so does a zero-initialized struct.
+/// age, but with a microsecond timescale, and so does a zero-initialized struct. Set
+/// `timescale_present` with a zero `timescale` for a scale-less track.
 #[repr(C)]
 pub struct moq_track_info {
 	/// Priority, used to break ties between subscriptions of equal subscriber priority.
@@ -818,7 +819,9 @@ pub struct moq_track_info {
 	/// served.
 	pub max_age_unlimited: bool,
 
-	/// Per-frame timescale in ticks per second.
+	/// Per-frame timescale in ticks per second, or zero for a scale-less track, whose frames
+	/// carry an unscaled key (`has_scale` false) instead of a time. Ignored unless
+	/// `timescale_present` is set.
 	pub timescale: u64,
 	/// Whether `timescale` is set. When false, a microsecond timescale applies.
 	pub timescale_present: bool,
@@ -865,7 +868,10 @@ impl TryFrom<&moq_track_info> for moq_net::track::Info {
 			.with_priority(info.priority)
 			.with_max_age((!info.max_age_unlimited).then(|| std::time::Duration::from_micros(info.max_age_us)));
 		if info.timescale_present {
-			out = out.with_timescale(moq_net::Timescale::new(info.timescale)?);
+			out = out.with_timescale(match info.timescale {
+				0 => None,
+				scale => Some(moq_net::Timescale::new(scale)?),
+			});
 		}
 		let refresh = moq_net::track::Refresh::default()
 			.with_ratio(info.refresh_present.then_some(info.refresh))
@@ -1497,6 +1503,25 @@ pub unsafe extern "C" fn moq_error_protocol(out: *mut moq_protocol_error) -> i32
 		0
 	} else {
 		Error::NotFound.code()
+	}
+}
+
+/// What to do after the most recent failed call on the calling thread: ask the same source
+/// again, find another route, or give up.
+///
+/// Returns a positive [moq_retry](crate::moq_retry) discriminant, or `MOQ_ERROR_NOT_FOUND`
+/// when no error has been recorded on this thread. Same lifetime as [moq_error]: only
+/// meaningful after a call returned a negative code, and read from inside a status callback
+/// for the error it delivers.
+/// A session close answers `MOQ_RETRY_SAME` whatever its code, so check
+/// [moq_error_protocol] for an unauthorized close before reconnecting. A dial refused as
+/// `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `MOQ_RETRY_NEVER`.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_error_retry() -> i32 {
+	// Do not go through `enter`: a miss must not overwrite the last error we are inspecting.
+	match ffi::last_retry() {
+		Some(retry) => retry as i32,
+		None => Error::NotFound.code(),
 	}
 }
 
@@ -3684,7 +3709,7 @@ pub unsafe extern "C" fn moq_publish_catalog_section_remove(
 /// as-is to subscribers using [moq_consume_track]. Use it for non-media tracks
 /// (control channels, JSON metadata, etc.), or pair it with
 /// [moq_publish_video_config] / [moq_publish_audio_config] to also describe the
-/// track in the catalog. Pass NULL for `info` to use moq-net defaults.
+/// track in the catalog. Pass NULL for `info` to use the [moq_track_info] defaults.
 ///
 /// Returns a non-zero handle to the track on success, or a negative code on failure.
 ///
@@ -3710,7 +3735,7 @@ pub unsafe extern "C" fn moq_publish_track(
 ///
 /// # Safety
 /// - `info` must be NULL or a valid pointer to a [moq_track_info] struct.
-unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track::Info, Error> {
+pub(crate) unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track::Info, Error> {
 	// Default raw tracks to a microsecond timescale even when no info is given.
 	match unsafe { info.as_ref() } {
 		Some(info) => moq_net::track::Info::try_from(info),
