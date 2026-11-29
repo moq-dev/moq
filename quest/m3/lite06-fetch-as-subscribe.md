@@ -5,10 +5,12 @@
 When a relay or client misses its cache behind a lite-05/06 upstream (relay
 HTTP `/fetch`, HLS export, `moq fetch`, ffi `fetch_group`), it fills the group
 with a frame-bounded lite-06 SUBSCRIBE instead of a lite-06 FETCH, in Rust and
-JS. The client side of lite-05/06 FETCH is deleted: `FetchServeRun` and the
-`supports_fetch` branch of `take_fill` in `rs/moq-net/src/lite/subscriber.rs`,
-and `#runFetch` in `js/net/src/lite/subscriber.ts`. Released peers see no
-change.
+JS, wherever that SUBSCRIBE gives the same terminal answer (including a miss).
+Whatever client-side FETCH code that leaves unused is deleted, ideally all of
+it: `FetchServeRun` and the `supports_fetch` branch of `take_fill` in
+`rs/moq-net/src/lite/subscriber.rs`, and `#runFetch` in
+`js/net/src/lite/subscriber.ts`. Any case the SUBSCRIBE can't answer the same
+way keeps FETCH. Released peers see no change.
 
 Non-goals: the server side of lite-05/06 FETCH (`FetchServe`,
 `rs/moq-net/src/lite/fetch.rs`, `js/net/src/lite/fetch.ts`) stays, since
