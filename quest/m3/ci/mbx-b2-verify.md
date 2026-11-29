@@ -93,8 +93,12 @@ What R2 settled, for reading the B2 numbers:
   [#8342](https://github.com/moq-dev/moq/pull/8342). Not looked up fell to
   near 0, but hits stayed inside each job's depth-1 range while the 5 GiB
   budget bound. Still open: whether full history now raises hits above the
-  depth-1 range. If not, plan a quest that returns those jobs to
-  `fetch-depth: 1`, since full history then costs checkout time for nothing.
+  depth-1 range. Writers keep full history either way:
+  `.github/actions/rust-cache/action.yml` refuses a shallow writer, since full
+  history seeds a new lockfile's manifest for every later job. Measure that
+  value by later jobs' hits on a lockfile's first manifest, not the writer's
+  own hits; only read-only jobs could go back to `fetch-depth: 1` (found
+  re-reviewing [moq-dev/moq#9753](https://github.com/moq-dev/moq/pull/9753)).
 - A refused conditional put never refreshed an object on R2. B2 runs with
   `MBX_REMOTE_S3_CONDITIONAL_WRITES=off`, so a writer that re-uploads an
   object B2 still holds writes a new version and restarts its 30 days, while
