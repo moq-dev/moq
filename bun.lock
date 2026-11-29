@@ -250,7 +250,7 @@
       "name": "@moq/libav",
       "version": "0.1.0",
       "dependencies": {
-        "@libav.js/types": "^6.11.9",
+        "@libav.js/types": "6.10.9",
       },
       "devDependencies": {
         "@types/bun": "^1.4.5",
@@ -880,7 +880,7 @@
 
     "@kixelated/libavjs-webcodecs-polyfill": ["@kixelated/libavjs-webcodecs-polyfill@0.5.6", "", { "dependencies": { "@libav.js/types": "^6.7.7", "@ungap/global-this": "^0.4.4" } }, "sha512-A6FBsEAT/t0cDDaxo3h5XabiHX2RtycQbWV+MNKUghmctrXU1ygl05i3TTtnSF/eLmCLLO8xBMrXO+eGnpLWFw=="],
 
-    "@libav.js/types": ["@libav.js/types@6.11.9", "", {}, "sha512-BJoFKrSXAG5dq3sK3HTdpd3ZCqtZ+U5ViJiMgtbBCmpxGZl4tncaX30M7XdnG0+4vo/8Vx9VLUciFdzqRe7K2A=="],
+    "@libav.js/types": ["@libav.js/types@6.10.9", "", {}, "sha512-AdngxD/VO8OI6/w7wlJC77kuFcsSvCUuo2RuC6gGeSW2DEvbzgBo2JtFLV6UWZp/tRNZhKm6jS0Tv8gwCKBHLg=="],
 
     "@moq/audio-quality": ["@moq/audio-quality@workspace:test/audio-quality/clients/js"],
 

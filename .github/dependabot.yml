@@ -107,6 +107,9 @@ updates:
       # Pinned to the root flake's Chromium (sh/js/playwright.py), so it moves
       # with a nixpkgs bump rather than ahead of it.
       - dependency-name: "playwright"
+      # Declares the libav.js runtime js/libav/package.nix builds, so it moves
+      # with that version rather than ahead of it.
+      - dependency-name: "@libav.js/types"
       # Solid 2 needs vite-plugin-solid 3, which has only prereleases so far.
       # Lift this once vite-plugin-solid 3 is stable, porting demo/boy with it.
       - dependency-name: "solid-js"
