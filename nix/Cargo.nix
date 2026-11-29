@@ -19030,10 +19030,6 @@ rec {
             ];
           }
           {
-            name = "pollster";
-            packageId = "pollster";
-          }
-          {
             name = "uniffi";
             packageId = "registry+https://github.com/rust-lang/crates.io-index#uniffi@0.32.2";
           }
@@ -19090,6 +19086,10 @@ rec {
             name = "moq-video";
             packageId = "moq-video";
             features = [ "openh264" ];
+          }
+          {
+            name = "pollster";
+            packageId = "pollster";
           }
           {
             name = "test-env";

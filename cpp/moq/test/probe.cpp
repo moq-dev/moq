@@ -123,6 +123,7 @@ void datagram_tracks()
 	auto consumer = ok(source->datagrams("events"), "datagram consumer");
 	ok(consumer->set_priority(12), "priority update");
 	auto request = ok(datagrams->requested().get(), "datagram request");
+	CHECK(request != nullptr);
 	CHECK(ok(request->name(), "request name") == "events");
 	auto producer = ok(request->accept(std::nullopt), "accept datagrams");
 	CHECK(ok(producer->priority(), "aggregate priority") == 12);
@@ -323,8 +324,8 @@ void minted_identity()
 	auto connecting = client->connect("https://" + addr);
 	auto request = ok(accepting.get(), "lite-06 accept");
 	CHECK(request != nullptr);
-	auto served = ok(request->accept(nullptr, nullptr).get(), "lite-06 request accept");
 	auto session = ok(connecting.get(), "lite-06 connect");
+	auto served = ok(request->accept(nullptr, nullptr).get(), "lite-06 request accept");
 
 	auto consumer = session->consume();
 	auto announced = ok(consumer->announced({}), "announced");
@@ -439,8 +440,8 @@ int main()
 	// The package names itself ahead of moq-ffi, so a server can tell bindings apart.
 	auto implementation = request->peer_implementation();
 	CHECK(implementation && implementation->rfind("moq-cpp/", 0) == 0);
-	auto served = ok(request->accept(nullptr, nullptr).get(), "request accept");
 	auto session = ok(connecting.get(), "connect");
+	auto served = ok(request->accept(nullptr, nullptr).get(), "request accept");
 
 	// Subscriber: resolve the announced broadcast and subscribe to its track.
 	auto announced = ok(session->consume()->follow("probe", nullptr), "follow");
