@@ -15129,8 +15129,8 @@ mod test {
 		}
 
 		/// Re-poll after the first change to the replacement, forgetting any wake it caused, so
-		/// from here on only the expiry index can wake the group. The legacy copy refuses the
-		/// recovery fetch at once, without parking on its track state.
+		/// from here on only the expiry index, or the held group landing in the replacement, can
+		/// wake the group.
 		fn settle(&mut self) {
 			assert!(!self.is_old());
 		}

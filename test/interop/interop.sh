@@ -1358,15 +1358,16 @@ run_subscriber() {
                 # Discover the track from the decoded catalog, never today's naming
                 # convention, and a group live demand is filling.
                 observe_group "$broadcast" || return
-                local track group binary readers outputs=()
+                local track group binary readers output outputs=()
                 { read -r track && read -r group; } <"$HARNESS_RUN/$broadcast.track" || return
                 # Each reader FETCHes that group by its observed ID, which waits for it to finish:
                 # both CLIs, or the colon-separated binaries INTEROP_FETCH_READERS names.
                 IFS=: read -r -a readers <<<"${INTEROP_FETCH_READERS:-$MOQ:${INTEROP_SUB_MOQ:-$MOQ}}"
                 for binary in "${readers[@]}"; do
-                    outputs+=("$HARNESS_RUN/$broadcast.${#outputs[@]}.json")
+                    output="$HARNESS_RUN/$broadcast.${#outputs[@]}.json"
+                    outputs+=("$output")
                     timeout -k 3 "$TIMEOUT" "$binary" --connect "$URL" ${INTEROP_VERSION:+--connect-version "$INTEROP_VERSION"} \
-                        --broadcast "$broadcast" fetch "$track" --group "$group" --json >"${outputs[-1]}" || return
+                        --broadcast "$broadcast" fetch "$track" --group "$group" --json >"$output" || return
                 done
                 python3 - "${outputs[@]}" <<'PYCODE'
 import base64, json, sys

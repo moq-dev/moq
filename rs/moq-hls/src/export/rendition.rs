@@ -1625,17 +1625,17 @@ enum Fetching {
 		_binding: Arc<moq_mux::Binding>,
 		epoch: u64,
 		broadcast: moq_net::broadcast::Consumer,
-		track: moq_net::track::Consumer,
+		_track: moq_net::track::Consumer,
 		muxer: Muxer,
 		/// Every group's frames, accumulated into ONE fragment, so duration inference sees each
 		/// frame's true successor. A per-group fragment would mis-time the trailing sample of
 		/// every group (its real successor lives in the next group), audible on audio segments
 		/// that span many groups.
 		frames: Vec<moq_mux::container::Frame>,
-		/// The groups still to read, by start, each fetched by its key: a copy whose upstream
-		/// numbers groups by sequence answers that for a group it saw, never a span by time.
-		groups: std::vec::IntoIter<u64>,
-		group: Option<GroupRead>,
+		/// The groups still to read, oldest first, each fetched by its key: a copy whose upstream
+		/// numbers groups by sequence answers that for a group it saw, never a span by time. All
+		/// are asked at once, so a row costs one round trip rather than one per group.
+		groups: std::collections::VecDeque<GroupRead>,
 		/// Where the newest group read ends, as its GROUP_END says.
 		declared: Option<moq_net::Timestamp>,
 	},
@@ -1744,7 +1744,7 @@ impl Fetch {
 					if row.groups.len() as u64 > rendition.max_groups() {
 						tracing::warn!(
 							groups = ?row.groups,
-							"segment spans more groups than one request fetches; refusing to truncate"
+							"segment spans more groups than a segment request fetches; refusing to truncate"
 						);
 						return Poll::Ready(Ok(false));
 					}
@@ -1758,34 +1758,31 @@ impl Fetch {
 					if row.groups.first().is_none() {
 						return Poll::Ready(Ok(false));
 					}
+					let groups = row.groups.starts().map(|start| GroupRead::new(&track, start)).collect();
 					self.state = Fetching::Groups {
 						_binding: binding.clone(),
 						epoch: *epoch,
 						broadcast,
-						track,
+						_track: track,
 						muxer: rendition.muxer()?,
 						frames: Vec::new(),
-						groups: row.groups.starts(),
-						group: None,
+						groups,
 						declared: None,
 					};
 				}
 				Fetching::Groups {
 					broadcast,
-					track,
 					muxer,
 					frames,
 					groups,
-					group,
 					declared,
 					..
 				} => {
-					let read = match group {
-						Some(read) => read,
-						None => match groups.next() {
-							Some(sequence) => group.insert(GroupRead::new(track, sequence)),
-							None => break,
-						},
+					for later in groups.iter_mut().skip(1) {
+						later.start(waiter);
+					}
+					let Some(read) = groups.front_mut() else {
+						break;
 					};
 					let sequence = read.sequence;
 					let read = match &mut self.sizing {
@@ -1794,7 +1791,7 @@ impl Fetch {
 					};
 					let miss = match read {
 						Ok(()) => {
-							*declared = group.take().and_then(|read| read.declared());
+							*declared = groups.pop_front().and_then(|read| read.declared());
 							continue;
 						}
 						Err(miss) => miss,
@@ -2902,6 +2899,8 @@ struct GroupRead {
 
 enum GroupReading {
 	Fetching(moq_net::track::Fetching),
+	/// The fetch failed before the group was read.
+	Failed(moq_net::Error),
 	Reading(moq_net::group::Consumer, Vec<moq_mux::container::Frame>),
 }
 
@@ -2911,6 +2910,34 @@ impl GroupRead {
 			sequence,
 			state: GroupReading::Fetching(track.fetch_group(sequence, None).into_inner()),
 		}
+	}
+
+	/// Ask for the group without reading it, so a row's groups are fetched together.
+	fn start(&mut self, waiter: &kio::Waiter) {
+		if let GroupReading::Fetching(fetching) = &mut self.state
+			&& let Poll::Ready(fetched) = kio::Task::poll(fetching, waiter)
+		{
+			self.state = match fetched {
+				Ok(group) => GroupReading::Reading(group, Vec::new()),
+				Err(err) => GroupReading::Failed(err),
+			};
+		}
+	}
+
+	/// Wait for the fetch: the error saying the group is unservable, as [`poll`](Self::poll)
+	/// returns it, or any other failure.
+	fn poll_fetched(
+		&mut self,
+		waiter: &kio::Waiter,
+		broadcast: &moq_net::broadcast::Consumer,
+	) -> Poll<Result<std::result::Result<(), moq_net::Error>>> {
+		self.start(waiter);
+		Poll::Ready(match &self.state {
+			GroupReading::Fetching(_) => return Poll::Pending,
+			GroupReading::Failed(err) if is_unservable(err, broadcast) => Ok(Err(err.clone())),
+			GroupReading::Failed(err) => Err(err.clone().into()),
+			GroupReading::Reading(..) => Ok(Ok(())),
+		})
 	}
 
 	/// Where the group ends, once read to its end, when its GROUP_END says.
@@ -2930,12 +2957,8 @@ impl GroupRead {
 		broadcast: &moq_net::broadcast::Consumer,
 		size: &mut Size,
 	) -> Poll<Result<std::result::Result<(), moq_net::Error>>> {
-		if let GroupReading::Fetching(fetching) = &mut self.state {
-			match ready!(kio::Task::poll(fetching, waiter)) {
-				Ok(group) => self.state = GroupReading::Reading(group, Vec::new()),
-				Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
-				Err(err) => return Poll::Ready(Err(err.into())),
-			}
+		if let Err(miss) = ready!(self.poll_fetched(waiter, broadcast))? {
+			return Poll::Ready(Ok(Err(miss)));
 		}
 		let GroupReading::Reading(group, _) = &mut self.state else {
 			unreachable!("fetched above");
@@ -2965,12 +2988,8 @@ impl GroupRead {
 		muxer: &mut Muxer,
 		broadcast: &moq_net::broadcast::Consumer,
 	) -> Poll<Result<std::result::Result<Vec<moq_mux::container::Frame>, moq_net::Error>>> {
-		if let GroupReading::Fetching(fetching) = &mut self.state {
-			match ready!(kio::Task::poll(fetching, waiter)) {
-				Ok(group) => self.state = GroupReading::Reading(group, Vec::new()),
-				Err(err) if is_unservable(&err, broadcast) => return Poll::Ready(Ok(Err(err))),
-				Err(err) => return Poll::Ready(Err(err.into())),
-			}
+		if let Err(miss) = ready!(self.poll_fetched(waiter, broadcast))? {
+			return Poll::Ready(Ok(Err(miss)));
 		}
 		let GroupReading::Reading(group, frames) = &mut self.state else {
 			unreachable!("fetched above");
@@ -2994,7 +3013,8 @@ fn is_unservable(err: &moq_net::Error, broadcast: &moq_net::broadcast::Consumer)
 }
 
 /// True if a moq-net error means the group left (or hasn't reached) the relay cache: a 404, not
-/// a 500.
+/// a 500. That includes a copy whose upstream numbers groups by sequence refusing a group it never
+/// saw or no longer has the number of, since nothing on that path can serve it.
 ///
 /// Matches the named local variants and the stream-scoped codes a moq-lite reset
 /// decodes to after [`StreamError::from_code`](moq_net::StreamError::from_code). IETF has
@@ -3008,8 +3028,12 @@ fn is_cache_miss(err: &moq_net::Error) -> bool {
 		moq_net::Error::NotFound
 			| moq_net::Error::Old
 			| moq_net::Error::Evicted
+			| moq_net::Error::Unsupported
 			| moq_net::Error::Stream(
-				moq_net::StreamError::NotFound | moq_net::StreamError::Old | moq_net::StreamError::Evicted
+				moq_net::StreamError::NotFound
+					| moq_net::StreamError::Old
+					| moq_net::StreamError::Evicted
+					| moq_net::StreamError::NotSupported
 			)
 	)
 }
@@ -3231,7 +3255,12 @@ mod tests {
 
 	#[test]
 	fn a_cache_miss_that_crossed_a_session_is_still_a_cache_miss() {
-		for local in [moq_net::Error::NotFound, moq_net::Error::Old, moq_net::Error::Evicted] {
+		for local in [
+			moq_net::Error::NotFound,
+			moq_net::Error::Old,
+			moq_net::Error::Evicted,
+			moq_net::Error::Unsupported,
+		] {
 			assert!(is_cache_miss(&local), "{local:?} locally");
 			let lite = over_lite(&local);
 			assert!(is_cache_miss(&lite), "{local:?} over lite ({lite:?})");

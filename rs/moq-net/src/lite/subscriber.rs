@@ -835,7 +835,8 @@ impl TrackEntry {
 		// is written, through the tagged `track::Producer`. The track counts
 		// it as content once its first frame lands.
 		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
-		if version.rekeys() {
+		// Only a group this stream created: another copy of the key keeps its own number.
+		if version.rekeys() && matches!(received, Ok(track::Received::Group(_))) {
 			producer.number(hdr.key, wire);
 		}
 		// The subscription's end waits until this stream is read. Counted
@@ -968,7 +969,7 @@ impl TrackEntry {
 		};
 		let group_info = group::Info { start: hdr.key };
 		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
-		if version.rekeys() {
+		if version.rekeys() && matches!(received, Ok(track::Received::Group(_))) {
 			producer.number(hdr.key, wire);
 		}
 		self.finish_open(hdr, version, received, reading, now)

@@ -3615,6 +3615,8 @@ impl TrackState {
 	/// Every cached group keeps its number. Past twice as many numbers as the cache holds groups,
 	/// the lowest of the departed are forgotten, so the record grows with the cache and never with
 	/// what passed through it; a group whose number is forgotten is refused, as one never seen is.
+	/// Departed numbers stay until the next group arrives, so a group the cache just let go of is
+	/// still asked for by its number while the track pauses.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn number(&self, key: u64, seq: u64) {
 		let mut numbers = self.numbers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -15233,12 +15235,14 @@ impl Subscriber {
 	}
 
 	/// The newest group: fetched once [`Self::poll_largest`] names it, so one already evicted
-	/// is retrieved from upstream. `None` when the track ends before any group. Keep this
-	/// subscriber while reading the group, which carries no demand of its own: dropped, the feed
-	/// may end before the group's last frames arrive.
+	/// is retrieved from upstream. `None` when the track finishes before any group, and the
+	/// track's error when it fails first. Keep this subscriber while reading the group, which
+	/// carries no demand of its own: dropped, the feed may end before the group's last frames
+	/// arrive.
 	#[cfg(feature = "async")]
 	pub async fn newest_group(&mut self) -> Result<Option<group::Consumer>> {
 		let Some(largest) = kio::wait(|waiter| self.poll_largest(waiter)).await else {
+			kio::wait(|waiter| self.poll_finished(waiter)).await?;
 			return Ok(None);
 		};
 		let track = self.consume().with_stats(self.stats.clone());
@@ -17029,6 +17033,17 @@ mod test {
 		assert_eq!(live.recv_group().await.unwrap().unwrap().start, 0);
 	}
 
+	/// The newest group of a track that fails before its first group is that failure, not an
+	/// empty track.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn the_newest_group_of_a_track_failing_empty_is_its_error() {
+		let producer = track_producer("test", Info::timed());
+		let mut sub = producer.consume().subscribe(None).await.unwrap();
+		producer.abort(Error::Dropped).unwrap();
+		assert!(matches!(sub.newest_group().await, Err(Error::Dropped)));
+	}
+
 	/// A lite-05/06 copy keeps the number of every group it holds, and of departed ones only
 	/// about as many as it holds, forgetting the oldest first: churn can't grow the record.
 	#[test]
@@ -17047,7 +17062,7 @@ mod test {
 		}
 		let numbers: Vec<_> = (0..8).map(|key| producer.state.read().number_of(key)).collect();
 		let kept: Vec<_> = (2..8).map(|key| Some(key + 100)).collect();
-		assert_eq!(numbers[..2], [None, None]);
+		assert_eq!(numbers[..2], [None; 2]);
 		assert_eq!(numbers[2..], kept[..]);
 	}
 
