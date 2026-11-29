@@ -216,20 +216,21 @@ async fn recordings_are_byte_identical_on_every_backend() {
 	let server = Server::new(false).await;
 	record(&server.store, Config::default()).await;
 	assert_eq!(objects(&server.store).await, expected, "S3");
-	let requests = server.requests.lock().unwrap();
-	assert!(
-		requests
-			.iter()
-			.any(|request| request.method == Method::PUT && request.conditional),
-		"timed objects are created conditionally"
-	);
-	assert!(
-		requests
-			.iter()
-			.any(|request| request.uri.path().contains("chat%252Ejson")),
-		"a percent-encoded key survives URL encoding"
-	);
-	drop(requests);
+	{
+		let requests = server.requests.lock().unwrap();
+		assert!(
+			requests
+				.iter()
+				.any(|request| request.method == Method::PUT && request.conditional),
+			"timed objects are created conditionally"
+		);
+		assert!(
+			requests
+				.iter()
+				.any(|request| request.uri.path().contains("chat%252Ejson")),
+			"a percent-encoded key survives URL encoding"
+		);
+	}
 
 	let limited = Server::new(true).await;
 	record(&limited.store, Config::default().with_exclusive(true)).await;
