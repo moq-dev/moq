@@ -3189,7 +3189,7 @@ async fn session_close_surfaces_a_rejection_code() {
 
 	let server_handle = tokio::spawn(async move {
 		while let Ok(request) = server.accept().await {
-			request.reject(moq_net::SessionError::Unauthorized).await?;
+			request.reject(moq_net::SessionError::Unauthorized);
 		}
 		Ok::<_, anyhow::Error>(())
 	});
@@ -3223,7 +3223,7 @@ async fn reconnect_ends_on_a_first_session_rejection() {
 		let server_handle = tokio::spawn(async move {
 			while let Ok(request) = server.accept().await {
 				let _ = accepted.send(());
-				request.reject(reject.clone()).await?;
+				request.reject(reject.clone());
 			}
 			Ok::<_, anyhow::Error>(())
 		});
@@ -3265,7 +3265,7 @@ async fn reconnect_retries_a_rejection_after_a_healthy_session() {
 		first.abort(moq_net::Error::Cancel);
 		while let Ok(request) = server.accept().await {
 			let _ = accepted.send(());
-			request.reject(moq_net::SessionError::Unauthorized).await?;
+			request.reject(moq_net::SessionError::Unauthorized);
 		}
 		Ok::<_, anyhow::Error>(())
 	});
@@ -3300,7 +3300,7 @@ async fn one_shot_surfaces_a_session_level_rejection() {
 
 	let server_handle = tokio::spawn(async move {
 		while let Ok(request) = server.accept().await {
-			request.reject(moq_net::SessionError::Unauthorized).await?;
+			request.reject(moq_net::SessionError::Unauthorized);
 		}
 		Ok::<_, anyhow::Error>(())
 	});

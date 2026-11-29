@@ -238,7 +238,7 @@ impl<T> Queue<T> {
 	}
 
 	/// Returns `true` if both handles share the same underlying queue.
-	pub fn same_channel(&self, other: &Self) -> bool {
+	pub fn is_clone(&self, other: &Self) -> bool {
 		self.state.is_clone(&other.state)
 	}
 }
