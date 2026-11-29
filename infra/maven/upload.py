@@ -279,6 +279,9 @@ def main():
         upload(args.dir, Rclone(remote), set(args.reuse), dt.datetime.now(dt.UTC))
     except UploadError as error:
         sys.exit(f"error: {error}")
+    except subprocess.CalledProcessError as error:
+        # rclone already printed why, such as an immutable file that differs.
+        sys.exit(f"error: rclone {error.cmd[1]} exited {error.returncode}")
 
 
 if __name__ == "__main__":
