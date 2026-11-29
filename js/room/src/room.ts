@@ -7,8 +7,11 @@
 
 import * as Moq from "@moq/net";
 import { Effect, type Getter, type GetterInit, getter, Signal } from "@moq/signals";
-import { type Kind, parse } from "./path.ts";
+import { KIND, type Kind, parse } from "./path.ts";
 import { Remote } from "./remote.ts";
+
+// The announced broadcasts Room feeds one Remote.
+type Slots = Record<Kind, Signal<Moq.Path.Valid | undefined>>;
 
 /** Constructor options for {@link Room}. */
 export interface RoomProps {
@@ -47,6 +50,7 @@ export class Room {
 	readonly prefix: Getter<Moq.Path.Valid | undefined>;
 
 	#remotes = new Signal(new Map<Moq.Path.Valid, Remote>());
+	#slots = new Map<Moq.Path.Valid, Slots>();
 	#signals = new Effect();
 
 	constructor(props: RoomProps) {
@@ -69,6 +73,7 @@ export class Room {
 			effect.cleanup(() => {
 				for (const remote of this.#remotes.peek().values()) remote.close();
 				this.#remotes.set(new Map());
+				this.#slots.clear();
 			});
 		});
 	}
@@ -101,21 +106,32 @@ export class Room {
 	}
 
 	#add(identity: Moq.Path.Valid, kind: Kind, path: Moq.Path.Valid): void {
-		let remote = this.#remotes.peek().get(identity);
-		if (!remote) {
-			const created = new Remote({ identity, connection: this.connection });
-			this.#remotes.mutate((remotes) => remotes.set(identity, created));
-			remote = created;
+		let slots = this.#slots.get(identity);
+		if (!slots) {
+			const created: Slots = {
+				[KIND.camera]: new Signal<Moq.Path.Valid | undefined>(undefined),
+				[KIND.screen]: new Signal<Moq.Path.Valid | undefined>(undefined),
+			};
+			const remote = new Remote({
+				identity,
+				connection: this.connection,
+				camera: created.camera,
+				screen: created.screen,
+			});
+			this.#slots.set(identity, created);
+			this.#remotes.mutate((remotes) => remotes.set(identity, remote));
+			slots = created;
 		}
-		remote.attach(kind, path);
+		slots[kind].set(path);
 	}
 
 	#remove(identity: Moq.Path.Valid, kind: Kind): void {
-		const remote = this.#remotes.peek().get(identity);
-		if (!remote) return;
-		remote.detach(kind);
-		if (remote.empty()) {
-			remote.close();
+		const slots = this.#slots.get(identity);
+		if (!slots) return;
+		slots[kind].set(undefined);
+		if (slots.camera.peek() === undefined && slots.screen.peek() === undefined) {
+			this.#remotes.peek().get(identity)?.close();
+			this.#slots.delete(identity);
 			this.#remotes.mutate((remotes) => remotes.delete(identity));
 		}
 	}

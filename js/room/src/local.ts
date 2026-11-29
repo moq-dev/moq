@@ -17,24 +17,27 @@ export interface LocalProps {
 	connection: Moq.Connection;
 	/** Participant identity; broadcast names are `{identity}/camera.hang` and `{identity}/screen.hang`. */
 	identity: GetterInit<Moq.Path.Valid>;
-	/** When true, announce the camera broadcast (joining the room). Defaults to false. */
-	enabled?: GetterInit<boolean>;
+	/**
+	 * When true, announce the camera broadcast (joining the room). Pass a Signal to share it with the app. Defaults to false.
+	 * Each switch is a writable Signal since the app and Local both write it, so a read-only input could not stay in step.
+	 */
+	enabled?: boolean | Signal<boolean>;
 	/** The camera's switch. */
 	camera?: {
-		/** Capture the camera. Pass a Signal to share it with the app (hang.live Settings). Defaults to false. */
-		enabled?: GetterInit<boolean>;
+		/** Capture the camera. Pass a Signal to share it with the app. Defaults to false. */
+		enabled?: boolean | Signal<boolean>;
 	};
 	/** The microphone's switch. */
 	microphone?: {
 		/** Capture the microphone. Pass a Signal to share it with the app. Defaults to false. */
-		enabled?: GetterInit<boolean>;
+		enabled?: boolean | Signal<boolean>;
 		/** The time between the microphone's audio join points; see {@link Publish.Audio.Encoder.join}. Defaults to 100 ms. */
 		join?: Duration | Signal<Duration>;
 	};
 	/** The screen share's switch. */
 	screen?: {
 		/** Prompt for and capture a screen; turns off when the share ends. Pass a Signal to share it with the app. Defaults to false. */
-		enabled?: GetterInit<boolean>;
+		enabled?: boolean | Signal<boolean>;
 		/** The share's audio. */
 		audio?: {
 			/** The time between the share audio's join points; see {@link Publish.Audio.Encoder.join}. Defaults to 100 ms. */
@@ -87,21 +90,12 @@ export class Local {
 
 	#signals = new Effect();
 
-	#control(value: GetterInit<boolean> | undefined): Signal<boolean> {
-		const input = getter(value ?? false);
-		if (input instanceof Signal) return input;
-
-		const output = new Signal(input.peek());
-		this.#signals.proxy(output, input);
-		return output;
-	}
-
 	constructor(props: LocalProps) {
 		this.identity = getter(props.identity);
-		this.enabled = this.#control(props.enabled);
-		const cameraEnabled = this.#control(props.camera?.enabled);
-		const microphoneEnabled = this.#control(props.microphone?.enabled);
-		const screenEnabled = this.#control(props.screen?.enabled);
+		this.enabled = Signal.from(props.enabled ?? false);
+		const cameraEnabled = Signal.from(props.camera?.enabled ?? false);
+		const microphoneEnabled = Signal.from(props.microphone?.enabled ?? false);
+		const screenEnabled = Signal.from(props.screen?.enabled ?? false);
 		this.typing = new Signal(false);
 		this.chatting = new Signal(false);
 		this.user = userFields(props.user);
