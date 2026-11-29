@@ -42,7 +42,8 @@ carry container media time as they land. Like `TrackProducer`, these names also 
 root for moq-net handles, so qualify them when both packages are star-imported.
 
 ```kotlin ignore
-// settings.gradle.kts, or `repositories` in build.gradle.kts
+// settings.gradle.kts. A build.gradle.kts with its own `repositories` block
+// overrides this list by default, so add maven.moq.dev to that block instead.
 dependencyResolutionManagement {
     repositories {
         maven("https://maven.moq.dev")

@@ -7,14 +7,14 @@ DIR is a Maven layout, such as Gradle's publishToMavenLocal output, holding one
 version of each artifact. A Kotlin Multiplatform root, whose `.module` names its
 variants with `available-at`, publishes together with those variants as one module.
 
-A published version is immutable. Every artifact file goes up first, with the
-.md5, .sha1, .sha256 and .sha512 files computed here, and each must carry a
+A published version is immutable. Modules publish one at a time, each after
+every staged module its POMs depend on, so a consumer never resolves a version
+whose dependency is not listed yet. A module's artifact files go up first, with
+the .md5, .sha1, .sha256 and .sha512 files computed here, and each must carry a
 signature. A file the bucket already holds must match, as when a retry uploads
-the same staged bundle again, or the upload fails. Then each maven-metadata.xml
-is merged, never dropping a version, and rewritten: a module's variants before
-its root, and a module after every staged module its POMs depend on, so a
-consumer never resolves a version whose dependency is not listed yet. A version
-counts as published once its root's metadata lists it.
+the same staged bundle again, or the upload fails. Then its maven-metadata.xml
+files are merged, never dropping a version, and rewritten, variants before the
+root. A version counts as published once its root's metadata lists it.
 
 A module whose every metadata file already lists its version must match the
 bucket's files exactly, as when a retry follows a failure after its metadata;
@@ -270,19 +270,20 @@ def upload(root, bucket, reuse, now):
             for path in artifacts(publication):
                 write_checksums(path)
                 write_checksums(path.with_name(f"{path.name}.asc"))
-    for module in pending:
-        for publication in module:
-            directory = f"{publication.path}/{publication.version}"
-            if module[-1].coord in published:
-                print(f"checking {publication.coord}:{publication.version}, which is already published")
-                bucket.verify(publication.dir, directory)
-            else:
-                print(f"uploading {publication.coord}:{publication.version}")
-                bucket.put_immutable(publication.dir, directory)
-
+    # One module at a time, in dependency order, so a module that cannot upload,
+    # such as a wrapper an earlier attempt left half-uploaded, never holds back
+    # the modules it depends on.
     with tempfile.TemporaryDirectory() as scratch:
         for module in grouped:
             reused = module[-1].coord in skipped
+            for publication in [] if reused else module:
+                directory = f"{publication.path}/{publication.version}"
+                if module[-1].coord in published:
+                    print(f"checking {publication.coord}:{publication.version}, which is already published")
+                    bucket.verify(publication.dir, directory)
+                else:
+                    print(f"uploading {publication.coord}:{publication.version}")
+                    bucket.put_immutable(publication.dir, directory)
             for publication in module:
                 local = Path(scratch) / publication.path / METADATA
                 local.parent.mkdir(parents=True, exist_ok=True)

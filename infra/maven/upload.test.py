@@ -178,6 +178,19 @@ class UploadTest(unittest.TestCase):
         self.assertEqual(self.bucket.files[f"{xml}.sha1"], upload.CHECKSUMS["sha1"](listed.encode()).hexdigest())
         self.assertEqual(self.bucket.files["dev/moq/moq-jvm/0.5.3/moq-jvm-0.5.3.jar"], "jar")
 
+    def test_a_half_uploaded_wrapper_does_not_hold_back_its_bindings(self):
+        # A wrapper-only publish uploaded the wrapper's first variant, then died.
+        wrapper = self.stage("old", "moq", "0.5.4", ["jvm"], depends="moq-ffi")
+        variant = upload.discover(wrapper)["dev.moq:moq-jvm"]
+        self.bucket.put_immutable(variant.dir, "dev/moq/moq-jvm/0.5.4")
+        # The next tag restages the same wrapper version with fresh signatures.
+        staged = self.stage("a", "moq", "0.5.4", ["jvm"], content="rebuilt", depends="moq-ffi")
+        self.stage("a", "moq-ffi", "0.4.29", ["jvm"])
+        with self.assertRaisesRegex(RuntimeError, "immutable file modified"):
+            self.run_upload(staged, reuse=["dev.moq:moq"])
+        self.assertEqual(self.versions("moq-ffi"), ["0.4.29"])
+        self.assertNotIn("dev/moq/moq/maven-metadata.xml", self.bucket.files)
+
     def test_a_retry_resumes_an_interrupted_upload(self):
         root = self.stage("a", "moq-ffi", "0.4.28", ["jvm"])
         # The first attempt uploaded the variant's files, then died.
