@@ -4,10 +4,14 @@ How to update your code for each breaking change, newest first.
 
 ## Unreleased
 
+### Shared unsupported CPU error
+
+CPU refusals now return `Error::UnsupportedCpu(moq_crypto::cpu::UnsupportedCpu)` from listener, stream acceptance, and dial setup instead of an I/O or session error.
+
 ### Handshake cryptography uses rind
 
-RTMP handshake HMAC-SHA256 uses rind.
-The `tls` feature no longer selects rustls' aws-lc provider; build the supplied TLS configuration with `rind_rustls::default_provider()` or `moq_tokio::tls::Listen::server_config`.
+RTMP handshake HMAC-SHA256 uses rind. `Server::bind` checks CPU support before binding; `accept_stream` and the dial client also check at setup, before using crypto.
+The `tls` feature no longer selects rustls' aws-lc provider; build the supplied TLS configuration with `rind_rustls::default_provider()?` or `moq_tokio::tls::Listen::server_config`.
 RTMP and RTMPS wire formats are unchanged.
 
 ### `with_max_age(None)` is unlimited ([#7729](https://github.com/moq-dev/moq/pull/7729))
