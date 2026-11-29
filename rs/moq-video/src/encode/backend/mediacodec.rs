@@ -469,17 +469,20 @@ impl Backend for MediaCodec {
 		// silently fail to apply, and nothing in the API distinguishes that from
 		// one that took, so a device that ignores this reports success.
 		let bitrate = clamp_i32(bitrate);
-		// Also what a codec reopened after a flush starts at.
-		self.format.set_i32(KEY_BIT_RATE, bitrate);
-		if let Session::Drained = self.session {
-			return Ok(());
+		match &self.session {
+			Session::Open(codec) => {
+				let mut params = MediaFormat::new();
+				params.set_i32(KEY_VIDEO_BITRATE, bitrate);
+				codec
+					.set_parameters(params)
+					.map_err(|e| codec_err("set the bitrate", e))?;
+			}
+			Session::Drained => {}
+			Session::Ended => return Err(ended()),
 		}
-		let mut params = MediaFormat::new();
-		params.set_i32(KEY_VIDEO_BITRATE, bitrate);
-		self.session
-			.codec()?
-			.set_parameters(params)
-			.map_err(|e| codec_err("set the bitrate", e))
+		// Only once accepted: it is also what a codec reopened after a flush starts at.
+		self.format.set_i32(KEY_BIT_RATE, bitrate);
+		Ok(())
 	}
 
 	fn can_cut(&self) -> bool {

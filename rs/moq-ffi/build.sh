@@ -109,10 +109,12 @@ can_run_on_host() {
 # needs libc++_shared.so, which no package ships, or leaves the C++ ABI
 # undefined: either fails only in the app's `System.loadLibrary`.
 check_android_library() {
-    local ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}" bin
-    bin=$(echo "$ndk"/toolchains/llvm/prebuilt/*/bin)
+    local clang bin
+    # The NDK cargo-ndk built with, which it may have found without ANDROID_NDK_HOME.
+    clang=$(cd "$WORKSPACE_DIR" && cargo ndk-env --target "$2" --json | jq -er .CLANG_PATH)
+    bin=$(dirname "$clang")
     if [[ ! -x "$bin/llvm-nm" || ! -x "$bin/llvm-readelf" ]]; then
-        echo "Error: no NDK llvm-nm / llvm-readelf under ANDROID_NDK_HOME ('$ndk')" >&2
+        echo "Error: no llvm-nm / llvm-readelf beside the NDK's clang ('$clang')" >&2
         exit 1
     fi
     if "$bin/llvm-readelf" -d "$1" | grep -q 'libc++_shared' ||
@@ -146,7 +148,7 @@ build_target() {
         # MediaCodec's floor, matching kt/'s minSdk.
         (cd "$WORKSPACE_DIR" && cargo ndk --target "$target" --platform 26 -- "${cargo_args[@]}")
         BUILT_LIBRARY="$TARGET_BASE_DIR/$target/release/libmoq_ffi.so"
-        check_android_library "$BUILT_LIBRARY"
+        check_android_library "$BUILT_LIBRARY" "$target"
         return
     else
         # Set up cross-compilation for Linux ARM64

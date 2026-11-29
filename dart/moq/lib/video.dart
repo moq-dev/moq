@@ -50,7 +50,9 @@ typedef EncoderKind = MoqVideoEncoderKind;
 /// Prefer a platform hardware encoder, falling back to software.
 typedef AutoEncoder = AutoMoqVideoEncoderKind;
 
-/// Hardware only; fails if none is available.
+/// Hardware only; fails if none is available. On Android this means MediaCodec,
+/// whose preferred encoder is a software one on a device without hardware for
+/// the codec, such as an emulator.
 typedef HardwareEncoder = HardwareMoqVideoEncoderKind;
 
 /// Software only (openh264, H.264 only).
