@@ -8,23 +8,24 @@ reversible pause/resume lifecycle (`Admission::pause(timeout: Option<Duration>)`
 `Trigger::resume()`) alongside existing terminal `drain()` / `start()`
 shutdown, backed by `Admission`'s single locked state so concurrent calls
 across `Trigger` and `Observer::admission()` can never diverge while
-admission-only `drain()` / `close()` stays distinct from `Trigger::start()`.
-Calling `pause(timeout)` closes new public admissions (on `--listen` and
-`--cluster-listen`), sends untimed GOAWAY to accepted external sessions and
-ordinary dialed neighbor links, pauses neighbor redials without terminating
-long-lived cluster background tasks (such as token rotation), cuts pending
-public handshakes/auth/SETUP replies if the active pause `timeout` expires, and
-enforces the `timeout` cutoff in the relay strictly for the active pause
-generation while keeping `Relay::run`, bound listeners, and any embedder-owned
-listener attached via `Observer::exempt_from_pause()` alive. Calling `resume()`
-cancels the active pause deadline, re-opens admissions, and dials fresh
-replacement neighbor links (retiring already-GOAWAY'd links while keeping
-already-GOAWAY'd accepted sessions draining without failing on a later pause or
-terminal shutdown). Terminal `start()` supersedes an active pause (preserving
-closed admissions when entered from `Paused`, while keeping today's
-late-arrival GOAWAY grace when entered from `Active`, and still installing its
-shutdown window even if admission was already closed independently). Proven on
-simulated time (`kio::clock::sim`) and Linux `io_uring`.
+admission-only `drain()` / `close()` stays distinct from `Trigger::start()` and
+preserves any active pause cutoff. Calling `pause(timeout)` closes new public
+admissions (on `--listen` and `--cluster-listen`), sends untimed GOAWAY to
+accepted external sessions and ordinary dialed neighbor links, pauses neighbor
+redials without terminating long-lived cluster background tasks (such as token
+rotation), cuts pending public handshakes/auth/SETUP replies if the active
+pause `timeout` expires, and enforces the `timeout` cutoff in the relay
+strictly for the active pause generation while keeping `Relay::run`, bound
+listeners, and any embedder-owned listener attached via
+`Observer::exempt_from_pause()` alive. Calling `resume()` cancels the active
+pause deadline, re-opens admissions, and dials fresh replacement neighbor links
+(retiring already-GOAWAY'd links while keeping already-GOAWAY'd accepted
+sessions draining without failing on a later pause or terminal shutdown).
+Terminal `start()` supersedes an active pause (preserving closed admissions
+when entered from `Paused`, while keeping today's late-arrival GOAWAY grace
+when entered from `Active`, and still installing its shutdown window even if
+admission was already closed independently). Proven on simulated time
+(`kio::clock::sim`) and Linux `io_uring`.
 
 ## Plan
 
@@ -35,7 +36,7 @@ standby handle beside `shutdown::Trigger`).
 
 - **Single lock for admission gate and shutdown window (`REVIEW.md` -> State)**:
   - `moq_net::server::Admission`'s existing `kio::Producer<AdmissionState>` lock
-    is the **sole** source of truth for both the admission gate (active/paused/
+    is the **sole** source of truth for both the admission gate (open/paused/
     draining/closed, pause generation, pause deadline, active counts) and the
     relay shutdown window (`shutdown: Option<Window>`).
   - `shutdown::Trigger` and `shutdown::Observer` do not keep a second shadow
@@ -45,59 +46,85 @@ standby handle beside `shutdown::Trigger`).
     from `Admission`. Calling `observer.admission().pause(...)` or
     `observer.admission().resume()` directly therefore drives the exact same
     pause state as `Trigger` with one lock and no nested locks.
-  - Keeping `admission` (the gate) and `shutdown: Option<Window>` (the relay
-    shutdown request) as separate fields under that same lock preserves today's
-    contract that calling `observer.admission().drain()` or polling `close()`
-    alone retires admission without waking `Observer::started()` or shutting
-    down `Relay::run`, and lets the first `Trigger::start()` install its
-    shutdown window even if admission is already `Draining` or `Closed`.
+  - Keep the shared `kio::Producer<AdmissionState>` **writable** even after
+    `gate` reaches `Closed` (do not call `state.close()` on the producer when
+    admission empties, because `kio::Producer::write()` turns read-only after
+    closure at `rs/kio/src/producer.rs:115-119`). `enter()` refuses entry on
+    `gate == Closed`, `poll_close()` waits for `gate` to reach `Closed`, and a
+    subsequent `Trigger::start()` can always install `shutdown: Option<Window>`
+    and wake `Observer::started()` even after admission-only `close()` has
+    completed.
+  - Keeping `gate` and `shutdown: Option<Window>` as separate fields under that
+    same lock preserves today's contract that calling
+    `observer.admission().drain()` or polling `close()` alone retires admission
+    without waking `Observer::started()` or shutting down `Relay::run`.
 - **`moq_net::server::Admission` (`rs/moq-net/src/server.rs`)**:
   - Model state inside `AdmissionState` under its single `kio::Producer` lock:
-    - `gate`: `Open | Paused { generation: u64, started: Instant, deadline: Option<Instant> } | Draining { admitting: bool } | Closed { closed: Instant }`
+    - `PauseWindow { generation: u64, started: Instant, deadline: Option<Instant> }`
+    - `gate`:
+      - `Open`
+      - `Paused(PauseWindow)`
+      - `Draining { admitting: bool, pause: Option<PauseWindow> }`
+      - `Closed { closed: Instant, pause: Option<PauseWindow> }`
     - `shutdown`: `Option<Window>` (`started: Instant, deadline: Instant`),
       installed only by the first terminal relay shutdown (`Trigger::start()`).
     - `next_generation: u64`: private counter read only inside `pause()` to
-      mint the next `Paused { generation, .. }` value; readers read the active
-      generation strictly from `gate`'s `Paused { generation, .. }` variant.
+      mint the next `PauseWindow.generation`; readers read the active pause
+      window strictly from `gate`.
     - `public_active: usize` and `exempt_active: usize` (tracking non-exempt
       and pause-exempt `Admitted` guards separately under the same lock).
   - Add `Admission::exempt_from_pause(&self) -> Admission`, returning a
     lightweight handle sharing the same `Arc<kio::Producer<AdmissionState>>`
     that marks its guards as exempt:
     - Normal (`exempt == false`) `enter()` admits in `Open` and
-      `Draining { admitting: true }`, returns `None` in `Paused`,
-      `Draining { admitting: false }`, and `Closed`, and counts in
+      `Draining { admitting: true, .. }`, returns `None` in `Paused(..)`,
+      `Draining { admitting: false, .. }`, and `Closed { .. }`, and counts in
       `public_active`.
-    - Exempt (`exempt == true`) `enter()` admits in `Open`, `Paused`, and
-      `Draining { admitting: true }`, returns `None` in
-      `Draining { admitting: false }` and `Closed`, and counts in
+    - Exempt (`exempt == true`) `enter()` admits in `Open`, `Paused(..)`, and
+      `Draining { admitting: true, .. }`, returns `None` in
+      `Draining { admitting: false, .. }` and `Closed { .. }`, and counts in
       `exempt_active`.
   - `pause(&self, timeout: Option<Duration>) -> bool`: when `shutdown.is_none()`
     and `gate` is `Open`, mints `generation` from `next_generation` and
-    transitions `gate` to `Paused { generation, started: now, deadline }`
-    without closing the `kio::Producer` when active counts reach 0, returning
-    `true`. Idempotent while already `Paused` (keeps the active pause
-    generation and deadline, returning `true`); no-op returning `false` once
-    `gate` is `Draining`/`Closed` or `shutdown.is_some()`.
+    transitions `gate` to
+    `Paused(PauseWindow { generation, started: now, deadline })`, returning
+    `true`. Idempotent while already `Paused(..)` (keeps the active
+    `PauseWindow`, returning `true`); no-op returning `false` once `gate` is
+    `Draining { .. }` / `Closed { .. }` or `shutdown.is_some()`.
   - `resume(&self) -> bool`: when `shutdown.is_none()`, transitions `gate`
-    `Paused -> Open`, re-opening `enter()` and returning `true` (no-op
+    `Paused(..) -> Open`, re-opening `enter()` and returning `true` (no-op
     returning `true` in `Open`); rejected returning `false` once `gate` is
-    `Draining`/`Closed` or `shutdown.is_some()`.
-  - `drain(&self)` (keeping its existing additive signature): transitions
-    `gate` `Open -> Draining { admitting: true }` or
-    `Paused -> Draining { admitting: false }` (and directly to `Closed` plus
-    `state.close()` if `public_active + exempt_active == 0`), without touching
-    `shutdown`.
-  - Terminal relay shutdown (`Trigger::start()`): under the same lock, if
-    `shutdown.is_none()`, installs `shutdown = Some(Window { started, deadline })`
-    and applies the `drain()` transition to `gate` if `gate` is still `Open`
-    (`Draining { admitting: true }`, preserving late-arrival GOAWAY grace) or
-    `Paused` (`Draining { admitting: false }`, keeping paused refusal in
-    force). If `gate` is already `Draining` or `Closed` from an earlier
-    admission-only `drain()`/`close()`, `gate` stays untouched while `shutdown`
-    is still installed so `Observer::started()` wakes and drains on the
-    installed deadline. Calling `Trigger::start()` again keeps the first
-    `shutdown` window.
+    `Draining { .. }` / `Closed { .. }` or `shutdown.is_some()`.
+  - `drain(&self)` (keeping its existing additive signature) and
+    `poll_close(&self, waiter)`:
+    - Never touch `shutdown` and never call `state.close()` on the shared
+      `kio::Producer`.
+    - Transition `Open -> Draining { admitting: true, pause: None }` and
+      `Paused(window) -> Draining { admitting: false, pause: Some(window) }`,
+      retaining the active `PauseWindow` so admission-only drain during a timed
+      pause keeps the pause generation, cutoff deadline, and redial hold in
+      force rather than flipping `pause_state()` back to `Active` without an
+      explicit `resume()`.
+    - When `public_active + exempt_active == 0` (either immediately in
+      `drain()` or when the last `Admitted` guard drops in `Draining`),
+      transition `gate` to `Closed { closed: now, pause }` (preserving any
+      retained `pause` so redials still stay held unless `resume()` was called)
+      while keeping the `kio::Producer` writable.
+    - `poll_close()` calls `self.drain()` and waits on the producer until
+      `gate` is `Closed { closed, .. }`, resolving with `closed`.
+  - Terminal relay shutdown (`Trigger::start()`): under the same writable
+    producer lock, if `shutdown.is_none()`, installs
+    `shutdown = Some(Window { started, deadline })` and applies the drain
+    transition to `gate` if `gate` is still `Open`
+    (`Draining { admitting: true, pause: None }`, preserving late-arrival
+    GOAWAY grace) or `Paused(..)` (`Draining { admitting: false, pause: None }`,
+    keeping paused refusal in force, or directly `Closed { closed: now, pause: None }`
+    when active counts are 0). If `gate` is already `Draining` or `Closed` from
+    an earlier admission-only `drain()`/`close()`, `gate` keeps its admitting/
+    closed status (clearing any retained `pause`) while `shutdown` is still
+    installed so `Observer::started()` wakes and drains on the installed
+    deadline. Calling `Trigger::start()` again keeps the first `shutdown`
+    window.
   - **Gap-free promotion of pre-pause admissions into `Serving` (tokio,
     WebSocket, and `io_uring`)**:
     - `moq-tokio` (`Request.active`) and WebSocket listeners already acquire an
@@ -122,12 +149,14 @@ standby handle beside `shutdown::Trigger`).
       acceptance through auth, SETUP, `Serving`, and lease end with zero gap.
 - **Idempotent GOAWAY on `moq_net::Session` (`rs/moq-net/src/session.rs`)**:
   - Keep `Session::goaway(&self, goaway: Goaway) -> Result<(), Error>` unchanged
-    (preserving its `Error::Duplicate` contract for existing callers).
+    (preserving its `Ok(())` on send or already-closed session and
+    `Error::Duplicate` on a second send for existing callers).
   - Add an idempotent `Session::try_goaway(&self, goaway: Goaway) -> Result<bool, Error>`
-    backed by the `goaway::Producer`'s existing state, returning `Ok(true)` if
-    this call sent the GOAWAY and `Ok(false)` if a GOAWAY was already sent, so
-    `moq-relay` never matches `Error::Duplicate` to recognize an expected
-    repeat drain.
+    backed by `goaway::Producer`'s existing state (`rs/moq-net/src/goaway.rs:313`):
+    return `Ok(true)` only when this call actually queues a GOAWAY, and
+    `Ok(false)` whenever nothing is queued (either because a GOAWAY was already
+    queued or because the session is already closed), so `moq-relay` never
+    matches `Error::Duplicate` to recognize an expected repeat drain.
 - **Separate terminal vs pause signals (`rs/moq-relay/src/shutdown.rs`,
   `connection.rs`, `cluster.rs`, `relay.rs`)**:
   - Keep `Observer::started()` and `Observer::deadline()` strictly
@@ -137,11 +166,13 @@ standby handle beside `shutdown::Trigger`).
     `cluster.rs:2365`, remote dial loops at `cluster.rs:2485,2509`, and link
     loops) never exit permanently on `Paused`.
   - Expose pause observation directly from `Admission` through
-    `Observer::pause_state()` (reporting
-    `Paused { generation, started, deadline }` when `state.shutdown.is_none()`
-    and `state.gate` is `Paused`, else `Active`):
-    - Cluster dial loops observe the pause state to hold redials while `Paused`
-      and resume dialing on `resume()`; token rotation ignores it.
+    `Observer::pause_state()` (reporting `Paused(window)` whenever
+    `state.shutdown.is_none()` and `state.gate` carries an active `PauseWindow`,
+    including across admission-only `Draining` and `Closed`, and `Active`
+    otherwise):
+    - Cluster dial loops observe the pause state to hold redials while paused
+      and resume dialing only when `pause_state()` returns to `Active` on an
+      explicit `resume()`; token rotation ignores it.
     - `Trigger::pause(timeout: Duration)` delegates to
       `self.admission.pause(Some(timeout))`. Non-exempt accepted sessions and
       ordinary dialed cluster links send an **untimed** GOAWAY
@@ -219,14 +250,20 @@ standby handle beside `shutdown::Trigger`).
      fresh external sessions, dials fresh replacement cluster links while
      retiring GOAWAY'd ones, keeps token rotation alive, and handles a second
      `pause()` or terminal `start()` on an already-GOAWAY'd session cleanly via
-     `Session::try_goaway` (`Ok(false)`) while enforcing the new deadline.
+     `Session::try_goaway` (`Ok(false)`) while enforcing the new deadline (plus
+     a unit test verifying `try_goaway` returns `Ok(false)` on an already-closed
+     session while `goaway` keeps returning `Ok(())`).
   4. Concurrent `pause()` / `resume()` calls across cloned `Trigger` handles
      and `observer.admission()` never leave `Trigger`, `Observer`, and
      `Admission` out of sync.
-  5. Calling `observer.admission().drain()` / `close()` alone leaves
-     `Observer::started()` pending and `Relay::run` alive until
-     `Trigger::start()` fires, and calling `Trigger::start()` afterwards still
-     installs its shutdown window and drains cleanly.
+  5. Calling `observer.admission().close().await` while idle leaves
+     `Observer::started()` pending and `Relay::run` alive, and a subsequent
+     `Trigger::start()` still writes `shutdown` to the writable producer and
+     completes relay shutdown cleanly. A companion case calls `pause(timeout)`
+     with an open public session ignoring GOAWAY and then awaits
+     `observer.admission().close()`: the active pause window and deadline stay
+     in force through admission-only drain, redials stay held, the session is
+     force-closed at `timeout`, and `close()` resolves on time.
   6. Calling `resume()` after terminal `start()` returns `false`; terminal
      `start()` from `Active` keeps admitting late arrivals with GOAWAY until
      empty, while terminal `start()` from `Paused` keeps refusing new arrivals
