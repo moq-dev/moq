@@ -7568,14 +7568,16 @@ impl TrackRun {
 	}
 
 	/// Where a history range resolved to `resolved` starts once delivery starts at `from`: no
-	/// earlier, unless that leaves it nothing to deliver while this hop names the keys in it it
-	/// will not deliver. Then it starts at the first, so its subscriber waits for those drops
-	/// rather than read the range as empty. A hop that names none, as a live publisher with no
+	/// earlier, unless that leaves it nothing to deliver while this hop names every key from
+	/// one in it through its end that it will not deliver. Then it starts there, so its
+	/// subscriber waits for those drops rather than read the range as empty. A hop that names none, as a live publisher with no
 	/// history handler names no gap, leaves the range empty, as its own readers pass over it.
 	fn history_start(&self, resolved: track::Resolved, from: u64) -> u64 {
 		let start = resolved.start.max(from);
 		match resolved.end {
-			Some(end) if end <= start => self.track.first_reported(resolved.start..end).unwrap_or(start),
+			Some(end) if end <= start => (self.track)
+				.first_reported(resolved.start..end, resolved.floored)
+				.unwrap_or(start),
 			_ => start,
 		}
 	}

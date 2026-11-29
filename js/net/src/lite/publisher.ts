@@ -2130,13 +2130,13 @@ export class Publisher {
 		const perRange = () => hasRanges(this.version) && hooks.placesAsUpstream(track);
 
 		// Where a history range resolved to `range` starts once delivery starts at `from`: no earlier,
-		// unless that leaves it nothing to deliver while this hop names the keys in it it will not
-		// deliver. Then it starts at the first, so its subscriber waits for those drops rather than
-		// read the range as empty. Mirrors the Rust `TrackRun::history_start`.
+		// unless that leaves it nothing to deliver while this hop names every key from one in it
+		// through its end that it will not deliver. Then it starts there, so its subscriber waits for
+		// those drops rather than read the range as empty. Mirrors the Rust `TrackRun::history_start`.
 		const historyStart = (range: Resolved, from: bigint): bigint => {
 			const start = max(range.start, from);
 			if (range.end === undefined || range.end > start) return start;
-			return hooks.firstReported(track, range.start, range.end) ?? start;
+			return hooks.firstReported(track, range.start, range.end, range.floored) ?? start;
 		};
 
 		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up

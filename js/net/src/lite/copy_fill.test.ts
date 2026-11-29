@@ -1117,12 +1117,12 @@ const BEFORE_EVERY_GROUP: Subscription = withMax({
 	order: "ascending",
 });
 
-// The items `reader` hands out through group 66, a gap as its keys.
-async function through66(reader: Subscriber): Promise<(bigint | [bigint, bigint])[]> {
+// The items `reader` hands out through group 66, a gap as its keys, `clock` driving any grace.
+async function through66(clock: Manual, reader: Subscriber): Promise<(bigint | [bigint, bigint])[]> {
 	const ordered = reader.ordered();
 	const got: (bigint | [bigint, bigint])[] = [];
 	while (got.at(-1) !== 66n) {
-		const item = await timeout(Duration.millis(5_000), ordered.nextItem());
+		const item = await clock.drive(timeout(Duration.millis(5_000), ordered.nextItem()));
 		if (!item) throw new Error(`ended after ${got}`);
 		got.push(item.kind === "group" ? item.group.start : [item.start, item.end]);
 	}
@@ -1136,16 +1136,19 @@ async function through66(reader: Subscriber): Promise<(bigint | [bigint, bigint]
 test.each([false, true])(
 	"copy fill: a range before every group reads the same through a copy (copy first: %p)",
 	async (copyFirst) => {
+		const clock = new Manual();
+		const installed = clock.install();
 		const peer = await bare();
 		try {
-			const direct = () => through66(peer.track.subscribe(BEFORE_EVERY_GROUP));
-			const copied = () => through66(peer.remote.track("value").subscribe(BEFORE_EVERY_GROUP));
+			const direct = () => through66(clock, peer.track.subscribe(BEFORE_EVERY_GROUP));
+			const copied = () => through66(clock, peer.remote.track("value").subscribe(BEFORE_EVERY_GROUP));
 			const [first, second] = copyFirst ? [copied, direct] : [direct, copied];
 			const expected: (bigint | [bigint, bigint])[] = [[11n, 21n], 66n];
 			expect(await first()).toEqual(expected);
 			expect(await second()).toEqual(expected);
 		} finally {
 			peer.close();
+			installed.close();
 		}
 	},
 );

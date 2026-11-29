@@ -2133,20 +2133,28 @@ impl TrackState {
 		gone.then_some(run.end)
 	}
 
-	/// The lowest key in `keys` whose loss this track reports, should no group land there: any
-	/// on a local track a history handler serves, which asks it for every key it misses and
-	/// records what it drops, else the lowest recorded dropped or skipped.
-	fn first_reported(&self, keys: ops::Range<u64>) -> Option<u64> {
+	/// The lowest key in `keys` from which this track reports the loss of every key through
+	/// `keys.end`, should no group land there: with `looked_up`, a range whose start a history
+	/// lookup placed, any on a local track a history handler serves, which asks it for every
+	/// key it misses and records what it drops; else the start of the recorded drops and skips
+	/// reaching `keys.end` unbroken.
+	fn first_reported(&self, keys: ops::Range<u64>, looked_up: bool) -> Option<u64> {
 		if keys.is_empty() {
 			return None;
 		}
-		if !self.anchors.received() && self.fills.read().has_handlers() {
+		if looked_up && !self.anchors.received() && self.fills.read().has_handlers() {
 			return Some(keys.start);
 		}
-		let (run, _) = self.drops.overlapping(&keys).next()?;
-		Some(run.start.max(keys.start))
+		let runs: Vec<_> = self.drops.overlapping(&keys).map(|(run, _)| run.clone()).collect();
+		let mut from = keys.end;
+		for run in runs.iter().rev() {
+			if run.end < from {
+				break;
+			}
+			from = run.start;
+		}
+		(from < keys.end).then(|| from.max(keys.start))
 	}
-
 	/// The runs of `keys` outside every whole group's span, where a group may still start:
 	/// none starts inside one (see [`Self::span_end`]).
 	fn outside_spans(&self, keys: ops::Range<u64>) -> Vec<ops::Range<u64>> {
@@ -8741,13 +8749,14 @@ impl Consumer {
 		self.with_state(|state| state?.read().hole_end(key, dropped))
 	}
 
-	/// The lowest key in `keys` whose loss this track reports; see [`Subscriber::first_reported`].
+	/// The lowest key in `keys` from which this track reports every loss; see
+	/// [`Subscriber::first_reported`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(super) fn first_reported(&self, keys: ops::Range<u64>) -> Option<u64> {
+	pub(super) fn first_reported(&self, keys: ops::Range<u64>, looked_up: bool) -> Option<u64> {
 		if let Some(serving) = self.serving() {
-			return serving.first_reported(keys);
+			return serving.first_reported(keys, looked_up);
 		}
-		self.with_state(|state| state?.read().first_reported(keys))
+		self.with_state(|state| state?.read().first_reported(keys, looked_up))
 	}
 
 	/// The parts of `groups` the publisher declared skipped, never to be produced. Parks
@@ -14142,14 +14151,14 @@ impl Subscriber {
 		}
 	}
 
-	/// The lowest key in `keys` whose loss this subscriber's drops report, should no group
-	/// land there: any on a local track a history handler serves, else the lowest the track
-	/// recorded dropped or skipped.
+	/// The lowest key in `keys` from which this subscriber's drops report the loss of every key
+	/// through `keys.end`, should no group land there: with `looked_up`, any on a local track a
+	/// history handler serves, else the start of the recorded drops and skips reaching the end.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn first_reported(&self, keys: ops::Range<u64>) -> Option<u64> {
+	pub(crate) fn first_reported(&self, keys: ops::Range<u64>, looked_up: bool) -> Option<u64> {
 		match &self.inner {
-			Inner::Plain(cursor) => cursor.state.read().first_reported(keys),
-			Inner::Resume(resume, _) => resume.first_reported(keys),
+			Inner::Plain(cursor) => cursor.state.read().first_reported(keys, looked_up),
+			Inner::Resume(resume, _) => resume.first_reported(keys, looked_up),
 		}
 	}
 
@@ -16368,6 +16377,25 @@ mod test {
 		let state = producer.state.read();
 		assert_eq!(state.outside_spans(15..16), Vec::<ops::Range<u64>>::new());
 		assert_eq!(state.outside_spans(0..25), vec![0..11, 20..25]);
+	}
+
+	/// A range below every group is reported from where the recorded drops and skips reach its
+	/// end unbroken, so its subscriber never waits on a key nothing names; with no handler, a
+	/// skip below a hole names nothing past it.
+	#[test]
+	fn first_reported_needs_drops_through_the_end() {
+		let producer = track_producer("test", Info::timed());
+		write_group(&producer, 66);
+		producer.skip_groups(12..13);
+		let reported = |keys: ops::Range<u64>| producer.state.read().first_reported(keys, true);
+		assert_eq!(reported(12..21), None, "13..21 is named by nothing");
+		producer.drop_groups(15..18, StreamError::Old);
+		producer.drop_groups(18..21, StreamError::Cancel);
+		assert_eq!(reported(12..21), Some(15), "adjacent runs reach the end");
+		producer.drop_groups(13..15, StreamError::Cancel);
+		assert_eq!(reported(12..21), Some(12));
+		assert_eq!(reported(14..21), Some(14), "never below the range");
+		assert_eq!(reported(14..14), None);
 	}
 
 	#[test]

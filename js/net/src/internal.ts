@@ -762,8 +762,8 @@ export interface ResumeSource {
 	placesAsUpstream(): boolean;
 	/** Whether the serving copy knows where the live feed is; see `hooks.knowsEdge`. */
 	knowsEdge(): boolean;
-	/** The lowest key of `[start, end)` whose loss the serving copy reports; see `hooks.firstReported`. */
-	firstReported(start: bigint, end: bigint): bigint | undefined;
+	/** The lowest key of `[start, end)` from which the serving copy reports every loss; see `hooks.firstReported`. */
+	firstReported(start: bigint, end: bigint, lookedUp: boolean): bigint | undefined;
 	/** The logical track's declared exclusive end, as the first copy to know it declared it. */
 	end(): Position | undefined;
 	/** The longest run of keys just below `key` any copy knows were never produced. */
@@ -1151,12 +1151,13 @@ export const hooks: {
 	 */
 	placesAsUpstream: (subscriber: Subscriber) => boolean;
 	/**
-	 * The lowest key of `[start, end)` whose loss the subscriber's drops report, should no group land
-	 * there: any on a local track a history handler serves, which asks it for every key it misses,
-	 * else the lowest the track recorded dropped or skipped. Mirrors the Rust
-	 * `track::Subscriber::first_reported`; assigned by `track.ts`.
+	 * The lowest key of `[start, end)` from which the subscriber's drops report the loss of every key
+	 * through `end`, should no group land there: with `lookedUp`, a range whose start a history
+	 * lookup placed, any on a local track a history handler serves, which asks it for every key it
+	 * misses; else the start of the recorded drops and skips reaching `end` unbroken. Mirrors the
+	 * Rust `track::Subscriber::first_reported`; assigned by `track.ts`.
 	 */
-	firstReported: (subscriber: Subscriber, start: bigint, end: bigint) => bigint | undefined;
+	firstReported: (subscriber: Subscriber, start: bigint, end: bigint, lookedUp: boolean) => bigint | undefined;
 	/**
 	 * Whether this hop knows where the live feed is: always on a track's own publisher, and on a
 	 * received copy once its upstream said so or the track ended; assigned by `track.ts`. A relay

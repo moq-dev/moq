@@ -5537,13 +5537,17 @@ export class Subscriber {
 			if (filling === undefined) return floor;
 			return floor === undefined ? filling : min(floor, filling);
 		};
-		hooks.firstReported = (subscriber, start, end) => {
-			if (subscriber.#resume) return subscriber.#resume.firstReported(start, end);
+		hooks.firstReported = (subscriber, start, end, lookedUp) => {
+			if (subscriber.#resume) return subscriber.#resume.firstReported(start, end, lookedUp);
 			if (start >= end) return undefined;
 			const producer = subscriber.#state.producer;
-			if (producer && !receivedCopy(producer) && fillsOf(producer).serving) return start;
-			const run = subscriber.#state.drops.overlapping(start, end)[0];
-			return run && max(run.start, start);
+			if (lookedUp && producer && !receivedCopy(producer) && fillsOf(producer).serving) return start;
+			let from = end;
+			for (const run of subscriber.#state.drops.overlapping(start, end).reverse()) {
+				if (run.end < from) break;
+				from = run.start;
+			}
+			return from < end ? max(from, start) : undefined;
 		};
 		hooks.placesAsUpstream = (subscriber) => {
 			if (subscriber.#resume) return subscriber.#resume.placesAsUpstream();
