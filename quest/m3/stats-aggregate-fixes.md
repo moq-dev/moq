@@ -42,8 +42,13 @@ subscribe that fails while the listing still offers the track. Recommended fix:
 no newer offer departs and re-resolves once, otherwise it keeps waiting as today.
 The existing `rearmed` flag is local to one `advance()` call, while a subscribe
 error arrives on a later poll, so it cannot bound the retry: keep the spent
-retry on `Node`, cleared by a fresh listing `Added` or a route event. Test that a
-valid snapshot after `fail_traffic` on the same track advances the aggregate
+retry on `Node`, cleared by a fresh listing `Added` or a route event. A second
+failure while the track stays listed leaves the node waiting until the listing or
+route changes: a track that fails twice in a row without being re-announced is
+broken at its publisher, and retrying it would need a timer loop this crate
+avoids. Test that a valid snapshot after `fail_traffic` on the same track
+advances the aggregate, and that a second failure waits until the track is
+listed again and then advances
 (found re-reviewing [moq-dev/moq#9723](https://github.com/moq-dev/moq/pull/9723)).
 
 Public API: none beyond the loud refusal of zero values. Wire: none.

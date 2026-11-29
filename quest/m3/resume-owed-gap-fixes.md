@@ -34,8 +34,13 @@ reviewer)`, and adds one regression test per bug.
    the subscriber has no producer (`js/net/src/track.ts:7127`); a remote copy
    gets its producer only after the answer (`js/net/src/lite/subscriber.ts:1748`).
    Fix: in `hooks.owes` (`track.ts:5821`) return `start < end` for a subscriber
-   with no producer that is neither closed nor refused; port the Rust test to
-   `resume.test.ts` with nested and non-nested cases.
+   with no producer that is neither closed nor refused. The read then parks in
+   `#fillOwesBelow` (`resume.ts:1533`), whose wakes register `opened` only for
+   a subscriber that already has a producer (`track.ts:6662`), and the answer
+   assigns `state.producer` (`subscriber.ts:1913`) without notifying anything:
+   add a signal the producer's assignment fires, registered whether or not a
+   producer exists yet. Port the Rust test to `resume.test.ts` with nested and
+   non-nested cases, plus one where only the route's answer wakes the read.
    Caused by [moq-dev/moq#9846](https://github.com/moq-dev/moq/pull/9846) (found by reviewer)
 3. **A group landing during a nested backfill check is skipped.** For a nested
    front copy, `cached()` returns 0 and `cached_in` returns false
@@ -70,9 +75,16 @@ reviewer)`, and adds one regression test per bug.
    (`rs/moq-net/src/model/resume.rs:1494`), which scans only `filter.owed`
    (`rs/moq-net/src/model/track.rs:12100`, `:11945`); a stale skip leaves
    `owed` for `record.skipped` (`track.rs:12965`), so the serving copy folds
-   the gap as delivered and a later widening's reoffer is discarded. Fix: in
-   `Subscriber::lowest_owed`, also take the lowest skipped run that still
-   holds a cached, undelivered group fresh at the track's Max Age.
+   the gap as delivered and a later widening's reoffer is discarded. A cached
+   copy is not the right test: `prune_skipped` releases a skipped run with no
+   read cache slot at once, `fold_below` then counts it as handed out, and
+   delivery would depend on what a copy holds. Fix: keep a skipped,
+   undelivered run owed while any budget the reader can still widen to may
+   read it, whether or not a copy caches it, in both the replaced-copy bound
+   (`Subscriber::lowest_owed`) and the serving copy's bound
+   (`record.skipped.lowest()`), so a single-copy reader is covered too; test a
+   single-copy reader whose skipped group no copy caches being refetched
+   after the budget widens.
    Caused by [moq-dev/moq#9750](https://github.com/moq-dev/moq/pull/9750) (found by reviewer)
 
 Public API: none. Wire: none.

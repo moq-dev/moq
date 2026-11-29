@@ -106,14 +106,17 @@ Scope:
      `moq-hls` only for renditions that can resize in band, as
      `hls-server-lifecycle.md` decides by codec and sample entry. Media
      payload bytes for catalog-described renditions are fetched only when an
-     HTTP client requests a segment.
+     HTTP client requests a segment, except for the ambiguous-marker probe
+     above, whose reads are counted apart.
 4. **Storage-traffic tests (`rs/moq-hls/src/export/archive_tests.rs`):**
    - Tighten `archive_tests.rs` on multi-rendition catalog-described recordings
      to record every GET range from a cold `Consumer::open`, counting catalog
      reads apart from media-track reads, and assert that open and
      `master.m3u8` fetch no media payload bytes (header-only ranged reads of a
      frame table are allowed), `media.m3u8` performs only
-     ranged frame-table reads for the requested rendition alone, and a segment
+     ranged frame-table reads for the requested rendition alone, plus the
+     marker-probe reads of an ambiguous tiny frame, counted separately and
+     zero on a recording without one, and a segment
      request downloads only payload bytes covering that segment's groups.
    - An archive recording a codec change partway through renders the right
      init per segment, and a skip that arrives after the last media object was

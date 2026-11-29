@@ -15,7 +15,11 @@ starts only after the budget is spent: the target is recovery within the
 budget plus one bounded, measured handover (opening the payload subscription
 and its first frame). Requiring recovery inside the budget would need an
 earlier trigger instead (found re-reviewing
-[moq-dev/moq#9690](https://github.com/moq-dev/moq/pull/9690)).
+[moq-dev/moq#9690](https://github.com/moq-dev/moq/pull/9690)). A frame the
+standby reported and the active route has not delivered counts as lag from
+when the standby reported it, so it triggers once the budget elapses even if
+the track then goes quiet, rather than waiting for a later frame's
+timestamp to widen the gap.
 
 ## Plan
 

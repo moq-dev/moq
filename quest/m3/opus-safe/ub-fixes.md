@@ -24,8 +24,10 @@ so the optimizer may break it at any time. The fixing PR lists each culprit unde
   `silk_decoder_state` (`rs/moq-opus/src/silk/init_decoder.rs:15`), which holds `&'static`
   table fields (`structs.rs:79-89`), on every init and reset (`opus_decoder.rs:147`, `:386`,
   `:918`; `dec_API.rs:56`, `:100`). Make those fields `Option<&'static ...>` set by
-  `silk_decoder_set_fs`, or write a complete typed default state instead of zeroing through a
-  typed reference. Caused by [moq-dev/moq#9578](https://github.com/moq-dev/moq/pull/9578) (found
+  `silk_decoder_set_fs`, or write a complete typed default state through a raw pointer
+  (`ptr::write`) before any reference to it exists: `opus_decoder_init` zeroes the whole
+  allocation first, and `silk_InitDecoder` (`dec_API.rs:56-59`) already forms `&mut` over each
+  zeroed channel state, so a typed default written only inside `silk_init_decoder` is too late. Caused by [moq-dev/moq#9578](https://github.com/moq-dev/moq/pull/9578) (found
   by reviewer).
 - **Decoding borrows the caller's packet as `&mut`.** The safe `decode_float(&self, packet:
   &[u8])` passes `packet.as_ptr()` down, and `rs/moq-opus/src/src/opus_decoder.rs:297` and

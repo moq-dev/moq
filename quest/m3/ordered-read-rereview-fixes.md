@@ -34,10 +34,16 @@ mocked time, mirrored in `js/net` where JS has the same path).
    (`js/net/src/track.ts:6853`) hands out a buffered group past the held one,
    which `track.ts:6857` then turns into idle: the group is lost and its
    consumer never closed. Rust keeps the held group and returns it
-   (`rs/moq-net/src/model/track.rs:15640-15652`). Fix: when the read is a
-   group, keep `items.held`, call `#settled(start, start + 1n)`, and return it,
-   as `track.ts:6822-6825` does; add the `ordered.test.ts` case at `:570`
-   without its `{ start: 4n }` range.
+   (`rs/moq-net/src/model/track.rs:15640-15652`). Returning the held group H
+   alone still loses the buffered group J the call consumed, and returning J
+   while H stays held breaks the order, so the fix must leave J in the buffer:
+   in this branch poll only for the track or the read ending (`done` or
+   `error`) without taking a group, keep `items.held`, and go idle until the
+   placed ranges widen. Check that Rust's `Held::Wait` arm, which falls through
+   to `poll_next_group`, cannot hand out a group past the held one either, and
+   fix it the same way if it can. Add the `ordered.test.ts` case at `:570`
+   without its `{ start: 4n }` range: a held H, a buffered J above H, and no
+   placed range above H, asserting J is neither lost nor read before H.
    Caused by [moq-dev/moq#9577](https://github.com/moq-dev/moq/pull/9577) (found by reviewer)
 3. **An ordered read misses the first-frame wake behind a gap.** `poll_owed`
    (`rs/moq-net/src/model/track.rs:12192`) calls `poll_drifted` without

@@ -19,8 +19,11 @@ fast report, and a replay on a catalog whose clock was fixed beforehand).
   usable sender report each stream is placed on its own fastest arrival (`client.rs:498`,
   `:525`). Audio and video then differ by their encoder latencies for the whole session, while
   the shared RTP-Info origin, and the A/V mapping of a report on a wrong camera clock, go unused.
-  When every stream has RTP-Info or a sender report, keep each stream's offset from that shared
-  mapping and place the group once on its arrivals; keep publishing frames from before
+  When the streams share an anchor, keep each stream's offset from that shared mapping and place
+  the group once on its arrivals. RTP-Info maps to presentation time and a sender report to wall
+  time, so the anchor is every stream having RTP-Info, every stream having a sender report, or a
+  stream with both linking the two; with mixed mappings and no linking stream, place each stream
+  alone as today, since neither clock fixes the A/V offset; keep publishing frames from before
   `rtptime` up to `LEAD`. Caused by [moq-dev/moq#9633](https://github.com/moq-dev/moq/pull/9633)
   (found by reviewer).
 - **A replay hides a fast camera clock.** A keyframe captured 4 s ago arrives looking 1 s old on

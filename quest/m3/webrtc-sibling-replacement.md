@@ -23,10 +23,14 @@ A replacement publisher starts its own timeline, far below a long-running publis
 At a handover to a different publisher, map the new subscription's timestamps onto the line's RTP
 timeline (offset = playhead + one frame - first keyframe timestamp) instead of requiring a
 timestamp past the playhead (found re-reviewing
-[moq-dev/moq#9850](https://github.com/moq-dev/moq/pull/9850)).
+[moq-dev/moq#9850](https://github.com/moq-dev/moq/pull/9850)). Timestamps belong to the
+broadcast's timeline, so compute that offset once per replacement broadcast from the first line
+to hand over and apply it to every line following that broadcast, keeping the audio and video
+separation the new publisher gave them.
 
 Tests, beside the existing "moved to a sibling broadcast" case and with the catalog unchanged: an
-overlapping takeover, a disappear-then-return, and a replacement whose first keyframe starts below
-the old playhead.
+overlapping takeover, a disappear-then-return, a replacement whose first keyframe starts below
+the old playhead, and an audio and video replacement whose first frames are 200 ms apart and stay
+200 ms apart after the handover.
 
 Public API: none. Wire: none.
