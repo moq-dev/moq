@@ -25,7 +25,7 @@ dependencyResolutionManagement {
 
 // build.gradle.kts
 dependencies {
-    implementation("dev.moq:moq:0.5.1")
+    implementation("dev.moq:moq:<version>")   // latest: https://maven.moq.dev/dev/moq/moq/maven-metadata.xml
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
 }
 ```
@@ -119,7 +119,7 @@ Every `moq-ffi-v*` tag's Release FFI run calls `release-kt-ffi.yml`, which stage
 
 The upload publishes one module at a time, `moq-ffi` before the wrapper that depends on it: a module's artifact files, with their checksums, go up before its `maven-metadata.xml` files, variants before the root. A version counts as published once its root's metadata lists it, and a wrapper that fails to upload never holds back the `moq-ffi` before it. A published file never changes: one the bucket already holds must match, so rerunning the failed publish job resumes the same staged bundle, even after its metadata. The wrapper is skipped when maven.moq.dev already lists its version. The daily Smoke on `main` has a Kotlin cell that builds against the newest stable wrapper and bindings on maven.moq.dev, resolved from there only, and fails if the newest `moq-ffi-v*` release or any version it checks is missing from their metadata.
 
-Retry a failed publish only by rerunning that run's publish job: any other run restages the bundle with fresh signatures, which the bucket refuses for files it already holds. Dispatching `release-kt-ffi.yml` on a tag runs that tag's own workflow, so publish a tag no run ever staged, such as one cut before this publisher existed, from `release` instead, naming it; the run stages the tag's `kt/` sources with the libraries and bindings its Release FFI run built:
+Retry a failed publish only by rerunning that run's publish job: any other run restages the bundle with fresh signatures, which the bucket refuses for files it already holds. A module version an attempt left half-uploaded fails every other run's upload of it, before that run writes any of its files, until the attempt's publish job is rerun; for a wrapper, bumping `moq.version` also clears it. Dispatching `release-kt-ffi.yml` on a tag runs that tag's own workflow, so publish a tag no run ever staged, such as one cut before this publisher existed, from `release` instead, naming it; the run stages the tag's `kt/` sources with the libraries and bindings its Release FFI run built:
 
 ```sh
 gh workflow run release-kt-ffi.yml --repo moq-dev/moq --ref release -f tag=moq-ffi-v0.4.28

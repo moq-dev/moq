@@ -30,6 +30,13 @@ class Bucket:
             if self.files.get(f"{directory}/{path.name}") != path.read_text():
                 raise RuntimeError(f"differs: {directory}/{path.name}")
 
+    def verify_held(self, local, directory):
+        for key, data in self.files.items():
+            if key.startswith(f"{directory}/"):
+                staged = local / key.removeprefix(f"{directory}/")
+                if not staged.is_file() or staged.read_text() != data:
+                    raise RuntimeError(f"differs: {key}")
+
     def put_immutable(self, local, directory):
         for path in sorted(local.iterdir()):
             key = f"{directory}/{path.name}"
@@ -186,10 +193,13 @@ class UploadTest(unittest.TestCase):
         # The next tag restages the same wrapper version with fresh signatures.
         staged = self.stage("a", "moq", "0.5.4", ["jvm"], content="rebuilt", depends="moq-ffi")
         self.stage("a", "moq-ffi", "0.4.29", ["jvm"])
-        with self.assertRaisesRegex(RuntimeError, "immutable file modified"):
+        before = {key: data for key, data in self.bucket.files.items() if key.startswith("dev/moq/moq-jvm/")}
+        with self.assertRaisesRegex(RuntimeError, "differs: dev/moq/moq-jvm/0.5.4/"):
             self.run_upload(staged, reuse=["dev.moq:moq"])
         self.assertEqual(self.versions("moq-ffi"), ["0.4.29"])
-        self.assertNotIn("dev/moq/moq/maven-metadata.xml", self.bucket.files)
+        # The new bundle added nothing to the wrapper, so rerunning the old one still fits.
+        wrapper_files = {key: data for key, data in self.bucket.files.items() if key.startswith("dev/moq/moq")}
+        self.assertEqual({key for key in wrapper_files if not key.startswith("dev/moq/moq-ffi")}, set(before))
 
     def test_a_retry_resumes_an_interrupted_upload(self):
         root = self.stage("a", "moq-ffi", "0.4.28", ["jvm"])
@@ -206,7 +216,7 @@ class UploadTest(unittest.TestCase):
         first = self.stage("a", "moq-ffi", "0.4.28", ["jvm"])
         jvm = upload.discover(first)["dev.moq:moq-ffi-jvm"]
         self.bucket.put_immutable(jvm.dir, "dev/moq/moq-ffi-jvm/0.4.28")
-        with self.assertRaisesRegex(RuntimeError, "immutable file modified"):
+        with self.assertRaisesRegex(RuntimeError, "differs"):
             self.run_upload(self.stage("b", "moq-ffi", "0.4.28", ["jvm"], content="rebuilt"))
         self.assertNotIn("dev/moq/moq-ffi/maven-metadata.xml", self.bucket.files)
 

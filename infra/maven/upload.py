@@ -226,6 +226,13 @@ class Rclone:
         """Fail unless the bucket holds each of the directory's files unchanged."""
         self.run("check", str(local), f"{self.remote}/{directory}", "--one-way")
 
+    def verify_held(self, local, directory):
+        """Fail unless each file the bucket already holds in the directory matches the local one."""
+        # Listed from the bucket root, which lists empty rather than failing
+        # when the directory does not exist yet.
+        if self.run("lsf", "-R", "--files-only", "--include", f"/{directory}/**", self.remote).strip():
+            self.run("check", f"{self.remote}/{directory}", str(local), "--one-way")
+
     def put_immutable(self, local, directory):
         """Upload a directory's files, refusing to replace a different one."""
         self.run(
@@ -276,6 +283,11 @@ def upload(root, bucket, reuse, now):
     with tempfile.TemporaryDirectory() as scratch:
         for module in grouped:
             reused = module[-1].coord in skipped
+            # Before writing anything, so a different bundle over a half-uploaded
+            # module adds none of its files, and a rerun of the original still fits.
+            if not reused and module[-1].coord not in published:
+                for publication in module:
+                    bucket.verify_held(publication.dir, f"{publication.path}/{publication.version}")
             for publication in [] if reused else module:
                 directory = f"{publication.path}/{publication.version}"
                 if module[-1].coord in published:
