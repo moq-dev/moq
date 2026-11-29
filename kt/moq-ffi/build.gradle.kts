@@ -123,7 +123,8 @@ if (androidEnabled) {
         namespace = "dev.moq.ffi"
         compileSdk = 35
         defaultConfig {
-            minSdk = 24
+            // MediaCodec, the bindings' hardware video codec, needs API 26.
+            minSdk = 26
             ndk {
                 abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
             }

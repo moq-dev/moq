@@ -311,7 +311,8 @@ codegen-units = 1
 strip = "symbols"
 
 # UniFFI reads ELF's regular symbol table to generate bindings, including in
-# maturin and downstream generators. Remove debug data but retain that metadata.
+# maturin and downstream generators. Remove debug data but retain that metadata;
+# rs/moq-ffi/build.rs drops the local symbols at link time.
 [profile.release.package.moq-ffi]
 strip = "debuginfo"
 

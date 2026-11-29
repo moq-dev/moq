@@ -31,9 +31,11 @@ builds ([#5549](https://github.com/moq-dev/moq/pull/5549)).
   ([#5573](https://github.com/moq-dev/moq/pull/5573)).
 - Missing publisher names or an API error fail loudly. No publication is polled.
 
-`sh/size/release.py` reads shared native libraries under the existing Go size
-history keys and excludes Android/iOS libraries already counted inside their
-language packages. `just gh test` covers these rules with local fixtures.
+`sh/size/release.py` reads the shared staticlibs under the existing Go size
+history keys and excludes the Android/iOS ones already counted inside their
+language packages. It also tracks every target's shared library deflated,
+from `default-lib-*` and Dart's two `dart-lib-*` targets. `just gh test` covers
+these rules with local fixtures.
 
 ## C++
 
