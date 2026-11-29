@@ -1,9 +1,9 @@
 use crate::limits::DATAGRAM_WINDOW;
 
-/// Datagram duplicate suppression: a 1024-bit sliding bitmask below the greatest opened sequence.
+/// Datagram duplicate suppression: a 1024-bit sliding bitmask below the greatest opened timestamp value.
 ///
 /// Only successful opens are marked, so a forged datagram never burns a real one.
-/// Sequences below the window are unknown, not duplicates: an operational gap.
+/// Timestamps below the window are unknown, not duplicates: an operational gap.
 #[derive(Default)]
 pub(crate) struct DatagramWindow {
 	highest: Option<u64>,
