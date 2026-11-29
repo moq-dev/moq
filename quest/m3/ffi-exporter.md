@@ -169,6 +169,33 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   - [Dart on iOS](/quest/m4/dart-ios.md)'s verdict then applies to rust2's
     package: dropping the iOS targets, if it comes to that, is a change in
     rust2's builder rather than in `release-dart-ffi.yml`.
+- **Kotlin FFI release and Android debug symbols** (from
+  [kixel-ai/rust2#1104](https://github.com/kixel-ai/rust2/pull/1104), folded
+  here 2026-11-29): `rust2`'s `bindings.yml` strips DWARF from Android AARs
+  (shrinking `moq-ffi`'s AAR from 152.7 MB to 45.9 MB) and emits an
+  `android-symbols` output plus a `<name>-android-symbols` artifact
+  (`<crate>-<version>-android-symbols.zip`, with matching GNU build IDs).
+  `package.py init`'s `release.yml` template downloads that ZIP when
+  `android-symbols == 'true'`, attests it (provenance and Kotlin SBOM), and
+  uploads it to the GitHub Release, with Maven publishing waiting on
+  `github-release` so the stripped AAR ships only once its symbols are public.
+  - Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ fold `kixel-ai/rust2#1104`
+    here rather than adding a separate `release.yml` sync quest, since `moq`
+    has no `release.yml` or `rust2` pin until this switch lands and
+    `package.py init` at a post-`#1104` commit generates the `android-symbols`
+    download, attestation, and upload lines directly (rejected: separate quest;
+    Drop).
+  - Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ keep publishing Kotlin
+    (`dev.moq:moq-ffi` and `dev.moq:moq`) to self-hosted `maven.moq.dev` on
+    Backblaze B2 ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905)),
+    waiting on `github-release` so `android-symbols.zip` is public before the
+    stripped AAR publishes (rejected: returning to Maven Central via `rust2`'s
+    template, which still exceeds Central's 78 MB monthly quota past one
+    release a month even at 45.9 MB; deferring the choice). Consume
+    `bindings.yml`'s `<crate>-maven` artifact for `maven.moq.dev` (either via a
+    custom/B2 publish target in `rust2`'s template or a workflow job publishing
+    `<crate>-maven` after `github-release`) while `release.yml` hosts and
+    attests `android-symbols.zip` on the GitHub Release.
 - Zero-default durations (Decided 2026-11-03 (maintainer, follow-up planning after the 2026-11-03 /quest-afk and /quest-complete runs), from
   [moq-dev/moq#7697](https://github.com/moq-dev/moq/pull/7697)): the
   exporter gives generated duration fields a zero default, so a bare C++
