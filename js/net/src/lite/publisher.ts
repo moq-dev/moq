@@ -2130,12 +2130,13 @@ export class Publisher {
 		const perRange = () => hasRanges(this.version) && hooks.placesAsUpstream(track);
 
 		// Where a history range resolved to `range` starts once delivery starts at `from`: no earlier,
-		// unless that leaves it nothing to deliver. Then it starts at its own start, since this hop
-		// accounts for every key of a range it was asked, a group or a drop, so its subscriber waits
-		// for those drops rather than read the range as empty. Mirrors the Rust `TrackRun::history_start`.
+		// unless that leaves it nothing to deliver while this hop names the keys in it it will not
+		// deliver. Then it starts at the first, so its subscriber waits for those drops rather than
+		// read the range as empty. Mirrors the Rust `TrackRun::history_start`.
 		const historyStart = (range: Resolved, from: bigint): bigint => {
 			const start = max(range.start, from);
-			return range.end !== undefined && range.end <= start ? range.start : start;
+			if (range.end === undefined || range.end > start) return start;
+			return hooks.firstReported(track, range.start, range.end) ?? start;
 		};
 
 		// Resolve delivery at `from`, `position` the newest this hop saw, then name the groups given up
@@ -2168,7 +2169,7 @@ export class Publisher {
 				// A live join starts where it was placed, past the groups its max expired, which may be
 				// below where delivery starts: a relay serves first the groups it holds, before those the
 				// join is owed arrive. It moves delivery down to it. Any other range starts no earlier
-				// than delivery.
+				// than delivery, unless this hop names the keys of one that leaves empty (see `historyStart`).
 				const budget = unstarted.get(id)?.joins;
 				if (budget === undefined && reaches && !range.floored) continue;
 				const start =
@@ -2317,7 +2318,8 @@ export class Publisher {
 					// subscriber reads its answer as the join's start, so its groups from there are owed,
 					// and delivery now starts there too. So does a range naming a group on a copy that
 					// places it as its upstream answered. One reaching back there starts where the copy's
-					// feed does, once the copy knows. Any other range starts no earlier than delivery.
+					// feed does, once the copy knows. Any other range starts no earlier than delivery, unless
+					// this hop names the keys of one that leaves empty (see `historyStart`).
 					if (ask?.joins !== undefined) start = hooks.joinStart(track, range.start, ask.joins);
 					else if (per && range.floored) start = range.start;
 					else if (per) {

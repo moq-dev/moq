@@ -2529,6 +2529,13 @@ class Reader implements ResumeSource {
 		return serving !== undefined && hooks.knowsEdge(serving.sub);
 	}
 
+	/** The lowest key of `[start, end)` whose loss the serving copy reports; see `hooks.firstReported`. */
+	firstReported(start: bigint, end: bigint): bigint | undefined {
+		this.sync();
+		const serving = this.#serving();
+		return serving && hooks.firstReported(serving.sub, start, end);
+	}
+
 	end(): track.Position | undefined {
 		this.sync();
 		return this.#learnEnd();

@@ -210,7 +210,8 @@ pub enum Start {
 	/// none does, a hop whose [`Requests`](crate::track::Requests) handler serves its history
 	/// asks it for the group containing the time (see
 	/// [`FillGroups::floor`](crate::track::FillGroups::floor)), reading nothing until it
-	/// answers; otherwise, or when the handler can't tell, it reaches back to the oldest group.
+	/// answers, and starts past the time once it says no group starts at or before it;
+	/// otherwise, or when the handler can't tell, it reaches back to the oldest group.
 	/// While no group is held at all it waits for one, reading nothing of its range meanwhile.
 	/// A relay's copy that can't tell which group contains a time asks its upstream and waits
 	/// for the answer.

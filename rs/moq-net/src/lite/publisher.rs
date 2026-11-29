@@ -6766,9 +6766,13 @@ impl TrackRun {
 			let Some(resolved) = resolved else {
 				continue;
 			};
-			let start = match resolved.floored {
-				true => crate::track::Start::Time(resolved.start),
-				false => range.start,
+			let start = match (resolved.floored, range.start) {
+				// A time no group starts at or before resolves one past it, which the asked time
+				// resolves to again, while a time pinned there would be looked up afresh and
+				// move past it.
+				(true, crate::track::Start::Time(time)) if resolved.start == time.saturating_add(1) => range.start,
+				(true, _) => crate::track::Start::Time(resolved.start),
+				(false, _) => range.start,
 			};
 			// An end resolves once it settles; until then it stays as given. One settled at
 			// group 0 holds nothing.
@@ -6859,7 +6863,8 @@ impl TrackRun {
 					// start, so its groups from there are owed, and delivery now starts there too.
 					// So does a range naming a group on a copy that places it as its upstream
 					// answered. One reaching back there starts where the copy's feed does, once the
-					// copy knows. Any other range starts no earlier than delivery.
+					// copy knows. Any other range starts no earlier than delivery, unless this hop names the
+					// keys of one that leaves empty (see `Self::history_start`).
 					let start = match asked.joins {
 						Some(budget) => self.track.join_start(resolved.start, budget),
 						None if per_range && resolved.floored => resolved.start,
@@ -7563,16 +7568,18 @@ impl TrackRun {
 	}
 
 	/// Where a history range resolved to `resolved` starts once delivery starts at `from`: no
-	/// earlier, unless that leaves it nothing to deliver. Then it starts at its own start, since
-	/// this hop accounts for every key of a range it was asked, a group or a drop, so its
-	/// subscriber waits for those drops rather than read the range as empty.
+	/// earlier, unless that leaves it nothing to deliver while this hop names the keys in it it
+	/// will not deliver. Then it starts at the first, so its subscriber waits for those drops
+	/// rather than read the range as empty. A hop that names none, as a live publisher with no
+	/// history handler names no gap, leaves the range empty, as its own readers pass over it.
 	fn history_start(&self, resolved: track::Resolved, from: u64) -> u64 {
 		let start = resolved.start.max(from);
 		match resolved.end {
-			Some(end) if end <= start => resolved.start,
+			Some(end) if end <= start => self.track.first_reported(resolved.start..end).unwrap_or(start),
 			_ => start,
 		}
 	}
+
 	/// Lite-07: whether the track is a relay's copy that places each range only where its
 	/// upstream would, from that upstream's answer for it or groups proving it, so a range it
 	/// placed waits on no other. A copy that places ranges from whatever groups it holds, or a
@@ -7817,7 +7824,8 @@ impl TrackRun {
 			if asked.live && largest == lite::Edge::Unknown {
 				continue;
 			}
-			// A live join placed below where delivery starts moves delivery down to it.
+			// A live join placed below where delivery starts moves delivery down to it, as does a
+			// history range answered at its own start there (see `Self::history_start`).
 			lowest = at.map_or(lowest, |at| lowest.min(at));
 			self.buffer_start(lite::SubscribeStart { id, start: at, largest }, writer)?;
 		}
@@ -13149,6 +13157,61 @@ mod serve_group_test {
 		let kept = run.requested.ranges[&0];
 		assert_eq!(kept.start, crate::track::Start::Time(4000), "where it resolved");
 		assert_eq!((kept.priority, kept.order), (7, Order::Ascending));
+	}
+
+	/// A retune keeps a time range a lookup dropped from 0 where it resolved, one past its time,
+	/// rather than pinning that key as a time of its own, which a lookup would move past again.
+	#[kio::test]
+	async fn lite07_a_retune_keeps_a_time_range_past_every_group_where_it_resolved() {
+		let mut track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		let requests = track.requests();
+		let session = SinkSession::new(Log::default()).with_groups().with_unacked_fin();
+		let range = lite::Range {
+			start: Some(lite::Anchor::Time(4500)),
+			end: Some(lite::Anchor::Time(4600)),
+			..history_at(2, Order::Descending)
+		};
+		let (mut run, mut writer, _) = lite07_policy_run(session, &track, &[range]);
+		write_group(&mut track, 5000, 5000);
+		let waiter = kio::Waiter::noop();
+		// Drop every lookup and miss the handler is asked, as one holding nothing there does.
+		let mut settle = |run: &mut TrackRun, writer: &mut Writer<_, _>| {
+			for _ in 0..100 {
+				let _ = run.poll_step(writer, &waiter);
+				while let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) {
+					fill.drop_groups(fill.start().group..fill.end());
+				}
+			}
+		};
+		settle(&mut run, &mut writer);
+		assert_eq!(run.track.resolved_range(0).map(|resolved| resolved.start), Some(4501));
+
+		let retuned = range.with_policy(lite::Policy {
+			priority: 7,
+			order: Order::Ascending,
+		});
+		run.update(lite::SubscribeUpdate {
+			wanted_group: None,
+			priority: 7,
+			max_delay: None,
+			ranges: lite::Applied::Edit {
+				retired: Vec::new(),
+				added: Vec::new(),
+				retuned: vec![(0, retuned)],
+			},
+			order: Order::Ascending,
+		});
+		assert_eq!(
+			run.requested.ranges[&0].start,
+			crate::track::Start::Time(4500),
+			"as asked"
+		);
+		settle(&mut run, &mut writer);
+		assert_eq!(run.track.resolved_range(0).map(|resolved| resolved.start), Some(4501));
 	}
 
 	/// A copy fed over a wire before lite-07, whose answers say nothing of the live edge, learns
