@@ -200,7 +200,7 @@ impl Producer {
 		let mut sub = copy.subscribe(demand);
 		// Until a reader's copy counts what it reads, stand in for them, so a group that lands
 		// first is still owed.
-		sub.stand_in();
+		sub.stand_in(track::Front::of(&self.readers));
 		// Once subscribed, so the copy's state exists to hold the loan.
 		if let (Some(head), Some(resume)) = (head, resume) {
 			sub.lend_head(resume.group, head);
@@ -1067,10 +1067,10 @@ impl Copy {
 
 	/// Count what this copy reads within the reader's local `groups` while it waits on its
 	/// info, so a group that lands first is owed from now, not once the reader first polls.
-	fn reading(&mut self, groups: (u64, Option<u64>)) {
+	fn reading(&mut self, front: track::Front, groups: (u64, Option<u64>)) {
 		let start = self.start(groups.0);
 		if let Sub::Pending(pending) = &mut self.sub {
-			pending.reading(start, groups.1);
+			pending.reading(front, start, groups.1);
 		}
 	}
 
@@ -2297,6 +2297,11 @@ struct Reader {
 }
 
 impl Reader {
+	/// The front this reader reads through, which its copies count for until it reads them.
+	fn front(&self) -> track::Front {
+		track::Front::of(&self.route.readers)
+	}
+
 	/// The ranges in `preferences`, from the reader's own, each as a new copy is asked for
 	/// it: from the boundary a switch splits at, its anchors where the serving copy placed
 	/// them.
@@ -2746,7 +2751,7 @@ impl Reader {
 			feeds: true,
 			drains: BTreeSet::new(),
 		};
-		copy.reading(self.groups);
+		copy.reading(self.front(), self.groups);
 		self.copies.push(copy);
 		self.learn_end(None);
 	}
@@ -3810,9 +3815,10 @@ impl Reader {
 	fn set_range(&mut self, start: u64, end: Option<u64>, delivered: &Delivered) {
 		let passed = std::mem::replace(&mut self.groups, (start, end)).0;
 		self.capped.wake();
+		let front = self.front();
 		for copy in &mut self.copies {
 			copy.reopen();
-			copy.reading((start, end));
+			copy.reading(front, (start, end));
 			let start = copy.start(start);
 			if let Sub::Ready(sub) = &mut copy.sub {
 				sub.set_range((Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded)));
@@ -3906,7 +3912,7 @@ impl Reader {
 			feeds: true,
 			drains: BTreeSet::new(),
 		};
-		copy.reading(self.groups);
+		copy.reading(self.front(), self.groups);
 		// The last copy stays the newest route's own.
 		self.copies.insert(self.copies.len() - 1, copy);
 	}

@@ -47,7 +47,7 @@ pub(crate) fn answer_elsewhere() {
 }
 
 mod admits;
-pub(super) use admits::Admits;
+pub(super) use admits::{Admits, Front};
 mod fill;
 mod held;
 mod hole;
@@ -6852,7 +6852,7 @@ impl Producer {
 			name: self.name.clone(),
 			broadcast,
 			info,
-			inner: Inner::Plain(Cursor::new(self.state.consume(), subscription)),
+			inner: Inner::Plain(Cursor::new(self.state.consume(), subscription, None)),
 			// A producer-side (in-process) subscribe is not egress: stay untagged.
 			stats: stats::Scope::default(),
 			_stats_sub: stats::Subscription::default(),
@@ -8986,11 +8986,11 @@ pub struct Subscribing {
 }
 
 impl Subscribing {
-	/// Count every group from `floor` below `cap` as admitted until the subscriber's cursor
-	/// counts what it reads, for a reader that resolves this later: until then nothing knows
-	/// which of them it will pick up, and one it would must not read on past its start. Called
-	/// again as those local bounds move.
-	pub(super) fn reading(&mut self, floor: u64, cap: Option<u64>) {
+	/// Count every group from `floor` below `cap` as admitted for a reader of `front` until
+	/// the subscriber's cursor counts what it reads, for a reader that resolves this later:
+	/// until then nothing knows which of them it will pick up, and one it would must not read
+	/// on past its start. Called again as those local bounds move.
+	pub(super) fn reading(&mut self, front: Front, floor: u64, cap: Option<u64>) {
 		let admitted = Admitted {
 			groups: None,
 			floor,
@@ -9000,17 +9000,26 @@ impl Subscribing {
 			Some(Placeholder::Reader(counted)) => counted.set(admitted),
 			_ => {
 				let cache = self.state.read().cache.clone();
-				self.admits = Some(Box::new(Placeholder::Reader(admits::Counted::new(cache, admitted))));
+				let counted = admits::Counted::new(cache, admitted, Some(front));
+				self.admits = Some(Box::new(Placeholder::Reader(counted)));
 			}
 		}
 	}
 
-	/// Stand in for the readers whose demand this subscription holds, admitting every group
-	/// until the first of them counts on the track: its own reading starts later, and a group
-	/// that lands first is still theirs.
-	pub(super) fn stand_in(&mut self) {
+	/// Stand in for `front`'s readers, whose demand this subscription holds, admitting every
+	/// group while none of them counts on the track: their own reading starts later, and a
+	/// group that lands first is still theirs.
+	pub(super) fn stand_in(&mut self, front: Front) {
 		let cache = self.state.read().cache.clone();
-		self.admits = Some(Box::new(Placeholder::StandIn(admits::StandIn::new(cache))));
+		self.admits = Some(Box::new(Placeholder::StandIn(admits::StandIn::new(cache, front))));
+	}
+
+	/// The relay front whose reader this subscription counts for, if one's.
+	fn front(&self) -> Option<Front> {
+		match self.admits.as_deref()? {
+			Placeholder::Reader(counted) => counted.front(),
+			Placeholder::StandIn(_) => None,
+		}
 	}
 
 	/// Lend `head` to group `key` of the subscribed copy; see [`Consumer::lend_head`].
@@ -9057,7 +9066,7 @@ impl Subscribing {
 					record: Record::default(),
 				},
 			),
-			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone())),
+			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone(), self.front())),
 		};
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
@@ -11071,7 +11080,8 @@ struct Filter {
 }
 
 impl Cursor {
-	fn new(state: kio::Consumer<TrackState>, subscription: Preferences) -> Self {
+	/// A cursor reading `state` by `subscription`, counted for a reader of `front` if one's.
+	fn new(state: kio::Consumer<TrackState>, subscription: Preferences, front: Option<Front>) -> Self {
 		// The ranges floor the cursor, raised for a live join by its lag, and the budget
 		// picks where above it to start, timed or not: delivery skips the cached groups it
 		// already judges stale, on whichever clock convicts them.
@@ -11113,6 +11123,7 @@ impl Cursor {
 		let counted = admits::Counted::new(
 			cache.clone(),
 			Admitted::new(&filter.window, filter.window.floor().unwrap_or(0), None),
+			front,
 		);
 		let mut cursor = Self {
 			state,

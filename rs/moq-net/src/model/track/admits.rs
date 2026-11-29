@@ -9,15 +9,29 @@
 //! whatever the audience, and a move costs what moved.
 //!
 //! A reader's subscription to a relayed copy counts every group within its local bounds until
-//! its cursor exists (see `Subscribing::reading`). The relay's own subscription on a copy only
-//! holds its readers' demand upstream, and stands in for them until the first reader counts
-//! here (see `Subscribing::stand_in`): until then, a group that lands is still owed to them.
+//! its cursor exists (see `Subscribing::reading`). A relay front's own subscription on a copy
+//! only holds its readers' demand upstream, and stands in for them while none of that front's
+//! readers counts here (see `Subscribing::stand_in`): until one does, a group that lands is
+//! still owed to them, whatever other fronts sharing the copy read.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::Poll;
 
 use super::{Admitted, Cover};
 use crate::cache;
+
+/// The relay front a stand-in or a reader's count belongs to, by the address of its readers'
+/// list, which lives as long as the front.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::model) struct Front(usize);
+
+impl Front {
+	/// The front whose readers' list is `readers`.
+	pub(in crate::model) fn of<T>(readers: &Arc<T>) -> Self {
+		Self(Arc::as_ptr(readers) as usize)
+	}
+}
 
 /// What every cursor of one track admits, counted.
 #[derive(Default)]
@@ -27,17 +41,41 @@ pub(in crate::model) struct Admits(Mutex<State>);
 struct State {
 	/// Each cursor's admitted runs, counted once per cursor.
 	cover: Cover,
-	/// Subscriptions standing in for readers yet to subscribe, counted.
-	standing: usize,
-	/// Whether a reader ever counted here, after which a stand-in admits nothing.
-	read: bool,
+	/// By front, its stand-ins and its readers counted here, while it has either.
+	fronts: HashMap<Front, Standing>,
 	/// Writers waiting for the last cursor admitting their group to let it go.
 	parked: kio::WaiterList,
 }
 
+#[derive(Default)]
+struct Standing {
+	stand_ins: usize,
+	readers: usize,
+}
+
+impl Standing {
+	/// Whether it stands in for readers none of which counts yet.
+	fn admits(&self) -> bool {
+		self.stand_ins > 0 && self.readers == 0
+	}
+}
+
 impl State {
 	fn admits(&self, key: u64) -> bool {
-		self.cover.contains(key) || (self.standing > 0 && !self.read)
+		self.cover.contains(key) || self.fronts.values().any(Standing::admits)
+	}
+
+	/// Change `front`'s standing, forgetting it once it has neither stand-ins nor readers.
+	/// Returns whether it stopped standing in.
+	fn stand(&mut self, front: Front, change: impl FnOnce(&mut Standing)) -> bool {
+		let standing = self.fronts.entry(front).or_default();
+		let before = standing.admits();
+		change(standing);
+		let after = standing.admits();
+		if standing.stand_ins == 0 && standing.readers == 0 {
+			self.fronts.remove(&front);
+		}
+		before && !after
 	}
 }
 
@@ -58,11 +96,16 @@ impl Admits {
 		Poll::Pending
 	}
 
-	/// Count `new` in place of `old`, waking the parked writers when it admits less.
-	fn replace(&self, old: Option<&Admitted>, new: Option<&Admitted>) {
+	/// Count `new` in place of `old` for a reader of `front`, if a front's, waking the parked
+	/// writers when it admits less.
+	fn replace(&self, old: Option<&Admitted>, new: Option<&Admitted>, front: Option<Front>) {
 		self.update(|state| {
-			// A first reader ends every stand-in.
-			let mut lost = new.is_some() && !std::mem::replace(&mut state.read, true) && state.standing > 0;
+			// A front's first reader ends its stand-ins.
+			let mut lost = match (front, old.is_some(), new.is_some()) {
+				(Some(front), false, true) => state.stand(front, |standing| standing.readers += 1),
+				(Some(front), true, false) => state.stand(front, |standing| standing.readers -= 1),
+				_ => false,
+			};
 			let moved = old
 				.zip(new)
 				.and_then(|(old, new)| Some((new.gained(old, 0, u64::MAX)?, old.gained(new, 0, u64::MAX)?)));
@@ -84,17 +127,13 @@ impl Admits {
 		});
 	}
 
-	/// Count a stand-in more, or one fewer when `!join`.
-	fn stand(&self, join: bool) {
-		self.update(|state| match join {
-			true => {
-				state.standing += 1;
-				false
-			}
-			false => {
-				state.standing -= 1;
-				true
-			}
+	/// Count a stand-in of `front` more, or one fewer when `!join`.
+	fn stand(&self, front: Front, join: bool) {
+		self.update(|state| {
+			state.stand(front, |standing| match join {
+				true => standing.stand_ins += 1,
+				false => standing.stand_ins -= 1,
+			})
 		});
 	}
 
@@ -122,13 +161,20 @@ impl Admits {
 pub(super) struct Counted {
 	cache: Arc<cache::Track>,
 	admitted: Admitted,
+	/// The relay front whose reader this is, if one's.
+	front: Option<Front>,
 }
 
 impl Counted {
-	/// Count `admitted` in the track behind `cache`.
-	pub(super) fn new(cache: Arc<cache::Track>, admitted: Admitted) -> Self {
-		cache.admits().replace(None, Some(&admitted));
-		Self { cache, admitted }
+	/// Count `admitted` in the track behind `cache`, for a reader of `front` if one's.
+	pub(super) fn new(cache: Arc<cache::Track>, admitted: Admitted, front: Option<Front>) -> Self {
+		cache.admits().replace(None, Some(&admitted), front);
+		Self { cache, admitted, front }
+	}
+
+	/// The relay front whose reader this is, if one's.
+	pub(super) fn front(&self) -> Option<Front> {
+		self.front
 	}
 
 	/// Count `admitted` in place of what this counted, unless it is the same.
@@ -136,32 +182,37 @@ impl Counted {
 		if admitted == self.admitted {
 			return;
 		}
-		self.cache.admits().replace(Some(&self.admitted), Some(&admitted));
+		self.cache
+			.admits()
+			.replace(Some(&self.admitted), Some(&admitted), self.front);
 		self.admitted = admitted;
 	}
 }
 
 impl Drop for Counted {
 	fn drop(&mut self) {
-		self.cache.admits().replace(Some(&self.admitted), None);
+		self.cache.admits().replace(Some(&self.admitted), None, self.front);
 	}
 }
 
-/// A subscription holding readers' demand on a track, standing in for them in its
-/// [`Admits`] until the first reader counts, or it drops.
-pub(super) struct StandIn(Arc<cache::Track>);
+/// A relay front's subscription holding its readers' demand on a track, standing in for them
+/// in its [`Admits`] while none of them counts there, until it drops.
+pub(super) struct StandIn {
+	cache: Arc<cache::Track>,
+	front: Front,
+}
 
 impl StandIn {
-	/// Stand in for the readers of the track behind `cache`.
-	pub(super) fn new(cache: Arc<cache::Track>) -> Self {
-		cache.admits().stand(true);
-		Self(cache)
+	/// Stand in for `front`'s readers of the track behind `cache`.
+	pub(super) fn new(cache: Arc<cache::Track>, front: Front) -> Self {
+		cache.admits().stand(front, true);
+		Self { cache, front }
 	}
 }
 
 impl Drop for StandIn {
 	fn drop(&mut self) {
-		self.0.admits().stand(false);
+		self.cache.admits().stand(self.front, false);
 	}
 }
 
@@ -215,17 +266,17 @@ mod tests {
 					0 if !cursors.is_empty() => {
 						let index = rng.below(cursors.len() as u64) as usize;
 						let gone = cursors.swap_remove(index);
-						admits.replace(Some(&gone), None);
+						admits.replace(Some(&gone), None, None);
 					}
 					1 if !cursors.is_empty() => {
 						let index = rng.below(cursors.len() as u64) as usize;
 						let next = rng.admitted();
-						admits.replace(Some(&cursors[index]), Some(&next));
+						admits.replace(Some(&cursors[index]), Some(&next), None);
 						cursors[index] = next;
 					}
 					_ => {
 						let next = rng.admitted();
-						admits.replace(None, Some(&next));
+						admits.replace(None, Some(&next), None);
 						cursors.push(next);
 					}
 				}
@@ -237,20 +288,35 @@ mod tests {
 		}
 	}
 
-	/// A stand-in admits every group until the first reader counts, and nothing after.
+	/// A front's stand-in admits every group while none of its readers counts, whatever
+	/// another front's readers sharing the track read.
 	#[test]
-	fn a_stand_in_admits_until_a_reader_counts() {
-		let admits = Admits::default();
-		admits.stand(true);
-		assert!(admits.admits(5));
+	fn a_stand_in_admits_until_its_own_reader_counts() {
+		let (ours, theirs) = (Front(1), Front(2));
 		let only = Admitted {
 			groups: None,
 			floor: 0,
 			cap: Some(1),
 		};
-		admits.replace(None, Some(&only));
-		assert!(!admits.admits(5), "a reader counted, so the stand-in is done");
+		let admits = Admits::default();
+		admits.replace(None, Some(&only), Some(theirs));
+		admits.stand(ours, true);
+		assert!(admits.admits(5), "another front's reader leaves ours standing in");
+		admits.replace(None, Some(&only), Some(ours));
+		assert!(!admits.admits(5), "our reader counted, so our stand-in is done");
 		assert!(admits.admits(0));
-		admits.stand(false);
+		// Once our readers resolve, their cursors count in their place.
+		admits.replace(None, Some(&only), Some(ours));
+		admits.replace(Some(&only), None, Some(ours));
+		assert!(!admits.admits(5));
+		admits.replace(Some(&only), None, Some(ours));
+		assert!(admits.admits(5), "with none of our readers left, ours stands in again");
+		admits.stand(ours, false);
+		assert!(!admits.admits(5));
+		admits.replace(Some(&only), None, Some(theirs));
+		assert!(
+			admits.lock().fronts.is_empty(),
+			"a front with nothing counted is forgotten"
+		);
 	}
 }
