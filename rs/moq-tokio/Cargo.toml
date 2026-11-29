@@ -37,8 +37,8 @@ watch = ["dep:notify"]
 # Read TOML files: a config file merged under the command line and environment
 # (`cli::Merge`), and a QUIC-LB peers file.
 toml = ["dep:toml"]
-# Accept span and field-value directives in `RUST_LOG`, which need a regex engine. Without
-# it, `Log::init` takes only levels per target and field-presence filters.
+# Accept span and field directives in `RUST_LOG`, which need a regex engine. Without it,
+# `Log::init` takes only levels per target.
 env-filter = ["tracing-subscriber/env-filter"]
 
 [dependencies]

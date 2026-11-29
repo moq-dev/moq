@@ -4,8 +4,9 @@
 
 Every SDK's `moq-ffi` native library is smaller by the first two reductions
 below, with `just kt bench` (`dev.moq.FfiBench`) and the codec benches
-unchanged, and a size check that reports each target's deflated size so growth
-shows up in review. The bindings keep `moq-transport`.
+unchanged apart from the accepted macOS arm64 large-frame shift below, and a
+size check that reports each target's deflated size so growth shows up in
+review. The bindings keep `moq-transport`.
 
 ## Plan
 
@@ -45,7 +46,7 @@ The reductions:
 2. Drop dependencies the bindings never use: `EnvFilter`'s regex,
    `notify`, and `toml`, behind `moq-tokio`'s `env-filter`, `watch`, and
    `toml` features, which `moq-ffi` leaves off. Without them `RUST_LOG` takes
-   only `target=level` and field-presence directives and TLS files are read once. 3.2% of each
+   only `target=level` directives and TLS files are read once. 3.2% of each
    deflated library. `reqwest` and `hyper` (0.39 MiB) stay: an `http://` relay
    URL fetches its `/certificate.sha256` with them, and the Kotlin smoke lane
    uses it.
@@ -55,6 +56,20 @@ Decided 2026-11-28 (maintainer): ✅ keep `moq-transport` in the bindings
 of code, about 4.5 MB a Kotlin release, at the cost of reaching relays that
 speak only `moq-transport`).
 
+Decided 2026-11-28 (maintainer): ✅ accept that on macOS arm64 `just kt bench`
+moves 64 KiB and 1 MiB frames about 12% slower with reduction 2 (814 to 696
+MB/s, 926 to 811 MB/s; every other case, and x86_64 Linux, within noise). It is
+code placement, not extra work: the hot function, UniFFI's per-byte `Vec<u8>`
+copy loop, is byte-identical, but the dropped code moved it across a 64-byte
+cache line, and the loop goes away with
+[the FFI exporter](/quest/m3/ffi-exporter.md) (rejected: drop reduction 2, or
+align every loop to 64 bytes).
+
+Decided 2026-11-28 (maintainer): ✅ without `env-filter`, `RUST_LOG` refuses
+every span or field filter (any `[` or `{` in a directive) (rejected: accept
+`target[{field}]=level`, which `Targets` applies, at the cost of validating its
+exact form).
+
 Rejected: `opt-level = "s"` or `"z"` (2.6x to 5.3x the CPU per MB at 1 MiB
 frames through the FFI), `panic = "abort"`, xz-compressed JVM libraries (a
 custom loader), and per-platform classifiers (Central counts every file).
@@ -63,13 +78,6 @@ Together they save about 7.6 MB of a Kotlin release's 86.6 MB of libraries,
 leaving it at about 84 MB, still over Maven Central's 78 MB monthly default, so
 the `0.22.0` cut still needs the higher limit
 [kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md) asks Sonatype for.
-
-## Waiting
-
-- Maintainer: on macOS arm64, `just kt bench` moves 64 KiB and 1 MiB frames about 12% slower (814 to 696 MB/s, 926 to 811 MB/s, CPU per MB up 20%) once `moq-ffi` leaves `moq-tokio`'s `env-filter`, `watch`, and `toml` features off; every other case, and every case on x86_64 Linux, is within noise. Both builds run byte-identical machine code in the hot function, UniFFI's per-byte `Vec<u8>` copy loop; dropping unused code moved that 36-byte loop from inside one 64-byte cache line to across two. Any unrelated change can move it again, either way. Accept the result?
-  - Accept it (Recommended) - it is code placement, not added work, and it flips with any change; the per-byte loop goes away with [rust2's exporter](/quest/m3/ffi-exporter.md), which owns the fix
-  - Drop reduction 2 - restores today's placement until the next unrelated change, and gives up about 0.4 MB per library, 2.8 MB a Kotlin release
-  - Align every loop to 64 bytes in release FFI builds (`-C llvm-args=-align-loops=64`) - pins placement, but pads every loop, costing size this quest is trying to save, by an unmeasured amount
 
 ## Related
 
