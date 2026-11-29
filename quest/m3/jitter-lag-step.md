@@ -56,28 +56,42 @@ run):
 
 Guidance:
 
-- Add a third branch to `jumps`, mirroring the forward one. A frame whose
-  arrival lags its decode step by more than delay/2 plus what the allowed
-  drift explains opens a new generation, whether or not it is late. A 1 s
-  pause under a 2 s delay leaves every frame on time, but it must still
-  count as a step, or the fit reads the cliff as a rate. The existing `hold`
-  and `acquired` machinery then re-anchors on the newest frame, `--delay`
-  behind it. In passthrough the output keeps the source's own PCR, so it
-  pauses where the source did and continues. A lag under that threshold is
-  absorbed by the slack and steered off as today.
-- Move the failure check in `steer` outside the out-of-tolerance gate, and
-  have it count the whole gap, in either direction, once it passes delay/2.
-  Then no lag, whatever the fit says, can leave the export silently
-  dropping. Since step detection fires first at that threshold, the check
-  sees only a gap that resync couldn't explain.
-- Both changes run in `push`/`steer` as frames arrive. Neither needs a
+The implementation must hold these invariants. The mechanism is the
+implementer's choice:
+
+- **A phase step never enters the drift fit as a rate.** A frame that lags
+  its decode step by more than ordinary jitter is a suspected step, whether
+  or not it is late. Keep it out of the fit while the step is judged.
+- **A lag the slack absorbs keeps the old deadlines.** While suspected
+  frames still meet their deadlines, keep releasing them on the current
+  clock. If arrivals catch up (a stalled path draining its backlog), the
+  suspicion clears and the output never paused. If the lag persists, rebase
+  the fit's floors by the step, so the clock keeps tracking the source's
+  rate from the new offset, without re-anchoring the output.
+- **Only a lag past `--delay` resyncs.** Once a frame would be late, open a
+  new generation, as `jumps` does for a forward step: the existing `hold`
+  and `acquired` machinery re-anchors on the newest frame, `--delay` behind
+  it. In passthrough the output keeps the source's own PCR, so it pauses
+  where the source did and continues. This is the "proven lag step" the
+  maintainer decided to resync on.
+- **Fail only on drops resync can't fix.** Move the failure check in `steer`
+  outside the out-of-tolerance gate. Fail when frames keep missing their
+  deadlines after a resync, in either direction. Then no lag can leave the
+  export silently dropping, and no lag the slack absorbs can fail it.
+- All of this runs in `push`/`steer` as frames arrive. None of it needs a
   timer or watchdog.
 
 Verify with the mock-clock `drift` harness in `jitter.rs`:
 
 - Replay a pause of 1 s and of 2.5 s, after 7.5 s and after 120 s, against a
-  2 s delay. Expect no `Drift` error and no permanent `Late`.
-- Add one case where the gap is left over after resync and the export fails.
+  2 s delay. Run each with the source clock at 0 and at ±25 ppm, inside the
+  allowed drift. Expect no `Drift` error and no permanent `Late`. The 1 s
+  rows keep the output continuous, and the 2.5 s rows pause once and
+  continue.
+- Replay a 1.1 s stall that then drains 10% faster than the media rate.
+  Expect continuous output with no re-anchor.
+- Add one case where frames keep missing their deadlines after resync, and
+  the export fails.
 - Second, independent check: run the reporter's `xc-input-pause.sh` (read it
   before running it) on all four rows, and confirm the output after the
   pause is byte-identical.
