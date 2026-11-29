@@ -7,11 +7,9 @@ import {
 	Derived,
 	Effect,
 	type Getter,
-	type GetterType,
 	getter,
 	type Inputs,
 	type Readonlys,
-	readonlys,
 	Signal,
 } from "@moq/signals";
 
@@ -244,20 +242,32 @@ export type BroadcastInput = {
 	tail: Getter<boolean>;
 };
 
+/** Constructor options for {@link Broadcast}. */
+export type BroadcastProps = Inputs<BroadcastInput>;
+
+/**
+ * Where a broadcast stands.
+ *
+ * - `"connecting"`: no session can answer yet: none is attached, as while the connection dials,
+ *   redials, or was refused, or one is still delivering its initial announcements.
+ * - `"offline"`: one could answer and the broadcast is not there, or its publisher finished it and
+ *   playback has nothing of it left to play.
+ * - `"loading"`: the broadcast is there and no catalog was accepted yet.
+ * - `"live"`: a catalog was accepted.
+ * - `"error"`: the origin refused the broadcast; `error` says why.
+ * - `"unsupported"`: its catalog requires a newer player.
+ */
+export type Status = "connecting" | "offline" | "loading" | "live" | "error" | "unsupported";
+
 /** Signals the component derives. */
 export type BroadcastOutput = {
-	// "connecting" means no session can answer yet: none is attached, as while the connection
-	// dials, redials, or was refused, or one is still delivering its initial announcements.
-	// "offline" means one could answer and the broadcast is not there, or its publisher finished it
-	// and playback has nothing of it left to play.
-	// "error" means the origin refused the broadcast; `error` says why.
-	// "unsupported" means its catalog requires a newer player.
-	status: Signal<"connecting" | "offline" | "loading" | "live" | "error" | "unsupported">;
-	active: Signal<Moq.Broadcast.Consumer | undefined>;
+	/** Where the broadcast stands. */
+	status: Getter<Status>;
+	active: Getter<Moq.Broadcast.Consumer | undefined>;
 
 	// Why the origin refused the broadcast, while `status` is "error". A refusal is final:
 	// only a fresh request (a new `name`, `origin`, or `follow`, or re-enabling) clears it and asks again.
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 
 	// The effective catalog: the fetched one, or a copy of input.catalog in manual mode, minus
 	// any rendition this consumer can't use (see `#runFiltered`). A rendition referencing another
@@ -268,10 +278,9 @@ export type BroadcastOutput = {
 	// `broadcast` reference to where the media lives, so one selection spans them all. Only the
 	// selected rendition subscribes to media. One reading media already listed, such as the source
 	// an include relists, is left out, and an include's own `include` is never expanded.
-	catalog: Signal<Catalog.Root | undefined>;
+	catalog: Getter<Catalog.Root | undefined>;
 };
 
-type Status = GetterType<BroadcastOutput["status"]>;
 
 // What the catalog run reports, where "absent" means no handle to read; `#runStatus` turns that
 // into "connecting" or "offline".
@@ -282,14 +291,14 @@ export class Broadcast {
 	/** The wired inputs, read-only. */
 	readonly in: Readonlys<BroadcastInput>;
 
-	readonly #out: BroadcastOutput = {
+	readonly #out = {
 		status: new Signal<Status>("connecting"),
 		active: new Signal<Moq.Broadcast.Consumer | undefined>(undefined),
 		error: new Signal<Error | undefined>(undefined),
 		catalog: new Signal<Catalog.Root | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<BroadcastOutput> = this.#out;
 
 	// One announcement watch per referenced broadcast, shared by callers, so the origin only asks
 	// its relay about the broadcasts a catalog actually references.
@@ -342,7 +351,7 @@ export class Broadcast {
 
 	#signals: Effect;
 
-	constructor(props?: Inputs<BroadcastInput>) {
+	constructor(props?: BroadcastProps) {
 		for (const renamed of ["reload", "announced"]) {
 			if (props && renamed in props) throw new Error(`Watch.Broadcast: \`${renamed}\` was renamed to \`follow\``);
 		}
