@@ -234,7 +234,7 @@ TS [45872586504](https://github.com/moq-dev/moq/actions/runs/45872586504). New c
 JS resume model's failed final group, the route sweep's job split, the bursty audio rows, and
 the 11-26 paired regressions; two Interop children went to
 [interop green](/quest/m0/interop-green/README.md), and the Pages deploy to
-[CI](/quest/m0/ci/README.md). The macOS moq-cli tarball's crc-fast link failure is fixed by
+[CI](/quest/m3/ci/README.md). The macOS moq-cli tarball's crc-fast link failure is fixed by
 [moq-dev/moq#9728](https://github.com/moq-dev/moq/pull/9728). Fixed on `main` since: the track
 bench ([moq-dev/moq#9635](https://github.com/moq-dev/moq/pull/9635); 11-26 failed only on its
 base), `widened_max_age` ([moq-dev/moq#9607](https://github.com/moq-dev/moq/pull/9607)),

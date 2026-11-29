@@ -5,12 +5,11 @@
 The operational work the `0.22.0` cut needs now: passing Nightly, Interop,
 and Video runs, which the cut's release gate runs, the test flakes that turn
 them red, and the rind 0.4 adapters. CI cost and `release`-line backports
-that need not block the cut live in m3; the ci epic stays here only until its
-child mbx-b2's claim ends, then moves to m3 whole.
+that need not block the cut live in m3, including the ci epic.
 
 ## Plan
 
-Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ added three `m0` cut blockers (`js-arrival-budget-steps`, [quic-ecn-prior-path](/quest/m0/quic-ecn-prior-path.md), and [queue-report-isolation](/quest/m0/queue-report-isolation.md), overriding `#9659`/`#9660` to switch ruleset 2420853 to `Queue build / Build`), pulled [owed-group-pass-over](/quest/m0/owed-group-pass-over.md) and [kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md) back from `m3` as `cut.md` `Required` blockers, pulled [go-module-proxy](/quest/m0/go-module-proxy.md) back to `m0` as urgent `release`-line maintenance (its pre-cut `v0.4.28` backfill is noted in `cut.md` rather than in `cut.md`'s `Required` list, because archiving the mirror runs *after* `0.22.0` publishes `moq-ffi`), and deleted already-fixed `js-listing-synced-order`.
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ added three `m0` cut blockers (`js-arrival-budget-steps`, `quic-ecn-prior-path`, and [queue-report-isolation](/quest/m0/queue-report-isolation.md), overriding `#9659`/`#9660` to switch ruleset 2420853 to the build job's own context, since named `Merge queue / CI`), pulled [owed-group-pass-over](/quest/m0/owed-group-pass-over.md) and [kt-ffi-maven-0428](/quest/m0/kt-ffi-maven-0428.md) back from `m3` as `cut.md` `Required` blockers, pulled [go-module-proxy](/quest/m0/go-module-proxy.md) back to `m0` as urgent `release`-line maintenance (its pre-cut `v0.4.28` backfill is noted in `cut.md` rather than in `cut.md`'s `Required` list, because archiving the mirror runs *after* `0.22.0` publishes `moq-ffi`), and deleted already-fixed `js-listing-synced-order`.
 
 Decided 2026-11-28 (maintainer, /quest-run): ✅ until the `0.22.0` cut, m0
 to m2 hold only what the cut or lite-07 finalization needs, plus
@@ -21,8 +20,8 @@ ops bucket). The [questline](/quest/README.md) states the rule.
 Here, js-listing-synced-order and release-attest-backport moved. The
 interop-green and nightly epics and rind-adapters stay as cut blockers, and
 the test-flakes-5 epic stays because its interop finish-lane flakes fail the
-Interop run the cut's gate runs. The ci epic (its child mbx-b2 is claimed) and
-repeatable-instruction-counts stay only until their claims end.
+Interop run the cut's gate runs. The ci epic and repeatable-instruction-counts
+moved to m3 on 2026-11-28, once their claims ended (#9837, #9574).
 
 The release API gates (#3829..#3878) and the release that followed them are
 done.

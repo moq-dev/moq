@@ -803,13 +803,40 @@ describe("cross-broadcast renditions", () => {
 		}
 	});
 
+	it("keeps playable renditions beside a reference no session can watch", async () => {
+		// A sibling past the wire's byte limit can never be announced, so its watch is refused.
+		const owner = new Origin.Producer();
+		const source = new Broadcast({
+			origin: owner,
+			name: Path.from("public/transcode.hang"),
+			enabled: true,
+			catalogFormat: "manual",
+			catalog: {
+				video: {
+					renditions: {
+						local: video("avc1.64001e"),
+						remote: video("avc1.640028", `../${"x".repeat(4097)}`),
+					},
+				},
+			} as Catalog.Root,
+		});
+
+		try {
+			await settle();
+			expect(videoRenditions(source)).toEqual(["local"]);
+		} finally {
+			source.close();
+			owner.close();
+		}
+	});
+
 	it("watches each resolved reference and never the root", async () => {
 		const owner = new Origin.Producer();
 		const scopes: string[] = [];
 		const announced = owner.announced.bind(owner);
-		owner.announced = (filter, options) => {
-			scopes.push(filter?.text ?? "**");
-			return announced(filter, options);
+		owner.announced = (prefix, options) => {
+			scopes.push(prefix ?? "");
+			return announced(prefix, options);
 		};
 		const source = new Broadcast({
 			origin: owner,

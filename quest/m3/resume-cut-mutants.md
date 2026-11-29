@@ -30,7 +30,8 @@ a switch should cover these in one test file:
   Stalled poll already moved past a switch-back must still recover.
 - `Recover::poll` (~4309): guard `staged.is_none() || done` to true, false, and
   `&&`. A cut with no serving copy returns `Evicted` with nothing staged or the
-  front done, and stays Pending while a route is staged.
+  front done, and stays Pending while a route is staged, unless a newer group
+  on the copy makes it stale under the reader's budget.
 - `Recover::poll` (~4339): `Cut && staged && !done && Err` to `||`, and deleting
   `!`. A cut while a route is staged and the serving route refuses defers to
   Pending.

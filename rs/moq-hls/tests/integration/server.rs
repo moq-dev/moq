@@ -206,7 +206,7 @@ async fn a_disconnected_sibling_publisher_ends_the_playlist() {
 	let mut media = reserved
 		.video(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 			config,
 		)
 		.unwrap();

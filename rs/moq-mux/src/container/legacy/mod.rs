@@ -95,7 +95,7 @@ impl Container for Wire {
 /// can't say: they are starts, and a wire without skips (moq-lite-05 and 06) reports the starts
 /// between two groups as it does a loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Audio(Packets);
+pub(crate) struct Audio(Packets);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Packets {
@@ -111,7 +111,7 @@ enum Packets {
 impl Audio {
 	/// The packet clock of `config`'s codec, or `None` when a packet doesn't state its duration
 	/// without decoding it.
-	pub fn new(config: &hang::catalog::AudioConfig) -> Option<Self> {
+	pub(crate) fn new(config: &hang::catalog::AudioConfig) -> Option<Self> {
 		let rate = config.sample_rate;
 		if rate == 0 {
 			return None;
@@ -140,7 +140,7 @@ impl Audio {
 	}
 
 	/// How long `payload` plays, or `None` when it doesn't parse as one packet.
-	pub fn duration(&self, payload: &[u8]) -> Option<moq_net::Timestamp> {
+	pub(crate) fn duration(&self, payload: &[u8]) -> Option<moq_net::Timestamp> {
 		if payload.is_empty() {
 			return None;
 		}
@@ -156,15 +156,6 @@ impl Audio {
 			}
 		};
 		moq_net::Timestamp::from_scale(samples.into(), rate.into()).ok()
-	}
-
-	/// Decode a frame as [`Wire`] does for audio, stating each packet's duration.
-	pub(crate) fn decode(&self, frame: moq_net::frame::Frame) -> crate::Result<Vec<Frame>> {
-		let mut frames = Wire(Kind::Audio).decode(frame)?;
-		for frame in &mut frames {
-			frame.duration = self.duration(&frame.payload);
-		}
-		Ok(frames)
 	}
 }
 

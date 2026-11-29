@@ -60,7 +60,7 @@ skipping inside the Nix shell.
   the NVIDIA device nodes and the host driver's libraries bound in, as
   [GPU runners](/quest/m4/video-quality/gpu-runners.md) plans for the quality
   job (rejected: (b) a VFIO-passthrough VM from `github-runner-vm`, which
-  conflicts with the [CI epic](/quest/m0/ci/README.md)'s choice of kernel
+  conflicts with the [CI epic](/quest/m3/ci/README.md)'s choice of kernel
   sandboxing over a VM).
 
 Public API: none. Wire: none.
