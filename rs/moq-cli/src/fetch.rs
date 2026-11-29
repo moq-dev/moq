@@ -494,6 +494,7 @@ mod tests {
 		if !test_env::Env::without(ENV).isolate() {
 			return;
 		}
+		kio::clock::host_time(); // real HTTP sockets
 		for (query, expected) in [("?group=1", (200, frames(1).concat())), ("", (200, frames(2).concat()))] {
 			let fixture = NetworkFixture::new().await;
 			assert_eq!(fixture.curl(query).await, expected);

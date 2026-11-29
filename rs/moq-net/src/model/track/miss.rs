@@ -949,19 +949,6 @@ impl Misses {
 		// awaited, kept out of every span this judges.
 		self.fetch = bound.is_some_and(|bound| bound.fetch);
 		let (bound, awaited) = state.bounded_misses(bound);
-		let refed = self.fetch && self.fed_revision != state.fed_revision;
-		self.fed_revision = state.fed_revision;
-		let reawait = refed || self.awaited != awaited;
-		if reawait {
-			self.awaited = awaited.clone();
-		}
-		let mut target = move |span: RangeInclusive<u64>| {
-			let mut set = target(span);
-			for run in awaited.iter() {
-				set.remove(run.start..=run.end - 1);
-			}
-			set
-		};
 		// The feed's start is unknown until the serving session resolves it, and readers
 		// take nothing from a cache that does not reflect the feed.
 		if matches!(state.start, super::FeedStart::Pending(_)) || !state.readable() && bound.is_none() {
@@ -974,6 +961,21 @@ impl Misses {
 		let unknown = self.unknown(state, drift);
 		let Some(newest) = state.newest_produced.max(bound).max(unknown) else {
 			return asks;
+		};
+		// Recorded only once this probe judges, so a feed change seen while it cannot still
+		// forces the next probe to judge whole.
+		let refed = self.fetch && self.fed_revision != state.fed_revision;
+		self.fed_revision = state.fed_revision;
+		let reawait = refed || self.awaited != awaited;
+		if reawait {
+			self.awaited = awaited.clone();
+		}
+		let mut target = move |span: RangeInclusive<u64>| {
+			let mut set = target(span);
+			for run in awaited.iter() {
+				set.remove(run.start..=run.end - 1);
+			}
+			set
 		};
 		let at = (
 			id.0,
