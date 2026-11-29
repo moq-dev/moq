@@ -4809,8 +4809,12 @@ export class Subscriber {
 			for (const runs of [this.#asked, this.#givenUp, this.#heads]) cutRun(runs, 0n, read);
 			// Below where the budget passed, no fill is judged again, so no verdict is needed there. What
 			// this reader asked or gave up stays until its read passes it: a bounded read ends on those.
-			const passed = this.#pastBudget(drift, read);
-			cutRun(this.#adopted, 0n, passed);
+			const { floor: walked, passed } = this.#pastBudget(drift, read);
+			// Above the floor the walk started from, only the verdicts it judged: one in a range it sought
+			// past outside the window stays, for a range restored there later.
+			cutRun(this.#adopted, 0n, walked);
+			if (drift.scope) cutRun(this.#adopted, walked, passed);
+			else for (const run of this.#window.runs(walked, passed)) cutRun(this.#adopted, run.start, run.end);
 			const budget = drift.budget;
 			const coverage = this.#coverage();
 			this.#reopen(producer, fills, budget, coverage);
@@ -4915,13 +4919,14 @@ export class Subscriber {
 		return owed;
 	}
 
-	// The lowest key a fill could still bring this reader: its hand-out floor, or its read floor `read`
-	// where higher, raised past every key above it that media time puts past the widest budget (see
-	// #staleByMedia), each judged by its own reach as the track holds it now, so a reader that walked
-	// here judges no key otherwise than one that did not. That floor holds below a cached group no range covers, and an arrival read never
-	// raises its key cursor, so without this its fill verdicts since the join pile up and are judged
-	// again on every change. A scale-less track has no media time, and an unchecked one's timestamps
-	// may rewind, so their floor stays.
+	// The lowest key a fill could still bring this reader (`passed`, beside the `floor` it walked
+	// from): its hand-out floor, or its read floor `read` where higher, raised past every key above it
+	// that media time puts past the widest budget (see #staleByMedia), each judged by its own reach as
+	// the track holds it now, so a reader that walked here judges no key otherwise than one that did
+	// not. That floor holds below a cached group no range covers, and an arrival read never raises its
+	// key cursor, so without this its fill verdicts since the join pile up and are judged again on
+	// every change. A scale-less track has no media time, and an unchecked one's timestamps may
+	// rewind, so their floor stays.
 	//
 	// The walk goes piece by piece, each a run of keys judged by the same reach: a cached group alone,
 	// or the keys up to the next group cached or gone, skipping what was handed out. So it costs what
@@ -4931,7 +4936,7 @@ export class Subscriber {
 	// with no timestamp and leave the keys below it unbounded. Steps merge as a skew binary counter
 	// does, so they number the log of the pieces walked, and a pop walks again at most about twice what
 	// it took back.
-	#pastBudget(drift: Drift, read: bigint): bigint {
+	#pastBudget(drift: Drift, read: bigint): { floor: bigint; passed: bigint } {
 		const delivered = this.#delivered;
 		// Below the read floor nothing is read, so the walk never visits the history a join left below it.
 		const floor = max(delivered.runEnd(0n) ?? 0n, read);
@@ -4940,7 +4945,7 @@ export class Subscriber {
 		if (!producer || edge === undefined || this.#state.info.peek()?.unchecked === true) {
 			// Nothing pops the steps meanwhile, and the changes that would are not kept for later.
 			this.#passed = undefined;
-			return floor;
+			return { floor, passed: floor };
 		}
 		const widest = drift.budget.widest();
 		const coverage = this.#coverage();
@@ -4982,16 +4987,17 @@ export class Subscriber {
 		let reach = steps[steps.length - 1]?.reach ?? Number.NEGATIVE_INFINITY;
 		for (;;) {
 			at = delivered.runEnd(at) ?? at;
-			if (at >= edge.key) return at;
+			if (at >= edge.key) return { floor, passed: at };
 			// No fill is asked outside the window, so the walk seeks to its next range.
 			if (!this.#judges(at, drift.scope)) {
 				const next = drift.scope ? undefined : this.#window.next(at);
-				if (next === undefined) return at;
+				if (next === undefined) return { floor, passed: at };
 				at = next;
 				continue;
 			}
 			const here = this.#reach(at, drift.end, drift.scope);
-			if (here === undefined || edge.at - here < widest || this.#awaitsStart(at, drift)) return at;
+			if (here === undefined || edge.at - here < widest || this.#awaitsStart(at, drift))
+				return { floor, passed: at };
 			// The keys sharing its reach: a cached group alone, else up to the next group cached or gone.
 			const index = timelineIndex(timeline, at);
 			let next = timeline[index]?.start === at ? at + 1n : (timeline[index]?.start ?? edge.key);
@@ -5554,7 +5560,7 @@ export class Subscriber {
 		hooks.fillFloor = (subscriber) => {
 			const drift = subscriber.#drift();
 			const read = max(subscriber.#cursor.peek().start, subscriber.#nextKey);
-			const walked = subscriber.#pastBudget(drift, read);
+			const walked = subscriber.#pastBudget(drift, read).passed;
 			const delivered = subscriber.#delivered;
 			const edge = drift.presentation;
 			let live = max(delivered.runEnd(0n) ?? 0n, read);
