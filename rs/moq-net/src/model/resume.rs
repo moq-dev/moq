@@ -12673,7 +12673,6 @@ mod test {
 			write(&a, key);
 		}
 		// A new range, so it resolves afresh rather than where the reader's old one did.
-		// No `max`, so the new copy is asked for it where it resolved; see `Range::asked`.
 		let behind = Subscription::default().with_ranges([track::Range {
 			start: track::Start::Live {
 				min: Some(Duration::from_millis(1500)),
@@ -12934,7 +12933,9 @@ mod test {
 		})]);
 		let updated = Mirrored::of(&updated);
 		copy.update(&updated, &Change::All);
-		assert_eq!(copy.wire_all(&updated).ranges[0].start, crate::track::Start::Time(2));
+		let wire = copy.wire_all(&updated);
+		assert_eq!(wire.ranges[0].start, updated.ranges[&0].start);
+		assert_eq!(wire.placed.get(&0), Some(&2));
 	}
 
 	/// A replacement asked for a range reaching back past where the reader got to, while
@@ -13950,7 +13951,6 @@ mod test {
 		}
 		routes.serve(a.consume());
 		// Two behind the newest frame, at 10.
-		// No `max`, so the replacement is asked for it where it resolved; see `Range::asked`.
 		let subscription = Subscription::default().with_ranges([track::Range::from(track::Start::Live {
 			min: Some(Duration::from_millis(2)),
 			max: None,
@@ -13968,11 +13968,68 @@ mod test {
 		sub.update(sub.subscription().prioritized(3)).unwrap();
 		let c = copy();
 		routes.serve(c.consume());
-		// Resolved, then raised to the boundary.
-		assert_eq!(
-			c.subscription().expect("subscribed").ranges[0].start,
-			crate::track::Start::Time(10)
+		// Resolved, then raised to the boundary: placed there, its lag placing nothing.
+		let asked = c.subscription().expect("subscribed");
+		let placed = track::Start::Live {
+			min: Some(Duration::ZERO),
+			max: None,
+		};
+		assert_eq!((asked.ranges[0].start, asked.placed.get(&0)), (placed, Some(&10)));
+	}
+
+	/// Failing over onto a Live Only copy keeps a reader on a live join with no `max`: the
+	/// copy is asked for the join placed where the reader got to, which it takes, rather than
+	/// a time start it refuses.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_live_join_fails_over_onto_a_live_only_copy() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		for sequence in 0..=10 {
+			write(&a, sequence);
+		}
+		routes.serve(a.consume());
+		let subscription = Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+			min: Some(Duration::from_millis(2)),
+			max: None,
+		})]);
+		let mut sub = logical
+			.consume()
+			.subscribe(subscription)
+			.now_or_never()
+			.unwrap()
+			.unwrap();
+		assert_eq!(recv(&mut sub).start, 10);
+
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
 		);
+		b.received();
+		routes.serve(b.consume());
+		for sequence in [10, 11] {
+			write(&b, sequence);
+		}
+		let mut got = Vec::new();
+		while let Poll::Ready(group) = sub.poll_recv_group(&kio::Waiter::noop()) {
+			match group {
+				Ok(Some(group)) => got.push(Ok(group.start)),
+				Ok(None) => break,
+				Err(err) => {
+					got.push(Err(err));
+					break;
+				}
+			}
+		}
+		// The new group, then the older ones the failed copy still holds, newest first.
+		assert!(matches!(got[..], [Ok(11), Ok(9), Ok(8)]), "{got:?}");
 	}
 
 	/// A live join stays where it was placed while a time end settles, though a later copy,
@@ -14163,11 +14220,11 @@ mod test {
 		}
 		routes.serve(a.consume());
 		// Two behind the newest frame, at 10: group 8.
-		// No `max`, so the capped copy is asked for it where it resolved; see `Range::asked`.
-		let subscription = Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+		let join = track::Start::Live {
 			min: Some(Duration::from_millis(2)),
 			max: None,
-		})]);
+		};
+		let subscription = Subscription::default().with_ranges([track::Range::from(join)]);
 		let sub = routes.consume().subscribe(subscription.into());
 		let mut reader = sub.reader.lock().unwrap();
 		let (groups, mirrored) = (reader.groups, reader.mirrored.clone());
@@ -14178,14 +14235,16 @@ mod test {
 		}
 		old.replaced = true;
 		old.until = Some(Some(12));
+		let asked = old.wire_all(&mirrored);
 		assert_eq!(
-			old.wire_all(&mirrored).ranges,
+			asked.ranges,
 			[track::Range {
-				start: crate::track::Start::Time(8),
+				start: join,
 				end: Some(12),
 				..Default::default()
 			}]
 		);
+		assert_eq!(asked.placed.get(&0), Some(&8));
 	}
 
 	#[test]
@@ -14372,13 +14431,8 @@ mod test {
 			assert_eq!(candidate.key(), 3);
 			preferences.update(placed(vec![join, later])).unwrap();
 			let asked = routes.subscription(Subscription::default(), 1);
-			match max {
-				None => assert_eq!(asked.ranges[0].start, track::Start::Time(3)),
-				Some(_) => {
-					assert_eq!(asked.ranges[0].start, join.start);
-					assert_eq!(asked.placed.get(&0), Some(&3), "max={max:?}");
-				}
-			}
+			assert_eq!(asked.ranges[0].start, join.start);
+			assert_eq!(asked.placed.get(&0), Some(&3), "max={max:?}");
 		}
 	}
 
@@ -14396,7 +14450,6 @@ mod test {
 		}
 		routes.serve(a.consume());
 		// A live join `back` behind the newest frame, a range of its own for each.
-		// No `max`, so a copy is asked for it where it resolved; see `Range::asked`.
 		let join = |back| track::Start::Live {
 			min: Some(Duration::from_millis(back)),
 			max: None,
@@ -14420,20 +14473,23 @@ mod test {
 		for sequence in 11..=20 {
 			write(&a, sequence);
 		}
-		let start = || routes.subscription(Subscription::default(), 1).ranges[0].start;
+		let start = || {
+			let asked = routes.subscription(Subscription::default(), 1);
+			(asked.ranges[0].start, asked.placed.get(&0).copied())
+		};
 		// Resolved at 5, raised to 20, the largest group held, which the copy drains to.
-		assert_eq!(start(), crate::track::Start::Time(20));
+		assert_eq!(start(), (join(5), Some(20)));
 
 		// Changed, but not yet mirrored into the copies.
 		preferences.update(ranges(0)).unwrap();
-		assert_eq!(start(), crate::track::Start::Time(20));
+		assert_eq!(start(), (join(0), Some(20)));
 
 		sub.mirror().sync();
 		let (b, _requests) = pending_copy();
 		routes.serve(b.consume());
-		assert_eq!(start(), crate::track::Start::Time(20));
+		assert_eq!(start(), (join(0), Some(20)));
 		preferences.update(ranges(3)).unwrap();
-		assert_eq!(start(), join(3), "left for the copy to place");
+		assert_eq!(start(), (join(3), None), "left for the copy to place");
 	}
 
 	/// A serving copy whose route failed places none of the ranges the reader changed since its
@@ -14469,14 +14525,17 @@ mod test {
 			panic!("a group to reserve")
 		};
 		assert_eq!(sub.take(candidate).unwrap().start, 5);
-		let start = || routes.subscription(Subscription::default(), 1).ranges[0].start;
-		assert_eq!(start(), crate::track::Start::Time(10));
+		let start = || {
+			let asked = routes.subscription(Subscription::default(), 1);
+			(asked.ranges[0].start, asked.placed.get(&0).copied())
+		};
+		assert_eq!(start(), (join(5), Some(10)));
 
 		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 			.unwrap();
 		// Changed, but not yet mirrored into the copies.
 		preferences.update(ranges(3)).unwrap();
-		assert_eq!(start(), join(3), "left for the next copy to place");
+		assert_eq!(start(), (join(3), None), "left for the next copy to place");
 	}
 
 	/// The demand on a new copy starts a time range at the group the serving copy resolves it
@@ -14667,13 +14726,13 @@ mod test {
 		assert!(sub.places_as_upstream(&noop));
 	}
 
-	/// A placed live join with no `max` is asked as a time start from where it was placed,
-	/// and keeps that time; one the copy's end leaves empty keeps none.
+	/// A placed live join with no `max` is asked as the join it is, placed where it was, never
+	/// as a time start a Live Only copy refuses; one the copy's end leaves empty keeps none.
 	#[test]
 	fn a_placed_join_without_a_max_keeps_its_placed_time() {
 		let join = track::Range::from(track::Start::Live { min: None, max: None });
 		let (range, keep) = asked(&join, Some(5), None, None, None);
-		assert_eq!(range.start, track::Start::Time(5));
+		assert_eq!(range.start, join.start);
 		assert_eq!(keep, Some(5));
 		let (range, keep) = asked(&join, Some(5), None, Some(3), None);
 		assert!(range.is_empty());
