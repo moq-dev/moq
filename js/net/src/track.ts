@@ -211,9 +211,9 @@ export interface Info {
 	 */
 	unchecked?: boolean;
 	/**
-	 * Whether this copy answers live subscriptions alone, as its upstream said in TRACK_INFO: a
-	 * range or fetch naming a key fails with `NOT_SUPPORTED`, whatever the cache holds. Mirrors the
-	 * Rust `track::Info::legacy`.
+	 * Whether this copy answers live subscriptions alone, received over lite-05/06, whose groups
+	 * no key can be asked by: a range or fetch naming a key fails with `NOT_SUPPORTED`, whatever
+	 * the cache holds. Mirrors the Rust `track::Info::legacy`.
 	 * @internal
 	 */
 	liveOnly?: boolean;

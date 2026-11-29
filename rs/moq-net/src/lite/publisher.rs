@@ -2254,7 +2254,6 @@ impl Request for TrackInfoServe {
 					max_age: None,
 					timescale: info.timescale,
 					compression: crate::track::Compression::None,
-					live_only: false,
 				})?;
 				// As a stream track's answer does, though only lite-05/06 get here, which
 				// never negotiate the extension.

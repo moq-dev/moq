@@ -9497,7 +9497,6 @@ mod tests {
 
 				let mut info = Vec::new();
 				lite::TrackInfo {
-					live_only: false,
 					refresh: crate::track::Refresh::default(),
 					priority: 0,
 					max_age: None,
@@ -9524,7 +9523,6 @@ mod tests {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 			let mut info = Vec::new();
 			lite::TrackInfo {
-				live_only: false,
 				refresh: crate::track::Refresh::default(),
 				priority: 0,
 				max_age: Some(Duration::from_secs(1)),

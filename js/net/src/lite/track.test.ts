@@ -68,8 +68,8 @@ test("TrackInfo for Rust's default Info matches cross-language wire bytes", asyn
 test("TrackInfo carries an untimed track as zero on lite-07 and milliseconds before", async () => {
 	const info = new TrackInfo({ priority: 1 });
 	const lite07 = await bytes((w) => info.encode(w, Version.DRAFT_07), Version.DRAFT_07);
-	// The timescale, then the compression codec and Live Only.
-	expect(lite07.at(-3)).toBe(0);
+	// The timescale, then the compression codec.
+	expect(lite07.at(-2)).toBe(0);
 	const got = await TrackInfo.decode(new Reader(undefined, lite07, Version.DRAFT_07), Version.DRAFT_07);
 	expect(got.timescale).toBeUndefined();
 
@@ -87,37 +87,17 @@ test("TrackInfo carries an untimed track as zero on lite-07 and milliseconds bef
 test("TrackInfo carries the compression codec on lite-07 only", async () => {
 	const info = new TrackInfo({ priority: 1, compress: true });
 	const lite07 = await bytes((w) => info.encode(w, Version.DRAFT_07), Version.DRAFT_07);
-	expect(lite07.at(-2)).toBe(1);
+	expect(lite07.at(-1)).toBe(1);
 	const got = await TrackInfo.decode(new Reader(undefined, lite07, Version.DRAFT_07), Version.DRAFT_07);
 	expect(got.compress).toBe(true);
 
 	// Anything but none (0) or DEFLATE (1) is a protocol violation.
-	lite07[lite07.length - 2] = 2;
-	await expect(TrackInfo.decode(new Reader(undefined, lite07, Version.DRAFT_07), Version.DRAFT_07)).rejects.toThrow(
-		ProtocolViolation,
-	);
-
-	await expect(bytes((w) => info.encode(w, Version.DRAFT_06), Version.DRAFT_06)).rejects.toThrow();
-});
-
-test("TrackInfo carries Live Only on lite-07 only", async () => {
-	const info = new TrackInfo({ priority: 1, liveOnly: true });
-	const lite07 = await bytes((w) => info.encode(w, Version.DRAFT_07), Version.DRAFT_07);
-	expect(lite07.at(-1)).toBe(1);
-	const got = await TrackInfo.decode(new Reader(undefined, lite07, Version.DRAFT_07), Version.DRAFT_07);
-	expect(got.liveOnly).toBe(true);
-
-	// Anything but 0 or 1 is a protocol violation.
 	lite07[lite07.length - 1] = 2;
 	await expect(TrackInfo.decode(new Reader(undefined, lite07, Version.DRAFT_07), Version.DRAFT_07)).rejects.toThrow(
 		ProtocolViolation,
 	);
 
-	// An older peer cannot be told.
-	const lite06 = await bytes((w) => info.encode(w, Version.DRAFT_06), Version.DRAFT_06);
-	expect((await TrackInfo.decode(new Reader(undefined, lite06, Version.DRAFT_06), Version.DRAFT_06)).liveOnly).toBe(
-		false,
-	);
+	await expect(bytes((w) => info.encode(w, Version.DRAFT_06), Version.DRAFT_06)).rejects.toThrow();
 });
 
 test("Track request round-trips on draft-05", async () => {
@@ -267,6 +247,6 @@ test("refresh interval rides between the ratio and the compression, plus one lik
 	const info = new TrackInfo({ priority: 0, refresh: 1, refreshInterval: 1500, timescale: 1000 });
 	const encoded = await bytes((w) => info.encode(w, Version.DRAFT_07), Version.DRAFT_07);
 	// The ratio plus one, the interval plus one as a two byte leading-ones varint, then no
-	// compression and not live-only.
-	expect([...encoded.slice(-5)]).toEqual([0x02, 0x85, 0xdd, 0x00, 0x00]);
+	// compression.
+	expect([...encoded.slice(-4)]).toEqual([0x02, 0x85, 0xdd, 0x00]);
 });

@@ -266,8 +266,9 @@ it can still use, which at the default budget is the latest one, so every group
 must begin at a point a fresh subscriber can decode from (a keyframe, a full
 JSON snapshot). A moq-transport publisher starts at the latest group whatever
 the budget, so a subscription there reads older groups only from a starting group
-it names, and one over moq-lite 05 or 06 reads none: a copy received over them
-is live-only. Groups can also be fetched by start, which is how the
+it names. One over moq-lite 05 or 06 reads none: the relay that received the copy
+over them refuses history with `NOT_SUPPORTED`, and a relay downstream of it serves
+only what it already caches. Groups can also be fetched by start, which is how the
 [HLS gateway](/bin/hls) and the relay's [HTTP fetch](/bin/relay/http) serve
 history.
 

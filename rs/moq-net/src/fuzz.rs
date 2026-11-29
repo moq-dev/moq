@@ -1471,7 +1471,6 @@ impl Default for Messages {
 				max_age: Some(Duration::from_secs(10)),
 				timescale: Some(crate::Timescale::MICRO),
 				compression: crate::track::Compression::None,
-				live_only: false,
 			},
 			lite_group: lite::Group {
 				subscribe: 7,
