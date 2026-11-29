@@ -406,19 +406,15 @@ impl Invocation {
 					output.display()
 				);
 			}
-			if let Some(stdout) = export.sink.container() {
+			if let Some(stdout) = export.sink.container()
+				&& matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265)
+			{
 				anyhow::ensure!(
-					stdout.follow.is_zero() || matches!(stdout.format, SubscribeFormat::Ts),
-					"--linger is gone, and following a broadcast's return needs an output that can mark the restart: only `export ts --follow` can"
+					export.select.video != Some(crate::subscribe::Mode::Off),
+					"--video off leaves nothing for a video elementary stream; pick a container format"
 				);
-				if matches!(stdout.format, SubscribeFormat::H264 | SubscribeFormat::H265) {
-					anyhow::ensure!(
-						export.select.video != Some(crate::subscribe::Mode::Off),
-						"--video off leaves nothing for a video elementary stream; pick a container format"
-					);
-					if let Some(flag) = export.select.audio_flag() {
-						anyhow::bail!("a video elementary stream has no audio; remove {flag}");
-					}
+				if let Some(flag) = export.select.audio_flag() {
+					anyhow::bail!("a video elementary stream has no audio; remove {flag}");
 				}
 			}
 			if let Some(sink) = export.sink.ignores_selection()
@@ -1153,7 +1149,7 @@ impl ExportSink {
 		let container = |format, container: &Container| ContainerSink {
 			format,
 			max_delay: container.max_delay.into(),
-			follow: container.linger.into(),
+			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
 			mux_rate: None,
@@ -1163,7 +1159,7 @@ impl ExportSink {
 		let buffered = |format, args: &Buffered| ContainerSink {
 			format,
 			max_delay: args.delay.into(),
-			follow: args.linger.into(),
+			follow: Duration::ZERO,
 			stitch: false,
 			fragment_duration: None,
 			mux_rate: None,
@@ -1208,8 +1204,7 @@ pub struct ContainerSink {
 	/// The staleness budget, also the FLV/MKV release delay and how far behind the source `ts`
 	/// runs (`--delay`).
 	pub max_delay: Duration,
-	/// How long to wait for the broadcast to come back (`ts` only; the others refuse their
-	/// hidden `--linger`).
+	/// How long to wait for the broadcast to come back (`ts` only).
 	pub follow: Duration,
 	/// Follow a replacement as a program switch (`ts` only).
 	pub stitch: bool,
@@ -1228,11 +1223,6 @@ pub struct Container {
 	/// How far a group may fall behind the live edge before it is skipped (e.g. `500ms`, `1s`).
 	#[usage(long, default = "500ms")]
 	pub max_delay: moq_tokio::cli::Duration,
-
-	/// The released spelling of `export ts --follow`, accepted only to refuse a nonzero value:
-	/// only TS can mark where a returned broadcast restarts.
-	#[usage(long, default = "0s", hide = true)]
-	pub linger: moq_tokio::cli::Duration,
 
 	/// The released spelling of [`Self::max_delay`].
 	#[usage(long = "max-age", hide = true)]
@@ -1265,10 +1255,6 @@ pub struct Buffered {
 	/// drops none as late, but still skips a stalled group once a newer one is ready.
 	#[usage(long, default = "500ms")]
 	pub delay: moq_tokio::cli::Duration,
-	/// The released spelling of `export ts --follow`, accepted only to refuse a nonzero value:
-	/// only TS can mark a broadcast restart.
-	#[usage(long, default = "0s", hide = true)]
-	pub linger: moq_tokio::cli::Duration,
 	/// An older spelling of the staleness setting.
 	#[usage(long = "max-age", hide = true)]
 	max_age: Option<moq_tokio::cli::Duration>,
@@ -1420,7 +1406,7 @@ mod tests {
 	}
 
 	/// Only TS can mark where a returned broadcast restarts, so only `export ts` follows one.
-	/// The released `--linger` points there, as a rename on `ts` and a refusal elsewhere.
+	/// The released `--linger` is a rename on `ts` and unknown elsewhere.
 	#[test]
 	fn follow_is_ts_only() {
 		let parse = |format: &str, flag: &str, value: &str| {
@@ -1433,16 +1419,7 @@ mod tests {
 		assert!(err.to_string().contains("--linger -> --follow"), "{err}");
 		for format in ["fmp4", "mkv", "flv", "h264", "h265"] {
 			assert!(parse(format, "--follow", "10s").is_err(), "{format} takes no --follow");
-			let err = parse(format, "--linger", "10s")
-				.unwrap()
-				.validate()
-				.unwrap_err()
-				.to_string();
-			assert!(err.contains("export ts --follow"), "{format}: {err}");
-			assert!(
-				parse(format, "--linger", "0s").unwrap().validate().is_ok(),
-				"{format}: a zero --linger is always fine"
-			);
+			assert!(parse(format, "--linger", "0s").is_err(), "{format} takes no --linger");
 		}
 	}
 

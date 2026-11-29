@@ -3456,7 +3456,7 @@ impl Route {
 				entry
 					.server
 					.as_ref()
-					.is_some_and(|server| server.same_channel(&request.home))
+					.is_some_and(|server| server.is_clone(&request.home))
 			});
 			if !home {
 				return false;
@@ -4995,7 +4995,7 @@ impl FrontServe {
 			table
 				.fronts
 				.remove_if(&(self.path.clone(), self.horizon, self.pin.clone()), |front| {
-					front.request.same_channel(&self.request)
+					front.request.is_clone(&self.request)
 				});
 		}
 		let serving_closing = self
@@ -5539,7 +5539,7 @@ impl kio::Task for FrontServe {
 								.lock()
 								.fronts
 								.remove_if(&(self.path.clone(), self.horizon, self.pin.clone()), |front| {
-									front.request.same_channel(&self.request)
+									front.request.is_clone(&self.request)
 								});
 							if let Ok(mut pending) = self.request.write() {
 								pending.refused = refused;
@@ -7109,7 +7109,7 @@ impl OriginState {
 		self.routes
 			.covering(path)
 			.find(|entry| {
-				entry.lends && entry.live() && entry.server.as_ref().is_some_and(|other| other.same_channel(server))
+				entry.lends && entry.live() && entry.server.as_ref().is_some_and(|other| other.is_clone(server))
 			})
 			.filter(|entry| entry.authorizes(path))
 			.map(|entry| Lent {
@@ -7146,7 +7146,7 @@ impl OriginState {
 			for entry in self.routes.at_mut(at) {
 				let same = entry.lends
 					&& entry.identity == *spent
-					&& (entry.server.as_ref()).is_some_and(|other| other.same_channel(&server));
+					&& (entry.server.as_ref()).is_some_and(|other| other.is_clone(&server));
 				if same {
 					entry.identity = identity.clone();
 					entry.epoch = 0;
@@ -7238,7 +7238,7 @@ impl Claim {
 			return None;
 		}
 		let entry = table.best_route(path, Horizon::default(), &HashSet::new(), |entry| {
-			entry.server.as_ref().is_some_and(|entry| entry.same_channel(server))
+			entry.server.as_ref().is_some_and(|entry| entry.is_clone(server))
 		})?;
 		let via = entry.via;
 		let identity = entry.identity.clone();
@@ -7337,7 +7337,7 @@ impl ServeState {
 		if self.closed {
 			return None;
 		}
-		self.requests.remove_if(path, |p| p.same_channel(producer))?;
+		self.requests.remove_if(path, |p| p.is_clone(producer))?;
 		Some(())
 	}
 
@@ -7356,18 +7356,18 @@ impl ServeState {
 
 	/// Drop the still-pending entry, if it is still ours.
 	fn forget(shared: &kio::Shared<Self>, path: &Path, producer: &kio::Producer<PendingBroadcast>) {
-		shared.lock().requests.remove_if(path, |p| p.same_channel(producer));
+		shared.lock().requests.remove_if(path, |p| p.is_clone(producer));
 	}
 
 	/// Queue the still-pending entry again for the next handler, its requesters still waiting,
 	/// or drop it as [`Self::forget`] does when no handler is left to take it.
 	fn requeue(shared: &kio::Shared<Self>, path: &Path, producer: &kio::Producer<PendingBroadcast>) {
 		let mut state = shared.lock();
-		if !state.requests.get(path).is_some_and(|p| p.same_channel(producer)) {
+		if !state.requests.get(path).is_some_and(|p| p.is_clone(producer)) {
 			return;
 		}
 		if !state.requests.requeue(path.clone()) {
-			state.requests.remove_if(path, |p| p.same_channel(producer));
+			state.requests.remove_if(path, |p| p.is_clone(producer));
 		}
 	}
 }
@@ -7929,7 +7929,7 @@ impl Consumer {
 		};
 		let routing = self.proxy
 			&& subscribe.link() != Link::Local
-			&& self.shared.same_channel(&subscribe.shared)
+			&& self.shared.is_clone(&subscribe.shared)
 			&& whole(&self.root, &self.scope)
 			&& whole(subscribe.root(), &subscribe.scope);
 		routing.then(|| self.route_node().me())
@@ -9509,7 +9509,7 @@ mod tests {
 		let warns = count_drop_warnings("track::Producer dropped without finish", || {
 			let broadcast = Arc::new(broadcast::Info::default());
 			let source = track::Producer::new(broadcast.clone(), "catalog.json", crate::track::Info::timed());
-			let mut group = source.create_group(7u64.into()).unwrap();
+			let mut group = source.create_empty(7u64.into()).unwrap();
 			group.write_frame(group.key_time(), b"snapshot".as_ref()).unwrap();
 			group.finish().unwrap();
 			let source = source.finish().unwrap();
@@ -10336,7 +10336,7 @@ mod tests {
 
 		let mut subscriber = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
 		let bill = subscriber.bill();
-		let mut group = track.append_group(crate::Timestamp::from_millis(0).unwrap()).unwrap();
+		let mut group = track.append_empty(crate::Timestamp::from_millis(0).unwrap()).unwrap();
 		group.write_frame(crate::Timestamp::ZERO, b"dropped".as_ref()).unwrap();
 		group.write_frame(crate::Timestamp::ZERO, b"sent".as_ref()).unwrap();
 		group.finish().unwrap();
@@ -10389,7 +10389,7 @@ mod tests {
 				.sum()
 		};
 
-		let mut live = track.create_group(crate::group::Info { start: 1 }).unwrap();
+		let mut live = track.create_empty(crate::group::Info { start: 1 }).unwrap();
 		live.write_frame(crate::Timestamp::from_millis(1).unwrap(), b"live".as_ref())
 			.unwrap();
 		live.finish().unwrap();
@@ -10419,6 +10419,46 @@ mod tests {
 			.sum();
 		assert_eq!(active, 0, "the publisher's session ended");
 		drop(reader);
+	}
+
+	/// Abandoning a track at its declared end ends the publisher's session too, whether a
+	/// reader still wants the track or only holds it: the reader keeps the groups, not the session.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_abandoned_track_releases_its_session() {
+		for wanted in [true, false] {
+			let registry = stats::Registry::new(stats::Config::new());
+			let producer = origin(1).produce().with_stats(
+				registry
+					.tier(stats::Tier::default())
+					.session(crate::stats::SessionInfo::new(crate::Path::from_static("room"))),
+			);
+			let route = producer.route("room/alice", RouteOptions::default()).unwrap();
+			let mut track = route
+				.broadcast()
+				.create_track("video", crate::track::Info::timed())
+				.unwrap();
+			let subscriber = track.subscribe(None);
+			let consumer = track.consume();
+			track
+				.create_empty(crate::group::Info { start: 0 })
+				.unwrap()
+				.finish()
+				.unwrap();
+			track.finish_at(crate::track::Position::group(3)).unwrap();
+			let subscriber = wanted.then_some(subscriber);
+
+			track.abandon();
+			drop((route, producer));
+			let active: u64 = registry
+				.snapshot()
+				.sessions()
+				.into_iter()
+				.map(|(_, presence)| presence.active())
+				.sum();
+			assert_eq!(active, 0, "the publisher's session ended (wanted: {wanted})");
+			drop((subscriber, consumer));
+		}
 	}
 
 	/// A route that turns up later is filtered the same way as the replay.
@@ -12807,7 +12847,7 @@ mod tests {
 			.expect("the front asked the source")
 			.expect("request");
 		let source = request.request_start(None).accept(crate::track::Info::timed());
-		let mut group = source.create_group(0u64.into()).unwrap();
+		let mut group = source.create_empty(0u64.into()).unwrap();
 		group.write_frame(group.key_time(), b"snapshot".as_ref()).unwrap();
 		group.finish().unwrap();
 		let source = source.finish().unwrap();
@@ -13182,7 +13222,7 @@ mod tests {
 			.await
 			.unwrap()
 			.accept(crate::track::Info::timed());
-		let mut group = source.create_group(0u64.into()).unwrap();
+		let mut group = source.create_empty(0u64.into()).unwrap();
 		group.write_frame(group.key_time(), b"a".as_ref()).unwrap();
 		group.write_frame(group.key_time(), b"b".as_ref()).unwrap();
 		let mut subscription = subscribing.await.unwrap().unwrap();
@@ -13241,7 +13281,7 @@ mod tests {
 		});
 		let mut next = request.request_start(None).accept(crate::track::Info::timed());
 		next.start_at(0).unwrap();
-		let mut next_group = next.create_group(0u64.into()).unwrap();
+		let mut next_group = next.create_empty(0u64.into()).unwrap();
 		next_group.start_at(2).unwrap();
 		next_group.write_frame(next_group.key_time(), b"c".as_ref()).unwrap();
 		assert_eq!(read(&mut reading).await, b"c", "dies_first={dies_first}");
@@ -13360,7 +13400,7 @@ mod tests {
 
 		// A fresh source copy numbers groups past what the cache already delivered.
 		let source = request.accept(crate::track::Info::timed());
-		let mut group = source.create_group(1u64.into()).unwrap();
+		let mut group = source.create_empty(1u64.into()).unwrap();
 		group.write_frame(group.key_time(), b"late".as_ref()).unwrap();
 		group.finish().unwrap();
 		let _source = source.finish().unwrap();
@@ -16492,7 +16532,7 @@ mod tests {
 		let (mut rig, incumbent, source) = ResumeRig::new(&[10]).await;
 		let mut group = rig
 			.incumbent_track
-			.create_group(crate::group::Info { start: 5 })
+			.create_empty(crate::group::Info { start: 5 })
 			.unwrap();
 		group.write_frame(group.key_time(), b"five".as_ref()).unwrap();
 		group.finish().unwrap();

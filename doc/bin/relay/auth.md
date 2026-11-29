@@ -216,7 +216,7 @@ attached credential arrives in `token` (`kind` 0, any bytes) and `query` stays
 exactly as dialed, still holding the connection's first credential, so read an
 event with `auth` from `token` alone; `moq auth serve` does, and for now also reads the
 attached credential from the query's `jwt` when a previous-release relay sends no `token`. Attached grants revalidate and end
-independently. Each JWT counts against its own `--limit-token` cap while any
+independently. Each JWT counts against its own `--limits-token` cap while any
 credential using it remains on that connection. The initial credential remains
 responsible for the connection's stats tier.
 Certificate sessions cannot renew a certificate in band, and public rules
@@ -241,7 +241,7 @@ queues the rest. A waiting token the peer withdraws never reaches the
 auth server. The ten-second admission timeout counts from a token's arrival, so
 one that times out while waiting is refused without being sent. A sent check
 always runs to completion, so the connection's `end` stays its last request and
-`--limit-token` counts stay exact. On moq-lite, an
+`--limits-token` counts stay exact. On moq-lite, an
 auth server that cannot answer, by timeout or outage, refuses a token as a
 transient error, and the client presents it again after a backoff of 1s
 doubling to 30s. On moq-transport the refusal is final and the token ends. Retrying
@@ -446,7 +446,7 @@ moq auth serve --listen 127.0.0.1:4440 \
   --key-dir /etc/moq/keys \
   --public-subscribe anon --public-publish anon \
   --mtls-publish '' --mtls-subscribe '' --mtls-link peer \
-  --tier edge --expires 1d --revalidate 1m --limit-remote 64
+  --tier edge --expires 1d --revalidate 1m --limits-remote 64
 ```
 
 What a session presents decides what is checked. Every credential is either
@@ -473,12 +473,12 @@ of its own. `--revalidate D` has the relay re-check each grant on that cadence
 `--expires` so an outage still has a bound. Without `--revalidate`,
 rotating or deleting a key does not close live sessions.
 
-`--limit-token N` and `--limit-remote N` cap live sessions per token and per
+`--limits-token N` and `--limits-remote N` cap live sessions per token and per
 remote address. They need `--revalidate`, and are a nuisance limit, not a
 security boundary: approximate across relay crashes and server restarts, and
 they gate admission without revoking.
 
-`--listen unix:/run/moq-auth.sock` serves a socket. Binding anything but a
+`--listen unix:///run/moq-auth.sock` serves a socket, the same URL a relay's `--auth-url` names. Binding anything but a
 loopback address needs `--listen-secret FILE`: every request must then carry
 the file's secret as its HTTP Basic password, so only relays can record
 sessions and fill the session limits. A relay sends it

@@ -27,7 +27,8 @@
 //! A caller whose session landed on a fallback transport says so with
 //! [`Reconnect::fallback`]. The machine then asks for [`Action::Probe`]s of the preferred
 //! transport on a slow backoff and, once one gets through, moves to it through the same
-//! handover a GOAWAY uses, so nothing the old session carries drops.
+//! handover a GOAWAY uses: the old session drains, and on lite-07 its live tracks continue on
+//! the replacement. lite-05/06 carry no instance, so their tracks end when the old session does.
 
 mod dials;
 mod redirect;
@@ -1274,7 +1275,8 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 
 		// Hand over gracefully however the backoff scores this session. The old one keeps
 		// serving until it closes or overstays, so its routes stay attached and live tracks
-		// splice onto the replacement at a group boundary.
+		// splice onto the replacement at a group boundary. Only on lite-07: lite-05/06 carry no
+		// instance, so a front stays pinned to the drained session and its tracks end with it.
 		tracing::info!(peer = %Shown(&url), "upstream GOAWAY; migrating");
 		if let Some(old) = self.predecessor.take() {
 			old.retire();

@@ -2,8 +2,8 @@
 //
 // Publishes `dev.moq:moq-ffi` with both JVM and Android variants. This artifact
 // carries the UniFFI-generated Kotlin (`uniffi.moq.*`) plus the native libs;
-// it is auto-released on every `moq-ffi-v*` tag, so its version tracks the
-// `moq-ffi` crate. The ergonomic `dev.moq:moq` wrapper depends on it.
+// it is published to maven.moq.dev on every `moq-ffi-v*` tag, so its version
+// tracks the `moq-ffi` crate. The ergonomic `dev.moq:moq` wrapper depends on it.
 //
 // Source set hierarchy:
 //   commonMain                       (empty today; reserved for future K/N targets)
@@ -26,8 +26,9 @@
 // so that repo needs to be reachable; the actual `apply` only runs when
 // the flag is set.
 //
-// Publishing uses com.vanniktech.maven.publish; CI runs
-// `:moq-ffi:publishAndReleaseToMavenCentral`. Credentials come from env vars
+// Publishing uses com.vanniktech.maven.publish for the POM, sources, and
+// signatures. sh/kt/package.sh stages the publications with publishToMavenLocal,
+// and infra/maven/upload.py uploads them. The signing key comes from env vars
 // set by release-kt-ffi.yml (ORG_GRADLE_PROJECT_*). Signing is only wired up
 // when a key is present (see mavenPublishing below), so keyless local builds
 // and dry-runs work.
@@ -121,7 +122,8 @@ if (androidEnabled) {
         namespace = "dev.moq.ffi"
         compileSdk = 35
         defaultConfig {
-            minSdk = 24
+            // MediaCodec, the bindings' hardware video codec, needs API 26.
+            minSdk = 26
             ndk {
                 abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
             }
@@ -140,7 +142,6 @@ if (androidEnabled) {
 }
 
 mavenPublishing {
-    publishToMavenCentral(automaticRelease = true)
     // Only sign when a key is actually configured. signAllPublications() registers a
     // *required* sign task, so calling it unconditionally makes publishToMavenLocal
     // fail ("no configured signatory") on dry-runs, which run without secrets.

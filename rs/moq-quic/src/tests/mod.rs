@@ -334,7 +334,7 @@ fn connect_before_the_finished_leaves(pair: &mut Pair, config: client::Config) -
 fn close_before_a_client_certificate_leaves_ends() {
 	let _guard = subscribe();
 	// Keep the server flight in the packet layout this close-packet sweep measures.
-	let mut provider = default_provider().unwrap();
+	let mut provider = default_provider();
 	provider.kx_groups = vec![rind_rustls::kx_group::X25519];
 	let provider = Arc::new(provider);
 	let mut roots = RootCertStore::empty();
@@ -347,7 +347,7 @@ fn close_before_a_client_certificate_leaves_ends() {
 		names.extend((0..len / 50).map(|i| format!("{i:03}{}.test", "a".repeat(42))));
 		names.push(format!("{}.test", "b".repeat(len % 50 + 1)));
 		let identity = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 			let mut params = rcgen::CertificateParams::new(names)?;
 			params.serial_number = Some(1u64.into());
 			let cert = params.self_signed(&signing_key)?;
@@ -367,7 +367,7 @@ fn close_before_a_client_certificate_leaves_ends() {
 			)
 			.with_single_cert(
 				vec![CERTIFIED_KEY.cert.der().clone()],
-				PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.to_pkcs8().secret_pkcs8_der().to_vec()).into(),
+				PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der()).into(),
 			)
 			.unwrap();
 		let client = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -376,7 +376,7 @@ fn close_before_a_client_certificate_leaves_ends() {
 			.with_root_certificates(roots.clone())
 			.with_client_auth_cert(
 				vec![identity.cert.der().clone()],
-				PrivatePkcs8KeyDer::from(identity.signing_key.to_pkcs8().secret_pkcs8_der().to_vec()).into(),
+				PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der()).into(),
 			)
 			.unwrap();
 		let mut client = client::Config::new(Arc::new(client));
@@ -1020,7 +1020,7 @@ fn reject_self_signed_server_cert() {
 	issuer.push(rcgen::DnType::OrganizationName, "Crazy Quinn's House of Certificates");
 	cert.distinguished_name = issuer;
 	let cert = cert
-		.self_signed(&rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
+		.self_signed(&rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap())
 		.unwrap();
 	let client_ch = pair.begin_connect(client_config_with_certs(vec![cert.into()]));
 
@@ -1040,10 +1040,10 @@ fn reject_missing_client_cert() {
 	// because it's convenient.
 	store.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
 
-	let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.to_pkcs8().secret_pkcs8_der().to_vec());
+	let key = PrivatePkcs8KeyDer::from(CERTIFIED_KEY.signing_key.serialize_der());
 	let cert = CERTIFIED_KEY.cert.der().clone();
 
-	let provider = Arc::new(default_provider().unwrap());
+	let provider = Arc::new(default_provider());
 	let config = rustls::ServerConfig::builder_with_provider(provider.clone())
 		.with_protocol_versions(&[&rustls::version::TLS13])
 		.unwrap()
@@ -2844,7 +2844,7 @@ fn keep_alive_follows_the_local_idle_timeout() {
 }
 
 /// An explicit keep-alive no shorter than the negotiated idle timeout is capped at the derived
-/// interval, and zero uses that same default.
+/// interval, and an unset one uses that same default.
 #[test]
 fn keep_alive_explicit_cap_and_default() {
 	let _guard = subscribe();
@@ -2853,17 +2853,17 @@ fn keep_alive_explicit_cap_and_default() {
 		let mut server = server_config();
 		server.transport.idle_timeout = Some(IDLE);
 		let mut client = client_config();
-		client.transport.ping_interval = Some(keep_alive);
+		client.transport.ping_interval = keep_alive;
 		let mut pair = Pair::new(Default::default(), server);
 		let (client_ch, server_ch) = pair.connect_with(client);
 		(pair, client_ch, server_ch)
 	};
 
-	let (mut pair, client_ch, server_ch) = connect(Duration::from_secs(60));
+	let (mut pair, client_ch, server_ch) = connect(Some(Duration::from_secs(60)));
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
 
-	let (mut pair, client_ch, server_ch) = connect(Duration::ZERO);
+	let (mut pair, client_ch, server_ch) = connect(None);
 	let gaps = idle_keep_alive_gaps(&mut pair, client_ch, server_ch, IDLE);
 	assert!(gaps.len() >= 10, "{gaps:?}");
 	assert!(gaps.iter().all(|&gap| gap * 3 < IDLE), "{gaps:?}");
@@ -2891,9 +2891,7 @@ fn ping_interval_derivation() {
 	let secs = Duration::from_secs;
 	assert_eq!(interval(None, Some(secs(10))), secs(3));
 	assert_eq!(interval(None, None), secs(9));
-	assert_eq!(interval(Some(Duration::ZERO), None), secs(9));
 	assert_eq!(interval(None, Some(Duration::from_nanos(1))), Duration::from_nanos(1));
-	assert_eq!(interval(Some(Duration::ZERO), Some(secs(10))), secs(3));
 	assert_eq!(interval(Some(secs(5)), Some(secs(10))), secs(5));
 	assert_eq!(interval(Some(secs(10)), Some(secs(10))), secs(3));
 	assert_eq!(interval(Some(secs(60)), None), secs(60));
@@ -4636,6 +4634,64 @@ fn requeued_crypto_keeps_offset_order() {
 	assert!(is_confirmed(pair.client_conn_mut(client_ch)));
 }
 
+/// A server lacking the client's Finished acknowledges the client's ACK-only Handshake packet in
+/// an ack-eliciting one, once: a client that only ACKs the server's PING otherwise never learns
+/// its Finished was lost, nor that its address is validated, so its PTO stays backed off (RFC 9002
+/// §6.2.1)
+#[test]
+fn server_acks_client_ack_only_handshake_packet() {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	pair.latency = Duration::from_millis(10);
+	let client_ch = pair.begin_connect(client_config());
+	pair.drive_client();
+	// The client's Finished is lost, with everything else it sends until the server's flight is in
+	while !is_connected(pair.client_conn_mut(client_ch)) {
+		pair.drive_server();
+		let arrival = pair.client.inbound.front().map(|(at, ..)| *at);
+		pair.time = min_opt(arrival, pair.server.next_wakeup()).unwrap();
+		pair.client.drive(pair.time, pair.server.addr);
+		pair.client.outbound.clear();
+	}
+	let server_ch = pair.server.assert_accept();
+
+	// The ACKs and PINGs the server sends for a client Handshake packet acknowledging all the
+	// client received and nothing else, as a client that does not re-send its Finished early sends
+	let client_acks = |pair: &mut Pair| {
+		let largest = pair.client_conn_mut(client_ch).largest_received(SpaceId::Handshake);
+		let mut ranges = crate::range_set::ArrayRangeSet::new();
+		ranges.insert(0..largest + 1);
+		let mut ack = Vec::new();
+		frame::Ack::encode(None, 0, &ranges, None, false, &mut ack);
+		let now = pair.time;
+		let packet = pair
+			.client_conn_mut(client_ch)
+			.forge_packet(now, SpaceId::Handshake, &ack);
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+		let before = pair.server_conn_mut(server_ch).stats().frame_tx;
+		// Well inside a round trip, past the pacing between the server's packets
+		let deadline = now.saturating_add(Duration::from_millis(5));
+		loop {
+			pair.drive_server();
+			match pair.server.next_wakeup() {
+				Some(wakeup) if wakeup <= deadline => pair.time = pair.time.max(wakeup),
+				_ => break,
+			}
+		}
+		// The client takes in the answer, but anything it sends back is lost
+		pair.time = deadline.saturating_add(pair.latency);
+		pair.client.drive(pair.time, pair.server.addr);
+		pair.client.outbound.clear();
+		let after = pair.server_conn_mut(server_ch).stats().frame_tx;
+		(after.acks - before.acks, after.ping - before.ping)
+	};
+
+	// The server holds no other client packet to acknowledge, so its ACK is of the forged one
+	assert_eq!(client_acks(&mut pair), (1, 1));
+	// Acknowledging that answer ends the exchange
+	assert_eq!(client_acks(&mut pair), (0, 0));
+}
+
 /// A short idle timeout does not cut the handshake to two Initial flights.
 ///
 /// Before an RTT sample the PTO is 999ms, so a 2s idle timeout is armed at 2997ms, while
@@ -4766,7 +4822,7 @@ fn server_can_send_3_inital_packets() {
 /// Generate a big fat certificate that can't fit inside the initial anti-amplification limit
 fn big_cert_and_key() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 	let cert = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let mut params = rcgen::CertificateParams::new(
 			Some("localhost".into())
 				.into_iter()
@@ -4781,7 +4837,7 @@ fn big_cert_and_key() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 
 	(
 		cert.cert.into(),
-		PrivateKeyDer::Pkcs8(cert.signing_key.to_pkcs8().secret_pkcs8_der().to_vec().into()),
+		PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into()),
 	)
 }
 
@@ -4969,14 +5025,14 @@ fn long_header_packets_fit_a_large_mtu() {
 
 	// Two thousand names make a certificate past 16,383 bytes
 	let (cert, key) = (|| -> std::result::Result<_, rcgen::Error> {
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 		let names = iter::once("localhost".into()).chain((0..2000).map(|x| format!("foo_{x}")));
 		let mut params = rcgen::CertificateParams::new(names.collect::<Vec<_>>())?;
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key)?;
 		Ok((
 			CertificateDer::from(cert),
-			PrivateKeyDer::Pkcs8(signing_key.to_pkcs8().secret_pkcs8_der().to_vec().into()),
+			PrivateKeyDer::Pkcs8(signing_key.serialize_der().into()),
 		))
 	})()
 	.unwrap();

@@ -160,7 +160,7 @@ mod tests {
 
 	/// The QUIC suites of rind's provider, rebuilt here
 	fn suites() -> Vec<quic::Suite> {
-		let provider = crate::provider::provider().unwrap();
+		let provider = crate::provider::provider();
 		let suites: Vec<_> = provider
 			.cipher_suites
 			.iter()

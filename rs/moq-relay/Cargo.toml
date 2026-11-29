@@ -65,9 +65,9 @@ moq-net = { workspace = true }
 moq-quic = { workspace = true }
 moq-stats = { workspace = true, features = ["async"] }
 # `relay` offers the lite-07 `ietf` extension on the relay's own links.
-moq-tokio = { workspace = true, features = ["relay"] }
+moq-tokio = { workspace = true, features = ["env-filter", "relay", "toml", "watch"] }
 # The /metrics text encoder; the protobuf features stay off.
-prometheus-client = "0.25.2"
+prometheus-client = "0.26.0"
 qmux = { workspace = true }
 rand = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }

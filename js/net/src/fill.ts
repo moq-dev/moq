@@ -13,7 +13,7 @@
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
 import { NotFound, StreamCode, toStreamCode } from "./error.ts";
 import type { Producer as GroupProducer } from "./group.ts";
-import { cutRun, insertRun, runGaps, runsFrom } from "./internal.ts";
+import { cutRun, hooks, insertRun, runGaps, runsFrom } from "./internal.ts";
 import type { Info, Order } from "./track.ts";
 import { checkEnd, checkKey, max, min } from "./util/key.ts";
 
@@ -726,10 +726,15 @@ export class FillGroups {
 	 * first frames, which a reader asked whole, is replaced. Returns `undefined` if the group was
 	 * already answered or cached whole. Throws a `RangeError` outside the fill, and an error if the
 	 * track is closed.
+	 *
+	 * A group is named by its frame 0's timestamp, so on a timed track writing frame 0 at any other
+	 * time throws `TimestampMismatch`.
 	 */
 	accept(start: bigint, info?: Info): GroupProducer | undefined {
 		checkKey(start);
-		return fillOps.accept(this.#state, this.#pending, start, info);
+		const group = fillOps.accept(this.#state, this.#pending, start, info);
+		if (group) hooks.keyGroup(group);
+		return group;
 	}
 
 	/**

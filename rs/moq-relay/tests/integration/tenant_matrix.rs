@@ -126,7 +126,7 @@ struct Running {
 /// A relay admitting through [`Tenants`], serving QUIC from one io_uring worker
 /// when `io_uring`, else from the shared Tokio listener.
 async fn start(io_uring: bool) -> Running {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let tenants = Tenants::new();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path(), false);
@@ -223,14 +223,12 @@ impl Publisher {
 			.broadcast()
 			.create_track("video", timed())
 			.expect("create track");
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				payload,
 			)
 			.expect("append group");
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-			.expect("write frame");
 		self.held.push(Box::new((broadcast, track, group)));
 	}
 }

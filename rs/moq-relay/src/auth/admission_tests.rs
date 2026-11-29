@@ -25,7 +25,7 @@ async fn gateway_admission_scopes_origins_and_revoke_stops_work() {
 	let mut request = auth.request(Transport::Rtmp, "/legacy");
 	request.role = Some(Role::Publisher);
 	let admitted = cluster.admit(&auth, request).await.unwrap();
-	assert_eq!(admitted.lease.token().root.as_str(), "canonical");
+	assert_eq!(admitted.lease.granted().root.as_str(), "canonical");
 	assert_eq!(admitted.publisher.as_ref().unwrap().allowed(), prefixes(&["media"]));
 	assert!(
 		admitted.subscriber.is_none(),

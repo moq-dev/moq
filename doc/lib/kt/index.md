@@ -5,13 +5,14 @@ description: Coroutines and Flow for Android and the JVM via dev.moq:moq
 
 # Kotlin
 
-[![Maven Central](https://img.shields.io/maven-central/v/dev.moq/moq)](https://central.sonatype.com/artifact/dev.moq/moq)
+[![maven.moq.dev](https://img.shields.io/maven-metadata/v?metadataUrl=https%3A%2F%2Fmaven.moq.dev%2Fdev%2Fmoq%2Fmoq%2Fmaven-metadata.xml\&label=maven.moq.dev)](https://maven.moq.dev/dev/moq/moq/maven-metadata.xml)
 
-`dev.moq:moq` on Maven Central: a Kotlin Multiplatform wrapper with a
+`dev.moq:moq` on maven.moq.dev: a Kotlin Multiplatform wrapper with a
 `Moq.connect(...)` facade, `Flow`s for every live sequence, and structured
 cancellation that reaches the native consumer. It pulls in `dev.moq:moq-ffi`,
-which carries the native binaries for Android (arm64-v8a, armeabi-v7a,
-x86\_64) and desktop JVM (Linux x86\_64/aarch64, macOS arm64, Windows x64).
+which carries the native binaries for Android 8.0+ (API 26; arm64-v8a,
+armeabi-v7a, x86\_64) and desktop JVM (Linux x86\_64/aarch64, macOS arm64,
+Windows x64).
 
 `dev.moq.media` owns catalogs, encoded imports, and container consumers. `TrackProducer.audio`
 / `.video` take a broadcast, a `Named` or `Requested` target, and an init record.
@@ -42,6 +43,16 @@ carry container media time as they land. Like `TrackProducer`, these names also 
 root for moq-net handles, so qualify them when both packages are star-imported.
 
 ```kotlin ignore
+// settings.gradle.kts. A build.gradle.kts with its own `repositories` block
+// overrides this list by default, so add maven.moq.dev to that block instead.
+dependencyResolutionManagement {
+    repositories {
+        maven("https://maven.moq.dev")
+        mavenCentral()
+    }
+}
+
+// build.gradle.kts
 dependencies {
     implementation("dev.moq:moq:<version>")   // latest: see the badge above
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
@@ -111,7 +122,7 @@ shows which module holds each.
 - **Media reads.** `dev.moq.media.TrackConsumer`, `dev.moq.audio.Consumer`, and `dev.moq.video.Consumer` return a `Read` in order: `ReadFrame`, a `ReadGap` where media was lost, or a `ReadEnd` where the publisher stopped its encoder. A gap breaks continuity. An encoder end is not stream EOF: following frames before its endpoint are the old encoder's drain; the first at or past it starts fresh. A decoder reads everything the track still holds unless a live player sets `start = DecodeStart.LATEST` in its decoder output, which joins at the newest group and skips the cached backlog.
 - **Decoded frames hold decoder buffers.** `close()` each frame from a `dev.moq.video.Consumer` promptly (or `use { }` it), or the decoder stalls. `resize` is best effort, so read each frame's `width()` and `height()`.
 - **Closing.** `moq.shutdown()` requests a drain immediately; suspending `moq.session.closed()` waits up to one second and reports its result. `Moq.close()`, and so `use { }`, cancels at once. Finish or abort live tracks first. moq-lite-05 and newer wait for the peer to receive finished tails; older Lite versions and IETF wait only for transport ACKs.
-- **Ending cleanly.** When the input ends, finish every track, then call `finish()` on its `CatalogProducer` to finish the catalog, which ends the content. The broadcast stays announced and keeps serving the finished tracks, so a subscriber still catching up can drain them, until `broadcast.end()` takes it offline. How long to keep it up is yours to decide. A track still open at the end ends with `Unroutable` (`Internal` over moq-transport, which has no such code), and one released without a finish ends cleanly while nobody reads it; a reader still reading is served by the next request for the track while a request handler is live. That handler must accept it with the info the track was published with: another info ends the track with `MalformedTrack`. Serve an encoder's track with `dev.moq.video.Producer.requested()` or `dev.moq.audio.Producer.requested()`, given the request and the options the track was published with: `MalformedTrack` catches only a changed track info, not changed codec settings, which its readers decode with. With no handler, or once the producer serving that request is released too before another reader joins, the reader reads `Dropped`, seen as `Internal`. A media container producer, and a JSON stream or window that published a record, are the exceptions: finish them, since releasing one unfinished ends its tracks with `Dropped`. Readers follow a publisher's runs by announcement, not by that error: see [identity and recovery](/concept/identity).
+- **Ending cleanly.** When the input ends, finish every track, then call `finish()` on its `CatalogProducer` to finish the catalog, which ends the content. The broadcast stays announced and keeps serving the finished tracks, so a subscriber still catching up can drain them, until `broadcast.end()` takes it offline. How long to keep it up is yours to decide. A track still open at the end ends with `Unroutable` (`Internal` over moq-transport, which has no such code), and one released without a finish ends cleanly while nobody reads it; a reader still reading is served by the next request for the track while a request handler is live. That handler must accept it with the info the track was published with: another info ends the track with `MalformedTrack`. Serve an encoder's track with `dev.moq.video.Producer.requested()` or `dev.moq.audio.Producer.requested()`, given the request and the options the track was published with: `MalformedTrack` catches only a changed track info, not changed codec settings, which its readers decode with. With no handler, or once the producer serving that request is released too before another reader joins, the reader reads `Dropped`, seen as `Internal`. A media container producer is the exception: finish it, since releasing it unfinished ends its tracks with `Dropped`. A JSON stream or window that published a record also ends cleanly when released while nobody reads it, but a reader still reading reads `Dropped` instead of being served by the next request, since a next producer would start its records over. Readers follow a publisher's runs by announcement, not by that error: see [identity and recovery](/concept/identity).
 - **Stats.** `session.stats()` reports `rtt`, `estimatedSendRateBps`, and the byte and packet counters (`bytesSent`, `bytesReceived`, `bytesLost`, `packetsSent`, `packetsReceived`, `packetsLost`), and `datagramsUnrouted`, the datagrams received for a subscription with no datagram track, reported only on moq-lite 05 and later, which carry datagrams. A field is `null` when the transport does not report it, which is not the same as zero. `version` names the negotiated protocol. Connect returns a connecting session; read its coherent `state()` snapshot and wait with that snapshot's revision to observe reconnects. Until the peer has accepted a session's credential or drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed session, such as a refused credential, ends the session with that error rather than retrying. Each watcher keeps its own revision. Hold the owned `BandwidthConsumer` returned by `session.recvBandwidth()` to receive bandwidth estimates. `rate()` reads the current estimate in bits per second and `rateChanged()` waits for a new one. Release the consumer or call `cancel()` when finished; releasing the last consumer stops PROBE; the session and stats snapshots do not request it. Client consumers survive reconnects and report no estimate while disconnected.
 - **Viewers.** `moq.viewers()` divides the connection's receive estimate among the broadcasts you watch, max-min fair by each one's ceiling. `watch(maxBps)` returns a `Viewer` claiming up to what the largest rendition the player would switch to needs; `rate()` reads its slice in bits per second, `null` while there is no estimate, so hold the current selection. `update(maxBps)` changes the ceiling, such as when the catalog enables or disables a rendition. Holding a viewer requests PROBE, and the session sends the viewers' summed ceilings as the PROBE target; `close()` it, or leave `use { }`, once the broadcast stops being watched. `setTarget(bps)` sends another target, `0` sends none, and `null` follows the viewers again. Ceilings or a target past 2^53 - 1 bps, the most a PROBE target carries, throw `MoqException.OutOfRange`. Client viewers survive reconnects and read `null` while disconnected.
 - **Authorization.** On `moq-lite-07-wip` (opt in with `ClientConfig(versions = ...)`), collect `moq.grants().updates()` for the `Grant` the relay sent back and each change, `null` until it answers and while a client session reconnects. Ending the collection cancels the consumer.
@@ -142,6 +153,6 @@ A catalog that needs a newer moq-hang draft than this build reads raises `MoqExc
 
 ## Reference
 
-- API reference: [javadoc.io/doc/dev.moq/moq](https://javadoc.io/doc/dev.moq/moq)
+- API reference: [javadoc.io/doc/dev.moq/moq](https://javadoc.io/doc/dev.moq/moq), for the releases through 0.5.3 that Maven Central holds; later ones ship their KDoc as the `javadoc` jar
 - Source: [`kt/`](https://github.com/moq-dev/moq/tree/main/kt); `just kt check` builds and tests locally
-- Artifacts: [dev.moq:moq](https://central.sonatype.com/artifact/dev.moq/moq), [dev.moq:moq-ffi](https://central.sonatype.com/artifact/dev.moq/moq-ffi)
+- Artifacts: [dev.moq:moq](https://maven.moq.dev/dev/moq/moq/maven-metadata.xml), [dev.moq:moq-ffi](https://maven.moq.dev/dev/moq/moq-ffi/maven-metadata.xml) on maven.moq.dev. Releases through `dev.moq:moq` 0.5.3 and `dev.moq:moq-ffi` 0.4.27 are also on Maven Central.

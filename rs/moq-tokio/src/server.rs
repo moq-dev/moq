@@ -62,9 +62,11 @@ impl crate::listen::Config {
 
 	/// The moq-net server every listener accepts sessions with: its versions, the
 	/// extensions and implementation its SETUP offers, and its accept deadline.
-	pub fn server(&self) -> moq_net::Server {
+	///
+	/// Refuses a zero timeout, as [`resolved_timeout`](Self::resolved_timeout) does.
+	pub fn server(&self) -> crate::Result<moq_net::Server> {
 		let mut server = moq_net::Server::new()
-			.with_timeout(self.resolved_timeout())
+			.with_timeout(self.resolved_timeout()?)
 			.with_versions(self.versions());
 		#[cfg(feature = "relay")]
 		{
@@ -77,7 +79,7 @@ impl crate::listen::Config {
 		if let Some(implementation) = &self.implementation {
 			server = server.with_implementation(implementation);
 		}
-		server
+		Ok(server)
 	}
 
 	/// Whether a QUIC, TCP, or Unix bind is explicitly configured.
@@ -421,7 +423,7 @@ impl Server {
 
 		let tls_stream = tls.map(|tls| TcpTls::new(&config, &versions, tls)).transpose()?;
 
-		let mut moq = config.server().with_stats(stats);
+		let mut moq = config.server()?.with_stats(stats);
 		if let Some(window) = window {
 			moq = moq.with_receive_window(window);
 		}
@@ -1427,9 +1429,8 @@ impl Request {
 
 	/// Reject the session. The transport is already accepted, so this closes the
 	/// just-established MoQ session with `code` rather than answering the transport handshake.
-	pub async fn reject(self, code: moq_net::SessionError) -> crate::Result<()> {
+	pub fn reject(self, code: moq_net::SessionError) {
 		self.handshake.close(code.into());
-		Ok(())
 	}
 
 	/// Publish the given origin to the session.
@@ -1664,8 +1665,9 @@ impl Request {
 		self.handshake.peer_implementation()
 	}
 
-	/// The credential a moq-transport client presented in its SETUP's `AUTHORIZATION
-	/// TOKEN` option, unverified. moq-lite sessions return `None`.
+	/// The connection credential the client presented in its SETUP, unverified:
+	/// moq-transport's `AUTHORIZATION TOKEN` option, or moq-lite-07's Token parameter.
+	/// Older moq-lite versions carry none, so they return `None`.
 	///
 	/// Like [`query`](Self::query), it can hold a credential. Avoid logging it.
 	pub fn token(&self) -> Option<&moq_net::setup::Token> {
@@ -1955,7 +1957,7 @@ mod tests {
 				let mut config = qmux::Config::new(qmux::Version::QMux01);
 				config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]);
 				let session = crate::spawn_qmux(
-					qmux::uds::connect(&path, config)
+					qmux::unix::connect(&path, config)
 						.await
 						.expect("allowed peer negotiates"),
 				);
@@ -2010,7 +2012,7 @@ mod tests {
 		tokio::select! {
 			biased;
 			_ = stalled.read_to_end(&mut remaining) => panic!("first handshake ended before second completed"),
-			result = qmux::uds::connect(&path, { let mut config = qmux::Config::new(qmux::Version::QMux01); config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]); config }) => {
+			result = qmux::unix::connect(&path, { let mut config = qmux::Config::new(qmux::Version::QMux01); config.protocol = qmux::Protocol::Negotiate(vec!["moq-lite-06".into()]); config }) => {
 				let _session = result.expect("second handshake completes");
 			}
 		}
@@ -2647,14 +2649,12 @@ mod tests {
 			.broadcast()
 			.create_track("video", timed())
 			.expect("create track");
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"hello".as_ref(),
 			)
 			.expect("append group");
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-			.expect("write frame");
 		group.finish().expect("finish group");
 
 		let mut config = crate::listen::Config::default();
@@ -2905,7 +2905,7 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let ca = dir.path().join("ca.pem");
 		let cert = (|| -> std::result::Result<_, rcgen::Error> {
-			let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+			let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
 			let mut params = rcgen::CertificateParams::new(["ca".to_string()])?;
 			params.serial_number = Some(1u64.into());
 			let cert = params.self_signed(&signing_key)?;

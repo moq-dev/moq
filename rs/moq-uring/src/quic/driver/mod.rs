@@ -122,7 +122,6 @@ pub(crate) fn client_config(config: &client::Config) -> Result<moq_quic::client:
 
 /// Serve as `config` says.
 pub(crate) fn server_config(config: &server::Config) -> Result<moq_quic::server::Config, Error> {
-	moq_crypto::cpu::check()?;
 	let mut server = moq_quic::server::Config::new(config.tls.clone());
 	server.transport = transport_config(&config.transport)?;
 	with_qlog(&mut server.transport, &config.transport, qlog::Side::Server);
@@ -147,7 +146,7 @@ fn with_qlog(transport: &mut moq_quic::transport::Config, config: &transport::Co
 /// The per-connection knobs both roles share.
 fn transport_config(config: &transport::Config) -> Result<moq_quic::transport::Config, Error> {
 	let mut transport = moq_quic::transport::Config::default();
-	transport.idle_timeout = Some(config.idle_timeout);
+	transport.idle_timeout = config.idle_timeout;
 	transport.handshake_timeout = config.handshake_timeout;
 	transport.ping_interval = config.ping_interval;
 	// Our defaults where the caller set none, rather than moq-quic's; the rate caps pass through.
@@ -175,6 +174,17 @@ mod tests {
 
 	use super::{CONNECTION_WINDOW, MAX_STREAMS, SEND_WINDOW, STREAM_WINDOW, transport, transport_config};
 	use crate::quic::Rate;
+
+	/// `None` turns the idle timeout off; it used to be spelled as a zero, which
+	/// moq-quic refuses.
+	#[test]
+	fn no_idle_timeout_validates() {
+		let config = transport::Config {
+			idle_timeout: None,
+			..Default::default()
+		};
+		assert_eq!(transport_config(&config).expect("valid").idle_timeout, None);
+	}
 
 	#[test]
 	fn limits_default_to_the_fixed_credits() {

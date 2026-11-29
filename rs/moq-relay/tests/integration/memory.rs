@@ -39,7 +39,7 @@ pub async fn connect(
 			return;
 		};
 		let request = Accepted::new(handshake, moq_auth::Transport::Quic);
-		Connection::new(request, cluster, auth).run().await;
+		Connection::accepted(request, cluster, auth).run().await;
 	}));
 
 	let (session, driver) = client

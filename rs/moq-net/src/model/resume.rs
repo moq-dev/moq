@@ -197,7 +197,10 @@ impl Producer {
 	pub(super) fn subscribe(&self, copy: &track::Consumer, demand: Subscription, subscribers: usize) -> Held {
 		let (demand, head) = self.asked(demand, subscribers);
 		let resume = demand.resume;
-		let sub = copy.subscribe(demand);
+		let mut sub = copy.subscribe(demand);
+		// Until a reader's copy counts what it reads, stand in for them, so a group that lands
+		// first is still owed.
+		sub.stand_in(track::Front::of(&self.readers));
 		// Once subscribed, so the copy's state exists to hold the loan.
 		if let (Some(head), Some(resume)) = (head, resume) {
 			sub.lend_head(resume.group, head);
@@ -1060,6 +1063,15 @@ impl Copy {
 				.and_then(|_| pending.preferences().stamp(since)),
 			Sub::Ready(sub) => sub.edit_stamped(edit, since),
 		};
+	}
+
+	/// Count what this copy reads within the reader's local `groups` while it waits on its
+	/// info, so a group that lands first is owed from now, not once the reader first polls.
+	fn reading(&mut self, front: track::Front, groups: (u64, Option<u64>)) {
+		let start = self.start(groups.0);
+		if let Sub::Pending(pending) = &mut self.sub {
+			pending.reading(front, start, groups.1);
+		}
 	}
 
 	/// The subscription, once the copy answered. `Err` once it refused.
@@ -2285,6 +2297,11 @@ struct Reader {
 }
 
 impl Reader {
+	/// The front this reader reads through, which its copies count for until it reads them.
+	fn front(&self) -> track::Front {
+		track::Front::of(&self.route.readers)
+	}
+
 	/// The ranges in `preferences`, from the reader's own, each as a new copy is asked for
 	/// it: from the boundary a switch splits at, its anchors where the serving copy placed
 	/// them.
@@ -2716,7 +2733,7 @@ impl Reader {
 			end: None,
 			resume,
 		};
-		self.copies.push(Copy {
+		let mut copy = Copy {
 			generation,
 			sub: Copy::subscribe(&track, &self.mirrored, span, &resolved),
 			track,
@@ -2733,7 +2750,9 @@ impl Reader {
 			lease: Arc::new(()),
 			feeds: true,
 			drains: BTreeSet::new(),
-		});
+		};
+		copy.reading(self.front(), self.groups);
+		self.copies.push(copy);
 		self.learn_end(None);
 	}
 
@@ -3796,8 +3815,10 @@ impl Reader {
 	fn set_range(&mut self, start: u64, end: Option<u64>, delivered: &Delivered) {
 		let passed = std::mem::replace(&mut self.groups, (start, end)).0;
 		self.capped.wake();
+		let front = self.front();
 		for copy in &mut self.copies {
 			copy.reopen();
+			copy.reading(front, (start, end));
 			let start = copy.start(start);
 			if let Sub::Ready(sub) = &mut copy.sub {
 				sub.set_range((Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded)));
@@ -3870,7 +3891,7 @@ impl Reader {
 			end: Some(lowered.end),
 			resume: None,
 		};
-		let copy = Copy {
+		let mut copy = Copy {
 			generation,
 			sub: Copy::subscribe(&track, &self.mirrored, span, &resolved),
 			floor,
@@ -3891,6 +3912,7 @@ impl Reader {
 			feeds: true,
 			drains: BTreeSet::new(),
 		};
+		copy.reading(self.front(), self.groups);
 		// The last copy stays the newest route's own.
 		self.copies.insert(self.copies.len() - 1, copy);
 	}
@@ -4995,11 +5017,11 @@ mod test {
 			let source = copy();
 			routes.serve(source.consume());
 			let mut sub = subscribe(if routed { &logical } else { &source }, HOUR);
-			let mut history = source.create_group(group::Info { start: 0 }).unwrap();
+			let mut history = source.create_empty(group::Info { start: 0 }).unwrap();
 			history.write_frame(ts(0), b"history".as_ref()).unwrap();
 			history.finish().unwrap();
 			let mut finished = recv(&mut sub);
-			let mut live = source.create_group(group::Info { start: 1 }).unwrap();
+			let mut live = source.create_empty(group::Info { start: 1 }).unwrap();
 			live.write_frame(ts(1), b"live".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"live".to_vec()));
@@ -5047,14 +5069,14 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(1));
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"first".as_ref()).unwrap();
 			let mut held = recv(&mut sub);
 			assert_eq!(read(&mut held), Some(b"first".to_vec()));
 
 			let b = received_copy();
 			let dynamic = b.requests();
-			let mut newer = b.create_group(group::Info { start: 1 }).unwrap();
+			let mut newer = b.create_empty(group::Info { start: 1 }).unwrap();
 			newer.write_frame(ts(1), b"newer".as_ref()).unwrap();
 			newer.finish().unwrap();
 			routes.serve(b.consume());
@@ -5073,7 +5095,7 @@ mod test {
 			);
 
 			if arrives {
-				let mut late = b.create_group(group::Info { start: 0 }).unwrap();
+				let mut late = b.create_empty(group::Info { start: 0 }).unwrap();
 				late.write_frame(ts(0), b"first".as_ref()).unwrap();
 				late.write_frame(ts(1), b"continued".as_ref()).unwrap();
 				late.finish().unwrap();
@@ -5105,7 +5127,7 @@ mod test {
 			routes.serve(a.consume());
 			let mut quick = subscribe(&logical, short);
 			let mut patient = subscribe(&logical, hour);
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"first".as_ref()).unwrap();
 			let mut quick_held = recv(&mut quick);
 			let mut patient_held = recv(&mut patient);
@@ -5114,7 +5136,7 @@ mod test {
 
 			let b = copy();
 			let dynamic = b.requests();
-			let mut newer = b.create_group(group::Info { start: 1 }).unwrap();
+			let mut newer = b.create_empty(group::Info { start: 1 }).unwrap();
 			newer.write_frame(ts(1), b"newer".as_ref()).unwrap();
 			newer.finish().unwrap();
 			routes.serve(b.consume());
@@ -5148,7 +5170,7 @@ mod test {
 			);
 			drop(quick_held);
 			drop(quick);
-			let mut late = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut late = b.create_empty(group::Info { start: 0 }).unwrap();
 			late.write_frame(ts(0), b"first".as_ref()).unwrap();
 			late.write_frame(ts(1), b"continued".as_ref()).unwrap();
 			late.finish().unwrap();
@@ -5189,7 +5211,7 @@ mod test {
 		let requests = source.requests();
 		routes.serve(source.consume());
 		let mut sub = subscribe(&logical, HOUR);
-		let live = source.create_group(group::Info { start: 5 }).unwrap();
+		let live = source.create_empty(group::Info { start: 5 }).unwrap();
 		let handle = live.handle();
 		let payload = bytes::Bytes::from(vec![7; 16]);
 		let info = crate::frame::Info {
@@ -5253,7 +5275,7 @@ mod test {
 				let requests = source.requests();
 				routes.serve(source.consume());
 				let mut sub = subscribe(&logical, HOUR);
-				let live = source.create_group(group::Info { start: 0 }).unwrap();
+				let live = source.create_empty(group::Info { start: 0 }).unwrap();
 				let handle = live.handle();
 				let payload = bytes::Bytes::from(vec![7; 16]);
 				let info = crate::frame::Info {
@@ -5328,7 +5350,7 @@ mod test {
 		let requests = a.requests();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
-		let live = a.create_group(group::Info { start: 0 }).unwrap();
+		let live = a.create_empty(group::Info { start: 0 }).unwrap();
 		let handle = live.handle();
 		let payload = bytes::Bytes::from(vec![7; 16]);
 		let info = crate::frame::Info {
@@ -5347,7 +5369,7 @@ mod test {
 		assert!(requests.poll_requested_fill(&noop).is_ready(), "a flight is asked");
 
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		whole.write_frame(ts(0), payload.clone()).unwrap();
 		whole.finish().unwrap();
 		routes.serve(b.consume());
@@ -5415,11 +5437,11 @@ mod test {
 		let mut source = copy();
 		routes.serve(source.consume());
 		let mut sub = subscribe(&logical, HOUR);
-		let mut whole = source.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = source.create_empty(group::Info { start: 0 }).unwrap();
 		whole.write_frame(ts(0), b"a".as_ref()).unwrap();
 		whole.write_frame(ts(1), b"b".as_ref()).unwrap();
 		whole.finish().unwrap();
-		let mut last = source.create_group(group::Info { start: 2 }).unwrap();
+		let mut last = source.create_empty(group::Info { start: 2 }).unwrap();
 		last.write_frame(ts(2), b"c".as_ref()).unwrap();
 		source.finish_at(Position { group: 2, frame: 1 }).unwrap();
 		let mut capped = recv(&mut sub);
@@ -5638,7 +5660,7 @@ mod test {
 		a.finish_at(Position { group: 4, frame: 2 }).unwrap();
 		let b = copy();
 		routes.serve(b.consume());
-		let mut group = b.create_group(group::Info { start: 4 }).unwrap();
+		let mut group = b.create_empty(group::Info { start: 4 }).unwrap();
 		group.write_frame(ts(0), b"x".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		// Frames past the end arrive only once the group is handed out.
@@ -6071,7 +6093,7 @@ mod test {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let a = copy();
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"x".as_ref()).unwrap();
 		routes.serve(a.consume());
 		let subscription = Subscription::default()
@@ -6231,7 +6253,7 @@ mod test {
 		let logical = logical(&routes);
 		let resumed = logical.consume();
 		let source = copy();
-		let mut warm = source.create_group(group::Info { start: 2 }).unwrap();
+		let mut warm = source.create_empty(group::Info { start: 2 }).unwrap();
 		warm.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"2-0".as_ref())
 			.unwrap();
 		warm.finish().unwrap();
@@ -6257,7 +6279,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::ZERO);
 
-		let mut group = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = a.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(ts(0), b"a".as_ref()).unwrap();
 		group.finish().unwrap();
 
@@ -6377,7 +6399,7 @@ mod test {
 			routes.serve(a.consume());
 			let mut sub = subscribe(if routed { &logical } else { &a }, Duration::from_secs(1));
 			for second in 0..4 {
-				let mut group = a.create_group(group::Info { start: second * 1000 }).unwrap();
+				let mut group = a.create_empty(group::Info { start: second * 1000 }).unwrap();
 				group.write_frame(ts(second * 1000), b"x".as_ref()).unwrap();
 				group.finish().unwrap();
 			}
@@ -6396,7 +6418,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		open.write_frame(ts(1), b"b".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
@@ -6405,7 +6427,7 @@ mod test {
 
 		// The replacement holds the whole group; the replaced route stays quiet.
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		for (ms, frame) in [(0, b"a"), (1, b"b"), (2, b"c")] {
 			whole.write_frame(ts(ms), frame.as_ref()).unwrap();
 		}
@@ -6430,13 +6452,13 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 
 		let b = copy();
-		let mut repeat = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut repeat = b.create_empty(group::Info { start: 0 }).unwrap();
 		for (ms, frame) in [(0, b"a"), (1, b"b")] {
 			repeat.write_frame(ts(ms), frame.as_ref()).unwrap();
 		}
@@ -6465,7 +6487,7 @@ mod test {
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(300));
 
-			let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 			short.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -6477,7 +6499,7 @@ mod test {
 			short.finish().unwrap();
 
 			let b = copy();
-			let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 			for (ms, frame) in [(0, b"a"), (1, b"b"), (2, b"c")] {
 				whole.write_frame(ts(ms), frame.as_ref()).unwrap();
 			}
@@ -6509,14 +6531,14 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(300));
 
-		let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 		short.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 		short.finish().unwrap().abort(Error::Old).unwrap();
 
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		for (ms, frame) in [(0, b"a"), (1, b"b")] {
 			whole.write_frame(ts(ms), frame.as_ref()).unwrap();
 		}
@@ -6538,7 +6560,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, HOUR);
-		let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 		short.write_frame(ts(0), b"a".as_ref()).unwrap();
 		short.finish().unwrap();
 		let mut reading = recv(&mut sub);
@@ -6551,7 +6573,7 @@ mod test {
 		);
 
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		for (ms, frame) in [(0, b"a"), (1, b"b")] {
 			whole.write_frame(ts(ms), frame.as_ref()).unwrap();
 		}
@@ -6573,13 +6595,13 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&front, HOUR);
-			let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 			short.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 
 			let b = copy();
-			let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 			for (ms, frame) in [(0, b"a"), (1, b"b")] {
 				whole.write_frame(ts(ms), frame.as_ref()).unwrap();
 			}
@@ -6623,7 +6645,7 @@ mod test {
 			let a = track::Producer::new(Arc::new(broadcast), "video", crate::track::Info::timed());
 			routes.serve(a.consume());
 			let mut sub = subscribe(&front, Duration::from_secs(1));
-			let mut cut = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut cut = a.create_empty(group::Info { start: 0 }).unwrap();
 			cut.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -6639,7 +6661,7 @@ mod test {
 
 			// The group ends where the next starts, a full budget behind the newest.
 			for key in [1000, 3000] {
-				let mut newer = a.create_group(group::Info { start: key }).unwrap();
+				let mut newer = a.create_empty(group::Info { start: key }).unwrap();
 				newer.write_frame(ts(key), b"b".as_ref()).unwrap();
 				newer.finish().unwrap();
 			}
@@ -6664,7 +6686,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, HOUR);
-		let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 		short.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -6682,7 +6704,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, HOUR);
-		let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 		short.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -6695,7 +6717,7 @@ mod test {
 		);
 
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		for (ms, frame) in [(0, b"a"), (1, b"b")] {
 			whole.write_frame(ts(ms), frame.as_ref()).unwrap();
 		}
@@ -6715,7 +6737,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, HOUR);
-		let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 		short.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -6726,7 +6748,7 @@ mod test {
 		assert!(reading.read_frame().now_or_never().is_none(), "waits for a route");
 
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		for (ms, frame) in [(0, b"a"), (1, b"b")] {
 			whole.write_frame(ts(ms), frame.as_ref()).unwrap();
 		}
@@ -6747,7 +6769,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&front, HOUR);
-			let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 			short.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -6791,7 +6813,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&front, HOUR);
-			let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 			short.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -6812,7 +6834,7 @@ mod test {
 				"whole={whole}: still waiting"
 			);
 
-			let mut landed = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut landed = b.create_empty(group::Info { start: 0 }).unwrap();
 			landed.write_frame(ts(0), b"a".as_ref()).unwrap();
 			if whole {
 				landed.write_frame(ts(1), b"b".as_ref()).unwrap();
@@ -6835,7 +6857,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, Duration::from_secs(2));
-		let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 		short.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -6844,13 +6866,13 @@ mod test {
 		let b = copy();
 		routes.serve(b.consume());
 		for key in 1..=2 {
-			let mut group = b.create_group(group::Info { start: key * 1000 }).unwrap();
+			let mut group = b.create_empty(group::Info { start: key * 1000 }).unwrap();
 			group.write_frame(ts(key * 1000), b"b".as_ref()).unwrap();
 			group.finish().unwrap();
 		}
 		assert!(reading.read_frame().now_or_never().is_none(), "not stale yet");
 
-		let mut group = b.create_group(group::Info { start: 3000 }).unwrap();
+		let mut group = b.create_empty(group::Info { start: 3000 }).unwrap();
 		group.write_frame(ts(3000), b"b".as_ref()).unwrap();
 		assert_eq!(read(&mut reading), None);
 	}
@@ -6866,12 +6888,12 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, HOUR);
-		let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 		short.write_frame(ts(0), b"a".as_ref()).unwrap();
 		short.finish().unwrap();
 		let mut reading = recv(&mut sub);
 		let b = copy();
-		let mut also = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut also = b.create_empty(group::Info { start: 0 }).unwrap();
 		also.write_frame(ts(0), b"a".as_ref()).unwrap();
 		also.finish().unwrap();
 		routes.serve(b.consume());
@@ -6884,7 +6906,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, HOUR);
-		let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 		short.write_frame(ts(0), b"a".as_ref()).unwrap();
 		short.finish().unwrap();
 		let mut reading = recv(&mut sub);
@@ -6898,7 +6920,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, HOUR);
-		let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 		short.write_frame(ts(0), b"a".as_ref()).unwrap();
 		short.finish().unwrap();
 		let mut reading = recv(&mut sub);
@@ -6919,7 +6941,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = history(&track);
 
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		open.write_frame(ts(1), b"b".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
@@ -6933,7 +6955,7 @@ mod test {
 		assert_eq!(asked.resume, Some(Position::new(0, 2)), "past the two frames held");
 
 		// The new copy gets only the rest, and the reader reads on from it.
-		let mut rest = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut rest = b.create_empty(group::Info { start: 0 }).unwrap();
 		rest.start_at(2).unwrap();
 		rest.write_frame(ts(2), b"c".as_ref()).unwrap();
 		rest.finish().unwrap();
@@ -6976,7 +6998,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&track, Duration::from_secs(10));
 
-		let mut old = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut old = a.create_empty(group::Info { start: 0 }).unwrap();
 		old.write_frame(ts(0), b"a".as_ref()).unwrap();
 		old.write_frame(ts(1), b"b".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
@@ -7005,7 +7027,7 @@ mod test {
 
 		// A frame already in flight on the old route lands there, and the rest on the new one.
 		old.write_frame(ts(2), b"c".as_ref()).unwrap();
-		let mut rest = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut rest = b.create_empty(group::Info { start: 0 }).unwrap();
 		rest.start_at(2).unwrap();
 		rest.write_frame(ts(2), b"c".as_ref()).unwrap();
 		rest.write_frame(ts(3), b"d".as_ref()).unwrap();
@@ -7022,7 +7044,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&track, HOUR);
-		let mut old = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut old = a.create_empty(group::Info { start: 0 }).unwrap();
 		old.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		let b = copy();
@@ -7045,7 +7067,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&track, HOUR);
-		let mut old = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut old = a.create_empty(group::Info { start: 0 }).unwrap();
 		old.write_frame(ts(0), b"a".as_ref()).unwrap();
 		old.write_frame(ts(1), b"b".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
@@ -7080,7 +7102,7 @@ mod test {
 		routes.serve(b.consume());
 		assert_eq!(b.subscription().unwrap().resume, None);
 		assert_eq!(a.subscription().unwrap().cap, None, "the group whole");
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		whole.write_frame(ts(0), b"a".as_ref()).unwrap();
 		whole.write_frame(ts(1), b"b".as_ref()).unwrap();
 		let c = copy();
@@ -7167,7 +7189,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7199,7 +7221,7 @@ mod test {
 			.map(|index| format!("{index}{}", "z".repeat(64)).into())
 			.collect();
 
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), frames[0].clone()).unwrap();
 		open.write_frame(ts(1), frames[1].clone()).unwrap();
 		let mut reading = recv(&mut sub);
@@ -7236,7 +7258,7 @@ mod test {
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 		let frame = || bytes::Bytes::from("z".repeat(64));
 
-		let mut group = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = a.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(ts(0), frame()).unwrap();
 		let slice = super::super::flate::Encoder::new().frame(&frame());
 		let header = crate::model::frame::Header {
@@ -7278,7 +7300,7 @@ mod test {
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 		let frame = || bytes::Bytes::from("z".repeat(64));
 
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), frame()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(frame().to_vec()));
@@ -7317,7 +7339,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 
-		let open = a.create_group(group::Info { start: 0 }).unwrap();
+		let open = a.create_empty(group::Info { start: 0 }).unwrap();
 		let mut frame = open
 			.create_frame(crate::frame::Info {
 				size: 4,
@@ -7336,7 +7358,7 @@ mod test {
 		drop(frame);
 		a.clone().abort(Error::Dropped).unwrap();
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		whole.write_frame(ts(0), b"abcd".as_ref()).unwrap();
 		routes.serve(b.consume());
 
@@ -7359,7 +7381,7 @@ mod test {
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(10));
 
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7406,7 +7428,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7416,7 +7438,7 @@ mod test {
 			for _ in 0..3 {
 				assert!(reading.read_frame().now_or_never().is_none());
 			}
-			let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 			for (ms, frame) in [(0, b"a"), (1, b"b")] {
 				whole.write_frame(ts(ms), frame.as_ref()).unwrap();
 			}
@@ -7437,7 +7459,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7465,7 +7487,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7488,7 +7510,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let mut short = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut short = a.create_empty(group::Info { start: 0 }).unwrap();
 			short.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7511,7 +7533,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7539,7 +7561,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7548,7 +7570,7 @@ mod test {
 		assert!(reading.read_frame().now_or_never().is_none());
 
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		whole.write_frame(ts(0), b"a".as_ref()).unwrap();
 		whole.write_frame(ts(1), b"b".as_ref()).unwrap();
 		whole.finish().unwrap();
@@ -7567,7 +7589,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7589,7 +7611,7 @@ mod test {
 			let dynamic = a.requests();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -7606,7 +7628,7 @@ mod test {
 			assert!(reading.read_frame().now_or_never().is_none(), "still waiting");
 
 			let b = copy();
-			let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 			whole.write_frame(ts(0), b"a".as_ref()).unwrap();
 			whole.write_frame(ts(1), b"b".as_ref()).unwrap();
 			whole.finish().unwrap();
@@ -7629,7 +7651,7 @@ mod test {
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(10));
 
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = if fetched {
 				logical.consume().fetch_group(0, None).now_or_never().unwrap().unwrap()
@@ -7662,7 +7684,7 @@ mod test {
 
 			// Another route holds it: the group continues there.
 			let b = copy();
-			let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 			whole.write_frame(ts(0), b"a".as_ref()).unwrap();
 			whole.write_frame(ts(1), b"b".as_ref()).unwrap();
 			whole.finish().unwrap();
@@ -7681,7 +7703,7 @@ mod test {
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut fetched = logical.consume().fetch_group(0, None).now_or_never().unwrap().unwrap();
 		assert_eq!(
@@ -7715,7 +7737,7 @@ mod test {
 			let logical = logical(&routes);
 			let a = copy();
 			routes.serve(a.consume());
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut fetched = logical.consume().fetch_group(0, None).now_or_never().unwrap().unwrap();
 			assert_eq!(read(&mut fetched), Some(b"a".to_vec()));
@@ -7754,7 +7776,7 @@ mod test {
 			let a = copy();
 			let dynamic = a.requests();
 			routes.serve(a.consume());
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let _a = a.finish().unwrap();
 			let mut fetched = logical.consume().fetch_group(0, None).now_or_never().unwrap().unwrap();
@@ -7775,7 +7797,7 @@ mod test {
 				continue;
 			}
 			let b = copy();
-			let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 			whole.write_frame(ts(0), b"a".as_ref()).unwrap();
 			whole.write_frame(ts(1), b"b".as_ref()).unwrap();
 			whole.finish().unwrap();
@@ -7796,11 +7818,11 @@ mod test {
 		let a = copy();
 		let dynamic = a.requests();
 		routes.serve(a.consume());
-		let mut group = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = a.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(ts(0), b"a".as_ref()).unwrap();
 		group.finish().unwrap();
 		// Groups 1 and 2 are missing below the end: a fetch asks for them.
-		a.create_group(group::Info { start: 3 }).unwrap().finish().unwrap();
+		a.create_empty(group::Info { start: 3 }).unwrap().finish().unwrap();
 		let last = a.consume();
 		let a = a.finish().unwrap();
 		routes.end(Ok(()));
@@ -8236,7 +8258,7 @@ mod test {
 		assert_eq!(drain(&mut sub, false), [0]);
 		assert_eq!(dropped(&mut sub), []);
 		// Group 1 is the boundary, still arriving on the old route.
-		let mut open = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
 		open.write_frame(ts(1), b"x".as_ref()).unwrap();
 
 		let b = copy();
@@ -8266,7 +8288,7 @@ mod test {
 		let mut sub = subscribe(&logical, HOUR);
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
-		let mut open = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
 		open.write_frame(ts(1), b"x".as_ref()).unwrap();
 
 		let b = copy();
@@ -8289,7 +8311,7 @@ mod test {
 		let mut sub = subscribe(&logical, budget);
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
-		let mut open = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
 		open.write_frame(ts(1), b"x".as_ref()).unwrap();
 
 		let b = copy();
@@ -8318,7 +8340,7 @@ mod test {
 		let mut sub = subscribe(&logical, budget);
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
-		let mut open = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
 		open.write_frame(ts(1), b"x".as_ref()).unwrap();
 
 		let b = copy();
@@ -8343,7 +8365,7 @@ mod test {
 		let mut sub = subscribe(&logical, HOUR);
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
-		let mut open = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
 		open.write_frame(ts(1), b"x".as_ref()).unwrap();
 
 		let b = copy();
@@ -8381,7 +8403,7 @@ mod test {
 			.now_or_never()
 			.unwrap()
 			.unwrap();
-		let mut open = a.create_group(group::Info { start: 3 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 3 }).unwrap();
 		open.write_frame(ts(3), b"x".as_ref()).unwrap();
 		// Capped below group 3, so the polls that let each copy answer hand nothing out.
 		sub.set_range(..3);
@@ -8391,7 +8413,7 @@ mod test {
 		assert_eq!(drain(&mut sub, false), Vec::<u64>::new());
 		open.write_frame(ts(4), b"y".as_ref()).unwrap();
 		open.finish().unwrap();
-		let mut rest = b.create_group(group::Info { start: 3 }).unwrap();
+		let mut rest = b.create_empty(group::Info { start: 3 }).unwrap();
 		rest.start_at(1).unwrap();
 		rest.write_frame(ts(4), b"y".as_ref()).unwrap();
 		rest.finish().unwrap();
@@ -8499,7 +8521,7 @@ mod test {
 		let b = copy();
 		routes.serve(b.consume());
 		assert_eq!(a.subscription().unwrap().resume, None);
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		whole.write_frame(ts(0), b"a".as_ref()).unwrap();
 		whole.write_frame(ts(1), b"b".as_ref()).unwrap();
 		routes.serve(a.consume());
@@ -8544,7 +8566,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		open.write_frame(ts(1), b"b".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
@@ -8588,7 +8610,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -8615,7 +8637,7 @@ mod test {
 		let routes = Producer::new();
 		let a = copy();
 		routes.serve(a.consume());
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut fetched = logical(&routes)
 			.consume()
@@ -8652,7 +8674,7 @@ mod test {
 		let routes = Producer::new();
 		let a = copy();
 		routes.serve(a.consume());
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut fetched = logical(&routes)
 			.consume()
@@ -8677,7 +8699,7 @@ mod test {
 		let routes = Producer::new();
 		let a = track::Producer::new(Arc::new(broadcast::Info::default()), "video", info.clone());
 		routes.serve(a.consume());
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		let mut drain = open.consume();
 		// Two frames that compress to almost nothing, but inflate past the tail together.
 		for _ in 0..2 {
@@ -8703,14 +8725,14 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 
 		// B holds the whole group, then its route fails, keeping it.
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		whole.write_frame(ts(0), b"a".as_ref()).unwrap();
 		whole.write_frame(ts(1), b"b".as_ref()).unwrap();
 		whole.finish_at(2).unwrap();
@@ -8750,7 +8772,7 @@ mod test {
 		let b = copy();
 		for (track, keys) in [(&a, 0..2), (&b, 0..3)] {
 			for key in keys {
-				let mut group = track.create_group(group::Info { start: key }).unwrap();
+				let mut group = track.create_empty(group::Info { start: key }).unwrap();
 				group.write_frame(ts(key), b"x".as_ref()).unwrap();
 				group.finish().unwrap();
 			}
@@ -8963,7 +8985,7 @@ mod test {
 
 	/// Write a finished one-frame group, presented at its key in milliseconds.
 	fn write(track: &track::Producer, key: u64) {
-		let mut group = track.create_group(group::Info { start: key }).unwrap();
+		let mut group = track.create_empty(group::Info { start: key }).unwrap();
 		group.write_frame(ts(key), b"x".as_ref()).unwrap();
 		group.finish().unwrap();
 	}
@@ -9239,7 +9261,7 @@ mod test {
 		write(&a, 0);
 		a.drop_groups(1..2, StreamError::NotFound);
 		write(&a, 2);
-		let mut ten = a.create_group(group::Info { start: 10 }).unwrap();
+		let mut ten = a.create_empty(group::Info { start: 10 }).unwrap();
 		ten.write_frame(ts(4), b"x".as_ref()).unwrap();
 		ten.finish().unwrap();
 		// Group 2 is held behind the gap.
@@ -9300,7 +9322,7 @@ mod test {
 			};
 			write(&a, 0);
 			a.drop_groups(1..2, StreamError::NotFound);
-			let mut open = a.create_group(group::Info { start: 2 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 2 }).unwrap();
 			open.write_frame(ts(2), b"x".as_ref()).unwrap();
 			open.finish().unwrap();
 			assert_eq!(next(&mut ordered), "group 0");
@@ -9578,7 +9600,7 @@ mod test {
 		a.anchored();
 		routes.serve(a.consume());
 		write(&a, 10);
-		let mut open = a.create_group(group::Info { start: 100 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 100 }).unwrap();
 		open.write_frame(ts(100), b"x".as_ref()).unwrap();
 		let subscription = Subscription::default()
 			.with_ranges([
@@ -9631,7 +9653,7 @@ mod test {
 		a.anchored();
 		routes.serve(a.consume());
 		write(&a, 10);
-		let mut open = a.create_group(group::Info { start: 100 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 100 }).unwrap();
 		open.write_frame(ts(100), b"x".as_ref()).unwrap();
 		let subscription = Subscription::default()
 			.with_ranges([
@@ -9678,7 +9700,7 @@ mod test {
 		a.anchored();
 		routes.serve(a.consume());
 		write(&a, 10);
-		let mut open = a.create_group(group::Info { start: 100 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 100 }).unwrap();
 		open.write_frame(ts(100), b"x".as_ref()).unwrap();
 		let subscription = Subscription::default()
 			.with_ranges([
@@ -10582,7 +10604,7 @@ mod test {
 			.unwrap();
 		write(&a, 0);
 		assert_eq!(drain(&mut sub, false), [0]);
-		let mut open = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
 		open.write_frame(ts(1), b"x".as_ref()).unwrap();
 
 		let b = copy();
@@ -10712,7 +10734,7 @@ mod test {
 					.now_or_never()
 					.unwrap()
 					.unwrap();
-				let mut one = a.create_group(group::Info { start: 1 }).unwrap();
+				let mut one = a.create_empty(group::Info { start: 1 }).unwrap();
 				one.write_frame(ts(1), b"x".as_ref()).unwrap();
 				let one = one.finish().unwrap();
 				write(&a, 3);
@@ -10752,7 +10774,7 @@ mod test {
 						write(&a, 3);
 					}
 					drain(&mut sub, ordered);
-					let mut two = a.create_group(group::Info { start: 2 }).unwrap();
+					let mut two = a.create_empty(group::Info { start: 2 }).unwrap();
 					two.write_frame(ts(2), b"x".as_ref()).unwrap();
 					let two = two.finish().unwrap();
 					let reserved = peek(&mut sub, ordered);
@@ -11508,7 +11530,7 @@ mod test {
 			let b = copy();
 			routes.serve(b.consume());
 
-			let mut failing = b.create_group(group::Info { start: 1 }).unwrap();
+			let mut failing = b.create_empty(group::Info { start: 1 }).unwrap();
 			failing.write_frame(ts(1), b"a".as_ref()).unwrap();
 			let noop = kio::Waiter::noop();
 			let res = match ordered {
@@ -11522,7 +11544,7 @@ mod test {
 			assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new());
 
 			// The old route finishes group 1 only now, and the new route's copy of it fails.
-			let mut whole = a.create_group(group::Info { start: 1 }).unwrap();
+			let mut whole = a.create_empty(group::Info { start: 1 }).unwrap();
 			whole.write_frame(ts(1), b"a".as_ref()).unwrap();
 			whole.write_frame(ts(2), b"b".as_ref()).unwrap();
 			whole.finish().unwrap();
@@ -11552,7 +11574,7 @@ mod test {
 			let c = copy();
 			routes.serve(c.consume());
 
-			let mut failing = c.create_group(group::Info { start: 1 }).unwrap();
+			let mut failing = c.create_empty(group::Info { start: 1 }).unwrap();
 			failing.write_frame(ts(1), b"a".as_ref()).unwrap();
 			let noop = kio::Waiter::noop();
 			let res = match ordered {
@@ -11566,7 +11588,7 @@ mod test {
 			assert_eq!(drain(&mut sub, ordered), Vec::<u64>::new());
 
 			// b's first group lands only now, and c's copy of it fails.
-			let mut whole = b.create_group(group::Info { start: 1 }).unwrap();
+			let mut whole = b.create_empty(group::Info { start: 1 }).unwrap();
 			whole.write_frame(ts(1), b"a".as_ref()).unwrap();
 			whole.write_frame(ts(2), b"b".as_ref()).unwrap();
 			whole.finish().unwrap();
@@ -11741,7 +11763,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -11750,7 +11772,7 @@ mod test {
 		assert!(reading.read_frame().now_or_never().is_none(), "no verdict yet");
 
 		let b = copy();
-		let mut whole = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut whole = b.create_empty(group::Info { start: 0 }).unwrap();
 		whole.write_frame(ts(0), b"a".as_ref()).unwrap();
 		whole.write_frame(ts(1), b"b".as_ref()).unwrap();
 		whole.finish().unwrap();
@@ -11777,14 +11799,14 @@ mod test {
 		routes.serve(c.consume());
 
 		// Every route holds group 1: a whole, b cut off by its route failing, c failing after a frame.
-		let mut whole = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut whole = a.create_empty(group::Info { start: 1 }).unwrap();
 		whole.write_frame(ts(1), b"a".as_ref()).unwrap();
 		whole.write_frame(ts(2), b"b".as_ref()).unwrap();
 		whole.finish().unwrap();
-		let mut partial = b.create_group(group::Info { start: 1 }).unwrap();
+		let mut partial = b.create_empty(group::Info { start: 1 }).unwrap();
 		partial.write_frame(ts(1), b"a".as_ref()).unwrap();
 		b.clone().abort(Error::Dropped).unwrap();
-		let mut failing = c.create_group(group::Info { start: 1 }).unwrap();
+		let mut failing = c.create_empty(group::Info { start: 1 }).unwrap();
 		failing.write_frame(ts(1), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(reading.start, 1);
@@ -11817,11 +11839,11 @@ mod test {
 			routes.serve(b.consume());
 
 			// Both routes hold group 1: the old one whole, the serving one failing after a frame.
-			let mut whole = a.create_group(group::Info { start: 1 }).unwrap();
+			let mut whole = a.create_empty(group::Info { start: 1 }).unwrap();
 			whole.write_frame(ts(1), b"a".as_ref()).unwrap();
 			whole.write_frame(ts(2), b"b".as_ref()).unwrap();
 			whole.finish().unwrap();
-			let mut failing = b.create_group(group::Info { start: 1 }).unwrap();
+			let mut failing = b.create_empty(group::Info { start: 1 }).unwrap();
 			failing.write_frame(ts(1), b"a".as_ref()).unwrap();
 			let mut failing = Some(failing);
 			if early {
@@ -11869,11 +11891,11 @@ mod test {
 			let b = copy();
 			routes.serve(b.consume());
 
-			let mut whole = a.create_group(group::Info { start: 1 }).unwrap();
+			let mut whole = a.create_empty(group::Info { start: 1 }).unwrap();
 			whole.write_frame(ts(1), b"a".as_ref()).unwrap();
 			whole.write_frame(ts(2), b"b".as_ref()).unwrap();
 			whole.finish().unwrap();
-			let mut failing = b.create_group(group::Info { start: 1 }).unwrap();
+			let mut failing = b.create_empty(group::Info { start: 1 }).unwrap();
 			failing.write_frame(ts(1), b"a".as_ref()).unwrap();
 			let res = match ordered {
 				true => sub.poll_next_group(&kio::Waiter::noop()),
@@ -11905,7 +11927,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
-		let mut first = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut first = a.create_empty(group::Info { start: 1 }).unwrap();
 		first.write_frame(ts(1), b"a".as_ref()).unwrap();
 		first.write_frame(ts(2), b"b".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
@@ -11916,7 +11938,7 @@ mod test {
 		// group there, short of a known end.
 		let b = copy();
 		routes.serve(b.consume());
-		let mut second = b.create_group(group::Info { start: 1 }).unwrap();
+		let mut second = b.create_empty(group::Info { start: 1 }).unwrap();
 		second.write_frame(ts(1), b"a".as_ref()).unwrap();
 		a.clone().abort(Error::Dropped).unwrap();
 		second.finish().unwrap();
@@ -11935,7 +11957,7 @@ mod test {
 		fails(&mut reading);
 		let c = copy();
 		routes.serve(c.consume());
-		let mut whole = c.create_group(group::Info { start: 1 }).unwrap();
+		let mut whole = c.create_empty(group::Info { start: 1 }).unwrap();
 		for (ms, frame) in [(1, b"a"), (2, b"b"), (3, b"c")] {
 			whole.write_frame(ts(ms), frame.as_ref()).unwrap();
 		}
@@ -11955,7 +11977,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
-		let mut first = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut first = a.create_empty(group::Info { start: 1 }).unwrap();
 		first.write_frame(ts(1), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		reading.skip_to(2);
@@ -11963,7 +11985,7 @@ mod test {
 
 		let b = copy();
 		routes.serve(b.consume());
-		let mut second = b.create_group(group::Info { start: 1 }).unwrap();
+		let mut second = b.create_empty(group::Info { start: 1 }).unwrap();
 		second.write_frame(ts(1), b"a".as_ref()).unwrap();
 		a.clone().abort(Error::Dropped).unwrap();
 		assert!(reading.poll_read_frame(&kio::Waiter::noop()).is_pending());
@@ -11982,7 +12004,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
-		let mut first = a.create_group(group::Info { start: 1 }).unwrap();
+		let mut first = a.create_empty(group::Info { start: 1 }).unwrap();
 		first.write_frame(ts(1), b"a".as_ref()).unwrap();
 		first.write_frame(ts(2), b"b".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
@@ -11992,7 +12014,7 @@ mod test {
 		// The read moves onto b at frame 2 once a fails, and waits there.
 		let b = copy();
 		routes.serve(b.consume());
-		let mut second = b.create_group(group::Info { start: 1 }).unwrap();
+		let mut second = b.create_empty(group::Info { start: 1 }).unwrap();
 		second.write_frame(ts(1), b"a".as_ref()).unwrap();
 		a.clone().abort(Error::Dropped).unwrap();
 		assert!(reading.poll_read_frame(&kio::Waiter::noop()).is_pending());
@@ -12024,7 +12046,7 @@ mod test {
 			let mut sub = subscribe(&logical, HOUR);
 			// The boundary group, which the serving route has nothing of yet, so it comes from
 			// the replaced one.
-			let mut open = a.create_group(group::Info { start: 8 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 8 }).unwrap();
 			open.write_frame(ts(8), b"a".as_ref()).unwrap();
 			let b = copy();
 			let dynamic = b.requests();
@@ -12111,7 +12133,7 @@ mod test {
 		routes.serve(a.consume());
 		let budget = Duration::from_secs(1);
 		let mut sub = subscribe(&logical, budget);
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -12239,7 +12261,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
 		write(&a, 0);
-		let open = a.create_group(group::Info { start: 1 }).unwrap();
+		let open = a.create_empty(group::Info { start: 1 }).unwrap();
 		assert_eq!(drain(&mut sub, false), [1, 0]);
 
 		open.abort(Error::Cancel).unwrap();
@@ -12295,7 +12317,7 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, HOUR);
 		sub.set_range(..=0);
-		let mut held = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut held = a.create_empty(group::Info { start: 0 }).unwrap();
 		held.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let Poll::Ready(Ok(Some(reading))) = sub.poll_recv_group(&kio::Waiter::noop()) else {
 			panic!("group 0 is handed out")
@@ -12413,7 +12435,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
-		let mut group = a.create_group(group::Info { start: 5 }).unwrap();
+		let mut group = a.create_empty(group::Info { start: 5 }).unwrap();
 		group.write_frame(ts(5), b"x".as_ref()).unwrap();
 		group.finish().unwrap();
 		assert_eq!(recv(&mut sub).start, 5);
@@ -12423,7 +12445,7 @@ mod test {
 		// Subscribe the replacement before it has anything, so the update moves a ready copy.
 		assert!(sub.recv_group().now_or_never().is_none());
 		for key in [2, 6] {
-			let mut group = b.create_group(group::Info { start: key }).unwrap();
+			let mut group = b.create_empty(group::Info { start: key }).unwrap();
 			group.write_frame(ts(key), b"x".as_ref()).unwrap();
 			group.finish().unwrap();
 		}
@@ -12524,7 +12546,7 @@ mod test {
 			.unwrap()
 			.unwrap();
 		for key in 0..13 {
-			let mut group = a.create_group(group::Info { start: key * 1000 }).unwrap();
+			let mut group = a.create_empty(group::Info { start: key * 1000 }).unwrap();
 			group.write_frame(ts(key * 1000), b"x".as_ref()).unwrap();
 			group.finish().unwrap();
 		}
@@ -12538,7 +12560,7 @@ mod test {
 			rest.push(group.start);
 		}
 		for key in 0..13 {
-			let mut group = b.create_group(group::Info { start: key * 1000 }).unwrap();
+			let mut group = b.create_empty(group::Info { start: key * 1000 }).unwrap();
 			group.write_frame(ts(key * 1000), b"x".as_ref()).unwrap();
 			group.finish().unwrap();
 		}
@@ -12673,7 +12695,6 @@ mod test {
 			write(&a, key);
 		}
 		// A new range, so it resolves afresh rather than where the reader's old one did.
-		// No `max`, so the new copy is asked for it where it resolved; see `Range::asked`.
 		let behind = Subscription::default().with_ranges([track::Range {
 			start: track::Start::Live {
 				min: Some(Duration::from_millis(1500)),
@@ -12934,7 +12955,9 @@ mod test {
 		})]);
 		let updated = Mirrored::of(&updated);
 		copy.update(&updated, &Change::All);
-		assert_eq!(copy.wire_all(&updated).ranges[0].start, crate::track::Start::Time(2));
+		let wire = copy.wire_all(&updated);
+		assert_eq!(wire.ranges[0].start, updated.ranges[&0].start);
+		assert_eq!(wire.placed.get(&0), Some(&2));
 	}
 
 	/// A replacement asked for a range reaching back past where the reader got to, while
@@ -12948,7 +12971,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(30));
-		let mut five = a.create_group(group::Info { start: 5000 }).unwrap();
+		let mut five = a.create_empty(group::Info { start: 5000 }).unwrap();
 		five.write_frame(ts(5000), b"x".as_ref()).unwrap();
 		assert_eq!(recv(&mut sub).start, 5000);
 
@@ -12963,7 +12986,7 @@ mod test {
 
 		let b = b.accept(crate::track::Info::timed());
 		for key in 0..7 {
-			let mut group = b.create_group(group::Info { start: key * 1000 }).unwrap();
+			let mut group = b.create_empty(group::Info { start: key * 1000 }).unwrap();
 			group.write_frame(ts(key * 1000), b"x".as_ref()).unwrap();
 			group.finish().unwrap();
 		}
@@ -13903,7 +13926,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(30));
-		let mut zero = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut zero = a.create_empty(group::Info { start: 0 }).unwrap();
 		zero.write_frame(ts(0), b"x".as_ref()).unwrap();
 		assert_eq!(recv(&mut sub).start, 0);
 
@@ -13921,7 +13944,7 @@ mod test {
 
 		let b = b.accept(crate::track::Info::timed());
 		for key in 0..13 {
-			let mut group = b.create_group(group::Info { start: key * 1000 }).unwrap();
+			let mut group = b.create_empty(group::Info { start: key * 1000 }).unwrap();
 			group.write_frame(ts(key * 1000), b"x".as_ref()).unwrap();
 			group.finish().unwrap();
 		}
@@ -13950,7 +13973,6 @@ mod test {
 		}
 		routes.serve(a.consume());
 		// Two behind the newest frame, at 10.
-		// No `max`, so the replacement is asked for it where it resolved; see `Range::asked`.
 		let subscription = Subscription::default().with_ranges([track::Range::from(track::Start::Live {
 			min: Some(Duration::from_millis(2)),
 			max: None,
@@ -13968,11 +13990,248 @@ mod test {
 		sub.update(sub.subscription().prioritized(3)).unwrap();
 		let c = copy();
 		routes.serve(c.consume());
-		// Resolved, then raised to the boundary.
-		assert_eq!(
-			c.subscription().expect("subscribed").ranges[0].start,
-			crate::track::Start::Time(10)
+		// Resolved, then raised to the boundary: placed there, its lag placing nothing.
+		let asked = c.subscription().expect("subscribed");
+		let placed = track::Start::Live {
+			min: Some(Duration::ZERO),
+			max: None,
+		};
+		assert_eq!((asked.ranges[0].start, asked.placed.get(&0)), (placed, Some(&10)));
+	}
+
+	/// Failing over onto a Live Only copy keeps a reader on a live join with no `max`: the
+	/// copy is asked for the join placed where the reader got to, which it takes, rather than
+	/// a time start it refuses.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_live_join_fails_over_onto_a_live_only_copy() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		for sequence in 0..=10 {
+			write(&a, sequence);
+		}
+		routes.serve(a.consume());
+		let subscription = Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+			min: Some(Duration::from_millis(2)),
+			max: None,
+		})]);
+		let mut sub = logical
+			.consume()
+			.subscribe(subscription)
+			.now_or_never()
+			.unwrap()
+			.unwrap();
+		assert_eq!(recv(&mut sub).start, 10);
+
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
 		);
+		b.received();
+		routes.serve(b.consume());
+		for sequence in [10, 11] {
+			write(&b, sequence);
+		}
+		let mut got = Vec::new();
+		while let Poll::Ready(group) = sub.poll_recv_group(&kio::Waiter::noop()) {
+			match group {
+				Ok(Some(group)) => got.push(Ok(group.start)),
+				Ok(None) => break,
+				Err(err) => {
+					got.push(Err(err));
+					break;
+				}
+			}
+		}
+		// The new group, then the older ones the failed copy still holds, newest first.
+		assert!(matches!(got[..], [Ok(11), Ok(9), Ok(8)]), "{got:?}");
+	}
+
+	/// The newest group is fetched from a copy that can be, and read off the subscription once
+	/// the front switched to a Live Only copy, whose fetch is refused though the subscription's
+	/// info, the first copy's, says nothing of it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_newest_group_follows_the_serving_copy() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		for sequence in 0..=10 {
+			write(&a, sequence);
+		}
+		routes.serve(a.consume());
+		let newest = |logical: &track::Producer| {
+			let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
+			let group = sub.newest_group().now_or_never().expect("cached");
+			(sub, group)
+		};
+		let (_sub, group) = newest(&logical);
+		assert_eq!(group.unwrap().unwrap().start, 10);
+
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		b.received();
+		routes.serve(b.consume());
+		for sequence in [10, 11] {
+			write(&b, sequence);
+		}
+		let (sub, group) = newest(&logical);
+		assert!(!sub.info().legacy);
+		assert!(matches!(
+			logical.consume().fetch_group(11, None).now_or_never(),
+			Some(Err(Error::Unsupported))
+		));
+		assert_eq!(group.unwrap().unwrap().start, 11);
+	}
+
+	/// A request waiting for the newest group on a fetchable copy with none yet reads it off
+	/// the subscription once a Live Only copy, failed over to mid-wait, names it.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_newest_group_rechecks_the_serving_copy_after_waiting() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		routes.serve(a.consume());
+		let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
+		let mut newest = Box::pin(sub.newest_group());
+		assert!(newest.as_mut().now_or_never().is_none(), "no group yet");
+
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		b.received();
+		routes.serve(b.consume());
+		write(&b, 11);
+		let group = newest.as_mut().now_or_never().expect("named");
+		assert_eq!(group.unwrap().unwrap().start, 11);
+	}
+
+	/// A keyed update or edit is judged by the copy serving now: refused once the front fails
+	/// over to a Live Only copy, though its info is still the first copy's.
+	#[test]
+	fn a_keyed_update_follows_the_serving_copy() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = copy();
+		write(&a, 10);
+		routes.serve(a.consume());
+		let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
+		let keyed = track::Range::from(track::Start::Time(10_000));
+		sub.update(Subscription::default().with_ranges([keyed])).unwrap();
+
+		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		b.received();
+		routes.serve(b.consume());
+		write(&b, 11);
+		assert!(!sub.info().legacy);
+		assert!(matches!(
+			sub.update(Subscription::default().with_ranges([keyed])),
+			Err(Error::Unsupported)
+		));
+		let edit = track::Edit {
+			placed: Default::default(),
+			retire: Vec::new(),
+			add: vec![(1, keyed)],
+		};
+		assert!(matches!(sub.edit(edit), Err(Error::Unsupported)));
+	}
+
+	/// A front first served by a Live Only copy takes a keyed update once a fetchable copy
+	/// serves it.
+	#[test]
+	fn a_keyed_update_is_taken_after_failing_over_off_a_live_only_copy() {
+		let routes = Producer::new();
+		let logical = track::Request::new(Arc::new(broadcast::Info::default()), "video")
+			.routes(routes.consume())
+			.accept(crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			});
+		let a = copy();
+		write(&a, 10);
+		routes.serve(a.consume());
+		let mut sub = logical.consume().subscribe(None).now_or_never().unwrap().unwrap();
+		assert!(sub.info().legacy);
+		let keyed = track::Range::from(track::Start::Time(10_000));
+		sub.update(Subscription::default().with_ranges([keyed])).unwrap();
+	}
+
+	/// The newest group read off a Live Only copy is the highest one there, though an
+	/// ascending subscription delivers the older first.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_newest_group_off_a_live_only_copy_ignores_delivery_order() {
+		let track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		track.received();
+		for sequence in [10, 11] {
+			write(&track, sequence);
+		}
+		let ascending = Subscription::default().with_ranges([track::Range::ALL.with_order(track::Order::Ascending)]);
+		let mut sub = track.consume().subscribe(ascending).now_or_never().unwrap().unwrap();
+		let group = sub.newest_group().now_or_never().expect("cached");
+		assert_eq!(group.unwrap().unwrap().start, 11);
+	}
+
+	/// A Live Only copy that fails right after handing out a group still yields that group as
+	/// the newest, rather than the error.
+	#[test]
+	#[cfg(feature = "async")]
+	fn the_newest_group_off_a_live_only_copy_outlives_its_failure() {
+		let track = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"video",
+			crate::track::Info {
+				legacy: true,
+				..crate::track::Info::timed()
+			},
+		);
+		track.received();
+		let mut sub = track.consume().subscribe(None).now_or_never().unwrap().unwrap();
+		write(&track, 10);
+		track
+			.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
+			.unwrap();
+		let group = sub.newest_group().now_or_never().expect("held");
+		assert_eq!(group.unwrap().unwrap().start, 10);
 	}
 
 	/// A live join stays where it was placed while a time end settles, though a later copy,
@@ -14025,7 +14284,7 @@ mod test {
 		a.received();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, Duration::from_secs(30));
-		let mut zero = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut zero = a.create_empty(group::Info { start: 0 }).unwrap();
 		zero.write_frame(ts(0), b"x".as_ref()).unwrap();
 		assert_eq!(recv(&mut sub).start, 0);
 
@@ -14043,7 +14302,7 @@ mod test {
 			.with_max(Duration::from_secs(30));
 		sub.update(joined).unwrap();
 		assert!(sub.recv_group().now_or_never().is_none());
-		let mut group = b.create_group(group::Info { start: 1000 }).unwrap();
+		let mut group = b.create_empty(group::Info { start: 1000 }).unwrap();
 		group.write_frame(ts(1000), b"x".as_ref()).unwrap();
 		group.finish().unwrap();
 		assert!(
@@ -14082,7 +14341,7 @@ mod test {
 		let routes = Producer::new();
 		let a = copy();
 		routes.serve(a.consume());
-		let mut first = a.create_group(group::Info { start: 3000 }).unwrap();
+		let mut first = a.create_empty(group::Info { start: 3000 }).unwrap();
 		first.write_frame(ts(3000), b"x".as_ref()).unwrap();
 		first.finish().unwrap();
 		let range = track::Range {
@@ -14163,11 +14422,11 @@ mod test {
 		}
 		routes.serve(a.consume());
 		// Two behind the newest frame, at 10: group 8.
-		// No `max`, so the capped copy is asked for it where it resolved; see `Range::asked`.
-		let subscription = Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+		let join = track::Start::Live {
 			min: Some(Duration::from_millis(2)),
 			max: None,
-		})]);
+		};
+		let subscription = Subscription::default().with_ranges([track::Range::from(join)]);
 		let sub = routes.consume().subscribe(subscription.into());
 		let mut reader = sub.reader.lock().unwrap();
 		let (groups, mirrored) = (reader.groups, reader.mirrored.clone());
@@ -14178,14 +14437,16 @@ mod test {
 		}
 		old.replaced = true;
 		old.until = Some(Some(12));
+		let asked = old.wire_all(&mirrored);
 		assert_eq!(
-			old.wire_all(&mirrored).ranges,
+			asked.ranges,
 			[track::Range {
-				start: crate::track::Start::Time(8),
+				start: join,
 				end: Some(12),
 				..Default::default()
 			}]
 		);
+		assert_eq!(asked.placed.get(&0), Some(&8));
 	}
 
 	#[test]
@@ -14213,7 +14474,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
-		let mut first = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut first = a.create_empty(group::Info { start: 0 }).unwrap();
 		first.write_frame(ts(0), b"a0".as_ref()).unwrap();
 		assert_eq!(recv(&mut sub).start, 0);
 
@@ -14221,7 +14482,7 @@ mod test {
 		routes.serve(b.consume());
 		// Both routes go on to group 1; only the serving one's copy counts.
 		for (track, payload) in [(&a, b"a1"), (&b, b"b1")] {
-			let mut group = track.create_group(group::Info { start: 1 }).unwrap();
+			let mut group = track.create_empty(group::Info { start: 1 }).unwrap();
 			group.write_frame(ts(1), payload.as_ref()).unwrap();
 			group.finish().unwrap();
 		}
@@ -14238,7 +14499,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(2));
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -14248,13 +14509,13 @@ mod test {
 		let b = copy();
 		routes.serve(b.consume());
 		for key in 1..=2 {
-			let mut group = b.create_group(group::Info { start: key * 1000 }).unwrap();
+			let mut group = b.create_empty(group::Info { start: key * 1000 }).unwrap();
 			group.write_frame(ts(key * 1000), b"b".as_ref()).unwrap();
 			group.finish().unwrap();
 		}
 		assert!(reading.read_frame().now_or_never().is_none(), "not stale yet");
 
-		let mut group = b.create_group(group::Info { start: 3000 }).unwrap();
+		let mut group = b.create_empty(group::Info { start: 3000 }).unwrap();
 		group.write_frame(ts(3000), b"b".as_ref()).unwrap();
 		assert!(matches!(reading.read_frame().now_or_never(), Some(Err(Error::Old))));
 	}
@@ -14278,7 +14539,7 @@ mod test {
 			let a = untimed();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(1));
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(crate::Timestamp::unscaled(open.start), b"a".as_ref())
 				.unwrap();
 			let mut reading = recv(&mut sub);
@@ -14289,7 +14550,7 @@ mod test {
 			// A driver collects the replacement's pool, so its wall deadlines fire.
 			pool.step(Duration::ZERO);
 			let write = |key| {
-				let mut group = b.create_group(group::Info { start: key }).unwrap();
+				let mut group = b.create_empty(group::Info { start: key }).unwrap();
 				group
 					.write_frame(crate::Timestamp::unscaled(group.start), b"b".as_ref())
 					.unwrap();
@@ -14372,13 +14633,8 @@ mod test {
 			assert_eq!(candidate.key(), 3);
 			preferences.update(placed(vec![join, later])).unwrap();
 			let asked = routes.subscription(Subscription::default(), 1);
-			match max {
-				None => assert_eq!(asked.ranges[0].start, track::Start::Time(3)),
-				Some(_) => {
-					assert_eq!(asked.ranges[0].start, join.start);
-					assert_eq!(asked.placed.get(&0), Some(&3), "max={max:?}");
-				}
-			}
+			assert_eq!(asked.ranges[0].start, join.start);
+			assert_eq!(asked.placed.get(&0), Some(&3), "max={max:?}");
 		}
 	}
 
@@ -14396,7 +14652,6 @@ mod test {
 		}
 		routes.serve(a.consume());
 		// A live join `back` behind the newest frame, a range of its own for each.
-		// No `max`, so a copy is asked for it where it resolved; see `Range::asked`.
 		let join = |back| track::Start::Live {
 			min: Some(Duration::from_millis(back)),
 			max: None,
@@ -14420,20 +14675,23 @@ mod test {
 		for sequence in 11..=20 {
 			write(&a, sequence);
 		}
-		let start = || routes.subscription(Subscription::default(), 1).ranges[0].start;
+		let start = || {
+			let asked = routes.subscription(Subscription::default(), 1);
+			(asked.ranges[0].start, asked.placed.get(&0).copied())
+		};
 		// Resolved at 5, raised to 20, the largest group held, which the copy drains to.
-		assert_eq!(start(), crate::track::Start::Time(20));
+		assert_eq!(start(), (join(5), Some(20)));
 
 		// Changed, but not yet mirrored into the copies.
 		preferences.update(ranges(0)).unwrap();
-		assert_eq!(start(), crate::track::Start::Time(20));
+		assert_eq!(start(), (join(0), Some(20)));
 
 		sub.mirror().sync();
 		let (b, _requests) = pending_copy();
 		routes.serve(b.consume());
-		assert_eq!(start(), crate::track::Start::Time(20));
+		assert_eq!(start(), (join(0), Some(20)));
 		preferences.update(ranges(3)).unwrap();
-		assert_eq!(start(), join(3), "left for the copy to place");
+		assert_eq!(start(), (join(3), None), "left for the copy to place");
 	}
 
 	/// A serving copy whose route failed places none of the ranges the reader changed since its
@@ -14469,14 +14727,17 @@ mod test {
 			panic!("a group to reserve")
 		};
 		assert_eq!(sub.take(candidate).unwrap().start, 5);
-		let start = || routes.subscription(Subscription::default(), 1).ranges[0].start;
-		assert_eq!(start(), crate::track::Start::Time(10));
+		let start = || {
+			let asked = routes.subscription(Subscription::default(), 1);
+			(asked.ranges[0].start, asked.placed.get(&0).copied())
+		};
+		assert_eq!(start(), (join(5), Some(10)));
 
 		a.abort(Error::Stream(StreamError::Session(SessionError::Cancel)))
 			.unwrap();
 		// Changed, but not yet mirrored into the copies.
 		preferences.update(ranges(3)).unwrap();
-		assert_eq!(start(), join(3), "left for the next copy to place");
+		assert_eq!(start(), (join(3), None), "left for the next copy to place");
 	}
 
 	/// The demand on a new copy starts a time range at the group the serving copy resolves it
@@ -14667,13 +14928,13 @@ mod test {
 		assert!(sub.places_as_upstream(&noop));
 	}
 
-	/// A placed live join with no `max` is asked as a time start from where it was placed,
-	/// and keeps that time; one the copy's end leaves empty keeps none.
+	/// A placed live join with no `max` is asked as the join it is, placed where it was, never
+	/// as a time start a Live Only copy refuses; one the copy's end leaves empty keeps none.
 	#[test]
 	fn a_placed_join_without_a_max_keeps_its_placed_time() {
 		let join = track::Range::from(track::Start::Live { min: None, max: None });
 		let (range, keep) = asked(&join, Some(5), None, None, None);
-		assert_eq!(range.start, track::Start::Time(5));
+		assert_eq!(range.start, join.start);
 		assert_eq!(keep, Some(5));
 		let (range, keep) = asked(&join, Some(5), None, Some(3), None);
 		assert!(range.is_empty());
@@ -14775,7 +15036,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
-		let _open = a.create_group(group::Info { start: 0 }).unwrap();
+		let _open = a.create_empty(group::Info { start: 0 }).unwrap();
 		let mut reading = recv(&mut sub);
 		let wake = Arc::new(Wake::default());
 		let waiter = kio::Waiter::new(wake.clone().into());
@@ -14816,12 +15077,12 @@ mod test {
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_millis(100));
 			for (key, ms) in [(0, 0), (1, 1000)] {
-				let mut group = a.create_group(group::Info { start: key }).unwrap();
+				let mut group = a.create_empty(group::Info { start: key }).unwrap();
 				group.write_frame(ts(ms), b"x".as_ref()).unwrap();
 				group.finish().unwrap();
 				assert_eq!(recv(&mut sub).start, key);
 			}
-			let mut open = a.create_group(group::Info { start: 2 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 2 }).unwrap();
 			open.write_frame(ts(2000), b"held".as_ref()).unwrap();
 			let mut group = recv(&mut sub);
 			assert_eq!(read(&mut group), Some(b"held".to_vec()));
@@ -14831,7 +15092,7 @@ mod test {
 				Arc::new(broadcast::Info::default()),
 				"video",
 				crate::track::Info {
-					unchecked: true,
+					legacy: true,
 					..crate::track::Info::timed()
 				},
 			);
@@ -14840,7 +15101,7 @@ mod test {
 			let groups = groups
 				.iter()
 				.map(|&(key, ms)| {
-					let mut group = b.create_group(group::Info { start: key }).unwrap();
+					let mut group = b.create_empty(group::Info { start: key }).unwrap();
 					if let Some(ms) = ms {
 						group.write_frame(ts(ms), b"b".as_ref()).unwrap();
 					}
@@ -14872,11 +15133,10 @@ mod test {
 			}
 		}
 
-		/// Re-poll after the first change to the replacement. The refused recovery fetch
-		/// parked on the replacement's track state once, so that change wakes the group
-		/// whatever it is; from here on only the expiry index can.
+		/// Re-poll after the first change to the replacement, forgetting any wake it caused, so
+		/// from here on only the expiry index can wake the group. The legacy copy refuses the
+		/// recovery fetch at once, without parking on its track state.
 		fn settle(&mut self) {
-			assert!(self.woken());
 			assert!(!self.is_old());
 		}
 
@@ -14885,7 +15145,7 @@ mod test {
 		}
 
 		fn group(&self, key: u64) -> group::Producer {
-			self.copy.create_group(group::Info { start: key }).unwrap()
+			self.copy.create_empty(group::Info { start: key }).unwrap()
 		}
 	}
 
@@ -14968,7 +15228,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(10));
-			let open = a.create_group(group::Info { start: 0 }).unwrap();
+			let open = a.create_empty(group::Info { start: 0 }).unwrap();
 			let mut frame = open
 				.create_frame(crate::frame::Info {
 					size: 4,
@@ -14984,12 +15244,12 @@ mod test {
 			);
 
 			let b = copy();
-			let mut replacement = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut replacement = b.create_empty(group::Info { start: 0 }).unwrap();
 			routes.serve(b.consume());
 			assert!(chunks.read_chunk().now_or_never().is_none());
 			if !arrives {
 				for key in 1..=4 {
-					let mut group = b.create_group(group::Info { start: key }).unwrap();
+					let mut group = b.create_empty(group::Info { start: key }).unwrap();
 					group.write_frame(ts(key * 10_000), b"new".as_ref()).unwrap();
 					group.finish().unwrap();
 				}
@@ -15018,7 +15278,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, Duration::from_secs(2));
-			let open = a.create_group(group::Info { start: 0 }).unwrap();
+			let open = a.create_empty(group::Info { start: 0 }).unwrap();
 			let mut frame = open
 				.create_frame(crate::frame::Info {
 					size: 4,
@@ -15031,7 +15291,7 @@ mod test {
 			assert!(chunks.read_chunk().now_or_never().unwrap().is_ok());
 
 			let b = copy();
-			let replacement = b.create_group(group::Info { start: 0 }).unwrap();
+			let replacement = b.create_empty(group::Info { start: 0 }).unwrap();
 			let mut replacement_frame = replacement
 				.create_frame(crate::frame::Info {
 					size: 4,
@@ -15044,7 +15304,7 @@ mod test {
 			// Transfer the group cursor too, while its next frame is still pending.
 			assert!(reading.read_frame().now_or_never().is_none());
 			for key in 1..=4 {
-				let mut next = b.create_group(group::Info { start: key }).unwrap();
+				let mut next = b.create_empty(group::Info { start: key }).unwrap();
 				next.write_frame(ts(key * 1000), b"x".as_ref()).unwrap();
 				next.finish().unwrap();
 			}
@@ -15088,7 +15348,7 @@ mod test {
 				.now_or_never()
 				.unwrap()
 				.unwrap();
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -15098,13 +15358,13 @@ mod test {
 			}
 
 			let b = copy();
-			let mut replacement = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut replacement = b.create_empty(group::Info { start: 0 }).unwrap();
 			replacement.write_frame(ts(0), b"a".as_ref()).unwrap();
 			routes.serve(b.consume());
 			// The stalled read moves onto the new route's copy.
 			assert!(reading.read_frame().now_or_never().is_none());
 			for key in newer {
-				let mut next = b.create_group(group::Info { start: key }).unwrap();
+				let mut next = b.create_empty(group::Info { start: key }).unwrap();
 				next.write_frame(ts(key * 1000), b"x".as_ref()).unwrap();
 				next.finish().unwrap();
 			}
@@ -15130,7 +15390,7 @@ mod test {
 			write(&a, 0);
 			assert_eq!(drain(&mut sub, false), [0]);
 			// Held under the cap, so the switch leaves both to the replaced copy.
-			let mut open = a.create_group(group::Info { start: 1 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 1 }).unwrap();
 			open.write_frame(ts(1), b"x".as_ref()).unwrap();
 			write(&a, 2);
 			let b = copy();
@@ -15165,7 +15425,7 @@ mod test {
 			write(&a, key);
 		}
 		assert_eq!(drain(&mut sub, false), [4, 3, 2, 1, 0]);
-		let mut open = a.create_group(group::Info { start: 5 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 5 }).unwrap();
 		open.write_frame(ts(5), b"x".as_ref()).unwrap();
 		let reading = recv(&mut sub);
 		assert_eq!(reading.start, 5);
@@ -15212,7 +15472,7 @@ mod test {
 			write(&a, key);
 		}
 		assert_eq!(drain(&mut sub, false), [4, 3, 2, 1, 0]);
-		let mut open = a.create_group(group::Info { start: 5 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 5 }).unwrap();
 		open.write_frame(ts(5), b"x".as_ref()).unwrap();
 		let reading = recv(&mut sub);
 		let b = received_copy();
@@ -15278,7 +15538,7 @@ mod test {
 			write(&a, key);
 		}
 		assert_eq!(drain(&mut sub, false), [4, 3, 2, 1, 0]);
-		let mut open = a.create_group(group::Info { start: 5 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 5 }).unwrap();
 		open.write_frame(ts(5), b"x".as_ref()).unwrap();
 		let reading = recv(&mut sub);
 		let b = received_copy();
@@ -15316,7 +15576,7 @@ mod test {
 			}
 			assert_eq!(drain(&mut first, false), [4, 3, 2, 1, 0]);
 			assert_eq!(drain(&mut second, false), [4, 3, 2, 1, 0]);
-			let mut open = a.create_group(group::Info { start: 5 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 5 }).unwrap();
 			open.write_frame(ts(5), b"x".as_ref()).unwrap();
 			let (keeper, other) = match keeper_first {
 				true => (&mut first, &mut second),
@@ -15364,7 +15624,7 @@ mod test {
 				.now_or_never()
 				.unwrap()
 				.unwrap();
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -15378,7 +15638,7 @@ mod test {
 			routes.serve(b.consume());
 			assert!(reading.read_frame().now_or_never().is_none());
 			for key in newer {
-				let mut next = b.create_group(group::Info { start: key }).unwrap();
+				let mut next = b.create_empty(group::Info { start: key }).unwrap();
 				next.write_frame(ts(key * 1000), b"x".as_ref()).unwrap();
 				next.finish().unwrap();
 			}
@@ -15401,17 +15661,17 @@ mod test {
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(2));
 		sub.set_range(..1);
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 
 		let b = copy();
-		let mut replacement = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut replacement = b.create_empty(group::Info { start: 0 }).unwrap();
 		replacement.write_frame(ts(0), b"a".as_ref()).unwrap();
 		routes.serve(b.consume());
 		for key in 1..5 {
-			let mut next = b.create_group(group::Info { start: key }).unwrap();
+			let mut next = b.create_empty(group::Info { start: key }).unwrap();
 			next.write_frame(ts(key * 1000), b"x".as_ref()).unwrap();
 			next.finish().unwrap();
 		}
@@ -15440,7 +15700,7 @@ mod test {
 		let _request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
 		wake.0.store(false, std::sync::atomic::Ordering::Relaxed);
 		let b = copy();
-		let mut group = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = b.create_empty(group::Info { start: 0 }).unwrap();
 		group.write_frame(ts(0), b"b".as_ref()).unwrap();
 		group.finish().unwrap();
 		routes.serve(b.consume());
@@ -15488,7 +15748,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(2));
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -15497,7 +15757,7 @@ mod test {
 		routes.serve(b.consume());
 		assert!(reading.read_frame().now_or_never().is_none());
 		for key in 1..=4 {
-			let mut group = b.create_group(group::Info { start: key * 1000 }).unwrap();
+			let mut group = b.create_empty(group::Info { start: key * 1000 }).unwrap();
 			group.write_frame(ts(key * 1000), b"b".as_ref()).unwrap();
 			group.finish().unwrap();
 		}
@@ -15510,7 +15770,7 @@ mod test {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let a = copy();
-		let group = a.create_group(group::Info { start: 0 }).unwrap();
+		let group = a.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.set_wire(group::Wire {
 				sparse: false,
@@ -15578,7 +15838,7 @@ mod test {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let a = copy();
-		let mut group = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = a.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.set_wire(group::Wire {
 				sparse: false,
@@ -15624,7 +15884,7 @@ mod test {
 	#[cfg(feature = "async")]
 	fn joined_past_a_gap(objects: &[(u64, &'static [u8])]) -> track::Producer {
 		let b = copy();
-		let mut group = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = b.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.set_wire(group::Wire {
 				sparse: false,
@@ -15666,7 +15926,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, Duration::from_secs(10));
-		let open = a.create_group(group::Info { start: 0 }).unwrap();
+		let open = a.create_empty(group::Info { start: 0 }).unwrap();
 		let mut frame = open
 			.create_frame(crate::frame::Info {
 				size: 4,
@@ -15696,7 +15956,7 @@ mod test {
 		let dense = copy();
 		routes.serve(dense.consume());
 		let mut sub = subscribe(&front, Duration::from_secs(10));
-		let mut open = dense.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = dense.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"head".as_ref()).unwrap();
 		let mut frame = open
 			.create_frame(crate::frame::Info {
@@ -15722,7 +15982,7 @@ mod test {
 			values: Vec::new(),
 		}));
 		let sparse = track::Producer::new(Arc::new(broadcast::Info::default()), "video", info);
-		let mut group = sparse.create_group(group::Info { start: 0 }).unwrap();
+		let mut group = sparse.create_empty(group::Info { start: 0 }).unwrap();
 		group
 			.set_wire(group::Wire {
 				sparse: false,
@@ -15765,7 +16025,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&front, Duration::from_secs(10));
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 		open.write_frame(ts(1), b"b".as_ref()).unwrap();
 		let mut reading = recv(&mut sub);
@@ -15786,7 +16046,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&front, Duration::from_secs(10));
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			let b = joined_past_a_gap(&[(6, b"x"), (7, b"y"), (8, b"z")]);
@@ -15813,7 +16073,7 @@ mod test {
 	fn a_fetched_group_wakes_when_the_route_changes() {
 		let routes = Producer::new();
 		let a = copy();
-		let _open = a.create_group(group::Info { start: 0 }).unwrap();
+		let _open = a.create_empty(group::Info { start: 0 }).unwrap();
 		routes.serve(a.consume());
 		let mut reading = logical(&routes)
 			.consume()
@@ -15838,7 +16098,7 @@ mod test {
 		let dynamic = a.requests();
 		routes.serve(a.consume());
 
-		let mut arriving = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
 		arriving.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut fetched = logical(&routes)
 			.consume()
@@ -15886,7 +16146,7 @@ mod test {
 			// publisher may judge the group under.
 			a.judge_under(Duration::ZERO);
 
-			let mut arriving = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
 			arriving.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut sub = match reader {
 				"bounded" => {
@@ -15904,7 +16164,7 @@ mod test {
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()), "{reader} {dropped}");
 
 			arriving.abort(Error::Stream(StreamError::Old)).unwrap();
-			let _next = a.create_group(group::Info { start: 1 }).unwrap();
+			let _next = a.create_empty(group::Info { start: 1 }).unwrap();
 			// Lite-07 also names it dropped too old, which the copy records under the budget asked.
 			if dropped {
 				a.give_up(0..1, track::Hole::stale(Duration::ZERO));
@@ -15939,14 +16199,14 @@ mod test {
 		routes.serve(a.consume());
 		a.judge_under(Duration::ZERO);
 
-		let mut arriving = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
 		arriving.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 		let mut reading = recv(&mut sub);
 		assert_eq!(read(&mut reading), Some(b"a".to_vec()));
 
 		arriving.abort(Error::Stream(StreamError::Old)).unwrap();
-		let _next = a.create_group(group::Info { start: 1 }).unwrap();
+		let _next = a.create_empty(group::Info { start: 1 }).unwrap();
 		assert!(reading.read_frame().now_or_never().is_none());
 		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
 		let mut rest = request.accept(None).unwrap().expect("a fresh group");
@@ -15970,7 +16230,7 @@ mod test {
 		routes.serve(a.consume());
 		a.judge_under(Duration::ZERO);
 
-		let mut arriving = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
 		arriving.write_frame(ts(0), b"a".as_ref()).unwrap();
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
 		let mut reading = recv(&mut sub);
@@ -15980,7 +16240,7 @@ mod test {
 		let dynamic = b.requests();
 		b.judge_under(Duration::ZERO);
 		routes.serve(b.consume());
-		let _next = b.create_group(group::Info { start: 1 }).unwrap();
+		let _next = b.create_empty(group::Info { start: 1 }).unwrap();
 		arriving.abort(Error::Stream(StreamError::Old)).unwrap();
 		assert!(reading.read_frame().now_or_never().is_none());
 		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
@@ -16026,7 +16286,7 @@ mod test {
 				let dynamic = a.requests();
 				routes.serve(a.consume());
 				let mut sub = subscribe(&logical, HOUR);
-				let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+				let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 				open.write_frame(ts(0), b"a".as_ref()).unwrap();
 				let mut reading = match fetched {
 					true => logical.consume().fetch_group(0, None).now_or_never().unwrap().unwrap(),
@@ -16062,7 +16322,7 @@ mod test {
 			let a_requests = a.requests();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, HOUR);
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = match fetched {
 				true => logical.consume().fetch_group(0, None).now_or_never().unwrap().unwrap(),
@@ -16073,7 +16333,7 @@ mod test {
 			let b = copy();
 			let b_requests = b.requests();
 			routes.serve(b.consume());
-			let mut repeat = b.create_group(group::Info { start: 0 }).unwrap();
+			let mut repeat = b.create_empty(group::Info { start: 0 }).unwrap();
 			repeat.write_frame(ts(0), b"a".as_ref()).unwrap();
 			open.abort(Error::WrongSize).unwrap();
 			assert!(reading.read_frame().now_or_never().is_none(), "fetched={fetched}");
@@ -16104,7 +16364,7 @@ mod test {
 			let a = copy();
 			routes.serve(a.consume());
 			let mut sub = subscribe(&logical, HOUR);
-			let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+			let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 			open.write_frame(ts(0), b"a".as_ref()).unwrap();
 			let mut reading = recv(&mut sub);
 			assert_eq!(read(&mut reading), Some(b"a".to_vec()));
@@ -16131,7 +16391,7 @@ mod test {
 		let routes = Producer::new();
 		let a = copy();
 		routes.serve(a.consume());
-		let mut open = a.create_group(group::Info { start: 0 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 0 }).unwrap();
 		open.write_frame(ts(0), b"a".as_ref()).unwrap();
 
 		let logical = logical(&routes);
@@ -16153,7 +16413,7 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
-		let _open = a.create_group(group::Info { start: 0 }).unwrap();
+		let _open = a.create_empty(group::Info { start: 0 }).unwrap();
 		let mut reading = recv(&mut sub);
 		assert!(reading.read_frame().now_or_never().is_none());
 		routes.end(Err(Error::Unroutable));
@@ -16358,10 +16618,10 @@ mod test {
 		let a = copy();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, Duration::from_secs(10));
-		let _open = a.create_group(group::Info { start: 0 }).unwrap();
+		let _open = a.create_empty(group::Info { start: 0 }).unwrap();
 		let mut reading = recv(&mut sub);
 		let b = copy();
-		let mut replacement = b.create_group(group::Info { start: 0 }).unwrap();
+		let mut replacement = b.create_empty(group::Info { start: 0 }).unwrap();
 		replacement.write_frame(ts(0), b"b".as_ref()).unwrap();
 		routes.serve(b.consume());
 		assert_eq!(read(&mut reading), Some(b"b".to_vec()));
@@ -16402,7 +16662,7 @@ mod test {
 					let mut sub = subscribe(&logical, Duration::from_secs(if widen { 2 } else { 10 }));
 					let b = copy();
 					// Both routes carry the same content, including the unfinished payload.
-					let writers = [&a, &b].map(|source| source.create_group(group::Info { start: 0 }).unwrap());
+					let writers = [&a, &b].map(|source| source.create_empty(group::Info { start: 0 }).unwrap());
 					// Each group's writer, held open by its unfinished frame when chunked.
 					let _writers: Vec<_> = writers
 						.into_iter()
@@ -16467,7 +16727,7 @@ mod test {
 						"recovered={recovered}, widen={widen}, chunked={chunked}: preference update did not reach the copy"
 					);
 					for key in 1..=4 {
-						let mut next = source.create_group(group::Info { start: key }).unwrap();
+						let mut next = source.create_empty(group::Info { start: key }).unwrap();
 						next.write_frame(ts(key * 1000), b"next".as_ref()).unwrap();
 						next.finish().unwrap();
 					}
@@ -16525,7 +16785,7 @@ mod test {
 			routes.serve(copies[0].consume());
 			let mut writers: Vec<_> = copies
 				.iter()
-				.map(|copy| Some(copy.create_group(group::Info { start: 0 }).unwrap()))
+				.map(|copy| Some(copy.create_empty(group::Info { start: 0 }).unwrap()))
 				.collect();
 			writers[0]
 				.as_mut()
@@ -17537,7 +17797,7 @@ mod test {
 		write(&a, 0);
 		a.drop_groups(1..2, StreamError::NotFound);
 		a.drop_groups(3..5, StreamError::NotFound);
-		let mut open = a.create_group(group::Info { start: 5 }).unwrap();
+		let mut open = a.create_empty(group::Info { start: 5 }).unwrap();
 		open.write_frame(ts(5), b"x".as_ref()).unwrap();
 		routes.serve(a.consume());
 		// A live join reaching back to the oldest group, so the reader's budget bounds how long
@@ -17717,7 +17977,7 @@ mod test {
 		let mut sub = None;
 		let mut read = |i: u64, size: usize| {
 			let key = BASE + i * GAP;
-			let mut group = a.create_group(group::Info { start: key }).unwrap();
+			let mut group = a.create_empty(group::Info { start: key }).unwrap();
 			group.write_frame(ts(key), vec![0u8; size]).unwrap();
 			group.finish().unwrap();
 			let sub = sub.get_or_insert_with(|| subscribe(&logical, HOUR));

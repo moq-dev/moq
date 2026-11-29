@@ -133,6 +133,7 @@ class Watched<T> {
 			},
 			changed: signal.changed.bind(signal),
 			subscribe: signal.subscribe.bind(signal),
+			watch: signal.watch.bind(signal),
 		};
 	}
 }

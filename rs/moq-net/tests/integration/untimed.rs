@@ -126,10 +126,7 @@ async fn frame_through(hops: &[&str], info: track::Info) -> (Timestamp, track::I
 	match timed {
 		true => producer.write_frame(millis(7), &b"frame"[..]).unwrap(),
 		false => {
-			let mut group = producer.append_group(Timestamp::unscaled(7)).unwrap();
-			group
-				.write_frame(moq_net::Timestamp::unscaled(group.start), &b"frame"[..])
-				.unwrap();
+			let group = producer.append_group(Timestamp::unscaled(7), &b"frame"[..]).unwrap();
 			group.finish().unwrap();
 		}
 	}
@@ -196,13 +193,7 @@ async fn a_relay_forwards_an_untimed_track_untimed() {
 /// which our publisher refuses for groups before the live one, so draft 22 stands in for it.
 #[kio::test]
 async fn an_explicit_start_holds_on_an_untimed_track() {
-	for version in [
-		"moq-lite-03",
-		"moq-lite-06",
-		"moq-lite-07-wip",
-		"moq-transport-22",
-		"moq-transport-23",
-	] {
+	for version in ["moq-lite-03", "moq-lite-07-wip", "moq-transport-22", "moq-transport-23"] {
 		let chain = Chain::new(&[version]).await;
 		let broadcast = chain.nodes[0]
 			.route("room", moq_net::origin::RouteOptions::hidden())
@@ -210,10 +201,7 @@ async fn an_explicit_start_holds_on_an_untimed_track() {
 		let producer = broadcast.broadcast().create_track("data", untimed()).unwrap();
 		broadcast.announce().unwrap();
 		for _ in 0..5 {
-			let mut group = producer.append_next().unwrap();
-			group
-				.write_frame(moq_net::Timestamp::unscaled(group.start), &b"untimed"[..])
-				.unwrap();
+			let group = producer.append_next(&b"untimed"[..]).unwrap();
 			group.finish().unwrap();
 		}
 		kio::clock::sleep(Duration::from_secs(1)).await;
@@ -286,11 +274,11 @@ async fn datagrams_arrive_as_published() {
 	}
 }
 
-/// A standalone FETCH of an untimed track answers with untimed objects, except that lite-05
-/// and lite-06 carry each one's group key.
+/// A standalone FETCH of an untimed track answers with untimed objects. A lite-05/06 copy
+/// refuses a fetch by key.
 #[kio::test]
 async fn a_fetched_untimed_frame_arrives_untimed() {
-	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"] {
+	for version in ["moq-lite-07-wip", "moq-transport-18"] {
 		let chain = Chain::new(&[version]).await;
 		let broadcast = chain.nodes[0]
 			.route("room", moq_net::origin::RouteOptions::hidden())

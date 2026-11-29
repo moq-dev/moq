@@ -18,13 +18,13 @@ pub enum Error {
 	#[error("io: {0}")]
 	Io(Arc<std::io::Error>),
 
-	/// This CPU lacks a feature that rind requires.
-	#[error(transparent)]
-	UnsupportedCpu(#[from] moq_crypto::cpu::UnsupportedCpu),
-
 	/// The RTMP handshake or session state machine failed.
 	#[error("rtmp session: {0}")]
 	Session(String),
+
+	/// The client cannot play the broadcast, as the rejection sent to it said.
+	#[error("unsupported: {0}")]
+	Unsupported(String),
 }
 
 impl From<std::io::Error> for Error {

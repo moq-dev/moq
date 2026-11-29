@@ -170,6 +170,7 @@ import { useValue, useSignal } from "@moq/signals/react";
 
 function Component() {
   const value = useValue(count); // read-only
-  const [value2, setValue2] = useSignal(count); // read-write, like useState
+  const [value2, setValue2] = useSignal(count); // read-write; the setter stores values as given
+  count.update((n) => n + 1); // transform with update, not the setter
 }
 ```

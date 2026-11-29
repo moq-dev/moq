@@ -1,6 +1,6 @@
 import { now } from "@moq/clock";
 import * as Util from "@moq/hang/util";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { InputAudioTrack, InputVideoTrack, VideoSample } from "mediabunny";
 import { hosted } from "../assets";
 import * as MediaClock from "../media-clock";
@@ -23,7 +23,7 @@ export interface FileProps extends Inputs<FileInput> {
 /** Signals the file source derives. */
 export type FileOutput = {
 	// The sources decoded from the file, undefined while disabled or undecodable.
-	source: Signal<Media | undefined>;
+	source: Getter<Media | undefined>;
 };
 
 // Image, video, and audio files we know how to decode (see #decode).
@@ -48,13 +48,13 @@ export class File {
 	readonly in: Readonlys<FileInput>;
 
 	/** The file to decode. Written by {@link prompt}, or set it directly. */
-	file: Signal<globalThis.File | undefined>;
+	readonly file: Signal<globalThis.File | undefined>;
 
-	readonly #out: FileOutput = {
+	readonly #out = {
 		source: new Signal<Media | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<FileOutput> = this.#out;
 
 	#signals = new Effect();
 

@@ -556,7 +556,7 @@ mod tests {
 			assert_eq!(url.query(), Some("jwt=abc"));
 			assert_eq!(url.fragment(), None);
 			let route = Route::parse(url.path()).unwrap();
-			assert_eq!(route.broadcast, "live");
+			assert_eq!(route.broadcast.as_str(), "live");
 			match route.resource {
 				Resource::Init {
 					token: actual,

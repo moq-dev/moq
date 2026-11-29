@@ -21,15 +21,15 @@ export namespace Chat {
 	export const PRIORITY: 10;
 	export class Publisher {
 		constructor(track: Track.Producer);
+		close(): void;
 		static create(broadcast: import("@moq/net").Broadcast.Producer): Chat.Publisher;
 		expire(): void;
-		finish(): void;
 		send(text: string): void;
 	}
 	export class Subscriber {
 		constructor(track: Track.Subscriber);
 		close(): void;
-		recv(): Promise<Timed<Chat.Event> | undefined>;
+		next(): Promise<Timed<Chat.Event> | undefined>;
 		static subscribe(broadcast: import("@moq/net").Broadcast.Consumer): Chat.Subscriber;
 	}
 	export const TRACK: "chat";
@@ -43,30 +43,6 @@ export type Claims = {
 };
 
 export * as Clock from "@moq/clock";
-
-export type Consumed = {
-	close: () => void;
-	preview: Getter<Preview>;
-	user: Readonlys<UserInput>;
-};
-
-export type ExtendedCatalog = Root & {
-	hang?: HangCatalog;
-};
-
-export type HangCatalog = {
-	chat?: TrackRef;
-	location?: TrackRef;
-	preview?: TrackRef;
-	user?: TrackRef;
-};
-
-export const KIND: {
-	readonly camera: "camera";
-	readonly screen: "screen";
-};
-
-export type Kind = typeof KIND[keyof typeof KIND];
 
 export namespace Local {
 	export interface Camera {
@@ -102,45 +78,45 @@ export class Local {
 	readonly enabled: Signal<boolean>;
 	readonly identity: Getter<Path.Valid>;
 	readonly microphone: Local.Microphone;
-	get preview(): Getter<Preview>;
+	get preview(): Getter<Metadata.Preview>;
 	readonly screen: Local.Screen;
 	readonly typing: Signal<boolean>;
-	readonly user: UserFields;
+	readonly user: Metadata.UserFields;
 }
 
 export interface LocalProps {
 	camera?: {
-		enabled?: GetterInit<boolean>;
+		enabled?: boolean | Signal<boolean>;
 	};
 	connection: Connection;
-	enabled?: GetterInit<boolean>;
+	enabled?: boolean | Signal<boolean>;
 	identity: GetterInit<Path.Valid>;
 	microphone?: {
-		enabled?: GetterInit<boolean>;
+		enabled?: boolean | Signal<boolean>;
 		join?: Clock.Duration | Signal<Clock.Duration>;
 	};
 	screen?: {
 		audio?: {
 			join?: Clock.Duration | Signal<Clock.Duration>;
 		};
-		enabled?: GetterInit<boolean>;
+		enabled?: boolean | Signal<boolean>;
 	};
-	user?: UserProps;
+	user?: Metadata.UserProps;
 }
 
 export class Member {
-	constructor(kind: Kind, path: Path.Valid, connection: Connection);
+	constructor(props: MemberProps);
 	readonly audio: Readonlys<{
 		stats: Getter<Audio.Stats | undefined>;
 		timestamp: Getter<Clock.Duration | undefined>;
 	}>;
 	readonly canvas: Signal<HTMLCanvasElement | undefined>;
 	close(): void;
-	readonly kind: Kind;
+	readonly kind: Paths.Kind;
 	readonly muted: Signal<boolean>;
 	readonly path: Path.Valid;
-	readonly preview: Getter<Preview>;
-	readonly user: Readonlys<UserInput>;
+	readonly preview: Getter<Metadata.Preview>;
+	readonly user: Readonlys<Metadata.UserInput>;
 	readonly video: Readonlys<{
 		stats: Getter<import("@moq/watch").Video.Stats | undefined>;
 		timestamp: Getter<Clock.Duration | undefined>;
@@ -148,39 +124,102 @@ export class Member {
 	readonly volume: Signal<number>;
 }
 
-export const PRIORITY: 90;
+export interface MemberProps {
+	connection: Connection;
+	kind: Paths.Kind;
+	path: Path.Valid;
+}
 
-export type Parsed = {
-	identity: Path.Valid;
-	kind: Kind;
-};
+export namespace Metadata {
+	export type Consumed = {
+		close: () => void;
+		preview: Getter<Metadata.Preview>;
+		user: Readonlys<Metadata.UserInput>;
+	};
+	export type ExtendedCatalog = Root & {
+		hang?: Metadata.HangCatalog;
+	};
+	export type HangCatalog = {
+		preview?: Metadata.TrackRef;
+		user?: Metadata.TrackRef;
+	};
+	export const PRIORITY: 90;
+	export type Preview = {
+		audio?: boolean;
+		avatar?: string;
+		chat?: boolean;
+		name?: string;
+		screen?: boolean;
+		typing?: boolean;
+		video?: boolean;
+	};
+	export const TRACK: {
+		readonly preview: "hang/preview.json";
+		readonly user: "hang/user.json";
+	};
+	export type TrackRef = {
+		track: string;
+	};
+	export type User = {
+		avatar?: string;
+		color?: string;
+		id?: string;
+		name?: string;
+	};
+	export type UserFields = {
+		avatar: Signal<string | undefined>;
+		color: Signal<string | undefined>;
+		id: Signal<string | undefined>;
+		name: Signal<string | undefined>;
+	};
+	export type UserInput = {
+		avatar: Getter<string | undefined>;
+		color: Getter<string | undefined>;
+		id: Getter<string | undefined>;
+		name: Getter<string | undefined>;
+	};
+	export type UserProps = {
+		avatar?: string | Signal<string | undefined>;
+		color?: string | Signal<string | undefined>;
+		id?: string | Signal<string | undefined>;
+		name?: string | Signal<string | undefined>;
+	};
+	export function consume(broadcast: import("@moq/watch").Broadcast): Metadata.Consumed;
+	export function serve(broadcast: import("@moq/publish").Broadcast, user: Metadata.UserInput, preview: Getter<Metadata.Preview>, effect: Effect): void;
+	export function userFields(props?: Metadata.UserProps): Metadata.UserFields;
+}
 
-export type Preview = {
-	audio?: boolean;
-	avatar?: string;
-	chat?: boolean;
-	name?: string;
-	screen?: boolean;
-	typing?: boolean;
-	video?: boolean;
-};
+export namespace Paths {
+	export const KIND: {
+		readonly camera: "camera";
+		readonly screen: "screen";
+	};
+	export type Kind = typeof Paths.KIND[keyof typeof Paths.KIND];
+	export type Parsed = {
+		identity: Path.Valid;
+		kind: Paths.Kind;
+	};
+	export function broadcastPath(identity: Path.Valid, kind: Paths.Kind): Path.Valid;
+	export function isKind(value: string): value is Paths.Kind;
+	export function kindFromSegment(segment: string): Paths.Kind | undefined;
+	export function parse(path: Path.Valid): Paths.Parsed | undefined;
+}
 
 export class Remote {
 	constructor(props: RemoteProps);
-	attach(kind: Kind, path: Path.Valid): void;
 	readonly camera: Getter<Member | undefined>;
 	close(): void;
-	detach(kind: Kind): void;
-	empty(): boolean;
 	readonly identity: Path.Valid;
-	readonly preview: Getter<Preview>;
+	readonly preview: Getter<Metadata.Preview>;
 	readonly screen: Getter<Member | undefined>;
-	readonly user: Readonlys<UserInput>;
+	readonly user: Readonlys<Metadata.UserInput>;
 }
 
 export interface RemoteProps {
+	camera?: GetterInit<Path.Valid | undefined>;
 	connection: Connection;
 	identity: Path.Valid;
+	screen?: GetterInit<Path.Valid | undefined>;
 }
 
 export class Room {
@@ -200,58 +239,5 @@ export interface RoomProps {
 	prefix?: GetterInit<Path.Valid | undefined>;
 }
 
-export const TRACK: {
-	readonly chat: "hang/chat.json";
-	readonly location: "hang/location.json";
-	readonly preview: "hang/preview.json";
-	readonly user: "hang/user.json";
-};
-
-export type TrackRef = {
-	track: string;
-};
-
-export type User = {
-	avatar?: string;
-	color?: string;
-	id?: string;
-	name?: string;
-};
-
-export type UserFields = {
-	avatar: Signal<string | undefined>;
-	color: Signal<string | undefined>;
-	id: Signal<string | undefined>;
-	name: Signal<string | undefined>;
-};
-
-export type UserInput = {
-	avatar: Getter<string | undefined>;
-	color: Getter<string | undefined>;
-	id: Getter<string | undefined>;
-	name: Getter<string | undefined>;
-};
-
-export type UserProps = {
-	avatar?: string | Signal<string | undefined>;
-	color?: string | Signal<string | undefined>;
-	id?: string | Signal<string | undefined>;
-	name?: string | Signal<string | undefined>;
-};
-
-export function broadcastPath(identity: Path.Valid, kind: Kind): Path.Valid;
-
 export function claims(room: string, identity: string): Claims;
-
-export function consume(broadcast: import("@moq/watch").Broadcast): Consumed;
-
-export function isKind(value: string): value is Kind;
-
-export function kindFromSegment(segment: string): Kind | undefined;
-
-export function parse(path: Path.Valid): Parsed | undefined;
-
-export function serve(broadcast: import("@moq/publish").Broadcast, user: UserInput, preview: Getter<Preview>, effect: Effect): void;
-
-export function userFields(props?: UserProps): UserFields;
 ```

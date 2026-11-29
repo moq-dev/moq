@@ -233,7 +233,7 @@ impl BroadcastState {
 	}
 
 	/// The track serving `key` now, published or requested, read without joining its demand.
-	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::ConsumerWeak<track::TrackState>> {
+	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::UncountedConsumer<track::TrackState>> {
 		if let Some(weak) = Self::live_track(state, key) {
 			return Some(weak.peek());
 		}
@@ -343,7 +343,7 @@ impl Producer {
 
 	/// A watch-only handle to whether anyone reads the broadcast. See [`Demand`].
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.alive.token.consume().weak(), self.state.clone())
+		Demand::new(self.alive.token.consume().uncounted(), self.state.clone())
 	}
 
 	/// Produce a new track and insert it into the broadcast, or `None` while a live track
@@ -608,7 +608,7 @@ impl Producer {
 
 	/// Return true if this is the same broadcast identity.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -998,7 +998,7 @@ impl Requests {
 
 	/// Return true if this is the same broadcast identity.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -1345,8 +1345,8 @@ impl Consumer {
 	pub(super) fn peek_track(
 		&self,
 		key: &track::Key,
-		ended: Option<&kio::ConsumerWeak<track::TrackState>>,
-	) -> Option<kio::ConsumerWeak<track::TrackState>> {
+		ended: Option<&kio::UncountedConsumer<track::TrackState>>,
+	) -> Option<kio::UncountedConsumer<track::TrackState>> {
 		let mut state = self.state.lock();
 		BroadcastState::peek(&mut state, key).or_else(|| ended.filter(|_| state.closing).cloned())
 	}
@@ -1374,7 +1374,7 @@ impl Consumer {
 
 	/// Check if this is the exact same identity of a broadcast.
 	pub fn is_clone(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 
 	/// Create a weak reference that doesn't keep the broadcast alive.
@@ -1384,7 +1384,7 @@ impl Consumer {
 	pub(super) fn weak(&self) -> WeakConsumer {
 		WeakConsumer {
 			info: self.info.clone(),
-			alive: self.alive.weak(),
+			alive: self.alive.uncounted(),
 			state: self.state.clone(),
 		}
 	}
@@ -1399,7 +1399,7 @@ impl Consumer {
 #[derive(Clone)]
 pub(super) struct WeakConsumer {
 	info: Arc<Info>,
-	alive: kio::ConsumerWeak<()>,
+	alive: kio::UncountedConsumer<()>,
 	state: kio::Shared<BroadcastState>,
 }
 
@@ -1421,7 +1421,7 @@ impl super::WeakEntry for WeakConsumer {
 	}
 
 	fn same_channel(&self, other: &Self) -> bool {
-		self.state.same_channel(&other.state)
+		self.state.is_clone(&other.state)
 	}
 }
 
@@ -1434,7 +1434,7 @@ impl super::WeakEntry for WeakConsumer {
 /// Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
-	alive: kio::ConsumerWeak<()>,
+	alive: kio::UncountedConsumer<()>,
 	state: kio::Shared<BroadcastState>,
 	// This handle's inbox in [`BroadcastState::demands`].
 	inbox: usize,
@@ -1453,7 +1453,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(alive: kio::ConsumerWeak<()>, state: kio::Shared<BroadcastState>) -> Self {
+	fn new(alive: kio::UncountedConsumer<()>, state: kio::Shared<BroadcastState>) -> Self {
 		let inbox = {
 			let mut state = state.lock();
 			let open = state
@@ -2158,7 +2158,7 @@ mod test {
 
 		// The new consumer should receive the new group, which continues past the first's.
 		producer2
-			.create_group(crate::group::Info { start: 1 })
+			.create_empty(crate::group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -2177,7 +2177,7 @@ mod test {
 
 		let track = consumer.track("media").unwrap().subscribe(None);
 		let first = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut group = first.create_group(crate::group::Info { start: 8 }).unwrap();
+		let mut group = first.create_empty(crate::group::Info { start: 8 }).unwrap();
 		group.write_frame(at(1000), b"a".as_slice()).unwrap();
 		group.finish().unwrap();
 		let first = first.finish().unwrap();
@@ -2772,7 +2772,7 @@ mod test {
 		let fill = fills.requested_fill().await.unwrap();
 		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
 		group
-			.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+			.write_frame(crate::Timestamp::from_millis(5).unwrap(), b"a".as_slice())
 			.unwrap();
 		let mut held = fetch.await.unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
@@ -2916,6 +2916,60 @@ mod test {
 		dynamic.assert_request();
 	}
 
+	/// An abandoned track ends as a drop does while nobody wants it: cleanly, and a later lookup
+	/// asks for it afresh. A clone or fill handler still held doesn't keep it open.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_unwanted_abandon_ends_cleanly() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		drop(reader.await.unwrap());
+		let open = track.append_next().unwrap();
+		let demand = track.demand();
+		let (kept, _fills) = (track.clone(), track.requests());
+		track.abandon();
+
+		assert!(matches!(demand.closed().await, Ok(())));
+		assert!(open.is_aborted(), "nobody can finish the open group");
+		assert!(kept.append_next().is_err(), "the clone can't extend it");
+		dynamic.assert_no_request();
+		let _again = consumer.track("video").unwrap().subscribe(None);
+		dynamic.assert_request();
+	}
+
+	/// Unlike a drop, abandoning a track a reader still wants is never asked for again: the
+	/// reader, and one holding only the open group, read `Dropped`, even while a clone or fill
+	/// handler is still held.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn an_abandoned_track_fails_its_reader_rather_than_renew() {
+		let producer = Info::new().produce();
+		let mut dynamic = producer.requests();
+		let consumer = producer.consume();
+
+		let reader = consumer.track("video").unwrap().subscribe(None);
+		let track = dynamic.assert_request().accept(crate::track::Info::timed());
+		let mut reader = reader.await.unwrap();
+		let mut open = track.append_next().unwrap();
+		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+			.unwrap();
+		let mut held = reader.recv_group().await.unwrap().unwrap();
+		assert!(held.read_frame().await.unwrap().is_some());
+		let demand = track.demand();
+		let (kept, _fills) = (track.clone(), track.requests());
+		track.abandon();
+
+		dynamic.assert_no_request();
+		assert!(matches!(held.read_frame().await, Err(Error::Dropped)));
+		assert!(matches!(reader.recv_group().await, Err(Error::Dropped)));
+		assert!(matches!(demand.closed().await, Err(Error::Dropped)));
+		assert!(kept.append_next().is_err(), "the clone can't extend it");
+	}
+
 	/// A track the producer created follows the same rule: a reader still holding it when it
 	/// drops is served by the broadcast's handler, as a later lookup of the name would be.
 	#[kio::test]
@@ -3056,7 +3110,7 @@ mod test {
 		drop((track, open));
 
 		let next = dynamic.assert_request().accept(crate::track::Info::timed());
-		let mut again = next.create_group(crate::group::Info { start: 0 }).unwrap();
+		let mut again = next.create_empty(crate::group::Info { start: 0 }).unwrap();
 		again.write_frame(at(0), b"a".as_slice()).unwrap();
 		let stopped = Some(crate::track::Position { group: 0, frame: 2 });
 		assert_eq!(handle.resume_position(), stopped);

@@ -18,7 +18,6 @@ import {
 	SessionError,
 	StreamCode,
 	StreamError,
-	TimestampMismatch,
 	unauthorized,
 } from "../error.ts";
 import type * as group from "../group.ts";
@@ -2735,16 +2734,16 @@ class TimedIds {
 	/**
 	 * The ID of `read`, the next frame, and its `TIMESTAMP_TIE` when non-zero. A copy that no longer
 	 * holds the frames before it cannot prove its ID, so the read fails. A timestamp below the previous
-	 * one throws {@link TimestampMismatch}, as on lite-07: the draft forbids it, and a lite-05/06 copy
-	 * can still hold one.
+	 * one, which the draft forbids and only a lite-05/06 copy holds, goes out at the previous one, as
+	 * on lite-07.
 	 */
 	next(read: ReadGroupFrame): { id: bigint; tie?: bigint } {
 		if (read.index !== this.#index)
 			throw new StreamError(StreamCode.Internal, {
 				message: "the group's head is gone, so its Object IDs are unknown",
 			});
-		const dts = BigInt(floorAt(read.frame.timestamp, this.#timescale));
-		if (this.#priorDts !== undefined && dts < this.#priorDts) throw new TimestampMismatch();
+		const raw = BigInt(floorAt(read.frame.timestamp, this.#timescale));
+		const dts = this.#priorDts !== undefined && raw < this.#priorDts ? this.#priorDts : raw;
 		this.#index++;
 		const { id, tie } = timestampObjectId(this.#start, this.#prior, dts);
 		this.#prior = id;

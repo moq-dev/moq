@@ -27,7 +27,7 @@ fn quic() -> moq_tokio::quic::Config {
 /// A self-signed certificate on disk, which both relays load: workers refuse
 /// `listen.tls.generate`.
 fn certificate(dir: &Path) -> (PathBuf, PathBuf) {
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
 	let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("cert params");
 	params.serial_number = Some(1u64.into());
 	let cert = params.self_signed(&key).expect("self-signed cert");
@@ -36,7 +36,7 @@ fn certificate(dir: &Path) -> (PathBuf, PathBuf) {
 	std::fs::write(&cert_path, cert.pem()).expect("write cert");
 	std::fs::write(
 		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.expect("write key");
 	(cert_path, key_path)
@@ -172,7 +172,7 @@ async fn a_relay_takes_over_across_backends() {
 /// third relay take over.
 async fn takes_over(from: Backend, to: Backend) {
 	kio::clock::host_time(); // real relays on real sockets
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = certificate(dir.path());
 
@@ -180,7 +180,7 @@ async fn takes_over(from: Backend, to: Backend) {
 		.await
 		.unwrap()
 		.with_signals(false);
-	let addr = old.addr().unwrap();
+	let addr = old.quic_addr().unwrap();
 	let tcp = old.tcp_addr().unwrap();
 	let http = old.web_addrs().http.unwrap();
 	let internal = old.internal().addr().unwrap();
@@ -200,7 +200,7 @@ async fn takes_over(from: Backend, to: Backend) {
 		.await
 		.unwrap()
 		.with_signals(false);
-	assert_eq!(new.addr(), Some(addr));
+	assert_eq!(new.quic_addr(), Some(addr));
 	assert_eq!(new.tcp_addr(), Some(tcp));
 	assert_eq!(new.web_addrs().http, Some(http));
 	assert_eq!(new.internal().addr(), Some(internal));
@@ -258,7 +258,7 @@ async fn takes_over(from: Backend, to: Backend) {
 #[tokio::test]
 async fn the_old_relay_outlives_a_new_one_that_dies() {
 	kio::clock::host_time(); // real relays on real sockets
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = certificate(dir.path());
 	// Neither an idle session nor the drain deadline ends a session (see `NEVER`), so
@@ -266,7 +266,7 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 	let config = || config(dir.path(), &cert, &key, Backend::Tokio);
 
 	let old = Relay::load(config()).await.unwrap().with_signals(false);
-	let addr = old.addr().unwrap();
+	let addr = old.quic_addr().unwrap();
 	let tcp = old.tcp_addr().unwrap();
 	let old_stats = old.cluster().stats.clone();
 	let staying = old.shutdown().admission().enter().unwrap();
@@ -298,7 +298,7 @@ async fn the_old_relay_outlives_a_new_one_that_dies() {
 		.await
 		.expect("the old relay refused the next one")
 		.with_signals(false);
-	assert_eq!(next.addr(), Some(addr));
+	assert_eq!(next.quic_addr(), Some(addr));
 	assert_eq!(next.tcp_addr(), Some(tcp));
 	let next_stats = next.cluster().stats.clone();
 	let trigger = next.shutdown_trigger().clone();
@@ -471,7 +471,7 @@ fn relay(dir: &Path, cert: &Path, key: &Path, port: u16, notify: &Path) -> tokio
 #[tokio::test]
 async fn a_killed_relay_s_clients_are_reset_by_the_one_it_replaced() {
 	kio::clock::host_time(); // real relays in real processes
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let dir = tempfile::tempdir().unwrap();
 	let (cert, key) = certificate(dir.path());
 	std::fs::write(dir.path().join("reset.key"), "ab".repeat(32)).unwrap();
