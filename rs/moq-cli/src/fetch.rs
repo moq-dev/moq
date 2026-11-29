@@ -202,11 +202,12 @@ mod tests {
 
 			let data = broadcast.broadcast().create_track("data", timed()).expect("data track");
 			for sequence in 0..3 {
-				let mut group = data
-					.append_group(moq_net::Timestamp::from_millis(sequence).unwrap())
-					.expect("group");
 				let at = moq_net::Timestamp::from_millis(sequence).expect("timestamp");
-				for frame in frames(sequence) {
+				let mut frames = frames(sequence).into_iter();
+				let mut group = data
+					.append_group(at, frames.next().expect("a group has frames"))
+					.expect("group");
+				for frame in frames {
 					group.write_frame(at, frame).expect("frame");
 				}
 				group.finish().expect("close");
@@ -216,11 +217,9 @@ mod tests {
 				.create_track("empty", timed())
 				.expect("empty track");
 			let live = broadcast.broadcast().create_track("live", timed()).expect("live track");
-			let mut open = live
-				.append_group(moq_net::Timestamp::from_millis(0).unwrap())
+			let open = live
+				.append_group(moq_net::Timestamp::ZERO, b"first".as_ref())
 				.expect("open group");
-			open.write_frame(moq_net::Timestamp::ZERO, b"first".as_ref())
-				.expect("frame");
 
 			Self {
 				origin,
@@ -247,8 +246,9 @@ mod tests {
 
 	/// A running relay with a publisher attached, and the flags that reach it.
 	struct NetworkFixture {
-		/// `--connect` and the TLS pin for the relay's generated certificate.
-		connect: [String; 4],
+		/// `--connect`, the TLS pin for the relay's generated certificate, and moq-lite-07,
+		/// since a moq-lite-05/06 copy refuses a group asked by key.
+		connect: [String; 6],
 		/// The relay's HTTP listener, for comparing against `/fetch`.
 		http: std::net::SocketAddr,
 		/// Kept so the published broadcast, its tracks, and the open group stay live.
@@ -271,12 +271,9 @@ mod tests {
 				.route(".hidden", moq_net::origin::RouteOptions::default())
 				.expect("hidden broadcast");
 			let secret = hidden.broadcast().create_track("data", timed()).expect("hidden track");
-			let mut group = secret
-				.append_group(moq_net::Timestamp::from_millis(0).unwrap())
+			let group = secret
+				.append_group(moq_net::Timestamp::ZERO, b"secret".as_ref())
 				.expect("group");
-			group
-				.write_frame(moq_net::Timestamp::ZERO, b"secret".as_ref())
-				.expect("frame");
 			group.finish().expect("close");
 
 			let ready = fixture.relay.ready();
@@ -288,6 +285,8 @@ mod tests {
 				fixture.url.to_string(),
 				"--connect-tls-fingerprint".to_string(),
 				fixture.fingerprint.clone(),
+				"--connect-version".to_string(),
+				"moq-lite-07-wip".to_string(),
 			];
 
 			let publisher = Fixture::new().await;

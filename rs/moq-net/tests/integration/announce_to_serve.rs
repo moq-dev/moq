@@ -12,7 +12,6 @@
 
 use crate::support;
 use support::AppendNext;
-use support::AtStart;
 
 use std::time::Duration;
 
@@ -116,8 +115,7 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
 }
 
 fn write_group(track: &moq_net::track::Producer, payload: &'static str) {
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload.as_bytes()).unwrap();
+	let group = track.append_next(payload.as_bytes()).unwrap();
 	group.finish().unwrap();
 }
 
@@ -225,7 +223,7 @@ async fn local_consumer_sees_only_announced_broadcasts() {
 
 #[kio::test]
 async fn remote_lite_consumer_sees_what_a_local_one_does() {
-	assert_eq!(lifecycle(Observer::Remote("moq-lite-05")).await, EXPECTED);
+	assert_eq!(lifecycle(Observer::Remote("moq-lite-07-wip")).await, EXPECTED);
 }
 
 #[kio::test]

@@ -17,7 +17,6 @@ use support::harness::{MockConnectOptions, MockPair, connect_mock};
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 const VERSIONS: &[&str] = &[
-	"moq-lite-05",
 	"moq-lite-07-wip",
 	"moq-transport-18",
 	"moq-transport-22",
@@ -153,8 +152,7 @@ async fn first_fetch(version: &str, relays: u64, rtt: Duration) -> Duration {
 		.unwrap();
 	let track = broadcast.broadcast().create_track("video", timed()).unwrap();
 	broadcast.announce().unwrap();
-	let mut group = track.append_next().unwrap();
-	group.write_frame(group.at_start(), b"frame".as_ref()).unwrap();
+	let group = track.append_next(b"frame".as_ref()).unwrap();
 	group.finish().unwrap();
 
 	let mut links = Vec::new();
