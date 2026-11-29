@@ -232,11 +232,11 @@ jobs:
     runs-on: ubuntu-latest
     # The maven-moq-dev write key lives beside the signing key.
     environment: publish
-    # Every maven.moq.dev writer shares one concurrency group, so no two rewrite a
+    # Every maven.moq.dev writer shares one queue, so no two rewrite a
     # maven-metadata.xml at once and drop each other's version.
     concurrency:
       group: maven-moq-dev
-      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

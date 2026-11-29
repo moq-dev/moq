@@ -267,8 +267,9 @@ jobs:
           if-no-files-found: ignore
 
   # Every tag-driven release workflow, run against main with publishing skipped:
-  # the workflows gate their publish jobs on `github.ref_type == 'tag'`, and no
-  # secrets are passed, so a dry-run cannot publish even by accident.
+  # the workflows gate their publish jobs on `github.ref_type == 'tag'` (Kotlin's
+  # on Release FFI's own push event), and no secrets are passed, so a dry-run
+  # cannot publish even by accident.
   #
   # A caller has to grant every permission a nested job declares, skipped or
   # not, so these carry the release-time grants. Nothing that runs here uses
