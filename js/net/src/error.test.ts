@@ -262,6 +262,7 @@ test("stream codes match the draft's Stream Error Codes table", () => {
 		GoingAway: 0x4,
 		TooFarBehind: 0x5,
 		MalformedTrack: 0x12,
+		NotSupported: 0x30,
 		ControlTimeout: 0x31,
 		GroupTooLarge: 0x32,
 		NotFound: 0x33,
@@ -289,6 +290,7 @@ test("the code tables keep their registry ranges", () => {
 	// The stream table adds moq-lite's own 48-63 assignments. 32-47 is reserved and
 	// carries nothing, so no code sits there.
 	const assignedLite: StreamCode[] = [
+		StreamCode.NotSupported,
 		StreamCode.ControlTimeout,
 		StreamCode.GroupTooLarge,
 		StreamCode.NotFound,

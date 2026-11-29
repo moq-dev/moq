@@ -13,7 +13,7 @@ emulation is deleted, likely including the lite-06 branches of `Anchors`, `start
 
 Live subscriptions over lite-05/06 copies and everything over lite-07 copies
 keep working unchanged. Re-keyed lite-05/06 copies already refuse by-key
-history as Live Only ([Key groups by frame 0](/quest/m2/group-frame-timestamps.md));
+history as Live Only ([Key groups by frame 0](https://github.com/moq-dev/moq/pull/9848));
 this quest adds time-addressed requests to that refusal.
 
 ## Plan
@@ -28,7 +28,7 @@ Decided 2026-11-29 (maintainer, `/quest-plan` on legacy lite support):
   ([moq-dev/moq#9537](https://github.com/moq-dev/moq/pull/9537),
   [moq-dev/moq#8563](https://github.com/moq-dev/moq/pull/8563),
   [moq-dev/moq#9266](https://github.com/moq-dev/moq/pull/9266)). This matches
-  the Live Only rule [Key groups by frame 0](/quest/m2/group-frame-timestamps.md)
+  the Live Only rule [Key groups by frame 0](https://github.com/moq-dev/moq/pull/9848)
   applies to re-keyed legacy copies; reuse its `NOT_SUPPORTED` and Live Only
   plumbing rather than adding a second refusal path.
 - ✅ m2, before the cut (rejected: m3). Once lite-07 is the default, landing
@@ -46,4 +46,3 @@ fails with `NOT_SUPPORTED`. Wire: none.
 ## Required
 
 - [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - makes lite-07 the default, so only released peers still speak lite-06
-- [Key groups by frame 0](/quest/m2/group-frame-timestamps.md) - adds the request-scoped `NOT_SUPPORTED` (0x30) stream error in the draft, Rust and JS ([moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848)), and the Live Only refusal this reuses

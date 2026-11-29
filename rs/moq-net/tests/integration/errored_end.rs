@@ -76,12 +76,7 @@ fn history() -> Vec<(u64, Vec<Vec<u8>>)> {
 /// also beat its TRACK_INFO, so they park on it and the end lands as the accept unparks them.
 #[kio::test]
 async fn an_errored_end_keeps_its_history_across_a_hop() {
-	for (name, subscribe_first) in [
-		("moq-lite-06", false),
-		("moq-lite-06", true),
-		("moq-lite-07-wip", false),
-		("moq-lite-07-wip", true),
-	] {
+	for (name, subscribe_first) in [("moq-lite-07-wip", false), ("moq-lite-07-wip", true)] {
 		let label = format!("{name} subscribe_first={subscribe_first}");
 		let version: Version = name.parse().unwrap();
 		let publisher = produce_origin(1);
@@ -94,9 +89,9 @@ async fn an_errored_end_keeps_its_history_across_a_hop() {
 		let track = broadcast.broadcast().create_track("video", info).unwrap();
 		broadcast.announce().unwrap();
 		for _ in 0..GROUPS {
-			let mut group = track.append_next().unwrap();
-			for frame in FRAMES {
-				group.write_frame(group.at_start(), frame).unwrap();
+			let mut group = track.append_next(FRAMES[0]).unwrap();
+			for frame in &FRAMES[1..] {
+				group.write_frame(group.at_start(), *frame).unwrap();
 			}
 			group.finish().unwrap();
 		}

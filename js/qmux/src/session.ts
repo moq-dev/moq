@@ -1691,7 +1691,6 @@ export class Session implements WebTransport {
 	#maxStreamPayload(id: Stream.Id, offset: bigint): bigint {
 		const peerMax = Frame.maxStreamPayload(this.#version, this.#sendFrameBudget(), id, offset);
 		const compatibilityMax = BigInt(Frame.MAX_FRAME_PAYLOAD);
-		// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 		const max = peerMax < compatibilityMax ? peerMax : compatibilityMax;
 		// Unreachable with a conforming peer: max_record_size is validated against
 		// the draft-01 minimum on arrival. Guard anyway - a zero budget would make
@@ -1739,7 +1738,6 @@ export class Session implements WebTransport {
 			// apply the compatibility ceiling for released receivers.
 			const start = send.offset;
 			const payloadMax = this.#maxStreamPayload(id, start);
-			// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 			const chunkMax = payloadMax < remaining ? payloadMax : remaining;
 
 			const sendable = Number(await send.claim(chunkMax, this.#connCredit, signal));
