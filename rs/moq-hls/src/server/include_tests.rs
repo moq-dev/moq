@@ -122,7 +122,7 @@ async fn an_include_does_not_hide_the_parents_first_variants() {
 	let child_url = crate::export::token(&child);
 	let parent = publish(&origin, "room/live", &root, &parent_catalog());
 	let _include = publish(&origin, "room/ladder", &child, &catalog());
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let at = crate::export::Include {
 		id: "rung/a".into(),
@@ -157,7 +157,7 @@ async fn an_idle_predecessor_does_not_strand_a_requested_reconfigure() {
 	let mut value = catalog();
 	let mut include = publish(&origin, "room/ladder", &child, &value);
 	frames(&include.video, 0);
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", true).await;
 	let uri = format!("/room/live/@{root_url}/include/rung%2Fa/video/same/@{child_url}/media.m3u8");
 	assert_eq!(request(&server, &uri).await.0, StatusCode::OK);
@@ -201,7 +201,7 @@ async fn a_finished_parent_catalog_keeps_its_includes() {
 	frames(&parent.video, 0);
 	frames(&parent.audio, 0);
 	let _include = publish(&origin, "room/ladder", &child, &catalog());
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	let listed = format!("include/rung%2Fa/video/same/@{child_url}");
 	master(&server, &listed, true).await;
 	// A clean end freezes the final catalog, entries included.
@@ -226,7 +226,7 @@ async fn a_failed_parent_catalog_stops_its_includes() {
 	frames(&video, 0);
 	frames(&audio, 0);
 	let include = publish(&origin, "room/ladder", &child, &catalog());
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", true).await;
 	let uri = format!("/room/live/@{root_url}/include/rung%2Fa/video/same/@{child_url}/media.m3u8");
 	parent_catalog_track.abort(moq_net::Error::Cancel).unwrap();
@@ -259,7 +259,7 @@ async fn idle_release_waits_out_the_playlist_window() {
 	frames(&parent.video, 0);
 	let include = publish(&origin, "room/ladder", &child, &catalog());
 	frames(&include.video, 0);
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", true).await;
 	let uri = format!("/room/live/@{root_url}/include/rung%2Fa/video/same/@{child_url}/media.m3u8");
 	assert_eq!(request(&server, &uri).await.0, StatusCode::OK);
@@ -286,7 +286,7 @@ async fn idle_release_keeps_an_ended_playlists_inherited_segments() {
 	let mut value = catalog();
 	let mut include = publish(&origin, "room/ladder", &child, &value);
 	frames(&include.video, 0);
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", true).await;
 	let uri = format!("/room/live/@{root_url}/include/rung%2Fa/video/same/@{child_url}/media.m3u8");
 	assert_eq!(request(&server, &uri).await.0, StatusCode::OK);
@@ -363,7 +363,7 @@ async fn an_include_rendition_whose_broadcast_failed_is_not_listed() {
 	value.audio.renditions.clear();
 	value.video.renditions.get_mut("same").unwrap().broadcast = Some(moq_net::path::Relative::new("./other").unwrap());
 	let _include = publish(&origin, "room/ladder", &child, &value);
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	master(&server, &format!("@{root_url}/video/same"), true).await;
 	// Not a denial, but its media still can't be read.
 	kio::clock::timeout(Duration::from_secs(5), other.requested())
@@ -387,7 +387,7 @@ async fn an_include_answers_the_master_when_no_own_rendition_is_listable() {
 	value.audio.renditions.get_mut("sound").unwrap().enabled = false;
 	let _parent = publish(&origin, "room/live", &root, &value);
 	let _include = publish(&origin, "room/ladder", &child, &catalog());
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	let broadcaster = server.broadcaster("room/live").await.unwrap();
 	let at = crate::export::Include {
 		id: "rung/a".into(),
@@ -429,7 +429,7 @@ async fn an_include_rendition_is_listed_once_its_broadcast_resolves() {
 	value.audio.renditions.clear();
 	value.video.renditions.get_mut("same").unwrap().broadcast = Some(moq_net::path::Relative::new("./other").unwrap());
 	let _include = publish(&origin, "room/ladder", &child, &value);
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	let listed = master(&server, &format!("@{root_url}/video/same"), true).await;
 	assert!(
 		!listed.contains("include/"),
@@ -457,7 +457,7 @@ async fn listing_is_catalog_only_and_requests_own_the_lazy_media_lifetime() {
 	let mut child_catalog = catalog();
 	child_catalog.audio.renditions.get_mut("sound").unwrap().track = Some("audio".into());
 	let include = publish(&origin, "room/ladder", &child, &child_catalog);
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	let prefix = format!("@{root_url}/include/rung%2Fa");
 	let listed = master(&server, &prefix, true).await;
 	assert!(listed.contains(&format!("@{root_url}/video/same/media.m3u8?jwt=viewer")));
@@ -536,7 +536,7 @@ async fn a_late_identity_replaces_an_include_entry() {
 	let parent = publish(&origin, "room/live", &root, &parent_catalog());
 	frames(&parent.video, 0);
 	frames(&parent.audio, 0);
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", false).await;
 	let old = publish(&origin, "room/ladder", &first, &catalog());
 	let old_uri = format!("include/rung%2Fa/video/same/@{first_url}");
@@ -569,10 +569,10 @@ async fn includes_take_the_roots_grid_and_denied_ones_are_not_advertised() {
 	let mut value = catalog();
 	value.sync.interval = Some(Duration::from_secs(1));
 	let include = publish(&origin, "room/ladder", &child, &value);
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	master(&server, "include/", true).await;
 	let prefixes = moq_net::Prefixes::from("room/live".parse::<moq_net::Prefix>().unwrap());
-	let denied = Server::new(origin.consume().scope("", &prefixes).unwrap(), Default::default()).unwrap();
+	let denied = Server::new(origin.consume().scope("", &prefixes).unwrap(), Default::default());
 	master(&denied, "include/", false).await;
 	for resource in ["media.m3u8", "init.abcd.mp4", "seg/abcd.0.m4s"] {
 		assert_eq!(
@@ -616,7 +616,7 @@ async fn a_refused_include_is_listed_once_announced() {
 	let claim = origin
 		.claim("room/ladder", moq_net::origin::RouteOptions::default())
 		.unwrap();
-	let server = Server::new(origin.consume(), Default::default()).unwrap();
+	let server = Server::new(origin.consume(), Default::default());
 	let refuse = async {
 		let request = kio::clock::timeout(Duration::from_secs(5), claim.requested())
 			.await

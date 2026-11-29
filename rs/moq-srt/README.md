@@ -35,7 +35,7 @@ before the publisher does. A multi-program feed is refused unless
 `live/cam0/1`, `live/cam0/2`, and so on.
 
 ```rust
-let mut server = moq_srt::Server::bind("0.0.0.0:9000".parse()?, None).await?;
+let mut server = moq_srt::Server::bind("0.0.0.0:9000".parse()?, moq_srt::Config::default()).await?;
 while let Some(request) = server.accept().await {
     // Inspect `request.resource()` / `request.stream_id()` (treat the stream id
     // as a token if you like), verify it, and pick the broadcast path.

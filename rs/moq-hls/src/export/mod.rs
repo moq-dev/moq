@@ -167,11 +167,11 @@ impl Drop for Guard {
 impl Broadcaster {
 	/// Start tracking the own renditions of `source`'s catalog broadcast, once the returned
 	/// [`Driver`] runs.
-	pub fn new(source: moq_mux::Source, config: Config) -> crate::Result<(Self, Driver)> {
-		Ok(Self::start(source, config, None))
+	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
+		Self::start(source, config, None)
 	}
 
-	/// [`new`](Self::new) for a caller that already checked the CPU.
+	/// [`new`](Self::new), reading includes from `origin` when given.
 	pub(crate) fn start(
 		source: moq_mux::Source,
 		config: Config,
@@ -211,7 +211,7 @@ impl Broadcaster {
 	/// [`new`](Self::new), with its driver spawned on the ambient runtime.
 	#[cfg(test)]
 	pub(crate) fn spawned(source: moq_mux::Source, config: Config) -> Self {
-		let (broadcaster, driver) = Self::new(source, config).unwrap();
+		let (broadcaster, driver) = Self::new(source, config);
 		tokio::spawn(driver.run());
 		broadcaster
 	}
@@ -2029,8 +2029,7 @@ mod tests {
 		settle().await;
 		let (_catalog, mut media) = publish_vp8(&mut broadcast.broadcast().clone(), video_config());
 
-		let (broadcaster, driver) =
-			Broadcaster::new(crate::resolved(&origin, "live").await, Config::default()).unwrap();
+		let (broadcaster, driver) = Broadcaster::new(crate::resolved(&origin, "live").await, Config::default());
 		let driving = tokio::spawn(driver.run());
 		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
 		let old = broadcaster.rendition(Kind::Video, "video0").expect("rendition");
@@ -3039,8 +3038,7 @@ mod tests {
 		media.write(frame(2_000_000, true)).unwrap();
 		media.write(frame(3_000_000, false)).unwrap();
 
-		let (broadcaster, driver) =
-			Broadcaster::new(crate::resolved(&origin, "live").await, Config::default()).unwrap();
+		let (broadcaster, driver) = Broadcaster::new(crate::resolved(&origin, "live").await, Config::default());
 		let driving = tokio::spawn(driver.run());
 		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
 		let rendition = broadcaster

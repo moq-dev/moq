@@ -69,7 +69,7 @@ const MAX_INIT_BYTES: usize = 4 * 1024 * 1024;
 const FILE_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Configuration for the HLS import loop.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Config {
 	/// The master or media playlist URL to import. Local files use a `file://` URL.

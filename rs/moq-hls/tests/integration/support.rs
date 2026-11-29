@@ -72,7 +72,7 @@ impl Pair {
 
 	/// An HLS server exporting everything the subscriber receives.
 	pub fn server(&self) -> Server {
-		Server::new(self.subscriber.consume(), Default::default()).unwrap()
+		Server::new(self.subscriber.consume(), Default::default())
 	}
 
 	/// Drop the publisher's session, as a publisher that lost its connection would.

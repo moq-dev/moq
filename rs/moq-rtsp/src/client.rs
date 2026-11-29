@@ -31,13 +31,10 @@ const MAX_BACKWARD: std::time::Duration = std::time::Duration::from_secs(1);
 /// lands anywhere in a 32-bit range, hours away.
 const MAX_FORWARD: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long a request may go unanswered, or the session without a frame, before it counts as
-/// stuck. retina's keepalives only prove the server answers, not that the camera sends media.
+/// The default [`Config::timeout`].
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long every video stream may go without a keyframe after PLAY. One that never sends any
-/// would withhold the catalog while the session's other streams keep [`TIMEOUT`] from firing.
-/// Generous, since a camera's "smart" codec can stretch the keyframe interval well past 10s.
+/// The default [`Config::keyframe_timeout`].
 const KEYFRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long after its first frame a session waits for every stream's RTCP sender report: RFC 3550's
@@ -79,6 +76,31 @@ pub enum End {
 	Jumped,
 }
 
+/// How a [`Client`] decides a session is stuck.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Config {
+	/// How long a request may go unanswered, or the session without a frame, before it
+	/// counts as stuck. retina's keepalives only prove the server answers, not that the
+	/// camera sends media. 10 s by default.
+	pub timeout: std::time::Duration,
+
+	/// How long every video stream may go without a keyframe after PLAY. One that never
+	/// sends any would withhold the catalog while the session's other streams keep
+	/// [`timeout`](Self::timeout) from firing. 30 s by default: generous, since a camera's
+	/// "smart" codec can stretch the keyframe interval well past 10 s.
+	pub keyframe_timeout: std::time::Duration,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			timeout: TIMEOUT,
+			keyframe_timeout: KEYFRAME_TIMEOUT,
+		}
+	}
+}
+
 /// An RTSP source to pull, such as an IP camera's stream URL.
 ///
 /// Credentials ride the URL's userinfo, as every RTSP tool takes them
@@ -88,8 +110,10 @@ pub struct Client {
 	/// The URL without its userinfo.
 	url: Url,
 	creds: Option<Credentials>,
-	/// [`TIMEOUT`], lengthened by tests so only [`KEYFRAME_TIMEOUT`] fires.
+	/// [`Config::timeout`].
 	timeout: std::time::Duration,
+	/// [`Config::keyframe_timeout`].
+	keyframe_timeout: std::time::Duration,
 	/// [`MAX_FORWARD`], shortened by tests.
 	max_forward: std::time::Duration,
 	/// [`REPORT_INTERVAL`], shortened by tests.
@@ -97,8 +121,12 @@ pub struct Client {
 }
 
 impl Client {
-	/// Pull from `url`, taking any credentials out of its userinfo.
-	pub fn new(mut url: Url) -> Result<Self> {
+	/// Pull from `url`, taking any credentials out of its userinfo, as `config` says.
+	pub fn new(mut url: Url, config: Config) -> Result<Self> {
+		let Config {
+			timeout,
+			keyframe_timeout,
+		} = config;
 		if url.scheme() != "rtsp" {
 			return Err(Error::InvalidUrl(format!(
 				"expected the rtsp scheme, got {}",
@@ -131,7 +159,8 @@ impl Client {
 		Ok(Self {
 			url,
 			creds,
-			timeout: TIMEOUT,
+			timeout,
+			keyframe_timeout,
 			max_forward: MAX_FORWARD,
 			report_wait: REPORT_INTERVAL,
 		})
@@ -304,8 +333,8 @@ impl Client {
 				if ingest.push(item, session.streams())?.is_some() {
 					break End::Jumped;
 				}
-				if ingest.awaiting_keyframe(playing, KEYFRAME_TIMEOUT) {
-					return Err(Error::Stalled(KEYFRAME_TIMEOUT));
+				if ingest.awaiting_keyframe(playing, self.keyframe_timeout) {
+					return Err(Error::Stalled(self.keyframe_timeout));
 				}
 			};
 			if end == End::Jumped {
@@ -1014,7 +1043,7 @@ mod tests {
 
 	/// A client whose session is placed on its first frame, unless a test waits for sender reports.
 	fn client(url: Url) -> Client {
-		Client::new(url).unwrap().waiting(Duration::ZERO)
+		Client::new(url, Config::default()).unwrap().waiting(Duration::ZERO)
 	}
 
 	impl Client {
@@ -2431,7 +2460,7 @@ mod tests {
 	#[test]
 	fn only_rtsp_urls_are_accepted() {
 		assert!(matches!(
-			Client::new("http://camera/stream".parse().unwrap()),
+			Client::new("http://camera/stream".parse().unwrap(), Config::default()),
 			Err(Error::InvalidUrl(_))
 		));
 	}

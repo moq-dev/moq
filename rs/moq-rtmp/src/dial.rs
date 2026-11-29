@@ -227,9 +227,9 @@ impl Client<Conn> {
 						.connect(name, stream)
 						.await
 						.map_err(|e| anyhow::anyhow!("rtmps tls handshake: {e}"))?;
-					Conn::Tls(Box::new(tls.into()))
+					Conn(crate::server::Transport::Tls(Box::new(tls.into())))
 				}
-				None => Conn::Plain(stream),
+				None => Conn(crate::server::Transport::Plain(stream)),
 			};
 			Self::with_stream_config(conn, &target.app, target.tc_url).await
 		})
@@ -784,7 +784,7 @@ mod tests {
 		let server = Server::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.unwrap()
-			.with_tls(config);
+			.with_tls(crate::Tls::Optional(config));
 		(server, fingerprint)
 	}
 
@@ -810,7 +810,7 @@ mod tests {
 		});
 
 		let request = tokio::select! {
-			request = server.accept() => request.unwrap(),
+			request = server.accept() => request,
 			result = dial => panic!("dial ended first: {:?}", result.unwrap()),
 		};
 		assert_eq!(
@@ -924,7 +924,7 @@ mod tests {
 		});
 	}
 
-	use crate::server::{Export, Import, Request, Server, accept_stream};
+	use crate::server::{Export, Import, Request, Server};
 
 	/// A broadcast with one AVC keyframe at `live/cam0` and its tracks finished, with the
 	/// importer that keeps them listed and the catalog to finish it with.
@@ -982,7 +982,7 @@ mod tests {
 			let (served, pulled) = (upstream.consume(), downstream.clone());
 			let ingest = downstream.clone();
 			let server = tokio::spawn(async move {
-				match accept_stream(server_io, peer).await.unwrap().unwrap() {
+				match Request::handshake(server_io, peer).await.unwrap().unwrap() {
 					Request::Publish(publish) => publish
 						.accept(Import {
 							publisher: &ingest,
@@ -1050,7 +1050,7 @@ mod tests {
 		for push in [true, false] {
 			let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 			let server = tokio::spawn(async move {
-				match accept_stream(server_io, peer).await.unwrap().unwrap() {
+				match Request::handshake(server_io, peer).await.unwrap().unwrap() {
 					Request::Publish(publish) => publish.reject("no ingest here").await.unwrap(),
 					Request::Play(play) => play.reject("no ingest here").await.unwrap(),
 				}
@@ -1123,7 +1123,7 @@ mod tests {
 		let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 		let ingest = downstream.clone();
 		let server = tokio::spawn(async move {
-			let Some(Request::Publish(publish)) = accept_stream(server_io, "127.0.0.1:1935".parse().unwrap())
+			let Some(Request::Publish(publish)) = Request::handshake(server_io, "127.0.0.1:1935".parse().unwrap())
 				.await
 				.unwrap()
 			else {
@@ -1223,7 +1223,7 @@ mod tests {
 		let addr = server.local_addr().unwrap();
 		let consumer = server_origin.consume();
 		let server_task = tokio::spawn(async move {
-			let request = server.accept().await.expect("a request");
+			let request = server.accept().await;
 			assert_eq!(request.tc_url(), Some(format!("rtmp://{addr}/live").as_str()));
 			let Request::Play(play) = request else {
 				panic!("expected a play request");
