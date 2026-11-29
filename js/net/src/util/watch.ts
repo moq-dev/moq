@@ -9,6 +9,8 @@ export function watchVia<T>(source: Pick<Getter<T>, "peek" | "subscribe">, fn: (
 	let initial = true;
 	// What the first call read, until the flushes already queued by then have run. A batched
 	// source notifies a change made before that read in one of them, repeating what it read.
+	// Comparing by identity is sound here because these sources never change a value in place:
+	// a PROBE estimate is replaced per report, and a give-up or expiry is a fresh Error.
 	let read: { value: T } | undefined;
 	const dispose = source.subscribe((value) => {
 		const first = read;

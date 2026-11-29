@@ -45,29 +45,20 @@ export interface Getter<T> {
 	watch(fn: Subscriber<T>): Dispose;
 }
 
-// Implements {@link Getter.watch} over `peek` and `subscribe`, for a readable that may batch on its own.
+// Implements {@link Getter.watch} over `peek` and `subscribe`. Over a batched source, a change made
+// before the first call is in it and is relayed again by the queued flush: a redundant call is the
+// cheaper failure, as {@link Derived} explains, since telling it apart from a later in-place write
+// takes the source's own batching.
 function watchVia<T>(source: Pick<Getter<T>, "peek" | "subscribe">, fn: Subscriber<T>): Dispose {
 	let initial = true;
-	// What the first call read, until the flushes already queued by then have run. A batched
-	// source notifies a change made before that read in one of them, repeating what it read.
-	let read: { value: T } | undefined;
 	const dispose = source.subscribe((value) => {
-		const first = read;
-		read = undefined;
 		initial = false;
-		if (first && Object.is(first.value, value)) return;
 		fn(value);
 	});
 	queueMicrotask(() => {
 		if (!initial) return;
 		initial = false;
-		const value = source.peek();
-		read = { value };
-		// Queued before `fn` runs, so a write `fn` makes, even an in-place one, is still delivered.
-		queueMicrotask(() => {
-			read = undefined;
-		});
-		fn(value);
+		fn(source.peek());
 	});
 	return () => {
 		initial = false;
