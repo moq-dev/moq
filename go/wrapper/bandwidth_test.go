@@ -17,7 +17,7 @@ func TestReservationUpdateReleasesSubscribedTrack(t *testing.T) {
 	defer cancel()
 	relay := startRelay(t, ctx, "127.0.0.1:0")
 	defer relay.server.Close()
-	client, err := moq.Dial("https://"+relay.addr, moq.ClientConfig{
+	client, err := moq.Dial(ctx, "https://"+relay.addr, moq.ClientConfig{
 		TLS:  moq.ClientTLS{Insecure: true},
 		Once: true,
 	})
@@ -96,7 +96,7 @@ func TestViewersWatchUpdateAndClose(t *testing.T) {
 	defer cancel()
 	relay := startRelay(t, ctx, "127.0.0.1:0")
 	defer relay.server.Close()
-	client, err := moq.Dial("https://"+relay.addr, moq.ClientConfig{
+	client, err := moq.Dial(ctx, "https://"+relay.addr, moq.ClientConfig{
 		TLS:  moq.ClientTLS{Insecure: true},
 		Once: true,
 	})

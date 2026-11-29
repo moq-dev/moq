@@ -210,9 +210,9 @@ class SmokeTest {
         }
     }
 
-    /** Connecting and closing never wait on the dial, and closing releases the session handle. */
+    /** Connecting never waits on the dial, and closing releases the session handle. */
     @Test
-    fun `close releases the session without blocking`() {
+    fun `close releases the session without blocking`() = runTest {
         val moq =
             Moq.connect(
                 "https://localhost:0/test",
@@ -1005,6 +1005,17 @@ class SmokeTest {
                 assertNull(withTimeoutOrNull(10.milliseconds) { server.requests().first() })
                 assertEquals(1, server.certFingerprints().size)
             }
+    }
+
+    @Test
+    fun `closing the server ends its requests flow`() = runTest {
+        val server =
+            Server.listen(
+                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+            )
+        server.close()
+        server.close()
+        assertEquals(emptyList(), server.requests().toList())
     }
 
     @Test

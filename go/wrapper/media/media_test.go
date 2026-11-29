@@ -124,7 +124,7 @@ func TestHoldingCatalogReaderReadsEveryUpdateWithinItsDelay(t *testing.T) {
 		{0, []string{"2"}},
 		{time.Minute, []string{"1", "2"}},
 	} {
-		reader, err := media.NewCatalogConsumer(consumer, tc.delay)
+		reader, err := media.NewCatalogConsumer(ctx, consumer, tc.delay)
 		if err != nil {
 			t.Fatal(err)
 		}

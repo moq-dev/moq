@@ -61,7 +61,7 @@ dart pub add moq        # or: flutter pub add moq
 import 'package:moq/media.dart' as media;
 import 'package:moq/moq.dart';
 
-final moq = Moq.connect('https://relay.example.com');
+final moq = await Moq.connect('https://relay.example.com');
 
 // Subscribe. The stream is live, so listen to it rather than awaiting its end.
 moq
@@ -81,7 +81,7 @@ moq
 // Wait for a publisher at one path. The first call never returns null; call available()
 // again for the next one, or null once the path goes offline.
 final broadcast = (await moq.follow('live/camera').available())!;
-final catalog = media.CatalogConsumer.subscribe(broadcast: broadcast, delay: Duration.zero);
+final catalog = await media.CatalogConsumer.subscribe(broadcast: broadcast, delay: Duration.zero);
 print(await catalog.next());
 ```
 
@@ -119,7 +119,7 @@ await encoder.finish();
 import 'package:moq/video.dart' as video;
 
 final remote = (await moq.follow('live/camera').available())!;
-final renditions = media.CatalogConsumer.subscribe(broadcast: remote, delay: Duration.zero);
+final renditions = await media.CatalogConsumer.subscribe(broadcast: remote, delay: Duration.zero);
 final decoder = await video.Consumer.subscribe(
   broadcast: remote,
   id: 'camera',

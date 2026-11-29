@@ -300,15 +300,17 @@ static void minted_identity(void)
 	snprintf(url, sizeof(url), "https://%s", addr);
 	moq_string_free(addr);
 	result accepting = {0};
+	result connecting = {0};
 	moq_task *accept_task = moq_server_accept(server, on_request, &accepting);
-	moq_session *session = NULL;
-	ok(moq_client_connect(client, url, &session), "lite-06 connect");
+	moq_task *connect_task = moq_client_connect(client, url, on_session, &connecting);
 	moq_request *request = await(&accepting, "lite-06 accept");
 	CHECK(request);
 	result serving = {0};
 	moq_task *serve_task = moq_request_accept(request, NULL, NULL, on_session, &serving);
 	moq_session *served = await(&serving, "lite-06 request accept");
+	moq_session *session = await(&connecting, "lite-06 connect");
 	moq_task_free(accept_task);
+	moq_task_free(connect_task);
 	moq_task_free(serve_task);
 
 	moq_origin_consumer *consumer = moq_session_consume(session);
@@ -453,9 +455,9 @@ int main(void)
 	snprintf(url, sizeof(url), "https://%s", addr);
 	moq_string_free(addr);
 	result accepting = {0};
+	result connecting = {0};
 	moq_task *accept_task = moq_server_accept(server, on_request, &accepting);
-	moq_session *session = NULL;
-	ok(moq_client_connect(client, url, &session), "connect");
+	moq_task *connect_task = moq_client_connect(client, url, on_session, &connecting);
 	moq_request *request = await(&accepting, "accept");
 	CHECK(request);
 	/* The package names itself ahead of moq-ffi, so a server can tell bindings apart. */
@@ -465,7 +467,9 @@ int main(void)
 	result serving = {0};
 	moq_task *serve_task = moq_request_accept(request, NULL, NULL, on_session, &serving);
 	moq_session *served = await(&serving, "request accept");
+	moq_session *session = await(&connecting, "connect");
 	moq_task_free(accept_task);
+	moq_task_free(connect_task);
 	moq_task_free(serve_task);
 
 	/* Subscriber: resolve the announced broadcast and subscribe to its track. */
@@ -514,14 +518,16 @@ int main(void)
 	CHECK(await(&ended, "read_frame at end") == NULL);
 	moq_task_free(task);
 
-	/* A cancelled client refuses to dial. */
+	/* An async error arrives through the callback as a value too. */
 	moq_client *closed = NULL;
 	ok(moq_client_new(&client_config, &closed), "client new");
 	moq_client_cancel(closed);
-	moq_session *never = NULL;
-	moq_error *refused = moq_client_connect(closed, url, &never);
-	CHECK(refused && refused->tag == MOQ_ERROR_CANCELLED && never == NULL);
-	moq_error_free(refused);
+	result refused = {0};
+	task = moq_client_connect(closed, url, on_session, &refused);
+	CHECK(pump(&refused.done, 5000));
+	CHECK(refused.error && refused.error->tag == MOQ_ERROR_CANCELLED);
+	moq_error_free(refused.error);
+	moq_task_free(task);
 	moq_client_free(closed);
 
 	ok(moq_broadcast_producer_close(broadcast), "broadcast close");
@@ -552,8 +558,10 @@ int main(void)
 	retry_config.websocket.enabled.value = false;
 	moq_client *retrying = NULL;
 	ok(moq_client_new(&retry_config, &retrying), "client new");
-	moq_session *redialing = NULL;
-	ok(moq_client_connect(retrying, url, &redialing), "failing connect");
+	result dialing = {0};
+	task = moq_client_connect(retrying, url, on_session, &dialing);
+	moq_session *redialing = await(&dialing, "failing connect");
+	moq_task_free(task);
 	moq_connection_state *state = moq_session_state(redialing);
 	while (state->phase.tag != MOQ_CONNECTION_PHASE_CLOSED) {
 		CHECK(state->phase.tag == MOQ_CONNECTION_PHASE_CONNECTING);

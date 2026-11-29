@@ -55,7 +55,7 @@ func TestSessionAuthReadsTheGrant(t *testing.T) {
 		accepted <- session
 	}()
 
-	client, err := moq.Dial("https://"+server.LocalAddr(), moq.ClientConfig{
+	client, err := moq.Dial(ctx, "https://"+server.LocalAddr(), moq.ClientConfig{
 		TLS:      moq.ClientTLS{Insecure: true},
 		Versions: []string{version},
 		Once:     true,
@@ -128,7 +128,7 @@ func TestSessionCredentialLifecycle(t *testing.T) {
 		accepted <- session
 	}()
 
-	client, err := moq.Dial("https://"+server.LocalAddr(), moq.ClientConfig{
+	client, err := moq.Dial(ctx, "https://"+server.LocalAddr(), moq.ClientConfig{
 		TLS:      moq.ClientTLS{Insecure: true},
 		Versions: []string{version},
 		Once:     true,

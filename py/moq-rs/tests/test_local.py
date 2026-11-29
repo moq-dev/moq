@@ -383,7 +383,7 @@ async def test_catalog_update_on_new_track():
 
     async for announcement in routes(consumer.announced()):
         broadcast_consumer = await consumer.request(announcement.prefix)
-        cat_consumer = moq.media.CatalogConsumer.subscribe(broadcast_consumer)
+        cat_consumer = await moq.media.CatalogConsumer.subscribe(broadcast_consumer)
 
         # First catalog: 1 audio track.
         catalog1 = await anext(cat_consumer)
@@ -410,7 +410,7 @@ async def test_holding_catalog_reader_reads_every_update_within_its_delay():
     consumer = broadcast.consume()
 
     for delay, expected in [(timedelta(0), ["2"]), (timedelta(minutes=1), ["1", "2"])]:
-        async with moq.media.CatalogConsumer.subscribe(consumer, delay=delay) as reader:
+        async with await moq.media.CatalogConsumer.subscribe(consumer, delay=delay) as reader:
             read: list[str] = []
             last = 0
             while not read or read[-1] != "2":
@@ -447,7 +447,7 @@ async def test_announced_broadcast():
     async for announcement in routes(consumer.announced()):
         assert announcement.prefix == "test/broadcast"
         broadcast_consumer = await consumer.request(announcement.prefix)
-        _catalog = moq.media.CatalogConsumer.subscribe(broadcast_consumer)
+        _catalog = await moq.media.CatalogConsumer.subscribe(broadcast_consumer)
         break
 
 
@@ -998,7 +998,7 @@ async def test_dynamic_track_request_can_publish_media():
     broadcast = moq.BroadcastProducer()
     dynamic = broadcast.requests()
     consumer = broadcast.consume()
-    catalog_consumer = moq.media.CatalogConsumer.subscribe(consumer)
+    catalog_consumer = await moq.media.CatalogConsumer.subscribe(consumer)
 
     # TrackProducer.audio with Requested accepts the request (at the media timescale), which is what
     # unblocks TrackConsumer.subscribe, so run the subscribe concurrently until then.

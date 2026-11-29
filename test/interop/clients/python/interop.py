@@ -185,7 +185,7 @@ async def _catalog_with_media(consumer: moq.BroadcastConsumer) -> moq.media.Cata
     # The catalog is a live track. A lazy publisher (e.g. the browser, which only
     # encodes on demand) may announce a rendition in a *later* update, not the first
     # snapshot, so wait for a catalog that has both video and audio.
-    catalog_consumer = moq.media.CatalogConsumer.subscribe(consumer)
+    catalog_consumer = await moq.media.CatalogConsumer.subscribe(consumer)
     async for catalog in catalog_consumer:
         if catalog.video and catalog.audio:
             return catalog
@@ -198,7 +198,7 @@ async def _finish_subscribe(client: moq.Client, broadcast: str, frames: int) -> 
         async with client.follow(broadcast) as following:
             consumer = await following
             assert consumer is not None
-            async with moq.media.CatalogConsumer.subscribe(consumer) as catalogs:
+            async with await moq.media.CatalogConsumer.subscribe(consumer) as catalogs:
                 async for catalog in catalogs:
                     if catalog.video:
                         break

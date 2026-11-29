@@ -38,7 +38,7 @@ Future<Session> accept(Server server) async =>
     (await server.requests().first.timeout(timeout)).accept().timeout(timeout);
 
 /// A one-shot client to [server] that trusts its generated certificate.
-Moq connect(Server server, {List<String>? versions}) => Moq.connect(
+Future<Moq> connect(Server server, {List<String>? versions}) => Moq.connect(
   'https://${server.localAddr}',
   options: ConnectOptions(
     tls: ClientTls(insecure: true),
@@ -46,7 +46,7 @@ Moq connect(Server server, {List<String>? versions}) => Moq.connect(
     versions: versions,
     once: true,
   ),
-);
+).timeout(timeout);
 
 void main() {
   test('datagram-only requests have independent priority demand', () async {
@@ -139,7 +139,7 @@ void main() {
       (Duration.zero, ['2']),
       (const Duration(minutes: 1), ['1', '2']),
     ]) {
-      final reader = moq_media.CatalogConsumer.subscribe(
+      final reader = await moq_media.CatalogConsumer.subscribe(
         broadcast: consumer,
         delay: delay,
       );
@@ -434,7 +434,7 @@ void main() {
     final server = await listen(versions: version);
     final accepted = accept(server);
 
-    final client = connect(server, versions: version);
+    final client = await connect(server, versions: version);
     final serverSession = await accepted;
 
     // Generated records compare by identity, so compare the fields.
@@ -484,7 +484,7 @@ void main() {
       final server = await listen(versions: version);
       final accepted = accept(server);
 
-      final client = connect(server, versions: version);
+      final client = await connect(server, versions: version);
       final serverSession = await accepted;
 
       expect(() => client.credential(''), throwsA(isA<ConfigMoqException>()));
@@ -535,7 +535,7 @@ void main() {
     final accepted = accept(server);
     final route = origin.route(path: 'live', options: RouteOptions());
 
-    final client = connect(server, versions: version);
+    final client = await connect(server, versions: version);
     final serverSession = await accepted;
 
     final announced = client.announced();
@@ -570,8 +570,8 @@ void main() {
 
     final accepted = accept(server);
 
-    final client = Moq.connect(
-      'https://${server.localAddr}',
+    final client = await Moq.connect(
+      'https://$address',
       options: ConnectOptions(
         tls: ClientTls(insecure: true),
         bind: '127.0.0.1:0',
@@ -661,7 +661,7 @@ void main() {
 
     // A one-shot QUIC-only dial with explicit pacing: every knob reaches the
     // FFI client, and QUIC alone still connects.
-    final client = Moq.connect(
+    final client = await Moq.connect(
       'https://${server.localAddr}',
       options: ConnectOptions(
         tls: ClientTls(insecure: true, hostName: 'localhost'),
@@ -714,7 +714,7 @@ void main() {
 
   test('a server without origins isolates its sessions', () async {
     final server = await listen();
-    final alice = connect(server);
+    final alice = await connect(server);
     final aliceRoute = alice.route('alice');
     final aliceSession = await accept(server);
     final aliceListing = aliceSession.consume().announced(
@@ -724,7 +724,7 @@ void main() {
     expect(present.announce.prefix, 'alice');
 
     // A shared origin would list alice first: it sorts first and is already there.
-    final bob = connect(server);
+    final bob = await connect(server);
     final bobRoute = bob.route('bob');
     final bobSession = await accept(server);
     final bobListing = bobSession.consume().announced(config: AnnounceConfig());
@@ -745,7 +745,7 @@ void main() {
 
   test('a negative websocket delay is refused before dialing', () {
     expect(
-      () => Moq.connect(
+      Moq.connect(
         'https://localhost',
         options: const ConnectOptions(
           websocket: WebSocketConfig(delay: Duration(microseconds: -1)),
@@ -757,7 +757,7 @@ void main() {
 
   test('an invalid config fails before dialing', () {
     expect(
-      () => Moq.connect(
+      Moq.connect(
         'https://localhost',
         options: const ConnectOptions(versions: ['moq-lite-99']),
       ),
@@ -1323,7 +1323,7 @@ void main() {
     }
 
     final consumer = broadcast.consume();
-    final catalogs = moq_media.CatalogConsumer.subscribe(
+    final catalogs = await moq_media.CatalogConsumer.subscribe(
       broadcast: consumer,
       delay: Duration.zero,
     );
@@ -1422,7 +1422,7 @@ void main() {
     );
 
     final consumer = broadcast.consume();
-    final catalogs = moq_media.CatalogConsumer.subscribe(
+    final catalogs = await moq_media.CatalogConsumer.subscribe(
       broadcast: consumer,
       delay: Duration.zero,
     );

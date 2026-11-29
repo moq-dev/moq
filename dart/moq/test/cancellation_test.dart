@@ -242,7 +242,7 @@ void main() {
       final accept = server.requests().first.then(
         (request) => request.accept(),
       );
-      final client = Moq.connect(
+      final client = await Moq.connect(
         'https://${server.localAddr}',
         options: ConnectOptions(
           tls: ClientTls(insecure: true, hostName: 'localhost'),

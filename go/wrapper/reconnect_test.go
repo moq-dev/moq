@@ -82,7 +82,7 @@ func (r *relay) restart(t *testing.T, ctx context.Context) *relay {
 func dialWorker(t *testing.T, ctx context.Context, url string) *moq.Client {
 	t.Helper()
 
-	client, err := moq.Dial(url, moq.ClientConfig{
+	client, err := moq.Dial(ctx, url, moq.ClientConfig{
 		TLS: moq.ClientTLS{Insecure: true},
 		Backoff: moq.Backoff{
 			Initial: ptr(50 * time.Millisecond),
@@ -299,7 +299,7 @@ func TestDialWebSocketOptions(t *testing.T) {
 	defer r.server.Close()
 
 	url := "https://" + r.addr
-	client, err := moq.Dial(url, moq.ClientConfig{
+	client, err := moq.Dial(ctx, url, moq.ClientConfig{
 		TLS:       moq.ClientTLS{Insecure: true},
 		WebSocket: moq.WebSocketConfig{Enabled: ptr(false), Delay: ptr(time.Duration(0))},
 	})
@@ -308,7 +308,7 @@ func TestDialWebSocketOptions(t *testing.T) {
 	}
 	_ = client.Close()
 
-	if _, err := moq.Dial(url, moq.ClientConfig{WebSocket: moq.WebSocketConfig{Delay: ptr(-time.Millisecond)}}); err == nil {
+	if _, err := moq.Dial(ctx, url, moq.ClientConfig{WebSocket: moq.WebSocketConfig{Delay: ptr(-time.Millisecond)}}); err == nil {
 		t.Fatal("negative websocket delay dialed")
 	}
 }
@@ -327,7 +327,7 @@ func TestDialConnectionOptions(t *testing.T) {
 	}
 
 	url := "https://" + r.addr
-	client, err := moq.Dial(url, moq.ClientConfig{
+	client, err := moq.Dial(ctx, url, moq.ClientConfig{
 		TLS:             moq.ClientTLS{Insecure: true, HostName: "localhost"},
 		Versions:        moq.Versions(),
 		Timeout:         ptr(5 * time.Second),
@@ -347,7 +347,7 @@ func TestDialConnectionOptions(t *testing.T) {
 	}
 	_ = client.Close()
 
-	if _, err := moq.Dial(url, moq.ClientConfig{QUIC: moq.QUICConfig{IdleTimeout: ptr(-time.Millisecond)}}); err == nil {
+	if _, err := moq.Dial(ctx, url, moq.ClientConfig{QUIC: moq.QUICConfig{IdleTimeout: ptr(-time.Millisecond)}}); err == nil {
 		t.Fatal("negative idle timeout dialed")
 	}
 }
@@ -362,7 +362,7 @@ func TestFirstDialState(t *testing.T) {
 	defer silent.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), reconnectTimeout)
 	defer cancel()
-	client, err := moq.Dial("https://"+silent.LocalAddr().String(), moq.ClientConfig{
+	client, err := moq.Dial(ctx, "https://"+silent.LocalAddr().String(), moq.ClientConfig{
 		Bind:      "127.0.0.1:0",
 		Timeout:   ptr(100 * time.Millisecond),
 		TLS:       moq.ClientTLS{Insecure: true},

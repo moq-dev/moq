@@ -162,9 +162,9 @@ public enum Media {
         public static func subscribe(
             broadcast: BroadcastConsumer,
             delay: TimeInterval = 0
-        ) throws -> CatalogConsumer {
+        ) async throws -> CatalogConsumer {
             try checkDuration(delay, "delay")
-            return CatalogConsumer(try MoqMediaCatalogConsumer.subscribe(broadcast: broadcast.ffi, delay: delay))
+            return CatalogConsumer(try await MoqMediaCatalogConsumer.subscribe(broadcast: broadcast.ffi, delay: delay))
         }
         init(_ ffi: MoqMediaCatalogConsumer) {
             self.ffi = ffi

@@ -136,7 +136,7 @@ internal constructor(
          * origin, so a broadcast announced on this connection is discoverable via its own
          * [announced] (loopback). Wiring either side opts out and isolates the two directions.
          */
-        fun connect(url: String, config: ClientConfig = ClientConfig()): Moq =
+        suspend fun connect(url: String, config: ClientConfig = ClientConfig()): Moq =
             // The session owns its dial and reconnects once started, so the client is released
             // as soon as it hands the session back.
             Client(config.copy(implementation = implementation(config.implementation))).use {

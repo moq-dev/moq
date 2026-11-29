@@ -195,24 +195,25 @@ final class Moq {
 
   Moq._(this.session, this._client);
 
-  /// Start connecting to a relay at [url], returning at once.
+  /// Connect to a relay at [url].
   ///
-  /// The dial runs in the background: watch `session.state()` for its
-  /// progress, and await `session.closed()` for the error a failed first dial
-  /// or a refused credential ends it with. A config the native side cannot use
-  /// throws here.
+  /// Resolves without waiting for the dial, which runs in the background:
+  /// watch `session.state()` for its progress, and await `session.closed()`
+  /// for the error a failed first dial or a refused credential ends it with.
+  /// A config the native side cannot use throws here.
   ///
   /// With neither [ConnectOptions.publish] nor [ConnectOptions.consume]
   /// given, both sides of the session share one origin, so a broadcast
   /// announced here is discoverable through [announced]. Wiring either
   /// side opts out and isolates the two directions.
-  static Moq connect(
+  static Future<Moq> connect(
     String url, {
     ConnectOptions options = const ConnectOptions(),
-  }) {
+  }) async {
     final client = Client(config: options._ffi);
     try {
-      return Moq._(client.connect(url: url), client);
+      final session = await client.connect(url: url);
+      return Moq._(session, client);
     } catch (_) {
       try {
         client.cancel();

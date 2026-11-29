@@ -754,7 +754,8 @@ mod lifecycle_tests {
 					..Default::default()
 				})
 				.unwrap();
-				let connect = crate::ffi::runtime().spawn(async move { client.connect(format!("https://{addr}")) });
+				let connect =
+					crate::ffi::runtime().spawn(async move { client.connect(format!("https://{addr}")).await });
 				let request = pollster::block_on(server.accept()).unwrap().unwrap();
 				let peer = pollster::block_on(request.accept(None, None)).unwrap();
 				let session = pollster::block_on(connect).unwrap().unwrap();

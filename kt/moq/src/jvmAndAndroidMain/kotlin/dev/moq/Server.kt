@@ -1,5 +1,7 @@
 package dev.moq
 
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
@@ -23,6 +25,11 @@ internal constructor(
     /** The bound local address, e.g. `127.0.0.1:4443`. Resolved by [listen]. */
     val localAddr: String,
 ) : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+
+    /** [requests] calls in flight, plus one until [close]; the handle is released at zero. */
+    private val holds = AtomicInteger(1)
+
     /**
      * SHA-256 fingerprints of the configured TLS certificates, hex-encoded.
      *
@@ -39,7 +46,28 @@ internal constructor(
      * The Flow completes when the server stops accepting. Ending the collection leaves the server
      * listening; [close] it to stop accepting.
      */
-    fun requests(): Flow<Request> = pull { server.accept() }
+    fun requests(): Flow<Request> = pull {
+        // Hold the handle across the call, so a close ends the flow rather than releasing the
+        // handle under its next accept.
+        if (!hold()) return@pull null
+        try {
+            server.accept()
+        } finally {
+            release()
+        }
+    }
+
+    private fun hold(): Boolean {
+        while (true) {
+            val n = holds.get()
+            if (n == 0 || closed.get()) return false
+            if (holds.compareAndSet(n, n + 1)) return true
+        }
+    }
+
+    private fun release() {
+        if (holds.decrementAndGet() == 0) server.close()
+    }
 
     /**
      * Accept every session in a loop, holding each one alive in its own coroutine until it closes,
@@ -69,8 +97,9 @@ internal constructor(
      * stay alive until their handles are dropped.
      */
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
         server.cancel()
-        server.close()
+        release()
     }
 
     companion object {

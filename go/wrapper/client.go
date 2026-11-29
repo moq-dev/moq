@@ -263,12 +263,12 @@ type Client struct {
 	closeErr  error
 }
 
-// Dial starts a MoQ connection and returns without waiting for its first native dial to
-// succeed; Close stops it. Until the peer has accepted a session's credential or drained a session with a GOAWAY
+// Dial starts a MoQ connection and returns without waiting for its first native dial to succeed. Cancel ctx
+// to abort an in-flight connect. Until the peer has accepted a session's credential or drained a session with a GOAWAY
 // (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed
 // dial or a closed session, such as a refused credential, closes the session with its error (see Session.Closed)
 // rather than retrying.
-func Dial(url string, config ClientConfig) (*Client, error) {
+func Dial(ctx context.Context, url string, config ClientConfig) (*Client, error) {
 	native, err := config.ffi()
 	if err != nil {
 		return nil, err
@@ -280,7 +280,9 @@ func Dial(url string, config ClientConfig) (*Client, error) {
 	}
 	c := &Client{inner: inner}
 
-	session, err := inner.Connect(url)
+	session, err := bridge.CallHandle(ctx, inner.Cancel, func(ctx context.Context) (*ffi.MoqSession, error) {
+		return inner.Connect(ctx, url)
+	})
 	if err != nil {
 		inner.Cancel()
 		return nil, err

@@ -414,7 +414,7 @@ impl Client {
 		})
 	}
 
-	fn connect(&self, url: Url) -> Result<Arc<MoqSession>, MoqError> {
+	async fn connect(&self, url: Url) -> Result<Arc<MoqSession>, MoqError> {
 		// Materialize both origin sides so the session can publish/subscribe and the FFI can
 		// always hand back a publish/consume origin.
 		let (publish, subscribe) = crate::origin::resolve_pair(self.publish.as_ref(), self.consume.as_ref());
@@ -577,7 +577,7 @@ mod tests {
 	#[tokio::test]
 	async fn setting_tokens_refuses_an_empty_token() {
 		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
-		let session = client.connect("moqt://localhost:1/".into()).unwrap();
+		let session = client.connect("moqt://localhost:1/".into()).await.unwrap();
 		let tokens = session.tokens().expect("a client session has tokens");
 		tokens.set(vec!["a".into(), "b".into()]).unwrap();
 		assert!(matches!(tokens.set(vec![String::new()]), Err(MoqError::Config { .. })));
@@ -609,8 +609,7 @@ mod tests {
 /// [`cancel`](Self::cancel).
 #[derive(uniffi::Object)]
 pub struct MoqClient {
-	/// `None` once cancelled.
-	client: std::sync::Mutex<Option<Client>>,
+	task: Task<Client>,
 }
 
 #[uniffi::export]
@@ -620,7 +619,7 @@ impl MoqClient {
 	pub fn new(config: MoqClientConfig) -> Result<Arc<Self>, MoqError> {
 		let client = Client::new(config)?;
 		Ok(Arc::new(Self {
-			client: std::sync::Mutex::new(Some(client)),
+			task: Task::new(client),
 		}))
 	}
 
@@ -640,27 +639,18 @@ impl MoqClient {
 	/// Both origin sides are always accessible via [`MoqSession::publish`] and
 	/// [`MoqSession::consume`], without the caller constructing a [`MoqOriginProducer`].
 	///
-	/// Cancel the returned session to stop its dial; cancelling the client fails later calls
-	/// with `Cancelled`.
-	pub fn connect(&self, url: String) -> Result<Arc<MoqSession>, MoqError> {
+	/// Cancel the returned session to stop its dial; cancelling the client stops future calls.
+	pub async fn connect(&self, url: String) -> Result<Arc<MoqSession>, MoqError> {
 		let url = Url::parse(&url)?;
-		let _guard = crate::ffi::enter();
-		let client = self.client.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-		client.as_ref().ok_or(MoqError::Cancelled)?.connect(url)
+		self.task.run(|state| async move { state.connect(url).await }).await
 	}
 
-	/// Fail every later `connect()` call with `Cancelled`.
+	/// Cancel all current and future `connect()` calls.
 	///
 	/// Terminal: the client's configuration and wired origins are released here, not when the
-	/// handle is, so this client can't dial again. Sessions it already started keep running.
+	/// handle is, so this client can't dial again.
 	pub fn cancel(&self) {
-		let _guard = crate::ffi::enter();
-		let client = self
-			.client
-			.lock()
-			.unwrap_or_else(std::sync::PoisonError::into_inner)
-			.take();
-		drop(client);
+		self.task.cancel();
 	}
 }
 

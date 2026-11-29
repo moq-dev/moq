@@ -74,11 +74,11 @@ public final class Client: Sendable {
     /// Until the peer has accepted a session's credential or drained a session with a GOAWAY
     /// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed
     /// session, such as a refused credential, closes the session with its error rather than retrying.
-    public func connect(to url: String) throws -> Session {
-        Session(try ffi.connect(url: url))
+    public func connect(to url: String) async throws -> Session {
+        Session(try await ffi.connect(url: url))
     }
 
-    /// Fail every later `connect()` call with `Cancelled`.
+    /// Cancel all current and future `connect()` calls.
     public func cancel() {
         ffi.cancel()
     }

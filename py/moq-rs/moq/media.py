@@ -444,7 +444,7 @@ class CatalogConsumer(_Stream[Catalog]):
     """
 
     @classmethod
-    def subscribe(cls, broadcast: BroadcastConsumer, *, delay: timedelta = timedelta(0)) -> CatalogConsumer:
+    async def subscribe(cls, broadcast: BroadcastConsumer, *, delay: timedelta = timedelta(0)) -> CatalogConsumer:
         """Subscribe to the broadcast's catalog updates, for a reader playing ``delay`` behind the live edge.
 
         A zero ``delay`` reads only the newest catalog, for a reader that applies each on arrival. A
@@ -452,7 +452,7 @@ class CatalogConsumer(_Stream[Catalog]):
         playout delay instead, and reads in order every update it may still need: one stays
         deliverable until it falls ``delay`` behind the live edge.
         """
-        return cls(MoqMediaCatalogConsumer.subscribe(broadcast._inner, delay))
+        return cls(await MoqMediaCatalogConsumer.subscribe(broadcast._inner, delay))
 
     def __init__(self, inner: MoqMediaCatalogConsumer) -> None:
         self._inner = inner
@@ -468,7 +468,7 @@ class CatalogConsumer(_Stream[Catalog]):
 
 async def catalog(broadcast: BroadcastConsumer) -> Catalog:
     """Read the first catalog snapshot, then release the subscription."""
-    consumer = CatalogConsumer.subscribe(broadcast)
+    consumer = await CatalogConsumer.subscribe(broadcast)
     try:
         return await anext(consumer)
     except StopAsyncIteration:

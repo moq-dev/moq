@@ -302,7 +302,7 @@ async def test_server_request_close():
                 )
             )
             # Network rejection belongs to the immediately returned session.
-            session = client.connect(f"https://{server.local_addr}")
+            session = await asyncio.wait_for(client.connect(f"https://{server.local_addr}"), timeout=5.0)
             with pytest.raises(moq_ffi.MoqError) as closed:  # type: ignore[arg-type]
                 await asyncio.wait_for(session.closed(), timeout=5.0)
             assert moq.is_auth(closed.value)

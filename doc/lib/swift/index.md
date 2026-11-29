@@ -53,7 +53,7 @@ import Moq
 
 // Subscribe. The sequence is live, so run it in its own Task.
 let client = try Client()
-let session = try client.connect(to: "https://relay.example.com")
+let session = try await client.connect(to: "https://relay.example.com")
 
 for try await event in try session.consume.announced(prefix: "live") {
     // A path stays present across publisher restarts: hold follow(path:) to be handed each
@@ -62,7 +62,7 @@ for try await event in try session.consume.announced(prefix: "live") {
     // Prefixes stay origin-relative.
     print(announcement.prefix)
     let broadcast = try await session.consume.request(path: announcement.prefix)
-    for try await catalog in try Media.CatalogConsumer.subscribe(broadcast: broadcast) {
+    for try await catalog in try await Media.CatalogConsumer.subscribe(broadcast: broadcast) {
         print(catalog)
     }
 }

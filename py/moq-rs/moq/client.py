@@ -128,7 +128,7 @@ class Client:
         inner = MoqClient(self._config)
         self._state = inner
         try:
-            session = Session(inner.connect(self._url))
+            session = Session(await inner.connect(self._url))
             # The session always exposes both sides, wired from the origins above or
             # auto-created, so publishing and discovery always have somewhere to go.
             self._state = _Connected(inner, session, session.publish(), session.consume())

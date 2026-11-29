@@ -14,7 +14,7 @@ import (
 func ExampleClient_Announced() {
 	ctx := context.Background()
 
-	client, err := moq.Dial("https://relay.example.com", moq.ClientConfig{})
+	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func ExampleClient_Announced() {
 func ExampleClient_Follow() {
 	ctx := context.Background()
 
-	client, err := moq.Dial("https://relay.example.com", moq.ClientConfig{})
+	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -77,7 +77,9 @@ func ExampleClient_Follow() {
 
 // Publish a media track to a relay.
 func ExampleClient_Route() {
-	client, err := moq.Dial("https://relay.example.com", moq.ClientConfig{})
+	ctx := context.Background()
+
+	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -112,7 +114,7 @@ func ExampleClient_Route() {
 // Connect with pinned TLS material and read a stats snapshot.
 func ExampleClient_Session_stats() {
 	systemRoots := true
-	client, err := moq.Dial("https://relay.example.com", moq.ClientConfig{
+	client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{
 		TLS: moq.ClientTLS{
 			Roots:        []string{"/etc/ssl/custom-ca.pem"},
 			SystemRoots:  &systemRoots,
@@ -199,7 +201,8 @@ func ExampleServer_All() {
 			log.Fatal(err)
 		}
 
-		// Refuse a request that carries no credentials.
+		// Refuse a request with no query, where this server expects its token (`?jwt=`).
+		// A real server verifies the token before accepting.
 		if req.Query() == nil {
 			_ = req.RejectUnauthorized(ctx)
 			continue

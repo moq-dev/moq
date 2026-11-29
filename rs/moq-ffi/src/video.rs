@@ -285,33 +285,46 @@ fn video_encoder_config(
 /// Await each call before the next, and drop the pictures your source produces meanwhile.
 #[derive(uniffi::Object)]
 pub struct MoqVideoEncoder {
-	/// `None` while a call holds the sink, or once a panic released it. Shared with the call
-	/// holding it, which runs on the runtime and hands it back however its caller left.
-	inner: Arc<std::sync::Mutex<Option<moq_video::encode::Sink>>>,
+	/// Shared with the call holding the sink, which runs on the runtime and hands it back
+	/// however its caller left.
+	inner: Arc<std::sync::Mutex<SinkPhase>>,
 	format: PixelFormat,
 	size: moq_video::Size,
 }
 
+/// Where a [`MoqVideoEncoder`]'s sink stands.
+enum SinkPhase {
+	/// Ready for the next call.
+	Idle(moq_video::encode::Sink),
+	/// A call holds the sink.
+	Busy,
+	/// Released by a panic mid-call, so later calls fail rather than reuse it.
+	Closed,
+}
+
 impl MoqVideoEncoder {
-	/// Take the sink for one call, or fail with `Busy` while another holds it.
+	/// Take the sink for one call: `Busy` while another call holds it, `Closed` once a panic
+	/// released it.
 	fn lease(&self) -> Result<SinkLease, MoqError> {
-		let sink = self
-			.inner
-			.lock()
-			.map_err(|_| panic_error())?
-			.take()
-			.ok_or(MoqError::Busy)?;
-		Ok(SinkLease {
-			slot: self.inner.clone(),
-			sink: Some(sink),
-		})
+		let mut phase = self.inner.lock().map_err(|_| panic_error())?;
+		match std::mem::replace(&mut *phase, SinkPhase::Busy) {
+			SinkPhase::Idle(sink) => Ok(SinkLease {
+				slot: self.inner.clone(),
+				sink: Some(sink),
+			}),
+			SinkPhase::Busy => Err(MoqError::Busy),
+			SinkPhase::Closed => {
+				*phase = SinkPhase::Closed;
+				Err(MoqError::Closed)
+			}
+		}
 	}
 }
 
 /// The sink, held by the one call running on a [`MoqVideoEncoder`] and handed back when that
 /// call finishes, even when its caller stopped waiting (see [`codec`]).
 struct SinkLease {
-	slot: Arc<std::sync::Mutex<Option<moq_video::encode::Sink>>>,
+	slot: Arc<std::sync::Mutex<SinkPhase>>,
 	sink: Option<moq_video::encode::Sink>,
 }
 
@@ -331,9 +344,11 @@ impl std::ops::DerefMut for SinkLease {
 
 impl Drop for SinkLease {
 	fn drop(&mut self) {
-		// A sink a panic left mid-call is released, so later calls fail rather than reuse it.
-		let sink = self.sink.take().filter(|_| !std::thread::panicking());
-		*self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = sink;
+		let phase = match self.sink.take() {
+			Some(sink) if !std::thread::panicking() => SinkPhase::Idle(sink),
+			_ => SinkPhase::Closed,
+		};
+		*self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = phase;
 	}
 }
 
@@ -349,7 +364,7 @@ impl MoqVideoEncoder {
 		let size = config.size();
 		let encoder = opening(async move { moq_video::encode::Sink::open(&config).await }).await?;
 		Ok(Arc::new(Self {
-			inner: Arc::new(std::sync::Mutex::new(Some(encoder))),
+			inner: Arc::new(std::sync::Mutex::new(SinkPhase::Idle(encoder))),
 			format: input.format.0,
 			size,
 		}))
@@ -1553,5 +1568,20 @@ mod rung_tests {
 		assert!(matches!(encoder.receive(), Err(MoqError::Busy)));
 		drop(held);
 		encoder.encode(picture()).await.unwrap();
+	}
+
+	/// A call that panics releases the sink for good, so later calls read `Closed`, not a `Busy`
+	/// that would have a caller retry forever.
+	#[tokio::test]
+	async fn encoder_released_by_a_panic_is_closed() {
+		let encoder = MoqVideoEncoder::open(input(), output(500_000)).await.unwrap();
+		let held = encoder.lease().unwrap();
+		std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+			let _held = held;
+			panic!("codec call panicked");
+		}))
+		.unwrap_err();
+		assert!(matches!(encoder.receive(), Err(MoqError::Closed)));
+		assert!(matches!(encoder.encode(picture()).await, Err(MoqError::Closed)));
 	}
 }

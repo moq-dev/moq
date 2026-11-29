@@ -27,7 +27,7 @@ SPM resolves `MoqFFI` (and its prebuilt `MoqFFI.xcframework`, attached to the ma
 import Moq
 
 let client = try Client()
-let session = try client.connect(to: "https://relay.example.com")
+let session = try await client.connect(to: "https://relay.example.com")
 
 // session.publish and session.consume are always populated: by whatever
 // origin you passed as Client(publish:consume:), or by a fresh
@@ -43,7 +43,7 @@ for try await event in announced {
     print("got broadcast \(announcement.prefix)")
 
     let broadcast = try await session.consume.request(path: announcement.prefix)
-    let catalog = try Media.CatalogConsumer.subscribe(broadcast: broadcast)
+    let catalog = try await Media.CatalogConsumer.subscribe(broadcast: broadcast)
     for try await update in catalog {
         print("catalog: \(update)")
     }

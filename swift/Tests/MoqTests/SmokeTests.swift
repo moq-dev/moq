@@ -125,7 +125,7 @@ final class SmokeTests: XCTestCase {
         let client = try Client(tls: ClientTls(roots: [], systemRoots: true, fingerprints: []))
         client.cancel()
         do {
-            _ = try client.connect(to: "https://localhost:0/test")
+            _ = try await client.connect(to: "https://localhost:0/test")
             XCTFail("expected error from cancelled client")
         } catch let error as MoqError {
             XCTAssertTrue(
@@ -145,7 +145,7 @@ final class SmokeTests: XCTestCase {
     func testViewerHoldsWithoutAnEstimate() async throws {
         let client = try Client(bind: "127.0.0.1:0", tls: ClientTls(insecure: true), once: true)
         defer { client.cancel() }
-        let session = try client.connect(to: "https://127.0.0.1:1")
+        let session = try await client.connect(to: "https://127.0.0.1:1")
         defer { session.cancel(code: 0) }
 
         let viewers = session.viewers()
@@ -208,9 +208,10 @@ final class SmokeTests: XCTestCase {
                 _ = try await broadcast.consume().subscribeTrack(name: "events", subscription: subscription)
                 XCTFail("subscribeTrack accepted delay \(bad)")
             } catch MoqError.Config {}
-            assertConfig(
-                { _ = try Media.CatalogConsumer.subscribe(broadcast: broadcast.consume(), delay: bad) },
-                "catalog subscribe delay \(bad)")
+            do {
+                _ = try await Media.CatalogConsumer.subscribe(broadcast: broadcast.consume(), delay: bad)
+                XCTFail("catalog subscribe accepted delay \(bad)")
+            } catch MoqError.Config {}
             do {
                 _ = try await Video.Encoder(
                     input: Video.EncoderInput(
@@ -236,7 +237,7 @@ final class SmokeTests: XCTestCase {
 
         let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true)
         defer { client.cancel() }
-        let session = try client.connect(to: "https://\(addr)")
+        let session = try await client.connect(to: "https://\(addr)")
         guard let request = try await accepted else { return XCTFail("server closed before accept") }
         // The wrapper names itself ahead of moq-ffi, so a server can tell bindings apart.
         XCTAssertTrue(
@@ -283,7 +284,7 @@ final class SmokeTests: XCTestCase {
 
         let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true)
         defer { client.cancel() }
-        let session = try client.connect(to: "https://\(addr)")
+        let session = try await client.connect(to: "https://\(addr)")
         guard let request = try await accepted else { return XCTFail("server closed before accept") }
         let peer = try await request.accept()
 
@@ -342,7 +343,7 @@ final class SmokeTests: XCTestCase {
         let client = try Client(
             bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true, consume: viewer)
         defer { client.cancel() }
-        let session = try client.connect(to: "https://\(addr)")
+        let session = try await client.connect(to: "https://\(addr)")
         guard let request = try await accepted else { return XCTFail("server closed before accept") }
         let peer = try await request.accept()
         defer {
@@ -660,7 +661,7 @@ final class SmokeTests: XCTestCase {
         let consumer = try broadcast.consume()
 
         for (delay, expected) in [(0.0, ["2"]), (60.0, ["1", "2"])] {
-            let reader = try Media.CatalogConsumer.subscribe(broadcast: consumer, delay: delay)
+            let reader = try await Media.CatalogConsumer.subscribe(broadcast: consumer, delay: delay)
             var read: [String] = []
             var last: UInt64 = 0
             while read.last != "2" {
@@ -1160,7 +1161,7 @@ final class SmokeTests: XCTestCase {
         try route.announce()
 
         let consumer = try await origin.consume().request(path: "audio-delay")
-        let catalogs = try Media.CatalogConsumer.subscribe(broadcast: consumer)
+        let catalogs = try await Media.CatalogConsumer.subscribe(broadcast: consumer)
         // XCTUnwrap takes an autoclosure, which can't hold an await.
         let nextCatalog = try await catalogs.next()
         let catalog = try XCTUnwrap(nextCatalog)
@@ -1222,7 +1223,7 @@ final class SmokeTests: XCTestCase {
         }
 
         let consumer = try await origin.consume().request(path: "video-decode-frame")
-        let catalogs = try Media.CatalogConsumer.subscribe(broadcast: consumer)
+        let catalogs = try await Media.CatalogConsumer.subscribe(broadcast: consumer)
         // XCTUnwrap takes an autoclosure, which can't hold an await.
         let nextCatalog = try await catalogs.next()
         let catalog = try XCTUnwrap(nextCatalog)

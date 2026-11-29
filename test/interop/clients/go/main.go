@@ -124,7 +124,7 @@ func dial(ctx context.Context, url string, opts dialOptions, timeout time.Durati
 		enabled := false
 		config.WebSocket.Enabled = &enabled
 	}
-	client, err := moq.Dial(url, config)
+	client, err := moq.Dial(ctx, url, config)
 	if err != nil || !opts.grant {
 		return client, err
 	}
@@ -298,7 +298,7 @@ func publish(ctx context.Context, url, broadcast string, opts dialOptions, timeo
 // encodes on demand) may announce a rendition in a later update rather than the
 // first snapshot, so wait for a catalog that has both video and audio.
 func catalogWithMedia(ctx context.Context, consumer *moq.BroadcastConsumer) (*moqmedia.Catalog, error) {
-	catalogs, err := moqmedia.NewCatalogConsumer(consumer, 0)
+	catalogs, err := moqmedia.NewCatalogConsumer(ctx, consumer, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +334,7 @@ func finishSubscribe(ctx context.Context, client *moq.Client, broadcast string, 
 	if err != nil {
 		return err
 	}
-	catalogs, err := moqmedia.NewCatalogConsumer(consumer, 0)
+	catalogs, err := moqmedia.NewCatalogConsumer(ctx, consumer, 0)
 	if err != nil {
 		return err
 	}

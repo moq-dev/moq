@@ -33,7 +33,7 @@ import (
 
 ctx := context.Background()
 
-client, err := moq.Dial("https://relay.example.com", moq.ClientConfig{})
+client, err := moq.Dial(ctx, "https://relay.example.com", moq.ClientConfig{})
 if err != nil {
 	log.Fatal(err)
 }

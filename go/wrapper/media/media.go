@@ -262,11 +262,11 @@ func NewContainerProducer(broadcast *moq.BroadcastProducer, init ContainerInit) 
 // each on arrival. A reader that holds each update until its media reaches the update's
 // Timestamp passes its playout delay instead, and reads in order every update it may still
 // need: one stays deliverable until it falls delay behind the live edge.
-func NewCatalogConsumer(broadcast *moq.BroadcastConsumer, delay time.Duration) (*CatalogConsumer, error) {
+func NewCatalogConsumer(ctx context.Context, broadcast *moq.BroadcastConsumer, delay time.Duration) (*CatalogConsumer, error) {
 	if err := bridge.NonNegative(&delay, "catalog delay"); err != nil {
 		return nil, err
 	}
-	inner, err := ffi.MoqMediaCatalogConsumerSubscribe(bridge.BroadcastConsumer(broadcast), delay)
+	inner, err := ffi.MoqMediaCatalogConsumerSubscribe(ctx, bridge.BroadcastConsumer(broadcast), delay)
 	if err != nil {
 		return nil, err
 	}
@@ -705,7 +705,7 @@ func (c *CatalogConsumer) Cancel() {
 
 // CatalogSnapshot reads the first catalog snapshot and releases its subscription.
 func CatalogSnapshot(ctx context.Context, broadcast *moq.BroadcastConsumer) (*Catalog, error) {
-	consumer, err := NewCatalogConsumer(broadcast, 0)
+	consumer, err := NewCatalogConsumer(ctx, broadcast, 0)
 	if err != nil {
 		return nil, err
 	}

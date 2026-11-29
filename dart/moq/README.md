@@ -7,7 +7,7 @@ Idiomatic Dart and Flutter bindings for Media over QUIC.
 ```dart
 import 'package:moq/moq.dart';
 
-final connection = Moq.connect('https://relay.example.com');
+final connection = await Moq.connect('https://relay.example.com');
 final announced = connection.announced(
   options: const AnnounceOptions(prefix: 'live'),
 );

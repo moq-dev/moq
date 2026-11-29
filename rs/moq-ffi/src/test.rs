@@ -631,7 +631,9 @@ async fn raw_audio_activity() {
 
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let audio = MoqAudioProducer::new(
 		&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::audio::MoqAudioProducerOptions {
@@ -762,7 +764,9 @@ async fn audio_raw_publish_from_many_threads() {
 	use crate::audio::*;
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let catalogs = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO).unwrap();
+	let catalogs = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
 	let output = MoqAudioEncoderOutput {
 		codec: MoqAudioCodec::opus(),
@@ -907,7 +911,9 @@ async fn raw_audio_decode_delay() {
 
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let audio = MoqAudioProducer::new(
 		&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		crate::audio::MoqAudioProducerOptions {
@@ -1010,7 +1016,9 @@ async fn raw_audio_decode_reports_encoder_ends() {
 
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let catalogs = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO).unwrap();
+	let catalogs = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let audio = MoqAudioProducer::new(
 		&MoqMediaCatalogProducer::new(broadcast.clone()).unwrap(),
 		MoqAudioProducerOptions {
@@ -3605,7 +3613,9 @@ async fn requested_track_dynamic_survives_accept() {
 async fn video_publish_named_track() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
 
 	let init = || video_init(MoqVideoFormat::h264(), h264_init());
 	let hd = MoqMediaTrackProducer::video(
@@ -3656,7 +3666,9 @@ async fn video_publish_named_track() {
 async fn video_rung_sits_below_its_lower_and_disables() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
 
 	let named = |name: &str| MoqMediaTarget::Named {
 		name: Some(name.into()),
@@ -3708,7 +3720,9 @@ async fn stream_rung_is_funded_after_its_lower_and_resumes_at_a_keyframe() {
 	let bandwidth = crate::bandwidth::MoqAllocator::new(moq_net::bandwidth::Allocator::new(estimate.consume()));
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
 
 	let named = |name: &str| MoqMediaTarget::Named {
 		name: Some(name.into()),
@@ -3943,7 +3957,9 @@ async fn dynamic_track_request_can_publish_media() {
 	let broadcast = MoqBroadcastProducer::new().unwrap();
 	let dynamic = broadcast.requests().unwrap();
 	let consumer = broadcast.consume().unwrap();
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
 
 	// Importing onto the request accepts it (at the media timescale), which is what
 	// unblocks the media subscribe, so it runs on a concurrent task until then.
@@ -4031,7 +4047,9 @@ async fn media_track_activity_and_name() {
 	assert_eq!(track_name, "0.opus");
 
 	let broadcast_consumer = broadcast.consume().unwrap();
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
 		.expect("timed out waiting for catalog")
@@ -4065,7 +4083,9 @@ async fn publish_media_aac_populates_description() {
 	.unwrap();
 
 	let consumer = broadcast.consume().unwrap();
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
 		.expect("timed out waiting for catalog")
@@ -4612,7 +4632,9 @@ async fn local_publish_consume_audio() {
 	assert_eq!(announcement.prefix, "live");
 
 	let broadcast_consumer = await_announced(&consumer, &announcement.prefix).await;
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO)
+		.await
+		.unwrap();
 
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
@@ -4678,7 +4700,9 @@ async fn video_publish_consume() {
 	let announcement = next_announced(&announced).await;
 
 	let broadcast_consumer = await_announced(&consumer, &announcement.prefix).await;
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO)
+		.await
+		.unwrap();
 
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
@@ -4800,7 +4824,9 @@ async fn video_raw_publish_consume() {
 	let announcement = next_announced(&announced).await;
 
 	let broadcast_consumer = await_announced(&consumer, &announcement.prefix).await;
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
 		.expect("timed out")
@@ -4911,7 +4937,9 @@ async fn video_decode_frame_ownership() {
 
 	let consumer = origin.consume();
 	let broadcast_consumer = await_announced(&consumer, "video-decode-frame").await;
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
 		.expect("timed out")
@@ -5076,7 +5104,9 @@ async fn video_decode_start() {
 		.start()
 		== 0
 	{}
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
 		.expect("timed out")
@@ -5203,6 +5233,7 @@ async fn video_raw_publish_from_many_threads() {
 		await_announced(&consumer, &announcement.prefix).await.as_ref(),
 		Duration::ZERO,
 	)
+	.await
 	.unwrap();
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
@@ -5344,7 +5375,9 @@ async fn multiple_frames_ordering() {
 	let announcement = next_announced(&announced).await;
 
 	let broadcast_consumer = await_announced(&consumer, &announcement.prefix).await;
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO)
+		.await
+		.unwrap();
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
 		.unwrap()
@@ -5405,7 +5438,9 @@ async fn catalog_update_on_new_track() {
 	let announcement = next_announced(&announced).await;
 
 	let broadcast_consumer = await_announced(&consumer, &announcement.prefix).await;
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&broadcast_consumer, Duration::ZERO)
+		.await
+		.unwrap();
 
 	let catalog1 = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
@@ -5772,6 +5807,7 @@ async fn follow() {
 		await_announced(&consumer, &announcement.prefix).await.as_ref(),
 		Duration::ZERO,
 	)
+	.await
 	.unwrap();
 	// Finish so consumers observe a deliberate end (the canonical end for a
 	// publisher; dropping without finish reads as a failure).
@@ -6407,7 +6443,10 @@ async fn server_client_run_end(version: &str) {
 		..Default::default()
 	})
 	.unwrap();
-	let cs = client.connect(url).expect("connect failed");
+	let cs = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
 		.await
@@ -6452,7 +6491,7 @@ async fn server_client_run_end(version: &str) {
 			.payload,
 		b"still live"
 	);
-	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&bc, Duration::ZERO).unwrap();
+	let catalog_consumer = MoqMediaCatalogConsumer::subscribe(&bc, Duration::ZERO).await.unwrap();
 	let catalog = kio::clock::timeout(TIMEOUT, catalog_consumer.next())
 		.await
 		.expect("timed out waiting for catalog")
@@ -6561,7 +6600,9 @@ async fn server_client_run_end(version: &str) {
 
 /// Subscribe to the first audio rendition in `broadcast`'s catalog.
 async fn subscribe_audio(broadcast: &MoqBroadcastConsumer) -> Arc<MoqMediaTrackConsumer> {
-	let catalogs = MoqMediaCatalogConsumer::subscribe(broadcast, Duration::ZERO).unwrap();
+	let catalogs = MoqMediaCatalogConsumer::subscribe(broadcast, Duration::ZERO)
+		.await
+		.unwrap();
 	let catalog = kio::clock::timeout(TIMEOUT, catalogs.next())
 		.await
 		.expect("timed out waiting for the catalog")
@@ -6639,7 +6680,10 @@ async fn datagram_connection(
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).expect("connect failed");
+	let session = kio::clock::timeout(TIMEOUT, client.connect(format!("https://{addr}")))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 	let server_session = kio::clock::timeout(TIMEOUT, accept).await.unwrap().unwrap();
 	let followed = viewer.consume().follow(path.into(), None).unwrap();
 	let remote = kio::clock::timeout(TIMEOUT, followed.available())
@@ -6771,7 +6815,10 @@ async fn follow_follows_a_minted_replacement() {
 			..Default::default()
 		})
 		.unwrap();
-		client.connect(url.clone()).expect("connect failed")
+		kio::clock::timeout(TIMEOUT, client.connect(url.clone()))
+			.await
+			.expect("connect timed out")
+			.expect("connect failed")
 	};
 
 	let first = connect().await;
@@ -7024,7 +7071,10 @@ async fn a_minted_identity_pins_request_and_follow() {
 		..Default::default()
 	})
 	.unwrap();
-	let _session = client.connect(format!("https://{addr}")).expect("connect failed");
+	let _session = kio::clock::timeout(TIMEOUT, client.connect(format!("https://{addr}")))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 	let _server_session = kio::clock::timeout(TIMEOUT, accept).await.unwrap().unwrap();
 
 	let consumer = viewer.consume();
@@ -7140,7 +7190,10 @@ async fn server_client_roundtrip_auto_origin() {
 		..Default::default()
 	})
 	.unwrap();
-	let cs = client.connect(url).expect("connect failed");
+	let cs = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 
 	let publisher = cs.publish();
 	let consumer = cs.consume();
@@ -7404,7 +7457,10 @@ async fn client_keylog_writes_session_keys() {
 	});
 
 	let client = keylog_client(server.cert_fingerprints().unwrap()).unwrap();
-	let session = client.connect(format!("https://{addr}")).expect("connect failed");
+	let session = kio::clock::timeout(TIMEOUT, client.connect(format!("https://{addr}")))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
 		.await
 		.expect("server accept timed out")
@@ -7476,7 +7532,10 @@ async fn client_connects_with_every_knob_set() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(url).expect("connect failed");
+	let session = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
 		.await
 		.expect("server accept timed out")
@@ -7743,7 +7802,7 @@ async fn server_accept_cancelled_before_free_leaves_the_session() {
 		..Default::default()
 	})
 	.unwrap();
-	let connect = tokio::spawn(async move { client.connect(format!("https://{addr}")) });
+	let connect = tokio::spawn(async move { client.connect(format!("https://{addr}")).await });
 
 	// The wake means the session is ready for the cancelled accept, wherever it now sits.
 	kio::clock::timeout(TIMEOUT, woken.0.notified())
@@ -7839,7 +7898,10 @@ async fn request_double_respond_returns_already_responded() {
 		..Default::default()
 	})
 	.unwrap();
-	let _session = client.connect(url).expect("connect failed");
+	let _session = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
 		.await
@@ -7888,7 +7950,10 @@ async fn request_per_session_publish_override() {
 		..Default::default()
 	})
 	.unwrap();
-	let cs = client.connect(url).expect("connect failed");
+	let cs = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
 		.await
@@ -7946,7 +8011,7 @@ async fn session_state_names_a_failing_first_dial() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).unwrap();
+	let session = client.connect(format!("https://{addr}")).await.unwrap();
 	let state = session.state();
 	assert!(matches!(state.phase, MoqConnectionPhase::Connecting { .. }));
 	assert_eq!(state.connects, 0);
@@ -7998,7 +8063,7 @@ async fn session_state_reports_an_accepted_session() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).unwrap();
+	let session = client.connect(format!("https://{addr}")).await.unwrap();
 	let request = kio::clock::timeout(TIMEOUT, server.accept())
 		.await
 		.unwrap()
@@ -8110,7 +8175,10 @@ async fn client_reconnects_and_resumes_announcements() {
 	})
 	.unwrap();
 
-	let cs = client.connect(url).expect("connect failed");
+	let cs = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 
 	// Observe the first successful connect through the same state as its initial dial.
 	let status = kio::clock::timeout(
@@ -8216,7 +8284,10 @@ async fn one_shot_client_close_surfaces_through_closed() {
 	})
 	.unwrap();
 
-	let cs = client.connect(url).expect("connect failed");
+	let cs = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
 		.await
@@ -8269,8 +8340,11 @@ async fn rejected_session_surfaces_through_closed() {
 	})
 	.unwrap();
 
-	// The rejection lands as the session's terminal close.
-	let cs = client.connect(url).expect("connect failed");
+	// The connect is optimistic, so the rejection lands as the session's terminal close.
+	let cs = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 	let err = kio::clock::timeout(TIMEOUT, cs.closed())
 		.await
 		.expect("closed timed out")
@@ -8291,7 +8365,12 @@ async fn cancel_before_connect_fails_fast() {
 	})
 	.unwrap();
 	client.cancel();
-	let result = client.connect("https://localhost:0/test".into());
+	let result = kio::clock::timeout(
+		Duration::from_secs(5),
+		client.connect("https://localhost:0/test".into()),
+	)
+	.await
+	.expect("connect did not fail fast");
 	let Err(err) = result else {
 		panic!("connect must fail after cancel");
 	};
@@ -8339,7 +8418,10 @@ async fn cancelled_state_wait_does_not_swallow_the_next_transition() {
 	})
 	.unwrap();
 
-	let cs = client.connect(url).expect("connect failed");
+	let cs = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
 		.await
@@ -8650,7 +8732,10 @@ async fn one_shot_peers() -> (Arc<MoqSession>, Arc<MoqSession>, Arc<MoqServer>) 
 		..Default::default()
 	})
 	.unwrap();
-	let client_session = client.connect(url).expect("connect failed");
+	let client_session = kio::clock::timeout(TIMEOUT, client.connect(url))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
 		.await
 		.expect("server accept timed out")
@@ -8706,7 +8791,7 @@ async fn cancelling_a_session_aborts_its_first_dial() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).unwrap();
+	let session = client.connect(format!("https://{addr}")).await.unwrap();
 	let revision = session.state().revision;
 	client.cancel();
 	session.cancel(0);
@@ -8781,7 +8866,7 @@ async fn request_accept_inherits_overrides_and_captures_origins() {
 		})
 		.unwrap();
 		let connecting = client.clone();
-		let connect = tokio::spawn(async move { connecting.connect(format!("https://{addr}")) });
+		let connect = tokio::spawn(async move { connecting.connect(format!("https://{addr}")).await });
 		let request = kio::clock::timeout(TIMEOUT, server.accept())
 			.await
 			.unwrap()
@@ -8859,7 +8944,7 @@ async fn request_accept_cancelled_after_cancel() {
 	.unwrap();
 
 	let connecting = client.clone();
-	let connect = tokio::spawn(async move { connecting.connect(format!("https://{addr}")) });
+	let connect = tokio::spawn(async move { connecting.connect(format!("https://{addr}")).await });
 
 	let request = kio::clock::timeout(TIMEOUT, server.accept())
 		.await
@@ -8953,7 +9038,10 @@ async fn shutdown_cancels_and_drops_cleanly() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).expect("connect failed");
+	let session = kio::clock::timeout(TIMEOUT, client.connect(format!("https://{addr}")))
+		.await
+		.expect("connect timed out")
+		.expect("connect failed");
 	let server_session = kio::clock::timeout(TIMEOUT, accept)
 		.await
 		.expect("accept timed out")
@@ -9290,7 +9378,7 @@ async fn session_pair(version: &str) -> (Arc<MoqServer>, Arc<MoqSession>, Arc<Mo
 		..Default::default()
 	})
 	.unwrap();
-	let connected = client.connect(format!("https://{addr}")).unwrap();
+	let connected = client.connect(format!("https://{addr}")).await.unwrap();
 	(server, connected, accepted.await.unwrap())
 }
 
@@ -9618,7 +9706,10 @@ async fn auth_tokens_join_and_leave_the_union() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("tcp://{addr}")).unwrap();
+	let session = kio::clock::timeout(TIMEOUT, client.connect(format!("tcp://{addr}")))
+		.await
+		.expect("connect timed out")
+		.unwrap();
 	await_grant(&session, grant(&["setup"], &[])).await;
 	// A second consumer watches on its own and starts from the grant it was made with.
 	let watcher = session.grants();
@@ -9701,7 +9792,10 @@ async fn token_client(addr: std::net::SocketAddr, version: &str) -> Arc<MoqSessi
 		..Default::default()
 	})
 	.unwrap();
-	client.connect(format!("tcp://{addr}")).unwrap()
+	kio::clock::timeout(TIMEOUT, client.connect(format!("tcp://{addr}")))
+		.await
+		.expect("connect timed out")
+		.unwrap()
 }
 
 /// The next token the client presented.

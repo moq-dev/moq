@@ -2175,7 +2175,7 @@ func TestMintedIdentityPinsRequestAndFollow(t *testing.T) {
 	go func() { _ = server.Serve(ctx) }()
 	newRoute(t, origin, "live", moq.RouteOptions{})
 
-	client, err := moq.Dial("https://"+server.LocalAddr(), moq.ClientConfig{
+	client, err := moq.Dial(ctx, "https://"+server.LocalAddr(), moq.ClientConfig{
 		TLS:      moq.ClientTLS{Insecure: true},
 		Versions: []string{version},
 		Once:     true,

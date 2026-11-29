@@ -1927,18 +1927,27 @@ impl MoqMediaCatalogConsumer {
 	/// reader that holds each update until its media reaches the update's timestamp passes its
 	/// playout delay instead, and reads in order every update it may still need: one stays
 	/// deliverable until it falls `delay` behind the live edge.
+	///
+	/// Resolves once the publisher confirms the catalog track, so a refused or missing catalog
+	/// fails here rather than on the first `next()`.
 	#[uniffi::constructor]
-	pub fn subscribe(
+	pub async fn subscribe(
 		broadcast: &MoqBroadcastConsumer,
 		delay: std::time::Duration,
 	) -> Result<Arc<MoqMediaCatalogConsumer>, MoqError> {
-		broadcast.driver.check()?;
-		let _guard = crate::ffi::enter();
-		let consumer =
-			hang::catalog::Consumer::new(broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?, delay);
-		Ok(Arc::new(MoqMediaCatalogConsumer {
-			reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
-		}))
+		broadcast
+			.driver
+			.watch(async {
+				let track = broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?;
+				// The consumer subscribes itself, so build it first: the info then resolves on that
+				// subscription instead of costing a round trip of its own.
+				let consumer = hang::catalog::Consumer::new(track.clone(), delay);
+				track.info().await?;
+				Ok(Arc::new(MoqMediaCatalogConsumer {
+					reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
+				}))
+			})
+			.await
 	}
 }
 
@@ -2078,8 +2087,9 @@ mod catalog_tests {
 	async fn catalog_handle_updates_sections() {
 		let broadcast = MoqBroadcastProducer::new().unwrap();
 		let catalog = MoqMediaCatalogProducer::new(broadcast.clone()).unwrap();
-		let consumer =
-			MoqMediaCatalogConsumer::subscribe(&broadcast.consume().unwrap(), std::time::Duration::ZERO).unwrap();
+		let consumer = MoqMediaCatalogConsumer::subscribe(&broadcast.consume().unwrap(), std::time::Duration::ZERO)
+			.await
+			.unwrap();
 		catalog.set_section("app".into(), "{\"value\":42}".into()).unwrap();
 		let snapshot = consumer.next().await.unwrap().unwrap();
 		assert_eq!(snapshot.sections["app"], "{\"value\":42}");
@@ -2088,6 +2098,18 @@ mod catalog_tests {
 		assert!(catalog.set_section("video".into(), "{}".into()).is_err());
 		assert!(catalog.set_section("app".into(), "{".into()).is_err());
 		consumer.cancel();
+	}
+
+	/// A broadcast without a catalog fails the subscribe itself, not its first read.
+	#[tokio::test]
+	async fn subscribe_fails_on_a_missing_catalog() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = MoqBroadcastConsumer::new(broadcast.consume());
+		let subscribe = MoqMediaCatalogConsumer::subscribe(&consumer, std::time::Duration::ZERO);
+		let result = kio::clock::timeout(std::time::Duration::from_secs(5), subscribe)
+			.await
+			.expect("subscribe hung");
+		assert!(matches!(result, Err(MoqError::NotFound)), "{:?}", result.err());
 	}
 
 	/// Updates that arrive together reach a holding reader in order while it may still play them,
@@ -2115,6 +2137,7 @@ mod catalog_tests {
 				&MoqBroadcastConsumer::new(broadcast.consume()),
 				Duration::from_millis(delay),
 			)
+			.await
 			.unwrap();
 			for ms in [1_000, 2_000, 3_000] {
 				let at = moq_net::Timestamp::from_millis(ms).unwrap();
