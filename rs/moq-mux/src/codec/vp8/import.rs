@@ -82,6 +82,7 @@ impl Import {
 		let pts = self.track.timestamp(pts)?;
 		self.track.write(Frame {
 			timestamp: pts,
+			decode: None,
 			payload: frame.into_bytes(),
 			keyframe: header.keyframe,
 			duration: None,
@@ -206,7 +207,7 @@ mod tests {
 
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
+			crate::catalog::hang::Container::loc(crate::container::Kind::Data),
 		);
 		let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 			.await

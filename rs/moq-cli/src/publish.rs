@@ -1648,13 +1648,14 @@ pub(crate) mod tests {
 			.mpegts
 			.tracks
 			.insert(section.name().to_string(), section_track);
-		let mut section_producer = Producer::new(section, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut section_producer = Producer::new(section, Container::legacy(moq_mux::container::Kind::Data));
 		// The export joins each media track at its newest group, bbb's last at about
 		// 1.446 s; stamp the ancillary streams just after it so they clear the keyframe
 		// alignment (anything before the first keyframe is dropped on tune-in).
 		section_producer
 			.write(Frame {
 				timestamp: Timestamp::from_millis(1450).unwrap(),
+				decode: None,
 				duration: None,
 				payload: bytes::Bytes::from_static(CUE),
 				keyframe: true,
@@ -1676,10 +1677,11 @@ pub(crate) mod tests {
 			.mpegts
 			.tracks
 			.insert(pes.name().to_string(), pes_track);
-		let mut pes_producer = Producer::new(pes, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut pes_producer = Producer::new(pes, Container::legacy(moq_mux::container::Kind::Data));
 		pes_producer
 			.write(Frame {
 				timestamp: Timestamp::from_millis(1450).unwrap(),
+				decode: None,
 				duration: None,
 				payload: bytes::Bytes::from_static(PES),
 				keyframe: true,
@@ -1889,12 +1891,13 @@ pub(crate) mod tests {
 			.track(&passthrough.track)
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
 						min: Some(RECORDING_MAX_AGE),
 						max: Some(RECORDING_MAX_AGE),
-					})])
-					.with_order(moq_net::track::Order::Ascending),
+					},
+				)
+				.with_order(moq_net::track::Order::Ascending)]),
 			)
 			.await
 			.unwrap();
@@ -1945,7 +1948,7 @@ pub(crate) mod tests {
 		let second = shifted(24, true);
 		let input = [&lead[..], &second].concat();
 
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"] {
 			let fixture = moq_relay::test_relay().await.unwrap();
 			let ready = fixture.relay.ready();
@@ -2031,8 +2034,8 @@ pub(crate) mod tests {
 				let first = kio::clock::timeout(WAIT, track.recv_group()).await.unwrap().unwrap();
 				(track, first)
 			};
-			// Each group's start and frames, read until the track ends. A read cut off as
-			// stale leaves `None` for that group's frames, and a marker leaves none.
+			// Each group's start and frames, read until the track ends. A group that failed
+			// leaves `None` for its frames, and a marker leaves none.
 			let read = |(mut track, first): (moq_net::track::Subscriber, Option<moq_net::group::Consumer>)| {
 				tokio::spawn(kio::clock::timeout(WAIT, async move {
 					let mut groups = Vec::new();
@@ -2047,12 +2050,11 @@ pub(crate) mod tests {
 									.unwrap()
 									.push(hang::container::Frame::decode(frame.payload).unwrap()),
 								Ok(None) => break,
-								// Cut here, or by the relay.
-								Err(moq_net::Error::Old | moq_net::Error::Stream(moq_net::StreamError::Old)) => {
+								// Cut here, or by the relay: a failed group is a gap the read moves past.
+								Err(_) => {
 									frames = None;
 									break;
 								}
-								Err(err) => panic!("{err}"),
 							}
 						}
 						groups.push((group.start, frames));
@@ -2934,7 +2936,7 @@ pub(crate) mod tests {
 	/// Read the first frame of a verbatim track back as raw bytes.
 	async fn read_frame(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<u8> {
 		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = Consumer::new(track, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut reader = Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), next_frame(&mut reader))
 			.await
 			.expect("verbatim read timed out");

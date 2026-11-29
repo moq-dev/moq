@@ -23,9 +23,11 @@ use crate::refresh::Refresh;
 ///
 /// Cheaply clonable: clones share one underlying track and window, like other MoQ producers.
 ///
-/// [`finish`](Self::finish) or [`abort`](Self::abort) the window: dropping the last clone
-/// unfinished is not supported, and once it published, its readers read
-/// [`moq_net::Error::Dropped`].
+/// [`finish`](Self::finish) or [`abort`](Self::abort) a complete or failed window. Dropping the
+/// last clone unfinished closes the track cleanly while nobody reads it, so an on-demand publisher
+/// drops it once its [`demand`](Self::demand) goes idle. Once it published, a reader still reading
+/// reads [`moq_net::Error::Dropped`] instead of being handed to the track's next producer, which
+/// would number its records afresh (see [`moq_net::track::Producer::abandon`]).
 pub struct Producer<T> {
 	inner: Arc<Mutex<Inner<T>>>,
 	_marker: PhantomData<fn(T)>,
@@ -197,8 +199,8 @@ struct Inner<T> {
 	/// Watches for a joiner wanting a group past the largest written.
 	refresh: Refresh,
 
-	/// The newest timestamp written, which a refresh restates the window at. An edit may carry an
-	/// older timestamp than its group's first frame, and a new group may not start before that one.
+	/// The newest timestamp written, which a refresh restates the window at. A group's timestamps
+	/// never decrease, so a later write may not go below it, nor a new group start before it.
 	/// `None` before the first write.
 	at: Option<moq_net::Timestamp>,
 
@@ -427,18 +429,13 @@ impl Track {
 
 // Records are indexed across the window's groups, and the next producer of this track would
 // number its own from zero, so a reader handed over would take them for records it already has:
-// an unfinished window that published a header ends with `Dropped` instead of being requested
-// again.
+// an unfinished window that published a header is abandoned instead of being requested again,
+// closing cleanly while nobody reads it and ending with `Dropped` for a reader that still does.
 impl Drop for Track {
 	fn drop(&mut self) {
-		if self.largest.is_none() || self.inner.finished().is_some() {
-			return;
+		if self.largest.is_some() && self.inner.finished().is_none() {
+			self.inner.clone().abandon();
 		}
-		if let Some(group) = self.group.take() {
-			let _ = group.abort(moq_net::Error::Dropped);
-		}
-		// A track already closed keeps its first reason.
-		let _ = self.inner.clone().abort(moq_net::Error::Dropped);
 	}
 }
 
@@ -446,21 +443,51 @@ impl Drop for Track {
 mod tests {
 	use std::task::Poll;
 
+	use futures::FutureExt;
 	use serde_json::{Value, json};
 
 	use super::*;
+	use crate::on_demand::OnDemand;
 
-	/// A reader of a window dropped unfinished reads `Dropped`, not the next producer's records.
-	#[test]
-	fn a_dropped_window_ends_rather_than_restarting() {
-		let broadcast = moq_net::broadcast::Info::new().produce();
-		let _requests = broadcast.requests();
-		let track = broadcast.create_track("test", moq_net::track::Info::default()).unwrap();
-		let mut groups = track.subscribe(None);
+	/// Serve a reader's lookup of the on-demand window with a producer holding one record,
+	/// returning it and the reader.
+	fn serve(broadcast: &mut OnDemand) -> (Producer<Value>, moq_net::track::Subscriber) {
+		let (track, reader) = broadcast.serve();
 		let mut producer = Producer::<Value>::new(track, Config::default());
 		producer
 			.push(&json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))
 			.unwrap();
+		(producer, reader)
+	}
+
+	/// How a reader's track ends once it has read everything available.
+	fn ending(groups: &mut moq_net::track::Subscriber) -> Poll<moq_net::Result<()>> {
+		let waiter = kio::Waiter::noop();
+		loop {
+			let mut group = match groups.poll_recv_group(&waiter) {
+				Poll::Ready(Ok(Some(group))) => group,
+				Poll::Ready(Ok(None)) => return Poll::Ready(Ok(())),
+				Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+				Poll::Pending => return Poll::Pending,
+			};
+			loop {
+				match group.poll_read_frame(&waiter) {
+					Poll::Ready(Ok(Some(_))) => continue,
+					Poll::Ready(Ok(None)) => break,
+					Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+					Poll::Pending => return Poll::Pending,
+				}
+			}
+		}
+	}
+
+	/// A reader of a window dropped unfinished reads `Dropped`, in the group it holds too, and the
+	/// window is not asked for again: the next producer would number its records afresh, which the
+	/// reader would take for records it already has.
+	#[test]
+	fn a_window_dropped_while_read_ends_rather_than_restarting() {
+		let mut broadcast = OnDemand::new("window");
+		let (producer, mut groups) = serve(&mut broadcast);
 
 		let waiter = kio::Waiter::noop();
 		let Poll::Ready(Ok(Some(mut group))) = groups.poll_recv_group(&waiter) else {
@@ -476,6 +503,48 @@ mod tests {
 		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
 		let next = groups.poll_recv_group(&waiter);
 		assert!(matches!(next, Poll::Ready(Err(moq_net::Error::Dropped))));
+		assert!(!broadcast.asked_again());
+	}
+
+	/// A window nobody reads any more ends cleanly when its producer drops unfinished, and a later
+	/// reader's lookup asks for a fresh window.
+	#[test]
+	fn an_unwanted_window_drops_cleanly() {
+		let mut broadcast = OnDemand::new("window");
+		let (producer, reader) = serve(&mut broadcast);
+		drop(reader);
+		let demand = producer.demand();
+		assert!(!demand.wanted());
+
+		drop(producer);
+		let closed = demand.closed().now_or_never();
+		assert!(matches!(closed, Some(Ok(()))), "{closed:?}");
+		assert!(!broadcast.asked_again());
+
+		let (producer, mut reader) = serve(&mut broadcast);
+		let _finished = producer.finish().unwrap();
+		assert!(matches!(ending(&mut reader), Poll::Ready(Ok(()))));
+	}
+
+	/// A reader joining after the publisher saw the window go idle, but before it dropped the
+	/// producer, reads `Dropped` rather than being handed to a next producer, whose records would
+	/// start over.
+	#[test]
+	fn a_reader_joining_an_idle_drop_reads_dropped() {
+		let mut broadcast = OnDemand::new("window");
+		let (producer, reader) = serve(&mut broadcast);
+		drop(reader);
+		let demand = producer.demand();
+		assert!(!demand.wanted());
+
+		let joined = broadcast.join();
+		drop(producer);
+		assert!(!broadcast.asked_again());
+		let ended = match joined.now_or_never().unwrap() {
+			Ok(mut reader) => ending(&mut reader),
+			Err(err) => Poll::Ready(Err(err)),
+		};
+		assert!(matches!(ended, Poll::Ready(Err(moq_net::Error::Dropped))), "{ended:?}");
 	}
 
 	/// A previous group already aborted fails the next header, which aborts the group it just
@@ -487,8 +556,10 @@ mod tests {
 			.create_track("test", moq_net::track::Info::default())
 			.unwrap();
 		// Oldest first, as published.
-		let mut groups =
-			track.subscribe(moq_net::track::Subscription::default().with_order(moq_net::track::Order::Ascending));
+		let mut groups = track.subscribe(
+			moq_net::track::Subscription::default()
+				.with_ranges([moq_net::track::Range::default().with_order(moq_net::track::Order::Ascending)]),
+		);
 		let mut producer = Producer::<Value>::new(track, Config::default());
 		producer
 			.push(&json!({ "n": 1 }), moq_net::Timestamp::unscaled(1))

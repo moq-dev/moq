@@ -1076,6 +1076,64 @@ func TestTrackPublishConsume(t *testing.T) {
 	}
 }
 
+func TestSubscribeMetaReadsHeaders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	broadcast, err := moq.NewBroadcastProducer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	track, err := broadcast.PublishTrack("video", timedInfo())
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := broadcast.Consume()
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, err := consumer.SubscribeMeta(ctx, "video", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer meta.Cancel()
+
+	group, err := track.AppendGroup(ts(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, payload := range []string{"key", ""} {
+		if err := group.WriteFrame(moq.Frame{Payload: []byte(payload), Timestamp: ts(uint64(i))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := group.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := track.Finish(); err != nil {
+		t.Fatal(err)
+	}
+
+	var starts []uint64
+	var headers []moq.FrameHeader
+	for group, err := range meta.GroupsAsArrived(ctx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		starts = append(starts, group.Start())
+		for header, err := range group.All(ctx) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			headers = append(headers, *header)
+		}
+	}
+	want := []moq.FrameHeader{{Size: 3, Timestamp: ts(0)}, {Size: 0, Timestamp: ts(1)}}
+	if !slices.Equal(starts, []uint64{0}) || !reflect.DeepEqual(headers, want) {
+		t.Fatalf("starts = %v, headers = %+v, want [0] and %+v", starts, headers, want)
+	}
+}
+
 func TestAscendingSubscriptionReadsCachedBacklogOldestFirst(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
@@ -1108,8 +1166,7 @@ func TestAscendingSubscriptionReadsCachedBacklogOldestFirst(t *testing.T) {
 	start := moq.Unscaled(0)
 	consumer, err := track.Consume(&moq.Subscription{
 		Delay:  moq.Delay{Max: 10 * time.Second},
-		Ranges: []moq.Range{{Start: &start}},
-		Order:  &order,
+		Ranges: []moq.Range{{Start: &start, Order: &order}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2005,52 +2062,28 @@ func TestStaleRouteLeavesItsReplacementAlone(t *testing.T) {
 	}
 }
 
-func TestAnnouncedPatternCaptures(t *testing.T) {
+// A prefix lists itself and what lies beneath it, and refuses a wildcard.
+func TestAnnouncedPrefix(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 
 	origin := newOrigin(t)
-	filter := "*/chat"
-	announced, err := origin.Consume().Announced(moq.AnnounceOptions{Prefix: "room", Filter: &filter})
+	announced, err := origin.Consume().Announced(moq.AnnounceOptions{Prefix: "room/alice"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer announced.Cancel()
 
-	newRoute(t, origin, "room/alice/audio", moq.RouteOptions{})
+	newRoute(t, origin, "room/bob/chat", moq.RouteOptions{})
 	newRoute(t, origin, "room/alice/chat", moq.RouteOptions{})
 
 	update := nextAnnounced(t, ctx, announced)
 	if update.Prefix != "room/alice/chat" {
 		t.Fatalf("update = %+v, want room/alice/chat", update)
 	}
-	if len(update.Captures) != 1 || update.Captures[0] != "alice" {
-		t.Fatalf("captures = %v, want [alice]", update.Captures)
-	}
-}
 
-// An exact filter with no wildcards still reports a full match: captures is
-// empty.
-func TestAnnouncedExactFilterCapturesEmpty(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
-	defer cancel()
-
-	origin := newOrigin(t)
-	filter := ""
-	announced, err := origin.Consume().Announced(moq.AnnounceOptions{Prefix: "room/alice/chat", Filter: &filter})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer announced.Cancel()
-
-	newRoute(t, origin, "room/alice/chat", moq.RouteOptions{})
-
-	update := nextAnnounced(t, ctx, announced)
-	if update.Prefix != "room/alice/chat" {
-		t.Fatalf("update = %+v, want room/alice/chat", update)
-	}
-	if len(update.Captures) != 0 {
-		t.Fatalf("captures = %#v, want an empty slice", update.Captures)
+	if _, err := origin.Consume().Announced(moq.AnnounceOptions{Prefix: "room/*"}); !errors.Is(err, moq.ErrInvalidPrefix) {
+		t.Fatalf("Announced(room/*) = %v, want ErrInvalidPrefix", err)
 	}
 }
 
@@ -2092,7 +2125,7 @@ func TestNewRouteReachesFollowers(t *testing.T) {
 	}
 
 	// The listing's next event is the absence, so neither the re-price nor the new
-	// route reached it.
+	// route reached it, and the absence retracts the identity it listed.
 	if err := route.Withdraw(); err != nil {
 		t.Fatal(err)
 	}
@@ -2100,8 +2133,8 @@ func TestNewRouteReachesFollowers(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := nextRoute(t, ctx, announced)
-	if absent, ok := event.(moq.AnnounceEventAbsent); !ok || !absent.Announce.Route.Identity.Eq(stable) {
-		t.Fatalf("event = %+v, want absent with identity %s", event, stable)
+	if absent, ok := event.(moq.AnnounceEventAbsent); !ok || !absent.Announce.Route.Identity.Eq(fresh) {
+		t.Fatalf("event = %+v, want absent with identity %s", event, fresh)
 	}
 }
 

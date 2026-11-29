@@ -135,6 +135,52 @@ void main() {
     broadcast.close();
   });
 
+  test('a metadata subscription reads frame headers', () async {
+    final broadcast = BroadcastProducer();
+    final track = broadcast.publishTrack(
+      name: 'video',
+      info: TrackInfo(maxAge: Duration.zero, timescale: 1000000),
+    );
+    final MetaConsumer meta = await broadcast
+        .consume()
+        .subscribeMeta(name: 'video', subscription: null)
+        .timeout(timeout);
+    expect(meta.info().timescale, 1000000);
+
+    final group = track.appendGroup(start: Timestamp(value: 0, scale: 1000000));
+    group.writeFrame(
+      frame: Frame(
+        payload: utf8.encode('key'),
+        timestamp: Timestamp(value: 0, scale: 1000000),
+      ),
+    );
+    group.writeFrame(
+      frame: Frame(
+        payload: Uint8List(0),
+        timestamp: Timestamp(value: 1, scale: 1000000),
+      ),
+    );
+    group.finish();
+    track.finish();
+
+    final MetaGroup read = (await meta.recvGroup().timeout(timeout))!;
+    expect(read.start(), 0);
+    final headers = <(int, int, int?)>[];
+    while (true) {
+      final FrameHeader? header = await read.nextHeader().timeout(timeout);
+      if (header == null) break;
+      headers.add((
+        header.size,
+        header.timestamp.value,
+        header.timestamp.scale,
+      ));
+    }
+    expect(headers, [(3, 0, 1000000), (0, 1, 1000000)]);
+    expect(await meta.recvGroup().timeout(timeout), isNull);
+    meta.cancel();
+    broadcast.close();
+  });
+
   test('releasing a producer ends an on-demand track', () async {
     final broadcast = BroadcastProducer();
     final requests = broadcast.requests();
@@ -202,6 +248,19 @@ void main() {
           MoqProtocolKind.timestampMismatch,
         ),
       ),
+    );
+    track.finish();
+    broadcast.close();
+  });
+
+  test('a group finishes at its known end', () {
+    final broadcast = BroadcastProducer();
+    final track = broadcast.publishTrack(name: 'ends', info: null);
+    track.createGroup(start: 10).finishAt(end: 20);
+    // An end below the group's start is refused.
+    expect(
+      () => track.createGroup(start: 30).finishAt(end: 25),
+      throwsA(isA<MoqException>()),
     );
     track.finish();
     broadcast.close();
@@ -329,8 +388,7 @@ void main() {
       final consumer = track.consume(
         subscription: Subscription(
           delay: Delay(max: const Duration(seconds: 10)),
-          ranges: [Range(start: Timestamp.unscaled(0))],
-          order: Order.ascending,
+          ranges: [Range(start: Timestamp.unscaled(0), order: Order.ascending)],
         ),
       );
       final starts = <int>[];
@@ -656,7 +714,7 @@ void main() {
         resolutionDelay: Duration.zero,
         quic: QuicConfig(
           idleTimeout: Duration(seconds: 5),
-          keepAlive: Duration.zero,
+          pingInterval: Duration.zero,
           gso: false,
           mtuDiscovery: true,
           congestionControl: CongestionControl.cubic(),
@@ -944,11 +1002,12 @@ void main() {
     expect(second.identity(), camera);
     (await following.available().timeout(timeout))!.dispose();
 
-    // The takeover was not listed, so the next event is the path going absent.
+    // The takeover was not listed, so the next event is the path going absent, and
+    // the absence retracts the identity it listed.
     first.withdraw();
     second.withdraw();
     final absent = await nextRoute(announced) as AnnounceEventAbsent;
-    expect(absent.announce.route.identity, camera);
+    expect(absent.announce.route.identity, first.identity());
 
     expect(
       () => Identity.parse(text: ''),
@@ -985,11 +1044,12 @@ void main() {
     },
   );
 
-  test('announced pattern reports captures', () async {
+  test('announced lists a prefix and refuses a wildcard', () async {
     final origin = MoqOriginProducer(config: MoqOriginConfig());
     final announced = origin.consume().announced(
-      config: MoqAnnounceConfig(prefix: 'room', filter: '*/chat'),
+      config: MoqAnnounceConfig(prefix: 'room/alice'),
     );
+    final other = origin.route(path: 'room/bob/chat', options: RouteOptions());
     final route = origin.route(
       path: 'room/alice/chat',
       options: RouteOptions(),
@@ -997,7 +1057,13 @@ void main() {
 
     final update = await nextRoute(announced) as AnnounceEventPresent;
     expect(update.announce.prefix, 'room/alice/chat');
-    expect(update.announce.captures, ['alice']);
+    expect(
+      () => origin.consume().announced(
+        config: MoqAnnounceConfig(prefix: 'room/*'),
+      ),
+      throwsA(isA<InvalidPrefixMoqException>()),
+    );
+    other.dispose();
     route.dispose();
   });
 

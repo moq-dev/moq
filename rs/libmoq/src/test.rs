@@ -28,6 +28,45 @@ fn read_timestamp(timestamp: *const moq_timestamp) -> moq_timestamp {
 	*unsafe { timestamp.as_ref() }.expect("a read always carries a timestamp")
 }
 
+/// Fill `dst` with a raw read's frame, failing the test on a gap. Its pointers borrow the read.
+///
+/// # Safety
+/// `dst` must point to a writable [moq_frame].
+unsafe fn raw_frame(read: u32, dst: *mut moq_frame) -> i32 {
+	let mut raw: moq_raw_read = unsafe { std::mem::zeroed() };
+	let code = unsafe { moq_consume_track_read(read, &mut raw) };
+	if code == 0 {
+		assert_eq!(
+			raw.kind,
+			moq_raw_read_kind::MOQ_RAW_READ_FRAME,
+			"a gap where a frame was due"
+		);
+		unsafe { dst.write(raw.frame) };
+	}
+	code
+}
+
+/// A raw read's gap, failing the test on a frame, and the read freed: its groups, code, and
+/// protocol error as `(scope, code, kind)`.
+fn raw_gap(read: u32) -> (std::ops::Range<u64>, i32, Option<(u32, u32, u32)>) {
+	let mut raw: moq_raw_read = unsafe { std::mem::zeroed() };
+	assert_eq!(unsafe { moq_consume_track_read(read, &mut raw) }, 0);
+	assert_eq!(
+		raw.kind,
+		moq_raw_read_kind::MOQ_RAW_READ_GAP,
+		"a frame where a gap was due"
+	);
+	assert!(!raw.gap.reason.is_null() && raw.gap.reason_len > 0, "a gap says why");
+	let protocol = raw.gap.protocol;
+	let protocol = raw
+		.gap
+		.has_protocol
+		.then_some((protocol.scope, protocol.code, protocol.kind));
+	let gap = (raw.gap.start..raw.gap.end, raw.gap.code, protocol);
+	assert_eq!(moq_consume_track_read_free(read), 0);
+	gap
+}
+
 /// The broadcast clock's current time, which every write on the broadcast is stamped from.
 fn catalog_now(broadcast: u32) -> moq_timestamp {
 	let mut now = moq_timestamp::default();
@@ -239,8 +278,6 @@ fn announce_info(announced: u32) -> moq_announce_event {
 	let mut info = moq_announce_event {
 		prefix: std::ptr::null(),
 		prefix_len: 0,
-		captures: std::ptr::null(),
-		captures_len: 0,
 		kind: moq_announce_kind::MOQ_ANNOUNCE_KIND_PRESENT,
 		route: moq_route_info {
 			cost: 0,
@@ -767,8 +804,6 @@ fn publish_media_labels_config_without_naming_track() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -844,8 +879,6 @@ fn publish_catalog_config_invalid_broadcast() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -871,8 +904,6 @@ fn publish_catalog_config_invalid_broadcast() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -916,8 +947,6 @@ fn publish_media_owns_its_rendition_before_the_first_keyframe() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -973,8 +1002,6 @@ fn publish_video_config_replaces_its_own_rendition() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1024,8 +1051,6 @@ fn manual_video_identity_change_is_refused() {
 		preference: 0,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1068,8 +1093,6 @@ fn manual_audio_identity_change_is_refused() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1238,7 +1261,6 @@ fn publish_catalog_roundtrip() {
 	let height: u32 = 1080;
 	let description: &[u8] = &[0x01, 0x02, 0x03];
 	let reference = "./source";
-	let identity = fresh_identity();
 	let track = "video-track";
 	let video = moq_video_config {
 		preference: 0,
@@ -1255,8 +1277,6 @@ fn publish_catalog_roundtrip() {
 		container: moq_container::default(),
 		broadcast: reference.as_ptr().cast(),
 		broadcast_len: reference.len(),
-		identity: identity.as_ptr().cast(),
-		identity_len: identity.len(),
 		track: track.as_ptr().cast(),
 		track_len: track.len(),
 	};
@@ -1277,8 +1297,6 @@ fn publish_catalog_roundtrip() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1327,8 +1345,6 @@ fn publish_catalog_roundtrip() {
 		has_warmup: true,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1356,8 +1372,6 @@ fn publish_catalog_roundtrip() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1380,10 +1394,6 @@ fn publish_catalog_roundtrip() {
 	assert_eq!(
 		borrowed_string(video_cfg.broadcast, video_cfg.broadcast_len).as_deref(),
 		Some("source")
-	);
-	assert_eq!(
-		borrowed_string(video_cfg.identity, video_cfg.identity_len),
-		Some(identity.clone())
 	);
 	assert_eq!(
 		borrowed_string(video_cfg.track, video_cfg.track_len).as_deref(),
@@ -1448,8 +1458,6 @@ fn publish_catalog_roundtrip() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1462,7 +1470,7 @@ fn publish_catalog_roundtrip() {
 	assert_eq!(audio_cfg.channel_count, 2);
 	assert_eq!((audio_cfg.jitter_us, audio_cfg.has_jitter), (20_000, true));
 	assert_eq!((audio_cfg.warmup_us, audio_cfg.has_warmup), (40_000, true));
-	assert!(audio_cfg.broadcast.is_null() && audio_cfg.identity.is_null() && audio_cfg.track.is_null());
+	assert!(audio_cfg.broadcast.is_null() && audio_cfg.track.is_null());
 
 	// Removing the video rendition republishes a catalog without it.
 	assert_eq!(
@@ -1512,8 +1520,6 @@ fn a_half_specified_coded_size_round_trips() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1539,8 +1545,6 @@ fn a_half_specified_coded_size_round_trips() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1611,8 +1615,6 @@ fn raw_loc_video_uses_the_declared_catalog_container() {
 		},
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1639,8 +1641,6 @@ fn raw_loc_video_uses_the_declared_catalog_container() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1726,8 +1726,6 @@ fn cmaf_catalog_container_carries_its_init_segment() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1756,8 +1754,6 @@ fn cmaf_catalog_container_carries_its_init_segment() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -1801,8 +1797,6 @@ fn unpublishable_catalog_containers_are_rejected() {
 		container,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -2036,14 +2030,12 @@ fn publish_track_invalid_broadcast() {
 	assert!(moq_publish_group_finish(9999) < 0);
 
 	let subscription = moq_subscription {
-		priority: 1,
 		delay: moq_delay {
 			max_unlimited: true,
 			..moq_delay::default()
 		},
 		ranges: std::ptr::null(),
 		ranges_len: 0,
-		order: 0,
 	};
 	assert!(unsafe { moq_consume_track_update(9999, &subscription) } < 0);
 }
@@ -2201,9 +2193,9 @@ fn timestamps_round_trip_exactly() {
 			timestamp: &tick,
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		assert_eq!(read_timestamp(frame.timestamp), written, "{name} frame");
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 		// The datagram consumer is live once its subscription is answered.
 		wait_datagram_reader(datagram_track);
@@ -2330,14 +2322,12 @@ fn raw_track_publish_consume() {
 	// This round trip verifies every published frame. Allow the first group to
 	// finish draining if the second becomes visible while the callback runs.
 	let subscription = moq_subscription {
-		priority: 0,
 		delay: moq_delay {
 			max_us: 1_000_000,
 			..moq_delay::default()
 		},
 		ranges: std::ptr::null(),
 		ranges_len: 0,
-		order: 0,
 	};
 	let consumer = id(unsafe {
 		moq_consume_track(
@@ -2365,12 +2355,12 @@ fn raw_track_publish_consume() {
 		timestamp: std::ptr::null(),
 		keyframe: true, // should be overwritten with false
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 	assert_eq!(received, payload);
 	assert_eq!(read_timestamp(frame.timestamp), micros(timestamp_us));
 	assert!(!frame.keyframe, "raw frames have no keyframe flag");
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	// Multi-frame group via the explicit group API, starting at a time converted to the
 	// track's microseconds. A start that doesn't move past the last group is refused.
@@ -2402,11 +2392,11 @@ fn raw_track_publish_consume() {
 			timestamp: std::ptr::null(),
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 		assert_eq!(received, expected);
 		assert_eq!(read_timestamp(frame.timestamp), micros(timestamp_us));
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	}
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
@@ -2722,12 +2712,12 @@ fn raw_track_and_group_abort_consume_their_handles() {
 	assert_eq!(moq_publish_close(broadcast), 0);
 }
 
-/// A publisher's abort of a group a raw reader is mid-way through ends the track with it, so the
-/// truncation is never silent.
+/// A publisher's abort of a group a raw reader is mid-way through is that group's gap: the reader
+/// is told which group and why, then reads on until the track itself ends.
 #[test]
-fn raw_track_ends_on_an_aborted_group() {
+fn raw_track_reads_past_an_aborted_group() {
 	let origin = id(moq_origin_create());
-	let broadcast = publish_broadcast(origin, b"raw-track-ends-on-an-aborted-group");
+	let broadcast = publish_broadcast(origin, b"raw-track-reads-past-an-aborted-group");
 	let name = b"cut";
 	let track =
 		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
@@ -2740,11 +2730,146 @@ fn raw_track_ends_on_an_aborted_group() {
 		unsafe { moq_publish_group_frame(group, b"cut".as_ptr(), 3, &micros(0)) },
 		0
 	);
-	assert_eq!(moq_consume_track_frame_free(id(frame_cb.recv())), 0);
+	assert_eq!(moq_consume_track_read_free(id(frame_cb.recv())), 0);
 	assert_eq!(moq_publish_group_abort(group, 409), 0);
-	assert!(frame_cb.recv() < 0, "the abort ends the track");
+	// The publisher's code reaches the reader as the gap's protocol error.
+	let app = moq_protocol_kind::MOQ_PROTOCOL_KIND_APP as u32;
+	let stream = moq_error_scope::MOQ_ERROR_SCOPE_STREAM as u32;
+	assert_eq!(
+		raw_gap(id(frame_cb.recv())),
+		(0..1, MOQ_ERROR_MOQ, Some((stream, 64 + 409, app)))
+	);
+
+	assert_eq!(
+		unsafe { moq_publish_track_frame(track, b"next".as_ptr(), 4, &micros(1)) },
+		0
+	);
+	let read = id(frame_cb.recv());
+	let mut frame: moq_frame = unsafe { std::mem::zeroed() };
+	assert_eq!(unsafe { raw_frame(read, &mut frame) }, 0);
+	assert_eq!(
+		unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) },
+		b"next"
+	);
+	assert_eq!(moq_consume_track_read_free(read), 0);
 
 	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(frame_cb.recv_terminal(), 0, "only the track's end ends the read");
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// What [meta_callback] forwards: a header's group, frame, size, and timestamp, a gap's groups and
+/// code, or the terminal code.
+#[derive(Debug, PartialEq, Eq)]
+enum MetaEvent {
+	Header(u64, u64, u64, u64),
+	Gap(std::ops::Range<u64>, i32),
+	End(i32),
+}
+
+extern "C" fn meta_callback(user_data: *mut c_void, read: *const moq_meta_read, code: i32) {
+	let tx = unsafe { &*(user_data as *const mpsc::Sender<MetaEvent>) }.clone();
+	let event = match unsafe { read.as_ref() } {
+		Some(read) => match read.kind {
+			moq_raw_read_kind::MOQ_RAW_READ_FRAME => {
+				let h = read.header;
+				MetaEvent::Header(h.group, h.frame, h.size, h.timestamp.value)
+			}
+			moq_raw_read_kind::MOQ_RAW_READ_GAP => {
+				assert!(!read.gap.reason.is_null() && read.gap.reason_len > 0, "a gap says why");
+				MetaEvent::Gap(read.gap.start..read.gap.end, read.gap.code)
+			}
+		},
+		None => MetaEvent::End(code),
+	};
+	let _ = tx.send(event);
+}
+
+/// A metadata subscription to `name` on `consume`, its events, and the sender to free once it ends.
+fn consume_meta(consume: u32, name: &[u8]) -> (u32, mpsc::Receiver<MetaEvent>, *mut mpsc::Sender<MetaEvent>) {
+	let (tx, rx) = mpsc::channel::<MetaEvent>();
+	let tx = Box::into_raw(Box::new(tx));
+	let meta = id(unsafe {
+		moq_consume_meta(
+			consume,
+			name.as_ptr() as *const c_char,
+			name.len(),
+			std::ptr::null(),
+			Some(meta_callback),
+			tx as *mut c_void,
+		)
+	});
+	(meta, rx, tx)
+}
+
+/// A metadata subscription delivers each frame's position, declared size, and timestamp, an
+/// empty frame as size 0, then ends cleanly with the track on a NULL read.
+#[test]
+fn meta_reads_headers() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"meta-reads-headers");
+	let name = b"video";
+	let track =
+		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+	let consume = consume_local(broadcast);
+	let (meta, rx, tx) = consume_meta(consume, name);
+
+	let group = id(unsafe { moq_publish_track_group(track, &micros(0)) });
+	for (payload, at) in [(&b"key"[..], 0), (b"", 1)] {
+		assert_eq!(
+			unsafe { moq_publish_group_frame(group, payload.as_ptr(), payload.len(), &micros(at)) },
+			0
+		);
+	}
+	assert_eq!(moq_publish_group_finish(group), 0);
+
+	let headers: Vec<_> = (0..2).map(|_| rx.recv().expect("header")).collect();
+	assert_eq!(headers, [MetaEvent::Header(0, 0, 3, 0), MetaEvent::Header(0, 1, 0, 1)]);
+
+	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(rx.recv().expect("terminal"), MetaEvent::End(0), "the track finished");
+	assert!(moq_consume_meta_cancel(meta) < 0, "the task already ended");
+	drop(unsafe { Box::from_raw(tx) });
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_consume_close(consume), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
+/// A group aborted partway through a metadata read is that group's gap, and the read goes on.
+#[test]
+fn meta_reads_past_an_aborted_group() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"meta-reads-past-an-aborted-group");
+	let name = b"video";
+	let track =
+		id(unsafe { moq_publish_track(broadcast, name.as_ptr() as *const c_char, name.len(), std::ptr::null()) });
+	let consume = consume_local(broadcast);
+	let (meta, rx, tx) = consume_meta(consume, name);
+
+	let group = id(unsafe { moq_publish_track_group(track, &micros(0)) });
+	assert_eq!(
+		unsafe { moq_publish_group_frame(group, b"key".as_ptr(), 3, &micros(0)) },
+		0
+	);
+	assert_eq!(rx.recv().expect("header"), MetaEvent::Header(0, 0, 3, 0));
+	assert_eq!(moq_publish_group_abort(group, 409), 0);
+	assert_eq!(rx.recv().expect("gap"), MetaEvent::Gap(0..1, MOQ_ERROR_MOQ));
+
+	assert_eq!(
+		unsafe { moq_publish_track_frame(track, b"next".as_ptr(), 4, &micros(1)) },
+		0
+	);
+	assert_eq!(rx.recv().expect("header"), MetaEvent::Header(1, 0, 4, 1));
+	assert_eq!(moq_publish_track_finish(track), 0);
+	assert_eq!(
+		rx.recv().expect("terminal"),
+		MetaEvent::End(0),
+		"only the track's end ends it"
+	);
+	assert!(moq_consume_meta_cancel(meta) < 0, "the task already ended");
+	drop(unsafe { Box::from_raw(tx) });
 	assert_eq!(moq_publish_close(broadcast), 0);
 	assert_eq!(moq_consume_close(consume), 0);
 	assert_eq!(moq_origin_close(origin), 0);
@@ -2798,6 +2923,7 @@ fn raw_track_subscription_options_and_update() {
 			start_present: true,
 			end: time(20_000),
 			end_present: true,
+			..Default::default()
 		},
 		moq_range {
 			start: time(100_000_000),
@@ -2806,14 +2932,12 @@ fn raw_track_subscription_options_and_update() {
 		},
 	];
 	let subscription = moq_subscription {
-		priority: 5,
 		delay: moq_delay {
 			max_unlimited: true,
 			..moq_delay::default()
 		},
 		ranges: ranges.as_ptr(),
 		ranges_len: ranges.len(),
-		order: 0,
 	};
 	let consumer = id(unsafe {
 		moq_consume_track(
@@ -2834,11 +2958,11 @@ fn raw_track_subscription_options_and_update() {
 			timestamp: std::ptr::null(),
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 		assert_eq!(received, payload);
 		assert_eq!(read_timestamp(frame.timestamp), micros(at));
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	};
 	expect(b"one", 20_000);
 	expect(b"two", 40_000);
@@ -2909,14 +3033,12 @@ fn raw_track_time_start() {
 		..moq_range::default()
 	}];
 	let subscription = moq_subscription {
-		priority: 5,
 		delay: moq_delay {
 			max_unlimited: true,
 			..moq_delay::default()
 		},
 		ranges: ranges.as_ptr(),
 		ranges_len: ranges.len(),
-		order: 0,
 	};
 	let consumer = id(unsafe {
 		moq_consume_track(
@@ -2937,10 +3059,10 @@ fn raw_track_time_start() {
 			timestamp: std::ptr::null(),
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 		assert_eq!(received, expected);
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	}
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
@@ -2987,14 +3109,12 @@ fn raw_track_joins_the_latest_group_without_a_stated_min() {
 
 	let frame_cb = Callback::new();
 	let subscription = moq_subscription {
-		priority: 5,
 		delay: moq_delay {
 			max_unlimited: true,
 			..moq_delay::default()
 		},
 		ranges: std::ptr::null(),
 		ranges_len: 0,
-		order: 0,
 	};
 	let consumer = id(unsafe {
 		moq_consume_track(
@@ -3014,10 +3134,10 @@ fn raw_track_joins_the_latest_group_without_a_stated_min() {
 		timestamp: std::ptr::null(),
 		keyframe: false,
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 	assert_eq!(received, b"two", "joined at the latest group, not the oldest");
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
 	assert_eq!(frame_cb.recv_terminal(), 0);
@@ -3033,11 +3153,9 @@ fn raw_track_joins_the_latest_group_without_a_stated_min() {
 fn subscription_ranges_parse() {
 	let parse = |ranges: &[moq_range], null: bool| {
 		let subscription = moq_subscription {
-			priority: 0,
 			delay: moq_delay::default(),
 			ranges: if null { std::ptr::null() } else { ranges.as_ptr() },
 			ranges_len: ranges.len(),
-			order: 0,
 		};
 		unsafe { crate::api::parse_subscription(&subscription) }.map(|(subscription, _)| subscription.ranges)
 	};
@@ -3046,12 +3164,14 @@ fn subscription_ranges_parse() {
 		start_present: true,
 		end: time(1_999),
 		end_present: true,
+		..Default::default()
 	};
 	assert_eq!(
 		parse(&[span], false).unwrap(),
 		vec![moq_net::track::Range {
 			start: moq_net::track::Start::Time(1_500),
 			end: Some(1_999),
+			..Default::default()
 		}]
 	);
 	assert_eq!(parse(&[], false).unwrap(), Vec::new());
@@ -3073,6 +3193,7 @@ fn subscription_ranges_parse() {
 				start_present: false,
 				end: micros(1),
 				end_present: false,
+				..Default::default()
 			}],
 			false
 		)
@@ -3126,7 +3247,7 @@ fn raw_track_update_refuses_a_scaled_range_time() {
 	// The first frame proves the subscription is established.
 	write(b"zero");
 	let frame_id = id(frame_cb.recv());
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	let ranges = [moq_range {
 		start: micros(0),
@@ -3134,14 +3255,12 @@ fn raw_track_update_refuses_a_scaled_range_time() {
 		..moq_range::default()
 	}];
 	let update = moq_subscription {
-		priority: 3,
 		delay: moq_delay {
 			max_us: 1_000_000,
 			..moq_delay::default()
 		},
 		ranges: ranges.as_ptr(),
 		ranges_len: ranges.len(),
-		order: 0,
 	};
 	assert!(unsafe { moq_consume_track_update(consumer, &update) } < 0);
 
@@ -3154,10 +3273,10 @@ fn raw_track_update_refuses_a_scaled_range_time() {
 		timestamp: std::ptr::null(),
 		keyframe: false,
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 	assert_eq!(received, b"one");
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
 	assert_eq!(frame_cb.recv_terminal(), 0);
@@ -3597,9 +3716,9 @@ fn json_window_refreshes_a_bounded_checkpoint() {
 			timestamp: std::ptr::null(),
 			keyframe: false,
 		};
-		assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 		payload = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) }.to_vec();
-		assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	}
 	let header: serde_json::Value = serde_json::from_slice(&payload).unwrap();
 	assert_eq!(header["records"], serde_json::json!([{ "n": 38 }, { "n": 39 }]));
@@ -3881,8 +4000,6 @@ fn media_consumers_cancel_while_subscribing() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -3906,8 +4023,6 @@ fn media_consumers_cancel_while_subscribing() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -4005,14 +4120,12 @@ fn publish_finish_serves_finished_tracks_until_closed() {
 	let consume = request_broadcast(origin, path);
 	let frame_cb = Callback::new();
 	let subscription = moq_subscription {
-		priority: 0,
 		delay: moq_delay {
 			max_unlimited: true,
 			..moq_delay::default()
 		},
 		ranges: std::ptr::null(),
 		ranges_len: 0,
-		order: 0,
 	};
 	id(unsafe {
 		moq_consume_track(
@@ -4031,10 +4144,10 @@ fn publish_finish_serves_finished_tracks_until_closed() {
 		timestamp: std::ptr::null(),
 		keyframe: false,
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	let received = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) };
 	assert_eq!(received, payload);
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	// The track finished, so the subscription ends cleanly on its own, racing any cancel.
 	assert_eq!(frame_cb.recv_terminal(), 0);
 	assert_eq!(moq_consume_close(consume), 0);
@@ -4143,9 +4256,8 @@ fn double_close_all_resource_types() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
-/// Audio has no keyframes, so `moq_publish_media_cut` is the only thing that gives it group
-/// boundaries: without it every packet lands in one group that never closes. Cutting per packet is
-/// what a live publisher does, and `_seek` does the same with a chosen start.
+/// `moq_publish_media_cut` closes an audio group early, here one per packet, and `_seek` does the
+/// same with a chosen start.
 #[test]
 fn media_cut_bounds_audio_groups() {
 	let origin = id(moq_origin_create());
@@ -4160,7 +4272,7 @@ fn media_cut_bounds_audio_groups() {
 			unsafe { moq_publish_media_frame(media, payload.as_ptr(), payload.len(), micros(i * 20_000)) },
 			0
 		);
-		assert_eq!(moq_publish_media_cut(media), 0, "each packet is its own group");
+		assert_eq!(moq_publish_media_cut(media), 0);
 	}
 
 	// The same boundary, with the next group explicitly started past the last.
@@ -4228,44 +4340,42 @@ fn local_announce() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A prefix lists itself and what lies beneath it, and refuses a wildcard.
 #[test]
-fn announced_filters_patterns_and_reports_captures() {
-	for (filter, captures) in [("*/chat", vec!["alice"]), ("alice/chat", vec![])] {
-		let origin = id(moq_origin_create());
-		let cb = Callback::new();
-		let prefix = b"room";
-		let config = moq_announce_config {
-			prefix: prefix.as_ptr().cast(),
-			prefix_len: prefix.len(),
-			filter: filter.as_ptr().cast(),
-			filter_len: filter.len(),
-			hidden: false,
-		};
-		let announced_task = id(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), cb.ptr) });
+fn announced_lists_a_prefix_and_refuses_a_wildcard() {
+	let origin = id(moq_origin_create());
+	let cb = Callback::new();
+	let prefix = b"room/alice";
+	let config = moq_announce_config {
+		prefix: prefix.as_ptr().cast(),
+		prefix_len: prefix.len(),
+		hidden: false,
+	};
+	let announced_task = id(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), cb.ptr) });
 
-		let audio = publish_broadcast(origin, b"room/alice/audio");
-		let chat = publish_broadcast(origin, b"room/alice/chat");
-		let (announced_id, info) = cb.recv_route();
+	let other = publish_broadcast(origin, b"room/bob/chat");
+	let chat = publish_broadcast(origin, b"room/alice/chat");
+	let (announced_id, info) = cb.recv_route();
+	let announced_prefix =
+		unsafe { std::str::from_utf8(std::slice::from_raw_parts(info.prefix.cast::<u8>(), info.prefix_len)).unwrap() };
+	assert_eq!(announced_prefix, "room/alice/chat");
 
-		let announced_prefix = unsafe {
-			std::str::from_utf8(std::slice::from_raw_parts(info.prefix.cast::<u8>(), info.prefix_len)).unwrap()
-		};
-		assert_eq!(announced_prefix, "room/alice/chat");
-		assert_eq!(info.captures_len, captures.len());
-		for (index, expected) in captures.iter().enumerate() {
-			let capture = unsafe { &*info.captures.add(index) };
-			let capture =
-				unsafe { std::str::from_utf8(std::slice::from_raw_parts(capture.data.cast(), capture.len)).unwrap() };
-			assert_eq!(capture, *expected);
-		}
+	assert_eq!(moq_origin_announced_free(announced_id), 0);
+	assert_eq!(moq_origin_announced_cancel(announced_task), 0);
+	assert_eq!(cb.recv_terminal(), 0);
 
-		assert_eq!(moq_origin_announced_free(announced_id), 0);
-		assert_eq!(moq_origin_announced_cancel(announced_task), 0);
-		assert_eq!(cb.recv_terminal(), 0);
-		assert_eq!(moq_publish_close(audio), 0);
-		assert_eq!(moq_publish_close(chat), 0);
-		assert_eq!(moq_origin_close(origin), 0);
-	}
+	let wildcard = b"room/*";
+	let config = moq_announce_config {
+		prefix: wildcard.as_ptr().cast(),
+		prefix_len: wildcard.len(),
+		hidden: false,
+	};
+	let refused = Callback::new();
+	assert!(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), refused.ptr) } < 0);
+
+	assert_eq!(moq_publish_close(other), 0);
+	assert_eq!(moq_publish_close(chat), 0);
+	assert_eq!(moq_origin_close(origin), 0);
 }
 
 /// A `.`-named broadcast is listed only when `hidden` opts in or the prefix names it.
@@ -4284,8 +4394,6 @@ fn announced_hides_dot_paths_unless_asked() {
 		let config = moq_announce_config {
 			prefix: prefix.as_ptr().cast(),
 			prefix_len: prefix.len(),
-			filter: std::ptr::null(),
-			filter_len: 0,
 			hidden,
 		};
 		let task = id(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), cb.ptr) });
@@ -4796,7 +4904,7 @@ fn cancel_track(consumer: u32, cb: &Callback) {
 			assert_eq!(code, 0);
 			return;
 		}
-		assert_eq!(moq_consume_track_frame_free(id(code)), 0);
+		assert_eq!(moq_consume_track_read_free(id(code)), 0);
 	}
 }
 
@@ -4909,7 +5017,7 @@ fn track_refresh_fires_once_sent() {
 			unsafe { moq_publish_group_frame(group, name.as_ptr(), name.len(), &micros(timestamp_us)) },
 			0
 		);
-		assert_eq!(moq_consume_track_frame_free(id(track_cb.recv())), 0);
+		assert_eq!(moq_consume_track_read_free(id(track_cb.recv())), 0);
 	}
 
 	// Nothing reads the demand yet, so a cancelled request is never sent.
@@ -5094,7 +5202,7 @@ fn free_ends_on_demand(
 		unsafe { moq_publish_track_frame(track, payload.as_ptr(), payload.len(), &micros(0)) },
 		0
 	);
-	assert_eq!(moq_consume_track_frame_free(id(frame_cb.recv())), 0);
+	assert_eq!(moq_consume_track_read_free(id(frame_cb.recv())), 0);
 
 	// The watcher follows the track, not the freed handle, so it is stopped here.
 	assert_eq!(moq_publish_demand_cancel(watcher), 0);
@@ -5284,13 +5392,13 @@ fn dynamic_serves_track_requests() {
 		timestamp: std::ptr::null(),
 		keyframe: false,
 	};
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	assert_eq!(
 		unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) },
 		payload
 	);
 	assert_eq!(read_timestamp(frame.timestamp), micros(42));
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	// A second request is aborted, and its subscriber sees the application code.
 	let denied_cb = ProtocolCallback::new();
@@ -5373,7 +5481,7 @@ fn dynamic_track_request_publishes_media() {
 		0
 	);
 	let frame_id = id(frame_cb.recv());
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 
 	assert_eq!(moq_consume_track_cancel(consumer), 0);
 	assert_eq!(frame_cb.recv_terminal(), 0);
@@ -5516,12 +5624,12 @@ fn a_group_request_nobody_reads_is_withdrawn() {
 	let dynamic = id(unsafe { moq_publish_track_requests(track, Some(channel_callback), group_cb.ptr) });
 
 	let ascending = |start, end: Option<u64>| {
-		moq_net::track::Subscription::default()
-			.with_ranges([moq_net::track::Range {
-				start: moq_net::track::Start::Time(start),
-				end,
-			}])
-			.with_order(moq_net::track::Order::Ascending)
+		moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
+			start: moq_net::track::Start::Time(start),
+			end,
+			..Default::default()
+		}
+		.with_order(moq_net::track::Order::Ascending)])
 	};
 	let mut reader = {
 		let mut state = State::lock();
@@ -5603,8 +5711,8 @@ fn a_freed_time_start_reads_on_and_an_aborted_one_fails() {
 			}
 			producer.subscribe(
 				moq_net::track::Subscription::default()
-					.with_order(moq_net::track::Order::Ascending)
-					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(time))]),
+					.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(time))
+						.with_order(moq_net::track::Order::Ascending)]),
 			)
 		};
 		// Nothing is read before the time start is answered.
@@ -5712,6 +5820,7 @@ fn a_rejected_group_request_binds_only_its_readers() {
 		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range {
 			start: moq_net::track::Start::Time(6),
 			end: Some(6),
+			..Default::default()
 		}]);
 		let mut state = State::lock();
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
@@ -5822,8 +5931,6 @@ fn local_publish_consume() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -5855,8 +5962,6 @@ fn local_publish_consume() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -5953,8 +6058,6 @@ fn follow_local() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -5972,9 +6075,8 @@ fn follow_local() {
 }
 
 /// Publish an Opus rendition on `a/source` (served under `source_identity`) and describe it
-/// in `a/pub`'s catalog as a sibling reference naming `rendition_identity`, returning
-/// (source, media, broadcast).
-fn publish_sibling_audio(origin: u32, source_identity: &str, rendition_identity: Option<&str>) -> (u32, u32, u32) {
+/// in `a/pub`'s catalog as a sibling reference, returning (source, media, broadcast).
+fn publish_sibling_audio(origin: u32, source_identity: &str) -> (u32, u32, u32) {
 	// Only the sibling serves the track; the catalog broadcast just describes it.
 	let source = create_route(origin, b"a/source", Some(&route_options(0, source_identity, false))).1;
 	let init = opus_head();
@@ -6002,9 +6104,6 @@ fn publish_sibling_audio(origin: u32, source_identity: &str, rendition_identity:
 	let broadcast = publish_broadcast(origin, b"a/pub");
 	let codec = "opus";
 	let sibling = "./source";
-	let (identity, identity_len) = rendition_identity.map_or((std::ptr::null(), 0), |identity| {
-		(identity.as_ptr() as *const c_char, identity.len())
-	});
 	let config = moq_audio_config {
 		name: name.as_ptr() as *const c_char,
 		name_len: name.len(),
@@ -6023,8 +6122,6 @@ fn publish_sibling_audio(origin: u32, source_identity: &str, rendition_identity:
 		has_warmup: false,
 		broadcast: sibling.as_ptr() as *const c_char,
 		broadcast_len: sibling.len(),
-		identity,
-		identity_len,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -6035,12 +6132,10 @@ fn publish_sibling_audio(origin: u32, source_identity: &str, rendition_identity:
 /// A catalog rendition may name a sibling broadcast (`./source`), and the track then lives
 /// there, not on the broadcast the catalog came from. Ignoring the reference subscribes on the
 /// catalog's own broadcast: `NotFound`, or a same-named local track with mismatched metadata.
-/// The rendition's identity, when it matches the sibling's, does not get in the way.
 #[test]
 fn consume_audio_follows_a_sibling_broadcast_reference() {
 	let origin = id(moq_origin_create());
-	let identity = fresh_identity();
-	let (source, media, broadcast) = publish_sibling_audio(origin, &identity, Some(&identity));
+	let (source, media, broadcast) = publish_sibling_audio(origin, &fresh_identity());
 
 	let consume = request_broadcast(origin, b"a/pub");
 	let catalog_cb = Callback::new();
@@ -6073,39 +6168,6 @@ fn consume_audio_follows_a_sibling_broadcast_reference() {
 	assert_eq!(moq_consume_read_free(frame_id), 0);
 	assert_eq!(moq_consume_audio_cancel(track), 0);
 	assert_eq!(frame_cb.recv_terminal(), 0, "audio close delivers terminal 0");
-	assert_eq!(moq_consume_catalog_free(catalog_id), 0);
-	assert_eq!(moq_consume_catalog_cancel(catalog_task), 0);
-	assert_eq!(catalog_cb.recv_terminal(), 0, "catalog close delivers terminal 0");
-	assert_eq!(moq_consume_close(consume), 0);
-	assert_eq!(moq_publish_media_finish(media), 0);
-	assert_eq!(moq_publish_close(broadcast), 0);
-	assert_eq!(moq_publish_close(source), 0);
-	assert_eq!(moq_origin_close(origin), 0);
-}
-
-/// A rendition naming an identity refuses a sibling proven to serve another stream, rather
-/// than delivering that stream's frames.
-#[test]
-fn consume_audio_refuses_a_sibling_of_another_identity() {
-	let origin = id(moq_origin_create());
-	let (wanted, served) = (fresh_identity(), fresh_identity());
-	let (source, media, broadcast) = publish_sibling_audio(origin, &served, Some(&wanted));
-
-	let consume = request_broadcast(origin, b"a/pub");
-	let catalog_cb = Callback::new();
-	let catalog_task = id(unsafe { moq_consume_catalog(consume, 0, Some(channel_callback), catalog_cb.ptr) });
-	let catalog_id = id(catalog_cb.recv());
-
-	let frame_cb = Callback::new();
-	let _track = id(unsafe { moq_consume_audio(catalog_id, 0, &TEN_SECONDS, Some(channel_callback), frame_cb.ptr) });
-	let payload = b"another stream";
-	assert_eq!(
-		unsafe { moq_publish_media_frame(media, payload.as_ptr(), payload.len(), micros(1_000_000)) },
-		0
-	);
-	let code = frame_cb.recv();
-	assert!(code < 0, "a sibling of another identity is refused, got {code}");
-
 	assert_eq!(moq_consume_catalog_free(catalog_id), 0);
 	assert_eq!(moq_consume_catalog_cancel(catalog_task), 0);
 	assert_eq!(catalog_cb.recv_terminal(), 0, "catalog close delivers terminal 0");
@@ -6182,7 +6244,7 @@ fn decoders_cancel_while_resolving_a_sibling() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
-/// A decoded consumer follows a rendition's sibling reference and identity too, decoding the
+/// A decoded consumer follows a rendition's sibling reference too, decoding the
 /// sibling's track rather than looking for it on the catalog's own broadcast.
 #[test]
 fn decode_audio_follows_a_sibling_broadcast_reference() {
@@ -6223,7 +6285,6 @@ fn decode_audio_follows_a_sibling_broadcast_reference() {
 			(name.clone(), config.clone())
 		};
 		config.broadcast = Some(moq_net::path::Relative::new("./source").unwrap());
-		config.identity = Some(identity.parse().unwrap());
 		let catalog = state.publish.target(Id::try_from(broadcast).unwrap()).unwrap().catalog;
 		catalog
 			.modify(catalog.next_timestamp())
@@ -6614,8 +6675,6 @@ fn video_publish_consume() {
 		container: moq_container::default(),
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -6658,8 +6717,6 @@ fn video_publish_consume() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -7789,8 +7846,6 @@ fn catalog_update_on_new_track() {
 		has_warmup: false,
 		broadcast: std::ptr::null(),
 		broadcast_len: 0,
-		identity: std::ptr::null(),
-		identity_len: 0,
 		track: std::ptr::null(),
 		track_len: 0,
 	};
@@ -8124,8 +8179,8 @@ fn defaults_report_what_a_zeroed_config_dials() {
 		quic.idle_timeout.unwrap_or_default().as_micros() as u64
 	);
 	assert_eq!(
-		config.has_quic_keep_alive.then_some(config.quic_keep_alive_us),
-		quic.keep_alive.map(|d| d.as_micros() as u64)
+		config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
+		quic.ping_interval.map(|d| d.as_micros() as u64)
 	);
 
 	// The backend-dependent knobs have no single value to report, so they come
@@ -8147,20 +8202,20 @@ fn defaults_report_what_a_zeroed_config_dials() {
 	);
 }
 
-/// Presence flags preserve explicit zero durations; keep-alive zero resolves to the
-/// derived interval.
+/// Presence flags preserve explicit zero durations; a zero PING interval resolves to
+/// the derived one.
 #[test]
 fn zero_with_a_flag_set_is_a_real_value() {
 	let mut config = client_config();
-	config.quic_keep_alive_us = 0;
-	config.has_quic_keep_alive = true;
+	config.quic_ping_interval_us = 0;
+	config.has_quic_ping_interval = true;
 	assert_eq!(
-		parsed(&config).quic.keep_alive,
+		parsed(&config).quic.ping_interval,
 		Some((std::time::Duration::ZERO).into())
 	);
 
 	// Without the flag the same zero means nothing at all.
-	assert_eq!(parsed(&client_config()).quic.resolve().keep_alive, None);
+	assert_eq!(parsed(&client_config()).quic.resolve().ping_interval, None);
 }
 
 /// The backoff's `max` and `timeout` each read absent as the default, off as no bound, and
@@ -9032,6 +9087,125 @@ fn a_minted_identity_pins_request_and_follow() {
 	}
 }
 
+/// A group an on-demand track's dropped producer left open while a raw reader across a session
+/// held it is that group's gap on moq-lite and moq-transport alike, so the reader reads on to
+/// the next producer's group instead of ending the track.
+#[test]
+fn raw_track_reads_past_a_group_a_drop_left_open() {
+	let info = || moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
+	let at = |ms| moq_net::Timestamp::from_millis(ms).unwrap();
+	let payload = |frame_id: u32| {
+		let mut frame = moq_frame {
+			payload: std::ptr::null(),
+			payload_size: 0,
+			timestamp: std::ptr::null(),
+			keyframe: false,
+		};
+		assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
+		let payload = unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) }.to_vec();
+		assert_eq!(moq_consume_track_read_free(frame_id), 0);
+		payload
+	};
+
+	for version in ["moq-lite-06", "moq-transport-22"] {
+		let source = id(moq_origin_create());
+		let sink = id(moq_origin_create());
+		// Announced before the session syncs discovery, so the request below finds it.
+		let route = publish(source, "live", moq_net::origin::RouteOptions::default());
+		let mut requests = route.broadcast().requests();
+		let server_cb = Callback::new();
+		let (server, addr, fingerprint) = listen(&server_cb);
+		let url = format!("https://{addr}/");
+		let fingerprints = [moq_str(&fingerprint)];
+		let versions = [moq_str(version)];
+		let mut config = client_config();
+		config.tls_fingerprints = fingerprints.as_ptr();
+		config.tls_fingerprints_len = fingerprints.len();
+		config.tls_host_name = "localhost".as_ptr() as *const c_char;
+		config.tls_host_name_len = "localhost".len();
+		config.versions = versions.as_ptr();
+		config.versions_len = versions.len();
+		let client_cb = States::new();
+		let client = id(unsafe {
+			moq_session_connect(
+				url.as_ptr() as *const c_char,
+				url.len(),
+				&config,
+				source,
+				0,
+				Some(state_callback),
+				client_cb.ptr,
+			)
+		});
+		let session_cb = States::new();
+		let session = id(unsafe {
+			moq_session_request_accept(id(server_cb.recv()), 0, sink, Some(state_callback), session_cb.ptr)
+		});
+		for cb in [&client_cb, &session_cb] {
+			assert_eq!(cb.recv().phase, moq_connection_phase::MOQ_CONNECTION_PHASE_CONNECTED);
+		}
+
+		let consume = request_broadcast(sink, b"live");
+		let frame_cb = Callback::new();
+		// No budget of its own, so only the group's end tells the reader to move on.
+		let mut subscription = moq_subscription_defaults();
+		subscription.delay.max_unlimited = true;
+		let reader = id(unsafe {
+			moq_consume_track(
+				consume,
+				b"video".as_ptr() as *const c_char,
+				b"video".len(),
+				&subscription,
+				Some(channel_callback),
+				frame_cb.ptr,
+			)
+		});
+
+		let first = crate::ffi::RUNTIME
+			.block_on(requests.requested_track())
+			.unwrap()
+			.accept(info());
+		let mut open = first.append_group(at(0)).unwrap();
+		open.write_frame(at(0), b"held".as_slice()).unwrap();
+		assert_eq!(payload(id(frame_cb.recv())), b"held", "{version}");
+		{
+			let _runtime = crate::ffi::RUNTIME.enter();
+			drop((first, open));
+		}
+
+		let next = crate::ffi::RUNTIME
+			.block_on(requests.requested_track())
+			.unwrap()
+			.accept(info());
+		let mut group = next.append_group(at(100)).unwrap();
+		group.write_frame(at(100), b"next".as_slice()).unwrap();
+		group.finish().unwrap();
+		let code = frame_cb.recv();
+		assert!(code > 0, "{version}: the held group ended the track with {code}");
+		assert_eq!(raw_gap(code as u32).0, 0..1, "{version}");
+		let code = frame_cb.recv();
+		assert!(code > 0, "{version}: the track ended after the gap with {code}");
+		assert_eq!(payload(code as u32), b"next", "{version}");
+
+		assert_eq!(moq_consume_track_cancel(reader), 0);
+		assert_eq!(frame_cb.recv_terminal(), 0);
+		assert_eq!(moq_consume_close(consume), 0);
+		assert_eq!(moq_session_close(client), 0);
+		client_cb.recv_terminal();
+		session_cb.recv_terminal();
+		assert!(moq_session_close(session) < 0);
+		assert_eq!(moq_server_close(server), 0);
+		assert_eq!(server_cb.recv_terminal(), 0);
+		{
+			let _runtime = crate::ffi::RUNTIME.enter();
+			drop((next, requests, route));
+		}
+		for origin in [source, sink] {
+			assert_eq!(moq_origin_close(origin), 0);
+		}
+	}
+}
+
 #[test]
 fn server_accepts_a_session() {
 	let served = id(moq_origin_create());
@@ -9113,7 +9287,7 @@ fn server_accepts_a_session() {
 		unsafe { moq_publish_track_frame(track, first.as_ptr(), first.len(), &micros(0)) },
 		0
 	);
-	assert_eq!(moq_consume_track_frame_free(id(frames.recv())), 0);
+	assert_eq!(moq_consume_track_read_free(id(frames.recv())), 0);
 	let tail = vec![42; 64 * 1024];
 	assert_eq!(
 		unsafe { moq_publish_track_frame(track, tail.as_ptr(), tail.len(), &micros(1)) },
@@ -9123,12 +9297,12 @@ fn server_accepts_a_session() {
 	assert_eq!(moq_session_close(session), 0);
 	let frame_id = id(frames.recv());
 	let mut frame: moq_frame = unsafe { std::mem::zeroed() };
-	assert_eq!(unsafe { moq_consume_track_frame(frame_id, &mut frame) }, 0);
+	assert_eq!(unsafe { raw_frame(frame_id, &mut frame) }, 0);
 	assert_eq!(
 		unsafe { std::slice::from_raw_parts(frame.payload, frame.payload_size) },
 		tail
 	);
-	assert_eq!(moq_consume_track_frame_free(frame_id), 0);
+	assert_eq!(moq_consume_track_read_free(frame_id), 0);
 	assert_eq!(frames.recv_terminal(), 0, "the tail ends cleanly");
 	let terminal = session_cb.recv_terminal();
 	assert_eq!((terminal.failure, terminal.connects), (0, 1));

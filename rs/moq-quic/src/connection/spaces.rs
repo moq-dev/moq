@@ -48,9 +48,9 @@ pub(super) struct PacketSpace {
 	/// distinguishing between ECN bleaching and counts having been updated by a near-simultaneous
 	/// ACK already processed in another space.
 	pub(super) ecn_feedback: frame::EcnCounts,
-	/// Whether a packet sent marked on an earlier path was acknowledged since the last ECN
-	/// feedback was read, so the next increase may hold its marks
-	pub(super) ecn_prior_path: bool,
+	/// The highest CE count reported by an ACK of a packet sent marked on an earlier path. Such a
+	/// packet's mark is counted by then, so only CE marks up to this count may be that path's.
+	pub(super) ecn_prior_ce: u64,
 
 	/// Incoming cryptographic handshake stream
 	pub(super) crypto_stream: Assembler,
@@ -88,7 +88,7 @@ impl PacketSpace {
 			lost_packets: Slots::default(),
 			ecn_counters: frame::EcnCounts::ZERO,
 			ecn_feedback: frame::EcnCounts::ZERO,
-			ecn_prior_path: false,
+			ecn_prior_ce: 0,
 
 			crypto_stream: Assembler::new(),
 			crypto_offset: 0,
@@ -100,6 +100,22 @@ impl PacketSpace {
 			immediate_ack_pending: false,
 			sent_with_keys: 0,
 		}
+	}
+
+	/// Drop the keys and the buffers only sending and receiving here used, returning the packets
+	/// still in flight. What later checks read, such as whether the peer acknowledged anything
+	/// here, stays.
+	pub(super) fn discard(&mut self) -> SentPackets {
+		self.crypto = None;
+		self.time_of_last_ack_eliciting_packet = None;
+		self.loss_time = None;
+		// Its probes can never be sent, and one left owed would read as a probe in flight
+		self.loss_probes = 0;
+		self.pending = Retransmits::default();
+		self.pending_acks = PendingAcks::new();
+		self.lost_packets = Slots::default();
+		self.crypto_stream = Assembler::new();
+		mem::take(&mut self.sent_packets)
 	}
 
 	/// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
@@ -118,7 +134,7 @@ impl PacketSpace {
 		&mut self,
 		request_immediate_ack: bool,
 		has_ack_eliciting_data: bool,
-		streams: &StreamsState,
+		streams: &mut StreamsState,
 	) {
 		if self.loss_probes == 0 {
 			return;
@@ -141,14 +157,41 @@ impl PacketSpace {
 			return;
 		}
 
-		// Retransmit the data of the oldest in-flight packet
+		// Retransmit the control frames of the oldest in-flight packets that have any, one packet's
+		// for each probe owed, ahead of the STREAM data that fills the rest. One call can queue
+		// probes for a whole batch, so taking only the oldest would let a STREAM replay too large
+		// for one probe crowd a later lost MAX_DATA out of the next.
+		let mut taken = 0;
 		for packet in self.sent_packets.values_mut() {
+			if taken == self.loss_probes {
+				break;
+			}
 			if !packet.retransmits.is_empty(streams) {
 				// Remove retransmitted data from the old packet so we don't end up retransmitting
 				// it *again* even if the copy we're sending now gets acknowledged.
 				self.pending |= mem::take(&mut packet.retransmits);
-				return;
+				taken += 1;
 			}
+		}
+		let mut queued = taken > 0;
+
+		// STREAM frames stay on the packet, so an ACK of either copy credits the data, and a later
+		// loss of the original resends only what neither ACK covered. A probe of only a PING leaves
+		// recovery to an ACK of it, which loss can withhold for many backed-off PTOs while this copy
+		// would have delivered the data. Nothing queues when every frame was acknowledged or its
+		// stream reset.
+		for (_, packet) in self.sent_packets.range(..) {
+			let mut resent = false;
+			for frame in packet.stream_frames.iter() {
+				resent |= streams.retransmit(frame.clone());
+			}
+			if resent {
+				queued = true;
+				break;
+			}
+		}
+		if queued {
+			return;
 		}
 
 		// Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
@@ -192,6 +235,17 @@ impl PacketSpace {
 			.filter_map(|(_, packet)| packet.retransmits.get())
 			.flat_map(|retransmits| &retransmits.crypto)
 			.chain(&self.pending.crypto)
+	}
+
+	/// Records that an ACK carrying `ecn` acknowledged a packet sent marked on an earlier path.
+	///
+	/// Its counts bound where that packet's mark can show up, whether or not the ACK is read for
+	/// ECN, so nothing outlives it to hide a later increase. An ACK without counts bounds nothing;
+	/// a peer that drops them has ECN turned off by its next ACK of this path's marked packets.
+	pub(super) fn on_prior_path_acked(&mut self, ecn: Option<frame::EcnCounts>) {
+		if let Some(ecn) = ecn {
+			self.ecn_prior_ce = self.ecn_prior_ce.max(ecn.ce);
+		}
 	}
 
 	/// Verifies sanity of an ECN block and returns whether congestion was encountered.

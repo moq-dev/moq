@@ -31,7 +31,7 @@ moq-audio = { workspace = true }
 moq-json = { workspace = true, features = ["async"] }
 moq-mux = { workspace = true, features = ["async"] }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true }
+moq-tokio = { workspace = true, features = ["env-filter", "watch"] }
 # Select the NVIDIA and VAAPI hardware codecs explicitly because workspace
 # defaults are off. The hardware backends dlopen their driver, so neither needs
 # anything on the build host. The software fallback is `openh264`.
@@ -49,7 +49,7 @@ url = { workspace = true }
 cbindgen = "0.29"
 
 [dev-dependencies]
-kio = { workspace = true, features = ["runtime"] }
+kio = { path = "../kio", features = ["runtime"] }
 moq-loc = { path = "../moq-loc" }
 # A peer without MoQ Solicit.
 moq-tokio = { path = "../moq-tokio", default-features = false, features = ["test-support"] }

@@ -875,7 +875,6 @@ dependencies = [
 [[package]]
 name = "kio"
 version = "0.6.2"
-source = "git+https://github.com/kixel-ai/kio?rev=866ef062d86cf4bd81e1f6766baaf95e3f687671#866ef062d86cf4bd81e1f6766baaf95e3f687671"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -888,11 +887,10 @@ dependencies = [
 [[package]]
 name = "kio-macros"
 version = "0.1.0"
-source = "git+https://github.com/kixel-ai/kio?rev=866ef062d86cf4bd81e1f6766baaf95e3f687671#866ef062d86cf4bd81e1f6766baaf95e3f687671"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1051,7 +1049,6 @@ dependencies = [
  "hashbrown 0.17.2",
  "hashlink",
  "kio",
- "moq-pattern",
  "num_enum",
  "rand",
  "rangemap",
@@ -1069,13 +1066,6 @@ dependencies = [
  "cudarc",
  "libloading 0.9.1",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "moq-pattern"
-version = "0.1.2"
-dependencies = [
- "serde",
 ]
 
 [[package]]

@@ -126,7 +126,7 @@ impl Cover {
 	}
 
 	/// The running sum at `key`: how many runs cover it.
-	fn count(&self, key: u64) -> i64 {
+	pub fn count(&self, key: u64) -> i64 {
 		let mut link = &self.root;
 		let mut total = 0;
 		while let Some(node) = link {
