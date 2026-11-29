@@ -65,6 +65,8 @@ export class Consumer<T> {
 
 	/** Get the next event and its frame's timestamp, or `undefined` once the track ends. */
 	next(): Promise<Moq.Timed<Event<T>> | undefined> {
+		// A closed consumer has ended, even while a canceled read is still unwinding.
+		if (this.#closed) return Promise.resolve(undefined);
 		if (this.#reading) throw new Error("multiple calls to next not supported");
 		this.#reading = true;
 		return this.#read().finally(() => {

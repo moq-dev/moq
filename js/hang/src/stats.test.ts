@@ -4,8 +4,8 @@ import { Path } from "@moq/net";
 import * as z from "zod/mini";
 import { MOQ_EPOCH_UNIX_MILLIS } from "./catalog/clock";
 import * as Echo from "./echo";
+import { toWire as wire } from "./snapshot";
 import * as Stats from "./stats";
-import { wire } from "./wire.test-util";
 
 for (const [name, schema] of [
 	["../../../rs/hang/fixtures/stats-snapshot.json", Stats.SnapshotSchema],

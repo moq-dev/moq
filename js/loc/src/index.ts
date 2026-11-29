@@ -79,8 +79,14 @@ export function decode(buf: Uint8Array): Frame {
 	return timescale === undefined ? { timestamp, payload } : { timestamp, timescale, payload };
 }
 
-/** Encode one LOC frame: its 0x10 Timestamp property, preceded by a 0x08 Timescale property when `timescale` is set. */
+/**
+ * Encode one LOC frame: its 0x10 Timestamp property, preceded by a 0x08 Timescale property when
+ * `timescale` is set. Throws a `RangeError` for a timestamp {@link decode} could not read back.
+ */
 export function encode(frame: Frame): Uint8Array {
+	if (!Number.isSafeInteger(frame.timestamp) || frame.timestamp < 0) {
+		throw new RangeError(`loc: timestamp must be a nonnegative safe integer: ${frame.timestamp}`);
+	}
 	// Properties are delta-encoded in ascending type order.
 	const props: Uint8Array[] = [];
 	let prevType = 0;

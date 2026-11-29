@@ -3,7 +3,6 @@ import { Duration } from "@moq/clock";
 import * as Echo from "./echo";
 import * as Health from "./health";
 import * as Stats from "./stats";
-import { wire } from "./wire.test-util";
 
 interface Case {
 	name: string;
@@ -43,7 +42,7 @@ function grade(c: Case, thresholds?: Health.Thresholds): Health.Health {
 
 for (const c of cases) {
 	test(`shared Rust fixture grades as recorded: ${c.name}`, () => {
-		expect(wire(grade(c))).toEqual(c.health);
+		expect(JSON.parse(JSON.stringify(Health.toJSON(grade(c))))).toEqual(c.health);
 	});
 }
 

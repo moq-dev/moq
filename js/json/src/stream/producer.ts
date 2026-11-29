@@ -101,11 +101,12 @@ export class Producer<T> {
 	/** Finish the track, closing the group, and return it as {@link Finished}. */
 	finish(): Finished {
 		if (this.#closed) return this;
-		this.#closed = true;
 		this.#group?.finish();
 		this.#group = undefined;
 		this.#track.finish();
 		this.#track.close();
+		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
+		this.#closed = true;
 		return this;
 	}
 }

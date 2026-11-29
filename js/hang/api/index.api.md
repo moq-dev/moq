@@ -7,6 +7,7 @@ import { $strip } from "zod/v4/core";
 import { U53 } from "@moq/hang/catalog";
 import { ZodMiniCustom } from "zod/mini";
 import { ZodMiniNullable } from "zod/mini";
+import { ZodMiniNumber } from "zod/mini";
 import { ZodMiniObject } from "zod/mini";
 import { ZodMiniOptional } from "zod/mini";
 import { ZodMiniPipe } from "zod/mini";
@@ -23,13 +24,13 @@ export namespace Echo {
 	export type Arrival = infer<typeof Echo.ArrivalSchema>;
 	export const ArrivalSchema: ZodMiniObject<{
 		timestamp: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>;
-		wall: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Wall, U53>>;
+		wall: ZodMiniPipe<ZodMiniNumber<number>, ZodMiniTransform<Net.Clock.Wall, number>>;
 	}, $strip>;
 	export type Rendition = infer<typeof Echo.RenditionSchema>;
 	export const RenditionSchema: ZodMiniObject<{
 		arrival: ZodMiniOptional<ZodMiniPipe<ZodMiniNullable<ZodMiniObject<{
 			timestamp: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Duration, U53>>;
-			wall: ZodMiniPipe<ZodMiniType<U53, number, $ZodTypeInternals<U53, number>>, ZodMiniTransform<Net.Clock.Wall, U53>>;
+			wall: ZodMiniPipe<ZodMiniNumber<number>, ZodMiniTransform<Net.Clock.Wall, number>>;
 		}, $strip>>, ZodMiniTransform<{
 			timestamp: Net.Clock.Duration;
 			wall: Net.Clock.Wall;
@@ -149,6 +150,7 @@ export namespace Health {
 	}
 	export function defaultThresholds(): Health.Thresholds;
 	export function publisher(sample: Health.Sample<Stats.Snapshot>, thresholds?: Health.Thresholds): Health.Health;
+	export function toJSON(health: Health.Health): unknown;
 	export function viewer(sample: Health.Sample<Echo.Snapshot>, thresholds?: Health.Thresholds): Health.Health;
 }
 

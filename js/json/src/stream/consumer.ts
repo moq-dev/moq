@@ -77,6 +77,8 @@ export class Consumer<T> {
 	next(): Promise<Timed<T> | undefined> {
 		// One reader at a time. Two concurrent calls await the same `recvGroup`, so the second would
 		// take the first's group for a rolled log and fail a perfectly good one.
+		// A closed consumer has ended, even while a canceled read is still unwinding.
+		if (this.#closed) return Promise.resolve(undefined);
 		if (this.#reading) throw new Error("multiple calls to next not supported");
 		this.#reading = true;
 		return this.#read().finally(() => {

@@ -8,6 +8,7 @@
 import { Duration } from "@moq/clock";
 import type { Identity, Path } from "@moq/net";
 import type * as Echo from "./echo.ts";
+import { toWire } from "./snapshot.ts";
 import type * as Stats from "./stats.ts";
 
 /** A grade, ordered by severity with `unknown` below every graded one. */
@@ -165,7 +166,7 @@ export interface Health {
 	verdict: Verdict;
 	/** The report is older than `stale`, so every verdict is unknown. */
 	stale?: true;
-	/** The interval the deltas span; absent without a previous report to diff against. */
+	/** The interval the deltas span; absent without a previous report to diff against. Serialize through {@link toJSON}. */
 	interval?: Duration;
 	/** Why the deltas started over instead of spanning the interval. */
 	reset?: Reset;
@@ -173,6 +174,11 @@ export interface Health {
 	transport: Connection;
 	/** Each rendition in the current report, keyed by its catalog ID. */
 	renditions: Record<string, Rendition>;
+}
+
+/** `health` as Rust serializes it, ready for `JSON.stringify`: `interval` in whole milliseconds. */
+export function toJSON(health: Health): unknown {
+	return toWire(health);
 }
 
 /**

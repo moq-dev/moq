@@ -675,13 +675,16 @@ test("range spans the oldest record to the next, on every layer", async () => {
 	expect(consumer.end).toBe(3);
 });
 
-test("a record failing the consumer's schema rejects its read", async () => {
+test("a record failing the consumer's schema rejects its read and every later one", async () => {
 	const track = new Track.Producer("test");
 	const consumer = new Consumer({ track: track.subscribe(), schema: z.object({ n: z.number() }) });
 	const producer = new Producer<unknown>({ track });
 	producer.push({ n: 0 }, key());
 	producer.push({ n: "one" }, key());
+	producer.push({ n: 2 }, key());
 	expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
+	await expect(consumer.next()).rejects.toThrow();
+	// The rejected record is consumed, so delivering index 2 would leave a gap a later pop covers.
 	await expect(consumer.next()).rejects.toThrow();
 });
 

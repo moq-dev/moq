@@ -7,6 +7,7 @@ import { Duration } from "@moq/clock";
 import * as Json from "@moq/json";
 import * as Moq from "@moq/net";
 import type * as z from "zod/mini";
+import { toWire } from "./snapshot.ts";
 
 /** How often a reporter writes: about once a second, as the hang draft asks. */
 export const INTERVAL = Duration.secs(1);
@@ -27,7 +28,7 @@ export class Writer<T, I = T> {
 	/** The report track. */
 	readonly track: Moq.Track.Producer;
 
-	#producer: Json.Snapshot.Producer<I>;
+	#producer: Json.Snapshot.Producer<unknown>;
 	#schema: z.ZodMiniType<T, I>;
 	#closed = false;
 	// The report track is scale-less, so each write names the next group key: past every group a
@@ -35,14 +36,14 @@ export class Writer<T, I = T> {
 	#key = 0n;
 
 	/**
-	 * Create `name` on `broadcast`, validating each report with `schema` before it is written: a
-	 * publisher passes the schema's input (plain numbers, as on the wire) and readers parse its output.
+	 * Create `name` on `broadcast`, parsing each report with `schema` before it is written, so a
+	 * publisher passes the schema's input (plain numbers) and readers get its output.
 	 */
 	constructor(broadcast: Moq.Broadcast.Producer, name: string, schema: z.ZodMiniType<T, I>) {
 		const track = broadcast.createTrack(name, { priority: PRIORITY, compression: "deflate", refresh: REFRESH });
 		if (!track) throw new Error(`the track ${name} already exists`);
 		this.track = track;
-		this.#producer = new Json.Snapshot.Producer<I>({ track: this.track });
+		this.#producer = new Json.Snapshot.Producer<unknown>({ track: this.track });
 		this.#schema = schema;
 	}
 
@@ -54,9 +55,8 @@ export class Writer<T, I = T> {
 	update(value: I): void {
 		if (this.#closed || !this.track.demand().wanted.peek()) return;
 		try {
-			// The input is what goes on the wire: the output may hold values JSON can't, such as a `Duration`.
-			this.#schema.parse(value);
-			this.#producer.update(value, Moq.Time.Timestamp.unscaled(this.#key++));
+			// The parsed output, normalized and stripped of unknown members, back in wire units.
+			this.#producer.update(toWire(this.#schema.parse(value)), Moq.Time.Timestamp.unscaled(this.#key++));
 		} catch (err) {
 			console.warn("a report track failed; closing it", err);
 			this.#closed = true;

@@ -55,6 +55,9 @@ export interface Group {
  */
 export class Decoder<T> {
 	#schema?: z.ZodMiniType<T>;
+	// The schema failure that ended delivery: the rejected record is already consumed, so reading
+	// on would leave a gap that a later pop covers.
+	#failed?: { error: unknown };
 	#generation = 0;
 
 	// Absolute index of the window's front, once a group header has positioned us.
@@ -124,9 +127,11 @@ export class Decoder<T> {
 
 	/**
 	 * Take the next event produced by the frames decoded so far. A pushed record that fails the
-	 * `schema` throws here, when it is delivered: the publisher broke the track's contract.
+	 * `schema` throws here, when it is delivered: the publisher broke the track's contract, so
+	 * every later call throws the same error.
 	 */
 	next(): Event<T> | undefined {
+		if (this.#failed) throw this.#failed.error;
 		const queued = this.#events[this.#nextEvent];
 		if (!queued) {
 			this.#clearEvents();
@@ -145,7 +150,13 @@ export class Decoder<T> {
 	}
 
 	#validate(value: unknown): T {
-		return this.#schema ? this.#schema.parse(value) : (value as T);
+		if (!this.#schema) return value as T;
+		try {
+			return this.#schema.parse(value);
+		} catch (error) {
+			this.#failed = { error };
+			throw error;
+		}
 	}
 
 	#advanceEvent(): void {

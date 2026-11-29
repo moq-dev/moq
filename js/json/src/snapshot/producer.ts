@@ -228,7 +228,6 @@ export class Producer<T> {
 
 	#close(abort?: Error): void {
 		if (this.#closed) return;
-		this.#closed = true;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
 		if (abort) this.#group?.abort(abort);
@@ -244,6 +243,8 @@ export class Producer<T> {
 			this.#track.finish();
 			this.#track.close();
 		}
+		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
+		this.#closed = true;
 	}
 }
 

@@ -18,7 +18,8 @@ export const ArrivalSchema = z.object({
 	timestamp: millisSchema,
 	// Arrival wall time, in milliseconds since the MoQ epoch on the wire.
 	wall: z.pipe(
-		u53Schema,
+		// Bounded so the Unix time it shifts to stays an exact integer.
+		z.number().check(z.int(), z.nonnegative(), z.lte(Number.MAX_SAFE_INTEGER - MOQ_EPOCH_UNIX_MILLIS)),
 		z.transform((millis) => Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + millis)),
 	),
 });

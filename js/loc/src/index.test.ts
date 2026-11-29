@@ -114,3 +114,9 @@ test("decode rejects a timestamp past 2^53 - 1 instead of rounding", () => {
 	const props = concat(Varint.encode(PROP_TIMESTAMP), Varint.encode(2n ** 53n));
 	expect(() => decode(buildFrame(props, new Uint8Array()))).toThrow(/larger than 53-bits/);
 });
+
+test("encode refuses a timestamp decode could not read back", () => {
+	for (const timestamp of [2 ** 53, -1, 1.5]) {
+		expect(() => encode({ timestamp, payload: new Uint8Array() })).toThrow(RangeError);
+	}
+});
