@@ -151,7 +151,10 @@ async fn main() -> anyhow::Result<()> {
 						commands.next_line().await?.as_deref() == Some(&format!("datagram {sequence}")),
 						"missing datagram command"
 					);
-					track.append(moq_net::Timestamp::unscaled(sequence), vec![sequence as u8; 900])?;
+					track.write(moq_net::datagram::Datagram::new(
+						moq_net::Timestamp::unscaled(sequence),
+						vec![sequence as u8; 900],
+					))?;
 				}
 				ensure!(
 					commands.next_line().await?.as_deref() == Some("clean end"),
@@ -240,7 +243,6 @@ async fn main() -> anyhow::Result<()> {
 				println!("datagram ready");
 				for sequence in 0..GROUPS {
 					let frame = track.recv().await?.context("missing datagram")?;
-					ensure!(frame.sequence == sequence, "wrong datagram sequence");
 					ensure!(frame.payload.len() == 900, "truncated datagram");
 					ensure!(
 						frame.payload.iter().all(|byte| *byte == sequence as u8),
@@ -248,7 +250,7 @@ async fn main() -> anyhow::Result<()> {
 					);
 					ensure!(
 						frame.timestamp == moq_net::Timestamp::unscaled(sequence),
-						"datagram timestamp is not its sequence"
+						"wrong datagram timestamp"
 					);
 					println!("datagram {sequence}");
 				}
