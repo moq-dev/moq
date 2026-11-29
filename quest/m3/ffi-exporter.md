@@ -94,9 +94,9 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   moq-ffi's wheels and XCFramework come from rust2's shared `bindings.yml`
   builder, published by the `release.yml` that
   `package.py init --manifest-path rs/moq-ffi/Cargo.toml --swift-mirror moq-dev/moq-swift-ffi --maven-group dev.moq`
-  writes at the rust2 commit moq pins, plus `features: openh264` (replacing the
-  generated Maven Central publish job with the `maven.moq.dev` B2 publish path
-  below). It publishes
+  writes at the rust2 commit moq pins, plus `features: openh264` (with Kotlin
+  routed to `maven.moq.dev` rather than Maven Central as below, without hand
+  edits that a `package.py init` re-init would overwrite). It publishes
   on the `moq-ffi-v*` tags moq already cuts. Register it as `moq-ffi`'s PyPI
   trusted publisher in place of `release-py-ffi.yml`, then delete
   `release-py-ffi.yml`, `release-swift-ffi.yml`,
@@ -206,11 +206,13 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     release a month even at 45.9 MB; deferring the choice).
   - **Routing Kotlin publication to `maven.moq.dev`:** pass
     `--maven-group dev.moq` to `package.py init` so `bindings.yml` builds
-    `<crate>-maven` and `<crate>-android-symbols`, and replace the generated
-    Maven Central publish job (which would otherwise push to Central) with a
-    two-stage B2 publish path (or add a custom/B2 publish mode to `rust2`'s
-    template so `release.yml` stays a clean `package.py init` re-init). Because
-    `rust2`'s `<crate>-maven` artifact carries checksums
+    `<crate>-maven` and `<crate>-android-symbols`. Do not hand-edit the
+    generated `release.yml` to swap out Central (a later `rust2` pin bump
+    re-running `package.py init` would restore the Central job and drop B2):
+    instead, add a B2/custom Maven publish mode to `rust2`'s `package.py init`
+    template (or make reapplying the B2 signing and upload jobs an automated
+    part of regeneration) so every `package.py init` run keeps Central off and
+    preserves B2. Because `rust2`'s `<crate>-maven` artifact carries checksums
     without detached `.asc` PGP signatures and `infra/maven/upload.py` rejects
     unsigned files (and refuses mismatched signatures on retry), sign and stage
     `<crate>-maven` once into a signed staging artifact before the B2 upload
