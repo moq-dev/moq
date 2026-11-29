@@ -220,7 +220,13 @@ maven_exists() {
 
     local body code
     body=$(mktemp)
-    code=$(curl -s -o "$body" -w '%{http_code}' --max-time 10 --retry 3 --retry-connrefused "$url" 2>/dev/null || true)
+    # A transfer that dies mid-body exits nonzero even after a 200, and a
+    # truncated listing must not read as a missing version.
+    if ! code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 10 --retry 3 --retry-connrefused "$url"); then
+        rm -f "$body"
+        echo "Failed to fetch $url" >&2
+        exit 1
+    fi
 
     local exists
     case "$code" in
