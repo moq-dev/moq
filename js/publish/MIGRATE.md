@@ -21,7 +21,7 @@ To monitor the microphone, play the track through a context of your own.
 
 `Broadcast`'s `maxAge` input accepts `null` for no publisher limit on its media tracks; omitted is still 30 seconds (`Container.MAX_AGE` from `@moq/hang`). With `null`, on-demand audio keeps 30 seconds of raw PCM, since raw history needs a finite bound.
 The catalog track now advertises `@moq/net`'s zero default instead of `Number.MAX_SAFE_INTEGER`, as Rust's catalog does. A late viewer still reads an unchanged catalog, since only a superseded group goes stale.
-Tracks an application creates on `broadcast.out.active` follow `@moq/net` and default to a zero max age; pass `maxAge: null` (or a window) where readers reach back for history.
+Tracks an application creates on `broadcast.net` follow `@moq/net` and default to a zero max age; pass `maxAge: null` (or a window) where readers reach back for history.
 
 ### The catalog declares `media.join.interval` and moves `clock` to `media.clock` ([#7652](https://github.com/moq-dev/moq/pull/7652))
 
@@ -54,9 +54,9 @@ An element still set to `never`, or any other invalid value, throws and does not
 `Net.Time.Milli` and the other duration units moved to `@moq/clock`, which `@moq/publish` re-exports as `Clock`.
 Replace `Net.Time.Milli` with `Clock.Milli`, or import from `@moq/clock` directly.
 
-### `Broadcast.out.active` is read-only
+### `Broadcast.net` is read-only
 
-`Broadcast.out.active` (formerly `Broadcast.net`) is a `Getter` instead of a writable `Signal`.
+`Broadcast.net` is a `Getter` instead of a writable `Signal`.
 Read it with `get` or `peek` as before; the broadcast alone replaces the producer.
 
 ### AAC encoding support is a `Level`
@@ -77,7 +77,7 @@ Code that read a missing rendition as disabled should check `catalog.video?.rend
 ### Tracks persist for the broadcast's life (#5068)
 
 `Rendition.close()` no longer closes the network track.
-A `maxAge` change, or replacing a closed rendition track, recreates `broadcast.out.active`, and registering a name under a different kind on the same network broadcast throws.
+A `maxAge` change, or replacing a closed rendition track, recreates `broadcast.net`, and registering a name under a different kind on the same network broadcast throws.
 
 ### `OpusConfig.usedtx` is removed
 
