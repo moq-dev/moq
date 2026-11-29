@@ -8,7 +8,7 @@ of a plain track does. Today it hands out the group and never reports the gap.
 
 ## Plan
 
-Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ pulled back from `m3` to `m2` (reversing [moq-dev/moq#9842](https://github.com/moq-dev/moq/pull/9842)) because [moq-dev/moq#9529](https://github.com/moq-dev/moq/pull/9529)'s newest-first default makes a drop and higher group landing in the same poll the common case on fronts. Its blocker [relayed-refused-fill-gap](/quest/m1/relayed-refused-fill-gap.md) stays in `m1` only while claimed by [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830) (`quest mv` refuses claimed quests, per `/quest/README.md`), and this quest's `Required` link keeps it a transitive `0.22.0` cut blocker; if `#9830`'s claim ends unfinished, move it to `m2`.
+Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ pulled back from `m3` to `m2` (reversing [moq-dev/moq#9842](https://github.com/moq-dev/moq/pull/9842)) because [moq-dev/moq#9529](https://github.com/moq-dev/moq/pull/9529)'s newest-first default makes a drop and higher group landing in the same poll the common case on fronts. Updated 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes): its blocker `quest/m1/relayed-refused-fill-gap.md` (and [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830)) was absorbed into [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md), which this quest now requires.
 
 Kept by the maintainer on 2026-11-24 ([pick round](https://github.com/moq-dev/moq/pull/9529#issuecomment-7140096782)).
 
@@ -27,9 +27,9 @@ Why: `Ordered::poll_item` in `rs/moq-net/src/model/track.rs` calls `find_gap` on
 comes back empty, so a group ready in the same poll goes out first and the gap below it is
 passed. Calling `find_gap(false)` before every read fixes the repro, but it also makes
 `waiting_time_start::a_range_before_every_group_reads_past_it` fail: see
-[A relayed reader reports a refused fill as a gap](/quest/m1/relayed-refused-fill-gap.md), which
+[Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md), which
 lands first or with it.
 
 ## Required
 
-- [A relayed reader reports a refused fill as a gap](/quest/m1/relayed-refused-fill-gap.md) - the discrepancy the fix unmasks
+- [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - the local/relay gap discrepancy the fix unmasks
