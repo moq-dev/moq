@@ -104,6 +104,24 @@ can_run_on_host() {
     [[ "$target" == "$HOST_TARGET" ]]
 }
 
+# The Android library links its C++ runtime statically, through link flags in
+# .cargo/config.toml that an exported RUSTFLAGS drops. Refuse a library that
+# needs libc++_shared.so, which no package ships, or leaves the C++ ABI
+# undefined: either fails only in the app's `System.loadLibrary`.
+check_android_library() {
+    local ndk="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}" bin
+    bin=$(echo "$ndk"/toolchains/llvm/prebuilt/*/bin)
+    if [[ ! -x "$bin/llvm-nm" || ! -x "$bin/llvm-readelf" ]]; then
+        echo "Error: no NDK llvm-nm / llvm-readelf under ANDROID_NDK_HOME ('$ndk')" >&2
+        exit 1
+    fi
+    if "$bin/llvm-readelf" -d "$1" | grep -q 'libc++_shared' ||
+        "$bin/llvm-nm" -D --undefined-only "$1" | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'; then
+        echo "Error: $1 does not carry its C++ runtime; is RUSTFLAGS set?" >&2
+        exit 1
+    fi
+}
+
 # Build the library for a single target
 build_target() {
     local target="$1"
@@ -128,6 +146,7 @@ build_target() {
         # MediaCodec's floor, matching kt/'s minSdk.
         (cd "$WORKSPACE_DIR" && cargo ndk --target "$target" --platform 26 -- "${cargo_args[@]}")
         BUILT_LIBRARY="$TARGET_BASE_DIR/$target/release/libmoq_ffi.so"
+        check_android_library "$BUILT_LIBRARY"
         return
     else
         # Set up cross-compilation for Linux ARM64

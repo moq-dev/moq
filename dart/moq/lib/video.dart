@@ -56,8 +56,8 @@ typedef HardwareEncoder = HardwareMoqVideoEncoderKind;
 /// Software only (openh264, H.264 only).
 typedef SoftwareEncoder = SoftwareMoqVideoEncoderKind;
 
-/// A specific backend by name, such as `videotoolbox`, `mediafoundation`, `mediacodec`, or
-/// `openh264`.
+/// A specific backend by name, such as `videotoolbox`, `mediafoundation`, `mediacodec`, `nvenc`,
+/// `vaapi`, or `openh264`.
 typedef NamedEncoder = NamedMoqVideoEncoderKind;
 
 /// Input, codec settings, and publication ownership for a producer.

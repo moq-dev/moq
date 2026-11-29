@@ -757,4 +757,33 @@ mod tests {
 		assert!(first.keyframe);
 		moq_mux::codec::h264::config(&first.payload).expect("a keyframe carrying its own parameter sets");
 	}
+
+	/// A flush drains the codec through end of stream, and the pictures after it
+	/// still encode, opening with a keyframe.
+	#[test]
+	#[ignore = "needs an Android device or emulator: just rs android-test"]
+	fn encodes_again_after_a_flush() {
+		let config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		let mut backend = MediaCodec::open(&config).expect("a MediaCodec encoder");
+
+		let size = config.size();
+		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
+		let mut run = |frames: std::ops::Range<u64>| {
+			let mut encoded = Vec::new();
+			for index in frames {
+				let frame = Frame::new(crate::Surface::I420(i420.clone()), timestamp(index * 33_333));
+				encoded.extend(backend.encode_all(&frame, index == 0).unwrap());
+			}
+			encoded.extend(backend.flush_all().unwrap());
+			encoded
+		};
+
+		// The encoder may drop a picture when no input buffer frees in time, so
+		// count none exactly; a codec stuck at end of stream encodes nothing.
+		assert!(!run(0..5).is_empty(), "nothing encoded before the flush");
+		let after = run(5..10);
+		let first = after.first().expect("nothing encoded after the flush");
+		assert!(first.keyframe, "the first picture after a flush is a keyframe");
+		assert!(after.iter().all(|unit| unit.timestamp >= timestamp(5 * 33_333)));
+	}
 }
