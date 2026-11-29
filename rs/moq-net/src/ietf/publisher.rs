@@ -1745,7 +1745,12 @@ impl Serving {
 						.datagrams
 						.take()
 						.or_else(|| broadcast.datagrams_live(&request.msg.track_name));
-					if let Some(datagrams) = datagrams {
+					// A source that keeps the kinds apart carries a datagram beside a stream track
+					// of its name only as another track, which this draft keys the same way, so
+					// the stream track alone answers a name that has one.
+					if let Some(datagrams) = datagrams
+						&& (serve.datagram_track.is_some() || !broadcast.distinguishes_kinds())
+					{
 						serve = serve.with_datagrams(datagrams, broadcast.has_local_datagrams());
 					}
 					if self.resuming {
@@ -7304,9 +7309,9 @@ impl TrackServe {
 					}
 				},
 			};
-			let datagram = match forward.consumer.poll_recv(waiter) {
+			let (datagram, wire) = match forward.consumer.poll_recv_wire(waiter) {
 				Poll::Pending => return,
-				Poll::Ready(Ok(Some(datagram))) => datagram,
+				Poll::Ready(Ok(Some(next))) => next,
 				Poll::Ready(Ok(None)) => {
 					self.datagrams = None;
 					if let Some(track) = &self.datagram_track {
@@ -7323,15 +7328,19 @@ impl TrackServe {
 					return;
 				}
 			};
+			// A datagram that crossed a legacy hop keeps its key; any other is keyed by its
+			// timestamp, as a group is by its start.
+			let key = wire.unwrap_or(datagram.timestamp.value());
 			let sent = emit_datagram(
 				&self.session,
 				self.version,
 				self.request_id.0,
 				SendOptions {
 					group: self.ranking.group.as_ref(),
-					priority: crate::priority::in_group(datagram.sequence, 0, self.ranking.order),
+					priority: crate::priority::in_group(key, 0, self.ranking.order),
 				},
 				publisher,
+				key,
 				&datagram,
 			);
 			if sent {
@@ -7349,11 +7358,12 @@ fn emit_datagram(
 	alias: u64,
 	options: SendOptions<'_, GroupOf<Transport>>,
 	publisher: i8,
+	key: u64,
 	datagram: &crate::datagram::Datagram,
 ) -> bool {
 	let body = ietf::ObjectDatagram {
 		track_alias: alias,
-		group_id: datagram.sequence,
+		group_id: key,
 		object_id: None,
 		publisher_priority: Some(super::priority::to_wire(publisher)),
 		end_of_group: true,
@@ -7361,16 +7371,13 @@ fn emit_datagram(
 		body: ietf::DatagramBody::Payload(datagram.payload.clone()),
 	};
 	let Ok(body) = body.encode_bytes(version) else {
-		tracing::debug!(
-			sequence = datagram.sequence,
-			"dropping a datagram this draft cannot encode"
-		);
+		tracing::debug!(key, "dropping a datagram this draft cannot encode");
 		return false;
 	};
 	let max = session.max_datagram_size();
 	if body.len() > max {
 		tracing::debug!(
-			sequence = datagram.sequence,
+			key,
 			size = body.len(),
 			max,
 			"dropping datagram larger than the transport limit"
@@ -10935,7 +10942,7 @@ mod serve_tests {
 			serving.track.poll_recv_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(None))
 		));
-		datagrams.append(crate::Timestamp::unscaled(0), &b"live"[..]).unwrap();
+		datagrams.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), &b"live"[..])).unwrap();
 		assert!(serving.poll(&kio::Waiter::noop()).is_pending());
 		assert_eq!(session.log.datagrams.lock().unwrap().len(), 1);
 	}
@@ -10965,7 +10972,7 @@ mod serve_tests {
 				let mut serve = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, msg));
 				serve_until(serve.as_mut(), "SUBSCRIBE_OK", || !h.log.trail().is_empty()).await;
 				if !start_paused {
-					datagrams.append(crate::Timestamp::unscaled(0), &b"before"[..]).unwrap();
+					datagrams.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), &b"before"[..])).unwrap();
 					serve_until(serve.as_mut(), "the datagram", || {
 						h.log.datagrams.lock().unwrap().len() == 1
 					})
@@ -10974,10 +10981,10 @@ mod serve_tests {
 				}
 				serve_until(serve.as_mut(), "demand released", || datagrams.priority().is_none()).await;
 				let sent = h.log.datagrams.lock().unwrap().len();
-				datagrams.append(crate::Timestamp::unscaled(1), &b"paused"[..]).unwrap();
+				datagrams.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(1), &b"paused"[..])).unwrap();
 				request.push(&forward_update(version, 4, true));
 				serve_until(serve.as_mut(), "resumed demand", || datagrams.priority().is_some()).await;
-				datagrams.append(crate::Timestamp::unscaled(2), &b"after"[..]).unwrap();
+				datagrams.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(2), &b"after"[..])).unwrap();
 				serve_until(serve.as_mut(), "the resumed datagram", || {
 					h.log.datagrams.lock().unwrap().len() == sent + 1
 				})

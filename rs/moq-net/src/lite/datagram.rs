@@ -1,14 +1,15 @@
 //! moq-lite datagrams: QUIC datagram bodies, and lite-07's request for a datagram track.
 //!
-//! A body is `subscribe (i) | sequence (i) | timestamp (i) | payload (b)`. Lite-07 prefixes it
-//! with type 0x0, its only datagram type.
+//! Lite-05/06 carry `subscribe (i) | sequence (i) | timestamp (i) | payload (b)`; lite-07
+//! prefixes `type (i) = 0x0 | subscribe (i) | timestamp (i) | payload (b)`, its only datagram
+//! type, and has no sequence.
 //! The payload runs to the datagram boundary, so unlike a [`super::Message`] there is no
 //! inner length prefix.
 //!
 //! On lite-05/06 a body is a single-frame group on a SUBSCRIBE subscription, its sequence
 //! the group's. On lite-07 it is a datagram of a datagram track, subscribed through a
-//! Datagrams Stream ([`Datagrams`]), its sequence the datagram track's own. The model
-//! counterpart is [`crate::datagram::Datagram`].
+//! Datagrams Stream ([`Datagrams`]), keyed by its timestamp alone. The model counterpart is
+//! [`crate::datagram::Datagram`].
 
 use std::borrow::Cow;
 
@@ -26,11 +27,11 @@ use super::{Message, Version};
 pub struct Datagram {
 	/// Subscribe ID this datagram is delivered on.
 	pub subscribe: u64,
-	/// The datagram's sequence: its group's on lite-05/06, the datagram track's on lite-07.
-	pub sequence: u64,
-	/// Absolute presentation timestamp in the track's wire timescale. A scale-less track's
-	/// is the bare value its producer gave, which is the datagram's sequence (see
-	/// [`Version::wire_timescale`]).
+	/// The datagram's group on lite-05/06, which carry one. Lite-07 has none: `None` on
+	/// decode, and ignored on encode.
+	pub sequence: Option<u64>,
+	/// The datagram's key in the track's wire timescale. A scale-less track's is the bare
+	/// value its producer gave (see [`Version::wire_timescale`]).
 	pub timestamp: u64,
 	/// The payload, delimited by the datagram boundary.
 	pub payload: Bytes,
@@ -46,7 +47,9 @@ impl Encode<Version> for Datagram {
 			w.varint(0x0)?;
 		}
 		w.varint(self.subscribe)?;
-		w.varint(self.sequence)?;
+		if !version.has_datagram_tracks() {
+			w.varint(self.sequence.ok_or(EncodeError::Version)?)?;
+		}
 		w.varint(self.timestamp)?;
 
 		// Payload runs to the datagram boundary: written raw, no length prefix.
@@ -72,7 +75,10 @@ impl Datagram {
 			return Err(DecodeError::InvalidValue);
 		}
 		let subscribe = r.varint()?;
-		let sequence = r.varint()?;
+		let sequence = match version.has_datagram_tracks() {
+			true => None,
+			false => Some(r.varint()?),
+		};
 		let timestamp = r.varint()?;
 
 		// Everything remaining is the payload (the datagram boundary delimits it).
@@ -261,15 +267,30 @@ mod test {
 	fn roundtrip() {
 		let original = Datagram {
 			subscribe: 1,
-			sequence: 42,
+			sequence: Some(42),
 			timestamp: 1_000,
 			payload: Bytes::from_static(b"hello"),
 		};
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		for version in [Version::Lite05, Version::Lite06] {
 			let buf = original.encode_bytes(version).unwrap();
 			let decoded = Datagram::decode(buf, version).unwrap();
 			assert_eq!(decoded, original);
 		}
+		// Lite-07 has no sequence.
+		let buf = original.encode_bytes(Version::Lite07).unwrap();
+		let decoded = Datagram::decode(buf, Version::Lite07).unwrap();
+		assert_eq!(decoded, Datagram { sequence: None, ..original });
+	}
+
+	#[test]
+	fn a_legacy_datagram_needs_its_sequence() {
+		let dg = Datagram {
+			subscribe: 1,
+			sequence: None,
+			timestamp: 3,
+			payload: Bytes::from_static(b"x"),
+		};
+		assert!(dg.encode_bytes(Version::Lite06).is_err());
 	}
 
 	#[test]
@@ -278,7 +299,7 @@ mod test {
 		// varints followed by the raw bytes (5 here) with nothing in between.
 		let dg = Datagram {
 			subscribe: 1,
-			sequence: 2,
+			sequence: Some(2),
 			timestamp: 3,
 			payload: Bytes::from_static(b"world"),
 		};
@@ -289,15 +310,15 @@ mod test {
 
 	#[test]
 	fn a_scale_less_lite07_datagram_carries_its_bare_timestamp() {
-		// A scale-less track's timestamp is the producer's bare value, still on the wire.
+		// A scale-less track's timestamp is the producer's bare value, its only key.
 		let dg = Datagram {
 			subscribe: 1,
-			sequence: 2,
+			sequence: None,
 			timestamp: 2,
 			payload: Bytes::from_static(b"world"),
 		};
 		let buf = dg.encode_bytes(Version::Lite07).unwrap();
-		assert_eq!(&buf[..], b"\x00\x01\x02\x02world");
+		assert_eq!(&buf[..], b"\x00\x01\x02world");
 		assert_eq!(Datagram::decode(buf, Version::Lite07).unwrap(), dg);
 	}
 
@@ -305,7 +326,7 @@ mod test {
 	fn rejects_old_versions() {
 		let dg = Datagram {
 			subscribe: 1,
-			sequence: 2,
+			sequence: Some(2),
 			timestamp: 3,
 			payload: Bytes::from_static(b"x"),
 		};

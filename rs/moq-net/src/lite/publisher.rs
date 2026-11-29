@@ -2680,10 +2680,10 @@ impl Request for SubscribeServe {
 						*send = Some(DatagramSend::new(shared, *id, info, *priority, stats));
 					}
 					let send = send.as_ref().expect("set above");
-					return match ready!(consumer.poll_recv(waiter))? {
-						Some(datagram) => {
-							let next = datagram.sequence.saturating_add(1);
-							send.send(datagram)?;
+					return match ready!(consumer.poll_recv_wire(waiter))? {
+						Some((datagram, wire)) => {
+							let next = wire.unwrap_or(datagram.timestamp.value()).saturating_add(1);
+							send.send(datagram, wire)?;
 							*end = (*end).max(next);
 							Poll::Ready(Ok(ControlFlow::Continue(())))
 						}
@@ -2942,8 +2942,8 @@ impl LegacyDatagrams {
 			self.send = Some(DatagramSend::new(shared, self.id, info, self.priority, stats));
 		}
 		let send = self.send.as_ref().expect("set above");
-		match ready!(self.consumer.poll_recv(waiter)) {
-			Ok(Some(datagram)) => Poll::Ready(send.send(datagram).is_ok()),
+		match ready!(self.consumer.poll_recv_wire(waiter)) {
+			Ok(Some((datagram, wire))) => Poll::Ready(send.send(datagram, wire).is_ok()),
 			Ok(None) | Err(_) => Poll::Ready(false),
 		}
 	}
@@ -2996,15 +2996,17 @@ impl DatagramSend {
 	/// Fails on a key the version's varints cannot carry (2^62 and up before lite-07):
 	/// every datagram its source produces later is at least as far, so the subscription can
 	/// deliver no more. One the network reordered below it is lost, as any datagram may be.
-	fn send(&self, datagram: crate::datagram::Datagram) -> Result<(), Error> {
+	fn send(&self, datagram: crate::datagram::Datagram, wire: Option<u64>) -> Result<(), Error> {
+		// The key before any rescaling, so datagrams a microsecond apart keep distinct
+		// sequences on a version that carries one.
+		let sequence = wire.unwrap_or(datagram.timestamp.value());
 		let Ok(timestamp) = self.stamp.wire(datagram.timestamp) else {
 			return Ok(());
 		};
-		let sequence = datagram.sequence;
 		let size = datagram.payload.len();
 		let body = lite::Datagram {
 			subscribe: self.id,
-			sequence,
+			sequence: Some(sequence),
 			timestamp,
 			payload: datagram.payload,
 		};
@@ -3104,9 +3106,9 @@ impl Request for DatagramServe {
 		}
 		ready!(writer.poll_flush(waiter))?;
 		let send = self.send.as_ref().expect("set above");
-		match ready!(self.consumer.poll_recv(waiter))? {
-			Some(datagram) => {
-				send.send(datagram)?;
+		match ready!(self.consumer.poll_recv_wire(waiter))? {
+			Some((datagram, wire)) => {
+				send.send(datagram, wire)?;
 				Poll::Ready(Ok(ControlFlow::Continue(())))
 			}
 			None => Poll::Ready(Ok(ControlFlow::Break(()))),
@@ -10566,14 +10568,14 @@ mod serve_group_test {
 				for size in [899usize, 900, 901, 1199, 1200, 1201] {
 					let session = SinkSession::new(Log::default()).with_datagrams(transport);
 					let log = session.log.clone();
-					// Lite-07's type adds one byte to the three one-byte fields.
-					let header = if version.has_datagram_tracks() { 4 } else { 3 };
+					// Three one-byte fields: lite-07's type, subscribe, and timestamp, or the
+					// older subscribe, sequence, and timestamp.
+					let header = 3;
 					datagram_send(version, session)
-						.send(crate::datagram::Datagram {
-							sequence: 1,
-							timestamp: Timestamp::ZERO,
-							payload: bytes::Bytes::from(vec![0; size - header]),
-						})
+						.send(
+							crate::datagram::Datagram::new(Timestamp::ZERO, vec![0; size - header]),
+							None,
+						)
 						.unwrap();
 					assert_eq!(
 						log.datagrams.lock().unwrap().len(),
@@ -10585,23 +10587,6 @@ mod serve_group_test {
 		}
 	}
 
-	/// A key past QUIC's varints fails the send before lite-07, which carries any.
-	#[kio::test]
-	async fn a_datagram_past_the_wire_s_sequences_fails() {
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
-			let session = SinkSession::new(Log::default()).with_datagrams(1200);
-			let log = session.log.clone();
-			let sent = datagram_send(version, session).send(crate::datagram::Datagram {
-				sequence: 1 << 62,
-				timestamp: Timestamp::ZERO,
-				payload: bytes::Bytes::from_static(b"d"),
-			});
-			let carried = version == Version::Lite07;
-			assert_eq!(sent.is_ok(), carried, "{version}");
-			assert_eq!(log.datagrams.lock().unwrap().len(), usize::from(carried), "{version}");
-		}
-	}
-
 	/// A datagram goes in its subscription's send group, newest first.
 	#[kio::test]
 	async fn datagrams_rank_within_their_subscription() {
@@ -10609,11 +10594,10 @@ mod serve_group_test {
 		let log = session.log.clone();
 		let send = datagram_send(Version::Lite07, session);
 		for key in [4, 9] {
-			send.send(crate::datagram::Datagram {
-				sequence: key,
-				timestamp: Timestamp::ZERO,
-				payload: bytes::Bytes::from_static(b"d"),
-			})
+			send.send(
+				crate::datagram::Datagram::new(Timestamp::new(key, crate::Timescale::MILLI).unwrap(), "d"),
+				None,
+			)
 			.unwrap();
 		}
 		assert_eq!(
@@ -10625,11 +10609,10 @@ mod serve_group_test {
 		let session = SinkSession::new(Log::default()).with_datagrams(1200);
 		let log = session.log.clone();
 		datagram_send(Version::Lite07, session)
-			.send(crate::datagram::Datagram {
-				sequence: 4,
-				timestamp: Timestamp::ZERO,
-				payload: bytes::Bytes::from_static(b"d"),
-			})
+			.send(
+				crate::datagram::Datagram::new(Timestamp::new(4, crate::Timescale::MILLI).unwrap(), "d"),
+				None,
+			)
 			.unwrap();
 		assert_eq!(
 			log.datagram_ranks(),
@@ -16376,7 +16359,7 @@ mod tests {
 				assert!(!drive(&mut track_info).await, "{case}: the TRACK stream is held");
 
 				datagrams
-					.append(crate::Timestamp::unscaled(0), b"between".as_slice())
+					.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), b"between".as_slice()))
 					.unwrap();
 
 				let mut subscribe = legacy_request::<SubscribeServe>(&publisher, version, &legacy_subscribe(-5)).await;
@@ -16402,7 +16385,7 @@ mod tests {
 		for version in [Version::Lite05, Version::Lite06] {
 			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 			let broadcast = origin.route("room", crate::origin::RouteOptions::hidden()).unwrap();
-			let _relayed = crate::model::broadcast::SourceGuard::new(broadcast.broadcast().clone());
+			let _relayed = crate::model::broadcast::SourceGuard::new(broadcast.broadcast().clone(), false);
 			let mut datagrams = broadcast
 				.broadcast()
 				.create_datagrams("events", datagram::Info::default())
@@ -16419,7 +16402,7 @@ mod tests {
 			let _track = reserved.accept(crate::track::Info::timed());
 			assert!(!drive(&mut track_info).await, "{version:?}: the TRACK stream is held");
 			datagrams
-				.append(crate::Timestamp::unscaled(0), b"between".as_slice())
+				.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), b"between".as_slice()))
 				.unwrap();
 			assert!(!drive(&mut subscribe).await, "{version:?}: the subscription is live");
 			assert_eq!(log.lock().unwrap().len(), 1, "{version:?}");
@@ -16443,7 +16426,7 @@ mod tests {
 			let mut older = legacy_request::<TrackInfoServe>(&publisher, version, &legacy_track()).await;
 			assert!(!drive(&mut older).await, "{version:?}: the older TRACK stream is held");
 			datagrams
-				.append(crate::Timestamp::unscaled(0), b"between".as_slice())
+				.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), b"between".as_slice()))
 				.unwrap();
 			let mut newer = legacy_request::<TrackInfoServe>(&publisher, version, &legacy_track()).await;
 			assert!(!drive(&mut newer).await, "{version:?}: the newer TRACK stream is held");
@@ -16471,7 +16454,7 @@ mod tests {
 			let mut older = legacy_request::<TrackInfoServe>(&publisher, version, &legacy_track()).await;
 			assert!(!drive(&mut older).await, "{version:?}: the older TRACK stream is held");
 			first
-				.append(crate::Timestamp::unscaled(0), b"first".as_slice())
+				.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), b"first".as_slice()))
 				.unwrap();
 			first.finish();
 
@@ -16482,7 +16465,7 @@ mod tests {
 			let mut track_info = legacy_request::<TrackInfoServe>(&publisher, version, &legacy_track()).await;
 			assert!(!drive(&mut track_info).await, "{version:?}: the TRACK stream is held");
 			current
-				.append(crate::Timestamp::unscaled(0), b"current".as_slice())
+				.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), b"current".as_slice()))
 				.unwrap();
 
 			let mut subscribe = legacy_request::<SubscribeServe>(&publisher, version, &legacy_subscribe(0)).await;

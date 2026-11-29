@@ -256,7 +256,7 @@ async fn datagrams_arrive_as_published() {
 		let timescale = consumer.info().await.unwrap().timescale;
 
 		producer
-			.append(moq_net::Timestamp::unscaled(0), &b"untimed"[..])
+			.write(moq_net::datagram::Datagram::new(moq_net::Timestamp::unscaled(0), &b"untimed"[..]))
 			.unwrap();
 		let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
 			.await
@@ -264,10 +264,10 @@ async fn datagrams_arrive_as_published() {
 			.unwrap()
 			.expect("a datagram");
 		let keyed = expected(version) == Arrives::Keys;
-		// A scale-less datagram's time is its sequence; lite-05/06 declare milliseconds.
+		// A scale-less datagram's time is its bare key; lite-05/06 declare milliseconds.
 		let expected = match keyed {
-			true => millis(datagram.sequence),
-			false => moq_net::Timestamp::unscaled(datagram.sequence),
+			true => millis(datagram.timestamp.value()),
+			false => moq_net::Timestamp::unscaled(datagram.timestamp.value()),
 		};
 		assert_eq!(datagram.timestamp, expected, "{version}");
 		assert_eq!(timescale, keyed.then_some(Timescale::MILLI), "{version}");

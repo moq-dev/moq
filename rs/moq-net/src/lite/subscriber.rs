@@ -1489,18 +1489,19 @@ impl Subscriber {
 		let Some((mut producer, timescale)) = self.datagram_target(dg.subscribe) else {
 			return Ok(Some(dg.subscribe));
 		};
-		// A scale-less datagram's timestamp is bare, which the track checks is its sequence.
+		// A scale-less datagram's timestamp is bare.
 		let timestamp = match timescale {
 			Some(scale) => {
 				Timestamp::new(dg.timestamp, scale).map_err(|_| Error::BoundsExceeded(crate::coding::BoundsExceeded))?
 			}
 			None => Timestamp::unscaled(dg.timestamp),
 		};
-		producer.insert(crate::datagram::Datagram {
-			sequence: dg.sequence,
-			timestamp,
-			payload: dg.payload,
-		})?;
+		let datagram = crate::datagram::Datagram::new(timestamp, dg.payload);
+		// Lite-05/06 name a sequence, which a hop to a peer of those versions sends again.
+		match dg.sequence {
+			Some(sequence) => producer.write_wire(datagram, sequence)?,
+			None => producer.write(datagram)?,
+		}
 		Ok(None)
 	}
 
@@ -5703,7 +5704,7 @@ mod tests {
 		let send = |subscribe| {
 			let body = lite::Datagram {
 				subscribe,
-				sequence: 0,
+				sequence: None,
 				timestamp: 0,
 				payload: bytes::Bytes::from_static(b"x"),
 			};
@@ -5776,7 +5777,7 @@ mod tests {
 		for key in 0..QUEUED {
 			let body = lite::Datagram {
 				subscribe: 1,
-				sequence: key,
+				sequence: None,
 				timestamp: key,
 				payload: bytes::Bytes::from_static(b"x"),
 			};
@@ -9114,7 +9115,7 @@ mod tests {
 			let payload = |key, size| {
 				lite::Datagram {
 					subscribe: 1,
-					sequence: key,
+					sequence: Some(key).filter(|_| !version.has_datagram_tracks()),
 					timestamp: key,
 					payload: bytes::Bytes::from(vec![0; size]),
 				}
@@ -9125,7 +9126,6 @@ mod tests {
 			let Poll::Ready(Ok(Some(datagram))) = recv() else {
 				panic!("{version}: the datagram was not delivered");
 			};
-			assert_eq!(datagram.sequence, 1);
 			assert_eq!(datagram.timestamp, Timestamp::new(1, Timescale::MILLI).unwrap());
 
 			let max_payload = 1200 - payload(2, 0).len();
@@ -9136,7 +9136,7 @@ mod tests {
 			let boundary = payload(3, max_payload);
 			assert_eq!(boundary.len(), 1200);
 			assert_eq!(subscriber.route_datagram(boundary).unwrap(), None);
-			assert!(matches!(recv(), Poll::Ready(Ok(Some(datagram))) if datagram.sequence == 3));
+			assert!(matches!(recv(), Poll::Ready(Ok(Some(datagram))) if datagram.timestamp.value() == 3));
 
 			// An unknown subscription's datagram goes nowhere, and names it.
 			let mut other = payload(4, 1).to_vec();
@@ -9916,7 +9916,7 @@ mod tests {
 			identity: None,
 			node: None,
 			dynamic: source.requests(),
-			source: crate::model::broadcast::SourceGuard::new(source),
+			source: crate::model::broadcast::SourceGuard::new(source, true),
 			route: route.consume(),
 		});
 		let mut driver = SubscriberDriver::new(subscriber, Vec::new(), false, route_stream::Publish::idle());
@@ -9962,7 +9962,7 @@ mod tests {
 				path: Path::from_static("room"),
 				identity: None,
 				node: None,
-				source: crate::model::broadcast::SourceGuard::new(broadcast),
+				source: crate::model::broadcast::SourceGuard::new(broadcast, true),
 				dynamic,
 				route: route.consume(),
 			},
@@ -14319,7 +14319,7 @@ fn mint_sources<K: Clone + Send + Sync + 'static>(
 			path,
 			identity: entry.route.identity.clone(),
 			node,
-			source: crate::model::broadcast::SourceGuard::new(source),
+			source: crate::model::broadcast::SourceGuard::new(source, subscriber.version.has_datagram_tracks()),
 			dynamic,
 			route: entry.live.consume(),
 		});

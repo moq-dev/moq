@@ -3372,7 +3372,7 @@ impl kio::Task for RunRoute {
 					})
 			};
 			let source =
-				crate::model::broadcast::SourceGuard::new(this.origin.create_source(requested.clone(), validity));
+				crate::model::broadcast::SourceGuard::new(this.origin.create_source(requested.clone(), validity), false);
 			// The handler exists before the requester sees the source, so a track it asks
 			// for before `RunBroadcast` first polls queues instead of failing `NotFound`.
 			let dynamic = source.requests();
@@ -6118,11 +6118,8 @@ impl Subscriber {
 			);
 			return Ok(None);
 		};
-		if let Err(err) = producer.insert(crate::datagram::Datagram {
-			sequence: datagram.group_id,
-			timestamp,
-			payload,
-		}) {
+		// The Group ID rides beside the datagram, so a relay forwards it unchanged.
+		if let Err(err) = producer.write_wire(crate::datagram::Datagram::new(timestamp, payload), datagram.group_id) {
 			tracing::debug!(%err, "dropping a datagram the track refused");
 		}
 		Ok(None)
@@ -9716,7 +9713,7 @@ mod tests {
 			.unwrap();
 		match consumer.poll_recv(&kio::Waiter::noop()) {
 			Poll::Ready(Ok(Some(datagram))) => {
-				assert_eq!(datagram.sequence, 4);
+				assert_eq!(datagram.timestamp.value(), 4);
 				assert_eq!(datagram.payload.as_ref(), b"d");
 			}
 			other => panic!("object 0 was not delivered: {other:?}"),
@@ -11861,6 +11858,7 @@ mod tests {
 		let run = |route: &kio::Producer<()>| {
 			let source = crate::model::broadcast::SourceGuard::new(
 				origin.create_source(crate::Path::from_static("pool/p"), Default::default()),
+				false,
 			);
 			let (holder, dynamic) = (source.consume(), source.requests());
 			let (this, route) = (subscriber.clone(), route.consume());
