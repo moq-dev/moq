@@ -1,11 +1,11 @@
 //! Legacy broadcast audio (MP2, AC-3, E-AC-3) carried verbatim.
 //!
 //! These codecs share one model: every frame is whole and self-describing
-//! (framing header included), never decoded. [`decode`](Import::decode) marks only the first frame of
-//! each group a keyframe (the rest extend it); the caller bounds groups via [`cut`](Import::cut). Verbatim is byte-exact for complete, well-formed frames;
-//! malformed or out-of-scope input is rejected, never mis-described. Each
-//! codec contributes only a header parser and a [`Descriptor`]; this module
-//! owns the track lifecycle.
+//! (framing header included), never decoded. The importer marks only the first frame of
+//! each group a keyframe (the rest extend it); the caller bounds groups by cutting them.
+//! Verbatim is byte-exact for complete, well-formed frames; malformed or out-of-scope input is
+//! rejected as an [`Error`], never mis-described. Each codec contributes only a header parser and
+//! a descriptor; this module owns the track lifecycle.
 
 use moq_net::Timestamp;
 

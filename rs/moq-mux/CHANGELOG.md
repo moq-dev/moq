@@ -245,7 +245,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `import::Demuxer::new` and `import::ContainerStream::new` take an `import::Init` instead of a
+- `import::Container::new` and `import::ContainerStream::new` take an `import::Init` instead of a
   format and buffer, and reject the single-rendition `label` and `video` fields rather than
   dropping them.
 - An audio format rejects an `import::Init` video hint instead of dropping it.

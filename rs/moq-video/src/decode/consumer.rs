@@ -150,9 +150,9 @@ pub struct Consumer {
 	options: Options,
 	/// The publisher's max age, which bounds [`Consumer::max_delay`].
 	max_age: Option<std::time::Duration>,
-	/// A delay [`Consumer::set_max_delay`] moved while a read held the reader, applied once it
-	/// hands the reader back.
-	retune: Option<Delay>,
+	/// A delay [`Consumer::set_max_delay`] moved while a read held the reader, shared with it so
+	/// the read applies it before it next waits on the track.
+	retune: kio::Lock<Option<Delay>>,
 }
 
 /// Access units a [`Reader`] remembers the arrival of while its decoder holds them.
@@ -207,6 +207,8 @@ struct Reader {
 	/// The first recovery group lacks the preceding GOP's references.
 	recover: bool,
 	leading_floor: Option<moq_net::Timestamp>,
+	/// A delay moved while this reader was held by a read, applied at the next poll of the track.
+	retune: kio::Lock<Option<Delay>>,
 }
 
 impl Consumer {
@@ -219,6 +221,7 @@ impl Consumer {
 		options: Options,
 	) -> Result<Self, Error> {
 		let (reader, control, max_age) = Reader::open(broadcast, catalog, &name.into(), &options).await?;
+		let retune = reader.retune.clone();
 		Ok(Self {
 			name: reader.decoder.name().to_owned(),
 			control: Some(control),
@@ -226,7 +229,7 @@ impl Consumer {
 			slot: Slot::Idle(Box::new(reader)),
 			arrival: None,
 			options,
-			retune: None,
+			retune,
 		})
 	}
 
@@ -251,13 +254,16 @@ impl Consumer {
 	/// Move [`Delay::max`] mid-stream, updating the subscription in place.
 	///
 	/// A player whose playout delay moves calls this to keep the subscription reaching as far
-	/// behind it. A read in flight finishes under the previous one.
+	/// behind it. A read cancelled mid-decode picks it up before it next waits on the track.
 	pub fn set_max_delay(&mut self, max: std::time::Duration) {
 		self.options.delay = self.options.delay.with_max(max);
 		let delay = stated(&self.options);
 		match &mut self.slot {
-			Slot::Idle(reader) => reader.track.set_delay(delay),
-			Slot::Busy(_) => self.retune = Some(delay),
+			Slot::Idle(reader) => {
+				*self.retune.lock() = None;
+				reader.track.set_delay(delay);
+			}
+			Slot::Busy(_) => *self.retune.lock() = Some(delay),
 		}
 	}
 
@@ -325,10 +331,6 @@ impl Consumer {
 		};
 		if reader.released {
 			self.control = None;
-		}
-		let mut reader = reader;
-		if let Some(delay) = self.retune.take() {
-			reader.track.set_delay(delay);
 		}
 		// Left idle after an error, so the next read asks it again and gets the same answer.
 		self.slot = Slot::Idle(reader);
@@ -429,6 +431,7 @@ impl Reader {
 			released: false,
 			recover: true,
 			leading_floor: None,
+			retune: kio::Lock::new(None),
 		};
 		Ok((reader, control, max_age))
 	}
@@ -444,7 +447,13 @@ impl Reader {
 				return Ok(None);
 			}
 
-			let read = self.track.read().await;
+			let read = kio::wait(|waiter| {
+				if let Some(delay) = self.retune.lock().take() {
+					self.track.set_delay(delay);
+				}
+				self.track.poll_read(waiter)
+			})
+			.await;
 			self.released |= !matches!(read, Ok(Some(_)));
 			let mux_frame = match read? {
 				Some(Encoded::Frame { frame, .. }) => Some(frame),
@@ -891,7 +900,7 @@ mod tests {
 	}
 
 	/// A moved max delay reaches the subscription, clamped to the max age, and one moved while a
-	/// read holds the reader waits for that read to hand it back.
+	/// cancelled read holds the reader reaches it on the next read, before that read waits.
 	#[tokio::test]
 	async fn a_moved_max_delay_reaches_the_subscription() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
@@ -957,10 +966,15 @@ mod tests {
 			assert!(futures::poll!(read.as_mut()).is_pending());
 		}
 		consumer.set_max_delay(std::time::Duration::from_secs(3));
+		{
+			let read = consumer.read();
+			tokio::pin!(read);
+			assert!(futures::poll!(read.as_mut()).is_pending());
+		}
 		assert_eq!(
 			live_max(),
-			Some(std::time::Duration::from_secs(9)),
-			"retuned under a read in flight"
+			Some(std::time::Duration::from_secs(3)),
+			"the next read retunes before it waits"
 		);
 
 		producer
@@ -978,7 +992,6 @@ mod tests {
 			.await
 			.unwrap()
 			.expect("the waiting read's picture");
-		assert_eq!(live_max(), Some(std::time::Duration::from_secs(3)));
 	}
 
 	/// A read the container's error ends lets go of the subscription, so the handle kept for
