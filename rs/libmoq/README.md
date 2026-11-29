@@ -236,7 +236,9 @@ the frame's group key (a datagram's sequence). Every write takes a non-NULL
 timestamp: `moq_publish_track_frame` and `moq_publish_group_frame` convert
 theirs to the track's timescale, a microsecond one unless
 `moq_track_info.timescale` sets another with `timescale_present` true, and `moq_publish_group_start` reads
-the key a scale-less group's frames carry. `moq_consume_track_read` points
+the key a scale-less group's frames carry. `timescale_present` with a zero
+`timescale` creates a scale-less raw track, whose writes take unscaled keys.
+`moq_consume_track_read` points
 `moq_raw_read.frame.timestamp` at the timestamp read, never NULL, valid until
 the read is freed.
 

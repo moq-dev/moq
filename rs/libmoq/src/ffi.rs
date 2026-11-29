@@ -523,17 +523,15 @@ fn record_error<C: ReturnCode>(ret: &C) {
 }
 
 fn record(err: &Error) {
-	// CString::new fails only on an interior NUL, which our messages never
-	// contain; skip storing rather than truncating if it ever happens.
-	if let Ok(msg) = CString::new(err.to_string()) {
-		LAST_ERROR.with(|cell| {
-			*cell.borrow_mut() = Some(LastError {
-				message: msg,
-				protocol: err.protocol(),
-				retry: err.retry(),
-			});
+	// A message can quote peer input holding a NUL; escape it so the record always lands.
+	let message = CString::new(err.to_string().replace('\0', "\\0")).expect("NULs escaped");
+	LAST_ERROR.with(|cell| {
+		*cell.borrow_mut() = Some(LastError {
+			message,
+			protocol: err.protocol(),
+			retry: err.retry(),
 		});
-	}
+	});
 }
 
 /// Pointer to this thread's last error message, or null if none was recorded.

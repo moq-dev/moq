@@ -622,6 +622,28 @@ fn last_error_retry_set_before_callback() {
 	assert_eq!(captured, moq_retry::MOQ_RETRY_REROUTE as i32);
 }
 
+/// A message quoting a NUL still replaces the last error, so its verdict is never stale.
+#[test]
+fn last_error_records_a_message_with_a_nul() {
+	use crate::ffi::OnStatus;
+
+	extern "C" fn capture(user_data: *mut c_void, _code: i32) {
+		let message = unsafe { std::ffi::CStr::from_ptr(moq_error()) }
+			.to_str()
+			.unwrap()
+			.to_owned();
+		unsafe { *(user_data as *mut (String, i32)) = (message, moq_error_retry()) };
+	}
+
+	let mut captured = (String::new(), 0);
+	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
+	cb.call(Err::<(), Error>(Error::Moq(moq_net::Error::Unroutable)));
+	let cb = unsafe { OnStatus::new(&mut captured as *mut _ as *mut c_void, Some(capture)) }.unwrap();
+	cb.call(Err::<(), Error>(Error::UnknownFormat("a\0b".into())));
+	assert_eq!(captured.0, "unknown format: a\\0b");
+	assert_eq!(captured.1, moq_retry::MOQ_RETRY_NEVER as i32);
+}
+
 #[test]
 fn last_error_protocol_captures_a_stream_app_code() {
 	use crate::Error;
@@ -9397,7 +9419,7 @@ fn server_rejects_a_session() {
 	assert_eq!(moq_session_request_reject(request, 2, 0), MOQ_ERROR_INVALID_CODE);
 	assert_eq!(
 		moq_session_request_reject(request, moq_session_reject::MOQ_SESSION_REJECT_UNAUTHORIZED as u32, 403),
-		MOQ_ERROR_INVALID_CONFIG
+		MOQ_ERROR_INVALID_CODE
 	);
 	assert_eq!(
 		moq_session_request_reject(request, moq_session_reject::MOQ_SESSION_REJECT_UNAUTHORIZED as u32, 0),

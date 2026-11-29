@@ -440,23 +440,19 @@ pub unsafe extern "C" fn moq_track_request_encode_audio(
 		let (input, mut options) = unsafe { encode_options(input, output)? };
 
 		let allocator = ffi::parse_id_optional(allocator)?;
-		// Out of the global state, as moq_encode_audio opens its encoder.
-		let requested = {
-			let mut state = State::lock();
-			if let Some(id) = allocator {
-				options.bandwidth = state.bandwidth.allocator(id)?;
-			}
-			state.publish.track_request_take(request)?
-		};
+		// Under the lock, unlike moq_encode_audio: accepting the request and joining the
+		// broadcast's children must not race its close, which would strand the subscriber.
+		let mut state = State::lock();
+		if let Some(id) = allocator {
+			options.bandwidth = state.bandwidth.allocator(id)?;
+		}
 		let crate::publish::Requested {
 			request,
 			catalog,
 			children,
-		} = requested;
+		} = state.publish.track_request_take(request)?;
 		let encoder = moq_audio::encode::Producer::requested(request, catalog, input, &options)?;
-		State::lock()
-			.audio
-			.insert(&children, encoder, &options, allocator.is_some())
+		state.audio.insert(&children, encoder, &options, allocator.is_some())
 	})
 }
 

@@ -168,8 +168,9 @@ pub enum moq_protocol_kind {
 /// What to do after a request failed, as [`crate::moq_error_retry`] answers it. Mirrors
 /// moq-net's `Retry`, moq-ffi's `MoqRetry`, and js/net's `retry`.
 ///
-/// It judges the request, not the session: a session closed with any code, an auth refusal
-/// included, answers `SAME`, since whether the session comes back is the connection's call.
+/// It judges the request, not the session: a session closed with any code, an unauthorized
+/// close included, answers `SAME`, since whether the session comes back is the connection's
+/// call. A dial refused as `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `NEVER`.
 #[repr(C)]
 #[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -455,13 +456,14 @@ impl Error {
 
 	/// What to do after a request failed with this error: moq-net's `Error::retry` verdict.
 	///
-	/// A failed dial asks again; any other local failure repeats on every attempt.
+	/// A failed dial or a session not yet up asks again; any other local failure repeats on
+	/// every attempt.
 	pub(crate) fn retry(&self) -> moq_retry {
 		match self.net().map(moq_net::Error::retry) {
 			Some(moq_net::Retry::Same) => moq_retry::MOQ_RETRY_SAME,
 			Some(moq_net::Retry::Reroute) => moq_retry::MOQ_RETRY_REROUTE,
 			Some(_) => moq_retry::MOQ_RETRY_NEVER,
-			None if matches!(self, Error::Connect(_)) => moq_retry::MOQ_RETRY_SAME,
+			None if matches!(self, Error::Connect(_) | Error::Offline) => moq_retry::MOQ_RETRY_SAME,
 			None => moq_retry::MOQ_RETRY_NEVER,
 		}
 	}
@@ -729,6 +731,7 @@ mod tests {
 				super::Error::Connect(std::sync::Arc::new(anyhow::anyhow!("dial"))),
 				MOQ_RETRY_SAME,
 			),
+			(super::Error::Offline, MOQ_RETRY_SAME),
 			(super::Error::InvalidPointer, MOQ_RETRY_NEVER),
 			(super::Error::Unauthorized, MOQ_RETRY_NEVER),
 		] {

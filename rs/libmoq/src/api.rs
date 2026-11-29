@@ -1514,7 +1514,8 @@ pub unsafe extern "C" fn moq_error_protocol(out: *mut moq_protocol_error) -> i32
 /// meaningful after a call returned a negative code, and read from inside a status callback
 /// for the error it delivers.
 /// A session close answers `MOQ_RETRY_SAME` whatever its code, so check
-/// [moq_error_protocol] for an auth refusal first before reconnecting.
+/// [moq_error_protocol] for an unauthorized close before reconnecting. A dial refused as
+/// `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `MOQ_RETRY_NEVER`.
 #[unsafe(no_mangle)]
 pub extern "C" fn moq_error_retry() -> i32 {
 	// Do not go through `enter`: a miss must not overwrite the last error we are inspecting.
@@ -2318,9 +2319,7 @@ pub extern "C" fn moq_session_request_reject(request: u32, reason: u32, code: u1
 			v if v == moq_session_reject::MOQ_SESSION_REJECT_UNAUTHORIZED as u32 && code == 0 => {
 				moq_net::SessionError::Unauthorized
 			}
-			v if v == moq_session_reject::MOQ_SESSION_REJECT_UNAUTHORIZED as u32 => {
-				return Err(Error::InvalidConfig("an unauthorized reject carries no code".into()));
-			}
+			// An unknown reason, or a code on a reason that carries none.
 			_ => return Err(Error::InvalidCode),
 		};
 		let request = State::lock().server.request_take(request)?;
