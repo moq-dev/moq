@@ -69,7 +69,7 @@ test("Timestamp.isBefore orders across scales exactly", () => {
 
 test("Timestamp.unscaled carries a group key with no scale", () => {
 	const key = Timestamp.unscaled(7n);
-	expect(key.value).toBe(7);
+	expect(key.value).toBe(0);
 	expect(key.scale).toBeUndefined();
 	expect(Timestamp.unscaled(7)).toEqual(key);
 	expect(key.key).toBe(7n);
@@ -80,11 +80,12 @@ test("Timestamp.unscaled carries a group key with no scale", () => {
 	expect(() => Timestamp.unscaled(1n << 64n)).toThrow(RangeError);
 });
 
-test("Timestamp.unscaled takes any u64 key, refusing only to read one past 2^53 as a number", () => {
-	// A received group can name any key, so building its timestamp never throws.
+test("Timestamp.unscaled takes any u64 key", () => {
+	// A received group can name any key, so building or reading its timestamp never throws.
 	const max = Timestamp.unscaled((1n << 64n) - 1n);
 	expect(max.key).toBe((1n << 64n) - 1n);
-	expect(() => max.value).toThrow(RangeError);
+	expect(max.value).toBe(0);
+	expect(max).not.toEqual(Timestamp.unscaled(0n));
 	const below = Timestamp.unscaled((1n << 64n) - 2n);
 	expect(below.isBefore(max)).toBe(true);
 	expect(max.isBefore(below)).toBe(false);
@@ -95,6 +96,8 @@ test("Timestamp conversions refuse an unscaled timestamp", () => {
 	expect(() => key.as(Timescale.MILLI)).toThrow(RangeError);
 	expect(() => key.asMillis()).toThrow(RangeError);
 	expect(() => key.asMicros()).toThrow(RangeError);
+	expect(() => key.asSecs()).toThrow(RangeError);
+	expect(() => key.asNanos()).toThrow(RangeError);
 	expect(() => floorAt(key, Timescale.MILLI)).toThrow(RangeError);
 });
 
@@ -106,4 +109,11 @@ test("Timestamp.isBefore orders unscaled keys, and a scaled against an unscaled 
 	expect(Timestamp.unscaled(1n).isBefore(Timestamp.fromMillis(2))).toBe(false);
 	expect(Timestamp.fromMillis(2).isBefore(Timestamp.unscaled(1n))).toBe(false);
 	expect(Timestamp.fromMillis(0).isBefore(Timestamp.unscaled(5n))).toBe(false);
+});
+
+test("Timestamp converts between seconds and nanoseconds", () => {
+	expect(Timestamp.fromSecs(2).asMillis()).toBe(2_000);
+	expect(Timestamp.fromNanos(1_500_000).asMillis()).toBe(1.5);
+	expect(Timestamp.fromMillis(3).asNanos()).toBe(3_000_000);
+	expect(Timestamp.fromMicros(2_500_000).asSecs()).toBe(2.5);
 });

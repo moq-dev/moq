@@ -69,7 +69,7 @@ async function pair(semantic: string): Promise<Pair> {
 	const producer = await generation.produce(net, semantic);
 	const consuming = generation.credential.consume(generation.epoch);
 	const consumer = consuming.consume(subscribe(net), semantic);
-	const raw = new NetDatagram.Producer(net.name).accept({ timescale: Time.Timescale.MILLI });
+	const raw = new NetDatagram.Producer(net.name, { timescale: Time.Timescale.MILLI });
 	const dg = {
 		net: raw,
 		producer: await generation.produceDatagrams(raw, semantic),

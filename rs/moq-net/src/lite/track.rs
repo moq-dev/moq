@@ -60,6 +60,12 @@ impl<'a> Message<'a> for Track<'a> {
 	}
 
 	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
+		// Rounded up, as `@moq/net` authors them, so a nonzero age or interval never reaches the
+		// wire as zero.
+		fn ceil_millis(duration: Duration) -> u128 {
+			duration.as_nanos().div_ceil(1_000_000)
+		}
+
 		if !version.has_track_stream() {
 			return Err(EncodeError::Version);
 		}
@@ -221,9 +227,9 @@ impl<'a> Message<'a> for TrackInfo {
 		super::subscribe::pad_group_order(w, version)?;
 		let encoded = match (version, self.max_age) {
 			(Version::Lite05 | Version::Lite06, None) => LEGACY_UNLIMITED,
-			(Version::Lite05 | Version::Lite06, Some(age)) => age.as_millis().min(u128::from(LEGACY_UNLIMITED)) as u64,
+			(Version::Lite05 | Version::Lite06, Some(age)) => ceil_millis(age).min(u128::from(LEGACY_UNLIMITED)) as u64,
 			(_, None) => 0,
-			(_, Some(age)) => u64::try_from(age.as_millis() + 1).map_err(|_| EncodeError::BoundsExceeded)?,
+			(_, Some(age)) => u64::try_from(ceil_millis(age) + 1).map_err(|_| EncodeError::BoundsExceeded)?,
 		};
 		w.varint(encoded)?;
 		w.varint(version.wire_timescale(self.timescale).map_or(0, u64::from))?;
@@ -231,7 +237,7 @@ impl<'a> Message<'a> for TrackInfo {
 			w.varint(self.refresh.ratio.map_or(0, |ratio| u64::from(ratio) + 1))?;
 			let interval = match self.refresh.interval {
 				None => 0,
-				Some(interval) => u64::try_from(interval.as_millis() + 1).map_err(|_| EncodeError::BoundsExceeded)?,
+				Some(interval) => u64::try_from(ceil_millis(interval) + 1).map_err(|_| EncodeError::BoundsExceeded)?,
 			};
 			w.varint(interval)?;
 		}
@@ -502,7 +508,7 @@ mod test {
 	}
 
 	#[test]
-	fn track_info_encodes_sub_millisecond_max_age_as_zero() {
+	fn track_info_rounds_sub_millisecond_max_age_up() {
 		let info = TrackInfo {
 			refresh: crate::track::Refresh::default(),
 			priority: 0,
@@ -510,8 +516,10 @@ mod test {
 			timescale: Some(Timescale::MILLI),
 			compression: Compression::None,
 		};
-		let got = info_roundtrip(Version::Lite05, &info);
-		assert_eq!(got.max_age, Some(Duration::ZERO));
+		for version in [Version::Lite05, Version::Lite07] {
+			let got = info_roundtrip(version, &info);
+			assert_eq!(got.max_age, Some(Duration::from_millis(1)), "{version:?}");
+		}
 	}
 
 	#[test]

@@ -78,7 +78,7 @@ export class Producer {
 	 * sequence to write, as with {@link insert}.
 	 */
 	async append(timestamp: Time.Timestamp, plaintext: Uint8Array): Promise<bigint> {
-		const sequence = timestamp.scale === undefined ? BigInt(timestamp.value) : this.#next;
+		const sequence = timestamp.key ?? this.#next;
 		await this.insert(sequence, timestamp, plaintext);
 		return sequence;
 	}

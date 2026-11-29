@@ -200,8 +200,8 @@ pub struct Info {
 	/// Encoded as milliseconds in a QUIC varint, so a duration of `2^62` milliseconds
 	/// or more cannot be put on lite-07 wires. moq-transport egress never sends it, since
 	/// its `MAX_CACHE_DURATION` would also expire the newest group; a received one still sets it. Lite05/06 map values at or above
-	/// `2^53 - 1` milliseconds to no limit for older JavaScript readers. Sub-millisecond precision is truncated
-	/// (`Duration::as_millis`) at encode time.
+	/// `2^53 - 1` milliseconds to no limit for older JavaScript readers. Sub-millisecond precision is rounded up
+	/// at encode time.
 	pub max_age: Option<Duration>,
 	/// The publisher's priority for this track, higher first, defaulting to 0.
 	///
@@ -303,7 +303,7 @@ pub struct Refresh {
 	/// created), as expiry measures it. A request made sooner waits until then.
 	///
 	/// Encoded as milliseconds like [`Info::max_age`]; sub-millisecond precision is
-	/// truncated.
+	/// rounded up.
 	pub interval: Option<Duration>,
 }
 

@@ -896,6 +896,8 @@ export const hooks: {
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
 	observeDatagrams: (producer: datagram.Producer) => datagram.Consumer;
+	/** A datagram producer awaiting a request's acceptance, which only {@link datagram.Request.accept} completes. */
+	pendingDatagrams: (name: string) => datagram.Producer;
 	/** Settles once this consumer is closed, the end of whatever request it serves. */
 	datagramClosed: (consumer: datagram.Consumer) => GetPromise<Error | null>;
 	/** Whether two consumers read the same datagram track. */
@@ -1693,6 +1695,9 @@ export const hooks: {
 		throw new Error("datagram module not loaded");
 	},
 	datagramInfo: () => {
+		throw new Error("datagram module not loaded");
+	},
+	pendingDatagrams: () => {
 		throw new Error("datagram module not loaded");
 	},
 	observeDatagrams: () => {
