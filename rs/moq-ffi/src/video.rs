@@ -120,8 +120,8 @@ pub enum MoqVideoEncoderKind {
 	Auto,
 	/// Hardware only; fails if none is available. On Android this means
 	/// MediaCodec, whichever encoder the device prefers for the codec, which is a
-	/// software one on a device without hardware for it, such as an emulator. It
-	/// fails only when the device has no encoder for the codec at all.
+	/// software one on a device without hardware for it, such as an emulator. A
+	/// device with no encoder for the codec at all fails.
 	Hardware,
 	/// Software only (openh264, H.264 only).
 	Software,
