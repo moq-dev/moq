@@ -69,7 +69,11 @@ test("Dart reuses the shared libraries and builds only what they lack", async ()
 	const nightly = await read("nightly");
 	// Nightly dry-runs Dart through the coordinator; a second call would upload the same artifacts again.
 	expect(nightly.jobs["release-dart-ffi"]).toBeUndefined();
-	expect(nightly.jobs["release-shared-ffi"].permissions).toEqual({ contents: "write", "id-token": "write" });
+	expect(nightly.jobs["release-shared-ffi"].permissions).toEqual({
+		actions: "read",
+		contents: "write",
+		"id-token": "write",
+	});
 });
 
 test("wrapper gates preserve trusted tag inputs and inspect only their publisher", async () => {
