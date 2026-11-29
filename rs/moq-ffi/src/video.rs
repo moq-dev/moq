@@ -119,9 +119,9 @@ pub enum MoqVideoEncoderKind {
 	/// warning that names why each hardware one was skipped.
 	Auto,
 	/// Hardware only; fails if none is available. On Android this means
-	/// MediaCodec, whichever codec the device prefers: a device with no hardware
-	/// encoder for the codec, such as an emulator, gets its software MediaCodec
-	/// encoder rather than a failure.
+	/// MediaCodec, whichever encoder the device prefers for the codec, which is a
+	/// software one on a device without hardware for it, such as an emulator. It
+	/// fails only when the device has no encoder for the codec at all.
 	Hardware,
 	/// Software only (openh264, H.264 only).
 	Software,

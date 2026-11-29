@@ -253,15 +253,16 @@ x11-bench-ci:
 # MediaCodec (without it, video falls back to OpenH264), and carries its whole
 # C++ runtime rather than needing libc++_shared.so, which the AAR does not ship,
 # or leaving the C++ ABI undefined, as an exported RUSTFLAGS would by dropping
-# .cargo/config.toml's Android link flags.
+# .cargo/config.toml's Android link flags. The tools' output is captured before
+# the refusals search it, so a missing or failing tool fails the recipe.
 [positional-arguments]
 android *args:
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 check --locked -p moq-video --all-targets "$@"
     bash sh/local.sh cargo ndk -t arm64-v8a --platform 26 -o target/android-jni build-ffi "$@"
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q __android_log_
     nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q AMediaCodec_createEncoderByType
-    ! readelf -d target/android-jni/arm64-v8a/libmoq_ffi.so | grep -q 'libc++_shared'
-    ! nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'
+    dynamic="$(readelf -d target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$dynamic" | grep -q 'libc++_shared'
+    undefined="$(nm -D --undefined-only target/android-jni/arm64-v8a/libmoq_ffi.so)" && ! printf '%s' "$undefined" | grep -Eq '__cxa_(begin_catch|guard_acquire|pure_virtual)|__gxx_personality'
 
 # Run moq-video's ignored MediaCodec tests on the Android device or emulator adb
 # reaches. Needs an NDK and the workspace-hack disabled, like `android`;
