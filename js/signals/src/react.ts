@@ -5,7 +5,7 @@
  */
 
 import { useCallback, useMemo, useSyncExternalStore } from "react";
-import type { Getter, Signal } from "./index";
+import type { Getter, Setter } from "./index";
 
 /** Subscribes a component to a signal and returns its current value. */
 export function useValue<T>(signal: Getter<T>): T {
@@ -34,18 +34,12 @@ export function useValue<T>(signal: Getter<T>): T {
 	return value;
 }
 
-/** Reads and writes a signal as a `[value, setValue]` pair, like `useState`. */
-export function useSignal<T>(signal: Signal<T>): [T, (value: T | ((prev: T) => T)) => void] {
+/**
+ * Reads and writes a signal as a `[value, setValue]` pair. Unlike `useState`, `setValue` stores
+ * what it is given, a function included; call `signal.update` to transform the value.
+ */
+export function useSignal<T>(signal: Getter<T> & Setter<T>): [T, (value: T) => void] {
 	const value = useValue(signal);
-	const setter = useCallback(
-		(next: T | ((prev: T) => T)) => {
-			if (typeof next === "function") {
-				signal.update(next as (prev: T) => T);
-			} else {
-				signal.set(next);
-			}
-		},
-		[signal],
-	);
+	const setter = useCallback((next: T) => signal.set(next), [signal]);
 	return [value, setter];
 }

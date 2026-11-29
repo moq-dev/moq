@@ -114,17 +114,19 @@ needs() {
 
 TMP=$(mktemp -d)
 RELAY_PID=""
-PY=""             # python interpreter with moq-rs installed (set in prepare)
-GO_SMOKE=""       # compiled Go client binary (set in prepare)
-SWIFT_SMOKE=""    # compiled Swift client binary (set in prepare)
-KOTLIN_SMOKE=""   # Kotlin run script from `gradle installDist` (set in prepare)
-C_SMOKE=""        # C client, hand-rolled -I/-L/-l build (set in prepare)
-C_PC_SMOKE=""     # C client, built via pkg-config + moq.pc (set in prepare)
-C_CMAKE_SMOKE=""  # C client, built via the shipped CMake package (set in prepare)
-LIBMOQ_ROOT=""    # extracted libmoq prebuilt tarball root, shared by the 3 C builds
-LIBMOQ_OS_LIBS="" # system libs for the hand-rolled C build (set in libmoq_fetch)
-GST_PLUGIN_DIR="" # dir holding the moq-gst plugin (libgstmoq.{so,dylib}; set in prepare)
-BROKEN_LANGS=""   # clients whose public package failed to install/build
+PY=""                 # python interpreter with moq-rs installed (set in prepare)
+GO_SMOKE=""           # compiled Go client binary (set in prepare)
+SWIFT_SMOKE=""        # compiled Swift client binary (set in prepare)
+KOTLIN_SMOKE=""       # Kotlin run script from `gradle installDist` (set in prepare)
+KOTLIN_FFI_VERSION="" # newest stable dev.moq:moq-ffi on maven.moq.dev (kotlin_resolve)
+KOTLIN_MOQ_VERSION="" # newest stable dev.moq:moq on maven.moq.dev (kotlin_resolve)
+C_SMOKE=""            # C client, hand-rolled -I/-L/-l build (set in prepare)
+C_PC_SMOKE=""         # C client, built via pkg-config + moq.pc (set in prepare)
+C_CMAKE_SMOKE=""      # C client, built via the shipped CMake package (set in prepare)
+LIBMOQ_ROOT=""        # extracted libmoq prebuilt tarball root, shared by the 3 C builds
+LIBMOQ_OS_LIBS=""     # system libs for the hand-rolled C build (set in libmoq_fetch)
+GST_PLUGIN_DIR=""     # dir holding the moq-gst plugin (libgstmoq.{so,dylib}; set in prepare)
+BROKEN_LANGS=""       # clients whose public package failed to install/build
 
 mark_broken() {
     # A client whose published package won't install/build fails only its own
@@ -272,6 +274,76 @@ libmoq_fetch() {
     echo "libmoq $tag ($target)"
     fetch_tarball "$url" "$TMP/libmoq" || return 1
     LIBMOQ_ROOT="$TMP/libmoq/moq-$ver-$target"
+}
+
+# A dev.moq artifact's maven-metadata.xml from maven.moq.dev.
+maven_metadata() {
+    curl -sSf --retry 3 --max-time 30 --max-filesize 1048576 "https://maven.moq.dev/dev/moq/$1/maven-metadata.xml"
+}
+
+# The newest stable version a maven-metadata.xml on stdin names.
+maven_release() {
+    sed -n 's:.*<release>\(.*\)</release>.*:\1:p' | head -n1
+}
+
+# The newest Kotlin release on maven.moq.dev: the newest stable bindings, which
+# must include the newest moq-ffi GitHub Release, the wrapper version their tag
+# carries, and the newest stable wrapper, which a wrapper-only release from
+# `release` may have moved past the tag's. Reading the bindings from the
+# repository rather than the GitHub Release tests a publish that lands before its
+# Release record. The wrapper the newest GitHub Release's tag carries must be
+# listed too, so a newer publish cannot hide one that stopped short of it. Every
+# publication's maven-metadata.xml must list its version,
+# which the uploader writes only once all its files are up, so a missing or
+# half-uploaded release fails here instead of smoke-testing an older one.
+kotlin_resolve() {
+    local release released tag props tagged artifact version metadata
+    local wrappers=() versions=()
+    release=$("$SMOKE_DIR/release.sh" moq-ffi-v) || return 1
+    released=$(jq -er '.tag_name' <<<"$release") || return 1
+    released=${released#moq-ffi-v}
+    metadata=$(maven_metadata moq-ffi) || return 1
+    if ! grep -qF "<version>$released</version>" <<<"$metadata"; then
+        echo "maven.moq.dev lists no dev.moq:moq-ffi:$released, the newest moq-ffi release" >&2
+        return 1
+    fi
+    KOTLIN_FFI_VERSION=$(maven_release <<<"$metadata")
+    if [[ -z "$KOTLIN_FFI_VERSION" ]]; then
+        echo "maven.moq.dev names no stable dev.moq:moq-ffi release" >&2
+        return 1
+    fi
+    # The wrapper the published bindings' tag carries, then the newest GitHub
+    # Release's when that is an older tag.
+    for version in "$KOTLIN_FFI_VERSION" "$released"; do
+        tag="moq-ffi-v$version"
+        props=$(curl -sSf --retry 3 --max-time 30 "https://raw.githubusercontent.com/moq-dev/moq/$tag/kt/gradle.properties") || return 1
+        tagged=$(sed -n 's/^moq\.version=//p' <<<"$props" | head -n1)
+        if [[ -z "$tagged" ]]; then
+            echo "no moq.version in $tag's kt/gradle.properties" >&2
+            return 1
+        fi
+        wrappers+=("$tagged")
+        [[ "$released" != "$KOTLIN_FFI_VERSION" ]] || break
+    done
+    for artifact in moq-ffi-jvm moq-ffi-android moq moq-jvm moq-android; do
+        case $artifact in
+            moq-ffi*) versions=("$KOTLIN_FFI_VERSION") ;;
+            *) versions=("${wrappers[@]}") ;;
+        esac
+        metadata=$(maven_metadata "$artifact") || return 1
+        for version in "${versions[@]}"; do
+            if ! grep -qF "<version>$version</version>" <<<"$metadata"; then
+                echo "maven.moq.dev lists no dev.moq:$artifact:$version" >&2
+                return 1
+            fi
+        done
+        [[ $artifact != moq ]] || KOTLIN_MOQ_VERSION=$(maven_release <<<"$metadata")
+    done
+    if [[ -z "$KOTLIN_MOQ_VERSION" ]]; then
+        echo "maven.moq.dev names no stable dev.moq:moq release" >&2
+        return 1
+    fi
+    echo "kotlin: dev.moq:moq-ffi:$KOTLIN_FFI_VERSION and dev.moq:moq:$KOTLIN_MOQ_VERSION (listed: dev.moq:moq ${wrappers[*]})"
 }
 
 # Hand-rolled build: -I/-L/-l with system libs we hardcode here. The baseline
@@ -585,12 +657,14 @@ if needs swift; then
 fi
 
 if needs kotlin; then
-    echo "building kotlin client (dev.moq:moq from Google's Maven Central mirror)..."
+    echo "building kotlin client (dev.moq:moq from maven.moq.dev)..."
     KOTLIN_SMOKE="$CLIENTS/kotlin/build/install/smoke/bin/smoke"
-    # `latest.release` + disabled dynamic-version caching resolves the newest each run.
     if ! have gradle; then
         mark_broken kotlin "gradle not found"
-    elif (cd "$CLIENTS/kotlin" && gradle --quiet --console=plain installDist) >"$TMP/kotlin-build.log" 2>&1; then :; else
+    elif ! kotlin_resolve; then
+        mark_broken kotlin "the newest moq-ffi release is not fully on maven.moq.dev"
+    elif (cd "$CLIENTS/kotlin" && gradle --quiet --console=plain \
+        -Psmoke.moq="$KOTLIN_MOQ_VERSION" -Psmoke.moqffi="$KOTLIN_FFI_VERSION" installDist) >"$TMP/kotlin-build.log" 2>&1; then :; else
         mark_broken kotlin "gradle installDist failed"
         sed 's/^/        /' "$TMP/kotlin-build.log" >&2 || true
     fi

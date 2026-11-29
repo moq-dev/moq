@@ -94,7 +94,6 @@ export const Cost = {
 	/** A route's cost plus the price of the link it arrived on, saturating at {@link Cost.max}. */
 	charged(route: Cost, link: Cost): Cost {
 		const sum = route + link;
-		// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min throws on bigint.
 		return sum > Cost.max ? Cost.max : sum;
 	},
 };
@@ -217,7 +216,6 @@ export const WireRoute = {
 			identity,
 			epoch: identity === undefined ? undefined : (route.epoch ?? 0n),
 			hops: route.hops ? [...route.hops] : [],
-			// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 			cost: cost > max ? max : cost,
 			auth: route.auth,
 			draining: route.draining,

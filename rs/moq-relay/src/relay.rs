@@ -174,7 +174,7 @@ impl Relay {
 
 		// Every listener shares admission ownership before its workers can accept.
 		let (shutdown_trigger, shutdown) = shutdown::Observer::new(drain_timeout);
-		let handshake_timeout = config.listen.resolved_timeout();
+		let handshake_timeout = config.listen.resolved_timeout()?;
 
 		// Before anything binds: a relay already serving hands over its sockets, which
 		// every listener below takes in place of binding its own.
@@ -333,7 +333,7 @@ impl Relay {
 		};
 		let web = web::Web::new(auth.clone(), cluster.clone(), certificates, config.web)
 			.with_shutdown(shutdown.clone())
-			.with_listen(&config.listen)
+			.with_listen(&config.listen)?
 			.with_quic(&config.quic)
 			.with_sessions(sessions.clone())
 			.with_tls_acceptor(server.tls_acceptor());

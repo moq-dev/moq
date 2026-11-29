@@ -1,6 +1,6 @@
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type * as Video from "../video";
-import { Device, type DeviceProps } from "./device";
+import { captureDevice, Device, type DeviceProps } from "./device";
 import { Retry } from "./retry";
 import type { Media } from "./types";
 
@@ -21,12 +21,12 @@ export interface CameraProps extends Inputs<CameraInput> {
 /** Signals the camera derives. */
 export type CameraOutput = {
 	// The live camera track, or undefined while disabled or denied.
-	source: Signal<Media | undefined>;
+	source: Getter<Media | undefined>;
 	// Clockwise turn a landscape picture needs to appear upright on this screen: 90 or 270 while the
 	// screen is portrait, otherwise 0. Feed it to a Video.Capture, which checks the live frames.
-	orientation: Signal<number>;
+	orientation: Getter<number>;
 	/** A terminal capture failure, cleared when a new capture attempt begins. */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 };
 
 /** Captures video from a camera, tracking the available devices. */
@@ -52,15 +52,15 @@ export class Camera {
 	 * `facingMode` picks the front or rear camera, unless `device.preferred` names one that is
 	 * actually available: an explicit deviceId wins.
 	 */
-	constraints: Signal<Video.Constraints | undefined>;
+	readonly constraints: Signal<Video.Constraints | undefined>;
 
-	readonly #out: CameraOutput = {
+	readonly #out = {
 		source: new Signal<Media | undefined>(undefined),
 		orientation: new Signal(0),
 		error: new Signal<Error | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<CameraOutput> = this.#out;
 
 	#signals = new Effect();
 	#retry = new Retry();
@@ -159,7 +159,7 @@ export class Camera {
 			const source = stream.getVideoTracks()[0] as Video.StreamTrack | undefined;
 
 			// getUserMedia resolved, so we have permission even if no track came back.
-			effect.cleanup(this.device.capture(source?.getSettings().deviceId));
+			effect.cleanup(captureDevice(this.device, source?.getSettings().deviceId));
 
 			// A track that arrives dead already fired "ended", so nothing would ever rerun us.
 			if (!source || source.readyState === "ended") {

@@ -1,50 +1,107 @@
 name: Release Kotlin FFI
 
-# Packages the `dev.moq:moq-ffi` artifact (UniFFI bindings + native libs) on
-# every `moq-ffi-v*` tag, and publishes it only when dispatched on one. Maven
-# Central's monthly limits fit at most one release a month, so release-kt.yml
-# dispatches the newest tag monthly; its version still tracks the crate. Once
-# the bindings are on Maven Central, it publishes the tag's `dev.moq:moq`
-# wrapper through release-kt-lib.yml, so dispatching this on the tag again
-# retries whichever half failed.
+# Stages `dev.moq:moq-ffi` (UniFFI bindings + native libs) and the `dev.moq:moq`
+# wrapper built on it, and publishes both to maven.moq.dev on every `moq-ffi-v*`
+# tag. The wrapper's hand-kept `moq.version` is usually already published, so the
+# upload skips it then (kt/README.md, Publishing).
+#
+# Retry a failed publish by rerunning its publish job only: any other run
+# restages with fresh signatures, which the bucket refuses for files it holds.
+# Dispatching on a tag runs that tag's own copy of this workflow, so a tag no
+# run ever staged, such as one cut before this publisher existed, is published
+# from `release` instead, naming the tag: the run stages that tag's kt/ sources
+# with the libraries and bindings its own Release FFI run built.
+#   gh workflow run release-kt-ffi.yml --repo moq-dev/moq --ref release -f tag=moq-ffi-v0.4.28
 
 on:
-  # The tag coordinator supplies shared default-feature artifacts. Manual
-  # calls and Go PR dry-runs still build their own target subset.
+  # The tag coordinator supplies shared default-feature artifacts; a caller
+  # without them builds Kotlin's own target subset.
   workflow_call:
     inputs:
       reuse-native:
         type: boolean
         default: false
-      # The tag coordinator packages without publishing. A call inherits its
-      # caller's event and ref, such as a Nightly dispatched on a tag, so only
-      # this input, never the event, lets a call publish.
+      # A call inherits its caller's event and ref, such as a Nightly dispatched
+      # on a tag, so only this input, never the event, lets a call publish.
       publish:
         type: boolean
         default: false
-  # On a `moq-ffi-v*` tag, publishes that version; elsewhere a dry-run.
   workflow_dispatch:
     inputs:
+      tag:
+        description: "The moq-ffi-v* tag to stage from its Release FFI run"
+        required: true
+        type: string
       publish:
+        description: "Upload to maven.moq.dev (only `release` and the tags reach its key)"
         type: boolean
         default: true
 
 permissions:
   contents: read
 
-# `queue: max` keeps a manual dispatch from cancelling a pending tag publish,
-# or the reverse: the default queue holds one pending run per group.
-concurrency:
-  group: release-kt-ffi
-  queue: max
-
 jobs:
+  # What to stage: this ref's own build, or a dispatched tag's Release FFI run.
+  source:
+    name: Source
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # `gh run list`, for a dispatched tag's run.
+      actions: read
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      run: ${{ steps.source.outputs.run }}
+      version: ${{ steps.source.outputs.version }}
+      reuse-native: ${{ steps.source.outputs.reuse-native }}
+      publish: ${{ steps.source.outputs.publish }}
+    steps:
+      - name: Resolve
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PUBLISH: ${{ inputs.publish }}
+          REUSE_NATIVE: ${{ inputs.reuse-native }}
+        run: |
+          if [[ -n "$TAG" ]]; then
+            if ! [[ "$TAG" =~ ^moq-ffi-v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+              echo "::error::tag must be moq-ffi-v<version>, not '$TAG'"
+              exit 1
+            fi
+            version="${BASH_REMATCH[1]}"
+            # Tag pushes are the only push runs of the coordinator; the newest
+            # one's commit must still be the tag's.
+            run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release-shared-ffi.yml --branch "$TAG" \
+              --event push --limit 1 --json databaseId,headSha --jq '.[0] | "\(.databaseId) \(.headSha)"')
+            read -r id sha <<<"$run"
+            commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+            if [[ -z "$id" || "$sha" != "$commit" ]]; then
+              echo "::error::no Release FFI run built $TAG ($commit)"
+              exit 1
+            fi
+            {
+              echo "tag=$TAG"
+              echo "run=$id"
+              echo "version=$version"
+              echo "reuse-native=true"
+              echo "publish=$PUBLISH"
+            } >>"$GITHUB_OUTPUT"
+          else
+            {
+              echo "run=$GITHUB_RUN_ID"
+              echo "reuse-native=${REUSE_NATIVE:-false}"
+              echo "publish=$([[ "$PUBLISH" == true && "$GITHUB_REF_TYPE" == tag ]] && echo true || echo false)"
+            } >>"$GITHUB_OUTPUT"
+          fi
+
   ffi:
     name: moq-ffi
+    needs: [source]
     uses: ./.github/workflows/release-ffi.yml
     with:
       language: kotlin
-      reuse-native: ${{ inputs.reuse-native || false }}
+      reuse-native: ${{ needs.source.outputs.reuse-native == 'true' }}
       # Android, then the desktop JVM.
       targets: >-
         [
@@ -58,26 +115,40 @@ jobs:
         ]
 
   package:
-    name: Package and publish
-    needs: [ffi]
+    name: Package
+    needs: [source, ffi]
     runs-on: ubuntu-latest
-    # Maven and signing credentials live in the `publish` Environment, which
-    # only protected refs can deploy to. Only a publishing run on a tag
-    # publishes; a dry-run needs no secrets, so it can run from any branch.
-    environment: ${{ inputs.publish && github.ref_type == 'tag' && 'publish' || '' }}
+    permissions:
+      contents: read
+      # Downloading a dispatched tag's artifacts from its own run.
+      actions: read
+    # The signing key lives in the `publish` Environment, which only protected
+    # refs can deploy to. A dry-run stages unsigned and needs no secrets, so it
+    # can run from any branch.
+    environment: ${{ needs.source.outputs.publish == 'true' && 'publish' || '' }}
     env:
-      # Picked up by com.vanniktech.maven.publish via Gradle project properties.
-      ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
-      ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
-      # Signing credentials are scoped to the real publish step below, NOT here:
-      # a dry-run has no secrets, and an empty `signingInMemoryKey` makes
-      # signAllPublications() attempt (and fail) instead of no-op. The staging
-      # step's publishToMavenLocal doesn't need to sign.
+      BUILD_VERSION: ${{ needs.source.outputs.version || needs.ffi.outputs.version }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The tag's own Kotlin sources, staged with this ref's tooling.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.source.outputs.tag != ''
+        with:
+          ref: refs/tags/${{ needs.source.outputs.tag }}
+          path: .source
+          sparse-checkout: kt
+          persist-credentials: false
+
+      - name: Use the tag's Kotlin sources
+        if: needs.source.outputs.tag != ''
+        run: |
+          rm -rf kt
+          mv .source/kt kt
+          rm -rf .source
 
       - uses: ./.github/actions/just
 
@@ -94,23 +165,30 @@ jobs:
           packages: platform-tools
 
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          # Like the Rust build, the published artifacts build without a cache.
+          cache-disabled: true
 
       - name: Select native artifacts
         id: native
         env:
-          LIB_PREFIX: ${{ inputs.reuse-native && 'default' || 'kotlin' }}
+          LIB_PREFIX: ${{ needs.source.outputs.reuse-native == 'true' && 'default' || 'kotlin' }}
           BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
         run: just gh ffi pattern
 
+      # A github-token makes the download read another run's artifacts; without
+      # one it reads this run's.
       - name: Download per-target libs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: libs-raw
           pattern: ${{ steps.native.outputs.pattern }}
+          run-id: ${{ needs.source.outputs.run }}
+          github-token: ${{ needs.source.outputs.tag != '' && github.token || '' }}
 
       - name: Flatten lib layout
         env:
-          LIB_PREFIX: ${{ inputs.reuse-native && 'default' || 'kotlin' }}
+          LIB_PREFIX: ${{ needs.source.outputs.reuse-native == 'true' && 'default' || 'kotlin' }}
           BUILD_TARGETS: ${{ needs.ffi.outputs.targets }}
         run: just gh ffi stage
 
@@ -119,10 +197,15 @@ jobs:
         with:
           name: kotlin-bindings
           path: bindings
+          run-id: ${{ needs.source.outputs.run }}
+          github-token: ${{ needs.source.outputs.tag != '' && github.token || '' }}
 
-      - name: Stage native libs + bindings into the gradle module
+      # Signed only in the `publish` Environment; elsewhere the key is empty and
+      # the build skips signing.
+      - name: Stage moq-ffi and the wrapper
         env:
-          BUILD_VERSION: ${{ needs.ffi.outputs.version }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
         run: |
           just kt package \
             --version "$BUILD_VERSION" \
@@ -130,40 +213,48 @@ jobs:
             --bindings-dir bindings \
             --output release-out
 
-      # Publishing runs queue behind one another, so a second dispatch of the
-      # same tag finds the first one's upload instead of repeating it.
-      - name: Check Maven Central
-        id: central
-        if: inputs.publish && github.ref_type == 'tag'
-        env:
-          VERSION: ${{ needs.ffi.outputs.version }}
-        run: just gh release maven-exists dev.moq moq-ffi "$VERSION"
+      - name: Check published POM dependencies
+        run: just kt check-poms release-out/maven-local
 
-      - name: Publish to Maven Central
-        if: inputs.publish && github.ref_type == 'tag' && steps.central.outputs.exists != 'true'
-        env:
-          MOQFFI_VERSION: ${{ needs.ffi.outputs.version }}
-          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
-          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_PASSWORD }}
-        run: |
-          gradle -p kt \
-            -Pmoqffi.version="$MOQFFI_VERSION" \
-            -Pandroid.enabled=true \
-            :moq-ffi:publishAndReleaseToMavenCentral --no-configuration-cache
-
-      - name: Upload local maven layout
+      - name: Upload staged repository
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: kotlin-package
           path: release-out/*
+          if-no-files-found: error
 
-  # Then the wrapper as of the same tag. Its own check publishes only a
-  # `moq.version` Maven Central lacks, so a tag that kept the last version is a
-  # no-op.
-  wrapper:
-    name: Publish wrapper
-    needs: [package]
-    if: inputs.publish && github.ref_type == 'tag'
-    uses: ./.github/workflows/release-kt-lib.yml
-    with:
-      dry-run: false
+  # Uploads the bundle the package job staged, so rerunning this job after a
+  # failure resumes the same signed files rather than restaging different ones.
+  publish:
+    name: Publish to maven.moq.dev
+    needs: [source, package]
+    if: needs.source.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    # The maven-moq-dev write key lives beside the signing key.
+    environment: publish
+    # Every maven.moq.dev writer shares one queue, so no two rewrite a
+    # maven-metadata.xml at once and drop each other's version.
+    concurrency:
+      group: maven-moq-dev
+      queue: max
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/just
+
+      # rclone, pinned by the flake.
+      - uses: ./.github/actions/setup-packaging
+
+      - name: Download staged repository
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: kotlin-package
+          path: release-out
+
+      - name: Upload
+        env:
+          MAVEN_B2_ACCESS_KEY_ID: ${{ secrets.MAVEN_B2_ACCESS_KEY_ID }}
+          MAVEN_B2_SECRET_ACCESS_KEY: ${{ secrets.MAVEN_B2_SECRET_ACCESS_KEY }}
+        run: just kt publish release-out/maven-local --reuse dev.moq:moq

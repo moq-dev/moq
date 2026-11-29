@@ -263,6 +263,7 @@ async fn spawn_ws_relay_with(
 		.collect();
 	let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
 		.with_listen(&listen)
+		.expect("valid listen config")
 		.bind()
 		.expect("bind web listener");
 	let port = web.addrs().http.expect("HTTP listener is configured").port();
@@ -302,12 +303,12 @@ async fn connect_and_round_trip(url: &url::Url) -> (moq_tokio::Connection, moq_t
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		)
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	group.finish().expect("finish group");
 
 	let pub_session = kio::clock::timeout(
@@ -773,14 +774,12 @@ async fn a_moved_tier_retags_the_live_session() {
 	let mut track_sub = bc.track("video").unwrap().subscribe(None).await.expect("subscribe");
 
 	let mut round_trip = async |payload: &'static [u8]| {
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				payload,
 			)
 			.expect("append group");
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload)
-			.expect("write frame");
 		group.finish().expect("finish group");
 		let mut group = kio::clock::timeout(TIMEOUT, track_sub.recv_group())
 			.await
@@ -918,16 +917,14 @@ async fn a_rechecked_grant_resizes_live_sessions() {
 			);
 		}
 		let send = |index: usize, sequence: u64| {
-			let mut group = tracks[index]
+			let group = tracks[index]
 				.1
 				.append_group(
 					moq_net::Timestamp::from_millis(tracks[index].1.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
+					b"media".as_ref(),
 				)
 				.expect("append group");
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"media".as_ref())
-				.expect("write frame");
 			let group = group.finish().expect("finish group");
 			assert_eq!(group.start, sequence);
 		};
@@ -1075,12 +1072,12 @@ async fn http_routes_hold_a_lease() {
 		.broadcast()
 		.create_track("video", timed())
 		.expect("create track");
-	let mut group = track
-		.append_group(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap())
+	let group = track
+		.append_group(
+			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref(),
+		)
 		.expect("append group");
-	group
-		.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-		.expect("write frame");
 	let pub_session = kio::clock::timeout(
 		TIMEOUT,
 		client()
@@ -1894,9 +1891,9 @@ async fn a_relay_without_an_auth_source_is_decided_by_the_embedder() {
 }
 
 /// A relay deciding admissions in process, listening on TCP with `timeout` as its
-/// handshake deadline, and a client connecting to it.
+/// handshake deadline (`None` for none), and a client connecting to it.
 async fn connect_through_embedded_admission(
-	timeout: Duration,
+	timeout: Option<Duration>,
 ) -> (
 	Relay,
 	auth::Admissions,
@@ -1921,7 +1918,7 @@ async fn connect_through_embedded_admission(
 async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 	let clock = crate::manual();
 	let deadline = Duration::from_secs(1);
-	let (relay, mut admissions, connecting) = connect_through_embedded_admission(deadline).await;
+	let (relay, mut admissions, connecting) = connect_through_embedded_admission(Some(deadline)).await;
 	let trigger = relay.shutdown_trigger().clone();
 	let running = tokio::spawn(relay.run());
 	let admission = admissions.next().await.expect("the admission is asked");
@@ -1957,7 +1954,7 @@ async fn an_unanswered_admission_closes_at_the_handshake_deadline() {
 #[tokio::test]
 async fn a_late_decision_within_the_deadline_admits() {
 	let wait = Duration::from_secs(11);
-	for timeout in [Duration::from_secs(30), Duration::ZERO] {
+	for timeout in [Some(Duration::from_secs(30)), None] {
 		let (relay, mut admissions, connecting) = connect_through_embedded_admission(timeout).await;
 		let trigger = relay.shutdown_trigger().clone();
 		let running = tokio::spawn(relay.run());
@@ -2121,14 +2118,9 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 			.unwrap()
 			.unwrap();
 		let mut b_sub = b_read.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut group = b_track
+		let group = b_track
 			.append_group(
 				moq_net::Timestamp::from_millis(b_track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			)
-			.unwrap();
-		group
-			.write_frame(
-				moq_net::Timestamp::from_millis(group.start).unwrap(),
 				b"new prefix".as_ref(),
 			)
 			.unwrap();
@@ -2152,14 +2144,9 @@ async fn in_band_tokens_widen_and_withdraw_live_prefixes() {
 			"{scheme}: {:?}",
 			ended.as_ref().err()
 		);
-		let mut group = a_track
+		let group = a_track
 			.append_group(
 				moq_net::Timestamp::from_millis(a_track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			)
-			.unwrap();
-		group
-			.write_frame(
-				moq_net::Timestamp::from_millis(group.start).unwrap(),
 				b"original prefix".as_ref(),
 			)
 			.unwrap();

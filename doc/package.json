@@ -4,22 +4,22 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"dev": "vitepress dev --open",
-		"build": "vitepress build",
+		"dev": "bun vitepress dev --open",
+		"build": "bun vitepress build",
 		"check": "bun check --no-script",
 		"test": "bun test ./.vitepress ./concept/audio-jitter",
-		"preview": "vitepress preview",
-		"deploy": "vitepress build && wrangler deploy"
+		"preview": "bun vitepress preview",
+		"deploy": "bun run build && bun wrangler deploy"
 	},
 	"devDependencies": {
-		"@types/bun": "^1.4.4",
+		"@types/bun": "^1.4.5",
 		"@types/node": "^26.6.6",
 		"moq-doc-api": "workspace:*",
 		"typescript": "7.0.2",
 		"vitepress": "^1.6.4",
 		"vitepress-plugin-llms": "^1.15.0",
 		"vue": "^3.5.45",
-		"wrangler": "^4.162.0",
+		"wrangler": "^4.166.0",
 		"yaml": "^2.9.1"
 	}
 }

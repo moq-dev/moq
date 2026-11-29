@@ -183,7 +183,7 @@ impl ListingState {
 
 	fn release(&mut self, key: usize, owner: Option<Owner>, queue: &kio::Shared<Queue>) {
 		// A replaced or ended reader already left, and its key may be another's now.
-		if !self.readers.get(key).is_some_and(|current| current.same_channel(queue)) {
+		if !self.readers.get(key).is_some_and(|current| current.is_clone(queue)) {
 			return;
 		}
 		self.readers.remove(key);
@@ -1289,7 +1289,7 @@ mod tests {
 		assert_eq!(drain(&mut tracks), ["synced"]);
 		let request = broadcast.reserve_unlisted_track("a").unwrap();
 		let a = request.accept(None);
-		let mut group = a.append_group(crate::Timestamp::unscaled(0)).unwrap();
+		let mut group = a.append_empty(crate::Timestamp::unscaled(0)).unwrap();
 		group.write_frame(crate::Timestamp::unscaled(0), vec![7]).unwrap();
 		group.finish().unwrap();
 
@@ -1321,7 +1321,7 @@ mod tests {
 		handle.abort(Error::Cancel);
 		assert!(handle.is_closed());
 		assert_eq!(drain(&mut tracks), ["-a"]);
-		assert!(a.append_group(crate::Timestamp::unscaled(0)).is_err());
+		assert!(a.append_empty(crate::Timestamp::unscaled(0)).is_err());
 		let _again = broadcast.create_track("a", None).unwrap();
 		assert_eq!(drain(&mut tracks), ["+a"]);
 	}

@@ -11,6 +11,7 @@ import { Delivered } from "./delivered.ts";
 import { answered, type Change, type Edit, type JoinAsk, joinTick, Prefs, Subscriptions } from "./demand.ts";
 import { DropSet, Runs } from "./drops.ts";
 import {
+	FrameTooLarge,
 	ProtocolViolation,
 	Skipped,
 	StreamCode,
@@ -20,6 +21,8 @@ import {
 	toStreamCode,
 } from "./error.ts";
 import { type Asker, FillState, type Lookup, type Requests, requestsOf } from "./fill.ts";
+import { encodable } from "./flate/group.ts";
+import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import { type Frame, type Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import type { IetfVersion } from "./ietf/version.ts";
 import {
@@ -68,12 +71,14 @@ import {
 	type Containing,
 	type Found,
 	type Holdings,
+	isEmpty,
 	type Join,
 	type Joining,
 	joinsLive,
 	placedAsTimes,
 	rangesOf,
 	rangesPolicy,
+	rangeTime,
 	UNHELD,
 	Window,
 	wireHeld,
@@ -205,6 +210,13 @@ export interface Info {
 	 * @internal
 	 */
 	unchecked?: boolean;
+	/**
+	 * Whether this copy answers live subscriptions alone, received over lite-05/06, whose groups
+	 * no key can be asked by: a range or fetch naming a key fails with `NOT_SUPPORTED`, whatever
+	 * the cache holds. Mirrors the Rust `track::Info::legacy`.
+	 * @internal
+	 */
+	liveOnly?: boolean;
 }
 
 /**
@@ -276,6 +288,7 @@ export function authoredInfo(init: InfoInit = {}): Info {
 		refresh: authoredRefresh(init.refresh),
 		...(init.ietf === undefined ? {} : { ietf: init.ietf }),
 		...(init.unchecked ? { unchecked: true } : {}),
+		...(init.liveOnly ? { liveOnly: true } : {}),
 	};
 }
 
@@ -909,6 +922,33 @@ type Wire = {
 	edge?: true;
 };
 
+// Whether `ranges` name a key: a time start or an end, which a live-only copy refuses. Mirrors the
+// Rust `Subscription::names_key`.
+function namesKey(ranges: readonly Range[]): boolean {
+	return ranges.some((range) => !isEmpty(range) && (rangeTime(range) !== undefined || range.end !== undefined));
+}
+
+// Why a live-only copy (see Info.liveOnly) refuses ranges naming a key, as its upstream would whatever
+// this cache holds.
+function liveOnlyError(): StreamError {
+	return new StreamError(StreamCode.NotSupported, { message: "the track is live only" });
+}
+
+// Close `state` with NOT_SUPPORTED if it is a live-only copy's and its ranges name a key. Called when a
+// subscriber attaches or its info lands, before any group is handed out. Mirrors the Rust
+// `Consumer::poll_ok`.
+function refuseLiveOnly(state: TrackState): boolean {
+	if (state.info.peek()?.liveOnly !== true || !namesKey(state.update.peek()?.ranges ?? [])) return false;
+	closeTrackState(state, liveOnlyError());
+	return true;
+}
+
+// Throw NOT_SUPPORTED, changing nothing, if `state` is a live-only copy's and `ranges` name a key.
+// Mirrors the Rust `Subscriber::replace`.
+function checkLiveOnly(state: TrackState, ranges: readonly Range[]): void {
+	if (state.info.peek()?.liveOnly === true && namesKey(ranges)) throw liveOnlyError();
+}
+
 // Settle a track state's closed Once. Idempotent: Once.set throws on a second settle, and a
 // Producer closing its sinks races the Subscriber closing itself (the sink is only removed from
 // #sinks a microtask later, via the closed subscription below).
@@ -1351,6 +1391,13 @@ class Read<T> implements Getter<T> {
 
 	subscribe(fn: (value: T) => void): Dispose {
 		return this.#source.subscribe((value) => {
+			this.#read(value);
+			fn(value);
+		});
+	}
+
+	watch(fn: (value: T) => void): Dispose {
+		return this.#source.watch((value) => {
 			this.#read(value);
 			fn(value);
 		});
@@ -1909,6 +1956,8 @@ export class Producer {
 		hooks.dropTrackGroups = (producer, start, end, hole) => producer.#drop(start, end, hole, true);
 		hooks.skipTrackGroups = (producer, start, end) => producer.#skipReceived(start, end);
 		hooks.appendNext = (producer) => producer.#appendAt(producer.#received);
+		hooks.createEmpty = (producer, key) => producer.#createGroup(key, 0, { replace: true });
+		hooks.appendEmpty = (producer, start) => producer.#appendAt(producer.#keyOf(start));
 		hooks.supersedeStale = (producer) => {
 			const held = producer.#state.drops.all.filter((run) => run.stale !== undefined);
 			for (const run of held) producer.#setDrops(run.start, run.end);
@@ -2231,7 +2280,10 @@ export class Producer {
 		}
 		this.#state.info.set(resolved);
 		// Propagate to any sink handed out before accept (the on-demand path).
-		for (const sink of this.#sinks) sink.info.set(resolved);
+		for (const sink of this.#sinks) {
+			sink.info.set(resolved);
+			refuseLiveOnly(sink);
+		}
 		// The info bounds the tail's grace, which judges what it still owes.
 		this.#settle();
 		this.#owe();
@@ -2425,6 +2477,7 @@ export class Producer {
 		sink.drops = this.#state.drops;
 		const info = this.#state.info.peek();
 		if (info) sink.info.set(info);
+		if (refuseLiveOnly(sink)) return;
 		sink.largest.set(this.#state.largest.peek());
 		sink.first = this.#state.largest.peek()?.group;
 		sink.largestEnded.set(this.#state.largestEnded.peek());
@@ -2476,7 +2529,7 @@ export class Producer {
 
 		// Full, unlike a write's bounded scan, so the subscriber gets no group already idled out.
 		this.#evictExpired(true);
-		for (const entry of this.#cache) this.#mirror(entry, sink);
+		if (sink.closed.peek() === undefined) for (const entry of this.#cache) this.#mirror(entry, sink);
 
 		sink.received.set(this.#received);
 		sink.end.set(this.#state.end.peek());
@@ -2496,13 +2549,13 @@ export class Producer {
 	// same before and after the info lands.
 	#join(sink: TrackState): void {
 		this.#moved(sink, { after: sink.update.given(), gone: [], came: sink.update.held() }, true);
-		sink.update.watch = (change) => this.#moved(sink, change);
+		sink.update.onChange = (change) => this.#moved(sink, change);
 		this.#subscribed();
 	}
 
 	// Take `sink` out of the aggregates.
 	#leave(sink: TrackState): void {
-		sink.update.watch = undefined;
+		sink.update.onChange = undefined;
 		this.#countAsks(sink, [], []);
 		this.#moved(sink, { before: sink.update.given(), gone: sink.update.held(), came: [] });
 		this.#counted.delete(sink);
@@ -2946,13 +2999,13 @@ export class Producer {
 	}
 
 	/**
-	 * Create the next group, starting at `start`: after every group this track holds. Mirrors the
-	 * Rust `append_group`.
+	 * Create the next group, after every group this track holds, whose first frame is `frame`: the
+	 * group starts at its timestamp. Mirrors the Rust `append_group`.
 	 *
-	 * A timed track converts `start` into its timescale, rounding down, as {@link writeFrame}
-	 * does; a scale-less track takes {@link Timestamp.unscaled} at the group's key. A `start` that
+	 * A timed track converts the timestamp into its timescale, rounding down, as {@link writeFrame}
+	 * does; a scale-less track takes {@link Timestamp.unscaled} at the group's key. A timestamp that
 	 * doesn't match the track, or at or before a group this track holds, throws
-	 * {@link TimestampMismatch}, like a rewound frame.
+	 * {@link TimestampMismatch}, like a rewound frame, before any group exists.
 	 *
 	 * Appending says the producer will not go back, so it skips every start below the new group
 	 * that it never produced, from just past its previous append (before the first, from the
@@ -2967,13 +3020,36 @@ export class Producer {
 	 * its media time does, or uses a new track name or identity. Reusing a start only corrupts
 	 * this broadcast for its readers. Datagram keys name no cached content and are exempt.
 	 *
-	 * Its frames must match the track's {@link Info.timescale}: a scaled timestamp on every frame
-	 * of a timed track, and on a scale-less one {@link Timestamp.unscaled} at the group's start,
-	 * or the write throws {@link TimestampMismatch}. So does a first frame that starts at or
-	 * before the group below it, or at or after the one above it: starts strictly increase.
+	 * Its later frames must match the track's {@link Info.timescale}: a scaled timestamp on every
+	 * frame of a timed track, and on a scale-less one {@link Timestamp.unscaled} at the group's
+	 * start, or the write throws {@link TimestampMismatch}.
 	 */
-	appendGroup(start: Timestamp): GroupProducer {
-		return this.#appendAt(this.#keyOf(start));
+	appendGroup(frame: Frame): GroupProducer {
+		this.#checkFirst(frame.payload.byteLength);
+		const group = this.#appendAt(this.#keyOf(frame.timestamp));
+		return opened(group, () => {
+			group.writeFrame(frame);
+			return group;
+		});
+	}
+
+	/**
+	 * {@link appendGroup} with its first frame streamed: the group exists once this returns, and
+	 * {@link FrameProducer.finish} hands it back to write the rest. Mirrors the Rust `append_frame`.
+	 */
+	appendFrame(info: FrameInfo): FrameProducer {
+		this.#checkFirst(info.size);
+		const group = this.#appendAt(this.#keyOf(info.timestamp));
+		return opened(group, () => group.createFrame(info));
+	}
+
+	// Refuse a first frame of `size` bytes its group would refuse, before the group exists and
+	// skips what it leaves below, as Rust's `first_frame` does: the caller can retry at its time.
+	#checkFirst(size: number): void {
+		if (this.#meta) throw new Error("a metadata group holds no payload");
+		if (!Number.isSafeInteger(size) || size < 0) throw new RangeError("invalid frame size");
+		// A compressed frame is sent whole, so it has to encode.
+		if (this.#state.info.peek()?.compression === "deflate" && !encodable(size)) throw new FrameTooLarge();
 	}
 
 	// Append a group at `key`, past every group held, skipping what it leaves below.
@@ -3066,7 +3142,21 @@ export class Producer {
 	}
 
 	/**
-	 * Create a new group with the given sequence number.
+	 * Record that the publisher gave up `[start, end)` with `error`: none will arrive, so a reader
+	 * waiting on one moves past it, a group still arriving in them ends with `error`, the declared
+	 * end does not wait for them, and a relay serving this track forwards the drop. For a producer
+	 * that knows a group existed but cannot produce it, such as a replay whose copy was pruned; one
+	 * that never will produce it says so with {@link skipGroups}. Mirrors the Rust `drop_groups`.
+	 */
+	dropGroups(start: bigint, end: bigint, error: Error): void {
+		checkKey(start);
+		checkEnd(end);
+		this.#drop(start, end, { error }, true);
+	}
+
+	/**
+	 * Create a group whose first frame is `frame`: the group starts at its timestamp, its key on the
+	 * track, converted as {@link appendGroup} converts it. Mirrors the Rust `create_group`.
 	 *
 	 * It says nothing about the keys around it: groups may be created out of order, and an
 	 * aborted or evicted key created again. A gap it leaves is skipped only once the
@@ -3079,8 +3169,23 @@ export class Producer {
 	 * same content, and nothing checks it, as with {@link appendGroup}. Its frames are checked
 	 * like {@link appendGroup}'s.
 	 */
-	createGroup(key: bigint): GroupProducer {
-		return this.#createGroup(key, 0, { replace: true });
+	createGroup(frame: Frame): GroupProducer {
+		this.#checkFirst(frame.payload.byteLength);
+		const group = this.#createGroup(this.#keyOf(frame.timestamp), 0, { replace: true });
+		return opened(group, () => {
+			group.writeFrame(frame);
+			return group;
+		});
+	}
+
+	/**
+	 * {@link createGroup} with its first frame streamed: the group exists once this returns, and
+	 * {@link FrameProducer.finish} hands it back to write the rest. Mirrors the Rust `create_frame`.
+	 */
+	createFrame(info: FrameInfo): FrameProducer {
+		this.#checkFirst(info.size);
+		const group = this.#createGroup(this.#keyOf(info.timestamp), 0, { replace: true });
+		return opened(group, () => group.createFrame(info));
 	}
 
 	// `replace` lets a live copy of the key go; without it only a copy that failed, or one a
@@ -3503,15 +3608,18 @@ export class Producer {
 	 * frame, since nothing says where it ends. Mirrors the Rust `write_frame`.
 	 */
 	writeFrame(frame: Frame) {
-		const group = this.appendGroup(frame.timestamp);
-		try {
-			group.writeFrame(frame);
-		} catch (err) {
-			// Abort the group so no subscriber waits on a group that will never get its frame.
-			group.abort(err instanceof Error ? err : new Error(String(err)));
-			throw err;
-		}
-		group.finish();
+		this.appendGroup(frame).finish();
+	}
+}
+
+// Write a group's first frame with `write`, aborting the group if it is refused so no reader
+// waits on a group that will never get it.
+function opened<T>(group: GroupProducer, write: () => T): T {
+	try {
+		return write();
+	} catch (err) {
+		group.abort(err instanceof Error ? err : new Error(String(err)));
+		throw err;
 	}
 }
 
@@ -3633,7 +3741,9 @@ export interface Finished {
 	/** The track's info, once accepted. */
 	info(): Promise<Info>;
 	/** Create an older group below the end, which arrived late; see {@link Producer.createGroup}. */
-	createGroup(key: bigint): GroupProducer;
+	createGroup(frame: Frame): GroupProducer;
+	/** {@link createGroup} with its first frame streamed; see {@link Producer.createFrame}. */
+	createFrame(info: FrameInfo): FrameProducer;
 	/** Serve the groups readers miss below the end; see {@link Producer.requests}. */
 	requests(): Requests;
 	/** Subscribe to this in-process track; see {@link Producer.subscribe}. */
@@ -5950,6 +6060,7 @@ export class Subscriber {
 				info: () => state.info.peek(),
 				commit: (info) => {
 					if (state.info.peek() === undefined) state.info.set(info);
+					refuseLiveOnly(state);
 				},
 				close: (abort) => {
 					closeTrackState(state, abort);
@@ -7573,6 +7684,10 @@ export class Subscriber {
 	// every other stays where it resolved. Mirrors the Rust `Subscriber::edit`.
 	#edit(edit: Edit): void {
 		const add = edit.add.map(([key, range]) => [key, rangesOf([range])[0]] as const);
+		checkLiveOnly(
+			this.#state,
+			add.map(([, range]) => range),
+		);
 		const order = this.#state.update.policy().order;
 		const moved = this.#state.update.edit({ retire: edit.retire, add, placed: edit.placed });
 		const reordered = order !== this.#state.update.policy().order;
@@ -7598,7 +7713,8 @@ export class Subscriber {
 	 * while they held it throughout; ranges replaced off a group may forget it, so ranges holding
 	 * it again may hand it out again, as a new subscription would. An arrival reader can receive
 	 * the unread groups it still holds that the new ranges take in. Changing only a live join's {@link Live.max} keeps where it joined.
-	 * Mirrors the Rust `Subscriber::update`.
+	 * On a live-only copy (see `Info.liveOnly`) ranges naming a key throw `NOT_SUPPORTED`, changing
+	 * nothing. Mirrors the Rust `Subscriber::update`.
 	 */
 	update(options: Subscription) {
 		this.#update(options, true);
@@ -7609,6 +7725,7 @@ export class Subscriber {
 	// `Subscriber::replace`.
 	#update(options: Subscription, retune: boolean): void {
 		const subscription = subscriptionDefaults(options);
+		checkLiveOnly(this.#state, subscription.ranges ?? []);
 		const order = this.#state.update.policy().order;
 		const replaced = this.#state.update.set(subscription, retune);
 		const reordered = order !== this.#state.update.policy().order;

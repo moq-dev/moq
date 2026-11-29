@@ -798,6 +798,11 @@ impl Prefs {
 		}
 	}
 
+	/// Whether any range names a group by key; see [`Range::names_key`].
+	pub(in crate::model) fn names_key(&self) -> bool {
+		self.ranges.values().any(Range::names_key)
+	}
+
 	/// The group each placed join was placed at, by its index in key order, as
 	/// [`Subscription::placed`] holds it.
 	fn placed_by_index(&self) -> BTreeMap<u64, u64> {
@@ -1147,7 +1152,7 @@ impl Preferences {
 	}
 
 	pub(in crate::model) fn same_channel(&self, other: &Self) -> bool {
-		self.0.value.same_channel(&other.0.value)
+		self.0.value.is_clone(&other.0.value)
 	}
 	pub(in crate::model) fn read(&self) -> kio::Ref<'_, Prefs> {
 		self.0.value.read()
