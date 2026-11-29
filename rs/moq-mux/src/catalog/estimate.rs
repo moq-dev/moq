@@ -94,7 +94,7 @@ impl Estimate {
 /// # ) -> moq_mux::Result<()> {
 /// use moq_mux::catalog::hang::Container;
 /// use moq_mux::container::Kind;
-/// let mut track = reserved.video(net, Container::Legacy(Kind::Video), config)?;
+/// let mut track = reserved.video(net, Container::legacy(Kind::Video), config)?;
 /// track.write(frame)?;
 /// # Ok(())
 /// # }

@@ -47,7 +47,7 @@ async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, 
 			.unwrap();
 		let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
-		publishers.push(catalog.audio(track, Container::Legacy(Kind::Audio), config).unwrap());
+		publishers.push(catalog.audio(track, Container::legacy(Kind::Audio), config).unwrap());
 	}
 	for track in &mut publishers {
 		for index in 0..frames {
@@ -272,7 +272,7 @@ async fn prepare_video(
 	description.extend_from_slice(&[1, 0, 4, 0x68, 0xce, 0x3c, 0x80]);
 	config.description = Some(description.into());
 	config.container = hang::catalog::Container::Legacy;
-	let mut video = catalog.video(track, Container::Legacy(Kind::Video), config).unwrap();
+	let mut video = catalog.video(track, Container::legacy(Kind::Video), config).unwrap();
 	for index in 0..count {
 		let pts = match pattern {
 			"pyramid" | "step-back" => {
