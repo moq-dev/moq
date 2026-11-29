@@ -1,5 +1,4 @@
 import { expect, spyOn, test } from "bun:test";
-import { Duration } from "@moq/clock";
 import {
 	Broadcast,
 	Datagram as NetDatagram,
@@ -50,8 +49,9 @@ function netTrack(name: string, timed = true): NetTrack.Producer {
 	return defined(new Broadcast.Producer().createTrack(name, { timescale, maxAge: null }));
 }
 
+// Every group, oldest first, as the tests read their backlogs in order.
 function subscribe(net: NetTrack.Producer): NetTrack.Subscriber {
-	return net.subscribe({ delay: { max: Duration.millis(60_000) } });
+	return net.subscribe({ ranges: [{ order: "ascending" }] });
 }
 
 interface Pair {
@@ -254,7 +254,7 @@ test("a broadcast speaks semantic names and puts physical names on the wire", as
 	const consumer = await new Protected.Consumer(
 		net.consume(),
 		generation.credential.consume(generation.epoch),
-	).subscribe("video", { delay: { max: Duration.millis(60_000) } });
+	).subscribe("video", { ranges: [{}] });
 	const group = video.appendGroup(ms(1));
 	await group.writeFrame(ms(1), text("frame"));
 	group.finish();

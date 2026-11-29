@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Duration, Instant } from "@moq/clock";
-import { Ledger } from "./ledger.ts";
+import { Ledger, MAX_RUNS } from "./ledger.ts";
+import { Tail } from "./tail.ts";
 
 const at = (ms: number) => Instant.ZERO.saturatingAdd(Duration.millis(ms));
 
@@ -110,4 +111,56 @@ test("shuffled arrivals and bulk merges agree with the accounted sequence set", 
 	ledger.expire(at(4000), Duration.millis(2000));
 	expect(ledger.hasGaps()).toBe(false);
 	expect(ledger.covers(0n, 4128n)).toBe(true);
+});
+
+test("caps run count at MAX_RUNS when disjoint ranges accumulate without expiry", () => {
+	const ledger = new Ledger();
+	const total = MAX_RUNS + 128;
+	for (let i = 0; i < total; i++) {
+		const start = BigInt(i * 2);
+		ledger.account(start, start + 1n, at(i));
+		expect(ledger.size).toBeLessThanOrEqual(MAX_RUNS);
+	}
+	expect(ledger.size).toBe(MAX_RUNS);
+	const newest = BigInt((total - 1) * 2);
+	expect(ledger.covers(newest, newest + 1n)).toBe(true);
+	expect(ledger.covers(newest - 1n, newest)).toBe(false);
+});
+
+// A proven (lite-07) ledger never folds a gap to stay within its cap: it forgets its lowest run,
+// claiming less than it was told, and a proven tail loses its proof only below what it forgot.
+// Mirrors the Rust `a_proven_ledger_forgets_its_lowest_run_past_max_runs_without_folding` and
+// `a_proven_tail_loses_proof_only_below_what_it_forgot`.
+test("a proven ledger forgets its lowest run past MAX_RUNS without folding", () => {
+	const ledger = new Ledger({ proven: true });
+	const cap = BigInt(MAX_RUNS);
+	for (let i = 0n; i < cap; i++) ledger.account(i * 2n, i * 2n + 1n, at(0));
+	expect(ledger.size).toBe(MAX_RUNS);
+	expect(ledger.forgotten).toBeUndefined();
+
+	ledger.account(cap * 2n, cap * 2n + 1n, at(0));
+	expect(ledger.size).toBe(MAX_RUNS);
+	expect(ledger.forgotten).toBe(1n);
+	expect(ledger.covers(0n, 1n)).toBe(false);
+	expect(ledger.covers(3n, 4n)).toBe(false);
+	expect(ledger.covers(2n, 3n)).toBe(true);
+	ledger.expire(at(3_600_000), Duration.ZERO);
+	expect(ledger.foldOldest()).toBeUndefined();
+	expect(ledger.covers(3n, 4n)).toBe(false);
+
+	const tail = new Tail({ grace: () => undefined, proven: true });
+	for (let i = 0n; i <= cap; i++) tail.account(i * 2n, i * 2n + 1n);
+	expect(tail.lost([{ start: 0n, end: 1n }])).toBe(true);
+	expect(tail.lost([{ start: 1n, end: 2n }])).toBe(false);
+	expect(tail.lost([{ start: 0n, end: 2n }])).toBe(true);
+	expect(tail.lost([{ start: cap * 2n, end: cap * 2n + 2n }])).toBe(false);
+	// Everything below what it forgot is spent, as is what it still accounts for above.
+	expect(tail.spent(0n, 5n)).toEqual([
+		{ start: 0n, end: 1n },
+		{ start: 2n, end: 3n },
+		{ start: 4n, end: 5n },
+	]);
+	// Once the forgotten prefix is accounted for again, what it owes above that is still on the wire.
+	tail.account(0n, 2n);
+	expect(tail.lost([{ start: 0n, end: 4n }])).toBe(false);
 });

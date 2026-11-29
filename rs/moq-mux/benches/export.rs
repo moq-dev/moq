@@ -47,13 +47,14 @@ async fn prepare(tracks: usize, frames: usize, live: bool) -> (moq_mux::Source, 
 			.unwrap();
 		let mut config = AudioConfig::new(AAC { profile: 2 }, 44100, 2);
 		config.description = Some(Bytes::from_static(&[0x12, 0x10]));
-		publishers.push(catalog.audio(track, Container::Legacy(Kind::Audio), config).unwrap());
+		publishers.push(catalog.audio(track, Container::legacy(Kind::Audio), config).unwrap());
 	}
 	for track in &mut publishers {
 		for index in 0..frames {
 			track
 				.write(Frame {
 					timestamp: Timestamp::from_millis(index as u64 * 20).unwrap(),
+					decode: None,
 					duration: None,
 					payload: Bytes::from_static(b"audio-frame"),
 					keyframe: index == 0,
@@ -145,11 +146,19 @@ fn profiled_export(runtime: &tokio::runtime::Runtime, opened: Export) -> usize {
 	runtime.block_on(export(opened))
 }
 
-fn bench_export(c: &mut Criterion) {
-	let runtime = tokio::runtime::Builder::new_current_thread()
+/// A runtime whose clock stands still between setup and the timed drain. A finished track's last
+/// group ages out of a live-edge export once its span passes on the clock, so a host slow
+/// enough to spend that long between the two would export nothing.
+fn paused() -> tokio::runtime::Runtime {
+	tokio::runtime::Builder::new_current_thread()
 		.enable_all()
+		.start_paused(true)
 		.build()
-		.unwrap();
+		.unwrap()
+}
+
+fn bench_export(c: &mut Criterion) {
+	let runtime = paused();
 	let mut group = c.benchmark_group("container-export");
 	group.sample_size(10);
 	group.measurement_time(Duration::from_secs(1));
@@ -263,7 +272,7 @@ async fn prepare_video(
 	description.extend_from_slice(&[1, 0, 4, 0x68, 0xce, 0x3c, 0x80]);
 	config.description = Some(description.into());
 	config.container = hang::catalog::Container::Legacy;
-	let mut video = catalog.video(track, Container::Legacy(Kind::Video), config).unwrap();
+	let mut video = catalog.video(track, Container::legacy(Kind::Video), config).unwrap();
 	for index in 0..count {
 		let pts = match pattern {
 			"pyramid" | "step-back" => {
@@ -285,6 +294,7 @@ async fn prepare_video(
 		video
 			.write(Frame {
 				timestamp: Timestamp::from_scale(pts, 90_000).unwrap(),
+				decode: None,
 				duration: None,
 				payload: payload.into(),
 				keyframe: index == 0,
@@ -308,10 +318,7 @@ async fn prepare_video(
 }
 
 fn video_reorder(c: &mut Criterion) {
-	let runtime = tokio::runtime::Builder::new_current_thread()
-		.enable_all()
-		.build()
-		.unwrap();
+	let runtime = paused();
 	let mut group = c.benchmark_group("video-reorder");
 	group.sample_size(10);
 	group.warm_up_time(Duration::from_millis(50));

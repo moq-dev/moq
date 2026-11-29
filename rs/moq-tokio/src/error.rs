@@ -242,7 +242,7 @@ pub enum Error {
 	#[error(transparent)]
 	Unix(Arc<crate::unix::Error>),
 
-	/// [`crate::watch::Files`] could not watch a file's directory. The string has the details.
+	/// `watch::Files` could not watch a file's directory. The string has the details.
 	#[error("failed to watch files: {0}")]
 	Watch(String),
 

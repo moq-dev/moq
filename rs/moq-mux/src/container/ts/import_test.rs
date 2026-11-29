@@ -94,7 +94,7 @@ async fn public_container_preserves_loc_for_ts() {
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 	let mut media = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
+		crate::catalog::hang::Container::loc(crate::container::Kind::Data),
 	);
 	let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 		.await
@@ -255,14 +255,18 @@ async fn import_opus_frames() {
 		.track(&name)
 		.unwrap()
 		.subscribe(
-			moq_net::track::Subscription::default()
-				.with_delay(moq_net::track::Delay::default().with_max(RECORDING_MAX_AGE)),
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(RECORDING_MAX_AGE),
+					max: Some(RECORDING_MAX_AGE),
+				},
+			)]),
 		)
 		.await
 		.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let mut frames = Vec::new();
 	while let Ok(res) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read_frame()).await {
@@ -537,14 +541,18 @@ async fn survives_midstream_join() {
 		.track(&name)
 		.unwrap()
 		.subscribe(
-			moq_net::track::Subscription::default()
-				.with_delay(moq_net::track::Delay::default().with_max(RECORDING_MAX_AGE)),
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(RECORDING_MAX_AGE),
+					max: Some(RECORDING_MAX_AGE),
+				},
+			)]),
 		)
 		.await
 		.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let mut frames = Vec::new();
 	while let Ok(Ok(Some(frame))) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read_frame()).await
@@ -595,14 +603,18 @@ async fn kyrion_dirtystart_extracts_real_cues() {
 		.track(&name)
 		.unwrap()
 		.subscribe(
-			moq_net::track::Subscription::default()
-				.with_delay(moq_net::track::Delay::default().with_max(RECORDING_MAX_AGE)),
+			moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(RECORDING_MAX_AGE),
+					max: Some(RECORDING_MAX_AGE),
+				},
+			)]),
 		)
 		.await
 		.unwrap();
 	let mut reader = crate::container::Consumer::new(
 		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 	);
 	let mut cues = Vec::new();
 	while let Ok(Ok(Some(frame))) = kio::clock::timeout(std::time::Duration::from_millis(50), reader.read_frame()).await

@@ -12,10 +12,12 @@
 //! The mesh fixtures port moq-dev/moq#4644's live-graph withdrawal and failover tests,
 //! which ran on lite-06 under a hold-down, to lite-07's route rule.
 
+use crate::WithMax as _;
 use crate::mesh_withdraw::{PRODUCTION, PRODUCTION_LATENCY_MS};
 use crate::path_routes::{DEBOUNCE, HOLD, lite07};
 use crate::route_change::{payload, produce_origin, timed};
 use crate::support;
+use crate::support::EveryRange;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -65,6 +67,7 @@ impl Watch {
 					origin::RouteKind::Restart => Kind::Restart,
 					origin::RouteKind::End => Kind::End,
 					origin::RouteKind::Offline => Kind::Offline,
+					kind => panic!("unexpected route kind {kind:?}"),
 				};
 				let seen = Seen {
 					at: kio::clock::now().saturating_duration_since(start),
@@ -180,7 +183,8 @@ async fn reader(node: &origin::Producer, path: &str, start: kio::clock::Instant)
 	reader_of(node, path, "video", start).await
 }
 
-/// Read every frame of `name` at `path` through `node`, following it from the start.
+/// Read every frame of `name` at `path` through `node`, following it from the start in
+/// order: a reader joining with a backlog asks for it oldest first, as [`Liveness`] judges.
 async fn reader_of(
 	node: &origin::Producer,
 	path: &str,
@@ -188,7 +192,9 @@ async fn reader_of(
 	start: kio::clock::Instant,
 ) -> mpsc::UnboundedReceiver<Got> {
 	let remote = node.consume().request(path, None).await.unwrap();
-	let prefs = track::Subscription::default().with_delay(track::Delay::default().with_max(Duration::from_secs(60)));
+	let prefs = track::Subscription::default()
+		.with_max(Duration::from_secs(60))
+		.ordered(track::Order::Ascending);
 	let mut sub = remote.track(name).unwrap().subscribe(prefs).await.unwrap();
 	let (tx, rx) = mpsc::unbounded();
 	kio::clock::sim::spawn(async move {
@@ -369,7 +375,7 @@ const MOVE: u64 = 75;
 
 /// `P` publishes `live` to `A` and `B`, and the relay `R` pulls both, preferring `A`. A
 /// reader on `D`, one hop past `R`, follows `live` while `R`'s route to `P` moves four
-/// times between next hops, each a move to a usable route with the same instance:
+/// times between next hops, each a move to a usable route with the same identity:
 ///
 /// 1. `C` joins, cheaper than `A`, though its own upstream to `P` lags 150 ms each way,
 ///    so its ROUTE reaches `R` well after `A`'s;
@@ -921,10 +927,10 @@ async fn a_move_overlaps_the_routes_until_the_new_one_delivers() {
 
 /// Pins a duplicate subscription, a decision on moq-dev/moq#8881. A worker `W` claims
 /// `pool` and answers a request for `pool/p` with the exact route, under the claim's
-/// instance; `R` pulls `W`, and `E1`, `E2`, and `E3` pull `R`. `E1` asks for `pool/p`
+/// identity; `R` pulls `W`, and `E1`, `E2`, and `E3` pull `R`. `E1` asks for `pool/p`
 /// through the claim, a request naming `W`'s route at depth 1; once the answer's route
 /// arrives, `E1` moves onto it, now naming depth 2, and `R` serves that from another front,
-/// which asks `W` again: one Instance and track, two subscriptions on the one link,
+/// which asks `W` again: one Identity and track, two subscriptions on the one link,
 /// differing only in depth, and `E2` and `E3`, asking after the answer, join the second.
 ///
 /// `W` sends the route and its answer to the first subscription at once, on two streams,
@@ -1037,7 +1043,7 @@ async fn a_request_into_a_routing_loop_follows_the_routes_out() {
 }
 
 /// A moq-transport relay that announces back a name it learned from us, which is
-/// unsupported (the multicast epic's item 10): its wire carries no path or Instance, so the
+/// unsupported (the multicast epic's item 10): its wire carries no path or Identity, so the
 /// name looks like a nearer publisher. `R` pulls `live` from its publisher `P` over a link
 /// it ranks below the moq-transport ones, and publishes to `M`, which `N` pulls. `O`, a
 /// relay of another make, claims `live` toward `R` and answers by reading it from `N`,

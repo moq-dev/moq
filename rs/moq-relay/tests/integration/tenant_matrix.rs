@@ -126,7 +126,7 @@ struct Running {
 /// A relay admitting through [`Tenants`], serving QUIC from one io_uring worker
 /// when `io_uring`, else from the shared Tokio listener.
 async fn start(io_uring: bool) -> Running {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let tenants = Tenants::new();
 	let dir = tempfile::tempdir().expect("tempdir");
 	let mut config = config(dir.path(), false);
@@ -271,6 +271,7 @@ impl Watcher {
 					if let moq_net::origin::RouteEvent {
 						kind: moq_net::origin::RouteKind::Start,
 						announce: route,
+						..
 					} = event
 					{
 						seen.lock().unwrap().push(route.prefix.to_string());
@@ -360,12 +361,15 @@ async fn synced_listing(url: url::Url) -> BTreeSet<String> {
 				Some(RouteEvent {
 					kind: RouteKind::End | RouteKind::Offline,
 					announce: route,
+					..
 				}) => listed.remove(route.prefix.as_str()),
 				Some(RouteEvent {
 					kind: RouteKind::Start | RouteKind::Update | RouteKind::Restart,
 					announce: route,
+					..
 				}) => listed.insert(route.prefix.to_string()),
 				None => return,
+				other => panic!("unexpected route event {other:?}"),
 			};
 		}
 	})

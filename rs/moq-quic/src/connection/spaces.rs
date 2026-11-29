@@ -48,6 +48,9 @@ pub(super) struct PacketSpace {
 	/// distinguishing between ECN bleaching and counts having been updated by a near-simultaneous
 	/// ACK already processed in another space.
 	pub(super) ecn_feedback: frame::EcnCounts,
+	/// The highest CE count reported by an ACK of a packet sent marked on an earlier path. Such a
+	/// packet's mark is counted by then, so only CE marks up to this count may be that path's.
+	pub(super) ecn_prior_ce: u64,
 
 	/// Incoming cryptographic handshake stream
 	pub(super) crypto_stream: Assembler,
@@ -85,6 +88,7 @@ impl PacketSpace {
 			lost_packets: Slots::default(),
 			ecn_counters: frame::EcnCounts::ZERO,
 			ecn_feedback: frame::EcnCounts::ZERO,
+			ecn_prior_ce: 0,
 
 			crypto_stream: Assembler::new(),
 			crypto_offset: 0,
@@ -96,6 +100,22 @@ impl PacketSpace {
 			immediate_ack_pending: false,
 			sent_with_keys: 0,
 		}
+	}
+
+	/// Drop the keys and the buffers only sending and receiving here used, returning the packets
+	/// still in flight. What later checks read, such as whether the peer acknowledged anything
+	/// here, stays.
+	pub(super) fn discard(&mut self) -> SentPackets {
+		self.crypto = None;
+		self.time_of_last_ack_eliciting_packet = None;
+		self.loss_time = None;
+		// Its probes can never be sent, and one left owed would read as a probe in flight
+		self.loss_probes = 0;
+		self.pending = Retransmits::default();
+		self.pending_acks = PendingAcks::new();
+		self.lost_packets = Slots::default();
+		self.crypto_stream = Assembler::new();
+		mem::take(&mut self.sent_packets)
 	}
 
 	/// Queue data for a tail loss probe (or anti-amplification deadlock prevention) packet
@@ -114,7 +134,7 @@ impl PacketSpace {
 		&mut self,
 		request_immediate_ack: bool,
 		has_ack_eliciting_data: bool,
-		streams: &StreamsState,
+		streams: &mut StreamsState,
 	) {
 		if self.loss_probes == 0 {
 			return;
@@ -137,14 +157,41 @@ impl PacketSpace {
 			return;
 		}
 
-		// Retransmit the data of the oldest in-flight packet
+		// Retransmit the control frames of the oldest in-flight packets that have any, one packet's
+		// for each probe owed, ahead of the STREAM data that fills the rest. One call can queue
+		// probes for a whole batch, so taking only the oldest would let a STREAM replay too large
+		// for one probe crowd a later lost MAX_DATA out of the next.
+		let mut taken = 0;
 		for packet in self.sent_packets.values_mut() {
+			if taken == self.loss_probes {
+				break;
+			}
 			if !packet.retransmits.is_empty(streams) {
 				// Remove retransmitted data from the old packet so we don't end up retransmitting
 				// it *again* even if the copy we're sending now gets acknowledged.
 				self.pending |= mem::take(&mut packet.retransmits);
-				return;
+				taken += 1;
 			}
+		}
+		let mut queued = taken > 0;
+
+		// STREAM frames stay on the packet, so an ACK of either copy credits the data, and a later
+		// loss of the original resends only what neither ACK covered. A probe of only a PING leaves
+		// recovery to an ACK of it, which loss can withhold for many backed-off PTOs while this copy
+		// would have delivered the data. Nothing queues when every frame was acknowledged or its
+		// stream reset.
+		for (_, packet) in self.sent_packets.range(..) {
+			let mut resent = false;
+			for frame in packet.stream_frames.iter() {
+				resent |= streams.retransmit(frame.clone());
+			}
+			if resent {
+				queued = true;
+				break;
+			}
+		}
+		if queued {
+			return;
 		}
 
 		// Nothing new to send and nothing to retransmit, so fall back on a ping. This should only
@@ -188,6 +235,17 @@ impl PacketSpace {
 			.filter_map(|(_, packet)| packet.retransmits.get())
 			.flat_map(|retransmits| &retransmits.crypto)
 			.chain(&self.pending.crypto)
+	}
+
+	/// Records that an ACK carrying `ecn` acknowledged a packet sent marked on an earlier path.
+	///
+	/// Its counts bound where that packet's mark can show up, whether or not the ACK is read for
+	/// ECN, so nothing outlives it to hide a later increase. An ACK without counts bounds nothing;
+	/// a peer that drops them has ECN turned off by its next ACK of this path's marked packets.
+	pub(super) fn on_prior_path_acked(&mut self, ecn: Option<frame::EcnCounts>) {
+		if let Some(ecn) = ecn {
+			self.ecn_prior_ce = self.ecn_prior_ce.max(ecn.ce);
+		}
 	}
 
 	/// Verifies sanity of an ECN block and returns whether congestion was encountered.
@@ -267,6 +325,8 @@ pub(super) struct SentPacket {
 	/// Whether `stream_frames` only resend data in flight in other packets, to probe for
 	/// bandwidth, so they are not retransmitted when lost
 	pub(super) bandwidth_probe: bool,
+	/// Whether it was sent marked ECT(0), so its acknowledgement must raise the peer's ECN counts
+	pub(super) ecn: bool,
 }
 
 /// Represents one or more packets that are deemed lost.
@@ -274,6 +334,10 @@ pub(super) struct SentPacket {
 pub(super) struct LostPacket {
 	/// The time the packet was sent.
 	pub(super) time_sent: Instant,
+	/// The generation of the path it was sent marked ECT(0) on, if marked
+	pub(super) ecn_path: Option<u64>,
+	/// The generation of the path whose controller answered its loss, if one did
+	pub(super) congestion_path: Option<u64>,
 }
 
 /// Retransmittable data queue
@@ -331,7 +395,7 @@ impl Retransmits {
 			&& !(self.data_blocked && streams.can_send_data_blocked())
 			&& !self.max_stream_id.into_iter().any(|x| x)
 			&& !self.streams_blocked.into_iter().any(|x| x)
-			&& self.reset_stream.is_empty()
+			&& self.reset_stream.iter().all(|&(id, _)| !streams.can_send_reset(id))
 			&& self.stop_sending.is_empty()
 			&& self
 				.max_stream_data
@@ -355,10 +419,21 @@ impl Retransmits {
 	const MAX_PENDING_RETIRED_CIDS: u64 = CidQueue::LEN as u64 * 10;
 }
 
+/// Queue CRYPTO frames in offset order, so the lowest the peer may be missing goes first
+///
+/// A peer buffers only so far past the offset it is missing, so a retransmission sent behind
+/// later offsets can exceed its CRYPTO buffer and close the handshake.
+pub(super) fn queue_crypto(queue: &mut VecDeque<frame::Crypto>, frames: impl IntoIterator<Item = frame::Crypto>) {
+	for frame in frames {
+		let at = queue.partition_point(|queued| queued.offset <= frame.offset);
+		queue.insert(at, frame);
+	}
+}
+
 impl ::std::ops::BitOrAssign for Retransmits {
 	fn bitor_assign(&mut self, rhs: Self) {
 		// We reduce in-stream head-of-line blocking by queueing retransmits before other data for
-		// STREAM and CRYPTO frames.
+		// STREAM frames.
 		self.max_data |= rhs.max_data;
 		self.data_blocked |= rhs.data_blocked;
 		for dir in Dir::iter() {
@@ -369,9 +444,7 @@ impl ::std::ops::BitOrAssign for Retransmits {
 		self.stop_sending.extend_from_slice(&rhs.stop_sending);
 		self.max_stream_data.extend(&rhs.max_stream_data);
 		self.stream_data_blocked.extend(&rhs.stream_data_blocked);
-		for crypto in rhs.crypto.into_iter().rev() {
-			self.crypto.push_front(crypto);
-		}
+		queue_crypto(&mut self.crypto, rhs.crypto);
 		self.new_cids.extend(&rhs.new_cids);
 		self.retire_cids.extend(rhs.retire_cids);
 		self.ack_frequency |= rhs.ack_frequency;
@@ -661,8 +734,9 @@ impl PendingAcks {
 
 	/// Returns the delay since the packet with the largest packet number was received
 	pub(super) fn ack_delay(&self, now: Instant) -> Duration {
-		self.largest_packet
-			.map_or_else(Duration::default, |(_, received)| now - received)
+		self.largest_packet.map_or_else(Duration::default, |(_, received)| {
+			now.saturating_duration_since(received)
+		})
 	}
 
 	/// Handle receipt of a new packet

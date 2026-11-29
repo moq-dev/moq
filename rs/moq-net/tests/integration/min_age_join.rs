@@ -5,6 +5,7 @@
 //! for each join and starts it exactly where the answer says. A range with no start reads from
 //! the oldest group instead.
 
+use crate::support::EveryRange;
 use std::time::Duration;
 
 use moq_net::{Timestamp, Version, cache, origin, track};
@@ -132,7 +133,11 @@ impl Chain {
 
 	/// Wait until the publisher is asked for a live join `min` behind the live edge.
 	async fn asked(&self, min: Duration) {
-		let join = track::Range::from(track::Start::Live(min));
+		let join = track::Range::from(track::Start::Live {
+			min: Some(min),
+			max: Some(MAX),
+		})
+		.with_order(track::Order::Ascending);
 		let mut source = self.source.clone();
 		while source
 			.subscription()
@@ -143,16 +148,21 @@ impl Chain {
 	}
 }
 
+/// The max age of every live join here, long past the track, so nothing goes stale.
+const MAX: Duration = Duration::from_secs(30);
+
 /// A live join `min` behind the live edge, or a range from the oldest group for `None`.
 fn joining(min: Option<Duration>) -> track::Subscription {
 	let start = match min {
-		Some(min) => track::Start::Live(min),
+		Some(min) => track::Start::Live {
+			min: Some(min),
+			max: Some(MAX),
+		},
 		None => track::Start::Oldest,
 	};
 	track::Subscription::default()
-		.with_order(track::Order::Ascending)
-		.with_delay(track::Delay::default().with_max(Duration::from_secs(30)))
 		.with_ranges([track::Range::from(start)])
+		.ordered(track::Order::Ascending)
 }
 
 /// The first group `reader` reads in key order.
@@ -231,8 +241,12 @@ async fn a_join_ending_before_its_start_ends_empty_through_a_relay() {
 	let chain = Chain::new().await;
 	let bounded = || {
 		joining(None).with_ranges([track::Range {
-			start: track::Start::Live(Duration::from_secs(1)),
+			start: track::Start::Live {
+				min: Some(Duration::from_secs(1)),
+				max: Some(MAX),
+			},
 			end: Some(1000),
+			..Default::default()
 		}])
 	};
 	kio::clock::timeout(TIMEOUT, async {
@@ -367,7 +381,7 @@ async fn a_moq_transport_live_join_asks_the_route_for_no_backlog() {
 		// Asked as a live join, which the publisher pins where it started: nothing below it.
 		let joined = |ranges: &[track::Range]| {
 			ranges.iter().all(|range| match range.start {
-				track::Start::Live(min) => min.is_zero(),
+				track::Start::Live { min, .. } => min == Some(Duration::ZERO),
 				track::Start::Time(start) => start >= 5000,
 				track::Start::Oldest => false,
 			})
@@ -419,7 +433,14 @@ async fn a_live_join_reopening_an_idle_copy_stays_a_live_join() {
 		let mut subscriber = remote.track("video").unwrap().subscribe(joining).await.unwrap();
 		assert_eq!(subscriber.recv_group().await.unwrap().expect("a group").start, 3000);
 		let asked = source.subscription().expect("the relay subscribes again");
-		assert_eq!(asked.ranges, [track::Range::from(track::Start::Live(Duration::ZERO))]);
+		assert_eq!(
+			asked.ranges,
+			[track::Range::from(track::Start::Live {
+				min: Some(Duration::ZERO),
+				max: Some(MAX)
+			})
+			.with_order(track::Order::Ascending)]
+		);
 	})
 	.await
 	.expect("the viewer joined live again");
@@ -449,7 +470,11 @@ async fn a_join_asked_but_unanswered_is_placed_when_an_oldest_reader_hides_it() 
 		let track = remote.track("video").unwrap();
 		let lag = Duration::from_secs(1);
 		let mut live = track.subscribe(joining(Some(lag))).await.unwrap().ordered();
-		let join = track::Range::from(track::Start::Live(lag));
+		let join = track::Range::from(track::Start::Live {
+			min: Some(lag),
+			max: Some(MAX),
+		})
+		.with_order(track::Order::Ascending);
 		let mut asked = source.clone();
 		while asked
 			.subscription()
@@ -460,10 +485,11 @@ async fn a_join_asked_but_unanswered_is_placed_when_an_oldest_reader_hides_it() 
 
 		// An oldest reader hides the unanswered live range before any group answers it.
 		let mut oldest = track.subscribe(joining(None)).await.unwrap().ordered();
-		while asked
-			.subscription()
-			.is_none_or(|subscription| !subscription.ranges.contains(&track::Range::default()))
-		{
+		while asked.subscription().is_none_or(|subscription| {
+			!subscription
+				.ranges
+				.contains(&track::Range::ALL.with_order(track::Order::Ascending))
+		}) {
 			asked.subscription_changed().await.unwrap();
 		}
 		for start in (0..=2000).step_by(500) {

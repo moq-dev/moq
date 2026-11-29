@@ -772,11 +772,12 @@ mod tests {
 			.insert("video".to_string(), config);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		producer
 			.write(moq_mux::container::Frame {
 				timestamp: Timestamp::from_micros(0).unwrap(),
+				decode: None,
 				duration: Some(Timestamp::from_micros(33_333).unwrap()),
 				payload: hevc_keyframe(),
 				keyframe: true,
@@ -813,8 +814,12 @@ mod tests {
 			.track(name)
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_delay(moq_net::track::Delay::default().with_max(std::time::Duration::from_secs(30))),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(std::time::Duration::from_secs(30)),
+						max: Some(std::time::Duration::from_secs(30)),
+					},
+				)]),
 			)
 			.await
 			.unwrap();

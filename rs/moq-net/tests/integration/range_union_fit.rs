@@ -3,11 +3,12 @@
 //! A lite-07 relay whose viewers' ranges, merged, outgrow one message asks its upstream for a
 //! covering superset rather than give back the copy every viewer reads through.
 
+use crate::WithMax as _;
 use crate::support;
 
 use std::time::Duration;
 
-use moq_net::track::{Delay, Info, Range, Subscription};
+use moq_net::track::{Info, Range, Subscription};
 use moq_net::{Timestamp, Version};
 use support::harness::{MockConnectOptions, connect_mock};
 
@@ -101,9 +102,7 @@ async fn a_union_too_large_for_one_message_asks_a_covering_superset() {
 	for index in 0..VIEWERS {
 		let (broadcast, session) = viewer(&relay, 4 + index).await;
 		let ranges = sparse(2 * index);
-		let subscription = Subscription::default()
-			.with_delay(Delay::default().with_max(None))
-			.with_ranges(ranges.clone());
+		let subscription = Subscription::default().with_ranges(ranges.clone()).with_max(None);
 		readers.push(
 			broadcast
 				.track("quiet")
@@ -156,13 +155,18 @@ async fn a_union_too_large_for_one_message_asks_a_covering_superset() {
 	write_group(&track, BASE + 3);
 	write_group(&track, BASE + 2 * VIEWERS + 2);
 	write_group(&track, key);
-	for want in [BASE + 2, BASE + 2 * VIEWERS + 2] {
-		let got = kio::clock::timeout(TIMEOUT, readers[1].recv_group())
+	// Which of its two is read first depends on which lands first, so only the set is checked.
+	let mut got = Vec::new();
+	for _ in 0..2 {
+		let group = kio::clock::timeout(TIMEOUT, readers[1].recv_group())
 			.await
 			.unwrap()
-			.unwrap();
-		assert_eq!(got.map(|group| group.start), Some(want));
+			.unwrap()
+			.expect("a group");
+		got.push(group.start);
 	}
+	got.sort();
+	assert_eq!(got, [BASE + 2, BASE + 2 * VIEWERS + 2]);
 	let got = kio::clock::timeout(TIMEOUT, live.recv_group()).await.unwrap().unwrap();
 	assert_eq!(
 		got.map(|group| group.start),

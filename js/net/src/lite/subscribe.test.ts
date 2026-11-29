@@ -1,33 +1,45 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
-import { ProtocolViolation } from "../error.ts";
+import { ProtocolViolation, StreamCode, StreamError } from "../error.ts";
+import { NO_MAX_DELAY } from "../internal.ts";
 import * as Path from "../path.ts";
 import { Reader, Writer } from "../stream.ts";
+import type { Range } from "../track.ts";
 import { rangesOf, wireSpan } from "../window.ts";
 import { MAX_MESSAGE_SIZE } from "./message.ts";
 import {
 	decodeSubscribeResponse,
 	encodeSubscribeResponse,
+	groupPolicy,
 	inclusiveGroupEnd,
 	LiveRanges,
+	legacyStart,
+	type Policy,
 	positionFrames,
 	positionStops,
+	type Retune,
+	rangeBounds,
 	rangeSize,
+	requestedPlaced,
 	requestedRange,
 	requestedRanges,
 	Subscribe,
 	SubscribeDrop,
-	SubscribeFinish,
+	SubscribeEnd,
 	SubscribeOk,
 	type SubscribeResponse,
-	SubscribeSkip,
 	SubscribeStart,
-	SubscribeStarted,
 	SubscribeUpdate,
 	spanOf,
+	subscriptionPolicy,
 	toWireRanges,
 	type WireRange,
+	withPolicy,
 } from "./subscribe.ts";
+
+/** A retune of a live join's max alone, at the default policy. */
+const max = (max: number | null): Retune => ({ priority: 0, order: "descending", max });
+
 import { Version } from "./version.ts";
 
 function concat(chunks: Uint8Array[]): Uint8Array {
@@ -215,11 +227,11 @@ test("lite-07 carries the span as its only range, exclusive at the end", async (
 });
 
 test("a lite-07 list decodes its time anchors and starts with none", async () => {
-	// Priority, order, and max delay as SubscribeUpdate writes them, then no Range ID to retire,
-	// the ranges it adds, and an absent wanted group.
-	const head = (await encodeMessage(Version.DRAFT_07, new SubscribeUpdate({ priority: 0, ranges: [] }))).slice(1, 4);
+	// No Range ID to retire, the ranges it adds, each at priority 0 and descending (`P`), no range
+	// to retune, and an absent wanted group.
+	const P = [0x80, 0];
 	const update = async (ranges: number[]) => {
-		const body = [...head, 0, ...ranges, 0];
+		const body = [0, ...ranges, 0, 0];
 		const got = await SubscribeUpdate.decode(
 			new Reader(undefined, new Uint8Array([body.length, ...body]), Version.DRAFT_07),
 			Version.DRAFT_07,
@@ -229,15 +241,15 @@ test("a lite-07 list decodes its time anchors and starts with none", async () =>
 
 	// Type 1 is a time, both ends inclusive, and type 0 none. A time names the group it keys, so
 	// the span covers it, and the model reads it as the same time, the end inclusive.
-	const timed = await update([2, 1, 40, 1, 90, 0, 0]);
+	const timed = await update([2, ...P, 1, 40, 1, 90, ...P, 0, 0]);
 	expect(timed.ranges).toEqual([{ start: { time: 40n }, end: { time: 90n } }, {}]);
 	expect([timed.startGroup, timed.endGroup]).toEqual([undefined, undefined]);
 	expect(requestedRanges(timed)).toEqual([{ start: 40n, end: 90n }, {}]);
-	const bounded = await update([1, 1, 40, 1, 90]);
+	const bounded = await update([1, ...P, 1, 40, 1, 90]);
 	expect([bounded.startGroup, bounded.endGroup]).toEqual([40n, 90n]);
 
 	// One ending before its start covers no group there, and keeps its place.
-	const reversed = await update([1, 1, 5, 1, 3]);
+	const reversed = await update([1, ...P, 1, 5, 1, 3]);
 	expect(requestedRanges(reversed)).toEqual([{ start: 5n, end: 3n }]);
 
 	// A time past what a JS number holds exactly reads at full width.
@@ -252,25 +264,98 @@ test("a lite-07 list decodes its time anchors and starts with none", async () =>
 
 	// An update may add no range, retiring some or none.
 	expect((await update([0])).ranges).toEqual([]);
-	// Type 3 is a live join's lag, which only a start may carry.
-	expect((await update([1, 3, 7, 0])).ranges).toEqual([{ start: { live: 7 } }]);
-	await expect(update([1, 0, 3, 7])).rejects.toThrow(ProtocolViolation);
-	// Any other type is a violation, and so is a Position at frame 0, as a start or an end.
-	await expect(update([1, 2, 0, 0, 0])).rejects.toThrow(ProtocolViolation);
-	await expect(update([1, 1, 0, 2, 7, 0])).rejects.toThrow(ProtocolViolation);
-	expect((await update([1, 1, 0, 2, 7, 4])).ranges).toEqual([
+	// Type 3 is a live join's lag then its max, each plus one, 0 for none, which only a start may carry.
+	expect((await update([1, ...P, 3, 8, 0, 0])).ranges).toEqual([{ start: { live: { min: 7, max: null } } }]);
+	expect((await update([1, ...P, 3, 8, 5, 0])).ranges).toEqual([{ start: { live: { min: 7, max: 4 } } }]);
+	expect((await update([1, ...P, 3, 0, 5, 0])).ranges).toEqual([{ start: { live: { min: null, max: 4 } } }]);
+	await expect(update([1, ...P, 0, 3, 7, 0])).rejects.toThrow(ProtocolViolation);
+	// Type 4 is a placed join's group, a frame that may be 0, then its max as type 3 carries it,
+	// which only a start may carry either.
+	expect((await update([1, ...P, 4, 9, 0, 5, 0])).ranges).toEqual([
+		{ start: { joined: { absolute: 9n, frame: 0, max: 4 } } },
+	]);
+	await expect(update([1, ...P, 0, 4, 9, 0, 0])).rejects.toThrow(ProtocolViolation);
+	// Position at frame 0 is valid as both start and end (exact group match / exclusive group end).
+	expect((await update([1, ...P, 2, 0, 0, 0])).ranges).toEqual([{ start: { absolute: 0n, frame: 0 } }]);
+	expect((await update([1, ...P, 1, 0, 2, 7, 0])).ranges).toEqual([
+		{ start: { time: 0n }, end: { absolute: 7n, frame: 0 } },
+	]);
+	expect((await update([1, ...P, 1, 0, 2, 7, 4])).ranges).toEqual([
 		{ start: { time: 0n }, end: { absolute: 7n, frame: 4 } },
 	]);
-	await expect(update([1, 4, 0, 0])).rejects.toThrow(ProtocolViolation);
+	// Any other type is a violation.
+	await expect(update([1, ...P, 5, 0, 0])).rejects.toThrow(ProtocolViolation);
+	await expect(update([1, ...P, 0, 5, 0])).rejects.toThrow(ProtocolViolation);
+});
+
+// A placed live join rides as type 4: its group, a frame that may be 0, then its max age as a live
+// start carries it. Only a start, and only lite-07: an older wire refuses it for the caller to carry
+// as a start first. Mirrors the Rust `a_joined_start_roundtrips_on_lite07`.
+test("a joined start round-trips on lite-07", async () => {
+	const version = Version.DRAFT_07;
+	const joined = (absolute: bigint, frame: number, max: number | null): WireRange => ({
+		start: { joined: { absolute, frame, max } },
+		end: { time: 9_000n },
+	});
+	const props = { id: 1n, broadcast: Path.from("room"), track: "video", priority: 3 };
+	for (const range of [joined(1_500n, 0, null), joined(1_500n, 3, 0), joined(0n, 7, 250)]) {
+		const subscribe = await encodeMessage(version, new Subscribe({ ...props, ranges: [range] }));
+		expect((await Subscribe.decode(new Reader(undefined, subscribe, version), version)).ranges).toEqual([range]);
+	}
+	// The model rounds its max up to whole milliseconds, as a live start's.
+	const join: Range = { start: { live: { min: Duration.millis(40), max: Duration.micros(1500) } } };
+	expect(toWireRanges([join, join], new Map([[1, 9n]]))).toEqual([
+		{ start: { live: { min: 40, max: 2 } } },
+		{ start: { joined: { absolute: 9n, frame: 0, max: 2 } } },
+	]);
+
+	// The count, the range's priority and order, the type, group, frame, and max age plus one, then
+	// the end's type and time, 251 and 9000 each in two bytes, then a payload `Meta`.
+	const buf = await encodeMessage(version, new Subscribe({ ...props, ranges: [joined(5n, 0, 250)] }));
+	expect([...buf.slice(buf.length - 12)]).toEqual([1, 0x80, 0, 4, 5, 0, 0x80, 251, 1, 0xa3, 0x28, 0]);
+
+	// An end can't be a join, placed or not.
+	await expect(
+		encodeMessage(version, new Subscribe({ ...props, ranges: [{ end: joined(5n, 0, null).start }] })),
+	).rejects.toThrow();
+});
+
+// A placed join decodes as a live join with no lag, placed at its group, its frame a Position's.
+// Mirrors the Rust `a_joined_start_is_a_placed_live_join`.
+test("a joined start is a placed live join", () => {
+	const joined = (frame: number): WireRange[] => [{ start: { joined: { absolute: 5n, frame, max: 1_000 } } }];
+	expect(requestedRanges({ startFrame: 0, ranges: joined(3) })).toEqual([
+		{ start: { live: { min: Duration.ZERO, max: Duration.secs(1) } } },
+	]);
+	expect(requestedPlaced({ startFrame: 0, ranges: joined(3) })).toEqual(new Map([[0, 5n]]));
+	expect(rangeBounds(joined(3)[0])).toEqual([5n, undefined]);
+	expect(positionFrames(joined(3))).toEqual(new Map([[5n, 3]]));
+	// Frame 0 is the whole group.
+	expect(positionFrames(joined(0))).toEqual(new Map());
+});
+
+// Before lite-07 one max age bounds a named start too, so it decodes as lite-07's Joined anchor
+// does. Mirrors the Rust `a_legacy_start_with_a_max_age_is_a_placed_join`.
+test("a legacy start with a max age is a placed join", () => {
+	const legacy = legacyStart(Version.DRAFT_06, 2_000);
+	const named = { startGroup: 5n, startFrame: 0 };
+	const joined = { startFrame: 0, ranges: [{ start: { joined: { absolute: 5n, frame: 0, max: 2_000 } } }] };
+	expect(requestedRanges(named, legacy)).toEqual(requestedRanges(joined));
+	expect(requestedPlaced(named, legacy)).toEqual(requestedPlaced(joined));
+	// With no max age, it is history.
+	const history = legacyStart(Version.DRAFT_06, null);
+	expect(requestedRanges(named, history)).toEqual([{ start: 5n }]);
+	expect(requestedPlaced(named, history)).toEqual(new Map());
 });
 
 test("a lite-07 range may start partway through a group, which the span keeps", async () => {
 	const position = { start: { absolute: 7n, frame: 4 } };
 	const update = new SubscribeUpdate({ priority: 0, ranges: [position] });
 	const bytes = await encodeMessage(Version.DRAFT_07, update);
-	// One range: type 2, start 7, frame 4, then no end, and an absent wanted group.
-	expect(Array.from(bytes.slice(-6))).toEqual([1, 2, 7, 4, 0, 0]);
-	expect(rangeSize(position)).toBe(4);
+	// One range: its priority and order, type 2, start 7, frame 4, then no end, no range to
+	// retune, and an absent wanted group.
+	expect(Array.from(bytes.slice(-9))).toEqual([1, 0x80, 0, 2, 7, 4, 0, 0, 0]);
+	expect(rangeSize(position)).toBe(6);
 	const got = await SubscribeUpdate.decode(new Reader(undefined, bytes, Version.DRAFT_07), Version.DRAFT_07);
 	expect(got.ranges).toEqual([position]);
 	const span = spanOf(Version.DRAFT_07, got.ranges ?? []);
@@ -339,8 +424,9 @@ test("a lite-07 range may end partway through a group, stopping it there", async
 	const position = { start: { time: 3n }, end: { absolute: 9n, frame: 2 } };
 	const update = new SubscribeUpdate({ priority: 0, ranges: [position] });
 	const bytes = await encodeMessage(Version.DRAFT_07, update);
-	// Type 1, time 3, then type 2, start 9, frame 2, which it stops before.
-	expect(Array.from(bytes.slice(-6))).toEqual([1, 3, 2, 9, 2, 0]);
+	// Type 1, time 3, then type 2, start 9, frame 2, which it stops before, no live join to retune,
+	// and an absent wanted group.
+	expect(Array.from(bytes.slice(-7))).toEqual([1, 3, 2, 9, 2, 0, 0]);
 	const got = await SubscribeUpdate.decode(new Reader(undefined, bytes, Version.DRAFT_07), Version.DRAFT_07);
 	expect(got.ranges).toEqual([position]);
 	// The model range includes group 9, and only the frames before frame 2 of it go out.
@@ -367,7 +453,7 @@ test("a lite-07 range may end partway through a group, stopping it there", async
 	expect(positionFrames([empty, { start: { absolute: 9n, frame: 3 } }])).toEqual(new Map([[9n, 3]]));
 });
 
-test("lite-07 sends an absolute anchor as a time, an end as the time before it", async () => {
+test("lite-07 sends an absolute anchor as a Position at frame 0", async () => {
 	const update = new SubscribeUpdate({
 		priority: 0,
 		ranges: [{ start: { absolute: 7n }, end: { absolute: 10n } }],
@@ -376,11 +462,20 @@ test("lite-07 sends an absolute anchor as a time, an end as the time before it",
 		new Reader(undefined, await encodeMessage(Version.DRAFT_07, update), Version.DRAFT_07),
 		Version.DRAFT_07,
 	);
-	expect(got.ranges).toEqual([{ start: { time: 7n }, end: { time: 9n } }]);
-	// Nothing comes before group 0, so an end there can't go out.
-	await expect(
-		encodeMessage(Version.DRAFT_07, new SubscribeUpdate({ priority: 0, ranges: [{ end: { absolute: 0n } }] })),
-	).rejects.toThrow("empty subscription range cannot be encoded");
+	expect(got.ranges).toEqual([{ start: { absolute: 7n, frame: 0 }, end: { absolute: 10n, frame: 0 } }]);
+	// Position(0, 0) as an exclusive end encodes without underflow.
+	const zero = await SubscribeUpdate.decode(
+		new Reader(
+			undefined,
+			await encodeMessage(
+				Version.DRAFT_07,
+				new SubscribeUpdate({ priority: 0, ranges: [{ end: { absolute: 0n } }] }),
+			),
+			Version.DRAFT_07,
+		),
+		Version.DRAFT_07,
+	);
+	expect(zero.ranges).toEqual([{ end: { absolute: 0n, frame: 0 } }]);
 });
 
 test("lite-07 carries every range, times and no start included, and older wires the span alone", async () => {
@@ -406,63 +501,77 @@ test("lite-07 carries every range, times and no start included, and older wires 
 });
 
 test("SubscribeStart round-trips on draft-05", async () => {
-	const got = await responseRoundtrip(Version.DRAFT_05, { start: new SubscribeStart([42n]) });
-	expect("start" in got).toBe(true);
+	const got = await responseRoundtrip(Version.DRAFT_05, {
+		start: new SubscribeStart({ id: 0n, start: 42n, largest: "unknown" }),
+	});
 	if (!("start" in got)) throw new Error("expected start");
-	expect(got.start.starts).toEqual([42n]);
-});
-
-test("SubscribeStart carries the largest position and whether it ended on draft-07", async () => {
+	expect([got.start.id, got.start.start, got.start.largest]).toEqual([0n, 42n, "unknown"]);
+	// Before lite-07 one start answers the one range, and carries no largest.
 	const position = { group: 3n, frame: 2 };
-	// Type, length, largest group + 1, largest frame, ended, one range start plus one.
-	expect(await encode(Version.DRAFT_07, { start: new SubscribeStart([4n], { position, ended: true }) })).toEqual(
-		new Uint8Array([0, 5, 4, 2, 1, 1, 5]),
+	for (const start of [
+		new SubscribeStart({ id: 1n, start: 4n, largest: "unknown" }),
+		new SubscribeStart({ id: 0n, largest: "unknown" }),
+		new SubscribeStart({ id: 0n, start: 4n, largest: { position, ended: true } }),
+	])
+		await expect(encode(Version.DRAFT_06, { start })).rejects.toThrow();
+	await expect(
+		decodeSubscribeResponse(
+			new Reader(undefined, new Uint8Array([4, 2, 0, 0]), Version.DRAFT_06),
+			Version.DRAFT_06,
+		),
+	).rejects.toThrow(ProtocolViolation);
+});
+
+test("SubscribeStart answers one range with its start and the largest on draft-07", async () => {
+	const position = { group: 3n, frame: 2 };
+	// Type 4, length, Range ID, start plus one, Largest Type 2, group, frame, ended.
+	const answered = new SubscribeStart({ id: 1n, start: 4n, largest: { position, ended: true } });
+	expect(await encode(Version.DRAFT_07, { start: answered })).toEqual(new Uint8Array([4, 6, 1, 5, 2, 3, 2, 1]));
+	// Unknown and Empty carry no fields; a start of 0 is a range with no group there.
+	expect(await encode(Version.DRAFT_07, { start: new SubscribeStart({ id: 4n, largest: "unknown" }) })).toEqual(
+		new Uint8Array([4, 3, 4, 0, 0]),
 	);
-	for (const largest of [undefined, { position, ended: false }, { position, ended: true }]) {
-		const got = await responseRoundtrip(Version.DRAFT_07, { start: new SubscribeStart([4n], largest) });
-		if (!("start" in got)) throw new Error("expected start");
-		expect(got.start.largest).toEqual(largest);
+	expect(
+		await encode(Version.DRAFT_07, { start: new SubscribeStart({ id: 0n, start: 0n, largest: "empty" }) }),
+	).toEqual(new Uint8Array([4, 3, 0, 1, 1]));
+	for (const largest of ["unknown", "empty", { position, ended: false }, { position, ended: true }] as const) {
+		for (const start of [undefined, 0n, 7n]) {
+			const got = await responseRoundtrip(Version.DRAFT_07, {
+				start: new SubscribeStart({ id: 2n, start, largest }),
+			});
+			if (!("start" in got)) throw new Error("expected start");
+			expect([got.start.id, got.start.start, got.start.largest]).toEqual([2n, start, largest]);
+		}
 	}
-	// Any other ended is malformed.
-	const malformed = new Reader(undefined, new Uint8Array([0, 5, 4, 2, 2, 1, 5]), Version.DRAFT_07);
-	await expect(decodeSubscribeResponse(malformed, Version.DRAFT_07)).rejects.toThrow(ProtocolViolation);
-	// Draft-06 has no largest position on the wire.
-	expect(await encode(Version.DRAFT_06, { start: new SubscribeStart([4n], { position, ended: true }) })).toEqual(
-		new Uint8Array([0, 1, 4]),
-	);
+	// Any other Largest Type or ended is malformed, and lite-07 leaves type 0 unused.
+	for (const bytes of [
+		[4, 6, 1, 5, 2, 3, 2, 2],
+		[4, 3, 1, 5, 3],
+		[0, 1, 4],
+	]) {
+		const malformed = new Reader(undefined, new Uint8Array(bytes), Version.DRAFT_07);
+		await expect(decodeSubscribeResponse(malformed, Version.DRAFT_07)).rejects.toThrow(ProtocolViolation);
+	}
 });
 
-test("SubscribeStart carries each range's start in place of one group on draft-07", async () => {
-	const start = new SubscribeStart([2n, undefined, 0n]);
-	// Type, length, no largest, three starts each plus one with 0 for none.
-	expect(await encode(Version.DRAFT_07, { start })).toEqual(new Uint8Array([0, 5, 0, 3, 3, 0, 1]));
-	const got = await responseRoundtrip(Version.DRAFT_07, { start });
-	if (!("start" in got)) throw new Error("expected start");
-	expect(got.start.starts).toEqual([2n, undefined, 0n]);
-	// Draft-06's one `Group` names a single range.
-	await expect(encode(Version.DRAFT_06, { start })).rejects.toThrow();
-});
-
-test("SubscribeFinish round-trips on draft-05", async () => {
+test("SubscribeEnd round-trips on draft-05", async () => {
 	// Type, length, exclusive final group.
-	expect(await encode(Version.DRAFT_05, { finish: new SubscribeFinish(7n) })).toEqual(new Uint8Array([1, 1, 7]));
-	const got = await responseRoundtrip(Version.DRAFT_05, { finish: new SubscribeFinish(7n) });
-	expect("finish" in got).toBe(true);
-	if (!("finish" in got)) throw new Error("expected end");
-	expect(got.finish.group).toBe(7n);
+	expect(await encode(Version.DRAFT_05, { end: new SubscribeEnd(7n) })).toEqual(new Uint8Array([1, 1, 7]));
+	const got = await responseRoundtrip(Version.DRAFT_05, { end: new SubscribeEnd(7n) });
+	expect("end" in got).toBe(true);
+	if (!("end" in got)) throw new Error("expected end");
+	expect(got.end.group).toBe(7n);
 });
 
-test("SubscribeFinish carries its error on draft-07", async () => {
+test("SubscribeEnd carries its error on draft-07", async () => {
 	// Type, length, exclusive final group, then the error code + 1, 0 for a clean end.
-	expect(await encode(Version.DRAFT_07, { finish: new SubscribeFinish(7n) })).toEqual(new Uint8Array([1, 2, 7, 0]));
-	expect(await encode(Version.DRAFT_07, { finish: new SubscribeFinish(7n, 71) })).toEqual(
-		new Uint8Array([1, 2, 7, 72]),
-	);
-	const got = await responseRoundtrip(Version.DRAFT_07, { finish: new SubscribeFinish(7n, 71) });
-	if (!("finish" in got)) throw new Error("expected end");
-	expect([got.finish.group, got.finish.error]).toEqual([7n, 71]);
+	expect(await encode(Version.DRAFT_07, { end: new SubscribeEnd(7n) })).toEqual(new Uint8Array([1, 2, 7, 0]));
+	expect(await encode(Version.DRAFT_07, { end: new SubscribeEnd(7n, 71) })).toEqual(new Uint8Array([1, 2, 7, 72]));
+	const got = await responseRoundtrip(Version.DRAFT_07, { end: new SubscribeEnd(7n, 71) });
+	if (!("end" in got)) throw new Error("expected end");
+	expect([got.end.group, got.end.error]).toEqual([7n, 71]);
 	// An older version has nowhere to carry it.
-	await expect(encode(Version.DRAFT_06, { finish: new SubscribeFinish(7n, 71) })).rejects.toThrow();
+	await expect(encode(Version.DRAFT_06, { end: new SubscribeEnd(7n, 71) })).rejects.toThrow();
 });
 
 test("SubscribeDrop is restored on draft-07", async () => {
@@ -477,18 +586,46 @@ test("SubscribeDrop is restored on draft-07", async () => {
 	expect(await encode(Version.DRAFT_06, drop)).toEqual(new Uint8Array([2, 3, 1, 3, 7]));
 });
 
-test("SubscribeSkip is type 3 on draft-07 alone", async () => {
-	const skip: SubscribeResponse = { skip: new SubscribeSkip({ start: 1n, end: 4n }) };
-	expect(await encode(Version.DRAFT_07, skip)).toEqual(new Uint8Array([3, 2, 1, 4]));
+// A lite-07 OLD drop carries the max age it was judged under, in milliseconds plus one, so zero names
+// the publisher's own. No other drop, and no earlier version, carries one. Mirrors the Rust
+// `a_lite07_old_drop_carries_its_judged_max_age`.
+test("a lite-07 OLD drop carries its judged max age", async () => {
+	for (const [maxAge, wire] of [
+		[undefined, 0],
+		[0, 1],
+		[9, 10],
+	] as const) {
+		const drop: SubscribeResponse = { drop: SubscribeDrop.stale(1n, 4n, maxAge, Version.DRAFT_07) };
+		expect(await encode(Version.DRAFT_07, drop)).toEqual(new Uint8Array([2, 4, 1, 4, StreamCode.Old, wire]));
+		const got = await responseRoundtrip(Version.DRAFT_07, drop);
+		if (!("drop" in got)) throw new Error("expected drop");
+		expect([got.drop.error, got.drop.maxAge]).toEqual([StreamCode.Old, maxAge]);
+	}
+	// A drop depending on no budget settles every reader.
+	expect(SubscribeDrop.given(1n, 4n, new StreamError(StreamCode.Old), Version.DRAFT_07).maxAge).toBeUndefined();
+	const skip: SubscribeResponse = { drop: SubscribeDrop.stale(1n, 4n, 9, Version.DRAFT_07) };
+	skip.drop.error = StreamCode.Skip;
+	expect(await encode(Version.DRAFT_07, skip)).toEqual(new Uint8Array([2, 3, 1, 4, 0x3a]));
+	const lite06: SubscribeResponse = { drop: SubscribeDrop.stale(1n, 4n, 9, Version.DRAFT_06) };
+	expect(await encode(Version.DRAFT_06, lite06)).toEqual(new Uint8Array([2, 3, 1, 3, 0]));
+});
+
+test("lite-07 carries skips in SubscribeDrop(SKIP) and rejects type 3", async () => {
+	const skip: SubscribeResponse = { drop: new SubscribeDrop({ start: 1n, end: 4n, error: StreamCode.Skip }) };
+	expect(await encode(Version.DRAFT_07, skip)).toEqual(new Uint8Array([2, 3, 1, 4, 0x3a]));
 	const got = await responseRoundtrip(Version.DRAFT_07, skip);
-	if (!("skip" in got)) throw new Error("expected skip");
-	expect([got.skip.start, got.skip.end]).toEqual([1n, 4n]);
-	await expect(encode(Version.DRAFT_06, skip)).rejects.toThrow();
+	if (!("drop" in got)) throw new Error("expected drop");
+	expect([got.drop.start, got.drop.end, got.drop.error]).toEqual([1n, 4n, StreamCode.Skip]);
+	for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
+		await expect(
+			decodeSubscribeResponse(new Reader(undefined, new Uint8Array([3, 2, 1, 4]), version), version),
+		).rejects.toThrow(ProtocolViolation);
+	}
 });
 
 // Lite-07 carries a non-empty `[Group Start, Group End)`, which reaches but never passes the
 // reserved group 2^64-1.
-test("lite-07 drop and skip spans are non-empty and stop at the reserved group", async () => {
+test("lite-07 drop spans are non-empty and stop at the reserved group", async () => {
 	const top = (1n << 64n) - 1n;
 	for (const [start, end] of [
 		[0n, 1n],
@@ -496,19 +633,16 @@ test("lite-07 drop and skip spans are non-empty and stop at the reserved group",
 		[0n, top],
 		[top - 1n, top],
 	]) {
-		const skip = await responseRoundtrip(Version.DRAFT_07, { skip: new SubscribeSkip({ start, end }) });
-		if (!("skip" in skip)) throw new Error("expected skip");
-		expect([skip.skip.start, skip.skip.end]).toEqual([start, end]);
-		const drop = await responseRoundtrip(Version.DRAFT_07, { drop: new SubscribeDrop({ start, end, error: 7 }) });
-		if (!("drop" in drop)) throw new Error("expected drop");
-		expect([drop.drop.start, drop.drop.end, drop.drop.error]).toEqual([start, end, 7]);
+		for (const error of [StreamCode.Skip, 7]) {
+			const drop = await responseRoundtrip(Version.DRAFT_07, { drop: new SubscribeDrop({ start, end, error }) });
+			if (!("drop" in drop)) throw new Error("expected drop");
+			expect([drop.drop.start, drop.drop.end, drop.drop.error]).toEqual([start, end, error]);
+		}
 	}
 
 	const decode = (body: number[]) =>
 		decodeSubscribeResponse(new Reader(undefined, new Uint8Array(body), Version.DRAFT_07), Version.DRAFT_07);
 	// A Group End not past its Group Start is a protocol violation, empty or reversed.
-	await expect(decode([3, 2, 4, 4])).rejects.toThrow(ProtocolViolation);
-	await expect(decode([3, 2, 4, 3])).rejects.toThrow(ProtocolViolation);
 	await expect(decode([2, 3, 4, 4, 7])).rejects.toThrow(ProtocolViolation);
 	await expect(decode([2, 3, 4, 3, 7])).rejects.toThrow(ProtocolViolation);
 
@@ -517,7 +651,6 @@ test("lite-07 drop and skip spans are non-empty and stop at the reserved group",
 		[3n, 3n],
 		[3n, 1n],
 	]) {
-		await expect(encode(Version.DRAFT_07, { skip: new SubscribeSkip({ start, end }) })).rejects.toThrow(RangeError);
 		await expect(encode(Version.DRAFT_07, { drop: new SubscribeDrop({ start, end, error: 0 }) })).rejects.toThrow(
 			RangeError,
 		);
@@ -568,29 +701,86 @@ test("model group ends convert to the wire without an off-by-one", () => {
 	expect(() => inclusiveGroupEnd(0n)).toThrow("empty subscription range cannot be encoded");
 });
 
-// Lite-07 carries `Group Order` right after the priority, on SUBSCRIBE and SUBSCRIBE_UPDATE
-// alike, and refuses a value it does not define.
-test.each(["ascending", "descending"] as const)("lite-07 round-trips a %s group order", async (order) => {
+// Lite-07 carries each range's `Priority` then `Group Order`, on a SUBSCRIBE's ranges and a
+// SUBSCRIBE_UPDATE's retunes alike, and refuses an order it does not define. Mirrors the Rust
+// `range_policy_roundtrips_on_lite07`.
+test.each(["ascending", "descending"] as const)("lite-07 round-trips a range at a %s group order", async (order) => {
 	const version = Version.DRAFT_07;
-	const subscribe = new Subscribe({ id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, order });
+	const range = withPolicy({ start: { time: 5n } }, { priority: 3, order });
+	const subscribe = new Subscribe({
+		id: 1n,
+		broadcast: Path.from("room"),
+		track: "video",
+		priority: 0,
+		ranges: [range],
+	});
 	const got = await Subscribe.decode(
 		new Reader(undefined, await encodeMessage(version, subscribe), version),
 		version,
 	);
-	expect(got.order).toBe(order);
+	expect(got.ranges).toEqual([range]);
+	// The subscription as a whole runs at its one range's policy.
+	expect([got.priority, got.order]).toEqual([3, order]);
 
-	const update = await encodeMessage(version, new SubscribeUpdate({ priority: 3, order, maxDelay: 250, ranges: [] }));
-	// The length prefix, the priority byte, then the order.
-	expect(update[1]).toBe(3 + 128);
-	expect(update[2]).toBe(order === "ascending" ? 1 : 0);
+	const retune: [bigint, Retune][] = [[0n, { priority: 3, order, max: null }]];
+	const update = await encodeMessage(version, new SubscribeUpdate({ priority: 0, ranges: [], retune }));
+	// The length prefix, no range to retire or add, one retune: its Range ID, priority, order, then
+	// no max age, then no wanted group.
+	expect([...update]).toEqual([8, 0, 0, 1, 0, 3 + 128, order === "ascending" ? 1 : 0, 0, 0]);
 	const decoded = await SubscribeUpdate.decode(new Reader(undefined, update, version), version);
-	expect(decoded.order).toBe(order);
+	expect(decoded.retune).toEqual(retune);
 
 	const invalid = new Uint8Array(update);
-	invalid[2] = 2;
+	invalid[6] = 2;
 	await expect(SubscribeUpdate.decode(new Reader(undefined, invalid, version), version)).rejects.toThrow(
 		ProtocolViolation,
 	);
+});
+
+// Ranges at different policies: the subscription runs at the highest priority, newest first if any
+// range there asks so.
+test("a subscription runs at its most urgent range's policy", () => {
+	expect(
+		subscriptionPolicy([
+			{ priority: 1, order: "ascending" },
+			{ priority: 5, order: "ascending" },
+		]),
+	).toEqual({ priority: 5, order: "ascending" });
+	expect(subscriptionPolicy([{ priority: 5, order: "ascending" }, { priority: 5 }])).toEqual({
+		priority: 5,
+		order: "descending",
+	});
+	expect(subscriptionPolicy([])).toEqual({ priority: 0, order: "descending" });
+});
+
+// A group goes out at the highest priority among the ranges still wanting it, at that priority's
+// order with newest first breaking a tie, and falls to the next once it ages past the budget of
+// every range at the top.
+test("lite draft-07: a group goes out at the top range still wanting it", () => {
+	const [short, long] = [1000, 2000];
+	const ranges = new Map<bigint, { policy: Policy; budget: number }>([
+		[0n, { policy: { priority: 5, order: "ascending" }, budget: long }],
+		[1n, { policy: { priority: 5, order: "descending" }, budget: short }],
+		[2n, { policy: { priority: 1, order: "ascending" }, budget: NO_MAX_DELAY }],
+		[3n, { policy: { priority: 1, order: "ascending" }, budget: short }],
+	]);
+	const steer = { whole: { priority: 9, order: "ascending" as const }, steering: (id: bigint) => ranges.get(id) };
+
+	const covers = [0n, 1n, 2n];
+	// Newest first breaks a tie.
+	expect(groupPolicy(steer, covers)).toEqual({ policy: { priority: 5, order: "descending" }, lasts: short });
+	// The order of the range left at the top.
+	expect(groupPolicy(steer, covers, short)).toEqual({ policy: { priority: 5, order: "ascending" }, lasts: long });
+	// History keeps the group at its own priority.
+	expect(groupPolicy(steer, covers, long)).toEqual({ policy: { priority: 1, order: "ascending" } });
+	// A range ranked below that ages first lowers nothing.
+	expect(groupPolicy(steer, [0n, 3n])).toEqual({ policy: { priority: 5, order: "ascending" } });
+	// A retired range leaves the subscription's.
+	expect(groupPolicy(steer, [7n])).toEqual({ policy: steer.whole });
+	expect(groupPolicy(steer, [])).toEqual({ policy: steer.whole });
+	// A retuned max age moves a group already aged past it.
+	ranges.set(0n, { policy: { priority: 5, order: "ascending" }, budget: short });
+	expect(groupPolicy(steer, [0n, 2n], short)).toEqual({ policy: { priority: 1, order: "ascending" } });
 });
 
 // No earlier wire has `Group Order`, so an ascending subscription falls back to descending,
@@ -617,8 +807,8 @@ test.each([Version.DRAFT_03, Version.DRAFT_05, Version.DRAFT_06])(
 // Rust `a_live_start_roundtrips_only_on_lite07`.
 test("a live start round-trips only on lite-07", async () => {
 	const version = Version.DRAFT_07;
-	for (const live of [0, 250, Number.MAX_SAFE_INTEGER]) {
-		const ranges: WireRange[] = [{ start: { live }, end: { time: 9n } }];
+	for (const min of [0, 250, Number.MAX_SAFE_INTEGER]) {
+		const ranges: WireRange[] = [{ start: { live: { min, max: null } }, end: { time: 9n } }];
 		const props = { id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, ranges };
 		const subscribe = await encodeMessage(version, new Subscribe(props));
 		expect((await Subscribe.decode(new Reader(undefined, subscribe, version), version)).ranges).toEqual(ranges);
@@ -626,14 +816,16 @@ test("a live start round-trips only on lite-07", async () => {
 		expect((await SubscribeUpdate.decode(new Reader(undefined, update, version), version)).ranges).toEqual(ranges);
 	}
 	// The model rounds a lag up to whole milliseconds, as the wire carries it.
-	expect(toWireRanges(rangesOf([{ start: { live: Duration.micros(1500) } }]))).toEqual([{ start: { live: 2 } }]);
-	expect(requestedRanges({ startFrame: 0, ranges: [{ start: { live: 250 } }] })).toEqual([
-		{ start: { live: Duration.millis(250) } },
+	expect(toWireRanges(rangesOf([{ start: { live: { min: Duration.micros(1500), max: Duration.ZERO } } }]))).toEqual([
+		{ start: { live: { min: 2, max: 0 } } },
+	]);
+	expect(requestedRanges({ startFrame: 0, ranges: [{ start: { live: { min: 250, max: null } } }] })).toEqual([
+		{ start: { live: { min: Duration.millis(250), max: null } } },
 	]);
 
 	// No start on a wire without the Anchor, which carries only the span.
 	const legacy = Version.DRAFT_06;
-	const span = wireSpan([{ start: { live: Duration.millis(250) } }]);
+	const span = wireSpan([{ start: { live: { min: Duration.millis(250), max: Duration.ZERO } } }]);
 	expect(span).toEqual({ start: undefined, end: undefined });
 	const props = { id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, startGroup: span.start };
 	const old = await Subscribe.decode(
@@ -644,12 +836,18 @@ test("a live start round-trips only on lite-07", async () => {
 
 	// A live end is refused both ways.
 	await expect(
-		encodeMessage(version, new SubscribeUpdate({ priority: 3, ranges: [{ end: { live: 250 } as never }] })),
+		encodeMessage(
+			version,
+			new SubscribeUpdate({ priority: 3, ranges: [{ end: { live: { min: 250, max: null } } as never }] }),
+		),
 	).rejects.toThrow();
 	// A range ending at time 250 has the shape of one starting live 250 ms back, but for the Anchor
 	// Types: turn its end's Time (1) into Live (3).
 	const timed = await encodeMessage(version, new SubscribeUpdate({ priority: 3, ranges: [{ end: { time: 250n } }] }));
-	const live = await encodeMessage(version, new SubscribeUpdate({ priority: 3, ranges: [{ start: { live: 250 } }] }));
+	const live = await encodeMessage(
+		version,
+		new SubscribeUpdate({ priority: 3, ranges: [{ start: { live: { min: 250, max: null } } }] }),
+	);
 	const at = timed.findIndex((byte, index) => byte === 0 && live[index] === 3);
 	expect(timed[at + 1]).toBe(1);
 	const ended = Uint8Array.from(timed);
@@ -659,21 +857,23 @@ test("a live start round-trips only on lite-07", async () => {
 	);
 });
 
-// Lite-07 sends milliseconds plus one, 0 for no limit. Earlier wires send bare milliseconds, so
-// no limit goes out as the largest value every peer reads, and lite-01/02 carry none at all.
-test("max delay says no limit on lite-07, and the largest safe value before it", async () => {
-	// After the size, the priority, and the order.
-	const field = async (maxDelay: number | null) =>
-		(await encodeMessage(Version.DRAFT_07, new SubscribeUpdate({ priority: 0, maxDelay, ranges: [] })))[3];
-	expect([await field(null), await field(0), await field(5)]).toEqual([0, 1, 6]);
+// Subscriber Max Age is bare milliseconds before lite-07, so no limit goes out as the largest
+// value every peer reads and reads back as no limit. Lite-01/02 carry none, and lite-07 none
+// either, since each live start carries its own. Mirrors the Rust
+// `max_delay_is_carried_only_before_lite07`.
+test("max delay is carried only before lite-07", async () => {
+	// After the size, the priority, and the order: lite-07 goes straight on to its ranges.
+	const field = async (version: Version, maxDelay: number | null) =>
+		(await encodeMessage(version, new SubscribeUpdate({ priority: 0, maxDelay, ranges: [] }))).slice(3);
+	expect(await field(Version.DRAFT_07, 250)).toEqual(await field(Version.DRAFT_07, null));
 
 	for (const version of [Version.DRAFT_01, Version.DRAFT_03, Version.DRAFT_06, Version.DRAFT_07]) {
-		for (const maxDelay of [null, 0, 250]) {
+		for (const maxDelay of [null, 0, 250, Number.MAX_SAFE_INTEGER - 1]) {
 			const expected = {
 				[Version.DRAFT_01]: null,
-				[Version.DRAFT_03]: maxDelay ?? Number.MAX_SAFE_INTEGER,
-				[Version.DRAFT_06]: maxDelay ?? Number.MAX_SAFE_INTEGER,
-				[Version.DRAFT_07]: maxDelay,
+				[Version.DRAFT_03]: maxDelay,
+				[Version.DRAFT_06]: maxDelay,
+				[Version.DRAFT_07]: null,
 			}[version];
 			const props = { id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, maxDelay };
 			const subscribe = await encodeMessage(version, new Subscribe(props));
@@ -688,15 +888,39 @@ test("max delay says no limit on lite-07, and the largest safe value before it",
 	}
 });
 
+// Rust reads any bare-milliseconds max delay at or past the sentinel as no limit, so one too wide
+// for a JS number does too rather than failing the decode.
+test("a max delay past the largest safe value before lite-07 is no limit", async () => {
+	for (const version of [Version.DRAFT_03, Version.DRAFT_06]) {
+		// A max delay of 0 is a one-byte varint, found where an update with 1 differs.
+		const encode = (maxDelay: number) =>
+			encodeMessage(version, new SubscribeUpdate({ priority: 0, maxDelay, ranges: [] }));
+		const update = await encode(0);
+		const other = await encode(1);
+		const at = update.findIndex((byte, index) => byte !== other[index]);
+		for (const millis of [2n ** 53n, 2n ** 62n - 1n]) {
+			const wide = new Uint8Array(8);
+			new DataView(wide.buffer).setBigUint64(0, millis | (0b11n << 62n));
+			const bytes = Uint8Array.from([
+				update[0] + 7,
+				...update.subarray(1, at),
+				...wide,
+				...update.subarray(at + 1),
+			]);
+			expect((await SubscribeUpdate.decode(new Reader(undefined, bytes, version), version)).maxDelay).toBeNull();
+		}
+	}
+});
+
 test("optional subscriber milliseconds reject unsafe budgets", async () => {
 	for (const maxDelay of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
 		await expect(
 			encodeMessage(
-				Version.DRAFT_07,
+				Version.DRAFT_06,
 				new Subscribe({ id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, maxDelay }),
 			),
 		).rejects.toThrow(RangeError);
-		await expect(encodeMessage(Version.DRAFT_07, new SubscribeUpdate({ priority: 3, maxDelay }))).rejects.toThrow(
+		await expect(encodeMessage(Version.DRAFT_06, new SubscribeUpdate({ priority: 3, maxDelay }))).rejects.toThrow(
 			RangeError,
 		);
 	}
@@ -753,7 +977,7 @@ test("lite-07 updates edit only the changed ranges", async () => {
 	const live = new LiveRanges(version, [a, b]);
 	const step = async (ranges: WireRange[], remove: bigint[], add: WireRange[], renew?: Set<bigint>) => {
 		const edit = sent.edit(ranges, {}, renew);
-		expect(edit).toEqual({ remove, add, fillIds: [], probeIds: [] });
+		expect(edit).toEqual({ remove, add, retune: [], fillIds: [], probeIds: [] });
 		const update = new SubscribeUpdate({ priority: 0, remove: edit.remove, ranges: edit.add });
 		const got = await SubscribeUpdate.decode(
 			new Reader(undefined, await encodeMessage(version, update), version),
@@ -779,21 +1003,117 @@ test("lite-07 updates edit only the changed ranges", async () => {
 	expect(() => refused([0n], [])).toThrow(ProtocolViolation);
 });
 
+// An update retunes a live join wanted under another max alone in place, keeping its Range ID and
+// so where it was placed; anything else about it changing replaces it. The publisher refuses a
+// retune naming no live join, or one twice. Mirrors the Rust `lite07_retunes_a_live_join_in_place`.
+test("lite-07 retunes a live join in place", async () => {
+	const version = Version.DRAFT_07;
+	const live = (min: number, max: number | null): WireRange => ({ start: { live: { min, max } } });
+	const time: WireRange = { start: { time: 5n } };
+	const sent = new LiveRanges(version, [live(100, 500), time]);
+	const side = new LiveRanges(version, [live(100, 500), time]);
+
+	const edit = sent.edit([live(100, 2000), time]);
+	expect(edit).toEqual({ remove: [], add: [], retune: [[0n, max(2000)]], fillIds: [], probeIds: [] });
+	const update = new SubscribeUpdate({ priority: 0, remove: edit.remove, ranges: edit.add, retune: edit.retune });
+	const got = await SubscribeUpdate.decode(
+		new Reader(undefined, await encodeMessage(version, update), version),
+		version,
+	);
+	expect(side.apply(got)).toEqual({ retired: [], added: [], retuned: [[0n, live(100, 2000)]] });
+	expect(side.entries()).toEqual(sent.entries());
+
+	// Another lag is another join, placed afresh.
+	const lag = sent.edit([live(200, 2000), time]);
+	expect(lag).toEqual({ remove: [0n], add: [live(200, 2000)], retune: [], fillIds: [], probeIds: [] });
+	side.apply(new SubscribeUpdate({ priority: 0, remove: lag.remove, ranges: lag.add }));
+
+	const retune = (ranges: LiveRanges, retune: [bigint, Retune][]) =>
+		ranges.apply(new SubscribeUpdate({ priority: 0, remove: [], ranges: [], retune }));
+	// Fresh copies of what `side` holds, since a refused edit ends the session: 0 retired, 1 a time
+	// start, 2 a live join.
+	const held = () => {
+		const ranges = new LiveRanges(version, [live(100, 500), time, live(200, 2000)]);
+		ranges.apply(new SubscribeUpdate({ priority: 0, remove: [0n], ranges: [] }));
+		return ranges;
+	};
+	expect(held().entries()).toEqual(side.entries());
+	// A time start has no max age, but takes a new policy.
+	expect(() => retune(held(), [[1n, max(5)]])).toThrow(ProtocolViolation);
+	expect(retune(held(), [[1n, { priority: 2, order: "ascending", max: null }]]).retuned).toEqual([
+		[1n, { ...time, priority: 2, order: "ascending" }],
+	]);
+	expect(() => retune(held(), [[0n, max(null)]])).toThrow(ProtocolViolation);
+	expect(() =>
+		retune(held(), [
+			[2n, max(null)],
+			[2n, max(null)],
+		]),
+	).toThrow(ProtocolViolation);
+	expect(retune(side, [[2n, max(null)]]).retuned).toEqual([[2n, live(200, null)]]);
+});
+
+// A placed join retunes its max age in place like a live one, kept where it was placed; one placed
+// elsewhere is another range. Mirrors the Rust `lite07_retunes_a_placed_join_in_place`.
+test("lite-07 retunes a placed join in place", () => {
+	const version = Version.DRAFT_07;
+	const joined = (absolute: bigint, max: number | null): WireRange => ({
+		start: { joined: { absolute, frame: 2, max } },
+	});
+	const sent = new LiveRanges(version, [joined(5n, 500)]);
+	const side = new LiveRanges(version, [joined(5n, 500)]);
+	const edit = sent.edit([joined(5n, null)]);
+	expect(edit).toEqual({ remove: [], add: [], retune: [[0n, max(null)]], fillIds: [], probeIds: [] });
+	side.apply(new SubscribeUpdate({ priority: 0, remove: edit.remove, ranges: edit.add, retune: edit.retune }));
+	expect(side.entries()).toEqual([[0n, joined(5n, null)]]);
+
+	expect(sent.edit([joined(6n, null)])).toEqual({
+		remove: [0n],
+		add: [joined(6n, null)],
+		retune: [],
+		fillIds: [],
+		probeIds: [],
+	});
+});
+
+// A live start's max rides beside its lag, in milliseconds plus one, rounded up, 0 for no limit.
+// Mirrors the Rust `a_live_starts_max_age_roundtrips_on_lite07`.
+test("a live start's max round-trips on lite-07", async () => {
+	const version = Version.DRAFT_07;
+	for (const [max, wire] of [
+		[null, null],
+		[Duration.ZERO, 0],
+		[Duration.millis(250), 250],
+		[Duration.micros(1500), 2],
+	] as const) {
+		const ranges = toWireRanges(rangesOf([{ start: { live: { min: Duration.millis(100), max } } }]));
+		expect(ranges).toEqual([{ start: { live: { min: 100, max: wire } } }]);
+		const props = { id: 1n, broadcast: Path.from("room"), track: "video", priority: 3, ranges };
+		const subscribe = await encodeMessage(version, new Subscribe(props));
+		const got = await Subscribe.decode(new Reader(undefined, subscribe, version), version);
+		expect(got.ranges).toEqual(ranges);
+		expect(requestedRanges(got)).toEqual([
+			{ start: { live: { min: Duration.millis(100), max: wire === null ? null : Duration.millis(wire) } } },
+		]);
+	}
+});
+
 // An edit resolves to the Range IDs it names. Mirrors the Rust `lite07_an_edit_names_its_range_ids`.
 test("lite-07 an edit names its range ids", () => {
 	const live = new LiveRanges(Version.DRAFT_07, [{}]);
 	const range = (group: bigint): WireRange => ({ start: { absolute: group } });
 	const edit = (remove: bigint[], ranges: WireRange[]) =>
 		live.apply(new SubscribeUpdate({ priority: 0, remove, ranges }));
-	expect(edit([], [])).toEqual({ retired: [], added: [] });
+	expect(edit([], [])).toEqual({ retired: [], added: [], retuned: [] });
 	expect(edit([0n], [range(4n), range(5n)])).toEqual({
 		retired: [0n],
 		added: [
 			[1n, range(4n)],
 			[2n, range(5n)],
 		],
+		retuned: [],
 	});
-	expect(edit([1n], [range(6n)])).toEqual({ retired: [1n], added: [[3n, range(6n)]] });
+	expect(edit([1n], [range(6n)])).toEqual({ retired: [1n], added: [[3n, range(6n)]], retuned: [] });
 	expect(live.entries()).toEqual([
 		[2n, range(5n)],
 		[3n, range(6n)],
@@ -812,24 +1132,11 @@ test("lite-07 a refused edit leaves the ranges as sent", () => {
 	expect(() => live.edit(wide)).toThrow("too many ranges");
 	expect(live.entries()).toEqual([[0n, {}]]);
 	expect(live.next()).toBe(1n);
-	expect(live.edit(wide.slice(0, 2))).toEqual({ remove: [0n], add: wide.slice(0, 2), fillIds: [], probeIds: [] });
-});
-
-test("SUBSCRIBE_STARTED is type 4 on lite-07 and unknown before it", async () => {
-	for (const start of [undefined, 0n, 7n]) {
-		const started = new SubscribeStarted(4n, start);
-		expect(await encode(Version.DRAFT_07, { started })).toEqual(
-			new Uint8Array([4, 2, 4, start === undefined ? 0 : Number(start) + 1]),
-		);
-		const got = await responseRoundtrip(Version.DRAFT_07, { started });
-		if (!("started" in got)) throw new Error("expected SUBSCRIBE_STARTED");
-		expect([got.started.id, got.started.start]).toEqual([4n, start]);
-	}
-	await expect(encode(Version.DRAFT_06, { started: new SubscribeStarted(0n) })).rejects.toThrow();
-	await expect(
-		decodeSubscribeResponse(
-			new Reader(undefined, new Uint8Array([4, 2, 0, 0]), Version.DRAFT_06),
-			Version.DRAFT_06,
-		),
-	).rejects.toThrow(ProtocolViolation);
+	expect(live.edit(wide.slice(0, 2))).toEqual({
+		remove: [0n],
+		add: wide.slice(0, 2),
+		retune: [],
+		fillIds: [],
+		probeIds: [],
+	});
 });

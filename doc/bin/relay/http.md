@@ -68,6 +68,15 @@ internal sessions and the stats feed. Compare them with payload to spot
 transport overhead and idle traffic. Transports that do not report them
 contribute zero.
 
+`moq_relay_wire_lost_bytes_total`, `moq_relay_cwnd_blocked_microseconds_total`,
+and `moq_relay_pacing_blocked_microseconds_total` sum the per-session
+[congestion counters](/concept/stats#presence) by `tier`: the sent bytes
+declared lost, which over `moq_relay_wire_tx_bytes_total` is the loss rate, and how long data
+ready to send waited on a full congestion window or on the pacer. Wait time
+growing while credit stays flat points at the network rather than connection
+credit; a tier sums many sessions, and stream-level credit is not counted, so
+it cannot rule a peer out.
+
 `moq_relay_credit_stalls_total` and `moq_relay_credit_stalled_microseconds_total`
 sum the per-session [credit stalls](/concept/stats#presence) by `tier`: how often
 and how long a connection's writes waited on the peer's connection-level
@@ -114,7 +123,7 @@ A few worth alerting on:
   `moq_relay_route_withdrawals_total` by `direction` (`sent`, `received`) and
   `kind` (`dead`, `drain`), `moq_relay_route_refusals_total` by `reason`
   (`path`, `scope`, `looped`), and `moq_relay_route_sessions_closed_total` by
-  `kind` (`stalled`, `overrun`, `malformed`, `role`, `unasked`, `regressed`,
+  `kind` (`stalled`, `overrun`, `malformed`, `role`, `unasked`,
   `other`). Compare a canary relay's rates with its neighbours' while rolling
   out a release.
 - `moq_relay_stale_bytes_total` and friends: content dropped for drifting past
@@ -143,7 +152,7 @@ have touched.
 ### GET /sessions
 
 Live sessions on this node. Query parameters filter on the fields the auth
-server already saw (`id`, `path` as a pattern, `remote` as an IP or CIDR,
+server already saw (`id`, `prefix` covering the dialed path, `remote` as an IP or CIDR,
 `transport`, `tls.name`, ...); every given field must match, and an empty
 filter is everyone. Each entry is the auth request plus start time, without
 `query` or `token`. A session stays listed until its end report finishes;
@@ -151,7 +160,7 @@ filter is everyone. Each entry is the auth request plus start time, without
 so tooling can separate open sessions from those finishing their report.
 
 ```bash
-curl 'http://127.0.0.1:9101/sessions?path=demo/**'
+curl 'http://127.0.0.1:9101/sessions?prefix=demo'
 ```
 
 ### POST /sessions/revalidate

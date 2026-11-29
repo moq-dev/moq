@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use moq_net::{Error, Pattern, Prefixes, Version, origin};
+use moq_net::{Error, Prefixes, Version, origin};
 
 use crate::support;
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
@@ -128,21 +128,13 @@ impl Lazy {
 			.routes()
 	}
 
-	/// Inspect the current table without running discovery for the observation itself.
+	/// Inspect the current table without running discovery for the observation itself:
+	/// whether a route sits at exactly `path`.
 	async fn routes(&self, path: &str) -> bool {
-		let consumer = self
-			.subscriber
-			.consume()
-			.filter(&Pattern::literal(path).unwrap())
-			.unwrap();
+		let consumer = self.subscriber.consume().scope(path, &Prefixes::all()).unwrap();
 		let mut announced = consumer.routes();
-		matches!(
-			announced.poll_next(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Some(origin::RouteEvent {
-				kind: origin::RouteKind::Start,
-				..
-			}))
-		)
+		std::iter::from_fn(|| announced.try_next())
+			.any(|event| event.kind == origin::RouteKind::Start && event.announce.prefix.is_empty())
 	}
 }
 
@@ -158,15 +150,18 @@ async fn synced(announced: &mut origin::Routes) -> Vec<String> {
 			origin::RouteEvent {
 				kind: origin::RouteKind::Start | origin::RouteKind::Restart,
 				announce,
+				..
 			} => seen.push(announce.prefix.to_string()),
 			origin::RouteEvent {
 				kind: origin::RouteKind::End | origin::RouteKind::Offline,
 				announce,
+				..
 			} => seen.retain(|prefix| *prefix != announce.prefix.as_str()),
 			origin::RouteEvent {
 				kind: origin::RouteKind::Update,
 				..
 			} => {}
+			other => panic!("unexpected route event {other:?}"),
 		}
 	}
 	seen.sort();
@@ -447,7 +442,7 @@ async fn serving_the_peer_asks_nothing() {
 
 /// Resolving a path owns the discovery that makes the peer's announcement visible.
 #[kio::test]
-async fn requesting_an_unwatched_path_discovers_its_instance() {
+async fn requesting_an_unwatched_path_discovers_its_identity() {
 	for version in VERSIONS {
 		let lazy = Lazy::new(version).await;
 		assert_eq!(lazy.requests(), 0, "{version}");
@@ -456,7 +451,7 @@ async fn requesting_an_unwatched_path_discovers_its_instance() {
 			.consume()
 			.request("a/x", None)
 			.await
-			.expect("request discovers the announced instance without a separate watcher");
+			.expect("request discovers the announced identity without a separate watcher");
 		assert_eq!(broadcast.info().path.as_str(), "a/x");
 		assert_eq!(lazy.requests(), 1, "{version}");
 	}
@@ -488,7 +483,7 @@ async fn an_unwatched_missing_path_is_unroutable_after_sync() {
 }
 
 /// Every moq-transport draft. These read what arrived once everything in flight has.
-const IETF: &[&str] = &["moq-transport-18", "moq-transport-22"];
+const IETF: &[&str] = &["moq-transport-18", "moq-transport-22", "moq-transport-23"];
 
 /// Apply what `announced` reports once everything in flight has arrived to `held`, and
 /// say whether any of it ended a prefix.
@@ -500,10 +495,12 @@ async fn settled(announced: &mut origin::Routes, held: &mut Vec<String>) -> bool
 			origin::RouteEvent {
 				kind: origin::RouteKind::Start | origin::RouteKind::Restart,
 				announce,
+				..
 			} => held.push(announce.prefix.to_string()),
 			origin::RouteEvent {
 				kind: origin::RouteKind::End | origin::RouteKind::Offline,
 				announce,
+				..
 			} => {
 				ended = true;
 				held.retain(|prefix| *prefix != announce.prefix.as_str())
@@ -512,6 +509,7 @@ async fn settled(announced: &mut origin::Routes, held: &mut Vec<String>) -> bool
 				kind: origin::RouteKind::Update,
 				..
 			} => {}
+			other => panic!("unexpected route event {other:?}"),
 		}
 	}
 	held.sort();

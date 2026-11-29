@@ -5,6 +5,7 @@ import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { Time, Track } from "@moq/net";
 import { u53 } from "../catalog/integers.ts";
+import { within } from "../subscription.test-util.ts";
 import { Consumer, type Read, subscription } from "./consumer.ts";
 import { encodeFrame, Format } from "./legacy.ts";
 
@@ -19,10 +20,10 @@ const OPUS = new Uint8Array([0xf8]);
 function setup(wait: number, opus = false) {
 	const clock = new Manual();
 	const installed = clock.install();
-	const track = new Track.Producer("audio");
+	const track = new Track.Producer("audio").accept({ timescale: Time.Timescale.MICRO, maxAge: null });
 	const requests = track.requests();
 	const ordered = track.subscribe(subscription({ min: Duration.ZERO, max: Duration.millis(wait) })).ordered();
-	const consumer = new Consumer(track.subscribe({ delay: { max: Duration.secs(2) } }), {
+	const consumer = new Consumer(track.subscribe(within(Duration.secs(2))), {
 		format: opus
 			? new Format({
 					codec: "opus",
@@ -226,7 +227,7 @@ test("an open GOP past keys the reader gave up on waits for its leading picture"
 	const track = new Track.Producer("video");
 	const requests = track.requests();
 	const ordered = track.subscribe(subscription({ min: Duration.ZERO, max: Duration.millis(100) })).ordered();
-	const consumer = new Consumer(track.subscribe({ delay: { max: Duration.secs(2) } }), {
+	const consumer = new Consumer(track.subscribe(within(Duration.secs(2))), {
 		format: new Format("video"),
 		delay: { min: Duration.ZERO, max: Duration.secs(2) },
 		ordered,
@@ -239,14 +240,22 @@ test("an open GOP past keys the reader gave up on waits for its leading picture"
 			reads.push(read.kind === "frame" ? `frame ${read.frame.timestamp.asMillis()}` : read.kind);
 		}
 	})();
-	const frame = (group: ReturnType<typeof track.createGroup>, ms: number) =>
+	// A group's transport times never decrease, so a reordered picture rides at the newest one so
+	// far, `at`; its payload keeps its own presentation time.
+	const frame = (group: ReturnType<typeof track.createGroup>, ms: number, at = ms) =>
 		group.writeFrame({
 			payload: encodeFrame(new Uint8Array([1]), Duration.millis(ms)),
-			timestamp: Time.Timestamp.fromMillis(ms),
+			timestamp: Time.Timestamp.fromMillis(at),
 		});
 	try {
 		const first = track.createGroup(0n);
-		for (const ms of [0, 120, 40, 80]) frame(first, ms);
+		for (const [ms, at] of [
+			[0, 0],
+			[120, 120],
+			[40, 120],
+			[80, 120],
+		])
+			frame(first, ms, at);
 		first.finish();
 		// Key 1 never lands, so the reader gives it up once the budget passes.
 		const open = track.createGroup(2n);
@@ -254,7 +263,7 @@ test("an open GOP past keys the reader gave up on waits for its leading picture"
 		await clock.advance(Duration.millis(100));
 		await flush();
 		expect(reads).toEqual(["frame 0", "frame 120", "frame 40", "frame 80"]);
-		frame(open, 160);
+		frame(open, 160, 280);
 		open.finish();
 		await clock.advance(Duration.ZERO);
 		await flush();

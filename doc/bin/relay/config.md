@@ -113,7 +113,7 @@ Transport tuning, applied to accepted and dialed connections alike.
 congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
 idle_timeout = "10s"                 # Drop a connection after this long with nothing on it. Default.
-# keep_alive = "3s"                  # Ping interval; unset or "0s" derives it from the idle timeout.
+# ping_interval = "3s"               # PING interval; unset or "0s" derives it from the idle timeout.
 gso = true                           # UDP segmentation offload. Default.
 mtu_discovery = false                # Path MTU discovery. Default.
 receive_window = 4194304             # Whole-connection window, in bytes. Default (4 MiB).
@@ -136,7 +136,7 @@ sessions, and so its [cluster routes](/bin/relay/cluster#failure-detection).
 QUIC uses the smaller of the two endpoints' values, so this also bounds the
 other end.
 
-Leave `keep_alive` unset or set it to `"0s"` to derive it from the idle timeout both ends settle
+Leave `ping_interval` unset or set it to `"0s"` to derive it from the idle timeout both ends settle
 on: 3/10 of it, so 3s against the 10s default, and shorter against a peer that
 advertises a shorter `max_idle_timeout`. Changing `idle_timeout` then needs no
 matching change here. If neither end sets an idle timeout, pings still run every
@@ -211,8 +211,12 @@ Zero admits no entries of that kind, not unlimited entries.
 `live_edges` bounds the newest group of every track a session publishes to the
 relay. The cache keeps that group whatever its `capacity` or `headroom`, so a
 publisher holding many quiet tracks would otherwise hold one group each past
-any budget. Past the bound, the frames of the session's own live edges are
-shed, the one that moved longest ago first. A viewer reaching a shed frame
+any budget. Past the bound, the session's own live edges are shed in delivery's
+priority order: the lowest-priority track first, and among equals the edge that
+moved longest ago. Frames viewers already read go before any frame a viewer is
+still owed, a compressed track's decoded copies included, except where other
+fetches share the group's content: those go with their whole edge. A viewer
+reaching a shed frame
 meets it as it would any frame the cache dropped; the group's place on the
 timeline stays, so live joins land where they did. Another session's edges
 are never touched. Here zero means no bound.
@@ -290,7 +294,7 @@ See [Authentication](/bin/relay/auth).
 
 ```toml
 [cluster]
-connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost prices the link, or use {url, cost, egress, token, upstream} objects.
+connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost prices the link, or use {url, cost, token, upstream} objects.
 node = "https://us-west.example.com/"                 # This relay's own URL.
 token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
 max_hops = 32                                         # Legacy: longest hop path on moq-lite-03 to 06 (1 to 32).
@@ -360,8 +364,13 @@ publisher is trusted.
 that stalls but stays connected still has its idle groups reclaimed. Set
 explicitly, it also caps how long a superseded group stays fresh, whatever max
 age the publisher declared; unset, each track keeps its own max age. The latest
-group of every track, and any group still being read, is kept past `capacity` but
-sheds its oldest frames instead. Whatever the capacity, a group holds at most its
+group of every track is kept past `capacity`: whole once it finished, so a new
+viewer always gets it, a catalog included. While it is still arriving, it and any
+group still being read shed their oldest frames instead. When the latest groups
+alone exceed the target, every older group goes but no viewer is ended for them,
+and a viewer that falls behind skips what it missed, since nothing else fits. A
+group refetched for a viewer that missed it is kept until that viewer reads it,
+one per viewer, while those fit the capacity. Whatever the capacity, a group holds at most its
 newest 32 MB. A reader that reaches a shed frame, such as a late joiner of a long
 group, replays it through a flight: a separate copy fetched from the upstream hop
 from that frame, paced by its fastest reader and held to its own 32 MB. Readers
@@ -400,7 +409,7 @@ roots = true                         # Also give each root its own stats under <
 Each node publishes its traffic and session counters as MoQ tracks, split by a
 **tier** label from the auth server's grant (`--cluster-tier` for links this
 relay dials and LAN peers it admits), which is what makes billing per customer or per region possible.
-Each run announces under a fresh [instance](/concept/moq-lite#publisher-instances),
+Each run announces under a fresh [identity](/concept/moq-lite#publisher-identities),
 so a restart is a new broadcast at the same path. Each bucket is a
 [track](/concept/stats#bucket-tracks) of that broadcast, and one returning after
 its linger restarts its counters under a new run id without an announce. The

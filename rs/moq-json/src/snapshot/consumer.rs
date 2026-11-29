@@ -23,15 +23,15 @@ pub struct Config {
 	pub max_size: Option<usize>,
 
 	/// Delivery priority of the consumer's subscription, higher first, as
-	/// [`Subscription::priority`](moq_net::track::Subscription::priority).
+	/// [`Range::priority`](moq_net::track::Range::priority).
 	pub priority: i8,
 
 	/// The reader's playout delay behind the live edge: the subscription's
-	/// [`Start::Live`](moq_net::track::Start::Live) join and its [`Delay::max`](moq_net::track::Delay::max).
+	/// [`Start::Live`](moq_net::track::Start::Live) join, as both its `min` and its `max`.
 	///
 	/// Zero (the default) skips a snapshot the moment a newer one arrives. A reader that holds each
 	/// snapshot until media reaches its timestamp sets its delay, so a superseded snapshot it may
-	/// still need stays deliverable that long and [`Consumer::next`] yields it.
+	/// still need stays deliverable that long and [`Consumer::poll_next`] yields it.
 	pub delay: std::time::Duration,
 }
 
@@ -43,7 +43,7 @@ pub struct Config {
 /// directly.
 ///
 /// A snapshot is superseded the moment a newer one exists, so by default the consumer subscribes
-/// itself at a zero [`max`](moq_net::track::Delay::max) delay and keeps that subscription to
+/// itself at [`Start::LATEST`](moq_net::track::Start::LATEST) and keeps that subscription to
 /// itself: a group is skipped once a newer one arrives, and a lower group the subscription still
 /// owes never holds up a newer one. [`Config::delay`] keeps superseded groups for a reader that
 /// applies each snapshot at its timestamp.
@@ -66,10 +66,13 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// and fails if it cannot. A [compressed](moq_net::track::Info::compression) track reads the
 	/// same: moq-net inflates it.
 	pub fn new(track: moq_net::track::Consumer, config: Config) -> Self {
-		let subscription = moq_net::track::Subscription::default()
-			.with_priority(config.priority)
-			.with_delay(moq_net::track::Delay::default().with_max(config.delay))
-			.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live(config.delay))]);
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(config.delay),
+				max: Some(config.delay),
+			},
+		)
+		.with_priority(config.priority)]);
 		let name = track.name().to_string();
 		let mut track = Track::Subscribing(track.subscribe(subscription).into_inner());
 		// Join now when the track already resolves, as an in-process one does, so the publisher
@@ -87,7 +90,8 @@ impl<T: DeserializeOwned> Consumer<T> {
 	/// Get the next state and its exact frame timestamp, or `None` once the track ends.
 	///
 	/// Skips every group a newer one has superseded. Finish the current group's buffered frames
-	/// before taking the next. Lost groups resynchronize from a later snapshot.
+	/// before taking the next. A group that fails, whatever with, resynchronizes from a later
+	/// snapshot; only the track's own error ends the reader.
 	#[cfg_attr(feature = "async", kio::wrapper)]
 	pub fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<crate::Timed<T>>>> {
 		self.poll_read(waiter, false)
@@ -141,23 +145,14 @@ impl<T: DeserializeOwned> Consumer<T> {
 					advanced = Some(frame.timestamp);
 				}
 				Poll::Ready(Ok(None)) => self.group = None,
-				// Judged by stream code, so a group the publisher reset as old is the same loss as
-				// one this side dropped.
-				Poll::Ready(Err(err))
-					if matches!(
-						moq_net::StreamError::from(&err),
-						moq_net::StreamError::Old
-							| moq_net::StreamError::Evicted
-							| moq_net::StreamError::TooFarBehind
-							| moq_net::StreamError::GroupTooLarge
-					) =>
-				{
-					// A later group starts a fresh snapshot.
+				// A failed group is that group's gap, whatever it failed with: a later group starts
+				// a fresh snapshot, and only the track's own error, from the next group read, ends
+				// the reader.
+				Poll::Ready(Err(err)) => {
 					tracing::warn!(track = self.name, group = group.start, error = ?err,
 						"snapshot group lost; waiting for a newer one");
 					self.group = None;
 				}
-				Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
 				Poll::Pending => break,
 			}
 		}
@@ -226,8 +221,10 @@ mod subscription {
 		};
 		let _consumer = Consumer::<serde_json::Value>::new(track.consume(), config);
 		let subscription = track.subscription().expect("the consumer subscribed");
-		assert_eq!(subscription.priority, 5);
-		assert_eq!(subscription.delay.max, Some(std::time::Duration::ZERO));
+		assert_eq!(
+			subscription.ranges,
+			[moq_net::track::Range::from(moq_net::track::Start::LATEST).with_priority(5)]
+		);
 	}
 
 	#[test]
@@ -245,9 +242,11 @@ mod subscription {
 		let subscription = track.subscription().expect("the consumer subscribed");
 		assert_eq!(
 			subscription.ranges,
-			[moq_net::track::Range::from(moq_net::track::Start::Live(delay))]
+			[moq_net::track::Range::from(moq_net::track::Start::Live {
+				min: Some(delay),
+				max: Some(delay),
+			})]
 		);
-		assert_eq!(subscription.delay.max, Some(delay));
 	}
 }
 

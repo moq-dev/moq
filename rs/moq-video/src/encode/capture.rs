@@ -1386,8 +1386,12 @@ mod tests {
 					.track(name)
 					.unwrap()
 					.subscribe(
-						moq_net::track::Subscription::default()
-							.with_delay(moq_net::track::Delay::default().with_max(RETAIN)),
+						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+							moq_net::track::Start::Live {
+								min: Some(RETAIN),
+								max: Some(RETAIN),
+							},
+						)]),
 					)
 					.await
 					.unwrap();
@@ -1906,7 +1910,7 @@ mod tests {
 						.await
 						.unwrap();
 				let (name, mut subscriber, format) = loop {
-					let snapshot = catalog.next().await.unwrap().expect("a catalog");
+					let snapshot = catalog.next().await.unwrap().expect("a catalog").value;
 					if let Some((name, rendition)) = snapshot.video.renditions.iter().next() {
 						break (
 							name.clone(),
@@ -2039,7 +2043,7 @@ mod tests {
 				.await
 				.unwrap();
 			loop {
-				let snapshot = catalog.next().await.unwrap().expect("a catalog");
+				let snapshot = catalog.next().await.unwrap().expect("a catalog").value;
 				if let Some(name) = snapshot.video.renditions.keys().next() {
 					return name.clone();
 				}
@@ -2085,8 +2089,13 @@ mod tests {
 					.track(&name)
 					.unwrap()
 					.subscribe(
-						moq_net::track::Subscription::default()
-							.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(5))),
+						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+							moq_net::track::Start::Live {
+								min: Some(Duration::from_secs(5)),
+								max: Some(Duration::from_secs(5)),
+							},
+						)
+						.with_order(moq_net::track::Order::Ascending)]),
 					)
 					.await
 					.unwrap();
@@ -2265,21 +2274,26 @@ mod tests {
 				.await
 				.unwrap();
 			loop {
-				let snapshot = catalog.next().await.unwrap().expect("a catalog");
+				let snapshot = catalog.next().await.unwrap().expect("a catalog").value;
 				if snapshot.video.renditions.len() == count {
 					return snapshot.video.renditions.into_iter().collect();
 				}
 			}
 		}
 
-		/// Subscribe to `name` with room to replay what it holds.
+		/// Subscribe to `name` with room to replay what it holds, oldest first.
 		async fn watch(consumer: &moq_net::broadcast::Consumer, name: &str) -> moq_net::track::Subscriber {
 			consumer
 				.track(name)
 				.unwrap()
 				.subscribe(
-					moq_net::track::Subscription::default()
-						.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(60))),
+					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+						moq_net::track::Start::Live {
+							min: Some(Duration::from_secs(60)),
+							max: Some(Duration::from_secs(60)),
+						},
+					)
+					.with_order(moq_net::track::Order::Ascending)]),
 				)
 				.await
 				.unwrap()
@@ -2687,8 +2701,12 @@ mod tests {
 				.track("video")
 				.unwrap()
 				.subscribe(
-					moq_net::track::Subscription::default()
-						.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(600))),
+					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+						moq_net::track::Start::Live {
+							min: Some(Duration::from_secs(600)),
+							max: Some(Duration::from_secs(600)),
+						},
+					)]),
 				)
 				.await
 				.unwrap();

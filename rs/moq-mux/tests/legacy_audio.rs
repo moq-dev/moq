@@ -81,8 +81,12 @@ async fn one_packet_opus_groups_read_on_without_a_gap() {
 			.expect("remote broadcast")
 			.unwrap();
 		let track = remote.track("audio").expect("track");
-		let subscription = moq_net::track::Subscription::default()
-			.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(5)));
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(Duration::from_secs(5)),
+				max: Some(Duration::from_secs(5)),
+			},
+		)]);
 		let subscribed = kio::clock::timeout(TIMEOUT, track.subscribe(subscription))
 			.await
 			.expect("subscribed")
@@ -95,6 +99,7 @@ async fn one_packet_opus_groups_read_on_without_a_gap() {
 			producer
 				.write(Frame {
 					timestamp: start,
+					decode: None,
 					payload: Bytes::from_static(&PACKET),
 					keyframe: true,
 					duration: None,
@@ -135,8 +140,12 @@ async fn a_dropped_run_waits_for_the_next_groups_first_packet() {
 			.expect("announced")
 			.expect("remote broadcast")
 			.unwrap();
-		let subscription = moq_net::track::Subscription::default()
-			.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(5)));
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(Duration::from_secs(5)),
+				max: Some(Duration::from_secs(5)),
+			},
+		)]);
 		let subscribed = kio::clock::timeout(TIMEOUT, remote.track("audio").expect("track").subscribe(subscription))
 			.await
 			.expect("subscribed")
@@ -153,6 +162,7 @@ async fn a_dropped_run_waits_for_the_next_groups_first_packet() {
 			assert!(early.is_err(), "{version}: read {early:?} before packet {n} landed");
 			let packet = Frame {
 				timestamp: moq_net::Timestamp::from_micros(start).unwrap(),
+				decode: None,
 				payload: Bytes::from_static(&PACKET),
 				keyframe: true,
 				duration: None,
@@ -191,8 +201,12 @@ async fn an_old_publishers_marker_group_reads_as_an_end() {
 			.expect("announced")
 			.expect("remote broadcast")
 			.unwrap();
-		let subscription = moq_net::track::Subscription::default()
-			.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(5)));
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(Duration::from_secs(5)),
+				max: Some(Duration::from_secs(5)),
+			},
+		)]);
 		let subscribed = kio::clock::timeout(TIMEOUT, remote.track("audio").expect("track").subscribe(subscription))
 			.await
 			.expect("subscribed")
@@ -205,6 +219,7 @@ async fn an_old_publishers_marker_group_reads_as_an_end() {
 			let mut group = track.append_group(timestamp).unwrap();
 			let frame = Frame {
 				timestamp,
+				decode: None,
 				payload: Bytes::copy_from_slice(payload),
 				keyframe: true,
 				duration: None,

@@ -25,33 +25,81 @@ pub enum Address {
 }
 
 /// One connection's cumulative wire counters, which its transport updates as it sends and receives:
-/// its bytes, its sender's waits on the peer's connection-level credit, and its receiver's holds
-/// on a spent receive window.
+/// its bytes, its sender's losses and waits on the congestion controller and on the peer's
+/// connection-level credit, and its receiver's holds on a spent receive window.
 ///
 /// Clones share the counters, so stats read them without polling the session or keeping the
 /// connection alive, and the final totals stay readable after it closes. Each counter is
 /// independent: a transport records the ones it tracks, and the rest stay zero.
+///
+/// A transport whose counts live outside it, such as a TCP socket's in the kernel, builds its
+/// counters with [`Wire::from_source`] instead of pushing them as it carries traffic.
 #[derive(Clone, Debug, Default)]
 pub struct Wire(std::sync::Arc<WireCounters>);
 
-#[derive(Debug, Default)]
+/// Reads a connection's counters on demand, for a transport that cannot cheaply push them as
+/// it sends and receives, such as a TCP socket whose kernel counts its bytes.
+///
+/// Stats call it on every report and once more when the connection's stats end, so the
+/// counters are current whenever stats read them, and an idle connection needs no timer.
+/// Anyone else reading a sourced [`Wire`] sees the counts as of the last stats read.
+pub trait WireSource: Send + Sync + 'static {
+	/// Copy the counts this source tracks into `wire`, leaving the rest as they are.
+	///
+	/// Never keep a clone of `wire`: it owns this source, so the pair would never drop.
+	fn refresh(&self, wire: &Wire);
+}
+
+#[derive(Default)]
 struct WireCounters {
+	/// Dropped with the last clone of the counters, so a source must not hold its connection
+	/// open past the connection's own end.
+	source: Option<Box<dyn WireSource>>,
 	sent_bytes: std::sync::atomic::AtomicU64,
 	received_bytes: std::sync::atomic::AtomicU64,
 	credit_stalls: std::sync::atomic::AtomicU64,
 	credit_stalled_us: std::sync::atomic::AtomicU64,
 	credit_held_readers_us: std::sync::atomic::AtomicU64,
 	credit_held_evicted_us: std::sync::atomic::AtomicU64,
+	lost_bytes: std::sync::atomic::AtomicU64,
+	cwnd_blocked_us: std::sync::atomic::AtomicU64,
+	pacing_blocked_us: std::sync::atomic::AtomicU64,
 }
 
-fn micros(time: Duration) -> u64 {
+/// A duration in whole microseconds, saturating.
+pub(crate) fn micros(time: Duration) -> u64 {
 	u64::try_from(time.as_micros()).unwrap_or(u64::MAX)
+}
+
+impl std::fmt::Debug for WireCounters {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("WireCounters")
+			.field("sourced", &self.source.is_some())
+			.field("sent_bytes", &self.sent_bytes)
+			.field("received_bytes", &self.received_bytes)
+			.finish_non_exhaustive()
+	}
 }
 
 impl Wire {
 	/// Create counters that start at zero.
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// Create counters that start at zero and that `source` refreshes whenever stats read them.
+	pub fn from_source(source: impl WireSource) -> Self {
+		Self(std::sync::Arc::new(WireCounters {
+			source: Some(Box::new(source)),
+			..Default::default()
+		}))
+	}
+
+	/// Copy the source's counts in, if these counters have one.
+	pub(crate) fn refresh(&self) {
+		if let Some(source) = &self.0.source {
+			source.refresh(self);
+		}
 	}
 
 	/// The bytes sent so far, including transport framing and retransmissions.
@@ -72,6 +120,37 @@ impl Wire {
 	/// Record the cumulative bytes received so far.
 	pub fn set_received_bytes(&self, total: u64) {
 		self.0.received_bytes.store(total, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// The sent bytes declared lost so far, part of [`Self::sent_bytes`].
+	pub fn lost_bytes(&self) -> u64 {
+		self.0.lost_bytes.load(std::sync::atomic::Ordering::Relaxed)
+	}
+
+	/// Record the cumulative sent bytes declared lost so far.
+	pub fn set_lost_bytes(&self, total: u64) {
+		self.0.lost_bytes.store(total, std::sync::atomic::Ordering::Relaxed);
+	}
+
+	/// How long data ready to send waited on a full congestion window.
+	pub fn cwnd_blocked(&self) -> Duration {
+		Duration::from_micros(self.0.cwnd_blocked_us.load(std::sync::atomic::Ordering::Relaxed))
+	}
+
+	/// How long data ready to send waited on the pacer.
+	pub fn pacing_blocked(&self) -> Duration {
+		Duration::from_micros(self.0.pacing_blocked_us.load(std::sync::atomic::Ordering::Relaxed))
+	}
+
+	/// Record the cumulative time data ready to send waited on the congestion controller: on a
+	/// full `cwnd`, or on the `pacing` that spreads sends at its rate.
+	pub fn set_congestion_blocked(&self, cwnd: Duration, pacing: Duration) {
+		self.0
+			.cwnd_blocked_us
+			.store(micros(cwnd), std::sync::atomic::Ordering::Relaxed);
+		self.0
+			.pacing_blocked_us
+			.store(micros(pacing), std::sync::atomic::Ordering::Relaxed);
 	}
 
 	/// How many times the sender blocked with all the peer's connection credit (`MAX_DATA`) spent.
@@ -239,6 +318,58 @@ pub enum LimitsError {
 	Unsupported,
 	/// The transport refused the values, with its reason.
 	#[error("limits refused: {0}")]
+	Refused(String),
+}
+
+/// How long a session may go without hearing from its peer: [`Stale`](Liveness::Stale) after
+/// `soft`, closed as [`Error::IdleTimeout`](crate::Error::IdleTimeout) after `hard`.
+///
+/// The transport probes a peer that stays quiet for half of `soft`, and any packet the peer
+/// sends counts as hearing it, so a busy session pays nothing. Set it with
+/// `Client::with_keep_alive` or `Server::with_keep_alive`, and watch `Session::liveness`.
+/// Native QUIC and qmux (draft-01 and newer) can probe; any other transport refuses it when the
+/// session opens, as does a `hard` longer than the transport's idle timeout, which stays in
+/// force as a backstop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeepAlive {
+	/// How long the peer may go unheard before it counts as stale.
+	pub soft: std::time::Duration,
+	/// How long the peer may go unheard before the session closes.
+	pub hard: std::time::Duration,
+}
+
+impl KeepAlive {
+	/// Stale after `soft` unheard, closed after `hard`.
+	pub fn new(soft: std::time::Duration, hard: std::time::Duration) -> Self {
+		Self { soft, hard }
+	}
+}
+
+/// Whether a session heard from its peer within its [`KeepAlive`]'s `soft` limit.
+///
+/// Evidence about the whole session, never one track: a quiet track on a live session stays
+/// live.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Liveness {
+	/// The peer was heard within `soft`.
+	#[default]
+	Live,
+	/// `soft` passed without hearing from the peer; the session closes if `hard` does too.
+	Stale,
+}
+
+/// Why a transport refused a [`KeepAlive`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum KeepAliveError {
+	/// The transport cannot probe its peer, such as browser WebTransport or qmux draft-00.
+	#[error("the transport cannot probe its peer")]
+	Unsupported,
+	/// The transport refused the values, with its reason, such as a hard limit past its idle
+	/// timeout.
+	#[error("keep-alive refused: {0}")]
 	Refused(String),
 }
 
@@ -444,6 +575,14 @@ pub mod poll {
 			None
 		}
 
+		/// Whether [`SendStream::reset_at`] still delivers its prefix to the peer's reader, such as
+		/// over raw QUIC with RESET_STREAM_AT negotiated, but never over WebTransport, whose browser
+		/// API may discard it anyway. A plain RESET_STREAM lets the peer discard bytes it has not
+		/// read, even acknowledged ones, so the default is `false`.
+		fn reliable_reset(&self) -> bool {
+			false
+		}
+
 		/// Apply `limits` to the live session, such as to open the receive window a server held
 		/// back until it admitted the peer.
 		///
@@ -453,6 +592,27 @@ pub mod poll {
 		fn set_limits(&self, limits: super::Limits) -> Result<(), super::LimitsError> {
 			let _ = limits;
 			Err(super::LimitsError::Unsupported)
+		}
+
+		/// Start `keep_alive`: probe the peer once half of its `soft` passes unheard, report it
+		/// [`Stale`](super::Liveness::Stale) through [`poll_liveness`](Self::poll_liveness)
+		/// once all of `soft` does, and close as an idle timeout once `hard` does. Any packet the
+		/// peer sends counts as hearing it, so a busy session sends no probe. A peer already
+		/// unheard for `soft` when this is called is reported stale at once.
+		///
+		/// Errors with [`KeepAliveError::Unsupported`](super::KeepAliveError::Unsupported) when
+		/// the transport cannot probe its peer, which is the default, so the option never passes
+		/// silently.
+		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> Result<(), super::KeepAliveError> {
+			let _ = keep_alive;
+			Err(super::KeepAliveError::Unsupported)
+		}
+
+		/// Poll until the peer's liveness differs from `last`, returning it. Pending forever
+		/// without a keep-alive.
+		fn poll_liveness(&self, waiter: &kio::Waiter, last: super::Liveness) -> Poll<super::Liveness> {
+			let _ = (waiter, last);
+			Poll::Pending
 		}
 
 		/// Accept the next unidirectional stream opened by the peer.
@@ -660,8 +820,20 @@ pub mod poll {
 			(**self).receive_window()
 		}
 
+		fn reliable_reset(&self) -> bool {
+			(**self).reliable_reset()
+		}
+
 		fn set_limits(&self, limits: super::Limits) -> Result<(), super::LimitsError> {
 			(**self).set_limits(limits)
+		}
+
+		fn set_keep_alive(&self, keep_alive: super::KeepAlive) -> Result<(), super::KeepAliveError> {
+			(**self).set_keep_alive(keep_alive)
+		}
+
+		fn poll_liveness(&self, waiter: &kio::Waiter, last: super::Liveness) -> Poll<super::Liveness> {
+			(**self).poll_liveness(waiter, last)
 		}
 	}
 
@@ -827,6 +999,15 @@ pub mod poll {
 		/// and so it matches [`finish`](Self::finish), which must not consume the stream
 		/// for exactly that reason.
 		fn reset(&mut self, code: u32);
+
+		/// Like [`reset`](Self::reset), but still deliver every byte before `offset`.
+		///
+		/// The peer reads those bytes before the reset's error only where the session's
+		/// [`reliable_reset`](Session::reliable_reset) says so; otherwise the transport may send a
+		/// plain reset once it delivered them, which lets the peer discard any it has not read. A
+		/// peer that stopped the stream gets the reset without them. Takes `&mut self` for the
+		/// same reasons as [`reset`](Self::reset).
+		fn reset_at(&mut self, offset: &Self::Offset, code: u32);
 
 		/// Poll until the stream is closed by either side.
 		///

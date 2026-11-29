@@ -1,5 +1,5 @@
 import { beforeEach, expect, test } from "bun:test";
-import { Duration, yieldNow } from "@moq/clock";
+import { yieldNow } from "@moq/clock";
 import { Error as NetError, StreamCode, Time, type Timed, Track } from "@moq/net";
 import { key, resetKeys } from "../key.test-util.ts";
 import { Consumer } from "./consumer.ts";
@@ -215,7 +215,7 @@ test("compressed round-trip across rolls", async () => {
 
 // The frame count and first-frame time of each group in a finished track, undefined when scale-less.
 async function groups(track: Track.Producer): Promise<[number, number | undefined][]> {
-	const ordered = track.subscribe({ delay: { max: Duration.millis(30_000) } }).ordered();
+	const ordered = track.subscribe({ ranges: [{}] }).ordered();
 	const out: [number, number | undefined][] = [];
 	for (let group = await ordered.nextGroup(); group; group = await ordered.nextGroup()) {
 		const first = await group.readFrame();
@@ -278,9 +278,8 @@ test("a window refresh reuses the newest timestamp", async () => {
 	expect(event?.at?.as(Time.Timescale.MILLI)).toBe(30);
 });
 
-// An op may carry a timestamp older than its group's first frame, but a new group must start past
-// that frame, so a refresh whose newest timestamp is still the group's own start waits for a later
-// edit, then restates the window there. (Mirrors the Rust
+// An op may carry its group's start, but a new group must start past it, so a refresh whose newest
+// timestamp is still the group's own start waits for a later edit, then restates the window there. (Mirrors the Rust
 // `a_refresh_after_older_edits_waits_for_a_later_one`.)
 test("a window refresh after an older edit waits for a later one", async () => {
 	const track = new Track.Producer("test").accept({
@@ -290,8 +289,8 @@ test("a window refresh after an older edit waits for a later one", async () => {
 	});
 	const producer = new Producer<Rec>({ track });
 	producer.push({ n: 0 }, Time.Timestamp.fromMillis(30));
-	// Ops may carry timestamps older than their group's first frame.
-	producer.push({ n: 1 }, Time.Timestamp.fromMillis(10));
+	// Ops may carry their group's start.
+	producer.push({ n: 1 }, Time.Timestamp.fromMillis(30));
 
 	const joiner = track.subscribe();
 	await settle();
@@ -403,14 +402,13 @@ test("a lagging consumer is told what it missed", async () => {
 	}
 });
 
+// A failed group is that group's gap, whatever it failed with, including a publisher's own abort.
 test("consumer resumes at a checkpoint after losing a group", async () => {
 	for (const error of [
 		new NetError.TooFarBehind(),
-		new NetError.GroupTooLarge(),
-		new NetError.Stream(StreamCode.TooFarBehind),
-		new NetError.Stream(StreamCode.GroupTooLarge),
 		new NetError.Stream(StreamCode.Old),
-		new NetError.Stream(StreamCode.Evicted),
+		new NetError.Stream(StreamCode.Internal),
+		new Error("cut"),
 	]) {
 		const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
 		const consumer = new Consumer<Rec>({ track: track.subscribe() });

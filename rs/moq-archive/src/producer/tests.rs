@@ -21,10 +21,7 @@ fn store() -> Store<Mock> {
 
 /// No flush or gap verdict lands unless a test waits for it.
 fn config() -> Config {
-	Config::default()
-		.with_duration(2 * SECOND)
-		.with_flush(100 * SECOND)
-		.with_max_delay(10 * SECOND)
+	Config::default().with_duration(2 * SECOND).with_flush(100 * SECOND)
 }
 
 fn spawn(store: &Store<Mock>, broadcast: &broadcast::Producer, config: Config) -> JoinHandle<Result<()>> {
@@ -32,7 +29,7 @@ fn spawn(store: &Store<Mock>, broadcast: &broadcast::Producer, config: Config) -
 }
 
 /// A millisecond source track with no publisher max age, so the recorder reaches superseded
-/// groups and only its own max delay bounds the wait for a missing one.
+/// groups and only the publisher's verdict ends the wait for a missing one.
 fn timed() -> track::Info {
 	track::Info::default()
 		.with_timescale(Timescale::MILLI)
@@ -194,7 +191,7 @@ async fn a_late_group_is_a_gap_that_never_stalls_later_groups() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
-	let config = config().with_flush(SECOND).with_max_delay(2 * SECOND);
+	let config = config().with_flush(SECOND);
 	let task = spawn(&store, &broadcast, config);
 	subscribed(&video).await;
 
@@ -226,13 +223,13 @@ async fn an_oversized_timed_group_splits_into_ordered_unique_keys() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
-	// Timestamps repeat and go backward, as decode order allows.
+	// Timestamps repeat, as decode order allows; a group's never decrease.
 	let frames = [
 		(0, "0"),
 		(1000, "1"),
 		(2000, "2"),
 		(2000, "3"),
-		(1500, "4"),
+		(2000, "4"),
 		(4000, "5"),
 		(4000, "6"),
 	];
@@ -487,7 +484,7 @@ async fn changed_properties_fail_the_resume() {
 	broadcast.close();
 	finished(task).await;
 
-	// Another instance, recorded under the same prefix, which only a missing `.end` allows.
+	// Another identity, recorded under the same prefix, which only a missing `.end` allows.
 	let store = Store::new(store.inner().fork(), "rec");
 	store
 		.inner()

@@ -157,7 +157,7 @@ struct Server {
 
 /// A fresh served identity for `localhost`
 fn identity() -> moq_tokio::tls::Serve {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let mut listen = moq_tokio::tls::Listen::default();
 	listen.generate = vec!["localhost".into()];
 	listen.load().expect("generate identity")
@@ -305,7 +305,12 @@ async fn read(origin: &moq_net::origin::Producer) -> Vec<u64> {
 		.track("video")
 		.unwrap()
 		// A budget spanning the run, so recovery has to deliver every group, however late.
-		.subscribe(track::Subscription::default().with_delay(track::Delay::default().with_max(TIMEOUT)))
+		.subscribe(
+			track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+				min: Some(TIMEOUT),
+				max: Some(TIMEOUT),
+			})]),
+		)
 		.await
 		.unwrap();
 	let mut groups = Vec::new();

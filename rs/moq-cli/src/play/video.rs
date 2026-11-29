@@ -553,6 +553,7 @@ mod tests {
 	fn frame(ms: u64, keyframe: bool) -> Frame {
 		Frame {
 			timestamp: moq_net::Timestamp::from_millis(ms).unwrap(),
+			decode: None,
 			duration: None,
 			keyframe,
 			payload: bytes::Bytes::from_static(b"encoded"),
@@ -567,14 +568,19 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
-		let format = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data);
+		let format = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
 		);
 		for frame in frames {
 			producer.write(frame).unwrap();
@@ -607,11 +613,16 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(budget)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(budget),
+						max: Some(budget),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Data);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data);
 		let track_consumer = moq_mux::container::Consumer::new(subscriber, format());
 		let mut producer = moq_mux::container::Producer::new(track, format());
 		let settle = async || {
@@ -670,11 +681,11 @@ mod tests {
 					min: Some(min),
 					max: Some(max),
 				}
-				.subscription(moq_net::track::Subscription::default()),
+				.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(source.clone(), format());
 		let track = moq_mux::container::Consumer::new(subscriber, format());
 		let video = Video {
@@ -702,13 +713,11 @@ mod tests {
 		let held = shared - min;
 		// The live join resolved once, so only the budget follows the shared delay.
 		assert_eq!(
-			source
-				.subscription()
-				.map(|subscription| (subscription.delay, subscription.ranges)),
-			Some((
-				moq_net::track::Delay::default().with_max(max + held),
-				vec![moq_net::track::Range::from(moq_net::track::Start::Live(min))],
-			)),
+			source.subscription().map(|subscription| subscription.ranges),
+			Some(vec![moq_net::track::Range::from(moq_net::track::Start::Live {
+				min: Some(min),
+				max: Some(max + held),
+			})]),
 			"the subscription's budget grows with the shared delay"
 		);
 		let _finished = producer.finish().unwrap();
@@ -818,17 +827,22 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		let track = moq_mux::container::Consumer::new(
 			subscriber,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		producer.write(frame(0, true)).unwrap();
 		let decoder = Buffered::default();
@@ -873,11 +887,16 @@ mod tests {
 		let subscriber = published
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
-		let format = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let format = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let write = |sequence, stamps: Vec<u64>| {
 			let mut group = published
 				.create_group(moq_net::group::Info { start: sequence })
@@ -894,7 +913,7 @@ mod tests {
 		write(11, vec![200, 180, 190, 210]);
 		let track = moq_mux::container::Consumer::new(
 			subscriber,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		let decoder = Buffered::new(0);
 		let decoded = decoder.decoded.clone();
@@ -938,17 +957,22 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		let track = moq_mux::container::Consumer::new(
 			subscriber,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		for ms in [0, 33, 66] {
 			producer.write(frame(ms, ms == 0)).unwrap();
@@ -982,11 +1006,16 @@ mod tests {
 		let subscriber = source
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(source, format());
 		for ms in [0, 33, 66] {
 			producer.write(frame(ms, ms == 0)).unwrap();
@@ -1023,12 +1052,16 @@ mod tests {
 		let subscriber = source
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(10))),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(10)),
+						max: Some(Duration::from_secs(10)),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(source, format());
 		let track = moq_mux::container::Consumer::new(subscriber, format());
 		let task = tokio::spawn(playback(&media, delay).run(track, Buffered::new(0)));
@@ -1071,11 +1104,16 @@ mod tests {
 		let subscriber = source
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(source, format());
 		let track = moq_mux::container::Consumer::new(subscriber, format());
 		let decoder = Buffered::new(0);
@@ -1132,14 +1170,19 @@ mod tests {
 		let subscriber = track
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
-		let format = moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let format = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		);
 		// No durations: the declared end is the last picture's own timestamp.
 		for ms in [0, 33, 66] {
@@ -1190,11 +1233,16 @@ mod tests {
 		let subscriber = source
 			.consume()
 			.subscribe(
-				moq_net::track::Subscription::default().with_delay(moq_net::track::Delay::default().with_max(delay)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(delay),
+						max: Some(delay),
+					},
+				)]),
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let mut producer = Some(moq_mux::container::Producer::new(source, format()));
 		let mut _finished = None;
 		let track = moq_mux::container::Consumer::new(subscriber, format());
@@ -1311,11 +1359,11 @@ mod tests {
 				moq_mux::container::Delay::default()
 					.with_min(delay)
 					.with_max(delay)
-					.subscription(moq_net::track::Subscription::default()),
+					.subscription(moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL])),
 			)
 			.await
 			.unwrap();
-		let format = || moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video);
+		let format = || moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
 		let track = moq_mux::container::Consumer::new(subscriber, format());
 		let task = tokio::spawn(playback(&media, delay).run(track, Buffered::new(0)));
 		// One keyframe group per 100 ms of media.

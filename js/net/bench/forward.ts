@@ -53,7 +53,7 @@ class FakeSession {
 }
 
 const announce = (stream: Announce.Producer, prefix: Path.Valid, cost: bigint, kind: "start" | "update") =>
-	stream.append({ prefix, captures: undefined, kind, route: WireRoute.normalize({ cost }) });
+	stream.append({ prefix, kind, route: WireRoute.normalize({ cost }) });
 
 console.log("touched,heads,routes,update_us");
 for (const touched of ["covering", "single"] as const) {
@@ -69,8 +69,8 @@ for (const touched of ["covering", "single"] as const) {
 			const table = await announcedView(origin);
 			if (session.streams.length !== headCount) throw new Error("expected one announce stream per head");
 
-			// Routes beneath the heads, spread across them, plus one above every head. The wire
-			// presents that covering route on each head's stream; it lands once, driven by the first.
+			// Routes beneath the heads, spread across them, plus one above every head. The session's
+			// grant reaches only the heads, so that covering route is filed at each of them.
 			for (let index = 0; index < routeCount; index++) {
 				const head = index % headCount;
 				announce(session.streams[head], Path.join(heads[head], Path.from(`r${index}`)), 1n, "start");
@@ -78,19 +78,21 @@ for (const touched of ["covering", "single"] as const) {
 			for (const stream of session.streams) announce(stream, Path.empty(), 1n, "start");
 			await flush();
 
-			const path = touched === "covering" ? Path.empty() : Path.join(heads[0], Path.from("r0"));
-			if (table.peek().size !== routeCount + 1) throw new Error(`expected ${routeCount + 1} routes`);
+			const paths = touched === "covering" ? heads : [Path.join(heads[0], Path.from("r0"))];
+			const expected = routeCount + headCount;
+			if (table.peek().size !== expected) throw new Error(`expected ${expected} routes`);
 
 			const start = performance.now();
 			for (let index = 0; index < updates; index++) {
 				const cost = BigInt(index + 2);
 				if (touched === "covering") {
-					for (const stream of session.streams) announce(stream, path, cost, "update");
+					for (const stream of session.streams) announce(stream, Path.empty(), cost, "update");
 				} else {
-					announce(session.streams[0], path, cost, "update");
+					announce(session.streams[0], paths[0], cost, "update");
 				}
 				await flush();
-				if (table.peek().get(path)?.cost !== cost) throw new Error("re-price did not land");
+				if (paths.some((path) => table.peek().get(path)?.cost !== cost))
+					throw new Error("re-price did not land");
 				checksum += table.peek().size;
 			}
 			const elapsed = performance.now() - start;
@@ -118,16 +120,14 @@ for (const watchers of [8, 128, 2048]) {
 			forwardAnnounced(session as unknown as Session, origin);
 			return session;
 		});
-		const held = Array.from({ length: watchers }, (_, index) =>
-			origin.announced(Path.Pattern.subtree(Path.from(`w${index}`))),
-		);
+		const held = Array.from({ length: watchers }, (_, index) => origin.announced(Path.from(`w${index}`)));
 		await flush();
 
 		const samples: number[] = [];
 		for (let round = 0; round < 6; round++) {
 			const start = performance.now();
 			for (let index = 0; index < 64; index++) {
-				const watch = origin.announced(Path.Pattern.subtree(Path.from(`touched/${index}`)));
+				const watch = origin.announced(Path.from(`touched/${index}`));
 				await flush();
 				watch.close();
 				await flush();

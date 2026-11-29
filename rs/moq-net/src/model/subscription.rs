@@ -1,4 +1,5 @@
 use std::{
+	collections::BTreeMap,
 	ops::{Bound, RangeBounds},
 	time::Duration,
 };
@@ -8,7 +9,7 @@ mod window;
 pub(super) use cover::{Cover, minus};
 pub(crate) use window::Accounted;
 pub(crate) use window::Resolved;
-pub(super) use window::{Containing, Found, Holdings, Join, Unheld, Unplaced, Window};
+pub(super) use window::{Budget, Containing, Found, Holdings, Join, Joining, Unheld, Unplaced, Window};
 
 /// Subscriber-side preferences for receiving a track.
 ///
@@ -19,15 +20,10 @@ pub(super) use window::{Containing, Found, Holdings, Join, Unheld, Unplaced, Win
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Subscription {
-	/// Delivery priority, higher first, defaulting to 0. Higher values preempt lower ones
-	/// when bandwidth is constrained.
-	pub priority: i8,
-	/// How far behind the live edge this subscriber plays; see [`Delay`].
-	pub delay: Delay,
 	/// The spans of the track to deliver; see [`Range`].
 	///
-	/// The default is one [`Range::default`], which starts at [`Start::Oldest`]: as far back
-	/// as [`Delay::max`] allows. An empty list asks for nothing.
+	/// The default is one range from [`Start::LATEST`]: the latest group, skipping each the
+	/// moment a newer one arrives. An empty list asks for nothing.
 	///
 	/// A request to the publisher, aggregated across every live subscriber as the union of
 	/// their ranges, and this subscriber's read filter: it reads only the groups its own
@@ -35,13 +31,6 @@ pub struct Subscription {
 	/// [`crate::track::Subscriber::with_range`] narrows the reads further. See [Local cursor
 	/// vs wire preference](crate::track::Subscriber#local-cursor-vs-wire-preference).
 	pub ranges: Vec<Range>,
-	/// Which pending group the publisher sends first; see [`Order`].
-	///
-	/// Aggregated across every live subscriber: any [`Order::Descending`] subscriber makes
-	/// the aggregate descending, so a relay fanning one upstream request out keeps its live
-	/// subscribers fresh. Each subscriber's own publisher (a relay's downstream session)
-	/// still serves it in its own order.
-	pub order: Order,
 	/// Whether this reader needs the source's live feed, not only its history: a wire
 	/// publisher owes its peer an answer naming the live edge, which only the upstream's own
 	/// answer gives. A session holding no upstream subscription for its copy subscribes again
@@ -52,16 +41,22 @@ pub struct Subscription {
 	/// copy. Only a range whose start is exactly that group's start uses
 	/// it. Aggregated only when every reader resumes: the lowest position then.
 	pub(crate) resume: Option<Position>,
+	/// The group each live join among [`Self::ranges`] was already placed at, by its index
+	/// there: a route switch asks a new copy for a join an earlier copy placed, which starts at
+	/// that group as a time start would and still goes stale past its `max`. Its lag places
+	/// nothing. moq-lite-07 carries one as a `Joined` start; older wires as a time start under
+	/// the one max age, which takes its `max` (see [`Self::start`] and [`Self::max_age`]).
+	pub(crate) placed: BTreeMap<u64, u64>,
 	/// Where a range ending at that group stops: before this frame, rather than through the
 	/// group's end. A route switch capping the copy it replaces where the new one resumes (see
 	/// [`Self::resume`]). Only a range whose end is exactly that group's start uses it.
 	/// Aggregated only when every reader caps: the highest position then. Only lite-07
 	/// carries it; an older wire ends at the group's end.
 	pub(crate) cap: Option<Position>,
-	/// The time starts a received copy's readers wait on, each with the widest budget one
-	/// waits under: the copy can't prove where the publisher would start them, so its session
-	/// asks its upstream with a range of its own from each. Only an aggregate holds any.
-	pub(crate) asks: Vec<(u64, Duration)>,
+	/// The time starts a received copy's readers wait on: the copy can't prove where the
+	/// publisher would start them, so its session asks its upstream with a range of its own
+	/// from each, sorted. Only an aggregate holds any.
+	pub(crate) asks: Vec<u64>,
 	/// The live joins a received copy's readers wait on: the copy can't prove where the
 	/// publisher would start them, so its session asks its upstream with a range of its own
 	/// for each that no unanswered range answers. Only an aggregate holds any.
@@ -69,107 +64,54 @@ pub struct Subscription {
 }
 
 /// A live join a received copy's readers wait on, by its [`Start::Live`] lag and its end, with
-/// the widest budget one waits under and the newest answer any of them saw before it began
-/// waiting: only an answer recorded after that is fresh for every one of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// the widest staleness budget one waits with and the newest answer any of them saw before it
+/// began waiting: only an answer recorded after that is fresh for every one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct JoinAsk {
-	pub min: Duration,
+	pub min: Option<Duration>,
 	pub end: Option<u64>,
+	/// The widest [`Start::Live`] `max` among the readers waiting, as a budget.
 	pub budget: Duration,
 	pub since: u64,
 }
 
-/// How late a subscriber may fall behind the live edge.
+impl JoinAsk {
+	/// The widest [`Start::Live`] `max` among the readers waiting.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn max(&self) -> Option<Duration> {
+		max_of(self.budget)
+	}
+}
+
+/// The widest staleness budget `ranges` give a group: none while a history range is asked
+/// for, and otherwise the largest live join's `max`.
+pub(super) fn widest<'a>(ranges: impl IntoIterator<Item = &'a Range>) -> Duration {
+	(ranges.into_iter())
+		.filter(|range| !range.is_empty())
+		.map(Range::budget)
+		.max()
+		.unwrap_or(Duration::ZERO)
+}
+
+/// A [`Start::Live`] `max` as a budget: `None` waits as long as anything could.
+pub(crate) fn budget(max: Option<Duration>) -> Duration {
+	max.unwrap_or(Duration::MAX)
+}
+
+/// A budget as a [`Start::Live`] `max`: `Duration::MAX` is no limit.
+pub(crate) fn max_of(budget: Duration) -> Option<Duration> {
+	Some(budget).filter(|budget| *budget != Duration::MAX)
+}
+
+/// Which of a subscription's groups comes first: the publisher sends its pending groups in
+/// this order, and `recv_group` hands out the groups it holds in it. Before moq-lite-07 the
+/// publisher sends newest first whatever this asks.
 ///
-/// The default is a zero maximum, which skips a superseded group at once. Where a subscriber
-/// starts is each range's [`Range::start`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Delay {
-	/// How long a superseded group stays worth delivering to this subscriber, or `None`
-	/// for as long as the publisher keeps it.
-	///
-	/// `Some(Duration::ZERO)` (the default) skips immediately: group 8 arriving means group
-	/// 7 is abandoned, timed or not. A larger budget tolerates that much reordering before
-	/// giving up. This never *adds* delay, since the bound is only reached once newer data
-	/// is already that far ahead. `None` is the publisher's
-	/// [`Info::max_age`](crate::track::Info::max_age) alone, what a reader reaching back
-	/// for history wants. Read in order, `None` waits at a missing group until it resolves;
-	/// see [`track::Ordered`](crate::track::Ordered) for where that can block.
-	///
-	/// This is the `Subscriber Max Age` on the wire, and it is stored here verbatim so
-	/// what was asked for stays readable. Encoded as milliseconds in a QUIC varint, so
-	/// a duration of `2^62` milliseconds or more cannot be put on the wire; `None` goes out
-	/// as the largest value every peer can read. Clamped to the publisher's
-	/// [`Info::max_age`](crate::track::Info::max_age), since waiting for a group longer
-	/// than it is kept around cannot produce it.
-	///
-	/// It caps every one of [`Subscription::ranges`]: a range names what may be delivered, and this
-	/// budget skips what inside it has gone stale.
-	///
-	/// # Where it is enforced
-	///
-	/// At both ends, and neither alone is enough. The publisher skips a group that has
-	/// aged out instead of putting it on the wire, which bounds a backlog before it
-	/// costs bandwidth. But what reaches the publisher is the aggregate across every
-	/// subscriber, resolved in favor of the most tolerant one, so that gate is only ever
-	/// as tight as the most patient viewer. The subscriber applies the same budget again
-	/// as it reads, where its own is the only one in play.
-	///
-	/// This bounds a *subscription*.
-	/// [`track::Consumer::fetch_group`](crate::track::Consumer::fetch_group) is exempt:
-	/// it names one old group explicitly, so there is no live edge to be late against.
-	///
-	/// # How delay is measured
-	///
-	/// By two clocks, and a group is stale once either reaches the budget. Both start at
-	/// its immediate servable successor, so the newest group is stale only once it finished
-	/// whole and the wall clock passed its arrival plus its span by the budget: the last group
-	/// of a paused or finished track ages out too.
-	///
-	/// In presentation time, a group is measured by its *reach*, where its successor
-	/// begins, against the newest frame of the latest group: it cannot present past its
-	/// successor, so once everything it could still hold falls outside the budget it is
-	/// provably useless. The candidate needs no timestamp of its own, so an empty or
-	/// stalled group is bounded by its stamped successor the same way.
-	///
-	/// In wall-clock time, a group is measured by how long ago its successor arrived at
-	/// this hop. That bounds what media time can't: a peer whose timestamps stop
-	/// advancing, a successor that never presents a frame, and an untimed track
-	/// (pre-Lite05 moq-lite, or moq-transport without TIMESCALE), which is judged by the
-	/// wall clock alone. A read waiting in a superseded group wakes at that deadline only
-	/// when something collects the track's cache pool: an origin's driver does, and a
-	/// standalone track needs [`Pool::poll`](crate::cache::Pool::poll) called, as its idle
-	/// expiry already does. Otherwise it is judged only when something else wakes the read.
-	pub max: Option<Duration>,
-}
-
-impl Default for Delay {
-	fn default() -> Self {
-		Self {
-			max: Some(Duration::ZERO),
-		}
-	}
-}
-
-impl Delay {
-	/// Set [`Self::max`], returning `self` for chaining.
-	pub fn with_max(mut self, max: impl Into<Option<Duration>>) -> Self {
-		self.max = max.into();
-		self
-	}
-
-	/// [`Self::max`] as a budget: `None` waits as long as anything could.
-	pub(crate) fn budget(&self) -> Duration {
-		self.max.unwrap_or(Duration::MAX)
-	}
-}
-
-/// Which of a subscription's pending groups the publisher sends first.
-///
-/// A transmission order only: it never decides *whether* a group is delivered, which is
-/// [`Delay::max`]'s job. An ascending subscriber that wants a backlog
-/// therefore needs a budget that covers it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// An order only: it never decides *whether* a group is delivered. A history
+/// range ([`Start::Time`] or [`Start::Oldest`]) delivers every group it covers, and a
+/// [`Start::Live`] range skips what its `max` judges stale, so an ascending subscriber that
+/// wants a backlog drains it from a history range or a `max` that covers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Order {
 	/// Oldest first, draining a backlog in key order.
 	Ascending,
@@ -185,25 +127,84 @@ pub enum Order {
 /// since a group is the unit of decodability, and an end includes its group. A range from
 /// [`Start::Time`] 2 through 6 delivers every group from the one containing time 2 through the
 /// one containing time 6. An end before a time start is empty.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// Only a group reached through a [`Start::Live`] range alone can go stale. A group several
+/// ranges cover takes the largest `max` among them, and never goes stale while any history
+/// range covers it.
+///
+/// Each range carries its own [`Self::priority`] and [`Self::order`], so one subscription can
+/// follow the live edge urgently while it backfills history at a lower priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Range {
 	/// Where delivery starts; see [`Start`].
 	pub start: Start,
 	/// Where delivery stops, including the group containing this time, or `None` to keep
 	/// following the live edge.
 	pub end: Option<u64>,
+	/// How urgently this range's groups go out, higher first, defaulting to 0. Higher values
+	/// preempt lower ones when bandwidth is constrained. A group several ranges cover goes out
+	/// at the highest priority among the ranges still wanting it.
+	pub priority: i8,
+	/// Which of this range's pending groups the publisher sends first, and the order
+	/// `recv_group` hands them out in; see [`Order`]. Among ranges of one priority, any
+	/// [`Order::Descending`] one wins, so a live range sheds the backlog first.
+	pub order: Order,
+}
+
+/// A range's priority and group order: how urgently, and in what order, its groups go out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Policy {
+	/// Higher goes out first; 0 is the midpoint.
+	pub priority: i8,
+	/// Which pending group goes out first.
+	pub order: Order,
+}
+
+impl Policy {
+	/// What `policies` ask as a whole, as a wire without a policy per range carries it: the
+	/// highest priority, newest first if any at that priority is. The default without any.
+	pub(crate) fn top(policies: impl IntoIterator<Item = Self>) -> Self {
+		policies
+			.into_iter()
+			.reduce(|top, policy| match top.covers(&policy) {
+				true => top,
+				false => policy,
+			})
+			.unwrap_or_default()
+	}
+
+	/// What `ranges` ask as a whole; see [`Self::top`].
+	pub(crate) fn of<'a>(ranges: impl IntoIterator<Item = &'a Range>) -> Self {
+		Self::top(ranges.into_iter().map(Range::policy))
+	}
+
+	/// Whether a group sent at this policy already serves one asked at `other`, so a range at
+	/// `other` that this one's ranges cover adds nothing: a higher priority, or the same one in
+	/// the same order or newest first, which wins a tie.
+	pub(crate) fn covers(&self, other: &Self) -> bool {
+		self.priority > other.priority
+			|| (self.priority == other.priority && (self.order == other.order || self.order == Order::Descending))
+	}
+
+	/// A key sorting every policy after each one that [covers](Self::covers) it.
+	pub(crate) fn rank(&self) -> (std::cmp::Reverse<i8>, std::cmp::Reverse<Order>) {
+		(std::cmp::Reverse(self.priority), std::cmp::Reverse(self.order))
+	}
 }
 
 /// Where a [`Range`] starts.
 ///
 /// This is the `Start` Anchor on the moq-lite wire.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Start {
-	/// The oldest group still worth delivering: as far back as [`Delay::max`] allows, and
-	/// the publisher still holds.
-	#[default]
+	/// The oldest group the publisher still holds: a floor for history, whose groups are
+	/// delivered in full, bounded only by how long the publisher keeps them
+	/// ([`Info::max_age`](crate::track::Info::max_age)).
 	Oldest,
-	/// The group containing this time: the newest one starting at or before it.
+	/// The group containing this time: the newest one starting at or before it, unless that group
+	/// ended whole at or before the time ([`group::Producer::finish_at`](crate::group::Producer::finish_at)).
+	/// A time past a whole group's span lies in a pause no group contains, so the range starts at
+	/// the next group. A floor for history, like [`Self::Oldest`]: its groups never go stale.
 	///
 	/// A time resolves at the hop that serves it, from the starts of the groups it holds. When
 	/// none does, a hop whose [`Requests`](crate::track::Requests) handler serves its history
@@ -214,30 +215,159 @@ pub enum Start {
 	/// A relay's copy that can't tell which group contains a time asks its upstream and waits
 	/// for the answer.
 	Time(u64),
-	/// A live join this far behind the live edge: the group containing the live edge minus
-	/// this lag, so a player's buffer arrives full instead of filling in real time, and zero
-	/// starts at the latest group.
-	///
-	/// The hop serving it measures the live edge in media time, from the newest frame it holds,
-	/// rounded up to whole ticks, and on a scale-less track by arrival on its own clock. It
-	/// resolves that time as a [`Self::Time`] start, so a publisher looks it up in its history,
-	/// and [`Delay::max`] still skips what has gone stale. A relay's copy forwards each join to
-	/// its upstream as its own range and starts it where that range's answer does. A range
-	/// resolves once, so a live edge that moves later moves nothing already started.
+	/// A live join `min` behind the live edge, whose groups go stale `max` behind it.
 	///
 	/// Carried in whole milliseconds, rounded up. moq-lite before 07 and moq-transport cannot
-	/// carry it, so it goes out as [`Self::Oldest`] there.
-	Live(Duration),
+	/// carry it, so it goes out as [`Self::Oldest`] there, under the subscription-wide max age
+	/// those wires carry instead.
+	Live {
+		/// How far behind the live edge to join: the group containing the live edge minus this
+		/// lag, so a player's buffer arrives full instead of filling in real time, and zero
+		/// starts at the latest group. `None` sets no lag limit: the join reaches back past
+		/// every group, taking each one `max` still allows.
+		///
+		/// The hop serving it measures the live edge in media time, from the newest frame it
+		/// holds, rounded up to whole ticks, and on a scale-less track by arrival on its own
+		/// clock. It resolves that time as a [`Self::Time`] start would, so a publisher looks it
+		/// up in its history, then starts past any group there that `max` already expired. A relay's copy forwards each join to its
+		/// upstream as its own range and starts it where that range's answer does. A range
+		/// resolves once, so a live edge that moves later moves nothing already started.
+		min: Option<Duration>,
+		/// How long a superseded group stays worth delivering, measured from the live edge, or
+		/// `None` for as long as the publisher keeps it.
+		///
+		/// `Some(Duration::ZERO)` skips immediately: group 8 arriving means group 7 is
+		/// abandoned, timed or not. A larger budget tolerates that much reordering before
+		/// giving up. This never *adds* delay, since the bound is only reached once newer data
+		/// is already that far ahead. Read in order, `None` waits at a missing group until it
+		/// resolves; see [`track::Ordered`](crate::track::Ordered) for where that can block.
+		/// A `max` below `min` skips the join's own oldest groups.
+		///
+		/// Changing only `max` on a range already live, with
+		/// [`Subscriber::update`](crate::track::Subscriber::update), keeps where it joined,
+		/// both here and upstream. Encoded as milliseconds in a QUIC varint, so a duration of
+		/// `2^62` milliseconds or more goes out as no limit. Clamped to the publisher's
+		/// [`Info::max_age`](crate::track::Info::max_age), since waiting for a group longer
+		/// than it is kept around cannot produce it.
+		///
+		/// # Where it is enforced
+		///
+		/// At both ends, and neither alone is enough. The publisher skips a group that has
+		/// aged out instead of putting it on the wire, which bounds a backlog before it
+		/// costs bandwidth. But what reaches the publisher is the aggregate across every
+		/// subscriber, resolved in favor of the most tolerant one, so that gate is only ever
+		/// as tight as the most patient viewer. The subscriber applies its own budget again
+		/// as it reads, where only its own ranges are in play.
+		///
+		/// This bounds a *subscription*.
+		/// [`track::Consumer::fetch_group`](crate::track::Consumer::fetch_group) is exempt:
+		/// it names one old group explicitly, so there is no live edge to be late against.
+		///
+		/// # How staleness is measured
+		///
+		/// By two clocks, and a group is stale once either reaches the budget. Both start at
+		/// its immediate servable successor, so the newest group is stale only once it finished
+		/// whole and the wall clock passed its arrival plus its span by the budget: the last group
+		/// of a paused or finished track ages out too.
+		///
+		/// In presentation time, a group is measured by its *reach*, where its successor
+		/// begins, against the newest frame of the latest group: it cannot present past its
+		/// successor, so once everything it could still hold falls outside the budget it is
+		/// provably useless. The candidate needs no timestamp of its own, so an empty or
+		/// stalled group is bounded by its stamped successor the same way.
+		///
+		/// In wall-clock time, a group is measured by how long ago its successor arrived at
+		/// this hop. That bounds what media time can't: a peer whose timestamps stop
+		/// advancing, a successor that never presents a frame, and an untimed track
+		/// (pre-Lite05 moq-lite, or moq-transport without TIMESCALE), which is judged by the
+		/// wall clock alone. A read waiting in a superseded group wakes at that deadline only
+		/// when something collects the track's cache pool: an origin's driver does, and a
+		/// standalone track needs [`Pool::poll`](crate::cache::Pool::poll) called, as its idle
+		/// expiry already does. Otherwise it is judged only when something else wakes the read.
+		max: Option<Duration>,
+	},
 }
 
-/// Every group from where the start places it, following the live edge.
+impl Start {
+	/// The latest group, skipping each the moment a newer one arrives: a live viewer holding
+	/// no buffer.
+	pub const LATEST: Self = Self::Live {
+		min: Some(Duration::ZERO),
+		max: Some(Duration::ZERO),
+	};
+
+	/// A live join with no lag limit, so it takes every group still within `max` of the live
+	/// edge: what a wire before lite-07 asks with its one `Subscriber Max Age` and no start.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) const fn within(max: Duration) -> Self {
+		Self::Live {
+			min: None,
+			max: Some(max),
+		}
+	}
+}
+
+/// Every group from where the start places it, following the live edge, at priority 0 newest
+/// first.
 impl From<Start> for Range {
 	fn from(start: Start) -> Self {
-		Self { start, end: None }
+		Self {
+			start,
+			end: None,
+			priority: 0,
+			order: Order::Descending,
+		}
+	}
+}
+
+/// What [`Subscription::default`] asks: the latest group, skipping each the moment a newer one
+/// arrives, at priority 0 newest first.
+impl Default for Range {
+	fn default() -> Self {
+		Self::from(Start::LATEST)
 	}
 }
 
 impl Range {
+	/// Set the delivery priority, returning `self` for chaining.
+	pub fn with_priority(mut self, priority: i8) -> Self {
+		self.priority = priority;
+		self
+	}
+
+	/// Set which pending group the publisher sends first, returning `self` for chaining.
+	pub fn with_order(mut self, order: Order) -> Self {
+		self.order = order;
+		self
+	}
+
+	/// This range's priority and order.
+	pub(crate) fn policy(&self) -> Policy {
+		Policy {
+			priority: self.priority,
+			order: self.order,
+		}
+	}
+
+	/// This range at `policy`'s priority and order.
+	pub(crate) fn with_policy(self, policy: Policy) -> Self {
+		Self {
+			priority: policy.priority,
+			order: policy.order,
+			..self
+		}
+	}
+
+	/// Whether `other` names the same span whatever its policy and live join's `max`: the
+	/// change a reader retunes in place, keeping where the range started.
+	pub(crate) fn retunes(&self, other: &Self) -> bool {
+		let start = match (self.start, other.start) {
+			(Start::Live { min, .. }, Start::Live { min: other, .. }) => min == other,
+			(start, other) => start == other,
+		};
+		start && self.end == other.end
+	}
+
 	/// Whether this range certainly delivers nothing, wherever the latest group lands.
 	pub(crate) fn is_empty(&self) -> bool {
 		matches!((self.start, self.end), (Start::Time(start), Some(end)) if end < start)
@@ -247,12 +377,30 @@ impl Range {
 	pub(crate) fn time(&self) -> Option<u64> {
 		match self.start {
 			Start::Time(time) => Some(time),
-			Start::Oldest | Start::Live(_) => None,
+			Start::Oldest | Start::Live { .. } => None,
+		}
+	}
+
+	/// The staleness budget of the groups this range covers: its `max` for a live join, and
+	/// none for history.
+	pub(crate) fn budget(&self) -> Duration {
+		match self.start {
+			Start::Live { max, .. } => budget(max),
+			Start::Oldest | Start::Time(_) => Duration::MAX,
+		}
+	}
+
+	/// This range as a live join of the same lag and end, which a change of `max` alone
+	/// keeps: the key a join is placed and answered under.
+	pub(crate) fn join(&self) -> Option<(Option<Duration>, Option<u64>)> {
+		match self.start {
+			Start::Live { min, .. } => Some((min, self.end)),
+			Start::Oldest | Start::Time(_) => None,
 		}
 	}
 
 	/// Whether this range follows the live edge from no time: a live join, or one reaching
-	/// back from the oldest group its budget keeps, with no end.
+	/// back from the oldest group, with no end.
 	pub(crate) fn is_open(&self) -> bool {
 		self.time().is_none() && self.end.is_none()
 	}
@@ -262,7 +410,23 @@ impl Range {
 	pub(crate) const EMPTY: Self = Self {
 		start: Start::Time(1),
 		end: Some(0),
+		priority: 0,
+		order: Order::Descending,
 	};
+
+	/// Every group the publisher holds, following the live edge, at priority 0 newest first.
+	pub const ALL: Self = Self {
+		start: Start::Oldest,
+		end: None,
+		priority: 0,
+		order: Order::Descending,
+	};
+
+	/// Whether this range asks for every group the publisher holds, whatever its policy.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn is_all(&self) -> bool {
+		self.start == Start::Oldest && self.end.is_none()
+	}
 
 	/// The range from group `start` up to the exclusive group `end`, or onward for `None`:
 	/// what a legacy wire's bounds become. `None` when it holds nothing, which an exclusive
@@ -274,7 +438,11 @@ impl Range {
 			None => None,
 		};
 		let start = start.map_or(Start::Oldest, Start::Time);
-		let range = Self { start, end };
+		let range = Self {
+			start,
+			end,
+			..Self::ALL
+		};
 		(!range.is_empty()).then_some(range)
 	}
 }
@@ -288,16 +456,60 @@ pub(crate) fn live_millis(min: Duration) -> u64 {
 /// The union of `ranges` in a canonical order, without empty or redundant ranges: the
 /// reference for the track's incremental union.
 ///
+/// Ranges of one [`Policy`] merge as [`spans`] does. Across policies a range folds only into
+/// what ranges at policies [covering](Policy::covers) its own already ask, since folding it
+/// anywhere else would lose its priority or order: it is dropped once those cover its span.
+#[cfg(test)]
+pub(super) fn union(ranges: impl IntoIterator<Item = Range>) -> Vec<Range> {
+	let mut classes = BTreeMap::<_, (Policy, Vec<Range>)>::new();
+	for range in ranges {
+		let policy = range.policy();
+		classes
+			.entry(policy.rank())
+			.or_insert((policy, Vec::new()))
+			.1
+			.push(range);
+	}
+	// Every policy before one in this order covers it.
+	let mut above: Vec<Range> = Vec::new();
+	let mut union = Vec::new();
+	for (policy, class) in classes.into_values() {
+		let merged = spans(class);
+		let covered = spans(above.iter().copied());
+		for range in &merged {
+			if spans(above.iter().copied().chain([*range])) != covered {
+				union.push(range.with_policy(policy));
+			}
+		}
+		above.extend(merged);
+	}
+	union.sort_unstable();
+	union
+}
+
+/// The union of `ranges`' spans whatever their policies, each at the default one.
+///
 /// Time spans merge where they overlap or touch, as the group starts they cover. The rest
 /// can't be placed without the live edge, so only an open range drops what it certainly
 /// covers: the open time span drops ranges starting inside it, and a range from the oldest
 /// group following the live edge covers everything. A live join reaches no further back than
-/// its lag, so it covers nothing else.
+/// its lag, so it covers nothing else, and live joins of the same lag and end are one range
+/// under the largest `max` among them: where a join lands doesn't depend on it.
 #[cfg(test)]
-pub(super) fn union(ranges: impl IntoIterator<Item = Range>) -> Vec<Range> {
-	let ranges: Vec<Range> = ranges.into_iter().filter(|range| !range.is_empty()).collect();
-	if ranges.contains(&Range::default()) {
-		return vec![Range::default()];
+fn spans(ranges: impl IntoIterator<Item = Range>) -> Vec<Range> {
+	let ranges: Vec<Range> = (ranges.into_iter())
+		.filter(|range| !range.is_empty())
+		.map(|range| range.with_policy(Policy::default()))
+		.collect();
+	if ranges.contains(&Range::ALL) {
+		return vec![Range::ALL];
+	}
+	let mut joins = std::collections::BTreeMap::<(Option<Duration>, Option<u64>), Duration>::new();
+	for range in &ranges {
+		if let Some(join) = range.join() {
+			let widest = joins.entry(join).or_default();
+			*widest = (*widest).max(range.budget());
+		}
 	}
 
 	// An end at the last start covers every group, as an open one does.
@@ -321,10 +533,24 @@ pub(super) fn union(ranges: impl IntoIterator<Item = Range>) -> Vec<Range> {
 		.map(|(start, end)| Range {
 			start: Start::Time(start),
 			end: end.map(|end| end - 1),
+			..Range::ALL
 		})
 		.collect();
-	// A range with no time start can't be placed against the time spans.
-	union.extend(ranges.iter().filter(|range| range.time().is_none()));
+	// A range with no time start can't be placed against the time spans. One from the oldest
+	// group takes in every one from there ending before it.
+	union.extend(
+		(ranges.iter())
+			.filter(|range| range.start == Start::Oldest)
+			.max_by_key(|range| range.end),
+	);
+	union.extend(joins.into_iter().map(|((min, end), budget)| Range {
+		start: Start::Live {
+			min,
+			max: max_of(budget),
+		},
+		end,
+		..Range::ALL
+	}));
 	union.sort_unstable();
 	union.dedup();
 	union
@@ -333,12 +559,10 @@ pub(super) fn union(ranges: impl IntoIterator<Item = Range>) -> Vec<Range> {
 impl Default for Subscription {
 	fn default() -> Self {
 		Self {
-			priority: 0,
-			delay: Delay::default(),
 			ranges: vec![Range::default()],
-			order: Order::Descending,
 			feed: false,
 			resume: None,
+			placed: BTreeMap::new(),
 			cap: None,
 			asks: Vec::new(),
 			joins: Vec::new(),
@@ -347,32 +571,35 @@ impl Default for Subscription {
 }
 
 impl Subscription {
-	/// Set the delivery priority, returning `self` for chaining.
-	pub fn with_priority(mut self, priority: i8) -> Self {
-		self.priority = priority;
-		self
+	/// The one `Subscriber Max Age` a wire before lite-07 carries for this subscription: no
+	/// limit while a history range is asked for, and otherwise the largest live join's `max`.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn max_age(&self) -> Option<Duration> {
+		max_of(self.widest())
 	}
 
-	/// Set the [`Delay`], returning `self` for chaining.
-	pub fn with_delay(mut self, delay: Delay) -> Self {
-		self.delay = delay;
-		self
+	/// The widest staleness budget any range gives a group: none while a history range is
+	/// asked for, and otherwise the largest live join's `max`.
+	pub(crate) fn widest(&self) -> Duration {
+		widest(&self.ranges)
 	}
 
-	/// [`Delay::max`] as a budget: `None` waits as long as anything could.
-	pub(crate) fn budget(&self) -> Duration {
-		self.delay.budget()
+	/// The narrowest staleness budget any live join asks, `Duration::MAX` when none does.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn narrowest(&self) -> Duration {
+		(self.ranges.iter())
+			.filter_map(|range| match range.start {
+				Start::Live { max, .. } => Some(budget(max)),
+				Start::Oldest | Start::Time(_) => None,
+			})
+			.min()
+			.unwrap_or(Duration::MAX)
 	}
 
 	/// Replace [`Self::ranges`], returning `self` for chaining.
 	pub fn with_ranges(mut self, ranges: impl IntoIterator<Item = Range>) -> Self {
 		self.ranges = ranges.into_iter().collect();
-		self
-	}
-
-	/// Set which pending group the publisher sends first, returning `self` for chaining.
-	pub fn with_order(mut self, order: Order) -> Self {
-		self.order = order;
+		self.placed.clear();
 		self
 	}
 
@@ -383,11 +610,23 @@ impl Subscription {
 	#[cfg(any(feature = "async", test))]
 	pub(crate) fn start(&self) -> Option<u64> {
 		let mut floor: Option<u64> = None;
-		for range in self.ranges.iter().filter(|range| !range.is_empty()) {
-			let start = range.time()?;
+		for (range, time) in self.times() {
+			if range.is_empty() {
+				continue;
+			}
+			let start = time?;
 			floor = Some(floor.map_or(start, |floor| floor.min(start)));
 		}
 		floor
+	}
+
+	/// Each range with the time it starts from: its own, or the group a live join was
+	/// [placed](Self::placed) at.
+	#[cfg(any(feature = "async", test))]
+	pub(crate) fn times(&self) -> impl Iterator<Item = (&Range, Option<u64>)> + '_ {
+		(0..)
+			.zip(&self.ranges)
+			.map(|(index, range)| (range, self.placed.get(&index).copied().or_else(|| range.time())))
 	}
 
 	/// The exclusive end past every range, or `None` when one is open. An empty list, or one
@@ -419,9 +658,40 @@ impl Subscription {
 		self.with_span(start, end.into())
 	}
 
+	/// The one span keeps the policy the ranges ask as a whole, as a wire carrying one span
+	/// carries one policy.
 	#[cfg(any(feature = "async", test))]
 	fn with_span(self, start: Option<u64>, end: Option<u64>) -> Self {
-		self.with_ranges(Range::span(start, end))
+		let policy = self.policy();
+		self.with_ranges(Range::span(start, end).map(|range| range.with_policy(policy)))
+	}
+
+	/// These preferences with every range sent in `order`: what a wire carrying one order
+	/// per subscription asks.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn ordered(mut self, order: Order) -> Self {
+		for range in &mut self.ranges {
+			range.order = order;
+		}
+		self
+	}
+
+	/// These preferences with every range sent at `priority`: what a wire carrying one
+	/// priority per subscription asks.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn prioritized(mut self, priority: i8) -> Self {
+		for range in &mut self.ranges {
+			range.priority = priority;
+		}
+		self
+	}
+
+	/// The priority and order these ranges ask as a whole: see [`Policy::top`]. What a wire
+	/// carrying one policy per subscription carries, and the order a reader hands its groups
+	/// out in.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn policy(&self) -> Policy {
+		Policy::of(&self.ranges)
 	}
 }
 
@@ -456,7 +726,33 @@ impl Range {
 			(Some(requested), Some(Some(last))) => Some(requested.min(last)),
 			(_, Some(Some(last))) => Some(last),
 		};
-		Self { start, end }
+		Self { start, end, ..*self }
+	}
+}
+
+impl Range {
+	/// This range as a copy asked from `floor` through the exclusive `end` asks for it, and the
+	/// group it is [placed](Subscription::placed) at: as [`Self::clamped`] places it, except a
+	/// live join with a `max`, which stays itself, placed at the group [`Self::clamped`] starts
+	/// it at. As a time start it would read as history, whose groups never go stale.
+	pub(super) fn asked(
+		&self,
+		floor: Option<u64>,
+		end: Option<u64>,
+		resolved: Option<Resolved>,
+	) -> (Self, Option<u64>) {
+		let clamped = self.clamped(floor, end, resolved);
+		match (self.start, clamped.start) {
+			(Start::Live { max: Some(_), .. }, Start::Time(group)) if !clamped.is_empty() => (
+				Self {
+					start: self.start,
+					end: clamped.end,
+					..*self
+				},
+				Some(group),
+			),
+			_ => (clamped, None),
+		}
 	}
 }
 
@@ -483,8 +779,30 @@ impl Range {
 #[cfg(test)]
 impl Subscription {
 	/// These preferences reading only the groups starting in `range`.
+	///
+	/// The one range keeps the policy the ranges ask as a whole.
 	pub(crate) fn with_range(self, range: impl RangeBounds<u64>) -> Self {
-		self.with_ranges([Range::groups(range)])
+		let policy = self.policy();
+		self.with_ranges([Range::groups(range).with_policy(policy)])
+	}
+
+	/// These preferences under a staleness budget the way a subscription-wide max age used to
+	/// apply one: [`Start::LATEST`] and [`Start::Oldest`] take every group still within `max`
+	/// (see [`Start::within`]), or every group for `None`; another live join keeps its lag
+	/// and takes `max`; a time start is history either way.
+	pub(crate) fn with_max(mut self, max: impl Into<Option<Duration>>) -> Self {
+		let max = max.into();
+		for range in &mut self.ranges {
+			range.start = match range.start {
+				Start::Oldest | Start::LATEST => match max {
+					Some(max) => Start::within(max),
+					None => Start::Oldest,
+				},
+				Start::Live { min, .. } => Start::Live { min, max },
+				Start::Time(time) => Start::Time(time),
+			};
+		}
+		self
 	}
 }
 
@@ -494,26 +812,33 @@ impl Subscription {
 #[derive(Default)]
 pub(super) struct Combined {
 	sub: Option<Subscription>,
+	/// The placed joins folded in, by the group each was placed at, its end, and its policy,
+	/// with the widest budget asked of each.
+	placed: BTreeMap<(u64, Option<u64>, Policy), Duration>,
 }
 
 #[cfg(test)]
 impl Combined {
 	/// Fold in one subscriber's preferences.
 	pub(super) fn add(&mut self, sub: &Subscription) {
+		let mut unplaced = Vec::new();
+		for (index, range) in (0..).zip(&sub.ranges) {
+			match sub.placed.get(&index) {
+				Some(group) => {
+					let budget = self.placed.entry((*group, range.end, range.policy())).or_default();
+					*budget = (*budget).max(range.budget());
+				}
+				None => unplaced.push(*range),
+			}
+		}
 		let Some(combined) = &mut self.sub else {
-			self.sub = Some(sub.clone());
+			self.sub = Some(Subscription {
+				placed: BTreeMap::new(),
+				..sub.clone().with_ranges(unplaced)
+			});
 			return;
 		};
-		combined.priority = combined.priority.max(sub.priority);
-		combined.delay.max = match (combined.delay.max, sub.delay.max) {
-			(Some(a), Some(b)) => Some(a.max(b)),
-			_ => None,
-		};
-		combined.ranges.extend_from_slice(&sub.ranges);
-		// Key-first prioritization is enabled only when every subscriber wants it.
-		if let Order::Descending = sub.order {
-			combined.order = Order::Descending;
-		}
+		combined.ranges.extend(unplaced);
 		combined.feed |= sub.feed;
 		combined.resume = combined.resume.zip(sub.resume).map(|(a, b)| a.min(b));
 		combined.cap = combined.cap.zip(sub.cap).map(|(a, b)| a.max(b));
@@ -523,6 +848,21 @@ impl Combined {
 	pub(super) fn finish(self) -> Option<Subscription> {
 		let mut combined = self.sub?;
 		combined.ranges = union(std::mem::take(&mut combined.ranges));
+		// Each placed join after the union, its lag placing nothing.
+		for ((group, end, policy), budget) in self.placed {
+			combined.placed.insert(combined.ranges.len() as u64, group);
+			combined.ranges.push(
+				Range {
+					start: Start::Live {
+						min: Some(Duration::ZERO),
+						max: max_of(budget),
+					},
+					end,
+					..Range::ALL
+				}
+				.with_policy(policy),
+			);
+		}
 		Some(combined)
 	}
 }
@@ -612,6 +952,7 @@ mod tests {
 		Range {
 			start: Start::Time(start),
 			end: end.into().map(|end| end - 1),
+			..Default::default()
 		}
 	}
 
@@ -619,6 +960,7 @@ mod tests {
 		Range {
 			start: start.into().map_or(Start::Oldest, Start::Time),
 			end: end.into(),
+			..Default::default()
 		}
 	}
 
@@ -626,8 +968,12 @@ mod tests {
 		combine(subscriptions).unwrap().ranges
 	}
 
+	fn join(min: Duration, max: Option<Duration>) -> Range {
+		Range::from(Start::Live { min: Some(min), max })
+	}
+
 	fn joining(min: Duration) -> Subscription {
-		Subscription::default().with_ranges([Range::from(Start::Live(min))])
+		Subscription::default().with_ranges([join(min, Some(Duration::ZERO))])
 	}
 
 	/// A legacy span becomes inclusive times: an exclusive end of 0 holds nothing, whatever
@@ -637,7 +983,7 @@ mod tests {
 		assert_eq!(Range::span(Some(2), Some(6)), Some(range(2, 5)));
 		assert_eq!(Range::span(None, Some(6)), Some(range(None, 5)));
 		assert_eq!(Range::span(Some(2), None), Some(range(2, None)));
-		assert_eq!(Range::span(None, None), Some(Range::default()));
+		assert_eq!(Range::span(None, None), Some(Range::ALL));
 		assert_eq!(Range::span(Some(0), Some(0)), None);
 		assert_eq!(Range::span(None, Some(0)), None);
 		assert_eq!(Range::span(Some(5), Some(5)), None);
@@ -670,7 +1016,7 @@ mod tests {
 		let sub = Subscription::default().with_ranges([groups(0, None)]);
 		assert_eq!((sub.start(), sub.end()), (Some(0), None));
 
-		let sub = Subscription::default().with_ranges([groups(2, 4), Range::default()]);
+		let sub = Subscription::default().with_ranges([groups(2, 4), Range::ALL]);
 		assert_eq!((sub.start(), sub.end()), (None, None));
 
 		// Nothing asked for is the empty range.
@@ -679,12 +1025,17 @@ mod tests {
 
 		let sub = Subscription::default().with_start(5).with_end(10);
 		assert_eq!((sub.start(), sub.end()), (Some(5), Some(10)));
-		assert_eq!(sub.with_start(None).with_end(None), Subscription::default());
+		// No start and no end is every group, which a wire without ranges can't tell from no
+		// start at all.
+		assert_eq!(
+			sub.with_start(None).with_end(None),
+			Subscription::default().with_ranges([Range::ALL])
+		);
 	}
 
 	/// The aggregate is the union: overlapping and adjacent time ranges merge, an open range
-	/// absorbs what starts inside it, and a range with no start absorbs everything only while
-	/// it reaches back as far as the budget allows.
+	/// absorbs what starts inside it, a range from the oldest group absorbs everything, and
+	/// live joins of one lag and end merge under their widest `max`.
 	#[test]
 	fn combined_ranges_are_the_union() {
 		let sub = |ranges: &[Range]| Subscription::default().with_ranges(ranges.iter().copied());
@@ -707,10 +1058,7 @@ mod tests {
 			ranges(&[sub(&[groups(2, 5), groups(9, None)]), sub(&[groups(4, None)])]),
 			vec![groups(2, None)]
 		);
-		assert_eq!(
-			ranges(&[sub(&[groups(2, 5)]), Subscription::default()]),
-			vec![Range::default()]
-		);
+		assert_eq!(ranges(&[sub(&[groups(2, 5)]), sub(&[Range::ALL])]), vec![Range::ALL]);
 
 		// A live join reaches back only by its lag, so the history beside it stays asked, and
 		// each lag is a range of its own.
@@ -720,14 +1068,45 @@ mod tests {
 			ranges(&[sub(&[groups(2, 5)]), joining(two), joining(five), joining(two)]),
 			vec![
 				groups(2, 5),
-				Range::from(Start::Live(two)),
-				Range::from(Start::Live(five))
+				join(two, Some(Duration::ZERO)),
+				join(five, Some(Duration::ZERO))
 			]
 		);
 		// Unless another reader starts at the oldest group.
 		assert_eq!(
-			ranges(&[sub(&[groups(2, 5)]), joining(two), Subscription::default()]),
-			vec![Range::default()]
+			ranges(&[sub(&[groups(2, 5)]), joining(two), sub(&[Range::ALL])]),
+			vec![Range::ALL]
+		);
+
+		// Joins of one lag land on the same group whatever their `max`, so they merge under
+		// the widest, and no limit is the widest of all.
+		assert_eq!(
+			ranges(&[sub(&[join(two, Some(five))]), joining(two)]),
+			vec![join(two, Some(five))]
+		);
+		assert_eq!(
+			ranges(&[sub(&[join(two, Some(five))]), sub(&[join(two, None)])]),
+			vec![join(two, None)]
+		);
+		// A join's end keeps it apart from an open one of the same lag.
+		let ended = Range {
+			end: Some(9),
+			..join(two, Some(five))
+		};
+		assert_eq!(
+			ranges(&[sub(&[ended]), joining(two)]),
+			vec![join(two, Some(Duration::ZERO)), ended]
+		);
+
+		// A range from the oldest group with an end takes in every one ending before it.
+		let oldest = |end| Range {
+			start: Start::Oldest,
+			end: Some(end),
+			..Default::default()
+		};
+		assert_eq!(
+			ranges(&[sub(&[oldest(5)]), sub(&[oldest(3)]), sub(&[oldest(5)])]),
+			vec![oldest(5)]
 		);
 
 		// Empty ranges ask for nothing.
@@ -735,10 +1114,62 @@ mod tests {
 		assert_eq!(ranges(&[sub(&[]), sub(&[groups(1, 2)])]), vec![groups(1, 2)]);
 	}
 
+	/// A copy asked from a floor gets a resolved live join with a `max` as a live join taking
+	/// every group within it, so its groups still go stale there; one with no `max`, and
+	/// history, are asked from where they resolved.
+	#[test]
+	fn a_resolved_live_join_is_asked_placed_with_its_max() {
+		let max = Duration::from_secs(2);
+		let join = |max, end| Range {
+			start: Start::Live {
+				min: Some(Duration::from_millis(2)),
+				max,
+			},
+			end,
+			..Default::default()
+		};
+		let at = |start, end| {
+			Some(Resolved {
+				start,
+				end,
+				floored: true,
+			})
+		};
+		// Placed at the floor it is raised to, still the join it was.
+		assert_eq!(
+			join(Some(max), None).asked(Some(10), None, at(8, None)),
+			(join(Some(max), None), Some(10))
+		);
+		assert_eq!(
+			join(Some(max), None).asked(Some(6), None, at(8, None)),
+			(join(Some(max), None), Some(8))
+		);
+		// Its end where it resolved, as a placed one's.
+		assert_eq!(
+			join(Some(max), Some(500)).asked(Some(10), None, at(8, Some(12))),
+			(join(Some(max), Some(11)), Some(10))
+		);
+		assert_eq!(
+			join(None, None).asked(Some(10), None, at(8, None)),
+			(groups(10, None), None)
+		);
+		assert_eq!(
+			groups(8, None).asked(Some(10), None, at(8, None)),
+			(groups(10, None), None)
+		);
+		// Not yet resolved: asked as it is, for the copy to place.
+		assert_eq!(
+			join(Some(max), None).asked(Some(10), None, None),
+			(join(Some(max), None), None)
+		);
+		// Capped at where it resolved: nothing, whatever its `max`.
+		assert!(join(Some(max), None).asked(None, Some(8), at(8, None)).0.is_empty());
+	}
+
 	/// Combining is order-independent and stops changing once it covers everyone.
 	#[test]
 	fn combined_ranges_settle() {
-		let a = Subscription::default().with_ranges([groups(2, 5), Range::default()]);
+		let a = Subscription::default().with_ranges([groups(2, 5), Range::ALL]);
 		let b = Subscription::default().with_ranges([groups(4, 9)]);
 		assert_eq!(combine(&[a.clone(), b.clone()]), combine(&[b.clone(), a.clone()]));
 
@@ -750,23 +1181,78 @@ mod tests {
 		);
 	}
 
+	/// The policy a set of ranges asks as a whole: the highest priority, and newest first if
+	/// any range at it is.
 	#[test]
-	fn combined_order_prefers_descending() {
-		let ascending = Subscription::default().with_order(Order::Ascending);
-		let descending = Subscription::default();
+	fn the_top_policy_is_the_highest_priority_newest_first() {
+		let at = |priority, order| Range::ALL.with_priority(priority).with_order(order);
+		let policy = |ranges: &[Range]| {
+			let policy = Policy::of(ranges);
+			(policy.priority, policy.order)
+		};
+		assert_eq!(policy(&[]), (0, Order::Descending));
+		assert_eq!(policy(&[at(0, Order::Ascending)]), (0, Order::Ascending));
+		assert_eq!(
+			policy(&[at(0, Order::Ascending), at(0, Order::Descending)]),
+			(0, Order::Descending)
+		);
+		assert_eq!(
+			policy(&[at(0, Order::Descending), at(0, Order::Ascending)]),
+			(0, Order::Descending)
+		);
+		assert_eq!(
+			policy(&[at(-1, Order::Descending), at(2, Order::Ascending)]),
+			(2, Order::Ascending)
+		);
+	}
 
+	/// A covered range folds only into one at a policy covering its own: a higher priority,
+	/// or the same one newest first or in its order. Otherwise both stay, so neither the
+	/// priority nor the order of the covered one is lost upstream.
+	#[test]
+	fn a_range_folds_only_into_a_covering_policy() {
+		let sub = |ranges: &[Range]| Subscription::default().with_ranges(ranges.iter().copied());
+		let live = Range::default().with_priority(5);
+		let all = |priority, order| Range::ALL.with_priority(priority).with_order(order);
+
+		// A live join under a lower-priority ALL stays, so its priority is still asked.
 		assert_eq!(
-			combine(std::slice::from_ref(&ascending)).unwrap().order,
-			Order::Ascending
+			ranges(&[sub(&[live]), sub(&[all(0, Order::Descending)])]),
+			vec![all(0, Order::Descending), live]
+		);
+		// Under a higher-priority one it adds nothing.
+		assert_eq!(
+			ranges(&[sub(&[live]), sub(&[all(9, Order::Ascending)])]),
+			vec![all(9, Order::Ascending)]
+		);
+		// At one priority, newest first covers oldest first but not the reverse.
+		assert_eq!(
+			ranges(&[
+				sub(&[groups(2, 5).with_order(Order::Ascending)]),
+				sub(&[all(0, Order::Descending)])
+			]),
+			vec![all(0, Order::Descending)]
 		);
 		assert_eq!(
-			combine(&[ascending.clone(), ascending.clone()]).unwrap().order,
-			Order::Ascending
+			ranges(&[sub(&[groups(2, 5)]), sub(&[all(0, Order::Ascending)])]),
+			vec![all(0, Order::Ascending), groups(2, 5)]
 		);
+		// Time spans of one policy merge; across policies a span only partly
+		// covered stays whole.
 		assert_eq!(
-			combine(&[ascending.clone(), descending.clone()]).unwrap().order,
-			Order::Descending
+			ranges(&[
+				sub(&[groups(2, 5).with_priority(1), groups(4, 8).with_priority(1)]),
+				sub(&[groups(3, 7), groups(6, 9)])
+			]),
+			vec![groups(2, 8).with_priority(1), groups(3, 9)]
 		);
-		assert_eq!(combine(&[descending, ascending]).unwrap().order, Order::Descending);
+		// Ranges of several covering policies together cover a span.
+		assert_eq!(
+			ranges(&[
+				sub(&[groups(2, 5).with_priority(2), groups(5, 8).with_priority(1)]),
+				sub(&[groups(3, 7)])
+			]),
+			vec![groups(2, 5).with_priority(2), groups(5, 8).with_priority(1)]
+		);
 	}
 }

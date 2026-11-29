@@ -93,6 +93,7 @@ async fn follow(
 		let (announce, active) = match event {
 			Event::Present(announce) => (announce, true),
 			Event::Absent(announce) => (announce, false),
+			_ => continue,
 		};
 
 		let path = announce.prefix.as_str();
@@ -187,7 +188,7 @@ mod tests {
 
 	impl Fixture {
 		async fn new() -> Self {
-			moq_tokio::crypto::install_default().unwrap();
+			moq_tokio::crypto::install_default();
 			let fixture = moq_relay::test_relay().await.expect("test relay");
 			let ready = fixture.relay.ready();
 			let shutdown = fixture.relay.shutdown_trigger().clone();

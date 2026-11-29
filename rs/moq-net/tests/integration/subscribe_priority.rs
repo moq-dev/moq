@@ -4,6 +4,7 @@
 //! and follows it as they come and go, directly and through a relay.
 
 use crate::support;
+use crate::support::EveryRange;
 
 use std::time::Duration;
 
@@ -13,7 +14,13 @@ use support::harness::peer;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-const VERSIONS: &[&str] = &["moq-lite-06", "moq-lite-07-wip", "moq-transport-18", "moq-transport-22"];
+const VERSIONS: &[&str] = &[
+	"moq-lite-06",
+	"moq-lite-07-wip",
+	"moq-transport-18",
+	"moq-transport-22",
+	"moq-transport-23",
+];
 
 const LOW: i8 = -100;
 const HIGH: i8 = 100;
@@ -32,7 +39,7 @@ async fn priority(track: &moq_net::track::Producer, want: i8) -> Result<(), Stri
 	let reached = kio::clock::timeout(TIMEOUT, async {
 		while track
 			.subscription()
-			.is_none_or(|subscription| subscription.priority != want)
+			.is_none_or(|subscription| subscription.ranges.iter().map(|range| range.priority).max() != Some(want))
 		{
 			track.subscription_changed().await.expect("track open");
 		}
@@ -41,7 +48,9 @@ async fn priority(track: &moq_net::track::Producer, want: i8) -> Result<(), Stri
 	reached.map_err(|_| {
 		format!(
 			"priority stuck at {:?}, wanted {want}",
-			track.subscription().map(|s| s.priority)
+			track
+				.subscription()
+				.map(|s| s.ranges.iter().map(|range| range.priority).max())
 		)
 	})
 }
@@ -78,13 +87,10 @@ async fn follows(version: Version, relay: bool) -> Result<(), String> {
 	let subscribe = |priority: i8| {
 		let track = remote.track("video").unwrap();
 		async move {
-			kio::clock::timeout(
-				TIMEOUT,
-				track.subscribe(Subscription::default().with_priority(priority)),
-			)
-			.await
-			.expect("subscribe timeout")
-			.expect("subscribe")
+			kio::clock::timeout(TIMEOUT, track.subscribe(Subscription::default().prioritized(priority)))
+				.await
+				.expect("subscribe timeout")
+				.expect("subscribe")
 		}
 	};
 

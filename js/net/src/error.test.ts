@@ -270,6 +270,7 @@ test("stream codes match the draft's Stream Error Codes table", () => {
 		Unroutable: 0x36,
 		FrameTooLarge: 0x38,
 		TimestampMismatch: 0x39,
+		Skip: 0x3a,
 		Unauthorized: 0x3b,
 	});
 });
@@ -296,6 +297,7 @@ test("the code tables keep their registry ranges", () => {
 		StreamCode.Unroutable,
 		StreamCode.FrameTooLarge,
 		StreamCode.TimestampMismatch,
+		StreamCode.Skip,
 		StreamCode.Unauthorized,
 	];
 	for (const code of Object.values(StreamCode)) {
@@ -397,7 +399,7 @@ test("toStreamCode: a control timeout keeps its own code", () => {
 	expect(toStreamCode(timeout)).toBe(StreamCode.ControlTimeout);
 
 	// The moq-transport registry has no value for it, so every draft reads it as INTERNAL_ERROR.
-	for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22]) {
+	for (const version of [Version.DRAFT_18, Version.DRAFT_20, Version.DRAFT_22, Version.DRAFT_23]) {
 		expect(toStreamCode(timeout, { version })).toBe(StreamCode.Internal);
 	}
 

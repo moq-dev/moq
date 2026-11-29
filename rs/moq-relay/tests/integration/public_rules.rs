@@ -32,7 +32,7 @@ fn client() -> moq_tokio::Client {
 
 /// The relay's web stack with WebSocket and the HTTP routes, admitting through `auth`.
 async fn spawn_relay(auth: auth::Config) -> (u16, tokio::task::JoinHandle<()>) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let auth = auth
 		.init("test", &moq_tokio::tls::Connect::default(), false)
 		.expect("auth init");
@@ -109,6 +109,7 @@ async fn first_broadcast(url: url::Url) -> String {
 			moq_net::origin::RouteEvent {
 				kind: moq_net::origin::RouteKind::Start,
 				announce: update,
+				..
 			} => update,
 			other => panic!("expected announce, got {other:?}"),
 		}
