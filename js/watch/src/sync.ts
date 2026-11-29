@@ -581,7 +581,8 @@ export class Sync {
 
 	/**
 	 * Whether this member's video is playing. Only such members place the group's playhead; one with
-	 * only audio or captions follows it, or plays alone when it can't. Set by the player.
+	 * only audio follows it, or plays alone when it can't, and one receiving nothing, as captions
+	 * alone, always follows it. Set by the player.
 	 * @internal
 	 */
 	readonly video = new Signal<boolean>(true);
