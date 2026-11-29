@@ -1798,21 +1798,34 @@ impl TrackState {
 	}
 
 	/// Whether `subscription` reads only history this track already reached: every range
-	/// starts at an exact group (a lite-07 Position) and ends at or below the newest key the
-	/// track holds or its upstream reported, and nothing asks for the live feed or waits on
-	/// an upstream answer to place a start. Fills answer such a read, so it needs no
-	/// subscription upstream.
+	/// starts at an exact group (a lite-07 Position) and ends below the newest key the track
+	/// holds or its upstream reported, or at that group once it is held whole, and nothing
+	/// asks for the live feed or waits on an upstream answer to place a start. Fills answer
+	/// such a read, so it needs no subscription upstream. The newest group may still be
+	/// growing, which only a feed delivers.
 	fn reached(&self, subscription: &Subscription) -> bool {
-		let edge = self.max_key.max(self.object_edge.map(|((group, _), _)| group));
 		let exact = (0..).zip(&subscription.ranges).all(|(index, range)| {
 			range.is_empty() || matches!(range.start, Start::Time(_)) && subscription.placed.contains_key(&index)
 		});
-		exact
-			&& !subscription.feed
-			&& subscription.asks.is_empty()
-			&& subscription.joins.is_empty()
-			&& subscription.start().is_some()
-			&& subscription.end().zip(edge).is_some_and(|(end, edge)| end <= edge.saturating_add(1))
+		if !exact
+			|| subscription.feed
+			|| !subscription.asks.is_empty()
+			|| !subscription.joins.is_empty()
+			|| subscription.start().is_none()
+		{
+			return false;
+		}
+		let Some(last) = subscription.end().and_then(|end| end.checked_sub(1)) else {
+			return false;
+		};
+		let Some(newest) = self.max_key.max(self.object_edge.map(|((group, _), _)| group)) else {
+			return false;
+		};
+		last < newest
+			|| last == newest
+				&& self
+					.covering_group(newest, 0)
+					.is_some_and(|group| group.live_first_frame() == Some(0) && group.is_finished())
 	}
 
 	/// The upstream publisher's Largest Object, unless a frame or group received since its
