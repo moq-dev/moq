@@ -1,4 +1,4 @@
-# [XS] Recheck HLS segment timing and fetch max_age once lite-07 settles
+# [S] Recheck HLS segment timing and fetch max_age once lite-07 settles
 
 ## Goal
 
@@ -25,6 +25,19 @@ the PR. Each only shows up around pauses or on a mixed-version path:
 3. **The resize guard drops the declared end.** `Follow::poll_end` in `rendition.rs:2289-2297` skips
    `grid.end()` while an in-band resize may still be handed to a catalog update. So a final
    off-grid GOP's segment metadata can fall back to an inferred end.
+
+4. **A missed group changes a segment's membership.** Found by the retroactive review of #9700;
+   unlike (1) to (3) it needs no lite-07 recheck and can be fixed now. `Grid` marks a segment
+   whole once an earlier segment was seen (`rs/moq-hls/src/export/grid.rs:477`,
+   `before.is_some()`), but the watcher reads groups with `poll_next_group`
+   (`rendition.rs:2565`), which skips Ordered gaps silently (they surface only as `Item::Gap`
+   from `poll_next_item`), and `rendition.rs:2234` drops untimed groups too. On a 2 s grid an edge
+   that misses the group at 2.0 s lists segment 1 as one group while a complete edge lists two at
+   the same URL. Read groups through `poll_next_item` and, on a gap, a skipped untimed group, or
+   any sequence discontinuity, mark the affected segment not whole, so only segments whose full
+   membership is proven are listed. Caused by
+   [moq-dev/moq#9700](https://github.com/moq-dev/moq/pull/9700) (found by reviewer); the fixing
+   PR lists it under `## Caused by` with a regression test that drops one group.
 
 Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-0.22 design-gate audit): ✅ pulled back from `m3` to `m2` so mixed `lite-06`/`lite-07` rollout URL byte divergence and pure `lite-07` DASH `S@d` mismatches are fixed before `0.22.0` ships (reversing [moq-dev/moq#9842](https://github.com/moq-dev/moq/pull/9842)'s move to `m3`).
 

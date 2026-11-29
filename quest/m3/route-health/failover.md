@@ -9,7 +9,13 @@ what the standby reports by more than the reader's budget: it opens a
 payload subscription on that route from its first missing frame. The track
 then stays on the working route. A silent death and a payload stall on a live
 session, which `rs/moq-net/tests/integration/route_health.rs` pins as lost
-media and as never recovered, both recover within that budget.
+media and as never recovered, both recover. The detection threshold (lag past
+the reader's budget) is not also the recovery deadline, since the handover
+starts only after the budget is spent: the target is recovery within the
+budget plus one bounded, measured handover (opening the payload subscription
+and its first frame). Requiring recovery inside the budget would need an
+earlier trigger instead (found re-reviewing
+[moq-dev/moq#9690](https://github.com/moq-dev/moq/pull/9690)).
 
 ## Plan
 
