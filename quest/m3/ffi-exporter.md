@@ -48,6 +48,15 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   (see the 2026-11-16 decision below). Diff the regenerated bindings for every
   language against `main`'s, and run each wrapper's check plus
   `just test interop --all`.
+- **Curated facade** (maintainer, 2026-11-29): the exporter exports every
+  `pub` item of the crates it is pointed at, so pointing it at moq's crates
+  wholesale would ship, and freeze as binding API, everything `pub` in
+  `moq-net`, `moq-mux` and the rest. Export a curated facade instead: only
+  what a wrapper uses or a binding user needs. That keeps the binding surface
+  reviewable, and lets the linker drop the rest of each native library.
+  Settle the mechanism with rust2's exporter (a path allow-list, or a facade
+  crate that re-exports), and report the per-target library size before and
+  after.
 - **C names** (maintainer, 2026-10-24 and 2026-10-25): rust2's C generator
   names in GLib style
   ([kixel-ai/rust2#66](https://github.com/kixel-ai/rust2/pull/66)).
