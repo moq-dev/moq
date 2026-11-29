@@ -685,14 +685,21 @@ impl Timing {
 
 impl Waiting {
 	/// Hold a frame of `stream_id`, keeping only what a decoder needs: a video stream from its
-	/// latest clean `keyframe` on, and audio from the first video held on in a session with video,
-	/// since audio waits for the video's first keyframe.
+	/// latest random access point on, and audio from the first video held on in a session with
+	/// video, since audio waits for the video's first keyframe. `keyframe` says the splitter will
+	/// start the stream on it.
 	fn hold(&mut self, item: CodecItem, params: Option<VideoParameters>, video: bool, keyframe: bool) {
 		if let Some((stream_id, ..)) = media(&item) {
 			self.since.get_or_insert_with(kio::clock::now);
-			if keyframe {
+			// Only a picture whole at once replaces what is held: a gradual-refresh recovery point,
+			// which retina calls no random access point, is whole only once its refresh completes.
+			// A damaged keyframe publishes nothing, so it never evicts a clean group held before it.
+			if matches!(&item, CodecItem::VideoFrame(frame) if frame.is_random_access_point() && frame.loss() == 0) {
 				self.held
 					.retain(|(held, _)| media(held).is_none_or(|(id, ..)| id != stream_id));
+				self.keyframes.remove(&stream_id);
+			}
+			if keyframe {
 				self.keyframes.insert(stream_id);
 			}
 		}
@@ -852,7 +859,7 @@ impl Ingest {
 			&& let Some(stream) = self.streams.get(stream_id).and_then(Option::as_ref)
 		{
 			// Classified as publishing will, so a stream starting on a recovery point holds its
-			// keyframe too. A damaged keyframe publishes nothing, so it never evicts a clean group.
+			// keyframe too.
 			let keyframe = match (&item, &stream.track) {
 				(CodecItem::VideoFrame(frame), Track::Video(video)) => {
 					frame.loss() == 0 && video.keyframe(frame.data())
@@ -1822,6 +1829,31 @@ mod tests {
 			"the clean group publishes, the lossy keyframe does not"
 		);
 		assert!(frames[0].keyframe && !frames[1].keyframe);
+	}
+
+	/// A gradual-refresh recovery point during a report wait leaves the IDR held before it to
+	/// publish: its pictures are whole only once the refresh completes, which an IDR's are at once.
+	#[tokio::test]
+	async fn a_gradual_refresh_keeps_the_held_idr() {
+		kio::clock::host_time(); // real RTSP sockets, and the report wait is real time
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (broadcast, catalog, pull) = pull(client(server.url()).waiting(10 * WAIT));
+
+		let mut session = within("PLAY", server.accept(0)).await;
+		let captured = wall_now();
+		session.video(0, 0, &[fake::H264_IDR]).await;
+		// recovery_frame_cnt = 1.
+		session
+			.video(0, FRAME, &[&[0x06, 0x06, 0x01, 0x40, 0x80], fake::H264_SLICE])
+			.await;
+		session.report(0, 0, ntp(captured)).await;
+		let snapshot = catalog_with(&catalog, 1, 0).await;
+		let reader = subscribe(&broadcast, video_track(&snapshot)).await;
+		session.close().await;
+		assert_eq!(within("the pull", pull).await.unwrap().unwrap(), End::Closed);
+
+		let frames = frames(reader).await;
+		assert_eq!(frames.len(), 2, "the IDR publishes ahead of the recovery point");
 	}
 
 	/// A camera resetting its RTP clock during a report wait ends the pull with `Jumped`, rather
