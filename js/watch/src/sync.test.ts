@@ -1415,6 +1415,33 @@ describe("group", () => {
 		for (const sync of [a.sync, b.sync, solo, group]) sync.close();
 	});
 
+	it("flags a member whose own target is past the cap, even when no one places a playhead", async () => {
+		const group = new Sync({ cap: Duration.millis(500) });
+		const a = member(group, 1000, 600);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(a.sync.out.outOfSync.peek()).toBe(true);
+
+		for (const sync of [a.sync, group]) sync.close();
+	});
+
+	it("flags the members of a group set to instant, which refuses them all", async () => {
+		const delay = new Signal<Delay>("auto");
+		const group = new Sync({ delay });
+		const a = member(group, 1000);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+		delay.set("instant");
+		await flush();
+		expect(a.sync.out.error.peek()).toBeDefined();
+		expect(a.sync.out.outOfSync.peek()).toBe(true);
+
+		for (const sync of [a.sync, group]) sync.close();
+	});
+
 	it("never takes a member back past the cap", async () => {
 		const cap = new Signal(Duration.millis(500));
 		const group = new Sync({ cap });

@@ -808,7 +808,7 @@ export class Sync {
 	// As a group: place the playhead where the most members can play in step, and in the same pass
 	// tell every member whether it does, from the very places and targets the playhead came from.
 	#runPlayhead(effect: Effect): void {
-		if (effect.get(this.in.delay) === "instant") return;
+		// An "instant" group refuses every member, which this pass then marks apart.
 		const cap = effect.get(this.in.cap).asMillis();
 		const members = effect.get(this.#members).map((member) => {
 			const apart = effect.get(member.zero) === undefined;
@@ -835,6 +835,8 @@ export class Sync {
 		for (const { member, apart, place, target, reach } of members) {
 			let verdict: Verdict;
 			if (apart) verdict = { kind: "apart" };
+			// Its own target is past its reach: nowhere within the cap, whatever the others do.
+			else if (place !== undefined && target > reach) verdict = { kind: "alone" };
 			else if (at === undefined) verdict = { kind: "waiting" };
 			// Nothing received, as captions alone: it follows the playhead without placing it.
 			else if (place === undefined || (place + target <= at && at <= place + reach))
