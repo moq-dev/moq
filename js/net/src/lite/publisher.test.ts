@@ -6535,3 +6535,106 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 		origin.close();
 	}
 });
+
+test("lite-07 origin counts a fetch of the history it holds as no demand", async () => {
+	// Mirrors the Rust `Preferences::register`: a fetch of what the track already holds reads the cache
+	// alone, so a publisher gating work on `Demand.wanted`, such as an idle encoder, never sees it. One
+	// past the newest group waits for live production, which it then asks for.
+	const version = Version.DRAFT_07;
+	const pair = createMockTransportPair(ALPN_07_WIP);
+	const origin = new OriginProducer();
+	const route = origin.route(Path.from("room"));
+	const track = defined(route.broadcast.createTrack("value", { maxAge: null }));
+	const write = (key: bigint) => {
+		const group = track.createGroup(textFrame(`${key}`, Timestamp.unscaled(key)));
+		group.finish();
+	};
+	write(0n);
+	write(1n);
+	const wanted: boolean[] = [];
+	const watching = track.demand().wanted.subscribe((value) => wanted.push(value));
+	const live: boolean[] = [];
+	const watchingLive = track.subscription.subscribe((value) => live.push(value !== undefined));
+	const publisher = new Publisher(pair.server, version, randomHop(), origin.consume());
+	const serveBidi = (async () => {
+		const reader = pair.server.incomingBidirectionalStreams.getReader();
+		try {
+			for (;;) {
+				const next = await reader.read();
+				if (next.done) break;
+				const s = new Stream({ readable: next.value.readable, writable: next.value.writable, version });
+				if ((await s.reader.u53()) === 2)
+					void publisher.runSubscribe(await Subscribe.decode(s.reader, version), s);
+			}
+		} catch {}
+	})();
+	// The keys of the group streams that arrive.
+	const served: bigint[] = [];
+	const serveUni = (async () => {
+		const reader = pair.client.incomingUnidirectionalStreams.getReader();
+		try {
+			for (let next = await reader.read(); !next.done; next = await reader.read()) {
+				const r = new Reader(next.value, undefined, version);
+				await r.u53();
+				served.push((await GroupMessage.decode(r, version)).key);
+			}
+		} catch {}
+	})();
+	// A bounded SUBSCRIBE + FIN of group `key`, whose responses resolve once its stream ends.
+	const fetch = async (id: bigint, key: bigint) => {
+		const s = await Stream.open(pair.client, { version });
+		const msg = new Subscribe({
+			id,
+			broadcast: Path.from("room"),
+			track: "value",
+			priority: 0,
+			order: "ascending",
+			maxDelay: null,
+			ranges: [{ start: { absolute: key, frame: 0 }, end: { absolute: key + 1n, frame: 0 } }],
+		});
+		await s.writer.write(
+			await Writer.collect(version, async (w) => {
+				await w.u53(2);
+				await msg.encode(w, version);
+			}),
+		);
+		s.writer.close();
+		const responses = [];
+		for (let resp = await decodeSubscribeResponseMaybe(s.reader, version); resp; ) {
+			responses.push(resp);
+			resp = await decodeSubscribeResponseMaybe(s.reader, version);
+		}
+		return responses;
+	};
+	try {
+		// 1) Group 0, and group 1, the newest, held whole: served from the cache, never demand.
+		for (const [id, key] of [
+			[0n, 0n],
+			[1n, 1n],
+		]) {
+			expect((await fetch(id, key)).some((resp) => "drop" in resp)).toBe(false);
+		}
+		for (let i = 0; i < 5; i++) await yieldNow();
+		expect(served).toEqual([0n, 1n]);
+		expect(wanted).not.toContain(true);
+		expect(live).not.toContain(true);
+
+		// 2) Group 2, past the newest, waits for live production, and asks for it.
+		const past = fetch(2n, 2n);
+		for (let i = 0; i < 5; i++) await yieldNow();
+		expect(track.demand().wanted.peek()).toBe(true);
+		write(2n);
+		expect((await past).some((resp) => "drop" in resp)).toBe(false);
+		expect(served).toEqual([0n, 1n, 2n]);
+	} finally {
+		watching();
+		watchingLive();
+		pair.client.close();
+		pair.server.close();
+		await serveBidi;
+		await serveUni;
+		publisher.close();
+		route.broadcast.close();
+		origin.close();
+	}
+});

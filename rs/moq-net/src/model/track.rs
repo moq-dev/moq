@@ -7221,6 +7221,12 @@ impl Finished {
 /// Keep taking fills until it drops: a reader waits on its fill until it is answered or
 /// dropped, so a handle left alive but unread stalls that reader.
 ///
+/// On the track's own publisher a fetch ([`Consumer::fetch_group`], or a peer's bounded read of
+/// named groups) also asks for groups past the newest one produced. A handler that may still
+/// produce such a group, as a store still recording does, leaves it unanswered while keeping the
+/// fill: the live feed delivering it answers the fill. [`FillGroups::drop_groups`] says it never
+/// will be.
+///
 /// A live handle also lets a reader at a frame a group copy shed replay it: a [`FillGroups`] of
 /// that one group from that frame asks for a flight, a copy of its own paced by the readers
 /// riding it, which they leave for the copy ahead once it holds their frame within reach.
@@ -7263,7 +7269,8 @@ impl Requests {
 
 	/// The next run of groups readers miss, to serve via [`FillGroups::accept`] and
 	/// [`FillGroups::drop_groups`], including the group containing a reader's time start that
-	/// no group the cache holds places (see [`FillGroups::floor`]).
+	/// no group the cache holds places (see [`FillGroups::floor`]), and a fetch's groups past the
+	/// newest one produced (see [`Requests`]).
 	///
 	/// A relay fetches the run upstream; an origin serves the groups its cache evicted
 	/// from its own store, as `moq-archive` does. Errors once the track is aborted.

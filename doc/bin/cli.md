@@ -352,9 +352,10 @@ moq ... fetch video/hd --group 42000 --json
 
 Writes one group of a track to stdout over MoQ, the counterpart of the relay's
 HTTP `/fetch`: the newest, or the one that starts at `--group` in the track's
-timescale. It exits non-zero when the broadcast or group is not found. [Inspect a
-relay](/bin/inspect) walks through `announced` and `fetch` next to their `curl`
-equivalents.
+timescale. It exits non-zero when the broadcast or group is not found. A group
+past the live edge of a track fed over `moq-lite-07-wip` is waited for until it
+is produced, for up to 30 seconds. [Inspect a relay](/bin/inspect) walks through
+`announced` and `fetch` next to their `curl` equivalents.
 
 ## Archive
 

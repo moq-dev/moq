@@ -26,7 +26,8 @@ impl std::ops::DerefMut for Fetched {
 /// The newest needs a live subscription to learn its start, kept while the group is read (see
 /// [`moq_net::track::Subscriber::newest_group`]). Fails before returning when the group can
 /// never be served: [`moq_net::Error::NotFound`] locally, including a track that ends before
-/// any group, or [`moq_net::StreamError::NotFound`] from upstream.
+/// any group, or [`moq_net::StreamError::NotFound`] from upstream. A group past the live edge
+/// of a track fed over lite-07 is waited for until it is produced.
 pub async fn fetch_group(track: &moq_net::track::Consumer, start: Option<u64>) -> moq_net::Result<Fetched> {
 	if let Some(start) = start {
 		let group = track.fetch_group(start, None).await?;

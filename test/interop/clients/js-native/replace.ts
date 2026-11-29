@@ -118,11 +118,23 @@ try {
 			// Explicitly fetch the group past the live edge so the viewer's leg always carries a
 			// bounded SUBSCRIBE. The relay's subscription for `next` already covers the group, so
 			// nothing bounded goes upstream here; the CLI FETCH history rounds fetch from each
-			// publisher through the relay. It waits for the group, as any SUBSCRIBE does, so the publisher writes it live
-			// once the fetch is out.
+			// publisher through the relay. It waits for the group, as any SUBSCRIBE does, so it is still
+			// out when the publisher writes the group. Whether the relay or the viewer's own copy holds
+			// it then depends on which the request reached first; the Rust
+			// `relay_exact_position_fetch_past_live_edge_waits_for_the_group` pins the relay's wait.
 			const fetching: Promise<Moq.Group.Consumer> = active[index + 1].track("value").fetchGroup(future);
+			let settled = false;
+			fetching.then(
+				() => {
+					settled = true;
+				},
+				() => {
+					settled = true;
+				},
+			);
 			const [resumed] = await Promise.all([continued, reach(next, sequence)]);
 			check(resumed, sequence);
+			assert(!settled, "a fetch past the live edge waits for its group");
 			write(future);
 			const fetched = await fetching;
 			try {
