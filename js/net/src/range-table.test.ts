@@ -14,12 +14,13 @@ import { accept as acceptSession, connect as connectSession } from "./connection
 import { defined } from "./defined.test-util.ts";
 import type { Consumer as GroupConsumer, Producer as GroupProducer } from "./group.ts";
 import { WireRoute } from "./hop.ts";
-import * as Instance from "./instance.ts";
+import * as Identity from "./identity.ts";
 import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
+import { everyRange } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Range, Subscriber, Subscription } from "./track.ts";
 import { wireOf } from "./wire.ts";
@@ -57,8 +58,8 @@ const ARRIVAL = Duration.millis(20_000);
 
 const url = new URL("https://localhost:4443/test");
 const path = Path.from("room");
-// The origin's instance, which both routes of a switch carry, so the front resumes across them.
-const INSTANCE = Instance.parse("01900000-0000-7000-8000-000000000001");
+// The origin's identity, which both routes of a switch carry, so the front resumes across them.
+const IDENTITY = Identity.parse("01900000-0000-7000-8000-000000000001");
 
 // Each live join under no max, so only its lag decides what it gets, and history otherwise.
 function subscription(ask: Ask): Subscription {
@@ -71,7 +72,7 @@ function subscription(ask: Ask): Subscription {
 					: { live: { min: Duration.millis(range.start.live), max: null } },
 		end: range.end === undefined ? undefined : BigInt(range.end),
 	}));
-	return { order: "ascending", ranges };
+	return everyRange({ ranges }, { order: "ascending" });
 }
 
 // The origin, holding every group it writes for good, and its empty track.
@@ -214,7 +215,7 @@ async function warm(clock: Manual, broadcast: BroadcastConsumer, c: Case): Promi
 
 // Serve `copy` to `front` as one route of the broadcast, at `cost`, until the returned close.
 function serve(front: OriginProducer, copy: () => BroadcastConsumer, cost: bigint): () => void {
-	const handle = wireOf(front).receive(path, WireRoute.normalize({ instance: INSTANCE, cost }));
+	const handle = wireOf(front).receive(path, WireRoute.normalize({ identity: IDENTITY, cost }));
 	void (async () => {
 		for await (const request of handle.requested()) request.serve(copy());
 	})();
@@ -465,7 +466,7 @@ test("range table chain: a placed range is served before older history", async (
 		// groups that arrive before its answer, while it answers the TRACK from the copy it holds.
 		warmCopy.server.hold();
 		const read = subscription({ ranges: [{ start: 1000, end: 2000 }, held] });
-		const reader = remote.track("data").subscribe({ ...read, order: "descending" });
+		const reader = remote.track("data").subscribe(everyRange({ ...read }, { order: "descending" }));
 		cleanup.push(() => reader.close());
 		await got.read(clock, reader, 0);
 		const starts = got.starts().sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));

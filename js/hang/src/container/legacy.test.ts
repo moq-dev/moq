@@ -34,7 +34,7 @@ async function groups(subscriber: Track.Subscriber) {
 
 test("Legacy Producer keys groups in a millisecond track's timescale", async () => {
 	const media = track(Time.Timescale.MILLI);
-	const subscriber = media.subscribe({ order: "ascending", ranges: [{}] });
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
 	const producer = new Producer(media, new Format("video"));
 	producer.encode(new Uint8Array([1]), Duration.micros(1_400), true);
 	// The same millisecond as the open group's start, so it continues that group.
@@ -55,7 +55,7 @@ test("Legacy Producer keys groups in a millisecond track's timescale", async () 
 
 test("Legacy Producer keys groups in a nanosecond track's timescale", async () => {
 	const media = track(Time.Timescale.NANO);
-	const subscriber = media.subscribe({ order: "ascending", ranges: [{}] });
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
 	const producer = new Producer(media, new Format("video"));
 	producer.encode(new Uint8Array([1]), Duration.micros(1_000), true);
 	producer.encode(new Uint8Array([1]), Duration.micros(2_000), true);
@@ -73,7 +73,7 @@ test("Legacy Producer keys groups in a nanosecond track's timescale", async () =
 
 test("Legacy Producer ends an audio group whole at its discontinuity marker", async () => {
 	const media = track(Time.Timescale.MICRO);
-	const subscriber = media.subscribe({ order: "ascending", ranges: [{}] });
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
 	const producer = new Producer(media, new Format("audio"));
 	producer.encode(new Uint8Array([1]), Duration.micros(0), true);
 	producer.encode(new Uint8Array([1]), Duration.micros(20_000), false);
@@ -96,7 +96,7 @@ test("Legacy Producer ends an audio group whole at its discontinuity marker", as
 // has the group's End treats any start inside the span as skipped, so nothing later starts there.
 test("Legacy Producer starts nothing inside the span of a group a cut ended", async () => {
 	const media = track(Time.Timescale.MICRO);
-	const subscriber = media.subscribe({ order: "ascending", ranges: [{}] });
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
 	const producer = new Producer(media, new Format("audio"));
 	producer.encode(new Uint8Array([1]), Duration.micros(0), true);
 	producer.encode(new Uint8Array([1]), Duration.micros(20_000), false);
@@ -125,13 +125,66 @@ test("Legacy Producer starts nothing inside the span of a group a cut ended", as
 	]);
 });
 
+test("Legacy Producer starts a keyframe inside a cut group's span at its end", async () => {
+	const media = track(Time.Timescale.MICRO);
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
+	const producer = new Producer(media, new Format("audio"));
+	producer.encode(new Uint8Array([1]), Duration.micros(0), true);
+	producer.encode(new Uint8Array([1]), Duration.micros(20_000), false);
+	producer.cut(Duration.micros(40_000));
+	// Past the newest frame but inside the span the cut ended whole, as Rust's producer moves it.
+	producer.encode(new Uint8Array([1]), Duration.micros(30_000), true);
+	producer.encode(new Uint8Array([1]), Duration.micros(50_000), false);
+	producer.finish();
+
+	expect(await groups(subscriber)).toEqual([
+		{ start: 0n, end: 40_000n, frames: [0, 20_000] },
+		{ start: 40_000n, end: 70_000n, frames: [40_000, 50_000] },
+	]);
+});
+
+test("Legacy Producer cuts a moved keyframe's group at its source end", async () => {
+	const media = track(Time.Timescale.MICRO);
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
+	const producer = new Producer(media, new Format("audio"));
+	producer.encode(new Uint8Array([1]), Duration.micros(0), true);
+	producer.encode(new Uint8Array([1]), Duration.micros(20_000), false);
+	producer.cut(Duration.micros(40_000));
+	// Moved to 40 ms, past where this 5 ms packet ends on the source timeline.
+	producer.encode(new Uint8Array([1]), Duration.micros(30_000), true);
+	// Below the keyframe's source timestamp is still below a frame of the group.
+	expect(() => producer.cut(Duration.micros(25_000))).toThrow();
+	producer.cut(Duration.micros(35_000));
+	producer.encode(new Uint8Array([1]), Duration.micros(60_000), true);
+	producer.finish();
+
+	expect(await groups(subscriber)).toEqual([
+		{ start: 0n, end: 40_000n, frames: [0, 20_000] },
+		{ start: 40_000n, end: undefined, frames: [40_000] },
+		{ start: 60_000n, end: 80_000n, frames: [60_000] },
+	]);
+});
+
+test("Legacy Producer refuses a source end below a later frame of a moved keyframe's group", async () => {
+	const media = track(Time.Timescale.MICRO);
+	const producer = new Producer(media, new Format("audio"));
+	producer.encode(new Uint8Array([1]), Duration.micros(0), true);
+	producer.cut(Duration.micros(40_000));
+	// Moved to 40 ms; the frame after it presents at its own 37 ms.
+	producer.encode(new Uint8Array([1]), Duration.micros(30_000), true);
+	producer.encode(new Uint8Array([1]), Duration.micros(37_000), false);
+	expect(() => producer.cut(Duration.micros(35_000))).toThrow();
+	producer.cut(Duration.micros(42_000));
+	producer.finish();
+});
+
 test("Legacy Producer starts video resuming at a discontinuity's end past its marker", async () => {
 	for (const [scale, at] of [
 		[Time.Timescale.MICRO, 33_001],
 		[Time.Timescale.MILLI, 34_000],
 	] as const) {
 		const media = track(scale);
-		const subscriber = media.subscribe({ order: "ascending", ranges: [{}] });
+		const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
 		const producer = new Producer(media, new Format("video"));
 		producer.encode(new Uint8Array([1]), Duration.micros(0), true);
 		producer.discontinuity(Duration.micros(33_000));
@@ -151,7 +204,7 @@ test("Legacy Producer starts video resuming at a discontinuity's end past its ma
 
 test("Legacy Producer moves a picture with the parameter sets a marker moved", async () => {
 	const media = track(Time.Timescale.MICRO);
-	const subscriber = media.subscribe({ order: "ascending", ranges: [{}] });
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
 	const producer = new Producer(media, new Format("video"));
 	producer.encode(new Uint8Array([1]), Duration.micros(0), true);
 	producer.discontinuity(Duration.micros(33_000));
@@ -171,7 +224,7 @@ test("Legacy Producer moves a picture with the parameter sets a marker moved", a
 
 test("Legacy Producer reorders a group whose frame is written below its moved keyframe", async () => {
 	const media = track(Time.Timescale.MILLI);
-	const subscriber = media.subscribe({ order: "ascending", ranges: [{}] });
+	const subscriber = media.subscribe({ ranges: [{ order: "ascending" }] });
 	const producer = new Producer(media, new Format("video"));
 	producer.encode(new Uint8Array([1]), Duration.micros(0), true);
 	producer.discontinuity(Duration.micros(33_000));

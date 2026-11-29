@@ -67,20 +67,21 @@ pub struct Config {
 	/// handshake costs no more than an idle connection.
 	pub handshake_timeout: Duration,
 
-	/// Period of inactivity before sending a keep-alive packet, `None` (the default) to derive it
-	/// from the negotiated idle timeout; zero also uses the default
+	/// Period of inactivity before sending a PING, `None` (the default) to derive it from the
+	/// negotiated idle timeout; zero also uses the default
 	///
-	/// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out.
-	/// Only one side of any given connection needs keep-alive enabled for the connection to be
-	/// preserved. The derived interval is under a third of the idle timeout both peers settled
-	/// on, so a lost keep-alive and its probe land before either times out, and it follows a peer
+	/// PINGs keep an inactive but otherwise healthy connection from timing out. Only one side of
+	/// any given connection needs to send them for the connection to be preserved. The derived interval is under a third of the idle timeout both peers settled
+	/// on, so a lost PING and its probe land before either times out, and it follows a peer
 	/// that advertises a shorter timeout than ours. Without an idle timeout it uses the
 	/// default idle timeout instead.
 	///
 	/// An explicit interval wins, for a NAT binding that lives shorter than the idle timeout,
 	/// except one no shorter than the negotiated idle timeout, which could never keep the
-	/// connection up and is capped at the derived interval. See [`keep_alive_interval`].
-	pub keep_alive: Option<Duration>,
+	/// connection up and is capped at the derived interval. See [`ping_interval`].
+	///
+	/// A [`KeepAlive`](crate::KeepAlive) a connection starts replaces it.
+	pub ping_interval: Option<Duration>,
 
 	/// Whether to implement fair queuing for send streams having the same priority, on by default
 	///
@@ -210,10 +211,13 @@ impl Config {
 			return Err(ConfigError::IdleTimeout);
 		}
 		let mtu = INITIAL_MTU..=MAX_UDP_PAYLOAD;
-		let discovery = self.mtu.as_ref().map(|mtu| mtu.upper_bound);
 		if !mtu.contains(&self.initial_mtu)
 			|| !mtu.contains(&self.min_mtu)
-			|| discovery.is_some_and(|bound| !mtu.contains(&bound))
+			// A zero step never ends the discovery search.
+			|| self
+				.mtu
+				.as_ref()
+				.is_some_and(|discovery| !mtu.contains(&discovery.upper_bound) || discovery.minimum_change == 0)
 		{
 			return Err(ConfigError::Mtu);
 		}
@@ -257,14 +261,14 @@ impl Config {
 	}
 }
 
-/// The keep-alive interval a connection runs with
+/// The PING interval a connection runs with
 ///
-/// `keep_alive` is the configured [`Config::keep_alive`] and `idle_timeout` the negotiated idle
-/// timeout (RFC 9000 section 10.1), the smaller of both peers' `max_idle_timeout`.
-pub fn keep_alive_interval(keep_alive: Option<Duration>, idle_timeout: Option<Duration>) -> Duration {
-	// 3/10 leaves a lost keep-alive room for another and its probe retransmits.
+/// `configured` is [`Config::ping_interval`] and `idle_timeout` the negotiated idle timeout
+/// (RFC 9000 section 10.1), the smaller of both peers' `max_idle_timeout`.
+pub fn ping_interval(configured: Option<Duration>, idle_timeout: Option<Duration>) -> Duration {
+	// 3/10 leaves a lost PING room for another and its probe retransmits.
 	let derived = (idle_timeout.unwrap_or(DEFAULT_IDLE_TIMEOUT) * 3 / 10).max(Duration::from_nanos(1));
-	match keep_alive.filter(|interval| !interval.is_zero()) {
+	match configured.filter(|interval| !interval.is_zero()) {
 		Some(interval) if idle_timeout.is_none_or(|timeout| interval < timeout) => interval,
 		_ => derived,
 	}
@@ -283,7 +287,7 @@ impl Default for Config {
 			limits: Limits::default(),
 			idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
 			handshake_timeout: DEFAULT_IDLE_TIMEOUT,
-			keep_alive: None,
+			ping_interval: None,
 			send_fairness: true,
 
 			packet_threshold: 3,
@@ -321,7 +325,7 @@ impl fmt::Debug for Config {
 			limits,
 			idle_timeout,
 			handshake_timeout,
-			keep_alive,
+			ping_interval,
 			send_fairness,
 			packet_threshold,
 			time_threshold,
@@ -347,7 +351,7 @@ impl fmt::Debug for Config {
 			.field("limits", limits)
 			.field("idle_timeout", idle_timeout)
 			.field("handshake_timeout", handshake_timeout)
-			.field("keep_alive", keep_alive)
+			.field("ping_interval", ping_interval)
 			.field("send_fairness", send_fairness)
 			.field("packet_threshold", packet_threshold)
 			.field("time_threshold", time_threshold)
@@ -367,5 +371,18 @@ impl fmt::Debug for Config {
 			.field("reset_stream_at", reset_stream_at)
 			.field("qlog", &qlog.is_some())
 			.finish_non_exhaustive()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn validate_refuses_a_zero_mtu_step() {
+		let mut config = Config::default();
+		assert_eq!(config.validate(), Ok(()));
+		config.mtu.as_mut().unwrap().minimum_change = 0;
+		assert_eq!(config.validate(), Err(ConfigError::Mtu));
 	}
 }

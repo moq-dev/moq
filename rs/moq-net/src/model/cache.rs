@@ -1070,6 +1070,15 @@ impl Report {
 			self.track.took();
 		}
 	}
+
+	/// The group's inflated copy grew, which a sibling that is the live edge shares. A copy that
+	/// is itself the edge reports it through [`Self::took`] instead, as its readers' progress
+	/// decides whether it has anything to shed.
+	pub(super) fn decoded(&self) {
+		if !self.footprint.slot() {
+			self.track.took();
+		}
+	}
 }
 
 /// Gross bytes a track writes before a frame write settles its eviction debt itself,
@@ -1162,6 +1171,10 @@ pub(super) struct Track {
 	// What this track's readers' records and tail ledgers bill, and the eviction debt the
 	// track could not pay itself, which those readers pay; see [`Reader`].
 	readers: Readers,
+
+	// What the track's cursors admit, which a group's paced writer asks without the track
+	// lock.
+	admits: track::Admits,
 }
 
 /// What a track's readers bill for their records, and the debt they owe.
@@ -1311,11 +1324,17 @@ impl Track {
 			declared: AtomicBool::new(false),
 			encoder: Mutex::default(),
 			readers: Readers::default(),
+			admits: track::Admits::default(),
 		});
 		if let Some(key) = track.pool.register(&track) {
 			let _ = track.sweep.set(key);
 		}
 		track
+	}
+
+	/// What the track's cursors admit.
+	pub(super) fn admits(&self) -> &track::Admits {
+		&self.admits
 	}
 
 	/// The pool this track caches into.

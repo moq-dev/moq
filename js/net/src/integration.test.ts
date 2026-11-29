@@ -14,11 +14,11 @@ import {
 } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import { FrameTooLarge, SessionCode, SessionError, StreamCode, StreamError, TooFarBehind } from "./error.ts";
+import * as Identity from "./identity.ts";
 import * as Ietf from "./ietf/index.ts";
 import { Publisher as IetfPublisher } from "./ietf/publisher.ts";
 import { RequestError } from "./ietf/request.ts";
 import { refuse as refuseRequest } from "./ietf/request_stream.ts";
-import * as Instance from "./instance.ts";
 import { hooks } from "./internal.ts";
 import * as Lite from "./lite/index.ts";
 import { Publisher as LitePublisher } from "./lite/publisher.ts";
@@ -28,7 +28,7 @@ import type { Consumer as OriginConsumer } from "./origin.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Stream } from "./stream.ts";
-import { withMax } from "./subscription.test-util.ts";
+import { everyRange, topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Position, Producer as TrackProducer } from "./track.ts";
 import { unwanted } from "./util/demand.ts";
@@ -132,7 +132,7 @@ async function runPublishSubscribeFlow(protocol: string, version?: number) {
 	expect(entry.kind).toBe("start");
 
 	// Scoped discovery only echoes the suffix on the wire, but presents the whole path.
-	const prefixed = client.routes(Path.Pattern.subtree(Path.from("root")));
+	const prefixed = client.routes(Path.from("root"));
 	const prefixedEntry = await prefixed.next();
 	if (!prefixedEntry) throw new Error("expected prefixed entry");
 	expect(prefixedEntry.prefix).toBe("root/child" as Path.Valid);
@@ -592,10 +592,10 @@ test("integration: lite-07 joins a late live join at the live edge", async () =>
 			expect((await first.recvGroup())?.start).toBe(BigInt(key));
 		}
 		// An update that changes no range leaves each report at the edge it joined at.
-		first.update({ ...subscription, priority: 7 });
+		first.update(everyRange({ ...subscription }, { priority: 7 }));
 		await withTimeout(
 			(async () => {
-				while (producer.subscription.peek()?.priority !== 7) await yieldNow();
+				while (topPolicy(producer.subscription.peek())?.priority !== 7) await yieldNow();
 			})(),
 			Duration.millis(1000),
 			"the update never reached the publisher",
@@ -862,7 +862,7 @@ for (const [protocol, carriesOptIn] of [
 		else expect(await announcedUntil(opted, "visible")).toEqual(["visible"]);
 
 		if (carriesOptIn) {
-			const named = client.routes(Path.Pattern.parse(".x/**"));
+			const named = client.routes(Path.from(".x"));
 			expect(await announcedUntil(named, ".x/y")).toEqual([".x/y"]);
 			named.close();
 		}
@@ -999,11 +999,11 @@ test("integration: a peer is served the cheaper route it was offered, not the lo
 	const pair = createMockTransportPair(Lite.ALPN_06);
 	const origin = new OriginProducer();
 	const path = Path.from("test");
-	// One publisher instance, so the two compete on cost alone.
-	const instance = Instance.random();
-	const localRoute = origin.route(path, { instance: { id: instance, epoch: 0n }, cost: 5n });
+	// One publisher identity, so the two compete on cost alone.
+	const identity = Identity.random();
+	const localRoute = origin.route(path, { identity: { id: identity, epoch: 0n }, cost: 5n });
 	const local = localRoute.broadcast;
-	const dynamic = origin.claim(path, { instance: { id: instance, epoch: 0n }, cost: 1n });
+	const dynamic = origin.claim(path, { identity: { id: identity, epoch: 0n }, cost: 1n });
 
 	const [client, server] = await Promise.all([
 		connect(url, { transport: pair.client }),
@@ -1790,7 +1790,7 @@ test("integration: a follower waits for a late publisher", async () => {
 	if (!active) throw new Error("expected an active broadcast");
 	expect(await active.track("video").subscribe().ordered().readString()).toBe("hello");
 
-	// It goes away; the request stays open for the next publisher instance.
+	// It goes away; the request stays open for the next publisher identity.
 	first.close();
 	await servingFirst;
 	await waitFor(watched.active, (b) => b === undefined);
@@ -2335,7 +2335,7 @@ test.each([Lite.ALPN_03, Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 
 		// Repeated watch cycles must each give their stream back, not pile up on the peer.
 		for (let i = 1; i <= 3; i++) {
-			const announced = client.routes(Path.Pattern.subtree(Path.from("room")));
+			const announced = client.routes(Path.from("room"));
 			expect((await announced.next())?.kind).toBe("start");
 			announced.close();
 			while (ended < i) await changed.promise;
@@ -2367,7 +2367,7 @@ test("moq-lite-07-wip: closing an announce consumer before ANNOUNCE_OK removes i
 		accept(pair.server, url, { publish: new OriginProducer().consume() }),
 	]);
 
-	const announced = client.routes(Path.Pattern.subtree(Path.from("room")));
+	const announced = client.routes(Path.from("room"));
 	await until(() => edits.length === 1);
 	announced.close();
 	for (let i = 0; i < 20; i++) await yieldNow();
@@ -2398,7 +2398,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 			accept(pair.server, url, { publish: new OriginProducer().consume() }),
 		]);
 
-		const announced = client.routes(Path.Pattern.subtree(Path.from("room")));
+		const announced = client.routes(Path.from("room"));
 		await until(() => started === 1);
 		announced.close();
 		await until(() => ended === 1);
@@ -2456,14 +2456,14 @@ for (const alpn of [Lite.ALPN_06, Lite.ALPN_07_WIP]) {
 
 			// Browse, then play what the listing found.
 			const reader = clientOrigin.consume();
-			const listing = reader.routes(Path.Pattern.subtree(Path.from("room")));
+			const listing = reader.routes(Path.from("room"));
 			expect((await listing.next())?.kind).toBe("start");
 			const request = reader[method](Path.from("room/cam"));
 			await until(() => request.active.peek() !== undefined);
 			const front = request.active.peek();
 
 			// The listing leaves. Its announce request stays open for the request beneath it rather
-			// than handing the route to a narrower one, so the instance never changes.
+			// than handing the route to a narrower one, so the identity never changes.
 			listing.close();
 			await clock.advance(Duration.millis(2000));
 			expect([started, ended]).toEqual([1, 0]);
@@ -2537,7 +2537,7 @@ test.each([Ietf.ALPN.DRAFT_18])(
 			accept(pair.server, url, { publish: new OriginProducer().consume() }),
 		]);
 
-		const announced = client.routes(Path.Pattern.subtree(Path.from("room")));
+		const announced = client.routes(Path.from("room"));
 		await until(() => started === 1);
 		announced.close();
 		await until(() => ended === 1);
@@ -2580,7 +2580,7 @@ test("origin: a blind request ends with its session, and the next session answer
 		const first = await waitFor(request.active, (b) => b !== undefined);
 
 		// The answering session dies once healthy, and the request it answered ends with it: the
-		// next session is another publisher instance as far as anything here can tell.
+		// next session is another publisher identity as far as anything here can tell.
 		await clock.advance(Duration.millis(1000));
 		servers[0]?.session.close();
 		await Promise.resolve(request.closed);
@@ -2807,7 +2807,7 @@ test.each([Lite.ALPN_06, Lite.ALPN_07_WIP, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_2
 	},
 );
 
-// Without an instance on the wire nothing says the job's route continues the claim's stream.
+// Without an identity on the wire nothing says the job's route continues the claim's stream.
 test.each([Lite.ALPN_06, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 	"publishing a job still resets its first subscribe on %s",
 	async (protocol) => {
@@ -2845,7 +2845,7 @@ test.each([Lite.ALPN_06, Ietf.ALPN.DRAFT_18, Ietf.ALPN.DRAFT_22])(
 	},
 );
 
-// On lite-07 a job's exact route continues its claim's minted instance, so a reader resolved
+// On lite-07 a job's exact route continues its claim's minted identity, so a reader resolved
 // through the claim keeps its broadcast and its subscription once that route lands.
 test.each(["request", "follow"] as const)(
 	"a job's route continues a reader resolved through its claim (%s)",
@@ -2869,7 +2869,7 @@ test.each(["request", "follow"] as const)(
 			connect(url, { transport: pair.client, consume: consumer }),
 			accept(pair.server, url, { publish: origin.consume() }),
 		]);
-		const listing = consumer.announced(Path.Pattern.literal(path));
+		const listing = consumer.announced(path);
 		const requested = method === "request" ? consumer.request(path) : consumer.follow(path);
 		const remote = await waitFor(requested.active, (broadcast) => broadcast !== undefined);
 		if (!remote) throw new Error("request did not resolve");
@@ -2878,7 +2878,7 @@ test.each(["request", "follow"] as const)(
 
 		// Written once the job's route is listed at the reader: the same subscription carries it.
 		const { job, chat } = await serving;
-		expect(job.instance).toBe(handle.instance);
+		expect(job.identity).toBe(handle.identity);
 		expect(await listing.next()).toMatchObject({ kind: "present", prefix: path });
 		chat.writeFrame(textFrame("later", Timestamp.fromMillis(1)));
 		expect(await track.readString()).toBe("later");

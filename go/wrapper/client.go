@@ -99,8 +99,8 @@ type QUICConfig struct {
 	MaxStreams uint64
 	// IdleTimeout is how long an idle connection survives before it is dropped.
 	IdleTimeout *time.Duration
-	// KeepAlive is the keep-alive ping interval. Zero uses the default.
-	KeepAlive *time.Duration
+	// PingInterval is how often an idle connection sends a PING. Zero uses the default.
+	PingInterval *time.Duration
 	// GSO toggles UDP generic segmentation offload, which batches sends into one syscall.
 	GSO *bool
 	// MTUDiscovery toggles path MTU discovery.
@@ -138,7 +138,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		{"race", c.Race},
 		{"resolution delay", c.ResolutionDelay},
 		{"QUIC idle timeout", c.QUIC.IdleTimeout},
-		{"QUIC keep-alive", c.QUIC.KeepAlive},
+		{"QUIC ping interval", c.QUIC.PingInterval},
 		{"websocket delay", c.WebSocket.Delay},
 	} {
 		if err := bridge.NonNegative(d.value, d.name); err != nil {
@@ -181,7 +181,7 @@ func (c ClientConfig) ffi() (ffi.MoqClientConfig, error) {
 		Quic: ffi.MoqQuicConfig{
 			MaxStreams:        maxStreams,
 			IdleTimeout:       c.QUIC.IdleTimeout,
-			KeepAlive:         c.QUIC.KeepAlive,
+			PingInterval:      c.QUIC.PingInterval,
 			Gso:               c.QUIC.GSO,
 			MtuDiscovery:      c.QUIC.MTUDiscovery,
 			CongestionControl: optional(c.QUIC.CongestionControl),
@@ -292,24 +292,24 @@ func (c *Client) Route(path string, options RouteOptions) (*Route, error) {
 	return c.publisher.Route(path, options)
 }
 
-// Announced lists the paths the remote announces matching a discovery filter, as each becomes present or absent.
+// Announced lists the paths the remote announces at or beneath a prefix, as each becomes present or absent.
 func (c *Client) Announced(options AnnounceOptions) (*AnnounceConsumer, error) {
 	return c.consumer.Announced(options)
 }
 
 // Follow follows path, resolving each stream that serves it. A non-nil
-// instance follows only that stream.
-func (c *Client) Follow(path string, instance *Instance) (*Following, error) {
-	return c.consumer.Follow(path, instance)
+// identity follows only that stream.
+func (c *Client) Follow(path string, identity *Identity) (*Following, error) {
+	return c.consumer.Follow(path, identity)
 }
 
-// Request resolves one publisher instance of the broadcast at path as soon as
+// Request resolves one publisher identity of the broadcast at path as soon as
 // it can be served: an existing exact-path broadcast, a covering announced
 // route, or a dynamic fallback on the origin, or an error. Unlike Follow, it
-// does not wait for a future announcement. A non-nil instance refuses any other
+// does not wait for a future announcement. A non-nil identity refuses any other
 // stream.
-func (c *Client) Request(ctx context.Context, path string, instance *Instance) (*BroadcastConsumer, error) {
-	return c.consumer.Request(ctx, path, instance)
+func (c *Client) Request(ctx context.Context, path string, identity *Identity) (*BroadcastConsumer, error) {
+	return c.consumer.Request(ctx, path, identity)
 }
 
 // Session returns the underlying session. Hold the client (or session) to keep

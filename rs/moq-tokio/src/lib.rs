@@ -50,6 +50,7 @@ pub mod worker;
 // Resolving a `host:port` bind string is a QUIC-listener concern; the stream
 // listeners take a `SocketAddr`/path straight from their config.
 mod util;
+#[cfg(feature = "watch")]
 pub mod watch;
 pub mod websocket;
 

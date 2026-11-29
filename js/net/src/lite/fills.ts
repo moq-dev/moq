@@ -108,6 +108,8 @@ export interface FillAsk {
 	groups: Run[];
 	/** The most urgent priority a held fill asks with, which the subscription takes if higher. */
 	priority: number;
+	/** Oldest first, unless a held fill reads newest first. */
+	order: track.Order;
 }
 
 /**
@@ -142,7 +144,7 @@ export class RangeFills {
 	readonly #recover: (groups: Run, priority: number) => RecoveryHandle;
 	#held: track.FillGroups[] = [];
 	/** What the subscription asks for the fills now. */
-	ask: FillAsk = { groups: [], priority: NO_PRIORITY };
+	ask: FillAsk = { groups: [], priority: NO_PRIORITY, order: "ascending" };
 	// Bumped on every input `poll` reads that no other signal reports.
 	readonly #bumped = new Signal(0);
 	// Asked groups no fill owes any more whose stream is still arriving, and how each ends.
@@ -245,7 +247,8 @@ export class RangeFills {
 	 */
 	poll(tail: Tail, read: boolean): boolean {
 		const empty = this.isEmpty();
-		// The groups the subscription already accounted for, which it never sends again, are
+		// The groups the subscription already spent (accounted for, or forgot whether it did), which
+		// it never sends again, are
 		// recovered on their own, as often as the cache evicts them before a reader takes them: a key
 		// a reader is owed is never lost to the cache. Mirrors the Rust `RangeFills::poll`.
 		const asked: Run[] = [];
@@ -254,7 +257,7 @@ export class RangeFills {
 			if (run) insertRun(asked, run.start, run.end);
 		}
 		for (const run of asked) {
-			for (const gone of tail.accounted(run.start, run.end)) {
+			for (const gone of tail.spent(run.start, run.end)) {
 				for (const gap of runGaps(this.#recovering, gone.start, gone.end))
 					for (const owed of this.#unrefused(gap.start, gap.end))
 						insertRun(this.#toRecover, owed.start, owed.end);
@@ -313,7 +316,7 @@ export class RangeFills {
 		// again rather than counted recovered.
 		if (this.#perRun) this.#recovered = [...this.#recovering];
 
-		const ask: FillAsk = { groups: [], priority: NO_PRIORITY };
+		const ask: FillAsk = { groups: [], priority: NO_PRIORITY, order: "ascending" };
 		// Every run a held fill still owes, recovered or not.
 		const owed: Run[] = [];
 		const held: track.FillGroups[] = [];
@@ -339,6 +342,7 @@ export class RangeFills {
 				insertRun(owed, run.start, run.end);
 				for (const gap of runGaps(waiting, run.start, run.end)) insertRun(ask.groups, gap.start, gap.end);
 				ask.priority = Math.max(ask.priority, fill.priority);
+				if (fill.order === "descending") ask.order = "descending";
 				held.push(fill);
 				break;
 			}
@@ -374,8 +378,8 @@ export class RangeFills {
 
 		// A run stays asked whole while a fill still owes any of it, so the subscription changes once
 		// as a run is asked and once as it is done, and the streams of its answered groups keep
-		// arriving. One no fill owes stays while any of its streams is still arriving, each group
-		// searched for once.
+		// arriving. One no fill owes stays while any of its streams is still arriving and someone
+		// reads the track, each group searched for once.
 		for (const [key, closed] of this.#reading) if (closed.peek() !== undefined) this.#reading.delete(key);
 		const groups = ask.groups.map((run) => ({ ...run }));
 		const draining: Run[] = [];
@@ -384,6 +388,7 @@ export class RangeFills {
 				insertRun(groups, run.start, run.end);
 				continue;
 			}
+			if (!read) continue;
 			// Only the groups the cache holds, so a wide run costs what it holds.
 			for (const gap of runGaps(this.#draining, run.start, run.end)) {
 				for (const key of hooks.arrivingIn(this.#copy, gap.start, gap.end)) {
@@ -405,20 +410,25 @@ export class RangeFills {
 		// dropped it for good, so asking it there again would never be answered.
 		const remaining = this.#recovering.reduce((runs, run) => removeRun(runs, run.start, run.end), groups);
 		// What finishes a stream still asks with what its fills asked.
-		if (this.#held.length === 0 && remaining.length > 0) ask.priority = this.ask.priority;
+		if (this.#held.length === 0 && remaining.length > 0) {
+			ask.priority = this.ask.priority;
+			ask.order = this.ask.order;
+		}
 		ask.groups = remaining;
-		if (ask.priority === this.ask.priority && sameRuns(ask.groups, this.ask.groups))
+		if (ask.priority === this.ask.priority && ask.order === this.ask.order && sameRuns(ask.groups, this.ask.groups))
 			return this.isEmpty() !== empty;
 		this.ask = ask;
 		return true;
 	}
 
-	/** Resolves once any input {@link poll} reads may have changed. */
-	changed(tail: Tail): Promise<unknown> {
+	/** Resolves once any input {@link poll} reads may have changed, whether `demand` reads among them. */
+	changed(tail: Tail, demand: track.Demand): Promise<unknown> {
 		const wakes: unknown[] = [
 			Signal.race(
 				this.#bumped,
 				tail.changed,
+				demand.wanted,
+				hooks.demandReleased(demand),
 				...[...this.#recoveries].flatMap((recovery) => [
 					recovery.handle.changed,
 					recovery.handle.readingChanged,
@@ -437,7 +447,7 @@ export class RangeFills {
 		for (const fill of this.#held.splice(0)) fill.close();
 		for (const recovery of this.#recoveries) recovery.handle.cancel();
 		this.#recoveries.clear();
-		this.ask = { groups: [], priority: NO_PRIORITY };
+		this.ask = { groups: [], priority: NO_PRIORITY, order: "ascending" };
 		this.#bump();
 	}
 

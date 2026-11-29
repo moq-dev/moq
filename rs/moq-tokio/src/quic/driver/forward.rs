@@ -90,7 +90,7 @@ impl Map {
 	}
 
 	/// Every peer, by server ID.
-	#[cfg(test)]
+	#[cfg(all(test, feature = "toml"))]
 	pub(crate) fn peers(&self) -> &HashMap<Box<[u8]>, SocketAddr> {
 		&self.by_id
 	}
@@ -164,7 +164,6 @@ impl Forward {
 		key: &[u8; 32],
 		max_udp_payload_size: u16,
 	) -> io::Result<Self> {
-		crate::crypto::check().map_err(io::Error::other)?;
 		socket.set_nonblocking(true)?;
 		let send = socket.try_clone()?;
 		let socket = {

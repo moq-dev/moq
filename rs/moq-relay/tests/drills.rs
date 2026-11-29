@@ -221,7 +221,7 @@ impl RelayHost {
 	/// Bind a relay running `config` and wait for it to be ready to accept.
 	async fn start(config: Config) -> Self {
 		// Process-global; every drill in this binary races to be first.
-		let _ = rind_rustls::default_provider().unwrap().install_default();
+		let _ = rind_rustls::default_provider().install_default();
 
 		let runtime = tokio::runtime::Builder::new_multi_thread()
 			.worker_threads(2)
@@ -317,7 +317,7 @@ fn quic() -> moq_tokio::quic::Config {
 	// for a dead one.
 	let mut quic = moq_tokio::quic::Config::default();
 	quic.idle_timeout = Some((Duration::from_secs(2)).into());
-	quic.keep_alive = Some((Duration::from_millis(250)).into());
+	quic.ping_interval = Some((Duration::from_millis(250)).into());
 	quic
 }
 

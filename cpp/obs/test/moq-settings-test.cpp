@@ -156,7 +156,7 @@ int main()
 		CHECK(settings.default_ints["failover_delay_ms"] == Ms(*library.race));
 		CHECK(settings.default_ints["quic_max_streams"] == (long long)*library.quic.max_streams);
 		CHECK(settings.default_ints["quic_idle_timeout_ms"] == Ms(*library.quic.idle_timeout));
-		CHECK(!library.quic.keep_alive);
+		CHECK(!library.quic.ping_interval);
 		CHECK(settings.default_ints["quic_keep_alive_ms"] == 0);
 		CHECK(!library.backoff.timeout);
 		CHECK(settings.default_ints["backoff_timeout_ms"] == 0);
@@ -195,7 +195,7 @@ int main()
 		CHECK(config.quic.congestion_control);
 		CHECK(config.quic.congestion_control->eq(moq::CongestionControl::cubic()));
 		CHECK(config.quic.idle_timeout == std::chrono::milliseconds(9000));
-		CHECK(config.quic.keep_alive == std::chrono::nanoseconds::zero());
+		CHECK(config.quic.ping_interval == std::chrono::nanoseconds::zero());
 		CHECK(config.quic.gso == false);
 		CHECK(config.quic.mtu_discovery == true);
 		CHECK(!config.quic.qlog);
@@ -214,7 +214,7 @@ int main()
 		settings.ints["quic_keep_alive_ms"] = 500;
 		moq::ClientConfig config;
 		CHECK(MoQSettings::Configure(&settings, config).empty());
-		CHECK(config.quic.keep_alive == std::chrono::milliseconds(500));
+		CHECK(config.quic.ping_interval == std::chrono::milliseconds(500));
 	}
 
 	// The TLS key log is off unless the toggle asks for it.
