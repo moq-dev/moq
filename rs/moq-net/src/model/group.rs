@@ -4952,6 +4952,14 @@ impl Consumer {
 					if let Some(recover) = self.recover_mut() {
 						recover.failed(index, &err);
 					}
+					// Gone stale while waiting, named by the budget that judged it as
+					// `poll_expiry` does.
+					if let Some(budget) = self.recover().and_then(|recover| recover.stale_under()) {
+						let _ = self.delivery.stale_under.set(budget);
+						if !self.delivery.stale_counted.swap(true, Ordering::Relaxed) {
+							self.stats.stale(self.cursor.unread_content());
+						}
+					}
 					// Nothing continues a group closed short, so it ends where it closed.
 					if closed {
 						self.let_go();
