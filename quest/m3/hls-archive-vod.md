@@ -78,7 +78,10 @@ Scope:
      boundary at or before `start` with `end: Some(end)`, so the scan stops on
      a growing archive and reads the first segment whole (`Start::Time` begins
      at the group holding the time, and the grid drops a segment that is not
-     whole). Then trim the rendered playlist to `[start, end)`.
+     whole). Extend `end` to the grid boundary at or after the request's end,
+     so the last segment's membership and timing are complete and match full
+     VOD for the same segment, then trim the rendered playlist to
+     `[start, end)`.
    - Pauses and group extents come from wire `GROUP_END` and
      `SUBSCRIBE_DROP(SKIP)`, plus tiny-size candidate marker probing when
      ambiguous, matching `hls-server-lifecycle.md` and accounting for LOC
@@ -103,7 +106,8 @@ Scope:
    - Tighten `archive_tests.rs` on multi-rendition catalog-described recordings
      to record every GET range from a cold `Consumer::open`, counting catalog
      reads apart from media-track reads, and assert that open and
-     `master.m3u8` perform no media object reads, `media.m3u8` performs only
+     `master.m3u8` fetch no media payload bytes (header-only ranged reads of a
+     frame table are allowed), `media.m3u8` performs only
      ranged frame-table reads for the requested rendition alone, and a segment
      request downloads only payload bytes covering that segment's groups.
    - An archive recording a codec change partway through renders the right

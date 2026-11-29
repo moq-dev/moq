@@ -24,7 +24,7 @@ Added 2026-11-29 by the retroactive reviews of PRs merged under quest `v0.27.0` 
    - Caused by [moq-dev/moq#9740](https://github.com/moq-dev/moq/pull/9740) and [moq-dev/moq#9743](https://github.com/moq-dev/moq/pull/9743) (found by reviewer).
 4. **A late GROUP header reopens a final drop (`js/net/src/lite/subscriber.ts:3711-3716`):**
    - When a final `SUBSCRIBE_DROP` overtakes the header, `runGroup` still calls `receiveGroup`, and `#publish` calls `#undrop` (`js/net/src/track.ts:2799`), erasing the drop; the untracked stream then hangs a partial group on a live track if the browser lost the reset.
-   - Keep each final drop's error per key on the subscription, and in `runGroup` stop an overtaken stream with that error before `receiveGroup`.
+   - Keep final drop verdicts coalesced as ranges in `Tail`'s bounded range accounting (a `SUBSCRIBE_DROP` names a half-open span, so per-key state would grow with the timestamp span), and in `runGroup` stop an overtaken stream with that range's error before `receiveGroup`. Once a verdict's proof is retired from that accounting, refuse a late header for its span instead of admitting it.
    - Caused by [moq-dev/moq#9740](https://github.com/moq-dev/moq/pull/9740) (found by reviewer).
 5. **A code-less Firefox reset bypasses the drop's verdict (`js/net/src/lite/subscriber.ts:3752-3753`):**
    - On a live subscription, `runGroup` aborts the producer with Firefox's bare `TypeError` at once, and the later `SUBSCRIBE_DROP` cannot replace it (`js/net/src/track.ts:2143`); a bare error is `Retry.Never` (`js/net/src/error.ts:452`), so `Recover.#excuses` (`js/net/src/resume.ts:3102-3105`) never reaches `OLD` recovery for a wider reader. The fill path already waits for the drop (`subscriber.ts:2286-2290`, `:3658-3660`).

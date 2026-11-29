@@ -2,10 +2,10 @@
 
 ## Goal
 
-Six bugs in shipped media code that the retroactive review of PRs merged under quest v0.27.0 to
+Seven bugs in shipped media code that the retroactive review of PRs merged under quest v0.27.0 to
 v0.29.0 confirmed on `main` are fixed, each with a regression test: Matroska audio keeps its
 timing across a gap, a TS export resumed mid-group never writes DTS past PTS, an HLS cursor never
-mislabels a segment after a gap, a publisher clock cannot panic playlist rendering, a transcode
+mislabels a segment after a gap, a missed group never changes the bytes under a segment URL, a publisher clock cannot panic playlist rendering, a transcode
 rung drains its fills when media ends before the catalog, and the HLS media-timing test runs on
 the paused clock.
 
@@ -38,6 +38,18 @@ The fixing PR lists each culprit under `## Caused by`.
   (`rs/moq-cli/src/hls/record.rs:134-140`). Clear `listed` whenever `peek` or `next` returns any
   row. Test a window of gap, gap, expired, retained. Caused by
   [moq-dev/moq#9590](https://github.com/moq-dev/moq/pull/9590) (found by reviewer).
+- **A missed group changes an HLS segment's membership.** `Grid` marks a segment whole once an
+  earlier segment was seen (`rs/moq-hls/src/export/grid.rs:477`, `before.is_some()`), but the
+  watcher reads groups with `poll_next_group` (`rs/moq-hls/src/export/rendition.rs:2565`), which
+  skips Ordered gaps silently (they surface only as `Item::Gap` from `poll_next_item`), and
+  `rendition.rs:2234` drops untimed groups too. On a 2 s grid an edge that misses the group at
+  2.0 s lists segment 1 as one group while a complete edge lists two at the same URL, so caches
+  serve different bytes under one URL. Read groups through `poll_next_item` and mark a segment
+  not whole when an ordered gap verdict or a skipped untimed group falls inside its span, so only
+  segments whose full membership is proven are listed. Timed group keys are timestamps, so
+  unused values between two keys are not loss: never infer a gap from key arithmetic. Test one
+  dropped group and one normal timestamp jump. Caused by
+  [moq-dev/moq#9700](https://github.com/moq-dev/moq/pull/9700) (found by reviewer).
 - **A publisher clock can panic playlist rendering.** `Clock::wall_clock` bounds a segment start
   only by `Wall`'s range (`rs/hang/src/catalog/clock.rs:95`), so a catalog wall near the end of
   that range makes `pdt + segment.duration` panic through `Wall`'s `Add`
@@ -63,7 +75,3 @@ The fixing PR lists each culprit under `## Caused by`.
 
 Public API: none. Wire: none.
 
-## Related
-
-- [HLS segment timing once lite-07 settles](/quest/m2/hls-group-end-timing.md) - owns the HLS
-  grid's missed-group membership bug from the same review

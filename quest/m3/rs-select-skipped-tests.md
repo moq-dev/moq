@@ -9,7 +9,7 @@ tests compiled away. `sh/rs/select.test.py` covers both.
 
 ## Plan
 
-Found by the retroactive review of PRs merged under quest v0.27.0 to v0.29.0. The fixing PR
+Found by the retroactive review of PRs merged under quest v0.27.0 to v0.29.0. It sits in m3, not m0: Nightly's `just gate` runs the full suite, so a skipped test still surfaces within a day. The fixing PR
 lists each culprit under `## Caused by` and adds a `select.test.py` case per bug.
 
 - **Test-only moq-net diffs build without `async`.** Since the test phase takes

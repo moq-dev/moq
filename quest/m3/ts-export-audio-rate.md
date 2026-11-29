@@ -42,5 +42,4 @@ Also found by the retroactive review of
   are placed. Caused by [moq-dev/moq#9636](https://github.com/moq-dev/moq/pull/9636) (found by
   reviewer).
 
-This quest does not gate 0.22.0. It stays in m1 only while #9839 holds its claim; once that claim
-ends, move it to m3 with `quest mv`.
+This quest does not gate 0.22.0.
