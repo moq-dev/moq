@@ -13179,7 +13179,7 @@ mod serve_group_test {
 		write_group(&mut track, 5000, 5000);
 		let waiter = kio::Waiter::noop();
 		// Drop every lookup and miss the handler is asked, as one holding nothing there does.
-		let mut settle = |run: &mut TrackRun, writer: &mut Writer<_, _>| {
+		let settle = |run: &mut TrackRun, writer: &mut Writer<_, _>| {
 			for _ in 0..100 {
 				let _ = run.poll_step(writer, &waiter);
 				while let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) {
