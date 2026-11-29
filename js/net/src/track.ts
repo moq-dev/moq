@@ -708,6 +708,7 @@ function lose(sink: TrackState, key: bigint): void {
 	if (!lost) return;
 	insertRun(lost, key, key + 1n);
 	if (lost.length > LOST_KEPT) lost.splice(0, lost.length, { start: lost[0].start, end: (lost.at(-1) as Run).end });
+	sink.lostChanged.update((revision) => revision + 1);
 }
 
 // Take a group's mirror out of `sink`, so its subscriber can no longer receive it.
@@ -821,6 +822,8 @@ class TrackState {
 	// or failed), or gained or started below its newest, which its probe judges again; undefined until
 	// it first probes. Past LOST_KEPT runs they fold into the span covering them all, judged again whole.
 	lost?: Run[];
+	// Bumped whenever `lost` records a group, so a parked read probes its fills again.
+	lostChanged = new Signal(0);
 	// First timestamps mutate group state rather than track state, so held groups
 	// watch this revision as well as arrivals when enforcing latency after handoff.
 	timelineChanged = new Signal(0);
@@ -4980,6 +4983,13 @@ export class Subscriber {
 		for (;;) {
 			at = delivered.runEnd(at) ?? at;
 			if (at >= edge.key) return at;
+			// No fill is asked outside the window, so the walk seeks to its next range.
+			if (!this.#judges(at, drift.scope)) {
+				const next = drift.scope ? undefined : this.#window.next(at);
+				if (next === undefined) return at;
+				at = next;
+				continue;
+			}
 			const here = this.#reach(at, drift.end, drift.scope);
 			if (here === undefined || edge.at - here < widest || this.#awaitsStart(at, drift)) return at;
 			// The keys sharing its reach: a cached group alone, else up to the next group cached or gone.
@@ -5550,7 +5560,7 @@ export class Subscriber {
 			let live = max(delivered.runEnd(0n) ?? 0n, read);
 			if (edge !== undefined && subscriber.#state.info.peek()?.unchecked !== true) {
 				for (; live < edge.key; live++) {
-					if (delivered.has(live)) continue;
+					if (delivered.has(live) || !subscriber.#judges(live, drift.scope)) continue;
 					const reach = subscriber.#reach(live, drift.end, drift.scope);
 					if (reach === undefined || edge.at - reach < drift.budget.widest()) break;
 				}
@@ -6637,6 +6647,8 @@ export class Subscriber {
 					})
 				: []),
 			this.#state.startChanged.changed(fn),
+			// A group lost, gained, or started below the newest may make a gap below it fillable.
+			this.#state.lostChanged.changed(fn),
 			// A group starting may settle a time end, or move the cap it holds reads back with.
 			...(this.#window.settled ? [] : [this.#state.timelineChanged.changed(fn)]),
 			// Accepting the track may refuse a time anchor, with no group arriving to say so.
