@@ -27,7 +27,7 @@ Changes:
    - Deduplicate `qmux::Error::Closed` vs `Error::ConnectionClosed` (`rs/qmux/src/error.rs`).
    - Hide `qmux::tcp::adopt` if it is only internal plumbing, and validate `js/qmux` `SendStream.resetAt` against `bytesWritten` instead of racy `bytesSent`.
 4. **`kio` cleanup (before `kio` `0.7.0` cut):**
-   - Rename `ProducerWeak` / `ConsumerWeak` (`rs/kio/src/weak.rs`) or make them hold a real `std::sync::Weak` (today they hold a strong `Arc<Channel<T>>`), and align `ProducerWeak::produce` with `Weak::upgrade`.
+   - Rename `ProducerWeak` / `ConsumerWeak` (`rs/kio/src/weak.rs`) while preserving their strong state retention (`Arc<Channel<T>>`, required so lazy tracks can read terminal `NotFound` after a temporary request drops); keep `kio::Weak` for links that do not retain state, and align upgrade/produce verb naming.
    - Change `Producer::close(&self)` (`rs/kio/src/producer.rs`) to return `Result<(), Closed>` (or `bool`) instead of a live mutex read guard `Ref<'_, T>`.
    - Unify `Lock::is_clone` / `Shared::same_channel` / `Queue::same_channel` naming.
    - Align `kio::clock::Installed` naming/scoping and `clock::origin()` with `@moq/clock`, and reconcile `Instant::duration_since` / `Sub` saturation behavior with its doc comment.

@@ -28,11 +28,13 @@ Items:
 6. **`@moq/obs` and `@moq/publish` (`js/obs/src/`, `js/publish/src/source/file.ts`):**
    - Add an optional `AbortSignal` / connect timeout to `@moq/obs` `connect()` so a hanging socket can be cancelled, and add optional `token?: string` on `Source` (`addSource`).
    - Add `out.error` to `Publish.Source.File` instead of only logging decode failures to `console.error`.
-7. **`@moq/auth` and `@moq/stats` validation (`js/auth/src/contract.ts`, `js/auth/src/cli.ts`, `js/stats/src/{frame,track}.ts`):**
+7. **`@moq/auth`, `@moq/stats`, `@moq/msf`, and `@moq/net` additive & validation fixes (`js/auth/src/contract.ts`, `js/auth/src/cli.ts`, `js/stats/src/{frame,track}.ts`, `js/msf/src/catalog.ts`, `js/net/src/error.ts`):**
    - Constrain `Request.end.duration` to finite non-negative numbers and `Peer.expires` to `UnixSecondsSchema`; fix `js/auth` CLI `--issued 0` and strict integer parsing in `parseUnixTimestamp`.
    - Constrain `js/stats` `counter` to non-negative integers and validate `epoch` in `bucketTrack`.
+   - Add `generatedAt` and `isComplete` to `js/msf` `CatalogSchema` / `WireCatalogSchema`, export `DEFAULT_NAME = "catalog"`, and constrain `jitter` and `delay` to finite non-negative numbers.
+   - Add missing `StreamCode.WrongSize` (`0x37`) to `js/net/src/error.ts`.
 
-Public API: additive only (`AbortSignal`, `Source.token`, `Source.File.out.error`). Wire: none. Add targeted unit tests for each fix.
+Public API: additive only (`AbortSignal`, `Source.token`, `Source.File.out.error`, `js/msf` fields/`DEFAULT_NAME`, `StreamCode.WrongSize`). Wire: none. Add targeted unit tests for each fix.
 
 ## Related
 

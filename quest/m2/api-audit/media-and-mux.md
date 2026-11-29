@@ -19,8 +19,7 @@ Changes:
    - `rs/moq-video/src/capture/mod.rs`: stop making `portal` `pub mod` under `cfg(test)` on non-Linux targets (use `pub(crate)` under `test`).
 2. **Align `moq-video` and `moq-audio`:**
    - Rename `moq_video::{encode,decode}::Kind` to `Backend` (matching `moq_audio::{encode,decode}::Backend` and eliminating the clash with `moq_audio::encode::Kind`).
-   - Add `#[non_exhaustive]` and `#[derive(Debug)]` to `moq_video::decode::Read` (and its variants), plus `#[derive(Debug)]` on `moq_video::Frame` and `moq_video::convert::Rgba`.
-   - Implement `Display` and `FromStr` on `moq_video::encode::Codec` (matching `moq_audio::encode::Codec`).
+   - Add `#[non_exhaustive]` to `moq_video::decode::Read` (and its variants).
    - Add `options()`, `max_delay()`, and `set_max_delay()` to `moq_video::decode::Consumer`, and align `moq_video::encode::Capture` with `moq_audio::encode::Capture` (nested `Options`, `retain` vs `on_demand`).
    - Make `moq_audio::Layout::Discrete(NonZeroU32)` reject zero at construction.
    - Align `moq_audio::Frame::new`, `moq_video::Frame::new`, and `moq_video::encode::Encoded::new` argument order with their struct fields `(timestamp, ...)`.

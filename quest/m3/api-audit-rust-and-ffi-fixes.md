@@ -11,7 +11,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit): âœ
 Items:
 
 1. **`rs/moq-msf/src/lib.rs`:** replace the `#[cfg(debug_assertions)]` `panic!` on reserved root-key collision in `Catalog::serialize` (which silently emits duplicate JSON keys in release builds) with a runtime `serde::ser::Error` in all builds (matching `rs/hang/src/catalog/root.rs`).
-2. **`rs/moq-ffi/src/audio.rs`:** catch and skip single-packet `moq_audio::Error::Decode` errors in `ConsumerInner::next()` instead of killing the audio stream (matching `rs/libmoq/src/audio.rs`).
+2. **`rs/moq-audio` & `rs/libmoq`:** handle corrupt input audio packets at the shared decoder's input-packet boundary (rather than matching `Error::Decode` in `moq-ffi`, which would also swallow loss-concealment failures) and remove `rs/libmoq/src/audio.rs`'s ad-hoc `Error::Decode` match.
 3. **`cpp/moq/include/moq/moq.hpp`:** fix `Awaiter::~Awaiter()` so `state_->continuation` is always cleared once same-thread resumption completes, preventing a `shared_ptr<State>` reference-cycle leak on every suspended `co_await`.
 4. **`rs/moq-mux/src/sync.rs`:** fix `sync::Producer` storing a fixed 3-element `parts: [Part; KINDS]` array that silently clobbers an earlier track when a second track of the same `Kind` is added.
 5. **`rs/moq-mux` and `rs/moq-json` guard and lock consistency:** align `Guard::drop` behavior on panic unwind and publish failure across `moq_json::snapshot::Guard`, `moq_mux::catalog::Guard`, and `moq_mux::container::Guard` (do not publish half-mutated catalogs while unwinding), and align mutex-poisoning handling across `moq_json::{snapshot,stream,window}`.
@@ -19,8 +19,9 @@ Items:
 7. **`rs/hang/src/catalog/{video/projection.rs,audio/layout.rs}`:** run `.check()` during `Projection::serialize` and `AudioConfig::serialize` so catalogs that `Deserialize` rejects cannot be serialized.
 8. **`rs/moq-archive/src/producer/mod.rs`:** do not silently return `Ok(())` when `TRACKS` fails with `NotFound`.
 9. **`rs/moq-auth/src/grant.rs` & `key.rs`:** validate `Grant::root` and `Grant::mounts` inside `Grant::validate`, and reject empty `key_ops: []` in `Jwk::operations` (matching `js/auth`).
+10. **Additive trait & API parity moved out of `m2`:** `FromStr`/`as_str` on `moq_auth::{KeyId, TokenId}`, `with_not_before` + `PartialEq, Eq` on `moq_auth::Claims`, `Debug` derives on `moq_auth::KeySet`, `moq_stats::produce::Config`, `moq_video::{decode::Read, Frame, convert::Rgba}`, `Display`/`FromStr` on `moq_video::encode::Codec`, `Deserialize` on `hang::health::{Health, Rendition, Connection, Evidence}`, and exposing `moq_stats::consume::Consumer::bucket` publicly.
 
-Public API: none. Wire: none. Add unit tests covering each fix.
+Public API: additive only (trait impls and `moq_stats::consume::Consumer::bucket`). Wire: none. Add unit tests covering each fix.
 
 ## Related
 

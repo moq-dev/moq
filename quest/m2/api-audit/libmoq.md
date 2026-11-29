@@ -13,7 +13,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-`0.22.0` API audit):
 Changes in `rs/libmoq` and `c/moq`:
 
 1. **Fix callback parameter order (`rs/libmoq/src/bandwidth.rs`):** change `moq_bandwidth_consumer_changed(consumer, user_data, on_status)` to `(consumer, on_status, user_data)` to match every other `libmoq` callback function, and update `c/moq` headers/callers.
-2. **Allow scale-less raw tracks (`rs/libmoq/src/api.rs`):** stop forcing `Timescale::MICRO` when `info == NULL` or `timescale_present == false` in `moq_publish_track`, so C callers can create scale-less tracks as `moq_publish_track_group` and `moq_publish_track_frame` already document.
+2. **Allow scale-less raw tracks without breaking `NULL` callers (`rs/libmoq/src/api.rs`):** keep `info == NULL` selecting `Timescale::MICRO` on both `moq_publish_track` and `moq_track_request_accept` so existing C/OBS callers passing `NULL` and writing microsecond timestamps do not silently break, and allow creating scale-less raw tracks explicitly via a non-`NULL` `info` struct (e.g. `timescale_present == false` or an explicit `unscaled` flag, applied consistently to both `moq_publish_track` and `moq_track_request_accept`).
 3. **Remove `401 | 403` sentinel (`rs/libmoq/src/api.rs`):** replace `moq_session_request_reject(req, code)`'s special-casing of `401 | 403` into `SessionError::Unauthorized` with a typed reject reason or dedicated unauthorized reject function.
 4. **Error & protocol parity (`rs/libmoq/src/error.rs`):**
    - Add the 4 missing `moq_protocol_kind` variants (`Unsupported`, `ControlTimeout`, `GroupTooLarge`, `Skip`).
