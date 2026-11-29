@@ -13,7 +13,7 @@
 
 - **Sub-second, no buffering spinners**: every group of frames rides its own QUIC stream. Under congestion, old video gets skipped while audio and fresh frames sail through.
 - **CDN scale, not SFU pain**: relays cache and fan out to millions of viewers without parsing media. No SDP, no ICE, no TURN; just dial a URL.
-- **Pull, not push**: nothing leaves a publisher until someone subscribes. Have 1,000 cameras? Only encode and upload the ones anyone is actually watching.
+- **Pull, not push**: nothing leaves a publisher until someone subscribes. Have 1,000 cameras? Only upload the ones anyone is actually watching, and with `moq import capture --video demand`, only encode them too.
 - **Per-viewer latency budgets**: 100 ms for a live call or remote operator, 10 s for bad Wi-Fi, or a pristine archive recording, all from the same broadcast and relay.
 - **Media plus any live data**: video, audio, chat, AI transcripts, game inputs, and telemetry share one connection with explicit priorities.
 - **Every platform, migrate one piece at a time**: Rust core, from-scratch TypeScript for browsers (WebTransport + WebCodecs with automatic WebSocket fallback), 7 native language bindings, and drop-in gateways for WebRTC, HLS/DASH, RTMP, SRT, and RTSP.
@@ -36,7 +36,7 @@ Want a real-world story? See how [autonomous boats run MoQ over cellular and Sta
 
 Full documentation lives at **[doc.moq.dev](https://doc.moq.dev)**.
 
-Install the `moq` CLI (macOS & Linux):
+Install the `moq` CLI on macOS (Apple Silicon) or Linux (x86\_64, aarch64, armv7; glibc 2.34+):
 
 ```sh
 curl -fsSL https://moq.sh | sh
@@ -72,7 +72,7 @@ Pick your use case to jump straight to the docs, tools, and source folders:
 Ready-to-run binaries and plugins ([docs](https://doc.moq.dev/bin/)):
 
 - **[`moq-relay`](rs/moq-relay)** ([docs](https://doc.moq.dev/bin/relay/)): scalable relay server with RAM caching, JWT auth, multi-region clustering, HTTP/metrics, and zero-downtime upgrades.
-- **[`moq-cli`](rs/moq-cli)** (`moq`, [docs](https://doc.moq.dev/bin/cli)): all-in-one CLI media router to pipe FFmpeg, capture cameras and screens natively, play in a window, transcode ABR ladders on demand, record to S3/MP4, and [inspect relays](https://doc.moq.dev/bin/inspect).
+- **[`moq-cli`](rs/moq-cli)** (`moq`, [docs](https://doc.moq.dev/bin/cli)): all-in-one CLI media router to pipe FFmpeg, capture cameras and screens natively, play in a window, transcode ABR ladders on demand, record to S3/MP4, and [inspect relays](https://doc.moq.dev/bin/inspect). Capture, windowed playback, and transcoding are off by default: build with the `capture`, `play`, and `transcode` Cargo features (see [`rs/moq-cli/Cargo.toml`](rs/moq-cli/Cargo.toml)).
 - **Plugins & studio**: [OBS Studio plugin](cpp/obs) ([docs](https://doc.moq.dev/bin/obs)), [GStreamer plugin](rs/moq-gst) ([docs](https://doc.moq.dev/bin/gstreamer)), and [moq-studio](https://github.com/moq-dev/studio) (native GPU streaming studio).
 - **Drop-in gateways**: bridge legacy stacks via `moq import` / `moq export` or embed the Rust crates directly: [WebRTC (WHIP/WHEP)](rs/moq-webrtc) ([docs](https://doc.moq.dev/bin/webrtc)), [HLS/DASH](rs/moq-hls) ([docs](https://doc.moq.dev/bin/hls)), [RTMP/E-RTMP](rs/moq-rtmp) ([docs](https://doc.moq.dev/bin/rtmp)), [SRT](rs/moq-srt) ([docs](https://doc.moq.dev/bin/srt)), [RTSP](rs/moq-rtsp), and [MPEG-TS](rs/moq-mux) ([docs](https://doc.moq.dev/bin/ts)).
 
