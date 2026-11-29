@@ -803,7 +803,8 @@ pub struct moq_datagram {
 /// Publisher-side raw track properties.
 ///
 /// A null [moq_publish_track] `info` pointer uses the moq-net defaults, including a zero max
-/// age, and so does a zero-initialized struct.
+/// age, but with a microsecond timescale, and so does a zero-initialized struct. Set
+/// `timescale_present` with a zero `timescale` for a scale-less track.
 #[repr(C)]
 pub struct moq_track_info {
 	/// Priority, used to break ties between subscriptions of equal subscriber priority.
@@ -818,7 +819,9 @@ pub struct moq_track_info {
 	/// served.
 	pub max_age_unlimited: bool,
 
-	/// Per-frame timescale in ticks per second.
+	/// Per-frame timescale in ticks per second, or zero for a scale-less track, whose frames
+	/// carry an unscaled key (`has_scale` false) instead of a time. Ignored unless
+	/// `timescale_present` is set.
 	pub timescale: u64,
 	/// Whether `timescale` is set. When false, a microsecond timescale applies.
 	pub timescale_present: bool,
@@ -865,7 +868,10 @@ impl TryFrom<&moq_track_info> for moq_net::track::Info {
 			.with_priority(info.priority)
 			.with_max_age((!info.max_age_unlimited).then(|| std::time::Duration::from_micros(info.max_age_us)));
 		if info.timescale_present {
-			out = out.with_timescale(moq_net::Timescale::new(info.timescale)?);
+			out = out.with_timescale(match info.timescale {
+				0 => None,
+				scale => Some(moq_net::Timescale::new(scale)?),
+			});
 		}
 		let refresh = moq_net::track::Refresh::default()
 			.with_ratio(info.refresh_present.then_some(info.refresh))
@@ -1497,6 +1503,23 @@ pub unsafe extern "C" fn moq_error_protocol(out: *mut moq_protocol_error) -> i32
 		0
 	} else {
 		Error::NotFound.code()
+	}
+}
+
+/// What to do after the most recent failed call on the calling thread: ask the same source
+/// again, find another route, or give up.
+///
+/// Returns a positive [moq_retry] discriminant, or `MOQ_ERROR_NOT_FOUND` when no error has
+/// been recorded on this thread. Same lifetime as [moq_error]: only meaningful after a call
+/// returned a negative code, and read from inside a status callback for the error it delivers.
+/// A session close answers `MOQ_RETRY_SAME` whatever its code, so check
+/// [moq_error_protocol] for an auth refusal first before reconnecting.
+#[unsafe(no_mangle)]
+pub extern "C" fn moq_error_retry() -> i32 {
+	// Do not go through `enter`: a miss must not overwrite the last error we are inspecting.
+	match ffi::last_retry() {
+		Some(retry) => retry as i32,
+		None => Error::NotFound.code(),
 	}
 }
 
@@ -2268,20 +2291,38 @@ pub unsafe extern "C" fn moq_session_request_accept(
 	})
 }
 
-/// Reject a session request with an HTTP-style status code.
+/// Why a session request is rejected, as [moq_session_request_reject] sends it.
+#[repr(C)]
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+#[derive(Clone, Copy, Debug)]
+pub enum moq_session_reject {
+	/// An application error carrying the call's `code`.
+	MOQ_SESSION_REJECT_APP = 0,
+	/// The protocol's unauthorized close: the peer's credentials do not grant the session, so
+	/// retrying with the same ones fails again.
+	MOQ_SESSION_REJECT_UNAUTHORIZED = 1,
+}
+
+/// Reject a session request.
 ///
-/// 401 and 403 are sent as the protocol's unauthorized close; every other code is sent
-/// as an application error. Consumes the request handle. Returns a zero on success, or
-/// a negative code on failure.
+/// `reason` is a [moq_session_reject] discriminant. `code` is the application error code for
+/// `MOQ_SESSION_REJECT_APP` and must be zero for any other reason. Consumes the request handle,
+/// unless the arguments are invalid. Returns a zero on success, or a negative code on failure.
 #[unsafe(no_mangle)]
-pub extern "C" fn moq_session_request_reject(request: u32, code: u16) -> i32 {
+pub extern "C" fn moq_session_request_reject(request: u32, reason: u32, code: u16) -> i32 {
 	ffi::enter(move || {
 		let request = ffi::parse_id(request)?;
-		let request = State::lock().server.request_take(request)?;
-		let reject = match code {
-			401 | 403 => moq_net::SessionError::Unauthorized,
-			code => moq_net::SessionError::App(code),
+		let reject = match reason {
+			v if v == moq_session_reject::MOQ_SESSION_REJECT_APP as u32 => moq_net::SessionError::App(code),
+			v if v == moq_session_reject::MOQ_SESSION_REJECT_UNAUTHORIZED as u32 && code == 0 => {
+				moq_net::SessionError::Unauthorized
+			}
+			v if v == moq_session_reject::MOQ_SESSION_REJECT_UNAUTHORIZED as u32 => {
+				return Err(Error::InvalidConfig("an unauthorized reject carries no code".into()));
+			}
+			_ => return Err(Error::InvalidCode),
 		};
+		let request = State::lock().server.request_take(request)?;
 		// Rejecting only queues the close, so this never waits on the network.
 		Ok::<_, Error>(pollster::block_on(request.reject(reject))?)
 	})
@@ -3711,7 +3752,7 @@ pub unsafe extern "C" fn moq_publish_catalog_section_remove(
 /// as-is to subscribers using [moq_consume_track]. Use it for non-media tracks
 /// (control channels, JSON metadata, etc.), or pair it with
 /// [moq_publish_video_config] / [moq_publish_audio_config] to also describe the
-/// track in the catalog. Pass NULL for `info` to use moq-net defaults.
+/// track in the catalog. Pass NULL for `info` to use the [moq_track_info] defaults.
 ///
 /// Returns a non-zero handle to the track on success, or a negative code on failure.
 ///
@@ -3737,7 +3778,7 @@ pub unsafe extern "C" fn moq_publish_track(
 ///
 /// # Safety
 /// - `info` must be NULL or a valid pointer to a [moq_track_info] struct.
-unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track::Info, Error> {
+pub(crate) unsafe fn parse_track_info(info: *const moq_track_info) -> Result<moq_net::track::Info, Error> {
 	// Default raw tracks to a microsecond timescale even when no info is given.
 	match unsafe { info.as_ref() } {
 		Some(info) => moq_net::track::Info::try_from(info),
