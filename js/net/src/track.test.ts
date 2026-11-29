@@ -7710,6 +7710,35 @@ test("a fold keeps the keys below a group outside the window ended at a gap's to
 	}
 });
 
+// A cached group ended by its own end judges itself by it, not by the group above, whose leading
+// frames may start before that end. Mirrors the Rust
+// `a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh`.
+test("a fold keeps a group outside the window its own end keeps fresh", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
+	try {
+		const reader = producer.subscribe({ ranges: [{ start: 0n, end: 20n }, { start: 200n }] });
+		putGroup(producer, 0n, 0);
+		putGroup(producer, 200n, 150);
+		putGroup(producer, 230n, 160);
+		const ended = producer.createGroup(199n);
+		ended.writeFrame(textFrame("x", Timestamp.fromMillis(140)));
+		ended.finishAt(200n);
+		await clock.advance(Duration.millis(50));
+		putGroup(producer, 300n, 260);
+		const delivered = new Delivered();
+		for (const key of [0n, 200n, 230n, 300n]) delivered.add(key);
+		hooks.forgetPastBudget(reader, delivered, { budget: Budget.uniform(100), ranges: undefined });
+		// 199 ends 60 ms behind the edge, though 200 starts presenting 110 ms behind it.
+		expect(delivered.has(199n)).toBe(false);
+		reader.close();
+	} finally {
+		producer.close();
+		installed.close();
+	}
+});
+
 // What an arrival read's budget fold writes off, over random groups landing in any order (stamped,
 // empty, or yet to start), groups starting, the clock moving, budgets moving, and the cache evicting,
 // is only what each key's own successor puts past the budget then: a reader that folded asks for no

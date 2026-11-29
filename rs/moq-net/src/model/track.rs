@@ -3186,23 +3186,26 @@ impl TrackState {
 	/// as its own successor judges it.
 	///
 	/// Keys between two groups that bound them, which the track caches or let go of, share a
-	/// successor, so it judges the newest key of each gap and the key just below each such
-	/// group, as one the track does not hold. A group the track holds is at least as stale as
-	/// that, its own end bounding it no later than its successor, so one judgment covers every
-	/// key in the stretch, held or not, never key by key.
+	/// successor, so a verdict: it judges the newest key of each gap and the key just below each
+	/// such group, as one the track does not hold, never key by key. A group the track holds
+	/// without an end of its own is judged exactly so. One with an explicit end is judged by it
+	/// too, since its successor's leading frames may start presenting before that end.
 	///
 	/// A group landing late restarts the clock of the keys below it, and an unstamped one leaves
 	/// their reach unbounded, so no group above them stands in for their own verdict.
 	fn drifted_through(&self, keys: ops::Range<u64>, delivered: &Delivered, edge: &Edge, budget: Duration) -> bool {
-		let bounds = keys.start + 1..=keys.end;
-		let groups = (self.lookup.range(bounds.clone()))
-			.filter(|(_, slot)| slot.succeeds())
-			.map(|(&key, _)| key)
-			.chain(self.departed.range(bounds).map(|(&key, _)| key));
-		let mut judged: Vec<u64> = (delivered.gaps(keys.clone()).map(|gap| gap.end - 1))
-			.chain(groups.map(|group| group - 1))
-			.filter(|key| !delivered.contains(*key))
-			.collect();
+		// Each key, and whether its own end counts.
+		let mut judged: Vec<(u64, bool)> = delivered.gaps(keys.clone()).map(|gap| (gap.end - 1, false)).collect();
+		for (&key, slot) in self.lookup.range(keys.start..=keys.end) {
+			if key > keys.start && slot.succeeds() {
+				judged.push((key - 1, false));
+			}
+			if key < keys.end && slot.group.end().is_some() {
+				judged.push((key, true));
+			}
+		}
+		judged.extend((self.departed.range(keys.start + 1..=keys.end)).map(|(&key, _)| (key - 1, false)));
+		judged.retain(|(key, _)| !delivered.contains(*key));
 		judged.sort_unstable();
 		judged.dedup();
 		let mut above = Walk {
@@ -3213,9 +3216,9 @@ impl TrackState {
 			successor: None,
 			departed: None,
 		};
-		judged.into_iter().all(|key| {
+		judged.into_iter().all(|(key, own)| {
 			above.key = key;
-			self.drifted_by(key, edge, budget, false, &mut above)
+			self.drifted_by(key, edge, budget, own, &mut above)
 		})
 	}
 
@@ -10558,8 +10561,15 @@ struct Walk<'a> {
 	key: u64,
 	arrival: Seen<&'a Slot>,
 	successor: Seen<&'a Slot>,
-	/// The first departed group above, whatever bounds it from above.
-	departed: Seen<&'a Departed>,
+	departed: Option<Scanned<'a>>,
+}
+
+/// The first departed group a search found above `from`, among those below `until`, the
+/// exclusive bound it scanned to, or onward without one.
+struct Scanned<'a> {
+	from: u64,
+	until: Option<u64>,
+	found: Option<(u64, &'a Departed)>,
 }
 
 impl Walk<'_> {
@@ -10595,8 +10605,35 @@ impl<'a> Above<'a> for Walk<'a> {
 
 	fn departed(&mut self, held: Option<u64>) -> Option<(u64, &'a Departed)> {
 		let (state, key, servable) = (self.state, self.key, self.servable);
-		Self::reuse(&mut self.departed, key, || state.departed_above(key, servable, None))
-			.filter(|(gone, _)| held.is_none_or(|held| *gone < held))
+		if let Some(seen) = &mut self.departed
+			&& seen.from <= key
+		{
+			match seen.found {
+				Some((gone, record)) if key < gone => {
+					return held.is_none_or(|held| gone < held).then_some((gone, record));
+				}
+				Some(_) => {}
+				// None between `from` and `until`, so only past `until` is new: never past `held`,
+				// the group the track holds above `key`, so groups out of reach cost no scan.
+				None => {
+					let until = seen.until?;
+					if held.is_some_and(|held| held <= until) {
+						return None;
+					}
+					seen.from = key;
+					seen.until = held;
+					seen.found = state.departed_above(until.max(key + 1) - 1, servable, held);
+					return seen.found;
+				}
+			}
+		}
+		let found = state.departed_above(key, servable, held);
+		self.departed = Some(Scanned {
+			from: key,
+			until: held,
+			found,
+		});
+		found
 	}
 }
 
@@ -37119,6 +37156,44 @@ mod test {
 		write_group(&producer, 300);
 		assert_eq!(drain_groups(&mut subscriber), [300]);
 		assert!(!subscriber.record().delivered.contains(38), "38 is still owed");
+	}
+
+	/// A fetched group ended by its own end judges itself by it, not by the group above, whose
+	/// leading frames may start before that end.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_reader_keeps_a_fetched_group_its_own_end_keeps_fresh() {
+		let budget = Duration::from_millis(100);
+		let producer = track_producer("test", Info::timed().with_max_age(budget));
+		producer.received();
+		let dynamic = producer.requests();
+		let consumer = producer.consume();
+		let mut subscriber = producer.subscribe(Subscription::default().with_max(budget));
+		write_group(&producer, 0);
+		for (key, first) in [(200, 150), (230, 160)] {
+			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			group
+				.write_frame(Timestamp::from_millis(first).unwrap(), &b"x"[..])
+				.unwrap();
+			group.finish().unwrap();
+		}
+		assert_eq!(drain_groups(&mut subscriber), [230, 200, 0]);
+		let pending = consumer.fetch_group(199, None);
+		let request = dynamic.requested_fill_group().await.unwrap();
+		let mut fetched = request.accept(Info::timed()).unwrap().expect("a fresh group");
+		fetched
+			.write_frame(Timestamp::from_millis(140).unwrap(), &b"x"[..])
+			.unwrap();
+		fetched.finish_at(200).unwrap();
+		pending.await.unwrap();
+		elapse(&producer, budget / 2);
+		let mut edge = producer.create_group(group::Info { start: 300 }).unwrap();
+		edge.write_frame(Timestamp::from_millis(260).unwrap(), &b"x"[..])
+			.unwrap();
+		edge.finish().unwrap();
+		assert_eq!(drain_groups(&mut subscriber), [300]);
+		// 199 ends 60 ms behind the edge, though 200 starts presenting 110 ms behind it.
+		assert!(!subscriber.record().delivered.contains(199), "199 is still owed");
 	}
 
 	/// What a reader's budget fold writes off, over random groups landing in any order (stamped,

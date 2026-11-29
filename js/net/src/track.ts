@@ -4236,12 +4236,13 @@ export class Subscriber {
 
 	// Whether every key in `[start, end)`, cached or not, is stale under `drift`. Keys between two
 	// groups that bound them, which the track caches or let go of within this reader's window, or a
-	// closed reader kept the arrivals of, share a successor, so it judges the newest key and the key
-	// just below each such group, as one the track does not hold. A group the track holds is at least
-	// as stale as that, its own end bounding it no later than its successor, so one verdict covers
-	// every key in the stretch, held or not, never key by key. A group landing late restarts the clock
-	// of the keys below it, and an unstamped one leaves their reach unbounded, so no group above them
-	// stands in for their own. Mirrors the Rust `TrackState::drifted_through`.
+	// closed reader kept the arrivals of, share a successor, so a verdict: it judges the newest key and
+	// the key just below each such group, as one the track does not hold, never key by key. A group the
+	// track holds without an end of its own is judged exactly so. One with an explicit end is judged by
+	// it too, since its successor's leading frames may start presenting before that end. A group
+	// landing late restarts the clock of the keys below it, and an unstamped one leaves their reach
+	// unbounded, so no group above them stands in for their own. Mirrors the Rust
+	// `TrackState::drifted_through`.
 	#allStale(start: bigint, end: bigint, drift: Drift): boolean {
 		if (start >= end) return true;
 		// The keys just below group `key`, which it bounds. A failed group, or one outside the window,
@@ -4262,8 +4263,9 @@ export class Subscriber {
 			return true;
 		}
 		const timeline = this.#state.timeline;
-		for (let i = timelineIndex(timeline, start + 1n); i < timeline.length && timeline[i].start < end; i++) {
+		for (let i = timelineIndex(timeline, start); i < timeline.length && timeline[i].start < end; i++) {
 			const group = timeline[i];
+			if (group.end !== undefined && !this.#staleAt(group.start, drift)) return false;
 			if (!hooks.groupFailed(group) && this.#judges(group.start, drift.scope) && !stale(group.start))
 				return false;
 		}
