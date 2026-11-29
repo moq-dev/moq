@@ -2113,6 +2113,53 @@ async fn close_releases_the_port_under_live_connections() {
 	drop(conns);
 }
 
+/// A connection whose driver ends early still counts as drained, so `close` does not wait on it
+/// while the application holds the handle.
+#[tokio::test]
+async fn close_does_not_wait_on_a_dead_driver() {
+	let _guard = subscribe();
+
+	let factory = EndpointFactory::new();
+	let (server, client) = (factory.endpoint(), factory.endpoint());
+	let _client = client.dial(server.local_addr(), "localhost").unwrap();
+	let dead = server.accept().await.unwrap().accept().unwrap();
+	// The driver panics on its first poll, and `dead` keeps the connection alive.
+	dead.poison();
+	timeout(Duration::from_secs(5), server.close(0u32.into(), "done"))
+		.await
+		.expect("close waited on a connection whose driver ended");
+	drop(dead);
+}
+
+/// The endpoint hears a connection's end exactly once: moq-quic hands its freed handle to the next
+/// connection, which a repeat would remove.
+#[tokio::test]
+async fn a_dead_driver_reports_drained_once() {
+	let _guard = subscribe();
+
+	let factory = EndpointFactory::new();
+	let (server, client) = (factory.endpoint(), factory.endpoint());
+	let _first = client.dial(server.local_addr(), "localhost").unwrap();
+	let dead = server.accept().await.unwrap().accept().unwrap();
+	dead.poison();
+	timeout(Duration::from_secs(5), server.wait_all_draining())
+		.await
+		.expect("the dead connection never drained");
+
+	// The next connection takes the freed handle, and survives the dead one's drop.
+	let (conn, accepted) = tokio::try_join!(client.dial(server.local_addr(), "localhost").unwrap(), async {
+		server.accept().await.unwrap().accept().unwrap().await
+	})
+	.unwrap();
+	drop(dead);
+	let mut send = conn.open_uni(Default::default()).await.unwrap();
+	send.write_all(&b"hello"[..]).await.unwrap();
+	let mut recv = accepted.accept_uni().await.unwrap();
+	let mut buf = [0u8; 5];
+	recv.read_exact(&mut buf).await.unwrap();
+	assert_eq!(&buf, b"hello");
+}
+
 /// Closing right after a rebind releases the old port too, which the endpoint keeps receiving on
 /// until traffic arrives on the new socket.
 #[tokio::test]
