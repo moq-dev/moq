@@ -20,8 +20,12 @@ pub fn provider() -> Result<Provider, UnsupportedCpu> {
 	PROVIDER
 		.get_or_init(|| {
 			crate::cpu::check()?;
-			let provider =
+			let mut provider =
 				rind_rustls::default_provider().expect("rind-rustls refuses only the CPUs rind::cpu::check refuses");
+			// Multipath QUIC needs each packet key to seal per path (RFC 10069 section 2.4)
+			for suite in &mut provider.cipher_suites {
+				*suite = crate::multipath::suite(*suite);
+			}
 			Ok(Arc::new(provider))
 		})
 		.clone()

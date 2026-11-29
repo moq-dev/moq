@@ -445,11 +445,15 @@ fn cid_issuance_stops_before_the_space_is_held() {
 	let mut pair = exhausted();
 	assert_eq!(exhaust(&mut pair), 193);
 	let ch = *pair.server.connections.keys().next().unwrap();
-	let event = EndpointEvent(EndpointEventInner::NeedIdentifiers(pair.time, 1000));
+	let event = EndpointEvent(EndpointEventInner::NeedIdentifiers(
+		crate::path::Id::ZERO,
+		pair.time,
+		1000,
+	));
 	let Some(event) = pair.server.endpoint.handle_event(ch, event) else {
 		panic!("expected identifiers");
 	};
-	let ConnectionEventInner::NewIdentifiers(ids, _) = event.0 else {
+	let ConnectionEventInner::NewIdentifiers(_, ids, _) = event.0 else {
 		panic!("expected identifiers");
 	};
 	// 256 IDs, an eighth held in reserve

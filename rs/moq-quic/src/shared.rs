@@ -2,7 +2,7 @@ use std::{fmt, net::SocketAddr};
 
 use bytes::{Buf, BufMut, BytesMut};
 
-use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode};
+use crate::{Instant, MAX_CID_SIZE, ResetToken, coding::BufExt, packet::PartialDecode, path::Id as PathId};
 
 /// Events sent from an Endpoint to a Connection
 #[derive(Debug)]
@@ -12,14 +12,18 @@ pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 pub(crate) enum ConnectionEventInner {
 	/// A datagram has been received for the Connection
 	Datagram(DatagramConnectionEvent),
-	/// New connection identifiers have been issued for the Connection
-	NewIdentifiers(Vec<IssuedCid>, Instant),
+	/// New connection identifiers have been issued for the Connection, all for one path
+	NewIdentifiers(PathId, Vec<IssuedCid>, Instant),
 }
 
 /// Variant of [`ConnectionEventInner`].
 #[derive(Debug)]
 pub(crate) struct DatagramConnectionEvent {
+	/// The path whose connection ID the datagram's first packet named
+	pub(crate) path: PathId,
 	pub(crate) now: Instant,
+	/// The local IP address the datagram arrived at, if the socket reports it
+	pub(crate) local_ip: Option<std::net::IpAddr>,
 	pub(crate) arrival: Option<Instant>,
 	pub(crate) remote: SocketAddr,
 	pub(crate) ecn: Option<EcnCodepoint>,
@@ -75,13 +79,15 @@ pub(crate) enum EndpointEventInner {
 	Draining,
 	/// The connection has been drained
 	Drained,
-	/// The reset token and/or address eligible for generating resets has been updated
-	ResetToken(SocketAddr, ResetToken),
-	/// The connection needs connection identifiers
-	NeedIdentifiers(Instant, u64),
-	/// Stop routing connection ID for this sequence number to the connection
+	/// The reset token and/or address eligible for generating resets on a path has been updated
+	ResetToken(PathId, SocketAddr, ResetToken),
+	/// The connection needs connection identifiers for a path
+	NeedIdentifiers(PathId, Instant, u64),
+	/// Stop routing connection ID for this path and sequence number to the connection
 	/// When `bool == true`, a new connection ID will be issued to peer
-	RetireConnectionId(Instant, u64, bool),
+	RetireConnectionId(PathId, Instant, u64, bool),
+	/// The path is gone: stop routing its connection IDs, and forget its reset token
+	RetirePath(PathId),
 }
 
 /// Protocol-level identifier for a connection.
@@ -198,6 +204,8 @@ impl EcnCodepoint {
 
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct IssuedCid {
+	/// The path it addresses
+	pub(crate) path: PathId,
 	pub(crate) sequence: u64,
 	pub(crate) id: ConnectionId,
 	pub(crate) reset_token: ResetToken,

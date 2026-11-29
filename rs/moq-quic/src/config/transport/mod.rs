@@ -2,7 +2,7 @@
 
 use std::{
 	fmt,
-	num::{NonZeroU32, NonZeroU64},
+	num::{NonZeroU8, NonZeroU32, NonZeroU64},
 	sync::Arc,
 };
 
@@ -160,7 +160,22 @@ pub struct Config {
 	pub receive_timestamps: Option<NonZeroU32>,
 
 	/// How to construct each connection's congestion controller, BBRv3 by default
+	///
+	/// Each path of a multipath connection runs a controller of its own.
 	pub congestion: Arc<dyn congestion::Factory + Send + Sync>,
+
+	/// The most paths a connection keeps at once, counting the one the handshake ran on, or
+	/// `None` (the default) to refuse multipath ([RFC 10069])
+	///
+	/// A connection runs several paths only when both ends set this, and a client then opens them
+	/// with [`Connection::open_path`](crate::connection::Connection::open_path). Without it the
+	/// connection sends exactly what it would on one path. What a peer can make this end hold,
+	/// paths and their connection IDs and recovery state, scales with this limit and nothing the
+	/// peer sends. It needs non-empty local connection IDs and a TLS provider that protects
+	/// packets per path, which the endpoint checks when it dials or listens.
+	///
+	/// [RFC 10069]: https://www.rfc-editor.org/rfc/rfc10069
+	pub max_paths: Option<NonZeroU8>,
 
 	/// How unreliable datagrams are buffered
 	pub datagram: datagram::Config,
@@ -302,6 +317,7 @@ impl Default for Config {
 			receive_timestamps: None,
 
 			congestion: Arc::new(congestion::bbr3::Config::default()),
+			max_paths: None,
 
 			datagram: datagram::Config {
 				receive_buffer: Some(STREAM_RWND as usize),
@@ -338,6 +354,7 @@ impl fmt::Debug for Config {
 			ack_frequency,
 			receive_timestamps,
 			congestion: _,
+			max_paths,
 			datagram,
 			crypto_buffer_size,
 			allow_spin,
@@ -364,6 +381,7 @@ impl fmt::Debug for Config {
 			.field("ack_frequency", ack_frequency)
 			.field("receive_timestamps", receive_timestamps)
 			// congestion not debug
+			.field("max_paths", max_paths)
 			.field("datagram", datagram)
 			.field("crypto_buffer_size", crypto_buffer_size)
 			.field("allow_spin", allow_spin)

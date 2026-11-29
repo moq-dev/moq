@@ -58,6 +58,11 @@ pub struct FrameStats {
 	pub streams_blocked_uni: u64,
 	pub stop_sending: u64,
 	pub stream: u64,
+	pub path_abandon: u64,
+	pub path_status: u64,
+	pub max_path_id: u64,
+	pub paths_blocked: u64,
+	pub path_cids_blocked: u64,
 }
 
 impl FrameStats {
@@ -98,6 +103,11 @@ impl FrameStats {
 			Frame::AckFrequency(_) => self.ack_frequency += 1,
 			Frame::ImmediateAck => self.immediate_ack += 1,
 			Frame::HandshakeDone => self.handshake_done = self.handshake_done.saturating_add(1),
+			Frame::PathAbandon(_) => self.path_abandon += 1,
+			Frame::PathStatus(_) => self.path_status += 1,
+			Frame::MaxPathId(_) => self.max_path_id += 1,
+			Frame::PathsBlocked(_) => self.paths_blocked += 1,
+			Frame::PathCidsBlocked { .. } => self.path_cids_blocked += 1,
 		}
 	}
 }
@@ -129,6 +139,11 @@ impl std::fmt::Debug for FrameStats {
 			.field("STREAMS_BLOCKED_UNI", &self.streams_blocked_uni)
 			.field("STOP_SENDING", &self.stop_sending)
 			.field("STREAM", &self.stream)
+			.field("PATH_ABANDON", &self.path_abandon)
+			.field("PATH_STATUS", &self.path_status)
+			.field("MAX_PATH_ID", &self.max_path_id)
+			.field("PATHS_BLOCKED", &self.paths_blocked)
+			.field("PATH_CIDS_BLOCKED", &self.path_cids_blocked)
 			.finish()
 	}
 }
@@ -183,6 +198,24 @@ pub struct PathStats {
 	pub current_mtu: u16,
 }
 
+impl PathStats {
+	/// Add `other`'s counters to these, leaving the RTT, window, estimate, and MTU
+	pub(crate) fn add_counters(&mut self, other: &Self) {
+		self.congestion_events += other.congestion_events;
+		self.spurious_congestion_events += other.spurious_congestion_events;
+		self.lost_packets += other.lost_packets;
+		self.lost_bytes += other.lost_bytes;
+		self.sent_packets += other.sent_packets;
+		self.sent_plpmtud_probes += other.sent_plpmtud_probes;
+		self.lost_plpmtud_probes += other.lost_plpmtud_probes;
+		self.sent_bandwidth_probes += other.sent_bandwidth_probes;
+		self.sent_bandwidth_probe_bytes += other.sent_bandwidth_probe_bytes;
+		self.black_holes_detected += other.black_holes_detected;
+		self.cwnd_blocked += other.cwnd_blocked;
+		self.pacing_blocked += other.pacing_blocked;
+	}
+}
+
 /// Connection statistics
 #[derive(Debug, Default, Copy, Clone)]
 #[non_exhaustive]
@@ -195,7 +228,9 @@ pub struct Stats {
 	pub frame_tx: FrameStats,
 	/// Statistics about frames received on a connection
 	pub frame_rx: FrameStats,
-	/// Statistics related to the current transmission path
+	/// Statistics of the paths: each counter sums every path the connection ran, and the RTT,
+	/// congestion window, bandwidth estimate, and MTU are those of the path carrying data; see
+	/// [`Connection::path_stats`](crate::connection::Connection::path_stats) for each path's own
 	pub path: PathStats,
 	/// Connection-level receive flow control
 	pub credit: CreditStats,

@@ -31,6 +31,19 @@ impl CidQueue {
 		}
 	}
 
+	/// A queue for a path other than 0, starting from the first of the peer's CIDs to arrive for it
+	///
+	/// Any lower sequence number arriving later is already retired, as [`Inserted::Stale`].
+	pub(crate) fn new_path(cid: &NewConnectionId) -> Self {
+		let mut buffer = [None; Self::LEN];
+		buffer[0] = Some((cid.id, Some(cid.reset_token)));
+		Self {
+			buffer,
+			cursor: 0,
+			offset: cid.sequence,
+		}
+	}
+
 	/// Handle a `NEW_CONNECTION_ID` frame
 	///
 	/// Fails when its sequence number is past the window the connection ID limit allows.
@@ -159,6 +172,7 @@ mod tests {
 
 	fn cid(sequence: u64, retire_prior_to: u64) -> NewConnectionId {
 		NewConnectionId {
+			path: None,
 			sequence,
 			id: ConnectionId::new(&[0xAB; 8]),
 			reset_token: ResetToken::from([0xCD; crate::RESET_TOKEN_SIZE]),

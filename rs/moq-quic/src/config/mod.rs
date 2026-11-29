@@ -26,4 +26,8 @@ pub enum ConfigError {
 	/// This CPU lacks a feature that rind, the transport's cryptography, requires
 	#[error(transparent)]
 	UnsupportedCpu(#[from] moq_crypto::cpu::UnsupportedCpu),
+	/// [`max_paths`](transport::Config::max_paths) is set, but the endpoint issues empty
+	/// connection IDs or its TLS provider cannot protect packets per path (RFC 10069 section 2)
+	#[error("multipath needs non-empty connection IDs and a TLS provider with per-path packet protection")]
+	Multipath,
 }

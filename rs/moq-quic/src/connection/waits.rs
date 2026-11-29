@@ -79,6 +79,8 @@ pub(crate) struct Waits {
 	datagram: WaiterList,
 	/// For the peer to turn stale or live again under a keep-alive
 	stale: WaiterList,
+	/// For a path to change state
+	paths: WaiterList,
 	/// For something to transmit: the driver, woken by whatever the application queues
 	transmit: WaiterList,
 	handshake_data: Latch,
@@ -181,6 +183,16 @@ impl Waits {
 		self.stale.wake();
 	}
 
+	/// Register `waiter` for a path to change state
+	pub(crate) fn register_paths(&mut self, waiter: &Waiter) {
+		waiter.register(&mut self.paths);
+	}
+
+	/// A path changed state
+	pub(crate) fn wake_paths(&mut self) {
+		self.paths.wake();
+	}
+
 	/// Register `waiter` for something to transmit
 	pub(crate) fn register_transmit(&mut self, waiter: &Waiter) {
 		waiter.register(&mut self.transmit);
@@ -271,6 +283,7 @@ impl Waits {
 		self.ended.wake();
 		self.datagram.wake();
 		self.stale.wake();
+		self.paths.wake();
 		// A close still owes the peer its CONNECTION_CLOSE.
 		self.transmit.wake();
 		self.handshake_data.waiters.wake();

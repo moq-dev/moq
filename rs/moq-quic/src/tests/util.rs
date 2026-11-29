@@ -928,6 +928,7 @@ fn split_transmit(transmit: Transmit, buffer: &[u8]) -> Vec<(Transmit, Bytes)> {
 				ecn: transmit.ecn,
 				segment_size: None,
 				local_ip: transmit.local_ip,
+				local: transmit.local,
 			},
 			contents,
 		));

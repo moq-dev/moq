@@ -1,9 +1,10 @@
 use tracing::{debug, trace};
 
 use crate::Instant;
-use crate::connection::spaces::PacketSpace;
+use crate::connection::spaces::{NumberSpace, PacketSpace};
 use crate::crypto::{KeyPair, PacketKey};
 use crate::packet::{Packet, PartialDecode, SpaceId};
+use crate::path::Id as PathId;
 use crate::token::ResetToken;
 use crate::{RESET_TOKEN_SIZE, TransportError};
 
@@ -57,10 +58,12 @@ pub(super) struct UnprotectHeaderResult {
 	pub(super) stateless_reset: bool,
 }
 
-/// Decrypts a packet's body in-place
+/// Decrypts a packet's body in-place, a packet that arrived on `path`, numbered in `numbers`
 pub(super) fn decrypt_packet_body(
 	packet: &mut Packet,
+	path: PathId,
 	spaces: &[PacketSpace; 3],
+	numbers: &[NumberSpace; 3],
 	conn_key_phase: bool,
 	prev_crypto: Option<&PrevCrypto>,
 	next_crypto: Option<&KeyPair<Box<dyn PacketKey>>>,
@@ -70,14 +73,18 @@ pub(super) fn decrypt_packet_body(
 		return Ok(None);
 	}
 	let space = packet.header.space();
-	let rx_packet = spaces[space].rx_packet;
+	let rx_packet = numbers[space].rx_packet;
 	let number = packet.header.number().ok_or(None)?.expand(rx_packet + 1);
 	let packet_key_phase = packet.header.key_phase();
 
 	let mut crypto_update = false;
+	// Packet numbers order packets within a path alone, so a packet of another path than the one
+	// that ended the old keys' phase takes them while they are kept (RFC 10069 section 2.5)
 	let crypto = if packet_key_phase == conn_key_phase || space != SpaceId::Data {
 		&spaces[space].crypto.as_ref().unwrap().packet.remote
-	} else if let Some(prev) = prev_crypto.filter(|&crypto| crypto.end_packet.is_none_or(|(pn, _)| number < pn)) {
+	} else if let Some(prev) =
+		prev_crypto.filter(|&crypto| crypto.end_packet.is_none_or(|(p, pn, _)| p != path || number < pn))
+	{
 		&prev.crypto.remote
 	} else {
 		// We're in the Data space with a key phase mismatch and either there is no locally
@@ -88,8 +95,9 @@ pub(super) fn decrypt_packet_body(
 		&next_crypto.unwrap().remote
 	};
 
+	// Only the 1-RTT nonce combines the path ID; the handshake ran on path 0 (RFC 10069 section 2.4)
 	crypto
-		.decrypt(number, &packet.header_data, &mut packet.payload)
+		.decrypt(path, number, &packet.header_data, &mut packet.payload)
 		.map_err(|_| {
 			trace!("decryption failed with packet number {}", number);
 			None
@@ -134,13 +142,13 @@ pub(super) struct PrevCrypto {
 	/// The keys used for the previous key phase, temporarily retained to decrypt packets sent by
 	/// the peer prior to its own key update.
 	pub(super) crypto: KeyPair<Box<dyn PacketKey>>,
-	/// The incoming packet that ends the interval for which these keys are applicable, and the time
-	/// of its receipt.
+	/// The incoming packet that ends the interval for which these keys are applicable, by its
+	/// path and number, and the time of its receipt.
 	///
 	/// Incoming packets should be decrypted using these keys iff this is `None` or their packet
-	/// number is lower. `None` indicates that we have not yet received a packet using newer keys,
-	/// which implies that the update was locally initiated.
-	pub(super) end_packet: Option<(u64, Instant)>,
+	/// number is lower, or they came on another path. `None` indicates that we have not yet
+	/// received a packet using newer keys, which implies that the update was locally initiated.
+	pub(super) end_packet: Option<(PathId, u64, Instant)>,
 	/// Whether the following key phase is from a remotely initiated update that we haven't acked
 	pub(super) update_unacked: bool,
 }

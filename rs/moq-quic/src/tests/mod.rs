@@ -4032,7 +4032,7 @@ fn client_probe_acknowledges_ack_only_initial() {
 	let mut ranges = crate::range_set::ArrayRangeSet::new();
 	ranges.insert(0..1);
 	let mut ack = Vec::new();
-	frame::Ack::encode(0, &ranges, None, false, &mut ack);
+	frame::Ack::encode(None, 0, &ranges, None, false, &mut ack);
 	let now = pair.time;
 	let packet = pair
 		.server_conn_mut(server_ch)
@@ -5407,7 +5407,7 @@ fn immediate_ack_triggers_ack() {
 
 	let acks_after_connect = pair.client_conn_mut(client_ch).stats().frame_rx.acks;
 
-	pair.client_conn_mut(client_ch).immediate_ack();
+	pair.client_conn_mut(client_ch).immediate_ack(crate::path::Id::ZERO);
 	pair.drive_client(); // Send immediate ack
 	pair.drive_server(); // Process immediate ack
 	pair.drive_client(); // Give the client a chance to process the ack
@@ -6735,7 +6735,7 @@ fn application_close_in_initial_is_rejected() {
 	partial.finish(
 		&mut packet,
 		keys.header.local.as_ref(),
-		Some((0, keys.packet.local.as_ref())),
+		Some((crate::path::Id::ZERO, 0, keys.packet.local.as_ref())),
 	);
 
 	let event = client.handle(
@@ -7554,7 +7554,7 @@ fn late_prior_path_ack_keeps_later_ce() {
 		ranges.insert_one(largest);
 		let counts = pair.client_conn_mut(client_ch).ecn_counters(SpaceId::Data);
 		let mut payload = Vec::new();
-		frame::Ack::encode(0, &ranges, Some(&counts), false, &mut payload);
+		frame::Ack::encode(None, 0, &ranges, Some(&counts), false, &mut payload);
 		let packet = pair
 			.client_conn_mut(client_ch)
 			.forge_packet(now, SpaceId::Data, &payload);

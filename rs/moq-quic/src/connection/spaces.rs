@@ -13,18 +13,74 @@ use super::assembler::Assembler;
 use super::sent_packets::SentPackets;
 use super::slots::Slots;
 use crate::{
-	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, cid_queue::CidQueue, congestion,
-	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, range_set::ArrayRangeSet, shared::IssuedCid,
+	Dir, Duration, Instant, SocketAddr, StreamId, TransportError, VarInt, cid_queue::CidQueue, congestion,
+	connection::StreamsState, crypto::Keys, frame, packet::SpaceId, path::Id as PathId, range_set::ArrayRangeSet,
+	shared::IssuedCid,
 };
 
+/// What a connection keeps per encryption level, whatever path its packets take
 pub(super) struct PacketSpace {
 	pub(super) crypto: Option<Keys>,
+	/// Data to send
+	pub(super) pending: Retransmits,
+	/// Incoming cryptographic handshake stream
+	pub(super) crypto_stream: Assembler,
+	/// Current offset of outgoing cryptographic handshake stream
+	pub(super) crypto_offset: u64,
+	/// Number of packets sent in the current key phase, on every path, since the AEAD limits
+	/// count them all (RFC 10069 section 7.3)
+	pub(super) sent_with_keys: u64,
+}
+
+impl PacketSpace {
+	pub(super) fn new() -> Self {
+		Self {
+			crypto: None,
+			pending: Retransmits::default(),
+			crypto_stream: Assembler::new(),
+			crypto_offset: 0,
+			sent_with_keys: 0,
+		}
+	}
+
+	/// Drop the keys and the buffers only sending and receiving here used
+	pub(super) fn discard(&mut self) {
+		self.crypto = None;
+		self.pending = Retransmits::default();
+		self.crypto_stream = Assembler::new();
+	}
+
+	/// Whether `numbers` has something to send here: ACKs, or anything ack-eliciting
+	pub(super) fn can_send(&mut self, numbers: &NumberSpace, streams: &StreamsState) -> SendableFrames {
+		let acks = numbers.pending_acks.can_send();
+		let pending = !self.pending.is_empty(streams);
+		if !pending {
+			// Drop both drained queue capacity and obsolete per-stream credit updates. Merely
+			// testing them as unsendable would retain their slots until more traffic arrives.
+			self.pending = Retransmits::default();
+		}
+		let other = pending || numbers.ping_pending || numbers.immediate_ack_pending;
+
+		SendableFrames { acks, other }
+	}
+
+	/// Outgoing CRYPTO frames the peer has not acknowledged: those in flight, then those queued.
+	pub(super) fn unacked_crypto<'a>(&'a self, numbers: &'a NumberSpace) -> impl Iterator<Item = &'a frame::Crypto> {
+		numbers
+			.sent_packets
+			.range(..)
+			.filter_map(|(_, packet)| packet.retransmits.get())
+			.flat_map(|retransmits| &retransmits.crypto)
+			.chain(&self.pending.crypto)
+	}
+}
+
+/// One path's packet number space at one encryption level: what it sent and received
+pub(super) struct NumberSpace {
 	pub(super) dedup: Dedup,
 	/// Highest received packet number
 	pub(super) rx_packet: u64,
 
-	/// Data to send
-	pub(super) pending: Retransmits,
 	/// Packet numbers to acknowledge
 	pub(super) pending_acks: PendingAcks,
 
@@ -52,11 +108,6 @@ pub(super) struct PacketSpace {
 	/// packet's mark is counted by then, so only CE marks up to this count may be that path's.
 	pub(super) ecn_prior_ce: u64,
 
-	/// Incoming cryptographic handshake stream
-	pub(super) crypto_stream: Assembler,
-	/// Current offset of outgoing cryptographic handshake stream
-	pub(super) crypto_offset: u64,
-
 	/// The time the most recently sent retransmittable packet was sent.
 	pub(super) time_of_last_ack_eliciting_packet: Option<Instant>,
 	/// The time at which the earliest sent packet in this space will be considered lost based on
@@ -67,18 +118,14 @@ pub(super) struct PacketSpace {
 	pub(super) loss_probes: u32,
 	pub(super) ping_pending: bool,
 	pub(super) immediate_ack_pending: bool,
-	/// Number of packets sent in the current key phase
-	pub(super) sent_with_keys: u64,
 }
 
-impl PacketSpace {
+impl NumberSpace {
 	pub(super) fn new(now: Instant) -> Self {
 		Self {
-			crypto: None,
 			dedup: Dedup::new(),
 			rx_packet: 0,
 
-			pending: Retransmits::default(),
 			pending_acks: PendingAcks::new(),
 
 			next_packet_number: 0,
@@ -90,31 +137,23 @@ impl PacketSpace {
 			ecn_feedback: frame::EcnCounts::ZERO,
 			ecn_prior_ce: 0,
 
-			crypto_stream: Assembler::new(),
-			crypto_offset: 0,
-
 			time_of_last_ack_eliciting_packet: None,
 			loss_time: None,
 			loss_probes: 0,
 			ping_pending: false,
 			immediate_ack_pending: false,
-			sent_with_keys: 0,
 		}
 	}
 
-	/// Drop the keys and the buffers only sending and receiving here used, returning the packets
-	/// still in flight. What later checks read, such as whether the peer acknowledged anything
-	/// here, stays.
+	/// Drop what only sending and receiving here used, returning the packets still in flight.
+	/// What later checks read, such as whether the peer acknowledged anything here, stays.
 	pub(super) fn discard(&mut self) -> SentPackets {
-		self.crypto = None;
 		self.time_of_last_ack_eliciting_packet = None;
 		self.loss_time = None;
 		// Its probes can never be sent, and one left owed would read as a probe in flight
 		self.loss_probes = 0;
-		self.pending = Retransmits::default();
 		self.pending_acks = PendingAcks::new();
 		self.lost_packets = Slots::default();
-		self.crypto_stream = Assembler::new();
 		mem::take(&mut self.sent_packets)
 	}
 
@@ -130,10 +169,15 @@ impl PacketSpace {
 	/// waiting to be sent, then we retransmit in-flight data to reduce odds of loss. If there's no
 	/// in-flight data either, we're probably a client guarding against a handshake
 	/// anti-amplification deadlock and we just make something up.
+	///
+	/// A path that carries no data, as a backup while an available path answers, probes with a
+	/// PING alone (`data` false): its in-flight data went to the path carrying data instead.
 	pub(super) fn maybe_queue_probe(
 		&mut self,
+		pending: &mut Retransmits,
 		request_immediate_ack: bool,
 		has_ack_eliciting_data: bool,
+		data: bool,
 		streams: &mut StreamsState,
 	) {
 		if self.loss_probes == 0 {
@@ -146,7 +190,14 @@ impl PacketSpace {
 			self.immediate_ack_pending = true;
 		}
 
-		if !self.pending.is_empty(streams) {
+		if !data {
+			if !self.immediate_ack_pending {
+				self.ping_pending = true;
+			}
+			return;
+		}
+
+		if !pending.is_empty(streams) {
 			// There's real data to send here, no need to make something up
 			return;
 		}
@@ -169,7 +220,7 @@ impl PacketSpace {
 			if !packet.retransmits.is_empty(streams) {
 				// Remove retransmitted data from the old packet so we don't end up retransmitting
 				// it *again* even if the copy we're sending now gets acknowledged.
-				self.pending |= mem::take(&mut packet.retransmits);
+				*pending |= mem::take(&mut packet.retransmits);
 				taken += 1;
 			}
 		}
@@ -202,39 +253,30 @@ impl PacketSpace {
 		}
 	}
 
+	/// Queue everything in flight here to go out again, on whichever path carries data next:
+	/// retransmittable frames move to `pending`, and STREAM data is queued again while it stays
+	/// on its packet, so an ACK of either copy credits it
+	pub(super) fn resend_in_flight(&mut self, pending: &mut Retransmits, streams: &mut StreamsState) {
+		for packet in self.sent_packets.values_mut() {
+			*pending |= mem::take(&mut packet.retransmits);
+			if !packet.bandwidth_probe {
+				for frame in packet.stream_frames.iter() {
+					streams.retransmit(frame.clone());
+				}
+			}
+		}
+	}
+
 	/// Get the next outgoing packet number in this space
 	///
-	/// In the Data space, the connection's [`PacketNumberFilter`] must be used rather than calling
+	/// In the Data space, the path's [`PacketNumberFilter`] must be used rather than calling
 	/// this directly.
 	pub(super) fn get_tx_number(&mut self) -> u64 {
 		// TODO: Handle packet number overflow gracefully
 		assert!(self.next_packet_number < 2u64.pow(62));
 		let x = self.next_packet_number;
 		self.next_packet_number += 1;
-		self.sent_with_keys += 1;
 		x
-	}
-
-	pub(super) fn can_send(&mut self, streams: &StreamsState) -> SendableFrames {
-		let acks = self.pending_acks.can_send();
-		let pending = !self.pending.is_empty(streams);
-		if !pending {
-			// Drop both drained queue capacity and obsolete per-stream credit updates. Merely
-			// testing them as unsendable would retain their slots until more traffic arrives.
-			self.pending = Retransmits::default();
-		}
-		let other = pending || self.ping_pending || self.immediate_ack_pending;
-
-		SendableFrames { acks, other }
-	}
-
-	/// Outgoing CRYPTO frames the peer has not acknowledged: those in flight, then those queued.
-	pub(super) fn unacked_crypto(&self) -> impl Iterator<Item = &frame::Crypto> {
-		self.sent_packets
-			.range(..)
-			.filter_map(|(_, packet)| packet.retransmits.get())
-			.flat_map(|retransmits| &retransmits.crypto)
-			.chain(&self.pending.crypto)
 	}
 
 	/// Records that an ACK carrying `ecn` acknowledged a packet sent marked on an earlier path.
@@ -280,6 +322,19 @@ impl PacketSpace {
 	/// Whether any congestion-controlled packets in this space are not yet acknowledged or lost
 	pub(super) fn has_in_flight(&self) -> bool {
 		self.sent_packets.has_in_flight()
+	}
+}
+
+impl Index<SpaceId> for [NumberSpace; 3] {
+	type Output = NumberSpace;
+	fn index(&self, space: SpaceId) -> &NumberSpace {
+		&self.as_ref()[space as usize]
+	}
+}
+
+impl IndexMut<SpaceId> for [NumberSpace; 3] {
+	fn index_mut(&mut self, space: SpaceId) -> &mut NumberSpace {
+		&mut self.as_mut()[space as usize]
 	}
 }
 
@@ -354,9 +409,20 @@ pub(crate) struct Retransmits {
 	pub(super) stream_data_blocked: FxHashSet<StreamId>,
 	pub(super) crypto: VecDeque<frame::Crypto>,
 	pub(super) new_cids: Vec<IssuedCid>,
-	pub(super) retire_cids: Vec<u64>,
+	/// Each retired remote CID, by its path and sequence number
+	pub(super) retire_cids: Vec<(PathId, u64)>,
 	pub(super) ack_frequency: bool,
 	pub(super) handshake_done: bool,
+	/// Each path to send PATH_ABANDON for, with its error code
+	pub(super) path_abandon: Vec<(PathId, VarInt)>,
+	/// Each path whose latest status to send
+	pub(super) path_status: Vec<PathId>,
+	/// Whether a MAX_PATH_ID with the current limit is due
+	pub(super) max_path_id: bool,
+	/// Whether a PATHS_BLOCKED with the peer's current limit is due
+	pub(super) paths_blocked: bool,
+	/// Each path to send PATH_CIDS_BLOCKED for
+	pub(super) path_cids_blocked: Vec<PathId>,
 	/// For each enqueued NEW_TOKEN frame, a copy of the path's remote address
 	///
 	/// There are 2 reasons this is unusual:
@@ -377,7 +443,7 @@ pub(crate) struct Retransmits {
 }
 
 impl Retransmits {
-	pub(super) fn retire_cids(&mut self, cids: Range<u64>) -> Result<(), TransportError> {
+	pub(super) fn retire_cids(&mut self, path: PathId, cids: Range<u64>) -> Result<(), TransportError> {
 		// We don't bother counting in-flight frames because those are bounded by congestion control.
 		let num = cids.end.saturating_sub(cids.start);
 		if (self.retire_cids.len() as u64).saturating_add(num) > Self::MAX_PENDING_RETIRED_CIDS {
@@ -386,8 +452,30 @@ impl Retransmits {
 			));
 		}
 
-		self.retire_cids.extend(cids);
+		self.retire_cids.extend(cids.map(|seq| (path, seq)));
 		Ok(())
+	}
+
+	/// Queue `path`'s PATH_ABANDON, once
+	pub(super) fn abandon_path(&mut self, path: PathId, code: VarInt) {
+		if !self.path_abandon.iter().any(|&(p, _)| p == path) {
+			self.path_abandon.push((path, code));
+		}
+	}
+
+	/// Queue `path`'s latest status, once
+	pub(super) fn path_status(&mut self, path: PathId) {
+		if !self.path_status.contains(&path) {
+			self.path_status.push(path);
+		}
+	}
+
+	/// Drop what is queued only for `path`, which is gone
+	pub(super) fn forget_path(&mut self, path: PathId) {
+		self.path_status.retain(|&p| p != path);
+		self.path_cids_blocked.retain(|&p| p != path);
+		self.new_cids.retain(|cid| cid.path != path);
+		self.retire_cids.retain(|&(p, _)| p != path);
 	}
 
 	pub(super) fn is_empty(&self, streams: &StreamsState) -> bool {
@@ -411,6 +499,11 @@ impl Retransmits {
 			&& !self.ack_frequency
 			&& !self.handshake_done
 			&& self.new_tokens.is_empty()
+			&& self.path_abandon.is_empty()
+			&& self.path_status.is_empty()
+			&& !self.max_path_id
+			&& !self.paths_blocked
+			&& self.path_cids_blocked.is_empty()
 	}
 
 	/// Ensure `pending_retired` cannot grow without bound
@@ -450,6 +543,19 @@ impl ::std::ops::BitOrAssign for Retransmits {
 		self.ack_frequency |= rhs.ack_frequency;
 		self.handshake_done |= rhs.handshake_done;
 		self.new_tokens.extend_from_slice(&rhs.new_tokens);
+		for (path, code) in rhs.path_abandon {
+			self.abandon_path(path, code);
+		}
+		for path in rhs.path_status {
+			self.path_status(path);
+		}
+		self.max_path_id |= rhs.max_path_id;
+		self.paths_blocked |= rhs.paths_blocked;
+		for path in rhs.path_cids_blocked {
+			if !self.path_cids_blocked.contains(&path) {
+				self.path_cids_blocked.push(path);
+			}
+		}
 	}
 }
 
@@ -915,7 +1021,7 @@ impl PacketNumberFilter {
 		}
 	}
 
-	pub(super) fn peek(&self, space: &PacketSpace) -> u64 {
+	pub(super) fn peek(&self, space: &NumberSpace) -> u64 {
 		let n = space.next_packet_number;
 		if n != self.next_skipped_packet_number {
 			return n;
@@ -923,7 +1029,7 @@ impl PacketNumberFilter {
 		n + 1
 	}
 
-	pub(super) fn allocate(&mut self, rng: &mut (impl Rng + ?Sized), space: &mut PacketSpace) -> u64 {
+	pub(super) fn allocate(&mut self, rng: &mut (impl Rng + ?Sized), space: &mut NumberSpace) -> u64 {
 		let n = space.get_tx_number();
 		if n != self.next_skipped_packet_number {
 			return n;

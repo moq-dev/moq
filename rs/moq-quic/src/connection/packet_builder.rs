@@ -8,10 +8,13 @@ use crate::{
 	connection::ConnectionSide,
 	frame::{self, Close, FrameStruct},
 	packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
+	path::Id as PathId,
 };
 
 pub(super) struct PacketBuilder {
 	pub(super) datagram_start: usize,
+	/// The path it goes out on, whose number space it takes a packet number from
+	pub(super) path: PathId,
 	pub(super) space: SpaceId,
 	pub(super) partial_encode: PartialEncode,
 	pub(super) ack_eliciting: bool,
@@ -38,6 +41,7 @@ impl PacketBuilder {
 	)]
 	pub(super) fn new(
 		now: Instant,
+		path: PathId,
 		space_id: SpaceId,
 		dst_cid: ConnectionId,
 		buffer: &mut Vec<u8>,
@@ -79,24 +83,22 @@ impl PacketBuilder {
 			}
 		}
 
-		let space = &mut conn.spaces[space_id];
+		conn.spaces[space_id].sent_with_keys += 1;
+		let p = &mut conn.paths[path];
+		let numbers = &mut p.spaces[space_id];
 		let exact_number = match space_id {
-			SpaceId::Data => conn.packet_number_filter.allocate(&mut conn.rng, space),
-			_ => space.get_tx_number(),
+			SpaceId::Data => p.packet_number_filter.allocate(&mut conn.rng, numbers),
+			_ => numbers.get_tx_number(),
 		};
 
-		let span = trace_span!("send", space = ?space_id, pn = exact_number).entered();
+		let span = trace_span!("send", %path, space = ?space_id, pn = exact_number).entered();
 
-		let number = PacketNumber::new(exact_number, space.largest_acked_packet.unwrap_or(0));
+		let number = PacketNumber::new(exact_number, numbers.largest_acked_packet.unwrap_or(0));
 		let header = match space_id {
 			SpaceId::Data => Header::Short {
 				dst_cid,
 				number,
-				spin: if conn.spin_enabled {
-					conn.spin
-				} else {
-					conn.rng.random()
-				},
+				spin: if conn.spin_enabled { p.spin } else { conn.rng.random() },
 				key_phase: conn.key_phase,
 			},
 			SpaceId::Handshake => Header::Long {
@@ -122,7 +124,7 @@ impl PacketBuilder {
 			buffer[partial_encode.start] ^= FIXED_BIT;
 		}
 
-		let crypto = space.crypto.as_ref().unwrap();
+		let crypto = conn.spaces[space_id].crypto.as_ref().unwrap();
 		let (sample_size, tag_len) = (crypto.header.local.sample_size(), crypto.packet.local.tag_len());
 
 		// Each packet must be large enough for header protection sampling, i.e. the combined
@@ -155,6 +157,7 @@ impl PacketBuilder {
 
 		Some(Self {
 			datagram_start,
+			path,
 			space: space_id,
 			partial_encode,
 			exact_number,
@@ -186,6 +189,7 @@ impl PacketBuilder {
 		let ack_eliciting = self.ack_eliciting;
 		let exact_number = self.exact_number;
 		let space_id = self.space;
+		let path = self.path;
 		let (size, padded) = self.finish(conn, now, buffer);
 		let Some(sent) = sent else {
 			return;
@@ -204,16 +208,17 @@ impl PacketBuilder {
 			cap.refill(now);
 			cap.charge(size.into());
 		}
+		let p = &mut conn.paths[path];
 		let congestion = (size != 0).then(|| {
-			conn.path.congestion.on_sent(congestion::Sent {
+			p.data.congestion.on_sent(congestion::Sent {
 				now,
 				bytes: size,
-				in_flight: conn.path.in_flight.bytes + u64::from(size),
+				in_flight: p.data.in_flight.bytes + u64::from(size),
 			})
 		});
 
 		let packet = SentPacket {
-			path_generation: conn.path.generation(),
+			path_generation: p.data.generation(),
 			largest_acked: sent.largest_acked,
 			time_sent: now,
 			size,
@@ -222,28 +227,30 @@ impl PacketBuilder {
 			retransmits: sent.retransmits,
 			stream_frames: sent.stream_frames,
 			bandwidth_probe: sent.bandwidth_probe,
-			ecn: conn.path.sending_ecn && !sent.off_path,
+			ecn: p.data.sending_ecn && !sent.off_path,
 		};
 
-		conn.path.sent(exact_number, packet, &mut conn.spaces[space_id]);
-		conn.stats.path.sent_packets += 1;
-		conn.reset_keep_alive(now);
+		p.data.sent(exact_number, packet, &mut p.spaces[space_id]);
+		p.stats.sent_packets += 1;
+		conn.reset_keep_alive(now, path);
 		if size != 0 {
 			if ack_eliciting {
-				conn.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
+				let p = &mut conn.paths[path];
+				p.spaces[space_id].time_of_last_ack_eliciting_packet = Some(now);
 				if space_id == SpaceId::Data {
-					conn.heard_since_sent = false;
+					p.heard_since_sent = false;
 				}
 				if conn.permit_idle_reset {
 					conn.reset_idle_timeout(now, space_id);
 				}
 				conn.permit_idle_reset = false;
 			}
-			conn.set_loss_detection_timer(now);
+			conn.set_loss_detection_timer(now, path);
 			conn.bandwidth_probe.on_transmit(size);
 			if sent.bandwidth_probe {
-				conn.stats.path.sent_bandwidth_probes += 1;
-				conn.stats.path.sent_bandwidth_probe_bytes += u64::from(size);
+				let stats = &mut conn.paths[path].stats;
+				stats.sent_bandwidth_probes += 1;
+				stats.sent_bandwidth_probe_bytes += u64::from(size);
 			}
 		}
 	}
@@ -265,8 +272,11 @@ impl PacketBuilder {
 		buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
 		let encode_start = self.partial_encode.start;
 		let packet_buf = &mut buffer[encode_start..];
-		self.partial_encode
-			.finish(packet_buf, header_crypto, Some((self.exact_number, packet_crypto)));
+		self.partial_encode.finish(
+			packet_buf,
+			header_crypto,
+			Some((self.path, self.exact_number, packet_crypto)),
+		);
 
 		let len = buffer.len() - encode_start;
 		conn.qlog
