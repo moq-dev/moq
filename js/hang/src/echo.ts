@@ -66,7 +66,7 @@ export type Snapshot = z.infer<typeof SnapshotSchema>;
 /** What a viewer writes for one report: {@link Snapshot} with plain numbers, durations in milliseconds and walls in milliseconds since the MoQ epoch. */
 export type SnapshotInput = z.input<typeof SnapshotSchema>;
 
-/** `snapshot` as its JSON carries it, durations in whole milliseconds and walls in milliseconds since the MoQ epoch, ready for `JSON.stringify`. */
+/** `snapshot` as its JSON carries it, durations in whole milliseconds and walls in whole milliseconds since the MoQ epoch, ready for `JSON.stringify`. */
 export function toJSON(snapshot: Snapshot): unknown {
 	return toWire(snapshot);
 }

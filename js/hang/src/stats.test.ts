@@ -102,6 +102,18 @@ test("durations and walls parse as clock values", () => {
 	expect(echo.arrival?.wall).toEqual(Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + 1000));
 });
 
+test("a fractional clock value serializes as whole milliseconds that read back", () => {
+	const wall = Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + 1000.5);
+	const snapshot = {
+		renditions: { video: { stalled: Duration.millis(2.5), arrival: { timestamp: Duration.millis(33.7), wall } } },
+	};
+	const json = JSON.parse(JSON.stringify(Echo.toJSON(snapshot)));
+	expect(json).toEqual({ renditions: { video: { stalled: 2, arrival: { timestamp: 33, wall: 1000 } } } });
+	expect(Echo.SnapshotSchema.parse(json).renditions?.video.arrival?.wall).toEqual(
+		Wall.unixMillis(MOQ_EPOCH_UNIX_MILLIS + 1000),
+	);
+});
+
 test("writing a report keeps an extension's own JSON encoding", () => {
 	class Stamp {
 		toJSON(): string {
