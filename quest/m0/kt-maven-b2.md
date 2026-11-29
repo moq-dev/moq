@@ -23,7 +23,3 @@ repository). What is left:
 ## Waiting
 
 - moq-dev/moq: the backport of the maven.moq.dev publisher, [moq-dev/moq#9910](https://github.com/moq-dev/moq/pull/9910), merges into `release`, since only `release` and the release tags reach the `publish` Environment's write key; check `git show origin/release:.github/workflows/release-kt-ffi.yml` names `maven.moq.dev`.
-
-## Related
-
-- [Shrink moq-ffi's native libraries](/quest/m2/ffi-size.md) - smaller downloads; no longer a cut gate, since maven.moq.dev has no publishing limit

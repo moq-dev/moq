@@ -641,7 +641,7 @@ pub(crate) struct Server {
 	/// Builds each accepted client's identity against the listener's current roots.
 	pub(crate) tls: crate::tls::Serve,
 	/// Reloads the QUIC-LB peers for as long as the server runs.
-	_peers: Option<notify::RecommendedWatcher>,
+	_peers: Option<crate::util::Watcher>,
 }
 
 pub(crate) struct Options {
@@ -944,7 +944,7 @@ pub(crate) async fn accept(
 /// A forward socket, and the watcher that keeps its peers current.
 struct Forwarding {
 	forward: driver::forward::Forward,
-	watcher: notify::RecommendedWatcher,
+	watcher: crate::util::Watcher,
 }
 
 impl Forwarding {
@@ -955,7 +955,7 @@ impl Forwarding {
 
 		let reload = peers.clone();
 		let (path, own, bind) = (config.peers.clone(), id.clone(), config.bind);
-		let watcher = crate::watch::callback(std::slice::from_ref(&config.peers), move || {
+		let watcher = crate::util::watch(std::slice::from_ref(&config.peers), move || {
 			match read_peers(&path, &own, bind) {
 				Ok(map) => {
 					reload.set(map);
@@ -964,7 +964,7 @@ impl Forwarding {
 				Err(err) => tracing::warn!(%err, "failed to reload QUIC-LB peers; retaining the previous ones"),
 			}
 		})
-		.map_err(|err| Error::WatchPeers(err.to_string()))?;
+		.map_err(Error::WatchPeers)?;
 
 		let socket = std::net::UdpSocket::bind(config.bind).map_err(Error::BindForward)?;
 		let forward = driver::forward::Forward::new(socket, &id.0, peers, key.as_bytes(), max_udp_payload_size)
@@ -972,6 +972,18 @@ impl Forwarding {
 		tracing::info!(bind = %config.bind, "forwarding QUIC-LB packets");
 		Ok(Self { forward, watcher })
 	}
+}
+
+/// The peers file's server IDs, each with the address its packets forward to.
+#[cfg(feature = "toml")]
+fn parse_peers(text: &str) -> std::result::Result<std::collections::HashMap<ServerId, net::SocketAddr>, String> {
+	toml::from_str(text).map_err(|err| err.to_string())
+}
+
+/// The peers file is TOML, which this build cannot parse.
+#[cfg(not(feature = "toml"))]
+fn parse_peers(_text: &str) -> std::result::Result<std::collections::HashMap<ServerId, net::SocketAddr>, String> {
+	Err("parsing it needs the moq-tokio `toml` feature".to_string())
 }
 
 /// Read the peers file, skipping this server's own entry.
@@ -985,8 +997,7 @@ fn read_peers(path: &std::path::Path, own: &ServerId, bind: net::SocketAddr) -> 
 		reason,
 	};
 	let text = std::fs::read_to_string(path).map_err(|err| invalid(err.to_string()))?;
-	let peers: std::collections::HashMap<ServerId, net::SocketAddr> =
-		toml::from_str(&text).map_err(|err| invalid(err.to_string()))?;
+	let peers = parse_peers(&text).map_err(invalid)?;
 
 	let mut map = driver::forward::Map::default();
 	for (id, addr) in peers {
@@ -1366,6 +1377,7 @@ mod tests {
 
 	/// The peers file skips this server's own entry, so every server can share it, and refuses
 	/// the whole file for one entry this server could not forward to.
+	#[cfg(feature = "toml")]
 	#[test]
 	fn peers_file_is_shared_and_refused_whole() {
 		let dir = tempfile::tempdir().unwrap();

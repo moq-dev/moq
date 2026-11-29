@@ -90,7 +90,7 @@ impl Map {
 	}
 
 	/// Every peer, by server ID.
-	#[cfg(test)]
+	#[cfg(all(test, feature = "toml"))]
 	pub(crate) fn peers(&self) -> &HashMap<Box<[u8]>, SocketAddr> {
 		&self.by_id
 	}
