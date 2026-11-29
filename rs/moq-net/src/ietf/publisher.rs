@@ -7676,7 +7676,7 @@ impl FetchGroupWrite {
 			// A plain relayed object elides `fields` when its wire Object ID equals its ordinal.
 			(fields.map_or(self.index, |fields| fields.id), None)
 		} else if self.timed {
-			let (id, tie) = self.ids.next(timestamp)?;
+			let (id, tie) = self.ids.next(timestamp);
 			(id, Some(tie))
 		} else {
 			(self.index, Some(None))
@@ -8516,10 +8516,7 @@ impl GroupServe {
 									// A plain relayed object elides `fields` when its wire Object ID equals its ordinal.
 									(batched.fields.as_ref().map_or(ordinal, |fields| fields.id), None)
 								} else if self.timed {
-									let (id, tie) = match self.ids.next(batched.frame.timestamp) {
-										Ok(next) => next,
-										Err(err) => break 'serve Err(err),
-									};
+									let (id, tie) = self.ids.next(batched.frame.timestamp);
 									(id, Some(tie))
 								} else {
 									(ordinal, Some(None))
@@ -8576,10 +8573,7 @@ impl GroupServe {
 											// A plain relayed object elides `fields` when its wire Object ID equals its ordinal.
 											(next.fields.as_ref().map_or(ordinal, |fields| fields.id), None)
 										} else if self.timed {
-											let (id, tie) = match self.ids.next(next.timestamp) {
-												Ok(next) => next,
-												Err(err) => break 'serve Err(err),
-											};
+											let (id, tie) = self.ids.next(next.timestamp);
 											(id, Some(tie))
 										} else {
 											(ordinal, Some(None))
@@ -22420,8 +22414,8 @@ impl TimedIds {
 	}
 
 	/// The IDs of `group` read from where its cursor sits, which follow the ID of the frame
-	/// before it: [`Error::Unsupported`] when this copy no longer holds the frames that decide it,
-	/// and [`Error::TimestampMismatch`] when a timestamp before it decreases, as [`Self::next`].
+	/// before it, and its timestamps the highest before it, as [`Self::next`]:
+	/// [`Error::Unsupported`] when this copy no longer holds the frames that decide it.
 	fn at(group: &group::Consumer) -> Result<Self, Error> {
 		let prior = match group.index() {
 			// Even its first frame may not be the group's: `timed_frame` is `None` for any copy
@@ -22430,7 +22424,7 @@ impl TimedIds {
 				group.timed_frame(0).ok_or(Error::Unsupported)?;
 				None
 			}
-			index => Some(group.timed_entry(index - 1).ok_or(Error::Unsupported)??),
+			index => Some(group.timed_entry(index - 1).ok_or(Error::Unsupported)?),
 		};
 		Ok(Self {
 			start: group.start,
@@ -22445,16 +22439,13 @@ impl TimedIds {
 
 	/// The next frame's ID and its `TIMESTAMP_TIE`, `None` when zero. Its `timestamp` is in
 	/// the track's timescale, which every frame a group holds is. A timestamp below the
-	/// previous one is [`Error::TimestampMismatch`], as on lite-07: the draft forbids it, and
-	/// a lite-05/06 copy can still hold one.
-	fn next(&mut self, timestamp: crate::Timestamp) -> Result<(u64, Option<u64>), Error> {
-		let dts = timestamp.value();
-		if self.prior.is_some_and(|(_, prior)| dts < prior) {
-			return Err(Error::TimestampMismatch);
-		}
+	/// previous one, which the draft forbids and only a lite-05/06 copy holds, goes out at the
+	/// previous one, as on lite-07 (see `lite::Clock::encode_delta`).
+	fn next(&mut self, timestamp: crate::Timestamp) -> (u64, Option<u64>) {
+		let dts = self.prior.map_or(timestamp.value(), |(_, prior)| prior.max(timestamp.value()));
 		let (id, tie) = super::object::timestamp_object_id(self.start, self.prior.map(|(id, _)| id), dts);
 		self.prior = Some((id, dts));
-		Ok((id, (tie > 0).then_some(tie)))
+		(id, (tie > 0).then_some(tie))
 	}
 }
 
@@ -23613,9 +23604,10 @@ mod compression_tests {
 	}
 
 	/// A lite-05/06 copy may hold a timestamp below its predecessor, which draft-23 can't carry:
-	/// the ID assignment refuses it, whether it reads from frame 0 or resumes before or past it.
+	/// that frame goes out at the highest before it, the same whether a read starts at frame 0 or
+	/// resumes before or past it.
 	#[test]
-	fn timed_ids_refuse_a_decreasing_timestamp() {
+	fn timed_ids_raise_a_decreasing_timestamp() {
 		let ms = |ms| Timestamp::from_millis(ms).unwrap();
 		let track = track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
@@ -23631,21 +23623,22 @@ mod compression_tests {
 		}
 		let mut consumer = group.consume();
 
+		// Frame 2, at 20, goes out tied at 40: ID 41 with a tie of 1.
 		let mut ids = TimedIds::new(0);
-		assert_eq!(ids.next(ms(5)).unwrap(), (5, None));
-		assert_eq!(ids.next(ms(40)).unwrap(), (40, None));
-		assert!(matches!(ids.next(ms(20)), Err(Error::TimestampMismatch)));
+		assert_eq!(ids.next(ms(5)), (5, None));
+		assert_eq!(ids.next(ms(40)), (40, None));
+		assert_eq!(ids.next(ms(20)), (41, Some(1)));
 
+		// A read resuming at frame 2 sends it the same.
 		consumer.skip_to(2);
 		let mut ids = TimedIds::at(&consumer).unwrap();
-		assert!(matches!(ids.next(ms(20)), Err(Error::TimestampMismatch)));
-		// A tie is not a decrease.
-		assert_eq!(ids.next(ms(40)).unwrap(), (41, Some(1)));
+		assert_eq!(ids.next(ms(20)), (41, Some(1)));
 
-		// A read resuming past the decrease can't skip it.
+		// So does one resuming past it.
 		group.write_frame(ms(40), b"x".as_slice()).unwrap();
 		consumer.skip_to(3);
-		assert!(matches!(TimedIds::at(&consumer), Err(Error::TimestampMismatch)));
+		let mut ids = TimedIds::at(&consumer).unwrap();
+		assert_eq!(ids.next(ms(40)), (42, Some(2)));
 	}
 
 	/// A draft-22 copy holding Objects 0 and 2 derives draft-23 timestamp IDs once a gap declares

@@ -161,12 +161,14 @@ export function frameHeader(
 }
 
 /**
- * The wire time a frame at `ts` goes out at after one at `prev`. Lite-07's deltas are unsigned, so a
- * lower one, which only a lite-05/06 copy holds (a B-frame), rides at `prev`; that copy's other
- * viewers keep the times it received. Frame 0 (`implicit`) never moves: it sits at its group's start.
+ * The wire time a frame at `ts` goes out at, after frames whose highest time is `floor`, those a
+ * resumed stream omits included. Lite-07's deltas are unsigned, so a lower one, which only a
+ * lite-05/06 copy holds (a B-frame), rides at `floor`, the same whatever its stream's start; that
+ * copy's other viewers keep the times it received. Frame 0 (`implicit`) never moves: it sits at its
+ * group's start. Mirrors the Rust `Clock::encode_delta`.
  */
-function rideAbove(version: Version, ts: bigint, prev: bigint, implicit: boolean): bigint {
-	return hasGroupEnd(version) && !implicit && ts < prev ? prev : ts;
+function rideAbove(version: Version, ts: bigint, floor: bigint, implicit: boolean): bigint {
+	return hasGroupEnd(version) && !implicit && ts < floor ? floor : ts;
 }
 
 /**
@@ -3317,15 +3319,18 @@ export class Publisher {
 		// as `startFrame`. Skipping the head here is the only thing keeping those numbers
 		// honest; a group that ends before we reach it can't be served at all.
 		if (hooks.groupIndex(group) > startFrame) throw new Error(`group lacks frame ${startFrame}`);
+		// Lite-07 counts the first delta from the group's start, and GROUP_END from the last frame.
+		let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
+		// The highest timestamp so far, the frames skipped included, which `rideAbove` raises to.
+		let floor = prevTs;
 		while (hooks.groupIndex(group) < startFrame) {
 			const skipped = await race([hooks.readGroupFrame(group, compress), stream.closed]);
 			if (!skipped) {
 				throw new Error(`fetch group ended before the requested start ${startFrame}`);
 			}
+			if (stamp !== undefined) floor = max(floor, wireTime(skipped.frame.timestamp, stamp));
 		}
 
-		// Lite-07 counts the first delta from the group's start, and GROUP_END from the last frame.
-		let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
 		// Lite-07 omits frame 0's delta: the group starts at it.
 		let implicit = startFrame === 0;
 		for (let index = startFrame; endFrame === undefined || index <= endFrame; index++) {
@@ -3335,9 +3340,10 @@ export class Publisher {
 
 			let delta: bigint | undefined;
 			if (stamp !== undefined) {
-				const ts = rideAbove(this.version, wireTime(frame.timestamp, stamp), prevTs, implicit);
+				const ts = rideAbove(this.version, wireTime(frame.timestamp, stamp), floor, implicit);
 				delta = ts - prevTs;
 				prevTs = ts;
+				floor = max(floor, ts);
 			}
 
 			const header = frameHeader(
@@ -3458,6 +3464,9 @@ export class Publisher {
 			// Lite-07 omits frame 0's delta, since the group starts at it, counts a later stream's first
 			// delta from the group's start, and GROUP_END from the last timestamp sent.
 			let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
+			// The highest timestamp so far, the frames below the start included, which `rideAbove`
+			// raises to.
+			let floor = prevTs;
 			let implicit = startFrame === 0;
 			// Whether the cursor ever reached the requested start, which decides how the
 			// end of the group is read below. A received tail may already begin there.
@@ -3526,6 +3535,7 @@ export class Publisher {
 				// numbers what it gets from `startFrame`.
 				if (read.index < startFrame) {
 					nextUnsent = Math.max(nextUnsent, read.index + 1);
+					if (stamp !== undefined) floor = max(floor, wireTime(read.frame.timestamp, stamp));
 					continue;
 				}
 				const stop = stops?.at.peek().get(group.start);
@@ -3537,9 +3547,10 @@ export class Publisher {
 				let delta: bigint | undefined;
 				if (stamp !== undefined) {
 					// Convert each frame to the track's wire timescale.
-					const ts = rideAbove(this.version, wireTime(read.frame.timestamp, stamp), prevTs, implicit);
+					const ts = rideAbove(this.version, wireTime(read.frame.timestamp, stamp), floor, implicit);
 					delta = ts - prevTs;
 					prevTs = ts;
+					floor = max(floor, ts);
 				}
 
 				const header = options.meta

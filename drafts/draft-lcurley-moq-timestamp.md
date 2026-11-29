@@ -99,7 +99,7 @@ timestamp = Group ID + Object ID - TIMESTAMP_TIE
 ~~~
 
 ## Publisher Assignment
-A group's timestamps never decrease: a publisher MUST NOT write an object whose timestamp is below its predecessor's in the same group.
+A group's timestamps never decrease: a publisher MUST NOT write an object whose timestamp is below its predecessor's in the same group. A relay holding a group that does, such as one received over a protocol without this rule, sends each such object at the highest timestamp before it, the same whichever object a stream starts at.
 Because {{moqt}} requires Object IDs within a subgroup to strictly increase, consecutive frames that share the same decode timestamp (a tie) cannot reuse the same Object ID.
 For each frame with decode timestamp `dts` in a group starting at `group_id` (with `prev_oid` being the prior frame's Object ID, or unset for frame 0):
 

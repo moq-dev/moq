@@ -1068,25 +1068,28 @@ test("a live-only copy refuses a key from its cache too", async () => {
 	// A live subscription still gets it.
 	const live = producer.subscribe();
 	expect((await live.recvGroup())?.start).toBe(5n);
-	// So does one narrowed to a key later.
-	live.update({ ranges: [{ start: 5n }] });
-	const err = await live.recvGroup().catch((err: unknown) => err);
-	expect((err as StreamError).code).toBe(StreamCode.NotSupported);
+	// Narrowing it to a key later throws, changing nothing.
+	expect(() => live.update({ ranges: [{ start: 5n }] })).toThrow(
+		expect.objectContaining({ code: StreamCode.NotSupported }),
+	);
 	producer.close();
 });
 
-// The refusal lands before any read: a read right after a keyed update, or a keyed subscription to a
-// copy that already closed, never gets a cached group.
-test("a live-only copy refuses a key at once, after an update or a close", async () => {
+// The refusal lands before any read: a keyed update throws before changing the ranges, as the Rust
+// `Subscriber::update` returns `Unsupported`, and a keyed subscription to a copy that already closed
+// never gets a cached group.
+test("a live-only copy refuses a key at once, on an update or after a close", async () => {
 	const producer = new TrackProducer("video").accept({ timescale: Timescale.MILLI, maxAge: null, liveOnly: true });
 	producer.appendGroup(textFrame("g5", Timestamp.fromMillis(5))).finish();
-	producer.appendGroup(textFrame("g6", Timestamp.fromMillis(6))).finish();
 
 	const live = producer.subscribe();
+	expect(() => live.update({ ranges: [{ start: 5n }] })).toThrow(
+		expect.objectContaining({ code: StreamCode.NotSupported }),
+	);
+	// The live subscription keeps reading, from where it was.
+	expect((await live.recvGroup())?.start).toBe(5n);
+	producer.appendGroup(textFrame("g6", Timestamp.fromMillis(6))).finish();
 	expect((await live.recvGroup())?.start).toBe(6n);
-	live.update({ ranges: [{ start: 5n }] });
-	const updated = await live.recvGroup().catch((err: unknown) => err);
-	expect((updated as StreamError).code).toBe(StreamCode.NotSupported);
 
 	producer.close();
 	const late = await producer

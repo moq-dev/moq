@@ -1066,11 +1066,14 @@ impl GroupState {
 		}
 		let partial = self.partial.as_ref().map(|partial| partial.timestamp);
 		let stamps = self.entries(0, self.committed()).map(|entry| entry.frame.timestamp);
-		let mut prior = None;
+		let mut prior: Option<(u64, u64)> = None;
 		Some(stamps.chain(partial).map(move |timestamp| {
-			let (id, _) = crate::ietf::object::timestamp_object_id(start, prior, timestamp.value());
-			prior = Some(id);
-			(id, timestamp.value())
+			// A lower timestamp, which only a lite-05/06 copy holds, rides at the highest before
+			// it, as on lite-07 (see `lite::Clock::encode_delta`).
+			let dts = prior.map_or(timestamp.value(), |(_, high)| high.max(timestamp.value()));
+			let (id, _) = crate::ietf::object::timestamp_object_id(start, prior.map(|(id, _)| id), dts);
+			prior = Some((id, dts));
+			(id, dts)
 		}))
 	}
 
@@ -1585,8 +1588,8 @@ impl GroupState {
 	/// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
 	/// moq-transport Object ID as their offset from the group's start: a frame below its
 	/// predecessor is [`Error::TimestampMismatch`]. A [legacy](track::Info::legacy) copy is exempt, since a
-	/// released lite-05/06 publisher may stamp decreasing presentation times: a lite-07 egress
-	/// raises such a frame to the one before it, and a moq-transport egress refuses the group.
+	/// released lite-05/06 publisher may stamp decreasing presentation times: lite-07 and
+	/// moq-transport egress send such a frame at the highest time before it.
 	///
 	/// On a [keyed](Producer::keyed) group, a timed frame 0 off the group's `key` is
 	/// [`Error::TimestampMismatch`] too, since lite-07 could not carry it.
@@ -4663,27 +4666,29 @@ impl Consumer {
 			.map(|(id, _)| id)
 	}
 
-	/// Frame `index`'s moq-timestamp Object ID and timestamp value, as [`Self::timed_id`], or
-	/// [`Error::TimestampMismatch`] when a timestamp through it decreases, which those IDs
-	/// can't carry: a lite-05/06 copy may hold one.
+	/// Frame `index`'s moq-timestamp Object ID and the timestamp value it goes out at, as
+	/// [`Self::timed_id`]: the highest through it, since a lite-05/06 copy may hold a lower one.
 	#[cfg(feature = "async")]
-	pub(crate) fn timed_entry(&self, index: u64) -> Option<Result<(u64, u64)>> {
+	pub(crate) fn timed_entry(&self, index: u64) -> Option<(u64, u64)> {
+		let index = usize::try_from(index).ok()?;
+		self.cursor
+			.state
+			.read()
+			.timed_ids(self.start, self.timestamp_ids() == Some(true))?
+			.nth(index)
+	}
+
+	/// The highest timestamp of the frames below `index` this copy holds, in its track's
+	/// timescale: what a stream resumed at `index` raises a lower frame to, so a frame goes out
+	/// at one time whatever its stream's start. Only a lite-05/06 copy holds a decrease.
+	#[cfg(feature = "async")]
+	pub(crate) fn highest_below(&self, index: u64) -> Option<Timestamp> {
 		let index = usize::try_from(index).ok()?;
 		let state = self.cursor.state.read();
-		let mut prior: Option<(u64, u64)> = None;
-		for (count, (id, timestamp)) in state
-			.timed_ids(self.start, self.timestamp_ids() == Some(true))?
-			.enumerate()
-		{
-			if prior.is_some_and(|(_, prior)| timestamp < prior) {
-				return Some(Err(Error::TimestampMismatch));
-			}
-			prior = Some((id, timestamp));
-			if count == index {
-				return prior.map(Ok);
-			}
-		}
-		None
+		state
+			.entries(0, index)
+			.map(|entry| entry.frame.timestamp)
+			.reduce(Timestamp::later)
 	}
 
 	/// The moq-timestamp Object ID of the last frame written. A copy that no longer holds

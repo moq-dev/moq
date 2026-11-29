@@ -928,13 +928,25 @@ function namesKey(ranges: readonly Range[]): boolean {
 	return ranges.some((range) => !isEmpty(range) && (rangeTime(range) !== undefined || range.end !== undefined));
 }
 
-// Close `state` with NOT_SUPPORTED if it is a live-only copy's (see Info.liveOnly) and its ranges name
-// a key, as its upstream would refuse them whatever this cache holds. Called wherever the info or the
-// ranges change, before any group is handed out. Mirrors the Rust `Subscriber::replace`.
+// Why a live-only copy (see Info.liveOnly) refuses ranges naming a key, as its upstream would whatever
+// this cache holds.
+function liveOnlyError(): StreamError {
+	return new StreamError(StreamCode.NotSupported, { message: "the track is live only" });
+}
+
+// Close `state` with NOT_SUPPORTED if it is a live-only copy's and its ranges name a key. Called when a
+// subscriber attaches or its info lands, before any group is handed out. Mirrors the Rust
+// `Consumer::poll_ok`.
 function refuseLiveOnly(state: TrackState): boolean {
 	if (state.info.peek()?.liveOnly !== true || !namesKey(state.update.peek()?.ranges ?? [])) return false;
-	closeTrackState(state, new StreamError(StreamCode.NotSupported, { message: "the track is live only" }));
+	closeTrackState(state, liveOnlyError());
 	return true;
+}
+
+// Throw NOT_SUPPORTED, changing nothing, if `state` is a live-only copy's and `ranges` name a key.
+// Mirrors the Rust `Subscriber::replace`.
+function checkLiveOnly(state: TrackState, ranges: readonly Range[]): void {
+	if (state.info.peek()?.liveOnly === true && namesKey(ranges)) throw liveOnlyError();
 }
 
 // Settle a track state's closed Once. Idempotent: Once.set throws on a second settle, and a
@@ -7554,9 +7566,12 @@ export class Subscriber {
 	// every other stays where it resolved. Mirrors the Rust `Subscriber::edit`.
 	#edit(edit: Edit): void {
 		const add = edit.add.map(([key, range]) => [key, rangesOf([range])[0]] as const);
+		checkLiveOnly(
+			this.#state,
+			add.map(([, range]) => range),
+		);
 		const order = this.#state.update.policy().order;
 		const moved = this.#state.update.edit({ retire: edit.retire, add, placed: edit.placed });
-		if (refuseLiveOnly(this.#state)) return;
 		const reordered = order !== this.#state.update.policy().order;
 		// A refused time start resolves every range again, as the Rust `Filter::stale` has it.
 		if (moved && this.#refusal) this.#resolve();
@@ -7580,7 +7595,8 @@ export class Subscriber {
 	 * while they held it throughout; ranges replaced off a group may forget it, so ranges holding
 	 * it again may hand it out again, as a new subscription would. An arrival reader can receive
 	 * the unread groups it still holds that the new ranges take in. Changing only a live join's {@link Live.max} keeps where it joined.
-	 * Mirrors the Rust `Subscriber::update`.
+	 * On a live-only copy (see {@link Info.liveOnly}) ranges naming a key throw `NOT_SUPPORTED`, changing
+	 * nothing. Mirrors the Rust `Subscriber::update`.
 	 */
 	update(options: Subscription) {
 		this.#update(options, true);
@@ -7591,9 +7607,9 @@ export class Subscriber {
 	// `Subscriber::replace`.
 	#update(options: Subscription, retune: boolean): void {
 		const subscription = subscriptionDefaults(options);
+		checkLiveOnly(this.#state, subscription.ranges ?? []);
 		const order = this.#state.update.policy().order;
 		const replaced = this.#state.update.set(subscription, retune);
-		if (refuseLiveOnly(this.#state)) return;
 		const reordered = order !== this.#state.update.policy().order;
 		if (replaced === "replaced" || (replaced && this.#refusal)) this.#resolve();
 		else if (

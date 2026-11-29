@@ -5375,10 +5375,10 @@ test("draft-23: a group stream numbers tied frames past each other with TIMESTAM
 	}
 });
 
-// A lite-05/06 copy may hold a timestamp below its predecessor, which draft-23 can't carry: the
-// stream resets at that frame (TimestampMismatch, which moq-transport carries as INTERNAL_ERROR),
-// as lite-07 egress refuses it. Mirrors the Rust `TimedIds::next`.
-test("draft-23: a group stream refuses a decreasing timestamp", async () => {
+// A lite-05/06 copy may hold a timestamp below its predecessor, which draft-23 can't carry: that
+// frame goes out at the highest timestamp before it, tied past it, as on lite-07. Mirrors the Rust
+// `timed_ids_raise_a_decreasing_timestamp`.
+test("draft-23: a group stream raises a decreasing timestamp", async () => {
 	const version = Version.DRAFT_23;
 	const fx = fixture(version);
 	const track = defined(
@@ -5396,15 +5396,16 @@ test("draft-23: a group stream refuses a decreasing timestamp", async () => {
 
 		const reader = new Reader(await nextUni(fx.uni), undefined, version);
 		expect((await GroupMessage.decode(reader, version)).groupId).toBe(1000n);
-		// The reset may discard the objects before it, but the stream never ends cleanly.
-		const drain = async () => {
-			while (!(await reader.done())) {
-				await reader.u53(); // Object ID delta
-				await reader.read(await reader.u53()); // empty properties
-				await reader.read(await reader.u53()); // payload
-			}
-		};
-		await expect(drain()).rejects.toMatchObject({ code: StreamCode.Internal });
+		const objects: { id: number; tie?: bigint }[] = [];
+		let id = -1;
+		for (let i = 0; i < 3; i++) {
+			id += (await reader.u53()) + 1;
+			const properties = await reader.read(await reader.u53());
+			const { tie } = new Cursor(properties, version).exact(properties.byteLength, decodeObjectProperties);
+			await reader.read(await reader.u53());
+			objects.push(tie === undefined ? { id } : { id, tie });
+		}
+		expect(objects).toEqual([{ id: 0 }, { id: 40 }, { id: 41, tie: 1n }]);
 	} finally {
 		fx.close();
 		client.close();

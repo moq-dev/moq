@@ -117,7 +117,7 @@ A Group ends in one of three states:
 ## Frame {#frame}
 Frames within a Group are indexed sequentially from `0` in write order, implied by position from `GROUP`'s `Frame Start`.
 Each frame carries a transport timestamp `< 2^61` in the Track's `Timescale` (larger values are a malformed Track), used by moq-lite for [expiration](#expiration).
-A Group's timestamps never decrease in write order; a publisher holding one that does, such as a relay's copy received over an earlier version, sends each such frame at its predecessor's timestamp.
+A Group's timestamps never decrease in write order; a publisher holding one that does, such as a relay's copy received over an earlier version, sends each such frame at the highest timestamp before it, the same whichever frame a Group Stream starts at.
 Whether a timestamp is a presentation or a decode time is up to the payload format: one with B-frames stamps decode time and carries the composition offset in its payload, as hang's `cts` container does.
 When `Timescale = 0` (scale-less), frames carry no timestamp delta and inherit their Group's start.
 

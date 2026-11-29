@@ -3697,7 +3697,7 @@ impl Request for FetchServe {
 					// Only a track a moq-transport publisher made carries records.
 					let records = (ietf && group.ietf().is_some()).then(|| lite::ietf::Records::new(capped));
 
-					let clock = lite::Clock::new(shared.version, group.start, msg.start_frame);
+					let clock = resume_clock(shared.version, stamp, group.start, &group, msg.start_frame);
 					*self = Self::Serve {
 						group,
 						stamp,
@@ -5190,6 +5190,24 @@ impl Body {
 			},
 			false => Self::Payload { size, inflated },
 		}
+	}
+}
+
+/// The clock of a stream serving `group` from `frame_start`. On lite-07 a resumed stream raises a
+/// frame below those it omits to the highest of them, so a lite-05/06 copy's frame goes out at
+/// one time whatever its stream's start (see [`lite::Clock::resume_above`]).
+fn resume_clock(version: Version, stamp: Option<Stamp>, start: u64, group: &group::Consumer, frame_start: u64) -> lite::Clock {
+	let clock = lite::Clock::new(version, start, frame_start);
+	if !version.has_group_end() || frame_start == 0 {
+		return clock;
+	}
+	// A frame that can't be stamped fails where it is sent; an omitted one raises nothing.
+	match (stamp, group.highest_below(frame_start)) {
+		(Some(stamp), Some(high)) => match stamp.wire(high) {
+			Ok(high) => clock.resume_above(high),
+			Err(_) => clock,
+		},
+		_ => clock,
 	}
 }
 
@@ -8468,7 +8486,7 @@ impl GroupServe {
 			false => group,
 		};
 		let meter = group.delegate();
-		let clock = lite::Clock::new(ctx.version, key, frame_start);
+		let clock = resume_clock(ctx.version, ctx.stamp, key, &group, frame_start);
 		let stops = ctx.outcomes.stops.consume();
 		let policy = ctx.steer_seen.whole();
 		Self {
@@ -9584,8 +9602,9 @@ mod serve_group_test {
 	}
 
 	/// A relayed lite-05/06 copy may hold a timestamp below its predecessor (a B-frame), which
-	/// lite-07's unsigned deltas can't carry: that frame goes out at its predecessor's timestamp,
-	/// and the copy keeps its own. Mirrors the JS
+	/// lite-07's unsigned deltas can't carry: that frame goes out at the highest timestamp before
+	/// it, whether its stream starts at frame 0 or past the frames it omits, and the copy keeps
+	/// its own. Mirrors the JS
 	/// `lite-07 raises a decreasing timestamp to the frame before`.
 	#[kio::test]
 	async fn lite07_raises_a_decreasing_timestamp_to_the_frame_before() {
@@ -9617,12 +9636,24 @@ mod serve_group_test {
 		assert!(bytes.ends_with(frames), "{bytes:?}");
 		assert!(log.resets().is_empty());
 
-		let mut held = consumer;
+		let mut held = consumer.clone();
 		let mut stamps = Vec::new();
 		while let Some(Ok(Some(frame))) = held.read_frame().now_or_never() {
 			stamps.push(frame.timestamp.value());
 		}
 		assert_eq!(stamps, [0, 40, 20], "the copy keeps the times it received");
+
+		// A stream resumed at frame 2 sends it at 40 too: its one delta counts from the group's
+		// start, raised past the frames it omits, then GROUP_END 10 past it.
+		let log = Log::default();
+		let subscription = lite07_subscription(SinkSession::new(log.clone()));
+		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
+		let mut resumed = consumer;
+		resumed.skip_to(2);
+		subscription.serve_group(0, 2, handle, resumed).await.unwrap();
+		let (bytes, fin) = first_stream(&log);
+		assert!(fin);
+		assert!(bytes.ends_with(&[2, 40, b'x', 0, 10]), "{bytes:?}");
 	}
 
 	/// A metadata subscription's Group Stream carries each frame's header alone: its plain

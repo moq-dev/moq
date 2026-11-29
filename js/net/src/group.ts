@@ -730,8 +730,8 @@ export class Producer {
 		checkTimed(this.#state.track, this.#state.start, frame);
 		// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
 		// moq-transport Object ID as their offset from the start. An unchecked copy is exempt: a
-		// lite-05/06 publisher may stamp decreasing presentation times, which a lite-07 egress raises
-		// to the frame before.
+		// lite-05/06 publisher may stamp decreasing presentation times, which lite-07 and moq-transport
+		// egress send at the highest time before them.
 		const { latest, track } = this.#state;
 		if (latest !== undefined && frame.timestamp.scale !== undefined && !track?.unchecked) {
 			// Compared as the wire carries them, at the track's timescale rounded down.

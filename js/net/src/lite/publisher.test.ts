@@ -1561,8 +1561,8 @@ test("lite-07 GROUP_END counts from the last frame", async () => {
 });
 
 // A relayed lite-05/06 copy may hold a timestamp below its predecessor (a B-frame), which lite-07's
-// unsigned deltas can't carry: that frame goes out at its predecessor's timestamp, and the copy keeps
-// its own. Mirrors the Rust `lite07_raises_a_decreasing_timestamp_to_the_frame_before`.
+// unsigned deltas can't carry: that frame goes out at the highest timestamp before it, whatever its
+// stream's start, and the copy keeps its own. Mirrors the Rust `lite07_raises_a_decreasing_timestamp_to_the_frame_before`.
 test("lite-07 raises a decreasing timestamp to the frame before", async () => {
 	const sub = await servedSubscription({ version: Version.DRAFT_07, startGroup: 0n, unchecked: true });
 	try {
@@ -1572,6 +1572,21 @@ test("lite-07 raises a decreasing timestamp to the frame before", async () => {
 		expect(await sub.servedGroup()).toMatchObject({ times: [1000n, 1040n, 1040n], endDelta: 10n, end: 1050n });
 	} finally {
 		await sub.close();
+	}
+	// A stream resumed at frame 2 sends it at 1040 too, raised past the frames it omits.
+	const resumed = await servedSubscription({
+		version: Version.DRAFT_07,
+		startGroup: 1000n,
+		startFrame: 2,
+		unchecked: true,
+	});
+	try {
+		const group = hooks.createEmpty(resumed.track, 1000n);
+		for (const ms of [1000, 1040, 1020]) group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
+		group.finishAt(1050n);
+		expect(await resumed.servedGroup()).toMatchObject({ frameStart: 2, times: [1040n], endDelta: 10n, end: 1050n });
+	} finally {
+		await resumed.close();
 	}
 });
 
