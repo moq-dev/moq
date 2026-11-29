@@ -125,9 +125,7 @@ if (androidEnabled) {
         defaultConfig {
             minSdk = 24
             ndk {
-                // No x86_64: it serves only emulators, and Maven Central's size limit
-                // counts every library. Emulators run an arm64 image instead.
-                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
             }
         }
         compileOptions {

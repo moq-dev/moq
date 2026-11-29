@@ -10,9 +10,8 @@ description: Coroutines and Flow for Android and the JVM via dev.moq:moq
 `dev.moq:moq` on Maven Central: a Kotlin Multiplatform wrapper with a
 `Moq.connect(...)` facade, `Flow`s for every live sequence, and structured
 cancellation that reaches the native consumer. It pulls in `dev.moq:moq-ffi`,
-which carries the native binaries for Android (arm64-v8a, armeabi-v7a) and
-desktop JVM (Linux x86\_64/aarch64, macOS arm64, Windows x64). Android
-emulators need an arm64 system image.
+which carries the native binaries for Android (arm64-v8a, armeabi-v7a,
+x86\_64) and desktop JVM (Linux x86\_64/aarch64, macOS arm64, Windows x64).
 
 `dev.moq.media` owns catalogs, encoded imports, and container consumers. `TrackProducer.audio`
 / `.video` take a broadcast, a `Named` or `Requested` target, and an init record.

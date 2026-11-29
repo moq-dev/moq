@@ -5,8 +5,9 @@
 //! supplies the certificate chain to serve, loaded from disk or self-signed on
 //! startup, and optionally the roots that authenticate mTLS clients.
 //!
-//! Certificates, keys, and custom root CAs loaded from disk are hot reloaded for
-//! new handshakes. [`Certificates`] reads the current served set back out.
+//! With the `watch` feature (on by default), certificates, keys, and custom root CAs
+//! loaded from disk are hot reloaded for new handshakes; without it they are read once.
+//! [`Certificates`] reads the current served set back out.
 
 use crate::abort::AbortOnDrop;
 use crate::crypto;
@@ -415,8 +416,8 @@ pub struct Connect {
 	/// roots are only loaded when no custom root is given, so passing a root
 	/// replaces them; set `--connect-tls-system-roots` to trust both (e.g. to reach a
 	/// local relay with a private CA and a remote one with a public CA).
-	/// Files are hot reloaded for new connections, retaining the last valid roots
-	/// if a rotation is temporarily missing or malformed.
+	/// With the `watch` feature, files are hot reloaded for new connections, retaining
+	/// the last valid roots if a rotation is temporarily missing or malformed.
 	#[serde(skip_serializing_if = "Vec::is_empty")]
 	#[usage(
 		name = "connect-tls-root",
@@ -481,7 +482,7 @@ pub struct Connect {
 	/// PEM file containing the client certificate chain for mTLS.
 	///
 	/// Only certificates are extracted; any private keys in the file are ignored.
-	/// Must be paired with `--connect-tls-key`. Both files
+	/// Must be paired with `--connect-tls-key`. With the `watch` feature, both files
 	/// are hot reloaded for new connections, retaining the last valid pair while a
 	/// rotation is missing, malformed, or mismatched. Dialing `http://`, `ws://`,
 	/// `tcp://`, or `unix://` with a client certificate fails, since none can present it.
@@ -1274,7 +1275,8 @@ pub struct Listen {
 	/// do not present a certificate are unaffected.
 	///
 	/// Plain-TLS listeners also use these roots
-	/// for optional mTLS. Root files are hot reloaded for new handshakes.
+	/// for optional mTLS. With the `watch` feature, root files are hot reloaded for new
+	/// handshakes.
 	#[usage(
 		long = "listen-tls-root",
 		name = "listen-tls-root",

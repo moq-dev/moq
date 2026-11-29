@@ -15,6 +15,7 @@ set -euo pipefail
 # Expected $LIB_DIR layout (per target, populated by the build matrix):
 #   $LIB_DIR/aarch64-linux-android/libmoq_ffi.so
 #   $LIB_DIR/armv7-linux-androideabi/libmoq_ffi.so
+#   $LIB_DIR/x86_64-linux-android/libmoq_ffi.so
 #   $LIB_DIR/x86_64-unknown-linux-gnu/libmoq_ffi.so
 #   ... etc.
 
@@ -91,6 +92,7 @@ mkdir -p "$KT_DIR/moq-ffi/src/jvmMain/resources"
 ANDROID_ABIS=(
     "aarch64-linux-android:arm64-v8a:aarch64-linux-android"
     "armv7-linux-androideabi:armeabi-v7a:arm-linux-androideabi"
+    "x86_64-linux-android:x86_64:x86_64-linux-android"
 )
 
 # Resolved once, and only when there is an Android lib to stage, so a
