@@ -794,8 +794,10 @@ test("snapshot consumer reads past any failed group and ends only with the track
 
 	const next = consumer.next();
 	group.abort(new NetError.Stream(StreamCode.Internal));
-	const second = track.appendGroup(Time.Timestamp.fromMillis(2));
-	second.writeFrame({ payload: new TextEncoder().encode('{"ok":false}'), timestamp: Time.Timestamp.fromMillis(2) });
+	track.appendGroup({
+		payload: new TextEncoder().encode('{"ok":false}'),
+		timestamp: Time.Timestamp.fromMillis(2),
+	});
 	expect((await next)?.value).toEqual({ ok: false });
 
 	track.abort(new NetError.Stream(StreamCode.Internal));
