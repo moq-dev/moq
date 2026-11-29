@@ -807,8 +807,9 @@ function parseCap(value: string | null): Duration {
 	throw new Error(`moq-sync: invalid cap="${value}", expected a duration like "10s"`);
 }
 
-// Whether the document holds `<moq-sync>`'s default style yet.
-let syncStyled = false;
+// `<moq-sync>`'s default style in each document or shadow root holding one: a document's
+// stylesheet doesn't reach into a shadow root.
+const syncStyles = new WeakMap<Node, HTMLStyleElement>();
 
 /**
  * The `<moq-sync>` element: plays every `<moq-watch>` inside it in step, showing the same capture
@@ -832,12 +833,16 @@ export class MoqSync extends HTMLElement {
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
-		if (syncStyled) return;
-		syncStyled = true;
+		const root = this.getRootNode();
+		// Put back if the page dropped it, as by replacing its head.
+		if (syncStyles.get(root)?.isConnected) return;
+		const parent = "host" in root ? (root as ShadowRoot) : (root as Document).head;
+		if (!parent) return;
 		// A default with no specificity, so any rule the page sets on `<moq-sync>` wins.
 		const style = document.createElement("style");
 		style.textContent = ":where(moq-sync) { display: contents; }";
-		document.head.append(style);
+		parent.append(style);
+		syncStyles.set(root, style);
 	}
 
 	/** Called by the browser when an observed attribute changes. */

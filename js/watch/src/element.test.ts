@@ -27,6 +27,11 @@ globalThis.HTMLElement = class {
 	getBoundingClientRect() {
 		return { width: 0, height: 0 };
 	}
+	// The document, unless a test puts the element in a shadow root.
+	root: unknown;
+	getRootNode() {
+		return this.root ?? document;
+	}
 } as unknown as typeof HTMLElement;
 globalThis.ResizeObserver = class {
 	observe() {}
@@ -36,11 +41,17 @@ globalThis.MutationObserver = class {
 	observe() {}
 	disconnect() {}
 } as unknown as typeof MutationObserver;
-// Every node the elements add to the document's head.
-const head: { textContent?: string }[] = [];
+// Every node the elements add to the document's head, which a test may empty as a page can.
+type Node = { textContent?: string; isConnected?: boolean };
+const head: Node[] = [];
 globalThis.document = {
-	createElement: () => ({ style: {} }),
-	head: { append: (node: { textContent?: string }) => head.push(node) },
+	createElement: () => ({ style: {}, isConnected: false }),
+	head: {
+		append: (node: Node) => {
+			node.isConnected = true;
+			head.push(node);
+		},
+	},
 } as unknown as Document;
 // Later test files share this process and tell a worker by `document` being undefined.
 afterAll(() => Reflect.deleteProperty(globalThis, "document"));
@@ -100,9 +111,11 @@ test("<moq-sync> lays out as its children by default, which the page's own CSS o
 	require("./element");
 	const MoqSync = registry.get("moq-sync") as unknown as new () => {
 		style: { display?: string };
+		root: unknown;
 		connectedCallback(): void;
 		sync: { close(): void };
 	};
+	const rule = ":where(moq-sync) { display: contents; }";
 	const grid = new MoqSync();
 	grid.style.display = "grid";
 	grid.connectedCallback();
@@ -110,9 +123,33 @@ test("<moq-sync> lays out as its children by default, which the page's own CSS o
 	const plain = new MoqSync();
 	plain.connectedCallback();
 	expect(plain.style.display).toBeUndefined();
-	// One default rule for every <moq-sync>, with no specificity for any page rule to beat.
-	expect(head.map((node) => node.textContent)).toEqual([":where(moq-sync) { display: contents; }"]);
-	for (const group of [grid, plain]) group.sync.close();
+	// One default rule per document, with no specificity for any page rule to beat.
+	expect(head.map((node) => node.textContent)).toEqual([rule]);
+
+	// The page drops it, as by replacing its head: the next <moq-sync> puts it back.
+	for (const node of head.splice(0)) node.isConnected = false;
+	const again = new MoqSync();
+	again.connectedCallback();
+	expect(head.map((node) => node.textContent)).toEqual([rule]);
+
+	// A document's stylesheet can't reach into a shadow root, so a <moq-sync> there gets its own.
+	const shadow: Node[] = [];
+	const root = {
+		host: {},
+		append: (node: Node) => {
+			node.isConnected = true;
+			shadow.push(node);
+		},
+	};
+	const inside = [new MoqSync(), new MoqSync()];
+	for (const group of inside) {
+		group.root = root;
+		group.connectedCallback();
+	}
+	expect(shadow.map((node) => node.textContent)).toEqual([rule]);
+	expect(head).toHaveLength(1);
+
+	for (const group of [grid, plain, again, ...inside]) group.sync.close();
 });
 
 test("a delay refused inside <moq-sync> plays alone, reported, until the element leaves it", async () => {
