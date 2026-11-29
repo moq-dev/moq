@@ -105,9 +105,10 @@ for entry in "${ANDROID_ABIS[@]}"; do
 
     # rs/moq-ffi/build.sh checks a fresh build, but a tag's run may reuse a
     # library built before the static runtime, which needs libc++_shared.so.
-    # Refuse it rather than publish an AAR that fails in System.loadLibrary.
-    needed=$(readelf -d "$src")
-    if grep -q 'libc++_shared' <<<"$needed"; then
+    # Refuse it rather than publish an AAR that fails in System.loadLibrary. A
+    # needed library's name sits in the ELF's string table, so a byte search
+    # finds it without an ELF reader, which macOS lacks.
+    if LC_ALL=C grep -qaF 'libc++_shared.so' "$src"; then
         echo "Error: $src needs libc++_shared.so, which the AAR does not ship." >&2
         echo "       Stage this tag from a ref whose packager bundles it." >&2
         exit 1

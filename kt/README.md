@@ -125,4 +125,4 @@ Retry a failed publish only by rerunning that run's publish job: any other run r
 gh workflow run release-kt-ffi.yml --repo moq-dev/moq --ref release -f tag=moq-ffi-v0.4.28
 ```
 
-The same dispatch with `-f publish=false` from any branch stages without uploading.
+The same dispatch with `-f publish=false` from any branch stages without uploading. A tag built before the Android library carried its C++ runtime statically (0.4.28 and older) stages only from a ref whose packager still ships `libc++_shared.so`, such as `release` before the 0.22 cut; newer packagers refuse its Android libraries.
