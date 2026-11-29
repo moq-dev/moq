@@ -215,7 +215,7 @@ async fn spawn_relay_config(
 	let _ = rind_rustls::default_provider().install_default();
 	config.tcp.bind = Some("127.0.0.1:0".parse().expect("parse addr"));
 	// Opt in to lite-07 beside the defaults, so a client pinned to it can reach the AUTH stream.
-	config.version = moq_net::Versions::all()
+	config.version = moq_net::Versions::default()
 		.iter()
 		.copied()
 		.chain(["moq-lite-07-wip".parse().unwrap()])
@@ -256,7 +256,7 @@ async fn spawn_ws_relay_with(
 	web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
 	// Opt in to lite-07 beside the defaults, as `spawn_relay_config` does.
 	let mut listen = moq_tokio::listen::Config::default();
-	listen.version = moq_net::Versions::all()
+	listen.version = moq_net::Versions::default()
 		.iter()
 		.copied()
 		.chain(["moq-lite-07-wip".parse().unwrap()])

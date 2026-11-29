@@ -37,7 +37,7 @@ struct Accepting {
 /// State shared by the handles, the demux task, and the per-connection
 /// teardown tasks.
 pub(crate) struct Inner {
-	admission: moq_net::server::Admission,
+	admission: moq_sock::admission::Admission,
 	/// The socket's worker, where every task of this endpoint runs.
 	owner: Owner,
 	socket: Rc<udp::Socket>,

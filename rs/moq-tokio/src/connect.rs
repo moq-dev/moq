@@ -737,7 +737,7 @@ impl Config {
 	/// Returns the configured versions, defaulting to all if none specified.
 	pub fn versions(&self) -> moq_net::Versions {
 		if self.version.is_empty() {
-			moq_net::Versions::all()
+			moq_net::Versions::default()
 		} else {
 			moq_net::Versions::from(self.version.clone())
 		}

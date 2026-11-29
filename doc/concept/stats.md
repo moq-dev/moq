@@ -436,7 +436,6 @@ limit: the track then ends with `FRAME_TOO_LARGE` instead of going stale.
     "announces_peak": 40, "subscriptions_peak": 900,
     "wire_tx": 2048, "wire_rx": 1024, "credit_stalls": 2, "credit_stalled_us": 350000,
     "credit_held_readers_us": 120000, "pacing_blocked_us": 40000,
-    "routes_refused": 0,
     "routes": {
       "changed": 4, "rewritten": 120,
       "sent": { "dead": 1, "drain": 0 }, "received": { "dead": 0, "drain": 1 },
@@ -554,10 +553,10 @@ goes down while the label has a session; in the totals and presence tracks it
 never goes down while the track lives. Summing
 nodes or labels takes the largest.
 
-`routes_refused` counts the routes and claims that the label's moq-lite-07
-sessions forwarded and the relay refused, keeping the session: the total of
-`routes.refused`. The relay withdraws each one, so a neighbour on a newer
-release costs only that route.
+`routes.refused` counts the routes and claims that the label's moq-lite-07
+sessions forwarded and the relay refused, keeping the session, by reason. The
+relay withdraws each one, so a neighbour on a newer release costs only that
+route.
 
 `routes` counts what the label's moq-lite-07 sessions did on the route layer,
 each under the label of the session whose peer caused it. Its size never

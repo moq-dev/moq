@@ -3078,7 +3078,7 @@ mod tests {
 				.with_no_client_auth();
 			client.alpn_protocols = vec![b"h2".to_vec()];
 			let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
-			let admission = moq_net::server::Admission::default();
+			let admission = moq_sock::admission::Admission::default();
 			let bound = moq_tokio::bind::tcp("127.0.0.1:0".parse().unwrap()).unwrap();
 			let addr = bound.local_addr().unwrap();
 			let listener =

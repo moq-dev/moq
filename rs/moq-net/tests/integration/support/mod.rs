@@ -314,7 +314,7 @@ impl Draining for goaway::Consumer {
 }
 
 /// Every version this crate speaks, including the opt-in `-wip` drafts that
-/// [`moq_net::Versions::all`] leaves out.
+/// [`moq_net::Versions::default`] leaves out.
 #[allow(dead_code, reason = "shared by several test binaries, each using only part of it")]
 pub fn every_version() -> Vec<moq_net::Version> {
 	moq_net::Version::ALL.to_vec()

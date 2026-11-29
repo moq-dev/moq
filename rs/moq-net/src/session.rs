@@ -1122,7 +1122,7 @@ fn snapshot<S: crate::transport::poll::Session>(session: &S) -> Stats {
 	let wire = session.wire();
 	Stats {
 		rtt: metrics.rtt(),
-		estimated_send_rate: metrics.estimated_send_rate().map(bandwidth::Rate::from_bps),
+		estimated_send_rate: metrics.estimated_send_rate(),
 		bytes_sent: wire.as_ref().map(crate::transport::Wire::sent_bytes),
 		bytes_received: wire.as_ref().map(crate::transport::Wire::received_bytes),
 		bytes_lost: metrics.bytes_lost(),

@@ -832,7 +832,6 @@ fn routes(registry: &crate::stats::Registry) -> crate::stats::Routes {
 	let [(_, presence)] = sessions.as_slice() else {
 		panic!("one label: {sessions:?}");
 	};
-	assert_eq!(presence.routes_refused, presence.routes.refused.total());
 	presence.routes
 }
 

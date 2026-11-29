@@ -66,7 +66,7 @@ impl Net {
 	fn server(
 		&self,
 		config: moq_tokio::listen::Config,
-		admission: moq_net::server::Admission,
+		admission: moq_tokio::server::Admission,
 	) -> anyhow::Result<moq_tokio::Server> {
 		let mut server = moq_tokio::server::Config::default();
 		server.listen = config;

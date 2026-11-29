@@ -340,7 +340,7 @@ fn keep_alive() {
 				driver::endpoint::Endpoint::new(endpoint(3, 1).with_server(server_config), network.bind(SERVER))
 					.unwrap();
 			let client = driver::endpoint::Endpoint::new(endpoint(3, 2), network.bind(CLIENT)).unwrap();
-			let keep_alive = KeepAlive::new(SOFT, HARD);
+			let keep_alive = KeepAlive::new(SOFT, HARD).unwrap();
 			let publisher = origin_producer();
 			let viewer = origin_producer();
 

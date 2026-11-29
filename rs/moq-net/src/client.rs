@@ -943,8 +943,8 @@ mod tests {
 	}
 
 	impl crate::transport::Metrics for FakeMetrics {
-		fn estimated_send_rate(&self) -> Option<u64> {
-			self.send_rate
+		fn estimated_send_rate(&self) -> Option<crate::bandwidth::Rate> {
+			self.send_rate.map(crate::bandwidth::Rate::from_bps)
 		}
 	}
 

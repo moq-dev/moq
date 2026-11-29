@@ -943,7 +943,7 @@ struct PresenceTrack {
 	sums: Cumulative<Presence>,
 	/// Wire collection starts at the current reading on every hold. Other presence
 	/// fields keep their existing live-session seeding behavior.
-	wire_start: HashMap<Path, [u64; Presence::WIRE_FIELDS]>,
+	wire_start: HashMap<Path, Presence>,
 }
 
 impl PresenceTrack {
@@ -951,9 +951,7 @@ impl PresenceTrack {
 		self.sums.fill(&mut self.output.frame);
 		for (tier, presence) in &mut self.output.frame.entries {
 			if let Some(start) = self.wire_start.get(tier) {
-				for (value, start) in presence.wire_mut().into_iter().zip(start) {
-					*value = value.saturating_sub(*start);
-				}
+				presence.rebase_wire(*start);
 			}
 		}
 		self.output.publish(&self.name, stamp);
@@ -1500,10 +1498,7 @@ impl NodePublisher {
 		for entry in report.sessions.iter().filter(|entry| entry.label == label) {
 			track.sums.add(&entry.tier, entry.closed, |sum| sum.add(entry.presence));
 			let start = track.wire_start.entry(entry.tier.label().clone()).or_default();
-			let mut presence = entry.presence;
-			for (start, field) in start.iter_mut().zip(presence.wire_mut()) {
-				*start += *field;
-			}
+			start.add(entry.presence);
 		}
 		track.publish(stamp);
 		self.presence.insert(label, track);

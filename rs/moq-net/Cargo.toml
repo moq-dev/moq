@@ -206,11 +206,6 @@ harness = false
 required-features = ["fuzz"]
 
 [[bench]]
-name = "admission"
-harness = false
-required-features = ["async"]
-
-[[bench]]
 name = "refresh"
 harness = false
 

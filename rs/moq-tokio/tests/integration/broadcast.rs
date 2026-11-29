@@ -1814,7 +1814,7 @@ async fn broadcast_websocket_fallback() {
 
 /// The newest moq-lite version both sides advertise by default.
 ///
-/// Bump this whenever [`moq_net::Versions::all`] gains a newer Lite variant
+/// Bump this whenever [`moq_net::Versions::default`] gains a newer Lite variant
 /// so the regression tests below keep tracking "the newest", not a frozen value.
 /// Work-in-progress versions (e.g. `moq-lite-07-wip`) are excluded from the default
 /// set, so they don't count as "the newest" here until promoted.

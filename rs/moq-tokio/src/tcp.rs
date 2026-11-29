@@ -291,7 +291,7 @@ impl TlsAcceptor {
 	pub async fn accept<T>(
 		&self,
 		stream: tokio_rustls::server::TlsStream<T>,
-		active: moq_net::server::Admitted,
+		active: moq_sock::admission::Admitted,
 	) -> crate::Result<crate::server::Request>
 	where
 		T: tokio::io::AsyncRead + tokio::io::AsyncWrite + AsRef<tokio::net::TcpStream> + Send + Unpin + 'static,

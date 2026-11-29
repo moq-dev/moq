@@ -12,6 +12,8 @@ use crate::{Error, Transport};
 use moq_net::Session;
 use url::Url;
 
+pub use moq_sock::admission::{Admission, Admitted};
+
 // Only the transports that finish their handshake in a spawned future need `.boxed()`;
 // the stream listeners hand back an already-built `Request`.
 use futures::FutureExt;
@@ -54,7 +56,7 @@ impl crate::listen::Config {
 	/// Returns the configured versions, defaulting to all if none specified.
 	pub fn versions(&self) -> moq_net::Versions {
 		if self.version.is_empty() {
-			moq_net::Versions::all()
+			moq_net::Versions::default()
 		} else {
 			moq_net::Versions::from(self.version.clone())
 		}
@@ -169,7 +171,7 @@ pub struct Config {
 	pub tls: Option<crate::tls::Serve>,
 
 	/// Tracks accepted transports through their handshake and session lifetime.
-	pub admission: moq_net::server::Admission,
+	pub admission: moq_sock::admission::Admission,
 	/// The accept side of the endpoint: what to listen on and how to be trusted.
 	pub listen: crate::listen::Config,
 
@@ -256,7 +258,7 @@ impl Config {
 /// (`--listen-tcp-bind`) and Unix sockets (`--listen-unix-bind`). Create via
 /// [`crate::listen::Config::init`] or [`Server::new`].
 pub struct Server {
-	admission: moq_net::server::Admission,
+	admission: moq_sock::admission::Admission,
 	moq: moq_net::Server,
 	versions: moq_net::Versions,
 	/// Pending handshakes, each isolated: one panicking (`None`) must not end the listener.
@@ -827,7 +829,7 @@ async fn serve_session(request: Request) -> crate::Result<()> {
 /// The MoQ server an accepted connection handshakes against.
 #[derive(Clone)]
 struct Setup {
-	admission: moq_net::server::Admission,
+	admission: moq_sock::admission::Admission,
 	server: moq_net::Server,
 }
 
@@ -1064,7 +1066,7 @@ impl StreamListeners {
 	/// No-op when nothing is waiting: either nothing was configured, or the loops
 	/// are already running. `server` is the configuration each accepted session
 	/// handshakes against, fixed by the time this runs.
-	fn serve(&mut self, server: &moq_net::Server, admission: &moq_net::server::Admission) {
+	fn serve(&mut self, server: &moq_net::Server, admission: &moq_sock::admission::Admission) {
 		if self.pending.is_empty() {
 			return;
 		}
@@ -1216,7 +1218,7 @@ pub(crate) struct Incoming {
 	pub identity: Option<crate::tls::PeerIdentity>,
 	/// When the whole accept must finish; see [`moq_net::Server::deadline`].
 	pub deadline: Option<kio::clock::Instant>,
-	pub active: moq_net::server::Admitted,
+	pub active: moq_sock::admission::Admitted,
 }
 
 impl Incoming {
@@ -1225,7 +1227,7 @@ impl Incoming {
 	pub(crate) fn new(
 		transport: Transport,
 		deadline: Option<kio::clock::Instant>,
-		active: moq_net::server::Admitted,
+		active: moq_sock::admission::Admitted,
 	) -> Self {
 		Self {
 			transport,
@@ -1259,7 +1261,7 @@ impl Incoming {
 		remote: Option<std::net::SocketAddr>,
 		local: Option<std::net::SocketAddr>,
 		deadline: Option<kio::clock::Instant>,
-		active: moq_net::server::Admitted,
+		active: moq_sock::admission::Admitted,
 	) -> Self {
 		let server_name = session.server_name().map(str::to_owned);
 		let identity = tls
@@ -1361,7 +1363,7 @@ impl std::fmt::Debug for QuicLimits {
 /// otherwise the Server's configuration is used by default. Call [Self::ok] to start the
 /// session, or [Self::reject] to reject it (which closes the just-established session).
 pub struct Request {
-	active: moq_net::server::Admitted,
+	active: moq_sock::admission::Admitted,
 	transport: Transport,
 	/// The request URL for WebTransport/WebSocket. `None` for bindings whose path rides SETUP.
 	url: Option<Url>,
@@ -1856,7 +1858,7 @@ mod tests {
 	async fn tcp_stalled_handshake_does_not_block_accept() {
 		use futures::FutureExt;
 		use tokio::io::AsyncReadExt;
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_sock::admission::Admission::default();
 		let listener = crate::tcp::Listener::bind("127.0.0.1:0".parse().unwrap())
 			.await
 			.unwrap()
@@ -1894,7 +1896,7 @@ mod tests {
 	/// handshake it would then cut off.
 	#[tokio::test]
 	async fn tcp_closed_activity_refuses_at_accept() {
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_sock::admission::Admission::default();
 		admission.close().await;
 		let listener = crate::tcp::Listener::bind("127.0.0.1:0".parse().unwrap())
 			.await
@@ -1985,7 +1987,7 @@ mod tests {
 	async fn unix_stalled_handshake_does_not_block_accept() {
 		use futures::FutureExt;
 		use tokio::io::AsyncReadExt;
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_sock::admission::Admission::default();
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("listener.sock");
 		let listener = crate::unix::Listener::bind(&path)
@@ -2098,7 +2100,7 @@ mod tests {
 	async fn upgraded_websocket_preserves_request_metadata() {
 		use moq_net::transport::poll::{SendOptions, SendStream as _, Session as _};
 		let (client, server) = tokio::io::duplex(64 * 1024);
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_sock::admission::Admission::default();
 		let url = "wss://example.com/room?jwt=token".parse().unwrap();
 		let mut options = crate::websocket::Options::new(url, moq_net::Server::new(), admission.enter().unwrap());
 		options.link = Link {
@@ -2143,7 +2145,7 @@ mod tests {
 			.enable_all()
 			.build()
 			.unwrap();
-		let admission = moq_net::server::Admission::default();
+		let admission = moq_sock::admission::Admission::default();
 		let (mut request, _client) = runtime.block_on(async {
 			let (client, server) = session_pair().await;
 			let mut setup = client.open_uni(SendOptions::default()).await.unwrap();
@@ -2181,7 +2183,7 @@ mod tests {
 		for protocol in ["qmux-01.moq-lite-06", "qmux-01.moqt-18", "qmux-01.moqt-22"] {
 			for path in ["", "/room?jwt=url-token", "/other?jwt=setup-token"] {
 				let (client, server) = tokio::io::duplex(64 * 1024);
-				let admission = moq_net::server::Admission::default();
+				let admission = moq_sock::admission::Admission::default();
 				let mut options = crate::websocket::Options::new(
 					"wss://example.com/room?jwt=url-token".parse().unwrap(),
 					moq_net::Server::new(),

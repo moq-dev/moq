@@ -30,7 +30,7 @@ pub async fn test_relay() -> anyhow::Result<TestRelay> {
 	config.drain_timeout = Some(std::time::Duration::ZERO.into());
 	config.listen.bind = Some("127.0.0.1:0".parse()?);
 	config.listen.version = std::iter::once("moq-lite-07-wip".parse().map_err(anyhow::Error::msg)?)
-		.chain(moq_net::Versions::all().iter().copied())
+		.chain(moq_net::Versions::default().iter().copied())
 		.collect();
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some("127.0.0.1:0".parse()?);

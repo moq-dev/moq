@@ -150,6 +150,5 @@ workspace-hack = { path = "../workspace-hack" }
 [[bench]]
 name = "fanout"
 harness = false
-
 [lints]
 workspace = true

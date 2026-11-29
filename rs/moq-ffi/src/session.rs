@@ -327,7 +327,7 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 /// Work-in-progress versions are omitted, since they are only offered when pinned by name.
 #[uniffi::export]
 pub fn moq_versions() -> Vec<String> {
-	moq_net::Versions::all().iter().map(ToString::to_string).collect()
+	moq_net::Versions::default().iter().map(ToString::to_string).collect()
 }
 
 /// Parse protocol version names, as `MoqClientConfig::versions` and

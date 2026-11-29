@@ -12873,7 +12873,6 @@ mod tests {
 	fn refusals(registry: &crate::stats::Registry) -> crate::stats::RouteRefusals {
 		let mut refused = crate::stats::RouteRefusals::default();
 		for (_, presence) in registry.snapshot().sessions() {
-			assert_eq!(presence.routes_refused, presence.routes.refused.total());
 			refused.add(presence.routes.refused);
 		}
 		refused

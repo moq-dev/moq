@@ -963,8 +963,8 @@ impl SinkStats {
 }
 
 impl crate::transport::Metrics for SinkStats {
-	fn estimated_send_rate(&self) -> Option<u64> {
-		self.estimated_send_rate
+	fn estimated_send_rate(&self) -> Option<crate::bandwidth::Rate> {
+		self.estimated_send_rate.map(crate::bandwidth::Rate::from_bps)
 	}
 
 	fn rtt(&self) -> Option<std::time::Duration> {

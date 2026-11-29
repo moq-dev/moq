@@ -91,7 +91,6 @@ export const PresenceSchema = zeros({
 	credit_held_evicted_us: counter,
 	cwnd_blocked_us: counter,
 	pacing_blocked_us: counter,
-	routes_refused: counter,
 	routes: RoutesSchema,
 });
 
