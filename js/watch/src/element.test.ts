@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test";
+import { afterAll, expect, mock, test } from "bun:test";
 
 // Stand-ins for the DOM globals the module touches: the registry it writes to, and a base class
 // with just enough of an element for one to be constructed and (dis)connected.
@@ -37,6 +37,8 @@ globalThis.MutationObserver = class {
 	disconnect() {}
 } as unknown as typeof MutationObserver;
 globalThis.document = { createElement: () => ({ style: {} }) } as unknown as Document;
+// Later test files share this process and tell a worker by `document` being undefined.
+afterAll(() => Reflect.deleteProperty(globalThis, "document"));
 globalThis.customElements = {
 	define: (name: string, ctor: CustomElementConstructor) => {
 		registry.set(name, ctor);
