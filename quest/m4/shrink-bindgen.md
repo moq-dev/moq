@@ -10,6 +10,7 @@ Non-goals: moving any crate between repositories ([kaapi](/quest/m4/kodecs/kaapi
 
 Decided 2026-11-28 (maintainer, `/quest-plan` codebase pruning):
 
+- Superseded 2026-11-29 (maintainer, /quest-plan): moq-vaapi, moq-nvenc, moq-opus, and moq-v4l move to moq-dev/kodecs ([kodecs](/quest/m4/kodecs/README.md)); the binding-trimming scope below is unchanged. The earlier placement decision, kept for history:
 - Native media crates and vendored forks: ✅ keep all 7 crates (`moq-video`, `moq-audio`, `moq-transcode`, `moq-vaapi`, `moq-nvenc`, `moq-opus`, `moq-v4l`) in-tree and only shrink checked-in bindgen files where practical (rejected: extracting the 4 vendored forks out of `moq`; extracting all 7 native media crates; dropping native capture/codecs/render in favor of FFmpeg/GStreamer).
 
 Implementation guidance:

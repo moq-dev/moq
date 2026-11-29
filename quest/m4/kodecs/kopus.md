@@ -12,9 +12,10 @@ artifact that links it still ships its BSD notice.
 Agent decisions (2026-11-29, /quest-plan):
 
 - Move after [opus-safe](/quest/m3/opus-safe/README.md) finishes, so its
-  spike, decoder, and encoder work don't straddle two repositories. If
-  opus-safe picks a different Opus crate, kopus may no longer exist: delete
-  this quest instead.
+  spike, decoder, and encoder work don't straddle two repositories.
+  opus-safe puts whichever implementation wins behind this same crate, so the
+  move stands regardless; only a separate maintainer decision to retire
+  kopus would cancel it.
 - Move with history (`git filter-repo --path rs/kopus`); its name is
   already on crates.io, so no pointer release. Move its trusted publisher from
   moq-dev/moq to moq-dev/kodecs.

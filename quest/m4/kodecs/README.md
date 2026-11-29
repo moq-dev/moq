@@ -54,7 +54,10 @@ Agent decisions:
   (maintainer, 2026-11-29).
 - Retired published names (`moq-vaapi`, `moq-nvenc`, `moq-v4l`) get a final
   pointer patch release whose README and description name the replacement,
-  following [retired names](/quest/m3/release/retired-names.md): no yank.
+  following [retired names](/quest/m3/release/retired-names.md): no yank. The
+  pointer patch keeps the last working code and API unchanged, since Cargo
+  picks it for every released `moq-video` that depends on the old name; only
+  the README and package description change.
 - Each vendored crate's upstream check moves with it: its
   [vendor sync](/quest/m3/vendor-sync/README.md) child moves to kodecs's quest
   tree (or that tree's next run), and this repository's vendor sync drops it.

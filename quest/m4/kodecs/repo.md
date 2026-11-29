@@ -20,9 +20,13 @@ Agent decisions (2026-11-29, /quest-plan):
   `quest init` with the pinned quest, and `repo-settings check` from dotfiles'
   `bin/repo-settings` for the org rulesets. Until its merge queue is live,
   commit a `.githooks/pre-push` running `just ci`.
-- Hardware tests (VA-API, NVENC, V4L2) run in the merge queue on the GPU hosts
-  moq's queue already uses ([GPU CI](/quest/m3/gpu-ci.md)), so moving kaapi
-  and nvenk doesn't turn their tests into hosted-runner skips.
+- Hardware tests (VA-API, NVENC, V4L2) run in kodecs's merge queue on the
+  GPU hosts moq's queue uses ([GPU CI](/quest/m3/gpu-ci.md)), so moving kaapi,
+  nvenk, and k4l doesn't turn their tests into skips. Those runners are
+  registered for moq-dev/moq only: register them for moq-dev/kodecs too, and
+  before each crate moves, show a kodecs queue run executing (not skipping)
+  its hardware tests: VA-API on an Intel or AMD render node, NVENC on the
+  NVIDIA host, and V4L2 against a `vivid` device.
 - Set up an automated PR in moq-dev/moq that bumps kodecs crates after each
   publish (dependabot, which moq already runs, or release-plz's own PR), so
   the cross-repository round trip needs no person.
