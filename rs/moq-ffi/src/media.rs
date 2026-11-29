@@ -1939,10 +1939,9 @@ impl MoqMediaCatalogConsumer {
 			.driver
 			.watch(async {
 				let track = broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?;
-				// The consumer subscribes itself, so build it first: the info then resolves on that
-				// subscription instead of costing a round trip of its own.
-				let consumer = hang::catalog::Consumer::new(track.clone(), delay);
-				track.info().await?;
+				// Resolve on the consumer's own subscription, so a refusal of it fails here.
+				let mut consumer = hang::catalog::Consumer::new(track, delay);
+				kio::wait(|waiter| consumer.poll_info(waiter)).await?;
 				Ok(Arc::new(MoqMediaCatalogConsumer {
 					reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
 				}))

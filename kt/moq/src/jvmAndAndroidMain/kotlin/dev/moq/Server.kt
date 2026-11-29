@@ -26,6 +26,7 @@ internal constructor(
     val localAddr: String,
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
+    private val closeLock = Any()
 
     /** [requests] calls in flight, plus one until [close]; the handle is released at zero. */
     private val holds = AtomicInteger(1)
@@ -97,9 +98,12 @@ internal constructor(
      * stay alive until their handles are dropped.
      */
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        server.cancel()
-        release()
+        // Serialized, so a concurrent second close returns only once the first has shut down.
+        synchronized(closeLock) {
+            if (!closed.compareAndSet(false, true)) return
+            server.cancel()
+            release()
+        }
     }
 
     companion object {
