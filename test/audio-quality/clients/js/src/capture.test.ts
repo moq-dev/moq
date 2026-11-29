@@ -78,6 +78,7 @@ test("the observer shares playback demand and closes without ending playback", a
 	const publishedRoute = origin.route(Path.from("tone.hang"), { hidden: true });
 	const published = publishedRoute.broadcast;
 	const track = published.createTrack("audio", { timescale: Time.Timescale.MILLI });
+	if (!track) throw new Error("the track already exists");
 	publishedRoute.announce();
 	const source = new Broadcast({ origin, name: Path.from("tone.hang"), follow: false, catalogFormat: "manual" });
 	const capture = new Capture({
@@ -94,20 +95,23 @@ test("the observer shares playback demand and closes without ending playback", a
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		// The player's reach: the delay plus the estimator's 2 s ceiling.
-		expect(track.subscription.peek()).toMatchObject({
-			priority: Catalog.PRIORITY.audio,
-			delay: { max: Duration.millis(2250) },
-		});
-		const player = published
-			.consume()
-			.track("audio")
-			.subscribe({ priority: Catalog.PRIORITY.audio, delay: { max: Duration.millis(2250) } });
+		// The player's live join: its delay behind the live edge, and a reach of the delay plus the
+		// estimator's 2 s ceiling.
+		const join = {
+			ranges: [
+				{
+					start: { live: { min: Duration.millis(250), max: Duration.millis(2250) } },
+					priority: Catalog.PRIORITY.audio,
+				},
+			],
+		};
+		expect(track.subscription.peek()).toMatchObject(join);
+		const player = published.consume().track("audio").subscribe(join);
 		await capture.close();
 		expect(player.closed.peek()).toBeUndefined();
 		player.close();
 		const demand = track.demand();
-		while (demand.wanted.peek() !== undefined && demand.closed.peek() === undefined) {
+		while (demand.wanted.peek() && demand.closed.peek() === undefined) {
 			await Signal.race(demand.wanted, demand.closed);
 		}
 		expect(capture.error()).toBeUndefined();
@@ -125,6 +129,7 @@ test("the observer asks for the decoder's delay plus its stretch and warmup, not
 	const publishedRoute = origin.route(Path.from("tone.hang"), { hidden: true });
 	const published = publishedRoute.broadcast;
 	const track = published.createTrack("audio", { timescale: Time.Timescale.MILLI });
+	if (!track) throw new Error("the track already exists");
 	publishedRoute.announce();
 	const source = new Broadcast({ origin, name: Path.from("tone.hang"), follow: false, catalogFormat: "manual" });
 	const capture = new Capture({
@@ -142,7 +147,10 @@ test("the observer asks for the decoder's delay plus its stretch and warmup, not
 	});
 	try {
 		while (!track.subscription.peek()) await track.subscription.changed();
-		expect(track.subscription.peek()).toMatchObject({ delay: { max: Duration.millis(2180) } });
+		// The live join starts the delay plus the warmup back, and reaches that plus the stretch.
+		expect(track.subscription.peek()).toMatchObject({
+			ranges: [{ start: { live: { min: Duration.millis(180), max: Duration.millis(2180) } } }],
+		});
 	} finally {
 		await capture.close();
 		source.close();
@@ -155,6 +163,7 @@ test("the observer reads the publisher's largest group as its subscription began
 	const publishedRoute = origin.route(Path.from("tone.hang"), { hidden: true });
 	const published = publishedRoute.broadcast;
 	const track = published.createTrack("audio", { timescale: Time.Timescale.MILLI });
+	if (!track) throw new Error("the track already exists");
 	publishedRoute.announce();
 	const frame = (group: Group.Producer, micros: number) =>
 		group.writeFrame({
@@ -201,6 +210,7 @@ async function captureGroupEnd(end: (group: Group.Producer) => void): Promise<st
 	const publishedRoute = origin.route(Path.from("tone.hang"), { hidden: true });
 	const published = publishedRoute.broadcast;
 	const track = published.createTrack("audio", { timescale: Time.Timescale.MILLI });
+	if (!track) throw new Error("the track already exists");
 	publishedRoute.announce();
 	const source = new Broadcast({ origin, name: Path.from("tone.hang"), follow: false, catalogFormat: "manual" });
 	const capture = new Capture({

@@ -31,12 +31,12 @@ impl<S: Stream> Export<S> {
 	}
 
 	/// Set how far behind the live edge the per-track source plays:
-	/// [`Delay::min`](moq_net::track::Delay::min) is where it starts, and
-	/// [`Delay::max`](moq_net::track::Delay::max) how late a group may fall before it is skipped.
+	/// [`Delay::min`](crate::container::Delay::min) is where it starts, and
+	/// [`Delay::max`](crate::container::Delay::max) how late a group may fall before it is skipped.
 	///
 	/// See [`Consumer`](crate::container::Consumer) for the per-track start and skip behavior.
 	/// Defaults to zero for both (start at the live edge, skip aggressively).
-	pub fn with_delay(mut self, delay: moq_net::track::Delay) -> Self {
+	pub fn with_delay(mut self, delay: crate::container::Delay) -> Self {
 		self.inner = self.inner.with_delay(delay);
 		self
 	}
@@ -95,8 +95,11 @@ mod tests {
 	impl Stream for Once {
 		type Ext = ();
 
-		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<Catalog>>> {
-			Poll::Ready(Ok(self.0.take()))
+		fn poll_next(&mut self, _: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog>>>> {
+			Poll::Ready(Ok(self
+				.0
+				.take()
+				.map(|catalog| moq_json::Timed::new(catalog, moq_net::Timestamp::ZERO))))
 		}
 	}
 
@@ -140,12 +143,13 @@ mod tests {
 		}
 		let frame = crate::container::Frame {
 			timestamp: moq_net::Timestamp::from_micros(timestamp_us).unwrap(),
+			decode: None,
 			duration: None,
 			payload: payload.freeze(),
 			keyframe: false,
 		};
 		<crate::catalog::hang::Container as crate::container::Container>::write(
-			&crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			&crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 			group,
 			&[frame],
 		)
@@ -162,7 +166,7 @@ mod tests {
 		first.track = Some("a".into());
 		moving
 			.catalog
-			.modify()
+			.modify(moving.catalog.next_timestamp())
 			.unwrap()
 			.video
 			.renditions
@@ -183,7 +187,7 @@ mod tests {
 		assert_ne!(first_prefix, second_prefix);
 		moving
 			.catalog
-			.modify()
+			.modify(moving.catalog.next_timestamp())
 			.unwrap()
 			.video
 			.renditions
@@ -221,7 +225,7 @@ mod tests {
 		// The whole track is written before the exporter runs, so it needs a budget
 		// wide enough to read it: the default skips everything but the live edge.
 		let mut export = Export::new(crate::source::announced(&consumer).await, Once(Some(catalog)))
-			.with_delay(moq_net::track::Delay::default().with_max(std::time::Duration::from_secs(30)));
+			.with_delay(crate::container::Delay::default().with_max(std::time::Duration::from_secs(30)));
 
 		let frame0 = export.next().await.unwrap().expect("first frame");
 		let frame1 = export.next().await.unwrap().expect("second frame");
@@ -274,16 +278,26 @@ mod tests {
 		config.container = hang::catalog::Container::Legacy;
 		let sibling_config = config.clone();
 		let mut live = Live::new(".hev1", |catalog, name| {
-			catalog.modify().unwrap().video.renditions.insert(name, config);
+			catalog
+				.modify(catalog.next_timestamp())
+				.unwrap()
+				.video
+				.renditions
+				.insert(name, config);
 		});
 		let primary = live.track.name().to_string();
 		let mut sibling = live.add_track(".sibling", |catalog, name| {
-			catalog.modify().unwrap().video.renditions.insert(name, sibling_config);
+			catalog
+				.modify(catalog.next_timestamp())
+				.unwrap()
+				.video
+				.renditions
+				.insert(name, sibling_config);
 		});
 		assert!(primary.as_str() < sibling.name(), "the primary is first by name");
 		let set_enabled = |live: &mut Live, enabled: bool| {
 			live.catalog
-				.modify()
+				.modify(live.catalog.next_timestamp())
 				.unwrap()
 				.video
 				.renditions

@@ -9,8 +9,8 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use super::StreamId;
 use super::recv::{Error, Reader, Stream};
-use super::{StreamsState, state::get_or_insert_recv};
-use crate::VarInt;
+use super::{StreamsState, state::Holder, state::get_or_insert_recv};
+use crate::connection::ConnectionTag;
 use crate::connection::assembler::Assembler;
 use crate::connection::waits::Wait;
 
@@ -18,7 +18,7 @@ use crate::connection::waits::Wait;
 ///
 /// They keep their connection flow control credit until released, so the connection receive
 /// window bounds what every lease on the connection holds together. Handed out as a [`Lease`]
-/// by [`Stream::lease()`].
+/// by [`Stream::poll_lease()`].
 ///
 /// Bytes the reader has yet to take keep their stream credit too (see [`Self::untaken`]), so a
 /// reader that stops leasing holds at most its stream window of them, however much it leased
@@ -32,7 +32,7 @@ pub(super) struct Leased {
 	lent: u64,
 	/// Bytes whose connection credit is withheld: `len`, plus bytes taken or advanced past but
 	/// not yet released.
-	held: u64,
+	pub(super) held: u64,
 	/// How the stream ended, once the last byte is leased.
 	end: Option<End>,
 	priority: i64,
@@ -64,7 +64,7 @@ fn unlooked(unread: u64, lease: &Leased) -> bool {
 #[derive(Debug, Clone, Copy)]
 enum End {
 	Fin,
-	Reset(VarInt),
+	Reset,
 }
 
 impl Leased {
@@ -211,24 +211,45 @@ impl Leased {
 	}
 }
 
-/// Bytes of a receive stream leased with [`Stream::lease()`], read as a [`Buf`]
+/// Bytes of a receive stream leased with [`Stream::poll_lease()`], read as a [`Buf`]
 ///
-/// Reading moves past bytes for good. Hand the lease back with [`Stream::release()`] to return
-/// the connection credit of the bytes read, or with [`Stream::restore()`] to keep it, as for a
-/// message read only in part. Either way the bytes not read are leased again next time.
-#[derive(Debug, Default)]
+/// Reading moves past bytes for good. Hand the lease back to the stream it came from with
+/// [`Stream::release()`] to return the connection credit of the bytes read, or with
+/// [`Stream::restore()`] to keep it, as for a message read only in part. Either way the bytes not
+/// read are leased again next time.
+///
+/// A lease dropped instead leaves its stream leased: the stream keeps the credit of every byte it
+/// held, holds eviction off for the whole connection (counted in
+/// [`HeldStats::readers`](crate::connection::HeldStats::readers)), and panics on its next lease,
+/// until [`Stream::stop()`] discards it.
+#[derive(Debug)]
 #[must_use = "hand a lease back with `restore` or `release`"]
 pub struct Lease {
+	/// The stream and connection it came from, the only ones that take it back.
+	id: StreamId,
+	tag: ConnectionTag,
 	chunks: VecDeque<Bytes>,
 	/// Bytes in `chunks`.
 	len: usize,
 	fin: bool,
+	/// The window to set as the lease is handed back, in the same hold of the connection's
+	/// lock as its credit returns.
+	window: Option<u64>,
 }
 
 impl Lease {
 	/// Whether the peer finished the stream right after the leased bytes.
 	pub fn is_fin(&self) -> bool {
 		self.fin
+	}
+
+	/// Set the stream's window, as [`Stream::set_window()`] does, when the lease is handed back.
+	///
+	/// A reader shrinking its window for the bytes it just read does so here rather than
+	/// after the hand back: the driver may build a grant from the old window in between, and
+	/// credit granted cannot be taken back.
+	pub fn set_window(&mut self, window: u64) {
+		self.window = Some(window);
 	}
 
 	/// The bytes not yet read, in order, one contiguous chunk at a time.
@@ -285,9 +306,12 @@ impl Stream<'_> {
 	/// [`Self::release()`], and those not read are leased again next time. Hand every lease
 	/// back before leasing again.
 	///
-	/// [`Error::Blocked`] records the `want`, so the next wake of a [`Self::poll_lease()`] on this
-	/// stream means it may be met, and so that a connection window every reader is waiting on
-	/// can be recovered by evicting the stream ranked lowest by [`Self::set_priority()`].
+	/// Pending records the `want` and registers `waiter` until more arrives, the stream ends, or
+	/// an eviction fails it. Recording the `want` lets a connection window every reader is
+	/// waiting on be recovered by evicting the stream ranked lowest by [`Self::set_priority()`].
+	/// Bytes that arrived stay leasable after the connection is lost, and only then does this fail
+	/// with [`Error::ConnectionLost`]. Fails with [`Error::Reset`] once the stream was reset and
+	/// fewer than `want` bytes are left.
 	///
 	/// Nothing is evicted while the peer has connection credit left, so while the leased and
 	/// unread bytes of every stream together stay below the connection receive window. A receiver
@@ -306,42 +330,81 @@ impl Stream<'_> {
 	///
 	/// # Panics
 	/// - when the last lease of the stream was not handed back
-	pub fn lease(&mut self, want: usize) -> Result<Lease, Error> {
+	pub fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Lease, Error>> {
 		let (result, transmit) = self.lease_inner(want);
 		self.transmit(transmit);
-		result
+		let Some(result) = result else {
+			// A stuck window may have evicted this very stream, waking its readers before this
+			// one parked.
+			if self
+				.state
+				.recv_mut(self.id)
+				.is_some_and(|recv| recv.reader.is_evicted())
+			{
+				return Poll::Ready(Err(Error::Evicted));
+			}
+			if self.state.waits.lost().is_some() {
+				return Poll::Ready(Err(Error::ConnectionLost));
+			}
+			self.state.waits.register(self.id, Wait::Read, waiter);
+			return Poll::Pending;
+		};
+		Poll::Ready(result)
 	}
 
-	fn lease_inner(&mut self, want: usize) -> (Result<Lease, Error>, bool) {
+	/// [`Self::poll_lease()`] without waiting, for tests and the fuzz target.
+	#[cfg(any(test, feature = "fuzz"))]
+	pub(crate) fn try_lease(&mut self, want: usize) -> Poll<Result<Lease, Error>> {
+		self.poll_lease(&kio::Waiter::noop(), want)
+	}
+
+	/// [`Self::try_lease()`] when `want` bytes must have arrived, for tests.
+	///
+	/// # Panics
+	/// - when fewer have
+	#[cfg(test)]
+	pub(crate) fn lease(&mut self, want: usize) -> Result<Lease, Error> {
+		match self.try_lease(want) {
+			Poll::Ready(result) => result,
+			Poll::Pending => panic!("fewer than {want} bytes to lease"),
+		}
+	}
+
+	/// The lease, `None` while fewer than `want` bytes have arrived, and whether a frame is due.
+	fn lease_inner(&mut self, want: usize) -> (Option<Result<Lease, Error>>, bool) {
 		// Bytes out in a lease do not count: a unit that outgrows the window with them is one
 		// the stuck window evicts by rank, so it gives way like any other rather than failing
 		// alone.
 		let want = want as u64;
 		if want > self.state.receive_window {
-			return (Err(Error::TooLarge), false);
+			return (Some(Err(Error::TooLarge)), false);
 		}
 		let transmit = match self.fill() {
 			Ok(transmit) => transmit,
-			Err(err) => return (Err(err), false),
+			Err(err) => return (Some(Err(err)), false),
 		};
+		let tag = self.state.tag;
 		let lease = self.state.lease_mut(self.id).expect("filled above");
 		if lease.len >= want || lease.is_fin() {
 			lease.out = true;
 			lease.lent = lease.len;
 			let out = Lease {
+				id: self.id,
+				tag,
 				chunks: std::mem::take(&mut lease.chunks),
 				len: std::mem::take(&mut lease.len) as usize,
 				fin: lease.is_fin(),
+				window: None,
 			};
 			// Its reader may be about to free the window.
 			self.state.unlooked.insert(self.id);
-			return (Ok(out), transmit);
+			return (Some(Ok(out)), transmit);
 		}
 		match lease.end {
 			Some(End::Fin) => unreachable!("handed out above"),
-			Some(End::Reset(code)) => {
+			Some(End::Reset) => {
 				debug_assert!(!transmit, "a reset stream takes no credit");
-				(Err(Error::Reset(code)), transmit)
+				(Some(Err(Error::Reset)), transmit)
 			}
 			None => {
 				lease.want = Some(want);
@@ -351,55 +414,34 @@ impl Stream<'_> {
 				self.state.unlooked.insert(self.id);
 				// An eviction always has a reader to wake, even with no `MAX_DATA` due yet.
 				let evicted = self.unstick();
-				(Err(Error::Blocked), transmit || credit || evicted)
+				(None, transmit || credit || evicted)
 			}
-		}
-	}
-
-	/// [`Self::lease()`], or wait for more to arrive
-	///
-	/// Pending registers `waiter` until more arrives, the stream ends, or an eviction fails it.
-	/// Bytes that arrived stay leasable after the connection is lost, and only then does this
-	/// fail with [`Error::ConnectionLost`].
-	///
-	/// # Panics
-	/// - when the last lease of the stream was not handed back
-	pub fn poll_lease(&mut self, waiter: &kio::Waiter, want: usize) -> Poll<Result<Lease, Error>> {
-		let result = self.lease(want);
-		match result {
-			// A stuck window may have evicted this very stream, waking its readers before this
-			// one parked.
-			Err(Error::Blocked)
-				if self
-					.state
-					.recv_mut(self.id)
-					.is_some_and(|recv| recv.reader == Reader::Evicted) =>
-			{
-				Poll::Ready(Err(Error::Evicted))
-			}
-			Err(Error::Blocked) if self.state.waits.lost().is_some() => Poll::Ready(Err(Error::ConnectionLost)),
-			Err(Error::Blocked) => {
-				self.state.waits.register(self.id, Wait::Read, waiter);
-				Poll::Pending
-			}
-			result => Poll::Ready(result),
 		}
 	}
 
 	/// Hand a lease back, keeping the connection credit of the bytes read from it
 	///
 	/// They wait for a later [`Self::release()`], as the start of a message read only in part
-	/// does.
+	/// does. Restoring assumes the reader will continue reading or releasing this stream; a
+	/// reader that parks elsewhere while holding leased bytes must release them or stop the
+	/// stream so a stuck receive window is not left holding them.
+	///
+	/// # Panics
+	/// - when `lease` came from another stream or connection
 	pub fn restore(&mut self, lease: Lease) {
 		let credit = self.put_back(lease);
 		// Only a stuck pass that waited reruns: a reader handing back what it looked at is not
-		// stuck itself, and one that is waits for more with its next lease.
+		// stuck itself (and may be about to consume it), and one that is waits for more with its
+		// next lease.
 		let transmit = self.state.stuck_waiting && self.unstick();
 		self.transmit(credit || transmit);
 	}
 
 	/// Hand a lease back, returning the connection credit of every byte read from it or from an
 	/// earlier one, once the units they belong to are complete
+	///
+	/// # Panics
+	/// - when `lease` came from another stream or connection
 	pub fn release(&mut self, lease: Lease) {
 		let credit = self.put_back(lease);
 		let transmit = self.release_credit();
@@ -419,7 +461,7 @@ impl Stream<'_> {
 			return false;
 		};
 		let freed = recv.lease.release();
-		if recv.reader == Reader::Evicted {
+		if recv.reader.is_evicted() {
 			self.state.evicted_held -= freed;
 		}
 		let transmit = self.return_credit(freed);
@@ -427,17 +469,19 @@ impl Stream<'_> {
 	}
 
 	/// [`Self::lease()`] and hand it straight back, for tests that read through the lease's
-	/// bookkeeping rather than a [`Lease`].
+	/// bookkeeping rather than a [`Lease`]: pending while fewer than `want` bytes arrived, and
+	/// whether a frame is due.
 	#[cfg(test)]
-	pub(crate) fn peek(&mut self, want: usize) -> (Result<(), Error>, bool) {
+	pub(crate) fn peek(&mut self, want: usize) -> (Poll<Result<(), Error>>, bool) {
 		let (lease, transmit) = self.lease_inner(want);
 		self.transmit(transmit);
-		(
-			lease.map(|lease| {
+		let peeked = match lease {
+			Some(lease) => Poll::Ready(lease.map(|lease| {
 				self.put_back(lease);
-			}),
-			transmit,
-		)
+			})),
+			None => Poll::Pending,
+		};
+		(peeked, transmit)
 	}
 
 	/// Read up to `max` leased bytes out, keeping their credit, as reading a [`Lease`] does.
@@ -473,6 +517,11 @@ impl Stream<'_> {
 	///
 	/// Dropped instead once the stream was stopped, which discarded its lease and its credit.
 	fn put_back(&mut self, lease: Lease) -> bool {
+		// Another stream's byte counts would underflow this one's.
+		assert!(
+			lease.id == self.id && lease.tag == self.state.tag,
+			"lease handed back to another stream"
+		);
 		let Some(recv) = self.state.recv_mut(self.id) else {
 			return false;
 		};
@@ -481,12 +530,40 @@ impl Stream<'_> {
 			return false;
 		}
 		// An out lease holds eviction off, and nothing fills a lease while it is out.
-		debug_assert!(recv.reader != Reader::Evicted && state.chunks.is_empty());
+		debug_assert!(!recv.reader.is_evicted() && state.chunks.is_empty());
 		state.chunks = lease.chunks;
 		state.len = lease.len as u64;
 		state.lent = 0;
+		// Before the grant the bytes taken queue, which the driver builds from this window.
+		if let Some(window) = lease.window {
+			recv.set_window(window);
+		}
 		// What the reader took returns its stream credit.
 		self.queue_max_stream_data()
+	}
+
+	/// Let the peer send at most `window` bytes past what the reader took, rather than the
+	/// connection's stream receive window, returning the connection credit the stream may hold
+	/// from now on: what arrived and was not released, and what the peer may still send.
+	///
+	/// A reader about to stop taking shrinks its window first, so the stream holds little
+	/// while it waits. Credit already granted stays granted, so a smaller window holds only
+	/// once the reader takes what was granted before it. A larger window, up to the
+	/// connection's, grants the added credit once it is an eighth of the window, as a read
+	/// would, or at once when a reader waits for it. A reader waiting on a larger unit still
+	/// gets room for it.
+	pub fn set_window(&mut self, window: u64) -> u64 {
+		let stream_receive_window = self.state.stream_receive_window;
+		let Some(slot) = self.state.recv.get_mut(&self.id) else {
+			return 0;
+		};
+		// A stream this side opened has no receive state until something arrives or reads it.
+		let recv = get_or_insert_recv(slot, self.state.initial_stream_receive_window);
+		recv.set_window(window);
+		let credit = recv.credit(stream_receive_window);
+		let transmit = self.queue_max_stream_data();
+		self.transmit(transmit);
+		credit
 	}
 
 	/// Rank this stream for eviction: when the connection window is stuck, the stream with the
@@ -512,7 +589,7 @@ impl Stream<'_> {
 		assert!(!recv.lease.out, "leased again before the last lease was handed back");
 		match recv.reader {
 			Reader::Reading => {}
-			Reader::Evicted => return Err(Error::Evicted),
+			Reader::Evicted { .. } => return Err(Error::Evicted),
 			Reader::Stopped => return Err(Error::Closed),
 		}
 		self.state.unlooked.remove(&self.id);
@@ -521,10 +598,12 @@ impl Stream<'_> {
 			self.state.ranks.extend(recv.lease.rank_once(self.id));
 		}
 		if recv.lease.end.is_none() {
-			recv.lease.end = match recv.reset_code() {
-				Some(code) => Some(End::Reset(code)),
-				None if recv.is_read() => Some(End::Fin),
-				None => None,
+			recv.lease.end = if recv.reset_code().is_some() {
+				Some(End::Reset)
+			} else if recv.is_read() {
+				Some(End::Fin)
+			} else {
+				None
 			};
 		}
 		Ok(self.queue_max_stream_data())
@@ -580,7 +659,7 @@ impl StreamsState {
 		self.recv
 			.get(&id)
 			.and_then(|slot| slot.as_deref())
-			.is_some_and(|recv| recv.reader == Reader::Evicted)
+			.is_some_and(|recv| recv.reader.is_evicted())
 	}
 
 	fn recv_mut(&mut self, id: StreamId) -> Option<&mut super::Recv> {
@@ -600,6 +679,19 @@ impl StreamsState {
 		);
 		self.held -= bytes;
 		self.add_read_credits(bytes)
+	}
+
+	/// Wake every reader waiting for more than the receive window holds, whose next lease fails
+	/// with [`Error::TooLarge`].
+	pub(super) fn wake_too_large(&mut self) {
+		for (&id, slot) in &self.recv {
+			if slot
+				.as_deref()
+				.is_some_and(|recv| recv.lease.wanted() > self.receive_window)
+			{
+				self.waits.wake(id, Wait::Read);
+			}
+		}
 	}
 
 	/// Take the lease of `id`, stopped or freed, out of the eviction order and return the credit
@@ -637,6 +729,7 @@ impl StreamsState {
 	/// freed; each evicted stream's reader wakes.
 	pub(super) fn evict_if_stuck(&mut self) -> Option<bool> {
 		self.stuck_waiting = false;
+		self.holds.by = None;
 		// The window, not the credit a rate cap paces, says whether memory is stuck: a capped
 		// peer out of credit is waiting on time, not on a reader.
 		if self.window_max_data > self.data_recvd {
@@ -644,10 +737,12 @@ impl StreamsState {
 		}
 		// An evicted reader has yet to stop its stream, which returns the credit of what it took.
 		if self.evicted_held > 0 {
+			self.holds.by = Some(Holder::Evicted);
 			return None;
 		}
 		// Checked before any eviction, so a reader about to free the window is waited for.
 		if self.trim_unlooked() {
+			self.holds.by = Some(Holder::Readers);
 			return None;
 		}
 
@@ -675,6 +770,10 @@ impl StreamsState {
 				"{id} has data its reader has not looked at"
 			);
 			transmit = Some(self.evict(id));
+		}
+		// A victim's reader took bytes whose credit returns only at its stop.
+		if self.window_max_data <= self.data_recvd && self.evicted_held > 0 {
+			self.holds.by = Some(Holder::Evicted);
 		}
 		transmit
 	}
@@ -722,8 +821,9 @@ impl StreamsState {
 		let leased = recv.lease.evict();
 		self.evicted_held += recv.lease.held;
 		// The peer hears of it when the application stops the stream with its own code.
+		let has_gaps = !recv.assembler.is_contiguous_to(recv.end);
 		let (unread, _) = recv.stop().expect("a candidate is not stopped");
-		recv.reader = Reader::Evicted;
+		recv.reader = Reader::Evicted { has_gaps };
 		self.held -= leased;
 		self.unlooked.remove(&id);
 		self.evicted += 1;
@@ -742,7 +842,7 @@ impl StreamsState {
 			};
 			let lease = &recv.lease;
 			held += lease.held;
-			if recv.reader == Reader::Evicted {
+			if recv.reader.is_evicted() {
 				evicted_held += lease.held;
 			}
 			assert_eq!(lease.ranked, self.ranks.contains(&lease.rank(id)), "{id}");

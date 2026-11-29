@@ -4,6 +4,7 @@ import type { RouteOptions, Routes } from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import type * as Path from "../path.ts";
 import type { Goaway } from "./goaway.ts";
+import type { Liveness } from "./keep_alive.ts";
 import type { Probe, Stats } from "./stats.ts";
 import type { Transport } from "./transport.ts";
 
@@ -31,6 +32,13 @@ export interface Session {
 	readonly probe: Getter<Probe>;
 
 	/**
+	 * Whether the peer was heard within the `keepAlive` connect option's `soft` limit, or
+	 * undefined when the session runs without one. Turns `stale` once `soft` passes unheard,
+	 * `live` again on the peer's next frame, and the session closes if `hard` passes too.
+	 */
+	readonly liveness: Getter<Liveness> | undefined;
+
+	/**
 	 * The tokens this side presented and the grant they earned, plus the tokens the peer
 	 * presents. On moq-lite-07-wip each side presents its connection's credential right after
 	 * setup. Otherwise the grant stays undefined.
@@ -50,17 +58,15 @@ export interface Session {
 	readonly peerImplementation: Promise<string | undefined>;
 
 	/**
-	 * Subscribe to broadcast announcements matching `scope`, any pattern (`foo/**`
-	 * for a subtree, `room/* /chat` for each room's chat, default `**`). Paths are
-	 * relative to the session; captures report what the scope's wildcards stood for.
-	 * Only routes whose literal name matches are reported unless `options.covering`
-	 * opts in, and hidden routes unless `options.hidden` does. A peer without
+	 * Subscribe to broadcast announcements at or beneath `prefix` (default the session
+	 * root). Paths are relative to the session. Routes above the prefix are reported only
+	 * when `options.covering` opts in, and hidden routes only when `options.hidden` does. A peer without
 	 * discovery refuses or resets the stream.
 	 */
-	announced(scope?: Path.Pattern, options?: announce.Options): announce.Consumer;
+	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer;
 
-	/** Every route change matching `scope`, for code that forwards routes. @internal */
-	routes(scope?: Path.Pattern, options?: RouteOptions): Routes;
+	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
+	routes(prefix?: Path.Valid, options?: RouteOptions): Routes;
 
 	/**
 	 * Snapshot the transport's counters, querying it fresh on each call.

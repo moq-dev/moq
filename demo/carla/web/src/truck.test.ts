@@ -69,6 +69,7 @@ describe("Truck status", () => {
 	function statusBroadcast() {
 		const broadcast = new Moq.Broadcast.Producer();
 		const track = broadcast.createTrack("status", { compression: "deflate" });
+		if (!track) throw new Error("the track already exists");
 		const producer = new Json.Snapshot.Producer<TruckStatus>({ track });
 		return { broadcast, producer };
 	}
@@ -408,9 +409,9 @@ describe("Truck control", () => {
 		const driving = new Moq.Signals.Signal<string | undefined>(undefined);
 		const focused = new Moq.Signals.Signal<string | undefined>(undefined);
 		const camera = origin.route(Moq.Path.from("carla/truck1/front.hang"));
-		const producer = new Json.Snapshot.Producer<TruckStatus>({
-			track: camera.broadcast.createTrack("status", { compression: "deflate" }),
-		});
+		const track = camera.broadcast.createTrack("status", { compression: "deflate" });
+		if (!track) throw new Error("the status track already exists");
+		const producer = new Json.Snapshot.Producer<TruckStatus>({ track });
 		const truck = new Truck({
 			broadcastId: Moq.Path.from("carla/truck1/front.hang"),
 			connection,
@@ -446,7 +447,9 @@ describe("Truck control", () => {
 		let broadcast = request.active.peek();
 		while (!broadcast) broadcast = await request.active.changed();
 		const track = broadcast.track("control");
-		const reader = track.subscribe({ order: "ascending", delay: { max: HEARTBEAT } }).ordered();
+		const reader = track
+			.subscribe({ ranges: [{ start: { live: { min: HEARTBEAT, max: HEARTBEAT } }, order: "ascending" }] })
+			.ordered();
 		const read = async () => {
 			const frame = await reader.readFrame();
 			return frame && JSON.parse(decoder.decode(frame.payload));
@@ -533,7 +536,7 @@ describe("Truck control", () => {
 
 	test("a bystander's e-stop publishes a broadcast of its own until the status echoes it", async () => {
 		const { truck, driving, origin, echo, close } = setup();
-		const announced = origin.announced(Moq.Path.Pattern.parse("viewer/carla/truck1/*"));
+		const announced = origin.announced(Moq.Path.from("viewer/carla/truck1"));
 		try {
 			truck.emergencyStop();
 			const entry = await announced.next();

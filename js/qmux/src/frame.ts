@@ -80,11 +80,10 @@ export interface ResetStream {
 	code: VarInt;
 	/** Final byte offset consumed by the send side. */
 	finalSize: bigint;
-	/** Set (to the frame's Reliable Size) when this was decoded from a
-	 * RESET_STREAM_AT frame (0x24, draft-02); absent for a plain RESET_STREAM.
-	 * The session delivers that many bytes before surfacing the reset, and uses
-	 * its presence to enforce that RESET_STREAM_AT is only accepted when we
-	 * advertised the `reset_stream_at` transport parameter. */
+	/** The Reliable Size of a RESET_STREAM_AT frame (0x24, draft-02); absent for a
+	 * plain RESET_STREAM. The receiver delivers that many bytes before surfacing the
+	 * reset, and accepts the frame only when it advertised the `reset_stream_at`
+	 * transport parameter. */
 	reliableSize?: bigint;
 }
 
@@ -126,33 +125,33 @@ export interface MaxStreamData {
 	max: bigint;
 }
 
-export interface MaxStreamsBidi {
+interface MaxStreamsBidi {
 	type: "max_streams_bidi";
 	max: bigint;
 }
 
-export interface MaxStreamsUni {
+interface MaxStreamsUni {
 	type: "max_streams_uni";
 	max: bigint;
 }
 
-export interface DataBlocked {
+interface DataBlocked {
 	type: "data_blocked";
 	limit: bigint;
 }
 
-export interface StreamDataBlocked {
+interface StreamDataBlocked {
 	type: "stream_data_blocked";
 	id: Stream.Id;
 	limit: bigint;
 }
 
-export interface StreamsBlockedBidi {
+interface StreamsBlockedBidi {
 	type: "streams_blocked_bidi";
 	limit: bigint;
 }
 
-export interface StreamsBlockedUni {
+interface StreamsBlockedUni {
 	type: "streams_blocked_uni";
 	limit: bigint;
 }
@@ -194,6 +193,15 @@ export interface TransportParams {
 /** Default max_record_size per draft-01. */
 export const DEFAULT_MAX_RECORD_SIZE = 16382n;
 
+/** The most streams of one direction a QUIC stream ID can name (RFC 9000 §4.6). */
+export const MAX_STREAMS = 1n << 60n;
+
+/** A stream count from a frame, which may not name a stream ID past the varint range. */
+function streamCount(value: bigint, code: number, what: string): bigint {
+	if (value > MAX_STREAMS) throw new TransportError(code, `${what} exceeds 2^60`);
+	return value;
+}
+
 export const DEFAULT_TRANSPORT_PARAMS: TransportParams = {
 	maxIdleTimeout: 0n,
 	initialMaxData: 0n,
@@ -220,12 +228,8 @@ export const RECOMMENDED_TRANSPORT_PARAMS: TransportParams = {
 	resetStreamAt: false,
 };
 
-export interface Padding {
-	type: "padding";
-}
-
 /** QX_PING frame (draft-01) */
-export interface PingRequest {
+interface PingRequest {
 	type: "ping_request";
 	sequence: bigint;
 }
@@ -322,15 +326,22 @@ function encodeQMux(frame: Any): Uint8Array {
 		}
 
 		case "reset_stream": {
-			const frameType = VarInt.from(0x04);
+			// A reliable size makes it a RESET_STREAM_AT; the session sends one only to a
+			// peer that advertised `reset_stream_at`.
+			const { reliableSize } = frame;
+			if (reliableSize !== undefined && reliableSize > frame.finalSize) {
+				throw new Error("RESET_STREAM_AT reliable_size exceeds final_size");
+			}
+			const frameType = VarInt.from(reliableSize === undefined ? 0x04n : RESET_STREAM_AT);
 			const finalSize = VarInt.from(frame.finalSize);
 
-			let buffer = new Uint8Array(new ArrayBuffer(8 + 8 + 8 + 8), 0, 0);
+			let buffer = new Uint8Array(new ArrayBuffer(8 + 8 + 8 + 8 + 8), 0, 0);
 
 			buffer = frameType.encode(buffer);
 			buffer = frame.id.value.encode(buffer);
 			buffer = frame.code.encode(buffer);
 			buffer = finalSize.encode(buffer);
+			if (reliableSize !== undefined) buffer = VarInt.from(reliableSize).encode(buffer);
 			return buffer;
 		}
 
@@ -622,10 +633,18 @@ function parseTransportParams(buffer: Uint8Array): TransportParams {
 				params.initialMaxStreamDataUni = paramValue;
 				break;
 			case 0x08n:
-				params.initialMaxStreamsBidi = paramValue;
+				params.initialMaxStreamsBidi = streamCount(
+					paramValue,
+					TransportCode.TRANSPORT_PARAMETER_ERROR,
+					"initialMaxStreamsBidi",
+				);
 				break;
 			case 0x09n:
-				params.initialMaxStreamsUni = paramValue;
+				params.initialMaxStreamsUni = streamCount(
+					paramValue,
+					TransportCode.TRANSPORT_PARAMETER_ERROR,
+					"initialMaxStreamsUni",
+				);
 				break;
 			case 0x20n:
 				params.maxDatagramFrameSize = paramValue;
@@ -691,14 +710,23 @@ export function decodeRecord(buffer: Uint8Array): Any[] {
 		const [frame, remaining] = result;
 		if (frame !== null) {
 			frames.push(frame);
+			// The peer closed: whatever follows, malformed or not, must not hide why.
+			if (frame.type === "application_close" || frame.type === "connection_close") break;
 		}
 		buffer = remaining;
 	}
 	return frames;
 }
 
+/** Decode a draft-00 message, which carries exactly one frame; a PADDING byte counts as one. */
 function decodeQMux(buffer: Uint8Array): Any | null {
-	return decodeQMuxOne(buffer)?.[0] ?? null;
+	const result = decodeQMuxOne(buffer);
+	if (result === null) return null;
+	const [frame, remaining] = result;
+	if (remaining.byteLength > 0) {
+		throw new TransportError(TransportCode.FRAME_ENCODING_ERROR, "draft-00 message carries more than one frame");
+	}
+	return frame;
 }
 
 /** Decode a single QMux frame, returning the frame and remaining buffer.
@@ -819,13 +847,19 @@ function decodeQMuxOne(buffer: Uint8Array): [Any | null, Uint8Array] | null {
 	// MAX_STREAMS (bidi)
 	if (frameType === 0x12n) {
 		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "max_streams_bidi", max: v.value }, buffer];
+		return [
+			{ type: "max_streams_bidi", max: streamCount(v.value, TransportCode.FRAME_ENCODING_ERROR, "MAX_STREAMS") },
+			buffer,
+		];
 	}
 
 	// MAX_STREAMS (uni)
 	if (frameType === 0x13n) {
 		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "max_streams_uni", max: v.value }, buffer];
+		return [
+			{ type: "max_streams_uni", max: streamCount(v.value, TransportCode.FRAME_ENCODING_ERROR, "MAX_STREAMS") },
+			buffer,
+		];
 	}
 
 	// DATA_BLOCKED
@@ -845,13 +879,25 @@ function decodeQMuxOne(buffer: Uint8Array): [Any | null, Uint8Array] | null {
 	// STREAMS_BLOCKED (bidi)
 	if (frameType === 0x16n) {
 		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "streams_blocked_bidi", limit: v.value }, buffer];
+		return [
+			{
+				type: "streams_blocked_bidi",
+				limit: streamCount(v.value, TransportCode.FRAME_ENCODING_ERROR, "STREAMS_BLOCKED"),
+			},
+			buffer,
+		];
 	}
 
 	// STREAMS_BLOCKED (uni)
 	if (frameType === 0x17n) {
 		[v, buffer] = VarInt.decode(buffer);
-		return [{ type: "streams_blocked_uni", limit: v.value }, buffer];
+		return [
+			{
+				type: "streams_blocked_uni",
+				limit: streamCount(v.value, TransportCode.FRAME_ENCODING_ERROR, "STREAMS_BLOCKED"),
+			},
+			buffer,
+		];
 	}
 
 	// QX_TRANSPORT_PARAMETERS

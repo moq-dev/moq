@@ -71,8 +71,9 @@ const SEND_WINDOW: u64 = 64 * 1024;
 ///
 /// Its connection receive window, the 1 MiB datagram buffer QMux keeps, its send window, and one
 /// record per stream it may hold, with room for its transport's buffers: two 16 KiB read
-/// buffers and 64 KiB queued, or tungstenite's 128 KiB read and write buffers, and the
-/// largest message it reads, twice over while a frame is unmasked into a message.
+/// buffers and 64 KiB queued, or tungstenite's 128 KiB write buffer and a read buffer of
+/// one record that may grow, 128 KiB covering each, and the largest message it reads, twice
+/// over while a message is copied out.
 fn budget() -> usize {
 	const MIB: usize = 1 << 20;
 	const RECORD: usize = 16 * 1024;
@@ -267,9 +268,9 @@ async fn serve(mode: Mode, io: DuplexStream, book: Rc<Book>) {
 	let config = config(mode.version);
 	let accepted = match mode.websocket {
 		true => {
-			// With the keep-alive the relay's WebSocket listener sets (moq-tokio's `websocket`).
+			// With the Pings the relay's WebSocket listener sets (moq-tokio's `websocket`).
 			ws::Upgraded::new(io, mode.version.alpn())
-				.with_keep_alive(ws::KeepAlive::default())
+				.with_ping(ws::Ping::default())
 				.with_session_config(config)
 				.accept()
 				.await

@@ -55,6 +55,35 @@ class CoverageTablesTests(unittest.TestCase):
     def check(self):
         return subprocess.run([sys.executable, SCRIPT, "--root", self.root], capture_output=True, text=True)
 
+    def test_external_tree_without_skills(self):
+        (self.root / ".claude/skills/verify-x/SKILL.md").unlink()
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_typescript_declarations_and_direct_members(self):
+        self.write(
+            "lib.ts",
+            """
+            export type State = number;
+            export function run() {}
+            export class Reader { bound = 1; sync() { const nested = { lost: 2 }; } }
+            export const policy = { bound: 2, sync() {} } as const;
+            class Other { sync() {} }
+        """,
+        )
+        table = SKILL.replace(
+            "`src/lib.rs` `Reader::sync`",
+            "`lib.ts` `State` `run` `Reader.bound` `Reader.sync` `policy` `policy.bound` `policy.sync`",
+        ).replace(", `bound`", "")
+        self.write(".claude/skills/verify-x/SKILL.md", table)
+        result = self.check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        source = (self.root / "lib.ts").read_text().replace("sync()", "resync()", 1)
+        self.write("lib.ts", source.replace("bound: 2", "nested: { bound: 2 }"))
+        result = self.check()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("`Reader.sync` is not defined", result.stderr)
+        self.assertIn("`policy.bound` is not defined", result.stderr)
+
     def test_items_fields_and_variants_pass(self):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -75,7 +104,7 @@ class CoverageTablesTests(unittest.TestCase):
 
     def test_a_moved_file_fails(self):
         (self.root / "src/other.rs").unlink()
-        self.assertIn("`src/other.rs` is not a Rust file", self.check().stderr)
+        self.assertIn("`src/other.rs` is not a Rust or TypeScript file", self.check().stderr)
 
     def test_a_cell_without_a_path_fails(self):
         self.write(".claude/skills/verify-x/SKILL.md", SKILL.replace("`src/lib.rs` `Reader", "`Reader"))

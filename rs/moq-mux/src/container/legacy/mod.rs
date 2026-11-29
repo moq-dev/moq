@@ -1,8 +1,9 @@
 //! The original hang wire format.
 //!
-//! Each moq frame holds one media frame: a varint-encoded timestamp
-//! followed by the raw codec bitstream. Simple but ad-hoc; new
-//! broadcasts should use [`crate::container::loc`] instead.
+//! Each moq frame holds one media frame: a varint-encoded presentation timestamp
+//! followed by the raw codec bitstream, written to the transport at the newest presentation time
+//! so far in its group, so a B-frame never takes it backwards.
+//! Simple but ad-hoc; new broadcasts should use [`crate::container::cts`] instead.
 
 use crate::container::{Container, Frame, Kind};
 
@@ -59,6 +60,7 @@ impl Container for Wire {
 				timestamp: frame.timestamp,
 				payload: frame.payload.clone(),
 			};
+			// The prefix carries the presentation time, and the transport the newest so far.
 			hang_frame.write_to(group)?;
 		}
 		Ok(())
@@ -72,8 +74,10 @@ impl Container for Wire {
 		}
 
 		let hang_frame = hang::container::Frame::decode(frame.payload)?;
+		// The transport time only keeps a group in order, so it says nothing of when a frame decodes.
 		Ok(vec![Frame {
 			timestamp: hang_frame.timestamp,
+			decode: None,
 			payload: hang_frame.payload,
 			// Legacy doesn't carry the keyframe bit on the wire; the
 			// wrapping Consumer fills it in from group position.
@@ -91,13 +95,14 @@ impl Container for Wire {
 /// can't say: they are starts, and a wire without skips (moq-lite-05 and 06) reports the starts
 /// between two groups as it does a loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Audio(Packets);
+pub(crate) struct Audio(Packets);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Packets {
 	/// Read from each packet's TOC byte, in 48 kHz samples.
 	Opus,
-	/// The same number of samples in every packet, at the track's rate.
+	/// The same number of samples in every packet, at the codec's rate: AAC's core may run below
+	/// the track's.
 	Fixed { samples: u32, rate: u32 },
 	/// Interleaved 32-bit samples, so the payload's length says.
 	Pcm { frame_bytes: u32, rate: u32 },
@@ -106,16 +111,25 @@ enum Packets {
 impl Audio {
 	/// The packet clock of `config`'s codec, or `None` when a packet doesn't state its duration
 	/// without decoding it.
-	pub fn new(config: &hang::catalog::AudioConfig) -> Option<Self> {
+	pub(crate) fn new(config: &hang::catalog::AudioConfig) -> Option<Self> {
 		let rate = config.sample_rate;
 		if rate == 0 {
 			return None;
 		}
 		let packets = match &config.codec {
 			hang::catalog::AudioCodec::Opus => Packets::Opus,
-			// AAC-LC codes 1024 samples per packet. SBR and PS packets decode to twice that, at a
-			// rate the catalog may or may not double, so they state nothing here.
-			hang::catalog::AudioCodec::AAC(aac) if aac.profile == 2 => Packets::Fixed { samples: 1024, rate },
+			// AAC codes 960 or 1024 samples per packet at its core's rate, which SBR and PS may
+			// double on output. The AudioSpecificConfig names both; without one, only AAC-LC's
+			// rate is the catalog's, at the usual 1024.
+			hang::catalog::AudioCodec::AAC(aac) => {
+				let (samples, rate) = match &config.description {
+					Some(asc) => crate::codec::aac::frame_clock(asc),
+					None => (aac.profile == 2).then_some((1024, rate)),
+				}?;
+				Packets::Fixed { samples, rate }
+			}
+			// Layer II codes 1152 samples per frame.
+			hang::catalog::AudioCodec::Mp2 => Packets::Fixed { samples: 1152, rate },
 			hang::catalog::AudioCodec::Pcm => Packets::Pcm {
 				frame_bytes: config.channel_count.checked_mul(4).filter(|bytes| *bytes > 0)?,
 				rate,
@@ -126,7 +140,7 @@ impl Audio {
 	}
 
 	/// How long `payload` plays, or `None` when it doesn't parse as one packet.
-	pub fn duration(&self, payload: &[u8]) -> Option<moq_net::Timestamp> {
+	pub(crate) fn duration(&self, payload: &[u8]) -> Option<moq_net::Timestamp> {
 		if payload.is_empty() {
 			return None;
 		}
@@ -142,15 +156,6 @@ impl Audio {
 			}
 		};
 		moq_net::Timestamp::from_scale(samples.into(), rate.into()).ok()
-	}
-
-	/// Decode a frame as [`Wire`] does for audio, stating each packet's duration.
-	pub(crate) fn decode(&self, frame: moq_net::frame::Frame) -> crate::Result<Vec<Frame>> {
-		let mut frames = Wire(Kind::Audio).decode(frame)?;
-		for frame in &mut frames {
-			frame.duration = self.duration(&frame.payload);
-		}
-		Ok(frames)
 	}
 }
 
@@ -179,10 +184,13 @@ mod tests {
 	}
 
 	#[test]
-	fn aac_lc_and_pcm_state_a_fixed_or_measured_count() {
+	fn aac_lc_mp2_and_pcm_state_a_fixed_or_measured_count() {
 		let aac = hang::catalog::AudioCodec::AAC(hang::catalog::AAC { profile: 2 });
 		let audio = Audio::new(&config(aac, 48_000, 2)).unwrap();
 		assert_eq!(micros(audio.duration(&[0xff])), Some(21_333));
+
+		let audio = Audio::new(&config(hang::catalog::AudioCodec::Mp2, 48_000, 2)).unwrap();
+		assert_eq!(micros(audio.duration(&[0xff])), Some(24_000));
 
 		let audio = Audio::new(&config(hang::catalog::AudioCodec::Pcm, 1_000, 2)).unwrap();
 		// Ten stereo frames of 32-bit samples are 10 ms at 1 kHz.
@@ -194,5 +202,27 @@ mod tests {
 	fn a_codec_whose_packets_vary_states_nothing() {
 		let he = hang::catalog::AudioCodec::AAC(hang::catalog::AAC { profile: 5 });
 		assert_eq!(Audio::new(&config(he, 48_000, 2)), None);
+	}
+
+	#[test]
+	fn aac_states_its_configs_frame_length_at_its_core_rate() {
+		let lc = hang::catalog::AudioCodec::AAC(hang::catalog::AAC { profile: 2 });
+		let he = hang::catalog::AudioCodec::AAC(hang::catalog::AAC { profile: 5 });
+		for (codec, sample_rate, asc, duration) in [
+			// A 48 kHz core with SBR at 96 kHz behind a sync extension, then at the core's own rate.
+			(lc.clone(), 96_000, &[0x11, 0x90, 0x56, 0xe5, 0x80][..], 21_333),
+			(lc.clone(), 48_000, &[0x11, 0x90, 0x56, 0xe5, 0x98][..], 21_333),
+			// Plain AAC-LC, and explicit SBR over a 48 kHz core at 96 kHz.
+			(lc.clone(), 48_000, &[0x11, 0x90][..], 21_333),
+			(he.clone(), 96_000, &[0x29, 0x90, 0x08, 0x00][..], 21_333),
+			// frameLengthFlag set: 960 samples, plain and under explicit SBR over a 24 kHz core.
+			(lc, 48_000, &[0x11, 0x94][..], 20_000),
+			(he, 48_000, &[0x2b, 0x11, 0x8a, 0x00][..], 40_000),
+		] {
+			let mut aac = config(codec, sample_rate, 2);
+			aac.description = Some(bytes::Bytes::copy_from_slice(asc));
+			let audio = Audio::new(&aac).unwrap();
+			assert_eq!(micros(audio.duration(&[0xff])), Some(duration), "{asc:02x?}");
+		}
 	}
 }

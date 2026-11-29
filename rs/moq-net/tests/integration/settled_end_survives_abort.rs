@@ -5,6 +5,7 @@
 //! the session dying, ends the track cleanly but must not throw those groups away: a
 //! consumer that has not read them yet still gets them, then the clean end.
 
+use crate::WithMax as _;
 use crate::support;
 use support::AppendNext;
 use support::AtStart;
@@ -20,10 +21,11 @@ fn timed() -> moq_net::track::Info {
 }
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
-	let (producer, driver) =
-		moq_net::origin::Producer::new(moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap()));
+	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.proxy = true;
+	let (producer, driver) = moq_net::origin::Producer::new(config);
 	support::harness::spawn(driver);
-	producer.with_proxy(true)
+	producer
 }
 
 const GROUPS: u64 = 2;
@@ -39,7 +41,7 @@ async fn round(abort: bool, ordered: bool) -> (Vec<u64>, Option<Error>) {
 	// not the live edge.
 	let subscription = moq_net::track::Subscription::default()
 		.with_ranges([support::keys(0..)])
-		.with_delay(moq_net::track::Delay::default().with_max(std::time::Duration::from_secs(30)));
+		.with_max(std::time::Duration::from_secs(30));
 	let mut consumer = track.subscribe(subscription);
 
 	for _ in 0..GROUPS {
@@ -59,7 +61,7 @@ async fn round(abort: bool, ordered: bool) -> (Vec<u64>, Option<Error>) {
 		let mut consumer = consumer.ordered();
 		loop {
 			match consumer.next_group().await {
-				Ok(Some(item)) => got.push(item.group().expect("a group").start),
+				Ok(Some(item)) => got.push(item.start),
 				Ok(None) => return (got, None),
 				Err(err) => return (got, Some(err)),
 			}
@@ -68,7 +70,11 @@ async fn round(abort: bool, ordered: bool) -> (Vec<u64>, Option<Error>) {
 	loop {
 		match consumer.recv_group().await {
 			Ok(Some(group)) => got.push(group.start),
-			Ok(None) => return (got, None),
+			// An arrival read takes what it holds newest first, so reversed it is in key order.
+			Ok(None) => {
+				got.reverse();
+				return (got, None);
+			}
 			Err(err) => return (got, Some(err)),
 		}
 	}

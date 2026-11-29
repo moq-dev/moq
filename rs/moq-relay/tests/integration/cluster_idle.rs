@@ -90,7 +90,7 @@ fn silent_peer_detected_within_idle_timeout() {
 }
 
 async fn silent_peer_detected() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 
 	let (port, peer) = spawn_peer().await;
 
@@ -114,6 +114,7 @@ async fn silent_peer_detected() {
 			if let moq_net::origin::RouteEvent {
 				kind: moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update,
 				announce: update,
+				..
 			} = event && update.prefix.as_str() == "peer"
 			{
 				break;
@@ -135,6 +136,7 @@ async fn silent_peer_detected() {
 			if let moq_net::origin::RouteEvent {
 				kind: moq_net::origin::RouteKind::Offline,
 				announce: update,
+				..
 			} = event && update.prefix.as_str() == "peer"
 			{
 				break;

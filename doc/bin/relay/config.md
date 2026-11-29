@@ -113,11 +113,11 @@ Transport tuning, applied to accepted and dialed connections alike.
 congestion_control = "bbr"           # "bbr" (BBR v3, the default), "cubic", or "unlimited".
 max_streams = 10000                  # Concurrent streams per connection, bidi and uni; 0 is refused. Default.
 idle_timeout = "10s"                 # Drop a connection after this long with nothing on it. Default.
-# keep_alive = "3s"                  # Ping interval; unset or "0s" derives it from the idle timeout.
+# ping_interval = "3s"               # PING interval; unset or "0s" derives it from the idle timeout.
 gso = true                           # UDP segmentation offload. Default.
 mtu_discovery = false                # Path MTU discovery. Default.
 receive_window = 4194304             # Whole-connection window, in bytes. Default (4 MiB).
-stream_receive_window = 1048576      # Per-stream window, in bytes. Default (1 MiB).
+stream_receive_window = 4194304      # Per-stream window, in bytes. Default (4 MiB).
 send_window = 4194304                # Unacknowledged outgoing data, in bytes. Default (4 MiB).
 qlog = "/var/log/moq/qlog"           # Existing directory.
 # keylog = "/private/keys.log"       # Explicit secret log path; unset is off.
@@ -136,7 +136,7 @@ sessions, and so its [cluster routes](/bin/relay/cluster#failure-detection).
 QUIC uses the smaller of the two endpoints' values, so this also bounds the
 other end.
 
-Leave `keep_alive` unset or set it to `"0s"` to derive it from the idle timeout both ends settle
+Leave `ping_interval` unset or set it to `"0s"` to derive it from the idle timeout both ends settle
 on: 3/10 of it, so 3s against the 10s default, and shorter against a peer that
 advertises a shorter `max_idle_timeout`. Changing `idle_timeout` then needs no
 matching change here. If neither end sets an idle timeout, pings still run every
@@ -158,7 +158,10 @@ gets through. WebSocket and TCP sessions cancel the same way; the relay accepts
 them at these windows too and widens peers to `[limits.peer.quic]`, and links
 it dials take these settings. `stream_receive_window` only paces one stream:
 its credit returns as bytes are read, whether or not their message is complete,
-so the 1 MiB default caps one group stream at about 67 Mbps at a 100 ms RTT.
+so the 4 MiB default caps one group stream at about 270 Mbps at a 100 ms RTT.
+Clients and peers share it, so a peer link carries one group stream as fast as
+a client connection does. It bounds no memory: the connection's `receive_window`
+caps what all of a peer's streams hold together.
 
 ## \[limits.client] and \[limits.peer]
 
@@ -170,14 +173,16 @@ certificate, route hop, or cluster-looking URL alone does not select peer limits
 ```toml
 [limits.client]
 announces = 1000                     # Simultaneous broadcasts or namespaces.
+live_edges = 268435456               # Bytes of live edges its tracks hold (256 MiB).
 
 [limits.peer]
 announces = 100000
+live_edges = 0                       # No bound.
 
 [limits.peer.quic]
 max_streams = 100000                 # Concurrent QUIC streams per direction.
-receive_window = 16777216            # Connection-wide receive window (16 MiB).
-send_window = 16777216               # Unacknowledged outgoing data (16 MiB).
+receive_window = 67108864            # Connection-wide receive window (64 MiB).
+send_window = 67108864               # Unacknowledged outgoing data (64 MiB).
 ```
 
 `[limits.peer.quic]` takes only `max_streams`, `receive_window`, and `send_window`;
@@ -185,8 +190,14 @@ any other `[quic]` key is refused. They replace the `[quic]` values for a
 peer's connection once its grant is known, before the SETUP reply, over QUIC,
 WebSocket, or TCP alike. Links the relay dials get them from the handshake on.
 A link carrying a whole cluster is then not throttled by `[quic]` limits sized
-for one viewer, for example `--limits-peer-quic-max-streams=200000`. The 16 MiB windows carry about 450 Mbps at a 250 ms
-RTT and about 1 Gbps at 100 ms; raise both for a busier link.
+for one viewer, for example `--limits-peer-quic-max-streams=200000`. The 64 MiB windows carry about 2 Gbps at a 250 ms
+RTT and about 5 Gbps at 100 ms; raise both for a busier link. Each peer can
+make the relay buffer up to its `receive_window` of unread or incomplete
+incoming data, so the peer count times that window bounds that data. A peer's
+retained groups are bounded separately by its `live_edges` (no bound by
+default), and data sent to it but not yet acknowledged by `send_window`. Peers take the `[quic]` `stream_receive_window`
+like every other connection, so one group stream carries at most about 4 MiB per
+round trip.
 
 These are the defaults. Each subscription and FETCH holds a stream, as does each
 PUBLISH a peer's track listing gets, so `[quic]` or `[limits.peer.quic]`
@@ -196,6 +207,21 @@ for the combined traffic they carry, and use session peak counters to check
 announcement and subscription headroom. Exceeding `announces` closes the session
 with `TOO_MANY_REQUESTS`; reconnecting with the same load will exceed it again.
 Zero admits no entries of that kind, not unlimited entries.
+
+`live_edges` bounds the newest group of every track a session publishes to the
+relay. The cache keeps that group whatever its `capacity` or `headroom`, so a
+publisher holding many quiet tracks would otherwise hold one group each past
+any budget. Past the bound, the session's own live edges are shed in delivery's
+priority order: the lowest-priority track first, and among equals the edge that
+moved longest ago. Frames viewers already read go before any frame a viewer is
+still owed, a compressed track's decoded copies included, except where other
+fetches share the group's content: those go with their whole edge. A viewer
+reaching a shed frame
+meets it as it would any frame the cache dropped; the group's place on the
+timeline stays, so live joins land where they did. Another session's edges
+are never touched. Here zero means no bound.
+Peers default to none: a peer link carries every publisher behind it, and each
+is bounded where it connects.
 
 ## \[runtime]
 
@@ -257,9 +283,9 @@ See [HTTP endpoints](/bin/relay/http).
 # Exactly one of these:
 url = "http://127.0.0.1:4440/"       # An auth server asked once per session event (`moq auth serve`,
                                      # or your own). https:// presents connect.tls; unix:// is a socket.
-# public = "anon/**"                 # Or a static anonymous grant rooted at /, publish and subscribe alike.
-# public_subscribe = ["anon/**", "demo/**"]   # Or split them; patterns, `foo/**` for a subtree.
-# public_publish = ["anon/**"]
+# public = "anon"                    # Or a static anonymous grant rooted at /, publish and subscribe alike.
+# public_subscribe = ["anon", "demo"] # Or split them; each prefix covers its subtree, "" covers everything.
+# public_publish = ["anon"]
 ```
 
 See [Authentication](/bin/relay/auth).
@@ -268,7 +294,7 @@ See [Authentication](/bin/relay/auth).
 
 ```toml
 [cluster]
-connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost prices the link, or use {url, cost, egress, token, upstream} objects.
+connect = ["https://us-east.example.com/?cost=10"]   # Peers to dial. ?cost prices the link, or use {url, cost, token, upstream} objects.
 node = "https://us-west.example.com/"                 # This relay's own URL.
 token = "cluster.jwt"                                 # JWT for dials without an inline ?jwt=.
 max_hops = 32                                         # Legacy: longest hop path on moq-lite-03 to 06 (1 to 32).
@@ -276,6 +302,12 @@ max_hops = 32                                         # Legacy: longest hop path
 [cluster.api]
 url = "https://api.example.com/peers"                  # Live JSON peer list; a local file also works.
 # root = ["api-ca.pem"]                               # API server trust, independent from connect.tls.
+
+[cluster.listen]                                      # A QUIC port for peers alone, apart from [listen].
+bind = "[::]:4443"
+cert = ["cluster.pem"]                                # Served to peers, selected by SNI.
+key = ["cluster.key"]
+root = ["cluster-ca.pem"]                             # Required: a client without a certificate chaining here is refused.
 
 [cluster.lan]                                         # Find peers on the LAN over mDNS.
 enabled = true
@@ -314,17 +346,31 @@ replacement is up and it carries no subscription or fetch.
 ```toml
 [cache]
 capacity = "8GiB"                    # Target bytes of cached groups and buffered datagrams. "75%" of memory also works.
-headroom = "2GiB"                    # Or: keep this much system memory free and grow into the rest.
+headroom = "10%"                     # Keep this much system memory free and grow into the rest (the default).
 duration = "30s"                     # Reclaim groups idle this long, and cap every track's max age at it.
 ```
+
+With no settings, the relay targets 10% of system memory free (the cgroup limit
+when set), checked every five seconds, and shrinks the cache toward it as
+publishers write. It is a target, not a hard bound: a burst of writes between
+checks can overshoot it, and the newest group of every live track is kept
+whatever the target, which each session's `live_edges` limit bounds instead. `headroom` takes bytes or a percentage, and `capacity` also caps
+the cache at an absolute size. `headroom = "0"` removes the governor, so the
+cache grows without bound unless `capacity` is set: only run that where every
+publisher is trusted.
 
 `capacity` is a byte target, repaid as active publishers write. `duration`
 (30s by default) bounds memory by age, and sweeps on a timer, so a publisher
 that stalls but stays connected still has its idle groups reclaimed. Set
 explicitly, it also caps how long a superseded group stays fresh, whatever max
 age the publisher declared; unset, each track keeps its own max age. The latest
-group of every track, and any group still being read, is kept past `capacity` but
-sheds its oldest frames instead. Whatever the capacity, a group holds at most its
+group of every track is kept past `capacity`: whole once it finished, so a new
+viewer always gets it, a catalog included. While it is still arriving, it and any
+group still being read shed their oldest frames instead. When the latest groups
+alone exceed the target, every older group goes but no viewer is ended for them,
+and a viewer that falls behind skips what it missed, since nothing else fits. A
+group refetched for a viewer that missed it is kept until that viewer reads it,
+one per viewer, while those fit the capacity. Whatever the capacity, a group holds at most its
 newest 32 MB. A reader that reaches a shed frame, such as a late joiner of a long
 group, replays it through a flight: a separate copy fetched from the upstream hop
 from that frame, paced by its fastest reader and held to its own 32 MB. Readers
@@ -357,12 +403,13 @@ interval = "1s"                      # Time between snapshots. Default.
 node = "sjc/1"                       # Required with stats enabled on a clustered relay, so nodes do not overwrite each other.
 depth = 1                            # One bucket track per first N path segments (per tenant).
 linger = "5m"                        # Keep an empty bucket's track listed this long. Default.
+roots = true                         # Also give each root its own stats under <root>/<prefix>. Default false.
 ```
 
 Each node publishes its traffic and session counters as MoQ tracks, split by a
 **tier** label from the auth server's grant (`--cluster-tier` for links this
 relay dials and LAN peers it admits), which is what makes billing per customer or per region possible.
-Each run announces under a fresh [instance](/concept/moq-lite#publisher-instances),
+Each run announces under a fresh [identity](/concept/moq-lite#publisher-identities),
 so a restart is a new broadcast at the same path. Each bucket is a
 [track](/concept/stats#bucket-tracks) of that broadcast, and one returning after
 its linger restarts its counters under a new run id without an announce. The
@@ -370,7 +417,10 @@ node's totals count everything since its run began, so billing reads those;
 a bucket's per-path traffic and per-label sessions and HTTP requests are for
 dashboards. Session counters report how close sessions come to the
 per-session limits, past which one is closed with `TOO_MANY_REQUESTS`.
-[Stats](/concept/stats) describes the paths, tracks, and encodings; read them
+With `roots`, a session also reads its own root's stats at `<prefix>/node/<node>`
+under that root with a grant on the root alone, and sees nothing of other roots;
+leave it off when a root's members should not see its traffic.
+[Stats](/concept/stats#root-broadcasts) describes the paths, tracks, and encodings; read them
 with the [`moq-stats`](https://docs.rs/moq-stats) crate.
 
 ## Shutdown
@@ -381,7 +431,15 @@ drain_timeout = "10s"                # Top-level key, as --drain-timeout / MOQ_D
 
 The first SIGTERM or SIGINT starts a drain: every session is sent a GOAWAY
 asking it to reconnect elsewhere, including any that connect during the drain,
-and is force-closed if it is still connected when the window ends. Accepted
+and is force-closed if it is still connected when the window ends. The cluster
+links the relay dialed are drained the same way and stop redialing, so a
+neighbour hears the relay is draining and moves its routes before the link
+closes. A neighbour keeps serving such a link rather than leave it, so the
+relay closes the link itself once its accepted connections have left and
+nothing reads through it, or at the end of the window, where a link still open
+counts as force-closed. Until then the link keeps announcing the broadcasts of
+publishers still connected to the relay, so neighbours don't lose them while
+those publishers move. Accepted
 connections still handshaking or awaiting authorization hold the drain until
 they finish, fail, or reach that same deadline, where any still pending is
 refused or closed. Public HTTP/1.1 connections hold the drain from TCP accept
@@ -391,7 +449,7 @@ ALPN because extended CONNECT is disabled. A later WebSocket upgrade on the same
 keep-alive connection joins the drain when its headers arrive. The internal
 listener is unaffected.
 
-The relay exits as soon as every admitted connection has left, or immediately on
+The relay exits as soon as every admitted connection and dialed link has left, or immediately on
 a second signal. When the window ends, it stops waiting for connections still
 pending and exits once every session it closed has reported its `end` to the
 auth server, each report bounded by that server's request timeout. Once it commits to exit, WebSocket
@@ -403,6 +461,8 @@ closed when the window ends. An embedder can take over the signals; see
 
 An embedder's drain alert can page on the `forced` count returned by
 [`Observer::drained`](https://docs.rs/moq-relay/latest/moq_relay/shutdown/struct.Observer.html#method.drained).
+It leaves out the dialed links the drain holds to its end, so a routine
+restart reports none.
 Its `ending` count distinguishes sessions already closed before the deadline
 but still reporting their end. The live tally separates open sessions from
 that cleanup, and the summary's elapsed time stays the same for late observers.

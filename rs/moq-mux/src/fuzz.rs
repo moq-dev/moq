@@ -149,7 +149,7 @@ pub fn cmaf(data: &[u8]) -> bool {
 }
 
 /// The codecs [`annexb`] splits, selected by the leading byte modulo their count.
-const STREAMS: &[VideoFormat] = &[VideoFormat::Avc3, VideoFormat::Hev1, VideoFormat::Av01];
+const STREAMS: &[VideoFormat] = &[VideoFormat::H264, VideoFormat::H265, VideoFormat::Av01];
 
 /// A raw byte stream of unknown frame boundaries: H.264 or H.265 Annex-B, or AV1 OBUs.
 ///
@@ -218,7 +218,7 @@ pub fn catalog(data: &[u8]) -> bool {
 			return false;
 		}
 		match next() {
-			Poll::Ready(Ok(Some(catalog))) => accepted = containers(&catalog),
+			Poll::Ready(Ok(Some(catalog))) => accepted = containers(&catalog.value),
 			Poll::Ready(Ok(None)) | Poll::Pending => {}
 			Poll::Ready(Err(_)) => return false,
 		}
@@ -227,7 +227,7 @@ pub fn catalog(data: &[u8]) -> bool {
 }
 
 /// What a catalog consumer yields when polled.
-type CatalogUpdate = crate::Result<Option<crate::catalog::hang::Catalog<()>>>;
+type CatalogUpdate = crate::Result<Option<moq_json::Timed<crate::catalog::hang::Catalog<()>>>>;
 
 /// Build every audio and video rendition's container, returning whether all of them parsed.
 fn containers(catalog: &crate::catalog::hang::Catalog<()>) -> bool {
@@ -442,7 +442,9 @@ mod tests {
 	/// fixed on the stable toolchain, in the suite CI already runs.
 	#[test]
 	fn regressions() {
-		let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions");
+		let root =
+			std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+				.join("fuzz/regressions");
 
 		for (name, target) in TARGETS {
 			// Nothing has failed yet for this target; `fuzz/README.md` says what to drop in here

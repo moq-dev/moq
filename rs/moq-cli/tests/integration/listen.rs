@@ -20,7 +20,8 @@ struct Listening {
 async fn listen(stage: &str, flags: &[&str]) -> Listening {
 	let directory = tempfile::tempdir().unwrap();
 	let socket = directory.path().join("moq.sock");
-	let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_moq"));
+	let mut command =
+		tokio::process::Command::new(std::env::var_os("CARGO_BIN_EXE_moq").expect("cargo sets CARGO_BIN_EXE_moq"));
 	// The guard on host timers is for tests, not the binaries they run.
 	command.env_remove("KIO_DENY_HOST_TIMERS");
 	for (name, _) in std::env::vars_os() {
@@ -33,7 +34,7 @@ async fn listen(stage: &str, flags: &[&str]) -> Listening {
 			"--listen-unix-bind",
 			socket.to_str().unwrap(),
 			"--auth-public",
-			"**",
+			"",
 			"--broadcast",
 			"demo.hang",
 		])
@@ -97,7 +98,7 @@ impl Listening {
 }
 
 async fn connects(listening: &Listening, stage: &str) -> (moq_tokio::Connection, moq_net::origin::Consumer) {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let origin = moq_tokio::origin::spawn();
 	let consumer = origin.consume().with_hidden(true);
 	let client = moq_tokio::connect::Config::default()
@@ -146,7 +147,7 @@ async fn listening_export_drains_publishers_on_sigterm() {
 async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 	let window = Duration::from_secs(3);
 	let listening = listen("export", &["--drain-timeout", "3s"]).await;
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let origin = moq_tokio::origin::spawn();
 	let source = origin
 		.route("demo.hang", moq_net::origin::RouteOptions::hidden())
@@ -164,7 +165,7 @@ async fn an_export_stage_ending_during_drain_waits_for_every_session() {
 		.unwrap();
 	let mut demand = catalog.demand();
 	let wanted = async {
-		while demand.wanted_changed().await?.is_none() {}
+		while !demand.wanted_changed().await? {}
 		moq_net::Result::Ok(())
 	};
 	kio::clock::timeout(TIMEOUT, wanted).await.unwrap().unwrap();

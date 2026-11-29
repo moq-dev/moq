@@ -26,9 +26,11 @@ fn timed() -> moq_net::track::Info {
 const TEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn produce_origin(hop: u64) -> origin::Producer {
-	let (producer, driver) = origin::Producer::new(origin::Config::new(std::num::NonZeroU64::new(hop).unwrap()));
+	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.proxy = true;
+	let (producer, driver) = origin::Producer::new(config);
 	support::harness::spawn(driver);
-	producer.with_proxy(true)
+	producer
 }
 
 /// Have `to` pull everything `from` publishes, over a link priced at `cost`.
@@ -85,8 +87,8 @@ impl Worker {
 }
 
 /// Read the first frame of `video` at `pool/p` through `relay`. On moq-lite-07 the answer's
-/// exact route carries the claim's instance, so the first subscription reads. Older wires
-/// mint an instance per announcement, so the answer resets the first subscription through
+/// exact route carries the claim's identity, so the first subscription reads. Older wires
+/// mint an identity per announcement, so the answer resets the first subscription through
 /// the claim: they wake the worker first.
 async fn watch(version: Version, relay: &origin::Producer) -> String {
 	if version != "moq-lite-07-wip".parse().unwrap() {

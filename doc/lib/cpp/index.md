@@ -56,9 +56,6 @@ Rust core, so a program links one of the two, never both.
 
 ## Example
 
-Announcement captures are a required vector of wildcard matches, empty when
-the filter has no wildcards.
-
 Every fallible call returns `moq::expected`, and nothing throws. The samples
 unwrap results with this helper, which stops the program on an error; a real
 app branches on the error instead (see [Errors](#errors)).
@@ -109,9 +106,9 @@ The config is generated, so nothing names this package for you: set
 `ClientConfig::implementation` (and `ServerConfig::implementation`) to `moq::IMPLEMENTATION`,
 after any product tokens of your own, and moq-ffi appends its own.
 
-Call `available()` again to wait for the next publisher instance at that path, such as a
+Call `available()` again to wait for the next publisher identity at that path, such as a
 restarted publisher. It returns null once the path goes offline, then the next
-broadcast when something serves it again. Drop what was read from the previous instance
+broadcast when something serves it again. Drop what was read from the previous identity
 on either: its tracks end when its session does.
 
 `MediaTrackConsumer` reads `MediaRead` records in decode order: `kFrame`, `kGap`, or
@@ -121,13 +118,13 @@ A decoder reads everything the track still holds unless a live player sets `star
 the cached backlog.
 A gap breaks continuity. An encoder end is not stream EOF: following frames before its
 endpoint are the old encoder's drain; the first at or past it starts fresh. For arrival-order reads, decode each group
-from `TrackConsumer::recv_group` with `moq::MediaGroupConsumer::init(group, container)`;
+from `TrackConsumer::recv_group` with `moq::MediaGroupConsumer::init(group, rendition)` (the catalog rendition);
 frames carry container media time as they land.
 Share `moq::MediaTimebase::init(broadcast)` through `ContainerInit` when several imports
 use one source timeline; omitting it keeps an independent offset. A timebase belongs to
 its broadcast and does not keep it open. `MediaContainerProducer` takes chunks split
 anywhere, so a raw byte stream needs no other importer.
-`moq::ContainerFormat::kFmp4` splits each fragment into one frame per sample.
+`moq::ContainerFormat::fmp4()` splits each fragment into one frame per sample.
 Media times are exact `moq::Timestamp{value, scale}` records, `value` units at `scale` units
 per second, and read back at the track's timescale, so a 90 kHz tick republishes unchanged.
 An untimed track has no time: its frames carry `moq::Timestamp{key, std::nullopt}`, the
@@ -141,14 +138,14 @@ moq::RouteOptions options;
 options.hidden = true; // fill tracks before anyone finds it; hold the route to stay announced
 auto route = ok(session->publish()->route("my-stream.hang", options));
 auto broadcast = route->broadcast();
-auto audio = ok(moq::MediaTrackProducer::audio(broadcast, moq::MediaTarget::kNamed{}, {moq::AudioFormat::kOpus, opus_init}));
+auto audio = ok(moq::MediaTrackProducer::audio(broadcast, moq::MediaTarget::kNamed{}, {moq::AudioFormat::opus(), opus_init}));
 ok(audio->write_frame({packet, moq::Timestamp{960, 48'000}}));   // 20 ms
 
 moq::VideoEncoderOutput output{moq::VideoCodec::h264(), std::nullopt, std::nullopt, moq::VideoEncoderKind::kAuto{}};
 auto catalog = ok(moq::MediaCatalogProducer::init(broadcast));
-auto video = ok(moq::VideoProducer::init(catalog, {{moq::VideoPixelFormat::kRgba, 1280, 720, {30000, 1001}}, output, "camera", nullptr}));
+auto video = ok(moq::VideoProducer::init(catalog, {{moq::VideoPixelFormat::rgba(), 1280, 720, {30000, 1001}}, output, "camera", nullptr}));
 ok(video->write({{0, 30'000}, rgba}));
-ok(route->announce()); // each route mints a fresh instance, route->instance_id()
+ok(route->announce()); // each route mints a fresh identity, route->identity()
 ok(broadcast->close()); // keep the producer alive while publishing, then close explicitly
 ```
 
@@ -241,13 +238,13 @@ Start every subscription from `moq::subscription_defaults()` and change its fiel
 
 ## Track demand
 
-`demand()->wanted()` is the group subscribers want, or `std::nullopt` while nobody subscribes, and `wanted_changed()` waits for it to move: start a new group once it passes your largest. Set `TrackInfo::refresh` to have a joining subscriber ask for a new group once the newest has grown past `refresh` times its first frame.
+`demand()->wanted()` is whether anyone subscribes, and `wanted_changed()` waits for it to change. `demand()->refresh()` resolves once a subscriber asks for a new group: the first group of a track with none, or a join judged by `TrackInfo::refresh`. Write a group starting with a keyframe or snapshot, which answers it, then wait again. Set `refresh.ratio` to have a joining subscriber ask once the newest group has grown past that many times its first frame, and `refresh.interval` to have a request wait until the newest group is that old, which caps how often you make groups however many subscribers ask. A subscriber asks with `consumer->refresh()`, which resolves once the request is sent (forwarded upstream, or read by a local publisher); cancelling the future first withdraws it.
 
 Obtain a dynamic track request’s `demand()` before accepting it to watch subscribers through the handoff to its producer. The watch does not keep the track alive and ends when the track closes or the request is rejected.
 
 A producer publishes everything you write, subscribed or not, so a late subscriber can fetch the recent past. Capturing only while `demand()->wanted()` is set is an opt-in that saves the encode but leaves nothing from before the first subscriber.
 
-To end a track nobody wants, call `abort_unwanted(code)` on its producer (raw, media, audio, video, or JSON) once `wanted_changed()` returns `std::nullopt` rather than releasing it: it returns false and keeps the track for a subscriber that joined since. Then wait for the next `std::nullopt` on a fresh `demand()`, since one that already returned `std::nullopt` misses a subscriber that came and went.
+To end a track nobody wants, release its producer once `wanted_changed()` returns false; a subscriber that joined since is served by the next request for the track while a request handler is live, and reads `Dropped` without one, or once that request's producer is released too before another subscriber joins.
 
 ## Authorization
 
@@ -271,9 +268,22 @@ The broadcast stays announced and keeps serving the finished tracks, so a
 subscriber still catching up can drain them, until `broadcast->close()` takes it
 offline. How long to keep it up is yours to decide. A track still open at the
 close ends with `Unroutable` (`Internal` over moq-transport, which has no such
-code), and one released without a finish ends `Dropped`, which readers see as
-`Internal`. Readers follow a publisher's runs by announcement, not by that error:
-see [identity and recovery](/concept/identity).
+code), and one released without a finish ends cleanly while nobody reads it; a
+reader still reading is served by the next request for the track while a request
+handler is live. That handler must accept it with the info the track was
+published with: another info ends the track with `MalformedTrack`. Serve an
+encoder's track with `moq::VideoProducer::requested()` or
+`moq::AudioProducer::requested()`, given the request and the options the track
+was published with: `MalformedTrack` catches only a changed track info, not changed
+codec settings, which its readers decode with. With no handler, or once the
+producer serving that request is released too before another reader joins, the
+reader reads `Dropped`, seen as `Internal`. A media container producer is the
+exception: finish it, since releasing it unfinished ends its tracks with
+`Dropped`. A JSON stream or window that published a record also ends cleanly
+when released while nobody reads it, but a reader still reading reads `Dropped`
+instead of being served by the next request, since a next producer would start
+its records over. Readers follow a publisher's runs by announcement, not by that error: see
+[identity and recovery](/concept/identity).
 
 `moq::shutdown()` stops the `moq-ffi` runtime workers, then the executor.
 Pending calls resolve `Cancelled`, and every object stays safe to drop. Call

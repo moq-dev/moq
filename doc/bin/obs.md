@@ -12,10 +12,10 @@ OBS Studio install.
 - **Subscribe**: add a "MoQ Source", enter the relay URL and broadcast path, and the stream appears in the scene.
 - **Dock**: a **MoQ** dock with Go Live, encoding that uses the OBS Output settings or custom settings for this stream only, and live stats (protocol, RTT, bandwidth, loss), and the reason while a stream connects or reconnects.
 
-Each Start Streaming publishes under a fresh instance, which the dock shows. The client's automatic
-reconnects keep the same instance. A
+Each Start Streaming publishes under a fresh identity, which the dock shows. The client's automatic
+reconnects keep the same identity. A
 stop/start, or an OBS auto-reconnect after the client gives up, republishes
-the broadcast under a new instance, which viewers see as a new stream.
+the broadcast under a new identity, which viewers see as a new stream.
 
 MoQ Source plays the best enabled audio and video rendition it can decode and place. It follows catalog changes while keeping the current audio and video playing until a replacement produces decoded output. A decoder setup refusal tries the next ranked rendition, including when a supported codec name carries a description the decoder cannot use. A later peer or decode failure leaves the current rendition playing. Disabling or removing every rendition of a media kind clears it. It also follows a restarted or replaced publisher, including a sibling broadcast the catalog points at, playing the new one from its first keyframe.
 
@@ -57,8 +57,13 @@ it holds whatever else the settings say:
   rewritten either, so `maxBitRate`, `averageBitRate`, or `vbvBufferSize` in them
   can override the cap, and the log warns.
 - Every other encoder runs CBR at the cap: Quick Sync's ICQ and AMF's QVBR have
-  no hard peak, and VA-API's and VideoToolbox's quality modes have not been
-  checked.
+  no hard peak, VA-API's QVBR overshot the cap on the Mesa (AMD) and Intel
+  drivers we measured, and OBS's VideoToolbox encoder passes its **Limit
+  bitrate** to macOS as an empty limit, so its CRF runs with no peak. On an
+  Intel Mac, OBS runs VideoToolbox's CBR as an average, so the cap holds only
+  on average there.
+  VA-API's `ffmpeg_opts` are never rewritten either, so `rc_mode` or `qp` in
+  them can override the cap, and the log warns.
 
 The log names each setting of yours it replaced. An encoder shared with a
 recording takes the cap too, unless the recording started first: a running
@@ -180,8 +185,8 @@ Off by default; the defaults suit a normal relay. They cover what you would
 otherwise pass to `moq` on the command line: pinning a protocol version, the
 local bind address and connect timing, trusting a self-signed relay or private
 CA, reconnect pacing, QUIC tuning (congestion control, idle timeout,
-keep-alive, segmentation offload, MTU discovery, and qlog traces), and the
-WebSocket fallback race. A keep-alive interval of 0
+PING interval, segmentation offload, MTU discovery, and qlog traces), and the
+WebSocket fallback race. A PING interval of 0
 uses the negotiated idle timeout to choose how often to ping. A rejected value stops the
 stream with the reason in the log rather than silently using a default.
 To decrypt a packet capture, turn on **TLS key log** here or in a MoQ Source's

@@ -18,10 +18,11 @@ fn timed() -> moq_net::track::Info {
 }
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
-	let (producer, driver) =
-		moq_net::origin::Producer::new(moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap()));
+	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.proxy = true;
+	let (producer, driver) = moq_net::origin::Producer::new(config);
 	support::harness::spawn(driver);
-	producer.with_proxy(true)
+	producer
 }
 
 /// A group reader alone must see the abort, without polling the next group.
@@ -82,7 +83,7 @@ abort_test!(abort_05_two, "moq-lite-05", 2);
 abort_test!(abort_06_one, "moq-lite-06", 1);
 abort_test!(abort_06_two, "moq-lite-06", 2);
 
-/// The publisher replaces an aborted track. The instance lets the front resume onto the
+/// The publisher replaces an aborted track. The identity lets the front resume onto the
 /// replacement, and a group reader alone must drive that, without polling the next
 /// group.
 async fn recreate(finish: bool) {

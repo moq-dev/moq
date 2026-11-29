@@ -6,6 +6,7 @@ import { expect, spyOn, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { accept, connect, type Session } from "./connection/index.ts";
+import { defined } from "./defined.test-util.ts";
 import * as Ietf from "./ietf/index.ts";
 import { SubscribeUpdate } from "./ietf/subscribe.ts";
 import * as Lite from "./lite/index.ts";
@@ -13,6 +14,7 @@ import { createMockTransportPair, type MockTransport } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { Writer } from "./stream.ts";
+import { everyRange, topPolicy } from "./subscription.test-util.ts";
 import { Timescale } from "./time.ts";
 import type { Producer as TrackProducer } from "./track.ts";
 import { wireOf } from "./wire.ts";
@@ -54,7 +56,7 @@ function lateAcks(transport: MockTransport) {
 
 // Resolve once the subscription `track` serves asks for `want`.
 async function priority(track: TrackProducer, want: number): Promise<void> {
-	while (track.subscription.peek()?.priority !== want) await track.subscription.changed();
+	while (topPolicy(track.subscription.peek())?.priority !== want) await track.subscription.changed();
 }
 
 test.each([Lite.ALPN_07_WIP, ...Object.values(Ietf.ALPN)])(
@@ -63,21 +65,21 @@ test.each([Lite.ALPN_07_WIP, ...Object.values(Ietf.ALPN)])(
 		const origin = new OriginProducer();
 		const broadcastRoute = origin.route(path);
 		const broadcast = broadcastRoute.broadcast;
-		const video = broadcast.createTrack("video", { timescale: Timescale.MILLI });
+		const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 		const [client, server] = await session(protocol, origin);
 
 		const remote = wireOf(client).consume(path);
-		const low = remote.track("video").subscribe({ priority: LOW });
+		const low = remote.track("video").subscribe(everyRange({}, { priority: LOW }));
 		await priority(video, LOW);
 
 		// A second subscriber at a higher priority raises the one upstream request.
-		const high = remote.track("video").subscribe({ priority: HIGH });
+		const high = remote.track("video").subscribe(everyRange({}, { priority: HIGH }));
 		await priority(video, HIGH);
 
 		// Leaving lowers it again.
 		high.close();
 		await priority(video, LOW);
-		expect(video.subscription.peek()?.priority).toBe(LOW);
+		expect(topPolicy(video.subscription.peek())?.priority).toBe(LOW);
 
 		low.close();
 		remote.close();
@@ -102,7 +104,7 @@ test.each(Object.values(Ietf.ALPN))("%s ends a subscription mid-update without a
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(path);
 	const broadcast = broadcastRoute.broadcast;
-	const video = broadcast.createTrack("video", { timescale: Timescale.MILLI });
+	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 	const [client, server] = await session(protocol, origin);
 	let closed: Error | null | undefined;
 	void client.closed.then((err) => {
@@ -110,9 +112,9 @@ test.each(Object.values(Ietf.ALPN))("%s ends a subscription mid-update without a
 	});
 	try {
 		const remote = wireOf(client).consume(path);
-		const low = remote.track("video").subscribe({ priority: LOW });
+		const low = remote.track("video").subscribe(everyRange({}, { priority: LOW }));
 		await priority(video, LOW);
-		const high = remote.track("video").subscribe({ priority: HIGH });
+		const high = remote.track("video").subscribe(everyRange({}, { priority: HIGH }));
 		await priority(video, HIGH);
 		high.close();
 		await priority(video, LOW);
@@ -138,16 +140,16 @@ test.each(Object.values(Ietf.ALPN))("%s sends no update when the last subscriber
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(path);
 	const broadcast = broadcastRoute.broadcast;
-	const video = broadcast.createTrack("video", { timescale: Timescale.MILLI });
+	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 	const [client, server] = await session(protocol, origin);
 	try {
 		const remote = wireOf(client).consume(path);
-		const track = remote.track("video").subscribe({ priority: LOW });
+		const track = remote.track("video").subscribe(everyRange({}, { priority: LOW }));
 		await priority(video, LOW);
 		await track.info();
 		track.close();
 		while (video.subscription.peek() !== undefined) {
-			expect(video.subscription.peek()?.priority).toBe(LOW);
+			expect(topPolicy(video.subscription.peek())?.priority).toBe(LOW);
 			await video.subscription.changed();
 		}
 		remote.close();
@@ -164,7 +166,7 @@ test.each(Object.values(Ietf.ALPN))("%s ends the track when an update fails to e
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(path);
 	const broadcast = broadcastRoute.broadcast;
-	const video = broadcast.createTrack("video", { timescale: Timescale.MILLI });
+	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 	const [client, server] = await session(protocol, origin);
 	let closed: Error | null | undefined;
 	void client.closed.then((err) => {
@@ -174,14 +176,14 @@ test.each(Object.values(Ietf.ALPN))("%s ends the track when an update fails to e
 	const encode = spyOn(SubscribeUpdate.prototype, "encode").mockRejectedValue(broken);
 	try {
 		const remote = wireOf(client).consume(path);
-		const track = remote.track("video").subscribe({ priority: LOW });
+		const track = remote.track("video").subscribe(everyRange({}, { priority: LOW }));
 		await priority(video, LOW);
 		await track.info();
-		const high = remote.track("video").subscribe({ priority: HIGH });
+		const high = remote.track("video").subscribe(everyRange({}, { priority: HIGH }));
 		expect(await track.closed).toBe(broken);
 		expect(await high.closed).toBe(broken);
 		while (video.subscription.peek() !== undefined) {
-			expect(video.subscription.peek()?.priority).toBe(LOW);
+			expect(topPolicy(video.subscription.peek())?.priority).toBe(LOW);
 			await video.subscription.changed();
 		}
 		expect(closed).toBeUndefined();

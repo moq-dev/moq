@@ -10,14 +10,21 @@ const compare = (a: bigint, b: bigint): number => (a < b ? -1 : a > b ? 1 : 0);
  *
  * A group reset before its header arrived leaves no trace, and QUIC does not order streams,
  * so a stream opened before the end can still be in flight after it. This bounds the wait on
- * IETF, and on moq-lite when the subscription has no max delay to bound it with.
+ * IETF, and on moq-lite when the subscription has no budget to bound it with.
  */
 export const GRACE = Duration.millis(1000);
 
-/** The grace for a subscription with `delay.max`: how long it was willing to wait for a late group anyway, or {@link GRACE} without one. */
+/** The grace for a staleness budget of `maxDelay`: how long it was willing to wait for a late group anyway, or {@link GRACE} for zero. */
 export function grace(maxDelay: Duration): Duration {
 	return maxDelay.isZero() ? GRACE : maxDelay;
 }
+
+/**
+ * Maximum number of disjoint runs retained in a single {@link Ledger}, bounding memory even
+ * when no grace expires gaps. Past it, a ledger folds its oldest gap, and a proven one forgets
+ * its lowest run (see {@link Ledger.forgotten}).
+ */
+export const MAX_RUNS = 4096;
 
 // A run of accounted keys `[start, end)`, and when the gap below it opened, which is
 // when its missing groups became late.
@@ -46,6 +53,31 @@ export class Ledger {
 	#last?: Run;
 	// Exclude the leading gap, which has no lower run to fold into.
 	#next?: Run;
+	#maxRuns: number;
+	// Lite-07: the publisher names every start, so a gap is never given up on. Folding one would
+	// claim groups were accounted for that never were.
+	#proven: boolean;
+	// Below this, a proven ledger forgot runs to stay within its cap.
+	#forgotten: bigint | undefined;
+
+	constructor(options: { maxRuns?: number; proven?: boolean } = {}) {
+		this.#maxRuns = options.maxRuns ?? MAX_RUNS;
+		this.#proven = options.proven ?? false;
+	}
+
+	/**
+	 * The exclusive end of the runs a proven ledger forgot, undefined while it forgot none: a key
+	 * below it that the ledger does not cover may have been accounted for. Mirrors the Rust
+	 * `Ledger::forgotten`.
+	 */
+	get forgotten(): bigint | undefined {
+		return this.#forgotten;
+	}
+
+	/** How many disjoint runs the ledger holds. */
+	get size(): number {
+		return this.#runs.size;
+	}
 
 	#insert(run: Run): void {
 		this.#runs.insert(run);
@@ -90,18 +122,48 @@ export class Ledger {
 		if (!below) this.#insert(run);
 		if (!next) this.#last = run;
 		this.#nextExpiry();
+		while (this.#runs.size > this.#maxRuns && this.#giveUpOldest()) {}
+	}
+
+	// Shed one run to bound the ledger, returning whether it did: fold the oldest gap, or on a
+	// proven ledger, which never gives up on a gap, forget the lowest run, claiming less than it
+	// was told rather than more.
+	#giveUpOldest(): boolean {
+		if (!this.#proven) return this.foldOldest() !== undefined;
+		if (this.#runs.size < 2) return false;
+		const lowest = this.#runs.first();
+		if (!lowest) return false;
+		this.#remove(lowest);
+		if (this.#last === lowest) this.#last = undefined;
+		this.#forgotten = this.#forgotten === undefined ? lowest.end : max(this.#forgotten, lowest.end);
+		this.#nextExpiry();
+		return true;
+	}
+
+	/**
+	 * Fold the oldest gap into the runs around it however young, returning the keys it held;
+	 * undefined with no gap to fold, or on a proven ledger.
+	 */
+	foldOldest(): { start: bigint; end: bigint } | undefined {
+		if (this.#proven) return undefined;
+		const run = this.#next;
+		if (!run) return undefined;
+		const below = this.#runs.lower(run.start);
+		if (!below) throw new Error("an expiring gap must have a lower run");
+		const gap = { start: below.end, end: run.start };
+		below.end = run.end;
+		this.#remove(run);
+		if (this.#last === run) this.#last = below;
+		this.#nextExpiry();
+		return gap;
 	}
 
 	/** Fold every gap at least `grace` old into the runs around it. */
-	expire(at: Instant, grace: Duration): void {
+	expire(at: Instant, grace: Duration | undefined): void {
+		// No grace, or a proven ledger: a gap is waited for until something accounts for it.
+		if (grace === undefined || this.#proven) return;
 		while (this.#next && at.since(this.#next.since).ge(grace)) {
-			const run = this.#next;
-			const below = this.#runs.lower(run.start);
-			if (!below) throw new Error("an expiring gap must have a lower run");
-			below.end = run.end;
-			this.#remove(run);
-			if (this.#last === run) this.#last = below;
-			this.#nextExpiry();
+			this.foldOldest();
 		}
 	}
 
@@ -113,12 +175,6 @@ export class Ledger {
 	/** The lowest key accounted for. */
 	first(): bigint | undefined {
 		return this.#runs.first()?.start;
-	}
-
-	/** The exclusive end of the run accounting for `key`, undefined when none does. */
-	runEnd(key: bigint): bigint | undefined {
-		const run = this.#runs.floor(key);
-		return run !== undefined && key < run.end ? run.end : undefined;
 	}
 
 	/** The exclusive end of the highest run starting at or below `key`. */

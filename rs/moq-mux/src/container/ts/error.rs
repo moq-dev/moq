@@ -1,7 +1,8 @@
 /// Why a TS import or export stopped.
 ///
-/// A damaged packet, PES, or access unit is not one: the importer counts it in its
-/// [`stats`](super::stats) and carries on.
+/// A packet lost or flagged by the transport error indicator is not one: the importer counts
+/// the unit it breaks in its [`stats`](super::stats) and carries on. An intact packet, header,
+/// or unit that does not parse is one: [`Error::Malformed`].
 #[derive(Clone, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -27,7 +28,7 @@ pub enum Error {
 
 	/// The source's clock stepped onto another timeline, or its PAT named another program, so
 	/// what follows is another broadcast. [`Republish`](super::Republish) carries on into a new
-	/// instance instead.
+	/// identity instead.
 	#[error("the source {0}; what follows is a new broadcast")]
 	Restarted(super::Step),
 

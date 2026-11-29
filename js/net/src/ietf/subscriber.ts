@@ -10,6 +10,7 @@ import type * as datagram from "../datagram.ts";
 import * as DatagramStream from "../datagram_stream.ts";
 import {
 	closeError,
+	closeReason,
 	error,
 	NotFound,
 	ProtocolViolation,
@@ -23,7 +24,7 @@ import {
 import { type FillGroups, fillChanged, type Requests, wantedRuns } from "../fill.ts";
 import type * as netGroup from "../group.ts";
 import { Cost, routesEqual, UNKNOWN_HOP, type WireRoute } from "../hop.ts";
-import { finalKey, hiddenBelow, hooks, scopeCaptures, scopeHead, scopeOverlaps } from "../internal.ts";
+import { finalKey, hiddenBelow, hooks } from "../internal.ts";
 import type { Lister } from "../listing.ts";
 import * as Mint from "../mint.ts";
 import * as Path from "../path.ts";
@@ -35,11 +36,11 @@ import type * as track from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { closeUnwanted } from "../util/announce.ts";
 import { Deadline } from "../util/deadline.ts";
-import { abandoned as demandAbandoned, isAbandoned, unrequested, unwanted } from "../util/demand.ts";
+import { abandoned as demandAbandoned, isAbandoned, unwanted } from "../util/demand.ts";
 import { min } from "../util/key.ts";
 import { LIMITS, type Limits, SlotMap, Slots } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
-import { bounded, wireSpan } from "../window.ts";
+import { bounded, latestAt, placedAsTimes, rangesPolicy, wireHeld, wireSpan } from "../window.ts";
 import { wireOf } from "../wire.ts";
 import { DuplicateTrackAlias, RetiredTrackAlias, TrackAliases } from "./aliases.ts";
 import * as Cluster from "./cluster.ts";
@@ -52,11 +53,12 @@ import * as Message from "./message.ts";
 import * as Namespace from "./namespace.ts";
 import {
 	decodeFetchObject,
-	decodeGroupGap,
+	decodeObjectProperties,
 	EndOfTrackProperties,
 	Frame,
 	type Group as GroupMessage,
 	ObjectIdGap,
+	objectDeltaBias,
 	objectTime,
 	statusDefined,
 } from "./object.ts";
@@ -72,6 +74,7 @@ import { joinFilter, Subscribe, SubscribeOk, SubscribeUpdate } from "./subscribe
 import { SubscribeNamespace, SubscribeNamespaceEntry, SubscribeNamespaceEntryDone } from "./subscribe_namespace.ts";
 import { MalformedAuthToken } from "./token.ts";
 import { TrackStatusOk, TrackStatusRequest } from "./track.ts";
+import { hasTimestampObjectIds, isDraft23 } from "./version.ts";
 
 /** A fetch stream the head cannot be stitched from, which costs only that head. */
 class JoinUnsupported extends Error {
@@ -96,6 +99,8 @@ type Subscription = {
 	join?: Join;
 	// The track's TIMESCALE, the units of its Group IDs, which time the head's fetch objects too.
 	timescale?: Timescale;
+	// Whether Object IDs encode `DTS - Group ID` (ID_TIMESCALE, sparse IDs + TIMESTAMP_TIE).
+	timestampIds: boolean;
 	// The request IDs the head's fetch stream may name, registered until the subscription ends.
 	fetchIds: bigint[];
 };
@@ -133,18 +138,30 @@ type SubscribeSetupState = {
 /** An announced path: each live advertisement referencing it, oldest first, and the route it holds. */
 type Announced = { adverts: { id: number; route: WireRoute }[]; route: WireRoute };
 
-/** A local announce reader's filter: its scope, the prefix it asked for, and its hidden opt-in. */
-type Filter = { scope: Path.Pattern; prefix: Path.Valid; hidden: boolean; covering: boolean };
+/** A local announce reader's filter: the prefix it asked for, and its hidden and covering opt-ins. */
+type Filter = { prefix: Path.Valid; hidden: boolean; covering: boolean };
 
 /** A local announce reader: its filter, and what settles once its request is off the wire. */
 type Asking = Filter & { gone?: Promise<void> };
 
-/** Whether a reader with `filter` sees an announcement at `path`. */
+/** Whether a reader with `filter` sees an announcement at `path`; never one holding a `*`, which no origin accepts. */
 function sees(filter: Filter, path: Path.Valid): boolean {
 	return (
-		(filter.covering ? scopeOverlaps(filter.scope, path) : filter.scope.matches(path)) &&
+		(Path.hasPrefix(filter.prefix, path) || (filter.covering && Path.hasPrefix(path, filter.prefix))) &&
+		!path.includes("*") &&
 		(filter.hidden || !hiddenBelow(filter.prefix, path))
 	);
+}
+
+/**
+ * The group a SUBSCRIBE asks from, undefined for a live join. A range from the oldest group is
+ * history, so it asks from group 0 and the publisher delivers the backlog it holds: a wire without
+ * ranges can't name the oldest any other way. Mirrors the Rust `wire_start`.
+ */
+function wireStart(ranges: readonly track.Range[]): bigint | undefined {
+	// Only a time start can be empty, so every range from the oldest group delivers something.
+	if (ranges.some((range) => range.start === undefined)) return 0n;
+	return wireSpan(ranges).start;
 }
 
 /**
@@ -194,10 +211,9 @@ export class Subscriber {
 	#aliases = new TrackAliases<Binding>();
 	#receiveYield?: Promise<void>;
 
-	// Units for each track's Group IDs, from the TIMESCALE Track Property in
-	// SUBSCRIBE_OK. A track missing from this map declared no timeline, so its frames
-	// arrive untimed.
-	#timescales = new Map<bigint, Timescale>();
+	// Units and Object ID timing mode for each track, from the TIMESCALE / ID_TIMESCALE
+	// Track Property in SUBSCRIBE_OK. A track missing from this map declared no timeline.
+	#timing = new Map<bigint, { timescale?: Timescale; timestampIds: boolean }>();
 
 	// The requests a fetch stream may answer, mapped to the subscription whose head it brings:
 	// a draft-18 joining FETCH's own request ID, or a draft-22 SUBSCRIBE's, whose fill can
@@ -215,7 +231,7 @@ export class Subscriber {
 	// PUBLISH_NAMESPACE and an inline NAMESPACE answering our own SUBSCRIBE_NAMESPACE are
 	// two messages about one source, which the MoQ Solicit draft requires us to tolerate.
 	// Tracking each is what keeps the second from duplicating the announce and the first
-	// to end from retracting what the other still holds. A publisher replacing its instance
+	// to end from retracting what the other still holds. A publisher replacing its identity
 	// withdraws one advertisement and makes another, on separate streams that
 	// can arrive in either order, so the newest stands until it goes and an update to an
 	// older one changes nothing. Each live wire advertisement holds an announce slot,
@@ -242,6 +258,8 @@ export class Subscriber {
 	// the peer answers, which allows everything.
 	#grant?: Getter<Grant | undefined>;
 	#auth?: AuthSession;
+	// What crossing this link costs and how it ranks, carried by every route through it.
+	#link: { cost: Cost; priority: number };
 
 	/**
 	 * Creates a new Subscriber instance.
@@ -258,6 +276,7 @@ export class Subscriber {
 		grant,
 		auth,
 		limits = LIMITS,
+		link = { cost: Cost.zero, priority: 0 },
 	}: {
 		/** The session abstraction for bidi streams and request IDs. */
 		session: Session;
@@ -276,8 +295,11 @@ export class Subscriber {
 		auth?: AuthSession;
 		/** How many live requests the peer may hold. */
 		limits?: Limits;
+		/** What crossing this link costs and how it ranks. Defaults to free and neutral. */
+		link?: { cost: Cost; priority: number };
 	}) {
 		this.#session = session;
+		this.#link = link;
 		this.#quic = quic;
 		this.#announceSlots = new Slots(limits.announces, { quic, reason: "too many announcements" });
 		this.#cluster = cluster;
@@ -298,7 +320,7 @@ export class Subscriber {
 		return this.#goaway?.peek() !== undefined;
 	}
 
-	// A route ranks last, at its real cost, once the peer has asked us to leave.
+	// A route ranks below every available one, at its real cost, once the peer has asked us to leave.
 	#drained(route: WireRoute): WireRoute {
 		if (!this.#goingAway() || route.draining) return route;
 		return { ...route, draining: true };
@@ -330,36 +352,38 @@ export class Subscriber {
 	}
 
 	/**
-	 * The route an advertisement carries, before it is minted an instance; one without a path is anonymous and free.
+	 * The route an advertisement carries, before it is minted an identity: its path, or the
+	 * anonymous mark, at its cost plus this link's, ranked at this link's priority.
 	 */
 	#route({ cluster }: AdvertParams): WireRoute {
-		return cluster === undefined ? { hops: [UNKNOWN_HOP], cost: Cost.zero } : { ...cluster };
+		const { hops, cost } = cluster ?? { hops: [UNKNOWN_HOP], cost: Cost.zero };
+		return { hops: [...hops], cost: Cost.charged(cost, this.#link.cost), priority: this.#link.priority };
 	}
 
 	/**
-	 * Gets an announced reader matching `scope`. Paths are relative to the session,
-	 * not the scope.
+	 * Gets an announced reader for the routes at or beneath `prefix`. Paths are relative to
+	 * the session, not the prefix.
 	 *
 	 * The peer is asked with SUBSCRIBE_NAMESPACE regardless of what it declared, and an
 	 * unsolicited PUBLISH_NAMESPACE lands here too, so a peer that only tells and one
 	 * that only answers are both discovered.
 	 *
-	 * Hidden routes (a `.`-prefixed segment below the scope's head) are left out unless
+	 * Hidden routes (a `.`-prefixed segment below the prefix) are left out unless
 	 * `options.hidden` opts in. The opt-in rides the SUBSCRIBE_NAMESPACE when the peer
 	 * understands it (MoQ Hidden); the rule is also applied here, since an unsolicited
 	 * PUBLISH_NAMESPACE or a peer that never heard of it hides nothing.
 	 *
-	 * Only routes whose literal name matches `scope` are reported, unless `options.covering`
-	 * also asks for those whose subtree overlaps it.
+	 * Only routes at or beneath `prefix` are reported, unless `options.covering` also asks for
+	 * those above it.
 	 *
 	 * The request goes out once every overlapping request already closed here is off the
 	 * wire, so a peer that refuses overlapping requests never sees this one beside them.
 	 */
-	routes(scope: Path.Pattern = Path.Pattern.all(), options?: announce.Options): announce.Routes {
-		// The wire speaks announce interest by prefix.
-		const prefix = scopeHead(scope);
+	routes(prefix: Path.Valid = Path.empty(), options?: announce.Options): announce.Routes {
+		// Refuse a prefix no request can carry before any reader registers for it.
+		Path.Prefix.parse(prefix);
+		Path.encode(prefix);
 		const filter: Asking = {
-			scope,
 			prefix,
 			hidden: options?.hidden ?? false,
 			covering: options?.covering ?? false,
@@ -380,7 +404,6 @@ export class Subscriber {
 			if (!sees(filter, active)) continue;
 			announced.append({
 				prefix: active,
-				captures: scopeCaptures(scope, active),
 				kind: "start",
 				route: info.route,
 			});
@@ -410,9 +433,9 @@ export class Subscriber {
 			this.#settleAnnounce(path, existing);
 			return id;
 		}
-		// moq-transport carries no instance, so each namespace the peer advertises anew is a
+		// moq-transport carries no identity, so each namespace the peer advertises anew is a
 		// stream of its own, even one it advertised before on this session.
-		route = this.#drained({ ...route, instance: Mint.fresh(), epoch: 0n });
+		route = this.#drained({ ...route, identity: Mint.fresh(), epoch: 0n });
 		const entry: Announced = { adverts: [{ id, route }], route };
 		this.#announced.set(path, entry);
 		this.#consumes.announce(path, entry, route);
@@ -421,8 +444,7 @@ export class Subscriber {
 		for (const [consumer, filter] of this.#announcedConsumers) {
 			// A consumer that closed stays registered until its request is off the wire.
 			if (!sees(filter, path) || consumer.closed.peek() !== undefined) continue;
-			const scope = filter.scope;
-			consumer.append({ prefix: path, captures: scopeCaptures(scope, path), kind: "start", route });
+			consumer.append({ prefix: path, kind: "start", route });
 		}
 		return id;
 	}
@@ -445,8 +467,8 @@ export class Subscriber {
 		const newest = existing.adverts.at(-1);
 		if (newest === undefined) return;
 		// Every advertisement of a path the peer holds is the stream its first one named.
-		const { instance, epoch } = existing.route;
-		const route = this.#drained({ ...newest.route, instance, epoch });
+		const { identity, epoch } = existing.route;
+		const route = this.#drained({ ...newest.route, identity, epoch });
 		if (routesEqual(existing.route, route)) return;
 		existing.route = route;
 		this.#consumes.announce(path, existing, route, false);
@@ -454,8 +476,7 @@ export class Subscriber {
 		for (const [consumer, filter] of this.#announcedConsumers) {
 			// A consumer that closed stays registered until its request is off the wire.
 			if (!sees(filter, path) || consumer.closed.peek() !== undefined) continue;
-			const scope = filter.scope;
-			consumer.append({ prefix: path, captures: scopeCaptures(scope, path), kind: "update", route });
+			consumer.append({ prefix: path, kind: "update", route });
 		}
 	}
 
@@ -483,11 +504,9 @@ export class Subscriber {
 		for (const [consumer, filter] of this.#announcedConsumers) {
 			// A consumer that closed stays registered until its request is off the wire.
 			if (!sees(filter, path) || consumer.closed.peek() !== undefined) continue;
-			const scope = filter.scope;
 			// Only the peer's withdrawal ends the route; losing its stream or path lets it go.
 			consumer.append({
 				prefix: path,
-				captures: scopeCaptures(scope, path),
 				kind: ended ? "end" : "offline",
 				route: existing.route,
 			});
@@ -498,7 +517,7 @@ export class Subscriber {
 	// the connection does for its own violations.
 	#fail(code: SessionCode, reason: string) {
 		try {
-			this.#quic?.close({ closeCode: code, reason });
+			this.#quic?.close({ closeCode: code, reason: closeReason(reason) });
 		} catch {
 			// Already closed.
 		}
@@ -715,16 +734,16 @@ export class Subscriber {
 	/**
 	 * Consumes a broadcast from the connection.
 	 *
-	 * Deduplicated per serving instance: repeat calls for the same path share one reference-counted
+	 * Deduplicated per serving identity: repeat calls for the same path share one reference-counted
 	 * broadcast (and one upstream subscription). The shared broadcast closes once every caller has
 	 * closed its handle, so callers close normally.
 	 */
 	consume(path: Path.Valid): broadcast.Consumer {
-		const instance = this.#consumes.instance(path);
-		return this.#consumes.get(path, instance) ?? this.#createConsume(path, instance);
+		const identity = this.#consumes.identity(path);
+		return this.#consumes.get(path, identity) ?? this.#createConsume(path, identity);
 	}
 
-	#createConsume(path: Path.Valid, instance: ReturnType<BroadcastCache["instance"]>): broadcast.Consumer {
+	#createConsume(path: Path.Valid, identity: ReturnType<BroadcastCache["identity"]>): broadcast.Consumer {
 		const consumer = new ConsumeBroadcast();
 		// Registered before anyone can list the broadcast, so no reader syncs on an empty answer.
 		void this.#refuseListing(wireOf(consumer).lister());
@@ -733,17 +752,17 @@ export class Subscriber {
 				const request = await wireOf(consumer).requested();
 				if (!request) break;
 				this.#streamSources.set(request, consumer);
-				void this.#runSubscribe(path, request, instance.validity?.signal);
+				void this.#runSubscribe(path, request, identity.validity?.signal);
 			}
 		})();
 		void (async () => {
 			for (;;) {
 				const request = await wireOf(consumer).requestedDatagrams();
 				if (!request) return;
-				void this.#runDatagram(consumer, request, instance.validity?.signal);
+				void this.#runDatagram(consumer, request, identity.validity?.signal);
 			}
 		})();
-		return this.#consumes.insert(path, instance, consumer);
+		return this.#consumes.insert(path, identity, consumer);
 	}
 
 	// moq-transport lists no tracks here: refuse each listing until the broadcast closes, since an
@@ -803,7 +822,8 @@ export class Subscriber {
 			return;
 		}
 
-		if (!known && (bounded(request.subscription.ranges ?? [{}]) || request.demand().wanted.peek() === undefined)) {
+		// An info lookup alone reads no groups, so it asks for the track's status rather than subscribing.
+		if (!known && (bounded(request.subscription.ranges ?? [{}]) || !hooks.demandSubscribed(request.demand()))) {
 			await this.#runHistory(broadcast, request, valid);
 			return;
 		}
@@ -862,7 +882,7 @@ export class Subscriber {
 					priority = result.priority;
 					break;
 				}
-				if (hooks.demandReleased(demand).peek() === undefined && demand.wanted.peek() !== undefined) continue;
+				if (hooks.demandReleased(demand).peek() === undefined && demand.wanted.peek()) continue;
 				throw abandoned;
 			}
 			console.debug(`subscribe ok: id=${requestId} broadcast=${broadcast} track=${request.name}`);
@@ -893,7 +913,7 @@ export class Subscriber {
 					state.binding &&
 					this.#aliases.retire(state.registeredAlias, state.binding)
 				) {
-					this.#timescales.delete(state.registeredAlias);
+					this.#timing.delete(state.registeredAlias);
 				}
 
 				// A refusal already ended the request, so end ours cleanly: a reset would tell the
@@ -970,11 +990,7 @@ export class Subscriber {
 			const demand = producer.demand();
 			for (;;) {
 				const reason = await race([done, unwanted(demand).then(() => idle), historical]);
-				if (
-					reason === idle &&
-					hooks.demandReleased(demand).peek() === undefined &&
-					demand.wanted.peek() !== undefined
-				)
+				if (reason === idle && hooks.demandReleased(demand).peek() === undefined && demand.wanted.peek())
 					continue;
 				terminal = reason;
 				break;
@@ -1028,7 +1044,7 @@ export class Subscriber {
 			disposeGrant?.();
 			// Only the owner tears down the alias metadata: a later subscription may have
 			// reclaimed the alias and installed its own timescale.
-			if (this.#aliases.retire(trackAlias, binding)) this.#timescales.delete(trackAlias);
+			if (this.#aliases.retire(trackAlias, binding)) this.#timing.delete(trackAlias);
 		}
 	}
 
@@ -1036,10 +1052,8 @@ export class Subscriber {
 		if (hooks.trackFinished(producer) || !hooks.subscribing(producer).peek()) return false;
 		const ranges = hooks.requested(producer).peek()?.ranges ?? [];
 		if (!bounded(ranges)) return true;
-		const end = wireSpan(ranges).end;
-		// A relative end resolves against Largest, or against the first group when none exists yet,
-		// which only the live feed delivers.
-		return end === undefined ? edge === 0n : end > edge;
+		// Every range ends, at a time, so the end is known.
+		return (wireSpan(ranges).end ?? 0n) > edge;
 	}
 
 	async #historyOnly(producer: track.Producer, edge: bigint): Promise<void> {
@@ -1096,7 +1110,7 @@ export class Subscriber {
 			const ok = await untilAborted(
 				race([
 					deadline.wait(setup()),
-					unrequested(request).then((): never => {
+					unwanted(request.demand()).then((): never => {
 						throw new Error("history read abandoned");
 					}),
 				]),
@@ -1163,11 +1177,6 @@ export class Subscriber {
 			for (;;) {
 				const fill = await untilAborted(requests.requestedFill(), signal);
 				if (!fill) break;
-				// FETCH asks by group alone, so a lookup goes unanswered and its reader falls back.
-				if (fill.kind === "lookup") {
-					fill.close();
-					continue;
-				}
 				const run = async () => {
 					try {
 						// The join may already bring a miss in this run. Let it answer first instead
@@ -1267,7 +1276,8 @@ export class Subscriber {
 				const err = await RequestError.decode(response.reader, version);
 				throw new Error(requestReason(err.errorCode, err.reasonPhrase, "fetch", version));
 			}
-			if (response?.type !== FetchOk.id) throw new ProtocolViolation("expected FETCH_OK");
+			// FETCH_OK through draft-22, REQUEST_OK from draft-23 on; each refuses the other's.
+			if (response?.type !== FetchOk.idFor(version)) throw new ProtocolViolation("expected FETCH_OK");
 			let ok: FetchOk;
 			try {
 				ok = await FetchOk.decode(response.reader, version);
@@ -1276,8 +1286,11 @@ export class Subscriber {
 			}
 			active.throwIfAborted();
 			const end = ok.endLocation;
-			const whole = !isDraft20(version) && end.group === last && end.object === 0n;
-			if (isDraft20(version) && (end.group < start || end.group > last))
+			// Draft-23 has no End Location: the answer ends at its LARGEST_OBJECT, inclusive like
+			// draft-22's End Location, or without one at the end this FETCH asked for (section 3.2).
+			const requested = isDraft23(version) && ok.largest === undefined;
+			const whole = requested || (!isDraft20(version) && end.group === last && end.object === 0n);
+			if (isDraft20(version) && !requested && (end.group < start || end.group > last))
 				throw new ProtocolViolation("FETCH_OK's End Location is outside the requested range");
 			if (!whole && (end.group < start || (end.group === start && end.object === 0n && !isDraft20(version))))
 				throw new NotFound("empty FETCH");
@@ -1305,10 +1318,11 @@ export class Subscriber {
 				fill,
 				first: start,
 				track: producer,
-				timescale: info.timescale ?? undefined,
+				timescale: ok.properties.timescale ?? info.timescale ?? undefined,
+				timestampIds: info.timescale != null && hasTimestampObjectIds(version),
 				last: covered,
 				bound: bound === undefined ? undefined : Number(bound),
-				legacy: !isDraft20(version),
+				version,
 			});
 			accepted.resolve(receiving);
 			const ended = stream.next().then((message) => {
@@ -1371,7 +1385,13 @@ export class Subscriber {
 		}
 		const done = await PublishDone.decode(framed.reader, version);
 		// A revocation reads the same as one from a moq-lite peer.
-		if (done.statusCode === PublishDoneStatus.UNAUTHORIZED) throw unauthorized(broadcast);
+		// Draft-23's EXPIRED_AUTH_TOKEN reads as the UNAUTHORIZED an earlier publisher sends for
+		// the same end. Before draft-23 the value is unassigned and stays the peer's code.
+		if (
+			done.statusCode === PublishDoneStatus.UNAUTHORIZED ||
+			(done.statusCode === PublishDoneStatus.EXPIRED_AUTH_TOKEN && isDraft23(version))
+		)
+			throw unauthorized(broadcast);
 		// The peer's code, as a moq-lite MALFORMED_TRACK reset reads, so a consumer can tell a
 		// malformed upstream apart from a relay bug.
 		if (done.statusCode === PublishDoneStatus.MALFORMED_TRACK) {
@@ -1429,7 +1449,7 @@ export class Subscriber {
 			// With no subscriber left there is nothing to follow: the subscription is ending, or
 			// keeps what it last asked for until one returns, as on lite and in Rust.
 			const subscription = hooks.requested(producer).peek();
-			const wanted = toWire(subscription?.priority ?? 0);
+			const wanted = toWire(rangesPolicy(subscription?.ranges ?? []).priority);
 			if (!subscription || wanted === sent || unanswered.peek() > 0) {
 				const disposes: Dispose[] = [];
 				const wake = new Promise<void>((resolve) => {
@@ -1523,7 +1543,7 @@ export class Subscriber {
 				const why = requestReason(err.errorCode, err.reasonPhrase, "fetch", version);
 				throw new Error(`joining FETCH refused: ${why}`);
 			}
-			if (response.type !== FetchOk.id) {
+			if (response.type !== FetchOk.idFor(version)) {
 				throw new ProtocolViolation(`unexpected answer to FETCH: 0x${response.type.toString(16)}`);
 			}
 			try {
@@ -1587,7 +1607,11 @@ export class Subscriber {
 		if (cancelled.aborted) throw new Error("subscribe cancelled before it was sent");
 
 		this.#aliases.resubscribe({ broadcast, name: request.name });
-		const bounds = wireSpan(request.subscription.ranges ?? [{}]);
+		// A live join already placed starts at its group, as a time start would.
+		const held = wireHeld(request.subscription);
+		const ranges = placedAsTimes(held.ranges, held.placed);
+		const bounds = wireSpan(ranges);
+		const start = wireStart(ranges);
 		const msg = new Subscribe({
 			requestId,
 			trackNamespace: broadcast,
@@ -1595,11 +1619,11 @@ export class Subscriber {
 			// Read now, since a subscriber can join while the stream opened. Updates follow it.
 			subscriberPriority: toWire(request.priority),
 			// Fixed for the subscription's life: no REQUEST_UPDATE parameter carries it.
-			groupOrder: request.subscription.order,
+			groupOrder: rangesPolicy(request.subscription.ranges ?? []).order,
 			// A known start is absolute, except group 0, which joins live with no filter. A Next
 			// Object join recovers its head through a fetch stream (see {@link Join}). Fixed for
 			// the subscription's life.
-			...joinFilter(version, bounds.start),
+			...joinFilter(version, start),
 		});
 		if (msg.fill) {
 			// The fill names this request and can overtake SUBSCRIBE_OK, so it waits on it here.
@@ -1647,7 +1671,6 @@ export class Subscriber {
 					priority: fromWire(ok.properties.priority ?? DEFAULT_WIRE),
 					// No MAX_CACHE_DURATION sets no publisher limit, not the authored default.
 					maxAge: maxCacheDuration === undefined ? null : Duration.millis(Number(maxCacheDuration)),
-					// A moq-transport peer may stamp arrival times, and nothing on the wire says it didn't.
 					ietf: version,
 				});
 		const producer = known ?? staged?.producer;
@@ -1658,7 +1681,15 @@ export class Subscriber {
 		hooks.startsAtKeys(producer);
 		if (!known) state.requests = producer.requests();
 		const tail = new Tail();
-		const subscription: Subscription = { track: producer, tail, timescale: ok.properties.timescale, fetchIds: [] };
+		// A draft-23 timed track's Object IDs encode timestamps; before it they are dense ordinals.
+		const timestampIds = ok.properties.timescale !== undefined && hasTimestampObjectIds(version);
+		const subscription: Subscription = {
+			track: producer,
+			tail,
+			timescale: ok.properties.timescale,
+			timestampIds,
+			fetchIds: [],
+		};
 		const binding = subscription;
 		state.binding = binding;
 		// A live join starts at Largest's group: a filterless one from its first object, and Next
@@ -1683,11 +1714,17 @@ export class Subscriber {
 			hooks.reportedGroup(producer, ok.largest.groupId);
 		}
 		// Absolute subscriptions keep their prefix even when the answer follows its first data. A
-		// live join's earlier start is left to the copy's fills, one range FETCH per run.
+		// live join's earlier start is left to the copy's fills, one range FETCH per run. The
+		// publisher placed that start at its edge, so the groups below stay fillable for whatever
+		// each reader's budget reaches, even one from the oldest group, which names none of them,
+		// and one that joins after this SUBSCRIBE, which no update re-asks.
 		hooks.startTrack(producer, {
-			start: live ? (ok.largest?.groupId ?? 0n) : (bounds.start ?? 0n),
+			start: live ? (ok.largest?.groupId ?? 0n) : (start ?? 0n),
 			requested: bounds.start,
+			resolved: live && ok.largest !== undefined,
 		});
+		// Its Largest, or none for a track with nothing yet, says where the live feed is.
+		hooks.answerEdge(producer);
 		const source = this.#streamSources.get(request);
 		if (source)
 			subscription.datagrams = this.#bindDatagrams(source, producer, {
@@ -1701,7 +1738,7 @@ export class Subscriber {
 			this.#aliases.set(ok.trackAlias, binding, { broadcast, name: request.name });
 			const timescale = ok.properties.timescale;
 			if (timescale !== undefined) {
-				this.#timescales.set(ok.trackAlias, timescale);
+				this.#timing.set(ok.trackAlias, { timescale, timestampIds });
 			}
 		} catch (err) {
 			// Only one alias naming two different tracks is the session's problem. A publisher
@@ -1921,7 +1958,8 @@ export class Subscriber {
 						`group ${group.groupId} is at or past the declared end ${subscription.end}`,
 					);
 				}
-				producer = track.createGroup(group.groupId);
+				// A group the copy already holds arrived twice, which the received path refuses.
+				producer = hooks.receiveGroup(track, { start: group.groupId, offset: 0 });
 			}
 			return producer;
 		};
@@ -1946,16 +1984,17 @@ export class Subscriber {
 			// header priority inherits it (draft-22 section 10.4).
 			if (!group.flags.hasPriority) group.publisherPriority = toWire((await track.info()).priority);
 
-			const timescale = this.#timescales.get(group.trackAlias);
+			const timing = this.#timing.get(group.trackAlias);
+			const timescale = timing?.timescale;
+			const sparse = timing?.timestampIds ?? false;
 			// A stream for the group a join is fetching the head of may start partway
-			// through it, at the Object ID the head ends before (see Join).
+			// through it, at or past the Object ID the head ends before (see Join).
 			const join = subscription.join?.key === group.groupId ? subscription.join : undefined;
 			let first = join?.outstanding === true;
-			const decode = (c: Cursor) => Frame.decode(c, group.flags, first);
-			let nextObject = 0;
-			// Every object of the group shares its start, and a key no timestamp holds refuses
-			// only this group.
-			let timestamp: Timestamp | undefined;
+			// Only the first object's ID names a compact stream's subgroup; later ones are deltas.
+			let flags = group.flags;
+			const decode = (c: Cursor) => Frame.decode(c, flags, first, sparse);
+			let priorObject: bigint | undefined;
 			// A Prior Group ID Gap is applied once per group.
 			let gapped = false;
 			for (;;) {
@@ -1966,6 +2005,7 @@ export class Subscriber {
 				const frame =
 					stream.tryDecode(decode) ??
 					(await race([stream.decodeMaybe(decode), producer?.closed ?? hooks.trackReleased(track)]));
+				if (flags.hasSubgroupObject) flags = { ...flags, hasSubgroupObject: false };
 				if (!producer && (frame === null || frame instanceof Error)) {
 					stream.stop(frame ?? new StreamError(StreamCode.Cancel));
 					return;
@@ -1981,19 +2021,21 @@ export class Subscriber {
 						object?.isObject || object?.endOfTrack || (object?.idDelta ?? 0) > 0
 							? object?.idDelta
 							: undefined;
-					if (start === 0 && object?.isObject) {
+					if (object?.isObject && (group.flags.firstObject ? sparse || start === 0 : start === 0)) {
 						// The whole group: it stands alone unless the head already took the key.
 						if (!join.whole()) {
 							stream.stop(new Error("the group's head was served twice"));
 							return;
 						}
-					} else if (start === undefined || start > 0) {
+					} else if (start === undefined || !group.flags.firstObject || start > 0) {
 						// A tail with no objects ends the group wherever the head did.
-						const head = await join.claim(start, suspend);
+						const head = await join.claim(start, suspend, sparse);
 						if (head) {
 							producer = head.producer;
-							nextObject = head.next;
-							if (object) object.idDelta = 0;
+							if (!sparse) {
+								if (head.next > 0) priorObject = BigInt(head.next - 1);
+								if (object) object.idDelta = 0;
+							}
 						} else if (start !== undefined && !object?.endOfTrack) {
 							console.debug(
 								`dropping a group with no head: alias=${group.trackAlias} group=${group.groupId} start=${start}`,
@@ -2023,9 +2065,25 @@ export class Subscriber {
 					if (frame.hasProperties) throw new EndOfTrackProperties();
 					// No object at or past this location exists: after the group's last object
 					// the track ends with it, and at object 0 it ends before it.
-					if (producer && frame.idDelta !== 0) throw new ObjectIdGap(frame.idDelta);
+					if (producer && !sparse && frame.idDelta !== 0) throw new ObjectIdGap(frame.idDelta);
 					await last();
-					const end = { group: group.groupId, frame: nextObject + frame.idDelta };
+					const wireObject =
+						priorObject === undefined ? frame.idDelta : Number(priorObject + 1n) + frame.idDelta;
+					// A moq-timestamp Object ID names where the track ends in time, which the frames
+					// already held place: before the first frame at or past it. A group this copy
+					// can't place it in ends before the next group.
+					const placed =
+						sparse && wireObject > 0 && timescale !== undefined && !producer
+							? hooks.finishedTimedFrame(track, group.groupId, BigInt(wireObject), timescale)
+							: undefined;
+					const end =
+						sparse && wireObject > 0
+							? producer
+								? { group: group.groupId, frame: hooks.groupFrameCount(producer) }
+								: placed !== undefined
+									? { group: group.groupId, frame: placed }
+									: { group: group.groupId + 1n, frame: 0 }
+							: { group: group.groupId, frame: wireObject };
 					producer?.finish();
 					try {
 						hooks.endTrack(track, end);
@@ -2039,15 +2097,31 @@ export class Subscriber {
 					await last();
 					break;
 				}
+				// A stream with FIRST_OBJECT clear that wasn't stitched to a head is headless:
+				// drop it before opening a producer, even on a timed track where deltas are allowed.
+				if (!producer && !group.flags.firstObject && (frame.idDelta > 0 || !sparse)) {
+					if (frame.idDelta > 0) {
+						console.debug(
+							`dropping a group with no head: alias=${group.trackAlias} group=${group.groupId}`,
+						);
+						dropHeadless();
+						stream.stop(new Error("a group must start at object 0"));
+						return;
+					}
+				}
 
 				if (frame.groupGap && !gapped) {
 					gapped = true;
 					skipPrior(track, group.groupId, frame.groupGap);
 				}
-				timestamp ??= objectTime(timescale, group.groupId);
+				const objectId =
+					priorObject === undefined ? BigInt(frame.idDelta) : priorObject + 1n + BigInt(frame.idDelta);
+				priorObject = objectId;
+				const timestamp = sparse
+					? objectTime(timescale, group.groupId, objectId, frame.tie ?? 0n)
+					: objectTime(timescale, group.groupId);
 				if (frame.payload) open().writeFrame({ payload: frame.payload, timestamp });
 				else if (!(await receiveFrame(stream, open(), { size: frame.streamed ?? 0, timestamp }))) break;
-				nextObject += 1;
 			}
 
 			// A group with no objects still exists.
@@ -2131,7 +2205,7 @@ export class Subscriber {
 		const subscription = await this.#fetches.get(requestId);
 		// Nothing of ours asked: the publisher is answering a FETCH or fill we never sent.
 		if (!subscription?.join) throw new Error(`unexpected fetch stream: request=${requestId}`);
-		const { join, track, tail, timescale } = subscription;
+		const { join, track, tail, timescale, timestampIds } = subscription;
 		// A draft-22 fill is one of the subscription's own data streams, which PUBLISH_DONE
 		// counts. A draft-18 joining FETCH is a request of its own; the join holds the end for it.
 		const read = isDraft20(version) ? tail.open(join.key) : undefined;
@@ -2140,6 +2214,8 @@ export class Subscriber {
 		// A whole group took the key first, or the join gave up: read the rest away.
 		let discarding = false;
 		let next = 0;
+		// The prior entry was an End of Group, so the head's group takes no more objects.
+		let ended = false;
 		try {
 			const decode = (c: Cursor) => decodeFetchObject(c);
 			for (let first = true; ; first = false) {
@@ -2160,6 +2236,16 @@ export class Subscriber {
 				if (object.kind === "endOfRange") {
 					throw new JoinUnsupported("a head with an End of Range cannot be stitched");
 				}
+				// A fill ends where its subscription starts, which then says where the group ends.
+				if (object.kind === "endOfGroup") {
+					if (first) throw new ProtocolViolation("a fetch stream starts with an End of Group");
+					ended = true;
+					continue;
+				}
+				// Past an End of Group only an object that names another group can follow, which a
+				// head of one group then refuses below.
+				if (ended && object.group === undefined)
+					throw new ProtocolViolation("a fetch object continues a group past its End of Group");
 				const inherits =
 					object.group === undefined ||
 					object.object === undefined ||
@@ -2174,21 +2260,36 @@ export class Subscriber {
 
 				// The first object names its group and Object ID outright; a later Group ID names
 				// another group, which a head of one group does not have. A later Object ID Delta
-				// is added to the prior ID, so only 1 is the next object.
+				// is added to the prior ID. On a timed track, Object IDs encode DTS offsets.
+				let oid: bigint;
 				if (first) {
 					if (object.group !== join.key) {
 						throw new JoinUnsupported(`the head answered group ${object.group}, not ${join.key}`);
 					}
-					if (object.object !== 0) throw new JoinUnsupported("the head does not start at object 0");
+					if (!timestampIds && object.object !== 0) {
+						throw new JoinUnsupported("the head does not start at object 0");
+					}
+					oid = BigInt(object.object ?? 0);
 				} else if (object.group !== undefined) {
 					throw new JoinUnsupported("a head spanning several groups cannot be stitched");
-				} else if (object.object !== undefined && object.object !== 1) {
-					throw new JoinUnsupported("a gap in the head cannot be stitched");
+				} else if (object.object === undefined) {
+					oid = BigInt(next);
+				} else {
+					const step = object.object + objectDeltaBias(version);
+					if (!timestampIds && step !== 1) {
+						throw new JoinUnsupported("a gap in the head cannot be stitched");
+					}
+					if (step < 1) {
+						throw new JoinUnsupported("non-increasing Object ID in fetch head");
+					}
+					oid = BigInt(next - 1 + step);
 				}
 
-				const timestamp = objectTime(timescale, join.key);
+				const timestamp = timestampIds
+					? objectTime(timescale, join.key, oid, object.tie ?? 0n)
+					: objectTime(timescale, join.key);
 				if (first) {
-					producer = join.open(() => track.createGroup(join.key));
+					producer = join.open(() => hooks.receiveGroup(track, { start: join.key, offset: 0 }));
 					if (!producer) {
 						discarding = true;
 						if (!object.payload) await skipPayload(stream, object.size);
@@ -2197,8 +2298,8 @@ export class Subscriber {
 				}
 				if (object.payload) producer?.writeFrame({ payload: object.payload, timestamp });
 				else if (producer && !(await receiveFrame(stream, producer, { size: object.size, timestamp }))) break;
-				join.wrote();
-				next += 1;
+				next = Number(oid) + 1;
+				join.wrote(next);
 			}
 			console.debug(`join head: group=${join.key} objects=${next}`);
 			join.finish(producer);
@@ -2282,6 +2383,7 @@ export class Subscriber {
 		const binding = alias?.datagrams && {
 			producer: alias.datagrams.producer,
 			timescale: alias.timescale,
+			timestampIds: alias.timestampIds,
 		};
 		if (!binding) {
 			console.debug(`dropping a datagram for an unknown alias: alias=${datagram.trackAlias}`);
@@ -2300,18 +2402,24 @@ export class Subscriber {
 			return;
 		}
 
+		let tie = 0n;
 		if (datagram.properties) {
 			try {
-				await new Reader(undefined, datagram.properties, this.#session.version).decode(decodeGroupGap);
+				const decoded = await new Reader(undefined, datagram.properties, this.#session.version).decode(
+					decodeObjectProperties,
+				);
+				tie = decoded.tie ?? 0n;
 			} catch (err) {
 				console.debug(`dropping a datagram with unreadable object properties: ${reason(err)}`);
 				return;
 			}
 		}
-		// Its time is its key, as a group's is its ID.
+		// Its time is its key (with optional tie), as a group's is its ID.
 		let timestamp: Timestamp;
 		try {
-			timestamp = objectTime(binding.timescale, datagram.groupId);
+			timestamp = binding.timestampIds
+				? objectTime(binding.timescale, datagram.groupId, 0n, tie)
+				: objectTime(binding.timescale, datagram.groupId);
 		} catch {
 			console.debug(
 				`dropping a datagram whose sequence is past the latest timestamp: alias=${datagram.trackAlias} group=${datagram.groupId}`,
@@ -2333,7 +2441,7 @@ export class Subscriber {
 	#bindDatagrams(source: broadcast.Consumer, track: track.Producer, info: Partial<datagram.Info>) {
 		const pending = this.#datagramRequests.get(source);
 		const entry = pending?.get(track.name);
-		let producer: datagram.Producer;
+		let producer: datagram.Producer | undefined;
 		try {
 			producer = entry ? entry.request.accept(info) : wireOf(source).createDatagrams(track.name, info, false);
 		} catch (err) {
@@ -2341,6 +2449,8 @@ export class Subscriber {
 			console.debug(`serving the stream track without datagrams: ${reason(err)}`);
 			return;
 		}
+		// A live datagram track already holds the name.
+		if (!producer) return;
 		pending?.delete(track.name);
 		entry?.accepted.set(true);
 		let held: track.Subscriber | undefined;
@@ -2349,8 +2459,8 @@ export class Subscriber {
 			if (priority === undefined) {
 				held?.close();
 				held = undefined;
-			} else if (held) held.update({ priority });
-			else held = hooks.parked(track.subscribe({ priority }));
+			} else if (held) held.update(latestAt(priority));
+			else held = hooks.parked(track.subscribe(latestAt(priority)));
 		};
 		const dispose = producer.priority.subscribe(sync);
 		sync();
@@ -2376,9 +2486,9 @@ export class Subscriber {
 		}
 		const entry = { request, accepted: new Once<true>() };
 		pending.set(request.name, entry);
-		const subscriber = wireOf(source).subscribe(request.name, { priority: request.priority.peek() ?? 0 });
+		const subscriber = wireOf(source).subscribe(request.name, latestAt(request.priority.peek() ?? 0));
 		const dispose = request.priority.subscribe((priority) => {
-			if (priority !== undefined) subscriber.update({ priority });
+			if (priority !== undefined) subscriber.update(latestAt(priority));
 		});
 		try {
 			await untilAborted(

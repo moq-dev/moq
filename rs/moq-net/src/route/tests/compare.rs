@@ -21,6 +21,8 @@ pub(super) enum Arm {
 	/// [`relay::Router`]: the rule [`Self::KEPT`] measures, as it ships, its readers
 	/// showing a lost claim unavailable for this long before offline.
 	Relay(Duration),
+	/// A node layer under MoQ ([`super::node_layer`]).
+	Layer(super::node_layer::Layer),
 }
 
 impl Arm {
@@ -57,7 +59,8 @@ impl Arm {
 		claimed: true,
 		epoch: false,
 	});
-	/// [`Self::LEAN`], with the floor kept per pair of relays: what the bake-off recommends.
+	/// [`Self::LEAN`], with the floor kept per pair of relays: what the bake-off recommended
+	/// while a Node ID carried a Start. The router keys its floors by Relay ID alone.
 	pub const KEPT: Self = Self::Multi(Self::TUNE);
 	/// The prototype's settings under [`Self::KEPT`]: floor, epoch, batch, drain, and claimed.
 	pub const TUNE: Tune = Tune {
@@ -86,6 +89,8 @@ impl Arm {
 			Self::Multi(tune) => tune,
 			Self::Relay(debounce) if debounce.is_zero() => return "relay-undebounced".into(),
 			Self::Relay(_) => return "relay".into(),
+			Self::Layer(super::node_layer::Layer::LinkState) => return "link-state".into(),
+			Self::Layer(super::node_layer::Layer::Flat) => return "flat".into(),
 		};
 		let parts = [
 			(tune.suspect == Suspect::Flagged, "+suspect"),
@@ -105,6 +110,7 @@ impl Arm {
 		match self {
 			Self::Multi(tune) => Box::new(MultiSim::new(tune, nodes)),
 			Self::Relay(debounce) => Box::new(RelaySim::new(nodes, debounce)),
+			Self::Layer(layer) => Box::new(super::node_layer::LayerSim::new(layer, nodes)),
 		}
 	}
 }
@@ -199,6 +205,9 @@ pub(super) trait Net {
 	/// The queues with something to deliver, and how much.
 	fn ready(&self) -> Vec<(Chan, usize)>;
 	fn step(&mut self, chan: Chan);
+	/// Send what the changes since the last round left batched, before the next
+	/// round delivers.
+	fn flush(&mut self) {}
 	/// One hop of delay passes. Whether a timer still runs.
 	fn tick(&mut self) -> bool {
 		false
@@ -207,6 +216,11 @@ pub(super) trait Net {
 	/// ended at the publisher: `None` with no route. A chain longer than the network
 	/// loops.
 	fn chase(&self, from: Node, id: Id) -> Option<(Vec<Node>, bool)>;
+	/// The nodes a pull from `from` for publisher `id` takes its data from, in [`Self::chase`]'s
+	/// form: every hop where each relay carries what it forwards.
+	fn pulls(&self, from: Node, id: Id) -> Option<(Vec<Node>, bool)> {
+		self.chase(from, id)
+	}
 	fn showing(&self, node: Node, id: Id, claim: &str) -> Option<bool>;
 	fn sent(&self) -> Sent;
 	fn held(&self) -> Held;
@@ -633,6 +647,7 @@ impl Lab {
 	/// Deliver everything queued now: one hop of delay. False if nothing was and no
 	/// timer runs.
 	pub fn round(&mut self) -> bool {
+		self.net.flush();
 		let mut ready = self.net.ready();
 		if ready.is_empty() && !self.net.tick() && self.net.ready().is_empty() {
 			return false;

@@ -4,9 +4,10 @@ import { type Getter, Signal } from "@moq/signals";
 import type { Grant } from "../auth.ts";
 import { Producer as BroadcastProducer, type Tracks } from "../broadcast.ts";
 import { accept, connect } from "../connection/index.ts";
+import { defined } from "../defined.test-util.ts";
 import { fromTransport, NotFound, SessionCode, StreamCode, StreamError } from "../error.ts";
 import { randomHop } from "../hop.ts";
-import * as Instance from "../instance.ts";
+import * as Identity from "../identity.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
@@ -92,11 +93,11 @@ test("events and the request round-trip", async () => {
 	expect(await decodeTracksEventMaybe(reader, version)).toEqual({ kind: "synced" });
 	expect(await decodeTracksEventMaybe(reader, version)).toBeUndefined();
 
-	const instance = Instance.parse("01900000-0000-7000-8000-000000000001");
-	const request = await bytes((w) => new TracksMessage(Path.from("room/alice"), instance).encode(w, version));
+	const identity = Identity.parse("01900000-0000-7000-8000-000000000001");
+	const request = await bytes((w) => new TracksMessage(Path.from("room/alice"), identity).encode(w, version));
 	const got = await TracksMessage.decode(new Reader(undefined, request, version), version);
 	expect(got.broadcast).toBe(Path.from("room/alice"));
-	expect(got.instance).toBe(instance);
+	expect(got.identity).toBe(identity);
 });
 
 test("a datagram track's events carry its kind ahead of its name", async () => {
@@ -347,7 +348,7 @@ test("a version without the Tracks Stream refuses the listing", async () => {
 });
 
 function scoped(prefix: string): Grant {
-	return { publish: new Path.Patterns(), subscribe: new Path.Patterns([Path.Pattern.subtree(prefix)]) };
+	return { publish: new Path.Prefixes(), subscribe: new Path.Prefixes([Path.Prefix.parse(prefix)]) };
 }
 
 test("a listing our grant does not cover is refused, and never reaches the wire", async () => {
@@ -414,7 +415,7 @@ test("data after a TRACKS request closes the session", async () => {
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(Path.from("room"));
 	const broadcast = broadcastRoute.broadcast;
-	broadcast.createTrack("a");
+	defined(broadcast.createTrack("a"));
 	const { list, closing } = publisher(origin);
 	const listing = await list("room");
 	expect(await listing.next()).toBe("+a");
@@ -429,7 +430,7 @@ test("a publisher lists its broadcast's own tracks, never one served on request"
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(Path.from("room"));
 	const broadcast = broadcastRoute.broadcast;
-	broadcast.createTrack("a", { priority: 5 });
+	defined(broadcast.createTrack("a", { priority: 5 }));
 	// Served on request: answered when asked, never listed.
 	void wireOf(broadcast)
 		.requested()
@@ -440,7 +441,7 @@ test("a publisher lists its broadcast's own tracks, never one served on request"
 	expect(await listing.next()).toBe("synced");
 
 	broadcast.consume().track("x").subscribe();
-	broadcast.createTrack("b");
+	defined(broadcast.createTrack("b"));
 	expect(await listing.next()).toBe("+b");
 
 	broadcast.close();
@@ -451,7 +452,7 @@ test("a newer listing of a broadcast on one session replaces the older", async (
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(Path.from("room"));
 	const broadcast = broadcastRoute.broadcast;
-	broadcast.createTrack("a");
+	defined(broadcast.createTrack("a"));
 	const { list } = publisher(origin);
 	const older = await list("room");
 	expect(await older.next()).toBe("+a");
@@ -460,7 +461,7 @@ test("a newer listing of a broadcast on one session replaces the older", async (
 	expect(await newer.next()).toBe("+a");
 	expect(await newer.next()).toBe("synced");
 	expect(await older.next()).toBe(`reset: ${StreamCode.Cancel}`);
-	broadcast.createTrack("b");
+	defined(broadcast.createTrack("b"));
 	expect(await newer.next()).toBe("+b");
 	broadcast.close();
 });
@@ -471,7 +472,7 @@ test("a path served through a covering prefix route is NOT_FOUND", async () => {
 	void (async () => {
 		for await (const request of dynamic.requested()) {
 			const served = new BroadcastProducer();
-			served.createTrack("video");
+			defined(served.createTrack("video"));
 			request.serve(served);
 		}
 	})();
@@ -488,7 +489,7 @@ test("a local read through a covering prefix route is NOT_FOUND, and through its
 		void (async () => {
 			for await (const request of dynamic.requested()) {
 				const served = new BroadcastProducer();
-				served.createTrack("video");
+				defined(served.createTrack("video"));
 				request.serve(served);
 			}
 		})();
@@ -522,13 +523,15 @@ test("a listing over a session carries each track's info, end to end", async () 
 	]);
 	const broadcastRoute = origin.route(Path.from("room"));
 	const broadcast = broadcastRoute.broadcast;
-	broadcast.createTrack("a", {
-		timescale: Timescale.MILLI,
-		maxAge: Duration.millis(3000),
-		priority: 9,
-		refresh: 4,
-		compression: "deflate",
-	});
+	defined(
+		broadcast.createTrack("a", {
+			timescale: Timescale.MILLI,
+			maxAge: Duration.millis(3000),
+			priority: 9,
+			refresh: { ratio: 4, interval: Duration.millis(250) },
+			compression: "deflate",
+		}),
+	);
 
 	const tracks = wireOf(client).consume(Path.from("room")).tracks();
 	expect(await tracks.next()).toEqual({
@@ -538,16 +541,16 @@ test("a listing over a session carries each track's info, end to end", async () 
 			timescale: Timescale.MILLI,
 			maxAge: Duration.millis(3000),
 			priority: 9,
-			refresh: 4,
+			refresh: { ratio: 4, interval: Duration.millis(250) },
 			compression: "deflate",
 		},
 	});
 	expect(await next(tracks)).toBe("synced");
-	broadcast.createTrack("b");
+	defined(broadcast.createTrack("b"));
 	expect(await next(tracks)).toBe("+b");
 	broadcast.removeTrack("a");
 	expect(await next(tracks)).toBe("-a");
-	const datagrams = broadcast.createDatagrams("a", { timescale: Timescale.MILLI, priority: 3 });
+	const datagrams = defined(broadcast.createDatagrams("a", { timescale: Timescale.MILLI, priority: 3 }));
 	expect(await tracks.next()).toEqual({
 		kind: "added",
 		name: "a",
@@ -562,7 +565,7 @@ test("a listing over a session carries each track's info, end to end", async () 
 	server.abort();
 });
 
-test("an instance-pinned front lists its serving route's tracks", async () => {
+test("an identity-pinned front lists its serving route's tracks", async () => {
 	const pair = createMockTransportPair(ALPN_07_WIP);
 	const serverOrigin = new OriginProducer();
 	const clientOrigin = new OriginProducer();
@@ -572,10 +575,10 @@ test("an instance-pinned front lists its serving route's tracks", async () => {
 	]);
 	const broadcastRoute = serverOrigin.route(Path.from("room"), {
 		hidden: true,
-		instance: { id: Instance.parse("01900000-0000-7000-8000-000000000001"), epoch: 0n },
+		identity: { id: Identity.parse("01900000-0000-7000-8000-000000000001"), epoch: 0n },
 	});
 	const broadcast = broadcastRoute.broadcast;
-	broadcast.createTrack("a");
+	defined(broadcast.createTrack("a"));
 	broadcastRoute.announce();
 
 	const reader = clientOrigin.consume();
@@ -589,7 +592,7 @@ test("an instance-pinned front lists its serving route's tracks", async () => {
 	// The front syncs with its source's listing, which syncs when the peer does.
 	expect(await next(tracks)).toBe("+a");
 	expect(await next(tracks)).toBe("synced");
-	broadcast.createTrack("b");
+	defined(broadcast.createTrack("b"));
 	expect(await next(tracks)).toBe("+b");
 	tracks.close();
 	request.close();
@@ -599,13 +602,13 @@ test("an instance-pinned front lists its serving route's tracks", async () => {
 	server.abort();
 });
 
-test("a front pinned to a named instance served through a covering prefix route is NOT_FOUND", async () => {
+test("a front pinned to a named identity served through a covering prefix route is NOT_FOUND", async () => {
 	const origin = new OriginProducer();
-	const dynamic = origin.claim(Path.from("room"), { instance: { id: Instance.parse("named"), epoch: 0n } });
+	const dynamic = origin.claim(Path.from("room"), { identity: { id: Identity.parse("named"), epoch: 0n } });
 	void (async () => {
 		for await (const request of dynamic.requested()) {
 			const served = new BroadcastProducer();
-			served.createTrack("video");
+			defined(served.createTrack("video"));
 			request.serve(served);
 		}
 	})();

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -342,9 +341,11 @@ fn consume(generation: &Producer) -> Consumer {
 	generation.credential().consume(generation.epoch().clone())
 }
 
+/// Every group the track holds, as history, so none goes stale and none waits on a live edge,
+/// oldest first.
 fn subscribe_all() -> moq_net::track::Subscription {
 	moq_net::track::Subscription::default()
-		.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(60)))
+		.with_ranges([moq_net::track::Range::ALL.with_order(moq_net::track::Order::Ascending)])
 }
 
 /// A track whose superseded groups stay fresh, so [`subscribe_all`] reads every group.
@@ -780,7 +781,11 @@ fn resolve(subscribing: &kio::Pending<track::Subscribing>) -> Result<track::Cons
 #[test]
 fn broadcast_speaks_semantic_names() {
 	let protected = protected();
-	let mut video = protected.producer.create_track("video", timed()).unwrap();
+	let mut video = protected
+		.producer
+		.create_track("video", timed())
+		.unwrap()
+		.expect("a free name");
 	let physical = protected.producer.generation().name("video").unwrap();
 	assert_eq!(video.name(), physical.as_str());
 
@@ -803,14 +808,14 @@ fn broadcast_speaks_semantic_names() {
 #[test]
 fn reserved_track_serves_on_demand() {
 	let protected = protected();
-	let request = protected.producer.reserve_track("audio").unwrap();
+	let request = protected.producer.reserve_track("audio").unwrap().expect("a free name");
 	assert_eq!(request.name(), "audio");
 	let demand = request.demand();
-	assert!(!demand.wanted().is_some());
+	assert!(!demand.wanted());
 
 	let subscribing = protected.consumer.subscribe("audio", subscribe_all()).unwrap();
 	assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
-	assert!(demand.wanted().is_some());
+	assert!(demand.wanted());
 
 	let mut audio = request.accept(timed());
 	let mut reader = resolve(&subscribing).unwrap();
@@ -823,16 +828,23 @@ fn reserved_track_serves_on_demand() {
 fn broadcast_claims_span_outputs() {
 	let generation = test_generation();
 	let first = crate::broadcast::Producer::new(moq_net::broadcast::Info::new().produce(), generation.clone());
-	let mut video = first.create_track("video", timed()).unwrap();
+	let mut video = first.create_track("video", timed()).unwrap().expect("a free name");
 	video.create_group(2).unwrap();
-	let mut audio = first.reserve_track("audio").unwrap().accept(timed());
+	let mut audio = first
+		.reserve_track("audio")
+		.unwrap()
+		.expect("a free name")
+		.accept(timed());
 	audio.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
-	let mut voice = first.create_datagrams("voice", timed_datagrams()).unwrap();
+	let mut voice = first
+		.create_datagrams("voice", timed_datagrams())
+		.unwrap()
+		.expect("a free name");
 	voice.append(ms(1), b"opus").unwrap();
 
 	// A clone of the generation on another output resumes each name above its marks.
 	let second = crate::broadcast::Producer::new(moq_net::broadcast::Info::new().produce(), generation);
-	let mut video = second.create_track("video", timed()).unwrap();
+	let mut video = second.create_track("video", timed()).unwrap().expect("a free name");
 	assert_eq!(
 		video
 			.append_group(Timestamp::from_millis(2).unwrap())
@@ -845,7 +857,7 @@ fn broadcast_claims_span_outputs() {
 		video.append_group(Timestamp::from_millis(3).unwrap()).unwrap().start(),
 		3
 	);
-	let request = second.reserve_track("audio").unwrap();
+	let request = second.reserve_track("audio").unwrap().expect("a free name");
 	assert_eq!(request.name(), "audio");
 	let mut audio = request.accept(timed());
 	assert_eq!(
@@ -860,7 +872,10 @@ fn broadcast_claims_span_outputs() {
 		audio.append_group(Timestamp::from_millis(1).unwrap()).unwrap().start(),
 		1
 	);
-	let mut voice = second.create_datagrams("voice", timed_datagrams()).unwrap();
+	let mut voice = second
+		.create_datagrams("voice", timed_datagrams())
+		.unwrap()
+		.expect("a free name");
 	assert_eq!(voice.append(ms(1), b"opus").unwrap(), 1);
 }
 
@@ -901,7 +916,7 @@ fn requests_serve_undeclared_names() {
 	assert!(subscribing.poll_ok(&kio::Waiter::noop()).is_pending());
 	let request = requested(&mut requests);
 	assert_eq!(request.name(), "stats/viewers");
-	assert!(request.demand().wanted().is_some());
+	assert!(request.demand().wanted());
 	assert_eq!(protected.producer.generation().claims(), 0);
 
 	let mut track = request.accept(timed());
@@ -989,7 +1004,12 @@ fn requests_claim_only_accepted_names() {
 	let request = requested(&mut requests);
 	assert_eq!(generation.claims(), 0);
 	let other = crate::broadcast::Producer::new(moq_net::broadcast::Info::new().produce(), generation.clone());
-	other.create_track("video", timed()).unwrap().create_group(5).unwrap();
+	other
+		.create_track("video", timed())
+		.unwrap()
+		.expect("a free name")
+		.create_group(5)
+		.unwrap();
 	let mut video = request.accept(timed());
 	assert_eq!(generation.claims(), 1);
 	assert_eq!(
@@ -1102,7 +1122,7 @@ fn lister_lists_physical_names() {
 	lister.finish(Kind::Track, "stats/viewers").unwrap();
 	assert!(matches!(
 		next(&mut tracks),
-		moq_net::broadcast::TracksEvent::Finished { kind: Kind::Track, name: finished } if finished == name
+		moq_net::broadcast::TracksEvent::Finished { kind: Kind::Track, name: finished, .. } if finished == name
 	));
 	assert!(matches!(
 		lister.remove(Kind::Track, "stats/viewers"),
@@ -1113,13 +1133,13 @@ fn lister_lists_physical_names() {
 	lister.add("stats/viewers", moq_net::datagram::Info::default()).unwrap();
 	assert!(matches!(
 		next(&mut tracks),
-		moq_net::broadcast::TracksEvent::Added { name: listed, info: moq_net::broadcast::Listed::Datagrams(_) }
+		moq_net::broadcast::TracksEvent::Added { name: listed, info: moq_net::broadcast::Listed::Datagrams(_), .. }
 			if listed == name
 	));
 	lister.remove(Kind::Datagrams, "stats/viewers").unwrap();
 	assert!(matches!(
 		next(&mut tracks),
-		moq_net::broadcast::TracksEvent::Removed { kind: Kind::Datagrams, name: removed } if removed == name
+		moq_net::broadcast::TracksEvent::Removed { kind: Kind::Datagrams, name: removed, .. } if removed == name
 	));
 	// Listing claims nothing: only serving a name does.
 	assert_eq!(protected.producer.generation().claims(), 0);
@@ -1283,7 +1303,7 @@ impl Parked {
 fn grouped_failure_wakes_pending_reads_and_releases_demand() {
 	let mut pair = pair("video");
 	let demand = pair.net.demand();
-	assert!(demand.wanted().is_some());
+	assert!(demand.wanted());
 
 	// One authentic frame, then silence. The group and the track stay open.
 	let semantic = pair.semantic.as_str();
@@ -1341,7 +1361,7 @@ fn grouped_failure_wakes_pending_reads_and_releases_demand() {
 	);
 	// The sibling's reader held the track wanted until that read released it.
 	assert!(
-		!demand.wanted().is_some(),
+		!demand.wanted(),
 		"track demand stayed live after authentication failure"
 	);
 	assert_eq!(
@@ -1366,7 +1386,7 @@ fn a_held_group_keeps_demand_after_the_track_drops() {
 
 	let mut group = recv_group(&mut pair.consumer);
 	drop(pair.consumer);
-	assert!(demand.wanted().is_some(), "a held group keeps its track wanted");
+	assert!(demand.wanted(), "a held group keeps its track wanted");
 
 	// The held group is not failed by the unsubscribe.
 	assert_eq!(read_frame(&mut group).plaintext, &b"ok"[..]);
@@ -1374,7 +1394,7 @@ fn a_held_group_keeps_demand_after_the_track_drops() {
 	assert_eq!(read_frame(&mut group).plaintext, &b"next"[..]);
 
 	drop(group);
-	assert!(demand.wanted().is_none(), "the last reader leaving releases the track");
+	assert!(!demand.wanted(), "the last reader leaving releases the track");
 }
 
 #[test]

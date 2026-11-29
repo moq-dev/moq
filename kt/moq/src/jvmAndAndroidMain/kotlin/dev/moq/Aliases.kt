@@ -90,25 +90,21 @@ typealias BroadcastRequest = uniffi.moq.MoqBroadcastRequest
 typealias AnnounceConsumer = uniffi.moq.MoqAnnounceConsumer
 
 /**
- * A literal prefix, an optional relative pattern, and the hidden-path opt-in for announcement
+ * The prefix to list, with every path beneath it, and the hidden-path opt-in for announcement
  * discovery.
  */
 typealias AnnounceConfig = uniffi.moq.MoqAnnounceConfig
 
-/** Follows a specific broadcast path across the publisher instances that serve it. */
+/** Follows a specific broadcast path across the publisher identities that serve it. */
 typealias Following = uniffi.moq.MoqFollowing
 
-/**
- * A route over a prefix: its origin-relative path, required wildcard captures (empty without
- * wildcards), and route metadata.
- */
+/** A route over a prefix: its origin-relative path and route metadata. */
 typealias Announce = uniffi.moq.MoqAnnounce
 
 /**
- * What an [AnnounceConsumer] yields: [AnnounceEventPresent], [AnnounceEventUnavailable],
- * [AnnounceEventAvailable], [AnnounceEventAbsent], or [AnnounceEventOffline].
+ * What an [AnnounceConsumer] yields: [AnnounceEventPresent] or [AnnounceEventAbsent].
  *
- * Another publisher instance taking a path over keeps it present: hold a [Following] to see the
+ * Another publisher identity taking a path over keeps it present: hold a [Following] to see the
  * broadcast change.
  */
 typealias AnnounceEvent = uniffi.moq.MoqAnnounceEvent
@@ -119,22 +115,10 @@ typealias AnnounceEvent = uniffi.moq.MoqAnnounceEvent
 typealias AnnounceEventPresent = uniffi.moq.MoqAnnounceEvent.Present
 
 /**
- * The present path lost every usable path to its origin but may recover one: it stays present while
- * requests for it may fail.
+ * No route covers the path any more, whether its origin withdrew it or this side let go of it;
+ * carries its last route.
  */
-typealias AnnounceEventUnavailable = uniffi.moq.MoqAnnounceEvent.Unavailable
-
-/** The present path recovered a usable path: request it again. */
-typealias AnnounceEventAvailable = uniffi.moq.MoqAnnounceEvent.Available
-
-/** The origin withdrew the path; carries its last route. */
 typealias AnnounceEventAbsent = uniffi.moq.MoqAnnounceEvent.Absent
-
-/**
- * This side let go of the path, which its origin may still serve: the session it arrived on closed,
- * or the network lost every path to it. Carries its last route.
- */
-typealias AnnounceEventOffline = uniffi.moq.MoqAnnounceEvent.Offline
 
 // Broadcast / track / group producers and consumers.
 /** The write side of a broadcast: publish tracks into it. */
@@ -174,6 +158,15 @@ typealias GroupProducer = uniffi.moq.MoqGroupProducer
 /** The read side of a single group: yields timestamped raw frames. */
 typealias GroupConsumer = uniffi.moq.MoqGroupConsumer
 
+/**
+ * The read side of a metadata subscription: yields a track's groups in arrival order, each frame as
+ * its header alone.
+ */
+typealias MetaConsumer = uniffi.moq.MoqMetaConsumer
+
+/** One group of a metadata subscription: yields its frames' headers, without their payloads. */
+typealias MetaGroup = uniffi.moq.MoqMetaGroup
+
 // Data types.
 /**
  * A datagram payload with its own sequence and timestamp, the [unscaled] sequence on a scale-less
@@ -188,77 +181,78 @@ typealias Datagram = uniffi.moq.MoqDatagram
 typealias Frame = uniffi.moq.MoqFrame
 
 /**
+ * A frame's header without its payload, as a metadata subscription reads it: the declared payload
+ * `size` in bytes (0 for an empty frame) and its timestamp.
+ */
+typealias FrameHeader = uniffi.moq.MoqFrameHeader
+
+/**
  * An exact timestamp: `value` units at `scale` units per second, or on a scale-less track a null
  * `scale` and the group key (a datagram's sequence) as `value`; see [unscaled].
  */
 typealias Timestamp = uniffi.moq.MoqTimestamp
 
 /**
- * Names one continuous stream at a path: `Instance.parse` names one, only a session mints one, and
- * equality also compares `isMinted()`, so pin a reported stream with the instance, not its text.
+ * Names one continuous stream at a path: `Identity.parse` names one, only a session mints one, and
+ * equality also compares `isMinted()`, so pin a reported stream with the identity, not its text.
  */
-typealias Instance = uniffi.moq.MoqInstance
+typealias Identity = uniffi.moq.MoqIdentity
 
 /**
  * How a [Route] advertises itself: `hidden` until `announce`, its static production cost (lower
- * wins), an optional stable [Instance] (null mints a fresh one the route keeps for its lifetime),
- * and the epoch, which only matters with a stable instance.
+ * wins), an optional stable [Identity] (null mints a fresh one the route keeps for its lifetime),
+ * and the epoch, which only matters with a stable identity.
  */
 typealias RouteOptions = uniffi.moq.MoqRouteOptions
 
 /**
- * The read-only facts on a received route: the [Instance] of the stream it serves, static
+ * The read-only facts on a received route: the [Identity] of the stream it serves, static
  * production and link cost (lower wins), and whether a usable path reaches it.
  */
 typealias RouteInfo = uniffi.moq.MoqRouteInfo
 
-/** Tunes how a track subscription is delivered: priority, delay, ranges, and group ordering. */
+/**
+ * Tunes how a track subscription is delivered: delay, and ranges, each with its own priority and
+ * group ordering.
+ */
 typealias Subscription = uniffi.moq.MoqSubscription
 
 /**
- * How far behind the live edge a subscriber or decoder plays: `min` is the target latency, where a
- * cold join starts, and how long a decoder waits for a missing group, null to leave it unstated (a
- * decoder starts it as zero and waits a missing group for `max`, except an audio decoder, which
- * floors it at zero and waits only its playout estimate, which can be larger; a catalog warmup or
- * an audio decoder's playout delay still states a `min` to the publisher), and `max`, null for no
- * subscriber limit, is how far a non-latest group may fall behind before it is skipped. A `min`
- * past `max` starts at `max`.
+ * How far behind the live edge a subscriber or decoder plays: `min` is the target latency, and once
+ * stated, zero included, a [Range] with no start is a live join that far behind the live edge; null
+ * leaves it unstated, so such a range reaches back as far as `max` allows (a decoder starts it as
+ * zero). `max`, null for no subscriber limit, is how far a non-latest group may fall behind before
+ * it is skipped, and how far newer media may run past a missing group before a decoder gives it up.
+ * A `min` past `max` starts a live join no further back than the group covering the point `max`
+ * behind the live edge.
  */
 typealias Delay = uniffi.moq.MoqDelay
 
 /**
- * moq-net's defaults, whose zero `delay` starts at the newest group and skips a superseded one at
- * once. A null subscription means the same; `copy` this one to change a field. A
+ * moq-net's defaults, whose `delay` (no `min`, a zero `max`) starts at the newest group and skips a
+ * superseded one at once. A null subscription means the same; `copy` this one to change a field. A
  * `Subscription(...)` must name `delay`.
  */
 fun uniffi.moq.MoqSubscription.Companion.default(): Subscription =
     uniffi.moq.moqSubscriptionDefaults()
 
-/** A span of a track to deliver: from `start` up to `end`, or onward when `end` is null. */
+/**
+ * A span of a track to deliver: from the group containing `start` through the group containing
+ * `end`, each an [unscaled] time in the track's timescale (a scaled one is refused). Every end
+ * includes its whole group. A null `start` is no start, which the subscription's [Delay] places: a
+ * stated `min` is a live join that far behind the live edge (zero is the latest group), and an
+ * unstated one reaches back as far as `max` allows. A null `end` keeps following the live edge.
+ * `priority` is how urgently its groups go out, higher first, and `order` which of them comes
+ * first, null for newest first. Before moq-lite-07 the publisher sends every range at the highest
+ * priority any asks, newest first.
+ */
 typealias Range = uniffi.moq.MoqRange
 
 /**
- * Where one end of a [Range] falls: [AnchorOldest], [AnchorAbsolute], [AnchorRelative], or
- * [AnchorTime].
+ * Which of a range's groups comes first, as the publisher sends them and `recvGroup` returns those
+ * held: `ASCENDING` or `DESCENDING`. Before moq-lite-07 the publisher sends newest first whatever
+ * this asks.
  */
-typealias Anchor = uniffi.moq.MoqAnchor
-
-/** The oldest group still around, as far back as the max delay allows. A start only. */
-typealias AnchorOldest = uniffi.moq.MoqAnchor.Oldest
-
-/** A group, delivered from its first frame. */
-typealias AnchorAbsolute = uniffi.moq.MoqAnchor.Absolute
-
-/** The group `groups` before the latest one, clamped to group 0: 0 is the latest. */
-typealias AnchorRelative = uniffi.moq.MoqAnchor.Relative
-
-/**
- * The group containing `timestamp`, an unscaled time in the track's timescale; a scaled one is
- * refused.
- */
-typealias AnchorTime = uniffi.moq.MoqAnchor.Time
-
-/** Which pending group the publisher sends first: `ASCENDING` or `DESCENDING`. */
 typealias Order = uniffi.moq.MoqOrder
 
 /** A location within a track: a group start and a frame index in it. */
@@ -267,8 +261,16 @@ typealias Position = uniffi.moq.MoqPosition
 /** Options for fetching one past group by start. */
 typealias FetchGroupOptions = uniffi.moq.MoqFetchGroupOptions
 
-/** Delivery settings for a raw track: priority, ordering, latency budget, and timescale. */
+/** Delivery settings for a raw track: priority, max age, refresh, timescale, and compression. */
 typealias TrackInfo = uniffi.moq.MoqTrackInfo
+
+/**
+ * When a subscriber asks a track's publisher for a new group, which [TrackDemand.refresh] reports:
+ * a join once the newest group outweighs `ratio` times its first frame (any join when `null`),
+ * waiting out `interval` (`null` for no wait), which caps how often the publisher makes groups
+ * however many subscribers ask. A bare `TrackRefresh()` asks for nothing.
+ */
+typealias TrackRefresh = uniffi.moq.MoqTrackRefresh
 
 /**
  * How a track's frames are compressed on the wire: `Compression.deflate()`, or `null` in
@@ -413,9 +415,9 @@ typealias ProtocolError = uniffi.moq.MoqProtocolError
 // `MoqException` is intentionally NOT aliased, so reference `uniffi.moq.MoqException.Closed`
 // directly. `dev.moq.media.Container` aliases `MoqContainer` for signatures, but its
 // variants still need the full name (`uniffi.moq.MoqContainer.Loc`). Enums
-// (AudioFormat) are fine: entry access through the alias works. Objects
-// (AudioCodec, VideoCodec, Compression) expose constructors through the alias
-// (`AudioCodec.opus()`).
+// (DecodeStart) are fine: entry access through the alias works. Objects
+// (AudioCodec, AudioFormat, VideoPixelFormat, Compression) expose constructors
+// through the alias (`AudioFormat.opus()`).
 
 /** Writes live datagrams with an independent sequence counter and no cache. */
 typealias DatagramProducer = uniffi.moq.MoqDatagramProducer

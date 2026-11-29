@@ -27,7 +27,7 @@ const AAC_MAX_SAMPLE_RATE: u32 = 0xFF_FFFF;
 
 /// Output audio codec. `#[non_exhaustive]` so new codecs can be added without
 /// breaking external `match`es.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Codec {
 	/// Opus (RFC 6716), and the default.
@@ -701,9 +701,8 @@ mod tests {
 			assert_eq!(enc.frame_size(), samples);
 
 			let packet = crate::single(enc.encode_all(&vec![0.0f32; samples]).unwrap());
-			// SAFETY: a non-empty packet from the encoder above; the TOC is its first byte.
-			let coded = unsafe { unsafe_libopus::opus_packet_get_samples_per_frame(packet.payload.as_ptr(), 48_000) };
-			assert_eq!(coded as usize, samples, "{millis} ms packet");
+			let coded = moq_opus::packet::samples_per_frame(&packet.payload, 48_000);
+			assert_eq!(coded, Some(samples), "{millis} ms packet");
 		}
 	}
 

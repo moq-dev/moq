@@ -37,7 +37,7 @@ pub(crate) fn supported() -> bool {
 /// A CA on disk plus a certificate it signed, for the mTLS test. Returns the
 /// root, the client's certificate, and its key.
 fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-	let ca_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca keypair");
+	let ca_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca keypair");
 	let mut ca_params = rcgen::CertificateParams::new(Vec::new())
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -51,7 +51,7 @@ fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathB
 		.push(rcgen::DnType::CommonName, "moq test ca");
 	let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).expect("self-signed ca");
 
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client keypair");
 	let mut params = rcgen::CertificateParams::new(vec!["client.localhost".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -69,7 +69,7 @@ fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathB
 	std::fs::write(&cert_path, cert.pem()).expect("write client cert");
 	std::fs::write(
 		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.expect("write client key");
 	(root_path, cert_path, key_path)
@@ -77,7 +77,7 @@ fn signed_client(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathB
 
 /// A self-signed certificate on disk.
 fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("keypair");
 	let params = rcgen::CertificateParams::new(vec!["localhost".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -90,7 +90,7 @@ fn certificate(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf
 	std::fs::write(&cert_path, cert.pem()).expect("write cert");
 	std::fs::write(
 		&key_path,
-		pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+		pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 	)
 	.expect("write key");
 	(cert_path, key_path)
@@ -106,7 +106,7 @@ fn uring_config(cert: &std::path::Path, key: &std::path::Path) -> Config {
 	config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(WORKERS).unwrap());
 	config.runtime.pin = false;
 	config.runtime.io_uring = true;
-	config.auth.public = vec![moq_auth::Pattern::all()];
+	config.auth.public = vec![moq_auth::Prefix::all()];
 	config
 }
 
@@ -139,7 +139,7 @@ async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connect
 /// shared origin.
 #[tokio::test]
 async fn uring_workers_serve_webtransport_and_raw_quic() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -240,7 +240,7 @@ async fn uring_workers_serve_webtransport_and_raw_quic() {
 /// each of which must negotiate exactly the version it was pinned to.
 #[tokio::test]
 async fn uring_workers_serve_every_configured_version() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -337,7 +337,7 @@ async fn uring_workers_serve_every_configured_version() {
 /// sends no SNI, rather than the WebTransport CONNECT host.
 #[tokio::test]
 async fn uring_workers_report_link_facts() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -399,7 +399,7 @@ async fn uring_workers_report_link_facts() {
 /// the whole window, and the arrival only what is left of it.
 #[tokio::test]
 async fn uring_workers_drain_on_the_trigger() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -437,7 +437,7 @@ async fn drain_on_the_trigger(version: Option<moq_net::Version>) {
 
 	let connecting = tokio::spawn(connect(client.clone(), url.clone()));
 	let first = admissions.next().await.expect("first admission");
-	let all = moq_auth::Pattern::all;
+	let all = moq_auth::Prefix::all;
 	let (_first_lease, first_consumer) = moq_auth::lease::Producer::new(moq_auth::Grant::new(all(), all()));
 	first.grant(first_consumer);
 	let established = connecting.await.expect("client task");
@@ -546,7 +546,7 @@ async fn http_get(addr: SocketAddr, path: &str) -> String {
 /// The advertised fingerprint pins fresh handshakes before and after rotation.
 #[tokio::test]
 async fn workers_publish_their_rotated_certificate_fingerprint() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	for io_uring in [false, true] {
 		if io_uring && !supported() {
 			continue;
@@ -612,7 +612,7 @@ async fn workers_publish_their_rotated_certificate_fingerprint() {
 /// A generated worker identity is advertised once and accepted by pinned clients.
 #[tokio::test]
 async fn workers_share_a_generated_identity() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	for io_uring in [false, true] {
 		if io_uring && !supported() {
 			continue;
@@ -623,7 +623,7 @@ async fn workers_share_a_generated_identity() {
 		config.runtime.workers = moq_relay::runtime::Workers::Count(std::num::NonZeroU16::new(WORKERS).unwrap());
 		config.runtime.pin = false;
 		config.runtime.io_uring = io_uring;
-		config.auth.public = vec![moq_auth::Pattern::all()];
+		config.auth.public = vec![moq_auth::Prefix::all()];
 		let relay = Relay::load(config)
 			.await
 			.expect("generated worker identity")
@@ -663,7 +663,7 @@ async fn workers_share_a_generated_identity() {
 /// nothing else, so only the mTLS path can carry the round trip through.
 #[tokio::test]
 async fn an_mtls_client_authenticates_without_a_token() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -857,7 +857,7 @@ async fn traced_session(congestion: Option<moq_tokio::quic::CongestionControl>) 
 /// the test covers capture on the io_uring data path and the final flush.
 #[tokio::test]
 async fn uring_workers_write_qlog_traces() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -873,7 +873,7 @@ fn reports(records: &[serde_json::Value], field: &str) -> bool {
 /// reports a slow-start threshold and no pacing rate, BBR v3 the reverse.
 #[tokio::test]
 async fn uring_workers_run_the_configured_congestion_control() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -892,7 +892,7 @@ async fn uring_workers_run_the_configured_congestion_control() {
 /// refuses, over WebTransport and raw QUIC alike.
 #[tokio::test]
 async fn uring_refusals_reach_metrics() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -900,7 +900,7 @@ async fn uring_refusals_reach_metrics() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let (cert, key) = certificate(dir.path());
 	let mut config = uring_config(&cert, &key);
-	config.auth.public = vec!["anon/**".parse().unwrap()];
+	config.auth.public = vec!["anon".parse().unwrap()];
 	config.internal.listen = Some("127.0.0.1:0".parse().unwrap());
 	let relay = Relay::load(config).await.expect("load relay").with_signals(false);
 	let port = relay.addr().expect("workers bound an address").port();
@@ -950,7 +950,7 @@ async fn uring_refusals_reach_metrics() {
 /// A policy admitting verified certificates and nobody else.
 fn mtls_only() -> moq_auth::serve::Policy {
 	let mut policy = moq_auth::serve::Policy::default();
-	policy.mtls = moq_auth::Permissions::new(moq_auth::Pattern::all(), moq_auth::Pattern::all());
+	policy.mtls = moq_auth::Permissions::new(moq_auth::Prefix::all(), moq_auth::Prefix::all());
 	policy
 }
 
@@ -974,11 +974,14 @@ async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net
 			kind:
 				moq_net::origin::RouteKind::Start | moq_net::origin::RouteKind::Update | moq_net::origin::RouteKind::Restart,
 			announce: route,
+			..
 		} => Some((route, true)),
 		moq_net::origin::RouteEvent {
 			kind: moq_net::origin::RouteKind::End | moq_net::origin::RouteKind::Offline,
 			announce: route,
+			..
 		} => Some((route, false)),
+		other => panic!("unexpected route event {other:?}"),
 	}
 }
 
@@ -987,7 +990,7 @@ async fn next_update(announced: &mut moq_net::origin::Routes) -> Option<(moq_net
 async fn uring_forwards_the_setup_token() {
 	use moq_tokio::quic::{driver, web};
 
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -1015,7 +1018,7 @@ async fn uring_forwards_the_setup_token() {
 				assert_eq!(admission.request.path, "/");
 				assert!(admission.request.query.is_none());
 			}
-			let all: moq_auth::Patterns = [moq_auth::Pattern::all()].into_iter().collect();
+			let all = moq_auth::Prefixes::all();
 			admission.grant(moq_auth::lease::Consumer::fixed(moq_auth::Grant::new(all.clone(), all)));
 		}
 	});
@@ -1079,7 +1082,7 @@ async fn uring_forwards_the_setup_token() {
 /// The embedded auth decider receives the same transport facts as the Tokio path.
 #[tokio::test]
 async fn uring_auth_reports_distinct_quic_and_webtransport() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -1102,7 +1105,7 @@ async fn uring_auth_reports_distinct_quic_and_webtransport() {
 					.as_ref()
 					.is_some_and(|alpn| alpn.starts_with("moq-lite-"))
 			);
-			let all: moq_auth::Patterns = [moq_auth::Pattern::all()].into_iter().collect();
+			let all = moq_auth::Prefixes::all();
 			let grant = moq_auth::Grant::new(all.clone(), all);
 			let (producer, consumer) = moq_auth::lease::Producer::new(grant);
 			leases.push(producer);
@@ -1139,7 +1142,7 @@ fn uring_workers_bound_stalled_handshakes() {
 
 	const LISTEN: Duration = Duration::from_millis(200);
 
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -1267,7 +1270,7 @@ async fn stall_after_hello(server: SocketAddr) -> (SocketAddr, tokio::sync::ones
 /// The harness keeps only the connection target, including its span on worker and shared tasks.
 #[tokio::test]
 async fn uring_sessions_log_their_close_under_a_connection_span() {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}
@@ -1335,7 +1338,7 @@ async fn uring_startup_reports_a_refused_ring() {
 	if !test_env::Env::default().set("MOQ_TEST_REFUSE_RING", "1").isolate() {
 		return;
 	}
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	if !supported() {
 		return;
 	}

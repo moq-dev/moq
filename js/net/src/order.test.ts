@@ -8,6 +8,7 @@
 import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { accept, connect, type Session } from "./connection/index.ts";
+import { defined } from "./defined.test-util.ts";
 import type { Producer as GroupProducer } from "./group.ts";
 import { FetchHeader } from "./ietf/fetch.ts";
 import * as Ietf from "./ietf/index.ts";
@@ -18,6 +19,7 @@ import { Producer as OriginProducer } from "./origin.ts";
 import * as Path from "./path.ts";
 import { sendOrder } from "./priority.ts";
 import type { SendStream } from "./stream.ts";
+import { topPolicy, withMax } from "./subscription.test-util.ts";
 import { Timescale, Timestamp } from "./time.ts";
 import type { Order, Producer as TrackProducer, Subscriber as TrackSubscriber } from "./track.ts";
 import { wireOf } from "./wire.ts";
@@ -120,7 +122,7 @@ async function receive(subscriber: TrackSubscriber, count: number): Promise<bigi
 
 // Resolve once the producer's aggregate subscription satisfies `predicate`.
 async function aggregate(track: TrackProducer, predicate: (order: Order | undefined) => boolean): Promise<void> {
-	while (!predicate(track.subscription.peek()?.order)) await track.subscription.changed();
+	while (!predicate(topPolicy(track.subscription.peek())?.order)) await track.subscription.changed();
 }
 
 interface Pair {
@@ -147,23 +149,25 @@ async function backlog(protocol: string, order: Order, update?: Order) {
 
 	const broadcastRoute = origin.route(Path.from("test"));
 	const broadcast = broadcastRoute.broadcast;
-	const video = broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null });
+	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 	const groups = [0, 1, 2].map(() => writeGroup(video));
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	const subscriber = remote.track("video").subscribe({
-		delay: { max: MAX_DELAY },
-		order,
-		ranges: [{ start: { time: 0n } }],
-	});
+	const subscriber = remote.track("video").subscribe(
+		withMax({
+			delay: { max: MAX_DELAY },
+			order,
+			ranges: [{ start: 0n }],
+		}),
+	);
 	await receive(subscriber, groups.length);
 
 	if (update !== undefined) {
-		subscriber.update({ delay: { max: MAX_DELAY }, order: update, ranges: [{ start: { time: 0n } }] });
+		subscriber.update(withMax({ delay: { max: MAX_DELAY }, order: update, ranges: [{ start: 0n }] }));
 		await aggregate(video, (upstream) => upstream === update);
 	}
 
-	const result = { upstream: video.subscription.peek()?.order, orders: liteSendOrders(transport) };
+	const result = { upstream: topPolicy(video.subscription.peek())?.order, orders: liteSendOrders(transport) };
 
 	for (const group of groups) group.finish();
 	subscriber.close();
@@ -200,10 +204,10 @@ test.each(["ascending", "descending"] as const)("ietf serves GROUP_ORDER %s", as
 
 	const broadcastRoute = origin.route(Path.from("test"));
 	const broadcast = broadcastRoute.broadcast;
-	const video = broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null });
+	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	const subscriber = remote.track("video").subscribe({ delay: { max: MAX_DELAY }, order });
+	const subscriber = remote.track("video").subscribe(withMax({ delay: { max: MAX_DELAY }, order }));
 	await aggregate(video, (upstream) => upstream === order);
 
 	const groups: GroupProducer[] = [];
@@ -267,10 +271,10 @@ test("ietf keeps a closing group stream ranked until it settles", async () => {
 
 	const broadcastRoute = origin.route(Path.from("test"));
 	const broadcast = broadcastRoute.broadcast;
-	const video = broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null });
+	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 
 	const remote = wireOf(client).consume(Path.from("test"));
-	const subscriber = remote.track("video").subscribe({ delay: { max: MAX_DELAY }, order: "descending" });
+	const subscriber = remote.track("video").subscribe(withMax({ delay: { max: MAX_DELAY }, order: "descending" }));
 	await aggregate(video, (upstream) => upstream === "descending");
 
 	const groups: GroupProducer[] = [];
@@ -307,16 +311,18 @@ test("a shared track aggregates descending and serves each subscriber in its own
 
 	const broadcastRoute = origin.route(Path.from("test"));
 	const broadcast = broadcastRoute.broadcast;
-	const video = broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null });
+	const video = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
 
 	const ascendingRemote = wireOf(ascending.client).consume(Path.from("test"));
-	const ascendingTrack = ascendingRemote.track("video").subscribe({ delay: { max: MAX_DELAY }, order: "ascending" });
+	const ascendingTrack = ascendingRemote
+		.track("video")
+		.subscribe(withMax({ delay: { max: MAX_DELAY }, order: "ascending" }));
 	await aggregate(video, (order) => order === "ascending");
 
 	const descendingRemote = wireOf(descending.client).consume(Path.from("test"));
 	const descendingTrack = descendingRemote
 		.track("video")
-		.subscribe({ delay: { max: MAX_DELAY }, order: "descending" });
+		.subscribe(withMax({ delay: { max: MAX_DELAY }, order: "descending" }));
 	await aggregate(video, (order) => order === "descending");
 
 	// One at a time, so each session opens its streams in sequence order.

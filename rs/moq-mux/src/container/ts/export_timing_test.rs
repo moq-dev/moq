@@ -140,7 +140,7 @@ impl Live {
 		cfg.description =
 			Some(crate::codec::h264::build_avcc(&[Bytes::from_static(SPS)], &[Bytes::from_static(PPS)]).unwrap());
 		catalog
-			.modify()
+			.modify(catalog.next_timestamp())
 			.unwrap()
 			.video
 			.renditions
@@ -157,12 +157,12 @@ impl Live {
 		cfg.description = Some(Bytes::from_static(&[0x11, 0x90]));
 		cfg.container = Container::Legacy;
 		catalog
-			.modify()
+			.modify(catalog.next_timestamp())
 			.unwrap()
 			.audio
 			.renditions
 			.insert(track.name().to_string(), cfg);
-		let audio = Producer::new(track, HangContainer::Legacy(crate::container::Kind::Audio));
+		let audio = Producer::new(track, HangContainer::legacy(crate::container::Kind::Audio));
 
 		Self {
 			source: crate::source::announced(&consumer).await,
@@ -207,7 +207,7 @@ impl Live {
 	/// Declare that video decodes up to `jitter` before it is presented, as a deep B-pyramid's
 	/// catalog would, so a receiver holds that much of it for its DTS.
 	fn declare_video_jitter(&mut self, jitter: Duration) {
-		let mut catalog = self.catalog.modify().unwrap();
+		let mut catalog = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
 		for config in catalog.video.renditions.values_mut() {
 			config.jitter = Some(jitter);
 		}
@@ -222,7 +222,7 @@ impl Live {
 		let description =
 			crate::codec::h264::build_avcc(&[Bytes::from_static(SPS_PYRAMID)], &[Bytes::from_static(PYRAMID_PPS)])
 				.unwrap();
-		let mut catalog = self.catalog.modify().unwrap();
+		let mut catalog = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
 		for config in catalog.video.renditions.values_mut() {
 			config.description = Some(description.clone());
 			config.reorder = Some(2);
@@ -319,6 +319,7 @@ impl Live {
 		};
 		Frame {
 			timestamp: Timestamp::from_micros(presented.strict_add_signed(self.offset)).unwrap(),
+			decode: None,
 			duration: None,
 			payload: length_prefixed(&[&slice]),
 			keyframe,
@@ -392,6 +393,7 @@ impl Live {
 		self.audio
 			.write(Frame {
 				timestamp: Timestamp::from_micros((index * AUDIO_US).strict_add_signed(self.offset)).unwrap(),
+				decode: None,
 				duration: None,
 				payload: audio_payload(index),
 				keyframe: index.is_multiple_of(AUDIO_GROUP),
@@ -481,7 +483,7 @@ impl Live {
 
 /// Write one video frame to `group`.
 fn write_video(group: &mut moq_net::group::Producer, frame: Frame) {
-	HangContainer::Legacy(crate::container::Kind::Video)
+	HangContainer::legacy(crate::container::Kind::Video)
 		.write(group, &[frame])
 		.unwrap();
 }
@@ -986,7 +988,7 @@ async fn an_unmarked_step_while_acquiring_keeps_the_export_rendering() {
 
 // A publisher that dies leaves the last video frames it sent held for their DTS, and nothing
 // settles them until frames come again. Where the receiver is not told the source changed (a
-// replacement on a protocol under another instance, or the other half of a 1+1 pair), those come on the
+// replacement on a protocol under another identity, or the other half of a 1+1 pair), those come on the
 // same timeline after the silence. In the field the held frames then went into a schedule that had
 // already gone past them, and the export ended on a missed decode deadline.
 
@@ -1101,7 +1103,7 @@ async fn a_successor_settles_held_video_across_a_skip_or_restart() {
 				// A microsecond before the keyframe that resumes: group starts strictly increase.
 				let at = live.tick * VIDEO_US - 1;
 				let mut marker = live.video.append_group(Timestamp::from_micros(at).unwrap()).unwrap();
-				HangContainer::Legacy(crate::container::Kind::Video)
+				HangContainer::legacy(crate::container::Kind::Video)
 					.write(&mut marker, &[crate::container::test_util::raw_frame(at, b"", true)])
 					.unwrap();
 				marker.finish().unwrap();
@@ -1440,11 +1442,15 @@ async fn two_legs_pad_the_same_slots_at_a_fractional_rate() {
 /// Whatever follows the source's clock has to follow it identically on both legs, though they
 /// joined at different points on it.
 #[tokio::test(start_paused = true)]
-async fn two_legs_render_a_drifting_source_the_same_way() {
-	for scale in [0.9996, 1.0004] {
-		let (a, b, from) = pair(scale, 0, 180_000_000 / VIDEO_US, |_| false).await;
-		assert_same_packets(&a, &b, from);
-	}
+async fn two_legs_render_a_slow_drifting_source_the_same_way() {
+	let (a, b, from) = pair(0.9996, 0, 180_000_000 / VIDEO_US, |_| false).await;
+	assert_same_packets(&a, &b, from);
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_legs_render_a_fast_drifting_source_the_same_way() {
+	let (a, b, from) = pair(1.0004, 0, 180_000_000 / VIDEO_US, |_| false).await;
+	assert_same_packets(&a, &b, from);
 }
 
 // A receiver locks its decoder's clock to the PCR, so the output's system clock is held to

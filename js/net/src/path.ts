@@ -5,10 +5,11 @@
  * preventing issues like "foo" matching "foobar".
  *
  * A path is a run of non-empty segments separated by `/`, so it has exactly one spelling:
- * {@link from} throws on a leading, trailing, or doubled slash rather than collapsing it.
+ * {@link from} throws on a leading, trailing, or doubled slash rather than collapsing it, and on
+ * a lone surrogate, which has no UTF-8 bytes of its own.
  * A `\` escapes the `\` or `/` after it, which is how a moq-transport namespace field holding
  * either one is spelled, and any other `\` is refused. An escaped `/` never splits a segment:
- * `a\/b` is one segment, a prefix never ends inside it, and a pattern's `*` matches all of it.
+ * `a\/b` is one segment, and a prefix never ends inside it.
  * {@link parts} is the one walk every segment reading goes through. Until the previous release
  * is gone, an escaped `/` still counts against {@link MAX_PARTS}, and one beside a bare `/` or at
  * the end is refused, since that release splits at every `/`.
@@ -17,8 +18,7 @@
  * broadcast and the prefix a route or announcement covers, so a broadcast's own path is
  * the prefix it announces. See {@link Relative} for `..`-style references.
  *
- * {@link Pattern} and {@link Patterns} are re-exported from `@moq/pattern`, the owner of
- * the v1 grammar and algebra.
+ * {@link Prefix} and {@link Prefixes} name grants and scopes: each prefix covers its whole subtree.
  *
  * @example
  * ```typescript
@@ -40,7 +40,7 @@
  * @module
  */
 
-import { parts as split } from "@moq/pattern";
+import { parts as split } from "./prefix.ts";
 
 /** A broadcast path: non-empty segments separated by `/`, or the empty root. */
 export type Valid = string & { __brand: "Name" };
@@ -79,8 +79,8 @@ const utf8 = new TextEncoder();
 /**
  * Build a path by joining components with "/", where an empty component is the root.
  *
- * Throws when a component has a leading, trailing, or doubled `/`, or a `\` before anything
- * but `\` or `/`.
+ * Throws when a component has a leading, trailing, or doubled `/`, a `\` before anything
+ * but `\` or `/`, or a lone surrogate.
  */
 export function from(...paths: string[]): Valid {
 	for (const path of paths) {
@@ -92,6 +92,8 @@ export function from(...paths: string[]): Valid {
 
 // Why `path` is not the one spelling of a path, or undefined when it is.
 function spelling(path: string): string | undefined {
+	// UTF-8 cannot carry a lone surrogate: the encoder writes U+FFFD, another path's bytes.
+	if (!path.isWellFormed()) return "path contains a lone surrogate";
 	if (!path.includes("\\")) {
 		// Without a `\`, every `/` separates.
 		return path.startsWith("/") || path.endsWith("/") || path.includes("//")
@@ -416,14 +418,5 @@ export function relative(target: Valid, base: Valid): Relative | undefined {
 	return (rel.length === 0 ? "." : rel.join("/")) as Relative;
 }
 
-/** Path patterns, and a segment's escaping, owned by `@moq/pattern`. */
-export {
-	compareSpecificity,
-	escape,
-	InvalidPattern,
-	Pattern,
-	Patterns,
-	type Segment,
-	type Specificity,
-	unescape,
-} from "@moq/pattern";
+/** Grant prefixes and a segment's escaping. */
+export { escape, InvalidPrefix, Prefix, Prefixes, unescape } from "./prefix.ts";

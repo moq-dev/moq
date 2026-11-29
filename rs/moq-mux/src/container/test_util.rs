@@ -34,12 +34,18 @@ impl Live {
 			)
 			.unwrap();
 		insert(&mut catalog, track.name().to_string());
-		let kind = if catalog.modify().unwrap().video.renditions.contains_key(track.name()) {
+		let kind = if catalog
+			.modify(catalog.next_timestamp())
+			.unwrap()
+			.video
+			.renditions
+			.contains_key(track.name())
+		{
 			crate::container::Kind::Video
 		} else {
 			crate::container::Kind::Audio
 		};
-		let format = crate::catalog::hang::Container::Legacy(kind);
+		let format = crate::catalog::hang::Container::legacy(kind);
 		Self {
 			track: crate::container::Producer::new(track, format),
 			catalog,
@@ -63,7 +69,7 @@ impl Live {
 		insert(&mut self.catalog, track.name().to_string());
 		crate::container::Producer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		)
 	}
 
@@ -72,7 +78,7 @@ impl Live {
 		Self::new(".avc3", Self::insert_avc3)
 	}
 
-	fn insert_avc3(catalog: &mut crate::catalog::Producer, name: String) {
+	pub(crate) fn insert_avc3(catalog: &mut crate::catalog::Producer, name: String) {
 		let mut config = VideoConfig::new(H264 {
 			profile: 0x42,
 			constraints: 0xc0,
@@ -83,14 +89,24 @@ impl Live {
 		config.coded_height = Some(240);
 		config.framerate = Some(30.0);
 		config.container = Container::Legacy;
-		catalog.modify().unwrap().video.renditions.insert(name, config);
+		catalog
+			.modify(catalog.next_timestamp())
+			.unwrap()
+			.video
+			.renditions
+			.insert(name, config);
 	}
 
 	/// One Legacy audio rendition.
 	pub(crate) fn audio(mut config: AudioConfig) -> Self {
 		config.container = Container::Legacy;
 		Self::new(".audio", |catalog, name| {
-			catalog.modify().unwrap().audio.renditions.insert(name, config);
+			catalog
+				.modify(catalog.next_timestamp())
+				.unwrap()
+				.audio
+				.renditions
+				.insert(name, config);
 		})
 	}
 
@@ -176,7 +192,7 @@ impl Moving {
 		let track = |broadcast: &mut moq_net::broadcast::Producer, name: &str| {
 			let info = hang::container::track_info(hang::catalog::PRIORITY.video);
 			let track = broadcast.create_track(name, info).unwrap();
-			let wire = crate::catalog::hang::Container::Legacy(crate::container::Kind::Video);
+			let wire = crate::catalog::hang::Container::legacy(crate::container::Kind::Video);
 			crate::container::Producer::new(track, wire)
 		};
 		let mut moving = Self {
@@ -203,7 +219,7 @@ impl Moving {
 	/// Point the rendition at `track` in `broadcast` (`live` when `None`), described by `sps`.
 	pub(crate) fn point(&mut self, track: &str, broadcast: Option<&str>, sps: &'static [u8]) {
 		let config = Self::config(track, broadcast, sps);
-		let mut catalog = self.catalog.modify().unwrap();
+		let mut catalog = self.catalog.modify(self.catalog.next_timestamp()).unwrap();
 		catalog.video.renditions.insert(Self::RENDITION.to_string(), config);
 	}
 
@@ -237,6 +253,7 @@ pub(crate) fn marked_frame(index: u64, mark: u8) -> crate::container::Frame {
 	payload.extend_from_slice(&nal);
 	crate::container::Frame {
 		timestamp: Timestamp::from_micros(index * 1_000_000 / 30).unwrap(),
+		decode: None,
 		payload: payload.freeze(),
 		keyframe,
 		duration: None,
@@ -269,6 +286,7 @@ pub(crate) fn video_frame(timestamp_us: u64, keyframe: bool) -> crate::container
 	}
 	crate::container::Frame {
 		timestamp: Timestamp::from_micros(timestamp_us).unwrap(),
+		decode: None,
 		payload: payload.freeze(),
 		keyframe,
 		duration: None,
@@ -279,6 +297,7 @@ pub(crate) fn video_frame(timestamp_us: u64, keyframe: bool) -> crate::container
 pub(crate) fn raw_frame(timestamp_us: u64, payload: &'static [u8], keyframe: bool) -> crate::container::Frame {
 	crate::container::Frame {
 		timestamp: Timestamp::from_micros(timestamp_us).unwrap(),
+		decode: None,
 		payload: Bytes::from_static(payload),
 		keyframe,
 		duration: None,
@@ -303,8 +322,12 @@ pub(crate) async fn published<E>(
 
 	let mut out = std::collections::BTreeMap::new();
 	for (name, container) in containers {
-		let replay = moq_net::track::Subscription::default()
-			.with_delay(moq_net::track::Delay::default().with_max(std::time::Duration::from_secs(3600)));
+		let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(std::time::Duration::from_secs(3600)),
+				max: Some(std::time::Duration::from_secs(3600)),
+			},
+		)]);
 		let track = consumer.track(&name).unwrap().subscribe(replay).await.unwrap();
 		let mut reader = crate::container::Consumer::new(track, container);
 		let mut timestamps = Vec::new();
@@ -336,7 +359,7 @@ impl Clocks {
 		let mut clocks = Vec::new();
 		while let std::task::Poll::Ready(catalog) = self.0.poll_next(&waiter) {
 			let Some(catalog) = catalog.unwrap() else { break };
-			clocks.push(catalog.sync.clock);
+			clocks.push(catalog.value.sync.clock);
 		}
 		clocks
 	}
@@ -365,9 +388,11 @@ pub(crate) fn common_offset(
 	offset.expect("frames were published")
 }
 
-/// An origin at `hop`, its driver spawned.
-pub(crate) fn origin(hop: u64) -> moq_net::origin::Producer {
-	let config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+/// An origin, its driver spawned. It may be a middle hop, so it forwards what
+/// it learned as well as its own.
+pub(crate) fn origin() -> moq_net::origin::Producer {
+	let mut config = moq_net::origin::Config::default();
+	config.proxy = true;
 	let (producer, driver) = moq_net::origin::Producer::new(config);
 	tokio::spawn(moq_net::time::run(driver));
 	producer
@@ -404,10 +429,9 @@ impl Link {
 			gate: gate.clone(),
 			answers: true,
 		};
-		// `from` may be a middle hop, so it forwards what it learned as well as its own.
 		let client = moq_net::Client::new()
 			.with_versions(version.into())
-			.with_publisher(from.clone().with_proxy(true).consume());
+			.with_publisher(from.consume());
 		let server = moq_net::Server::new()
 			.with_versions(version.into())
 			.with_subscriber(to.clone());
@@ -459,7 +483,7 @@ impl Link {
 			.with_subscriber(to.clone());
 		let server = moq_net::Server::new()
 			.with_versions(version.into())
-			.with_publisher(from.clone().with_proxy(true).consume());
+			.with_publisher(from.consume());
 		let sessions = tokio::join!(
 			async {
 				let (session, driver) = client
@@ -589,4 +613,32 @@ impl moq_net::transport::poll::Session for Gated {
 	fn metrics(&self) -> impl moq_net::transport::Metrics {
 		self.inner.metrics()
 	}
+}
+
+/// Records whether it was woken since last asked.
+#[derive(Default)]
+pub(crate) struct Woken(std::sync::atomic::AtomicBool);
+
+impl Woken {
+	pub(crate) fn take(&self) -> bool {
+		self.0.swap(false, std::sync::atomic::Ordering::SeqCst)
+	}
+}
+
+impl std::task::Wake for Woken {
+	fn wake(self: std::sync::Arc<Self>) {
+		self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+	}
+}
+
+/// A live join with no lag limit, so it takes each group still within `max` of the live edge:
+/// what a subscription-wide max age asked before moq-lite-07. Test groups often start at their
+/// sequence, not their time, so a join placed by time alone would land on the newest. Oldest
+/// first, as the tests read them back.
+pub(crate) fn within(max: std::time::Duration) -> moq_net::track::Subscription {
+	moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(moq_net::track::Start::Live {
+		min: None,
+		max: Some(max),
+	})
+	.with_order(moq_net::track::Order::Ascending)])
 }

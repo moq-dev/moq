@@ -11,8 +11,7 @@ relay serves video, audio, and data alike.
 
 Its transport and HTTP cryptography uses [rind](https://github.com/kixel-ai/rind):
 every x86\_64 CPU, aarch64 with NEON (including Raspberry Pi 4, CM4, and
-Zero 2 W without crypto extensions), and armv7 are supported. An unsupported
-CPU fails startup with an error naming the missing feature.
+Zero 2 W without crypto extensions), and armv7 are supported.
 
 ## Features
 
@@ -46,7 +45,7 @@ tls.generate = ["localhost"]
 listen = "[::]:4443"   # serves the certificate fingerprint for local browsers
 
 [auth]
-public = "**"          # anonymous access to everything; development only
+public = ""           # anonymous access to everything; development only
 ```
 
 Every option is also a `--flag` or `MOQ_*` environment variable, and

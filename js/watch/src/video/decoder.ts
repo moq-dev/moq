@@ -52,6 +52,11 @@ type Finish = "read" | "played";
 export type DecoderInput = {
 	/** Whether to download the video track. Defaults to true; the parent may wire it from the renderer's output. */
 	enabled: Getter<boolean>;
+	/**
+	 * Delivery priority of the video track against the connection's other subscriptions, in
+	 * `-128..=127` with higher sent first. Defaults to `Catalog.PRIORITY.video`.
+	 */
+	priority: Getter<number>;
 };
 
 /** Constructor properties for {@link Decoder}. */
@@ -162,9 +167,12 @@ export class Decoder {
 	#selection = new Signal<Selection>({ kind: "none" });
 	// The active track's arrival estimate from its container consumer.
 	#spread = new Signal<Duration | undefined>(undefined);
-	// The path of the media the last rendition read, and its instance. Every handle to one instance
-	// shares `closed`, so it identifies the instance where the handle itself does not.
-	#instance?: { path: Moq.Path.Valid; closed: unknown };
+	// The path of the media the last rendition read, and its identity. Every handle to one identity
+	// shares `closed`, so it identifies the identity where the handle itself does not.
+	#stream?: { path: Moq.Path.Valid; closed: unknown };
+	// The consumer the last released rendition read, and its path, so a rendition resumed after a pause
+	// or a hidden tab continues its arrival estimate: the viewer's stop says nothing about the path.
+	#retired?: { path: Moq.Path.Valid; consumer: Container.Consumer };
 	readonly #identity: Computed<PlaybackIdentity | undefined>;
 
 	#signals = new Effect();
@@ -183,6 +191,7 @@ export class Decoder {
 	constructor(props: DecoderProps) {
 		this.in = {
 			enabled: getter(props?.enabled ?? true),
+			priority: getter(props?.priority ?? Catalog.PRIORITY.video),
 		};
 
 		this.source = props.source;
@@ -265,17 +274,17 @@ export class Decoder {
 		const enabled = effect.get(this.in.enabled);
 		const broadcast = effect.get(this.source.in.broadcast);
 		const track = effect.get(this.source.out.track);
-		const identity = effect.get(this.#identity);
+		const playback = effect.get(this.#identity);
 		const selection = this.#selection.peek();
 
 		// Honor a per-rendition `broadcast` override: subscribe on the resolved source
 		// broadcast instead of the catalog's own broadcast. A disabled decoder resolves it only to
 		// tell whether a failure's source is still selected.
 		const active: Moq.Broadcast.Consumer | undefined =
-			broadcast && track && identity && (enabled || selection.kind === "failed")
-				? broadcast.relativeBroadcast(effect, identity.broadcast, identity.instance)
+			broadcast && track && playback && (enabled || selection.kind === "failed")
+				? broadcast.relativeBroadcast(effect, playback.broadcast)
 				: undefined;
-		const key = identity && JSON.stringify(identity);
+		const key = playback && JSON.stringify(playback);
 
 		// A failure belongs to its source: selecting another clears it, even while disabled. Without a
 		// latched failure, any error shown is an outgoing rendition's, which a selection change clears.
@@ -293,7 +302,7 @@ export class Decoder {
 			if (this.#selection.peek().kind === "selected") this.#selection.set({ kind: "none" });
 		};
 
-		if (!enabled || !broadcast || !track || !identity) {
+		if (!enabled || !broadcast || !track || !playback) {
 			deselect();
 			// Close the active track when disabled (e.g. paused or not visible).
 			// The pending cleanup won't do this because it was already promoted to #active.
@@ -323,31 +332,34 @@ export class Decoder {
 		if (this.#selection.peek().kind === "failed") return;
 
 		// A republish of the media this rendition reads (the catalog's own broadcast, or the one a
-		// `broadcast` override names) is another instance, whose timeline starts over. Waiting for
+		// `broadcast` override names) is another identity, whose timeline starts over. Waiting for
 		// it to catch up to the old picture would freeze video until it passed the old timestamps,
-		// so switch at once and re-anchor the clock. A rendition switch within one instance, or a
+		// so switch at once and re-anchor the clock. A rendition switch within one identity, or a
 		// switch to another path, still waits.
-		const republished = this.#instance?.path === active.path && this.#instance.closed !== active.closed;
-		this.#instance = { path: active.path, closed: active.closed };
+		const republished = this.#stream?.path === active.path && this.#stream.closed !== active.closed;
+		this.#stream = { path: active.path, closed: active.closed };
 		if (republished) this.sync.reset();
 
-		// Only a rendition read from the same path continues the outgoing arrival estimate: another
-		// path's arrivals have nothing to do with what this one learned.
+		// Only a rendition read from the same path continues the outgoing arrival estimate, or the one
+		// released last when none is active: another path's arrivals have nothing to do with what this
+		// one learned.
 		const outgoing = this.#active.peek();
-		const predecessor = outgoing?.broadcast.path === active.path ? outgoing.consumer : undefined;
+		const previous = outgoing ? { path: outgoing.broadcast.path, consumer: outgoing.consumer } : this.#retired;
+		const predecessor = previous?.path === active.path ? previous.consumer : undefined;
 
 		const rendition = new Rendition({
 			sync: this.sync,
 			clock: this.#clock,
 			broadcast: active,
 			track,
-			name: Catalog.track(track, identity),
-			config: identity.decoder,
+			name: Catalog.track(track, playback),
+			config: playback.decoder,
 			identity: key,
 			stats: this.#out.stats,
 			tally: this.#tally,
 			key: { path: broadcast.in.name.peek(), id: track },
 			catalog: broadcast.out.catalog,
+			priority: this.in.priority,
 			predecessor,
 		});
 		this.#selection.set({ kind: "selected", rendition });
@@ -405,7 +417,10 @@ export class Decoder {
 			return;
 		}
 
-		effect.cleanup(() => active.close());
+		effect.cleanup(() => {
+			if (active.consumer) this.#retired = { path: active.broadcast.path, consumer: active.consumer };
+			active.close();
+		});
 
 		effect.run((inner) => {
 			const error = inner.get(active.error);
@@ -570,6 +585,8 @@ interface RenditionProps {
 	// The rendition's feedback counters, under `key`: its ID in the catalog it was selected from.
 	tally: Tally;
 	key: Key;
+	// The subscription's priority.
+	priority: Getter<number>;
 }
 
 /** One rendition's playback through one WebCodecs decoder. */
@@ -591,7 +608,8 @@ class Rendition {
 
 	// The playout delay is where a cold join starts, and the shared max delay how late it may fall.
 	// Its subscription and its consumer take the same delay.
-	#delay: Getter<Moq.Track.Delay>;
+	#delay: Getter<Container.Delay>;
+	#priority: Getter<number>;
 
 	// Network jitter + decode buffer.
 	buffered = new Signal<Container.BufferedRanges>([]);
@@ -649,6 +667,7 @@ class Rendition {
 		this.tally = props.tally;
 		this.key = props.key;
 		this.#delay = new Derived([this.sync.out.delay, this.sync.out.maxDelay], (min, max) => ({ min, max }));
+		this.#priority = props.priority;
 		this.#predecessor = props.predecessor;
 
 		this.#signals.run(this.#run.bind(this));
@@ -684,8 +703,6 @@ class Rendition {
 			format,
 			delay: this.#delay,
 			predecessor: this.consumer ?? this.#predecessor,
-			// The one decoder drives the clock, so it skips a hole once the clock passed it.
-			playhead: this.sync,
 		});
 		effect.cleanup(() => consumer.close());
 		this.consumer = consumer;
@@ -701,7 +718,7 @@ class Rendition {
 		const sub = subscribeMedia(effect, {
 			broadcast: this.broadcast,
 			track: this.name,
-			priority: Catalog.PRIORITY.video,
+			priority: this.#priority,
 			delay: this.#delay,
 		});
 		if (!sub) return;
@@ -791,7 +808,11 @@ class Rendition {
 		const format =
 			this.config.container.kind === "loc"
 				? new Container.Loc.Format("video")
-				: new Container.Legacy.Format(this.config);
+				: this.config.container.kind === "raw"
+					? new Container.Raw.Format(this.config)
+					: this.config.container.kind === "cts"
+						? new Container.Cts.Format(this.config)
+						: new Container.Legacy.Format(this.config);
 		const consumer = this.#consume(effect, sub, format);
 
 		// Combine network jitter buffer with decode buffer
@@ -830,7 +851,7 @@ class Rendition {
 				const { frame } = next;
 
 				// An older keyframe would replace the codec references needed by live deltas. Group
-				// sequences only grow within a subscription, so neither a hole nor an endpoint
+				// starts only grow within a subscription, so neither a hole nor an endpoint
 				// resets this guard. Rejected payloads still count as received bytes.
 				const stale = latest !== undefined && next.group < latest;
 				const accepted = !stale && recovery.accept(frame);
@@ -908,7 +929,7 @@ class Rendition {
 				const { frame } = next;
 
 				// An older keyframe would replace the codec references needed by live deltas. Group
-				// sequences only grow within a subscription, so neither a hole nor an endpoint
+				// starts only grow within a subscription, so neither a hole nor an endpoint
 				// resets this guard. Rejected payloads still count as received bytes.
 				const stale = latest !== undefined && next.group < latest;
 				const accepted = !stale && recovery.accept(frame);

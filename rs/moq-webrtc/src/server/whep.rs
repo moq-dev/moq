@@ -93,7 +93,7 @@ async fn accept_offer(
 	headers: &HeaderMap,
 	body: Bytes,
 ) -> Result<Response> {
-	if !is_sdp(headers) {
+	if !crate::server::is_sdp(headers) {
 		return Err(Error::InvalidSdp("expected Content-Type: application/sdp".into()));
 	}
 	let offer = std::str::from_utf8(&body).map_err(|err| Error::InvalidSdp(err.to_string()))?;
@@ -173,7 +173,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// fulfil; set the mux's known ICE credentials on the same config.
 	let mux = server.mux();
 	let (creds, inbound, registration) = mux.register();
-	let mut rtc = session::rtc_config_with_codecs(&codecs)?
+	let mut rtc = session::rtc_config_with_codecs(&codecs)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
 	for addr in mux.candidates() {
@@ -203,15 +203,6 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 			role: "whep server",
 		},
 	})
-}
-
-#[cfg(feature = "server")]
-fn is_sdp(headers: &HeaderMap) -> bool {
-	headers
-		.get(header::CONTENT_TYPE)
-		.and_then(|v| v.to_str().ok())
-		.map(|v| v.eq_ignore_ascii_case("application/sdp"))
-		.unwrap_or(false)
 }
 
 /// Resolve `path` on the subscribe origin and wait for its first catalog.

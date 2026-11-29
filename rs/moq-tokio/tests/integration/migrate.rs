@@ -124,8 +124,12 @@ fn view(origin: &moq_net::origin::Producer, name: &str) -> tokio::sync::mpsc::Un
 			.expect("the broadcast resolves")
 			.unwrap();
 		// A budget, so a group the move delays is late rather than skipped.
-		let subscription = moq_net::track::Subscription::default()
-			.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(5)));
+		let subscription = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(Duration::from_secs(5)),
+				max: Some(Duration::from_secs(5)),
+			},
+		)]);
 		let mut track = broadcast
 			.track("video")
 			.expect("track")
@@ -189,7 +193,7 @@ async fn a_migrated_session_closes_once_nothing_flows() {
 		.expect("the client never connected")
 		.expect("the relay stopped");
 
-	// Each broadcast mints an instance the migration carries across sessions.
+	// Each broadcast mints an identity the migration carries across sessions.
 	publish(&local, "up");
 	publish(&origin, "down");
 	let mut upstream = view(&origin, "up");
@@ -214,7 +218,7 @@ async fn a_migrated_session_closes_once_nothing_flows() {
 	assert!(sessions.try_recv().is_err(), "the client dialed past its replacement");
 }
 
-/// Without an epoch, as with default clients, a subscription stays on the instance it
+/// Without an epoch, as with default clients, a subscription stays on the identity it
 /// started on, so the old session keeps serving it after the replacement is up. It closes
 /// once the application lets that subscription go, not at the handover cap.
 #[tokio::test]
@@ -260,7 +264,7 @@ async fn a_predecessor_serves_until_its_last_subscription_leaves() {
 async fn a_replacement_does_not_check_what_its_predecessor_learned() {
 	let versions = vec![LITE_07.parse().unwrap()];
 	let origin = moq_tokio::origin::spawn();
-	let only: moq_net::Patterns = [moq_net::Pattern::subtree("up").unwrap()].into_iter().collect();
+	let only = moq_net::Prefixes::from(moq_net::Prefix::try_from("up").unwrap());
 	let ingress = origin.scope("", &only).expect("scope");
 	let (port, mut sessions) = relay_into(&origin, ingress, versions.clone()).await;
 	let local = moq_tokio::origin::spawn();

@@ -5,13 +5,13 @@ use std::pin::Pin;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{Sink, Stream};
 use kio::clock::{Interval, MissedTickBehavior, Sleep};
 use tokio_tungstenite::tungstenite;
 
-use super::Transport;
-use crate::ws::KeepAlive;
+use super::{READ_BUFFER, Transport};
+use crate::ws::Ping;
 use crate::{Config, Error, MAX_FRAME_SIZE};
 
 type Message = tungstenite::Message;
@@ -26,10 +26,10 @@ impl<T> WsStream for T where
 {
 }
 
-/// A WebSocket carrying a session, with its keep-alive.
+/// A WebSocket carrying a session, with its [`Ping`].
 pub struct WsTransport<T> {
 	ws: T,
-	keep_alive: Option<KeepAlive>,
+	ping_config: Option<Ping>,
 	/// Sends a Ping on each tick, once bound.
 	ping: Option<Interval>,
 	/// A Ping is due but the socket had no room for it yet.
@@ -38,6 +38,8 @@ pub struct WsTransport<T> {
 	deadline: Option<(Sleep, Duration)>,
 	/// The largest message the session accepts.
 	recv_limit: usize,
+	/// Where received records are copied, so each pins no more than the session counts.
+	read: BytesMut,
 	socket_stats: Option<crate::SharedSocketStats>,
 	address: moq_net::transport::Address,
 }
@@ -46,26 +48,27 @@ impl<T: WsStream> WsTransport<T> {
 	pub(crate) fn new(ws: T, address: moq_net::transport::Address) -> Self {
 		Self {
 			ws,
-			keep_alive: None,
+			ping_config: None,
 			ping: None,
 			ping_due: false,
 			deadline: None,
 			recv_limit: MAX_FRAME_SIZE,
+			read: BytesMut::new(),
 			socket_stats: None,
 			address,
 		}
 	}
 
-	/// Refuses a keep-alive that would close a healthy idle peer: a zero interval, or a
+	/// Refuses a [`Ping`] that would close a healthy idle peer: a zero interval, or a
 	/// timeout no longer than the interval, which expires before the first Pong.
-	pub(crate) fn with_keep_alive(mut self, keep_alive: KeepAlive) -> Result<Self, Error> {
-		if keep_alive.interval.is_zero() {
-			return Err(Error::InvalidConfig("zero keep-alive interval"));
+	pub(crate) fn with_ping(mut self, ping: Ping) -> Result<Self, Error> {
+		if ping.interval.is_zero() {
+			return Err(Error::InvalidConfig("zero ping interval"));
 		}
-		if keep_alive.timeout <= keep_alive.interval {
-			return Err(Error::InvalidConfig("keep-alive timeout not above its interval"));
+		if ping.timeout <= ping.interval {
+			return Err(Error::InvalidConfig("ping timeout not above its interval"));
 		}
-		self.keep_alive = Some(keep_alive);
+		self.ping_config = Some(ping);
 		Ok(self)
 	}
 
@@ -74,23 +77,29 @@ impl<T: WsStream> WsTransport<T> {
 		self
 	}
 
-	/// Queue a keep-alive Ping once one is due and the socket has room; the driver's next flush
-	/// sends it.
-	fn poll_ping(&mut self, waiter: &kio::Waiter) -> Result<(), Error> {
+	/// Copy a received message into a read buffer of our own, as [`Stream`](super::Stream)
+	/// reads into one.
+	///
+	/// tungstenite slices messages out of its own read buffer, which its growth policy can
+	/// leave several times larger than the session counts a record as pinning.
+	fn record(&mut self, data: &[u8]) -> Bytes {
+		// Reuse the buffer in place once no record still points into it.
+		if self.read.capacity() < data.len() && !self.read.try_reclaim(data.len()) {
+			self.read = BytesMut::with_capacity(READ_BUFFER.max(data.len()));
+		}
+		self.read.extend_from_slice(data);
+		self.read.split().freeze()
+	}
+
+	/// Note a Ping that came due; the driver's next flush sends it.
+	fn poll_ping(&mut self, waiter: &kio::Waiter) {
 		let Some(ping) = &mut self.ping else {
-			return Ok(());
+			return;
 		};
 		let mut cx = waiter.context();
 		while ping.poll_tick(&mut cx).is_ready() {
 			self.ping_due = true;
 		}
-		if self.ping_due && Pin::new(&mut self.ws).poll_ready(&mut cx).is_ready() {
-			Pin::new(&mut self.ws)
-				.start_send(Message::Ping(Bytes::new()))
-				.map_err(|_| Error::Closed)?;
-			self.ping_due = false;
-		}
-		Ok(())
 	}
 }
 
@@ -100,21 +109,18 @@ impl<T: WsStream> Transport for WsTransport<T> {
 			true => usize::try_from(config.max_record_size).unwrap_or(usize::MAX),
 			false => MAX_FRAME_SIZE,
 		};
-		if let Some(keep_alive) = self.keep_alive {
+		if let Some(config) = self.ping_config {
 			// The first tick is one interval out, so we don't ping on connect. A long pause
 			// sends one Ping, not a catch-up burst.
-			let mut ping = kio::clock::interval_at(
-				kio::clock::now().saturating_add(keep_alive.interval),
-				keep_alive.interval,
-			);
+			let mut ping = kio::clock::interval_at(kio::clock::now().saturating_add(config.interval), config.interval);
 			ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
 			self.ping = Some(ping);
-			self.deadline = Some((kio::clock::sleep(keep_alive.timeout), keep_alive.timeout));
+			self.deadline = Some((kio::clock::sleep(config.timeout), config.timeout));
 		}
 	}
 
 	fn poll_recv(&mut self, waiter: &kio::Waiter) -> Poll<Result<Bytes, Error>> {
-		self.poll_ping(waiter)?;
+		self.poll_ping(waiter);
 
 		let mut cx = waiter.context();
 		// Prefer a message over the deadline: if both are ready, the peer is alive.
@@ -138,8 +144,13 @@ impl<T: WsStream> Transport for WsTransport<T> {
 				// The binding makes an empty message a no-op, unlike an empty record.
 				Message::Binary(data) if data.is_empty() => {}
 				Message::Binary(data) if data.len() > self.recv_limit => return Poll::Ready(Err(Error::FrameTooLarge)),
-				Message::Binary(data) => return Poll::Ready(Ok(data)),
-				Message::Close(_) => return Poll::Ready(Err(Error::Closed)),
+				Message::Binary(data) => return Poll::Ready(Ok(self.record(&data))),
+				// tungstenite queued the Close reply and refuses any other write now, so a due
+				// Ping would fail the flush that sends the reply.
+				Message::Close(_) => {
+					self.ping_due = false;
+					return Poll::Ready(Err(Error::Closed));
+				}
 				// QMux rides binary messages only; text means the peer speaks something else.
 				Message::Text(_) => return Poll::Ready(Err(Error::ProtocolViolation)),
 				// tungstenite queues a Pong reply when it reads a Ping; the next flush sends it.
@@ -149,7 +160,7 @@ impl<T: WsStream> Transport for WsTransport<T> {
 
 		if let Some((sleep, _)) = &mut self.deadline {
 			ready!(Pin::new(sleep).poll(&mut cx));
-			tracing::debug!("websocket keep_alive timeout");
+			tracing::debug!("websocket ping timeout");
 			return Poll::Ready(Err(Error::Closed));
 		}
 		Poll::Pending
@@ -169,10 +180,18 @@ impl<T: WsStream> Transport for WsTransport<T> {
 			.map_err(|_| Error::Closed)
 	}
 
+	/// Queues a due Ping first. Waiting for its room here, on the driver's waiter,
+	/// matters: the socket keeps a single write waker, which the driver's own writes take.
 	fn poll_flush(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		Pin::new(&mut self.ws)
-			.poll_flush(&mut waiter.context())
-			.map_err(|_| Error::Closed)
+		let mut cx = waiter.context();
+		if self.ping_due {
+			ready!(Pin::new(&mut self.ws).poll_ready(&mut cx)).map_err(|_| Error::Closed)?;
+			Pin::new(&mut self.ws)
+				.start_send(Message::Ping(Bytes::new()))
+				.map_err(|_| Error::Closed)?;
+			self.ping_due = false;
+		}
+		Pin::new(&mut self.ws).poll_flush(&mut cx).map_err(|_| Error::Closed)
 	}
 
 	fn poll_close(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {

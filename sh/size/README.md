@@ -16,7 +16,10 @@ release target, Linux `x86_64` and `aarch64` included, without rebuilding them. 
 retained run works locally too. Each release job's `Build` step durations are
 recorded and summarized but never compared, since hosted build time is noisy.
 The Go mirror's 100 MiB file limit is enforced by the Go FFI package step;
-the report tracks those staticlibs.
+the report tracks those staticlibs. Each target's moq-ffi shared library is also
+tracked deflated, as the jar, AAR and wheel store it, so one target's growth
+shows apart from the packages that bundle several; `just rs ffi-size [TARGET...]`
+reports the same numbers for a local build, before and after a change.
 
 Keys name the artifact (which carries the target) and the filename without its
 release version, so a version bump keeps the history comparable. Duplicate keys

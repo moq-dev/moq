@@ -24,7 +24,6 @@ missing required CPU feature before starting transport cryptography.
 | Crate | Does |
 | --- | --- |
 | [moq-net](/lib/rs/moq-net) | The pub/sub layer: sessions, origins, broadcasts, tracks, groups, frames. Transport-agnostic. |
-| [moq-pattern](https://docs.rs/moq-pattern) | Path patterns such as `room/**`. Re-exported by moq-net and moq-auth. |
 | [moq-tokio](https://docs.rs/moq-tokio) | Connects and listens over QUIC, WebTransport, WebSocket, TCP, or Unix sockets (Unix only), from config or CLI flags. |
 | [qmux](https://docs.rs/qmux) | QUIC streams, datagrams, and flow control over TCP, TLS, WebSocket, and Unix sockets (Unix only), on moq-quic's state machine. |
 | [moq-sock](https://docs.rs/moq-sock) | Socket binding and CPU pinning for thread-per-core listeners. |
@@ -68,7 +67,7 @@ while let Some(event) = announced.next().await {
     // Skip retractions. A path stays present across publisher restarts: hold
     // `consumer.follow(path, None)` to be handed each new run.
     let moq_net::announce::Event::Present(update) = event else { continue };
-    let broadcast = consumer.request(&update.prefix, Some(update.route.instance().clone())).await?;
+    let broadcast = consumer.request(&update.prefix, Some(update.route.identity().clone())).await?;
     let catalog = broadcast
         .track(hang::Catalog::DEFAULT_NAME)?
         .subscribe(hang::Catalog::default_subscription())

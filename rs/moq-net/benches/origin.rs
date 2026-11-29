@@ -29,7 +29,10 @@
 //! Readers draining a swapped track are swept over their count, the groups every
 //! route delivered, and the routes each reader still holds a copy of.
 //!
-//! A claim's answer, and its retraction moving the claim to a fresh instance, is swept
+//! A claim broader than its grant is filed at each of the grant's prefixes beneath it: one
+//! is filed and dropped, swept over those prefixes and the claims already filed at each.
+//!
+//! A claim's answer, and its retraction moving the claim to a fresh identity, is swept
 //! over the paths the claim already answered and the cursors watching it.
 //!
 //! Peer claims land through the `fuzz` module, as a session lands them.
@@ -50,7 +53,7 @@ use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use futures::FutureExt;
-use moq_net::{Instance, Pattern, Patterns, Timestamp, auth, broadcast, origin, track};
+use moq_net::{Identity, Prefix, Prefixes, Timestamp, auth, broadcast, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -134,6 +137,38 @@ fn bench_announce(c: &mut Criterion) {
 	group.finish();
 }
 
+/// A claim at `a` through a grant of `prefixes` prefixes beneath it, filed at each, then
+/// dropped, with one root cursor watching, beside `claims` claims already filed at each prefix.
+/// A cost that grows with the claims at a prefix, rather than with the places one is filed at,
+/// shows up as a slope over `claims`.
+fn bench_filing(c: &mut Criterion) {
+	let mut group = c.benchmark_group("origin/filing");
+	for prefixes in [1, 16, 256] {
+		group.throughput(Throughput::Elements(prefixes));
+		for claims in [1, 16, 256] {
+			let id = BenchmarkId::new(format!("{prefixes}prefixes"), format!("{claims}claims"));
+			group.bench_function(id, |b| {
+				let (producer, _driver) = origin::Producer::new(origin::Config::default());
+				let grant: Prefixes = (0..prefixes)
+					.map(|i| Prefix::try_from(format!("a/p{i}").as_str()).unwrap())
+					.collect();
+				let scoped = producer.scope("", &grant).unwrap();
+				let options = moq_net::origin::RouteOptions::default;
+				let _held: Vec<_> = (0..claims).map(|_| scoped.claim("a", options()).unwrap()).collect();
+				let mut cursor = producer.consume().routes();
+				while cursor.next().now_or_never().flatten().is_some() {}
+				b.iter(|| {
+					let claim = scoped.claim("a", options()).unwrap();
+					while cursor.next().now_or_never().flatten().is_some() {}
+					drop(claim);
+					while cursor.next().now_or_never().flatten().is_some() {}
+				});
+			});
+		}
+	}
+	group.finish();
+}
+
 /// Matched and overlap-only route churn, swept over table size and watching cursors,
 /// for listing cursors and covering ones.
 fn bench_announce_covering(c: &mut Criterion) {
@@ -150,17 +185,15 @@ fn bench_announce_covering(c: &mut Criterion) {
 								.unwrap()
 						})
 						.collect();
-					let consumer = producer
-						.consume()
-						.scope("", &Patterns::from("**/*.chat".parse::<Pattern>().unwrap()))
-						.unwrap();
+					let scope = Prefixes::from(Prefix::try_from("room/live.chat").unwrap());
+					let consumer = producer.consume().scope("", &scope).unwrap();
 					let consumer = if covering { consumer.covering() } else { consumer };
 					let mut cursors: Vec<_> = (0..readers).map(|_| consumer.routes()).collect();
 					for cursor in &mut cursors {
 						while cursor.next().now_or_never().flatten().is_some() {}
 					}
 					b.iter(|| {
-						for (name, delivered) in [("room/live.chat", true), ("room/mic.hang", covering)] {
+						for (name, delivered) in [("room/live.chat", true), ("room", covering)] {
 							let route = producer.claim(name, moq_net::origin::RouteOptions::default()).unwrap();
 							for cursor in &mut cursors {
 								assert_eq!(cursor.next().now_or_never().flatten().is_some(), delivered);
@@ -267,9 +300,9 @@ fn bench_withdraw(c: &mut Criterion) {
 fn bench_withdraw_wave(c: &mut Criterion) {
 	let mut group = c.benchmark_group("origin/withdraw_wave");
 	group.sample_size(10);
-	let instance: Instance = "01900000-0000-7000-8000-000000000001".parse().unwrap();
-	// One instance, so the winner moving between the peers is an update, which is held.
-	let route = |chain: &[u64]| moq_net::fuzz::route_info(chain.iter().copied(), 0, Some((instance.clone(), 0)));
+	let identity: Identity = "01900000-0000-7000-8000-000000000001".parse().unwrap();
+	// One identity, so the winner moving between the peers is an update, which is held.
+	let route = |chain: &[u64]| moq_net::fuzz::route_info(chain.iter().copied(), 0, Some((identity.clone(), 0)));
 	for broadcasts in [1_000, 10_000] {
 		for subscribers in [1, 20, 100] {
 			let id = BenchmarkId::from_parameter(format!("{broadcasts}b_{subscribers}s"));
@@ -400,7 +433,7 @@ fn bench_announce_mounted(c: &mut Criterion) {
 					producer
 						.mount(format!("p{project}/.svc"), ".svc/p0")
 						.unwrap()
-						.scope(format!("p{project}"), &Patterns::from(Pattern::all()))
+						.scope(format!("p{project}"), &Prefixes::all())
 						.unwrap()
 						.consume()
 						.with_hidden(true)
@@ -453,10 +486,8 @@ fn bench_announce_fleet(c: &mut Criterion) {
 				.collect();
 			let _cursors: Vec<_> = (0..peers)
 				.map(|peer| {
-					let patterns: Patterns = [Pattern::subtree(&format!(".stats/p{}", peer % projects)).unwrap()]
-						.into_iter()
-						.collect();
-					consumer.scope("", &patterns).unwrap().routes()
+					let prefixes = Prefixes::from(Prefix::try_from(format!(".stats/p{}", peer % projects)).unwrap());
+					consumer.scope("", &prefixes).unwrap().routes()
 				})
 				.collect();
 			b.iter(|| {
@@ -532,8 +563,9 @@ fn bench_announce_duplicate(c: &mut Criterion) {
 }
 
 /// Re-price a live mesh route with cursors watching different scopes.
-/// The challenger alternates between winning and losing, so selection must
-/// honor each cursor's scope rather than reuse one global winner.
+/// Each claim is broader than its grant, so it is filed at each granted prefix and
+/// contends there. The challenger alternates between winning and losing, so selection
+/// must honor each cursor's scope rather than reuse one global winner.
 fn bench_reprice_duplicate(c: &mut Criterion) {
 	let mut group = c.benchmark_group("origin/reprice_duplicate");
 	for incumbent_cost in [INCUMBENT_COST, MAX_COST - 1] {
@@ -548,7 +580,7 @@ fn bench_reprice_duplicate(c: &mut Criterion) {
 						let scoped = producer
 							.scope(
 								"",
-								&Patterns::from(Pattern::subtree(&format!("{PATH}/p{}", (peer - 1) % 2)).unwrap()),
+								&Prefixes::from(Prefix::try_from(format!("{PATH}/p{}", (peer - 1) % 2)).unwrap()),
 							)
 							.unwrap();
 						moq_net::fuzz::requests_route(
@@ -559,9 +591,18 @@ fn bench_reprice_duplicate(c: &mut Criterion) {
 						.unwrap()
 					})
 					.collect();
+				// Through both grants, so the challenger is filed beside the incumbents at each.
+				let both = producer
+					.scope(
+						"",
+						&(0..2)
+							.map(|i| Prefix::try_from(format!("{PATH}/p{i}")).unwrap())
+							.collect::<Prefixes>(),
+					)
+					.unwrap();
 				let challenger = duplicates as u64 + 1;
 				let route = moq_net::fuzz::requests_route(
-					&producer,
+					&both,
 					moq_net::Path::new(PATH).unwrap(),
 					peer_route(challenger, incumbent_cost + 1),
 				)
@@ -572,7 +613,7 @@ fn bench_reprice_duplicate(c: &mut Criterion) {
 							.consume()
 							.scope(
 								"",
-								&Patterns::from(Pattern::subtree(&format!("{PATH}/p{}", peer % 2)).unwrap()),
+								&Prefixes::from(Prefix::try_from(format!("{PATH}/p{}", peer % 2)).unwrap()),
 							)
 							.unwrap()
 							.with_hidden(true)
@@ -587,11 +628,12 @@ fn bench_reprice_duplicate(c: &mut Criterion) {
 					for cost in [incumbent_cost - 1, incumbent_cost + 1] {
 						moq_net::fuzz::update_route(&route, peer_route(challenger, cost)).unwrap();
 						for cursor in &mut cursors {
-							// The winner switches between unnamed routes, which is another instance.
+							// The winner switches between unnamed routes, which is another identity.
 							let event = cursor.next().now_or_never().flatten().expect("winner changed");
 							let moq_net::origin::RouteEvent {
 								kind: moq_net::origin::RouteKind::Restart,
 								announce: update,
+								..
 							} = event
 							else {
 								panic!("expected a restart: got {event:?}");
@@ -622,12 +664,12 @@ const MAX_COST: u64 = (1 << 62) - 1;
 
 /// A route as `peer` would have announced it: one hop, at `cost`.
 fn peer_route(peer: u64, cost: u64) -> origin::RouteInfo {
-	peer_instance(peer, cost, None)
+	peer_identity(peer, cost, None)
 }
 
-/// [`peer_route`], serving `instance` when it names one.
-fn peer_instance(peer: u64, cost: u64, instance: Option<Instance>) -> origin::RouteInfo {
-	moq_net::fuzz::route_info([peer], cost, instance.map(|instance| (instance, 0)))
+/// [`peer_route`], serving `identity` when it names one.
+fn peer_identity(peer: u64, cost: u64, identity: Option<Identity>) -> origin::RouteInfo {
+	moq_net::fuzz::route_info([peer], cost, identity.map(|identity| (identity, 0)))
 }
 
 /// An announcement of an unrelated prefix with `fronts` remote fronts parked on
@@ -678,7 +720,7 @@ fn answer(claim: &origin::Claim, path: &str) -> origin::Route {
 }
 
 /// A claim's answer delivered to every cursor as a start, then retracted, which moves the
-/// claim to a fresh instance. Swept over the paths the claim already answered and the
+/// claim to a fresh identity. Swept over the paths the claim already answered and the
 /// cursors watching it, so finding the lending claim by walking the table rather than the
 /// path's covering routes shows up as a slope.
 fn bench_lend(c: &mut Criterion) {
@@ -975,7 +1017,7 @@ fn pool_route(hop: u64) -> origin::RouteInfo {
 	peer_route(hop, 3)
 }
 
-/// Re-requesting fronts an instance change left stale, swept over the cache around them and the
+/// Re-requesting fronts an identity change left stale, swept over the cache around them and the
 /// number restarted. Setup, route updates, and teardown stay outside the measurement.
 fn bench_restart_fronts(c: &mut Criterion) {
 	let mut group = c.benchmark_group("origin/restart_fronts");
@@ -988,7 +1030,7 @@ fn bench_restart_fronts(c: &mut Criterion) {
 						let pool = pool(1, fronts, 0);
 						moq_net::fuzz::update_route(
 							&pool._members[0],
-							peer_instance(POOL_HOP, 3, Some(Instance::random())),
+							peer_identity(POOL_HOP, 3, Some(Identity::random())),
 						)
 						.unwrap();
 						let paths: Vec<_> = (0..restarting).map(|i| format!("pool/job-{i}")).collect();
@@ -1080,7 +1122,7 @@ fn bench_pool_cursors(c: &mut Criterion) {
 
 /// Publisher handoff at one path: a subscriber is reading from one local
 /// source when a second announces at the same path and takes over (newest
-/// wins). An open subscription stays on the old instance, so the subscriber
+/// wins). An open subscription stays on the old identity, so the subscriber
 /// re-requests the broadcast. Measured from the standby's attach to the
 /// re-request receiving its first group, with `publishers` unrelated
 /// broadcasts in the table.
@@ -1254,7 +1296,7 @@ fn runtime() -> tokio::runtime::Runtime {
 /// Everything under `room/`, which leaves out only the `muted` subscription.
 fn room() -> auth::Grant {
 	let mut grant = auth::Grant::all();
-	grant.subscribe = Pattern::subtree("room").unwrap().into();
+	grant.subscribe = Prefix::try_from("room").unwrap().into();
 	grant
 }
 
@@ -1274,7 +1316,7 @@ fn bench_narrow_delivery(c: &mut Criterion) {
 				if narrowed {
 					// Covers every subscription but the muted one, which is not subscribed here.
 					let mut grant = room();
-					grant.subscribe.insert(Pattern::literal("muted").unwrap());
+					grant.subscribe.insert(Prefix::try_from("muted").unwrap());
 					watching.pair.server.auth().authorize(&grant);
 				}
 				b.iter(|| rt.block_on(watching.round()));
@@ -1519,13 +1561,13 @@ struct Generation {
 }
 
 impl Generation {
-	/// Create a hidden generation of `instance` and leave a finished group on every
+	/// Create a hidden generation of `identity` and leave a finished group on every
 	/// track, so a reader that does look has something to resume.
-	fn build(producer: &origin::Producer, tracks: usize, instance: &Instance) -> Self {
+	fn build(producer: &origin::Producer, tracks: usize, identity: &Identity) -> Self {
 		let broadcast = producer
 			.route(
 				COPY_PATH,
-				moq_net::origin::RouteOptions::hidden().with_instance(instance.clone(), 0),
+				moq_net::origin::RouteOptions::hidden().with_identity(identity.clone(), 0),
 			)
 			.unwrap();
 		let mut held = Vec::with_capacity(tracks);
@@ -1582,8 +1624,8 @@ async fn copy_walk(tracks: usize, copies: usize) -> CopyWalk {
 	assert!(copies >= 1, "a front holds at least the serving copy");
 	let (producer, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::time::run(driver));
-	let instance = Instance::random();
-	let first = Generation::build(&producer, tracks, &instance);
+	let identity = Identity::random();
+	let first = Generation::build(&producer, tracks, &identity);
 	first.route();
 	let resolved = kio::clock::timeout(COPY_WAIT, producer.consume().request(COPY_PATH, None))
 		.await
@@ -1601,12 +1643,12 @@ async fn copy_walk(tracks: usize, copies: usize) -> CopyWalk {
 	let mut generations = Vec::with_capacity(copies + 1);
 	generations.push(first);
 	for _ in 1..copies {
-		let generation = Generation::build(&producer, tracks, &instance);
+		let generation = Generation::build(&producer, tracks, &identity);
 		generation.announce().await;
 		generations.push(generation);
 	}
 	CopyWalk {
-		next: Some(Generation::build(&producer, tracks, &instance)),
+		next: Some(Generation::build(&producer, tracks, &identity)),
 		_producer: producer,
 		_subscribers: subscribers,
 		generations,
@@ -1614,7 +1656,7 @@ async fn copy_walk(tracks: usize, copies: usize) -> CopyWalk {
 }
 
 impl CopyWalk {
-	/// Swap in the prebuilt newer route at the same instance.
+	/// Swap in the prebuilt newer route at the same identity.
 	///
 	/// A local track's info is already known, so the front subscribes, walks
 	/// every track, and each reader walks its copies in one driver turn.
@@ -1705,13 +1747,7 @@ impl ResumeReader {
 	fn poll_group(&mut self, waiter: &kio::Waiter) -> Poll<moq_net::Result<Option<moq_net::group::Consumer>>> {
 		match self {
 			Self::Arrival(reader) => reader.poll_recv_group(waiter),
-			Self::Key(reader) => loop {
-				match std::task::ready!(reader.poll_next_group(waiter))? {
-					Some(track::Item::Group(group)) => return Poll::Ready(Ok(Some(group))),
-					Some(track::Item::Gap { .. }) => continue,
-					None => return Poll::Ready(Ok(None)),
-				}
-			},
+			Self::Key(reader) => reader.poll_next_group(waiter),
 		}
 	}
 }
@@ -1732,12 +1768,12 @@ async fn resume_overlap(shape: ResumeShape, ordered: bool) -> ResumeOverlap {
 	} = shape;
 	let (producer, driver) = origin::Producer::new(origin::Config::default());
 	tokio::spawn(moq_net::time::run(driver));
-	let instance = Instance::random();
+	let identity = Identity::random();
 	let generation = |order: &mut dyn Iterator<Item = usize>| {
 		let broadcast = producer
 			.route(
 				COPY_PATH,
-				moq_net::origin::RouteOptions::hidden().with_instance(instance.clone(), 0),
+				moq_net::origin::RouteOptions::hidden().with_identity(identity.clone(), 0),
 			)
 			.unwrap();
 		let track = broadcast.broadcast().create_track("0", timed()).unwrap();
@@ -1756,8 +1792,10 @@ async fn resume_overlap(shape: ResumeShape, ordered: bool) -> ResumeOverlap {
 		.expect("front refused");
 	let track = resolved.track("0").unwrap();
 	// A budget covering every group, so none is written off as late.
-	let subscription =
-		track::Subscription::default().with_delay(track::Delay::default().with_max(Duration::from_secs(3600)));
+	let subscription = track::Subscription::default().with_ranges([track::Range::from(track::Start::Live {
+		min: Some(Duration::from_secs(3600)),
+		max: Some(Duration::from_secs(3600)),
+	})]);
 	let mut subscribers = Vec::with_capacity(readers);
 	for _ in 0..readers {
 		let subscriber = kio::clock::timeout(COPY_WAIT, track.subscribe(subscription.clone()))
@@ -1855,6 +1893,7 @@ criterion_group!(
 	benches,
 	bench_announce,
 	bench_announce_covering,
+	bench_filing,
 	bench_pending_churn,
 	bench_withdraw,
 	bench_withdraw_wave,

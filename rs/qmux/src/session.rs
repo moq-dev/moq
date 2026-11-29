@@ -27,12 +27,21 @@ pub(crate) struct Inner {
 	state: Mutex<State>,
 	/// Updated by the driver, so stats never take the lock.
 	pub(crate) wire: net::Wire,
-	socket_stats: Option<SharedSocketStats>,
 	address: Address,
+}
+
+/// The connection underneath a session, for its metrics
+pub(crate) enum Socket {
+	/// Read through while the driver runs
+	Live(SharedSocketStats),
+	/// Released once the driver ended, so a session handle kept alive holds no descriptor;
+	/// what it last reported, if anything
+	Released { rtt: Option<Duration>, rate: Option<u64> },
 }
 
 pub(crate) struct State {
 	pub(crate) conn: mux::Connection,
+	pub(crate) socket: Socket,
 
 	/// The terminal error, set exactly once. Handles report it in place of the connection's
 	/// own reason once it is set, since it can say more (the transport's I/O error, say).
@@ -180,14 +189,18 @@ impl Session {
 	pub(crate) fn new<T: Transport>(mut transport: T, side: Side, config: Config) -> Result<(Self, Driver<T>), Error> {
 		let conn = mux::Connection::new(config.to_mux()?, side, kio::clock::now());
 		transport.bind(&config);
+		let socket = match transport.socket_stats() {
+			Some(stats) => Socket::Live(stats),
+			None => Socket::Released { rtt: None, rate: None },
+		};
 		let inner = Arc::new(Inner {
 			state: Mutex::new(State {
 				conn,
+				socket,
 				closed: None,
 				closed_waiters: kio::WaiterList::new(),
 			}),
 			wire: net::Wire::new(),
-			socket_stats: transport.socket_stats(),
 			address: transport.address(),
 		});
 		let session = Self {
@@ -344,6 +357,8 @@ impl poll::Session for Session {
 		match state.conn.datagrams().send(payload, to_quic(options)) {
 			Ok(()) => {}
 			Err(send::Error::TooLarge) => return Err(Error::DatagramTooLarge),
+			// Closing: the close goes out, but nothing more may follow it.
+			Err(send::Error::ConnectionLost) => return Err(state.lost()),
 			Err(_) => return Err(Error::DatagramsUnsupported),
 		}
 		Ok(())
@@ -383,10 +398,13 @@ impl poll::Session for Session {
 		let state = self.inner.lock();
 		// The kernel's view of the socket underneath beats a QX_PING sample: it is there
 		// from the first byte and costs no traffic.
-		let socket = self.inner.socket_stats.as_ref();
+		let (rtt, rate) = match &state.socket {
+			Socket::Live(stats) => (stats.rtt(), stats.estimated_send_rate()),
+			Socket::Released { rtt, rate } => (*rtt, *rate),
+		};
 		Metrics {
-			rtt: socket.and_then(|stats| stats.rtt()).or(state.conn.rtt()),
-			rate: socket.and_then(|stats| stats.estimated_send_rate()),
+			rtt: rtt.or(state.conn.rtt()),
+			rate,
 			evicted: state.conn.credit_stats().evicted,
 		}
 	}
@@ -403,10 +421,45 @@ impl poll::Session for Session {
 		))
 	}
 
+	/// Only a qmux-02 peer that advertised RESET_STREAM_AT keeps a reset's prefix for its reader.
+	fn reliable_reset(&self) -> bool {
+		self.inner.lock().conn.reset_stream_at()
+	}
+
 	fn set_limits(&self, limits: net::Limits) -> Result<(), net::LimitsError> {
 		let mut quic = moq_quic::Limits::default();
 		quic.receive_window = limits.receive_window;
 		Session::set_limits(self, quic).map_err(|err| net::LimitsError::Refused(err.to_string()))
+	}
+
+	/// QX_PING probes the peer, so draft-00, which has none, refuses it.
+	fn set_keep_alive(&self, keep_alive: moq_net::transport::KeepAlive) -> Result<(), net::KeepAliveError> {
+		let keep_alive = moq_quic::KeepAlive::new(keep_alive.soft, keep_alive.hard);
+		let mut inner = self.inner.lock();
+		if !inner.conn.version().uses_records() {
+			return Err(net::KeepAliveError::Unsupported);
+		}
+		// moq-quic wakes the driver to read the new deadline.
+		inner
+			.conn
+			.set_keep_alive(kio::clock::now(), keep_alive)
+			.map_err(|err| net::KeepAliveError::Refused(err.to_string()))
+	}
+
+	fn poll_liveness(
+		&self,
+		waiter: &kio::Waiter,
+		last: moq_net::transport::Liveness,
+	) -> Poll<moq_net::transport::Liveness> {
+		let stale = last == moq_net::transport::Liveness::Stale;
+		self.inner
+			.lock()
+			.conn
+			.poll_stale(waiter, stale)
+			.map(|stale| match stale {
+				true => moq_net::transport::Liveness::Stale,
+				false => moq_net::transport::Liveness::Live,
+			})
 	}
 }
 
@@ -502,14 +555,19 @@ impl SendStream {
 		}
 	}
 
-	fn reset_with(&mut self, code: u32) {
+	/// Reset with `code`, still delivering the bytes before `offset` when given.
+	fn reset_with(&mut self, offset: Option<send::Offset>, code: u32) {
 		if self.end == SendEnd::Reset {
 			return;
 		}
 		let code = VarInt::from_u32(code);
 		let mut state = self.inner.lock();
+		let mut stream = state.conn.send_stream(self.id);
 		// Err means the stream is already gone, which is what we wanted.
-		let _ = state.conn.send_stream(self.id).reset(code);
+		let _ = match offset {
+			Some(offset) => stream.reset_at(offset, code),
+			None => stream.reset(code),
+		};
 		self.end = SendEnd::Reset;
 	}
 }
@@ -523,16 +581,16 @@ impl poll::SendStream for SendStream {
 		self.inner.lock().conn.send_stream(self.id).offset()
 	}
 
-	/// [`Acked::Sent`](poll::Acked::Sent) once the transport took the bytes, which is not the
-	/// peer acknowledging them. A reset or stop keeps the prefix that went out before it.
-	fn poll_acked(&self, waiter: &kio::Waiter, offset: &send::Offset) -> Poll<Result<poll::Acked, Error>> {
+	/// Ready once the transport took the bytes, which TCP then delivers unless the link fails.
+	/// A reset or stop keeps the prefix that went out before it.
+	fn poll_acked(&self, waiter: &kio::Waiter, offset: &send::Offset) -> Poll<Result<(), Error>> {
 		let mut state = self.inner.lock();
 		let mut stream = state.conn.send_stream(self.id);
 		if u64::from(*offset) <= stream.acked_len() {
-			return Poll::Ready(Ok(poll::Acked::Sent));
+			return Poll::Ready(Ok(()));
 		}
 		match ready!(stream.poll_acked(waiter, *offset)) {
-			Ok(()) => Poll::Ready(Ok(poll::Acked::Sent)),
+			Ok(()) => Poll::Ready(Ok(())),
 			Err(send::Error::ConnectionLost) => Poll::Ready(Err(state.lost())),
 			Err(_) => Poll::Ready(Err(Error::StreamClosed)),
 		}
@@ -548,12 +606,18 @@ impl poll::SendStream for SendStream {
 		}
 		let mut state = self.inner.lock();
 		// Takes only what the connection accepts, which for a `Bytes` source is no copy at all.
-		match ready!(state.conn.send_stream(self.id).poll_write(waiter, buf)) {
-			Ok(n) => Poll::Ready(Ok(n)),
-			Err(send::Error::Stopped(code)) => Poll::Ready(Err(Error::StreamStop(code.into_inner()))),
-			Err(send::Error::ConnectionLost) => Poll::Ready(Err(state.lost())),
-			Err(_) => Poll::Ready(Err(Error::StreamClosed)),
+		let mut stream = state.conn.send_stream(self.id);
+		let err = match ready!(stream.poll_write(waiter, buf)) {
+			Ok(n) => return Poll::Ready(Ok(n)),
+			Err(err) => err,
+		};
+		if let Ok(Some(code)) = stream.stopped() {
+			return Poll::Ready(Err(Error::StreamStop(code.into_inner())));
 		}
+		Poll::Ready(Err(match err {
+			send::Error::ConnectionLost => state.lost(),
+			_ => Error::StreamClosed,
+		}))
 	}
 
 	fn set_priority(&mut self, priority: i64) {
@@ -571,20 +635,27 @@ impl poll::SendStream for SendStream {
 			return Ok(());
 		}
 		let mut state = self.inner.lock();
-		match state.conn.send_stream(self.id).finish() {
-			Ok(()) => {}
-			// A STOP_SENDING beat us here; carry its code like `poll_write` does. No FIN was
-			// queued, so the stream stays open for the drop to answer the stop with a reset.
-			Err(send::Error::Stopped(code)) => return Err(Error::StreamStop(code.into_inner())),
-			// Already finished or reset, so the FIN it wanted is out.
-			Err(_) => {}
+		let mut stream = state.conn.send_stream(self.id);
+		// A STOP_SENDING beat us here; carry its code like `poll_write` does. No FIN was queued,
+		// so the stream stays open for the drop to answer the stop with a reset. Any other
+		// failure means it was already finished or reset, so the FIN it wanted is out.
+		if stream.finish().is_err()
+			&& let Ok(Some(code)) = stream.stopped()
+		{
+			return Err(Error::StreamStop(code.into_inner()));
 		}
 		self.end = SendEnd::Finished;
 		Ok(())
 	}
 
 	fn reset(&mut self, code: u32) {
-		self.reset_with(code);
+		self.reset_with(None, code);
+	}
+
+	/// RESET_STREAM_AT toward a peer that accepts it, otherwise a RESET_STREAM once the link
+	/// took the bytes before `offset`, which lets the peer discard any it has not read.
+	fn reset_at(&mut self, offset: &send::Offset, code: u32) {
+		self.reset_with(Some(*offset), code);
 	}
 
 	fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
@@ -594,9 +665,9 @@ impl poll::SendStream for SendStream {
 		let mut state = self.inner.lock();
 		// A finish is acknowledged once its FIN goes to the transport, which on a reliable
 		// transport is delivery.
-		match ready!(state.conn.send_stream(self.id).poll_end(waiter)) {
-			Ok(send::End::Stopped(code)) => Poll::Ready(Err(Error::StreamStop(code.into_inner()))),
-			Ok(_) => Poll::Ready(Ok(())),
+		match ready!(state.conn.send_stream(self.id).poll_stopped(waiter)) {
+			Ok(Some(code)) => Poll::Ready(Err(Error::StreamStop(code.into_inner()))),
+			Ok(None) => Poll::Ready(Ok(())),
 			// The end never came. If the session died first, the caller cannot read success
 			// as "every byte arrived".
 			Err(send::Error::ConnectionLost) => Poll::Ready(Err(state.lost())),
@@ -610,10 +681,7 @@ impl Drop for SendStream {
 	fn drop(&mut self) {
 		let mut state = self.inner.lock();
 		let mut stream = state.conn.send_stream(self.id);
-		let stopped = match stream.end() {
-			Ok(Some(send::End::Stopped(code))) => Some(code),
-			_ => None,
-		};
+		let stopped = stream.stopped().ok().flatten();
 		// Reset before giving up the ID, which refuses every later call on it. Err means the
 		// stream is already gone, which is what we wanted.
 		let _ = match (self.end, stopped) {
@@ -691,21 +759,20 @@ impl RecvStream {
 		// it evicts.
 		let result = state.conn.recv_stream(self.id).poll_lease(waiter, want);
 		match ready!(result) {
-			Ok(lease) => Poll::Ready(Ok(lease)),
-			Err(recv::Error::Reset(code)) => {
-				// Observing the reset frees the stream and the credit its lease withheld; only
-				// then may later calls skip it.
-				let _ = state.conn.recv_stream(self.id).received_reset();
-				self.end = RecvEnd::Reset(code.into_inner());
-				Poll::Ready(Err(Error::StreamReset(code.into_inner())))
-			}
-			Err(recv::Error::Evicted) => Poll::Ready(Err(Error::Evicted)),
-			Err(recv::Error::TooLarge) => Poll::Ready(Err(Error::LeaseTooLarge)),
-			// The connection was lost, once everything that arrived before it was taken. The
-			// stream being gone means the same, since only a lost connection does that to one
-			// we hold.
-			Err(_) => Poll::Ready(Err(state.lost())),
+			Ok(lease) => return Poll::Ready(Ok(lease)),
+			Err(recv::Error::Evicted) => return Poll::Ready(Err(Error::Evicted)),
+			Err(recv::Error::TooLarge) => return Poll::Ready(Err(Error::LeaseTooLarge)),
+			Err(_) => {}
 		}
+		// Asking for the reset's code frees the stream and the credit its lease withheld; only
+		// then may later calls skip it.
+		if let Ok(Some(code)) = state.conn.recv_stream(self.id).received_reset() {
+			self.end = RecvEnd::Reset(code.into_inner());
+			return Poll::Ready(Err(Error::StreamReset(code.into_inner())));
+		}
+		// The connection was lost, once everything that arrived before it was taken. The stream
+		// being gone means the same, since only a lost connection does that to one we hold.
+		Poll::Ready(Err(state.lost()))
 	}
 }
 
@@ -726,6 +793,13 @@ impl poll::RecvStream for RecvStream {
 			return;
 		}
 		self.inner.lock().conn.recv_stream(self.id).set_priority(priority);
+	}
+
+	fn set_window(&mut self, window: u64) -> Option<u64> {
+		if self.end != RecvEnd::Open {
+			return Some(0);
+		}
+		Some(self.inner.lock().conn.recv_stream(self.id).set_window(window))
 	}
 
 	fn stop(&mut self, code: u32) {
@@ -823,6 +897,10 @@ impl poll::Lease for RecvLease<'_> {
 
 	fn is_fin(&self) -> bool {
 		self.lease().is_fin()
+	}
+
+	fn set_window(&mut self, window: u64) {
+		self.lease_mut().set_window(window);
 	}
 
 	fn release(mut self) {

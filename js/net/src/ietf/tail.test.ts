@@ -8,6 +8,7 @@ import { GRACE } from "../ledger.ts";
 import { createMockTransportPair, manual } from "../mock.ts";
 import * as Path from "../path.ts";
 import { Reader, Stream } from "../stream.ts";
+import { withMax } from "../subscription.test-util.ts";
 import { type GroupFlags, Group as GroupMessage } from "./object.ts";
 import { PublishDone } from "./publish.ts";
 import { NativeSession } from "./session.ts";
@@ -62,7 +63,12 @@ async function subscribed(largest?: bigint) {
 	const reader = subscriber
 		.consume(Path.from("room"))
 		.track("video")
-		.subscribe({ ranges: [{ start: { relative: 0n } }], delay: { max: Duration.millis(60_000) } });
+		.subscribe(
+			withMax({
+				ranges: [{ start: { live: { min: Duration.ZERO, max: Duration.ZERO } } }],
+				delay: { max: Duration.millis(60_000) },
+			}),
+		);
 
 	const peer = await Stream.accept(pair.client, VERSION);
 	if (!peer) throw new Error("the subscriber never opened a subscribe stream");
@@ -278,8 +284,9 @@ test("a reader holds for groups from SUBSCRIBE_OK's Largest that land after a hi
 		low.write(object(`${key}.0`));
 		low.finish();
 	}
-	expect(await readAll(await held)).toEqual(["3.0"]);
-	expect(await readAll(await reader.recvGroup())).toEqual(["4.0"]);
+	// Both land before the held read takes one, so it takes the newer first.
+	expect(await readAll(await held)).toEqual(["4.0"]);
+	expect(await readAll(await reader.recvGroup())).toEqual(["3.0"]);
 	expect(await reader.recvGroup()).toBeUndefined();
 	await done(TRACK_ENDED, 4n);
 	expect(await reader.closed).toBeNull();

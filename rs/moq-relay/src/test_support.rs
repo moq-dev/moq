@@ -33,7 +33,7 @@ pub async fn test_relay() -> anyhow::Result<TestRelay> {
 		.collect();
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.web.http.listen = Some("127.0.0.1:0".parse()?);
-	config.auth.public = vec![moq_auth::Pattern::all()];
+	config.auth.public = vec![moq_auth::Prefix::all()];
 
 	let relay = Relay::load(config).await?.with_signals(false);
 	let quic = relay.quic_addr()?;
@@ -60,7 +60,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn fixture_binds_ephemeral_ports_and_reports_ready() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		let fixture = test_relay().await.expect("load test relay");
 		assert_ne!(fixture.quic.port(), 0);
 		assert_ne!(fixture.http.port(), 0);

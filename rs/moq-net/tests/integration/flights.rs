@@ -5,6 +5,7 @@
 //! shed, and the origin's handler serves it. The joiner hands over to the live copy once it
 //! catches up, and every flight in the chain then stops.
 
+use crate::WithMax as _;
 use std::sync::{
 	Arc,
 	atomic::{AtomicU64, Ordering},
@@ -45,9 +46,10 @@ fn info(payload: &Bytes) -> frame::Info {
 fn origin(hop: u64, pool: &cache::Pool) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
 	config.pool = pool.clone();
+	config.proxy = true;
 	let (origin, driver) = origin::Producer::new(config);
 	spawn(driver);
-	origin.with_proxy(true)
+	origin
 }
 
 /// Write `payload` once `group`'s fastest reader leaves room, or return `false` once no
@@ -83,9 +85,9 @@ async fn write_paced(
 /// whole group, so each fill finishes after its last frame.
 fn serve(requests: track::Requests, written: Arc<AtomicU64>, ended: Arc<AtomicU64>, finish: bool) {
 	drop(kio::clock::sim::spawn(async move {
-		while let Ok(track::Fill::Groups(fill)) = requests.requested_fill().await {
+		while let Ok(fill) = requests.requested_fill().await {
 			let start = fill.start();
-			let mut group = fill.accept(start.group, None).expect("accept");
+			let mut group = fill.accept(start.group, None).expect("accept").expect("a fresh group");
 			let mut demand = group.demand();
 			let (written, ended) = (written.clone(), ended.clone());
 			drop(kio::clock::sim::spawn(async move {
@@ -185,7 +187,7 @@ async fn moq_transport_relays_a_cold_finished_group() {
 		.await
 		.expect("resolve timeout")
 		.expect("broadcast resolves")
-		.expect("an instance");
+		.expect("an identity");
 	let mut fetched = kio::clock::timeout(TIMEOUT, remote.track("data").unwrap().fetch_group(0, None))
 		.await
 		.expect("fetch timeout")
@@ -242,11 +244,11 @@ async fn chain(version: &str, replay: Replay) {
 		.await
 		.expect("resolve timeout")
 		.expect("broadcast resolves")
-		.expect("an instance");
+		.expect("an identity");
 	let subscription = || {
 		track::Subscription::default()
 			.with_ranges([crate::support::keys(0..)])
-			.with_delay(track::Delay::default().with_max(Duration::from_secs(3600)))
+			.with_max(Duration::from_secs(3600))
 	};
 	let mut live_sub = kio::clock::timeout(TIMEOUT, remote.track("data").unwrap().subscribe(subscription()))
 		.await

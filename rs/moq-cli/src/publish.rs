@@ -4,8 +4,8 @@ use moq_mux::container::{flv, fmp4, ts};
 /// Container format read from stdin on the import (source) side.
 #[derive(Clone, Copy)]
 pub enum PublishFormat {
-	/// Raw AVC (H.264) Annex B elementary stream.
-	Avc3,
+	/// Raw H.264 Annex B elementary stream.
+	H264,
 	/// Fragmented MP4 (CMAF), republished whole as CMAF when `cmaf`.
 	Fmp4 { cmaf: bool },
 	/// MPEG-TS (transport stream), limited to one `program` of a multiplex when given.
@@ -112,6 +112,12 @@ pub struct CaptureArgs {
 	#[usage(long)]
 	pub bitrate: Option<u64>,
 
+	/// Also publish a smaller rendition as `video/NAME`, scaled from each captured frame to
+	/// SCALE of its pixels (0.25 is half the width and height). Repeatable. Each one encodes only
+	/// while watched, and under congestion the smallest keeps playing while larger ones pause.
+	#[usage(long = "rendition", value_name = "NAME=SCALE")]
+	pub renditions: Vec<moq_video::encode::Rendition>,
+
 	/// Video codec to encode. H.265 is hardware-only (VideoToolbox on macOS).
 	#[usage(long, value_enum, default = "h264")]
 	pub codec: VideoCodec,
@@ -172,7 +178,7 @@ pub struct CaptureArgs {
 }
 
 enum PublishDecoder {
-	Avc3 {
+	H264 {
 		split: Box<moq_mux::codec::h264::Split>,
 		import: Box<moq_mux::codec::h264::Import>,
 	},
@@ -196,7 +202,7 @@ impl PublishDecoder {
 	/// [`ts::Republish::decode`].
 	fn decode_chunk(&mut self, chunk: &[u8]) -> anyhow::Result<Option<ts::Republished>> {
 		match self {
-			Self::Avc3 { split, import } => {
+			Self::H264 { split, import } => {
 				let frames = split.decode(chunk, None)?;
 				import.decode(frames)?;
 			}
@@ -215,19 +221,19 @@ impl PublishDecoder {
 		match self {
 			Self::Ts(d) => Some(d.stats()),
 			Self::TsPrograms(d) => Some(d.stats()),
-			Self::Avc3 { .. } | Self::Fmp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
+			Self::H264 { .. } | Self::Fmp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
 		}
 	}
 
 	/// Flush any buffered trailing frame and close the tracks at end of input.
-	/// The avc3 split holds the final access unit until the next start code, so
+	/// The H.264 split holds the final access unit until the next start code, so
 	/// stdin EOF must flush it explicitly.
 	fn finish(self) -> anyhow::Result<FinishedDecoder> {
 		Ok(match self {
-			Self::Avc3 { mut split, mut import } => {
+			Self::H264 { mut split, mut import } => {
 				let tail = split.flush(None)?;
 				import.decode(tail)?;
-				FinishedDecoder::Avc3(Box::new(import.finish()?))
+				FinishedDecoder::H264(Box::new(import.finish()?))
 			}
 			Self::Fmp4(d) => FinishedDecoder::Fmp4(Box::new(d.finish()?)),
 			Self::Ts(d) => FinishedDecoder::Ts(Box::new(d.finish()?)),
@@ -241,7 +247,7 @@ impl PublishDecoder {
 	/// real cause rather than `Error::Dropped`. Consumes the decoder.
 	fn abort(self, err: moq_net::Error) {
 		match self {
-			Self::Avc3 { import, .. } => import.abort(err),
+			Self::H264 { import, .. } => import.abort(err),
 			Self::Fmp4(d) => d.abort(err),
 			Self::Ts(d) => d.abort(err),
 			Self::TsPrograms(d) => d.abort(err),
@@ -253,7 +259,7 @@ impl PublishDecoder {
 
 /// A [`PublishDecoder`] whose tracks finished, holding them so they stay servable.
 enum FinishedDecoder {
-	Avc3(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Container, hang::catalog::VideoConfig>>),
+	H264(Box<moq_mux::container::Finished<moq_mux::catalog::hang::Container, hang::catalog::VideoConfig>>),
 	Fmp4(Box<fmp4::Finished>),
 	Ts(Box<ts::republish::Finished>),
 	TsPrograms(Box<ts::programs::Finished>),
@@ -276,13 +282,13 @@ impl FinishedDecoder {
 		match self {
 			Self::Ts(d) => Some(d.stats()),
 			Self::TsPrograms(d) => Some(d.stats()),
-			Self::Avc3(_) | Self::Fmp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
+			Self::H264(_) | Self::Fmp4(_) | Self::TsPassthrough(_) | Self::Flv(_) => None,
 		}
 	}
 
 	fn abort(self, err: moq_net::Error) {
 		match self {
-			Self::Avc3(import) => import.abort(err),
+			Self::H264(import) => import.abort(err),
 			Self::Fmp4(d) => d.abort(err),
 			Self::Ts(d) => d.abort(err),
 			Self::TsPrograms(d) => d.abort(err),
@@ -307,7 +313,7 @@ enum PublishCatalog {
 	Media(Box<moq_mux::catalog::Producer>),
 	/// `import ts --passthrough`'s, with the `mpegts` extension that names its track.
 	Passthrough(Box<moq_mux::catalog::Producer<ts::Ext>>),
-	/// A TS import's: each instance's or program's, with the `mpegts` extension, finished by
+	/// A TS import's: each identity's or program's, with the `mpegts` extension, finished by
 	/// [`ts::Republish::finish`] or [`ts::Programs::finish`].
 	Ts,
 }
@@ -376,7 +382,7 @@ pub struct Publish {
 	report: Option<crate::report::Stats>,
 	// How long a stdin import keeps its broadcast up after EOF; see [`Self::with_linger`].
 	linger: std::time::Duration,
-	// What a stdin TS import sets on each instance it republishes; see [`Self::stdin`].
+	// What a stdin TS import sets on each identity it republishes; see [`Self::stdin`].
 	sections: Sections,
 }
 
@@ -431,7 +437,7 @@ impl Publish {
 			// `mpegts` section names.
 			let config = config.with_catalog(hang::Catalog::<ts::Ext>::default());
 			let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config)?;
-			let mut passthrough = ts::Passthrough::new(broadcast.clone(), catalog.timebase().reserve())?;
+			let mut passthrough = ts::Passthrough::new(broadcast.clone(), catalog.reserve())?;
 			if let Some(pid) = pcr_pid {
 				passthrough = passthrough.with_pcr_pid(pid);
 			}
@@ -444,26 +450,24 @@ impl Publish {
 		}
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, config)?;
 		let decoder = match format {
-			PublishFormat::Avc3 => {
-				let track = broadcast.unique_track(".avc3", catalog.track_info(hang::catalog::PRIORITY.video))?;
+			PublishFormat::H264 => {
+				let track = broadcast.unique_track(".avc3", catalog.track_info(hang::catalog::PRIORITY.video));
 				let import = moq_mux::codec::h264::Import::new(track, catalog.reserve(), Default::default())?;
 				let split = Box::new(moq_mux::codec::h264::Split::new());
-				PublishDecoder::Avc3 {
+				PublishDecoder::H264 {
 					split,
 					import: Box::new(import),
 				}
 			}
 			PublishFormat::Fmp4 { cmaf } => {
-				let timebase = catalog.timebase();
-				let fmp4 = fmp4::Import::new(broadcast.clone(), timebase.reserve()).with_cmaf(*cmaf);
+				let fmp4 = fmp4::Import::new(broadcast.clone(), catalog.reserve()).with_cmaf(*cmaf);
 				PublishDecoder::Fmp4(Box::new(fmp4))
 			}
 			PublishFormat::Ts { .. } | PublishFormat::TsPassthrough { .. } => unreachable!("handled above"),
 			// FLV's 32-bit milliseconds wrap after 49 days, which its importer does not follow,
 			// so it takes no era.
 			PublishFormat::Flv => {
-				let timebase = catalog.timebase();
-				let flv = flv::Import::new(broadcast.clone(), timebase.reserve());
+				let flv = flv::Import::new(broadcast.clone(), catalog.reserve());
 				PublishDecoder::Flv(Box::new(flv))
 			}
 		};
@@ -489,21 +493,21 @@ impl Publish {
 	}
 
 	/// Build a publisher decoding `format` from stdin into a new broadcast at `name` on
-	/// `origin` under `instance`, retaining its route alongside the decoder's fill handle.
+	/// `origin` under `identity`, retaining its route alongside the decoder's fill handle.
 	///
 	/// A TS import whose source changes, such as a changeover between two encoders whose clocks
 	/// were never locked or whose PATs name another program, finishes the broadcast and republishes
-	/// the rest of the input at `name` under a new instance ([`ts::Republish`]). Its first
-	/// instance is `instance`.
+	/// the rest of the input at `name` under a new identity ([`ts::Republish`]). Its first
+	/// identity is `identity`.
 	pub(super) fn stdin(
 		origin: &moq_net::origin::Producer,
 		name: &str,
-		instance: moq_net::Instance,
+		identity: moq_net::Identity,
 		format: &PublishFormat,
 		config: moq_mux::catalog::Config,
 	) -> anyhow::Result<Self> {
 		if let PublishFormat::Ts { program } = *format {
-			let mut republish = ts::Republish::new(origin.clone(), moq_net::Path::new(name)?, instance, config)?;
+			let mut republish = ts::Republish::new(origin.clone(), moq_net::Path::new(name)?, identity, config)?;
 			if let Some(program) = program {
 				republish = republish.with_program(program);
 			}
@@ -521,7 +525,7 @@ impl Publish {
 			});
 		}
 		let route = origin
-			.route(name, moq_net::origin::RouteOptions::hidden().with_instance(instance, 0))
+			.route(name, moq_net::origin::RouteOptions::hidden().with_identity(identity, 0))
 			.context("failed to create broadcast")?;
 		let mut result = Self::new(route.broadcast().clone(), format, config)?;
 		result.route = Some(route);
@@ -633,19 +637,23 @@ impl Publish {
 	pub fn with_echo(mut self, echo: hang::catalog::Echo) -> anyhow::Result<Self> {
 		match &mut self.source {
 			Source::Stream { decoder, catalog } => match (decoder, catalog) {
-				(_, PublishCatalog::Media(catalog)) => catalog.mutate(|catalog| catalog.echo = Some(echo))?,
-				(_, PublishCatalog::Passthrough(catalog)) => catalog.mutate(|catalog| catalog.echo = Some(echo))?,
+				(_, PublishCatalog::Media(catalog)) => {
+					catalog.mutate(|catalog| catalog.echo = Some(echo), catalog.next_timestamp())?
+				}
+				(_, PublishCatalog::Passthrough(catalog)) => {
+					catalog.mutate(|catalog| catalog.echo = Some(echo), catalog.next_timestamp())?
+				}
 				(PublishDecoder::Ts(republish), _) => {
 					self.sections.echo = Some(echo.clone());
-					republish
-						.catalog()
-						.clone()
-						.mutate(|catalog| catalog.echo = Some(echo))?;
+					republish.catalog().clone().mutate(
+						|catalog| catalog.echo = Some(echo),
+						republish.catalog().next_timestamp(),
+					)?;
 				}
 				_ => anyhow::bail!("`import ts --program all` builds a catalog per program"),
 			},
 			#[cfg(feature = "capture")]
-			Source::Capture { catalog, .. } => catalog.mutate(|catalog| catalog.echo = Some(echo))?,
+			Source::Capture { catalog, .. } => catalog.mutate(|catalog| catalog.echo = Some(echo), catalog.next_timestamp())?,
 		}
 		Ok(self)
 	}
@@ -890,11 +898,11 @@ struct Publication {
 	report: Option<crate::report::Stats>,
 	/// How long the finished broadcasts stay up after EOF.
 	linger: std::time::Duration,
-	/// What a TS import sets on each instance it republishes.
+	/// What a TS import sets on each identity it republishes.
 	sections: Sections,
 }
 
-/// The catalog sections a stdin TS import sets again on each instance it republishes.
+/// The catalog sections a stdin TS import sets again on each identity it republishes.
 #[derive(Clone, Default)]
 struct Sections {
 	/// The connection `--report` measures, when the import reports.
@@ -903,14 +911,14 @@ struct Sections {
 }
 
 impl Sections {
-	/// Set these sections on the instance `republish` just opened, before it declares a track so
+	/// Set these sections on the identity `republish` just opened, before it declares a track so
 	/// they ride its first catalog, returning its report.
 	fn apply(&self, republish: &ts::Republish) -> anyhow::Result<Option<crate::report::Stats>> {
 		if let Some(echo) = &self.echo {
-			republish
-				.catalog()
-				.clone()
-				.mutate(|catalog| catalog.echo = Some(echo.clone()))?;
+			republish.catalog().clone().mutate(
+				|catalog| catalog.echo = Some(echo.clone()),
+				republish.catalog().next_timestamp(),
+			)?;
 		}
 		self.report
 			.as_ref()
@@ -919,7 +927,7 @@ impl Sections {
 	}
 }
 
-/// A `--report` track on the current instance of `republish`.
+/// A `--report` track on the current identity of `republish`.
 fn report(
 	republish: &ts::Republish,
 	connection: Option<moq_tokio::connection::Monitor>,
@@ -927,9 +935,9 @@ fn report(
 	crate::report::Stats::new(&mut republish.broadcast().clone(), republish.catalog(), connection)
 }
 
-/// One publisher instance of a stdin import: the decoder filling its broadcast, and what
+/// One publisher identity of a stdin import: the decoder filling its broadcast, and what
 /// announces and reports it.
-struct Instance {
+struct Identity {
 	decoder: PublishDecoder,
 	catalog: PublishCatalog,
 	control: Option<moq_net::origin::Route>,
@@ -957,8 +965,8 @@ struct Reader<R> {
 /// The finished broadcasts then stay servable for the linger, so a subscriber that saw the
 /// final catalog only at EOF can still request them.
 ///
-/// A change of source ([`ts::Republished`]) ends a TS import's instance there, and the rest of the
-/// input publishes a new instance on the same path.
+/// A change of source ([`ts::Republished`]) ends a TS import's identity there, and the rest of the
+/// input publishes a new identity on the same path.
 async fn decode(
 	decoder: PublishDecoder,
 	catalog: PublishCatalog,
@@ -973,7 +981,7 @@ async fn decode(
 		linger,
 		sections,
 	} = publication;
-	let mut instance = Instance {
+	let mut identity = Identity {
 		decoder,
 		catalog,
 		control,
@@ -993,21 +1001,21 @@ async fn decode(
 	};
 
 	let result = loop {
-		let republished = match instance.read(&mut reader).await {
+		let republished = match identity.read(&mut reader).await {
 			Ok(Some(republished)) => republished,
 			Ok(None) => break Ok(()),
 			Err(err) => break Err(err),
 		};
-		if let Err(err) = instance.republished(&sections, republished, &mut reader.log) {
+		if let Err(err) = identity.republished(&sections, republished, &mut reader.log) {
 			break Err(err);
 		}
 	};
-	instance.end(result, &mut reader.log, linger).await
+	identity.end(result, &mut reader.log, linger).await
 }
 
-impl Instance {
+impl Identity {
 	/// Read and decode until EOF, returning `None`, or until a change of source ends the
-	/// instance.
+	/// identity.
 	async fn read<R: tokio::io::AsyncRead + Unpin>(
 		&mut self,
 		reader: &mut Reader<R>,
@@ -1052,8 +1060,8 @@ impl Instance {
 		}
 	}
 
-	/// The source changed, and the importer republished: end this instance's report, and set the
-	/// sections on the new instance before it reads the rest of the input.
+	/// The source changed, and the importer republished: end this identity's report, and set the
+	/// sections on the new identity before it reads the rest of the input.
 	fn republished(
 		&mut self,
 		sections: &Sections,
@@ -1065,7 +1073,7 @@ impl Instance {
 			let PublishDecoder::Ts(republish) = &self.decoder else {
 				unreachable!("only a TS import republishes");
 			};
-			tracing::warn!(step = %republished.step, instance = %republish.instance(), "the source changed; republishing");
+			tracing::warn!(step = %republished.step, identity = %republish.identity(), "the source changed; republishing");
 			report_mpegts(&self.report, &republished.stats);
 			log.finish(&republished.stats);
 			if let Some(report) = &mut self.report {
@@ -1167,7 +1175,7 @@ fn fail(catalog: PublishCatalog, report: Option<crate::report::Stats>, err: anyh
 }
 
 /// Decode `chunk` into `decoder`, announcing `pending` once its catalog goes out, or return the
-/// change of source that ended the instance.
+/// change of source that ended the identity.
 fn feed(
 	decoder: &mut PublishDecoder,
 	pending: &mut Option<Pending>,
@@ -1286,6 +1294,7 @@ impl CaptureArgs {
 		options.bandwidth = bandwidth;
 		options.on_demand = self.video == Mode::Demand;
 		options.device = crate::device(&self.vaapi_device, &self.v4l2_encoder);
+		options.renditions = self.renditions.clone();
 		Ok(options)
 	}
 
@@ -1447,6 +1456,33 @@ pub(crate) mod tests {
 		}
 	}
 
+	/// `--rendition` repeats, each `NAME=SCALE` reaching the video capture, and a malformed one
+	/// fails parsing.
+	#[cfg(feature = "capture")]
+	#[test]
+	fn renditions_reach_the_video_capture() {
+		use moq_net::bandwidth::Allocator;
+
+		let args = capture_args(&["--rendition", "sd=0.25", "--rendition", "ld=0.1"]);
+		let renditions = args.video_capture(Allocator::unlimited()).unwrap().renditions;
+		let parsed: Vec<_> = renditions.iter().map(|r| (r.name(), r.scale())).collect();
+		assert_eq!(parsed, [("sd", 0.25), ("ld", 0.1)]);
+		assert!(capture_args(&[]).renditions.is_empty());
+
+		for bad in ["sd", "sd=1", "a/b=0.5"] {
+			let argv = [
+				"moq",
+				"--connect",
+				"http://localhost",
+				"import",
+				"capture",
+				"--rendition",
+				bad,
+			];
+			assert!(crate::args::Invocation::try_parse_from(argv).is_err(), "{bad}");
+		}
+	}
+
 	#[cfg(feature = "capture")]
 	#[test]
 	fn the_audio_source_sets_its_kind() {
@@ -1602,24 +1638,24 @@ pub(crate) mod tests {
 		// Section-framed verbatim stream (SCTE-35, stream_type 0x86).
 		let section = broadcast
 			.broadcast()
-			.unique_track(".scte35", hang::container::track_info(hang::catalog::PRIORITY.text))
-			.unwrap();
+			.unique_track(".scte35", hang::container::track_info(hang::catalog::PRIORITY.text));
 		let mut section_track = tscat::Track::new(SECTION_PID);
 		section_track.verbatim = Some(tscat::Verbatim::new(0x86, tscat::Framing::Section));
 		catalog
-			.modify()
+			.modify(catalog.next_timestamp())
 			.unwrap()
 			.ext
 			.mpegts
 			.tracks
 			.insert(section.name().to_string(), section_track);
-		let mut section_producer = Producer::new(section, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut section_producer = Producer::new(section, Container::legacy(moq_mux::container::Kind::Data));
 		// The export joins each media track at its newest group, bbb's last at about
 		// 1.446 s; stamp the ancillary streams just after it so they clear the keyframe
 		// alignment (anything before the first keyframe is dropped on tune-in).
 		section_producer
 			.write(Frame {
 				timestamp: Timestamp::from_millis(1450).unwrap(),
+				decode: None,
 				duration: None,
 				payload: bytes::Bytes::from_static(CUE),
 				keyframe: true,
@@ -1631,21 +1667,21 @@ pub(crate) mod tests {
 		// Whole-PES stream (undecoded private data, stream_type 0x06).
 		let pes = broadcast
 			.broadcast()
-			.unique_track(".data", hang::container::track_info(hang::catalog::PRIORITY.text))
-			.unwrap();
+			.unique_track(".data", hang::container::track_info(hang::catalog::PRIORITY.text));
 		let mut pes_track = tscat::Track::new(PES_PID);
 		pes_track.pes_packet = Some(tscat::PesPacket::new(0x06));
 		catalog
-			.modify()
+			.modify(catalog.next_timestamp())
 			.unwrap()
 			.ext
 			.mpegts
 			.tracks
 			.insert(pes.name().to_string(), pes_track);
-		let mut pes_producer = Producer::new(pes, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut pes_producer = Producer::new(pes, Container::legacy(moq_mux::container::Kind::Data));
 		pes_producer
 			.write(Frame {
 				timestamp: Timestamp::from_millis(1450).unwrap(),
+				decode: None,
 				duration: None,
 				payload: bytes::Bytes::from_static(PES),
 				keyframe: true,
@@ -1669,7 +1705,7 @@ pub(crate) mod tests {
 		.await
 	}
 
-	/// A stdin TS import of `demo` on an origin of its own, and a reader of its first instance's
+	/// A stdin TS import of `demo` on an origin of its own, and a reader of its first identity's
 	/// broadcast.
 	fn ts_stdin() -> (Publish, moq_net::broadcast::Consumer) {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
@@ -1682,7 +1718,7 @@ pub(crate) mod tests {
 		let publish = Publish::stdin(
 			&origin,
 			"demo",
-			moq_net::Instance::random(),
+			moq_net::Identity::random(),
 			&PublishFormat::Ts { program: None },
 			Default::default(),
 		)
@@ -1737,7 +1773,7 @@ pub(crate) mod tests {
 		let publish = Publish::stdin(
 			&origin,
 			"cli",
-			moq_net::Instance::random(),
+			moq_net::Identity::random(),
 			&PublishFormat::Ts { program: None },
 			Default::default(),
 		)
@@ -1855,8 +1891,13 @@ pub(crate) mod tests {
 			.track(&passthrough.track)
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_delay(moq_net::track::Delay::default().with_max(RECORDING_MAX_AGE)),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(RECORDING_MAX_AGE),
+						max: Some(RECORDING_MAX_AGE),
+					},
+				)
+				.with_order(moq_net::track::Order::Ascending)]),
 			)
 			.await
 			.unwrap();
@@ -1907,7 +1948,7 @@ pub(crate) mod tests {
 		let second = shifted(24, true);
 		let input = [&lead[..], &second].concat();
 
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"] {
 			let fixture = moq_relay::test_relay().await.unwrap();
 			let ready = fixture.relay.ready();
@@ -1937,7 +1978,7 @@ pub(crate) mod tests {
 			let publish = Publish::stdin(
 				&origin,
 				"pt.hang",
-				moq_net::Instance::random(),
+				moq_net::Identity::random(),
 				&PublishFormat::TsPassthrough { pcr_pid: None },
 				Default::default(),
 			)
@@ -1993,8 +2034,8 @@ pub(crate) mod tests {
 				let first = kio::clock::timeout(WAIT, track.recv_group()).await.unwrap().unwrap();
 				(track, first)
 			};
-			// Each group's start and frames, read until the track ends. A read cut off as
-			// stale leaves `None` for that group's frames, and a marker leaves none.
+			// Each group's start and frames, read until the track ends. A group that failed
+			// leaves `None` for its frames, and a marker leaves none.
 			let read = |(mut track, first): (moq_net::track::Subscriber, Option<moq_net::group::Consumer>)| {
 				tokio::spawn(kio::clock::timeout(WAIT, async move {
 					let mut groups = Vec::new();
@@ -2009,12 +2050,11 @@ pub(crate) mod tests {
 									.unwrap()
 									.push(hang::container::Frame::decode(frame.payload).unwrap()),
 								Ok(None) => break,
-								// Cut here, or by the relay.
-								Err(moq_net::Error::Old | moq_net::Error::Stream(moq_net::StreamError::Old)) => {
+								// Cut here, or by the relay: a failed group is a gap the read moves past.
+								Err(_) => {
 									frames = None;
 									break;
 								}
-								Err(err) => panic!("{err}"),
 							}
 						}
 						groups.push((group.start, frames));
@@ -2026,8 +2066,12 @@ pub(crate) mod tests {
 			};
 			let recording = read(
 				start(
-					moq_net::track::Subscription::default()
-						.with_delay(moq_net::track::Delay::default().with_max(RECORDING_MAX_AGE)),
+					moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+						moq_net::track::Start::Live {
+							min: Some(RECORDING_MAX_AGE),
+							max: Some(RECORDING_MAX_AGE),
+						},
+					)]),
 				)
 				.await,
 			);
@@ -2085,8 +2129,12 @@ pub(crate) mod tests {
 			if version.starts_with("moq-lite") {
 				let late = read(
 					start(
-						moq_net::track::Subscription::default()
-							.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(10))),
+						moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+							moq_net::track::Start::Live {
+								min: Some(Duration::from_secs(10)),
+								max: Some(Duration::from_secs(10)),
+							},
+						)]),
 					)
 					.await,
 				)
@@ -2140,7 +2188,10 @@ pub(crate) mod tests {
 			.value;
 		let clock = catalog.sync.clock.expect("the catalog advertises a clock");
 		let (name, config) = catalog.video.renditions.iter().next().expect("a video rendition");
-		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
+		// The import already finished, so the default live join's zero max would age its last
+		// group out as the wall clock passes its span: read the whole clip as history instead.
+		let history = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::ALL]);
+		let track = consumer.track(name).unwrap().subscribe(history).await.unwrap();
 		let container = moq_mux::catalog::hang::Container::try_from(config).unwrap();
 		let first = next_frame(&mut Consumer::new(track, container)).await.timestamp;
 		assert!(
@@ -2390,7 +2441,7 @@ pub(crate) mod tests {
 			let publish = Publish::stdin(
 				&origin,
 				"demo",
-				moq_net::Instance::random(),
+				moq_net::Identity::random(),
 				&format,
 				Default::default(),
 			)
@@ -2484,12 +2535,12 @@ pub(crate) mod tests {
 		);
 	}
 
-	/// A source whose clock steps back republishes the path under a new instance, announced once
-	/// its catalog goes out, with the sections the first instance's catalog carried. The new
-	/// catalog reuses the first instance's mux rate, so an export of it needn't wait on a fresh
+	/// A source whose clock steps back republishes the path under a new identity, announced once
+	/// its catalog goes out, with the sections the first identity's catalog carried. The new
+	/// catalog reuses the first identity's mux rate, so an export of it needn't wait on a fresh
 	/// measurement window.
 	#[tokio::test(start_paused = true)]
-	async fn a_clock_step_republishes_under_a_new_instance() {
+	async fn a_clock_step_republishes_under_a_new_identity() {
 		// 5 s of H.264 and AAC at a constant 400 kb/s, its clock on PID 0x100.
 		const CLIP: &[u8] = include_bytes!("../../moq-mux/src/container/ts/test_data/bbb5s_cbr.ts");
 		// Its first 1.5 s: short of a measurement window, so only a reused rate is in the catalog.
@@ -2499,7 +2550,7 @@ pub(crate) mod tests {
 
 		let origin = moq_tokio::origin::spawn();
 		let mut announced = origin.consume().announced();
-		let first = moq_net::Instance::random();
+		let first = moq_net::Identity::random();
 		let publish = Publish::stdin(
 			&origin,
 			"demo",
@@ -2529,19 +2580,19 @@ pub(crate) mod tests {
 		let (mut stdin, input_end) = tokio::io::duplex(2 * CLIP.len() + flag.len());
 		let mut import = std::pin::pin!(decode(decoder, catalog, input_end, publication));
 
-		// The instance of the next instance announced on the path.
+		// The identity of the next identity announced on the path.
 		let mut next = async |import: &mut std::pin::Pin<&mut _>| {
 			tokio::select! {
 				res = import => panic!("the import returned before its input ended: {res:?}"),
 				_ = kio::clock::sleep(Duration::from_secs(30)) => panic!("never announced"),
-				instance = async {
+				identity = async {
 					loop {
 						use moq_net::announce::Event;
 						if let Event::Present(announce) = announced.next().await.unwrap() {
-							break announce.route.instance().clone();
+							break announce.route.identity().clone();
 						}
 					}
-				} => instance,
+				} => identity,
 			}
 		};
 		tokio::io::AsyncWriteExt::write_all(&mut stdin, CLIP).await.unwrap();
@@ -2553,22 +2604,22 @@ pub(crate) mod tests {
 			.ext
 			.mpegts
 			.mux_rate
-			.expect("the first instance measured its rate");
+			.expect("the first identity measured its rate");
 		drop(catalogs);
 
 		// The encoder restarts its clock and plays the clip again: a rewind, flagged.
 		tokio::io::AsyncWriteExt::write_all(&mut stdin, &[&flag[..], HEAD].concat())
 			.await
 			.unwrap();
-		assert_ne!(next(&mut import).await, first, "the new instance has its own instance");
+		assert_ne!(next(&mut import).await, first, "the new identity has its own identity");
 		let broadcast = origin.consume().request("demo", None).await.unwrap();
 		let mut catalogs = hang::catalog::Catalog::<ts::Ext>::subscribe(&broadcast).await.unwrap();
 		let catalog = catalogs.next().await.unwrap().expect("a catalog").value;
-		assert!(catalog.echo.is_some(), "the new instance solicits feedback too");
+		assert!(catalog.echo.is_some(), "the new identity solicits feedback too");
 		assert_eq!(
 			catalog.ext.mpegts.mux_rate,
 			Some(rate),
-			"the new instance reuses the rate"
+			"the new identity reuses the rate"
 		);
 		// Its first group is already out with the catalog.
 		let (name, _) = catalog.video.renditions.iter().next().expect("a video rendition");
@@ -2577,7 +2628,7 @@ pub(crate) mod tests {
 			.recv_group()
 			.await
 			.unwrap()
-			.expect("the new instance's first group");
+			.expect("the new identity's first group");
 		drop(stdin);
 		import.await.unwrap();
 	}
@@ -2598,7 +2649,7 @@ pub(crate) mod tests {
 		let publish = Publish::stdin(
 			&origin,
 			"demo",
-			moq_net::Instance::random(),
+			moq_net::Identity::random(),
 			&PublishFormat::Ts { program: None },
 			Default::default(),
 		)
@@ -2610,7 +2661,7 @@ pub(crate) mod tests {
 		let Source::Stream { decoder, catalog } = publish.source else {
 			panic!("a stream source");
 		};
-		let mut instance = Instance {
+		let mut identity = Identity {
 			decoder,
 			catalog,
 			pending: None,
@@ -2623,8 +2674,8 @@ pub(crate) mod tests {
 		let mut listed = false;
 		let mut output = [Vec::new(), Vec::new()];
 		for chunk in CLIP.iter().chain(CLIP).copied().collect::<Vec<_>>().chunks(8 * 188) {
-			if let Some(republished) = feed(&mut instance.decoder, &mut instance.pending, chunk).unwrap() {
-				instance
+			if let Some(republished) = feed(&mut identity.decoder, &mut identity.pending, chunk).unwrap() {
+				identity
 					.republished(&Sections::default(), republished, &mut log)
 					.unwrap();
 			}
@@ -2659,14 +2710,14 @@ pub(crate) mod tests {
 			}
 			tokio::time::advance(Duration::from_micros(30_080)).await;
 		}
-		let Instance {
+		let Identity {
 			decoder,
 			mut catalog,
 			control,
 			broadcast,
 			pending,
 			report,
-		} = instance;
+		} = identity;
 		let decoder = decoder.finish().unwrap();
 		catalog.finish().unwrap();
 		drop((decoder, catalog, control, broadcast, pending, report));
@@ -2735,14 +2786,14 @@ pub(crate) mod tests {
 			(PublishFormat::Ts { program: None }, Vec::new()),
 			(PublishFormat::Ts { program: Some(1) }, tables),
 			(PublishFormat::Flv, flv_header),
-			(PublishFormat::Avc3, aud),
+			(PublishFormat::H264, aud),
 		] {
 			let origin = moq_tokio::origin::spawn();
 			let mut announced = origin.consume().announced();
 			let publish = Publish::stdin(
 				&origin,
 				"demo",
-				moq_net::Instance::random(),
+				moq_net::Identity::random(),
 				&format,
 				Default::default(),
 			)
@@ -2885,7 +2936,7 @@ pub(crate) mod tests {
 	/// Read the first frame of a verbatim track back as raw bytes.
 	async fn read_frame(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<u8> {
 		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = Consumer::new(track, Container::Legacy(moq_mux::container::Kind::Data));
+		let mut reader = Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
 		let frame = kio::clock::timeout(Duration::from_secs(1), next_frame(&mut reader))
 			.await
 			.expect("verbatim read timed out");

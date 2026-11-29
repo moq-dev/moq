@@ -3,10 +3,12 @@ import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { accept } from "../connection/accept.ts";
 import { connect } from "../connection/connect.ts";
+import { defined } from "../defined.test-util.ts";
 import { hooks } from "../internal.ts";
 import { createMockTransportPair } from "../mock.ts";
 import { Producer } from "../origin.ts";
 import * as Path from "../path.ts";
+import { withMax } from "../subscription.test-util.ts";
 import { Timestamp } from "../time.ts";
 import { ALPN_06, ALPN_07_WIP } from "./version.ts";
 
@@ -18,8 +20,8 @@ for (const downstream of [ALPN_06, ALPN_07_WIP]) {
 		const destination = new Producer();
 		const broadcastRoute = source.route(Path.from("compressed"), { hidden: true });
 		const broadcast = broadcastRoute.broadcast;
-		const datagrams = broadcast.createDatagrams("data");
-		const track = broadcast.createTrack("data", { compression: "deflate" });
+		const datagrams = defined(broadcast.createDatagrams("data"));
+		const track = defined(broadcast.createTrack("data", { compression: "deflate" }));
 		broadcastRoute.announce();
 		const peers: { abort(): void }[] = [];
 		async function link(publish: Producer, consume: Producer, alpn: string) {
@@ -44,7 +46,7 @@ for (const downstream of [ALPN_06, ALPN_07_WIP]) {
 			const active = await request.broadcast();
 			const remote = active.track("data");
 			expect((await remote.info()).compression).toBe(downstream === ALPN_07_WIP ? "deflate" : "none");
-			const reader = remote.subscribe({ delay: { max: Duration.millis(1000) } });
+			const reader = remote.subscribe(withMax({ delay: { max: Duration.millis(1000) } }));
 			const group = hooks.appendNext(track);
 			const payloads = [new Uint8Array(4096).fill(7), new Uint8Array(), new Uint8Array(4096).fill(7)];
 			for (const payload of payloads) group.writeFrame({ payload, timestamp: Timestamp.unscaled(group.start) });

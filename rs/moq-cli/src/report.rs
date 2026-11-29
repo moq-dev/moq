@@ -53,8 +53,10 @@ impl<T: serde::Serialize> ReportTrack<T> {
 		let info = moq_net::track::Info::default()
 			.with_priority(PRIORITY)
 			.with_compression(moq_net::track::Compression::Deflate)
-			.with_refresh(8);
-		let track = broadcast.create_track(name, info)?;
+			.with_refresh(moq_net::track::Refresh::default().with_ratio(8));
+		let track = broadcast
+			.create_track(name, info)
+			.ok_or_else(|| anyhow::anyhow!("the track {name} already exists"))?;
 		Ok(Self {
 			track: Some(moq_json::snapshot::Producer::new(track.clone(), Default::default())),
 			inner: track,
@@ -63,11 +65,7 @@ impl<T: serde::Serialize> ReportTrack<T> {
 
 	/// Publish `value`, unless nobody subscribes.
 	fn update(&mut self, value: &T) {
-		if self
-			.track
-			.as_ref()
-			.is_some_and(|track| track.demand().wanted().is_some())
-		{
+		if self.track.as_ref().is_some_and(|track| track.demand().wanted()) {
 			self.write(value);
 		}
 	}
@@ -177,7 +175,7 @@ impl Stats {
 	) -> anyhow::Result<Self> {
 		let tracks = ReportTrack::create(broadcast, STATS_TRACK)?;
 		let mut catalog = catalog.clone();
-		let mut guard = catalog.modify()?;
+		let mut guard = catalog.modify(catalog.next_timestamp())?;
 		guard.stats = Some(hang::catalog::Stats::new(STATS_TRACK));
 		guard.commit()?;
 		Ok(Self {
@@ -272,7 +270,7 @@ struct Feedback {
 /// `<prefix>/<name>.echo` broadcast whose `feedback.json` reports what each rendition the export
 /// reads has received, the connection's transport, and any MPEG-TS sections. Each catalog update
 /// reconciles it: a removed section or a changed path retracts the broadcast it replaces. It
-/// follows the catalog of the instance the export first reads, and ends when the export does.
+/// follows the catalog of the identity the export first reads, and ends when the export does.
 pub struct Echo {
 	target: EchoTarget,
 	source: moq_mux::Source,
@@ -363,7 +361,7 @@ impl Echo {
 			.origin
 			.route(path, moq_net::origin::RouteOptions::hidden())?;
 		let tracks = ReportTrack::create(&mut broadcast.broadcast().clone(), hang::echo::TRACK)?;
-		// A fresh instance, so a reader sees a replaced feedback broadcast as a restart.
+		// A fresh identity, so a reader sees a replaced feedback broadcast as a restart.
 		broadcast.announce()?;
 		Ok(Feedback {
 			path: path.clone(),
@@ -400,7 +398,7 @@ impl Echo {
 /// The next catalog update, or never once there is no catalog to read.
 async fn next<S: Stream>(catalog: &mut Option<S>) -> moq_mux::Result<Option<moq_mux::catalog::hang::Catalog<S::Ext>>> {
 	match catalog {
-		Some(catalog) => catalog.next().await,
+		Some(catalog) => Ok(catalog.next().await?.map(|timed| timed.value)),
 		None => std::future::pending().await,
 	}
 }
@@ -500,9 +498,8 @@ async fn write_echo(
 				let event = event.context("announcements ended")?;
 				let (announce, active) = match event {
 					moq_net::announce::Event::Present(announce) => (announce, true),
-					moq_net::announce::Event::Absent(announce) | moq_net::announce::Event::Offline(announce) => (announce, false),
-					// A reader rides out its path being held.
-					moq_net::announce::Event::Available(_) | moq_net::announce::Event::Unavailable(_) => continue,
+					moq_net::announce::Event::Absent(announce) => (announce, false),
+					_ => continue,
 				};
 				let path = announce.prefix;
 				if !path.has_prefix(&prefix) || !hang::echo::is_echo(&path) {
@@ -578,7 +575,7 @@ async fn read_echo(origin: moq_net::origin::Consumer, path: moq_net::Path, lines
 		Ok(following) => following,
 		Err(err) => return tracing::debug!(%err, path = %path.as_str(), "stopped reading feedback"),
 	};
-	// The instance being read; a restarted publisher replaces it, and going offline keeps it
+	// The identity being read; a restarted publisher replaces it, and going offline keeps it
 	// draining its final snapshot.
 	let mut reading = None;
 	loop {
@@ -604,7 +601,7 @@ async fn read_echo(origin: moq_net::origin::Consumer, path: moq_net::Path, lines
 	}
 }
 
-/// Write one publisher instance's feedback to `lines` until its track ends or `lines` closes.
+/// Write one publisher identity's feedback to `lines` until its track ends or `lines` closes.
 async fn read_feedback(
 	broadcast: moq_net::broadcast::Consumer,
 	path: moq_net::Path,
@@ -663,7 +660,10 @@ mod tests {
 		}
 
 		let mut late = track.consume();
-		assert_eq!(track.demand().wanted(), Some(1), "the join asks for a fresh group");
+		assert!(
+			track.demand().poll_refresh(&kio::Waiter::noop()).is_ready(),
+			"the join asks for a fresh group"
+		);
 		report.write(&serde_json::json!({ "n": 100 }));
 		assert_eq!(late.largest().await.map(|position| position.group), Some(1));
 	}

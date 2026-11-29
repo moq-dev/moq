@@ -26,15 +26,12 @@ func checkSubscription(_ subscription: Subscription?) throws {
 
 func checkTrackInfo(_ info: TrackInfo?) throws {
     try checkDuration(info?.maxAge, "maxAge")
-}
-
-func checkFetch(_ options: FetchGroupOptions?) throws {
-    try checkDuration(options?.maxDelay, "maxDelay")
+    try checkDuration(info?.refresh.interval, "refresh.interval")
 }
 
 func checkQuic(_ quic: QuicConfig) throws {
     try checkDuration(quic.idleTimeout, "quic.idleTimeout")
-    try checkDuration(quic.keepAlive, "quic.keepAlive")
+    try checkDuration(quic.pingInterval, "quic.pingInterval")
 }
 
 func checkBackoff(_ backoff: Backoff) throws {

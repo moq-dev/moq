@@ -2,6 +2,7 @@
 // says about discovery and routing in order: as a subscriber the edits of the prefixes it asks
 // for, and as a publisher the routes and claims answering what its peer asks for.
 
+import { peerEnded } from "../error.ts";
 import { Writer } from "../stream.ts";
 import { type AnnounceBroadcast, encodeAnnounceBroadcast } from "./announce.ts";
 import { DataType } from "./stream.ts";
@@ -17,6 +18,8 @@ export class AnnounceStream {
 	// The last write queued, which the next one follows.
 	#tail: Promise<void> = Promise.resolve();
 	#finished = false;
+	// A claim was sent, which only this stream's FIN ends.
+	#announced = false;
 	#break!: (err: unknown) => void;
 
 	/**
@@ -58,6 +61,7 @@ export class AnnounceStream {
 	 */
 	send(...msgs: AnnounceBroadcast[]): Promise<void> {
 		if (this.#finished) return Promise.reject(new Error("the Announce Stream finished"));
+		if (msgs.some((msg) => msg.status === "start")) this.#announced = true;
 		const sent = this.#tail.then(async () => {
 			const writer = await this.#open();
 			for (const msg of msgs) await encodeAnnounceBroadcast(writer, msg, this.#version);
@@ -68,7 +72,8 @@ export class AnnounceStream {
 
 	/**
 	 * This side is leaving the session: finish the stream once everything sent is written, and
-	 * wait for the peer to take it. A stream that never opened stays unopened.
+	 * wait for the peer to take it when it carried a claim the FIN ends, or to stop it as it
+	 * leaves. A stream that never opened stays unopened.
 	 */
 	finish(): Promise<void> {
 		this.#finished = true;
@@ -78,7 +83,11 @@ export class AnnounceStream {
 			if (!opened) return;
 			const writer = await opened;
 			writer.close();
-			await writer.closed;
+			if (!this.#announced) return;
+			// A peer that stopped the stream as its session closed is leaving too: nothing is owed.
+			await writer.closed.catch((err: unknown) => {
+				if (!peerEnded(err)) throw err;
+			});
 		});
 		this.#tail = done.catch(() => {});
 		return done;

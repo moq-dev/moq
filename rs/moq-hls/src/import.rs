@@ -230,7 +230,7 @@ impl Fetcher {
 
 		// reqwest reads rustls's process default and panics without one, so install rind's
 		// unless the host already chose a provider.
-		moq_crypto::provider::install_default()?;
+		moq_crypto::provider::install_default();
 
 		let client = Client::builder()
 			.user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")))
@@ -436,7 +436,8 @@ impl Sink {
 		// A reservation (not a bare clone) so this init's tracks publish together.
 		// The pass holds a separate reservation across every rendition; this one
 		// only covers the tracks this init segment declares.
-		Fmp4::new(self.broadcast.clone(), self.timebase.reserve())
+		Fmp4::new(self.broadcast.clone(), self.catalog.reserve())
+			.with_timebase(self.timebase.clone())
 			.with_select(select.clone())
 			.with_cmaf(self.cmaf)
 	}
@@ -639,6 +640,10 @@ impl TrackState {
 			if segment.map.is_some() {
 				map = segment.map.as_ref();
 			}
+			if is_gap(segment) {
+				self.skip_gap(segment, base, sequence)?;
+				continue;
+			}
 			// m3u8-rs only attaches `EXT-X-MAP` to the segment directly after the tag, so
 			// on every segment but that one this is the map carried down from the prefix.
 			if let Some(map) = map {
@@ -686,6 +691,22 @@ impl TrackState {
 			discontinuity: None,
 		});
 		info!(label = %self.label, "loaded HLS init segment generation");
+		Ok(())
+	}
+
+	/// Pass over an `EXT-X-GAP` entry without requesting it: the source has no media there, so its
+	/// URI is not loaded. Open groups close without an end, as for a skipped sequence, so a reader
+	/// sees the gap rather than a group that seems to run up to the media after it.
+	fn skip_gap(&mut self, segment: &MediaSegment, base: &Url, sequence: u64) -> Result<()> {
+		// A gap keeps its slot in a byte-range chain, so the next implicit offset follows it.
+		if !segment.uri.is_empty() {
+			let url = resolve_uri(base, &segment.uri)?;
+			self.media_range.resolve(url, segment.byte_range.as_ref())?;
+		}
+		if let Some(generation) = self.generation.as_mut() {
+			generation.importer.rejoin()?;
+		}
+		self.next_sequence = Some(sequence + 1);
 		Ok(())
 	}
 
@@ -1160,13 +1181,20 @@ fn select_audio<'a>(master: &'a MasterPlaylist, group_id: &str) -> Option<&'a Al
 }
 
 fn select_variants(master: &MasterPlaylist) -> Vec<&VariantStream> {
-	// Map codec strings into a coarse "family" so we can prefer H.264 over others.
+	// Map codec strings into a coarse "family", for each video codec the fMP4 importer reads.
 	fn codec_family(codec: &str) -> Option<&'static str> {
-		if codec.starts_with("avc1.") || codec.starts_with("avc3.") {
-			Some("h264")
-		} else {
-			None
-		}
+		const FAMILIES: &[(&str, &str)] = &[
+			("avc1.", "h264"),
+			("avc3.", "h264"),
+			("hvc1.", "hevc"),
+			("hev1.", "hevc"),
+			("av01.", "av1"),
+			("vp09.", "vp9"),
+		];
+		FAMILIES
+			.iter()
+			.find(|(prefix, _)| codec.starts_with(prefix))
+			.map(|(_, family)| *family)
 	}
 
 	// Extract the first *video* codec token from the CODECS attribute. A list like
@@ -1199,8 +1227,9 @@ fn select_variants(master: &MasterPlaylist) -> Vec<&VariantStream> {
 		return Vec::new();
 	}
 
-	// Prefer families in this order, falling back to the first available.
-	const FAMILY_PREFERENCE: &[&str] = &["h264"];
+	// Prefer the families more players decode: H.264 everywhere, then AV1 and VP9 in every modern
+	// browser, then HEVC, which many decode only in hardware.
+	const FAMILY_PREFERENCE: &[&str] = &["h264", "av1", "vp9", "hevc"];
 
 	let families_present: Vec<&str> = candidates.iter().map(|(_, _, fam)| *fam).collect();
 
@@ -1268,6 +1297,11 @@ fn sequence_end(playlist: &MediaPlaylist) -> Result<u64> {
 			kind: SequenceKind::Media,
 			value: playlist.media_sequence,
 		})
+}
+
+/// The segment carries `EXT-X-GAP`: its media is missing and its URI must not be loaded.
+fn is_gap(segment: &MediaSegment) -> bool {
+	segment.unknown_tags.iter().any(|tag| tag.tag == "X-GAP")
 }
 
 /// Advance the running discontinuity sequence, rejecting a u64 wrap on absurd input.
@@ -1661,6 +1695,24 @@ mod tests {
 		let (_, master) = m3u8_rs::parse_master_playlist(master).unwrap();
 		let variants = select_variants(&master);
 		assert_eq!(variants.len(), 1);
+	}
+
+	/// A master without H.264 imports its HEVC, AV1, or VP9 variants, and a mix takes the family
+	/// more players decode.
+	#[test]
+	fn select_variants_imports_other_video_codecs() {
+		for codec in ["hvc1.1.6.L93.B0", "hev1.1.6.L93.B0", "av01.0.04M.08", "vp09.00.10.08"] {
+			let master =
+				format!("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,CODECS=\"mp4a.40.2,{codec}\"\nvideo.m3u8\n");
+			let (_, master) = m3u8_rs::parse_master_playlist(master.as_bytes()).unwrap();
+			assert_eq!(select_variants(&master).len(), 1, "{codec}");
+		}
+		let master = b"#EXTM3U\n\
+			#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,CODECS=\"hvc1.1.6.L120.B0\"\nhevc.m3u8\n\
+			#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080,CODECS=\"av01.0.08M.08\"\nav1.m3u8\n";
+		let (_, master) = m3u8_rs::parse_master_playlist(master).unwrap();
+		let uris: Vec<&str> = select_variants(&master).iter().map(|v| v.uri.as_str()).collect();
+		assert_eq!(uris, ["av1.m3u8"]);
 	}
 
 	/// Same resolution at two bitrates: re-publish the better one, deterministically.
@@ -2395,8 +2447,7 @@ mod tests {
 		let mut out = Vec::new();
 		loop {
 			let mut group = match subscriber.poll_next_group(&kio::Waiter::noop()) {
-				Poll::Ready(Ok(Some(moq_net::track::Item::Group(group)))) => group,
-				Poll::Ready(Ok(Some(moq_net::track::Item::Gap { .. }))) => continue,
+				Poll::Ready(Ok(Some(group))) => group,
 				Poll::Pending | Poll::Ready(Ok(None)) => break,
 				Poll::Ready(Err(error)) => return (out, Some(error)),
 			};
@@ -2447,6 +2498,7 @@ mod tests {
 		for (index, &micros) in stamps.iter().enumerate() {
 			let frame = moq_mux::container::Frame {
 				timestamp: moq_net::Timestamp::from_micros(micros).unwrap(),
+				decode: None,
 				duration: Some(moq_net::Timestamp::from_micros(20_000).unwrap()),
 				payload: Bytes::from_static(&[0x78, 0x00, 0x00, 0x00]),
 				keyframe: true,
@@ -2502,8 +2554,12 @@ mod tests {
 			.clone()
 		};
 		let before_name = name(&catalog.snapshot());
-		let replay = moq_net::track::Subscription::default()
-			.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(3600)));
+		let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(Duration::from_secs(3600)),
+				max: Some(Duration::from_secs(3600)),
+			},
+		)]);
 		let mut old = consumer
 			.track(&before_name)
 			.unwrap()
@@ -2568,6 +2624,126 @@ mod tests {
 				assert_eq!(case.old_groups, [5_000_000, 7_000_000, 9_000_000]);
 			}
 		}
+	}
+
+	/// A live playlist that declares a segment missing (`EXT-X-GAP`, as the exporter lists a grid
+	/// slot no group starts in) is followed past it across reloads: the gap's URI, which answers
+	/// 404, is never requested, the sequence advances over it, and the media after it is delivered
+	/// as a group of its own.
+	#[tokio::test]
+	async fn a_declared_gap_is_skipped_and_the_media_after_it_delivered() {
+		kio::clock::host_time(); // real TCP sockets
+		for cmaf in [false, true] {
+			let dir = temp_dir();
+			let muxer = synth(true);
+			write_synth(&dir, &muxer, "", &[5_000_000, 7_000_000, 9_000_000]);
+			let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+			// `1.m4s` is the gap: the server has nothing for it.
+			let routes = Arc::new(std::sync::Mutex::new(HashMap::from([
+				("/init.mp4".to_string(), read("init.mp4")),
+				("/0.m4s".to_string(), read("0.m4s")),
+				("/2.m4s".to_string(), read("2.m4s")),
+			])));
+			let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+			let address = listener.local_addr().unwrap();
+			let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+			let server = serve_routes(listener, routes.clone(), requested.clone());
+			let set_playlist = |body: &str| {
+				routes
+					.lock()
+					.unwrap()
+					.insert("/media.m3u8".to_string(), body.as_bytes().to_vec());
+			};
+
+			let head =
+				"#EXTM3U\n#EXT-X-VERSION:8\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\n0.m4s\n";
+			let gap = format!("{head}#EXT-X-GAP\n#EXTINF:2,\n1.m4s\n");
+			set_playlist(head);
+
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let consumer = broadcast.consume();
+			let catalog = CatalogProducer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+			let mut cfg = Config::new(Url::parse(&format!("http://{address}/media.m3u8")).unwrap());
+			cfg.cmaf = cmaf;
+			let mut import = Import::new(broadcast, catalog.clone(), cfg).unwrap();
+			import.init().await.unwrap();
+
+			let name = catalog.snapshot().video.renditions.keys().next().unwrap().clone();
+			let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(Duration::from_secs(3600)),
+					max: Some(Duration::from_secs(3600)),
+				},
+			)]);
+			let mut track = consumer
+				.track(&name)
+				.unwrap()
+				.subscribe(replay)
+				.await
+				.unwrap()
+				.ordered();
+
+			// The reload ends on the gap: nothing is fetched for it, and the cursor moves past it.
+			set_playlist(&gap);
+			let step = import.step(OnError::Warn).await.unwrap();
+			assert!(step.failed.is_none(), "cmaf={cmaf}: {:?}", step.failed);
+			assert_eq!(import.video[0].next_sequence, Some(2), "cmaf={cmaf}");
+
+			// The next reload lists the media after it.
+			set_playlist(&format!("{gap}#EXTINF:2,\n2.m4s\n"));
+			let step = import.step(OnError::Warn).await.unwrap();
+			assert!(step.failed.is_none(), "cmaf={cmaf}: {:?}", step.failed);
+			assert_eq!(step.wrote_segments, 1, "cmaf={cmaf}");
+			assert_eq!(import.video[0].next_sequence, Some(3), "cmaf={cmaf}");
+
+			let (groups, terminal) = group_stamps(&mut track);
+			assert!(terminal.is_none(), "cmaf={cmaf}: {terminal:?}");
+			assert_eq!(groups, [5_000_000, 9_000_000], "cmaf={cmaf}");
+			assert!(
+				!requested.lock().unwrap().iter().any(|path| path == "/1.m4s"),
+				"cmaf={cmaf}: the gap was requested"
+			);
+
+			drop(import.finish().unwrap());
+			server.abort();
+			std::fs::remove_dir_all(dir).unwrap();
+		}
+	}
+
+	/// A segment the playlist does not mark as a gap still fails when its URI answers 404.
+	#[tokio::test]
+	async fn an_unmarked_missing_segment_still_fails() {
+		kio::clock::host_time(); // real TCP sockets
+		let dir = temp_dir();
+		let muxer = synth(true);
+		write_synth(&dir, &muxer, "", &[5_000_000]);
+		let head = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\n0.m4s\n";
+		let routes = Arc::new(std::sync::Mutex::new(HashMap::from([
+			("/init.mp4".to_string(), std::fs::read(dir.join("init.mp4")).unwrap()),
+			("/0.m4s".to_string(), std::fs::read(dir.join("0.m4s")).unwrap()),
+			("/media.m3u8".to_string(), head.as_bytes().to_vec()),
+		])));
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let address = listener.local_addr().unwrap();
+		let server = serve_routes(listener, routes.clone(), Default::default());
+
+		let mut broadcast = moq_net::broadcast::Info::new().produce();
+		let catalog = CatalogProducer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+		let cfg = Config::new(Url::parse(&format!("http://{address}/media.m3u8")).unwrap());
+		let mut import = Import::new(broadcast, catalog, cfg).unwrap();
+		import.init().await.unwrap();
+
+		routes.lock().unwrap().insert(
+			"/media.m3u8".to_string(),
+			format!("{head}#EXTINF:2,\n1.m4s\n").into_bytes(),
+		);
+		let step = import.step(OnError::Warn).await.unwrap();
+		assert!(step.failed.is_some(), "a 404 for a listed segment is a failure");
+		assert_eq!(import.video[0].next_sequence, Some(1), "the missing segment is retried");
+
+		drop(import.finish().unwrap());
+		server.abort();
+		std::fs::remove_dir_all(dir).unwrap();
 	}
 
 	const DISCONTINUITY: &str = "#EXT-X-DISCONTINUITY\n";
@@ -2662,8 +2838,12 @@ mod tests {
 
 	/// Every frame timestamp `name` carries so far, in microseconds, without waiting for more.
 	async fn stamps(consumer: &moq_net::broadcast::Consumer, name: &str) -> Vec<u128> {
-		let replay = moq_net::track::Subscription::default()
-			.with_delay(moq_net::track::Delay::default().with_max(std::time::Duration::from_secs(3600)));
+		let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(std::time::Duration::from_secs(3600)),
+				max: Some(std::time::Duration::from_secs(3600)),
+			},
+		)]);
 		let mut track = consumer.track(name).unwrap().subscribe(replay).await.unwrap();
 		let mut out = Vec::new();
 		while let Poll::Ready(Ok(Some(mut group))) = track.poll_recv_group(&kio::Waiter::noop()) {
@@ -2860,6 +3040,7 @@ video.m3u8
 		let published_early = match consumer.poll_next(&kio::Waiter::noop()) {
 			Poll::Pending => false,
 			Poll::Ready(Ok(Some(snapshot))) => {
+				let snapshot = snapshot.value;
 				assert!(
 					!snapshot.video.renditions.is_empty() && !snapshot.audio.renditions.is_empty(),
 					"first catalog listed video {} and audio {}",
@@ -2877,7 +3058,7 @@ video.m3u8
 
 		if !published_early {
 			let snapshot = match consumer.poll_next(&kio::Waiter::noop()) {
-				Poll::Ready(Ok(Some(snapshot))) => snapshot,
+				Poll::Ready(Ok(Some(snapshot))) => snapshot.value,
 				other => panic!("expected the first catalog, got {other:?}"),
 			};
 			assert!(!snapshot.video.renditions.is_empty(), "video rendition missing");
@@ -2931,6 +3112,42 @@ video.m3u8
 						&body[start..=end],
 					),
 					None => http_response("200 OK", &[], body),
+				};
+				stream.write_all(&response).await.unwrap();
+			}
+		})
+	}
+
+	/// Answer each request from `routes`, which the test may change between reloads, and 404 any
+	/// path it lacks, recording every path requested.
+	fn serve_routes(
+		listener: TcpListener,
+		routes: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+		requested: Arc<std::sync::Mutex<Vec<String>>>,
+	) -> tokio::task::JoinHandle<()> {
+		tokio::spawn(async move {
+			loop {
+				let (mut stream, _) = listener.accept().await.unwrap();
+				let mut request = Vec::new();
+				loop {
+					let mut chunk = [0; 1024];
+					let read = stream.read(&mut chunk).await.unwrap();
+					if read == 0 {
+						break;
+					}
+					request.extend_from_slice(&chunk[..read]);
+					if request.windows(4).any(|window| window == b"\r\n\r\n") {
+						break;
+					}
+				}
+				let Some(path) = request_path(&request) else {
+					continue;
+				};
+				requested.lock().unwrap().push(path.to_string());
+				let body = routes.lock().unwrap().get(path).cloned();
+				let response = match body {
+					Some(body) => http_response("200 OK", &[], &body),
+					None => http_response("404 Not Found", &[], b""),
 				};
 				stream.write_all(&response).await.unwrap();
 			}

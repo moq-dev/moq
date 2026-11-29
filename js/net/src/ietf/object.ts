@@ -1,11 +1,11 @@
 import { ProtocolViolation, StreamCode, Stream as StreamError } from "../error.ts";
 import { decodePayload } from "../payload.ts";
 import type { Cursor, Reader } from "../stream.ts";
-import { concat, encodeVarint, Writer } from "../stream.ts";
+import { asIetf, concat, encodeVarint, Writer } from "../stream.ts";
 import { type Timescale, Timestamp } from "../time.ts";
 import { U64 } from "../util/u64.ts";
 import { DEFAULT_WIRE } from "./priority.ts";
-import { type IetfVersion, Version } from "./version.ts";
+import { type IetfVersion, isDraft23, Version } from "./version.ts";
 
 // Implementation limit for object extension blocks, independent of the IETF draft.
 const MAX_OBJECT_EXTENSIONS = 64 * 1024;
@@ -18,8 +18,9 @@ export function statusDefined(status: number): boolean {
 	return status === 0 || status === GROUP_END || status === END_OF_TRACK;
 }
 
-// MOQ Object Property ids. Prior Group ID Gap is even, so its value is a bare varint.
+// MOQ Object Property ids. Both are even, so their values are bare varints.
 const PRIOR_GROUP_ID_GAP = 0x3cn;
+const TIMESTAMP_TIE = 0x40b72n;
 const IMMUTABLE_PROPERTIES = 0x0bn;
 
 // draft-18 adds bit 0x40 (FIRST_OBJECT) to the subgroup header type per spec
@@ -31,20 +32,72 @@ const FIRST_OBJECT_BIT = 0x40;
 const MAX_SAFE_KEY = BigInt(Number.MAX_SAFE_INTEGER);
 
 /**
- * A received object's timestamp: its group's `key`, in the track's `timescale` when it declared
- * one, else {@link Timestamp.unscaled}. Nothing reads time from an object's properties, so every
- * object of a group shares its start. Throws a `RangeError` for a key no timestamp at that scale holds.
+ * Compute the wire `(id, tie)` for a frame at `dts` in group `groupId` following `prior`
+ * (the previous frame's Object ID, if any), per draft-lcurley-moq-timestamp.
  */
-export function objectTime(timescale: Timescale | undefined, key: bigint): Timestamp {
+export function timestampObjectId(
+	groupId: bigint,
+	prior: bigint | undefined,
+	dts: bigint,
+): { id: bigint; tie: bigint } {
+	const minOid = prior === undefined ? 0n : prior + 1n;
+	const desired = dts > groupId ? dts - groupId : 0n;
+	let id = minOid;
+	if (desired > id) id = desired;
+	const tie = groupId + id > dts ? groupId + id - dts : 0n;
+	return { id, tie };
+}
+
+/**
+ * A received object's timestamp: `Group ID + Object ID - tie` in the track's `ID_TIMESCALE`
+ * when declared (per draft-lcurley-moq-timestamp), else {@link Timestamp.unscaled}.
+ */
+export function objectTime(timescale: Timescale | undefined, key: bigint, objectId = 0n, tie = 0n): Timestamp {
 	if (timescale === undefined) return Timestamp.unscaled(key);
-	if (key > MAX_SAFE_KEY) throw new RangeError(`group ${key} is past the latest timestamp`);
-	return new Timestamp(Number(key), timescale);
+	const dts = key + objectId - tie;
+	if (dts < 0n) {
+		throw new StreamError(StreamCode.MalformedTrack, {
+			message: `TIMESTAMP_TIE ${tie} exceeds ${key} + ${objectId}`,
+		});
+	}
+	if (dts > MAX_SAFE_KEY) throw new RangeError(`timestamp ${dts} is past the latest timestamp`);
+	return new Timestamp(Number(dts), timescale);
+}
+
+/** Decoded known object properties from a Properties block. */
+export interface DecodedObjectProperties {
+	groupGap?: bigint;
+	tie?: bigint;
+}
+
+/** Encode the Properties block of an object carrying an optional Prior Group ID Gap and/or Timestamp Tie. */
+export function encodeObjectProperties(
+	{ groupGap, tie }: { groupGap?: bigint; tie?: bigint },
+	version: IetfVersion,
+): Uint8Array | undefined {
+	const parts: Uint8Array[] = [];
+	let prev = 0n;
+	if (groupGap !== undefined && groupGap > 0n) {
+		parts.push(encodeVarint(PRIOR_GROUP_ID_GAP - prev, version), encodeVarint(groupGap, version));
+		prev = PRIOR_GROUP_ID_GAP;
+	}
+	if (tie !== undefined && tie > 0n) {
+		parts.push(encodeVarint(TIMESTAMP_TIE - prev, version), encodeVarint(tie, version));
+	}
+	return parts.length > 0 ? concat(parts) : undefined;
 }
 
 /** Encode the Properties block of an object naming `gap` Group IDs just below its own as never produced. */
 export function encodeGroupGap(gap: bigint, version: IetfVersion): Uint8Array {
-	// The only property, so its type's delta from the previous one is from zero.
 	return concat([encodeVarint(PRIOR_GROUP_ID_GAP, version), encodeVarint(gap, version)]);
+}
+
+/**
+ * Decode an object's Properties block, consuming all of it, for the Prior Group ID Gap and
+ * Timestamp Tie, outside or inside Immutable Properties. Every other property is skipped.
+ */
+export function decodeObjectProperties(c: Cursor): DecodedObjectProperties {
+	return decodeProperties(c, false);
 }
 
 /**
@@ -52,11 +105,12 @@ export function encodeGroupGap(gap: bigint, version: IetfVersion): Uint8Array {
  * or inside Immutable Properties. Every other property is skipped.
  */
 export function decodeGroupGap(c: Cursor): bigint | undefined {
-	return decodeProperties(c, false);
+	return decodeProperties(c, false).groupGap;
 }
 
-function decodeProperties(c: Cursor, immutable: boolean): bigint | undefined {
-	let gap: bigint | undefined;
+function decodeProperties(c: Cursor, immutable: boolean): DecodedObjectProperties {
+	let groupGap: bigint | undefined;
+	let tie: bigint | undefined;
 	let sealed = false;
 	let prevType = 0n;
 	const malformed = (message: string) => new StreamError(StreamCode.MalformedTrack, { message });
@@ -66,9 +120,13 @@ function decodeProperties(c: Cursor, immutable: boolean): bigint | undefined {
 
 		if (id % 2n === 0n) {
 			const value = c.u62();
-			if (id !== PRIOR_GROUP_ID_GAP) continue;
-			if (gap !== undefined) throw malformed("repeated Prior Group ID Gap");
-			gap = value;
+			if (id === PRIOR_GROUP_ID_GAP) {
+				if (groupGap !== undefined) throw malformed("repeated Prior Group ID Gap");
+				groupGap = value;
+			} else if (id === TIMESTAMP_TIE) {
+				if (tie !== undefined) throw malformed("repeated Timestamp Tie");
+				tie = value;
+			}
 			continue;
 		}
 		const length = c.u53();
@@ -78,18 +136,23 @@ function decodeProperties(c: Cursor, immutable: boolean): bigint | undefined {
 		}
 		if (immutable || sealed) throw malformed("nested or repeated Immutable Properties");
 		sealed = true;
-		let inner: bigint | undefined;
+		let inner: DecodedObjectProperties;
 		try {
 			inner = c.exact(length, (e) => decodeProperties(e, true));
 		} catch (err: unknown) {
 			if (err instanceof StreamError) throw err;
 			throw malformed("unreadable Immutable Properties");
 		}
-		if (inner === undefined) continue;
-		if (gap !== undefined) throw malformed("repeated Prior Group ID Gap");
-		gap = inner;
+		if (inner.groupGap !== undefined) {
+			if (groupGap !== undefined) throw malformed("repeated Prior Group ID Gap");
+			groupGap = inner.groupGap;
+		}
+		if (inner.tie !== undefined) {
+			if (tie !== undefined) throw malformed("repeated Timestamp Tie");
+			tie = inner.tie;
+		}
 	}
-	return gap;
+	return { groupGap, tie };
 }
 
 export interface GroupFlags {
@@ -255,12 +318,14 @@ export class Frame {
 	 * the publisher will never produce. Only the group's first object sends one.
 	 */
 	groupGap?: bigint;
+	/** The Timestamp Tie (`0x40B72`) subtracted from `Group ID + Object ID`. */
+	tie?: bigint;
 	/**
 	 * An END_OF_TRACK marker: no object at or past its location exists. At object 0 its group
 	 * does not exist either, so the track ends at that group; later in a group it ends after it.
 	 */
 	endOfTrack: boolean;
-	/** Absolute object ID for a standalone terminal; zero for sequential objects. */
+	/** Absolute object ID for the first object or a standalone terminal; delta minus 1 thereafter. */
 	idDelta = 0;
 	/** An END_OF_TRACK that carries properties, which a track end has nowhere to keep. */
 	hasProperties = false;
@@ -269,11 +334,13 @@ export class Frame {
 		payload,
 		streamed,
 		groupGap,
+		tie,
 		endOfTrack = false,
-	}: { payload?: Uint8Array; streamed?: number; groupGap?: bigint; endOfTrack?: boolean } = {}) {
+	}: { payload?: Uint8Array; streamed?: number; groupGap?: bigint; tie?: bigint; endOfTrack?: boolean } = {}) {
 		this.payload = payload;
 		this.streamed = streamed;
 		this.groupGap = groupGap;
+		this.tie = tie;
 		this.endOfTrack = endOfTrack;
 	}
 
@@ -285,17 +352,16 @@ export class Frame {
 	/**
 	 * Encode this frame using the group flags and negotiated IETF version.
 	 *
-	 * `idDelta` is the first object's absolute Object ID and zero for every
-	 * later one, so a group whose head was trimmed by a filter still puts the true numbering
-	 * on the wire. A {@link streamed} object writes only its header; the caller writes its payload.
+	 * `idDelta` is the first object's absolute Object ID and the gap above `prior + 1` for
+	 * every later one. A {@link streamed} object writes only its header; the caller writes its payload.
 	 */
-	async encode(w: Writer, flags: GroupFlags, version: IetfVersion, idDelta = 0): Promise<void> {
+	async encode(w: Writer, flags: GroupFlags, version: IetfVersion, idDelta: number | bigint = 0): Promise<void> {
 		// Everything before the payload is built in memory and goes out as one write: a stream
 		// write is far costlier than a varint, and a backlog pays it for every object.
 		const header = [encodeVarint(idDelta, version)];
 
 		if (flags.hasExtensions) {
-			const properties = this.groupGap ? encodeGroupGap(this.groupGap, version) : undefined;
+			const properties = encodeObjectProperties({ groupGap: this.groupGap, tie: this.tie }, version);
 			header.push(encodeVarint(properties?.byteLength ?? 0, version));
 			if (properties) header.push(properties);
 		}
@@ -320,19 +386,15 @@ export class Frame {
 	 * Decode a frame using the group flags, at the cursor's negotiated IETF version.
 	 *
 	 * `offset` lets a stream's first object start past zero, reporting its absolute Object ID
-	 * in `idDelta` rather than throwing {@link ObjectIdGap}: that is the live tail of a group
-	 * whose head a joining FETCH or a fill brings.
+	 * in `idDelta` rather than throwing {@link ObjectIdGap}. `sparse` allows arbitrary non-zero
+	 * Object ID deltas on a timed track (draft-lcurley-moq-timestamp).
 	 */
-	static decode(c: Cursor, flags: GroupFlags, offset = false): Frame {
-		// The first object's delta is its absolute Object ID; every later one is the prior ID
-		// plus the delta plus one. moq-lite groups start at object 0 and never skip one, so
-		// a sequential group is a zero delta throughout, and any other value means the group
-		// either starts partway through or has a gap that would renumber the frames after it.
+	static decode(c: Cursor, flags: GroupFlags, offset = false, sparse = false): Frame {
 		let delta = 0;
 		if (flags.hasSubgroupObject) {
-			// A compact stream's first Object ID is its subgroup and any later delta a gap.
-			// Neither is supported, so refuse one of any size before the rest of the object
-			// can fail differently.
+			// A compact stream's first Object ID is its subgroup, and only subgroup 0 is
+			// supported, so refuse one of any size before the rest of the object can fail
+			// differently. Later objects carry plain deltas: decode them without this flag.
 			const id = c.varint();
 			if (!id.equals(U64.ZERO)) throw new ObjectIdGap(id);
 		} else {
@@ -340,6 +402,7 @@ export class Frame {
 		}
 
 		let groupGap: bigint | undefined;
+		let tie: bigint | undefined;
 		let hasProperties = false;
 		if (flags.hasExtensions) {
 			const extensionsLength = c.u53();
@@ -347,19 +410,21 @@ export class Frame {
 				throw new StreamError(StreamCode.MalformedTrack, { message: "object extensions exceed 64 KiB" });
 			}
 			hasProperties = extensionsLength !== 0;
-			// Nothing reads time from an object: a Timestamp is skipped like any other property.
-			groupGap = c.exact(extensionsLength, decodeGroupGap);
+			const decoded = c.exact(extensionsLength, decodeObjectProperties);
+			groupGap = decoded.groupGap;
+			tie = decoded.tie;
 		}
 
 		const payloadLength = c.u53();
 
 		if (payloadLength > 0) {
-			if (delta !== 0 && !offset) throw new ObjectIdGap(delta);
+			if (delta !== 0 && !offset && !sparse) throw new ObjectIdGap(delta);
 			const payload = decodePayload(c, payloadLength);
 			const frame = new Frame({
 				payload,
 				streamed: payload === undefined ? payloadLength : undefined,
 				groupGap,
+				tie,
 			});
 			frame.idDelta = delta;
 			return frame;
@@ -377,7 +442,9 @@ export class Frame {
 			frame.hasProperties = hasProperties;
 			return frame;
 		}
-		if (delta !== 0 && !(offset && (status === 0 || status === GROUP_END))) throw new ObjectIdGap(delta);
+		if (delta !== 0 && !((offset || sparse) && (status === 0 || status === GROUP_END))) {
+			throw new ObjectIdGap(delta);
+		}
 		// Allowed even when the header marks the group's end: that bit only lets a FIN imply it,
 		// and imquic sends both.
 		if (status === GROUP_END) {
@@ -387,7 +454,7 @@ export class Frame {
 		}
 
 		if (status === 0) {
-			const frame = new Frame({ payload: new Uint8Array(0), groupGap });
+			const frame = new Frame({ payload: new Uint8Array(0), groupGap, tie });
 			frame.idDelta = delta;
 			return frame;
 		}
@@ -416,6 +483,8 @@ export interface FetchPosition {
 	first: boolean;
 	/** The group of the prior object or End of Range when this object starts a different group. */
 	previousGroup?: bigint;
+	/** The Object ID of the prior object in the same group, when skipping IDs. */
+	previousObject?: number;
 }
 
 /**
@@ -435,22 +504,35 @@ export class FetchFrame {
 	 * every object after it, as a subgroup header does.
 	 */
 	priority: number;
+	/** Optional Timestamp Tie (`0x40B72`) property. */
+	tie?: bigint;
 
-	constructor({ payload, streamed, priority }: { payload?: Uint8Array; streamed?: number; priority: number }) {
+	constructor({
+		payload,
+		streamed,
+		priority,
+		tie,
+	}: { payload?: Uint8Array; streamed?: number; priority: number; tie?: bigint }) {
 		this.payload = payload ?? new Uint8Array(0);
 		this.streamed = streamed;
 		this.priority = priority;
+		this.tie = tie;
 	}
 
-	/** Encode this object at `position`, without properties. */
+	/** Encode this object at `position`, with optional properties. */
 	async encode(w: Writer, position: FetchPosition, version: IetfVersion): Promise<void> {
 		const previous = position.previousGroup;
+		const properties = encodeObjectProperties({ tie: this.tie }, version);
+		const propFlag = properties ? FETCH_PROPERTIES : 0;
 		// Everything before the payload goes out as one write, as in Frame.encode.
 		const header: Uint8Array[] = [];
 		if (position.first || previous !== undefined) {
 			// Include the priority too: "same as the prior object" has no prior to refer to.
 			header.push(
-				encodeVarint(FETCH_GROUP_ID | FETCH_OBJECT_ID | (position.first ? FETCH_PRIORITY : 0), version),
+				encodeVarint(
+					FETCH_GROUP_ID | FETCH_OBJECT_ID | (position.first ? FETCH_PRIORITY : 0) | propFlag,
+					version,
+				),
 				encodeVarint(
 					previous === undefined
 						? position.group
@@ -461,8 +543,20 @@ export class FetchFrame {
 			);
 			if (position.first) header.push(Uint8Array.of(this.priority));
 		} else {
-			// Same group and priority; the Object ID is the prior one plus one.
-			header.push(encodeVarint(0, version));
+			const step = position.previousObject === undefined ? 1 : position.object - position.previousObject;
+			if (step > 1) {
+				header.push(
+					encodeVarint(FETCH_OBJECT_ID | propFlag, version),
+					encodeVarint(step - objectDeltaBias(version), version),
+				);
+			} else {
+				// Same group and priority; the Object ID is the prior one plus one.
+				header.push(encodeVarint(propFlag, version));
+			}
+		}
+
+		if (properties) {
+			header.push(encodeVarint(properties.byteLength, version), properties);
 		}
 
 		header.push(encodeVarint(this.streamed ?? this.payload.byteLength, version));
@@ -481,6 +575,8 @@ export const EndOfRange = {
 	Unknown: 0x10c,
 	/** The FILL_TIMEOUT ran out before they arrived, from draft-22. */
 	TimedOut: 0x20c,
+	/** They are gone, from draft-23. */
+	Gone: 0x40c,
 } as const;
 
 /** A reason {@link EndOfRange} names. */
@@ -490,9 +586,10 @@ export type EndOfRange = (typeof EndOfRange)[keyof typeof EndOfRange];
  * An End of Range on a fetch stream: every Location after the prior object, through this
  * one, is missing for its reason.
  *
- * Its Group and Object IDs are absolute, wherever it falls. Read as deltas, the Group ID could
- * never name the group it follows, and every implementation reads them as absolute
- * (moq-wg/moq-transport#1861). Nothing follows them: no payload length.
+ * Through draft-22 its Group and Object IDs are absolute, wherever it falls: read as deltas,
+ * the Group ID could never name the group it follows, and every implementation reads them as
+ * absolute (moq-wg/moq-transport#1861). Draft-23 makes them deltas from the prior entry after
+ * the stream's first (section 11.4.2.1); this writes the fields as given. Nothing follows them.
  */
 export class FetchEndOfRange {
 	reason: EndOfRange;
@@ -509,13 +606,36 @@ export class FetchEndOfRange {
 		if (this.reason === EndOfRange.TimedOut && version === Version.DRAFT_18) {
 			throw new Error("End of Timed-Out Range needs draft-22");
 		}
+		if (this.reason === EndOfRange.Gone && !hasGroupEnd(version)) {
+			throw new Error("End of Gone Range needs draft-23");
+		}
 		await w.u53(this.reason);
 		await w.u62(this.group);
 		await w.u62(this.object);
 	}
 }
 
-const END_OF_RANGE: readonly number[] = Object.values(EndOfRange);
+const END_OF_RANGE: readonly number[] = [EndOfRange.NonExistent, EndOfRange.Unknown, EndOfRange.TimedOut];
+
+// Draft-23's indicators: the prior object ends its group, or the track (section 11.4.2.2).
+const FETCH_END_OF_GROUP = 0x80;
+const FETCH_END_OF_TRACK = 0x81;
+
+/**
+ * Whether the fetch stream has draft-23's End of Group, End of Track and End of Gone Range
+ * (section 11.4.1), and reads its End of Range IDs as deltas (section 11.4.2.1).
+ */
+export function hasGroupEnd(version: IetfVersion): boolean {
+	return isDraft23(version);
+}
+
+/**
+ * How far past its own value an Object ID Delta reaches within a group: draft-23 (section
+ * 11.4.1) adds two, so a delta is only sent for a gap. Earlier drafts add the delta alone.
+ */
+export function objectDeltaBias(version: IetfVersion): number {
+	return isDraft23(version) ? 2 : 0;
+}
 
 // Serialization Flags at or above this are named values, not a set of flags.
 const FETCH_NAMED = 0x80;
@@ -525,7 +645,7 @@ const FETCH_DATAGRAM = 0x40;
 const FETCH_SUBGROUP = 0x03;
 
 /** How a fetched object names its Subgroup ID. */
-export type FetchSubgroup = "zero" | "prior" | "next" | "explicit" | "datagram";
+type FetchSubgroup = "zero" | "prior" | "next" | "explicit" | "datagram";
 
 /** One object read off a fetch stream, the inverse of {@link FetchFrame.encode}. */
 export type FetchedObject =
@@ -541,22 +661,34 @@ export type FetchedObject =
 			object?: number;
 			/** The Publisher Priority, absent when it repeats the prior object's. */
 			priority?: number;
+			/** Optional Timestamp Tie (`0x40B72`) decoded from object properties. */
+			tie?: bigint;
 			/** The object payload; empty for an empty object, and `undefined` when it streams after the object. */
 			payload?: Uint8Array;
 			/** The payload length; past one segment, the payload follows on the stream. */
 			size: number;
 	  }
-	| { kind: "endOfRange"; reason: EndOfRange; group: bigint; object: number };
+	/** The Group and Object ID fields: absolute, or from draft-23 deltas after the first entry. */
+	| { kind: "endOfRange"; reason: EndOfRange; group: bigint; object: bigint }
+	/** Draft-23's End of Group, or with `track` its End of Track. */
+	| { kind: "endOfGroup"; track: boolean };
 
-/** Decode the next object on a fetch stream. Its properties are skipped. */
+/** Decode the next object on a fetch stream, extracting Timestamp Tie when present. */
 export function decodeFetchObject(c: Cursor): FetchedObject {
-	const flags = c.u53();
-	if (flags >= FETCH_NAMED) {
-		if (!END_OF_RANGE.includes(flags)) {
-			throw new ProtocolViolation(`unknown fetch serialization flags: 0x${flags.toString(16)}`);
+	// Any 62-bit value is a legal field, so an unknown one is a violation, not a decode failure.
+	const wide = c.varint();
+	if (wide.hi !== 0 || wide.lo >= FETCH_NAMED) {
+		const version = asIetf(c.version);
+		const named = version !== undefined && hasGroupEnd(version);
+		if (wide.hi === 0 && named && (wide.lo === FETCH_END_OF_GROUP || wide.lo === FETCH_END_OF_TRACK)) {
+			return { kind: "endOfGroup", track: wide.lo === FETCH_END_OF_TRACK };
 		}
-		return { kind: "endOfRange", reason: flags as EndOfRange, group: c.u62(), object: c.u53() };
+		if (wide.hi !== 0 || (!END_OF_RANGE.includes(wide.lo) && !(named && wide.lo === EndOfRange.Gone))) {
+			throw new ProtocolViolation(`unknown fetch serialization flags: 0x${wide.toBigInt().toString(16)}`);
+		}
+		return { kind: "endOfRange", reason: wide.lo as EndOfRange, group: c.u62(), object: c.u62() };
 	}
+	const flags = wide.lo;
 
 	// Wire order: Group ID, Subgroup ID, Object ID, Priority, Properties.
 	const group = flags & FETCH_GROUP_ID ? c.u62() : undefined;
@@ -583,16 +715,17 @@ export function decodeFetchObject(c: Cursor): FetchedObject {
 	const object = flags & FETCH_OBJECT_ID ? c.u53() : undefined;
 	const priority = flags & FETCH_PRIORITY ? c.u8() : undefined;
 
+	let tie: bigint | undefined;
 	if (flags & FETCH_PROPERTIES) {
 		const length = c.u53();
 		if (length > MAX_OBJECT_EXTENSIONS) {
 			throw new StreamError(StreamCode.MalformedTrack, { message: "object extensions exceed 64 KiB" });
 		}
-		c.read(length);
+		tie = c.exact(length, decodeObjectProperties).tie;
 	}
 
 	// A fetch stream carries no Object Status: a zero length is simply an empty object.
 	const length = c.u53();
 	const payload = decodePayload(c, length);
-	return { kind: "object", group, subgroup, subgroupId, object, priority, payload, size: length };
+	return { kind: "object", group, subgroup, subgroupId, object, priority, tie, payload, size: length };
 }

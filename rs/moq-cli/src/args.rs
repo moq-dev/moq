@@ -342,13 +342,13 @@ impl Invocation {
 				let Some(prefix) = broadcast.try_resolve(&rel) else {
 					anyhow::bail!("--echo-path `{path}` walks above the connection root from broadcast `{broadcast}`");
 				};
-				// An origin refuses a broadcast a pattern could not name, so no viewer could
+				// An origin refuses a broadcast no prefix could name, so no viewer could
 				// publish its `<NAME>.echo` beneath this.
-				let feedback = prefix.join(&moq_net::Path::from_static("viewer.echo"));
-				let literal = feedback
+				let feedback = prefix
+					.join(&moq_net::Path::from_static("viewer.echo"))
 					.map_err(anyhow::Error::from)
-					.and_then(|feedback| Ok(moq_net::Pattern::literal(feedback.as_str())?));
-				if let Err(err) = literal {
+					.and_then(|feedback| Ok(feedback.as_str().parse::<moq_net::Prefix>()?));
+				if let Err(err) = feedback {
 					anyhow::bail!(
 						"--echo-path `{path}` resolves to `{prefix}`, where no viewer can publish its feedback: {err}"
 					);
@@ -843,8 +843,8 @@ impl Import {
 /// from stdin; the gateways bridge another protocol.
 #[derive(usage_rs::Subcommands, Clone)]
 pub enum ImportSource {
-	/// Raw H.264 Annex-B from stdin.
-	Avc3,
+	/// Raw H.264 Annex B elementary stream from stdin.
+	H264,
 	/// Fragmented MP4 / CMAF from stdin.
 	Fmp4(Fmp4Import),
 	/// MPEG-TS from stdin.
@@ -876,7 +876,7 @@ impl ImportSource {
 	/// The stdin container format, when this source is one of the container formats.
 	pub fn stdin_format(&self) -> Option<PublishFormat> {
 		Some(match self {
-			Self::Avc3 => PublishFormat::Avc3,
+			Self::H264 => PublishFormat::H264,
 			Self::Fmp4(args) => PublishFormat::Fmp4 { cmaf: args.cmaf },
 			Self::Ts(args) if args.passthrough => PublishFormat::TsPassthrough {
 				pcr_pid: args.pcr_pid.map(|pid| pid.0),
@@ -906,7 +906,7 @@ impl ImportSource {
 			| Self::Archive(_) => Some("the gateway and archive imports build their own catalogs"),
 			#[cfg(feature = "capture")]
 			Self::Capture(_) => None,
-			Self::Avc3 | Self::Fmp4(_) | Self::Ts(_) | Self::Flv => None,
+			Self::H264 | Self::Fmp4(_) | Self::Ts(_) | Self::Flv => None,
 		}
 	}
 
@@ -923,7 +923,7 @@ impl ImportSource {
 			Self::Archive(_) => Some("`import archive` serves its recording until stopped"),
 			#[cfg(feature = "capture")]
 			Self::Capture(_) => Some("`import capture` has no clean end"),
-			Self::Avc3
+			Self::H264
 			| Self::Fmp4(_)
 			| Self::Ts(_)
 			| Self::Flv
@@ -1314,28 +1314,32 @@ pub struct Transport {
 	#[usage(long, default = "1s")]
 	pub delay: moq_tokio::cli::Duration,
 
-	/// How long to wait for the same publisher instance, or with `--stitch` a replacement, to
+	/// How long to wait for the same publisher identity, or with `--stitch` a replacement, to
 	/// come back once the broadcast ends (e.g. `10s`), then carry on with the same stream.
-	/// Zero follows only an instance already serving. A replacement exits 1 unless `--stitch` is
+	/// Zero follows only an identity already serving. A replacement exits 1 unless `--stitch` is
 	/// passed. A failure other than the publisher leaving exits at once.
 	#[usage(long, default = "0s")]
 	pub follow: moq_tokio::cli::Duration,
 
-	/// Follow another publisher instance that replaces the broadcast, as a full program switch:
+	/// Follow another publisher identity that replaces the broadcast, as a full program switch:
 	/// a new PMT from its catalog, flagged as a break on every PID.
 	#[usage(long)]
 	pub stitch: bool,
 
 	/// Pad the output with null packets to this constant rate, in bits per second.
 	/// Defaults to the multiplex rate the catalog recorded from a constant-rate
-	/// source (`mpegts.muxRate`); without either the output is unpadded.
+	/// source (`mpegts.muxRate`), plus 60,160 b/s (a packet every 25 ms slot) for
+	/// the export's own clock and framing, and below 50 ms of `--delay` at least two
+	/// AAC frames a slot; without either the output is unpadded. A rate given here is
+	/// used as is.
 	#[usage(long)]
 	pub mux_rate: Option<u64>,
 
 	/// Write the multiplex an `import ts --passthrough` published back out byte-identical,
 	/// paced on its own PCR, `--delay` behind it. Packets that arrive later than that are
-	/// dropped, leaving a continuity error.
-	#[usage(long, conflicts("--follow", "--stitch", "--mux-rate"))]
+	/// dropped, leaving a continuity error. `--stitch` carries on with a replacement's
+	/// packets verbatim from its first group, so the seam shows as each PID's continuity break.
+	#[usage(long, conflicts("--mux-rate"))]
 	pub passthrough: bool,
 
 	/// The released spelling of [`Self::follow`].
@@ -1626,8 +1630,8 @@ mod tests {
 		}
 	}
 
-	/// `export ts --passthrough` writes the source's own packets, so it neither switches
-	/// programs, waits for a return, nor pads to a rate.
+	/// `export ts --passthrough` writes the source's own packets, so it pads to no rate, but
+	/// follows a return or a replacement as the demultiplexed export does.
 	#[test]
 	fn export_ts_passthrough_writes_the_source_alone() {
 		let parse = |args: &[&str]| {
@@ -1642,9 +1646,16 @@ mod tests {
 		let stdout = export.sink.container().unwrap();
 		assert!(stdout.passthrough);
 		assert_eq!(stdout.max_delay, Duration::from_secs(2));
-		for flags in [&["--stitch"][..], &["--follow", "10s"], &["--mux-rate", "20000000"]] {
-			assert!(parse(flags).is_err(), "{flags:?} must not start a run");
-		}
+		assert!(
+			parse(&["--mux-rate", "20000000"]).is_err(),
+			"--mux-rate must not start a run"
+		);
+		let cli = parse(&["--follow", "10s", "--stitch"]).unwrap();
+		let Command::Export(export) = &cli.stages[0] else {
+			panic!("not an export");
+		};
+		let stdout = export.sink.container().unwrap();
+		assert_eq!((stdout.follow, stdout.stitch), (Duration::from_secs(10), true));
 	}
 
 	fn export(flags: &[&str]) -> Result<Invocation, ParseError> {
@@ -1837,7 +1848,7 @@ mod tests {
 				["ts"].as_slice(),
 				&["fmp4"],
 				&["flv"],
-				&["avc3"],
+				&["h264"],
 				&["ts", "--program", "1"],
 			] {
 				import(flags, source).validate().unwrap();
@@ -2118,13 +2129,13 @@ mod tests {
 
 	#[test]
 	fn independent_importers_cannot_select_a_shared_instance() {
-		let instance = moq_net::Instance::random().to_string();
+		let identity = moq_net::Identity::random().to_string();
 		let refused = Invocation::try_parse_from([
 			"moq",
 			"--connect",
 			"http://relay/anon",
-			"--instance",
-			&instance,
+			"--identity",
+			&identity,
 			"import",
 			"ts",
 		]);
@@ -2215,7 +2226,7 @@ mod tests {
 			"--listen-tcp-bind",
 			"127.0.0.1:0",
 			"--auth-public",
-			"**",
+			"",
 			"import",
 			"ts",
 		])
@@ -2233,7 +2244,7 @@ mod tests {
 			"--listen-unix-bind",
 			"/tmp/moq-cli.sock",
 			"--auth-public",
-			"**",
+			"",
 			"export",
 			"ts",
 		])
@@ -2256,7 +2267,7 @@ mod tests {
 			argv.extend(["import", "ts"]);
 			Invocation::try_parse_from(argv).expect("parse")
 		};
-		let err = parse(["--auth-public", "**"]).moq.validate().unwrap_err().to_string();
+		let err = parse(["--auth-public", ""]).moq.validate().unwrap_err().to_string();
 		assert!(err.contains("--auth-public ignores"), "{err}");
 		assert!(parse(["--auth-url", "http://127.0.0.1:4440/"]).moq.validate().is_ok());
 	}
@@ -2268,7 +2279,7 @@ mod tests {
 			"--listen-tcp-bind",
 			"127.0.0.1:0",
 			"--auth-public",
-			"**",
+			"",
 			"--drain-timeout",
 			"500ms",
 			"import",
@@ -2302,7 +2313,7 @@ mod tests {
 			"--listen-tcp-bind",
 			"127.0.0.1:0",
 			"--auth-public",
-			"**",
+			"",
 			"--drain-timeout",
 			"500ms",
 			"play",
@@ -2327,7 +2338,7 @@ mod tests {
 			"--auth-url",
 			"http://127.0.0.1:4440/",
 			"--auth-public",
-			"**",
+			"",
 			"import",
 			"ts",
 		])
@@ -2347,7 +2358,7 @@ mod tests {
 		assert!(cli.moq.validate().is_ok());
 
 		// A local verb refuses the flag like every other MoQ-side flag.
-		let cli = Invocation::try_parse_from(["moq", "--auth-public", "**", "auth", "generate"]).expect("parse");
+		let cli = Invocation::try_parse_from(["moq", "--auth-public", "", "auth", "generate"]).expect("parse");
 		assert!(cli.reject("auth").unwrap_err().to_string().contains("--auth-public"));
 	}
 
@@ -2851,7 +2862,7 @@ mod tests {
 			&["--listen-lb-id", "01"],
 			&["--listen-tcp-bind", "127.0.0.1:0"],
 			&["--cluster-node", "https://self.example"],
-			&["--auth-public", "**"],
+			&["--auth-public", ""],
 			&["--drain-timeout", "500ms"],
 		];
 		let dial: &[&[&str]] = &[
@@ -2909,7 +2920,7 @@ mod tests {
 			&["--listen-tls-cert", "cert.pem"],
 			&["--listen-tcp-tls"],
 			&["--listen-version", "moq-lite-02"],
-			&["--auth-public", "**"],
+			&["--auth-public", ""],
 		] {
 			let err = parse(flag).unserved().unwrap_err().to_string();
 			assert!(err.contains(flag[0]), "{flag:?}: {err}");

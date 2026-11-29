@@ -1,8 +1,12 @@
 name: Release Kotlin FFI
 
-# Publishes the `dev.moq:moq-ffi` artifact (UniFFI bindings + native libs) on
-# every `moq-ffi-v*` tag, so its version tracks the crate. The ergonomic
-# `dev.moq:moq` wrapper is published separately by release-kt-lib.yml.
+# Packages the `dev.moq:moq-ffi` artifact (UniFFI bindings + native libs) on
+# every `moq-ffi-v*` tag, and publishes it only when dispatched on one. Maven
+# Central's monthly limits fit at most one release a month, so release-kt.yml
+# dispatches the newest tag monthly; its version still tracks the crate. Once
+# the bindings are on Maven Central, it publishes the tag's `dev.moq:moq`
+# wrapper through release-kt-lib.yml, so dispatching this on the tag again
+# retries whichever half failed.
 
 on:
   # The tag coordinator supplies shared default-feature artifacts. Manual
@@ -12,14 +16,27 @@ on:
       reuse-native:
         type: boolean
         default: false
+      # The tag coordinator packages without publishing. A call inherits its
+      # caller's event and ref, such as a Nightly dispatched on a tag, so only
+      # this input, never the event, lets a call publish.
+      publish:
+        type: boolean
+        default: false
+  # On a `moq-ffi-v*` tag, publishes that version; elsewhere a dry-run.
   workflow_dispatch:
+    inputs:
+      publish:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
+# `queue: max` keeps a manual dispatch from cancelling a pending tag publish,
+# or the reverse: the default queue holds one pending run per group.
 concurrency:
   group: release-kt-ffi
-  cancel-in-progress: false
+  queue: max
 
 jobs:
   ffi:
@@ -45,9 +62,9 @@ jobs:
     needs: [ffi]
     runs-on: ubuntu-latest
     # Maven and signing credentials live in the `publish` Environment, which
-    # only protected refs can deploy to. Only a tag publishes; a dry-run needs
-    # no secrets, so it can run from any branch.
-    environment: ${{ github.ref_type == 'tag' && 'publish' || '' }}
+    # only protected refs can deploy to. Only a publishing run on a tag
+    # publishes; a dry-run needs no secrets, so it can run from any branch.
+    environment: ${{ inputs.publish && github.ref_type == 'tag' && 'publish' || '' }}
     env:
       # Picked up by com.vanniktech.maven.publish via Gradle project properties.
       ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
@@ -64,7 +81,7 @@ jobs:
 
       - uses: ./.github/actions/just
 
-      - uses: actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "17"
@@ -113,8 +130,17 @@ jobs:
             --bindings-dir bindings \
             --output release-out
 
+      # Publishing runs queue behind one another, so a second dispatch of the
+      # same tag finds the first one's upload instead of repeating it.
+      - name: Check Maven Central
+        id: central
+        if: inputs.publish && github.ref_type == 'tag'
+        env:
+          VERSION: ${{ needs.ffi.outputs.version }}
+        run: just gh release maven-exists dev.moq moq-ffi "$VERSION"
+
       - name: Publish to Maven Central
-        if: github.ref_type == 'tag'
+        if: inputs.publish && github.ref_type == 'tag' && steps.central.outputs.exists != 'true'
         env:
           MOQFFI_VERSION: ${{ needs.ffi.outputs.version }}
           ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
@@ -130,3 +156,14 @@ jobs:
         with:
           name: kotlin-package
           path: release-out/*
+
+  # Then the wrapper as of the same tag. Its own check publishes only a
+  # `moq.version` Maven Central lacks, so a tag that kept the last version is a
+  # no-op.
+  wrapper:
+    name: Publish wrapper
+    needs: [package]
+    if: inputs.publish && github.ref_type == 'tag'
+    uses: ./.github/workflows/release-kt-lib.yml
+    with:
+      dry-run: false

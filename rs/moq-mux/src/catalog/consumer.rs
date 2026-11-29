@@ -1,8 +1,8 @@
 //! Unified catalog consumer.
 //!
 //! Subscribes to whichever catalog track ([`hang`] or [`msf`]) the broadcast
-//! advertises and yields [`Catalog<E>`](super::hang::Catalog) snapshots so callers
-//! and exporters only deal with one shape.
+//! advertises and yields [`Catalog<E>`](super::hang::Catalog) snapshots, each with the timestamp
+//! it takes effect at, so callers and exporters only deal with one shape.
 
 use std::task::{Poll, ready};
 
@@ -115,7 +115,7 @@ impl<E: CatalogExt> From<super::hang::Consumer<E>> for Consumer<E> {
 impl<E: CatalogExt> Stream for Consumer<E> {
 	type Ext = E;
 
-	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<Catalog<E>>>> {
+	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<crate::Result<Option<moq_json::Timed<Catalog<E>>>>> {
 		let next = match &mut self.inner {
 			State::Hang(consumer) => consumer.poll_next(waiter),
 			State::Msf(consumer) => consumer.poll_next(waiter),
@@ -154,6 +154,30 @@ mod tests {
 			);
 			assert_eq!(consumer.format(), format);
 			assert!(consumer.next().await.unwrap().is_none());
+		}
+	}
+	/// Either encoding yields a snapshot at the timestamp the producer stamped it with.
+	#[tokio::test(start_paused = true)]
+	async fn each_format_yields_the_publish_timestamp() {
+		for format in [CatalogFormat::Hang, CatalogFormat::Msf] {
+			let mut broadcast = moq_net::broadcast::Info::new().produce();
+			let mut producer = super::super::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+			let mut consumer = Consumer::<()>::new(&broadcast.consume(), format).await.unwrap();
+
+			let at = moq_net::Timestamp::from_millis(60_000).unwrap();
+			producer
+				.mutate(
+					|catalog| {
+						let config = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+						catalog.audio.renditions.insert("a".to_string(), config);
+					},
+					at,
+				)
+				.unwrap();
+
+			let next = consumer.next().await.unwrap().expect("a snapshot");
+			assert_eq!(next.at, at, "{format:?}");
+			assert!(next.value.audio.renditions.contains_key("a"), "{format:?}");
 		}
 	}
 }

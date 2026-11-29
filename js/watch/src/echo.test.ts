@@ -27,13 +27,13 @@ function source(path: string, received: Record<string, Received>) {
 // The feedback broadcasts announced on `origin`, by path.
 function announced(origin: Origin.Producer): Set<string> {
 	const paths = new Set<string>();
-	const listing = origin.announced(Path.Pattern.subtree(Path.empty()));
+	const listing = origin.announced();
 	void (async () => {
 		for (;;) {
 			const entry = await listing.next();
 			if (!entry) break;
-			if (entry.kind === "absent" || entry.kind === "offline") paths.delete(entry.prefix);
-			else if (entry.kind === "present") paths.add(entry.prefix);
+			if (entry.kind === "absent") paths.delete(entry.prefix);
+			else paths.add(entry.prefix);
 		}
 	})();
 	return paths;

@@ -225,7 +225,7 @@ async fn connect_test(config: ConnectTest<'_>) {
 fn write_self_signed(dir: &std::path::Path, stem: &str, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 	use std::io::Write;
 
-	let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+	let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
 	let params = rcgen::CertificateParams::new(vec![name.to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -245,7 +245,7 @@ fn write_self_signed(dir: &std::path::Path, stem: &str, name: &str) -> (std::pat
 		write(format!("{stem}.pem"), cert.pem()),
 		write(
 			format!("{stem}.key"),
-			pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 		),
 	)
 }
@@ -340,6 +340,7 @@ async fn cert_sources_test() {
 
 /// Rotate the certificate files under a running listener and assert the served
 /// set follows, without the listener being rebuilt.
+#[cfg(feature = "watch")]
 async fn reload_test() {
 	let logs = crate::Logs::capture();
 	let dir = tempfile::tempdir().expect("tempdir");
@@ -393,7 +394,7 @@ fn generate_mtls_certs() -> (tempfile::TempDir, MtlsPaths) {
 	let dir = tempfile::tempdir().expect("failed to create tempdir");
 
 	// Self-signed CA that signs both the server and client leaf certs.
-	let ca_key = KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca key");
+	let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca key");
 	let mut ca_params = CertificateParams::new(Vec::new())
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -407,7 +408,7 @@ fn generate_mtls_certs() -> (tempfile::TempDir, MtlsPaths) {
 	let issuer = Issuer::from_params(&ca_params, &ca_key);
 
 	// Server leaf with a localhost SAN so the client can verify the name.
-	let server_key = KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("server key");
+	let server_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("server key");
 	let mut server_params = CertificateParams::new(vec!["localhost".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -419,7 +420,7 @@ fn generate_mtls_certs() -> (tempfile::TempDir, MtlsPaths) {
 	let server_cert = server_params.signed_by(&server_key, &issuer).expect("server cert");
 
 	// Client leaf presented during the handshake for mTLS.
-	let client_key = KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client key");
+	let client_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client key");
 	let mut client_params = CertificateParams::new(vec!["client.example".to_string()])
 		.map(|mut params| {
 			params.serial_number = Some(1u64.into());
@@ -444,12 +445,12 @@ fn generate_mtls_certs() -> (tempfile::TempDir, MtlsPaths) {
 		server_cert: write("server.pem", server_cert.pem()),
 		server_key: write(
 			"server.key",
-			pem::encode(&pem::Pem::new("PRIVATE KEY", server_key.to_pkcs8().secret_pkcs8_der())),
+			pem::encode(&pem::Pem::new("PRIVATE KEY", server_key.serialized_der())),
 		),
 		client_cert: write("client.pem", client_cert.pem()),
 		client_key: write(
 			"client.key",
-			pem::encode(&pem::Pem::new("PRIVATE KEY", client_key.to_pkcs8().secret_pkcs8_der())),
+			pem::encode(&pem::Pem::new("PRIVATE KEY", client_key.serialized_der())),
 		),
 	};
 
@@ -466,8 +467,9 @@ struct MtlsPaths {
 }
 
 /// Connect with a client certificate signed by a CA the server trusts, and
-/// assert the server observes the validated peer certificate via mTLS.
-async fn mtls_test(scheme: &str, reject: bool) {
+/// assert the server observes the validated peer certificate via mTLS. With
+/// `require`, a client presenting no certificate is then refused at the handshake.
+async fn mtls_test(scheme: &str, require: bool) {
 	let (_dir, paths) = generate_mtls_certs();
 
 	let pub_origin = moq_tokio::origin::spawn();
@@ -477,22 +479,24 @@ async fn mtls_test(scheme: &str, reject: bool) {
 	server_config.tls.cert = vec![paths.server_cert.clone()];
 	server_config.tls.key = vec![paths.server_key.clone()];
 	server_config.tls.root = vec![paths.ca.clone()];
+	server_config.tls.require = require;
 	// One shared tuning, handed to both roles the way a binary would.
 	let mut quic = moq_tokio::quic::Config::default();
 	quic.gso = Some(false);
-	quic.keep_alive = Some((Duration::from_secs(1)).into());
+	quic.ping_interval = Some((Duration::from_secs(1)).into());
 
 	let server = server_config.init(quic.clone()).expect("failed to init server");
 	let mut server = server.listen().await.expect("failed to listen");
 	let addr = server.local_addr().expect("failed to get local addr");
 
-	let mut client_config = moq_tokio::connect::Config::default();
-	client_config.tls.root = vec![paths.ca.clone()];
-	client_config.tls.system_roots = Some(false);
+	let mut anonymous_config = moq_tokio::connect::Config::default();
+	anonymous_config.tls.root = vec![paths.ca.clone()];
+	anonymous_config.tls.system_roots = Some(false);
+	anonymous_config.tls.host_name = Some("localhost".to_string());
+	anonymous_config.bind = Some("0.0.0.0:0".parse().unwrap());
+	let mut client_config = anonymous_config.clone();
 	client_config.tls.cert = Some(paths.client_cert.clone());
 	client_config.tls.key = Some(paths.client_key.clone());
-	client_config.tls.host_name = Some("localhost".to_string());
-	client_config.bind = Some("0.0.0.0:0".parse().unwrap());
 	let client = client_config.init(quic.clone()).expect("failed to init client");
 	// Dial the IP while verifying the certificate's localhost SAN. This covers
 	// the independent TLS hostname override alongside client authentication.
@@ -504,17 +508,15 @@ async fn mtls_test(scheme: &str, reject: bool) {
 		// The peer cert must be visible before we accept the session.
 		let has_cert = request.peer_identity().is_some();
 		let _ = identity_tx.send(has_cert);
-		if reject {
-			request.reject(moq_net::SessionError::Unauthorized).await?;
-			return Ok::<_, anyhow::Error>(has_cert);
-		}
 		let session = request.with_publisher(pub_origin.consume()).ok().await?;
 		let _ = session.closed().await;
-		Ok::<_, anyhow::Error>(has_cert)
+		// Nothing else reaches the application: a certless client never finished
+		// its handshake.
+		Ok::<_, anyhow::Error>(server)
 	});
 
 	// The mTLS cases assert on the connect result itself, so keep it a `Result`.
-	let connection = kio::clock::timeout(TIMEOUT, connect_once(client, url))
+	let connection = kio::clock::timeout(TIMEOUT, connect_once(client, url.clone()))
 		.await
 		.expect("client connect timed out");
 
@@ -523,19 +525,46 @@ async fn mtls_test(scheme: &str, reject: bool) {
 		.expect("identity inspection timed out")
 		.expect("server dropped identity result");
 	assert!(has_cert, "server did not observe the client certificate");
-	if !reject {
-		connection.as_ref().expect("client connect failed");
-	}
+	connection.as_ref().expect("client connect failed");
 	drop(connection);
 
-	if reject {
-		server_handle.abort();
-	} else {
-		kio::clock::timeout(TIMEOUT, server_handle)
-			.await
-			.expect("server task timed out")
-			.expect("server task panicked")
-			.expect("server task failed");
+	let mut server = kio::clock::timeout(TIMEOUT, server_handle)
+		.await
+		.expect("server task timed out")
+		.expect("server task panicked")
+		.expect("server task failed");
+
+	let anonymous = anonymous_config.init(quic).expect("failed to init client");
+	match require {
+		true => {
+			// The accept loop drives handshakes, so it runs beside the dial and must
+			// never hand the application this client.
+			let connected = tokio::select! {
+				connected = kio::clock::timeout(TIMEOUT, connect_once(anonymous, url)) => connected,
+				_ = server.accept() => panic!("a client without a certificate reached the application"),
+			};
+			let connected = connected.expect("anonymous connect timed out");
+			assert!(connected.is_err(), "a client without a certificate was admitted");
+		}
+		false => {
+			let serve = async {
+				let request = server.accept().await.expect("no incoming connection");
+				let identified = request.peer_identity().is_some();
+				let origin = moq_tokio::origin::spawn();
+				let session = request.with_publisher(origin.consume()).ok().await;
+				(identified, session)
+			};
+			let (connected, served) = tokio::join!(
+				kio::clock::timeout(TIMEOUT, connect_once(anonymous, url)),
+				kio::clock::timeout(TIMEOUT, serve),
+			);
+			let _connection = connected
+				.expect("anonymous connect timed out")
+				.expect("an optional certificate refused a client without one");
+			let (identified, session) = served.expect("anonymous accept timed out");
+			session.expect("anonymous session failed");
+			assert!(!identified, "an anonymous client carried an identity");
+		}
 	}
 }
 
@@ -786,7 +815,7 @@ async fn quic_client_close_drains_migrated_predecessor() {
 				.init(quic)
 				.expect("failed to init client")
 				.with_publisher(origin.consume());
-			let mut connection = client.connect(url).established().await.expect("client connect failed");
+			let connection = client.connect(url).established().await.expect("client connect failed");
 
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
@@ -794,8 +823,10 @@ async fn quic_client_close_drains_migrated_predecessor() {
 			subscribed_tx.send(()).unwrap();
 
 			// Once the replacement is live, only the predecessor serves the subscription.
-			while connection.connects() < 2 || !connection.connected() {
-				connection.status().await.expect("connection stopped");
+			let monitor = connection.monitor();
+			let mut seen = monitor.state();
+			while seen.connects < 2 || !matches!(seen.phase, moq_tokio::connection::Phase::Connected { .. }) {
+				seen = monitor.state_changed(seen.revision).await.expect("connection stopped");
 			}
 			migrated_tx.send(()).unwrap();
 
@@ -932,7 +963,7 @@ async fn quic_client_close_keeps_predecessor_handover() {
 				.init(quic)
 				.expect("failed to init client")
 				.with_publisher(origin.consume());
-			let mut connection = client.connect(url).established().await.expect("client connect failed");
+			let connection = client.connect(url).established().await.expect("client connect failed");
 
 			while track.subscription().is_none() {
 				track.subscription_changed().await.expect("track closed");
@@ -940,7 +971,11 @@ async fn quic_client_close_keeps_predecessor_handover() {
 			subscribed_tx.send(()).unwrap();
 
 			// Close while the old session is still inside its handover window.
-			while connection.status().await.expect("connection stopped") != moq_tokio::Status::Migrating {}
+			let monitor = connection.monitor();
+			let mut seen = monitor.state();
+			while !matches!(seen.phase, moq_tokio::connection::Phase::Migrating { .. }) {
+				seen = monitor.state_changed(seen.revision).await.expect("connection stopped");
+			}
 			let start = kio::clock::now();
 			let err = connection.close().await.expect_err("the predecessor cannot drain");
 			let elapsed = start.elapsed();
@@ -1036,6 +1071,11 @@ async fn quic_mtls() {
 }
 
 #[tokio::test]
+async fn quic_mtls_required() {
+	mtls_test("https", true).await;
+}
+
+#[tokio::test]
 async fn quic_sni_certificate() {
 	sni_test().await;
 }
@@ -1045,6 +1085,7 @@ async fn quic_cert_sources() {
 	cert_sources_test().await;
 }
 
+#[cfg(feature = "watch")]
 #[tokio::test]
 async fn quic_cert_reload() {
 	reload_test().await;
@@ -1169,11 +1210,9 @@ async fn quic_windows() {
 
 /// The next route and whether it is active.
 async fn next_update(announced: &mut moq_net::announce::Consumer) -> Option<(moq_net::announce::Announce, bool)> {
-	loop {
-		return match announced.next().await? {
-			moq_net::announce::Event::Present(route) => Some((route, true)),
-			moq_net::announce::Event::Absent(route) | moq_net::announce::Event::Offline(route) => Some((route, false)),
-			moq_net::announce::Event::Available(_) | moq_net::announce::Event::Unavailable(_) => continue,
-		};
+	match announced.next().await? {
+		moq_net::announce::Event::Present(route) => Some((route, true)),
+		moq_net::announce::Event::Absent(route) => Some((route, false)),
+		event => panic!("unexpected announce event {event:?}"),
 	}
 }

@@ -10,6 +10,7 @@ import { ConnectTimeout, SessionCode, SessionError, StreamCode, toTransport } fr
 import { WireRoute } from "../hop.ts";
 // Loaded up front: a session imports it on first use, which takes host turns a Manual clock cannot wait out.
 import "../ietf/connection.ts";
+import { defined } from "../defined.test-util.ts";
 import { ALPN as IetfALPN } from "../ietf/version.ts";
 import { hooks } from "../internal.ts";
 import * as Lite from "../lite/index.ts";
@@ -39,7 +40,7 @@ async function settle() {
 	await yieldNow();
 }
 
-test("equivalent URL instances do not restart a pending connection", async () => {
+test("equivalent URL identities do not restart a pending connection", async () => {
 	const original = globalThis.WebTransport;
 	let connects = 0;
 
@@ -867,7 +868,7 @@ for (const [name, teardown] of Object.entries(teardowns)) {
 		if (!origin) throw new Error("no origin");
 		const broadcastRoute = origin.route(Path.from("room"));
 		const broadcast = broadcastRoute.broadcast;
-		const producer = broadcast.createTrack("video", { timescale: Timescale.MILLI });
+		const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 		await waitUntil(() => dials.length > 0);
 		const first = dials[0];
 		if (!first) throw new Error("no first dial");
@@ -954,7 +955,7 @@ for (const [name, drainEnd] of Object.entries(drainEnds)) {
 		const origin = new OriginProducer();
 		const broadcastRoute = origin.route(Path.from("room"));
 		const broadcast = broadcastRoute.broadcast;
-		const producer = broadcast.createTrack("video", { timescale: Timescale.MILLI });
+		const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 		const reload = new Reload({
 			url: new URL("https://example.com/a"),
 			websocket: { enabled: false },
@@ -1014,7 +1015,7 @@ test("a retired GOAWAY predecessor still closes by its handover cap", async () =
 	const origin = new OriginProducer();
 	const broadcastRoute = origin.route(Path.from("room"));
 	const broadcast = broadcastRoute.broadcast;
-	const producer = broadcast.createTrack("video", { timescale: Timescale.MILLI });
+	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 	const reload = new Reload({
 		url: new URL("https://example.com/"),
 		websocket: { enabled: false },
@@ -1082,8 +1083,8 @@ test("closing the loop keeps the tokens until the session drains", async () => {
 				if (!request) break;
 				const token = new TextDecoder().decode(request.token);
 				request.accept({
-					publish: new Path.Patterns(token === "token" ? [Path.Pattern.all()] : []),
-					subscribe: new Path.Patterns(),
+					publish: token === "token" ? Path.Prefixes.all() : new Path.Prefixes(),
+					subscribe: new Path.Prefixes(),
 				});
 			}
 		});
@@ -1097,7 +1098,7 @@ test("closing the loop keeps the tokens until the session drains", async () => {
 	await reload.auth.add("token").answered;
 	const broadcastRoute = origin.route(Path.from("room"));
 	const broadcast = broadcastRoute.broadcast;
-	const producer = broadcast.createTrack("video", { timescale: Timescale.MILLI });
+	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI }));
 	const first = dials[0];
 	if (!first) throw new Error("no first dial");
 	const remote = wireOf(await first.server).consume(Path.from("room"));
@@ -1146,7 +1147,6 @@ test("closing an announce consumer during upstream teardown does not append retr
 	try {
 		upstream.append({
 			prefix: Path.from("alice/camera.hang"),
-			captures: undefined,
 			kind: "start",
 			route: WireRoute.default,
 		});
@@ -1166,13 +1166,38 @@ test("closing an announce consumer during upstream teardown does not append retr
 	}
 });
 
-test("announced accepts a non-prefix scope before any session exists", () => {
+test("announced refuses a starred prefix up front, before any session exists", () => {
 	const connection = new Connection({ enabled: false });
 	try {
-		const announced = connection.routes(Path.Pattern.parse("room/*"));
-		announced.close();
+		expect(() => connection.announced(Path.from("room/*"))).toThrow();
+		expect(() => connection.routes(Path.from(Array(33).fill("a").join("/")))).toThrow();
+		expect(() => connection.announced(Path.from("a".repeat(Path.MAX_BYTES + 1)))).toThrow("bytes");
 	} finally {
 		connection.close();
+	}
+});
+
+test("a listing the origin's root pushes past the wire limits ends with why", async () => {
+	const original = globalThis.WebTransport;
+	// Never dialed through: the origin is in place before any session.
+	globalThis.WebTransport = function StubWebTransport() {
+		return createMockTransportPair(Lite.ALPN_06).client;
+	} as unknown as typeof WebTransport;
+	const origin = new OriginProducer();
+	const deepest = origin.scope(Path.from(Array(32).fill("a").join("/")), Path.Prefixes.all());
+	const connection = new Connection({
+		enabled: true,
+		url: new URL("https://example.com/"),
+		websocket: { enabled: false },
+		consume: deepest,
+	});
+	try {
+		const announced = connection.announced(Path.from("child"));
+		await expect(announced.next()).rejects.toThrow("parts");
+	} finally {
+		connection.close();
+		origin.close();
+		globalThis.WebTransport = original;
 	}
 });
 
@@ -1256,7 +1281,7 @@ test("a pump owes the retractions of the upstream it replaces", async () => {
 	const consumer = producer.consume();
 
 	const first = new Announce.Producer();
-	first.append({ prefix: Path.from("a"), captures: undefined, kind: "start", route: WireRoute.default });
+	first.append({ prefix: Path.from("a"), kind: "start", route: WireRoute.default });
 	first.synced();
 	const upstream = new Signal(first);
 	const pump = new Effect((effect) => pumpAnnounced(effect, effect.get(upstream).consume(), producer));

@@ -112,9 +112,9 @@ pub enum Error {
 	#[error("token is not valid yet")]
 	TokenNotYetValid,
 
-	/// A path pattern did not parse.
+	/// A grant prefix did not parse, such as one holding a wildcard.
 	#[error(transparent)]
-	Pattern(#[from] moq_pattern::InvalidPattern),
+	Prefix(#[from] moq_net::InvalidPrefix),
 
 	/// The grant allows nothing, so the session is refused.
 	#[error("grant names nothing; the session is refused")]
@@ -132,9 +132,9 @@ pub enum Error {
 	#[error("the grant bound reaches past the system clock's range")]
 	ExpiresOutOfRange,
 
-	/// The grant's revalidate interval is zero.
-	#[error("grant asks to be revalidated at no interval")]
-	ZeroRevalidate,
+	/// The grant's revalidate interval is under a second, the finest the wire writes.
+	#[error("grant asks to be revalidated more often than once a second")]
+	ShortRevalidate,
 
 	/// The grant's expiry has passed.
 	#[error("grant has already expired")]
@@ -142,7 +142,7 @@ pub enum Error {
 
 	/// A stats label is not a literal path.
 	#[error("invalid stats label: {0}")]
-	InvalidLabel(moq_pattern::InvalidPattern),
+	InvalidLabel(moq_net::InvalidPrefix),
 
 	/// A stats tier is not `/`-joined segments of ASCII letters, digits, `.`, `_`, and `-`.
 	#[error("invalid stats tier {0:?}: use segments of ASCII letters, digits, '.', '_', and '-' joined by '/'")]
@@ -196,10 +196,6 @@ pub enum Error {
 	/// Fetching a remote JWKS failed.
 	#[error("{0}")]
 	Other(String),
-
-	/// This CPU lacks a feature the crate's cryptography requires, named in rind's message.
-	#[error(transparent)]
-	UnsupportedCpu(#[from] moq_crypto::cpu::UnsupportedCpu),
 }
 
 // Dependency errors are flattened to their message so their crates stay out of this crate's
@@ -233,7 +229,7 @@ impl Error {
 			Self::InvalidGrant(_)
 				| Self::UselessGrant
 				| Self::UnboundedRevalidate
-				| Self::ZeroRevalidate
+				| Self::ShortRevalidate
 				| Self::GrantExpired
 				| Self::InvalidLabel(_)
 				| Self::InvalidTier(_)
@@ -266,7 +262,7 @@ mod tests {
 	#[test]
 	fn final_grant_faults() {
 		assert!(Error::InvalidGrant("unknown field".into()).is_final_grant());
-		assert!(Error::ZeroRevalidate.is_final_grant());
+		assert!(Error::ShortRevalidate.is_final_grant());
 		assert!(Error::InvalidTier("a b".into()).is_final_grant());
 		assert!(!Error::Unavailable("down".into()).is_final_grant());
 		assert!(!Error::Refused(Default::default()).is_final_grant());

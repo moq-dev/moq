@@ -1,7 +1,7 @@
 """List routes announced on a relay under a given prefix.
 
 python py/moq-rs/examples/announced.py --url https://relay.example.com
-python py/moq-rs/examples/announced.py --url https://relay.example.com --prefix live/
+python py/moq-rs/examples/announced.py --url https://relay.example.com --prefix live
 """
 
 import argparse
@@ -16,7 +16,7 @@ async def run(url: str, prefix: str, insecure: bool) -> None:
         async for event in client.announced(prefix):
             if isinstance(event, moq.AnnounceEventPresent):
                 print(f"  + {event.announce.prefix}")
-            elif isinstance(event, (moq.AnnounceEventAbsent, moq.AnnounceEventOffline)):
+            elif isinstance(event, moq.AnnounceEventAbsent):
                 print(f"  - {event.announce.prefix}")
 
 

@@ -18,10 +18,10 @@
 //!
 //! A [`Producer`] publishes one broadcast per node at `<prefix>/node/<node>`
 //! (default prefix `.stats`); parse announce paths back with
-//! [`parse_node_path`]. Each announcement carries a fresh [`Instance`](moq_net::Instance) on its
+//! [`parse_node_path`]. Each announcement carries a fresh [`Identity`](moq_net::Identity) on its
 //! route, so a restarted node is a new broadcast at the same path; a reader
-//! tells them apart by the announced route's instance. The broadcast carries a
-//! `totals.json` track of each [`Tier`](moq_net::stats::Tier)'s [`Totals`] for the instance, and a
+//! tells them apart by the announced route's identity. The broadcast carries a
+//! `totals.json` track of each [`Tier`](moq_net::stats::Tier)'s [`Totals`] for the identity, and a
 //! reader may request any stats label's `<label>/presence.json` track and any
 //! broadcast prefix's `<path>/prefix.json` track of [`Prefix`] counters. Each
 //! is a compressed [`moq_json::snapshot`] track; compute names with
@@ -31,7 +31,9 @@
 //! `<bucket>/bucket.<epoch>.json` track of [`BucketFrame`]s, one per counter run, carrying the bucket's per-path
 //! [`Traffic`] and per-label [`Presence`], listed through the broadcast's
 //! track listing while the bucket is live; compute and parse names with
-//! [`bucket_track`] and [`parse_bucket_track`]. The full contract (paths,
+//! [`bucket_track`] and [`parse_bucket_track`]. With
+//! [`produce::Config::roots`], each root a session is scoped to also gets its own
+//! view at [`root_prefix`]`/node/<node>`. The full contract (paths,
 //! tracks, and counter semantics) is at
 //! <https://doc.moq.dev/concept/stats>.
 //!
@@ -227,16 +229,19 @@ pub(crate) async fn listed_bucket_track(broadcast: &moq_net::broadcast::Consumer
 				TracksEvent::Added {
 					name,
 					info: Listed::Track(_),
+					..
 				} if parse_bucket_track(&name).is_some_and(|(b, _)| b == *bucket) => {
 					listed = Some(name.to_string());
 				}
 				TracksEvent::Removed {
 					kind: Kind::Track,
 					name,
+					..
 				}
 				| TracksEvent::Finished {
 					kind: Kind::Track,
 					name,
+					..
 				} if listed.as_deref() == Some(&*name) => {
 					listed = None;
 				}
@@ -279,6 +284,22 @@ fn parse_keyed_track(name: &str, kind: &str) -> Option<Path> {
 	Path::new(key).ok()
 }
 
+/// The prefix a root's own stats publish under: `<prefix>/root/<root>`, with `root`
+/// escaped into one segment so no two roots share a prefix.
+///
+/// A [`Producer`] with [`produce::Config::roots`] publishes each root's view at
+/// `<this>/node/<node>`, and a relay mounts this prefix at `<root>/<prefix>`, so a
+/// session scoped to the root reads its stats at `<prefix>/node/<node>` like the
+/// top-level ones. Fails if the result is not a valid path, such as a root too
+/// long to nest.
+pub fn root_prefix(prefix: &Path, root: &Path) -> std::result::Result<Path, moq_net::path::Error> {
+	let segment = Path::new(&moq_net::path::escape(root.as_str()))?;
+	prefix.join(&Path::from_static(ROOT))?.join(&segment)
+}
+
+/// The category segment root views publish under, beside `node`.
+const ROOT: &str = "root";
+
 /// The node a stats broadcast path names: `<prefix>/node/<node>` yields
 /// `<node>`, and `<prefix>/node` the empty node.
 ///
@@ -311,6 +332,14 @@ pub enum Error {
 	/// An error decoding or encoding a stats frame.
 	#[error(transparent)]
 	Json(#[from] moq_json::Error),
+
+	/// A [`Producer`] was configured with a zero publish interval.
+	#[error("publish interval must be non-zero")]
+	ZeroInterval,
+
+	/// An [`aggregate::Consumer`] was configured with a zero grace.
+	#[error("aggregate grace must be non-zero")]
+	ZeroGrace,
 }
 
 /// A [`Result`](std::result::Result) using this crate's [`Error`].

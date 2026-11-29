@@ -80,7 +80,7 @@ class SnapshotProducer:
 
     Each :meth:`update` supersedes the last; a late joiner only sees the newest value, encoded as
     snapshots and merge-patch deltas automatically. Set ``deltas=False`` to publish every update
-    as a full snapshot in its own group. With deltas on, give the track a ``refresh`` ratio so a
+    as a full snapshot in its own group. With deltas on, give the track a :class:`moq.TrackRefresh` ``ratio`` so a
     join after more than that many snapshots' worth of deltas asks for the value restated in a
     fresh group. A name the catalog already carries is refused.
     """
@@ -106,16 +106,6 @@ class SnapshotProducer:
         """
         self._inner.update(json.dumps(value), timestamp._ffi())
 
-    def abort_unwanted(self, error_code: int) -> bool:
-        """Abort this track with an application error code, but only while nobody wants it.
-
-        Call it once :meth:`TrackDemand.wanted_changed` returns ``None``. Returns ``True`` once
-        the track is closed, and ``False``, leaving the track open, when a reader joined since;
-        keep serving and wait for the next ``None`` on a fresh ``demand()``: one that already
-        returned ``None`` misses a reader that came and went, and waits on.
-        """
-        return self._inner.abort_unwanted(error_code)
-
     def finish(self) -> None:
         """Finish the track, closing any open group."""
         self._inner.finish()
@@ -125,7 +115,8 @@ class StreamProducer:
     """Publish an ordered log of JSON records (lossless).
 
     Every :meth:`append` is preserved and delivered in order. A name the catalog already carries is
-    refused.
+    refused. Released unfinished, it ends its track cleanly while nobody reads it; once it appended a
+    record, a reader still reading reads ``Dropped``.
     """
 
     def __init__(self, broadcast: BroadcastProducer, track: publish.TrackProducer) -> None:
@@ -138,16 +129,6 @@ class StreamProducer:
     def append(self, value: Any, timestamp: Timestamp) -> None:
         """Append one record to the log at ``timestamp`` on the broadcast clock."""
         self._inner.append(json.dumps(value), timestamp._ffi())
-
-    def abort_unwanted(self, error_code: int) -> bool:
-        """Abort this track with an application error code, but only while nobody wants it.
-
-        Call it once :meth:`TrackDemand.wanted_changed` returns ``None``. Returns ``True`` once
-        the track is closed, and ``False``, leaving the track open, when a reader joined since;
-        keep serving and wait for the next ``None`` on a fresh ``demand()``: one that already
-        returned ``None`` misses a reader that came and went, and waits on.
-        """
-        return self._inner.abort_unwanted(error_code)
 
     def finish(self) -> None:
         """Finish the track, closing the group."""
@@ -218,9 +199,11 @@ class WindowProducer:
     that restate the records it retains, so a reader can join at any point. Bound what it retains
     by popping, or with ``checkpoint_records`` for a window that is never popped: a reader that
     keeps up still sees every record, while one joining later is told the older ones were skipped.
-    Give the track a ``refresh`` ratio so a join past it gets the window restated in a fresh group.
+    Give the track a :class:`moq.TrackRefresh` ``ratio`` so a join past it gets the window restated in a fresh group.
 
     Not advertised in the broadcast's catalog, which has no window mode; a reader names the track.
+    Released unfinished, it ends its track cleanly while nobody reads it; once it pushed a record, a
+    reader still reading reads ``Dropped``.
     """
 
     def __init__(
@@ -251,16 +234,6 @@ class WindowProducer:
         so every edit so far sits in a group no later frame extends.
         """
         self._inner.cut()
-
-    def abort_unwanted(self, error_code: int) -> bool:
-        """Abort this track with an application error code, but only while nobody wants it.
-
-        Call it once :meth:`TrackDemand.wanted_changed` returns ``None``. Returns ``True`` once
-        the track is closed, and ``False``, leaving the track open, when a reader joined since;
-        keep serving and wait for the next ``None`` on a fresh ``demand()``: one that already
-        returned ``None`` misses a reader that came and went, and waits on.
-        """
-        return self._inner.abort_unwanted(error_code)
 
     def finish(self) -> None:
         """Finish the track, closing any open group."""

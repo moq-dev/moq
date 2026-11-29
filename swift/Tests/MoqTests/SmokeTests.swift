@@ -37,7 +37,7 @@ final class SmokeTests: XCTestCase {
         XCTAssertEqual(try request.priority(), 12)
         let producer = try request.accept()
         XCTAssertEqual(try producer.priority(), 12)
-        XCTAssertNil(try stream.demand().wanted)
+        XCTAssertFalse(try stream.demand().wanted)
         try producer.insert(Datagram(sequence: 7, timestamp: .unscaled(7), payload: Data("seven".utf8)))
         let datagram = try await consumer.recv()
         XCTAssertEqual(datagram?.sequence, 7)
@@ -55,7 +55,7 @@ final class SmokeTests: XCTestCase {
     }
 
     func testDefaultSubscriptionSkipsSupersededGroupsAtOnce() {
-        XCTAssertEqual(Subscription.default.delay.min, 0)
+        XCTAssertNil(Subscription.default.delay.min)
         XCTAssertEqual(Subscription.default.delay.max, 0)
     }
 
@@ -65,7 +65,7 @@ final class SmokeTests: XCTestCase {
         let timebase = try Media.Timebase(broadcast: owner)
         XCTAssertThrowsError(
             try Media.ContainerProducer(
-                broadcast: other, initData: Media.ContainerInit(format: .fmp4, data: Data(), timebase: timebase)))
+                broadcast: other, initData: Media.ContainerInit(format: .fmp4(), data: Data(), timebase: timebase)))
         try owner.close()
         XCTAssertThrowsError(try Media.Timebase(broadcast: owner))
         try other.close()
@@ -101,8 +101,7 @@ final class SmokeTests: XCTestCase {
         let consumer = try track.consume(
             subscription: Subscription(
                 delay: Delay(min: 0, max: 10),
-                ranges: [Subscription.Range(start: .relative(groups: 2))],
-                order: .ascending
+                ranges: [Subscription.Range(start: .unscaled(0), order: .ascending)]
             ))
         var starts: [UInt64] = []
         for _ in 0..<3 {
@@ -189,12 +188,15 @@ final class SmokeTests: XCTestCase {
             assertConfig({ _ = try Client(timeout: bad) }, "client timeout \(bad)")
             assertConfig({ _ = try Client(quic: QuicConfig(idleTimeout: bad)) }, "quic idle \(bad)")
             assertConfig({ _ = try Client(backoff: Backoff(initial: bad)) }, "backoff initial \(bad)")
-            assertConfig({ _ = try Server(quic: QuicConfig(keepAlive: bad)) }, "server keep-alive \(bad)")
+            assertConfig({ _ = try Server(quic: QuicConfig(pingInterval: bad)) }, "server ping interval \(bad)")
 
             let broadcast = try BroadcastProducer()
             var info = try broadcast.publishTrack(name: "info").consume().info()
             info.maxAge = bad
             assertConfig({ _ = try broadcast.publishTrack(name: "bad", info: info) }, "max age \(bad)")
+            info.maxAge = 0
+            info.refresh = TrackRefresh(interval: bad)
+            assertConfig({ _ = try broadcast.publishTrack(name: "bad", info: info) }, "refresh interval \(bad)")
 
             var subscription = Subscription.default
             subscription.delay.max = bad
@@ -213,7 +215,7 @@ final class SmokeTests: XCTestCase {
                 {
                     _ = try Video.Encoder(
                         input: VideoEncoderInput(
-                            format: .rgba, width: 64, height: 64,
+                            format: .rgba(), width: 64, height: 64,
                             framerate: Video.FrameRate(numerator: 30, denominator: 1)),
                         output: VideoEncoderOutput(codec: VideoCodec.h264(), join: bad, kind: .software))
                 }, "video join \(bad)")
@@ -251,7 +253,7 @@ final class SmokeTests: XCTestCase {
         }
         defer { watchdog.cancel() }
 
-        let everything = Grant(publish: ["**"], subscribe: ["**"], expires: nil)
+        let everything = Grant(publish: [""], subscribe: [""], expires: nil)
         for side in [session, peer] {
             for try await grant in side.grants() where grant == everything {
                 break
@@ -322,10 +324,10 @@ final class SmokeTests: XCTestCase {
         session.cancel(code: 0)
     }
 
-    /// Over moq-lite-06, whose wire carries no instance, the session mints one: passing it back
-    /// pins `request` and `follow`, while its text parsed is another, named instance that nothing
+    /// Over moq-lite-06, whose wire carries no identity, the session mints one: passing it back
+    /// pins `request` and `follow`, while its text parsed is another, named identity that nothing
     /// serves.
-    func testAnnouncedInstancePinsRequestAndFollow() async throws {
+    func testAnnouncedIdentityPinsRequestAndFollow() async throws {
         let version = ["moq-lite-06"]
         let published = OriginProducer()
         let route = try published.route(path: "live")
@@ -352,12 +354,12 @@ final class SmokeTests: XCTestCase {
         guard case .present(let present) = try await nextRoute(try consumer.announced()) else {
             return XCTFail("expected an announcement")
         }
-        let minted = present.route.instance
+        let minted = present.route.identity
         XCTAssertTrue(minted.isMinted())
 
-        _ = try await consumer.request(path: "live", instance: minted)
-        let following = try consumer.follow(path: "live", instance: minted)
-        // Cancelling ends the wait below, so an instance that never resolves fails rather than hangs.
+        _ = try await consumer.request(path: "live", identity: minted)
+        let following = try consumer.follow(path: "live", identity: minted)
+        // Cancelling ends the wait below, so an identity that never resolves fails rather than hangs.
         let watchdog = Task {
             try await Task.sleep(nanoseconds: 10_000_000_000)
             following.cancel()
@@ -367,13 +369,13 @@ final class SmokeTests: XCTestCase {
         XCTAssertNotNil(followed)
         following.cancel()
 
-        let named = try Instance.parse(text: minted.text())
+        let named = try Identity.parse(text: minted.text())
         XCTAssertFalse(named.isMinted())
         XCTAssertEqual(named.description, minted.text())
         XCTAssertNotEqual(named, minted)
         do {
-            _ = try await consumer.request(path: "live", instance: named)
-            XCTFail("the same text, named, is another instance")
+            _ = try await consumer.request(path: "live", identity: named)
+            XCTFail("the same text, named, is another identity")
         } catch {}
     }
 
@@ -414,7 +416,7 @@ final class SmokeTests: XCTestCase {
             return XCTFail("expected an announcement")
         }
         XCTAssertEqual(first.prefix, "live")
-        XCTAssertEqual(first.route.instance, route.instance)
+        XCTAssertEqual(first.route.identity, route.identity)
 
         try route.withdraw()
         guard case .absent(let retracted) = try await nextRoute(announced) else {
@@ -431,7 +433,7 @@ final class SmokeTests: XCTestCase {
         guard case .present(let again) = try await nextRoute(announced) else {
             return XCTFail("expected a reannouncement")
         }
-        XCTAssertEqual(again.route.instance, route.instance)
+        XCTAssertEqual(again.route.identity, route.identity)
         _ = try await consumer.request(path: "live")
         route.cancel()
     }
@@ -485,50 +487,56 @@ final class SmokeTests: XCTestCase {
         try replacement.broadcast.close()
     }
 
-    func testAnnouncedPatternCaptures() async throws {
+    func testAnnouncedListsAPrefixAndRefusesAWildcard() async throws {
         let origin = OriginProducer()
-        let announced = try origin.consume().announced(prefix: "room", filter: "*/chat")
+        let announced = try origin.consume().announced(prefix: "room/alice")
+        let other = try origin.route(path: "room/bob/chat")
         let chat = try origin.route(path: "room/alice/chat")
 
         guard case .present(let update) = try await nextRoute(announced) else {
             return XCTFail("expected an announcement")
         }
         XCTAssertEqual(update.prefix, "room/alice/chat")
-        XCTAssertEqual(update.captures, ["alice"])
+        XCTAssertThrowsError(try origin.consume().announced(prefix: "room/*")) { error in
+            guard case MoqError.InvalidPrefix = error else {
+                return XCTFail("expected InvalidPrefix, got \(error)")
+            }
+        }
+        other.cancel()
         chat.cancel()
     }
 
-    func testNewInstanceRestartsFollowersButStaysListed() async throws {
+    func testNewIdentityRestartsFollowersButStaysListed() async throws {
         let origin = OriginProducer()
         let consumer = origin.consume()
         let announced = try consumer.announced(prefix: "")
-        let following = try consumer.follow(path: "instance")
-        let first = try origin.route(path: "instance")
+        let following = try consumer.follow(path: "identity")
+        let first = try origin.route(path: "identity")
         guard case .present(let present) = try await nextRoute(announced) else {
             return XCTFail("expected an announcement")
         }
-        XCTAssertFalse(present.route.instance.isMinted())
-        XCTAssertEqual(present.route.instance, first.instance)
+        XCTAssertFalse(present.route.identity.isMinted())
+        XCTAssertEqual(present.route.identity, first.identity)
         let firstBroadcast = try await following.available()
         XCTAssertNotNil(firstBroadcast)
 
-        let camera = try Instance.parse(text: "camera")
-        let second = try origin.route(path: "instance", instance: camera, epoch: 1)
+        let camera = try Identity.parse(text: "camera")
+        let second = try origin.route(path: "identity", identity: camera, epoch: 1)
         let takeover = try await following.available()
         XCTAssertNotNil(takeover)
 
-        // The takeover was not listed, so the next event is the path going absent.
+        // The takeover was not listed, so the next event is the path going absent, and
+        // the absence retracts the identity it listed.
         try first.withdraw()
         try second.withdraw()
         guard case .absent(let absent) = try await nextRoute(announced) else {
             return XCTFail("expected the path to go absent")
         }
-        XCTAssertEqual(absent.route.instance, camera)
-        XCTAssertEqual(absent.route.instance.description, "camera")
+        XCTAssertEqual(absent.route.identity, first.identity)
 
-        XCTAssertThrowsError(try Instance.parse(text: "")) { error in
-            guard case MoqError.InvalidInstance = error else {
-                return XCTFail("expected InvalidInstance, got \(error)")
+        XCTAssertThrowsError(try Identity.parse(text: "")) { error in
+            guard case MoqError.InvalidIdentity = error else {
+                return XCTFail("expected InvalidIdentity, got \(error)")
             }
         }
         first.cancel()
@@ -565,7 +573,7 @@ final class SmokeTests: XCTestCase {
         let request = try XCTUnwrap(requested)
         XCTAssertEqual(try request.path, "live/cam")
         let served = try request.route(hidden: true)
-        XCTAssertEqual(served.instance, dynamic.instance)
+        XCTAssertEqual(served.identity, dynamic.identity)
         let broadcast = served.broadcast
         XCTAssertTrue(broadcast === served.broadcast)
         // Only announcing answers the requester.
@@ -619,7 +627,7 @@ final class SmokeTests: XCTestCase {
             optimizeForLatency: true
         )
         let media = try Media.TrackProducer.video(
-            broadcast: broadcast, initData: Media.VideoInit(format: .avc3, data: Data(), hint: hint))
+            broadcast: broadcast, initData: Media.VideoInit(format: .h264(), data: Data(), hint: hint))
         try media.finish()
         try broadcast.close()
     }
@@ -689,6 +697,31 @@ final class SmokeTests: XCTestCase {
         XCTAssertEqual(frame?.payload, Data("cached".utf8))
         let end = try await fetched.readFrame()
         XCTAssertNil(end)
+    }
+
+    func testMetadataSubscriptionReadsFrameHeaders() async throws {
+        let broadcast = try BroadcastProducer()
+        let track = try broadcast.publishTrack(name: "video", info: TrackInfo(maxAge: 0, timescale: 1_000_000))
+        let meta = try await broadcast.consume().subscribeMeta(name: "video")
+        XCTAssertEqual(meta.info().timescale, 1_000_000)
+
+        let group = try track.appendGroup(start: micros(0))
+        try group.writeFrame(Data("key".utf8), timestamp: micros(0))
+        try group.writeFrame(Data(), timestamp: micros(1))
+        try group.finish()
+        try track.finish()
+
+        var starts: [UInt64] = []
+        var headers: [FrameHeader] = []
+        for try await group in meta {
+            starts.append(group.start)
+            for try await header in group {
+                headers.append(header)
+            }
+        }
+        XCTAssertEqual(starts, [0])
+        XCTAssertEqual(headers.map(\.size), [3, 0])
+        XCTAssertEqual(headers.map(\.timestamp), [micros(0), micros(1)])
     }
 
     func testJsonSnapshotRoundTrip() async throws {
@@ -794,75 +827,124 @@ final class SmokeTests: XCTestCase {
         let snapshotDemand = try snapshot.demand()
         let streamDemand = try stream.demand()
         XCTAssertEqual(snapshotDemand.name, "status")
-        XCTAssertNil(snapshotDemand.wanted)
+        XCTAssertFalse(snapshotDemand.wanted)
         let consumer = try broadcast.consume()
 
         let snapshotConsumer = try Json.SnapshotConsumer<[String: Int]>(
             broadcast: consumer, name: "status")
         let streamConsumer = try Json.StreamConsumer<[String: Int]>(
             track: try await consumer.subscribeTrack(name: "events"))
-        while try await snapshotDemand.wantedChanged() == nil {}
-        while try await streamDemand.wantedChanged() == nil {}
-        XCTAssertEqual(snapshotDemand.wanted, 0)
+        while try await !snapshotDemand.wantedChanged() {}
+        while try await !streamDemand.wantedChanged() {}
+        XCTAssertTrue(snapshotDemand.wanted)
 
         snapshotConsumer.cancel()
         streamConsumer.cancel()
-        while try await snapshotDemand.wantedChanged() != nil {}
-        while try await streamDemand.wantedChanged() != nil {}
+        while try await snapshotDemand.wantedChanged() {}
+        while try await streamDemand.wantedChanged() {}
 
         try broadcast.close()
     }
 
-    /// An idle track ends only once a reader that joined after it went unwanted has left.
-    func testAbortUnwantedKeepsALateReader() async throws {
+    /// Released once unwanted, a track ends; a reader that joined since is served by the next
+    /// request for it.
+    func testReleaseEndsAnOnDemandTrack() async throws {
         let broadcast = try BroadcastProducer()
-        let track = try broadcast.publishTrack(name: "status")
-        let demand = try track.demand()
-        while try await demand.wantedChanged() != nil {}
+        let requests = try broadcast.requests()
 
-        let late = try track.consume()
-        XCTAssertFalse(try track.abortUnwanted(errorCode: 7))
-        try track.writeFrame(Data("still serving".utf8), timestamp: .unscaled(0))
+        var idle: TrackProducer? = try broadcast.publishTrack(name: "idle")
+        let idleDemand = try idle!.demand()
+        while try await idleDemand.wantedChanged() {}
+        idle = nil
+        do {
+            _ = try await idleDemand.wantedChanged()
+            XCTFail("the watcher outlived its released track")
+        } catch MoqError.Closed {}
+
+        var track: TrackProducer? = try broadcast.publishTrack(name: "status")
+        let demand = try track!.demand()
+        while try await demand.wantedChanged() {}
+        let late = try await broadcast.consume().subscribeTrack(name: "status")
+        track = nil
+
+        let request = try await requests.requestedTrack()
+        XCTAssertEqual(try request.name, "status")
+        let next = try request.accept()
+        try next.writeFrame(Data("served again".utf8), timestamp: .unscaled(0))
         let frame = try await late.readFrame()
-        XCTAssertEqual(frame?.payload, Data("still serving".utf8))
-
-        while try await demand.wantedChanged() == nil {}
+        XCTAssertEqual(frame?.payload, Data("served again".utf8))
         late.cancel()
-        while try await demand.wantedChanged() != nil {}
-        XCTAssertTrue(try track.abortUnwanted(errorCode: 7))
-        XCTAssertThrowsError(try track.abortUnwanted(errorCode: 7)) { error in
-            guard case MoqError.Closed = error else {
-                return XCTFail("expected Closed, got \(error)")
-            }
-        }
         try broadcast.close()
     }
 
-    /// A typed producer keeps an idle track for a reader that joined since, like a raw one.
-    func testJsonAbortUnwantedKeepsALateReader() async throws {
+    /// A native encoder serves a track asked for again after its producer was released while
+    /// read, published with the same settings.
+    func testNativeEncodersServeARenewal() async throws {
         let broadcast = try BroadcastProducer()
-        let producer = try Json.StreamProducer<String>(
-            broadcast: broadcast,
-            track: try broadcast.publishTrack(name: "events", info: TrackInfo(maxAge: nil, timescale: 1_000_000)))
-        let demand = try producer.demand()
-        while try await demand.wantedChanged() != nil {}
+        let requests = try broadcast.requests()
+        let catalog = try Media.CatalogProducer(broadcast: broadcast)
+
+        let mic = AudioEncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
+        let opus = AudioEncoderOutput(codec: AudioCodec.opus())
+        var audio: Audio.Producer? = try Audio.Producer(
+            catalog: catalog, input: mic, output: opus, track: "mic")
+        var late = try await broadcast.consume().subscribeTrack(name: "mic")
+        audio = nil
+        var request = try await requests.requestedTrack()
+        XCTAssertEqual(try request.name, "mic")
+        audio = try Audio.Producer.requested(
+            catalog: catalog, request: request, input: mic, output: opus)
+        for index in 0..<3 {
+            try audio!.write(
+                AudioFrame(timestamp: micros(UInt64(index) * 20_000), data: Data(count: 960 * 4)))
+        }
+        var frame = try await late.readFrame()
+        XCTAssertNotNil(frame)
+        late.cancel()
+
+        let camera = VideoEncoderInput(
+            format: .rgba(), width: 320, height: 240,
+            framerate: Video.FrameRate(numerator: 30, denominator: 1))
+        let h264 = VideoEncoderOutput(codec: VideoCodec.h264(), kind: .software)
+        var video: Video.Producer? = try Video.Producer(
+            catalog: catalog, input: camera, output: h264, track: "camera")
+        late = try await broadcast.consume().subscribeTrack(name: "camera")
+        video = nil
+        request = try await requests.requestedTrack()
+        XCTAssertEqual(try request.name, "camera")
+        video = try Video.Producer.requested(
+            catalog: catalog, request: request, input: camera, output: h264)
+        try video!.write(
+            VideoFrame(timestamp: micros(0), data: Data(repeating: 0x80, count: 320 * 240 * 4)))
+        try video!.finish()
+        frame = try await late.readFrame()
+        XCTAssertNotNil(frame)
+        late.cancel()
+        try broadcast.close()
+    }
+
+    /// A released typed producer hands a reader that joined since to the next request, like a
+    /// raw one.
+    func testJsonReleaseServesALateReader() async throws {
+        let broadcast = try BroadcastProducer()
+        let requests = try broadcast.requests()
+        let info = TrackInfo(maxAge: nil, timescale: 1_000_000)
+        var producer: Json.StreamProducer<String>? = try Json.StreamProducer<String>(
+            broadcast: broadcast, track: try broadcast.publishTrack(name: "events", info: info))
+        let demand = try producer!.demand()
+        while try await demand.wantedChanged() {}
 
         let late = try Json.StreamConsumer<String>(
             track: try await broadcast.consume().subscribeTrack(name: "events"))
-        XCTAssertFalse(try producer.abortUnwanted(errorCode: 7))
-        try producer.append("still serving", timestamp: micros(0))
-        let record = try await late.next()
-        XCTAssertEqual(record, Json.Timed(value: "still serving", timestamp: micros(0)))
+        producer = nil
 
-        while try await demand.wantedChanged() == nil {}
+        let request = try await requests.requestedTrack()
+        XCTAssertEqual(try request.name, "events")
+        let next = try Json.StreamProducer<String>(broadcast: broadcast, track: try request.accept(info: info))
+        try next.append("served again", timestamp: micros(0))
+        let record = try await late.next()
+        XCTAssertEqual(record, Json.Timed(value: "served again", timestamp: micros(0)))
         late.cancel()
-        while try await demand.wantedChanged() != nil {}
-        XCTAssertTrue(try producer.abortUnwanted(errorCode: 7))
-        XCTAssertThrowsError(try producer.abortUnwanted(errorCode: 7)) { error in
-            guard case MoqError.Closed = error else {
-                return XCTFail("expected Closed, got \(error)")
-            }
-        }
         try broadcast.close()
     }
 
@@ -897,6 +979,32 @@ final class SmokeTests: XCTestCase {
         let info = TrackInfo(maxAge: nil)
         let unlimited = try broadcast.publishTrack(name: "unlimited", info: info).consume().info()
         XCTAssertNil(unlimited.maxAge)
+        try broadcast.close()
+    }
+
+    /// A refresh reads back as published, and a bare one asks for nothing.
+    func testTrackInfoRefresh() throws {
+        let broadcast = try BroadcastProducer()
+        let info = TrackInfo(maxAge: 0, refresh: TrackRefresh(ratio: 2, interval: 0.5))
+        let got = try broadcast.publishTrack(name: "refresh", info: info).consume().info().refresh
+        XCTAssertEqual(got.ratio, 2)
+        XCTAssertEqual(got.interval, 0.5)
+        let plain = try broadcast.publishTrack(name: "plain").consume().info().refresh
+        XCTAssertNil(plain.ratio)
+        XCTAssertNil(plain.interval)
+        try broadcast.close()
+    }
+
+    /// The first subscriber of a track with no group asks for one.
+    func testDemandRefreshWaitsForAGroupRequest() async throws {
+        let broadcast = try BroadcastProducer()
+        let track = try broadcast.publishTrack(
+            name: "status", info: TrackInfo(maxAge: 0, refresh: TrackRefresh(ratio: 0)))
+        let demand = try track.demand()
+        let consumer = try track.consume()
+        try await demand.refresh()
+        _ = consumer
+        try track.finish()
         try broadcast.close()
     }
 
@@ -1113,7 +1221,8 @@ final class SmokeTests: XCTestCase {
         let video = try Video.Producer(
             catalog: Media.CatalogProducer(broadcast: broadcast),
             input: VideoEncoderInput(
-                format: .rgba, width: 320, height: 240, framerate: Video.FrameRate(numerator: 30000, denominator: 1001)),
+                format: .rgba(), width: 320, height: 240,
+                framerate: Video.FrameRate(numerator: 30000, denominator: 1001)),
             output: VideoEncoderOutput(codec: VideoCodec.h264(), kind: .software),
             track: "camera"
         )
@@ -1147,10 +1256,10 @@ final class SmokeTests: XCTestCase {
         decoder.cancel()
         XCTAssertNil(frame.surface())
 
-        let planar = try frame.pixels(format: .i420)
+        let planar = try frame.pixels(format: .i420())
         XCTAssertEqual(planar.count, Int(frame.width()) * Int(frame.height()) * 3 / 2)
 
-        let packed = try frame.pixels(format: .rgba)
+        let packed = try frame.pixels(format: .rgba())
         XCTAssertEqual(packed.count, Int(frame.width()) * Int(frame.height()) * 4)
         XCTAssertTrue(stride(from: 3, to: packed.count, by: 4).allSatisfy { packed[$0] == 0xFF })
 

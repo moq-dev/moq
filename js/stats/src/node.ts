@@ -19,7 +19,7 @@ export class Nodes {
 	/** Watch `origin` for nodes under `prefix`, `.stats` by default. */
 	constructor(origin: Origin.Reader, prefix: Path.Valid = Path.from(PREFIX)) {
 		this.#prefix = prefix;
-		this.#announced = origin.announced(Path.Pattern.subtree(Path.join(prefix, Path.from("node"))), {
+		this.#announced = origin.announced(Path.join(prefix, Path.from("node")), {
 			hidden: true,
 		});
 	}
@@ -31,7 +31,7 @@ export class Nodes {
 			if (!event) return undefined;
 			const node = parseNodePath(this.#prefix, event.prefix);
 			if (node === undefined) continue;
-			const active = event.kind !== "absent" && event.kind !== "offline";
+			const active = event.kind === "present";
 			return { node, path: event.prefix, active };
 		}
 	}

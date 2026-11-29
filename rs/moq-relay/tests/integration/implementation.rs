@@ -14,7 +14,7 @@ fn relay_default() -> String {
 
 /// A relay on a loopback TCP listener, configured by `set`, whose admissions the test decides.
 async fn spawn_relay(set: impl FnOnce(&mut Config)) -> (u16, moq_relay::auth::Admissions, tokio::task::JoinHandle<()>) {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let mut config = Config::default();
 	config.listen.version = vec!["moq-lite-07-wip".parse().expect("lite-07")];
 	config.connect.version = config.listen.version.clone();
@@ -36,7 +36,7 @@ async fn admit_next(admissions: &mut moq_relay::auth::Admissions) -> Option<Stri
 		.expect("admission timeout")
 		.expect("admission");
 	let implementation = admission.request.implementation.clone();
-	let all: moq_auth::Patterns = [moq_auth::Pattern::all()].into_iter().collect();
+	let all = moq_auth::Prefixes::all();
 	admission.grant(moq_auth::lease::Consumer::fixed(moq_auth::Grant::new(all.clone(), all)));
 	implementation
 }

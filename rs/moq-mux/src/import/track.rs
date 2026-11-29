@@ -129,7 +129,7 @@ fn build_av1<E: CatalogExt>(
 	// av1C (leading 0x81, ISO/IEC 14496-15) is an out-of-band config record, not an
 	// OBU stream, so it's read for config (above) and dropped here. Raw OBUs are the
 	// leading bytes of the stream and feed the splitter.
-	let frames = if init.len() >= 16 && init[0] == 0x81 {
+	let frames = if crate::codec::av1::is_av1c(init) {
 		Vec::new()
 	} else {
 		split.decode(init, None)?
@@ -148,24 +148,24 @@ fn not_video(format: AudioFormat) -> crate::Error {
 }
 
 enum TrackKind {
-	/// H.264 avc3 (Annex-B, inline SPS/PPS). The split owns byte parsing; the
-	/// import publishes.
-	Avc3 {
+	/// H.264 Annex B with inline SPS/PPS, published as avc3. The split owns byte
+	/// parsing; the import publishes.
+	H264 {
 		split: crate::codec::h264::Split,
 		import: crate::codec::h264::Import,
 	},
-	/// H.264 avc1 (length-prefixed NALU, out-of-band avcC). No splitter: each
+	/// H.264 length-prefixed NALU with an avcC, published as avc1 or avc3. No splitter: each
 	/// access unit is wrapped directly. `length_size` is the NALU length prefix
 	/// width read from the avcC.
 	Avc1 {
 		length_size: usize,
 		import: crate::codec::h264::Import,
 	},
-	Hev1 {
+	H265 {
 		split: crate::codec::h265::Split,
 		import: crate::codec::h265::Import,
 	},
-	/// H.265 hvc1 (length-prefixed NALU, out-of-band hvcC). No splitter: each
+	/// H.265 length-prefixed NALU with an hvcC, published as hvc1 or hev1. No splitter: each
 	/// access unit is wrapped directly. `length_size` is the NALU length prefix
 	/// width read from the hvcC.
 	Hvc1 {
@@ -188,8 +188,8 @@ enum TrackKind {
 macro_rules! import {
 	($kind:expr, $import:ident => $body:expr) => {
 		match $kind {
-			TrackKind::Avc3 { $import, .. } | TrackKind::Avc1 { $import, .. } => $body,
-			TrackKind::Hev1 { $import, .. } | TrackKind::Hvc1 { $import, .. } => $body,
+			TrackKind::H264 { $import, .. } | TrackKind::Avc1 { $import, .. } => $body,
+			TrackKind::H265 { $import, .. } | TrackKind::Hvc1 { $import, .. } => $body,
 			TrackKind::Av01 { $import, .. } => $body,
 			TrackKind::Vp8($import) => $body,
 			TrackKind::Vp9($import) => $body,
@@ -208,29 +208,77 @@ macro_rules! import {
 /// complete frame.
 ///
 /// Video groups by its own keyframes. Audio is independently decodable per frame, so it has no
-/// boundary of its own and accumulates into the current group until the caller draws one with
-/// [`cut`](Self::cut) or [`seek`](Self::seek). Cut per frame for the lowest latency (one group,
-/// one QUIC stream, forwarded without waiting), or less often to batch frames into fewer groups. An
-/// audio track that is never cut is one unbounded group, which strands late subscribers and the
-/// timeline alike, so this warns once when it sees that.
+/// boundary of its own: this closes a group on the frame that brings it to
+/// [`Join::DEFAULT`](crate::container::Join::DEFAULT) of audio, so the relay sees it finish at once
+/// and keeps one group (one QUIC stream) per span rather than one per packet. Frames forward as they
+/// are written either way. [`cut`](Self::cut) or [`seek`](Self::seek) still close a group early,
+/// and the next span starts from the frame after.
 pub struct Track {
 	kind: TrackKind,
 
-	/// The presentation time the current audio group started at, for the never-cut warning.
-	/// Only tracked for audio: video bounds its own groups at keyframes.
-	group_start: Option<moq_net::Timestamp>,
-
-	/// The never-cut warning has fired, so it doesn't repeat every frame.
-	warned: bool,
+	/// Where the open audio group closes. Unused for video, which groups at its keyframes.
+	audio: Grouping,
 }
 
-/// How long an audio group may run before [`Track`] warns that nobody is cutting it.
-///
-/// Not a bound: nothing is cut and no error is raised. A group this long means the caller never
-/// called [`cut`](Track::cut), which is always a bug (a late subscriber is served the group from
-/// its first frame, the newest group is never evicted, and the timeline can't close a segment).
-/// Generous enough that a deliberately coarse segment cadence stays quiet.
-const AUDIO_GROUP_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+/// When an audio track closes its open group.
+#[derive(Default)]
+struct Grouping {
+	join: crate::container::Join,
+	/// The last packet carried audio rather than DTX, so a DTX packet now starts a silence.
+	speaking: bool,
+}
+
+impl Grouping {
+	/// Count a written frame into the open group, and return `Some` with where it ends, when known,
+	/// once the group should close.
+	///
+	/// A frame that doesn't say how long it plays counts as a point, so its group closes on the
+	/// first frame starting a span past it instead. An Opus encoder entering DTX sends a
+	/// header-only `pause` packet, so the first one after audio closes its group, even one it
+	/// opens, rather than leaving it open through the silence; further ones fill groups like any
+	/// other packet.
+	fn fill(&mut self, written: Written, pause: bool) -> Option<Option<moq_net::Timestamp>> {
+		// The duration counts samples at the codec's rate, which the timestamp's scale may not share.
+		let end = written
+			.duration
+			.zip(written.timestamp.scale())
+			.and_then(|(duration, scale)| written.timestamp.checked_add(duration.convert(scale).ok()?).ok());
+		let full = self.join.fill(written.timestamp, end.unwrap_or(written.timestamp));
+		let silenced = pause && self.speaking;
+		self.speaking = !pause;
+		if full.is_none() && !silenced {
+			return None;
+		}
+		self.reset();
+		// A full group ends past its furthest frame, which a rewound frame's own end can fall below,
+		// so a group closed for silence before it is full declares no end.
+		Some(end.and(full))
+	}
+
+	/// Whether a voiced packet at `pts` resumes speech a whole span past the start of the open group
+	/// of DTX packets, so the caller closes that group before writing it: a live join that skips the
+	/// stale group would otherwise skip the resumed audio with it. A packet reordered before the
+	/// group's start is left to the producer to place.
+	fn resumes(&mut self, pause: bool, pts: moq_net::Timestamp) -> bool {
+		let resumes = !pause && !self.speaking && self.join.gaps(pts);
+		if resumes {
+			self.reset();
+		}
+		resumes
+	}
+
+	/// Forget the open group, which closed some other way.
+	fn reset(&mut self) {
+		self.join.reset();
+	}
+}
+
+/// What an audio codec importer wrote: the frame's timestamp, which may come from the clock, and
+/// how long it plays, when its codec or header says.
+pub(crate) struct Written {
+	pub timestamp: moq_net::Timestamp,
+	pub duration: Option<moq_net::Timestamp>,
+}
 
 impl Track {
 	/// Create an importer that publishes a single audio codec onto a reserved track.
@@ -288,17 +336,17 @@ impl Track {
 				let (length_size, import) = build_h264_avc1(track, reserved, data, video_hint(&init, None))?;
 				TrackKind::Avc1 { length_size, import }
 			}
-			VideoFormat::Avc3 => {
+			VideoFormat::H264 => {
 				let (split, import) = build_h264_avc3(track, reserved, data, video_hint(&init, None))?;
-				TrackKind::Avc3 { split, import }
+				TrackKind::H264 { split, import }
 			}
 			VideoFormat::Hvc1 => {
 				let (length_size, import) = build_h265_hvc1(track, reserved, data, video_hint(&init, None))?;
 				TrackKind::Hvc1 { length_size, import }
 			}
-			VideoFormat::Hev1 => {
+			VideoFormat::H265 => {
 				let (split, import) = build_h265(track, reserved, data, video_hint(&init, None))?;
-				TrackKind::Hev1 { split, import }
+				TrackKind::H265 { split, import }
 			}
 			VideoFormat::Av01 => {
 				let (split, import) = build_av1(track, reserved, data, video_hint(&init, None))?;
@@ -324,44 +372,14 @@ impl Track {
 	fn from_kind(kind: TrackKind) -> Self {
 		Self {
 			kind,
-			group_start: None,
-			warned: false,
-		}
-	}
-
-	/// Note where the current audio group started and warn once if nobody ever cuts it.
-	///
-	/// Timing only, no boundary: the codec importer decides the keyframe bit. A frame with no
-	/// `pts` (the importer stamps a wall clock the facade never sees) is skipped rather than
-	/// guessed at.
-	fn observe_audio(&mut self, pts: Option<moq_net::Timestamp>) {
-		let Some(pts) = pts else { return };
-		let Some(start) = self.group_start else {
-			self.group_start = Some(pts);
-			return;
-		};
-
-		if self.warned {
-			return;
-		}
-		if pts
-			.checked_sub(start)
-			.and_then(std::time::Duration::try_from)
-			.is_ok_and(|span| span >= AUDIO_GROUP_WARN_AFTER)
-		{
-			self.warned = true;
-			tracing::warn!(
-				name = self.name(),
-				after = ?AUDIO_GROUP_WARN_AFTER,
-				"audio group is still open; call cut() or seek() to bound it"
-			);
+			audio: Grouping::default(),
 		}
 	}
 
 	/// Decode one whole frame.
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<moq_net::Timestamp>) -> Result<()> {
 		match self.kind {
-			TrackKind::Avc3 {
+			TrackKind::H264 {
 				ref mut split,
 				ref mut import,
 			} => {
@@ -379,7 +397,7 @@ impl Track {
 				let frame = crate::codec::h264::avc1_frame(frame, length_size, pts)?;
 				import.decode([frame])?;
 			}
-			TrackKind::Hev1 {
+			TrackKind::H265 {
 				ref mut split,
 				ref mut import,
 			} => {
@@ -406,24 +424,36 @@ impl Track {
 			TrackKind::Vp8(ref mut import) => import.decode(frame, pts)?,
 			TrackKind::Vp9(ref mut import) => import.decode(frame, pts)?,
 			// Audio has no boundary of its own: every frame is independently decodable, so the
-			// group runs until the caller cuts it. Cutting per frame is one QUIC stream per
-			// packet, which the relay forwards without waiting; cutting at a segment cadence
-			// aligns with video. Either is the caller's call, not this facade's.
+			// group runs until it holds its span.
 			TrackKind::Aac(ref mut import) => {
-				import.decode(frame, pts)?;
-				self.observe_audio(pts);
+				let written = import.write(frame.into_bytes(), pts)?;
+				if let Some(end) = self.audio.fill(written, false) {
+					import.close(end)?;
+				}
 			}
 			TrackKind::Opus(ref mut import) => {
-				import.decode(frame, pts)?;
-				self.observe_audio(pts);
+				let pause = frame.as_ref().len() <= 2;
+				// Resolved once, so a packet stamped from the clock is checked where it is written.
+				let pts = import.timestamp(pts)?;
+				if self.audio.resumes(pause, pts) {
+					import.close(None)?;
+				}
+				let written = import.write(frame.into_bytes(), Some(pts))?;
+				if let Some(end) = self.audio.fill(written, pause) {
+					import.close(end)?;
+				}
 			}
 			TrackKind::Mp3(ref mut import) => {
-				import.decode(frame, pts)?;
-				self.observe_audio(pts);
+				let written = import.write(frame.into_bytes(), pts)?;
+				if let Some(end) = self.audio.fill(written, false) {
+					import.close(end)?;
+				}
 			}
 			TrackKind::Flac(ref mut import) => {
-				import.decode(frame, pts)?;
-				self.observe_audio(pts);
+				let written = import.write(frame.into_bytes(), pts)?;
+				if let Some(end) = self.audio.fill(written, false) {
+					import.close(end)?;
+				}
 			}
 		}
 
@@ -438,8 +468,8 @@ impl Track {
 		// Each decode flushed its whole frame, so a splitter holds at most a picture its init
 		// carried.
 		let flushed = (|| match &mut self.kind {
-			TrackKind::Avc3 { split, import } => import.decode(split.flush(None)?),
-			TrackKind::Hev1 { split, import } => import.decode(split.flush(None)?),
+			TrackKind::H264 { split, import } => import.decode(split.flush(None)?),
+			TrackKind::H265 { split, import } => import.decode(split.flush(None)?),
 			TrackKind::Av01 { split, import } => import.decode(split.flush(None)?),
 			_ => Ok(()),
 		})();
@@ -448,8 +478,8 @@ impl Track {
 			return Err(err);
 		}
 		let inner = match self.kind {
-			TrackKind::Avc3 { import, .. } | TrackKind::Avc1 { import, .. } => FinishedKind::Video(import.finish()?),
-			TrackKind::Hev1 { import, .. } | TrackKind::Hvc1 { import, .. } => FinishedKind::Video(import.finish()?),
+			TrackKind::H264 { import, .. } | TrackKind::Avc1 { import, .. } => FinishedKind::Video(import.finish()?),
+			TrackKind::H265 { import, .. } | TrackKind::Hvc1 { import, .. } => FinishedKind::Video(import.finish()?),
 			TrackKind::Av01 { import, .. } => FinishedKind::Video(import.finish()?),
 			TrackKind::Vp8(import) => FinishedKind::Video(import.finish()?),
 			TrackKind::Vp9(import) => FinishedKind::Video(import.finish()?),
@@ -467,66 +497,22 @@ impl Track {
 		import!(self.kind, import => import.abort(err))
 	}
 
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the importer back
-	/// unchanged when a reader does; see
-	/// [`Producer::abort_unwanted`](crate::container::Producer::abort_unwanted).
-	///
-	/// This is how an on-demand publisher ends a track once its [`demand`](Self::demand) reports
-	/// nobody wants it: dropping or aborting it instead fails a reader that joined in between.
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the importer back to keep serving without allocating on an idle check"
-	)]
-	pub fn abort_unwanted(self, err: moq_net::Error) -> std::result::Result<(), Self> {
-		let Self {
-			kind,
-			group_start,
-			warned,
-		} = self;
-		let kind = match kind {
-			TrackKind::Avc3 { split, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| TrackKind::Avc3 { split, import }),
-			TrackKind::Avc1 { length_size, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| TrackKind::Avc1 { length_size, import }),
-			TrackKind::Hev1 { split, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| TrackKind::Hev1 { split, import }),
-			TrackKind::Hvc1 { length_size, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| TrackKind::Hvc1 { length_size, import }),
-			TrackKind::Av01 { split, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| TrackKind::Av01 { split, import }),
-			TrackKind::Vp8(import) => import.abort_unwanted(err).map_err(TrackKind::Vp8),
-			TrackKind::Vp9(import) => import.abort_unwanted(err).map_err(TrackKind::Vp9),
-			TrackKind::Aac(import) => import.abort_unwanted(err).map_err(TrackKind::Aac),
-			TrackKind::Opus(import) => import.abort_unwanted(err).map_err(TrackKind::Opus),
-			TrackKind::Mp3(import) => import.abort_unwanted(err).map_err(TrackKind::Mp3),
-			TrackKind::Flac(import) => import.abort_unwanted(err).map_err(TrackKind::Flac),
-		};
-		kind.map_err(|kind| Self {
-			kind,
-			group_start,
-			warned,
-		})
-	}
-
 	/// Cut the current group at `end` without finishing the track.
 	///
-	/// This is how an audio track gets group boundaries at all: call it per frame for one group
-	/// per packet (the lowest latency), or less often to batch frames into fewer groups.
+	/// Audio closes its own groups once they hold their span; this closes one early, and the next
+	/// span starts from the frame after.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> Result<()> {
-		self.group_start = None;
-		import!(&mut self.kind, import => import.cut(end))
+		// A rejected end leaves the group open, still measured from its start.
+		import!(&mut self.kind, import => import.cut(end))?;
+		self.audio.reset();
+		Ok(())
 	}
 
 	/// Mark a timeline break, clearing partial frames and restarting handoff measurement.
 	///
 	/// Publishes a marker without lowering advertised values; resumed timestamps must continue forward.
 	pub fn discontinuity(&mut self) -> Result<()> {
-		self.group_start = None;
+		self.audio.reset();
 		self.reset_split();
 		import!(&mut self.kind, import => import.discontinuity())
 	}
@@ -542,8 +528,8 @@ impl Track {
 	/// [`Error::WrongKind`](crate::Error::WrongKind).
 	pub fn set_enabled(&mut self, enabled: bool) -> Result<()> {
 		match &mut self.kind {
-			TrackKind::Avc3 { import, .. } | TrackKind::Avc1 { import, .. } => import.set_enabled(enabled)?,
-			TrackKind::Hev1 { import, .. } | TrackKind::Hvc1 { import, .. } => import.set_enabled(enabled)?,
+			TrackKind::H264 { import, .. } | TrackKind::Avc1 { import, .. } => import.set_enabled(enabled)?,
+			TrackKind::H265 { import, .. } | TrackKind::Hvc1 { import, .. } => import.set_enabled(enabled)?,
 			TrackKind::Av01 { import, .. } => import.set_enabled(enabled)?,
 			TrackKind::Vp8(import) => import.set_enabled(enabled)?,
 			TrackKind::Vp9(import) => import.set_enabled(enabled)?,
@@ -557,7 +543,7 @@ impl Track {
 
 	/// Close the current group and open the next one at `start`.
 	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.group_start = None;
+		self.audio.reset();
 		self.reset_split();
 		import!(&mut self.kind, import => import.seek(start))
 	}
@@ -565,8 +551,8 @@ impl Track {
 	/// Drop the partial access unit of a format split from a byte stream.
 	fn reset_split(&mut self) {
 		match &mut self.kind {
-			TrackKind::Avc3 { split, .. } => split.reset(),
-			TrackKind::Hev1 { split, .. } => split.reset(),
+			TrackKind::H264 { split, .. } => split.reset(),
+			TrackKind::H265 { split, .. } => split.reset(),
 			TrackKind::Av01 { split, .. } => split.reset(),
 			TrackKind::Avc1 { .. }
 			| TrackKind::Hvc1 { .. }
@@ -614,13 +600,13 @@ impl From<crate::codec::mp3::Import> for Track {
 }
 
 enum TrackStreamKind {
-	/// H.264 in avc3 wire shape (Annex-B with inline SPS/PPS). The split owns
+	/// H.264 Annex B with inline SPS/PPS, published as avc3. The split owns
 	/// byte parsing; the import publishes.
-	Avc3 {
+	H264 {
 		split: crate::codec::h264::Split,
 		import: crate::codec::h264::Import,
 	},
-	Hev1 {
+	H265 {
 		split: crate::codec::h265::Split,
 		import: crate::codec::h265::Import,
 	},
@@ -634,11 +620,11 @@ enum TrackStreamKind {
 macro_rules! stream {
 	($kind:expr, $split:pat, $import:pat => $body:expr) => {
 		match $kind {
-			TrackStreamKind::Avc3 {
+			TrackStreamKind::H264 {
 				split: $split,
 				import: $import,
 			} => $body,
-			TrackStreamKind::Hev1 {
+			TrackStreamKind::H265 {
 				split: $split,
 				import: $import,
 			} => $body,
@@ -734,11 +720,11 @@ impl TrackStream {
 		let hint = video_hint(&init, None);
 		// Only the self-delimiting codecs can be recovered from a raw byte stream.
 		let kind = match init.format {
-			VideoFormat::Avc3 => TrackStreamKind::Avc3 {
+			VideoFormat::H264 => TrackStreamKind::H264 {
 				split: crate::codec::h264::Split::new(),
 				import: crate::codec::h264::Import::new(track, reserved, hint)?,
 			},
-			VideoFormat::Hev1 => TrackStreamKind::Hev1 {
+			VideoFormat::H265 => TrackStreamKind::H265 {
 				split: crate::codec::h265::Split::new(),
 				import: crate::codec::h265::Import::new(track, reserved, hint)?,
 			},
@@ -763,17 +749,17 @@ impl TrackStream {
 
 	/// Initialize the importer with the given buffer and populate the broadcast.
 	///
-	/// This is not required for self-describing formats like AVC3.
+	/// This is not required for self-describing formats like H264.
 	pub fn initialize(&mut self, data: &[u8]) -> Result<()> {
 		match self.kind {
-			TrackStreamKind::Avc3 {
+			TrackStreamKind::H264 {
 				ref mut split,
 				ref mut import,
 			} => {
 				import.initialize(data)?;
 				publish!(self.gate, import, split.initialize(data)?)?;
 			}
-			TrackStreamKind::Hev1 {
+			TrackStreamKind::H265 {
 				ref mut split,
 				ref mut import,
 			} => {
@@ -787,7 +773,7 @@ impl TrackStream {
 				import.initialize(data)?;
 				// av1C (leading 0x81) is an out-of-band config record, not an OBU
 				// stream; read for config above and dropped here.
-				let frames = if data.len() >= 16 && data[0] == 0x81 {
+				let frames = if crate::codec::av1::is_av1c(data) {
 					Vec::new()
 				} else {
 					split.decode(data, None)?
@@ -858,28 +844,6 @@ impl TrackStream {
 		stream!(self.kind, _, import => import.abort(err))
 	}
 
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the importer back
-	/// unchanged when a reader does; see [`Track::abort_unwanted`].
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the importer back to keep serving without allocating on an idle check"
-	)]
-	pub fn abort_unwanted(self, err: moq_net::Error) -> std::result::Result<(), Self> {
-		let Self { kind, gate } = self;
-		let kind = match kind {
-			TrackStreamKind::Avc3 { split, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| TrackStreamKind::Avc3 { split, import }),
-			TrackStreamKind::Hev1 { split, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| TrackStreamKind::Hev1 { split, import }),
-			TrackStreamKind::Av01 { split, import } => import
-				.abort_unwanted(err)
-				.map_err(|import| TrackStreamKind::Av01 { split, import }),
-		};
-		kind.map_err(|kind| Self { kind, gate })
-	}
-
 	/// Cut the current group at `end` without finishing the track.
 	pub fn cut(&mut self, end: Option<moq_net::Timestamp>) -> Result<()> {
 		stream!(&mut self.kind, _, import => import.cut(end))
@@ -933,8 +897,8 @@ impl Finished {
 		}
 	}
 
-	/// Release the track's cache, reporting `err` to readers that have not drained it; see
-	/// [`moq_net::track::Finished::abort`].
+	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining get the clean end
+	/// instead once every group below the end finished.
 	pub fn abort(self, err: moq_net::Error) {
 		match self.inner {
 			FinishedKind::Video(track) => track.abort(err),
@@ -1004,11 +968,13 @@ mod tests {
 		let _finished = import.finish().unwrap();
 	}
 
-	/// An idle abort leaves a track a reader joined, rendition and open group included, and once
-	/// that reader leaves it ends the track and retires the rendition.
+	/// Dropping an importer retires its rendition. A reader that still holds its track is
+	/// handed to the broadcast's handler as a fresh request; once nobody does, the track ends
+	/// cleanly and a later lookup asks for it afresh.
 	#[tokio::test(start_paused = true)]
-	async fn abort_unwanted_keeps_a_wanted_track() {
+	async fn a_dropped_importer_hands_its_reader_to_the_next_request() {
 		let (broadcast, catalog) = new_broadcast();
+		let mut requests = broadcast.requests();
 		let consumer = broadcast.consume();
 		let mut import = Track::audio(
 			broadcast.reserve_track("audio").unwrap(),
@@ -1020,28 +986,19 @@ mod tests {
 			.decode(b"opus payload", Some(Timestamp::from_micros(1_000).unwrap()))
 			.unwrap();
 
-		let mut track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
-		let mut import = import
-			.abort_unwanted(moq_net::Error::App(7))
-			.expect_err("the reader keeps the track");
-		assert!(catalog.snapshot().audio.renditions.contains_key("audio"));
-		import
-			.decode(b"opus payload", Some(Timestamp::from_micros(21_000).unwrap()))
-			.unwrap();
-		let mut group = track.recv_group().await.unwrap().expect("the open group");
-		assert!(
-			group.read_frame().await.unwrap().is_some(),
-			"the write before the check"
-		);
-		assert!(group.read_frame().await.unwrap().is_some(), "the write after the check");
-
-		drop(group);
-		drop(track);
-		import
-			.abort_unwanted(moq_net::Error::App(7))
-			.ok()
-			.expect("nobody wants it");
+		let track = consumer.track("audio").unwrap().subscribe(None).await.unwrap();
+		drop(import);
 		assert!(!catalog.snapshot().audio.renditions.contains_key("audio"));
+		let again = requests.requested_track().await.unwrap();
+		assert_eq!(again.name(), "audio");
+
+		let import = Track::audio(again, catalog.reserve(), AudioInit::new(AudioFormat::Opus, opus_head())).unwrap();
+		drop(track);
+		let demand = import.demand();
+		drop(import);
+		assert!(matches!(demand.closed().await, Ok(())));
+		let _later = consumer.track("audio").unwrap().subscribe(None);
+		assert_eq!(requests.requested_track().await.unwrap().name(), "audio");
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1199,7 +1156,7 @@ mod tests {
 
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 
 		let payload = b"opus payload".to_vec();
@@ -1218,10 +1175,11 @@ mod tests {
 		let _finished = import.finish().unwrap();
 	}
 
-	/// Count the frames in each group of a finished track.
-	async fn collect_groups(mut subscriber: moq_net::track::Subscriber) -> Vec<usize> {
+	/// Count the frames in each group of a finished track, in key order.
+	async fn collect_groups(subscriber: moq_net::track::Subscriber) -> Vec<usize> {
+		let mut subscriber = subscriber.ordered();
 		let mut groups = Vec::new();
-		while let Some(mut group) = subscriber.recv_group().await.unwrap() {
+		while let Some(mut group) = subscriber.next_group().await.unwrap() {
 			let mut count = 0;
 			while group.next_frame().await.unwrap().is_some() {
 				count += 1;
@@ -1240,34 +1198,244 @@ mod tests {
 			.unwrap();
 		// Every group is written before anything reads, which the default
 		// REAL_TIME budget would collapse to the live edge.
-		let subscriber = track.subscribe(
-			moq_net::track::Subscription::default()
-				.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(30))),
-		);
+		let subscriber =
+			track.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(30)),
+						max: Some(Duration::from_secs(30)),
+					},
+				)]),
+			);
 		let config = crate::codec::opus::Config::new(48_000, 2);
 		let import = crate::codec::opus::Import::new(track, catalog.reserve(), config.into()).unwrap();
 		(import, subscriber)
 	}
 
-	/// The facade draws no audio boundaries of its own: frames accumulate into the open group until
-	/// the caller cuts. Regression guard for the per-frame cut this used to hardcode, which left a
-	/// caller wanting a segment cadence no way to ask for one.
+	/// An Opus packet whose TOC (config 12, code 1) codes two 10 ms frames: 20 ms of audio.
+	const OPUS_20MS: &[u8] = b"abc";
+
+	/// The packet that brings a group to 100 ms closes it, so a caller that never cuts still gets one
+	/// group (one QUIC stream) per 100 ms rather than one unbounded group.
 	#[tokio::test(start_paused = true)]
-	async fn audio_accumulates_until_the_caller_cuts() {
+	async fn audio_groups_close_at_one_hundred_milliseconds() {
 		let (mut broadcast, catalog) = new_broadcast();
 		let (import, subscriber) = opus_import(&mut broadcast, &catalog);
 		let mut import: Track = import.into();
 
-		for ts in [0, 10_000, 20_000] {
-			import.decode(b"a", Some(Timestamp::from_micros(ts).unwrap())).unwrap();
-		}
-		import.cut(None).unwrap();
-		for ts in [30_000, 40_000] {
-			import.decode(b"a", Some(Timestamp::from_micros(ts).unwrap())).unwrap();
+		for index in 0..12 {
+			import
+				.decode(OPUS_20MS, Some(Timestamp::from_micros(index * 20_000).unwrap()))
+				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
 
-		assert_eq!(collect_groups(subscriber).await, vec![3, 2]);
+		assert_eq!(collect_groups(subscriber).await, vec![5, 5, 2]);
+	}
+
+	/// An explicit cut still closes a group early, and the next 100 ms is measured from the frame
+	/// after it.
+	#[tokio::test(start_paused = true)]
+	async fn a_cut_closes_an_audio_group_early() {
+		let (mut broadcast, catalog) = new_broadcast();
+		let (import, subscriber) = opus_import(&mut broadcast, &catalog);
+		let mut import: Track = import.into();
+
+		for index in 0..10 {
+			if index == 3 {
+				import.cut(None).unwrap();
+			}
+			import
+				.decode(OPUS_20MS, Some(Timestamp::from_micros(index * 20_000).unwrap()))
+				.unwrap();
+		}
+		let _finished = import.finish().unwrap();
+
+		assert_eq!(collect_groups(subscriber).await, vec![3, 5, 2]);
+	}
+
+	/// The first DTX packet after audio closes its group instead of leaving it open through the
+	/// silence, an encoder that keeps sending DTX packets still gets 100 ms groups, not one per
+	/// packet, and speech resuming after the silence starts a group of its own.
+	#[tokio::test(start_paused = true)]
+	async fn a_dtx_packet_closes_its_audio_group() {
+		let (mut broadcast, catalog) = new_broadcast();
+		let (import, subscriber) = opus_import(&mut broadcast, &catalog);
+		let mut import: Track = import.into();
+
+		// Five voiced packets fill a group, so the first DTX packet opens one and closes it alone.
+		for index in 0..5 {
+			import
+				.decode(OPUS_20MS, Some(Timestamp::from_micros(index * 20_000).unwrap()))
+				.unwrap();
+		}
+		// Header-only 20 ms packets: the first closes its group, the rest fill their own.
+		for index in 5..10 {
+			import
+				.decode(b"a", Some(Timestamp::from_micros(index * 20_000).unwrap()))
+				.unwrap();
+		}
+		for ts in [2_000_000, 2_020_000] {
+			import
+				.decode(OPUS_20MS, Some(Timestamp::from_micros(ts).unwrap()))
+				.unwrap();
+		}
+		let _finished = import.finish().unwrap();
+
+		// Speech resuming after the silence closes the open DTX group rather than joining it.
+		assert_eq!(collect_groups(subscriber).await, vec![5, 1, 4, 2]);
+	}
+
+	/// Speech the broadcast clock stamps still starts a group of its own after a DTX silence.
+	#[tokio::test(start_paused = true)]
+	async fn clock_stamped_speech_after_dtx_starts_its_own_group() {
+		let (mut broadcast, catalog) = new_broadcast();
+		let (import, subscriber) = opus_import(&mut broadcast, &catalog);
+		let mut import: Track = import.into();
+
+		let write = async |import: &mut Track, packet: &[u8]| {
+			import.decode(packet, None).unwrap();
+			kio::clock::sleep(Duration::from_millis(20)).await;
+		};
+		for _ in 0..5 {
+			write(&mut import, OPUS_20MS).await;
+		}
+		for _ in 0..3 {
+			write(&mut import, b"a").await;
+		}
+		kio::clock::sleep(Duration::from_secs(2)).await;
+		for _ in 0..2 {
+			write(&mut import, OPUS_20MS).await;
+		}
+		let _finished = import.finish().unwrap();
+
+		assert_eq!(collect_groups(subscriber).await, vec![5, 1, 2, 2]);
+	}
+
+	/// A voiced packet reordered behind DTX packets joins their open group as it did before, rather
+	/// than closing it and then being refused as a rewind.
+	#[tokio::test(start_paused = true)]
+	async fn reordered_speech_joins_the_open_dtx_group() {
+		let (mut broadcast, catalog) = new_broadcast();
+		let (import, subscriber) = opus_import(&mut broadcast, &catalog);
+		let mut import: Track = import.into();
+
+		for index in 0..5 {
+			import
+				.decode(OPUS_20MS, Some(Timestamp::from_micros(index * 20_000).unwrap()))
+				.unwrap();
+		}
+		for ts in [100_000, 140_000] {
+			import.decode(b"a", Some(Timestamp::from_micros(ts).unwrap())).unwrap();
+		}
+		import
+			.decode(OPUS_20MS, Some(Timestamp::from_micros(120_000).unwrap()))
+			.unwrap();
+		let _finished = import.finish().unwrap();
+
+		assert_eq!(collect_groups(subscriber).await, vec![5, 1, 2]);
+	}
+
+	/// A group closed on a frame of unknown length declares no end, so the producer doesn't
+	/// extrapolate one from the gap before it and move the next group's frames past it.
+	#[tokio::test(start_paused = true)]
+	async fn an_unknown_length_leaves_the_group_end_open() {
+		let (mut broadcast, catalog) = new_broadcast();
+		let (import, subscriber) = opus_import(&mut broadcast, &catalog);
+		let mut import: Track = import.into();
+		let mut media = crate::container::Consumer::new(
+			subscriber,
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+		);
+
+		// A code-3 packet whose count byte is missing says nothing of its length.
+		let unknown: &[u8] = &[0x03];
+		let written = [0, 10_000, 150_000, 160_000];
+		for ts in written {
+			import
+				.decode(unknown, Some(Timestamp::from_micros(ts).unwrap()))
+				.unwrap();
+		}
+		let _finished = import.finish().unwrap();
+
+		for ts in written {
+			let frame = kio::clock::timeout(Duration::from_secs(1), media.read_frame())
+				.await
+				.unwrap()
+				.unwrap()
+				.unwrap();
+			assert_eq!(frame.timestamp, Timestamp::from_micros(ts).unwrap());
+		}
+	}
+
+	/// Each audio codec times its frames from its config or header, so its groups close on the
+	/// frame that brings them to 100 ms.
+	#[tokio::test(start_paused = true)]
+	async fn every_audio_codec_groups_by_its_frame_length() {
+		let aac = crate::codec::aac::Config {
+			profile: 2,
+			sample_rate: 48_000,
+			channel_count: 2,
+		};
+		let flac = crate::codec::flac::Config {
+			min_block_size: 4096,
+			max_block_size: 4096,
+			min_frame_size: 0,
+			max_frame_size: 0,
+			sample_rate: 48_000,
+			channel_count: 2,
+			bits_per_sample: 16,
+			total_samples: 0,
+			md5: [0; 16],
+		};
+		// MPEG-1 Layer III, 128 kbps, 44.1 kHz.
+		let mp3 = [0xFF, 0xFB, 0x90, 0x44];
+		let cases = [
+			// 1024 samples at 48 kHz never land on 100 ms, so a group takes the frame past it.
+			(
+				AudioFormat::Aac,
+				aac.encode().unwrap().to_vec(),
+				vec![0x21, 0x10],
+				21_333,
+				[5, 5],
+			),
+			// 4096-sample blocks, about 85 ms each.
+			(
+				AudioFormat::Flac,
+				flac.description().to_vec(),
+				vec![0xFF, 0xF8, 0xCA, 0x18, 0x00],
+				85_333,
+				[2, 2],
+			),
+			// 1152 samples at 44.1 kHz.
+			(
+				AudioFormat::Mp3,
+				mp3.to_vec(),
+				[&mp3[..], &[0; 8]].concat(),
+				26_122,
+				[4, 4],
+			),
+		];
+		for (format, init, frame, step, expected) in cases {
+			let (broadcast, catalog) = new_broadcast();
+			let consumer = broadcast.consume();
+			let request = broadcast.reserve_track("audio").unwrap();
+			let mut import = Track::audio(request, catalog.reserve(), AudioInit::new(format, init)).unwrap();
+			let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+				moq_net::track::Start::Live {
+					min: Some(Duration::from_secs(30)),
+					max: Some(Duration::from_secs(30)),
+				},
+			)]);
+			let track = consumer.track("audio").unwrap().subscribe(Some(replay)).await.unwrap();
+			for index in 0..expected.iter().sum::<usize>() as u64 {
+				import
+					.decode(frame.clone(), Some(Timestamp::from_micros(index * step).unwrap()))
+					.unwrap();
+			}
+			let _finished = import.finish().unwrap();
+			assert_eq!(collect_groups(track).await, expected, "{format:?}");
+		}
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1277,13 +1445,13 @@ mod tests {
 		let mut import: Track = import.into();
 		for pts in [0, 20] {
 			import
-				.decode(b"a", Some(Timestamp::from_micros(pts * 1_000).unwrap()))
+				.decode(OPUS_20MS, Some(Timestamp::from_micros(pts * 1_000).unwrap()))
 				.unwrap();
 		}
 		import.discontinuity().unwrap();
 		for pts in [100, 120] {
 			import
-				.decode(b"b", Some(Timestamp::from_micros(pts * 1_000).unwrap()))
+				.decode(OPUS_20MS, Some(Timestamp::from_micros(pts * 1_000).unwrap()))
 				.unwrap();
 		}
 		let _finished = import.finish().unwrap();
@@ -1291,16 +1459,17 @@ mod tests {
 		assert_eq!(collect_groups(subscriber).await, vec![2, 1, 2]);
 	}
 
-	/// Cutting after every frame is still available, and is what a caller wanting the lowest
-	/// latency does: one group (one QUIC stream) per packet, forwarded without waiting.
+	/// Cutting after every frame is still available: one group (one QUIC stream) per packet.
 	#[tokio::test(start_paused = true)]
 	async fn a_caller_can_still_cut_per_frame() {
 		let (mut broadcast, catalog) = new_broadcast();
 		let (import, subscriber) = opus_import(&mut broadcast, &catalog);
 		let mut import: Track = import.into();
 
-		for ts in [0, 10_000, 20_000] {
-			import.decode(b"a", Some(Timestamp::from_micros(ts).unwrap())).unwrap();
+		for ts in [0, 20_000, 40_000] {
+			import
+				.decode(OPUS_20MS, Some(Timestamp::from_micros(ts).unwrap()))
+				.unwrap();
 			import.cut(None).unwrap();
 		}
 		let _finished = import.finish().unwrap();
@@ -1365,7 +1534,7 @@ mod tests {
 		let import = Track::video(
 			request,
 			catalog.reserve(),
-			VideoInit::new(VideoFormat::Avc3, h264_init()),
+			VideoInit::new(VideoFormat::H264, h264_init()),
 		)
 		.unwrap();
 
@@ -1523,24 +1692,30 @@ mod tests {
 		assert_eq!(video.label.as_deref(), Some("Main camera"));
 	}
 
-	/// hvc1 publishes the catalog up front from the out-of-band hvcC: dimensions
-	/// from the parsed SPS and the record itself as the `description`.
+	/// An hvcC publishes the catalog at the first keyframe, which says whether the
+	/// parameter sets also ride in band: dimensions from the parsed SPS and the record
+	/// itself as the `description`.
 	#[tokio::test(start_paused = true)]
 	async fn existing_track_hvc1_uses_existing_name_in_catalog() {
 		let hvcc = crate::codec::h265::fixtures::hvcc();
 		let (broadcast, catalog) = new_broadcast();
 		let request = broadcast.reserve_track("camera").unwrap();
 
-		let import = Track::video(
+		let mut import = Track::video(
 			request,
 			catalog.reserve(),
 			VideoInit::new(VideoFormat::Hvc1, hvcc.clone()),
 		)
 		.unwrap();
+		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
+		let mut au = (idr.len() as u32).to_be_bytes().to_vec();
+		au.extend_from_slice(idr);
+		import.decode(&au, Some(Timestamp::from_micros(0).unwrap())).unwrap();
 
 		assert_eq!(import.name(), "camera");
 		let snapshot = catalog.snapshot();
 		let video = snapshot.video.renditions.get("camera").unwrap();
+		assert_eq!(video.codec.to_string().get(..4), Some("hvc1"));
 		assert_eq!(video.coded_width, Some(1280));
 		assert_eq!(video.coded_height, Some(720));
 		assert_eq!(video.description.as_deref(), Some(hvcc.as_ref()));
@@ -1560,7 +1735,7 @@ mod tests {
 		let track = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut media = crate::container::Consumer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 
 		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
@@ -1623,7 +1798,7 @@ mod tests {
 		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 		let mut media = crate::container::Consumer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		);
 		kio::clock::timeout(Duration::from_secs(1), media.read_frame())
 			.await
@@ -1715,7 +1890,7 @@ mod tests {
 		let mut stream = TrackStream::video(
 			broadcast.reserve_track("video").unwrap(),
 			catalog.reserve(),
-			VideoInit::new(VideoFormat::Avc3, h264_init()),
+			VideoInit::new(VideoFormat::H264, h264_init()),
 		)
 		.unwrap();
 		let mut track = consumer.track("video").unwrap().subscribe(None).await.unwrap();
@@ -1738,30 +1913,52 @@ mod tests {
 	async fn avc3_init_picture_published_at_finish() {
 		let mut init = h264_init();
 		init.extend_from_slice(&annexb(&[H264_IDR]));
-		init_picture_published_at_finish(VideoFormat::Avc3, init).await;
+		init_picture_published_at_finish(VideoFormat::H264, init).await;
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn hev1_init_picture_published_at_finish() {
 		use crate::codec::h265::fixtures::{PPS, SPS, VPS};
-		init_picture_published_at_finish(VideoFormat::Hev1, annexb(&[VPS, SPS, PPS, H265_IDR])).await;
+		init_picture_published_at_finish(VideoFormat::H265, annexb(&[VPS, SPS, PPS, H265_IDR])).await;
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn avc3_init_headers_survive_reset() {
-		headers_survive_reset(VideoFormat::Avc3, h264_init(), annexb(&[H264_IDR])).await;
+		headers_survive_reset(VideoFormat::H264, h264_init(), annexb(&[H264_IDR])).await;
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn hev1_init_headers_survive_reset() {
 		use crate::codec::h265::fixtures::{PPS, SPS, VPS};
-		headers_survive_reset(VideoFormat::Hev1, annexb(&[VPS, SPS, PPS]), annexb(&[H265_IDR])).await;
+		headers_survive_reset(VideoFormat::H265, annexb(&[VPS, SPS, PPS]), annexb(&[H265_IDR])).await;
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn av01_init_headers_survive_reset() {
 		let (av1c, _) = av1_init_and_keyframe();
 		headers_survive_reset(VideoFormat::Av01, av1c[4..].to_vec(), vec![0x32, 0x01, 0x10]).await;
+	}
+
+	/// An av1C with no configOBUs, just its 4-byte header, is a config record the importer
+	/// reads, not an OBU stream for the splitter to refuse.
+	#[tokio::test(start_paused = true)]
+	async fn av01_header_only_av1c_init_is_a_config_record() {
+		let (av1c, keyframe) = av1_init_and_keyframe();
+		let (broadcast, catalog) = new_broadcast();
+		let consumer = broadcast.consume();
+		let mut import = Track::video(
+			broadcast.reserve_track("video").unwrap(),
+			catalog.reserve(),
+			VideoInit::new(VideoFormat::Av01, av1c[..4].to_vec()),
+		)
+		.unwrap();
+		let timestamp = Timestamp::from_micros(1_000).unwrap();
+		import.decode(&keyframe, Some(timestamp)).unwrap();
+		let _finished = import.finish().unwrap();
+		assert_eq!(
+			first_frame(&consumer, "video").await.payload.as_ref(),
+			keyframe.as_slice()
+		);
 	}
 
 	/// A keyframe after a pre-picture seek carries the retained init header ahead of its own. The
@@ -1820,7 +2017,7 @@ mod tests {
 		let cases = [
 			(VideoFormat::Avc1, avcc, length_prefixed(H264_IDR)),
 			(
-				VideoFormat::Hev1,
+				VideoFormat::H265,
 				Vec::new(),
 				annexb(&[h265::fixtures::VPS, h265::fixtures::SPS, h265::fixtures::PPS, H265_IDR]),
 			),
@@ -1867,8 +2064,12 @@ mod tests {
 		assert_eq!((audio.sample_rate, audio.channel_count), (44_100, 2));
 
 		// Delay-tolerant, so the first group is still delivered once the second exists.
-		let replay = moq_net::track::Subscription::default()
-			.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(30)));
+		let replay = moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+			moq_net::track::Start::Live {
+				min: Some(Duration::from_secs(30)),
+				max: Some(Duration::from_secs(30)),
+			},
+		)]);
 		let mut track = consumer.track("audio").unwrap().subscribe(Some(replay)).await.unwrap();
 		for i in 0..4u64 {
 			if i == 2 {
@@ -1906,9 +2107,9 @@ mod tests {
 
 		let (_, av1_keyframe) = av1_init_and_keyframe();
 		let cases = [
-			(VideoFormat::Avc3, [h264_init(), annexb(&[H264_IDR])].concat(), H264_IDR),
+			(VideoFormat::H264, [h264_init(), annexb(&[H264_IDR])].concat(), H264_IDR),
 			(
-				VideoFormat::Hev1,
+				VideoFormat::H265,
 				annexb(&[h265::fixtures::VPS, h265::fixtures::SPS, h265::fixtures::PPS, H265_IDR]),
 				H265_IDR,
 			),
@@ -1952,7 +2153,7 @@ mod tests {
 		let mut import = TrackStream::video(
 			request,
 			catalog.reserve(),
-			VideoInit::new(VideoFormat::Avc3, Vec::new()),
+			VideoInit::new(VideoFormat::H264, Vec::new()),
 		)
 		.unwrap();
 		// Every group is written before anything reads, which the default
@@ -1961,8 +2162,12 @@ mod tests {
 			.track("video")
 			.unwrap()
 			.subscribe(
-				moq_net::track::Subscription::default()
-					.with_delay(moq_net::track::Delay::default().with_max(Duration::from_secs(30))),
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(Duration::from_secs(30)),
+						max: Some(Duration::from_secs(30)),
+					},
+				)]),
 			)
 			.await
 			.unwrap();

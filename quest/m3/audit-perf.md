@@ -68,12 +68,15 @@ such as `relay_auth_refresh`, is not attributable this way.
 - `track_stamp_groups/append`'s per-group cost (a start-index insert and a
   second track lock per group), then the resume reader, which dominates a
   short Annex B export.
-- `catalog::tracks::Rendition::stage` clones and serializes the whole catalog
-  on every estimate; validating only the edited entry weakens custom configs,
-  so it needs a decision.
 - The TS export's `Schedule::index` and `Schedule::admit` scan and sort every
   queued unit per PCR slot, so cost grows with track count.
-- e2ee expands the AES-GCM key on every frame in `protect`.
+- Verified already fixed (2026-11-23 at `890ea4e531`): `moq-e2ee/src/protect.rs`
+  now takes `&aead::Key` (no per-frame key expansion), and `Rendition::stage` is
+  gone. Still open at `890ea4e531`: `Lines::make_room`, `Catalog::from_slice`,
+  `moq-archive` `Object::encode`, `moq-loc::encode`, `h264/h265/av1` keyframe
+  copies, `js/hang/src/cmaf/decode.ts`, `js/qmux` `TransformStream` and
+  `Array.shift()`, and `js/signals` `useValue` mount re-render. Pre-0.22 release
+  re-measurement is tracked in [perf-recheck](/quest/m3/release/perf-recheck.md).
 - Unbenchmarked paths, by impact: HLS request fan-out; LOC and CMAF in
   moq-mux's benches, which only use `Container::Legacy`; browser media
   copies; moq-quic loss recovery and real congestion controllers; HTTP
@@ -92,8 +95,36 @@ such as `relay_auth_refresh`, is not attributable this way.
   decoder copies each sample twice (`js/hang/src/cmaf/decode.ts`), the FLV
   import each tag body twice, fMP4 and MKV export several times per payload,
   and WebRTC egress twice per frame per viewer (`rs/moq-webrtc/src/egress.rs`).
+- From the 2026-11-27 watch replay flake, profiled: `js/hang`'s container
+  `Consumer` visits every buffered group on each decoded frame (`#look` tries
+  each group's `tryReadFrame`, `#updateBuffered` rebuilds every range with an
+  `isSkipped` per pair, then `#checkMaxDelay`), so a long lookahead of
+  one-frame audio groups costs O(buffered groups) per frame: about a third of
+  the CPU of a replay whose 60 s lookahead held over a thousand groups
+  (`js/watch/src/audio/replay.test.ts`'s stalled utterance). Check whether
+  `rs/moq-mux`'s consumer shares it.
 - Single-axis fan-out benches to widen: `session_delivery_paced`,
   `track_fanout_*`, `memory`, and `bench/workloads/fanout*.toml`.
+- From the 2026-11-21 pre-cut full-codebase audit (maintainer, /quest-plan;
+  rejected: standalone m4 quests for these, since each needs measurement
+  alongside the release perf run):
+  - `rs/moq-mux/src/codec/{h264,h265,av1}/import.rs` (`h264/import.rs:307,396-398`,
+    `h265/import.rs:310,357-359`, `av1/import.rs:292,628-642`): copies the full
+    keyframe `Bytes` on every Annex-B/AV1 keyframe instead of zero-copy
+    `Bytes::slice_ref` (cf. `find_hdr` at `av1/import.rs:603`).
+  - `rs/hang/src/catalog/root.rs:394-427`: `Catalog::from_slice` parses and
+    traverses catalog JSON four times.
+  - `rs/moq-archive/src/layout.rs:194-219`: `Object::encode` copies every media
+    payload twice.
+  - `rs/moq-loc/src/lib.rs:170-181`: `encode` performs two heap allocations per
+    frame.
+  - `js/qmux/src/web-socket-stream.ts:357-366` and
+    `js/qmux/src/scheduler.ts:201,411`: redundant `TransformStream` pipe on
+    Chromium's native `WebSocketStream` (`session.ts:936` already normalizes
+    `ArrayBuffer`) and `Array.shift()` in `Scheduler.#datagrams` instead of
+    `Queue`.
+  - `js/signals/src/react.ts:15-34`: `useValue` triggers a redundant synchronous
+    re-render on mount for `Derived` signals returning fresh objects.
 
 ## Required
 

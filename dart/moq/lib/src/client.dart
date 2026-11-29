@@ -6,19 +6,15 @@ import 'version.dart';
 
 /// Scope for discovering announcements.
 final class AnnounceOptions {
-  /// Literal path root beneath the origin.
+  /// The prefix to list with every path beneath it; empty lists every path.
   final String prefix;
-
-  /// Pattern relative to [prefix], or null for every path beneath it.
-  final String? filter;
 
   /// Also list paths with a segment starting with `.` below [prefix].
   final bool hidden;
 
-  const AnnounceOptions({this.prefix = '', this.filter, this.hidden = false});
+  const AnnounceOptions({this.prefix = '', this.hidden = false});
 
-  AnnounceConfig get _ffi =>
-      AnnounceConfig(prefix: prefix, filter: filter, hidden: hidden);
+  AnnounceConfig get _ffi => AnnounceConfig(prefix: prefix, hidden: hidden);
 }
 
 /// Everything [Moq.connect] can be told beyond the URL, named and nested like
@@ -121,8 +117,8 @@ final class QuicConfig {
   /// How long an idle QUIC connection survives before it is dropped.
   final Duration? idleTimeout;
 
-  /// QUIC keep-alive ping interval; zero uses the default.
-  final Duration? keepAlive;
+  /// How often an idle QUIC connection sends a PING; zero uses the default.
+  final Duration? pingInterval;
 
   /// UDP generic segmentation offload; null leaves the choice to the backend.
   final bool? gso;
@@ -143,7 +139,7 @@ final class QuicConfig {
   const QuicConfig({
     this.maxStreams,
     this.idleTimeout,
-    this.keepAlive,
+    this.pingInterval,
     this.gso,
     this.mtuDiscovery,
     this.congestionControl,
@@ -154,7 +150,7 @@ final class QuicConfig {
   MoqQuicConfig get _ffi => MoqQuicConfig(
     maxStreams: maxStreams,
     idleTimeout: idleTimeout,
-    keepAlive: keepAlive,
+    pingInterval: pingInterval,
     gso: gso,
     mtuDiscovery: mtuDiscovery,
     congestionControl: congestionControl,
@@ -222,27 +218,27 @@ final class Moq {
   MoqRoute route(String path, {RouteOptions? options}) =>
       session.publish().route(path: path, options: options ?? RouteOptions());
 
-  /// List the paths matching [options] as each becomes present, absent, or offline, or changes availability;
+  /// List the paths matching [options] as each becomes present or absent;
   /// prefixes stay relative to the origin.
   ///
   /// Listen to `announced(...).updates()` for a [Stream] of [AnnounceEvent]
   /// that releases the cursor when the subscription ends. A new publisher
-  /// instance keeps its path present, so use [follow] to see it.
+  /// identity keeps its path present, so use [follow] to see it.
   AnnounceConsumer announced({
     AnnounceOptions options = const AnnounceOptions(),
   }) => session.consume().announced(config: options._ffi);
 
   /// Follow the broadcast at exactly [path]: each `available()` resolves the
-  /// next instance serving it, such as a restarted publisher, or null once the
-  /// path goes offline. Pass an [instance] a route reported to follow only that
+  /// next identity serving it, such as a restarted publisher, or null once the
+  /// path goes offline. Pass an [identity] a route reported to follow only that
   /// stream; another one taking over also resolves null.
-  Following follow(String path, {Instance? instance}) =>
-      session.consume().follow(path: path, instance: instance);
+  Following follow(String path, {Identity? identity}) =>
+      session.consume().follow(path: path, identity: identity);
 
-  /// Resolve one publisher instance of the broadcast at [path]. Pass an
-  /// [instance] a route reported to refuse any other stream.
-  Future<BroadcastConsumer> request(String path, {Instance? instance}) =>
-      session.consume().request(path: path, instance: instance);
+  /// Resolve one publisher identity of the broadcast at [path]. Pass an
+  /// [identity] a route reported to refuse any other stream.
+  Future<BroadcastConsumer> request(String path, {Identity? identity}) =>
+      session.consume().request(path: path, identity: identity);
 
   /// The session's bandwidth allocator.
   ///
@@ -309,24 +305,6 @@ extension GrantConsumerUpdates on GrantConsumer {
   Stream<Grant?> updates() => _Grants(this);
 }
 
-/// A route's instance under the name the other bindings use.
-extension RouteInstance on MoqRoute {
-  /// The stream this route serves now, or once cancelled, the last one it
-  /// reported or announced under (null if it did neither). A named instance
-  /// never changes. A job's route takes its claim's current one when it first
-  /// announces or when this first reads it, so a hidden job route returns it
-  /// before announcing, and [MoqRoute.announce] fails with `Unroutable` once
-  /// the claim has moved past it.
-  Instance? instance() => instanceId();
-}
-
-/// A claim's instance under the name the other bindings use.
-extension ClaimInstance on MoqClaim {
-  /// The stream this claim serves now. A named instance never changes. Unnamed,
-  /// the claim moves to a fresh one each time a job holding its current one ends.
-  Instance instance() => instanceId();
-}
-
 /// A [Stream] view over an announcement cursor.
 extension AnnounceConsumerUpdates on AnnounceConsumer {
   /// Stream announce events until the cursor ends.
@@ -348,7 +326,7 @@ final class _Grants extends NativeStream<Grant?> {
 
   @override
   bool ended(Object error) =>
-      error is CancelledMoqException || error is ClosedMoqException;
+      error is MoqException && moqErrorIsShutdown(err: error);
 
   @override
   void release() {

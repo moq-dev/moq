@@ -32,9 +32,9 @@ Share `media.NewTimebase(broadcast)` through `ContainerInit` when several import
 source timeline; omitting it keeps an independent offset. Timebases belong to one broadcast
 and do not keep it open; release the handle with `Close` on the calling goroutine.
 `NewContainerProducer` takes chunks split anywhere, so a raw byte stream needs no other importer.
-`ContainerFormatFmp4` splits each fragment into one frame per sample.
+`Fmp4ContainerFormat()` splits each fragment into one frame per sample.
 For arrival-order reads, decode each group from `moq.TrackConsumer.RecvGroup` with
-`media.NewGroupConsumer`; frames carry container media time as they land. `media.FetchGroup`
+`media.NewGroupConsumer` and the track's catalog `Rendition`; frames carry container media time as they land. `media.FetchGroup`
 fetches and decodes one past group.
 
 ```bash
@@ -56,8 +56,7 @@ if err != nil {
 }
 defer client.Close()
 
-filter := "*/camera"
-announced, err := client.Announced(moq.AnnounceOptions{Prefix: "live/", Filter: &filter})
+announced, err := client.Announced(moq.AnnounceOptions{Prefix: "live"})
 if err != nil {
     log.Fatal(err)
 }
@@ -70,11 +69,11 @@ for event, err := range announced.All(ctx) {
     // handed each new run, with Available returning nil while the path is offline.
     present, ok := event.(moq.AnnounceEventPresent)
     if !ok {
-        continue // absent, offline, or a change in availability
+        continue // AnnounceEventAbsent
     }
     ann := present.Announce
-    // Prefix stays origin-relative; Captures is a list, empty without wildcards.
-    fmt.Printf("captures: %v\n", ann.Captures)
+    // Prefix stays origin-relative.
+    fmt.Printf("prefix: %v\n", ann.Prefix)
     broadcast, err := client.Request(ctx, ann.Prefix, nil)
     if err != nil {
         log.Fatal(err)
@@ -93,24 +92,25 @@ import (
 )
 
 // Publish encoded frames, or raw pixels with the codec inside the binding.
-// opusInit, packet, pts (90 kHz ticks), and rgba come from your encoder or capture source.
+// opusInit, packets, pts (90 kHz ticks), and rgba come from your encoder or capture source.
 // Hidden until the catalog is filled; keep the route reachable while publishing.
 route, _ := client.Route("my-stream.hang", moq.RouteOptions{Hidden: true})
 broadcast := route.Broadcast()
-audio, _ := moqmedia.NewAudioTrackProducer(broadcast, moqmedia.Named{}, moqmedia.AudioInit{Format: moqmedia.AudioFormatOpus, Data: opusInit})
-timestamp := moq.TimestampFromScale(960, 48_000) // 20 ms on the Opus sample clock
-_ = audio.WriteFrame(moq.Frame{Payload: packet, Timestamp: timestamp})
-_ = audio.Cut() // audio has no keyframes, so this is what gives it groups
+audio, _ := moqmedia.NewAudioTrackProducer(broadcast, moqmedia.Named{}, moqmedia.AudioInit{Format: moqmedia.OpusAudioFormat(), Data: opusInit})
+for i, packet := range packets { // 20 ms of Opus each
+    timestamp := moq.TimestampFromScale(uint64(i)*960, 48_000) // on the Opus sample clock
+    _ = audio.WriteFrame(moq.Frame{Payload: packet, Timestamp: timestamp}) // five fill a 100 ms group
+}
 
 track := "camera"
 catalogProducer, _ := moqmedia.NewCatalogProducer(broadcast)
 video, _ := moqvideo.NewProducer(catalogProducer, moqvideo.ProducerOptions{
-    Input: moqvideo.EncoderInput{Format: moq.VideoPixelFormatRgba, Width: 1280, Height: 720, Framerate: moqvideo.FrameRate{Numerator: 30000, Denominator: 1001}},
+    Input: moqvideo.EncoderInput{Format: moq.RgbaVideoPixelFormat(), Width: 1280, Height: 720, Framerate: moqvideo.FrameRate{Numerator: 30000, Denominator: 1001}},
     Output: moqvideo.EncoderOutput{Codec: moq.H264VideoCodec(), Kind: moq.AutoEncoder()},
     Track: &track,
 })
 _ = video.Write(moqvideo.Frame{Timestamp: moq.TimestampFromScale(pts, 90_000), Data: rgba})
-_ = route.Announce() // each route mints a fresh instance (route.Instance())
+_ = route.Announce() // each route mints a fresh identity (route.Identity())
 _ = audio.Finish()
 _ = video.Finish()
 broadcast.Close()    // keep the producer reachable while publishing, then close explicitly
@@ -127,12 +127,12 @@ shows which module holds each.
 - **Context cancellation.** Every call that can block takes a `context.Context` first, and cancelling it tears down the native work, not just your wait. A call (`Request`, `Next`, `ReadFrame`, `Server.Accept`) aborts alone and leaves its object usable; a range loop over a consumer's stream cancels the stream when its context ends, while `Claim.All` and `Server.All` leave the claim advertised and the listener open.
 - **Keep owners reachable.** An origin from `moq.NewOriginProducer` has no `Close`. It ends when the garbage collector reaches its last owner (each producer, `Route`, and `Claim`), and its consumers then fail with `moq.ErrClosed`. A `Route` or `Claim` the collector reclaims is retracted, so keep it reachable while it should stay announced, or end it with `Cancel()`.
 - **Bandwidth ownership.** An encoder you manage can reserve a share of the session's bandwidth. Reuse its reservation when the ceiling changes; before abandoning or replacing it, call `Update(0)` to return its share and automatic probe ceiling without waiting for garbage collection. The track can stay subscribed and the reservation can be reused.
-- **Audio needs cuts.** Video groups at its keyframes, but audio forms a group only where you call `Cut()`: after every frame, or less often to batch frames into fewer groups.
+- **Audio groups by time.** Video groups at its keyframes; audio closes a group on the frame that brings it to about 100 ms, so a relay keeps one stream (group) per 100 ms rather than one per packet. Frames forward as they are written either way. `Cut()` closes a group early, such as at a segment boundary.
 - **Timeline breaks.** On a seek or pause, call `Discontinuity()`, then keep timestamps moving forward and resume video on a keyframe.
 - **Media reads.** `media.TrackConsumer`, `audio.Consumer`, and `video.Consumer` return a `Read` in order: `ReadFrame`, a `ReadGap` where media was lost, or a `ReadEnd` where the publisher stopped its encoder. A gap breaks continuity. An encoder end is not stream EOF: following frames before its endpoint are the old encoder's drain; the first at or past it starts fresh. A decoder reads everything the track still holds unless a live player sets `Start: media.DecodeStartLatest` in its decoder output, which joins at the newest group and skips the cached backlog.
 - **Decoded frames hold decoder buffers.** `Close` each `VideoDecodedFrame` promptly, or the decoder stalls. `Resize` is best effort, so read each frame's `Width()` and `Height()`.
 - **Closing.** `client.Close()` drains for up to one second and returns an error on failure. `session.Shutdown()` requests that drain immediately; `session.Closed(ctx)` waits for its result, and `session.Cancel(code)` closes at once. Finish or abort live tracks first. moq-lite-05 and newer wait for the peer to receive finished tails; older Lite versions and IETF wait only for transport ACKs.
-- **Ending cleanly.** When the input ends, finish every track, then call `Finish()` on its `media.CatalogProducer` to finish the catalog, which ends the content. The broadcast stays announced and keeps serving the finished tracks, so a subscriber still catching up can drain them, until `broadcast.Close()` takes it offline. How long to keep it up is yours to decide. A track still open at the close ends with `Unroutable` (`Internal` over moq-transport, which has no such code), and one released without a finish ends `Dropped`, which readers see as `Internal`. Readers follow a publisher's runs by announcement, not by that error: see [identity and recovery](/concept/identity).
+- **Ending cleanly.** When the input ends, finish every track, then call `Finish()` on its `media.CatalogProducer` to finish the catalog, which ends the content. The broadcast stays announced and keeps serving the finished tracks, so a subscriber still catching up can drain them, until `broadcast.Close()` takes it offline. How long to keep it up is yours to decide. A track still open at the close ends with `Unroutable` (`Internal` over moq-transport, which has no such code), and one released without a finish ends cleanly while nobody reads it; a reader still reading is served by the next request for the track while a request handler is live. That handler must accept it with the info the track was published with: another info ends the track with `MalformedTrack`. Serve an encoder's track with `video.NewRequestedProducer` or `audio.NewRequestedProducer`, given the request and the options the track was published with: `MalformedTrack` catches only a changed track info, not changed codec settings, which its readers decode with. With no handler, or once the producer serving that request is released too before another reader joins, the reader reads `Dropped`, seen as `Internal`. A media container producer is the exception: finish it, since releasing it unfinished ends its tracks with `Dropped`. A JSON stream or window that published a record also ends cleanly when released while nobody reads it, but a reader still reading reads `Dropped` instead of being served by the next request, since a next producer would start its records over. Readers follow a publisher's runs by announcement, not by that error: see [identity and recovery](/concept/identity).
 - **Stats.** `Session().Stats()` reports `RTT`, `EstimatedSendRateBps`, and the byte and packet counters (`BytesSent`, `BytesReceived`, `BytesLost`, `PacketsSent`, `PacketsReceived`, `PacketsLost`), and `DatagramsUnrouted`, the datagrams received for a subscription with no datagram track, reported only on moq-lite 05 and later, which carry datagrams. A field is nil when the transport does not report it, which is not the same as zero. `Version` names the negotiated protocol. `Dial` returns a connecting session; read `Session().State()` and wait with `StateChanged(ctx, state.Revision)` to observe reconnects. Until the peer has accepted a session's credential or drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed session, such as a refused credential, ends the session with that error rather than retrying. Hold the owned `BandwidthConsumer` returned by `Session().RecvBandwidth()` to receive bandwidth estimates. `Rate()` reads the current estimate in bits per second and `RateChanged(ctx)` waits for a new one. Calling `Cancel()` on the last consumer stops PROBE; the session and stats snapshots do not request it. Client consumers survive reconnects and report no estimate while disconnected.
 - **Viewers.** `Session().Viewers()` divides the connection's receive estimate among the broadcasts you watch, max-min fair by each one's ceiling. `Watch(maxBps)` returns a `Viewer` claiming up to what the largest rendition the player would switch to needs; `Rate()` reads its slice in bits per second, nil while there is no estimate, so hold the current selection. `Update(maxBps)` changes the ceiling, such as when the catalog enables or disables a rendition. Holding a viewer requests PROBE, and the session sends the viewers' summed ceilings as the PROBE target; `Close()` it once the broadcast stops being watched, from the goroutine that last used it. `SetTarget(&bps)` sends another target, zero sends none, and nil follows the viewers again. `Watch`, `Update`, and `SetTarget` return `moq.ErrOutOfRange` when the ceilings or the target would pass 2^53 - 1 bps, the most a PROBE target carries. Client viewers survive reconnects and read nil while disconnected.
 - **Authorization.** On `moq-lite-07-wip` (opt in with `ClientConfig.Versions`), `Session().Grants()` returns a `GrantConsumer`: `Grant()` is the `Grant` the relay sent back, nil until it answers and while a client session reconnects, and `Changed(ctx)` waits for the next one. `Cancel()` it when done.
@@ -140,8 +140,9 @@ shows which module holds each.
 - **Errors.** Read diagnostic payloads from `Reason` and structured protocol failures from `Details`.
 - **Catalog timing.** Each catalog from `CatalogConsumer.Next` carries the `Timestamp` it takes effect at on the broadcast's media timeline. `NewCatalogConsumer(ctx, broadcast, 0)` reads only the newest catalog; a player that holds each update until its media reaches that time passes its playout delay instead, and reads in order every update it may still need.
 - **Disabled renditions.** Audio and video convenience decoders reject a catalog configuration with `enabled: false`. Select an enabled rendition from the latest catalog before opening a decoder. Among the video renditions you can decode, prefer the highest `Preference`; `0` is the default and `-1` marks a compatibility transcode. Audio and video subscribe setup returns `moq.ErrUnsupportedConfig` when the decoder refuses the codec, layout, or description; a player can then try its next ranked rendition. Decoder faults and later peer or decode failures do not report that setup refusal.
-- **Subscription defaults.** A zero `moq.Subscription{}`, a nil `*Subscription`, and `moq.DefaultSubscription()` all mean moq-net's defaults, whose zero `Delay` starts at the newest group and skips a superseded one at once. Set `Delay.MaxUnlimited` for no subscriber limit, and `Delay.MinUnstated` to leave the target latency unstated. Decoders take the same `moq.Delay`.
-- **Track demand.** Obtain a dynamic track request’s `Demand()` before accepting it to watch subscribers through the handoff to its producer. The watch does not keep the track alive and ends when the track closes or the request is rejected. A producer publishes everything you write, subscribed or not, so a late subscriber can fetch the recent past. Capturing only while a producer's `Demand()` reports a subscriber is an opt-in that saves the encode but leaves nothing from before the first one. To end a track nobody wants, call `AbortUnwanted(code)` on its producer (raw, media, audio, video, or JSON) once `WantedChanged` returns nil rather than releasing it: it returns false and keeps the track for a subscriber that joined since. Then wait for the next nil on a fresh `Demand()`, since one that already returned nil misses a subscriber that came and went.
+- **Subscription defaults.** A zero `moq.Subscription{}`, a nil `*Subscription`, and `moq.DefaultSubscription()` all mean moq-net's defaults, whose zero `Delay` states no target latency and skips a superseded group at once, so it starts at the newest group. Set `Delay.MaxUnlimited` for no subscriber limit, which reaches back to the oldest group held, and set `Delay.Min` to join that far behind the live edge instead. Decoders take the same `moq.Delay`.
+- **Track demand.** Obtain a dynamic track request’s `Demand()` before accepting it to watch subscribers through the handoff to its producer. The watch does not keep the track alive and ends when the track closes or the request is rejected. A producer publishes everything you write, subscribed or not, so a late subscriber can fetch the recent past. Capturing only while a producer's `Demand()` reports a subscriber is an opt-in that saves the encode but leaves nothing from before the first one. To end a track nobody wants, call `Close()` on its producer, on the calling goroutine, once `WantedChanged` returns false; a subscriber that joined since is served by the next request for the track while a request handler is live, and reads `Dropped` without one.
+- **Group refresh.** `demand.Refresh(ctx)` returns once a subscriber asks for a new group: the first group of a track with none, or a join judged by `TrackInfo{Refresh: moq.TrackRefresh{Ratio: ..., Interval: ...}}`. Write a group starting with a keyframe or snapshot, which answers it, then wait again. The ratio asks on a join once the newest group has grown past that many times its first frame; the interval has a request wait until the newest group is that old, which caps how often you make groups however many subscribers ask. A subscriber asks with `consumer.Refresh(ctx)`, which returns once the request is sent (forwarded upstream, or read by a local publisher); cancelling `ctx` first withdraws it.
 
 ## Runtime
 

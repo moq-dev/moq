@@ -1,6 +1,6 @@
 name: Release FFI
 
-# Default-feature libraries are identical across Go, Kotlin and Swift: build
+# Default-feature libraries are identical across Go, Kotlin, Swift and Dart: build
 # each target once, then preserve each package's own artifacts and publishers.
 on:
   push:
@@ -46,6 +46,9 @@ jobs:
       reuse-native: true
     secrets: inherit
 
+  # Packages Kotlin without publishing it: Maven Central's monthly limits fit
+  # about one release a month, so release-kt.yml publishes the newest tag, and
+  # the wrapper after it, once a month.
   kotlin:
     name: Release Kotlin FFI
     needs: [native]
@@ -53,22 +56,19 @@ jobs:
     uses: ./.github/workflows/release-kt-ffi.yml
     with:
       reuse-native: true
-    secrets: inherit
 
-  # The wrapper publishes once its bindings are on Maven Central. Called rather
-  # than chained by workflow_run, so it runs as this tag, which the `publish`
-  # Environment admits, instead of as `main`. Status functions see every
-  # ancestor, so only the Kotlin publisher's own result gates it.
-  kotlin-lib:
-    name: Release Kotlin lib
-    needs: [kotlin]
-    if: ${{ always() && !cancelled() && github.ref_type == 'tag' && needs.kotlin.result == 'success' }}
-    uses: ./.github/workflows/release-kt-lib.yml
+  # Dart ships these targets plus two Apple ones it builds itself, and publishes
+  # to pub.dev from this tag run.
+  dart:
+    name: Release Dart FFI
+    needs: [native]
+    if: ${{ always() && !cancelled() }}
+    uses: ./.github/workflows/release-dart-ffi.yml
     with:
-      dry-run: false
+      reuse-native: true
     permissions:
-      contents: read
-    secrets: inherit
+      contents: write
+      id-token: write
 
   swift:
     name: Release Swift FFI

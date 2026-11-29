@@ -4,11 +4,12 @@ import * as announce from "../announced.ts";
 import type * as Auth from "../auth.ts";
 import { AuthSession } from "../auth_session.ts";
 import type { Goaway as Received } from "../connection/goaway.ts";
+import type { Liveness } from "../connection/keep_alive.ts";
 import type { Session } from "../connection/session.ts";
 import { detect, type Probe, type Stats, statsOf, type TransportStats, transportStats } from "../connection/stats.ts";
 import { type Transport, transportOf } from "../connection/transport.ts";
-import { closeError, error, fromClose, ProtocolViolation, StreamCode, sessionCause } from "../error.ts";
-import { type Hop, randomHop } from "../hop.ts";
+import { closeError, error, fromClose, ProtocolViolation, peerEnded, StreamCode, sessionCause } from "../error.ts";
+import { type Cost, type Hop, randomHop } from "../hop.ts";
 import { IMPLEMENTATION } from "../implementation.ts";
 import { lines } from "../open.ts";
 import type { Consumer as OriginConsumer } from "../origin.ts";
@@ -27,7 +28,7 @@ import { Goaway } from "./goaway.ts";
 import { Group } from "./group.ts";
 import { Publisher } from "./publisher.ts";
 import { SessionInfo } from "./session.ts";
-import { hasClientParameters, ProbeLevel, type Role, Setup } from "./setup.ts";
+import { hasClientParameters, ProbeLevel, Setup } from "./setup.ts";
 import { DataType, StreamId } from "./stream.ts";
 import { Subscribe } from "./subscribe.ts";
 import { Subscriber } from "./subscriber.ts";
@@ -37,6 +38,7 @@ import {
 	hasAuth,
 	hasDatagrams,
 	hasDatagramTracks,
+	hasFetch,
 	hasGoaway,
 	hasProbeRtt,
 	hasRoutes,
@@ -77,6 +79,12 @@ export interface ConnectionProps {
 	implementation?: string;
 	/** The PROBE target to send a peer that advertised `Increase`, in bits per second; zero sends none. */
 	probeTarget?: Getter<number>;
+	/** The peer's liveness under a keep-alive; see {@link Session.liveness}. */
+	liveness?: Getter<Liveness>;
+	/** This link's price, declared in our SETUP and winning over the peer's (lite-06+). */
+	cost?: Cost;
+	/** This link's rank, which every route the peer sends carries at most. Defaults to 0. */
+	priority?: number;
 }
 
 /** Where a session is: open, delivering what it owes before it closes, or closed. */
@@ -120,6 +128,9 @@ export class Connection implements Session {
 	/** The peer's PROBE estimates; see {@link Session.probe}. */
 	readonly probe: Getter<Probe>;
 
+	/** The peer's liveness under a keep-alive; see {@link Session.liveness}. */
+	readonly liveness: Getter<Liveness> | undefined;
+
 	// Our tokens and grants, and the answers to the peer's; see {@link Session.auth}.
 	#auth: AuthSession;
 
@@ -137,10 +148,6 @@ export class Connection implements Session {
 	// The transport closed, so a stream breaking says nothing about the peer.
 	#transportClosed = false;
 
-	// Mirrors the role out of #peerSetup, so the public surface exposes the peer's declared
-	// direction without handing out the whole SETUP (whose probe level gates our own streams).
-	#peerRole = new Signal<Role | undefined>(undefined);
-
 	// Written by the Subscriber as PROBE messages arrive.
 	#probe = new Observed<Probe>({});
 
@@ -152,6 +159,8 @@ export class Connection implements Session {
 	#implementation: string;
 	// See {@link ConnectionProps.probeTarget}.
 	#probeTarget?: Getter<number>;
+	// See {@link ConnectionProps.cost}.
+	#cost?: Cost;
 	#peerImplementation = Promise.withResolvers<string | undefined>();
 
 	/** The implementation the peer advertised; see {@link Session.peerImplementation}. */
@@ -162,19 +171,6 @@ export class Connection implements Session {
 
 	// How the session ended: `fromClose` of the transport's close, settled after auth lets go of it.
 	#closed = new Once<Error | null>();
-
-	/**
-	 * The {@link Role} the peer advertised in its SETUP, for a server deciding whether the
-	 * peer's authorization grants the direction it intends to use.
-	 *
-	 * `undefined` until the peer's SETUP arrives, and forever on pre-lite-05 versions, which
-	 * carry no in-band role. {@link Role.Both} is the absence of the parameter, so it is what
-	 * a peer reports when it declines to declare a direction, sends a value we don't
-	 * recognize, or is a server (which never sends one).
-	 */
-	get peerRole(): Getter<Role | undefined> {
-		return this.#peerRole;
-	}
 
 	/**
 	 * Creates a new Connection instance.
@@ -192,7 +188,14 @@ export class Connection implements Session {
 		token,
 		implementation = IMPLEMENTATION,
 		probeTarget,
+		liveness,
+		cost,
+		priority = 0,
 	}: ConnectionProps) {
+		this.liveness = liveness;
+		// A free link would leave a route as cheap as the one it came from, so lite-07 refuses one.
+		if (cost === 0n && hasRoutes(version)) throw new RangeError("a moq-lite-07 link cannot cost 0");
+		this.#cost = cost;
 		this.url = url;
 		// Older versions carry the credential in the URL instead.
 		this.#token = client && hasAuth(version) ? token : undefined;
@@ -218,8 +221,8 @@ export class Connection implements Session {
 		this.#auth = new AuthSession({
 			wire: hasAuth(version) ? new LiteAuthWire(quic, version) : undefined,
 			peerGrant: {
-				publish: new Path.Patterns([Path.Pattern.all()]),
-				subscribe: new Path.Patterns(publish ? [Path.Pattern.all()] : []),
+				publish: Path.Prefixes.all(),
+				subscribe: publish ? Path.Prefixes.all() : new Path.Prefixes(),
 			},
 			handle,
 			draining: () => this.#goaway.peek() !== undefined || this.#phase.kind !== "open",
@@ -240,12 +243,15 @@ export class Connection implements Session {
 			(info) => this.#closed.set(fromClose(info)),
 			(err: unknown) => this.#closed.set(error(err)),
 		);
-		// Lite-07: a send on this endpoint's Announce Stream failed while the session lives, so
-		// what it said is lost and the session cannot go on, as rs/moq-net closes it. An ending
-		// session's own end says why.
+		// Lite-07: a send on this endpoint's Announce Stream failed while the session lives. A peer
+		// that stopped it with no code of its own is leaving, as a server closing the session stops
+		// it before its close arrives: the peer's routes end, and the session's close says why.
+		// Otherwise what this endpoint said is lost and the session cannot go on, as rs/moq-net
+		// closes it.
 		if (hasRoutes(version)) {
 			void AnnounceStream.of(quic, version).broken.then((err) => {
 				if (this.#transportClosed || this.#phase.kind === "closed") return;
+				if (peerEnded(err)) return this.#subscriber.announceFinished();
 				this.#fail(error(err));
 			});
 		}
@@ -269,6 +275,7 @@ export class Connection implements Session {
 			this.#auth.scope,
 			undefined,
 			this.#auth,
+			{ cost, priority },
 		);
 		this.#client = client;
 		this.#implementation = implementation;
@@ -276,7 +283,7 @@ export class Connection implements Session {
 		// Only the lite-05+ Setup Stream carries it.
 		if (!hasSetupStream(version)) this.#peerImplementation.resolve(undefined);
 		registerWire(this, {
-			consume: (path, instance) => this.#subscriber.consume(path, instance),
+			consume: (path, identity) => this.#subscriber.consume(path, identity),
 			exclusive: false,
 			leave: () => this.#leave(),
 			auth: this.#auth,
@@ -412,14 +419,14 @@ export class Connection implements Session {
 		}
 	}
 
-	/** The paths announced matching `scope`, each present or absent; see {@link Session.announced}. */
-	announced(scope?: Path.Pattern, options?: announce.Options): announce.Consumer {
-		return announce.list(this.#subscriber.routes(scope, options));
+	/** The paths announced at or beneath `prefix`, each present or absent; see {@link Session.announced}. */
+	announced(prefix?: Path.Valid, options?: announce.Options): announce.Consumer {
+		return announce.list(this.#subscriber.routes(prefix, options));
 	}
 
-	/** Every route change matching `scope`, for code that forwards routes. @internal */
-	routes(scope?: Path.Pattern, options?: announce.RouteOptions): announce.Routes {
-		return this.#subscriber.routes(scope, options);
+	/** Every route change at or beneath `prefix`, for code that forwards routes. @internal */
+	routes(prefix?: Path.Valid, options?: announce.RouteOptions): announce.Routes {
+		return this.#subscriber.routes(prefix, options);
 	}
 
 	async #runSession() {
@@ -453,6 +460,7 @@ export class Connection implements Session {
 			const probe = await probeLevel(this.#quic, this.#version);
 			await new Setup({
 				probe,
+				cost: this.#cost,
 				hop: this.hop,
 				token: this.#token,
 				implementation: this.#implementation,
@@ -472,6 +480,7 @@ export class Connection implements Session {
 			this.#runBidi(stream)
 				.catch((err: unknown) => {
 					stream.writer.reset(err);
+					stream.reader.stop(err);
 					// A protocol violation on one stream is the peer breaking the session.
 					// Resetting that stream would leave it free to repeat malformed input.
 					const violation = closeViolation(this.#quic, err);
@@ -511,7 +520,7 @@ export class Connection implements Session {
 				})(),
 			);
 		} else if (typ === StreamId.Fetch) {
-			if (!hasTrackStream(this.#version)) throw new Error("FETCH is not supported on this version");
+			if (!hasFetch(this.#version)) throw new Error("FETCH is not supported on this version");
 			await this.#publisher.owe(
 				(async () => {
 					const msg = await Fetch.decode(stream.reader, this.#version);
@@ -599,7 +608,6 @@ export class Connection implements Session {
 				throw new ProtocolViolation("Path on a URI-carrying binding");
 			this.#peerSetup.set(setup);
 			this.#auth.accept();
-			this.#peerRole.set(setup.role);
 			this.#peerImplementation.resolve(setup.implementation);
 		} else {
 			throw new Error(`unknown stream type: ${typ.toString()}`);
@@ -607,17 +615,20 @@ export class Connection implements Session {
 	}
 
 	// Lite-07: everything the peer says about discovery and routing, in order, until it leaves.
-	// The peer may only finish the stream: a reset or a message cut short breaks the session.
+	// The peer leaves by finishing the stream, or resetting it with no code of its own.
 	async #runAnnounce(stream: Reader) {
 		for (;;) {
 			let msg: AnnounceBroadcast | undefined;
 			try {
 				msg = await decodeAnnounceBroadcastMaybe(stream, this.#version);
 			} catch (err: unknown) {
-				// While the session lives, whatever broke the stream, a reset, a message cut
-				// short, or one that does not decode, lost what the peer said. An ending
-				// session's own end says why.
+				// An ending session's own end says why. A peer that reset the stream with no code
+				// of its own, even mid-message, is leaving: a server closing the session resets it
+				// before its close arrives, with a code Chrome reports as an application's 0. Any
+				// other reset, a message cut short, or one that does not decode lost what the peer
+				// said.
 				if (this.#transportClosed || this.#phase.kind === "closed") throw err;
+				if (peerEnded(err)) break;
 				throw new ProtocolViolation("Announce Stream broke", { cause: err });
 			}
 			if (!msg) break;

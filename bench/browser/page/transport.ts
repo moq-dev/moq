@@ -39,6 +39,7 @@ async function publish(config: Transport): Promise<void> {
 		timescale: Moq.Time.Timescale.MILLI,
 		maxAge: Duration.millis(600_000),
 	});
+	if (!track) throw new Error("the track already exists");
 	const demand = track.demand().wanted;
 	publication.announce();
 	const connection = await Moq.Connection.connect({
@@ -55,7 +56,7 @@ async function publish(config: Transport): Promise<void> {
 		origin.close();
 	});
 	writer = (async () => {
-		while (demand.peek() === undefined && track.closed.peek() === undefined)
+		while (!demand.peek() && track.closed.peek() === undefined)
 			await Promise.race([demand.changed(), track.closed]);
 		if (track.closed.peek() !== undefined) return;
 		for (let start = 0; start < config.frames; start += config.group) {
@@ -96,9 +97,7 @@ async function consume(config: Transport): Promise<Delivery> {
 	if (!broadcast) throw new Error("consume before prepare");
 	const groups = Math.ceil(config.frames / config.group);
 	const start = performance.now();
-	const subscriber = broadcast
-		.track("data")
-		.subscribe({ delay: { max: Duration.millis(600_000) }, order: "ascending" });
+	const subscriber = broadcast.track("data").subscribe({ ranges: [{ order: "ascending" }] });
 	cleanup.push(() => subscriber.close());
 	let frames = 0;
 	let bytes = 0;

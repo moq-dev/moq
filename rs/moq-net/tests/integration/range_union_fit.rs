@@ -3,11 +3,12 @@
 //! A lite-07 relay whose viewers' ranges, merged, outgrow one message asks its upstream for a
 //! covering superset rather than give back the copy every viewer reads through.
 
+use crate::WithMax as _;
 use crate::support;
 
 use std::time::Duration;
 
-use moq_net::track::{Delay, Info, Range, Subscription};
+use moq_net::track::{Info, Range, Subscription};
 use moq_net::{Timestamp, Version};
 use support::harness::{MockConnectOptions, connect_mock};
 
@@ -23,10 +24,11 @@ const VIEWERS: u64 = 3;
 const RANGES: u64 = 2_000;
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
-	let (producer, driver) =
-		moq_net::origin::Producer::new(moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap()));
+	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
+	config.proxy = true;
+	let (producer, driver) = moq_net::origin::Producer::new(config);
 	support::harness::spawn(driver);
-	producer.with_proxy(true)
+	producer
 }
 
 fn write_group(track: &moq_net::track::Producer, key: u64) {
@@ -63,19 +65,12 @@ fn sparse(offset: u64) -> Vec<Range> {
 /// Whether `ranges` asks for every group `want` does.
 fn covers(ranges: &[Range], want: &[Range]) -> bool {
 	want.iter().all(|want| {
-		let moq_net::track::Anchor::Time(key) = want.start else {
+		let moq_net::track::Start::Time(key) = want.start else {
 			unreachable!()
 		};
 		ranges.iter().any(|range| {
-			let start = match range.start {
-				moq_net::track::Anchor::Time(start) => start <= key,
-				_ => false,
-			};
-			let end = match range.end {
-				Some(moq_net::track::Anchor::Time(end)) => key <= end,
-				None => true,
-				_ => false,
-			};
+			let start = matches!(range.start, moq_net::track::Start::Time(start) if start <= key);
+			let end = range.end.is_none_or(|end| key <= end);
 			start && end
 		})
 	})
@@ -107,9 +102,7 @@ async fn a_union_too_large_for_one_message_asks_a_covering_superset() {
 	for index in 0..VIEWERS {
 		let (broadcast, session) = viewer(&relay, 4 + index).await;
 		let ranges = sparse(2 * index);
-		let subscription = Subscription::default()
-			.with_delay(Delay::default().with_max(None))
-			.with_ranges(ranges.clone());
+		let subscription = Subscription::default().with_ranges(ranges.clone()).with_max(None);
 		readers.push(
 			broadcast
 				.track("quiet")
@@ -153,7 +146,7 @@ async fn a_union_too_large_for_one_message_asks_a_covering_superset() {
 	assert!(
 		ranges
 			.iter()
-			.all(|range| matches!(range.start, moq_net::track::Anchor::Time(start) if start >= BASE)),
+			.all(|range| matches!(range.start, moq_net::track::Start::Time(start) if start >= BASE)),
 		"nothing below the viewers' ranges"
 	);
 
@@ -162,13 +155,18 @@ async fn a_union_too_large_for_one_message_asks_a_covering_superset() {
 	write_group(&track, BASE + 3);
 	write_group(&track, BASE + 2 * VIEWERS + 2);
 	write_group(&track, key);
-	for want in [BASE + 2, BASE + 2 * VIEWERS + 2] {
-		let got = kio::clock::timeout(TIMEOUT, readers[1].recv_group())
+	// Which of its two is read first depends on which lands first, so only the set is checked.
+	let mut got = Vec::new();
+	for _ in 0..2 {
+		let group = kio::clock::timeout(TIMEOUT, readers[1].recv_group())
 			.await
 			.unwrap()
-			.unwrap();
-		assert_eq!(got.map(|group| group.start), Some(want));
+			.unwrap()
+			.expect("a group");
+		got.push(group.start);
 	}
+	got.sort();
+	assert_eq!(got, [BASE + 2, BASE + 2 * VIEWERS + 2]);
 	let got = kio::clock::timeout(TIMEOUT, live.recv_group()).await.unwrap().unwrap();
 	assert_eq!(
 		got.map(|group| group.start),

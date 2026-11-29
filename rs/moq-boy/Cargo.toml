@@ -36,7 +36,7 @@ moq-audio = { workspace = true }
 moq-json = { workspace = true, features = ["async"] }
 moq-mux = { workspace = true }
 moq-net = { workspace = true }
-moq-tokio = { workspace = true }
+moq-tokio = { workspace = true, features = ["env-filter", "watch"] }
 # Select the Linux NVIDIA and VAAPI codecs explicitly; software H.264 is the
 # `openh264` feature.
 moq-video = { workspace = true, features = ["nvidia", "vaapi"] }

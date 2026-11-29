@@ -79,6 +79,8 @@ pub struct Log {
 	orders: Arc<Mutex<Vec<(usize, i64)>>>,
 	/// Set by [`Self::fail_writes`].
 	writes_fail: Arc<AtomicBool>,
+	/// Set by [`Self::stop_sends`].
+	stop_sends: Arc<Mutex<Option<u32>>>,
 	/// How many leading bytes of each send stream the peer acknowledged, or `None` when the
 	/// transport cannot tell. Only an advance wakes a stream's delivery waiters, as a QUIC
 	/// acknowledgement does: it never wakes `poll_closed`. See [`Self::ack`].
@@ -91,6 +93,11 @@ pub enum Sent {
 	Write(Vec<u8>),
 	Finish,
 	Reset(u32),
+	/// A reset that still delivers the stream's bytes before `offset`.
+	ResetAt {
+		offset: u64,
+		code: u32,
+	},
 }
 
 /// What the streams sent ahead of the first session close. See [`Log::before_close`].
@@ -122,6 +129,12 @@ impl Log {
 	/// them (STOP_SENDING) would.
 	pub fn fail_writes(&self) {
 		self.writes_fail.store(true, Ordering::Relaxed);
+	}
+
+	/// Stop every send stream from now on (STOP_SENDING) with `code`, as a peer that read
+	/// some of each and then stopped would. A stream learns it when next polled.
+	pub fn stop_sends(&self, code: u32) {
+		*self.stop_sends.lock().unwrap() = Some(code);
 	}
 
 	/// What every send stream did, in call order, tagged with the stream's id (its
@@ -330,15 +343,15 @@ impl poll::SendStream for SinkSend {
 		self.written
 	}
 
-	/// Unsupported until the test acknowledges a prefix with [`Log::ack`].
-	fn poll_acked(&self, waiter: &kio::Waiter, offset: &u64) -> Poll<Result<poll::Acked, Self::Error>> {
+	/// Ready at once, as a transport without acknowledgments, until the test acknowledges a
+	/// prefix with [`Log::ack`].
+	fn poll_acked(&self, waiter: &kio::Waiter, offset: &u64) -> Poll<Result<(), Self::Error>> {
 		let answer = |acked: Option<u64>| match acked {
-			None => Poll::Ready(poll::Acked::Unsupported),
-			Some(acked) if acked >= *offset => Poll::Ready(poll::Acked::Delivered),
-			Some(_) => Poll::Pending,
+			Some(acked) if acked < *offset => Poll::Pending,
+			_ => Poll::Ready(()),
 		};
-		match self.log.acked.poll(waiter, |acked| answer(**acked).map(drop)) {
-			Poll::Ready(acked) => answer(*acked).map(Ok),
+		match self.log.acked.poll(waiter, |acked| answer(**acked)) {
+			Poll::Ready(_) => Poll::Ready(Ok(())),
 			Poll::Pending => Poll::Pending,
 		}
 	}
@@ -416,8 +429,14 @@ impl poll::SendStream for SinkSend {
 		self.log.record(self.id, Sent::Reset(code));
 	}
 
+	/// Recorded like [`reset`](poll::SendStream::reset), its code among [`Log::resets`] too.
+	fn reset_at(&mut self, offset: &u64, code: u32) {
+		self.log.resets.lock().unwrap().push(code);
+		self.log.record(self.id, Sent::ResetAt { offset: *offset, code });
+	}
+
 	fn poll_closed(&self, _waiter: &kio::Waiter) -> Poll<Result<(), Self::Error>> {
-		if let Some(code) = self.stopped {
+		if let Some(code) = self.stopped.or(*self.log.stop_sends.lock().unwrap()) {
 			return Poll::Ready(Err(SinkError {
 				code,
 				stream: Some(code),
@@ -666,6 +685,8 @@ pub struct SinkSession {
 	probe: Option<crate::transport::Probe>,
 	/// Set by [`Self::with_receive_window`], and widened by `set_limits`.
 	receive_window: Arc<Mutex<Option<crate::transport::ReceiveWindow>>>,
+	/// Set by [`Self::with_plain_reset`].
+	plain_reset: bool,
 }
 
 impl SinkSession {
@@ -674,6 +695,13 @@ impl SinkSession {
 			log,
 			..Default::default()
 		}
+	}
+
+	/// Reset like a peer without RESET_STREAM_AT, which may discard a reset stream's
+	/// unread prefix; otherwise every reset is reliable.
+	pub fn with_plain_reset(mut self) -> Self {
+		self.plain_reset = true;
+		self
 	}
 
 	/// Never acknowledge a unidirectional stream's FIN, like a congested peer, so a
@@ -897,6 +925,10 @@ impl poll::Session for SinkSession {
 		*self.receive_window.lock().unwrap()
 	}
 
+	fn reliable_reset(&self) -> bool {
+		!self.plain_reset
+	}
+
 	/// Set the connection window, on a transport that reports one.
 	fn set_limits(&self, limits: crate::transport::Limits) -> Result<(), crate::transport::LimitsError> {
 		let mut window = self.receive_window.lock().unwrap();
@@ -1037,6 +1069,8 @@ pub struct ScriptedSession {
 	groups: bool,
 	/// Set by [`Self::with_send_window`].
 	send_window: Option<usize>,
+	/// Set by [`Self::with_uni_send_window`].
+	uni_send_window: Option<usize>,
 }
 
 impl ScriptedSession {
@@ -1077,6 +1111,7 @@ impl ScriptedSession {
 			unacked_unis: Default::default(),
 			groups: false,
 			send_window: None,
+			uni_send_window: None,
 		}
 	}
 
@@ -1084,6 +1119,12 @@ impl ScriptedSession {
 	/// like a peer that never grants more send credit.
 	pub fn with_send_window(mut self, bytes: usize) -> Self {
 		self.send_window = Some(bytes);
+		self
+	}
+
+	/// The same for each opened unidirectional stream.
+	pub fn with_uni_send_window(mut self, bytes: usize) -> Self {
+		self.uni_send_window = Some(bytes);
 		self
 	}
 
@@ -1312,7 +1353,14 @@ impl poll::Session for ScriptedSession {
 				Poll::Ready(Err(_)) | Poll::Pending => return Poll::Pending,
 			}
 		}
-		let mut send = SinkSend::new(self.log.clone());
+		let mut send = match self.uni_send_window {
+			// The gate's producer is gone, so the writes past the prefix park forever.
+			Some(window) => SinkSend {
+				prefix: window,
+				..SinkSend::gated(self.log.clone(), kio::Producer::new(false).consume())
+			},
+			None => SinkSend::new(self.log.clone()),
+		};
 		send.unacked_fin = self
 			.unacked_unis
 			.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| count.checked_sub(1))
