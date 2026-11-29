@@ -299,6 +299,12 @@ pub(super) struct GroupState {
 
 	// How far readers got, which each frame entering the log is measured against.
 	pace: Arc<Pace>,
+
+	// Set under this lock once a reader first holds the group, after it counts as one, so a
+	// writer that reads it before the count sees the reader in one or the other: until then
+	// the group is owed to the cursors that admit it (see [`Handle::poll_unowed`]). Atomic only
+	// so a read guard sets it without waking every consumer.
+	held: AtomicBool,
 }
 
 /// How far a group got toward its end; each step replaces the last.
@@ -3786,7 +3792,7 @@ impl Handle {
 	// Sessions observe a group while its sole writer belongs to a frame.
 	pub(crate) fn consume(&self) -> Consumer {
 		let state = self.state.consume();
-		self.alive.pace.hold();
+		self.hold();
 		self.consumer(state)
 	}
 
@@ -3795,8 +3801,19 @@ impl Handle {
 	/// lock, so a consumer either exists in time to decline the abort or is never made.
 	pub(super) fn try_consume(&self) -> Option<Consumer> {
 		let state = self.state.weak().try_consume()?;
-		self.alive.pace.hold();
+		self.hold();
 		Some(self.consumer(state))
+	}
+
+	/// Mark the group held by a reader that already counts, so its readers all leaving means
+	/// nobody is owed the rest.
+	fn hold(&self) {
+		self.state.read().held.store(true, Ordering::Relaxed);
+	}
+
+	/// Whether a reader ever held the group.
+	fn held(&self) -> bool {
+		self.state.read().held.load(Ordering::Relaxed)
 	}
 
 	fn consumer(&self, state: kio::Consumer<GroupState>) -> Consumer {
@@ -3909,26 +3926,27 @@ impl Handle {
 		self.state.poll_wanted_changed(waiter, true).map(drop)
 	}
 
-	/// Whether a reader is owed the rest of the group: one holds it, or none has yet and its
-	/// track still has a subscriber to hand it to.
+	/// Whether a reader is owed the rest of the group: one holds it, or none has yet and some
+	/// cursor of its track admits it.
 	fn owed(&self) -> bool {
 		// Held before counted: a reader is marked only once it counts, so seeing the mark first
 		// means its count shows too, unless it already left.
-		let held = self.alive.pace.held();
-		self.state.wanted() || (!held && self.cache.track().is_some_and(|track| track.wanted()))
+		let held = self.held();
+		self.state.wanted() || (!held && self.cache.admits().admits(self.info.start))
 	}
 
 	/// Poll until no reader is owed the rest of the group: none holds it, and either one did
-	/// and left, or none has yet and its track has nobody left to hand it to. Ready once the
-	/// group closes too.
+	/// and left, or none has yet and no cursor of its track admits it, the track gone or
+	/// closed included. Ready once the group closes too.
 	///
-	/// A group not yet handed out is owed to its track's subscribers, since a session ingests
+	/// A group not yet handed out is owed to the cursors that admit it, since a session ingests
 	/// only groups some reader asked for, and the first to pick it up reads from the start:
 	/// reading on before then would hold more than a window, or shed what that reader wants.
+	/// One every cursor passes over, outside its ranges or past its cap, is owed to nobody.
 	fn poll_unowed(&self, waiter: &kio::Waiter) -> Poll<()> {
 		loop {
 			// Read before the count, as in `owed`.
-			let held = self.alive.pace.held();
+			let held = self.held();
 			if self.state.wanted() {
 				match self.state.poll_wanted_changed(waiter, true) {
 					Poll::Pending => return Poll::Pending,
@@ -3939,11 +3957,14 @@ impl Handle {
 			if held {
 				return Poll::Ready(());
 			}
-			// Nobody consuming the track, or the track gone or closed, leaves nobody to hand it to.
+			// The track gone or closed leaves nobody to hand it to.
 			let Some(track) = self.cache.track() else {
 				return Poll::Ready(());
 			};
-			if track.poll_wanted_changed(waiter, true).is_ready() {
+			if track.poll_closed(waiter).is_ready() {
+				return Poll::Ready(());
+			}
+			if self.cache.admits().poll_passed(self.info.start, waiter).is_ready() {
 				return Poll::Ready(());
 			}
 			match self.state.poll_wanted_changed(waiter, false) {
@@ -3952,7 +3973,7 @@ impl Handle {
 				// A reader that arrived and left before that registered shows only here.
 				// One that arrived since is still counted, and its arrival wakes `waiter`.
 				Poll::Pending => {
-					return if self.alive.pace.held() && !self.state.wanted() {
+					return if self.held() && !self.state.wanted() {
 						Poll::Ready(())
 					} else {
 						Poll::Pending
@@ -4930,6 +4951,14 @@ impl Consumer {
 				Poll::Ready(Err(err)) => {
 					if let Some(recover) = self.recover_mut() {
 						recover.failed(index, &err);
+					}
+					// Gone stale while waiting, named by the budget that judged it as
+					// `poll_expiry` does.
+					if let Some(budget) = self.recover().and_then(|recover| recover.stale_under()) {
+						let _ = self.delivery.stale_under.set(budget);
+						if !self.delivery.stale_counted.swap(true, Ordering::Relaxed) {
+							self.stats.stale(self.cursor.unread_content());
+						}
 					}
 					// Nothing continues a group closed short, so it ends where it closed.
 					if closed {

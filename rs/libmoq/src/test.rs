@@ -278,8 +278,6 @@ fn announce_info(announced: u32) -> moq_announce_event {
 	let mut info = moq_announce_event {
 		prefix: std::ptr::null(),
 		prefix_len: 0,
-		captures: std::ptr::null(),
-		captures_len: 0,
 		kind: moq_announce_kind::MOQ_ANNOUNCE_KIND_PRESENT,
 		route: moq_route_info {
 			cost: 0,
@@ -4342,44 +4340,42 @@ fn local_announce() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A prefix lists itself and what lies beneath it, and refuses a wildcard.
 #[test]
-fn announced_filters_patterns_and_reports_captures() {
-	for (filter, captures) in [("*/chat", vec!["alice"]), ("alice/chat", vec![])] {
-		let origin = id(moq_origin_create());
-		let cb = Callback::new();
-		let prefix = b"room";
-		let config = moq_announce_config {
-			prefix: prefix.as_ptr().cast(),
-			prefix_len: prefix.len(),
-			filter: filter.as_ptr().cast(),
-			filter_len: filter.len(),
-			hidden: false,
-		};
-		let announced_task = id(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), cb.ptr) });
+fn announced_lists_a_prefix_and_refuses_a_wildcard() {
+	let origin = id(moq_origin_create());
+	let cb = Callback::new();
+	let prefix = b"room/alice";
+	let config = moq_announce_config {
+		prefix: prefix.as_ptr().cast(),
+		prefix_len: prefix.len(),
+		hidden: false,
+	};
+	let announced_task = id(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), cb.ptr) });
 
-		let audio = publish_broadcast(origin, b"room/alice/audio");
-		let chat = publish_broadcast(origin, b"room/alice/chat");
-		let (announced_id, info) = cb.recv_route();
+	let other = publish_broadcast(origin, b"room/bob/chat");
+	let chat = publish_broadcast(origin, b"room/alice/chat");
+	let (announced_id, info) = cb.recv_route();
+	let announced_prefix =
+		unsafe { std::str::from_utf8(std::slice::from_raw_parts(info.prefix.cast::<u8>(), info.prefix_len)).unwrap() };
+	assert_eq!(announced_prefix, "room/alice/chat");
 
-		let announced_prefix = unsafe {
-			std::str::from_utf8(std::slice::from_raw_parts(info.prefix.cast::<u8>(), info.prefix_len)).unwrap()
-		};
-		assert_eq!(announced_prefix, "room/alice/chat");
-		assert_eq!(info.captures_len, captures.len());
-		for (index, expected) in captures.iter().enumerate() {
-			let capture = unsafe { &*info.captures.add(index) };
-			let capture =
-				unsafe { std::str::from_utf8(std::slice::from_raw_parts(capture.data.cast(), capture.len)).unwrap() };
-			assert_eq!(capture, *expected);
-		}
+	assert_eq!(moq_origin_announced_free(announced_id), 0);
+	assert_eq!(moq_origin_announced_cancel(announced_task), 0);
+	assert_eq!(cb.recv_terminal(), 0);
 
-		assert_eq!(moq_origin_announced_free(announced_id), 0);
-		assert_eq!(moq_origin_announced_cancel(announced_task), 0);
-		assert_eq!(cb.recv_terminal(), 0);
-		assert_eq!(moq_publish_close(audio), 0);
-		assert_eq!(moq_publish_close(chat), 0);
-		assert_eq!(moq_origin_close(origin), 0);
-	}
+	let wildcard = b"room/*";
+	let config = moq_announce_config {
+		prefix: wildcard.as_ptr().cast(),
+		prefix_len: wildcard.len(),
+		hidden: false,
+	};
+	let refused = Callback::new();
+	assert!(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), refused.ptr) } < 0);
+
+	assert_eq!(moq_publish_close(other), 0);
+	assert_eq!(moq_publish_close(chat), 0);
+	assert_eq!(moq_origin_close(origin), 0);
 }
 
 /// A `.`-named broadcast is listed only when `hidden` opts in or the prefix names it.
@@ -4398,8 +4394,6 @@ fn announced_hides_dot_paths_unless_asked() {
 		let config = moq_announce_config {
 			prefix: prefix.as_ptr().cast(),
 			prefix_len: prefix.len(),
-			filter: std::ptr::null(),
-			filter_len: 0,
 			hidden,
 		};
 		let task = id(unsafe { moq_origin_announced(origin, &config, Some(channel_callback), cb.ptr) });
@@ -8185,8 +8179,8 @@ fn defaults_report_what_a_zeroed_config_dials() {
 		quic.idle_timeout.unwrap_or_default().as_micros() as u64
 	);
 	assert_eq!(
-		config.has_quic_keep_alive.then_some(config.quic_keep_alive_us),
-		quic.keep_alive.map(|d| d.as_micros() as u64)
+		config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
+		quic.ping_interval.map(|d| d.as_micros() as u64)
 	);
 
 	// The backend-dependent knobs have no single value to report, so they come
@@ -8208,20 +8202,20 @@ fn defaults_report_what_a_zeroed_config_dials() {
 	);
 }
 
-/// Presence flags preserve explicit zero durations; keep-alive zero resolves to the
-/// derived interval.
+/// Presence flags preserve explicit zero durations; a zero PING interval resolves to
+/// the derived one.
 #[test]
 fn zero_with_a_flag_set_is_a_real_value() {
 	let mut config = client_config();
-	config.quic_keep_alive_us = 0;
-	config.has_quic_keep_alive = true;
+	config.quic_ping_interval_us = 0;
+	config.has_quic_ping_interval = true;
 	assert_eq!(
-		parsed(&config).quic.keep_alive,
+		parsed(&config).quic.ping_interval,
 		Some((std::time::Duration::ZERO).into())
 	);
 
 	// Without the flag the same zero means nothing at all.
-	assert_eq!(parsed(&client_config()).quic.resolve().keep_alive, None);
+	assert_eq!(parsed(&client_config()).quic.resolve().ping_interval, None);
 }
 
 /// The backoff's `max` and `timeout` each read absent as the default, off as no bound, and

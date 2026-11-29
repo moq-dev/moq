@@ -1168,12 +1168,12 @@ class SmokeTest {
                     ->
                     assertNotNull(following.available()).close()
 
-                    // The takeover was not listed, so the next event is the path going absent.
+                    // The takeover was not listed, so the next event is the path going absent,
+                    // and the absence retracts the identity it listed.
                     first.withdraw()
                     second.withdraw()
                     val absent = assertIs<AnnounceEventAbsent>(announced.nextRoute())
-                    assertEquals(camera, absent.announce.route.identity)
-                    assertEquals("camera", absent.announce.route.identity.toString())
+                    assertEquals(first.identity(), absent.announce.route.identity)
                 }
 
                 assertFailsWith<MoqException.InvalidIdentity> { Identity.parse("") }
@@ -1200,14 +1200,17 @@ class SmokeTest {
     }
 
     @Test
-    fun `announced pattern reports captures`() = runTest {
+    fun `announced lists a prefix and refuses a wildcard`() = runTest {
         OriginProducer(OriginConfig()).use { origin ->
-            val announced =
-                origin.consume().announced(AnnounceConfig(prefix = "room", filter = "*/chat"))
-            origin.route("room/alice/chat", RouteOptions()).use {
-                val update = assertIs<AnnounceEventPresent>(announced.nextRoute())
-                assertEquals("room/alice/chat", update.announce.prefix)
-                assertEquals(listOf("alice"), update.announce.captures)
+            val announced = origin.consume().announced(AnnounceConfig(prefix = "room/alice"))
+            origin.route("room/bob/chat", RouteOptions()).use {
+                origin.route("room/alice/chat", RouteOptions()).use {
+                    val update = assertIs<AnnounceEventPresent>(announced.nextRoute())
+                    assertEquals("room/alice/chat", update.announce.prefix)
+                }
+            }
+            assertFailsWith<MoqException.InvalidPrefix> {
+                origin.consume().announced(AnnounceConfig(prefix = "room/*"))
             }
         }
     }
@@ -1245,6 +1248,17 @@ class SmokeTest {
             track.finishAt(5uL)
             track.createGroup(4uL).finish()
             assertFailsWith<MoqException> { track.createGroup(5uL) }
+            track.finish()
+        }
+    }
+
+    /** A group finishes at its known end, and an end below its start is refused. */
+    @Test
+    fun `raw group finishes at a known end`() {
+        BroadcastProducer().use { broadcast ->
+            val track = broadcast.publishTrack("ends", null)
+            track.createGroup(10uL).finishAt(20uL)
+            assertFailsWith<MoqException> { track.createGroup(30uL).finishAt(25uL) }
             track.finish()
         }
     }

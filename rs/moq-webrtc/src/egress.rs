@@ -115,7 +115,7 @@ impl EgressSource {
 	/// which takes the receiver via [`Self::take_writes`].
 	pub async fn new(source: moq_mux::Source) -> Result<Self> {
 		let mut consumer = source.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang).await?;
-		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?;
+		let catalog = consumer.next().await?.ok_or(Error::CatalogClosed)?.value;
 		let (catalog_tx, catalog) = watch::channel(catalog);
 		let catalog_end = tokio::spawn(follow_catalog(consumer, catalog_tx));
 
@@ -215,7 +215,7 @@ async fn follow_catalog(mut consumer: moq_mux::catalog::Consumer<()>, tx: watch:
 		tokio::select! {
 			next = consumer.next() => match next {
 				Ok(Some(catalog)) => {
-					tx.send_replace(catalog);
+					tx.send_replace(catalog.value);
 				}
 				Ok(None) => return Ok(()),
 				Err(err) => {
@@ -874,7 +874,7 @@ mod tests {
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 		moq_mux::container::Producer::new(
 			broadcast.create_track(name, info).unwrap(),
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 		)
 	}
 
@@ -979,7 +979,7 @@ mod tests {
 			let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 			moq_mux::container::Producer::new(
 				broadcast.create_track(name, info).unwrap(),
-				moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
 			)
 		};
 		let mut a = track(&mut live.broadcast().clone(), "a");
@@ -1459,8 +1459,8 @@ mod tests {
 		let bill = subscriber.bill();
 
 		let now = kio::clock::now().into_std();
-		let mut server = crate::session::rtc_config().unwrap().build(now);
-		let mut client = crate::session::rtc_config().unwrap().build(now);
+		let mut server = crate::session::rtc_config().build(now);
+		let mut client = crate::session::rtc_config().build(now);
 		let mut offer = server.sdp_api();
 		let mid = offer.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
 		let (offer, pending) = offer.apply().unwrap();

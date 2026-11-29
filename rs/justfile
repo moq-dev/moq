@@ -349,6 +349,8 @@ quic-features *args:
     }
     run dependencies
     run bash sh/local.sh cargo clippy --locked -p moq-quic "${targets[@]}" --no-default-features -- -D warnings
+    # The tests' self dev-dependency turns `_quiesce` on, so check the library without it too.
+    run bash sh/local.sh cargo clippy --locked -p moq-quic --lib --no-default-features -- -D warnings
     finish
 
 # Compile media boundaries (--all isolates every mode) and prove expensive
@@ -575,6 +577,12 @@ package-nfpm *args:
 [positional-arguments]
 package-ffi *args:
     rs/moq-ffi/build.sh "$@"
+
+# Report the raw and deflated bytes of moq-ffi's release libraries for each target (default:
+# the host), which Nightly tracks per target. Run it before and after a change that may grow them.
+[positional-arguments]
+ffi-size *targets:
+    sh/size/ffi.sh "$@"
 
 # Build and package libmoq.
 [positional-arguments]

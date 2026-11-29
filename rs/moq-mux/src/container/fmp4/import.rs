@@ -971,8 +971,17 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			inline,
 		}
 		.into();
-		config.coded_width = Some(visual.width as _);
-		config.coded_height = Some(visual.height as _);
+		// An avc1 entry's SPS pins the size the decoder outputs, where the entry can disagree, as one
+		// declaring 640x359 for 640x360 pictures does. An avc3 picture resizes in band, so its entry's
+		// size stays the ceiling the catalog declares unless the SPS exceeds it. The entry stands in
+		// when no SPS parses.
+		let ceiling = |sps: Option<u32>, entry: u16| match sps {
+			Some(sps) if inline => sps.max(entry.into()),
+			Some(sps) => sps,
+			None => entry.into(),
+		};
+		config.coded_width = Some(ceiling(config.coded_width, visual.width));
+		config.coded_height = Some(ceiling(config.coded_height, visual.height));
 		config.description = Some(description);
 		config.container = container;
 		Ok(config)

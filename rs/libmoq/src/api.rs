@@ -1214,16 +1214,11 @@ unsafe fn route_options(
 /// meaning the defaults.
 #[repr(C)]
 pub struct moq_announce_config {
-	/// A literal path root, NOT NULL terminated. NULL when `prefix_len` is 0.
+	/// The prefix to list, covering it and every path beneath it, NOT NULL terminated.
+	/// NULL when `prefix_len` is 0, which lists every path.
 	pub prefix: *const c_char,
 	/// The length in bytes of `prefix`.
 	pub prefix_len: usize,
-
-	/// A pattern relative to `prefix`, NOT NULL terminated, or NULL for every
-	/// path beneath it. Empty is a valid exact filter.
-	pub filter: *const c_char,
-	/// The length in bytes of `filter`.
-	pub filter_len: usize,
 
 	/// Also list hidden paths: those with a segment starting with `.` below the prefix.
 	pub hidden: bool,
@@ -1249,12 +1244,6 @@ pub struct moq_announce_event {
 	pub prefix: *const c_char,
 	/// The length in bytes of `prefix`.
 	pub prefix_len: usize,
-
-	/// What each requested filter wildcard matched. Each string is NOT NULL terminated.
-	/// Empty when the filter has no wildcards; only full matches are listed.
-	pub captures: *const moq_string,
-	/// The number of entries in `captures`.
-	pub captures_len: usize,
 
 	/// Which event this is.
 	pub kind: moq_announce_kind,
@@ -1683,11 +1672,11 @@ pub struct moq_client_config {
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is present.
 	pub has_quic_idle_timeout: bool,
-	/// The QUIC keep-alive interval in microseconds; zero or absent derives it
-	/// from the idle timeout both ends negotiate, so the defaults leave it absent.
-	pub quic_keep_alive_us: u64,
-	/// Whether `quic_keep_alive_us` is present.
-	pub has_quic_keep_alive: bool,
+	/// The QUIC PING interval in microseconds; zero or absent derives it from
+	/// the idle timeout both ends negotiate, so the defaults leave it absent.
+	pub quic_ping_interval_us: u64,
+	/// Whether `quic_ping_interval_us` is present.
+	pub has_quic_ping_interval: bool,
 	/// Generic segmentation offload and path MTU discovery. Both default to the
 	/// backend's choice, so both need their flag.
 	pub quic_gso: bool,
@@ -1796,9 +1785,9 @@ pub extern "C" fn moq_client_defaults() -> moq_client_config {
 		dst.has_quic_max_streams = true;
 		dst.quic_idle_timeout_us = micros(quic.idle_timeout.unwrap_or_default());
 		dst.has_quic_idle_timeout = true;
-		if let Some(keep_alive) = quic.keep_alive {
-			dst.quic_keep_alive_us = micros(keep_alive);
-			dst.has_quic_keep_alive = true;
+		if let Some(interval) = quic.ping_interval {
+			dst.quic_ping_interval_us = micros(interval);
+			dst.has_quic_ping_interval = true;
 		}
 
 		dst
@@ -2034,10 +2023,10 @@ pub struct moq_server_config {
 	pub quic_idle_timeout_us: u64,
 	/// Whether `quic_idle_timeout_us` is set.
 	pub has_quic_idle_timeout: bool,
-	/// The QUIC keep-alive interval in microseconds; zero derives it from the idle timeout.
-	pub quic_keep_alive_us: u64,
-	/// Whether `quic_keep_alive_us` is set.
-	pub has_quic_keep_alive: bool,
+	/// The QUIC PING interval in microseconds; zero derives it from the idle timeout.
+	pub quic_ping_interval_us: u64,
+	/// Whether `quic_ping_interval_us` is set.
+	pub has_quic_ping_interval: bool,
 	/// Whether to use UDP generic segmentation offload.
 	pub quic_gso: bool,
 	/// Whether `quic_gso` is set.
@@ -2085,7 +2074,7 @@ pub(crate) unsafe fn parse_server(config: &moq_server_config) -> Result<moq_toki
 		crate::client::Quic {
 			max_streams: config.has_quic_max_streams.then_some(config.quic_max_streams),
 			idle_timeout_us: config.has_quic_idle_timeout.then_some(config.quic_idle_timeout_us),
-			keep_alive_us: config.has_quic_keep_alive.then_some(config.quic_keep_alive_us),
+			ping_interval_us: config.has_quic_ping_interval.then_some(config.quic_ping_interval_us),
 			gso: config.has_quic_gso.then_some(config.quic_gso),
 			mtu_discovery: config.has_quic_mtu_discovery.then_some(config.quic_mtu_discovery),
 			congestion_control: ffi::parse_str_optional(
@@ -2690,9 +2679,9 @@ pub extern "C" fn moq_broadcast_request_free(request: u32) -> i32 {
 	})
 }
 
-/// Learn about broadcasts matching a discovery filter under an origin.
+/// Learn about broadcasts announced under a prefix of an origin.
 ///
-/// `config` selects the paths; NULL lists every visible one. Delivered
+/// `config` selects the prefix; NULL lists every visible path. Delivered
 /// [moq_announce_event] prefixes remain relative to the origin.
 ///
 /// `on_announce` is invoked with a positive announced ID for each event (see
@@ -2720,28 +2709,23 @@ pub unsafe extern "C" fn moq_origin_announced(
 ) -> i32 {
 	ffi::enter(move || {
 		let origin = ffi::parse_id(origin)?;
-		let (filter, hidden) = match unsafe { config.as_ref() } {
-			None => (moq_net::Pattern::all(), false),
+		let (prefix, hidden) = match unsafe { config.as_ref() } {
+			None => (moq_net::Prefix::all(), false),
 			Some(config) => {
 				let prefix = unsafe { ffi::parse_str(config.prefix, config.prefix_len)? };
-				let filter = if config.filter.is_null() {
-					moq_net::Pattern::all()
-				} else {
-					unsafe { ffi::parse_str(config.filter, config.filter_len)? }.parse()?
-				};
-				(filter.rooted(prefix)?, config.hidden)
+				(prefix.parse()?, config.hidden)
 			}
 		};
 		let on_announce = unsafe { ffi::OnStatus::new(user_data, on_announce)? };
-		State::lock().origin.announced(origin, filter, hidden, on_announce)
+		State::lock().origin.announced(origin, prefix, hidden, on_announce)
 	})
 }
 
 /// Query information about a broadcast discovered by [moq_origin_announced].
 ///
-/// The destination is filled with the route information. The `prefix`, `captures`,
-/// and capture string pointers borrow the announcement's storage: copy them out
-/// before calling [moq_origin_announced_free], which invalidates them.
+/// The destination is filled with the route information. The `prefix` pointer borrows
+/// the announcement's storage: copy it out before calling [moq_origin_announced_free],
+/// which invalidates it.
 ///
 /// Returns a zero on success, or a negative code on failure.
 ///

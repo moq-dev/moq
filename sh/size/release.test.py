@@ -12,6 +12,8 @@ def fixture(root, version):
         "go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.a",
         "go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.so",
         "go-lib-x86_64-pc-windows-msvc/moq_ffi.lib",
+        "default-lib-aarch64-linux-android/libmoq_ffi.so",
+        "dart-lib-x86_64-apple-ios/libmoq_ffi.dylib",
         f"libmoq-aarch64-unknown-linux-gnu/moq-{version}-aarch64-unknown-linux-gnu.tar.gz",
         f"moq-c-generated-x86_64-pc-windows-msvc/moq-c-{version}-x86_64-pc-windows-msvc.zip",
         f"moq-cli-x86_64-unknown-linux-gnu/moq-cli-v{version}-x86_64-unknown-linux-gnu.tar.gz",
@@ -40,6 +42,8 @@ class Release(unittest.TestCase):
             self.assertEqual(
                 sorted(sizes(a)),
                 [
+                    "release/dart-lib-x86_64-apple-ios/libmoq_ffi.dylib.deflated",
+                    "release/default-lib-aarch64-linux-android/libmoq_ffi.so.deflated",
                     "release/go-lib-x86_64-pc-windows-msvc/moq_ffi.lib",
                     "release/go-lib-x86_64-unknown-linux-gnu/libmoq_ffi.a",
                     "release/kotlin-package/moq-ffi-android.aar",
@@ -62,7 +66,9 @@ class Release(unittest.TestCase):
             extra = Path(shared) / "default-lib-aarch64-apple-ios/libmoq_ffi.a"
             extra.parent.mkdir()
             extra.write_bytes(b"already counted in the Swift package")
-            self.assertEqual(sizes(old), sizes(shared))
+            # Sharing adds the libraries' deflated sizes and keeps every existing key.
+            self.assertEqual(sizes(old), {k: v for k, v in sizes(shared).items() if k in sizes(old)})
+            self.assertIn("release/default-lib-x86_64-unknown-linux-gnu/libmoq_ffi.so.deflated", sizes(shared))
 
     def test_duplicate_and_missing_artifacts_refused(self):
         with tempfile.TemporaryDirectory() as root:

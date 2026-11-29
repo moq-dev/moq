@@ -478,7 +478,7 @@ mod tests {
 		let mut stream = moq_mux::catalog::Consumer::<()>::new(&consumer, moq_mux::catalog::CatalogFormat::Hang)
 			.await
 			.unwrap();
-		let snapshot = stream.next().await.unwrap().expect("a catalog before any frame");
+		let snapshot = stream.next().await.unwrap().expect("a catalog before any frame").value;
 
 		let (_, rendition) = snapshot
 			.video

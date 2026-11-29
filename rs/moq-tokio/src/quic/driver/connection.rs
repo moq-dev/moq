@@ -575,7 +575,7 @@ impl Connection {
 
 	/// See [`moq_quic::connection::Connection::set_keep_alive`]
 	pub fn set_keep_alive(&self, keep_alive: moq_quic::KeepAlive) -> Result<(), moq_quic::KeepAliveError> {
-		self.0.state.lock().inner.set_keep_alive(keep_alive)
+		self.0.state.lock().inner.set_keep_alive(Instant::now(), keep_alive)
 	}
 
 	/// See [`moq_quic::connection::Connection::poll_stale`]

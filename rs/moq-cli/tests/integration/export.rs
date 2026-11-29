@@ -90,7 +90,7 @@ struct Relay {
 /// carries identities, for a client that opts in with `--connect-version`. Its generated
 /// certificate is trusted blindly, since nothing but loopback reaches it.
 async fn relay() -> Relay {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let mut config = moq_relay::Config::default();
 	config.drain_timeout = Some(Duration::ZERO.into());
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -874,7 +874,7 @@ fn redundant_import(relay: &Relay, feed: &tokio::sync::mpsc::UnboundedSender<Chi
 		LITE_07,
 		"--quic-idle-timeout",
 		"2s",
-		"--quic-keep-alive",
+		"--quic-ping-interval",
 		"500ms",
 	];
 	let mut child = moq(relay, &global)
@@ -1086,8 +1086,8 @@ async fn next_identity(announced: &mut moq_net::origin::Routes) -> moq_net::Iden
 #[ignore = "real-time process test: just rs cli-export"]
 async fn a_passthrough_export_ends_with_its_redundant_importer() {
 	let relay = relay().await;
-	let demo = moq_net::Pattern::literal("demo").unwrap();
-	let mut announced = relay.origin.filter(&demo).unwrap().routes();
+	let demo = moq_net::Prefixes::from(moq_net::Prefix::try_from("demo").unwrap());
+	let mut announced = relay.origin.scope("", &demo).unwrap().routes();
 	let (feed, feeding) = redundant_feed();
 	let mut first = redundant_import(&relay, &feed, &["--passthrough"]);
 	let incumbent = next_identity(&mut announced).await;

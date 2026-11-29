@@ -50,7 +50,7 @@ async fn main() -> anyhow::Result<()> {
 	let mut catalogs = moq_mux::catalog::Consumer::<()>::new(&broadcast, CatalogFormat::Hang).await?;
 	// A lazy publisher (the browser) may add audio in a later catalog update.
 	let renditions: Vec<_> = loop {
-		let catalog = catalogs.next().await?.context("catalog ended without audio")?;
+		let catalog = catalogs.next().await?.context("catalog ended without audio")?.value;
 		let renditions: Vec<_> = catalog
 			.audio
 			.enabled()

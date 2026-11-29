@@ -46,6 +46,8 @@ pub(crate) fn answer_elsewhere() {
 	demand::answered();
 }
 
+mod admits;
+pub(super) use admits::{Admits, Front};
 mod fill;
 mod held;
 mod hole;
@@ -6697,6 +6699,47 @@ impl Producer {
 		Ok(())
 	}
 
+	/// End the track as dropping its last producer does, except it is never asked for again: a
+	/// track nobody wants closes cleanly at its live edge, and one a reader still wants aborts
+	/// with [`Error::Dropped`]. A track whose end was declared ([`finish_at`](Self::finish_at))
+	/// is sealed at that end instead of aborted, so its readers end cleanly.
+	///
+	/// For a producer whose content the track's next producer could not continue, such as a log
+	/// riding one group, where dropping would hand a reader still wanting the track to that next
+	/// producer. Decided under the lock a reader joins the track under, so one joining after
+	/// [`Demand`] reported the track idle reads `Dropped` rather than the clean close. Ends the
+	/// track for every clone and [`Requests`], like [`abort`](Self::abort).
+	pub fn abandon(self) {
+		// Unlisted first, so the track leaves the listing before its name is free again. It
+		// finished if its producer declared its end.
+		let finished = self.state.read().outcome.end().is_some();
+		self.alive.unlist(finished);
+		// Publishing ends either way, and a closed track can't release it later.
+		if let Ok(mut state) = self.state.write() {
+			state.release_ingress();
+		}
+		match self.state.write_unwanted() {
+			kio::Unwanted::Idle(state) => Alive::close_unwanted(state),
+			kio::Unwanted::Wanted => {
+				let Ok(mut state) = self.modify() else { return };
+				match std::mem::take(&mut state.outcome) {
+					// As at a drop: groups still missing below the declared end can no longer
+					// arrive, so a reader waiting on one ends cleanly instead of with `Dropped`.
+					Outcome::Ending(end) => {
+						state.outcome = Outcome::Sealed(end);
+						state.close_cache();
+						state.close();
+					}
+					outcome => {
+						state.outcome = outcome;
+						commit_abort(state, Error::Dropped, None).abort();
+					}
+				}
+			}
+			kio::Unwanted::Closed => {}
+		}
+	}
+
 	/// Abort an unwanted track, returning the producer unchanged if consumers remain.
 	///
 	/// For a session that keeps serving a reader that joined since the track went idle on the
@@ -6850,7 +6893,7 @@ impl Producer {
 			name: self.name.clone(),
 			broadcast,
 			info,
-			inner: Inner::Plain(Cursor::new(self.state.consume(), subscription)),
+			inner: Inner::Plain(Cursor::new(self.state.consume(), subscription, None)),
 			// A producer-side (in-process) subscribe is not egress: stay untagged.
 			stats: stats::Scope::default(),
 			_stats_sub: stats::Subscription::default(),
@@ -8197,6 +8240,7 @@ impl Consumer {
 			state,
 			subscription,
 			stats: self.stats.clone(),
+			admits: None,
 		})
 	}
 
@@ -8384,7 +8428,8 @@ impl Consumer {
 
 	/// Poll for group `key` falling a full `budget`, clamped to this track's max age,
 	/// behind its live edge, as a reader would judge it, whether the track holds it or not;
-	/// see `TrackState::drifted`. Parks in this track's expiry index, so only a change that
+	/// see `TrackState::drifted`, resolving to the budget the verdict is named by (see
+	/// `TrackState::stale_name`). Parks in this track's expiry index, so only a change that
 	/// can make the group stale, or land it here, wakes it. Pending for good once the track closes.
 	///
 	/// Judged within `within`, a reader's groups and its exclusive cap (see
@@ -8397,17 +8442,17 @@ impl Consumer {
 		within: Option<(Option<Cover>, Option<u64>)>,
 		live: &Arc<Live>,
 		waiter: &kio::Waiter,
-	) -> Poll<()> {
+	) -> Poll<Duration> {
 		let servable = Servable::within(within, live);
 		self.with_state(|state| {
 			let Some(state) = state else {
 				return Poll::Pending;
 			};
 			let state = state.read();
-			let budget = clamp_max_delay(budget, state.max_age_bound());
+			let clamped = clamp_max_delay(budget, state.max_age_bound());
 			state.cache.wakes().watch_held(key, waiter);
-			match state.poll_drifted(key, &servable, budget, None, waiter) {
-				true => Poll::Ready(()),
+			match state.poll_drifted(key, &servable, clamped, None, waiter) {
+				true => Poll::Ready(state.stale_name(budget)),
 				false => Poll::Pending,
 			}
 		})
@@ -8960,6 +9005,14 @@ impl Consumer {
 	}
 }
 
+/// What a [`Subscribing`] counts in its track's [`Admits`] before it has a cursor.
+enum Placeholder {
+	/// A reader's, within its local bounds.
+	Reader(admits::Counted),
+	/// Demand held for readers yet to subscribe.
+	StandIn(#[expect(dead_code, reason = "held until it drops")] admits::StandIn),
+}
+
 /// The pollable state of a [`Consumer::subscribe`]; awaited via the
 /// [`kio::Pending`] wrapper, whose `DerefMut` exposes [`Self::update`].
 pub struct Subscribing {
@@ -8968,9 +9021,48 @@ pub struct Subscribing {
 	state: kio::Consumer<TrackState>,
 	subscription: Preferences,
 	stats: stats::Scope,
+	/// What this subscription counts before it has a cursor: see [`Self::reading`] and
+	/// [`Self::stand_in`]. Boxed: callers keep this in their own states.
+	admits: Option<Box<Placeholder>>,
 }
 
 impl Subscribing {
+	/// Count every group from `floor` below `cap` as admitted for a reader of `front` until
+	/// the subscriber's cursor counts what it reads, for a reader that resolves this later:
+	/// until then nothing knows which of them it will pick up, and one it would must not read
+	/// on past its start. Called again as those local bounds move.
+	pub(super) fn reading(&mut self, front: Front, floor: u64, cap: Option<u64>) {
+		let admitted = Admitted {
+			groups: None,
+			floor,
+			cap,
+		};
+		match self.admits.as_deref_mut() {
+			Some(Placeholder::Reader(counted)) => counted.set(admitted),
+			_ => {
+				let cache = self.state.read().cache.clone();
+				let counted = admits::Counted::new(cache, admitted, Some(front));
+				self.admits = Some(Box::new(Placeholder::Reader(counted)));
+			}
+		}
+	}
+
+	/// Stand in for `front`'s readers, whose demand this subscription holds, admitting every
+	/// group while none of them counts on the track: their own reading starts later, and a
+	/// group that lands first is still theirs.
+	pub(super) fn stand_in(&mut self, front: Front) {
+		let cache = self.state.read().cache.clone();
+		self.admits = Some(Box::new(Placeholder::StandIn(admits::StandIn::new(cache, front))));
+	}
+
+	/// The relay front whose reader this subscription counts for, if one's.
+	fn front(&self) -> Option<Front> {
+		match self.admits.as_deref()? {
+			Placeholder::Reader(counted) => counted.front(),
+			Placeholder::StandIn(_) => None,
+		}
+	}
+
 	/// Lend `head` to group `key` of the subscribed copy; see [`Consumer::lend_head`].
 	pub(super) fn lend_head(&self, key: u64, head: Arc<group::Head>) {
 		let copies = self.state.read().lend(key, &head);
@@ -9015,7 +9107,7 @@ impl Subscribing {
 					record: Record::default(),
 				},
 			),
-			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone())),
+			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone(), self.front())),
 		};
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
@@ -9865,7 +9957,7 @@ struct Edge {
 /// What a cursor's arrival walk reads: its window from the floor, below the cap. Holds a
 /// snapshot of the window's cover, so taking it again after the window moves diffs the two
 /// snapshots and costs what moved, not every run of the window.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Admitted {
 	/// The window's groups, `None` while a live join waits and every group is in it.
 	groups: Option<Cover>,
@@ -10399,6 +10491,9 @@ struct Cursor {
 	/// The track's cache account, handed to each group's [`GroupExpiry`] without locking
 	/// `state` per delivery.
 	cache: Arc<cache::Track>,
+	/// What this cursor admits, counted in its track's [`Admits`], so ingest stops pacing a
+	/// group no cursor will pick up.
+	counted: admits::Counted,
 
 	subscription: Preferences,
 	/// How far `recv_group` took in the track's arrivals, which it owes until handed out.
@@ -11026,7 +11121,8 @@ struct Filter {
 }
 
 impl Cursor {
-	fn new(state: kio::Consumer<TrackState>, subscription: Preferences) -> Self {
+	/// A cursor reading `state` by `subscription`, counted for a reader of `front` if one's.
+	fn new(state: kio::Consumer<TrackState>, subscription: Preferences, front: Option<Front>) -> Self {
 		// The ranges floor the cursor, raised for a live join by its lag, and the budget
 		// picks where above it to start, timed or not: delivery skips the cached groups it
 		// already judges stale, on whichever clock convicts them.
@@ -11065,9 +11161,15 @@ impl Cursor {
 			filter.resolved,
 			None,
 		);
+		let counted = admits::Counted::new(
+			cache.clone(),
+			Admitted::new(&filter.window, filter.window.floor().unwrap_or(0), None),
+			front,
+		);
 		let mut cursor = Self {
 			state,
 			cache,
+			counted,
 			subscription,
 			min_key: 0,
 			filter: Box::new(filter),
@@ -11175,11 +11277,25 @@ impl Cursor {
 			.collect()
 	}
 
-	/// Resolve [`Self::servable`] again once the window or cap moved, and publish it to the
-	/// groups already handed out. Costs the ranges, never the cache.
+	/// Count what this cursor admits in its track's [`Admits`]: its window from its floor,
+	/// below its cap, and in key order from where it reads next, since it passes what lies
+	/// below that.
+	fn count_admitted(&mut self) {
+		let floor = match self.key_order {
+			true => self.floor().max(self.next_key),
+			false => self.floor(),
+		};
+		self.counted
+			.set(Admitted::new(&self.filter.window, floor, self.end_key));
+	}
+
+	/// Resolve [`Self::servable`] again once the window, floor, or cap moved, and publish it
+	/// to the groups already handed out and what it admits to the track. Costs the ranges,
+	/// never the cache.
 	fn update_servable(&mut self) {
 		// A moved window or cap notifies nothing this cursor parked on.
 		idle::Idle::disarm(&mut self.idle);
+		self.count_admitted();
 		let runs = Servable::of(&self.filter.window, &self.live);
 		let budget = self.filter.window.budget();
 		let (revision, cap) = (self.filter.resolved, self.end_key);
@@ -13020,6 +13136,7 @@ impl Cursor {
 		}
 		idle::Idle::disarm(&mut self.idle);
 		self.next_key = floor;
+		self.count_admitted();
 		// A group delivered on another copy is not a stale skip on this one.
 		if !self.seek_pending.is_empty() {
 			self.seek_pending = self.seek_pending.split_off(&floor);
@@ -13222,6 +13339,7 @@ impl Cursor {
 
 	fn advance_key(&mut self, group: group::Consumer) -> group::Consumer {
 		self.next_key = group.start + 1;
+		self.count_admitted();
 		// The reader holds the group itself now, as on the arrival path.
 		if let Some(misses) = &mut self.misses {
 			misses.take_filled(group.start);
@@ -13595,7 +13713,10 @@ impl Subscriber {
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				// A front's copy learns it is read in key order only from the read.
-				cursor.key_order |= ordered;
+				if ordered && !cursor.key_order {
+					cursor.key_order = true;
+					cursor.count_admitted();
+				}
 				let walk = idle::Walk::new(ordered);
 				if cursor.parked(walk, waiter) {
 					return Poll::Pending;
@@ -14145,6 +14266,7 @@ impl Subscriber {
 		if let Inner::Plain(cursor) = &mut self.inner {
 			cursor.withdrawn = Some(RangeSet::new());
 			cursor.key_order = true;
+			cursor.count_admitted();
 		}
 		Ordered {
 			inner: self,
@@ -25103,6 +25225,27 @@ mod test {
 
 		// A group never produced below a later one is given up, and the end is clean.
 		assert_eq!(items(&mut ordered), ["group 0", "gap 1..2 (not found)", "group 2"]);
+	}
+
+	/// Abandoning a track a reader wants keeps the end it declared, as a drop does, even while
+	/// a clone survives: the reader ends cleanly short of it rather than with `Dropped`.
+	#[test]
+	#[cfg(feature = "async")]
+	fn an_abandon_keeps_a_declared_end() {
+		let mut producer = track_producer("test", Info::timed());
+		producer
+			.create_group(group::Info { start: 0 })
+			.unwrap()
+			.finish()
+			.unwrap();
+		producer.finish_at(Position::group(3)).unwrap();
+
+		let mut ordered = producer.subscribe(replay()).ordered();
+		let kept = producer.clone();
+		producer.abandon();
+
+		assert_eq!(items(&mut ordered), ["group 0"]);
+		assert!(kept.is_closed());
 	}
 
 	/// A finished track ends both readers with nothing left in range, whether the range

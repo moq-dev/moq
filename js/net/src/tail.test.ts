@@ -6,7 +6,7 @@ import { accept, connect } from "./connection/index.ts";
 import { defined } from "./defined.test-util.ts";
 import * as Ietf from "./ietf/index.ts";
 import { NO_MAX_DELAY } from "./internal.ts";
-import { GRACE as TAIL_GRACE_MS } from "./ledger.ts";
+import { MAX_RUNS, GRACE as TAIL_GRACE_MS } from "./ledger.ts";
 import * as Lite from "./lite/index.ts";
 import { createMockTransportPair, manual, textFrame } from "./mock.ts";
 import { Producer as OriginProducer } from "./origin.ts";
@@ -407,4 +407,30 @@ describe("Tail", () => {
 		stream.done();
 		expect(t.reading).toBe(false);
 	});
+});
+
+// A lite-07 recovery's drain waits for what lies above the runs its proven tail forgot, which may
+// still land, and only then refuses the part below. Mirrors the Rust
+// `a_recovery_that_lost_proof_waits_for_the_groups_above_it`.
+test("a proven tail that lost proof still drains what lies above what it forgot", async () => {
+	const t = new Tail({ grace: () => undefined, proven: true });
+	// Group 2 lands, then enough disjoint runs from 6 on that the tail forgets 2.
+	t.account(2n, 3n);
+	for (let i = 0n; i < BigInt(MAX_RUNS); i++) t.account(6n + i * 2n, 7n + i * 2n);
+	expect(t.lost([{ start: 2n, end: 6n }])).toBe(true);
+
+	let drained = false;
+	const draining = t
+		.drain(() => t.answered(2n, 6n), new Once<unknown>())
+		.then(() => {
+			drained = true;
+		});
+	await Promise.resolve();
+	expect(drained).toBe(false);
+
+	// 3..6 lands, joining the run from 6.
+	t.account(3n, 6n);
+	await draining;
+	expect(t.lost([{ start: 2n, end: 6n }])).toBe(true);
+	expect(t.accounted(2n, 6n)).toEqual([{ start: 3n, end: 6n }]);
 });

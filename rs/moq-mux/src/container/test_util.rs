@@ -45,7 +45,7 @@ impl Live {
 		} else {
 			crate::container::Kind::Audio
 		};
-		let format = crate::catalog::hang::Container::Legacy(kind);
+		let format = crate::catalog::hang::Container::legacy(kind);
 		Self {
 			track: crate::container::Producer::new(track, format),
 			catalog,
@@ -69,7 +69,7 @@ impl Live {
 		insert(&mut self.catalog, track.name().to_string());
 		crate::container::Producer::new(
 			track,
-			crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
 		)
 	}
 
@@ -192,7 +192,7 @@ impl Moving {
 		let track = |broadcast: &mut moq_net::broadcast::Producer, name: &str| {
 			let info = hang::container::track_info(hang::catalog::PRIORITY.video);
 			let track = broadcast.create_track(name, info).unwrap();
-			let wire = crate::catalog::hang::Container::Legacy(crate::container::Kind::Video);
+			let wire = crate::catalog::hang::Container::legacy(crate::container::Kind::Video);
 			crate::container::Producer::new(track, wire)
 		};
 		let mut moving = Self {

@@ -22,7 +22,7 @@ impl Drop for Relay {
 }
 
 async fn relay() -> Relay {
-	moq_tokio::crypto::install_default().unwrap();
+	moq_tokio::crypto::install_default();
 	let mut config = moq_relay::Config::default();
 	config.drain_timeout = Some(Duration::ZERO.into());
 	config.listen.bind = Some("127.0.0.1:0".parse().unwrap());
@@ -153,8 +153,8 @@ async fn replacement(version: &str) {
 	let viewer_origin = moq_tokio::origin::spawn();
 	let viewer = viewer_origin.consume();
 	let watch = |path| {
-		let path = moq_net::Pattern::literal(path).unwrap();
-		viewer.filter(&path).unwrap().routes()
+		let prefix = moq_net::Prefixes::from(moq_net::Prefix::try_from(path).unwrap());
+		viewer.scope("", &prefix).unwrap().routes()
 	};
 	let mut catalog_follow = watch("live/catalog.hang");
 	let mut media_follow = watch("live/media");
@@ -183,7 +183,7 @@ async fn replacement(version: &str) {
 	let held = viewer.request("live/catalog.hang", None).await.unwrap();
 	let old = moq_mux::Source::new(viewer.clone(), held);
 	let mut catalog = old.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang).await.unwrap();
-	let snapshot = catalog.next().await.unwrap().unwrap();
+	let snapshot = catalog.next().await.unwrap().unwrap().value;
 	let reference = &snapshot.audio.renditions["audio"];
 	let pinned = old.resolve(reference.broadcast.as_ref()).await.unwrap();
 	let cold = pinned.track("audio").unwrap();
@@ -233,7 +233,7 @@ async fn replacement(version: &str) {
 			first.catalog.next_timestamp(),
 		)
 		.unwrap();
-	let later = catalog.next().await.unwrap().unwrap();
+	let later = catalog.next().await.unwrap().unwrap().value;
 	assert_eq!(later.audio.renditions["audio"].bitrate, Some(64_000));
 	assert!(
 		old.resolve(reference.broadcast.as_ref())
@@ -273,7 +273,7 @@ async fn replacement(version: &str) {
 		.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let snapshot = fresh_catalog.next().await.unwrap().unwrap();
+	let snapshot = fresh_catalog.next().await.unwrap().unwrap().value;
 	let reference = &snapshot.audio.renditions["audio"];
 	let new = fresh.resolve(reference.broadcast.as_ref()).await.unwrap();
 	if version == LITE_07 {
@@ -433,7 +433,7 @@ async fn a_player_reads_through_a_claim_on_its_first_request() {
 		.catalog::<()>(moq_mux::catalog::CatalogFormat::Hang)
 		.await
 		.unwrap();
-	let snapshot = catalog.next().await.unwrap().unwrap();
+	let snapshot = catalog.next().await.unwrap().unwrap().value;
 	let reference = &snapshot.audio.renditions["audio"];
 	let pinned = source.resolve(reference.broadcast.as_ref()).await.unwrap();
 	assert_eq!(

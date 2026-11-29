@@ -27,10 +27,13 @@ pub(crate) enum Timer {
 	Stale = 9,
 	/// When a [`KeepAlive`](super::KeepAlive) closes on the unheard peer
 	Silent = 10,
+	/// When the send rate cap allows the keep-alive probe it held back, apart from
+	/// [`Self::Pacing`], which a later send in the same transmit would move
+	KeepAliveProbe = 11,
 }
 
 impl Timer {
-	pub(crate) const VALUES: [Self; 11] = [
+	pub(crate) const VALUES: [Self; 12] = [
 		Self::Idle,
 		Self::LossDetection,
 		Self::Close,
@@ -42,6 +45,7 @@ impl Timer {
 		Self::MaxAckDelay,
 		Self::Stale,
 		Self::Silent,
+		Self::KeepAliveProbe,
 	];
 }
 

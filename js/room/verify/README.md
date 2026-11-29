@@ -13,6 +13,13 @@ until the reconnect announces him again.
 Every participant also leaves your screen while your connection is down and
 comes back once it reconnects.
 
+## Coverage
+
+| Code | Model |
+| --- | --- |
+| `js/room/src/local.ts` `Local.enabled`, `Local.#screenLive`, `Local.#screenPublished` | `Join`, `Leave`, `Share`, `StopSharing` and the derived `Yours` |
+| `js/room/src/room.ts` `Room.#run`, `Room.#add`, `Room.#remove` | `SeeStart`, `SeeEnd` |
+
 ## Run
 
 ```sh
