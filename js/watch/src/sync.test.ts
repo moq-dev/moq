@@ -1244,6 +1244,30 @@ describe("group", () => {
 		for (const sync of [a.sync, c, group]) sync.close();
 	});
 
+	it("takes back a member dropped under a fixed delay near the cap once its stream recovers", async () => {
+		for (const [delay, target] of [
+			[Duration.millis(9500), 20],
+			["auto", 9500],
+		] as [Delay, number][]) {
+			const group = new Sync({ delay, cap: Duration.secs(10) });
+			const a = member(group, 1000, target);
+			const b = member(group, 1000, target);
+			await flush();
+			a.video.received(Duration.millis(1000), at(5000));
+			b.video.received(Duration.millis(1000), at(7000));
+			await flush();
+			expect(b.sync.out.outOfSync.peek()).toBe(true);
+
+			// B's publisher restarts, and its frames come back as fast as A's.
+			b.video.reset();
+			b.video.received(Duration.millis(3000), at(7000));
+			await flush();
+			expect(b.sync.out.outOfSync.peek()).toBe(false);
+
+			for (const sync of [a.sync, b.sync, group]) sync.close();
+		}
+	});
+
 	it("keeps the member that joined first when two can't play together", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		// A joins first, though its clock reads 2s behind B's.
