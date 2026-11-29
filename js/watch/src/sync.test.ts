@@ -791,6 +791,30 @@ describe("group", () => {
 		for (const { sync } of [a, b, c, { sync: group }]) sync.close();
 	});
 
+	it("takes back a member whose clock ran ahead past the cap once its clock is right", async () => {
+		const group = new Sync({ cap: Duration.millis(500) });
+		const a = member(group, 1000);
+		// C's clock reads 2s ahead, so its frames seem to arrive 2s before they were captured.
+		const wall = new Signal(zero(3000));
+		const c = new Sync({ sync: group, clock: wall });
+		const video = c.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		video.received(Duration.millis(1000), at(5000));
+		await flush();
+		// Holding C 2s more is past the cap: it plays alone at its own pace rather than wait.
+		expect(c.out.outOfSync.peek()).toBe(true);
+		expect(c.out.delay.peek()).toEqual(Duration.millis(20));
+
+		// C's publisher fixes its clock: it rejoins.
+		wall.set(zero(1000));
+		await flush();
+		expect(c.out.outOfSync.peek()).toBe(false);
+		expect(c.out.delay.peek()).toEqual(Duration.millis(20));
+
+		for (const sync of [a.sync, c, group]) sync.close();
+	});
+
 	it("plays a member without a catalog clock alone", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);
