@@ -31,4 +31,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Subscription trace validation](/quest/m4/subscribe-trace-validation.md) - checks the same model against recorded runs rather than proving it
+- [Prove moq-net subscribe, dedup, and session invariants with kio::model and retire Subscribe TLA+ specs](/quest/m4/formal-invariants/moq-net-subscribe-machine.md) - exhaustively checks the same subscription accounting invariants via `kio::model` on the Rust code (superseding deleted `subscribe-trace-validation.md` on 2026-11-28)
