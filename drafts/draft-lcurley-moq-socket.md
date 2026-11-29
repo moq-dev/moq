@@ -133,7 +133,7 @@ A pure client therefore never advertises a server namespace, and a pure server n
 Both halves of a session use the exact same unlisted track name, once in the dialer's client namespace and once under the acceptor's incarnation:
 
 ~~~
-<protocol>/<dialer>/<acceptor>/<session>
+<protocol>/<dialer>/<acceptor>/<incarnation>/<session>
 ~~~
 
 `<protocol>`:
@@ -142,6 +142,9 @@ Both halves of a session use the exact same unlisted track name, once in the dia
 
 `<dialer>` and `<acceptor>`:
 : The Endpoint IDs of the initiating client and the listening server.
+
+`<incarnation>`:
+: The acceptor incarnation the dial targets.
 
 `<session>`:
 : `<timestamp>-<random>`, where `<timestamp>` is the dialer's wall-clock time in whole seconds since the Unix epoch (lowercase hexadecimal) and `<random>` is 128 bits of cryptographically random entropy (32 lowercase hexadecimal characters).
@@ -168,9 +171,9 @@ Dialer A (.client/A)                            Acceptor B (.server/B/I)
   |<========== independent MoQ tracks ==========>|
 ~~~
 
-1. **Dial:** Dialer `A` waits until `B` advertises an incarnation `I` under its server namespace (the most recently advertised, if several), mints `<session>`, starts serving `T = <protocol>/<A>/<B>/<session>` in its client namespace, and sends `SUBSCRIBE` for `T` to `<prefix>/.server/<B>/<I>`.
+1. **Dial:** Dialer `A` waits until `B` advertises an incarnation `I` under its server namespace (the most recently advertised, if several), mints `<session>`, starts serving `T = <protocol>/<A>/<B>/<I>/<session>` in its client namespace, and sends `SUBSCRIBE` for `T` to `<prefix>/.server/<B>/<I>`.
 2. **Validate:** Acceptor `B` receives the incoming `SUBSCRIBE` on its current incarnation and checks:
-   - The track name parses into four valid segments with `<acceptor> == B` and `<dialer> != B`. Otherwise `B` rejects with `NOT_FOUND`.
+   - The track name parses into five valid segments with `<acceptor> == B`, `<incarnation>` naming `B`'s current incarnation, and `<dialer> != B`. Otherwise `B` rejects with `NOT_FOUND`.
    - `<protocol>` is recognized and matches what the listener expects. Otherwise `B` rejects with `UNSUPPORTED` or a protocol-mismatch application error code.
    - `T` passes admission ([Replay Protection](#replay)). Otherwise `B` rejects with a non-retryable application error code.
 3. **Callback:** To accept, `B` sends `SUBSCRIBE` to `A`'s client namespace for the same track name `T`.
@@ -208,12 +211,12 @@ An acceptor MUST accept each session at most once, using bounded memory:
    The floor ensures that stepping the acceptor's wall clock backward cannot make a forgotten session appear fresh again.
 4. **Capacity:** An acceptor MUST cap the accepted set and reject new dials while it is full, rather than evicting an entry that is still within `DIAL_AGE`.
 5. **Incarnation:** The accepted set and floor belong to one incarnation.
-   An acceptor that starts without them advertises a new incarnation and never serves the old one again, so a dial retried toward a previous incarnation is unroutable rather than accepted twice.
+   An acceptor that starts without them advertises a new incarnation and never serves the old one again, so a dial retried toward a previous incarnation is unroutable, and one that reaches the new incarnation names the old one and is rejected, rather than accepted twice.
 
 Every rejection uses a non-retryable application error code.
 State is therefore bounded by the cap, never by the lifetime number of sessions or by the acceptor's clock.
 
-Naming both `<dialer>` and `<acceptor>` in the track name independently prevents cross-acceptor replay: if `B` attempts to replay `A`'s dial to a third endpoint `C`, `C` rejects `<acceptor> != C`, and `A` never served `<protocol>/<A>/<C>/<session>`.
+Naming both `<dialer>` and `<acceptor>` in the track name independently prevents cross-acceptor replay: if `B` attempts to replay `A`'s dial to a third endpoint `C`, `C` rejects `<acceptor> != C`, and `A` never served a track naming `C`.
 
 
 # TCP over MoQ (`stream`) {#tcp}
@@ -225,18 +228,22 @@ A reliable, ordered byte stream with TCP semantics {{RFC9293}} maps onto a sessi
 - **Subscription:** Both sides subscribe reliably from the start of the track, and publish and subscribe without age-based expiration, so late Groups are waited for rather than skipped.
 - **Groups:** Each half carries one long-lived Group for the life of the connection, or rolling Groups ([Traversing Uncooperative Relays](#uncooperative)).
   The initial Group ID SHOULD be chosen randomly (for example a uniform 32-bit integer), and each later Group takes the next consecutive Group ID.
-  Readers read Groups in ascending Group ID order whatever order they arrive in, each through its end before the next.
-- **Frames:** Each write produces one Frame.
+  Readers read Groups in ascending Group ID order whatever order they arrive in, each through its end marker before the next.
+- **Frames:** Each non-empty write produces one Frame.
   Writes larger than a bounded maximum frame size `MAX_FRAME` (64 KiB is a practical default matching typical socket copy buffers) MUST be split into multiple frames to limit per-frame serialization latency and relay cache slot granularity.
   Readers SHOULD return bytes as chunks of a frame arrive rather than buffering an entire frame.
 
 ## Half-Close (FIN) and Reset (RST)
 
+Group end marker:
+: A writer ends every Group with an empty Frame, its end marker, and writes no other empty Frame.
+  The marker survives every hop, whereas a Group stream's own end does not distinguish a whole Group from a relay's partial copy in every version.
+  A Group that ends without its marker, and a Group ID skipped or dropped before the Track's end, are a connection reset.
+
 Clean half-close (FIN):
-: To shut down its write half, an endpoint ends its current Group with the version's explicit end (`END_OF_GROUP` in {{moqt}}, `GROUP_END` in moq-lite versions that have it, or `FIN` in moq-lite-06) and then finishes the Track cleanly.
-  The peer reports EOF only once the Track has ended cleanly and it has read every Group from the initial Group up to the Track's end through that explicit end; the end of a Group alone is never EOF.
+: To shut down its write half, an endpoint writes its current Group's end marker, ends the Group, and finishes the Track cleanly.
+  The peer reports EOF only once the Track has ended cleanly and it has read every Group from the initial Group up to the Track's end through its end marker; the end of a Group alone is never EOF.
   The reverse half remains open.
-  A Group that ends without its explicit end, such as when a relay drops a partial copy, and a Group ID skipped or dropped before the Track's end are a connection reset.
 
 Abrupt reset (RST):
 : To reset the stream, an endpoint aborts its write Track with a non-retryable application error code (for example `0` for an unspecified reset).
@@ -255,7 +262,7 @@ If a relay reads an upstream Group stream at full speed into a large memory buff
 
 End-to-end backpressure emerges without wire changes when every relay along the path **paces** upstream reads against its fastest active reader:
 
-- Each hop stops reading from its upstream Group stream once buffered bytes ahead of the fastest reader reach a pacing window (bounded by the transport's stream receive window).
+- Each hop stops reading from a Track's upstream Group streams once the Track's buffered bytes ahead of the fastest reader, summed across all its Groups, reach one pacing window (bounded by the transport's stream receive window).
 - For a 1-to-1 socket track there is only one reader, so "fastest reader" is that reader.
 - Backpressure therefore propagates hop by hop back to the sender, which pauses writes until the peer drains its stream.
 
@@ -275,7 +282,7 @@ To keep 1-to-1 flows lightweight without hurting media mid-group joins:
 ## Traversing Uncooperative Relays {#uncooperative}
 
 A generic relay may enforce a hard per-group size cap, aborting a multi-gigabyte single group with `GROUP_TOO_LARGE`.
-Rolling Groups meet such caps: instead of one Group for the entire connection, the writer ends the current Group with its explicit end and opens the next consecutive Group ID after every N bytes (for example 1 MiB).
+Rolling Groups meet such caps: instead of one Group for the entire connection, the writer ends the current Group with its end marker and opens the next consecutive Group ID after every N bytes (for example 1 MiB).
 Relays that only evict whole Groups can then also reclaim finished segments.
 
 Rolling Groups do not make a relay retain unread data: one that reads ahead of its reader can still evict or expire an unread Group even when every Group fits the cap.
