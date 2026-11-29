@@ -87,7 +87,8 @@ public final class Fill: Sendable {
     }
 
     /// Insert group `start` and return a producer for it. The first group starts at
-    /// `start`'s frame, so its frames keep their indices.
+    /// `start`'s frame, so its frames keep their indices. On a timed track, frame 0 must be
+    /// stamped at `start`, the group's name, or its write fails.
     public func accept(start: UInt64) throws -> GroupProducer {
         GroupProducer(try ffi.accept(start: start))
     }

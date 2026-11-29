@@ -179,8 +179,11 @@ void group_finish_at()
 {
 	auto broadcast = ok(moq::BroadcastProducer::init(), "finish_at broadcast");
 	auto track = ok(broadcast->publish_track("ends", std::nullopt), "publish ends track");
-	ok(ok(track->create_group(10), "create group 10")->finish_at(20), "finish group at 20");
-	CHECK(!ok(track->create_group(30), "create group 30")->finish_at(25));
+	auto at = [](uint64_t key) {
+		return moq::Frame{bytes(""), moq::Timestamp{key, std::nullopt}};
+	};
+	ok(ok(track->create_group(at(10)), "create group 10")->finish_at(20), "finish group at 20");
+	CHECK(!ok(track->create_group(at(30)), "create group 30")->finish_at(25));
 	ok(track->finish(), "finish ends track");
 	ok(broadcast->close(), "close finish_at broadcast");
 }

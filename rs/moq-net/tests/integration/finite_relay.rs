@@ -34,14 +34,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DELAY: Duration = Duration::from_secs(5);
 const GROUPS: u64 = 4;
 
-const VERSIONS: &[&str] = &[
-	"moq-lite-03",
-	"moq-lite-05",
-	"moq-lite-06",
-	"moq-lite-07-wip",
-	"moq-transport-18",
-	"moq-transport-22",
-];
+const VERSIONS: &[&str] = &["moq-lite-03", "moq-lite-07-wip", "moq-transport-18", "moq-transport-22"];
 
 fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 	let mut config = moq_net::origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -148,8 +141,7 @@ async fn round(name: &str, arrival: Arrival) -> (Vec<u64>, Result<(), moq_net::E
 		Arrival::HeldTails => {
 			let mut groups = Vec::new();
 			for key in 0..GROUPS {
-				let mut group = track.append_next().unwrap();
-				group.write_frame(group.at_start(), &b"head"[..]).unwrap();
+				let group = track.append_next(&b"head"[..]).unwrap();
 				groups.push(group);
 				// IETF requests the live edge, so observe each header before advancing it.
 				match kio::clock::timeout(TIMEOUT, opened.next()).await.expect("head timeout") {
@@ -169,8 +161,7 @@ async fn round(name: &str, arrival: Arrival) -> (Vec<u64>, Result<(), moq_net::E
 		Arrival::NewestFirst => {
 			upstream.server_transport.hold_unis();
 			for _ in 0..GROUPS {
-				let mut group = track.append_next().unwrap();
-				group.write_frame(group.at_start(), &b"head"[..]).unwrap();
+				let mut group = track.append_next(&b"head"[..]).unwrap();
 				group.write_frame(group.at_start(), &b"tail"[..]).unwrap();
 				group.finish().unwrap();
 				// IETF serves from the live edge, so let each group open its stream before

@@ -1247,7 +1247,7 @@ mod tests {
 		);
 		let requests = producer.requests();
 		for key in 0..6 {
-			let mut group = producer.create_group(group::Info { start: key }).unwrap();
+			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
 			group
 				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
 				.unwrap();
@@ -1294,7 +1294,7 @@ mod tests {
 		for key in 0..3 {
 			let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
 			group
-				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
+				.write_frame(crate::Timestamp::from_millis(key).unwrap(), b"x".as_slice())
 				.unwrap();
 			group.finish().unwrap();
 		}

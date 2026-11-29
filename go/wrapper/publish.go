@@ -202,20 +202,22 @@ func (t *TrackProducer) Requests() (*TrackRequests, error) {
 	return &TrackRequests{inner: inner}, nil
 }
 
-// AppendGroup starts the next group at start, converted to the track's timescale
-// (on a scale-less track, Unscaled at the group's key); write frames into it, then
-// Finish. A start at or before a group the track holds is refused.
-func (t *TrackProducer) AppendGroup(start Timestamp) (*GroupProducer, error) {
-	inner, err := t.inner.AppendGroup(start)
+// AppendGroup starts the next group with frame as its first frame, starting at the
+// frame's timestamp converted to the track's timescale (on a scale-less track, Unscaled
+// at the group's key); write more frames into it, then Finish. A start at or before a
+// group the track holds is refused.
+func (t *TrackProducer) AppendGroup(frame Frame) (*GroupProducer, error) {
+	inner, err := t.inner.AppendGroup(frame)
 	if err != nil {
 		return nil, err
 	}
 	return &GroupProducer{inner: inner}, nil
 }
 
-// CreateGroup creates a group with an explicit start.
-func (t *TrackProducer) CreateGroup(start uint64) (*GroupProducer, error) {
-	inner, err := t.inner.CreateGroup(start)
+// CreateGroup creates a group at an explicit start, its first frame's timestamp, for
+// sparse or replayed groups.
+func (t *TrackProducer) CreateGroup(frame Frame) (*GroupProducer, error) {
+	inner, err := t.inner.CreateGroup(frame)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +405,8 @@ func (f *Fill) WantedChanged(ctx context.Context) (*uint64, error) {
 }
 
 // Accept inserts group start and returns a producer for it. The first group
-// starts at Start's frame, so its frames keep their indices.
+// starts at Start's frame, so its frames keep their indices. On a timed track,
+// frame 0 must be stamped at start, the group's name, or its write fails.
 func (f *Fill) Accept(start uint64) (*GroupProducer, error) {
 	inner, err := f.inner.Accept(start)
 	if err != nil {

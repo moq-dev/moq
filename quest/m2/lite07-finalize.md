@@ -288,7 +288,7 @@ publishers switch to `cts` with [lite-08](/quest/m4/cts-encoders.md)
 
 Decided 2026-11-27 (maintainer, `/quest-plan` following the frame-0 design pass
 on [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)): ✅ the cut
-also waits for [keying groups by frame 0](/quest/m2/group-frame-timestamps.md),
+also waits for keying groups by frame 0,
 which creates published groups eagerly from frame 0, omits the first `FRAME`
 delta at `Frame Start = 0`, removes zigzag from lite-07, and drops `seek(start)`
 before 0.22 (rejected: folding it into #9794; dropping it).
@@ -302,7 +302,6 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-freeze `moq-lite-07` vs
 ## Required
 
 - [Drop sequence numbers from datagram tracks and key datagrams by timestamp](/quest/m2/datagram-drop-sequence.md) - removes `Sequence` from `lite-07` `Track Datagram`, collapses datagram producer write APIs across every language, and aligns `moq-transport` `OBJECT_DATAGRAM` with `moq-timestamp`
-- [Key groups by frame 0 and remove group timestamps from producer APIs](/quest/m2/group-frame-timestamps.md) - omits lite-07's first `FRAME` delta at `Frame Start = 0`, removes zigzag completely, and creates groups from frame 0 across every language before 0.22
 - [Route every lite-07 SUBSCRIBE through TrackRun](/quest/m2/lite07-single-subscribe-engine.md) - eliminates the `OneShotFetch` vs `TrackRun` `FIN` timing race and Rust/JS `Largest` divergence before lite-07 freezes
 - [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants.md) - extracts and proves strict lite-07 wire-affecting invariants (or fixes counterexamples) with `kio::model` and Verus before the wire freezes
 

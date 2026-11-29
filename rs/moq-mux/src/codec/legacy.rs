@@ -2,8 +2,7 @@
 //!
 //! These codecs share one model: every frame is whole and self-describing
 //! (framing header included), never decoded. [`decode`](Import::decode) marks only the first frame of
-//! each group a keyframe (the rest extend it); the caller bounds groups via [`cut`](Import::cut) /
-//! [`seek`](Import::seek). Verbatim is byte-exact for complete, well-formed frames;
+//! each group a keyframe (the rest extend it); the caller bounds groups via [`cut`](Import::cut). Verbatim is byte-exact for complete, well-formed frames;
 //! malformed or out-of-scope input is rejected, never mis-described. Each
 //! codec contributes only a header parser and a [`Descriptor`]; this module
 //! owns the track lifecycle.
@@ -192,18 +191,12 @@ impl Import {
 		Ok(())
 	}
 
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		self.track.seek(start)?;
-		Ok(())
-	}
-
 	/// Publish one whole frame, stamping `pts` or a wall clock when absent.
 	///
 	/// Legacy frames are self-describing and independently decodable, so the frame is marked a
 	/// keyframe only when it starts a group (see
 	/// [`Producer::needs_keyframe`](crate::container::Producer::needs_keyframe)); otherwise it extends
-	/// the current group. The caller bounds groups via [`cut`](Self::cut) / [`seek`](Self::seek).
+	/// the current group. The caller bounds groups via [`cut`](Self::cut).
 	pub fn decode<B: moq_net::IntoBytes>(&mut self, frame: B, pts: Option<Timestamp>) -> crate::Result<()> {
 		let timestamp = self.track.timestamp(pts)?;
 		// Only the first frame of each group is a keyframe, so the group spans until the caller cuts
