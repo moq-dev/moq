@@ -24,3 +24,8 @@ places such a span at 0, unfloored, so the reader likely waits on keys `0..21` t
 never owes. Find where the wait comes from and fix it at the root, matching the doc or changing
 the doc if the wait is the right answer for a producer that may still create lower groups, then
 mirror it in JS (`js/net/src/window.ts`) and add the no-handler case to the integration tests.
+
+The maintainer decided on [moq-dev/moq#9830](https://github.com/moq-dev/moq/pull/9830)
+(2026-11-29) that a lite-07 publisher reports every key of a range it answered, and one that
+doesn't has the bug: a relay adds nothing to tolerate it. So the hang through a relay is this
+publisher's to fix, here, not the relay's.
