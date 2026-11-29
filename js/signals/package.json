@@ -12,8 +12,7 @@
 	"sideEffects": false,
 	"exports": {
 		".": "./src/index.ts",
-		"./react": "./src/react.ts",
-		"./dom": "./src/dom.ts"
+		"./react": "./src/react.ts"
 	},
 	"scripts": {
 		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
@@ -32,13 +31,9 @@
 		"typescript": "7.0.2"
 	},
 	"peerDependencies": {
-		"@types/react": "^19.2.17",
-		"react": "^19.3.1"
+		"react": ">=18"
 	},
 	"peerDependenciesMeta": {
-		"@types/react": {
-			"optional": true
-		},
 		"react": {
 			"optional": true
 		}

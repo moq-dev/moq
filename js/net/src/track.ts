@@ -1395,6 +1395,13 @@ class Read<T> implements Getter<T> {
 			fn(value);
 		});
 	}
+
+	watch(fn: (value: T) => void): Dispose {
+		return this.#source.watch((value) => {
+			this.#read(value);
+			fn(value);
+		});
+	}
 }
 
 // Constructs a Demand from within this module; assigned in the class's static block.
@@ -2542,13 +2549,13 @@ export class Producer {
 	// same before and after the info lands.
 	#join(sink: TrackState): void {
 		this.#moved(sink, { after: sink.update.given(), gone: [], came: sink.update.held() }, true);
-		sink.update.watch = (change) => this.#moved(sink, change);
+		sink.update.onChange = (change) => this.#moved(sink, change);
 		this.#subscribed();
 	}
 
 	// Take `sink` out of the aggregates.
 	#leave(sink: TrackState): void {
-		sink.update.watch = undefined;
+		sink.update.onChange = undefined;
 		this.#countAsks(sink, [], []);
 		this.#moved(sink, { before: sink.update.given(), gone: sink.update.held(), came: [] });
 		this.#counted.delete(sink);

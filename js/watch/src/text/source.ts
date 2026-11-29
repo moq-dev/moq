@@ -1,5 +1,5 @@
 import type * as Catalog from "@moq/hang/catalog";
-import { Effect, type Getter, getter, type Inputs, type Readonlys, readonlys, Signal } from "@moq/signals";
+import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import type { Broadcast } from "../broadcast";
 
 // The cue formats the renderer knows how to display. Renditions in any other format (e.g. "ttml")
@@ -19,17 +19,20 @@ export type SourceInput = {
 	target: Getter<string | undefined>;
 };
 
+/** Constructor options for {@link Source}. */
+export type SourceProps = Inputs<SourceInput>;
+
 /** Signals the source derives. */
 export type SourceOutput = {
 	// The catalog text section, or undefined when the broadcast publishes no captions.
-	catalog: Signal<Catalog.Text | undefined>;
+	catalog: Getter<Catalog.Text | undefined>;
 
 	// Every text rendition, keyed by track name, for a picker to list.
-	available: Signal<Record<string, Catalog.TextConfig>>;
+	available: Getter<Record<string, Catalog.TextConfig>>;
 
 	// The selected track name and its config, or undefined when off / not found.
-	track: Signal<string | undefined>;
-	config: Signal<Catalog.TextConfig | undefined>;
+	track: Getter<string | undefined>;
+	config: Getter<Catalog.TextConfig | undefined>;
 };
 
 /**
@@ -42,18 +45,18 @@ export class Source {
 	/** The wired inputs, read-only. */
 	readonly in: Readonlys<SourceInput>;
 
-	readonly #out: SourceOutput = {
+	readonly #out = {
 		catalog: new Signal<Catalog.Text | undefined>(undefined),
 		available: new Signal<Record<string, Catalog.TextConfig>>({}),
 		track: new Signal<string | undefined>(undefined),
 		config: new Signal<Catalog.TextConfig | undefined>(undefined),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<SourceOutput> = this.#out;
 
 	#signals = new Effect();
 
-	constructor(props?: Inputs<SourceInput>) {
+	constructor(props?: SourceProps) {
 		this.in = {
 			broadcast: getter(props?.broadcast),
 			target: getter(props?.target),

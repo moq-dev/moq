@@ -151,7 +151,7 @@ Encoders default to logical resolution when the browser supplies
 Explicit `maxPixels`, `maxScale`, or source width/height limits override this
 default; `maxScale: 1` preserves the captured resolution.
 
-Serve application tracks alongside the media with `broadcast.net`, the
+Serve application tracks alongside the media with `broadcast.out.active`, the
 underlying producer, and advertise them with `broadcast.catalog.mutate(...)`.
 
 ## UI Web Component

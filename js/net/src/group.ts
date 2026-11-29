@@ -38,6 +38,7 @@ import { floorAt, type Timescale, type Timestamp } from "./time.ts";
 import type { Info as TrackInfo } from "./track.ts";
 import { checkKey, RESERVED } from "./util/key.ts";
 import { MAX_FRAME_BYTES } from "./util/limits.ts";
+import { watchVia } from "./util/watch.ts";
 
 // A live tail budget, including a conservative charge for each frame's object and queue slot.
 const TAIL_BYTES = 32 * 1024 * 1024;
@@ -960,6 +961,10 @@ class Expired implements GetPromise<Error> {
 		};
 	}
 
+	watch(fn: (value: Error | undefined) => void): Dispose {
+		return watchVia(this, fn);
+	}
+
 	changed(): Promise<Error | undefined>;
 	changed(fn: (value: Error | undefined) => void): Dispose;
 	changed(fn?: (value: Error | undefined) => void): Promise<Error | undefined> | Dispose {
@@ -1113,6 +1118,10 @@ class CombinedClosed implements GetPromise<Error | null> {
 
 	subscribe(fn: (value: Error | null | undefined) => void): Dispose {
 		return this.#watch(() => this.#value.subscribe(fn));
+	}
+
+	watch(fn: (value: Error | null | undefined) => void): Dispose {
+		return this.#watch(() => this.#value.watch(fn));
 	}
 
 	// Counts a subscription as watching until its caller disposes it, as a race does once decided.
