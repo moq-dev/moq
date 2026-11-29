@@ -44,11 +44,14 @@ The fixing PR lists each culprit under `## Caused by`.
   skips Ordered gaps silently (they surface only as `Item::Gap` from `poll_next_item`), and
   `rendition.rs:2234` drops untimed groups too. On a 2 s grid an edge that misses the group at
   2.0 s lists segment 1 as one group while a complete edge lists two at the same URL, so caches
-  serve different bytes under one URL. Read groups through `poll_next_item` and mark a segment
-  not whole when an ordered gap verdict or a skipped untimed group falls inside its span, so only
-  segments whose full membership is proven are listed. Timed group keys are timestamps, so
+  serve different bytes under one URL. Read groups through `poll_next_item`, and on an ordered gap
+  verdict or a skipped untimed group, use the grid's placement rules to mark every segment the
+  missing group could belong to not whole (an off-grid group before a line can belong to the next
+  segment when its successor starts past it), so only segments whose full membership is proven
+  are listed. Timed group keys are timestamps, so
   unused values between two keys are not loss: never infer a gap from key arithmetic. Test one
-  dropped group and one normal timestamp jump. Caused by
+  dropped group, one normal timestamp jump, and a lost group that starts before a line and belongs
+  to the segment after it. Caused by
   [moq-dev/moq#9700](https://github.com/moq-dev/moq/pull/9700) (found by reviewer).
 - **A publisher clock can panic playlist rendering.** `Clock::wall_clock` bounds a segment start
   only by `Wall`'s range (`rs/hang/src/catalog/clock.rs:95`), so a catalog wall near the end of

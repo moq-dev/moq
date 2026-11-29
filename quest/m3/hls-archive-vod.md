@@ -78,10 +78,12 @@ Scope:
      boundary at or before `start` with `end: Some(end)`, so the scan stops on
      a growing archive and reads the first segment whole (`Start::Time` begins
      at the group holding the time, and the grid drops a segment that is not
-     whole). Extend `end` to the grid boundary at or after the request's end,
-     so the last segment's membership and timing are complete and match full
-     VOD for the same segment, then trim the rendered playlist to
-     `[start, end)`.
+     whole). Keep scanning past the request's end until the grid can close the
+     last requested segment (a successor group or frame timing places
+     every off-grid group, as `Grid::group` needs) or the archive ends, so
+     that segment's membership and timing match full VOD, then trim the
+     rendered playlist to `[start, end)`. Test an off-grid group whose
+     placement depends on a successor past the rounded boundary.
    - Pauses and group extents come from wire `GROUP_END` and
      `SUBSCRIBE_DROP(SKIP)`, plus tiny-size candidate marker probing when
      ambiguous, matching `hls-server-lifecycle.md` and accounting for LOC
