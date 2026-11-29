@@ -854,6 +854,8 @@ async function servedSubscription(
 		meta?: boolean;
 		// The track's compression, none when unset.
 		compression?: "deflate";
+		// Mark the track a lite-05/06 copy, whose timestamps may decrease.
+		unchecked?: boolean;
 	} = {},
 ) {
 	const version = options.version ?? Version.DRAFT_05;
@@ -885,7 +887,12 @@ async function servedSubscription(
 		broadcast = publish(origin, Path.from("test"));
 	}
 	// Unset is no publisher limit: these fixtures serve superseded groups.
-	const info = { timescale: Timescale.MILLI, maxAge: options.maxAge ?? null, compression: options.compression };
+	const info = {
+		timescale: Timescale.MILLI,
+		maxAge: options.maxAge ?? null,
+		compression: options.compression,
+		unchecked: options.unchecked,
+	};
 	let track = options.pending ? undefined : defined(broadcast.createTrack("video", info));
 	for (const key of options.prefill ?? []) {
 		if (!track) throw new Error("a pending track holds nothing to prefill");
@@ -1548,6 +1555,21 @@ test("lite-07 GROUP_END counts from the last frame", async () => {
 			endDelta: 33n,
 			end: 1133n,
 		});
+	} finally {
+		await sub.close();
+	}
+});
+
+// A relayed lite-05/06 copy may hold a timestamp below its predecessor, which lite-07's unsigned
+// deltas can't carry: the stream resets with the terminal TIMESTAMP_MISMATCH, not a retryable
+// INTERNAL_ERROR. Mirrors the Rust `lite07_resets_a_decreasing_timestamp_with_timestamp_mismatch`.
+test("lite-07 resets a decreasing timestamp with TIMESTAMP_MISMATCH", async () => {
+	const sub = await servedSubscription({ version: Version.DRAFT_07, startGroup: 0n, unchecked: true });
+	try {
+		const group = sub.track.createGroup(1000n);
+		for (const ms of [1000, 1040, 1020]) group.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
+		group.finish();
+		await expect(sub.servedGroup()).rejects.toMatchObject({ code: StreamCode.TimestampMismatch });
 	} finally {
 		await sub.close();
 	}
