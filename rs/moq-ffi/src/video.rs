@@ -347,7 +347,7 @@ impl MoqVideoEncoder {
 	pub async fn open(input: MoqVideoEncoderInput, output: MoqVideoEncoderOutput) -> Result<Arc<Self>, MoqError> {
 		let config = video_encoder_config(&input, &output)?;
 		let size = config.size();
-		let encoder = codec(async move { moq_video::encode::Sink::open(&config).await }).await?;
+		let encoder = opening(async move { moq_video::encode::Sink::open(&config).await }).await?;
 		Ok(Arc::new(Self {
 			inner: Arc::new(std::sync::Mutex::new(Some(encoder))),
 			format: input.format.0,
@@ -404,7 +404,38 @@ where
 	T: Send + 'static,
 	E: Into<MoqError> + Send + 'static,
 {
-	let task = crate::ffi::runtime().spawn(call);
+	codec_result(crate::ffi::runtime().spawn(call)).await
+}
+
+/// Open an encoder on the runtime's workers, as [`codec`] runs its calls, but stop it once its
+/// caller stops waiting: an open nobody takes would otherwise publish a rendition, or accept a
+/// subscriber's request, only to drop it. Stopped on a worker, so its sink never joins the codec
+/// thread from itself either.
+async fn opening<T, E>(open: impl Future<Output = Result<T, E>> + Send + 'static) -> Result<T, MoqError>
+where
+	T: Send + 'static,
+	E: Into<MoqError> + Send + 'static,
+{
+	struct Stop(tokio::task::AbortHandle);
+
+	impl Drop for Stop {
+		fn drop(&mut self) {
+			// A no-op once the open finished.
+			self.0.abort();
+		}
+	}
+
+	let task = crate::ffi::runtime().spawn(open);
+	let stop = Stop(task.abort_handle());
+	let opened = codec_result(task).await;
+	drop(stop);
+	opened
+}
+
+async fn codec_result<T, E>(task: tokio::task::JoinHandle<Result<T, E>>) -> Result<T, MoqError>
+where
+	E: Into<MoqError>,
+{
 	crate::ffi::run(async move { task.await.map_err(|_| panic_error())?.map_err(Into::into) }).await
 }
 
@@ -426,8 +457,9 @@ where
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
 pub struct MoqVideoProducer {
-	/// Shared with the call holding the producer, which runs on the runtime (see [`codec`]).
-	phase: Arc<std::sync::Mutex<VideoPhase>>,
+	/// Shared with the call holding the producer, which runs on the runtime (see [`codec`]), and
+	/// registered with the broadcast, so its close reaches a call this handle no longer waits on.
+	phase: Arc<VideoState>,
 	format: PixelFormat,
 	/// The encoded resolution, from the publish config. Frames carry only pixels, so this is
 	/// what says how to read them.
@@ -436,6 +468,17 @@ pub struct MoqVideoProducer {
 	/// so the reservation's registry outlives extra bandwidth handles.
 	bandwidth: Option<Arc<MoqAllocator>>,
 	children: crate::producer::Children,
+}
+
+/// A video producer's phase under its one lock: what the broadcast ends on close.
+struct VideoState(std::sync::Mutex<VideoPhase>);
+
+impl std::ops::Deref for VideoState {
+	type Target = std::sync::Mutex<VideoPhase>;
+
+	fn deref(&self) -> &Self::Target {
+		&self.0
+	}
 }
 
 /// Where a video producer stands.
@@ -516,7 +559,7 @@ impl MoqVideoProducer {
 /// call finishes, even when its caller stopped waiting (see [`codec`]). A finish consumes it,
 /// closing the handle.
 struct ProducerLease {
-	phase: Arc<std::sync::Mutex<VideoPhase>>,
+	phase: Arc<VideoState>,
 	/// `None` once a finish took it.
 	producer: Option<Box<moq_video::encode::Producer>>,
 }
@@ -558,10 +601,10 @@ impl Drop for ProducerLease {
 }
 
 // Closed with its broadcast before its finish, the track ends with the close's cause.
-impl crate::producer::Child for MoqVideoProducer {
+impl crate::producer::Child for VideoState {
 	fn abort(&self, err: moq_net::Error) {
 		let _guard = crate::ffi::runtime().enter();
-		let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		let mut phase = self.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
 		match std::mem::replace(&mut *phase, VideoPhase::Closed) {
 			VideoPhase::Idle(producer) => {
 				drop(phase);
@@ -576,14 +619,17 @@ impl crate::producer::Child for MoqVideoProducer {
 				reservation,
 				..
 			} => {
-				track.abort(err.clone());
 				*phase = VideoPhase::Busy {
-					abort: Some(err),
-					track,
+					abort: Some(err.clone()),
+					track: track.clone(),
 					demand,
 					rung,
 					reservation,
-				}
+				};
+				// Outside the lock: the abort wakes the track's readers, and a host may resume
+				// one inline that calls back into this handle.
+				drop(phase);
+				track.abort(err);
 			}
 			VideoPhase::Closed => {}
 		}
@@ -593,12 +639,13 @@ impl crate::producer::Child for MoqVideoProducer {
 impl Drop for MoqVideoProducer {
 	fn drop(&mut self) {
 		let _guard = crate::ffi::runtime().enter();
-		// A call still in flight keeps the producer, and releases it on a runtime worker when
-		// it hands it back to a phase nobody else holds.
-		let phase = std::mem::replace(
-			&mut *self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-			VideoPhase::Closed,
-		);
+		let mut phase = self.phase.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		// A call still in flight keeps the producer, still reachable by a broadcast close, and
+		// releases it on a runtime worker once it hands it back to a phase only it holds.
+		if matches!(*phase, VideoPhase::Busy { .. }) {
+			return;
+		}
+		let phase = std::mem::replace(&mut *phase, VideoPhase::Closed);
 		drop(phase);
 	}
 }
@@ -802,15 +849,18 @@ impl MoqVideoProducer {
 		let (target, catalog, children) = broadcast
 			.with_state(|state| Ok((state.broadcast.clone(), state.catalog.clone(), state.children.clone())))?;
 		let producer = match request {
-			None => codec(async move { moq_video::encode::Producer::new(&target, catalog, options).await }).await?,
+			None => opening(async move { moq_video::encode::Producer::new(&target, catalog, options).await }).await?,
 			Some(request) => {
 				let (request, answering) = request.take_in(&children)?;
-				answering.settle(codec(moq_video::encode::Producer::requested(request, catalog, options)).await)?
+				answering.settle(opening(moq_video::encode::Producer::requested(request, catalog, options)).await)?
 			}
 		};
 		let _guard = crate::ffi::enter();
-		children.adopt(Arc::new(MoqVideoProducer {
-			phase: Arc::new(std::sync::Mutex::new(VideoPhase::Idle(Box::new(producer)))),
+		let phase = children.adopt(Arc::new(VideoState(std::sync::Mutex::new(VideoPhase::Idle(Box::new(
+			producer,
+		))))))?;
+		Ok(Arc::new(MoqVideoProducer {
+			phase,
 			format: input.format.0,
 			size,
 			bandwidth,
@@ -1449,10 +1499,25 @@ mod rung_tests {
 			_ => unreachable!("idle before the call"),
 		};
 		let held = ladder.low.lease().unwrap();
-		crate::producer::Child::abort(&*ladder.low, moq_net::Error::Unroutable);
+		crate::producer::Child::abort(&*ladder.low.phase, moq_net::Error::Unroutable);
 		assert!(track.is_closed(), "the track ended before the call returned");
 		drop(held);
 		assert!(matches!(ladder.low.write(picture()).await, Err(MoqError::Closed)));
+	}
+
+	/// A close still ends the track of a call whose handle was released while it ran.
+	#[tokio::test]
+	async fn a_close_reaches_a_call_its_handle_left() {
+		let Ladder { broadcast, low, high: _high } = ladder().await;
+		let track = match &*low.phase.lock().unwrap() {
+			VideoPhase::Idle(producer) => producer.abort_handle(),
+			_ => unreachable!("idle before the call"),
+		};
+		let held = low.lease().unwrap();
+		drop(low);
+		broadcast.close().unwrap();
+		assert!(track.is_closed(), "the close reached the call");
+		drop(held);
 	}
 
 	/// A caller that stops waiting abandons only its wait: the call finishes on the runtime and
