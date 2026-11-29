@@ -657,6 +657,14 @@ impl Timing {
 }
 
 impl Waiting {
+	/// Whether a clean keyframe of `stream_id` is held, to publish once the session is placed.
+	fn holds_keyframe(&self, stream_id: usize) -> bool {
+		self.held.iter().any(|(held, _)| {
+			matches!(held, CodecItem::VideoFrame(frame)
+				if frame.stream_id() == stream_id && frame.is_random_access_point() && frame.loss() == 0)
+		})
+	}
+
 	/// Hold a frame of `stream_id`, keeping only what a decoder needs: a video stream from its
 	/// latest keyframe on, and audio from the first video held on in a session with video, since
 	/// audio waits for the video's first keyframe.
@@ -1001,11 +1009,19 @@ impl Ingest {
 		playing: kio::clock::Instant,
 		timeout: std::time::Duration,
 	) -> Option<kio::clock::Instant> {
+		// A keyframe held through a report wait publishes when the wait ends, which runs on its
+		// own clock, so its stream is owed nothing.
+		let holds_keyframe = |stream_id| match &self.timing {
+			Timing::Waiting(waiting) => waiting.holds_keyframe(stream_id),
+			Timing::Placed { .. } => false,
+		};
 		self.streams
 			.iter()
-			.flatten()
-			.filter(|stream| matches!(stream.track, Track::Video(_)))
-			.filter_map(|stream| match stream.held {
+			.enumerate()
+			.filter_map(|(stream_id, stream)| Some((stream_id, stream.as_ref()?)))
+			.filter(|(_, stream)| matches!(stream.track, Track::Video(_)))
+			.filter(|(stream_id, _)| !holds_keyframe(*stream_id))
+			.filter_map(|(_, stream)| match stream.held {
 				Some(held) => Some(held),
 				None if !stream.started => Some(playing),
 				None => None,
@@ -1590,6 +1606,42 @@ mod tests {
 		.await;
 		assert!(
 			matches!(err, Error::Stalled(timeout) if timeout == Duration::from_secs(2)),
+			"{err}"
+		);
+	}
+
+	/// A keyframe held while the session waits for sender reports is owed to no keyframe
+	/// timeout shorter than that wait: it publishes when the wait ends, and only inactivity
+	/// ends the quiet session after it.
+	#[tokio::test]
+	async fn a_keyframe_held_for_reports_satisfies_the_keyframe_timeout() {
+		let clock = manual();
+		let server = Server::bind(vec![Media::H264 { sprop: true }]).await;
+		let (broadcast, catalog) = broadcast();
+		let mut client = client(server.url()).waiting(super::REPORT_INTERVAL);
+		client.keyframe_timeout = Duration::from_secs(2);
+		let mut pull = tokio::spawn(async move { client.pull(&broadcast, &catalog).await });
+
+		let mut session = within("PLAY", server.accept(0)).await;
+		session.video(0, 0, &[fake::H264_IDR]).await;
+		let err = within("the pull", async {
+			for second in 0..20 {
+				// Driver turns, so the pull reads what was sent and reaches its timed read: on
+				// this current-thread runtime a yield resumes only after the I/O driver polls.
+				for _ in 0..20 {
+					tokio::task::yield_now().await;
+				}
+				if pull.is_finished() {
+					assert!(second >= 10, "ended after {second} s, before the inactivity timeout");
+					return (&mut pull).await.unwrap().unwrap_err();
+				}
+				clock.advance(Duration::from_secs(1));
+			}
+			panic!("the pull outlived its inactivity timeout")
+		})
+		.await;
+		assert!(
+			matches!(err, Error::Stalled(timeout) if timeout == super::TIMEOUT),
 			"{err}"
 		);
 	}
