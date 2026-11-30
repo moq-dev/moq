@@ -14,7 +14,8 @@ from collections import Counter
 from pathlib import Path
 
 EVENT = "context-switches"
-WORKER = re.compile(r"(?:moq-uring|kuic)-[0-9]+")
+# TEMPORARY: `moq-quic` is the Tokio workers' name before the kuic rename, for a paired base that predates it.
+WORKER = re.compile(r"(?:moq-uring|moq-quic|kuic)-[0-9]+")
 # The blocking call itself: std's futex wrapper or glibc's (allocator, pthread).
 BLOCKED = re.compile(r"futex_wait|futex_abstimed_wait|lll_lock_wait")
 # kio::Lock is a std Mutex; condvar, allocator and parking waits are separate.
