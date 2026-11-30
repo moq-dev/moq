@@ -3535,10 +3535,9 @@ mod tests {
 				timed: false,
 			};
 			let mut span = source.span(0, 0);
-			let got = std::future::poll_fn(|cx| {
-				span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast)
-			})
-			.await;
+			let got =
+				std::future::poll_fn(|cx| span.poll_group(&kio::Waiter::new(cx.waker().clone()), 0, &source.broadcast))
+					.await;
 			match got {
 				Ok(Err(miss)) => assert!(!denied, "{error:?} is a missing row: {miss:?}"),
 				Err(err) => assert!(denied && err.is_denied(), "{error:?} fails the read: {err:?}"),

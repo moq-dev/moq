@@ -17654,7 +17654,12 @@ mod stitch_tests {
 			let mut serving = h.subscriber.clone();
 			let mut recv = std::pin::pin!(serving.recv_fill(&mut fill));
 			assert!(futures::poll!(&mut recv).is_pending());
-			let head = h.track.consume().fetch_group(KEY, None).await.expect("the head is open");
+			let head = h
+				.track
+				.consume()
+				.fetch_group(KEY, None)
+				.await
+				.expect("the head is open");
 			let lends = head.lends();
 			h.session.close(match evicted {
 				true => crate::lite::test_transport::Close::Evicted,
