@@ -6609,6 +6609,55 @@ mod tests {
 		}
 	}
 
+	/// A lite-05 SUBSCRIBE_END above every group the feed carried ends the drained copy where it
+	/// says, not past the highest group received, so the groups between stay fetchable upstream.
+	#[kio::test]
+	async fn a_lite05_end_past_the_feed_bounds_the_drained_copy() {
+		let version = Version::Lite05;
+		let mut responses = Vec::new();
+		for response in [
+			lite::SubscribeResponse::Start(start_answer(version, None)),
+			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6, error: None }),
+		] {
+			response
+				.encode(
+					&mut crate::coding::Encoder::new(&mut responses, version.into()),
+					version,
+				)
+				.unwrap();
+		}
+		let session = crate::lite::test_transport::ScriptedSession::eof(responses);
+		let serve = serve_over(session, version);
+		let broadcast = crate::broadcast::Info::new().produce();
+		let request = broadcast.reserve_track("video").unwrap();
+		let serving = ServeLoop::new(&serve, request, crate::track::Info::default());
+		let mut group = serving.serving.create_empty(group::Info { start: 2 }).unwrap();
+		group
+			.write_frame(crate::Timestamp::unscaled(2), b"2".as_slice())
+			.unwrap();
+		group.finish().unwrap();
+		let track = broadcast.consume().track("video").unwrap();
+		// A reader keeps the copy wanted, so the run ends by draining rather than idling.
+		let _reader = track.clone().subscribe(None).await.unwrap();
+		let gate = serve.gate();
+		let mut running = TrackServeRun {
+			serve,
+			state: TrackRunState::Serve(serving),
+			gate,
+			datagrams: None,
+			finished: None,
+		};
+		kio::wait(|waiter| {
+			let _ = poll_run(&mut running, waiter);
+			match running.state {
+				TrackRunState::Done => Poll::Ready(()),
+				_ => Poll::Pending,
+			}
+		})
+		.await;
+		assert_eq!(track.final_key(), Some(6));
+	}
+
 	/// Answer a SUBSCRIBE under another identity with a finished, empty track, but only read the
 	/// answer after `retire` changed its source's selection, then return what the reader got.
 	async fn answer_after(
@@ -15063,6 +15112,17 @@ impl TrackServeRun {
 							}
 						},
 						ServeEnd::Finished => {
+							// A lite-05 end, possibly inclusive, is declared only once the tail
+							// drained, and no lower than it names, so a group below it this feed
+							// never carried stays fetchable upstream. One at or below a group
+							// received was inclusive: the highest group ends the track instead.
+							if self.serve.subscriber.version == Version::Lite05
+								&& let Sub::Active(active) = &serve_loop.sub
+								&& let Some(end) = &active.end
+							{
+								let error = end.error.clone().map(Error::from);
+								let _ = serve_loop.serving.end_at(Position::group(end.group), error);
+							}
 							// Lite-07 declared the end already, which this leaves as it is.
 							let _ = serve_loop.serving.finish_shared();
 							// Before lite-05: nothing but the live subscription fills a group.
