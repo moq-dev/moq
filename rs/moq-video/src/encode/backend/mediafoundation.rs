@@ -130,8 +130,11 @@ enum Phase {
 /// What a streaming MFT needs between calls.
 struct Stream {
 	output: Output,
-	/// True once the MFT has asked for input and we haven't fed it since.
-	needs_input: bool,
+	/// How many inputs the MFT has asked for, one `METransformNeedInput` each,
+	/// that it has not been fed yet. An MFT can ask for several at once, and it
+	/// asks for no more until those are fed, so collapsing them into a flag
+	/// would leave a wait for its next event blocked for good.
+	requested: u32,
 	/// Set while the next sample is the first of a restarted stream, so it can be
 	/// marked as such.
 	discontinuity: bool,
@@ -234,7 +237,7 @@ impl MediaFoundation {
 		}
 		self.phase = Phase::Streaming(Stream {
 			output,
-			needs_input: false,
+			requested: 0,
 			discontinuity: false,
 		});
 		Ok(())
@@ -543,7 +546,7 @@ impl MediaFoundation {
 	/// that arrives meanwhile. Runs on the dedicated encode thread (see
 	/// `encode::sink`), so this blocking wait never parks a tokio worker.
 	fn wait_for_input(&mut self) -> Result<(), Error> {
-		while !self.stream()?.needs_input {
+		while self.stream()?.requested == 0 {
 			let event = unsafe {
 				self.events
 					.GetEvent(MF_EVENT_FLAG_NONE)
@@ -567,9 +570,11 @@ impl MediaFoundation {
 	/// asks for input instead, and that ends the wait: an async MFT that cannot
 	/// make progress without more input has to request it. So the wait needs no
 	/// timer and lasts no longer at a low framerate. A held frame comes out in
-	/// the call that feeds the frame it was waiting for.
+	/// the call that feeds the frame it was waiting for. For the same reason a
+	/// request still open from an MFT that asks for several frames ahead ends
+	/// the wait at once: the MFT may be waiting for that frame.
 	fn wait_for_output(&mut self, sample_time: i64) -> Result<(), Error> {
-		while !self.stream()?.needs_input && self.pending.iter().any(|(fed, _)| *fed == sample_time) {
+		while self.stream()?.requested == 0 && self.pending.iter().any(|(fed, _)| *fed == sample_time) {
 			let event =
 				unsafe { self.events.GetEvent(MF_EVENT_FLAG_NONE) }.map_err(|e| mf_err("GetEvent (output)", e))?;
 			self.handle_event(&event)?;
@@ -607,7 +612,10 @@ impl MediaFoundation {
 		const HAVE_OUTPUT: u32 = METransformHaveOutput.0 as u32;
 		const DRAIN_COMPLETE: u32 = METransformDrainComplete.0 as u32;
 		match unsafe { event.GetType().map_err(|e| mf_err("event GetType", e))? } {
-			NEED_INPUT => self.stream()?.needs_input = true,
+			NEED_INPUT => {
+				let stream = self.stream()?;
+				stream.requested = stream.requested.saturating_add(1);
+			}
 			HAVE_OUTPUT => {
 				if let Some(packet) = self.process_output()? {
 					self.ready.push_back(packet);
@@ -720,7 +728,8 @@ impl MediaFoundation {
 		match cycled {
 			Ok(()) => {
 				let stream = self.stream()?;
-				stream.needs_input = false;
+				// The new stream asks afresh for whatever input it wants.
+				stream.requested = 0;
 				stream.discontinuity = true;
 				Ok(())
 			}
@@ -799,7 +808,8 @@ impl Backend for MediaFoundation {
 		// anywhere, so the next attempt still owns it.
 		let stream = self.stream()?;
 		stream.discontinuity = false;
-		stream.needs_input = false;
+		// Answers the request `wait_for_input` returned on.
+		stream.requested = stream.requested.saturating_sub(1);
 		// Record the pairing before advancing the index, so this is the sample time
 		// `build_sample` just stamped the sample with.
 		let sample_time = self.sample_time();
