@@ -384,10 +384,10 @@ const cases: Case[] = [
 			// A read of the publisher, through the front or `producer.subscribe` alike, reports no gap
 			// for the groups the cache let go of before it subscribed.
 			{ links: 0, early: ["group 4"], ordered: ["group 4", "end"] },
-			// A relay copy a latest-group reader warmed still waits on the evicted groups once the
-			// readers parked, and names them not found only after the finish.
-			{ links: 1, warm: true, early: [], ordered: ["gap 0..4 not found", "group 4", "end"] },
-			{ links: 2, warm: true, early: [], ordered: ["gap 0..4 not found", "group 4", "end"] },
+			// A relay copy, warmed by a latest-group reader or not, still waits on the evicted groups
+			// once the readers parked, and names them not found only after the finish.
+			{ links: 1, early: [], ordered: ["gap 0..4 not found", "group 4", "end"] },
+			{ links: 2, early: [], ordered: ["gap 0..4 not found", "group 4", "end"] },
 		],
 	},
 	// Groups created in order on an open track, keyed by time, leave the keys between them owed while

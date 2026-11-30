@@ -8311,7 +8311,7 @@ test("a sparse live track through a front keeps reported runs bounded", async ()
 		const base = 1_000_003n;
 		for (let n = 0n; n < 300n; n++) {
 			const key = base + n * spacing;
-			const group = producer.createGroup({
+			const group = producer.appendGroup({
 				payload: enc.encode("x"),
 				timestamp: Timestamp.fromMillis(Number(key)),
 			});

@@ -7708,7 +7708,7 @@ test("a sparse live track coalesces reported runs and keeps bounded records", as
 			let maxDelivered = 0;
 			for (let n = 0n; n < 300n; n++) {
 				const key = base + n * spacing;
-				const group = producer.createGroup(textFrame("x", Timestamp.fromMillis(Number(key))));
+				const group = producer.appendGroup(textFrame("x", Timestamp.fromMillis(Number(key))));
 				group.finishAt(key + spacing);
 				hooks.skipTrackGroups(producer, key + 1n, key + spacing);
 				await clock.advance(Duration.millis(Number(spacing)));

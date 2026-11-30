@@ -6738,7 +6738,7 @@ impl Producer {
 
 	/// Record that the publisher gave up `groups` with `err`, at any start; the public form is
 	/// [`Requests::drop_groups`].
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
+	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn drop_groups(&self, groups: ops::Range<u64>, err: StreamError) {
 		self.give_up(groups, Hole::drop(err));
 	}
