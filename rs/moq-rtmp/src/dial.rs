@@ -405,7 +405,7 @@ impl<S: Stream> Client<S> {
 	/// Publish on `stream_key` at the remote for a [`Publish`](crate::Publish) to relay its
 	/// messages to, returning once the remote accepts.
 	///
-	/// Hand the result to [`Publish::forward`](crate::Publish::forward). An error is the
+	/// Pass the call, still pending, to [`Publish::forward`](crate::Publish::forward). An error is the
 	/// remote refusing the publish, closing, or not answering within the request budget.
 	pub async fn forward(mut self, stream_key: &str) -> Result<Forward<S>> {
 		let request = self
@@ -423,6 +423,7 @@ impl<S: Stream> Client<S> {
 			session: self.session,
 			work: self.work,
 			buffer: vec![0; READ_BUFFER].into_boxed_slice(),
+			failed: false,
 		};
 		// Answer what arrived alongside the acceptance, such as a ping, and fail on a
 		// status that already ended the publish, within the same request budget.
@@ -646,6 +647,9 @@ pub struct Forward<S = Conn> {
 	/// Remote input processed but not yet acted on: replies to write, statuses to check.
 	work: VecDeque<ClientSessionResult>,
 	buffer: Box<[u8]>,
+	/// The remote failed, or a write to it was cut short: set before each write and cleared
+	/// once it completes, so a write a timeout dropped midway reads as failed.
+	failed: bool,
 }
 
 /// The kind of message a [`Forward`] relays.
@@ -666,7 +670,9 @@ impl<S: Stream> Forward<S> {
 		}
 		.map_err(|e| anyhow::anyhow!("rtmp forward {kind:?}: {e:?}"))?;
 		if let ClientSessionResult::OutboundResponse(packet) = result {
+			self.failed = true;
 			self.stream.write_all(&packet.bytes).await?;
+			self.failed = false;
 		}
 		Ok(())
 	}
@@ -675,6 +681,12 @@ impl<S: Stream> Forward<S> {
 	/// [`Self::flush`]. Cancel-safe, so it can race the client's input. A closed remote
 	/// is an error.
 	pub(crate) async fn read(&mut self) -> anyhow::Result<()> {
+		let result = self.input().await;
+		self.failed |= result.is_err();
+		result
+	}
+
+	async fn input(&mut self) -> anyhow::Result<()> {
 		let n = self.stream.read(&mut self.buffer).await?;
 		anyhow::ensure!(n != 0, "remote closed the forwarded publish");
 		let results = self
@@ -689,6 +701,7 @@ impl<S: Stream> Forward<S> {
 	/// status that ends the publish, then flush everything written so far, since a TLS
 	/// stream can hold the tail of a record until flushed.
 	pub(crate) async fn flush(&mut self) -> anyhow::Result<()> {
+		self.failed = true;
 		while let Some(result) = self.work.pop_front() {
 			match result {
 				ClientSessionResult::OutboundResponse(packet) => self.stream.write_all(&packet.bytes).await?,
@@ -707,7 +720,17 @@ impl<S: Stream> Forward<S> {
 			}
 		}
 		self.stream.flush().await?;
+		self.failed = false;
 		Ok(())
+	}
+
+	/// Hand the remote what the transport already holds, such as a TLS record's tail, before
+	/// the client's leg failed. Nothing more is written: a remote that failed is closed at
+	/// once, and a queued reply could follow one cut short.
+	pub(crate) async fn close(mut self) {
+		if !self.failed {
+			let _ = kio::clock::timeout(crate::server::HANDSHAKE_TIMEOUT, self.stream.flush()).await;
+		}
 	}
 
 	/// Unpublish at the remote after the client did, so its ingest ends cleanly too.

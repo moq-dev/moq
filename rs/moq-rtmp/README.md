@@ -98,15 +98,16 @@ Two ways to serve `rtmps://`:
 `Publish::forward` tees an accepted publish: it publishes into the origin like
 `accept` and relays every message the client sends (audio, video, script data
 such as captions, enhanced-RTMP multitrack) to a remote server unchanged, with
-its timestamp. Open the remote publish first, so the client hears it succeeded
-only once the remote agreed, and reject the client when the remote refuses:
+its timestamp. It takes the remote publish still being opened: the client hears
+it succeeded only once the remote agreed, is rejected when the remote refuses,
+and a client that leaves first drops the dial before the remote sees a publish:
 
 ```rust
-let remote = moq_rtmp::Client::connect(moq_rtmp::Connect::new(url).with_tls(tls)).await?;
-match remote.forward(remote_stream_key).await {
-    Ok(forward) => publish.forward(moq_rtmp::Import::new(&origin, path), forward).await?,
-    Err(_) => publish.reject("the remote refused the publish").await?,
-}
+let dial = async {
+    let remote = moq_rtmp::Client::connect(moq_rtmp::Connect::new(url).with_tls(tls)).await?;
+    remote.forward(remote_stream_key).await
+};
+publish.forward(moq_rtmp::Import::new(&origin, path), dial).await?;
 ```
 
 Either side ending ends both: the remote failing or closing drops the client,

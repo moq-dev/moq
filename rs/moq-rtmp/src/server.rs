@@ -592,7 +592,7 @@ impl<S: Stream> Publish<S> {
 	/// after that. Dropping the future ends the linger early. A connection that drops without
 	/// unpublishing closes the broadcast at once.
 	pub async fn accept(self, import: Import<'_>) -> Result<()> {
-		self.ingest(import, None::<Forward<Conn>>).await
+		self.ingest(import, None::<Forward<Conn>>, &[]).await
 	}
 
 	/// Accept the publish like [`accept`](Self::accept), and relay every message the
@@ -602,20 +602,65 @@ impl<S: Stream> Publish<S> {
 	/// accept whatever the client sends, its codecs and enhanced-RTMP multitrack included,
 	/// since nothing is transcoded for it.
 	///
-	/// Build the [`Forward`] with [`Client::forward`](crate::Client::forward) before calling
-	/// this, so the client is told its publish succeeded only once the remote accepted it;
-	/// reject the publish instead when the remote refuses. The two legs end together: the
-	/// remote failing, closing, or sending an error status closes the client's connection,
-	/// a failure of the import (such as a timestamp restart) ends the remote's, and the
-	/// client unpublishing or disconnecting does the same to the remote. The client runs
-	/// at the remote's pace, as it would dialing the remote itself: a remote slower than
-	/// the client backpressures it, and one that takes no data for the media deadline
-	/// ends both legs.
-	pub async fn forward<R: Stream>(self, import: Import<'_>, forward: Forward<R>) -> Result<()> {
-		self.ingest(import, Some(forward)).await
+	/// `dial` opens the remote publish, typically [`Client::forward`](crate::Client::forward)
+	/// bounded by the caller's own deadline. It runs while the client waits for its reply, so
+	/// the client is told its publish succeeded only once the remote accepted it, and is
+	/// rejected when `dial` fails. A client that leaves first drops `dial` unfinished, so the
+	/// remote never sees a publish (with whatever priority its stream key claims) from a
+	/// client already gone. The two legs end together: the remote failing, closing, or
+	/// sending an error status closes the client's connection, a failure of the import (such
+	/// as a timestamp restart) ends the remote's, and the client unpublishing or
+	/// disconnecting does the same to the remote. The client runs at the remote's pace, as it
+	/// would dialing the remote itself: a remote slower than the client backpressures it, and
+	/// one that takes no data for the media deadline ends both legs.
+	pub async fn forward<R: Stream>(
+		mut self,
+		import: Import<'_>,
+		dial: impl Future<Output = Result<Forward<R>>>,
+	) -> Result<()> {
+		let (forward, early) = match self.watch(dial).await? {
+			(Ok(forward), early) => (forward, early),
+			(Err(err), _) => {
+				let peer = self.peer;
+				let reason = "the remote refused the publish or was unreachable";
+				match kio::clock::timeout(HANDSHAKE_TIMEOUT, self.reject(reason)).await {
+					Ok(Ok(())) => {}
+					Ok(Err(reject)) => tracing::debug!(%peer, %reject, "failed to send the RTMP publish rejection"),
+					Err(_) => tracing::debug!(%peer, "timed out sending the RTMP publish rejection"),
+				}
+				return Err(err);
+			}
+		};
+		self.ingest(import, Some(forward), &early).await
 	}
 
-	async fn ingest<R: Stream>(mut self, import: Import<'_>, mut forward: Option<Forward<R>>) -> Result<()> {
+	/// Run `dial` to completion unless the client leaves first, an error. Returns what the
+	/// client sent meanwhile, for after its publish is accepted: at most one read buffer of
+	/// it, since a client that sends more before hearing its reply is no longer watched.
+	async fn watch<T>(&mut self, dial: impl Future<Output = T>) -> Result<(T, Vec<u8>)> {
+		let mut early = vec![0u8; READ_BUFFER];
+		let mut len = 0;
+		let mut dial = std::pin::pin!(dial);
+		let out = loop {
+			tokio::select! {
+				out = &mut dial => break out,
+				res = self.stream.read(&mut early[len..]), if len < early.len() => match res? {
+					0 => return Err(anyhow::anyhow!("client left before the remote accepted its publish").into()),
+					n => len += n,
+				},
+			}
+		};
+		early.truncate(len);
+		Ok((out, early))
+	}
+
+	/// `early` is input the client sent before its publish was accepted.
+	async fn ingest<R: Stream>(
+		mut self,
+		import: Import<'_>,
+		mut forward: Option<Forward<R>>,
+		early: &[u8],
+	) -> Result<()> {
 		let Import {
 			publisher: origin,
 			broadcast: path,
@@ -644,6 +689,13 @@ impl<S: Stream> Publish<S> {
 			.accept_request(self.request_id)
 			.map_err(|e| anyhow::anyhow!("rtmp accept publish: {e:?}"))?;
 		self.work.extend(results);
+		if !early.is_empty() {
+			let results = self
+				.session
+				.handle_input(early)
+				.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
+			self.work.extend(results);
+		}
 
 		tracing::info!(peer = %self.peer, %path, identity = %publisher.route.identity(), forward = forward.is_some(), "rtmp publish accepted");
 
@@ -690,9 +742,8 @@ impl<S: Stream> Publish<S> {
 			// Error::Dropped.
 			Err(err) => {
 				publisher.abort(moq_net::Error::Transport(err.to_string()));
-				// Best effort: hand the remote what it was already sent before closing it.
-				if let Some(mut forward) = forward {
-					let _ = kio::clock::timeout(HANDSHAKE_TIMEOUT, forward.flush()).await;
+				if let Some(forward) = forward {
+					forward.close().await;
 				}
 				return Err(err.into());
 			}
@@ -2267,20 +2318,63 @@ mod tests {
 			panic!("expected a publish request");
 		};
 		let url = url::Url::parse("rtmp://remote.example/app").unwrap();
-		let forward = crate::Client::with_stream(dialed, &url)
-			.await
-			.unwrap()
-			.forward("key?priority=1")
-			.await
-			.unwrap();
+		let dial = async move {
+			crate::Client::with_stream(dialed, &url)
+				.await?
+				.forward("key?priority=1")
+				.await
+		};
+		publish.forward(cam0(&origin), dial).await
+	}
+
+	/// An import into `origin` at `live/cam0` that ends without lingering.
+	fn cam0(origin: &origin::Producer) -> Import<'_> {
 		let mut ingest = moq_mux::Ingest::default();
 		ingest.linger = Duration::ZERO;
-		let import = Import {
-			publisher: &origin,
+		Import {
+			publisher: origin,
 			broadcast: moq_net::Path::from_static("live/cam0"),
 			ingest,
+		}
+	}
+
+	/// An encoder that leaves while the remote is still being dialed drops the dial
+	/// unfinished, so the remote never sees a publish from a client already gone.
+	#[tokio::test(start_paused = true)]
+	async fn a_client_leaving_during_the_dial_drops_it() {
+		let origin = moq_tokio::origin::spawn();
+		let (encoder, edge) = tokio::io::duplex(64 * 1024);
+		let url = url::Url::parse("rtmp://edge.example/live").unwrap();
+		let encoder = tokio::spawn(async move {
+			crate::Client::with_stream(encoder, &url)
+				.await
+				.unwrap()
+				.forward("cam0")
+				.await
+		});
+		let peer = "127.0.0.1:1935".parse().unwrap();
+		let Some(Request::Publish(publish)) = Request::handshake(edge, peer).await.unwrap() else {
+			panic!("expected a publish request");
 		};
-		publish.forward(import, forward).await
+		// The encoder hangs up while it waits for its reply.
+		encoder.abort();
+
+		let (dialing, mut dropped) = tokio::sync::oneshot::channel::<()>();
+		let dial = async move {
+			let _dialing = dialing;
+			std::future::pending::<Result<Forward<tokio::io::DuplexStream>>>().await
+		};
+		let start = kio::clock::now();
+		kio::clock::timeout(REQUEST_TIMEOUT, publish.forward(cam0(&origin), dial))
+			.await
+			.expect("the client leaving ends the wait for the remote")
+			.expect_err("the client left");
+		assert_eq!(start.elapsed(), Duration::ZERO);
+		assert_eq!(
+			dropped.try_recv(),
+			Err(tokio::sync::oneshot::error::TryRecvError::Closed),
+			"the dial was dropped unfinished"
+		);
 	}
 
 	/// A forward hands the remote every message the encoder published, payload and timestamp
