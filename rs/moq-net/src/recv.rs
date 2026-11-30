@@ -175,6 +175,13 @@ impl Group {
 		self.armed = false;
 		self.handle.abort_received(err)
 	}
+
+	/// Abort with an error this side decided rather than the peer's, such as the transport
+	/// evicting the stream under receive pressure.
+	pub fn abort_local(mut self, err: Error) -> Result<(), Error> {
+		self.armed = false;
+		self.handle.abort(err)
+	}
 }
 
 impl Deref for Group {

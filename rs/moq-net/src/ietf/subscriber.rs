@@ -6429,7 +6429,10 @@ impl RecvGroup {
 			// The peer reset the stream, the transport failed, or the track went away.
 			Err(err) => {
 				tracing::debug!(%err, group = %producer.key, "group error");
-				let _ = producer.abort(err);
+				let _ = match stream.evicted() {
+					true => producer.abort_local(err),
+					false => producer.abort(err),
+				};
 				Ok(())
 			}
 			Ok(Ended::Group) => {

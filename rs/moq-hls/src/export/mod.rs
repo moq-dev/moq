@@ -4315,6 +4315,28 @@ mod tests {
 		));
 	}
 
+	// A publisher cancelling a listed group while a cursor already waits on its remaining frames,
+	// with the broadcast still live, is a missing row: one listed before the cursor opened is
+	// skipped, as when it was cancelled before the read, rather than failing the recording.
+	#[tokio::test(start_paused = true)]
+	async fn a_group_cancelled_mid_read_is_a_missing_row() {
+		let test = Groups::with(&["video0"], &[]);
+		let mut video0 = test.publish("video0");
+		let lost = video0.open(0);
+		video0.at(2_000);
+		video0.at(4_000);
+		video0.finish();
+		test.finished("video0").await;
+		let mut cursor = test.rendition("video0").segments();
+		let next = tokio::spawn(async move { cursor.next().await.map(|segment| segment.map(|s| s.segment)) });
+		kio::clock::sleep(Duration::from_millis(10)).await;
+		assert!(!next.is_finished(), "the read waits on the open group");
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
+		let got = next.await.unwrap();
+		assert!(matches!(got, Ok(Some(1))), "{got:?}");
+	}
+
 	// A group whose GROUP_END reaches the next line completes its segment at once, so a pause after
 	// it leaves nothing waiting for the content to resume. One ending short of the line waits, since
 	// a later group may still join its segment.

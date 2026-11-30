@@ -2312,7 +2312,10 @@ impl GroupRecv {
 			}
 			Err(err) => {
 				tracing::debug!(%err, group = %group.key, "group error");
-				let _ = group.abort(err.clone());
+				let _ = match self.reader.evicted() {
+					true => group.abort_local(err.clone()),
+					false => group.abort(err.clone()),
+				};
 				Err(err)
 			}
 		};
