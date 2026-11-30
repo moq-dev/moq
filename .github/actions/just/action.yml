@@ -18,12 +18,12 @@ runs:
 
     # The runner's native jq.exe writes CRLF unless given `--binary`, and Git
     # Bash's `$(...)` strips only a trailing CR, so every line of a multi-line
-    # result but the last would keep one. Shadow it for every later step.
+    # result but the last would keep one. Shadow it for every later bash step.
     - name: Make jq write LF
       if: runner.os == 'Windows'
       shell: bash
       run: | # zizmor: ignore[github-env] a runner-temp shim over the image's own jq; nothing from the event names it.
-        jq=$(command -v jq)
+        jq=$(type -P jq.exe)
         dir="$RUNNER_TEMP/jq-lf"
         mkdir -p "$dir"
         printf '#!/usr/bin/env bash\nexec %q --binary "$@"\n' "$jq" >"$dir/jq"
