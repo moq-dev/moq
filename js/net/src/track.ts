@@ -76,6 +76,7 @@ import {
 	type Joining,
 	joinsLive,
 	placedAsTimes,
+	rangesEnd,
 	rangesOf,
 	rangesPolicy,
 	rangeTime,
@@ -1085,6 +1086,9 @@ let provenOf: (producer: Producer) => boolean;
 // Take a sink that just became a fetch out of the producer's live aggregate; assigned in its
 // static block.
 let unlive: (producer: Producer, sink: TrackState) => void;
+// Count a wire fetch's sink in no demand while it reads only history, or in it again; assigned in
+// its static block.
+let apart: (producer: Producer, sink: TrackState, history: boolean) => void;
 // Where a session's live feed starts owing groups, if known: it owes none below.
 let feedFloor: (producer: Producer) => bigint | undefined;
 let owedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
@@ -1510,6 +1514,9 @@ export class Producer {
 	#live = new Subscriptions();
 	// The sinks counted in `#live`.
 	#counted = new Set<TrackState>();
+	// The sinks of wire fetches reading only history this track reached, which count in no demand, as
+	// an in-process fetch is never seen live. Mirrors the Rust `Registration::Apart`.
+	#apart = new Set<TrackState>();
 
 	// Recently written source groups, in arrival order, retained for replay to late subscribers
 	// until the cache pool evicts them once idle. A set, so evicting a run of
@@ -1634,7 +1641,7 @@ export class Producer {
 			name,
 			{
 				wanted: this.#wanted,
-				subscribed: () => this.#sinks.size > 0,
+				subscribed: () => this.#sinks.size > this.#apart.size,
 				refresh: new Read(this.#refreshing, (asking) => asking && this.#sent()),
 				asked: new Read(this.#asked, (asked) => asked !== undefined && this.#sent()),
 			},
@@ -1790,6 +1797,7 @@ export class Producer {
 		hooks.subscribing = (producer) => producer.#subscribing;
 		hooks.requested = (producer) => producer.#requested;
 		unlive = (producer, sink) => producer.#unlive(sink);
+		apart = (producer, sink, history) => producer.#history(sink, history);
 		hooks.cacheTrack = (producer) => {
 			producer.#wire = undefined;
 			producer.#placing++;
@@ -2313,9 +2321,11 @@ export class Producer {
 
 	/**
 	 * Open a {@link Requests} handle serving the groups readers miss: ones their ranges name that
-	 * the cache no longer holds, or never did, below the newest group written. Most producers
-	 * never need one; a publisher backed by storage opens one to serve its history. Mirrors the
-	 * Rust `Producer::requests`.
+	 * the cache no longer holds, or never did, below the newest group written, and the groups a
+	 * fetch ({@link Consumer.fetchGroup}, or a peer's bounded read of named groups) asks for past
+	 * it. A handler that may still produce such a group leaves it unanswered while keeping the
+	 * fill: the group written answers it. Most producers never need one; a publisher backed by
+	 * storage opens one to serve its history. Mirrors the Rust `Producer::requests`.
 	 *
 	 * While one is open, each run of misses queues a {@link FillGroups}, which readers missing the same
 	 * groups share; with none open, a miss is given up and {@link Consumer.fetchGroup} of an
@@ -2439,9 +2449,10 @@ export class Producer {
 		this.#asked.set(asked);
 		// A closed track wants nothing, though a lookup still holds it.
 		const open = this.#state.closed.peek() === undefined;
-		this.#wanted.set(open && (this.#sinks.size > 0 || this.#holds > 0));
+		const subscribed = this.#sinks.size > this.#apart.size;
+		this.#wanted.set(open && (subscribed || this.#holds > 0));
 		// Only a subscriber reads the group a refresh asks for.
-		const refreshing = this.#sinks.size > 0 && asked !== undefined;
+		const refreshing = subscribed && asked !== undefined;
 		// A request due in the batch that ended the last one leaves the level unchanged, so it
 		// notifies anyway: the publisher must read it to send it.
 		if (refreshing && request !== undefined && due && request !== this.#announced) {
@@ -2502,6 +2513,7 @@ export class Producer {
 				if (c === undefined) return;
 				const abort = c instanceof Error ? c : undefined;
 				this.#sinks.delete(sink);
+				this.#apart.delete(sink);
 				if (sink.asker) this.#fills.leave(sink.asker);
 				for (const asker of sink.keptOut) this.#fills.leave(asker);
 				this.#leave(sink);
@@ -2589,6 +2601,39 @@ export class Producer {
 		if (!this.#counted.delete(sink)) return;
 		this.#live.replace({ before: sink.update.given(), gone: sink.update.held(), came: [] });
 		this.#subscribed();
+	}
+
+	// Count `sink`, a wire fetch's, in no demand when `history` says it registers reading only
+	// history, and this track reached all of it. Any later change counts it in again for good.
+	// Mirrors the Rust `Preferences::register`.
+	#history(sink: TrackState, history: boolean): void {
+		if (history) {
+			if (sink.closed.peek() !== undefined || !this.#reached(sink.update.peek()?.ranges ?? [{}])) return;
+			this.#apart.add(sink);
+			this.#unlive(sink);
+			this.#reportWanted();
+			return;
+		}
+		if (!this.#apart.delete(sink)) return;
+		this.#counted.add(sink);
+		this.#live.replace({ after: sink.update.given(), gone: [], came: sink.update.held() });
+		this.#subscribed();
+		this.#reportWanted();
+	}
+
+	// Whether `ranges`, a fetch's, read only history this track's own publisher reached: below its
+	// newest group, and that group too once it is whole, or any group while a handler serves fills,
+	// which answers a fetch past the live edge too. Mirrors the Rust `TrackState::reached`.
+	#reached(ranges: readonly Range[]): boolean {
+		if (this.#copy) return false;
+		const end = rangesEnd(ranges);
+		if (end === undefined || end === 0n) return false;
+		if (this.#fills.serving) return true;
+		if (this.#received === 0n) return false;
+		const newest = this.#received - 1n;
+		const entry = this.#cached.get(newest);
+		const whole = entry !== undefined && entry.group.closed.peek() === null && !hooks.groupHeadless(entry.group);
+		return end <= (whole ? this.#received : newest);
 	}
 
 	// Move the aggregates by `sink`'s `change`, counting it live when `joining` a live sink.
@@ -3805,6 +3850,9 @@ export class Subscriber {
 	// Whether this reads one group for a FETCH, which has no budget of its own: the publisher's
 	// maxAge alone bounds it.
 	#fetch = false;
+	// Whether a lite-07 publisher reads only named groups for its peer, a fetch, undefined until it
+	// says: see `hooks.fetches`.
+	#wireFetch?: boolean;
 	// The first frame a fetch asks of its group: a copy starting past it lacks its head.
 	#fetchFrom = 0;
 	// The first frame a wire publisher serves of each group, which it reads whole from there. Set
@@ -5021,8 +5069,11 @@ export class Subscriber {
 		const producer = this.#state.producer;
 		if (this.#resume || !producer || this.#left) return undefined;
 		const fills = fillsOf(producer);
+		// A wire fetch from a track's own publisher judges its holes with no handler open too, as
+		// a FETCH does: see #askRun.
+		const own = this.#wireFetch && !receivedCopy(producer);
 		// A fill already out can be joined even once its handler's handle closed.
-		if (fills.serving || fills.active) {
+		if (fills.serving || fills.active || own) {
 			drift ??= this.#drift();
 			const asker = this.#askerOf();
 			// A moving read floor retires only its prefix: what lies above it stays asked.
@@ -5060,7 +5111,10 @@ export class Subscriber {
 			const floor = fillFloor(producer, this.#window.start());
 			const { drops, refused } = this.#state;
 			const low = max(floor === undefined ? start : max(start, floor), passed);
-			const edge = min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
+			// A track's own publisher whose fills serve history answers every hole of a wire fetch past
+			// its live edge too. Mirrors the Rust `TrackState::fills_fetches`.
+			const fetches = own && fills.serving;
+			const edge = fetches ? end : min(end, max(this.#state.received.peek(), (fillEdge(producer) ?? -1n) + 1n));
 			const above = max(low, edge);
 			const unknown = this.#unknownRuns(budget, coverage);
 			const seen: Run[] = [];
@@ -5414,6 +5468,24 @@ export class Subscriber {
 	#askRun(start: bigint, end: bigint, asker: Asker): void {
 		const producer = this.#state.producer as Producer;
 		const fills = fillsOf(producer);
+		// With no handler open, a wire fetch from a track's own publisher finds a group it skipped
+		// below its newest one not found, as a FETCH does, rather than wait on a group its producer
+		// moved past. A fill already out still brings what it covers. Mirrors the Rust
+		// `TrackState::unfed`.
+		if (!fills.serving && this.#wireFetch && !receivedCopy(producer)) {
+			const skipped: Run[] = [];
+			for (const gap of runGaps(this.#asked, start, end)) {
+				const joined = fills.ask(gap.start, gap.end, asker);
+				for (const run of joined) insertRun(this.#asked, run.start, run.end);
+				skipped.push(...runGaps(joined, gap.start, gap.end));
+			}
+			for (const run of skipped) {
+				insertRun(this.#givenUp, run.start, run.end);
+				asker.refuse(run.start, run.end, new StreamError(StreamCode.NotFound, { message: "group not found" }));
+			}
+			if (skipped.length > 0) this.#fillsMoved(skipped);
+			return;
+		}
 		// Asked before and missed again, unless a fill still brings it.
 		const again = intersect(this.#asked, start, end).flatMap((run) =>
 			runGaps([...fills.covered(run.start, run.end, asker)], run.start, run.end),
@@ -5767,6 +5839,14 @@ export class Subscriber {
 		hooks.parked = (subscriber) => {
 			subscriber.#parks = true;
 			return subscriber;
+		};
+		hooks.fetches = (subscriber, fetches) => {
+			// Judged as it registers, as the Rust `Subscription::history` is: a fetch marked again
+			// changed, which counts it in the demand.
+			const registers = subscriber.#wireFetch === undefined;
+			subscriber.#wireFetch = fetches;
+			const producer = subscriber.#state.producer;
+			if (producer && !subscriber.#resume) apart(producer, subscriber.#state, registers && fetches);
 		};
 		hooks.wholeGroups = (subscriber, frameOf) => {
 			subscriber.#whole = frameOf;

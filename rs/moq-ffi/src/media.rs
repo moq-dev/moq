@@ -1047,7 +1047,7 @@ struct MediaStreamProducer {
 
 /// Imports a container into a broadcast, from chunks split anywhere such as a raw byte stream.
 ///
-/// Released before its finish, it ends each track with `Dropped` (seen elsewhere as `Internal`):
+/// Released before its finish, it ends each track with `Dropped` (a remote reader sees `Internal`):
 /// its input stopped mid-stream, and it serves no on-demand track. Still open when its broadcast
 /// closes, it ends them with `Unroutable`, which a moq-transport reader sees as `Internal`: its
 /// wire has no such code.
@@ -1061,8 +1061,8 @@ pub struct MoqMediaContainerProducer {
 /// Imports complete encoded frames onto one track.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
-/// as `Internal`) with no request handler, or when this producer served such a request and no
+/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
+/// `Internal`) with no request handler, or when this producer served such a request and no
 /// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
@@ -1074,8 +1074,8 @@ pub struct MoqMediaTrackProducer {
 /// Imports a video byte stream onto one track.
 ///
 /// Released before its finish, it ends its track cleanly while nobody wants it; a reader that still
-/// does is served by the broadcast's next request for the track, or reads `Dropped` (seen elsewhere
-/// as `Internal`) with no request handler, or when this producer served such a request and no
+/// does is served by the broadcast's next request for the track, or reads `Dropped` (a remote reader sees
+/// `Internal`) with no request handler, or when this producer served such a request and no
 /// reader joined since. Still open when its broadcast closes, it ends it with `Unroutable`, which a
 /// moq-transport reader sees as `Internal`: its wire has no such code.
 #[derive(uniffi::Object)]
@@ -1927,6 +1927,9 @@ impl MoqMediaCatalogConsumer {
 	/// reader that holds each update until its media reaches the update's timestamp passes its
 	/// playout delay instead, and reads in order every update it may still need: one stays
 	/// deliverable until it falls `delay` behind the live edge.
+	///
+	/// Resolves once the publisher confirms the catalog track, so a refused or missing catalog
+	/// fails here rather than on the first `next()`.
 	#[uniffi::constructor]
 	pub async fn subscribe(
 		broadcast: &MoqBroadcastConsumer,
@@ -1935,8 +1938,10 @@ impl MoqMediaCatalogConsumer {
 		broadcast
 			.driver
 			.watch(async {
-				let consumer =
-					hang::catalog::Consumer::new(broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?, delay);
+				let track = broadcast.inner.track(hang::catalog::Catalog::DEFAULT_NAME)?;
+				// Resolve on the consumer's own subscription, so a refusal of it fails here.
+				let mut consumer = hang::catalog::Consumer::new(track, delay);
+				kio::wait(|waiter| consumer.poll_info(waiter)).await?;
 				Ok(Arc::new(MoqMediaCatalogConsumer {
 					reads: Polled::new(consumer).supervised(broadcast.driver.clone()),
 				}))
@@ -2092,6 +2097,18 @@ mod catalog_tests {
 		assert!(catalog.set_section("video".into(), "{}".into()).is_err());
 		assert!(catalog.set_section("app".into(), "{".into()).is_err());
 		consumer.cancel();
+	}
+
+	/// A broadcast without a catalog fails the subscribe itself, not its first read.
+	#[tokio::test]
+	async fn subscribe_fails_on_a_missing_catalog() {
+		let broadcast = moq_net::broadcast::Info::new().produce();
+		let consumer = MoqBroadcastConsumer::new(broadcast.consume());
+		let subscribe = MoqMediaCatalogConsumer::subscribe(&consumer, std::time::Duration::ZERO);
+		let result = kio::clock::timeout(std::time::Duration::from_secs(5), subscribe)
+			.await
+			.expect("subscribe hung");
+		assert!(matches!(result, Err(MoqError::NotFound)), "{:?}", result.err());
 	}
 
 	/// Updates that arrive together reach a holding reader in order while it may still play them,

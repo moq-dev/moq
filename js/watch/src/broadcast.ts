@@ -115,7 +115,7 @@ function mergeRenditions<T extends Rendition>(
 				config.broadcast === undefined ? include.path : Path.tryResolve(include.path, config.broadcast);
 			const name = `${include.id}/${id}`;
 			if (target === undefined || taken.has(name)) continue;
-			const track = Catalog.track(id, config);
+			const track = Catalog.track(config, id);
 			const key = mediaKey(target, track);
 			if (seen.has(key)) continue;
 			const broadcast = target === base ? undefined : Path.relative(target, base);
@@ -153,7 +153,7 @@ function withIncludes(
 	for (const renditions of [root.video?.renditions, root.audio?.renditions]) {
 		for (const [id, config] of Object.entries(renditions ?? {})) {
 			const path = config.broadcast === undefined ? base : Path.tryResolve(base, config.broadcast);
-			if (path !== undefined) seen.add(mediaKey(path, Catalog.track(id, config)));
+			if (path !== undefined) seen.add(mediaKey(path, Catalog.track(config, id)));
 		}
 	}
 

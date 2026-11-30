@@ -445,7 +445,7 @@ export class Broadcast {
 			]) {
 				for (const [key, config] of Object.entries(entries ?? {})) {
 					taken.add(key);
-					taken.add(Catalog.track(key, config));
+					taken.add(Catalog.track(config, key));
 				}
 			}
 		});

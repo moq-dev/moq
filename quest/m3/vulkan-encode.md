@@ -83,6 +83,11 @@ Building it:
   - ash is already an optional dependency of moq-video (#4975, used by the
     `nvidia` feature). This backend's feature enables `dep:ash` the same way.
     wgpu-hal 30, under `render`, depends on the same 0.38.
+- Order: the render exporter tries `HARDWARE` candidates in table order with a
+  per-attempt route (`rs/moq-video/src/render/export.rs`), and VA-API's
+  readback probe succeeds on the Radeon, so this backend registers ahead of
+  VA-API or the studio keeps the CPU round trip (found re-reviewing
+  [moq-dev/moq#9643](https://github.com/moq-dev/moq/pull/9643)).
 - Packaging: Fedora's stock Mesa omits the H.264 and H.265 encoders. A device
   without the extensions is refused with an error naming them, and the
   hardware recipe reports them as missing instead of failing obscurely.
@@ -90,7 +95,9 @@ Building it:
 Test: an ignored hardware test in `just rs gpu`'s AMD branch renders on one
 `VkDevice` and exports `OPAQUE_FD` memory and a timeline. It encodes H.264
 and H.265 at two sizes, checks that the output decodes, and checks that the
-slots recycle. Gate the backend behind its own feature. Turn it on by default
+slots recycle. A second ignored test runs `render::Export::new` with
+`Kind::Auto` on the Radeon with both this backend and VA-API enabled and
+checks it picks this encoder over `Route::Gpu`. Gate the backend behind its own feature. Turn it on by default
 only if it costs nothing beyond cargo, per the rule in
 `rs/moq-video/Cargo.toml`.
 

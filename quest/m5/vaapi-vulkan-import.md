@@ -45,8 +45,9 @@ sync_file import, so an explicit-sync producer races it.
   node per surface makes `device()` per-node, so keep decode, resize, and
   encode on one node per DMA-BUF. Decided 2026-10-05: the producer puts the
   render node's `dev_t` in the surface, read from
-  its own `VK_EXT_physical_device_drm`, and VA-API opens that node. It is
-  the one device identity [GPU health](/quest/m4/gpu-health.md) keys by too.
+  its own `VK_EXT_physical_device_drm`, and VA-API opens that node.
+  [GPU health](/quest/m4/gpu-health.md) keys by `device_uuid` and uses the
+  node only as a lookup hint.
   It landed in #4975 as `frame::vulkan::Device { device_uuid, driver_uuid,
   render_node: Option<u64> }`. VA-API refuses a surface with no
   `render_node`, since it has no other way to pick a node.
@@ -56,6 +57,16 @@ sync_file import, so an explicit-sync producer races it.
   On the test host the iGPU is `renderD128` and an AMD card is `renderD129`.
 - Import the DMA-BUF with its modifier, and convert BGRA or RGBA to NV12
   through VPP. Refuse a modifier VA-API will not import rather than download.
+- Capability by handle type: a bare `vulkan: true` makes `reads_export` send
+  VA-API down the render exporter's GPU-only route
+  (`rs/moq-video/src/render/export.rs`), which exports `OPAQUE_FD`
+  (`render/export/vulkan.rs`) that this DMA-BUF import refuses, so the
+  exporter would skip VA-API instead of using the readback route that works
+  today. The candidate records which handle type it imports (`OPAQUE_FD` or
+  DMA-BUF), and the export sends VA-API through `Route::Readback` when the
+  handle types differ. A test checks that render export still picks VA-API
+  through readback (found re-reviewing
+  [moq-dev/moq#9643](https://github.com/moq-dev/moq/pull/9643)).
 
 Test: an ignored hardware test in `just rs gpu`'s Intel branch renders on the
 iGPU with Vulkan, exports a DMA-BUF image and an explicit-sync timeline, and
@@ -70,5 +81,5 @@ Public API: none; the surface landed in #4975. Wire: none.
 ## Related
 
 - [Vulkan Video encode on AMD](/quest/m3/vulkan-encode.md) - the AMD half of the same proof
-- [GPU capacity and health](/quest/m4/gpu-health.md) - reports per device keyed by the same render node `dev_t`
+- [GPU capacity and health](/quest/m4/gpu-health.md) - reports per device, keyed by `device_uuid`
 - [Video hardware validation](/quest/m5/video-hardware.md) - VA-API so far ran only on Meteor Lake

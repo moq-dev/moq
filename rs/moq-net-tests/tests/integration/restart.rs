@@ -478,6 +478,7 @@ dynamic_identity_tests! {
 
 /// A held track must not fill an old identity's cache from its replacement.
 async fn retired_fetch(version: &str, explicit: bool) {
+	let waits = version == "moq-lite-07-wip";
 	let version: Version = version.parse().unwrap();
 	let publisher = produce_origin(1);
 	let viewer = produce_origin(2);
@@ -518,15 +519,27 @@ async fn retired_fetch(version: &str, explicit: bool) {
 	write(&replacement_track, "new:1");
 	expect_restart(version, &mut announced, "live").await;
 
-	let fetched = track.fetch_group(1, None).await;
-	assert!(
-		fetched.is_err(),
-		"{version}: retired handle fetched replacement content"
-	);
+	// A lite-07 handle, pinned to the old identity, waits past its live edge for the old group, as
+	// any SUBSCRIBE does; an older FETCH is refused. Neither reads the replacement's.
+	let mut fetched = std::pin::pin!(track.fetch_group(1, None));
+	if !waits {
+		assert!(
+			fetched.as_mut().await.is_err(),
+			"{version}: retired handle fetched replacement content"
+		);
+	}
 	let mut cached = track.fetch_group(0, None).await.expect("old cache stays readable");
 	assert_eq!(cached.read_frame().await.unwrap().unwrap().payload.as_ref(), b"old:0");
 	write(&old_track, "old:1");
 	assert_eq!(read(&mut subscription).await, "old:1");
+	if waits {
+		let mut fetched = fetched.await.expect("the old group arrives");
+		assert_eq!(
+			fetched.read_frame().await.unwrap().unwrap().payload.as_ref(),
+			b"old:1",
+			"{version}: retired handle fetched replacement content"
+		);
+	}
 	if let Ok(late) = held.track("late")
 		&& let Ok(info) = late.info().await
 	{
@@ -700,12 +713,26 @@ async fn a_more_specific_source_cannot_fill_a_held_covering_track() {
 				..
 			}
 		));
-		assert!(
-			track.fetch_group(1, None).await.is_err(),
-			"{version}: covering handle fetched replacement"
-		);
+		// On lite-07 the held handle waits past its live edge for its own group, as any
+		// SUBSCRIBE does; an older FETCH is refused. Neither reads the replacement's.
+		let lite07 = name == "moq-lite-07-wip";
+		let mut fetched = std::pin::pin!(track.fetch_group(1, None));
+		if !lite07 {
+			assert!(
+				fetched.as_mut().await.is_err(),
+				"{version}: covering handle fetched replacement"
+			);
+		}
 		old.write(0, "old:1");
 		assert_eq!(read(&mut subscription).await, "old:1");
+		if lite07 {
+			let mut fetched = fetched.await.expect("the held group arrives");
+			assert_eq!(
+				fetched.read_frame().await.unwrap().unwrap().payload.as_ref(),
+				b"old:1",
+				"{version}: covering handle fetched replacement"
+			);
+		}
 	}
 }
 

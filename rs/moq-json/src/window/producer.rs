@@ -179,6 +179,11 @@ impl<T> Finished<T> {
 		self.inner.lock().unwrap().encoder.range()
 	}
 
+	/// A watch-only handle to the underlying track's subscriber demand.
+	pub fn demand(&self) -> moq_net::track::Demand {
+		self.inner.lock().unwrap().track.inner.demand()
+	}
+
 	/// Abort the track with `err`; see [`moq_net::track::Finished::abort`]. Readers still draining
 	/// get the clean end instead once every group below the end finished.
 	pub fn abort(self, err: moq_net::Error) -> Result<()> {

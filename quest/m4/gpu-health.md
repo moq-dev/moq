@@ -25,14 +25,20 @@ moq.pro's transcode admission shipped a local NVML adapter for NVIDIA on
 2026-11-13 and moved its upstream adoption to m3 (only needed once non-NVIDIA
 GPUs are added), so this quest moved from m3 to m4 on 2026-11-26.
 
-Decided 2026-10-05: one device identity wherever a render node exists, the
-render node's `dev_t`, shared with [VA-API import](/quest/m5/vaapi-vulkan-import.md).
+Decided 2026-10-05: the surface carries the render node's `dev_t` wherever
+one exists, which [VA-API import](/quest/m5/vaapi-vulkan-import.md) opens.
 NVIDIA's device UUID maps to its node through `VK_EXT_physical_device_drm`.
 The external GPU surface (#4975) carries that identity as
 `frame::vulkan::Device { device_uuid, driver_uuid, render_node: Option<u64> }`.
-`render_node` is absent when the exporter has no DRM render node; key such a
-device by its `device_uuid`, which every Vulkan device has, so a report never
-merges two devices or drops one.
+`render_node` is absent when the exporter has no DRM render node, and CARLA's
+bridge always passes `None` (`demo/carla/bridge/src/ffi.rs`) while the render
+exporter fills it (`rs/moq-video/src/render/export/vulkan.rs`), so keying by
+the render node when present would give one GPU two keys and split its
+session count. Key the process-wide record and the monitor by `device_uuid`,
+which every Vulkan device has, and use the render node only as a lookup hint
+for the sysfs, PMU, and uevent sources, resolved from the opened device when
+the surface omits it (found re-reviewing
+[moq-dev/moq#9643](https://github.com/moq-dev/moq/pull/9643)).
 
 Source audit, 2026-10-16: no single Linux interface spans the three vendors,
 so "vendor-neutral" describes the caller's API, not its data source. Each
@@ -131,5 +137,5 @@ Public API: a device capacity and health snapshot in moq-video. Wire: none.
 
 ## Related
 
-- [VA-API encodes an external Vulkan image](/quest/m5/vaapi-vulkan-import.md) - picks a render node by the same `dev_t`
+- [VA-API encodes an external Vulkan image](/quest/m5/vaapi-vulkan-import.md) - picks a render node by the surface's `dev_t`
 - [Vulkan Video encode on AMD](/quest/m3/vulkan-encode.md) - the AMD backend whose sessions this counts

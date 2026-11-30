@@ -8,8 +8,8 @@
 //! The relay is one origin serving three sessions: the peer, a bystander publishing a
 //! broadcast, and a bystander subscribing to it. Beyond "does not panic", each run asserts:
 //!
-//! - The bystander's subscriber reads every group its publisher wrote, one a second, in
-//!   order and byte for byte.
+//! - The bystander's subscriber reads every group its publisher wrote, one a second, once
+//!   each and byte for byte, in whatever order `recv_group` hands them out.
 //! - Once the peer is gone and the clock runs past every timeout, the origin holds what it
 //!   held for the bystander alone: the same pool charge, tasks, routes, cursors, and
 //!   listeners. The peer's session has finished, and nothing of its transport is held.
@@ -698,9 +698,12 @@ impl Relay {
 		}
 
 		let sent = self.bystander.sent.borrow();
-		let read = self.bystander.read.borrow();
+		// `recv_group` hands out a backlog newest first, so compare in the publisher's order:
+		// each payload leads with its group's big-endian index.
+		let mut read = self.bystander.read.borrow().clone();
+		read.sort();
 		assert!(
-			*read == *sent,
+			read == *sent,
 			"{:?}: the bystander read {} groups, not the {} it published, or not as published",
 			self.version,
 			read.len(),

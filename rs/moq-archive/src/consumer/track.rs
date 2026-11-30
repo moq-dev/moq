@@ -1,6 +1,7 @@
 //! One served track: its live feed of what the archive gains, and fills of what it holds.
 
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 
 use futures::future::{self, Either};
 use moq_net::track::{FillGroups, Position};
@@ -18,9 +19,25 @@ pub(super) struct Live {
 	timescale: Option<Timescale>,
 	/// The newest group, kept open since a later object may continue it.
 	open: Option<Open>,
+	/// How far it got, which a fill waiting past every stored group watches.
+	reach: kio::Producer<Reach>,
+}
+
+/// How far a live feed got.
+#[derive(Default)]
+pub(super) struct Reach {
 	/// One past the newest sequence fed, once the feed declared where it starts; fills serve
 	/// everything before that start.
 	next: Option<u64>,
+	/// Whether it ended, so it feeds nothing more.
+	over: bool,
+}
+
+impl Reach {
+	/// Whether it fed `sequence` or past it.
+	fn fed(&self, sequence: u64) -> bool {
+		self.next.is_some_and(|next| next > sequence)
+	}
 }
 
 struct Open {
@@ -55,22 +72,28 @@ impl Live {
 			producer,
 			timescale,
 			open: None,
-			next: None,
+			reach: kio::Producer::new(Reach::default()),
 		}
 	}
 
 	pub fn is_started(&self) -> bool {
-		self.next.is_some()
+		self.reach.read().next.is_some()
+	}
+
+	/// Watch how far it gets.
+	pub fn reach(&self) -> kio::Consumer<Reach> {
+		self.reach.consume()
 	}
 
 	/// Feed `objects`' entries from sequence `from` on, in order.
 	pub fn push(&mut self, objects: &[Arc<Object>], from: u64) -> Result<()> {
+		let mut next = self.reach.read().next;
 		for object in objects {
 			for (index, entry) in object.entries.iter().enumerate() {
 				if entry.sequence < from {
 					continue;
 				}
-				if self.next.is_none() {
+				if next.is_none() {
 					// Readers ask fills for everything older.
 					self.producer.start_at(entry.sequence)?;
 				}
@@ -79,8 +102,11 @@ impl Live {
 					_ => 0,
 				};
 				self.entry(entry, first)?;
-				self.next = Some(entry.sequence + 1);
+				next = Some(entry.sequence + 1);
 			}
+		}
+		if let Ok(mut reach) = self.reach.write() {
+			reach.next = next;
 		}
 		Ok(())
 	}
@@ -175,7 +201,7 @@ impl Live {
 				// An empty group stores no object, so the replay declares it never produces what
 				// the archive holds nothing for up to the end, and the end settles over it.
 				let fin = at.group.checked_add(u64::from(at.frame != 0)).ok_or(Error::Overflow)?;
-				let from = self.next.unwrap_or(0);
+				let from = self.reach.read().next.unwrap_or(0);
 				self.producer.skip_groups(from..fin);
 			}
 			End::Error(code) => {
@@ -184,17 +210,48 @@ impl Live {
 				drop(self.producer.clone().fail(err)?);
 			}
 		}
+		if let Ok(mut reach) = self.reach.write() {
+			reach.over = true;
+		}
 		Ok(())
 	}
 }
 
 /// Serve `fill` from the archive, a group at a time in the fill's order as its readers pick
 /// them up, until every group is answered or nobody waits on it.
-pub(super) async fn serve<S: ObjectStore>(shared: Arc<Shared<S>>, index: Arc<Mutex<Index>>, mut fill: FillGroups) {
+///
+/// A fetch asks for a group past every stored one too, which the recording may yet reach: it
+/// waits until the live feed `reach`es it, which caches it or passes over it, and is then served
+/// again, or until the feed ends without it, which drops it.
+pub(super) async fn serve<S: ObjectStore>(
+	shared: Arc<Shared<S>>,
+	index: Arc<Mutex<Index>>,
+	reach: kio::Consumer<Reach>,
+	mut fill: FillGroups,
+) {
 	while let Some(sequence) = fill.wanted_changed().await {
-		match sequence == fill.start().group && fill.floor() < sequence {
-			true => look_up(&shared, &index, &fill, sequence).await,
-			false => serve_group(&shared, &index, &fill, sequence, sequence).await,
+		if sequence == fill.start().group && fill.floor() < sequence {
+			look_up(&shared, &index, &fill, sequence).await;
+			continue;
+		}
+		if serve_group(&shared, &index, &fill, sequence, sequence).await {
+			continue;
+		}
+		let unwanted = std::pin::pin!(fill.unwanted(sequence));
+		// Whether the feed reached it, once it did or ended.
+		let reached = std::pin::pin!(reach.wait(|reach| match reach.over || reach.fed(sequence) {
+			true => Poll::Ready(reach.fed(sequence)),
+			false => Poll::Pending,
+		}));
+		let gone = match future::select(unwanted, reached).await {
+			// The index holds what the feed reached, unless the store lost it since.
+			Either::Right((Ok(true), _)) => !serve_group(&shared, &index, &fill, sequence, sequence).await,
+			Either::Right((Ok(false), _)) => true,
+			// Nobody waits on it, or the track is gone.
+			Either::Left(_) | Either::Right((Err(_), _)) => false,
+		};
+		if gone {
+			fill.drop_groups(sequence..sequence + 1);
 		}
 	}
 }
@@ -294,13 +351,15 @@ async fn load<S: ObjectStore>(
 /// Answer `fill`'s `key` with group `sequence` from the objects holding it, drop the run of
 /// sequences around it that the archive does not hold, or refuse it for now when the store
 /// fails. The group is the key's own, or one below it containing a time start.
+///
+/// Returns false, leaving it unanswered, when it lies past every group the index holds.
 async fn serve_group<S: ObjectStore>(
 	shared: &Shared<S>,
 	index: &Mutex<Index>,
 	fill: &FillGroups,
 	key: u64,
 	sequence: u64,
-) {
+) -> bool {
 	let frame = fill.frame_start(sequence);
 	let (holding, after, timed, timescale) = {
 		let index = index.lock().unwrap();
@@ -312,6 +371,8 @@ async fn serve_group<S: ObjectStore>(
 		(holding, after, timed, index.timescale)
 	};
 	let next = after.map_or(u64::MAX, |start| start.0);
+	// Past every group the index holds, which the recording may yet reach.
+	let ahead = after.is_none();
 
 	let mut objects = Vec::with_capacity(holding.len());
 	for (start, path) in &holding {
@@ -328,35 +389,44 @@ async fn serve_group<S: ObjectStore>(
 		let unwanted = std::pin::pin!(fill.unwanted(key));
 		let loaded = match future::select(unwanted, std::pin::pin!(load)).await {
 			// Every reader narrowed past it: the fill moves on to the groups it still owes.
-			Either::Left(_) => return,
+			Either::Left(_) => return true,
 			Either::Right((loaded, _)) => loaded,
 		};
 		match loaded {
 			Ok(object) => objects.push(object),
+			// Retention pruning the newest object says nothing of a group the recording has yet
+			// to reach.
+			Err(Error::NotFound(_)) if ahead => return false,
 			Err(Error::NotFound(_)) => {
 				fill.drop_groups(sequence..sequence + 1);
-				return;
+				return true;
 			}
 			Err(err) => {
 				// The store still lists it, so a later reader asks again.
 				tracing::warn!(%path, sequence, %err, "archived group is unavailable");
 				let err = moq_net::Error::Stream(moq_net::StreamError::Internal);
 				fill.refuse_groups(key..key + 1, err);
-				return;
+				return true;
 			}
 		}
 	}
 
 	let Some(first) = objects.first() else {
+		if ahead {
+			return false;
+		}
 		// Older than the oldest stored object: pruned, or never stored.
 		fill.drop_groups(0..next);
-		return;
+		return true;
 	};
 	let Some(position) = first.entries.iter().position(|entry| entry.sequence >= sequence) else {
+		if ahead {
+			return false;
+		}
 		// A gap after the object's last entry.
 		let last = first.entries.last().map_or(0, |entry| entry.sequence + 1);
 		fill.drop_groups(last..next);
-		return;
+		return true;
 	};
 	let found = &first.entries[position];
 	if found.sequence != sequence {
@@ -366,7 +436,7 @@ async fn serve_group<S: ObjectStore>(
 			_ => first.entries[position - 1].sequence + 1,
 		};
 		fill.drop_groups(gap..found.sequence);
-		return;
+		return true;
 	}
 	let start = match position {
 		0 => first.frame_start,
@@ -376,7 +446,7 @@ async fn serve_group<S: ObjectStore>(
 	// even for a tail that starts past it; an untimed one's all share its key.
 	if start > frame || (timed && start > 0) {
 		fill.drop_groups(sequence..sequence + 1);
-		return;
+		return true;
 	}
 
 	// The group's frames, with their indices, across every object holding it.
@@ -390,13 +460,13 @@ async fn serve_group<S: ObjectStore>(
 			_ => {
 				// A continuation went missing, so the group can't be served whole.
 				fill.drop_groups(sequence..sequence + 1);
-				return;
+				return true;
 			}
 		}
 	}
 
 	if !fill.is_wanted(key) {
-		return;
+		return true;
 	}
 	// Checked from the group's first stored frame on, skipped ones included, so a read
 	// starting mid-group refuses what a whole read does, as the live feed does: a group starts
@@ -409,17 +479,17 @@ async fn serve_group<S: ObjectStore>(
 		if *index == 0 && timestamp.value() != sequence {
 			tracing::warn!(sequence, "archived group's first frame is not at its key, refusing it");
 			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
-			return;
+			return true;
 		}
 		if decreases(timestamp, latest) {
 			tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
 			fill.refuse_groups(key..key + 1, moq_net::Error::TimestampMismatch);
-			return;
+			return true;
 		}
 		latest = Some(timestamp);
 	}
 	let Ok(Some(mut producer)) = fill.accept(sequence, None) else {
-		return;
+		return true;
 	};
 	for (index, stored) in stored {
 		if index < frame {
@@ -431,10 +501,11 @@ async fn serve_group<S: ObjectStore>(
 		if let Err(err) = written {
 			tracing::warn!(sequence, %err, "archived group is malformed");
 			let _ = producer.abort(err);
-			return;
+			return true;
 		}
 	}
 	let _ = producer.finish();
+	true
 }
 
 /// The served properties of a track stored with `info`: no max age, since the archive's
@@ -443,14 +514,7 @@ pub(super) fn info(info: &Info) -> Result<track::Info> {
 	Ok(track::Info::default()
 		.with_priority(info.priority)
 		.with_max_age(None)
-		.with_timescale(timescale(info)?))
-}
-
-/// A stored track's timescale, `None` when untimed.
-pub(super) fn timescale(info: &Info) -> Result<Option<Timescale>> {
-	info.timescale
-		.map(|timescale| Timescale::new(timescale).map_err(|_| Error::Timescale(timescale)))
-		.transpose()
+		.with_timescale(info.timescale))
 }
 
 /// Whether a stored frame's timestamp is below the newest before it in its group. An archive

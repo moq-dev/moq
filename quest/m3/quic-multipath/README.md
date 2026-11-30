@@ -82,10 +82,16 @@ Recommended, open to review:
     (`SO_REUSEPORT`), as migration needs.
   - Relays behind one anycast address or VIP forward a packet to its owner
     by the server ID in its connection ID (`[listen.lb.forward]`), so a
-    plain 5-tuple balancer works and a QUIC-LB-aware one only saves the hop.
+    plain 5-tuple balancer works for ingress and a QUIC-LB-aware one only
+    saves the hop. Forwarding is ingress-only: the owner replies from the
+    shared address, so the front end must pass those replies for any
+    backend (direct server return or stateless), not a NAT or conntrack VIP
+    that pinned the new tuple elsewhere (found re-reviewing [moq-dev/moq#9736](https://github.com/moq-dev/moq/pull/9736)).
     The io_uring runtime refuses `lb.id` today.
   - So the connection IDs issued for every path carry the same steering
-    byte and server ID as the first path's.
+    byte or server ID as the first path's. Worker steering and QUIC-LB
+    server IDs are mutually exclusive today (`moq-tokio`'s `backend.rs`
+    refuses both), so a deployment uses one or the other.
   - A path of the other address family goes only to the relay's
     `preferred_address` of that family, the one other address known to be
     the same relay.

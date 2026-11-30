@@ -104,9 +104,14 @@ public final class Request: Sendable {
         Session(try await ffi.accept(publish: publish?.ffi, consume: consume?.ffi))
     }
 
-    /// Reject the session with an application error code; 401 and 403 map to unauthorized.
+    /// Reject the session with an application error code, sent verbatim.
     public func reject(code: UInt16) async throws {
         try await ffi.reject(code: code)
+    }
+
+    /// Reject the session as unauthorized: its credentials don't grant what it asked for.
+    public func rejectUnauthorized() async throws {
+        try await ffi.rejectUnauthorized()
     }
 
     /// Cancel any in-flight `accept()` or `reject()` call.

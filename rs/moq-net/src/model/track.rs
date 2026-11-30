@@ -699,6 +699,33 @@ impl FeedStart {
 	}
 }
 
+/// Which groups a subscription upstream feeds a copy, as its session last said: only those
+/// arrive without a fill.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Fed {
+	/// Every group it reaches: a track's own publisher's, or a copy whose subscription covers
+	/// whatever its readers ask.
+	#[default]
+	All,
+	/// Only these groups. None when its session holds no subscription for it, so nothing
+	/// reaches it but what fills answer.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	Groups(RangeSet<u64>),
+}
+
+impl Fed {
+	/// No subscription feeds the copy.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn none() -> Self {
+		Self::Groups(RangeSet::new())
+	}
+
+	/// Whether nothing reaches the copy but what fills answer.
+	fn is_none(&self) -> bool {
+		matches!(self, Self::Groups(groups) if groups.is_empty())
+	}
+}
+
 /// Whether a track is a copy received from a remote publisher, and what its readers' range
 /// starts resolve against. Each step replaces the last.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1022,11 +1049,14 @@ pub(crate) struct TrackState {
 	// creation, and only a session's copy goes idle: when its upstream subscription ends
 	// with the copy still held, until the route's answer shows in the cache.
 	feed: Feed,
-	// No subscription feeds this copy: its session holds none upstream for it, so nothing
-	// reaches it but what fills answer. Set and cleared only by the session, from its own
-	// state, never judged from the cache. A bounded read's holes are then misses up to its
-	// end at once, with nothing to wait for (see [`Self::nothing_arrives`]).
-	unfed: bool,
+	// The groups a subscription upstream feeds this copy. Set only by the session, from its
+	// own state, never judged from the cache. A bounded read's holes in history the copy
+	// reached that no subscription feeds are misses at once, with nothing to wait for (see
+	// [`Self::nothing_arrives`] and `Misses::judge`).
+	fed: Fed,
+	// Bumped whenever `fed` changes, so a fetch waiting on a group the feed no longer covers
+	// judges it again.
+	fed_revision: u64,
 	// The route's live feed starts past a gap after everything cached, so the cache
 	// below this group is unjudgeable for readers with a finite delay budget.
 	live_floor: Option<u64>,
@@ -1801,6 +1831,41 @@ impl TrackState {
 					.all(|(_, hole)| hole.stale_budget().is_none_or(|stale| budget <= stale)))
 	}
 
+	/// Whether fills answer `subscription`, an [exact bounded](Subscription::exact_bounded)
+	/// read, so it needs no subscription upstream: it ends within the
+	/// [history reached](Self::reached_end), or the track's own publisher serves fetches.
+	fn reached(&self, subscription: &Subscription) -> bool {
+		subscription.exact_bounded()
+			&& subscription.end().is_some_and(|end| {
+				end > 0 && (self.fills_fetches() || self.reached_end().is_some_and(|reached| end <= reached))
+			})
+	}
+
+	/// Whether this is a track's own publisher's copy with a fill handler, which answers a
+	/// fetch's every miss, past its live edge too. A received copy's handler is its session,
+	/// which only an accepted copy is known not to be, and a logical track caches nothing.
+	pub(super) fn fills_fetches(&self) -> bool {
+		self.own_publisher() && self.fills.read().has_handlers()
+	}
+
+	/// Whether this is a track's own publisher's copy, which nothing feeds but its producer.
+	pub(super) fn own_publisher(&self) -> bool {
+		self.routes.is_none() && self.minted() && !self.anchors.received()
+	}
+
+	/// The end, exclusive, of the history this track reached: below the newest key it holds or
+	/// its upstream reported, and that group too once it is held whole. The newest group may
+	/// still be growing, which only a feed delivers, and a key past it may yet be produced.
+	fn reached_end(&self) -> Option<u64> {
+		let newest = (self.max_key)
+			.max(self.newest_produced)
+			.max(self.cache.largest().map(|largest| largest.group))
+			.max(self.object_edge.map(|((group, _), _)| group))?;
+		let whole = (self.covering_group(newest, 0))
+			.is_some_and(|group| group.live_first_frame() == Some(0) && group.is_finished());
+		Some(newest.saturating_add(whole.into()))
+	}
+
 	/// The upstream publisher's Largest Object, unless a frame or group received since its
 	/// report outdates it, even one the cache has since evicted.
 	fn object_edge(&self) -> Option<(u64, u64)> {
@@ -1828,7 +1893,7 @@ impl TrackState {
 
 	/// [`Self::ask`] for a [`Subscriber::refresh`] caller, who waits for the request to be
 	/// sent and withdraws it by dropping the [`Refreshing`].
-	fn request(state: &kio::UncountedConsumer<TrackState>) -> Refreshing {
+	fn request(state: &kio::ConsumerPassive<TrackState>) -> Refreshing {
 		let Some((at, subscriptions)) = Self::admit(state.read(), Ask::Refresh) else {
 			return Refreshing::done();
 		};
@@ -4584,14 +4649,14 @@ impl TrackState {
 	/// Whether nothing more reaches the cache but what fills answer: the track was aborted,
 	/// reached its end, or its session holds no subscription that feeds it.
 	pub(super) fn nothing_arrives(&self) -> bool {
-		self.outcome.aborted().is_some() || self.is_complete() || self.unfed
+		self.outcome.aborted().is_some() || self.is_complete() || self.fed.is_none()
 	}
 
 	/// Whether a bounded window reads from the cache: whenever readers may, and on a copy no
 	/// subscription feeds, whose groups in the window are the groups themselves however old
 	/// its live edge is. An open window still waits for the feed.
 	fn serves_bounded(&self, window: &Window) -> bool {
-		self.readable() || self.unfed && window.end().is_some()
+		self.readable() || self.fed.is_none() && window.end().is_some()
 	}
 
 	/// Whether the live edge reached `fin`, counting a gap up to it that was wholly given up
@@ -6660,19 +6725,27 @@ impl Producer {
 		}
 	}
 
-	/// Whether a subscription feeds this copy: its session holds one upstream for it, or
-	/// none, so nothing reaches it but what fills answer. Only the session knows, from its
-	/// own state; the cache never tells. While unfed, a bounded read's holes are misses up
-	/// to its end at once, and it reads the cache whether or not the copy is idle.
+	/// Which groups a subscription upstream feeds this copy. Only the session knows, from its
+	/// own state; the cache never tells. A bounded read's holes in history the copy reached
+	/// that `fed` leaves out are misses at once, and while nothing feeds it, it reads the
+	/// cache whether or not the copy is idle.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn set_unfed(&self, unfed: bool) {
+	pub(crate) fn set_fed(&self, fed: Fed) {
 		// Unchanged wakes nobody: every write wakes the readers.
-		if self.state.read().unfed == unfed {
+		if self.state.read().fed == fed {
 			return;
 		}
 		if let Ok(mut state) = self.modify() {
-			state.unfed = unfed;
+			state.fed = fed;
+			state.fed_revision += 1;
 		}
+	}
+
+	/// Whether `subscription` reads only history this copy already reached, which its fills
+	/// answer without a subscription upstream.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn reached(&self, subscription: &Subscription) -> bool {
+		self.state.read().reached(subscription)
 	}
 
 	/// The group of the newest Largest Object the upstream publisher's answers reported,
@@ -6994,7 +7067,7 @@ impl Producer {
 	/// handle is weak, so holding one neither keeps the track alive nor pins its
 	/// cached groups.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.uncounted())
+		Demand::new(self.name.clone(), self.state.passive())
 	}
 
 	/// Get a consumer handle for this in-process track.
@@ -7002,7 +7075,7 @@ impl Producer {
 	/// Unlike a wire subscription, the info is already known, so a subscription
 	/// opened from this handle resolves immediately.
 	pub fn consume(&self) -> Consumer {
-		Consumer::new(self.name.clone(), self.state.uncounted().consume_uncounted())
+		Consumer::new(self.name.clone(), self.state.passive().consume_passive())
 	}
 
 	/// Subscribing to this in-process track, resolving synchronously.
@@ -7034,7 +7107,7 @@ impl Producer {
 			inner: Inner::Plain(Cursor::new(self.state.consume(), subscription, None)),
 			// A producer-side (in-process) subscribe is not egress: stay untagged.
 			stats: stats::Scope::default(),
-			_stats_sub: stats::Subscription::default(),
+			stats_sub: Some(stats::Subscription::default()),
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -7212,6 +7285,12 @@ impl Finished {
 /// Keep taking fills until it drops: a reader waits on its fill until it is answered or
 /// dropped, so a handle left alive but unread stalls that reader.
 ///
+/// On the track's own publisher a fetch ([`Consumer::fetch_group`], or a peer's bounded read of
+/// named groups) also asks for groups past the newest one produced. A handler that may still
+/// produce such a group, as a store still recording does, leaves it unanswered while keeping the
+/// fill: the live feed delivering it answers the fill. [`FillGroups::drop_groups`] says it never
+/// will be.
+///
 /// A live handle also lets a reader at a frame a group copy shed replay it: a [`FillGroups`] of
 /// that one group from that frame asks for a flight, a copy of its own paced by the readers
 /// riding it, which they leave for the copy ahead once it holds their frame within reach.
@@ -7254,7 +7333,8 @@ impl Requests {
 
 	/// The next run of groups readers miss, to serve via [`FillGroups::accept`] and
 	/// [`FillGroups::drop_groups`], including the group containing a reader's time start that
-	/// no group the cache holds places (see [`FillGroups::floor`]).
+	/// no group the cache holds places (see [`FillGroups::floor`]), and a fetch's groups past the
+	/// newest one produced (see [`Requests`]).
 	///
 	/// A relay fetches the run upstream; an origin serves the groups its cache evicted
 	/// from its own store, as `moq-archive` does. Errors once the track is aborted.
@@ -7275,7 +7355,7 @@ impl Requests {
 
 	/// Watch subscriber demand without keeping the track alive.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.uncounted())
+		Demand::new(self.name.clone(), self.state.passive())
 	}
 }
 
@@ -7730,7 +7810,7 @@ impl AbortHandle {
 #[derive(Clone)]
 pub(super) struct TrackWeak {
 	key: Key,
-	state: kio::UncountedProducer<TrackState>,
+	state: kio::ProducerPassive<TrackState>,
 }
 
 impl TrackWeak {
@@ -7738,7 +7818,7 @@ impl TrackWeak {
 		let meta = state.read().meta;
 		Self {
 			key: Key { name, meta },
-			state: state.uncounted(),
+			state: state.passive(),
 		}
 	}
 
@@ -7768,8 +7848,8 @@ impl TrackWeak {
 	}
 
 	/// Read the cached track without joining its demand.
-	pub(super) fn peek(&self) -> kio::UncountedConsumer<TrackState> {
-		self.state.consume_uncounted()
+	pub(super) fn peek(&self) -> kio::ConsumerPassive<TrackState> {
+		self.state.consume_passive()
 	}
 
 	/// The broadcast lookup key (clone is a refcount bump, and the same name `Arc` is shared
@@ -7908,7 +7988,7 @@ impl super::WeakEntry for TrackWeak {
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
 	name: Arc<str>,
-	state: kio::UncountedProducer<TrackState>,
+	state: kio::ProducerPassive<TrackState>,
 	// The value `poll_wanted_changed` last returned, or `None` before it returned any.
 	prev: Option<bool>,
 }
@@ -7920,7 +8000,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(name: Arc<str>, state: kio::UncountedProducer<TrackState>) -> Self {
+	fn new(name: Arc<str>, state: kio::ProducerPassive<TrackState>) -> Self {
 		Self {
 			name,
 			state,
@@ -8032,7 +8112,7 @@ impl Demand {
 	pub fn poll_closed(&self, waiter: &kio::Waiter) -> Poll<Result<()>> {
 		TrackState::settle(
 			self.state
-				.consume_uncounted()
+				.consume_passive()
 				.poll(waiter, |state| state.poll_outcome(waiter)),
 		)
 	}
@@ -8118,7 +8198,7 @@ pub(super) enum DemandState {
 /// A watch-only handle to a track's live arrivals.
 // Legacy fetch batches share one ledger read per poll.
 pub(crate) struct Arrivals {
-	state: kio::UncountedConsumer<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 }
 
 #[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -8245,12 +8325,12 @@ pub struct Consumer {
 #[derive(Clone)]
 enum Source {
 	/// One track instance, from its producer or request.
-	Track(kio::UncountedConsumer<TrackState>),
+	Track(kio::ConsumerPassive<TrackState>),
 	/// Whatever the broadcast serves under the name when a request is made, asking for
 	/// the track only then. Once the broadcast has ended, the track it served when the
 	/// handle was made, if any: a handle already handed out keeps reading it. Boxed so the
 	/// handle stays small.
-	Broadcast(Box<broadcast::Consumer>, Option<kio::UncountedConsumer<TrackState>>),
+	Broadcast(Box<broadcast::Consumer>, Option<kio::ConsumerPassive<TrackState>>),
 }
 
 impl Consumer {
@@ -8272,7 +8352,7 @@ impl Consumer {
 		self.with_state(|state| state?.read().outcome.end()?.error.clone())
 	}
 
-	fn new(name: Arc<str>, state: kio::UncountedConsumer<TrackState>) -> Self {
+	fn new(name: Arc<str>, state: kio::ConsumerPassive<TrackState>) -> Self {
 		let (broadcast, meta) = {
 			let state = state.read();
 			(state.broadcast.clone(), state.meta)
@@ -8294,7 +8374,7 @@ impl Consumer {
 		key: Key,
 		info: Arc<broadcast::Info>,
 		broadcast: broadcast::Consumer,
-		current: Option<kio::UncountedConsumer<TrackState>>,
+		current: Option<kio::ConsumerPassive<TrackState>>,
 	) -> Self {
 		Self {
 			name: key.name,
@@ -8328,7 +8408,7 @@ impl Consumer {
 
 	/// Run `f` on the track instance this handle reads now, without joining its consumer
 	/// count: `None` when an open broadcast serves nothing under the name now.
-	fn with_state<R>(&self, f: impl FnOnce(Option<&kio::UncountedConsumer<TrackState>>) -> R) -> R {
+	fn with_state<R>(&self, f: impl FnOnce(Option<&kio::ConsumerPassive<TrackState>>) -> R) -> R {
 		match &self.source {
 			Source::Track(state) => f(Some(state)),
 			Source::Broadcast(broadcast, current) => f(broadcast.peek_track(&self.key(), current.as_ref()).as_ref()),
@@ -8383,6 +8463,11 @@ impl Consumer {
 	pub fn subscribe(&self, subscription: impl Into<Option<Subscription>>) -> kio::Pending<Subscribing> {
 		let (state, subscription) = self.resolve(Some(&subscription.into().unwrap_or_default()));
 		let subscription = subscription.expect("a subscription was requested");
+		// A read naming every group it reads, as a lite-07 peer's fetch, counts as the fetch a
+		// FETCH would, as it is requested, rather than as a subscription or viewer.
+		if subscription.read().fetches() {
+			self.stats.fetch();
+		}
 
 		kio::Pending::new(Subscribing {
 			name: self.name.clone(),
@@ -8719,6 +8804,15 @@ impl Consumer {
 		routes.serving()
 	}
 
+	/// Whether `subscription` reads only history the track this handle reads already
+	/// reached; see [`TrackState::reached`].
+	pub(super) fn reached(&self, subscription: &Subscription) -> bool {
+		if let Some(serving) = self.serving() {
+			return serving.reached(subscription);
+		}
+		self.with_state(|state| state.is_some_and(|state| state.read().reached(subscription)))
+	}
+
 	/// Ask the identity this handle reads for a new group; see [`Subscriber::ask`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	fn ask(&self, ask: Ask) {
@@ -8768,7 +8862,9 @@ impl Consumer {
 	/// (past the final key, or no [`Requests`] on the track), the handler's
 	/// rejection (a relay's upstream miss is [`StreamError::NotFound`](StreamError::NotFound)),
 	/// or the track's abort error if it's already closed. A miss queues a one-group [`FillGroups`],
-	/// which concurrent fetches of the same key join.
+	/// which concurrent fetches of the same key join. A key past the live edge of a track fed
+	/// over lite-07 waits for the group, as a subscription would; the track's own publisher
+	/// asks its [`Requests`] for it at once.
 	pub fn fetch_group(&self, key: u64, options: impl Into<Option<group::Fetch>>) -> kio::Pending<Fetching> {
 		self.fetching(
 			key,
@@ -8981,35 +9077,6 @@ impl Consumer {
 				Some(routes) => routes.largest_finished(position),
 				None => cache.largest_finished(position),
 			}
-		})
-	}
-
-	/// Non-blocking snapshot of this hop's live edge (`Some((position, ended))` when known,
-	/// `None` when unknown, e.g. a relay copy whose upstream has not answered yet).
-	#[cfg(feature = "async")]
-	pub(crate) fn live_edge(&self) -> Option<(Option<Position>, bool)> {
-		self.with_state(|state| {
-			let state = state?;
-			let state = state.read();
-			if let Some(routes) = state.routes.clone() {
-				drop(state);
-				return routes.serving()?.live_edge();
-			}
-			if !state.readable() {
-				return None;
-			}
-			let ended = state.outcome.is_final() || state.declared().is_some();
-			let pos = state.cache.largest();
-			let known = match state.edge {
-				EdgeSource::Cache => true,
-				EdgeSource::Answer { answered } => answered || ended,
-				EdgeSource::FirstGroup { .. } => pos.is_some() || ended,
-			};
-			if !known {
-				return None;
-			}
-			let largest_ended = pos.is_some_and(|p| state.cache.largest_finished(p));
-			Some((pos, largest_ended))
 		})
 	}
 
@@ -9254,6 +9321,14 @@ impl Subscribing {
 		}
 
 		let resume = self.state.read().routes.clone();
+		// Resolved, so a history read is judged now: a logical track asks the copy serving it
+		// too, which holds what the front has not read yet.
+		self.subscription.settle(|subscription| {
+			self.state.read().reached(subscription)
+				|| (resume.as_ref())
+					.and_then(|routes| routes.serving())
+					.is_some_and(|copy| copy.reached(subscription))
+		});
 		let inner = match resume {
 			Some(resume) => Inner::Resume(
 				Box::new(resume.subscribe(self.subscription.clone())),
@@ -9264,13 +9339,16 @@ impl Subscribing {
 			),
 			None => Inner::Plain(Cursor::new(self.state.clone(), self.subscription.clone(), self.front())),
 		};
+		// A fetch counted as one when it was requested, and counts as a subscription and viewer
+		// only once a change makes it live (see `Subscriber::joined`).
+		let stats_sub = (!self.subscription.read().fetches()).then(|| self.stats.subscribe());
 		Poll::Ready(Ok(Subscriber {
 			name: self.name.clone(),
 			broadcast: self.broadcast.clone(),
 			info,
 			inner,
 			stats: self.stats.clone(),
-			_stats_sub: self.stats.subscribe(),
+			stats_sub,
 			largest: Reported::default(),
 			parks: false,
 			held: None,
@@ -9323,7 +9401,7 @@ impl Resolving {
 			name: self.name.clone(),
 			meta: self.state.read().meta,
 			broadcast: self.broadcast.clone(),
-			source: Source::Track(self.state.uncounted()),
+			source: Source::Track(self.state.passive()),
 			stats: self.stats.clone(),
 			largest: None,
 		}
@@ -9530,7 +9608,7 @@ impl Fetching {
 		// Hand back a consumer sitting where the caller asked rather than at the group's
 		// own start. Coverage was checked first, so this can only skip frames they excluded.
 		let expiry: Arc<dyn group::Expiry> = Arc::new(FetchExpiry {
-			state: state.uncounted(),
+			state: state.passive(),
 			cache,
 			reading: Reading::new(state.clone()),
 			key,
@@ -9649,8 +9727,9 @@ pub struct Subscriber {
 	// (no-op) for an untagged track.
 	stats: stats::Scope,
 	// The subscription guard: bumps `subscriptions` (and the egress viewer refcount)
-	// while held, closing them on drop. Empty (no-op) for an untagged track.
-	_stats_sub: stats::Subscription,
+	// while held, closing them on drop. Empty (no-op) for an untagged track, and none
+	// while the subscriber is a fetch, which counted in `fetches` instead.
+	stats_sub: Option<stats::Subscription>,
 	largest: Reported,
 	/// Whether a read past a bounded window's end parks rather than ending: a wire
 	/// publisher's, whose peer would read the end of its stream as the track's.
@@ -9883,7 +9962,7 @@ impl Drift {
 
 /// Keeps one handed-out group tied to the subscription whose cursor selected it.
 struct GroupExpiry {
-	state: kio::UncountedConsumer<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 	/// The track's cache account, whose wakes judge a group with nothing above it without
 	/// locking `state`.
 	cache: Arc<cache::Track>,
@@ -9907,7 +9986,7 @@ enum Successors {
 
 /// Keeps one fetched group tied to the publisher's max age.
 struct FetchExpiry {
-	state: kio::UncountedConsumer<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 	/// See [`GroupExpiry::cache`].
 	cache: Arc<cache::Track>,
 	reading: Reading,
@@ -9926,7 +10005,7 @@ impl Reading {
 	}
 
 	/// The same hold on the copy a reader moved to, unless the group already ended.
-	fn moved(&self, track: &kio::UncountedConsumer<TrackState>) -> Self {
+	fn moved(&self, track: &kio::ConsumerPassive<TrackState>) -> Self {
 		let held = self.0.lock().unwrap_or_else(PoisonError::into_inner).is_some();
 		Self(Mutex::new(held.then(|| track.consume())))
 	}
@@ -11402,6 +11481,8 @@ struct Filter {
 	arrived: Vec<u64>,
 	/// The time starts [`Self::window`] looks up from the track's history, each asked once.
 	lookups: Vec<Lookup>,
+	/// Whether the window is a fetch, as of [`Self::resolved`]; see [`demand::Prefs::fetches`].
+	fetch: bool,
 }
 
 impl Cursor {
@@ -11426,6 +11507,7 @@ impl Cursor {
 			);
 			let filter = Filter {
 				window,
+				fetch: preferences.fetches(),
 				resolved: ranges_revision,
 				revision: 0,
 				stale: false,
@@ -11686,6 +11768,7 @@ impl Cursor {
 					Change::Edit(changes) => changes.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
 					Change::All(ranges) => ranges.iter().map(|(key, _)| *key).collect(),
 				};
+				self.filter.fetch = preferences.fetches();
 				(preferences.revision, change, since_of(&preferences, keys))
 			})
 		};
@@ -11930,7 +12013,10 @@ impl Cursor {
 			id,
 			None,
 			window.named(),
-			window.end(),
+			window.end().map(|end| miss::Bound {
+				end,
+				fetch: self.filter.fetch,
+			}),
 			target,
 			&self.record.delivered,
 			&drift,
@@ -12693,7 +12779,7 @@ impl Cursor {
 	fn deliver(&self, group: group::Consumer) -> group::Consumer {
 		let key = group.start;
 		group.with_expiry(Arc::new(GroupExpiry {
-			state: self.state.uncounted(),
+			state: self.state.passive(),
 			cache: self.cache.clone(),
 			reading: Reading::new(self.state.clone()),
 			subscription: self.subscription.consume(),
@@ -12865,7 +12951,10 @@ impl Cursor {
 				(from, revision, cap),
 				window.missable_groups(),
 				window.named(),
-				window.end(),
+				window.end().map(|end| miss::Bound {
+					end,
+					fetch: self.filter.fetch,
+				}),
 				|span| {
 					let end = cap.map_or(*span.end(), |cap| (*span.end()).min(cap.saturating_sub(1)));
 					if cap == Some(0) || *span.start() > end {
@@ -13687,8 +13776,8 @@ pub struct Control {
 /// The track a reader's refresh asks: its own, or for a front's reader, the copy serving it.
 #[derive(Clone)]
 enum Target {
-	Plain(kio::UncountedConsumer<TrackState>),
-	Front(kio::UncountedConsumer<TrackState>),
+	Plain(kio::ConsumerPassive<TrackState>),
+	Front(kio::ConsumerPassive<TrackState>),
 }
 
 impl Target {
@@ -13703,8 +13792,8 @@ impl Target {
 /// What a [`Control`] needs to republish a plain cursor's [`Published`] window.
 #[derive(Clone)]
 struct Republish {
-	state: kio::UncountedConsumer<TrackState>,
-	published: kio::UncountedProducer<Published>,
+	state: kio::ConsumerPassive<TrackState>,
+	published: kio::ProducerPassive<Published>,
 }
 
 impl Republish {
@@ -13811,8 +13900,8 @@ impl Subscriber {
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn consume(&self) -> Consumer {
 		let state = match &self.inner {
-			Inner::Plain(cursor) => cursor.state.uncounted(),
-			Inner::Resume(_, logical) => logical.state.uncounted(),
+			Inner::Plain(cursor) => cursor.state.passive(),
+			Inner::Resume(_, logical) => logical.state.passive(),
 		};
 		Consumer::new(self.name.clone(), state)
 	}
@@ -13823,8 +13912,8 @@ impl Subscriber {
 			Inner::Plain(cursor) => Control {
 				subscription: cursor.subscription.clone(),
 				republish: Some(Republish {
-					state: cursor.state.uncounted(),
-					published: cursor.published.uncounted(),
+					state: cursor.state.passive(),
+					published: cursor.published.passive(),
 				}),
 				mirror: None,
 				target: self.target(),
@@ -13840,8 +13929,8 @@ impl Subscriber {
 
 	fn target(&self) -> Target {
 		match &self.inner {
-			Inner::Plain(cursor) => Target::Plain(cursor.state.uncounted()),
-			Inner::Resume(_, logical) => Target::Front(logical.state.uncounted()),
+			Inner::Plain(cursor) => Target::Plain(cursor.state.passive()),
+			Inner::Resume(_, logical) => Target::Front(logical.state.passive()),
 		}
 	}
 
@@ -15294,6 +15383,7 @@ impl Subscriber {
 			false => channel.restate(subscription)?,
 		}
 		channel.stamp(since)?;
+		self.joined();
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
@@ -15305,6 +15395,14 @@ impl Subscriber {
 		// Retire the gaps the ranges left behind now, not on the next read.
 		self.settle_record(None);
 		Ok(())
+	}
+
+	/// Count a fetch a change made live as a subscription and viewer from now on, its fetch
+	/// still counted. Once it counts as one, nothing changes that.
+	fn joined(&mut self) {
+		if self.stats_sub.is_none() && !self.preferences().read().fetches() {
+			self.stats_sub = Some(self.stats.subscribe());
+		}
 	}
 
 	/// Apply `edit` to this subscriber's preferences, costing the ranges it names: only the
@@ -15329,6 +15427,7 @@ impl Subscriber {
 		};
 		channel.edit(edit)?;
 		channel.stamp(since)?;
+		self.joined();
 		match &mut self.inner {
 			Inner::Plain(cursor) => {
 				cursor.sync();
@@ -15561,7 +15660,7 @@ pub struct Refreshing {
 /// logical track is open, it asks the copy serving next, so only the logical track closing
 /// rejects it.
 struct Failover {
-	logical: kio::UncountedConsumer<TrackState>,
+	logical: kio::ConsumerPassive<TrackState>,
 	routes: super::resume::Consumer,
 	/// The route generation of the copy last asked.
 	asked: u64,
@@ -15614,7 +15713,7 @@ impl Failover {
 
 /// A caller's claim on a pending request: [`Refreshing`] without the parked waiter.
 struct Ticket {
-	state: kio::UncountedConsumer<TrackState>,
+	state: kio::ConsumerPassive<TrackState>,
 	subscriptions: SubscriptionsLock,
 	epoch: u64,
 }
@@ -15637,7 +15736,7 @@ impl Refreshing {
 	}
 
 	/// A request on the logical track `logical`, asking the copy its routes serve.
-	fn front(logical: &kio::UncountedConsumer<TrackState>) -> Self {
+	fn front(logical: &kio::ConsumerPassive<TrackState>) -> Self {
 		let Some(routes) = logical.read().routes.clone() else {
 			return Self::done();
 		};
@@ -16405,7 +16504,7 @@ impl Request {
 
 	/// A [`Consumer`] for the eventual track, usable before the request is accepted.
 	pub fn consume(&self) -> Consumer {
-		Consumer::new(self.name.clone(), self.state.uncounted().consume_uncounted())
+		Consumer::new(self.name.clone(), self.state.passive().consume_passive())
 	}
 
 	/// Create a [`Requests`] handle that serves on-demand fetches of uncached
@@ -16417,7 +16516,7 @@ impl Request {
 
 	/// Watch subscriber demand without keeping the track alive.
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.name.clone(), self.state.uncounted())
+		Demand::new(self.name.clone(), self.state.passive())
 	}
 
 	/// Join the eventual track's demand, for a request made through its broadcast.
@@ -16427,8 +16526,8 @@ impl Request {
 	}
 
 	/// Read the eventual track without joining its demand.
-	pub(super) fn peek(&self) -> kio::UncountedConsumer<TrackState> {
-		self.state.uncounted().consume_uncounted()
+	pub(super) fn peek(&self) -> kio::ConsumerPassive<TrackState> {
+		self.state.passive().consume_passive()
 	}
 
 	/// Mark this request as taken by a dynamic handler, which alone decides its answer.
@@ -18405,7 +18504,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: false,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		for (object, ok) in [(50, false), (100, true)] {
@@ -18473,7 +18572,7 @@ mod test {
 					first_id: 3,
 					extensions: true,
 					has_end: false,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
@@ -18509,7 +18608,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: true,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		// A group of `objects` objects 0.., then its END_OF_GROUP, offered each answer.
@@ -38379,7 +38478,7 @@ mod test {
 		producer.start_at(3).unwrap();
 		write_group(&producer, 3);
 		// No subscription feeds the copy, so nothing below the start arrives but what a fill does.
-		producer.set_unfed(true);
+		producer.set_fed(Fed::none());
 		let terms = || {
 			Subscription::default()
 				.with_ranges([Range::groups(0..)])
@@ -40468,7 +40567,7 @@ mod test {
 				first_id: first,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			}
 		}
@@ -41298,7 +41397,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: false,
-			fetchable: true,
+			hole: None,
 			last: None,
 		})
 		.unwrap();
@@ -42011,7 +42110,7 @@ mod test {
 			"an idle copy a feed may still answer asks nothing"
 		);
 
-		producer.set_unfed(true);
+		producer.set_fed(Fed::none());
 		assert_eq!(read_now(&mut reader, false), None, "the fill is out");
 		let fill = dynamic
 			.requested_fill()
@@ -42029,12 +42128,104 @@ mod test {
 		assert_eq!(read_now(&mut reader, false), Some(None), "the refusal is final");
 	}
 
+	/// A fetch of a group above the newest held, below the largest the upstream reported, that
+	/// the feed covers but dropped stale under a budget narrower than the fetch's, asks for it
+	/// rather than wait on a subscription that never delivers it.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_asks_a_group_its_feed_dropped_stale() {
+		let (producer, _pool) = pooled_producer(1 << 40);
+		producer.received();
+		let dynamic = producer.requests();
+		let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+		group
+			.write_frame(group.key_time(), bytes::Bytes::from_static(b"0"))
+			.unwrap();
+		group.finish().unwrap();
+		producer.report_largest(Position::group(2), false);
+		producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
+		producer.give_up(1..2, Hole::stale(Duration::from_millis(1)));
+		let mut fetch = producer.subscribe(Subscription {
+			history: true,
+			placed: [(0, 1)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(1),
+				end: Some(1),
+				..Default::default()
+			}])
+		});
+		assert_eq!(read_now(&mut fetch, false), None, "the fill is out");
+		let fill = dynamic
+			.requested_fill()
+			.now_or_never()
+			.expect("the stale group is asked")
+			.unwrap();
+		assert_eq!((fill.start(), fill.end()), (Position::group(1), 2));
+	}
+
+	/// A fetch waiting on a group above the newest held, below the largest the upstream
+	/// reported, asks for it once the feed stops covering it, though the feed's start stays,
+	/// even when that start was pending as the feed changed.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_asks_a_group_its_feed_stops_covering() {
+		for pending in [false, true] {
+			let (mut producer, _pool) = pooled_producer(1 << 40);
+			producer.received();
+			let dynamic = producer.requests();
+			let mut group = producer.create_empty(group::Info { start: 0 }).unwrap();
+			group
+				.write_frame(group.key_time(), bytes::Bytes::from_static(b"0"))
+				.unwrap();
+			group.finish().unwrap();
+			producer.report_largest(Position::group(2), false);
+			producer.set_fed(Fed::Groups(std::iter::once(0..3).collect()));
+			let mut fetch = producer.subscribe(Subscription {
+				history: true,
+				placed: [(0, 1)].into(),
+				..Subscription::default().with_ranges([Range {
+					start: Start::Time(1),
+					end: Some(1),
+					..Default::default()
+				}])
+			});
+			assert_eq!(
+				read_now(&mut fetch, false),
+				None,
+				"pending: {pending}: the feed brings it"
+			);
+			assert!(
+				dynamic.requested_fill().now_or_never().is_none(),
+				"pending: {pending}: nothing is asked yet"
+			);
+			if pending {
+				producer.request_start(None).unwrap();
+			}
+			producer.set_fed(Fed::Groups([0..1, 2..3].into_iter().collect()));
+			if pending {
+				assert_eq!(read_now(&mut fetch, false), None, "the start is pending");
+				producer.start_at(None).unwrap();
+			}
+			assert_eq!(read_now(&mut fetch, false), None, "pending: {pending}: the fill is out");
+			let fill = dynamic
+				.requested_fill()
+				.now_or_never()
+				.expect("the uncovered group is asked")
+				.unwrap();
+			assert_eq!(
+				(fill.start(), fill.end()),
+				(Position::group(1), 2),
+				"pending: {pending}"
+			);
+		}
+	}
+
 	/// On a copy no subscription feeds, a bounded read takes what the cache holds in its
 	/// window, idle or not, while an open read still waits for a feed to answer.
 	#[test]
 	fn an_unfed_copy_serves_a_bounded_read_from_its_cache() {
 		let producer = idle_copy();
-		producer.set_unfed(true);
+		producer.set_fed(Fed::none());
 		let mut bounded = producer.subscribe(replay().ordered(Order::Ascending).with_range(1..3));
 		assert_eq!(read_now(&mut bounded, false), Some(Some(1)));
 		assert_eq!(read_now(&mut bounded, false), Some(Some(2)));
@@ -42238,5 +42429,69 @@ mod test {
 			"after dropping 10, skipped 11..20 finishes immediately"
 		);
 		assert!(dynamic.requested_fill().now_or_never().is_none());
+	}
+
+	/// A read naming every group it reads, as a lite-07 peer's fetch, counts once in `fetches`
+	/// as it is requested, even one its track then refuses, and as a subscription and viewer
+	/// too once a change makes it live.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_fetch_counts_as_requested_and_as_a_viewer_once_live() {
+		let registry = stats::Registry::new(stats::Config::new());
+		let scope = registry
+			.tier(stats::Tier::default())
+			.session(stats::SessionInfo::new(crate::Path::from_static("")))
+			.egress(crate::Path::from_static("room"));
+		// Fetches, subscriptions opened, and viewers opened.
+		let counts = || {
+			(registry.snapshot().traffic().into_iter())
+				.filter(|(_, role, _)| *role == stats::Role::Publisher)
+				.fold((0, 0, 0), |(fetches, subscriptions, viewers), (_, _, traffic)| {
+					(
+						fetches + traffic.fetches,
+						subscriptions + traffic.subscriptions_started,
+						viewers + traffic.broadcasts_started,
+					)
+				})
+		};
+		let fetch = || Subscription {
+			history: true,
+			placed: [(0, 0)].into(),
+			..Subscription::default().with_ranges([Range {
+				start: Start::Time(0),
+				end: Some(0),
+				..Default::default()
+			}])
+		};
+
+		let request = Request::new(Arc::new(broadcast::Info::default()), "missing");
+		let refused = request.consume().with_stats(scope.clone()).subscribe(fetch());
+		request.reject(Error::NotFound);
+		assert!(refused.await.is_err());
+		assert_eq!(counts(), (1, 0, 0), "a refused fetch still counts");
+
+		let producer = track_producer("test", Info::timed());
+		producer
+			.create_group(Timestamp::ZERO, b"0".as_ref())
+			.unwrap()
+			.finish()
+			.unwrap();
+		let mut subscriber = producer.consume().with_stats(scope).subscribe(fetch()).await.unwrap();
+		assert_eq!(counts(), (2, 0, 0));
+		subscriber
+			.edit(Edit {
+				retire: Vec::new(),
+				add: vec![(
+					1,
+					Range {
+						start: Start::Time(1),
+						end: None,
+						..Default::default()
+					},
+				)],
+				placed: BTreeMap::new(),
+			})
+			.unwrap();
+		assert_eq!(counts(), (2, 1, 1), "made live, it counts as a viewer too");
 	}
 }

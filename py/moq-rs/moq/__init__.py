@@ -12,7 +12,7 @@ from . import json as json
 from . import video as video
 from .client import Client, CongestionControl, connect, versions
 from .datagram import DatagramConsumer, DatagramProducer, DatagramRequest, DatagramRequests
-from .errors import is_auth, is_shutdown, protocol_error
+from .errors import is_auth, is_shutdown, protocol_error, retry
 from .log import log_level
 from .origin import (
     Announce,
@@ -58,9 +58,6 @@ from .subscribe import (
     TrackConsumer,
 )
 from .types import (
-    AudioCodec,
-    AudioEncoderInput,
-    AudioSampleFormat,
     Backoff,
     ClientTls,
     Compression,
@@ -83,18 +80,12 @@ from .types import (
     QuicConfig,
     Range,
     RateTarget,
+    Retry,
     RouteInfo,
     Subscription,
     Timestamp,
     TrackInfo,
     TrackRefresh,
-    VideoCodec,
-    VideoDecodedFrame,
-    VideoEncoderInput,
-    VideoEncoderKind,
-    VideoEncoderOutput,
-    VideoPixelFormat,
-    VideoSurface,
     WebSocketConfig,
 )
 
@@ -105,9 +96,6 @@ __all__ = [
     "AnnounceEvent",
     "AnnounceEventAbsent",
     "AnnounceEventPresent",
-    "AudioCodec",
-    "AudioEncoderInput",
-    "AudioSampleFormat",
     "Backoff",
     "BandwidthConsumer",
     "BroadcastConsumer",
@@ -154,6 +142,7 @@ __all__ = [
     "Range",
     "RateControl",
     "RateTarget",
+    "Retry",
     "Request",
     "Reservation",
     "Route",
@@ -171,13 +160,6 @@ __all__ = [
     "TrackProducer",
     "TrackRequest",
     "Transport",
-    "VideoCodec",
-    "VideoEncoderInput",
-    "VideoEncoderKind",
-    "VideoEncoderOutput",
-    "VideoDecodedFrame",
-    "VideoSurface",
-    "VideoPixelFormat",
     "Viewer",
     "Viewers",
     "WebSocketConfig",
@@ -186,6 +168,7 @@ __all__ = [
     "is_shutdown",
     "log_level",
     "protocol_error",
+    "retry",
     "versions",
 ]
 

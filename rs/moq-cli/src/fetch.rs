@@ -509,14 +509,15 @@ mod tests {
 		if !test_env::Env::without(ENV).isolate() {
 			return;
 		}
-		for (query, expected) in [
-			("?group=1", (200, frames(1).concat())),
-			("", (200, frames(2).concat())),
-			("?group=99", (404, Vec::new())),
-		] {
+		kio::clock::host_time(); // real HTTP sockets
+		for (query, expected) in [("?group=1", (200, frames(1).concat())), ("", (200, frames(2).concat()))] {
 			let fixture = NetworkFixture::new().await;
 			assert_eq!(fixture.curl(query).await, expected);
 		}
+		// A group past the live edge of a track fed over lite-07 is waited for, not refused.
+		let fixture = NetworkFixture::new().await;
+		let waiting = kio::clock::timeout(Duration::from_secs(1), fixture.curl("?group=99")).await;
+		assert!(waiting.is_err(), "group 99 may still be produced: {waiting:?}");
 	}
 
 	/// Each `--json` line is the whole record and decodes to the frame's bytes.

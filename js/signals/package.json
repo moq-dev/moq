@@ -11,8 +11,7 @@
 	},
 	"sideEffects": false,
 	"exports": {
-		".": "./src/index.ts",
-		"./react": "./src/react.ts"
+		".": "./src/index.ts"
 	},
 	"scripts": {
 		"build": "rm -rf dist && tsc -b tsconfig.build.json && bun ../common/package.ts",
@@ -21,22 +20,9 @@
 		"release": "bun ../common/release.ts"
 	},
 	"devDependencies": {
-		"@happy-dom/global-registrator": "^21.0.4",
 		"@types/bun": "^1.4.5",
-		"@types/react": "^19.3.0",
-		"@types/react-dom": "^19.3.0",
 		"fast-check": "^4.11.0",
-		"react": "^19.3.1",
-		"react-dom": "^19.3.1",
 		"typescript": "7.0.2"
-	},
-	"peerDependencies": {
-		"react": ">=18"
-	},
-	"peerDependenciesMeta": {
-		"react": {
-			"optional": true
-		}
 	},
 	"dependencies": {
 		"@moq/clock": "workspace:^"

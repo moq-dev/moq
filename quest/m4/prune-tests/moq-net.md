@@ -30,4 +30,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Split moq-net unit tests out of rs/moq-net/src](/quest/m3/split-moq-net-tests.md) - may move these inline test modules into `rs/moq-net-tests` beforehand
-- [Retire cargo-mutants workflow, config, and scripts](/quest/m0/nightly/retire-mutants.md) - removes the mutant gate on `route/` and `resume.rs`

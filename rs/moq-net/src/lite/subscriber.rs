@@ -13678,6 +13678,31 @@ impl SubStream {
 		Some(owed)
 	}
 
+	/// The groups the demand's ranges feed the copy, each from where it delivers, or from the
+	/// oldest while nothing says yet, so a read of history waits for the feed rather than ask
+	/// a fill for a group it may still deliver. An absolute floor feeds from itself: a group
+	/// created below the first served one still arrives.
+	fn fed(&self) -> track::Fed {
+		let mut groups = rangemap::RangeSet::new();
+		for (id, range) in self.live.iter().filter(|(id, _)| self.feeds(*id)) {
+			let start = match range.start {
+				Some(lite::Anchor::Absolute(start)) => start.group,
+				_ => match self.range_start(id, range).unwrap_or(Some(0)) {
+					Some(start) => start,
+					None => continue,
+				},
+			};
+			let end = match range.end {
+				None => u64::MAX,
+				Some(_) => through(range.end).map_or(0, |last| last.saturating_add(1)),
+			};
+			if start < end {
+				groups.insert(start..end);
+			}
+		}
+		track::Fed::Groups(groups)
+	}
+
 	/// The groups the live range `id` asks for a fill, `None` for one of the demand's.
 	fn fill_range(&self, id: u64) -> Option<std::ops::Range<u64>> {
 		if !self.fill_ids.contains(&id) {
@@ -16558,6 +16583,9 @@ impl ServeLoop {
 
 	/// Apply a demand change: open, update, or cancel the upstream subscription.
 	fn begin(&mut self, serve: &TrackServe, pref: Option<Subscription>) -> Result<(), Error> {
+		// A read of history the copy already reached opens no feed: its fills answer it, which
+		// lite-07 asks on a subscription's ranges whatever groups they span.
+		let pref = pref.filter(|pref| !serve.subscriber.version.has_ranges() || !self.serving.reached(pref));
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
@@ -16951,6 +16979,17 @@ impl ServeLoop {
 		}
 		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			// Only a subscription carrying demand feeds a copy, marked before its SUBSCRIBE goes
+			// out, and only the groups its ranges cover. A bounded read's holes in history no
+			// subscription feeds are misses its fills answer at once, so a read of history the
+			// copy reached never subscribes upstream. One still opening may feed any group.
+			let fed = match (&self.mode, &self.sub) {
+				(ServeMode::Establish(est), _) if est.demand.is_some() => track::Fed::All,
+				(ServeMode::Establish(_), _) => track::Fed::none(),
+				(_, Sub::Active(active)) if active.demand.is_some() => active.fed(),
+				_ => track::Fed::none(),
+			};
+			self.serving.set_fed(fed);
 			match &mut self.mode {
 				ServeMode::Establish(est) => {
 					let _ = self.fetches.poll(waiter);

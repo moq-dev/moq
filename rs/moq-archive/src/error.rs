@@ -1,5 +1,5 @@
 /// Errors from encoding, decoding, or storing recording objects.
-#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+#[derive(thiserror::Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
 	/// The backing object store failed.
@@ -35,9 +35,9 @@ pub enum Error {
 	#[error("timescale {existing:?} does not match {intended:?}")]
 	TimescaleMismatch {
 		/// The timescale already recorded.
-		existing: Option<u64>,
+		existing: Option<moq_net::Timescale>,
 		/// The timescale the caller wanted to record.
-		intended: Option<u64>,
+		intended: Option<moq_net::Timescale>,
 	},
 
 	/// The object has no groups.
@@ -74,7 +74,7 @@ pub enum Error {
 
 	/// Serving the archive on its broadcast failed.
 	#[error("moq: {0}")]
-	Moq(String),
+	Moq(#[from] moq_net::Error),
 
 	/// A frame's timestamp does not match its track: missing on a timed track, or present on an
 	/// untimed one.
@@ -92,12 +92,6 @@ impl From<object_store::Error> for Error {
 			object_store::Error::NotFound { path, .. } => Self::NotFound(path),
 			other => Self::Store(other.to_string()),
 		}
-	}
-}
-
-impl From<moq_net::Error> for Error {
-	fn from(err: moq_net::Error) -> Self {
-		Self::Moq(err.to_string())
 	}
 }
 

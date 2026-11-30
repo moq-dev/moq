@@ -61,9 +61,9 @@ names the Environment, and a branch that is not on the list fails to start it.
 | Environment | Deployable from | Holds |
 | --- | --- | --- |
 | `bot` | `main`, `release`, `moq-ffi-v*` | The moq-bot key (`APP_CLIENT_ID`, `APP_PRIVATE_KEY`) alone |
-| `publish` | `release`, `libmoq-v*`, `moq-boy-v*`, `moq-cli-v*`, `moq-ffi-v*`, `moq-gst-v*`, `moq-relay-v*` | Registry, signing, and deploy credentials, and the moq-bot key for jobs that also need one of those |
+| `publish` | `release`, `libmoq-v*`, `moq-cli-v*`, `moq-ffi-v*`, `moq-gst-v*`, `moq-relay-v*` | Registry, signing, and deploy credentials, and the moq-bot key for jobs that also need one of those |
 | `alert` | `main` | `DISCORD_WEBHOOK`, for `alert.yml`'s failure posts |
-| `cache-write` | `main`, its merge queue (`gh-readonly-queue/main/*`), binary release tags | The mbx and Nix cache write keys ([below](#bootstrapping-the-rust-build-cache)) |
+| `cache-write` | `main`, binary release tags | The mbx and Nix cache write keys ([below](#bootstrapping-the-rust-build-cache)) |
 | `corpus` | `main` | The private corpus's read key ([below](#bootstrapping-the-video-corpus)) |
 | `npm` | `release` | Nothing; npm's trusted publisher names it |
 | `pypi` | `main`, `release`, `moq-ffi-v*` | Nothing; PyPI's trusted publisher names it |
@@ -83,8 +83,8 @@ only when it publishes, as in `environment: ${{ github.ref_type == 'tag' &&
 repository level, unless what they read is private.
 
 A tag policy only helps if the tag itself is protected, so the `release tags`
-ruleset ([below](#bootstrapping-the-nix-cache)) also covers `moq-ffi-v*`
-and `moq-dart-v*`. A `workflow_run` job that checks out the triggering commit
+ruleset ([below](#bootstrapping-the-nix-cache)) also covers `moq-ffi-v*`,
+`moq-dart-v*`, `c-v*`, and `cpp-v*`. A `workflow_run` job that checks out the triggering commit
 first requires its `head_branch` to be such a tag at that commit, since a
 branch can share a release's name.
 
@@ -158,18 +158,16 @@ regenerates the repository metadata, signs it, and uploads the diff.
 PRs land through GitHub's merge queue, one at a time with squash merges. Each
 `merge_group` build runs `just ci "$BASE"` against the group's base on the
 self-hosted runners `nixos-moq-ci` and `nixos-moq-ci2` (label `moq-queue`, with
-their local caches and `/dev/kvm`), without secrets and read-only apart from
-the report job's `checks: write` (`.github/workflows/queue.yml`, which calls
-main's `queue-build.yml`). Once kixel-ai/dotfiles registers them in moq-dev's
-`moq-queue` runner group, which admits only moq-dev/moq, and only
-`queue-build.yml` and `nightly.yml` at `refs/heads/main`, no other workflow, a
-fork's included, reaches them. The main ruleset requires the `Queue`
-context, which `queue-build.yml` posts with the build's result (and
+their local caches and `/dev/kvm`), without secrets and read-only
+(`.github/workflows/queue.yml`, which calls main's `queue-build.yml`). Once
+kixel-ai/dotfiles registers them in moq-dev's `moq-queue` runner group, which
+admits only moq-dev/moq, and only `queue-build.yml` and `nightly.yml` at
+`refs/heads/main`, no other workflow, a fork's included, reaches them. The main
+ruleset requires the `Merge queue / CI` context, the build's own (which
 `queue-pr.yml` reports skipped on PRs), and the merge queue, so only the queue
-(or the administrator bypass) lands on `main`. kixel-ai/quest's queue
-watcher, `quest land watch`, runs on the maintainer's NixOS host
-(kixel-ai/dotfiles, `nixos/modules/quest-land.nix`)
-with moq-bot's key: it comments on each PR the queue drops, runs the Codex
+(or the administrator bypass) lands on `main`. kixel-ai/quest's queue watcher,
+`quest land watch`, runs on the maintainer's NixOS host (kixel-ai/dotfiles,
+`nixos/modules/quest-land.nix`) with moq-bot's key: it comments on each PR the queue drops, runs the Codex
 fixer, and re-enqueues the result.
 See [`CONTRIBUTING.md`](../CONTRIBUTING.md#landing-gate) for requesting a landing.
 
@@ -235,8 +233,8 @@ All of this runs once and is done.
      -f name=main -f type=branch
    ```
 
-   The merge queue's `gh-readonly-queue/main/*` builds need no branch policy:
-   they run on the self-hosted runner and never deploy `cache-write`.
+   The merge queue's `gh-readonly-queue/main/*` builds get no policy: they run
+   on the self-hosted runner and never deploy `cache-write`.
 
 4. **Store the keys under the same two names at both levels.** An Environment
    secret shadows a repository secret of the same name, so writers get the
@@ -335,8 +333,8 @@ cache for a minute.
 
 Nix only trusts paths signed by the key in `flake.nix`, so the signing key is
 the trust boundary, not the bucket keys. It lives in the `cache-write`
-Environment beside each bucket's B2 write key. Only `main` and the five
-release tag patterns can deploy there; anything that can reach
+Environment beside each bucket's B2 write key. Only `main` and the release
+tag patterns named in the bootstrap below can deploy there; anything that can reach
 the key can sign any path, so a second Environment for releases would only
 guard the bucket. Readers need no secret.
 
@@ -357,7 +355,8 @@ done.
      "conditions": {"ref_name": {"exclude": [], "include": [
        "refs/tags/moq-relay-v*", "refs/tags/moq-cli-v*",
        "refs/tags/libmoq-v*", "refs/tags/moq-gst-v*",
-       "refs/tags/moq-ffi-v*", "refs/tags/moq-dart-v*"
+       "refs/tags/moq-ffi-v*", "refs/tags/moq-dart-v*",
+       "refs/tags/c-v*", "refs/tags/cpp-v*"
      ]}},
      "rules": [{"type": "creation"}, {"type": "update"}, {"type": "deletion"}],
      "bypass_actors": [

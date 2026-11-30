@@ -119,7 +119,7 @@ export function skipped(root: Root): Skipped | undefined {
  */
 function entryVersion(id: string, entry: { track?: string }): number | undefined {
 	// moq-hang-04: a reader that ignores `track` subscribes to the ID, a different track.
-	if (track(id, entry) !== id) return 4;
+	if (track(entry, id) !== id) return 4;
 	return undefined;
 }
 

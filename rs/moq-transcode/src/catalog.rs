@@ -449,10 +449,10 @@ impl Anchor {
 		// sub-microsecond change on to a producer that refuses it.
 		let same = match (snapshot.sync.clock, anchored) {
 			(None, None) => true,
-			(Some(a), Some(b)) => match (a.wall.scale(), b.wall.scale()) {
+			(Some(a), Some(b)) => match (a.wall().scale(), b.wall().scale()) {
 				(Some(a_scale), Some(b_scale)) => {
-					a.wall.value() as u128 * b_scale.as_u64() as u128
-						== b.wall.value() as u128 * a_scale.as_u64() as u128
+					a.wall().value() as u128 * b_scale.as_u64() as u128
+						== b.wall().value() as u128 * a_scale.as_u64() as u128
 				}
 				_ => a == b,
 			},

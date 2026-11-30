@@ -323,7 +323,7 @@ pub(super) struct Join {
 	held: RangeSet<u64>,
 	// Counts this reader in the fill's demand; `None` only while dropping.
 	outcome: Option<kio::Consumer<Outcome>>,
-	attempt: kio::UncountedProducer<Outcome>,
+	attempt: kio::ProducerPassive<Outcome>,
 	// What this reader asks the fill with, counted in its asks.
 	asking: Asking,
 	asks: kio::Shared<Asks>,
@@ -373,7 +373,7 @@ impl Drop for Join {
 
 impl Join {
 	fn is_ours(&self, pending: &Pending) -> bool {
-		pending.result.uncounted().is_clone(&self.attempt)
+		pending.result.passive().is_clone(&self.attempt)
 	}
 
 	/// The part of the fill the reader still reads.
@@ -554,7 +554,7 @@ impl FillState {
 				held: RangeSet::from_iter([groups.clone()]),
 				groups,
 				outcome: Some(pending.result.consume()),
-				attempt: pending.result.uncounted(),
+				attempt: pending.result.passive(),
 				asking: ask.asking,
 				asks: pending.asks.clone(),
 				front: false,
@@ -587,7 +587,7 @@ impl FillState {
 				groups: groups.clone(),
 				held: RangeSet::from_iter([groups.clone()]),
 				outcome: Some(result.consume()),
-				attempt: result.uncounted(),
+				attempt: result.passive(),
 				asking: ask.asking,
 				asks: asks.clone(),
 				front: false,
@@ -675,7 +675,7 @@ impl FillState {
 			held: RangeSet::from_iter([groups.clone()]),
 			groups,
 			outcome: Some(pending.result.consume()),
-			attempt: pending.result.uncounted(),
+			attempt: pending.result.passive(),
 			asking,
 			asks: pending.asks.clone(),
 			front: false,
@@ -710,7 +710,7 @@ impl FillState {
 			groups: groups.clone(),
 			held: RangeSet::from_iter([groups.clone()]),
 			outcome: Some(result.consume()),
-			attempt: result.uncounted(),
+			attempt: result.passive(),
 			asking,
 			asks: asks.clone(),
 			front: true,
@@ -1771,7 +1771,7 @@ impl TrackState {
 		for hole in super::miss::holes(self, groups) {
 			// A group lost to the cache since it arrived is the source's to name too: the live
 			// feed delivers it no more.
-			let unfed = self.unfed(hole, now);
+			let unfed = self.unfed(hole, now, false);
 			for groups in unfed.never.iter().chain(unfed.lost.iter()) {
 				dropped.insert(groups.clone());
 			}

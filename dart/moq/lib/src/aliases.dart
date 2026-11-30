@@ -3,7 +3,8 @@ import 'package:moq_ffi/moq_ffi.dart';
 // Re-export the UniFFI types without their `Moq` prefix, so consumers spell
 // them the way the Rust API does. These are type aliases, not wrappers: the
 // values are the exact same objects, so every generated method applies
-// unchanged and the prefixed names stay valid. `Delay`, `Subscription`,
+// unchanged. `package:moq/moq.dart` exports only these names, plus the few in
+// its `show` list that have no alias. `Delay`, `Subscription`,
 // `TrackInfo`, `TrackRefresh`, and `Timestamp` are extension types instead,
 // which are the same objects too but add constructors: an omitted max delay or
 // max age is the zero moq-net defaults to, where the generated record leaves it
@@ -17,13 +18,25 @@ import 'package:moq_ffi/moq_ffi.dart';
 //   * `MoqContainer` / `MoqRoute` - `Container` and `Route` are Flutter's, and
 //     an ambiguous import would break every Flutter app that uses them. Its
 //     options and facts are still [RouteOptions] and [RouteInfo].
-//   * `MoqException` - `Exception` is in `dart:core`.
+//     `package:moq/media.dart` aliases `Container`, since it is imported with
+//     a prefix.
+//   * `MoqException` - `Exception` is in `dart:core`. Its variants keep their
+//     generated names, such as `ClosedMoqException`.
 
 /// A MoQ client: configure the TLS/bind knobs, then connect to a relay.
 typedef Client = MoqClient;
 
-/// The credentials a [Client] presents, replaceable while it runs.
+/// The credentials a [Client] presents, replaceable while it runs with
+/// [TokensSet.set].
 typedef Tokens = MoqTokens;
+
+/// Replaces a [Tokens]' credentials under a name Dart allows.
+extension TokensSet on MoqTokens {
+  /// Replace the credentials: the next dial presents [tokens], and a live
+  /// session with in-band AUTH presents them at once. An empty token throws
+  /// `ConfigMoqException`; await `answered()` for the peer's verdict.
+  void set({required List<String> tokens}) => set_(tokens: tokens);
+}
 
 /// A request token a session presents, which a route or [Claim] names with
 /// `setAuth`. Await `answered()` for the peer's verdict; `cancel()` withdraws it
@@ -33,7 +46,9 @@ typedef Credential = MoqCredential;
 /// A live pub/sub session with a relay, exposing publish and consume origins.
 typedef Session = MoqSession;
 
-/// An incoming session awaiting a decision: accept it to handshake, or reject it.
+/// An incoming session awaiting a decision: accept it to handshake, or refuse
+/// it with `reject(code:)`, an application code sent verbatim, or
+/// `rejectUnauthorized()`.
 typedef Request = MoqRequest;
 
 /// The network transport carrying an incoming session.

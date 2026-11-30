@@ -227,7 +227,9 @@ impl Shape {
 	fn runs_on(&self, version: &str) -> bool {
 		let datagrams =
 			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
-		datagrams && (self.meta.is_none() || version == "moq-lite-07-wip")
+		// A lite-05/06 copy is live-only: it refuses a fetch by key.
+		let fetch = !self.fetch || version != "moq-lite-06";
+		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07-wip")
 	}
 
 	/// The broadcasts viewer `viewer` watches: a contiguous window starting at
@@ -1057,7 +1059,6 @@ impl<B: Backend> Room<B> {
 			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
 			let kind = match room.cluster.version.as_str() {
 				"moq-lite-07-wip" => 2,
-				_ if room.cluster.version.is_lite() => 3,
 				_ => 0x16,
 			};
 			let upstream_fetches = room
