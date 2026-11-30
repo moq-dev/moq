@@ -17,6 +17,7 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 			getAttribute: (name: string) => attributes.get(name) ?? null,
 			append: () => {},
 			appendChild: () => {},
+			getBoundingClientRect: () => ({ left: 0, width: 448 }),
 			addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener),
 			removeEventListener: () => {},
 		};
@@ -28,7 +29,7 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 	};
 	globalThis.document = {
 		createElement: element,
-		addEventListener: () => {},
+		addEventListener: (type: string, listener: (event: unknown) => void) => listeners.set(type, listener),
 		removeEventListener: () => {},
 	} as unknown as Document;
 	globalThis.requestAnimationFrame = () => 0;
@@ -69,6 +70,18 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 		await yieldNow();
 		press();
 		expect(delay.peek()).toEqual(Duration.millis(310));
+
+		// A drag begun alone ends once the group's delay applies, and writes nothing after.
+		const mouse = (type: string, clientX: number) => listeners.get(type)?.({ clientX });
+		mouse("mousedown", 148);
+		expect(delay.peek()).toEqual(Duration.millis(1000));
+		grouped.set(true);
+		await yieldNow();
+		mouse("mousemove", 248);
+		grouped.set(false);
+		await yieldNow();
+		mouse("mousemove", 248);
+		expect(delay.peek()).toEqual(Duration.millis(1000));
 	} finally {
 		effect.close();
 		globalThis.document = original.document;

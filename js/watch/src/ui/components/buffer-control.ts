@@ -135,6 +135,11 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 		viz.setAttribute("aria-disabled", disabled.toString());
 		viz.tabIndex = disabled ? -1 : 0;
 		help.style.display = disabled || hasInteracted ? "none" : "";
+		// A drag begun while playing alone ends once the group's delay applies.
+		if (disabled && dragging) {
+			dragging = false;
+			viz.classList.remove("buffer-visualization--dragging");
+		}
 	});
 
 	parent.run((effect) => {
@@ -170,7 +175,7 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	});
 
 	parent.event(document, "mousemove", (e) => {
-		if (dragging) updateFromX(e.clientX);
+		if (dragging && !watch.sync.grouped.peek()) updateFromX(e.clientX);
 	});
 
 	parent.event(document, "mouseup", () => {
