@@ -137,9 +137,16 @@ and an outside review of both):
   compiled, the seam's PR cannot show what a second compiled copy costs in
   inlining and instruction cache, so
   [the protocol quest](/quest/m3/quic-multipath/core.md) carries that gate.
-- **Measurement.** ✅ for now, the baseline below; later,
-  [a series of its own](/quest/m4/perf/kuic-series.md) (rejected: the
-  frozen `e88299b48` baseline; instruction counts alone).
+- **Measurement.** ✅ for now, the baseline below (rejected: the frozen
+  `e88299b48` baseline; instruction counts alone).
+
+Decided 2026-11-30 (maintainer, at
+[that PR's pick round](https://github.com/moq-dev/moq/pull/10010#issuecomment-7283310247)):
+✅ how kuic's performance is measured from here on is planned in its own
+PR, [moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021): a rule
+for every kuic change in `rs/kuic/AGENTS.md`, one command for it, and the
+nightly hardware series as a separate quest (rejected: landing that series
+with this plan).
 
 What that means for a deployment:
 
@@ -158,7 +165,10 @@ Every child of this epic that changes kuic reports these against its
 merge-base with `main`, on a host kept quiet for it, holding the benchmark
 lock (`bench/lock.sh`). Measured while planning, on the maintainer's `g14`
 (Ryzen AI 9 HX 370); [moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010)
-has the numbers behind each rule.
+has the numbers behind each rule. This section is interim: the rule
+[moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021) proposes
+supersedes it when it lands, and whichever of the two PRs lands second
+replaces this section with a pointer to `rs/kuic/AGENTS.md`.
 
 - **Instructions.** `sh/rs/instructions.sh compare <merge-base>` from a
   build `mbx` did not touch, over every counted row of kuic's `receive`,

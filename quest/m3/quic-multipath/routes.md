@@ -164,4 +164,3 @@ Public API: none. Wire: none.
 
 - [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - rewrites the same hot paths, against the route once this lands
 - [An established idle QUIC connection drops what it no longer needs](/quest/m3/idle-conn-memory/quic-state.md) - its `Spaces` type and the route's per-path spaces are one seam
-- [kuic's cost is measured every night](/quest/m4/perf/kuic-series.md) - takes over from the epic's interim baseline

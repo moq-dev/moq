@@ -16,12 +16,18 @@ Found planning the route seam
 ([moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010), under
 "Measuring it"), and split off the seam on that PR's review: a comparison
 builds each side's own benches, so a row the seam added would have had no
-count at its merge-base, and the 1% bound nothing to bind.
+count at its merge-base, and the 1% bound nothing to bind. It stays with
+the multipath plan, and not with the measurement plan in
+[moq-dev/moq#10021](https://github.com/moq-dev/moq/pull/10021), because the
+route seam requires it and should not wait on that draft; that plan's
+command builds on these rows once they are on `main`.
 
-- **The rows.** Receive (the plain-read cases of `receive_lease`), send
-  (`send_write_size`'s 16 KiB case), and a handshake (`endpoint_handshake`,
-  which [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) adds),
-  each a call of many iterations on a connection warmed first. Today the
+- **The rows.** Receive (the plain-read cases of `receive_lease`) and send
+  (`send_write_size`'s 16 KiB case), each a call of many iterations on a
+  connection warmed first; and a handshake (`endpoint_handshake`, which
+  [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) adds), each
+  iteration a fresh pair of endpoints taken from nothing to a confirmed
+  handshake, since an established connection has no second one. Today the
   counter skips every bench written with `iter_custom`, which is all of
   `benches/receive` but two, and counts one call of the rest: PR 9897's
   large receive row read +5.70% as a connection's first call and +2.84%
@@ -56,4 +62,3 @@ Public API: none. Wire: none.
 ## Related
 
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - where the `mbx` drift is recorded; this removes it from the count
-- [kuic's cost is measured every night](/quest/m4/perf/kuic-series.md) - adds hardware counters beside these rows

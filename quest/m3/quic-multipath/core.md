@@ -264,4 +264,3 @@ moq-lite change.
 - [Session keep-alive with a stale signal](https://github.com/moq-dev/moq/pull/9698) - its Stale signal becomes per path
 - [An established idle QUIC connection drops what it no longer needs](/quest/m3/idle-conn-memory/quic-state.md) - boxes the Initial and Handshake spaces behind a `Spaces` type, the seam this puts per-path spaces behind; neither requires the other, so the second to land builds on the first
 - [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - requires this quest, rewrites the send and receive loops for both routes, and counts any remaining inline attribute again
-- [kuic's cost is measured every night](/quest/m4/perf/kuic-series.md) - takes the negotiated rows and their budget as a series
