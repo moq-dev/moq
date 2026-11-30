@@ -1,5 +1,4 @@
 import { expect, mock, test } from "bun:test";
-import { Duration, sleep } from "@moq/clock";
 import * as Catalog from "@moq/hang/catalog";
 import { Bandwidth, Origin, Path } from "@moq/net";
 import { Signal } from "@moq/signals";
@@ -266,9 +265,9 @@ test("Player keeps placing its group's playhead through an outgoing rendition's 
 		video: { visible: "always" },
 	});
 	try {
-		for (let i = 0; i < 100 && player.video.source.out.config.peek() === undefined; i++) {
-			await sleep(Duration.ZERO);
-		}
+		// Waits on the config itself, not on any clock: the test runner's timeout bounds it.
+		const config = player.video.source.out.config;
+		while (config.peek() === undefined) await config.changed();
 		expect(player.video.source.out.config.peek()).toBeDefined();
 		await flush();
 		expect(player.sync.video.peek()).toBe(true);
