@@ -820,7 +820,8 @@ describe("group", () => {
 		const a = member(group, 1000);
 		const b = member(group, undefined, 40);
 		await flush();
-		expect(b.sync.out.outOfSync.peek()).toBe(true);
+		// Nothing received yet, as before its catalog arrives: it only waits, unflagged.
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
 
 		a.video.received(Duration.millis(1000), at(5000));
 		b.video.received(Duration.millis(1000), at(5100));

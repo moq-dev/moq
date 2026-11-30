@@ -531,9 +531,10 @@ export class Track {
 }
 
 /**
- * The group's call on one member: `waiting` before the group has a playhead, `joined` to play at
- * the playhead `at` on the group's timeline, `alone` when that is out of its reach, `apart` when it
- * has no place on the timeline at all (no clock, or refused), which owes nothing to come back.
+ * The group's call on one member: `waiting` before the group has a playhead or the member a clock,
+ * `joined` to play at the playhead `at` on the group's timeline, `alone` when that is out of its
+ * reach, `apart` when it has no place on the timeline at all (playing media without a clock, or
+ * refused), which owes nothing to come back.
  */
 type Verdict = { kind: "waiting" } | { kind: "joined"; at: number } | { kind: "alone" } | { kind: "apart" };
 
@@ -545,6 +546,8 @@ type Verdict = { kind: "waiting" } | { kind: "joined"; at: number } | { kind: "a
 type Member = {
 	// PTS zero on the group's timeline, undefined without a clock or while the group refuses it.
 	zero: Getter<number | undefined>;
+	// Refused, or playing media without a clock to place it. Before its catalog, it only waits.
+	apart: Getter<boolean>;
 	place: Getter<number | undefined>;
 	target: Getter<Duration>;
 	video: Getter<boolean>;
@@ -754,12 +757,14 @@ export class Sync {
 		// clock or refusal changes.
 		const member: Member = {
 			zero: new Signal<number | undefined>(undefined),
+			apart: new Signal(false),
 			place: new Signal<number | undefined>(undefined),
 			target: this.#target,
 			video: this.video,
 			verdict: new Signal<Verdict>({ kind: "waiting" }),
 		};
 		const zero = member.zero as Signal<number | undefined>;
+		const apart = member.apart as Signal<boolean>;
 		const place = member.place as Signal<number | undefined>;
 		group.#members.update((members) => [...members, member]);
 		effect.cleanup(() => group.#members.update((members) => members.filter((other) => other !== member)));
@@ -770,6 +775,12 @@ export class Sync {
 		effect.run((nested) => {
 			const clock = nested.get(this.in.clock);
 			zero.set(clock && !nested.get(out.error) ? (clock.wall * 1000) / clock.timescale : undefined);
+		});
+		// A member with no clock yet may only be waiting for its catalog, so it is apart once it plays
+		// media without one; refused, at once.
+		effect.run((nested) => {
+			const refused = nested.get(out.error) !== undefined;
+			apart.set(refused || (!nested.get(this.in.clock) && nested.get(out.reference) !== undefined));
 		});
 		// What the group sees: a member showing video keeps its place while its timeline restarts, as
 		// when its publisher does, so the others don't jump ahead and back. One that stops showing
@@ -819,7 +830,8 @@ export class Sync {
 		// An "instant" group refuses every member, which this pass then marks apart.
 		const cap = effect.get(this.in.cap).asMillis();
 		const members = effect.get(this.#members).map((member) => {
-			const apart = effect.get(member.zero) === undefined;
+			const apart = effect.get(member.apart);
+			const zero = effect.get(member.zero);
 			const place = effect.get(member.place);
 			const target = this.#memberTarget(effect, member);
 			// Out of step at the last call, a member comes back only with a tenth of its slack under
@@ -828,7 +840,7 @@ export class Sync {
 			// the verdict is this pass's output.
 			const last = member.verdict.peek().kind;
 			const reach = last === "alone" ? Math.min(cap, cap - (cap - target) / 10) : cap;
-			return { member, apart, place, video: effect.get(member.video), target, reach, joined: last === "joined" };
+			return { member, apart, zero, place, video: effect.get(member.video), target, reach, joined: last === "joined" };
 		});
 
 		// Members playing video place the playhead; the rest only follow it. With none, all of them do.
@@ -845,9 +857,11 @@ export class Sync {
 		}));
 		const at = playhead(spans);
 
-		for (const { member, apart, place, target, reach } of members) {
+		for (const { member, apart, zero, place, target, reach } of members) {
 			let verdict: Verdict;
 			if (apart) verdict = { kind: "apart" };
+			// No clock yet, as before its catalog arrives: nowhere to place it, nothing to flag.
+			else if (zero === undefined) verdict = { kind: "waiting" };
 			// Its own target is past its reach: nowhere within the cap, whatever the others do, frames
 			// received or not.
 			else if (target > reach) verdict = { kind: "alone" };
