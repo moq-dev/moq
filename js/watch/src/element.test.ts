@@ -138,7 +138,9 @@ test("<moq-sync> lays out as its children by default, which any page CSS overrid
 	const plain = new MoqSync();
 	for (const group of [grid, plain]) {
 		expect(group.shadowRoot.children.map((child) => child.tag)).toEqual(["slot"]);
-		expect(group.shadowRoot.adoptedStyleSheets.map((sheet) => sheet.text)).toEqual([":host { display: contents; }"]);
+		expect(group.shadowRoot.adoptedStyleSheets.map((sheet) => sheet.text)).toEqual([
+			":host { display: contents; }",
+		]);
 		expect(group.style.display).toBeUndefined();
 	}
 	// One sheet per document, shared by every `<moq-sync>` in it.
