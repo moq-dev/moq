@@ -23,6 +23,12 @@ impl Settings {
 		[self.recv.id(), self.send.id()]
 	}
 
+	/// Our control stream, for tests that check the peer never stopped it.
+	#[cfg(test)]
+	pub(crate) fn control(&self) -> &crate::quic::driver::send::Stream {
+		&self.send
+	}
+
 	// Establish the H3 connection.
 	pub async fn connect(conn: &crate::quic::driver::connection::Connection) -> Result<Self, super::Error> {
 		let recv = Self::accept(conn);
