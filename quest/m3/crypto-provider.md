@@ -67,7 +67,13 @@ Implementation guidance (agent choices from review):
   uses that config's provider. A dial on a shared endpoint whose TLS
   config's provider isn't the endpoint's (`Arc::ptr_eq`, which holds for
   configs built from the installed default) fails with an error instead of
-  splitting a connection across two backends.
+  splitting a connection across two backends. Decided 2026-11-30
+  (maintainer, review): ✅ keep the check and add a public
+  `Endpoint::provider()` for callers to build TLS configs from (rejected:
+  dropping the check, which silently splits backends; leaving it to the
+  implementer). The PR's Impact section notes the new requirement: a
+  config built with its own `Arc` of an identical provider is now refused
+  on a shared endpoint.
 - `moq_crypto::provider` grows a second accessor. `provider()` becomes "the
   process default, else rind" for the transports. A new `rind()` returns
   rind's provider, and moq-auth's reqwest TLS uses `rind()` so it stays on
