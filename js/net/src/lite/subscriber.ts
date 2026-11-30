@@ -1876,7 +1876,7 @@ export class Subscriber {
 			broadcast: msg.broadcast,
 			consumedId: state.consumedId,
 		};
-		if (hasRanges(this.version)) this.#declare(entry);
+		if (hasRanges(this.version)) this.#declareFeed(entry);
 		if (hasDatagrams(this.version) && !hasDatagramTracks(this.version) && state.consumer && state.legacyKey) {
 			const info = { priority: producer.priority, timescale: framing.scale };
 			const pending = this.#legacyRequests.get(state.legacyKey);
@@ -3172,7 +3172,8 @@ export class Subscriber {
 		entry.start = lowest;
 		// The tail judges what is owed again.
 		entry.tail.touch();
-		this.#declare(entry);
+		this.#reportStarts(entry);
+		this.#declareFeed(entry);
 	}
 
 	// The publisher never produced `[start, end)`, as a SUBSCRIBE_DROP(SKIP) says, so nothing is
@@ -3473,7 +3474,8 @@ export class Subscriber {
 				entry.fillGroups = fitted.fills;
 				entry.floor = span.start;
 				// Pending while a range the update adds awaits SUBSCRIBE_START, if it may start lower.
-				this.#declare(entry);
+				this.#reportStarts(entry);
+				this.#declareFeed(entry);
 			} else {
 				const before = wireSpan(placedAsTimes(last.ranges, last.placed));
 				// An update gets no fresh SUBSCRIBE_START, so the floor follows the requested start in
@@ -3529,10 +3531,7 @@ export class Subscriber {
 		}
 	}
 
-	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the
-	// requested floor, pending, while SUBSCRIBE_START or a range's SUBSCRIBE_START has yet to
-	// say where one starts. Mirrors the Rust `SubStream::declare`.
-	#declare(entry: SubscribeEntry): void {
+	#reportStarts(entry: SubscribeEntry): void {
 		// Where the publisher started each live range asked from a group's start, a placed join's
 		// with no max age, or from the oldest group as time 0, which a reader's time start there resolves to when the copy can't place it
 		// among its groups; and one asked as a live join, whose answer alone places that join for the
@@ -3572,7 +3571,12 @@ export class Subscriber {
 		hooks.timeStarts(entry.track, times);
 		const live = new Set(entry.live.ranges().map(wireJoin));
 		hooks.retainJoins(entry.track, (min, end) => live.has(joinKey(min, end)));
+	}
 
+	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the
+	// requested floor, pending, while SUBSCRIBE_START or a range's SUBSCRIBE_START has yet to
+	// say where one starts. Mirrors the Rust `SubStream::declare`.
+	#declareFeed(entry: SubscribeEntry): void {
 		let start: bigint | null = null;
 		let pending = entry.start === undefined;
 		// Only the demand's ranges say where the live feed starts, not a fill's or a probe.
@@ -3592,12 +3596,16 @@ export class Subscriber {
 		};
 		if (feeding.some((id) => !entry.starts.has(id) && lower(id))) pending = true;
 		const runs: Run[] = [];
+		const latest = entry.track.largest()?.group;
 		for (const id of feeding) {
 			const range = entry.live.get(id);
 			if (!range) continue;
 			const at = entry.starts.get(id);
 			if (at === undefined && entry.starts.has(id)) continue;
-			const asked = range.start?.absolute ?? range.start?.joined?.absolute ?? 0n;
+			// A known start at or before a pending time anchor excludes earlier groups.
+			const time = range.start?.time;
+			const intervening = latest !== undefined && time !== undefined && latest <= time ? latest : undefined;
+			const asked = range.start?.absolute ?? range.start?.joined?.absolute ?? intervening ?? 0n;
 			const from = at ?? asked;
 			const end = range.end === undefined ? UNBOUNDED : (through(range.end) ?? -1n) + 1n;
 			if (from < end) runs.push({ start: from, end });

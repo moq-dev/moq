@@ -1811,7 +1811,10 @@ export class Producer {
 			producer.#wire = undefined;
 			producer.#placing++;
 			// Nothing feeds the tail anymore, so it owes nothing and readers end at the boundary.
-			for (const state of [producer.#state, ...producer.#sinks]) state.owed.set(false);
+			for (const state of [producer.#state, ...producer.#sinks]) {
+				state.owed.set(false);
+				state.startChanged.update((rev) => rev + 1);
+			}
 			producer.#endLargest();
 		};
 		hooks.refuseLive = (producer, edge, error) => {
@@ -5684,7 +5687,8 @@ export class Subscriber {
 		const local = producer !== undefined && !wireFed(producer);
 		// A received stale run that does not settle this reader is unknown to it (see `settles`):
 		// the reader still wants those groups, however the feed accounted for them.
-		const budget = this.#drift().budget;
+		const drift = this.#drift();
+		const budget = drift.budget;
 		const coverage = this.#coverage();
 		const { drops: all } = this.#state;
 		const refusalFeed = this.#refusalFeed();
@@ -5693,6 +5697,7 @@ export class Subscriber {
 			.flatMap((gap) => this.#window.runs(gap.start, min(gap.end, end)))
 			.flatMap((gap) => [...this.#delivered.gaps(gap.start, gap.end)]);
 		for (const gap of lacking) {
+			if (refusalFeed && this.#ageRefusals(refusalFeed, gap.start, gap.end, drift)) return false;
 			// Each run judged from where it meets the gap, as the reader would read it.
 			const own = this.#confirmedRefusals(gap.start, gap.end, refusalFeed);
 			const overlapping = givenUp(all, own, gap.start, gap.end, (run) => settles(run, budget, coverage)).map(
@@ -5710,7 +5715,6 @@ export class Subscriber {
 				.flatMap((run) => (producer ? outsideSpans(producer, run.start, run.end) : [run]));
 			for (const open of opens) {
 				if (unknown.some((run) => run.start < open.end && open.start < run.end)) return false;
-				if (this.#unconfirmedRefusal(open.start, open.end) !== undefined) return false;
 				// Cached under the local floor, which lowering offers again, unless a key-order read
 				// already passed it: an ordered take let go of it, so it is not held.
 				const under = { start: max(open.start, this.#nextKey), end: min(open.end, cursor.start) };
@@ -6773,7 +6777,7 @@ export class Subscriber {
 		if (this.#window.lookups().length > 0) return { kind: "idle" };
 		// A bounded window ends once nothing in it is left to deliver, as in Rust.
 		// Exhausted, nothing kept out is still asked, and what was given up stays given up.
-		if (this.#exhausted()) return { kind: "done" };
+		if (this.#exhausted()) return (dispositions && this.#tryDrop()) || { kind: "done" };
 		if (!this.#complete() || this.#starting(groups)) return { kind: "idle" };
 		// An open track can still raise the cap. Keep the groups beyond it.
 		return this.#parked(groups) ? { kind: "boundary" } : this.#done();
@@ -6989,10 +6993,37 @@ export class Subscriber {
 		if (runs.length === 0) return undefined;
 		const feed = this.#refusalFeed();
 		if (!feed) return undefined;
-		for (const run of intersect(runs, start, end)) {
-			for (const open of unsettledFeedRuns(feed, run.start, run.end)) return open.start;
-		}
+		for (const run of this.#deferredRefusals(feed, start, end)) return run.start;
 		return undefined;
+	}
+
+	*#deferredRefusals(feed: Producer, start: bigint, end: bigint): Iterable<Run> {
+		for (const refused of intersect(this.#state.refused.peek(), start, end))
+			yield* unsettledFeedRuns(feed, refused.start, refused.end);
+	}
+
+	// A bounded read still waits on a deferred refusal within budget. Age each stretch by its
+	// own successor, as for an active fill, even though the fill's handle has closed.
+	#ageRefusals(feed: Producer, start: bigint, end: bigint, drift: Drift): boolean {
+		let waiting = false;
+		const wanted = [...this.#deferredRefusals(feed, start, end)].flatMap((run) =>
+			runGaps(this.#givenUp, run.start, run.end),
+		);
+		for (const open of wanted) {
+			for (const [stretch, budget] of drift.budget.runs(open.start, open.end)) {
+				if (budget === NO_MAX_DELAY) {
+					waiting = true;
+					continue;
+				}
+				for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
+					if (this.#staleAt(run.end - 1n, drift, true)) {
+						insertRun(this.#givenUp, run.start, run.end);
+						this.#giveUp(run, staleHole(budget));
+					} else waiting = true;
+				}
+			}
+		}
+		return waiting;
 	}
 
 	// The groups this reader reads, and its cap; see `Coverage`.
@@ -7495,10 +7526,8 @@ export class Subscriber {
 		const refusalFeed = this.#refusalFeed();
 		if (refusalFeed) {
 			// A widened feed under the old start can owe keys an ordered reader is aging out.
-			const unconfirmed = intersect(this.#state.refused.peek(), start, end).flatMap((run) => [
-				...unsettledFeedRuns(refusalFeed, run.start, run.end),
-			]);
-			for (const run of unconfirmed) owed.push(...this.#window.runs(run.start, run.end));
+			for (const run of this.#deferredRefusals(refusalFeed, start, end))
+				owed.push(...this.#window.runs(run.start, run.end));
 		}
 		for (const run of owed) {
 			const own = this.#confirmedRefusals(run.start, run.end, refusalFeed);

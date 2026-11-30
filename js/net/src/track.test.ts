@@ -7111,6 +7111,44 @@ test("a lite-07 fill refusal settles when the covering range answers empty", asy
 	}
 });
 
+test("a bounded lite-07 reader ages out a deferred fill refusal", async () => {
+	const clock = manualTime(0);
+	const producer = receivedTrack();
+	hooks.proveTrack(producer);
+	const requests = producer.requests();
+	const reader = producer.subscribe(withMax({ ranges: [{ end: 2n }], delay: { max: Duration.millis(50) } }));
+	try {
+		putGroup(producer, 0n);
+		(await reader.recvGroup())?.close();
+		hooks.startTrack(producer, { start: 2n, resolved: true, feed: [{ start: 0n, end: 4n }] });
+		putGroup(producer, 2n);
+		(await reader.recvGroup())?.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		const fill = await requests.requestedFill();
+		if (!fill) throw new Error("expected a fill for the hole below the start");
+		expect([fill.start, fill.end]).toEqual([1n, 2n]);
+		fill.refuseGroups(1n, 2n, new StreamError(StreamCode.NotFound));
+		fill.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		const ended = reader.recvGroup();
+		expect(await isPending(ended)).toBe(true);
+		await clock.advanceTo(50);
+		expect(await ended).toBeUndefined();
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({
+			kind: "drop",
+			start: 1n,
+			end: 2n,
+			error: { code: StreamCode.Old },
+		});
+		expect(await reader.recvGroup()).toBeUndefined();
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+		clock.installed.close();
+	}
+});
+
 test("an ordered lite-07 reader names the gap when it ages out a deferred fill refusal", async () => {
 	const clock = manualTime(0);
 	const producer = receivedTrack();
