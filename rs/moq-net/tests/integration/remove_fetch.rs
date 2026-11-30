@@ -188,9 +188,9 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 	.expect("timed out");
 }
 
-/// An origin with no fill handler answers a fetch of a group it skipped below its newest one
-/// as not found, as a lite-06 FETCH of it is, rather than wait on a group its producer moved
-/// past. A group past the newest one waits until it is written.
+/// An origin with no fill handler answers a fetch of a group it declared skipped below its
+/// newest one at once, and waits on an undeclared gap below it, which its producer may still
+/// create out of order, as on a group past the newest one, until it is written or skipped.
 #[kio::test]
 async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
 	kio::clock::timeout(TIMEOUT, async {
@@ -228,8 +228,12 @@ async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
 			.unwrap()
 			.unwrap();
 
-		let skipped = remote.track("video").unwrap().fetch_group(3, None).await;
-		assert!(skipped.is_err(), "group 3 was skipped");
+		let gap = remote.clone();
+		let skipping = kio::clock::sim::spawn(async move { gap.track("video").unwrap().fetch_group(3, None).await });
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		assert!(!skipping.is_finished(), "group 3 may still be created");
+		track.skip_groups(3..4);
+		assert!(skipping.await.unwrap().is_err(), "group 3 was skipped");
 
 		let ahead = remote.clone();
 		let fetching = kio::clock::sim::spawn(async move { ahead.track("video").unwrap().fetch_group(6, None).await });

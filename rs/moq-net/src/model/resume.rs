@@ -1761,6 +1761,16 @@ impl Subscriber {
 		self.reader().poll_drop(delivered, probe, waiter)
 	}
 
+	/// Take the serving copy's queued runs below `below`; see [`Reader::take_drops_below`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn take_drops_below(
+		&mut self,
+		below: u64,
+		delivered: &Delivered,
+	) -> Vec<(std::ops::Range<u64>, track::Hole)> {
+		self.reader().take_drops_below(below, delivered)
+	}
+
 	/// Forget every copy's report of `range`; see [`track::Subscriber::untell`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(super) fn untell(&mut self, range: std::ops::Range<u64>) {
@@ -3677,6 +3687,14 @@ impl Reader {
 		probe: bool,
 		waiter: &kio::Waiter,
 	) -> Poll<(std::ops::Range<u64>, track::Hole)> {
+		self.collect_drops(probe, waiter);
+		self.next_drop(delivered, waiter)
+	}
+
+	/// Queue what the serving copy gave up since the last look, judging its live edge first
+	/// only when `probe`.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn collect_drops(&mut self, probe: bool, waiter: &kio::Waiter) {
 		let mut given_up = Vec::new();
 		let mut superseded = Vec::new();
 		let ready = matches!(self.poll_serving(waiter), Poll::Ready(Some(_)));
@@ -3721,6 +3739,69 @@ impl Reader {
 				self.drops.insert(run, hole);
 			}
 		}
+	}
+
+	/// The copies that may still deliver a run the serving copy gave up: each one replaced
+	/// that still feeds, over the keys under its bound.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn feeding(&self) -> RangeSet<u64> {
+		let serving = self.generation;
+		let (start, _) = self.groups;
+		let mut feeding = RangeSet::new();
+		for copy in &self.copies {
+			if Some(copy.generation) == serving || !copy.feeds {
+				continue;
+			}
+			let from = copy.start(start);
+			let until = copy.end().unwrap_or(u64::MAX);
+			if from < until {
+				feeding.insert(from..until);
+			}
+		}
+		feeding
+	}
+
+	/// Take every queued run below `below` that `delivered` lacks and no other copy may still
+	/// deliver, before an ordered read hands out the group at `below`: passing it counts every
+	/// key under it as handed out, so a run queued there would never be reported.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn take_drops_below(&mut self, below: u64, delivered: &Delivered) -> Vec<(std::ops::Range<u64>, track::Hole)> {
+		// Only what the serving copy already queued: polling for the serving route here would
+		// take a wake meant for the read.
+		let serving = self.generation;
+		if let Some(copy) = self.copies.last_mut().filter(|copy| Some(copy.generation) == serving)
+			&& let Sub::Ready(sub) = &mut copy.sub
+		{
+			for (run, hole) in sub.take_queued_drops(below) {
+				if !Error::Stream(hole.error()).retryable() {
+					self.received.remove(run.clone());
+					self.drops.insert(run, hole);
+				}
+			}
+		}
+		let feeding = self.feeding();
+		let (start, end) = self.groups;
+		let mut taken = Vec::new();
+		for (run, hole) in self.drops.overlapping(&(0..below)) {
+			let run = run.start.max(start)..run.end.min(below).min(end.unwrap_or(u64::MAX));
+			if run.is_empty() {
+				continue;
+			}
+			for gap in delivered.gaps(run) {
+				for open in feeding.gaps(&gap) {
+					taken.push((open, hole.clone()));
+				}
+			}
+		}
+		for (run, _) in &taken {
+			self.remove_drop(run.clone());
+		}
+		taken
+	}
+
+	/// The next queued run that `delivered` lacks and no other copy may still deliver.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn next_drop(&mut self, delivered: &Delivered, waiter: &kio::Waiter) -> Poll<(std::ops::Range<u64>, track::Hole)> {
 		// A delivered run goes once a scan reaches it, never in a pass over the whole queue:
 		// each poll reports one run, so such a pass would cost the queue squared to drain it,
 		// and a new reader can be handed one run per cached group and per gap between them.
@@ -3738,19 +3819,8 @@ impl Reader {
 		// Judged as the group path judges it, so a copy kept only for a group still read
 		// holds nothing back, and letting one go wakes this too.
 		self.let_go(delivered, waiter);
-		let serving = self.generation;
 		let (start, end) = self.groups;
-		let mut feeding = RangeSet::new();
-		for copy in &self.copies {
-			if Some(copy.generation) == serving || !copy.feeds {
-				continue;
-			}
-			let from = copy.start(start);
-			let until = copy.end().unwrap_or(u64::MAX);
-			if from < until {
-				feeding.insert(from..until);
-			}
-		}
+		let feeding = self.feeding();
 		let mut passed = Vec::new();
 		let next = self.drops.iter().find_map(|(run, err)| {
 			if delivered.covers(run.clone()) {

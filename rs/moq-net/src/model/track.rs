@@ -14400,12 +14400,10 @@ impl Subscriber {
 				let record = &mut logical.record;
 				if ordered {
 					// What a copy gave up below the group is the reader's gap, reported before the
-					// group: queued first, since passing the keys below counts them handed out,
-					// and a copy reports none it counts so.
-					while let Poll::Ready((range, hole)) =
-						resume.poll_drop(&record.delivered, false, &kio::Waiter::noop())
-					{
-						record.pending.insert(range, Pending::own(hole));
+					// group: taken first, since passing the keys below counts them handed out, and
+					// a copy reports none it counts so.
+					for (run, hole) in resume.take_drops_below(key, &record.delivered) {
+						record.pending.insert(run, Pending::own(hole));
 					}
 					record.delivered.forget_below(key);
 				}
@@ -14850,6 +14848,26 @@ impl Subscriber {
 				}
 			}
 			Inner::Resume(resume, _) => resume.knows_edge(waiter),
+		}
+	}
+
+	/// What this subscriber gave up below `below` and queued without judging anything anew, for
+	/// a front's ordered read about to pass those keys (see [`resume::Subscriber::take_drops_below`]).
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn take_queued_drops(&mut self, below: u64) -> Vec<(ops::Range<u64>, Hole)> {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				let mut taken = Vec::new();
+				while let Poll::Ready(drop) = cursor.poll_drop(false, &kio::Waiter::noop()) {
+					taken.push(drop);
+				}
+				taken
+			}
+			Inner::Resume(resume, logical) => {
+				let mut taken: Vec<_> = std::iter::from_fn(|| logical.record.next_pending()).collect();
+				taken.extend(resume.take_drops_below(below, &logical.record.delivered));
+				taken
+			}
 		}
 	}
 
