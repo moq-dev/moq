@@ -376,7 +376,7 @@ impl V4l2 {
 
 			if let Some(decoded) = decoded {
 				let timestamp = self.submitted.restore(buffer.timestamp.as_micros() as u64)?;
-				self.ready.push_back(Frame::new(Surface::I420(decoded), timestamp));
+				self.ready.push_back(Frame::new(timestamp, Surface::I420(decoded)));
 			}
 			if buffer.last() {
 				return Ok(true);

@@ -869,8 +869,8 @@ pub struct Finished {
 
 /// The finished track a [`Finished`] holds, by the catalog section its rendition is in.
 enum FinishedKind {
-	Video(crate::container::Finished<crate::catalog::hang::Container, hang::catalog::VideoConfig>),
-	Audio(crate::container::Finished<crate::catalog::hang::Container, hang::catalog::AudioConfig>),
+	Video(crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>),
+	Audio(crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::AudioConfig>),
 }
 
 impl Finished {
@@ -1141,7 +1141,7 @@ mod tests {
 
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 		);
 
 		let payload = b"opus payload".to_vec();
@@ -1330,7 +1330,7 @@ mod tests {
 		let mut import: Track = import.into();
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 		);
 
 		// A code-3 packet whose count byte is missing says nothing of its length.
@@ -1718,10 +1718,8 @@ mod tests {
 		let mut import = Track::video(request, catalog.reserve(), VideoInit::new(VideoFormat::Hvc1, hvcc)).unwrap();
 
 		let track = consumer.track("video").unwrap().subscribe(None).await.unwrap();
-		let mut media = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-		);
+		let mut media =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 
 		let idr: &[u8] = &[0x26, 0x01, 0x80, 0xaa]; // IdrWRadl (19)
 		let mut au = Vec::new();
@@ -1781,10 +1779,8 @@ mod tests {
 	/// Subscribe to `name` and read its first frame.
 	async fn first_frame(consumer: &moq_net::broadcast::Consumer, name: &str) -> crate::container::Frame {
 		let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut media = crate::container::Consumer::new(
-			track,
-			crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-		);
+		let mut media =
+			crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 		kio::clock::timeout(Duration::from_secs(1), media.read_frame())
 			.await
 			.expect("a frame")

@@ -415,7 +415,7 @@ macro_rules! publish {
 				}
 				assembly.clock.commit();
 				if let Some(reorder) = unit.reorder {
-					import.observe_reorder(reorder)?;
+					import.observe_reorder(reorder.try_into()?)?;
 				}
 				if unit.end_sequence {
 					assembly.clock.reset();

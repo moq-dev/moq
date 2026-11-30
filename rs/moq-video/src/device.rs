@@ -12,7 +12,7 @@ use crate::Error;
 /// API that picks its own device (VideoToolbox, Media Foundation, MediaCodec)
 /// ignore it. A named device that fails to open is an error rather than a
 /// search for another one: only [`Auto`](Self::Auto) chooses. Whether software
-/// may take over when no hardware opens is the backend `Kind`'s call, not this.
+/// may take over when no hardware opens is the `Backend`'s call, not this.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Device {

@@ -31,10 +31,3 @@ jobs:
   build:
     name: Merge queue
     uses: moq-dev/moq/.github/workflows/queue-build.yml@main # zizmor: ignore[unpinned-uses] this repository's own main, the one ref its runner group admits
-    # TEMPORARY, delete in the next PR: the called queue-build.yml is main's copy,
-    # which still holds the `report` job that asks for `checks: write` until this
-    # change lands, and GitHub refuses to start a run whose called job asks its
-    # caller's token for more.
-    permissions:
-      contents: read
-      checks: write

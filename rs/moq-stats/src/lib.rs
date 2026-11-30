@@ -178,8 +178,8 @@ const BUCKET_PREFIX: &str = "bucket.";
 const BUCKET_SUFFIX: &str = ".json";
 
 /// The totals track name: `totals.json`.
-pub fn totals_track() -> String {
-	TOTALS.to_string()
+pub const fn totals_track() -> &'static str {
+	TOTALS
 }
 
 /// The presence track name for a stats label: `<label>/presence.json`, or
@@ -336,6 +336,10 @@ pub enum Error {
 	/// A [`Producer`] was configured with a zero publish interval.
 	#[error("publish interval must be non-zero")]
 	ZeroInterval,
+
+	/// A [`Producer`]'s prefix is not a valid broadcast path, such as one too long.
+	#[error("invalid stats prefix: {0}")]
+	InvalidPrefix(moq_net::path::Error),
 
 	/// An [`aggregate::Consumer`] was configured with a zero grace.
 	#[error("aggregate grace must be non-zero")]

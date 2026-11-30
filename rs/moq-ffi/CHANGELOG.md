@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [**breaking**] `MoqVideoEncoderKind` is now `MoqVideoEncoderBackend`, and `MoqVideoEncoderOutput::kind` is now `backend`, matching the Rust API.
 - Native audio and video producers move out of broadcast handles: construct
   `MoqAudioProducer` / `MoqVideoProducer` from the broadcast's catalog, and
   subscribe with `MoqAudioConsumer::subscribe` / `MoqVideoConsumer::subscribe`.
