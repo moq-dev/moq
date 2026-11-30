@@ -18,6 +18,8 @@ Non-goals: a downstream app's workaround, and cache parity between a warmed copy
 
 Decided 2026-11-30 (maintainer, /quest-run): ✅ m0, blocks the 0.22.0 cut (rejected: m3 after the cut; leave it to the m4 quest update)
 
+Decided 2026-11-30 (maintainer, /quest-run): ✅ land moq-dev/moq#10051's regression tests now, keep this quest in m0 blocking 0.22.0, and reproduce the hang next in the downstream app's load test, where it was seen, with trace (rejected: m3 to unblock 0.22.0; continuing the search inside moq)
+
 Evidence:
 [moq-dev/moq#9961 (comment)](https://github.com/moq-dev/moq/pull/9961#issuecomment-7291663550).
 A downstream load test hung 24 of 192 runs at `1518f576f7`, and still 30 of 192 with #9961
@@ -60,10 +62,19 @@ Not reproduced, at `HEAD` (`fcff8f5c96`) or at `1518f576f7`:
 
 What the sim can't reach: the poll holds reorder whole task polls, never two threads inside
 one poll, and the mock never drops bytes. The one setup that has shown it is the downstream
-app's `chains::chains`, 16 copies at once beside 40 busy loops, with each relay its own
+app's load test (`chains::chains`), 16 copies at once beside 40 busy loops, with each relay its own
 process.
 
-Unchanged guidance, once it reproduces: fix the root cause, never by retry, timer, or
+Next step: reproduce the hang in the downstream app's load test. Run `chains::chains` at moq
+`1518f576f7` with the app's workaround reverted (it now starts a timed output's whole read
+30 s back instead of at the oldest group), its processes pinned with `taskset` rather than
+beside busy loops, and both relays at `RUST_LOG=moq_net=trace`. From a failing run's trace,
+find where the downstream relay's `0..K` update goes missing on the subscribe stream: whether
+its write completes (the `encoding` trace fires at buffer time, before the flush), and
+whether the upstream relay decodes and applies it. Then turn that order into a deterministic
+seam in the moq tests above, which must hang without the fix.
+
+Guidance, once it reproduces: fix the root cause, never by retry, timer, or
 timeout. Suspects (none confirmed): `SubStream::edit` advancing `live` before the update is on
 the wire, the `deferred` re-read in the serve loop, and a `poll_flush` error dropping the
 buffered update (`rs/moq-net/src/lite/subscriber.rs`); `RequestServe` folding updates before
@@ -75,13 +86,6 @@ in the same PR if it shares the pattern. Name the culprit under the PR's `## Cau
 Public API: none expected. Wire: none expected. If the fix needs a wire change, it goes in
 `moq-lite-07-wip` only, with its draft updated in the same PR, and the PR runs
 `just test interop --all`.
-
-## Waiting
-
-- Maintainer: The lost `0..K` update doesn't reproduce in moq at `HEAD` or at `1518f576f7`, across the mock, the QUIC sim through real `moq-relay`, and real loopback QUIC pinned to one core (see Plan). How should this m0 blocker proceed?
-  - Reproduce in the downstream app (Recommended) - its `chains::chains` is the only setup that has shown it; run it at moq `1518f576f7` with its workaround reverted, its processes pinned with `taskset` rather than beside busy loops, and both relays tracing `moq_net=trace`, then fix here from that trace
-  - Unblock 0.22.0 - land the regression tests, move this quest to m3, and resume once a trace shows the cause; the cut ships with the hang possible behind any warmed relay
-  - Keep searching in moq - widen the sim (thread interleavings inside one poll, real relay processes) before anything else; costs more agent time with no lead
 
 ## Related
 
