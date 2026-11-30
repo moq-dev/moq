@@ -90,24 +90,21 @@ typealias BroadcastRequest = uniffi.moq.MoqBroadcastRequest
 typealias AnnounceConsumer = uniffi.moq.MoqAnnounceConsumer
 
 /**
- * A literal prefix, an optional relative pattern, and the hidden-path opt-in for announcement
+ * The prefix to list, with every path beneath it, and the hidden-path opt-in for announcement
  * discovery.
  */
 typealias AnnounceConfig = uniffi.moq.MoqAnnounceConfig
 
-/** Follows a specific broadcast path across the publisher instances that serve it. */
+/** Follows a specific broadcast path across the publisher identities that serve it. */
 typealias Following = uniffi.moq.MoqFollowing
 
-/**
- * A route over a prefix: its origin-relative path, required wildcard captures (empty without
- * wildcards), and route metadata.
- */
+/** A route over a prefix: its origin-relative path and route metadata. */
 typealias Announce = uniffi.moq.MoqAnnounce
 
 /**
  * What an [AnnounceConsumer] yields: [AnnounceEventPresent] or [AnnounceEventAbsent].
  *
- * Another publisher instance taking a path over keeps it present: hold a [Following] to see the
+ * Another publisher identity taking a path over keeps it present: hold a [Following] to see the
  * broadcast change.
  */
 typealias AnnounceEvent = uniffi.moq.MoqAnnounceEvent
@@ -161,6 +158,15 @@ typealias GroupProducer = uniffi.moq.MoqGroupProducer
 /** The read side of a single group: yields timestamped raw frames. */
 typealias GroupConsumer = uniffi.moq.MoqGroupConsumer
 
+/**
+ * The read side of a metadata subscription: yields a track's groups in arrival order, each frame as
+ * its header alone.
+ */
+typealias MetaConsumer = uniffi.moq.MoqMetaConsumer
+
+/** One group of a metadata subscription: yields its frames' headers, without their payloads. */
+typealias MetaGroup = uniffi.moq.MoqMetaGroup
+
 // Data types.
 /**
  * A datagram payload with its own sequence and timestamp, the [unscaled] sequence on a scale-less
@@ -175,31 +181,40 @@ typealias Datagram = uniffi.moq.MoqDatagram
 typealias Frame = uniffi.moq.MoqFrame
 
 /**
+ * A frame's header without its payload, as a metadata subscription reads it: the declared payload
+ * `size` in bytes (0 for an empty frame) and its timestamp.
+ */
+typealias FrameHeader = uniffi.moq.MoqFrameHeader
+
+/**
  * An exact timestamp: `value` units at `scale` units per second, or on a scale-less track a null
  * `scale` and the group key (a datagram's sequence) as `value`; see [unscaled].
  */
 typealias Timestamp = uniffi.moq.MoqTimestamp
 
 /**
- * Names one continuous stream at a path: `Instance.parse` names one, only a session mints one, and
- * equality also compares `isMinted()`, so pin a reported stream with the instance, not its text.
+ * Names one continuous stream at a path: `Identity.parse` names one, only a session mints one, and
+ * equality also compares `isMinted()`, so pin a reported stream with the identity, not its text.
  */
-typealias Instance = uniffi.moq.MoqInstance
+typealias Identity = uniffi.moq.MoqIdentity
 
 /**
  * How a [Route] advertises itself: `hidden` until `announce`, its static production cost (lower
- * wins), an optional stable [Instance] (null mints a fresh one the route keeps for its lifetime),
- * and the epoch, which only matters with a stable instance.
+ * wins), an optional stable [Identity] (null mints a fresh one the route keeps for its lifetime),
+ * and the epoch, which only matters with a stable identity.
  */
 typealias RouteOptions = uniffi.moq.MoqRouteOptions
 
 /**
- * The read-only facts on a received route: the [Instance] of the stream it serves, static
+ * The read-only facts on a received route: the [Identity] of the stream it serves, static
  * production and link cost (lower wins), and whether a usable path reaches it.
  */
 typealias RouteInfo = uniffi.moq.MoqRouteInfo
 
-/** Tunes how a track subscription is delivered: priority, delay, ranges, and group ordering. */
+/**
+ * Tunes how a track subscription is delivered: delay, and ranges, each with its own priority and
+ * group ordering.
+ */
 typealias Subscription = uniffi.moq.MoqSubscription
 
 /**
@@ -227,10 +242,17 @@ fun uniffi.moq.MoqSubscription.Companion.default(): Subscription =
  * includes its whole group. A null `start` is no start, which the subscription's [Delay] places: a
  * stated `min` is a live join that far behind the live edge (zero is the latest group), and an
  * unstated one reaches back as far as `max` allows. A null `end` keeps following the live edge.
+ * `priority` is how urgently its groups go out, higher first, and `order` which of them comes
+ * first, null for newest first. Before moq-lite-07 the publisher sends every range at the highest
+ * priority any asks, newest first.
  */
 typealias Range = uniffi.moq.MoqRange
 
-/** Which pending group the publisher sends first: `ASCENDING` or `DESCENDING`. */
+/**
+ * Which of a range's groups comes first, as the publisher sends them and `recvGroup` returns those
+ * held: `ASCENDING` or `DESCENDING`. Before moq-lite-07 the publisher sends newest first whatever
+ * this asks.
+ */
 typealias Order = uniffi.moq.MoqOrder
 
 /** A location within a track: a group start and a frame index in it. */
@@ -255,58 +277,6 @@ typealias TrackRefresh = uniffi.moq.MoqTrackRefresh
  * [TrackInfo] for none. Compare a received one with `==` or by `name()`.
  */
 typealias Compression = uniffi.moq.MoqCompression
-
-/** One audio frame: PCM payload bytes plus a presentation timestamp. */
-typealias AudioFrame = uniffi.moq.MoqAudioFrame
-
-/** Selects the audio encoder codec. Build one with `AudioCodec.opus()` or `AudioCodec.aac()`. */
-typealias AudioCodec = uniffi.moq.MoqAudioCodec
-
-/** A raw PCM sample format, mirroring WebCodecs `AudioData.format`. */
-typealias AudioSampleFormat = uniffi.moq.MoqAudioSampleFormat
-
-/** The PCM layout an audio decoder should decode to. */
-typealias AudioDecoderOutput = uniffi.moq.MoqAudioDecoderOutput
-
-/**
- * What a video decoder decodes to: an optional resize, a latency budget, and whether frames keep
- * the decoder's surface (macOS only; refused elsewhere).
- */
-typealias VideoDecoderOutput = uniffi.moq.MoqVideoDecoderOutput
-
-/**
- * One decoded video frame, owning the decoder's surface until closed; `pixels(format)` converts it
- * to packed CPU pixels.
- */
-typealias VideoDecodedFrame = dev.moq.video.DecodedFrame
-
-/** The PCM layout the caller feeds an audio producer. */
-typealias AudioEncoderInput = uniffi.moq.MoqAudioEncoderInput
-
-/**
- * The codec-side encoder configuration: codec, output rate/channels, bitrate, and frame duration.
- */
-typealias AudioEncoderOutput = uniffi.moq.MoqAudioEncoderOutput
-
-/** One video frame: pixels in the configured layout plus a presentation timestamp. */
-typealias VideoFrame = uniffi.moq.MoqVideoFrame
-
-/** Selects the video encoder codec. Build one with `VideoCodec.h264()` or `VideoCodec.h265()`. */
-typealias VideoCodec = uniffi.moq.MoqVideoCodec
-
-/**
- * A CPU pixel layout (I420 or RGBA): fed to a video producer, or read from a [VideoDecodedFrame].
- */
-typealias VideoPixelFormat = uniffi.moq.MoqVideoPixelFormat
-
-/** The pixel layout, resolution, and framerate the caller feeds a video producer. */
-typealias VideoEncoderInput = uniffi.moq.MoqVideoEncoderInput
-
-/** The video codec, bitrate, keyframe interval, and backend preference. */
-typealias VideoEncoderOutput = uniffi.moq.MoqVideoEncoderOutput
-
-/** Which encoder implementation to use: automatic, hardware, software, or one named backend. */
-typealias VideoEncoderKind = uniffi.moq.MoqVideoEncoderKind
 
 /** Divides one connection's send estimate among the tracks sharing it. */
 typealias Allocator = uniffi.moq.MoqAllocator
@@ -373,10 +343,8 @@ typealias ConnectionState = uniffi.moq.MoqConnectionState
 /**
  * Retry pacing for the automatic reconnect: initial delay, multiplier, ceiling, and give-up window.
  * A null field keeps its default, zero means zero (retry at once, or give up at the first failure),
- * and `maxUnlimited` lifts the ceiling. Until the peer has accepted a session's credential or
- * drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed
- * up 1s), a failed dial or a closed session, such as a refused credential, ends the connection with
- * its error rather than retrying.
+ * and `maxUnlimited` lifts the ceiling. It paces only redials of an established session: the first
+ * connect throws its error rather than retrying.
  */
 typealias Backoff = uniffi.moq.MoqBackoff
 
@@ -389,13 +357,16 @@ typealias ProtocolKind = uniffi.moq.MoqProtocolKind
 /** A protocol failure: scope, verbatim wire code, kind, and a diagnostic message. */
 typealias ProtocolError = uniffi.moq.MoqProtocolError
 
+/** Whether asking again can succeed after an error: `SAME`, `REROUTE`, or `NEVER`; see [retry]. */
+typealias Retry = uniffi.moq.MoqRetry
+
 // NOTE: Kotlin 2.0.21 can't resolve a sealed type's subtypes through a typealias.
 // `MoqException` is intentionally NOT aliased, so reference `uniffi.moq.MoqException.Closed`
 // directly. `dev.moq.media.Container` aliases `MoqContainer` for signatures, but its
 // variants still need the full name (`uniffi.moq.MoqContainer.Loc`). Enums
 // (DecodeStart) are fine: entry access through the alias works. Objects
-// (AudioCodec, AudioFormat, VideoPixelFormat, Compression) expose constructors
-// through the alias (`AudioFormat.opus()`).
+// (`dev.moq.audio.Codec`, `dev.moq.media.AudioFormat`, Compression) expose
+// constructors through the alias (`AudioFormat.opus()`).
 
 /** Writes live datagrams with an independent sequence counter and no cache. */
 typealias DatagramProducer = uniffi.moq.MoqDatagramProducer

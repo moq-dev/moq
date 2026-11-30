@@ -14,6 +14,8 @@ export interface Plan {
 	/** The relay, over WebTransport. */
 	url: string;
 	version: string;
+	/** Whether a group that stopped early can be fetched; a moq-lite-05/06 copy serves live media alone. */
+	fetch: boolean;
 	broadcast: string;
 	tracks: Track[];
 }
@@ -27,7 +29,9 @@ export interface Group {
 	at?: number;
 	/** Why reading its frames stopped early. */
 	error?: string;
-	/** Each frame's payload once fetched after it stopped early for any reason but going stale, or why the fetch failed. */
+	/** Set when it stopped early for any reason but going stale. */
+	stopped?: true;
+	/** Each frame's payload once fetched after it stopped, or why the fetch failed. */
 	fetched?: string[] | string;
 }
 

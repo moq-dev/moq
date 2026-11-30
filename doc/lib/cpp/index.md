@@ -56,9 +56,6 @@ Rust core, so a program links one of the two, never both.
 
 ## Example
 
-Announcement captures are a required vector of wildcard matches, empty when
-the filter has no wildcards.
-
 Every fallible call returns `moq::expected`, and nothing throws. The samples
 unwrap results with this helper, which stops the program on an error; a real
 app branches on the error instead (see [Errors](#errors)).
@@ -109,9 +106,9 @@ The config is generated, so nothing names this package for you: set
 `ClientConfig::implementation` (and `ServerConfig::implementation`) to `moq::IMPLEMENTATION`,
 after any product tokens of your own, and moq-ffi appends its own.
 
-Call `available()` again to wait for the next publisher instance at that path, such as a
+Call `available()` again to wait for the next publisher identity at that path, such as a
 restarted publisher. It returns null once the path goes offline, then the next
-broadcast when something serves it again. Drop what was read from the previous instance
+broadcast when something serves it again. Drop what was read from the previous identity
 on either: its tracks end when its session does.
 
 `MediaTrackConsumer` reads `MediaRead` records in decode order: `kFrame`, `kGap`, or
@@ -121,7 +118,7 @@ A decoder reads everything the track still holds unless a live player sets `star
 the cached backlog.
 A gap breaks continuity. An encoder end is not stream EOF: following frames before its
 endpoint are the old encoder's drain; the first at or past it starts fresh. For arrival-order reads, decode each group
-from `TrackConsumer::recv_group` with `moq::MediaGroupConsumer::init(group, container)`;
+from `TrackConsumer::recv_group` with `moq::MediaGroupConsumer::init(group, rendition)` (the catalog rendition);
 frames carry container media time as they land.
 Share `moq::MediaTimebase::init(broadcast)` through `ContainerInit` when several imports
 use one source timeline; omitting it keeps an independent offset. A timebase belongs to
@@ -144,15 +141,15 @@ auto broadcast = route->broadcast();
 auto audio = ok(moq::MediaTrackProducer::audio(broadcast, moq::MediaTarget::kNamed{}, {moq::AudioFormat::opus(), opus_init}));
 ok(audio->write_frame({packet, moq::Timestamp{960, 48'000}}));   // 20 ms
 
-moq::VideoEncoderOutput output{moq::VideoCodec::h264(), std::nullopt, std::nullopt, moq::VideoEncoderKind::kAuto{}};
+moq::VideoEncoderOutput output{moq::VideoCodec::h264(), std::nullopt, std::nullopt, moq::VideoEncoderBackend::kAuto{}};
 auto catalog = ok(moq::MediaCatalogProducer::init(broadcast));
-auto video = ok(moq::VideoProducer::init(catalog, {{moq::VideoPixelFormat::rgba(), 1280, 720, {30000, 1001}}, output, "camera", nullptr}));
-ok(video->write({{0, 30'000}, rgba}));
-ok(route->announce()); // each route mints a fresh instance, route->instance_id()
+auto video = ok(moq::VideoProducer::open(catalog, {{moq::VideoPixelFormat::rgba(), 1280, 720, {30000, 1001}}, output, "camera", nullptr}).get());
+ok(video->write({{0, 30'000}, rgba}).get());   // one call at a time: a second one in flight is kBusy
+ok(route->announce()); // each route mints a fresh identity, route->identity()
 ok(broadcast->close()); // keep the producer alive while publishing, then close explicitly
 ```
 
-Raw video encoders take an exact numerator/denominator frame rate, such as 30000/1001. Producer options hold input, codec settings, track naming, and optional session bandwidth ownership; standalone encoders take only codec settings. For simulcast, give each rendition the next one down as `lower`: it stops encoding, advertised as disabled, while its bandwidth grant cannot fund it, and resumes once the grant recovers. A rung only disables while the session probes for bandwidth, which on native transports takes moq-quic with BBR3. A pre-encoded video track takes `lower` in its `VideoInit` too, as a `moq::MediaProducer::kTrack` or `kStream`, which only places it one priority below; follow its reservation with `RateControl`, and while it reports disabled, drop the frames, call `set_enabled(false)` after a `discontinuity()`, and `set_enabled(true)` on the keyframe that resumes it. A `MediaTrackStreamProducer` finds its own frames: `set_enabled(false)` drops what is written to it, and after `set_enabled(true)` it resumes at the stream's next keyframe.
+Raw video encoders take an exact numerator/denominator frame rate, such as 30000/1001. Their calls are futures, since encoding a frame waits on the codec, and each object runs one at a time: a call made while another is in flight fails with `moq::Error::kBusy` rather than queueing a frame, so a capture callback that outruns the encoder drops frames until the write it is waiting on completes. Producer options hold input, codec settings, track naming, and optional session bandwidth ownership; standalone encoders take only codec settings. For simulcast, give each rendition the next one down as `lower`: it stops encoding, advertised as disabled, while its bandwidth grant cannot fund it, and resumes once the grant recovers. A rung only disables while the session probes for bandwidth, which on native transports takes kuic with BBR3. A pre-encoded video track takes `lower` in its `VideoInit` too, as a `moq::MediaProducer::kTrack` or `kStream`, which only places it one priority below; follow its reservation with `RateControl`, and while it reports disabled, drop the frames, call `set_enabled(false)` after a `discontinuity()`, and `set_enabled(true)` on the keyframe that resumes it. A `MediaTrackStreamProducer` finds its own frames: `set_enabled(false)` drops what is written to it, and after `set_enabled(true)` it resumes at the stream's next keyframe.
 
 ## Futures
 
@@ -247,7 +244,7 @@ Obtain a dynamic track request’s `demand()` before accepting it to watch subsc
 
 A producer publishes everything you write, subscribed or not, so a late subscriber can fetch the recent past. Capturing only while `demand()->wanted()` is set is an opt-in that saves the encode but leaves nothing from before the first subscriber.
 
-To end a track nobody wants, call `abort_unwanted(code)` on its producer (raw, media, audio, video, or JSON) once `wanted_changed()` returns false rather than releasing it: it returns false and keeps the track for a subscriber that joined since. Then wait for the next false on a fresh `demand()`, since one that already returned false misses a subscriber that came and went.
+To end a track nobody wants, release its producer once `wanted_changed()` returns false; a subscriber that joined since is served by the next request for the track while a request handler is live, and reads `Dropped` without one, or once that request's producer is released too before another subscriber joins.
 
 ## Authorization
 
@@ -257,7 +254,7 @@ Set `ClientConfig::tokens` instead of putting the credential in the URL. The fir
 
 ## Stats
 
-`session->stats()` reports the transport counters, each a `std::optional` that is empty when the transport does not report it, plus the negotiated protocol in `version`. Connect returns a connecting session. Read `session->state()` and wait with `state_changed(state.revision)` to observe its reconnects (until the peer has accepted a session's credential or drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed session, such as a refused credential, ends the session with that error rather than retrying); independent watchers keep their own revisions.
+`session->stats()` reports the transport counters, each a `std::optional` that is empty when the transport does not report it, plus the negotiated protocol in `version`. Connect resolves once the first session is established, and fails with the first dial's error instead, such as a refused credential; it never retries that dial. After that, read `session->state()` and wait with `state_changed(state.revision)` to observe its reconnects; independent watchers keep their own revisions.
 
 ## Shutdown
 
@@ -271,9 +268,22 @@ The broadcast stays announced and keeps serving the finished tracks, so a
 subscriber still catching up can drain them, until `broadcast->close()` takes it
 offline. How long to keep it up is yours to decide. A track still open at the
 close ends with `Unroutable` (`Internal` over moq-transport, which has no such
-code), and one released without a finish ends `Dropped`, which readers see as
-`Internal`. Readers follow a publisher's runs by announcement, not by that error:
-see [identity and recovery](/concept/identity).
+code), and one released without a finish ends cleanly while nobody reads it; a
+reader still reading is served by the next request for the track while a request
+handler is live. That handler must accept it with the info the track was
+published with: another info ends the track with `MalformedTrack`. Serve an
+encoder's track with `moq::VideoProducer::requested()` or
+`moq::AudioProducer::requested()`, given the request and the options the track
+was published with: `MalformedTrack` catches only a changed track info, not changed
+codec settings, which its readers decode with. With no handler, or once the
+producer serving that request is released too before another reader joins, the
+reader reads `Dropped` in process, or `Internal` across the wire. A media container producer is the
+exception: finish it, since releasing it unfinished ends its tracks with
+`Dropped`. A JSON stream or window that published a record also ends cleanly
+when released while nobody reads it, but a reader still reading reads `Dropped`
+instead of being served by the next request, since a next producer would start
+its records over. Readers follow a publisher's runs by announcement, not by that error: see
+[identity and recovery](/concept/identity).
 
 `moq::shutdown()` stops the `moq-ffi` runtime workers, then the executor.
 Pending calls resolve `Cancelled`, and every object stays safe to drop. Call

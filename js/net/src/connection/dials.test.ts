@@ -133,7 +133,7 @@ test("a dropped session redials with a new set", async () => {
 	}
 });
 
-test("a refused credential arrives as the next dial's failure, and a URL never reached keeps asking", async () => {
+test("a refused first credential stops the URL, as fixed tokens do", async () => {
 	using clock = manual();
 	const served = relay("spent");
 	const dials = new Dials();
@@ -148,30 +148,52 @@ test("a refused credential arrives as the next dial's failure, and a URL never r
 		const first = await clock.drive(dials.next());
 		expect(first?.failure).toBeUndefined();
 		first?.present(["spent"]);
-
-		// Refused before any session served: fixed tokens would stop here, but the loop asks again.
-		const second = await clock.drive(dials.next());
-		expect(second?.failure).toBeInstanceOf(SessionError);
-		expect((second?.failure as SessionError | undefined)?.code).toBe(SessionCode.Unauthorized);
-		expect(reload.error.peek()).toBeUndefined();
-		expect(reload.failure.peek()).toBe(second?.failure);
-		second?.present(["fresh"]);
-		await clock.drive(waitFor(reload.status, (status) => status === "connected"));
-		expect(reload.failure.peek()).toBeUndefined();
-		expect(served.map((session) => session.credential)).toEqual(["spent", "fresh"]);
-
-		// A session that served clears it: the next dial after a clean drop reads only that drop.
-		void reload.established.peek()?.close();
-		const third = await clock.drive(dials.next());
-		expect(third?.failure?.message).toBe("connection closed");
-		third?.present(["fresh-2"]);
+		const err = await clock.drive(waitFor(reload.error, (error) => error !== undefined));
+		expect(err).toBeInstanceOf(SessionError);
+		expect((err as SessionError | undefined)?.code).toBe(SessionCode.Unauthorized);
+		expect(served.map((session) => session.credential)).toEqual(["spent"]);
 	} finally {
 		reload.close();
 		dials.close();
 	}
 });
 
-test("an unreachable URL is retried on the backoff while the app answers", async () => {
+test("once a session served, a refused credential arrives as the next dial's failure", async () => {
+	using clock = manual();
+	const served = relay("spent");
+	const dials = new Dials();
+	const reload = new Reload({
+		url: URL_,
+		websocket: { enabled: false },
+		tokens: dials,
+		urlAuth: true,
+		backoff: BACKOFF,
+	});
+	try {
+		(await clock.drive(dials.next()))?.present(["sig-1"]);
+		await clock.drive(waitFor(reload.status, (status) => status === "connected"));
+
+		void reload.established.peek()?.close();
+		const second = await clock.drive(dials.next());
+		expect(second?.failure?.message).toBe("connection closed");
+		second?.present(["spent"]);
+
+		const third = await clock.drive(dials.next());
+		expect(third?.failure).toBeInstanceOf(SessionError);
+		expect((third?.failure as SessionError | undefined)?.code).toBe(SessionCode.Unauthorized);
+		expect(reload.error.peek()).toBeUndefined();
+		expect(reload.failure.peek()).toBe(third?.failure);
+		third?.present(["fresh"]);
+		await clock.drive(waitFor(reload.status, (status) => status === "connected"));
+		expect(reload.failure.peek()).toBeUndefined();
+		expect(served.map((session) => session.credential)).toEqual(["sig-1", "spent", "fresh"]);
+	} finally {
+		reload.close();
+		dials.close();
+	}
+});
+
+test("an unreachable URL stops at its first dial, as fixed tokens do", async () => {
 	using clock = manual();
 	const dials = new Dials();
 	let dialed = 0;
@@ -181,27 +203,19 @@ test("an unreachable URL is retried on the backoff while the app answers", async
 	} as unknown as typeof WebTransport;
 	const reload = new Reload({ url: URL_, websocket: { enabled: false }, tokens: dials, backoff: BACKOFF });
 	try {
-		for (let i = 0; i < 3; i++) {
-			const dial = await clock.drive(dials.next());
-			if (i > 0) expect(dial?.failure?.message).toContain("unreachable");
-			dial?.present(["token"]);
-		}
-		expect(dialed).toBeGreaterThanOrEqual(2);
-		expect(reload.error.peek()).toBeUndefined();
-		// Failing the dial is how the app gives up.
-		const last = await clock.drive(dials.next());
-		last?.fail(new Error("gave up"));
+		(await clock.drive(dials.next()))?.present(["token"]);
 		const err = await clock.drive(waitFor(reload.error, (error) => error !== undefined));
-		expect(err?.message).toBe("gave up");
+		expect(err?.message).toContain("unreachable");
+		expect(dialed).toBe(1);
 	} finally {
 		reload.close();
 		dials.close();
 	}
 });
 
-test("a dial left unanswered times out like a slow attempt, and the loop asks again", async () => {
+test("once a session served, a dial left unanswered times out like a slow attempt, and the loop asks again", async () => {
 	using clock = manual();
-	relay();
+	const served = relay();
 	const dials = new Dials();
 	const reload = new Reload({
 		url: URL_,
@@ -211,14 +225,17 @@ test("a dial left unanswered times out like a slow attempt, and the loop asks ag
 		backoff: BACKOFF,
 	});
 	try {
-		const first = await clock.drive(dials.next());
+		(await clock.drive(dials.next()))?.present(["sig-1"]);
+		await clock.drive(waitFor(reload.status, (status) => status === "connected"));
+		served[0]?.server.close({ closeCode: 0, reason: "restart" });
+
+		const held = await clock.drive(dials.next());
 		await clock.advance(Duration.millis(50));
-		expect(first?.signal.aborted).toBe(true);
-		const second = await clock.drive(dials.next());
-		expect(second?.failure?.name).toBe("ConnectTimeout");
-		second?.present(["late"]);
-		await clock.drive(reload.answered());
-		expect(reload.status.peek()).toBe("connected");
+		expect(held?.signal.aborted).toBe(true);
+		const next = await clock.drive(dials.next());
+		expect(next?.failure?.name).toBe("ConnectTimeout");
+		next?.present(["late"]);
+		await clock.drive(waitFor(reload.status, (status) => status === "connected"));
 	} finally {
 		reload.close();
 		dials.close();

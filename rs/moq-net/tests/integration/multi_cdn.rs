@@ -2,18 +2,18 @@
 
 //! An endpoint linked to two CDNs uses its preferred one and fails over to the next.
 //!
-//! A publisher `P` pushes one broadcast, under one instance, to CDN relays `A` and `B`. A
+//! A publisher `P` pushes one broadcast, under one identity, to CDN relays `A` and `B`. A
 //! subscriber `S` links to both, ranking `A` first by demoting `B` with
 //! [`origin::Producer::with_priority`] while pricing `B` cheaper, so only the
 //! preference puts `A` ahead. A lite-07 route ranks by the lowest preference on its path,
 //! and `P`'s links to both CDNs are neutral, so promoting `A` instead would gain nothing. Losing `A` moves `S` to `B`, and `A` returning moves it
-//! back. Between lite-07 routes, which carry the instance, each move resumes the
+//! back. Between lite-07 routes, which carry the identity, each move resumes the
 //! subscription. A moq-transport `B` carries none, so `S` mints one for it, and the move
 //! onto it is a restart that ends the subscription rather than stitching onto it.
 
 use crate::WithMax as _;
 use crate::support;
-use support::AppendNext;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -213,11 +213,16 @@ impl Topology {
 	fn group(&mut self) -> Vec<(u64, Vec<u8>)> {
 		let key = self.key;
 		self.key += 1;
-		let mut group = self.track.append_next().unwrap();
-		let mut written = Vec::new();
-		for frame in 0..FRAMES {
-			group.write_frame(timestamp(key, frame), payload(key, frame)).unwrap();
-			written.push((key, payload(key, frame)));
+		let mut group = self
+			.track
+			.append_group(Frame::new(timestamp(key, 0), payload(key, 0)))
+			.unwrap();
+		let mut written = vec![(group.start, payload(key, 0))];
+		for frame in 1..FRAMES {
+			group
+				.write_frame(Frame::new(timestamp(key, frame), payload(key, frame)))
+				.unwrap();
+			written.push((group.start, payload(key, frame)));
 		}
 		group.finish().unwrap();
 		written
@@ -260,10 +265,11 @@ impl Topology {
 	}
 }
 
-/// Every frame once, in order, with no timestamp rewinding.
+/// Every frame once, in order, with no timestamp rewinding. Each group is keyed by its frame
+/// 0's millisecond.
 fn assert_continuous(seen: &[(u64, Vec<u8>, Timestamp)], groups: u64) {
 	let expected: Vec<_> = (0..groups)
-		.flat_map(|group| (0..FRAMES).map(move |frame| (group, payload(group, frame))))
+		.flat_map(|group| (0..FRAMES).map(move |frame| (1_000 + group * 100, payload(group, frame))))
 		.collect();
 	let frames: Vec<_> = seen.iter().map(|(group, frame, _)| (*group, frame.clone())).collect();
 	assert_eq!(frames, expected);
@@ -272,7 +278,7 @@ fn assert_continuous(seen: &[(u64, Vec<u8>, Timestamp)], groups: u64) {
 	}
 }
 
-/// Two CDNs under one instance, `B` over `secondary`: `S` reads through `A` although `B` is
+/// Two CDNs under one identity, `B` over `secondary`: `S` reads through `A` although `B` is
 /// cheaper, resumes on `B` when `A` goes, and moves back once `A` returns, every frame once.
 async fn fails_over_and_back(secondary: &str) {
 	kio::clock::timeout(TEST_TIMEOUT, async {
@@ -303,7 +309,7 @@ async fn fails_over_and_back(secondary: &str) {
 					..
 				}
 			) && !via_a(&update),
-			"same instance over B: {update:?}"
+			"same identity over B: {update:?}"
 		);
 		seen.extend(topology.group_anywhere(&mut rx).await);
 
@@ -335,7 +341,7 @@ async fn preferred_cdn_fails_over_and_back() {
 	fails_over_and_back("moq-lite-07-wip").await;
 }
 
-/// A moq-transport `B` carries no instance, so `S` mints one for its route and losing `A`
+/// A moq-transport `B` carries no identity, so `S` mints one for its route and losing `A`
 /// is a restart onto another stream: the track ends with no frame of `B`'s.
 async fn restarts_across_protocols(secondary: &str) {
 	kio::clock::timeout(TEST_TIMEOUT, async {
@@ -358,7 +364,7 @@ async fn restarts_across_protocols(secondary: &str) {
 					..
 				}
 			) && !via_a(&update),
-			"another instance over B: {update:?}"
+			"another identity over B: {update:?}"
 		);
 		topology.group();
 		settle().await;
@@ -372,7 +378,8 @@ async fn restarts_across_protocols(secondary: &str) {
 		);
 		let mut fresh = topology.subscribe().await;
 		let (key, _, bytes) = next(&mut fresh).await;
-		assert_eq!(key, 1, "the fresh subscription joins the current group");
+		// Group 1 starts at its first frame, 1.1s in.
+		assert_eq!(key, 1_100, "the fresh subscription joins the current group");
 		assert_eq!(bytes, payload(1, 0));
 		drop((topology.publisher, topology.cdn_b));
 	})

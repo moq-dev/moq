@@ -28,6 +28,9 @@ const KLV: &[u8] = &[0x26, 0x09, 0x01, 0x00, 0xff, b'K', b'L', b'V', b'A', 0x0f,
 /// How long the export holds each frame.
 const DELAY: Duration = Duration::from_secs(2);
 
+/// How many PCR intervals the first span runs for: three seconds.
+const OPENING: u64 = 75;
+
 /// A PMT the export wrote: its program number, `version_number`, PCR PID, program descriptors,
 /// and each stream as `(stream_type, PID, descriptor bytes)`.
 #[derive(Debug, PartialEq)]
@@ -51,12 +54,12 @@ struct Span<'a> {
 /// after the last. Returns every PMT it wrote, each run of repeats once.
 async fn reexport(spans: &[Span<'_>], intervals: u64) -> Vec<Table> {
 	let spans: Vec<_> = spans.iter().map(|span| (PMT_PID, span)).collect();
-	tables(&reexport_frames(&spans, intervals).await, PMT_PID)
+	tables(&reexport_frames(&spans, OPENING, intervals, None).await, PMT_PID)
 }
 
-/// [`reexport`], each span's PAT naming its PMT on the PID beside it. Returns every frame
-/// the export wrote.
-async fn reexport_frames(spans: &[(u16, &Span<'_>)], intervals: u64) -> Vec<Frame> {
+/// [`reexport`], each span's PAT naming its PMT on the PID beside it and the first running for
+/// `opening` intervals, at `rate` if given. Returns every frame the export wrote.
+async fn reexport_frames(spans: &[(u16, &Span<'_>)], opening: u64, intervals: u64, rate: Option<u64>) -> Vec<Frame> {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let consumer = broadcast.consume();
 	let mut catalog = crate::catalog::Producer::new(
@@ -76,7 +79,7 @@ async fn reexport_frames(spans: &[(u16, &Span<'_>)], intervals: u64) -> Vec<Fram
 		mux.pat(&[(1, pmt_pid)])
 			.pmt_at(version as u8 % 32, pmt_pid, 1, CLOCK_PID, span.streams, 0);
 		// The import publishes its catalog once it has measured the multiplex rate.
-		let intervals = if version == 0 { 75 } else { intervals };
+		let intervals = if version == 0 { opening } else { intervals };
 		for _ in 0..intervals {
 			mux.packet(CLOCK_PID, Flags::pcr(ticks));
 			let (start, end) = (ticks / 300 + 9_000, (ticks + 40 * MS) / 300 + 9_000);
@@ -109,6 +112,10 @@ async fn reexport_frames(spans: &[(u16, &Span<'_>)], intervals: u64) -> Vec<Fram
 				let opened = super::export_test::open_ts(source, crate::catalog::CatalogFormat::Hang, DELAY)
 					.await
 					.unwrap();
+				let opened = match rate {
+					Some(rate) => opened.with_mux_rate(rate),
+					None => opened,
+				};
 				let export = export.insert(opened.with_replay());
 				// The first frame out carries the tables built from this span alone.
 				let first = kio::clock::timeout(DELAY * 2, export.next()).await;
@@ -389,7 +396,7 @@ async fn a_descriptor_change_revises_the_entry_and_keeps_the_clock() {
 	let fra = Span {
 		streams: &[(AUDIO, AUDIO_PID, FRA)],
 	};
-	let frames = reexport_frames(&[(PMT_PID, &eng), (PMT_PID, &fra)], 25).await;
+	let frames = reexport_frames(&[(PMT_PID, &eng), (PMT_PID, &fra)], OPENING, 25, None).await;
 	let clocks: Vec<u16> = packets(&frames)
 		.filter(|packet| packet[3] & 0x20 != 0 && packet[4] > 0 && packet[5] & 0x10 != 0)
 		.map(pid)
@@ -691,7 +698,7 @@ async fn the_version_wraps_after_31() {
 }
 
 /// A track's writer, its frames in the legacy container.
-type Writer = crate::container::Producer<crate::catalog::hang::Container>;
+type Writer = crate::container::Producer<crate::catalog::hang::Wire>;
 
 /// Open an AAC track on `broadcast` and list it in `catalog`, with `pid` recorded if given.
 fn aac_track(
@@ -719,7 +726,7 @@ fn aac_track(
 			.insert(name.clone(), super::catalog::Track::new(pid));
 	}
 	drop(guard);
-	let container = crate::catalog::hang::Container::Legacy(crate::container::Kind::Audio);
+	let container = crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio);
 	(name, Writer::new(track, container))
 }
 
@@ -737,6 +744,7 @@ fn write_marked(track: &mut Writer, millis: u64, mark: u8) {
 	track
 		.write(Frame {
 			timestamp: moq_net::Timestamp::from_micros(millis * 1_000).unwrap(),
+			decode: None,
 			duration: None,
 			payload: bytes::Bytes::from(payload),
 			keyframe: true,
@@ -1515,7 +1523,12 @@ async fn a_pmt_moved_before_its_tables_go_out_moves_every_copy() {
 	let span = Span {
 		streams: &[(AUDIO, AUDIO_PID, &[])],
 	};
-	let frames = reexport_frames(&[(PMT_PID, &span), (MOVED_PMT_PID, &span)], 25).await;
+	// The slow multiplex its span measures: the audio's own floor lets the first copies out before
+	// the move lands.
+	// Whether the first unit out already leads with the tables depends on where its pack starts
+	// against the join, so the first assert checks the opening leaves them queued behind it.
+	let frames = reexport_frames(&[(PMT_PID, &span), (MOVED_PMT_PID, &span)], OPENING, 25, Some(75_200)).await;
+	assert!(pats(&frames[..1]).is_empty(), "the tables went out before the move");
 	assert_eq!(pats(&frames), [(0, MOVED_PMT_PID)]);
 	assert_eq!(
 		layouts(&tables(&frames, MOVED_PMT_PID)),
@@ -1565,15 +1578,13 @@ async fn a_revision_out_before_the_one_it_follows_takes_its_version() {
 		.mpegts
 		.tracks
 		.insert(track.name().to_string(), entry);
-	let mut cue = Writer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut cue = Writer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let (_, mut added) = aac_track(&mut broadcast, &mut catalog, Some(OTHER_AUDIO_PID));
 	settle(&mut export, &mut frames).await;
 	kio::clock::sleep_until(start.saturating_add(Duration::from_millis(3_000))).await;
 	cue.write(Frame {
 		timestamp: moq_net::Timestamp::from_millis(3_000).unwrap(),
+		decode: None,
 		duration: None,
 		payload: bytes::Bytes::from_static(CUE),
 		keyframe: true,
@@ -1646,10 +1657,7 @@ async fn a_stream_taking_a_pid_over_leaves_the_buffer_before_it() {
 		.mpegts
 		.tracks
 		.insert(track.name().to_string(), entry);
-	let mut private = Writer::new(
-		track,
-		crate::catalog::hang::Container::Legacy(crate::container::Kind::Data),
-	);
+	let mut private = Writer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	settle(&mut export, &mut frames).await;
 	kio::clock::sleep_until(start.saturating_add(Duration::from_millis(6_000))).await;
 	let mut section = vec![0x80, 0x7f, 0xfd];
@@ -1657,6 +1665,7 @@ async fn a_stream_taking_a_pid_over_leaves_the_buffer_before_it() {
 	private
 		.write(Frame {
 			timestamp: moq_net::Timestamp::from_millis(6_000).unwrap(),
+			decode: None,
 			duration: None,
 			payload: bytes::Bytes::from(section),
 			keyframe: true,
@@ -1916,12 +1925,13 @@ async fn a_rate_change_applies_behind_the_revision_it_comes_with() {
 		})
 		.expect("a revised PMT");
 	let counts: Vec<u64> = frames.iter().map(|frame| frame.payload.len() as u64 / 188).collect();
+	// Each recorded rate gains a packet a slot for the export's own clock and framing.
 	assert!(
-		counts[revised - 20..=revised].iter().all(|&n| n == OLD),
+		counts[revised - 20..=revised].iter().all(|&n| n == OLD + 1),
 		"{revised}: {counts:?}"
 	);
 	assert!(
-		counts[revised + 1..revised + 20].iter().all(|&n| n == NEW),
+		counts[revised + 1..revised + 20].iter().all(|&n| n == NEW + 1),
 		"{revised}: {counts:?}"
 	);
 }
@@ -2005,5 +2015,76 @@ async fn withdraw_and_return(listed: bool) {
 		marks(&frames, OTHER_AUDIO_PID, &[0x31, 0x32]).last(),
 		Some(&0x32),
 		"the returned track went out"
+	);
+}
+
+/// A stream waiting for a PID that one before it still drains keeps off that PID's buffer, a
+/// rate change between them too: a private section larger than the AAC buffer after it goes out.
+#[tokio::test(start_paused = true)]
+async fn a_stream_waiting_for_a_pid_leaves_its_buffer_through_a_rate_change() {
+	let (mut broadcast, consumer, mut catalog) = broadcast();
+	catalog.modify(catalog.next_timestamp()).unwrap().ext.mpegts.mux_rate = Some(rate(20));
+	let (_, mut first) = aac_track(&mut broadcast, &mut catalog, Some(AUDIO_PID));
+	let track = broadcast.unique_track(".private", hang::container::track_info(hang::catalog::PRIORITY.video));
+	let private_name = track.name().to_string();
+	let entry = super::catalog::Track {
+		pid: DATA_PID,
+		descriptors: Vec::new(),
+		verbatim: Some(super::catalog::Verbatim::new(0x05, super::catalog::Framing::Section)),
+		pes_packet: None,
+	};
+	catalog
+		.modify(catalog.next_timestamp())
+		.unwrap()
+		.ext
+		.mpegts
+		.tracks
+		.insert(private_name.clone(), entry);
+	let mut private = Writer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
+	let mut frames = Vec::new();
+	let start = kio::clock::now();
+	let mut export = export_of(&consumer).await;
+	live(&mut export, &mut frames, start, &mut [(&mut first, 0x21)], 0, 3_000).await;
+	let mut section = vec![0x80, 0x7f, 0xfd];
+	section.resize(4_096, 0xab);
+	private
+		.write(Frame {
+			timestamp: moq_net::Timestamp::from_millis(3_000).unwrap(),
+			decode: None,
+			duration: None,
+			payload: bytes::Bytes::from(section),
+			keyframe: true,
+		})
+		.unwrap();
+	private.cut(None).unwrap();
+	live(&mut export, &mut frames, start, &mut [(&mut first, 0x21)], 3_000, 3_100).await;
+	// The section is still held when the catalog hands its PID to AAC and raises the rate.
+	{
+		let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
+		guard.ext.mpegts.tracks.remove(&private_name);
+		guard.ext.mpegts.mux_rate = Some(rate(30));
+	}
+	let _finished = private.finish().unwrap();
+	let (_, mut after) = aac_track(&mut broadcast, &mut catalog, Some(DATA_PID));
+	live(
+		&mut export,
+		&mut frames,
+		start,
+		&mut [(&mut first, 0x21), (&mut after, 0x22)],
+		3_100,
+		9_000,
+	)
+	.await;
+	for track in [&mut first, &mut after] {
+		track.end_with(None).unwrap();
+	}
+	catalog.finish().unwrap();
+	drain(&mut export, &mut frames).await;
+
+	let sent = packets(&frames).filter(|packet| pid(packet) == DATA_PID && packet[4..].iter().all(|&b| b == 0xab));
+	assert_eq!(sent.count(), 4_096 / 184 - 1, "the section went out whole");
+	assert!(
+		!marks(&frames, DATA_PID, &[0x22]).is_empty(),
+		"the AAC after it went out"
 	);
 }

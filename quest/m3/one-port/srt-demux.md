@@ -9,6 +9,15 @@ broadcast instead of finishing it as if the peer had shut down.
 
 ## Plan
 
+Decided 2026-11-28 (maintainer, `/quest-import` of
+[moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)): ✅ the driver
+runs `moq-srt`'s own [fork](/quest/m3/srt-fork.md) of srt-rs, not upstream
+`srt-protocol` (rejected: depending on an unmaintained library). The fork
+already drops `srt-tokio`, so this quest moves its driver onto the demuxed
+socket. Record the close cause in the fork's state machine where it's known,
+rather than inferring it from packets in the driver. The history below is
+from before the fork.
+
 `srt-tokio` 0.4 takes a `tokio::net::UdpSocket` in `bind_with_socket` and
 nothing more abstract. Decided 2026-09-30: `srt-protocol` is sans-io, so
 `moq-srt` drives its `Listen` and `Connection` state machines directly on the
@@ -51,3 +60,7 @@ keyed hasher with the `demux_route` bench and switch if it pays.
 Tests: `moq-srt`'s existing integration test runs against the shared socket
 with a QUIC client active on the same port; a QUIC short header from a new
 4-tuple during an SRT session still reaches QUIC.
+
+## Required
+
+- [SRT fork](/quest/m3/srt-fork.md) - the owned sans-io stack and driver this moves onto the shared socket

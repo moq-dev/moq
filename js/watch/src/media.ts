@@ -27,11 +27,11 @@ export function subscribeMedia(
 	const priority = getter(props.priority);
 	const subscriber = props.broadcast
 		.track(props.track)
-		.subscribe(Container.subscription(props.delay.peek(), { priority: priority.peek() }));
+		.subscribe(Container.subscription(props.delay.peek(), { ranges: [{ priority: priority.peek() }] }));
 	effect.cleanup(() => subscriber.close());
 
 	effect.run((inner) => {
-		const asked = { priority: inner.get(priority) };
+		const asked = { ranges: [{ priority: inner.get(priority) }] };
 		const delay = inner.get(props.delay);
 		subscriber.update(Container.update(delay, subscriber.subscription.peek() ?? {}, asked));
 	});
@@ -63,9 +63,9 @@ export async function nextMedia(consumer: Container.Consumer, signal: AbortSigna
 
 /** The source a fatal decode failure belongs to. @internal */
 export interface Failure {
-	/** The catalog broadcast's instance. */
+	/** The catalog broadcast's identity. */
 	broadcast: unknown;
-	/** The instance of the broadcast the rendition reads. */
+	/** The identity of the broadcast the rendition reads. */
 	media: unknown;
 	track: string;
 	identity: string;

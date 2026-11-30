@@ -268,7 +268,7 @@ mod tests {
 	use std::sync::{Arc, Mutex};
 	use std::thread::ThreadId;
 
-	use super::super::Kind;
+	use super::super::Backend;
 	use super::super::backend::probe;
 	use super::*;
 
@@ -286,7 +286,7 @@ mod tests {
 
 	fn probe_config() -> Config {
 		let mut config = Config::new();
-		config.kind = Kind::Named(probe::NAME.into());
+		config.backend = Backend::Named(probe::NAME.into());
 		config
 	}
 

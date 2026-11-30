@@ -58,14 +58,24 @@ skipping inside the Nix shell.
 - Decided 2026-11-15 (maintainer, /quest-complete): ✅ (a) a sandboxed runner
   container on the CI host, like `nixos`'s existing runner containers, with
   the NVIDIA device nodes and the host driver's libraries bound in, as
-  [GPU runners](/quest/m9/video-quality/gpu-runners.md) plans for the quality
+  [GPU runners](/quest/m4/video-quality/gpu-runners.md) plans for the quality
   job (rejected: (b) a VFIO-passthrough VM from `github-runner-vm`, which
-  conflicts with the [CI epic](/quest/m0/ci/README.md)'s choice of kernel
+  conflicts with the [CI epic](/quest/m3/ci/README.md)'s choice of kernel
   sandboxing over a VM).
+- Decided 2026-11-30 (maintainer, /quest-run,
+  https://github.com/moq-dev/moq/pull/10004#issuecomment-7270073808): kaapi,
+  nvenk, and k4l move to moq-dev/kodecs in m2 with their hardware tests
+  marked `#[ignore = "requires ..."]`. This runner then registers for
+  moq-dev/kodecs too, approval still required for external contributors,
+  and kodecs's merge queue un-ignores and runs nvenk's NVENC tests on it.
+  Its NVIDIA card does not cover kaapi's VA-API tests, which need an Intel
+  or AMD render node; they gate once a runner provides one. k4l's V4L2 tests
+  need no GPU: they run on kodecs's hosted nightly against the kernel's
+  `vivid` camera ([k4l](/quest/m2/kodecs/k4l.md)).
 
 Public API: none. Wire: none.
 
 ## Related
 
 - [Video hardware validation](/quest/m5/video-hardware.md) - hardware paths nothing runs yet
-- [Video quality hardware rows](/quest/m9/video-quality/hardware.md) - the nightly quality job that also needs this runner's GPU
+- [Video quality hardware rows](/quest/m4/video-quality/hardware.md) - the nightly quality job that also needs this runner's GPU

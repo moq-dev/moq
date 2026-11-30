@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use kio::clock::sim::{self, JoinHandle};
+use kuic::Side;
 use moq_net::transport::poll::{RecvStream as _, SendOptions, SendStream as _, Session as _};
-use moq_quic::Side;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -268,9 +268,9 @@ async fn serve(mode: Mode, io: DuplexStream, book: Rc<Book>) {
 	let config = config(mode.version);
 	let accepted = match mode.websocket {
 		true => {
-			// With the keep-alive the relay's WebSocket listener sets (moq-tokio's `websocket`).
+			// With the Pings the relay's WebSocket listener sets (moq-tokio's `websocket`).
 			ws::Upgraded::new(io, mode.version.alpn())
-				.with_keep_alive(ws::KeepAlive::default())
+				.with_ping(ws::Ping::default())
 				.with_session_config(config)
 				.accept()
 				.await

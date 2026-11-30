@@ -12,10 +12,14 @@ package dev.moq
  */
 class Moq
 internal constructor(
-    /** The connecting or connected session. Use it for [Session.closed]/[Session.shutdown]. */
-    val session: Session,
-    private val client: Client,
+    /**
+     * The connecting or connected session, owned by this [Moq]: [close] releases it. Use it for
+     * [Session.closed]/[Session.shutdown].
+     */
+    val session: Session
 ) : AutoCloseable {
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /**
      * Create a route at exactly [path], owning a new broadcast to fill.
      *
@@ -29,7 +33,7 @@ internal constructor(
     /**
      * List the paths matching [config] as each becomes present or absent; prefixes stay relative to
      * the origin. Collect `announced(config).updates()` for a [Flow] of [AnnounceEvent] that
-     * cancels the handle when collection ends. A new publisher instance keeps its path present, so
+     * cancels the handle when collection ends. A new publisher identity keeps its path present, so
      * use [follow] to see it.
      */
     fun announced(config: AnnounceConfig = AnnounceConfig()): AnnounceConsumer =
@@ -40,21 +44,21 @@ internal constructor(
      *
      * Unlike [request] this waits indefinitely for a future announcement, and each later
      * `available()` waits for the next stream, such as a restarted publisher, or returns null once
-     * the path goes offline. Pass an [instance] to follow only that stream; another one taking over
+     * the path goes offline. Pass an [identity] to follow only that stream; another one taking over
      * also returns null. Cancel the returned handle to stop waiting.
      */
-    fun follow(path: String, instance: Instance? = null): Following =
-        session.consume().follow(path, instance)
+    fun follow(path: String, identity: Identity? = null): Following =
+        session.consume().follow(path, identity)
 
     /**
      * Resolve one stream of the broadcast at [path] as soon as it can be served: a local broadcast
      * at the exact path, the best announced route covering it, or a dynamic fallback on the origin.
      *
      * Unlike [follow] this does not wait for a future announcement; it throws when neither can
-     * serve the path. Pass an [instance] to refuse any other stream.
+     * serve the path. Pass an [identity] to refuse any other stream.
      */
-    suspend fun request(path: String, instance: Instance? = null): BroadcastConsumer =
-        session.consume().request(path, instance)
+    suspend fun request(path: String, identity: Identity? = null): BroadcastConsumer =
+        session.consume().request(path, identity)
 
     /**
      * The session's bandwidth allocator.
@@ -104,22 +108,33 @@ internal constructor(
 
     /**
      * Request a draining close now; await `session.closed()` for its result, then [close] to
-     * release the client. `moq-lite-05` and newer wait for the peer to receive finished tails;
+     * release the session. `moq-lite-05` and newer wait for the peer to receive finished tails;
      * older Lite versions and IETF wait only for transport ACKs.
      */
     fun shutdown() {
         session.shutdown()
     }
 
-    /** Cancel immediately and release the client. */
+    /**
+     * Cancel the session immediately, aborting a drain [shutdown] started, and release its native
+     * handle. Never blocks, so it is safe on a UI thread.
+     */
     override fun close() {
+        // One-shot: a second close (such as `use` after an explicit close) would hit a released
+        // handle.
+        if (!closed.compareAndSet(false, true)) return
         session.cancel(0u)
-        client.cancel()
+        session.close()
     }
 
     companion object {
         /**
-         * Connect to a relay at [url] and return a connecting [Moq] connection.
+         * Connect to a relay at [url], returning once the first session is established.
+         *
+         * Throws the first dial's error instead, such as `MoqException.Connect` or a refused
+         * credential (see `isAuth`), and never retries it: call again to retry. Once established,
+         * the session reconnects with backoff unless [ClientConfig.once] is set; watch
+         * `session.state()` for its reconnects. Cancelling the call stops the dial.
          *
          * [config] carries the TLS trust, bind address, protocol versions, QUIC and WebSocket
          * tuning, reconnect pacing, and origins; every field has a default. A value the native side
@@ -129,15 +144,11 @@ internal constructor(
          * origin, so a broadcast announced on this connection is discoverable via its own
          * [announced] (loopback). Wiring either side opts out and isolates the two directions.
          */
-        suspend fun connect(url: String, config: ClientConfig = ClientConfig()): Moq {
-            val client = Client(config.copy(implementation = implementation(config.implementation)))
-            try {
-                return Moq(client.connect(url), client)
-            } catch (e: Throwable) {
-                // connect() failed: don't leak the client handle.
-                client.cancel()
-                throw e
+        suspend fun connect(url: String, config: ClientConfig = ClientConfig()): Moq =
+            // The session owns its reconnects once established, so the client is released as
+            // soon as it hands the session back.
+            Client(config.copy(implementation = implementation(config.implementation))).use {
+                Moq(it.connect(url))
             }
-        }
     }
 }

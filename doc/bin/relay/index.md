@@ -11,8 +11,7 @@ relay serves video, audio, and data alike.
 
 Its transport and HTTP cryptography uses [rind](https://github.com/kixel-ai/rind):
 every x86\_64 CPU, aarch64 with NEON (including Raspberry Pi 4, CM4, and
-Zero 2 W without crypto extensions), and armv7 are supported. An unsupported
-CPU fails startup with an error naming the missing feature.
+Zero 2 W without crypto extensions), and armv7 are supported.
 
 ## Features
 
@@ -102,7 +101,7 @@ relay.with_web(web).run().await?;
   `Connection::with_shutdown`, so the drain waits for its handshakes too.
 - To serve a session from any other moq-net transport, such as the in-memory
   one in tests, enable the `test-support` feature, read its SETUP with `moq_net::Server::handshake` and pass
-  `Accepted::new(handshake, transport)` to `Connection::new`. The client must
+  `Accepted::new(handshake, transport)` to `Connection::accepted`. The client must
   send its path in the SETUP. The server's accept timeout (`moq_net::Server::with_timeout`)
   bounds admission and, on moq-lite 01/02, the SETUP reply too.
 - To decide admissions yourself, leave `[auth]` empty and answer
@@ -115,7 +114,7 @@ relay.with_web(web).run().await?;
   taken, and unless the tokio runtime serves QUIC: on a stream-only relay, and
   with `runtime.io_uring`, whose workers do not split the port yet.
 - To serve RTMP on the web ports, take `relay.rtmp()` (`None` once taken) and
-  pass each accepted stream to `moq_rtmp::accept_stream`. The HTTP and HTTPS
+  pass each accepted stream to `moq_rtmp::Request::handshake`. The HTTP and HTTPS
   listeners hand it plaintext RTMP, and RTMPS (TLS with no ALPN) already
   decrypted; untaken, the relay closes them.
 

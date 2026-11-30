@@ -13,7 +13,7 @@ operational ones that must stay private.
 | Endpoint | Returns |
 | --- | --- |
 | `GET /announced/<prefix>` | Broadcasts announced under the prefix, named relative to it. |
-| `GET /fetch/<broadcast>/<track>?group=N` | One group from the cache: the one that starts at `N` in the track's timescale, the latest by default, or `404` if the track has no such group. Useful for catch-up and debugging. |
+| `GET /fetch/<broadcast>/<track>?group=N` | One group from the cache: the one that starts at `N` in the track's timescale, the latest by default, or `404` if the track has no such group. A track reaching the relay over moq-lite 05 or 06 serves only the latest. A group past the live edge of a track fed over `moq-lite-07-wip` is waited for until it is produced, or `504` after 30 seconds. Useful for catch-up and debugging. |
 | `GET /certificate.sha256` | The fingerprint of the first configured TLS certificate, for pinning a self-signed dev certificate. |
 | `GET /health` | `200 ok`, unauthenticated, for load balancers. |
 
@@ -152,7 +152,7 @@ have touched.
 ### GET /sessions
 
 Live sessions on this node. Query parameters filter on the fields the auth
-server already saw (`id`, `path` as a pattern, `remote` as an IP or CIDR,
+server already saw (`id`, `prefix` covering the dialed path, `remote` as an IP or CIDR,
 `transport`, `tls.name`, ...); every given field must match, and an empty
 filter is everyone. Each entry is the auth request plus start time, without
 `query` or `token`. A session stays listed until its end report finishes;
@@ -160,7 +160,7 @@ filter is everyone. Each entry is the auth request plus start time, without
 so tooling can separate open sessions from those finishing their report.
 
 ```bash
-curl 'http://127.0.0.1:9101/sessions?path=demo/**'
+curl 'http://127.0.0.1:9101/sessions?prefix=demo'
 ```
 
 ### POST /sessions/revalidate

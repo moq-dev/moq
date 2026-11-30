@@ -64,6 +64,10 @@ pub enum Error {
 	/// A catalog field that counts something is zero, such as a picture dimension or sample rate.
 	#[error("catalog {0} must not be zero")]
 	Zero(&'static str),
+
+	/// An application catalog section's name collides with a member either catalog reserves.
+	#[error("reserved catalog section: {0}")]
+	ReservedSection(String),
 }
 
 /// A Result type alias for hang operations.

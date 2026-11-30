@@ -18,7 +18,7 @@
 //! groups have a `_cpu` suffix. Cache-clock advancement remains outside both clocks.
 //! `session_delivery_group_cost` sweeps publishers and viewers independently for SUBSCRIBE
 //! and FETCH; its constrained cases release held streams only after a real blocked write.
-//! A one-relay FETCH fixture asserts one upstream FETCH per group during setup.
+//! A one-relay FETCH fixture asserts one upstream request per group during setup.
 //! `session_delivery_fetch_range` FETCHes missing groups independently, swept over burst length.
 //! `session_range_updates` widens established draft-22 subscriptions over a fresh cached
 //! burst's largest group, swept over burst length and concurrent requests. Narrowing and
@@ -91,6 +91,7 @@ pub(crate) mod mock;
 #[path = "../../tests/integration/support/schedule.rs"]
 mod schedule;
 
+use moq_net::frame::Frame;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -174,6 +175,9 @@ struct Shape {
 	/// Deliver each round as `burst` datagrams of `frame` bytes per watched broadcast's
 	/// datagram track instead of groups.
 	datagrams: bool,
+	/// The metadata sweep (lite-07 only): `Some(true)` reads each group as a metadata
+	/// subscription, frame headers alone, and `Some(false)` is its payload baseline.
+	meta: Option<bool>,
 }
 
 impl Shape {
@@ -196,6 +200,7 @@ impl Shape {
 		fetch: false,
 		compress: false,
 		datagrams: false,
+		meta: None,
 	};
 
 	/// What each viewer subscribes with: a burst is a backlog, which the default
@@ -221,7 +226,11 @@ impl Shape {
 	/// Whether `version` carries this shape. Datagram tracks run on moq-lite and on
 	/// moq-transport-22, which maps one to OBJECT_DATAGRAM at object ID 0.
 	fn runs_on(&self, version: &str) -> bool {
-		!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22"
+		let datagrams =
+			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
+		// A lite-05/06 copy is live-only: it refuses a fetch by key.
+		let fetch = !self.fetch || version != "moq-lite-06";
+		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07-wip")
 	}
 
 	/// The broadcasts viewer `viewer` watches: a contiguous window starting at
@@ -254,6 +263,16 @@ impl Shape {
 			return format!(
 				"{version}/publishers={}/viewers={}/payload={}/cadence={}",
 				self.publishers, self.viewers, self.frame, self.burst
+			);
+		}
+		if let Some(meta) = self.meta {
+			return format!(
+				"{version}/relays={}/viewers={}/watch={}/frame={}/{}",
+				self.relays,
+				self.viewers,
+				self.watch,
+				self.frame,
+				if meta { "meta" } else { "payload" }
 			);
 		}
 		if self.fetch && self.burst > 1 {
@@ -532,11 +551,14 @@ impl MeasurementClock {
 	}
 }
 
-/// Append the next group on a [`timed`] track, one millisecond past its largest start or at
-/// 0 on an empty track, so groups keep the key order a counter would give them.
-fn append_next(track: &track::Producer) -> group::Producer {
+/// Append the next group on a [`timed`] track, opened by `first`, one millisecond past its
+/// largest start or at 0 on an empty track, so groups keep the key order a counter would give
+/// them.
+fn append_next(track: &track::Producer, first: &Bytes) -> group::Producer {
 	let key = track.largest().map_or(0, |largest| largest.group + 1);
-	track.append_group(Timestamp::from_millis(key).unwrap()).unwrap()
+	track
+		.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), first.clone()))
+		.unwrap()
 }
 
 /// Where a group on a [`timed`] track starts, as its frames' timestamp.
@@ -549,14 +571,15 @@ fn from(key: u64) -> track::Range {
 	track::Range {
 		start: track::Start::Time(key),
 		end: None,
+		..Default::default()
 	}
 }
 
 fn write_group(track: &track::Producer, payload: &Bytes, frames: usize) -> u64 {
-	let mut group = append_next(track);
+	let mut group = append_next(track, payload);
 	let timestamp = at(&group);
-	for _ in 0..frames {
-		group.write_frame(timestamp, payload.clone()).unwrap();
+	for _ in 1..frames {
+		group.write_frame(Frame::new(timestamp, payload.clone())).unwrap();
 	}
 	let group = group.finish().unwrap();
 	group.start
@@ -569,6 +592,17 @@ async fn read_group(subscriber: &mut track::Subscriber) -> usize {
 	let mut bytes = 0;
 	while let Some(frame) = group.read_frame().await.unwrap() {
 		bytes += frame.payload.len();
+	}
+	bytes
+}
+
+/// The bytes the next group's frames declare, read as a metadata subscription reads them: the
+/// same total [`read_group`] reads, with no payload behind it.
+async fn read_headers(subscriber: &mut moq_net::meta::Subscriber) -> usize {
+	let mut group = subscriber.recv_group().await.unwrap().expect("track ended");
+	let mut bytes = 0;
+	while let Some(header) = group.next_header().await.unwrap() {
+		bytes += header.size as usize;
 	}
 	bytes
 }
@@ -781,6 +815,7 @@ impl<B: Backend> Cluster<B> {
 		Viewer {
 			following: Vec::new(),
 			subscribers: Vec::new(),
+			metas: Vec::new(),
 			datagrams: Vec::new(),
 			fetches: Vec::new(),
 			blocked: 0,
@@ -795,6 +830,8 @@ struct Viewer {
 	/// Announcements watched without a subscription, one announce request each.
 	following: Vec<moq_net::origin::Routes>,
 	subscribers: Vec<track::Subscriber>,
+	/// Metadata subscriptions, read beside `subscribers`.
+	metas: Vec<moq_net::meta::Subscriber>,
 	/// Datagram track consumers, in the order of the broadcasts watched.
 	datagrams: Vec<datagram::Consumer>,
 	fetches: Vec<(usize, track::Consumer)>,
@@ -841,6 +878,21 @@ impl Viewer {
 		let consumer = broadcast.datagrams(DATAGRAMS).unwrap();
 		consumer.info().await.unwrap();
 		self.datagrams.push(consumer);
+	}
+
+	/// Resolve `path` and subscribe to the metadata of its `track`.
+	async fn watch_meta(&mut self, path: &str, track: &str, subscription: Option<track::Subscription>) {
+		let broadcast = self
+			.origin
+			.consume()
+			.follow(path, None)
+			.unwrap()
+			.available()
+			.await
+			.unwrap()
+			.unwrap();
+		self.metas
+			.push(broadcast.meta(track).unwrap().subscribe(subscription).await.unwrap());
 	}
 
 	/// Resolve `path` and subscribe to each of its `tracks`.
@@ -928,6 +980,8 @@ impl<B: Backend> Room<B> {
 						.unwrap()
 						.unwrap();
 					viewer.fetches.push((broadcast, source.track(TRACK).unwrap()));
+				} else if shape.meta == Some(true) {
+					viewer.watch_meta(&path(broadcast), TRACK, shape.subscription()).await;
 				} else {
 					viewer.watch(&path(broadcast), &[TRACK], shape.subscription()).await;
 				}
@@ -1002,8 +1056,12 @@ impl<B: Backend> Room<B> {
 			);
 		}
 		if shape.fetch && shape.relays == 1 {
-			// Both FETCH types encode in one byte and every request names one group.
-			let kind = if room.cluster.version.is_lite() { 3 } else { 0x16 };
+			// Every request names one group and its type encodes in one byte. moq-lite-07 has no
+			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
+			let kind = match room.cluster.version.as_str() {
+				"moq-lite-07-wip" => 2,
+				_ => 0x16,
+			};
 			let upstream_fetches = room
 				.cluster
 				._pairs
@@ -1016,7 +1074,7 @@ impl<B: Backend> Room<B> {
 						.count()
 				})
 				.sum::<usize>();
-			assert_eq!(upstream_fetches, room.groups, "one upstream FETCH per group");
+			assert_eq!(upstream_fetches, room.groups, "one upstream request per group");
 		}
 		room
 	}
@@ -1091,6 +1149,9 @@ impl<B: Backend> Room<B> {
 					}
 					for subscriber in &mut viewer.subscribers {
 						bytes += read_group(subscriber).await;
+					}
+					for subscriber in &mut viewer.metas {
+						bytes += read_headers(subscriber).await;
 					}
 					bytes
 				};
@@ -1205,8 +1266,10 @@ impl<B: Backend> Room<B> {
 		self.written += 1;
 
 		for (writing, &broadcast) in self.writing.iter_mut().zip(&self.watched) {
-			let group = writing.get_or_insert_with(|| append_next(&self.cluster.tracks[broadcast]));
-			group.write_frame(at(group), self.payload.clone()).unwrap();
+			match writing {
+				Some(group) => group.write_frame(Frame::new(at(group), self.payload.clone())).unwrap(),
+				None => *writing = Some(append_next(&self.cluster.tracks[broadcast], &self.payload)),
+			}
 			if last {
 				writing.take().expect("written above").finish().unwrap();
 			}
@@ -1295,6 +1358,33 @@ fn delivery<B: Backend>(c: &mut Criterion, name: &str, shapes: impl IntoIterator
 		}
 	}
 	group.finish();
+}
+
+/// Metadata subscriptions against the same rooms read with the payload, swept over relay depth,
+/// viewers, and tracks each viewer watches, at a frame large enough that payload dominates: the
+/// headers' cost must not grow with the payload they stand for.
+pub(crate) fn meta<B: Backend>(c: &mut Criterion) {
+	if std::env::var_os("SESSION_ALLOCS").is_some() || std::env::var_os("SESSION_EXPIRY_ONLY").is_some() {
+		return;
+	}
+	let mut shapes = Vec::new();
+	for relays in [1, 3] {
+		for viewers in [1, 64] {
+			for watch in [1, 8] {
+				for meta in [false, true] {
+					shapes.push(Shape {
+						relays,
+						viewers,
+						watch,
+						frame: 16 * 1024,
+						meta: Some(meta),
+						..Shape::BASE
+					});
+				}
+			}
+		}
+	}
+	delivery::<B>(c, "meta", shapes);
 }
 
 /// Small-group cost over independent publisher/viewer axes, with both egress request paths.
@@ -1490,9 +1580,9 @@ fn join<B: Backend>(c: &mut Criterion, name: &str, shapes: impl IntoIterator<Ite
 						for track in &cluster.tracks {
 							for key in 0..shape.history as u64 {
 								let start = Timestamp::from_millis(key).unwrap();
-								let mut group = track.append_group(start).unwrap();
-								for _ in 0..shape.group_frames {
-									group.write_frame(start, payload.clone()).unwrap();
+								let mut group = track.append_group(Frame::new(start, payload.clone())).unwrap();
+								for _ in 1..shape.group_frames {
+									group.write_frame(Frame::new(start, payload.clone())).unwrap();
 								}
 								group.finish().unwrap();
 							}

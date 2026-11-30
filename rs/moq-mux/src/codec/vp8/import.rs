@@ -12,7 +12,7 @@ use super::FrameHeader;
 /// [`catalog::Reserved`](crate::catalog::Reserved) it reserves its rendition from.
 pub struct Import {
 	// The track being produced.
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 
 	catalog: crate::codec::video::Catalog,
 }
@@ -30,7 +30,7 @@ impl Import {
 	) -> crate::Result<Self> {
 		// The hint names the container; the writer is built from that same value so the wire
 		// cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&hint)?;
+		let wire = crate::catalog::hang::Wire::try_from(&hint)?;
 		let catalog = crate::codec::video::Catalog::new(hint);
 		let track = reserved.video(track, wire, None)?;
 		let mut import = Self { track, catalog };
@@ -82,6 +82,7 @@ impl Import {
 		let pts = self.track.timestamp(pts)?;
 		self.track.write(Frame {
 			timestamp: pts,
+			decode: None,
 			payload: frame.into_bytes(),
 			keyframe: header.keyframe,
 			duration: None,
@@ -101,7 +102,7 @@ impl Import {
 	/// A finish that fails ends the track with the cause instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::VideoConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
 		self.track.finish()
 	}
 
@@ -109,17 +110,6 @@ impl Import {
 	/// see the real cause rather than [`moq_net::Error::Dropped`]. Consumes this importer.
 	pub fn abort(self, err: moq_net::Error) {
 		self.track.abort(err);
-	}
-
-	/// [`abort`](Self::abort) the track only while nobody wants it, handing the importer back
-	/// unchanged when a reader does; see
-	/// [`Producer::abort_unwanted`](crate::container::Producer::abort_unwanted).
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the importer back to keep serving without allocating on an idle check"
-	)]
-	pub fn abort_unwanted(self, err: moq_net::Error) -> std::result::Result<(), Self> {
-		self.track.abort_unwanted(err).map_err(|track| Self { track, ..self })
 	}
 
 	/// Cut the current group at `end` without finishing the track.
@@ -138,12 +128,6 @@ impl Import {
 	/// disables it, so viewers select another rendition rather than wait for frames.
 	pub fn set_enabled(&mut self, enabled: bool) -> crate::Result<()> {
 		self.catalog.set_enabled(&mut self.track, enabled)
-	}
-
-	/// Close the current group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> crate::Result<()> {
-		self.track.seek(start)?;
-		Ok(())
 	}
 }
 
@@ -217,7 +201,7 @@ mod tests {
 
 		let mut media = crate::container::Consumer::new(
 			subscriber,
-			crate::catalog::hang::Container::Loc(crate::container::Kind::Data),
+			crate::catalog::hang::Wire::loc(crate::container::Kind::Data),
 		);
 		let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 			.await

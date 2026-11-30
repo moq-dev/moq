@@ -19,6 +19,8 @@ use crate::WithMax as _;
 use crate::path_routes::{DEBOUNCE, HOLD, cut, land, lite07};
 use crate::route_change::{produce_origin, timed};
 use crate::support;
+use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
@@ -28,7 +30,7 @@ use std::sync::{
 use std::time::Duration;
 
 use futures::channel::mpsc;
-use moq_net::{Instance, Timestamp, Version, group, origin, track};
+use moq_net::{Identity, Timestamp, Version, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
 
 /// How often a publisher writes a group.
@@ -243,17 +245,17 @@ pub(super) struct Source {
 }
 
 impl Source {
-	/// Publish [`PATH`] on a fresh origin `hop`, under `instance` at epoch 0 when given, or a
+	/// Publish [`PATH`] on a fresh origin `hop`, under `identity` at epoch 0 when given, or a
 	/// minted one.
-	pub fn new(hop: u64, instance: Option<&Instance>) -> Self {
-		Self::on(produce_origin(hop), PATH, instance)
+	pub fn new(hop: u64, identity: Option<&Identity>) -> Self {
+		Self::on(produce_origin(hop), PATH, identity)
 	}
 
-	/// Publish `path` on `origin`, under `instance` at epoch 0 when given.
-	pub fn on(origin: origin::Producer, path: &str, instance: Option<&Instance>) -> Self {
+	/// Publish `path` on `origin`, under `identity` at epoch 0 when given.
+	pub fn on(origin: origin::Producer, path: &str, identity: Option<&Identity>) -> Self {
 		let mut options = origin::RouteOptions::hidden();
-		if let Some(instance) = instance {
-			options = options.with_instance(instance.clone(), 0);
+		if let Some(identity) = identity {
+			options = options.with_identity(identity.clone(), 0);
 		}
 		let route = origin.route(path, options).unwrap();
 		let track = route.broadcast().create_track(TRACK, timed()).unwrap();
@@ -287,10 +289,9 @@ impl Feed {
 			while !stopped.load(Ordering::Relaxed) {
 				let start = key * CADENCE.as_millis() as u64;
 				for track in &tracks {
-					let mut group = track.create_group(group::Info { start }).unwrap();
 					let frame = payload(tag, key, kio::clock::now());
-					group
-						.write_frame(Timestamp::from_millis(start).unwrap(), frame)
+					let group = track
+						.create_group(Frame::new(Timestamp::from_millis(start).unwrap(), frame))
 						.unwrap();
 					group.finish().unwrap();
 				}
@@ -320,7 +321,7 @@ pub(super) struct Got {
 	pub at: kio::clock::Instant,
 	/// Which broadcast the reader was on, counting from 1: a new one is a restart.
 	pub run: usize,
-	pub instance: Option<Instance>,
+	pub identity: Option<Identity>,
 	pub key: u64,
 	pub tag: String,
 	/// When the publisher wrote it.
@@ -350,14 +351,16 @@ impl Reader {
 					Err(_) => return,
 				};
 				run += 1;
-				let instance = broadcast.info().instance.clone();
-				// From the live edge, and never skipping a group however late.
+				let identity = broadcast.info().identity.clone();
+				// From the live edge, and never skipping a group however late. Oldest first, so a
+				// backlog held across a failure reads in key order, as the report counts it.
 				let prefs = track::Subscription::default()
 					.with_ranges([track::Range::from(track::Start::Live {
 						min: Some(Duration::ZERO),
 						max: None,
 					})])
-					.with_max(Duration::from_secs(60));
+					.with_max(Duration::from_secs(60))
+					.ordered(track::Order::Ascending);
 				let Ok(mut sub) = broadcast.track(TRACK).unwrap().subscribe(prefs).await else {
 					continue;
 				};
@@ -371,7 +374,7 @@ impl Reader {
 						let got = Got {
 							at: kio::clock::now(),
 							run,
-							instance: instance.clone(),
+							identity: identity.clone(),
 							key: key.parse().unwrap(),
 							tag: tag.to_string(),
 							written: kio::clock::Instant::ZERO.saturating_add(micros),
@@ -430,7 +433,7 @@ impl Reader {
 				std::cmp::Ordering::Greater => report.missed.extend(before.key + 1..after.key),
 				std::cmp::Ordering::Equal => {}
 			}
-			if before.tag != after.tag || before.instance != after.instance {
+			if before.tag != after.tag || before.identity != after.identity {
 				report.spliced.push(after.key);
 			}
 		}
@@ -462,7 +465,7 @@ pub(super) struct Report {
 	pub missed: Vec<u64>,
 	/// Groups read again within one broadcast.
 	pub repeated: Vec<u64>,
-	/// Groups read within one broadcast from another publisher or Instance.
+	/// Groups read within one broadcast from another publisher or Identity.
 	pub spliced: Vec<u64>,
 }
 
@@ -483,7 +486,7 @@ impl Report {
 pub(super) struct Shown {
 	pub available: bool,
 	pub cost: u64,
-	pub instance: Instance,
+	pub identity: Identity,
 }
 
 /// What `node` shows at [`PATH`] now, or `None` when it shows nothing.
@@ -505,7 +508,7 @@ pub(super) async fn shown_at(node: &origin::Producer, path: &str) -> Option<Show
 			origin::RouteKind::Start | origin::RouteKind::Update | origin::RouteKind::Restart => Some(Shown {
 				available: route.available(),
 				cost: route.cost().value(),
-				instance: route.instance().clone(),
+				identity: route.identity().clone(),
 			}),
 			origin::RouteKind::End | origin::RouteKind::Offline => None,
 			kind => panic!("unexpected route kind {kind:?}"),
@@ -519,7 +522,7 @@ pub(super) async fn shown_at(node: &origin::Producer, path: &str) -> Option<Show
 pub(super) struct Seen {
 	pub kind: support::Kind,
 	pub available: bool,
-	pub instance: Instance,
+	pub identity: Identity,
 	pub at: kio::clock::Instant,
 }
 
@@ -548,7 +551,7 @@ impl Watch {
 				let seen = Seen {
 					kind,
 					available: event.announce.route.available(),
-					instance: event.announce.route.instance().clone(),
+					identity: event.announce.route.identity().clone(),
 					at: kio::clock::now(),
 				};
 				if tx.unbounded_send(seen).is_err() {

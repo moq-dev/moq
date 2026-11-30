@@ -4,13 +4,13 @@ import MoqFFI
 /// Native audio encoding, publication, and decoding.
 public enum Audio {
     /// The PCM layout (format, sample rate, channels) written to a `Producer`.
-    public typealias EncoderInput = AudioEncoderInput
+    public typealias EncoderInput = MoqFFI.MoqAudioEncoderInput
     /// The codec side: codec, rate, channels, bitrate, and frame duration.
-    public typealias EncoderOutput = AudioEncoderOutput
+    public typealias EncoderOutput = MoqFFI.MoqAudioEncoderOutput
     /// The PCM layout a `Consumer` delivers, how stale a group may get, and its playout delay.
-    public typealias DecoderOutput = AudioDecoderOutput
+    public typealias DecoderOutput = MoqFFI.MoqAudioDecoderOutput
     /// Interleaved PCM with its presentation timestamp.
-    public typealias Frame = AudioFrame
+    public typealias Frame = MoqFFI.MoqAudioFrame
     /// One item a `Consumer` reads, in delivery order: `.frame`, a `.gap` where media
     /// was lost, or an `.end` where the publisher stopped its encoder.
     public typealias Read = MoqAudioRead
@@ -19,9 +19,9 @@ public enum Audio {
     /// The packets an `Encoder` drains on finish and the padded samples to discard.
     public typealias EncoderFinish = MoqAudioEncoderFinished
     /// Selects the audio encoder codec. Build one with `Codec.opus()` or `Codec.aac()`.
-    public typealias Codec = AudioCodec
+    public typealias Codec = MoqFFI.MoqAudioCodec
     /// The PCM sample layout written to a `Producer` or delivered by a `Consumer`.
-    public typealias SampleFormat = AudioSampleFormat
+    public typealias SampleFormat = MoqFFI.MoqAudioSampleFormat
 
     /// Write side of a raw-audio track. PCM written here is encoded (e.g. to Opus)
     /// inside the FFI boundary per the `EncoderInput`/`EncoderOutput` given at construction.
@@ -43,6 +43,33 @@ public enum Audio {
                     input: input, output: output, track: track, bandwidth: bandwidth?.ffi))
         }
 
+        private init(_ ffi: MoqAudioProducer) {
+            self.ffi = ffi
+        }
+
+        /// Open an audio track on the track a subscriber's `request` asks for, which names it.
+        ///
+        /// This is how an on-demand publisher serves a track asked for again after its producer
+        /// was released while read: pass the settings it was first published with. Settings that
+        /// change the track info its readers hold end the track with `MalformedTrack` and throw here;
+        /// nothing checks the codec settings, which its readers decode with, so keep those too.
+        /// The request must belong to the catalog's broadcast, and a config that can't be encoded
+        /// rejects it with `NotFound`.
+        public static func requested(
+            catalog: Media.CatalogProducer,
+            request: TrackRequest,
+            input: EncoderInput,
+            output: EncoderOutput,
+            bandwidth: Allocator? = nil
+        ) throws -> Producer {
+            try checkDuration(output.frameDuration, "frameDuration")
+            return Producer(
+                try MoqAudioProducer.requested(
+                    catalog: catalog.ffi, request: request.ffi,
+                    options: MoqAudioProducerOptions(
+                        input: input, output: output, track: nil, bandwidth: bandwidth?.ffi)))
+        }
+
         /// A watch-only handle to whether the audio track has subscribers.
         public func demand() throws -> TrackDemand {
             TrackDemand(try ffi.demand())
@@ -61,15 +88,6 @@ public enum Audio {
         /// This encoder's bandwidth reservation, if published against a session allocator.
         public func reservation() -> Reservation? {
             ffi.reservation().map(Reservation.init)
-        }
-
-        /// Abort the track with an application error code, but only while nobody wants it: call it
-        /// once `TrackDemand.wantedChanged()` returns false. Returns true once the track is closed,
-        /// and false, leaving the track open, when a reader joined since; keep serving and wait for
-        /// the next nil on a fresh `demand()`: one that already returned nil misses a reader
-        /// that came and went, and waits on.
-        public func abortUnwanted(errorCode: UInt16) throws -> Bool {
-            try ffi.abortUnwanted(errorCode: errorCode)
         }
 
         /// Finish the track and finalize encoding.

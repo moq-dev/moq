@@ -1,6 +1,7 @@
 // Two KMP modules:
 //   :moq-ffi  publishes `dev.moq:moq-ffi`: the UniFFI bindings + native libs,
-//             auto-released on every `moq-ffi-v*` tag (version tracks the crate).
+//             published to maven.moq.dev on every `moq-ffi-v*` tag (version
+//             tracks the crate; kt/README.md).
 //   :moq      publishes `dev.moq:moq`: the ergonomic wrapper layered on top,
 //             versioned independently and published when `moq.version` changes.
 
@@ -16,7 +17,7 @@ pluginManagement {
     // the script classpath; the actual `apply` only happens when
     // `-Pandroid.enabled=true`.
     plugins {
-        id("com.android.library") version "9.5.2"
+        id("com.android.library") version "9.5.3"
     }
 }
 

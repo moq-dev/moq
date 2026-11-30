@@ -3,6 +3,7 @@
 //!
 //! Deterministic: simulated time over the in-memory transport.
 
+use crate::frame::Frame;
 use std::time::Duration;
 
 use crate::model::ProduceTest;
@@ -120,7 +121,9 @@ async fn a_subscription_keeps_both_ends_busy() {
 		);
 
 		let mut group = track.append_next().unwrap();
-		group.write_frame(Timestamp::ZERO, b"live".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::ZERO, b"live".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut sub = kio::clock::timeout(TIMEOUT, remote.track("video").unwrap().subscribe(None))
 			.await
@@ -153,7 +156,7 @@ async fn a_subscription_keeps_both_ends_busy() {
 /// moq-transport refuses a FETCH of the whole live group rather than waiting on it.
 #[kio::test]
 async fn a_fetch_keeps_both_ends_busy() {
-	for version in ["moq-lite-06", "moq-lite-07-wip"] {
+	for version in ["moq-lite-07-wip"] {
 		let Setup {
 			pair,
 			track,
@@ -162,7 +165,9 @@ async fn a_fetch_keeps_both_ends_busy() {
 		} = setup(version).await;
 
 		let mut writing = track.append_next().unwrap();
-		writing.write_frame(Timestamp::ZERO, b"first".as_ref()).unwrap();
+		writing
+			.write_frame(Frame::new(Timestamp::ZERO, b"first".as_ref()))
+			.unwrap();
 		let fetching = remote.track("video").unwrap();
 		let fetch = kio::clock::sim::spawn(async move {
 			let mut fetched = fetching.fetch_group(0, None).await?;
@@ -177,7 +182,9 @@ async fn a_fetch_keeps_both_ends_busy() {
 		assert!(!idle(&pair.client), "{version}: idle while serving a fetch");
 		assert!(!idle(&pair.server), "{version}: idle while a fetch is in flight");
 
-		writing.write_frame(Timestamp::ZERO, b"last".as_ref()).unwrap();
+		writing
+			.write_frame(Frame::new(Timestamp::ZERO, b"last".as_ref()))
+			.unwrap();
 		writing.finish().unwrap();
 		let frames = kio::clock::timeout(TIMEOUT, fetch)
 			.await

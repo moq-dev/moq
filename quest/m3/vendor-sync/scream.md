@@ -1,12 +1,12 @@
-# [XS] moq-congestion's SCReAMv2 follows its draft and reference
+# [XS] kongest's SCReAMv2 follows its draft and reference
 
 ## Goal
 
-moq-congestion's `scream` carries every fix to its queue-delay target path
+kongest's `scream` carries every fix to its queue-delay target path
 from newer revisions of draft-ietf-ccwg-rfc8298bis-screamv2 and from
 [EricssonResearch/scream](https://github.com/EricssonResearch/scream)'s
 `ScreamV2Tx.cpp`, each ported with its test or recorded as not applying, and
-`rs/moq-congestion/src/scream.rs`'s module doc names the draft revision and
+`rs/kongest/src/scream.rs`'s module doc names the draft revision and
 reference commit checked.
 
 ## Plan
@@ -24,7 +24,7 @@ reference's `master` head then was
 
 Only the queue-delay target path is ported. The L4S path, competing-flow
 compensation, and the draft's media-queue terms were left out on purpose (see
-the [realtime uplink epic](/quest/m4/quic-realtime.md)), so a fix
+the [realtime uplink epic](/quest/m5/quic-realtime.md)), so a fix
 confined to them does not apply. Keep the PR's two recorded deviations
 (delay backoff counts as congestion; `scl_t` taken after the reduction) unless
 upstream settles them differently. SCReAMv2 is a bake-off candidate; if the

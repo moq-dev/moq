@@ -5,7 +5,7 @@
  * @module
  */
 
-import { Prefixes } from "@moq/pattern";
+import { Prefixes } from "@moq/net/prefix";
 import * as z from "zod/mini";
 import * as Path from "./path.ts";
 import {
@@ -119,7 +119,10 @@ export const ClaimsFieldsSchema = z
  * {@link Access} with a cap, `{"path": [...], "rate": bps}`. The times and ID are written
  * as the registered `exp`, `iat`, `nbf`, and `jti` claims.
  */
-export type Claims = z.output<typeof ClaimsFieldsSchema>;
+export type Claims = z.output<typeof ClaimsSchema>;
+
+/** {@link Claims} as {@link Key.sign} takes them: `root` may be omitted, meaning the empty root. */
+export type ClaimsInput = Omit<Claims, "root"> & { root?: string };
 
 // Registered claims that narrow nothing: an issuer's bookkeeping, read and dropped.
 // Every other claim is refused, since an unknown one may narrow the grant, and a

@@ -290,7 +290,7 @@ impl Listings {
 	fn watched_by(&mut self, key: &TrackKey, handoff: &kio::Shared<Handoff>) -> Option<&mut Entry> {
 		self.entries
 			.get_mut(key)
-			.filter(|entry| entry.handoff.as_ref().is_some_and(|held| held.same_channel(handoff)))
+			.filter(|entry| entry.handoff.as_ref().is_some_and(|held| held.is_clone(handoff)))
 	}
 
 	/// End the entry held by the subscription with `request_id`: TRACK_ENDED unlists it as
@@ -1803,6 +1803,7 @@ pub(super) struct Resumed {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::frame::Frame;
 	use crate::model::ProduceTest as _;
 	use crate::transport::memory;
 
@@ -2389,12 +2390,12 @@ mod tests {
 			.producer
 			.clone()
 			.unwrap();
-		let mut group = copy.create_group(crate::model::group::Info { start: 5 }).unwrap();
+		let mut group = copy.create_empty(crate::model::group::Info { start: 5 }).unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), b"key".as_slice())
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), b"key".as_slice()))
 			.unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), b"delta".as_slice())
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), b"delta".as_slice()))
 			.unwrap();
 
 		// A join past the ratio asks for group 6, which stays outstanding.

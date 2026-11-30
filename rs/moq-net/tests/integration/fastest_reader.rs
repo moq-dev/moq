@@ -6,6 +6,7 @@
 //! live tail. A slower reader is never waited on: it falls off the group's front.
 
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -38,6 +39,7 @@ fn origin(hop: u64) -> origin::Producer {
 struct Relay {
 	track: track::Producer,
 	subscriber: track::Subscriber,
+	remote: moq_net::broadcast::Consumer,
 	_broadcast: origin::Route,
 	pair: MockPair,
 	_origins: [origin::Producer; 2],
@@ -75,6 +77,7 @@ async fn relay(version: &str) -> Relay {
 	Relay {
 		track,
 		subscriber,
+		remote,
 		_broadcast: broadcast,
 		pair,
 		_origins: [publisher, relay],
@@ -105,8 +108,7 @@ async fn idle_reader(version: &str, window: ReceiveWindow, expected: std::ops::R
 	let mut relay = relay(version).await;
 	relay.pair.server_transport.set_receive_window(Some(window));
 
-	let mut group = relay.track.append_next().unwrap();
-	group.write_frame(group.at_start(), payload.clone()).unwrap();
+	let mut group = relay.track.append_next(payload.clone()).unwrap();
 	let mut reader = kio::clock::timeout(TIMEOUT, relay.subscriber.recv_group())
 		.await
 		.expect("group timeout")
@@ -114,7 +116,9 @@ async fn idle_reader(version: &str, window: ReceiveWindow, expected: std::ops::R
 		.expect("group 0");
 	// Within the publisher's own 32 MB tail, so only the relay's pacing holds it back.
 	for _ in 1..30 {
-		group.write_frame(group.at_start(), payload.clone()).unwrap();
+		group
+			.write_frame(Frame::new(group.at_start(), payload.clone()))
+			.unwrap();
 	}
 	group.finish().unwrap();
 
@@ -140,6 +144,82 @@ async fn idle_reader(version: &str, window: ReceiveWindow, expected: std::ops::R
 	assert!(matches!(end, Ok(None)), "{version}: {end:?}");
 }
 
+/// A group no subscriber's cap admits is owed to nobody, so the relay reads it on rather
+/// than pausing until it expires: one subscriber caps below a group mid-ingest, before
+/// picking it up, while the other's cap never held it. Both still ask upstream for it, since
+/// a cap is local.
+#[kio::test]
+async fn a_group_every_subscriber_caps_off_reads_on() {
+	use moq_net::frame;
+
+	const FRAMES: usize = 30;
+	let payload = Bytes::from(vec![7u8; MB]);
+	for version in VERSIONS {
+		let relay = relay(version).await;
+		relay.pair.server_transport.set_receive_window(Some(ReceiveWindow::new(
+			std::num::NonZeroU64::new(4 * MB as u64),
+			MB as u64,
+		)));
+		let mut subscriber = relay.subscriber;
+		let mut capped = kio::clock::timeout(
+			TIMEOUT,
+			relay
+				.remote
+				.track("data")
+				.unwrap()
+				.subscribe(track::Subscription::default().with_max(Duration::from_secs(3600))),
+		)
+		.await
+		.expect("subscribe timeout")
+		.expect("subscribe");
+
+		// Each subscriber reads the first group, then stops reading, as one whose session is
+		// busy elsewhere would.
+		let first = relay.track.append_next(payload.clone()).unwrap();
+		let first_key = first.start;
+		first.finish().unwrap();
+		for reader in [&mut subscriber, &mut capped] {
+			let group = kio::clock::timeout(TIMEOUT, reader.recv_group())
+				.await
+				.expect("group timeout")
+				.unwrap()
+				.expect("the first group");
+			assert_eq!(group.start, first_key, "{version}: the first group");
+		}
+		let mut group = relay.track.append_next(payload.clone()).unwrap();
+		let key = group.start;
+		let capped = capped.with_range(..key);
+		let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+		let progress = written.clone();
+		let frames = payload.clone();
+		let writer = kio::clock::sim::spawn(async move {
+			for _ in 1..FRAMES {
+				let info = frame::Info {
+					size: MB as u64,
+					timestamp: Timestamp::ZERO,
+				};
+				group.ready(&info).await;
+				group.write_frame(Frame::new(group.at_start(), frames.clone())).unwrap();
+				progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			}
+			group.finish().unwrap();
+		});
+
+		// Simulated time moves only once every task parks: the relay paused the group, owed to
+		// the subscriber that admits it and has yet to pick it up.
+		kio::clock::sleep(Duration::from_secs(1)).await;
+		let parked = written.load(std::sync::atomic::Ordering::Relaxed);
+		assert!(parked < FRAMES, "{version}: the relay never paused the group");
+
+		let _narrowed = subscriber.with_range(..key);
+		kio::clock::timeout(TIMEOUT, writer)
+			.await
+			.unwrap_or_else(|_| panic!("{version}: the relay kept pausing a group nobody admits"))
+			.unwrap();
+		drop(capped);
+	}
+}
+
 /// A paused stream is not read, so the relay watches it for a reset instead: a publisher
 /// aborting the group ends the relay's copy while its reader still takes nothing.
 #[kio::test]
@@ -148,15 +228,16 @@ async fn a_reset_reaches_a_paused_relay() {
 	for version in VERSIONS {
 		let mut relay = relay(version).await;
 
-		let mut group = relay.track.append_next().unwrap();
-		group.write_frame(group.at_start(), payload.clone()).unwrap();
+		let mut group = relay.track.append_next(payload.clone()).unwrap();
 		let mut reader = kio::clock::timeout(TIMEOUT, relay.subscriber.recv_group())
 			.await
 			.expect("group timeout")
 			.unwrap()
 			.expect("group 0");
 		for _ in 1..30 {
-			group.write_frame(group.at_start(), payload.clone()).unwrap();
+			group
+				.write_frame(Frame::new(group.at_start(), payload.clone()))
+				.unwrap();
 		}
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(reader.frame_count() < 30, "{version}: the relay never paused");
@@ -181,21 +262,22 @@ async fn a_large_frame_sheds_nothing_an_idle_reader_wants() {
 		let mut relay = relay(version).await;
 		relay.pair.server_transport.set_receive_window(Some(uncapped()));
 
-		let mut group = relay.track.append_next().unwrap();
-		group.write_frame(group.at_start(), payload.clone()).unwrap();
+		let mut group = relay.track.append_next(payload.clone()).unwrap();
 		let mut reader = kio::clock::timeout(TIMEOUT, relay.subscriber.recv_group())
 			.await
 			.expect("group timeout")
 			.unwrap()
 			.expect("group 0");
 		for _ in 1..15 {
-			group.write_frame(group.at_start(), payload.clone()).unwrap();
+			group
+				.write_frame(Frame::new(group.at_start(), payload.clone()))
+				.unwrap();
 		}
 		// Let the relay take what fits, so the publisher's egress has sent every frame the
 		// large one sheds from the publisher's own tail.
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		group
-			.write_frame(group.at_start(), Bytes::from(vec![7u8; 20 * MB]))
+			.write_frame(Frame::new(group.at_start(), Bytes::from(vec![7u8; 20 * MB])))
 			.unwrap();
 		group.finish().unwrap();
 
@@ -228,15 +310,16 @@ async fn a_session_past_its_credit_cap_reads_on() {
 		let window = moq_net::transport::ReceiveWindow::new(std::num::NonZeroU64::new(MB as u64), MB as u64);
 		relay.pair.server_transport.set_receive_window(Some(window));
 
-		let mut group = relay.track.append_next().unwrap();
-		group.write_frame(group.at_start(), payload.clone()).unwrap();
+		let mut group = relay.track.append_next(payload.clone()).unwrap();
 		let reader = kio::clock::timeout(TIMEOUT, relay.subscriber.recv_group())
 			.await
 			.expect("group timeout")
 			.unwrap()
 			.expect("group 0");
 		for _ in 1..30 {
-			group.write_frame(group.at_start(), payload.clone()).unwrap();
+			group
+				.write_frame(Frame::new(group.at_start(), payload.clone()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 
@@ -252,8 +335,7 @@ async fn a_slow_reader_falls_off_without_slowing_the_fast_one() {
 	for version in VERSIONS {
 		let mut relay = relay(version).await;
 
-		let mut group = relay.track.append_next().unwrap();
-		group.write_frame(group.at_start(), payload.clone()).unwrap();
+		let mut group = relay.track.append_next(payload.clone()).unwrap();
 		let mut fast = kio::clock::timeout(TIMEOUT, relay.subscriber.recv_group())
 			.await
 			.expect("group timeout")
@@ -264,7 +346,9 @@ async fn a_slow_reader_falls_off_without_slowing_the_fast_one() {
 		// Well past the 32 MB tail: the fast reader keeps up the whole way.
 		for index in 0..48 {
 			if index > 0 {
-				group.write_frame(group.at_start(), payload.clone()).unwrap();
+				group
+					.write_frame(Frame::new(group.at_start(), payload.clone()))
+					.unwrap();
 			}
 			let frame = kio::clock::timeout(TIMEOUT, fast.read_frame())
 				.await
@@ -331,18 +415,19 @@ async fn two_relays_bound_their_cache_and_resume_without_a_hole() {
 			.await
 			.unwrap();
 		crate::support::harness::subscribed(&track).await;
-		let mut group = track.append_next().unwrap();
-		let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let payload = |index: usize| Bytes::from(vec![(index % 251) as u8; FRAME]);
+		let mut group = track.append_next(payload(0)).unwrap();
+		let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
 		let progress = written.clone();
 		let writer = kio::clock::sim::spawn(async move {
-			for index in 0..TOTAL {
-				let payload = Bytes::from(vec![(index % 251) as u8; FRAME]);
+			for index in 1..TOTAL {
+				let payload = payload(index);
 				let info = frame::Info {
 					size: FRAME as u64,
 					timestamp: Timestamp::ZERO,
 				};
 				group.ready(&info).await;
-				group.write_frame(group.at_start(), payload).unwrap();
+				group.write_frame(Frame::new(group.at_start(), payload)).unwrap();
 				progress.store(index + 1, std::sync::atomic::Ordering::Relaxed);
 			}
 			group.finish().unwrap();

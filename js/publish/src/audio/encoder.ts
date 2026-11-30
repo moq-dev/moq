@@ -3,16 +3,7 @@ import * as Catalog from "@moq/hang/catalog";
 import * as Container from "@moq/hang/container";
 import * as Util from "@moq/hang/util";
 import type * as Moq from "@moq/net";
-import {
-	type Computed,
-	Effect,
-	type Getter,
-	getter,
-	type Inputs,
-	type Readonlys,
-	readonlys,
-	Signal,
-} from "@moq/signals";
+import { type Computed, Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { hosted } from "../assets";
 import type { Broadcast } from "../broadcast";
 import { Estimator } from "../order";
@@ -121,28 +112,28 @@ export type EncoderProps = Inputs<EncoderInput> & {
 	// Codec selection plus encoder settings. Defaults to "opus".
 	codec?: Codec | Signal<Codec>;
 
-	// The time between join points: a frame opens a group once it is this far past the last one's start. Defaults to 20 ms.
+	// The time between join points: the frame that brings a group to this much audio closes it. Defaults to 100 ms.
 	join?: Duration | Signal<Duration>;
 };
 
 /** Signals the encoder derives. */
 export type EncoderOutput = {
 	/** The encoder failure, cleared only by a new capture source or format, or new encoder settings. */
-	error: Signal<Error | undefined>;
+	error: Getter<Error | undefined>;
 	// The catalog config published for this rendition, `enabled: false` while disabled, or undefined
 	// while there's no capture.
-	catalog: Signal<Catalog.AudioConfig | undefined>;
+	catalog: Getter<Catalog.AudioConfig | undefined>;
 	// The head of the capture graph, so callers can tap the raw capture. Volume is applied to the
 	// PCM rather than in the graph, so this is pre-gain. Its context renders to no device where the
 	// browser supports `sinkId`, so nothing connected to its destination is heard. Undefined for a
 	// source that isn't a track.
-	root: Signal<AudioNode | undefined>;
+	root: Getter<AudioNode | undefined>;
 	// True while encoding capture: enabled and unmuted with a captured format and a track, which also
 	// takes a subscriber unless the broadcast's `onDemand` is `"off"`. Retained audio encoded for a
 	// subscriber while paused does not count.
-	active: Signal<boolean>;
+	active: Getter<boolean>;
 	// Cumulative output totals (frames, bytes) measured while serving, and the target bitrate.
-	stats: Signal<Stats>;
+	stats: Getter<Stats>;
 };
 
 // One configured encode chain. Rebuilt whenever the resolved config changes; the capture read loop
@@ -151,6 +142,8 @@ type Pipeline = {
 	channelCount: number;
 	push(frame: AudioFrame): void;
 	drain(): void;
+	// Encoding stopped: end the open group where the submitted audio ends, keeping the timeline.
+	stop(): void;
 };
 
 /**
@@ -169,22 +162,23 @@ export class Encoder {
 	readonly in: Readonlys<EncoderInput>;
 
 	/** Linear gain applied before encoding, where 1 is unity. Each change ramps over 50 ms, so a mute is silent once it passes. */
-	volume: Signal<number>;
+	readonly volume: Signal<number>;
 	/**
 	 * Whether to send nothing, as push-to-talk does between presses. Unlike `enabled`, the rendition
 	 * stays enabled in the catalog and its subscribers stay attached, so the next audio reaches them
 	 * at once; each muted span is a declared end, which a player fills as intentional silence.
 	 */
-	muted: Signal<boolean>;
+	readonly muted: Signal<boolean>;
 	/** The live-editable codec selection plus its encoder settings. */
-	codec: Signal<Codec>;
+	readonly codec: Signal<Codec>;
 	/**
-	 * The time between join points: a frame opens the next group once it is at least this far past
-	 * the open group's start, closing the previous one. Defaults to 20 ms. A longer join costs the
-	 * relay fewer streams but makes loss coarser: a viewer that falls behind skips a whole group. A
-	 * join that is not a positive, finite duration refuses the rendition.
+	 * The time between join points: the minimum audio each group carries. The frame that reaches it
+	 * closes the group, so the relay sees it finish without waiting for the next, and frames still
+	 * forward as they are encoded. Defaults to 100 ms ({@link Container.JOIN}). A longer join costs
+	 * the relay fewer streams but makes loss coarser: a viewer that falls behind skips a whole group.
+	 * A join that is not a positive, finite duration refuses the rendition.
 	 */
-	join: Signal<Duration>;
+	readonly join: Signal<Duration>;
 
 	/**
 	 * The capture supplying this rendition, or undefined while none is wired.
@@ -206,7 +200,7 @@ export class Encoder {
 	// republishes at once instead of probing again.
 	#probed?: { key: string; description?: Catalog.Hex };
 
-	readonly #out: EncoderOutput = {
+	readonly #out = {
 		error: new Signal<Error | undefined>(undefined),
 		catalog: new Signal<Catalog.AudioConfig | undefined>(undefined),
 		root: new Signal<AudioNode | undefined>(undefined),
@@ -214,7 +208,7 @@ export class Encoder {
 		stats: new Signal<Stats>({ frames: 0, bytes: 0 }),
 	};
 	/** The derived outputs, read-only. */
-	readonly out = readonlys(this.#out);
+	readonly out: Readonlys<EncoderOutput> = this.#out;
 
 	// The encode chain currently publishing, or undefined while nothing is. The read loop pushes
 	// into this; frames that arrive while it's undefined are dropped, which the framer treats as a
@@ -222,8 +216,8 @@ export class Encoder {
 	#pipeline: Pipeline | undefined;
 	#encoding = false;
 	// How far back retained audio is replayed (see replayBudget): the live joins' reach, and for
-	// history or fetches alone the retention. Replayed groups land as fresh arrivals, so only this
-	// cut keeps a rejoining live viewer from receiving all the retained audio before the live edge.
+	// history the retention. Replayed groups land as fresh arrivals, so only this cut keeps a
+	// rejoining live viewer from receiving all the retained audio before the live edge.
 	#budget: Duration | undefined;
 
 	// The rendition's track and producer, kept across subscriber changes.
@@ -244,7 +238,7 @@ export class Encoder {
 	#history: Duration | undefined;
 
 	// The last valid join, which #runConfig validates.
-	#join = Duration.micros(20_000);
+	#join = Container.JOIN;
 	// How far apart groups start under the resolved config, a whole number of frames, which the
 	// broadcast may declare as the catalog's join interval (see groupSpacing).
 	#spacing = new Signal<Duration | undefined>(undefined);
@@ -295,7 +289,7 @@ export class Encoder {
 		this.volume = Signal.from(props?.volume ?? 1);
 		this.muted = Signal.from(props?.muted ?? false);
 		this.codec = Signal.from<Codec>(props?.codec ?? "opus");
-		this.join = Signal.from(props?.join ?? Duration.millis(20));
+		this.join = Signal.from(props?.join ?? Container.JOIN);
 
 		// Only the capture graph has a node to expose.
 		this.#signals.run((effect) => {
@@ -478,6 +472,8 @@ export class Encoder {
 			});
 		});
 
+		// Whether the previous run encoded, which this run's cleanup has already cleared from #encoding.
+		let encoding = false;
 		effect.run((effect) => {
 			const enabled = effect.get(this.in.enabled) && !effect.get(this.muted);
 			const capture = effect.get(this.in.capture);
@@ -488,14 +484,21 @@ export class Encoder {
 			const fatal = effect.get(this.#out.error);
 
 			const onDemand = effect.get(broadcast.in.onDemand) !== "off";
-			const demanded = !!track && effect.get(track.demand().wanted);
-			// Demand from fetches alone carries no subscription, so no budget beyond the retention.
-			this.#budget = replayBudget(track && effect.get(track.subscription));
+			// Only a live subscription states how far back it reaches, which sizes the replay. Other
+			// demand, such as a relay's TRACK ahead of its SUBSCRIBE or a fetch, keeps the audio
+			// retained for the subscription that follows rather than replaying all of it.
+			const subscription = track && effect.get(track.subscription);
+			this.#budget = replayBudget(subscription);
 			// Not gated on `enabled` or `muted`: a paused rendition takes no capture, but still encodes what it retained.
-			this.#encoding = !!format && !!track && !fatal && (!onDemand || demanded);
-			effect.set(this.#out.active, enabled && this.#encoding, false);
+			const was = encoding;
+			encoding = !!format && !!track && !fatal && (!onDemand || subscription !== undefined);
+			this.#encoding = encoding;
+			effect.set(this.#out.active, enabled && encoding, false);
 			try {
-				if (this.#encoding) this.#pipeline?.drain();
+				// Nothing reads on, so the open group ends where the submitted audio does: a reader of it,
+				// such as a fetch, finishes while the audio is retained rather than when a subscriber returns.
+				if (was && !encoding) this.#pipeline?.stop();
+				if (encoding) this.#pipeline?.drain();
 			} catch (error) {
 				this.#abort(error);
 			}
@@ -688,6 +691,15 @@ export class Encoder {
 		live.start = undefined;
 	}
 
+	// End the open group at `end` without a marker (see Container.Legacy.Producer.cut): the epoch
+	// continues, so the audio that follows opens the next group as its continuation.
+	#endGroup(end: Duration): void {
+		const live = this.#live;
+		if (!live || live.track.closed.peek() !== undefined) return;
+		live.producer.cut(end);
+		live.start = undefined;
+	}
+
 	// Encode captured audio frames into whichever track producer is live. The broadcast owns the
 	// track's lifetime, so this never closes it; a fatal encoder error aborts only the live track.
 	#encode(broadcast: Broadcast, format: Format, retention: Duration, effect: Effect): void {
@@ -727,17 +739,19 @@ export class Encoder {
 					? new Gate({ sampleRate: config.sampleRate, frame: frameDuration(resolved) })
 					: undefined;
 
-				// What the codec still owes, in submission order: each input's timestamp, or a break whose
-				// marker goes down once every chunk before it is out. Chunks are stamped from here, never
-				// by the codec: Chrome and Firefox stamp input after a gap as if it were contiguous.
-				// Every browser emits one chunk per input, in order, so a codec that holds a chunk only
-				// delays its stamp, and a break needs no flush.
-				const owed: ({ timestamp: Duration } | { cut: Duration })[] = [];
-				// Write the marker of every break the codec has caught up with.
+				// What the codec still owes, in submission order: each input's timestamp, a break whose
+				// marker goes down once every chunk before it is out, or the end of the open group when
+				// encoding stopped. Chunks are stamped from here, never by the codec: Chrome and Firefox
+				// stamp input after a gap as if it were contiguous. Every browser emits one chunk per
+				// input, in order, so a codec that holds a chunk only delays its stamp, and neither a
+				// break nor a stop needs a flush.
+				const owed: ({ timestamp: Duration } | { cut: Duration } | { close: Duration })[] = [];
+				// Write every break and group end the codec has caught up with.
 				const settle = () => {
-					for (let next = owed[0]; next && "cut" in next; next = owed[0]) {
+					for (let next = owed[0]; next && !("timestamp" in next); next = owed[0]) {
 						owed.shift();
-						this.#cut(next.cut);
+						if ("cut" in next) this.#cut(next.cut);
+						else this.#endGroup(next.close);
 					}
 				};
 
@@ -747,7 +761,7 @@ export class Encoder {
 							throw new Error("only key frames are supported");
 						}
 						const input = owed.shift();
-						if (!input || "cut" in input) {
+						if (!input || !("timestamp" in input)) {
 							this.#abort(new Error("the audio encoder emitted a chunk for no input"));
 							return;
 						}
@@ -762,17 +776,26 @@ export class Encoder {
 						const live = this.#live;
 						if (live && (this.#floor === undefined || timestamp.ge(this.#floor))) {
 							// Every audio frame decodes on its own, so any of them can open a group: the
-							// first one at or past the minimum after the open group's start. Frames forward
-							// as they are written rather than waiting for the group to fill. A dropped
-							// group leaves a gap for the codec's PLC.
+							// first after a cut, or one a gap put past the join. The frame that brings the
+							// group to the join closes it, so the relay sees it finish without waiting for
+							// the next. Frames forward as they are written rather than waiting for the group
+							// to fill. A dropped group leaves a gap for the codec's PLC. Replayed history
+							// arrives in one burst and each group costs a stream at every hop, so it groups
+							// as coarsely as the catalog's declared interval allows instead.
 							const history = this.#history !== undefined && timestamp.lt(this.#history);
-							const keyframe =
-								live.start === undefined ||
-								(history
-									? !fitsGroup(live.start, timestamp, duration, broadcast.join.peek() ?? this.#join)
-									: timestamp.saturatingSub(live.start).ge(this.#join));
-							if (keyframe) live.start = timestamp;
+							const span = history ? (broadcast.out.join.peek() ?? this.#join) : this.#join;
+							const open = live.start;
+							const start =
+								open !== undefined && timestamp.saturatingSub(open).lt(span) ? open : timestamp;
+							const keyframe = start !== open;
 							live.producer.encode(frame, timestamp, keyframe);
+							const end = timestamp.add(duration);
+							if (end.saturatingSub(start).ge(span)) {
+								live.producer.cut(end);
+								live.start = undefined;
+							} else {
+								live.start = start;
+							}
 							if (!history && this.#estimator.write(timestamp.asMicros(), order, keyframe)) {
 								this.#estimate.set({ ...this.#estimator.estimate });
 							}
@@ -902,6 +925,16 @@ export class Encoder {
 							breakPending = false;
 							cut();
 						}
+					},
+					// Unlike a break, the next frame still continues this one, so `contiguous` stays. A
+					// stop with no input since the last one owes nothing new, so subscription churn can't
+					// grow the queue behind a chunk the codec holds.
+					stop: () => {
+						if (contiguous === undefined) return;
+						const last = owed.at(-1);
+						if (last && "close" in last) return;
+						owed.push({ close: contiguous });
+						settle();
 					},
 					push: (captured: AudioFrame) => {
 						if (paused) return;
@@ -1042,7 +1075,7 @@ export function resolve(captured: Format, selected: Codec): Resolved {
 // past its own max, so the largest of those bounds it. A join with no lag limit, as every join before
 // lite-07 is, starts from the oldest group but drops anything older than its max, so its max alone
 // bounds it. Any other range, one with an end included, is history, which wants the whole retention,
-// as does no subscription or a join bounded by neither.
+// as does a join bounded by neither. Without a subscription nothing is replayed, so none is needed.
 function replayBudget(subscription: Moq.Track.Subscription | undefined): Duration | undefined {
 	if (!subscription) return undefined;
 	let reach: Duration | undefined;
@@ -1054,15 +1087,6 @@ function replayBudget(subscription: Moq.Track.Subscription | undefined): Duratio
 		reach = reach === undefined ? join : reach.max(join);
 	}
 	return reach;
-}
-
-// Whether a replayed frame at `timestamp` still fits the group opened at `start` without that group
-// outrunning `interval`, the catalog's promise of how often a group starts. Retained history replays
-// in one burst, and every group costs a stream at each hop, so it groups as coarsely as that promise
-// allows rather than at the live join: two seconds of 20 ms groups take more streams than a peer
-// grants by default, and the live edge then waits behind them for credit.
-function fitsGroup(start: Duration, timestamp: Duration, duration: Duration, interval: Duration): boolean {
-	return timestamp.add(duration).saturatingSub(start).le(interval);
 }
 
 /**

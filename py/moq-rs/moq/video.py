@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from moq_ffi import MoqVideoCodec as Codec
 from moq_ffi import (
     MoqVideoConsumer,
+    MoqVideoDecodedFrame,
     MoqVideoDecoderOutput,
     MoqVideoEncoder,
     MoqVideoFrame,
@@ -14,22 +16,52 @@ from moq_ffi import (
     MoqVideoProducerOptions,
     MoqVideoRead,
 )
+from moq_ffi import MoqVideoEncoderBackend as EncoderBackend
+from moq_ffi import MoqVideoEncoderInput as EncoderInput
+from moq_ffi import MoqVideoEncoderOutput as EncoderOutput
 from moq_ffi import MoqVideoFrameRate as FrameRate
+from moq_ffi import MoqVideoPixelFormat as PixelFormat
+from moq_ffi import MoqVideoSurface as Surface
 
 from ._read import End, Gap, _end, _gap
-from ._records import Delay, Timestamp, VideoDecodedFrame
+from ._records import Delay, Timestamp
 from ._stream import _Stream
 from .media import CatalogProducer, DecodeStart, Dimensions, Video
-from .publish import TrackDemand
+from .publish import TrackDemand, TrackRequest
 from .session import Allocator, Reservation
 from .subscribe import BroadcastConsumer
-from .types import VideoCodec as Codec
-from .types import VideoEncoderInput as EncoderInput
-from .types import VideoEncoderKind as EncoderKind
-from .types import VideoEncoderOutput as EncoderOutput
-from .types import VideoPixelFormat as PixelFormat
 
-Read = VideoDecodedFrame | Gap | End
+
+class DecodedFrame:
+    """One decoded picture. It owns the decoder's buffer until garbage collected, so drop it promptly."""
+
+    def __init__(self, inner: MoqVideoDecodedFrame) -> None:
+        self._inner = inner
+
+    def timestamp(self) -> Timestamp:
+        """The presentation timestamp, at the track's timescale."""
+        return Timestamp._from_ffi(self._inner.timestamp())
+
+    def width(self) -> int:
+        """The picture's width in pixels."""
+        return self._inner.width()
+
+    def height(self) -> int:
+        """The picture's height in pixels."""
+        return self._inner.height()
+
+    def pixels(self, format: PixelFormat) -> bytes:
+        """The picture converted to tightly packed CPU pixels in ``format``."""
+        return self._inner.pixels(format)
+
+    def surface(self) -> Surface | None:
+        """The decoder's platform surface, when the decoder output asked for one: a
+        ``Surface.PIXEL_BUFFER`` on macOS and iOS, or ``Surface.UNKNOWN`` for a kind
+        this version cannot name yet."""
+        return self._inner.surface()
+
+
+Read = DecodedFrame | Gap | End
 """One item a :class:`Consumer` reads, in delivery order: a decoded picture, or a break between them."""
 
 
@@ -84,14 +116,23 @@ class DecoderOutput:
 
 
 class Producer:
-    """Publish raw pictures, encoded on the way out. Construct it from the broadcast's catalog.
+    """Publish raw pictures, encoded on the way out. Construct it with :meth:`open` from the
+    broadcast's catalog.
 
     Pixel format, resolution, and framerate are fixed at construction; each
     :meth:`write` passes only pixels and a presentation timestamp.
+
+    Await each call before making the next: one made while another is in flight raises
+    ``moq.Error.Busy``. A capture source that outruns the encoder should drop frames rather
+    than queue them.
     """
 
-    def __init__(
-        self,
+    def __init__(self, inner: MoqVideoProducer) -> None:
+        self._inner = inner
+
+    @classmethod
+    async def open(
+        cls,
         catalog: CatalogProducer,
         input: EncoderInput,
         output: EncoderOutput,
@@ -99,14 +140,14 @@ class Producer:
         track: str | None = None,
         bandwidth: Allocator | None = None,
         lower: Producer | None = None,
-    ) -> None:
+    ) -> Producer:
         """Open a video track on the catalog's broadcast and register its rendition.
 
         Pass ``lower``, the next rendition down a simulcast ladder, to disable this
         one while the bandwidth grant cannot fund it; it resumes once the grant
         recovers. Needs ``bandwidth`` and a bitrate above the lower rendition's.
         """
-        self._inner = MoqVideoProducer(
+        inner = await MoqVideoProducer.open(
             catalog._inner,
             MoqVideoProducerOptions(
                 input=input,
@@ -116,52 +157,76 @@ class Producer:
                 lower=None if lower is None else lower._inner,
             ),
         )
+        return cls(inner)
+
+    @classmethod
+    async def requested(
+        cls,
+        catalog: CatalogProducer,
+        request: TrackRequest,
+        input: EncoderInput,
+        output: EncoderOutput,
+        *,
+        bandwidth: Allocator | None = None,
+        lower: Producer | None = None,
+    ) -> Producer:
+        """Open a video track on the track a subscriber's ``request`` asks for, which names it.
+
+        This is how an on-demand publisher serves a track asked for again after its producer was
+        released while read: pass the settings it was first published with. Settings that change
+        the track info its readers hold end the track with ``MalformedTrack`` and raise here; nothing
+        checks the codec settings, which its readers decode with, so keep those too. The request
+        must belong to the catalog's broadcast, and a config that can't be encoded rejects it
+        with ``NotFound``.
+        """
+        inner = await MoqVideoProducer.requested(
+            catalog._inner,
+            request._inner,
+            MoqVideoProducerOptions(
+                input=input,
+                output=output,
+                track=None,
+                bandwidth=None if bandwidth is None else bandwidth._inner,
+                lower=None if lower is None else lower._inner,
+            ),
+        )
+        return cls(inner)
 
     def demand(self) -> TrackDemand:
         """A watch-only handle to whether this video track has subscribers."""
         return TrackDemand(self._inner.demand())
 
-    def write(self, frame: Frame) -> None:
+    async def write(self, frame: Frame) -> None:
         """Encode and publish one picture in the configured input format.
 
         A hardware encoder pipelines, so a call that puts nothing on the wire
         is normal rather than an error.
         """
-        self._inner.write(frame._ffi())
+        await self._inner.write(frame._ffi())
 
-    def cut(self) -> None:
+    async def cut(self) -> None:
         """Start a new group at the next written frame.
 
         Optional: the encoder starts groups on its own per ``output.join``. Raises
         if the selected encoder cannot force a keyframe; groups keep their interval.
         """
-        self._inner.cut()
+        await self._inner.cut()
 
-    def set_bitrate(self, bitrate: int) -> None:
+    async def set_bitrate(self, bitrate: int) -> None:
         """Retune the live encoder, in bits per second, without forcing a keyframe.
 
         Raises if this backend cannot retune while running; the encoder keeps its rate.
         """
-        self._inner.set_bitrate(bitrate)
+        await self._inner.set_bitrate(bitrate)
 
     def reservation(self) -> Reservation | None:
         """This encoder's bandwidth reservation, if published against a session allocator."""
         value = self._inner.reservation()
         return None if value is None else Reservation(value)
 
-    def abort_unwanted(self, error_code: int) -> bool:
-        """Abort this track with an application error code, but only while nobody wants it.
-
-        Call it once :meth:`TrackDemand.wanted_changed` returns ``False``. Returns ``True`` once
-        the track is closed, and ``False``, leaving the track open, when a reader joined since;
-        keep serving and wait for the next ``None`` on a fresh ``demand()``: one that already
-        returned ``None`` misses a reader that came and went, and waits on.
-        """
-        return self._inner.abort_unwanted(error_code)
-
-    def finish(self) -> None:
+    async def finish(self) -> None:
         """Flush any frames the codec is holding and finalize the track."""
-        self._inner.finish()
+        await self._inner.finish()
 
 
 class Consumer(_Stream[Read]):
@@ -189,7 +254,7 @@ class Consumer(_Stream[Read]):
         if value is None:
             return None
         if isinstance(value, MoqVideoRead.FRAME):
-            return VideoDecodedFrame(value.frame)
+            return DecodedFrame(value.frame)
         if isinstance(value, MoqVideoRead.GAP):
             return _gap(value.timestamp, value.duration)
         if isinstance(value, MoqVideoRead.END):
@@ -202,40 +267,50 @@ class Consumer(_Stream[Read]):
 
 
 class Encoder:
-    """Encode raw pictures without publishing them."""
+    """Encode raw pictures without publishing them. Construct it with :meth:`open`.
 
-    def __init__(self, input: EncoderInput, output: EncoderOutput) -> None:
-        self._inner = MoqVideoEncoder(input, output)
+    Await each call before making the next: one made while another is in flight raises
+    ``moq.Error.Busy``.
+    """
 
-    def encode(self, frame: Frame) -> None:
+    def __init__(self, inner: MoqVideoEncoder) -> None:
+        self._inner = inner
+
+    @classmethod
+    async def open(cls, input: EncoderInput, output: EncoderOutput) -> Encoder:
+        """Open an encoder for pictures in ``input``'s layout, encoded per ``output``."""
+        return cls(await MoqVideoEncoder.open(input, output))
+
+    async def encode(self, frame: Frame) -> None:
         """Submit one picture, whose access units ``receive`` returns."""
-        self._inner.encode(frame._ffi())
+        await self._inner.encode(frame._ffi())
 
     def receive(self) -> Packet | None:
         """Pop the oldest ready access unit, or ``None`` while the codec holds the rest; call until ``None``."""
         value = self._inner.receive()
         return None if value is None else Packet._from_ffi(value)
 
-    def cut(self) -> None:
+    async def cut(self) -> None:
         """Start a group at the next encoded picture."""
-        self._inner.cut()
+        await self._inner.cut()
 
-    def set_bitrate(self, bitrate: int) -> None:
+    async def set_bitrate(self, bitrate: int) -> None:
         """Retune the live encoder in bits per second."""
-        self._inner.set_bitrate(bitrate)
+        await self._inner.set_bitrate(bitrate)
 
-    def flush(self) -> None:
+    async def flush(self) -> None:
         """Mark the end of input, so ``receive`` returns every access unit the codec still holds."""
-        self._inner.flush()
+        await self._inner.flush()
 
 
 __all__ = [
     "Codec",
     "Consumer",
+    "DecodedFrame",
     "DecoderOutput",
     "Encoder",
     "EncoderInput",
-    "EncoderKind",
+    "EncoderBackend",
     "EncoderOutput",
     "End",
     "Frame",
@@ -245,4 +320,5 @@ __all__ = [
     "Producer",
     "Read",
     "FrameRate",
+    "Surface",
 ]

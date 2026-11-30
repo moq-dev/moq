@@ -102,13 +102,13 @@ fn server_case(case: &str) -> Option<Accept> {
 /// The client's behavior for a runner test case, or `None` when unsupported.
 fn client_case(case: &str) -> Option<Fetch> {
 	match case {
-		// moq-quic updates its keys on its own within the first thousand packets, which
+		// kuic updates its keys on its own within the first thousand packets, which
 		// `keyupdate`'s 3 MB transfer always exceeds. `retry` needs nothing of the client:
-		// moq-quic answers a Retry by itself.
+		// kuic answers a Retry by itself.
 		"handshake" | "transfer" | "keyupdate" | "retry" | "ecn" => Some(Fetch::One),
 		"resumption" => Some(Fetch::Resume),
 		"multiconnect" => Some(Fetch::Each),
-		// `chacha20` needs a client offering only ChaCha20, but moq-quic keys Initial
+		// `chacha20` needs a client offering only ChaCha20, but kuic keys Initial
 		// packets from the TLS config's own AES-128-GCM suite, so such a config cannot dial.
 		_ => None,
 	}
@@ -120,7 +120,7 @@ async fn serve(accept: Accept) -> anyhow::Result<()> {
 		.collect::<Result<Vec<_>, _>>()
 		.context("parse /certs/cert.pem")?;
 	let key = PrivateKeyDer::from_pem_file("/certs/priv.key").context("parse /certs/priv.key")?;
-	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider()?)
+	let mut tls = rustls::ServerConfig::builder_with_provider(moq_tokio::crypto::provider())
 		.with_protocol_versions(&[&rustls::version::TLS13])?
 		.with_no_client_auth()
 		.with_single_cert(chain, key)?;

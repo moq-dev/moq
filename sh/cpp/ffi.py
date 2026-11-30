@@ -45,6 +45,8 @@ def stage(release, target, library, output):
     for filename in (static, metadata):
         shutil.copyfile(library / filename, output / "lib" / filename)
     shutil.copyfile(ROOT / f"rs/libmoq/native-libs/{platform}.txt", output / "native-libs.txt")
+    # The library links the vendored Opus (rs/kopus), whose BSD notice binary redistributions must carry.
+    shutil.copyfile(ROOT / "rs/kopus/LICENSE", output / "LICENSE-OPUS")
     (output / "manifest.json").write_text(
         json.dumps(
             {

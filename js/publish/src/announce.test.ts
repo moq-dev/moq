@@ -93,7 +93,7 @@ test("a subscriber arriving at announce time sees every rendition in its first c
 	await settle();
 	expect(env.announcing.peek()).toBe(true);
 
-	const net = env.broadcast.net.peek();
+	const net = env.broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer once connected");
 	const subscriber = net.track(Broadcast.CATALOG_TRACK).subscribe({ ranges: [{}] });
 	const group = await subscriber.ordered().nextGroup();
@@ -167,14 +167,14 @@ test.each(["audio", "video"] as const)("enabling %s keeps the announcement while
 	expect(env.announcing.peek()).toBe(true);
 });
 
-test("capture gaps keep the broadcast instance and its track sequences", async () => {
+test("capture gaps keep the broadcast identity and its track sequences", async () => {
 	using env = setup();
 	await start(env);
-	const net = env.broadcast.net.peek();
+	const net = env.broadcast.out.active.peek();
 	if (!net) throw new Error("expected a network producer");
 	const request = env.broadcast.in.origin.peek()?.follow(env.broadcast.in.name.peek());
 	if (!request) throw new Error("expected a follower");
-	const instance = request.active.peek()?.instance;
+	const identity = request.active.peek()?.identity;
 	const active: boolean[] = [];
 	const stop = request.active.subscribe((value) => active.push(value !== undefined));
 	const media = net.track("audio").subscribe();
@@ -184,7 +184,9 @@ test("capture gaps keep the broadcast instance and its track sequences", async (
 		await settle();
 		const track = env.audio.rendition.track.peek();
 		if (!track) throw new Error("expected the demanded audio track");
-		expect(track.appendGroup(Time.Timestamp.fromMicros(0)).start).toBe(0n);
+		expect(track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(0) }).start).toBe(
+			0n,
+		);
 
 		// Both devices may be absent during a swap or retry, even though both remain selected.
 		env.video.source.set(undefined);
@@ -195,19 +197,21 @@ test("capture gaps keep the broadcast instance and its track sequences", async (
 		env.audio.settled.set(false);
 		await settle();
 		expect(env.announcing.peek()).toBe(true);
-		expect(request.active.peek()?.instance).toBe(instance);
+		expect(request.active.peek()?.identity).toBe(identity);
 
 		await start(env);
-		expect(env.broadcast.net.peek()).toBe(net);
+		expect(env.broadcast.out.active.peek()).toBe(net);
 		expect(env.audio.rendition.track.peek()).toBe(track);
-		expect(track.appendGroup(Time.Timestamp.fromMicros(1)).start).toBe(1n);
+		expect(track.appendGroup({ payload: new Uint8Array(), timestamp: Time.Timestamp.fromMicros(1) }).start).toBe(
+			1n,
+		);
 
 		// A different device format uses the broadcast's existing fresh-track mechanism.
 		env.audio.rendition.config.set({ ...audioConfig, sampleRate: Catalog.u53(44100) });
 		await settle();
 		expect((await catalog.latest())?.value.audio?.renditions.audio?.track).toBe("audio/1");
 		expect(track.closed.peek()).toBeNull();
-		expect(request.active.peek()?.instance).toBe(instance);
+		expect(request.active.peek()?.identity).toBe(identity);
 		expect(active).not.toContain(false);
 	} finally {
 		stop();

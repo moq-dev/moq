@@ -4,6 +4,7 @@
 //! a publisher origin, a relay origin, and a viewer origin joined with lite sessions.
 
 use crate::WithMax as _;
+use moq_net::frame::Frame;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -32,18 +33,23 @@ fn origin(hop: u64, pool: cache::Pool) -> origin::Producer {
 	origin
 }
 
-/// A millisecond track with no publisher max age, so only a reader's budget skips its groups.
+/// A track in seconds with no publisher max age, so only a reader's budget skips its groups.
 fn timed() -> Info {
-	Info::default().with_timescale(Timescale::MILLI).with_max_age(None)
+	Info::default().with_timescale(Timescale::SECOND).with_max_age(None)
 }
 
-/// Write group `key` presented at `millis`, and finish it.
-fn write(source: &track::Producer, key: u64, millis: u64) {
-	let mut group = source.create_group(moq_net::group::Info { start: key }).unwrap();
-	group
-		.write_frame(Timestamp::from_millis(millis).unwrap(), &b"x"[..])
+/// Group `key`, presented `key` seconds in.
+fn at(key: u64) -> Timestamp {
+	Timestamp::new(key, Timescale::SECOND).unwrap()
+}
+
+/// Write group `key`, and finish it.
+fn write(source: &track::Producer, key: u64) {
+	source
+		.create_group(Frame::new(at(key), &b"x"[..]))
+		.unwrap()
+		.finish()
 		.unwrap();
-	group.finish().unwrap();
 }
 
 /// A publisher, a relay subscribing to it, and a viewer subscribing to the relay.
@@ -97,7 +103,7 @@ impl Chain {
 	/// Groups 0 through 9, one per second.
 	fn populate(&self) {
 		for key in 0..GROUPS {
-			write(&self.source, key, key * 1000);
+			write(&self.source, key);
 		}
 	}
 
@@ -252,12 +258,12 @@ async fn a_huge_run_settles_in_one_step() {
 			let everything = || reading(None, [support::keys(0..)]);
 			let mut narrow = chain.subscribe(reading(NARROW, [support::keys(0..)])).await;
 			let mut wide = chain.subscribe(everything()).await;
-			write(&chain.source, 0, 0);
+			write(&chain.source, 0);
 			if let Huge::Skipped = huge {
 				chain.source.skip_groups(1..FAR);
 			}
-			// Presented just after group 0, since its key in milliseconds overflows.
-			write(&chain.source, FAR, 1);
+			// Presented at its key, as a lite-07 group starts at its first frame.
+			write(&chain.source, FAR);
 			let _finished = chain.source.clone().finish().unwrap();
 
 			let started = kio::clock::now();
@@ -303,28 +309,14 @@ async fn drain(subscriber: &mut track::Subscriber) -> BTreeSet<u64> {
 	got
 }
 
-const LITE06: &str = "moq-lite-06";
-
-/// Through a lite-06 hop, a group the publisher reported dropped stays dropped for every
-/// reader, whatever budget it widens to, with no session error. Lite-07 end to end, the stale
-/// report stays final on its subscription, but the widened reader still gets the group, which
-/// a request of the relay's own fetches from the publisher. A shrink sends no drops: what an
-/// update narrows away is still there for a later reader.
+/// A group the publisher reported dropped stays dropped on its subscription, but the stale
+/// report was judged under that subscription's budget: the widened reader still gets the group,
+/// which a request of the relay's own fetches from the publisher. A shrink sends no drops: what
+/// an update narrows away is still there for a later reader. A lite-05/06 hop can't carry it:
+/// its drops name sequence numbers, which key nothing in a copy.
 #[kio::test]
-async fn a_lite06_hop_keeps_a_reported_group_dropped() {
-	for versions in [[LITE07, LITE06], [LITE06, LITE06], [LITE07, LITE07]] {
-		reported_drop_through(versions).await;
-	}
-}
-
-/// [`a_lite06_hop_keeps_a_reported_group_dropped`] with the lite-06 hop upstream of a lite-07
-/// one: a lite-06 drop is final for the relay's subscription, but it was judged under that
-/// subscription's budget. The relay forwards it as a stale one, the widened viewer still wants
-/// it, and the group is fetched from the publisher, which still holds it, as the relay drills'
-/// FETCH recovery requires.
-#[kio::test]
-async fn a_lite06_upstream_drop_is_fetched_for_a_widened_lite07_viewer() {
-	reported_drop_through([LITE06, LITE07]).await;
+async fn a_reported_drop_is_fetched_for_a_widened_reader() {
+	reported_drop_through([LITE07, LITE07]).await;
 }
 
 async fn reported_drop_through(versions: [&str; 2]) {
@@ -336,7 +328,7 @@ async fn reported_drop_through(versions: [&str; 2]) {
 	kio::clock::timeout(TIMEOUT * 10, async {
 		let chain = Chain::new(versions, [forever(), forever(), forever()]).await;
 		for key in (0..GROUPS).filter(|key| *key != 7) {
-			write(&chain.source, key, key * 1000);
+			write(&chain.source, key);
 		}
 		let mut first = chain.subscribe(reading(B1, [Range::ALL])).await;
 		assert_eq!(received(&mut first).await, [5, 6, 8, 9].into(), "{name}");
@@ -344,22 +336,15 @@ async fn reported_drop_through(versions: [&str; 2]) {
 		// Group 7 lands once its successor is older than B1 by the wall clock, so the
 		// publisher reports it stale under B1.
 		kio::clock::sleep(B1 + Duration::from_secs(1)).await;
-		write(&chain.source, 7, 7000);
+		write(&chain.source, 7);
 		assert_eq!(received(&mut first).await, BTreeSet::new(), "{name}");
 
-		// Over a lite-07 viewer hop the widened reader still wants the stale group, which a
-		// request of its own fills from upstream; over a lite-06 viewer hop the drop is final.
-		let want: BTreeSet<u64> = match versions[1] == LITE06 {
-			true => (0..GROUPS).filter(|key| *key != 7).collect(),
-			false => (0..GROUPS).collect(),
-		};
-		// Widening a lite-07 viewer's live join keeps where it started, past the groups B1
-		// expired, so it takes back only the stale group above its start. Over a lite-06
-		// viewer hop the join reaches back to the oldest group, so the re-offer serves those.
-		let widened = match versions[1] == LITE06 {
-			true => &want - &[5, 6, 8, 9].into(),
-			false => [7].into(),
-		};
+		// The widened reader still wants the stale group, which a request of its own fills
+		// from upstream.
+		let want: BTreeSet<u64> = (0..GROUPS).collect();
+		// Widening a live join keeps where it started, past the groups B1 expired, so it takes
+		// back only the stale group above its start.
+		let widened: BTreeSet<u64> = [7].into();
 		first.update(reading(B2, [Range::ALL])).unwrap();
 		assert_eq!(received(&mut first).await, widened, "{name}: the widened reader");
 		let mut second = chain.subscribe(reading(B2, [Range::ALL])).await;
@@ -415,9 +400,12 @@ async fn an_origin_eviction_drop_is_forwarded_final() {
 			let mut reader = chain.subscribe(reading(None, [support::keys(0..)])).await;
 			chain.upstream.server_transport.hold_unis();
 			let write = |key: u64| {
-				let mut group = chain.source.create_group(moq_net::group::Info { start: key }).unwrap();
-				group
-					.write_frame(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD])
+				let group = chain
+					.source
+					.create_group(Frame::new(
+						Timestamp::from_millis(key * 1000).unwrap(),
+						vec![0u8; PAYLOAD],
+					))
 					.unwrap();
 				group.finish().unwrap();
 			};
@@ -484,11 +472,11 @@ async fn an_ordered_reader_is_told_of_every_group_the_origin_evicted() {
 	const EXPIRY: Duration = Duration::from_secs(10);
 	const PAYLOAD: usize = 16 * 1024;
 	const WRITTEN: u64 = 4;
-	for versions in [[LITE06, LITE06], [LITE07, LITE07]] {
+	for versions in [[LITE07, LITE07]] {
 		kio::clock::timeout(TIMEOUT * 10, async {
 			// One stream of credit past the Announce Stream that lite-07 holds: group 0's, held from the relay,
 			// so the rest queue.
-			let credit = if versions == [LITE07, LITE07] { 2 } else { 1 };
+			let credit = 2;
 			let chain = Chain::with_credit(versions, [expiring(EXPIRY), forever(), forever()], Some(credit)).await;
 			// A budget bounds the wait on a group a hop judged stale; none would fill it instead.
 			let mut reader = chain
@@ -497,11 +485,20 @@ async fn an_ordered_reader_is_told_of_every_group_the_origin_evicted() {
 				.ordered();
 			chain.upstream.server_transport.hold_unis();
 			for key in 0..WRITTEN {
-				let mut group = chain.source.create_group(moq_net::group::Info { start: key }).unwrap();
-				group
-					.write_frame(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD])
+				let group = chain
+					.source
+					.create_group(Frame::new(
+						Timestamp::from_millis(key * 1000).unwrap(),
+						vec![0u8; PAYLOAD],
+					))
 					.unwrap();
 				group.finish().unwrap();
+				// Newest first, the origin would serve the last written: let group 0 take the
+				// credit before the rest queue behind it. Time is simulated, so this only lets
+				// every task settle.
+				if key == 0 {
+					kio::clock::sleep(Duration::from_millis(1)).await;
+				}
 			}
 			// Nobody reads the queued groups, so the origin reclaims all but the newest.
 			kio::clock::sleep(EXPIRY * 3).await;
@@ -550,10 +547,10 @@ async fn a_run_dropped_before_the_first_group_settles_a_later_range() {
 	let chain = Chain::new([LITE07, LITE07], [forever(), forever(), forever()]).await;
 	let mut reader = chain.subscribe(reading(None, [support::keys(0..)])).await;
 	for key in 0..2 {
-		let group = chain.source.create_group(moq_net::group::Info { start: key }).unwrap();
+		let group = chain.source.create_group(Frame::new(at(key), &b"x"[..])).unwrap();
 		group.abort(moq_net::Error::App(1)).unwrap();
 	}
-	write(&chain.source, 2, 0);
+	write(&chain.source, 2);
 	assert_eq!(received(&mut reader).await, [2].into());
 
 	let mut viewer = chain.subscribe(reading(None, [support::keys(0..3)])).await;
@@ -573,9 +570,10 @@ async fn relay_pool_pressure_folds_every_reported_run() {
 	/// records a debt, few enough that each reader keeps up, since a group evicted before its
 	/// reader took it is a promise no fold settles, and one hold per reader refills it.
 	const BURST: u64 = 100;
-	let budget = Duration::from_secs(2);
+	// Wider than every group written, one per second, so only the wall clock makes one stale.
+	let budget = Duration::from_secs(4 * RUNS);
 	for stale in [false, true] {
-		kio::clock::timeout(TIMEOUT * 10, async {
+		kio::clock::timeout(TIMEOUT * 10 + budget * 2, async {
 			let pool = cache::Pool::new(cache::Config::default().with_expiry(None));
 			let chain = Chain::new([LITE07, LITE07], [forever(), pool.clone(), forever()]).await;
 			let mut local = chain.subscribe_relay(reading(budget, [Range::ALL])).await;
@@ -597,7 +595,7 @@ async fn relay_pool_pressure_folds_every_reported_run() {
 			// and drop set go first, then its readers' records.
 			pool.resize(4 * 1024);
 			for key in 2 * RUNS..2 * RUNS + BURST {
-				write(&chain.source, key, key);
+				write(&chain.source, key);
 			}
 			let mut read = [0, 0];
 			let mut ended = [None, None];
@@ -632,7 +630,7 @@ async fn relay_pool_pressure_folds_every_reported_run() {
 /// clock makes one stale, and return them.
 fn write_odd(chain: &Chain, runs: u64) -> BTreeSet<u64> {
 	for run in 0..runs {
-		write(&chain.source, 2 * run + 1, 2 * run + 1);
+		write(&chain.source, 2 * run + 1);
 	}
 	(0..runs).map(|run| 2 * run + 1).collect()
 }
@@ -645,15 +643,12 @@ async fn settle_even(chain: &Chain, runs: u64, stale: Option<Duration>) {
 		Some(late) => {
 			kio::clock::sleep(late).await;
 			for run in 0..runs {
-				write(&chain.source, 2 * run, 2 * run);
+				write(&chain.source, 2 * run);
 			}
 		}
 		None => {
 			for run in 0..runs {
-				let group = chain
-					.source
-					.create_group(moq_net::group::Info { start: 2 * run })
-					.unwrap();
+				let group = chain.source.create_group(Frame::new(at(2 * run), &b"x"[..])).unwrap();
 				group.abort(moq_net::Error::App(1)).unwrap();
 			}
 		}

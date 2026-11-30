@@ -20,19 +20,27 @@ Possible direction, not decided: return a stream's credit as its bytes are
 read, instead of at the seal. The obstacle is that a segment's bytes are
 allocated against the origin's budget until it seals (`rs/moq-net/src/model`),
 and the lease is released per segment
-(`rs/moq-quic/src/connection/streams/lease.rs`), so crediting earlier means
+(`rs/kuic/src/connection/streams/lease.rs`), so crediting earlier means
 either the budget charges a segment as it fills or the transport holds
 credit for bytes the model already counts. It is a design change of its own,
 as [unbounded groups](/quest/m3/unbounded-groups/README.md) made the release
 per segment.
 
-Reproduce with `quic_sim::many_groups_carry_bulk_transfers_losslessly` at 200
-groups instead of `MANY`. The fix raises `MANY` until a frame's worth of
-credit per stream no longer bounds it, or says what bounds it instead.
+Reproduce with `quic_sim::many_groups_carry_their_highest_priorities_losslessly`
+(`rs/moq-relay/tests/integration/quic_sim.rs`) at `MANY = 200` and
+`LOSSLESS = 200`, reading `BULK` bytes per group instead of 1 MiB so it checks whole
+transfers, with the relay's client `live_edges` budget raised to fit
+every group (each holds at most `pace::AHEAD`, 16 MiB, ahead of its reader, so
+200 need 3.2 GiB; `0` leaves it unbounded). Every track must then arrive whole:
+the budget sheds nothing, so an eviction is the credit limit, not priority
+shedding. The fix raises `MANY` until a frame's worth of credit per stream no
+longer bounds it, or says what bounds it instead.
 
-Whatever lands updates the credit model (the [`verify-credit` skill](/.claude/skills/verify-credit/SKILL.md)): early
-return changes when credit comes back, and its safety property (credit held
-together never exceeds the window) must still hold.
+Whatever lands updates the credit model. Use the
+[`verify-credit` skill](/.claude/skills/verify-credit/SKILL.md) while it exists,
+then the [Rust credit model](/quest/m4/formal-invariants/quic-and-congestion.md).
+Early return changes when credit comes back, and credit held together must
+still stay within the window.
 
 Public API: none expected. Wire: none.
 

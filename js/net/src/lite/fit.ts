@@ -9,13 +9,19 @@
 import type { Run } from "../internal.ts";
 import { max } from "../util/key.ts";
 import { MAX_MESSAGE_SIZE } from "./message.ts";
-import { rangeSize, varintSize, type WireRange } from "./subscribe.ts";
+import { type Policy, rangeSize, subscriptionPolicy, varintSize, type WireRange, withPolicy } from "./subscribe.ts";
 
 /**
  * The most a SUBSCRIBE_UPDATE's fields besides its ranges take, size prefix included: nine
  * varints of at most nine bytes, and the priority byte.
  */
 export const UPDATE_FIELDS = 9 * 9 + 1;
+
+/**
+ * The most one range takes besides its Range ID: its priority and order, each end's type, then at
+ * most three varints of nine bytes for a start and two for an end.
+ */
+const RANGE_FIELDS = 2 + 2 + 5 * 9;
 
 /** What lite-07 ranges may take on the wire. */
 export interface Budget {
@@ -31,22 +37,26 @@ export interface Budget {
  *
  * Half a message, so that the ranges sent last, retired by Range ID, and the ranges replacing
  * them fit one SUBSCRIBE_UPDATE however little the two share: a relay never narrows its ask in
- * between, which would reset group streams still arriving.
+ * between, which would reset group streams still arriving. Never more than leaves room in a
+ * SUBSCRIBE for one range past it, which {@link fitAfter} takes.
+ *
+ * A live range the update retunes instead, its policy or a live join's max changed in place,
+ * costs its Range ID, two bytes, and its max, never more than the range as the update asks for it:
+ * the ranges replacing the last pay for their retunes as they do for their additions.
  */
 export function budget(fields: number, next: bigint, count: number): Budget {
 	const half = Math.floor((MAX_MESSAGE_SIZE - UPDATE_FIELDS) / 2);
 	const largest = next + BigInt(count);
+	// Past the varint's reach it takes the most a varint can.
+	const id = largest >= 1n << 64n ? 9 : varintSize(largest);
 	return {
-		bytes: Math.min(half, Math.max(0, MAX_MESSAGE_SIZE - fields)),
-		// Past the varint's reach it takes the most a varint can.
-		id: largest >= 1n << 64n ? 9 : varintSize(largest),
+		bytes: Math.min(half, Math.max(0, MAX_MESSAGE_SIZE - fields - RANGE_FIELDS - id)),
+		id,
 	};
 }
 
 /** What `range` costs, or undefined when it can't go out. */
 function cost(budget: Budget, range: WireRange): number | undefined {
-	// An end at group 0 asks for nothing, which encoding refuses.
-	if (range.end?.absolute === 0n) return undefined;
 	try {
 		return rangeSize(range) + budget.id;
 	} catch {
@@ -57,7 +67,7 @@ function cost(budget: Budget, range: WireRange): number | undefined {
 
 /**
  * As many of `ranges`, in order, as fit `budget` beside the `spent` ones, at least the first: one
- * range past them still fits the message, since the budget is half of it. Mirrors the Rust
+ * range past them still fits the message, which the budget leaves room for. Mirrors the Rust
  * `Budget::fit_after`.
  */
 export function fitAfter(budget: Budget, spent: readonly WireRange[], ranges: readonly WireRange[]): WireRange[] {
@@ -71,10 +81,16 @@ export function fitAfter(budget: Budget, spent: readonly WireRange[], ranges: re
 	return taken;
 }
 
-/** Groups from `start`, up to the exclusive `end` or open. */
+/** Groups from `start`, up to the exclusive `end` or open, asked at `policy`. */
 interface Span {
 	start: bigint;
 	end?: bigint;
+	policy?: Policy;
+}
+
+/** What `a` and `b` ask as one range: the more urgent, newest first on a tie unless both are not. */
+function top(a: Policy | undefined, b: Policy | undefined): Policy {
+	return subscriptionPolicy([withPolicy({}, a ?? {}), withPolicy({}, b ?? {})]);
 }
 
 function spanCost(budget: Budget, span: Span): number {
@@ -91,14 +107,16 @@ function groupSpan(range: WireRange): Span | undefined {
 	const start = range.start?.absolute ?? range.start?.time;
 	if (start === undefined) return undefined;
 	const end = range.end?.absolute ?? (range.end?.time === undefined ? undefined : range.end.time + 1n);
-	return end === undefined ? { start } : { start, end };
+	const policy = subscriptionPolicy([range]);
+	return end === undefined ? { start, policy } : { start, end, policy };
 }
 
 /**
  * `demand`'s ranges and the `fills` groups, each widened only as far as both must be to fit
  * `budget`, as the same arrays when nothing must. A gap between fills closes across `avoid`,
  * groups the fills leave out on purpose, only once every other gap has. A widened demand range
- * names its groups by time, as the demand's own do.
+ * names its groups by time, as the demand's own do, at the most urgent policy among the ranges it
+ * covers, so no group goes out later than one of them asked.
  *
  * Throws when even one range per kind of start would not fit, which only a broadcast path or
  * track name filling the message leaves.
@@ -148,10 +166,10 @@ export function fit(
 	}
 	if (total() > budget.bytes) throw new Error("too many ranges for one SUBSCRIBE");
 
-	const ranges: WireRange[] = spans.ranges().map(({ start, end }) => {
+	const ranges: WireRange[] = spans.ranges().map(({ start, end, policy }) => {
 		const range: WireRange = { start: { time: start } };
 		if (end !== undefined) range.end = { time: end - 1n };
-		return range;
+		return withPolicy(range, policy ?? {});
 	});
 	ranges.push(...others);
 	return { ranges, fills: runs.ranges().map(({ start, end }) => ({ start, end: bounded(end) })) };
@@ -203,6 +221,7 @@ class Spans {
 			const last = this.#spans.at(-1);
 			if (last && (last.end === undefined || last.end >= span.start)) {
 				last.end = last.end === undefined || span.end === undefined ? undefined : max(last.end, span.end);
+				last.policy = top(last.policy, span.policy);
 			} else {
 				this.#spans.push({ ...span });
 			}
@@ -244,12 +263,16 @@ class Spans {
 		this.#start[last] = first;
 	}
 
-	/** Each chain as the one span covering it. */
+	/** Each chain as the one span covering it, at the most urgent policy among its spans. */
 	ranges(): Span[] {
 		const ranges: Span[] = [];
 		for (let first = 0; first < this.#spans.length; first = this.#end[first] + 1) {
 			const last = this.#end[first];
-			ranges.push({ start: this.#spans[first].start, end: this.#spans[last].end });
+			let policy = this.#spans[first].policy;
+			for (let index = first + 1; index <= last; index++) policy = top(policy, this.#spans[index].policy);
+			const span: Span = { start: this.#spans[first].start, end: this.#spans[last].end };
+			if (policy !== undefined) span.policy = policy;
+			ranges.push(span);
 		}
 		return ranges;
 	}
@@ -268,7 +291,8 @@ function bySpan(a: Span, b: Span): number {
  * One range per kind of start covering every range of that kind, from the earliest start to the
  * latest end. A time or absolute start is a span, so only ranges with no start and live joins are
  * left: those with no start all start at the same group, and the join reaching furthest back,
- * under the widest max, delivers what each of the others does. Mirrors the Rust `collapse`.
+ * under the widest max, delivers what each of the others does. Each takes the most urgent policy
+ * among those it covers. Mirrors the Rust `collapse`.
  */
 function collapse(ranges: readonly WireRange[]): WireRange[] {
 	const kinds: WireRange[] = [];
@@ -277,11 +301,13 @@ function collapse(ranges: readonly WireRange[]): WireRange[] {
 	for (const range of ranges) {
 		const live = range.start?.live;
 		const joined = range.start?.joined;
-		const cover = kinds.find((cover) => kind(cover) === kind(range));
-		if (!cover) {
+		const index = kinds.findIndex((cover) => kind(cover) === kind(range));
+		if (index < 0) {
 			kinds.push({ ...range });
 			continue;
 		}
+		kinds[index] = withPolicy(kinds[index], subscriptionPolicy([kinds[index], range]));
+		const cover = kinds[index];
 		// The join reaching furthest back, none past one with no lag limit, under the widest max,
 		// delivers what each of the others does.
 		const held = cover.start?.live;

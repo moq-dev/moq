@@ -145,7 +145,7 @@ export class Publication {
 	}
 
 	// The next unused `<id>/<n>` track name. This publisher owns the namespace and reserves `<id>/` for
-	// the rendition (see `Broadcast.net`), so skipping every name handed out here and every reserved
+	// the rendition (see `Broadcast.out.active`), so skipping every name handed out here and every reserved
 	// one is enough to never reuse one.
 	#mint(id: string): string {
 		const taken = new Set([...this.#names.keys(), ...this.#entries.keys(), ...this.#reserved()]);

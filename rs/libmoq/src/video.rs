@@ -61,15 +61,15 @@ pub enum moq_video_codec {
 #[repr(C)]
 #[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
 #[derive(Clone, Copy, Debug)]
-pub enum moq_video_encoder_kind {
+pub enum moq_video_encoder_backend {
 	/// Prefer a platform hardware encoder, falling back to software.
-	MOQ_VIDEO_ENCODER_KIND_AUTO = 0,
+	MOQ_VIDEO_ENCODER_BACKEND_AUTO = 0,
 	/// Hardware only; fails if none is available.
-	MOQ_VIDEO_ENCODER_KIND_HARDWARE = 1,
+	MOQ_VIDEO_ENCODER_BACKEND_HARDWARE = 1,
 	/// Software only (openh264, H.264 only).
-	MOQ_VIDEO_ENCODER_KIND_SOFTWARE = 2,
+	MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE = 2,
 	/// A specific backend, named by `moq_video_encoder_output::encoder`.
-	MOQ_VIDEO_ENCODER_KIND_NAMED = 3,
+	MOQ_VIDEO_ENCODER_BACKEND_NAMED = 3,
 }
 
 /// An exact video frame rate in frames per second.
@@ -111,10 +111,10 @@ pub struct moq_video_encoder_output {
 	/// this often, rounded to whole frames, so a subscriber joining mid-stream
 	/// waits at most this long before it can decode. 0 uses 2 seconds.
 	pub join_us: u64,
-	/// `moq_video_encoder_kind` discriminant.
-	pub kind: u32,
+	/// `moq_video_encoder_backend` discriminant.
+	pub backend: u32,
 	/// Backend name, UTF-8, e.g. `"videotoolbox"`, `"nvenc"`, `"mediafoundation"`,
-	/// `"openh264"`. Read only when `kind` is `MOQ_VIDEO_ENCODER_KIND_NAMED`.
+	/// `"openh264"`. Read only when `backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
 	pub encoder: *const c_char,
 	/// The length in bytes of `encoder`.
 	pub encoder_len: usize,
@@ -388,7 +388,7 @@ impl VideoEncoder {
 			}
 			moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA => moq_video::Surface::rgba(data, size)?,
 		};
-		let frame = moq_video::Frame::new(surface, timestamp);
+		let frame = moq_video::Frame::new(timestamp, surface);
 		Ok(block_on(self.producer.write(frame))?)
 	}
 
@@ -399,23 +399,6 @@ impl VideoEncoder {
 	fn publish_bitrate(&mut self, bitrate: u64) -> Result<(), Error> {
 		let bitrate = moq_net::bandwidth::Rate::from_bps(bitrate);
 		Ok(block_on(self.producer.set_bitrate(bitrate))?)
-	}
-
-	/// End the track with `err` unless a reader holds it, handing the encoder back unchanged when
-	/// one does. Closed, the encoder and the rate follower go with it.
-	#[expect(
-		clippy::result_large_err,
-		reason = "hand the encoder back to keep serving without allocating on an idle check"
-	)]
-	fn abort_unwanted(self, id: Id, err: moq_net::Error) -> Result<(), Self> {
-		let Self { producer, .. } = self;
-		match producer.abort_unwanted(err) {
-			Ok(()) => {
-				self.children.forget(crate::publish::Child::Video(id));
-				Ok(())
-			}
-			Err(producer) => Err(Self { producer, ..self }),
-		}
 	}
 
 	/// Drain and finish the encoder behind handle `id`.
@@ -559,8 +542,10 @@ impl Video {
 						output,
 						pixels: OnceLock::new(),
 					})),
-					Some(moq_video::decode::Read::Gap { timestamp, duration }) => Read::gap(timestamp, duration)?,
-					Some(moq_video::decode::Read::End { end }) => Read::end(end),
+					Some(moq_video::decode::Read::Gap { timestamp, duration, .. }) => Read::gap(timestamp, duration)?,
+					Some(moq_video::decode::Read::End { end, .. }) => Read::end(end),
+					// A read this binding predates carries nothing its callback can report.
+					Some(_) => continue,
 					None => return Ok(()),
 				},
 			};
@@ -638,15 +623,15 @@ fn codec_from_u32(value: u32) -> Result<moq_video::encode::Codec, Error> {
 
 /// # Safety
 /// - `output->encoder` must point to `output->encoder_len` bytes of UTF-8 when
-///   `output->kind` is `MOQ_VIDEO_ENCODER_KIND_NAMED`.
-unsafe fn encoder_kind(output: &moq_video_encoder_output) -> Result<moq_video::encode::Kind, Error> {
-	use moq_video::encode::Kind;
-	Ok(match output.kind {
-		v if v == moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_AUTO as u32 => Kind::Auto,
-		v if v == moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_HARDWARE as u32 => Kind::Hardware,
-		v if v == moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32 => Kind::Software,
-		v if v == moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_NAMED as u32 => {
-			Kind::Named(unsafe { ffi::parse_str(output.encoder, output.encoder_len)? }.to_string())
+///   `output->backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
+unsafe fn encoder_backend(output: &moq_video_encoder_output) -> Result<moq_video::encode::Backend, Error> {
+	use moq_video::encode::Backend;
+	Ok(match output.backend {
+		v if v == moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_AUTO as u32 => Backend::Auto,
+		v if v == moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_HARDWARE as u32 => Backend::Hardware,
+		v if v == moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32 => Backend::Software,
+		v if v == moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_NAMED as u32 => {
+			Backend::Named(unsafe { ffi::parse_str(output.encoder, output.encoder_len)? }.to_string())
 		}
 		_ => return Err(Error::InvalidCode),
 	})
@@ -655,7 +640,7 @@ unsafe fn encoder_kind(output: &moq_video_encoder_output) -> Result<moq_video::e
 /// The pixel layout and encoder configuration `input` and `output` describe.
 ///
 /// # Safety
-/// - As [encoder_kind], for `output`.
+/// - As [encoder_backend], for `output`.
 pub(crate) unsafe fn encoder_config(
 	input: &moq_video_encoder_input,
 	output: &moq_video_encoder_output,
@@ -665,7 +650,7 @@ pub(crate) unsafe fn encoder_config(
 		.map_err(|err| Error::InvalidConfig(format!("invalid framerate: {err}")))?;
 	let mut config = moq_video::encode::Config::new(input.width, input.height, framerate);
 	config.codec = codec_from_u32(output.codec)?;
-	config.kind = unsafe { encoder_kind(output)? };
+	config.backend = unsafe { encoder_backend(output)? };
 	// The C ABI spells an unset knob as 0, which neither field accepts as a real
 	// value: a zero bitrate or join is the default, not a request.
 	config.bitrate = (output.bitrate != 0).then(|| moq_net::bandwidth::Rate::from_bps(output.bitrate));
@@ -688,7 +673,7 @@ pub(crate) unsafe fn encoder_config(
 /// # Safety
 /// - `input` / `output` must point to fully populated structs.
 /// - `output->encoder` must point to `output->encoder_len` bytes of UTF-8 when
-///   `output->kind` is `MOQ_VIDEO_ENCODER_KIND_NAMED`.
+///   `output->backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
 /// - `options` may be NULL, or must point at a readable [`moq_video_encode_options`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_encode_video(
@@ -699,6 +684,99 @@ pub unsafe extern "C" fn moq_encode_video(
 ) -> i32 {
 	ffi::enter(move || {
 		let broadcast = ffi::parse_id(broadcast)?;
+		let encode = unsafe { Encode::parse(input, output, options)? };
+
+		// Everything the producer needs from the global state, taken out of it: bringing up a
+		// hardware encoder is slow enough that every other call would wait behind it.
+		let (encode, producer, catalog, children) = {
+			let mut state = State::lock();
+			let encode = encode.resolve(&mut state)?;
+			let target = state.publish.target(broadcast)?;
+			(
+				encode,
+				target.producer.clone(),
+				target.catalog.clone(),
+				target.children.clone(),
+			)
+		};
+		let Encode {
+			format,
+			size,
+			options,
+			reserved,
+			..
+		} = encode;
+		let encoder = block_on(moq_video::encode::Producer::new(&producer, catalog, options))?;
+		State::lock().video.insert(&children, encoder, format, size, reserved)
+	})
+}
+
+/// Accept a track request as a video track, encoding the raw frames you publish to it.
+///
+/// Consumes the request handle and returns the same kind of handle as [moq_encode_video], or a
+/// negative code on failure. The request names the track. This is how an on-demand publisher
+/// serves a track asked for again after its handle was freed while read: accept it with the
+/// configuration it was first published with. One that changes the track info its readers hold
+/// ends the track and fails here; nothing checks the codec settings, which its readers decode
+/// with, so keep those too. A configuration this machine can't encode rejects the request. A failure before the request is
+/// taken, such as invalid arguments or an unknown allocator, leaves its handle open: retry, or
+/// release it with [moq_track_request_free](crate::moq_track_request_free).
+///
+/// # Safety
+/// - As [moq_encode_video], for `input`, `output`, and `options`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn moq_track_request_encode_video(
+	request: u32,
+	input: *const moq_video_encoder_input,
+	output: *const moq_video_encoder_output,
+	options: *const moq_video_encode_options,
+) -> i32 {
+	ffi::enter(move || {
+		let request = ffi::parse_id(request)?;
+		let encode = unsafe { Encode::parse(input, output, options)? };
+
+		// Out of the global state, as moq_encode_video opens its encoder.
+		let (encode, requested) = {
+			let mut state = State::lock();
+			let encode = encode.resolve(&mut state)?;
+			(encode, state.publish.track_request_take(request)?)
+		};
+		let Encode {
+			format,
+			size,
+			options,
+			reserved,
+			..
+		} = encode;
+		let crate::publish::Requested {
+			request,
+			catalog,
+			children,
+		} = requested;
+		let encoder = block_on(moq_video::encode::Producer::requested(request, catalog, options))?;
+		State::lock().video.insert(&children, encoder, format, size, reserved)
+	})
+}
+
+/// A video encode's configuration, parsed from its C structs.
+struct Encode {
+	format: moq_video_pixel_format,
+	size: moq_video::Size,
+	options: moq_video::encode::Options,
+	/// Whether it reserves against a bandwidth allocator.
+	reserved: bool,
+	bandwidth: Option<Id>,
+	lower: Option<Id>,
+}
+
+impl Encode {
+	/// # Safety
+	/// - As [moq_encode_video], for `input`, `output`, and `options`.
+	unsafe fn parse(
+		input: *const moq_video_encoder_input,
+		output: *const moq_video_encoder_output,
+		options: *const moq_video_encode_options,
+	) -> Result<Self, Error> {
 		let raw_input = unsafe { input.as_ref() }.ok_or(Error::InvalidPointer)?;
 		let raw_output = unsafe { output.as_ref() }.ok_or(Error::InvalidPointer)?;
 		let options = unsafe { options.as_ref() }.copied().unwrap_or_default();
@@ -711,27 +789,26 @@ pub unsafe extern "C" fn moq_encode_video(
 		}
 
 		let (format, config) = unsafe { encoder_config(raw_input, raw_output)? };
-		let size = config.size();
-		let mut options = moq_video::encode::Options::new(config);
+		Ok(Self {
+			format,
+			size: config.size(),
+			options: moq_video::encode::Options::new(config),
+			reserved: bandwidth.is_some(),
+			bandwidth,
+			lower,
+		})
+	}
 
-		// Everything the producer needs from the global state, taken out of it: bringing up a
-		// hardware encoder is slow enough that every other call would wait behind it.
-		let (producer, catalog, children) = {
-			let mut state = State::lock();
-			if let Some(bandwidth) = bandwidth {
-				options.bandwidth = state.bandwidth.allocator(bandwidth)?;
-			}
-			if let Some(lower) = lower {
-				options.lower = Some(state.video.rung(lower)?);
-			}
-			let target = state.publish.target(broadcast)?;
-			(target.producer.clone(), target.catalog.clone(), target.children.clone())
-		};
-		let encoder = block_on(moq_video::encode::Producer::new(&producer, catalog, options))?;
-		State::lock()
-			.video
-			.insert(&children, encoder, format, size, bandwidth.is_some())
-	})
+	/// Look up the allocator and lower rendition it names.
+	fn resolve(mut self, state: &mut State) -> Result<Self, Error> {
+		if let Some(bandwidth) = self.bandwidth {
+			self.options.bandwidth = state.bandwidth.allocator(bandwidth)?;
+		}
+		if let Some(lower) = self.lower {
+			self.options.lower = Some(state.video.rung(lower)?);
+		}
+		Ok(self)
+	}
 }
 
 /// This encoder's bandwidth reservation, or 0 if it was published without one.
@@ -883,36 +960,22 @@ pub extern "C" fn moq_encode_video_finish(producer: u32) -> i32 {
 	})
 }
 
-/// End a video track with an application error code, but only while nobody wants it.
+/// Release a video producer without draining or finishing it, along with its encoder and
+/// bandwidth claim, dropping the frames the codec still holds; see
+/// [`crate::moq_publish_track_free`] for how its track ends.
 ///
-/// This is how an on-demand publisher ends the track once its [`moq_encode_video_demand`]
-/// watcher reports `MOQ_DEMAND_UNWANTED`: releasing it instead fails a reader that joined in
-/// between. Returns 1 once the track is closed, which releases the handle, the encoder, and its
-/// bandwidth claim like [moq_encode_video_finish] but drops the frames the codec still holds, and
-/// `0` when a reader wants it again, which leaves the handle serving: wait for
-/// `MOQ_DEMAND_UNWANTED` from a new watcher, since one that already reported it misses a reader
-/// that came and went. A negative code is a failure.
+/// Returns zero, or a negative code if the handle is unknown.
 #[unsafe(no_mangle)]
-pub extern "C" fn moq_encode_video_abort_unwanted(producer: u32, error_code: u16) -> i32 {
+pub extern "C" fn moq_encode_video_free(producer: u32) -> i32 {
 	ffi::enter(move || {
 		let id = ffi::parse_id(producer)?;
 		let shared = State::lock().video.producer(id)?;
-		let closed = {
-			let mut guard = shared.lock();
-			let encoder = guard.take().ok_or(Error::MediaNotFound)?;
-			match encoder.abort_unwanted(id, moq_net::Error::App(error_code)) {
-				Ok(()) => true,
-				Err(encoder) => {
-					*guard = Some(encoder);
-					false
-				}
-			}
-		};
-		if closed {
-			// A racing close may have released the id already.
-			let _ = State::lock().video.remove(id);
-		}
-		Ok(i32::from(closed))
+		let released = shared.lock().take().ok_or(Error::MediaNotFound)?;
+		released.children.forget(crate::publish::Child::Video(id));
+		// A racing close may have released the id already.
+		let _ = State::lock().video.remove(id);
+		drop(released);
+		Ok(())
 	})
 }
 
@@ -984,7 +1047,7 @@ pub unsafe extern "C" fn moq_decode_video(
 		// Only VideoToolbox decodes into a `CVPixelBuffer`: a software fallback would hand out
 		// CPU pixels with neither `data` nor `surface` to read them by, so fail instead.
 		if raw.surface {
-			options.decoder.kind = moq_video::decode::Kind::Named("videotoolbox".into());
+			options.decoder.backend = moq_video::decode::Backend::Named("videotoolbox".into());
 		}
 		// A backend with a hardware scaler (NVDEC) honors this for free; the
 		// delivery loop still enforces it, since other backends ignore it.

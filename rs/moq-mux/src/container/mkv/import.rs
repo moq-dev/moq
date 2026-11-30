@@ -57,7 +57,8 @@ const AV1_SEQUENCE_HEADER_MAX_LEN: u64 = (3139 + 1u64).div_ceil(8);
 /// - FLAC (`A_FLAC`)
 /// - MP3 (`A_MPEG/L3`)
 ///
-/// Laced blocks require a positive TrackEntry DefaultDuration to timestamp each frame.
+/// Laced blocks space their frames by a BlockDuration that precedes the Block in its BlockGroup,
+/// else by the track's positive DefaultDuration; a block with neither fails the import.
 ///
 /// Unsupported track roles are skipped; malformed tracks and unsupported codecs fail the import.
 ///
@@ -113,12 +114,15 @@ pub struct Import<E: crate::catalog::hang::CatalogExt = ()> {
 	numbers: HashSet<u64>,
 	/// Whether a ReferenceBlock preceded the current BlockGroup's Block.
 	referenced: bool,
+	/// The current BlockGroup's BlockDuration, in Matroska ticks, once read.
+	block_duration: Option<u64>,
+	/// An audio Block whose group may close once its BlockGroup ends, since a BlockDuration can
+	/// follow it.
+	ended: Option<Ended>,
 	/// The SimpleBlock or Block streaming in.
 	block: Option<Block>,
 	/// The hvcC CodecPrivate streaming in.
 	hvcc: Option<HvccFilter>,
-	/// A seek waiting for the streaming block to end, since its later frames continue its group.
-	seek: Option<u64>,
 	/// Whether input is still accepted. A refused chunk was never read to its end, so later input
 	/// cannot continue it.
 	input: crate::container::Input,
@@ -159,6 +163,8 @@ struct MkvTrack {
 	/// bytes say whether the parameter sets also ride in band. The rendition withholds the catalog
 	/// meanwhile.
 	record: Option<Record>,
+	/// Where an audio track's open group closes.
+	join: crate::container::Join,
 }
 
 struct Record {
@@ -168,21 +174,22 @@ struct Record {
 }
 
 enum Media {
-	Video(crate::container::Producer<crate::catalog::hang::Container, VideoConfig>),
-	Audio(crate::container::Producer<crate::catalog::hang::Container, AudioConfig>),
+	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
+	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
 }
 
 impl Media {
-	fn open(
-		&mut self,
-		timestamp: Timestamp,
-		keyframe: bool,
-		duration: Option<Timestamp>,
-		size: usize,
-	) -> crate::Result<Streamed> {
+	fn open(&mut self, frame: crate::container::Frame, size: usize) -> crate::Result<Streamed> {
 		match self {
-			Self::Video(track) => track.open(timestamp, keyframe, duration, size),
-			Self::Audio(track) => track.open(timestamp, keyframe, duration, size),
+			Self::Video(track) => track.open(frame, size),
+			Self::Audio(track) => track.open(frame, size),
+		}
+	}
+
+	fn needs_keyframe(&self) -> bool {
+		match self {
+			Self::Video(track) => track.needs_keyframe(),
+			Self::Audio(track) => track.needs_keyframe(),
 		}
 	}
 
@@ -197,13 +204,6 @@ impl Media {
 		match self {
 			Self::Video(track) => track.cut(timestamp),
 			Self::Audio(track) => track.cut(timestamp),
-		}
-	}
-
-	fn seek(&mut self, start: u64) -> crate::Result<()> {
-		match self {
-			Self::Video(track) => track.seek(start),
-			Self::Audio(track) => track.seek(start),
 		}
 	}
 
@@ -274,6 +274,16 @@ enum BlockState {
 	Skip,
 }
 
+/// Where an audio block's frames start, waiting to learn where they end.
+#[derive(Clone, Copy)]
+struct Ended {
+	track: u64,
+	/// The first frame's presentation time, in nanoseconds.
+	pts_ns: u64,
+	/// For a laced block, nanoseconds from its first frame to where its last ends.
+	laced: Option<u64>,
+}
+
 /// What a block header says.
 #[derive(Clone, Copy)]
 struct Fixed {
@@ -328,21 +338,31 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			broadcast,
 			catalog: reserved.producer(),
 			container,
-			timebase: reserved.timebase(),
+			timebase: reserved.producer().timebase(),
 			initial_reservation: Some(reserved),
 			reader: ebml::Reader::new(),
 			fields: Vec::new(),
 			numbers: HashSet::new(),
 			referenced: false,
+			block_duration: None,
+			ended: None,
 			block: None,
 			hvcc: None,
-			seek: None,
 			input: crate::container::Input::Open,
 			tracks_seen: false,
 			timestamp_scale_ns: DEFAULT_TIMESTAMP_SCALE_NS,
 			cluster_timestamp: 0,
 			tracks: HashMap::default(),
 		}
+	}
+
+	/// Shift this input's timestamps through `timebase`, a timestamp base of the catalog `reserved`
+	/// belongs to, instead of a fresh one: importers of one source share its offset.
+	///
+	/// Set it before the first [`decode`](Self::decode), which may anchor the timebase.
+	pub fn with_timebase(mut self, timebase: crate::catalog::Timebase<E>) -> Self {
+		self.timebase = timebase;
+		self
 	}
 
 	/// Select the container this importer wraps decoded media renditions in.
@@ -436,6 +456,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			(Some(CLUSTER), SIMPLE_BLOCK) => Action::Stream,
 			(Some(CLUSTER), BLOCK_GROUP) => Action::Descend,
 			(Some(BLOCK_GROUP), BLOCK) => Action::Stream,
+			(Some(BLOCK_GROUP), BLOCK_DURATION) => Action::Read,
 			_ => Action::Skip,
 		};
 		// A number is at most 8 bytes, so a larger one is refused before its bytes are held.
@@ -530,7 +551,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		}
 		match header.id {
 			id::CLUSTER => self.cluster_timestamp = 0,
-			id::BLOCK_GROUP => self.referenced = false,
+			id::BLOCK_GROUP => {
+				self.referenced = false;
+				self.block_duration = None;
+			}
 			_ => {}
 		}
 		Ok(())
@@ -543,6 +567,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			MatroskaSpec::TimestampScale(scale) => self.timestamp_scale_ns = scale,
 			// Within a Cluster, this is the cluster timestamp (in Matroska ticks).
 			MatroskaSpec::Timestamp(timestamp) => self.cluster_timestamp = timestamp,
+			MatroskaSpec::BlockDuration(duration) => self.block_duration = Some(duration),
 			value => set(
 				self.fields.last_mut().expect("a read field has a collecting parent"),
 				value,
@@ -583,6 +608,10 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				}
 			}
 			id::SIMPLE_BLOCK | id::BLOCK => self.block_end()?,
+			id::BLOCK_GROUP => {
+				self.settle()?;
+				self.block_duration = None;
+			}
 			id::CODEC_PRIVATE => {
 				let hvcc = self.hvcc.take().expect("only a filtered CodecPrivate is streamed");
 				set(
@@ -661,7 +690,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 		// Build the media producer before publishing the rendition. It is fallible (its
 		// timeline track can collide), and a rendition published for a track we then fail
 		// to produce would be advertised to consumers but never served.
-		let wire = crate::catalog::hang::Container::new(
+		let wire = crate::catalog::hang::Wire::new(
 			&self.container,
 			match kind {
 				TrackKind::Video => crate::container::Kind::Video,
@@ -694,6 +723,7 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 				kind,
 				track: media,
 				record,
+				join: crate::container::Join::default(),
 			},
 		);
 
@@ -806,9 +836,29 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			.checked_mul(self.timestamp_scale_ns)
 			.ok_or(Error::TimestampOverflow)?;
 
-		let duration = match laced {
-			true => Some(track.default_duration.ok_or(Error::LacingDuration)?),
-			false => None,
+		// A BlockDuration that precedes the Block spans all of its frames.
+		let block_duration = match (grouped, self.block_duration) {
+			(Some(_), Some(ticks)) => Some(
+				ticks
+					.checked_mul(self.timestamp_scale_ns)
+					.ok_or(Error::TimestampOverflow)?,
+			),
+			_ => None,
+		};
+		// Laced frames split it evenly, else each lasts the track's default. An audio packet lasts it,
+		// else the track's default, which bounds its group's measured end; video's follows its cadence.
+		let duration = match (laced, track.kind) {
+			(true, _) => Some(
+				block_duration
+					.map(|ns| std::time::Duration::from_nanos(ns / sizes.len() as u64))
+					.or(track.default_duration)
+					.filter(|step| !step.is_zero())
+					.ok_or(Error::LacingDuration)?,
+			),
+			(false, TrackKind::Audio) => block_duration
+				.map(std::time::Duration::from_nanos)
+				.or(track.default_duration),
+			(false, TrackKind::Video) => None,
 		};
 		// Validate the last timestamp before publishing any part of this block.
 		let step = duration.map(|duration| duration.as_nanos()).unwrap_or_default();
@@ -854,12 +904,28 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 					let timestamp = self.timebase.shift(Timestamp::from_nanos(pts_ns)?)?;
 					self.initial_reservation = None;
 					let keyframe = match frames.kind {
-						TrackKind::Audio => frames.index == 0,
+						// Any audio frame can open a group; the join decides where one closes.
+						TrackKind::Audio => {
+							let opens = track.track.needs_keyframe();
+							if opens {
+								track.join.reset();
+							}
+							opens
+						}
 						TrackKind::Video => frames.keyframe,
 					};
 					let size = usize::try_from(size).map_err(|_| moq_net::Error::FrameTooLarge)?;
 					frames.index += 1;
-					let frame = track.track.open(timestamp, keyframe, frames.duration, size)?;
+					let frame = track.track.open(
+						crate::container::Frame {
+							timestamp,
+							decode: None,
+							duration: frames.duration,
+							payload: bytes::Bytes::new(),
+							keyframe,
+						},
+						size,
+					)?;
 					if keyframe && let Some(record) = &mut track.record {
 						// A keyframe a failed block cut short starts over.
 						record.keyframe = Some(crate::codec::video::InBand::new(&record.config)?);
@@ -912,33 +978,48 @@ impl<E: crate::catalog::hang::CatalogExt> Import<E> {
 			BlockState::Frames(frames) => {
 				// The frame sizes add up to the body, so every frame was written as its bytes arrived.
 				debug_assert!(frames.open.is_none() && frames.index == frames.sizes.len());
-				if frames.kind == TrackKind::Audio
-					&& let Some(track) = self.tracks.get_mut(&frames.track)
-				{
-					track.track.cut(None)?;
+				if frames.kind == TrackKind::Audio {
+					self.ended = Some(Ended {
+						track: frames.track,
+						pts_ns: frames.pts_ns,
+						laced: (frames.sizes.len() > 1).then(|| frames.step.saturating_mul(frames.sizes.len() as u64)),
+					});
 				}
 			}
 			BlockState::Skip => {}
 		}
-		if let Some(start) = self.seek.take() {
-			self.seek(start)?;
+		// A Block's BlockGroup may still hold its BlockDuration.
+		if block.grouped.is_none() {
+			self.settle()?;
 		}
 		Ok(())
 	}
 
-	/// Close the current group on every track and open the next one at `start`.
-	///
-	/// Broadcast-wide: every track inside this MKV import advances together; per-track
-	/// control is intentionally not exposed. While a block streams in, the seek waits for it to end,
-	/// since its later frames continue its group.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.input.check()?;
-		if self.block.is_some() {
-			self.seek = Some(start);
-			return Ok(());
-		}
-		for track in self.tracks.values_mut() {
-			track.track.seek(start)?;
+	/// The last block's duration is known: close its audio group if it fills a join.
+	fn settle(&mut self) -> Result<()> {
+		if let Some(ended) = self.ended.take()
+			&& let Some(track) = self.tracks.get_mut(&ended.track)
+		{
+			// Laced frames were already stamped by their spacing, so a BlockDuration after them can't
+			// end the block below its last; an unlaced packet lasts its BlockDuration, else the default.
+			let duration = match (ended.laced, self.block_duration) {
+				(Some(laced), _) => Some(laced),
+				(None, Some(ticks)) => Some(
+					ticks
+						.checked_mul(self.timestamp_scale_ns)
+						.ok_or(Error::TimestampOverflow)?,
+				),
+				(None, None) => track.default_duration.map(|duration| duration.as_nanos() as u64),
+			};
+			// An audio group closes at the end of the block that brings it to a join, so a block's
+			// frames stay in one group and the relay sees it finish without waiting for the next.
+			let start = Timestamp::from_nanos(ended.pts_ns)?;
+			let end = Timestamp::from_nanos(ended.pts_ns.saturating_add(duration.unwrap_or_default()))?;
+			if let Some(end) = track.join.fill(start, end) {
+				// The frames were shifted onto the catalog clock, so their end is too.
+				let end = duration.map(|_| self.timebase.shift(end)).transpose()?;
+				track.track.cut(end)?;
+			}
 		}
 		Ok(())
 	}
@@ -2208,7 +2289,8 @@ mod tests {
 
 		let data = include_bytes!("test_data/opus.webm");
 		// The last packet is followed by 10 bytes of BlockGroup metadata: cut inside its payload,
-		// or inside the metadata after all six packets were accepted.
+		// which fails the group it opened after five 20 ms packets filled the first, or inside the
+		// metadata after all six were accepted.
 		for (missing, expected) in [(11, 5), (1, 6)] {
 			let data = &data[..data.len() - missing];
 			for chunk in [1, 7, 64, data.len()] {
@@ -2231,7 +2313,7 @@ mod tests {
 				)]);
 				let track = consumer.track(name).unwrap().subscribe(subscription).await.unwrap();
 				let mut reader =
-					crate::container::Consumer::new(track, crate::catalog::hang::Container::try_from(config).unwrap());
+					crate::container::Consumer::new(track, crate::catalog::hang::Wire::try_from(config).unwrap());
 				let mut frames = 0;
 				while reader
 					.read_frame()

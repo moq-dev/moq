@@ -103,8 +103,8 @@ public final class DatagramRequests: AsyncSequence, Sendable {
 
     init(_ ffi: MoqDatagramRequests) { self.ffi = ffi }
 
-    /// Wait for the next datagram track requested by a consumer.
-    public func requested() async throws -> DatagramRequest { DatagramRequest(try await ffi.requested()) }
+    /// Wait for the next datagram track requested by a consumer, or nil once the broadcast closes.
+    public func requested() async throws -> DatagramRequest? { try await ffi.requested().map { DatagramRequest($0) } }
 
     /// Cancel the handler and reject requests it has not handed out.
     public func cancel() { ffi.cancel() }
@@ -112,7 +112,7 @@ public final class DatagramRequests: AsyncSequence, Sendable {
     /// Iterate datagram requests, cancelling native waits when iteration ends.
     public func makeAsyncIterator() -> AsyncIterator {
         moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
-            DatagramRequest(try await ffi.requested())
+            try await ffi.requested().map { DatagramRequest($0) }
         }.makeAsyncIterator()
     }
 }

@@ -173,7 +173,7 @@ pub async fn accept(server: &Server, request: Request<'_>) -> Result<Response> {
 	// fulfil; set the mux's known ICE credentials on the same config.
 	let mux = server.mux();
 	let (creds, inbound, registration) = mux.register();
-	let mut rtc = session::rtc_config_with_codecs(&codecs)?
+	let mut rtc = session::rtc_config_with_codecs(&codecs)
 		.set_local_ice_credentials(creds)
 		.build(kio::clock::now().into_std());
 	for addr in mux.candidates() {
@@ -287,7 +287,7 @@ mod tests {
 			.with_subscriber(sub_origin.clone())
 			.with_reconnect(false);
 		let url: url::Url = format!("tcp://{addr}/").parse().expect("url");
-		let connection = kio::clock::timeout(TIMEOUT, client.connect(url).established())
+		let connection = kio::clock::timeout(TIMEOUT, client.connect(url))
 			.await
 			.expect("connect timed out")
 			.expect("connect");

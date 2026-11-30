@@ -1,6 +1,9 @@
 // Main PRs land through GitHub's merge queue (queue.yml); release PRs retain their own checks.
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const workflow = async (name: string) => Bun.YAML.parse(await Bun.file(`.github/workflows/${name}.yml`).text());
 const check = await workflow("check");
@@ -78,38 +81,109 @@ assert.equal(
 	"no workflow may land around the merge queue",
 );
 
-// Queue is the one merge group build: main's ruleset requires its context, so
-// it reports (skipped) on main PRs and runs only in the merge queue, on the
-// host's runner, read-only and without secrets.
+// Queue is the one merge group build: main's ruleset requires the `Merge queue / CI`
+// context, which queue-pr.yml reports (skipped) on main PRs and the build below
+// reports from the merge queue, on the host's runner, without secrets.
 const queue = await workflow("queue");
+// Inside the call, github.workflow is this name, which rust-cache's self-hosted guard requires.
+assert.equal(queue.name, "Queue");
+assert.deepEqual(Object.keys(queue.on), ["merge_group"], "a skipped job here would report on PRs and groups alike");
 assert.deepEqual(queue.on.merge_group, { types: ["checks_requested"] });
-// A dispatch only reports the skipped context on a PR head, with nothing but `checks: write`.
-assert.ok(queue.on.workflow_dispatch.inputs.sha.required);
-assert.equal(queue.jobs.report.if, "github.event_name == 'workflow_dispatch'");
-assert.deepEqual(queue.jobs.report.permissions, { checks: "write" });
-assert.equal(
-	queue.concurrency.group,
-	// biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-	"queue-${{ github.ref }}-${{ inputs.sha }}",
-	"dispatches for different heads must not cancel each other",
-);
-assert.equal(queue.jobs.report.steps.length, 1, "the report job checks nothing out and runs no code from a PR");
-assert.deepEqual(queue.on.pull_request.branches, ["main"]);
-assert.ok(queue.on.pull_request.types.includes("edited"), "retargeting to main must report the context");
-assert.equal(queue.on.pull_request.paths, undefined, "the required context must always report");
+assert.equal(queue.concurrency, undefined, "a cancelled group would report Merge queue / CI cancelled");
 assert.deepEqual(queue.permissions, { contents: "read" });
-assert.equal(queue.jobs.queue.name, "Queue");
-assert.equal(queue.jobs.queue.if, "github.event_name == 'merge_group'");
-assert.deepEqual(queue.jobs.queue["runs-on"], ["self-hosted", "moq-queue"]);
-assert.equal(queue.jobs.queue.permissions, undefined, "the job keeps the workflow's read-only token");
+assert.deepEqual(Object.keys(queue.jobs), ["build"]);
+assert.equal(queue.jobs.build.name, "Merge queue");
+assert.equal(
+	queue.jobs.build.uses,
+	"moq-dev/moq/.github/workflows/queue-build.yml@main",
+	"the runner group admits only main's queue-build.yml",
+);
+assert.equal(queue.jobs.build.permissions, undefined, "the call inherits the read-only workflow token");
+assert.equal(queue.jobs.build.secrets, undefined, "the merge queue build gets no secrets");
 assert.ok(!JSON.stringify(queue).includes("secrets."), "the merge queue build gets no secrets");
-const checkout = queue.jobs.queue.steps.find((step: { uses?: string }) => step.uses?.startsWith("actions/checkout@"));
-assert.equal(checkout.with["persist-credentials"], false);
+
+// queue-pr.yml reports `Merge queue / CI` skipped on main PRs, and on a dispatched
+// open main PR head, with nothing but `checks: write` and `pull-requests: read`.
+const queuePr = await workflow("queue-pr");
+assert.deepEqual(Object.keys(queuePr.on).sort(), ["pull_request", "workflow_dispatch"]);
+assert.deepEqual(queuePr.on.pull_request.branches, ["main"]);
+assert.ok(queuePr.on.pull_request.types.includes("edited"), "retargeting to main must report the context");
+assert.equal(queuePr.on.pull_request.paths, undefined, "the required context must always report");
+assert.ok(queuePr.on.workflow_dispatch.inputs.sha.required);
+assert.equal(queuePr.concurrency, undefined, "a cancelled pull request run would fail the required context");
+assert.deepEqual(queuePr.permissions, { contents: "read" });
+// A job's context is its name; queue.yml's call reports the build as `<caller> / <job>`.
+const build = await workflow("queue-build");
+const context = `${queue.jobs.build.name} / ${build.jobs.build.name}`;
+assert.deepEqual(Object.keys(queuePr.jobs), ["merge-queue"]);
+const reportJob = queuePr.jobs["merge-queue"];
+assert.equal(reportJob.name, context);
+assert.equal(reportJob.if, "github.event_name == 'workflow_dispatch'", "it must skip on a pull request");
+assert.deepEqual(reportJob.permissions, { checks: "write", "pull-requests": "read" });
+assert.equal(reportJob.steps.length, 1, "the report checks nothing out and runs no code from a PR");
+assert.equal(reportJob.steps[0].env.CONTEXT, context);
+// A dispatch posts its context only on an open main PR's head, never on a merge group's commit.
+const dispatchStub = mkdtempSync(join(tmpdir(), "moq-queue-dispatch-"));
+try {
+	const head = "a".repeat(40);
+	const pulls = join(dispatchStub, "pulls.json");
+	writeFileSync(pulls, JSON.stringify([{ number: 1, head: { sha: head } }]));
+	// The stub answers the open-PR listing from the fixture through the step's own filter.
+	writeFileSync(
+		join(dispatchStub, "gh"),
+		'#!/usr/bin/env bash\nprintf "%s\\n" "$@" >> "$GH_ARGS"\n[[ "$*" == *"/pulls?state=open&base=main&"* ]] || exit 0\nwhile [[ "$1" != --jq ]]; do shift; done\njq -r "$2" "$GH_PULLS"\n',
+		{ mode: 0o755 },
+	);
+	for (const [sha, posts] of [
+		[head, true],
+		["b".repeat(40), false],
+	] as const) {
+		const args = join(dispatchStub, "args");
+		rmSync(args, { force: true });
+		const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", reportJob.steps[0].run], {
+			env: {
+				PATH: `${dispatchStub}:${process.env.PATH}`,
+				GH_ARGS: args,
+				GH_PULLS: pulls,
+				REPO: "o/r",
+				SHA: sha,
+				CONTEXT: context,
+			},
+		});
+		assert.equal(run.exitCode === 0, posts, `at ${sha} exit`);
+		const posted = readFileSync(args, "utf8").split("\n");
+		assert.equal(posted.includes("repos/o/r/check-runs"), posts, `at ${sha} posts`);
+		if (posts) {
+			for (const arg of [`name=${context}`, `head_sha=${sha}`, "conclusion=skipped"])
+				assert.ok(posted.includes(arg), `posts ${arg}`);
+		}
+	}
+} finally {
+	rmSync(dispatchStub, { recursive: true, force: true });
+}
+
+// queue-build.yml is the build queue.yml calls at main, which the moq-queue
+// runner group admits beside Nightly. Only that call runs it, and it builds
+// only in the merge queue, on the host's runner, read-only and without secrets.
+assert.deepEqual(Object.keys(build.on), ["workflow_call"]);
+assert.deepEqual(build.permissions, { contents: "read" });
+assert.deepEqual(Object.keys(build.jobs), ["build"]);
+assert.equal(build.jobs.build.name, "CI");
+assert.equal(build.jobs.build.if, "github.event_name == 'merge_group'");
+assert.deepEqual(build.jobs.build["runs-on"], ["self-hosted", "moq-queue"]);
+assert.equal(build.jobs.build.permissions, undefined, "the build keeps the workflow's read-only token");
+assert.ok(build.jobs.build["timeout-minutes"] < 90, "a hung build must report before the queue's 90-minute timeout");
+assert.ok(!JSON.stringify(build).includes("secrets."), "the merge queue build gets no secrets");
+const buildCheckout = build.jobs.build.steps.find((step: { uses?: string }) =>
+	step.uses?.startsWith("actions/checkout@"),
+);
+assert.equal(buildCheckout.with["persist-credentials"], false);
 // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression is literal YAML.
-assert.equal(queue.jobs.queue.env.BASE, "${{ github.event.merge_group.base_sha }}");
+assert.equal(build.jobs.build.env.BASE, "${{ github.event.merge_group.base_sha }}");
+// A failed or cancelled build fails `Merge queue / CI` itself, so the group drops at once.
 // A cancel or timeout signals only the step's process; exec makes that just, so
 // the dispatcher hears it and prints what a hung lane waits on.
-const gates = [queue.jobs.queue.steps, check.jobs.check.steps, nightly.jobs.gate.steps]
+const gates = [build.jobs.build.steps, check.jobs.check.steps, nightly.jobs.gate.steps]
 	.flat()
 	.filter((step: { run?: string }) => /\bjust (ci|gate)\b(?!-)/.test(step.run ?? ""));
 assert.equal(gates.length, 3);
@@ -120,7 +194,7 @@ for (const step of gates) assert.match(step.run, /^exec nix develop --command ju
 const files = (await readdir(".github/workflows")).filter((file) => file.endsWith(".yml"));
 for (const file of files) {
 	const name = file.replace(/\.yml$/, "");
-	if (name === "check" || name === "release-gate" || name === "queue") continue;
+	if (["check", "release-gate", "queue", "queue-pr"].includes(name)) continue;
 	const config = await workflow(name);
 	assert.equal(config.on.merge_group, undefined, `${file} must not run in the merge queue`);
 	assert.equal(config.on.pull_request, undefined, `${file} must run on release PRs through release-gate.yml`);
@@ -264,7 +338,8 @@ for (const name of ["x11", "android", "cpp", "audio-quality", "oss-scanner", "ru
 		`nightly must call ${name}.yml`,
 	);
 }
-for (const job of ["release-swift-lib", "release-shared-ffi", "release-dart", "release-js", "release-kt-lib"]) {
+// The Kotlin wrapper stages inside release-shared-ffi's Kotlin package job.
+for (const job of ["release-swift-lib", "release-shared-ffi", "release-dart", "release-js"]) {
 	assert.ok(nightly.jobs[job], `nightly must dry-run ${job}`);
 }
 

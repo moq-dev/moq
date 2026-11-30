@@ -3,7 +3,7 @@ The `/rs` Cargo workspace. Generic Rust rules live in `quest context rust`.
 # Crates
 
 - A crate does one thing: component crates are `moq-<component>` (`hang` is the exception); binaries never carry a `-cli` suffix.
-- `moq-quic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
+- `kuic` (our quinn fork) is the only QUIC stack we develop (also powers qmux and WebTransport). Don't add or deepen deps on `web-transport`, `noq`, or `quinn`.
 - `moq-cli` builds the `moq` binary and owns the CLI surface for gateway crates.
 - `moq-tokio` and `moq-uring` hold runtime plumbing only (dialing, reconnect loops); shared logic belongs in `moq-net`.
 

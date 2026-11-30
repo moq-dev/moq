@@ -18,10 +18,10 @@
 //!
 //! A [`Producer`] publishes one broadcast per node at `<prefix>/node/<node>`
 //! (default prefix `.stats`); parse announce paths back with
-//! [`parse_node_path`]. Each announcement carries a fresh [`Instance`](moq_net::Instance) on its
+//! [`parse_node_path`]. Each announcement carries a fresh [`Identity`](moq_net::Identity) on its
 //! route, so a restarted node is a new broadcast at the same path; a reader
-//! tells them apart by the announced route's instance. The broadcast carries a
-//! `totals.json` track of each [`Tier`](moq_net::stats::Tier)'s [`Totals`] for the instance, and a
+//! tells them apart by the announced route's identity. The broadcast carries a
+//! `totals.json` track of each [`Tier`](moq_net::stats::Tier)'s [`Totals`] for the identity, and a
 //! reader may request any stats label's `<label>/presence.json` track and any
 //! broadcast prefix's `<path>/prefix.json` track of [`Prefix`] counters. Each
 //! is a compressed [`moq_json::snapshot`] track; compute names with
@@ -178,8 +178,8 @@ const BUCKET_PREFIX: &str = "bucket.";
 const BUCKET_SUFFIX: &str = ".json";
 
 /// The totals track name: `totals.json`.
-pub fn totals_track() -> String {
-	TOTALS.to_string()
+pub const fn totals_track() -> &'static str {
+	TOTALS
 }
 
 /// The presence track name for a stats label: `<label>/presence.json`, or
@@ -332,6 +332,18 @@ pub enum Error {
 	/// An error decoding or encoding a stats frame.
 	#[error(transparent)]
 	Json(#[from] moq_json::Error),
+
+	/// A [`Producer`] was configured with a zero publish interval.
+	#[error("publish interval must be non-zero")]
+	ZeroInterval,
+
+	/// A [`Producer`]'s prefix is not a valid broadcast path, such as one too long.
+	#[error("invalid stats prefix: {0}")]
+	InvalidPrefix(moq_net::path::Error),
+
+	/// An [`aggregate::Consumer`] was configured with a zero grace.
+	#[error("aggregate grace must be non-zero")]
+	ZeroGrace,
 }
 
 /// A [`Result`](std::result::Result) using this crate's [`Error`].

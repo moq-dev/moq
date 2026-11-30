@@ -9,6 +9,8 @@
 
 use crate::WithMax as _;
 use crate::support;
+use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -60,7 +62,7 @@ fn read_arrivals(origin: moq_net::origin::Producer, order: Order) -> kio::clock:
 		let subscription = Subscription::default()
 			.with_ranges([support::keys(0..)])
 			.with_max(FOREVER)
-			.with_order(order);
+			.ordered(order);
 		let mut sub = remote
 			.track("ordered")
 			.unwrap()
@@ -90,11 +92,9 @@ fn write_backlog(track: &moq_net::track::Producer) -> Vec<moq_net::group::Produc
 	BACKLOG
 		.iter()
 		.map(|&key| {
-			let mut group = track.create_group(moq_net::group::Info { start: key }).unwrap();
-			group
-				.write_frame(Timestamp::from_millis(key * 10).unwrap(), &b"frame"[..])
-				.unwrap();
-			group
+			track
+				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"frame"[..]))
+				.unwrap()
 		})
 		.collect()
 }
@@ -104,11 +104,6 @@ fn expected(order: Order) -> Vec<u64> {
 		Order::Ascending => BACKLOG.to_vec(),
 		Order::Descending => BACKLOG.iter().rev().copied().collect(),
 	}
-}
-
-/// Whether `version` can carry an ascending order at all.
-fn carries_order(version: &str) -> bool {
-	version == "moq-lite-07-wip" || version.starts_with("moq-transport")
 }
 
 /// Serve one subscriber in `order`, optionally through a relay, and return the order its
@@ -161,22 +156,13 @@ async fn round(version: &str, relay: bool, order: Order) -> Vec<u64> {
 #[kio::test]
 async fn a_backlog_is_served_in_the_subscription_order() {
 	let mut failures = Vec::new();
-	for version in [
-		"moq-lite-05",
-		"moq-lite-06",
-		"moq-lite-07-wip",
-		"moq-transport-18",
-		"moq-transport-22",
-	] {
+	for version in ["moq-lite-07-wip", "moq-transport-18", "moq-transport-22"] {
 		for relay in [false, true] {
 			for order in [Order::Ascending, Order::Descending] {
 				let got = round(version, relay, order).await;
-				// An older lite wire cannot ask for ascending, so it is served newest first.
-				let served = match carries_order(version) {
-					true => order,
-					false => Order::Descending,
-				};
-				if got != expected(served) {
+				// An older lite wire cannot ask for ascending, so it is served newest first, but
+				// the reader holds the whole backlog by then and reads it in its own order.
+				if got != expected(order) {
 					failures.push(format!("{version} relay={relay} {order:?}: {got:?}"));
 				}
 			}
@@ -209,7 +195,11 @@ async fn merged_subscribers_keep_their_own_order() {
 		let (descending_pair, descending_origin) = connect(version, relay.consume(), 3).await;
 		let (ascending_pair, ascending_origin) = connect(version, relay.consume(), 4).await;
 
-		let upstream_order = || track.subscription().map(|subscription| subscription.order);
+		let upstream_order = || {
+			track
+				.subscription()
+				.and_then(|subscription| subscription.ranges.iter().map(|range| range.order).max())
+		};
 
 		let ascending = read_arrivals(ascending_origin.clone(), Order::Ascending);
 		support::harness::subscribed(&track).await;

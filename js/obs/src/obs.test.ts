@@ -117,8 +117,8 @@ test("puts a MoQ destination in a new profile and reloads it for the layers", as
 	const configured = await client.configure({
 		...MOQ,
 		destination: { ...MOQ.destination, kind: "moq", token: "jwt" } as Config["destination"],
-		video: { size: { width: 1280, height: 720 }, fps: 60, bitrate: 3000 },
-		audio: { bitrate: 128 },
+		video: { size: { width: 1280, height: 720 }, fps: 60, bitrate: 3_000_000 },
+		audio: { bitrate: 128_000 },
 	});
 
 	expect(configured).toEqual({ profile: "MoQ", encoder: "x264", ignored: [] });
@@ -188,8 +188,8 @@ test("runs concurrent configures one after another", async () => {
 	fake.profiles.set("A", new Map());
 	fake.profiles.set("B", new Map());
 	const client = await connect();
-	const a = client.configure({ ...MOQ, profile: "A", video: { bitrate: 1000 } });
-	const b = client.configure({ ...MOQ, profile: "B", video: { bitrate: 2000 } });
+	const a = client.configure({ ...MOQ, profile: "A", video: { bitrate: 1_000_000 } });
+	const b = client.configure({ ...MOQ, profile: "B", video: { bitrate: 2_000_000 } });
 	expect((await a).profile).toBe("A");
 	expect((await b).profile).toBe("B");
 	expect(fake.profiles.get("A")?.get("SimpleOutput.VBitrate")).toBe("1000");
@@ -377,6 +377,10 @@ test("rejects invalid settings before touching OBS", async () => {
 	await expect(client.configure(renditions(11))).rejects.toThrow(RangeError);
 	await expect(client.configure({ ...MOQ, video: { fps: 29.97 } })).rejects.toThrow(RangeError);
 	await expect(client.configure({ ...MOQ, audio: { bitrate: -1 } })).rejects.toThrow(RangeError);
+	// Values below the floors are kbps, which would stream at a thousandth of the rate.
+	await expect(client.configure({ ...MOQ, audio: { bitrate: 128 } })).rejects.toThrow(RangeError);
+	await expect(client.configure({ ...MOQ, audio: { bitrate: 5_999 } })).rejects.toThrow(RangeError);
+	await expect(client.configure({ ...MOQ, video: { bitrate: 6000 } })).rejects.toThrow(RangeError);
 	await expect(client.configure({ ...MOQ, video: { size: { width: 8192, height: 4320 } } })).rejects.toThrow(
 		RangeError,
 	);
@@ -438,10 +442,11 @@ test("polls stats only while live", async () => {
 	await clock.advance(Duration.ZERO);
 	expect(client.stats.peek()).toEqual({
 		bytes: 1000,
-		bitrate: undefined,
 		congestion: 0.25,
 		frames: { total: 30, dropped: 2, skipped: 0 },
 	});
+	// Absent, not `undefined`, so `"bitrate" in stats` narrows it to a number.
+	expect(Object.hasOwn(client.stats.peek() ?? {}, "bitrate")).toBe(false);
 
 	fake.bytes = 2000;
 	fake.skipped = 7;

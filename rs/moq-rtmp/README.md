@@ -27,7 +27,8 @@ policy live in your loop.
 ```rust
 let mut server = moq_rtmp::Server::bind("0.0.0.0:1935".parse()?).await?;
 let consumer = origin.consume(); // players are served out of this
-while let Some(request) = server.accept().await {
+loop {
+    let request = server.accept().await;
     let origin = origin.clone();
     let consumer = consumer.clone();
     // Spawn per connection: `accept` pumps media for the whole connection, so
@@ -54,15 +55,14 @@ while let Some(request) = server.accept().await {
 
 Two ways to serve `rtmps://`:
 
-- **Let the gateway terminate TLS.** Call `Server::with_tls` with a
-  `rustls::ServerConfig`, and the listener serves RTMPS alongside plaintext RTMP
-  on the same port: a client that opens with a TLS ClientHello is
-  TLS-terminated, any other is served as plaintext. Build the config from a
-  `moq_tokio::tls::Listen` instance (RTMPS has no ALPN), or supply any
-  `rustls::ServerConfig`. Call `Server::with_plaintext(false)` to serve RTMPS
-  only: a plaintext client is refused at its first byte, so stream keys never
-  cross the network unencrypted. Refusing plaintext without a TLS config makes
-  `accept` refuse to run.
+- **Let the gateway terminate TLS.** Call `Server::with_tls` with
+  `Tls::Optional` and a `rustls::ServerConfig`, and the listener serves RTMPS
+  alongside plaintext RTMP on the same port: a client that opens with a TLS
+  ClientHello is TLS-terminated, any other is served as plaintext. Build the
+  config from a `moq_tokio::tls::Listen` instance (RTMPS has no ALPN), or supply
+  any `rustls::ServerConfig`. `Tls::Required` serves RTMPS only: a plaintext
+  client is refused at its first byte, so stream keys never cross the network
+  unencrypted.
 
   ```rust
   let mut tls = moq_tokio::tls::Listen::default();
@@ -71,19 +71,18 @@ Two ways to serve `rtmps://`:
 
   let server = moq_rtmp::Server::bind("0.0.0.0:1935".parse()?)
       .await?
-      .with_tls(server_config) // Arc<rustls::ServerConfig>: rtmp:// and rtmps://
-      .with_plaintext(false); // optional: rtmps:// only
+      .with_tls(moq_rtmp::Tls::Required(server_config)); // or Tls::Optional: rtmp:// too
   ```
 
 - **Bring your own transport.** Accept the connection and complete the TLS
   handshake yourself (or use any other `AsyncRead + AsyncWrite` stream: a proxy
-  socket, a test pipe), then hand the established stream to `accept_stream`,
+  socket, a test pipe), then hand the established stream to `Request::handshake`,
   which runs the RTMP handshake and yields the same `Request`:
 
   ```rust
   moq_rtmp::configure_socket(&tcp, peer); // Nagle off, keepalive on
   let tls = acceptor.accept(tcp).await?; // your tokio_rustls TlsAcceptor
-  if let Some(request) = moq_rtmp::accept_stream(tls, peer).await? {
+  if let Some(request) = moq_rtmp::Request::handshake(tls, peer).await? {
       // authorize, then match on Request::Publish / Request::Play and accept it
   }
   ```

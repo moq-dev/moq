@@ -14,12 +14,6 @@ pub(crate) fn duration(duration: std::time::Duration) -> std::time::Duration {
 	duration.min(std::time::Duration::from_nanos(i64::MAX as u64))
 }
 
-/// A gap's length, as [`duration`]. Decoders report gaps only on scaled media, refusing a
-/// scale-less track first, so the zero an unscaled length would take never shows.
-pub(crate) fn gap(length: moq_net::Timestamp) -> std::time::Duration {
-	duration(std::time::Duration::try_from(length).unwrap_or_default())
-}
-
 /// A worker runtime driving I/O, timers, and background work beside host-polled calls.
 static RUNTIME: std::sync::OnceLock<Runtime> = std::sync::OnceLock::new();
 
@@ -963,6 +957,24 @@ impl<T: Send + 'static> Task<T> {
 			.await;
 		// A foreign future may stop polling while holding the state, so cancellation cannot
 		// wait for cleanup. Its next call still reports a completed cleanup panic.
+		self.check()?;
+		result
+	}
+
+	/// Await `future` without the state's lock, with [Self::cancel] able to interrupt it.
+	pub async fn unlocked<R>(&self, future: impl Future<Output = Result<R, MoqError>>) -> Result<R, MoqError> {
+		self.check()?;
+		let mut cancel = self.cancel.subscribe();
+		let result = self
+			.driver
+			.watch(async move {
+				tokio::select! {
+					biased;
+					Ok(_) = cancel.wait_for(Option::is_some) => Err(MoqError::Cancelled),
+					result = future => result,
+				}
+			})
+			.await;
 		self.check()?;
 		result
 	}
