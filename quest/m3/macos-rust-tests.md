@@ -28,6 +28,10 @@ suspect a platform difference in what a group bills to the pool; reproduce
 before choosing. The `ietf22` case may share it: the held reader sees
 a group already evicted.
 
+Decided 2026-11-30 (maintainer, `/quest-run`): ✅ m3 (rejected: keep it in
+m0; drop it). The failures reproduce only on macOS, at `main` too, and Linux
+CI passes them, so they block nothing sooner.
+
 ## Hosts
 
 - macos - the failures reproduce only there

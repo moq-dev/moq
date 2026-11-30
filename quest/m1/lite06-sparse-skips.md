@@ -44,6 +44,13 @@ Recommendation: verify the full 900 s lite-06 steady run (fixing any remaining
 that no group started in, and add lite-06 to the Nightly steady run. Keep any
 version difference inside `moq-net`.
 
+Decided 2026-11-30 (maintainer, `/quest-run`): ✅ keep this quest (rejected:
+drop it). Re-scope it once
+[moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954), which drops
+lite-05/06 timestamps, and
+[lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md) land: either
+may shrink or remove the lite-06 skip and warning work above.
+
 ## Related
 
 - [Relay soak](/quest/m4/relay-soak.md) - reuses the same growth judge for churn
