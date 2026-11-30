@@ -126,7 +126,7 @@ impl MoqDatagramProducer {
 	///
 	/// The same timestamp must always carry the same payload: new content takes a fresh one.
 	/// A scale-less track has no time, so there the timestamp is a bare
-	/// [unscaled](MoqTimestamp::unscaled) key.
+	/// [unscaled](crate::media::MoqTimestamp::unscaled) key.
 	pub fn write(&self, datagram: MoqDatagram) -> Result<(), MoqError> {
 		let _guard = crate::ffi::enter();
 		let datagram = moq_net::datagram::Datagram::new(datagram.timestamp.try_into()?, datagram.payload);
