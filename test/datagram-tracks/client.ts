@@ -32,8 +32,8 @@ const AUDIO = [
 	{ micros: Number.MAX_SAFE_INTEGER, payload: [4, 5] },
 ];
 const EVENTS = [
-	{ key: 0n, payload: [...new TextEncoder().encode("hello")] },
-	{ key: 7n, payload: [] },
+	{ key: 0, payload: [...new TextEncoder().encode("hello")] },
+	{ key: 7, payload: [] },
 ];
 const FRAME = { millis: 5, payload: [9] };
 
@@ -141,7 +141,7 @@ try {
 		for (const [i, want] of EVENTS.entries()) {
 			const got = eventsGot[i];
 			assert.equal(got.timestamp.scale, undefined, "an untimed datagram's timestamp is unscaled");
-			assert.equal(got.timestamp.key, want.key, "an unscaled timestamp is its bare key");
+			assert.equal(got.timestamp.value, want.key, "an unscaled timestamp's value is its bare key");
 			assert.deepEqual([...got.payload], want.payload, "events payload");
 		}
 		const group = await track.recvGroup();

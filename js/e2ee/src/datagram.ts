@@ -77,7 +77,7 @@ export class Producer {
 	async write(timestamp: Time.Timestamp, plaintext: Uint8Array): Promise<void> {
 		if (this.#finished || this.#aborted) throw this.#aborted ?? new Error("datagram track is closed");
 		const at = NetTrack.rescale(this.#info, timestamp);
-		const key = at.key ?? BigInt(at.value);
+		const key = BigInt(at.value);
 		checkGroup(key);
 		if (key < this.#next) throw new Failure("reuse");
 		const iv = this.#key.admitSeal(key, 0, plaintext.byteLength, MAX_DATAGRAM_PAYLOAD);
@@ -151,7 +151,7 @@ export class Consumer {
 		const datagram = await this.#inner.recv();
 		if (!datagram || this.#closed) return;
 		const { timestamp, payload } = datagram;
-		const key = timestamp.key ?? BigInt(timestamp.value);
+		const key = BigInt(timestamp.value);
 		if (this.#window.isDuplicate(key)) return { kind: "duplicate", timestamp: key };
 		let plaintext: Uint8Array;
 		try {

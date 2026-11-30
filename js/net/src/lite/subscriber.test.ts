@@ -3330,12 +3330,12 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p drops received times
 		for (let i = 0; i < 3; i++) {
 			const group = await track.recvGroup();
 			const frame = await group?.readFrame();
-			got.push([group?.start, frame?.payload.length, frame?.timestamp?.key]);
+			got.push([group?.start, frame?.payload.length, frame?.timestamp?.value]);
 		}
 		expect(got).toEqual([
-			[5n, 1, 5n],
-			[4n, 1, 4n],
-			[3n, 1, 3n],
+			[5n, 1, 5],
+			[4n, 1, 4],
+			[3n, 1, 3],
 		]);
 		expect((await track.info()).timescale).toBeNull();
 		expect(track.closed.peek()).toBeUndefined();

@@ -62,10 +62,10 @@ test("a repeated Prior Group ID Gap is a malformed track", () => {
 test("a received object's time is its group's key", () => {
 	expect(objectTime(Timescale.MILLI, 1234n)).toEqual(Timestamp.fromMillis(1234));
 	expect(objectTime(undefined, 1234n)).toEqual(Timestamp.unscaled(1234n));
-	// A key past what a Timestamp holds at a scale refuses the group; unscaled, any key is fine.
+	// A key past what a Timestamp holds refuses the group, scaled or not.
 	const huge = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
 	expect(() => objectTime(Timescale.MILLI, huge)).toThrow(RangeError);
-	expect(objectTime(undefined, huge).key).toBe(huge);
+	expect(() => objectTime(undefined, huge)).toThrow(RangeError);
 });
 
 test("an object's header goes out in one write, ahead of its payload", async () => {

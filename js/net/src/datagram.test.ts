@@ -13,7 +13,7 @@ test("a broadcast keeps same-name datagram and stream tracks independent", async
 	expect(hooks.appendNext(streams).start).toBe(0n);
 	datagrams.write({ timestamp: seq(0n), payload: new Uint8Array([1]) });
 	expect(hooks.appendNext(streams).start).toBe(1n);
-	expect((await reader.recv())?.timestamp.key).toBe(0n);
+	expect((await reader.recv())?.timestamp.value).toBe(0);
 	reader.close();
 	datagrams.finish();
 	streams.finish();
@@ -33,9 +33,9 @@ test("datagram readers start live, clone their cursor, and drain only an existin
 	track.write({ timestamp: seq(1n), payload: new Uint8Array([1]) });
 	track.finish();
 	const cloned = reader.clone();
-	expect((await reader.recv())?.timestamp.key).toBe(1n);
+	expect((await reader.recv())?.timestamp.value).toBe(1);
 	reader.close();
-	expect((await cloned.recv())?.timestamp.key).toBe(1n);
+	expect((await cloned.recv())?.timestamp.value).toBe(1);
 	expect(await reader.recv()).toBeUndefined();
 	expect(await track.consume().recv()).toBeUndefined();
 	reader.close();
@@ -49,11 +49,11 @@ test("a shared datagram buffer bounds both count and bytes for stalled readers",
 		const fast = track.consume();
 		for (let i = 0; i < 70; i++) {
 			track.write({ timestamp: seq(BigInt(i)), payload: new Uint8Array(size) });
-			expect((await fast.recv())?.timestamp.key).toBe(BigInt(i));
+			expect((await fast.recv())?.timestamp.value).toBe(i);
 		}
 		track.finish();
 		const kept = Math.min(64, Math.floor(65536 / size));
-		expect((await slow.recv())?.timestamp.key).toBe(BigInt(70 - kept));
+		expect((await slow.recv())?.timestamp.value).toBe(70 - kept);
 		slow.close();
 		fast.close();
 	}
@@ -137,7 +137,7 @@ test("each datagram reader owns its copy, and edits never reach the shared byte 
 	edited.payload[0] = 9;
 	edited.timestamp = seq(7n);
 	const read = await second.recv();
-	expect(read?.timestamp.key).toBe(0n);
+	expect(read?.timestamp.value).toBe(0);
 	expect(read?.payload[0]).toBe(5);
 	expect(read?.payload.byteLength).toBe(size);
 

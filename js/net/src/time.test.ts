@@ -67,28 +67,26 @@ test("Timestamp.isBefore orders across scales exactly", () => {
 	expect(new Timestamp(0.5, Timescale.SECOND).isBefore(Timestamp.fromMillis(501))).toBe(true);
 });
 
-test("Timestamp.unscaled carries a group key with no scale", () => {
+test("Timestamp.unscaled carries a group key as its value, with no scale", () => {
 	const key = Timestamp.unscaled(7n);
-	expect(key.value).toBe(0);
+	expect(key.value).toBe(7);
 	expect(key.scale).toBeUndefined();
 	expect(Timestamp.unscaled(7)).toEqual(key);
-	expect(key.key).toBe(7n);
-	expect(Timestamp.fromMillis(7).key).toBeUndefined();
+	expect(key).not.toEqual(Timestamp.unscaled(8n));
 	for (const bad of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])
 		expect(() => Timestamp.unscaled(bad)).toThrow(RangeError);
 	expect(() => Timestamp.unscaled(-1n)).toThrow(RangeError);
-	expect(() => Timestamp.unscaled(1n << 64n)).toThrow(RangeError);
+	expect(() => Timestamp.unscaled(BigInt(Number.MAX_SAFE_INTEGER) + 1n)).toThrow(RangeError);
 });
 
-test("Timestamp.unscaled takes any u64 key", () => {
-	// A received group can name any key, so building or reading its timestamp never throws.
-	const max = Timestamp.unscaled((1n << 64n) - 1n);
-	expect(max.key).toBe((1n << 64n) - 1n);
-	expect(max.value).toBe(0);
-	expect(max).not.toEqual(Timestamp.unscaled(0n));
-	const below = Timestamp.unscaled((1n << 64n) - 2n);
+test("unscaled timestamps order by key, up to the largest safe one", () => {
+	const max = Timestamp.unscaled(Number.MAX_SAFE_INTEGER);
+	expect(max.value).toBe(Number.MAX_SAFE_INTEGER);
+	const below = Timestamp.unscaled(Number.MAX_SAFE_INTEGER - 1);
 	expect(below.isBefore(max)).toBe(true);
 	expect(max.isBefore(below)).toBe(false);
+	expect(max.isBefore(Timestamp.fromMillis(0))).toBe(false);
+	expect(Timestamp.fromMillis(0).isBefore(max)).toBe(false);
 });
 
 test("Timestamp conversions refuse an unscaled timestamp", () => {
