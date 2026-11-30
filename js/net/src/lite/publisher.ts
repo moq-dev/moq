@@ -59,7 +59,7 @@ import { type Add, AnnounceInit, AnnounceOk, type AnnounceRequest, encodeAnnounc
 import { AnnounceStream } from "./announce_stream.ts";
 import { Answer } from "./answer.ts";
 import { Datagram as DatagramMessage, type Datagrams, DatagramsInfo, DatagramsUpdate } from "./datagram.ts";
-import { DatagramKeys } from "./datagram-keys.ts";
+import { DatagramEnd } from "./datagram-end.ts";
 import { closeViolation, servedError } from "./error.ts";
 import type { Fetch } from "./fetch.ts";
 import { Group as GroupMessage } from "./group.ts";
@@ -1400,7 +1400,7 @@ export class Publisher {
 		hooks.wholeGroups(track, (key) => frameRange(bounds, key).start);
 		let legacy: datagram.Consumer | undefined;
 		// The sequences the carried datagrams went out under, which the end declares.
-		const keys = new DatagramKeys();
+		const sent = new DatagramEnd();
 		const legacyPriority = new Signal(msg.priority);
 		let controls: SubscriptionControls | undefined;
 		// Lite-05 and later name every key below the end that this subscription never
@@ -1480,7 +1480,7 @@ export class Publisher {
 				legacy = live && this.#adopt(live);
 				if (legacy) {
 					if (wireOf(front).localDatagrams) legacy.setPriority(msg.priority);
-					datagrams = this.#runDatagrams(legacy, { sub: msg.id, stamp, priority: legacyPriority, keys })
+					datagrams = this.#runDatagrams(legacy, { sub: msg.id, stamp, priority: legacyPriority, sent })
 						.then(() => {})
 						.catch((err) => console.debug(`datagram send stopped: ${reason(err)}`));
 				}
@@ -1624,7 +1624,7 @@ export class Publisher {
 				initial: BigInt(asked.length),
 				requested,
 				maxAge: info.maxAge?.asMillis(),
-				carried: legacy && { consumer: legacy, keys },
+				carried: legacy && { consumer: legacy, sent },
 			});
 
 			console.debug(`publish done: broadcast=${msg.broadcast} track=${track.name}`);
@@ -1820,7 +1820,7 @@ export class Publisher {
 			// budget reaches past it.
 			maxAge?: number;
 			// Lite-05/06: the name's datagram track riding this subscription, and the sequences sent.
-			carried?: { consumer: datagram.Consumer; keys: DatagramKeys };
+			carried?: { consumer: datagram.Consumer; sent: DatagramEnd };
 		},
 	): Promise<boolean> {
 		const { sub, broadcast, stamp, publisher, compress, meta, named, bounds, initial, requested } = serving;
@@ -2200,17 +2200,19 @@ export class Publisher {
 			endSent = true;
 			if (!emitRange) return true;
 			// Lite-05/06 carry the name's datagrams on this subscription, keyed in the groups' space:
-			// the end covers the highest datagram sent, the keys between that nothing took are
+			// the end covers the highest datagram sent, everything above the stream's own end is
 			// dropped, and no later datagram goes out. Keys below the stream's own end stay open,
 			// since its groups may be in flight.
 			let end = boundary();
 			const { carried } = serving;
 			if (carried) {
-				const settled = carried.keys.settle(end);
+				const settled = carried.sent.settle(end);
 				carried.consumer.close();
 				end = settled.end;
-				for (const [from, to] of settled.spans)
+				if (settled.span) {
+					const [from, to] = settled.span;
 					if (!(await drop(from, to, { error: new StreamError(StreamCode.NotFound) }))) return false;
+				}
 			}
 			const endError = hooks.subscriberEndError(track);
 			const code = endError && hasEndError(this.version) ? toStreamCode(servedError(endError)) : undefined;
@@ -2986,7 +2988,7 @@ export class Publisher {
 	): Promise<void> {
 		const track = this.#adopt(front.datagrams(msg.track));
 		track.setPriority(msg.priority);
-		const keys = new DatagramKeys();
+		const sent = new DatagramEnd();
 		const updates = (async () => {
 			for (;;) {
 				const yielded = datagramBudget.poll();
@@ -3011,13 +3013,14 @@ export class Publisher {
 				this.version,
 			);
 			await untilAborted(
-				this.#runDatagrams(track, { sub: msg.id, stamp: stamping(this.version, info), keys }),
+				this.#runDatagrams(track, { sub: msg.id, stamp: stamping(this.version, info), sent }),
 				signal,
 			);
-			// No stream track holds groups below the end, so every key no datagram took is dropped,
-			// and the subscriber settles without its tail grace.
-			const settled = keys.settle(0n);
-			for (const [from, to] of settled.spans) {
+			// No stream track holds groups below the end, so every key is dropped, and the subscriber
+			// settles without its tail grace.
+			const settled = sent.settle(0n);
+			if (settled.span) {
+				const [from, to] = settled.span;
 				const drop = SubscribeDrop.hole(
 					from,
 					to,
@@ -3040,7 +3043,7 @@ export class Publisher {
 	// Shared by dedicated lite-07 requests and the old SUBSCRIBE carry-both mapping.
 	async #runDatagrams(
 		track: datagram.Consumer,
-		options: { sub: bigint; stamp?: Stamp; priority?: Getter<number>; keys?: DatagramKeys },
+		options: { sub: bigint; stamp?: Stamp; priority?: Getter<number>; sent?: DatagramEnd },
 	): Promise<void> {
 		if (!this.#datagramWriter) throw new Error("transport does not support datagrams");
 		const info = await track.info();
@@ -3085,7 +3088,7 @@ export class Publisher {
 					return;
 				}
 				// Counted as it is handed over, since the end may settle while the write is pending.
-				if (!hasDatagramTracks(this.version)) options.keys?.record(sequence);
+				if (!hasDatagramTracks(this.version)) options.sent?.record(sequence);
 				await writer.write(body);
 			}
 		} finally {

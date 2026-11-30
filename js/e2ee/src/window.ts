@@ -1,47 +1,37 @@
 import { DATAGRAM_WINDOW } from "./limits.ts";
 
-const WINDOW = BigInt(DATAGRAM_WINDOW);
-
 /**
- * Datagram duplicate suppression: a 1024-bit sliding bitmask below the greatest opened timestamp.
+ * Datagram duplicate suppression: the timestamp values of the last 1024 datagrams opened, by
+ * count rather than by tick, since a track's timestamps are sparse at any scale.
  *
  * Only successful opens are marked, so a forged datagram never burns a real one.
- * Keys below the window are unknown, not duplicates: an operational gap.
+ * A value older than every one held is unknown, not a duplicate: an operational gap.
  */
 export class DatagramWindow {
-	#highest?: bigint;
-	#bits = new Uint32Array(DATAGRAM_WINDOW / 32);
+	// Ascending, so the oldest is first.
+	#opened: bigint[] = [];
 
 	isDuplicate(key: bigint): boolean {
-		const highest = this.#highest;
-		if (highest === undefined) return false;
-		return key <= highest && highest - key < WINDOW && this.#bit(key);
+		const at = this.#find(key);
+		return this.#opened[at] === key;
 	}
 
 	mark(key: bigint): void {
-		const highest = this.#highest;
-		if (highest === undefined) {
-			this.#highest = key;
-		} else if (key > highest) {
-			// Slide forward, clearing the slots the new sequences will reuse.
-			const last = key < highest + WINDOW ? key : highest + WINDOW;
-			for (let cleared = highest + 1n; cleared <= last; cleared++) this.#set(cleared, false);
-			this.#highest = key;
-		} else if (highest - key >= WINDOW) {
-			return;
+		const at = this.#find(key);
+		if (this.#opened[at] === key) return;
+		this.#opened.splice(at, 0, key);
+		if (this.#opened.length > DATAGRAM_WINDOW) this.#opened.shift();
+	}
+
+	// The index of the first value not below `key`.
+	#find(key: bigint): number {
+		let low = 0;
+		let high = this.#opened.length;
+		while (low < high) {
+			const mid = (low + high) >> 1;
+			if (this.#opened[mid] < key) low = mid + 1;
+			else high = mid;
 		}
-		this.#set(key, true);
-	}
-
-	#bit(key: bigint): boolean {
-		const slot = Number(key % WINDOW);
-		return (this.#bits[slot >>> 5] & (1 << (slot & 31))) !== 0;
-	}
-
-	#set(key: bigint, value: boolean): void {
-		const slot = Number(key % WINDOW);
-		const mask = 1 << (slot & 31);
-		if (value) this.#bits[slot >>> 5] |= mask;
-		else this.#bits[slot >>> 5] &= ~mask;
+		return low;
 	}
 }

@@ -51,5 +51,5 @@ protected write path, including the `moq-net` group: a 1 KiB grouped frame and a
 160-byte Opus-sized datagram each cost a few microseconds on one core, so encryption
 is a tiny fraction of real time and there is no async pump.
 
-Memory is bounded: a producer retains no ciphertext, and a consumer keeps a 1024-bit
-datagram duplicate window below the greatest timestamp it opened.
+Memory is bounded: a producer retains no ciphertext, and a consumer keeps the timestamps of
+the last 1024 datagrams it opened as its duplicate window.

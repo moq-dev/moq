@@ -3916,9 +3916,6 @@ export class Subscriber {
 	// track, or, `behindHeld`, has a datagram held.
 	async #deliverDatagram(payload: Uint8Array, behindHeld: boolean): Promise<bigint | undefined> {
 		const dg = await DatagramMessage.decode(payload, this.version);
-		// Lite-05/06 key a datagram in the groups' space, where its subscription's end counts it as
-		// owed no stream, whether or not anything reads the datagram track.
-		if (dg.sequence !== undefined) this.#subscribes.get(dg.subscribe)?.tail.account(dg.sequence, dg.sequence + 1n);
 		const entry = this.#datagrams.get(dg.subscribe);
 		if (!entry) return dg.subscribe;
 		if (behindHeld && this.#isHeld(dg.subscribe)) return dg.subscribe;

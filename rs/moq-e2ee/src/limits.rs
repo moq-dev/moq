@@ -56,7 +56,7 @@ pub(crate) const MAX_DATAGRAM_PAYLOAD: usize = MAX_DATAGRAM_BODY - MAX_DATAGRAM_
 /// Largest plaintext a datagram can carry: 1156 bytes.
 pub const MAX_DATAGRAM_PLAINTEXT: usize = MAX_DATAGRAM_PAYLOAD - TAG_LEN;
 
-/// Datagram duplicate suppression window, in timestamp values below the greatest opened.
+/// Datagram duplicate suppression window: how many of the most recent opened timestamps are held.
 pub(crate) const DATAGRAM_WINDOW: u64 = 1024;
 
 /// Maximum length of a `bytes` field: context, epoch, or semantic name.

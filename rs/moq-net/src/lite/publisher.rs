@@ -2681,10 +2681,10 @@ impl Request for SubscribeServe {
 						None => {
 							// A lite-05/06 subscriber reads a FIN as the end only after
 							// SUBSCRIBE_END declared it, as a stream track's does. No stream
-							// track holds groups below it, so every key no datagram took is
-							// dropped, and the subscriber settles without its tail grace.
-							let (end, spans) = send.sent.settle(0);
-							for span in spans {
+							// track holds groups below it, so every key is dropped, and the
+							// subscriber settles without its tail grace.
+							let (end, span) = DatagramEnd(send.end).settle(0);
+							if let Some(span) = span {
 								let hole = crate::track::Hole::drop(crate::error::StreamError::NotFound);
 								writer.buffer(&lite::SubscribeResponse::Drop(lite::SubscribeDrop::given_up(
 									span,
@@ -2888,16 +2888,25 @@ impl Drop for DatagramHold {
 /// one subscription carries both kinds there. A subscriber keeps the kind it asked for.
 struct LegacyDatagrams {
 	demand: bool,
-	/// The datagram track, released once it ends so its demand goes, while the keys sent stay
-	/// for the subscription's end.
-	consumer: Option<datagram::Consumer>,
 	id: u64,
 	priority: i8,
 	/// The stream track's timescale, which TRACK_INFO declared for the subscription and so
 	/// stamps its datagrams too.
 	timescale: Option<crate::Timescale>,
-	/// Set once the track's info is known.
-	send: Option<DatagramSend>,
+	phase: DatagramPhase,
+}
+
+enum DatagramPhase {
+	/// The track's info is not known yet.
+	Waiting(datagram::Consumer),
+	Sending {
+		consumer: datagram::Consumer,
+		send: DatagramSend,
+	},
+	/// None will come, such as a name whose track ended or a key the wire cannot carry. The
+	/// track is released, so its demand goes, while the end of the keys sent stays for the
+	/// subscription's own.
+	Ended { end: u64 },
 }
 
 impl LegacyDatagrams {
@@ -2915,73 +2924,76 @@ impl LegacyDatagrams {
 		}
 		Some(Self {
 			demand,
-			consumer: Some(consumer),
 			id,
 			priority,
 			timescale,
-			send: None,
+			phase: DatagramPhase::Waiting(consumer),
 		})
 	}
 
-	/// SUBSCRIBE_END's exclusive end given the stream track's own, and the key spans in between
-	/// that no datagram took, for SUBSCRIBE_DROP; see [`DatagramKeys::settle`].
-	fn settle(&self, stream_end: u64) -> (u64, Vec<Range<u64>>) {
-		match &self.send {
-			Some(send) => send.sent.settle(stream_end),
-			None => (stream_end, Vec::new()),
-		}
+	/// SUBSCRIBE_END's exclusive end given the stream track's own, and the span above the
+	/// stream's end to drop first; see [`DatagramEnd::settle`].
+	fn settle(&self, stream_end: u64) -> (u64, Option<Range<u64>>) {
+		let sent = match &self.phase {
+			DatagramPhase::Waiting(_) => 0,
+			DatagramPhase::Sending { send, .. } => send.end,
+			DatagramPhase::Ended { end } => *end,
+		};
+		DatagramEnd(sent).settle(stream_end)
 	}
 
 	/// Move the datagrams to the subscriber's new `priority`.
 	fn steer(&mut self, priority: i8) {
 		self.priority = priority;
-		if self.demand
-			&& let Some(consumer) = &mut self.consumer
-		{
-			consumer.set_priority(priority);
-		}
-		if let Some(send) = &mut self.send {
-			send.steer(priority);
+		match &mut self.phase {
+			DatagramPhase::Waiting(consumer) if self.demand => consumer.set_priority(priority),
+			DatagramPhase::Sending { consumer, send } => {
+				if self.demand {
+					consumer.set_priority(priority);
+				}
+				send.steer(priority);
+			}
+			_ => {}
 		}
 	}
 
-	/// Send the next datagram: `true` once one went, `false` once none will come, such as a
-	/// name with no datagram track or a sequence the wire cannot carry. The subscription
-	/// goes on either way.
+	/// Send the next datagram: `true` once one went, `false` once none will come. The
+	/// subscription goes on either way.
 	fn poll_send(&mut self, shared: &Shared, waiter: &kio::Waiter) -> Poll<bool> {
-		let Some(consumer) = &mut self.consumer else {
-			return Poll::Ready(false);
-		};
-		if self.send.is_none() {
-			let Ok(info) = ready!(consumer.poll_info(waiter)) else {
-				self.consumer = None;
+		if let DatagramPhase::Waiting(consumer) = &mut self.phase {
+			let info = ready!(consumer.poll_info(waiter));
+			let DatagramPhase::Waiting(mut consumer) =
+				std::mem::replace(&mut self.phase, DatagramPhase::Ended { end: 0 })
+			else {
+				return Poll::Ready(false);
+			};
+			let Ok(info) = info else {
 				return Poll::Ready(false);
 			};
 			let info = info.with_timescale(self.timescale);
 			let stats = consumer.delegate();
-			self.send = Some(DatagramSend::new(shared, self.id, info, self.priority, stats));
+			self.phase = DatagramPhase::Sending {
+				consumer,
+				send: DatagramSend::new(shared, self.id, info, self.priority, stats),
+			};
 		}
 		self.poll_next(waiter)
 	}
 
 	/// [`Self::poll_send`] once the sender is set.
 	fn poll_next(&mut self, waiter: &kio::Waiter) -> Poll<bool> {
-		let (Some(consumer), Some(send)) = (&mut self.consumer, &mut self.send) else {
+		let DatagramPhase::Sending { consumer, send } = &mut self.phase else {
 			return Poll::Ready(false);
 		};
-		match ready!(consumer.poll_recv_wire(waiter)) {
-			Ok(Some((datagram, wire))) => {
-				let sent = send.send(datagram, wire).is_ok();
-				if !sent {
-					self.consumer = None;
-				}
-				Poll::Ready(sent)
-			}
-			Ok(None) | Err(_) => {
-				self.consumer = None;
-				Poll::Ready(false)
-			}
+		let sent = match ready!(consumer.poll_recv_wire(waiter)) {
+			Ok(Some((datagram, wire))) => send.send(datagram, wire).is_ok(),
+			Ok(None) | Err(_) => false,
+		};
+		if !sent {
+			let end = send.end;
+			self.phase = DatagramPhase::Ended { end };
 		}
+		Poll::Ready(sent)
 	}
 }
 
@@ -2999,57 +3011,29 @@ struct DatagramSend {
 	group: Option<GroupOf<Transport>>,
 	/// Counts each datagram the transport takes, under the session's current tier.
 	stats: crate::stats::Scope,
-	/// Lite-05/06: the sequences the transport took, which SUBSCRIBE_END and SUBSCRIBE_DROP
-	/// must account for.
-	sent: DatagramKeys,
-}
-
-/// The sequences a lite-05/06 subscription carried datagrams under, so its end can declare
-/// them and drop the keys between.
-///
-/// A datagram's sequence is its timestamp key, sparse beside a stream track's groups or a
-/// counter, and a subscriber waits out its tail grace for every key below SUBSCRIBE_END it was
-/// neither sent nor told was dropped.
-#[derive(Default)]
-struct DatagramKeys {
-	/// One past the highest sequence sent.
+	/// Lite-05/06: one past the highest sequence the transport took, which SUBSCRIBE_END must
+	/// cover.
 	end: u64,
-	/// The sequences sent, oldest dropped first past [`Self::MAX`].
-	keys: std::collections::BTreeSet<u64>,
 }
 
-impl DatagramKeys {
-	/// The most sequences kept. One evicted is dropped as well by the end, which a subscriber
-	/// that already received it takes as a no-op.
-	const MAX: usize = 1024;
+/// One past the highest sequence a lite-05/06 subscription carried a datagram under, so its end
+/// can declare it.
+///
+/// A datagram's sequence is its timestamp key, in the groups' space and sparse beside a stream
+/// track's groups. A released client counts it as a group and rejects an end at or below it, so
+/// the end rises above every datagram sent. It drops everything above the stream's own end too:
+/// the stream owes nothing there, and a subscriber waits out its tail grace for every key below
+/// SUBSCRIBE_END it was neither sent nor told was dropped. A drop over a key a datagram already
+/// took is a no-op for the subscriber.
+struct DatagramEnd(u64);
 
-	fn record(&mut self, key: u64) {
-		self.end = self.end.max(key.saturating_add(1));
-		self.keys.insert(key);
-		while self.keys.len() > Self::MAX {
-			self.keys.pop_first();
-		}
-	}
-
-	/// SUBSCRIBE_END's exclusive end given the stream track's own, `floor`, and the key spans
-	/// in `floor..end` that no datagram took, to drop first.
-	///
-	/// Keys below `floor` are the stream track's, which may still be in flight, so none is
-	/// dropped there.
-	fn settle(&self, floor: u64) -> (u64, Vec<Range<u64>>) {
-		let end = self.end.max(floor);
-		let mut spans = Vec::new();
-		let mut next = floor;
-		for &key in self.keys.range(floor..) {
-			if key > next {
-				spans.push(next..key);
-			}
-			next = key + 1;
-		}
-		if end > next {
-			spans.push(next..end);
-		}
-		(end, spans)
+impl DatagramEnd {
+	/// SUBSCRIBE_END's exclusive end given the stream track's own, `floor`, and the span
+	/// `floor..end` to drop. Keys below `floor` are the stream track's, which may still be in
+	/// flight, so none is dropped there.
+	fn settle(&self, floor: u64) -> (u64, Option<Range<u64>>) {
+		let end = self.0.max(floor);
+		(end, (end > floor).then_some(floor..end))
 	}
 }
 
@@ -3067,7 +3051,7 @@ impl DatagramSend {
 			publisher: info.priority,
 			group,
 			stats,
-			sent: DatagramKeys::default(),
+			end: 0,
 		}
 	}
 
@@ -3112,7 +3096,7 @@ impl DatagramSend {
 		if self.session.send_datagram(body, options).is_ok() {
 			self.stats.meter().datagram(size as u64);
 			if !self.version.has_datagram_tracks() {
-				self.sent.record(sequence);
+				self.end = self.end.max(sequence.saturating_add(1));
 			}
 		}
 		Ok(())
@@ -6847,13 +6831,13 @@ impl TrackRun {
 					self.end_sent = true;
 					self.rerank = reranked;
 					// Lite-05/06 carry the name's datagrams on this subscription, keyed in the
-					// groups' space: the end covers the highest datagram sent, the keys between
-					// that nothing took are dropped, and no later datagram is sent. Keys below
-					// the stream's own end stay open, since its groups may be in flight.
+					// groups' space: the end covers the highest datagram sent, everything above
+					// the stream's own end is dropped, and no later datagram is sent. Keys below
+					// that end stay open, since the stream's groups may be in flight.
 					if let Some(datagrams) = self.datagrams.take() {
-						let (combined, spans) = datagrams.settle(end.group);
+						let (combined, span) = datagrams.settle(end.group);
 						end.group = combined;
-						for span in spans {
+						if let Some(span) = span {
 							let hole = Hole::drop(StreamError::NotFound);
 							match self.answer.is_unresolved() {
 								true => self.hold_hole(span, hole),
@@ -10665,7 +10649,7 @@ mod serve_group_test {
 			publisher: 0,
 			group,
 			stats: crate::stats::Scope::default(),
-			sent: Default::default(),
+			end: 0,
 		}
 	}
 
@@ -10725,10 +10709,10 @@ mod serve_group_test {
 				[(Some(1), 7), (Some(2), 7), (Some(1_234_567), 1_234)],
 				"{version}"
 			);
-			// The end declares the highest sequence, and drops the keys no datagram took.
-			let (end, spans) = send.sent.settle(0);
+			// The end declares the highest sequence, and drops everything below it.
+			let (end, span) = DatagramEnd(send.end).settle(0);
 			assert_eq!(end, 1_234_568);
-			assert_eq!(spans, [0..1, 3..1_234_567]);
+			assert_eq!(span, Some(0..1_234_568));
 		}
 	}
 
@@ -10742,11 +10726,13 @@ mod serve_group_test {
 		let session = SinkSession::new(Log::default()).with_datagrams(1200);
 		let mut legacy = LegacyDatagrams {
 			demand: false,
-			consumer: Some(producer.consume()),
 			id: 0,
 			priority: 0,
 			timescale: Some(crate::Timescale::MILLI),
-			send: Some(datagram_send(Version::Lite06, session)),
+			phase: DatagramPhase::Sending {
+				consumer: producer.consume(),
+				send: datagram_send(Version::Lite06, session),
+			},
 		};
 		producer
 			.write(crate::datagram::Datagram::new(
@@ -10758,33 +10744,25 @@ mod serve_group_test {
 		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(true));
 		producer.finish();
 		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(false));
-		assert!(legacy.consumer.is_none(), "the ended track's demand is released");
+		assert!(
+			matches!(legacy.phase, DatagramPhase::Ended { end: 21 }),
+			"the ended track's demand is released"
+		);
 		assert_eq!(legacy.poll_next(&waiter), Poll::Ready(false));
-		// The stream ends at 5 while key 20 went out: the end covers it.
-		let (end, spans) = legacy.settle(5);
-		assert_eq!(end, 21);
-		assert_eq!(spans.len(), 1);
-		assert_eq!(spans[0], 5..20);
+		// The stream ends at 5 while key 20 went out: the end covers it, and drops what's above 5.
+		assert_eq!(legacy.settle(5), (21, Some(5..21)));
 	}
 
-	/// SUBSCRIBE_END covers the highest datagram key without moving the stream track's own end,
-	/// and the keys between are dropped except the stream's in-flight ones below it.
+	/// SUBSCRIBE_END covers the highest datagram key, and drops everything above the stream's own
+	/// end, but never a key below it, which the stream's groups may still be in flight at.
 	#[test]
-	fn datagram_keys_settle_above_the_streams_end() {
-		let mut keys = DatagramKeys::default();
-		assert_eq!(keys.settle(4), (4, vec![]));
-		for key in [2, 10, 12] {
-			keys.record(key);
-		}
-		// Key 2 is below the stream's end: its groups may be in flight, so nothing there drops.
-		assert_eq!(keys.settle(4), (13, vec![4..10, 11..12]));
+	fn datagram_end_settles_above_the_streams_end() {
+		assert_eq!(DatagramEnd(0).settle(4), (4, None));
+		assert_eq!(DatagramEnd(13).settle(4), (13, Some(4..13)));
+		// A key below the stream's end opens nothing above it.
+		assert_eq!(DatagramEnd(3).settle(4), (4, None));
 		// A stream end past every datagram key stays the end, with nothing to drop.
-		assert_eq!(keys.settle(20), (20, vec![]));
-		// Only a bounded history is kept.
-		for key in 0..(DatagramKeys::MAX as u64 + 10) {
-			keys.record(100 + key);
-		}
-		assert_eq!(keys.keys.len(), DatagramKeys::MAX);
+		assert_eq!(DatagramEnd(13).settle(20), (20, None));
 	}
 
 	/// A datagram goes in its subscription's send group, newest first.

@@ -863,11 +863,12 @@ async fn a_stream_tracks_datagram_sent_between_its_answer_and_end_arrives() {
 	}
 }
 
-/// A lite-05/06 subscription counts each datagram it receives in its tail, since its end covers
-/// the datagram's key beside the stream's groups, so a stream track ending below a datagram's key
-/// never waits out the tail grace for a group that cannot come, with or without a datagram reader.
+/// A lite-05/06 end covers the keys of the datagrams its subscription carried and drops everything
+/// above the stream's own end, so a stream track ending below a datagram's key never waits out the
+/// tail grace for a group that cannot come, with or without a datagram reader, or after the
+/// datagram track finished.
 #[kio::test]
-async fn a_legacy_end_counts_the_datagrams_it_covers() {
+async fn a_legacy_end_covers_the_datagrams_it_carried() {
 	for version in ["moq-lite-05", "moq-lite-06"] {
 		for finished_first in [false, true] {
 			let chain = Chain::new(&[version]).await;

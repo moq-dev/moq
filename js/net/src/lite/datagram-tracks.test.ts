@@ -393,12 +393,13 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 	}
 }
 
-// A lite-05/06 subscription counts each datagram it receives in its tail, since its end covers the
-// datagram's key beside the stream's groups, so a stream track ending below a datagram's key never
-// waits out the tail grace for a group that cannot come, whether or not anything reads the datagrams.
+// A lite-05/06 end covers the keys of the datagrams its subscription carried and drops everything
+// above the stream's own end, so a stream track ending below a datagram's key never waits out the
+// tail grace for a group that cannot come, whether or not anything reads the datagrams, or after
+// the datagram track finished.
 for (const alpn of [ALPN_05, ALPN_06]) {
 	for (const finishedFirst of [false, true]) {
-		test(`${alpn}, datagram track finished first ${finishedFirst}: a stream track's end counts the datagrams it covers`, async () => {
+		test(`${alpn}, datagram track finished first ${finishedFirst}: a stream track's end covers the datagrams it carried`, async () => {
 			using clock = manual();
 			const source = new Origin();
 			const publication = source.route(path, { hidden: true });
