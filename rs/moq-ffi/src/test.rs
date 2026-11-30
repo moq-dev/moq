@@ -20,6 +20,7 @@ use crate::session::{
 	MoqBackoff, MoqCongestionControl, MoqConnectionPhase, MoqQuicConfig, MoqWebSocketConfig, moq_client_defaults,
 	moq_versions,
 };
+use moq_net::frame::Frame;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -2991,7 +2992,10 @@ async fn track_read_frame_passes_an_aborted_group() {
 	wait_group_acquired(cut.group().demand()).await;
 	cut.abort(moq_net::Error::App(409)).unwrap();
 	let next = track
-		.append_group(moq_net::Timestamp::from_millis(1).unwrap(), b"next".as_slice())
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"next".as_slice(),
+		))
 		.unwrap();
 	next.finish().unwrap();
 	let frame = kio::clock::timeout(TIMEOUT, read)
@@ -3234,15 +3238,15 @@ fn open_legacy(
 	payload: &'static [u8],
 ) -> moq_net::group::Producer {
 	let at = moq_net::Timestamp::from_micros(transport_us).unwrap();
-	track.append_group(at, legacy(media_us, payload)).unwrap()
+	track.append_group(Frame::new(at, legacy(media_us, payload))).unwrap()
 }
 
 fn write_legacy(group: &mut moq_net::group::Producer, transport_us: u64, media_us: u64, payload: &'static [u8]) {
 	group
-		.write_frame(
+		.write_frame(Frame::new(
 			moq_net::Timestamp::from_micros(transport_us).unwrap(),
 			legacy(media_us, payload),
-		)
+		))
 		.unwrap();
 }
 
@@ -3356,10 +3360,10 @@ async fn media_group_fails_loudly_on_bad_containers() {
 	let (_broadcast, track, consumer) = legacy_track().await;
 	// A truncated varint timestamp: the 2-byte form with only its first byte.
 	let _group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_micros(1).unwrap(),
 			bytes::Bytes::from_static(&[0x40]),
-		)
+		))
 		.unwrap();
 
 	let raw = recv_raw_group(&consumer).await;
@@ -3378,16 +3382,16 @@ async fn media_group_decodes_endpoints_by_role() {
 	let (broadcast, track, consumer) = legacy_track().await;
 	// A zero CTS before the payload, then an endpoint object carrying only its CTS.
 	let mut group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_micros(0).unwrap(),
 			bytes::Bytes::from_static(&[0x00, b'a']),
-		)
+		))
 		.unwrap();
 	group
-		.write_frame(
+		.write_frame(Frame::new(
 			moq_net::Timestamp::from_micros(20_000).unwrap(),
 			bytes::Bytes::from_static(&[0x00]),
-		)
+		))
 		.unwrap();
 	group.finish().unwrap();
 
@@ -6136,7 +6140,10 @@ async fn raw_read_frame_skips_a_group_reset_as_old() {
 		.abort(moq_net::Error::Stream(moq_net::StreamError::Old))
 		.unwrap();
 	let _later = track
-		.append_group(moq_net::Timestamp::from_millis(1).unwrap(), b"later".as_slice())
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"later".as_slice(),
+		))
 		.unwrap();
 
 	let frame = kio::clock::timeout(TIMEOUT, read)
@@ -6229,7 +6236,10 @@ async fn raw_read_frame_and_next_group_share_the_cursor() {
 	assert_eq!(frame.payload, b"first".to_vec());
 
 	track
-		.write_frame(moq_net::Timestamp::from_millis(1).unwrap(), b"second".as_slice())
+		.write_frame(Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"second".as_slice(),
+		))
 		.unwrap();
 	let frame = kio::clock::timeout(TIMEOUT, consumer.read_frame())
 		.await
@@ -10351,7 +10361,10 @@ async fn raw_read_frame_moves_on_when_next_group_takes_its_group() {
 	assert_eq!(taken.start(), 0);
 
 	let later = track
-		.create_group(moq_net::Timestamp::from_millis(1).unwrap(), b"later".as_slice())
+		.create_group(Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"later".as_slice(),
+		))
 		.unwrap();
 	later.finish().unwrap();
 	let frame = kio::clock::timeout(TIMEOUT, read)

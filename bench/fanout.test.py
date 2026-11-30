@@ -90,6 +90,25 @@ class Fanout(unittest.TestCase):
                     {"path": str((checkout / "rs/moq-net").resolve()), "features": ["async"]},
                 )
 
+    def test_rewrite_manifest_selects_each_checkouts_write_api(self):
+        cases = [
+            ("pub fn append_group(&self, start: Timestamp) -> Result<group::Producer> {", ["write-split"]),
+            ("pub fn append_group<B: IntoBytes>(&self, timestamp: Timestamp, data: B) -> Result<P> {", ["write-pair"]),
+            ("pub fn append_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {", None),
+        ]
+        root = Path(__file__).resolve().parents[1]
+        harness = (root / "bench/fanout/model/Cargo.toml").read_text()
+        for signature, default in cases:
+            with self.subTest(signature=signature), tempfile.TemporaryDirectory() as directory:
+                checkout = Path(directory) / "checkout"
+                (checkout / "rs/moq-net/src/model").mkdir(parents=True)
+                (checkout / "rs/moq-net/src/model/track.rs").write_text(f"impl Producer {{\n\t{signature}\n}}\n")
+                (checkout / "Cargo.toml").write_text('[workspace.dependencies]\nkio = "0.7.0"\n')
+                manifest = Path(directory) / "Cargo.toml"
+                manifest.write_text(harness)
+                fanout.rewrite_manifest(manifest, checkout)
+                self.assertEqual(tomllib.loads(manifest.read_text())["features"].get("default"), default)
+
     def test_fanout_manifests_match_workspace_kio_source(self):
         root = Path(__file__).resolve().parents[1]
         expected = tomllib.loads(f"[dependencies]\n{fanout.kio_dependency_line(root)}\n")["dependencies"]["kio"]

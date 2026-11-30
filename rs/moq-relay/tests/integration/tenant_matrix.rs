@@ -6,6 +6,7 @@
 //! dials: `a` is rooted at `tenant-a`, `b` at `tenant-b` with a read-only
 //! mount of `tenant-a/public` at `shared`.
 
+use moq_net::frame::Frame;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -223,10 +224,10 @@ impl Publisher {
 			.create_track("video", timed())
 			.expect("create track");
 		let group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				payload,
-			)
+			))
 			.expect("append group");
 		self.held.push(Box::new((broadcast, track, group)));
 	}

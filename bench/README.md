@@ -453,7 +453,8 @@ run by default:
   report unsupported; historical frame-batch counts remain in the bisect report.
 
 Each `bench/fanout/<scenario>` crate builds against each base's and the current
-tree's own crates and lock, `BENCH_BUILD_JOBS` at a time, into
+tree's own crates and lock, with a feature selecting the group-write API that
+revision's moq-net has, `BENCH_BUILD_JOBS` at a time, into
 `target/bench/fanout/`, or
 `BENCH_FANOUT_TARGET` where a build cache might evict that during a long sweep. Each
 count pins the harness to one CPU (`BENCH_FANOUT_CPU`, by default the last

@@ -8,6 +8,7 @@
 //! for it, while L, which sent the GOAWAY, sends none. A reader at A reads L's
 //! broadcast, so a link stays up while it reads, and L exits once it stops.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::origin::{Cost, RouteKind};
@@ -214,7 +215,10 @@ impl Mesh {
 		let sequence = self.track.largest().map_or(0, |largest| largest.group + 1);
 		let group = self
 			.track
-			.append_group(moq_net::Timestamp::from_millis(sequence).unwrap(), b"l".as_ref())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(sequence).unwrap(),
+				b"l".as_ref(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		loop {

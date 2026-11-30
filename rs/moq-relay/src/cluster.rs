@@ -3014,6 +3014,7 @@ impl Cluster {
 mod tests {
 	use super::*;
 	use crate::Config as RelayConfig;
+	use moq_net::frame::Frame;
 
 	#[tokio::test]
 	async fn session_limits_follow_the_admitted_grant() {
@@ -4094,7 +4095,9 @@ mod tests {
 			.route("cam", moq_net::origin::RouteOptions::default())
 			.expect("create");
 		let mut track = broadcast.broadcast().create_track("data", timed()).expect("track");
-		track.write_frame(moq_net::Timestamp::ZERO, b"hello").expect("write");
+		track
+			.write_frame(Frame::new(moq_net::Timestamp::ZERO, b"hello"))
+			.expect("write");
 		assert!(pool.used() > 0, "writes charge the constructed cache pool");
 
 		let consumer = cluster.origin.consume();

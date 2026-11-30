@@ -2426,6 +2426,7 @@ mod tests {
 	use super::super::{Servable, Subscription};
 	use super::*;
 	use crate::Error;
+	use crate::frame::Frame;
 
 	/// A refusal starts a deferred grace after the judge returned: either no handler
 	/// could take the fill, or one refused it later. Both must arm the gap's own deadline.
@@ -3331,7 +3332,7 @@ mod tests {
 						if let Ok(mut group) = track.create_empty(crate::group::Info { start: key }) {
 							if next(4) > 0 {
 								group
-									.write_frame(at(key * 20), bytes::Bytes::from_static(b"x"))
+									.write_frame(Frame::new(at(key * 20), bytes::Bytes::from_static(b"x")))
 									.unwrap();
 							}
 							groups.push(group);

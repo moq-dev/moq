@@ -1278,6 +1278,7 @@ mod tests {
 	mod listen_admission {
 		use super::*;
 		use futures::FutureExt;
+		use moq_net::frame::Frame;
 		use std::time::Duration;
 
 		const TIMEOUT: Duration = Duration::from_secs(10);
@@ -1316,7 +1317,7 @@ mod tests {
 				let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 				let track = broadcast.broadcast().create_track("status", info).unwrap();
 				let group = track
-					.append_group(moq_net::Timestamp::ZERO, b"admitted".as_ref())
+					.append_group(Frame::new(moq_net::Timestamp::ZERO, b"admitted".as_ref()))
 					.unwrap();
 				group.finish().unwrap();
 				let (auth, admissions) = moq_relay::auth::Auth::embedded("test-cli");
@@ -1515,7 +1516,9 @@ mod tests {
 			.unwrap();
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI);
 		let track = broadcast.broadcast().create_track("live", info).unwrap();
-		let group = track.append_group(moq_net::Timestamp::ZERO, b"live".as_ref()).unwrap();
+		let group = track
+			.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"live".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 
 		let reader = relay.consume();

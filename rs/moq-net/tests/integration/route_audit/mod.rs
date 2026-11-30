@@ -20,6 +20,7 @@ use crate::path_routes::{DEBOUNCE, HOLD, cut, land, lite07};
 use crate::route_change::{produce_origin, timed};
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
@@ -290,7 +291,7 @@ impl Feed {
 				for track in &tracks {
 					let frame = payload(tag, key, kio::clock::now());
 					let group = track
-						.create_group(Timestamp::from_millis(start).unwrap(), frame)
+						.create_group(Frame::new(Timestamp::from_millis(start).unwrap(), frame))
 						.unwrap();
 					group.finish().unwrap();
 				}

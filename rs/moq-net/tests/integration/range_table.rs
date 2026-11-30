@@ -9,6 +9,7 @@
 
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -228,12 +229,12 @@ impl Source {
 			}
 			let at = Timestamp::from_millis(start).unwrap();
 			let mut group = match case.append {
-				true => self.track.append_group(at, &b"x"[..]).unwrap(),
-				false => self.track.create_group(at, &b"x"[..]).unwrap(),
+				true => self.track.append_group(Frame::new(at, &b"x"[..])).unwrap(),
+				false => self.track.create_group(Frame::new(at, &b"x"[..])).unwrap(),
 			};
 			for frame in 1..case.frames.div_ceil(2) {
 				group
-					.write_frame(Timestamp::from_millis(start + frame).unwrap(), &b"x"[..])
+					.write_frame(Frame::new(Timestamp::from_millis(start + frame).unwrap(), &b"x"[..]))
 					.unwrap();
 			}
 			last = Some((start, group));
@@ -244,7 +245,7 @@ impl Source {
 	fn write_tail(&self, case: &Case, (start, mut group): (u64, moq_net::group::Producer)) {
 		for frame in case.frames.div_ceil(2)..case.frames {
 			group
-				.write_frame(Timestamp::from_millis(start + frame).unwrap(), &b"x"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(start + frame).unwrap(), &b"x"[..]))
 				.unwrap();
 		}
 		match case.span {

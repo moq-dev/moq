@@ -7,6 +7,7 @@
 //! CI_STRICT makes CI refuse them.
 #![cfg(uring)]
 
+use moq_net::frame::Frame;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -172,10 +173,10 @@ async fn uring_workers_serve_webtransport_and_raw_quic() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -270,10 +271,10 @@ async fn uring_workers_serve_every_configured_version() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -707,10 +708,10 @@ async fn an_mtls_client_authenticates_without_a_token() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 	let publisher = connect(client().with_publisher(&origin), url.clone()).await;
@@ -785,10 +786,10 @@ async fn traced_session(congestion: Option<moq_tokio::quic::CongestionControl>) 
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 	let publisher = connect(client().with_publisher(&origin), url.clone()).await;

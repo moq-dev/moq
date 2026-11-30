@@ -16,6 +16,7 @@
 //!   one identity, counted across resubscribes to that identity.
 //! - `status`: every `--report`, each path's state, groups read, and last arrival.
 
+use moq_net::frame::Frame;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -240,7 +241,7 @@ async fn produce(track: track::Producer, interval: Duration) -> anyhow::Result<(
 		let start = previous.map_or(millis(), |previous| millis().max(previous + 1));
 		previous = Some(start);
 		let start = moq_net::Timestamp::from_millis(start)?;
-		let group = track.append_group(start, Bytes::copy_from_slice(&sequence.to_be_bytes()))?;
+		let group = track.append_group(Frame::new(start, Bytes::copy_from_slice(&sequence.to_be_bytes())))?;
 		group.finish()?;
 	}
 	Ok(())
