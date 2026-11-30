@@ -923,8 +923,11 @@ impl Connection {
 					// A budget too small for the worst-case packet may still fit a Handshake probe
 					// at this connection's actual sizes, standing in for an Initial probe the
 					// budget cannot carry. Without it, a server that lost the client's Finished
-					// and its ACKs waits for a client probe that may never come.
-					let owes_probe = space_id == SpaceId::Handshake
+					// and its ACKs waits for a client probe that may never come. Only a batch's
+					// first datagram, whose segment the budget caps, may be one: a later one
+					// takes the batch's segment size, which can exceed what is left.
+					let owes_probe = num_datagrams == 0
+						&& space_id == SpaceId::Handshake
 						&& (self.spaces[SpaceId::Handshake].loss_probes > 0
 							|| self.spaces[SpaceId::Initial].loss_probes > 0);
 					let probe_space = owes_probe.then(|| self.handshake_probe_space());
