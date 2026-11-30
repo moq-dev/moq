@@ -134,7 +134,7 @@ arrive, it joins at the shared playhead if it has a `sync.clock` and fits
 within the cap, and plays alone otherwise. Only members showing video, with a
 decoder that hasn't failed, place the playhead; one playing only audio follows
 it when it can and plays alone otherwise, and one with a `sync.clock` showing
-only captions always follows it. A member that dropped out comes back only once
+only captions follows it once another member has placed it. A member that dropped out comes back only once
 it fits with a tenth of its slack under the cap to spare, so one hovering at the
 cap doesn't flicker in and out. The group compares the members' `sync.clock`s with each other only, never
 with the viewer's clock, so a viewer whose clock is off or steps changes
