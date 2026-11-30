@@ -3,9 +3,9 @@
 ## Goal
 
 The nightly Instructions run and `just rs instructions compare` count
-kuic's receive path, its send path, and a handshake over many iterations on
-a warmed connection, and the same source counts the same whether or not
-`mbx` built it. This lands before
+kuic's receive and send paths over many iterations on a warmed connection,
+and a handshake over many fresh pairs of endpoints, and the same source
+counts the same whether or not `mbx` built it. This lands before
 [the route seam](/quest/m3/quic-multipath/routes.md), so the seam's PR finds
 these rows at its merge-base and the nightly series moves here, for a
 reason everyone can name, and not at the seam.
