@@ -1,4 +1,4 @@
-//! Endpoint routing: dispatching short header datagrams to the connection that owns their CID.
+//! Endpoint handshakes and routing short header datagrams to the connection that owns their CID.
 //!
 //! Only `Endpoint::handle` is timed; the routed event is dropped before the connection sees it,
 //! so the same datagrams replay every iteration.
@@ -95,9 +95,24 @@ fn route(connections: usize, cids: usize) -> (Pair, Vec<BytesMut>) {
 	(pair, datagrams)
 }
 
+fn bench_handshake(c: &mut Criterion<ThreadCpu>) {
+	const HANDSHAKES: usize = 64;
+	let mut group = c.benchmark_group("endpoint_handshake");
+	group.throughput(Throughput::Elements(HANDSHAKES as u64));
+	group.bench_function("plaintext", |b| {
+		// Start each handshake from fresh endpoints. Return the pairs so their drop is untimed.
+		b.iter_batched(
+			|| (),
+			|()| std::array::from_fn::<_, HANDSHAKES, _>(|_| Pair::new(Setup::default())),
+			BatchSize::PerIteration,
+		);
+	});
+	group.finish();
+}
+
 criterion_group! {
 	name = benches;
 	config = common::config();
-	targets = bench_route
+	targets = bench_route, bench_handshake
 }
 criterion_main!(benches);

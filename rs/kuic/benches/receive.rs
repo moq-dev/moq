@@ -2,6 +2,7 @@
 
 use std::{task::Poll, time::Duration};
 
+use bytes::Bytes;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use kuic::{VarInt, recv, stream::Dir};
 
@@ -122,13 +123,7 @@ fn bench_lease(c: &mut Criterion<ThreadCpu>) {
 							let mut busy = Duration::ZERO;
 							for _ in 0..iters {
 								pair.server.busy = Duration::ZERO;
-								let target = pair.server.received.finished + streams as u64;
-								for _ in 0..streams {
-									let id = pair.open_uni(&data);
-									pair.client().send_stream(id).finish().unwrap();
-								}
-								pair.drive_until(|pair| pair.server.received.finished >= target);
-								pair.settle();
+								receive(pair, &data, streams);
 								busy += pair.server.busy;
 							}
 							busy
@@ -137,6 +132,48 @@ fn bench_lease(c: &mut Criterion<ThreadCpu>) {
 				);
 			}
 		}
+	}
+	group.finish();
+}
+
+fn receive(pair: &mut Pair, data: &Bytes, streams: usize) {
+	let target = pair.server.received.finished + streams as u64;
+	for _ in 0..streams {
+		let id = pair.open_uni(data);
+		pair.client().send_stream(id).finish().unwrap();
+	}
+	pair.drive_until(|pair| pair.server.received.finished >= target);
+	pair.settle();
+}
+
+/// Two plain-read workloads from `receive_lease`, counting both ends of the exchange.
+fn bench_lease_counted(c: &mut Criterion<ThreadCpu>) {
+	const WARM: usize = 256;
+	const COUNTED: usize = 64;
+	let mut group = c.benchmark_group("receive_lease_counted");
+	for (streams, packets) in [(1, 2), (16, 16)] {
+		let mut pair = None;
+		let data = payload(packets * PACKET);
+		group.throughput(Throughput::Bytes((COUNTED * streams * data.len()) as u64));
+		group.bench_function(
+			BenchmarkId::new(format!("read/streams_{streams}"), format!("packets_{packets}")),
+			|b| {
+				let pair = pair.get_or_insert_with(|| {
+					let mut pair = Pair::new(Setup::default());
+					pair.server.sink = Sink::Read;
+					for _ in 0..WARM {
+						receive(&mut pair, &data, streams);
+					}
+					pair
+				});
+				// CodSpeed counts one call, so put the steady-state loop inside it.
+				b.iter(|| {
+					for _ in 0..COUNTED {
+						receive(pair, &data, streams);
+					}
+				});
+			},
+		);
 	}
 	group.finish();
 }
@@ -354,6 +391,6 @@ fn bench_stop(c: &mut Criterion<ThreadCpu>) {
 criterion_group! {
 	name = benches;
 	config = common::config();
-	targets = bench_loss, bench_lease, bench_evict, bench_evict_churn, bench_reset, bench_reset_debt, bench_stop
+	targets = bench_loss, bench_lease, bench_lease_counted, bench_evict, bench_evict_churn, bench_reset, bench_reset_debt, bench_stop
 }
 criterion_main!(benches);
