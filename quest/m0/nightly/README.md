@@ -358,7 +358,6 @@ New children:
 - [the flapping-peer drill's lost group](/quest/m0/nightly/drill-flapping-not-found.md)
 - [the drill-sensitivity mutation's lite-07 target](/quest/m0/nightly/drill-sensitivity-lite07.md)
 - [the amplification-limited handshake probe](/quest/m0/nightly/quic-amplification-probe.md), quinn `handshakeloss`
-- [the `wire_ack` creep](/quest/m0/nightly/wire-ack-creep.md)
 - [the moq-archive producer bench](/quest/m0/nightly/archive-producer-regression.md)
 - [the ARM TSan lane](/quest/m0/nightly/tsan-arm.md)
 - [B2 throttling](/quest/m0/nightly/b2-throttling.md)
@@ -381,3 +380,32 @@ Accepted: `moq-audio/capture capture_fanout` +15 to 19%. [moq-dev/moq#9670](http
 Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `moq-quic/sent_packets pto_probe_holes` +12.9%.
 
 Read [46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323)'s remaining jobs first at the next triage.
+
+Bisected 2026-11-29 (agent, run unattended; recommendation for review): `moq-quic/wire`
+`wire_ack/packets_2048/ranges_16` and `ranges_128`, which came out slower three nights running.
+Counted user instructions across the timed `deliver` call on one pinned core at every commit in
+`4fba5df..3be969a376` that touched moq-quic, kio, the workspace-hack, or `Cargo.lock`, and user
+cycles at the four Nightly commits. Over the range, `ranges_16` rose 1,080,975 to 1,149,049
+instructions (+6.3%) and `ranges_128` 1,233,544 to 1,328,374 (+7.7%). Accepted, night by night:
+
+- 11-27 (`4fba5df` to `f7a41c3ea5`, +9.6% and +7.5%) is real, and cycles agree here (+8 to 10%).
+  [moq-dev/moq#9709](https://github.com/moq-dev/moq/pull/9709) costs about 23 to 29 instructions
+  per acknowledged packet (+5.7% on `ranges_16`): it counts ECN marks per packet by path and keeps
+  ACK_FREQUENCY bookkeeping for the Data space only. Some of the cost lands in code it never
+  touched (`on_packet_acked`), where whole-program inlining moved. No single spot holds it:
+  replacing `on_acked`'s linear scan with a bounded binary search cost 5 more instructions per
+  packet. [moq-dev/moq#9712](https://github.com/moq-dev/moq/pull/9712) adds 0.8%. Both are
+  correctness fixes worth the cost.
+- 11-28 (`f101d7908e`, +5% and +6.5%, screen only) is noise: instructions and cycles match the
+  night before, and moq-quic's only change was a test.
+- 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) does not reproduce on x86_64.
+  Instructions moved +0.02% and +1.7% (the latter from
+  [moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827)), and cycles held flat. The paired
+  runner is `ubuntu-24.04-arm`, and that night's executable has 6.6 KB more `.text`, so read it as
+  aarch64 code layout, like the `stats/tick` case in
+  [Paired comparison](/bench/README.md#paired-comparison). No ARM Linux host was at hand to
+  confirm. The pairing is night to night, so a repeat would flag only new movement.
+
+The benches build with fat LTO and one codegen unit, so an unrelated commit moves these counts by
+up to 1.3% ([moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779) changed only a test and
+moved `ranges_16` +1.2%). A bisect step smaller than that is noise.
