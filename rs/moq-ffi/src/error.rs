@@ -299,13 +299,6 @@ pub enum MoqError {
 		reason: String,
 	},
 
-	/// A connection was refused during the handshake.
-	#[error("reject: {reason}")]
-	Reject {
-		/// A diagnostic message describing the failure.
-		reason: String,
-	},
-
 	/// The request has already been accepted or rejected.
 	#[error("already responded")]
 	AlreadyResponded,

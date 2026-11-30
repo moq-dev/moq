@@ -194,7 +194,7 @@ async fn run(inner: Arc<Inner>, sender: broadcast::Sender<Item>) {
 /// Decodes at the stream's native size: the rungs share these frames, so
 /// per-rung sizing happens on their side (`Frame::resize`).
 async fn decode(inner: &Inner, sender: &broadcast::Sender<Item>) -> Result<(), Error> {
-	let container = moq_mux::catalog::hang::Container::try_from(&inner.config)?;
+	let container = moq_mux::catalog::hang::Wire::try_from(&inner.config)?;
 
 	// A `Sink` rather than a bare `Decoder`: this loop is a spawned task holding
 	// the codec across every `.await` below, so on a multi-thread runtime it would
@@ -315,7 +315,7 @@ impl Skips {
 ///
 /// An error is the decoder's or the container's, after which the decoder may hold anything.
 async fn decode_group(
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	decoder: &mut moq_video::decode::Sink,
 	group: &mut moq_net::group::Consumer,
 	skips: &mut Skips,
@@ -380,7 +380,10 @@ mod tests {
 		config.coded_width = Some(320);
 		config.coded_height = Some(240);
 		let decoder = crate::Config {
-			decoder: moq_video::decode::Kind::Software,
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			..Default::default()
 		}
 		.decoder();

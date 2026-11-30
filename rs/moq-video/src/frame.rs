@@ -64,7 +64,7 @@ pub struct Frame {
 
 impl Frame {
 	/// A frame shown at `timestamp`.
-	pub fn new(surface: Surface, timestamp: Timestamp) -> Self {
+	pub fn new(timestamp: Timestamp, surface: Surface) -> Self {
 		Self { timestamp, surface }
 	}
 
@@ -3270,7 +3270,7 @@ mod tests {
 		let rgba = vec![0x80u8; 64 * 32 * 4];
 		let surface = Surface::rgba(&rgba, Size::new(64, 32)).unwrap();
 
-		let frame = Frame::new(surface, moq_net::Timestamp::from_micros(1234).unwrap());
+		let frame = Frame::new(moq_net::Timestamp::from_micros(1234).unwrap(), surface);
 		assert_eq!(frame.size(), Size::new(64, 32));
 
 		let scaled = frame
@@ -3290,7 +3290,7 @@ mod tests {
 
 		let size = Size::new(64, 32);
 		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-		let frame = Frame::new(Surface::I420(i420), moq_net::Timestamp::from_micros(0).unwrap());
+		let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420));
 
 		let buffer = frame.surface.into_pixel_buffer().expect("upload a CPU frame");
 		assert_eq!(CVPixelBufferGetWidth(&buffer), 64);

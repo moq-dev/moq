@@ -237,7 +237,7 @@ impl BroadcastState {
 	}
 
 	/// The track serving `key` now, published or requested, read without joining its demand.
-	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::UncountedConsumer<track::TrackState>> {
+	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::ConsumerPassive<track::TrackState>> {
 		if let Some(weak) = Self::live_track(state, key) {
 			return Some(weak.peek());
 		}
@@ -347,7 +347,7 @@ impl Producer {
 
 	/// A watch-only handle to whether anyone reads the broadcast. See [`Demand`].
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.alive.token.consume().uncounted(), self.state.clone())
+		Demand::new(self.alive.token.consume().passive(), self.state.clone())
 	}
 
 	/// Produce a new track and insert it into the broadcast, or `None` while a live track
@@ -1370,8 +1370,8 @@ impl Consumer {
 	pub(super) fn peek_track(
 		&self,
 		key: &track::Key,
-		ended: Option<&kio::UncountedConsumer<track::TrackState>>,
-	) -> Option<kio::UncountedConsumer<track::TrackState>> {
+		ended: Option<&kio::ConsumerPassive<track::TrackState>>,
+	) -> Option<kio::ConsumerPassive<track::TrackState>> {
 		let mut state = self.state.lock();
 		BroadcastState::peek(&mut state, key).or_else(|| ended.filter(|_| state.closing).cloned())
 	}
@@ -1409,7 +1409,7 @@ impl Consumer {
 	pub(super) fn weak(&self) -> WeakConsumer {
 		WeakConsumer {
 			info: self.info.clone(),
-			alive: self.alive.uncounted(),
+			alive: self.alive.passive(),
 			state: self.state.clone(),
 		}
 	}
@@ -1424,7 +1424,7 @@ impl Consumer {
 #[derive(Clone)]
 pub(super) struct WeakConsumer {
 	info: Arc<Info>,
-	alive: kio::UncountedConsumer<()>,
+	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,
 }
 
@@ -1459,7 +1459,7 @@ impl super::WeakEntry for WeakConsumer {
 /// Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
-	alive: kio::UncountedConsumer<()>,
+	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,
 	// This handle's inbox in [`BroadcastState::demands`].
 	inbox: usize,
@@ -1478,7 +1478,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(alive: kio::UncountedConsumer<()>, state: kio::Shared<BroadcastState>) -> Self {
+	fn new(alive: kio::ConsumerPassive<()>, state: kio::Shared<BroadcastState>) -> Self {
 		let inbox = {
 			let mut state = state.lock();
 			let open = state

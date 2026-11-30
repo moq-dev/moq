@@ -53,7 +53,7 @@ pub(super) struct PublisherConfig {
 	/// What the default acceptor grants the peer's connection credential.
 	pub peer_grant: crate::auth::Grant,
 	/// The supervisor's estimate, which a PROBE stream follows.
-	pub estimate: kio::UncountedProducer<crate::session::Estimate>,
+	pub estimate: kio::ProducerPassive<crate::session::Estimate>,
 	/// Whether we dialed: only then does a publication outside our grant abort.
 	pub client: bool,
 	/// Counts the subscriptions the peer holds, for the session's subscriptions peak.
@@ -92,7 +92,7 @@ struct Shared {
 	lister: crate::broadcast::Owner,
 	// The clock the session's timers and auth replies read.
 	runtime: crate::time::Deadlines,
-	estimate: kio::UncountedProducer<crate::session::Estimate>,
+	estimate: kio::ProducerPassive<crate::session::Estimate>,
 	/// The peer's latest PROBE target, which the session's sender probes up to.
 	peer_target: kio::Producer<crate::bandwidth::Rate>,
 	/// Each open PROBE stream's latest target, which `peer_target` follows.
@@ -14461,7 +14461,7 @@ mod serve_group_test {
 				first_id: 0,
 				extensions: false,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			})
 			.unwrap();
@@ -15577,7 +15577,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 
 		let serving = kio::wait(|waiter| publisher.shared.poll_serving_origin(waiter)).await;
@@ -15784,7 +15784,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		// Held open and empty, so each accepted stream waits on its type.
 		let mut opened = Vec::new();
@@ -15821,7 +15821,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: estimate.uncounted(),
+			estimate: estimate.passive(),
 		});
 		ProbeServe::new(publisher.shared.clone(), publisher.runtime.clone(), stream)
 	}
@@ -16156,7 +16156,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 
 		let mut script = Vec::new();
@@ -16295,7 +16295,7 @@ mod tests {
 			peer_setup.set(crate::lite::Setup::default()).unwrap();
 			let (_, goaway) = crate::goaway::Handle::new(true);
 			let publisher = Publisher::new(PublisherConfig {
-				estimate: kio::Producer::default().uncounted(),
+				estimate: kio::Producer::default().passive(),
 				runtime: crate::time::sim(),
 				session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 				origin: scoped,
@@ -16362,7 +16362,7 @@ mod tests {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 			runtime: crate::time::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
@@ -16414,7 +16414,7 @@ mod tests {
 		let sink = SinkSession::new(crate::lite::test_transport::Log::default()).with_datagrams(1200);
 		let log = sink.log.datagrams.clone();
 		let publisher = Publisher::new(PublisherConfig {
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 			runtime: crate::time::sim(),
 			session: crate::driver::Transport::new(sink),
 			origin: origin.consume(),
@@ -16657,7 +16657,7 @@ mod tests {
 					peer_setup.set(crate::lite::Setup::default()).unwrap();
 					let (_, goaway) = crate::goaway::Handle::new(true);
 					let publisher = Publisher::new(PublisherConfig {
-						estimate: kio::Producer::default().uncounted(),
+						estimate: kio::Producer::default().passive(),
 						runtime: crate::time::sim(),
 						session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 						origin: origin.consume(),
@@ -16817,7 +16817,7 @@ mod tests {
 						peer_grant: Default::default(),
 						client: false,
 						subscriptions: Default::default(),
-						estimate: kio::Producer::default().uncounted(),
+						estimate: kio::Producer::default().passive(),
 					});
 					let msg = lite::Subscribe {
 						order: crate::track::Order::Ascending,
@@ -16950,7 +16950,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 
 		let mut script = Vec::new();
@@ -17103,7 +17103,7 @@ mod tests {
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let version = Version::Lite07;
 		let publisher = Publisher::new(PublisherConfig {
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 			runtime: crate::time::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
@@ -17360,7 +17360,7 @@ mod tests {
 		let version = Version::Lite07;
 		let groups = ScriptedSession::new(Vec::new()).with_groups();
 		let publisher = Publisher::new(PublisherConfig {
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 			runtime: crate::time::sim(),
 			session: crate::driver::Transport::new(groups.clone()),
 			origin: origin.consume(),
@@ -17477,7 +17477,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		let run = FetchServe::start(
 			&publisher.shared,
@@ -17547,7 +17547,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		let mut script = Vec::new();
 		lite::Fetch {
@@ -17633,7 +17633,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		let mut script = Vec::new();
 		lite::Fetch {
@@ -18097,7 +18097,7 @@ mod tests {
 			peer_grant: Default::default(),
 			client: false,
 			subscriptions: Default::default(),
-			estimate: kio::Producer::default().uncounted(),
+			estimate: kio::Producer::default().passive(),
 		});
 		(publisher, log)
 	}

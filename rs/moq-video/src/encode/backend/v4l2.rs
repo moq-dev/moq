@@ -409,7 +409,7 @@ impl V4l2 {
 				// whatever went in last, and the timestamp is that frame's own.
 				// Read from the bitstream: drivers set `V4L2_BUF_FLAG_KEYFRAME` unevenly.
 				let keyframe = keyframe_annexb(Codec::H264, &payload);
-				self.ready.push_back(Encoded::new(payload, timestamp, keyframe));
+				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 
 			if buffer.last() {

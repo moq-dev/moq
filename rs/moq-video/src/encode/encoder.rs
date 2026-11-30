@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 use super::Encoded;
-use super::backend::{self, Backend};
+use super::backend;
 use crate::{Color, Device, Error, Frame, FrameRate, Size};
 
 /// Output video codec. `#[non_exhaustive]` so new codecs can be added without
@@ -54,7 +54,7 @@ impl Codec {
 /// strategies can be added without breaking external `match`es.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Kind {
+pub enum Backend {
 	/// Prefer a platform hardware encoder, falling back to OpenH264 when the
 	/// `openh264` feature is enabled.
 	#[default]
@@ -187,8 +187,8 @@ pub struct Config {
 	pub join: std::time::Duration,
 	/// Output codec. Defaults to [`Codec::H264`].
 	pub codec: Codec,
-	/// Which encoder implementation to use. Defaults to [`Kind::Auto`].
-	pub kind: Kind,
+	/// Which encoder implementation to use. Defaults to [`Backend::Auto`].
+	pub backend: Backend,
 	/// How the encoder trades latency for compression. Defaults to
 	/// [`Preset::LowLatency`].
 	pub preset: Preset,
@@ -262,7 +262,7 @@ impl Config {
 			bitrate: None,
 			join: std::time::Duration::from_secs(2),
 			codec: Codec::default(),
-			kind: Kind::Auto,
+			backend: Backend::Auto,
 			preset: Preset::default(),
 			qp_floor: None,
 			color: None,
@@ -319,7 +319,7 @@ impl Config {
 		// Mid-gray, since the picture only has to make the encoder emit its parameter sets.
 		let size = self.size();
 		let i420 = crate::I420::new(size, vec![0x80u8; crate::I420::len(size)?])?;
-		let frame = Frame::new(crate::Surface::I420(i420), moq_net::Timestamp::from_micros(0)?);
+		let frame = Frame::new(moq_net::Timestamp::from_micros(0)?, crate::Surface::I420(i420));
 		Ok(self.probe_frame(frame).await?.0)
 	}
 
@@ -417,7 +417,7 @@ pub(crate) fn default_bitrate(size: Size, framerate: FrameRate, codec: Codec) ->
 /// }
 /// ```
 pub struct Encoder {
-	backend: Box<dyn Backend>,
+	backend: Box<dyn backend::Backend>,
 	codec: Codec,
 	size: Size,
 	bitrate: moq_net::bandwidth::Rate,
@@ -804,7 +804,7 @@ mod tests {
 	/// timestamp identifies the frame it came from.
 	fn gray_frame(width: u32, height: u32, index: u64) -> Frame {
 		let surface = Surface::rgba(&gray_rgba(width, height), Size::new(width, height)).unwrap();
-		Frame::new(surface, at(index))
+		Frame::new(at(index), surface)
 	}
 
 	/// The presentation time of frame `index` at 30fps.
@@ -821,7 +821,7 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn software_encoder_emits_annexb() {
 		let config = Config {
-			kind: Kind::Software,
+			backend: Backend::Software,
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).expect("openh264 is vendored, always available");
@@ -867,7 +867,7 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn encode_i420_surface_emits_annexb() {
 		let config = Config {
-			kind: Kind::Software,
+			backend: Backend::Software,
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
@@ -875,7 +875,7 @@ mod tests {
 		// A mid-gray I420 frame: flat 0x80 across all three planes.
 		let size = Size::new(320, 240);
 		let i420 = I420::new(size, vec![0x80u8; I420::len(size).unwrap()]).unwrap();
-		let frame = Frame::new(Surface::I420(i420), at(0));
+		let frame = Frame::new(at(0), Surface::I420(i420));
 		let mut frames = encoder.encode_all(&frame).unwrap();
 		frames.extend(encoder.flush_all().unwrap());
 		assert!(!frames.is_empty());
@@ -931,7 +931,7 @@ mod tests {
 	#[test]
 	fn unknown_named_encoder_errors() {
 		let config = Config {
-			kind: Kind::Named("definitely_not_a_codec".into()),
+			backend: Backend::Named("definitely_not_a_codec".into()),
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		// Not `NoEncoder`: that reads "no usable video encoder found (tried: )"
@@ -951,7 +951,7 @@ mod tests {
 	#[test]
 	fn videotoolbox_emits_annexb_keyframe() {
 		let config = Config {
-			kind: Kind::Named("videotoolbox".into()),
+			backend: Backend::Named("videotoolbox".into()),
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).expect("videotoolbox is available on macOS");
@@ -998,7 +998,7 @@ mod tests {
 	fn videotoolbox_emits_annexb_keyframe_h265() {
 		let config = Config {
 			codec: Codec::H265,
-			kind: Kind::Named("videotoolbox".into()),
+			backend: Backend::Named("videotoolbox".into()),
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).expect("videotoolbox HEVC is available on macOS");
@@ -1056,7 +1056,7 @@ mod tests {
 	#[test]
 	fn videotoolbox_encodes_surface_zero_copy() {
 		let config = Config {
-			kind: Kind::Named("videotoolbox".into()),
+			backend: Backend::Named("videotoolbox".into()),
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
@@ -1066,7 +1066,7 @@ mod tests {
 			if i == 0 {
 				encoder.cut().unwrap();
 			}
-			let frame = Frame::new(Surface::PixelBuffer(nv12_surface(320, 240)), at(i));
+			let frame = Frame::new(at(i), Surface::PixelBuffer(nv12_surface(320, 240)));
 			frames.extend(encoder.encode_all(&frame).unwrap());
 		}
 		frames.extend(encoder.flush_all().unwrap());
@@ -1086,13 +1086,13 @@ mod tests {
 	#[test]
 	fn openh264_downloads_surface() {
 		let config = Config {
-			kind: Kind::Software,
+			backend: Backend::Software,
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
 
 		encoder.cut().unwrap();
-		let frame = Frame::new(Surface::PixelBuffer(nv12_surface(320, 240)), at(0));
+		let frame = Frame::new(at(0), Surface::PixelBuffer(nv12_surface(320, 240)));
 		let mut frames = encoder.encode_all(&frame).unwrap();
 		frames.extend(encoder.flush_all().unwrap());
 
@@ -1164,7 +1164,7 @@ mod tests {
 	#[ignore = "needs a Media Foundation hardware encoder; see quest/m5/video-hardware.md"]
 	fn mediafoundation_cpu_rgba() {
 		let config = Config {
-			kind: Kind::Named("mediafoundation".into()),
+			backend: Backend::Named("mediafoundation".into()),
 			..Config::new(640, 480, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).expect("hardware H.264 encoder available");
@@ -1212,7 +1212,7 @@ mod tests {
 		let (w, h) = (camera.width(), camera.height());
 
 		let config = Config {
-			kind: Kind::Named("mediafoundation".into()),
+			backend: Backend::Named("mediafoundation".into()),
 			..Config::new(w, h, camera.framerate().unwrap_or(crate::FrameRate::integer(30)))
 		};
 		let mut encoder = Encoder::new(&config).expect("hardware H.264 encoder available");
@@ -1254,7 +1254,7 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn set_bitrate_retunes_software_encoder() {
 		let config = Config {
-			kind: Kind::Software,
+			backend: Backend::Software,
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
@@ -1283,7 +1283,7 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn set_bitrate_before_the_first_frame_is_deferred() {
 		let config = Config {
-			kind: Kind::Software,
+			backend: Backend::Software,
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
@@ -1349,11 +1349,11 @@ mod tests {
 		ready: VecDeque<Encoded>,
 	}
 
-	impl Backend for Delayed {
+	impl backend::Backend for Delayed {
 		fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
 			let payload = bytes::Bytes::from(frame.timestamp.as_micros().unwrap().to_string());
 			self.ready
-				.extend(self.held.replace(Encoded::new(payload, frame.timestamp, cut)));
+				.extend(self.held.replace(Encoded::new(frame.timestamp, payload, cut)));
 			Ok(())
 		}
 
@@ -1381,7 +1381,7 @@ mod tests {
 
 	/// An encoder over a hand-built backend, so a test can pick the buffering
 	/// behavior rather than take whatever this machine's hardware does.
-	fn encoder_with(backend: Box<dyn Backend>, config: &Config) -> Encoder {
+	fn encoder_with(backend: Box<dyn backend::Backend>, config: &Config) -> Encoder {
 		Encoder {
 			backend,
 			codec: config.codec,
@@ -1403,7 +1403,7 @@ mod tests {
 		sizes: std::sync::Arc<std::sync::Mutex<Vec<Size>>>,
 	}
 
-	impl Backend for Scaling {
+	impl backend::Backend for Scaling {
 		fn encode(&mut self, frame: &Frame, _cut: bool) -> Result<(), Error> {
 			self.sizes.lock().unwrap().push(frame.size());
 			Ok(())
@@ -1443,7 +1443,7 @@ mod tests {
 
 		let unlabelled = |size: Size| {
 			let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-			Frame::new(Surface::I420(i420), moq_net::Timestamp::from_micros(0).unwrap())
+			Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420))
 		};
 		let mut config = Config::new(640, 480, crate::FrameRate::new(30, 1).unwrap());
 		config.resize = Some(crate::resize::Config::default());
@@ -1479,7 +1479,7 @@ mod tests {
 		cuts: bool,
 	}
 
-	impl Backend for Recorder {
+	impl backend::Backend for Recorder {
 		fn encode(&mut self, _frame: &Frame, cut: bool) -> Result<(), Error> {
 			self.log.lock().unwrap().push(cut);
 			Ok(())
@@ -1591,7 +1591,7 @@ mod tests {
 	/// A 320x240 gray frame at `micros`, for a source whose rate varies.
 	fn gray_at(micros: u64) -> Frame {
 		let surface = Surface::rgba(&gray_rgba(320, 240), Size::new(320, 240)).unwrap();
-		Frame::new(surface, moq_net::Timestamp::from_micros(micros).unwrap())
+		Frame::new(moq_net::Timestamp::from_micros(micros).unwrap(), surface)
 	}
 
 	/// A source slower than the configured rate (a camera dropping frames in low
@@ -1686,13 +1686,13 @@ mod tests {
 		ready: VecDeque<Encoded>,
 	}
 
-	impl Backend for Counting {
+	impl backend::Backend for Counting {
 		fn encode(&mut self, frame: &Frame, cut: bool) -> Result<(), Error> {
 			self.log.lock().unwrap().push(cut);
 			let keyframe = cut || self.count.is_multiple_of(self.interval);
 			self.count = if keyframe { 1 } else { self.count + 1 };
 			self.ready
-				.push_back(Encoded::new(bytes::Bytes::new(), frame.timestamp, keyframe));
+				.push_back(Encoded::new(frame.timestamp, bytes::Bytes::new(), keyframe));
 			Ok(())
 		}
 
@@ -1777,7 +1777,7 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn openh264_keys_a_slow_source_by_time() {
 		let config = Config {
-			kind: Kind::Software,
+			backend: Backend::Software,
 			join: std::time::Duration::from_secs(1),
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
@@ -1839,7 +1839,7 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn a_mid_stream_cut_emits_an_idr() {
 		let config = Config {
-			kind: Kind::Software,
+			backend: Backend::Software,
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		};
 		// A join far longer than the run, so any IDR here was asked for rather than
@@ -1883,7 +1883,7 @@ mod tests {
 	/// A backend whose every encode fails, to pin what survives one.
 	struct Failing;
 
-	impl Backend for Failing {
+	impl backend::Backend for Failing {
 		fn encode(&mut self, _frame: &Frame, _cut: bool) -> Result<(), Error> {
 			Err(Error::codec(anyhow::anyhow!("no")))
 		}
@@ -2020,7 +2020,7 @@ mod tests {
 			(Size::new(1920, 1080), BT709_DESCRIBED),
 		] {
 			let config = Config {
-				kind: Kind::Named("videotoolbox".into()),
+				backend: Backend::Named("videotoolbox".into()),
 				..Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 			};
 			let mut encoder = Encoder::new(&config).expect("videotoolbox is available on macOS");
@@ -2029,7 +2029,7 @@ mod tests {
 			let surface = crate::frame::Surface::rgba(&rgba, size).unwrap();
 			encoder.cut().unwrap();
 			let frames = encoder
-				.encode_all(&Frame::new(surface, moq_net::Timestamp::from_micros(0).unwrap()))
+				.encode_all(&Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), surface))
 				.unwrap();
 
 			let keyframe = frames.first().expect("a keyframe");
@@ -2053,8 +2053,8 @@ mod tests {
 		// Converted at 720p, so the samples are BT.709.
 		let rgba = vec![0x80u8; big.pixels() as usize * 4];
 		let frame = Frame::new(
-			crate::frame::Surface::rgba(&rgba, big).unwrap(),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			crate::frame::Surface::rgba(&rgba, big).unwrap(),
 		);
 		let scaled = frame.resize(small, &crate::resize::Config::default()).unwrap();
 		assert_eq!(scaled.surface.color(), Some(Color::BT709), "resize keeps the space");
@@ -2062,7 +2062,7 @@ mod tests {
 		// Left to infer, a 480p encoder would write BT.601 over those BT.709
 		// samples, so it refuses them instead.
 		let config = Config {
-			kind: Kind::Software,
+			backend: Backend::Software,
 			..Config::new(small.width, small.height, crate::FrameRate::new(30, 1).unwrap())
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
@@ -2081,7 +2081,7 @@ mod tests {
 
 		// Declaring the real space fixes the label.
 		let config = Config {
-			kind: Kind::Software,
+			backend: Backend::Software,
 			color: Some(Color::BT709),
 			..Config::new(small.width, small.height, crate::FrameRate::new(30, 1).unwrap())
 		};
@@ -2148,10 +2148,10 @@ mod tests {
 			let mut data = vec![y; luma];
 			data.extend(std::iter::repeat_n(u, luma / 4));
 			data.extend(std::iter::repeat_n(v, luma / 4));
-			let frame = Frame::new(Surface::I420(I420::new(source, data).unwrap().with_color(color)), at(0));
+			let frame = Frame::new(at(0), Surface::I420(I420::new(source, data).unwrap().with_color(color)));
 
 			let config = Config {
-				kind: Kind::Software,
+				backend: Backend::Software,
 				color: Some(color),
 				..Config::new(source.width, source.height, rate)
 			};
@@ -2172,7 +2172,7 @@ mod tests {
 				level: 0x1f,
 			});
 			let mut decode = crate::decode::Config::new();
-			decode.kind = crate::decode::Kind::Software;
+			decode.backend = crate::decode::Backend::Software;
 			let mut decoder = crate::decode::Decoder::new(&catalog, &decode).unwrap();
 			let mut decoded = Vec::new();
 			for unit in &encoded {
@@ -2202,7 +2202,7 @@ mod tests {
 
 			// Left to the rung's size guess, the encoder refuses rather than mislabel.
 			let mut guessed = Encoder::new(&Config {
-				kind: Kind::Software,
+				backend: Backend::Software,
 				..Config::new(rung.width, rung.height, rate)
 			})
 			.unwrap();
@@ -2213,7 +2213,7 @@ mod tests {
 
 			// Opened from the frame's label, the rung signals the source's space.
 			let mut encoder = Encoder::new(&Config {
-				kind: Kind::Software,
+				backend: Backend::Software,
 				color: scaled.surface.color(),
 				..Config::new(rung.width, rung.height, rate)
 			})
@@ -2244,9 +2244,9 @@ mod tests {
 			let source = d3d11::upload_bgra(&device, size, &pixels);
 			for backend in ["mediafoundation", "openh264"] {
 				let texture = d3d11::Texture::capture(&device, &source, size).expect("BGRA to NV12");
-				let frame = Frame::new(Surface::Texture(texture), moq_net::Timestamp::from_micros(0).unwrap());
+				let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::Texture(texture));
 				let config = Config {
-					kind: Kind::Named(backend.into()),
+					backend: Backend::Named(backend.into()),
 					color: frame.surface.color(),
 					..Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 				};
@@ -2291,7 +2291,7 @@ mod external_tests {
 		assert!(error.to_string().contains(&device().to_string()), "{error}");
 		let error = config.probe().await.unwrap_err();
 		assert!(error.to_string().contains(&device().to_string()), "{error}");
-		config.kind = Kind::Software;
+		config.backend = Backend::Software;
 		assert!(matches!(Encoder::new(&config), Err(Error::NoEncoder(_))));
 	}
 
@@ -2299,7 +2299,7 @@ mod external_tests {
 	fn refuses_external_frame_on_an_encoder_without_that_device() {
 		let config = {
 			let mut config = Config::new(320, 240, FrameRate::new(30, 1).unwrap());
-			config.kind = Kind::Named("probe".into());
+			config.backend = Backend::Named("probe".into());
 			config
 		};
 		let mut encoder = Encoder::new(&config).unwrap();
@@ -2321,8 +2321,8 @@ mod external_tests {
 		.unwrap();
 		let (image, _) = slot.publish(Timeline::new(1, 2).unwrap()).unwrap();
 		let frame = Frame::new(
-			crate::Surface::Vulkan(image),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			crate::Surface::Vulkan(image),
 		);
 		let error = encoder.encode_all(&frame).unwrap_err();
 		assert!(error.to_string().contains(&device().to_string()), "{error}");

@@ -24,7 +24,7 @@
 use bytes::Bytes;
 use moq_net::Timestamp;
 
-use super::decoder::{Config, Kind};
+use super::decoder::{Backend as Choice, Config};
 use crate::device::Drives;
 use crate::{Error, Frame, Size};
 
@@ -379,15 +379,15 @@ impl<'a> Attempt<'a> {
 /// order and falling back until one succeeds. Candidates that don't support the
 /// codec are skipped before they're even tried.
 pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
-	let attempts: Vec<Attempt> = match &config.kind {
-		Kind::Auto => HARDWARE
+	let attempts: Vec<Attempt> = match &config.backend {
+		Choice::Auto => HARDWARE
 			.iter()
 			.map(Attempt::hardware)
 			.chain(SOFTWARE.iter().map(Attempt::software))
 			.collect(),
-		Kind::Hardware => HARDWARE.iter().map(Attempt::hardware).collect(),
-		Kind::Software => SOFTWARE.iter().map(Attempt::software).collect(),
-		Kind::Named(name) => HARDWARE
+		Choice::Hardware => HARDWARE.iter().map(Attempt::hardware).collect(),
+		Choice::Software => SOFTWARE.iter().map(Attempt::software).collect(),
+		Choice::Named(name) => HARDWARE
 			.iter()
 			.map(Attempt::hardware)
 			.chain(SOFTWARE.iter().chain(NAMED_ONLY.iter()).map(Attempt::software))
@@ -488,8 +488,8 @@ fn select(stream: &Stream, attempts: Vec<Attempt>, config: &Config) -> Result<Bo
 	tried.append(&mut passed);
 	if tried.is_empty() {
 		let available = available_names(codec);
-		return match &config.kind {
-			Kind::Named(name) => Err(Error::UnknownDecoder {
+		return match &config.backend {
+			Choice::Named(name) => Err(Error::UnknownDecoder {
 				name: name.clone(),
 				codec,
 				available: available.join(", "),
@@ -726,7 +726,7 @@ mod tests {
 	#[test]
 	fn an_unknown_name_names_itself_and_the_alternatives() {
 		let mut config = Config::new();
-		config.kind = Kind::Named("vappi".to_owned());
+		config.backend = Choice::Named("vappi".to_owned());
 
 		match open(&Codec::H264.into(), &config) {
 			Err(Error::UnknownDecoder { name, codec, available }) => {
@@ -746,13 +746,13 @@ mod tests {
 	#[test]
 	fn disabled_software_backend_is_not_selected() {
 		let mut config = Config::new();
-		config.kind = Kind::Software;
+		config.backend = Choice::Software;
 		assert!(matches!(
 			open(&Codec::H264.into(), &config),
 			Err(Error::UnsupportedCodec(_))
 		));
 
-		config.kind = Kind::Named("openh264".to_owned());
+		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(
 			open(&Codec::H264.into(), &config),
 			Err(Error::UnknownDecoder { .. })
@@ -764,7 +764,7 @@ mod tests {
 	#[test]
 	fn every_candidate_faulting_reports_why() {
 		let mut config = Config::new();
-		config.kind = Kind::Named("driverless".to_owned());
+		config.backend = Choice::Named("driverless".to_owned());
 
 		match select(&Codec::H264.into(), vec![Attempt::hardware(&DRIVERLESS)], &config) {
 			Err(Error::NoDecoder(tried)) => {

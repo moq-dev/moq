@@ -301,7 +301,6 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-freeze `moq-lite-07` vs
 
 ## Required
 
-- [The subscribe model covers groups keyed by frame 0](/quest/m2/verify-subscribe-frame0-keys.md) - runs `/verify-subscribe` against #9848's rekeying and fixes any counterexample before the wire freezes
 - [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants.md) - extracts and proves strict lite-07 wire-affecting invariants (or fixes counterexamples) with `kio::model` and Verus before the wire freezes
 
 ## Related

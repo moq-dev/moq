@@ -449,7 +449,7 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 	}
 	video, err := moqvideo.NewProducer(ctx, catalogProducer, moqvideo.ProducerOptions{
 		Input:     moqvideo.EncoderInput{Format: moqvideo.RgbaPixelFormat(), Width: 320, Height: 240, Framerate: moqvideo.FrameRate{Numerator: 30000, Denominator: 1001}},
-		Output:    moqvideo.EncoderOutput{Codec: moqvideo.H264Codec(), Kind: moqvideo.SoftwareEncoder()},
+		Output:    moqvideo.EncoderOutput{Codec: moqvideo.H264Codec(), Backend: moqvideo.SoftwareEncoder()},
 		Track:     &track,
 		Bandwidth: nil,
 	})
@@ -1836,7 +1836,7 @@ func TestNativeEncodersServeARenewal(t *testing.T) {
 	camera := "camera"
 	videoOptions := moqvideo.ProducerOptions{
 		Input:  moqvideo.EncoderInput{Format: moqvideo.RgbaPixelFormat(), Width: 320, Height: 240, Framerate: moqvideo.FrameRate{Numerator: 30, Denominator: 1}},
-		Output: moqvideo.EncoderOutput{Codec: moqvideo.H264Codec(), Kind: moqvideo.SoftwareEncoder()},
+		Output: moqvideo.EncoderOutput{Codec: moqvideo.H264Codec(), Backend: moqvideo.SoftwareEncoder()},
 	}
 	namedVideo := videoOptions
 	namedVideo.Track = &camera

@@ -207,7 +207,7 @@ impl Vaapi {
 				}
 				for (key, surface) in pictures {
 					let timestamp = self.submitted.restore(key)?;
-					self.ready.push_back(Frame::new(surface, timestamp));
+					self.ready.push_back(Frame::new(timestamp, surface));
 				}
 				Ok(())
 			}
@@ -313,7 +313,7 @@ impl Vaapi {
 		for frame in decoded {
 			let i420 = I420::from_nv12(&frame.data, crate::Size::new(frame.width, frame.height))?;
 			let timestamp = self.submitted.restore(frame.timestamp)?;
-			self.ready.push_back(Frame::new(Surface::I420(i420), timestamp));
+			self.ready.push_back(Frame::new(timestamp, Surface::I420(i420)));
 		}
 		Ok(())
 	}
@@ -336,8 +336,8 @@ fn share(exported: Vec<ExportedFrame>) -> anyhow::Result<Vec<(u64, Surface)>> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::decode::{Config as DecodeConfig, Kind as DecodeKind};
-	use crate::encode::{Config as EncodeConfig, Encoder, Kind as EncodeKind};
+	use crate::decode::{Backend as DecodeBackend, Config as DecodeConfig};
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
 
 	/// Real hardware only: skip on a box with no libva or no VA-API H.264 decode
 	/// entrypoint, so these are no-ops on CI and validate on an Intel or AMD box.
@@ -347,7 +347,7 @@ mod tests {
 
 	fn decode_config() -> DecodeConfig {
 		DecodeConfig {
-			kind: DecodeKind::Named(NAME.into()),
+			backend: DecodeBackend::Named(NAME.into()),
 			output: Output::Cpu,
 			..DecodeConfig::new()
 		}
@@ -361,7 +361,7 @@ mod tests {
 	}
 
 	/// On a host with no usable VA stack, opening must return an `Err` (so
-	/// `Kind::Auto` falls through to openh264) rather than panicking inside libva.
+	/// `Backend::Auto` falls through to openh264) rather than panicking inside libva.
 	/// A no-op on a box that does have one.
 	#[test]
 	fn missing_driver_errors_instead_of_panicking() {
@@ -423,7 +423,7 @@ mod tests {
 		let expected = I420::from_rgba(&rgba, w * 4, crate::Size::new(w, h)).unwrap();
 
 		let mut encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -435,7 +435,7 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			let surface = Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = Frame::new(surface, Timestamp::from_micros(i * 33_333).unwrap());
+			let frame = Frame::new(Timestamp::from_micros(i * 33_333).unwrap(), surface);
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				decoded.extend(decoder.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap());
 			}
@@ -476,7 +476,7 @@ mod tests {
 		let rgba = gradient_rgba(w, h);
 
 		let mut encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -490,7 +490,7 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			let surface = Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = Frame::new(surface, Timestamp::from_micros(i * 33_333).unwrap());
+			let frame = Frame::new(Timestamp::from_micros(i * 33_333).unwrap(), surface);
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				let (payload, timestamp) = (encoded.payload, encoded.timestamp);
 				exported.extend(exporting.decode_all(payload.clone(), timestamp, i == 0).unwrap());
@@ -607,7 +607,7 @@ mod tests {
 			let (w, h) = (320u32, 240u32);
 			let rgba = gradient_rgba(w, h);
 			let mut encoder = Encoder::new(&EncodeConfig {
-				kind: EncodeKind::Software,
+				backend: EncodeBackend::Software,
 				..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 			})
 			.unwrap();
@@ -619,7 +619,7 @@ mod tests {
 				}
 				let surface = Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
 				let timestamp = Timestamp::from_micros(i * 33_333).unwrap();
-				for encoded in encoder.encode_all(&Frame::new(surface, timestamp)).unwrap() {
+				for encoded in encoder.encode_all(&Frame::new(timestamp, surface)).unwrap() {
 					let decoded = decoder.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap();
 					let timestamps: Vec<Timestamp> = decoded.iter().map(|frame| frame.timestamp).collect();
 					assert_eq!(timestamps, [timestamp], "picture {i} was held back");

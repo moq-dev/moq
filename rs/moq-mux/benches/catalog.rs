@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use moq_mux::catalog::Stream;
-use moq_mux::catalog::hang::Container;
+use moq_mux::catalog::hang::Wire;
 use moq_mux::container::Kind;
 use moq_net::Timestamp;
 
@@ -42,7 +42,7 @@ const RISES: u64 = 1000;
 struct Fanout {
 	_broadcast: moq_net::broadcast::Producer,
 	_catalog: moq_mux::catalog::Producer,
-	tracks: Vec<moq_mux::container::Producer<Container, hang::catalog::VideoConfig>>,
+	tracks: Vec<moq_mux::container::Producer<Wire, hang::catalog::VideoConfig>>,
 	subscribers: Vec<moq_mux::catalog::Consumer>,
 	waiter: kio::Waiter,
 }
@@ -61,7 +61,7 @@ impl Fanout {
 				if references {
 					config.broadcast = Some(moq_net::path::Relative::new(&format!("./source-{index}")).unwrap());
 				}
-				catalog.video(track, Container::legacy(Kind::Video), config).unwrap()
+				catalog.video(track, Wire::legacy(Kind::Video), config).unwrap()
 			})
 			.collect();
 		let mut readers = Vec::new();
@@ -90,7 +90,7 @@ impl Fanout {
 	/// Every frame is reordered by `frame` ms, after an in-order first frame, so jitter rises 1 ms
 	/// each. The cut publishes it.
 	fn rise(&mut self, frame: u64) {
-		let delay = Timestamp::from_millis(frame).unwrap();
+		let delay = std::time::Duration::from_millis(frame);
 		for track in &mut self.tracks {
 			track.reorder(delay);
 			track.cut(None).unwrap();
@@ -186,7 +186,7 @@ const UNRESOLVED: [usize; 3] = [1, 64, 1024];
 struct Unresolved {
 	_broadcast: moq_net::broadcast::Producer,
 	_catalog: moq_mux::catalog::Producer,
-	tracks: Vec<moq_mux::container::Producer<Container, hang::catalog::VideoConfig>>,
+	tracks: Vec<moq_mux::container::Producer<Wire, hang::catalog::VideoConfig>>,
 }
 
 impl Unresolved {
@@ -198,7 +198,7 @@ impl Unresolved {
 			.map(|index| {
 				let info = reserved.track_info(hang::catalog::PRIORITY.video);
 				let track = broadcast.create_track(format!("v{index}"), info).unwrap();
-				reserved.video(track, Container::legacy(Kind::Video), None).unwrap()
+				reserved.video(track, Wire::legacy(Kind::Video), None).unwrap()
 			})
 			.collect();
 		Self {
@@ -244,7 +244,7 @@ fn bench_write_order(c: &mut Criterion) {
 							let info = catalog.track_info(hang::catalog::PRIORITY.video);
 							let track = broadcast.create_track(format!("v{index}"), info).unwrap();
 							let config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
-							catalog.video(track, Container::legacy(Kind::Video), config).unwrap()
+							catalog.video(track, Wire::legacy(Kind::Video), config).unwrap()
 						})
 						.collect();
 					(broadcast, catalog, producers)

@@ -810,7 +810,10 @@ class SmokeTest {
                                 framerate = VideoFrameRate(30u, 1u),
                             ),
                         output =
-                            VideoEncoderOutput(codec = VideoCodec.h264(), kind = softwareEncoder),
+                            VideoEncoderOutput(
+                                codec = VideoCodec.h264(),
+                                backend = softwareEncoder,
+                            ),
                     )
                 val video = VideoProducer.open(catalog, camera.copy(track = "camera"))
                 late = broadcast.consume().subscribeTrack("camera", null)
@@ -1600,7 +1603,7 @@ class SmokeTest {
                                 output =
                                     VideoEncoderOutput(
                                         codec = VideoCodec.h264(),
-                                        kind = softwareEncoder,
+                                        backend = softwareEncoder,
                                     ),
                                 track = "camera",
                                 bandwidth = null,
