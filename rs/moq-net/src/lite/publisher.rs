@@ -11168,7 +11168,7 @@ mod serve_group_test {
 		for start in [0, 1000, 2000, 3000] {
 			let mut group = track.create_empty(group::Info { start }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish_at(start + 1000).unwrap();
 		}
@@ -11287,7 +11287,7 @@ mod serve_group_test {
 			.expect("the handler is asked for the group the source lacks");
 		let mut group = restore.accept(1000, None).unwrap().expect("not yet held");
 		group
-			.write_frame(Timestamp::from_millis(1000).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 		drop(restore);
@@ -11316,7 +11316,7 @@ mod serve_group_test {
 		for start in [1000, 2000, 3000] {
 			let mut group = track.create_empty(group::Info { start }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish_at(start + 1000).unwrap();
 		}
