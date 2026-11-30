@@ -55,8 +55,6 @@ var (
 	ErrConnect = ffi.ErrMoqErrorConnect
 	// ErrBind is returned when the server fails to bind its listening address.
 	ErrBind = ffi.ErrMoqErrorBind
-	// ErrReject is returned when a session is refused during the handshake.
-	ErrReject = ffi.ErrMoqErrorReject
 	// ErrAlreadyResponded is returned when a request is used after it was accepted or rejected.
 	ErrAlreadyResponded = ffi.ErrMoqErrorAlreadyResponded
 	// ErrCodec is returned when codec configuration or bitstream parsing fails.

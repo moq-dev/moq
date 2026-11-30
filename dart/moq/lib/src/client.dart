@@ -37,8 +37,12 @@ final class ConnectOptions {
   /// rides AUTH. Replace them before they expire through [Moq.tokens].
   final List<String>? tokens;
 
-  /// How long one connect may take, dial and handshake together; zero waits forever.
+  /// How long one connect may take, dial and handshake together. Null uses 30s,
+  /// and zero is refused.
   final Duration? timeout;
+
+  /// Wait forever for a connect instead. Refused with [timeout] set.
+  final bool timeoutUnlimited;
 
   /// Happy Eyeballs: how long before the next resolved address is also dialed.
   final Duration? race;
@@ -77,6 +81,7 @@ final class ConnectOptions {
     this.versions,
     this.tokens,
     this.timeout,
+    this.timeoutUnlimited = false,
     this.race,
     this.resolutionDelay,
     this.tls,
@@ -93,6 +98,7 @@ final class ConnectOptions {
     versions: versions ?? const [],
     tokens: tokens ?? const [],
     timeout: timeout,
+    timeoutUnlimited: timeoutUnlimited,
     race: race,
     resolutionDelay: resolutionDelay,
     tls: tls ?? ClientTls(),
@@ -114,10 +120,16 @@ final class QuicConfig {
   /// tracks may want this raised.
   final int? maxStreams;
 
-  /// How long an idle QUIC connection survives before it is dropped.
+  /// How long an idle QUIC connection survives before it is dropped. Null uses
+  /// 10s, and zero is refused.
   final Duration? idleTimeout;
 
-  /// How often an idle QUIC connection sends a PING; zero uses the default.
+  /// Never drop an idle connection locally; the peer's idle timeout still
+  /// applies. Refused with [idleTimeout] set.
+  final bool idleTimeoutUnlimited;
+
+  /// How often an idle QUIC connection sends a PING; null derives it from the
+  /// idle timeout both ends settle on, and zero is refused.
   final Duration? pingInterval;
 
   /// UDP generic segmentation offload; null leaves the choice to the backend.
@@ -139,6 +151,7 @@ final class QuicConfig {
   const QuicConfig({
     this.maxStreams,
     this.idleTimeout,
+    this.idleTimeoutUnlimited = false,
     this.pingInterval,
     this.gso,
     this.mtuDiscovery,
@@ -150,6 +163,7 @@ final class QuicConfig {
   MoqQuicConfig get _ffi => MoqQuicConfig(
     maxStreams: maxStreams,
     idleTimeout: idleTimeout,
+    idleTimeoutUnlimited: idleTimeoutUnlimited,
     pingInterval: pingInterval,
     gso: gso,
     mtuDiscovery: mtuDiscovery,

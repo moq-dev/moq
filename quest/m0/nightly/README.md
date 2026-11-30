@@ -358,7 +358,6 @@ New children:
 - [the flapping-peer drill's lost group](/quest/m0/nightly/drill-flapping-not-found.md)
 - [the amplification-limited handshake probe](/quest/m0/nightly/quic-amplification-probe.md), quinn `handshakeloss`
 - [the `wire_ack` creep](/quest/m0/nightly/wire-ack-creep.md)
-- [the moq-archive producer bench](/quest/m0/nightly/archive-producer-regression.md)
 
 Owned elsewhere:
 - Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
@@ -376,5 +375,24 @@ Fixed on `main` since:
 Accepted: `moq-audio/capture capture_fanout` +15 to 19%. [moq-dev/moq#9670](https://github.com/moq-dev/moq/pull/9670) added kio's `sim` feature to moq-audio's dev-dependencies, and Cargo applies dev-dependencies to bench builds; release builds never carry it.
 
 Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `kuic/sent_packets pto_probe_holes` +12.9%.
+
+Accepted 2026-11-29 (agent recommendation, for review): `moq-archive/producer`'s six cases
++21 to 30% against `f101d7908e`. Counted in user instructions on one pinned core, for one track
+of 100 two-frame groups, `Producer::run` cost 3.12M at `f101d7908e`, 3.37M after
+[moq-dev/moq#9877](https://github.com/moq-dev/moq/pull/9877) (bisected), and 4.12M after
+[moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848);
+[moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719) changed nothing. Both are fixed
+costs per group per reading cursor:
+- #9877, about 2,500 instructions: a key-order cursor's floor moves with every group it reads, so
+  it re-counts what it admits in the track's `Admits`, the price of no longer pausing ingest for a
+  group every subscriber passes over.
+- #9848, about 7,400 instructions: frame-0 keys leave a hole between consecutive groups, which the
+  cursor judges through the deferred-miss path (`Misses::judge`, `Deferred`, the ledger). Contiguous
+  keys cost 2.70M, below the old 3.37M; a hole of 1 and of 999 cost the same.
+
+The bench's groups are two 64-byte frames, so this overhead is a quarter of its work. A video
+group's many frames dilute it; a one-frame group, such as a catalog track's, pays it in full, about
+10,000 instructions per group per reader. The bench's comment now says so. Nightly's next base carries the cost,
+so it will not flag it again.
 
 Read [46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323)'s remaining jobs first at the next triage.
