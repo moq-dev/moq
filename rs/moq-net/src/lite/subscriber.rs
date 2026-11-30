@@ -6609,16 +6609,23 @@ mod tests {
 		}
 	}
 
-	/// A lite-05 SUBSCRIBE_END above every group the feed carried ends the drained copy just past
-	/// the group it names, which may be inclusive, not past the highest group received, so the
-	/// groups up to it stay fetchable upstream.
+	/// A lite-05 SUBSCRIBE_END, which may be inclusive, bounds the drained copy where it says when
+	/// the copy reached the group below it (or it ends at 0), and otherwise just past the group it
+	/// names, not past the highest group received: the groups up to it stay fetchable upstream.
 	#[kio::test]
 	async fn a_lite05_end_past_the_feed_bounds_the_drained_copy() {
+		// The group the feed carried, the end its publisher sent, and where the copy ends.
+		for (carried, sent, ends) in [(Some(2), 6, 7), (Some(5), 6, 6), (None, 0, 0)] {
+			lite05_end_bounds_the_drained_copy(carried, sent, ends).await;
+		}
+	}
+
+	async fn lite05_end_bounds_the_drained_copy(carried: Option<u64>, sent: u64, ends: u64) {
 		let version = Version::Lite05;
 		let mut responses = Vec::new();
 		for response in [
 			lite::SubscribeResponse::Start(start_answer(version, None)),
-			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6, error: None }),
+			lite::SubscribeResponse::End(lite::SubscribeEnd { group: sent, error: None }),
 		] {
 			response
 				.encode(
@@ -6632,11 +6639,13 @@ mod tests {
 		let broadcast = crate::broadcast::Info::new().produce();
 		let request = broadcast.reserve_track("video").unwrap();
 		let serving = ServeLoop::new(&serve, request, crate::track::Info::default());
-		let mut group = serving.serving.create_empty(group::Info { start: 2 }).unwrap();
-		group
-			.write_frame(crate::Timestamp::unscaled(2), b"2".as_slice())
-			.unwrap();
-		group.finish().unwrap();
+		if let Some(carried) = carried {
+			let mut group = serving.serving.create_empty(group::Info { start: carried }).unwrap();
+			group
+				.write_frame(crate::Timestamp::unscaled(carried), b"g".as_slice())
+				.unwrap();
+			group.finish().unwrap();
+		}
 		let track = broadcast.consume().track("video").unwrap();
 		// A reader keeps the copy wanted, so the run ends by draining rather than idling.
 		let _reader = track.clone().subscribe(None).await.unwrap();
@@ -6656,7 +6665,7 @@ mod tests {
 			}
 		})
 		.await;
-		assert_eq!(track.final_key(), Some(7));
+		assert_eq!(track.final_key(), Some(ends), "{carried:?} then END({sent})");
 	}
 
 	/// Answer a SUBSCRIBE under another identity with a finished, empty track, but only read the
@@ -15114,17 +15123,25 @@ impl TrackServeRun {
 						},
 						ServeEnd::Finished => {
 							// A lite-05 end may be inclusive, so it is declared only once the tail
-							// drained, just past the group it names: every group up to it this feed
-							// never carried stays fetchable upstream, which answers one past an
-							// exclusive end as missing. A higher group received ends the track at
-							// the highest instead.
+							// drained. A copy that reached the group below it (or an end of 0) reads
+							// it as exclusive, so a complete feed forwards the end it was given;
+							// otherwise it ends just past the group named, which stays fetchable
+							// upstream (one past an exclusive end answers as missing). A higher
+							// group received ends the track at the highest instead.
 							if self.serve.subscriber.version == Version::Lite05
 								&& let Sub::Active(active) = &serve_loop.sub
 								&& let Some(end) = &active.end
-								&& let Some(past) = end.group.checked_add(1)
 							{
-								let error = end.error.clone().map(Error::from);
-								let _ = serve_loop.serving.end_at(Position::group(past), error);
+								let reached = (serve_loop.serving.largest())
+									.is_some_and(|largest| largest.group.saturating_add(1) >= end.group);
+								let at = match end.group == 0 || reached {
+									true => Some(end.group),
+									false => end.group.checked_add(1),
+								};
+								if let Some(at) = at {
+									let error = end.error.clone().map(Error::from);
+									let _ = serve_loop.serving.end_at(Position::group(at), error);
+								}
 							}
 							// Lite-07 declared the end already, which this leaves as it is.
 							let _ = serve_loop.serving.finish_shared();
