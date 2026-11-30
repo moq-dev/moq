@@ -148,7 +148,7 @@ impl Endpoint {
 			runtime.clone(),
 			forward,
 		);
-		let driver = EndpointDriver(rc.clone());
+		let driver = EndpointDriver(rc.clone(), None);
 		runtime.spawn(
 			async {
 				if let Err(e) = driver.await {
@@ -284,7 +284,7 @@ impl Endpoint {
 		self.close_now(error_code, reason);
 		let endpoint = self.clone();
 		async move {
-			endpoint.wait_all_draining_reporting().await;
+			endpoint.wait_all_draining().await;
 			endpoint.inner.slot.release();
 			let state = &mut *endpoint.inner.state.lock().unwrap();
 			// A rebind keeps the old socket until traffic arrives on the new one.
@@ -307,6 +307,13 @@ impl Endpoint {
 			error_code,
 			reason: reason.to_string(),
 		};
+		// The driver times the stall from here, on its own runtime since this caller may have none.
+		// Woken before the connections, which a runtime favors the later wakes of, so their closes
+		// still go out first.
+		endpoint.closed_at = Some(Instant::now());
+		if let Some(driver) = &endpoint.driver {
+			driver.wake_by_ref();
+		}
 		for sender in endpoint.recv_state.connections.senders.values() {
 			// Ignoring errors from dropped connections
 			let _ = sender.send(ConnectionEvent::Close {
@@ -360,23 +367,6 @@ impl Endpoint {
 		.await
 	}
 
-	/// [`wait_all_draining`](Self::wait_all_draining), logging once who it waits on if that takes
-	/// [`CLOSE_STALL`].
-	async fn wait_all_draining_reporting(&self) {
-		let wait = self.wait_all_draining();
-		tokio::pin!(wait);
-		// The drain is polled first, and the timer armed only once it pends, on the endpoint's
-		// runtime rather than the caller's, which may have none. A runtime that stopped has ended
-		// every connection, so its close never reaches the timer.
-		tokio::select! {
-			biased;
-			() = &mut wait => return,
-			() = async { self.inner.runtime.sleep(CLOSE_STALL).await } => {}
-		}
-		self.inner.report_stall();
-		wait.await;
-	}
-
 	/// Set the client configuration [`dial`](Self::dial) uses, so tests need not carry it
 	#[cfg(test)]
 	pub(crate) fn set_default_client_config(&self, config: client::Config) {
@@ -417,13 +407,18 @@ impl Endpoint {
 /// an I/O error occurs.
 #[must_use = "endpoint drivers must be spawned for I/O to occur"]
 #[derive(Debug)]
-pub(crate) struct EndpointDriver(pub(crate) EndpointRef);
+pub(crate) struct EndpointDriver(
+	pub(crate) EndpointRef,
+	/// Times a close that has not finished, for its stall log
+	Option<Pin<Box<kio::clock::Sleep>>>,
+);
 
 impl Future for EndpointDriver {
 	type Output = Result<(), io::Error>;
 
 	fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-		let mut endpoint = self.0.state.lock().unwrap();
+		let this = self.get_mut();
+		let mut endpoint = this.0.state.lock().unwrap();
 		match endpoint.driver.as_mut() {
 			Some(old_waker) => old_waker.clone_from(cx.waker()),
 			None => endpoint.driver = Some(cx.waker().clone()),
@@ -431,14 +426,26 @@ impl Future for EndpointDriver {
 
 		let now = Instant::now();
 		let mut keep_going = false;
-		keep_going |= endpoint.drive_recv(cx, &self.0.slot, now)?;
+		keep_going |= endpoint.drive_recv(cx, &this.0.slot, now)?;
 		keep_going |= endpoint.handle_events(cx);
+
+		if let Some(closed_at) = endpoint.closed_at.take() {
+			this.1 = Some(Box::pin(kio::clock::sleep_until(closed_at.saturating_add(CLOSE_STALL))));
+		}
+		if let Some(stall) = &mut this.1
+			&& stall.as_mut().poll(cx).is_ready()
+		{
+			this.1 = None;
+			if !endpoint.all_draining() {
+				endpoint.report_stall();
+			}
+		}
 
 		if !endpoint.recv_state.incoming.is_empty() {
 			endpoint.incoming_waiters.wake();
 		}
 
-		if self.0.ref_count.load(Ordering::Relaxed) == 0 && endpoint.is_idle() {
+		if this.0.ref_count.load(Ordering::Relaxed) == 0 && endpoint.is_idle() {
 			Poll::Ready(Ok(()))
 		} else {
 			drop(endpoint);
@@ -498,25 +505,6 @@ pub(crate) struct EndpointInner {
 }
 
 impl EndpointInner {
-	/// Log every connection a close that outlasted [`CLOSE_STALL`] still waits on and where each
-	/// stands. Only a log: the close itself is never cut short.
-	fn report_stall(&self) {
-		let endpoint = self.state.lock().unwrap();
-		let connections = &endpoint.recv_state.connections;
-		tracing::warn!(
-			senders = connections.senders.len(),
-			draining = connections.draining.len(),
-			pending_accepts = endpoint.pending_accepts,
-			incoming = endpoint.recv_state.incoming.len(),
-			"endpoint close is still waiting for connections to stop being active",
-		);
-		for (handle, watch) in &connections.watches {
-			if !connections.draining.contains(handle) {
-				tracing::warn!(handle = handle.0, "active: {}", watch.describe());
-			}
-		}
-	}
-
 	pub(crate) fn accept(&self, incoming: kuic::endpoint::Incoming) -> Result<Connecting, ConnectionError> {
 		let mut response_buffer = Vec::new();
 
@@ -607,6 +595,8 @@ pub(crate) struct State {
 	events: mpsc::UnboundedReceiver<(ConnectionHandle, EndpointEvent)>,
 	/// Connections in the process of being accepted
 	pending_accepts: usize,
+	/// When a close began, until the driver arms its stall timer from it
+	closed_at: Option<Instant>,
 	/// QUIC-LB forwarding to and from the other servers behind this one's address
 	forward: Option<Forward>,
 }
@@ -698,6 +688,24 @@ impl State {
 
 	fn is_idle(&self) -> bool {
 		self.recv_state.connections.is_empty() && self.pending_accepts == 0
+	}
+
+	/// Log every connection a close that outlasted [`CLOSE_STALL`] still waits on and where each
+	/// stands. Only a log: the close itself is never cut short.
+	fn report_stall(&self) {
+		let connections = &self.recv_state.connections;
+		tracing::warn!(
+			senders = connections.senders.len(),
+			draining = connections.draining.len(),
+			pending_accepts = self.pending_accepts,
+			incoming = self.recv_state.incoming.len(),
+			"endpoint close is still waiting for connections to stop being active",
+		);
+		for (handle, watch) in &connections.watches {
+			if !connections.draining.contains(handle) {
+				tracing::warn!(handle = handle.0, "active: {}", watch.describe());
+			}
+		}
 	}
 
 	/// Whether no connection is still active, nor any attempt left that could become one
@@ -881,6 +889,7 @@ impl EndpointRef {
 				driver: None,
 				recv_state,
 				pending_accepts: 0,
+				closed_at: None,
 				forward,
 			}),
 		}))

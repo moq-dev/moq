@@ -2137,6 +2137,8 @@ async fn close_does_not_wait_on_a_dead_driver() {
 #[test]
 fn close_after_its_runtime_stopped_returns() {
 	let _guard = subscribe();
+	// Real sockets on an unpaused runtime run host timers.
+	kio::clock::host_time();
 
 	let runtime = rt_threaded();
 	let (server, _conns) = runtime.block_on(async {
