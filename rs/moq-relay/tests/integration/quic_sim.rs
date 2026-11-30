@@ -75,21 +75,18 @@ fn two_relays() {
 	});
 }
 
-/// A reader of every group, in key order, behind two relays reads the first group once a
-/// holder's live join warmed relay B's copy of a time-keyed track at it: at once, or past the
-/// gap that says nothing sits below it. The track keeps every group, so only relay A's answer
+/// A reader of every group, in key order, behind two relays reads the first group first, never
+/// a gap below it, once a holder's live join warmed relay B's copy of a time-keyed track at it. The track keeps every group, so only relay A's answer
 /// to B's range update says what lies below. Every hop is lossy, under two seeds.
 #[test]
-fn a_reader_behind_a_warmed_relay_moves_past_key_zero() {
+fn a_reader_behind_a_warmed_relay_starts_at_the_first_group() {
 	memory::run(|| async {
 		for seed in 0..2 {
 			let stage = std::cell::Cell::new("starting");
 			let item = kio::clock::timeout(TIMEOUT, warmed(seed, &stage))
 				.await
 				.unwrap_or_else(|_| panic!("seed {seed}: stalled at {}", stage.get()));
-			let group = format!("group {WARMED_KEY}");
-			let past = item.starts_with(&format!("gap 0..{WARMED_KEY} ")) && item.ends_with(&format!(", then {group}"));
-			assert!(item == group || past, "seed {seed}: {item}");
+			assert_eq!(item, format!("group {WARMED_KEY}"), "seed {seed}");
 		}
 	});
 }
@@ -98,8 +95,7 @@ fn a_reader_behind_a_warmed_relay_moves_past_key_zero() {
 const WARMED_KEY: u64 = 1_795_510_341_688;
 
 /// A publisher on relay A, and on relay B a holder joining 30 s behind the live edge, then a
-/// reader of every group: what the reader reads up to the first group. `stage` names the step
-/// it waits on.
+/// reader of every group: what the reader reads first. `stage` names the step it waits on.
 async fn warmed(seed: u64, stage: &std::cell::Cell<&'static str>) -> String {
 	use moq_net::track::{Item, Order, Range, Start, Subscription};
 
@@ -158,18 +154,12 @@ async fn warmed(seed: u64, stage: &std::cell::Cell<&'static str>) -> String {
 	let remote = available(&reader).await;
 	stage.set("the reader waiting at key 0");
 	let mut ordered = remote.track("text").unwrap().subscribe(every).await.unwrap().ordered();
-	let describe = |item: Option<Item>| match item {
+	match ordered.next_item().await.unwrap() {
 		Some(Item::Group(group)) => format!("group {}", group.start),
 		Some(Item::Gap { range, error, .. }) => format!("gap {range:?} {error}"),
 		Some(_) => "another item".to_string(),
 		None => "end".to_string(),
-	};
-	let item = describe(ordered.next_item().await.unwrap());
-	if !item.starts_with("gap ") {
-		return item;
 	}
-	stage.set("the reader waiting for the group past the gap");
-	format!("{item}, then {}", describe(ordered.next_item().await.unwrap()))
 }
 
 /// The broadcast `live` once `origin`'s session has learned of it.

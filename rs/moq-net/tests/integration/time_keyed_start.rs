@@ -196,11 +196,12 @@ async fn warmed_first_item(readers: Readers, early: bool) -> String {
 		stage.set("the reader waiting at key 0");
 		let every = Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)]);
 		let mut ordered = remote.track("text").unwrap().subscribe(every).await.unwrap().ordered();
-		let mut item = describe(ordered.next_item().await.unwrap());
-		if item.starts_with("gap ") {
-			stage.set("the reader waiting for the group past the gap");
-			item = format!("{item}, then {}", describe(ordered.next_item().await.unwrap()));
-		}
+		let item = match ordered.next_item().await.unwrap() {
+			Some(Item::Group(group)) => format!("group {}", group.start),
+			Some(Item::Gap { range, error, .. }) => format!("gap {range:?} {error}"),
+			Some(_) => "another item".to_string(),
+			None => "end".to_string(),
+		};
 		drop(holder);
 		item
 	})
@@ -210,33 +211,16 @@ async fn warmed_first_item(readers: Readers, early: bool) -> String {
 	item
 }
 
-/// A key-order reader's item, as [`moves_past_zero`] reads it.
-fn describe(item: Option<Item>) -> String {
-	match item {
-		Some(Item::Group(group)) => format!("group {}", group.start),
-		Some(Item::Gap { range, error, .. }) => format!("gap {range:?} {error}"),
-		Some(_) => "another item".to_string(),
-		None => "end".to_string(),
-	}
-}
-
-/// Whether a key-order reader moved past key 0 to the first group: at once, or past the gap
-/// that says no group sits below it.
-fn moves_past_zero(item: &str) -> bool {
-	let group = format!("group {KEY}");
-	item == group || (item.starts_with(&format!("gap 0..{KEY} ")) && item.ends_with(&format!(", then {group}")))
-}
-
 /// Behind two relays whose downstream copy a live join warmed first, a key-order reader of
-/// every group reads the first group, at once or past the gap below it, whether it reads there, through one client session with the
+/// every group reads the first group first, never a gap below it, whether it reads there, through one client session with the
 /// holder, or through its own.
 #[kio::test]
-async fn a_reader_behind_a_warmed_relay_moves_past_key_zero() {
+async fn a_reader_behind_a_warmed_relay_starts_at_the_first_group() {
 	let mut wrong = Vec::new();
 	for readers in Readers::ALL {
 		for early in [true, false] {
 			let item = warmed_first_item(readers, early).await;
-			if !moves_past_zero(&item) {
+			if item != format!("group {KEY}") {
 				wrong.push(format!("{readers:?}, early {early}: {item}"));
 			}
 		}
@@ -244,10 +228,10 @@ async fn a_reader_behind_a_warmed_relay_moves_past_key_zero() {
 	assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// [`a_reader_behind_a_warmed_relay_moves_past_key_zero`] with every session and origin driver
+/// [`a_reader_behind_a_warmed_relay_starts_at_the_first_group`] with every session and origin driver
 /// held back now and then, as descheduled threads would, under a few seeded schedules.
 #[test]
-fn a_reader_behind_a_warmed_relay_moves_past_key_zero_under_any_schedule() {
+fn a_reader_behind_a_warmed_relay_starts_at_the_first_group_under_any_schedule() {
 	let mut wrong = Vec::new();
 	for readers in Readers::ALL {
 		for early in [true, false] {
@@ -259,7 +243,7 @@ fn a_reader_behind_a_warmed_relay_moves_past_key_zero_under_any_schedule() {
 					});
 					warmed_first_item(readers, early).await
 				});
-				if !moves_past_zero(&item) {
+				if item != format!("group {KEY}") {
 					wrong.push(format!("{readers:?}, early {early}, seed {seed}: {item}"));
 				}
 			}

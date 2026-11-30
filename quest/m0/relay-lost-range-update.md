@@ -32,8 +32,8 @@ the exact line is unconfirmed. The downstream app's readers were a holder joinin
 
 Done in [moq-dev/moq#10051](https://github.com/moq-dev/moq/pull/10051), with no fix: the
 scenario's regression tests, and no reproduction. That PR landed:
-- `rs/moq-net/tests/integration/time_keyed_start.rs`: the reader reads the first group, at once
-  or past the `0..K` gap, behind two relays whose downstream copy a live join warmed, read
+- `rs/moq-net/tests/integration/time_keyed_start.rs`: the reader reads the first group first,
+  never a gap below it, behind two relays whose downstream copy a live join warmed, read
   in-process, through one client session, or through two, with the group written before or
   after the holder subscribes. A second case runs those under seeded `support/schedule.rs`
   poll holds.
