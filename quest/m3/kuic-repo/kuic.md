@@ -27,7 +27,9 @@ version, and the QUIC and congestion quests live in kuic's quest tree.
   children (`stripe` stays while it requires `paths-linux`), the
   [SCReAM](/quest/m3/vendor-sync/scream.md) vendor sync, kuic's and
   kongest's part of the [quinn](/quest/m3/vendor-sync/quinn.md) vendor sync
-  (split off from the `moq-tokio` driver part, which stays), `perf/quic-*`,
+  (split off from the `moq-tokio` driver part, which stays and gets its own
+  upstream checkpoint in this repository, seeded from the last joint review
+  in `rs/kuic/README.md`'s fork ledger), `perf/quic-*`,
   [formal-invariants/quic-and-congestion](/quest/m4/formal-invariants/quic-and-congestion.md),
   and [user-space TCP's engine](/quest/m5/userspace-tcp/engine.md), each
   under the README's rules for `Required` links.
