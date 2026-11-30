@@ -537,8 +537,10 @@ export class Publisher {
 			// application handlers can answer either kind independently.
 			const streamInfo = track.info().then((info) => ({ kind: "stream" as const, info }));
 			const consumer = datagrams;
+			// A name its source already publishes as a stream track is answered by that track alone,
+			// so the datagram metadata never races it.
 			const selected = await untilAborted(
-				consumer && wireOf(broadcast).localDatagrams
+				consumer && wireOf(broadcast).localDatagrams && !wireOf(broadcast).publishesTrack(msg.trackName)
 					? Promise.any([
 							streamInfo,
 							consumer.info().then((info) => ({ kind: "datagram" as const, info })),
@@ -596,6 +598,8 @@ export class Publisher {
 				const answer = await this.#pausedSubscribe(msg, request, streams);
 				if (!answer) return;
 				track = subscribe(broadcast);
+				// A fresh lookup, as a new SUBSCRIBE would make: the stream track may be gone.
+				suppressed = false;
 				datagrams = datagramOf();
 				let resumed: Info;
 				try {

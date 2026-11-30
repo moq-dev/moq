@@ -29,6 +29,8 @@ export interface Broadcast {
 	 * moq-lite 07 peer's. The others carry both kinds of a name on one subscription.
 	 */
 	distinguishesKinds: boolean;
+	/** Whether the source already publishes a stream track named `name`, before anything is requested of it. */
+	publishesTrack(name: string): boolean;
 	datagrams(name: string): datagram.Consumer;
 	liveDatagrams(name: string): datagram.Consumer | undefined;
 	/** Create a datagram track, listed unless `listed` is false, as a session's track riding a stream track's subscription. */

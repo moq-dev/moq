@@ -3797,6 +3797,11 @@ export class Front {
 		return this.#source?.wire.distinguishesKinds ?? false;
 	}
 
+	/** Whether the serving source already publishes a stream track of this name. */
+	publishesTrack(name: string): boolean {
+		return this.#source?.wire.publishesTrack(name) ?? false;
+	}
+
 	/** Join the serving source's live datagram track; it holds no cached route copies. */
 	datagrams(name: string): import("./datagram.ts").Consumer {
 		if (!this.#source) throw new NotFound(`datagram track ${name}`);
@@ -4007,6 +4012,7 @@ class FrontConsumer extends broadcast.Consumer {
 			...view,
 			datagrams: (name) => front.datagrams(name),
 			liveDatagrams: (name) => front.liveDatagrams(name),
+			publishesTrack: (name) => front.publishesTrack(name),
 			tracks: view.tracks,
 			lister: view.lister,
 			subscribe: (name, options) => front.subscribe(name, options),
