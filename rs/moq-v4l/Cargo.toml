@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 rust-version.workspace = true
 
-description = "Safe Video4Linux 2 bindings, forked from raymanfx/libv4l-rs with the kernel bindings checked in (no bindgen, no libclang)"
+description = "Renamed to k4l: safe Video4Linux 2 bindings, now published from moq-dev/kodecs"
 repository = "https://github.com/moq-dev/moq"
 readme = "README.md"
 

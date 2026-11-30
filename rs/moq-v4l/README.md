@@ -1,5 +1,10 @@
 # moq-v4l
 
+> **Renamed to [`k4l`](https://crates.io/crates/k4l).** This crate moved to
+> [moq-dev/kodecs](https://github.com/moq-dev/kodecs) and receives no further
+> releases; depend on `k4l` instead (see its
+> [migration guide](https://github.com/moq-dev/kodecs/blob/main/k4l/MIGRATE.md)).
+
 Safe Rust bindings for the kernel's Video4Linux 2 API, vendored for the MoQ
 workspace. `moq-video` uses them for camera capture and, behind its `v4l2`
 feature, the memory-to-memory hardware codecs most ARM SoCs expose.
