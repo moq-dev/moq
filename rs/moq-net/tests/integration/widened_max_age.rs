@@ -268,6 +268,11 @@ async fn a_warm_relay_serves_a_wider_newcomer_what_a_cold_one_would() {
 			_ => (2..6).collect(),
 		};
 		assert_eq!(late, expected, "{version}: what the narrow reader takes late");
+
+		// A newcomer after the re-offer landed reads what a cold relay gives it too.
+		let mut after = kio::clock::timeout(TIMEOUT, warm.subscribe(WIDE)).await.unwrap();
+		let got = kio::clock::timeout(TIMEOUT, received(&mut after)).await.unwrap();
+		assert_eq!(got, want, "{version}: a later newcomer");
 	}
 }
 

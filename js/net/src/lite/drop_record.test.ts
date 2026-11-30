@@ -448,8 +448,10 @@ test("through a lite-06 upstream, a group reported dropped as it lands stays dro
 	const second = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
-	// The widened update made the publisher re-offer groups 0 to 4, but they reach a scale-less
-	// copy long after their successors, which it ages by arrival, so it keeps none of them.
+	// The widened update made the publisher re-offer groups 0 to 4 to the relay, but a copy with no media
+	// time starts a newcomer no lower than where its upstream said its feed starts, and the newcomer's
+	// own budget is already what the relay asks for, so nothing places it afresh: it misses what a cold
+	// relay would serve. Left open in the PR (see its Decisions).
 	expect(groupsOf(await drain(clock, second))).toEqual([5000n, 6000n, 8000n, 9000n]);
 
 	chained.track.finish();
@@ -638,3 +640,23 @@ for (const judged of ["unsettled by a widening", "forgotten by the relay"] as co
 		await chained.close();
 	});
 }
+
+// A relay warmed by a narrow reader serves a widened newcomer what a cold one would, and a later one
+// too, over a lite-06 upstream. Mirrors the Rust `a_warm_relay_serves_a_wider_newcomer_what_a_cold_one_would`.
+test("through a lite-06 upstream, a warm relay serves every widened newcomer what a cold one would", async () => {
+	using clock = manual();
+	const chained = await chain(Version.DRAFT_06, Version.DRAFT_07);
+	for (let key = 0n; key < 10n; key++) chained.write(Number(key) * 1000);
+	const narrow = chained.remote
+		.track("video")
+		.subscribe(withMax({ delay: { max: Duration.millis(3500) }, ranges: [{}] }));
+	await chained.reached();
+	expect(groupsOf(await drain(clock, narrow))).toEqual([5000n, 6000n, 7000n, 8000n, 9000n]);
+	const all = [0n, 1000n, 2000n, 3000n, 4000n, 5000n, 6000n, 7000n, 8000n, 9000n];
+	const newcomers = [0, 1].map(() =>
+		chained.remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] })),
+	);
+	for (const reader of newcomers) expect(groupsOf(await drain(clock, reader))).toEqual(all);
+	for (const reader of [narrow, ...newcomers]) reader.close();
+	await chained.close();
+});
