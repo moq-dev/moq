@@ -567,9 +567,6 @@ fn available_names(codec: Codec) -> Vec<&'static str> {
 	allow(dead_code, reason = "only the `openh264` feature uses it")
 )]
 pub(crate) mod test_util {
-	use h264_reader::nal::sps::SeqParameterSet;
-	use h264_reader::nal::{Nal, RefNal, UnitType};
-
 	/// What a scene cost an encoder held to `config.bitrate`, its cap.
 	#[derive(Debug)]
 	pub(crate) struct Spent {
@@ -719,20 +716,25 @@ pub(crate) mod test_util {
 			// Bound the NAL at the next start code: a trailing slice would
 			// leave the SPS parser reading into the following NAL.
 			let end = starts.get(n + 1).map_or(annexb.len(), |&next| next - 3);
-			let nal = RefNal::new(&annexb[start..end], &[], true);
-			match nal.header().ok()?.nal_unit_type() {
-				UnitType::SeqParameterSet => SeqParameterSet::from_bits(nal.rbsp_bits()).ok(),
+			let nal = &annexb[start..end];
+			match nal.first()? & 0x1f {
+				7 => k264::Sps::parse(nal).ok(),
 				_ => None,
 			}
 		})?;
 
-		let signal = sps.vui_parameters.as_ref()?.video_signal_type.as_ref()?;
-		let description = signal.colour_description.as_ref()?;
+		let vui = &sps.vui_parameters;
+		if !(sps.vui_parameters_present_flag
+			&& vui.video_signal_type_present_flag
+			&& vui.colour_description_present_flag)
+		{
+			return None;
+		}
 		Some(Described {
-			primaries: description.colour_primaries,
-			transfer: description.transfer_characteristics,
-			matrix: description.matrix_coefficients,
-			full_range: signal.video_full_range_flag,
+			primaries: vui.colour_primaries,
+			transfer: vui.transfer_characteristics,
+			matrix: vui.matrix_coefficients,
+			full_range: vui.video_full_range_flag,
 		})
 	}
 }

@@ -1,6 +1,6 @@
 //! POC is a timestamp only when the stream declares a proportional clock.
 //!
-//! h264-reader owns AVC syntax; `codec::h265::Sps` owns HEVC SPS/VUI syntax. The
+//! k264 owns AVC syntax; `codec::h265::Sps` owns HEVC SPS/VUI syntax. The
 //! private HEVC reader stops at the first independent slice's POC prefix.
 //! Only owned POC state survives between calls.
 
@@ -8,13 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use h264_reader::nal::slice::{
-	DecRefPicMarking, Field, FieldPic, MemoryManagementControlOperation, PicOrderCountLsb, SliceHeader,
-};
-use h264_reader::nal::sps::PicOrderCntType;
-use h264_reader::nal::{Nal, RefNal, UnitType};
-use h264_reader::nal::{pps::PicParameterSet, sps::SeqParameterSet};
-use h264_reader::rbsp::{BitRead, BitReader, BitReaderError};
+use k264::BitReader;
 use moq_net::Timestamp;
 
 use super::Unit;
@@ -39,8 +33,8 @@ pub(crate) struct Clock {
 	avc: AvcPoc,
 	hevc: Option<HevcPoc>,
 	anchor: Option<Anchor>,
-	avc_ctx: Option<Arc<AvcContext>>,
-	avc_update: Option<Option<Arc<AvcContext>>>,
+	avc_ctx: Option<Arc<k264::Parser>>,
+	avc_update: Option<Option<Arc<k264::Parser>>>,
 	hevc_ctx: Option<Arc<HevcContext>>,
 	hevc_update: Option<Option<Arc<HevcContext>>>,
 }
@@ -112,56 +106,53 @@ impl Clock {
 				Vec::new()
 			};
 			for bytes in bootstrap.into_iter().chain(nals(&unit.data)?) {
-				let nal = RefNal::new(&bytes, &[], true);
-				let header = nal.header().map_err(|err| format!("{err:?}"))?;
-				match header.nal_unit_type() {
-					UnitType::SeqParameterSet => Arc::make_mut(&mut ctx).0.put_seq_param_set(
-						SeqParameterSet::from_bits(nal.rbsp_bits()).map_err(|err| format!("{err:?}"))?,
-					),
-					UnitType::PicParameterSet => {
-						let pps =
-							PicParameterSet::from_bits(&ctx.0, nal.rbsp_bits()).map_err(|err| format!("{err:?}"))?;
-						Arc::make_mut(&mut ctx).0.put_pic_param_set(pps);
+				let nal = k264::Nalu::new(&bytes).map_err(|err| err.to_string())?;
+				if bytes[0] & 0x80 != 0 {
+					return Err("AVC NAL sets forbidden_zero_bit".to_owned());
+				}
+				let header = nal.header;
+				match header.type_ {
+					k264::NaluType::Sps => {
+						Arc::make_mut(&mut ctx).parse_sps(&nal).map_err(|err| err.to_string())?;
 					}
-					UnitType::SliceLayerWithoutPartitioningNonIdr
-					| UnitType::SliceLayerWithoutPartitioningIdr
-					| UnitType::SliceDataPartitionALayer => {
-						let (hdr, sps, _) = SliceHeader::from_bits(&ctx.0, &mut nal.rbsp_bits(), header, None)
-							.map_err(|err| format!("{err:?}"))?;
-						let info = sps.vui_parameters.as_ref().and_then(|vui| vui.timing_info.as_ref());
-						let rate = info
-							.filter(|info| {
-								self.temporal_poc
-									&& info.fixed_frame_rate_flag
-									&& info.num_units_in_tick != 0
-									&& info.time_scale != 0
-							})
-							.map(|info| Rate {
-								numerator: info.num_units_in_tick.into(),
-								denominator: info.time_scale,
+					k264::NaluType::Pps => {
+						Arc::make_mut(&mut ctx).parse_pps(&nal).map_err(|err| err.to_string())?;
+					}
+					kind if kind.is_slice() => {
+						// A slice brings the PPS it names up to date with a changed SPS.
+						let hdr = Arc::make_mut(&mut ctx)
+							.parse_slice_header(nal)
+							.map_err(|err| err.to_string())?
+							.header;
+						let pps = ctx.get_pps(hdr.pic_parameter_set_id).ok_or("missing AVC PPS")?;
+						let sps = &pps.sps;
+						let vui = &sps.vui_parameters;
+						let rate = (self.temporal_poc
+							&& sps.vui_parameters_present_flag
+							&& vui.timing_info_present_flag
+							&& vui.fixed_frame_rate_flag)
+							.then(|| Rate {
+								numerator: vui.num_units_in_tick.into(),
+								denominator: vui.time_scale,
 							});
-						let mut picture = AvcSlice {
-							idr: hdr.idr_pic_id.is_some(),
-							reference: header.nal_ref_idc() != 0,
-							..Default::default()
+						let picture = AvcSlice {
+							idr: header.idr_pic_flag(),
+							reference: header.ref_idc != 0,
+							header: AvcHeader {
+								frame_num: hdr.frame_num,
+								pic_order_cnt_lsb: hdr.pic_order_cnt_lsb.into(),
+								field_pic_flag: hdr.field_pic_flag,
+								bottom_field_flag: hdr.bottom_field_flag,
+								delta_pic_order_cnt_bottom: hdr.delta_pic_order_cnt_bottom,
+								delta_pic_order_cnt: hdr.delta_pic_order_cnt,
+								mmco5: hdr
+									.dec_ref_pic_marking
+									.inner
+									.iter()
+									.any(|op| op.memory_management_control_operation == 5),
+							},
 						};
-						picture.header.frame_num = hdr.frame_num;
-						picture.header.field_pic_flag = hdr.field_pic != FieldPic::Frame;
-						picture.header.bottom_field_flag = hdr.field_pic == FieldPic::Field(Field::Bottom);
-						match hdr.pic_order_cnt_lsb {
-							Some(PicOrderCountLsb::Frame(lsb)) => picture.header.pic_order_cnt_lsb = lsb,
-							Some(PicOrderCountLsb::FieldsAbsolute {
-								pic_order_cnt_lsb,
-								delta_pic_order_cnt_bottom,
-							}) => {
-								picture.header.pic_order_cnt_lsb = pic_order_cnt_lsb;
-								picture.header.delta_pic_order_cnt_bottom = delta_pic_order_cnt_bottom;
-							}
-							Some(PicOrderCountLsb::FieldsDelta(delta)) => picture.header.delta_pic_order_cnt = delta,
-							None => {}
-						}
-						picture.header.mmco5 = matches!(hdr.dec_ref_pic_marking, Some(DecRefPicMarking::Adaptive(ref ops)) if ops.iter().any(|op| matches!(op, MemoryManagementControlOperation::AllRefPicturesUnused)));
-						let sps = AvcSps::from(sps);
+						let sps = AvcSps::from(&**sps);
 						let (poc, mmco5) = self.avc.compute(&picture, &sps)?;
 						let idr = picture.idr;
 						self.avc_update = Some(Some(ctx));
@@ -211,7 +202,7 @@ impl Clock {
 							.insert(u32::from(sps.head.id), Arc::new(sps));
 					}
 					34 => {
-						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2).ok_or("invalid HEVC PPS")?;
+						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2);
 						let pps = HevcPps::parse(&rbsp)?;
 						Arc::make_mut(&mut ctx).pictures.insert(pps.id, pps);
 					}
@@ -220,7 +211,7 @@ impl Clock {
 						if bytes[0] & 1 != 0 || second & 0xf8 != 0 {
 							return Err("multilayer HEVC timing is unsupported".to_owned());
 						}
-						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2).ok_or("invalid HEVC slice")?;
+						let rbsp = crate::codec::annexb::rbsp_bytes(&bytes, 2);
 						let (lsb, width, rate) = hevc_prefix(&rbsp, kind, &ctx.pictures, &ctx.sets)?;
 						let idr = matches!(kind, 19 | 20);
 						let reset = idr || matches!(kind, 16..=18) || (kind == 21 && self.hevc.is_none());
@@ -272,15 +263,15 @@ impl HevcPps {
 	fn parse(rbsp: &[u8]) -> Result<Self, String> {
 		let parsed = (|| {
 			let mut r = BitReader::new(rbsp);
-			let id = r.read_ue("pps_pic_parameter_set_id")?;
-			let sps = r.read_ue("pps_seq_parameter_set_id")?;
+			let id = r.read_ue::<u32>()?;
+			let sps = r.read_ue::<u32>()?;
 			// Absent on the first slice.
-			r.skip(1, "dependent_slice_segments_enabled_flag")?;
-			let output = r.read_bit("output_flag_present_flag")?;
-			let extra = r.read::<3, u8>("num_extra_slice_header_bits")?;
-			Ok::<_, BitReaderError>(Self { id, sps, output, extra })
+			r.skip_bits(1)?;
+			let output = r.read_bit()?;
+			let extra = r.read_bits::<u8>(3)?;
+			Ok::<_, k264::Error>(Self { id, sps, output, extra })
 		})();
-		let pps = parsed.map_err(|err| format!("{err:?}"))?;
+		let pps = parsed.map_err(|err| err.to_string())?;
 		if pps.id > 63 || pps.sps > 15 {
 			return Err("invalid HEVC parameter-set id".to_owned());
 		}
@@ -295,35 +286,35 @@ fn hevc_prefix(
 	sets: &BTreeMap<u32, Arc<crate::codec::h265::Sps>>,
 ) -> Result<(i64, u32, Option<Rate>), String> {
 	let mut r = BitReader::new(rbsp);
-	let err = |err: BitReaderError| format!("{err:?}");
-	if !r.read_bit("first_slice_segment_in_pic_flag").map_err(err)? {
+	let err = |err: k264::Error| err.to_string();
+	if !r.read_bit().map_err(err)? {
 		return Err("missing first independent HEVC slice".to_owned());
 	}
 	if (16..=23).contains(&kind) {
-		r.skip(1, "no_output_of_prior_pics_flag").map_err(err)?;
+		r.skip_bits(1).map_err(err)?;
 	}
-	let id = r.read_ue("slice_pic_parameter_set_id").map_err(err)?;
+	let id = r.read_ue::<u32>().map_err(err)?;
 	let pps = pictures.get(&id).ok_or("missing HEVC PPS")?;
 	let sps = sets.get(&pps.sps).ok_or("missing HEVC SPS")?;
 	let tail = sps.tail.as_ref().ok_or("HEVC SPS refused after its head")?;
 	// The first independent slice has no segment address or inherited header.
 	// Stop as soon as its POC is available, before reference lists and slice data.
-	r.skip(pps.extra.into(), "slice_reserved_flag").map_err(err)?;
-	let slice_type = r.read_ue("slice_type").map_err(err)?;
+	r.skip_bits(pps.extra.into()).map_err(err)?;
+	let slice_type = r.read_ue::<u32>().map_err(err)?;
 	if slice_type > 2 {
 		return Err("invalid HEVC slice type".to_owned());
 	}
 	if pps.output {
-		r.skip(1, "pic_output_flag").map_err(err)?;
+		r.skip_bits(1).map_err(err)?;
 	}
 	if sps.head.separate_colour_plane_flag {
-		r.skip(2, "colour_plane_id").map_err(err)?;
+		r.skip_bits(2).map_err(err)?;
 	}
 	let width = u32::from(tail.log2_max_pic_order_cnt_lsb);
 	let lsb = if matches!(kind, 19 | 20) {
 		0
 	} else {
-		i64::from(r.read_var::<u32>(width, "slice_pic_order_cnt_lsb").map_err(err)?)
+		i64::from(r.read_bits::<u32>(width).map_err(err)?)
 	};
 	let rate = tail.vui.timing.as_ref().and_then(|timing| {
 		Some(Rate {
@@ -695,46 +686,18 @@ struct AvcSps {
 	num_ref_frames_in_pic_order_cnt_cycle: u8,
 	offset_for_ref_frame: Vec<i32>,
 }
-impl From<&SeqParameterSet> for AvcSps {
-	fn from(sps: &SeqParameterSet) -> Self {
-		let mut out = Self {
+impl From<&k264::Sps> for AvcSps {
+	fn from(sps: &k264::Sps) -> Self {
+		let cycle = usize::from(sps.num_ref_frames_in_pic_order_cnt_cycle);
+		Self {
+			pic_order_cnt_type: sps.pic_order_cnt_type,
 			log2_max_frame_num_minus4: sps.log2_max_frame_num_minus4,
-			..Default::default()
-		};
-		match &sps.pic_order_cnt {
-			PicOrderCntType::TypeZero {
-				log2_max_pic_order_cnt_lsb_minus4,
-			} => out.log2_max_pic_order_cnt_lsb_minus4 = *log2_max_pic_order_cnt_lsb_minus4,
-			PicOrderCntType::TypeOne {
-				offset_for_non_ref_pic,
-				offset_for_top_to_bottom_field,
-				offsets_for_ref_frame,
-				..
-			} => {
-				out.pic_order_cnt_type = 1;
-				out.offset_for_non_ref_pic = *offset_for_non_ref_pic;
-				out.offset_for_top_to_bottom_field = *offset_for_top_to_bottom_field;
-				out.num_ref_frames_in_pic_order_cnt_cycle = offsets_for_ref_frame.len() as u8;
-				out.offset_for_ref_frame = offsets_for_ref_frame.clone();
-			}
-			PicOrderCntType::TypeTwo => out.pic_order_cnt_type = 2,
+			log2_max_pic_order_cnt_lsb_minus4: sps.log2_max_pic_order_cnt_lsb_minus4,
+			offset_for_non_ref_pic: sps.offset_for_non_ref_pic,
+			offset_for_top_to_bottom_field: sps.offset_for_top_to_bottom_field,
+			num_ref_frames_in_pic_order_cnt_cycle: sps.num_ref_frames_in_pic_order_cnt_cycle,
+			offset_for_ref_frame: sps.offset_for_ref_frame[..cycle].to_vec(),
 		}
-		out
-	}
-}
-
-#[derive(Default)]
-struct AvcContext(h264_reader::Context);
-impl Clone for AvcContext {
-	fn clone(&self) -> Self {
-		let mut ctx = h264_reader::Context::new();
-		for sps in self.0.sps() {
-			ctx.put_seq_param_set(sps.clone());
-		}
-		for pps in self.0.pps() {
-			ctx.put_pic_param_set(pps.clone());
-		}
-		Self(ctx)
 	}
 }
 

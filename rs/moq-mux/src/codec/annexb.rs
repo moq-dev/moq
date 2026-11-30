@@ -10,25 +10,19 @@ use bytes::{Buf, Bytes, BytesMut};
 /// `header`-byte NAL header, with emulation prevention removed as they are read.
 ///
 /// These NAL units end in `rbsp_trailing_bits`, so a trailing zero byte is Annex B's
-/// `trailing_zero_8bits` left behind by the splitter, and is dropped rather than refused as an
-/// emulated start code.
-pub(crate) fn rbsp(nal: &[u8], header: usize) -> h264_reader::rbsp::BitReader<h264_reader::rbsp::ByteReader<&[u8]>> {
-	h264_reader::rbsp::BitReader::new(rbsp_bytes_reader(nal, header))
+/// `trailing_zero_8bits` left behind by the splitter, and is dropped.
+pub(crate) fn rbsp(nal: &[u8], header: usize) -> k264::BitReader<'_> {
+	k264::BitReader::ebsp(payload(nal, header))
 }
 
 /// The RBSP bytes of an H.264 or H.265 parameter set or SEI NAL unit, as [`rbsp`] reads them.
-/// `None` when the payload holds a byte sequence emulation prevention forbids.
-pub(crate) fn rbsp_bytes(nal: &[u8], header: usize) -> Option<Vec<u8>> {
-	use std::io::Read;
-
-	let mut out = Vec::with_capacity(nal.len());
-	rbsp_bytes_reader(nal, header).read_to_end(&mut out).ok()?;
-	Some(out)
+pub(crate) fn rbsp_bytes(nal: &[u8], header: usize) -> std::borrow::Cow<'_, [u8]> {
+	k264::unescape(payload(nal, header))
 }
 
 /// The `(payloadType, payload)` of each message in an H.264 or H.265 SEI RBSP, which share the
-/// `sei_message` syntax. A malformed message ends the iteration. Unlike h264-reader's
-/// `SeiReader`, a payload of any size is skipped without a copy.
+/// `sei_message` syntax. A malformed message ends the iteration. A payload of any size is skipped
+/// without a copy.
 pub(crate) fn sei_messages(rbsp: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
 	let mut buf = rbsp;
 	std::iter::from_fn(move || {
@@ -57,10 +51,11 @@ fn sei_value(buf: &mut &[u8]) -> Option<u32> {
 	}
 }
 
-fn rbsp_bytes_reader(nal: &[u8], header: usize) -> h264_reader::rbsp::ByteReader<&[u8]> {
+/// The payload after the `header`-byte NAL header, less its trailing zero bytes.
+fn payload(nal: &[u8], header: usize) -> &[u8] {
 	let payload = nal.get(header..).unwrap_or_default();
 	let end = payload.iter().rposition(|&b| b != 0).map_or(0, |last| last + 1);
-	h264_reader::rbsp::ByteReader::without_skip(&payload[..end])
+	&payload[..end]
 }
 
 /// The four-byte Annex B start code preceding a NAL unit.
@@ -263,8 +258,6 @@ impl InBandCodec {
 	/// Insert parameter set `nal` (header included) under the layer and id it defines, replacing
 	/// any earlier set with both.
 	pub(crate) fn insert_parameter_set(self, sets: &mut ParameterSets, nal: &Bytes) -> Result<()> {
-		use h264_reader::rbsp::BitRead;
-
 		let nal_type = self.nal_type(nal);
 		let (header, layer) = match self {
 			Self::H264 => (1, 0),
@@ -276,12 +269,10 @@ impl InBandCodec {
 		let r = &mut rbsp(nal, header);
 		let id = match (self, nal_type) {
 			// seq_parameter_set_id follows profile_idc, the constraint flags, and level_idc.
-			(Self::H264, 7) => r
-				.skip(24, "profile_idc..level_idc")
-				.and_then(|()| r.read_ue("seq_parameter_set_id")),
+			(Self::H264, 7) => r.skip_bits(24).and_then(|()| r.read_ue()),
 			// pic_parameter_set_id opens a PPS in both codecs.
-			(Self::H264, 8) | (Self::H265, 34) => r.read_ue("pic_parameter_set_id"),
-			(Self::H265, 32) => r.read::<4, u32>("vps_video_parameter_set_id"),
+			(Self::H264, 8) | (Self::H265, 34) => r.read_ue(),
+			(Self::H265, 32) => r.read_bits(4),
 			(Self::H265, 33) => crate::codec::h265::sps_id(r, layer),
 			_ => return Err(Error::ParameterSetId(nal_type)),
 		};

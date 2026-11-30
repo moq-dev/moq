@@ -9,31 +9,13 @@ use std::rc::Weak;
 
 use tracing::debug;
 
-use crate::codec::h264::parser::MaxLongTermFrameIdx;
-use crate::codec::h264::parser::RefPicMarking;
-use crate::codec::h264::parser::Slice;
-use crate::codec::h264::parser::SliceType;
-use crate::codec::h264::parser::Sps;
 use crate::Resolution;
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub enum Field {
-	#[default]
-	Frame,
-	Top,
-	Bottom,
-}
-
-impl Field {
-	/// Returns the field of opposite parity.
-	pub fn opposite(&self) -> Self {
-		match *self {
-			Field::Frame => Field::Frame,
-			Field::Top => Field::Bottom,
-			Field::Bottom => Field::Top,
-		}
-	}
-}
+pub use k264::Field;
+use k264::MaxLongTermFrameIdx;
+use k264::RefPicMarking;
+use k264::Slice;
+use k264::SliceType;
+use k264::Sps;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Reference {
@@ -153,7 +135,7 @@ impl PictureData {
 		let hdr = &slice.header;
 		let nalu_hdr = &slice.nalu.header;
 
-		let is_idr = if nalu_hdr.idr_pic_flag {
+		let is_idr = if nalu_hdr.idr_pic_flag() {
 			IsIdr::Yes {
 				idr_pic_id: hdr.idr_pic_id,
 			}

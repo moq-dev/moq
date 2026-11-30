@@ -9,11 +9,11 @@
 //! Every `ue(v)` stops at 2^32 - 2, as 9.2 bounds it, and every count that sizes a loop is bounded
 //! before the loop runs, so reading a hostile SPS costs no more than its length.
 
-use h264_reader::rbsp::{BitRead, BitReaderError};
+use k264::BitReader;
 
 use super::{Error, NalType, Result};
 
-type ReadResult<T> = std::result::Result<T, BitReaderError>;
+type ReadResult<T> = std::result::Result<T, k264::Error>;
 
 /// The SPS fields up to `bit_depth_chroma_minus8` (ITU-T H.265 7.3.2.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,9 +177,7 @@ fn read(nal: &[u8]) -> Result<(SpsHead, ReadResult<SpsTail>)> {
 	let mut r = crate::codec::annexb::rbsp(nal, 2);
 	let head = read_head(&mut r).map_err(|_| Error::SpsParse)?;
 	match read_tail(&mut r, &head) {
-		Err(BitReaderError::ReaderError(_, err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-			Err(Error::SpsParse)
-		}
+		Err(k264::Error::Eof) => Err(Error::SpsParse),
 		tail => Ok((head, tail)),
 	}
 }
@@ -188,18 +186,15 @@ fn read(nal: &[u8]) -> Result<(SpsHead, ReadResult<SpsTail>)> {
 fn ensure(valid: bool, field: &'static str) -> ReadResult<()> {
 	match valid {
 		true => Ok(()),
-		false => Err(BitReaderError::ReaderError(
-			field,
-			std::io::ErrorKind::InvalidData.into(),
-		)),
+		false => Err(k264::Error::Invalid(field)),
 	}
 }
 
 /// Read the SPS RBSP through `bit_depth_chroma_minus8`.
-fn read_head(r: &mut impl BitRead) -> ReadResult<SpsHead> {
-	r.skip(4, "sps_video_parameter_set_id")?;
-	let max_sub_layers_minus1 = r.read::<3, u8>("sps_max_sub_layers_minus1")?;
-	let temporal_id_nesting_flag = r.read_bit("sps_temporal_id_nesting_flag")?;
+fn read_head(r: &mut BitReader<'_>) -> ReadResult<SpsHead> {
+	r.skip_bits(4)?;
+	let max_sub_layers_minus1 = r.read_bits::<u8>(3)?;
+	let temporal_id_nesting_flag = r.read_bit()?;
 	// 7.4.3.2.1: a single sub-layer is nested.
 	ensure(
 		max_sub_layers_minus1 > 0 || temporal_id_nesting_flag,
@@ -207,33 +202,33 @@ fn read_head(r: &mut impl BitRead) -> ReadResult<SpsHead> {
 	)?;
 
 	// profile_tier_level(1, sps_max_sub_layers_minus1), 7.3.3
-	let profile_space = r.read::<2, u8>("general_profile_space")?;
-	let tier_flag = r.read_bit("general_tier_flag")?;
-	let profile_idc = r.read::<5, u8>("general_profile_idc")?;
-	let profile_compatibility_flags = r.read::<32, u32>("general_profile_compatibility_flags")?.to_be_bytes();
-	let constraint_flags = [r.read::<4, u8>("general_constraint_flags")? << 4, 0, 0, 0, 0, 0];
-	r.skip(44, "general_reserved_zero_43bits")?; // and general_inbld_flag
-	let level_idc = r.read::<8, u8>("general_level_idc")?;
+	let profile_space = r.read_bits::<u8>(2)?;
+	let tier_flag = r.read_bit()?;
+	let profile_idc = r.read_bits::<u8>(5)?;
+	let profile_compatibility_flags = r.read_bits::<u32>(32)?.to_be_bytes();
+	let constraint_flags = [r.read_bits::<u8>(4)? << 4, 0, 0, 0, 0, 0];
+	r.skip_bits(44)?; // and general_inbld_flag
+	let level_idc = r.read_bits::<u8>(8)?;
 	skip_sub_layers(r, max_sub_layers_minus1)?;
 
-	let id = r.read_ue("sps_seq_parameter_set_id")?;
+	let id = r.read_ue::<u32>()?;
 	ensure(id <= 15, "sps_seq_parameter_set_id")?;
-	let chroma_format_idc = r.read_ue("chroma_format_idc")?;
+	let chroma_format_idc = r.read_ue::<u32>()?;
 	ensure(chroma_format_idc <= 3, "chroma_format_idc")?;
-	let separate_colour_plane_flag = chroma_format_idc == 3 && r.read_bit("separate_colour_plane_flag")?;
-	let pic_width = r.read_ue("pic_width_in_luma_samples")?;
-	let pic_height = r.read_ue("pic_height_in_luma_samples")?;
-	let [left, right, top, bottom] = match r.read_bit("conformance_window_flag")? {
+	let separate_colour_plane_flag = chroma_format_idc == 3 && r.read_bit()?;
+	let pic_width = r.read_ue::<u32>()?;
+	let pic_height = r.read_ue::<u32>()?;
+	let [left, right, top, bottom] = match r.read_bit()? {
 		true => [
-			r.read_ue("conf_win_left_offset")?,
-			r.read_ue("conf_win_right_offset")?,
-			r.read_ue("conf_win_top_offset")?,
-			r.read_ue("conf_win_bottom_offset")?,
+			r.read_ue::<u32>()?,
+			r.read_ue::<u32>()?,
+			r.read_ue::<u32>()?,
+			r.read_ue::<u32>()?,
 		],
 		false => [0; 4],
 	};
-	let bit_depth_luma_minus8 = r.read_ue("bit_depth_luma_minus8")?;
-	let bit_depth_chroma_minus8 = r.read_ue("bit_depth_chroma_minus8")?;
+	let bit_depth_luma_minus8 = r.read_ue::<u32>()?;
+	let bit_depth_chroma_minus8 = r.read_ue::<u32>()?;
 	ensure(
 		bit_depth_luma_minus8 <= 8 && bit_depth_chroma_minus8 <= 8,
 		"bit_depth_minus8",
@@ -245,10 +240,7 @@ fn read_head(r: &mut impl BitRead) -> ReadResult<SpsHead> {
 	let width = pic_width.checked_sub(left.saturating_add(right).saturating_mul(sub_width_c));
 	let height = pic_height.checked_sub(top.saturating_add(bottom).saturating_mul(sub_height_c));
 	let (Some(width @ 1..), Some(height @ 1..)) = (width, height) else {
-		return Err(BitReaderError::ReaderError(
-			"conformance_window",
-			std::io::ErrorKind::InvalidData.into(),
-		));
+		return Err(k264::Error::Invalid("conformance_window"));
 	};
 
 	Ok(SpsHead {
@@ -272,47 +264,41 @@ fn read_head(r: &mut impl BitRead) -> ReadResult<SpsHead> {
 
 /// Read `sps_seq_parameter_set_id` from an SPS RBSP (the payload after the NAL header) in layer
 /// `layer`, whose `nuh_layer_id` picks the layout (F.7.3.2.2.1).
-pub(crate) fn id(r: &mut impl BitRead, layer: u8) -> ReadResult<u32> {
-	r.skip(4, "sps_video_parameter_set_id")?;
-	let max_sub_layers_minus1 = r.read::<3, u8>("sps_ext_or_max_sub_layers_minus1")?;
+pub(crate) fn id(r: &mut BitReader<'_>, layer: u8) -> ReadResult<u32> {
+	r.skip_bits(4)?;
+	let max_sub_layers_minus1 = r.read_bits::<u8>(3)?;
 	// MultiLayerExtSpsFlag: an enhancement layer's SPS that inherits its profile_tier_level.
 	if layer > 0 && max_sub_layers_minus1 == 7 {
-		return r.read_ue("sps_seq_parameter_set_id");
+		return r.read_ue::<u32>();
 	}
-	r.skip(1, "sps_temporal_id_nesting_flag")?;
-	r.skip(96, "general_profile_and_level")?; // the general profile's 88 bits and general_level_idc
+	r.skip_bits(1)?;
+	r.skip_bits(96)?; // the general profile's 88 bits and general_level_idc
 	skip_sub_layers(r, max_sub_layers_minus1)?;
-	r.read_ue("sps_seq_parameter_set_id")
+	r.read_ue::<u32>()
 }
 
 /// Skip the sub-layer half of profile_tier_level (7.3.3), which follows `general_level_idc`.
-fn skip_sub_layers(r: &mut impl BitRead, max_sub_layers_minus1: u8) -> ReadResult<()> {
+fn skip_sub_layers(r: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> ReadResult<()> {
 	// 7.4.3.2.1: at most 7 sub-layers.
 	ensure(max_sub_layers_minus1 <= 6, "sps_max_sub_layers_minus1")?;
 	let sub_layers = usize::from(max_sub_layers_minus1);
 	let mut present = [(false, false); 6];
 	for flags in &mut present[..sub_layers] {
-		*flags = (
-			r.read_bit("sub_layer_profile_present_flag")?,
-			r.read_bit("sub_layer_level_present_flag")?,
-		);
+		*flags = (r.read_bit()?, r.read_bit()?);
 	}
 	if sub_layers > 0 {
-		r.skip(2 * (8 - u32::from(max_sub_layers_minus1)), "reserved_zero_2bits")?;
+		r.skip_bits((2 * (8 - u32::from(max_sub_layers_minus1))) as usize)?;
 	}
 	for &(profile, level) in &present[..sub_layers] {
 		// A sub-layer profile is the same 88 bits as the general one; sub_layer_level_idc is 8.
-		r.skip(
-			88 * u32::from(profile) + 8 * u32::from(level),
-			"sub_layer_profile_and_level",
-		)?;
+		r.skip_bits((88 * u32::from(profile) + 8 * u32::from(level)) as usize)?;
 	}
 	Ok(())
 }
 
 /// Read the SPS RBSP after the head, through `rbsp_stop_one_bit`.
-fn read_tail(r: &mut impl BitRead, head: &SpsHead) -> ReadResult<SpsTail> {
-	let log2_max_pic_order_cnt_lsb_minus4 = r.read_ue("log2_max_pic_order_cnt_lsb_minus4")?;
+fn read_tail(r: &mut BitReader<'_>, head: &SpsHead) -> ReadResult<SpsTail> {
+	let log2_max_pic_order_cnt_lsb_minus4 = r.read_ue::<u32>()?;
 	ensure(
 		log2_max_pic_order_cnt_lsb_minus4 <= 12,
 		"log2_max_pic_order_cnt_lsb_minus4",
@@ -320,56 +306,56 @@ fn read_tail(r: &mut impl BitRead, head: &SpsHead) -> ReadResult<SpsTail> {
 	let log2_max_pic_order_cnt_lsb = log2_max_pic_order_cnt_lsb_minus4 as u8 + 4;
 
 	// Without the ordering info for every sub-layer, only the highest is signalled.
-	let first = match r.read_bit("sps_sub_layer_ordering_info_present_flag")? {
+	let first = match r.read_bit()? {
 		true => 0,
 		false => head.max_sub_layers_minus1,
 	};
 	let mut max_num_reorder_pics = 0;
 	for _ in first..=head.max_sub_layers_minus1 {
-		let max_dec_pic_buffering_minus1 = r.read_ue("sps_max_dec_pic_buffering_minus1")?;
+		let max_dec_pic_buffering_minus1 = r.read_ue::<u32>()?;
 		// No profile's MaxDpbSize exceeds 16 (A.4.2), which bounds the reorder depth below it.
 		ensure(max_dec_pic_buffering_minus1 < 16, "sps_max_dec_pic_buffering_minus1")?;
-		max_num_reorder_pics = r.read_ue("sps_max_num_reorder_pics")?;
+		max_num_reorder_pics = r.read_ue::<u32>()?;
 		ensure(
 			max_num_reorder_pics <= max_dec_pic_buffering_minus1,
 			"sps_max_num_reorder_pics",
 		)?;
-		r.read_ue("sps_max_latency_increase_plus1")?;
+		r.read_ue::<u32>()?;
 	}
 
-	let min_cb_log2_size = u64::from(r.read_ue("log2_min_luma_coding_block_size_minus3")?) + 3;
-	let ctb_log2_size = min_cb_log2_size + u64::from(r.read_ue("log2_diff_max_min_luma_coding_block_size")?);
-	let min_tb_log2_size = u64::from(r.read_ue("log2_min_luma_transform_block_size_minus2")?) + 2;
+	let min_cb_log2_size = u64::from(r.read_ue::<u32>()?) + 3;
+	let ctb_log2_size = min_cb_log2_size + u64::from(r.read_ue::<u32>()?);
+	let min_tb_log2_size = u64::from(r.read_ue::<u32>()?) + 2;
 	// 7.4.3.2.1 keeps MinTbLog2SizeY below MinCbLog2SizeY, and so below CtbLog2SizeY.
 	ensure(
 		min_tb_log2_size <= ctb_log2_size,
 		"log2_min_luma_transform_block_size_minus2",
 	)?;
-	r.read_ue("log2_diff_max_min_luma_transform_block_size")?;
-	r.read_ue("max_transform_hierarchy_depth_inter")?;
-	r.read_ue("max_transform_hierarchy_depth_intra")?;
+	r.read_ue::<u32>()?;
+	r.read_ue::<u32>()?;
+	r.read_ue::<u32>()?;
 
-	if r.read_bit("scaling_list_enabled_flag")? && r.read_bit("sps_scaling_list_data_present_flag")? {
+	if r.read_bit()? && r.read_bit()? {
 		scaling_list_data(r)?;
 	}
-	r.skip(2, "amp_enabled_flag")?; // and sample_adaptive_offset_enabled_flag
-	if r.read_bit("pcm_enabled_flag")? {
-		r.skip(8, "pcm_sample_bit_depth_minus1")?; // luma, then chroma
-		r.read_ue("log2_min_pcm_luma_coding_block_size_minus3")?;
-		r.read_ue("log2_diff_max_min_pcm_luma_coding_block_size")?;
-		r.skip(1, "pcm_loop_filter_disabled_flag")?;
+	r.skip_bits(2)?; // and sample_adaptive_offset_enabled_flag
+	if r.read_bit()? {
+		r.skip_bits(8)?; // luma, then chroma
+		r.read_ue::<u32>()?;
+		r.read_ue::<u32>()?;
+		r.skip_bits(1)?;
 	}
 	short_term_ref_pic_sets(r)?;
-	if r.read_bit("long_term_ref_pics_present_flag")? {
-		let count = r.read_ue("num_long_term_ref_pics_sps")?;
+	if r.read_bit()? {
+		let count = r.read_ue::<u32>()?;
 		ensure(count <= 32, "num_long_term_ref_pics_sps")?;
 		for _ in 0..count {
 			// lt_ref_pic_poc_lsb_sps, then used_by_curr_pic_lt_sps_flag.
-			r.skip(u32::from(log2_max_pic_order_cnt_lsb) + 1, "lt_ref_pic_poc_lsb_sps")?;
+			r.skip_bits((u32::from(log2_max_pic_order_cnt_lsb) + 1) as usize)?;
 		}
 	}
-	r.skip(2, "sps_temporal_mvp_enabled_flag")?; // and strong_intra_smoothing_enabled_flag
-	let vui = match r.read_bit("vui_parameters_present_flag")? {
+	r.skip_bits(2)?; // and strong_intra_smoothing_enabled_flag
+	let vui = match r.read_bit()? {
 		true => vui_parameters(r, head)?,
 		false => Vui::default(),
 	};
@@ -379,26 +365,26 @@ fn read_tail(r: &mut impl BitRead, head: &SpsHead) -> ReadResult<SpsTail> {
 		vui,
 	};
 
-	if r.read_bit("sps_extension_present_flag")? {
-		let range = r.read_bit("sps_range_extension_flag")?;
-		let multilayer = r.read_bit("sps_multilayer_extension_flag")?;
-		let three_d = r.read_bit("sps_3d_extension_flag")?;
-		let scc = r.read_bit("sps_scc_extension_flag")?;
-		let extension_4bits = r.read::<4, u8>("sps_extension_4bits")?;
+	if r.read_bit()? {
+		let range = r.read_bit()?;
+		let multilayer = r.read_bit()?;
+		let three_d = r.read_bit()?;
+		let scc = r.read_bit()?;
+		let extension_4bits = r.read_bits::<u8>(4)?;
 		if range {
-			r.skip(9, "sps_range_extension")?;
+			r.skip_bits(9)?;
 		}
 		if multilayer {
-			r.skip(1, "inter_view_mv_vert_constraint_flag")?;
+			r.skip_bits(1)?;
 		}
 		if three_d {
 			// sps_3d_extension (I.7.3.2.2.5), for d = 0 then d = 1.
-			r.skip(2, "iv_di_mc_enabled_flag")?; // and iv_mv_scal_enabled_flag
-			r.read_ue("log2_ivmc_sub_pb_size_minus3")?;
-			r.skip(4, "iv_res_pred_enabled_flag")?; // through dbbp_enabled_flag
-			r.skip(3, "iv_di_mc_enabled_flag")?; // iv_mv_scal_enabled_flag, then tex_mc_enabled_flag
-			r.read_ue("log2_texmc_sub_pb_size_minus3")?;
-			r.skip(5, "intra_contour_enabled_flag")?; // through skip_intra_enabled_flag
+			r.skip_bits(2)?; // and iv_mv_scal_enabled_flag
+			r.read_ue::<u32>()?;
+			r.skip_bits(4)?; // through dbbp_enabled_flag
+			r.skip_bits(3)?; // iv_mv_scal_enabled_flag, then tex_mc_enabled_flag
+			r.read_ue::<u32>()?;
+			r.skip_bits(5)?; // through skip_intra_enabled_flag
 		}
 		if scc {
 			let luma = u32::from(head.bit_depth_luma_minus8) + 8;
@@ -413,38 +399,36 @@ fn read_tail(r: &mut impl BitRead, head: &SpsHead) -> ReadResult<SpsTail> {
 		// sps_extension_data_flag bits follow, which decoders ignore (7.4.3.2.1). They run to the
 		// last set bit, the stop bit, so a set bit must remain.
 		if extension_4bits != 0 {
-			while !r.read_bit("sps_extension_data_flag")? {}
+			while !r.read_bit()? {}
 			read_rest(r)?;
 			return Ok(tail);
 		}
 	}
-	ensure(r.read_bit("rbsp_stop_one_bit")?, "rbsp_stop_one_bit")?;
+	ensure(r.read_bit()?, "rbsp_stop_one_bit")?;
 	ensure(!read_rest(r)?, "rbsp_alignment_zero_bit")?;
 	Ok(tail)
 }
 
 /// Read the RBSP to its end, which checks its emulation prevention, returning whether a bit was set.
 /// Trailing zero bytes are already gone, so nothing set after the stop bit means the RBSP ends there.
-fn read_rest(r: &mut impl BitRead) -> ReadResult<bool> {
+fn read_rest(r: &mut BitReader<'_>) -> ReadResult<bool> {
 	let mut set = false;
 	loop {
-		match r.read_bit("rbsp_trailing_bits") {
+		match r.read_bit() {
 			Ok(bit) => set |= bit,
-			Err(BitReaderError::ReaderError(_, err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-				return Ok(set);
-			}
+			Err(k264::Error::Eof) => return Ok(set),
 			Err(err) => return Err(err),
 		}
 	}
 }
 
 /// `scaling_list_data` (7.3.4).
-fn scaling_list_data(r: &mut impl BitRead) -> ReadResult<()> {
+fn scaling_list_data(r: &mut BitReader<'_>) -> ReadResult<()> {
 	for size_id in 0..4 {
 		let step = if size_id == 3 { 3 } else { 1 };
 		for matrix_id in (0..6).step_by(step) {
-			if !r.read_bit("scaling_list_pred_mode_flag")? {
-				let delta = r.read_ue("scaling_list_pred_matrix_id_delta")?;
+			if !r.read_bit()? {
+				let delta = r.read_ue::<u32>()?;
 				// 7.4.5: the reference is this matrix or an earlier one.
 				ensure(
 					u64::from(delta) * step as u64 <= matrix_id as u64,
@@ -453,10 +437,10 @@ fn scaling_list_data(r: &mut impl BitRead) -> ReadResult<()> {
 				continue;
 			}
 			if size_id > 1 {
-				r.read_se("scaling_list_dc_coef_minus8")?;
+				r.read_se::<i32>()?;
 			}
 			for _ in 0..(16 << (2 * size_id)).min(64) {
-				r.read_se("scaling_list_delta_coef")?;
+				r.read_se::<i32>()?;
 			}
 		}
 	}
@@ -465,23 +449,23 @@ fn scaling_list_data(r: &mut impl BitRead) -> ReadResult<()> {
 
 /// The `st_ref_pic_set` (7.3.7) list. Inter prediction sizes a set by the one before it, so each
 /// set's delta POCs are derived (7-61, 7-62) to know how many flags the next one reads.
-fn short_term_ref_pic_sets(r: &mut impl BitRead) -> ReadResult<()> {
-	let count = r.read_ue("num_short_term_ref_pic_sets")?;
+fn short_term_ref_pic_sets(r: &mut BitReader<'_>) -> ReadResult<()> {
+	let count = r.read_ue::<u32>()?;
 	ensure(count <= 64, "num_short_term_ref_pic_sets")?;
 	// The delta POCs of the set before: S0 (negative) then S1 (positive), in the order
 	// inter_ref_pic_set_prediction_flag's use_delta_flag indexes them.
 	let (mut s0, mut s1) = (Vec::<i32>::new(), Vec::<i32>::new());
 	for index in 0..count {
-		if index != 0 && r.read_bit("inter_ref_pic_set_prediction_flag")? {
+		if index != 0 && r.read_bit()? {
 			// delta_idx_minus1 is only present in a slice header, so the reference is the set before.
-			let negative = r.read_bit("delta_rps_sign")?;
-			let abs_delta_rps_minus1 = r.read_ue("abs_delta_rps_minus1")?;
+			let negative = r.read_bit()?;
+			let abs_delta_rps_minus1 = r.read_ue::<u32>()?;
 			ensure(abs_delta_rps_minus1 < 1 << 15, "abs_delta_rps_minus1")?;
 			let delta = (abs_delta_rps_minus1 as i32 + 1) * if negative { -1 } else { 1 };
 			let mut use_delta = Vec::with_capacity(s0.len() + s1.len() + 1);
 			for _ in 0..=s0.len() + s1.len() {
 				// use_delta_flag follows only a used_by_curr_pic_flag of 0, and is inferred 1.
-				use_delta.push(r.read_bit("used_by_curr_pic_flag")? || r.read_bit("use_delta_flag")?);
+				use_delta.push(r.read_bit()? || r.read_bit()?);
 			}
 			let (use0, rest) = use_delta.split_at(s0.len());
 			let (use1, own) = rest.split_at(s1.len());
@@ -501,16 +485,16 @@ fn short_term_ref_pic_sets(r: &mut impl BitRead) -> ReadResult<()> {
 			let next1: Vec<_> = next1.collect();
 			(s0, s1) = (next0, next1);
 		} else {
-			let negative = r.read_ue("num_negative_pics")?;
-			let positive = r.read_ue("num_positive_pics")?;
+			let negative = r.read_ue::<u32>()?;
+			let positive = r.read_ue::<u32>()?;
 			ensure(negative <= 16 && positive <= 16, "num_delta_pics")?;
 			let mut read = |count: u32, sign: i32| -> ReadResult<Vec<i32>> {
 				let mut poc = 0;
 				(0..count)
 					.map(|_| {
-						let delta = r.read_ue("delta_poc_minus1")?;
+						let delta = r.read_ue::<u32>()?;
 						ensure(delta < 1 << 15, "delta_poc_minus1")?;
-						r.skip(1, "used_by_curr_pic_flag")?;
+						r.skip_bits(1)?;
 						poc += sign * (delta as i32 + 1);
 						Ok(poc)
 					})
@@ -526,28 +510,24 @@ fn short_term_ref_pic_sets(r: &mut impl BitRead) -> ReadResult<()> {
 }
 
 /// `vui_parameters` (E.2.1).
-fn vui_parameters(r: &mut impl BitRead, head: &SpsHead) -> ReadResult<Vui> {
+fn vui_parameters(r: &mut BitReader<'_>, head: &SpsHead) -> ReadResult<Vui> {
 	let mut vui = Vui::default();
-	if r.read_bit("aspect_ratio_info_present_flag")? {
-		vui.sample_aspect = match r.read::<8, u8>("aspect_ratio_idc")? {
+	if r.read_bit()? {
+		vui.sample_aspect = match r.read_bits::<u8>(8)? {
 			// EXTENDED_SAR
-			255 => Some((r.read::<16, u32>("sar_width")?, r.read::<16, u32>("sar_height")?)),
+			255 => Some((r.read_bits::<u32>(16)?, r.read_bits::<u32>(16)?)),
 			idc => crate::codec::video::sample_aspect(idc),
 		};
 	}
-	if r.read_bit("overscan_info_present_flag")? {
-		r.skip(1, "overscan_appropriate_flag")?;
+	if r.read_bit()? {
+		r.skip_bits(1)?;
 	}
-	if r.read_bit("video_signal_type_present_flag")? {
-		r.skip(3, "video_format")?;
-		let full_range = r.read_bit("video_full_range_flag")?;
+	if r.read_bit()? {
+		r.skip_bits(3)?;
+		let full_range = r.read_bit()?;
 		// E.3.1 infers 2, unspecified, for an absent colour description.
-		let (primaries, transfer, matrix) = match r.read_bit("colour_description_present_flag")? {
-			true => (
-				r.read::<8, u8>("colour_primaries")?,
-				r.read::<8, u8>("transfer_characteristics")?,
-				r.read::<8, u8>("matrix_coeffs")?,
-			),
+		let (primaries, transfer, matrix) = match r.read_bit()? {
+			true => (r.read_bits::<u8>(8)?, r.read_bits::<u8>(8)?, r.read_bits::<u8>(8)?),
 			false => (2, 2, 2),
 		};
 		// E.3.1: identity (0) needs 4:4:4 at one bit depth, and YCgCo (8) one bit depth, or 4:4:4
@@ -566,31 +546,27 @@ fn vui_parameters(r: &mut impl BitRead, head: &SpsHead) -> ReadResult<Vui> {
 			full_range,
 		});
 	}
-	if r.read_bit("chroma_loc_info_present_flag")? {
-		r.read_ue("chroma_sample_loc_type_top_field")?;
-		r.read_ue("chroma_sample_loc_type_bottom_field")?;
+	if r.read_bit()? {
+		r.read_ue::<u32>()?;
+		r.read_ue::<u32>()?;
 	}
-	r.skip(3, "neutral_chroma_indication_flag")?; // field_seq_flag, frame_field_info_present_flag
-	if r.read_bit("default_display_window_flag")? {
-		for field in [
-			"def_disp_win_left_offset",
-			"def_disp_win_right_offset",
-			"def_disp_win_top_offset",
-			"def_disp_win_bottom_offset",
-		] {
-			r.read_ue(field)?;
+	r.skip_bits(3)?; // field_seq_flag, frame_field_info_present_flag
+	if r.read_bit()? {
+		// def_disp_win_left, right, top, then bottom_offset.
+		for _ in 0..4 {
+			r.read_ue::<u32>()?;
 		}
 	}
-	if r.read_bit("vui_timing_info_present_flag")? {
-		let num_units_in_tick = r.read::<32, u32>("vui_num_units_in_tick")?;
-		let time_scale = r.read::<32, u32>("vui_time_scale")?;
+	if r.read_bit()? {
+		let num_units_in_tick = r.read_bits::<u32>(32)?;
+		let time_scale = r.read_bits::<u32>(32)?;
 		// E.3.1: both are greater than 0.
 		ensure(num_units_in_tick > 0 && time_scale > 0, "vui_time_scale")?;
-		let ticks_poc_diff_one = match r.read_bit("vui_poc_proportional_to_timing_flag")? {
-			true => Some(u64::from(r.read_ue("vui_num_ticks_poc_diff_one_minus1")?) + 1),
+		let ticks_poc_diff_one = match r.read_bit()? {
+			true => Some(u64::from(r.read_ue::<u32>()?) + 1),
 			false => None,
 		};
-		let hrd = match r.read_bit("vui_hrd_parameters_present_flag")? {
+		let hrd = match r.read_bit()? {
 			true => Some(hrd_parameters(r, head.max_sub_layers_minus1)?),
 			false => None,
 		};
@@ -601,16 +577,12 @@ fn vui_parameters(r: &mut impl BitRead, head: &SpsHead) -> ReadResult<Vui> {
 			hrd,
 		});
 	}
-	if r.read_bit("bitstream_restriction_flag")? {
-		r.skip(3, "tiles_fixed_structure_flag")?; // through restricted_ref_pic_lists_flag
-		for field in [
-			"min_spatial_segmentation_idc",
-			"max_bytes_per_pic_denom",
-			"max_bits_per_min_cu_denom",
-			"log2_max_mv_length_horizontal",
-			"log2_max_mv_length_vertical",
-		] {
-			r.read_ue(field)?;
+	if r.read_bit()? {
+		r.skip_bits(3)?; // through restricted_ref_pic_lists_flag
+		// min_spatial_segmentation_idc, max_bytes_per_pic_denom, max_bits_per_min_cu_denom,
+		// then log2_max_mv_length_horizontal and _vertical.
+		for _ in 0..5 {
+			r.read_ue::<u32>()?;
 		}
 	}
 	Ok(vui)
@@ -618,47 +590,47 @@ fn vui_parameters(r: &mut impl BitRead, head: &SpsHead) -> ReadResult<Vui> {
 
 /// `hrd_parameters(1, sps_max_sub_layers_minus1)` (E.2.2), with its `sub_layer_hrd_parameters`
 /// (E.2.3), keeping the highest sub-layer's.
-fn hrd_parameters(r: &mut impl BitRead, max_sub_layers_minus1: u8) -> ReadResult<Hrd> {
-	let nal = r.read_bit("nal_hrd_parameters_present_flag")?;
-	let vcl = r.read_bit("vcl_hrd_parameters_present_flag")?;
+fn hrd_parameters(r: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> ReadResult<Hrd> {
+	let nal = r.read_bit()?;
+	let vcl = r.read_bit()?;
 	let (mut sub_pic, mut bit_rate_scale, mut cpb_size_scale) = (false, 0, 0);
 	if nal || vcl {
-		sub_pic = r.read_bit("sub_pic_hrd_params_present_flag")?;
+		sub_pic = r.read_bit()?;
 		if sub_pic {
-			r.skip(19, "tick_divisor_minus2")?; // through dpb_output_delay_du_length_minus1
+			r.skip_bits(19)?; // through dpb_output_delay_du_length_minus1
 		}
-		bit_rate_scale = r.read::<4, u32>("bit_rate_scale")?;
-		cpb_size_scale = r.read::<4, u32>("cpb_size_scale")?;
+		bit_rate_scale = r.read_bits::<u32>(4)?;
+		cpb_size_scale = r.read_bits::<u32>(4)?;
 		if sub_pic {
-			r.skip(4, "cpb_size_du_scale")?;
+			r.skip_bits(4)?;
 		}
-		r.skip(15, "initial_cpb_removal_delay_length_minus1")?; // through dpb_output_delay_length_minus1
+		r.skip_bits(15)?; // through dpb_output_delay_length_minus1
 	}
 	let mut highest = None;
 	for _ in 0..=max_sub_layers_minus1 {
 		// fixed_pic_rate_within_cvs_flag is inferred 1 when fixed_pic_rate_general_flag is.
-		let fixed = r.read_bit("fixed_pic_rate_general_flag")? || r.read_bit("fixed_pic_rate_within_cvs_flag")?;
+		let fixed = r.read_bit()? || r.read_bit()?;
 		let elemental_duration = match fixed {
-			true => Some(u64::from(r.read_ue("elemental_duration_in_tc_minus1")?) + 1),
+			true => Some(u64::from(r.read_ue::<u32>()?) + 1),
 			false => None,
 		};
-		let low_delay = !fixed && r.read_bit("low_delay_hrd_flag")?;
+		let low_delay = !fixed && r.read_bit()?;
 		let cpb_cnt_minus1 = match low_delay {
 			true => 0,
-			false => r.read_ue("cpb_cnt_minus1")?,
+			false => r.read_ue::<u32>()?,
 		};
 		ensure(cpb_cnt_minus1 <= 31, "cpb_cnt_minus1")?;
 		let mut schedule = None;
 		// The NAL HRD's schedules come first when both are present.
 		for hrd in 0..u32::from(nal) + u32::from(vcl) {
 			for _ in 0..=cpb_cnt_minus1 {
-				let bit_rate_value_minus1 = r.read_ue("bit_rate_value_minus1")?;
-				let cpb_size_value_minus1 = r.read_ue("cpb_size_value_minus1")?;
+				let bit_rate_value_minus1 = r.read_ue::<u32>()?;
+				let cpb_size_value_minus1 = r.read_ue::<u32>()?;
 				if sub_pic {
-					r.read_ue("cpb_size_du_value_minus1")?;
-					r.read_ue("bit_rate_du_value_minus1")?;
+					r.read_ue::<u32>()?;
+					r.read_ue::<u32>()?;
 				}
-				r.skip(1, "cbr_flag")?;
+				r.skip_bits(1)?;
 				if hrd == 0 {
 					// (E-75) and (E-76).
 					schedule = Some(crate::codec::video::Hrd {
@@ -677,25 +649,25 @@ fn hrd_parameters(r: &mut impl BitRead, max_sub_layers_minus1: u8) -> ReadResult
 }
 
 /// `sps_scc_extension` (7.3.2.2.3), with the bits of one predictor initializer across components.
-fn sps_scc_extension(r: &mut impl BitRead, bits: u32) -> ReadResult<()> {
-	r.skip(1, "sps_curr_pic_ref_enabled_flag")?;
-	if r.read_bit("palette_mode_enabled_flag")? {
-		let palette_max_size = r.read_ue("palette_max_size")?;
+fn sps_scc_extension(r: &mut BitReader<'_>, bits: u32) -> ReadResult<()> {
+	r.skip_bits(1)?;
+	if r.read_bit()? {
+		let palette_max_size = r.read_ue::<u32>()?;
 		ensure(palette_max_size <= 64, "palette_max_size")?;
-		let delta = r.read_ue("delta_palette_max_predictor_size")?;
+		let delta = r.read_ue::<u32>()?;
 		// 7.4.3.3.8: PaletteMaxPredictorSize is at most 128.
 		let max_predictor_size = u64::from(palette_max_size) + u64::from(delta);
 		ensure(max_predictor_size <= 128, "delta_palette_max_predictor_size")?;
-		if r.read_bit("sps_palette_predictor_initializers_present_flag")? {
-			let initializers = r.read_ue("sps_num_palette_predictor_initializers_minus1")?;
+		if r.read_bit()? {
+			let initializers = r.read_ue::<u32>()?;
 			ensure(
 				u64::from(initializers) < max_predictor_size,
 				"sps_num_palette_predictor_initializers_minus1",
 			)?;
-			r.skip((initializers + 1) * bits, "sps_palette_predictor_initializer")?;
+			r.skip_bits(((initializers + 1) * bits) as usize)?;
 		}
 	}
-	r.skip(3, "motion_vector_resolution_control_idc")?; // and intra_boundary_filtering_disabled_flag
+	r.skip_bits(3)?; // and intra_boundary_filtering_disabled_flag
 	Ok(())
 }
 
@@ -748,7 +720,7 @@ mod tests {
 		let head = read_head(&mut r).unwrap();
 		read_tail(&mut r, &head).unwrap();
 		while !r.byte_aligned() {
-			assert!(!r.read_bit("rbsp_alignment_zero_bit").unwrap());
+			assert!(!r.read_bit().unwrap());
 		}
 		Sps::parse(nal).unwrap()
 	}
@@ -926,25 +898,34 @@ mod tests {
 
 	/// An SPS NAL unit holding `fields`, with its trailing bits and emulation prevention.
 	fn synthetic(fields: &[&[Field]]) -> Vec<u8> {
-		use h264_reader::rbsp::{BitWrite, BitWriter, ByteWriter};
-		use std::io::Write;
-
-		let mut w = BitWriter::new(Vec::new());
+		let mut bits = Vec::new();
+		let mut push = |n: u32, value: u64| bits.extend((0..n).rev().map(|bit| value >> bit & 1 == 1));
 		for field in fields.iter().copied().flatten() {
 			match *field {
-				U(bits, value) => w.write_var(bits, value).unwrap(),
-				Ue(value) => w.write_ue(value).unwrap(),
+				U(n, value) => push(n, value),
+				Ue(value) => {
+					let code = u64::from(value) + 1;
+					let len = 64 - code.leading_zeros();
+					push(len - 1, 0);
+					push(len, code);
+				}
 				Ue64 => {
-					w.write_var(64, 0u64).unwrap();
-					w.write_bit(true).unwrap();
-					w.write_var(64, 0u64).unwrap();
+					push(64, 0);
+					push(1, 1);
+					push(64, 0);
 				}
 			}
 		}
-		w.write_rbsp_trailing_bits().unwrap();
-		let mut nal = ByteWriter::new(vec![0x42, 0x01]);
-		nal.write_all(&w.into_writer()).unwrap();
-		nal.into_writer()
+		// rbsp_trailing_bits: the stop bit, then zeros to the byte.
+		bits.push(true);
+		bits.resize(bits.len().next_multiple_of(8), false);
+		let rbsp: Vec<u8> = bits
+			.chunks(8)
+			.map(|byte| byte.iter().fold(0, |out, &bit| out << 1 | u8::from(bit)))
+			.collect();
+		let mut nal = vec![0x42, 0x01];
+		k264::escape(&rbsp, &mut nal);
+		nal
 	}
 
 	/// Every branch the fixtures leave out: PCM, long-term pictures, a VUI with sub-picture HRD
@@ -1104,8 +1085,8 @@ mod tests {
 		nal.push(0x80);
 		assert_refused(&nal);
 
-		// Extension data past h264-reader's 128-byte read-ahead, so only reading to the end checks
-		// its emulation prevention.
+		// Extension data the parser skips, so only reading to the end checks its emulation
+		// prevention.
 		let data = [U(32, 0x5555_5555)].repeat(40);
 		let mut nal = synthetic(&[
 			HEAD,

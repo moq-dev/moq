@@ -39,9 +39,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::codec::h264::parser::SpsBuilder;
-use crate::codec::h264::parser::{Level, Pps, PpsBuilder, Profile, SliceHeader, SliceHeaderBuilder, SliceType, Sps};
-use crate::codec::h264::synthesizer::Synthesizer;
+use anyhow::Context as _;
+
 use crate::codec::Codec;
 use crate::dmabuf::DmaBuf;
 use crate::vpp::Processor;
@@ -57,17 +56,11 @@ use crate::{
 	VA_FOURCC_RGBX, VA_FOURCC_XRGB, VA_INVALID_ID, VA_PICTURE_H264_INVALID, VA_PICTURE_H264_SHORT_TERM_REFERENCE,
 	VA_RC_CBR, VA_RC_VBR, VA_RT_FORMAT_YUV420,
 };
+use k264::{
+	Level, NaluHeader, NaluType, Pps, PpsBuilder, Profile, SliceHeader, SliceHeaderBuilder, SliceType, Sps, SpsBuilder,
+};
 
 mod h265;
-
-/// Whether a frame is used as a reference, and for how long.
-/// (Vendored from discord/cros-codecs, BSD-3-Clause; used by the slice synthesizer.)
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum IsReference {
-	No,
-	ShortTerm,
-	LongTerm,
-}
 
 /// Quantizer bounds for the rate controller.
 ///
@@ -227,8 +220,8 @@ struct PictureInfo<'a> {
 /// The bitstream syntax of the stream being encoded.
 enum Syntax {
 	H264 {
-		sps: Rc<Sps>,
-		pps: Rc<Pps>,
+		sps: Arc<Sps>,
+		pps: Arc<Pps>,
 		/// The packed header kinds the driver takes from us; it writes the rest.
 		packed: u32,
 	},
@@ -838,7 +831,7 @@ fn fill_plane(
 
 /// Build the SPS/PPS for a low-latency IPPP stream. Ported from
 /// discord/cros-codecs `LowDelayH264Delegate::new_sequence` (BSD-3-Clause).
-fn build_sps_pps(config: &Config) -> (Rc<Sps>, Rc<Pps>) {
+fn build_sps_pps(config: &Config) -> (Arc<Sps>, Arc<Pps>) {
 	let level = level(config.width, config.height, config.framerate);
 	let (primaries, transfer, matrix) = config.color.vui();
 	let sps = SpsBuilder::new()
@@ -862,7 +855,7 @@ fn build_sps_pps(config: &Config) -> (Rc<Sps>, Rc<Pps>) {
 		.max_dec_frame_buffering(1)
 		.build();
 
-	let pps = PpsBuilder::new(Rc::clone(&sps))
+	let pps = PpsBuilder::new(Arc::clone(&sps))
 		.pic_parameter_set_id(0)
 		.pic_init_qp(26)
 		.entropy_coding_mode_flag(true)
@@ -876,7 +869,7 @@ fn build_sps_pps(config: &Config) -> (Rc<Sps>, Rc<Pps>) {
 }
 
 /// Returns the parameter buffers of one H.264 picture, then the packed headers the driver takes: the SPS and PPS on an IDR, and the slice header.
-fn h264_buffers(sps: &Sps, pps: &Rc<Pps>, picture: &PictureInfo<'_>, packed: u32) -> anyhow::Result<Vec<BufferType>> {
+fn h264_buffers(sps: &Sps, pps: &Arc<Pps>, picture: &PictureInfo<'_>, packed: u32) -> anyhow::Result<Vec<BufferType>> {
 	let meta = FrameMeta::new(picture.count);
 	let slice_type = if picture.idr { SliceType::I } else { SliceType::P };
 	let header = SliceHeaderBuilder::new(pps)
@@ -902,16 +895,20 @@ fn h264_buffers(sps: &Sps, pps: &Rc<Pps>, picture: &PictureInfo<'_>, packed: u32
 	}
 	if packed & VA_ENC_PACKED_HEADER_SLICE != 0 {
 		let mut nal = Vec::new();
-		let trailing = Synthesizer::<'_, SliceHeader, _>::synthesize(
-			&header,
-			sps,
-			pps,
-			picture.idr,
-			IsReference::ShortTerm,
-			&mut nal,
-			true,
-		)
-		.map_err(|e| anyhow::anyhow!("synthesize slice header: {e:?}"))?;
+		// Every picture is a short-term reference, an IDR the strongest.
+		let nal_header = match picture.idr {
+			true => NaluHeader {
+				ref_idc: 3,
+				type_: NaluType::SliceIdr,
+			},
+			false => NaluHeader {
+				ref_idc: 1,
+				type_: NaluType::Slice,
+			},
+		};
+		let trailing = header
+			.write(nal_header, pps, &mut nal)
+			.context("write the slice header")?;
 		// The slice data follows the header's last bit, not its padded last byte.
 		let bits = nal.len() * 8 - usize::from(trailing);
 		buffers.extend(packed_header(EncPackedHeaderType::Slice, &nal, bits));
@@ -922,11 +919,9 @@ fn h264_buffers(sps: &Sps, pps: &Rc<Pps>, picture: &PictureInfo<'_>, packed: u32
 /// Returns the SPS and PPS as packed headers, which go out with every IDR.
 fn packed_parameter_sets(sps: &Sps, pps: &Pps) -> anyhow::Result<[BufferType; 4]> {
 	let mut sps_nal = Vec::new();
-	Synthesizer::<'_, Sps, _>::synthesize(3, sps, &mut sps_nal, true)
-		.map_err(|e| anyhow::anyhow!("synthesize SPS: {e:?}"))?;
+	sps.write(3, &mut sps_nal).context("write the SPS")?;
 	let mut pps_nal = Vec::new();
-	Synthesizer::<'_, Pps, _>::synthesize(3, pps, &mut pps_nal, true)
-		.map_err(|e| anyhow::anyhow!("synthesize PPS: {e:?}"))?;
+	pps.write(3, &mut pps_nal).context("write the PPS")?;
 
 	let [sps_param, sps_data] = packed_header(EncPackedHeaderType::Sequence, &sps_nal, sps_nal.len() * 8);
 	let [pps_param, pps_data] = packed_header(EncPackedHeaderType::Picture, &pps_nal, pps_nal.len() * 8);
@@ -1051,7 +1046,7 @@ fn build_enc_pic_param(
 		reference_frames,
 		coded.id(),
 		pps.pic_parameter_set_id,
-		pps.seq_parameter_set_id,
+		pps.sps.seq_parameter_set_id,
 		0,
 		meta.frame_num as u16,
 		(pps.pic_init_qp_minus26 + 26) as u8,
