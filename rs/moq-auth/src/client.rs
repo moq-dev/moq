@@ -7,7 +7,7 @@ use kio::clock::Instant;
 use url::Url;
 
 use crate::lease::{self, Due, DueTimers, Reason};
-use crate::{Bytes, Error, Event, Grant, Request};
+use crate::{Bytes, Error, Event, Grant, Request, Token};
 
 /// Every request is bounded so a hung server refuses rather than parks the session.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -92,19 +92,21 @@ impl Client {
 	/// The end POST runs on the tokio runtime after the lease drops; await
 	/// [`reported`](lease::Consumer::reported) before shutting the runtime down.
 	pub async fn connect(&self, request: Request) -> crate::Result<lease::Consumer> {
-		if request.auth.is_some() {
-			return Err(Error::Refused(Default::default()));
-		}
 		let context = Context::new(request.clone(), self.identity.clone());
 		admit(self.clone(), request, context).await
 	}
 
-	/// Verify another credential for this connection and report its own end when it closes.
+	/// Verify `token`, presented in band on the session `connection` admitted, and report
+	/// its own end when it closes.
+	///
+	/// The `attach` carries the connection's request with `token` as its credential and the
+	/// dialed query unchanged. Refused for a lease this client did not [`connect`](Self::connect),
+	/// another attachment, a connection admitted by its client certificate, or one that ended.
 	///
 	/// Like [`connect`](Self::connect), the end POST needs the runtime alive after the lease drops.
-	pub async fn attach(&self, connection: &lease::Consumer, request: Request) -> crate::Result<lease::Consumer> {
+	pub async fn attach(&self, connection: &lease::Consumer, token: Token) -> crate::Result<lease::Consumer> {
 		let context = connection.context().ok_or(Error::Refused(Default::default()))?;
-		let context = context.attach(&request, &self.identity)?;
+		let (context, request) = context.attach(token, &self.identity)?;
 		admit(self.clone(), request, context).await
 	}
 }
@@ -172,27 +174,27 @@ impl Context {
 		}
 	}
 
-	fn attach(&self, request: &Request, issuer: &Arc<()>) -> crate::Result<Self> {
+	/// An attachment of `token` to this connection, with the request its events carry.
+	fn attach(&self, token: Token, issuer: &Arc<()>) -> crate::Result<(Self, Request)> {
 		if !self.owner || !Arc::ptr_eq(issuer, &self.connection.issuer) || self.connection.request.tls.is_some() {
-			return Err(Error::Refused(Default::default()));
-		}
-		let mut expected = self.connection.request.clone();
-		expected.query = request.query.clone();
-		expected.token = request.token.clone();
-		if &expected != request {
 			return Err(Error::Refused(Default::default()));
 		}
 		if self.connection.lifecycle.read().ended.is_some() {
 			return Err(Error::Refused(Default::default()));
 		}
-		Ok(Self {
+		let mut request = self.connection.request.clone();
+		request.token = Some(token);
+		let context = Self {
 			connection: self.connection.clone(),
 			owner: false,
-			attachment: Some((
-				Request::new(&request.node, request.transport, &request.path).id,
-				Default::default(),
-			)),
-		})
+			attachment: Some((crate::request::random_id(), Default::default())),
+		};
+		Ok((context, request))
+	}
+
+	/// The attached credential's identity, `None` for the connection itself.
+	fn auth(&self) -> Option<String> {
+		self.attachment.as_ref().map(|(auth, _)| auth.clone())
 	}
 
 	fn admitting(&self) -> crate::Result<Option<Admission>> {
@@ -343,11 +345,9 @@ async fn reply(mut response: reqwest::Response) -> crate::Result<Option<Vec<u8>>
 /// The connection's own `connect` runs under the caller's deadline; an attached
 /// credential arrives after the handshake, so its request is bounded here.
 async fn admit<S: Post>(server: S, mut request: Request, context: Context) -> crate::Result<lease::Consumer> {
-	request.auth = context.attachment.as_ref().map(|(id, _)| id.clone());
-	request.event = if request.auth.is_some() {
-		Event::Attach
-	} else {
-		Event::Connect
+	request.event = match context.auth() {
+		Some(auth) => Event::Attach { auth },
+		None => Event::Connect,
 	};
 	let admission = context.admitting()?;
 
@@ -429,6 +429,7 @@ impl<S: Post> Driver<S> {
 
 		let mut request = self.request.clone();
 		request.event = Event::End {
+			auth: self.context.auth(),
 			reason,
 			duration: ended.saturating_duration_since(self.started),
 			bytes,
@@ -515,7 +516,9 @@ impl<S: Post> Driver<S> {
 	fn post_revalidate(&self) -> Pin<Box<dyn Future<Output = crate::Result<Grant>> + Send>> {
 		let server = self.server.clone();
 		let mut request = self.request.clone();
-		request.event = Event::Revalidate;
+		request.event = Event::Revalidate {
+			auth: self.context.auth(),
+		};
 		Box::pin(async move { bounded(ask(&server, &request)).await })
 	}
 }
@@ -538,6 +541,14 @@ mod tests {
 		request
 	}
 
+	/// The credential a test attaches in band.
+	fn replacement() -> Token {
+		Token {
+			kind: Token::OUT_OF_BAND,
+			value: b"replacement".to_vec(),
+		}
+	}
+
 	/// Records every request body the server saw, in order.
 	#[derive(Clone, Default)]
 	struct Log(kio::Shared<Vec<Request>>);
@@ -550,7 +561,7 @@ mod tests {
 		fn revalidates(&self) -> usize {
 			self.events()
 				.iter()
-				.filter(|event| **event == Event::Revalidate)
+				.filter(|event| matches!(event, Event::Revalidate { .. }))
 				.count()
 		}
 
@@ -563,7 +574,7 @@ mod tests {
 
 		/// Wait for the background `end` POST and return it.
 		async fn end(&self) -> Request {
-			let is_end = |r: &Request| matches!(r.event, Event::End { .. }) && r.auth.is_none();
+			let is_end = |r: &Request| matches!(r.event, Event::End { auth: None, .. });
 			self.until(|log| log.iter().any(is_end)).await;
 			self.0.read().iter().find(|r| is_end(r)).cloned().unwrap()
 		}
@@ -613,11 +624,11 @@ mod tests {
 		async fn connect(&self) -> crate::Result<lease::Consumer> {
 			admit(self.clone(), request(), Context::new(request(), self.identity.clone())).await
 		}
-		async fn attach(&self, owner: &lease::Consumer, request: Request) -> crate::Result<lease::Consumer> {
-			let context = owner
+		async fn attach(&self, owner: &lease::Consumer, token: Token) -> crate::Result<lease::Consumer> {
+			let (context, request) = owner
 				.context()
 				.ok_or(Error::Refused(Default::default()))?
-				.attach(&request, &self.identity)?;
+				.attach(token, &self.identity)?;
 			admit(self.clone(), request, context).await
 		}
 	}
@@ -781,17 +792,19 @@ mod tests {
 		let script = Script::new(log.clone(), |_| Some(Ok(grant(None, None))));
 		let owner = script.connect().await.unwrap();
 		let retained = owner.clone();
-		let mut request = request();
-		request.query = Some("jwt=replacement".into());
-		let attached = script.attach(&owner, request).await.unwrap();
+		let attached = script.attach(&owner, replacement()).await.unwrap();
 		let reported = attached.reported();
 		drop(attached);
 		reported.await;
 		let events = log.0.read();
 		assert!(matches!(events.last().unwrap().event, Event::End { .. }));
-		let attachment = events[1].auth.as_ref().expect("attachment identity");
-		assert_eq!(events[2].auth.as_ref(), Some(attachment));
-		assert_eq!(events[2].id, events[0].id);
+		let attachment = events[1].event.auth().expect("attachment identity");
+		assert_eq!(events[2].event.auth(), Some(attachment));
+		// The attachment speaks for the connection: its request, with the new token.
+		let mut expected = events[0].clone();
+		expected.token = Some(replacement());
+		expected.event = events[1].event.clone();
+		assert_eq!(events[1], expected);
 		drop(events);
 		owner.close("done", Bytes { sent: 7, received: 11 });
 		match log.end().await.event {
@@ -809,9 +822,7 @@ mod tests {
 		let log = Log::default();
 		let script = Script::new(log.clone(), |_| Some(Ok(grant(None, None))));
 		let owner = script.connect().await.unwrap();
-		let mut request = request();
-		request.query = Some("jwt=replacement".into());
-		let attached = script.attach(&owner, request).await.unwrap();
+		let attached = script.attach(&owner, replacement()).await.unwrap();
 		owner.close(Reason::Shutdown, Bytes::default());
 		assert_eq!(attached.closed().await, Reason::Shutdown);
 		log.end().await;
@@ -820,7 +831,12 @@ mod tests {
 		assert!(
 			matches!(
 				log.events().as_slice(),
-				[Event::Connect, Event::Attach, Event::End { .. }, Event::End { .. }]
+				[
+					Event::Connect,
+					Event::Attach { .. },
+					Event::End { .. },
+					Event::End { .. }
+				]
 			),
 			"an attached lease outlived its connection's End"
 		);
@@ -858,9 +874,11 @@ mod tests {
 		};
 		assert_eq!(start.elapsed(), TIMEOUT + Duration::from_secs(1));
 
-		let mut attached = request();
-		attached.query = Some("jwt=replacement".into());
-		let context = owner.context().unwrap().attach(&attached, &script.identity).unwrap();
+		let (context, attached) = owner
+			.context()
+			.unwrap()
+			.attach(replacement(), &script.identity)
+			.unwrap();
 		let start = kio::clock::now();
 		let Err(err) = admit(server, attached, context).await else {
 			panic!("an attached credential waited past its bound");
@@ -879,7 +897,7 @@ mod tests {
 		}
 		impl Post for HeldRevalidate {
 			async fn post(&self, request: &Request) -> crate::Result<Grant> {
-				if request.event == Event::Revalidate {
+				if matches!(request.event, Event::Revalidate { .. }) {
 					self.arrived.notify_one();
 					self.release.notified().await;
 				}
@@ -897,9 +915,11 @@ mod tests {
 			arrived: Arc::default(),
 			release: Arc::default(),
 		};
-		let mut request = request();
-		request.query = Some("jwt=replacement".into());
-		let context = owner.context().unwrap().attach(&request, &script.identity).unwrap();
+		let (context, request) = owner
+			.context()
+			.unwrap()
+			.attach(replacement(), &script.identity)
+			.unwrap();
 		let attached = admit(server.clone(), request, context).await.unwrap();
 		attached.revalidate();
 		server.arrived.notified().await;
@@ -907,9 +927,8 @@ mod tests {
 		tokio::task::yield_now().await;
 		owner.close(Reason::Shutdown, Bytes::default());
 		tokio::task::yield_now().await;
-		assert_eq!(
-			log.events(),
-			[Event::Connect, Event::Attach],
+		assert!(
+			matches!(log.events().as_slice(), [Event::Connect, Event::Attach { .. }]),
 			"end overtook a withdrawn attachment's in-flight revalidate"
 		);
 		server.release.notify_one();
@@ -918,10 +937,10 @@ mod tests {
 			log.events().as_slice(),
 			[
 				Event::Connect,
-				Event::Attach,
-				Event::Revalidate,
-				Event::End { .. },
-				Event::End { .. }
+				Event::Attach { .. },
+				Event::Revalidate { auth: Some(_) },
+				Event::End { auth: Some(_), .. },
+				Event::End { auth: None, .. }
 			]
 		));
 	}
@@ -931,19 +950,16 @@ mod tests {
 		tokio::time::pause();
 		let log = Log::default();
 		let script = Script::new(log.clone(), |request| {
-			let seconds = if request.query.as_deref() == Some("jwt=replacement") {
-				5
-			} else {
-				1
-			};
+			let seconds = if request.token == Some(replacement()) { 5 } else { 1 };
 			Some(Ok(grant(Some(Duration::from_secs(seconds)), None)))
 		});
 		let owner = script.connect().await.unwrap();
-		let mut request = request();
-		request.query = Some("jwt=replacement".into());
-		let attached = script.attach(&owner, request).await.unwrap();
+		let attached = script.attach(&owner, replacement()).await.unwrap();
 		assert_eq!(owner.closed().await, Reason::Expired);
-		assert_eq!(log.events(), [Event::Connect, Event::Attach]);
+		assert!(matches!(
+			log.events().as_slice(),
+			[Event::Connect, Event::Attach { .. }]
+		));
 		assert!(matches!(attached.poll_closed(&kio::Waiter::noop()), Poll::Pending));
 		owner.close(Reason::Shutdown, Bytes::default());
 		assert!(matches!(
@@ -982,8 +998,12 @@ mod tests {
 			arrived: Arc::default(),
 			release: Arc::default(),
 		};
-		let context = owner.context().unwrap().attach(&request(), &script.identity).unwrap();
-		let pending = tokio::spawn(admit(server.clone(), request(), context));
+		let (context, request) = owner
+			.context()
+			.unwrap()
+			.attach(replacement(), &script.identity)
+			.unwrap();
+		let pending = tokio::spawn(admit(server.clone(), request, context));
 		server.arrived.notified().await;
 		owner.close(Reason::Shutdown, Bytes::default());
 		tokio::task::yield_now().await;
@@ -1003,30 +1023,37 @@ mod tests {
 		));
 		assert!(matches!(
 			log.events().as_slice(),
-			[Event::Connect, Event::Attach, Event::End { .. }]
+			[Event::Connect, Event::Attach { .. }, Event::End { .. }]
 		));
 	}
 
+	/// Only the connection's own client attaches to it, never to another attachment or
+	/// after it ended.
 	#[tokio::test]
-	async fn an_attachment_cannot_change_connection_identity() {
+	async fn an_attachment_needs_a_live_connection_from_its_client() {
 		let log = Log::default();
 		let script = Script::new(log.clone(), |_| Some(Ok(grant(None, None))));
 		let owner = script.connect().await.unwrap();
-		for change in [0, 1, 2, 3] {
-			let mut request = request();
-			match change {
-				0 => request.id = "another".into(),
-				1 => request.path = "/another".into(),
-				2 => request.role = Some(crate::Role::Publisher),
-				_ => request.node = "another".into(),
-			}
-			assert!(matches!(script.attach(&owner, request).await, Err(Error::Refused(_))));
-		}
 		let other = Script::new(log.clone(), |_| Some(Ok(grant(None, None))));
-		assert!(matches!(other.attach(&owner, request()).await, Err(Error::Refused(_))));
-		assert_eq!(log.events(), [Event::Connect]);
+		assert!(matches!(
+			other.attach(&owner, replacement()).await,
+			Err(Error::Refused(_))
+		));
+		let attached = script.attach(&owner, replacement()).await.unwrap();
+		assert!(matches!(
+			script.attach(&attached, replacement()).await,
+			Err(Error::Refused(_))
+		));
+		assert!(matches!(
+			log.events().as_slice(),
+			[Event::Connect, Event::Attach { .. }]
+		));
 		owner.clone().close("done", Bytes::default());
-		assert!(matches!(script.attach(&owner, request()).await, Err(Error::Refused(_))));
+		assert!(matches!(
+			script.attach(&owner, replacement()).await,
+			Err(Error::Refused(_))
+		));
+		drop(attached);
 	}
 
 	#[tokio::test]
@@ -1167,7 +1194,7 @@ mod tests {
 		tokio::time::pause();
 		let server = Script::new(Log::default(), |request| {
 			Some(match request.event {
-				Event::Connect | Event::Attach => {
+				Event::Connect | Event::Attach { .. } => {
 					Ok(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1))))
 				}
 				_ => Err(crate::Refusal {
@@ -1239,7 +1266,7 @@ mod tests {
 		let log = Log::default();
 		let script = Script::new(log.clone(), |request| {
 			let mut grant = grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1)));
-			if request.event == Event::Revalidate {
+			if matches!(request.event, Event::Revalidate { .. }) {
 				grant.tier = Some("moved".into());
 			}
 			Some(Ok(grant))
@@ -1251,7 +1278,7 @@ mod tests {
 			.expect("a re-check within the cadence")
 			.unwrap();
 		assert_eq!(fresh.tier.as_deref(), Some("moved"));
-		assert_eq!(log.events()[..2], [Event::Connect, Event::Revalidate]);
+		assert_eq!(log.events()[..2], [Event::Connect, Event::Revalidate { auth: None }]);
 	}
 
 	/// A 401 or 403 is the same refusal (`refusals_and_outages_refuse_at_connect` maps
@@ -1263,7 +1290,7 @@ mod tests {
 		for refuse in refusals {
 			let script = Script::new(Log::default(), move |request| {
 				Some(match request.event {
-					Event::Connect | Event::Attach => {
+					Event::Connect | Event::Attach { .. } => {
 						Ok(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1))))
 					}
 					_ => refuse(),
@@ -1282,7 +1309,9 @@ mod tests {
 	async fn an_invalid_grant_on_recheck_revokes() {
 		let script = Script::new(Log::default(), |request| {
 			Some(Ok(match request.event {
-				Event::Connect | Event::Attach => grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1))),
+				Event::Connect | Event::Attach { .. } => {
+					grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1)))
+				}
 				_ => grant(None, Some(Duration::from_secs(1))),
 			}))
 		});
@@ -1335,7 +1364,7 @@ mod tests {
 		let log = Log::default();
 		let script = Script::new(log.clone(), move |request| {
 			Some(match request.event {
-				Event::Connect | Event::Attach => {
+				Event::Connect | Event::Attach { .. } => {
 					let mut grant = grant(None, Some(Duration::from_secs(1)));
 					grant.expires = Some(expires);
 					Ok(grant)
@@ -1383,7 +1412,7 @@ mod tests {
 	async fn expiry_fires_while_a_recheck_is_stalled() {
 		tokio::time::pause();
 		let script = Script::new(Log::default(), |request| match request.event {
-			Event::Connect | Event::Attach => {
+			Event::Connect | Event::Attach { .. } => {
 				Some(Ok(grant(Some(Duration::from_secs(3)), Some(Duration::from_secs(1)))))
 			}
 			_ => None,
@@ -1400,14 +1429,15 @@ mod tests {
 	async fn a_close_is_reported_while_a_recheck_is_stalled() {
 		let log = Log::default();
 		let script = Script::new(log.clone(), |request| match request.event {
-			Event::Connect | Event::Attach => {
+			Event::Connect | Event::Attach { .. } => {
 				Some(Ok(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(1)))))
 			}
 			_ => None,
 		});
 
 		let consumer = script.connect().await.unwrap();
-		log.until(|log| log.iter().any(|r| r.event == Event::Revalidate)).await;
+		log.until(|log| log.iter().any(|r| matches!(r.event, Event::Revalidate { .. })))
+			.await;
 		consumer.close("disconnected", Bytes::default());
 		assert!(matches!(
 			log.end().await.event,
@@ -1465,7 +1495,7 @@ mod tests {
 		consumer.revalidate();
 		kio::clock::timeout(
 			Duration::from_secs(2),
-			log.until(|log| log.iter().any(|r| r.event == Event::Revalidate)),
+			log.until(|log| log.iter().any(|r| matches!(r.event, Event::Revalidate { .. }))),
 		)
 		.await
 		.expect("a nudge while idle POSTs at once");
@@ -1475,9 +1505,9 @@ mod tests {
 	async fn a_nudge_during_inflight_posts_once_more_when_the_reply_lands() {
 		let log = Log::default();
 		let server = server(log.clone(), |request| match request.event {
-			Event::Connect | Event::Attach => ResponseTemplate::new(200)
+			Event::Connect | Event::Attach { .. } => ResponseTemplate::new(200)
 				.set_body_json(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(3600)))),
-			Event::Revalidate => ResponseTemplate::new(200)
+			Event::Revalidate { .. } => ResponseTemplate::new(200)
 				.set_body_json(grant(Some(Duration::from_secs(3600)), Some(Duration::from_secs(3600))))
 				.set_delay(Duration::from_millis(400)),
 			Event::End { .. } => ResponseTemplate::new(200),
@@ -1488,7 +1518,7 @@ mod tests {
 		consumer.revalidate();
 		kio::clock::timeout(
 			Duration::from_secs(2),
-			log.until(|log| log.iter().any(|r| r.event == Event::Revalidate)),
+			log.until(|log| log.iter().any(|r| matches!(r.event, Event::Revalidate { .. }))),
 		)
 		.await
 		.expect("the first re-check is in flight");
@@ -1499,7 +1529,11 @@ mod tests {
 		// observation. The request log does not coalesce.
 		kio::clock::timeout(
 			Duration::from_secs(3),
-			log.until(|log| log.iter().filter(|r| r.event == Event::Revalidate).count() >= 2),
+			log.until(|log| {
+				log.iter()
+					.filter(|r| matches!(r.event, Event::Revalidate { .. }))
+					.count() >= 2
+			}),
 		)
 		.await
 		.expect("the in-flight nudge POSTs once more when the reply lands");
