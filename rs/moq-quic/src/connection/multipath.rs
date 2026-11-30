@@ -135,19 +135,19 @@ impl Connection {
 	/// it, it waits. [`Self::poll_path_event`] reports it live once its address validates, or
 	/// abandoned if that fails.
 	pub fn open_path(&mut self, now: Instant, open: path::Open) -> Result<PathId, path::OpenError> {
-		if self.core.state.is_closed() {
+		if self.state.is_closed() {
 			return Err(path::OpenError::Closed);
 		}
-		if self.core.side.is_server() {
+		if self.side.is_server() {
 			return Err(path::OpenError::NotClient);
 		}
 		// Only once the handshake is confirmed, so path 0 alone ever carries handshake packets
-		let confirmed = self.core.state.is_established() && self.core.spaces[SpaceId::Handshake].crypto.is_none();
-		let Some(mp) = self.core.multipath.as_ref().filter(|_| confirmed) else {
+		let confirmed = self.state.is_established() && self.spaces[SpaceId::Handshake].crypto.is_none();
+		let Some(mp) = self.multipath.as_ref().filter(|_| confirmed) else {
 			return Err(path::OpenError::NotNegotiated);
 		};
 		// RFC 10069 section 2.2: no new path to the address the handshake reached
-		if self.core.peer_params.disable_active_migration && open.remote == mp.handshake_remote {
+		if self.peer_params.disable_active_migration && open.remote == mp.handshake_remote {
 			return Err(path::OpenError::Forbidden);
 		}
 		// The lowest unused path ID (section 3.2.1)
@@ -156,31 +156,31 @@ impl Connection {
 			.find(|&id| !self.paths.contains(id) && !mp.is_retired(id));
 		let Some(id) = id else {
 			if mp.remote_max <= mp.local_max {
-				self.core.spaces[SpaceId::Data].pending.multipath_mut().paths_blocked = true;
-				self.core.streams.waits.wake_transmit();
+				self.spaces[SpaceId::Data].pending.multipath_mut().paths_blocked = true;
+				self.streams.waits.wake_transmit();
 			}
 			return Err(path::OpenError::Limit);
 		};
 
-		self.core.path_counter = self.core.path_counter.wrapping_add(1);
+		self.path_counter = self.path_counter.wrapping_add(1);
 		let mut data = self.new_path_data(now, open.remote);
 		// A client's address needs no validating, so no amplification limit binds it; the
 		// challenge validates the server's (section 3.1)
 		data.validated = true;
-		data.challenge = Some(Challenge::new(self.core.rng.random()));
+		data.challenge = Some(Challenge::new(self.rng.random()));
 		let mut path = Path::new(id, data, now, self.new_packet_number_filter());
 		path.local = Some(open.local);
 		if open.status != Status::Available {
 			path.status = (open.status, 1);
-			self.core.spaces[SpaceId::Data].pending.multipath_mut().status(id);
+			self.spaces[SpaceId::Data].pending.multipath_mut().status(id);
 		}
 		self.insert_path(now, path);
-		if self.core.cids.get(id).is_none_or(|cids| cids.remote.is_none()) {
+		if self.cids.get(id).is_none_or(|cids| cids.remote.is_none()) {
 			trace!(%id, "path waits for the peer's connection ID");
-			self.core.spaces[SpaceId::Data].pending.multipath_mut().cids_blocked(id);
+			self.spaces[SpaceId::Data].pending.multipath_mut().cids_blocked(id);
 		}
 		debug!(%id, remote = %open.remote, "opening path");
-		self.core.streams.waits.wake_transmit();
+		self.streams.waits.wake_transmit();
 		Ok(id)
 	}
 
@@ -189,8 +189,8 @@ impl Connection {
 		let path = self.paths.get_mut(id).filter(|p| p.is_open()).ok_or(path::Unknown)?;
 		if path.status.0 != status {
 			path.status = (status, path.status.1 + 1);
-			self.core.spaces[SpaceId::Data].pending.multipath_mut().status(id);
-			self.core.streams.waits.wake_transmit();
+			self.spaces[SpaceId::Data].pending.multipath_mut().status(id);
+			self.streams.waits.wake_transmit();
 		}
 		Ok(())
 	}
@@ -207,7 +207,7 @@ impl Connection {
 			return Err(path::AbandonError::Last);
 		}
 		self.abandon(now, id, Reason::Local, TransportErrorCode::APPLICATION_ABANDON_PATH);
-		self.core.streams.waits.wake_transmit();
+		self.streams.waits.wake_transmit();
 		Ok(())
 	}
 
@@ -223,7 +223,7 @@ impl Connection {
 
 	/// The most paths the connection may run at once, once both ends negotiated multipath
 	pub fn max_paths(&self) -> Option<u32> {
-		Some(self.core.multipath.as_ref()?.paths)
+		Some(self.multipath.as_ref()?.paths)
 	}
 
 	/// Wait for a path to change state, returning its latest state
@@ -232,7 +232,7 @@ impl Connection {
 	/// abandoned. Changes that come between two polls coalesce into the latest, so a path may skip
 	/// a state. Fails with why the connection was lost once every change before it is reported.
 	pub fn poll_path_event(&mut self, waiter: &kio::Waiter) -> Poll<Result<path::Event, Error>> {
-		if let Some((id, reason)) = self.core.multipath.as_mut().and_then(|mp| mp.freed.pop_front()) {
+		if let Some((id, reason)) = self.multipath.as_mut().and_then(|mp| mp.freed.pop_front()) {
 			return Poll::Ready(Ok(path::Event {
 				id,
 				state: State::Abandoned(reason),
@@ -248,7 +248,7 @@ impl Connection {
 		if let Some(err) = self.error() {
 			return Poll::Ready(Err(err.clone()));
 		}
-		self.core.streams.waits.register_paths(waiter);
+		self.streams.waits.register_paths(waiter);
 		Poll::Pending
 	}
 
@@ -256,7 +256,7 @@ impl Connection {
 	pub(super) fn report(&mut self, path: PathId) {
 		if let Some(p) = self.paths.get_mut(path) {
 			p.unreported = true;
-			self.core.streams.waits.wake_paths();
+			self.streams.waits.wake_paths();
 		}
 	}
 
@@ -271,19 +271,19 @@ impl Connection {
 		// One path leaves nothing to choose, which every transmit of a connection without
 		// multipath relies on
 		if self.paths.len() == 1 {
-			self.core.data_path = self.paths.lowest();
-			return self.core.data_path;
+			self.data_path = self.paths.lowest();
+			return self.data_path;
 		}
 		self.choose_among_paths()
 	}
 
 	fn choose_among_paths(&mut self) -> PathId {
-		let cids = &self.core.cids;
+		let cids = &self.cids;
 		let rank = |p: &Path| {
 			let remote_status = cids.get(p.id).and_then(|c| c.remote_status).map(|(_, s)| s);
 			(p.is_open() && p.state() == State::Live).then(|| (!p.is_answering(), p.is_backup(remote_status)))
 		};
-		let current = self.core.data_path;
+		let current = self.data_path;
 		let best = self
 			.paths
 			.values()
@@ -300,7 +300,7 @@ impl Connection {
 		if chosen != current {
 			debug!(from = %current, to = %chosen, "moving data to another path");
 		}
-		self.core.data_path = chosen;
+		self.data_path = chosen;
 		chosen
 	}
 
@@ -313,23 +313,23 @@ impl Connection {
 		remote: SocketAddr,
 		local_ip: Option<std::net::IpAddr>,
 	) -> bool {
-		let Some(mp) = &self.core.multipath else {
+		let Some(mp) = &self.multipath else {
 			return false;
 		};
 		// Only once established: 1-RTT packets on path 0 are held until then, those of others
 		// dropped, which the client repeats
-		if !self.core.side.is_server()
-			|| !self.core.state.is_established()
+		if !self.side.is_server()
+			|| !self.state.is_established()
 			|| id > mp.local_max
 			|| mp.is_retired(id)
-			|| !self.core.cids.contains(id)
+			|| !self.cids.contains(id)
 		{
 			return false;
 		}
-		self.core.path_counter = self.core.path_counter.wrapping_add(1);
+		self.path_counter = self.path_counter.wrapping_add(1);
 		let mut data = self.new_path_data(now, remote);
 		// The client's address is unvalidated, so the amplification limit binds until it is
-		data.challenge = Some(Challenge::new(self.core.rng.random()));
+		data.challenge = Some(Challenge::new(self.rng.random()));
 		let mut path = Path::new(id, data, now, self.new_packet_number_filter());
 		path.local_ip = local_ip;
 		self.insert_path(now, path);
@@ -340,35 +340,35 @@ impl Connection {
 	/// A fresh 4-tuple's state toward `remote`, as for a new path
 	fn new_path_data(&mut self, now: Instant, remote: SocketAddr) -> PathData {
 		let peer_max_udp_payload_size =
-			u16::try_from(self.core.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
+			u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
 		let mut data = PathData::new(
 			remote,
-			self.core.allow_mtud,
+			self.allow_mtud,
 			Some(peer_max_udp_payload_size),
-			self.core.path_counter,
+			self.path_counter,
 			now,
-			self.core.rng.random(),
-			&self.core.config,
+			self.rng.random(),
+			&self.config,
 		);
-		bandwidth_probe::report_target(&mut *data.congestion, self.core.bandwidth_probe.target());
+		bandwidth_probe::report_target(&mut *data.congestion, self.bandwidth_probe.target());
 		data
 	}
 
 	fn new_packet_number_filter(&mut self) -> PacketNumberFilter {
 		#[cfg(test)]
-		if self.core.config.deterministic_packet_numbers {
+		if self.config.deterministic_packet_numbers {
 			return PacketNumberFilter::disabled();
 		}
-		PacketNumberFilter::new(&mut self.core.rng)
+		PacketNumberFilter::new(&mut self.rng)
 	}
 
 	/// Add a new path, still validating, which gives up after three probe timeouts
 	fn insert_path(&mut self, now: Instant, mut path: Path) {
 		let id = path.id;
-		if let Some(frame) = &self.core.ack_frequency.received {
+		if let Some(frame) = &self.ack_frequency.received {
 			path.spaces[SpaceId::Data].pending_acks.set_ack_frequency_params(frame);
 		}
-		let pto = path.data.rtt.pto_base() + self.core.ack_frequency.max_ack_delay_for_pto();
+		let pto = path.data.rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
 		path.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 		self.paths.insert(id, path);
 		self.register_reset_token(id);
@@ -404,11 +404,11 @@ impl Connection {
 			p.timers.set(PathTimer::MaxAckDelay, at);
 		}
 		p.timers.set(PathTimer::Discard, discard);
-		let pending = &mut self.core.spaces[SpaceId::Data].pending;
-		p.spaces[SpaceId::Data].resend_in_flight(pending, &mut self.core.streams);
+		let pending = &mut self.spaces[SpaceId::Data].pending;
+		p.spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
 		pending.forget_path(path);
 		pending.multipath_mut().abandon(path, VarInt::from(code));
-		if let Some(cids) = self.core.cids.get_mut(path) {
+		if let Some(cids) = self.cids.get_mut(path) {
 			cids.remote = None;
 			cids.reset_token = None;
 		}
@@ -465,39 +465,38 @@ impl Connection {
 			return;
 		};
 		trace!(%path, "freeing path");
-		if let Some(mp) = &mut self.core.multipath {
+		if let Some(mp) = &mut self.multipath {
 			mp.freed_stats.add_counters(&p.stats);
 		}
-		self.core.ack_frequency.forget_path(path);
+		self.ack_frequency.forget_path(path);
 		let Lifecycle::Abandoned { reason, .. } = p.lifecycle else {
 			unreachable!("only an abandoned path is discarded");
 		};
 		if p.unreported
-			&& let Some(mp) = &mut self.core.multipath
+			&& let Some(mp) = &mut self.multipath
 		{
 			if mp.freed.len() as u32 >= mp.paths {
 				mp.freed.pop_front();
 			}
 			mp.freed.push_back((path, reason));
-			self.core.streams.waits.wake_paths();
+			self.streams.waits.wake_paths();
 		}
 		self.retire_path_id(now, path);
 	}
 
 	/// Spend path ID `path` for good, letting the peer use one more in its place
 	fn retire_path_id(&mut self, now: Instant, path: PathId) {
-		self.core.cids.remove(path);
-		self.core.spaces[SpaceId::Data].pending.forget_path(path);
-		self.core
-			.endpoint_events
+		self.cids.remove(path);
+		self.spaces[SpaceId::Data].pending.forget_path(path);
+		self.endpoint_events
 			.push_back(crate::shared::EndpointEventInner::RetirePath(path));
-		let Some(mp) = &mut self.core.multipath else {
+		let Some(mp) = &mut self.multipath else {
 			return;
 		};
 		mp.retired.insert_one(u64::from(path.0));
 		if let Some(max) = mp.local_max.next() {
 			mp.local_max = max;
-			self.core.spaces[SpaceId::Data].pending.multipath_mut().max_path_id = true;
+			self.spaces[SpaceId::Data].pending.multipath_mut().max_path_id = true;
 		}
 		self.issue_path_cids(now);
 	}
@@ -505,27 +504,26 @@ impl Connection {
 	/// Issue connection IDs for every path ID both ends allow that has none yet, so the peer may
 	/// open them (RFC 10069 section 3.2.1)
 	pub(super) fn issue_path_cids(&mut self, now: Instant) {
-		let Some(mp) = &self.core.multipath else {
+		let Some(mp) = &self.multipath else {
 			return;
 		};
-		if self.core.cid_len == 0 {
+		if self.cid_len == 0 {
 			return;
 		}
 		let max = mp.common_max().0;
 		for id in (1..=max).map(PathId) {
-			if mp.is_retired(id) || self.core.cids.contains(id) {
+			if mp.is_retired(id) || self.cids.contains(id) {
 				continue;
 			}
-			self.core.cids.insert(
+			self.cids.insert(
 				id,
-				Cids::new(CidState::new(self.core.cid_len, mp.cid_lifetime, now, 0), None),
+				Cids::new(CidState::new(self.cid_len, mp.cid_lifetime, now, 0), None),
 			);
-			self.core
-				.endpoint_events
+			self.endpoint_events
 				.push_back(crate::shared::EndpointEventInner::NeedIdentifiers(
 					id,
 					now,
-					self.core.peer_params.issue_cids_limit(),
+					self.peer_params.issue_cids_limit(),
 				));
 		}
 	}
@@ -534,7 +532,6 @@ impl Connection {
 	/// section 4)
 	pub(super) fn frame_path(&self, id: VarInt) -> Result<PathId, TransportError> {
 		let mp = self
-			.core
 			.multipath
 			.as_ref()
 			.expect("multipath frames are refused without it");
@@ -559,7 +556,7 @@ impl Connection {
 				// RFC 9000 §8.2.1: the address is validated, but the path is not yet shown
 				// to carry `min_mtu`, so validate it again at full size.
 				trace!(%path, "path validated through a short datagram, challenging again");
-				p.data.challenge = Some(Challenge::new(self.core.rng.random()));
+				p.data.challenge = Some(Challenge::new(self.rng.random()));
 				p.timers.set(PathTimer::PathValidation, now.saturating_add(3 * pto));
 			} else {
 				trace!(%path, "new path validated");
@@ -591,12 +588,11 @@ impl Connection {
 		}
 		// A path this end abandoned or freed takes no more (RFC 10069 section 4)
 		if self.paths.get(path).is_some_and(|p| !p.is_open())
-			|| self.core.multipath.as_ref().is_some_and(|mp| mp.is_retired(path))
+			|| self.multipath.as_ref().is_some_and(|mp| mp.is_retired(path))
 		{
 			return Ok(false);
 		}
 		if self
-			.core
 			.cids
 			.get(path)
 			.and_then(|cids| cids.remote.as_ref())
@@ -607,14 +603,14 @@ impl Connection {
 			));
 		}
 		// The peer may issue CIDs for any path ID this end allows, past those this end issued for
-		let cids = match self.core.cids.get_mut(path) {
+		let cids = match self.cids.get_mut(path) {
 			Some(cids) => cids,
-			None => self.core.cids.insert(
+			None => self.cids.insert(
 				path,
 				Cids::new(
 					CidState::new(
-						self.core.cid_len,
-						self.core.multipath.as_ref().and_then(|mp| mp.cid_lifetime),
+						self.cid_len,
+						self.multipath.as_ref().and_then(|mp| mp.cid_lifetime),
 						Instant::ZERO,
 						0,
 					),
@@ -628,7 +624,7 @@ impl Connection {
 			let reset_token = frame.reset_token;
 			self.set_reset_token(path, reset_token);
 			// A path that waited for it may send now
-			self.core.streams.waits.wake_transmit();
+			self.streams.waits.wake_transmit();
 			return Ok(true);
 		};
 		let inserted = queue
@@ -637,7 +633,7 @@ impl Connection {
 		match inserted {
 			Inserted::Queued => {}
 			Inserted::Advanced { retired, reset_token } => {
-				self.core.spaces[SpaceId::Data].pending.retire_cids(path, retired)?;
+				self.spaces[SpaceId::Data].pending.retire_cids(path, retired)?;
 				self.set_reset_token(path, reset_token);
 			}
 			Inserted::Stale => {
@@ -645,7 +641,7 @@ impl Connection {
 				// RETIRE_CONNECTION_ID might not have been previously sent if e.g. a
 				// range of connection IDs larger than the active connection ID limit
 				// was retired all at once via retire_prior_to.
-				self.core.spaces[SpaceId::Data]
+				self.spaces[SpaceId::Data]
 					.pending
 					.retire_cids(path, frame.sequence..frame.sequence.saturating_add(1))?;
 				return Ok(false);
@@ -656,12 +652,12 @@ impl Connection {
 		// client-side stateless resets, but only to sequence 1: jumping to a later
 		// one would retire the CIDs before it, still in flight, without using them.
 		if path == PathId::ZERO
-			&& self.core.side.is_server()
-			&& let queue = self.core.cids[PathId::ZERO].remote_mut()
+			&& self.side.is_server()
+			&& let queue = self.cids[PathId::ZERO].remote_mut()
 			&& queue.active_seq() == 0
 			&& let Some((reset_token, retired)) = queue.next_in_order()
 		{
-			self.core.spaces[SpaceId::Data]
+			self.spaces[SpaceId::Data]
 				.pending
 				.retire_cids
 				.extend(retired.map(|seq| (PathId::ZERO, seq)));
@@ -678,16 +674,15 @@ impl Connection {
 		sequence: u64,
 	) -> Result<(), TransportError> {
 		// A freed path's CIDs are gone already
-		let Some(cids) = self.core.cids.get_mut(path) else {
+		let Some(cids) = self.cids.get_mut(path) else {
 			return Ok(());
 		};
 		let allow_more_cids = cids
 			.local
-			.on_cid_retirement(sequence, self.core.peer_params.issue_cids_limit())?
+			.on_cid_retirement(sequence, self.peer_params.issue_cids_limit())?
 			// An abandoned path needs no replacement
 			&& self.paths.get(path).is_none_or(Path::is_open);
-		self.core
-			.endpoint_events
+		self.endpoint_events
 			.push_back(crate::shared::EndpointEventInner::RetireConnectionId(
 				path,
 				now,
@@ -727,9 +722,9 @@ impl Connection {
 				}
 			},
 			// The peer gave up a path ID before either end used it, which spends it
-			None if self.core.multipath.as_ref().is_some_and(|mp| !mp.is_retired(path)) => {
+			None if self.multipath.as_ref().is_some_and(|mp| !mp.is_retired(path)) => {
 				debug!(%path, "peer abandoned an unused path");
-				self.core.spaces[SpaceId::Data]
+				self.spaces[SpaceId::Data]
 					.pending
 					.multipath_mut()
 					.abandon(path, VarInt::from(TransportErrorCode::NO_ERROR));
@@ -744,7 +739,7 @@ impl Connection {
 	/// Handle the peer's PATH_STATUS_AVAILABLE or PATH_STATUS_BACKUP for `path`, ignoring one
 	/// older than the last (RFC 10069 section 4.3)
 	pub(super) fn received_path_status(&mut self, path: PathId, sequence: VarInt, status: Status) {
-		let Some(cids) = self.core.cids.get_mut(path) else {
+		let Some(cids) = self.cids.get_mut(path) else {
 			return;
 		};
 		if cids.remote_status.is_some_and(|(last, _)| sequence <= last) {
@@ -756,12 +751,12 @@ impl Connection {
 
 	/// Handle the peer's MAX_PATH_ID
 	pub(super) fn received_max_path_id(&mut self, now: Instant, max: VarInt) -> Result<(), TransportError> {
-		let initial = self.core.peer_params.initial_max_path_id.expect("negotiated");
+		let initial = self.peer_params.initial_max_path_id.expect("negotiated");
 		// RFC 10069 section 4.6
 		let Some(max) = PathId::from_varint(max).filter(|&max| max >= initial) else {
 			return Err(TransportError::PROTOCOL_VIOLATION("invalid MAX_PATH_ID"));
 		};
-		let mp = self.core.multipath.as_mut().expect("negotiated");
+		let mp = self.multipath.as_mut().expect("negotiated");
 		if max > mp.remote_max {
 			mp.remote_max = max;
 			self.issue_path_cids(now);
@@ -772,7 +767,7 @@ impl Connection {
 	/// Handle the peer's PATH_CIDS_BLOCKED for `path`, which asks for nothing (RFC 10069
 	/// section 4.7)
 	pub(super) fn received_path_cids_blocked(&mut self, path: PathId, next: VarInt) -> Result<(), TransportError> {
-		let Some(cids) = self.core.cids.get(path) else {
+		let Some(cids) = self.cids.get(path) else {
 			return Ok(());
 		};
 		if next.into_inner() > cids.local.issued() {

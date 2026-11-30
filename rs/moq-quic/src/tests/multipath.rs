@@ -327,7 +327,9 @@ fn late_datagram_on_freed_path_zero_is_dropped() {
 	let id = open_second(&mut pair, client_ch, server_ch, Status::Available);
 	let now = pair.time;
 	// A PING
-	let late = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, &[0x01]);
+	let late = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Data, &[0x01]);
 	pair.client_conn_mut(client_ch).abandon_path(now, PathId::ZERO).unwrap();
 	pair.drive();
 	assert_eq!(pair.server_conn_mut(server_ch).paths().collect::<Vec<_>>(), [id]);
