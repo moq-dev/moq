@@ -393,8 +393,9 @@ costs per group per reading cursor:
   cursor judges through the deferred-miss path (`Misses::judge`, `Deferred`, the ledger). Contiguous
   keys cost 2.70M, below the old 3.37M; a hole of 1 and of 999 cost the same.
 
-The bench's groups are two 64-byte frames, so this overhead is a quarter of its work; a real
-group's frames dilute it. The bench's comment now says so. Nightly's next base carries the cost,
+The bench's groups are two 64-byte frames, so this overhead is a quarter of its work. A video
+group's many frames dilute it; a one-frame group, such as a catalog track's, pays it in full, about
+10,000 instructions per group per reader. The bench's comment now says so. Nightly's next base carries the cost,
 so it will not flag it again.
 
 Read [46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323)'s remaining jobs first at the next triage.
