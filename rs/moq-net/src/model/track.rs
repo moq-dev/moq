@@ -17605,12 +17605,12 @@ mod test {
 		assert_eq!(read_groups(|waiter| ordered.poll_next_group(waiter)), want);
 	}
 
-	/// A time end between two groups ends an ordered read once the track's own publisher
-	/// created a group past it, waking the read parked there: handing that group out would have
-	/// passed the starts between. An arrival read keeps waiting, since the publisher may still
-	/// create a group between, until it says it won't (see the next test).
+	/// A time end between two created groups ends neither read while the track's own
+	/// publisher may still create a key below it, even once it created a group past it: a
+	/// relayed read waits the same. Once it skips the keys left, both end (see the next test for
+	/// an appending publisher, which skips them as it goes).
 	#[test]
-	fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
+	fn a_time_end_between_created_groups_waits_for_the_keys_below_it() {
 		let producer = track_producer("test", None);
 		let range = Range {
 			start: crate::track::Start::Time(1_500),
@@ -17625,28 +17625,18 @@ mod test {
 		assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_000));
 		assert!(matches!(arrival.poll_recv_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_000));
 
-		let woken = Arc::new(AtomicBool::new(false));
-		let waiter = kio::Waiter::new(futures::task::waker(Arc::new(FlagWake(woken.clone()))));
-		assert!(
-			ordered.poll_next_group(&waiter).is_pending(),
-			"a group may still come below the end"
-		);
 		let _past = framed(&producer, 2_000, 1).finish().unwrap();
-		assert!(woken.load(Ordering::SeqCst), "the group past the end wakes the read");
-		assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(None))));
+		assert!(ordered.poll_next_group(&noop).is_pending(), "1001 may still be created");
 		assert!(arrival.poll_recv_group(&noop).is_pending(), "1500 may still be created");
-		// The ended read passed every key below its end: a group created there now is late.
-		let _late = framed(&producer, 1_500, 1).finish().unwrap();
-		assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(None))));
+		let _between = framed(&producer, 1_500, 1).finish().unwrap();
 		assert!(matches!(arrival.poll_recv_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_500));
+		assert!(ordered.poll_next_group(&noop).is_pending(), "1001 may still be created");
 
-		// A group created between before a read reaches the end is still read. The time start
-		// now resolves to 1500, which contains it.
-		let mut later = bounded().ordered();
-		assert!(matches!(later.poll_next_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_500));
-		let _between = framed(&producer, 1_600, 1).finish().unwrap();
-		assert!(matches!(later.poll_next_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_600));
-		assert!(matches!(later.poll_next_group(&noop), Poll::Ready(Ok(None))));
+		producer.skip_groups(1_001..1_500);
+		producer.skip_groups(1_501..2_000);
+		assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(Some(group))) if group.start == 1_500));
+		assert!(matches!(ordered.poll_next_group(&noop), Poll::Ready(Ok(None))));
+		assert!(matches!(arrival.poll_recv_group(&noop), Poll::Ready(Ok(None))));
 	}
 
 	/// An appending publisher says it will not go back, so the starts between its groups are
@@ -21907,6 +21897,9 @@ mod test {
 					.unwrap();
 				group.finish().unwrap();
 			}
+			// Created, not appended: the producer says the keys between were never produced.
+			producer.skip_groups(1001..2000);
+			producer.skip_groups(2001..3000);
 			old.write_frame(Timestamp::from_millis(10_000).unwrap(), &b"x"[..])
 				.unwrap();
 			old.finish().unwrap();
@@ -27783,17 +27776,20 @@ mod test {
 		assert_eq!(drain(&mut subscriber), [2], "group 2 is owed without a limit");
 	}
 
-	/// A local track owes nothing: a gap costs nothing, as before.
+	/// A track's own publisher may still create a key it never produced, so an ordered read
+	/// waits on it, as a relayed one does, until the producer skips it.
 	#[test]
 	#[cfg(feature = "async")]
-	fn next_group_skips_a_local_gap() {
+	fn next_group_waits_on_a_local_gap_until_skipped() {
 		let producer = track_producer("test", None);
 		let mut consumer = producer
 			.subscribe(Subscription::default().with_max(Duration::from_secs(1)))
 			.ordered();
 		put(&producer, 0, None);
 		put(&producer, 2, None);
-		assert_eq!(drain_ordered(&mut consumer), [0, 2]);
+		assert_eq!(drain_ordered(&mut consumer), [0]);
+		producer.skip_groups(1..2);
+		assert_eq!(drain_ordered(&mut consumer), [2]);
 	}
 
 	/// An untimed track with groups 0 and 2..10 keeps delivering: the wall clock gives up
@@ -28205,6 +28201,7 @@ mod test {
 		group.finish_at(10).unwrap();
 		elapse(&producer, Duration::from_millis(100));
 		put(&producer, 100, Some(100));
+		producer.skip_groups(1..100);
 		let mut ordered = producer.subscribe(within(Duration::from_millis(50), 49)).ordered();
 		assert_eq!(items(&mut ordered), ["gap 0..1 (old)"]);
 		assert!(matches!(ordered.next_item().now_or_never(), Some(Ok(None))));
@@ -28251,11 +28248,14 @@ mod test {
 		);
 
 		let producer = track_producer("test", None);
-		let mut ordered = producer.subscribe(replay()).ordered();
+		let mut ordered = producer
+			.subscribe(Subscription::default().with_max(Duration::from_millis(50)))
+			.ordered();
 		put(&producer, 0, None);
 		put(&producer, 5, None);
-		assert_eq!(landed(&mut ordered).len(), 2);
-		elapse(&producer, Duration::from_millis(10));
+		assert_eq!(landed(&mut ordered).len(), 1);
+		elapse(&producer, Duration::from_millis(60));
+		assert_eq!(landed(&mut ordered).len(), 1, "the budget passes what never came");
 		let late = producer.broadcast.pool.now_wall();
 		put(&producer, 3, None);
 		assert_eq!(landed(&mut ordered), [("gap 3..4".to_string(), Some(late))]);
@@ -28298,14 +28298,20 @@ mod test {
 		);
 	}
 
+	/// A key the publisher never produced is waited for within the budget, then passed: a
+	/// group created there later landed behind the read, so it is a gap.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_late_arrival_is_a_gap() {
 		let producer = track_producer("test", None);
-		let mut ordered = producer.subscribe(replay()).ordered();
+		let mut ordered = producer
+			.subscribe(Subscription::default().with_max(Duration::from_millis(50)))
+			.ordered();
 		put(&producer, 0, None);
 		put(&producer, 5, None);
-		assert_eq!(items(&mut ordered), ["group 0", "group 5", "pending"]);
+		assert_eq!(items(&mut ordered), ["group 0", "pending"], "1 may still be created");
+		elapse(&producer, Duration::from_millis(60));
+		assert_eq!(items(&mut ordered), ["group 5", "pending"], "never produced, so no gap");
 		put(&producer, 3, None);
 		assert_eq!(items(&mut ordered), ["gap 3..4 (old)", "pending"]);
 		put(&producer, 6, None);
@@ -28525,6 +28531,9 @@ mod test {
 	fn next_group_returns_arrivals_in_order() {
 		let producer = track_producer("test", Info::timed());
 		let mut consumer = producer.subscribe(replay()).ordered();
+		// The keys around them were never produced.
+		producer.skip_groups(0..3);
+		producer.skip_groups(4..5);
 
 		// Seq 3 arrives first, then seq 5. Both should be returned in key order.
 		producer
@@ -28616,6 +28625,7 @@ mod test {
 			for raise_floor in [false, true] {
 				let producer = track_producer("test", Info::timed());
 				let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
+				producer.skip_groups(0..1);
 				for key in [1, 2] {
 					producer
 						.create_empty(group::Info { start: key })
@@ -28649,6 +28659,8 @@ mod test {
 		for ordered in [false, true] {
 			let producer = track_producer("test", Info::timed());
 			let mut subscriber = producer.subscribe(replay().ordered(Order::Ascending));
+			producer.skip_groups(0..1);
+			producer.skip_groups(2..3);
 			for key in [1, 3] {
 				producer
 					.create_empty(group::Info { start: key })
@@ -28700,6 +28712,7 @@ mod test {
 		for ordered in [false, true] {
 			let producer = track_producer("test", Info::timed());
 			let mut subscriber = producer.subscribe(replay());
+			producer.skip_groups(0..1);
 			for key in [2, 1] {
 				producer
 					.create_empty(group::Info { start: key })
@@ -28734,6 +28747,8 @@ mod test {
 				let producer = track_producer("test", Info::timed());
 				let mut ordered = producer.subscribe(replay().ordered(order)).ordered();
 				let mut arrival = producer.subscribe(replay().ordered(order));
+				producer.skip_groups(0..3);
+				producer.skip_groups(4..5);
 				for key in arrivals {
 					producer
 						.create_empty(group::Info { start: key })
@@ -28863,6 +28878,8 @@ mod test {
 		let mut consumer = producer.subscribe(replay()).ordered();
 
 		consumer.set_range(..6);
+		producer.skip_groups(0..2);
+		producer.skip_groups(6..8);
 
 		// Out-of-order arrivals all within the cap.
 		producer
@@ -29190,6 +29207,7 @@ mod test {
 		let producer = track_producer("test", Info::timed());
 		let mut consumer = producer.subscribe(replay()).ordered();
 		consumer.set_range(..=u64::MAX);
+		producer.skip_groups(0..u64::MAX - 1);
 
 		assert!(matches!(
 			producer.create_empty(group::Info { start: u64::MAX }),
