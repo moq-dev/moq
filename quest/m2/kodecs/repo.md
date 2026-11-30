@@ -74,8 +74,8 @@ NVENC, V4L2) marked `#[ignore = "requires ..."]`, since no moq-dev GPU runner
 exists yet; [GPU CI](/quest/m3/gpu-ci.md) registers its runner for kodecs
 later and un-ignores them (rejected: pull GPU CI into m2; hold the three
 hardware moves past the 0.22 cut). k4l's V4L2 tests need only the kernel's `vivid`
-camera, not a GPU, so [k4l](/quest/m2/kodecs/k4l.md) carries their hosted
-Nightly run into kodecs; kaapi's VA-API tests need an Intel or AMD render
+camera, not a GPU, so GPU CI leaves them ignored and
+[k4l](/quest/m2/kodecs/k4l.md) carries their hosted Nightly run into kodecs; kaapi's VA-API tests need an Intel or AMD render
 node, which GPU CI's NVIDIA runner does not provide.
 
 crates.io first-publishes each new name by token; trusted publishing can only

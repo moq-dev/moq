@@ -17,7 +17,9 @@ Agent decisions (2026-11-29, /quest-plan):
   in m2 with k4l's V4L2 hardware tests (those needing a `vivid` device) marked `#[ignore = "requires ..."]`, since no
   moq-dev GPU runner exists yet; [GPU CI](/quest/m3/gpu-ci.md) registers its
   runner for kodecs later and un-ignores them (rejected: pull GPU CI into m2;
-  hold the hardware moves past the 0.22 cut).
+  hold the hardware moves past the 0.22 cut). That last step does not apply
+  to k4l: its tests need no GPU, so GPU CI leaves them ignored, and the
+  hosted nightly below keeps selecting them as ignored tests.
 - Its V4L2 tests (`tests::vivid` in `src/io/mmap/stream.rs`) already carry
   `#[ignore = "needs the vivid kernel module"]` and need no GPU: moq's
   Nightly `rs v4l2` job runs them on a hosted runner after loading the
@@ -25,7 +27,8 @@ Agent decisions (2026-11-29, /quest-plan):
   nightly workflow on a hosted runner (kodecs is public, and nothing waits on
   a nightly) that loads `vivid` the way `.github/workflows/nightly.yml` does
   and runs `--run-ignored only -E 'test(/::tests::vivid::/)'` through a
-  kodecs `just` recipe. Here, drop only the `moq-v4l` line from
+  kodecs `just` recipe with `CI_STRICT=1` set, as moq's Nightly sets it, so a
+  missing capture or output node fails the run instead of passing early. Here, drop only the `moq-v4l` line from
   `rs/justfile`'s `v4l2` recipe; its moq-video line and the Nightly
   `rs v4l2` job stay.
 - The [vendor sync's v4l child](/quest/m3/vendor-sync/v4l.md) moves to
