@@ -122,7 +122,7 @@ mutually exclusive with `handoff.socket`: fail loud at load if both are set
 - **Release timing**: although this quest's own public API additions are
   additive (`Relay::load(config)`, `runtime::Config::workers: Workers`, and
   `Workers::sockets()` / `Group::sockets()` stay unchanged), it requires
-  `cid-generator.md`, which breaks `moq_quic::ConnectionIdGenerator`. Schedule
+  `cid-generator.md`, which breaks `kuic::ConnectionIdGenerator`. Schedule
   both quests in the post-cut API-break phase (`m2` after the `0.22.0` cut) so
   the re-sort never places this quest in `m1` with an `m2` prerequisite (per
   `/quest/README.md`).

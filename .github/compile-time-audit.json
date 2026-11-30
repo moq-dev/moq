@@ -736,7 +736,7 @@
 				"seconds": 5.05
 			},
 			{
-				"name": "moq-quic",
+				"name": "kuic",
 				"target": "",
 				"seconds": 5.01
 			},
@@ -3973,7 +3973,7 @@
 						"seconds": 0.03
 					},
 					{
-						"name": "moq-congestion",
+						"name": "kongest",
 						"version": "0.1.0",
 						"target": "",
 						"features": [],
@@ -4283,7 +4283,7 @@
 						"seconds": 0.17
 					},
 					{
-						"name": "moq-quic",
+						"name": "kuic",
 						"version": "0.1.0",
 						"target": "",
 						"features": ["aws-lc-rs", "mux", "rustls-aws-lc-rs"],
@@ -7645,7 +7645,7 @@
 						"seconds": 0.03
 					},
 					{
-						"name": "moq-congestion",
+						"name": "kongest",
 						"version": "0.1.0",
 						"target": "",
 						"features": [],
@@ -7962,7 +7962,7 @@
 						"seconds": 0.48
 					},
 					{
-						"name": "moq-quic",
+						"name": "kuic",
 						"version": "0.1.0",
 						"target": "",
 						"features": ["aws-lc-rs", "mux", "rustls-aws-lc-rs"],

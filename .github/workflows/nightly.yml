@@ -41,8 +41,8 @@ name: Nightly
 # minute. The proof only fails on a change to the log's ordering, which review
 # checks (see rs/kio/AGENTS.md).
 #
-# `quic-interop` runs moq-quic against other QUIC stacks through the QUIC
-# Interop Runner, an hour of simulated links per peer, which only a moq-quic
+# `quic-interop` runs kuic against other QUIC stacks through the QUIC
+# Interop Runner, an hour of simulated links per peer, which only a kuic
 # change or a bumped pin moves.
 #
 # `tla` model-checks every TLA+ config: TLC explores every ordering a model
@@ -433,7 +433,7 @@ jobs:
         # `test drain` stands up two relays and drains one under a live JS
         # viewer: diff-independent, since a break can arrive through the relay,
         # js/net, or the wire between them.
-        # `rs quic-sim` sweeps moq-quic's simulated workloads from a fresh seed; PRs run a fixed 64.
+        # `rs quic-sim` sweeps kuic's simulated workloads from a fresh seed; PRs run a fixed 64.
         # It also runs the bandwidth probe's acceptance suite, of which PRs run the short cases.
         # `rs rung-disable` proves FFI simulcast disable and recovery on a shaped BBR3 uplink.
         # `test resume-model` sweeps resume against its model from a fresh seed; PRs run a fixed 64.

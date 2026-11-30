@@ -12,7 +12,7 @@ main into release.
 
 ## Plan
 
-Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ added [kodecs](/quest/m2/kodecs/README.md) and [k-renames](/quest/m2/k-renames.md) to `m2`, so the `0.22.0` line publishes and depends on the final crate names (`kuic`, `kongest`, `kopus`, `kaapi`, `nvenk`, `k4l`, `ktmp`, `k264`, `k265`) and never bumps `moq-vaapi`, `moq-nvenc`, or `moq-v4l` to `0.22.0` (rejected: only the renames before the cut with the repository moves in `m4`; renames plus k264/k265 only; keeping kodecs in `m4`).
+Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ added [kodecs](/quest/m2/kodecs/README.md) and the `kuic`/`kongest`/`kopus` renames to `m2`, so the `0.22.0` line publishes and depends on the final crate names (`kuic`, `kongest`, `kopus`, `kaapi`, `nvenk`, `k4l`, `ktmp`, `k264`, `k265`) and never bumps `moq-vaapi`, `moq-nvenc`, or `moq-v4l` to `0.22.0` (rejected: only the renames before the cut with the repository moves in `m4`; renames plus k264/k265 only; keeping kodecs in `m4`).
 
 Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-freeze `moq-lite-07` vs `moq-transport` audit): ✅ added [dropping sequence numbers from datagram tracks](/quest/m2/datagram-drop-sequence.md) to `m2` gating [lite07-finalize](/quest/m2/lite07-finalize.md), removing `Sequence` from `lite-07` `Track Datagram`, collapsing `datagram::Producer`'s `append`/`insert` into `write` across Rust, JS, `moq-e2ee`, `js/e2ee`, `moq-ffi`, `libmoq`, and bindings, keeping the `lite-05/06` datagram bridge for released `moq-ffi`/`libmoq` clients, and suppressing same-name mixed `moq-transport` datagram egress only for kind-aware sources so datagrams key by `Timestamp` like `Group Start` and `moq-transport` `OBJECT_DATAGRAM.Group ID` (rejected: keeping `Sequence` + `Timestamp` on `lite-07`; omitting `Timestamp` only on scale-less tracks; deleting the `lite-05/06` datagram bridge; serving mixed same-name stream+datagram tracks from kind-aware sources over `moq-transport`; simplifying `TRACK_INFO.Refresh` to boolean `Dynamic`; forbidding same-name stream/datagram collisions on `lite-07`). Non-breaking `ietf/` fixes joined `m3` ([ietf-relayed-datagrams](/quest/m3/ietf-relayed-datagrams.md), [ietf-hygiene-fixes](/quest/m3/ietf-hygiene-fixes.md)).
 
@@ -64,7 +64,7 @@ Decided 2026-11-26 (maintainer, pre-cut quest and consumer audit):
 - ✅ Added pre-cut Rust API fences (`#[non_exhaustive]`
   on `moq_audio::playback::Device` for `moq-dev/studio` m0 and
   `moq_audio::decode::Read` for `audio-playout-library`, plus exempting
-  `moq-opus` from the shared `0.22.0` minor while `opus-safe` replaces its
+  `kopus` from the shared `0.22.0` minor while `opus-safe` replaces its
   c2rust surface; rejected: also fencing `App::source`, `Applied::cut`, and
   `error-matches` `Ok(None)` before `0.22.0`; leaving all fences for the next
   API cut).
@@ -335,7 +335,7 @@ Added 2026-10-23 (maintainer, from a linger audit): broadcasts lose their
 finished state and retention moves to moq-mux, a break in every binding, so
 it lands before the cut.
 
-Added 2026-10-23 (maintainer, from a moq-quic audit): moq-quic and its drivers
+Added 2026-10-23 (maintainer, from a kuic audit): kuic and its drivers
 are unreleased, so their API is reshaped before the cut publishes it, and the
 audit's receive-memory, priority, and lease bugs rank ahead of that reshape.
 

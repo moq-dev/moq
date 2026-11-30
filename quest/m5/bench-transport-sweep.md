@@ -13,11 +13,11 @@ Moved to m5 2026-11-12 (maintainer, /quest-audit): no consumer; parked rather th
 `rs/moq-net/benches/session.rs`
 sweeps `VERSIONS` (lite-06, lite-07-wip, moq-transport-22) over the
 in-memory transport only. Add the transports a production session uses,
-moq-quic and qmux at least, keeping each run deterministic: drive QUIC over
+kuic and qmux at least, keeping each run deterministic: drive QUIC over
 an in-memory datagram link rather than real sockets if the noise demands it.
 Keep existing bench IDs stable so their history carries over; new
 transports add series rather than renaming old ones. Transport costs alone
-already have Nightly series: qmux's `receive` bench and moq-quic's `streams`,
+already have Nightly series: qmux's `receive` bench and kuic's `streams`,
 `receive`, and `endpoint` benches (`sh/gh/nightly.sh`); this sweep would add
 only the session over each transport. The stream transport micro-bench
 (`rs/qmux/examples/bench.rs`) stays a local profiling tool (decided

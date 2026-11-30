@@ -12,7 +12,7 @@ everything else on the port.
 ## Plan
 
 - The QMux mux already serializes frames lazily in `poll_transmit`
-  (`rs/moq-quic/src/connection/mux/mod.rs`). What commits early today is the
+  (`rs/kuic/src/connection/mux/mod.rs`). What commits early today is the
   driver writing into the kernel, so the work is a pull path from the TCP
   connection through the WebSocket and TLS layers to the mux.
 - Size TLS records and WebSocket frames to the pull, so each layer commits only

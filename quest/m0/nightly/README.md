@@ -319,7 +319,7 @@ from [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)
 Nightly on 2026-11-28. Owned by open
 PRs or quests: Windows' CRLF crate names
 ([moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545), a draft since 11-24),
-quic-interop's moq-quic client against quic-go `handshakeloss`, a runner miscount
+quic-interop's kuic client against quic-go `handshakeloss`, a runner miscount
 ([moq-dev/moq#9445](https://github.com/moq-dev/moq/pull/9445), which now conflicts with `main`),
 and Chromium lite-06 stream credit
 ([moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864) fixes it). Dropped as
@@ -335,7 +335,7 @@ and 7.4 KB is `@moq/hang` (`health.js`, `util/aac.js`, the `cts` and `raw` conta
 single culprit; the failed report is the next baseline. The trend (`js/hang` +20% since 11-18)
 went to the [cost audit](/quest/m3/audit-cost.md).
 Today's run [46162157084](https://github.com/moq-dev/moq/actions/runs/46162157084) goes to the
-next triage; it already shows `moq-quic/wire` `wire_decode/padded/packets_64` +11.4% and a
+next triage; it already shows `kuic/wire` `wire_decode/padded/packets_64` +11.4% and a
 browser benchmark smoke `#writeFrame` error.
 
 Triaged 2026-11-29 (maintainer, /quest-plan), from Nightly
@@ -375,6 +375,6 @@ Fixed on `main` since:
 
 Accepted: `moq-audio/capture capture_fanout` +15 to 19%. [moq-dev/moq#9670](https://github.com/moq-dev/moq/pull/9670) added kio's `sim` feature to moq-audio's dev-dependencies, and Cargo applies dev-dependencies to bench builds; release builds never carry it.
 
-Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `moq-quic/sent_packets pto_probe_holes` +12.9%.
+Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `kuic/sent_packets pto_probe_holes` +12.9%.
 
 Read [46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323)'s remaining jobs first at the next triage.

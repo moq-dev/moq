@@ -9,8 +9,8 @@ from pathlib import Path
 
 def verify(tasks, runtime, count):
     names = sorted(path.read_text().strip() for path in tasks.glob("*/comm"))
-    workers = sorted(name for name in names if re.fullmatch(r"moq-(?:uring|quic)-[0-9]+", name))
-    prefix = {"tokio-workers": "moq-quic", "io-uring-workers": "moq-uring"}[runtime]
+    workers = sorted(name for name in names if re.fullmatch(r"(?:moq-uring|kuic)-[0-9]+", name))
+    prefix = {"tokio-workers": "kuic", "io-uring-workers": "moq-uring"}[runtime]
     expected = sorted(f"{prefix}-{index}" for index in range(count))
     if workers != expected:
         raise ValueError(f"{runtime} needs {expected}; relay started {workers}")
