@@ -677,7 +677,7 @@ impl Worker {
 		let (spawn_tx, spawn_rx) = tokio::sync::mpsc::unbounded_channel();
 
 		let thread = std::thread::Builder::new()
-			.name(format!("moq-quic-{index}"))
+			.name(format!("kuic-{index}"))
 			.spawn({
 				let shared = shared.clone();
 				move || run(member, core, server, ready_tx, stop_rx, spawn_rx, shared)

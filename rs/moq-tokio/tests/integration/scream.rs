@@ -9,7 +9,7 @@
 //! scheduling.
 //!
 //! It runs on the wall clock for about a minute and a half, so it is ignored: `just rs quic-sim`
-//! runs it nightly. moq-quic's `tests::scream` runs the same measurement on the seeded sim, beside
+//! runs it nightly. kuic's `tests::scream` runs the same measurement on the seeded sim, beside
 //! BBR3 on the same media. A busy host widens every number here, so read it beside the noise
 //! floor.
 
@@ -21,7 +21,7 @@ use std::{
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use kio::clock::Instant;
-use moq_congestion::{self as congestion, Controller, Factory};
+use kongest::{self as congestion, Controller, Factory};
 use moq_tokio::quic::driver;
 
 const FPS: u64 = 30;

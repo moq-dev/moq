@@ -6,7 +6,7 @@
 //! shaper, and the preset's first step drops the rate below it, so the queue grows from then
 //! on. The sender asks the receiver for receive timestamps, which it stamps from the kernel.
 //! Both signals come from the same ACKs, read by the same trendline detector as the
-//! deterministic comparison in moq-quic's `tests::receive_ts`. `near-zero` measures the noise
+//! deterministic comparison in kuic's `tests::receive_ts`. `near-zero` measures the noise
 //! floor: what the shaper's userspace timing and this host's scheduling add on their own.
 //!
 //! It runs on the wall clock for about two minutes, so it is ignored: `just rs quic-sim` runs
@@ -20,7 +20,7 @@ use std::{
 
 use bytes::Bytes;
 use kio::clock::Instant;
-use moq_congestion::{self as congestion, Controller};
+use kongest::{self as congestion, Controller};
 use moq_tokio::quic::driver;
 
 /// How long the sender runs past the last step, so the shaper sees every phase

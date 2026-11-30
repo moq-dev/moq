@@ -1,7 +1,7 @@
 //! Uniform interface to send and receive UDP packets with advanced features useful for QUIC
 //!
 //! A hard fork of [quinn-udp](https://github.com/quinn-rs/quinn); all credit goes to the quinn
-//! developers. See `rs/moq-quic/README.md` for the upstream commit and carried changes.
+//! developers. See `rs/kuic/README.md` for the upstream commit and carried changes.
 //!
 //! This module exposes kernel UDP stack features available on most modern systems which are required
 //! for an efficient and conformant QUIC implementation. As of this writing, these are not available

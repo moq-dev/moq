@@ -2,7 +2,7 @@
 
 [QMux](https://datatracker.ietf.org/doc/draft-ietf-quic-qmux/) carries QUIC streams,
 datagrams, and flow control over reliable transports. This crate uses
-`moq-quic`'s stream state machine and speaks draft-02 by default, negotiating
+`kuic`'s stream state machine and speaks draft-02 by default, negotiating
 with draft-01 and draft-00 peers.
 
 Use `Session::connect` or `Session::accept` with a transport. The `tcp`, `tls`,

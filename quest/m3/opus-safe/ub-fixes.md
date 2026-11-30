@@ -1,11 +1,11 @@
-# [S] Remove the undefined behavior moq-opus's safe API reaches today
+# [S] Remove the undefined behavior kopus's safe API reaches today
 
 ## Goal
 
 Until [the safe Opus swap](/quest/m3/opus-safe/README.md) replaces the c2rust code, the paths
-moq-audio reaches through `moq-opus`'s safe `Decoder` and `Encoder` create no aliased `&mut`,
+moq-audio reaches through `kopus`'s safe `Decoder` and `Encoder` create no aliased `&mut`,
 no `&mut` over a caller's `&[u8]`, and no zeroed `&'static` reference. `cargo miri test -p
-moq-opus` (or a Miri run of its decode tests) passes over SILK mono 48 kHz decode, concealment,
+kopus` (or a Miri run of its decode tests) passes over SILK mono 48 kHz decode, concealment,
 and decoder init and reset.
 
 ## Plan
@@ -18,12 +18,12 @@ so the optimizer may break it at any time. The fixing PR lists each culprit unde
 `## Caused by`.
 
 - **Mono SILK resampling aliases its output buffer.** With mono output below 48 kHz,
-  `rs/moq-opus/src/silk/dec_API.rs:389` creates a live `&mut` slice over `samplesOut`, `:401`
+  `rs/kopus/src/silk/dec_API.rs:389` creates a live `&mut` slice over `samplesOut`, `:401`
   then reads `samplesOut` through the raw pointer, and the slice is used at `:421`. Move the
   `resample_out_ptr` binding (`:386-390`) below the `delay_stack_alloc` copy (after `:410`).
   Caused by [moq-dev/moq#9578](https://github.com/moq-dev/moq/pull/9578) (found by reviewer).
 - **SILK init and reset build zeroed references.** `silk_init_decoder` memsets
-  `silk_decoder_state` (`rs/moq-opus/src/silk/init_decoder.rs:15`), which holds `&'static`
+  `silk_decoder_state` (`rs/kopus/src/silk/init_decoder.rs:15`), which holds `&'static`
   table fields (`structs.rs:79-89`), on every init and reset (`opus_decoder.rs:147`, `:386`,
   `:918`; `dec_API.rs:56`, `:100`). Make those fields `Option<&'static ...>` set by
   `silk_decoder_set_fs`, or write a complete typed default state through a raw pointer
@@ -32,8 +32,8 @@ so the optimizer may break it at any time. The fixing PR lists each culprit unde
   zeroed channel state, so a typed default written only inside `silk_init_decoder` is too late. Caused by [moq-dev/moq#9578](https://github.com/moq-dev/moq/pull/9578) (found
   by reviewer).
 - **Decoding borrows the caller's packet as `&mut`.** The safe `decode_float(&self, packet:
-  &[u8])` passes `packet.as_ptr()` down, and `rs/moq-opus/src/src/opus_decoder.rs:297` and
-  `rs/moq-opus/src/celt/celt_decoder.rs:925` turn it into `&mut [u8]` through
+  &[u8])` passes `packet.as_ptr()` down, and `rs/kopus/src/src/opus_decoder.rs:297` and
+  `rs/kopus/src/celt/celt_decoder.rs:925` turn it into `&mut [u8]` through
   `from_raw_parts_mut`, because `ec_ctx.buf` is `&'a mut [u8]` (`entcode.rs:16`) and
   `ec_dec_init` takes `&mut [u8]` (`entdec.rs:44`). Give the decoder a context over `&'a [u8]`
   (or make `ec_ctx` generic over its buffer) and build the input with `slice::from_raw_parts`;

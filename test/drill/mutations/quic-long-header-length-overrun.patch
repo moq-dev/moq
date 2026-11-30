@@ -1,13 +1,13 @@
 # drill: tests::sim::random_workloads
 # expect: RFC 9000 §17.2
-# package: moq-quic
+# package: kuic
 # target: --lib
 #
 # Writes each long header's Length one byte past the packet it covers, so the
 # last packet of a datagram claims a byte the datagram does not have.
-diff --git a/rs/moq-quic/src/packet.rs b/rs/moq-quic/src/packet.rs
---- a/rs/moq-quic/src/packet.rs
-+++ b/rs/moq-quic/src/packet.rs
+diff --git a/rs/kuic/src/packet.rs b/rs/kuic/src/packet.rs
+--- a/rs/kuic/src/packet.rs
++++ b/rs/kuic/src/packet.rs
 @@ -459,7 +459,8 @@
  		};
  
