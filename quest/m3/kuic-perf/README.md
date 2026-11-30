@@ -1,0 +1,146 @@
+# kuic's cost is measured before a change merges
+
+## Goal
+
+Every change to kuic is measured against its merge-base before it merges,
+by one rule and one command, and a change that makes kuic slower is tied to
+the PR that made it. Work on kuic, starting with
+[the multipath epic](/quest/m3/quic-multipath/README.md)'s route seam and
+protocol port, then builds on a figure it can trust.
+
+Non-goals: a nightly hardware series on a dedicated host, which is
+[its own quest](/quest/m4/perf/kuic-series.md); other crates' benches; the
+browser benches.
+
+## Plan
+
+Decided 2026-11-30 (maintainer, at the pick round of
+[moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010#issuecomment-7283310247)):
+
+- ✅ Measuring kuic's performance when a PR is made is planned apart from
+  the multipath plan and above m4: m3, whose named consumer is every kuic
+  change, so that work on kuic can build on it with confidence (rejected:
+  landing it with that plan as one m4 quest).
+- ✅ A rule says how performance is measured before a change merges into
+  kuic: what, how, against what baseline, with what noise floor, and what
+  the PR records.
+- ✅ The nightly hardware series on a dedicated quiet host is its own
+  lower-priority quest. Until it exists the maintainer keeps the
+  measurement host quiet for PR-time runs.
+
+Decided earlier the same day (maintainer, on
+[moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010#issuecomment-7281104865)):
+✅ counts against each PR's merge-base with `main`, plus hardware-counter
+and wall-clock checks on a quiet host (rejected: a frozen baseline commit;
+instruction counts alone).
+
+Open: whether a kuic PR must pass a check, and where. It is
+[the landing quest](/quest/m3/kuic-perf/landing.md)'s decision.
+
+**Where the rule lives.** Crate rules live in a nested `AGENTS.md`
+(`rs/kio`, `rs/moq-net`, `rs/moq-relay`), and kuic had none: its only rules
+were the upstream-port notes in `rs/kuic/README.md` and CONTRIBUTING's
+Forks section. The planning PR proposes `rs/kuic/AGENTS.md` with the rule
+as its Performance section, for the maintainers to edit there. It is
+written to stand on what exists today, so it binds from the day it lands,
+and [the command quest](/quest/m3/kuic-perf/compare.md) shortens it to one
+command.
+
+**Why counts are not enough**, measured planning the multipath route seam
+([moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010), Evidence):
+a build with a second compiled copy of the connection and 36 helpers forced
+inline counted fewer instructions than its base on the receive and send
+rows, took 28% to 30% more instruction-cache refills per instruction on
+hardware, and moved rows of benches that run no connection code by -23% to
++10%. Callgrind's simulated cache saw a change but swung from +11% to +40%
+when one attribute moved.
+
+**What exists, to build on:**
+
+- `sh/rs/instructions.sh compare <base>` counts both sides under Callgrind
+  through swole, exactly, from one worktree. The nightly Instructions
+  workflow runs the same script and Kixel Quest files and bisects what it
+  finds (`bench/README.md`).
+  [Repeatable counts](/quest/m3/repeatable-instruction-counts.md) owns
+  determinism.
+- [moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010) plans
+  `quest/m3/quic-multipath/counted-rows.md`: warmed receive, send, and
+  handshake rows, and a count `mbx` cannot change. It stays in that PR
+  because the route seam requires it and should not wait on this plan; the
+  quests here build on it once it is on `main`.
+- [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) moves every
+  bench to swole's harness, after which `just bench <base> -- -p kuic ...`
+  times each bench under the benchmark lock and reads the hardware
+  counters the host allows. Until it lands, swole's `bench` mode refuses
+  kuic's benches and the counters come from `perf stat` on the bench
+  binaries.
+- `just bench-relay <base> quic` compares the relay workloads over QUIC in
+  paired rounds, and [loaded cells](/quest/m4/perf/bench-loaded-cells.md)
+  plans the rule for refusing a run another process disturbed.
+
+**The procedure by hand**, until the command replaces it. Hold the
+benchmark lock (`bench/lock.sh`) for the hardware and wall-clock parts.
+
+1. **Instructions.** From a build that did not go through `mbx` (take
+   `~/.local/share/mbx/bin` off `PATH` inside `nix develop` until the
+   counted rows land the fix), with `VALGRIND_BUG_494162=1` and the
+   `RUSTFLAGS` `sh/rs/instructions.sh` sets:
+
+   ```bash
+   nix run --inputs-from . swole -- sim "$(git merge-base HEAD origin/main)" -- \
+     --locked -p kuic --features kuic/fuzz \
+     --bench endpoint --bench receive --bench sent_packets --bench streams
+   ```
+
+   The script itself counts every package unless `--benchmarks` names
+   each row. A row the PR adds is counted on both sides by applying the
+   PR's bench-only commits to the merge-base, where the merge-base can run
+   the workload; a workload only the head can run is compared at the
+   head, on its own budget. One side of the 111 rows builds in a minute
+   and counts in half a minute on the measurement host.
+2. **Code size.** `.text` of each kuic bench binary (`size`), and of the
+   send and receive paths' largest functions (`cargo bloat`), both sides.
+3. **Hardware**, when step 1 or 2 moved. Build the benches natively on
+   both sides (`cargo bench --locked -p kuic --features fuzz --no-run`),
+   copy the base's binaries a second time for the A/A, and for each of
+   four rows (the large `receive_lease` read, the 16 KiB send, one
+   `connection_blocked` row, `endpoint_handshake`) run every binary under
+   `perf stat` with `--profile-time 2`, ten repetitions, rotating which
+   binary goes first:
+   - Pin every run to one core of one type, the same for all. On the
+     measurement host, `g14` (Ryzen AI 9 HX 370), CPUs 0 to 3 are Zen 5 and
+     4 to 11 are Zen 5c with half the L3.
+   - No more events a pass than the CPU has counters free: five on `g14`,
+     where the NMI watchdog holds the sixth. One more multiplexes them
+     all, which `perf stat` shows as a running share under 100%.
+   - Events, user space only: `instructions`, `cycles`, `branch-misses`,
+     and for the instruction cache `ic_cache_fill_l2` plus
+     `ic_cache_fill_sys`. Two copies of one binary agree on those refills
+     within 1.4% and differ by up to 13% on `L1-icache-load-misses`.
+   - The noise floor is the A/A. Two copies of one binary differ by up to
+     1.5% in cycles per instruction, the same way run after run, while
+     repetitions of either agree within 0.6%, so repetitions alone
+     understate it.
+   - Report `stalled-cycles-frontend` (8% between copies) and
+     `iTLB-load-misses` (a few per hundred million instructions) without
+     judging by them.
+   The four rows take about ten minutes for a base, its copy, and a head.
+4. **Relay**, when step 3 shows more refills than the noise: `just
+   bench-relay <merge-base> quic`, one-path traffic on both sides. A
+   relay's instruction footprint is many times a bench's, so it is where a
+   larger hot path costs cycles first.
+5. **A miss is attributed.** A Callgrind diff between the two symbol
+   builds, or `cargo bloat`, names the functions. One build in the
+   measurements above had fewer instructions and fewer refills than its
+   base on a row and 5% more cycles per instruction, so a row outside the
+   noise is explained before anything is tuned.
+
+The children run in order: [the command](/quest/m3/kuic-perf/compare.md),
+then [pinning a regression to its PR](/quest/m3/kuic-perf/landing.md) once
+its decision is made. The epic has no work of its own.
+
+## Related
+
+- [QUIC multipath](/quest/m3/quic-multipath/README.md) - the first consumer; its plan carries an interim copy of this procedure that the rule replaces
+- [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - determinism of the counts the rule relies on
+- [Performance audit](/quest/m3/audit-perf.md) - each release's audit, which reads what this records
