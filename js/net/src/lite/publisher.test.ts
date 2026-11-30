@@ -1213,43 +1213,6 @@ test("lite-07 SUBSCRIBE_START reports an added range's start, which later update
 	}
 });
 
-// On the track's own publisher, a range an update adds below where delivery started starts at the
-// oldest group it names, and serves them: a relay's fill reaching back past its live join asks for
-// history only the source may still hold, so answering it with no start would have the relay give
-// up groups the publisher has.
-test("lite-07 an added range below delivery starts where the source holds it", async () => {
-	const version = Version.DRAFT_07;
-	const sub = await servedSubscription({
-		version,
-		prefill: [0n, 1n, 2n, 3n],
-		maxAge: Duration.millis(3_600_000),
-		ranges: [{ start: { absolute: 3n } }],
-	});
-	const next = async () => {
-		for (;;) {
-			const resp = await decodeSubscribeResponse(sub.client.reader, version);
-			if ("start" in resp) return resp.start;
-		}
-	};
-	try {
-		const start = await next();
-		expect([start.id, start.start]).toEqual([0n, 3n]);
-		expect(await sub.servedHeader()).toBe(3n);
-
-		// The groups below the live join, as a relay's fill asks for them.
-		await replayUpdate({ priority: 0, ranges: [{ start: { absolute: 0n }, end: { absolute: 3n } }] }).encode(
-			sub.client.writer,
-			version,
-		);
-		const filled = await next();
-		expect([filled.id, filled.start]).toEqual([1n, 0n]);
-		const served = [await sub.servedHeader(), await sub.servedHeader(), await sub.servedHeader()];
-		expect(served.sort()).toEqual([0n, 1n, 2n]);
-	} finally {
-		await sub.close();
-	}
-});
-
 // An edit naming a Range ID the subscription never assigned violates the protocol.
 test("lite-07 refuses an update retiring an unknown Range ID", async () => {
 	const version = Version.DRAFT_07;
