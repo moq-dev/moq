@@ -2153,9 +2153,17 @@ impl TrackState {
 			fed(hole, &mut out);
 			return out;
 		}
-		let gap = |groups: ops::Range<u64>, out: &mut Unfed| match self.arrivals.folds_at(groups.start, grace) {
+		let judge = |groups: ops::Range<u64>, out: &mut Unfed| match self.arrivals.folds_at(groups.start, grace) {
 			Some(at) if at <= now => out.never.insert(groups),
 			folds => out.awaited.push((groups, folds)),
+		};
+		// A gap across what a proven ledger forgot is given up only below it: the feed still owes the rest.
+		let gap = |groups: ops::Range<u64>, out: &mut Unfed| match self.arrivals.forgotten() {
+			Some(below) if groups.start < below && below < groups.end => {
+				judge(groups.start..below, out);
+				judge(below..groups.end, out);
+			}
+			_ => judge(groups, out),
 		};
 		let mut rest = RangeSet::new();
 		rest.insert(hole.clone());

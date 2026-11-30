@@ -1498,14 +1498,15 @@ impl Holdings for TrackState {
 	/// same join (see [`Self::answered_join`]): the live edge is the upstream's, which no group held
 	/// here measures, and a start past groups a narrower `max` expired would skip groups this
 	/// reader still wants. Otherwise it waits on its upstream, which its session asks with a range
-	/// of its own. Another copy whose wire reports where its ranges start, or a lite-07 copy past
-	/// its declared end, places it only where the groups it holds prove, and waits otherwise,
-	/// until its end is declared and settled: then the join resolves as a time start.
+	/// of its own, until the copy completes: a session settles a lite-07 copy's tail only once
+	/// every range it asked is answered. Another copy whose wire reports where its ranges start,
+	/// or a lite-07 copy once complete, places it only where the groups it holds prove, and waits
+	/// otherwise, until its end is declared and settled: then the join resolves as a time start.
 	///
 	/// An idle copy waits as [`Self::latest_live`] does: what an ended feed left measures no
 	/// live edge, and the groups it missed since leave a hole the next feed may not fill.
 	fn join(&self, min: Option<Duration>, end: Option<u64>, budget: Duration, since: u64) -> Join {
-		// Once the end is declared, nothing more is answered: it places as the groups held
+		// Once the copy completes, nothing more is answered: it places as the groups held
 		// measure it, unless an answer already named a group (see `Window::place_range`).
 		if self.joins_answered() {
 			return match self.join_answer(min, end, budget, since) {
@@ -4718,7 +4719,7 @@ impl TrackState {
 
 	/// When a received copy's declared end stops waiting for its tail: the latest instant a
 	/// key below `fin` it still misses is given up, or `Some(None)` when one is never given
-	/// up, as under an unbounded max delay, whose grace runs past the clock's range. `None`
+	/// up, as on a proven copy, which waits for its session to settle the tail, or an idle one. `None`
 	/// when nothing is missing.
 	///
 	/// A missing key is one no live group delivered and the publisher did
@@ -42549,6 +42550,12 @@ mod test {
 			state.arrivals.folds_at(0, Duration::MAX),
 			Some(crate::time::Instant::ZERO)
 		);
+		// A hole across the forgotten key gives up only that key; the feed still owes the next.
+		let unfed = state.unfed(0..2, state.cache.pool().now_wall(), false);
+		let never: Vec<_> = unfed.never.iter().cloned().collect();
+		assert_eq!(never, vec![0..1], "the forgotten key is asked");
+		let awaited: Vec<_> = unfed.awaited.iter().map(|(groups, _)| groups.clone()).collect();
+		assert_eq!(awaited, vec![1..2], "the feed still owes the next");
 	}
 
 	/// A copy whose wire does not name every start waits for a late group by one timer,

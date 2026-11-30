@@ -14749,13 +14749,15 @@ impl TrackServe {
 				// A returning subscriber re-establishes from the current demand.
 				if let Sub::Active(mut active) = std::mem::replace(sub, Sub::None) {
 					// The copy is still held: what it cached goes stale from here, unless the
-					// subscription only filled it and never fed it live. Before the subscription
-					// goes, which cancels the groups its accept opened for streams still parked,
-					// so the copy lets go of those as of every group this feed left unfinished.
+					// subscription only filled it and never fed it live. The entry leaves first, so
+					// no stream opens a group into the idle copy, but drops only after, since it
+					// cancels the groups its accept opened for streams still parked: the copy lets
+					// go of those as of every group this feed left unfinished.
+					let entry = self.subscriber.subscribes.lock().remove(&active.id);
 					if active.demand.is_some() {
 						producer.set_idle();
 					}
-					self.subscriber.remove_subscribe(active.id);
+					drop(entry);
 					if self.subscriber.version.keeps_subscribe_open() {
 						// On lite-07, a clean FIN means "no further updates; deliver what was
 						// requested", so cancelling an active subscription must reset it instead.
