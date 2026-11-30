@@ -12,7 +12,3 @@ Found reviewing [moq-dev/moq#9915](https://github.com/moq-dev/moq/pull/9915), wh
 - Extend the differential tests from #9915 (`a_fold_writes_off_only_keys_stale_by_their_own_successor` and its JS twin) to also check the keys a fill gives up as stale, or add a sibling over the same random landings with eviction.
 
 Public API: none. Wire: none.
-
-## Related
-
-- [One steady broadcast stops growing the relay and the TS passthrough](/quest/m1/steady-broadcast-growth.md) - reworks the same records under pool pressure
