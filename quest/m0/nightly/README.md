@@ -433,10 +433,10 @@ Fixed on `main` since:
 - `Tests (test drill impaired)`'s `bursts_cross_a_flapping_peer` losing group 29 as `not found` ([moq-dev/moq#9984](https://github.com/moq-dev/moq/pull/9984))
 - the resume model's `TimestampMismatch`, both session fuzzers, miri, the audit, the JS `drift` and `publisher-update` benches (the browser benchmark smoke runs `drift` too), and the session benches' lite-06 fetch cells ([moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951))
 - mutants, retired from Nightly ([moq-dev/moq#9913](https://github.com/moq-dev/moq/pull/9913))
-- Interop's `Stream credit in browsers` and `Released wire compatibility` ([moq-dev/moq#9953](https://github.com/moq-dev/moq/pull/9953))
+- Interop's `Stream credit in browsers`, `Released wire compatibility`, and the lite-05 case that failed `Relay fills` ([moq-dev/moq#9953](https://github.com/moq-dev/moq/pull/9953))
 
 Owned elsewhere:
-- Interop's `Relay fills`, by [relay-fill-below-start](/quest/m0/interop-green/relay-fill-below-start.md) ([moq-dev/moq#10020](https://github.com/moq-dev/moq/pull/10020))
+- the lite-07 race `Relay fills` reaches once lite-05 is gone, by [relay-fill-below-start](/quest/m0/interop-green/relay-fill-below-start.md) ([moq-dev/moq#10020](https://github.com/moq-dev/moq/pull/10020))
 - quinn `handshakeloss`, by [the later-PTO stall](/quest/m0/nightly/quinn-handshakeloss-stall.md) ([moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017))
 - Smoke's upstream Docker interop, by [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)
 - the paired bench regressions, every one triaged on 11-29 above
