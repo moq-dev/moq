@@ -15,15 +15,16 @@
  *
  * @module
  */
-import { type Duration, type Instant, now } from "@moq/clock";
+import { type Duration, Instant, now } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { DEFAULT_EXPIRY } from "./cache.ts";
 import type { Run } from "./internal.ts";
 import { max, min } from "./util/key.ts";
 
-/** A run of keys declared skipped, when it was last learned, and the revision it changed at. */
+/** A run of keys declared skipped, when it is forgotten, and the revision it changed at. */
 interface Kept extends Run {
-	learned: Instant;
+	// Nanoseconds since the clock's origin, rounded up to a quarter of the idle window.
+	expires: number;
 	revision: number;
 }
 
@@ -32,8 +33,8 @@ export class Skips {
 	// Sorted, disjoint, never adjacent.
 	#runs: Kept[] = [];
 	#revision = 0;
-	// The oldest run's learned instant, so a check that nothing is due costs no walk.
-	#oldest?: Instant;
+	// The earliest run's deadline, so a check that nothing is due costs no walk.
+	#oldest?: number;
 	readonly #expiry: Duration;
 	/** Bumped as runs are added, waking readers parked on them. */
 	readonly changed = new Signal(0);
@@ -47,8 +48,9 @@ export class Skips {
 	 * nobody. One pass over the kept and the given runs, so a harvest costs their sum.
 	 */
 	learn(runs: readonly Run[]): void {
-		const at = now();
+		const at = nanos(now());
 		this.#forget(at);
+		const expires = this.#deadline(at);
 		const given = runs.filter((run) => run.start < run.end).sort((x, y) => (x.start < y.start ? -1 : 1));
 		const kept = this.#runs;
 		const out: Kept[] = [];
@@ -61,12 +63,12 @@ export class Skips {
 		const flush = () => {
 			if (!open) return;
 			const [only] = from;
-			// Unchanged when it is one kept run as it was; anything it merged takes a new age and
+			// Unchanged when it is one kept run as it was; anything it merged takes a new deadline and
 			// revision, so a reader folds the whole run in again.
 			if (from.length === 1 && only && only.start === start && only.end === end) {
 				out.push(only);
 			} else {
-				out.push({ start, end, learned: at, revision: ++this.#revision });
+				out.push({ start, end, expires, revision: ++this.#revision });
 				learned = true;
 			}
 		};
@@ -92,22 +94,28 @@ export class Skips {
 		flush();
 		this.#runs = out;
 		if (learned) {
-			this.#oldest ??= at;
+			this.#oldest = Math.min(this.#oldest ?? expires, expires);
 			this.changed.update((n) => n + 1);
 		}
 	}
 
-	// Forget the runs older than the idle window, walking them only once the oldest is due.
-	#forget(at: Instant): void {
-		if (this.#oldest === undefined || !at.since(this.#oldest).gt(this.#expiry)) return;
-		this.#runs = this.#runs.filter((run) => !at.since(run.learned).gt(this.#expiry));
-		this.#age();
+	// When a run learned at `at` is forgotten: rounded up to a quarter of the idle window, so runs
+	// learned together expire together and a run outlives the window after it was learned. Mirrors
+	// a track's drop set (`track.ts` `#setDrops`).
+	#deadline(at: number): number {
+		const window = this.#expiry.asNanos();
+		const quarter = Math.max(1, Math.floor(window / 4));
+		return (Math.floor(at / quarter) + 1) * quarter + window;
 	}
 
-	#age(): void {
-		let oldest: Instant | undefined;
-		for (const run of this.#runs) if (oldest === undefined || run.learned.lt(oldest)) oldest = run.learned;
-		this.#oldest = oldest;
+	// Forget the runs past their deadline, walking them only once the earliest is due, which a quarter
+	// of the window separates from the next: staggered harvests cost one walk per quarter, not one
+	// per run.
+	#forget(at: number): void {
+		if (this.#oldest === undefined || at < this.#oldest) return;
+		this.#runs = this.#runs.filter((run) => at < run.expires);
+		this.#oldest = undefined;
+		for (const run of this.#runs) this.#oldest = Math.min(this.#oldest ?? run.expires, run.expires);
 	}
 
 	/** The exclusive end of the skipped run holding `key`, if one does. */
@@ -138,7 +146,7 @@ export class Skips {
 	 * past the idle window first, since every read polls this.
 	 */
 	since(seen: number, all: boolean, start: bigint, end: bigint): Run[] {
-		this.#forget(now());
+		this.#forget(nanos(now()));
 		if (all) return clip(this.#runs, start, end);
 		if (seen >= this.#revision) return [];
 		return clip(
@@ -154,6 +162,10 @@ export class Skips {
 		if (!kept || kept.start >= run.end) return undefined;
 		return { start: max(kept.start, run.start), end: min(kept.end, run.end) };
 	}
+}
+
+function nanos(at: Instant): number {
+	return at.since(Instant.ZERO).asNanos();
 }
 
 /** The index of the first of the sorted, disjoint `runs` ending past `key`. */

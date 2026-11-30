@@ -45,14 +45,14 @@ test("learning known runs wakes nobody", () => {
 	expect(skips.changed.peek()).not.toBe(before);
 });
 
-// Without a byte budget, sparse skips are bounded by the idle window: a run older than it is
-// forgotten, unknown again, as the next one is learned.
+// Without a byte budget, sparse skips are bounded by the idle window: a run older than it and a
+// quarter is forgotten, unknown again, as the next one is learned.
 test("a run older than the idle window is forgotten", async () => {
 	const clock = new Manual();
 	installs.push(clock.install());
 	const skips = new Skips(Duration.secs(30));
 	skips.learn([{ start: 0n, end: 1n }]);
-	await clock.advance(Duration.secs(31));
+	await clock.advance(Duration.secs(38));
 	skips.learn([{ start: 2n, end: 3n }]);
 	expect(skips.holeEnd(0n)).toBeUndefined();
 	expect(skips.holeEnd(2n)).toBe(3n);
@@ -91,7 +91,26 @@ test("a read forgets runs older than the idle window", async () => {
 	installs.push(clock.install());
 	const skips = new Skips(Duration.secs(30));
 	skips.learn([{ start: 0n, end: 1n }]);
-	await clock.advance(Duration.secs(31));
+	await clock.advance(Duration.secs(38));
 	expect(skips.since(0, true, 0n, 10n)).toEqual([]);
 	expect(skips.holeEnd(0n)).toBeUndefined();
+});
+
+// Runs learned within one quarter of the window share a deadline, so staggered harvests expire in
+// one walk rather than one walk per run.
+test("runs learned within a quarter of the window are forgotten together", async () => {
+	const clock = new Manual();
+	installs.push(clock.install());
+	const skips = new Skips(Duration.secs(40));
+	skips.learn([{ start: 0n, end: 1n }]);
+	await clock.advance(Duration.secs(5));
+	skips.learn([{ start: 2n, end: 3n }]);
+	// Past the first run's window, but not its quarter's deadline.
+	await clock.advance(Duration.secs(40));
+	expect(skips.since(0, true, 0n, 10n)).toEqual([
+		{ start: 0n, end: 1n },
+		{ start: 2n, end: 3n },
+	]);
+	await clock.advance(Duration.secs(6));
+	expect(skips.since(0, true, 0n, 10n)).toEqual([]);
 });
