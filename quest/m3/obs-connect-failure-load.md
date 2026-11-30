@@ -13,10 +13,13 @@ In the heaviest stress round (36 concurrent runs), the scenario failed twice
 because its 10 s `WaitFor` on `g_blank_calls` timed out. It passed in every
 lighter round and in `just obs test`.
 
-Reproduce it by slowing only the test, either by pinning it to one core with
-`taskset` or by delaying the source's connect-failure path. Don't load the
-host. Then find what the blank-frame callback waits on, and make the
-test wait on that event.
+A likely cause: the scenario reads its `g_blank_calls` baseline after
+`createSource`, so if the failed connect blanks the source before that read,
+the baseline already counts it and the `WaitFor` waits for a blank that never
+comes. Reproduce it by slowing only the test, such as by pinning it to one core
+with `taskset` or by delaying the test thread between `createSource` and the
+baseline read. Don't load the host. Then take the baseline before the event it
+counts, or wait on the event itself.
 
 Decided 2026-11-29 (maintainer, /quest-run): ✅ m3 (rejected: m0, Skip),
 because it was seen only under artificial load.
