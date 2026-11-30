@@ -1709,6 +1709,20 @@ mod tests {
 		// Its writer learns the session closed instead of writing on.
 		assert!(held_writer.write(&mut &b"late"[..]).await.is_err());
 		assert!(client.close.get().is_none(), "the capsule arrived before the resets");
+		// Any stop of these would have arrived with the three above. Checked on the peer rather
+		// than by counting the server's STOP_SENDING frames, which includes loss probes' resends
+		// whenever an ACK runs late.
+		{
+			use futures::FutureExt;
+			let connect = web.connect_send.lock().unwrap();
+			let connect = connect.as_ref().expect("CONNECT stream");
+			for (what, stream) in [("CONNECT", connect), ("QPACK", &qpack), ("mid-header", &stalled)] {
+				assert!(
+					stream.closed().now_or_never().is_none(),
+					"the {what} stream was stopped"
+				);
+			}
+		}
 
 		uni.reset(gone);
 		bi.reset(gone);
@@ -1717,11 +1731,6 @@ mod tests {
 		assert!(
 			matches!(err, Error::Closed(2, ref reason) if reason == "unauthorized"),
 			"{err:?}"
-		);
-		assert_eq!(
-			server.conn.stats().frame_tx.stop_sending,
-			3,
-			"a QPACK or unclassified stream was stopped"
 		);
 	}
 
