@@ -3407,6 +3407,7 @@ impl Request for FetchServe {
 #[cfg(test)]
 mod test {
 	use super::*;
+	use crate::frame::Frame;
 	use crate::{Timestamp, broadcast};
 
 	fn track_producer(name: impl Into<Arc<str>>) -> track::Producer {
@@ -3425,7 +3426,10 @@ mod test {
 		for second in 0..3 {
 			let mut group = producer.append_next().unwrap();
 			group
-				.write_frame(Timestamp::from_millis(second * 1000).unwrap(), b"x".to_vec())
+				.write_frame(Frame::new(
+					Timestamp::from_millis(second * 1000).unwrap(),
+					b"x".to_vec(),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -3475,7 +3479,7 @@ mod test {
 
 		let write = |producer: &mut track::Producer, key: u64| {
 			let mut group = producer.create_empty(crate::group::Info { start: key }).unwrap();
-			group.write_frame(group.key_time(), b"x".to_vec()).unwrap();
+			group.write_frame(Frame::new(group.key_time(), b"x".to_vec())).unwrap();
 			group.finish().unwrap();
 		};
 
@@ -3512,7 +3516,7 @@ mod test {
 
 		let write = |producer: &mut track::Producer, key: u64| {
 			let mut group = producer.create_empty(crate::group::Info { start: key }).unwrap();
-			group.write_frame(group.key_time(), b"x".to_vec()).unwrap();
+			group.write_frame(Frame::new(group.key_time(), b"x".to_vec())).unwrap();
 			group.finish().unwrap();
 		};
 
@@ -6783,6 +6787,12 @@ impl TrackRun {
 							false => Poll::Pending,
 						};
 					}
+					// A verdict the read reached on its way to the end, such as a skip a copy it let
+					// go of declared, goes out first: it is already answered, so no upstream wait
+					// holds it back, and the drops below name not found only what is left.
+					if self.poll_forward_drop(false, writer, waiter)? {
+						return Poll::Ready(Ok(ControlFlow::Continue(())));
+					}
 					// A relay's copy places a range only as its upstream would, so one its upstream
 					// has yet to answer may start below every group held: nothing it owes is final
 					// until then.
@@ -8661,6 +8671,7 @@ impl GroupServe {
 #[cfg(test)]
 mod serve_group_test {
 	use super::*;
+	use crate::frame::Frame;
 	use crate::lite::test_transport::*;
 	use crate::{Timestamp, broadcast};
 	use futures::FutureExt;
@@ -8934,7 +8945,9 @@ mod serve_group_test {
 		);
 		let mut group = track.create_empty(group::Info { start: 3 }).unwrap();
 		group.start_at(5).unwrap();
-		group.write_frame(group.key_time(), b"tail".to_vec()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"tail".to_vec()))
+			.unwrap();
 		let starting = |frame| Frames {
 			first: vec![(3, frame)],
 			..Frames::default()
@@ -8952,7 +8965,9 @@ mod serve_group_test {
 
 		// The offset belongs to the start group only; a later group is served whole.
 		let mut other = track.create_empty(group::Info { start: 4 }).unwrap();
-		other.write_frame(other.key_time(), b"whole".to_vec()).unwrap();
+		other
+			.write_frame(Frame::new(other.key_time(), b"whole".to_vec()))
+			.unwrap();
 		let consumer = position_group(other.consume(), &starting(5), true).unwrap();
 		assert_eq!(consumer.index(), 0);
 	}
@@ -8967,7 +8982,7 @@ mod serve_group_test {
 		);
 		let mut group = track.create_empty(group::Info { start: 7 }).unwrap();
 		for i in 0..4u8 {
-			group.write_frame(group.key_time(), vec![i]).unwrap();
+			group.write_frame(Frame::new(group.key_time(), vec![i])).unwrap();
 		}
 		let group = group.finish().unwrap();
 		let ending = |group, frame| Frames {
@@ -9046,7 +9061,7 @@ mod serve_group_test {
 		);
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(0).unwrap(), b"hello".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"hello".as_slice()))
 			.unwrap();
 
 		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
@@ -9093,7 +9108,7 @@ mod serve_group_test {
 		);
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
-		old.write_frame(old.key_time(), b"old".as_slice()).unwrap();
+		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
 		old.finish().unwrap();
 		let group = subscriber.recv_group().await.unwrap().expect("old group");
 
@@ -9106,7 +9121,7 @@ mod serve_group_test {
 
 		kio::clock::sim::advance(Duration::from_secs(1)).await;
 		let mut edge = track.append_next().unwrap();
-		edge.write_frame(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice())
+		edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
 			.unwrap();
 		edge.finish().unwrap();
 
@@ -9162,7 +9177,7 @@ mod serve_group_test {
 			);
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(0).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
 				.unwrap();
 			match finished {
 				true => group.finish_at(5).unwrap(),
@@ -9207,7 +9222,7 @@ mod serve_group_test {
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		for at in [0, 40, 20] {
 			group
-				.write_frame(Timestamp::from_millis(at).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(at).unwrap(), b"x".as_slice()))
 				.unwrap();
 		}
 		group.finish_at(50).unwrap();
@@ -9264,13 +9279,13 @@ mod serve_group_test {
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 			let big = vec![b'a'; 300];
 			group
-				.write_frame(Timestamp::from_millis(0).unwrap(), big.clone())
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), big.clone()))
 				.unwrap();
 			group
-				.write_frame(Timestamp::from_millis(1).unwrap(), b"".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"".as_slice()))
 				.unwrap();
 			group
-				.write_frame(Timestamp::from_millis(2).unwrap(), b"hello".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"hello".as_slice()))
 				.unwrap();
 			group.finish_at(3).unwrap();
 			let used = pool.used();
@@ -9468,13 +9483,13 @@ mod serve_group_test {
 			);
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300])
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300]))
 				.unwrap();
 			group
-				.write_frame(Timestamp::from_millis(1).unwrap(), b"".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"".as_slice()))
 				.unwrap();
 			group
-				.write_frame(Timestamp::from_millis(2).unwrap(), b"hello".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"hello".as_slice()))
 				.unwrap();
 			group.finish_at(3).unwrap();
 			let handle = subscription.priority.insert(Priority::new(0, 0, 0));
@@ -9553,7 +9568,7 @@ mod serve_group_test {
 			let mut group = track.create_empty(group::Info { start: case.start }).unwrap();
 			for payload in &case.payloads {
 				group
-					.write_frame(Timestamp::unscaled(case.start), payload.as_bytes())
+					.write_frame(Frame::new(Timestamp::unscaled(case.start), payload.as_bytes()))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -9586,7 +9601,7 @@ mod serve_group_test {
 		);
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
-		old.write_frame(old.key_time(), b"old".as_slice()).unwrap();
+		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
 		let group = subscriber.recv_group().await.unwrap().expect("old group");
 		let outcomes = subscription.outcomes.clone();
 
@@ -9599,11 +9614,11 @@ mod serve_group_test {
 
 		kio::clock::sim::advance(Duration::from_secs(1)).await;
 		let mut edge = track.append_next().unwrap();
-		edge.write_frame(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice())
+		edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
 			.unwrap();
 		edge.finish().unwrap();
 		// The group goes on, but its stream sends no more of it.
-		old.write_frame(Timestamp::from_millis(10).unwrap(), b"more".as_slice())
+		old.write_frame(Frame::new(Timestamp::from_millis(10).unwrap(), b"more".as_slice()))
 			.unwrap();
 
 		assert!(matches!(serve.await, Err(Error::Old)));
@@ -9665,7 +9680,9 @@ mod serve_group_test {
 			let mut subscriber = track.subscribe(None);
 			let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
 			for _ in 0..FRAMES {
-				group.write_frame(Timestamp::ZERO, vec![b'x'; FRAME]).unwrap();
+				group
+					.write_frame(Frame::new(Timestamp::ZERO, vec![b'x'; FRAME]))
+					.unwrap();
 			}
 			group.finish().unwrap();
 			let before = billed();
@@ -9719,8 +9736,10 @@ mod serve_group_test {
 			crate::track::Info::timed(),
 		);
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group.write_frame(Timestamp::ZERO, vec![b'x'; 1000]).unwrap();
-		group.write_frame(Timestamp::ZERO, b"".as_slice()).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::ZERO, vec![b'x'; 1000]))
+			.unwrap();
+		group.write_frame(Frame::new(Timestamp::ZERO, b"".as_slice())).unwrap();
 		group.finish().unwrap();
 		let meter = registry.publisher_meter(crate::Path::from_static("demo"), &crate::stats::Tier::default());
 		let consumer = track.consume().peek_group(0).unwrap().with_meter(meter);
@@ -9764,7 +9783,7 @@ mod serve_group_test {
 
 			let mut group = group;
 			group
-				.write_frame(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300])
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), vec![b'a'; 300]))
 				.unwrap();
 			let mut open = group
 				.create_frame(crate::frame::Info {
@@ -9844,7 +9863,9 @@ mod serve_group_test {
 		);
 		let mut subscriber = track.subscribe(None);
 		let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
-		group.write_frame(Timestamp::ZERO, vec![b'x'; FRAME]).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::ZERO, vec![b'x'; FRAME]))
+			.unwrap();
 		let meter = registry.publisher_meter(crate::Path::from_static("demo"), &crate::stats::Tier::default());
 		let consumer = subscriber
 			.recv_group()
@@ -9916,7 +9937,7 @@ mod serve_group_test {
 		);
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
-		old.write_frame(old.key_time(), b"old".as_slice()).unwrap();
+		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
 		let group = subscriber.recv_group().await.unwrap().expect("old group");
 
 		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
@@ -9928,7 +9949,7 @@ mod serve_group_test {
 
 		kio::clock::sim::advance(Duration::from_secs(1)).await;
 		let mut edge = track.append_next().unwrap();
-		edge.write_frame(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice())
+		edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
 			.unwrap();
 		edge.finish().unwrap();
 
@@ -9997,7 +10018,7 @@ mod serve_group_test {
 
 		kio::clock::sim::advance(Duration::from_secs(1)).await;
 		let mut edge = track.append_next().unwrap();
-		edge.write_frame(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice())
+		edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
 			.unwrap();
 		edge.finish().unwrap();
 
@@ -10035,7 +10056,7 @@ mod serve_group_test {
 		);
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
-		old.write_frame(old.key_time(), b"old".as_slice()).unwrap();
+		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
 		old.finish().unwrap();
 		let group = subscriber.recv_group().await.unwrap().expect("old group");
 
@@ -10048,7 +10069,7 @@ mod serve_group_test {
 
 		kio::clock::sim::advance(Duration::from_secs(1)).await;
 		let mut edge = track.append_next().unwrap();
-		edge.write_frame(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice())
+		edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
 			.unwrap();
 		edge.finish().unwrap();
 
@@ -10120,7 +10141,9 @@ mod serve_group_test {
 		let (mut run, mut writer, log) = lite_run(version, SinkSession::gated_open_uni(gate.consume()), subscriber);
 
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+			.unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(run.machines(), 1, "group 0 waits for credit");
 
@@ -10209,7 +10232,9 @@ mod serve_group_test {
 		);
 		let mut subscriber = track.subscribe(None);
 		let mut producer = track.append_next().unwrap();
-		producer.write_frame(Timestamp::ZERO, b"head".as_slice()).unwrap();
+		producer
+			.write_frame(Frame::new(Timestamp::ZERO, b"head".as_slice()))
+			.unwrap();
 		let group = subscriber.recv_group().await.unwrap().expect("group");
 
 		let handle = subscription.priority.insert(Priority::new(0, 0, 0));
@@ -10260,7 +10285,7 @@ mod serve_group_test {
 		);
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(0).unwrap(), b"hello".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"hello".as_slice()))
 			.unwrap();
 		let consumer = group.consume();
 		group.finish().unwrap();
@@ -10310,7 +10335,7 @@ mod serve_group_test {
 		);
 		let mut subscriber = track.subscribe(None);
 		let mut old = track.append_next().unwrap();
-		old.write_frame(old.key_time(), b"old".as_slice()).unwrap();
+		old.write_frame(Frame::new(old.key_time(), b"old".as_slice())).unwrap();
 		old.finish().unwrap();
 		let group = subscriber.recv_group().await.unwrap().expect("old group");
 
@@ -10321,7 +10346,7 @@ mod serve_group_test {
 
 		kio::clock::sim::advance(Duration::from_secs(1)).await;
 		let mut edge = track.append_next().unwrap();
-		edge.write_frame(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice())
+		edge.write_frame(Frame::new(Timestamp::from_millis(1000).unwrap(), b"edge".as_slice()))
 			.unwrap();
 		edge.finish().unwrap();
 
@@ -10358,7 +10383,9 @@ mod serve_group_test {
 			crate::track::Info::timed(),
 		);
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group.write_frame(group.key_time(), b"hello".as_slice()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"hello".as_slice()))
+			.unwrap();
 		let consumer = group.consume();
 		group.finish().unwrap();
 
@@ -10519,10 +10546,10 @@ mod serve_group_test {
 		let (mut run, _, _) = lite_run(Version::Lite07, SinkSession::new(Log::default()), subscriber);
 		let mut group = track.append_next().unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"key"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"key"[..]))
 			.unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"more"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"more"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		let update = |wanted_group| lite::SubscribeUpdate {
@@ -10538,7 +10565,7 @@ mod serve_group_test {
 		assert_eq!(track.demand().wanted_start(), Some(1));
 		let mut group = track.append_next().unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"key"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"key"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		run.replace(update(Some(1)));
@@ -10554,7 +10581,7 @@ mod serve_group_test {
 	fn write_group(track: &mut track::Producer, key: u64, millis: u64) {
 		let mut group = track.create_empty(group::Info { start: key }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(millis).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -10731,7 +10758,7 @@ mod serve_group_test {
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		for millis in 0..FRAMES as u64 {
 			group
-				.write_frame(Timestamp::from_millis(millis).unwrap(), vec![0u8; PAYLOAD])
+				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), vec![0u8; PAYLOAD]))
 				.unwrap();
 		}
 		group.finish().unwrap();
@@ -11657,6 +11684,53 @@ mod serve_group_test {
 		);
 	}
 
+	/// A relay's front that switched routes forwards the skips the replaced copy's publisher
+	/// declared, never naming them not found once the track ends: every copy of the identity
+	/// holds one content, so no route will produce those groups.
+	#[kio::test]
+	async fn lite07_a_front_forwards_a_replaced_copys_skips() {
+		let mut routed = track::Routed::new("test", crate::track::Info::timed());
+		routed.copy.received();
+		routed.copy.anchored();
+		write_group(&mut routed.copy, 0, 0);
+		routed.copy.skip_groups(1..3);
+		write_group(&mut routed.copy, 3, 3);
+		let bounds = Bounds::new(&[lite::Range::span(None, 0, None, None)], None);
+		let subscriber = routed
+			.logical
+			.consume()
+			.subscribe(
+				track::Subscription::default()
+					.with_ranges(bounds.ranges.iter().copied())
+					.with_max(Duration::from_secs(3600)),
+			)
+			.now_or_never()
+			.expect("an accepted logical track answers at once")
+			.unwrap();
+		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
+		asked(&mut run, &bounds.ranges);
+
+		// Switched before the run reports anything, so only the replaced copy knew the skip.
+		let mut b = track::Producer::new(
+			Arc::new(broadcast::Info::default()),
+			"test",
+			crate::track::Info::timed(),
+		);
+		b.received();
+		b.anchored();
+		write_group(&mut b, 3, 3);
+		write_group(&mut b, 4, 4);
+		routed.switch(&b);
+		b.finish_at(track::Position::group(5)).unwrap();
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		let holes = holes(&mut writer, &log).await;
+		assert!(holes.contains(&("skip", 1..3)), "{holes:?}");
+		assert!(
+			!(holes.iter()).any(|(kind, run)| *kind == "drop" && run.start < 3 && run.end > 1),
+			"{holes:?}"
+		);
+	}
+
 	/// A relay's fresh copy is readable before its upstream answers, but says nothing of the live
 	/// edge until then: a range from the oldest group is answered Empty only once the upstream
 	/// says the track holds nothing, never from the empty cache alone.
@@ -11702,11 +11776,12 @@ mod serve_group_test {
 		let track = track::Producer::new(Arc::new(info), "test", crate::track::Info::timed());
 		let at = |millis| Timestamp::from_millis(millis).unwrap();
 		let mut old = track.append_empty(at(10)).unwrap();
-		old.write_frame(at(10), b"x".as_slice()).unwrap();
+		old.write_frame(Frame::new(at(10), b"x".as_slice())).unwrap();
 		old.finish().unwrap();
 		let mut open = track.append_empty(at(1_000)).unwrap();
 		for n in 0..60 {
-			open.write_frame(at(1_000 + n * 1_000), b"x".as_slice()).unwrap();
+			open.write_frame(Frame::new(at(1_000 + n * 1_000), b"x".as_slice()))
+				.unwrap();
 			kio::clock::sleep(Duration::from_secs(1)).await;
 		}
 		let (mut run, mut writer, log) = lite07_run_ranges(&track, &[lite::Range::span(None, 0, None, None)]);
@@ -12133,7 +12208,7 @@ mod serve_group_test {
 		let mut open = Vec::new();
 		let mut write_open = |track: &mut track::Producer, key: u64| {
 			let group = track
-				.create_group(Timestamp::from_millis(key).unwrap(), b"x".as_slice())
+				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			open.push(group);
 		};
@@ -12164,7 +12239,7 @@ mod serve_group_test {
 	/// A group, left open so its stream keeps serving, written at `key` and `key` milliseconds.
 	fn write_open(track: &mut track::Producer, key: u64) -> group::Producer {
 		track
-			.create_group(Timestamp::from_millis(key).unwrap(), b"x".as_slice())
+			.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 			.unwrap()
 	}
 
@@ -12311,7 +12386,7 @@ mod serve_group_test {
 					let mut group = track.create_empty(group::Info { start: 1 }).unwrap();
 					group.start_at(1).unwrap();
 					group
-						.write_frame(Timestamp::from_millis(1).unwrap(), b"x".as_slice())
+						.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
 						.unwrap();
 					open.push(group);
 					open.push(write_open(&mut track, 2));
@@ -12503,7 +12578,7 @@ mod serve_group_test {
 		let Ok(track::Received::Group(mut first)) = track.create_group_at(group::Info { start: 1 }, 0, 0..0) else {
 			panic!("the first copy opens");
 		};
-		first.write_frame(at(1), b"x".as_slice()).unwrap();
+		first.write_frame(Frame::new(at(1), b"x".as_slice())).unwrap();
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
 		let second = write_open(&mut track, 2);
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
@@ -12520,7 +12595,7 @@ mod serve_group_test {
 			panic!("the re-offer takes the group");
 		};
 		drop(hold);
-		again.write_frame(at(1), b"x".as_slice()).unwrap();
+		again.write_frame(Frame::new(at(1), b"x".as_slice())).unwrap();
 		again.finish().unwrap();
 		*gate.write().ok().unwrap() = true;
 		second.finish().unwrap();
@@ -12793,7 +12868,7 @@ mod serve_group_test {
 				*gate.write().ok().unwrap() = false;
 			}
 			let group = track
-				.create_group(Timestamp::from_millis(key).unwrap(), b"x".as_slice())
+				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			open.push(group);
 			while run.poll_step(&mut writer, &waiter).is_ready() {}
@@ -13018,7 +13093,7 @@ mod serve_group_test {
 		);
 
 		group
-			.write_frame(Timestamp::from_millis(5).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), b"x".as_slice()))
 			.unwrap();
 		while run.poll_step(&mut writer, &waiter).is_ready() {}
 		let answered = responses(&mut writer, &log).await;
@@ -13238,7 +13313,7 @@ mod serve_group_test {
 		let open = |start: u64| {
 			let mut group = track.append_empty(Timestamp::from_millis(start).unwrap()).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(start).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group
 		};
@@ -13273,7 +13348,7 @@ mod serve_group_test {
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		let mut group = track.create_empty(group::Info { start: 3 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(3).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(3).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish_at(6).unwrap();
 		forward(&mut run, 3..4, &Hole::drop(StreamError::Cancel), &mut writer);
@@ -13298,7 +13373,7 @@ mod serve_group_test {
 
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(0).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish_at(4).unwrap();
 		assert!(futures::poll!(run.as_mut()).is_pending());
@@ -13332,7 +13407,7 @@ mod serve_group_test {
 		let (mut run, mut writer, log) = lite07_run(SinkSession::new(Log::default()), subscriber);
 		let mut group = track.append_empty(Timestamp::from_millis(0).unwrap()).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(0).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
 			.unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		group.finish_at(3).unwrap();
@@ -13509,7 +13584,7 @@ mod serve_group_test {
 			);
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(0).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
 				.unwrap();
 			match case {
 				"closed" => drop(group.finish().unwrap()),
@@ -13877,7 +13952,7 @@ mod serve_group_test {
 			let (mut run, mut writer, log) = lite07_run(session, track.subscribe(None));
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(0).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
 				.unwrap();
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			assert_eq!(group_headers(&streams, version), [0], "the header went out");
@@ -13885,7 +13960,7 @@ mod serve_group_test {
 			streams.stop_sends(version.encode_stream_code(&stop));
 			// The next frame wakes the stream to the stop.
 			group
-				.write_frame(Timestamp::from_millis(1).unwrap(), b"y".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"y".as_slice()))
 				.unwrap();
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			let dropped: &[(u64, u64)] = match named {
@@ -13926,7 +14001,7 @@ mod serve_group_test {
 			let (mut run, mut writer, log) = lite07_run(session, track.subscribe(None));
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(0).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
 				.unwrap();
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 
@@ -14257,7 +14332,7 @@ mod serve_group_test {
 		let mut headless = track.create_empty(group::Info { start: 1 }).unwrap();
 		headless.start_at(1).unwrap();
 		headless
-			.write_frame(Timestamp::from_millis(1).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"x".as_slice()))
 			.unwrap();
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		assert_eq!(drops(&mut writer, &log, version).await, [(1, 1)]);
@@ -14297,7 +14372,7 @@ mod serve_group_test {
 			let mut headless = track.create_empty(group::Info { start: 1 }).unwrap();
 			headless.start_at(1).unwrap();
 			headless
-				.write_frame(Timestamp::from_millis(1).unwrap(), b"tail".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"tail".as_slice()))
 				.unwrap();
 			headless.finish().unwrap();
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
@@ -14309,7 +14384,7 @@ mod serve_group_test {
 					let mut whole = fill.accept(crate::track::Info::timed()).unwrap().unwrap();
 					for payload in [b"head", b"tail"] {
 						whole
-							.write_frame(Timestamp::from_millis(1).unwrap(), payload.as_slice())
+							.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), payload.as_slice()))
 							.unwrap();
 					}
 					whole.finish().unwrap();
@@ -14379,7 +14454,7 @@ mod serve_group_test {
 		let mut headless = copy.create_empty(group::Info { start: 0 }).unwrap();
 		headless.start_at(1).unwrap();
 		headless
-			.write_frame(Timestamp::from_millis(0).unwrap(), b"tail".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"tail".as_slice()))
 			.unwrap();
 		headless.finish().unwrap();
 		let subscriber = subscribing.await.unwrap().unwrap();
@@ -14393,7 +14468,7 @@ mod serve_group_test {
 			let mut whole = fill.accept(crate::track::Info::timed()).unwrap().unwrap();
 			for payload in [b"head", b"tail"] {
 				whole
-					.write_frame(Timestamp::from_millis(0).unwrap(), payload.as_slice())
+					.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), payload.as_slice()))
 					.unwrap();
 			}
 			whole.finish().unwrap();
@@ -14452,7 +14527,7 @@ mod serve_group_test {
 			);
 			let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 			group
-				.write_frame(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice()))
 				.unwrap();
 			let bounds = Bounds::new(&[at(initially)], None);
 			let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
@@ -14469,10 +14544,10 @@ mod serve_group_test {
 				run.update(lite07_add(&run, &[], 1, &[at(Some(2))]));
 			}
 			group
-				.write_frame(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice()))
 				.unwrap();
 			group
-				.write_frame(Timestamp::from_millis(2).unwrap(), b"cccc".as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(2).unwrap(), b"cccc".as_slice()))
 				.unwrap();
 			drive(&mut run, &mut writer);
 			let (bytes, fin, reset) = stream(&streams);
@@ -14493,10 +14568,10 @@ mod serve_group_test {
 		);
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice()))
 			.unwrap();
 		group
-			.write_frame(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice()))
 			.unwrap();
 		let bounds = Bounds::new(&[at(Some(2))], None);
 		let subscriber = track.subscribe(track::Subscription::default().with_ranges(bounds.ranges.iter().copied()));
@@ -14515,10 +14590,10 @@ mod serve_group_test {
 		);
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(0).unwrap(), b"aaaa".as_slice()))
 			.unwrap();
 		group
-			.write_frame(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(1).unwrap(), b"bbbb".as_slice()))
 			.unwrap();
 		let mut ranges = vec![at(Some(1))];
 		ranges.push(lite::Range {
@@ -14572,7 +14647,7 @@ mod serve_group_test {
 			.unwrap();
 		for (millis, payload) in [(0, b"aaaa"), (1, b"bbbb"), (2, b"cccc")] {
 			group
-				.write_frame(Timestamp::from_millis(millis).unwrap(), payload.as_slice())
+				.write_frame(Frame::new(Timestamp::from_millis(millis).unwrap(), payload.as_slice()))
 				.unwrap();
 		}
 		let bounds = Bounds::new(&[at(Some(2))], None);
@@ -14628,8 +14703,12 @@ mod serve_group_test {
 			crate::track::Info::default(),
 		);
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		group.write_frame(Timestamp::unscaled(0), b"aaaa".as_slice()).unwrap();
-		group.write_frame(Timestamp::unscaled(0), b"bbbb".as_slice()).unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::unscaled(0), b"aaaa".as_slice()))
+			.unwrap();
+		group
+			.write_frame(Frame::new(Timestamp::unscaled(0), b"bbbb".as_slice()))
+			.unwrap();
 		group.finish_at(1000).unwrap();
 
 		// End at exact frame count (2): delivers both frames AND GROUP_END(1000).
@@ -15527,7 +15606,7 @@ mod serve_group_test {
 		let mut headless = track.create_empty(group::Info { start: 5 }).unwrap();
 		headless.start_at(1).unwrap();
 		headless
-			.write_frame(Timestamp::from_millis(5).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), b"x".as_slice()))
 			.unwrap();
 		headless.finish().unwrap();
 		write_group(&mut track, 6, 6);
@@ -15555,7 +15634,7 @@ mod serve_group_test {
 		let mut headless = track.create_empty(group::Info { start: 5 }).unwrap();
 		headless.start_at(1).unwrap();
 		headless
-			.write_frame(Timestamp::from_millis(5).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), b"x".as_slice()))
 			.unwrap();
 		headless.finish().unwrap();
 		write_group(&mut track, 6, 6);
@@ -15633,6 +15712,7 @@ mod serve_group_test {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::frame::Frame;
 	use crate::lite::test_transport::{Close, ScriptedSession, Sent, SinkSend, SinkSession};
 	use crate::model::ProduceTest;
 	use crate::{broadcast, coding::Encode};
@@ -16851,7 +16931,9 @@ mod tests {
 		fn write(track: &mut track::Producer, keys: &[u64]) {
 			for &key in keys {
 				let mut group = track.create_empty(group::Info { start: key }).unwrap();
-				group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+				group
+					.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+					.unwrap();
 				group.finish().unwrap();
 			}
 		}
@@ -17111,7 +17193,7 @@ mod tests {
 			request.accept(crate::track::Info::timed().with_refresh(crate::track::Refresh::default().with_ratio(1)));
 		let mut group = track.create_empty(group::Info { start: 1 }).unwrap();
 		for frame in [&b"key"[..], b"abc", b"d"] {
-			group.write_frame(group.key_time(), frame).unwrap();
+			group.write_frame(Frame::new(group.key_time(), frame)).unwrap();
 		}
 		group.finish().unwrap();
 		assert!(!drive(&mut serve).await, "the subscription ended");
@@ -17125,7 +17207,7 @@ mod tests {
 		// stale, so it is not another join.
 		let mut group = track.create_empty(group::Info { start: 2 }).unwrap();
 		for frame in [&b"key"[..], b"abc", b"d"] {
-			group.write_frame(group.key_time(), frame).unwrap();
+			group.write_frame(Frame::new(group.key_time(), frame)).unwrap();
 		}
 		group.finish().unwrap();
 		session.push(&update(Some(2), 5).encode_bytes(version).unwrap());
@@ -17297,7 +17379,10 @@ mod tests {
 			for _ in 0..BATCH.min(GROUPS - appended) {
 				let mut group = producer.create_empty(group::Info { start: appended }).unwrap();
 				group
-					.write_frame(crate::Timestamp::from_millis(appended).unwrap(), b"x".as_slice())
+					.write_frame(Frame::new(
+						crate::Timestamp::from_millis(appended).unwrap(),
+						b"x".as_slice(),
+					))
 					.unwrap();
 				group.finish().unwrap();
 				appended += 1;
@@ -17512,7 +17597,9 @@ mod tests {
 			.accept(crate::track::Info::timed());
 		for key in [0, 3, 5] {
 			let mut group = track.create_empty(group::Info { start: key }).unwrap();
-			group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"x".as_slice()))
+				.unwrap();
 			group.finish().unwrap();
 		}
 		if let Fin::Running = fin {
@@ -17615,7 +17702,9 @@ mod tests {
 		broadcast.announce().unwrap();
 		let mut group = track.append_empty(crate::Timestamp::from_millis(0).unwrap()).unwrap();
 		for _ in 0..FRAMES {
-			group.write_frame(crate::Timestamp::ZERO, b"x".to_vec()).unwrap();
+			group
+				.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".to_vec()))
+				.unwrap();
 		}
 		group.finish().unwrap();
 
@@ -17703,7 +17792,7 @@ mod tests {
 			.unwrap();
 		broadcast.announce().unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(open.key_time(), b"a".to_vec()).unwrap();
+		open.write_frame(Frame::new(open.key_time(), b"a".to_vec())).unwrap();
 		if whole {
 			open.finish().unwrap();
 		}
@@ -17759,7 +17848,7 @@ mod tests {
 		for ms in [1000, 2000] {
 			let mut group = track.append_next().unwrap();
 			group
-				.write_frame(crate::Timestamp::from_millis(ms).unwrap(), b"x".to_vec())
+				.write_frame(Frame::new(crate::Timestamp::from_millis(ms).unwrap(), b"x".to_vec()))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -18034,7 +18123,7 @@ mod tests {
 		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
 		for (millis, payload) in [(0, &b"key"[..]), (33, b"delta")] {
 			group
-				.write_frame(crate::Timestamp::from_millis(millis).unwrap(), payload)
+				.write_frame(Frame::new(crate::Timestamp::from_millis(millis).unwrap(), payload))
 				.unwrap();
 		}
 		group.finish().unwrap();

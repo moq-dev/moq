@@ -9,8 +9,8 @@ parsing). moq-video, moq-audio, moq-mux, and moq-rtmp depend on them by
 crates.io version, nothing in this repository vendors their code anymore,
 and each retired published name points at its replacement.
 
-Non-goals: moving the QUIC stack (renamed in place by
-[k-renames](/quest/m2/k-renames.md)), moq-audio's DSP (echo cancellation,
+Non-goals: moving the QUIC stack (renamed in place to `kuic` and
+`kongest`), moq-audio's DSP (echo cancellation,
 resampling, time stretch), or moq-mux's container parsers (TS, MKV, FLV),
 which are still too entangled with MoQ types to extract (in 2026-11, 122 of
 moq-mux's 150 source files used MoQ crates). `moq-msf` keeps its name: MSF is
@@ -78,6 +78,5 @@ crates as out of scope.
 
 ## Related
 
-- [k-renames](/quest/m2/k-renames.md) - renames moq-opus to kopus before the cut
 - [Vendor sync](/quest/m3/vendor-sync/README.md) - its vaapi, nvenc, v4l, and rml children move to kodecs
 - [GPU CI](/quest/m3/gpu-ci.md) - the NVENC tests it gates move with nvenk

@@ -167,7 +167,7 @@ class SelectTest(unittest.TestCase):
         for path in (
             "rs/kio/src/lib.rs",
             "rs/moq-tokio/src/lib.rs",
-            "rs/moq-quic/src/lib.rs",
+            "rs/kuic/src/lib.rs",
             "rs/moq-video/src/lib.rs",
             "Cargo.lock",
         ):
@@ -520,7 +520,7 @@ class SelectTest(unittest.TestCase):
             ("rs/moq-stats/benches/producer_tick.rs", "moq-stats/bench"),
             ("rs/moq-net/benches/codec.rs", "moq-net/fuzz"),
             ("rs/moq-relay/benches/session.rs", "moq-relay/test-support"),
-            ("rs/moq-quic/benches/wire.rs", "moq-quic/fuzz"),
+            ("rs/kuic/benches/wire.rs", "kuic/fuzz"),
         ):
             with self.subTest(bench=bench):
                 (call,) = [call for call in self.selected(bench, action="lint") if call.startswith("rs lint-targets ")]

@@ -1,5 +1,6 @@
 //! Publishing an ordered log over a track: an [`Encoder`] plus the track it writes to.
 
+use moq_net::frame::Frame;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 
@@ -236,9 +237,9 @@ impl Track {
 		payload: &bytes::Bytes,
 	) -> std::result::Result<(), moq_net::Error> {
 		match self.group.as_mut() {
-			Some(group) => group.write_frame(crate::frame_time(group, timestamp), payload.clone()),
+			Some(group) => group.write_frame(Frame::new(crate::frame_time(group, timestamp), payload.clone())),
 			None => {
-				self.group = Some(self.inner.append_group(timestamp, payload.clone())?);
+				self.group = Some(self.inner.append_group(Frame::new(timestamp, payload.clone()))?);
 				Ok(())
 			}
 		}

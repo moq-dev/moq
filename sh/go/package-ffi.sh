@@ -112,13 +112,15 @@ for f in "$SOURCE_DIR"/moq/*.go; do
     cp "$f" "$PKG_STAGE/moq/"
 done
 
-# Dual-license files lifted from the workspace root.
-for license in LICENSE-MIT LICENSE-APACHE; do
-    [[ -f "$WORKSPACE_DIR/$license" ]] || {
-        echo "Error: missing $WORKSPACE_DIR/$license" >&2
+# Dual-license files lifted from the workspace root, plus the BSD notice of the
+# vendored Opus (rs/kopus) that moq-ffi links, which binary redistributions must carry.
+for license in LICENSE-MIT:LICENSE-MIT LICENSE-APACHE:LICENSE-APACHE rs/kopus/LICENSE:LICENSE-OPUS; do
+    src="$WORKSPACE_DIR/${license%%:*}"
+    [[ -f "$src" ]] || {
+        echo "Error: missing $src" >&2
         exit 1
     }
-    cp "$WORKSPACE_DIR/$license" "$PKG_STAGE/$license"
+    cp "$src" "$PKG_STAGE/${license##*:}"
 done
 
 # --- 2. Generated uniffi-bindgen-go output ---

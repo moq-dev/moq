@@ -299,6 +299,7 @@ impl Drop for Transcoder {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 
 	use super::*;
 	use crate::testing::{self, *};
@@ -437,7 +438,10 @@ mod tests {
 
 			self.updates += 1;
 			let at = Self::stamp(self.updates);
-			let group = self.catalog.append_group(at, catalog.to_json().unwrap()).unwrap();
+			let group = self
+				.catalog
+				.append_group(Frame::new(at, catalog.to_json().unwrap()))
+				.unwrap();
 			group.finish().unwrap();
 		}
 

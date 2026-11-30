@@ -1,5 +1,6 @@
 //! Publish broadcasts, tracks, and groups.
 
+use moq_net::frame::Frame;
 use std::sync::Arc;
 use std::task::{Poll, ready};
 
@@ -956,7 +957,7 @@ impl MoqTrackProducer {
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
 		let mut phase = self.phase.lock().unwrap();
 		let raw = phase.raw()?;
-		let group = raw.append_group(timestamp, frame.payload)?;
+		let group = raw.append_group(Frame::new(timestamp, frame.payload))?;
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
@@ -972,7 +973,7 @@ impl MoqTrackProducer {
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
 		let mut phase = self.phase.lock().unwrap();
 		let raw = phase.raw()?;
-		let group = raw.create_group(timestamp, frame.payload)?;
+		let group = raw.create_group(Frame::new(timestamp, frame.payload))?;
 		Ok(Arc::new(MoqGroupProducer::from_inner(group)))
 	}
 
@@ -999,7 +1000,7 @@ impl MoqTrackProducer {
 		let timestamp: moq_net::Timestamp = frame.timestamp.try_into()?;
 		let mut phase = self.phase.lock().unwrap();
 		// The group starts at its frame's time, or its unscaled key on a scale-less track.
-		phase.raw()?.write_frame(timestamp, frame.payload)?;
+		phase.raw()?.write_frame(Frame::new(timestamp, frame.payload))?;
 		Ok(())
 	}
 
@@ -1139,7 +1140,7 @@ impl MoqGroupProducer {
 		let GroupPhase::Writing(group) = &mut *guard else {
 			return Err(MoqError::Closed);
 		};
-		group.write_frame(timestamp, frame.payload)?;
+		group.write_frame(Frame::new(timestamp, frame.payload))?;
 		Ok(())
 	}
 
@@ -1218,13 +1219,14 @@ impl MoqGroupProducer {
 #[cfg(test)]
 mod metadata_tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	#[test]
 	fn dropping_a_group_binding_ends_its_unfinished_group() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("test", moq_net::track::Info::default()).unwrap();
 		let group = track
-			.append_group(moq_net::Timestamp::unscaled(0), &b"head"[..])
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"head"[..]))
 			.unwrap();
 		let mut consumer = group.consume();
 		let binding = MoqGroupProducer::from_inner(group);
@@ -1307,13 +1309,17 @@ mod metadata_tests {
 	fn group_finish_at_records_whole_end() {
 		let broadcast = moq_net::broadcast::Info::new().produce();
 		let track = broadcast.create_track("test", moq_net::track::Info::default()).unwrap();
-		let group = track.create_group(moq_net::Timestamp::unscaled(10), &b"x"[..]).unwrap();
+		let group = track
+			.create_group(Frame::new(moq_net::Timestamp::unscaled(10), &b"x"[..]))
+			.unwrap();
 		let consumer = group.consume();
 		let binding = MoqGroupProducer::from_inner(group);
 		binding.finish_at(20).unwrap();
 		assert_eq!(consumer.end(), Some(20));
 
-		let bad = track.create_group(moq_net::Timestamp::unscaled(30), &b"x"[..]).unwrap();
+		let bad = track
+			.create_group(Frame::new(moq_net::Timestamp::unscaled(30), &b"x"[..]))
+			.unwrap();
 		let binding = MoqGroupProducer::from_inner(bad);
 		assert!(binding.finish_at(25).is_err());
 	}

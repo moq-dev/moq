@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -74,7 +75,11 @@ fn frames(track: &track::Producer, first: u64) {
 		}
 		.encode(&mut buf)
 		.unwrap();
-		track.create_group(timestamp, buf.freeze()).unwrap().finish().unwrap();
+		track
+			.create_group(Frame::new(timestamp, buf.freeze()))
+			.unwrap()
+			.finish()
+			.unwrap();
 	}
 }
 

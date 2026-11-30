@@ -18,7 +18,7 @@ simulator's part, recommended in this order, each kept if the profile says it
 pays:
 
 - a test-only null cipher for every session in the sim, building on
-  `moq-quic`'s plaintext `fuzz` crypto; the cost a cipher adds per byte is
+  `kuic`'s plaintext `fuzz` crypto; the cost a cipher adds per byte is
   already counted by the instruction benches, so the event report can state
   it beside its results rather than simulate it;
 - a link model whose cost doesn't grow per packet in flight;

@@ -102,7 +102,7 @@ wire-compat *args:
 ietf-conformance *args:
     ./ietf-conformance/run.sh "$@"
 
-# moq-quic against pinned QUIC stacks through the QUIC Interop Runner, both roles.
+# kuic against pinned QUIC stacks through the QUIC Interop Runner, both roles.
 # Narrow it with e.g. `--peers quic-go --cases handshake --roles server`.
 [positional-arguments]
 quic-interop *args:

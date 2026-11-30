@@ -1,11 +1,20 @@
-# [S] Bisect moq-quic's wire_ack bench creep
+# [S] Explain kuic's aarch64 wire_ack step
 
 ## Goal
 
-`moq-quic/wire` `wire_ack/packets_2048/ranges_16` and `ranges_128` either return to their `4fba5df` speed, fixed at the cause, or have a measured, accepted reason for the slowdown recorded in this epic's README. Either way, Nightly's `Rust shared bench targets` stops flagging them.
+The 11-29 Nightly's confirmed `kuic/wire` `wire_ack/packets_2048/ranges_16` +11.8% and `ranges_128` +13.2% (`f101d7908e` to `3be969a376`, on `ubuntu-24.04-arm`) is either fixed at its cause or has a measured, accepted reason recorded in this epic's README, and Nightly's `Rust shared bench targets` stops flagging these cells.
 
 ## Plan
 
-Found by the Nightly triage of 2026-11-29. The current side has come out slower for three nights running: `ranges_16` +9.6%, +5%, +14.5% and `ranges_128` +7.5%, +6.5%, +18% on 11-27, 11-28, and 11-29. In absolute terms, `ranges_16` went from 109.6 µs at `4fba5df` to 133.6 µs at `3be969a376`, and `ranges_128` from 135.5 µs to 166.5 µs. A single build varies about 8% between runners, so this is creep, not one bad night.
+The 11-27 step (`4fba5df` to `f7a41c3ea5`) is accepted in this epic's README: [moq-dev/moq#9709](https://github.com/moq-dev/moq/pull/9709)'s per-packet ECN and ACK_FREQUENCY bookkeeping, counted in instructions and cycles on x86_64.
 
-Candidates touching the ACK path: [moq-dev/moq#9879](https://github.com/moq-dev/moq/pull/9879), [moq-dev/moq#9453](https://github.com/moq-dev/moq/pull/9453), [moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827), and [moq-dev/moq#9712](https://github.com/moq-dev/moq/pull/9712). Wall time on a shared host varies by up to 30%, so bisect `4fba5df..3be969a376` by counting instructions on one pinned core, across the timed `deliver(pair, ack)` call only (each iteration's `queue`, `flush`, and `tick` run outside the timed span in `rs/moq-quic/benches/wire.rs`), as the 11-27 bisect in this epic's README did. The same night's `wire_decode/padded/packets_64` +11.4% swung both ways between builds and was dropped as noise, so this quest doesn't cover it.
+What is known about 11-29, all measured on x86_64: user instructions across the timed `deliver` call moved +0.02% (`ranges_16`) and +1.7% (`ranges_128`, from [moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827)), and user cycles on a pinned core held flat. The paired executables are aarch64, and the 11-29 one has 6.6 KB more `.text`, so aarch64 code layout is the leading hypothesis, not a finding.
+
+Measure the pair on aarch64 before accepting or fixing:
+
+- First read the Nightlies after 11-29. The pairing is night to night, so if these cells swing back by about as much with no ACK-path change, that points to layout.
+- Otherwise count user instructions and cycles across `deliver` on aarch64 Linux at `f101d7908e`, `3be969a376`, and the kuic commits between them. No ARM Linux host was at hand on 2026-11-29, and hosted runners may expose no PMU, so check `perf_event_open` there first. The harness patch used for the x86_64 bisect wraps `deliver` in `bench_ack` (`rs/kuic/benches/wire.rs`) with two `perf_event_open` counters (user instructions and user cycles), adding `libc` to kuic's dev-dependencies.
+
+## Waiting
+
+- moq-dev/moq: the 11-30 scheduled Nightly (or a later one) runs `Rust shared bench targets`; read its `wire_ack/packets_2048/ranges_16` and `ranges_128` cells and whether they swing back with no ACK-path change between the paired commits

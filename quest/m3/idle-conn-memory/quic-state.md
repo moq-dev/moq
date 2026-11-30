@@ -2,7 +2,7 @@
 
 ## Goal
 
-Once the handshake is confirmed, a moq-quic server connection no longer
+Once the handshake is confirmed, a kuic server connection no longer
 holds the buffers and state only the handshake uses, while what later code
 reads stays (the negotiated parameters, and the peer identity WebTransport
 reads through `TlsSession::peer_identity` after CONNECT). An idle
@@ -13,7 +13,7 @@ need rather than a 64-slot chunk.
 
 [moq-dev/moq#9827](https://github.com/moq-dev/moq/pull/9827) landed most of it:
 a confirmed server frees its rustls session, sent-packet chunks start at 4
-slots, discarded packet spaces free their buffers, and `prev_path` is boxed. In the moq-quic sim, an idle
+slots, discarded packet spaces free their buffers, and `prev_path` is boxed. In the kuic sim, an idle
 server connection's heap went from 17.8 KB to 6.2 KB and its inline
 `Connection` from 8,240 B to 7,712 B.
 
@@ -37,7 +37,7 @@ a signal that the connection went idle, if one appears.
 
 The rest of the profile's items stay: the current and next 1-RTT keys
 (precomputed so a spoofed key phase costs nothing), BBRv3's state, the stream
-waits table (entries live only while a waiter is), and `moq_congestion::Lost`
+waits table (entries live only while a waiter is), and `kongest::Lost`
 (only a temporary `Vec` in `detect_lost_packets`; nothing keeps one).
 
 ## Waiting

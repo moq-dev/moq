@@ -75,7 +75,7 @@ impl Fixture {
 		let mut selected = 0;
 		let mut watch = None;
 		for session in 0..sessions {
-			let connection = client.clone().connect(url.clone()).established().await.unwrap();
+			let connection = client.clone().connect(url.clone()).await.unwrap();
 			producers.push(receive.recv().await.unwrap().1);
 			let auth = connection.auth();
 			let added = futures::future::join_all((0..tokens).map(|index| added(&auth, format!("token{index}")))).await;
@@ -184,7 +184,7 @@ impl Queue {
 		config.version = vec!["moq-lite-07-wip".parse().unwrap()];
 		let client = config.init(Default::default()).unwrap().with_reconnect(false);
 		let url: url::Url = format!("tcp://127.0.0.1:{port}/").parse().unwrap();
-		let (connection, ()) = tokio::join!(async { client.connect(url).established().await.unwrap() }, async {
+		let (connection, ()) = tokio::join!(async { client.connect(url).await.unwrap() }, async {
 			let admission = admissions.next().await.unwrap();
 			admission.grant(lease::Consumer::fixed(grant("initial")));
 		});

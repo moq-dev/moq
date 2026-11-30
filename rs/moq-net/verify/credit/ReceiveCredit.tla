@@ -1,7 +1,7 @@
 ---------------------------- MODULE ReceiveCredit ----------------------------
 (***************************************************************************)
-(* One connection's receive credit, between moq-quic's leases and stuck-   *)
-(* window eviction (rs/moq-quic/src/connection/streams/lease.rs) and       *)
+(* One connection's receive credit, between kuic's leases and stuck-   *)
+(* window eviction (rs/kuic/src/connection/streams/lease.rs) and       *)
 (* moq-net's ingest, which paces each group stream by its group's fastest  *)
 (* reader (rs/moq-net/src/coding/reader.rs, transport/boxed.rs,            *)
 (* model/pace.rs).                                                         *)
@@ -23,7 +23,7 @@
 (* a reservation, it reads on. Ingest shapes each stream's window to the   *)
 (* room its group has left plus the allowance of the stream's slot.        *)
 (*                                                                         *)
-(* When the peer has no connection credit left, moq-quic evicts the lowest *)
+(* When the peer has no connection credit left, kuic evicts the lowest *)
 (* ranked stream holding credit, unless an evicted reader has yet to stop  *)
 (* its stream or some reader has data it has not looked at. Streams in     *)
 (* `Plain` are read with `read()` instead, returning credit as they read,  *)
@@ -80,9 +80,9 @@ Allowance(slot) == Min(Cap \div ((slot + 1) * (slot + 2)), SW)
 Order == [i \in Streams |-> N + 1 - i]
 
 VARIABLES
-    \* moq-quic, one record per receive stream (`Recv` and its `Leased`)
+    \* kuic, one record per receive stream (`Recv` and its `Leased`)
     q,
-    \* moq-quic, the connection: credit returned to the peer, what had returned when the window
+    \* kuic, the connection: credit returned to the peer, what had returned when the window
     \* shrank (or None), and `stuck_waiting`
     credited,
     shrink,
@@ -104,7 +104,7 @@ VARIABLES
 vars == <<q, credited, shrink, stuckWaiting, pc, woken, charge, slot, wr, rd, held, refused>>
 
 (***************************************************************************)
-(* A receive stream in moq-quic.                                           *)
+(* A receive stream in kuic.                                           *)
 (*   arr:    units arrived (the stream's `end`)                            *)
 (*   filled: units moved into the lease (`assembler.bytes_read`)           *)
 (*   taken:  units the reader took and handed the lease back over          *)

@@ -281,8 +281,7 @@ async fn connect(url: url::Url, bind: &str) -> moq_tokio::Connection {
 		client_at(bind)
 			.with_subscriber(moq_tokio::origin::spawn())
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("connect timeout")

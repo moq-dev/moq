@@ -248,7 +248,7 @@ async fn read_exact(recv: &mut RecvStream, want: usize) -> Result<Bytes, Error> 
 }
 
 /// What `send` answers about the bytes below `offset`, without waiting.
-fn acked(send: &SendStream, offset: &moq_quic::send::Offset) -> Poll<Result<(), Error>> {
+fn acked(send: &SendStream, offset: &kuic::send::Offset) -> Poll<Result<(), Error>> {
 	send.poll_acked(&kio::Waiter::noop(), offset)
 }
 
@@ -456,17 +456,17 @@ async fn partial_messages_evict_the_lowest_priority_stream() {
 #[tokio::test(start_paused = true)]
 async fn set_limits_widens_and_refuses_a_rate_cap() {
 	let (_client, server) = pair(config(Version::QMux02), config(Version::QMux02)).await;
-	let mut limits = moq_quic::Limits::default();
+	let mut limits = kuic::Limits::default();
 	limits.receive_window = std::num::NonZeroU64::new(16 << 20);
-	limits.receive_rate = Some(moq_quic::Rate::Unlimited);
-	limits.send_rate = Some(moq_quic::Rate::Unlimited);
+	limits.receive_rate = Some(kuic::Rate::Unlimited);
+	limits.send_rate = Some(kuic::Rate::Unlimited);
 	server.set_limits(limits).expect("unlimited rates");
 	assert_eq!(
 		poll::Session::receive_window(&server).unwrap().connection,
 		std::num::NonZeroU64::new(16 << 20)
 	);
 
-	limits.send_rate = Some(moq_quic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
+	limits.send_rate = Some(kuic::Rate::BytesPerSecond(std::num::NonZeroU64::new(1000).unwrap()));
 	assert!(matches!(server.set_limits(limits), Err(Error::InvalidConfig(_))));
 	limits.send_rate = None;
 	limits.receive_window = std::num::NonZeroU64::new(1024);

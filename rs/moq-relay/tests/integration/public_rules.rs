@@ -7,6 +7,7 @@
 //! dialed path, `anon` at `/anon` meant `anon/anon`, and at `/rooms/123` it let an
 //! anonymous client into `rooms/123/anon`.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_relay::{auth, cluster, web};
@@ -68,18 +69,17 @@ async fn publish(url: url::Url, name: &str) -> Box<dyn std::any::Any> {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	let session = kio::clock::timeout(
 		TIMEOUT,
 		client()
 			.with_publisher(origin.consume())
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("publisher connect timeout")
@@ -95,11 +95,7 @@ async fn first_broadcast(url: url::Url) -> String {
 	let mut announcements = consumer.routes();
 	let _session = kio::clock::timeout(
 		TIMEOUT,
-		client()
-			.with_subscriber(origin)
-			.with_reconnect(false)
-			.connect(url)
-			.established(),
+		client().with_subscriber(origin).with_reconnect(false).connect(url),
 	)
 	.await
 	.expect("subscriber connect timeout")
@@ -149,8 +145,7 @@ async fn assert_refused(url: url::Url) {
 		client()
 			.with_subscriber(origin)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("connect timeout");

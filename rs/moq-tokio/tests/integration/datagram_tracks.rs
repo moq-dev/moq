@@ -5,6 +5,7 @@
 //! track, and a stream track sharing the timed one's name, which must stay independent of
 //! it. The JavaScript end is `test/datagram-tracks/client.ts`, which holds the same
 //! expectations; it needs Bun, so the interop workflow runs this.
+use moq_net::frame::Frame;
 use std::{process::Stdio, time::Duration};
 
 use bytes::Bytes;
@@ -104,7 +105,6 @@ async fn run(relay: bool, js_publishes: bool) {
 					.with_subscriber(local.clone())
 					.with_reconnect(false)
 					.connect(url.clone())
-					.established()
 					.await
 					.unwrap(),
 			);
@@ -204,7 +204,6 @@ async fn run(relay: bool, js_publishes: bool) {
 					.with_publisher(&local)
 					.with_reconnect(false)
 					.connect(url.clone())
-					.established()
 					.await
 					.unwrap(),
 			);
@@ -232,7 +231,7 @@ async fn run(relay: bool, js_publishes: bool) {
 				.unwrap();
 		}
 		track
-			.write_frame(Timestamp::from_millis(FRAME.0).unwrap(), FRAME.1)
+			.write_frame(Frame::new(Timestamp::from_millis(FRAME.0).unwrap(), FRAME.1))
 			.unwrap();
 
 		expect_line(&mut lines, "received").await;

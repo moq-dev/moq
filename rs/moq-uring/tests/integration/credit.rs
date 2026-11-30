@@ -252,12 +252,12 @@ fn chunked_writes_stop_at_the_window() {
 			let mut send = dialed.open_uni(Default::default()).await.expect("open_uni");
 
 			// The bytes past the window stay in the caller's buffer, untaken,
-			// and moq-quic keeps the ones it took by reference, not as a copy.
+			// and kuic keeps the ones it took by reference, not as a copy.
 			let mut buf = Bytes::copy_from_slice(&payload);
 			assert!(buf.is_unique());
 			assert!(matches!(now(send.write(&mut buf)), Poll::Ready(Ok(STREAM_WINDOW))));
 			assert_eq!(buf, payload.slice(STREAM_WINDOW..));
-			assert!(!buf.is_unique(), "moq-quic copied the chunk");
+			assert!(!buf.is_unique(), "kuic copied the chunk");
 			assert!(now(send.write(&mut buf)).is_pending());
 			assert_eq!(buf, payload.slice(STREAM_WINDOW..));
 
@@ -270,7 +270,7 @@ fn chunked_writes_stop_at_the_window() {
 				.await
 				.expect("accept_uni");
 
-			// Straight out of moq-quic, capped at `max`.
+			// Straight out of kuic, capped at `max`.
 			let first = within(&handle, "stream data", recv.read_chunk(1000))
 				.await
 				.expect("read")

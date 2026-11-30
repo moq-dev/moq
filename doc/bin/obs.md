@@ -124,7 +124,7 @@ that follows the estimate, as above, stops; one that cannot retune while live,
 or uses CQP or CRF, keeps sending. A stopped encoder keeps encoding, since OBS
 cannot pause one encoder of a live output, and resumes at that encoder's next
 keyframe once the estimate recovers. This needs the session to probe for
-bandwidth, which takes moq-quic with BBR3.
+bandwidth, which takes kuic with BBR3.
 
 ## Set up from a web page
 

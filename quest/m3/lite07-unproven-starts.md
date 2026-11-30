@@ -36,9 +36,9 @@ with the other lite-07 subscriber fixes, not under
    Caused by [moq-dev/moq#9686](https://github.com/moq-dev/moq/pull/9686) (found by reviewer)
 2. **Receive eviction discards `GROUP_END` after the FIN is acknowledged.** A
    complete group stream that parks before `TRACK_INFO` can be evicted under
-   receive-credit pressure (`rs/moq-quic/src/connection/streams/lease.rs:814-821`)
+   receive-credit pressure (`rs/kuic/src/connection/streams/lease.rs:814-821`)
    with its `GROUP_END` unread, and `stop` sends no `STOP_SENDING` when the
-   final size is known with no gaps (`rs/moq-quic/src/connection/streams/recv.rs:51`),
+   final size is known with no gaps (`rs/kuic/src/connection/streams/recv.rs:51`),
    so `try_drain_end` (`rs/moq-net/src/lite/subscriber.rs:1738`) has nothing to
    read and the proven tail, which has no grace, waits forever in
    `poll_finishing` (`subscriber.rs:16081`). Fix: when an evicted stream had

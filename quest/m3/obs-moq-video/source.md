@@ -20,12 +20,9 @@ The current FFmpeg path stamps each decoded picture with its own presentation
 timestamp, not the input packet's, and drains delayed pictures at clean media
 EOF; a reordered H.264 scenario in `cpp/obs/test/moq-source-test.cpp` covers
 both. The replacement keeps that behavior, covered with reordered video.
-That scenario's "media breaks preserve decoder tail and subscription ownership" test
-flake is tracked separately in
-[obs-decoder-tail-sync](/quest/m0/test-flakes-5/obs-decoder-tail-sync.md)
-(decided 2026-11-29, maintainer, on
-[moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)); keep deterministic
-synchronization on held frames in the replacement test too.
+Keep that scenario's "media breaks preserve decoder tail and subscription ownership"
+test deterministic on held frames (no polling publisher racing the decode thread) in the
+replacement test too.
 
 ## Hosts
 
@@ -33,5 +30,4 @@ synchronization on held frames in the replacement test too.
 
 ## Related
 
-- [Synchronize OBS reordered-tail test on held frames](/quest/m0/test-flakes-5/obs-decoder-tail-sync.md) - fixes the existing reordered-tail test flake independently of this rewrite
 - [VP8/VP9 in OBS](/quest/m3/obs-moq-video/vpx-obs.md) - restores deferred codec coverage once this lands

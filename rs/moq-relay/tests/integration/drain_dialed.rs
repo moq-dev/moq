@@ -8,6 +8,7 @@
 //! for it, while L, which sent the GOAWAY, sends none. A reader at A reads L's
 //! broadcast, so a link stays up while it reads, and L exits once it stops.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::origin::{Cost, RouteKind};
@@ -214,7 +215,10 @@ impl Mesh {
 		let sequence = self.track.largest().map_or(0, |largest| largest.group + 1);
 		let group = self
 			.track
-			.append_group(moq_net::Timestamp::from_millis(sequence).unwrap(), b"l".as_ref())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(sequence).unwrap(),
+				b"l".as_ref(),
+			))
 			.unwrap();
 		group.finish().unwrap();
 		loop {
@@ -317,7 +321,7 @@ async fn a_dialed_link_still_read_at_the_deadline_is_forced() {
 }
 
 /// A publisher's session to the relay at `port`, publishing the broadcast `name`.
-fn publisher(port: u16, name: &str) -> (moq_tokio::Connection, moq_net::origin::Route) {
+async fn publisher(port: u16, name: &str) -> (moq_tokio::Connection, moq_net::origin::Route) {
 	let mut config = moq_tokio::connect::Config::default();
 	config.bind = Some("127.0.0.1:0".parse().unwrap());
 	config.tls.insecure = Some(true);
@@ -334,6 +338,10 @@ fn publisher(port: u16, name: &str) -> (moq_tokio::Connection, moq_net::origin::
 		// whose replacement relay has yet to come up.
 		.with_restart(moq_tokio::Restart::Handoff)
 		.connect(url);
+	let connection = kio::clock::timeout(TIMEOUT, connection)
+		.await
+		.expect("publisher connect timed out")
+		.expect("publisher connect failed");
 	(connection, broadcast)
 }
 
@@ -346,7 +354,7 @@ async fn a_dialed_link_announces_until_the_relays_publishers_leave() {
 	let Mesh { a, c, l, reader, .. } = Mesh::start(DRAIN).await;
 	drop(reader);
 
-	let (publisher, _broadcast) = publisher(l.port, "p");
+	let (publisher, _broadcast) = publisher(l.port, "p").await;
 	a.learns("p").await;
 	let mut routes = a.origin.consume().routes();
 

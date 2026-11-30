@@ -288,6 +288,6 @@ is true for a new target and false to hold the last one. Apply the target's `bit
 to your encoder and `enabled` through `moq_publish_media_set_enabled`.
 The shared controller drops immediately, ramps raises, ignores small changes,
 and holds without an estimate. A rung disables only with a probing session,
-which on native transports requires moq-quic with BBR3, so bandwidth can recover.
+which on native transports requires kuic with BBR3, so bandwidth can recover.
 Close controls with `moq_rate_control_close` and reservations with
 `moq_reservation_close`; neither owns or closes the media track.
