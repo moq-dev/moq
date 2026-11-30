@@ -1437,6 +1437,9 @@ impl Connection {
 
 			match action {
 				Action::Dial(attempt) => {
+					// A new dial means no fallback session serves: one that timed out unanswered
+					// moves the walk to the next address without a retry.
+					left_fallback(&mut probe, &mut fallback);
 					let url = attempt.target().url().clone();
 					let client = client.clone();
 					dial = Some((url, Box::pin(async move { client.dial(attempt).await })));
@@ -3465,21 +3468,9 @@ mod tests {
 			move |probe: bool| {
 				let (origin, accepted) = (origin.clone(), accepted.clone());
 				async move {
-					let versions = moq_net::Versions::from(fallback_version());
-					let config = || {
-						let mut config = qmux::Config::new(qmux::Version::QMux01);
-						config.protocol =
-							qmux::Protocol::Negotiate(versions.alpns().iter().map(|alpn| alpn.to_string()).collect());
-						config
-					};
-					let (client, server) = tokio::io::duplex(64 * 1024);
-					let (client, server) = tokio::try_join!(
-						qmux::Session::connect(qmux::transport::Stream::new(client), config()),
-						qmux::Session::accept(qmux::transport::Stream::new(server), config())
-					)
-					.unwrap();
-					let (client, server) = (crate::spawn_qmux(client), crate::spawn_qmux(server));
+					let (client, server) = qmux_pair().await;
 					tokio::spawn(async move {
+						let versions = moq_net::Versions::from(fallback_version());
 						let server_config = moq_net::Server::new().with_versions(versions).with_publisher(&origin);
 						if let Ok((session, driver)) = server_config.accept(moq_net::time::Instant::now(), server).await
 						{
@@ -3522,6 +3513,23 @@ mod tests {
 			})
 		}));
 		client
+	}
+
+	/// A connected in-memory qmux client and server, negotiating [`fallback_version`].
+	async fn qmux_pair() -> (qmux::Session, qmux::Session) {
+		let versions = moq_net::Versions::from(fallback_version());
+		let config = || {
+			let mut config = qmux::Config::new(qmux::Version::QMux01);
+			config.protocol = qmux::Protocol::Negotiate(versions.alpns().iter().map(|alpn| alpn.to_string()).collect());
+			config
+		};
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		let (client, server) = tokio::try_join!(
+			qmux::Session::connect(qmux::transport::Stream::new(client), config()),
+			qmux::Session::accept(qmux::transport::Stream::new(server), config())
+		)
+		.unwrap();
+		(crate::spawn_qmux(client), crate::spawn_qmux(server))
 	}
 
 	/// The MoQ handshake a test dial runs over `transport`.
@@ -3645,6 +3653,66 @@ mod tests {
 			.unwrap()
 			.unwrap();
 		assert!(!crate::websocket::won(&url), "the redial would skip QUIC's head start");
+	}
+
+	/// A WebSocket win that stalls before the peer answers its credential is no win: once the
+	/// connect deadline fails it, the walk's next address, on the same host and port, gives
+	/// QUIC its head start again.
+	#[tokio::test(start_paused = true)]
+	async fn a_stalled_websocket_session_restores_the_quic_head_start_for_the_next_address() {
+		const WAIT: Duration = Duration::from_secs(60);
+		let stalled = url("https://fallback-stalls.test/a");
+		let next = url("https://fallback-stalls.test/b");
+		// Whether each dial, in order, would skip QUIC's head start.
+		let (skips, mut skipped) = tokio::sync::mpsc::unbounded_channel();
+
+		let config = crate::connect::Config {
+			version: vec![fallback_version()],
+			..Default::default()
+		};
+		let mut client = config.init(Default::default()).unwrap();
+		let stall = stalled.clone();
+		client.dialer = Some(std::sync::Arc::new(
+			move |addr: crate::connect::Addr, moq: moq_net::Client| {
+				let skips = skips.clone();
+				let withhold = addr.url() == &stall;
+				Box::pin(async move {
+					skips.send(crate::websocket::won(addr.url())).unwrap();
+					let (client, server) = qmux_pair().await;
+					tokio::spawn(async move {
+						let versions = moq_net::Versions::from(fallback_version());
+						let mut handshake = moq_net::Server::new()
+							.with_versions(versions)
+							.handshake(moq_net::time::Instant::now(), server)
+							.await
+							.unwrap();
+						// Taking the requests and never answering them withholds the AUTH_OK.
+						let _requests = withhold.then(|| handshake.requests());
+						let (_session, driver) = handshake.ok().await.unwrap();
+						moq_net::time::run(driver).await
+					});
+					let session = connect_session(&moq, client).await?;
+					crate::websocket::remember(addr.url());
+					Ok(crate::client::Dialed {
+						session,
+						transport: crate::Transport::WebSocket,
+					})
+				})
+			},
+		));
+
+		let addrs = crate::connect::Addrs::new(stalled).or(next);
+		let connection = kio::clock::timeout(WAIT, client.connect(addrs))
+			.await
+			.expect("never connected to the next address")
+			.unwrap();
+		assert_eq!(connection.transport(), Some(crate::Transport::WebSocket));
+		assert_eq!(skipped.recv().await, Some(false));
+		assert_eq!(
+			skipped.recv().await,
+			Some(false),
+			"the next address skipped QUIC's head start"
+		);
 	}
 
 	/// A configured token is held before its dial starts the session, so a broadcast
