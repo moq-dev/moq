@@ -9,7 +9,7 @@ that need not block the cut live in m3, including the ci epic.
 
 ## Plan
 
-Decided 2026-11-29 (maintainer, /quest-run): ✅ [go-module-proxy](/quest/m3/go-module-proxy.md) and [gst-finish-late-tail](/quest/m3/gst-finish-late-tail.md) moved to `m3`, since neither blocks the cut: archiving the Go mirror waits on the next `moq-ffi` release, and the gst tail waits on its next failure.
+Decided 2026-11-29 (maintainer, /quest-run): ✅ [go-module-proxy](/quest/m3/go-module-proxy.md) and [gst-finish-late-tail](/quest/m3/gst-finish-late-tail.md) moved to `m3`, since neither blocks the cut: archiving the Go mirror waits on the next `moq-ffi` release, and the gst tail waits on its next failure. If `finish * -> gst` turns Interop red again before the cut, the gst quest moves back to m0's open `test-flakes-N` epic, since green Interop is a cut blocker.
 
 Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ Kotlin moves off Maven Central to a self-hosted repository at `maven.moq.dev` on Backblaze B2, published per tag (`kt-maven-b2`, replacing `kt-ffi-maven-0428` and its Sonatype request) (rejected: asking Sonatype for higher limits; Cloudflare R2; keeping a monthly Central mirror).
 
