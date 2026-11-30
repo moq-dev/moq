@@ -38,4 +38,3 @@ Public API: none. Wire: none (`lite-07` already specifies that relays forward an
 
 - [Consolidate moq-net track and resume state machines](/quest/m3/resume-track-consolidation.md) - broader `resume::Reader` consolidation after `0.22.0`
 - [Fix moq-net resume reader audit bugs (lock-held retry, unjudged time start, held recovery, expired copy)](/quest/m3/resume-reader-audit-fixes.md) - other non-breaking `resume` fixes
-- [Enforce proven lite-07 accounting, unified non-07 wait timer, and sound idle and live-join completion](/quest/m2/moq-net-proven-tail-and-idle.md) - sibling `moq-net` root-cause quest
