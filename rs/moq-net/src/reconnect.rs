@@ -707,24 +707,6 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 						self.failure = None;
 						return Action::Established(Box::new(live.session.clone()));
 					}
-					// A peer that answers the credential and has not yet spends the dial's deadline,
-					// so a handshake that stalls before the peer's SETUP fails like any other. A
-					// silent session is established by uptime instead.
-					let deadline = live
-						.deadline
-						.as_ref()
-						.filter(|_| !live.established && healthy.is_none());
-					if let Some((at, failure)) = deadline
-						&& now >= *at
-					{
-						let failure = failure.clone();
-						let index = live.index;
-						live.session.abort(Error::Timeout);
-						self.phase = Phase::Start;
-						self.attempt_failed(now, index, failure.into(), Verdict::Retry);
-						continue;
-					}
-					let deadline = deadline.map(|(at, _)| *at);
 					let mut ended = None;
 					// Checked before the close: a GOAWAY means the session is still up, and
 					// migrating from it is not the same as reconnecting after it died.
@@ -766,6 +748,28 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 					if !self.queue.is_empty() {
 						continue;
 					}
+					// A peer that answers the credential and has not yet spends the dial's deadline,
+					// so a handshake that stalls before the peer's SETUP fails like any other. Checked
+					// after the GOAWAY and the close, which settle the session first. A silent session
+					// is established by uptime instead.
+					let deadline = live
+						.deadline
+						.as_ref()
+						.filter(|_| !live.established && healthy.is_none());
+					if let Some((at, failure)) = deadline
+						&& now >= *at
+					{
+						let failure = failure.clone();
+						let index = live.index;
+						// Released now rather than when the driver runs the abort, so the next
+						// address's session can attach to the same auth handle.
+						live.session.link().close(Error::Timeout);
+						live.session.abort(Error::Timeout);
+						self.phase = Phase::Start;
+						self.attempt_failed(now, index, failure.into(), Verdict::Retry);
+						continue;
+					}
+					let deadline = deadline.map(|(at, _)| *at);
 					// An unestablished session is established by uptime or times out at the latest.
 					let handover = match live.established {
 						true => handover,

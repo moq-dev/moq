@@ -983,6 +983,13 @@ impl Connecting {
 		self.connection.abort(err);
 	}
 
+	/// Stop the loop for every clone, closing an established session as
+	/// [`Connection::close`] does. A dial still running just stops; one that establishes in
+	/// the meantime is drained rather than cut off, since both are decided under one lock.
+	pub async fn close(&self) -> crate::Result<()> {
+		self.connection.clone().close().await
+	}
+
 	/// Observe the first dial's progress, and the connection's after it.
 	pub fn monitor(&self) -> Monitor {
 		self.connection.monitor()
@@ -1469,6 +1476,8 @@ impl Connection {
 					shared.offline(failure.as_ref());
 				}
 				Action::Retrying(err) => {
+					// Nothing serves: a session the fallback carried timed out unanswered.
+					left_fallback(&mut probe, &mut fallback);
 					shared.retrying(&err);
 					// A failed walk of a QUIC peer: retry one transient failure on the same
 					// socket, then try another flow before the next walk. Only a retry window

@@ -497,15 +497,17 @@ LiveEnds ==
     /\ UNCHANGED <<used, dial, dialTo, misdials>>
 
 \* A live session whose peer answers the credential and has not by the dial's
-\* deadline: `poll` checks it after the acceptance and before the GOAWAY and the
-\* close, aborts the session, and fails the attempt as `Abandon` does. A silent
-\* one is established by uptime instead.
+\* deadline: `poll` checks it after the acceptance, the GOAWAY, and the close,
+\* aborts the session, and fails the attempt as `Abandon` does. A silent one is
+\* established by uptime instead.
 Unanswered == phase = "live" /\ ~sess[live].served /\ ~sess[live].silent
 LiveTimesOut ==
     /\ queue = <<>>
     /\ ~PredDue
     /\ Unanswered
     /\ ~EstablishDue
+    /\ ~Goaway(live)
+    /\ sess[live].open
     /\ timer["dial"]
     /\ sess' = Abort(sess, live)
     /\ live' = None

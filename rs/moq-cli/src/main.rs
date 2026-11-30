@@ -697,18 +697,12 @@ async fn detach(
 	client: Option<moq_tokio::Client>,
 	cluster: &moq_relay::cluster::Cluster,
 ) {
-	if let Some(connecting) = connection {
-		match connecting.poll_established(&kio::Waiter::noop()) {
-			std::task::Poll::Ready(Ok(connection)) => {
-				if let Err(err) = connection.close().await {
-					tracing::warn!(%err, "closed before delivering everything");
-				}
-			}
-			// A first dial still running has nothing to deliver; stop it for every clone, so
-			// it never establishes a session the endpoint's close then cuts off.
-			std::task::Poll::Pending => connecting.abort(moq_net::Error::Cancel),
-			std::task::Poll::Ready(Err(_)) => {}
-		}
+	// Stops a first dial still running, for every clone, so the endpoint's close never cuts
+	// off a session it establishes.
+	if let Some(connecting) = connection
+		&& let Err(err) = connecting.close().await
+	{
+		tracing::warn!(%err, "closed before delivering everything");
 	}
 	if let Some(client) = client {
 		client.close().await;
