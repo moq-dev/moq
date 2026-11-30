@@ -170,10 +170,10 @@ has the numbers behind each rule. This section is interim: the rule
 supersedes it when it lands, and whichever of the two PRs lands second
 replaces this section with a pointer to `rs/kuic/AGENTS.md`.
 
-- **Instructions.** `sh/rs/instructions.sh compare <merge-base>` from a
-  build `mbx` did not touch, over every counted row of kuic's `receive`,
-  `streams`, `sent_packets`, and `endpoint` targets, the
-  [warmed rows](/quest/m3/quic-multipath/counted-rows.md) included. No row
+- **Instructions.** `sh/rs/instructions.sh compare <merge-base>` bypasses
+  `mbx` for both builds. Count every row registered with the counter in kuic's
+  `receive`, `streams`, `sent_packets`, and `endpoint` targets, including
+  the warmed rows, the handshake, and `connection_blocked`. No row
   is more than 1% over for a connection that did not negotiate multipath.
   A row a PR adds has no count at its merge-base. Where the merge-base
   can run the workload, as it can a one-path connection on real TLS, count
@@ -221,8 +221,7 @@ replaces this section with a pointer to `rs/kuic/AGENTS.md`.
   also measures a handshake and a packet seal and open with real TLS, since
   kuic's benches run on `fuzz::Plaintext`.
 
-The children run in order:
-[the counted rows](/quest/m3/quic-multipath/counted-rows.md),
+The remaining children run in order:
 [the route seam](/quest/m3/quic-multipath/routes.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then

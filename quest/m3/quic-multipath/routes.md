@@ -125,9 +125,8 @@ What to build:
   know (bodies apply as before; a new public method also needs its
   forward), and the four rules above.
 
-The rows the bound names and a count `mbx` cannot change come first, in
-[their own quest](/quest/m3/quic-multipath/counted-rows.md), so this PR
-finds them at its merge-base.
+The warmed receive and send rows, the handshake row, and the instruction
+runner's `mbx` bypass are part of this PR's merge-base.
 
 Acceptance is [the epic's baseline](/quest/m3/quic-multipath/README.md)
 against this PR's merge-base, plus the kuic suite passing unchanged. One
@@ -155,10 +154,6 @@ Public API: none. Wire: none.
 ## Hosts
 
 - linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
-
-## Required
-
-- [kuic's receive, send, and handshake paths are counted in steady state](/quest/m3/quic-multipath/counted-rows.md) - the rows this is measured on, already on `main`, from a build `mbx` cannot change
 
 ## Related
 
