@@ -79,20 +79,21 @@ class Builds(unittest.TestCase):
                     # A package pattern selects whatever the base has, and its bench targets.
                     args = ["-p", "moq-rel*", "--bench", "catalog"]
                 elif base == "new-package":
-                    # A package the base lacks: naming it would fail the base's whole build.
+                    # A package the base lacks: naming it, or one of its features, would fail the base's whole build.
                     added = repo / "rs/moq-e2ee"
                     (added / "src").mkdir(parents=True)
                     (added / "benches").mkdir()
                     (added / "src/lib.rs").touch()
                     (added / "Cargo.toml").write_text(
                         '[package]\nname="moq-e2ee"\nversion="0.0.0"\nedition="2024"\n'
-                        '[[bench]]\nname="protect"\nharness=false\n'
+                        '[features]\nextra=[]\n[[bench]]\nname="protect"\nharness=false\n'
                     )
                     (added / "benches/protect.rs").write_text('fn main() { println!("current protect ran"); }\n')
                     members = '["rs/moq-relay", "rs/moq-e2ee"]'
                     (repo / "Cargo.toml").write_text(f'[workspace]\nmembers={members}\nresolver="3"\n')
                     run("cargo", "generate-lockfile")
-                    args = ["-p", "moq-relay", "-p", "moq-e2ee", "--bench", "catalog", "--bench", "protect"]
+                    args = ["-p", "moq-relay", "-p", "moq-e2ee", "--features", "moq-e2ee/extra"]
+                    args += ["--bench", "catalog", "--bench", "protect"]
                 if base == "log-failure":
                     tools = repo / ".tmp/tools"
                     tools.mkdir(parents=True)

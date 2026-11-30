@@ -430,7 +430,7 @@ criterion_build() {
 # selected target is new.
 criterion_build_base() {
     local out=$1 metadata package pattern names name index selected=0 asked=0 count=${#CRITERION_CARGO_ARGS[@]}
-    local args=() present=() packages=()
+    local args=() present=() packages=() features=() requested=() feature
     : >"$out"
     metadata=$(cd "$WORKTREE" && cargo metadata --locked --format-version 1 --no-deps) || return 1
     mapfile -t present < <(jq -r '.packages[].name' <<<"$metadata") || return 1
@@ -473,6 +473,23 @@ criterion_build_base() {
             # A glob selects whatever the base has.
             if [[ $name == *[*?[]* ]] || grep -qxF -- "$name" <<<"$names"; then
                 args+=(--bench "$name")
+            fi
+        elif [[ $name == --features ]] && ((index + 1 < count)); then
+            index=$((index + 1))
+            # A `package/feature` of a package the base lacks is rejected by cargo, which would
+            # leave every target of the build unpaired, not just that package's new ones.
+            features=()
+            IFS=, read -ra requested <<<"${CRITERION_CARGO_ARGS[index]}"
+            for feature in "${requested[@]}"; do
+                if [[ $feature != */* ]] || printf '%s\n' "${present[@]}" | grep -qxF -- "${feature%%/*}"; then
+                    features+=("$feature")
+                fi
+            done
+            if ((${#features[@]})); then
+                args+=(--features "$(
+                    IFS=,
+                    printf '%s' "${features[*]}"
+                )")
             fi
         else
             args+=("$name")
