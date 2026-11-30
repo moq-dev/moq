@@ -80,14 +80,37 @@ const utf8 = new TextEncoder();
  * Build a path by joining components with "/", where an empty component is the root.
  *
  * Throws when a component has a leading, trailing, or doubled `/`, a `\` before anything
- * but `\` or `/`, or a lone surrogate.
+ * but `\` or `/`, or a lone surrogate, or when the path is longer than {@link MAX_BYTES} or
+ * deeper than {@link MAX_PARTS}.
  */
 export function from(...paths: string[]): Valid {
 	for (const path of paths) {
-		const error = spelling(path);
+		const error = longer(path) ?? spelling(path);
 		if (error) throw new Error(error);
 	}
-	return paths.filter((path) => path !== "").join("/") as Valid;
+	return bounded(paths.filter((path) => path !== "").join("/"));
+}
+
+// Why `path` passes `MAX_BYTES`, or undefined when it fits.
+function longer(path: string): string | undefined {
+	// A UTF-16 unit is at most 3 UTF-8 bytes, so only a long path needs encoding to measure.
+	if (path.length > MAX_BYTES / 3 && utf8.encode(path).length > MAX_BYTES) {
+		return `path exceeds ${MAX_BYTES} bytes`;
+	}
+	return undefined;
+}
+
+// Why the resolved `path` breaks the bounds every path keeps, or undefined when it fits. A
+// `Relative`'s `..` steps can pass `MAX_PARTS` between two valid paths, so it is exempt.
+function bounds(path: string): string | undefined {
+	return longer(path) ?? (path !== "" && split(path).length > MAX_PARTS ? `path exceeds ${MAX_PARTS} parts` : undefined);
+}
+
+// `path`, already spelled validly, as a `Valid` once it fits the bounds.
+function bounded(path: string): Valid {
+	const error = bounds(path);
+	if (error) throw new Error(error);
+	return path as Valid;
 }
 
 // Why `path` is not the one spelling of a path, or undefined when it is.
@@ -171,11 +194,7 @@ export function check(path: Valid): string | undefined {
 	for (let i = path.indexOf("/"); i !== -1; i = path.indexOf("/", i + 1)) {
 		if (++count > MAX_PARTS) return `path exceeds ${MAX_PARTS} parts`;
 	}
-	// A UTF-16 unit is at most 3 UTF-8 bytes, so only a long path needs encoding to measure.
-	if (path.length > MAX_BYTES / 3 && utf8.encode(path).length > MAX_BYTES) {
-		return `path exceeds ${MAX_BYTES} bytes`;
-	}
-	return undefined;
+	return longer(path);
 }
 
 /**
@@ -250,7 +269,8 @@ export function stripPrefix(prefix: Valid, path: Valid): Valid | null {
 }
 
 /**
- * Join two path components together.
+ * Join two path components together, throwing when the result is longer than {@link MAX_BYTES}
+ * or deeper than {@link MAX_PARTS}.
  *
  * @example
  * ```typescript
@@ -260,14 +280,18 @@ export function stripPrefix(prefix: Valid, path: Valid): Valid | null {
  * ```
  */
 export function join(path: Valid, other: Valid): Valid {
-	if (path === "") {
-		return other;
-	} else if (other === "") {
-		return path;
-	} else {
-		// Neither side has a boundary slash, so exactly one joins them
-		return `${path}/${other}` as Valid;
-	}
+	if (path === "") return other;
+	if (other === "") return path;
+	// Neither side has a boundary slash, so exactly one joins them.
+	return bounded(`${path}/${other}`);
+}
+
+/** Like {@link join}, but `undefined` when the result is too long or too deep rather than a throw. */
+export function tryJoin(path: Valid, other: Valid): Valid | undefined {
+	if (path === "") return other;
+	if (other === "") return path;
+	const joined = `${path}/${other}`;
+	return bounds(joined) === undefined ? (joined as Valid) : undefined;
 }
 
 /** The empty path, which is a prefix of every path. */
@@ -287,7 +311,11 @@ export function empty(): Valid {
  * preserving the distinction between `""` and `"."`.
  */
 export function normalizeRelative(rel: string): Relative {
-	const raw = parts(from(rel));
+	// Unbounded: `..` steps between two valid paths can pass the limits, and only the path a
+	// reference resolves to is held to them.
+	const error = spelling(rel);
+	if (error) throw new Error(error);
+	const raw = split(rel);
 	if (!raw.includes(".")) return rel as Relative;
 
 	// Dropping whole segments leaves a valid path.
@@ -302,6 +330,8 @@ export function normalizeRelative(rel: string): Relative {
  * resolution. `..` segments then pop another segment; other segments are appended.
  * `.` segments are no-ops. Excess `..` once the base is empty is also a no-op
  * (subsequent named segments still append). An empty `rel` returns the base unchanged.
+ *
+ * Throws when the result is longer than {@link MAX_BYTES} or deeper than {@link MAX_PARTS}.
  *
  * Mirrors the Rust `Path::resolve`, used by hang catalogs to express
  * cross-broadcast track references (a rendition's `broadcast` field).
@@ -330,8 +360,8 @@ export function resolve(base: Valid, rel: Relative): Valid {
 		}
 	}
 
-	// Whole segments of valid paths rejoin into a valid path.
-	return segments.join("/") as Valid;
+	// Whole segments of valid paths rejoin into a validly spelled path, unless it is too long or deep.
+	return bounded(segments.join("/"));
 }
 
 /**
@@ -359,7 +389,8 @@ export function tryResolve(base: Valid, rel: Relative): Valid | undefined {
 		}
 	}
 
-	return segments.join("/") as Valid;
+	const resolved = segments.join("/");
+	return bounds(resolved) === undefined ? (resolved as Valid) : undefined;
 }
 
 /**

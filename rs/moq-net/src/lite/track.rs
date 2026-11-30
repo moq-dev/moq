@@ -8,6 +8,12 @@ use crate::{
 use super::{Message, Version};
 use crate::track::Compression;
 
+// Whole milliseconds rounded up, as `@moq/net` authors them, so a nonzero age or interval never
+// reaches the wire as zero.
+fn ceil_millis(duration: Duration) -> u128 {
+	duration.as_nanos().div_ceil(1_000_000)
+}
+
 // Older JS readers use safe integer milliseconds; larger legacy ages mean no limit.
 const LEGACY_UNLIMITED: u64 = (1u64 << 53) - 1;
 
@@ -60,12 +66,6 @@ impl<'a> Message<'a> for Track<'a> {
 	}
 
 	fn encode_msg(&self, w: &mut Encoder<'_>, version: Version) -> Result<(), EncodeError> {
-		// Rounded up, as `@moq/net` authors them, so a nonzero age or interval never reaches the
-		// wire as zero.
-		fn ceil_millis(duration: Duration) -> u128 {
-			duration.as_nanos().div_ceil(1_000_000)
-		}
-
 		if !version.has_track_stream() {
 			return Err(EncodeError::Version);
 		}

@@ -3800,9 +3800,9 @@ test("a `*` is refused everywhere a path is named", async () => {
 			expect(wireOf(origin).accepts(path)).toBe(false);
 			expect(() => origin.consume().follow(path)).toThrow("`*`");
 		}
-		// Nor is a listing registered for a prefix past the wire limits, which no session could ask about.
-		const long = Path.from("a".repeat(Path.MAX_BYTES + 1));
-		expect(() => origin.consume().announced(long)).toThrow("bytes");
+		// Nor is a listing registered for a prefix past the wire limits, which no session could ask
+		// about: no such path can be built.
+		expect(() => Path.from("a".repeat(Path.MAX_BYTES + 1))).toThrow("bytes");
 		const rooted = origin.scope(Path.from("a".repeat(Path.MAX_BYTES - 1)), new Path.Prefixes([Path.Prefix.all()]));
 		expect(() => rooted.consume().announced(Path.from("b"))).toThrow("bytes");
 		// A grant the root pushes past them is left out of the listing's watch rather than asked about.

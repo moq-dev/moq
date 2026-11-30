@@ -803,8 +803,9 @@ describe("cross-broadcast renditions", () => {
 		}
 	});
 
-	it("keeps playable renditions beside a reference no session can watch", async () => {
-		// A sibling past the wire's byte limit can never be announced, so its watch is refused.
+	it("refuses a catalog naming a reference that resolves past the path limits", async () => {
+		// A sibling past the wire's byte limit can never be named, so the catalog is refused as
+		// Rust's `try_resolve` refuses it.
 		const owner = new Origin.Producer();
 		const source = new Broadcast({
 			origin: owner,
@@ -823,7 +824,7 @@ describe("cross-broadcast renditions", () => {
 
 		try {
 			await settle();
-			expect(videoRenditions(source)).toEqual(["local"]);
+			expect(videoRenditions(source)).toEqual([]);
 		} finally {
 			source.close();
 			owner.close();
