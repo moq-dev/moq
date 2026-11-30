@@ -33,7 +33,3 @@ Agent decisions (2026-11-29, /quest-plan):
   `rs/kopus/LICENSE`.
 
 Public API: none; the crate name and API are unchanged. Wire: none.
-
-## Required
-
-- [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish kopus from
