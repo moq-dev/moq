@@ -1,9 +1,15 @@
 package dev.moq
 
+import dev.moq.audio.Codec as AudioCodec
 import dev.moq.audio.Consumer as AudioConsumer
+import dev.moq.audio.DecoderOutput as AudioDecoderOutput
+import dev.moq.audio.EncoderInput as AudioEncoderInput
+import dev.moq.audio.EncoderOutput as AudioEncoderOutput
+import dev.moq.audio.Frame as AudioFrame
 import dev.moq.audio.Producer as AudioProducer
 import dev.moq.audio.ProducerOptions as AudioProducerOptions
 import dev.moq.audio.ReadFrame as AudioReadFrame
+import dev.moq.audio.SampleFormat as AudioSampleFormat
 import dev.moq.json.SnapshotConfig
 import dev.moq.json.SnapshotConsumer
 import dev.moq.json.SnapshotProducer
@@ -21,11 +27,18 @@ import dev.moq.json.push
 import dev.moq.json.update
 import dev.moq.json.valuesAs
 import dev.moq.media.*
+import dev.moq.video.Codec as VideoCodec
 import dev.moq.video.Consumer as VideoConsumer
+import dev.moq.video.DecoderOutput as VideoDecoderOutput
+import dev.moq.video.EncoderInput as VideoEncoderInput
+import dev.moq.video.EncoderOutput as VideoEncoderOutput
+import dev.moq.video.Frame as VideoFrame
 import dev.moq.video.FrameRate as VideoFrameRate
+import dev.moq.video.PixelFormat as VideoPixelFormat
 import dev.moq.video.Producer as VideoProducer
 import dev.moq.video.ProducerOptions as VideoProducerOptions
 import dev.moq.video.ReadFrame as VideoReadFrame
+import dev.moq.video.softwareEncoder
 import java.net.DatagramSocket
 import java.net.InetAddress
 import kotlin.test.Test
@@ -82,7 +95,7 @@ class SmokeTest {
             val requests = broadcast.requests().datagrams()
             val consumer = broadcast.consume().datagrams("events")
             consumer.setPriority(12)
-            val request = requests.requested()
+            val request = assertNotNull(requests.requested())
             assertEquals("events", request.name())
             assertEquals(12.toByte(), request.priority())
             val producer = request.accept(null)
@@ -195,6 +208,26 @@ class SmokeTest {
         assertFailsWith<MoqException.Config> {
             Moq.connect("https://localhost:0/test", ClientConfig(versions = listOf("moq-lite-99")))
         }
+    }
+
+    /** Connecting never waits on the dial, and closing releases the session handle. */
+    @Test
+    fun `close releases the session without blocking`() = runTest {
+        val moq =
+            Moq.connect(
+                "https://localhost:0/test",
+                ClientConfig(tls = ClientTls(insecure = true), once = true),
+            )
+        moq.close()
+        assertFailsWith<IllegalStateException> { moq.session.state() }
+        moq.close()
+    }
+
+    @Test
+    fun `retry reports whether asking again can succeed`() {
+        assertEquals(Retry.SAME, MoqException.Busy().retry)
+        assertEquals(Retry.SAME, MoqException.Dropped().retry)
+        assertEquals(Retry.NEVER, MoqException.NotFound().retry)
     }
 
     /** A settings UI reads its defaults and menus from the library rather than repeating them. */
@@ -438,7 +471,7 @@ class SmokeTest {
                 val late = broadcast.consume().subscribeTrack("status", null)
                 track.close()
 
-                val request = requests.requestedTrack()
+                val request = assertNotNull(requests.requestedTrack())
                 assertEquals("status", request.name())
                 val next = request.accept(null)
                 next.writeFrame(
@@ -753,7 +786,7 @@ class SmokeTest {
                 val audio = AudioProducer(catalog, mic.copy(track = "mic"))
                 var late = broadcast.consume().subscribeTrack("mic", null)
                 audio.close()
-                var request = requests.requestedTrack()
+                var request = assertNotNull(requests.requestedTrack())
                 assertEquals("mic", request.name())
                 val served = AudioProducer.requested(catalog, request, mic)
                 repeat(3) { index ->
@@ -779,10 +812,10 @@ class SmokeTest {
                         output =
                             VideoEncoderOutput(codec = VideoCodec.h264(), kind = softwareEncoder),
                     )
-                val video = VideoProducer(catalog, camera.copy(track = "camera"))
+                val video = VideoProducer.open(catalog, camera.copy(track = "camera"))
                 late = broadcast.consume().subscribeTrack("camera", null)
                 video.close()
-                request = requests.requestedTrack()
+                request = assertNotNull(requests.requestedTrack())
                 assertEquals("camera", request.name())
                 val next = VideoProducer.requested(catalog, request, camera)
                 next.write(
@@ -810,7 +843,7 @@ class SmokeTest {
                 val late = StreamConsumer(broadcast.consume().subscribeTrack("events", null))
                 producer.close()
 
-                val request = requests.requestedTrack()
+                val request = assertNotNull(requests.requestedTrack())
                 assertEquals("events", request.name())
                 val next = StreamProducer(broadcast, request.accept(info))
                 next.append("\"served again\"", Timestamp(0uL, 1_000uL))
@@ -936,7 +969,7 @@ class SmokeTest {
     }
 
     @Test
-    fun `server listens, publishes, and streams requests`() = runTest {
+    fun `server listens and reports its certificate`() = runTest {
         Server.listen(
                 ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
             )
@@ -946,11 +979,6 @@ class SmokeTest {
                 val fingerprints = server.certFingerprints()
                 assertEquals(1, fingerprints.size)
                 assertEquals(64, fingerprints[0].length)
-
-                server.route("live", RouteOptions(hidden = true)).use { route ->
-                    route.announce()
-                    route.withdraw()
-                }
             }
     }
 
@@ -978,6 +1006,17 @@ class SmokeTest {
                 assertNull(withTimeoutOrNull(10.milliseconds) { server.requests().first() })
                 assertEquals(1, server.certFingerprints().size)
             }
+    }
+
+    @Test
+    fun `closing the server ends its requests flow`() = runTest {
+        val server =
+            Server.listen(
+                ServerConfig(bind = "127.0.0.1:0", tls = ServerTls(generate = listOf("localhost")))
+            )
+        server.close()
+        server.close()
+        assertEquals(emptyList(), server.requests().toList())
     }
 
     @Test
@@ -1391,15 +1430,18 @@ class SmokeTest {
     @Test
     fun `an announced identity pins request and follow`() = runTest {
         val version = listOf("moq-lite-06")
+        // Sessions are isolated by default, so serve the route through a shared publish origin.
+        val origin = OriginProducer(OriginConfig())
         Server.listen(
                 ServerConfig(
                     bind = "127.0.0.1:0",
                     versions = version,
                     tls = ServerTls(generate = listOf("localhost")),
+                    publish = origin,
                 )
             )
             .use { server ->
-                server.route("live", RouteOptions()).use {
+                origin.route("live", RouteOptions()).use {
                     // Not requests().first(): ending that collection cancels the server.
                     val accepted = async { server.server.accept()!!.accept() }
                     OriginProducer(OriginConfig()).use { viewer ->
@@ -1435,6 +1477,7 @@ class SmokeTest {
                     }
                 }
             }
+        origin.close()
     }
 
     /** The returned Session owns its pending dial even after Client cancellation. */
@@ -1544,7 +1587,7 @@ class SmokeTest {
             origin.route("video-decode-frame", RouteOptions(hidden = true)).use { route ->
                 route.broadcast().use { broadcast ->
                     val video =
-                        VideoProducer(
+                        VideoProducer.open(
                             CatalogProducer(broadcast),
                             VideoProducerOptions(
                                 input =

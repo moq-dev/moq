@@ -13,11 +13,38 @@ import (
 	"moq.dev/moq/media"
 )
 
-// Codec selects the audio codec; build one with moq.OpusAudioCodec or moq.AacAudioCodec.
+// Codec selects the audio codec; build one with OpusCodec or AacCodec.
 type Codec = *ffi.MoqAudioCodec
 
-// SampleFormat is a raw PCM sample layout.
+// OpusCodec selects Opus (RFC 6716).
+func OpusCodec() Codec { return ffi.MoqAudioCodecOpus() }
+
+// AacCodec selects AAC-LC through the platform's encoder; a host without one refuses it.
+// Leave FrameDuration at 0 for AAC's own frame.
+func AacCodec() Codec { return ffi.MoqAudioCodecAac() }
+
+// SampleFormat is a raw PCM sample layout, mirroring WebCodecs AudioData.format.
 type SampleFormat = ffi.MoqAudioSampleFormat
+
+// SampleFormat values.
+const (
+	// SampleFormatU8 is unsigned 8-bit interleaved PCM.
+	SampleFormatU8 = ffi.MoqAudioSampleFormatU8
+	// SampleFormatS16 is signed 16-bit interleaved PCM.
+	SampleFormatS16 = ffi.MoqAudioSampleFormatS16
+	// SampleFormatS32 is signed 32-bit interleaved PCM.
+	SampleFormatS32 = ffi.MoqAudioSampleFormatS32
+	// SampleFormatF32 is 32-bit float interleaved PCM.
+	SampleFormatF32 = ffi.MoqAudioSampleFormatF32
+	// SampleFormatU8Planar is unsigned 8-bit planar PCM, one buffer per channel.
+	SampleFormatU8Planar = ffi.MoqAudioSampleFormatU8Planar
+	// SampleFormatS16Planar is signed 16-bit planar PCM, one buffer per channel.
+	SampleFormatS16Planar = ffi.MoqAudioSampleFormatS16Planar
+	// SampleFormatS32Planar is signed 32-bit planar PCM, one buffer per channel.
+	SampleFormatS32Planar = ffi.MoqAudioSampleFormatS32Planar
+	// SampleFormatF32Planar is 32-bit float planar PCM, one buffer per channel.
+	SampleFormatF32Planar = ffi.MoqAudioSampleFormatF32Planar
+)
 
 // EncoderInput declares the PCM layout written to a Producer.
 type EncoderInput = ffi.MoqAudioEncoderInput

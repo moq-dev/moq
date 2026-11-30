@@ -17,10 +17,15 @@ import 'src/surface.dart';
 
 export 'src/surface.dart' show PixelBuffer, Surface, UnknownSurface;
 
-/// Encodes raw pictures and publishes them as a track; construct it from the broadcast's `CatalogProducer`.
+/// Encodes raw pictures and publishes them as a track; create one from the broadcast's
+/// `CatalogProducer` with `await Producer.open(...)`.
+///
+/// Await each call before the next: a call made while another is in flight fails with
+/// `BusyMoqException`, so a camera that outruns the encoder drops frames instead of queueing them.
 typedef Producer = MoqVideoProducer;
 
-/// Encodes raw pictures without publishing them.
+/// Encodes raw pictures without publishing them; create one with `await Encoder.open(...)` and
+/// await each call before the next, as with [Producer].
 typedef Encoder = MoqVideoEncoder;
 
 /// The pixel layout, resolution, and framerate written to a [Producer].
@@ -52,7 +57,8 @@ typedef AutoEncoder = AutoMoqVideoEncoderKind;
 
 /// Hardware only; fails if none is available. On Android this means MediaCodec,
 /// whose preferred encoder is a software one on a device without hardware for
-/// the codec, such as an emulator.
+/// the codec, such as an emulator. A device with no encoder for the codec at
+/// all fails.
 typedef HardwareEncoder = HardwareMoqVideoEncoderKind;
 
 /// Software only (openh264, H.264 only).

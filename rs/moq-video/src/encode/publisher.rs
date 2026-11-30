@@ -97,6 +97,12 @@ impl Publisher {
 		self.track().demand()
 	}
 
+	/// A handle that aborts the published track without keeping it open, for an owner that
+	/// must end it while this publisher is busy elsewhere.
+	pub fn abort_handle(&self) -> moq_net::track::AbortHandle {
+		self.track().abort_handle()
+	}
+
 	/// The published track. A frame that changes the decoder identity, such as a reopen onto
 	/// another mode or backend, moves the rendition to a newly named one.
 	fn track(&self) -> &moq_net::track::Producer {

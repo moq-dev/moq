@@ -93,8 +93,10 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
   rust2's [release template](https://github.com/kixel-ai/rust2/blob/main/ffi/release/README.md)):
   moq-ffi's wheels and XCFramework come from rust2's shared `bindings.yml`
   builder, published by the `release.yml` that
-  `package.py init --manifest-path rs/moq-ffi/Cargo.toml --swift-mirror moq-dev/moq-swift-ffi`
-  writes at the rust2 commit moq pins, plus `features: openh264`. It publishes
+  `package.py init --manifest-path rs/moq-ffi/Cargo.toml --swift-mirror moq-dev/moq-swift-ffi --maven-group dev.moq`
+  writes at the rust2 commit moq pins, plus `features: openh264` (with Kotlin
+  routed to `maven.moq.dev` rather than Maven Central as below, without hand
+  edits that a `package.py init` re-init would overwrite). It publishes
   on the `moq-ffi-v*` tags moq already cuts. Register it as `moq-ffi`'s PyPI
   trusted publisher in place of `release-py-ffi.yml`, then delete
   `release-py-ffi.yml`, `release-swift-ffi.yml`,
@@ -145,16 +147,78 @@ rust2-ffi with rust2's std sysroot, so moq's stable cargo runs it.
     override of the library (a checkout builds from source instead), the
     `x86_64-apple-ios` simulator library (Intel Macs; the source build still
     maps it), and the `.sha256` release assets (`release.json` pins them).
-    Floors are Flutter's defaults, Android 24, iOS 13.0, and macOS 10.15, and
-    the Dart SDK stays at 3.10. List the changes in `moq_ffi`'s `MIGRATE.md`.
+    Floors are not Flutter's defaults: the build carries moq's Android API 26
+    (MediaCodec, checked today in `dart/moq_ffi/hook/build.dart`) and iOS 16.0
+    (the `IPHONEOS_DEPLOYMENT_TARGET` `release-ffi.yml` sets to avoid
+    `___chkstk_darwin` link errors) into rust2's pub builder and hook, the
+    Android check moving into the hook. Lower the iOS floor only after the
+    package links and runs at the lower target. macOS stays 10.15 and the Dart
+    SDK 3.10 (found re-reviewing
+    [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)). List the
+    changes in `moq_ffi`'s `MIGRATE.md`.
   - Decided 2026-11-25 (maintainer, /quest-run): ✅ `moq_ffi` accepts rust2's
     pub package as it is, losing these three, as for Python and Swift, so a
     pin bump stays a re-init and every binding ships one way (rejected:
     adding `x86_64-apple-ios` to rust2's builder; keeping moq's own hook
     beside the export's).
+  - The first exporter release has no API history: rust2's builder loads
+    `api.json` from the newest earlier `moq-ffi-v*` release, even across a
+    breaking bump, and stops when it is missing, and no UniFFI-era release
+    attached one. Before the first exporter release, attach to the latest
+    UniFFI-era `moq-ffi-v*` release the `api.json` an export of that tag
+    writes, so later releases keep the baseline check (found re-reviewing
+    [moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)).
   - [Dart on iOS](/quest/m4/dart-ios.md)'s verdict then applies to rust2's
     package: dropping the iOS targets, if it comes to that, is a change in
     rust2's builder rather than in `release-dart-ffi.yml`.
+- **Kotlin FFI release and Android debug symbols** (from
+  [kixel-ai/rust2#1104](https://github.com/kixel-ai/rust2/pull/1104), folded
+  here 2026-11-29): `rust2`'s `bindings.yml` strips DWARF from Android AARs
+  (shrinking `moq-ffi`'s AAR from 152.7 MB to 45.9 MB) and emits an
+  `android-symbols` output plus a `<name>-android-symbols` artifact
+  (`<crate>-<version>-android-symbols.zip`, with matching GNU build IDs).
+  `package.py init`'s `release.yml` template (generated with
+  `--maven-group dev.moq`, which enables `bindings.yml`'s `maven` and
+  `android-symbols` outputs) downloads that ZIP when
+  `android-symbols == 'true'`, attests it (provenance and Kotlin SBOM), and
+  uploads it to the GitHub Release, with Maven publishing waiting on
+  `github-release` so the stripped AAR ships only once its symbols are public.
+  - **Android API 26 floor:** `rust2`'s Kotlin/Android builder currently links
+    and generates the AAR manifest for API 24, whereas `moq-ffi`'s enabled
+    MediaCodec path (`rs/moq-video`) calls API 26 entry points such as
+    `AMediaCodec_setParameters`, matching `minSdk = 26` in
+    `kt/moq-ffi/build.gradle.kts` and `kt/moq/build.gradle.kts`. Preserve
+    Android API 26 for both the native NDK link and the AAR manifest (carrying
+    the API 26 floor into `rust2`'s Android builder, matching the Dart Android
+    floor above).
+  - Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ fold `kixel-ai/rust2#1104`
+    here rather than adding a separate `release.yml` sync quest, since `moq`
+    has no `release.yml` or `rust2` pin until this switch lands and
+    `package.py init` at a post-`#1104` commit generates the `android-symbols`
+    download, attestation, and upload lines directly (rejected: separate quest;
+    Drop).
+  - Decided 2026-11-29 (maintainer, `/quest-plan`): ✅ keep publishing Kotlin
+    (`dev.moq:moq-ffi` and `dev.moq:moq`) to self-hosted `maven.moq.dev` on
+    Backblaze B2 ([moq-dev/moq#9905](https://github.com/moq-dev/moq/pull/9905)),
+    waiting on `github-release` so `android-symbols.zip` is public before the
+    stripped AAR publishes (rejected: returning to Maven Central via `rust2`'s
+    template, which still exceeds Central's 78 MB monthly quota past one
+    release a month even at 45.9 MB; deferring the choice).
+  - **Routing Kotlin publication to `maven.moq.dev`:** pass
+    `--maven-group dev.moq` to `package.py init` so `bindings.yml` builds
+    `<crate>-maven` and `<crate>-android-symbols`. Do not hand-edit the
+    generated `release.yml` to swap out Central (a later `rust2` pin bump
+    re-running `package.py init` would restore the Central job and drop B2):
+    instead, add a B2/custom Maven publish mode to `rust2`'s `package.py init`
+    template (or make reapplying the B2 signing and upload jobs an automated
+    part of regeneration) so every `package.py init` run keeps Central off and
+    preserves B2. Because `rust2`'s `<crate>-maven` artifact carries checksums
+    without detached `.asc` PGP signatures and `infra/maven/upload.py` rejects
+    unsigned files (and refuses mismatched signatures on retry), sign and stage
+    `<crate>-maven` once into a signed staging artifact before the B2 upload
+    job, and have the upload job wait on `github-release` so retries reuse the
+    same signed files and the stripped AAR publishes only once
+    `android-symbols.zip` is live.
 - Zero-default durations (Decided 2026-11-03 (maintainer, follow-up planning after the 2026-11-03 /quest-afk and /quest-complete runs), from
   [moq-dev/moq#7697](https://github.com/moq-dev/moq/pull/7697)): the
   exporter gives generated duration fields a zero default, so a bare C++
@@ -223,7 +287,13 @@ generated layer is public API in most languages, counted 2026-11-16.
 So "wrapper APIs do not change" in the bullets above, carried over from the
 abandoned fork plan, is a property to measure, not assume: the switch's PR diffs each
 language's public API (`sh/api-diff`) and its Impact section lists every
-rename for the packages' `MIGRATE.md`. Reshapes that outlive the generator
+rename for the packages' `MIGRATE.md`. `sh/api-diff/ffi.sh` itself needs
+migrating in the switch PR: it downloads the Dart release's
+`*-x86_64-unknown-linux-gnu-libmoq_ffi.so` and runs `uniffi-bindgen-cpp` on
+both sides, and the switch deletes that asset and moq-ffi's UniFFI metadata.
+The switch diffs once against the last UniFFI binding surfaces, and later
+releases diff the exporter's API records (found re-reviewing
+[moq-dev/moq#9456](https://github.com/moq-dev/moq/pull/9456)). Reshapes that outlive the generator
 land before the cut instead: the open-set rule in `rs/moq-ffi/AGENTS.md`
 (selector objects, `Unknown` variants, and a null `max_age` for no limit) and
 the group rename; the switch keeps those shapes. The audit's other binding findings were not picked: the `Moq`

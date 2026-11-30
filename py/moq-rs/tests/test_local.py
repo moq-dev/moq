@@ -119,6 +119,7 @@ async def test_fetch_of_a_dropped_group_is_not_found():
 
     async def reject():
         fill = await dynamic.requested_fill()
+        assert fill is not None
         fill.drop_groups(5, 6)
 
     task = asyncio.create_task(reject())
@@ -176,6 +177,15 @@ def test_protocol_error_helper_covers_known_app_and_unknown():
         assert moq.is_auth(err) is auth
     assert moq.is_auth(moq.Error.Expired())
     assert moq.protocol_error(RuntimeError("nope")) is None
+
+
+def test_retry_helper_classifies_errors():
+    assert moq.retry(moq.Error.Dropped()) == moq.Retry.SAME
+    assert moq.retry(moq.Error.Busy()) == moq.Retry.SAME
+    assert moq.retry(moq.Error.NotFound()) == moq.Retry.NEVER
+    details = moq.ProtocolError(scope=moq.ErrorScope.STREAM, code=0x3A, kind=moq.ProtocolKind.SKIP, message="x")
+    assert moq.retry(moq.Error.Protocol(details)) in set(moq.Retry)
+    assert moq.retry(RuntimeError("nope")) is None
 
 
 def test_error_str_is_rust_display():
@@ -528,6 +538,7 @@ async def test_release_ends_an_on_demand_track():
     late = await broadcast.consume().subscribe_track("status")
     del track
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "status"
     track = request.accept()
     track.write_frame(b"served again", moq.Timestamp.unscaled(0))
@@ -543,12 +554,13 @@ async def test_native_encoders_serve_a_renewal():
     dynamic = broadcast.requests()
     catalog = moq.media.CatalogProducer(broadcast)
 
-    mic = moq.AudioEncoderInput(format=moq.AudioSampleFormat.F32, sample_rate=48_000, channels=1)
-    opus = moq.audio.EncoderOutput(codec=moq.AudioCodec.opus())
+    mic = moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1)
+    opus = moq.audio.EncoderOutput(codec=moq.audio.Codec.opus())
     audio = moq.audio.Producer(catalog, mic, opus, track="mic")
     late = await broadcast.consume().subscribe_track("mic")
     del audio
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "mic"
     audio = moq.audio.Producer.requested(catalog, request, mic, opus)
     for i in range(3):
@@ -556,24 +568,25 @@ async def test_native_encoders_serve_a_renewal():
     assert await asyncio.wait_for(late.read_frame(), timeout=5.0) is not None
     late.cancel()
 
-    camera = moq.VideoEncoderInput(
-        format=moq.VideoPixelFormat.rgba(),
+    camera = moq.video.EncoderInput(
+        format=moq.video.PixelFormat.rgba(),
         width=320,
         height=240,
         framerate=moq.video.FrameRate(numerator=30, denominator=1),
     )
-    h264 = moq.VideoEncoderOutput(
-        codec=moq.VideoCodec.h264(),
-        kind=cast(moq.VideoEncoderKind, moq.VideoEncoderKind.SOFTWARE()),
+    h264 = moq.video.EncoderOutput(
+        codec=moq.video.Codec.h264(),
+        kind=cast(moq.video.EncoderKind, moq.video.EncoderKind.SOFTWARE()),
     )
-    video = moq.video.Producer(catalog, camera, h264, track="camera")
+    video = await moq.video.Producer.open(catalog, camera, h264, track="camera")
     late = await broadcast.consume().subscribe_track("camera")
     del video
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "camera"
-    video = moq.video.Producer.requested(catalog, request, camera, h264)
-    video.write(moq.video.Frame(timestamp=moq.Timestamp(0, 1_000_000), data=bytes([0x80]) * (320 * 240 * 4)))
-    video.finish()
+    video = await moq.video.Producer.requested(catalog, request, camera, h264)
+    await video.write(moq.video.Frame(timestamp=moq.Timestamp(0, 1_000_000), data=bytes([0x80]) * (320 * 240 * 4)))
+    await video.finish()
     assert await asyncio.wait_for(late.read_frame(), timeout=5.0) is not None
     late.cancel()
     broadcast.close()
@@ -758,6 +771,7 @@ async def test_fetch_group_and_serve_dynamic_miss():
     dynamic = track.requests()
     pending = asyncio.create_task(consumer.fetch_group("events", 7, moq.FetchGroupOptions(priority=11)))
     fill = await asyncio.wait_for(dynamic.requested_fill(), timeout=5.0)
+    assert fill is not None
     assert (fill.start, fill.end) == (moq.Position(group=7, frame=0), 8)
     assert fill.priority == 11
     assert fill.wanted() == 7
@@ -817,6 +831,7 @@ async def test_json_release_ends_an_on_demand_track():
     late = moq.json.StreamConsumer(await broadcast.consume().subscribe_track("events"))
     del producer
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "events"
     producer = moq.json.StreamProducer(broadcast, request.accept(moq.TrackInfo(timescale=1_000)))
     producer.append("served again", moq.Timestamp(0, 1_000))
@@ -948,6 +963,7 @@ async def test_dynamic_track_request():
     subscribe = asyncio.create_task(consumer.subscribe_track("events"))
 
     request = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert request is not None
     assert request.name == "events"
     demand = request.demand()
     assert demand.wanted()
@@ -1002,6 +1018,7 @@ async def test_dynamic_track_request_can_publish_media():
     )
 
     track = await asyncio.wait_for(dynamic.requested_track(), timeout=5.0)
+    assert track is not None
     assert track.name == "requested-audio"
 
     media = moq.media.TrackProducer.audio(
@@ -1699,7 +1716,7 @@ async def test_read_frame_returns_none_when_track_finished():
 
 def test_audio_encoder_returns_namespaced_records():
     """The codec-only encoder's results are named under ``moq.audio``."""
-    encoder = moq.audio.Encoder(moq.audio.EncoderOutput(codec=moq.AudioCodec.opus(), sample_rate=48000, channels=1))
+    encoder = moq.audio.Encoder(moq.audio.EncoderOutput(codec=moq.audio.Codec.opus(), sample_rate=48000, channels=1))
     encoder.encode([0.0] * encoder.frame_size)
     packet = encoder.receive()
     assert isinstance(packet, moq.audio.Packet)
@@ -1711,9 +1728,9 @@ def test_audio_encoder_returns_namespaced_records():
     assert isinstance(finish, moq.audio.EncoderFinish)
 
 
-def test_video_encoder_submits_and_receives():
+async def test_video_encoder_submits_and_receives():
     """The codec-only video encoder takes pictures and hands back access units one at a time."""
-    encoder = moq.video.Encoder(
+    encoder = await moq.video.Encoder.open(
         moq.video.EncoderInput(
             format=moq.video.PixelFormat.i420(),
             width=64,
@@ -1729,11 +1746,11 @@ def test_video_encoder_submits_and_receives():
     picture = bytes([0x80]) * (64 * 48 * 3 // 2)
     for i in range(3):
         if i == 2:
-            encoder.cut()
-        encoder.encode(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=picture))
+            await encoder.cut()
+        await encoder.encode(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=picture))
         while (packet := encoder.receive()) is not None:
             packets.append(packet)
-    encoder.flush()
+    await encoder.flush()
     while (packet := encoder.receive()) is not None:
         packets.append(packet)
     assert [packet.keyframe for packet in packets] == [True, False, True]
@@ -1743,7 +1760,7 @@ def test_video_encoder_submits_and_receives():
 def test_audio_encoder_frame_init_and_bitrate():
     """A frame duration sets the frame size, the encoder reports its OpusHead, and the bitrate retunes live."""
     output = moq.audio.EncoderOutput(
-        codec=moq.AudioCodec.opus(), sample_rate=48000, channels=1, frame_duration=timedelta(milliseconds=10)
+        codec=moq.audio.Codec.opus(), sample_rate=48000, channels=1, frame_duration=timedelta(milliseconds=10)
     )
     encoder = moq.audio.Encoder(output)
     assert encoder.frame_size == 480
@@ -1767,21 +1784,22 @@ def test_video_namespace_names_its_configuration_types():
         kind=cast(moq.video.EncoderKind, moq.video.EncoderKind.AUTO()),
     )
     assert output.codec is codec
-    assert isinstance(codec, moq.VideoCodec)
-    assert moq.video.PixelFormat.rgba() == moq.VideoPixelFormat.rgba()
+    assert isinstance(codec, moq.video.Codec)
+    assert isinstance(moq.video.PixelFormat.rgba(), moq.video.PixelFormat)
+    assert not hasattr(moq, "VideoCodec") and not hasattr(moq, "AudioCodec")
 
 
 def test_encode_audio_with_opus_object():
     """Construct the Opus selection, encode actual audio, release in either order."""
     for codec_first in (True, False):
         broadcast = moq.BroadcastProducer()
-        codec = moq.AudioCodec.opus()
+        codec = moq.audio.Codec.opus()
         output = moq.audio.EncoderOutput(
             codec=codec,
         )
         producer = moq.audio.Producer(
             moq.media.CatalogProducer(broadcast),
-            moq.AudioEncoderInput(format=moq.AudioSampleFormat.F32, sample_rate=48_000, channels=1),
+            moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1),
             output,
             track="mic",
         )
@@ -1805,9 +1823,9 @@ async def test_audio_consumer_reports_its_playout_delay():
     broadcast = route.broadcast
     audio = moq.audio.Producer(
         moq.media.CatalogProducer(broadcast),
-        moq.AudioEncoderInput(format=moq.AudioSampleFormat.F32, sample_rate=48_000, channels=1),
+        moq.audio.EncoderInput(format=moq.audio.SampleFormat.F32, sample_rate=48_000, channels=1),
         moq.audio.EncoderOutput(
-            codec=moq.AudioCodec.opus(),
+            codec=moq.audio.Codec.opus(),
         ),
         track="mic",
     )
@@ -1822,9 +1840,9 @@ async def test_audio_consumer_reports_its_playout_delay():
     # left. This test reads every frame it wrote, however late.
     def output(delay: timedelta | None) -> moq.audio.DecoderOutput:
         if delay is None:
-            return moq.audio.DecoderOutput(format=moq.AudioSampleFormat.F32, delay=moq.Delay(max=None))
+            return moq.audio.DecoderOutput(format=moq.audio.SampleFormat.F32, delay=moq.Delay(max=None))
         fixed = moq.Delay(min=delay, max=None)
-        return moq.audio.DecoderOutput(format=moq.AudioSampleFormat.F32, delay=fixed, estimate=False)
+        return moq.audio.DecoderOutput(format=moq.audio.SampleFormat.F32, delay=fixed, estimate=False)
 
     fixed = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(timedelta(milliseconds=80)))
     estimated = await moq.audio.Consumer.subscribe(broadcast_consumer, "mic", rendition, output(None))
@@ -1851,10 +1869,10 @@ async def test_decode_video_frame():
     origin = moq.OriginProducer()
     route = origin.route("video-decode-frame")
     broadcast = route.broadcast
-    video = moq.video.Producer(
+    video = await moq.video.Producer.open(
         moq.media.CatalogProducer(broadcast),
-        moq.VideoEncoderInput(
-            format=moq.VideoPixelFormat.rgba(),
+        moq.video.EncoderInput(
+            format=moq.video.PixelFormat.rgba(),
             width=320,
             height=240,
             framerate=moq.video.FrameRate(numerator=30000, denominator=1001),
@@ -1862,18 +1880,18 @@ async def test_decode_video_frame():
         # Software so the encode is deterministic everywhere. uniffi nests each
         # variant inside the enum without declaring it a subclass, so the cast is
         # what makes the variant typecheck.
-        moq.VideoEncoderOutput(
-            codec=moq.VideoCodec.h264(),
-            kind=cast(moq.VideoEncoderKind, moq.VideoEncoderKind.SOFTWARE()),
+        moq.video.EncoderOutput(
+            codec=moq.video.Codec.h264(),
+            kind=cast(moq.video.EncoderKind, moq.video.EncoderKind.SOFTWARE()),
         ),
         track="camera",
     )
 
     # Seed the track so a subscriber joining below lands on encoded media.
     rgba = bytes([0x80]) * (320 * 240 * 4)
-    video.cut()
+    await video.cut()
     for i in range(10):
-        video.write(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=rgba))
+        await video.write(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=rgba))
 
     consumer = origin.consume()
     broadcast_consumer = await asyncio.wait_for(consumer.request("video-decode-frame"), timeout=5.0)
@@ -1885,23 +1903,23 @@ async def test_decode_video_frame():
 
     # Keep the encoder fed so the decoder sees frames after it joined.
     for i in range(10, 40):
-        video.write(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=rgba))
+        await video.write(moq.video.Frame(timestamp=moq.Timestamp(i * 33_333, 1_000_000), data=rgba))
 
     frame = await asyncio.wait_for(anext(decoder), timeout=5.0)
     decoder.cancel()
-    assert isinstance(frame, moq.VideoDecodedFrame)
+    assert isinstance(frame, moq.video.DecodedFrame)
     assert frame.timestamp().scale == 1_000_000
     assert frame.surface() is None
 
-    i420 = frame.pixels(moq.VideoPixelFormat.i420())
+    i420 = frame.pixels(moq.video.PixelFormat.i420())
 
     assert len(i420) == frame.width() * frame.height() * 3 // 2
 
-    packed = frame.pixels(moq.VideoPixelFormat.rgba())
+    packed = frame.pixels(moq.video.PixelFormat.rgba())
     assert len(packed) == frame.width() * frame.height() * 4
     assert all(packed[i] == 0xFF for i in range(3, len(packed), 4)), "RGBA output should be opaque"
 
-    video.finish()
+    await video.finish()
     broadcast.close()
 
 
@@ -2042,6 +2060,25 @@ async def test_dynamic_serves_a_request_under_a_prefix():
     served.broadcast.close()
 
 
+async def test_cancelling_a_claim_loop_retracts_the_claim():
+    """A break leaves a claim advertised, but cancelling the task waiting in its loop retracts it."""
+    origin = moq.OriginProducer()
+    dynamic = origin.claim("live")
+
+    async def serve() -> None:
+        async for _ in dynamic:
+            pass
+
+    task = asyncio.create_task(serve())
+    await asyncio.sleep(0)  # let it park in the claim's wait
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(Exception) as excinfo:
+        await asyncio.wait_for(dynamic.requested(), timeout=5.0)
+    assert moq.is_shutdown(excinfo.value)
+
+
 async def test_dynamic_and_json_handles_are_async_context_managers():
     """Every handle whose only cleanup is cancel() releases it on `async with` exit."""
 
@@ -2110,11 +2147,21 @@ def test_container_timebase_belongs_to_one_broadcast():
     other.close()
 
 
+async def test_request_handlers_end_when_their_source_closes():
+    broadcast = moq.BroadcastProducer()
+    tracks = broadcast.requests()
+    datagrams = tracks.datagrams()
+    broadcast.close()
+    assert [request async for request in tracks] == []
+    assert [request async for request in datagrams] == []
+
+
 async def test_datagram_only_request_reaches_its_handler():
     broadcast = moq.BroadcastProducer()
     requests = broadcast.requests().datagrams()
     consumer = broadcast.consume().datagrams("events")
     request = await requests.requested()
+    assert request is not None
     assert request.name == "events"
     track = request.accept()
     assert (await consumer.info()).timescale is None
