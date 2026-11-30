@@ -2071,7 +2071,9 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
 		_ocsp: &[u8],
 		_now: UnixTime,
 	) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-		let fingerprint = crypto::sha256(end_entity);
+		let fingerprint = crypto::Sha256::new(&self.provider)
+			.ok_or_else(|| rustls::Error::General("the crypto provider lacks SHA-256".into()))?
+			.hash(end_entity);
 		if self.fingerprints.iter().any(|fp| fingerprint.as_ref() == fp.as_slice()) {
 			Ok(rustls::client::danger::ServerCertVerified::assertion())
 		} else {

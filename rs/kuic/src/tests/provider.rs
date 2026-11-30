@@ -99,15 +99,45 @@ fn endpoint_needs_the_initial_suite() {
 	assert_eq!(err, Some(ConfigError::MissingSuite(suite)));
 }
 
-/// A server whose provider cannot seal address-validation tokens refuses every connection
-/// rather than sealing them on another provider.
+/// A server whose provider cannot seal address-validation tokens is refused when its endpoint is
+/// built, and a config swapped in later refuses every connection, rather than sealing them on
+/// another provider. A client never seals one, so it needs no such suite.
 #[test]
-fn server_without_the_token_suite_refuses_connections() {
+fn server_needs_the_token_suite() {
 	let _guard = subscribe();
-	let provider = without(&client_provider(), rustls::CipherSuite::TLS13_AES_256_GCM_SHA384);
-	let mut pair = Pair::new(Default::default(), server_on(provider));
+	let suite = rustls::CipherSuite::TLS13_AES_256_GCM_SHA384;
+	let provider = without(&client_provider(), suite);
+	let err = Endpoint::new(
+		endpoint::Config {
+			server: Some(server_on(provider.clone())),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.err();
+	assert_eq!(err, Some(ConfigError::MissingSuite(suite)));
+
+	let mut pair = Pair::default();
+	pair.server.set_server_config(Some(server_on(provider)));
 	pair.begin_connect(client_config());
 	pair.drive();
 	pair.server.assert_no_accept();
 	assert!(pair.server.connections.is_empty());
+}
+
+#[test]
+fn client_needs_no_token_suite() {
+	let _guard = subscribe();
+	let provider = without(&client_provider(), rustls::CipherSuite::TLS13_AES_256_GCM_SHA384);
+	let client = Endpoint::new(
+		endpoint::Config {
+			provider: Some(provider.clone()),
+			..endpoint::Config::default()
+		},
+		true,
+	)
+	.unwrap();
+	let server = Endpoint::new(endpoint::Config::default().with_server(server_config()), true).unwrap();
+	let mut pair = Pair::new_from_endpoint(client, server);
+	pair.connect_with(client_on(provider));
 }

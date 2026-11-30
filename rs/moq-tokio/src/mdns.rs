@@ -31,7 +31,6 @@ use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::str::FromStr;
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
-use rind::hmac;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
@@ -190,9 +189,8 @@ struct Identity<'a> {
 /// An HMAC-SHA256 proof of knowing `secret`, bound to one listener's
 /// [`Identity`], plus a `context` separating the advertise and dial roles.
 fn proof(secret: &Secret, context: &str, id: &Identity<'_>) -> String {
-	let key = hmac::Key::new(&hmac::HMAC_SHA256, secret.as_bytes());
-	let mut mac = hmac::Context::with_key(&key);
 	let port = id.port.to_string();
+	let mut message = Vec::new();
 	for field in [
 		context,
 		id.app,
@@ -202,10 +200,11 @@ fn proof(secret: &Secret, context: &str, id: &Identity<'_>) -> String {
 		id.fingerprint.unwrap_or_default(),
 		id.node.unwrap_or_default(),
 	] {
-		mac.update(field.as_bytes());
-		mac.update(&[0]);
+		message.extend_from_slice(field.as_bytes());
+		message.push(0);
 	}
-	hex::encode(mac.sign().as_ref())
+	let sha = crate::crypto::sha(&crate::crypto::provider());
+	hex::encode(sha.hmac(secret.as_bytes(), &[&message]))
 }
 
 /// Constant-time equality, for comparing a credential against the expected one
@@ -820,6 +819,22 @@ mod tests {
 			fingerprint,
 			node,
 		}
+	}
+
+	/// A proof on the provider matches the one rind computed, so peers on either
+	/// side of an upgrade still find each other.
+	#[test]
+	fn proof_matches_rind() {
+		use rind::hmac;
+
+		let secret = Secret::from(KEY_A);
+		let id = identity("inst", 443, Some("fp1"), Some("moqt://node-a"));
+		let mut mac = hmac::Context::with_key(&hmac::Key::new(&hmac::HMAC_SHA256, secret.as_bytes()));
+		for field in [CONTEXT_DIAL, id.app, id.instance, "443", id.nonce, "fp1", "moqt://node-a"] {
+			mac.update(field.as_bytes());
+			mac.update(&[0]);
+		}
+		assert_eq!(proof(&secret, CONTEXT_DIAL, &id), hex::encode(mac.sign().as_ref()));
 	}
 
 	/// Each proof is bound to the secret, the role, and every field identifying

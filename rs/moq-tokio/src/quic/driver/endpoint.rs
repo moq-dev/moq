@@ -259,6 +259,15 @@ impl Endpoint {
 		self.inner.state.lock().unwrap().local_addr
 	}
 
+	/// The rustls provider every dial's TLS config must be built on
+	///
+	/// The server config's, else the process default, else rind's. [`connect`](Self::connect)
+	/// refuses a config built on another `Arc`, even one with the same algorithms, so a
+	/// connection never splits across two backends.
+	pub fn provider(&self) -> Arc<rustls::crypto::CryptoProvider> {
+		self.inner.state.lock().unwrap().inner.provider().clone()
+	}
+
 	/// Get the number of connections that are currently open
 	#[cfg(test)]
 	pub(super) fn open_connections(&self) -> usize {

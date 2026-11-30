@@ -18,7 +18,7 @@ use std::{
 };
 
 use moq_sock::udp::EcnCodepoint;
-use rind::hmac;
+use crate::crypto::Sha256;
 
 /// Where a QUIC-LB connection ID carries its server ID: after the byte encoding its length.
 pub(crate) const ID_OFFSET: usize = 1;
@@ -136,7 +136,7 @@ pub(crate) struct Forward {
 	send: std::net::UdpSocket,
 	id: Box<[u8]>,
 	peers: Peers,
-	key: hmac::Key,
+	key: Key,
 	/// Scratch for one forward, sent or received.
 	buf: Box<[u8]>,
 }
@@ -161,7 +161,7 @@ impl Forward {
 		socket: std::net::UdpSocket,
 		id: &[u8],
 		peers: Peers,
-		key: &[u8; 32],
+		key: Key,
 		max_udp_payload_size: u16,
 	) -> io::Result<Self> {
 		socket.set_nonblocking(true)?;
@@ -175,7 +175,7 @@ impl Forward {
 			send,
 			id: id.into(),
 			peers,
-			key: hmac::Key::new(&hmac::HMAC_SHA256, key),
+			key,
 			buf: vec![0; usize::from(max_udp_payload_size) + OVERHEAD].into(),
 		})
 	}
@@ -232,7 +232,7 @@ impl Forward {
 		buf[4..20].copy_from_slice(&ipv6(remote.ip()).octets());
 		buf[20..36].copy_from_slice(&local_ip.map_or(Ipv6Addr::UNSPECIFIED, ipv6).octets());
 		buf[OVERHEAD..].copy_from_slice(packet);
-		let tag = tag(&self.key, buf);
+		let tag = self.key.tag(buf);
 		buf[OVERHEAD - TAG_LEN..OVERHEAD].copy_from_slice(&tag.as_ref()[..TAG_LEN]);
 		Some(buf.len())
 	}
@@ -255,7 +255,7 @@ impl Forward {
 		if len < OVERHEAD || buf[0] != VERSION {
 			return None;
 		}
-		let expected = tag(&self.key, buf);
+		let expected = self.key.tag(buf);
 		rind::constant_time::verify(&expected.as_ref()[..TAG_LEN], &buf[OVERHEAD - TAG_LEN..OVERHEAD]).ok()?;
 
 		let packet = &buf[OVERHEAD..];
@@ -287,12 +287,28 @@ impl Forward {
 	}
 }
 
-/// The MAC over `forward`'s header, short of the tag itself, and its packet.
-fn tag(key: &hmac::Key, forward: &[u8]) -> hmac::Tag {
-	let mut mac = hmac::Context::with_key(key);
-	mac.update(&forward[..OVERHEAD - TAG_LEN]);
-	mac.update(&forward[OVERHEAD..]);
-	mac.sign()
+/// `key` on the process's provider.
+#[cfg(test)]
+pub(crate) fn test_key(key: &[u8; 32]) -> Key {
+	Key::new(crate::crypto::sha(&crate::crypto::provider()), key)
+}
+
+/// The key that authenticates forwards between servers, on the crypto provider's HMAC-SHA256.
+pub(crate) struct Key {
+	sha: Sha256,
+	key: [u8; 32],
+}
+
+impl Key {
+	pub(crate) fn new(sha: Sha256, key: &[u8; 32]) -> Self {
+		Self { sha, key: *key }
+	}
+
+	/// The MAC over `forward`'s header, short of the tag itself, and its packet.
+	fn tag(&self, forward: &[u8]) -> [u8; 32] {
+		self.sha
+			.hmac(&self.key, &[&forward[..OVERHEAD - TAG_LEN], &forward[OVERHEAD..]])
+	}
 }
 
 fn ipv6(ip: IpAddr) -> Ipv6Addr {
@@ -323,9 +339,22 @@ mod tests {
 		std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
 	}
 
+	/// A forward tag on the provider matches the one rind computed, so servers on either side
+	/// of an upgrade still authenticate each other's forwards.
+	#[test]
+	fn tag_matches_rind() {
+		use rind::hmac;
+
+		let forward: Vec<u8> = (0..OVERHEAD as u8 + 40).collect();
+		let mut mac = hmac::Context::with_key(&hmac::Key::new(&hmac::HMAC_SHA256, &KEY));
+		mac.update(&forward[..OVERHEAD - TAG_LEN]);
+		mac.update(&forward[OVERHEAD..]);
+		assert_eq!(test_key(&KEY).tag(&forward), mac.sign().as_ref());
+	}
+
 	/// The server named `id`, forwarding on `socket` under `key`.
 	fn server(id: u8, socket: std::net::UdpSocket, peers: &Peers, key: &[u8; 32]) -> Forward {
-		Forward::new(socket, &[id], peers.clone(), key, 1200).unwrap()
+		Forward::new(socket, &[id], peers.clone(), test_key(key), 1200).unwrap()
 	}
 
 	/// A short header whose connection ID names server `id`.

@@ -143,6 +143,10 @@ impl Config {
 			(None, None) => moq_crypto::provider::provider(),
 		};
 		let sha = Sha256::new(&provider).ok_or(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256))?;
+		// A server seals address-validation tokens; a client only echoes them.
+		if self.server.as_ref().is_some_and(|server| server.token_key.is_none()) {
+			return Err(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384));
+		}
 
 		let (reset_key, cid_key, min_reset_interval): (Arc<dyn HmacKey>, _, _) = match &self.reset_secret {
 			Some(secret) => {

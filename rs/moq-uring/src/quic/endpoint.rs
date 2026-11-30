@@ -56,6 +56,11 @@ pub struct Config {
 	/// endpoints sharing it reset each other's, so only share it behind one
 	/// address that routes by connection ID.
 	pub reset_secret: Option<[u8; 32]>,
+
+	/// The provider the endpoint's reset and connection ID keys run on, or `None` for the
+	/// [`server`](Self::server) config's, else the process default, else rind's. Set only by a
+	/// one-shot dial, to its TLS config's provider.
+	pub(crate) provider: Option<std::sync::Arc<rustls::crypto::CryptoProvider>>,
 }
 
 // By hand, so the reset secret never reaches a log.
@@ -79,6 +84,7 @@ impl Default for Config {
 			backlog: 1024,
 			handshake: Default::default(),
 			reset_secret: None,
+			provider: None,
 		}
 	}
 }
