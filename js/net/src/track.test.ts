@@ -7133,7 +7133,7 @@ test("an ordered lite-07 reader names the gap when it ages out a deferred fill r
 		fill.close();
 		expect(reader.tryNextItem()).toBeUndefined();
 
-		await clock.advance(50);
+		await clock.advanceTo(50);
 		expect(reader.tryNextItem()).toMatchObject({
 			kind: "gap",
 			start: 1n,
