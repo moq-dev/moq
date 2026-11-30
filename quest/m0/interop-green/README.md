@@ -23,7 +23,8 @@ so it only needs to stay green.
   so the pass now runs the datagram step, and the `replacement` case runs by
   default on both engines and every wire since
   [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293). Close this quest
-  once a scheduled Interop run on `main` passes green, which the `Relay fills` child below also needs.
+  only after its child [relay-fill-below-start](/quest/m0/interop-green/relay-fill-below-start.md)
+  has landed and a scheduled Interop run on `main` passes green; until then `Relay fills` stays red.
 
 ## Plan
 
@@ -205,6 +206,12 @@ failed ([the gst quest](/quest/m0/test-flakes-5/gst-finish-late-tail.md) has no 
 [moq-dev/moq#9952](https://github.com/moq-dev/moq/pull/9952) own only the Nightly's failures, none of
 these steps. [moq-dev/moq#9552](https://github.com/moq-dev/moq/pull/9552) edits this file's
 replacement-audio history alone.
+
+Decided 2026-11-29 (maintainer), on the harness fix [moq-dev/moq#9953](https://github.com/moq-dev/moq/pull/9953):
+
+- ✅ the `0.22.0` cut waits for #9953, the [relay-fill-below-start](/quest/m0/interop-green/relay-fill-below-start.md) child, and a green scheduled Interop run (rejected: cut with `Relay fills` red).
+- ✅ #9953 lands now as partial progress (Stream credit and Released wire compat); this epic stays open until the child lands.
+- ✅ keep #9953's follow-ups, `relay-fill-below-start` [M] and [fold-stale-property](/quest/m0/test-flakes-5/fold-stale-property.md) [S].
 
 Decided 2026-11-12 (maintainer), since green scheduled Interop is this epic's goal and stale pins caused four of the last six red runs:
 

@@ -7,6 +7,9 @@ Interop `Relay fills` step is green. A reader that joins a JavaScript relay with
 another reader started the relay's copy at group 3 gets groups 0 to 4, fixed at the cause in
 `js/net`, never by a retry or a longer wait.
 
+This blocks the `0.22.0` cut (decided 2026-11-29, maintainer): the cut waits for it to land and for a
+green scheduled Interop run after it, and does not cut with `Relay fills` red.
+
 ## Plan
 
 Reproduced 2026-11-30 at `main` (`3be969a376` plus the harness fixes in the quest's PR): 7 of 12 runs of
