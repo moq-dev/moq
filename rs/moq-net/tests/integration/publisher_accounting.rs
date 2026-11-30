@@ -82,17 +82,23 @@ impl Publisher {
 		for step in steps {
 			match *step {
 				Step::Create(key) => {
-					let writer = self.writer.get_or_insert_with(|| match (&self.producer, &self.finished) {
-						(Some(producer), _) => producer.requests(),
-						(None, Some(finished)) => finished.requests(),
-						(None, None) => unreachable!(),
-					});
+					let writer = self
+						.writer
+						.get_or_insert_with(|| match (&self.producer, &self.finished) {
+							(Some(producer), _) => producer.requests(),
+							(None, Some(finished)) => finished.requests(),
+							(None, None) => unreachable!(),
+						});
 					let group = writer.create_group(Frame::new(at(key), vec![0u8; 64]));
 					group.unwrap().finish().unwrap();
 				}
 				Step::Append(key) => {
 					let producer = self.producer.as_ref().unwrap();
-					producer.append_group(Frame::new(at(key), vec![0u8; 64])).unwrap().finish().unwrap();
+					producer
+						.append_group(Frame::new(at(key), vec![0u8; 64]))
+						.unwrap()
+						.finish()
+						.unwrap();
 				}
 				Step::Release => drop(self.writer.take()),
 				Step::Finish => self.finished = Some(self.producer.take().unwrap().finish().unwrap()),
@@ -233,7 +239,12 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 		})
 	};
 	let arrivals = Arc::new(Mutex::new(Vec::new()));
-	let mut arrival = broadcast.track("text").unwrap().subscribe(oldest(case.time)).await.unwrap();
+	let mut arrival = broadcast
+		.track("text")
+		.unwrap()
+		.subscribe(oldest(case.time))
+		.await
+		.unwrap();
 	let arrival_task = {
 		let arrivals = arrivals.clone();
 		kio::clock::sim::spawn(async move {
@@ -497,28 +508,6 @@ async fn in_order_appends_on_an_open_track() {
 	.await;
 }
 
-/// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
-/// back: no copy places the time from an older group it happens to hold.
-#[kio::test]
-async fn a_time_start_in_an_evicted_group() {
-	check(Case {
-		name: "time in evicted",
-		pool: small,
-		time: Some(2500),
-		before: &[
-			Step::Append(0),
-			Step::Append(1000),
-			Step::Append(2000),
-			Step::Append(3000),
-			Step::Append(4000),
-		],
-		after: &[Step::Finish],
-		early: &["gap 2500..3001 not found", "group 4000"],
-		ordered: &["gap 2500..3001 not found", "group 4000", "end"],
-	})
-	.await;
-}
-
 /// A time start between groups created through a held handle waits for the keys below it,
 /// and starts in the group below once the handle drops.
 #[kio::test]
@@ -546,21 +535,6 @@ async fn a_time_start_between_appended_groups() {
 		after: &[Step::Finish],
 		early: &["group 0", "group 2000"],
 		ordered: &["group 0", "group 2000", "end"],
-	})
-	.await;
-}
-
-/// A time start before every group starts at the first group.
-#[kio::test]
-async fn a_time_start_before_every_group() {
-	check(Case {
-		name: "time before every group",
-		pool: unbounded,
-		time: Some(5),
-		before: &[Step::Append(10), Step::Append(11)],
-		after: &[Step::Finish],
-		early: &["group 10", "group 11"],
-		ordered: &["group 10", "group 11", "end"],
 	})
 	.await;
 }

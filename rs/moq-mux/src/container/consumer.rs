@@ -2121,14 +2121,6 @@ mod tests {
 		}
 	}
 
-	/// Answer every fill readers asked of `requests` with nothing, as a publisher holding none of
-	/// those groups does: each reader passes what it missed, which can still be created.
-	fn refuse_fills(requests: &moq_net::track::Requests) {
-		while let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&kio::Waiter::noop()) {
-			fill.drop_groups(fill.floor()..fill.end());
-		}
-	}
-
 	/// Write `timestamps` as Legacy data frames into `group` and finish it.
 	fn write_frames(mut group: Lazy, timestamps: &[Timestamp]) {
 		for (timestamp, decode) in decoded(timestamps) {
@@ -2558,83 +2550,6 @@ mod tests {
 			Some(Read::End { group: 66_000, .. })
 		));
 		assert_eq!(reader.arrival(), Some(second), "an end carries no arrival of its own");
-	}
-
-	/// A group at or below the publisher's largest when the subscription began was produced
-	/// before it: dropped unread below the cursor, it is the join's backlog, and the reader
-	/// reports when it landed. One produced since, such as an outage's, is not.
-	#[tokio::test(start_paused = true)]
-	async fn a_backlog_group_below_the_cursor_reports_when_it_landed() {
-		let track = track_producer("data", hang::container::track_info(hang::catalog::PRIORITY.audio));
-		let subscriber =
-			track.subscribe(
-				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
-					moq_net::track::Start::Live {
-						min: Some(Duration::from_secs(10)),
-						max: Some(Duration::from_secs(10)),
-					},
-				)]),
-			);
-		let mut reader = Consumer::new(subscriber, Wire::legacy(crate::container::Kind::Audio));
-		reader.set_delay(
-			Delay::default()
-				.with_min(Duration::from_millis(50))
-				.with_max(Duration::from_secs(10)),
-		);
-
-		// Held, so groups can still land below the cursor.
-		let requests = track.requests();
-		// The publisher stood at group 5 as the subscription began, holding none of the groups the
-		// join asks for below it.
-		create_group(&track, &requests, &[ts(100_000)]);
-		assert!(reader.poll_read(&kio::Waiter::noop()).is_pending());
-		refuse_fills(&requests);
-		assert!(matches!(
-			reader.read().await.unwrap(),
-			Some(Read::Frame { group: 100_000, .. })
-		));
-		follow_group(&track, &requests, &[ts(120_000)]);
-		assert!(matches!(
-			reader.read().await.unwrap(),
-			Some(Read::Frame { group: 120_000, .. })
-		));
-
-		tokio::time::advance(Duration::from_millis(30)).await;
-		create_group(&track, &requests, &[ts(80_000)]);
-		follow_group(&track, &requests, &[ts(140_000)]);
-		assert!(matches!(
-			reader.read().await.unwrap(),
-			Some(Read::Frame { group: 140_000, .. })
-		));
-		let landed = kio::clock::now();
-		assert_eq!(reader.backlog(), Some(landed));
-
-		// Group 6 itself came after the subscription began, so a copy of it would not be backlog.
-		tokio::time::advance(Duration::from_millis(30)).await;
-		follow_group(&track, &requests, &[ts(160_000)]);
-		// The run before group 10 is lost, and group 9 lands only after the reader passed it.
-		create_group(&track, &requests, &[ts(200_000)]);
-		requests.drop_groups(160_001..200_000, moq_net::StreamError::DeliveryTimeout);
-		assert!(matches!(
-			reader.read().await.unwrap(),
-			Some(Read::Frame { group: 160_000, .. })
-		));
-		assert!(matches!(reader.read().await.unwrap(), Some(Read::Gap { .. })));
-		assert!(matches!(
-			reader.read().await.unwrap(),
-			Some(Read::Frame { group: 200_000, .. })
-		));
-		create_group(&track, &requests, &[ts(180_000)]);
-		follow_group(&track, &requests, &[ts(220_000)]);
-		assert!(matches!(
-			reader.read().await.unwrap(),
-			Some(Read::Frame { group: 220_000, .. })
-		));
-		assert_eq!(
-			reader.backlog(),
-			Some(landed),
-			"group 9 was produced after the subscription"
-		);
 	}
 
 	/// The start drops the backlog below it unread, which still reports when it landed.

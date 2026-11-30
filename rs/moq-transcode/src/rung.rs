@@ -1459,8 +1459,8 @@ mod tests {
 			);
 		// A live group past it, so the reader asks for the history before it.
 		track.start_at(10).unwrap();
-		track
-			.append_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
+		fills
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -1519,8 +1519,8 @@ mod tests {
 		};
 		let mut reader = track.subscribe(ascending(7));
 		track.start_at(10).unwrap();
-		let live = track
-			.append_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
+		let live = fills
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap();
 		live.finish().unwrap();
 		let waiter = kio::Waiter::noop();
@@ -1778,7 +1778,7 @@ mod tests {
 			..Range::default()
 		}]));
 		track.start_at(60 * FRAME).unwrap();
-		stand_in(&track, 60 * FRAME).finish().unwrap();
+		stand_in(&track, &fills, 60 * FRAME).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let std::task::Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 		let fill = fills.requested_fill().await.unwrap();
@@ -1826,9 +1826,9 @@ mod tests {
 		let track = output.create_track("video/120p", info).unwrap();
 		let fills = track.requests();
 		// The reader's cache already holds an older group at 0.
-		stand_in(&track, 0).finish().unwrap();
+		stand_in(&track, &fills, 0).finish().unwrap();
 		let time = 40 * FRAME;
-		stand_in(&track, 60 * FRAME).finish().unwrap();
+		stand_in(&track, &fills, 60 * FRAME).finish().unwrap();
 		let mut reader = track
 			.subscribe(Subscription::default().with_ranges([Range {
 				start: Start::Time(time),
@@ -1868,9 +1868,9 @@ mod tests {
 		let video = source.create_track("video", info.clone()).unwrap();
 		let source_fills = video.requests();
 		// Media-timed groups at two seconds and an hour, with nothing below two seconds held.
-		let held = media_group(&video, Open::Append, frames(60, 1));
+		let held = media_group(&video, Open::Create(&source_fills), frames(60, 1));
 		held.finish().unwrap();
-		stand_in(&video, HOUR).finish().unwrap();
+		stand_in(&video, &source_fills, HOUR).finish().unwrap();
 
 		let output = moq_net::broadcast::Info::default().produce();
 		let mut track = output.create_track("video/120p", info).unwrap();
@@ -1882,7 +1882,7 @@ mod tests {
 			..Range::default()
 		}]));
 		track.start_at(HOUR).unwrap();
-		stand_in(&track, HOUR).finish().unwrap();
+		stand_in(&track, &fills, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 		let start = fills.requested_fill().await.unwrap();
@@ -1963,7 +1963,7 @@ mod tests {
 			.with_order(order)]),
 		);
 		track.start_at(HOUR).unwrap();
-		stand_in(&track, HOUR).finish().unwrap();
+		stand_in(&track, &fills, HOUR).finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 		let start = fills.requested_fill().await.unwrap();
@@ -2043,8 +2043,8 @@ mod tests {
 			.with_order(moq_net::track::Order::Ascending)]),
 		);
 		track.start_at(10).unwrap();
-		let live = track
-			.append_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
+		let live = fills
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap();
 		live.finish().unwrap();
 		let waiter = kio::Waiter::noop();
@@ -2057,8 +2057,8 @@ mod tests {
 		while let Poll::Ready(Ok(Some(_))) = reader.poll_recv_group(&waiter) {}
 
 		// The live path delivers group 7, and the reader never reads again to pick it up.
-		let seven = track
-			.append_group(Frame::new(moq_net::Timestamp::from_millis(7).unwrap(), &b"x"[..]))
+		let seven = fills
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(7).unwrap(), &b"x"[..]))
 			.unwrap();
 		seven.finish().unwrap();
 
@@ -2333,7 +2333,7 @@ mod tests {
 		let track = broadcast
 			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut group = stand_in(&track, 0);
+		let mut group = stand_in(&track, &track.requests(), 0);
 		let guard = active.attach(&active.rendition(&rung));
 
 		// The second frame cannot be expressed in the container's timescale, so it

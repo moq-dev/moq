@@ -5849,7 +5849,11 @@ impl Writer<'_> {
 			return Err(Error::FrameTooLarge);
 		}
 		// A request not yet accepted has no timescale to place the frame by.
-		TrackState::modify(self.0)?.info.as_ref().ok_or(Error::NotFound)?.rescale(timestamp)
+		TrackState::modify(self.0)?
+			.info
+			.as_ref()
+			.ok_or(Error::NotFound)?
+			.rescale(timestamp)
 	}
 
 	fn create_group(&self, mut frame: frame::Frame) -> Result<group::Producer> {
@@ -6014,7 +6018,6 @@ impl Writer<'_> {
 		state.commit_group(&group.handle());
 		Ok(Some((Received::Group(group), adopted)))
 	}
-
 
 	/// Skip `groups`, returning the cached keys it left alone.
 	fn skip_received(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
@@ -6246,10 +6249,9 @@ impl Producer {
 		Writer(&self.state)
 	}
 
-
 	/// [`Requests::create_group`] without holding a handle: for tests of a cache that takes
 	/// groups in any order, which leaves the keys below it neither owed nor skipped.
-	#[cfg(test)]
+	#[cfg(all(test, feature = "async"))]
 	pub(crate) fn create_group(&self, frame: frame::Frame) -> Result<group::Producer> {
 		self.writer().create_group(frame)
 	}
@@ -6269,6 +6271,7 @@ impl Producer {
 
 	/// A group at `group.start` with no frame yet, unless a live group holds it: a received
 	/// copy whose frames arrive after it opens.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
 	pub(crate) fn claim_unopened(&self, group: group::Info) -> Result<Option<group::Producer>> {
 		self.writer().claim_unopened(group)
 	}
@@ -6699,6 +6702,7 @@ impl Producer {
 
 	/// Record that the publisher gave up `groups` with `err`, at any start; the public form is
 	/// [`Requests::drop_groups`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
 	pub(crate) fn drop_groups(&self, groups: ops::Range<u64>, err: StreamError) {
 		self.give_up(groups, Hole::drop(err));
 	}
@@ -6725,12 +6729,14 @@ impl Producer {
 	}
 
 	/// Skip `groups` at any start; the public form is [`Requests::skip_groups`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
 	pub(crate) fn skip_groups(&self, groups: ops::Range<u64>) {
 		self.skip_received(groups);
 	}
 
 	/// [`Self::skip_groups`], returning the cached keys it left alone: a skip naming a
 	/// group that arrived contradicts it, which a subscriber reports.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
 	pub(crate) fn skip_received(&self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		self.writer().skip_received(groups)
 	}
@@ -14981,6 +14987,7 @@ impl Subscriber {
 	/// pre-lite-07 wire's start does: the group containing it is out of range then. Likewise
 	/// while a live join waits on its upstream's answer or a group starting to place it: a
 	/// start answered before then names none for it, for good.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
 	pub(crate) fn poll_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		self.poll_start_from(true, waiter)
 	}
@@ -14988,6 +14995,7 @@ impl Subscriber {
 	/// [`Self::poll_start`] without the fill this cursor waits on: only where the source says
 	/// its feed starts, raised to the floor. A pre-lite-06 join at the latest group reaches
 	/// below its first group only for that, never for history a reader's fill asks.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "session-only"))]
 	pub(crate) fn poll_declared_start(&mut self, waiter: &kio::Waiter) -> Poll<Option<u64>> {
 		self.poll_start_from(false, waiter)
 	}

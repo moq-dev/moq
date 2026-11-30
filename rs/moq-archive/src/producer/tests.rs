@@ -190,19 +190,36 @@ async fn timed_objects_cut_at_group_boundaries_by_duration() {
 }
 
 /// A group created below one already stored is a gap, and never stalls the groups after it: the
-/// recorder reads in key order, and a local track owes nothing between the groups it holds.
+/// recorder reads in key order, and the publisher's handler names what it lacks between the
+/// groups it holds dropped.
 #[tokio::test(start_paused = true)]
 async fn a_late_group_is_a_gap_that_never_stalls_later_groups() {
 	let store = store();
 	let broadcast = broadcast::Info::new().produce();
 	let video = broadcast.create_track("video", timed()).unwrap();
+	// Held, so a group below the newest may still be created; it answers every miss as dropped.
+	let writer = video.requests();
+	let handler = writer.clone();
+	tokio::spawn(async move {
+		while let Ok(fill) = handler.requested_fill().await {
+			fill.drop_groups(fill.start().group..fill.end());
+		}
+	});
+	let group = |frames: &[(u64, &str)]| {
+		let ((pts, payload), rest) = frames.split_first().unwrap();
+		let mut group = writer.create_group(Frame::new(ms(*pts), payload.to_string())).unwrap();
+		for (pts, payload) in rest {
+			group.write_frame(Frame::new(ms(*pts), payload.to_string())).unwrap();
+		}
+		group.finish().unwrap();
+	};
 	let config = config().with_flush(SECOND);
 	let task = spawn(&store, &broadcast, config);
 	subscribed(&video).await;
 
-	group(&video, &[(0, "a")]);
-	group(&video, &[(2000, "c")]);
-	group(&video, &[(3000, "d")]);
+	group(&[(0, "a")]);
+	group(&[(2000, "c")]);
+	group(&[(3000, "d")]);
 	settle().await;
 	// Nothing waits on 1000, so every group is stored within the flush.
 	sleep(SECOND + SECOND / 2).await;
@@ -214,7 +231,7 @@ async fn a_late_group_is_a_gap_that_never_stalls_later_groups() {
 	);
 
 	// A group below the stored ones arrives too late and stays a gap.
-	group(&video, &[(1000, "b")]);
+	group(&[(1000, "b")]);
 	let _video = video.finish().unwrap();
 	broadcast.close();
 	finished(task).await;

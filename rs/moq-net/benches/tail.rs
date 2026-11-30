@@ -48,8 +48,9 @@ impl Held {
 				moq_net::fuzz::received(&track);
 				track.finish_at(end).unwrap();
 				// Group 0 never arrives: the hole that holds the reader.
+				let writer = track.requests();
 				for key in 1..=groups as u64 {
-					track
+					writer
 						.create_group(Frame::new(moq_net::Timestamp::unscaled(key), &b"x"[..]))
 						.unwrap()
 						.finish()

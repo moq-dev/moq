@@ -1158,7 +1158,7 @@ mod tests {
 		let source_fetches = source._track.requests();
 		// The live edge, left open: a live encode that opened its copy would hold the session
 		// until it ends, which it never does here.
-		let live = media_group(&source._track, Open::Append, frames(9, 1));
+		let live = media_group(&source._track, Open::Create(&source_fetches), frames(9, 1));
 
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),

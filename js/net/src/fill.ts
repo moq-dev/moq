@@ -12,7 +12,7 @@
  * @module
  */
 import { type GetPromise, type Getter, Signal } from "@moq/signals";
-import { NotFound, StreamCode, toStreamCode } from "./error.ts";
+import { NotFound, type Skipped, StreamCode, type TimestampMismatch, toStreamCode } from "./error.ts";
 import type { Info as FrameInfo, Producer as FrameProducer } from "./frame.ts";
 import type { Frame, Producer as GroupProducer } from "./group.ts";
 import { cutRun, hooks, insertRun, runGaps, runsFrom } from "./internal.ts";

@@ -853,7 +853,7 @@ mod tests {
 		tokio::time::advance(delay).await;
 		tokio::task::yield_now().await;
 		assert_eq!(decoded.lock().unwrap().len(), 1, "old picture held inside decoder");
-		// Created rather than appended, so nothing declares the starts before it skipped: a hole.
+		// A hole: the groups before it were lost.
 		let next = frame(500, true);
 		let mut buf = bytes::BytesMut::new();
 		hang::container::Frame {
@@ -862,8 +862,7 @@ mod tests {
 		}
 		.encode(&mut buf)
 		.unwrap();
-		raw.create_group(moq_net::frame::Frame::new(next.timestamp, buf.freeze()))
-			.unwrap()
+		super::super::fake::create_after_loss(&raw, moq_net::frame::Frame::new(next.timestamp, buf.freeze()))
 			.finish()
 			.unwrap();
 		let _finished = producer.finish().unwrap();
@@ -908,8 +907,8 @@ mod tests {
 			)
 			.await
 			.unwrap();
-		// Appending says nothing starts since the previous group; after a `hole`, a created group
-		// leaves the starts before it unproduced.
+		// Appending says nothing starts since the previous group; after a `hole`, the groups
+		// before it were lost.
 		let write = |stamps: Vec<u64>, hole: bool| {
 			let mut frames = stamps.into_iter().map(|ms| {
 				let frame = frame(ms, false);
@@ -922,10 +921,14 @@ mod tests {
 			let mut buf = bytes::BytesMut::new();
 			first.encode(&mut buf).unwrap();
 			let mut group = match hole {
-				true => published.create_group(moq_net::frame::Frame::new(first.timestamp, buf.freeze())),
-				false => published.append_group(moq_net::frame::Frame::new(first.timestamp, buf.freeze())),
-			}
-			.unwrap();
+				true => super::super::fake::create_after_loss(
+					&published,
+					moq_net::frame::Frame::new(first.timestamp, buf.freeze()),
+				),
+				false => published
+					.append_group(moq_net::frame::Frame::new(first.timestamp, buf.freeze()))
+					.unwrap(),
+			};
 			for frame in frames {
 				frame.write_to(&mut group).unwrap();
 			}

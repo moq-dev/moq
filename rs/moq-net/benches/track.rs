@@ -351,7 +351,9 @@ impl Fanout {
 /// A track whose readers took a far-ahead key, as the publisher writes on below it.
 struct HighKey {
 	_broadcast: broadcast::Producer,
-	track: track::Producer,
+	_track: track::Producer,
+	// Held so the keys below the far-ahead one stay owed rather than skipped.
+	writer: track::Requests,
 	subscribers: Vec<track::Subscriber>,
 	waiter: kio::Waiter,
 	payload: Bytes,
@@ -376,7 +378,8 @@ impl HighKey {
 		let waiter = kio::Waiter::noop();
 		let mut high = Self {
 			_broadcast: broadcast,
-			track,
+			writer: track.requests(),
+			_track: track,
 			subscribers: Vec::new(),
 			waiter,
 			payload: Bytes::from(vec![0; PAYLOAD]),
@@ -398,7 +401,7 @@ impl HighKey {
 
 	fn write(&self, key: u64) {
 		let group = self
-			.track
+			.writer
 			.create_group(Frame::new(Timestamp::unscaled(key), self.payload.clone()))
 			.unwrap();
 		group.finish().unwrap();
@@ -1397,7 +1400,9 @@ fn bench_parked_read(c: &mut Criterion) {
 /// shows up as a slope.
 struct Sparse {
 	_broadcast: broadcast::Producer,
-	track: track::Producer,
+	_track: track::Producer,
+	// Held so the missing keys stay owed rather than skipped.
+	writer: track::Requests,
 	sub: track::Subscriber,
 	next: u64,
 	missing: u64,
@@ -1416,7 +1421,8 @@ impl Sparse {
 		)]));
 		let mut sparse = Self {
 			_broadcast: broadcast,
-			track,
+			writer: track.requests(),
+			_track: track,
 			sub,
 			next: gaps * 2,
 			missing: 1,
@@ -1439,7 +1445,7 @@ impl Sparse {
 			false => moq_net::Timestamp::unscaled(key),
 		};
 		let group = self
-			.track
+			.writer
 			.create_group(Frame::new(timestamp, Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish().unwrap();
@@ -1656,7 +1662,9 @@ fn bench_sparse_expire(c: &mut Criterion) {
 /// cached, then a stamped survivor after them all.
 struct GapFlush {
 	_broadcast: broadcast::Producer,
-	track: track::Producer,
+	_track: track::Producer,
+	// Held so the odd keys stay owed rather than skipped.
+	writer: track::Requests,
 	sub: track::Subscriber,
 }
 
@@ -1670,8 +1678,9 @@ impl GapFlush {
 				max: Some(Duration::from_secs(3600)),
 			},
 		)]));
+		let writer = track.requests();
 		let mut hand_out = |key: u64| {
-			let group = track
+			let group = writer
 				.create_group(Frame::new(at(key), Bytes::from_static(b"x")))
 				.unwrap();
 			let Poll::Ready(Ok(Some(read))) = sub.poll_recv_group(&kio::Waiter::noop()) else {
@@ -1688,7 +1697,8 @@ impl GapFlush {
 		}
 		Self {
 			_broadcast: broadcast,
-			track,
+			_track: track,
+			writer,
 			sub,
 		}
 	}
@@ -1699,7 +1709,7 @@ impl GapFlush {
 	fn flush(&mut self) {
 		const TWO_HOURS: u64 = 7_200_000;
 		let _group = self
-			.track
+			.writer
 			.create_group(Frame::new(at(TWO_HOURS), Bytes::from_static(b"x")))
 			.unwrap();
 		let Poll::Ready(Ok(Some(read))) = self.sub.poll_recv_group(&kio::Waiter::noop()) else {
@@ -1803,7 +1813,7 @@ impl BudgetWidening {
 		let mut write = |keys: std::ops::Range<u64>| {
 			for key in keys {
 				let group = track
-					.create_group(Frame::new(at(100 * key), Bytes::from_static(b"x")))
+					.append_group(Frame::new(at(100 * key), Bytes::from_static(b"x")))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -1872,7 +1882,9 @@ fn bench_budget_widening(c: &mut Criterion) {
 /// key; see [`bench_time_end`].
 struct TimeEnd {
 	_broadcast: broadcast::Producer,
-	track: track::Producer,
+	_track: track::Producer,
+	// Held so the missing key 1 stays owed rather than skipped.
+	writer: track::Requests,
 	readers: Vec<track::Subscriber>,
 	groups: u64,
 }
@@ -1881,7 +1893,8 @@ impl TimeEnd {
 	fn new(readers: usize, groups: u64) -> Self {
 		let broadcast = broadcast::Info::default().produce();
 		let track = broadcast.create_track("bench", timed()).unwrap();
-		let zero = track
+		let writer = track.requests();
+		let zero = writer
 			.create_group(Frame::new(Timestamp::from_millis(0).unwrap(), Bytes::from_static(b"x")))
 			.unwrap();
 		zero.finish().unwrap();
@@ -1897,7 +1910,8 @@ impl TimeEnd {
 			.collect();
 		Self {
 			_broadcast: broadcast,
-			track,
+			_track: track,
+			writer,
 			readers,
 			groups,
 		}
@@ -1907,7 +1921,7 @@ impl TimeEnd {
 		let waiter = kio::Waiter::noop();
 		for key in 2..self.groups + 2 {
 			let group = self
-				.track
+				.writer
 				.create_group(Frame::new(
 					Timestamp::from_millis(key).unwrap(),
 					Bytes::from_static(b"x"),
@@ -1961,7 +1975,7 @@ impl Fills {
 		// The feed starts past every run, so each is a miss.
 		let start = runs * 2;
 		track.start_at(start).unwrap();
-		let group = track
+		let group = dynamic
 			.create_group(Frame::new(
 				Timestamp::from_millis(start).unwrap(),
 				Bytes::from_static(b"x"),
@@ -2068,7 +2082,7 @@ impl RangeFills {
 		// it its own fill, and has every range start at a time no group held places.
 		let start = ranges * (width + 1) + 1;
 		track.start_at(start).unwrap();
-		let group = track
+		let group = dynamic
 			.create_group(Frame::new(
 				Timestamp::from_millis(start).unwrap(),
 				Bytes::from_static(b"x"),
@@ -2181,7 +2195,7 @@ impl RefusedFill {
 		let mut track = broadcast.create_track("bench", timed()).unwrap();
 		let dynamic = track.requests();
 		track.start_at(Self::START).unwrap();
-		let group = track
+		let group = dynamic
 			.create_group(Frame::new(at(Self::START), Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish().unwrap();

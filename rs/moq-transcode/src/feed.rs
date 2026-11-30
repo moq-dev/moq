@@ -540,6 +540,8 @@ mod tests {
 
 		let clean = media_group(&track, Open::Append, frames(5, 2));
 		clean.finish().unwrap();
+		// The append skips the starts between, which the feed names ahead of the group.
+		assert!(matches!(listener.recv().await, Some(Item::Skip(range)) if range.end == 5 * FRAME));
 		assert_eq!(read_group(&mut listener).await, (5 * FRAME, 2, true));
 	}
 }
