@@ -89,6 +89,40 @@ already covers the sparse case the maintainer asked for. Once it lands:
    groups each widening covers, and the next scheduled Nightly on `main` after
    drop-lite06-rekey-and-timestamps lands passes the bursty rows.
 
+Measured 2026-11-30 (`/quest-start` on
+[moq-dev/moq#10037](https://github.com/moq-dev/moq/pull/10037)): step 1 is ported, and its head's
+`TrackRun::name_history` (Rust, mirrored in JS) makes it name one history run plus the 4 owed
+gaps. Step 2 ran on the Nightly runner with a temporary relay counter, branches
+`measure/audio-bursty/*`, all with the stock budgets:
+
+| Variant | Run | chromium opus bursty: target p95, trimmed ms/min | native opus bursty | Longest chromium arrival gap | Most drops within 100 ms of a widening |
+| --- | --- | --- | --- | --- | --- |
+| main, 20 ms groups | [46511821267](https://github.com/moq-dev/moq/actions/runs/46511821267) | 1002, 861 (fail) | 2052, 1954 (fail) | 808 ms at 3.5 s | 473 |
+| moq-dev/moq#10037, 20 ms groups | [46511811959](https://github.com/moq-dev/moq/actions/runs/46511811959) | 682, 460 (fail) | 852, 671 (fail) | 306 ms at 3.5 s | 292 |
+| moq-dev/moq#10037, 20 ms, lite-07 publishers, lite-06 players | [46511816801](https://github.com/moq-dev/moq/actions/runs/46511816801) | 862, 569 (fail) | 732, 541 (fail) | 332 ms at 3.5 s | 121 |
+| moq-dev/moq#10037, 100 ms groups (as is) | [46511807350](https://github.com/moq-dev/moq/actions/runs/46511807350) | 202, 0 (pass) | 192, 0 (pass) | 151 ms | 298 |
+
+The captures confirm successive opus group keys 20,000 us apart in the 20 ms runs. So the stall
+survives at 20 ms, and a widening still sends hundreds to thousands of drops (up to 2,137 before
+the next budget change at 20 ms). Two local runs with per-drop logging found the two paths the
+head's fix misses, both from lite-05/06's drop window covering keys from 0:
+
+- A budget change that lands before the SUBSCRIBE_START resolves (`Single::Waiting`): the rescan
+  it arms reports, after the start, every run `name_skipped` left untold below it, one per gap
+  and per stale cached group (852 in one 100 ms run).
+- On the relay, `join_start(floor, Duration::MAX)` stops at the copy's own feed start, so the
+  head names no history; the front's widened window then reaches below that feed start, and
+  the history comes back from upstream as one `NotFound` drop per gap from key 1 (3,229 in
+  583 ms in one 20 ms run).
+
+The fallback was tried too: a lite-05/06 publisher that sends no SUBSCRIBE_DROP fails 25 of
+`moq-net` and `moq-relay`'s tests, among them `track_tail::skipped_groups_end_without_the_grace`
+(a reader waits out the grace for each skipped key), `relay_upstream_close`, and
+`quic_sim::one_relay` and `two_relays` (a relayed track never finishes). So it is not an option
+without a substitute for those drops. What remains is step 4's fix for both paths: bound a
+lite-05/06 subscription's drop window, and its front's reach below a copy's feed start, at the
+group a no-start join is placed at under its budget, not at key 0.
+
 [lite07-finalize](/quest/m2/lite07-finalize.md) and
 [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md), the other two quests the
 maintainer's note names, are not under Required because an m0 quest may not require a later
