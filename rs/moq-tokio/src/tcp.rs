@@ -495,7 +495,7 @@ mod tests {
 	/// the suite it lacks.
 	#[tokio::test]
 	async fn tls_runs_on_a_provider_without_quic() {
-		let mut provider = (*crate::crypto::provider()).clone();
+		let mut provider = (*moq_crypto::provider::rind()).clone();
 		provider
 			.cipher_suites
 			.retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);

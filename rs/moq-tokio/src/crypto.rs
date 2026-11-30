@@ -1,10 +1,11 @@
 //! The rustls cryptography provider native MoQ applications run on.
 //!
-//! [`provider`] returns rustls' process default, or rind's when none is installed, so an
+//! [`provider`] returns rustls' process default, installing rind's when none is, so an
 //! application picks its backend (ring, aws-lc-rs in FIPS mode, OpenSSL, SymCrypt, ...) by
 //! installing it with [`rustls::crypto::CryptoProvider::install_default`] before building any
-//! config. kuic, qmux, and moq-uring read the same handle, and a QUIC dial must run on its
-//! endpoint's: build TLS configs on [`provider`] or on the endpoint's own handle.
+//! config: once MoQ has read the default, rustls refuses another install. kuic, qmux, and
+//! moq-uring read the same handle, and a QUIC dial must run on its endpoint's: build TLS configs on
+//! [`provider`] or on the endpoint's own handle.
 //!
 //! Everything the transports protect runs on that provider: the TLS handshake, QUIC packet and
 //! header protection, address-validation and stateless reset tokens, certificate fingerprints and

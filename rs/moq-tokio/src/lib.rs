@@ -11,7 +11,7 @@
 //! [`client::Client`] connects to relays, [`server::Server`] accepts connections, and
 //! [`mdns`] finds peers on the local network.
 //!
-//! Cryptography runs on rustls' process-default provider, or rind's when none is installed: see
+//! Cryptography runs on rustls' process-default provider, installing rind's when none is: see
 //! [`crypto`]. rind checks CPU support during TLS setup and returns an error naming a missing CPU
 //! feature. Older x86_64 CPUs and aarch64 boards without crypto extensions use rind's software
 //! paths; aarch64 requires NEON. Armv7 is supported.

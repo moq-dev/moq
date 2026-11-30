@@ -1048,7 +1048,7 @@ mod tests {
 	/// A secret on a provider with no SHA-256 suite refuses to advertise instead of panicking.
 	#[tokio::test]
 	async fn a_secret_needs_sha256() {
-		let mut provider = (*crate::crypto::provider()).clone();
+		let mut provider = (*moq_crypto::provider::rind()).clone();
 		provider.cipher_suites.retain(|suite| {
 			suite.tls13().is_some_and(|suite| {
 				suite.common.hash_provider.algorithm() != rustls::crypto::hash::HashAlgorithm::SHA256

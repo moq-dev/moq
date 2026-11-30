@@ -11,18 +11,26 @@ use rustls::crypto::{
 /// A shared rustls crypto provider.
 pub type Provider = Arc<CryptoProvider>;
 
-/// Return the process's rustls provider, or rind's when none is installed.
+/// Return rustls' process-default provider, first installing rind's when none is installed.
 ///
-/// Read when a config is built: installing a provider afterwards leaves that config on the one it
-/// read. Install yours with [`CryptoProvider::install_default`] before building any.
+/// Every config the transports build reads this one handle, so a dial always runs on its
+/// endpoint's provider. Install yours with [`CryptoProvider::install_default`] before anything
+/// calls this, as rustls' own builders require: afterwards, rustls refuses another install.
 pub fn provider() -> Provider {
-	match CryptoProvider::get_default() {
-		Some(installed) => installed.clone(),
-		None => rind(),
+	if let Some(installed) = CryptoProvider::get_default() {
+		return installed.clone();
 	}
+	// Another thread may install first, which leaves the default set all the same.
+	let _ = rind_rustls::default_provider().install_default();
+	CryptoProvider::get_default()
+		.expect("a default was just installed")
+		.clone()
 }
 
-/// Return rind's rustls provider, whatever the process installed.
+/// Return a rind rustls provider, whatever the process installed.
+///
+/// For crypto that stays on rind. It is not the handle [`provider`] installs, so the transports
+/// never build on it.
 pub fn rind() -> Provider {
 	static RIND: LazyLock<Provider> = LazyLock::new(|| Arc::new(rind_rustls::default_provider()));
 	RIND.clone()
@@ -32,7 +40,7 @@ pub fn rind() -> Provider {
 ///
 /// Keeps a provider the process already installed, which it is entitled to.
 pub fn install_default() {
-	let _ = Arc::unwrap_or_clone(rind()).install_default();
+	provider();
 }
 
 /// SHA-256, HMAC-SHA256, and HKDF-SHA256 from one of a provider's TLS 1.3 SHA-256 suites.
@@ -99,11 +107,11 @@ mod tests {
 	#[test]
 	fn rind_is_shared() {
 		assert!(Arc::ptr_eq(&rind(), &rind()));
+		// The first read installs rind, and every later read and install keeps that handle.
+		let first = provider();
+		assert!(CryptoProvider::get_default().is_some_and(|installed| Arc::ptr_eq(installed, &first)));
 		install_default();
-		// A second install keeps the first provider.
-		install_default();
-		// Once installed, every caller reads the same handle.
-		assert!(Arc::ptr_eq(&provider(), &provider()));
+		assert!(Arc::ptr_eq(&provider(), &first));
 	}
 
 	/// The provider's primitives match rind's own, so keys and tokens derived from an unchanged
