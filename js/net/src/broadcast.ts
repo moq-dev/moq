@@ -460,6 +460,7 @@ export class Producer {
 	constructor() {
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
+			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options) => subscribe(this.#state, name, options),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),
@@ -628,6 +629,7 @@ export class Consumer {
 		this.#state.consumers++;
 		const view: Produced = {
 			localDatagrams: !this.#state.unheld,
+			distinguishesKinds: !this.#state.unheld,
 			subscribe: (name, options) => subscribe(this.#state, name, options),
 			resolveTrackInfo: (name, hold) => resolveTrackInfo(this.#state, name, hold),
 			largest: (name, timescale) => largest(this.#state, name, false, timescale),

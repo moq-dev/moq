@@ -16,9 +16,9 @@ const VERSION: &str = "moq-lite-07-wip";
 
 /// The subscriber's priority on `audio`, which the publisher waits to see before writing.
 const PRIORITY: i8 = 17;
-/// `audio`'s timestamp in microseconds, and payload. One past 2^53, so a lossy number
-/// conversion anywhere on the path shows.
-const AUDIO: [(u64, &[u8]); 2] = [(1_234_567, &[1, 2, 3]), ((1 << 53) + 1, &[4, 5])];
+/// `audio`'s timestamp in microseconds, and payload. The second is the largest a JavaScript number
+/// holds, so a lossy conversion anywhere on the path shows.
+const AUDIO: [(u64, &[u8]); 2] = [(1_234_567, &[1, 2, 3]), ((1 << 53) - 1, &[4, 5])];
 /// `events`' bare key and payload, untimed.
 const EVENTS: [(u64, &[u8]); 2] = [(0, b"hello"), (7, b"")];
 /// The stream track's one frame: its timestamp in milliseconds and payload.

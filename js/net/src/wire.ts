@@ -24,6 +24,11 @@ import { checkName } from "./util/utf8.ts";
 export interface Broadcast {
 	/** Whether datagram metadata comes from an application rather than a peer's kindless SUBSCRIBE. */
 	localDatagrams: boolean;
+	/**
+	 * Whether the source keeps a name's stream track and datagram track apart: a local one, or a
+	 * moq-lite 07 peer's. The others carry both kinds of a name on one subscription.
+	 */
+	distinguishesKinds: boolean;
 	datagrams(name: string): datagram.Consumer;
 	liveDatagrams(name: string): datagram.Consumer | undefined;
 	/** Create a datagram track, listed unless `listed` is false, as a session's track riding a stream track's subscription. */
@@ -200,7 +205,7 @@ export function registerWire(handle: object, view: View): void {
 /** Replace selected operations on a broadcast's package-private view. */
 export function overrideBroadcastWire(
 	handle: broadcast.Consumer,
-	overrides: Partial<Pick<Broadcast, "resolveTrackInfo" | "fetchGroup">>,
+	overrides: Partial<Pick<Broadcast, "resolveTrackInfo" | "fetchGroup" | "distinguishesKinds">>,
 ): void {
 	const view = views.get(handle);
 	if (!view) throw new Error("broadcast has no wire view");

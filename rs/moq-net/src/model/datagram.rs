@@ -528,6 +528,9 @@ pub struct Consumer {
 	delegated: bool,
 }
 
+/// A datagram with the key a legacy hop delivered it under, if one did.
+type Delivered = (Datagram, Option<u64>);
+
 impl Consumer {
 	/// Join a live track, or `None` once it ended.
 	fn join(name: Arc<str>, state: &kio::Shared<State>, stats: stats::Scope, priority: Option<i8>) -> Option<Self> {
@@ -610,7 +613,7 @@ impl Consumer {
 	}
 
 	/// [`Self::poll_recv`] with the key a legacy hop delivered the datagram under, if one did.
-	pub(crate) fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<(Datagram, Option<u64>)>>> {
+	pub(crate) fn poll_recv_wire(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Delivered>>> {
 		let cursor = self.cursor;
 		let state = ready!(self.state.poll(waiter, |state| {
 			match state.end.is_some() || state.has_next(cursor) {

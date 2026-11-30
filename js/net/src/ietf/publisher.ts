@@ -516,8 +516,11 @@ export class Publisher {
 		// Before any await, so a subscriber waiting on this priority is not stuck behind setup.
 		// A transport without datagrams never asks: the lookup would open an upstream
 		// subscription nothing here can carry.
+		// Set once the stream track answers a source that keeps the kinds apart: this draft keys
+		// a datagram and a group the same way, so the stream track alone answers its name.
+		let suppressed = false;
 		const datagramOf = () => {
-			if (DatagramStream.maxDatagramSize(this.#quic) === 0) return;
+			if (suppressed || DatagramStream.maxDatagramSize(this.#quic) === 0) return;
 			const local = wireOf(broadcast).localDatagrams;
 			const consumer = local
 				? broadcast.datagrams(msg.trackName)
@@ -543,6 +546,11 @@ export class Publisher {
 					: streamInfo,
 				left.signal,
 			);
+			if (selected.kind === "stream" && wireOf(broadcast).distinguishesKinds) {
+				suppressed = true;
+				datagrams?.close();
+				datagrams = undefined;
+			}
 			if (selected.kind === "datagram") {
 				track.close();
 				datagramTrack = new TrackProducer(msg.trackName).accept(selected.info);
@@ -1207,8 +1215,9 @@ export class Publisher {
 		const left = hooks.datagramClosed(datagrams);
 		try {
 			for (;;) {
-				const datagram = await datagrams.recv();
-				if (!datagram) return;
+				const next = await hooks.recvDatagramWire(datagrams);
+				if (!next) return;
+				const { datagram, wire } = next;
 				let body: Uint8Array;
 				try {
 					body = await encodeDatagram(
@@ -1216,6 +1225,7 @@ export class Publisher {
 						{
 							trackAlias: options.alias,
 							publisherPriority: toWire(publisher),
+							wire,
 						},
 						version,
 					);

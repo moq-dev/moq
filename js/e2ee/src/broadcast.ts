@@ -50,7 +50,7 @@ export class Producer {
 	}
 
 	/**
-	 * Create a protected datagram track in its own namespace and sequence space, or `undefined`
+	 * Create a protected datagram track in its own namespace, keyed by timestamp, or `undefined`
 	 * while the broadcast already holds a live one of that name.
 	 */
 	async createDatagrams(

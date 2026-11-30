@@ -13,11 +13,9 @@ import { DatagramWindow } from "./window.ts";
 
 /** A decrypted datagram. */
 export interface Datagram {
-	/** The datagram track's own sequence. */
-	sequence: bigint;
 	/**
-	 * Presentation timestamp, or on a scale-less track {@link Time.Timestamp.unscaled} at the
-	 * sequence. Not authenticated.
+	 * Presentation timestamp, which is the datagram's identity and keys its encryption. On a
+	 * scale-less track it is {@link Time.Timestamp.unscaled} at that key.
 	 */
 	timestamp: Time.Timestamp;
 	/** Decrypted application bytes. */
@@ -29,18 +27,18 @@ export interface Datagram {
  *
  * - `datagram`: authenticated plaintext.
  * - `authentication`: the datagram failed to authenticate; dropped, track continues.
- * - `duplicate`: the sequence was already opened inside the retained window; dropped, track continues.
- * - `identity`: the sequence is above `2^53-1`; dropped, track continues.
+ * - `duplicate`: the timestamp was already opened inside the retained window; dropped, track continues.
+ * - `identity`: the timestamp's value is above `2^53-1`; dropped, track continues.
  * - `oversize`: the payload is shorter than the tag or longer than the datagram cap; dropped, track continues.
  */
 export type Event =
 	| { kind: "datagram"; datagram: Datagram }
-	| { kind: "authentication"; sequence: bigint }
-	| { kind: "duplicate"; sequence: bigint }
-	| { kind: "identity"; sequence: bigint }
-	| { kind: "oversize"; sequence: bigint };
+	| { kind: "authentication"; timestamp: bigint }
+	| { kind: "duplicate"; timestamp: bigint }
+	| { kind: "identity"; timestamp: bigint }
+	| { kind: "oversize"; timestamp: bigint };
 
-/** Encrypts a datagram track under its name's datagram key and independent sequence space. */
+/** Encrypts a datagram track under its name's datagram key, keyed by timestamp. */
 export class Producer {
 	/** The physical track name. */
 	readonly name: string;
@@ -72,33 +70,24 @@ export class Producer {
 		return this.#inner.closed;
 	}
 	/**
-	 * Encrypt a payload at the next datagram sequence, returning that sequence.
-	 *
-	 * A scale-less track has no time, so there `timestamp` is {@link Time.Timestamp.unscaled} at the
-	 * sequence to write, as with {@link insert}.
+	 * Encrypt a payload at `timestamp`, which must rise above every earlier write's value: the
+	 * value is the nonce, so reusing one is refused before encryption. Refuses predictable failures
+	 * before spending the key.
 	 */
-	async append(timestamp: Time.Timestamp, plaintext: Uint8Array): Promise<bigint> {
-		const sequence = timestamp.scale === undefined ? BigInt(timestamp.value) : this.#next;
-		await this.insert(sequence, timestamp, plaintext);
-		return sequence;
-	}
-	/**
-	 * Encrypt at an explicit unused sequence, refusing predictable failures before allocating it.
-	 * On a scale-less track `timestamp` is {@link Time.Timestamp.unscaled} at `sequence`.
-	 */
-	async insert(sequence: bigint, timestamp: Time.Timestamp, plaintext: Uint8Array): Promise<void> {
+	async write(timestamp: Time.Timestamp, plaintext: Uint8Array): Promise<void> {
 		if (this.#finished || this.#aborted) throw this.#aborted ?? new Error("datagram track is closed");
-		checkGroup(sequence);
-		if (sequence < this.#next) throw new Failure("reuse");
-		const at = NetTrack.rescaleIn(this.#info, timestamp, sequence);
-		const iv = this.#key.admitSeal(sequence, 0, plaintext.byteLength, MAX_DATAGRAM_PAYLOAD);
-		this.#next = sequence + 1n;
+		const at = NetTrack.rescale(this.#info, timestamp);
+		const key = at.key ?? BigInt(at.value);
+		checkGroup(key);
+		if (key < this.#next) throw new Failure("reuse");
+		const iv = this.#key.admitSeal(key, 0, plaintext.byteLength, MAX_DATAGRAM_PAYLOAD);
+		this.#next = key + 1n;
 		const owned = plaintext.slice();
 		return this.#pump.run(async () => {
 			if (this.#aborted) throw this.#aborted;
 			const payload = await this.#key.encrypt(iv, owned);
 			if (this.#aborted) throw this.#aborted;
-			this.#inner.insert({ sequence, timestamp: at, payload });
+			this.#inner.write({ timestamp: at, payload });
 		});
 	}
 	/** Finish after every queued write, refusing new writes immediately. */
@@ -161,22 +150,24 @@ export class Consumer {
 		if (this.#closed) return;
 		const datagram = await this.#inner.recv();
 		if (!datagram || this.#closed) return;
-		const { sequence, timestamp, payload } = datagram;
-		if (this.#window.isDuplicate(sequence)) return { kind: "duplicate", sequence };
+		const { timestamp, payload } = datagram;
+		const key = timestamp.key ?? BigInt(timestamp.value);
+		if (this.#window.isDuplicate(key)) return { kind: "duplicate", timestamp: key };
 		let plaintext: Uint8Array;
 		try {
-			const iv = this.#key.admitOpen(sequence, 0, payload.byteLength, MAX_DATAGRAM_PAYLOAD);
+			const iv = this.#key.admitOpen(key, 0, payload.byteLength, MAX_DATAGRAM_PAYLOAD);
 			plaintext = await this.#pump.run(() => this.#key.decrypt(iv, payload));
 		} catch (err) {
 			if (this.#closed) return;
 			if (!(err instanceof Failure)) throw err;
 			const kind = err.code;
-			if (kind === "authentication" || kind === "identity" || kind === "oversize") return { kind, sequence };
+			if (kind === "authentication" || kind === "identity" || kind === "oversize")
+				return { kind, timestamp: key };
 			throw err;
 		}
 		if (this.#closed) return;
-		this.#window.mark(sequence);
-		return { kind: "datagram", datagram: { sequence, timestamp, plaintext } };
+		this.#window.mark(key);
+		return { kind: "datagram", datagram: { timestamp, plaintext } };
 	}
 	/** Release this consumer's demand and wake its pending reads. */
 	close(): void {

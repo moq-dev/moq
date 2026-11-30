@@ -9116,7 +9116,7 @@ mod tests {
 			let payload = |key, size| {
 				lite::Datagram {
 					subscribe: 1,
-					sequence: Some(key).filter(|_| !version.has_datagram_tracks()),
+					sequence: (!version.has_datagram_tracks()).then_some(key),
 					timestamp: key,
 					payload: bytes::Bytes::from(vec![0; size]),
 				}

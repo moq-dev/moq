@@ -50,10 +50,11 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 				while (datagrams.priority.peek() !== 17) await datagrams.priority.changed();
 				expect(info.priority).toBe(streams && alpn !== ALPN_07_WIP ? 0 : -7);
 				const stamp = Timestamp.fromMicros(1234567);
-				const key = (1n << 53n) + 1n;
-				datagrams.insert({ sequence: key, timestamp: stamp, payload: new Uint8Array([7, 8]) });
-				const received = await reader.recv();
-				expect(received?.sequence).toBe(key);
+				datagrams.write({ timestamp: stamp, payload: new Uint8Array([7, 8]) });
+				const next = await hooks.recvDatagramWire(reader);
+				const received = next?.datagram;
+				// A lite-05/06 body names its sequence, the unrescaled timestamp key; lite-07 has none.
+				expect(next?.wire).toBe(alpn === ALPN_07_WIP ? undefined : 1234567n);
 				expect(received?.timestamp?.asMicros()).toBe(streams && alpn !== ALPN_07_WIP ? 1234000 : 1234567);
 				expect(received?.payload).toEqual(new Uint8Array([7, 8]));
 				if (track) {
@@ -140,10 +141,10 @@ test("lite-07 bounds and prioritizes independent createWritable datagram queues"
 		while (datagrams.priority.peek() !== 19) await datagrams.priority.changed();
 		// The publisher opens a track's queue after writing its DATAGRAMS_INFO, so the reader can
 		// see the info first: a datagram through each queue is what proves both are open.
-		datagrams.append(Timestamp.unscaled(0n), new Uint8Array([0]));
-		expect((await reader.recv())?.sequence).toBe(0n);
+		datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: new Uint8Array([0]) });
+		expect((await reader.recv())?.timestamp.key).toBe(0n);
 		await second.info();
-		other.append(Timestamp.unscaled(0n), new Uint8Array([1]));
+		other.write({ timestamp: Timestamp.unscaled(0n), payload: new Uint8Array([1]) });
 		await second.recv();
 		expect(pair.server.sendStreams.datagrams).toHaveLength(2);
 		const queue = pair.server.sendStreams.datagrams.find(
@@ -156,10 +157,10 @@ test("lite-07 bounds and prioritizes independent createWritable datagram queues"
 		expect(pair.server.sendStreams.datagrams.find((other) => other !== queue)?.sendOrder).toBe(
 			sendOrder({ priority: 31, publisher: 7 }),
 		);
-		// Type, Subscribe ID, Sequence, and the bare Timestamp each occupy one byte here.
-		datagrams.append(Timestamp.unscaled(1n), new Uint8Array(897));
-		datagrams.append(Timestamp.unscaled(2n), new Uint8Array(896));
-		expect((await reader.recv())?.sequence).toBe(2n);
+		// Type, Subscribe ID, and the bare Timestamp each occupy one byte here.
+		datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: new Uint8Array(898) });
+		datagrams.write({ timestamp: Timestamp.unscaled(2n), payload: new Uint8Array(897) });
+		expect((await reader.recv())?.timestamp.key).toBe(2n);
 	} finally {
 		second.close();
 		reader.close();
@@ -201,7 +202,7 @@ for (const alpn of [ALPN_05, ALPN_06])
 				reader.setPriority(37);
 				while (datagrams.priority.peek() !== 37) await datagrams.priority.changed();
 				grouped.close();
-				datagrams.append(Timestamp.unscaled(0n), new Uint8Array([2]));
+				datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: new Uint8Array([2]) });
 				expect((await reader.recv())?.payload).toEqual(new Uint8Array([2]));
 				datagrams.finish();
 				track.finish();
@@ -280,10 +281,10 @@ test("lite-06: a request cancelled behind the shared datagram writer sends nothi
 		await Promise.all([a.info(), b.info()]);
 		while (first.priority.peek() === undefined || second.priority.peek() === undefined)
 			await Promise.race([first.priority.changed(), second.priority.changed()]);
-		first.append(Timestamp.unscaled(0n), Uint8Array.of(0xaa));
+		first.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xaa) });
 		while (sent.length === 0) await settle();
 		// The second request now waits on the writer the first one holds.
-		second.append(Timestamp.unscaled(0n), Uint8Array.of(0xbb));
+		second.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(0xbb) });
 		await settle();
 		b.close();
 		while (second.priority.peek() !== undefined) await second.priority.changed();
@@ -369,10 +370,10 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 			reader.setPriority(5);
 			try {
 				while (datagrams.priority.peek() !== 5) await datagrams.priority.changed();
-				datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+				datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 				if (finish) datagrams.finish();
 				await reader.info();
-				if (!finish) datagrams.append(Timestamp.unscaled(1n), Uint8Array.of(2));
+				if (!finish) datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: Uint8Array.of(2) });
 				expect((await reader.recv())?.payload).toEqual(Uint8Array.of(1));
 				if (finish) {
 					// The end waits out the grace a late datagram gets.
@@ -412,7 +413,7 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 		try {
 			await reader.info();
 			while (datagrams.priority.peek() !== 5) await datagrams.priority.changed();
-			datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+			datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 			datagrams.finish();
 			expect((await reader.recv())?.payload).toEqual(Uint8Array.of(1));
 			// The end waits out the grace a late datagram gets.
@@ -455,7 +456,8 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 		try {
 			await reader.info();
 			while (datagrams.priority.peek() !== 5) await datagrams.priority.changed();
-			for (let i = 0; i < BURST; i++) datagrams.append(Timestamp.unscaled(i), Uint8Array.of(i));
+			for (let i = 0; i < BURST; i++)
+				datagrams.write({ timestamp: Timestamp.unscaled(i), payload: Uint8Array.of(i) });
 			datagrams.finish();
 			const counted = (async () => {
 				let count = 0;
@@ -677,10 +679,10 @@ test("lite-07: an unanswered track's datagrams don't delay another track's last"
 		const request = await requested;
 		if (!request) throw new Error("the request never reached the handler");
 		const a = request.accept({});
-		for (let i = 0; i < 40; i++) a.append(Timestamp.unscaled(i), Uint8Array.of(i));
+		for (let i = 0; i < 40; i++) a.write({ timestamp: Timestamp.unscaled(i), payload: Uint8Array.of(i) });
 		// "a"'s datagrams reach the subscriber ahead of "b"'s.
 		while (sends.peek() < 40) await sends.changed();
-		b.append(Timestamp.unscaled(0n), Uint8Array.of(9));
+		b.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(9) });
 		b.finish();
 		expect((await readerB.recv())?.payload).toEqual(Uint8Array.of(9));
 		expect(await readerB.recv()).toBeUndefined();

@@ -86,4 +86,4 @@ A grouped authentication failure ends the track with `Failure` code `authenticat
 datagram that fails to open is dropped as an `identity`, `oversize`, or `authentication`
 event and the track continues. Every subscription through
 one consuming generation shares each key's AEAD budget, so resubscribing cannot reset it. A consumer keeps a
-1024-bit datagram duplicate window below the greatest sequence it opened.
+1024-bit datagram duplicate window below the greatest timestamp value it opened.

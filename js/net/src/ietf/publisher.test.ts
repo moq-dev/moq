@@ -3910,10 +3910,11 @@ test("a SUBSCRIBE pauses without demand and resumes as a new subscriber", async 
 	}
 });
 
+// The source here is a datagram-only name: one with a stream track of the same name answers with
+// that track alone, as its kinds are kept apart.
 test("a paused relay subscription reacquires its upstream datagrams", async () => {
 	const source = new OriginProducer();
 	const route = source.route(Path.from("test"));
-	const track = defined(route.broadcast.createTrack("audio", {}));
 	const datagrams = defined(route.broadcast.createDatagrams("audio", {}));
 	const upstream = createMockTransportPair(ALPN.DRAFT_18);
 	const url = new URL("https://localhost/resume");
@@ -3955,14 +3956,14 @@ test("a paused relay subscription reacquires its upstream datagrams", async () =
 		await RequestOk.decode(client.reader, V22);
 	};
 	try {
-		datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+		datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 		expect((await received.read()).done).toBe(false);
 		await forward(2n, false);
-		while (track.subscription.peek() !== undefined) await track.subscription.changed();
+		while (datagrams.priority.peek() !== undefined) await datagrams.priority.changed();
 		const before = upstream.client.sendStreams.bidi.length;
 		await forward(4n, true);
 		expect(upstream.client.sendStreams.bidi.length).toBe(before + 1);
-		datagrams.append(Timestamp.unscaled(1n), Uint8Array.of(2));
+		datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: Uint8Array.of(2) });
 		const next = await received.read();
 		if (!next.value) throw new Error("no resumed relay datagram");
 		expect((await ObjectDatagram.decode(next.value, V22)).body).toEqual({ payload: Uint8Array.of(2) });
@@ -4001,7 +4002,7 @@ test.each(["writable", "createWritable"] as const)(
 				clients.push(client);
 			}
 			for (const [i, producer] of producers.entries()) {
-				producer.append(Timestamp.unscaled(0n), Uint8Array.of(i));
+				producer.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(i) });
 				const next = await received.read();
 				if (!next.value) throw new Error("missing concurrent datagram");
 				const decoded = await ObjectDatagram.decode(next.value, V22);
@@ -4042,7 +4043,7 @@ test("a paused IETF subscription leaves a blocked datagram write", async () => {
 		}),
 	);
 	try {
-		datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+		datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 		await started.promise;
 		const parameters = new Parameters();
 		parameters.forward = false;
@@ -4085,14 +4086,14 @@ test("a datagram-only SUBSCRIBE releases demand on pause and resumes", async () 
 		};
 		try {
 			if (!startPaused) {
-				datagrams.append(Timestamp.unscaled(0n), Uint8Array.of(1));
+				datagrams.write({ timestamp: Timestamp.unscaled(0n), payload: Uint8Array.of(1) });
 				expect((await received.read()).done).toBe(false);
 				await forward(2n, false);
 			}
 			while (datagrams.priority.peek() !== undefined) await datagrams.priority.changed();
-			datagrams.append(Timestamp.unscaled(1n), Uint8Array.of(2));
+			datagrams.write({ timestamp: Timestamp.unscaled(1n), payload: Uint8Array.of(2) });
 			await forward(4n, true);
-			datagrams.append(Timestamp.unscaled(2n), Uint8Array.of(3));
+			datagrams.write({ timestamp: Timestamp.unscaled(2n), payload: Uint8Array.of(3) });
 			const next = await received.read();
 			if (!next.value) throw new Error("no resumed datagram");
 			const decoded = await ObjectDatagram.decode(next.value, V22);

@@ -892,6 +892,12 @@ export const hooks: {
 	closeUnusedDatagrams: (producer: datagram.Producer) => boolean;
 	/** A datagram track's properties, once accepted. */
 	datagramInfo: (producer: datagram.Producer) => datagram.Info | undefined;
+	/** Write a datagram a legacy hop delivered under `wire`, so a hop to the same kind of peer sends that key again. */
+	writeDatagramWire: (producer: datagram.Producer, datagram: datagram.Datagram, wire: bigint) => void;
+	/** The next datagram with the key a legacy hop delivered it under, if one did. */
+	recvDatagramWire: (
+		consumer: datagram.Consumer,
+	) => Promise<{ datagram: datagram.Datagram; wire?: bigint } | undefined>;
 	/** Follow this consumer's subscriber priority for transport scheduling. */
 	datagramPriority: (consumer: datagram.Consumer) => Getter<number>;
 	/** Forward data carried by an existing stream without contributing another subscription's demand. */
@@ -1693,6 +1699,12 @@ export const hooks: {
 		throw new Error("datagram module not loaded");
 	},
 	datagramInfo: () => {
+		throw new Error("datagram module not loaded");
+	},
+	writeDatagramWire: () => {
+		throw new Error("datagram module not loaded");
+	},
+	recvDatagramWire: () => {
 		throw new Error("datagram module not loaded");
 	},
 	observeDatagrams: () => {
