@@ -698,15 +698,20 @@ impl Record {
 			let (next, step) = match self.reported.get_key_value(&end) {
 				Some((run, Report::Final)) => {
 					// Count distinct runs overlapping this reported run up to the folding
-					// threshold so alternating served groups and drops under one coalesced
-					// `Report::Final` run compact under debt.
+					// threshold, so what one coalesced `Report::Final` run holds inside, such as
+					// groups served between drops or a verdict per group, compacts under debt.
 					let span = end..run.end;
 					let mut extra = self.delivered.count_runs_in(span.clone(), 2);
-					if extra < 2 && fold == Fold::Debt {
+					if fold == Fold::Debt {
 						extra += self.written_off.overlapping(&span).take(2 - extra).count();
-						if extra < 2 && self.skipped.next_from(end).is_some_and(|key| key < run.end) {
-							extra += 1;
-						}
+						extra += count_runs(&span, 2 - extra, |key| {
+							let start = self.skipped.next_from(key)?;
+							Some((start, self.skipped.run_end(start)))
+						});
+						extra += count_runs(&span, 2 - extra, |key| {
+							let start = beside.next_held(key)?;
+							Some((start, beside.given_up_end(start)))
+						});
 					}
 					(run.end, 1 + extra)
 				}
@@ -765,6 +770,20 @@ impl Record {
 		}
 		Stretch { end, runs, gaps }
 	}
+}
+
+/// How many runs `next` finds in `span`, up to `limit`: `next(key)` is the lowest held key
+/// from `key` on, with one past its run when it knows it.
+fn count_runs(span: &Range<u64>, limit: usize, next: impl Fn(u64) -> Option<(u64, Option<u64>)>) -> usize {
+	let mut count = 0;
+	let mut at = span.start;
+	while count < limit
+		&& let Some((start, end)) = next(at).filter(|(start, _)| *start < span.end)
+	{
+		count += 1;
+		at = end.filter(|end| *end > start).unwrap_or(start + 1);
+	}
+	count
 }
 
 #[cfg(test)]
@@ -1307,10 +1326,14 @@ mod test {
 						let end = (start + 1 + rng.below(12)).min(MAX_KEY);
 						if (start..end).all(|k| !handed.contains(&k)) {
 							let withdrawable = rng.below(2) == 0;
+							let expected: Vec<u64> = (start..end).filter(|k| !reported.contains_key(k)).collect();
+							let mut got = Vec::new();
 							while let Some(gap) = record.report(start..end, &Hole::Skip, withdrawable) {
-								for k in gap {
-									reported.insert(k, Report::Final);
-								}
+								got.extend(gap);
+							}
+							assert_eq!(got, expected, "seed {seed}: skip {start}..{end}");
+							for k in got {
+								reported.insert(k, Report::Final);
 							}
 							for k in start..end {
 								skipped.insert(k);
@@ -1331,11 +1354,14 @@ mod test {
 							true => Report::Withdrawable,
 							false => Report::Final,
 						};
+						let expected: Vec<u64> = (start..end).filter(|k| !reported.contains_key(k)).collect();
+						let mut got = Vec::new();
 						while let Some(gap) = record.report(start..end, &hole, withdrawable) {
-							for k in gap {
-								assert!(!reported.contains_key(&k), "seed {seed}: duplicate report at {k}");
-								reported.insert(k, expected_report);
-							}
+							got.extend(gap);
+						}
+						assert_eq!(got, expected, "seed {seed}: drop {start}..{end}");
+						for k in got {
+							reported.insert(k, expected_report);
 						}
 					}
 					// Tell a range final.
@@ -1582,6 +1608,61 @@ mod test {
 			!record.told(3),
 			"remaining budget-retired keys stay out of report floor"
 		);
+	}
+
+	/// A reader that started at a sparse live edge and handed nothing out, whose reports
+	/// coalesced into one final run, pays a debt with what it holds inside that run: the
+	/// verdicts `beside` kept, or the cached groups it skipped as stale, one per group.
+	#[test]
+	fn debt_folds_what_a_coalesced_report_holds_inside() {
+		struct GivenUp(RangeSet<u64>);
+		impl Beside for GivenUp {
+			fn runs(&self) -> u64 {
+				self.0.len() as u64
+			}
+			fn given_up_end(&self, key: u64) -> Option<u64> {
+				self.0.get(&key).map(|run| run.end)
+			}
+			fn next_held(&self, key: u64) -> Option<u64> {
+				self.0
+					.overlapping(&(key..u64::MAX))
+					.next()
+					.map(|run| run.start.max(key))
+			}
+			fn forget(&mut self, folded: Range<u64>) {
+				self.0.remove(folded);
+			}
+		}
+		const BASE: u64 = 1_000_003;
+		const GROUPS: u64 = 100;
+		const SPACING: u64 = 17;
+		for skipped in [false, true] {
+			let (pool, track) = account();
+			let mut record = Record::default();
+			let mut beside = GivenUp(RangeSet::new());
+			record.tell(BASE..BASE + GROUPS * SPACING, Report::Final);
+			for n in 0..GROUPS {
+				let key = BASE + n * SPACING;
+				match skipped {
+					true => record.skipped.insert(key, Duration::from_secs(1)),
+					false => beside.0.insert(key..key + 1),
+				}
+			}
+			let reader = || Standing {
+				from: BASE,
+				..Standing::default()
+			};
+			record.settle(|| track.clone(), &mut beside, reader());
+			owe(&track, pool.used());
+			record.settle(|| track.clone(), &mut beside, reader());
+			assert!(
+				beside.0.is_empty(),
+				"skipped={skipped}: beside kept {} runs",
+				beside.0.len()
+			);
+			assert_eq!(record.skipped.runs(), 0, "skipped={skipped}");
+			assert!(record.runs() <= 2, "skipped={skipped}: {} runs", record.runs());
+		}
 	}
 
 	/// Under pool debt, a withdrawable stale report stops `final_end` (never advancing `floor`

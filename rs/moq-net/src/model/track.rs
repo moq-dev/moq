@@ -38106,11 +38106,7 @@ mod test {
 					if received {
 						producer.received();
 					}
-					let sub_cfg = match max_delay {
-						Some(max) => Subscription::default().with_max(max),
-						None => Subscription::default(),
-					};
-					let mut subscriber = Some(producer.subscribe(sub_cfg));
+					let mut subscriber = Some(producer.subscribe(Subscription::default().with_max(max_delay)));
 					let mut ordered = match reader {
 						Reader::Ordered => subscriber.take().map(Subscriber::ordered),
 						_ => None,

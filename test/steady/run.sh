@@ -91,6 +91,11 @@ if ((SECONDS_RUN / INTERVAL - (WARMUP + INTERVAL - 1) / INTERVAL + 1 < MIN_SAMPL
     echo "error: --seconds, --warmup and --interval leave fewer than $MIN_SAMPLES samples after warm-up" >&2
     exit 2
 fi
+# Each frame moves about 2.2 KiB, so a slower source leaves a healthy chain under MIN_FLOW.
+if ((FPS < 30)); then
+    echo "error: --fps ($FPS) below 30 moves too little media for the flow check" >&2
+    exit 2
+fi
 
 for tool in cargo ffmpeg curl python3; do
     command -v "$tool" >/dev/null 2>&1 || {
