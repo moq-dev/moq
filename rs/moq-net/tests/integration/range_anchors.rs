@@ -324,13 +324,10 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 	let _track = track.finish().unwrap();
 }
 
-/// A time end between two groups ends an ordered read once the publisher created a group past
-/// it: handing that group out would have passed the starts between. Through the publisher's own
-/// origin that is its own state. A lite-07 copy ends there only on what its wire proves, the
-/// starts between skipped, which an appending publisher's SUBSCRIBE_SKIP and GROUP_END say. A
-/// publisher creating groups out of order says nothing, so the copy, and any arrival read of a
-/// track created that way, waits for a group that may still come. A group created below the
-/// end after an ordered read ended is late, as for any key the read passed.
+/// A time end between two groups ends a read once the starts between are accounted for, which
+/// an appending publisher's skips say, locally and on a lite-07 copy's wire (SUBSCRIBE_SKIP and
+/// GROUP_END). A publisher creating groups out of order says nothing, so every read of a track
+/// created that way, local or relayed, waits for a group that may still come.
 #[kio::test]
 async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 	let between = range(Some(1500), Some(1999));
@@ -346,7 +343,7 @@ async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 	};
 	let lite07 = Some("moq-lite-07-wip");
 	for (version, how, ended) in [
-		(None, ordered(false), true),
+		(None, ordered(false), false),
 		(None, ordered(true), true),
 		(None, arrival(false), false),
 		(None, arrival(true), true),

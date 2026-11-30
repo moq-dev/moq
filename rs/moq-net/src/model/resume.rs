@@ -6484,9 +6484,7 @@ mod test {
 			routes.serve(a.consume());
 			let mut sub = subscribe(if routed { &logical } else { &a }, Duration::from_secs(1));
 			for second in 0..4 {
-				let mut group = a.create_empty(group::Info { start: second * 1000 }).unwrap();
-				group.write_frame(ts(second * 1000), b"x".as_ref()).unwrap();
-				group.finish().unwrap();
+				append(&a, second * 1000);
 			}
 			assert_eq!(drain(&mut sub, true), [2000, 3000], "routed={routed}");
 			assert_eq!(sub.take_stale().groups, 2, "routed={routed}");
@@ -9075,6 +9073,21 @@ mod test {
 		group.finish().unwrap();
 	}
 
+	/// Append group `key`, which says every key below it never produced is skipped.
+	fn append(track: &track::Producer, key: u64) {
+		let mut group = track.append_empty(ts(key)).unwrap();
+		group.write_frame(ts(key), b"x".as_ref()).unwrap();
+		group.finish().unwrap();
+	}
+
+	/// Move `track`'s wall clock on by `duration`.
+	fn elapse(track: &track::Producer, duration: Duration) {
+		track.broadcast().pool.step(duration);
+	}
+
+	/// A budget the tests pass with [`elapse`], so a key never produced is given up.
+	const SHORT: Duration = Duration::from_millis(50);
+
 	/// The group a peek reserves, to take later.
 	fn peek(sub: &mut track::Subscriber, ordered: bool) -> track::Reserved {
 		let Poll::Ready(Ok(Some(reserved))) = sub.poll_peek_group(ordered, track::Pick::Next, &kio::Waiter::noop())
@@ -9577,14 +9590,15 @@ mod test {
 	}
 
 	/// A front's key-order reader reports a group that lands on its copy after the read passed
-	/// its key, as old, with when it landed, and never one it handed out.
+	/// its key, as old, with when it landed, and never one it handed out. A key the copy's
+	/// publisher never produced is waited for within the budget, then passed.
 	#[test]
 	fn a_front_reports_a_late_arrival_as_a_gap() {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let a = copy();
 		routes.serve(a.consume());
-		let mut sub = subscribe(&logical, HOUR).ordered();
+		let mut sub = subscribe(&logical, SHORT).ordered();
 		let waiter = kio::Waiter::noop();
 		let read = |sub: &mut track::Ordered| -> Vec<String> {
 			let mut items = Vec::new();
@@ -9600,7 +9614,9 @@ mod test {
 		};
 		write(&a, 0);
 		write(&a, 5);
-		assert_eq!(read(&mut sub), ["group 0", "group 5"]);
+		assert_eq!(read(&mut sub), ["group 0"], "1 may still be created");
+		elapse(&a, 2 * SHORT);
+		assert_eq!(read(&mut sub), ["group 5"]);
 		write(&a, 3);
 		assert_eq!(read(&mut sub), ["gap 3..4 (old, landed true)"]);
 		write(&a, 6);
@@ -9621,6 +9637,7 @@ mod test {
 		rest.write_frame(ts(0), b"x".as_ref()).unwrap();
 		rest.finish().unwrap();
 		write(&a, 2);
+		a.skip_groups(1..2);
 		routes.serve(a.consume());
 		let mut sub = logical
 			.consume()
@@ -9656,7 +9673,7 @@ mod test {
 		let routes = Producer::new();
 		let outer = logical(&routes);
 		routes.serve(inner.consume());
-		let mut sub = subscribe(&outer, HOUR).ordered();
+		let mut sub = subscribe(&outer, SHORT).ordered();
 		let waiter = kio::Waiter::noop();
 		let read = |sub: &mut track::Ordered| -> Vec<String> {
 			let mut items = Vec::new();
@@ -9670,7 +9687,9 @@ mod test {
 		};
 		write(&b, 0);
 		write(&b, 5);
-		assert_eq!(read(&mut sub), ["group 0", "group 5"]);
+		assert_eq!(read(&mut sub), ["group 0"], "1 may still be created");
+		elapse(&b, 2 * SHORT);
+		assert_eq!(read(&mut sub), ["group 5"]);
 		write(&b, 3);
 		assert_eq!(read(&mut sub), ["gap 3..4 (old)"]);
 	}
@@ -9722,8 +9741,8 @@ mod test {
 		a.clone().abort(Error::Cancel).unwrap();
 		// Published in order, so its ordered cursor waits on no group between.
 		let b = copy();
-		write(&b, 80);
-		write(&b, 120);
+		append(&b, 80);
+		append(&b, 120);
 		routes.serve(b.consume());
 		assert_eq!(drain(&mut sub, true), [120]);
 	}
@@ -9769,8 +9788,8 @@ mod test {
 		a.clone().abort(Error::Cancel).unwrap();
 		let b = copy();
 		b.skip_groups(11..31);
-		write(&b, 80);
-		write(&b, 120);
+		append(&b, 80);
+		append(&b, 120);
 		routes.serve(b.consume());
 		assert_eq!(drain(&mut sub, true), [120]);
 	}
@@ -9846,6 +9865,7 @@ mod test {
 		};
 		write(&a, 50);
 		write(&a, 60);
+		a.skip_groups(51..60);
 		assert_eq!(read(&mut sub), ["group 50", "group 60"]);
 		for key in (0..40).step_by(2) {
 			write(&a, key);
@@ -10791,9 +10811,10 @@ mod test {
 		let mut sub = subscribe(&logical, HOUR);
 		write(&a, 0);
 		write(&a, 2);
+		a.skip_groups(1..2);
 		assert_eq!(drain(&mut sub, false), [2, 0]);
 		let b = copy();
-		write(&b, 2);
+		append(&b, 2);
 		write(&b, 3);
 		routes.serve(b.consume());
 		assert_eq!(drain(&mut sub, true), [3]);
@@ -10819,6 +10840,7 @@ mod test {
 					.now_or_never()
 					.unwrap()
 					.unwrap();
+				a.skip_groups(0..1);
 				let mut one = a.create_empty(group::Info { start: 1 }).unwrap();
 				one.write_frame(ts(1), b"x".as_ref()).unwrap();
 				let one = one.finish().unwrap();
@@ -10855,8 +10877,11 @@ mod test {
 					routes.serve(a.consume());
 					let mut sub = subscribe(if nested { &outer } else { &inner }, HOUR);
 					write(&a, 0);
+					a.skip_groups(1..2);
 					if late {
 						write(&a, 3);
+					} else {
+						a.skip_groups(3..4);
 					}
 					drain(&mut sub, ordered);
 					let mut two = a.create_empty(group::Info { start: 2 }).unwrap();
@@ -11047,7 +11072,7 @@ mod test {
 		assert_eq!(drain(&mut sub, true), [0]);
 		let b = copy();
 		routes.serve(b.consume());
-		write(&b, 2);
+		append(&b, 2);
 		assert_eq!(drain(&mut sub, true), [2]);
 		assert_eq!(drain(&mut sub, true), Vec::<u64>::new());
 		assert_eq!(copies(&routes), 1);
@@ -12131,9 +12156,11 @@ mod test {
 			let mut sub = subscribe(&logical, HOUR);
 			// The boundary group, which the serving route has nothing of yet, so it comes from
 			// the replaced one.
+			a.skip_groups(0..8);
 			let mut open = a.create_empty(group::Info { start: 8 }).unwrap();
 			open.write_frame(ts(8), b"a".as_ref()).unwrap();
 			let b = copy();
+			b.skip_groups(0..8);
 			let dynamic = b.requests();
 			routes.serve(b.consume());
 
