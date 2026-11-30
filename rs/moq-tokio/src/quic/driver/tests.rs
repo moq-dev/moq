@@ -2131,6 +2131,23 @@ async fn close_does_not_wait_on_a_dead_driver() {
 	drop(dead);
 }
 
+/// An embedder can keep an endpoint past its runtime and close it from a thread with none: the
+/// stopped runtime already ended every connection, so the close returns, and its stall timer is
+/// never polled on the stopped runtime.
+#[test]
+fn close_after_its_runtime_stopped_returns() {
+	let _guard = subscribe();
+
+	let runtime = rt_threaded();
+	let (server, _conns) = runtime.block_on(async {
+		let server = endpoint();
+		let conns = connect_self(&server).await;
+		(server, conns)
+	});
+	drop(runtime);
+	futures::executor::block_on(server.close(0u32.into(), "done"));
+}
+
 /// A client that gives up a dial before its first flight leaves the server an Initial that
 /// already carries its close, which the server accepts. That connection is no longer active, so
 /// closing the server does not wait out a handshake timeout on it.

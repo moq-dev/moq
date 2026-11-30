@@ -365,12 +365,13 @@ impl Endpoint {
 	async fn wait_all_draining_reporting(&self) {
 		let wait = self.wait_all_draining();
 		tokio::pin!(wait);
-		// Armed on the endpoint's runtime, not the caller's, which may have none.
-		let stall = self.inner.runtime.sleep(CLOSE_STALL);
-		tokio::pin!(stall);
+		// The drain is polled first, and the timer armed only once it pends, on the endpoint's
+		// runtime rather than the caller's, which may have none. A runtime that stopped has ended
+		// every connection, so its close never reaches the timer.
 		tokio::select! {
+			biased;
 			() = &mut wait => return,
-			() = &mut stall => {}
+			() = async { self.inner.runtime.sleep(CLOSE_STALL).await } => {}
 		}
 		self.inner.report_stall();
 		wait.await;
