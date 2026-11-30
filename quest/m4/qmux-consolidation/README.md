@@ -17,6 +17,12 @@ Superseded 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit
 
 Joins `m4` (behind the release cut) because consolidation and formal proofs are internal architecture and verification work with no blocking release consumer. Split into three independently completable quests: sans-IO core unification (`core.md`), shared async handles (`handles.md`), and `kio::model` plus Rust-to-JS conformance verification (`verify.md`).
 
+The [kuic-repo](/quest/m3/kuic-repo/README.md) split moves qmux and kuic to
+moq-dev/kuic after the cut while `js/qmux`, moq-tokio, and moq-uring stay.
+Before starting `handles` or `verify` after that move, re-plan them for it:
+a handle layer shared across repositories becomes public kuic API, and the
+conformance vectors live in one repository that the other's tests fetch.
+
 ## Related
 
 - [A runtime-free QUIC driver](/quest/m4/quic-sansio-driver.md) - builds on the shared handle layer later
