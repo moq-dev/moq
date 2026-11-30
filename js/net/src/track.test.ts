@@ -443,8 +443,8 @@ test("ordered owed holes follow zero, narrowed, unlimited, and publisher budgets
 	}
 });
 
-// The budget dates the hole from when the reader first waited on it, so a wake partway there
-// (a timer, another group, an update) must not push the deadline out.
+// The budget dates the hole from when its successor arrived, not from when the reader began
+// waiting, so a wake partway there (a timer, another group, an update) must not push it out.
 test("an ordered owed hole is given up at its deadline however the clock steps there", async () => {
 	for (const steps of [[1000], [999, 1000], [500, 1000], [250, 500, 750, 1000]]) {
 		const clock = manualTime(0);
@@ -454,6 +454,7 @@ test("an ordered owed hole is given up at its deadline however the clock steps t
 			putGroup(producer, 0n);
 			putGroup(producer, 2n);
 			expect(drainOrdered(reader)).toEqual([0n]);
+			await clock.advanceTo(200);
 			const pending = reader.nextGroup();
 			for (const at of steps.slice(0, -1)) {
 				await clock.advanceTo(at);
