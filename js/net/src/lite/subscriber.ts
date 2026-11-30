@@ -32,6 +32,7 @@ import {
 	type Arriving,
 	hiddenBelow,
 	hooks,
+	insertRun,
 	NO_MAX_DELAY,
 	type Run,
 	removeRun,
@@ -54,6 +55,7 @@ import { Deadline } from "../util/deadline.ts";
 import { isAbandoned, unwanted } from "../util/demand.ts";
 import { max, min, UNBOUNDED } from "../util/key.ts";
 import { LIMITS, type Limits, SlotMap, Slots } from "../util/limits.ts";
+import { Sorted } from "../util/sorted.ts";
 import { Budget } from "../util/yield.ts";
 import {
 	AT_KEYS,
@@ -258,6 +260,8 @@ interface SubscribeEntry {
 	// Where each live range's SUBSCRIBE_START says it starts on lite-07, by Range
 	// ID, undefined for one with nothing to deliver.
 	starts: Map<bigint, bigint | undefined>;
+	// The greatest intervening group known for each unanswered Time start, by Range ID.
+	timeFloors?: Map<bigint, bigint>;
 	// The tick the copy recorded each live join range's answer at, by Range ID (see
 	// `hooks.answerJoin`): one with none is still unanswered.
 	joinTicks: Map<bigint, number>;
@@ -267,8 +271,8 @@ interface SubscribeEntry {
 	joinBudgets: Map<bigint, number>;
 	// The first group the ranges last sent ask for, which a lite-07 declaration answers.
 	floor?: bigint;
-	// What `#declare` last declared, so an unchanged one is not declared again.
-	declared?: { start?: bigint | null; requested?: bigint };
+	// What `#declareFeed` last declared, so an unchanged one is not declared again.
+	declared?: { start?: bigint | null; requested?: bigint; feed: readonly Run[] };
 	// The exclusive group end every live range the SUBSCRIBE and each SUBSCRIBE_UPDATE asked ended at,
 	// undefined once one followed the live edge or two ended apart: the cap a lite-07 stale drop is
 	// recorded within, so a reader capped alike settles on it. The wire does not say which update a
@@ -1838,7 +1842,8 @@ export class Subscriber {
 		}
 		// Lite-06+ resolves where the feed starts only with SUBSCRIBE_START, so a relay serving
 		// this copy holds its first group until the answer arrives.
-		if (resolvesStart(this.version)) hooks.startTrack(producer, { requested: msg.startGroup });
+		if (resolvesStart(this.version) && !hasRanges(this.version))
+			hooks.startTrack(producer, { requested: msg.startGroup });
 		// Lite-07 names every start, so the copy and its tail wait for the wire rather than a grace.
 		if (hasSkip(this.version)) hooks.proveTrack(producer);
 		const live = new LiveRanges(this.version, msg.ranges ?? []);
@@ -1871,6 +1876,7 @@ export class Subscriber {
 			broadcast: msg.broadcast,
 			consumedId: state.consumedId,
 		};
+		if (hasRanges(this.version)) this.#declareFeed(entry);
 		if (hasDatagrams(this.version) && !hasDatagramTracks(this.version) && state.consumer && state.legacyKey) {
 			const info = { priority: producer.priority, timescale: framing.scale };
 			const pending = this.#legacyRequests.get(state.legacyKey);
@@ -3010,6 +3016,7 @@ export class Subscriber {
 	// last groups arrive. The publisher must declare the end before FIN unless we cancelled
 	// locally; resets and malformed responses reject.
 	private async runResponses(stream: Stream, entry: SubscribeEntry): Promise<void> {
+		let observed: Sorted<bigint, bigint> | undefined;
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			// The publisher answered, so its demand stands on the subscription from here.
@@ -3035,8 +3042,20 @@ export class Subscriber {
 			if ("start" in resp) {
 				if (hasRanges(this.version)) {
 					this.#started(entry, resp.start);
+					const { id, largest } = resp.start;
+					if (typeof largest === "object" && entry.live.get(id)) {
+						const group = largest.position.group;
+						observed ??= new Sorted(
+							(key) => key,
+							(a, b) => (a < b ? -1 : a > b ? 1 : 0),
+						);
+						if (observed.floor(group) !== group) observed.insert(group);
+					}
 					// The rest of a burst already here is recorded before applying it once.
-					if (!startBuffered(stream.reader, this.version)) this.#applyStarts(entry);
+					if (!startBuffered(stream.reader, this.version)) {
+						this.#applyStarts(entry, observed);
+						observed = undefined;
+					}
 				} else {
 					// Before lite-07 the one start answers the subscription, and says the feed is live.
 					if (entry.start !== undefined) throw new ProtocolViolation("duplicate SUBSCRIBE_START");
@@ -3118,7 +3137,7 @@ export class Subscriber {
 			const asked = entry.fillIds.has(id) ? fillRun(range) : undefined;
 			if (asked) {
 				const skipped = max(asked.start, min(start ?? asked.end, asked.end));
-				entry.tail.account(asked.start, skipped);
+				// The tail uses each range's own START. Another range can still owe this prefix.
 				entry.fills?.skip(asked, asked.start, skipped);
 			}
 		}
@@ -3128,19 +3147,15 @@ export class Subscriber {
 	// feed starts, the tail, and the starts the copy's readers resolve against. Once per burst, since
 	// each pass walks every range, so one per START would cost the square of the ranges. Mirrors the
 	// Rust `ServeLoop::apply_starts`.
-	#applyStarts(entry: SubscribeEntry): void {
+	#applyStarts(entry: SubscribeEntry, observed: Sorted<bigint, bigint> | undefined): void {
 		// The lowest start any range reported is the first group served; none leaves nothing owed.
 		let lowest: bigint | null = null;
 		for (const at of entry.starts.values()) if (at !== undefined && (lowest === null || at < lowest)) lowest = at;
 		entry.start = lowest;
 		// The tail judges what is owed again.
 		entry.tail.touch();
-		this.#declare(entry);
-		// The groups the SUBSCRIBE asked for below where every demand range starts are not waited
-		// for, whatever the demand asks later. One that still arrives is delivered.
-		const served = entry.declared?.start;
-		if (entry.requested !== undefined && served !== undefined && served !== null)
-			entry.tail.account(entry.requested, served);
+		this.#reportStarts(entry);
+		this.#declareFeed(entry, observed);
 	}
 
 	// The publisher never produced `[start, end)`, as a SUBSCRIBE_DROP(SKIP) says, so nothing is
@@ -3441,7 +3456,8 @@ export class Subscriber {
 				entry.fillGroups = fitted.fills;
 				entry.floor = span.start;
 				// Pending while a range the update adds awaits SUBSCRIBE_START, if it may start lower.
-				this.#declare(entry);
+				this.#reportStarts(entry);
+				this.#declareFeed(entry);
 			} else {
 				const before = wireSpan(placedAsTimes(last.ranges, last.placed));
 				// An update gets no fresh SUBSCRIBE_START, so the floor follows the requested start in
@@ -3497,10 +3513,7 @@ export class Subscriber {
 		}
 	}
 
-	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the
-	// requested floor, pending, while SUBSCRIBE_START or a range's SUBSCRIBE_START has yet to
-	// say where one starts. Mirrors the Rust `SubStream::declare`.
-	#declare(entry: SubscribeEntry): void {
+	#reportStarts(entry: SubscribeEntry): void {
 		// Where the publisher started each live range asked from a group's start, a placed join's
 		// with no max age, or from the oldest group as time 0, which a reader's time start there resolves to when the copy can't place it
 		// among its groups; and one asked as a live join, whose answer alone places that join for the
@@ -3540,7 +3553,12 @@ export class Subscriber {
 		hooks.timeStarts(entry.track, times);
 		const live = new Set(entry.live.ranges().map(wireJoin));
 		hooks.retainJoins(entry.track, (min, end) => live.has(joinKey(min, end)));
+	}
 
+	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the
+	// requested floor, pending, while SUBSCRIBE_START or a range's SUBSCRIBE_START has yet to
+	// say where one starts. Mirrors the Rust `SubStream::declare`.
+	#declareFeed(entry: SubscribeEntry, observed?: Sorted<bigint, bigint>): void {
 		let start: bigint | null = null;
 		let pending = entry.start === undefined;
 		// Only the demand's ranges say where the live feed starts, not a fill's or a probe.
@@ -3559,9 +3577,38 @@ export class Subscriber {
 			return lowest === null || range === undefined || !startsPast(range, lowest);
 		};
 		if (feeding.some((id) => !entry.starts.has(id) && lower(id))) pending = true;
-		const next = { start: pending ? undefined : start, requested: entry.floor };
+		const runs: Run[] = [];
+		const latest = entry.track.largest()?.group;
+		let timeFloors: Map<bigint, bigint> | undefined;
+		for (const id of feeding) {
+			const range = entry.live.get(id);
+			if (!range) continue;
+			const at = entry.starts.get(id);
+			if (at === undefined && entry.starts.has(id)) continue;
+			const time = range.start?.time;
+			let intervening: bigint | undefined;
+			if (at === undefined && time !== undefined) {
+				// A known group at or before the anchor excludes earlier groups even after the live edge passes it.
+				intervening = entry.timeFloors?.get(id);
+				const reported = latest !== undefined && latest <= time ? latest : observed?.floor(time);
+				if (reported !== undefined) intervening = max(intervening ?? 0n, reported);
+				if (intervening !== undefined) {
+					timeFloors ??= new Map();
+					timeFloors.set(id, intervening);
+				}
+			}
+			const asked = range.start?.absolute ?? range.start?.joined?.absolute ?? intervening ?? 0n;
+			const from = at ?? asked;
+			const end = range.end === undefined ? UNBOUNDED : (through(range.end) ?? -1n) + 1n;
+			if (from < end) runs.push({ start: from, end });
+		}
+		entry.timeFloors = timeFloors;
+		runs.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
+		const feed: Run[] = [];
+		for (const run of runs) insertRun(feed, run.start, run.end);
+		const next = { start: pending ? undefined : start, requested: entry.floor, feed };
 		const last = entry.declared;
-		if (last && last.start === next.start && last.requested === next.requested) return;
+		if (last && last.start === next.start && last.requested === next.requested && sameRuns(last.feed, feed)) return;
 		entry.declared = next;
 		hooks.startTrack(entry.track, next);
 	}

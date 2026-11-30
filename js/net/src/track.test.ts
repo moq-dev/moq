@@ -6978,6 +6978,162 @@ test("the counted aggregates match a full fold of every subscriber", async () =>
 	}
 });
 
+test("a lite-07 fill refusal below the old start waits for the widened feed", async () => {
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	hooks.proveTrack(producer);
+	const requests = producer.requests();
+	const reader = producer.subscribe({ ranges: [{ start: 3n }] });
+	const arrive = (key: bigint) => {
+		const group = hooks.receiveGroup(producer, { start: key, offset: 0 });
+		group.writeFrame(textFrame("x", Timestamp.fromMillis(Number(key))));
+		group.finish();
+	};
+	const read = (key: bigint) => {
+		const next = hooks.tryRecvGroup(reader, true);
+		if (next.kind !== "group") throw new Error(`expected group ${key}, got ${next.kind}`);
+		expect(next.group.start).toBe(key);
+		next.group.close();
+	};
+	try {
+		hooks.startTrack(producer, { start: 3n, requested: 3n, feed: [{ start: 3n, end: 5n }] });
+		arrive(3n);
+		read(3n);
+		reader.update({ ranges: [{}] });
+		hooks.startTrack(producer, { start: 3n, resolved: true, feed: [{ start: 0n, end: 5n }] });
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		const fill = await requests.requestedFill();
+		if (!fill) throw new Error("expected a fill below the start");
+		expect([fill.start, fill.end]).toEqual([0n, 3n]);
+
+		// The fill range answered empty. Its answer can overtake the widened feed's groups.
+		fill.refuseGroups(0n, 3n, new StreamError(StreamCode.NotFound));
+		fill.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		hooks.startTrack(producer, { start: 0n, feed: [{ start: 0n, end: 5n }] });
+		arrive(2n);
+		read(2n);
+		arrive(0n);
+		read(0n);
+		const missing = new StreamError(StreamCode.NotFound);
+		hooks.dropTrackGroups(producer, 1n, 2n, { error: missing });
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 1n, end: 2n, error: missing });
+		arrive(4n);
+		read(4n);
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+	}
+});
+
+test("a lite-07 fill refusal settles when the covering range answers empty", async () => {
+	const producer = receivedTrack({ timescale: Timescale.MILLI });
+	hooks.proveTrack(producer);
+	const requests = producer.requests();
+	const reader = producer.subscribe({ ranges: [{}] });
+	try {
+		// The first range already answered. A pending history range may deliver older keys.
+		hooks.startTrack(producer, { start: 3n, resolved: true, feed: [{ start: 0n, end: 5n }] });
+		putGroup(producer, 3n, 3);
+		const group = await reader.recvGroup();
+		expect(group?.start).toBe(3n);
+		group?.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		const fill = await requests.requestedFill();
+		if (!fill) throw new Error("expected a fill below the start");
+		const missing = new StreamError(StreamCode.NotFound);
+		fill.refuseGroups(0n, 3n, missing);
+		fill.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+
+		// The empty answer leaves only the unrelated feed, with the same aggregate START.
+		hooks.startTrack(producer, { start: 3n, resolved: true, feed: [{ start: 3n, end: 5n }] });
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({ kind: "drop", start: 0n, end: 3n, error: missing });
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+	}
+});
+
+test("a bounded lite-07 reader ages out a deferred fill refusal", async () => {
+	const clock = manualTime(0);
+	const producer = receivedTrack();
+	hooks.proveTrack(producer);
+	const requests = producer.requests();
+	const reader = producer.subscribe(withMax({ ranges: [{ end: 2n }], delay: { max: Duration.millis(50) } }));
+	try {
+		putGroup(producer, 0n);
+		(await reader.recvGroup())?.close();
+		hooks.startTrack(producer, { start: 2n, resolved: true, feed: [{ start: 0n, end: 4n }] });
+		putGroup(producer, 2n);
+		(await reader.recvGroup())?.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		const fill = await requests.requestedFill();
+		if (!fill) throw new Error("expected a fill for the hole below the start");
+		expect([fill.start, fill.end]).toEqual([1n, 2n]);
+		fill.refuseGroups(1n, 2n, new StreamError(StreamCode.NotFound));
+		fill.close();
+		expect(hooks.tryRecvGroup(reader, true)).toEqual({ kind: "idle" });
+		const ended = reader.recvGroup();
+		expect(await isPending(ended)).toBe(true);
+		await clock.advanceTo(50);
+		expect(await ended).toBeUndefined();
+		expect(hooks.tryRecvGroup(reader, true)).toMatchObject({
+			kind: "drop",
+			start: 1n,
+			end: 2n,
+			error: { code: StreamCode.Old },
+		});
+		expect(await reader.recvGroup()).toBeUndefined();
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+		clock.installed.close();
+	}
+});
+
+test("an ordered lite-07 reader names the gap when it ages out a deferred fill refusal", async () => {
+	const clock = manualTime(0);
+	const producer = receivedTrack();
+	hooks.proveTrack(producer);
+	const requests = producer.requests();
+	const reader = producer.subscribe(latest(Duration.millis(50))).ordered();
+	try {
+		putGroup(producer, 0n);
+		const first = reader.tryNextItem();
+		expect(first).toMatchObject({ kind: "group", group: { start: 0n } });
+		if (first?.kind === "group") first.group.close();
+
+		hooks.startTrack(producer, { start: 2n, resolved: true, feed: [{ start: 0n, end: 4n }] });
+		putGroup(producer, 2n);
+		expect(reader.tryNextItem()).toBeUndefined();
+		const fill = await requests.requestedFill();
+		if (!fill) throw new Error("expected a fill for the hole below the start");
+		expect([fill.start, fill.end]).toEqual([1n, 2n]);
+		fill.refuseGroups(1n, 2n, new StreamError(StreamCode.NotFound));
+		fill.close();
+		expect(reader.tryNextItem()).toBeUndefined();
+
+		await clock.advanceTo(50);
+		expect(reader.tryNextItem()).toMatchObject({
+			kind: "gap",
+			start: 1n,
+			end: 2n,
+			error: { code: StreamCode.Old },
+		});
+		const next = reader.tryNextItem();
+		expect(next).toMatchObject({ kind: "group", group: { start: 2n } });
+		if (next?.kind === "group") next.group.close();
+	} finally {
+		reader.close();
+		requests.close();
+		producer.close();
+		clock.installed.close();
+	}
+});
+
 // A fill asked for a kept-out key is withdrawn once the reader's range moves: what the new range
 // still owes is asked again only once that read would otherwise end. Mirrors the Rust
 // `a_kept_out_fill_is_withdrawn_when_the_range_moves`.

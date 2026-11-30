@@ -436,7 +436,7 @@ Fixed on `main` since:
 - Interop's `Stream credit in browsers`, `Released wire compatibility`, and the lite-05 case that failed `Relay fills` ([moq-dev/moq#9953](https://github.com/moq-dev/moq/pull/9953))
 
 Owned elsewhere:
-- the lite-07 race `Relay fills` reaches once lite-05 is gone, by [relay-fill-below-start](/quest/m0/interop-green/relay-fill-below-start.md) ([moq-dev/moq#10020](https://github.com/moq-dev/moq/pull/10020))
+- the lite-07 race `Relay fills` reaches once lite-05 is gone, by the relay fill fix ([moq-dev/moq#10020](https://github.com/moq-dev/moq/pull/10020))
 - quinn `handshakeloss`, by the later-PTO stall ([moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017))
 - Smoke's upstream Docker interop, by [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)
 - the paired bench regressions, every one triaged on 11-29 above
