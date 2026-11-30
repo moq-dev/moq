@@ -662,8 +662,13 @@ impl<S: Stream> Publish<S> {
 		} = import;
 		// Reserve the broadcast path before telling the client the publish succeeded:
 		// if the origin refuses `path`, reject cleanly instead of accepting and then
-		// dropping the connection a moment later.
-		let mut publisher = match Publisher::new(origin, path.as_str(), ingest.catalog()) {
+		// dropping the connection a moment later. A forward's route stays hidden until the
+		// remote accepts, so viewers never switch to a broadcast the remote may refuse.
+		let options = match dial {
+			Some(_) => moq_net::origin::RouteOptions::hidden(),
+			None => moq_net::origin::RouteOptions::default(),
+		};
+		let mut publisher = match Publisher::new(origin, path.as_str(), ingest.catalog(), options) {
 			Ok(publisher) => publisher,
 			Err(err) => {
 				// Best effort, so a publisher that hung up does not hide why it was refused.
@@ -678,7 +683,13 @@ impl<S: Stream> Publish<S> {
 		let (mut forward, early) = match dial {
 			None => (None, Vec::new()),
 			Some(dial) => match self.watch(dial).await {
-				Ok((Ok(forward), early)) => (Some(forward), early),
+				Ok((Ok(forward), early)) => {
+					if let Err(err) = publisher.route.announce() {
+						publisher.abort(err.clone());
+						return Err(err.into());
+					}
+					(Some(forward), early)
+				}
 				Ok((Err(err), _)) => {
 					publisher.abort(moq_net::Error::Transport(err.to_string()));
 					let peer = self.peer;
@@ -1697,8 +1708,13 @@ struct Publisher {
 impl Publisher {
 	/// Open a broadcast at `path` under a fresh identity and prime the importer with
 	/// the FLV file header, so subsequent tags decode against an initialized demuxer.
-	fn new(origin: &origin::Producer, path: &str, config: moq_mux::catalog::Config) -> crate::Result<Self> {
-		let route = origin.route(path, moq_net::origin::RouteOptions::default())?;
+	fn new(
+		origin: &origin::Producer,
+		path: &str,
+		config: moq_mux::catalog::Config,
+		options: moq_net::origin::RouteOptions,
+	) -> crate::Result<Self> {
+		let route = origin.route(path, options)?;
 		let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), config)?;
 		let mut importer = FlvImport::new(route.broadcast().clone(), catalog.reserve());
 
@@ -1779,7 +1795,7 @@ mod tests {
 		let (packet, _) = session.send_ping_request().unwrap();
 		let mut work = VecDeque::from([ServerSessionResult::OutboundResponse(packet)]);
 		let origin = moq_tokio::origin::spawn();
-		let mut publisher = Publisher::new(&origin, "idle", Default::default()).unwrap();
+		let mut publisher = Publisher::new(&origin, "idle", Default::default(), Default::default()).unwrap();
 		let start = kio::clock::Instant::now();
 		assert!(
 			pump(
@@ -1889,7 +1905,7 @@ mod tests {
 		let (mut stream, _peer) = tokio::io::duplex(1024);
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let origin = moq_tokio::origin::spawn();
-		let mut publisher = Publisher::new(&origin, "rewind", Default::default()).unwrap();
+		let mut publisher = Publisher::new(&origin, "rewind", Default::default(), Default::default()).unwrap();
 		let mut work = VecDeque::new();
 		for (timestamp, data) in [
 			(0, &[0xaf, 0, 0x12, 0x10][..]),
@@ -1932,7 +1948,7 @@ mod tests {
 		let (mut stream, _peer) = tokio::io::duplex(1024);
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let origin = moq_tokio::origin::spawn();
-		let mut publisher = Publisher::new(&origin, "metadata", Default::default()).unwrap();
+		let mut publisher = Publisher::new(&origin, "metadata", Default::default(), Default::default()).unwrap();
 		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(ServerSessionEvent::DataReceived {
 			app_name: "live".into(),
 			stream_key: "metadata".into(),
@@ -2354,7 +2370,7 @@ mod tests {
 	}
 
 	/// An encoder that leaves while the remote is still being dialed drops the dial
-	/// unfinished, so the remote never sees a publish from a client already gone.
+	/// unfinished, and its broadcast was never announced meanwhile.
 	#[tokio::test(start_paused = true)]
 	async fn a_client_leaving_during_the_dial_drops_it() {
 		let origin = moq_tokio::origin::spawn();
@@ -2371,20 +2387,27 @@ mod tests {
 		let Some(Request::Publish(publish)) = Request::handshake(edge, peer).await.unwrap() else {
 			panic!("expected a publish request");
 		};
-		// The encoder hangs up while it waits for its reply.
-		encoder.abort();
 
 		let (dialing, mut dropped) = tokio::sync::oneshot::channel::<()>();
 		let dial = async move {
 			let _dialing = dialing;
 			std::future::pending::<Result<Forward<tokio::io::DuplexStream>>>().await
 		};
-		let start = kio::clock::now();
-		kio::clock::timeout(REQUEST_TIMEOUT, publish.forward(cam0(&origin), dial))
-			.await
+		let consumer = origin.consume();
+		let mut announced = consumer.announced();
+		let (forwarded, ()) = tokio::join!(
+			kio::clock::timeout(REQUEST_TIMEOUT, publish.forward(cam0(&origin), dial)),
+			async {
+				// The route stays hidden while the remote has yet to accept.
+				let wait = kio::clock::timeout(Duration::from_secs(1), announced.next()).await;
+				assert!(wait.is_err(), "announced before the remote accepted: {wait:?}");
+				// The encoder hangs up while it waits for its reply.
+				encoder.abort();
+			}
+		);
+		forwarded
 			.expect("the client leaving ends the wait for the remote")
 			.expect_err("the client left");
-		assert_eq!(start.elapsed(), Duration::ZERO);
 		assert_eq!(
 			dropped.try_recv(),
 			Err(tokio::sync::oneshot::error::TryRecvError::Closed),
@@ -2779,6 +2802,7 @@ mod tests {
 			&origin,
 			"live/cam0",
 			moq_mux::catalog::Config::default().with_max_age(Duration::from_secs(3)),
+			Default::default(),
 		)
 		.unwrap();
 		publisher.push(flv::TAG_VIDEO, 0, &vseq).unwrap();
