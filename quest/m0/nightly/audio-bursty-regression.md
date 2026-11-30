@@ -44,6 +44,42 @@ Public API: none expected. Wire: none expected.
 
 Updated 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes): [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) (the `lite-05/06` drop-floor workaround for 5,000 sparse timestamp-key drops) is closed as superseded by [drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md) (dropping `lite-05/06` timestamps and `Rekey`), [lite07-finalize](/quest/m2/lite07-finalize.md) (making `lite-07` the default), and [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md). Re-verify the bursty Nightly rows once those land, including a run with `lite-06` forced and sparse wire IDs (since `lite-07` publishers still write their group keys into `lite-06` headers on egress).
 
-## Waiting
+Verified 2026-11-29 (`/quest-start` takeover): the Waiting item cleared. The scheduled
+Nightlies of 11-27 ([46038678705](https://github.com/moq-dev/moq/actions/runs/46038678705),
+`f7a41c3ea5`), 11-28 ([46162157084](https://github.com/moq-dev/moq/actions/runs/46162157084),
+`f101d7908e`), and 11-29 ([46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323),
+`3be969a376`, the first with moq-dev/moq#9561 and moq-dev/moq#9746) pass `Audio quality` with all four bursty rows
+inside their budgets, which are unchanged since `5d86f05321`. On 11-29 the opus rows' target p95
+is 202 ms (chromium) and 192 ms (native), trimmed 0, and the chromium opus arrivals' largest gap
+is 130 ms (11-24's was 178 ms), so no startup gap. That is not yet the Goal's "fixed at the
+cause": the runner bisect on [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) put the
+11-25 step at [moq-dev/moq#9530](https://github.com/moq-dev/moq/pull/9530) (`f031ffec29`), where
+every budget-widening update makes a lite-05/06 publisher's drop scan give up each run between
+cached groups again, about 5,000 drops per widening for a minute of 20 ms audio, and found that
+moq-dev/moq#9561's 100 ms groups only hide it (five times fewer runs).
 
-- moq-dev/moq: the first scheduled Nightly on `main` with moq-dev/moq#9561 and moq-dev/moq#9746 runs the bursty rows; check its `Audio quality` job for the chromium and native bursty rows, and its `audio-quality-run` artifact's opus arrivals for a gap after the join
+[drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md)
+([moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)) keys lite-05/06 copies by wire
+sequence, but a publisher's lite-06 egress still writes the group's key as the wire sequence
+(`lite::Group { key }` in `rs/moq-net/src/lite/publisher.rs`), and the harness's importers key
+groups by media time (its arrivals show keys 100,000 apart, microseconds). So the harness's own
+lite-06 publishers keep putting sparse wire IDs on the relay after it lands, and the default run
+already covers the sparse case the maintainer asked for. Once it lands:
+
+1. Dispatch Nightly's `Audio quality` on a branch (as `kixel-bisect/*` branches do) three
+   times: as is; with the importers' 100 ms cut lowered to 20 ms
+   (`rs/moq-mux/src/import/track.rs`), keeping Nightly's preceding rows so the bursty rows follow
+   six 60 s rows on the same relay; and with the relay's `[listen] version` adding
+   `moq-lite-07-wip` (as `test/drain/relay.toml` does), the publishers on `--connect-version
+   moq-lite-07-wip`, and the players on lite-06, which needs no lite-07 default.
+2. Compare the native and chromium opus bursty rows against moq-dev/moq#9783's runner numbers: `3717c893a9`
+   (before moq-dev/moq#9530, 20 ms) gave target p95 232 to 252 ms and trimmed 0; `f031ffec29` gave 752 to
+   832 ms and 563 to 677 trimmed ms/min.
+3. If the 20 ms runs still stall, fix the cause in `moq-net`: a widening re-offers only the
+   groups the new budget covers instead of rescanning the whole cached history, in Rust and JS
+   (not moq-dev/moq#9783's drop-floor machinery, which the maintainer closed as superseded). Otherwise close the quest
+   with those runs as evidence.
+
+## Required
+
+- [Drop lite-05/06 timestamps and delete Rekey](/quest/m0/drop-lite06-rekey-and-timestamps.md) - keys lite-05/06 copies by wire sequence, the state the re-verification must measure
