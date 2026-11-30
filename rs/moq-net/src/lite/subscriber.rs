@@ -8598,10 +8598,10 @@ mod tests {
 	async fn only_a_local_eviction_frees_a_fetched_copy() {
 		for version in [Version::Lite05, Version::Lite06] {
 			for evicted in [false, true] {
-				// Frame 0 of group 4, stamped at 4ms, then the peer goes quiet.
+				// Frame 0 of group 4, stamped 0 as a scale-less track's are, then the peer goes quiet.
 				let mut script = Vec::new();
 				let mut encoder = crate::coding::Encoder::new(&mut script, version.into());
-				encoder.varint(crate::coding::varint::zigzag(4)).unwrap();
+				encoder.varint(crate::coding::varint::zigzag(0)).unwrap();
 				encoder.bytes(b"x").unwrap();
 				let session = crate::lite::test_transport::ScriptedSession::new(script);
 				let subscriber = Subscriber::new(SubscriberConfig {
@@ -8629,15 +8629,15 @@ mod tests {
 					name: "video".into(),
 					meta: false,
 				};
-				let info = track::Info::default()
-					.with_timescale(Timescale::MILLI)
-					.with_max_age(None);
+				let info = track::Info::default().with_timescale(None).with_max_age(None);
 				let track = track::Producer::new(Arc::new(crate::broadcast::Info::default()), "video", info.clone());
 				let dynamic = track.requests();
 				let fetch = track.consume().fetch_group(4, None);
 				let request = dynamic.requested_fill_group().await.unwrap();
 				let mut run = FetchServeRun::new(serve, request, FetchInfo::Known(info));
 				let waiter = kio::Waiter::noop();
+				let mut fetch = std::pin::pin!(fetch);
+				assert!(futures::poll!(&mut fetch).is_pending());
 				assert!(kio::Task::poll(&mut run, &waiter).is_pending());
 				let lends = fetch.await.expect("the fetch is answered").lends();
 

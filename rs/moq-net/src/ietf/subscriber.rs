@@ -7068,7 +7068,12 @@ impl RunFill {
 			}),
 			Err(err) => {
 				if let Some((_, _, producer)) = self.head.take() {
-					let _ = producer.abort(err.clone());
+					// The transport evicting the stream here is this side's cache policy, not the
+					// peer's reset.
+					let _ = match stream.evicted() {
+						true => producer.abort_local(err.clone()),
+						false => producer.abort(err.clone()),
+					};
 				}
 				Err(err)
 			}
@@ -15302,7 +15307,11 @@ mod stitch_tests {
 		/// A subscription whose SUBSCRIBE_OK declared `timescale`, or none for an untimed
 		/// track.
 		fn with_timescale(fill: Fill, scripts: Vec<Vec<u8>>, timescale: Option<Timescale>) -> Self {
-			let session = ScriptedSession::per_stream_eof(scripts);
+			Self::with_session(fill, ScriptedSession::per_stream_eof(scripts), timescale)
+		}
+
+		/// A subscription reading the streams `session` scripts.
+		fn with_session(fill: Fill, session: ScriptedSession, timescale: Option<Timescale>) -> Self {
 			let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 			let tasks = TaskSet::new();
 
@@ -17625,6 +17634,35 @@ mod stitch_tests {
 		assert_eq!(key, KEY);
 		assert_eq!(frames.len(), 1);
 		assert_eq!(frames[0].1, b"whole-0");
+	}
+
+	/// A joining FETCH stream the transport evicts here is this side's cache policy, so the
+	/// head it was writing frees its frames, while a peer's reset leaves them lent on to a
+	/// reader that could resume the group elsewhere.
+	#[kio::test]
+	async fn only_a_local_eviction_frees_a_joining_fetch_head() {
+		for evicted in [false, true] {
+			// The head's first object, then the peer goes quiet.
+			let session = ScriptedSession::per_stream(vec![fill_stream_for(FETCH, &[(KEY, &[b"head-0"])])]);
+			let h = Harness::with_session(
+				Fill::Serving(ObjectTiming::timed(Some(Timescale::MICRO))),
+				session,
+				Some(Timescale::MICRO),
+			)
+			.with_joining(FETCH);
+			let mut fill = h.stream().await;
+			let mut serving = h.subscriber.clone();
+			let mut recv = std::pin::pin!(serving.recv_fill(&mut fill));
+			assert!(futures::poll!(&mut recv).is_pending());
+			let head = h.track.consume().fetch_group(KEY, None).await.expect("the head is open");
+			let lends = head.lends();
+			h.session.close(match evicted {
+				true => crate::lite::test_transport::Close::Evicted,
+				false => crate::lite::test_transport::Close::ResetStream(0),
+			});
+			assert!(recv.await.is_err());
+			assert_eq!(lends(), !evicted, "evicted={evicted}");
+		}
 	}
 
 	/// A later object's Group ID field is a delta: 7 then 8 is 0, not 8.
