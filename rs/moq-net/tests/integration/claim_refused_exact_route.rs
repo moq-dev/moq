@@ -75,7 +75,10 @@ async fn a_track_the_claim_refused_ends_once_the_exact_route_wins() {
 	let route = node.route(PATH, origin::RouteOptions::hidden()).unwrap();
 	let producer = route
 		.broadcast()
-		.create_track("video", track::Info::default().with_timescale(moq_net::Timescale::MILLI))
+		.create_track(
+			"video",
+			track::Info::default().with_timescale(moq_net::Timescale::MILLI),
+		)
 		.unwrap();
 	let group = producer.append_next(b"x".to_vec()).unwrap();
 	group.finish().unwrap();
