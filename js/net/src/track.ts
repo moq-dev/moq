@@ -5459,9 +5459,10 @@ export class Subscriber {
 
 	// `[start, end)` cut below each live group the cache let go of inside it: a group that landed
 	// late bounds the keys below it by its own arrival, so each piece shares one successor and its
-	// newest key judges it. A cached group inside, whose head a fill may still be bringing, is a
-	// piece of its own, judged by its own end, which bounds none of the keys around it. One piece
-	// when none lies inside. Mirrors the Rust `TrackState::split_at_departed` and `Misses::stretches`.
+	// newest key judges it. A cached group inside that can be a successor cuts below it, and one with an
+	// explicit end, whose head a fill may still be bringing, is a piece of its own, judged by that end,
+	// which bounds none of the keys around it. One piece when none lies inside. Mirrors the Rust
+	// `TrackState::split_at_departed` and `Misses::stretches`.
 	#splitRun(start: bigint, end: bigint, drift: Drift): Run[] {
 		const cuts = new Set<bigint>();
 		const producer = this.#state.producer;
@@ -5475,9 +5476,15 @@ export class Subscriber {
 		}
 		const timeline = this.#state.timeline;
 		for (let i = timelineIndex(timeline, start); i < timeline.length && timeline[i].start < end; i++) {
-			const held = timeline[i].start;
-			if (held > start) cuts.add(held);
-			if (held + 1n < end) cuts.add(held + 1n);
+			const group = timeline[i];
+			const held = group.start;
+			// A failed group, or one outside the window, bounds nothing below it, though an explicit end
+			// still judges the group itself.
+			if (!hooks.groupFailed(group) && this.#judges(held, drift.scope) && held > start) cuts.add(held);
+			if (group.end !== undefined) {
+				if (held > start) cuts.add(held);
+				if (held + 1n < end) cuts.add(held + 1n);
+			}
 		}
 		const pieces: Run[] = [];
 		let from = start;
