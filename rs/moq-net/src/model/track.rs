@@ -18504,7 +18504,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: false,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		for (object, ok) in [(50, false), (100, true)] {
@@ -18572,7 +18572,7 @@ mod test {
 					first_id: 3,
 					extensions: true,
 					has_end: false,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
@@ -18608,7 +18608,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: true,
-			fetchable: true,
+			hole: None,
 			last: None,
 		};
 		// A group of `objects` objects 0.., then its END_OF_GROUP, offered each answer.
@@ -40567,7 +40567,7 @@ mod test {
 				first_id: first,
 				extensions: true,
 				has_end: true,
-				fetchable: true,
+				hole: None,
 				last: None,
 			}
 		}
@@ -41397,7 +41397,7 @@ mod test {
 			first_id: 0,
 			extensions: false,
 			has_end: false,
-			fetchable: true,
+			hole: None,
 			last: None,
 		})
 		.unwrap();

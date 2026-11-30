@@ -326,9 +326,9 @@ fn assert_capture_send(config: Config, producer: Producer) {
 
 /// A channel count alone cannot identify the speakers of a microphone array.
 fn device_layout(channels: u32) -> Result<crate::Layout, Error> {
-	match channels {
-		0..=2 => crate::Layout::from_channels(channels),
-		channels => Ok(crate::Layout::Discrete(channels)),
+	match std::num::NonZeroU32::new(channels) {
+		Some(count) if channels > 2 => Ok(crate::Layout::Discrete(count)),
+		_ => crate::Layout::from_channels(channels),
 	}
 }
 

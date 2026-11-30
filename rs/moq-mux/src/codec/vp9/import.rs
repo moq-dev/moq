@@ -12,7 +12,7 @@ use super::FrameHeader;
 /// [`catalog::Reserved`](crate::catalog::Reserved) it reserves its rendition from.
 pub struct Import {
 	// The track being produced.
-	track: crate::container::Producer<crate::catalog::hang::Container, hang::catalog::VideoConfig>,
+	track: crate::container::Producer<crate::catalog::hang::Wire, hang::catalog::VideoConfig>,
 
 	catalog: crate::codec::video::Catalog,
 }
@@ -30,7 +30,7 @@ impl Import {
 	) -> crate::Result<Self> {
 		// The hint names the container; the writer is built from that same value so the wire
 		// cannot disagree with what the rendition advertises.
-		let wire = crate::catalog::hang::Container::try_from(&hint)?;
+		let wire = crate::catalog::hang::Wire::try_from(&hint)?;
 		let catalog = crate::codec::video::Catalog::new(hint);
 		let track = reserved.video(track, wire, None)?;
 		let mut import = Self { track, catalog };
@@ -103,7 +103,7 @@ impl Import {
 	/// A finish that fails ends the track with the cause instead, so it can't be retried.
 	pub fn finish(
 		self,
-	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Container, hang::catalog::VideoConfig>> {
+	) -> crate::Result<crate::container::Finished<crate::catalog::hang::Wire, hang::catalog::VideoConfig>> {
 		self.track.finish()
 	}
 

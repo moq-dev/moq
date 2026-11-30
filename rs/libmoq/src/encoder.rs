@@ -378,7 +378,7 @@ pub unsafe extern "C" fn moq_video_encoder_encode(encoder: u32, frame: *const mo
 				}
 				moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA => moq_video::Surface::rgba(data, video.size)?,
 			};
-			let frame = moq_video::Frame::new(surface, timestamp);
+			let frame = moq_video::Frame::new(timestamp, surface);
 			crate::video::block_on(video.encoder.encode(frame))?;
 			Ok(0)
 		})

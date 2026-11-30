@@ -784,8 +784,8 @@ async fn published(
 	let video = snapshot.video.renditions.iter().next().unwrap();
 	let audio = snapshot.audio.renditions.iter().next().unwrap();
 	let containers = [
-		(video.0, crate::catalog::hang::Container::try_from(video.1).unwrap()),
-		(audio.0, crate::catalog::hang::Container::try_from(audio.1).unwrap()),
+		(video.0, crate::catalog::hang::Wire::try_from(video.1).unwrap()),
+		(audio.0, crate::catalog::hang::Wire::try_from(audio.1).unwrap()),
 	];
 
 	let mut out = [Vec::new(), Vec::new()];
@@ -3435,10 +3435,8 @@ async fn webvtt_samples_become_timed_text_with_source_metadata() {
 		.subscribe(moq_net::track::Subscription::default())
 		.await
 		.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 250_000);
 	assert_eq!(
@@ -3563,10 +3561,8 @@ async fn webvtt_kind_and_lone_cr_terminators() {
 	let (name, config) = snapshot.text.renditions.iter().next().unwrap();
 	assert_eq!(config.role, hang::catalog::TextRole::Caption);
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(
 		&frame.payload[..],
@@ -3656,10 +3652,8 @@ async fn webvtt_sub_millisecond_cue_stays_positive() {
 	let snapshot = catalog.snapshot();
 	let name = snapshot.text.renditions.keys().next().unwrap();
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(&frame.payload[..], b"WEBVTT\n\n00:00:00.250 --> 00:00:00.251\nhi\n\n");
 }
@@ -3674,10 +3668,8 @@ async fn imported_webvtt(payload: Vec<u8>) -> bytes::Bytes {
 	let snapshot = catalog.snapshot();
 	let name = snapshot.text.renditions.keys().next().unwrap();
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	reader.read_frame().await.unwrap().unwrap().payload
 }
 
@@ -3777,10 +3769,8 @@ async fn imported_ttml(
 	let snapshot = catalog.snapshot();
 	let (name, config) = snapshot.text.renditions.iter().next().unwrap();
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	(config.clone(), reader.read_frame().await.unwrap().unwrap())
 }
 
@@ -3870,10 +3860,8 @@ async fn ttml_body_begins_at_the_serialized_frame_timestamp() {
 	let snapshot = catalog.snapshot();
 	let name = snapshot.text.renditions.keys().next().unwrap();
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut reader = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	);
+	let mut reader =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let frame = reader.read_frame().await.unwrap().unwrap();
 	assert_eq!(frame.timestamp.as_micros().unwrap(), 100_000_011);
 	let payload = std::str::from_utf8(&frame.payload).unwrap();

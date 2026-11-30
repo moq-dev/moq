@@ -314,7 +314,7 @@ struct Refreshed<T> {
 }
 
 struct Container {
-	inner: import::Container<Extra>,
+	inner: import::Demuxer<Extra>,
 	driver: crate::ffi::Background,
 	children: Children,
 }
@@ -598,7 +598,7 @@ impl Publish {
 			Some(timebase) => init.with_timebase(timebases.get(&timebase).ok_or(Error::NotFound)?.clone()),
 			None => init,
 		};
-		let container = import::Container::new(broadcast.clone(), catalog.reserve(), &init)?;
+		let container = import::Demuxer::new(broadcast.clone(), catalog.reserve(), &init)?;
 		let children = children.clone();
 		let container = Container {
 			inner: container,
@@ -1901,7 +1901,7 @@ fn writable(container: &hang::catalog::Container, kind: moq_mux::container::Kind
 	if let hang::catalog::Container::Cmaf { .. } = container {
 		return Ok(());
 	}
-	let wire = moq_mux::catalog::hang::Container::new(container, kind)?;
+	let wire = moq_mux::catalog::hang::Wire::new(container, kind)?;
 	moq_mux::container::Container::writable(&wire)
 		.map_err(|err| Error::UnsupportedConfig(format!("{container:?} container: {err}")))
 }
