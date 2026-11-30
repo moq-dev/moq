@@ -71,7 +71,6 @@ import {
 	type Containing,
 	type Found,
 	type Holdings,
-	isEmpty,
 	type Join,
 	type Joining,
 	joinsLive,
@@ -79,7 +78,6 @@ import {
 	rangesEnd,
 	rangesOf,
 	rangesPolicy,
-	rangeTime,
 	UNHELD,
 	Window,
 	wireHeld,
@@ -205,19 +203,6 @@ export interface Info {
 	refresh: Refresh;
 	/** The original moq-transport publisher's draft. @internal */
 	ietf?: IetfVersion;
-	/**
-	 * Whether this copy's groups skip the rewind check, since its timestamps may be lite-05/06 send
-	 * times. Mirrors the Rust `track::Info::unchecked`.
-	 * @internal
-	 */
-	unchecked?: boolean;
-	/**
-	 * Whether this copy answers live subscriptions alone, received over lite-05/06, whose groups
-	 * no key can be asked by: a range or fetch naming a key fails with `NOT_SUPPORTED`, whatever
-	 * the cache holds. Mirrors the Rust `track::Info::legacy`.
-	 * @internal
-	 */
-	liveOnly?: boolean;
 }
 
 /**
@@ -288,8 +273,6 @@ export function authoredInfo(init: InfoInit = {}): Info {
 		priority: priorityValue(init.priority ?? DEFAULT_PRIORITY),
 		refresh: authoredRefresh(init.refresh),
 		...(init.ietf === undefined ? {} : { ietf: init.ietf }),
-		...(init.unchecked ? { unchecked: true } : {}),
-		...(init.liveOnly ? { liveOnly: true } : {}),
 	};
 }
 
@@ -928,33 +911,6 @@ type Wire = {
 	// Its upstream said where the live feed is (see `hooks.answerEdge`).
 	edge?: true;
 };
-
-// Whether `ranges` name a key: a time start or an end, which a live-only copy refuses. Mirrors the
-// Rust `Subscription::names_key`.
-function namesKey(ranges: readonly Range[]): boolean {
-	return ranges.some((range) => !isEmpty(range) && (rangeTime(range) !== undefined || range.end !== undefined));
-}
-
-// Why a live-only copy (see Info.liveOnly) refuses ranges naming a key, as its upstream would whatever
-// this cache holds.
-function liveOnlyError(): StreamError {
-	return new StreamError(StreamCode.NotSupported, { message: "the track is live only" });
-}
-
-// Close `state` with NOT_SUPPORTED if it is a live-only copy's and its ranges name a key. Called when a
-// subscriber attaches or its info lands, before any group is handed out. Mirrors the Rust
-// `Consumer::poll_ok`.
-function refuseLiveOnly(state: TrackState): boolean {
-	if (state.info.peek()?.liveOnly !== true || !namesKey(state.update.peek()?.ranges ?? [])) return false;
-	closeTrackState(state, liveOnlyError());
-	return true;
-}
-
-// Throw NOT_SUPPORTED, changing nothing, if `state` is a live-only copy's and `ranges` name a key.
-// Mirrors the Rust `Subscriber::replace`.
-function checkLiveOnly(state: TrackState, ranges: readonly Range[]): void {
-	if (state.info.peek()?.liveOnly === true && namesKey(ranges)) throw liveOnlyError();
-}
 
 // Settle a track state's closed Once. Idempotent: Once.set throws on a second settle, and a
 // Producer closing its sinks races the Subscriber closing itself (the sink is only removed from
@@ -2314,7 +2270,6 @@ export class Producer {
 		// Propagate to any sink handed out before accept (the on-demand path).
 		for (const sink of this.#sinks) {
 			sink.info.set(resolved);
-			refuseLiveOnly(sink);
 		}
 		// The info bounds the tail's grace, which judges what it still owes.
 		this.#settle();
@@ -2512,7 +2467,6 @@ export class Producer {
 		sink.drops = this.#state.drops;
 		const info = this.#state.info.peek();
 		if (info) sink.info.set(info);
-		if (refuseLiveOnly(sink)) return;
 		sink.largest.set(this.#state.largest.peek());
 		sink.first = this.#state.largest.peek()?.group;
 		sink.largestEnded.set(this.#state.largestEnded.peek());
@@ -2950,14 +2904,10 @@ export class Producer {
 			this.#drop(group.start, group.start + 1n, { error: closed });
 		});
 		const key = group.start;
-		if (this.#unchecked()) {
-			// Its timestamps may rewind, so they are not checked.
-		} else {
-			hooks.admitGroupStart(group, (start) => {
-				const late = this.#admit(key, start);
-				return () => this.#record(entry, start, late);
-			});
-		}
+		hooks.admitGroupStart(group, (start) => {
+			const late = this.#admit(key, start);
+			return () => this.#record(entry, start, late);
+		});
 		this.#cache.add(entry);
 		this.#cached.set(group.start, entry);
 		insertKey(this.#keys, group.start);
@@ -3311,11 +3261,6 @@ export class Producer {
 			if (kept.closed.peek() !== undefined) this.#detached.delete(kept);
 		}
 		this.#detachedKept = this.#detached.size;
-	}
-
-	// Whether this track's timestamps may rewind (see {@link Info.unchecked}).
-	#unchecked(): boolean {
-		return this.#state.info.peek()?.unchecked === true;
 	}
 
 	/**
@@ -3771,19 +3716,6 @@ type Walked = { own: boolean; walk: Walk };
 type Successor = { key: bigint; arrived: Instant; fate: () => Error | undefined };
 
 /**
- * How a reader reported a run, and what its wire was told. Mirrors the Rust `record::Report`:
- * `settled` is a group served, or a drop on a version with no skip. Every report is final: nothing
- * goes out over a drop.
- *
- * @internal
- */
-export interface Reported extends Run {
-	kind: "settled" | "dropped" | "skip";
-}
-
-const sameReport = (a: Reported, b: Reported) => a.kind === b.kind;
-
-/**
  * What a lite publisher told its wire about a reader's keys, kept in the reader's own
  * record so the cursor's drops and the publisher's groups consult one map. Mirrors the
  * publisher half of the Rust `record::Record`.
@@ -3795,8 +3727,8 @@ export interface WireRecord {
 	told(key: bigint): boolean;
 	/** The parts of `[start, end)` the wire was told nothing of. */
 	untold(start: bigint, end: bigint): Run[];
-	/** Record that the wire was told `report` of `[start, end)`. */
-	tell(start: bigint, end: bigint, report: Omit<Reported, "start" | "end">): void;
+	/** Record that the wire was told of `[start, end)`. */
+	tell(start: bigint, end: bigint): void;
 	/** Forget what was recorded of `[start, end)` without going out on the wire. */
 	untell(start: bigint, end: bigint): void;
 }
@@ -3910,7 +3842,10 @@ export class Subscriber {
 		budget: Budget;
 		coverage?: Coverage;
 	};
-	#reported = new Runs<Reported>(sameReport);
+	// Whether a publisher polled a resumed reader's drops: only then does it report what it
+	// hands out. A debt fold raising #floor is no sign of it. Mirrors the Rust `Logical::dropping`.
+	#resumeDropping = false;
+	#reported = new Runs<Run>(() => true);
 	// Everything below was settled for good and folded out of #reported: handed out, told, or
 	// passed, so nothing there is reported again. Mirrors the Rust `Record::floor`, which folds
 	// under pool pressure; a key-order read folds at where it is instead (see #fold).
@@ -4615,8 +4550,8 @@ export class Subscriber {
 		return {
 			told: (key) => reported.at(key) !== undefined,
 			untold: (start, end) => (start < end ? runGaps(reported.overlapping(start, end), start, end) : []),
-			tell: (start, end, report) => {
-				if (start < end) reported.set(start, end, { ...report, start, end });
+			tell: (start, end) => {
+				if (start < end) reported.set(start, end, { start, end });
 			},
 			// A front's copies forget it too, so ranges that later ask for it report it again.
 			untell: (start, end) => {
@@ -5252,8 +5187,7 @@ export class Subscriber {
 	// the track holds it now, so a reader that walked here judges no key otherwise than one that did
 	// not. That floor holds below a cached group no range covers, and an arrival read never raises its
 	// key cursor, so without this its fill verdicts since the join pile up and are judged again on
-	// every change. A scale-less track has no media time, and an unchecked one's timestamps may
-	// rewind, so their floor stays.
+	// every change. A scale-less track has no media time, so its floor stays.
 	//
 	// The walk goes piece by piece, each a run of keys judged by the same reach: a cached group alone,
 	// or the keys up to the next group cached or gone, skipping what was handed out. So it costs what
@@ -5269,7 +5203,7 @@ export class Subscriber {
 		const floor = max(delivered.runEnd(0n) ?? 0n, read);
 		const producer = this.#state.producer;
 		const edge = this.#arrivals ? undefined : drift.presentation;
-		if (!producer || edge === undefined || this.#state.info.peek()?.unchecked === true) {
+		if (!producer || edge === undefined) {
 			// Nothing pops the steps meanwhile, and the changes that would are not kept for later.
 			this.#passed = undefined;
 			return { floor, passed: floor };
@@ -5967,7 +5901,7 @@ export class Subscriber {
 			const delivered = subscriber.#delivered;
 			const edge = drift.presentation;
 			let live = max(delivered.runEnd(0n) ?? 0n, read);
-			if (edge !== undefined && subscriber.#state.info.peek()?.unchecked !== true) {
+			if (edge !== undefined) {
 				for (; live < edge.key; live++) {
 					if (delivered.has(live) || !subscriber.#judges(live, drift.scope)) continue;
 					const reach = subscriber.#reach(live, drift.end, drift.scope);
@@ -6090,6 +6024,11 @@ export class Subscriber {
 		hooks.wire = (subscriber) => subscriber.#wireRecord();
 		hooks.deliveredRuns = (subscriber) => subscriber.#delivered.runs;
 		hooks.reportedRuns = (subscriber) => subscriber.#reported.size;
+		hooks.settleIfDropping = (subscriber, key) => {
+			if (subscriber.#resume !== undefined ? subscriber.#resumeDropping : subscriber.#dropsSeen !== undefined) {
+				subscriber.#settled(key, key + 1n);
+			}
+		};
 		hooks.handedOut = (subscriber, key) => subscriber.#delivered.has(key);
 		hooks.taking = (subscriber) => {
 			// One staleness verdict for the whole walk, as the Rust `Subscriber::taking` takes.
@@ -6236,7 +6175,6 @@ export class Subscriber {
 				info: () => state.info.peek(),
 				commit: (info) => {
 					if (state.info.peek() === undefined) state.info.set(info);
-					refuseLiveOnly(state);
 				},
 				close: (abort) => {
 					closeTrackState(state, abort);
@@ -6861,7 +6799,7 @@ export class Subscriber {
 		if (start >= to) return undefined;
 		const [gap] = runGaps(this.#reported.overlapping(start, to), start, to);
 		if (!gap) return undefined;
-		this.#reported.set(gap.start, gap.end, { ...gap, kind: hole.skip ? "skip" : "dropped" });
+		this.#reported.set(gap.start, gap.end, { start: gap.start, end: gap.end });
 		return { kind: "drop", ...gap, error: hole.error, skip: hole.skip, stale: hole.stale };
 	}
 
@@ -6870,6 +6808,7 @@ export class Subscriber {
 	// one reports what its routes' copies gave up.
 	#tryDrop(): (Recv & { kind: "drop" }) | undefined {
 		if (this.#resume) {
+			this.#resumeDropping = true;
 			for (;;) {
 				// What any copy declared skipped, one the front served before too, goes first: a skip
 				// is the most authoritative verdict, so a copy's drop of the same keys, such as the
@@ -7482,7 +7421,7 @@ export class Subscriber {
 	// Record `[start, end)` as settled: handed out, or told as a gap.
 	#settled(start: bigint, end: bigint): void {
 		start = max(start, this.#floor);
-		if (start < end) this.#reported.set(start, end, { start, end, kind: "settled" });
+		if (start < end) this.#reported.set(start, end, { start, end });
 	}
 
 	// Fold the record below `at`, where a key-order read is, into the floor, held below every run
@@ -7957,10 +7896,6 @@ export class Subscriber {
 	// every other stays where it resolved. Mirrors the Rust `Subscriber::edit`.
 	#edit(edit: Edit): void {
 		const add = edit.add.map(([key, range]) => [key, rangesOf([range])[0]] as const);
-		checkLiveOnly(
-			this.#state,
-			add.map(([, range]) => range),
-		);
 		const order = this.#state.update.policy().order;
 		const moved = this.#state.update.edit({ retire: edit.retire, add, placed: edit.placed });
 		const reordered = order !== this.#state.update.policy().order;
@@ -7986,8 +7921,7 @@ export class Subscriber {
 	 * while they held it throughout; ranges replaced off a group may forget it, so ranges holding
 	 * it again may hand it out again, as a new subscription would. An arrival reader can receive
 	 * the unread groups it still holds that the new ranges take in. Changing only a live join's {@link Live.max} keeps where it joined.
-	 * On a live-only copy (see `Info.liveOnly`) ranges naming a key throw `NOT_SUPPORTED`, changing
-	 * nothing. Mirrors the Rust `Subscriber::update`.
+	 * Mirrors the Rust `Subscriber::update`.
 	 */
 	update(options: Subscription) {
 		this.#update(options, true);
@@ -7998,7 +7932,6 @@ export class Subscriber {
 	// `Subscriber::replace`.
 	#update(options: Subscription, retune: boolean): void {
 		const subscription = subscriptionDefaults(options);
-		checkLiveOnly(this.#state, subscription.ranges ?? []);
 		const order = this.#state.update.policy().order;
 		const replaced = this.#state.update.set(subscription, retune);
 		const reordered = order !== this.#state.update.policy().order;

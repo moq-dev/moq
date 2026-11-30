@@ -74,9 +74,9 @@ async fn largest_quic_key_reaches_the_subscriber() {
 				assert_eq!(got.start, key, "{alpn} relayed={relayed}");
 				let frame = got.read_frame().await.unwrap().unwrap();
 				assert_eq!(frame.payload, b"ladder".as_ref());
-				// Lite-02 carries no timestamps, so its frames carry their key.
+				// Lite-02 and lite-06 carry no timestamps, so their frames carry their key.
 				let expected = match alpn {
-					"moq-lite-02" => Timestamp::unscaled(key),
+					"moq-lite-02" | "moq-lite-06" => Timestamp::unscaled(key),
 					_ => timestamp,
 				};
 				assert_eq!(frame.timestamp, expected, "{alpn} relayed={relayed}");

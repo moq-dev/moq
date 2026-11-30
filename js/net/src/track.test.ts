@@ -1111,52 +1111,6 @@ test("an authored track defaults to a zero max age, and null is unlimited", asyn
 	);
 });
 
-// As in Rust: a copy its upstream says answers live subscriptions alone refuses a range naming a
-// key with NOT_SUPPORTED even when its cache holds the group, as a cold copy's upstream would.
-test("a live-only copy refuses a key from its cache too", async () => {
-	const producer = new TrackProducer("video").accept({ timescale: Timescale.MILLI, maxAge: null, liveOnly: true });
-	producer.appendGroup(textFrame("g5", Timestamp.fromMillis(5))).finish();
-
-	for (const ranges of [[{ start: 5n }], [{ end: 6n }]]) {
-		const keyed = producer.subscribe({ ranges });
-		const err = await keyed.recvGroup().catch((err: unknown) => err);
-		expect(err).toBeInstanceOf(StreamError);
-		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
-	}
-	// A live subscription still gets it.
-	const live = producer.subscribe();
-	expect((await live.recvGroup())?.start).toBe(5n);
-	// Narrowing it to a key later throws, changing nothing.
-	expect(() => live.update({ ranges: [{ start: 5n }] })).toThrow(
-		expect.objectContaining({ code: StreamCode.NotSupported }),
-	);
-	producer.close();
-});
-
-// The refusal lands before any read: a keyed update throws before changing the ranges, as the Rust
-// `Subscriber::update` returns `Unsupported`, and a keyed subscription to a copy that already closed
-// never gets a cached group.
-test("a live-only copy refuses a key at once, on an update or after a close", async () => {
-	const producer = new TrackProducer("video").accept({ timescale: Timescale.MILLI, maxAge: null, liveOnly: true });
-	producer.appendGroup(textFrame("g5", Timestamp.fromMillis(5))).finish();
-
-	const live = producer.subscribe();
-	expect(() => live.update({ ranges: [{ start: 5n }] })).toThrow(
-		expect.objectContaining({ code: StreamCode.NotSupported }),
-	);
-	// The live subscription keeps reading, from where it was.
-	expect((await live.recvGroup())?.start).toBe(5n);
-	producer.appendGroup(textFrame("g6", Timestamp.fromMillis(6))).finish();
-	expect((await live.recvGroup())?.start).toBe(6n);
-
-	producer.close();
-	const late = await producer
-		.subscribe({ ranges: [{ start: 5n }] })
-		.recvGroup()
-		.catch((err: unknown) => err);
-	expect((late as StreamError).code).toBe(StreamCode.NotSupported);
-});
-
 // As in Rust: a first frame its group would refuse is refused before the group exists, so nothing
 // below it is skipped and the same time can be retried with a valid frame.
 test("a refused first frame leaves its time free to retry", () => {
@@ -5288,32 +5242,23 @@ test("an endless track with gaps remembers only those within the budget", () => 
 	}
 });
 
-for (const [name, extra, checked] of [
-	["unchecked", { unchecked: true }, false],
-	// A moq-transport frame's time is its Group ID, so it cannot rewind and is checked.
-	["IETF provenance", { ietf: IetfVersion.DRAFT_22 }, true],
-] as const) {
-	test(`${name} survives normalization and ${checked ? "keeps" : "skips"} the rewind check`, () => {
-		for (const timescale of [null, Timescale.MILLI]) {
-			const info = authoredInfo({ ...extra, timescale });
-			expect(info).toMatchObject(extra);
-			expect(info.timescale).toBe(timescale);
-		}
-		const producer = new TrackProducer("rewind").accept({ timescale: Timescale.MILLI, ...extra });
-		try {
-			stampGroup(producer, 0n, 1000);
-			if (checked) {
-				expect(() => stampGroup(producer, 1n, 500)).toThrow(TimestampMismatch);
-			} else {
-				stampGroup(producer, 1n, 500);
-				producer.writeFrame({ payload: enc.encode("arrival"), timestamp: Timestamp.fromMillis(250) });
-			}
-		} finally {
-			producer.finish();
-			producer.close();
-		}
-	});
-}
+// A moq-transport frame's time is its Group ID, so it cannot rewind and is checked.
+test("IETF provenance survives normalization and keeps the rewind check", () => {
+	const extra = { ietf: IetfVersion.DRAFT_22 };
+	for (const timescale of [null, Timescale.MILLI]) {
+		const info = authoredInfo({ ...extra, timescale });
+		expect(info).toMatchObject(extra);
+		expect(info.timescale).toBe(timescale);
+	}
+	const producer = new TrackProducer("rewind").accept({ timescale: Timescale.MILLI, ...extra });
+	try {
+		stampGroup(producer, 0n, 1000);
+		expect(() => stampGroup(producer, 1n, 500)).toThrow(TimestampMismatch);
+	} finally {
+		producer.finish();
+		producer.close();
+	}
+});
 
 // Mirrors the Rust `an_appended_rewind_is_refused`: starts strictly increase, so an equal start
 // is refused like a rewind.
@@ -7712,6 +7657,64 @@ test("local group finishAt skips its span while cached and preserves it on evict
 			after.close();
 		} finally {
 			requests.close();
+			producer.close();
+		}
+	} finally {
+		installed.close();
+	}
+});
+
+test("a sparse live track coalesces reported runs and keeps bounded records", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	try {
+		const spacing = 17n;
+		const base = 1_000_003n;
+		const producer = new TrackProducer("sparse").accept({ timescale: Timescale.MILLI, maxAge: null });
+		hooks.startsAtKeys(producer);
+
+		const wireSub = producer.subscribe(withMax({ delay: { max: Duration.millis(200) } }));
+		const wire = hooks.wire(wireSub);
+		const ordered = producer.subscribe({ ranges: [{ start: base }] }).ordered();
+		const staleProducer = new TrackProducer("stale").accept({ timescale: Timescale.MILLI, maxAge: null });
+		putGroup(staleProducer, 0n, 0);
+		const lagging = staleProducer.subscribe(withMax({ delay: { max: Duration.millis(200) } }));
+		try {
+			let maxDelivered = 0;
+			for (let n = 0n; n < 300n; n++) {
+				const key = base + n * spacing;
+				const group = producer.createGroup(textFrame("x", Timestamp.fromMillis(Number(key))));
+				group.finishAt(key + spacing);
+				hooks.skipTrackGroups(producer, key + 1n, key + spacing);
+				await clock.advance(Duration.millis(Number(spacing)));
+
+				const got = wireSub.tryRecvGroup();
+				expect(got?.start).toBe(key);
+				got?.close();
+				wire.tell(key, key + 1n);
+				while (hooks.tryDrop(wireSub)) {}
+				expect(hooks.reportedRuns(wireSub)).toBeLessThanOrEqual(2);
+				maxDelivered = Math.max(maxDelivered, hooks.deliveredRuns(wireSub));
+
+				// Lagging viewer receiving alternating stale drops and skips coalesces into 1 run.
+				hooks.dropTrackGroups(staleProducer, key, key + 1n, staleHole(200));
+				hooks.skipTrackGroups(staleProducer, key + 1n, key + spacing);
+				while (hooks.tryDrop(lagging)) {}
+				expect(hooks.reportedRuns(lagging)).toBeLessThanOrEqual(2);
+
+				const item = await ordered.nextItem();
+				expect(item?.kind).toBe("group");
+				if (item?.kind === "group") {
+					expect(item.group.start).toBe(key);
+					item.group.close();
+				}
+			}
+			expect(maxDelivered).toBeLessThanOrEqual(20);
+		} finally {
+			ordered.close();
+			lagging.close();
+			staleProducer.close();
+			wireSub.close();
 			producer.close();
 		}
 	} finally {

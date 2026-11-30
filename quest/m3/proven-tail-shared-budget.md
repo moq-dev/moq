@@ -17,7 +17,3 @@ Recommended: when the pool still owes debt after its evictable groups, pick the 
 Open: whether the JS side, which bills no pool today, needs a budget at all, or only an aggregate run cap per session.
 
 Tests: in Rust and JS, two proven tails over the pool target lead to only the costlier subscription ending with a retryable error, after which the pool is back within target.
-
-## Related
-
-- [Steady broadcast memory growth](/quest/m1/steady-broadcast-growth.md)

@@ -133,23 +133,6 @@ function malformedTrack(err: unknown) {
 	expect((err as StreamError).code).toBe(StreamCode.MalformedTrack);
 }
 
-test("a group a JS hop cannot decode ends only that group downstream", async () => {
-	const c = await chain();
-	try {
-		// Lite-05 stamps a scale-less track's frames with milliseconds, which a JS hop decodes only
-		// below 2^53: a frame past it is a decode error on that hop's Group Stream.
-		for (const key of [2n ** 53n + 1n, 2n ** 53n + 2n]) {
-			c.badTrack.createGroup({ payload: enc.encode("bad"), timestamp: Timestamp.unscaled(key) }).finish();
-			// The hop reads it as a malformed track, which is all it forwards. A second one arriving
-			// proves the first left the track itself up.
-			malformedTrack(await c.nextFailure());
-		}
-		await c.goodFlows(0n);
-	} finally {
-		c.dispose();
-	}
-});
-
 test("a violation on a forwarded track ends only that track downstream", async () => {
 	const c = await chain();
 	try {

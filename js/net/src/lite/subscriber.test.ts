@@ -28,7 +28,6 @@ import { GRACE } from "../ledger.ts";
 import * as Path from "../path.ts";
 import { concat, Reader, Writer } from "../stream.ts";
 import { everyRange, withMax } from "../subscription.test-util.ts";
-import { Timescale } from "../time.ts";
 import type { Producer } from "../track.ts";
 import { SEGMENT_BYTES } from "../util/limits.ts";
 import { Budget } from "../util/yield.ts";
@@ -3310,9 +3309,9 @@ async function groupStream(timestamp: number, version: Version = Version.DRAFT_0
 }
 
 // A released lite-05/06 publisher stamps an untimed track's frames with their send time, which a receiver cannot tell
-// from media time, so it keeps every timestamp there unchecked: a group that rewinds or lands out
-// of order is accepted with its timestamp.
-test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p passes received timestamps through", async (version) => {
+// from media time, so it drops every timestamp: groups keep their wire sequence, in the order they land,
+// and each frame carries its group's key.
+test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p drops received timestamps", async (version) => {
 	const { quic, streams, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const broadcast = subscriber.consume(Path.from("room"));
@@ -3323,9 +3322,9 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p passes received time
 		await answerTrackInfo(streams[0], version, 1000);
 		await (await opened(1)).reading;
 		await subscriber.runGroup(new Group({ subscribe: 0n, key: 4n }), await groupStream(1000, version));
-		// Starts before the group below it.
+		// Stamped before the group below it.
 		await subscriber.runGroup(new Group({ subscribe: 0n, key: 5n }), await groupStream(500, version));
-		// Lands below group 5 but starts after it.
+		// Lands below group 5 but stamped after it.
 		await subscriber.runGroup(new Group({ subscribe: 0n, key: 3n }), await groupStream(2000, version));
 		const got = [];
 		for (let i = 0; i < 3; i++) {
@@ -3334,11 +3333,11 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p passes received time
 			got.push([group?.start, frame?.payload.length, frame?.timestamp?.value]);
 		}
 		expect(got).toEqual([
-			[5n, 1, 500],
-			[4n, 1, 1000],
-			[3n, 1, 2000],
+			[5n, 1, 5],
+			[4n, 1, 4],
+			[3n, 1, 3],
 		]);
-		expect((await track.info()).timescale).toBe(Timescale.MILLI);
+		expect((await track.info()).timescale).toBeNull();
 		expect(track.closed.peek()).toBeUndefined();
 	} finally {
 		track.close();

@@ -47,7 +47,6 @@ import { Priority, type Ranking, sendOrder } from "../priority.ts";
 import { concat, encodeVarint, type Reader, type Stream, type StreamVersion, Writer } from "../stream.ts";
 import { floorAt, type Timescale, type Timestamp } from "../time.ts";
 import type * as track from "../track.ts";
-import type { Reported } from "../track.ts";
 import { untilAborted } from "../util/abort.ts";
 import { nextChange } from "../util/change.ts";
 import { GivenUp } from "../util/given_up.ts";
@@ -107,7 +106,6 @@ import {
 	hasReliableReset,
 	hasRouteCost,
 	hasRoutes,
-	hasSkip,
 	hasTrackStream,
 	keepsSubscribeOpen,
 	resolvesStart,
@@ -196,7 +194,7 @@ interface Stamp {
  * How `version` stamps a track with `info`, or undefined when its frames carry no timestamps:
  * before lite-05, and on a scale-less lite-07 track, whose frame's time is its group's start (its
  * datagrams go out bare). Lite-05/06 declare milliseconds for a scale-less track, whose frames
- * carry their group's start.
+ * carry 0.
  */
 function stamping(version: Version, info: { timescale?: Timescale | null }): Stamp | undefined {
 	const wire = wireTimescale(version, info.timescale);
@@ -205,14 +203,14 @@ function stamping(version: Version, info: { timescale?: Timescale | null }): Sta
 }
 
 /**
- * A frame or datagram's `timestamp` as its raw wire value. A scale-less track's is its group's
- * start, or its datagram's sequence, which goes out verbatim on every version: nothing is stamped
- * with a clock, so a frame carries the same timestamp through every hop and fetch. Mirrors the
- * Rust `Stamp::wire`.
+ * A frame or datagram's `timestamp` as its raw wire value. A scale-less track's carries no time: on
+ * lite-05/06, which declare it milliseconds, it goes out as 0, since a wide key would overflow a
+ * zigzag delta and receivers drop it; a lite-07 datagram's goes out bare. Mirrors the Rust
+ * `Stamp::wire`.
  */
 function wireTime(timestamp: Timestamp, stamp: Stamp): bigint {
 	const key = timestamp.key;
-	if (key !== undefined) return key;
+	if (key !== undefined) return stamp.timescale === undefined ? key : 0n;
 	// A timed timestamp on a track declared scale-less: the model never writes one.
 	if (stamp.timescale === undefined) throw new TimestampMismatch();
 	return BigInt(floorAt(timestamp, stamp.timescale));
@@ -2132,13 +2130,6 @@ export class Publisher {
 			drop: SubscribeDrop.hole(start, end, hole, narrower(requested.narrowest(), heldNarrowest), this.version),
 		});
 
-		// What the wire is told when `hole` goes out. Every report is final. Mirrors the Rust
-		// `TrackRun::report`.
-		const reportOf = (hole: Hole): Omit<Reported, "start" | "end"> => {
-			if (!hasSkip(this.version)) return { kind: "settled" };
-			return { kind: hole.skip ? "skip" : "dropped" };
-		};
-
 		// A drop of a group held whole names its span, `[start, max(End, start + 1))`, so the
 		// subscriber accounts for the starts inside it too: no other group starts there. The
 		// group is the highest one below `end`, starting at `end - 1n` or holding it in its span,
@@ -2153,7 +2144,6 @@ export class Publisher {
 		// served or given up yet.
 		const drop = async (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
 			if (!record) return true;
-			const report = reportOf(hole);
 			for (const gap of record.untold(start, end)) {
 				// The starts inside a whole group whose stream is still serving are its GROUP_END's to
 				// account for, which may still be on its way, or its drop's, which names its span. A
@@ -2161,7 +2151,7 @@ export class Publisher {
 				const around = hooks.wholeAround(track, gap.start);
 				const from = around && streaming.has(around.start) ? min(around.end, gap.end) : gap.start;
 				if (from >= gap.end) continue;
-				record.tell(from, gap.end, report);
+				record.tell(from, gap.end);
 				if (!(await sendHole(from, gap.end, hole))) return false;
 			}
 			return true;
@@ -2172,7 +2162,7 @@ export class Publisher {
 		const forward = async (start: bigint, end: bigint, hole: Hole): Promise<boolean> => {
 			if (!record || start >= end) return true;
 			if (!hole.skip) end = reach(end);
-			record.tell(start, end, reportOf(hole));
+			record.tell(start, end);
 			return sendHole(start, end, hole);
 		};
 
@@ -2301,15 +2291,14 @@ export class Publisher {
 		try {
 			for (;;) {
 				for (const { start, end } of pendingCuts.splice(0)) {
-					record?.tell(start, end, { kind: "skip" });
+					record?.tell(start, end);
 					if (!(await sendHole(start, end, { error: new StreamError(StreamCode.Skip), skip: true })))
 						return false;
 				}
 				if (pendingDrops.length > 0) {
 					for (const { start, end, hole } of pendingDrops.splice(0)) {
 						// The rest of the span is told with it; the served start keeps its record.
-						for (const gap of record?.untold(start, end) ?? [])
-							record?.tell(gap.start, gap.end, reportOf(hole));
+						for (const gap of record?.untold(start, end) ?? []) record?.tell(gap.start, gap.end);
 						if (!(await sendHole(start, end, hole))) return false;
 					}
 				}
@@ -2611,7 +2600,7 @@ export class Publisher {
 					// leads the group's stream.
 					if ((await resolveServed(largest)) === false) return false;
 				}
-				record?.tell(group.start, group.start + 1n, { kind: "settled" });
+				record?.tell(group.start, group.start + 1n);
 				streaming.add(group.start);
 
 				const options: RunGroup = {
@@ -2630,7 +2619,7 @@ export class Publisher {
 					// The starts inside a group sent whole are accounted for by its GROUP_END, so the
 					// end-of-track scan never drops them.
 					ended: (end) => {
-						if (end > group.start + 1n) record?.tell(group.start + 1n, end, { kind: "settled" });
+						if (end > group.start + 1n) record?.tell(group.start + 1n, end);
 					},
 					cut: (start, end) => {
 						pendingCuts.push({ start, end });

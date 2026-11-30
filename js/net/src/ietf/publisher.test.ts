@@ -5375,43 +5375,6 @@ test("draft-23: a group stream numbers tied frames past each other with TIMESTAM
 	}
 });
 
-// A lite-05/06 copy may hold a timestamp below its predecessor, which draft-23 can't carry: that
-// frame goes out at the highest timestamp before it, tied past it, as on lite-07. Mirrors the Rust
-// `timed_ids_raise_a_decreasing_timestamp`.
-test("draft-23: a group stream raises a decreasing timestamp", async () => {
-	const version = Version.DRAFT_23;
-	const fx = fixture(version);
-	const track = defined(
-		fx.broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null, unchecked: true }),
-	);
-	const { client } = await runSubscribe(
-		fx,
-		new Subscribe({ requestId: 7n, trackNamespace: Path.from("test"), trackName: "video", subscriberPriority: 0 }),
-	);
-	try {
-		const group = hooks.createEmpty(track, 1000n);
-		for (const ms of [1000, 1040, 1020])
-			group.writeFrame({ payload: new Uint8Array([1]), timestamp: Timestamp.fromMillis(ms) });
-		group.finish();
-
-		const reader = new Reader(await nextUni(fx.uni), undefined, version);
-		expect((await GroupMessage.decode(reader, version)).groupId).toBe(1000n);
-		const objects: { id: number; tie?: bigint }[] = [];
-		let id = -1;
-		for (let i = 0; i < 3; i++) {
-			id += (await reader.u53()) + 1;
-			const properties = await reader.read(await reader.u53());
-			const { tie } = new Cursor(properties, version).exact(properties.byteLength, decodeObjectProperties);
-			await reader.read(await reader.u53());
-			objects.push(tie === undefined ? { id } : { id, tie });
-		}
-		expect(objects).toEqual([{ id: 0 }, { id: 40 }, { id: 41, tie: 1n }]);
-	} finally {
-		fx.close();
-		client.close();
-	}
-});
-
 // A copy that never held frame 0 can't prove the Object IDs its frames take, so it serves none
 // rather than guessing. Mirrors the Rust `TimedIds::at` refusing with Unsupported.
 test("draft-23: a group without its first frame is not served", async () => {

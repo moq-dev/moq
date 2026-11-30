@@ -139,8 +139,8 @@ async fn broadcast_test(scheme: &str, client_version: Option<&str>, server_versi
 		.expect("server task failed");
 }
 
-/// Lite05 publisher↔subscriber round-trip exercising the per-frame timestamp
-/// delta encoding.
+/// Lite05 publisher↔subscriber round-trip: the publisher stamps every frame with a timestamp
+/// delta, which the subscriber drops, so each frame carries its group's key.
 async fn lite05_timestamp_roundtrip(scheme: &str) {
 	use moq_net::{Timescale, Timestamp};
 
@@ -239,8 +239,8 @@ async fn lite05_timestamp_roundtrip(scheme: &str) {
 			.expect("group closed prematurely");
 
 		let ts = frame_sub.timestamp;
-		assert_eq!(ts.scale(), Some(Timescale::MICRO));
-		assert_eq!(ts.value(), expected_us);
+		assert_eq!(ts.scale(), None);
+		assert_eq!(ts.value(), group_sub.start);
 
 		let payload = frame_sub.read_all().await.expect("failed to read frame");
 		assert_eq!(payload, bytes::Bytes::from(format!("frame@{expected_us}")));
@@ -374,12 +374,10 @@ async fn fetch_moq_transport_22() {
 }
 
 /// Lite05 can't declare an untimed track, so a track that sets no timescale goes out
-/// in milliseconds, its frames stamped with their group's start. The subscriber receives
-/// `Some(ts)` at that scale.
+/// in milliseconds, its frames stamped with their group's start. The subscriber drops the
+/// stamps, so the track arrives scale-less.
 #[tokio::test]
 async fn broadcast_moq_lite_05_untimed_track() {
-	use moq_net::Timescale;
-
 	let pub_origin = moq_tokio::origin::spawn();
 	let broadcast = pub_origin
 		.route("test", moq_net::origin::RouteOptions::default())
@@ -457,13 +455,13 @@ async fn broadcast_moq_lite_05_untimed_track() {
 		.expect("group closed");
 
 	// lite-05 can't declare a scale-less track, so it declares milliseconds and stamps each
-	// frame with its group key.
+	// frame with its group key, which the subscriber drops: the frame carries its group key.
 	assert_eq!(
 		frame_sub.timestamp,
-		moq_net::Timestamp::from_millis(group_sub.start).unwrap(),
+		moq_net::Timestamp::unscaled(group_sub.start),
 		"a scale-less track's frames carry their group key"
 	);
-	assert_eq!(track_sub.info().timescale, Some(Timescale::MILLI));
+	assert_eq!(track_sub.info().timescale, None);
 
 	drop(connection);
 	server_handle

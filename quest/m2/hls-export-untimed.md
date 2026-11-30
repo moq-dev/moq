@@ -28,7 +28,7 @@ Found on a pin carrying [moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9
 the export's by-key and time-started reads on a lite-05/06 copy fail with
 `NOT_SUPPORTED`, so an archive of a lite-06 publisher stores nothing.
 [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)
-([drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md))
+(drop-lite06-rekey-and-timestamps)
 makes those copies untimed and serves key-named requests by sequence again;
 this quest makes the export rely only on what an untimed copy still serves
 after lite06-refuse-anchors.
@@ -41,10 +41,6 @@ after lite06-refuse-anchors.
 - Extend `export/archive_tests.rs` (or the relay-level export test) with a
   lite-06 publisher behind a relay, checking that every group is served and
   recorded in some segment.
-
-## Required
-
-- [Drop lite-05/06 timestamps and delete Rekey](/quest/m0/drop-lite06-rekey-and-timestamps.md) - makes lite-05/06 copies untimed and serves their key-named requests by sequence
 
 ## Related
 

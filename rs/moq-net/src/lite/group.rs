@@ -100,6 +100,12 @@ impl Clock {
 		Ok(delta)
 	}
 
+	/// Whether the wire's timestamps are dropped on receipt rather than trusted as media time:
+	/// lite-05/06's zigzag deltas, which a publisher may fill with send times.
+	pub fn dropped(&self) -> bool {
+		!self.unsigned
+	}
+
 	/// Whether the next FRAME carries no `Timestamp Delta`: lite-07's frame 0. Its timestamp is
 	/// then [`Self::decode_implicit`].
 	pub fn implicit(&self) -> bool {
