@@ -427,3 +427,18 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 	})
 	.await;
 }
+
+/// Groups created in order on an open track, keyed by time, leave the keys between them owed:
+/// only an append or a skip says they never come.
+#[kio::test]
+async fn in_order_creates_on_an_open_track() {
+	check(Case {
+		name: "in order",
+		pool: unbounded,
+		before: &[Step::Create(0), Step::Create(1000), Step::Create(2000)],
+		after: &[Step::Finish],
+		early: &["group 0"],
+		ordered: &["group 0", "gap 1..1000 not found", "group 1000", "gap 1001..2000 not found", "group 2000", "end"],
+	})
+	.await;
+}
