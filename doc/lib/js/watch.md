@@ -155,10 +155,11 @@ looking in sync: on real cameras, a clock 2 s ahead showed frames about 2.6 s
 old with the default cap. One whose clock runs behind holds the whole group back
 by as much while the playhead stays within the others' reach; otherwise the
 playhead follows the most members and the one left over plays alone. Between
-two members that can't play together, which clock is wrong can't be told, so
-the one linked to the group first keeps its place: a `<moq-watch>` links when
-it connects inside a `<moq-sync>`, so in static markup that is document order,
-and you can put the camera you trust first.
+two members that can't play together, the one already in step keeps its place,
+so one coming back can't push it out. Otherwise which clock is wrong can't be
+told, so the one linked to the group first keeps its place: a `<moq-watch>`
+links when it connects inside a `<moq-sync>`, so in static markup that is
+document order, and you can put the camera you trust first.
 
 Without the element, pass one shared `Watch.Sync` as `sync` to each
 [`Player`](#without-the-element). `player.sync` stays the player's own clock,

@@ -555,21 +555,25 @@ type Member = {
  * The group's playhead offset: the latest each member wants to trail is `place + cap`, the
  * earliest `place + target`. Picks the offset inside the most members' spans, so one member whose
  * clock is far off is the one left out rather than everyone else. On a tie, the spans holding the
- * member that linked first win: which of two clocks is wrong can't be told, but the page can put
- * the one it trusts first. Between the same holders, the earlier offset wins, which costs the
- * least delay.
+ * most members already in step win, so one coming back can't push out those it would have to fit
+ * with; then those holding the member that linked first: which of two clocks is wrong can't be
+ * told, but the page can put the one it trusts first. Between the same holders, the earlier offset
+ * wins, which costs the least delay.
  */
-function playhead(spans: { lo: number; hi: number }[]): number | undefined {
-	let best: { at: number; count: number; first: number } | undefined;
+function playhead(spans: { lo: number; hi: number; joined: boolean }[]): number | undefined {
+	let best: { at: number; count: number; joined: number; first: number } | undefined;
 	for (const { lo: at } of spans) {
-		const holding = spans.flatMap(({ lo, hi }, index) => (lo <= at && at <= hi ? [index] : []));
+		const holding = spans.flatMap((span, index) => (span.lo <= at && at <= span.hi ? [index] : []));
 		const count = holding.length;
+		const joined = holding.filter((index) => spans[index].joined).length;
 		const first = holding[0] ?? spans.length;
 		const better =
 			!best ||
 			count > best.count ||
-			(count === best.count && (first < best.first || (first === best.first && at < best.at)));
-		if (better) best = { at, count, first };
+			(count === best.count &&
+				(joined > best.joined ||
+					(joined === best.joined && (first < best.first || (first === best.first && at < best.at)))));
+		if (better) best = { at, count, joined, first };
 	}
 	return best?.at;
 }
@@ -822,8 +826,9 @@ export class Sync {
 			// the cap to spare, so one hovering at the cap doesn't flip in and out with every small
 			// change, while one whose target nears the cap still has room. Never past the cap. Peeked:
 			// the verdict is this pass's output.
-			const reach = member.verdict.peek().kind === "alone" ? Math.min(cap, cap - (cap - target) / 10) : cap;
-			return { member, apart, place, video: effect.get(member.video), target, reach };
+			const last = member.verdict.peek().kind;
+			const reach = last === "alone" ? Math.min(cap, cap - (cap - target) / 10) : cap;
+			return { member, apart, place, video: effect.get(member.video), target, reach, joined: last === "joined" };
 		});
 
 		// Members playing video place the playhead; the rest only follow it. With none, all of them do.
@@ -833,7 +838,11 @@ export class Sync {
 			m.apart || m.place === undefined || m.target > m.reach ? [] : [{ ...m, place: m.place }],
 		);
 		const video = placed.filter((m) => m.video);
-		const spans = (video.length ? video : placed).map((m) => ({ lo: m.place + m.target, hi: m.place + m.reach }));
+		const spans = (video.length ? video : placed).map((m) => ({
+			lo: m.place + m.target,
+			hi: m.place + m.reach,
+			joined: m.joined,
+		}));
 		const at = playhead(spans);
 
 		for (const { member, apart, place, target, reach } of members) {

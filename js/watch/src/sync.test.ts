@@ -1483,6 +1483,36 @@ describe("group", () => {
 		for (const sync of [a.sync, group]) sync.close();
 	});
 
+	it("keeps the members in step when one owing the margin linked first and ties with them", async () => {
+		const group = new Sync({ cap: Duration.millis(500) });
+		// B links first, and its frames arrive 460ms sooner than A's: at 600ms, its target is past the cap.
+		const bTarget = new Signal<Duration | undefined>(Duration.millis(600));
+		const b = new Sync({ sync: group, clock: zero(1000) });
+		const bVideo = b.track({ target: bTarget });
+		const aTarget = new Signal<Duration | undefined>(Duration.millis(20));
+		const a = new Sync({ sync: group, clock: zero(1000) });
+		const aVideo = a.track({ target: aTarget });
+		await flush();
+		bVideo.received(Duration.millis(1000), at(5000));
+		aVideo.received(Duration.millis(1000), at(5460));
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(false);
+		expect(b.out.outOfSync.peek()).toBe(true);
+
+		// B's target drops: it would hold 480ms at A's playhead, past the 452ms its margin leaves it.
+		// It can't come back, and it can't take the playhead from A either.
+		bTarget.set(Duration.millis(20));
+		await flush();
+		aTarget.set(Duration.millis(21));
+		await flush();
+		expect(a.out.outOfSync.peek()).toBe(false);
+		expect(a.out.delay.peek()).toEqual(Duration.millis(21));
+		expect(b.out.outOfSync.peek()).toBe(true);
+		expect(b.out.delay.peek()).toEqual(Duration.millis(20));
+
+		for (const sync of [a, b, group]) sync.close();
+	});
+
 	it("never takes a member back past the cap", async () => {
 		const cap = new Signal(Duration.millis(500));
 		const group = new Sync({ cap });
