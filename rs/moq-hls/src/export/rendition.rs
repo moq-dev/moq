@@ -3076,7 +3076,7 @@ enum GroupReading {
 	Reading {
 		/// The lookup that found the group, keeping its subscription active while the group may
 		/// still be open.
-		_lookup: Option<GroupLookup>,
+		_lookup: Option<Box<GroupLookup>>,
 		group: moq_net::group::Consumer,
 		frames: Vec<moq_mux::container::Frame>,
 	},
@@ -3153,7 +3153,7 @@ impl GroupRead {
 			unreachable!("looking above");
 		};
 		if let GroupReading::Reading { _lookup, .. } = &mut self.state {
-			*_lookup = Some(lookup);
+			*_lookup = Some(Box::new(lookup));
 		}
 		Poll::Ready(Ok(Ok(())))
 	}
