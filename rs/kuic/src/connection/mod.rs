@@ -913,47 +913,35 @@ impl Connection {
 				let padded = space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
 				let built = (segment_size * num_datagrams) as u64;
 				let mut datagram = segment_size.max(packet_space + tag_len);
-				if self.path.anti_amplification_blocked(built + datagram as u64) {
-					// A padded Initial needs more still, so a later space may fit where it cannot
-					if padded {
-						trace!("Initial blocked by anti-amplification");
-						space_idx += 1;
-						continue;
-					}
-					// A budget too small for the worst-case packet may still fit a Handshake probe
-					// at this connection's actual sizes, standing in for an Initial probe the
-					// budget cannot carry. Without it, a server that lost the client's Finished
-					// and its ACKs waits for a client probe that may never come. Only a batch's
-					// first datagram, whose segment the budget caps, may be one: a later one
-					// takes the batch's segment size, which can exceed what is left.
-					let owes_probe = num_datagrams == 0
-						&& space_id == SpaceId::Handshake
-						&& (self.spaces[SpaceId::Handshake].loss_probes > 0
-							|| self.spaces[SpaceId::Initial].loss_probes > 0);
-					let probe_space = owes_probe.then(|| self.handshake_probe_space());
-					match probe_space {
-						Some(space) if !self.path.anti_amplification_blocked(built + (space + tag_len) as u64) => {
-							if self.spaces[SpaceId::Handshake].loss_probes == 0 {
-								self.spaces[SpaceId::Initial].loss_probes -= 1;
-								self.spaces[SpaceId::Handshake].loss_probes = 1;
-							}
-							packet_space = space;
-							datagram = segment_size.max(space + tag_len);
-						}
-						_ => {
-							trace!("blocked by anti-amplification");
-							break;
-						}
-					}
-				}
 				if padded
 					&& self
 						.path
 						.anti_amplification_blocked(built + datagram.max(usize::from(min_mtu)) as u64)
 				{
-					trace!("Initial blocked by anti-amplification");
+					trace!(budget = ?self.path.anti_amplification_budget(), "Initial blocked by anti-amplification");
+					self.defer_initial_probe();
 					space_idx += 1;
 					continue;
+				}
+				if self.path.anti_amplification_blocked(built + datagram as u64) {
+					// A budget too small for the worst-case packet may still fit a Handshake probe
+					// at this connection's actual sizes. Only a batch's first datagram, whose
+					// segment the budget caps, may be one: a later one takes the batch's segment
+					// size, which can exceed what is left.
+					let owes_probe = num_datagrams == 0
+						&& space_id == SpaceId::Handshake
+						&& self.spaces[SpaceId::Handshake].loss_probes > 0;
+					let probe_space = owes_probe.then(|| self.handshake_probe_space());
+					match probe_space {
+						Some(space) if !self.path.anti_amplification_blocked(built + (space + tag_len) as u64) => {
+							packet_space = space;
+							datagram = segment_size.max(space + tag_len);
+						}
+						_ => {
+							trace!(budget = ?self.path.anti_amplification_budget(), "blocked by anti-amplification");
+							break;
+						}
+					}
 				}
 
 				// Congestion control and pacing checks
@@ -2763,6 +2751,23 @@ impl Connection {
 			|| (self.spaces[SpaceId::Data].crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none())
 	}
 
+	/// Moves a loss probe the Initial space owes to the Handshake space, when the
+	/// anti-amplification budget cannot carry the padded Initial datagram it needs
+	///
+	/// A smaller Handshake probe stands in, and as a probe it is not held to the congestion
+	/// window. Without it, a server that lost the client's Finished and its ACKs waits for a
+	/// client probe that may never come.
+	fn defer_initial_probe(&mut self) {
+		let [initial, handshake, _] = &mut self.spaces;
+		if initial.loss_probes == 0 || handshake.crypto.is_none() || handshake.loss_probes > 0 {
+			return;
+		}
+		initial.loss_probes -= 1;
+		handshake.loss_probes = 1;
+		// Probes were queued before this one moved, so it may have nothing to carry yet
+		handshake.maybe_queue_probe(false, false, &mut self.streams);
+	}
+
 	/// The least room a Handshake probe needs at this connection's actual sizes, excluding its
 	/// tag: the header and a PING padded for header protection sampling
 	fn handshake_probe_space(&self) -> usize {
@@ -3044,7 +3049,15 @@ impl Connection {
 		let span = trace_span!("first recv");
 		let _guard = span.enter();
 		debug_assert!(self.side.is_server());
-		let len = packet.header_data.len() + packet.payload.len();
+		// The endpoint already decrypted the payload, which cost it the AEAD tag the client sent
+		let tag_len = self.spaces[SpaceId::Initial]
+			.crypto
+			.as_ref()
+			.unwrap()
+			.packet
+			.remote
+			.tag_len();
+		let len = packet.header_data.len() + packet.payload.len() + tag_len;
 		self.path.total_recvd = len as u64;
 
 		match &mut self.state {
