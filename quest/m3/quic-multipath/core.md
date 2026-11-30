@@ -13,9 +13,9 @@ path with no new handshake; a backup path carries traffic only while no
 available path is alive. A connection that did not negotiate multipath
 sends the same bytes as today and runs
 [the route](/quest/m3/quic-multipath/routes.md) with no multipath compiled
-in: within 1% of `e88299b48` in Callgrind instructions on `benches/receive`,
-`benches/streams`, `benches/sent_packets`, and a handshake, with timings
-within noise.
+in, within [the epic's baseline](/quest/m3/quic-multipath/README.md) of this
+PR's merge-base: no counted row more than 1% over in instructions, and
+cycles, instruction-cache refills, and timings within noise.
 
 This is the sans-IO crate and its simulator only. Drivers, config, and
 built binaries are
@@ -38,6 +38,22 @@ connection costs what it did (rejected: land with a follow-up quest), and
 the split of `Connection` into a core plus per-path state was measured at
 0.1% and reverted, so it is not the way back.
 
+Decided 2026-11-30 (maintainer, on
+[moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010#issuecomment-7281104865));
+the [epic](/quest/m3/quic-multipath/README.md) has every decision with what
+it rejected. The ones this quest builds:
+
+- ✅ The many-path route, compiled from the same source as the one-path
+  route, with what only several paths need behind the route type
+  (rejected: the prototype as it stood; two hand-written orchestrators).
+- ✅ A connection that negotiated multipath runs the many-path route, one
+  path open or several, on a budget of its own (rejected: holding it to
+  the 1% bound; a third route).
+- ✅ Three fixes to this PR's protocol work: one connection ID per unopened
+  path, topped up when the path opens; no heap allocation per reset token;
+  the route taken at authenticated handshake completion on both sides.
+- ✅ No cargo feature.
+
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) (head
 `b2de74da6`) is this quest's PR and stays it. Its protocol work is reviewed
 and carries over; what changes is where it lives. Its branch predates
@@ -52,56 +68,109 @@ merge `main` into the PR's branch (no rebase) and:
   the benches.
 - **Reused on the new base**: the per-path changes to `connection/mod.rs`,
   `spaces.rs`, `paths.rs`, `timer.rs`, and `packet_builder.rs` become the
-  shared source both routes compile from. `PathMap` becomes the many-path
-  route's map and `Option<Box<Multipath>>` its slot; the one-path route's
-  map holds one value and its slot none, so its copy loses the lookups, the
-  loops over paths, and the multipath tests with the call sites unchanged.
-  A prototype of this port was +82/-23 lines in `connection/mod.rs`,
-  touched none of its roughly 200 path lookups, and passed all 901 tests.
-- **Rewritten**: where negotiation takes effect, and the endpoint's
-  records. The connection starts on the one-path route. When the peer's
-  transport parameters negotiate multipath it parks the multipath state,
-  stops at that packet, and the wrapper moves every field into the
-  many-path copy, issues the paths' connection IDs, then hands it the rest
-  of the datagram and any buffered 1-RTT packets. In the endpoint, path 0's
-  connection IDs and reset token stay in the index `e88299b48` had and
-  other paths' go in a second map consulted only on a miss, which the
-  prototype measured at no cost to a path-0 hit.
+  shared source both routes compile from. A prototype of this port was
+  +82/-23 lines in `connection/mod.rs`, touched none of its roughly 200
+  path lookups, and passed all 901 tests.
+- **Moved behind the route type**: everything only several paths need, so
+  the one-path route has the layout `main` has when this lands and the
+  seam's size test still passes. That is the per-path number spaces with
+  their boxed handshake pair, a path's lifecycle, status, timers, and
+  stats, the path carrying data, the multipath control frames in a sent
+  packet's record, and whatever a route change keeps. The prototype left
+  all of it on both routes and paid for it: about 650,000 instructions on
+  its large receive row sat in `spaces.rs` and `paths.rs`.
+- **Rewritten**: when the route is taken, the endpoint's records, and how a
+  path is named, each below.
 - **Dropped**: the one-path shortcuts for timeouts and waits wherever the
-  one-path copy no longer needs them, and `#[inline(never)]` on
-  `Endpoint::handle` (from `2ec783536`), which cost the receive and send
-  rows 0.2 to 0.35 points once the event it returns changed shape.
+  one-path route no longer needs them.
 
-The second compiled copy is not free, and this PR is where it arrives.
-Each helper the send and receive paths call once gets a second caller, LLVM
-stops inlining it, and the one-path copy came out 0.5 to 0.8 points worse
-than PR 9897's head before anything was done about it. What does it:
-`#[inline(always)]` on those helpers (a plain `#[inline]` recovers almost
-nothing), found a tier at a time from a Callgrind diff against
-`e88299b48`; `#[inline(always)]` on every forward of the public
-`Connection`; and the boxed routes the seam lands with. The prototype ended
-at 36 helpers and under `e88299b48` on every row the bound names. Its list
-is a starting point, not the answer: it is on the local branch
-`proto/quic-ext/route` at `62f4baf0d` in the maintainer's checkout, which
-is never merged. `benches/sent_packets` calls `SentPackets::insert` and
-`Slots::insert` directly, so forcing those moves its rows by 3% to 5%; the
-prototype duplicated the two bodies for the send path, and a cleaner split
-is this PR's to find.
+**The route is taken at authenticated handshake completion, on both
+sides.** That is the one place a connection becomes established: the client
+on the server's Finished, the server on the client's. It is inside a
+long-header packet, so the 1-RTT loop tests nothing. The packet step that
+completes the handshake returns the change to `Connection`, which moves the
+connection into the many-path route before it wakes anyone, reads the rest
+of the datagram, or replays the 1-RTT packets buffered until then, so the
+one-path route never sees a multipath frame. The prototype instead took the
+route when the peer's transport parameters arrived, which on a server is
+the client's first Initial: an unauthenticated packet made it allocate the
+many-path connection and issue connection IDs for every path. Nothing is
+lost by waiting, since a client cannot open a path before the handshake is
+confirmed. Test the change with Finished reordered behind 1-RTT packets,
+with a close queued while Finished is outstanding, and after a Retry.
 
-`endpoint_route` is not in the bound but stays 2.5% over in the prototype:
-17 instructions per routed datagram, 13 of them the bench dropping an
-event whose type gained a variant for other paths. Take datagrams for
-other paths out of the event every connection's datagrams travel in.
+**One connection ID per unopened path.** `issue_path_cids` asks the
+endpoint for the peer's whole `active_connection_id_limit` for every path
+ID either end may open, at each end. With a path limit of 4 that is 30
+extra connection IDs a handshake, each with an HMAC for its reset token,
+and it is where the negotiated handshake's 76% went: the outside review
+attributed 74% of the extra instructions to `Endpoint::send_new_identifiers`.
+RFC 10069 section 3.2.1 asks for at least one per unused path ID. Issue
+one, and top the path up to the usual count when it opens.
 
-A connection that negotiated multipath and stays on path 0 runs the
-many-path copy and pays its cost; the planning PR's Evidence has the
-figure. RFC 10069 section 2.3 lets a peer send `PATH_ACK` for path 0 from
-the first 1-RTT packet, so the one-path copy cannot carry a negotiated
-connection without the multipath frames compiled in. Its handshake also
-costs 73% more instructions than one without multipath at PR 9897's head
-(502,544 against 290,412, path limit 4). Attribute that before landing: if
-it is the connection IDs issued up front for every path ID the peer may
-open, section 3.2.1 asks for at least one each, not the full set.
+**No heap allocation per reset token.** `ResetToken::new` (`token.rs`)
+allocates a `Vec` for each signature; sign into a buffer on the stack. This
+is on `main` today and pays on every connection ID any connection issues.
+
+**A path ID cannot alias path 0.** The seam names the one-path route's path
+with a one-value type. Keep it that way through this port: `path::Id`
+values from `open_path`, `abandon_path`, `path_state`, `path_stats`, and
+`set_path_status`, from the endpoint, and from frames convert at the
+boundary, and on the one-path route anything but path 0 is the error that
+call already has for an unknown path.
+
+**Other paths' datagrams leave the event every datagram travels in.**
+This PR's third `ConnectionEventInner` variant, a boxed datagram for
+another path, made the event's drop glue an out-of-line call: 13 of the 17
+instructions per datagram the 16-connection `endpoint_route` rows are over
+by, on either route. Return them from the endpoint some other way, so the
+event is the two-variant enum `main` has. `DatagramEvent` is public and not
+`non_exhaustive`, so a new variant there is an API break to report. The
+prototype's second connection ID index, read only on a miss, brought
+`endpoint_route` at 16 connections from 3.5% over to 2.5%, and left the
+256-connection rows 12% over for a reason nobody has looked at: count all
+six rows before keeping it.
+
+**The second compiled copy is not free, and this PR is where it arrives.**
+The seam's PR cannot show this cost, so this one gates it, with
+[the epic's baseline](/quest/m3/quic-multipath/README.md) in full:
+
+- Each helper the send and receive paths call once gets a second caller
+  and LLVM stops inlining it: the one-path route came out 0.5 to 0.8
+  points worse than this PR's head before anything was done about it.
+  Move the route-only state first, then count, and force inline only what
+  a count still names. Each attribute says in a comment which row needs
+  it. None may move a row of a bench that runs no connection code:
+  the prototype's attributes moved `schedule` rows by -23% to +10% and
+  `sent_packets` rows by 3% to 5%, and it ended with two function bodies
+  duplicated to hide that.
+- Count the hardware as well as Callgrind. The prototype's 36 forced
+  helpers took 28% to 30% more instruction-cache refills per instruction on
+  the receive and send rows, and grew the `receive` bench's `.text` by
+  562 KB (15%).
+- `connection_blocked` and the 64-byte write rows are where the public
+  forwards show: 1% to 2.3% for the second route in the prototype.
+- Run the relay over QUIC against the merge-base (`just bench-relay
+  <merge-base> quic`): its instruction footprint is many times a kuic
+  bench's, so it is where a larger hot path would cost cycles first.
+- The prototype is a reference for what was tried, not a base: local
+  branch `proto/quic-ext/route` at `62f4baf0d` in the maintainer's
+  checkout, never merged.
+
+**A negotiated connection has its own budget.** It is not held to the 1%
+bound. With the fixes above in, count a negotiated connection on one path
+against one that did not negotiate at the same commit: the receive, send,
+and handshake rows, with path limits of 1 and 4. The prototype read 2.2% to
+4.1% more per packet and 82% more per handshake before the fixes. Propose
+the budget from that measurement as a `Maintainer:` decision on this PR,
+write the accepted figure into `rs/kuic/README.md`, and add the rows to the
+counted suites so the series holds it.
+
+**Real crypto.** This PR wraps all three TLS 1.3 suites in moq-crypto's
+provider and branches on path 0 in `crypto/rustls.rs`, and every kuic bench
+runs on `fuzz::Plaintext`. Add a handshake and a 1-RTT seal and open with
+the real provider, and hold a connection that did not negotiate to the
+baseline on them too.
 
 Recommended:
 
@@ -155,20 +224,17 @@ Verify it two ways:
   `test/quic-interop` with a pinned peer that implements it (picoquic or
   noq). Extend the frame and connection fuzz targets to the new frames.
 
-Measure the single-path cost before and after with `benches/streams`,
-`receive`, `sent_packets`, and a handshake, as
-[the route seam](/quest/m3/quic-multipath/routes.md) counts them: with
-multipath off, advertised by one end only, and negotiated with one path.
-Report all three. Off and advertised past 1% of `e88299b48` is a bug.
-Count from a build that did not go through an incremental compile (see
-[repeatable counts](/quest/m3/repeatable-instruction-counts.md)).
+Measure against [the epic's baseline](/quest/m3/quic-multipath/README.md),
+at this PR's merge-base and head: with multipath off, advertised by one
+end only, and negotiated with one path. Off and advertised are the same
+route and both meet the bound; negotiated meets its own budget.
 
 Verify the route change a second way: a connection that moves to the
-many-path route at negotiation sends the same bytes as one built on it, at
-every packet the move can happen on, and the kuic suite runs a second
-time with both ends setting `max_paths`, so every single-path test also
-runs the many-path copy. A test that cannot run that way, because it counts
-frames the extra connection IDs change, says so where it opts out.
+many-path route at handshake completion sends the same bytes as one built
+on it, and the kuic suite runs a second time with both ends setting
+`max_paths`, so every single-path test also runs the many-path route. A
+test that cannot run that way, because it counts frames the extra
+connection IDs change, says so where it opts out.
 
 Public API: additive in kuic. Wire: a QUIC transport extension,
 negotiated by transport parameter and absent unless both ends opt in; no
@@ -182,3 +248,6 @@ moq-lite change.
 
 - Fix dual-stack NAT rebinding, prev_path rollback, and probe gating ([moq-dev/moq#9712](https://github.com/moq-dev/moq/pull/9712)) - edits the same path code; land it first or rebase over it
 - [Session keep-alive with a stale signal](https://github.com/moq-dev/moq/pull/9698) - its Stale signal becomes per path
+- [An established idle QUIC connection drops what it no longer needs](/quest/m3/idle-conn-memory/quic-state.md) - boxes the Initial and Handshake spaces behind a `Spaces` type, the seam this puts per-path spaces behind; the second to land builds on the first
+- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - rewrites the send and receive loops after this lands, and counts any remaining inline attribute again
+- [kuic's cost is measured every night](/quest/m4/perf/kuic-series.md) - takes the negotiated rows and their budget as a series

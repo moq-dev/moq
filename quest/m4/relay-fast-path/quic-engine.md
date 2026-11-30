@@ -32,6 +32,7 @@ Public API: none (`kuic` is in-tree; internal trait/buffer boundaries may break)
 
 ## Related
 
+- [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - lands first: the loops this rewrites are `Conn<R>`'s, compiled once per route, so count every route against the multipath epic's baseline and count again any forced-inline attribute this leaves standing
 - [QUIC multipath core](/quest/m3/quic-multipath/core.md) - per-path packet protection and transmit metadata, in [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)
 - [Eliminate per-packet and per-ACK hot-path allocations and copies in kuic](/quest/m4/perf/quic-hot-path-allocs.md) - narrower allocation fixes that overlap items 1 and 2
 - [Redesign the QUIC I/O boundary around io_uring](/quest/m5/quic-io-boundary.md) - earlier `m5` boundary redesign coordinated with item 3

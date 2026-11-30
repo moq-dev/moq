@@ -45,3 +45,8 @@ waits table (entries live only while a waiter is), and `kongest::Lost`
 - moq-dev/moq: the `0.22.0` release ships; the maintainer deferred this work past
   the cut. Check that the cut merged into `release`: `git show
   origin/release:rs/moq-net/Cargo.toml` reads `version = "0.22.0"` or later.
+
+## Related
+
+- [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - `Connection` becomes `Conn<R: Route>`, and the one-path route's sizes are asserted in a test this quest updates
+- [kuic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - puts per-path spaces behind the route, with the handshake pair boxed on path 0: the same `Spaces` seam, so the second of the two to land builds on the first's type

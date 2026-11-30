@@ -105,12 +105,43 @@ one-path fast path bolted onto the shared layout). Performance with
 multipath off is critical, and forward error correction, alone and with
 multipath, will meet the same problem.
 
-How the routes exist is [its own quest](/quest/m3/quic-multipath/routes.md).
-It recommends, with measurements and open to the maintainer's picks on its
-planning PR: one source compiled per route, a connection taking its route
-when the peer's transport parameters arrive, no cargo feature, and a chain
-of routes rather than one per combination of extensions. What that means
-for the questions the decision left open:
+Decided 2026-11-30 (maintainer, on
+[moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010#issuecomment-7281104865),
+after that PR's plan and prototypes, an independent
+[counter-plan](https://github.com/moq-dev/moq/pull/10010#issuecomment-7275049458),
+and an outside review of both):
+
+- **Shape.** ✅ one source compiled per route, `Conn<R: Route>` behind the
+  unchanged `Connection`. What only a route with several paths needs
+  (per-path spaces, the path lifecycle, the state of a route change) sits
+  behind the route type, so the one-path route has no multipath layout,
+  and inlining is forced only where a count still shows the need after
+  that (rejected: the prototype as it stood, with 36 forced-inline helpers
+  and multipath fields on both routes; two hand-written orchestrators).
+- **Routes.** ✅ two for now, one-path and many-path. Only an extension that
+  changes what every packet carries or keeps earns a route; a cold-path
+  extension stays outside routes, and forward error correction's place is
+  for its own quest (rejected: a chain adding a route per landed
+  extension; one route per combination).
+- **Negotiated, one path open.** ✅ the many-path route, with its own
+  measured budget, and three fixes to PR 9897: one connection ID per
+  unopened path, topped up when the path opens; no heap allocation per
+  reset token; and the route taken at authenticated handshake completion
+  on both sides, never on the server's first packet (rejected: holding
+  that case to the 1% bound; a third route).
+- **Cargo feature.** ✅ none (rejected: a feature on by default; off by
+  default).
+- **Landing.** ✅ [the route seam](/quest/m3/quic-multipath/routes.md) first,
+  as its own PR, then PR 9897 merges `main` and adds the many-path route
+  (rejected: everything in PR 9897; a new PR replacing it). With one route
+  compiled, the seam's PR cannot show what a second compiled copy costs in
+  inlining and instruction cache, so
+  [the protocol quest](/quest/m3/quic-multipath/core.md) carries that gate.
+- **Measurement.** ✅ for now, the baseline below; later,
+  [a series of its own](/quest/m4/perf/kuic-series.md) (rejected: the
+  frozen `e88299b48` baseline; instruction counts alone).
+
+What that means for a deployment:
 
 - A relay that sets `max_paths` runs every connection whose peer did not
   on the one-path route: the choice is per connection, not per endpoint or
@@ -120,6 +151,54 @@ for the questions the decision left open:
 - A connection that negotiated multipath and has one path runs the
   many-path route. That is the bonded publisher between links, not the
   viewers a relay fans out to.
+
+### Measuring a kuic change, for now
+
+Every child of this epic that changes kuic reports these against its
+merge-base with `main`, on a host kept quiet for it, holding the benchmark
+lock (`bench/lock.sh`). Measured while planning, on the maintainer's `g14`
+(Ryzen AI 9 HX 370); [moq-dev/moq#10010](https://github.com/moq-dev/moq/pull/10010)
+has the numbers behind each rule.
+
+- **Instructions.** `sh/rs/instructions.sh compare <merge-base>` from a
+  build that did not go through `mbx` (the seam's PR makes the script
+  refuse one), over every counted row of kuic's `receive`, `streams`,
+  `sent_packets`, and `endpoint` targets plus the warmed rows the seam
+  adds. No row is more than 1% over for a connection that did not negotiate
+  multipath. The rows that run no connection code (`schedule/*`,
+  `sent_packets/*`) are the control: a change there means an inline
+  attribute or a layout change reached a bench it was not aimed at.
+- **Hardware counters.** `perf stat` on user-space events over native runs
+  of the same benches, base and current interleaved, at least 10
+  repetitions, median and spread reported:
+  - Pin every run to the same Zen 5 core (CPUs 0 to 3 on `g14`; 4 to 11 are
+    Zen 5c cores with half the L3), its sibling idle.
+  - At most five events a pass: the CPU has five general-purpose counters,
+    and a sixth event multiplexes them all.
+  - Count the instruction cache as `ic_cache_fill_l2` plus
+    `ic_cache_fill_sys`. Two copies of one binary agree on it within 1.4%,
+    and differ by up to 13% on `L1-icache-load-misses`.
+  - Run the base from a second copy of its binary as the A/A. Two copies of
+    one binary differ by up to 1.5% in cycles per instruction, the same way
+    on every run, so repetitions alone understate the noise.
+  - Cycles and instruction-cache refills per 1,000 instructions stay within
+    that A/A noise. `stalled-cycles-frontend` (8% between copies),
+    `branch-misses`, `L1-icache-load-misses`, and `iTLB-load-misses` (a few
+    per hundred million instructions here) are reported, not gated.
+  - A row outside the noise is attributed before anything is tuned: one
+    build moved a row's cycles per instruction by 5% with fewer
+    instructions and fewer refills than the base.
+  Callgrind's simulated cache misses are a diagnostic only.
+- **Code size.** `.text` of the bench binaries and of the send and receive
+  paths' functions (`cargo bloat`), before and after.
+- **Wall clock.** `just bench <merge-base> quic`: the paired thread-CPU
+  rounds of kuic's benches and the relay workloads over QUIC, within noise.
+  A relay run that mixes one-path and negotiated connections starts with
+  [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), the first
+  quest whose binaries can negotiate.
+- **Real crypto.** A PR that touches packet protection or the TLS provider
+  also measures a handshake and a packet seal and open with real TLS, since
+  kuic's benches run on `fuzz::Plaintext`.
 
 The children run in order: [the route seam](/quest/m3/quic-multipath/routes.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
