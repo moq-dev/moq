@@ -2397,6 +2397,8 @@ impl Connection {
 		let mut ecn_acked = 0;
 		let mut acked = mem::take(&mut self.acked);
 		acked.clear();
+		// This end's PATH_ABANDONs the peer now holds, whose path IDs may return their credit
+		let mut abandons_heard = Vec::new();
 		for packet in newly_acked.elts() {
 			let Some(info) = p.spaces[space].sent_packets.remove(packet) else {
 				continue;
@@ -2438,6 +2440,9 @@ impl Connection {
 				.ok()
 				.map(|i| Duration::from_micros(received[i].1));
 			acked.extend(p.on_acked(&info, received));
+			if let Some(frames) = info.retransmits.get().and_then(|r| r.multipath.as_deref()) {
+				abandons_heard.extend(frames.abandon.iter().map(|&(path, _)| path));
+			}
 			Self::on_frames_acked(&mut self.streams, &mut self.spaces[SpaceId::Data].pending, info);
 		}
 
@@ -2496,6 +2501,9 @@ impl Connection {
 		}
 
 		self.set_loss_detection_timer(now, path);
+		for path in abandons_heard {
+			self.path_abandon_heard(now, path);
+		}
 		Ok(())
 	}
 
@@ -2605,12 +2613,16 @@ impl Connection {
 			&& !p.heard_since_sent;
 		let first = p.pto_count == 0;
 		p.pto_count = p.pto_count.saturating_add(1);
-		// The first probe timeout of the path carrying data also sends its data on another path
-		// that answers (RFC 10069 section 5.7), which the scheduler now prefers to this one
-		if first && space == SpaceId::Data && path == self.data_path && self.choose_data_path() != path {
-			debug!(%path, "path stopped answering, resending its data on another");
-			let pending = &mut self.spaces[SpaceId::Data].pending;
-			self.paths[path].spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
+		// A path's first probe timeout also sends its data on another path that answers (RFC 10069
+		// section 5.7). The scheduler now prefers another to this one, and moving the data off
+		// it resends what it had in flight; one the data had already left resends it here.
+		if first && space == SpaceId::Data {
+			let carried = path == self.data_path;
+			if self.choose_data_path() != path && !carried {
+				debug!(%path, "path stopped answering, resending its data on another");
+				let pending = &mut self.spaces[SpaceId::Data].pending;
+				self.paths[path].spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
+			}
 		}
 		self.set_loss_detection_timer(now, path);
 	}
@@ -4608,8 +4620,10 @@ impl Connection {
 				if abandoned.is_open() {
 					continue;
 				}
+				// Only what arrived since its last PATH_ACK: nothing trims an abandoned path's ranges,
+				// so they would otherwise ride every packet until it is freed
 				let numbers = &mut abandoned.spaces[SpaceId::Data];
-				if !numbers.pending_acks.can_send_with_other_frames() {
+				if !numbers.pending_acks.can_send_with_other_frames() || !numbers.pending_acks.heard_since_sent() {
 					continue;
 				}
 				let mut ack = SentFrames::default();
@@ -4973,8 +4987,12 @@ impl Connection {
 		{
 			return Err(TransportError::TRANSPORT_PARAMETER_ERROR("CID authentication failure"));
 		}
-		// RFC 10069 section 2.1: paths need connection IDs to tell them apart
-		if params.initial_max_path_id.is_some() && params.initial_src_cid.is_none_or(|cid| cid.is_empty()) {
+		// RFC 10069 section 2.1: paths need connection IDs to tell them apart. An end that keeps
+		// one path ignores the parameter, as it would any unknown one.
+		if self.config.max_paths.is_some()
+			&& params.initial_max_path_id.is_some()
+			&& params.initial_src_cid.is_none_or(|cid| cid.is_empty())
+		{
 			return Err(TransportError::PROTOCOL_VIOLATION(
 				"initial_max_path_id with an empty connection ID",
 			));

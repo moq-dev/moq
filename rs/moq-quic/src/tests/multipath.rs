@@ -388,6 +388,152 @@ fn late_datagram_on_freed_path_zero_is_dropped() {
 	assert_eq!(server.paths().collect::<Vec<_>>(), [id]);
 }
 
+/// A path ID whose connection IDs from the peer arrive before the peer lets this end use it, as
+/// when its PATH_NEW_CONNECTION_ID overtakes its MAX_PATH_ID, still gets this end's once it may
+#[test]
+fn peer_cids_first_still_get_ours() {
+	let _guard = subscribe();
+	// The server allows path IDs up to 2 and the client up to 1, so the server issues none for 2
+	let (mut pair, config) = pair(Some(3), Some(2));
+	let (client_ch, server_ch) = pair.connect_with(config);
+	let before = pair.server.known_cids();
+	let mut frames = Vec::new();
+	frame::NewConnectionId {
+		path: Some(VarInt(2)),
+		sequence: 0,
+		retire_prior_to: 0,
+		id: ConnectionId::new(&[0xab; 8]),
+		reset_token: [0xcd; RESET_TOKEN_SIZE].into(),
+	}
+	.encode(&mut frames);
+	frame::encode_path_limit(frame::FrameType::MAX_PATH_ID, VarInt(2), &mut frames);
+	let now = pair.time;
+	let packet = pair
+		.client_conn_mut(client_ch)
+		.forge_packet(now, SpaceId::Data, &frames);
+	pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	// The server alone: the client never really raised its limit
+	pair.drive_server();
+	assert!(!pair.server_conn_mut(server_ch).is_closed());
+	assert!(pair.server.known_cids() > before, "no CIDs issued for path 2");
+}
+
+/// A peer that gives up path IDs before using them gets each back only once it hears this end's
+/// reply, so it cannot spend them, and this end's work for each, faster than its round trips
+#[test]
+fn unused_path_ids_return_once_the_reply_is_heard() {
+	let _guard = subscribe();
+	let abandon = |path| {
+		let mut frame = Vec::new();
+		frame::PathAbandon {
+			path: VarInt(path),
+			error_code: VarInt(0),
+		}
+		.encode(&mut frame);
+		frame
+	};
+	let deliver = |pair: &mut Pair, client_ch, frames: &[u8]| {
+		let now = pair.time;
+		let packet = pair.client_conn_mut(client_ch).forge_packet(now, SpaceId::Data, frames);
+		pair.server.inbound.push_back((now, None, packet.as_slice().into()));
+	};
+
+	// Path 1, unused, given up and answered, returns its credit as path 2
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	deliver(&mut pair, client_ch, &abandon(1));
+	pair.drive();
+	deliver(&mut pair, client_ch, &abandon(2));
+	pair.drive();
+	assert!(!pair.server_conn_mut(server_ch).is_closed());
+
+	// Giving up path 2 before the reply about path 1 is heard spends past the limit
+	let (mut pair, client_ch, server_ch) = connected(2, Link::default());
+	deliver(&mut pair, client_ch, &[abandon(1), abandon(2)].concat());
+	pair.drive_server();
+	assert_matches!(
+		pair.server_conn_mut(server_ch).error(),
+		Some(ConnectionError::TransportError(TransportError {
+			code: TransportErrorCode::PROTOCOL_VIOLATION,
+			..
+		}))
+	);
+}
+
+/// Without multipath, a path's status has no peer to hear it
+#[test]
+fn path_status_needs_multipath() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(None, None);
+	let (client_ch, _) = pair.connect_with(config);
+	assert_eq!(
+		pair.client_conn_mut(client_ch)
+			.set_path_status(PathId::ZERO, Status::Backup),
+		Err(path::StatusError::NotNegotiated)
+	);
+}
+
+/// Data lost on a path the data left while it still answered goes out again once that path
+/// stops answering, rather than waiting for it to idle out
+#[test]
+fn data_left_on_a_path_that_then_dies_is_resent() {
+	let _guard = subscribe();
+	let (mut pair, client_ch, server_ch) = connected(2, bloated(250_000));
+	// The second path waits as a backup, so path 0 carries the data
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Backup);
+	let len = 300_000;
+	let data = vec![0xab; len];
+	let s = pair
+		.client_streams(client_ch)
+		.open(Dir::Uni, Default::default())
+		.unwrap();
+	let (mut written, mut read) = (0, 0);
+	let (mut cut, mut swapped) = (None, None);
+	let deadline = pair.time.saturating_add(Duration::from_secs(20));
+	while read < len {
+		assert!(pair.time < deadline, "transfer stalled at {read} of {len} bytes");
+		if cut.is_none() && read > 50_000 {
+			// Path 0 dies, and what it sends from now on is lost
+			info!("cutting path 0");
+			pair.to_server.loss = 1.0;
+			pair.to_client.loss = 1.0;
+			cut = Some(pair.time);
+		}
+		if swapped.is_none()
+			&& cut.is_some_and(|cut: Instant| pair.time >= cut.saturating_add(Duration::from_millis(20)))
+		{
+			// Before its first probe timeout the paths swap roles, so the data moves off path 0
+			// while it still answers, leaving what it lost unacknowledged
+			info!("swapping the paths");
+			let client = pair.client_conn_mut(client_ch);
+			assert!(client.path_stats(PathId::ZERO).unwrap().sent_packets > 50);
+			client.set_path_status(id, Status::Available).unwrap();
+			client.set_path_status(PathId::ZERO, Status::Backup).unwrap();
+			swapped = Some(pair.time);
+		}
+		if written < len {
+			if let Poll::Ready(Ok(n)) = pair.client_send(client_ch, s).try_write(&mut &data[written..]) {
+				written += n;
+			}
+			if written == len {
+				pair.client_send(client_ch, s).finish().unwrap();
+			}
+		}
+		if !pair.step() {
+			pair.time = pair.time.saturating_add(Duration::from_millis(1));
+		}
+		let _ = pair.server_streams(server_ch).accept(Dir::Uni);
+		let mut recv = pair.server_recv(server_ch, s);
+		let Ok(mut chunks) = recv.read() else { continue };
+		while let Poll::Ready(Ok(Some(chunk))) = chunks.try_next(usize::MAX) {
+			read += chunk.bytes.len();
+		}
+		chunks.finalize();
+	}
+	// Well inside the 30-second idle timeout that would otherwise abandon path 0 and resend
+	let took = pair.time - swapped.unwrap();
+	assert!(took < Duration::from_secs(5), "finished {took:?} after the swap");
+}
+
 /// A peer naming a path past the limit this end set is refused
 #[test]
 fn refuses_a_path_past_the_limit() {

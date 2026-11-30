@@ -100,6 +100,8 @@ The children run in order: the protocol, which landed in moq-quic (its
 README's Multipath section), then
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).
+[A multipath interop case](/quest/m3/quic-multipath/interop.md) checks the
+protocol against another implementation, in any order.
 
 The epic's own work, once they land: a `doc/` guide to bonded contribution
 that says what it needs on both ends, when a backup path carries traffic,

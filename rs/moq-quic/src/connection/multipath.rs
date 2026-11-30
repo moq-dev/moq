@@ -86,6 +86,13 @@ pub(crate) struct Multipath {
 	/// The path IDs no path may take again: freed, or given up before use. The IDs at or below
 	/// `local_max` not in it number no more than `paths`, which bounds its ranges too.
 	retired: ArrayRangeSet,
+	/// The path IDs the peer gave up before use whose credit returns once it acknowledges this
+	/// end's PATH_ABANDON in reply, so it cannot spend IDs faster than it hears the replies: no
+	/// more than `paths` of them
+	unanswered: ArrayRangeSet,
+	/// The largest path ID connection IDs were issued for, or retired before they were, so that
+	/// issuing resumes above it
+	cids_through: PathId,
 	/// Paths freed before [`Connection::poll_path_event`] reported them abandoned, oldest first,
 	/// at most `paths` of them
 	freed: VecDeque<(PathId, Reason)>,
@@ -110,6 +117,8 @@ impl Multipath {
 			local_max: PathId(u32::from(paths.get()) - 1),
 			remote_max,
 			retired: ArrayRangeSet::new(),
+			unanswered: ArrayRangeSet::new(),
+			cids_through: PathId::ZERO,
 			freed: VecDeque::new(),
 			freed_stats: PathStats::default(),
 			handshake_remote,
@@ -185,8 +194,15 @@ impl Connection {
 	}
 
 	/// Change how this end wants path `id` used, telling the peer
-	pub fn set_path_status(&mut self, id: PathId, status: Status) -> Result<(), path::Unknown> {
-		let path = self.paths.get_mut(id).filter(|p| p.is_open()).ok_or(path::Unknown)?;
+	pub fn set_path_status(&mut self, id: PathId, status: Status) -> Result<(), path::StatusError> {
+		if self.multipath.is_none() {
+			return Err(path::StatusError::NotNegotiated);
+		}
+		let path = self
+			.paths
+			.get_mut(id)
+			.filter(|p| p.is_open())
+			.ok_or(path::StatusError::Unknown)?;
 		if path.status.0 != status {
 			path.status = (status, path.status.1 + 1);
 			self.spaces[SpaceId::Data].pending.multipath_mut().status(id);
@@ -297,10 +313,20 @@ impl Connection {
 			None if self.paths.get(current).is_some_and(Path::is_open) => current,
 			None => self.paths.values().find(|p| p.is_open()).map_or(current, |p| p.id),
 		};
+		self.data_path = chosen;
 		if chosen != current {
 			debug!(from = %current, to = %chosen, "moving data to another path");
+			// What a path that stopped answering had in flight waits on its loss detection, which
+			// a dead path never reaches, so it goes again on the new one (RFC 10069 section 5.7)
+			if let Some(p) = self.paths.get_mut(current)
+				&& !p.is_answering()
+			{
+				let pending = &mut self.spaces[SpaceId::Data].pending;
+				p.spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
+			}
+			// The new path may carry smaller datagrams than were queued for the old one
+			self.datagrams().drop_oversized();
 		}
-		self.data_path = chosen;
 		chosen
 	}
 
@@ -481,24 +507,44 @@ impl Connection {
 			mp.freed.push_back((path, reason));
 			self.streams.waits.wake_paths();
 		}
-		self.retire_path_id(now, path);
+		self.retire_path_id(path);
+		self.raise_path_limit(now);
 	}
 
-	/// Spend path ID `path` for good, letting the peer use one more in its place
-	fn retire_path_id(&mut self, now: Instant, path: PathId) {
+	/// Spend path ID `path` for good, with its connection IDs
+	fn retire_path_id(&mut self, path: PathId) {
 		self.cids.remove(path);
 		self.spaces[SpaceId::Data].pending.forget_path(path);
 		self.endpoint_events
 			.push_back(crate::shared::EndpointEventInner::RetirePath(path));
+		if let Some(mp) = &mut self.multipath {
+			mp.retired.insert_one(u64::from(path.0));
+		}
+	}
+
+	/// Let the peer use one more path ID, in place of one retired
+	fn raise_path_limit(&mut self, now: Instant) {
 		let Some(mp) = &mut self.multipath else {
 			return;
 		};
-		mp.retired.insert_one(u64::from(path.0));
 		if let Some(max) = mp.local_max.next() {
 			mp.local_max = max;
 			self.spaces[SpaceId::Data].pending.multipath_mut().max_path_id = true;
 		}
 		self.issue_path_cids(now);
+	}
+
+	/// The peer acknowledged this end's PATH_ABANDON of `path`: one it gave up unused returns its
+	/// credit now
+	pub(super) fn path_abandon_heard(&mut self, now: Instant, path: PathId) {
+		let id = u64::from(path.0);
+		if self
+			.multipath
+			.as_mut()
+			.is_some_and(|mp| mp.unanswered.remove(id..id + 1))
+		{
+			self.raise_path_limit(now);
+		}
 	}
 
 	/// Issue connection IDs for every path ID both ends allow that has none yet, so the peer may
@@ -510,21 +556,28 @@ impl Connection {
 		if self.cid_len == 0 {
 			return;
 		}
-		let max = mp.common_max().0;
-		for id in (1..=max).map(PathId) {
-			if mp.is_retired(id) || self.cids.contains(id) {
+		// Each ID once, above the last handled: one whose entry the peer's own connection IDs
+		// created first still needs this end's
+		let (from, max) = (mp.cids_through.0 + 1, mp.common_max());
+		for id in (from..=max.0).map(PathId) {
+			if mp.is_retired(id) {
 				continue;
 			}
-			self.cids.insert(
-				id,
-				Cids::new(CidState::new(self.cid_len, mp.cid_lifetime, now, 0), None),
-			);
+			if !self.cids.contains(id) {
+				self.cids.insert(
+					id,
+					Cids::new(CidState::new(self.cid_len, mp.cid_lifetime, now, 0), None),
+				);
+			}
 			self.endpoint_events
 				.push_back(crate::shared::EndpointEventInner::NeedIdentifiers(
 					id,
 					now,
 					self.peer_params.issue_cids_limit(),
 				));
+		}
+		if let Some(mp) = &mut self.multipath {
+			mp.cids_through = mp.cids_through.max(max);
 		}
 	}
 
@@ -721,14 +774,18 @@ impl Connection {
 					}
 				}
 			},
-			// The peer gave up a path ID before either end used it, which spends it
+			// The peer gave up a path ID before either end used it, which spends it. Its credit
+			// returns once the peer acknowledges the reply.
 			None if self.multipath.as_ref().is_some_and(|mp| !mp.is_retired(path)) => {
 				debug!(%path, "peer abandoned an unused path");
 				self.spaces[SpaceId::Data]
 					.pending
 					.multipath_mut()
 					.abandon(path, VarInt::from(TransportErrorCode::NO_ERROR));
-				self.retire_path_id(now, path);
+				self.retire_path_id(path);
+				if let Some(mp) = &mut self.multipath {
+					mp.unanswered.insert_one(u64::from(path.0));
+				}
 			}
 			// Late, for a path already freed
 			None => {}

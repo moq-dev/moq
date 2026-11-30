@@ -930,6 +930,11 @@ impl PendingAcks {
 		self.immediate_ack_required && !self.ranges.is_empty()
 	}
 
+	/// Whether an ack-eliciting packet arrived since the last ACK frame went out
+	pub(super) fn heard_since_sent(&self) -> bool {
+		self.ack_eliciting_since_last_ack_sent > 0
+	}
+
 	/// Whether any ACK frames can be sent in data-initiated packets
 	pub(super) fn can_send_with_other_frames(&self) -> bool {
 		!self.ranges.is_empty()

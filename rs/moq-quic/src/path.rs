@@ -139,10 +139,19 @@ pub enum OpenError {
 	Closed,
 }
 
-/// The path does not exist, or is already abandoned
+/// Why [`Connection::set_path_status`](crate::connection::Connection::set_path_status) changed
+/// nothing
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
-#[error("no such open path")]
-pub struct Unknown;
+#[non_exhaustive]
+pub enum StatusError {
+	/// The path does not exist, or is already abandoned
+	#[error("no such open path")]
+	Unknown,
+	/// One end did not set [`transport::Config::max_paths`](crate::transport::Config::max_paths), or the
+	/// handshake has not finished, so the peer could not hear it
+	#[error("multipath was not negotiated")]
+	NotNegotiated,
+}
 
 /// Why [`Connection::abandon_path`](crate::connection::Connection::abandon_path) abandoned nothing
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
