@@ -1185,7 +1185,7 @@ func TestTrackSparseGroupsAndKnownEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	group, err := track.CreateGroup(moq.Frame{Timestamp: moq.Unscaled(2)})
+	group, err := track.AppendGroup(moq.Frame{Timestamp: moq.Unscaled(2)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1198,14 +1198,14 @@ func TestTrackSparseGroupsAndKnownEnd(t *testing.T) {
 	if err := track.FinishAt(5); err != nil {
 		t.Fatal(err)
 	}
-	group, err = track.CreateGroup(moq.Frame{Timestamp: moq.Unscaled(4)})
+	group, err = track.AppendGroup(moq.Frame{Timestamp: moq.Unscaled(4)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := group.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := track.CreateGroup(moq.Frame{Timestamp: moq.Unscaled(5)}); err == nil {
+	if _, err := track.AppendGroup(moq.Frame{Timestamp: moq.Unscaled(5)}); err == nil {
 		t.Fatal("expected group at final start to fail")
 	}
 	if err := track.Finish(); err != nil {

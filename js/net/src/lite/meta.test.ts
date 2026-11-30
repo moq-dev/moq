@@ -102,7 +102,7 @@ async function chain(up: Version, down: Version, via: (typeof VIA)[number], info
 		track,
 		// A group at `at` ms, its key, of one big frame and an empty one after it.
 		write(at: number) {
-			const group = track.createGroup({ payload: new Uint8Array(BIG), timestamp: Timestamp.fromMillis(at) });
+			const group = track.appendGroup({ payload: new Uint8Array(BIG), timestamp: Timestamp.fromMillis(at) });
 			group.writeFrame({ payload: new Uint8Array(0), timestamp: Timestamp.fromMillis(at + 1) });
 			group.finish();
 		},

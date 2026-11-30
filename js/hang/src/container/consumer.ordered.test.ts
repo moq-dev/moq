@@ -165,7 +165,7 @@ test("a gap over keys that held no media is no loss", async () => {
 		await t.clock.advance(Duration.millis(100));
 		// A later group the reader hands out at once wakes the consumer before the frame says nothing
 		// was missing.
-		t.track.skipGroups(20_001n, 40_000n);
+		hooks.skipTrackGroups(t.track, 20_001n, 40_000n);
 		t.write(40_000n, 40);
 		await flush();
 		group.writeFrame({ payload: encodeFrame(OPUS, Duration.millis(20)), timestamp: Time.Timestamp.fromMillis(20) });
@@ -243,7 +243,7 @@ test("an open GOP past keys the reader gave up on waits for its leading picture"
 	})();
 	// A group's transport times never decrease, so a reordered picture rides at the newest one so
 	// far, `at`; its payload keeps its own presentation time.
-	const frame = (group: ReturnType<typeof track.createGroup>, ms: number, at = ms) =>
+	const frame = (group: ReturnType<typeof track.appendGroup>, ms: number, at = ms) =>
 		group.writeFrame({
 			payload: encodeFrame(new Uint8Array([1]), Duration.millis(ms)),
 			timestamp: Time.Timestamp.fromMillis(at),

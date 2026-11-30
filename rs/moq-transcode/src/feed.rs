@@ -424,7 +424,7 @@ mod tests {
 		let mut eager = feed.listen();
 
 		// Two seconds at 30 fps, cached whole by the time the feed reads it.
-		let group = media_group(&track, Open::Create, frames(0, 60));
+		let group = media_group(&track, Open::Append, frames(0, 60));
 		group.finish().unwrap();
 
 		assert_eq!(read_group(&mut eager).await, (0, 60, true));
@@ -466,6 +466,8 @@ mod tests {
 		let mut listener = feed.listen();
 		let mut demand = track.demand();
 		while !demand.wanted_changed().await.unwrap() {}
+		// Held, so a group can be created without skipping below it, and a skip can land late.
+		let requests = track.requests();
 
 		// Two frames, then a pause: the group ends whole well before the next one starts.
 		let first = media_group(&track, Open::Append, frames(0, 2));
@@ -487,13 +489,13 @@ mod tests {
 		assert_eq!(next_seen(&mut listener).await, Seen::End(None));
 
 		// A group the source created without skipping below it may still have neighbors there.
-		let unproven = media_group(&track, Open::Create, frames(200, 2));
+		let unproven = media_group(&track, Open::Create(&requests), frames(200, 2));
 		unproven.finish().unwrap();
 		assert_eq!(next_seen(&mut listener).await, Seen::Group(200 * FRAME));
 		assert_eq!(next_seen(&mut listener).await, Seen::End(None));
 
 		// A skip landing after the group above it, while the source pauses, is named at once.
-		track.skip_groups(150 * FRAME + 1..200 * FRAME);
+		requests.skip_groups(150 * FRAME + 1..200 * FRAME);
 		assert_eq!(next_seen(&mut listener).await, Seen::Skip(150 * FRAME + 1..200 * FRAME));
 		let next = media_group(&track, Open::Append, frames(250, 2));
 		next.finish().unwrap();
@@ -503,9 +505,9 @@ mod tests {
 
 		// One landing while the group above it is still arriving is named with its next frame,
 		// not held until a group that may never come.
-		let mut open = media_group(&track, Open::Create, frames(300, 2));
+		let mut open = media_group(&track, Open::Create(&requests), frames(300, 2));
 		assert_eq!(next_seen(&mut listener).await, Seen::Group(300 * FRAME));
-		track.skip_groups(250 * FRAME + 1..300 * FRAME);
+		requests.skip_groups(250 * FRAME + 1..300 * FRAME);
 		extend(&mut open, frames(302, 2));
 		assert_eq!(next_seen(&mut listener).await, Seen::Skip(250 * FRAME + 1..300 * FRAME));
 		open.finish().unwrap();
@@ -523,7 +525,7 @@ mod tests {
 		let feed = feed(&source);
 		let mut listener = feed.listen();
 
-		let mut corrupt = media_group(&track, Open::Create, frames(0, 2));
+		let mut corrupt = media_group(&track, Open::Append, frames(0, 2));
 		// A truncated container timestamp: no hang frame at all.
 		corrupt
 			.write_frame(Frame::new(
@@ -536,7 +538,7 @@ mod tests {
 		let (key, _, whole) = read_group(&mut listener).await;
 		assert_eq!((key, whole), (0, false), "the corrupt group ended whole");
 
-		let clean = media_group(&track, Open::Create, frames(5, 2));
+		let clean = media_group(&track, Open::Append, frames(5, 2));
 		clean.finish().unwrap();
 		assert_eq!(read_group(&mut listener).await, (5 * FRAME, 2, true));
 	}

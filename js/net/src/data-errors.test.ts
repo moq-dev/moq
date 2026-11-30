@@ -32,6 +32,8 @@ async function forward(
 	const subscription = input.track("video").subscribe(withMax({ delay: { max: null } }));
 	const copy = new BroadcastProducer();
 	const video = defined(copy.createTrack("video", await subscription.info()));
+	// Groups arrive in any order, so the copy creates them through a handle that may go below the newest.
+	const writer = video.requests();
 	void (async () => {
 		for (let group = await subscription.recvGroup(); group; group = await subscription.recvGroup()) {
 			// A group is created with its first frame.
@@ -39,7 +41,7 @@ async function forward(
 			try {
 				for (let frame = await group.readFrame(); frame; frame = await group.readFrame()) {
 					if (out) out.writeFrame(frame);
-					else out = video.createGroup(frame);
+					else out = writer.createGroup(frame);
 				}
 				out?.finish();
 			} catch (err: unknown) {
@@ -47,7 +49,9 @@ async function forward(
 				out?.abort(asError(err));
 			}
 		}
-	})().catch((err: unknown) => video.abort(asError(err)));
+	})()
+		.catch((err: unknown) => video.abort(asError(err)))
+		.finally(() => writer.close());
 	return { copy, video };
 }
 
@@ -111,7 +115,7 @@ async function chain() {
 		/** The good broadcast still delivers on the downstream session. */
 		async goodFlows(key: bigint) {
 			defined(goodTrack)
-				.createGroup({ payload: enc.encode("good"), timestamp: Timestamp.unscaled(key) })
+				.appendGroup({ payload: enc.encode("good"), timestamp: Timestamp.unscaled(key) })
 				.finish();
 			const received = await defined(goodReader).recvGroup();
 			expect(dec.decode((await received?.readFrame())?.payload)).toBe("good");
@@ -139,7 +143,7 @@ test("a group a JS hop cannot decode ends only that group downstream", async () 
 		// Lite-05 stamps a scale-less track's frames with milliseconds, which a JS hop decodes only
 		// below 2^53: a frame past it is a decode error on that hop's Group Stream.
 		for (const key of [2n ** 53n + 1n, 2n ** 53n + 2n]) {
-			c.badTrack.createGroup({ payload: enc.encode("bad"), timestamp: Timestamp.unscaled(key) }).finish();
+			c.badTrack.appendGroup({ payload: enc.encode("bad"), timestamp: Timestamp.unscaled(key) }).finish();
 			// The hop reads it as a malformed track, which is all it forwards. A second one arriving
 			// proves the first left the track itself up.
 			malformedTrack(await c.nextFailure());
@@ -154,7 +158,7 @@ test("a violation on a forwarded track ends only that track downstream", async (
 	const c = await chain();
 	try {
 		// A group through the hop proves its copy exists.
-		c.badTrack.createGroup({ payload: enc.encode("first"), timestamp: Timestamp.unscaled(0n) }).finish();
+		c.badTrack.appendGroup({ payload: enc.encode("first"), timestamp: Timestamp.unscaled(0n) }).finish();
 		(await c.badReader.recvGroup())?.close();
 
 		// Another session's verdict on the track, as a group past its declared end gives.

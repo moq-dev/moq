@@ -963,7 +963,7 @@ export const hooks: {
 	 */
 	dropTrackGroups: (producer: Producer, start: bigint, end: bigint, hole: Hole) => Run[];
 	/**
-	 * `Producer.skipGroups`, returning the cached keys it left alone, which a skip naming a
+	 * `Requests.skipGroups`, returning the cached keys it left alone, which a skip naming a
 	 * group that arrived contradicts. Mirrors the Rust `skip_received`; assigned by `track.ts`.
 	 */
 	skipTrackGroups: (producer: Producer, start: bigint, end: bigint) => Run[];
@@ -977,6 +977,12 @@ export const hooks: {
 	 * write its frames themselves. Mirrors the Rust `create_empty`.
 	 */
 	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/**
+	 * Create a group whose first frame is `frame`, at its key, without a `Requests` handle:
+	 * for tests of a cache that takes groups in any order, which leaves the keys below it neither
+	 * owed nor skipped. Mirrors the Rust test-only `Producer::create_group`.
+	 */
+	createGroup: (producer: Producer, frame: Frame) => GroupProducer;
 	/**
 	 * Append a group at `start` with no frame yet, as a received GROUP header opens it: for tests
 	 * that write its frames themselves. Mirrors the Rust `append_empty`.
@@ -1757,6 +1763,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	createEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
+	createGroup: () => {
 		throw new Error("track.ts not loaded");
 	},
 	appendEmpty: () => {

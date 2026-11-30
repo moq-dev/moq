@@ -1510,7 +1510,7 @@ mod tests {
 		let mut buf = bytes::BytesMut::new();
 		hang::container::Frame { timestamp, payload }.encode(&mut buf).unwrap();
 		track
-			.create_group(moq_net::frame::Frame::new(timestamp, buf.freeze()))
+			.append_group(moq_net::frame::Frame::new(timestamp, buf.freeze()))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -1520,7 +1520,7 @@ mod tests {
 	/// packet before it when `follows`, so only a packet that never arrives is a hole.
 	fn create_spaced(track: &moq_net::track::Producer, micros: u64, follows: bool, payload: Bytes) {
 		if follows {
-			track.skip_groups(micros - 19_999..micros);
+			track.skip_to(micros);
 		}
 		create_packet(track, Timestamp::from_micros(micros).unwrap(), payload);
 	}
@@ -1963,7 +1963,7 @@ mod tests {
 					// Appending declares nothing below it, the track's start; a join is created.
 					group = Some(match joined {
 						true => track
-							.create_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
+							.append_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))
 							.unwrap(),
 						false => track
 							.append_group(moq_net::frame::Frame::new(frame.timestamp, buf.freeze()))

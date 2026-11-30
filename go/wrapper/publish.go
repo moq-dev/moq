@@ -214,20 +214,12 @@ func (t *TrackProducer) AppendGroup(frame Frame) (*GroupProducer, error) {
 	return &GroupProducer{inner: inner}, nil
 }
 
-// CreateGroup creates a group at an explicit start, its first frame's timestamp, for
-// sparse or replayed groups.
-func (t *TrackProducer) CreateGroup(frame Frame) (*GroupProducer, error) {
-	inner, err := t.inner.CreateGroup(frame)
-	if err != nil {
-		return nil, err
-	}
-	return &GroupProducer{inner: inner}, nil
-}
-
-// SkipGroups declares that groups start up to the exclusive end will never be
-// produced, so readers move past them. Creating a group there then fails.
-func (t *TrackProducer) SkipGroups(start, end uint64) error {
-	return t.inner.SkipGroups(start, end)
+// SkipTo declares that no group below end the track has not already produced ever
+// will be: a gap appended at the head, as AppendGroup at end would leave. Readers move
+// past it, and creating a group there then fails. An end at or below an earlier append
+// or skip skips nothing. To skip groups below the newest one, use TrackRequests.SkipGroups.
+func (t *TrackProducer) SkipTo(end uint64) error {
+	return t.inner.SkipTo(end)
 }
 
 // WriteFrame writes frame as a single-frame group, which starts at its timestamp: on a
@@ -349,6 +341,26 @@ func (d *TrackRequests) RequestedFill(ctx context.Context) (*Fill, error) {
 // All ranges over fills until the track ends, a call errors, or the loop breaks.
 func (d *TrackRequests) All(ctx context.Context) iter.Seq2[*Fill, error] {
 	return bridge.Seq(ctx, d.inner.Cancel, d.RequestedFill)
+}
+
+// CreateGroup creates a group at its first frame's timestamp, below the newest group or
+// not, for out-of-order or replayed tracks. A group below it the track never produced
+// stays owed while this handle (or another) lives, so a reader waits on it; once the
+// last one is cancelled or released, those groups are skipped. A group already skipped
+// is refused.
+func (d *TrackRequests) CreateGroup(frame Frame) (*GroupProducer, error) {
+	inner, err := d.inner.CreateGroup(frame)
+	if err != nil {
+		return nil, err
+	}
+	return &GroupProducer{inner: inner}, nil
+}
+
+// SkipGroups declares that groups start up to the exclusive end, below the newest group
+// or not, will never be produced, so readers move past them. A skip is final: creating a
+// group there then fails, while a group already written keeps what it is.
+func (d *TrackRequests) SkipGroups(start, end uint64) error {
+	return d.inner.SkipGroups(start, end)
 }
 
 // Cancel stops current and future requested-fill waits.

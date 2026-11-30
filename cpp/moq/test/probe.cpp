@@ -182,8 +182,8 @@ void group_finish_at()
 	auto at = [](uint64_t key) {
 		return moq::Frame{bytes(""), moq::Timestamp{key, std::nullopt}};
 	};
-	ok(ok(track->create_group(at(10)), "create group 10")->finish_at(20), "finish group at 20");
-	CHECK(!ok(track->create_group(at(30)), "create group 30")->finish_at(25));
+	ok(ok(track->append_group(at(10)), "append group 10")->finish_at(20), "finish group at 20");
+	CHECK(!ok(track->append_group(at(30)), "append group 30")->finish_at(25));
 	ok(track->finish(), "finish ends track");
 	ok(broadcast->close(), "close finish_at broadcast");
 }

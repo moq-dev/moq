@@ -1121,12 +1121,14 @@ test("a live-only copy refuses a key at once, on an update or after a close", as
 test("a refused first frame leaves its time free to retry", () => {
 	const producer = new TrackProducer("video").accept({ timescale: Timescale.MILLI, compression: "deflate" });
 	const at = Timestamp.fromMillis(5);
+	const requests = producer.requests();
 	expect(() => producer.appendFrame({ size: -1, timestamp: at })).toThrow(RangeError);
-	expect(() => producer.createFrame({ size: 1.5, timestamp: at })).toThrow(RangeError);
+	expect(() => requests.createFrame({ size: 1.5, timestamp: at })).toThrow(RangeError);
 	// Past what a compressed frame, sent whole, can encode.
 	const huge = { payload: new Uint8Array(64 * 1024 * 1024), timestamp: at };
 	expect(() => producer.appendGroup(huge)).toThrow(FrameTooLarge);
-	expect(() => producer.createGroup(huge)).toThrow(FrameTooLarge);
+	expect(() => requests.createGroup(huge)).toThrow(FrameTooLarge);
+	requests.close();
 
 	// A group left behind at 5 would refuse this as at or before a held group.
 	const group = producer.appendGroup(textFrame("ok", at));
@@ -6307,28 +6309,30 @@ test("declared skips up to the end settle the track", async () => {
 	await yieldNow();
 	producer.finishAt({ group: 3n, frame: 0 });
 	expect(producer.closed.peek()).toBeUndefined();
-	producer.skipGroups(1n, 3n);
+	producer.skipTo(3n);
 	expect(producer.closed.peek()).toBeNull();
 	expect((await reader.recvGroup())?.start).toBe(0n);
 	expect(await reader.recvGroup()).toBeUndefined();
 	reader.close();
 });
 
-// A skip is final: creating at a sequence an append or skipGroups skipped throws, and a later drop
-// leaves it skipped, while a dropped sequence may be created again. skipGroups leaves cached
+// A skip is final: creating at a sequence an append or skip skipped throws, and a later drop
+// leaves it skipped, while a dropped sequence may be created again. A skip leaves cached
 // sequences alone and replaces every drop, final or stale. Mirrors Rust.
 test("creating a skipped sequence throws Skipped", () => {
 	const producer = new TrackProducer("test");
 	producer.accept({});
+	const requests = producer.requests();
 	hooks.createEmpty(producer, 0n).finish();
 	hooks.createEmpty(producer, 3n).finish();
 	hooks.appendNext(producer).finish();
 	expect(() => hooks.createEmpty(producer, 1n)).toThrow(Skipped);
 
-	producer.skipGroups(5n, 7n);
+	producer.skipTo(7n);
 	expect(() => hooks.createEmpty(producer, 6n)).toThrow(Skipped);
+	expect(() => requests.createGroup(textFrame("six", Timestamp.unscaled(6n)))).toThrow(Skipped);
 	// No skip below group 0.
-	expect(() => producer.skipGroups(-1n, 1n)).toThrow(RangeError);
+	expect(() => requests.skipGroups(-1n, 1n)).toThrow(RangeError);
 	// The next sequence, 5, was skipped too.
 	expect(() => hooks.appendNext(producer)).toThrow(Skipped);
 	// A later drop leaves a skipped sequence skipped.
@@ -6337,6 +6341,7 @@ test("creating a skipped sequence throws Skipped", () => {
 	// A dropped sequence may be created again.
 	hooks.dropTrackGroups(producer, 9n, 10n, { error: DROPPED });
 	hooks.createEmpty(producer, 9n).finish();
+	requests.close();
 
 	const other = new TrackProducer("test");
 	other.accept({});
@@ -6344,7 +6349,7 @@ test("creating a skipped sequence throws Skipped", () => {
 	hooks.createEmpty(other, 1n).finish();
 	hooks.dropTrackGroups(other, 3n, 4n, { error: DROPPED });
 	hooks.dropTrackGroups(other, 4n, 5n, staleHole(1000));
-	other.skipGroups(0n, 5n);
+	other.skipTo(5n);
 	hooks.supersedeStale(other);
 	const drops: unknown[] = [];
 	for (let next = hooks.tryRecvGroup(reader, true); next.kind !== "idle"; next = hooks.tryRecvGroup(reader, true)) {
@@ -6356,7 +6361,7 @@ test("creating a skipped sequence throws Skipped", () => {
 	]);
 });
 
-// Skips are kept and reported as runs: a huge skipGroups or append gap costs one run and one
+// Skips are kept and reported as runs: a huge skip or append gap costs one run and one
 // report, whatever its length. Mirrors Rust.
 test("a huge skip costs one run", () => {
 	const FAR = 1n << 61n;
@@ -6369,7 +6374,7 @@ test("a huge skip costs one run", () => {
 			hooks.createEmpty(producer, FAR).finish();
 			hooks.appendNext(producer).finish();
 		} else {
-			producer.skipGroups(1n, FAR);
+			producer.skipTo(FAR);
 			hooks.createEmpty(producer, FAR).finish();
 		}
 		const got: unknown[] = [];
@@ -6397,8 +6402,11 @@ test("the reserved sequence is refused", () => {
 	hooks.createEmpty(producer, reserved - 1n).finish();
 	expect(() => hooks.appendNext(producer)).toThrow(RangeError);
 	// A run's exclusive end may sit at the reserved sequence, never past it.
-	producer.skipGroups(1n << 63n, reserved);
-	expect(() => producer.skipGroups(0n, 1n << 64n)).toThrow(RangeError);
+	const requests = producer.requests();
+	requests.skipGroups(1n << 63n, reserved);
+	expect(() => requests.skipGroups(0n, 1n << 64n)).toThrow(RangeError);
+	expect(() => producer.skipTo(1n << 64n)).toThrow(RangeError);
+	requests.close();
 });
 
 // A group streamed in at its first frame starts at that frame's time, and a run the publisher
@@ -6408,14 +6416,17 @@ test("a streamed first frame keys its group, and a dropped run reaches a reader"
 	const subscriber = producer.subscribe(
 		withMax({ delay: { max: null }, ranges: [{ start: 0n }], order: "ascending" }),
 	);
-	const frame = producer.createFrame({ size: 2, timestamp: Timestamp.fromMillis(5) });
+	// Created, not appended, so the keys below stay the publisher's to give up.
+	const requests = producer.requests();
+	const frame = requests.createFrame({ size: 2, timestamp: Timestamp.fromMillis(5) });
 	frame.write(new Uint8Array([1]));
 	frame.write(new Uint8Array([2]));
 	const group = frame.finish();
 	expect(group.start).toBe(5n);
 	group.writeFrame(textFrame("next", Timestamp.fromMillis(6)));
 	group.finish();
-	producer.dropGroups(0n, 5n, new StreamError(StreamCode.Evicted));
+	requests.dropGroups(0n, 5n, new StreamError(StreamCode.Evicted));
+	requests.close();
 
 	expect(hooks.tryRecvGroup(subscriber, true)).toMatchObject({ kind: "drop", start: 0n, end: 5n });
 	const got = subscriber.tryRecvGroup();
@@ -6429,13 +6440,16 @@ test("a streamed first frame keys its group, and a dropped run reaches a reader"
 test("finishing returns handles that write nothing new but fill a late group", async () => {
 	const producer = new TrackProducer("test");
 	const subscriber = producer.subscribe(withMax({ delay: { max: null }, ranges: [{ start: 0n }] }));
-	producer.createGroup(textFrame("one", Timestamp.unscaled(1n))).finish();
+	// Held, so the key below group 1 stays the publisher's to create.
+	const requests = producer.requests();
+	requests.createGroup(textFrame("one", Timestamp.unscaled(1n))).finish();
 	const finished = producer.finish();
 	// @ts-expect-error a finished track appends no group
 	expect(() => finished.appendGroup(textFrame("two", Timestamp.unscaled(2n)))).toThrow("at or past the track's end");
-	expect(() => finished.createGroup(textFrame("two", Timestamp.unscaled(2n)))).toThrow("at or past the track's end");
+	expect(() => requests.createGroup(textFrame("two", Timestamp.unscaled(2n)))).toThrow("at or past the track's end");
 
-	const group = finished.createGroup(textFrame("late", Timestamp.unscaled(0n))).finish();
+	const group = requests.createGroup(textFrame("late", Timestamp.unscaled(0n))).finish();
+	requests.close();
 	// @ts-expect-error a finished group takes no frame
 	expect(() => group.writeFrame(textFrame("later", Timestamp.unscaled(group.start)))).toThrow();
 	const reader = group.consume();
@@ -6816,7 +6830,7 @@ test("track: a frame or end placing a time start wakes its reads", async () => {
 		try {
 			const group = hooks.createEmpty(producer, 1000n);
 			group.writeFrame(textFrame("x", Timestamp.fromMillis(1000)));
-			producer.skipGroups(1001n, 2000n);
+			hooks.skipTrackGroups(producer, 1001n, 2000n);
 			const from = () => withMax({ delay: { max: null }, ranges: [{ start: 1500n }] });
 			const arrival = producer.subscribe(from());
 			const ordered = producer.subscribe(from()).ordered();
@@ -7032,9 +7046,9 @@ test("a kept-out fill is withdrawn when the range moves", async () => {
 		expect(sub.tryRecvGroup()?.start).toBe(0n);
 		sub.withRange({ start: { included: 6n }, end: { excluded: 7n } });
 		const ended = sub.recvGroup();
-		producer.skipGroups(3n, 6n);
+		hooks.skipTrackGroups(producer, 3n, 6n);
 		await clock.advance(Duration.millis(60_000));
-		producer.skipGroups(1n, 3n);
+		hooks.skipTrackGroups(producer, 1n, 3n);
 		await clock.advance(Duration.ZERO);
 		expect(await isPending(ended)).toBe(true);
 		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[3n, 6n]]);
@@ -7081,9 +7095,9 @@ test("a kept-out fill is withdrawn when the feed ends", async () => {
 		expect(sub.tryRecvGroup()?.start).toBe(0n);
 		sub.withRange({ start: { included: 6n }, end: { excluded: 7n } });
 		const ended = sub.recvGroup();
-		producer.skipGroups(3n, 6n);
+		hooks.skipTrackGroups(producer, 3n, 6n);
 		await clock.advance(Duration.millis(60_000));
-		producer.skipGroups(1n, 3n);
+		hooks.skipTrackGroups(producer, 1n, 3n);
 		await clock.advance(Duration.ZERO);
 		expect(await isPending(ended)).toBe(true);
 		expect(fills[0].isWanted(3n)).toBe(true);
@@ -7126,9 +7140,9 @@ test("a kept-out key a fill refused stays given up once the read ends", async ()
 		expect(sub.tryRecvGroup()?.start).toBe(0n);
 		sub.withRange({ start: { included: 6n }, end: { excluded: 7n } });
 		const ended = sub.recvGroup();
-		producer.skipGroups(3n, 6n);
+		hooks.skipTrackGroups(producer, 3n, 6n);
 		await clock.advance(Duration.millis(60_000));
-		producer.skipGroups(1n, 3n);
+		hooks.skipTrackGroups(producer, 1n, 3n);
 		await clock.advance(Duration.ZERO);
 		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[3n, 6n]]);
 		fills[0].refuseGroups(3n, 6n, new Error("not found"));
@@ -7178,7 +7192,7 @@ test("a forgotten kept-out run is judged by each range's budget", async () => {
 		expect(sub.tryRecvGroup()?.start).toBe(0n);
 		sub.withRange({ start: { included: 6n }, end: { excluded: 8n } });
 		const next = sub.recvGroup();
-		producer.skipGroups(1n, 6n);
+		hooks.skipTrackGroups(producer, 1n, 6n);
 		await clock.advance(Duration.ZERO);
 		expect(await isPending(next)).toBe(true);
 
@@ -7200,7 +7214,7 @@ test("a forgotten kept-out run is judged by each range's budget", async () => {
 		expect(await isPending(ended)).toBe(true);
 		expect(fills[0].isWanted(1n)).toBe(true);
 		expect(fills[1].isWanted(3n)).toBe(false);
-		producer.skipGroups(1n, 3n);
+		hooks.skipTrackGroups(producer, 1n, 3n);
 		expect(await ended).toBeUndefined();
 		sub.close();
 	} finally {
@@ -7310,19 +7324,19 @@ test("a bounded read asks again for a kept-out skip its track forgot", async () 
 		expect(sub.tryRecvGroup()?.start).toBe(0n);
 		sub.withRange({ start: { included: 6n }, end: { excluded: 7n } });
 		const ended = sub.recvGroup();
-		producer.skipGroups(3n, 6n);
+		hooks.skipTrackGroups(producer, 3n, 6n);
 		await clock.advance(Duration.ZERO);
 		expect(await isPending(ended)).toBe(true);
 		// The feed still owes 1 and 2.
 		expect(fills).toEqual([]);
 
 		await clock.advance(Duration.millis(60_000));
-		producer.skipGroups(1n, 3n);
+		hooks.skipTrackGroups(producer, 1n, 3n);
 		await clock.advance(Duration.ZERO);
 		expect(await isPending(ended)).toBe(true);
 		expect(fills.map((fill) => [fill.start, fill.end])).toEqual([[3n, 6n]]);
 		// The upstream's answer, which a session records as the subscription's own skip.
-		producer.skipGroups(3n, 6n);
+		hooks.skipTrackGroups(producer, 3n, 6n);
 		expect(await ended).toBeUndefined();
 		sub.close();
 	} finally {
@@ -7567,7 +7581,7 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 		putGroup(producer, 0n, 0);
 		const reader = producer.subscribe(latest(Duration.millis(100)));
 		expect(drainArrivals(reader)).toEqual([0n]);
-		producer.skipGroups(3n, 20n);
+		hooks.skipTrackGroups(producer, 3n, 20n);
 		putGroup(producer, 20n, 20);
 		expect(drainArrivals(reader)).toEqual([20n]);
 		// 2 lands once 20 arrived a full budget ago: skipped, and cached, it holds the hand-out floor
@@ -7579,7 +7593,7 @@ test("an arrival read holds fill verdicts only within its budget", async () => {
 		let steps = 0;
 		const groups = DEFAULT_EXPIRY.asMillis() / 20;
 		for (let ms = 40n; ms < 40n + BigInt(groups) * 20n; ms += 20n) {
-			producer.skipGroups(ms - 19n, ms);
+			hooks.skipTrackGroups(producer, ms - 19n, ms);
 			putGroup(producer, ms, Number(ms));
 			await clock.advance(Duration.millis(20));
 			drainArrivals(reader);

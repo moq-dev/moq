@@ -158,16 +158,15 @@ class TrackProducer:
         """
         return GroupProducer(self._inner.append_group(Frame(payload, timestamp)._ffi()))
 
-    def create_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
-        """Create a group at an explicit start, its first frame's ``timestamp``, for sparse or replayed groups."""
-        return GroupProducer(self._inner.create_group(Frame(payload, timestamp)._ffi()))
+    def skip_to(self, end: int) -> None:
+        """Declare that no group below ``end`` the track has not already produced ever will be.
 
-    def skip_groups(self, start: int, end: int) -> None:
-        """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
-
-        Readers move past them, and creating a group there then fails.
+        A gap appended at the head, as :meth:`append_group` at ``end`` would leave: readers move
+        past it, and creating a group there then fails. An ``end`` at or below an earlier append
+        or skip skips nothing. To skip groups below the newest one, use
+        :meth:`TrackRequests.skip_groups`.
         """
-        self._inner.skip_groups(start, end)
+        self._inner.skip_to(end)
 
     def write_frame(self, payload: bytes, timestamp: Timestamp) -> None:
         """Write a single-frame group with its presentation timestamp.
@@ -343,6 +342,23 @@ class TrackRequests(_Stream[Fill]):
         """
         fill = await self._inner.requested_fill()
         return None if fill is None else Fill(fill)
+
+    def create_group(self, payload: bytes, timestamp: Timestamp) -> GroupProducer:
+        """Create a group at its first frame's ``timestamp``, below the newest group or not.
+
+        For out-of-order or replayed tracks. A group below it the track never produced stays
+        owed while this handle (or another) lives, so a reader waits on it; once the last one is
+        cancelled or released, those groups are skipped. A group already skipped is refused.
+        """
+        return GroupProducer(self._inner.create_group(Frame(payload, timestamp)._ffi()))
+
+    def skip_groups(self, start: int, end: int) -> None:
+        """Declare that groups ``start`` up to the exclusive ``end`` will never be produced.
+
+        Below the newest group or not: readers move past them. A skip is final: creating a group
+        there then fails, while a group already written keeps what it is.
+        """
+        self._inner.skip_groups(start, end)
 
     def cancel(self) -> None:
         """Cancel current and future fill waits."""

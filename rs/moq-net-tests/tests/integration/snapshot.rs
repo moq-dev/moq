@@ -30,7 +30,7 @@ fn reads_skip_an_owed_hole() {
 		let waiter = kio::Waiter::noop();
 		let put = |start: u64| {
 			let group = track
-				.create_group(Frame::new(
+				.append_group(Frame::new(
 					moq_net::Timestamp::unscaled(start),
 					serde_json::to_vec(&json!({ "n": start })).unwrap(),
 				))

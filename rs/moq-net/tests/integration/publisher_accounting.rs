@@ -60,6 +60,8 @@ struct Case {
 	name: &'static str,
 	/// The publisher's pool, so a small one evicts.
 	pool: fn() -> cache::Pool,
+	/// The time both readers start from, or the oldest key.
+	time: Option<u64>,
 	before: &'static [Step],
 	after: &'static [Step],
 	/// Everything the ordered reader reads before `after` runs.
@@ -149,9 +151,13 @@ async fn remote(reader: &origin::Producer) -> moq_net::broadcast::Consumer {
 	remote.unwrap().expect("the broadcast resolves")
 }
 
-fn oldest() -> Subscription {
+fn oldest(time: Option<u64>) -> Subscription {
+	let range = match time {
+		Some(time) => track::Range::from(track::Start::Time(time)),
+		None => keys(0..),
+	};
 	Subscription::default()
-		.with_ranges([keys(0..)])
+		.with_ranges([range])
 		.with_max(Duration::from_secs(3600))
 		.ordered(Order::Ascending)
 }
@@ -204,7 +210,7 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 	let ordered = broadcast
 		.track("text")
 		.unwrap()
-		.subscribe(oldest())
+		.subscribe(oldest(case.time))
 		.await
 		.unwrap()
 		.ordered();
@@ -227,7 +233,7 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 		})
 	};
 	let arrivals = Arc::new(Mutex::new(Vec::new()));
-	let mut arrival = broadcast.track("text").unwrap().subscribe(oldest()).await.unwrap();
+	let mut arrival = broadcast.track("text").unwrap().subscribe(oldest(case.time)).await.unwrap();
 	let arrival_task = {
 		let arrivals = arrivals.clone();
 		kio::clock::sim::spawn(async move {
@@ -308,6 +314,7 @@ async fn a_created_first_group() {
 	check(Case {
 		name: "created first",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Create(1000), Step::Release, Step::Finish],
 		after: &[],
 		early: &["group 1000", "end"],
@@ -323,6 +330,7 @@ async fn an_append_after_a_created_group_skips_from_zero() {
 	check(Case {
 		name: "created then appended",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Create(5), Step::Append(7)],
 		after: &[Step::Finish],
 		early: &["group 5", "group 7"],
@@ -338,6 +346,7 @@ async fn out_of_order_creates_stay_owed_until_the_handle_drops() {
 	check(Case {
 		name: "out of order",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Create(2), Step::Create(5)],
 		after: &[Step::Create(4), Step::Release, Step::Finish],
 		early: &[],
@@ -353,6 +362,7 @@ async fn a_handle_dropped_after_the_finish_names_its_keys_not_found() {
 	check(Case {
 		name: "released after finish",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Create(2), Step::Create(5)],
 		after: &[Step::Create(4), Step::Finish, Step::Release],
 		early: &[],
@@ -374,6 +384,7 @@ async fn a_dropping_handler_reports_not_found() {
 	check(Case {
 		name: "dropping handler",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Drop, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
@@ -389,6 +400,7 @@ async fn a_refusing_handler_reports_not_found() {
 	check(Case {
 		name: "refusing handler",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Refuse, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
@@ -403,6 +415,7 @@ async fn an_unanswering_handler_reports_not_found() {
 	check(Case {
 		name: "unanswering handler",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Ignore, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
@@ -417,6 +430,7 @@ async fn a_range_before_every_group() {
 	check(Case {
 		name: "before every group",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Append(10), Step::Append(11), Step::Finish],
 		after: &[],
 		early: &["group 10", "group 11", "end"],
@@ -437,6 +451,7 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 	check(Case {
 		name: "evicted",
 		pool: small,
+		time: None,
 		before: &[
 			Step::Append(0),
 			Step::Append(1),
@@ -458,6 +473,7 @@ async fn in_order_creates_on_an_open_track() {
 	check(Case {
 		name: "in order",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Create(0), Step::Create(1000), Step::Create(2000)],
 		after: &[Step::Release, Step::Finish],
 		early: &["group 0"],
@@ -472,10 +488,79 @@ async fn in_order_appends_on_an_open_track() {
 	check(Case {
 		name: "appended in order",
 		pool: unbounded,
+		time: None,
 		before: &[Step::Append(0), Step::Append(1000), Step::Append(2000)],
 		after: &[Step::Finish],
 		early: &["group 0", "group 1000", "group 2000"],
 		ordered: &["group 0", "group 1000", "group 2000", "end"],
+	})
+	.await;
+}
+
+/// A time start inside a group the publisher's cache evicted, with no fill handler to bring it
+/// back: no copy places the time from an older group it happens to hold.
+#[kio::test]
+async fn a_time_start_in_an_evicted_group() {
+	check(Case {
+		name: "time in evicted",
+		pool: small,
+		time: Some(2500),
+		before: &[
+			Step::Append(0),
+			Step::Append(1000),
+			Step::Append(2000),
+			Step::Append(3000),
+			Step::Append(4000),
+		],
+		after: &[Step::Finish],
+		early: &["gap 2500..3001 not found", "group 4000"],
+		ordered: &["gap 2500..3001 not found", "group 4000", "end"],
+	})
+	.await;
+}
+
+/// A time start between groups created through a held handle waits for the keys below it,
+/// and starts in the group below once the handle drops.
+#[kio::test]
+async fn a_time_start_between_created_groups() {
+	check(Case {
+		name: "time between created",
+		pool: unbounded,
+		time: Some(1000),
+		before: &[Step::Create(0), Step::Create(2000)],
+		after: &[Step::Release, Step::Finish],
+		early: &[],
+		ordered: &["group 0", "group 2000", "end"],
+	})
+	.await;
+}
+
+/// A time start between appended groups starts in the group below it.
+#[kio::test]
+async fn a_time_start_between_appended_groups() {
+	check(Case {
+		name: "time between appended",
+		pool: unbounded,
+		time: Some(1000),
+		before: &[Step::Append(0), Step::Append(2000)],
+		after: &[Step::Finish],
+		early: &["group 0", "group 2000"],
+		ordered: &["group 0", "group 2000", "end"],
+	})
+	.await;
+}
+
+/// A time start before every group starts at the first group.
+#[kio::test]
+async fn a_time_start_before_every_group() {
+	check(Case {
+		name: "time before every group",
+		pool: unbounded,
+		time: Some(5),
+		before: &[Step::Append(10), Step::Append(11)],
+		after: &[Step::Finish],
+		early: &["group 10", "group 11"],
+		ordered: &["group 10", "group 11", "end"],
 	})
 	.await;
 }

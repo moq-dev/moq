@@ -1,0 +1,416 @@
+// A publisher accounts for every group start, and a reader learns the same groups and gaps
+// whether it reads the publisher directly, through a cold relay copy, or through a copy a
+// latest-group reader warmed first. Mirrors the Rust
+// `rs/moq-net/tests/integration/publisher_accounting.rs`, case for case.
+//
+// Each case runs a publisher script and reads the track from the oldest key with an ordered and
+// an arrival reader, at zero, one, and two relay hops, warmed or not, and every read must match
+// the case's expected items.
+import { expect, test } from "bun:test";
+import { Duration, Elapsed, timeout } from "@moq/clock";
+import { Manual } from "@moq/clock/test";
+import type { Consumer as BroadcastConsumer } from "./broadcast.ts";
+import * as cache from "./cache.ts";
+import { accept as acceptSession, connect as connectSession } from "./connection/index.ts";
+import { defined } from "./defined.test-util.ts";
+import { NotFound, StreamCode, StreamError } from "./error.ts";
+import { hooks } from "./internal.ts";
+import * as Lite from "./lite/index.ts";
+import { createMockTransportPair } from "./mock.ts";
+import { Producer as OriginProducer } from "./origin.ts";
+import * as Path from "./path.ts";
+import { everyRange, withMax } from "./subscription.test-util.ts";
+import { Timescale, Timestamp } from "./time.ts";
+import type { Finished, Item, Producer, Requests, Subscription } from "./track.ts";
+import { wireOf } from "./wire.ts";
+
+const TIMEOUT = Duration.millis(10_000);
+// Long enough for every reader to park on whatever it still waits for, past a relay's arrival
+// grace (one second), so a pending key is not merely still within it.
+const SETTLE = Duration.millis(3_000);
+const HOUR = Duration.millis(3_600_000);
+
+const url = new URL("https://localhost:4443/test");
+const path = Path.from("agent");
+
+// What a publisher does: before any reader looks, then once the readers parked.
+type Step =
+	// Create a group through the publisher's held `Requests` handle, below the head or not.
+	| { create: number }
+	| { append: number }
+	// Close the `Requests` handle `create` holds, the last one in cases with no handler.
+	| "release"
+	| "finish"
+	// Keep a `Requests` handle that names every fill's groups dropped.
+	| "drop"
+	// Keep a `Requests` handle that refuses every fill for now, recording nothing.
+	| "refuse"
+	// Keep a `Requests` handle that lets every fill go unanswered.
+	| "ignore";
+
+type Case = {
+	name: string;
+	// The publisher's pool idle window, so a short one evicts once the clock passes it.
+	expiry?: Duration;
+	before: Step[];
+	after: Step[];
+	// Everything the ordered reader reads before `after` runs.
+	early: string[];
+	// Everything the ordered reader reads, ending with `end`.
+	ordered: string[];
+	// Where JS reads differently from Rust, what it reads instead: asserted, so a fix shows up here.
+	known?: Known[];
+};
+
+// A known divergence from Rust at `links` hops, warmed or not as `warm` says (either when unset).
+type Known = { links: number; warm?: boolean; early: string[]; ordered: string[] };
+
+// A read through the origin's own front (`origin.consume().request`) omits a gap a fill named not
+// found over keys the publisher never produced: those below its first group once the handle closes,
+// and every one a handler answered. Rust reports each, and so do `producer.subscribe` and a relayed
+// read.
+function unreported(early: string[], ordered: string[]): Known[] {
+	return [{ links: 0, early, ordered }];
+}
+
+class Publisher {
+	producer?: Producer;
+	finished?: Finished;
+	writer?: Requests;
+	handlers: Requests[] = [];
+
+	constructor(producer: Producer) {
+		this.producer = producer;
+	}
+
+	run(steps: Step[]): void {
+		for (const step of steps) {
+			if (typeof step === "object" && "create" in step) {
+				this.writer ??= (this.producer ?? defined(this.finished)).requests();
+				this.writer.createGroup(frame(step.create)).finish();
+			} else if (typeof step === "object") {
+				defined(this.producer).appendGroup(frame(step.append)).finish();
+			} else if (step === "release") {
+				this.writer?.close();
+				this.writer = undefined;
+			} else if (step === "finish") {
+				this.finished = defined(this.producer).finish();
+				this.producer = undefined;
+			} else {
+				const requests = defined(this.producer).requests();
+				this.handlers.push(requests);
+				void (async () => {
+					for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
+						if (step === "drop") fill.dropGroups(fill.start, fill.end);
+						else if (step === "refuse") fill.refuseGroups(fill.start, fill.end, new NotFound("group"));
+						fill.close();
+					}
+				})();
+			}
+		}
+	}
+
+	close(): void {
+		this.writer?.close();
+		for (const handler of this.handlers) handler.close();
+		(this.producer ?? this.finished)?.close();
+	}
+}
+
+function frame(key: number) {
+	return { payload: new Uint8Array(64), timestamp: Timestamp.fromMillis(key) };
+}
+
+function describe(item: Item): string {
+	if (item.kind === "group") {
+		item.group.close();
+		return `group ${item.group.start}`;
+	}
+	const code = item.error instanceof StreamError ? item.error.code : undefined;
+	const error = code === StreamCode.NotFound ? "not found" : item.error.message;
+	return `gap ${item.start}..${item.end} ${error}`;
+}
+
+// Coalesce adjacent gaps of the same kind, which a relay may split differently.
+function coalesce(items: string[]): string[] {
+	const out: string[] = [];
+	for (const item of items) {
+		const last = parseGap(out.at(-1));
+		const next = parseGap(item);
+		if (last && next && last.end === next.start && last.kind === next.kind) {
+			out[out.length - 1] = `gap ${last.start}..${next.end} ${last.kind}`;
+			continue;
+		}
+		out.push(item);
+	}
+	return out;
+}
+
+function parseGap(item: string | undefined) {
+	const match = item?.match(/^gap (\d+)\.\.(\d+) (.*)$/);
+	return match ? { start: match[1], end: match[2], kind: match[3] } : undefined;
+}
+
+function oldest(): Subscription {
+	return everyRange(withMax({ ranges: [{ start: 0n }], delay: { max: HOUR } }), { order: "ascending" });
+}
+
+// A lite-07 session pulling from `origin`, and the broadcast it receives.
+async function copyOf(origin: OriginProducer, cleanup: (() => void)[]): Promise<() => BroadcastConsumer> {
+	const pair = createMockTransportPair(Lite.ALPN_07_WIP);
+	const [client, server] = await Promise.all([
+		connectSession({ url, transport: pair.client }),
+		acceptSession({ transport: pair.server, url, publish: origin.consume() }),
+	]);
+	cleanup.push(
+		() => client.abort(),
+		() => server.abort(),
+	);
+	return () => {
+		const broadcast = wireOf(client).consume(path);
+		cleanup.push(() => broadcast.close());
+		return broadcast;
+	};
+}
+
+// An origin advertising the broadcast for the next hop and serving each request from `serve`, as
+// a relay does: a session never announces a received broadcast to another.
+function relay(serve: () => BroadcastConsumer, cleanup: (() => void)[]): OriginProducer {
+	const published = new OriginProducer();
+	const claim = published.claim(path);
+	void (async () => {
+		for await (const request of claim.requested()) request.serve(serve());
+	})();
+	cleanup.push(
+		() => claim.close(),
+		() => published.close(),
+	);
+	return published;
+}
+
+// The ordered reads before and after `after`, and the arrival reader's groups.
+async function read(c: Case, links: number, warm: boolean): Promise<[string[], string[], string[]]> {
+	const clock = new Manual();
+	const installed = clock.install();
+	const cleanup: (() => void)[] = [];
+	const origin = new OriginProducer();
+	const route = origin.route(path);
+	const producer = defined(route.broadcast.createTrack("text", { timescale: Timescale.MILLI, maxAge: HOUR }));
+	hooks.poolTrack(producer, new cache.Pool({ expiry: c.expiry ?? cache.DEFAULT_EXPIRY }));
+	const source = new Publisher(producer);
+	try {
+		source.run(c.before);
+		// Past the idle window and the sweep trailing it, so the cache keeps only the live edge.
+		if (c.expiry) await clock.advance(c.expiry.mul(2).add(Duration.millis(2_000)));
+
+		let broadcast: BroadcastConsumer;
+		if (links === 0) {
+			const request = origin.consume().request(path);
+			cleanup.push(() => request.close());
+			await clock.advance(Duration.millis(1));
+			broadcast = defined(request.active.peek());
+		} else {
+			let consume = await copyOf(origin, cleanup);
+			for (let hop = 1; hop < links; hop++) consume = await copyOf(relay(consume, cleanup), cleanup);
+			broadcast = consume();
+		}
+
+		if (warm) {
+			const latest = broadcast.track("text").subscribe().ordered();
+			cleanup.push(() => latest.close());
+			const first = await clock.drive(timeout(TIMEOUT, latest.nextItem()));
+			expect(first?.kind, `${c.name}: warm read`).toBe("group");
+			if (first?.kind === "group") first.group.close();
+		}
+
+		const items: string[] = [];
+		const ordered = broadcast.track("text").subscribe(oldest()).ordered();
+		cleanup.push(() => ordered.close());
+		const orderedTask = (async () => {
+			for (;;) {
+				let item: string;
+				try {
+					const next = await ordered.nextItem();
+					item = next ? describe(next) : "end";
+				} catch (err) {
+					item = `error ${err}`;
+				}
+				items.push(item);
+				if (!item.startsWith("group") && !item.startsWith("gap")) return;
+			}
+		})();
+		const arrivals: string[] = [];
+		const arrival = broadcast.track("text").subscribe(oldest());
+		cleanup.push(() => arrival.close());
+		const arrivalTask = (async () => {
+			for (;;) {
+				let item: string;
+				try {
+					const group = await arrival.recvGroup();
+					group?.close();
+					item = group ? `group ${group.start}` : "end";
+				} catch (err) {
+					item = `error ${err}`;
+				}
+				arrivals.push(item);
+				if (!item.startsWith("group")) return;
+			}
+		})();
+
+		await clock.advance(SETTLE);
+		const early = [...items];
+		source.run(c.after);
+		try {
+			await clock.drive(timeout(TIMEOUT, Promise.all([orderedTask, arrivalTask])));
+		} catch (err) {
+			if (!(err instanceof Elapsed)) throw err;
+			items.push("hang");
+			arrivals.push("hang");
+		}
+		return [coalesce(early), coalesce([...items]), [...arrivals].sort()];
+	} finally {
+		source.close();
+		for (const close of cleanup.reverse()) close();
+		route.broadcast.close();
+		origin.close();
+		installed.close();
+	}
+}
+
+async function check(c: Case): Promise<void> {
+	const wrong: string[] = [];
+	const wantArrived = c.ordered.filter((item) => item.startsWith("group") || item === "end").sort();
+	for (const links of [0, 1, 2]) {
+		for (const warm of [false, true]) {
+			const [early, ordered, arrived] = await read(c, links, warm);
+			const known = c.known?.find((known) => known.links === links && (known.warm ?? warm) === warm);
+			const want = known ?? c;
+			const same = (a: string[], b: string[]) => JSON.stringify(a) === JSON.stringify(b);
+			if (!same(early, want.early) || !same(ordered, want.ordered) || !same(arrived, wantArrived)) {
+				wrong.push(
+					`${links} links, warm ${warm}: early ${JSON.stringify(early)}, ordered ${JSON.stringify(ordered)}, arrived ${JSON.stringify(arrived)}`,
+				);
+			}
+		}
+	}
+	expect(wrong, `${c.name}: want early ${JSON.stringify(c.early)}, ordered ${JSON.stringify(c.ordered)}`).toEqual([]);
+}
+
+const cases: Case[] = [
+	// A finished track whose only group was created far above 0, once no `Requests` handle could
+	// create the keys below it: they are skipped, so no reader waits on or reports them.
+	{
+		name: "created first",
+		before: [{ create: 1000 }, "release", "finish"],
+		after: [],
+		early: ["group 1000", "end"],
+		ordered: ["group 1000", "end"],
+	},
+	// An append after a created group says the producer will not go back, from 0: skipped keys
+	// are no gap.
+	{
+		name: "created then appended",
+		before: [{ create: 5 }, { append: 7 }],
+		after: ["finish"],
+		early: ["group 5", "group 7"],
+		ordered: ["group 5", "group 7", "end"],
+	},
+	// Groups created out of order leave the keys between them owed while the `Requests` handle that
+	// may still create them lives; closing it skips them.
+	{
+		name: "out of order",
+		before: [{ create: 2 }, { create: 5 }],
+		after: [{ create: 4 }, "release", "finish"],
+		early: [],
+		ordered: ["group 2", "group 4", "group 5", "end"],
+	},
+	// A track that finished while its keys below a created group were still owed: the handle closing
+	// unread ends every fill a reader asked for those keys, naming them not found.
+	{
+		name: "released after finish",
+		before: [{ create: 2 }, { create: 5 }],
+		after: [{ create: 4 }, "finish", "release"],
+		early: [],
+		ordered: ["gap 0..2 not found", "group 2", "gap 3..4 not found", "group 4", "group 5", "end"],
+		known: unreported([], ["group 2", "gap 3..4 not found", "group 4", "group 5", "end"]),
+	},
+	// A fill handler dropping every key is what a reader learns of each missed key.
+	{
+		name: "dropping handler",
+		before: ["drop", { create: 3 }, { create: 5 }],
+		after: ["finish"],
+		early: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
+		ordered: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		known: unreported(["group 3", "group 5"], ["group 3", "group 5", "end"]),
+	},
+	// A fill handler refusing every key for now is a gap for the reader that asked, and never holds
+	// its read.
+	{
+		name: "refusing handler",
+		before: ["refuse", { create: 3 }, { create: 5 }],
+		after: ["finish"],
+		early: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
+		ordered: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		known: unreported(["group 3", "group 5"], ["group 3", "group 5", "end"]),
+	},
+	// A fill handler letting every fill go unanswered names its keys dropped.
+	{
+		name: "unanswering handler",
+		before: ["ignore", { create: 3 }, { create: 5 }],
+		after: ["finish"],
+		early: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
+		ordered: ["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+		known: unreported(["group 3", "group 5"], ["group 3", "group 5", "end"]),
+	},
+	// A range from before the first group of a finished track.
+	{
+		name: "before every group",
+		before: [{ append: 10 }, { append: 11 }, "finish"],
+		after: [],
+		early: ["group 10", "group 11", "end"],
+		ordered: ["group 10", "group 11", "end"],
+	},
+	// Groups the publisher's cache evicted, with no fill handler to bring them back, are gaps at once
+	// rather than waited for. The JS cache evicts only by idle time, so a short idle window stands in
+	// for the Rust byte budget that holds only the newest group.
+	{
+		name: "evicted",
+		expiry: Duration.millis(1_000),
+		before: [{ append: 0 }, { append: 1 }, { append: 2 }, { append: 3 }, { append: 4 }],
+		after: ["finish"],
+		early: ["gap 0..4 not found", "group 4"],
+		ordered: ["gap 0..4 not found", "group 4", "end"],
+		known: [
+			// A read of the publisher, through the front or `producer.subscribe` alike, reports no gap
+			// for the groups the cache let go of before it subscribed.
+			{ links: 0, early: ["group 4"], ordered: ["group 4", "end"] },
+			// A relay copy a latest-group reader warmed still waits on the evicted groups once the
+			// readers parked, and names them not found only after the finish.
+			{ links: 1, warm: true, early: [], ordered: ["gap 0..4 not found", "group 4", "end"] },
+			{ links: 2, warm: true, early: [], ordered: ["gap 0..4 not found", "group 4", "end"] },
+		],
+	},
+	// Groups created in order on an open track, keyed by time, leave the keys between them owed while
+	// the `Requests` handle lives; closing it skips them.
+	{
+		name: "in order",
+		before: [{ create: 0 }, { create: 1000 }, { create: 2000 }],
+		after: ["release", "finish"],
+		early: ["group 0"],
+		ordered: ["group 0", "group 1000", "group 2000", "end"],
+	},
+	// Groups appended on an open track, keyed by time, skip the keys between them at once.
+	{
+		name: "appended in order",
+		before: [{ append: 0 }, { append: 1000 }, { append: 2000 }],
+		after: ["finish"],
+		early: ["group 0", "group 1000", "group 2000"],
+		ordered: ["group 0", "group 1000", "group 2000", "end"],
+	},
+];
+
+for (const c of cases) {
+	test(`publisher accounting: ${c.name}`, async () => {
+		await check(c);
+	});
+}

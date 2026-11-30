@@ -1280,11 +1280,11 @@ class SmokeTest {
     fun `raw track supports sparse groups and a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("sparse", null)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(2uL))).finish()
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(2uL))).finish()
             track.finishAt(5uL)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(4uL))).finish()
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(4uL))).finish()
             assertFailsWith<MoqException> {
-                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(5uL)))
+                track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(5uL)))
             }
             track.finish()
         }
@@ -1295,9 +1295,9 @@ class SmokeTest {
     fun `raw group finishes at a known end`() {
         BroadcastProducer().use { broadcast ->
             val track = broadcast.publishTrack("ends", null)
-            track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
+            track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(10uL))).finishAt(20uL)
             assertFailsWith<MoqException> {
-                track.createGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
+                track.appendGroup(Frame(ByteArray(0), Timestamp.unscaled(30uL))).finishAt(25uL)
             }
             track.finish()
         }

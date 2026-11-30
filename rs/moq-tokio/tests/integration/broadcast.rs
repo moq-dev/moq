@@ -778,7 +778,7 @@ async fn broadcast_route_migration() {
 		.expect("create track");
 	for sequence in 0..2u64 {
 		let group = track_a
-			.create_group(Frame::new(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("a{sequence}").into_bytes(),
 			))
@@ -801,7 +801,7 @@ async fn broadcast_route_migration() {
 	// B carries the continuation of the same content: groups 2 and 3.
 	for sequence in 2..4u64 {
 		let group = track_b
-			.create_group(Frame::new(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(sequence).unwrap(),
 				format!("b{sequence}").into_bytes(),
 			))
@@ -895,7 +895,7 @@ async fn broadcast_route_migration() {
 	// The new subscription is live: what B produces from here on flows through it.
 	{
 		let group = standby_track
-			.create_group(Frame::new(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref()))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(4).unwrap(), b"b4".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -950,7 +950,7 @@ async fn rejoin_skips_a_stale_warm_cache(version: &str) {
 	// A group keyed by its frame's millisecond.
 	let write = |track: &moq_net::track::Producer, at: u64| {
 		let group = track
-			.create_group(Frame::new(ms(at), b"frame".as_ref()))
+			.append_group(Frame::new(ms(at), b"frame".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	};
@@ -1223,7 +1223,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 		.expect("create track");
 	{
 		let group = track
-			.create_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}
@@ -1294,7 +1294,7 @@ async fn route_reannounce_test(version: Option<&str>) {
 	assert_eq!(update.route.identity(), initial.identity(), "the same stream");
 	{
 		let group = track
-			.create_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
 			.expect("create group");
 		group.finish().expect("finish group");
 	}

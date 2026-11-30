@@ -76,7 +76,7 @@ fn frames(track: &track::Producer, first: u64) {
 		.encode(&mut buf)
 		.unwrap();
 		track
-			.create_group(Frame::new(timestamp, buf.freeze()))
+			.append_group(Frame::new(timestamp, buf.freeze()))
 			.unwrap()
 			.finish()
 			.unwrap();

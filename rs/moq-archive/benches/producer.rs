@@ -34,7 +34,7 @@ fn setup(tracks: usize, groups: u64) -> (broadcast::Producer, Vec<track::Produce
 			let track = source.create_track(format!("track{index}"), info.clone()).unwrap();
 			for sequence in 0..groups {
 				let pts = |frame: u64| Timestamp::from_millis(sequence * 1_000 + frame * 500).unwrap();
-				let mut group = track.create_group(Frame::new(pts(0), vec![0u8; 64])).unwrap();
+				let mut group = track.append_group(Frame::new(pts(0), vec![0u8; 64])).unwrap();
 				for frame in 1..FRAMES_PER_GROUP {
 					group.write_frame(Frame::new(pts(frame), vec![0u8; 64])).unwrap();
 				}

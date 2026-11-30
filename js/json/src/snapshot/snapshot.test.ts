@@ -222,7 +222,8 @@ test("reads skip a group the subscription still owes", async () => {
 			const latest = new Consumer<Value>({ track });
 			const next = new Consumer<Value>({ track });
 			const put = (sequence: bigint) => {
-				const group = track.createGroup({
+				// Out of order on a received copy, as a session writes it.
+				const group = hooks.createGroup(track, {
 					payload: new TextEncoder().encode(`{"n":${sequence}}`),
 					timestamp: Time.Timestamp.unscaled(sequence),
 				});

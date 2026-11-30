@@ -986,7 +986,7 @@ final class SmokeTests: XCTestCase {
         XCTAssertNil(frame.timestamp.scale)
         XCTAssertNil(consumer.info().timescale)
         // A group's frames carry that group's key, and only it.
-        let group = try track.createGroup(Data("grouped".utf8), timestamp: .unscaled(1))
+        let group = try track.appendGroup(Data("grouped".utf8), timestamp: .unscaled(1))
         XCTAssertThrowsError(try group.writeFrame(Data("other".utf8), timestamp: .unscaled(2)))
         try group.finish()
         let grouped = try await consumer.readFrame()
@@ -1120,13 +1120,13 @@ final class SmokeTests: XCTestCase {
     func testSparseGroupsAndKnownEnd() throws {
         let broadcast = try BroadcastProducer()
         let track = try broadcast.publishTrack(name: "sparse")
-        let group = try track.createGroup(Data(), timestamp: .unscaled(2))
+        let group = try track.appendGroup(Data(), timestamp: .unscaled(2))
         XCTAssertEqual(group.start, 2)
         try group.finish()
 
         try track.finish(at: 5)
-        try track.createGroup(Data(), timestamp: .unscaled(4)).finish()
-        XCTAssertThrowsError(try track.createGroup(Data(), timestamp: .unscaled(5)))
+        try track.appendGroup(Data(), timestamp: .unscaled(4)).finish()
+        XCTAssertThrowsError(try track.appendGroup(Data(), timestamp: .unscaled(5)))
         try track.finish()
         try broadcast.close()
     }
