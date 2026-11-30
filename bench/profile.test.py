@@ -134,7 +134,11 @@ class Runtime(unittest.TestCase):
     def test_workers_must_match_the_backend_and_count(self):
         with tempfile.TemporaryDirectory() as directory:
             tasks = Path(directory)
-            for backend, prefix in [("tokio-workers", "kuic"), ("tokio-workers", "moq-quic"), ("io-uring-workers", "moq-uring")]:
+            for backend, prefix in [
+                ("tokio-workers", "kuic"),
+                ("tokio-workers", "moq-quic"),
+                ("io-uring-workers", "moq-uring"),
+            ]:
                 with self.subTest(backend=backend, prefix=prefix):
                     for path in tasks.glob("*/comm"):
                         path.unlink()
