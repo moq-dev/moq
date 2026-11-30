@@ -12,6 +12,3 @@ Found by the Nightly triage of 2026-11-29 (run [46281080323](https://github.com/
 
 Unverified guess: the large group was still in flight at the cut, so some hop recorded it as a not-found gap and answers the re-fetch from that record. Answering from that record would break AGENTS.md's rule that a cache only makes things faster. The drill harness has no tracing, so start by instrumenting it to find which hop answers "not found". Then fix that hop so it asks upstream again rather than answering from what its copy happens to hold.
 
-## Related
-
-- [drill-sensitivity-lite07](/quest/m0/nightly/drill-sensitivity-lite07.md) - the same #9848 pin moved this drill's recovery onto lite-07 range fills
