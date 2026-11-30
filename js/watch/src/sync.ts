@@ -769,12 +769,16 @@ export class Sync {
 		});
 		// What the group sees: a member showing video keeps its place while its timeline restarts, as
 		// when its publisher does, so the others don't jump ahead and back. One that stops showing
-		// video, as a hidden tile, lets go at once.
+		// video, as a hidden tile, lets go at once, and so does one whose clock changes meanwhile,
+		// since the place it kept was read on the old one.
+		let kept: number | undefined;
 		effect.run((nested) => {
 			const at = nested.get(zero);
 			const reference = nested.get(out.reference);
 			const current = at === undefined || reference === undefined ? undefined : reference - at;
-			if (current !== undefined || at === undefined || !nested.get(this.video)) place.set(current);
+			if (current === undefined && at !== undefined && at === kept && nested.get(this.video)) return;
+			place.set(current);
+			kept = at;
 		});
 
 		effect.run((nested) => {

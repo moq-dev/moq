@@ -1196,6 +1196,32 @@ describe("group", () => {
 		for (const { sync } of [a, b, { sync: group }]) sync.close();
 	});
 
+	it("drops a restarting member's place when its clock changes before its new first frame", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const clock = new Signal(zero(1000));
+		const b = new Sync({ sync: group, clock });
+		const video = b.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		video.received(Duration.millis(1000), at(5100));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		// B's publisher restarts on another clock: the place it kept was read on the old one.
+		video.reset();
+		clock.set(zero(500));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+
+		// Its new frames place it afresh, on the new clock: the capture instant A showed at 1000 is 2500 on it.
+		video.received(Duration.millis(2500), at(6100));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+
+		for (const sync of [a.sync, b, group]) sync.close();
+	});
+
 	it("plays exactly as alone once it leaves its group", async () => {
 		const groupSignal = new Signal<Sync | undefined>(new Sync());
 		const group = groupSignal.peek();
