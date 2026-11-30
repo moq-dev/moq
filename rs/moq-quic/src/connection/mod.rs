@@ -920,9 +920,7 @@ impl Connection {
 					let probe_space = (space_id == SpaceId::Handshake && self.spaces[space_id].loss_probes > 0)
 						.then(|| self.handshake_probe_space());
 					match probe_space {
-						Some(space)
-							if !self.path.anti_amplification_blocked(built + (space + tag_len) as u64) =>
-						{
+						Some(space) if !self.path.anti_amplification_blocked(built + (space + tag_len) as u64) => {
 							packet_space = space;
 							datagram = segment_size.max(space + tag_len);
 						}
