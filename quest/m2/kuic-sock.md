@@ -34,8 +34,13 @@ Agent decisions:
   which renamed `moq-quic` and `moq-congestion` in place: workspace and
   `nix/Cargo.nix` entries, hakari, workflows, benches, docs, and quests that
   name the crate. Add `kuic-sock` to `version.json`'s rust exemptions and
-  restart it at `0.1.0`, and swap it into
-  [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md)'s list.
+  restart it at `0.1.0`. Treat it as a first publish: add it to the
+  token-backed first publishes in the [cut](/quest/m3/release/cut.md) and to
+  [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md)'s
+  `Waiting` list, not its already-published list.
+- Update `BREAKING.md`'s audit row to `moq-sock` 0.2.0 -> `kuic-sock` 0.1.0,
+  noting that the API diff looks up baselines by crate name, so the cut
+  compares the two by hand.
 - Land after [moq-dev/moq#9969](https://github.com/moq-dev/moq/pull/9969),
   which moves `Admission` into `moq_sock::admission`, or rename on top of it
   if it is still open, so neither redoes the other.
