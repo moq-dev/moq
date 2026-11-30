@@ -89,9 +89,9 @@ already covers the sparse case the maintainer asked for. Once it lands:
 [lite07-finalize](/quest/m2/lite07-finalize.md) and
 [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md), the other two quests the
 maintainer's note names, are not under Required because an m0 quest may not require a later
-milestone. The lite-07-wip publisher run stands in for lite-07 becoming the default, and
-lite06-refuse-anchors, which lands after both, carries the forced lite-06 sparse-ID bursty run
-in its own Validation.
+milestone. lite06-refuse-anchors, which lands after both, carries the rest of the re-check in
+its own Validation: 20 ms runs on the finalized lite-07 default, unforced and with the players
+forced to lite-06, each with the per-widening drop count.
 
 ## Required
 
