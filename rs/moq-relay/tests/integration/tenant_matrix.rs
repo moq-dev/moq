@@ -196,8 +196,7 @@ impl Publisher {
 			client()
 				.with_publisher(origin.consume())
 				.with_reconnect(false)
-				.connect(url)
-				.established(),
+				.connect(url),
 		)
 		.await
 		.expect("publisher connect timeout")
@@ -249,11 +248,7 @@ impl Watcher {
 		let mut announced = consumer.routes();
 		let session = kio::clock::timeout(
 			TIMEOUT,
-			client()
-				.with_subscriber(origin)
-				.with_reconnect(false)
-				.connect(url)
-				.established(),
+			client().with_subscriber(origin).with_reconnect(false).connect(url),
 		)
 		.await
 		.expect("subscriber connect timeout")
@@ -339,8 +334,7 @@ async fn synced_listing(url: url::Url) -> BTreeSet<String> {
 		client()
 			.with_subscriber(origin)
 			.with_reconnect(false)
-			.connect(url.clone())
-			.established(),
+			.connect(url.clone()),
 	)
 	.await
 	.expect("listing connect timeout")

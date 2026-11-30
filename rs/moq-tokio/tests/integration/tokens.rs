@@ -139,7 +139,7 @@ async fn a_refused_first_session_ends_the_connection() {
 
 	connection.tokens().set(vec!["new".parse().unwrap()]);
 	server.release.notify_one();
-	kio::clock::timeout(Duration::from_secs(10), connection.closed())
+	kio::clock::timeout(Duration::from_secs(10), connection)
 		.await
 		.expect("the refusal was redialed")
 		.expect_err("the refusal ended the connection cleanly");

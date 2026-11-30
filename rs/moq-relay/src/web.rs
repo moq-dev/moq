@@ -2183,7 +2183,7 @@ mod tests {
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url.clone());
-			kio::clock::timeout(std::time::Duration::from_secs(10), connection.established())
+			kio::clock::timeout(std::time::Duration::from_secs(10), connection)
 		};
 		let mut https_ca = moq_tokio::tls::Connect::default();
 		https_ca.root = vec![ca.clone()];
@@ -2266,7 +2266,7 @@ mod tests {
 				.with_reconnect(false)
 				.connect(url.clone());
 			async move {
-				kio::clock::timeout(std::time::Duration::from_secs(10), connection.established())
+				kio::clock::timeout(std::time::Duration::from_secs(10), connection)
 					.await
 					.expect("the tls:// dial timed out")
 			}

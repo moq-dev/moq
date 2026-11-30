@@ -326,7 +326,7 @@ leaf under the user stack that entered it, so `sendmsg` and `recvmsg` cost
 lands on its caller; kernel frames themselves are discarded. A frameless libc
 leaf (`memcpy`, the syscall wrappers) hides only its direct caller.
 `cpu/cpu.folded` holds the stacks in flamegraph folded format, each rooted at
-the thread's role (`moq-quic-0..N` fold into `moq-quic`). `cpu/cpu.json`
+the thread's role (`kuic-0..N` fold into `kuic`). `cpu/cpu.json`
 counts samples per thread; its `sampled_cores` should track the host sampler's
 relay CPU, which shows the capture saw the whole process. A capture without
 resolved MoQ frames is refused.
@@ -834,7 +834,7 @@ re-running its job in place deploys that attempt's upload.
 The table includes these measurements:
 
 - Rust Criterion mean ns per iteration; the history also keeps the confidence interval.
-  The `net-cpu` source and the moq-quic targets time thread CPU; the others
+  The `net-cpu` source and the kuic targets time thread CPU; the others
   time elapsed time. The Rust bench target jobs measure them with a short warmup
   and Criterion's quick mode. Per-group benchmark settings can override the default warmup. Quick estimates
   trade precision for nightly runtime; the paired comparison below assesses a change.
@@ -847,7 +847,7 @@ The table includes these measurements:
   (`just gh nightly rust-test` and `rust-test-apps`) run in release builds, one at a time, under
   nextest's `bench` profile, which keeps each test's output in a JUnit report;
   their series are named by package and test path, such as
-  `rust-test/moq-congestion/gcc/bench/benchmark_per_packet`. A test with no runnable
+  `rust-test/kongest/gcc/bench/benchmark_per_packet`. A test with no runnable
   path prints only `# benchmark skipped: REASON`; the report omits that capability
   skip while rejecting an empty table or missing measurements.
 - Shipping sizes, in bytes: the release artifacts and JS

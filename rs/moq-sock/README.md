@@ -13,7 +13,7 @@ runtimes (`moq-tokio` and `moq-uring`).
   member socket, so dropping one serving handle cannot renumber the survivors.
   A `Shard` names the slot a member holds, which the endpoint serving it names
   in every connection id it issues, alongside a marker no SRT data header
-  carries (`moq_quic::RandomConnectionIdGenerator::set_shard`). Anything else
+  carries (`kuic::RandomConnectionIdGenerator::set_shard`). Anything else
   on the port, including other protocols, hashes its source address and port
   onto one member of the newest generation. With `Config::handoff` the group
   holds a second generation for the process that replaces this one, which
@@ -29,7 +29,7 @@ runtimes (`moq-tokio` and `moq-uring`).
 - **`udp`**: sending and receiving with GSO, GRO, and ECN, a hard fork of
   [quinn-udp](https://github.com/quinn-rs/quinn). All credit for it goes to
   the quinn developers; it stays under quinn's MIT or Apache-2.0 license. See
-  [moq-quic](../moq-quic/README.md) for the upstream commit, carried changes,
+  [kuic](../kuic/README.md) for the upstream commit, carried changes,
   and how fixes are ported.
 
 This is infrastructure, not an entry point: build against `moq-tokio` or

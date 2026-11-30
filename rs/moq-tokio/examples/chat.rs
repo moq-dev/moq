@@ -30,7 +30,7 @@ async fn run_session(origin: moq_net::origin::Producer) -> anyhow::Result<()> {
 
 	// Establish a WebTransport/QUIC connection and MoQ handshake.
 	// The connection automatically redials with backoff if it drops.
-	let connection = client.with_publisher(&origin).connect(url);
+	let connection = client.with_publisher(&origin).connect(url).await?;
 
 	// Wait until the connection gives up for good.
 	connection.closed().await?;

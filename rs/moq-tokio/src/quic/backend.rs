@@ -20,7 +20,7 @@ fn transport(quic: &Resolved, role: &str) -> Result<driver::transport::Config> {
 	if !quic.mtu_discovery {
 		transport.mtu = None;
 	}
-	// The windows replace moq-quic's own defaults, so every runtime honors the same section.
+	// The windows replace kuic's own defaults, so every runtime honors the same section.
 	transport.limits = quic.limits();
 	if let Some(gso) = quic.gso {
 		transport.segmentation_offload = gso;
@@ -221,7 +221,7 @@ pub enum Error {
 
 	/// The flow-control limits are ones a peer would refuse, so none were applied.
 	#[error("invalid quic limits: {0}")]
-	Limits(#[from] moq_quic::LimitsError),
+	Limits(#[from] kuic::LimitsError),
 
 	/// The QUIC-LB forward socket failed to bind.
 	#[error("failed to bind the QUIC-LB forward socket")]
@@ -731,7 +731,7 @@ impl Server {
 				"encoding the shard in connection IDs"
 			);
 			endpoint_config.cid_generator = Some(Arc::new(move || {
-				let mut cids = moq_quic::RandomConnectionIdGenerator::default();
+				let mut cids = kuic::RandomConnectionIdGenerator::default();
 				cids.set_shard(shard.index(), shard.count())
 					.set_generations(shard.generations());
 				Box::new(cids)
@@ -1220,7 +1220,7 @@ mod tests {
 	}
 
 	/// Every window reaches the transport config, and unset windows get our defaults instead
-	/// of moq-quic's.
+	/// of kuic's.
 	#[test]
 	fn transport_writes_each_window() {
 		let quic = crate::quic::Config {
@@ -1253,14 +1253,14 @@ mod tests {
 	fn each_algorithm_builds_its_controller() {
 		use crate::quic::CongestionControl;
 
-		let init = moq_congestion::Init {
+		let init = kongest::Init {
 			now: kio::clock::Instant::now(),
 			mtu: 1200,
 			rtt: std::time::Duration::from_millis(333),
 			seed: 0,
 		};
 		let build = |algorithm: CongestionControl| {
-			let factory: Arc<dyn moq_congestion::Factory + Send + Sync> = algorithm.into();
+			let factory: Arc<dyn kongest::Factory + Send + Sync> = algorithm.into();
 			factory.build(init)
 		};
 
@@ -1280,8 +1280,8 @@ mod tests {
 	/// Each end's controller on a live loopback connection, and whether the client's offers
 	/// moq-net a probe target.
 	struct Live {
-		client: Box<dyn moq_congestion::Controller>,
-		server: Box<dyn moq_congestion::Controller>,
+		client: Box<dyn kongest::Controller>,
+		server: Box<dyn kongest::Controller>,
 		probe: bool,
 	}
 

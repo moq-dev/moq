@@ -115,8 +115,8 @@ case "$1" in
     rust-test)
         export NEXTEST_PROFILE=bench NEXTEST_TEST_THREADS=1
         nextest just rs bench-tests --no-fail-fast --run-ignored only \
-            -p moq-bench -p moq-congestion -p moq-quic -p moq-net -p moq-tokio -p moq-uring \
-            --features moq-net/async,moq-congestion/lab --lib --bin moq-bench --test integration \
+            -p moq-bench -p kongest -p kuic -p moq-net -p moq-tokio -p moq-uring \
+            --features moq-net/async,kongest/lab --lib --bin moq-bench --test integration \
             -E 'test(benchmark_observation_contention) | test(benchmark_readiness_establishment) | test(benchmark_per_packet) | test(benchmark_feed_fetch_wakes) | test(=mesh_sweep::benchmark_route_mesh) | test(benchmark_route_rules) | test(benchmark_route_churn) | test(benchmark_receive_credit) | test(benchmark_receive_windows) | test(benchmark_join_lag) | test(benchmark_datagram_delivery) | test(benchmark_socket_queues)'
         ;;
     rust-test-apps)
@@ -129,7 +129,7 @@ case "$1" in
     # Measured Cargo bench targets, all in the bench profile. A paired run builds and
     # measures each group twice, so the groups split across jobs to fit an hour each.
     rust-bench)
-        # Fuzz exposes moq-net's codec benches, and moq-quic's plaintext crypto in rust-shared.
+        # Fuzz exposes moq-net's codec benches, and kuic's plaintext crypto in rust-shared.
         criterion net --no-fail-fast -p moq-net --features fuzz --bench '*'
         # Measure the optional thread-CPU clock as well as the normal elapsed time, reusing that build.
         SESSION_CPU=1 criterion net-cpu -p moq-net --features fuzz --bench session -- session_delivery_group_cost_cpu
@@ -140,7 +140,7 @@ case "$1" in
         # One invocation unifies this release build instead of rebuilding shared crates
         # independently for each target. Keep the explicit targets: '*' would add coverage.
         criterion shared --no-fail-fast -p moq-relay -p moq-stats -p moq-mux -p moq-rtmp -p moq-uring \
-            -p moq-quic --features moq-stats/bench,moq-quic/fuzz \
+            -p kuic --features moq-stats/bench,kuic/fuzz \
             --bench http_idle --bench auth --bench http_auth --bench producer_tick --bench decode --bench aggregate \
             --bench catalog --bench ts_schedule --bench export --bench containers \
             --bench chunk_interleaving --bench worker_turns \
@@ -158,8 +158,8 @@ case "$1" in
         # The allocation/window/play-buffer/batch/receive-bursts/openh264 tables keep their stdout in the run;
         # only Criterion estimates enter the trend report.
         criterion extra --no-fail-fast -p moq-e2ee -p moq-json -p moq-archive -p moq-cli -p moq-mux -p moq-audio \
-            -p moq-quic -p moq-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
-            --features moq-json/bench,moq-quic/fuzz,moq-video/openh264 \
+            -p kuic -p moq-sock -p moq-tokio -p moq-transcode -p moq-hls -p moq-video \
+            --features moq-json/bench,kuic/fuzz,moq-video/openh264 \
             --bench protect --bench codec --bench table --bench allocations --bench window \
             --bench producer --bench play_buffer --bench jitter --bench sync --bench decode_clock --bench ts_programs --bench ts_video \
             --bench bus --bench batches --bench parameter_sets --bench sent_packets --bench demux --bench receive_bursts --bench ladder --bench fanout --bench include \

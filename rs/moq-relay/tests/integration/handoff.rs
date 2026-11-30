@@ -112,7 +112,6 @@ fn dial() -> moq_tokio::connect::Config {
 async fn established(client: moq_tokio::Client, url: &str) -> moq_tokio::Connection {
 	client
 		.connect(url.parse::<url::Url>().unwrap())
-		.established()
 		.await
 		.expect("connect failed")
 }

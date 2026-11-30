@@ -4,8 +4,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::protocol::validate_protocol;
 use crate::transport::WsTransport;
+use kuic::Side;
 use moq_net::transport::Address;
-use moq_quic::Side;
 use tokio_tungstenite::tungstenite;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 

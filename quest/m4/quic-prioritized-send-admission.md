@@ -1,4 +1,4 @@
-# [M] Prioritized send-buffer admission and priority-ordered unblock in moq-quic
+# [M] Prioritized send-buffer admission and priority-ordered unblock in kuic
 
 ## Goal
 
@@ -6,9 +6,9 @@ When `send_window` or peer `max_data` is saturated by low-priority streams (such
 
 ## Plan
 
-Decided 2026-11-26 (maintainer, `/quest-plan` of the `moq-quic` audit): ✅ include prioritized send-buffer admission among the planned net-new features (rejected: leaving it out of this batch). Joins `m4` as an additive real-time scheduling improvement after the 0.22 cut.
+Decided 2026-11-26 (maintainer, `/quest-plan` of the `kuic` audit): ✅ include prioritized send-buffer admission among the planned net-new features (rejected: leaving it out of this batch). Joins `m4` as an additive real-time scheduling improvement after the 0.22 cut.
 
-Problem found in the audit (`rs/moq-quic/src/connection/streams/state.rs:78, 1177-1192`, `send.rs:475-499`):
+Problem found in the audit (`rs/kuic/src/connection/streams/state.rs:78, 1177-1192`, `send.rs:475-499`):
 
 - `Schedule` (two-level priority + DRR send groups) only schedules bytes already admitted to `SendBuffer`. Once `buffered_data >= send_window` (default 10 MB) or `data_sent >= max_data`, admission ignores priority completely, so a single low-priority video stream can fill the entire window and head-of-line block newly opened high-priority audio/control streams.
 - `StreamsState::unblock()` pops and wakes *every* stream in `connection_blocked` (`IndexSet`) in LIFO order whenever `write_limit() > 0`, causing a lock thundering herd on saturated relays and letting whichever low-priority task wakes first grab the freed budget.

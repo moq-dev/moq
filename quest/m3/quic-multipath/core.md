@@ -1,8 +1,8 @@
-# [XL] moq-quic carries one connection over several paths
+# [XL] kuic carries one connection over several paths
 
 ## Goal
 
-Two moq-quic endpoints that each set a maximum path count negotiate
+Two kuic endpoints that each set a maximum path count negotiate
 [RFC 10069](https://www.rfc-editor.org/rfc/rfc10069), and the client opens,
 validates, and abandons paths on a live connection. Each path has its own
 packet numbers, acknowledgments, loss recovery, congestion controller, MTU
@@ -135,7 +135,7 @@ Recommended:
   `rind` rustls provider implements only the single-path methods, whose
   `*_for_path` defaults return errors. Implement
   `encrypt_in_place_for_path` / `decrypt_in_place_for_path` in `rind`,
-  route `moq-quic`'s `PacketKey` (`crypto/rustls.rs`) through them with the
+  route `kuic`'s `PacketKey` (`crypto/rustls.rs`) through them with the
   path ID, and test them against the RFC vectors (found re-reviewing [moq-dev/moq#9736](https://github.com/moq-dev/moq/pull/9736)).
 
 Verify it two ways:
@@ -168,7 +168,7 @@ time with both ends setting `max_paths`, so every single-path test also
 runs the many-path copy. A test that cannot run that way, because it counts
 frames the extra connection IDs change, says so where it opts out.
 
-Public API: additive in moq-quic. Wire: a QUIC transport extension,
+Public API: additive in kuic. Wire: a QUIC transport extension,
 negotiated by transport parameter and absent unless both ends opt in; no
 moq-lite change.
 

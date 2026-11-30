@@ -174,8 +174,8 @@ impl Quic {
 	}
 
 	/// The limits an accepted peer connection widens to, as either QUIC runtime takes them.
-	pub(crate) fn limits(&self) -> moq_quic::Limits {
-		let mut limits = moq_quic::Limits::default();
+	pub(crate) fn limits(&self) -> kuic::Limits {
+		let mut limits = kuic::Limits::default();
 		limits.max_streams = Some(self.max_streams);
 		limits.receive_window = Some(self.receive_window);
 		limits.send_window = Some(self.send_window);

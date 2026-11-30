@@ -23,7 +23,7 @@ use std::{
 	task::{Context, Poll, Waker},
 };
 
-pub use moq_quic::sim::{Bottleneck, Link, QueueStats, Rules};
+pub use kuic::sim::{Bottleneck, Link, QueueStats, Rules};
 use moq_sock::udp::{EcnCodepoint, RecvMeta, Transmit};
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 

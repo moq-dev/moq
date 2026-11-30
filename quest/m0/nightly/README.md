@@ -319,7 +319,7 @@ from [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)
 Nightly on 2026-11-28. Owned by open
 PRs or quests: Windows' CRLF crate names
 ([moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545), a draft since 11-24),
-quic-interop's moq-quic client against quic-go `handshakeloss`, a runner miscount
+quic-interop's kuic client against quic-go `handshakeloss`, a runner miscount
 ([moq-dev/moq#9445](https://github.com/moq-dev/moq/pull/9445), which now conflicts with `main`),
 and Chromium lite-06 stream credit
 ([moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864) fixes it). Dropped as
@@ -335,7 +335,7 @@ and 7.4 KB is `@moq/hang` (`health.js`, `util/aac.js`, the `cts` and `raw` conta
 single culprit; the failed report is the next baseline. The trend (`js/hang` +20% since 11-18)
 went to the [cost audit](/quest/m3/audit-cost.md).
 Today's run [46162157084](https://github.com/moq-dev/moq/actions/runs/46162157084) goes to the
-next triage; it already shows `moq-quic/wire` `wire_decode/padded/packets_64` +11.4% and a
+next triage; it already shows `kuic/wire` `wire_decode/padded/packets_64` +11.4% and a
 browser benchmark smoke `#writeFrame` error.
 
 Triaged 2026-11-29 (maintainer, /quest-plan), from Nightly
@@ -374,7 +374,7 @@ Fixed on `main` since:
 
 Accepted: `moq-audio/capture capture_fanout` +15 to 19%. [moq-dev/moq#9670](https://github.com/moq-dev/moq/pull/9670) added kio's `sim` feature to moq-audio's dev-dependencies, and Cargo applies dev-dependencies to bench builds; release builds never carry it.
 
-Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `moq-quic/sent_packets pto_probe_holes` +12.9%.
+Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `kuic/sent_packets pto_probe_holes` +12.9%.
 
 Accepted 2026-11-29 (agent recommendation, for review): `moq-archive/producer`'s six cases
 +21 to 30% against `f101d7908e`. Counted in user instructions on one pinned core, for one track
@@ -397,10 +397,10 @@ so it will not flag it again.
 
 Read [46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323)'s remaining jobs first at the next triage.
 
-Bisected 2026-11-29 (agent, run unattended; recommendation for review): `moq-quic/wire`
+Bisected 2026-11-29 (agent, run unattended; recommendation for review): `kuic/wire`
 `wire_ack/packets_2048/ranges_16` and `ranges_128`, which came out slower three nights running.
 Counted user instructions across the timed `deliver` call on one pinned core at every commit in
-`4fba5df..3be969a376` that touched moq-quic, kio, the workspace-hack, or `Cargo.lock`, and user
+`4fba5df..3be969a376` that touched kuic, kio, the workspace-hack, or `Cargo.lock`, and user
 cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` rose 1,080,975 to
 1,149,049 instructions (+6.3%) and `ranges_128` 1,233,544 to 1,328,374 (+7.7%). Night by night:
 
@@ -413,13 +413,13 @@ cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` r
   packet. [moq-dev/moq#9712](https://github.com/moq-dev/moq/pull/9712) adds 0.8%. Both are
   correctness fixes worth the cost.
 - 11-28 (`f101d7908e`, +5% and +6.5%, unconfirmed screen): instructions and cycles here match
-  the night before exactly, though moq-quic changed in between
+  the night before exactly, though kuic changed in between
   ([moq-dev/moq#9801](https://github.com/moq-dev/moq/pull/9801),
   [moq-dev/moq#9805](https://github.com/moq-dev/moq/pull/9805)).
 - 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) stays open in
   [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md): it does not reproduce on x86_64.
 
 The benches build with fat LTO and one codegen unit, so inlining moves with unrelated edits: in
-this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only moq-quic
+this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only kuic
 change was a test, moved `ranges_16` +1.2%. Weigh a step that small against the diff before
 blaming it.
