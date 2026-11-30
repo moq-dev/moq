@@ -162,13 +162,19 @@ mod tests {
 
 		limit.set(Cap::new(Rate::from_bps(8)));
 		peer.write_all(b"media").await.unwrap();
+		receive.stream.readable().await.unwrap();
+		tokio::time::pause();
 		let mut media = [0; 5];
-		let read = receive.read(&mut media).await.unwrap();
-		assert_eq!(read, 1, "the first read fits in one second of credit");
-		assert!(SockRef::from(&receive.stream).recv_buffer_size().unwrap() <= initial);
+		assert_eq!(receive.read(&mut media).await.unwrap(), 1);
+		assert!(SockRef::from(&receive.stream).recv_buffer_size().unwrap() < initial);
+
+		let mut next = Box::pin(receive.read(&mut media[1..]));
+		assert!(futures::poll!(&mut next).is_pending(), "the burst is spent");
+		tokio::time::advance(Duration::from_secs(1)).await;
+		assert_eq!(next.await.unwrap(), 1, "the cap earns one more byte");
 
 		limit.set(None);
-		receive.read_exact(&mut media[read..]).await.unwrap();
+		receive.read_exact(&mut media[2..]).await.unwrap();
 		assert_eq!(&media, b"media");
 	}
 }
