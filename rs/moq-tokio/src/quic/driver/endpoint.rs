@@ -360,36 +360,20 @@ impl Endpoint {
 		.await
 	}
 
-	/// [`wait_all_draining`](Self::wait_all_draining), which logs once who it still waits on after
-	/// [`CLOSE_STALL`]. Only a log: the wait itself is never cut short.
+	/// [`wait_all_draining`](Self::wait_all_draining), logging once who it waits on if that takes
+	/// [`CLOSE_STALL`].
 	async fn wait_all_draining_reporting(&self) {
 		let wait = self.wait_all_draining();
 		tokio::pin!(wait);
+		// Armed on the endpoint's runtime, not the caller's, which may have none.
+		let stall = self.inner.runtime.sleep(CLOSE_STALL);
+		tokio::pin!(stall);
 		tokio::select! {
 			() = &mut wait => return,
-			() = kio::clock::sleep(CLOSE_STALL) => {}
+			() = &mut stall => {}
 		}
-		self.report_stall();
+		self.inner.report_stall();
 		wait.await;
-	}
-
-	/// Log what a close that outlasted [`CLOSE_STALL`] waits on, every connection that has not
-	/// stopped being active with where it stands.
-	fn report_stall(&self) {
-		let endpoint = self.inner.state.lock().unwrap();
-		let connections = &endpoint.recv_state.connections;
-		tracing::warn!(
-			senders = connections.senders.len(),
-			draining = connections.draining.len(),
-			pending_accepts = endpoint.pending_accepts,
-			incoming = endpoint.recv_state.incoming.len(),
-			"endpoint close is still waiting for connections to stop being active",
-		);
-		for (handle, watch) in &connections.watches {
-			if !connections.draining.contains(handle) {
-				tracing::warn!(handle = handle.0, "active: {}", watch.describe());
-			}
-		}
 	}
 
 	/// Set the client configuration [`dial`](Self::dial) uses, so tests need not carry it
@@ -513,6 +497,25 @@ pub(crate) struct EndpointInner {
 }
 
 impl EndpointInner {
+	/// Log every connection a close that outlasted [`CLOSE_STALL`] still waits on and where each
+	/// stands. Only a log: the close itself is never cut short.
+	fn report_stall(&self) {
+		let endpoint = self.state.lock().unwrap();
+		let connections = &endpoint.recv_state.connections;
+		tracing::warn!(
+			senders = connections.senders.len(),
+			draining = connections.draining.len(),
+			pending_accepts = endpoint.pending_accepts,
+			incoming = endpoint.recv_state.incoming.len(),
+			"endpoint close is still waiting for connections to stop being active",
+		);
+		for (handle, watch) in &connections.watches {
+			if !connections.draining.contains(handle) {
+				tracing::warn!(handle = handle.0, "active: {}", watch.describe());
+			}
+		}
+	}
+
 	pub(crate) fn accept(&self, incoming: kuic::endpoint::Incoming) -> Result<Connecting, ConnectionError> {
 		let mut response_buffer = Vec::new();
 

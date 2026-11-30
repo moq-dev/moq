@@ -1017,7 +1017,7 @@ mod tests {
 	async fn a_slow_shutdown_step_logs_its_name_and_is_not_cut_short() {
 		let logs = crate::connection::logs::Logs::default();
 		let _capture = logs.capture();
-		let step = super::step("server.close", async { tokio::time::sleep(super::STEP_STALL * 2).await });
+		let step = super::step("server.close", async { kio::clock::sleep(super::STEP_STALL * 2).await });
 		tokio::pin!(step);
 		tokio::time::advance(super::STEP_STALL / 2).await;
 		assert!(futures::FutureExt::now_or_never(&mut step).is_none());

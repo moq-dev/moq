@@ -35,6 +35,18 @@ impl Spawner {
 		Self::Tokio(tokio::runtime::Handle::try_current().unwrap_or_else(|_| fallback().handle().clone()))
 	}
 
+	/// A timer on this runtime's clock, armed even when the caller is outside any runtime.
+	pub(crate) fn sleep(&self, duration: std::time::Duration) -> kio::clock::Sleep {
+		match self {
+			Self::Tokio(handle) => {
+				let _entered = handle.enter();
+				kio::clock::sleep(duration)
+			}
+			#[cfg(feature = "test-support")]
+			Self::Sim => kio::clock::sleep(duration),
+		}
+	}
+
 	/// Run `future` in the background, with nobody to join it.
 	pub(crate) fn spawn<F>(&self, future: F)
 	where

@@ -2990,7 +2990,10 @@ fn a_stalled_close_reports_its_connections() {
 		let start = kio::clock::now();
 		server.close(0u32.into(), "done").await;
 		let elapsed = start.elapsed();
-		assert!(elapsed > super::endpoint::CLOSE_STALL, "ended at {elapsed:?}, before the stall");
+		assert!(
+			elapsed > super::endpoint::CLOSE_STALL,
+			"ended at {elapsed:?}, before the stall"
+		);
 	});
 	assert!(logs_contain("still waiting for connections"));
 	assert!(logs_contain("close_event_seen=true"));
