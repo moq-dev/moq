@@ -1,4 +1,5 @@
 import { afterAll, expect, mock, test } from "bun:test";
+import { yieldNow } from "@moq/clock";
 
 // The globals stubbed below, restored once this file is done: later test files share the process,
 // and tell a worker by `document` being undefined.
@@ -176,7 +177,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 
 		// Inside the group, "instant" is a valid delay the group can't honor: it plays alone and says why.
 		watch.attributeChangedCallback("delay", null, "instant");
-		for (let i = 0; i < 5; i++) await Promise.resolve();
+		await yieldNow();
 		expect(watch.delay).toBe("instant");
 		expect(watch.connection.enabled.peek()).toBe(true);
 		expect(watch.sync.out.error.peek()?.message).toContain('"instant"');
@@ -189,7 +190,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		const host = { closest: () => group, getRootNode: () => document };
 		(watch as unknown as { root: unknown }).root = { host };
 		watch.connectedCallback();
-		for (let i = 0; i < 5; i++) await Promise.resolve();
+		await yieldNow();
 		expect(watch.sync.in.sync.peek()).toBe(group.sync);
 		(watch as unknown as { root: unknown }).root = undefined;
 
@@ -197,7 +198,7 @@ test("a delay refused inside <moq-sync> plays alone, reported, until the element
 		watch.disconnectedCallback();
 		watch.parentElement = null;
 		watch.connectedCallback();
-		for (let i = 0; i < 5; i++) await Promise.resolve();
+		await yieldNow();
 		expect(watch.sync.out.error.peek()).toBeUndefined();
 		expect(watch.sync.out.outOfSync.peek()).toBe(false);
 	} finally {

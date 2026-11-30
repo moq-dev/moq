@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element";
 import { bufferControl } from "./buffer-control";
@@ -50,7 +50,7 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 	const effect = new Effect();
 	try {
 		bufferControl(effect, watch);
-		await Promise.resolve();
+		await yieldNow();
 		const press = () => listeners.get("keydown")?.({ key: "ArrowRight", preventDefault: () => {} });
 
 		press();
@@ -58,7 +58,7 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 
 		// Out of step, the member plays alone at its own delay, which the control sets again.
 		outOfSync.set(true);
-		await Promise.resolve();
+		await yieldNow();
 		press();
 		expect(delay.peek()).toEqual(Duration.millis(310));
 		outOfSync.set(false);
@@ -66,7 +66,7 @@ test("leaves the delay alone inside a <moq-sync>, whose own delay applies instea
 
 		// Out of the group, likewise.
 		group.set(undefined);
-		await Promise.resolve();
+		await yieldNow();
 		press();
 		expect(delay.peek()).toEqual(Duration.millis(310));
 	} finally {

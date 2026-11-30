@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { Duration } from "@moq/clock";
+import { Duration, yieldNow } from "@moq/clock";
 import { Effect, Signal } from "@moq/signals";
 import type MoqWatch from "../../element";
 
@@ -71,7 +71,7 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 	try {
 		const { latencyTab } = await import("./latency");
 		latencyTab(effect, watch);
-		await Promise.resolve();
+		await yieldNow();
 		const chips = created.filter((stub) => stub.type === "button");
 		const auto = chips[0];
 		expect(chips.length).toBe(6);
@@ -83,7 +83,7 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 
 		// Out of step, the member plays alone at its own delay, which the presets set again.
 		outOfSync.set(true);
-		for (let i = 0; i < 5; i++) await Promise.resolve();
+		await yieldNow();
 		expect(chips.every((chip) => chip.disabled === false)).toBe(true);
 		chips[2].listeners.get("click")?.({});
 		expect(delay.peek()).toEqual(Duration.millis(250));
@@ -92,7 +92,7 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 
 		// Out of the group, likewise.
 		group.set(undefined);
-		for (let i = 0; i < 5; i++) await Promise.resolve();
+		await yieldNow();
 		expect(chips.every((chip) => chip.disabled === false)).toBe(true);
 		expect(auto.classes.has("chip--active")).toBe(true);
 		chips[1].listeners.get("click")?.({});
