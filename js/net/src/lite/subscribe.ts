@@ -1035,31 +1035,42 @@ export class LiveRanges {
 			adding.push([range, kind]);
 		});
 		// A range wanted again under another policy, or a live join under another max, its placement
-		// kept: one being renewed is placed afresh.
+		// kept: one being renewed is placed afresh. Added ranges are indexed by kind, start, and end,
+		// where a live join's start is its lag, one placed its placement, and any other as is, so
+		// each retire finds its match without scanning them all.
+		const startKey = (anchor: WireAnchor | undefined) =>
+			anchor?.live !== undefined
+				? `l${anchor.live.min}`
+				: anchor?.joined !== undefined
+					? `j${anchor.joined.absolute}.${anchor.joined.frame}`
+					: `o${anchorsKey({ start: anchor })}`;
+		const retuneKey = (range: WireRange, kind: RangeKind) =>
+			`${kind[0]}${startKey(range.start)}${anchorsKey({ end: range.end })}`;
+		const byKey = new Map<string, number[]>();
+		adding.forEach(([range, kind], index) => {
+			const k = retuneKey(range, kind);
+			const queue = byKey.get(k);
+			if (queue) queue.push(index);
+			else byKey.set(k, [index]);
+		});
+		const taken = new Set<number>();
 		const retuned: [bigint, WireRange][] = [];
 		const kept = remove.filter((id) => {
-			const start = this.#live.get(id)?.start;
-			const live = start?.live;
-			const joined = start?.joined;
 			if (renew.has(id)) return true;
-			const end = anchorsKey({ end: this.#live.get(id)?.end });
-			// The same start: a join live by its lag, one placed by where it was placed, any other as is.
-			const same = (wanted: WireAnchor | undefined) =>
-				live !== undefined
-					? wanted?.live?.min === live.min
-					: joined !== undefined
-						? wanted?.joined !== undefined &&
-							wanted.joined.absolute === joined.absolute &&
-							wanted.joined.frame === joined.frame
-						: anchorsKey({ start: wanted }) === anchorsKey({ start });
-			const index = adding.findIndex(
-				([range, kind]) => kind === kindOf(id) && same(range.start) && anchorsKey({ end: range.end }) === end,
-			);
-			if (index < 0) return true;
+			const range = this.#live.get(id);
+			if (!range) return true;
+			const queue = byKey.get(retuneKey(range, kindOf(id)));
+			const index = queue?.shift();
+			if (index === undefined) return true;
 			retuned.push([id, adding[index][0]]);
-			adding.splice(index, 1);
+			taken.add(index);
 			return false;
 		});
+		if (taken.size > 0) {
+			const rest = adding.filter((_, index) => !taken.has(index));
+			adding.length = 0;
+			adding.push(...rest);
+		}
 		const add: WireRange[] = [];
 		const fillIds: bigint[] = [];
 		const probeIds: bigint[] = [];
