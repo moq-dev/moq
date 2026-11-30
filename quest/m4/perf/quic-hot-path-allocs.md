@@ -6,7 +6,7 @@ Measured instruction counts and heap allocations per packet/frame drop across `m
 
 ## Plan
 
-Decided 2026-11-26 (maintainer, `/quest-plan` of the `moq-quic` audit): ✅ plan all verified audit bugs, latency, CPU, and coverage work (rejected: bugs and real-time latency only; drop). Joins `m9/perf` because every change is internal with no public API, wire, or CLI impact and should be gated by before/after instruction and allocation measurements.
+Decided 2026-11-26 (maintainer, `/quest-plan` of the `moq-quic` audit): ✅ plan all verified audit bugs, latency, CPU, and coverage work (rejected: bugs and real-time latency only; drop). This sits in the [performance epic](/quest/m4/perf/README.md). Every change is internal and should be gated by before/after instruction and allocation measurements.
 
 Audit sites to measure and fix:
 

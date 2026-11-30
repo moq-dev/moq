@@ -60,8 +60,8 @@ impl AudioEncoder {
 			data.extend_from_slice(&sample.to_le_bytes());
 		}
 		let frame = moq_audio::Frame::new(
-			Bytes::from(data),
 			moq_net::Timestamp::from_micros(elapsed.as_micros() as u64)?,
+			Bytes::from(data),
 		);
 		self.producer.write(&frame)?;
 		Ok(())

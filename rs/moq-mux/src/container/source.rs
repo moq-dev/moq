@@ -23,7 +23,7 @@ use bytes::Bytes;
 use hang::catalog::{AudioConfig, Container, Reference, VideoCodec, VideoConfig};
 
 use super::consumer::{Event, Item, Reached};
-use crate::catalog::hang::Container as HangContainer;
+use crate::catalog::hang::Wire as HangWire;
 use crate::codec::annexb::{InBand, InBandCodec};
 use crate::codec::h264::Avc1;
 use crate::codec::h265::Hvc1;
@@ -63,7 +63,7 @@ enum SourceState {
 	/// Waiting for the subscription to resolve (blocks on the publisher's SUBSCRIBE_OK).
 	Subscribing {
 		pending: Box<kio::Pending<moq_net::track::Subscribing>>,
-		media: HangContainer,
+		media: HangWire,
 		live: bool,
 		/// Hand out only groups from this one.
 		floor: Bound<u64>,
@@ -84,7 +84,7 @@ enum SourceState {
 /// How a source subscribes, fixed before its first poll.
 struct Start {
 	/// Wire format the consumer decodes.
-	media: HangContainer,
+	media: HangWire,
 	/// Start at the newest group, rather than the oldest the max delay still reaches.
 	live: bool,
 	/// Read only groups from this one, so a resubscription skips groups already read.
@@ -95,7 +95,7 @@ struct Start {
 
 /// A resolved subscription.
 struct Active {
-	consumer: Consumer<HangContainer>,
+	consumer: Consumer<HangWire>,
 	/// Keeps the subscription's priority registered while it reads.
 	_priority: crate::source::Priority,
 	/// The sibling broadcast the rendition reads: its end ends the rendition.
@@ -118,7 +118,7 @@ impl Target {
 		})
 	}
 
-	fn request(&self, source: &crate::Source, media: HangContainer) -> SourceState {
+	fn request(&self, source: &crate::Source, media: HangWire) -> SourceState {
 		SourceState::Requesting {
 			binding: source.request_path(&self.path),
 			start: Start {
@@ -324,7 +324,7 @@ impl ExportSource {
 		delay: crate::container::Delay,
 		transform: Option<VideoTransform>,
 	) -> Result<Option<Self>, crate::Error> {
-		let media: HangContainer = config.try_into()?;
+		let media: HangWire = config.try_into()?;
 		let Some(target) = Target::of(source, name, config) else {
 			return Ok(None);
 		};
@@ -348,7 +348,7 @@ impl ExportSource {
 		config: &AudioConfig,
 		delay: crate::container::Delay,
 	) -> Result<Option<Self>, crate::Error> {
-		let media: HangContainer = config.try_into()?;
+		let media: HangWire = config.try_into()?;
 		let Some(target) = Target::of(source, name, config) else {
 			return Ok(None);
 		};
@@ -373,7 +373,7 @@ impl ExportSource {
 			path: source.path().clone(),
 			track: name.to_string(),
 		};
-		let media = HangContainer::legacy(crate::container::Kind::Data);
+		let media = HangWire::legacy(crate::container::Kind::Data);
 		Ok(Self::new(source, name, target, media, delay))
 	}
 
@@ -382,7 +382,7 @@ impl ExportSource {
 		source: &crate::Source,
 		name: &str,
 		target: Target,
-		media: HangContainer,
+		media: HangWire,
 		delay: crate::container::Delay,
 	) -> Self {
 		Self {
@@ -1188,7 +1188,7 @@ mod tests {
 				.ok()
 				.map(|frame| frame.unwrap().map(|frame| frame.timestamp.as_micros().unwrap()))
 		};
-		let wire = || HangContainer::legacy(crate::container::Kind::Audio);
+		let wire = || HangWire::legacy(crate::container::Kind::Audio);
 		let info = || hang::container::track_info(hang::catalog::PRIORITY.audio);
 
 		assert_eq!(read().await, None, "nothing announces the sibling yet");
@@ -1310,7 +1310,7 @@ mod tests {
 				.broadcast()
 				.create_track("audio", hang::container::track_info(hang::catalog::PRIORITY.audio))
 				.unwrap(),
-			HangContainer::legacy(crate::container::Kind::Audio),
+			HangWire::legacy(crate::container::Kind::Audio),
 		);
 		track.write(raw_frame(0, b"x", true)).unwrap();
 		let mut export = ExportSource::for_audio(
@@ -1441,7 +1441,7 @@ mod tests {
 		.live();
 
 		// One 24 ms frame per group, as the TS import publishes MPEG-1 audio.
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
 		// Appended, as the importer appends them, so nothing falls between them.
 		let write = |sequence: u64| {
 			let mut group = Lazy::appending(&track);
@@ -1524,7 +1524,7 @@ mod tests {
 			let source = crate::Source::new(consumer, remote);
 
 			// MPEG-1 audio from TS: one 24 ms frame per group, a PES of five written at once.
-			let wire = HangContainer::legacy(crate::container::Kind::Audio);
+			let wire = HangWire::legacy(crate::container::Kind::Audio);
 			let pes = |pes: u64| {
 				for sequence in pes * 5..pes * 5 + 5 {
 					let mut group = Lazy::appending(&track);
@@ -1690,7 +1690,7 @@ mod tests {
 			);
 		export.state = SourceState::Active(Box::new(Active {
 			_priority: export.source.control(subscribed.control()).unwrap(),
-			consumer: Consumer::new(subscribed, HangContainer::legacy(crate::container::Kind::Audio)),
+			consumer: Consumer::new(subscribed, HangWire::legacy(crate::container::Kind::Audio)),
 			identity: None,
 		}));
 		(track, export)
@@ -1704,7 +1704,7 @@ mod tests {
 		use crate::container::test_util::raw_frame;
 
 		let (track, mut export) = audio_export().await;
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
 		let group = |timestamp: u64| {
 			let mut group = Lazy::new(&track);
 			wire.write(&mut group.writer(), &[raw_frame(timestamp, b"audio", true)])
@@ -1741,7 +1741,7 @@ mod tests {
 		use crate::container::test_util::raw_frame;
 
 		let (track, mut export) = audio_export().await;
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
 		let mut group = Lazy::new(&track);
 		let frames = [0, 20_000].map(|at| raw_frame(at, b"audio", at == 0));
 		wire.write(&mut group.writer(), &frames).unwrap();
@@ -1764,7 +1764,7 @@ mod tests {
 		use crate::container::test_util::raw_frame;
 
 		let (track, mut export) = audio_export().await;
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
 		for (timestamp, payload) in [(0, b"audio".as_slice()), (1_000_000, b"".as_slice())] {
 			let mut group = Lazy::new(&track);
 			wire.write(&mut group.writer(), &[raw_frame(timestamp, payload, true)])
@@ -1809,7 +1809,7 @@ mod tests {
 		use crate::container::test_util::raw_frame;
 
 		let (track, mut export) = audio_export().await;
-		let wire = HangContainer::legacy(crate::container::Kind::Audio);
+		let wire = HangWire::legacy(crate::container::Kind::Audio);
 		// Each group ends where the next starts, so nothing falls between them.
 		for (frames, end) in [
 			(vec![raw_frame(0, b"audio", true)], Some(50_000)),

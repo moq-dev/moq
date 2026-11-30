@@ -29,10 +29,11 @@ reviewer)`, and adds one regression test per bug, mirrored in Rust and JS.
    capped by the track's Max Age.
    Caused by [moq-dev/moq#9639](https://github.com/moq-dev/moq/pull/9639) (found by reviewer)
 2. **Rust skips a history group on the poll that resolves its lookup.**
-   `poll_peek_next` (`rs/moq-net/src/model/track.rs:13175-13177`) snapshots
+   `poll_peek_next` in `rs/moq-net/src/model/track.rs` snapshots
    drift before `probe` places the history span with an unlimited budget
-   (`rs/moq-net/src/model/window.rs:619`), so `poll_stale` judges the newly
-   placed group under the expired live budget and commits the skip. Fix: take
+   (`Window::found` in `rs/moq-net/src/model/subscription/window.rs`), so
+   `poll_stale` judges the newly placed group under the expired live budget
+   and commits the skip. Fix: take
    the filter revision before `probe` and recompute drift when it changed.
    Caused by [moq-dev/moq#9639](https://github.com/moq-dev/moq/pull/9639) (found by reviewer)
 3. **Drop cursors miss the settled suffix of a stale run.** The drop cursor

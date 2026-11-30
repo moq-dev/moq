@@ -672,7 +672,6 @@ void main() {
         resolutionDelay: Duration.zero,
         quic: QuicConfig(
           idleTimeout: Duration(seconds: 5),
-          pingInterval: Duration.zero,
           gso: false,
           mtuDiscovery: true,
           congestionControl: CongestionControl.cubic(),
@@ -1167,7 +1166,7 @@ void main() {
           ),
           output: moq_video.EncoderOutput(
             codec: moq_video.Codec.h264(),
-            kind: moq_video.SoftwareEncoder(),
+            backend: moq_video.SoftwareEncoder(),
           ),
           track: track,
         );
@@ -1304,7 +1303,7 @@ void main() {
         output: moq_video.EncoderOutput(
           codec: moq_video.Codec.h264(),
 
-          kind: moq_video.SoftwareEncoder(),
+          backend: moq_video.SoftwareEncoder(),
         ),
         track: 'camera',
       ),
@@ -1382,7 +1381,7 @@ void main() {
         ),
         output: moq_video.EncoderOutput(
           codec: moq_video.Codec.h264(),
-          kind: moq_video.SoftwareEncoder(),
+          backend: moq_video.SoftwareEncoder(),
         ),
         track: 'camera',
       ),

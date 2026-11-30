@@ -1,0 +1,22 @@
+# drill: bursts_cross_a_cluster::loopback
+# expect: Unanswered
+#
+# Removes asking upstream for an owed group. On lite-07 a fill's owed groups join
+# the upstream subscription's ranges (`RangeFills`), so the edge relay's request
+# for a group its live subscription skipped never leaves it, and the subscriber's
+# request for it never reaches anything that could answer. The live subscription
+# still delivers each burst's newest group, so only the recovery of the groups it
+# skipped is removed.
+diff --git a/rs/moq-net/src/lite/subscriber/fills.rs b/rs/moq-net/src/lite/subscriber/fills.rs
+--- a/rs/moq-net/src/lite/subscriber/fills.rs
++++ b/rs/moq-net/src/lite/subscriber/fills.rs
+@@ -491,7 +491,8 @@ impl RangeFills {
+ 				};
+ 				for run in asked {
+ 					for gap in waiting.gaps(&run) {
+-						ask.groups.insert(gap);
++						// MUTATION: never ask upstream for an owed group.
++						let _ = gap;
+ 					}
+ 				}
+ 				ask.add(fill);

@@ -15,7 +15,7 @@ use std::task::Poll;
 use bytes::Bytes;
 
 pub use crate::allocation::{Counting, Usage, measure};
-use crate::import::{Container, ContainerFormat, ContainerInit, TrackStream, VideoFormat, VideoInit};
+use crate::import::{ContainerFormat, ContainerInit, Demuxer, TrackStream, VideoFormat, VideoInit};
 
 /// One fuzz target body: it returns whether the input was accepted, which is what [`seeds`] is
 /// checked against.
@@ -99,7 +99,7 @@ fn container(format: ContainerFormat, data: &[u8]) -> bool {
 	};
 	let (broadcast, catalog) = broadcast();
 	let init = ContainerInit::new(format, Bytes::new());
-	let Ok(mut import) = Container::<()>::new(broadcast, catalog.reserve(), &init) else {
+	let Ok(mut import) = Demuxer::<()>::new(broadcast, catalog.reserve(), &init) else {
 		return false;
 	};
 	for chunk in chunked(data, selector) {
@@ -233,10 +233,10 @@ type CatalogUpdate = crate::Result<Option<moq_json::Timed<crate::catalog::hang::
 
 /// Build every audio and video rendition's container, returning whether all of them parsed.
 fn containers(catalog: &crate::catalog::hang::Catalog<()>) -> bool {
-	use crate::catalog::hang::Container;
+	use crate::catalog::hang::Wire;
 
-	let video = catalog.video.renditions.values().map(Container::try_from);
-	let audio = catalog.audio.renditions.values().map(Container::try_from);
+	let video = catalog.video.renditions.values().map(Wire::try_from);
+	let audio = catalog.audio.renditions.values().map(Wire::try_from);
 	video.chain(audio).all(|container| container.is_ok())
 }
 

@@ -156,9 +156,18 @@ runs:
     # costs every job its full build, so refuse instead. A writer also has to
     # come out read-write, or nothing would publish and every reader would
     # drift cold unnoticed.
+    #
+    # B2 throttles per account, and every Nightly job probes in the same
+    # second. mbx retries a 503 SlowDown 3 times over about 5 s by default,
+    # which this probe spent inside one throttled window. Six retries wait up
+    # to about 50 s in total. Only the probe gets them: a build read that fails
+    # compiles locally, so waiting that long on each one would only slow the
+    # job. A rejected key (a 403) is never retried, so it still fails at once.
     - name: Check the cache
       if: runner.environment != 'self-hosted' && inputs.access-key-id != '' && inputs.secret-access-key != ''
       shell: bash
+      env:
+        MBX_HTTP_RETRIES: "6"
       run: |
         report=$(mbx doctor --json || true)
         remote=$(jq -r '.checks[] | select(.name == "remote") | "\(.severity): \(.detail)"' <<< "$report")
