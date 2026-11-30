@@ -1,5 +1,5 @@
 import { Duration } from "@moq/clock";
-import type { Effect } from "@moq/signals";
+import type { Effect, Getter } from "@moq/signals";
 import { formatMillis } from "@moq/ui";
 import * as DOM from "@moq/ui/dom";
 import type MoqWatch from "../../element";
@@ -20,13 +20,15 @@ const PRESETS: Preset[] = [
 export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 	const container = DOM.create("div", { className: "tab-body latency" });
 
-	// Preset chips. Inside a `<moq-sync>`, the group's delay applies, so, as the timeline below, they
-	// set nothing and none shows active.
+	// Preset chips. In step with a `<moq-sync>`, the group's delay applies, so, as the timeline below,
+	// they set nothing and none shows active; out of step or refused, they set the member's own again.
+	const grouped = (get: <T>(signal: Getter<T>) => T) =>
+		get(watch.sync.in.sync) !== undefined && !get(watch.sync.out.outOfSync);
 	const chips = DOM.create("div", { className: "latency-presets" });
 	const buttons = PRESETS.map((preset) => {
 		const chip = DOM.create("button", { className: "chip", type: "button" }, preset.label);
 		parent.event(chip, "click", () => {
-			if (watch.sync.in.sync.peek() !== undefined) return;
+			if (grouped((signal) => signal.peek())) return;
 			watch.delay = preset.value === "auto" ? "auto" : Duration.millis(preset.value);
 		});
 		chips.appendChild(chip);
@@ -35,14 +37,14 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
-		const grouped = effect.get(watch.sync.in.sync) !== undefined;
+		const held = grouped((signal) => effect.get(signal));
 		for (const { preset, chip } of buttons) {
 			const active =
 				preset.value === "auto"
 					? mode === "auto"
 					: mode instanceof Duration && mode.asMillis() === preset.value;
-			chip.classList.toggle("chip--active", active && !grouped);
-			chip.disabled = grouped;
+			chip.classList.toggle("chip--active", active && !held);
+			chip.disabled = held;
 		}
 	});
 
@@ -58,9 +60,9 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
-		const grouped = effect.get(watch.sync.in.sync) !== undefined;
+		const held = grouped((signal) => effect.get(signal));
 		const delay = effect.get(watch.sync.out.delay);
-		const suffix = grouped ? " (group)" : mode === "auto" ? " (auto)" : "";
+		const suffix = held ? " (group)" : mode === "auto" ? " (auto)" : "";
 		delayVal.textContent = `${formatMillis(delay.asMillis())}${suffix}`;
 	});
 

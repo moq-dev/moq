@@ -129,11 +129,11 @@ export function bufferControl(parent: Effect, watch: MoqWatch, max: number = DEF
 	let dragging = false;
 	let hasInteracted = false;
 
-	// Inside a `<moq-sync>`, the group's delay applies, so the element's own would only take effect
-	// once it falls out of step: the control shows the delay but doesn't set it.
-	const grouped = () => watch.sync.in.sync.peek() !== undefined;
+	// In step with a `<moq-sync>`, the group's delay applies, so the control shows the delay but
+	// doesn't set it. Out of step or refused, the member plays alone at its own, which it sets again.
+	const grouped = () => watch.sync.in.sync.peek() !== undefined && !watch.sync.out.outOfSync.peek();
 	parent.run((effect) => {
-		const disabled = effect.get(watch.sync.in.sync) !== undefined;
+		const disabled = effect.get(watch.sync.in.sync) !== undefined && !effect.get(watch.sync.out.outOfSync);
 		viz.setAttribute("aria-disabled", disabled.toString());
 		viz.tabIndex = disabled ? -1 : 0;
 		help.style.display = disabled || hasInteracted ? "none" : "";

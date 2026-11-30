@@ -50,10 +50,11 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 	globalThis.cancelAnimationFrame = () => {};
 
 	const group = new Signal<object | undefined>({});
+	const outOfSync = new Signal(false);
 	const delay = new Signal<unknown>("auto");
 	const watch = {
 		controls: { delay },
-		sync: { in: { sync: group }, out: { delay: new Signal(Duration.millis(300)) } },
+		sync: { in: { sync: group }, out: { delay: new Signal(Duration.millis(300)), outOfSync } },
 		get delay() {
 			return delay.peek();
 		},
@@ -80,7 +81,16 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 		chips[3].listeners.get("click")?.({});
 		expect(delay.peek()).toBe("auto");
 
-		// Out of the group, the presets set the element's own delay again.
+		// Out of step, the member plays alone at its own delay, which the presets set again.
+		outOfSync.set(true);
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+		expect(chips.every((chip) => chip.disabled === false)).toBe(true);
+		chips[2].listeners.get("click")?.({});
+		expect(delay.peek()).toEqual(Duration.millis(250));
+		outOfSync.set(false);
+		delay.set("auto");
+
+		// Out of the group, likewise.
 		group.set(undefined);
 		for (let i = 0; i < 5; i++) await Promise.resolve();
 		expect(chips.every((chip) => chip.disabled === false)).toBe(true);
