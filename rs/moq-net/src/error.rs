@@ -825,6 +825,40 @@ pub type Result<T> = std::result::Result<T, Error>;
 mod tests {
 	use super::*;
 
+	// Every way a caller or the wire reads these errors: its retry, whether it ends the
+	// session, both registries, the moq-transport request code, and its message.
+	#[test]
+	fn local_conditions_read_the_same_everywhere() {
+		use crate::ietf::{
+			Version,
+			error::request::{Kind, to_code},
+		};
+
+		let cases = [
+			(Error::Cancel, Retry::Same, SessionError::Cancel, StreamError::Cancel, 0x0, "cancelled"),
+			(Error::NotFound, Retry::Never, SessionError::Internal, StreamError::NotFound, 0x10, "not found"),
+			(
+				Error::Unauthorized,
+				Retry::Never,
+				SessionError::Unauthorized,
+				StreamError::Unauthorized,
+				0x1,
+				"unauthorized",
+			),
+			(Error::Old, Retry::Never, SessionError::Internal, StreamError::Old, 0x0, "old"),
+			(Error::Evicted, Retry::Never, SessionError::Internal, StreamError::Evicted, 0x0, "evicted"),
+			(Error::Lagged, Retry::Never, SessionError::Internal, StreamError::TooFarBehind, 0x0, "lagged"),
+		];
+		for (err, retry, session, stream, request, message) in cases {
+			assert_eq!(err.retry(), retry, "{err:?}");
+			assert!(!err.closing(), "{err:?}");
+			assert_eq!(SessionError::from(&err), session, "{err:?}");
+			assert_eq!(StreamError::from(&err), stream, "{err:?}");
+			assert_eq!(to_code(&err, Kind::Subscribe, Version::Draft22), request, "{err:?}");
+			assert_eq!(err.to_string(), message);
+		}
+	}
+
 	// Both registries are wire contracts now (draft-lcurley-moq-lite, Error Codes), so
 	// every code we send must decode back to what we meant.
 	#[test]
