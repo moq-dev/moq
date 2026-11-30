@@ -18,6 +18,10 @@ skip of the keys below the first group, and the reader gets the first group. The
 creates that group, so it always arrives ahead of the relay's lowered START 0. This test pins
 that ordering. It is the only case that covers START below the first group, then the skip.
 
+It passes in isolation, but a loaded downstream run hangs because a relay loses a range
+update across the hop. [The m0 quest](/quest/m0/relay-lost-range-update.md) folds this test in
+as its zero-delay case, and its PR deletes this quest.
+
 Use two relays, a live track whose first group is appended, and a latest-group reader that
 reads that group before the oldest-group reader subscribes. Extend the file's `first_item`
 helper or add a case beside it.
@@ -26,4 +30,5 @@ Public API: none. Wire: none.
 
 ## Related
 
+- [A range update a relay forwards upstream always reaches the upstream relay](/quest/m0/relay-lost-range-update.md) - the loaded case, which folds this one in
 - [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - covers the `create_group` local and relayed parity case
