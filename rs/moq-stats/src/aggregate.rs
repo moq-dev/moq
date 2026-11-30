@@ -19,7 +19,7 @@ use moq_net::track::Resolving;
 use moq_net::{Identity, Path, broadcast, origin};
 
 use crate::{
-	Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, Totals, TotalsFrame, Usage,
+	Announced, Bucket, BucketFrame, Epoch, Prefix, PrefixFrame, PresenceFrame, Result, Totals, TotalsFrame, Usage,
 	parse_bucket_track, parse_node_path, prefix_track, presence_track, totals_track,
 };
 
@@ -448,10 +448,12 @@ impl Mergeable for Usage {
 		acc.add(other);
 	}
 
+	/// A departed node holds nothing announced.
 	fn retire(self) -> Self {
 		Self {
 			publisher: self.publisher.retire(),
 			subscriber: self.subscriber.retire(),
+			announced: Announced::default(),
 		}
 	}
 
@@ -459,6 +461,7 @@ impl Mergeable for Usage {
 		Self {
 			publisher: self.publisher.reopen(&next.publisher),
 			subscriber: self.subscriber.reopen(&next.subscriber),
+			announced: Announced::default(),
 		}
 	}
 
@@ -2718,6 +2721,35 @@ mod tests {
 			frame[""].children["other"].publisher.bytes, 3,
 			"the new identity's child"
 		);
+	}
+
+	#[test]
+	fn a_path_announced_on_two_nodes_reads_its_earliest_start() {
+		let (mut merged, key) = hand_merged::<Usage>();
+		let usage = |since| {
+			let mut usage = Usage::default();
+			usage.subscriber.announces_started = 1;
+			usage.announced.subscriber = Some(since);
+			usage
+		};
+		let path = Path::from_static(".stats/node/b");
+		merged.apply_announce(&moq_net::fuzz::announce(path.as_str(), 0), "b".parse().unwrap(), true);
+		let second = (path, "b".parse().unwrap());
+		merged
+			.nodes
+			.get_mut(&key)
+			.unwrap()
+			.observe(BTreeMap::from([("live".to_string(), usage(2_000))]));
+		merged
+			.nodes
+			.get_mut(&second)
+			.unwrap()
+			.observe(BTreeMap::from([("live".to_string(), usage(1_000))]));
+		assert_eq!(merged.merged()["live"].announced.subscriber, Some(1_000));
+
+		// The earlier node leaves: its start goes with it.
+		merged.nodes.get_mut(&second).unwrap().depart();
+		assert_eq!(merged.merged()["live"].announced.subscriber, Some(2_000));
 	}
 
 	#[test]

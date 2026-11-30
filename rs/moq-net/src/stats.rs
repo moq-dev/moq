@@ -114,6 +114,10 @@
 //!   at once, to compare against what bounds them. A peak never
 //!   goes down; a rollup takes the largest rather than the sum.
 //!
+//! Beside the counters, [`Registry::report`] gives each side the moment it began
+//! holding the broadcast announced ([`Announced`]): its held announce guards last
+//! rose from none, so overlapping announcements keep one start.
+//!
 //! Counters are strictly monotonic (only `fetch_add`); a counter going
 //! backwards across reads means the underlying entry was garbage collected
 //! (see [`Registry::report`]) and re-created. Downstream consumers should
@@ -223,6 +227,17 @@ pub(crate) struct Counters {
 	// Content the drift budget gave up on before delivery. Disjoint from the
 	// top-level payload counters, which count only what was handed over.
 	stale: ContentCounters,
+	// The announce guards held now and when the count last rose from zero, under one
+	// lock so a guard opening as the last one closes never splits them. Only announce
+	// events and readouts take it, never the payload path.
+	held: Mutex<Held>,
+}
+
+/// The announce guards one side holds, and since when it has held any.
+#[derive(Default, Debug)]
+struct Held {
+	count: u64,
+	since: Option<Instant>,
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -288,6 +303,11 @@ impl Counters {
 			inflated,
 			stale,
 		}
+	}
+
+	/// When this side last began holding an announcement, while it still holds one.
+	fn announced(&self) -> Option<Instant> {
+		self.held.lock().unwrap_or_else(PoisonError::into_inner).since
 	}
 }
 
@@ -976,9 +996,25 @@ pub struct TrafficEntry {
 	pub publisher: Traffic,
 	/// Ingress counters (this node consuming from peers).
 	pub subscriber: Traffic,
+	/// When each side began holding the broadcast announced, while it does.
+	pub announced: Announced,
 	/// This is the entry's final readout: no guard holds it, so the registry
 	/// pruned it, and a later entry at the same key starts from zero.
 	pub closed: bool,
+}
+
+/// When each side of a [`TrafficEntry`] began holding its broadcast announced: the
+/// moment the side's held announcements last rose from none. `None` while the side
+/// holds none, so a broadcast unannounced and announced again starts over, while
+/// one whose announcements overlap (a publisher reconnecting before its old session
+/// closes) keeps its start.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Announced {
+	/// Egress: since when this node has announced the broadcast to a peer.
+	pub publisher: Option<Instant>,
+	/// Ingress: since when a peer has announced the broadcast to this node.
+	pub subscriber: Option<Instant>,
 }
 
 /// One `(tier, root, label)` row of a [`Report`].
@@ -1309,6 +1345,10 @@ impl Registry {
 					tier: tier.clone(),
 					publisher,
 					subscriber,
+					announced: Announced {
+						publisher: counters.publisher.announced(),
+						subscriber: counters.subscriber.announced(),
+					},
 					closed,
 				});
 				if closed {
@@ -2306,6 +2346,11 @@ impl Scope {
 			let counters = self.side.counters(counters);
 			counters.announces_started.fetch_add(1, Ordering::Relaxed);
 			counters.announced_bytes.fetch_add(len, Ordering::Relaxed);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
+			if held.count == 0 {
+				held.since = Some(Instant::now());
+			}
+			held.count += 1;
 		}
 		Announce {
 			counters,
@@ -2354,6 +2399,12 @@ impl Drop for Announce {
 		if let Some(counters) = &self.counters {
 			let counters = self.side.counters(counters);
 			counters.announced_bytes.fetch_add(self.len, Ordering::Relaxed);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
+			held.count -= 1;
+			if held.count == 0 {
+				held.since = None;
+			}
+			drop(held);
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);
 		}
@@ -3667,6 +3718,46 @@ mod tests {
 			r.announced_bytes,
 			path_len * 2,
 			"path length recorded on open and close"
+		);
+	}
+
+	#[kio::test]
+	async fn announced_holds_the_start_while_any_guard_does() {
+		let stats = test_stats();
+		let ctx = stats
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("root")));
+		let scope = ctx.ingress(crate::Path::from_static("demo/bbb"));
+		let announced = |stats: &Registry| {
+			let report = drain(stats);
+			let row = report
+				.traffic
+				.iter()
+				.find(|row| row.path.as_str() == "demo/bbb")
+				.expect("the held entry is reported");
+			assert_eq!(row.announced.publisher, None, "egress never announced");
+			row.announced.subscriber
+		};
+
+		let first = scope.announce();
+		let start = Instant::now();
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		// A second route overlapping the first keeps the start, after the first ends too.
+		let second = scope.announce();
+		assert_eq!(announced(&stats), Some(start));
+		drop(first);
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		assert_eq!(announced(&stats), Some(start), "the overlap keeps the start");
+
+		drop(second);
+		assert_eq!(announced(&stats), None, "nothing held, nothing announced");
+
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		let _third = scope.announce();
+		assert_eq!(
+			announced(&stats),
+			Some(Instant::now()),
+			"announced again after a gap starts over"
 		);
 	}
 
