@@ -34,7 +34,7 @@ Every contested pre-`0.22.0` API audit item was relitigated with the maintainer 
 #### 1.1 `moq-net` `Frame`/`Datagram` writes and `created()`
 
 - `moq_net::frame::Frame` (`rs/moq-net/src/model/frame.rs:48`) holds `pub timestamp: Timestamp`, `pub payload: Bytes`, and a private timestamp field previously named `arrived: Instant`.
-- Taking `Frame` on `track::Producer::{append_group, create_group, claim_group, write_frame}`, `track::Finished::create_group`, and `group::Producer::write_frame`, together with `datagram::Producer::write(Datagram)` replacing `append`/`insert` in [datagram-drop-sequence.md](/quest/m2/datagram-drop-sequence.md), gives a consistent single-argument write API across Rust, JS, and FFI.
+- Taking `Frame` on `track::Producer::{append_group, create_group, claim_group, write_frame}`, `track::Finished::create_group`, and `group::Producer::write_frame`, together with `datagram::Producer::write(Datagram)` replacing `append`/`insert` in [datagram-drop-sequence.md](/quest/m2/datagram-drop-sequence.md), gives `moq-net` the single-argument write API JS and FFI already have; `moq-mux`'s `container::Writer::write_frame` keeps `(timestamp, data)`.
 - Renaming both `Frame::arrived()` and `group::Consumer::arrived()` (plus their private `arrived` fields) to `created()` keeps `frame` and `group` consistent and preserves intra-doc links and `moq-mux` call sites. `@moq/net` renames `Group.Frame.arrived`, `Frame.Consumer.arrived`, and `Group.Consumer.arrived` to `created` to match.
 
 #### 1.2 `kio` `ProducerPassive` / `ConsumerPassive`
