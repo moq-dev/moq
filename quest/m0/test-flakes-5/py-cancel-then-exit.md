@@ -30,5 +30,7 @@ Decide which answer is right and make it deterministic at its cause, not in the 
 that finds the session already cancelled by its own handle reports `Ok`. The first keeps
 `closed()` reporting how the session actually ended, so recommend it.
 
+Decided 2026-11-30 (maintainer, /quest-run): ✅ keep this quest in m0 (rejected: m3, drop), because the test already fails on main.
+
 Public API: none, unless the fix changes what `closed()` returns after `cancel()` in every
 binding. Wire: none.
