@@ -29,6 +29,8 @@ mod expiry;
 mod idle;
 pub(crate) mod record;
 mod skipped;
+// The skips a front's route copies declared, kept for its logical track.
+mod skips;
 // How far a group's writer reads ahead of its fastest reader.
 pub(crate) mod pace;
 // The DEFLATE codec behind compressed tracks.

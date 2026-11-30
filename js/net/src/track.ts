@@ -6086,7 +6086,10 @@ export class Subscriber {
 			return producer !== undefined && cachedHolds(producer, key, whole);
 		};
 		hooks.producerHoldsGroup = (producer, key, whole) => cachedHolds(producer, key, whole);
-		hooks.holeEnd = (subscriber, key, dropped) => holeEnd(subscriber.#state.drops, key, dropped);
+		hooks.holeEnd = (subscriber, key, dropped) =>
+			subscriber.#resume
+				? subscriber.#resume.holeEnd(key, dropped)
+				: holeEnd(subscriber.#state.drops, key, dropped);
 		hooks.wholeEnd = (subscriber, key) => {
 			// A reader following route copies knows what the serving copy holds, as the Rust
 			// `Subscriber::span_end` asks it.
@@ -6335,7 +6338,7 @@ export class Subscriber {
 		const run = [{ start, end }];
 		if (this.#resume) {
 			const resume = this.#resume;
-			return resume.serving() && firstOpen(run, (key) => resume.holeEnd(key, false)) === undefined;
+			return firstOpen(run, (key) => resume.holeEnd(key, false)) === undefined;
 		}
 		const drops = this.#state.drops;
 		return firstOpen(run, (key) => holeEnd(drops, key, false)) === undefined;
@@ -6786,6 +6789,11 @@ export class Subscriber {
 	#tryDrop(): (Recv & { kind: "drop" }) | undefined {
 		if (this.#resume) {
 			for (;;) {
+				// What any copy declared skipped, one the front served before too, goes first: a skip
+				// is the most authoritative verdict, so a copy's drop of the same keys, such as the
+				// serving copy giving up a gap it never received, goes out over none of it.
+				const skipped = this.#resume.trySkip((start, end) => this.#reportRun(start, end, skipHole()));
+				if (skipped) return skipped;
 				const queued = this.#nextResumedDrop();
 				if (queued) return queued;
 				const next = this.#resume.tryDrop(this.#delivered);
@@ -6878,6 +6886,9 @@ export class Subscriber {
 		if (closed instanceof Error) return { kind: "error", error: closed };
 		for (;;) {
 			if (dispositions) {
+				// The skips any copy declared go first, as in #tryDrop: a lite publisher reads its drops here.
+				const skipped = resume.trySkip((start, end) => this.#reportRun(start, end, skipHole()));
+				if (skipped) return skipped;
 				const queued = this.#nextResumedDrop();
 				if (queued) return queued;
 			}
@@ -6901,6 +6912,14 @@ export class Subscriber {
 				}
 				this.#handOut(recv.group.start, ordered);
 			} else if (recv.kind === "done" || (recv.kind === "idle" && this.#exhausted())) {
+				// The read may have let go of a copy on its way here, keeping a skip it declared: that goes
+				// out before the end, as the Rust publisher drains drops on `Recv::Finished`.
+				if (dispositions) {
+					const skipped = resume.trySkip((start, end) => this.#reportRun(start, end, skipHole()));
+					if (skipped) return skipped;
+					const queued = this.#nextResumedDrop();
+					if (queued) return queued;
+				}
 				// As the Rust front's reader: whatever ended it, an ordered read passed its range.
 				if (ordered) this.#passEnd();
 				return { kind: "done" };

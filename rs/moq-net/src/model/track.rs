@@ -7704,7 +7704,11 @@ pub(crate) struct Routed {
 	/// The route's copy, which its source writes.
 	pub copy: Producer,
 	/// Concludes the logical track once dropped.
-	_routes: super::resume::Producer,
+	#[cfg_attr(
+		not(all(test, feature = "async")),
+		expect(dead_code, reason = "only tests switch routes")
+	)]
+	routes: super::resume::Producer,
 }
 
 #[cfg(any(feature = "fuzz", all(test, feature = "async")))]
@@ -7718,11 +7722,13 @@ impl Routed {
 			.accept(info.clone());
 		let copy = Producer::new(broadcast, name, info);
 		routes.serve(copy.consume());
-		Self {
-			logical,
-			copy,
-			_routes: routes,
-		}
+		Self { logical, copy, routes }
+	}
+
+	/// Serve the logical track from `copy` from now on, as a front switching routes does.
+	#[cfg(all(test, feature = "async"))]
+	pub(crate) fn switch(&self, copy: &Producer) {
+		self.routes.serve(copy.consume());
 	}
 }
 
@@ -8831,8 +8837,7 @@ impl Consumer {
 
 	/// The serving route's copy, for a front's logical track; see [`super::resume`].
 	fn serving(&self) -> Option<Consumer> {
-		let routes = self.with_state(|state| state?.read().routes.clone())?;
-		routes.serving()
+		self.routes()?.serving()
 	}
 
 	/// Whether `subscription` reads only history the track this handle reads already
@@ -9000,17 +9005,46 @@ impl Consumer {
 	/// The exclusive end of the run at `key` that no group will fill: one declared skipped,
 	/// or with `dropped`, also one given up for good. See [`Subscriber::next_in_range`].
 	pub(super) fn hole_end(&self, key: u64, dropped: bool) -> Option<u64> {
-		if let Some(serving) = self.serving() {
-			return serving.hole_end(key, dropped);
+		if let Some(routes) = self.routes() {
+			// A front's logical track also knows the skips of the copies it served before.
+			let serving = routes.serving().and_then(|serving| serving.hole_end(key, dropped));
+			return serving.max(routes.skips().hole_end(key));
 		}
 		self.with_state(|state| state?.read().hole_end(key, dropped))
+	}
+
+	/// The front's routes, on a logical track.
+	fn routes(&self) -> Option<super::resume::Consumer> {
+		self.with_state(|state| state?.read().routes.clone())
+	}
+
+	/// Every run the publisher declared skipped, on a front's logical track those of the copies
+	/// it served before too: a cost in the runs, not their length.
+	pub(super) fn skips(&self) -> RangeSet<u64> {
+		if let Some(routes) = self.routes() {
+			let mut skips = routes.serving().map(|serving| serving.skips()).unwrap_or_default();
+			skips.extend(
+				routes
+					.skips()
+					.skipped_in(0..u64::MAX, &kio::Waiter::noop())
+					.iter()
+					.cloned(),
+			);
+			return skips;
+		}
+		self.with_state(|state| Some(state?.read().skipped_in(0..u64::MAX)))
+			.unwrap_or_default()
 	}
 
 	/// The parts of `groups` the publisher declared skipped, never to be produced. Parks
 	/// `waiter` until a change here while some of `groups` is not.
 	pub(super) fn skipped_in(&self, groups: ops::Range<u64>, waiter: &kio::Waiter) -> RangeSet<u64> {
-		if let Some(serving) = self.serving() {
-			return serving.skipped_in(groups, waiter);
+		if let Some(routes) = self.routes() {
+			let mut skipped = (routes.serving())
+				.map(|serving| serving.skipped_in(groups.clone(), waiter))
+				.unwrap_or_default();
+			skipped.extend(routes.skips().skipped_in(groups, waiter).iter().cloned());
+			return skipped;
 		}
 		self.with_state(|state| {
 			let state = state?;
@@ -9152,8 +9186,9 @@ impl Consumer {
 	/// See [`TrackState::skipped_below`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn skipped_below(&self, key: u64) -> u64 {
-		if let Some(serving) = self.serving() {
-			return serving.skipped_below(key);
+		if let Some(routes) = self.routes() {
+			let serving = routes.serving().map_or(0, |serving| serving.skipped_below(key));
+			return serving.max(routes.skips().skipped_below(key));
 		}
 		self.with_state(|state| state.map_or(0, |state| state.read().skipped_below(key)))
 	}
@@ -14536,8 +14571,11 @@ impl Subscriber {
 	pub(crate) fn rescan_drops(&mut self) {
 		match &mut self.inner {
 			Inner::Plain(cursor) => cursor.record.rescan = true,
-			// Each copy scans its own drops; the logical record holds none to rescan.
-			Inner::Resume(resume, _) => resume.rescan_drops(),
+			// Each copy scans its own drops, and the reader the skips its copies declared.
+			Inner::Resume(resume, logical) => {
+				logical.record.rescan = true;
+				resume.rescan_drops();
+			}
 		}
 	}
 
@@ -15210,9 +15248,16 @@ impl Subscriber {
 			// Each copy reports to its own route; the logical record keeps one route's run from
 			// going out over what another's already settled.
 			Inner::Resume(resume, logical) => loop {
+				// What any copy declared skipped, one the front served before too, goes first: a
+				// skip is the most authoritative verdict, so a copy's drop of the same keys, such
+				// as the serving copy giving up a gap it never received, goes out over none of it.
+				if let Poll::Ready(next) = resume.poll_skip(&mut logical.record, waiter) {
+					return Poll::Ready(next);
+				}
 				if let Some(next) = logical.record.next_pending() {
 					return Poll::Ready(next);
 				}
+				// Letting a copy go may keep its skips, which the next turn reports.
 				let (range, hole) = std::task::ready!(resume.poll_drop(&logical.record.delivered, probe, waiter));
 				logical.record.pending.insert(range, Pending::own(hole));
 			},
@@ -16491,6 +16536,8 @@ impl Request {
 	/// reaches the copy whose info is still in flight.
 	pub(super) fn routes(self, routes: super::resume::Consumer) -> Self {
 		if let Ok(mut state) = self.state.write() {
+			// What its copies declared skipped is billed to the logical track.
+			routes.bind_skips(&state.cache);
 			state.routes = Some(routes);
 		}
 		self
