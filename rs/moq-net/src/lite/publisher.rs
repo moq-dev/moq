@@ -10763,7 +10763,8 @@ mod serve_group_test {
 		// The stream ends at 5 while key 20 went out: the end covers it.
 		let (end, spans) = legacy.settle(5);
 		assert_eq!(end, 21);
-		assert_eq!(spans, [5..20]);
+		assert_eq!(spans.len(), 1);
+		assert_eq!(spans[0], 5..20);
 	}
 
 	/// SUBSCRIBE_END covers the highest datagram key without moving the stream track's own end,
