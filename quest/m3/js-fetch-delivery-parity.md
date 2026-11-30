@@ -10,6 +10,8 @@ run's refusal.
 
 ## Plan
 
+Decided 2026-11-30 (maintainer, /quest-run): ✅ keep this follow-up in m3, after the cut; the flake that #10030 fixes is Rust-only. (Rejected: move it to m0; drop it.)
+
 - `js/net/src/resume.ts` `#undelivered` has no fetch exemption at all. Rust's
   `Recover::undelivered` (`rs/moq-net/src/model/resume.rs`) treats `Old`,
   `Evicted`, `TooFarBehind`, and `DeliveryTimeout` from a copy as no verdict
