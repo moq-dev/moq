@@ -9,9 +9,13 @@ broadcast instead of finishing it as if the peer had shut down.
 
 ## Plan
 
+The fork is kodecs's `kodecs-srt` (decided 2026-11-30): its driver takes the
+demuxed socket through `kodecs-srt`'s API, landed in kodecs first, and the close
+cause goes in `kodecs-srt`'s state machine.
+
 Decided 2026-11-28 (maintainer, `/quest-import` of
 [moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)): ✅ the driver
-runs `moq-srt`'s own [fork](/quest/m3/srt-fork.md) of srt-rs, not upstream
+runs `kodecs-srt`, kodecs's [fork](/quest/m3/srt-fork.md) of srt-rs, not upstream
 `srt-protocol` (rejected: depending on an unmaintained library). The fork
 already drops `srt-tokio`, so this quest moves its driver onto the demuxed
 socket. Record the close cause in the fork's state machine where it's known,
