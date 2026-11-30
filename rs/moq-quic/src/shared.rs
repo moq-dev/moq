@@ -10,8 +10,11 @@ pub struct ConnectionEvent(pub(crate) ConnectionEventInner);
 
 #[derive(Debug)]
 pub(crate) enum ConnectionEventInner {
-	/// A datagram has been received for the Connection
+	/// A datagram has been received for the Connection on path 0, the only one without multipath
 	Datagram(DatagramConnectionEvent),
+	/// A datagram for another path, boxed: its path and local address would grow every event,
+	/// and only a multipath connection's other paths take one
+	PathDatagram(Box<PathDatagram>),
 	/// New connection identifiers have been issued for the Connection, all for one path
 	NewIdentifiers(PathId, Vec<IssuedCid>, Instant),
 }
@@ -19,16 +22,22 @@ pub(crate) enum ConnectionEventInner {
 /// Variant of [`ConnectionEventInner`].
 #[derive(Debug)]
 pub(crate) struct DatagramConnectionEvent {
-	/// The path whose connection ID the datagram's first packet named
-	pub(crate) path: PathId,
 	pub(crate) now: Instant,
-	/// The local IP address the datagram arrived at, if the socket reports it
-	pub(crate) local_ip: Option<std::net::IpAddr>,
 	pub(crate) arrival: Option<Instant>,
 	pub(crate) remote: SocketAddr,
 	pub(crate) ecn: Option<EcnCodepoint>,
 	pub(crate) first_decode: PartialDecode,
 	pub(crate) remaining: Option<BytesMut>,
+}
+
+/// A datagram whose first packet named a connection ID of a path other than 0
+#[derive(Debug)]
+pub(crate) struct PathDatagram {
+	pub(crate) path: PathId,
+	/// The local IP address the datagram arrived at, if the socket reports it, which a path the
+	/// peer opens sends from
+	pub(crate) local_ip: Option<std::net::IpAddr>,
+	pub(crate) datagram: DatagramConnectionEvent,
 }
 
 impl DatagramConnectionEvent {

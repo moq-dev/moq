@@ -35,7 +35,7 @@ use crate::{
 	server,
 	shared::{
 		ConnectionEvent, ConnectionEventInner, ConnectionId, DatagramConnectionEvent, EcnCodepoint, EndpointEvent,
-		EndpointEventInner, IssuedCid,
+		EndpointEventInner, IssuedCid, PathDatagram,
 	},
 	token::{IncomingToken, InvalidRetryTokenError, Token, TokenPayload},
 	transport,
@@ -153,7 +153,12 @@ impl Endpoint {
 				return Some(self.send_new_identifiers(now, ch, path, n));
 			}
 			ResetToken(path, remote, token) => {
-				if let Some(old) = self.connections[ch].reset_tokens.get_mut(path).replace((remote, token)) {
+				if let Some(old) = self.connections[ch]
+					.paths
+					.get_mut(path)
+					.reset_token
+					.replace((remote, token))
+				{
 					self.index.connection_reset_tokens.remove(old.0, old.1);
 				}
 				if self.index.connection_reset_tokens.insert(remote, token, (ch, path)) {
@@ -161,7 +166,7 @@ impl Endpoint {
 				}
 			}
 			RetireConnectionId(path, now, seq, allow_more_cids) => {
-				if let Some(cid) = self.connections[ch].loc_cids.get_mut(path).remove(&seq) {
+				if let Some(cid) = self.connections[ch].paths.get_mut(path).loc_cids.remove(&seq) {
 					trace!("peer retired {path} CID {}: {}", seq, cid);
 					self.index.retire(cid);
 					if allow_more_cids {
@@ -171,11 +176,11 @@ impl Endpoint {
 			}
 			RetirePath(path) => {
 				let meta = &mut self.connections[ch];
-				meta.cids_issued.take(path);
-				for cid in meta.loc_cids.take(path).into_values() {
+				let gone = meta.paths.take(path);
+				for cid in gone.loc_cids.into_values() {
 					self.index.retire(cid);
 				}
-				if let Some((remote, token)) = meta.reset_tokens.take(path) {
+				if let Some((remote, token)) = gone.reset_token {
 					self.index.connection_reset_tokens.remove(remote, token);
 				}
 			}
@@ -217,10 +222,7 @@ impl Endpoint {
 			self.config.grease_quic_bit,
 		) {
 			Ok((first_decode, remaining)) => DatagramConnectionEvent {
-				// Routing finds the path below
-				path: PathId::ZERO,
 				now,
-				local_ip,
 				arrival,
 				remote,
 				ecn,
@@ -304,13 +306,17 @@ impl Endpoint {
 
 					None
 				}
-				RouteDatagramTo::Connection(ch, path) => {
-					event.path = path;
-					Some(DatagramEvent::ConnectionEvent(
-						ch,
-						ConnectionEvent(ConnectionEventInner::Datagram(event)),
-					))
-				}
+				RouteDatagramTo::Connection(ch, path) => Some(DatagramEvent::ConnectionEvent(
+					ch,
+					ConnectionEvent(match path {
+						PathId::ZERO => ConnectionEventInner::Datagram(event),
+						path => ConnectionEventInner::PathDatagram(Box::new(PathDatagram {
+							path,
+							local_ip,
+							datagram: event,
+						})),
+					}),
+				)),
 			}
 		} else if event.first_decode.initial_header().is_some() {
 			// Potentially create a new connection
@@ -465,10 +471,10 @@ impl Endpoint {
 				break;
 			};
 			let meta = &mut self.connections[ch];
-			let issued = meta.cids_issued.get_mut(path);
-			let sequence = *issued;
-			*issued += 1;
-			meta.loc_cids.get_mut(path).insert(sequence, id);
+			let issued = meta.paths.get_mut(path);
+			let sequence = issued.cids_issued;
+			issued.cids_issued += 1;
+			issued.loc_cids.insert(sequence, id);
 			ids.push(IssuedCid {
 				path,
 				sequence,
@@ -1026,25 +1032,21 @@ impl Endpoint {
 		addresses: FourTuple,
 		side: Side,
 	) {
-		let mut cids_issued = PerPath::default();
-		let mut loc_cids = PerPath::<FxHashMap<u64, ConnectionId>>::default();
-
-		loc_cids.zero.insert(cids_issued.zero, loc_cid);
-		cids_issued.zero += 1;
+		let mut zero = PathMeta::default();
+		zero.loc_cids.insert(zero.cids_issued, loc_cid);
+		zero.cids_issued += 1;
 
 		if let Some(cid) = pref_addr_cid {
-			debug_assert_eq!(cids_issued.zero, 1, "preferred address cid seq must be 1");
-			loc_cids.zero.insert(cids_issued.zero, cid);
-			cids_issued.zero += 1;
+			debug_assert_eq!(zero.cids_issued, 1, "preferred address cid seq must be 1");
+			zero.loc_cids.insert(zero.cids_issued, cid);
+			zero.cids_issued += 1;
 		}
 
 		let id = self.connections.insert(ConnectionMeta {
 			init_cid,
-			cids_issued,
-			loc_cids,
+			paths: PerPath { zero, others: None },
 			addresses,
 			side,
-			reset_tokens: PerPath::default(),
 		});
 		debug_assert_eq!(id, ch.0, "connection handle allocation out of sync");
 
@@ -1052,7 +1054,7 @@ impl Endpoint {
 		if conn_meta.side.is_server() {
 			self.index.insert_initial(conn_meta.init_cid, ch);
 		}
-		for cid in conn_meta.loc_cids.values().flat_map(|cids| cids.values()) {
+		for cid in conn_meta.paths.values().flat_map(|path| path.loc_cids.values()) {
 			if cid.is_empty() {
 				match conn_meta.side {
 					Side::Server => {
@@ -1351,12 +1353,12 @@ impl ConnectionIndex {
 		if conn.side.is_server() {
 			self.remove_initial(conn.init_cid);
 		}
-		for cid in conn.loc_cids.values().flat_map(|cids| cids.values()) {
+		for cid in conn.paths.values().flat_map(|path| path.loc_cids.values()) {
 			self.connection_ids.remove(cid);
 		}
 		self.incoming_connection_remotes.remove(&conn.addresses);
 		self.outgoing_connection_remotes.remove(&conn.addresses.remote);
-		for &(remote, token) in conn.reset_tokens.values().flatten() {
+		for &(remote, token) in conn.paths.values().filter_map(|path| path.reset_token.as_ref()) {
 			self.connection_reset_tokens.remove(remote, token);
 		}
 	}
@@ -1398,34 +1400,41 @@ impl ConnectionIndex {
 #[derive(Debug)]
 pub(crate) struct ConnectionMeta {
 	init_cid: ConnectionId,
-	/// Number of local connection IDs issued for each path, which numbers each path's from 0
-	cids_issued: PerPath<u64>,
-	/// Each local connection ID still in use, by its path and sequence number
-	loc_cids: PerPath<FxHashMap<u64, ConnectionId>>,
+	/// Each path's connection IDs and reset token
+	paths: PerPath<PathMeta>,
 	/// Remote/local addresses the connection began with
 	///
 	/// Only needed to support connections with zero-length CIDs, which cannot migrate, so we don't
 	/// bother keeping it up to date.
 	addresses: FourTuple,
 	side: Side,
-	/// Reset token provided by the peer for the CID each path currently sends to, and the address
-	/// it sends to
-	reset_tokens: PerPath<Option<(SocketAddr, ResetToken)>>,
 }
 
-/// One value for each path of a connection, path 0's inline, so a connection that never opens
-/// another path allocates nothing for it
+/// What the endpoint keeps for one path of a connection
+#[derive(Debug, Default)]
+struct PathMeta {
+	/// Number of local connection IDs issued, which numbers them from 0
+	cids_issued: u64,
+	/// Each local connection ID still in use, by sequence number
+	loc_cids: FxHashMap<u64, ConnectionId>,
+	/// Reset token provided by the peer for the CID the path currently sends to, and the address
+	/// it sends to
+	reset_token: Option<(SocketAddr, ResetToken)>,
+}
+
+/// One value for each path of a connection, path 0's inline and the others' boxed, so a connection
+/// that never opens another path keeps what it did before multipath
 #[derive(Debug, Default)]
 struct PerPath<T> {
 	zero: T,
-	others: FxHashMap<PathId, T>,
+	others: Option<Box<FxHashMap<PathId, T>>>,
 }
 
 impl<T: Default> PerPath<T> {
 	fn get_mut(&mut self, path: PathId) -> &mut T {
 		match path {
 			PathId::ZERO => &mut self.zero,
-			_ => self.others.entry(path).or_default(),
+			_ => self.others.get_or_insert_default().entry(path).or_default(),
 		}
 	}
 
@@ -1433,12 +1442,16 @@ impl<T: Default> PerPath<T> {
 	fn take(&mut self, path: PathId) -> T {
 		match path {
 			PathId::ZERO => mem::take(&mut self.zero),
-			_ => self.others.remove(&path).unwrap_or_default(),
+			_ => self
+				.others
+				.as_mut()
+				.and_then(|others| others.remove(&path))
+				.unwrap_or_default(),
 		}
 	}
 
 	fn values(&self) -> impl Iterator<Item = &T> {
-		std::iter::once(&self.zero).chain(self.others.values())
+		std::iter::once(&self.zero).chain(self.others.iter().flat_map(|others| others.values()))
 	}
 }
 

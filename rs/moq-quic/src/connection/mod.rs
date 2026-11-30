@@ -443,7 +443,12 @@ impl Connection {
 			true => None,
 			false => self.core.streams.receive_rate_deadline(),
 		};
-		let paths = self.paths.values().filter_map(Path::next_timeout).min();
+		let paths = self
+			.paths
+			.fold(None, |next: Option<Instant>, p| match (next, p.next_timeout()) {
+				(Some(a), Some(b)) => Some(a.min(b)),
+				(a, b) => a.or(b),
+			});
 		[self.core.timers.next_timeout(), credit, paths]
 			.into_iter()
 			.flatten()
@@ -1702,27 +1707,56 @@ impl Connection {
 	pub fn handle_event(&mut self, event: ConnectionEvent) {
 		use ConnectionEventInner::*;
 		match event.0 {
-			Datagram(DatagramConnectionEvent {
-				path,
-				now,
-				local_ip,
-				arrival,
-				remote,
-				ecn,
-				first_decode,
-				remaining,
-			}) => {
+			Datagram(datagram) => self.handle_datagram(PathId::ZERO, datagram),
+			PathDatagram(datagram) => {
+				let crate::shared::PathDatagram {
+					path,
+					local_ip,
+					datagram,
+				} = *datagram;
+				// A packet on a path this end holds nothing for opens it, when the peer may open one
+				// (RFC 10069 section 3.1)
+				if !self.paths.contains(path) && !self.accept_path(datagram.now, path, datagram.remote, local_ip) {
+					trace!("discarding packet on {path}, which is not open");
+					return;
+				}
+				self.handle_datagram(path, datagram);
+			}
+			NewIdentifiers(path, ids, now) => {
+				// The path may be gone since it asked
+				let Some(cids) = self.core.cids.get_mut(path) else {
+					return;
+				};
+				cids.local.new_cids(&ids, now);
+				ids.into_iter().rev().for_each(|frame| {
+					self.core.spaces[SpaceId::Data].pending.new_cids.push(frame);
+				});
+				// Update Timer::PushNewCid
+				if self.core.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
+					self.reset_cid_retirement();
+				}
+			}
+		}
+	}
+
+	/// Handle a datagram whose first packet named a connection ID of `path`, which is open
+	#[inline]
+	fn handle_datagram(&mut self, path: PathId, datagram: DatagramConnectionEvent) {
+		let DatagramConnectionEvent {
+			now,
+			arrival,
+			remote,
+			ecn,
+			first_decode,
+			remaining,
+		} = datagram;
+		{
+			{
 				// A datagram read after the idle deadline, as one buffered while this process was
 				// stopped, finds the connection already timed out: handling it first would restart
 				// the idle timer, and its ACKs would fold the stop into the RTT and so into 3 * PTO.
 				if self.core.timers.is_expired(Timer::Idle, now) || self.core.timers.is_expired(Timer::Silent, now) {
 					self.handle_timeout(now);
-					return;
-				}
-				// A packet on a path this end holds nothing for opens it, when the peer may open one
-				// (RFC 10069 section 3.1)
-				if !self.paths.contains(path) && !self.accept_path(now, path, remote, local_ip) {
-					trace!("discarding packet on {path}, which is not open");
 					return;
 				}
 				// If this packet could initiate a migration and we're a client or a server that
@@ -1767,20 +1801,6 @@ impl Connection {
 				}
 				self.observe_waits(now);
 			}
-			NewIdentifiers(path, ids, now) => {
-				// The path may be gone since it asked
-				let Some(cids) = self.core.cids.get_mut(path) else {
-					return;
-				};
-				cids.local.new_cids(&ids, now);
-				ids.into_iter().rev().for_each(|frame| {
-					self.core.spaces[SpaceId::Data].pending.new_cids.push(frame);
-				});
-				// Update Timer::PushNewCid
-				if self.core.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
-					self.reset_cid_retirement();
-				}
-			}
 		}
 	}
 
@@ -1812,8 +1832,13 @@ impl Connection {
 				false => Error::TimedOut,
 			});
 		}
-		for path in self.path_ids() {
-			self.handle_path_timeout(now, path);
+		// One path, the usual case, needs no list of IDs that its timers could change
+		if self.paths.len() == 1 {
+			self.handle_path_timeout(now, self.paths.lowest());
+		} else {
+			for path in self.path_ids() {
+				self.handle_path_timeout(now, path);
+			}
 		}
 		for &timer in &Timer::VALUES {
 			if !self.core.timers.is_expired(timer, now) {
@@ -1872,6 +1897,9 @@ impl Connection {
 
 	/// Process the expired timers of `path`
 	fn handle_path_timeout(&mut self, now: Instant, path: PathId) {
+		if self.paths[path].next_timeout().is_none_or(|at| at > now) {
+			return;
+		}
 		for timer in PathTimer::VALUES {
 			// A timer may close or free the path
 			let Some(p) = self.paths.get_mut(path) else {
@@ -5181,29 +5209,32 @@ impl Connection {
 	/// Decodes a packet, returning its decrypted payload, so it can be inspected in tests
 	#[cfg(test)]
 	pub(crate) fn decode_packet(&self, event: &ConnectionEvent) -> Option<Vec<u8>> {
-		let ConnectionEventInner::Datagram(DatagramConnectionEvent {
+		let (
 			path,
-			first_decode,
-			remaining,
-			..
-		}) = &event.0
-		else {
-			return None;
+			DatagramConnectionEvent {
+				first_decode,
+				remaining,
+				..
+			},
+		) = match &event.0 {
+			ConnectionEventInner::Datagram(datagram) => (PathId::ZERO, datagram),
+			ConnectionEventInner::PathDatagram(datagram) => (datagram.path, &datagram.datagram),
+			ConnectionEventInner::NewIdentifiers(..) => return None,
 		};
 
 		if remaining.is_some() {
 			panic!("Packets should never be coalesced in tests");
 		}
 
-		let reset_token = self.core.cids.get(*path).and_then(|cids| cids.reset_token);
+		let reset_token = self.core.cids.get(path).and_then(|cids| cids.reset_token);
 		let decrypted_header = packet_crypto::unprotect_header(first_decode.clone(), &self.core.spaces, reset_token)?;
 
 		let mut packet = decrypted_header.packet?;
 		packet_crypto::decrypt_packet_body(
 			&mut packet,
-			*path,
+			path,
 			&self.core.spaces,
-			&self.paths.get(*path)?.spaces,
+			&self.paths.get(path)?.spaces,
 			self.core.key_phase,
 			self.core.prev_crypto.as_ref(),
 			self.core.next_crypto.as_ref(),
