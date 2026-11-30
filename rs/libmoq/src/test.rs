@@ -5437,6 +5437,29 @@ fn media_free_refuses_a_container() {
 	assert_eq!(moq_origin_close(origin), 0);
 }
 
+/// A regular MP4 written in chunks through `MOQ_CONTAINER_FORMAT_MP4` finishes cleanly, which it
+/// only does once every sample its `moov` lists arrived.
+#[test]
+fn a_regular_mp4_publishes_through_a_container() {
+	let origin = id(moq_origin_create());
+	let broadcast = publish_broadcast(origin, b"publish-container-mp4");
+	let container = id(publish_container(
+		broadcast,
+		moq_container_format::MOQ_CONTAINER_FORMAT_MP4,
+		&[],
+	));
+	let file = include_bytes!("../../moq-mux/src/container/mp4/test_data/faststart.mp4");
+	for chunk in file.chunks(1000) {
+		assert_eq!(
+			unsafe { moq_publish_container_write(container, chunk.as_ptr(), chunk.len()) },
+			0
+		);
+	}
+	assert_eq!(moq_publish_container_finish(container), 0);
+	assert_eq!(moq_publish_close(broadcast), 0);
+	assert_eq!(moq_origin_close(origin), 0);
+}
+
 #[test]
 fn audio_free_ends_on_demand() {
 	free_ends_on_demand(

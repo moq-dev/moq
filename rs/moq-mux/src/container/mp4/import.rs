@@ -4,9 +4,10 @@ use std::collections::VecDeque;
 
 use bytes::{Bytes, BytesMut};
 use hang::catalog::{AudioConfig, Container, VideoConfig};
+use moq_net::Timestamp;
 use mp4_atom::Atom;
 
-use super::index::{self, Budget, Config, Declared, Presented, Presenter, Sample};
+use super::index::{self, Allowance, Config, Declared, Presented, Presenter, Sample};
 use crate::Result;
 use crate::catalog::hang::CatalogExt;
 use crate::container::Frame;
@@ -26,7 +27,9 @@ use crate::container::fmp4::{self, Error};
 /// than the sample arriving. With the `moov` last, as most recorders leave it, the import holds the
 /// media until the `moov` arrives, up to 64 MiB, and refuses more with
 /// [`MediaBeforeMoov`](fmp4::Error::MediaBeforeMoov). A [`Reader`](super::Reader) reads such a file
-/// from a seekable source instead, seeking to the `moov`.
+/// from a seekable source instead, seeking to the `moov`. The import walks the `moov`'s sample
+/// tables as it publishes rather than indexing them, so a table of identical sizes, which costs the
+/// `moov` nothing per sample, costs the import nothing either.
 ///
 /// Samples publish in file order, so one that starts before the previous one ends, such as a track
 /// stored out of decode order or two samples sharing bytes, is refused with
@@ -35,9 +38,14 @@ use crate::container::fmp4::{self, Error};
 /// [`SampleOutsideMedia`](fmp4::Error::SampleOutsideMedia). An empty sample is skipped, and one
 /// larger than a frame holds, 32 MiB, is refused before its bytes are held.
 ///
+/// The catalog clock is anchored when the first sample is ready to publish, on the earliest sample
+/// queued then, so a pause after the `moov` doesn't make the first frame late.
+///
 /// An audio group opens at the first audio sample at or after each of the first video track's
-/// keyframes, wherever the file stores the two, so audio and video group alike. A file without video
-/// opens an audio group each second.
+/// keyframes, wherever the file stores the two, so audio and video group alike. The import looks
+/// ahead in the video's tables for keyframes as far as the `moov`'s size allows a size table to
+/// list samples, which covers a whole file's video. A file without video opens an audio group each
+/// second.
 pub struct Import<E: CatalogExt = ()> {
 	broadcast: moq_net::broadcast::Producer,
 	catalog: crate::catalog::Producer<E>,
@@ -46,8 +54,8 @@ pub struct Import<E: CatalogExt = ()> {
 	/// is in and its root `clock` is final.
 	initial_reservation: Option<crate::catalog::Reserved<E>>,
 
-	/// The file's timestamp base: the earliest sample anchors it, and every sample shifts by its
-	/// offset onto the catalog clock.
+	/// The file's timestamp base: the earliest sample queued when the first one is ready anchors
+	/// it, and every sample shifts by its offset onto the catalog clock.
 	timebase: crate::catalog::Timebase<E>,
 
 	/// Whether input is still accepted.
@@ -73,11 +81,12 @@ struct File {
 	trex: mp4_atom::Moov,
 	/// Where the last published sample ends in the file.
 	published: u64,
-	/// The first video track's keyframes, as each presents, from the latest at or before the
-	/// earliest audio still to publish. Audio groups follow them.
-	keyframes: VecDeque<moq_net::Timestamp>,
-	/// Whether the file has a video track for audio groups to follow.
-	video: bool,
+	/// The first video track, whose keyframes audio groups follow.
+	video: Option<usize>,
+	/// What the `moov` still allows its tables to list that no media byte bounds.
+	allowance: Allowance,
+	/// The most samples a track queues looking ahead for keyframes.
+	lookahead: usize,
 }
 
 /// What the importer does with the box being read.
@@ -116,47 +125,95 @@ impl Held {
 	}
 }
 
+/// The most samples each track queues before the first one publishes, so the clock anchors on the
+/// earliest even when a picture decoding after the first keyframe presents before it.
+const ANCHOR_DEPTH: usize = 16;
+
 /// One published track and the samples it has still to publish.
 struct Output {
 	media: Media,
 	/// The samples its tables and fragments list, before its edit list.
 	declared: Declared,
 	presenter: Presenter,
-	/// The samples to publish, in decode order.
+	/// The samples to publish, in decode order. Empty only once its tables and fragments listed
+	/// none more.
 	samples: VecDeque<Sample>,
-	/// When the last published sample presents, before the shift onto the catalog clock.
-	last: Option<moq_net::Timestamp>,
+	/// Whether this is the video track audio groups follow, which notes its keyframes.
+	followed: bool,
+	/// The keyframes of a followed track, as each presents, from the latest at or before the
+	/// earliest audio still to publish.
+	keyframes: VecDeque<Timestamp>,
 	/// The video keyframe an audio track's open group follows.
-	follows: Option<moq_net::Timestamp>,
+	follows: Option<Timestamp>,
 	/// Where an audio track's open group starts, and the frames it holds, in a file without video.
-	group: Option<(moq_net::Timestamp, u32)>,
+	group: Option<(Timestamp, u32)>,
 }
 
 impl Output {
-	/// Move the samples listed since the last call through the edit list into those to publish,
-	/// noting the keyframes in `keyframes` when this is the track audio follows.
-	fn take(&mut self, mut keyframes: Option<&mut VecDeque<moq_net::Timestamp>>) -> Result<()> {
-		for raw in self.declared.samples.drain(..) {
-			let Presented::Sample(sample) = self.presenter.present(raw)? else {
-				continue;
-			};
-			if sample.keyframe
-				&& let Some(keyframes) = keyframes.as_deref_mut()
-			{
-				keyframes.push_back(sample.timestamp(self.declared.timescale)?);
+	/// Walk the next sample listed through the edit list, queueing what it presents, and return
+	/// whether one was listed. A sample the edit list drops costs `allowance` unless it is empty,
+	/// which its table paid for already.
+	fn pull(&mut self, allowance: &mut Allowance) -> Result<bool> {
+		let Some(raw) = self.declared.next(None)? else {
+			return Ok(false);
+		};
+		let queued = self.samples.len();
+		match self.presenter.present(raw, &mut self.samples)? {
+			Presented::Ended => {
+				// Nothing listed later presents, so a long fragmented stream holds none of it.
+				self.declared.clear();
+				return Ok(false);
 			}
-			self.samples.push_back(sample);
+			Presented::Skipped if raw.size > 0 => allowance.take(1)?,
+			Presented::Kept | Presented::Held | Presented::Skipped => {}
 		}
+		if self.followed {
+			for sample in self.samples.range(queued..).filter(|sample| sample.keyframe) {
+				self.keyframes.push_back(sample.timestamp(self.declared.timescale)?);
+			}
+		}
+		Ok(true)
+	}
+
+	/// Pull samples until `depth` are queued or none more is listed.
+	fn fill(&mut self, depth: usize, allowance: &mut Allowance) -> Result<()> {
+		while self.samples.len() < depth && self.pull(allowance)? {}
 		Ok(())
 	}
 
-	/// When the earliest sample still to publish presents, or the last one published did when
-	/// none is listed.
-	fn earliest(&self) -> Option<moq_net::Timestamp> {
-		match self.samples.front() {
-			Some(sample) => sample.timestamp(self.declared.timescale).ok(),
-			None => self.last,
+	/// Pull samples until one queued presents after `until`, past which no keyframe at or before it
+	/// follows, until `limit` are queued, or none more is listed.
+	fn reach(&mut self, until: Timestamp, limit: usize, allowance: &mut Allowance) -> Result<()> {
+		let timescale = self.declared.timescale;
+		while self.samples.len() < limit
+			&& self
+				.samples
+				.back()
+				.is_none_or(|last| last.timestamp(timescale).is_ok_and(|last| at_or_before(last, until)))
+			&& self.pull(allowance)?
+		{}
+		Ok(())
+	}
+
+	/// When the earliest sample still to publish presents, or `None` with none queued.
+	fn earliest(&self) -> Option<Timestamp> {
+		let timescale = self.declared.timescale;
+		self.samples
+			.iter()
+			.filter_map(|sample| sample.timestamp(timescale).ok())
+			.reduce(|a, b| if at_or_before(a, b) { a } else { b })
+	}
+}
+
+/// Whether `a` presents at or before `b`, compared as instants. [`Timestamp`]'s own ordering
+/// breaks a tie between two scales by the scale, which would place an audio frame starting
+/// exactly on a video keyframe before it.
+fn at_or_before(a: Timestamp, b: Timestamp) -> bool {
+	match (a.scale(), b.scale()) {
+		(Some(left), Some(right)) => {
+			u128::from(a.value()) * u128::from(right.as_u64()) <= u128::from(b.value()) * u128::from(left.as_u64())
 		}
+		_ => false,
 	}
 }
 
@@ -169,8 +226,8 @@ const AUDIO_GROUP: std::time::Duration = std::time::Duration::from_secs(1);
 const AUDIO_GROUP_FRAMES: u32 = 8;
 
 enum Media {
-	Video(crate::container::Producer<crate::catalog::hang::Container, VideoConfig>),
-	Audio(crate::container::Producer<crate::catalog::hang::Container, AudioConfig>),
+	Video(crate::container::Producer<crate::catalog::hang::Wire, VideoConfig>),
+	Audio(crate::container::Producer<crate::catalog::hang::Wire, AudioConfig>),
 }
 
 impl Media {
@@ -182,17 +239,18 @@ impl Media {
 		}
 	}
 
+	/// Record a frame's reorder delay, which the catalog's jitter covers.
+	fn reorder(&mut self, delay: std::time::Duration) {
+		match self {
+			Self::Video(track) => track.reorder(delay),
+			Self::Audio(track) => track.reorder(delay),
+		}
+	}
+
 	fn write(&mut self, frame: Frame) -> Result<()> {
 		match self {
 			Self::Video(track) => track.write(frame),
 			Self::Audio(track) => track.write(frame),
-		}
-	}
-
-	fn seek(&mut self, start: u64) -> Result<()> {
-		match self {
-			Self::Video(track) => track.seek(start),
-			Self::Audio(track) => track.seek(start),
 		}
 	}
 
@@ -222,14 +280,24 @@ fn header_len(header: &[u8]) -> usize {
 impl<E: CatalogExt> Import<E> {
 	/// Import a byte stream into the broadcast using its reserved catalog producer.
 	pub fn new(broadcast: moq_net::broadcast::Producer, reserved: crate::catalog::Reserved<E>) -> Self {
+		let catalog = reserved.producer();
 		Self {
 			broadcast,
-			catalog: reserved.producer(),
-			timebase: reserved.timebase(),
+			timebase: catalog.timebase(),
+			catalog,
 			initial_reservation: Some(reserved),
 			input: crate::container::Input::Open,
 			file: File::default(),
 		}
+	}
+
+	/// Shift this input's timestamps through `timebase`, a timestamp base of the catalog `reserved`
+	/// belongs to, instead of a fresh one: importers of one source share its offset.
+	///
+	/// Set it before the first [`decode`](Self::decode), which may anchor the timebase.
+	pub fn with_timebase(mut self, timebase: crate::catalog::Timebase<E>) -> Self {
+		self.timebase = timebase;
+		self
 	}
 
 	/// Parse `data`, a chunk of the file split anywhere.
@@ -311,10 +379,11 @@ impl<E: CatalogExt> Import<E> {
 		}
 		let reserved = self.initial_reservation.clone().ok_or(crate::Error::Finished)?;
 
-		// The tables declare at most one sample per byte of the moov past a small base: a sample
-		// costs its size table at least four bytes, unless every sample has the same size.
-		let mut budget = Budget(data.len() as u64 + fmp4::FRAGMENT_SAMPLE_BASE);
-		let (declared, skipped) = index::declare(&moov, &mut budget, None)?;
+		// The tables may list one sample no media byte bounds per byte of the moov past a small
+		// base: a sample costs its size table at least four bytes, unless every sample has the
+		// same size, and then only an empty one is charged.
+		let mut allowance = Allowance(data.len() as u64 + fmp4::FRAGMENT_SAMPLE_BASE);
+		let (declared, skipped) = index::declare(&moov, &mut allowance, None)?;
 		// A file with nothing to publish says why its tracks were skipped.
 		if declared.is_empty()
 			&& let Some(skipped) = skipped.into_iter().next()
@@ -324,7 +393,6 @@ impl<E: CatalogExt> Import<E> {
 		let video = declared
 			.iter()
 			.position(|track| matches!(track.config, Config::Video(_)));
-		let mut keyframes = VecDeque::new();
 		let mut tracks = Vec::new();
 		for (index, declared) in declared.into_iter().enumerate() {
 			let (suffix, kind, priority) = match &declared.config {
@@ -332,7 +400,7 @@ impl<E: CatalogExt> Import<E> {
 				Config::Audio(_) => (".mp4-a", crate::container::Kind::Audio, hang::catalog::PRIORITY.audio),
 			};
 			let output = self.broadcast.unique_track(suffix, self.catalog.track_info(priority));
-			let wire = crate::catalog::hang::Container::new(&Container::Legacy, kind)?;
+			let wire = crate::catalog::hang::Wire::new(&Container::Legacy, kind)?;
 			let media = match declared.config.clone() {
 				Config::Video(config) => Media::Video(reserved.video(output, wire, config)?),
 				Config::Audio(config) => Media::Audio(reserved.audio(output, wire, config)?),
@@ -342,34 +410,24 @@ impl<E: CatalogExt> Import<E> {
 				presenter: Presenter::new(declared.edit),
 				declared,
 				samples: VecDeque::new(),
-				last: None,
+				followed: video == Some(index),
+				keyframes: VecDeque::new(),
 				follows: None,
 				group: None,
 			};
-			output.take((video == Some(index)).then_some(&mut keyframes))?;
+			output.fill(1, &mut allowance)?;
 			tracks.push(output);
 		}
 
-		let mut earliest = None;
-		for track in &tracks {
-			if let Some(first) = track.samples.iter().map(|sample| sample.pts).min() {
-				let first = moq_net::Timestamp::new(first, track.declared.timescale)?;
-				earliest = Some(earliest.map_or(first, |earliest| crate::container::earlier(earliest, first)));
-			}
-		}
-		match earliest {
-			// Anchor on the earliest sample, so none shifts before the catalog clock's zero.
-			Some(earliest) => {
-				self.timebase.anchor(earliest)?;
-			}
-			// No sample follows to anchor the clock, so publish the track set now.
-			None if moov.mvex.is_none() => self.initial_reservation = None,
-			// The fragments' first sample anchors it.
-			None => {}
+		// Without a sample to publish, nothing anchors the clock, so publish the track set now.
+		// A fragmented file's first sample still anchors it.
+		if moov.mvex.is_none() && tracks.iter().all(|track| track.samples.is_empty()) {
+			self.initial_reservation = None;
 		}
 		let file = &mut self.file;
-		file.video = video.is_some();
-		file.keyframes = keyframes;
+		file.video = video;
+		file.allowance = allowance;
+		file.lookahead = usize::try_from(data.len() as u64 / 4 + fmp4::FRAGMENT_SAMPLE_BASE).unwrap_or(usize::MAX);
 		file.trex = mp4_atom::Moov {
 			mvex: moov.mvex,
 			..Default::default()
@@ -397,18 +455,17 @@ impl<E: CatalogExt> Import<E> {
 			}
 			.into());
 		}
-		let mut budget = Budget(data.len() as u64 + fmp4::FRAGMENT_SAMPLE_BASE);
+		let mut allowance = Allowance(data.len() as u64 + fmp4::FRAGMENT_SAMPLE_BASE);
 		index::fragment(
 			&moof,
 			start,
 			&file.trex,
 			None,
-			&mut budget,
+			&mut allowance,
 			tracks.iter_mut().map(|track| &mut track.declared),
 		)?;
-		let video = tracks.iter().position(|track| matches!(track.media, Media::Video(_)));
-		for (index, track) in tracks.iter_mut().enumerate() {
-			track.take((video == Some(index)).then_some(&mut file.keyframes))?;
+		for track in tracks.iter_mut() {
+			track.fill(1, &mut file.allowance)?;
 		}
 		file.trim();
 		Ok(())
@@ -421,8 +478,7 @@ impl<E: CatalogExt> Import<E> {
 			return Ok(());
 		};
 		while let Some(index) = next(tracks) {
-			let track = &mut tracks[index];
-			let sample = *track.samples.front().expect("the next track has a sample");
+			let sample = *tracks[index].samples.front().expect("the next track has a sample");
 			if sample.offset < file.published {
 				return Err(Error::BackwardsDataOffset.into());
 			}
@@ -437,40 +493,59 @@ impl<E: CatalogExt> Import<E> {
 			if end > file.position {
 				break;
 			}
+			// The first sample is ready, so anchor the clock now rather than when the moov arrived,
+			// on the earliest sample queued: a picture decoding after the first keyframe may present
+			// before it.
+			if self.timebase.offset().is_none() {
+				for track in tracks.iter_mut() {
+					track.fill(ANCHOR_DEPTH, &mut file.allowance)?;
+				}
+				let earliest = tracks
+					.iter()
+					.filter_map(Output::earliest)
+					.reduce(|a, b| if at_or_before(a, b) { a } else { b });
+				if let Some(earliest) = earliest {
+					self.timebase.anchor(earliest)?;
+				}
+			}
+			let track = &mut tracks[index];
 			track.samples.pop_front();
+			track.fill(1, &mut file.allowance)?;
 			file.published = end;
 			if sample.size == 0 {
 				continue;
 			}
 			// The held media is in file order, without overlaps.
-			let index = file.held.partition_point(|held| held.end() <= sample.offset);
+			let at = file.held.partition_point(|held| held.end() <= sample.offset);
 			let held = file
 				.held
-				.get(index)
+				.get(at)
 				.filter(|held| held.start <= sample.offset && end <= held.end())
 				.ok_or(Error::SampleOutsideMedia {
 					offset: sample.offset,
 					size: sample.size,
 				})?;
-			let at = (sample.offset - held.start) as usize;
-			let payload = Bytes::copy_from_slice(&held.data[at..at + sample.size as usize]);
+			let start = (sample.offset - held.start) as usize;
+			let payload = Bytes::copy_from_slice(&held.data[start..start + sample.size as usize]);
 
 			let timescale = track.declared.timescale;
 			let source = sample.timestamp(timescale)?;
 			let timestamp = self.timebase.shift(source)?;
 			self.initial_reservation = None;
-			track.last = Some(source);
 			let duration = match sample.duration {
 				0 => None,
-				duration => Some(moq_net::Timestamp::new(u64::from(duration), timescale)?),
+				duration => Some(Timestamp::new(u64::from(duration), timescale)?),
 			};
-			let keyframe = match &track.media {
-				Media::Video(_) => sample.keyframe,
+			let keyframe = match (&track.media, file.video) {
+				(Media::Video(_), _) => sample.keyframe,
 				// An audio sample opens a group at the first video keyframe at or before it that the
 				// open group doesn't follow yet.
-				Media::Audio(_) if file.video => {
-					let passed = file.keyframes.partition_point(|keyframe| *keyframe <= source);
-					let latest = passed.checked_sub(1).map(|index| file.keyframes[index]);
+				(Media::Audio(_), Some(video)) => {
+					tracks[video].reach(source, file.lookahead, &mut file.allowance)?;
+					let keyframes = &tracks[video].keyframes;
+					let passed = keyframes.partition_point(|keyframe| at_or_before(*keyframe, source));
+					let latest = passed.checked_sub(1).map(|at| keyframes[at]);
+					let track = &mut tracks[index];
 					let opens = track.media.needs_keyframe() || (latest.is_some() && latest != track.follows);
 					if opens {
 						track.follows = latest;
@@ -478,7 +553,7 @@ impl<E: CatalogExt> Import<E> {
 					opens
 				}
 				// Without video, an audio group spans a second.
-				Media::Audio(_) => {
+				(Media::Audio(_), None) => {
 					let spanned = |start| match (crate::container::time(start), crate::container::time(timestamp)) {
 						(Some(start), Some(at)) => at.saturating_sub(start) >= AUDIO_GROUP,
 						_ => false,
@@ -494,23 +569,23 @@ impl<E: CatalogExt> Import<E> {
 					opens
 				}
 			};
+			let track = &mut tracks[index];
+			// Legacy frames carry no decode time, so the producer is told how far a B-frame
+			// presents after it decodes.
+			if let Ok(delay) = u64::try_from(i128::from(sample.pts) - i128::from(sample.dts))
+				&& delay > 0
+			{
+				track.media.reorder(Timestamp::new(delay, timescale)?.try_into()?);
+			}
 			track.media.write(Frame {
 				timestamp,
+				decode: None,
 				duration,
 				payload,
 				keyframe,
 			})?;
 		}
 		file.trim();
-		Ok(())
-	}
-
-	/// Close every track's group and open the next one at `start`.
-	pub fn seek(&mut self, start: u64) -> Result<()> {
-		self.input.check()?;
-		for track in self.file.tracks.iter_mut().flatten() {
-			track.media.seek(start)?;
-		}
 		Ok(())
 	}
 
@@ -522,7 +597,19 @@ impl<E: CatalogExt> Import<E> {
 	/// retried.
 	pub fn finish(mut self) -> Result<Finished<E>> {
 		self.finish_in_place()?;
-		Ok(Finished { import: Box::new(self) })
+		let tracks = self
+			.file
+			.tracks
+			.take()
+			.into_iter()
+			.flatten()
+			.map(|track| track.media)
+			.collect();
+		Ok(Finished {
+			_broadcast: self.broadcast.clone(),
+			_catalog: self.catalog.clone(),
+			tracks,
+		})
 	}
 
 	fn finish_in_place(&mut self) -> Result<()> {
@@ -676,7 +763,7 @@ impl File {
 	/// Drop the held media before the next sample to publish, which no later one takes, and the
 	/// keyframes no audio sample still to publish follows.
 	fn trim(&mut self) {
-		let Some(tracks) = &self.tracks else {
+		let Some(tracks) = &mut self.tracks else {
 			return;
 		};
 		let floor = next(tracks).map_or(u64::MAX, |index| tracks[index].samples[0].offset);
@@ -693,18 +780,26 @@ impl File {
 		}
 
 		// An audio sample follows the latest keyframe at or before it, so only the latest one at or
-		// before the earliest audio still to publish, and those after it, are still read. Audio
-		// that has neither listed nor published a sample yet arrives later, so it holds none back.
+		// before the earliest audio still to publish, and those after it, are still read. An audio
+		// track with nothing queued has nothing to follow them: its next sample arrives with a
+		// later fragment, if any does, so it holds none back.
+		let Some(video) = self.video else {
+			return;
+		};
 		let audio = tracks
 			.iter()
 			.filter(|track| matches!(track.media, Media::Audio(_)))
-			.filter_map(Output::earliest)
-			.reduce(crate::container::earlier);
+			.filter_map(|track| {
+				let first = track.samples.front()?;
+				first.timestamp(track.declared.timescale).ok()
+			})
+			.reduce(|a, b| if at_or_before(a, b) { a } else { b });
+		let keyframes = &mut tracks[video].keyframes;
 		let passed = match audio {
-			Some(audio) => self.keyframes.partition_point(|keyframe| *keyframe <= audio),
-			None => self.keyframes.len(),
+			Some(audio) => keyframes.partition_point(|keyframe| at_or_before(*keyframe, audio)),
+			None => keyframes.len(),
 		};
-		self.keyframes.drain(..passed.saturating_sub(1));
+		keyframes.drain(..passed.saturating_sub(1));
 	}
 }
 
@@ -728,7 +823,9 @@ fn next(tracks: &[Output]) -> Option<usize> {
 /// An MP4 import that [finished](Import::finish): every track has ended, and they can still be
 /// read or aborted, but it takes no more input.
 ///
-/// Dropping it retires the tracks and their catalog renditions, as dropping the [`Import`] does.
+/// It holds the ended tracks and the broadcast and catalog handles that keep them reachable,
+/// none of the parser's state. Dropping it retires the tracks and their catalog renditions, as
+/// dropping the [`Import`] does.
 ///
 /// ```compile_fail,E0599
 /// # fn cannot_decode(mut import: moq_mux::container::mp4::Finished) {
@@ -737,14 +834,19 @@ fn next(tracks: &[Output]) -> Option<usize> {
 /// ```
 #[must_use = "dropping it retires the tracks and their catalog renditions"]
 pub struct Finished<E: CatalogExt = ()> {
-	import: Box<Import<E>>,
+	/// Held so the finished tracks stay reachable.
+	_broadcast: moq_net::broadcast::Producer,
+	_catalog: crate::catalog::Producer<E>,
+	tracks: Vec<Media>,
 }
 
 impl<E: CatalogExt> Finished<E> {
 	/// Abort every track with `err`; see [`Import::abort`]. Readers still draining a track get its
 	/// clean end instead once every group below its end finished.
 	pub fn abort(self, err: moq_net::Error) {
-		self.import.abort(err);
+		for track in self.tracks {
+			track.abort(err.clone());
+		}
 	}
 }
 
@@ -791,13 +893,13 @@ mod tests {
 			.video
 			.renditions
 			.iter()
-			.map(|(name, config)| (name, crate::catalog::hang::Container::try_from(config).unwrap()))
+			.map(|(name, config)| (name, crate::catalog::hang::Wire::try_from(config).unwrap()))
 			.chain(
 				snapshot
 					.audio
 					.renditions
 					.iter()
-					.map(|(name, config)| (name, crate::catalog::hang::Container::try_from(config).unwrap())),
+					.map(|(name, config)| (name, crate::catalog::hang::Wire::try_from(config).unwrap())),
 			);
 		let mut out = Vec::new();
 		for (name, container) in renditions {
@@ -870,7 +972,7 @@ mod tests {
 	/// A file streamed in writes of any size publishes every sample the reader indexes, with the
 	/// same bytes and times, whether its `moov` comes first or last. Video groups open at its
 	/// keyframes, and audio groups follow them.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_streamed_file_publishes_what_the_reader_indexes() {
 		for data in [
 			&include_bytes!("test_data/faststart.mp4")[..],
@@ -900,7 +1002,7 @@ mod tests {
 	}
 
 	/// With the `moov` last, nothing publishes until it arrives.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_moov_last_file_holds_its_media_until_the_moov() {
 		let data = include_bytes!("test_data/bframes.mp4");
 		let moov = data.windows(4).position(|window| window == b"moov").unwrap() - 4;
@@ -919,7 +1021,7 @@ mod tests {
 	}
 
 	/// With the `moov` first, the import holds no more than the sample still arriving.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_faststart_file_holds_only_the_arriving_sample() {
 		let data = include_bytes!("test_data/faststart.mp4");
 		let largest = super::super::Reader::new(Cursor::new(&data[..]))
@@ -956,7 +1058,7 @@ mod tests {
 	}
 
 	/// A fragmented file publishes what the fMP4 import does.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_fragmented_file_publishes_what_the_fmp4_import_does() {
 		// The fixture ends on a moof without its mdat, so keep its first four whole fragments.
 		let data = &include_bytes!("../fmp4/test_data/bbb.mp4")[..2035];
@@ -1030,7 +1132,7 @@ mod tests {
 	}
 
 	/// An audio group in a file without video spans a second.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn an_audio_only_file_groups_by_the_second() {
 		let mut data = mdat(25);
 		moov(stbl(25), Vec::new()).encode(&mut data).unwrap();
@@ -1041,7 +1143,7 @@ mod tests {
 	/// The hybrid fixture, `faststart.mp4` copied with `-movflags frag_keyframe`, lists its first
 	/// keyframe interval in its `moov` and the rest in fragments, and publishes all of it, as the
 	/// regular file does.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_fragmented_file_with_samples_in_its_moov_publishes_them_all() {
 		let regular = streamed(include_bytes!("test_data/faststart.mp4"), 100).await;
 		let hybrid = streamed(include_bytes!("test_data/hybrid.mp4"), 100).await;
@@ -1056,7 +1158,7 @@ mod tests {
 	}
 
 	/// Audio stored after all the video still groups at the video's keyframes.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn audio_stored_after_the_video_follows_its_keyframes() {
 		use super::super::index::tests::video;
 
@@ -1189,7 +1291,7 @@ mod tests {
 	/// A fragmented file whose `moov` lists no samples skips a track in a codec moq-mux doesn't
 	/// carry, as the reader does, rather than refusing the file. Its fragments take their data
 	/// offsets from the file's start.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_fragmented_file_skips_an_unsupported_track() {
 		let mut ac3 = opus(2);
 		ac3.mdia.minf.stbl.stsd.codecs = vec![
@@ -1223,7 +1325,7 @@ mod tests {
 
 	/// On a long fragmented stream, the import keeps only the keyframes audio still follows,
 	/// and the audio groups still open at each of them.
-	#[tokio::test]
+	#[tokio::test(start_paused = true)]
 	async fn a_long_stream_keeps_only_the_keyframes_audio_follows() {
 		use super::super::index::tests::video;
 
@@ -1231,16 +1333,183 @@ mod tests {
 		let data = fragmented(vec![video, opus(2)], 50);
 		let (mut import, catalog, consumer) = import();
 		import.decode(&data).unwrap();
-		assert!(
-			import.file.keyframes.len() <= 1,
-			"{} keyframes",
-			import.file.keyframes.len()
-		);
+		assert!(keyframes(&import) <= 1, "{} keyframes", keyframes(&import));
 		let _finished = import.finish().unwrap();
 		let mut tracks = from_zero(published(&consumer, &catalog).await);
 		let keyframes = groups(&mut tracks[0]);
 		assert_eq!(keyframes.len(), 50);
 		assert_eq!(groups(&mut tracks[1]), keyframes);
+	}
+
+	/// How many keyframes the import keeps for audio groups to follow.
+	fn keyframes(import: &Import) -> usize {
+		let file = &import.file;
+		file.tracks.as_ref().unwrap()[file.video.unwrap()].keyframes.len()
+	}
+
+	/// A live fragmented stream whose audio stops keeps no more keyframes than one that has
+	/// none: an audio track with nothing queued holds none back.
+	#[tokio::test(start_paused = true)]
+	async fn audio_that_stops_holds_no_keyframes_back() {
+		use super::super::index::tests::video;
+
+		let video = video(moov(stbl(0), Vec::new())).trak.remove(0);
+		let mut data = empty_moov(vec![video, opus(2)]);
+		for index in 0..50 {
+			// Audio for the first five fragments, then video alone.
+			let tracks: &[u32] = if index < 5 { &[1, 2] } else { &[1] };
+			data.extend(fragment(data.len() as u64, tracks, index * 100));
+		}
+		let (mut import, _catalog, _consumer) = import();
+		import.decode(&data).unwrap();
+		assert!(keyframes(&import) <= 1, "{} keyframes", keyframes(&import));
+	}
+
+	/// A constant-size table costs the `moov` nothing per sample, so a long constant-bitrate
+	/// audio file declares far more samples than its `moov` has bytes. It streams as the reader
+	/// indexes it.
+	#[tokio::test(start_paused = true)]
+	async fn constant_size_samples_stream_past_the_moov_size() {
+		// Short enough that the track's cache keeps all of it.
+		let count = 6_000;
+		let mut tables = stbl(count);
+		tables.stts.entries[0].sample_delta = 4;
+		tables.stsz.samples = mp4_atom::StszSamples::Identical { count, size: 1 };
+		let mut data = Vec::new();
+		moov(tables.clone(), Vec::new()).encode(&mut data).unwrap();
+		assert!(u64::from(count) > data.len() as u64 + fmp4::FRAGMENT_SAMPLE_BASE);
+		tables.stco = Some(mp4_atom::Stco {
+			entries: vec![data.len() as u32 + 8],
+		});
+		data.clear();
+		moov(tables, Vec::new()).encode(&mut data).unwrap();
+		data.extend(super::super::index::tests::mp4_box(b"mdat", &vec![1; count as usize]));
+
+		let expected = from_zero(indexed(&data));
+		assert_eq!(expected[0].len(), count as usize);
+		let mut tracks = streamed(&data, 4096).await;
+		let mut expected = expected;
+		groups(&mut expected[0]);
+		groups(&mut tracks[0]);
+		assert_eq!(tracks, expected);
+	}
+
+	/// A `moov` declaring billions of one-byte samples and holding none allocates no index for
+	/// them: the import walks its tables only as the media arrives.
+	#[test]
+	fn a_huge_constant_size_table_allocates_nothing_for_its_samples() {
+		let mut tables = stbl(u32::MAX);
+		tables.stsz.samples = mp4_atom::StszSamples::Identical {
+			count: u32::MAX,
+			size: 1,
+		};
+		let mut file = Vec::new();
+		moov(tables.clone(), Vec::new()).encode(&mut file).unwrap();
+		tables.stco = Some(mp4_atom::Stco {
+			entries: vec![file.len() as u32 + 8],
+		});
+		file.clear();
+		moov(tables, Vec::new()).encode(&mut file).unwrap();
+		file.extend_from_slice(&[0, 0, 0, 0, b'm', b'd', b'a', b't', 1, 2, 3]);
+		let input = [&[0][..], &file].concat();
+		assert!(!crate::fuzz::run(crate::fuzz::mp4, &input), "the samples never arrive");
+	}
+
+	/// A faststart file that pauses after its `moov` anchors the clock when its first sample is
+	/// ready, so the first frame isn't stale by the length of the pause.
+	#[tokio::test(start_paused = true)]
+	async fn a_pause_after_the_moov_does_not_age_the_first_frame() {
+		let data = include_bytes!("test_data/faststart.mp4");
+		let media = data.windows(4).position(|window| window == b"mdat").unwrap() + 4;
+		let (mut import, catalog, consumer) = import();
+		import.decode(&data[..media]).unwrap();
+		tokio::time::advance(std::time::Duration::from_secs(10)).await;
+		import.decode(&data[media..]).unwrap();
+		let now = catalog.clock().now().as_micros().unwrap();
+		let _finished = import.finish().unwrap();
+		let first = published(&consumer, &catalog)
+			.await
+			.iter()
+			.flatten()
+			.map(|frame| frame.0)
+			.min()
+			.unwrap();
+		assert!(
+			now < first + 1_000_000,
+			"the first frame at {first} µs is stale at {now} µs"
+		);
+	}
+
+	/// The finished import keeps only its ended tracks, none of the parser's state, such as
+	/// the sample tables it walked.
+	#[tokio::test(start_paused = true)]
+	async fn the_finished_import_holds_only_its_tracks() {
+		// The bytes still allocated once a file with a size table of `count` entries, all but
+		// the first sample empty, finished importing.
+		let live = |count: u32| {
+			let mut sizes = vec![0; count as usize];
+			sizes[0] = SIZE;
+			let mut tables = stbl(count);
+			tables.stsz.samples = mp4_atom::StszSamples::Different { sizes };
+			let mut data = mdat(1);
+			moov(tables, Vec::new()).encode(&mut data).unwrap();
+
+			let (mut import, _catalog, _consumer) = import();
+			let (finished, usage) = crate::fuzz::measure(|| {
+				import.decode(&data).unwrap();
+				import.finish().unwrap()
+			});
+			drop(finished);
+			usage.allocated.saturating_sub(usage.freed)
+		};
+		// The walked table alone holds four bytes an entry.
+		let (small, large) = (live(1), live(20_000));
+		assert!(
+			large < small + 20_000,
+			"{large} bytes held, against {small} for one sample"
+		);
+	}
+
+	/// An audio frame starting on the same instant as a video keyframe opens its group, though
+	/// the two count different timescales.
+	#[tokio::test(start_paused = true)]
+	async fn audio_on_a_keyframe_instant_opens_its_group() {
+		use super::super::index::tests::video;
+
+		// Ten 100 ms video samples at 90 kHz with keyframes at 0 and 500 ms, then fifty 20 ms
+		// audio samples at 48 kHz.
+		let mut tables = stbl(10);
+		tables.stts.entries[0].sample_delta = 9000;
+		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
+		let mut file = video(moov(tables, Vec::new()));
+		file.trak[0].mdia.mdhd.timescale = 90_000;
+		let mut audio = moov(stbl(50), Vec::new()).trak.remove(0);
+		audio.tkhd.track_id = 2;
+		audio.mdia.mdhd.timescale = 48_000;
+		audio.mdia.minf.stbl.stts.entries[0].sample_delta = 960;
+		audio.mdia.minf.stbl.stco = Some(mp4_atom::Stco {
+			entries: vec![8 + 10 * SIZE],
+		});
+		file.trak.push(audio);
+		let mut data = mdat(60);
+		file.encode(&mut data).unwrap();
+
+		let mut tracks = streamed(&data, data.len()).await;
+		assert_eq!(groups(&mut tracks[0]), [0, 500_000]);
+		assert_eq!(groups(&mut tracks[1]), [0, 500_000]);
+	}
+
+	/// B-frames decoding after a picture past the edit's end that present before it are
+	/// published, with the pictures they decode against, as the reader indexes them.
+	#[tokio::test(start_paused = true)]
+	async fn b_frames_before_the_edit_end_are_published() {
+		let data = super::super::index::tests::b_frames_cut_by_an_edit();
+		let mut expected = from_zero(indexed(&data));
+		let mut tracks = streamed(&data, 7).await;
+		assert_eq!(expected[0].len(), 4);
+		groups(&mut expected[0]);
+		groups(&mut tracks[0]);
+		assert_eq!(tracks, expected);
 	}
 
 	/// A `moof` arriving before the media of the one before it is refused, so fragments pointing

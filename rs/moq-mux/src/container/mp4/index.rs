@@ -1,5 +1,6 @@
 //! The sample index of an MP4 file: where each sample lies, and when it decodes and presents.
 
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 
@@ -67,9 +68,10 @@ pub enum Config {
 ///
 /// Times count the track's [`timescale`](Track::timescale), after its edit list: the edit's
 /// start presents at zero, or later by the edit's leading empty time. The first sample is a
-/// keyframe at or after the edit's start, and the samples stop before the first one, in decode
-/// order, presenting at or after the edit's end. A sample of a leading picture that presents
-/// before the edit's start is left out. An Opus track keeps the samples its OpusHead pre-skip
+/// keyframe at or after the edit's start, and the last is the last one in decode order that
+/// presents before the edit's end. The pictures decoding before it that present at or after the
+/// end are kept, since it may reference them, so a B-frame before the end still decodes. A sample
+/// of a leading picture that presents before the edit's start is left out. An Opus track keeps the samples its OpusHead pre-skip
 /// covers, which a decoder given the catalog entry's description trims, as the fMP4 import
 /// publishes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,8 +138,8 @@ impl<R: Read + Seek> Reader<R> {
 		}
 		let moov = moov.ok_or(Error::NoMoov)?;
 
-		let mut budget = Budget(len);
-		let (mut declared, skipped) = declare(&moov, &mut budget, Some(&layout))?;
+		let mut allowance = Allowance(len);
+		let (mut declared, skipped) = declare(&moov, &mut allowance, Some(&layout))?;
 		let trex = mp4_atom::Moov {
 			mvex: moov.mvex.clone(),
 			..Default::default()
@@ -152,10 +154,13 @@ impl<R: Read + Seek> Reader<R> {
 				.into());
 			}
 			let moof = decode_moof(&read_range(&mut reader, range.clone())?)?;
-			fragment(&moof, range.start, &trex, Some(&layout), &mut budget, &mut declared)?;
+			fragment(&moof, range.start, &trex, Some(&layout), &mut allowance, &mut declared)?;
 		}
 
-		let tracks = declared.into_iter().map(Declared::present).collect::<Result<_>>()?;
+		let tracks = declared
+			.into_iter()
+			.map(|track| track.present(&layout))
+			.collect::<Result<_>>()?;
 		Ok(Self {
 			reader,
 			len,
@@ -374,12 +379,20 @@ fn children(mut body: &[u8], descend: bool) -> Result<Vec<u8>> {
 	Ok(kept)
 }
 
-/// The samples a file may still declare, one per byte of the file, so a table of billions of
-/// empty samples is refused before it is walked.
-pub(super) struct Budget(pub u64);
+/// The samples a file may still declare, so a table of billions of samples is refused before it
+/// is walked.
+///
+/// A [`Reader`] allows one sample per byte of the file, which bounds its index. A streamed
+/// [`Import`](super::Import) allows one per byte of the `moov` past a small base. It charges the
+/// samples a size table lists, which cost the `moov` four bytes each, but of a table giving every
+/// sample one size only the empty ones, and then each sample the edit list drops. It walks the
+/// tables as it publishes, holding no index, and publishes any other sample only once its bytes
+/// arrived, so the input bounds those.
+#[derive(Default)]
+pub(super) struct Allowance(pub u64);
 
-impl Budget {
-	fn take(&mut self, count: u64) -> Result<()> {
+impl Allowance {
+	pub(super) fn take(&mut self, count: u64) -> Result<()> {
 		self.0 = self.0.checked_sub(count).ok_or(Error::TooManyFileSamples(count))?;
 		Ok(())
 	}
@@ -396,7 +409,7 @@ pub(super) struct Raw {
 	pub keyframe: bool,
 }
 
-/// One audio or video track a `moov` declares, with the samples its tables list.
+/// One audio or video track a `moov` declares, with the samples its tables and fragments list.
 pub(super) struct Declared {
 	pub id: u32,
 	pub config: Config,
@@ -407,8 +420,10 @@ pub(super) struct Declared {
 	description: u32,
 	/// Whether the track is audio, whose samples all decode alone whatever their flags say.
 	audio: bool,
-	/// The samples listed and not yet taken, in decode order.
-	pub samples: Vec<Raw>,
+	/// The samples its sample tables list, walked as they are taken.
+	table: Table,
+	/// The samples its fragments list and not yet taken, in decode order.
+	samples: VecDeque<Raw>,
 	/// Where the last sample listed ends on the decode timeline, which a fragment without a
 	/// `tfdt` continues from.
 	next_dts: i64,
@@ -468,8 +483,9 @@ fn describe(trak: &mp4_atom::Trak, video: bool) -> Result<Config> {
 	})
 }
 
-/// The audio and video tracks `moov` declares, with their samples checked against the file's
-/// `layout` when it is known, and the tracks it skips.
+/// The audio and video tracks `moov` declares, with their sample tables checked against the
+/// file's `layout` when it is known, and the tracks it skips. Without a layout, as an import
+/// streams the file, the tables are charged to `allowance` as [`Allowance`] describes.
 ///
 /// A track that is neither audio nor video, in a codec moq-mux doesn't carry, whose sample entry
 /// the catalog can't describe, whose media lies in another file, or without a timescale is
@@ -477,7 +493,7 @@ fn describe(trak: &mp4_atom::Trak, video: bool) -> Result<Config> {
 /// fails it.
 pub(super) fn declare(
 	moov: &mp4_atom::Moov,
-	budget: &mut Budget,
+	allowance: &mut Allowance,
 	layout: Option<&Layout>,
 ) -> Result<(Vec<Declared>, Vec<Skipped>)> {
 	let mut tracks = Vec::new();
@@ -510,7 +526,7 @@ pub(super) fn declare(
 			}
 		};
 		let audio = matches!(config, Config::Audio(_));
-		let (samples, next_dts) = sample_table(&trak.mdia.minf.stbl, budget, layout, audio)?;
+		let table = Table::new(&trak.mdia.minf.stbl, allowance, layout.is_none(), audio)?;
 		tracks.push(Declared {
 			id,
 			config,
@@ -524,8 +540,9 @@ pub(super) fn declare(
 				.find(|trex| trex.track_id == id)
 				.map_or(1, |trex| trex.default_sample_description_index),
 			audio,
-			samples,
-			next_dts,
+			next_dts: table.end,
+			table,
+			samples: VecDeque::new(),
 		});
 	}
 	Ok((tracks, skipped))
@@ -539,7 +556,7 @@ pub(super) fn fragment<'a>(
 	start: u64,
 	trex: &mp4_atom::Moov,
 	layout: Option<&Layout>,
-	budget: &mut Budget,
+	allowance: &mut Allowance,
 	tracks: impl IntoIterator<Item = &'a mut Declared>,
 ) -> Result<()> {
 	let mut tracks: Vec<&mut Declared> = tracks.into_iter().collect();
@@ -552,7 +569,7 @@ pub(super) fn fragment<'a>(
 			None => data_end,
 		};
 		data_end = match tracks.iter_mut().find(|track| track.id == traf.tfhd.track_id) {
-			Some(track) => track.fragment(traf, base, layout, budget)?,
+			Some(track) => track.fragment(traf, base, layout, allowance)?,
 			// A skipped track's data still moves the next fragment's base.
 			None => {
 				let defaults = sample::Defaults::from_moov(trex, traf.tfhd.track_id);
@@ -600,104 +617,206 @@ fn sample_end(offset: u64, size: u32, layout: Option<&Layout>) -> Result<u64> {
 	}
 }
 
-/// How many samples each of `chunks` chunks holds, by the sample-to-chunk `entries`.
-fn per_chunk(entries: &[mp4_atom::StscEntry], chunks: usize) -> impl Iterator<Item = u32> + '_ {
-	let mut entry = 0;
-	(0..chunks).map(move |chunk| {
-		// Each entry runs until the next one's first chunk, counting from one.
-		let number = chunk as u64 + 1;
-		while entries
-			.get(entry + 1)
-			.is_some_and(|next| u64::from(next.first_chunk) <= number)
-		{
-			entry += 1;
-		}
-		entries.get(entry).map_or(0, |entry| entry.samples_per_chunk)
-	})
+/// Whether a sample description `index` names the first one, the only one a track may have. An
+/// index of zero names none, and is taken as the first, as the fMP4 import does.
+fn first_description(index: u32) -> bool {
+	matches!(index, 0 | 1)
 }
 
-/// The samples a regular MP4 track's sample tables list, and where the last one ends on the decode
-/// timeline. Every sample of an `audio` track is a keyframe.
+/// How many samples the chunk at `chunk`, counting from zero, holds by the sample-to-chunk
+/// `entries`, advancing `entry` to the entry covering it. Chunks are visited in order.
+fn samples_in_chunk(entries: &[mp4_atom::StscEntry], entry: &mut usize, chunk: usize) -> u32 {
+	// Each entry runs until the next one's first chunk, counting from one.
+	let number = chunk as u64 + 1;
+	while entries
+		.get(*entry + 1)
+		.is_some_and(|next| u64::from(next.first_chunk) <= number)
+	{
+		*entry += 1;
+	}
+	entries.get(*entry).map_or(0, |entry| entry.samples_per_chunk)
+}
+
+/// The next value a run-length table of `(count, value)` entries lists at `at`, the entry and how
+/// many of its samples went by, or `None` past its end.
+fn run_length<T, V>(entries: &[T], at: &mut (usize, u32), entry: impl Fn(&T) -> (u32, V)) -> Option<V> {
+	loop {
+		let (count, value) = entry(entries.get(at.0)?);
+		if at.1 < count {
+			at.1 += 1;
+			return Some(value);
+		}
+		*at = (at.0 + 1, 0);
+	}
+}
+
+/// A regular MP4 track's sample tables, walked one sample at a time in decode order.
 ///
-/// The chunks must hold exactly the samples the sizes list, and every chunk the track's one sample
-/// description, so the index is reserved only for samples the tables agree on.
-fn sample_table(
-	stbl: &mp4_atom::Stbl,
-	budget: &mut Budget,
-	layout: Option<&Layout>,
+/// The chunks must hold exactly the samples the sizes list, and every chunk the track's one
+/// sample description, so a walk only meets samples the tables agree on.
+pub(super) struct Table {
+	sizes: mp4_atom::StszSamples,
+	/// Each chunk's file offset.
+	chunks: Vec<u64>,
+	stsc: Vec<mp4_atom::StscEntry>,
+	stts: Vec<mp4_atom::SttsEntry>,
+	ctts: Vec<mp4_atom::CttsEntry>,
+	sync: Option<Vec<u32>>,
+	/// Whether every sample is a keyframe, as every audio sample is.
 	audio: bool,
-) -> Result<(Vec<Raw>, i64)> {
-	let sizes = &stbl.stsz.samples;
-	let count = match sizes {
-		mp4_atom::StszSamples::Identical { count, .. } => u64::from(*count),
-		mp4_atom::StszSamples::Different { sizes } => sizes.len() as u64,
-	};
-	budget.take(count)?;
-	if count == 0 {
-		return Ok((Vec::new(), 0));
-	}
-	let size = |index: usize| match sizes {
-		mp4_atom::StszSamples::Identical { size, .. } => *size,
-		mp4_atom::StszSamples::Different { sizes } => sizes[index],
-	};
-	let (chunks, chunk): (usize, Box<dyn Fn(usize) -> u64>) = match (&stbl.stco, &stbl.co64) {
-		(Some(stco), _) => (stco.entries.len(), Box::new(|index| u64::from(stco.entries[index]))),
-		(None, Some(co64)) => (co64.entries.len(), Box::new(|index| co64.entries[index])),
-		(None, None) => return Err(Error::InvalidSampleTable("samples without chunk offsets").into()),
-	};
-	let entries = &stbl.stsc.entries;
-	if entries.iter().any(|entry| entry.sample_description_index != 1) {
-		return Err(Error::InvalidSampleTable("a chunk names a sample description other than the first").into());
-	}
-	let mapped: u64 = per_chunk(entries, chunks).map(u64::from).sum();
-	if mapped != count {
-		return Err(Error::InvalidSampleTable(match mapped < count {
-			true => "the chunks hold fewer samples than the sizes list",
-			false => "the chunks hold more samples than the sizes list",
+	/// How many samples the tables list, and the index of the next one.
+	count: u32,
+	index: u32,
+	/// The index of the next chunk, the `stsc` entry covering the last one, the samples left in
+	/// it, and where the next of them starts.
+	chunk: usize,
+	entry: usize,
+	left: u32,
+	offset: u64,
+	/// The next sample's `stts` and `ctts` entries, each with how many of its samples went by.
+	stts_at: (usize, u32),
+	ctts_at: (usize, u32),
+	/// When the next sample decodes.
+	dts: i64,
+	/// Where the last sample ends on the decode timeline.
+	end: i64,
+}
+
+impl Table {
+	/// The tables of `stbl`, charged to `allowance`, every sample a keyframe for an `audio` track.
+	/// When `streamed`, only the samples a size table lists, or that are empty, are charged.
+	fn new(stbl: &mp4_atom::Stbl, allowance: &mut Allowance, streamed: bool, audio: bool) -> Result<Self> {
+		let count = match &stbl.stsz.samples {
+			mp4_atom::StszSamples::Identical { count, .. } => *count,
+			mp4_atom::StszSamples::Different { sizes } => {
+				u32::try_from(sizes.len()).map_err(|_| Error::TooManyFileSamples(sizes.len() as u64))?
+			}
+		};
+		let charged = match &stbl.stsz.samples {
+			mp4_atom::StszSamples::Identical { size, .. } if streamed && *size > 0 => 0,
+			_ => count,
+		};
+		allowance.take(u64::from(charged))?;
+		let chunks: Vec<u64> = match (&stbl.stco, &stbl.co64) {
+			_ if count == 0 => Vec::new(),
+			(Some(stco), _) => stco.entries.iter().copied().map(u64::from).collect(),
+			(None, Some(co64)) => co64.entries.clone(),
+			(None, None) => return Err(Error::InvalidSampleTable("samples without chunk offsets").into()),
+		};
+		let stsc = &stbl.stsc.entries;
+		if count > 0 {
+			if stsc
+				.iter()
+				.any(|entry| !first_description(entry.sample_description_index))
+			{
+				return Err(
+					Error::InvalidSampleTable("a chunk names a sample description other than the first").into(),
+				);
+			}
+			let mut entry = 0;
+			let mapped: u64 = (0..chunks.len())
+				.map(|chunk| u64::from(samples_in_chunk(stsc, &mut entry, chunk)))
+				.sum();
+			if mapped != u64::from(count) {
+				return Err(Error::InvalidSampleTable(match mapped < u64::from(count) {
+					true => "the chunks hold fewer samples than the sizes list",
+					false => "the chunks hold more samples than the sizes list",
+				})
+				.into());
+			}
+		}
+
+		// The decode time past the last sample, from the durations of the samples listed.
+		let mut left = u64::from(count);
+		let mut end = 0i128;
+		for entry in &stbl.stts.entries {
+			let samples = left.min(u64::from(entry.sample_count));
+			end += i128::from(samples) * i128::from(entry.sample_delta);
+			left -= samples;
+		}
+		let end = i64::try_from(end).map_err(|_| Error::PtsOverflow)?;
+
+		Ok(Self {
+			sizes: stbl.stsz.samples.clone(),
+			chunks,
+			stsc: stsc.clone(),
+			stts: stbl.stts.entries.clone(),
+			ctts: stbl.ctts.iter().flat_map(|ctts| ctts.entries.iter().cloned()).collect(),
+			sync: stbl.stss.as_ref().map(|stss| stss.entries.clone()),
+			audio,
+			count,
+			index: 0,
+			chunk: 0,
+			entry: 0,
+			left: 0,
+			offset: 0,
+			stts_at: (0, 0),
+			ctts_at: (0, 0),
+			dts: 0,
+			end,
 		})
-		.into());
 	}
 
-	let mut durations = stbl
-		.stts
-		.entries
-		.iter()
-		.flat_map(|entry| std::iter::repeat_n(entry.sample_delta, entry.sample_count as usize));
-	// A version 0 `ctts` holds unsigned offsets and a version 1 one signed, which mp4-atom reads
-	// alike.
-	let mut offsets = stbl
-		.ctts
-		.iter()
-		.flat_map(|ctts| &ctts.entries)
-		.flat_map(|entry| std::iter::repeat_n(entry.sample_offset, entry.sample_count as usize));
-	let sync = stbl.stss.as_ref().map(|stss| &stss.entries);
-	let mut samples = Vec::new();
-	let count = usize::try_from(count).map_err(|_| Error::TooManyFileSamples(count))?;
-	samples
-		.try_reserve_exact(count)
-		.map_err(|_| Error::TooManyFileSamples(count as u64))?;
-	let mut dts = 0i64;
-	for (index, per_chunk) in per_chunk(entries, chunks).enumerate() {
-		let mut offset = chunk(index);
-		for _ in 0..per_chunk {
-			let index = samples.len();
-			let size = size(index);
-			let duration = durations.next().unwrap_or(0);
-			let pts = dts.checked_add(offsets.next().unwrap_or(0)).ok_or(Error::PtsOverflow)?;
-			samples.push(Raw {
-				offset,
-				size,
-				dts,
-				pts,
-				duration,
-				// Without an `stss`, every sample is a sync sample.
-				keyframe: audio || sync.is_none_or(|sync| sync.binary_search(&(index as u32 + 1)).is_ok()),
-			});
-			offset = sample_end(offset, size, layout)?;
-			dts = dts.checked_add(i64::from(duration)).ok_or(Error::PtsOverflow)?;
-		}
+	/// How many samples the tables list.
+	fn len(&self) -> usize {
+		self.count as usize
 	}
-	Ok((samples, dts))
+
+	/// The next sample in decode order, checked against the file's `layout` when it is known, or
+	/// `None` after the last.
+	fn next(&mut self, layout: Option<&Layout>) -> Result<Option<Raw>> {
+		if self.index == self.count {
+			return Ok(None);
+		}
+		while self.left == 0 {
+			// The chunks hold exactly the listed samples, so one with samples follows.
+			let offset = *self
+				.chunks
+				.get(self.chunk)
+				.ok_or(Error::InvalidSampleTable("a chunk past the last"))?;
+			self.left = samples_in_chunk(&self.stsc, &mut self.entry, self.chunk);
+			self.offset = offset;
+			self.chunk += 1;
+		}
+		let index = self.index;
+		let size = match &self.sizes {
+			mp4_atom::StszSamples::Identical { size, .. } => *size,
+			mp4_atom::StszSamples::Different { sizes } => sizes[index as usize],
+		};
+		let duration = run_length(&self.stts, &mut self.stts_at, |entry| {
+			(entry.sample_count, entry.sample_delta)
+		})
+		.unwrap_or(0);
+		// A version 0 `ctts` holds unsigned offsets and a version 1 one signed, which mp4-atom
+		// reads alike.
+		let offset = run_length(&self.ctts, &mut self.ctts_at, |entry| {
+			(entry.sample_count, entry.sample_offset)
+		})
+		.unwrap_or(0);
+		let raw = Raw {
+			offset: self.offset,
+			size,
+			dts: self.dts,
+			pts: self.dts.checked_add(offset).ok_or(Error::PtsOverflow)?,
+			duration,
+			// Without an `stss`, every sample is a sync sample.
+			keyframe: self.audio
+				|| self
+					.sync
+					.as_ref()
+					.is_none_or(|sync| sync.binary_search(&(index + 1)).is_ok()),
+		};
+		self.offset = sample_end(self.offset, size, layout)?;
+		self.dts = self.dts.checked_add(i64::from(duration)).ok_or(Error::PtsOverflow)?;
+		self.index += 1;
+		self.left -= 1;
+		Ok(Some(raw))
+	}
+
+	/// Skip the samples the walk hasn't reached.
+	fn clear(&mut self) {
+		self.index = self.count;
+	}
 }
 
 impl Declared {
@@ -710,19 +829,19 @@ impl Declared {
 		traf: &mp4_atom::Traf,
 		base: u64,
 		layout: Option<&Layout>,
-		budget: &mut Budget,
+		allowance: &mut Allowance,
 	) -> Result<u64> {
-		if traf.tfhd.sample_description_index.unwrap_or(self.description) != 1 {
+		if !first_description(traf.tfhd.sample_description_index.unwrap_or(self.description)) {
 			return Err(Error::InvalidSampleTable("a fragment names a sample description other than the first").into());
 		}
-		budget.take(sample::count(traf))?;
+		allowance.take(sample::count(traf))?;
 		let mut dts = match &traf.tfdt {
 			Some(tfdt) => i64::try_from(tfdt.base_media_decode_time).map_err(|_| Error::PtsOverflow)?,
 			None => self.next_dts,
 		};
 		let end = runs(traf, base, self.defaults, |offset, sample, cts| {
 			let duration = sample.duration.unwrap_or(0);
-			self.samples.push(Raw {
+			self.samples.push_back(Raw {
 				offset,
 				size: sample.size,
 				dts,
@@ -738,15 +857,32 @@ impl Declared {
 		Ok(end)
 	}
 
-	/// The track with its edit list applied to its samples.
-	fn present(self) -> Result<Track> {
+	/// The next sample listed in decode order, its sample tables' before its fragments', checked
+	/// against the file's `layout` when it is known.
+	pub(super) fn next(&mut self, layout: Option<&Layout>) -> Result<Option<Raw>> {
+		match self.table.next(layout)? {
+			Some(raw) => Ok(Some(raw)),
+			None => Ok(self.samples.pop_front()),
+		}
+	}
+
+	/// Drop every sample listed and not yet taken.
+	pub(super) fn clear(&mut self) {
+		self.table.clear();
+		self.samples = VecDeque::new();
+	}
+
+	/// The track with its edit list applied to its samples, checked against the file's `layout`.
+	fn present(mut self, layout: &Layout) -> Result<Track> {
 		let mut presenter = Presenter::new(self.edit);
-		let mut samples = Vec::with_capacity(self.samples.len());
-		for raw in self.samples {
-			match presenter.present(raw)? {
-				Presented::Sample(sample) => samples.push(sample),
-				Presented::Skipped => {}
-				Presented::Ended => break,
+		let mut samples = Vec::new();
+		let listed = self.table.len() + self.samples.len();
+		samples
+			.try_reserve_exact(listed)
+			.map_err(|_| Error::TooManyFileSamples(listed as u64))?;
+		while let Some(raw) = self.next(Some(layout))? {
+			if let Presented::Ended = presenter.present(raw, &mut samples)? {
+				break;
 			}
 		}
 		Ok(Track {
@@ -758,22 +894,33 @@ impl Declared {
 	}
 }
 
+/// The most pictures presenting past an edit's end held to see whether a picture decoding after
+/// them presents before it: the most an H.264 or H.265 decoder holds back to reorder.
+const MAX_REORDERED: usize = 16;
+
 /// Applies a track's edit list to its samples in decode order.
 pub(super) struct Presenter {
 	edit: Edit,
 	/// Whether a keyframe at or after the edit's start has opened the presentation.
 	started: bool,
-	/// Whether a sample at or after the edit's end has ended it.
+	/// Whether the presentation ended at the edit's end.
 	ended: bool,
+	/// The pictures since the last one presenting before the edit's end, which present at or after
+	/// it. A picture decoding after them may still present before the end and reference them.
+	held: Vec<Sample>,
 }
 
 /// What [`Presenter::present`] made of a sample.
 pub(super) enum Presented {
-	/// The sample presents.
-	Sample(Sample),
+	/// The sample presents, and was added with the pictures held before it.
+	Kept,
+	/// The sample presents at or after the edit's end, and is held until a picture decoding after
+	/// it presents before the end.
+	Held,
 	/// The sample precedes the edit's start, or the first keyframe at or after it.
 	Skipped,
-	/// The sample presents at or after the edit's end, which ends the track.
+	/// The presentation ended: no picture decoding after the held ones presents before the edit's
+	/// end, so they are dropped, and every later sample is too.
 	Ended,
 }
 
@@ -783,15 +930,18 @@ impl Presenter {
 			edit,
 			started: false,
 			ended: false,
+			held: Vec::new(),
 		}
 	}
 
-	/// Place `raw`, the next sample in decode order, on the presentation timeline.
-	pub fn present(&mut self, raw: Raw) -> Result<Presented> {
-		self.ended |= self
-			.edit
-			.end()
-			.is_some_and(|end| i128::from(raw.pts) >= i128::from(end));
+	/// Place `raw`, the next sample in decode order, on the presentation timeline, adding to `out`
+	/// the samples that present.
+	///
+	/// A picture presenting at or after the edit's end is held, and published with the next one
+	/// that presents before the end, which may reference it, so B-frames before the end are kept.
+	/// A keyframe past the end, or more held pictures than a decoder reorders, ends the
+	/// presentation.
+	pub fn present(&mut self, raw: Raw, out: &mut impl Extend<Sample>) -> Result<Presented> {
 		if self.ended {
 			return Ok(Presented::Ended);
 		}
@@ -803,20 +953,35 @@ impl Presenter {
 		let Some(pts) = presented else {
 			return Ok(Presented::Skipped);
 		};
-		// A decoder starts at a keyframe, so a sample before the first one has nothing to decode
-		// against.
-		self.started |= raw.keyframe;
-		if !self.started {
-			return Ok(Presented::Skipped);
-		}
-		Ok(Presented::Sample(Sample {
+		let sample = Sample {
 			offset: raw.offset,
 			size: raw.size,
 			pts,
 			dts: self.edit.decode(raw.dts)?,
 			duration: raw.duration,
 			keyframe: raw.keyframe,
-		}))
+		};
+		if self
+			.edit
+			.end()
+			.is_some_and(|end| i128::from(raw.pts) >= i128::from(end))
+		{
+			if !self.started || raw.keyframe || self.held.len() == MAX_REORDERED {
+				self.ended = true;
+				self.held = Vec::new();
+				return Ok(Presented::Ended);
+			}
+			self.held.push(sample);
+			return Ok(Presented::Held);
+		}
+		// A decoder starts at a keyframe, so a sample before the first one has nothing to decode
+		// against.
+		self.started |= raw.keyframe;
+		if !self.started {
+			return Ok(Presented::Skipped);
+		}
+		out.extend(self.held.drain(..).chain([sample]));
+		Ok(Presented::Kept)
 	}
 }
 
@@ -1041,6 +1206,34 @@ pub(super) mod tests {
 			}],
 		});
 		assert_eq!(pts(&index_plain(2, &moov(before, Vec::new())).unwrap()), [0]);
+	}
+
+	/// Six pictures 40 ms apart in decode order presenting at 0, 120, 40, 80, 240, and 160 ms, the
+	/// first and the last of them keyframes, with an edit ending at 100 ms. The picture at 120 ms
+	/// decodes before the B-frames at 40 and 80 ms, which reference it.
+	pub(crate) fn b_frames_cut_by_an_edit() -> Vec<u8> {
+		let mut tables = stbl(6);
+		tables.stts.entries[0].sample_delta = 40;
+		tables.stss = Some(mp4_atom::Stss { entries: vec![1, 6] });
+		tables.ctts = Some(mp4_atom::Ctts {
+			entries: [0, 80, -40, -40, 80, -40]
+				.map(|sample_offset| mp4_atom::CttsEntry {
+					sample_count: 1,
+					sample_offset,
+				})
+				.into(),
+		});
+		let mut data = mdat(6);
+		video(moov(tables, vec![edit(100, Some(0))])).encode(&mut data).unwrap();
+		data
+	}
+
+	/// The B-frames before an edit's end are kept with the picture past the end they decode
+	/// against, and the pictures past the end with none after them presenting before it are not.
+	#[test]
+	fn b_frames_before_the_edit_end_are_kept() {
+		let tracks = index(b_frames_cut_by_an_edit()).unwrap();
+		assert_eq!(pts(&tracks[0].samples), [0, 120, 40, 80]);
 	}
 
 	/// Chunk offsets in 64 bits place the samples as 32-bit ones do, and each chunk's samples
@@ -1483,21 +1676,26 @@ pub(super) mod tests {
 	}
 
 	/// A chunk or fragment naming a sample description the track doesn't have is refused. A
-	/// fragment's `tfhd` overrides its `trex`.
+	/// fragment's `tfhd` overrides its `trex`. An index of zero names none, and is taken as the
+	/// first, as the fMP4 import takes it.
 	#[test]
 	fn samples_must_name_the_first_description() {
 		let mut tables = stbl(3);
 		tables.stsc.entries[0].sample_description_index = 2;
 		assert!(matches!(
-			index_plain(3, &moov(tables, Vec::new())),
+			index_plain(3, &moov(tables.clone(), Vec::new())),
 			Err(crate::Error::Cmaf(Error::InvalidSampleTable(_)))
 		));
+		tables.stsc.entries[0].sample_description_index = 0;
+		assert_eq!(index_plain(3, &moov(tables, Vec::new())).unwrap().len(), 3);
 
 		for (trex, tfhd, ok) in [
 			(1, None, true),
+			(0, None, true),
 			(2, None, false),
 			(1, Some(2), false),
 			(2, Some(1), true),
+			(2, Some(0), true),
 		] {
 			let mut init = moov(stbl(0), Vec::new());
 			init.mvex = Some(mp4_atom::Mvex {

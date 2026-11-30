@@ -163,6 +163,8 @@ pub enum moq_container_format {
 	MOQ_CONTAINER_FORMAT_TS = 2,
 	/// Flash Video, as used by RTMP.
 	MOQ_CONTAINER_FORMAT_FLV = 3,
+	/// A regular MP4, its `moov` first or last, or a fragmented one, one frame per sample.
+	MOQ_CONTAINER_FORMAT_MP4 = 4,
 }
 
 /// Configuration for [moq_publish_audio].
@@ -404,6 +406,7 @@ fn container_format_from_u32(value: u32) -> Result<moq_mux::import::ContainerFor
 		v if v == moq_container_format::MOQ_CONTAINER_FORMAT_MKV as u32 => ContainerFormat::Mkv,
 		v if v == moq_container_format::MOQ_CONTAINER_FORMAT_TS as u32 => ContainerFormat::Ts,
 		v if v == moq_container_format::MOQ_CONTAINER_FORMAT_FLV as u32 => ContainerFormat::Flv,
+		v if v == moq_container_format::MOQ_CONTAINER_FORMAT_MP4 as u32 => ContainerFormat::Mp4,
 		_ => return Err(Error::InvalidCode),
 	})
 }
@@ -3368,7 +3371,7 @@ pub unsafe extern "C" fn moq_publish_container_write(container: u32, payload: *c
 /// track the container publishes.
 ///
 /// An fMP4 source carrying `styp` atoms declares its own segments, so this is
-/// only needed when it doesn't. Formats with no segment concept (MKV, TS, FLV)
+/// only needed when it doesn't. Formats with no segment concept (MP4, MKV, TS, FLV)
 /// ignore it.
 ///
 /// Returns zero on success, or a negative code on failure.

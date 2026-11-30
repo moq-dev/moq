@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `MOQ_CONTAINER_FORMAT_MP4` publishes a regular MP4, with its `moov` before or after its media, or a fragmented one, through `moq_publish_container`.
+
 ### Changed
 
 - [**breaking**] `moq_video_encoder_kind` is now `moq_video_encoder_backend` (`MOQ_VIDEO_ENCODER_BACKEND_*`), and `moq_video_encoder_output.kind` is now `backend`, matching the Rust API.

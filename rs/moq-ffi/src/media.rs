@@ -1413,7 +1413,7 @@ impl MoqMediaContainerProducer {
 	///
 	/// For a caller that knows its source's segmentation out of band. An fMP4 source carrying
 	/// `styp` atoms declares its own, so this is only needed when it doesn't, and formats with no
-	/// segment concept (MKV, TS, FLV) ignore it.
+	/// segment concept (MP4, MKV, TS, FLV) ignore it.
 	pub fn cut(&self) -> Result<(), MoqError> {
 		self.driver.check()?;
 		let result = (|| {
