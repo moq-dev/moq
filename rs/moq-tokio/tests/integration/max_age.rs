@@ -64,7 +64,6 @@ async fn relay(version: moq_net::Version, javascript: Option<bool>) -> anyhow::R
 				.with_publisher(&publisher)
 				.with_reconnect(false)
 				.connect(url.clone())
-				.established()
 				.await?,
 		);
 	}
@@ -99,7 +98,6 @@ async fn relay(version: moq_net::Version, javascript: Option<bool>) -> anyhow::R
 				.with_subscriber(subscriber)
 				.with_reconnect(false)
 				.connect(url)
-				.established()
 				.await?,
 		);
 		// The `Live` marker can come first while the publisher is still connecting.

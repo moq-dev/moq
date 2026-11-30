@@ -2,7 +2,7 @@
 
 ## Goal
 
-With two or more available paths, a moq-quic connection sends each packet
+With two or more available paths, a kuic connection sends each packet
 once, on the lowest-RTT path that has congestion window room, so its rate
 approaches the sum of the paths' capacities. Data lost on one path is
 retransmitted on whichever path the scheduler picks next, so a dying link

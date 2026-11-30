@@ -65,7 +65,7 @@ Bandwidth estimation is moq-lite only: moq-transport has no PROBE. On
 only while an owned `recv_bandwidth()` consumer or a `viewers()` viewer is held.
 The consumer reads the estimate, and a viewer reads its share of it; session
 statistics do not request PROBE. The viewers' ceilings, summed, are the PROBE target, sent only
-to a peer advertising `Increase`, which a native session over moq-quic with BBR3
+to a peer advertising `Increase`, which a native session over kuic with BBR3
 does and a browser session does not yet.
 
 [ietf](/draft/moq-ietf) goes the other way: it extends moq-lite-07 to carry this

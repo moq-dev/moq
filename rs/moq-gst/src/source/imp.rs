@@ -122,7 +122,7 @@ struct SessionController {
 	shutdown: watch::Sender<bool>,
 	join: tokio::task::JoinHandle<()>,
 	/// The reconnecting connection, held so [`stop`](Self::stop) can end it and wait for it to close.
-	connection: moq_tokio::Connection,
+	connection: moq_tokio::Connecting,
 	/// The client behind `connection`, closed by [`stop`](Self::stop) so the close reaches the
 	/// relay before `gst-launch` exits rather than leaving it to time the connection out.
 	client: moq_tokio::Client,
@@ -143,7 +143,7 @@ impl SessionController {
 	/// Run `session` as this element's session task, reporting its error on the bus.
 	fn spawn<F, Fut>(
 		client: moq_tokio::Client,
-		connection: moq_tokio::Connection,
+		connection: moq_tokio::Connecting,
 		element: glib::WeakRef<super::MoqSrc>,
 		session: F,
 	) -> Self
@@ -214,8 +214,9 @@ impl SessionController {
 			if !own && let Err(err) = join.await {
 				gst::warning!(CAT, "session task ended with error: {err:?}");
 			}
+			let monitor = connection.monitor();
 			connection.abort(moq_net::Error::Cancel);
-			let _ = connection.closed().await;
+			crate::connection::closed(&monitor).await;
 			client.close().await;
 		});
 	}
@@ -229,7 +230,7 @@ fn connect_config(settings: &ResolvedSettings) -> moq_tokio::connect::Config {
 /// Start the reconnecting dial and the origin its announcements land in.
 fn connect(
 	settings: &ResolvedSettings,
-) -> Result<(moq_tokio::Client, moq_tokio::Connection, moq_net::origin::Consumer)> {
+) -> Result<(moq_tokio::Client, moq_tokio::Connecting, moq_net::origin::Consumer)> {
 	let config = connect_config(settings);
 
 	// The origin and the connection loop are both spawned tasks.
@@ -840,16 +841,16 @@ impl Session {
 	/// fires.
 	async fn run(
 		&self,
-		connection: &moq_tokio::Connection,
+		connecting: &moq_tokio::Connecting,
 		origin: &moq_net::origin::Consumer,
 		path: &str,
 	) -> Result<()> {
 		// Stop closes the connection only after the session ends, so the dial races shutdown here.
 		let mut shutdown = self.shutdown.clone();
-		tokio::select! {
-			established = kio::wait(|waiter| connection.poll_established(waiter)) => established?,
+		let connection = tokio::select! {
+			established = kio::wait(|waiter| connecting.poll_established(waiter)) => established?,
 			_ = shutdown.changed() => return Ok(()),
-		}
+		};
 
 		// A temporary disconnect keeps the origin alive; only a terminal failure closes the loop.
 		let lost = async {
@@ -3857,35 +3858,31 @@ mod session_tests {
 		assert!(super::connect(&unreachable()).is_ok());
 	}
 
-	fn is_closed(connection: &moq_tokio::Connection) -> bool {
-		connection.poll_closed(&kio::Waiter::noop()).is_ready()
+	fn is_closed(monitor: &moq_tokio::connection::Monitor) -> bool {
+		matches!(monitor.state().phase, moq_tokio::connection::Phase::Closed { .. })
 	}
 
-	fn started(element: &super::super::MoqSrc) -> (SessionController, moq_tokio::Connection) {
+	fn started(element: &super::super::MoqSrc) -> (SessionController, moq_tokio::connection::Monitor) {
 		let session = SessionController::start(unreachable(), element.downgrade()).unwrap();
-		let connection = session.connection.clone();
-		(session, connection)
+		let monitor = session.connection.monitor();
+		(session, monitor)
 	}
 
 	/// A session following `room` on `origin` in place of a relay's, beside a dial for stop to end.
 	fn serve(
 		element: &super::super::MoqSrc,
 		origin: &moq_net::origin::Producer,
-	) -> (SessionController, moq_tokio::Connection) {
+	) -> (SessionController, moq_tokio::connection::Monitor) {
 		let (client, connection, _) = super::connect(&unreachable()).unwrap();
+		let monitor = connection.monitor();
 		let weak = element.downgrade();
 		let origin = origin.consume();
-		let session = SessionController::spawn(
-			client,
-			connection.clone(),
-			element.downgrade(),
-			move |shutdown| async move {
-				Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
-					.follow_path(&origin, "room", std::future::pending())
-					.await
-			},
-		);
-		(session, connection)
+		let session = SessionController::spawn(client, connection, element.downgrade(), move |shutdown| async move {
+			Session::new(weak, shutdown, DEFAULT_MAX_DELAY)
+				.follow_path(&origin, "room", std::future::pending())
+				.await
+		});
+		(session, monitor)
 	}
 
 	/// An origin on the element's runtime, standing in for a relay's.
@@ -4031,7 +4028,7 @@ mod session_tests {
 			.as_ref()
 			.unwrap()
 			.connection
-			.clone();
+			.monitor();
 		element.set_state(gst::State::Ready).expect("stop the source");
 		assert!(is_closed(&connection));
 	}
@@ -6175,6 +6172,7 @@ mod session_tests {
 				.with_reconnect(false)
 				.connect(relay.url.clone())
 		};
+		let session = super::RUNTIME.block_on(session.into_future()).unwrap();
 		let (pipeline, sink) = pipeline(&relay.url);
 		rendered(&sink, &mut old, 1);
 

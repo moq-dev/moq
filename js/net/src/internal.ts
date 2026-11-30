@@ -719,6 +719,13 @@ export interface ResumeSource {
 	 */
 	tryDrop(delivered: Delivered, passing?: bigint): (Recv & { kind: "drop" }) | undefined;
 	/**
+	 * The next skip any copy of the track declared, one the front served before too, that `report`
+	 * has yet to report, as it reports it.
+	 */
+	trySkip(
+		report: (start: bigint, end: bigint) => (Recv & { kind: "drop" }) | undefined,
+	): (Recv & { kind: "drop" }) | undefined;
+	/**
 	 * Whether the reader's bounded window has nothing left to deliver: every key of the whole window
 	 * the logical reader (`delivered`) lacks is accounted for, as {@link accounts} judges. A copy
 	 * that may still deliver keeps it open. Mirrors the Rust `Reader::exhausted`.

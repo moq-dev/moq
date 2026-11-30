@@ -7,6 +7,24 @@ use std::{hint::black_box, task::Poll};
 use bytes::Bytes;
 use moq_net::{Timestamp, broadcast, cache, track};
 
+/// Start a group holding `payload`, through whichever write API this revision's moq-net has.
+fn append(track: &track::Producer, at: Timestamp, payload: Bytes) -> moq_net::group::Producer {
+	#[cfg(feature = "write-split")]
+	{
+		let mut group = track.append_group(at).unwrap();
+		group.write_frame(at, payload).unwrap();
+		group
+	}
+	#[cfg(feature = "write-pair")]
+	{
+		track.append_group(at, payload).unwrap()
+	}
+	#[cfg(not(any(feature = "write-split", feature = "write-pair")))]
+	{
+		track.append_group(moq_net::frame::Frame::new(at, payload)).unwrap()
+	}
+}
+
 fn main() {
 	let mut args = std::env::args().skip(1).map(|a| a.parse::<usize>().unwrap());
 	let (subscribers, cycles) = (args.next().unwrap(), args.next().unwrap());
@@ -32,8 +50,7 @@ fn main() {
 	// Warm up past the first groups' one-time work, so both runs share it.
 	for start in 0..(16 + cycles) as u64 {
 		let at = Timestamp::from_millis(start).unwrap();
-		let mut group = track.append_group(at).unwrap();
-		group.write_frame(at, payload.clone()).unwrap();
+		let group = append(&track, at, payload.clone());
 		group.finish().unwrap();
 		for (s, w) in subs.iter_mut().zip(&waiters) {
 			match s.poll_recv_group(w) {

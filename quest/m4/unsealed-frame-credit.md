@@ -20,7 +20,7 @@ Possible direction, not decided: return a stream's credit as its bytes are
 read, instead of at the seal. The obstacle is that a segment's bytes are
 allocated against the origin's budget until it seals (`rs/moq-net/src/model`),
 and the lease is released per segment
-(`rs/moq-quic/src/connection/streams/lease.rs`), so crediting earlier means
+(`rs/kuic/src/connection/streams/lease.rs`), so crediting earlier means
 either the budget charges a segment as it fills or the transport holds
 credit for bytes the model already counts. It is a design change of its own,
 as [unbounded groups](/quest/m3/unbounded-groups/README.md) made the release

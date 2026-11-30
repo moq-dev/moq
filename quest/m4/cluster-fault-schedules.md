@@ -42,7 +42,7 @@ Agent's choices, for the implementer to revisit:
   moq-tokio `Server` whose `server::Config::sim` binds it on a
   `quic::driver::sim::Host`, peers dial through `cluster::Options::sim`, and
   clients through `client::Config::sim`, all on one `Network`.
-- No turmoil or madsim: `kio::clock::sim` and `moq_quic::sim` already give a
+- No turmoil or madsim: `kio::clock::sim` and `kuic::sim` already give a
   seeded scheduler and network with no shims.
 
 Public API: none. Wire: none.

@@ -23,7 +23,8 @@ so it only needs to stay green.
   so the pass now runs the datagram step, and the `replacement` case runs by
   default on both engines and every wire since
   [moq-dev/moq#9293](https://github.com/moq-dev/moq/pull/9293). Close this quest
-  once a scheduled Interop run on `main` passes green.
+  only after its child [relay-fill-below-start](/quest/m0/interop-green/relay-fill-below-start.md)
+  has landed and a scheduled Interop run on `main` passes green; until then `Relay fills` stays red.
 
 ## Plan
 
@@ -180,6 +181,41 @@ Three causes, plus one media flake:
   lanes on `ubuntu-latest` at `1b05509572` or in the scheduled runs of 11-27 and 11-28.
   [moq-dev/moq#9869](https://github.com/moq-dev/moq/pull/9869) made a failed window print where
   the fixture's audio held.
+
+Triaged 2026-11-30 (cut coordinator), scheduled run
+[46285860190](https://github.com/moq-dev/moq/actions/runs/46285860190) (`3be969a376`, the first after
+[moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848)): the matrix, media, and Video passed,
+and three steps failed, all because #9848 made a lite-05/06 copy serve live media alone and refuse
+every fetch and fill (`NOT_SUPPORTED`, code 48) while three harnesses still asked for them:
+
+- `Stream credit in browsers`: both lite-06 cells fetched every group the relay reset, and every
+  fetch was refused. The page no longer fetches on lite-05/06; the cell still checks the cap, the
+  priorities, and that some group stopped early.
+- `Released wire compatibility`: 14 of the 16 lite-05/06 `fetch` and `js-publish` cells have a
+  current relay or a current FETCHing reader, and failed. One planned break in
+  `test/interop/compat/planned-breaks.json` covers all 16, including the two
+  `relay=released publisher=current js-publish` cells that still pass: they fail once a release
+  refuses FETCH too, and with a break already covering them the release remeasurement keeps it
+  instead of aborting.
+- `Relay fills`: `relay_fill_javascript` ran lite-05 first and failed on its keys (`{4000}`, wanted
+  `{4}`). It tests fills, which only lite-07 serves, so it runs lite-07 alone, with the keys the
+  groups carry. That exposed [a lite-07 race in the JS copy](/quest/m0/interop-green/relay-fill-below-start.md)
+  that failed 7 of 12 local runs; the 2026-11-28 run's one-off failure was the same race.
+
+[moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954) (lite-05/06 keys by wire sequence)
+leaves these decisions as they are: it keeps FETCH refused on lite-05/06. No `finish * -> gst` cell
+failed ([the gst quest](/quest/m3/gst-finish-late-tail.md) has no new evidence), and
+[moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951) and
+[moq-dev/moq#9952](https://github.com/moq-dev/moq/pull/9952) own only the Nightly's failures, none of
+these steps. [moq-dev/moq#9552](https://github.com/moq-dev/moq/pull/9552) edits this file's
+replacement-audio history alone.
+
+Decided 2026-11-29 (maintainer), on the harness fix [moq-dev/moq#9953](https://github.com/moq-dev/moq/pull/9953):
+
+- ✅ the `0.22.0` cut waits for #9953, the [relay-fill-below-start](/quest/m0/interop-green/relay-fill-below-start.md) child, and a green scheduled Interop run (rejected: cut with `Relay fills` red).
+- ✅ #9953 lands now as partial progress (Stream credit and Released wire compat); this epic stays open until the child lands.
+- ✅ keep #9953's follow-ups, `relay-fill-below-start` [M] and [fold-stale-property](/quest/m0/test-flakes-5/fold-stale-property.md) [S].
+- ✅ one planned break covers all 16 lite-05/06 `fetch` and `js-publish` cells, so `just test wire-compat --remeasure` at the `0.22.0` cut keeps it instead of aborting on the two cells that pass today (rejected: keep breaks over only the 14 failing cells and let the remeasurement fail loudly).
 
 Decided 2026-11-12 (maintainer), since green scheduled Interop is this epic's goal and stale pins caused four of the last six red runs:
 

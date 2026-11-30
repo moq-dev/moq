@@ -9,6 +9,13 @@ private func nextRoute(_ announced: AnnounceConsumer) async throws -> AnnounceEv
     return try XCTUnwrap(next, "announce stream ended")
 }
 
+/// Accept the server's next session. Run it alongside a client's `connect`, which returns only
+/// once the session is accepted.
+private func acceptNext(_ server: Server) async throws -> (request: Request, session: Session)? {
+    guard let request = try await server.accept() else { return nil }
+    return (request, try await request.accept())
+}
+
 /// A timestamp in microseconds.
 private func micros(_ value: UInt64) -> Timestamp {
     Timestamp(value: value, scale: 1_000_000)
@@ -141,19 +148,30 @@ final class SmokeTests: XCTestCase {
         }
     }
 
-    /// A viewer on a session that has not connected reads no estimate.
-    func testViewerHoldsWithoutAnEstimate() async throws {
+    /// Viewers are wired through the session; the moq-ffi tests cover how the estimate divides.
+    func testViewersWatchUpdateAndTarget() async throws {
+        let server = try Server(bind: "127.0.0.1:0", tls: ServerTls(generate: ["localhost"]))
+        defer { server.cancel() }
+        let addr = try await server.listen()
+        async let acceptance = acceptNext(server)
+
         let client = try Client(bind: "127.0.0.1:0", tls: ClientTls(insecure: true), once: true)
         defer { client.cancel() }
-        let session = try await client.connect(to: "https://127.0.0.1:1")
-        defer { session.cancel(code: 0) }
+        let session = try await client.connect(to: "https://\(addr)")
+        guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
+        defer {
+            accepted.session.cancel(code: 0)
+            session.cancel(code: 0)
+        }
 
         let viewers = session.viewers()
         let viewer = try viewers.watch(maxBps: 1_000_000)
-        try viewer.update(maxBps: 2_000_000)
+        // Whether QUIC has a receive estimate yet varies, but a slice never exceeds its ceiling.
+        XCTAssertLessThanOrEqual(viewer.rate() ?? 0, 1_000_000)
+        try viewer.update(maxBps: 500_000)
+        XCTAssertLessThanOrEqual(viewer.rate() ?? 0, 500_000)
         try viewers.setTarget(targetBps: 0)
         try viewers.setTarget(targetBps: nil)
-        XCTAssertNil(viewer.rate())
         // Past what a PROBE target carries: refused.
         XCTAssertThrowsError(try viewers.watch(maxBps: 1 << 53)) { error in
             guard case MoqError.OutOfRange = error else {
@@ -233,17 +251,17 @@ final class SmokeTests: XCTestCase {
         let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
         let addr = try await server.listen()
-        async let accepted = server.accept()
+        async let acceptance = acceptNext(server)
 
         let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true)
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
-        guard let request = try await accepted else { return XCTFail("server closed before accept") }
+        guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
         // The wrapper names itself ahead of moq-ffi, so a server can tell bindings apart.
         XCTAssertTrue(
-            request.peerImplementation?.hasPrefix("moq-swift/") == true,
-            "\(String(describing: request.peerImplementation))")
-        let peer = try await request.accept()
+            accepted.request.peerImplementation?.hasPrefix("moq-swift/") == true,
+            "\(String(describing: accepted.request.peerImplementation))")
+        let peer = accepted.session
 
         // Ending both sessions ends any wait below, so a grant that never arrives fails
         // rather than hangs.
@@ -280,13 +298,13 @@ final class SmokeTests: XCTestCase {
         let server = try Server(bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]))
         defer { server.cancel() }
         let addr = try await server.listen()
-        async let accepted = server.accept()
+        async let acceptance = acceptNext(server)
 
         let client = try Client(bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true)
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
-        guard let request = try await accepted else { return XCTFail("server closed before accept") }
-        let peer = try await request.accept()
+        guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
+        let peer = accepted.session
 
         XCTAssertThrowsError(try session.credential("")) { error in
             guard case MoqError.Config = error else {
@@ -337,15 +355,15 @@ final class SmokeTests: XCTestCase {
             bind: "127.0.0.1:0", versions: version, tls: ServerTls(generate: ["localhost"]), publish: published)
         defer { server.cancel() }
         let addr = try await server.listen()
-        async let accepted = server.accept()
+        async let acceptance = acceptNext(server)
 
         let viewer = OriginProducer()
         let client = try Client(
             bind: "127.0.0.1:0", versions: version, tls: ClientTls(insecure: true), once: true, consume: viewer)
         defer { client.cancel() }
         let session = try await client.connect(to: "https://\(addr)")
-        guard let request = try await accepted else { return XCTFail("server closed before accept") }
-        let peer = try await request.accept()
+        guard let accepted = try await acceptance else { return XCTFail("server closed before accept") }
+        let peer = accepted.session
         defer {
             peer.cancel(code: 0)
             session.cancel(code: 0)

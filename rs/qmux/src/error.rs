@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use kuic::{LimitsError, TransportErrorCode, connection::Error as ConnectionError};
 use moq_net::transport::CloseKind;
-use moq_quic::{LimitsError, TransportErrorCode, connection::Error as ConnectionError};
 
 /// Errors that can occur during QMux session and stream operations.
 #[derive(Debug, thiserror::Error, Clone)]

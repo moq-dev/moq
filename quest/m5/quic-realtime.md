@@ -3,7 +3,7 @@
 ## Goal
 
 A native publisher (moq-cli, OBS, GStreamer, moq-ffi) sending to a relay over
-`moq-quic` can pick `CongestionControl::Realtime`. When both ends negotiate
+`kuic` can pick `CongestionControl::Realtime`. When both ends negotiate
 draft-ietf-quic-receive-ts, a delay-based controller keeps the uplink
 bottleneck queue near empty, so glass-to-glass latency stays near propagation
 delay where BBR3 builds a standing queue, accepting lower throughput against
@@ -27,35 +27,35 @@ spike assumed no consumer; teleoperation uplinks are one):
 - Win on queuing delay, not fairness: a queue near empty at the bottleneck,
   accepting a smaller share against loss-based cross traffic.
 - The receive-ts spike ([moq-dev/moq#7334](https://github.com/moq-dev/moq/pull/7334))
-  landed draft-ietf-quic-receive-ts-03 in `moq-quic`: a session that sets
+  landed draft-ietf-quic-receive-ts-03 in `kuic`: a session that sets
   `transport::Config::receive_timestamps` hands each controller the peer's
-  receive time as `moq_congestion::Acked::received`. Its verdict was positive.
+  receive time as `kongest::Acked::received`. Its verdict was positive.
   A trendline over forward delay caught a capacity drop sooner than one over
   RTT, with fewer false alarms, whenever the ACK path added variance. Over
   `cellular-bursty` it was noisier than RTT, because per-packet delay sees the
   scheduler's grants. So the candidates group arrivals into bursts before
   fitting a trend, as GoogCC does. Reproduce it with `just rs quic-sim`.
 - Bake-off: all three candidates in parallel, each a controller
-  in `moq-congestion` compiled only behind its `lab` test-support feature
+  in `kongest` compiled only behind its `lab` test-support feature
   (for the delay bound, only its setter); a winner leaves the feature. The
   moq-shaper presets `cellular-step`,
   `cellular-bursty` and `cellular-deep` decide it. The report states the
   shaper's timing jitter, measured over `near-zero`, as the noise floor of the
   delay signal. The BBR3 delay bound (`bbr3::Config::delay_bound`) brought
-  the harness: moq-quic's `tests::realtime` replays the three presets on the
+  the harness: kuic's `tests::realtime` replays the three presets on the
   sim, and the shared comparison adds the other candidates to it as
   `Candidate`s (`just rs quic-sim` prints the table).
 - BBR3 delay bound decisions, ✅ 2026-11-01 (maintainer, on
   [moq-dev/moq#7544](https://github.com/moq-dev/moq/pull/7544)): the brake
   is a separate `bw_delay` bound beside `max_bw` and `bw_shortterm`, which
   REFILL doesn't reset and which Startup and ProbeBW_UP raise. Its GoogCC-style
-  trend detector stays inside `moq-congestion`'s `bbr3/`, so dropping the
+  trend detector stays inside `kongest`'s `bbr3/`, so dropping the
   candidate deletes it, rather than sharing the GCC candidate's trendline.
   The candidate reported on the sim replicas only; real sockets are the
   shared comparison's job.
 - Native probing is required (decided 2026-10-25, maintainer). Every
-  candidate implements `moq_congestion::Controller::probes` and reports
-  `probe_inflight`, so moq-quic's native probing
+  candidate implements `kongest::Controller::probes` and reports
+  `probe_inflight`, so kuic's native probing
   ([moq-dev/moq#6635](https://github.com/moq-dev/moq/pull/6635)) still
   raises its estimate, and the bake-off measures probing alongside queuing
   delay. Reason: the native rung disable (`moq_mux::rate::Policy::lower`)
@@ -70,8 +70,8 @@ spike assumed no consumer; teleoperation uplinks are one):
   users see no behavior change.
 - Docs: inline only. The congestion-control lines in `doc/bin/cli.md` and
   `doc/lib/*` gain the new variant; no new page.
-- SCReAMv2 landed as `moq_congestion::scream::Scream`
-  ([moq-dev/moq#7547](https://github.com/moq-dev/moq/pull/7547)). moq-quic's
+- SCReAMv2 landed as `kongest::scream::Scream`
+  ([moq-dev/moq#7547](https://github.com/moq-dev/moq/pull/7547)). kuic's
   `tests::scream` measures it on the sim beside BBR3, and moq-tokio's
   `scream` integration tests over the real presets. Its estimate is a window
   over the RTT rather than a delivery rate: under application-limited media,
@@ -177,7 +177,7 @@ when capacity drops; [its own quest](/quest/m4/moqsink-feedback.md)
 owns that feedback. The bake-off and shipping `Realtime` do not wait on it.
 
 Found 2026-11-14 by the [feature review](/quest/m3/release/feature-review.md):
-the candidates would publish unselectable with moq-congestion's first
+the candidates would publish unselectable with kongest's first
 release. Decided 2026-11-14 (maintainer, pick on
 [moq-dev/moq#8764](https://github.com/moq-dev/moq/pull/8764)): ✅ the cut ships
 BBR through the existing selector and keeps GCC, SCReAM, and the BBR3 delay
@@ -185,7 +185,7 @@ bound off the published API. Decided 2026-11-15 (maintainer, /quest-complete,
 on [moq-dev/moq#8850](https://github.com/moq-dev/moq/pull/8850)), in the
 maintainer's words: "wait why a new crate? put them behind a feature then
 definitely not a new crate". ✅ GCC and SCReAMv2 stay modules of
-moq-congestion, compiled only behind its `lab` test-support feature, which
+kongest, compiled only behind its `lab` test-support feature, which
 also gates the delay bound's setter (rejected: a separate workspace-only
 crate). This supersedes the earlier record of the #8764 pick as rejecting "an
 unstable feature", which paraphrased the pick rather than quoting it.

@@ -324,8 +324,10 @@ void minted_identity()
 	auto connecting = client->connect("https://" + addr);
 	auto request = ok(accepting.get(), "lite-06 accept");
 	CHECK(request != nullptr);
+	// Connect resolves only once the server accepts, so accept before waiting on it.
+	auto serving = request->accept(nullptr, nullptr);
 	auto session = ok(connecting.get(), "lite-06 connect");
-	auto served = ok(request->accept(nullptr, nullptr).get(), "lite-06 request accept");
+	auto served = ok(serving.get(), "lite-06 request accept");
 
 	auto consumer = session->consume();
 	auto announced = ok(consumer->announced({}), "announced");
@@ -440,8 +442,10 @@ int main()
 	// The package names itself ahead of moq-ffi, so a server can tell bindings apart.
 	auto implementation = request->peer_implementation();
 	CHECK(implementation && implementation->rfind("moq-cpp/", 0) == 0);
+	// Connect resolves only once the server accepts, so accept before waiting on it.
+	auto serving = request->accept(nullptr, nullptr);
 	auto session = ok(connecting.get(), "connect");
-	auto served = ok(request->accept(nullptr, nullptr).get(), "request accept");
+	auto served = ok(serving.get(), "request accept");
 
 	// Subscriber: resolve the announced broadcast and subscribe to its track.
 	auto announced = ok(session->consume()->follow("probe", nullptr), "follow");

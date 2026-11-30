@@ -9,7 +9,7 @@ peer that never resets the streams it was asked to stop).
 ## Plan
 
 `moq-tokio`'s `Session::close` and `moq-uring`'s web `close` first call
-`poll_quiesce` (`rs/moq-quic/src/connection/mod.rs`): it stops the writers of
+`poll_quiesce` (`rs/kuic/src/connection/mod.rs`): it stops the writers of
 every stream the server sends on and waits until the peer acknowledged what
 they wrote, then sends a reset with `WT_SESSION_GONE` on each, and STOP_SENDING
 with it on every stream the peer may still send on, the HTTP/3 CONNECT,
@@ -25,12 +25,12 @@ server and a 30-line page with no MoQ, is attached to the Chromium issue below.
 
 Once a shipping Chrome carries the fix, drop the wait from both closes, along
 with `poll_quiesce`, `abandon_quiesce`, their `quiesce_poll` and
-`quiesce_abandon` bodies, moq-quic's private `_quiesce` feature (the API
+`quiesce_abandon` bodies, kuic's private `_quiesce` feature (the API
 diff skips `_` features, so dropping it is not a breaking change) and the moq-tokio and
 moq-uring dependencies enabling it, `reset_quiesced` and the drivers'
 wrappers and `quiesce_keep`s, `StreamsState::sending`, `resettable`,
 `quiesced`, `stop_for_writer`, and `release_quiesced_resets`, the `quiesced`
-field on moq-quic's `Recv`, `Stop::Quiesce` and `Held::UntilQuiesced` on its
+field on kuic's `Recv`, `Stop::Quiesce` and `Held::UntilQuiesced` on its
 `Send`, the reset of a quiesced stream on the peer's STOP_SENDING, the wakes of
 the `ended` list on an accept, an acknowledgment, and a reset dropping
 unacknowledged data, the `ended` waiter list itself, the close's

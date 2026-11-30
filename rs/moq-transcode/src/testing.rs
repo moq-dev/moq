@@ -1,6 +1,7 @@
 //! Source media for tests: gray 320x240 H.264 at 30 fps, in groups created by their first frame.
 
 use bytes::{Bytes, BytesMut};
+use moq_net::frame::Frame;
 
 /// One frame at 30 fps, in microseconds.
 pub(crate) const FRAME: u64 = 33_333;
@@ -55,8 +56,8 @@ pub(crate) fn media_group(
 	let mut buf = BytesMut::new();
 	first.encode(&mut buf).unwrap();
 	let mut group = match open {
-		Open::Create => track.create_group(first.timestamp, buf.freeze()),
-		Open::Append => track.append_group(first.timestamp, buf.freeze()),
+		Open::Create => track.create_group(Frame::new(first.timestamp, buf.freeze())),
+		Open::Append => track.append_group(Frame::new(first.timestamp, buf.freeze())),
 	}
 	.unwrap();
 	extend(&mut group, frames);
@@ -75,5 +76,5 @@ pub(crate) fn extend(group: &mut moq_net::group::Producer, frames: impl IntoIter
 pub(crate) fn stand_in(track: &moq_net::track::Producer, start: u64) -> moq_net::group::Producer {
 	let timescale = track.info().timescale.expect("a timed track");
 	let timestamp = moq_net::Timestamp::new(start, timescale).unwrap();
-	track.create_group(timestamp, Bytes::new()).unwrap()
+	track.create_group(Frame::new(timestamp, Bytes::new())).unwrap()
 }

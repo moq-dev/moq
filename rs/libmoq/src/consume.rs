@@ -1711,7 +1711,9 @@ fn legacy_group(
 	hang::container::Frame { timestamp: at, payload }
 		.encode(&mut encoded)
 		.unwrap();
-	track.create_group(at, encoded.freeze()).unwrap()
+	track
+		.create_group(moq_net::frame::Frame::new(at, encoded.freeze()))
+		.unwrap()
 }
 
 #[cfg(test)]

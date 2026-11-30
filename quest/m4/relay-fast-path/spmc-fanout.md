@@ -4,7 +4,7 @@
 
 Steady-state live relay subscribers receive groups and frames through a lock-free SPMC append-only log and per-worker dense subscriber slab with zero `TrackState` mutex acquisitions, zero cross-core futex wakes, and zero `Cursor::probe`, `Misses::judge`, `resume::Reader`, or `Record` overhead on the live edge. Viewers that seek, hold non-live ranges, fall behind into backfill, or encounter a route switch cleanly deopt to `resume::Subscriber` and re-promote once caught up, preserving all lite-07 drop, skip, and failover invariants.
 
-Non-goals: changing wire protocols or public API; eliminating session/transport framing overhead (owned by [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md) and [Slab-pooled moq-quic](/quest/m4/relay-fast-path/quic-engine.md)).
+Non-goals: changing wire protocols or public API; eliminating session/transport framing overhead (owned by [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md) and [Slab-pooled kuic](/quest/m4/relay-fast-path/quic-engine.md)).
 
 ## Plan
 

@@ -113,7 +113,7 @@ in
       cp ${libmoqCrate.lib}/lib/libmoq-*.a $out/lib/libmoq.a
       cp ${libmoqCrate.lib}/lib/libmoq.out/include/moq.h $out/include/
       # libmoq links the vendored Opus through moq-audio; its BSD notice must ship.
-      install -Dm644 ${../rs/moq-opus/LICENSE} $out/share/doc/libmoq/LICENSE-OPUS
+      install -Dm644 ${../rs/kopus/LICENSE} $out/share/doc/libmoq/LICENSE-OPUS
 
       # Rendered here rather than by build.rs: the template's paths are relative
       # to the .pc, which only holds once libmoq.a sits beside pkgconfig/.
@@ -165,7 +165,7 @@ in
       cp ${moqGstCrate.lib}/lib/libgstmoq-*${final.stdenv.hostPlatform.extensions.sharedLibrary} \
         $out/lib/gstreamer-1.0/libgstmoq${final.stdenv.hostPlatform.extensions.sharedLibrary}
       # The plugin links the vendored Opus through moq-audio; its BSD notice must ship.
-      install -Dm644 ${../rs/moq-opus/LICENSE} $out/share/doc/moq-gst/LICENSE-OPUS
+      install -Dm644 ${../rs/kopus/LICENSE} $out/share/doc/moq-gst/LICENSE-OPUS
       runHook postInstall
     '';
 

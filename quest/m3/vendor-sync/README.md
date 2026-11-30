@@ -58,15 +58,15 @@ This README's own work, once every child has merged:
 Only `/quest-delete` ends the recurrence.
 
 The 2026-11-05 scan found two new upstreams, each now a child: WebRTC
-(moq-congestion's GoogCC) and SCReAMv2 (moq-congestion's `scream`). The
+(kongest's GoogCC) and SCReAMv2 (kongest's `scream`). The
 SCReAMv2 port recorded no upstream commit, so its first run establishes one.
 moq-audio's NetEq time stretch port, once part of the WebRTC child, was
-replaced by a stretch written from its published description. moq-congestion's Cubic came from
+replaced by a stretch written from its published description. kongest's Cubic came from
 quinn and stays with the quinn child.
 
 Out of scope: forks moq no longer consumes (moq-dev/quiche, moq-dev/noq,
 kixelated/cros-codecs, kixelated/openh264-rs, kixelated/fflate, and
-kixelated/goog_cc, now in-tree as moq-congestion's `gcc`), the
+kixelated/goog_cc, now in-tree as kongest's `gcc`), the
 `@kixelated/libavjs-webcodecs-polyfill` npm fork js/hang uses (maintainer,
 2026-10-30: its upstream has not changed since 2025-07), and `@moq/libav`,
 which builds pinned upstream libav.js, ffmpeg, and opus releases unmodified.

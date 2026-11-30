@@ -98,14 +98,15 @@ async fn fetch(
 			deadline,
 		},
 		async {
-			let connection = connection.clone().established().await.context("failed to connect")?;
+			let connection = connection.clone().await.context("failed to connect")?;
 			anyhow::Ok((origin, connection))
 		},
 		out,
 	)
 	.await;
-	// Keep an independent handle outside the timed operation: cancellation of setup or
-	// a read must still send the session close before the runtime can stop.
+	// Keep an independent handle outside the timed operation: cancellation of a read must
+	// still send the session close before the runtime can stop. A deadline that hit during
+	// setup stops a dial that established nothing.
 	let closed = connection.close().await;
 	client.close().await;
 	result?;
@@ -220,10 +221,13 @@ mod tests {
 				let at = moq_net::Timestamp::from_millis(sequence).expect("timestamp");
 				let mut frames = frames(sequence).into_iter();
 				let mut group = data
-					.append_group(at, frames.next().expect("a group has frames"))
+					.append_group(moq_net::frame::Frame::new(
+						at,
+						frames.next().expect("a group has frames"),
+					))
 					.expect("group");
 				for frame in frames {
-					group.write_frame(at, frame).expect("frame");
+					group.write_frame(moq_net::frame::Frame::new(at, frame)).expect("frame");
 				}
 				group.finish().expect("close");
 			}
@@ -233,7 +237,7 @@ mod tests {
 				.expect("empty track");
 			let live = broadcast.broadcast().create_track("live", timed()).expect("live track");
 			let open = live
-				.append_group(moq_net::Timestamp::ZERO, b"first".as_ref())
+				.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"first".as_ref()))
 				.expect("open group");
 
 			Self {
@@ -287,7 +291,7 @@ mod tests {
 				.expect("hidden broadcast");
 			let secret = hidden.broadcast().create_track("data", timed()).expect("hidden track");
 			let group = secret
-				.append_group(moq_net::Timestamp::ZERO, b"secret".as_ref())
+				.append_group(moq_net::frame::Frame::new(moq_net::Timestamp::ZERO, b"secret".as_ref()))
 				.expect("group");
 			group.finish().expect("close");
 
@@ -313,7 +317,6 @@ mod tests {
 				.with_publisher(publisher.origin.consume())
 				.with_reconnect(false)
 				.connect(fixture.url.clone())
-				.established()
 				.await
 				.expect("publisher connects");
 

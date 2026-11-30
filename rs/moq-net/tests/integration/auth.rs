@@ -6,6 +6,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 
 use std::time::Duration;
 
@@ -1248,7 +1249,10 @@ async fn a_prefix_grant_admits_its_broadcast(version: &'static str) {
 			.await;
 
 			let _group = track
-				.append_group(moq_net::Timestamp::from_millis(0).unwrap(), b"frame".as_ref())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(0).unwrap(),
+					b"frame".as_ref(),
+				))
 				.unwrap();
 			let remote = received
 				.consume()
@@ -1325,7 +1329,10 @@ async fn a_live_subscription_survives_union_renewal(version: &'static str) {
 			.unwrap()
 			.unwrap();
 		let _group = published
-			.append_group(moq_net::Timestamp::from_millis(0).unwrap(), b"first".as_ref())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(0).unwrap(),
+				b"first".as_ref(),
+			))
 			.unwrap();
 		let mut subscription = remote
 			.track("video")
@@ -1341,7 +1348,10 @@ async fn a_live_subscription_survives_union_renewal(version: &'static str) {
 		drop(first);
 		first_grant.closed().await;
 		let _group = published
-			.append_group(moq_net::Timestamp::from_millis(1).unwrap(), b"renewed".as_ref())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(1).unwrap(),
+				b"renewed".as_ref(),
+			))
 			.unwrap();
 		subscription
 			.recv_group()
@@ -1391,8 +1401,8 @@ async fn a_revoked_grant_cancels_its_subscriptions(version: &'static str) {
 		});
 		let (_, setup) = issued.next().await.unwrap();
 
-		let _group = down_track.append_group(ts(0), b"down".as_ref()).unwrap();
-		let _group = up_track.append_group(ts(0), b"up".as_ref()).unwrap();
+		let _group = down_track.append_group(Frame::new(ts(0), b"down".as_ref())).unwrap();
+		let _group = up_track.append_group(Frame::new(ts(0), b"up".as_ref())).unwrap();
 
 		let remote = received
 			.consume()
@@ -1801,8 +1811,8 @@ async fn a_narrowing_deafens_one_path(version: &'static str) {
 		})
 		.await;
 
-		let _group = audio_track.append_group(ts(0), b"a".as_ref()).unwrap();
-		let _group = video_track.append_group(ts(0), b"v".as_ref()).unwrap();
+		let _group = audio_track.append_group(Frame::new(ts(0), b"a".as_ref())).unwrap();
+		let _group = video_track.append_group(Frame::new(ts(0), b"v".as_ref())).unwrap();
 
 		let remote = received
 			.consume()
@@ -1832,7 +1842,7 @@ async fn a_narrowing_deafens_one_path(version: &'static str) {
 		wait_announced(&received.consume(), "room/alice/audio", false).await;
 
 		// The sibling keeps flowing.
-		let _group = video_track.append_group(ts(1), b"v".as_ref()).unwrap();
+		let _group = video_track.append_group(Frame::new(ts(1), b"v".as_ref())).unwrap();
 		let group = video_sub.recv_group().await.unwrap().expect("video still flows");
 		assert_eq!(group.start, 1);
 
@@ -1889,8 +1899,8 @@ async fn a_narrowing_aborts_what_the_peer_published(version: &'static str) {
 		})
 		.await;
 
-		let _group = mic_track.append_group(ts(0), b"m".as_ref()).unwrap();
-		let _group = cam_track.append_group(ts(0), b"c".as_ref()).unwrap();
+		let _group = mic_track.append_group(Frame::new(ts(0), b"m".as_ref())).unwrap();
+		let _group = cam_track.append_group(Frame::new(ts(0), b"c".as_ref())).unwrap();
 
 		let remote = relay
 			.consume()
@@ -1919,7 +1929,7 @@ async fn a_narrowing_aborts_what_the_peer_published(version: &'static str) {
 		assert!(unauthorized(&err), "{err:?}");
 		wait_announced(&relay.consume(), "room/bob/mic", false).await;
 
-		let _group = cam_track.append_group(ts(1), b"c".as_ref()).unwrap();
+		let _group = cam_track.append_group(Frame::new(ts(1), b"c".as_ref())).unwrap();
 		let group = cam_sub.recv_group().await.unwrap().expect("cam still flows");
 		assert_eq!(group.start, 1);
 
@@ -1941,7 +1951,7 @@ async fn a_narrowing_resets_a_fetch_in_flight(version: &'static str) {
 		let track = broadcast.broadcast().create_track("video", timed()).unwrap();
 		broadcast.announce().unwrap();
 		// The group stays open, so the fetch is still in flight when the grant narrows.
-		let group = track.append_group(ts(0), b"first".as_ref()).unwrap();
+		let group = track.append_group(Frame::new(ts(0), b"first".as_ref())).unwrap();
 
 		let received = produce_origin(3);
 		let pair = connect(Options {
@@ -2021,7 +2031,7 @@ async fn a_widening_brings_back_a_deafened_path(version: &'static str) {
 		})
 		.await;
 
-		let _group = audio_track.append_group(ts(0), b"a".as_ref()).unwrap();
+		let _group = audio_track.append_group(Frame::new(ts(0), b"a".as_ref())).unwrap();
 		let remote = received
 			.consume()
 			.follow("room/alice/audio", None)
@@ -2050,7 +2060,7 @@ async fn a_widening_brings_back_a_deafened_path(version: &'static str) {
 			.unwrap()
 			.unwrap();
 		let mut sub = remote.track("opus").unwrap().subscribe(prefs()).await.unwrap();
-		let _group = audio_track.append_group(ts(1), b"a".as_ref()).unwrap();
+		let _group = audio_track.append_group(Frame::new(ts(1), b"a".as_ref())).unwrap();
 		recv_through(&mut sub, 1).await;
 
 		// A peer that speaks AUTH is told it may subscribe again.
@@ -2107,7 +2117,7 @@ async fn a_widening_brings_back_what_the_peer_published(version: &'static str) {
 			.unwrap()
 			.unwrap();
 		let mut sub = remote.track("opus").unwrap().subscribe(prefs()).await.unwrap();
-		let _group = mic_track.append_group(ts(0), b"m".as_ref()).unwrap();
+		let _group = mic_track.append_group(Frame::new(ts(0), b"m".as_ref())).unwrap();
 		recv_through(&mut sub, 0).await;
 
 		// Neither the narrowing nor the widening is a publication outside the grant.
@@ -2371,7 +2381,10 @@ async fn a_broadcast_relayed_from_another_client_is_not_ours_to_check(version: &
 		assert_eq!(granted(&pair.client).await, grant(&["local"], &[""]));
 
 		let _group = track
-			.append_group(moq_net::Timestamp::from_millis(0).unwrap(), b"frame".as_ref())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_millis(0).unwrap(),
+				b"frame".as_ref(),
+			))
 			.unwrap();
 		let remote = local
 			.consume()

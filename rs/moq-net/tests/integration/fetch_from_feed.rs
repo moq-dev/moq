@@ -5,6 +5,7 @@
 //! never a version error that a caller would retry forever.
 
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 
 use std::time::Duration;
@@ -161,7 +162,7 @@ async fn an_unfed_fetch_is_a_miss() {
 		// The publisher skips group 2, so the feed goes past it.
 		let skipped = relay
 			.track
-			.create_group(moq_net::Timestamp::unscaled(3), &b"3"[..])
+			.create_group(Frame::new(moq_net::Timestamp::unscaled(3), &b"3"[..]))
 			.unwrap();
 		skipped.finish().unwrap();
 		let mut subscriber = kio::clock::timeout(TIMEOUT, relay.remote.track("video").unwrap().subscribe(None))

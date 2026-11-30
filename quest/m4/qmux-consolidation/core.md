@@ -1,14 +1,14 @@
-# [M] Unify QMux and moq-quic sans-IO connection state machines
+# [M] Unify QMux and kuic sans-IO connection state machines
 
 ## Goal
 
-`moq-quic` owns one shared implementation of each connection-level state machine used by both QUIC and QMux:
+`kuic` owns one shared implementation of each connection-level state machine used by both QUIC and QMux:
 
 - One liveness, idle-timeout, and keep-alive timer machine (absorbing `keep-alive`'s soft/hard thresholds across QUIC and QMux).
-- One transport-parameter codec with an explicit QUIC vs QMux profile, removing `rs/moq-quic/src/connection/mux/params.rs`'s divergent second pass.
+- One transport-parameter codec with an explicit QUIC vs QMux profile, removing `rs/kuic/src/connection/mux/params.rs`'s divergent second pass.
 - One shared `Datagrams` wrapper and one unified stream-ack, ordered `RESET_STREAM_AT`, and close-drain contract.
 
-Boundaries and non-goals: internal refactor inside `rs/moq-quic` and `rs/qmux`; no wire changes and no breaking public API changes.
+Boundaries and non-goals: internal refactor inside `rs/kuic` and `rs/qmux`; no wire changes and no breaking public API changes.
 
 ## Plan
 
