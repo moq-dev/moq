@@ -3246,6 +3246,13 @@ test("a scope's merged covering prefixes never supersede across prefixes", async
 	origin.close();
 });
 
+// A prefix valid alone but past the path limit under the table's root names no broadcast: it
+// presents nothing instead of throwing out of the announce loop.
+test("a prefix too deep under the root presents nothing", () => {
+	const deep = Path.from(Array.from({ length: Path.MAX_PARTS }, (_, i) => `p${i}`).join("/"));
+	expect(presented(deep, new Map(), () => true, { root: Path.from("src") }).size).toBe(0);
+});
+
 test("supersession only counts routes the reader can see", async () => {
 	const origin = new Producer();
 	const identity = Identity.random();

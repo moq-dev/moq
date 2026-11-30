@@ -65,8 +65,8 @@ pub fn encode_track(w: &mut Encoder<'_>, namespace: &Path, name: &str) -> Result
 
 fn check_fields(namespace: &Path) -> Result<(), EncodeError> {
 	// Each segment is one field, and the fields drop the path's separators and escapes, so
-	// `Path::MAX_BYTES` already bounds their bytes. A path's depth is unbounded until it
-	// reaches a wire.
+	// `Path::MAX_BYTES` already bounds their bytes. Construction bounds a path's segments too,
+	// so this re-checks them where they reach the wire.
 	if namespace.parts().count() > Path::MAX_PARTS {
 		return Err(BoundsExceeded.into());
 	}

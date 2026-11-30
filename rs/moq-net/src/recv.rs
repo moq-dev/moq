@@ -173,7 +173,7 @@ impl Group {
 	/// Abort with the receive error instead of cancellation.
 	pub fn abort(mut self, err: Error) -> Result<(), Error> {
 		self.armed = false;
-		self.handle.abort(err)
+		self.handle.abort_received(err)
 	}
 }
 

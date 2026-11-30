@@ -363,6 +363,10 @@ impl Outcome {
 pub(super) enum Abort {
 	/// The pool evicted it, read as `Error::Stream(StreamError::Evicted)`.
 	Evicted,
+	/// The peer reset the stream with this code. A policy code there is the upstream's
+	/// cache policy, not this node's, so the copy is abandoned and lends its frames on.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	Received(Error),
 	/// Anything else: the copy failed, was given up, or aged out.
 	Failed(Error),
 }
@@ -374,7 +378,7 @@ impl Abort {
 	fn error(&self) -> &Error {
 		match self {
 			Self::Evicted => &EVICTED,
-			Self::Failed(err) => err,
+			Self::Received(err) | Self::Failed(err) => err,
 		}
 	}
 }
@@ -3153,6 +3157,12 @@ impl Handle {
 		self.close_aborted(err)
 	}
 
+	/// Abort the group with the error its stream was reset with, as [`Abort::Received`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn abort_received(&self, err: Error) -> Result<()> {
+		self.close_aborted(Abort::Received(err))
+	}
+
 	/// Abort the group with `err` unless it already holds every frame: the publisher gave
 	/// up a group still arriving, while one that finished here stays whole.
 	// Sessions cancel an unfinished FETCH while its writer belongs to its data stream.
@@ -3491,10 +3501,11 @@ impl Handle {
 	fn commit_abort(&self, mut guard: kio::Mut<'_, GroupState>, abort: impl Into<Abort>) {
 		let abort = abort.into();
 		let err = abort.error();
-		let policy = matches!(
-			err,
-			Error::Stream(StreamError::Old) | Error::Timeout | Error::Stream(StreamError::Evicted)
-		);
+		let policy = !matches!(abort, Abort::Received(_))
+			&& matches!(
+				err,
+				Error::Stream(StreamError::Old) | Error::Timeout | Error::Stream(StreamError::Evicted)
+			);
 		// Cache policy frees the frames, as does an oversized group whichever write found
 		// it; a copy that failed or was given up lends them on.
 		let salvage = !policy && !matches!(err, Error::GroupTooLarge);
@@ -7193,6 +7204,32 @@ mod test {
 		pool.sweep();
 		assert!(handoff.head().is_none(), "the sweep drops a held head past the window");
 		assert_eq!(pool.used(), 0);
+	}
+
+	/// A peer's reset carrying a policy code abandons the copy and lends its frames on, while
+	/// the same code decided here is this node's cache policy and frees them.
+	#[test]
+	fn only_a_local_policy_code_releases_the_copy() {
+		for code in [StreamError::Old, StreamError::Evicted] {
+			for received in [true, false] {
+				let pool = cache::Pool::unbounded();
+				let cache = cache::Track::new(pool, Default::default(), Default::default(), kio::Weak::new());
+				let mut producer = Producer::new(Info::from(0u64), track::Info::default(), cache);
+				producer
+					.write_frame(Frame::new(
+						crate::Timestamp::unscaled(producer.start),
+						Bytes::from_static(b"a"),
+					))
+					.unwrap();
+				let handoff = producer.consume().handoff();
+				let err = Error::Stream(code.clone());
+				match received {
+					true => producer.handle().abort_received(err).unwrap(),
+					false => producer.handle().abort(err).unwrap(),
+				}
+				assert_eq!(handoff.head().is_some(), received, "{code:?} received={received}");
+			}
+		}
 	}
 
 	/// A head lent to a copy for a group still to arrive is billed to that copy's pool like a

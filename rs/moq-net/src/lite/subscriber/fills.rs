@@ -654,11 +654,7 @@ impl Refusal {
 
 	/// The error a reader asking for the groups gets.
 	pub(super) fn error(&self) -> Error {
-		match &self.err {
-			StreamError::NotFound => Error::Stream(StreamError::NotFound),
-			StreamError::Old => Error::Stream(StreamError::Old),
-			err => Error::Stream(err.clone()),
-		}
+		Error::Stream(self.err.clone())
 	}
 }
 

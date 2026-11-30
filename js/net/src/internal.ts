@@ -116,6 +116,10 @@ export function presented(
 ): Map<Path.Valid, Advertised> {
 	const { root = Path.empty(), keepAbove = false, shows = () => true } = options;
 	const out = new Map<Path.Valid, Advertised>();
+	// Hashed on the absolute path requested, as a request for it resolves. A prefix that is
+	// valid alone but too deep under the root can name no broadcast, so nothing lands on it.
+	const at = Path.tryJoin(root, prefix);
+	if (at === undefined) return out;
 	// Every claim covering the prefix, as a request through the prefix resolves: the most specific
 	// tier, ranked across the prefixes its claims are filed at, each by its absolute filing.
 	const covering: Filed<Advertised>[] = [];
@@ -142,9 +146,8 @@ export function presented(
 		const best = suffix !== null ? firstEligible(candidates, (candidate) => shows(candidate, covered)) : undefined;
 		if (suffix !== null && best) out.set(suffix, best);
 	}
-	// Hashed on the absolute path requested, as a request for it resolves. A broadcast published
-	// above that path serves only its own, so a tier-mate that serves the path ranks ahead of it.
-	const at = Path.join(root, prefix);
+	// A broadcast published above the requested path serves only its own, so a tier-mate that
+	// serves the path ranks ahead of it.
 	const best = bestOfTier(at, covering, { serves: (entry) => !entry.candidate.exact || entry.prefix === at });
 	if (best) {
 		const snap = best.candidate;

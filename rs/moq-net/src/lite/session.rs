@@ -730,7 +730,10 @@ impl PresentToken {
 						Ok(Some(reply)) => reply,
 						// The peer ended the grant without revoking it, or closed without
 						// ever answering (mapped to unsupported by the caller).
-						Ok(None) if *answered => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
+						Ok(None) if *answered => {
+							self.handle.finished(self.id);
+							return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
+						}
 						Ok(None) => return Poll::Ready(Error::Unsupported),
 						Err(err) => return Poll::Ready(err),
 					};

@@ -6569,7 +6569,7 @@ impl OpenGroup {
 						// fill that already holds the group reports it through its own producer.
 						Err(err) => {
 							if let Ok(group) = create(track) {
-								let _ = group.abort(err.clone());
+								let _ = group.handle().abort_received(err.clone());
 							}
 							return Poll::Ready(Err(err));
 						}

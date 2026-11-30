@@ -25,7 +25,7 @@ for (const records of [64, 1024]) {
 						record?.value.n !== n ||
 						record.value.text !== text ||
 						record.at.scale !== undefined ||
-						record.at.value !== at.value
+						record.at.key !== at.key
 					) {
 						throw new Error("stream benchmark lost a record");
 					}

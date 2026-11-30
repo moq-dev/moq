@@ -383,7 +383,6 @@ export class Minted {
 	}
 }
 
-/** The groups a fill's range asks for: absolute at both ends, as `RangeFills` asks them. */
 // An announced suffix beneath its interest prefix. Each fits the limits alone, but together they
 // can pass them, which the draft makes a violation.
 function joinAnnounced(prefix: Path.Valid, suffix: Path.Valid): Path.Valid {
@@ -394,6 +393,7 @@ function joinAnnounced(prefix: Path.Valid, suffix: Path.Valid): Path.Valid {
 	return path;
 }
 
+/** The groups a fill's range asks for: absolute at both ends, as `RangeFills` asks them. */
 function fillRun(range: WireRange): Run | undefined {
 	const start = range.start?.absolute;
 	const end = range.end?.absolute;

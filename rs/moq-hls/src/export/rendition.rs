@@ -3101,15 +3101,11 @@ fn is_cache_miss(err: &moq_net::Error) -> bool {
 
 /// True if the bound publisher is gone, so a listed segment can never be served.
 ///
-/// An application dropping its producer, or a local cancellation, leaves the track
-/// unservable. A session-scoped cancellation alone can leave its publisher live,
-/// so it only counts once the bound broadcast closed.
+/// An application dropping its producer leaves the track unservable. A cancellation reads the
+/// same whether this side or an upstream peer chose it, and the latter can leave its publisher
+/// live, so it only counts once the bound broadcast closed.
 fn is_gone_publisher(err: &moq_net::Error, broadcast: &moq_net::broadcast::Consumer) -> bool {
-	broadcast.is_closed()
-		|| matches!(
-			err,
-			moq_net::Error::Dropped | moq_net::Error::Stream(moq_net::StreamError::Cancel)
-		)
+	broadcast.is_closed() || matches!(err, moq_net::Error::Dropped)
 }
 
 /// [`is_cache_miss`] for a group read, which reaches us wrapped in whichever container the track
@@ -3378,6 +3374,11 @@ mod tests {
 			!is_gone_publisher(&ietf_miss, &live),
 			"an IETF stream-reset miss on a live publisher must stay 500"
 		);
+		let cancelled = moq_net::Error::Stream(moq_net::StreamError::Cancel);
+		assert!(
+			!is_unservable(&cancelled, &live),
+			"a peer's CANCELLED reset on a live publisher must stay 500"
+		);
 		assert!(!is_unservable(&ietf_miss, &live));
 
 		drop(producer);
@@ -3385,10 +3386,7 @@ mod tests {
 		assert!(is_gone_publisher(&ietf_miss, &gone));
 		assert!(is_unservable(&ietf_miss, &gone));
 		assert!(is_gone_publisher(&moq_net::Error::Dropped, &gone));
-		assert!(is_gone_publisher(
-			&moq_net::Error::Stream(moq_net::StreamError::Cancel),
-			&gone
-		));
+		assert!(is_gone_publisher(&cancelled, &gone));
 		assert!(!is_cache_miss(&moq_net::Error::Dropped));
 		assert!(!is_cache_miss(&moq_net::Error::Remote(0)));
 	}

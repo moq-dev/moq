@@ -150,13 +150,10 @@ pub(crate) const RETRY_INITIAL: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// Whether a token's stream ending with `err` is the peer's verdict on it: a final refusal,
-/// [`Error::Unsupported`], or a clean close after a grant. Anything else left the token
-/// undecided.
+/// [`Error::Unsupported`], or a clean close after a grant. Anything else, a reset included,
+/// left the token undecided.
 fn verdict(phase: &Phase, err: &Error) -> bool {
-	matches!(phase, Phase::Refused { undecided: false, .. })
-		|| matches!(err, Error::Unsupported)
-		// The peer ended the grant without revoking it.
-		|| (matches!(err, Error::Stream(crate::StreamError::Cancel)) && matches!(phase, Phase::Granted(_)))
+	matches!(phase, Phase::Refused { undecided: false, .. } | Phase::Finished) || matches!(err, Error::Unsupported)
 }
 
 /// The shared state behind one [`Handle`]: the tokens it presents, and every session
@@ -268,6 +265,9 @@ enum Phase {
 	Withdrawn { grant: Option<Grant> },
 	/// Only requests carry it, on a version without AUTH, so nothing will answer.
 	Requests,
+	/// The peer closed the stream cleanly after a grant: it ended the grant without revoking
+	/// it, so the driver ends the token rather than presenting it again.
+	Finished,
 	/// Over on this session, and why.
 	Ended(Error),
 }
@@ -394,7 +394,7 @@ impl Attached {
 		};
 		slot.phase = match &mut slot.phase {
 			// The open stream's close is what ends it, and its grant holds until then.
-			Phase::Pending { .. } | Phase::Refused { .. } => Phase::Withdrawn { grant: None },
+			Phase::Pending { .. } | Phase::Refused { .. } | Phase::Finished => Phase::Withdrawn { grant: None },
 			Phase::Granted(grant) => Phase::Withdrawn {
 				grant: Some(std::mem::take(grant)),
 			},
@@ -1183,6 +1183,20 @@ impl Link {
 			state.answer(id, Ok(Answer::Granted));
 			// Latch a set this grant completed, before a later revocation can replace its answer.
 			state.record();
+		});
+	}
+
+	/// The peer closed the token's stream cleanly. After a grant, that ends the grant: the
+	/// driver's [`retry`](Self::retry) and [`ended`](Self::ended) then read it as the
+	/// peer's verdict, where a reset of the same stream leaves the token undecided.
+	pub(crate) fn finished(&self, id: u64) {
+		self.with(|link| {
+			if let Some(slot) = link.slots.get_mut(&id)
+				&& let Phase::Granted(_) = slot.phase
+			{
+				slot.phase = Phase::Finished;
+				link.recompute();
+			}
 		});
 	}
 
@@ -3630,10 +3644,17 @@ mod tests {
 		assert_eq!(link.retry(id, &lost), Some(RETRY_INITIAL), "a grant resets the backoff");
 		assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
 
+		// The peer resetting the stream with CANCELLED after a grant is a lost stream too.
+		let cancelled = Error::Stream(crate::StreamError::Cancel);
+		link.reopen(id).unwrap();
+		link.grant(id, Grant::all());
+		assert_eq!(link.retry(id, &cancelled), Some(RETRY_INITIAL));
+
 		// A clean close after a grant is the peer's verdict, not a lost stream.
 		link.reopen(id).unwrap();
 		link.grant(id, Grant::all());
-		assert_eq!(link.retry(id, &Error::Stream(crate::StreamError::Cancel)), None);
+		link.finished(id);
+		assert_eq!(link.retry(id, &cancelled), None);
 		link.ended(id, Error::Stream(crate::StreamError::Cancel));
 		assert!(matches!(
 			Selector::Token(id).ended(&handle.state.read()),
