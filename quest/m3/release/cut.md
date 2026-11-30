@@ -160,7 +160,7 @@ From the 2026-10-25 pre-cut run:
   delivery order flipped to newest-first (`Group Order`), which was omitted from its PR title (`!`)
   and would otherwise be missed by automated migration generation (found 2026-11-28, design-gate audit).
 - Before cutting `0.22.0`, verify the `release`-line Go proxy prerequisites from
-  [Go module proxy](/quest/m0/go-module-proxy.md): [moq-dev/moq#9844](https://github.com/moq-dev/moq/pull/9844)
+  [Go module proxy](/quest/m3/go-module-proxy.md): [moq-dev/moq#9844](https://github.com/moq-dev/moq/pull/9844)
   is on `release` (`git show origin/release:sh/go/ffi-origin.sh` succeeds), `go.moq.dev`'s `@v/list`
   explicitly lists `v0.4.28` and any later mirror-only `moq-ffi` tags (so an interrupted upload whose
   `.info` already exists cannot hide a missing `@v/list` entry from a rerun of `backfill`), and
