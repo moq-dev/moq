@@ -216,9 +216,7 @@ pub struct Connection {
 	permit_idle_reset: bool,
 	/// Negotiated idle timeout
 	idle_timeout: Option<Duration>,
-	/// PING interval, derived from [`Self::idle_timeout`] unless configured
-	ping_interval: Option<Duration>,
-	/// The keep-alive [`Self::set_keep_alive`] started, which replaces [`Self::ping_interval`]
+	/// The keep-alive [`Self::set_keep_alive`] started, which replaces the derived PING
 	liveness: Option<Liveness>,
 	/// When the peer was last heard: the latest authenticated packet
 	heard: Instant,
@@ -382,8 +380,6 @@ impl Connection {
 				None | Some(VarInt(0)) => None,
 				Some(dur) => Some(Duration::from_millis(dur.0)),
 			},
-			// Armed only once established, after the peer's parameters set it.
-			ping_interval: None,
 			liveness: None,
 			heard: now,
 			keep_alive_probe: false,
@@ -2893,14 +2889,17 @@ impl Connection {
 	}
 
 	fn reset_keep_alive(&mut self, now: Instant) {
-		// A keep-alive counts only what the peer sends; see [`Self::arm_liveness`].
-		if self.liveness.is_some() {
+		// A keep-alive counts only what the peer sends; see [`Self::arm_liveness`]. The peer's
+		// parameters settle the idle timeout before the connection is established.
+		if self.liveness.is_some() || !self.state.is_established() {
 			return;
 		}
-		let interval = match self.ping_interval {
-			Some(x) if self.state.is_established() => x,
-			_ => return,
-		};
+		// Derived from the deadline the idle timer keeps (see `reset_idle_timeout`), never under
+		// three probe timeouts, so a peer advertising a tiny idle timeout can't set the PING rate.
+		let idle_timeout = self
+			.idle_timeout
+			.map(|timeout| cmp::max(timeout, 3 * self.pto(SpaceId::Data)));
+		let interval = transport::ping_interval(self.config.ping_interval, idle_timeout);
 		// A peer may advertise an idle timeout whose derived interval is too far out to represent;
 		// that keep-alive never fires.
 		match now.checked_add(interval) {
@@ -4654,11 +4653,7 @@ impl Connection {
 	fn set_peer_params(&mut self, params: TransportParameters) {
 		self.streams.set_params(&params);
 		self.idle_timeout = negotiate_max_idle_timeout(self.config.max_idle_timeout(), Some(params.max_idle_timeout));
-		self.ping_interval = Some(transport::ping_interval(self.config.ping_interval, self.idle_timeout));
-		trace!(
-			"negotiated max idle timeout {:?}, ping interval {:?}",
-			self.idle_timeout, self.ping_interval
-		);
+		trace!("negotiated max idle timeout {:?}", self.idle_timeout);
 		if let Some(info) = params.preferred_address {
 			self.rem_cids
 				.insert(NewConnectionId {
