@@ -70,8 +70,10 @@ Next step: reproduce the hang in the downstream app's load test. Run `chains::ch
 30 s back instead of at the oldest group), its processes pinned with `taskset` rather than
 beside busy loops, and both relays at `RUST_LOG=moq_net=trace`. From a failing run's trace,
 find where the downstream relay's `0..K` update goes missing on the subscribe stream: whether
-its write completes (the `encoding` trace fires at buffer time, before the flush), and
-whether the upstream relay decodes and applies it. Then turn that order into a deterministic
+its write completes, and whether the upstream relay decodes and applies it. The `encoding`
+trace fires at buffer time, before the flush, and nothing at `1518f576f7` traces a flush that
+succeeds, so add temporary tracing of each nonempty flush, with its stream and byte offset,
+to tell a pending flush from a completed write. Then turn that order into a deterministic
 seam in the moq tests above, which must hang without the fix.
 
 Guidance, once it reproduces: fix the root cause, never by retry, timer, or
