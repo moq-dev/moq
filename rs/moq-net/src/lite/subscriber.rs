@@ -6609,8 +6609,9 @@ mod tests {
 		}
 	}
 
-	/// A lite-05 SUBSCRIBE_END above every group the feed carried ends the drained copy where it
-	/// says, not past the highest group received, so the groups between stay fetchable upstream.
+	/// A lite-05 SUBSCRIBE_END above every group the feed carried ends the drained copy just past
+	/// the group it names, which may be inclusive, not past the highest group received, so the
+	/// groups up to it stay fetchable upstream.
 	#[kio::test]
 	async fn a_lite05_end_past_the_feed_bounds_the_drained_copy() {
 		let version = Version::Lite05;
@@ -6655,7 +6656,7 @@ mod tests {
 			}
 		})
 		.await;
-		assert_eq!(track.final_key(), Some(6));
+		assert_eq!(track.final_key(), Some(7));
 	}
 
 	/// Answer a SUBSCRIBE under another identity with a finished, empty track, but only read the
@@ -15112,16 +15113,18 @@ impl TrackServeRun {
 							}
 						},
 						ServeEnd::Finished => {
-							// A lite-05 end, possibly inclusive, is declared only once the tail
-							// drained, and no lower than it names, so a group below it this feed
-							// never carried stays fetchable upstream. One at or below a group
-							// received was inclusive: the highest group ends the track instead.
+							// A lite-05 end may be inclusive, so it is declared only once the tail
+							// drained, just past the group it names: every group up to it this feed
+							// never carried stays fetchable upstream, which answers one past an
+							// exclusive end as missing. A higher group received ends the track at
+							// the highest instead.
 							if self.serve.subscriber.version == Version::Lite05
 								&& let Sub::Active(active) = &serve_loop.sub
 								&& let Some(end) = &active.end
+								&& let Some(past) = end.group.checked_add(1)
 							{
 								let error = end.error.clone().map(Error::from);
-								let _ = serve_loop.serving.end_at(Position::group(end.group), error);
+								let _ = serve_loop.serving.end_at(Position::group(past), error);
 							}
 							// Lite-07 declared the end already, which this leaves as it is.
 							let _ = serve_loop.serving.finish_shared();
