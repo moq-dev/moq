@@ -387,6 +387,7 @@ impl Bench {
 		let connect = request(live);
 		let mut end = connect.clone();
 		end.event = Event::End {
+			auth: None,
 			reason: lease::Reason::Shutdown,
 			duration: Duration::ZERO,
 			bytes: Bytes::default(),

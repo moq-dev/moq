@@ -180,7 +180,7 @@ impl Config {
 		if !self.enabled {
 			return Ok(moq_stats::Producer::new(moq_stats::produce::Config::new())?);
 		}
-		let prefix = Path::new(&self.prefix).context("invalid stats.prefix")?;
+		let prefix: moq_net::Prefix = self.prefix.parse().context("invalid stats.prefix")?;
 		let interval = self.interval();
 		// Checked here too, so the error names the config key.
 		anyhow::ensure!(interval != Some(Duration::ZERO), "stats.interval must be non-zero");
