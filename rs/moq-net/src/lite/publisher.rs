@@ -6255,16 +6255,20 @@ impl TrackRun {
 	/// subscriber is owed none of it: a lite-06 track keyed by timestamp holds a gap per group,
 	/// thousands a minute. Only the history this copy vouches for, from where a join with no budget
 	/// would start: a relay's copy below where its own feed starts may still receive the groups a
-	/// wider budget re-offers upstream, and the upstream's drops of the rest. Delivery then starts at
-	/// that group, owing the gaps between the groups re-offered above it.
+	/// wider budget re-offers upstream, and the upstream's drops of the rest. Each group re-offered
+	/// lowers the start as it is served, owing the gaps between them (see [`Self::lower_from`]).
 	fn name_history(&mut self, before: Duration) {
 		let budget = self.track.subscription().widest();
-		if budget == before || self.drop_floor().is_none() {
+		if budget == before {
 			return;
 		}
-		let placed = self.track.join_start(self.floor, budget);
+		let Some(from) = self.drop_floor() else {
+			return;
+		};
+		// The groups the budget re-offers lower the start as they are served; below the first of
+		// them nothing is owed.
+		let placed = self.track.fresh_start(self.floor, budget).min(from);
 		let vouched = self.track.join_start(self.floor, Duration::MAX);
-		self.lower_from(placed);
 		if vouched >= placed {
 			return;
 		}
@@ -7589,9 +7593,17 @@ impl TrackRun {
 				}
 			}
 		}
+		// A lite-06 join naming no start holds a final run until a start lowered to it owes it, as
+		// its scan does (see [`Self::drop_floor`]): a group a wider budget re-offers below the
+		// start may yet lower it. A stale verdict is untold instead, so that group can be served.
+		// Otherwise only a rescan names them again.
+		let hold = self.drop_floor().is_some();
 		for (range, hole) in skipped.iter() {
 			for below in send.gaps(range) {
-				self.track.untell(below);
+				match hold && hole.stale_budget().is_none() {
+					true => self.below.insert(below, hole.clone()),
+					false => self.track.untell(below),
+				}
 			}
 			for part in send.overlapping(range) {
 				let part = part.start.max(range.start)..part.end.min(range.end);
@@ -14106,6 +14118,12 @@ mod serve_group_test {
 		/// update keeping its start names none of the rest: they lie past a group its budget
 		/// skipped, which the subscriber is not owed.
 		async fn new(version: Version, routed: bool) -> Self {
+			Self::fed(version, routed, None).await
+		}
+
+		/// [`Self::new`], a relay's front reading a received copy whose own feed starts at `feed`
+		/// when given, holding the history below it from an earlier feed.
+		async fn fed(version: Version, routed: bool, feed: Option<u64>) -> Self {
 			let mut plain = None;
 			let mut front = None;
 			let track = match routed {
@@ -14120,9 +14138,15 @@ mod serve_group_test {
 						.copy
 				}
 			};
+			if feed.is_some() {
+				track.received();
+			}
 			for key in (0..1000).step_by(20) {
 				write_group(track, key, key);
 				track.drop_groups(key + 1..key + 20, crate::StreamError::NotFound);
+			}
+			if let Some(feed) = feed {
+				track.start_resolved(feed).unwrap();
 			}
 			let subscription = track::Subscription::default().with_max(Duration::from_millis(100));
 			let subscriber = match &front {
@@ -14230,8 +14254,10 @@ mod serve_group_test {
 				false => Vec::new(),
 			};
 			assert_eq!(widened, covered, "{version:?} routed {routed}: a widened budget");
+			// Each group re-offered costs its serve and the gap below it, never a step per run of
+			// the history.
 			assert!(
-				steps <= 2 * covered.len() + 2,
+				steps <= 3 * covered.len() + 2,
 				"{version:?} routed {routed}: {steps} steps to widen"
 			);
 
@@ -14243,6 +14269,65 @@ mod serve_group_test {
 					"{version:?} routed {routed}: gap {key} after a lowered start"
 				);
 			}
+		}
+	}
+
+	/// A relay's copy whose own feed starts above history it holds from an earlier feed vouches
+	/// for none of that history, so a wider budget names what the copy vouches for once and none
+	/// of the rest: the scan holds it below where delivery starts.
+	#[kio::test]
+	async fn a_widened_budget_names_no_history_below_a_copys_feed() {
+		let mut join = GappedJoin::fed(Version::Lite06, true, Some(500)).await;
+		let start = join.start;
+		join.update(None, 200);
+		let mut widened = join.drops().await;
+		widened.sort();
+		let covered: Vec<_> = std::iter::once((500, start - 101))
+			.chain((start - 100..start - 20).step_by(20).map(|key| (key + 1, key + 19)))
+			.collect();
+		assert_eq!(widened, covered);
+	}
+
+	/// A budget changed while the start waits on the source places delivery afresh, so the scan
+	/// judges the history again once the start resolves: it names only the gaps from where delivery
+	/// starts, as a join under that budget would, not a drop per gap and group below.
+	#[kio::test]
+	async fn a_budget_changed_before_the_start_names_no_history() {
+		for version in [Version::Lite05, Version::Lite06] {
+			let mut track = track::Producer::new(
+				Arc::new(broadcast::Info::default()),
+				"test",
+				crate::track::Info::timed(),
+			);
+			track.request_start(Some(0)).unwrap();
+			for key in (0..1000).step_by(20) {
+				write_group(&mut track, key, key);
+				track.drop_groups(key + 1..key + 20, crate::StreamError::NotFound);
+			}
+			let subscriber = track.subscribe(track::Subscription::default().with_max(Duration::from_millis(100)));
+			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
+			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			assert_eq!(run.answer.resolved(), None, "{version:?}: the start waits on the source");
+			run.replace(lite::SubscribeUpdate {
+				wanted_group: None,
+				order: crate::track::Order::Descending,
+				priority: 1,
+				max_delay: Some(Duration::from_millis(200)),
+				ranges: vec![lite::Range::span(None, 0, None, None)],
+			});
+			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			track.start_at(0).unwrap();
+			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+			// Lite-06 serves the groups the wider budget re-offers below the start, which starts
+			// delivery at the lowest and owes the gaps above it; lite-05's start pins the floor.
+			let start = run.answer.resolved().expect("resolved");
+			let mut named = drops(&mut writer, &log, version).await;
+			named.sort();
+			let below = (!version.resolves_start()).then_some((start - 19, start - 1));
+			let owed: Vec<_> = (below.into_iter())
+				.chain((start..1000).step_by(20).map(|key| (key + 1, key + 19)))
+				.collect();
+			assert_eq!(named, owed, "{version:?}: start {start}");
 		}
 	}
 

@@ -3261,6 +3261,23 @@ impl TrackState {
 		from
 	}
 
+	/// The first group held from `placed` up that `budget` leaves fresh, past every one stale:
+	/// where a join reading only what this copy holds now starts. Unlike [`Self::join_start`],
+	/// a key this copy has not accounted for does not stop it, since a group arriving there
+	/// later is not yet owed.
+	fn fresh_start(&self, placed: u64, budget: Duration) -> u64 {
+		let budget = self.max_age_bound().map_or(budget, |bound| budget.min(bound));
+		let edge = self.drift_edge(&Servable::ALL);
+		let mut from = placed;
+		for (&key, _) in self.walked(placed..) {
+			if !self.is_stale(key, &edge, budget) {
+				return key;
+			}
+			from = key.saturating_add(1);
+		}
+		from
+	}
+
 	/// A finite subscription cannot admit a cache whose reach its resumed feed cannot
 	/// bound. Unlimited history still owes it, and one-shot fetches judge their own budget.
 	fn cache_floor(&self, budget: Duration) -> u64 {
@@ -9291,6 +9308,16 @@ impl Consumer {
 		self.with_state(|state| state.map_or(placed, |state| state.read().join_start(placed, budget)))
 	}
 
+	/// The first group held from `placed` up that `budget` leaves fresh, on the copy this handle
+	/// reads; see [`TrackState::fresh_start`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	fn fresh_start(&self, placed: u64, budget: Duration) -> u64 {
+		if let Some(serving) = self.serving() {
+			return serving.fresh_start(placed, budget);
+		}
+		self.with_state(|state| state.map_or(placed, |state| state.read().fresh_start(placed, budget)))
+	}
+
 	/// The first group the declared end excludes whole, or `None` while the track is open ended.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn final_key(&self) -> Option<u64> {
@@ -15113,6 +15140,19 @@ impl Subscriber {
 			Inner::Plain(cursor) => cursor.state.read().join_start(placed, budget),
 			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
 				Some(routes) => routes.serving().map_or(placed, |copy| copy.join_start(placed, budget)),
+				None => placed,
+			},
+		}
+	}
+
+	/// The first group held from `placed` up that `budget` leaves fresh, read on the copy this
+	/// subscriber reads; see [`TrackState::fresh_start`].
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn fresh_start(&self, placed: u64, budget: Duration) -> u64 {
+		match &self.inner {
+			Inner::Plain(cursor) => cursor.state.read().fresh_start(placed, budget),
+			Inner::Resume(_, logical) => match logical.state.read().routes.clone() {
+				Some(routes) => routes.serving().map_or(placed, |copy| copy.fresh_start(placed, budget)),
 				None => placed,
 			},
 		}
