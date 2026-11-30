@@ -629,7 +629,8 @@ public:
 		const std::vector<uint8_t> delta = {0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x33, 0xff};
 		for (int i = 0; i <= deltas; i++) {
 			timestamp_us += 20'000;
-			TestOk(video->write_frame(moq::Frame{i == 0 ? TestH264Keyframe() : delta, Micros(timestamp_us)}),
+			TestOk(video->write_frame(
+				       moq::Frame{i == 0 ? TestH264Keyframe() : delta, Micros(timestamp_us)}),
 			       "write video");
 		}
 	}
