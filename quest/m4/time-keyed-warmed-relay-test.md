@@ -9,7 +9,9 @@ first. That reader still gets the track's first group, not a gap below it.
 ## Plan
 
 Decided 2026-11-24 (maintainer, kixel.ai /quest-run): planned from kixel-ai/kixel.ai#269's follow-ups.
-m4, since it is a test nobody waits on: it passes on `main`.
+m4, since it is a test nobody waits on: it passes on `main`. Since 2026-11-30 the m0 cut
+blocker [relay-lost-range-update](/quest/m0/relay-lost-range-update.md) claims this test as its
+zero-delay case, so don't start this quest on its own.
 
 [kixel-ai/kixel.ai#269](https://github.com/kixel-ai/kixel.ai/pull/269) traced it: the relay
 lowers its downstream START to 0 for the speculative fill below the copy's start, then sends the

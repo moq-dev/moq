@@ -6,8 +6,10 @@ A reader of a time-keyed track behind two relays reads the track in order every 
 holds when a `Live` reader warmed the downstream relay's copy at key `K` first, and the second
 reader subscribes from the oldest group, ascending. The second reader gets `SubscribeStart` at
 0, group `K`, and `SubscribeDrop 0..K`, and its ordered read moves past key 0. It holds under
-any scheduling delay, because each subscription update the downstream relay sends upstream is
-decoded and applied by the upstream relay, in order, and never lost or replaced by a later one.
+any scheduling delay. The upstream relay decodes the downstream relay's subscription updates
+in order, and no demand a reader is still owed is lost on the way. Coalescing stays: a pending
+edit may still fold into a later one, as long as the folded result keeps every range still
+wanted.
 
 Non-goals: a downstream app's workaround, and cache parity between a warmed copy and a cold one
 ([moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) owns that).
@@ -36,8 +38,10 @@ blame once the cause is found, and name it under the PR's `## Caused by`.
    second demand change lands, or delay the upstream relay's read of the subscribe stream.
    Never load the host: no busy loops, no parallel copies, no `stress`. If a seam is missing,
    add the smallest test-only hook to the mock transport (`tests/integration/support/`), not
-   to production code. Confirm the hang matches the trace: the update leaves the downstream
-   relay, but the upstream relay never applies it.
+   to production code. The repro counts when the oldest-first reader stalls at key 0. Then
+   find where the `0..K` edit goes missing, on the same Subscribe Stream: whether the
+   downstream relay's write completes (an `encoding` trace fires before then, and a failed
+   flush discards buffered bytes), and whether the upstream relay decodes it and applies it.
 2. **Fix the root cause.** Don't retry, re-send on a timer, or add a timeout. Places to look
    first, none confirmed:
    - `rs/moq-net/src/lite/subscriber.rs`: `SubStream::edit` advances `live` before
@@ -53,15 +57,16 @@ blame once the cause is found, and name it under the PR's `## Caused by`.
    - The Range ID bookkeeping: `lite::LiveRanges::apply` on the publisher must mirror the
      subscriber's `edit_keyed` edit for edit.
 
-   Follow `REVIEW.md` -> State. The subscriber's record of which ranges are live upstream
-   changes only once the update that carries them is on the wire. Keep it in one state, under
-   one lock, not in a flag beside it. Keep the AGENTS.md cache rule: a reader's delivery never
+   Follow `REVIEW.md` -> State. If the cause is the subscriber's record of which ranges are
+   live upstream running ahead of the wire, that record changes only once the update that
+   carries them is on the wire, kept in one state under one lock, not in a flag beside it. If
+   the cause is on the publisher side, fix it there and leave the subscriber alone. Keep the AGENTS.md cache rule: a reader's delivery never
    depends on what the warmed copy holds. A range the copy can't answer is asked upstream
    and waited on, and a held `K` does not stand in for `SubscribeDrop 0..K`. If `js/net`'s
    subscriber shares the faulty pattern, fix it in the same PR.
 3. **Regression test.** The repro becomes the test: no sleeps, and it fails on every run
-   without the fix, since the delay seam, not timing luck, sets the order. Add a zero-delay case beside the delayed one. That
-   zero-delay case is the unloaded scenario of
+   without the fix, since the delay seam, not timing luck, sets the order. Add a zero-delay
+   case beside the delayed one. That case is the unloaded scenario of
    [the m4 quest](/quest/m4/time-keyed-warmed-relay-test.md). Fold it in: delete that quest
    in this PR, and drop its `Related` link from
    [moq-net-publisher-accounting](/quest/m2/moq-net-publisher-accounting.md). If the cause is

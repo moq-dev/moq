@@ -303,6 +303,8 @@ Decided 2026-11-28 (maintainer, `/quest-plan` of the pre-freeze `moq-lite-07` vs
 
 - [Prove lite-07 wire-affecting implicit invariants or fix counterexamples](/quest/m2/lite07-wire-invariants.md) - extracts and proves strict lite-07 wire-affecting invariants (or fixes counterexamples) with `kio::model` and Verus before the wire freezes
 
+- [A range update a relay forwards upstream always reaches the upstream relay](/quest/m0/relay-lost-range-update.md) - its diagnosis may need a lite-07-wip wire change, which must land before the freeze
+
 ## Related
 
 - [Takeover](/quest/m4/group-takeover.md) - a later lite version may let a group stream take over for another group; lite-07 freezes without it (maintainer, 2026-11-13)
