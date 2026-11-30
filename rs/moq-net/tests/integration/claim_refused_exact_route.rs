@@ -1,12 +1,13 @@
 #![cfg(feature = "async")]
 
-//! A track a claim route refuses by identity ends once the exact route wins its path.
+//! A track a claim route refuses ends once the exact route wins its path.
 //!
-//! Node `B` claims `mesh/B` and announces `mesh/B/renew/.client` on its own identity. A
-//! viewer on relay `R` that asks for the track before the announcement reaches `R` resolves
-//! through the claim, whose identity `B` has no route for at that path, so `B` refuses the
-//! track `Unroutable`. The announcement then makes another identity win the path: the
-//! viewer's front must not ask the claim again, or the track hangs.
+//! Node `B` claims `mesh/B` and announces `mesh/B/renew/.client` on an identity of its own.
+//! A viewer that asks for the track before the announcement reaches it resolves through the
+//! claim and subscribes naming the claim's identity, which `B` refuses `Unroutable` for that
+//! path. The announcement then makes another identity win the path: the viewer's front must
+//! not ask the claim again, and a relay between them must pass the refusal on, or the track
+//! hangs.
 
 use crate::support;
 use support::AppendNext;
@@ -42,10 +43,10 @@ async fn link(from: &origin::Producer, to: &origin::Producer) -> MockPair {
 	connect_mock(options).await
 }
 
-#[kio::test]
-async fn a_track_the_claim_refused_ends_once_the_exact_route_wins() {
-	let relay = produce_origin(1);
-	let node = produce_origin(2);
+/// Node `B`'s claim over `mesh/B`, which covers every path beneath it and answers none: each
+/// request it gets is refused. It names an identity, since a default claim lends its own to
+/// the exact route, which then answers the viewer through the claim.
+fn refusing_claim(node: &origin::Producer) -> Rc<origin::Claim> {
 	let claim = Rc::new(
 		node.claim(
 			"mesh/B",
@@ -53,25 +54,17 @@ async fn a_track_the_claim_refused_ends_once_the_exact_route_wins() {
 		)
 		.unwrap(),
 	);
-	// The claim covers every path beneath it and answers none: each request it gets is refused.
 	let handler = claim.clone();
 	drop(kio::clock::sim::spawn(async move {
 		while let Some(request) = handler.requested().await {
 			drop(request);
 		}
 	}));
-	let _link = link(&node, &relay).await;
-	kio::clock::sleep(LATENCY * 5).await;
+	claim
+}
 
-	// The viewer asks first, through the claim, which refuses. The node announces the exact route
-	// while the refusal is on its way, so it reaches the relay only after the refusal did.
-	let viewer = relay.consume();
-	let read = kio::clock::sim::spawn(async move {
-		let broadcast = viewer.request(PATH, None).await?;
-		let mut subscription = broadcast.track("video").unwrap().subscribe(None).await?;
-		subscription.recv_group().await.map(|_| ())
-	});
-	kio::clock::sleep(LATENCY * 3 / 2).await;
+/// Announce the exact route on `node`, whose `video` track holds one frame.
+fn announce(node: &origin::Producer) -> (origin::Route, track::Producer) {
 	let route = node.route(PATH, origin::RouteOptions::hidden()).unwrap();
 	let producer = route
 		.broadcast()
@@ -83,7 +76,24 @@ async fn a_track_the_claim_refused_ends_once_the_exact_route_wins() {
 	let group = producer.append_next(b"x".to_vec()).unwrap();
 	group.finish().unwrap();
 	route.announce().unwrap();
+	(route, producer)
+}
 
+/// Ask `viewer` for the track in the background.
+fn read(viewer: &origin::Producer) -> kio::clock::sim::JoinHandle<Result<(), moq_net::Error>> {
+	let viewer = viewer.consume();
+	kio::clock::sim::spawn(async move {
+		let broadcast = viewer.request(PATH, None).await?;
+		let mut subscription = broadcast.track("video").unwrap().subscribe(None).await?;
+		subscription.recv_group().await.map(|_| ())
+	})
+}
+
+/// The track ends `Unroutable`, and a new request reads the winner's.
+async fn assert_refused_then_winner(
+	read: kio::clock::sim::JoinHandle<Result<(), moq_net::Error>>,
+	viewer: &origin::Producer,
+) {
 	let ended = kio::clock::timeout(Duration::from_secs(10), read)
 		.await
 		.expect("the track hung")
@@ -98,9 +108,45 @@ async fn a_track_the_claim_refused_ends_once_the_exact_route_wins() {
 	);
 
 	// The requester resolves the winner anew, on a fresh front.
-	let broadcast = relay.consume().request(PATH, None).await.unwrap();
+	let broadcast = viewer.consume().request(PATH, None).await.unwrap();
 	let mut subscription = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut group = subscription.recv_group().await.unwrap().expect("a group");
 	let frame = group.read_frame().await.unwrap().expect("a frame");
 	assert_eq!(&frame.payload[..], b"x");
+}
+
+/// The viewer's own front is refused, then learns of the exact route: it was stranded on the
+/// claim, and asked it again.
+#[kio::test]
+async fn a_track_the_claim_refused_ends_once_the_exact_route_wins() {
+	let viewer = produce_origin(1);
+	let node = produce_origin(2);
+	let _claim = refusing_claim(&node);
+	let _link = link(&node, &viewer).await;
+	kio::clock::sleep(LATENCY * 5).await;
+
+	// The viewer asks first, and the node announces while the refusal is on its way, so the
+	// announcement reaches the viewer only after the refusal did.
+	let read = read(&viewer);
+	kio::clock::sleep(LATENCY * 3 / 2).await;
+	let _exact = announce(&node);
+	assert_refused_then_winner(read, &viewer).await;
+}
+
+/// A relay between them learns of the exact route before the viewer's subscription arrives,
+/// so its front for the claim's identity is refused with the winner known, and passes the
+/// refusal on; the viewer learns of the exact route first and was left waiting on the relay.
+#[kio::test]
+async fn a_relay_passes_the_claims_refusal_on_once_the_exact_route_wins() {
+	let viewer = produce_origin(1);
+	let relay = produce_origin(2);
+	let node = produce_origin(3);
+	let _claim = refusing_claim(&node);
+	let _links = [link(&node, &relay).await, link(&relay, &viewer).await];
+	kio::clock::sleep(LATENCY * 5).await;
+
+	let _exact = announce(&node);
+	kio::clock::sleep(LATENCY / 2).await;
+	let read = read(&viewer);
+	assert_refused_then_winner(read, &viewer).await;
 }
