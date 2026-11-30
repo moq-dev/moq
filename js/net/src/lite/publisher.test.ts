@@ -6490,6 +6490,9 @@ test("lite-07 origin with no fill handler finds a fetched group it skipped not f
 		for (const responses of [await first.responses, await second.responses]) {
 			expect(responses.some((resp) => "drop" in resp)).toBe(false);
 		}
+		// A group stream is independent of its subscribe stream, so it can still be in flight once the
+		// responses end.
+		await settle();
 		expect(served.filter((key) => key === 2n)).toEqual([2n, 2n]);
 	} finally {
 		pair.client.close();
@@ -6598,6 +6601,8 @@ test("lite-07 origin counts a fetch of the history it holds as no demand", async
 		expect(track.demand().wanted.peek()).toBe(true);
 		write(2n);
 		expect((await past).some((resp) => "drop" in resp)).toBe(false);
+		// The group stream can still be in flight once its subscribe stream ends.
+		await settle();
 		expect(served).toEqual([0n, 1n, 2n]);
 	} finally {
 		watching();
