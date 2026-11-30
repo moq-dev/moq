@@ -4057,6 +4057,7 @@ dependencies = [
  "futures",
  "kio",
  "moq-crypto",
+ "moq-json",
  "moq-net",
  "object_store",
  "percent-encoding",

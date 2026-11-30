@@ -65,6 +65,7 @@ mod error;
 /// The `.info` object holding a track's immutable properties.
 pub mod info;
 mod layout;
+pub mod log;
 #[cfg(test)]
 mod mock;
 mod path;

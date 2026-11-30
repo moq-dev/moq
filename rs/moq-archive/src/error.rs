@@ -81,6 +81,14 @@ pub enum Error {
 	#[error("frame timing does not match the track")]
 	Timing,
 
+	/// SPIKE: another writer already stored a durable track's frame at this sequence.
+	#[error("fenced at sequence {0}")]
+	Fenced(u64),
+
+	/// SPIKE: a durable track's stored frames start without a keyframe.
+	#[error("no keyframe")]
+	NoKeyframe,
+
 	/// The source broadcast or one of its tracks failed.
 	#[error("source: {0}")]
 	Source(String),
