@@ -7382,7 +7382,10 @@ mod tests {
 		kio::clock::sleep(crate::tail::GRACE * 2).await;
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		assert!(!fills.recovering(), "the stalled recovery ended");
-		assert!(fills.is_empty(), "the fill owing 2..4 was answered, not handed to FETCH");
+		assert!(
+			fills.is_empty(),
+			"the fill owing 2..4 was answered, not handed to FETCH"
+		);
 	}
 
 	/// A lite-06 publisher that finished the track FINs a recovery before the group streams
@@ -15631,7 +15634,6 @@ impl ServeLoop {
 			self.feed_fetches.push(fill, &self.serving.consume());
 		}
 	}
-
 
 	fn new(serve: &TrackServe, request: track::Request, info: track::Info) -> Self {
 		// Register the fetch handler before accepting: `accept` releases the request's own
