@@ -176,6 +176,7 @@ Provisional registrations in the "MOQ Properties" registry ({{moqt}}) from the F
 - Replaced LOC's `TIMESCALE` (`0x08`) with dedicated Track Property `ID_TIMESCALE` (`0x40B70`) so ID-timed tracks and LOC tracks coexist cleanly.
 - Added per-object transport decode timestamps via `Object ID` and optional `TIMESTAMP_TIE` (`0x40B72`): `timestamp = Group ID + Object ID - TIMESTAMP_TIE`.
 - A group's timestamps never decrease; B-frame streams stamp decode time.
+- Removed the relay rule for raising decreasing object timestamps from other protocols.
 - Object IDs are derived from a group's first object, so every copy of a group yields the same IDs.
 - A relay holding a group that lacks an object derives IDs only for the objects before it.
 - A group starts at its first object's timestamp, so that object is `Object ID = 0` with no `TIMESTAMP_TIE`, and a receiver refuses a group whose first object misses its Group ID.
