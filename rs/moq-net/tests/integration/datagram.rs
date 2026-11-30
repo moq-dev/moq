@@ -414,7 +414,8 @@ async fn a_lite_06_mixed_name_keeps_both_kinds_over_moq_transport() {
 		.unwrap();
 	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 	assert_eq!(&datagram.payload[..], b"datagram");
-	assert_eq!(datagram.timestamp, millis(9));
+	// The lite-06 hop dropped the wire timestamp, so the key stands in.
+	assert_eq!(datagram.timestamp, Timestamp::unscaled(millis(9).value()));
 
 	track.write_frame(Frame::new(millis(2), &b"frame"[..])).unwrap();
 	let mut group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
@@ -564,7 +565,8 @@ async fn lite05_and_lite06_answer_a_datagram_request_beside_a_silent_stream_hand
 			.unwrap();
 		let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 		assert_eq!(&datagram.payload[..], b"requested", "{version}");
-		assert_eq!(datagram.timestamp, Timestamp::unscaled(datagram.sequence), "{version}");
+		// The wire timestamp is dropped on receipt, so the sequence, the sender's key, stands in.
+		assert_eq!(datagram.timestamp, Timestamp::unscaled(millis(1).value()), "{version}");
 	}
 }
 
@@ -612,7 +614,7 @@ async fn an_old_subscriber_reaches_a_datagram_track_through_a_lite07_relay() {
 		.unwrap();
 	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 	assert_eq!(&datagram.payload[..], b"relayed");
-	assert_eq!(datagram.timestamp, Timestamp::unscaled(datagram.sequence));
+	assert_eq!(datagram.timestamp, Timestamp::unscaled(millis(4).value()));
 }
 
 /// A relay's upstream datagram subscription outlives its last demanding reader while an old
@@ -791,7 +793,12 @@ async fn a_datagram_sent_right_behind_its_answer_arrives() {
 				.await
 				.unwrap_or_else(|err| panic!("{version} finish={finish}: {err:?}"))
 				.unwrap_or_else(|| panic!("{version} finish={finish}: the datagram was dropped"));
-			assert_eq!(datagram.timestamp, millis(1), "{version}");
+			// Lite-05/06 drop the wire timestamp on receipt, so the sequence, the sender's key, stands in.
+			let expected = match matches!(version, "moq-lite-05" | "moq-lite-06") {
+				true => Timestamp::unscaled(millis(1).value()),
+				false => millis(1),
+			};
+			assert_eq!(datagram.timestamp, expected, "{version}");
 			assert_eq!(&datagram.payload[..], b"first", "{version}");
 			if finish {
 				assert!(recv(&mut consumer).await.unwrap().is_none(), "{version}");

@@ -3889,7 +3889,7 @@ export class Subscriber {
 		// A lite-05/06 datagram's wire timestamp is dropped, so its sequence stands in as the key.
 		const timestamp =
 			entry.timescale === undefined
-				? Time.Timestamp.unscaled(hasDatagramTracks(this.version) ? dg.timestamp : dg.sequence)
+				? Time.Timestamp.unscaled(dg.sequence ?? dg.timestamp)
 				: new Time.Timestamp(toNumber(dg.timestamp), entry.timescale);
 		const datagram = { timestamp, payload: dg.payload };
 		// Lite-05/06 name a sequence, which a hop to a peer of those versions sends again.

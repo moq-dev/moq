@@ -6727,7 +6727,7 @@ async fn datagrams_cross_a_default_connection() {
 		.unwrap();
 	let consumer = remote.datagrams("events".into()).unwrap();
 	// A lite-06 receiver drops the wire's timestamps, so the track is scale-less and a datagram
-	// carries its sequence.
+	// carries its sequence, the sender's key.
 	assert_eq!(consumer.info().await.unwrap().timescale, None);
 	producer.priority_changed(None).await.unwrap();
 	producer
@@ -6745,7 +6745,7 @@ async fn datagrams_cross_a_default_connection() {
 		.unwrap()
 		.unwrap();
 	assert_eq!(datagram.payload, b"tick");
-	assert_eq!(datagram.timestamp, MoqTimestamp { value: 0, scale: None });
+	assert_eq!(datagram.timestamp, MoqTimestamp { value: 1, scale: None });
 	assert!(matches!(session.state().phase, MoqConnectionPhase::Connected { version } if version == "moq-lite-06"));
 }
 

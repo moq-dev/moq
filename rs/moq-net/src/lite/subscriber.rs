@@ -1068,8 +1068,7 @@ impl Subscriber {
 			Some(scale) => {
 				Timestamp::new(dg.timestamp, scale).map_err(|_| Error::BoundsExceeded(crate::coding::BoundsExceeded))?
 			}
-			None if self.version.has_datagram_tracks() => Timestamp::unscaled(dg.timestamp),
-			None => Timestamp::unscaled(dg.sequence),
+			None => Timestamp::unscaled(dg.sequence.unwrap_or(dg.timestamp)),
 		};
 		let datagram = crate::datagram::Datagram::new(timestamp, dg.payload);
 		// Lite-05/06 name a sequence, which a hop to a peer of those versions sends again.
