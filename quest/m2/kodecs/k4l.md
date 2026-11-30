@@ -20,6 +20,12 @@ moq-video depends on `k4l` by version
   Nightly (`.github/workflows/nightly.yml`) runs them with `CI_STRICT=1`, so a
   missing vivid node fails instead of skipping. moq's Nightly `rs v4l2` job
   keeps only moq-video's.
+- Decided 2026-11-30 (maintainer, /quest-run,
+  https://github.com/moq-dev/kodecs/pull/11#issuecomment-7293234787): ✅
+  kodecs#11 lands by admin merge with a merge commit, bypassing the squash
+  merge queue, once `just ci` passes on its head, so the moved history
+  survives (rejected: switching the queue to merge commits for the move
+  period; squashing, which loses the history).
 - The libv4l-rs vendor sync (last checked through `30f6dbae`) moved to
   kodecs's `quest/m1/vendor-sync-v4l.md`.
 
