@@ -13,6 +13,9 @@ use tokio::net::TcpStream;
 // One byte of credit, expressed in bits times nanoseconds per second. Keeping the
 // fractional credit allows any bitrate, including less than one byte per second.
 const BYTE: u128 = 8_000_000_000;
+// Once the burst is spent, earn a short batch before reading again. Low rates
+// still progress a byte at a time, and small caller buffers don't wait for more.
+const READ_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A TCP stream whose reads follow a live bitrate limit, applying TCP backpressure.
 ///
@@ -45,26 +48,22 @@ impl Receive {
 
 	fn configure(&mut self) -> io::Result<()> {
 		let socket = SockRef::from(&self.stream);
-		let initial = match self.initial_buffer {
-			Some(initial) => initial,
-			None => {
-				let initial = socket.recv_buffer_size()?;
-				// Linux reports double the requested size for kernel bookkeeping.
-				let initial = if cfg!(target_os = "linux") {
-					initial / 2
-				} else {
-					initial
-				};
-				self.initial_buffer = Some(initial);
-				initial
+		let uncapped = if cfg!(target_os = "linux") {
+			// An explicit SO_RCVBUF turns off Linux autotuning. Ask the kernel for
+			// its configured maximum when lifting a cap.
+			MAX_RECV_BUFFER
+		} else {
+			match self.initial_buffer {
+				Some(initial) => initial,
+				None => *self.initial_buffer.insert(socket.recv_buffer_size()?),
 			}
 		};
 		let now = clock::now();
 		let next = self.cap.map(|cap| Bucket::new(cap, now, self.bucket.as_mut()));
-		let size = next.as_ref().map_or(initial, |bucket| {
-			let bytes = usize::try_from(bucket.burst().div_ceil(BYTE)).unwrap_or(usize::MAX);
-			initial.min(bytes.max(1))
-		});
+		let size = match &next {
+			Some(bucket) => bucket.burst().div_ceil(BYTE).clamp(1, MAX_RECV_BUFFER as u128) as usize,
+			None => uncapped,
+		};
 		socket.set_recv_buffer_size(size)?;
 		self.bucket = next;
 		self.timer = None;
@@ -96,8 +95,9 @@ impl AsyncRead for Receive {
 		let now = clock::now();
 		bucket.refill(now);
 		let available = usize::try_from(bucket.credit / BYTE).unwrap_or(usize::MAX);
-		if available == 0 {
-			let at = now.saturating_add(bucket.wait_for_byte());
+		let target = bucket.read_target(buf.remaining());
+		if available < target {
+			let at = now.saturating_add(bucket.wait_for(target));
 			let timer = this.timer.get_or_insert_with(|| clock::sleep_until(at));
 			if timer.deadline() != at {
 				timer.reset(at);
@@ -108,7 +108,6 @@ impl AsyncRead for Receive {
 			}
 			return Poll::Pending;
 		}
-		this.timer = None;
 		let mut limited = buf.take(available);
 		ready!(Pin::new(&mut this.stream).poll_read(cx, &mut limited))?;
 		let read = limited.filled().len();
@@ -146,6 +145,9 @@ impl AsyncWrite for Receive {
 		Pin::new(&mut self.stream).poll_shutdown(cx)
 	}
 }
+
+// SO_RCVBUF takes a signed int, and Linux doubles it for bookkeeping.
+const MAX_RECV_BUFFER: usize = i32::MAX as usize / 2;
 
 struct Bucket {
 	cap: Cap,
@@ -187,8 +189,14 @@ impl Bucket {
 		self.last = now;
 	}
 
-	fn wait_for_byte(&self) -> Duration {
-		let nanos = (BYTE - self.credit).div_ceil(u128::from(self.cap.rate.as_bps()));
+	fn read_target(&self, remaining: usize) -> usize {
+		let rate = u128::from(self.cap.rate.as_bps());
+		let batch = (rate * READ_INTERVAL.as_nanos()).min(self.burst()) / BYTE;
+		batch.clamp(1, remaining as u128) as usize
+	}
+
+	fn wait_for(&self, bytes: usize) -> Duration {
+		let nanos = (bytes as u128 * BYTE - self.credit).div_ceil(u128::from(self.cap.rate.as_bps()));
 		Duration::from_nanos(nanos as u64)
 	}
 }
@@ -207,7 +215,7 @@ mod tests {
 		bucket.credit -= BYTE;
 		let ms = |ms| start.saturating_add(Duration::from_millis(ms));
 		bucket.refill(ms(1000));
-		assert_eq!(bucket.wait_for_byte(), Duration::from_nanos(1_666_666_667));
+		assert_eq!(bucket.wait_for(1), Duration::from_nanos(1_666_666_667));
 
 		let mut bucket = Bucket::new(Cap::new(Rate::from_bps(9)), ms(2000), Some(&mut bucket));
 		assert_eq!(bucket.credit, 6_000_000_000, "a cap change preserves earned credit");
@@ -215,6 +223,18 @@ mod tests {
 		assert_eq!(bucket.credit / BYTE, 1);
 		bucket.refill(ms(90_000));
 		assert_eq!(bucket.credit, bucket.burst(), "idle time cannot bank extra credit");
+	}
+
+	#[kio::test]
+	async fn spent_burst_refills_in_batches_at_high_rates() {
+		let start = clock::now();
+		let mut bucket = Bucket::new(Cap::new(Rate::from_mbps(4)), start, None);
+		bucket.credit = 0;
+		assert_eq!(bucket.read_target(8192), 5000);
+		assert_eq!(bucket.read_target(1024), 1024);
+		bucket.refill(start.saturating_add(Duration::from_micros(2)));
+		assert_eq!(bucket.credit, BYTE);
+		assert_eq!(bucket.wait_for(5000), READ_INTERVAL - Duration::from_micros(2));
 	}
 
 	#[tokio::test]
