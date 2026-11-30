@@ -10,7 +10,7 @@
 diff --git a/rs/moq-quic/src/connection/mod.rs b/rs/moq-quic/src/connection/mod.rs
 --- a/rs/moq-quic/src/connection/mod.rs
 +++ b/rs/moq-quic/src/connection/mod.rs
-@@ -721,9 +721,7 @@ impl Connection {
+@@ -727,9 +727,7 @@
  		// No datagram may outgrow what the anti-amplification limit has left (RFC 9000 §8.1). A
  		// smaller one still goes out, so a path MTU past the whole budget cannot stall the
  		// handshake.
@@ -20,8 +20,8 @@ diff --git a/rs/moq-quic/src/connection/mod.rs b/rs/moq-quic/src/connection/mod.
 +		// MUTATION: datagrams keep the full path MTU, whatever budget is left.
  		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
  		let min_mtu = Ord::min(self.config.min_mtu, mtu);
- 
-@@ -959,7 +957,8 @@ impl Connection {
+ 		// What this path owes besides the connection's frames, read while it is at hand
+@@ -975,7 +973,8 @@
  				let datagram = segment_size.max(min_packet_space(space_id) + tag_len);
  				let built = (segment_size * num_datagrams) as u64;
  				let p = &mut self.paths[path];
