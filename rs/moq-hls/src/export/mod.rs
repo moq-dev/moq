@@ -2750,24 +2750,50 @@ mod tests {
 				catalog.next_timestamp(),
 			)
 			.unwrap();
-		let mut video = Gops {
-			track: broadcast
-				.broadcast()
-				.create_track("video0", timed().with_timescale(moq_net::Timescale::MICRO))
-				.unwrap(),
-		};
+		let video = broadcast
+			.broadcast()
+			.create_track("video0", moq_net::track::Info::default().with_max_age(None))
+			.unwrap();
 		let broadcaster = Broadcaster::spawned(crate::resolved(&relay, "live").await, Config::default());
-		for (pts, frames) in [(0, 2), (1000, 1), (2000, 4), (4000, 2), (5000, 3)] {
-			video.group(pts, frames);
-		}
-		video.finish();
-		broadcaster.advertised().await;
-		let rendition = broadcaster.rendition(Kind::Video, "video0").unwrap();
+		let Some(renditions::Event::Added(rendition)) = broadcaster.renditions().next().await.unwrap() else {
+			panic!("the catalog did not list the rendition");
+		};
 		let mut preserved = rendition.segments();
+		let mut demand = video.demand();
+		{
+			let mut first = std::pin::pin!(preserved.peek());
+			tokio::select! {
+				_ = first.as_mut() => panic!("a segment before publishing media"),
+				_ = async { while !demand.wanted_changed().await.unwrap() {} } => {}
+			}
+			for (sequence, (pts, frames)) in [(0, 2), (1000, 1), (2000, 4), (4000, 2), (5000, 3)]
+				.into_iter()
+				.enumerate()
+			{
+				// The sequence names the group; only the hang container carries presentation time.
+				let mut frames = (0..frames).map(|index| {
+					let sample = vp8_frame((pts + index * 200) * 1000, index == 0);
+					let wire = hang::container::Frame {
+						timestamp: sample.timestamp,
+						payload: sample.payload,
+					};
+					let mut payload = bytes::BytesMut::new();
+					wire.encode(&mut payload).unwrap();
+					Frame::new(moq_net::Timestamp::unscaled(sequence as u64), payload.freeze())
+				});
+				let mut group = video.append_group(frames.next().unwrap()).unwrap();
+				for frame in frames {
+					group.write_frame(frame).unwrap();
+				}
+				group.finish().unwrap();
+			}
+			assert_eq!(first.await.unwrap().unwrap().segment, 0);
+		}
 		assert!(
 			preserved.init().await.unwrap().is_some(),
 			"init from an inline keyframe"
 		);
+		let _video = video.finish().unwrap();
 		for (number, count) in [(0, 3), (1, 4), (2, 5)] {
 			assert_eq!(preserved.peek().await.unwrap().unwrap().segment, number);
 			let segment = preserved.next().await.unwrap().expect("a recorded segment");
