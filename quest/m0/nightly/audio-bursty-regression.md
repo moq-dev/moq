@@ -42,7 +42,7 @@ and [moq-dev/moq#9578](https://github.com/moq-dev/moq/pull/9578) (Opus concealme
 
 Public API: none expected. Wire: none expected.
 
-Updated 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes): [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) (the `lite-05/06` drop-floor workaround for 5,000 sparse timestamp-key drops) is closed as superseded by [drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md) (dropping `lite-05/06` timestamps and `Rekey`), [lite07-finalize](/quest/m2/lite07-finalize.md) (making `lite-07` the default), and [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md). Re-verify the bursty Nightly rows once those land, including a run with `lite-06` forced and sparse wire IDs (since `lite-07` publishers still write their group keys into `lite-06` headers on egress).
+Updated 2026-11-29 (maintainer, `/quest-plan` on `moq-net` root causes): [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) (the `lite-05/06` drop-floor workaround for 5,000 sparse timestamp-key drops) is closed as superseded by drop-lite06-rekey-and-timestamps (dropping `lite-05/06` timestamps and `Rekey`), [lite07-finalize](/quest/m2/lite07-finalize.md) (making `lite-07` the default), and [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md). Re-verify the bursty Nightly rows once those land, including a run with `lite-06` forced and sparse wire IDs (since `lite-07` publishers still write their group keys into `lite-06` headers on egress).
 
 ## Waiting
 

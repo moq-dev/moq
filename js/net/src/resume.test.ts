@@ -3338,24 +3338,6 @@ for (const [name, before, after] of [
 	});
 }
 
-// `unchecked` records how a copy arrived (lite-05/06), so it splices beside a lite-07 copy.
-test("a replacement differing only in unchecked takes over", async () => {
-	const { a, b, swap, active, close } = await setup();
-	const old = defined(a.createTrack("seq", { unchecked: true, maxAge: null }));
-	const tb = copy(b);
-	const sub = active.track("seq").subscribe();
-	await sub.info();
-	await swap();
-	tb.write(0n);
-	old.abort(new StreamError(StreamCode.SessionClosed));
-	await settle();
-	expect(sub.closed.peek()).toBeUndefined();
-	expect(drain(sub)).toEqual([0n]);
-
-	sub.close();
-	close();
-});
-
 // Mirrors `a_replacement_aborted_after_its_answer_keeps_the_incumbent` in rs/moq-net/src/model/origin.rs.
 test("a replacement that answers and then aborts before its first group leaves the incumbent serving", async () => {
 	const { a, b, swap, active, close } = await setup();

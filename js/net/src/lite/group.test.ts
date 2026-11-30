@@ -3,8 +3,7 @@ import { FrameTooLarge, ProtocolViolation, StreamCode, StreamError } from "../er
 import { Producer } from "../group.ts";
 import { hooks } from "../internal.ts";
 import { concat, encodeVarint, Reader, Writer } from "../stream.ts";
-import { Timescale, Timestamp } from "../time.ts";
-import { authoredInfo } from "../track.ts";
+import { Timestamp } from "../time.ts";
 import { RESERVED } from "../util/key.ts";
 import { MAX_FRAME_BYTES } from "../util/limits.ts";
 import * as Varint from "../varint.ts";
@@ -51,30 +50,28 @@ test("every frame in a chunk reaches the reader before it wakes", async () => {
 	await done;
 });
 
-test("frames split at every byte keep their payloads and timestamps", async () => {
+test("frames split at every byte keep their payloads and drop their timestamps", async () => {
 	const producer = new Producer(0n);
 	const consumer = producer.consume();
 	// Deltas wide enough for multi-byte varints, and one that steps back, as a lite-05/06
-	// publisher's B-frames may: an unchecked copy takes it.
+	// publisher's B-frames may: the receiver drops them all.
 	const frames = [
 		{ delta: 100, payload: [1] },
 		{ delta: 20_000, payload: [2, 2] },
 		{ delta: -50, payload: [] },
 		{ delta: 0, payload: Array.from({ length: 300 }, () => 4) },
 	];
-	hooks.bindGroupTimed(producer, authoredInfo({ timescale: Timescale(SCALE), unchecked: true }));
 	const bytes = encode(frames);
 	const chunks = Array.from(bytes, (byte) => new Uint8Array([byte]));
 
 	await readFrames(streamOf(chunks), producer, { scale: SCALE });
 	producer.finish();
 
-	let ts = 0;
-	for (const { delta, payload } of frames) {
+	for (const { payload } of frames) {
 		const frame = await consumer.readFrame();
-		ts += delta;
 		expect(frame?.payload).toEqual(new Uint8Array(payload));
-		expect(frame?.timestamp?.value).toBe(ts);
+		// A bare timestamp: the group's key.
+		expect(frame?.timestamp).toEqual(Timestamp.unscaled(0));
 	}
 	expect(await consumer.readFrame()).toBeUndefined();
 });
@@ -131,8 +128,7 @@ test.each([Version.DRAFT_06, Version.DRAFT_07])("a FRAME round-trips on %s", asy
 	else expect(Array.from(first.subarray(first.length - 2))).toEqual([1, 1]);
 
 	const producer = new Producer(0n);
-	// Only lite-05/06 may step back, and only into an unchecked copy.
-	if (!lengthFirst) hooks.bindGroupTimed(producer, authoredInfo({ timescale: Timescale(SCALE), unchecked: true }));
+	// Only lite-05/06 may step back, which their receivers drop with every timestamp.
 	const consumer = producer.consume();
 	await readFrames(streamOf(encoded, version), producer, { scale: SCALE, lengthFirst });
 	producer.finish();
@@ -141,7 +137,8 @@ test.each([Version.DRAFT_06, Version.DRAFT_07])("a FRAME round-trips on %s", asy
 		const frame = await consumer.readFrame();
 		ts += Number(delta);
 		expect(frame?.payload).toEqual(new Uint8Array(payload));
-		expect(frame?.timestamp?.value).toBe(ts);
+		if (lengthFirst) expect(frame?.timestamp?.value).toBe(ts);
+		else expect(frame?.timestamp).toEqual(Timestamp.unscaled(0));
 	}
 	expect(await consumer.readFrame()).toBeUndefined();
 
@@ -152,7 +149,7 @@ test.each([Version.DRAFT_06, Version.DRAFT_07])("a FRAME round-trips on %s", asy
 	)) as WireFrame;
 	expect(decoded.size).toBe(2);
 	expect(decoded.inflated).toBe(9);
-	expect(decoded.timestamp?.value).toBe(7);
+	expect(decoded.timestamp?.value).toBe(lengthFirst ? 7 : undefined);
 	expect(decoded.payload).toEqual(new Uint8Array([5, 6]));
 });
 
@@ -241,7 +238,7 @@ test("a lite-07 GROUP_END counts from the stream's last timestamp", async () => 
 });
 
 // Lite-07's frame 0 carries no delta, sitting at the Group Start; later ones count unsigned from the
-// frame before. Before lite-07 the first delta counts from 0.
+// frame before. Before lite-07 the deltas are dropped, and a frame carries its group's key.
 test("a lite-07 frame 0 sits at the group's start", async () => {
 	const producer = new Producer(1000n);
 	const consumer = producer.consume();
@@ -254,8 +251,8 @@ test("a lite-07 frame 0 sits at the group's start", async () => {
 
 	const older = new Producer(1000n);
 	const read = older.consume();
-	await readFrames(streamOf([encode([{ delta: 1000, payload: [7] }])]), older, { scale: SCALE });
-	expect((await read.readFrame())?.timestamp?.value).toBe(1000);
+	await readFrames(streamOf([encode([{ delta: 5000, payload: [7] }])]), older, { scale: SCALE });
+	expect((await read.readFrame())?.timestamp).toEqual(Timestamp.unscaled(1000));
 });
 
 // A resumed stream (Frame Start above 0) has no frame 0, and counts its first unsigned delta from the

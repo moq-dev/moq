@@ -90,9 +90,9 @@ pub fn ingest(data: &[u8]) -> bool {
 	let (session, info, body) = match selector % 2 {
 		0 => {
 			let version = super::LITE_VERSIONS[(*selector as usize / 2) % super::LITE_VERSIONS.len()];
-			// The track arrives timed exactly when the wire stamps it: never before Lite05,
-			// always on Lite05/06 (an untimed one carries its keys), as declared after.
-			let timed = version.wire_timescale(timed.then_some(Timescale::MILLI)).is_some();
+			// The track arrives timed exactly when the wire carries its media time: only on
+			// lite-07. Lite05/06 stamp every frame, but a copy drops them and stays scale-less.
+			let timed = timed && version.has_group_end();
 			// Only the `ietf` extension carries a Version, and only on a track that has one.
 			let draft = draft.filter(|_| settings & 0x10 != 0 && version.has_ietf());
 			let session = Session::Lite {

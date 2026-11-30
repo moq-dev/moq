@@ -160,9 +160,8 @@ function routeLost(copy: Copy): boolean {
 	return copyFailed(copy) || (aborted !== undefined && closing(aborted));
 }
 
-// Every `track.Info` field but `unchecked` and `liveOnly`, so one added later fails to compile until
-// it is listed here. Those say how a copy arrived, not what it holds, so copies over different lite
-// versions still match. `ietf` is compared, like Rust's moq-transport `properties`.
+// Every `track.Info` field, so one added later fails to compile until it is listed here. `ietf` is
+// compared, like Rust's moq-transport `properties`.
 const INFO_FIELDS = Object.keys({
 	compression: true,
 	timescale: true,
@@ -170,7 +169,7 @@ const INFO_FIELDS = Object.keys({
 	priority: true,
 	refresh: true,
 	ietf: true,
-} satisfies Record<Exclude<keyof track.Info, "unchecked" | "liveOnly">, true>) as (keyof track.Info)[];
+} satisfies Record<keyof track.Info, true>) as (keyof track.Info)[];
 
 /** Two copies claiming the same content must agree on all of it, like Rust's `Info` equality. */
 function compatible(a: track.Info, b: track.Info): boolean {

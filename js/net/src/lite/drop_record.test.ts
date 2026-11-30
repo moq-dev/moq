@@ -426,7 +426,7 @@ test("through a lite-06 upstream, a group reported dropped as it lands stays dro
 	for (let key = 0n; key < 10n; key++) {
 		if (key !== 7n) chained.write(Number(key) * 1000);
 	}
-	// Reaches groups 5 and up by media time.
+	// Reaches groups 5 and up, which the publisher resolved from the budget.
 	const first = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(3500) }, ranges: [{}] }));
@@ -448,7 +448,9 @@ test("through a lite-06 upstream, a group reported dropped as it lands stays dro
 	const second = chained.remote
 		.track("video")
 		.subscribe(withMax({ delay: { max: Duration.millis(60_000) }, ranges: [{}] }));
-	expect(groupsOf(await drain(clock, second))).toEqual([0n, 1000n, 2000n, 3000n, 4000n, 5000n, 6000n, 8000n, 9000n]);
+	// The widened update made the publisher re-offer groups 0 to 4, but they reach a scale-less
+	// copy long after their successors, which it ages by arrival, so it keeps none of them.
+	expect(groupsOf(await drain(clock, second))).toEqual([5000n, 6000n, 8000n, 9000n]);
 
 	chained.track.finish();
 	for (const reader of [first, second]) expect(groupsOf(await drain(clock, reader))).toEqual([]);

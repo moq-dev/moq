@@ -127,7 +127,7 @@ class GroupState {
 	// The first frame's timestamp, retained after reads. Media time only: a scale-less group
 	// never has one, so it says nothing about whether a frame was written.
 	timestamp?: Timestamp;
-	// The highest frame timestamp: the last one, unless an unchecked track's rewound.
+	// The highest frame timestamp, which is the last one.
 	latest?: Timestamp;
 	// Accepted below the track's eviction watermark, where nothing proves where it starts,
 	// so this mirror drives no media-time expiry.
@@ -730,11 +730,9 @@ export class Producer {
 			throw new ProtocolViolation("group frame index exceeds the safe integer range");
 		checkTimed(this.#state.track, this.#state.start, frame);
 		// A group's timestamps never decrease, so lite-07 carries them as unsigned deltas and a
-		// moq-transport Object ID as their offset from the start. An unchecked copy is exempt: a
-		// lite-05/06 publisher may stamp decreasing presentation times, which lite-07 and moq-transport
-		// egress send at the highest time before them.
+		// moq-transport Object ID as their offset from the start.
 		const { latest, track } = this.#state;
-		if (latest !== undefined && frame.timestamp.scale !== undefined && !track?.unchecked) {
+		if (latest !== undefined && frame.timestamp.scale !== undefined) {
 			// Compared as the wire carries them, at the track's timescale rounded down.
 			const below =
 				track?.timescale == null

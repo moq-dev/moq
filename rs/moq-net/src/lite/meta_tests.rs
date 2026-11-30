@@ -152,7 +152,7 @@ fn write_group(track: &crate::track::Producer, at: u64) {
 	group.finish().unwrap();
 }
 
-/// The next group's key and each frame's declared size and timestamp in ms, read as a
+/// The next group's key and each frame's declared size and timestamp, in ms on a timed track, read as a
 /// metadata reader reads them: headers alone.
 async fn read_headers(sub: &mut crate::meta::Subscriber) -> (u64, Vec<(u64, u64)>) {
 	let mut group = recv(sub).await;
@@ -162,7 +162,7 @@ async fn read_headers(sub: &mut crate::meta::Subscriber) -> (u64, Vec<(u64, u64)
 		.expect("header timeout")
 		.expect("header")
 	{
-		frames.push((header.size, header.timestamp.as_millis().unwrap() as u64));
+		frames.push((header.size, header.timestamp.value()));
 	}
 	(group.start, frames)
 }
@@ -212,7 +212,8 @@ async fn metadata_pulls_payload_only_across_an_older_hop() {
 	let chain = chain("moq-lite-06", "moq-lite-07-wip").await;
 	write_group(&chain.track, 0);
 	let mut sub = meta(&chain.remote, None).await;
-	assert_eq!(read_headers(&mut sub).await, (0, vec![(BIG as u64, 0), (0, 1)]));
+	// A lite-06 hop drops timestamps: each frame takes its group's key.
+	assert_eq!(read_headers(&mut sub).await, (0, vec![(BIG as u64, 0), (0, 0)]));
 	assert_eq!(
 		sent(&chain.upstream),
 		(BIG as u64, 2),
@@ -244,7 +245,7 @@ async fn metadata_shares_the_payload_subscription_across_an_older_hop() {
 		.expect("frame")
 		.expect("a frame");
 	assert_eq!(frame.payload.len(), BIG, "the payload reader gets the payload");
-	assert_eq!(read_headers(&mut meta).await, (0, vec![(BIG as u64, 0), (0, 1)]));
+	assert_eq!(read_headers(&mut meta).await, (0, vec![(BIG as u64, 0), (0, 0)]));
 	settle().await;
 	assert_eq!(
 		subscriptions(&chain.upstream).0,
@@ -306,7 +307,7 @@ async fn metadata_over_an_older_session_reads_headers() {
 	let chain = chain("moq-lite-07-wip", "moq-lite-06").await;
 	write_group(&chain.track, 0);
 	let mut sub = meta(&chain.remote, None).await;
-	assert_eq!(read_headers(&mut sub).await, (0, vec![(BIG as u64, 0), (0, 1)]));
+	assert_eq!(read_headers(&mut sub).await, (0, vec![(BIG as u64, 0), (0, 0)]));
 	settle().await;
 	assert_eq!(
 		sent(&chain.downstream),

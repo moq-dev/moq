@@ -159,7 +159,7 @@ impl std::fmt::Display for Key {
 // Deliberately not `Copy`, even though it's now a plain value: adding `Copy` turns
 // every existing `info.clone()` in a consumer's code into a `clippy::clone_on_copy`
 // error under `-D warnings`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Info {
 	/// Units per second for per-frame timestamps on this track, or `None` for an untimed
@@ -232,38 +232,7 @@ pub struct Info {
 	/// Shared, since every group holds a copy of the info.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) properties: Option<Arc<crate::model::object::TrackProperties>>,
-	/// Whether this is a copy received over lite-05/06, whose publisher numbers groups by
-	/// sequence: each group is keyed by its frame 0's timestamp as it arrives, so the copy answers
-	/// only live subscriptions (its upstream knows no timestamp key to ask by), and its frames skip
-	/// the rewind check, since a released publisher may stamp send times or B-frames'
-	/// presentation times.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) legacy: bool,
 }
-
-// `legacy` says how this copy arrived, not what it holds, so copies of one track over
-// different versions still match.
-impl PartialEq for Info {
-	fn eq(&self, other: &Self) -> bool {
-		let Self {
-			timescale,
-			max_age,
-			priority,
-			compression,
-			refresh,
-			properties,
-			legacy: _,
-		} = self;
-		*timescale == other.timescale
-			&& *max_age == other.max_age
-			&& *priority == other.priority
-			&& *compression == other.compression
-			&& *refresh == other.refresh
-			&& *properties == other.properties
-	}
-}
-
-impl Eq for Info {}
 
 /// What asks a track for a new group; see [`Refresh`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,7 +318,6 @@ impl Default for Info {
 			compression: Compression::None,
 			refresh: Refresh::default(),
 			properties: None,
-			legacy: false,
 		}
 	}
 }
@@ -1949,11 +1917,7 @@ impl TrackState {
 	/// so the watermark caps it instead.
 	///
 	/// Usually one group lookup each way; only unstarted or partial neighbors are skipped.
-	/// `None` on a [legacy](Info::legacy) track, whose timestamps may rewind.
-	pub(super) fn neighbors(&self, key: u64) -> Option<Neighbors> {
-		if self.info.as_ref().is_some_and(|info| info.legacy) {
-			return None;
-		}
+	pub(super) fn neighbors(&self, key: u64) -> Neighbors {
 		let bounds = self.bounds.lock().unwrap_or_else(PoisonError::into_inner);
 		let below = bounds.range(..key).next_back().map(|(_, start)| *start);
 		let above = bounds
@@ -1961,7 +1925,7 @@ impl TrackState {
 			.next()
 			.map(|(_, start)| *start);
 		drop(bounds);
-		Some(match self.evicted {
+		match self.evicted {
 			// The evicted group itself, fetched again, starts where it did.
 			Some((evicted, _)) if key == evicted => Neighbors {
 				floor: below,
@@ -1983,7 +1947,7 @@ impl TrackState {
 				ceiling: above,
 				late: false,
 			},
-		})
+		}
 	}
 
 	/// Group `key` wrote its first frame: share a just-checked `bound` with its neighbors.
@@ -8919,7 +8883,6 @@ impl Consumer {
 				frame_end,
 				priority: options.priority,
 				judges_drift: true,
-				by_key: true,
 				result: None,
 				hit: Some(Box::new(group)),
 				stats: self.stats.clone(),
@@ -8940,7 +8903,6 @@ impl Consumer {
 				frame_end,
 				priority: options.priority,
 				judges_drift: true,
-				by_key: true,
 				result: None,
 				hit: None,
 				stats: self.stats.clone(),
@@ -9316,9 +9278,6 @@ impl Subscribing {
 		// Wait until the track info is available
 		let info = ready!(self.state.poll(waiter, |state| state.poll_info()))
 			.map_err(|e| e.outcome.aborted().cloned().unwrap_or(Error::Dropped))??;
-		if info.legacy && self.subscription.read().names_key() {
-			return Poll::Ready(Err(Error::Unsupported));
-		}
 
 		let resume = self.state.read().routes.clone();
 		// Resolved, so a history read is judged now: a logical track asks the copy serving it
@@ -9476,9 +9435,6 @@ pub struct Fetching {
 	// Whether this fetch refuses a group the publisher's max age expired, judged across the
 	// whole cache. A cursor's head fill leaves it to the cursor, which judges its window.
 	judges_drift: bool,
-	// Whether the caller names the group by key, which a legacy copy refuses (see
-	// `Info::legacy`), rather than a cursor reading its subscription's own groups.
-	by_key: bool,
 	// The fill this fetch joined; `None` on a cache hit, or when no handler existed to
 	// queue on. Boxed: a miss already allocates, and the handle stays small.
 	result: Option<Box<fill::Join>>,
@@ -9528,7 +9484,6 @@ impl Fetching {
 			frame_end: request.end,
 			priority: request.options.priority,
 			judges_drift: true,
-			by_key: true,
 			result,
 			hit,
 			stats,
@@ -9538,10 +9493,9 @@ impl Fetching {
 
 	/// Leave staleness to the caller, a cursor filling a head: it judges the group against
 	/// its own window when it hands it out, where a newer group outside that window
-	/// supersedes nothing. Its subscription already placed the group, so it names no key.
+	/// supersedes nothing.
 	fn unjudged(mut self) -> Self {
 		self.judges_drift = false;
-		self.by_key = false;
 		self
 	}
 }
@@ -9583,10 +9537,6 @@ impl Fetching {
 		if let Some(resume) = &mut self.resume {
 			let group = ready!(kio::Task::poll(&mut **resume, waiter))?;
 			return Poll::Ready(Ok(group.with_meter(self.stats.meter())));
-		}
-		// Whatever the cache holds, as a cold copy could never ask its upstream.
-		if self.by_key && self.state.read().info.as_ref().is_some_and(|info| info.legacy) {
-			return Poll::Ready(Err(Error::Unsupported));
 		}
 		let (state, fills, key, frame_start, result) = (
 			&self.state,
@@ -15371,9 +15321,6 @@ impl Subscriber {
 		since: impl IntoIterator<Item = (u64, u64)>,
 		retune: bool,
 	) -> Result<()> {
-		if subscription.ranges.iter().any(Range::names_key) && self.serving_live_only() {
-			return Err(Error::Unsupported);
-		}
 		let channel = match &self.inner {
 			Inner::Plain(cursor) => &cursor.subscription,
 			Inner::Resume(resume, _) => resume.subscription(),
@@ -15418,9 +15365,6 @@ impl Subscriber {
 	/// [`Self::edit`], each live join keyed in `since` noted as added at its tick before the
 	/// window places it: see [`Preferences::stamp`].
 	pub(super) fn edit_stamped(&mut self, edit: Edit, since: impl IntoIterator<Item = (u64, u64)>) -> Result<()> {
-		if edit.add.iter().any(|(_, range)| range.names_key()) && self.serving_live_only() {
-			return Err(Error::Unsupported);
-		}
 		let channel = match &self.inner {
 			Inner::Plain(cursor) => &cursor.subscription,
 			Inner::Resume(resume, _) => resume.subscription(),
@@ -15485,54 +15429,16 @@ impl Subscriber {
 	}
 
 	/// The newest group: fetched once [`Self::poll_largest`] names it, so one already evicted
-	/// is retrieved from upstream, or, when the copy serving it answers live subscriptions alone
-	/// and can't be fetched from, the highest group this subscription has ready, whatever its
-	/// order. `None` when the track ends before any group. Keep this subscriber while reading
-	/// the group, which carries no demand of its own: dropped, the feed may end before the
-	/// group's last frames arrive.
+	/// is retrieved from upstream. `None` when the track ends before any group. Keep this
+	/// subscriber while reading the group, which carries no demand of its own: dropped, the
+	/// feed may end before the group's last frames arrive.
 	#[cfg(feature = "async")]
 	pub async fn newest_group(&mut self) -> Result<Option<group::Consumer>> {
-		if self.serving_live_only() {
-			return self.newest_received().await;
-		}
 		let Some(largest) = kio::wait(|waiter| self.poll_largest(waiter)).await else {
 			return Ok(None);
 		};
-		// A Live Only copy failed over to while waiting can name the largest; it refuses a fetch.
-		if self.serving_live_only() {
-			return self.newest_received().await;
-		}
 		let track = self.consume().with_stats(self.stats.clone());
 		track.fetch_group(largest.group, None).await.map(Some)
-	}
-
-	/// Whether the copy serving now answers live subscriptions alone. Judged by that copy, not
-	/// this subscription's info: a front that switched routes keeps the info of the copy it
-	/// first served.
-	fn serving_live_only(&self) -> bool {
-		self.consume().peek_info().map_or(self.info.legacy, |info| info.legacy)
-	}
-
-	/// The highest group this subscription has ready, waiting for one when none is. A group in
-	/// hand is returned though the track ends or fails right after it.
-	#[cfg(feature = "async")]
-	async fn newest_received(&mut self) -> Result<Option<group::Consumer>> {
-		let mut newest: Option<group::Consumer> = None;
-		kio::wait(|waiter| {
-			loop {
-				match self.poll_recv_group(waiter) {
-					Poll::Ready(Ok(Some(group))) => {
-						if newest.as_ref().is_none_or(|newest| group.start > newest.start) {
-							newest = Some(group);
-						}
-					}
-					Poll::Ready(Err(err)) if newest.is_none() => return Poll::Ready(Err(err)),
-					Poll::Pending if newest.is_none() => return Poll::Pending,
-					Poll::Ready(_) | Poll::Pending => return Poll::Ready(Ok(newest.take())),
-				}
-			}
-		})
-		.await
 	}
 
 	/// Whether `position`, the largest, ended there: its group finished or closed, or its
@@ -17288,31 +17194,6 @@ mod test {
 
 	/// A copy a transport bound cut short finishes only its own range, so the largest group
 	/// may still grow and the stream stays open past the end.
-	/// A legacy copy's upstream can't be asked by key, so the copy refuses a fetch, or a
-	/// subscription naming a key, whatever it holds: a cold copy would answer the same.
-	#[kio::test]
-	#[cfg(feature = "async")]
-	async fn a_legacy_copy_refuses_requests_by_key() {
-		let mut producer = track_producer(
-			"test",
-			Info {
-				legacy: true,
-				..Info::timed()
-			},
-		);
-		producer.write_frame(Timestamp::ZERO, &b"a"[..]).unwrap();
-		let consumer = producer.consume();
-		let fetched = consumer.fetch_group(0, None).await;
-		assert!(matches!(fetched, Err(Error::Unsupported)), "{:?}", fetched.err());
-		let history = consumer.subscribe(Subscription::default().with_range(0..)).await;
-		assert!(matches!(history, Err(Error::Unsupported)), "{:?}", history.err());
-
-		let mut live = consumer.subscribe(None).await.unwrap();
-		let updated = live.update(Subscription::default().with_range(..5));
-		assert!(matches!(updated, Err(Error::Unsupported)), "{updated:?}");
-		assert_eq!(live.recv_group().await.unwrap().unwrap().start, 0);
-	}
-
 	#[kio::test]
 	#[cfg(feature = "async")]
 	async fn a_finished_bounded_copy_keeps_the_largest_open() {

@@ -1,7 +1,7 @@
 // A received lite-07 copy asks its publisher for the groups its readers miss, as the Rust lite
 // subscriber's `RangeFills` does: through its subscription's ranges, and on a SUBSCRIBE of its own
-// for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy answers
-// live subscriptions alone.
+// for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy has no
+// media time to judge a group by, so it keeps to the live feed and its cache.
 import { expect, spyOn, test } from "bun:test";
 import { Duration, sleep, timeout } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
@@ -264,40 +264,41 @@ test("copy fill: lite-06 asks nothing below a start resolved from the budget, an
 	}
 });
 
-// A lite-05/06 copy's groups are keyed by time while its publisher numbers them by sequence, so it
-// asks nothing upstream for what it evicted and refuses the miss with NOT_SUPPORTED, as the Rust
-// `take_fill` does.
-// A lite-05/06 copy answers live subscriptions alone, as the Rust copy does, so a range naming a key
-// is refused whether or not the copy holds the group: what a reader gets never depends on the cache.
-test.each([Lite.ALPN_05, Lite.ALPN_06])("copy fill: %s refuses keyed history, warm or cold", async (alpn) => {
-	const peer = await peers(alpn);
-	try {
-		const keyed: Subscription = withMax({ ranges: [{ start: 3n }], delay: { max: null } });
-		const refused = async (reader: Subscriber) => {
-			const err = await reader.recvGroup().catch((err: unknown) => err);
-			expect(err).toBeInstanceOf(StreamError);
-			expect((err as StreamError).code).toBe(StreamCode.NotSupported);
-		};
+// A lite-05/06 copy numbers its groups by their wire sequence, so a range naming a key reads from
+// the copy's cache or the live feed like any other, and asks nothing upstream for it.
+test.each([Lite.ALPN_05, Lite.ALPN_06])(
+	"copy fill: %s serves a keyed range from the feed and its cache",
+	async (alpn) => {
+		const peer = await peers(alpn);
+		try {
+			const keyed: Subscription = withMax({ ranges: [{ start: 3n }], delay: { max: null } });
 
-		// Cold: the keyed request is the only one, so nothing is cached.
-		const cold = peer.remote.track("video").subscribe(keyed);
-		await refused(cold);
+			// Cold: the keyed request is the only one, so it reads groups 3 and up as they are written.
+			const cold = peer.remote.track("video").subscribe(keyed);
+			for (let key = 0n; key < 5n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
+			expect(sorted(await take(cold, 2))).toEqual([
+				[3n, "live 3"],
+				[4n, "live 4"],
+			]);
+			cold.close();
 
-		// Warm: a live reader holds the copy, which caches group 3 as it delivers it.
-		const live = peer.remote.track("video").subscribe();
-		for (let key = 0n; key < 4n; key++) write(hooks.createEmpty(peer.track, key), key, "live");
-		for (let group = await live.recvGroup(); group?.start !== 3n; group = await live.recvGroup()) {
-			expect(group).toBeDefined();
+			// Warm: a live reader holds the copy, which caches what it delivers.
+			const live = peer.remote.track("video").subscribe();
+			write(hooks.createEmpty(peer.track, 5n), 5n, "live");
+			for (let group = await live.recvGroup(); group?.start !== 5n; group = await live.recvGroup()) {
+				expect(group).toBeDefined();
+			}
+			const before = peer.fetches();
+			const warm = peer.remote.track("video").subscribe(keyed);
+			expect(sorted(await take(warm, 3)).map(([key]) => key)).toEqual([3n, 4n, 5n]);
+			expect(peer.fetches()).toBe(before);
+			live.close();
+			warm.close();
+		} finally {
+			peer.close();
 		}
-		const before = peer.fetches();
-		const warm = peer.remote.track("video").subscribe(keyed);
-		await refused(warm);
-		expect(peer.fetches()).toBe(before);
-		live.close();
-	} finally {
-		peer.close();
-	}
-});
+	},
+);
 
 test.each([Lite.ALPN_07_WIP])(
 	"copy fill: %s fills what the copy evicted from the publisher's archive",

@@ -130,7 +130,6 @@ import {
 	hasGroupEnd,
 	hasIdentity,
 	hasLengthFirst,
-	hasMediaTime,
 	hasMeta,
 	hasOrder,
 	hasProbeRtt,
@@ -148,6 +147,7 @@ import {
 	updateSupported,
 	Version,
 	waitsForSubscriberFin,
+	wireTimescale,
 } from "./version.ts";
 
 // A peer's buffered TRACKS events decode without reaching a task boundary, and a flood of adds
@@ -1744,14 +1744,11 @@ export class Subscriber {
 			// The setup ended as TRACK_INFO landed: the request is already rejected, so don't
 			// accept it again.
 			state.cancel.signal.throwIfAborted();
-			// Lite-05/06 number groups by sequence, which the copy keys by frame 0: it answers live
-			// subscriptions alone, as one whose upstream said so does. Mirrors the Rust accept.
-			const legacy = this.version === Version.DRAFT_05 || this.version === Version.DRAFT_06;
-			const model = this.#toModelInfo(answered.info, legacy);
+			const model = this.#toModelInfo(answered.info);
 			const producer = request.accept(model);
 			const framing = {
 				compress: answered.info.compress,
-				timescale: answered.info.timescale ?? 0,
+				timescale: wireTimescale(this.version, answered.info.timescale) ?? 0,
 				scale: model.timescale ?? undefined,
 			};
 			const entry = this.#register(id, msg, asked, producer, framing, state);
@@ -1989,8 +1986,7 @@ export class Subscriber {
 	}
 
 	// Map the wire TRACK_INFO onto the model track.Info a producer/consumer holds.
-	// `liveOnly` marks a copy that answers live subscriptions alone, received over lite-05/06.
-	#toModelInfo(info: TrackInfo, liveOnly = false): track.Info {
+	#toModelInfo(info: TrackInfo): track.Info {
 		return {
 			timescale: info.timescale ?? null,
 			// Publisher Max Age rides on the wire, so the local media-time budget
@@ -2002,9 +1998,6 @@ export class Subscriber {
 				interval: info.refreshInterval === undefined ? null : Duration.millis(info.refreshInterval),
 			},
 			compression: info.compress ? "deflate" : "none",
-			// Lite-05/06 timestamps may be send times, so the copy's groups skip the rewind check.
-			...(hasMediaTime(this.version) ? {} : { unchecked: true }),
-			...(liveOnly ? { liveOnly: true } : {}),
 		};
 	}
 
@@ -2214,7 +2207,7 @@ export class Subscriber {
 				meta: false,
 				staleCap: key + 1n,
 				compress: info.compress,
-				timescale: info.timescale ?? 0,
+				timescale: wireTimescale(this.version, info.timescale) ?? 0,
 				tail: new Tail({ grace: () => undefined, proven: true }),
 				requested: key,
 				floor: key,
@@ -2465,7 +2458,7 @@ export class Subscriber {
 			const end = await untilAbandoned(
 				group,
 				readFrames(stream.reader, group, {
-					scale: info.timescale ?? 0,
+					scale: wireTimescale(this.version, info.timescale) ?? 0,
 					compress: info.compress,
 					lengthFirst: hasLengthFirst(this.version),
 				}),
@@ -3917,9 +3910,10 @@ export class Subscriber {
 		if (!entry) return dg.subscribe;
 		if (behindHeld && this.#isHeld(dg.subscribe)) return dg.subscribe;
 		// A scale-less datagram's timestamp is bare, which the track checks is its key.
+		// A lite-05/06 datagram's wire timestamp is dropped, so its sequence stands in.
 		const timestamp =
 			entry.timescale === undefined
-				? Time.Timestamp.unscaled(dg.timestamp)
+				? Time.Timestamp.unscaled(hasDatagramTracks(this.version) ? dg.timestamp : dg.sequence)
 				: new Time.Timestamp(toNumber(dg.timestamp), entry.timescale);
 		entry.producer.insert({ sequence: dg.sequence, timestamp, payload: dg.payload });
 		return undefined;
