@@ -598,14 +598,19 @@ impl<S: Stream> Publish<S> {
 	/// Accept the publish like [`accept`](Self::accept), and relay every message the
 	/// client publishes to the remote [`Forward`] as it arrives: audio, video, and data
 	/// (`onMetaData`, cue points, captions), each with its payload and timestamp as sent,
-	/// so enhanced-RTMP multitrack and codecs the [`Import`] cannot demux reach the remote
-	/// untouched.
+	/// including script data and malformed tags the [`Import`] skips. The remote must
+	/// accept whatever the client sends, its codecs and enhanced-RTMP multitrack included,
+	/// since nothing is transcoded for it.
 	///
 	/// Build the [`Forward`] with [`Client::forward`](crate::Client::forward) before calling
 	/// this, so the client is told its publish succeeded only once the remote accepted it;
 	/// reject the publish instead when the remote refuses. The two legs end together: the
 	/// remote failing, closing, or sending an error status closes the client's connection,
-	/// and the client unpublishing or disconnecting does the same to the remote.
+	/// a failure of the import (such as a timestamp restart) ends the remote's, and the
+	/// client unpublishing or disconnecting does the same to the remote. The client runs
+	/// at the remote's pace, as it would dialing the remote itself: a remote slower than
+	/// the client backpressures it, and one that takes no data for the media deadline
+	/// ends both legs.
 	pub async fn forward<R: Stream>(self, import: Import<'_>, forward: Forward<R>) -> Result<()> {
 		self.ingest(import, Some(forward)).await
 	}
@@ -626,6 +631,9 @@ impl<S: Stream> Publish<S> {
 				let peer = self.peer;
 				if let Err(reject) = self.reject("broadcast unavailable").await {
 					tracing::debug!(%peer, %reject, "failed to send the RTMP publish rejection");
+				}
+				if let Some(forward) = forward {
+					unpublish(forward, peer).await;
 				}
 				return Err(err);
 			}
@@ -656,17 +664,15 @@ impl<S: Stream> Publish<S> {
 			// and unpublish at the remote as the encoder did here.
 			Ok(End::Unpublished) => {
 				drop(self.stream);
-				if let Some(forward) = forward {
-					// Best effort: the encoder ended cleanly whatever the remote makes of it.
-					match kio::clock::timeout(HANDSHAKE_TIMEOUT, forward.finish()).await {
-						Ok(Ok(())) => {}
-						Ok(Err(err)) => tracing::debug!(%peer, %err, "failed to unpublish the RTMP forward"),
-						Err(_) => tracing::debug!(%peer, "timed out unpublishing the RTMP forward"),
-					}
-				}
 				let linger = publisher.finish(ingest.linger)?;
 				tracing::info!(%peer, %path, linger = ?ingest.linger, "rtmp publish ended, serving the finished broadcast");
-				linger.wait().await;
+				// The local broadcast finishes first, so a slow remote cannot delay its end.
+				let remote = async {
+					if let Some(forward) = forward {
+						unpublish(forward, peer).await;
+					}
+				};
+				tokio::join!(linger.wait(), remote);
 			}
 			// The connection dropped without unpublishing: flush, then close at once. Dropping
 			// the forward drops the remote's connection the same way.
@@ -1367,6 +1373,16 @@ async fn pump<S: Stream, R: Stream>(
 			.handle_input(&buffer[..n])
 			.map_err(|e| anyhow::anyhow!("rtmp handle_input: {e:?}"))?;
 		work.extend(results);
+	}
+}
+
+/// Unpublish at the remote after the client did, so its ingest ends cleanly too. Best
+/// effort: the client ended whatever the remote makes of it.
+async fn unpublish<R: Stream>(forward: Forward<R>, peer: SocketAddr) {
+	match kio::clock::timeout(HANDSHAKE_TIMEOUT, forward.finish()).await {
+		Ok(Ok(())) => {}
+		Ok(Err(err)) => tracing::debug!(%peer, %err, "failed to unpublish the RTMP forward"),
+		Err(_) => tracing::debug!(%peer, "timed out unpublishing the RTMP forward"),
 	}
 }
 
@@ -2136,9 +2152,21 @@ mod tests {
 		unpublished: bool,
 	}
 
+	/// How a stand-in remote ingest ends a forwarded publish.
+	#[derive(Clone, Copy)]
+	enum RemoteEnd {
+		/// Only when the publisher leaves.
+		Never,
+		/// Hang up after this many messages.
+		HangUp(usize),
+		/// After this many messages, send an error-level status whose code names no
+		/// failure, and keep the connection open.
+		Refuse(usize),
+	}
+
 	/// Accept the publish arriving on `stream` the way a remote ingest would, recording each
-	/// message until the publisher leaves, or hanging up after `hang_up_after` messages.
-	async fn remote_ingest(stream: tokio::io::DuplexStream, hang_up_after: Option<usize>) -> Remote {
+	/// message until the publisher leaves or `end` says otherwise.
+	async fn remote_ingest(stream: tokio::io::DuplexStream, end: RemoteEnd) -> Remote {
 		let peer = "127.0.0.1:1935".parse().unwrap();
 		let Some(Request::Publish(mut publish)) = Request::handshake(stream, peer).await.unwrap() else {
 			panic!("expected a publish request");
@@ -2174,8 +2202,32 @@ mod tests {
 					_ => continue,
 				};
 				remote.messages.push(message);
-				if hang_up_after == Some(remote.messages.len()) {
-					return remote;
+				match end {
+					RemoteEnd::HangUp(n) if n == remote.messages.len() => return remote,
+					RemoteEnd::Refuse(n) if n == remote.messages.len() => {
+						use crate::rml::amf0::Amf0Value;
+						let status = crate::rml::messages::RtmpMessage::Amf0Command {
+							command_name: "onStatus".into(),
+							transaction_id: 0.0,
+							command_object: Amf0Value::Null,
+							additional_arguments: vec![Amf0Value::Object(
+								[
+									("level".to_string(), Amf0Value::Utf8String("error".into())),
+									(
+										"code".to_string(),
+										Amf0Value::Utf8String("NetStream.Record.NoAccess".into()),
+									),
+								]
+								.into(),
+							)],
+						};
+						let payload = status.into_message_payload(RtmpTimestamp::new(0), 1).unwrap();
+						// A full header, so the client's chunk state needs nothing from the session's.
+						let mut serializer = crate::rml::chunk_io::ChunkSerializer::new();
+						let packet = serializer.serialize(&payload, true, false).unwrap();
+						publish.stream.write_all(&packet.bytes).await.unwrap();
+					}
+					_ => {}
 				}
 			}
 			match publish.stream.read(&mut buffer).await {
@@ -2222,7 +2274,7 @@ mod tests {
 		let consumer = origin.consume();
 		let (encoder, edge) = tokio::io::duplex(64 * 1024);
 		let (dialed, remote) = tokio::io::duplex(64 * 1024);
-		let remote = tokio::spawn(remote_ingest(remote, None));
+		let remote = tokio::spawn(remote_ingest(remote, RemoteEnd::Never));
 		let edge = tokio::spawn(forward_publish(edge, dialed, origin.clone()));
 
 		let caption = crate::rml::amf0::serialize(&vec![
@@ -2272,7 +2324,7 @@ mod tests {
 		let consumer = origin.consume();
 		let (encoder, edge) = tokio::io::duplex(64 * 1024);
 		let (dialed, remote) = tokio::io::duplex(64 * 1024);
-		let remote = tokio::spawn(remote_ingest(remote, Some(1)));
+		let remote = tokio::spawn(remote_ingest(remote, RemoteEnd::HangUp(1)));
 		let edge = tokio::spawn(forward_publish(edge, dialed, origin.clone()));
 
 		// The encoder stays until the edge hangs up on it.
@@ -2287,6 +2339,23 @@ mod tests {
 		// At once, not when the encoder's silence runs out the media deadline.
 		assert_eq!(start.elapsed(), Duration::ZERO);
 		assert!(announce.is_closed(), "the broadcast ended with the forward");
+	}
+
+	/// An error-level status ends the forward at once even when its code names no failure
+	/// and the remote leaves the connection open.
+	#[tokio::test(start_paused = true)]
+	async fn a_remote_error_status_ends_the_publish() {
+		let origin = moq_tokio::origin::spawn();
+		let (encoder, edge) = tokio::io::duplex(64 * 1024);
+		let (dialed, remote) = tokio::io::duplex(64 * 1024);
+		let _remote = tokio::spawn(remote_ingest(remote, RemoteEnd::Refuse(1)));
+		let edge = tokio::spawn(forward_publish(edge, dialed, origin.clone()));
+
+		let start = kio::clock::now();
+		publish_messages(encoder, one_keyframe(), Leave::Stay).await;
+		let err = edge.await.unwrap().expect_err("the remote refused");
+		assert!(err.to_string().contains("NetStream.Record.NoAccess"), "{err}");
+		assert_eq!(start.elapsed(), Duration::ZERO);
 	}
 
 	/// The client half of the RTMP handshake, returning the bytes read past it.
@@ -2510,7 +2579,7 @@ mod tests {
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::PlaybackRequestAccepted) => {
 						return Some("NetStream.Play.Start".to_string());
 					}
-					ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code }) => {
+					ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code, .. }) => {
 						return Some(code);
 					}
 					ClientSessionResult::RaisedEvent(ClientSessionEvent::VideoDataReceived { .. })

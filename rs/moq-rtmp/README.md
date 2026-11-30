@@ -110,7 +110,9 @@ match remote.forward(remote_stream_key).await {
 ```
 
 Either side ending ends both: the remote failing or closing drops the client,
-and the client unpublishing or disconnecting does the same at the remote.
+and the client unpublishing or disconnecting does the same at the remote. The
+client runs at the remote's pace, as it would dialing the remote directly, and
+nothing is transcoded, so the remote must take the client's codecs and framing.
 
 ## CLI
 

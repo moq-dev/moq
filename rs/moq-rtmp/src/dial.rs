@@ -417,13 +417,18 @@ impl<S: Stream> Client<S> {
 		// The stream key is the remote's ingest credential, so only the app is logged.
 		tracing::debug!(app = %self.app, "rtmp forward accepted by remote");
 
-		// Whatever arrived alongside the acceptance is the forward's first flush.
-		Ok(Forward {
+		let mut forward = Forward {
 			stream: self.stream,
 			session: self.session,
 			work: self.work,
 			buffer: vec![0; READ_BUFFER].into_boxed_slice(),
-		})
+		};
+		// Answer what arrived alongside the acceptance, such as a ping, and fail on a
+		// status that already ended the publish.
+		kio::clock::timeout(crate::server::REQUEST_TIMEOUT, forward.flush())
+			.await
+			.map_err(|_| anyhow::anyhow!("RTMP forward request timed out"))??;
+		Ok(forward)
 	}
 
 	/// Pull a remote stream into an origin: request `play` on the [`Pull`]'s stream key,
@@ -551,7 +556,7 @@ impl<S: Stream> Client<S> {
 					ClientSessionEvent::StreamMetadataReceived { .. }
 					| ClientSessionEvent::UnhandleableAmf0Data { .. } => self.metadata.record(),
 					// The remote's clean end of the stream it plays out, after its final media.
-					ClientSessionEvent::UnhandleableOnStatusCode { code }
+					ClientSessionEvent::UnhandleableOnStatusCode { code, .. }
 						if code == "NetStream.Play.Complete" || code == "NetStream.Play.Stop" =>
 					{
 						tracing::debug!(%code, "rtmp play completed by remote");
@@ -594,7 +599,9 @@ impl<S: Stream> Client<S> {
 							}
 							// Benign progress codes (e.g. NetStream.Play.Reset, which precedes
 							// .Start) come through here too, so only fail on error codes.
-							(_, ClientSessionEvent::UnhandleableOnStatusCode { code }) if is_status_failure(&code) => {
+							(_, ClientSessionEvent::UnhandleableOnStatusCode { code, error })
+								if error || is_status_failure(&code) =>
+							{
 								return Err(anyhow::anyhow!("rtmp {direction} rejected by remote: {code}").into());
 							}
 							_ => {}
@@ -659,6 +666,8 @@ impl<S: Stream> Forward<S> {
 		.map_err(|e| anyhow::anyhow!("rtmp forward {kind:?}: {e:?}"))?;
 		if let ClientSessionResult::OutboundResponse(packet) = result {
 			self.stream.write_all(&packet.bytes).await?;
+			// A TLS stream can hold the tail of a record until flushed.
+			self.stream.flush().await?;
 		}
 		Ok(())
 	}
@@ -683,8 +692,8 @@ impl<S: Stream> Forward<S> {
 		while let Some(result) = self.work.pop_front() {
 			match result {
 				ClientSessionResult::OutboundResponse(packet) => self.stream.write_all(&packet.bytes).await?,
-				ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code })
-					if is_status_failure(&code) =>
+				ClientSessionResult::RaisedEvent(ClientSessionEvent::UnhandleableOnStatusCode { code, error })
+					if error || is_status_failure(&code) =>
 				{
 					anyhow::bail!("remote ended the forwarded publish: {code}");
 				}
@@ -697,6 +706,7 @@ impl<S: Stream> Forward<S> {
 				ClientSessionResult::UnhandleableMessageReceived(_) => {}
 			}
 		}
+		self.stream.flush().await?;
 		Ok(())
 	}
 
