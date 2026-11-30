@@ -93,7 +93,7 @@ fn value_modification_does_not_wake_closed() {
 	assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
 
 	// Closing is what should wake it.
-	producer.close().ok().expect("open");
+	producer.close().expect("open");
 	assert!(waker.count() >= 1, "close did not wake closed()");
 	assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
 }
@@ -155,7 +155,7 @@ fn close_wakes_value_closed_and_consumer() {
 	assert!(matches!(unused_fut.as_mut().poll(&mut unused_cx), Poll::Pending));
 
 	// Closing resolves all three: value/wanted_changed with `Err`, closed with `()`.
-	producer.close().ok().expect("open");
+	producer.close().expect("open");
 	assert!(value_waker.count() >= 1, "close did not wake the value waiter");
 	assert!(closed_waker.count() >= 1, "close did not wake the closed waiter");
 	assert!(
@@ -198,35 +198,35 @@ fn write_unwanted_reports_wanted_closed_and_idle() {
 #[test]
 fn a_consumer_minted_before_the_guard_declines_it() {
 	let producer = Producer::new(0u32);
-	let weak = producer.weak();
+	let passive = producer.passive();
 
 	// The wake a teardown acts on.
 	assert!(matches!(producer.write_unwanted(), crate::Unwanted::Idle(_)));
 
 	// Demand returns in the gap between that wake and the commit.
-	let consumer = weak.try_consume().expect("the channel is open");
+	let consumer = passive.try_consume().expect("the channel is open");
 	assert!(matches!(producer.write_unwanted(), crate::Unwanted::Wanted));
 
-	// Once the teardown does commit, the weak handle mints nothing more.
+	// Once the teardown does commit, the passive handle mints nothing more.
 	drop(consumer);
 	let crate::Unwanted::Idle(guard) = producer.write_unwanted() else {
 		panic!("unwanted again");
 	};
 	guard.close();
-	assert!(weak.try_consume().is_none(), "a closed channel minted a consumer");
+	assert!(passive.try_consume().is_none(), "a closed channel minted a consumer");
 }
 
 #[test]
-fn weak_consumers_can_read_the_final_value() {
+fn passive_consumers_can_read_the_final_value() {
 	let producer = Producer::new(7u32);
-	let weak = producer.weak();
-	let consumer = weak.try_consume().expect("open channel");
+	let passive = producer.passive();
+	let consumer = passive.try_consume().expect("open channel");
 	assert_eq!(*consumer.read(), 7);
 	drop(consumer);
-	producer.close().ok().expect("open channel");
+	producer.close().expect("open channel");
 
-	assert!(weak.try_consume().is_none());
-	let consumer = weak.consume();
+	assert!(passive.try_consume().is_none());
+	let consumer = passive.consume();
 	assert!(consumer.is_closed());
 	assert_eq!(*consumer.read(), 7);
 }
@@ -237,12 +237,12 @@ fn consumer_creation_with_existing_demand_does_not_relock() {
 	let worker = std::thread::spawn(move || {
 		let producer = Producer::new(7);
 		let consumer = producer.consume();
-		let producer_weak = producer.weak();
-		let consumer_weak = consumer.weak();
+		let producer_passive = producer.passive();
+		let consumer_passive = consumer.passive();
 		let guard = producer.read();
 		let one = producer.consume();
-		let two = producer_weak.consume();
-		let three = consumer_weak.consume();
+		let two = producer_passive.consume();
+		let three = consumer_passive.consume();
 		drop(guard);
 		assert_eq!(*one.read(), 7);
 		assert_eq!(*two.read(), 7);
@@ -260,23 +260,23 @@ fn consumer_creation_with_existing_demand_does_not_relock() {
 #[test]
 fn held_changed_outlives_the_close() {
 	let producer = Producer::new(0u32);
-	let weak = producer.weak();
+	let passive = producer.passive();
 	let consumer = producer.consume();
 
 	let (waker, w) = counting();
 	let waiter = crate::Waiter::new(w);
-	producer.close().ok().expect("open");
+	producer.close().expect("open");
 	assert!(
-		weak.poll_wanted_changed(&waiter, true).is_ready(),
+		passive.poll_wanted_changed(&waiter, true).is_ready(),
 		"wanted_changed stops at the close"
 	);
 	assert!(
-		weak.poll_held_changed(&waiter, true).is_pending(),
+		passive.poll_held_changed(&waiter, true).is_pending(),
 		"a draining consumer holds it"
 	);
 
 	drop(consumer);
 	assert!(waker.count() >= 1, "the last consumer leaving did not wake it");
-	assert_eq!(weak.poll_held_changed(&waiter, true), Poll::Ready(false));
-	assert_eq!(weak.poll_held_changed(&waiter, false), Poll::Pending);
+	assert_eq!(passive.poll_held_changed(&waiter, true), Poll::Ready(false));
+	assert_eq!(passive.poll_held_changed(&waiter, false), Poll::Pending);
 }

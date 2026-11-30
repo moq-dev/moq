@@ -49,14 +49,5 @@ Components follow one shape: `in` (wired inputs), `out` (read-only derived
 state), and public writable knobs. An input accepts a raw value, a signal, or
 another component's output interchangeably.
 
-Adapters: `@moq/signals/react` (`useValue`, `useSignal`) and `@moq/signals/dom` for building reactive
-DOM without a framework, which is what the UI overlays use.
-
-```tsx
-import { useValue } from "@moq/signals/react";
-
-function Volume({ watch }) {
-    const volume = useValue(watch.controls.audio.volume);
-    return <input type="range" value={volume} onChange={(e) => watch.controls.audio.volume.set(+e.target.value)} />;
-}
-```
+There are no framework adapters. Bridge a signal to your framework with `subscribe` and `peek`,
+closing the subscription when the component unmounts.

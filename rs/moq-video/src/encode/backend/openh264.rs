@@ -239,7 +239,7 @@ impl Backend for Openh264 {
 		// One access unit out per frame in, so it carries that frame's timestamp.
 		if !bytes.is_empty() {
 			self.ready
-				.push_back(Encoded::new(Bytes::from(bytes), frame.timestamp, keyframe));
+				.push_back(Encoded::new(frame.timestamp, Bytes::from(bytes), keyframe));
 		}
 		Ok(())
 	}
@@ -281,13 +281,13 @@ impl Backend for Openh264 {
 
 #[cfg(test)]
 mod tests {
-	use super::super::super::encoder::Kind;
+	use super::super::super::encoder::Backend as Choice;
 	use super::*;
 	use crate::frame::{I420, Surface};
 
 	fn config() -> Config {
 		Config {
-			kind: Kind::Software,
+			backend: Choice::Software,
 			..Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		}
 	}
@@ -297,7 +297,7 @@ mod tests {
 	fn gray() -> Frame {
 		let size = crate::Size::new(320, 240);
 		let i420 = I420::new(size, vec![0x80u8; I420::len(size).unwrap()]).unwrap();
-		Frame::new(Surface::I420(i420), moq_net::Timestamp::from_micros(0).unwrap())
+		Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), Surface::I420(i420))
 	}
 
 	/// Each preset reaches the codec as its complexity mode, read back off the
@@ -455,7 +455,7 @@ mod tests {
 			(Size::new(1920, 1080), BT709_DESCRIBED),
 		] {
 			let config = Config {
-				kind: Kind::Software,
+				backend: Choice::Software,
 				..Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 			};
 			let mut enc = Openh264::new(&config).unwrap();
@@ -464,7 +464,7 @@ mod tests {
 			// mislabeled stream is a visible bug rather than a rounding difference.
 			let rgba = [255u8, 0, 0, 255].repeat(size.pixels() as usize);
 			let surface = Surface::rgba(&rgba, size).unwrap();
-			let frame = Frame::new(surface, moq_net::Timestamp::from_micros(0).unwrap());
+			let frame = Frame::new(moq_net::Timestamp::from_micros(0).unwrap(), surface);
 
 			let encoded = enc.encode_all(&frame, true).unwrap();
 			let encoded = encoded.first().expect("a keyframe");

@@ -7,11 +7,6 @@ import { Timed } from "@moq/net";
 import { Track } from "@moq/net";
 import { ZodMiniType } from "zod/mini";
 
-export interface Diff {
-	forcedSnapshot: boolean;
-	patch: unknown;
-}
-
 export class DuplicateKey extends Error {
 	constructor();
 }
@@ -71,6 +66,7 @@ export namespace Snapshot {
 	}
 	export class Producer<T> {
 		constructor(config: Snapshot.Producer.Config<T>);
+		abort(err: Error): void;
 		cut(): void;
 		finish(): Snapshot.Finished;
 		mutate(fn: (value: T) => void, at: Time.Timestamp): void;
@@ -90,6 +86,7 @@ export namespace Stream {
 	export class Consumer<T> {
 		constructor(config: Stream.Consumer.Config<T>);
 		[Symbol.asyncIterator](): AsyncIterator<Timed<T>>;
+		close(): void;
 		next(): Promise<Timed<T> | undefined>;
 	}
 	export class Decoder<T> {
@@ -112,6 +109,7 @@ export namespace Stream {
 	}
 	export class Producer<T> {
 		constructor(config: Stream.Producer.Config<T>);
+		abort(err: Error): void;
 		append(value: T, at: Time.Timestamp): void;
 		finish(): Stream.Finished;
 	}
@@ -126,21 +124,31 @@ export namespace Window {
 		ops?: boolean;
 	}
 	export namespace Consumer {
-		export type Config = {
+		export type Config<T = unknown> = Window.Decoder.Config<T> & {
 			track: Track.Subscriber;
 		};
 	}
 	export class Consumer<T> {
-		constructor(config: Window.Consumer.Config);
+		constructor(config: Window.Consumer.Config<T>);
 		[Symbol.asyncIterator](): AsyncIterator<Timed<Window.Event<T>>>;
+		close(): void;
+		get end(): number;
 		next(): Promise<Timed<Window.Event<T>> | undefined>;
 		get offset(): number;
+		get range(): Window.Span;
+	}
+	export namespace Decoder {
+		export interface Config<T> {
+			schema?: ZodMiniType<T>;
+		}
 	}
 	export class Decoder<T> {
-		constructor();
+		constructor(config?: Window.Decoder.Config<T>);
+		get end(): number;
 		group(): Window.Group;
 		next(): Window.Event<T> | undefined;
 		get offset(): number;
+		get range(): Window.Span;
 	}
 	export interface Encoded {
 		keyframe: boolean;
@@ -152,6 +160,7 @@ export namespace Window {
 		get offset(): number;
 		pop(count: number): Window.Pending | undefined;
 		push(value: T): Window.Pending;
+		get range(): Window.Span;
 		reset(): void;
 		snapshot(): Window.Pending;
 		get window(): T[];
@@ -168,7 +177,9 @@ export namespace Window {
 	};
 	export interface Finished<T> {
 		abort(err: Error): void;
+		readonly end: number;
 		readonly offset: number;
+		readonly range: Window.Span;
 		readonly window: T[];
 	}
 	export interface Group {
@@ -186,10 +197,12 @@ export namespace Window {
 		constructor(config: Window.Producer.Config);
 		abort(err: Error): void;
 		cut(): void;
+		get end(): number;
 		finish(): Window.Finished<T>;
 		get offset(): number;
 		pop(count: number, at: Time.Timestamp): void;
 		push(value: T, at: Time.Timestamp): void;
+		get range(): Window.Span;
 		get window(): T[];
 	}
 	export interface Span {
@@ -199,10 +212,6 @@ export namespace Window {
 }
 
 export function deepEqual(a: unknown, b: unknown): boolean;
-
-export function diff(oldVal: unknown, newVal: unknown): Diff;
-
-export function merge(target: unknown, patch: unknown): unknown;
 
 export function next(track: Track.Producer, at: Time.Timestamp): Time.Timestamp;
 ```

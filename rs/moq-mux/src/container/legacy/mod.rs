@@ -14,6 +14,19 @@ pub struct Wire(
 );
 
 impl Wire {
+	/// Write `frame` to `group` at the newest presentation time so far, so a B-frame never takes
+	/// the transport backwards, while its prefix keeps its own.
+	fn write_frame(group: &mut crate::container::Writer<'_>, frame: hang::container::Frame) -> crate::Result<()> {
+		let mut buf = bytes::BytesMut::with_capacity(8 + frame.payload.len());
+		frame.encode(&mut buf)?;
+		let transport = match group.latest() {
+			Some(latest) if frame.timestamp < latest => latest,
+			_ => frame.timestamp,
+		};
+		group.write_frame(transport, buf.freeze())?;
+		Ok(())
+	}
+
 	/// The bytes preceding a frame's payload: its varint timestamp.
 	pub(crate) fn prefix(&self, timestamp: moq_net::Timestamp) -> crate::Result<bytes::Bytes> {
 		let mut prefix = bytes::BytesMut::new();
@@ -39,29 +52,30 @@ impl Container for Wire {
 
 	fn finish_group(
 		&self,
-		group: &mut moq_net::group::Producer,
+		group: &mut crate::container::Writer<'_>,
 		end: Option<moq_net::Timestamp>,
 	) -> Result<(), Self::Error> {
 		if self.0 == Kind::Video
 			&& let Some(timestamp) = end
 		{
-			hang::container::Frame {
-				timestamp,
-				payload: bytes::Bytes::new(),
-			}
-			.write_to(group)?;
+			Self::write_frame(
+				group,
+				hang::container::Frame {
+					timestamp,
+					payload: bytes::Bytes::new(),
+				},
+			)?;
 		}
 		Ok(())
 	}
 
-	fn write(&self, group: &mut moq_net::group::Producer, frames: &[Frame]) -> Result<(), Self::Error> {
+	fn write(&self, group: &mut crate::container::Writer<'_>, frames: &[Frame]) -> Result<(), Self::Error> {
 		for frame in frames {
 			let hang_frame = hang::container::Frame {
 				timestamp: frame.timestamp,
 				payload: frame.payload.clone(),
 			};
-			// The prefix carries the presentation time, and the transport the newest so far.
-			hang_frame.write_to(group)?;
+			Self::write_frame(group, hang_frame)?;
 		}
 		Ok(())
 	}
@@ -95,7 +109,7 @@ impl Container for Wire {
 /// can't say: they are starts, and a wire without skips (moq-lite-05 and 06) reports the starts
 /// between two groups as it does a loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Audio(Packets);
+pub(crate) struct Audio(Packets);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Packets {
@@ -111,7 +125,7 @@ enum Packets {
 impl Audio {
 	/// The packet clock of `config`'s codec, or `None` when a packet doesn't state its duration
 	/// without decoding it.
-	pub fn new(config: &hang::catalog::AudioConfig) -> Option<Self> {
+	pub(crate) fn new(config: &hang::catalog::AudioConfig) -> Option<Self> {
 		let rate = config.sample_rate;
 		if rate == 0 {
 			return None;
@@ -140,7 +154,7 @@ impl Audio {
 	}
 
 	/// How long `payload` plays, or `None` when it doesn't parse as one packet.
-	pub fn duration(&self, payload: &[u8]) -> Option<moq_net::Timestamp> {
+	pub(crate) fn duration(&self, payload: &[u8]) -> Option<moq_net::Timestamp> {
 		if payload.is_empty() {
 			return None;
 		}
@@ -156,15 +170,6 @@ impl Audio {
 			}
 		};
 		moq_net::Timestamp::from_scale(samples.into(), rate.into()).ok()
-	}
-
-	/// Decode a frame as [`Wire`] does for audio, stating each packet's duration.
-	pub(crate) fn decode(&self, frame: moq_net::frame::Frame) -> crate::Result<Vec<Frame>> {
-		let mut frames = Wire(Kind::Audio).decode(frame)?;
-		for frame in &mut frames {
-			frame.duration = self.duration(&frame.payload);
-		}
-		Ok(frames)
 	}
 }
 

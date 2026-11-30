@@ -87,7 +87,8 @@ public final class Fill: Sendable {
     }
 
     /// Insert group `start` and return a producer for it. The first group starts at
-    /// `start`'s frame, so its frames keep their indices.
+    /// `start`'s frame, so its frames keep their indices. On a timed track, frame 0 must be
+    /// stamped at `start`, the group's name, or its write fails.
     public func accept(start: UInt64) throws -> GroupProducer {
         GroupProducer(try ffi.accept(start: start))
     }
@@ -120,9 +121,10 @@ public final class TrackRequests: AsyncSequence, Sendable {
         self.ffi = ffi
     }
 
-    /// Wait for the next fill.
-    public func requestedFill() async throws -> Fill {
-        Fill(try await ffi.requestedFill())
+    /// Wait for the next fill. Throws the abort once the track is aborted; this handler holds the
+    /// track open, so a finished or released track keeps asking while readers do, until `cancel()`.
+    public func requestedFill() async throws -> Fill? {
+        try await ffi.requestedFill().map { Fill($0) }
     }
 
     /// Cancel all current and future fill waits.
@@ -133,15 +135,15 @@ public final class TrackRequests: AsyncSequence, Sendable {
     /// Create an iterator that cancels native waits when iteration ends.
     public func makeAsyncIterator() -> AsyncThrowingStream<Fill, Swift.Error>.Iterator {
         moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
-            Fill(try await ffi.requestedFill())
+            try await ffi.requestedFill().map { Fill($0) }
         }.makeAsyncIterator()
     }
 }
 
 /// A stream of track requests from subscribers for tracks that are not published
 /// yet. Iterate directly: `for try await request in requests { ... }`. Hold this
-/// while such requests should be served; the sequence ends (throwing `Closed`)
-/// when the broadcast closes, and cancelling the consuming task stops serving.
+/// while such requests should be served; the sequence ends when the broadcast
+/// closes, and cancelling the consuming task stops serving.
 public final class BroadcastRequests: AsyncSequence, Sendable {
     /// The track request emitted by this sequence.
     public typealias Element = TrackRequest
@@ -152,9 +154,9 @@ public final class BroadcastRequests: AsyncSequence, Sendable {
         self.ffi = ffi
     }
 
-    /// The next requested track. Throws `Closed` once the broadcast closes.
-    public func requestedTrack() async throws -> TrackRequest {
-        TrackRequest(try await ffi.requestedTrack())
+    /// The next requested track, or nil once the broadcast closes.
+    public func requestedTrack() async throws -> TrackRequest? {
+        try await ffi.requestedTrack().map { TrackRequest($0) }
     }
 
     /// Cancel all current and future `requestedTrack()` calls.
@@ -165,7 +167,7 @@ public final class BroadcastRequests: AsyncSequence, Sendable {
     /// Create an iterator that cancels native waits when iteration ends.
     public func makeAsyncIterator() -> AsyncThrowingStream<TrackRequest, Swift.Error>.Iterator {
         moqStream(cancel: { [ffi] in ffi.cancel() }) { [ffi] in
-            TrackRequest(try await ffi.requestedTrack())
+            try await ffi.requestedTrack().map { TrackRequest($0) }
         }.makeAsyncIterator()
     }
 }

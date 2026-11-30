@@ -22,10 +22,11 @@ moq.pro's ingest and egress caps.
 Decided 2026-10-20 (maintainer): planned upstream now, because moq.pro's SRT
 enforcement needs it and nobody owned it.
 
-- Target the shared-socket integration that drives `srt-protocol` directly
-  ([SRT on the shared socket](/quest/m3/one-port/srt-demux.md)). One port
-  retires `srt-tokio` socket handling, so do not fork that backend to add
-  this.
+- Target `moq-srt`'s own [SRT fork](/quest/m3/srt-fork.md), which replaced
+  the plan to drive upstream `srt-protocol` from the shared-socket driver
+  (decided 2026-11-28, maintainer, on
+  [moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)). The hook
+  goes in the fork's sender, and the shared socket isn't needed for it.
 - Pull: pace the TS packets each frame muxes into, charging their media
   contribution, rather than whole frames, so a frame larger than the burst
   is released gradually instead of waiting forever or exceeding cap plus
@@ -34,8 +35,7 @@ enforcement needs it and nobody owned it.
   frames. As in [moq-webrtc pacing](/quest/m3/rtc-pacing.md), a group (or
   frame) larger than the burst is paced through to its end.
   Retransmissions draw from the same bucket, and one with no credit left is
-  skipped, which needs the hook `srt-protocol`'s sender exposes when driven
-  directly.
+  skipped, which needs a hook in the fork's sender.
 - Publish: SRT has no receiver backpressure, so meter the received TS bytes
   before demuxing and close the established session past cap plus burst. A
   CBR encoder's null packets count, so an embedder sizes the cap to the
@@ -63,7 +63,7 @@ which both `Play::accept` and a dial-out `Client::publish` take, never a
 
 ## Required
 
-- [SRT on the shared socket](/quest/m3/one-port/srt-demux.md) - the direct `srt-protocol` integration this hooks into
+- [SRT fork](/quest/m3/srt-fork.md) - the owned SRT stack whose sender this hooks into
 
 ## Related
 

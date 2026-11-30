@@ -131,7 +131,7 @@ impl Internal {
 			None => Vec::new(),
 		};
 		Self {
-			timeout: moq_tokio::listen::Config::default().resolved_timeout(),
+			timeout: Some(moq_net::server::DEFAULT_TIMEOUT),
 			config,
 			stats,
 			nodes: None,
@@ -244,8 +244,8 @@ impl Internal {
 	/// Attach the relay cluster used to serve the `/nodes` topology snapshot and
 	/// the refused-session counts at `/metrics`.
 	pub fn with_cluster(mut self, cluster: &crate::cluster::Cluster) -> Self {
-		self.nodes = Some(cluster.nodes.clone());
-		self.refusals = Some(cluster.refusals.clone());
+		self.nodes = Some(cluster.shared.nodes.clone());
+		self.refusals = Some(cluster.shared.refusals.clone());
 		self
 	}
 
@@ -701,7 +701,7 @@ impl Scrape {
 				"Media groups skipped after drifting beyond a subscriber's latency budget.",
 				|c| c.stale.groups,
 			),
-			("moq_relay_fetches", "One-shot group fetches requested.", |c| c.fetches),
+			("moq_relay_fetches", "Group fetches requested.", |c| c.fetches),
 			("moq_relay_announces_started", "Broadcast announces started.", |c| {
 				c.announces_started
 			}),
@@ -1649,7 +1649,7 @@ mod tests {
 	/// and forking both the socket options and the disabled-listener contract.
 	#[tokio::test]
 	async fn serve_hosts_merged_routes_alongside_the_defaults() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		let listen = Some("127.0.0.1:0".parse().unwrap());
 		let internal = Internal::new(Config { listen }, moq_net::stats::Registry::disabled())
 			.bind()
@@ -1942,10 +1942,8 @@ mod tests {
 				.append_group(
 					moq_net::Timestamp::from_millis(pub_track.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
+					vec![0u8; 12],
 				)
-				.unwrap();
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0u8; 12])
 				.unwrap();
 			group
 				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0u8; 34])
@@ -1953,13 +1951,8 @@ mod tests {
 			group.finish().unwrap();
 		}
 		{
-			let mut group = pub_track
-				.append_group(
-					Timestamp::from_millis(pub_track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				)
-				.unwrap();
-			group
-				.write_frame(Timestamp::from_millis(10_000).unwrap(), vec![0u8; 1234])
+			let group = pub_track
+				.append_group(Timestamp::from_millis(10_000).unwrap(), vec![0u8; 1234])
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1968,14 +1961,12 @@ mod tests {
 
 		// Write 56 ingress bytes into the regional-tier broadcast.
 		{
-			let mut group = sub_track
+			let group = sub_track
 				.append_group(
 					moq_net::Timestamp::from_millis(sub_track.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
+					vec![0u8; 56],
 				)
-				.unwrap();
-			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0u8; 56])
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -2037,13 +2028,11 @@ mod tests {
 			let bc = egress.request("demo/x", None).await.unwrap();
 			readers.push(bc.track("catalog.json").unwrap().subscribe(None).await.unwrap());
 		}
-		let mut group = track
+		let group = track
 			.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				payload.clone(),
 			)
-			.unwrap();
-		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), payload.clone())
 			.unwrap();
 		group.finish().unwrap();
 		for reader in &mut readers {

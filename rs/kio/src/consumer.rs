@@ -7,7 +7,7 @@ use crate::{
 	Closed, Counts,
 	channel::{Channel, Ref},
 	waiter::*,
-	weak::ConsumerWeak,
+	weak::ConsumerPassive,
 };
 
 /// The consuming side of a shared state channel.
@@ -164,17 +164,17 @@ impl<T> Consumer<T> {
 	}
 
 	/// Returns `true` if both consumers share the same underlying state.
-	pub fn same_channel(&self, other: &Self) -> bool {
+	pub fn is_clone(&self, other: &Self) -> bool {
 		Arc::ptr_eq(&self.state, &other.state)
 	}
 
-	/// Create a [`ConsumerWeak`] reference to this state.
+	/// Create an [`ConsumerPassive`] for this state.
 	///
 	/// Does not affect ref counts, so it won't prevent auto-close when all
-	/// producers are dropped. The weak can only mint more consumers, never a
+	/// producers are dropped. It can only mint more consumers, never a
 	/// producer, so read-only access stays read-only.
-	pub fn weak(&self) -> ConsumerWeak<T> {
-		ConsumerWeak {
+	pub fn passive(&self) -> ConsumerPassive<T> {
+		ConsumerPassive {
 			state: self.state.clone(),
 			counts: self.counts.clone(),
 		}
@@ -225,7 +225,7 @@ mod test {
 		// Never satisfied, so the wait can only end via closure.
 		let never = |v: &crate::Ref<'_, u32>| if **v == 99 { Poll::Ready(()) } else { Poll::Pending };
 
-		producer.close().ok().expect("open");
+		producer.close().expect("open");
 
 		let err = consumer.wait(never).await.expect_err("closed");
 		assert_eq!(err, Closed);

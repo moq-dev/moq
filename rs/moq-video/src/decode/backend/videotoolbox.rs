@@ -318,7 +318,7 @@ impl VideoToolbox {
 		let queued = frames.drain(..).try_for_each(|(surface, sample_time)| {
 			let timestamp = self.take_timestamp(sample_time)?;
 			self.ready
-				.push_back(Frame::new(Surface::PixelBuffer(surface), timestamp));
+				.push_back(Frame::new(timestamp, Surface::PixelBuffer(surface)));
 			Ok(())
 		});
 		frames.clear();

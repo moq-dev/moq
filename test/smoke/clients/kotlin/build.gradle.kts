@@ -3,16 +3,16 @@ plugins {
     application
 }
 
-dependencies {
-    // Dynamic version: always resolve the latest published dev.moq:moq. No
-    // dependency lockfile is committed, and caches of dynamic versions are
-    // disabled below, so each run re-resolves to the newest release.
-    implementation("dev.moq:moq:latest.release")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
-}
+// smoke.sh passes the exact release the newest moq-ffi-v* tag published. The
+// bindings are pinned too, since the wrapper's POM range would otherwise take
+// the newest moq-ffi listed rather than that tag's.
+val moq = providers.gradleProperty("smoke.moq").get()
+val moqFfi = providers.gradleProperty("smoke.moqffi").get()
 
-configurations.all {
-    resolutionStrategy.cacheDynamicVersionsFor(0, "seconds")
+dependencies {
+    implementation("dev.moq:moq:$moq")
+    implementation("dev.moq:moq-ffi") { version { strictly(moqFfi) } }
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
 }
 
 application { mainClass.set("MainKt") }

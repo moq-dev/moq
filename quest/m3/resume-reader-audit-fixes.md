@@ -29,5 +29,5 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Consolidate moq-net track and resume state machines and expand TLA+ coverage](/quest/m3/resume-track-consolidation.md) - addresses the underlying architectural complexity driving this patch chain
-- [Model resume skips and failover source closure in TLA+ specs](/quest/m1/verify-resume-failover-sync.md) - brings the TLA+ sync commits up to date
+- [Consolidate moq-net track and resume state machines](/quest/m3/resume-track-consolidation.md) - addresses the underlying architectural complexity driving this patch chain
+- [Prove moq-net resume, failover, and recovery invariants with kio::model and retire their TLA+ specs](/quest/m4/formal-invariants/moq-net-resume-failover.md) - replaces the failover and resume TLA+ models with `kio::model` checks (including source-closure-before-copy-failure)

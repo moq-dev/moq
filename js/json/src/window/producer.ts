@@ -2,6 +2,7 @@ import type * as Moq from "@moq/net";
 import type { Time } from "@moq/net";
 
 import { frameTime, startsPast } from "../time.ts";
+import type { Span } from "./decoder.ts";
 import { type Config as CodecConfig, type Encoded, Encoder } from "./encoder.ts";
 
 /**
@@ -16,6 +17,10 @@ export interface Finished<T> {
 	readonly window: T[];
 	/** Absolute index of the oldest retained record; see {@link Producer.offset}. */
 	readonly offset: number;
+	/** Absolute index the next record would have taken; see {@link Producer.end}. */
+	readonly end: number;
+	/** The window's absolute indices; see {@link Producer.range}. */
+	readonly range: Span;
 	/**
 	 * Mirrors the Rust `window::Finished::abort`, and like it changes nothing a reader sees: every group
 	 * finished, so readers still draining get the rest of the window and its clean end, not `err`.
@@ -100,6 +105,16 @@ export class Producer<T> {
 		return this.#encoder.offset;
 	}
 
+	/** Absolute index the next pushed record will take. */
+	get end(): number {
+		return this.#encoder.end;
+	}
+
+	/** Absolute index of the oldest retained record, and of the next to be pushed. */
+	get range(): Span {
+		return this.#encoder.range;
+	}
+
 	/**
 	 * Append one record to the back of the window.
 	 *
@@ -144,23 +159,13 @@ export class Producer<T> {
 		// A throw leaves the edit uncommitted and the retained window unchanged. The next edit opens a
 		// new group, since a consumer may hold the group the frame was meant for.
 		if (encoded.keyframe) {
-			// Opened before the previous group finishes, so a key at or before the newest group's is
-			// refused with the previous group still open.
-			const group = this.#track.appendGroup(at);
+			// Opened with its frame before the previous group finishes, so a key at or before the
+			// newest group's, or a frame the track refuses, leaves the previous group still open.
+			const group = this.#track.appendGroup({ payload: encoded.payload, timestamp: at });
 			this.#largest = group.start;
 
 			// The previous group is complete; no more frames will be appended to it.
 			this.#group?.finish();
-			this.#group = undefined;
-			try {
-				group.writeFrame({ payload: encoded.payload, timestamp: at });
-			} catch (err) {
-				// The group carries no frames, so close it rather than leaving it open on the track. A
-				// consumer that already advanced into it would otherwise block with nothing to read.
-				group.finish();
-				throw err;
-			}
-
 			this.#group = group;
 			encoded.commit();
 			return;

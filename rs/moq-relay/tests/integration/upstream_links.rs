@@ -106,7 +106,7 @@ async fn node(connect: Vec<Peer>) -> Node {
 
 /// A node that accepts the versions `accepts` and dials with `dial`, newest first.
 async fn node_on(connect: Vec<Peer>, accepts: &[&str], dial: &[&str]) -> Node {
-	let _ = rind_rustls::default_provider().unwrap().install_default();
+	let _ = rind_rustls::default_provider().install_default();
 	let mut tasks = tokio::task::JoinSet::new();
 
 	let mut listen = moq_tokio::listen::Config::default();
@@ -189,15 +189,13 @@ fn publish(origin: &origin::Producer, path: &str) -> Publisher {
 	let track = route.broadcast().create_track("video", timed()).expect("create track");
 	let writer = tokio::spawn(async move {
 		loop {
-			let Ok(mut group) = track.append_group(
+			let Ok(group) = track.append_group(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"hello".as_ref(),
 			) else {
 				break;
 			};
-			if group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), b"hello".as_ref())
-				.is_err() || group.finish().is_err()
-			{
+			if group.finish().is_err() {
 				break;
 			}
 			kio::clock::sleep(Duration::from_millis(50)).await;

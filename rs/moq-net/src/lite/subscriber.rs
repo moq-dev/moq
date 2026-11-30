@@ -234,6 +234,280 @@ struct TrackEntry {
 	/// Lite-05/06: the broadcast and name whose datagram track takes the datagrams this
 	/// subscription carries.
 	legacy: Option<(Path, String)>,
+	/// Lite-05/06: the keys its sequence-numbered groups took.
+	rekey: Rekey,
+	/// Lite-05/06: the key each group stream still arriving took, by its sequence number, so a
+	/// SUBSCRIBE_DROP naming it ends the group. Each stream holds its entry, so stream credit
+	/// bounds it.
+	arriving: kio::Producer<BTreeMap<u64, u64>>,
+	/// Dropped with the entry, closing what a lite-05/06 stream waiting on its frame 0 watches.
+	live: kio::Producer<()>,
+}
+
+/// Lite-05/06 numbers a subscription's groups by sequence, and the copy keys each by its frame
+/// 0's timestamp as it arrives. The subscription's tail still counts sequence numbers, which is
+/// what the publisher's drops, start, and end name.
+///
+/// Keys rise with sequence numbers, so numbers with nothing left between them prove the keys
+/// between their groups empty: consecutive numbers never produced any, and numbers whose groups
+/// between were all dropped lost them. Groups arrive in either order, so the keyed numbers are
+/// held as runs with nothing unknown inside, merged as the gaps between them close.
+#[derive(Default)]
+struct Rekey {
+	/// Each run's first sequence number, mapped to its last and the keys of both.
+	runs: BTreeMap<u64, Run>,
+	/// The numbers known to hold no group the copy can key, outside every run, until a run
+	/// reaches them: a DROP, or a stream that ended or reset before its frame 0.
+	gone: rangemap::RangeMap<u64, Gone>,
+	/// Lite-06: the exclusive sequence number SUBSCRIBE_END named, until the group before it
+	/// arrives to key it.
+	end: Option<u64>,
+	/// The keys found to hold no group before the copy was accepted, each with the key of the
+	/// parked group whose arrival proved them. Kept only while that stream waits, so a peer
+	/// resetting parked streams can't grow it past its stream credit; the accept applies the rest.
+	holes: Vec<(u64, std::ops::Range<u64>, Gone)>,
+}
+
+/// Keyed groups numbered `first..=last` (by its map entry) with nothing unknown between them.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+	last: u64,
+	/// The keys of the first and last groups.
+	keys: (u64, u64),
+}
+
+/// The most runs a copy holds. A peer numbering its groups sparsely leaves one per gap, so past
+/// this the oldest is forgotten: its gap then proves nothing, which costs a reader a wait there.
+const RUNS: usize = 64;
+
+/// Why keys hold no group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Gone {
+	/// Between consecutively numbered groups: never produced.
+	Skipped,
+	/// Between groups whose numbers in between were dropped with this error.
+	Dropped(crate::StreamError),
+}
+
+impl Gone {
+	/// Record `keys` on the copy `producer`.
+	fn apply(self, producer: &track::Producer, keys: std::ops::Range<u64>) {
+		match self {
+			Self::Skipped => producer.skip_groups(keys),
+			Self::Dropped(err) => producer.drop_groups(keys, err),
+		}
+	}
+}
+
+/// What keying one group says of the copy.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Keyed {
+	/// The keys on either side of the group that hold no group.
+	holes: Vec<(std::ops::Range<u64>, Gone)>,
+	/// The track's exclusive end, once the group SUBSCRIBE_END named last arrives.
+	end: Option<u64>,
+}
+
+impl Rekey {
+	/// Where to key the group numbered `seq` whose frame 0 is at `key`: a released publisher
+	/// stamps an untimed track with send times, so a group may tie a neighbor, whichever arrived
+	/// first. It is then keyed just past the group numbered before it, or just below the one
+	/// after, when that leaves room between them; a number keyed already keeps its key.
+	///
+	/// Limit: with no free key between its neighbors the group is refused and lost without a
+	/// reported gap. Accepted: media groups at microsecond timescale can't tie, and a lost
+	/// catalog or snapshot group is superseded by the next.
+	fn place(&self, seq: u64, key: u64) -> u64 {
+		let below = self.runs.range(..=seq).next_back().map(|(_, run)| *run);
+		if below.is_some_and(|run| seq <= run.last) {
+			return key;
+		}
+		let low = below.map_or(0, |run| run.keys.1.saturating_add(1));
+		let high = self.runs.range(seq + 1..).next().map(|(_, run)| run.keys.0);
+		match high {
+			Some(high) if high <= low => key,
+			Some(high) => key.clamp(low, high - 1),
+			None => key.max(low),
+		}
+	}
+
+	/// Key the group numbered `seq` at `key`, refusing one out of order with the groups keyed
+	/// around it, and returning the keys it proves empty.
+	fn insert(&mut self, seq: u64, key: u64) -> Result<Keyed, Error> {
+		let below = self.runs.range(..=seq).next_back().map(|(first, run)| (*first, *run));
+		let above = self.runs.range(seq + 1..).next().map(|(first, run)| (*first, *run));
+		let mut keyed = Keyed::default();
+		match below {
+			// Keyed already: the same key again, or nothing known inside a run to check it by.
+			Some((first, run)) if seq <= run.last => {
+				let known = match seq {
+					_ if seq == first => Some(run.keys.0),
+					_ if seq == run.last => Some(run.keys.1),
+					_ => None,
+				};
+				match known {
+					Some(known) if known != key => return Err(Error::TimestampMismatch),
+					Some(_) => {}
+					None if key <= run.keys.0 || key >= run.keys.1 => return Err(Error::TimestampMismatch),
+					None => {}
+				}
+			}
+			_ => {
+				if below.is_some_and(|(_, run)| key <= run.keys.1) || above.is_some_and(|(_, run)| key >= run.keys.0) {
+					return Err(Error::TimestampMismatch);
+				}
+				self.runs.insert(
+					seq,
+					Run {
+						last: seq,
+						keys: (key, key),
+					},
+				);
+				if let Some((first, _)) = below {
+					self.close(first, &mut keyed.holes);
+				}
+				// The run holding the group now, merged with the one below or not.
+				if above.is_some()
+					&& let Some((first, _)) = self.runs.range(..=seq).next_back()
+				{
+					let first = *first;
+					while self.close(first, &mut keyed.holes) {}
+				}
+				self.bound();
+			}
+		}
+		if self.end.is_some_and(|end| end.checked_sub(1) == Some(seq)) {
+			self.end = None;
+			keyed.end = Some(key.saturating_add(1));
+		}
+		Ok(keyed)
+	}
+
+	/// The groups numbered `seqs` hold nothing the copy can key, as `gone` says: a DROP, or a
+	/// stream that ended or reset before its frame 0. Returns the keys of the gaps it closes.
+	fn drop(&mut self, seqs: std::ops::Range<u64>, gone: Gone) -> Vec<(std::ops::Range<u64>, Gone)> {
+		let mut holes = Vec::new();
+		// Numbers inside a run are keyed already.
+		let unkeyed: Vec<_> = {
+			let mut unkeyed = vec![seqs.clone()];
+			for (first, run) in self.runs.range(..seqs.end) {
+				unkeyed = unkeyed
+					.into_iter()
+					.flat_map(|range| {
+						[
+							range.start..range.end.min(*first),
+							range.start.max(run.last + 1)..range.end,
+						]
+					})
+					.filter(|range| !range.is_empty())
+					.collect();
+			}
+			unkeyed
+		};
+		for range in unkeyed {
+			self.gone.insert(range, gone.clone());
+		}
+		// Each run from the one below `seqs` merges onward while the gap after it is known.
+		let mut next = self
+			.runs
+			.range(..seqs.start)
+			.next_back()
+			.or_else(|| self.runs.range(seqs.start..seqs.end).next())
+			.map(|(first, _)| *first);
+		while let Some(first) = next {
+			if !self.close(first, &mut holes) {
+				next = self.runs.range(first + 1..seqs.end).next().map(|(first, _)| *first);
+			}
+		}
+		self.bound();
+		holes
+	}
+
+	/// Merge the run starting at `first` with the next one if nothing unknown lies between them,
+	/// adding the keys between them, which hold no group, to `holes`. Whether they merged.
+	fn close(&mut self, first: u64, holes: &mut Vec<(std::ops::Range<u64>, Gone)>) -> bool {
+		let Some(run) = self.runs.get(&first).copied() else {
+			return false;
+		};
+		let Some((next, after)) = self
+			.runs
+			.range(run.last + 1..)
+			.next()
+			.map(|(next, after)| (*next, *after))
+		else {
+			return false;
+		};
+		let between = run.last + 1..next;
+		let gone = match between.is_empty() {
+			true => Gone::Skipped,
+			false => {
+				if self.gone.gaps(&between).next().is_some() {
+					return false;
+				}
+				// Dropped if any number in between was; skipped only if none was.
+				let gone = self
+					.gone
+					.overlapping(&between)
+					.map(|(_, gone)| gone.clone())
+					.find(|gone| matches!(gone, Gone::Dropped(_)))
+					.unwrap_or(Gone::Skipped);
+				self.gone.remove(between);
+				gone
+			}
+		};
+		self.runs.remove(&next);
+		let merged = self.runs.get_mut(&first).expect("held above");
+		merged.last = after.last;
+		merged.keys.1 = after.keys.1;
+		let keys = run.keys.1 + 1..after.keys.0;
+		if !keys.is_empty() {
+			holes.push((keys, gone));
+		}
+		true
+	}
+
+	/// Forget the oldest runs and gone ranges past [`RUNS`] each.
+	fn bound(&mut self) {
+		while self.runs.len() > RUNS {
+			self.runs.pop_first();
+		}
+		while self.gone.len() > RUNS {
+			let oldest = self.gone.first_range_value().map(|(range, _)| range.clone());
+			match oldest {
+				Some(oldest) => self.gone.remove(oldest),
+				None => break,
+			}
+		}
+	}
+
+	/// The track's exclusive end for SUBSCRIBE_END's exclusive sequence number `end`, once the
+	/// group before it is keyed, or `None` until it is. Lite-05's end may be inclusive, so the
+	/// FIN ends that copy instead.
+	fn end(&mut self, version: Version, end: u64) -> Option<u64> {
+		if version == Version::Lite05 {
+			return None;
+		}
+		// No group at all, so no key either.
+		let Some(last) = end.checked_sub(1) else {
+			return Some(0);
+		};
+		let keyed = self
+			.runs
+			.range(..=last)
+			.next_back()
+			.and_then(|(first, run)| match last {
+				_ if last == *first => Some(run.keys.0),
+				_ if last == run.last => Some(run.keys.1),
+				_ => None,
+			});
+		match keyed {
+			Some(key) => Some(key.saturating_add(1)),
+			None => {
+				self.end = Some(end);
+				None
+			}
+		}
+	}
 }
 
 /// Target for a single-group one-shot SUBSCRIBE fill (`SubFillRun`).
@@ -349,6 +623,20 @@ impl Drop for TrackEntry {
 	}
 }
 
+/// Lite-05/06: one group stream's entry in [`TrackEntry::arriving`], removed as the stream ends.
+struct Arriving {
+	arriving: kio::Producer<BTreeMap<u64, u64>>,
+	seq: u64,
+}
+
+impl Drop for Arriving {
+	fn drop(&mut self) {
+		if let Ok(mut arriving) = self.arriving.write() {
+			arriving.remove(&self.seq);
+		}
+	}
+}
+
 /// Counts one GROUP stream parked on its subscription for as long as it waits.
 struct ParkWait(Arc<atomic::AtomicUsize>);
 
@@ -378,6 +666,9 @@ impl TrackEntry {
 			start: None,
 			first: None,
 			legacy: None,
+			rekey: Rekey::default(),
+			arriving: Default::default(),
+			live: Default::default(),
 		}
 	}
 
@@ -424,9 +715,16 @@ impl TrackEntry {
 	}
 
 	/// Park a group stream whose `hdr` arrived before the copy, opening its [`Reading`] now so
-	/// `hdr.key` is accounted for in the tail even if reset or evicted before `TRACK_INFO` lands.
-	fn park(&mut self, hdr: &lite::Group, now: crate::time::Instant) -> (kio::Consumer<Parked>, u64) {
-		let reading = Reading::open(&self.tail, Some(hdr.key), now);
+	/// `wire`, its key on the wire, is accounted for in the tail even if reset or evicted before
+	/// `TRACK_INFO` lands.
+	fn park(
+		&mut self,
+		hdr: &lite::Group,
+		wire: u64,
+		held: Option<Reading>,
+		now: crate::time::Instant,
+	) -> (kio::Consumer<Parked>, u64) {
+		let reading = self.reading(held, wire, now);
 		let parked = self.parked.get_or_insert_with(Default::default);
 		let ticket = match parked.write() {
 			Ok(mut state) => {
@@ -442,13 +740,22 @@ impl TrackEntry {
 
 	/// Give the copy to the subscription, opening the groups of the streams parked on it.
 	fn accept(&mut self, copy: Accepted, version: Version, now: crate::time::Instant) {
+		let holes = std::mem::take(&mut self.rekey.holes);
+		let waiting = match &self.parked {
+			Some(parked) => match parked.write() {
+				Ok(mut state) => std::mem::take(&mut state.waiting),
+				Err(_) => Vec::new(),
+			},
+			None => Vec::new(),
+		};
+		for (from, keys, gone) in holes {
+			if waiting.iter().any(|(_, hdr, _)| hdr.key == from) {
+				gone.apply(&copy.producer, keys);
+			}
+		}
 		self.target = TrackTarget::Copy(copy);
 		let Some(parked) = self.parked.clone() else {
 			return;
-		};
-		let waiting = match parked.write() {
-			Ok(mut state) => std::mem::take(&mut state.waiting),
-			Err(_) => return,
 		};
 		let opened: Vec<_> = waiting
 			.into_iter()
@@ -483,14 +790,23 @@ impl TrackEntry {
 		let Some(parked) = &self.parked else {
 			return;
 		};
-		let (opened, done) = match parked.write() {
+		let (opened, done, key) = match parked.write() {
 			Ok(mut state) => {
+				let key = state
+					.waiting
+					.iter()
+					.find(|(waiting, _, _)| *waiting == ticket)
+					.map(|(_, hdr, _)| hdr.key);
 				state.waiting.retain(|(waiting, _, _)| *waiting != ticket);
 				let opened = state.opened.remove(&ticket);
-				(opened, state.opened.is_empty() && state.waiting.is_empty())
+				(opened, state.opened.is_empty() && state.waiting.is_empty(), key)
 			}
 			Err(_) => return,
 		};
+		// What its arrival proved goes with it, so parked streams bound what is held.
+		if let Some(key) = key {
+			self.rekey.holes.retain(|(from, _, _)| *from != key);
+		}
 		if let Some(Ok(Open::Group(opened))) = opened {
 			let _ = opened.group.abort(err.clone());
 		}
@@ -499,13 +815,18 @@ impl TrackEntry {
 		}
 	}
 
-	/// Open the group of a stream whose header is `hdr` in the copy or fill.
-	fn open(&mut self, hdr: &lite::Group, version: Version, now: crate::time::Instant) -> Result<Open, Error> {
+	/// Open the group of a stream whose header is `hdr` in the copy or fill, `wire` its key on
+	/// the wire, which the tail counts, unless `held` counted it already.
+	fn open(
+		&mut self,
+		hdr: &lite::Group,
+		wire: u64,
+		held: Option<Reading>,
+		version: Version,
+		now: crate::time::Instant,
+	) -> Result<Open, Error> {
 		let producer = match &mut self.target {
-			TrackTarget::Fill(_) => {
-				let reading = Reading::open(&self.tail, Some(hdr.key), now);
-				return Ok(Open::Fill(reading));
-			}
+			TrackTarget::Fill(_) => return Ok(Open::Fill(self.reading(held, wire, now))),
 			TrackTarget::Copy(Accepted { producer, .. }) => producer,
 			TrackTarget::Pending => return Err(Error::Cancel),
 		};
@@ -518,9 +839,113 @@ impl TrackEntry {
 		// whatever the cache said, since the publisher counts every stream it
 		// opens (a resubscribe resends a cached group), and only after the
 		// cache holds the group, so a fetch held for the feed that sees it
-		// accounted also finds it.
-		let reading = Reading::open(&self.tail, Some(hdr.key), now);
+		// accounted also finds it. A lite-05/06 stream counted on arrival instead, as the
+		// copy refuses fetches.
+		let reading = match held {
+			Some(held) => held,
+			None => Reading::open(&self.tail, Some(wire), now),
+		};
 		self.finish_open(hdr, version, received, reading, now)
+	}
+
+	/// The [`Reading`] of the stream carrying the group numbered `wire`: `held`, opened on its
+	/// arrival, or one opened now.
+	fn reading(&self, held: Option<Reading>, wire: u64, now: crate::time::Instant) -> Reading {
+		held.unwrap_or_else(|| Reading::open(&self.tail, Some(wire), now))
+	}
+
+	/// Lite-05/06: key the group of the stream whose header is `wire` by its frame 0's
+	/// timestamp, from `lead`, the zigzag delta from 0 leading the stream, `None` if it ended
+	/// first. `None` for a stream holding no frame 0, which the copy can't key: an empty group,
+	/// or a slice past frame 0. Its arrival is still accounted for.
+	fn rekey(
+		&mut self,
+		mut wire: lite::Group,
+		lead: Option<u64>,
+		held: &mut Option<Reading>,
+		now: crate::time::Instant,
+	) -> Result<Option<lite::Group>, Error> {
+		let lead = match (lead, wire.frame_start) {
+			(Some(lead), 0) => lead,
+			// An empty group: the copy holds no group for it.
+			(None, 0) => {
+				self.lost(wire.key, Gone::Skipped, held.take(), now);
+				return Ok(None);
+			}
+			_ => {
+				drop(self.reading(held.take(), wire.key, now));
+				return Ok(None);
+			}
+		};
+		let keyed = u64::try_from(crate::coding::varint::unzigzag(lead))
+			.map_err(|_| Error::TimestampMismatch)
+			.and_then(|key| {
+				let key = self.rekey.place(wire.key, key);
+				Ok((key, self.rekey.insert(wire.key, key)?))
+			});
+		let (key, keyed) = match keyed {
+			Ok(keyed) => keyed,
+			Err(err) => {
+				self.lost(
+					wire.key,
+					Gone::Dropped(crate::StreamError::from(&err)),
+					held.take(),
+					now,
+				);
+				return Err(err);
+			}
+		};
+		wire.key = key;
+		for (keys, gone) in keyed.holes {
+			self.hole(keys, gone, Some(key));
+		}
+		if let TrackTarget::Copy(Accepted { producer, .. }) = &mut self.target
+			&& let Some(end) = keyed.end
+			&& let Err(err) = producer.end_at(Position::group(end), None)
+		{
+			tracing::warn!(group = end, %err, "subscribe end below a received group");
+		}
+		Ok(Some(wire))
+	}
+
+	/// Lite-05/06: note that the stream of the group numbered `seq`, keyed at `key`, is arriving,
+	/// until the returned guard drops with the stream.
+	fn arrive(&self, seq: u64, key: u64) -> Arriving {
+		if let Ok(mut arriving) = self.arriving.write() {
+			arriving.insert(seq, key);
+		}
+		Arriving {
+			arriving: self.arriving.clone(),
+			seq,
+		}
+	}
+
+	/// Lite-05/06: the keys of the groups still arriving whose sequence numbers are in `seqs`.
+	fn arriving_in(&self, seqs: std::ops::Range<u64>) -> Vec<u64> {
+		match self.arriving.write() {
+			Ok(arriving) => arriving.range(seqs).map(|(_, key)| *key).collect(),
+			Err(_) => Vec::new(),
+		}
+	}
+
+	/// Lite-05/06: account the stream of the group numbered `seq`, which holds no frame 0 the
+	/// copy can key, as `gone`, so the gaps around it can still close.
+	fn lost(&mut self, seq: u64, gone: Gone, held: Option<Reading>, now: crate::time::Instant) {
+		drop(self.reading(held, seq, now));
+		for (keys, gone) in self.rekey.drop(seq..seq + 1, gone) {
+			self.hole(keys, gone, None);
+		}
+	}
+
+	/// Lite-05/06: record `keys` as holding no group, on the copy, or once it is accepted if the
+	/// stream of the group keyed `from` is still parked then. Before the accept, a proof no parked
+	/// stream holds is forgotten, which costs a reader a wait there.
+	fn hole(&mut self, keys: std::ops::Range<u64>, gone: Gone, from: Option<u64>) {
+		match (&self.target, from) {
+			(TrackTarget::Copy(Accepted { producer, .. }), _) => gone.apply(producer, keys),
+			(_, Some(from)) => self.rekey.holes.push((from, keys, gone)),
+			(_, None) => {}
+		}
 	}
 
 	/// Open the group for a parked stream whose [`Reading`] was already opened on arrival.
@@ -591,7 +1016,8 @@ impl TrackEntry {
 				group: hdr.key,
 				frame: hdr.frame_start,
 			};
-			if !version.has_track_stream() {
+			// Nor does a Lite05/06 copy, whose answer names a sequence number.
+			if !version.has_track_stream() || version.rekeys() {
 				producer.set_live_from(first, None);
 			} else if !version.has_largest() {
 				self.first = self.first.or(Some(first));
@@ -658,8 +1084,10 @@ impl TrackEntry {
 			// copy's own stream did for its subscription, as with a duplicate of a copy still
 			// arriving once it settles.
 			Err(err) => {
-				let end = producer.consume().span_end(hdr.key.saturating_add(1));
-				reading.account(hdr.key..end, now);
+				if !version.rekeys() {
+					let end = producer.consume().span_end(hdr.key.saturating_add(1));
+					reading.account(hdr.key..end, now);
+				}
 				return Err(err);
 			}
 		};
@@ -1540,6 +1968,13 @@ struct GroupRecv {
 	setup_wait: Option<SetupWait>,
 	/// Held while parked on the subscription's TRACK_INFO, so a drain reads it first.
 	park_wait: Option<ParkWait>,
+	/// Lite-05/06: the stream's [`Reading`], opened on its header so the subscription's end
+	/// waits for it while its frame 0 arrives, until its group opens.
+	held: Option<Reading>,
+	/// Lite-05/06: closed once the subscription goes, which ends the wait for frame 0.
+	live: Option<kio::Consumer<()>>,
+	/// Lite-05/06: where a SUBSCRIBE_DROP naming this stream's sequence number finds its key.
+	arriving: Option<Arriving>,
 }
 
 /// Counts one GROUP stream parked on the peer's SETUP for as long as it lives.
@@ -1570,6 +2005,9 @@ impl GroupRecv {
 			state: GroupRecvState::Start,
 			setup_wait: None,
 			park_wait: None,
+			held: None,
+			live: None,
+			arriving: None,
 		}
 	}
 
@@ -1577,7 +2015,56 @@ impl GroupRecv {
 		// Decode GROUP before waiting on SETUP or TRACK_INFO: `lite::Group` does not depend on
 		// SETUP, and reading it first lets us account for `hdr.key` in the subscription's tail
 		// before parking, so a reset or eviction while parked never drops the group unaccounted.
-		let hdr: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
+		let received: lite::Group = wait!(Header => self.reader.poll_decode::<lite::Group>(waiter))?;
+		// Lite05/06 key a group by its frame 0's timestamp, which leads the stream. Its arrival
+		// counts now, so the subscription's end waits for it meanwhile, and the wait ends once the
+		// subscription goes. A stream of no subscription is refused first.
+		if self.subscriber.version.rekeys() && received.frame_start == 0 && self.live.is_none() {
+			let subs = self.subscriber.subscribes.lock();
+			let entry = subs.get(&received.subscribe).ok_or(Error::Cancel)?;
+			self.held = Some(Reading::open(
+				&entry.tail,
+				Some(received.key),
+				self.subscriber.runtime.now(),
+			));
+			self.live = Some(entry.live.consume());
+		}
+		let lead: Result<Option<u64>, Error> = wait!(Lead => match &self.live {
+			Some(live) => match live.poll(waiter, |_| Poll::<()>::Pending) {
+				Poll::Ready(_) => Poll::Ready(Err(Error::Cancel)),
+				Poll::Pending => self.reader.poll_varint_peek_maybe(waiter),
+			},
+			None => Poll::Ready(Ok(None)),
+		});
+		self.live = None;
+		// A stream reset before its frame 0 still accounts for its group.
+		let lead = match lead {
+			Ok(lead) => lead,
+			Err(err) => {
+				let held = self.held.take();
+				if let Some(entry) = self.subscriber.subscribes.lock().get_mut(&received.subscribe) {
+					let gone = Gone::Dropped(crate::StreamError::from(&err));
+					entry.lost(received.key, gone, held, self.subscriber.runtime.now());
+				}
+				return Poll::Ready(Err(err));
+			}
+		};
+		// The key the tail counts: the group's sequence number before lite-07.
+		let wire: u64 = received.key;
+		let hdr: lite::Group = match self.subscriber.version.rekeys() {
+			true => {
+				let mut subs = self.subscriber.subscribes.lock();
+				let entry = subs.get_mut(&received.subscribe).ok_or(Error::Cancel)?;
+				match entry.rekey(received, lead, &mut self.held, self.subscriber.runtime.now())? {
+					Some(hdr) => {
+						self.arriving = Some(entry.arrive(wire, hdr.key));
+						hdr
+					}
+					None => return Poll::Ready(Ok(())),
+				}
+			}
+			false => received,
+		};
 		// A SUBSCRIBE sent alongside its TRACK may be served before the TRACK_INFO that says
 		// how to read it: the stream parks, unread, until the accept opens its group.
 		let parked: Option<(kio::Consumer<Parked>, u64)> = {
@@ -1586,7 +2073,7 @@ impl GroupRecv {
 				Some(entry) if !entry.is_ready() => {
 					self.park_wait = Some(ParkWait::new(&self.subscriber.park_waits));
 					self.reader.set_priority(crate::priority::RECV_PARKED);
-					Some(entry.park(&hdr, self.subscriber.runtime.now()))
+					Some(entry.park(&hdr, wire, self.held.take(), self.subscriber.runtime.now()))
 				}
 				_ => None,
 			}
@@ -1617,7 +2104,13 @@ impl GroupRecv {
 			let entry = subs.get_mut(&hdr.subscribe).ok_or(Error::Cancel)?;
 			match &parked {
 				Some((_, ticket)) => entry.unpark(*ticket),
-				None => entry.open(&hdr, self.subscriber.version, self.subscriber.runtime.now()),
+				None => entry.open(
+					&hdr,
+					wire,
+					self.held.take(),
+					self.subscriber.version,
+					self.subscriber.runtime.now(),
+				),
 			}
 		};
 		let mut open: Option<Open> = Some(open?);
@@ -1648,7 +2141,9 @@ impl GroupRecv {
 				// holds no other start, which this subscription accounts for as the copy's own
 				// stream did for its subscription.
 				Poll::Ready(Ok(())) => {
-					if let Some(end) = duplicate.arriving.arriving().end() {
+					if let Some(end) = duplicate.arriving.arriving().end()
+						&& !self.subscriber.version.rekeys()
+					{
 						duplicate
 							.reading
 							.account(hdr.key..end, self.subscriber.runtime.now());
@@ -1723,7 +2218,7 @@ impl GroupRecv {
 		// Guarded: dropping this machine mid-group is a cancellation, not a clean end.
 		let group: crate::recv::Group = group;
 		let target: OpenedTarget = target;
-		let clock = lite::Clock::new(self.subscriber.version, hdr.key);
+		let clock = lite::Clock::new(self.subscriber.version, hdr.key, hdr.frame_start);
 		let mut ingest: FrameIngest = FrameIngest::new(framing, records, hdr.frame_start, clock);
 		let reading: Reading = reading;
 
@@ -1825,6 +2320,8 @@ pub(crate) struct FrameIngest {
 	phase: IngestPhase,
 	/// Where the stream's frames start, the first Object ID until a record names it.
 	frame_start: u64,
+	/// Whether no FRAME arrived yet, which GROUP_END may follow only partway into a group.
+	empty: bool,
 	/// `Some` once the Group State of the `ietf` extension arrived: every frame follows an
 	/// object record.
 	records: Option<RecordIngest>,
@@ -1897,6 +2394,7 @@ impl FrameIngest {
 				false => Self::first_field(framing),
 			},
 			frame_start,
+			empty: true,
 			records: None,
 		}
 	}
@@ -1947,6 +2445,7 @@ impl FrameIngest {
 			None => None,
 		};
 		let timestamp = Timestamp::received(timestamp, group.key);
+		self.empty = false;
 		Ok(frame::Header {
 			info: frame::Info { size, timestamp },
 			fields,
@@ -2064,6 +2563,10 @@ impl FrameIngest {
 					self.phase = IngestPhase::Timing { size: Some(size) };
 				}
 				IngestPhase::GroupEnd => {
+					// A group starts at its first frame, so a stream from frame 0 carries one.
+					if self.empty && self.frame_start == 0 {
+						return Poll::Ready(Err(Error::MalformedTrack));
+					}
 					let delta = ready!(reader.poll_varint(waiter))?;
 					let end = self
 						.clock
@@ -2084,14 +2587,27 @@ impl FrameIngest {
 						self.phase = IngestPhase::Inflated { size, timestamp: None };
 						continue;
 					}
-					// Before lite-07 the timestamp delta doubles as the per-frame sentinel.
-					let Some(raw) = ready!(self.poll_header_varint(reader, size.is_none(), waiter))? else {
-						return Poll::Ready(Ok(None));
+					let next = match self.clock.implicit() {
+						true => self.clock.decode_implicit(),
+						false => {
+							// Before lite-07 the timestamp delta doubles as the per-frame sentinel.
+							let Some(raw) = ready!(self.poll_header_varint(reader, size.is_none(), waiter))? else {
+								return Poll::Ready(Ok(None));
+							};
+							let next = self
+								.clock
+								.decode_delta(raw)
+								.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
+							// Lite-05/06's frame 0 keys its group, moved off a neighbor it tied, so it
+							// sits at the key. Later frames keep their own times, which may decrease
+							// (B-frames): only a lite-07 egress, which can't carry that, raises them.
+							// Later deltas still count from the wire's.
+							match self.framing.length_first {
+								false if self.frame_start == 0 && self.empty => group.key,
+								_ => next,
+							}
+						}
 					};
-					let next = self
-						.clock
-						.decode_delta(raw)
-						.ok_or(Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
 					let scale = self.framing.timescale.expect("only a timed track is stamped");
 					let timestamp = Timestamp::new(next, scale)
 						.map_err(|_| Error::BoundsExceeded(crate::coding::BoundsExceeded))?;
@@ -2190,6 +2706,8 @@ impl FrameIngest {
 		}
 		let noop = kio::Waiter::noop();
 		let mut max_ts = 0u64;
+		// Whether no frame began: a stream from frame 0 carries one before GROUP_END.
+		let mut empty = self.empty && matches!(self.phase, IngestPhase::Length);
 		let mut skip = match std::mem::replace(&mut self.phase, IngestPhase::Length) {
 			IngestPhase::Payload { frame } => frame.remaining() as u64,
 			IngestPhase::Admit { header } => {
@@ -2222,6 +2740,7 @@ impl FrameIngest {
 				IngestPhase::Length => match reader.poll_varint_maybe(&noop) {
 					Poll::Ready(Ok(Some(0))) => self.phase = IngestPhase::GroupEnd,
 					Poll::Ready(Ok(Some(length))) => {
+						empty = false;
 						self.phase = IngestPhase::Timing { size: Some(length - 1) };
 					}
 					Poll::Ready(Ok(None)) | Poll::Ready(Err(_)) | Poll::Pending => return None,
@@ -2229,10 +2748,15 @@ impl FrameIngest {
 				IngestPhase::Timing { size } => {
 					let size = *size;
 					if self.framing.stamped() {
-						let Poll::Ready(Ok(delta)) = reader.poll_varint(&noop) else {
-							return None;
+						let next = match self.clock.implicit() {
+							true => self.clock.decode_implicit(),
+							false => {
+								let Poll::Ready(Ok(delta)) = reader.poll_varint(&noop) else {
+									return None;
+								};
+								self.clock.decode_delta(delta)?
+							}
 						};
-						let next = self.clock.decode_delta(delta)?;
 						max_ts = max_ts.max(next);
 					}
 					self.phase = IngestPhase::Inflated { size, timestamp: None };
@@ -2249,6 +2773,9 @@ impl FrameIngest {
 					self.phase = IngestPhase::Length;
 				}
 				IngestPhase::GroupEnd => {
+					if empty && self.frame_start == 0 {
+						return None;
+					}
 					let Poll::Ready(Ok(delta)) = reader.poll_varint(&noop) else {
 						return None;
 					};
@@ -3547,7 +4074,7 @@ mod tests {
 	use super::*;
 	use crate::Timescale;
 	use crate::coding::{Decode, Encode};
-	use crate::lite::test_transport::{Sent, SinkSession};
+	use crate::lite::test_transport::SinkSession;
 	use crate::model::ProduceTest;
 	use futures::FutureExt;
 
@@ -3586,14 +4113,14 @@ mod tests {
 			version,
 		);
 		let track = crate::track::Producer::new_meta(Arc::new(crate::broadcast::Info::default()), "test", info.clone());
-		let producer = track.create_group(crate::group::Info { start: 0 }).unwrap();
+		let producer = track.create_empty(crate::group::Info { start: 0 }).unwrap();
 		let _idle = producer.consume();
 		let mut group = crate::recv::Group::new(producer);
 		let mut ingest = FrameIngest::new(
 			lite::Framing::new(&info, version),
 			false,
 			0,
-			lite::Clock::new(version, 0),
+			lite::Clock::new(version, 0, 0),
 		);
 		let waiter = kio::Waiter::noop();
 		let mut written = 0;
@@ -3693,7 +4220,7 @@ mod tests {
 
 	/// A group arriving at the relay as its header lands: cached, then accounted for.
 	fn arrive(track: &track::Producer, tail: &kio::Producer<Tail>, key: u64, now: crate::time::Instant) {
-		let mut group = track.create_group(group::Info { start: key }).unwrap();
+		let mut group = track.create_empty(group::Info { start: key }).unwrap();
 		group
 			.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
 			.unwrap();
@@ -3837,7 +4364,7 @@ mod tests {
 		serving.received();
 		serving.anchored();
 		serving
-			.create_group(group::Info { start: 66 })
+			.create_empty(group::Info { start: 66 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -3890,7 +4417,7 @@ mod tests {
 		serving.received();
 		serving.anchored();
 		serving
-			.create_group(group::Info { start: 66 })
+			.create_empty(group::Info { start: 66 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -3947,7 +4474,7 @@ mod tests {
 			serving.received();
 			serving.anchored();
 			serving
-				.create_group(group::Info { start: 20 })
+				.create_empty(group::Info { start: 20 })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -4071,7 +4598,7 @@ mod tests {
 			let h = Harness::new(Version::Lite04);
 			let (mut track, fetching, req) = feed_fetch(3);
 			for key in [5, 6] {
-				let mut group = track.create_group(group::Info { start: key }).unwrap();
+				let mut group = track.create_empty(group::Info { start: key }).unwrap();
 				group
 					.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
 					.unwrap();
@@ -4135,7 +4662,7 @@ mod tests {
 				"group 3 was asked for just now (update: {update})"
 			);
 
-			let mut group = track.create_group(group::Info { start: 3 }).unwrap();
+			let mut group = track.create_empty(group::Info { start: 3 }).unwrap();
 			group
 				.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
 				.unwrap();
@@ -5352,7 +5879,11 @@ mod tests {
 				.encode(&mut crate::coding::Encoder::new(&mut bytes, version.into()), version)
 				.unwrap();
 				let mut w = crate::coding::Encoder::new(&mut bytes, version.into());
-				w.varint(0).unwrap();
+				// Frame 0 at the group's start, 3ms: lite-07 carries no delta for it, and an
+				// earlier version keys the group by it.
+				if !version.has_group_end() {
+					w.varint(crate::coding::varint::zigzag(3)).unwrap();
+				}
 				w.varint(1).unwrap();
 				w.u8(42);
 				let mut setup = Vec::new();
@@ -5427,18 +5958,323 @@ mod tests {
 		}
 	}
 
-	/// Serve one Group Stream for `key` on subscription 7, accepted into `track`.
+	/// Lite-05/06 groups take their frame 0's key: consecutive sequence numbers prove the keys
+	/// between them empty, keys must rise with sequence numbers, and SUBSCRIBE_END keys the
+	/// copy's end once the group numbered before it arrives.
+	#[test]
+	fn rekey_follows_the_sequence() {
+		let mut rekey = Rekey::default();
+		let skipped = |keys: std::ops::Range<u64>| Keyed {
+			holes: vec![(keys, Gone::Skipped)],
+			end: None,
+		};
+		assert_eq!(rekey.insert(4, 100).unwrap(), Keyed::default());
+		assert_eq!(rekey.insert(5, 133).unwrap(), skipped(101..133));
+		// A hole in the sequence proves nothing until it closes.
+		assert_eq!(rekey.insert(7, 200).unwrap(), Keyed::default());
+		// A late group closing it on both sides, and a copy of one keyed already.
+		assert_eq!(
+			rekey.insert(6, 166).unwrap(),
+			Keyed {
+				holes: vec![(134..166, Gone::Skipped), (167..200, Gone::Skipped)],
+				end: None
+			}
+		);
+		assert_eq!(rekey.insert(7, 200).unwrap(), Keyed::default());
+		// Out of order with the groups around it, or a sequence number keyed elsewhere.
+		assert!(matches!(rekey.insert(8, 200), Err(Error::TimestampMismatch)));
+		assert!(matches!(rekey.insert(3, 300), Err(Error::TimestampMismatch)));
+		assert!(matches!(rekey.insert(7, 201), Err(Error::TimestampMismatch)));
+
+		// The end waits for the group before it, then lands one past its key.
+		assert_eq!(rekey.end(Version::Lite06, 10), None);
+		assert_eq!(rekey.insert(8, 233).unwrap(), skipped(201..233));
+		assert_eq!(
+			rekey.insert(9, 266).unwrap(),
+			Keyed {
+				holes: vec![(234..266, Gone::Skipped)],
+				end: Some(267)
+			}
+		);
+		assert_eq!(rekey.end(Version::Lite06, 10), Some(267));
+		assert_eq!(Rekey::default().end(Version::Lite06, 0), Some(0));
+		// Lite-05's end may be inclusive, so its FIN ends the copy instead.
+		assert_eq!(rekey.end(Version::Lite05, 10), None);
+	}
+
+	/// A DROP of the numbers between two groups, before or after either arrives and in either
+	/// order, proves their keys lost; one covering only part of a gap proves nothing.
+	#[test]
+	fn rekey_maps_drops_between_groups() {
+		let err = crate::StreamError::Old;
+		let dropped = |keys: std::ops::Range<u64>| Keyed {
+			holes: vec![(keys, Gone::Dropped(crate::StreamError::Old))],
+			end: None,
+		};
+		let mut rekey = Rekey::default();
+		let drop = |rekey: &mut Rekey, seqs| rekey.drop(seqs, Gone::Dropped(err.clone()));
+		assert_eq!(drop(&mut rekey, 1..20), [], "nothing keyed to map it by");
+		// Newest first, as a descending subscription delivers.
+		assert_eq!(rekey.insert(20, 500).unwrap(), Keyed::default());
+		assert_eq!(rekey.insert(0, 0).unwrap(), dropped(1..500));
+		// A drop after both groups.
+		assert_eq!(rekey.insert(30, 900).unwrap(), Keyed::default());
+		assert_eq!(drop(&mut rekey, 21..30), [(501..900, Gone::Dropped(err.clone()))]);
+		assert_eq!(drop(&mut rekey, 21..30), [], "mapped once");
+		// Partly, then whole.
+		assert_eq!(rekey.insert(40, 1000).unwrap(), Keyed::default());
+		assert_eq!(drop(&mut rekey, 31..35), []);
+		assert_eq!(drop(&mut rekey, 35..40), [(901..1000, Gone::Dropped(err.clone()))]);
+		// A drop reaching past the next group holds on for the one after.
+		assert_eq!(drop(&mut rekey, 41..50), []);
+		assert_eq!(rekey.insert(42, 1100).unwrap(), dropped(1001..1100));
+		assert_eq!(rekey.insert(50, 1200).unwrap(), dropped(1101..1200));
+		// One drop spanning several runs closes every gap in it.
+		rekey.insert(54, 1300).unwrap();
+		rekey.insert(57, 1400).unwrap();
+		rekey.insert(60, 1500).unwrap();
+		assert_eq!(
+			drop(&mut rekey, 55..60),
+			[
+				(1301..1400, Gone::Dropped(err.clone())),
+				(1401..1500, Gone::Dropped(err.clone())),
+			]
+		);
+	}
+
+	/// A stream that ended before its frame 0 skips its number, and one reset first drops it, so
+	/// the gaps around either still close.
+	#[test]
+	fn rekey_closes_gaps_around_streams_without_frame_0() {
+		let mut rekey = Rekey::default();
+		rekey.insert(0, 0).unwrap();
+		rekey.insert(3, 300).unwrap();
+		assert_eq!(rekey.drop(1..2, Gone::Skipped), []);
+		assert_eq!(
+			rekey.drop(2..3, Gone::Dropped(crate::StreamError::Cancel)),
+			[(1..300, Gone::Dropped(crate::StreamError::Cancel))]
+		);
+		// A keyed number is never marked gone.
+		assert_eq!(rekey.drop(3..4, Gone::Skipped), []);
+		rekey.insert(4, 400).unwrap();
+	}
+
+	/// A group tying the frame 0 of the one numbered before it is keyed just past it, while that
+	/// still falls below the group after.
+	#[test]
+	fn rekey_places_a_tied_group_past_the_one_before() {
+		let mut rekey = Rekey::default();
+		rekey.insert(4, 100).unwrap();
+		assert_eq!(rekey.place(5, 100), 101);
+		assert_eq!(rekey.place(5, 90), 101);
+		assert_eq!(rekey.place(5, 150), 150);
+		rekey.insert(5, 101).unwrap();
+		rekey.insert(7, 102).unwrap();
+		// No room below the group after.
+		assert_eq!(rekey.place(6, 101), 101);
+		assert!(matches!(rekey.insert(6, 101), Err(Error::TimestampMismatch)));
+
+		// The later number arriving first keeps its time, and the earlier keys just below it.
+		let mut rekey = Rekey::default();
+		rekey.insert(5, 100).unwrap();
+		assert_eq!(rekey.place(4, 100), 99);
+		assert_eq!(rekey.place(4, 120), 99);
+		assert_eq!(rekey.place(4, 50), 50);
+		rekey.insert(4, 99).unwrap();
+		assert_eq!(rekey.place(5, 100), 100, "a keyed number keeps its key");
+		// No room below a group at key 0.
+		let mut rekey = Rekey::default();
+		rekey.insert(5, 0).unwrap();
+		assert_eq!(rekey.place(4, 0), 0);
+		assert!(matches!(rekey.insert(4, 0), Err(Error::TimestampMismatch)));
+	}
+
+	/// Lite-05/06 groups tying in time, in either arrival order, keep both, each frame 0 at its
+	/// group's key and the frames after it at their own times, even below it.
+	#[kio::test]
+	async fn tied_legacy_groups_keep_both() {
+		for order in [[4, 5], [5, 4]] {
+			let track = track::Producer::new(
+				std::sync::Arc::new(crate::broadcast::Info::default()),
+				"video",
+				crate::track::Info {
+					legacy: true,
+					..crate::track::Info::timed()
+				},
+			);
+			track.received();
+			let groups = order.map(|seq| (seq, [100, 100]));
+			serve_legacy(Version::Lite06, &groups, &track).await;
+
+			let expected = match order[0] {
+				4 => [(100, vec![100, 100]), (101, vec![101, 100])],
+				_ => [(99, vec![99, 100]), (100, vec![100, 100])],
+			};
+			// A legacy copy refuses a keyed subscription, so the cache is read directly.
+			let consumer = track.consume();
+			let read = expected.clone().map(|(key, _)| {
+				let mut group = consumer.peek_group(key).expect("group held at its key");
+				let mut stamps = Vec::new();
+				while let Some(Ok(Some(frame))) = group.read_frame().now_or_never() {
+					stamps.push(frame.timestamp.value());
+				}
+				(key, stamps)
+			});
+			assert_eq!(read, expected, "arriving {order:?}");
+		}
+	}
+
+	/// A lite-05/06 stream whose header arrived holds its subscription's end open while its
+	/// frame 0 is on the way, and stops waiting for it once the subscription goes.
+	#[kio::test]
+	async fn a_legacy_stream_awaiting_frame_0_is_counted_and_cancelled() {
+		use crate::transport::poll::Session as _;
+
+		let version = Version::Lite06;
+		let mut script = Vec::new();
+		let mut encoder = crate::coding::Encoder::new(&mut script, version.into());
+		lite::Group {
+			subscribe: 7,
+			key: 3,
+			frame_start: 0,
+		}
+		.encode(&mut encoder, version)
+		.unwrap();
+		// The header alone, then the peer goes quiet.
+		let session = crate::lite::test_transport::ScriptedSession::new(script);
+		let subscriber = Subscriber::new(SubscriberConfig {
+			runtime: crate::time::sim(),
+			session: crate::driver::Transport::new(session.clone()),
+			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			recv_bandwidth: None,
+			version,
+			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
+			peer_node: None,
+			cost: None,
+			going_away: Default::default(),
+			auth: crate::auth::Link::new(false),
+			announces: Default::default(),
+			viewers: Default::default(),
+		});
+		let track = track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::timed(),
+		);
+		let tail: kio::Producer<Tail> = Default::default();
+		let watch = tail.consume();
+		subscriber.subscribes.lock().insert(
+			7,
+			TrackEntry::accepted(
+				track,
+				lite::Framing {
+					timescale: Some(Timescale::MILLI),
+					ietf: None,
+					compressed: false,
+					length_first: false,
+				},
+				tail,
+			),
+		);
+
+		let (_, recv) = session.open_bi(Default::default()).await.unwrap();
+		let mut group = GroupRecv::new(
+			subscriber.clone(),
+			Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
+		);
+		let waiter = kio::Waiter::noop();
+		assert!(group.poll_serve(&waiter).is_pending());
+		assert!(watch.read().is_reading(), "the stream holds the end open");
+		assert_eq!(watch.read().first_group(), Some(3));
+
+		subscriber.subscribes.lock().remove(&7);
+		assert!(matches!(group.poll_serve(&waiter), Poll::Ready(Err(Error::Cancel))));
+		assert!(!watch.read().is_reading());
+	}
+
+	/// Serve lite-05/06 Group Streams on one subscription 7 accepted into `track`, each `(seq,
+	/// frame times in ms)`, in order.
+	async fn serve_legacy(version: Version, groups: &[(u64, [u64; 2])], track: &track::Producer) {
+		use crate::transport::poll::Session as _;
+
+		let mut scripts = Vec::new();
+		for (seq, times) in groups {
+			let mut script = Vec::new();
+			let mut encoder = crate::coding::Encoder::new(&mut script, version.into());
+			lite::Group {
+				subscribe: 7,
+				key: *seq,
+				frame_start: 0,
+			}
+			.encode(&mut encoder, version)
+			.unwrap();
+			let mut prev = 0;
+			for time in times {
+				encoder
+					.varint(crate::coding::varint::zigzag(*time as i64 - prev as i64))
+					.unwrap();
+				encoder.bytes(b"x").unwrap();
+				prev = *time;
+			}
+			scripts.push(script);
+		}
+		let session = crate::lite::test_transport::ScriptedSession::per_stream(scripts);
+		session.close(crate::lite::test_transport::Close::Fin);
+		let subscriber = Subscriber::new(SubscriberConfig {
+			runtime: crate::time::sim(),
+			session: crate::driver::Transport::new(session.clone()),
+			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			recv_bandwidth: None,
+			version,
+			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
+			peer_node: None,
+			cost: None,
+			going_away: Default::default(),
+			auth: crate::auth::Link::new(false),
+			announces: Default::default(),
+			viewers: Default::default(),
+		});
+		subscriber.subscribes.lock().insert(
+			7,
+			TrackEntry::accepted(
+				track.clone(),
+				lite::Framing {
+					timescale: Some(Timescale::MILLI),
+					ietf: None,
+					compressed: false,
+					length_first: false,
+				},
+				Default::default(),
+			),
+		);
+		for _ in groups {
+			let (_, recv) = session.open_bi(Default::default()).await.unwrap();
+			let mut group = GroupRecv::new(
+				subscriber.clone(),
+				Reader::new(crate::transport::boxed::RecvStream::new(recv), version),
+			);
+			kio::wait(|waiter| group.poll_serve(waiter)).await.unwrap();
+		}
+	}
+
+	/// Serve one Group Stream for `key` on subscription 7, accepted into `track`. Before
+	/// lite-07 it carries frame 0 at `key` ms, which keys it there.
 	async fn serve_group(version: Version, key: u64, track: &track::Producer) -> Result<(), Error> {
 		use crate::transport::poll::Session as _;
 
 		let mut script = Vec::new();
+		let mut encoder = crate::coding::Encoder::new(&mut script, version.into());
 		lite::Group {
 			subscribe: 7,
 			key,
 			frame_start: 0,
 		}
-		.encode(&mut crate::coding::Encoder::new(&mut script, version.into()), version)
+		.encode(&mut encoder, version)
 		.unwrap();
+		if version.rekeys() {
+			encoder.varint(crate::coding::varint::zigzag(key as i64)).unwrap();
+			encoder.bytes(b"x").unwrap();
+		}
 		let session = crate::lite::test_transport::ScriptedSession::eof(script);
 		let subscriber = Subscriber::new(SubscriberConfig {
 			runtime: crate::time::sim(),
@@ -5637,12 +6473,12 @@ mod tests {
 	}
 
 	/// GROUP_END finishes the group whole at its End, and a bare FIN closes it with every frame
-	/// sent but no end: each frame is its `Payload Length`, a timestamp delta from the group's
-	/// start, and the payload.
+	/// sent but no end: each frame is its `Payload Length` and the payload, frame 0 carrying no
+	/// timestamp delta since it sits at the group's start.
 	#[kio::test]
 	async fn group_end_finishes_and_a_bare_fin_closes() {
 		let x = u64::from(b'x');
-		for (body, end) in [(&[2, 0, x, 0, 5][..], Some(5)), (&[2, 0, x][..], None)] {
+		for (body, end) in [(&[2, x, 0, 5][..], Some(5)), (&[2, x][..], None)] {
 			let (res, track, _) = receive_lite07(lite07(Some(Timescale::MILLI)), false, lite07_header(0), body).await;
 			res.unwrap();
 			let mut group = track.consume().peek_group(0).unwrap();
@@ -5655,16 +6491,17 @@ mod tests {
 		}
 	}
 
-	/// Anything after GROUP_END, an End past 64 bits, or a zero length under object records,
-	/// where a record would come first, is refused.
+	/// Anything after GROUP_END, an End past 64 bits, GROUP_END before frame 0, or a zero length
+	/// under object records, where a record would come first, is refused.
 	#[kio::test]
 	async fn group_end_refuses_what_cannot_end_a_group() {
 		let x = u64::from(b'x');
 		for (key, body, reason) in [
-			(0, &[2, 0, x, 0, 5, 0][..], "a byte after GROUP_END"),
-			(0, &[2, 0, x, 0, 5, 2, 0, x], "a frame after GROUP_END"),
-			(5, &[2, 4, x, 0, u64::MAX], "an End past 64 bits"),
+			(0, &[2, x, 0, 5, 0][..], "a byte after GROUP_END"),
+			(0, &[2, x, 0, 5, 2, 0, x], "a frame after GROUP_END"),
+			(5, &[2, x, 2, 4, x, 0, u64::MAX], "an End past 64 bits"),
 			(0, &[0], "a stream ending inside GROUP_END"),
+			(0, &[0, 5], "GROUP_END before frame 0"),
 		] {
 			let (res, track, _) = receive_lite07(lite07(Some(Timescale::MILLI)), false, lite07_header(key), body).await;
 			assert!(res.is_err(), "accepted {reason}");
@@ -5692,14 +6529,14 @@ mod tests {
 		assert_eq!(group.end(), Some(12));
 	}
 
-	/// The first FRAME counts from the group's start, later ones from the frame before using
+	/// Frame 0 sits at the group's start, later frames count from the frame before using
 	/// unsigned non-negative deltas, and GROUP_END from the last frame. The whole group's span
 	/// holds no other start, so a reader waits for none there.
 	#[kio::test]
 	async fn group_end_counts_from_the_highest_frame() {
 		let x = u64::from(b'x');
-		// Frames at 10, 12 and 12 (deltas 0, 2, 0), then an End 3 past 12.
-		let body = [2, 0, x, 2, 2, x, 2, 0, x, 0, 3];
+		// Frames at 10, 12 and 12 (frame 0 at the start, then deltas 2 and 0), then an End 3 past 12.
+		let body = [2, x, 2, 2, x, 2, 0, x, 0, 3];
 		let (res, track, _) = receive_lite07(lite07(Some(Timescale::MILLI)), false, lite07_header(10), &body).await;
 		res.unwrap();
 		let mut group = track.consume().peek_group(10).unwrap();
@@ -5780,10 +6617,9 @@ mod tests {
 	}
 
 	/// A record's Timestamp, mutable or sealed, is a property like any other: nothing reads
-	/// time from it, so the frame keeps the time its own header carries.
+	/// time from it, so frame 0 keeps its group's start.
 	#[kio::test]
 	async fn ietf_records_leave_time_to_their_frame() {
-		let frame = 500u64;
 		// Each record after its Object code: Object 0 unless it says otherwise.
 		for (record, ok, reason) in [
 			(&[0, 0][..], true, "nothing at all"),
@@ -5794,14 +6630,14 @@ mod tests {
 		] {
 			let mut body = vec![0x1 | 0x4];
 			body.extend(record);
-			// The first frame's zigzag delta from the group's start at 0.
-			body.extend([frame * 2, 0]);
+			// Frame 0 carries no delta, then its size.
+			body.push(0);
 			let (res, track, _) = receive_ietf(draft18(Some(Timescale::MILLI)), &body).await;
 			assert_eq!(res.is_ok(), ok, "{reason}: {res:?}");
 			if ok {
 				let mut group = track.consume().peek_group(0).unwrap();
 				let frame = group.read_frame().now_or_never().unwrap().unwrap().unwrap();
-				assert_eq!(frame.timestamp, Timestamp::from_millis(500).unwrap(), "{reason}");
+				assert_eq!(frame.timestamp, Timestamp::from_millis(0).unwrap(), "{reason}");
 			}
 		}
 	}
@@ -5835,6 +6671,11 @@ mod tests {
 	/// copy a subscriber makes there, whose group 4 started at 1000ms, returning the stream's
 	/// result and the track.
 	async fn receive_group(version: Version, deltas: &[i64]) -> (Result<(), Error>, track::Producer) {
+		receive_after(version, 1000, deltas).await
+	}
+
+	/// [`receive_group`], with group 4's frame at `before` ms.
+	async fn receive_after(version: Version, before: u64, deltas: &[i64]) -> (Result<(), Error>, track::Producer) {
 		use crate::transport::poll::Session as _;
 
 		let mut script = Vec::new();
@@ -5846,19 +6687,16 @@ mod tests {
 		}
 		.encode(&mut encoder, version)
 		.unwrap();
-		// The first delta counts from the group's start on lite-07, and from 0 before, both zigzag;
-		// lite-07's later deltas are unsigned.
-		let base = match version.has_group_end() {
-			true => 5,
-			false => 0,
-		};
+		// Before lite-07 every delta is zigzag, the first from 0. Lite-07's frame 0 carries none,
+		// sitting at the group's start, so its entry must be that start; later deltas are unsigned.
 		for (index, delta) in deltas.iter().enumerate() {
-			let delta = if index == 0 { delta - base } else { *delta };
-			let wire = match version.has_group_end() && index > 0 {
-				true => u64::try_from(delta).expect("a later lite-07 delta must be non-negative"),
-				false => crate::coding::varint::zigzag(delta),
-			};
-			encoder.varint(wire).unwrap();
+			match (version.has_group_end(), index) {
+				(true, 0) => assert_eq!(*delta, 5, "lite-07's frame 0 sits at its group's start"),
+				(true, _) => encoder
+					.varint(u64::try_from(*delta).expect("a later lite-07 delta must be non-negative"))
+					.unwrap(),
+				(false, _) => encoder.varint(crate::coding::varint::zigzag(*delta)).unwrap(),
+			}
 			encoder.bytes(b"frame").unwrap();
 		}
 		let session = crate::lite::test_transport::ScriptedSession::eof(script);
@@ -5877,17 +6715,17 @@ mod tests {
 			viewers: Default::default(),
 		});
 
-		// Unchecked where the wire's timestamps may be send times, as the copy is accepted.
+		// Legacy where the copy is keyed by frame 0, as it is accepted.
 		let info = crate::track::Info {
-			unchecked: !version.has_media_time(),
+			legacy: version.rekeys(),
 			..crate::track::Info::timed()
 		};
 		let track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "video", info);
-		let mut before = track.create_group(4u64.into()).unwrap();
-		before
-			.write_frame(Timestamp::from_millis(1000).unwrap(), &b"before"[..])
+		let mut group = track.create_empty(4u64.into()).unwrap();
+		group
+			.write_frame(Timestamp::from_millis(before).unwrap(), &b"before"[..])
 			.unwrap();
-		before.finish().unwrap();
+		group.finish().unwrap();
 		subscriber.subscribes.lock().insert(
 			7,
 			TrackEntry::accepted(
@@ -5911,8 +6749,8 @@ mod tests {
 		(res, track)
 	}
 
-	/// Lite-05/06 timestamps may be send times, so a received group that rewinds keeps its
-	/// timestamp unchecked, and the track stays open.
+	/// Lite-05/06 timestamps may be send times, so a received group that rewinds is kept,
+	/// keyed by its frame 0, and the track stays open.
 	#[kio::test]
 	async fn a_lite06_rewind_passes_through() {
 		for version in [Version::Lite05, Version::Lite06] {
@@ -5922,7 +6760,7 @@ mod tests {
 			assert!(track.closed().now_or_never().is_none(), "{version}");
 			let mut consumer = track.subscribe(None);
 			let mut group = consumer.recv_group().now_or_never().unwrap().unwrap().unwrap();
-			assert_eq!(group.start, 5, "{version}");
+			assert_eq!(group.start, 500, "{version}");
 			let frame = group.read_frame().now_or_never().unwrap().unwrap().unwrap();
 			assert_eq!(frame.payload.as_ref(), b"frame", "{version}");
 			assert_eq!(frame.timestamp, Timestamp::from_millis(500).unwrap(), "{version}");
@@ -5933,27 +6771,35 @@ mod tests {
 	/// write and one that rewinds is refused.
 	#[kio::test]
 	async fn a_lite07_rewind_is_refused() {
-		let (res, _track) = receive_group(Version::Lite07, &[500]).await;
+		// Frame 0 at group 5's start, 5ms, before group 4's 1000ms.
+		let (res, _track) = receive_group(Version::Lite07, &[5]).await;
 		assert!(matches!(res, Err(Error::TimestampMismatch)), "{res:?}");
 	}
 
 	/// A received timestamp past 2^61 - 1 is refused at every version, so a relay never
 	/// holds one that lite-05/06 could not carry as a group's first frame. lite-06 reaches
-	/// it with a second delta, lite-07 with a first frame its 64-bit varint can encode.
+	/// it with a second delta, lite-07 with a later delta its 64-bit varint can encode.
 	#[kio::test]
 	async fn a_received_timestamp_past_2_61_is_refused() {
 		let max: i64 = (1 << 61) - 1;
-		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
+		for version in [Version::Lite05, Version::Lite06] {
 			let (res, track) = receive_group(version, &[max]).await;
 			res.unwrap_or_else(|err| panic!("{version}: {err:?}"));
-			let mut group = track.consume().peek_group(5).unwrap();
+			let mut group = track.consume().peek_group(max as u64).unwrap();
 			let frame = group.read_frame().now_or_never().unwrap().unwrap().unwrap();
 			assert_eq!(frame.timestamp.value(), max as u64, "{version}");
 
 			let (res, _) = receive_group(version, &[max, 1]).await;
 			assert!(matches!(res, Err(Error::BoundsExceeded(_))), "{version}: {res:?}");
 		}
-		let (res, _) = receive_group(Version::Lite07, &[max + 1]).await;
+		// Lite-07's frame 0 sits at group 5's start, so the second frame reaches the limit.
+		let (res, track) = receive_after(Version::Lite07, 4, &[5, max - 5]).await;
+		res.unwrap();
+		let mut group = track.consume().peek_group(5).unwrap();
+		group.read_frame().now_or_never().unwrap().unwrap().unwrap();
+		let frame = group.read_frame().now_or_never().unwrap().unwrap().unwrap();
+		assert_eq!(frame.timestamp.value(), max as u64);
+		let (res, _) = receive_after(Version::Lite07, 4, &[5, max - 4]).await;
 		assert!(matches!(res, Err(Error::BoundsExceeded(_))), "{res:?}");
 	}
 
@@ -5968,7 +6814,7 @@ mod tests {
 				"video",
 				crate::track::Info::timed(),
 			);
-			let mut cached = track.create_group(group::Info { start: 0 }).unwrap();
+			let mut cached = track.create_empty(group::Info { start: 0 }).unwrap();
 			cached.write_frame(cached.key_time(), &b"0"[..]).unwrap();
 			cached.finish().unwrap();
 			track.set_idle();
@@ -5984,7 +6830,7 @@ mod tests {
 				assert!(!track.is_live(), "the start waits for a group");
 				entry.answered(None, Some(Position::group(3)));
 			}
-			let mut newest = track.create_group(group::Info { start: 3 }).unwrap();
+			let mut newest = track.create_empty(group::Info { start: 3 }).unwrap();
 			newest
 				.write_frame(Timestamp::from_millis(300).unwrap(), &b"3"[..])
 				.unwrap();
@@ -6042,7 +6888,7 @@ mod tests {
 			"video",
 			crate::track::Info::timed(),
 		);
-		let mut cached = track.create_group(group::Info { start: 3 }).unwrap();
+		let mut cached = track.create_empty(group::Info { start: 3 }).unwrap();
 		cached.write_frame(cached.key_time(), &b"x"[..]).unwrap();
 		cached.finish().unwrap();
 		let tail = kio::Producer::new(Tail::default());
@@ -6115,7 +6961,7 @@ mod tests {
 				crate::track::Info::timed(),
 			);
 			let dynamic = track.requests();
-			let mut cached = track.create_group(group::Info { start: 3 }).unwrap();
+			let mut cached = track.create_empty(group::Info { start: 3 }).unwrap();
 			cached.start_at(frame_start).unwrap();
 			cached.write_frame(cached.key_time(), &b"x"[..]).unwrap();
 			// A fetched head from frame 0, still open beside the live copy from frame 1.
@@ -6180,7 +7026,7 @@ mod tests {
 			}
 			.encode(&mut encoder, version)
 			.unwrap();
-			encoder.varint(300).unwrap();
+			// Frame 0 carries no delta, sitting at the group's start.
 			encoder.bytes(b"first").unwrap();
 			encoder.varint(1).unwrap();
 			encoder.bytes(b"again").unwrap();
@@ -6303,11 +7149,15 @@ mod tests {
 			.encode(&mut encoder, version)
 			.unwrap();
 			// Frame 0 whole, then frame 1 cut after three bytes.
-			for (delta, payload, sent) in [(300, &b"zero"[..], 4), (10, &b"onetwo!"[..], 3)] {
+			for (delta, payload, sent) in [(3, &b"zero"[..], 4), (10, &b"onetwo!"[..], 3)] {
 				let mut encoder = crate::coding::Encoder::new(&mut script, version.into());
 				if length_first {
 					encoder.varint(payload.len() as u64 + 1).unwrap();
-					encoder.varint(delta as u64).unwrap();
+					// Lite-07's frame 0 carries no delta, sitting at the group's start; an earlier
+					// version keys the group by it.
+					if delta != 3 {
+						encoder.varint(delta as u64).unwrap();
+					}
 				} else {
 					encoder.varint(crate::coding::varint::zigzag(delta)).unwrap();
 					encoder.varint(payload.len() as u64).unwrap();
@@ -6371,9 +7221,9 @@ mod tests {
 		}
 	}
 
-	/// A SUBSCRIBE_END below a group already received contradicts that group. lite-05
-	/// specified an inclusive end, and `@moq/net` 0.1.3 to 0.1.9 sent one, so there it only
-	/// costs the early boundary; later drafts abort the track.
+	/// A SUBSCRIBE_END below a group already received contradicts that group, which aborts a
+	/// lite-07 track. A Lite05/06 end names a sequence number, which keys the copy's end only
+	/// once the group numbered before it arrives, so here the FIN ends the track.
 	#[kio::test]
 	async fn a_subscribe_end_below_a_received_group() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
@@ -6419,7 +7269,7 @@ mod tests {
 			let broadcast = crate::broadcast::Info::new().produce();
 			let request = broadcast.reserve_track("video").unwrap();
 			let serving = ServeLoop::new(&serve, request, crate::track::Info::timed());
-			let mut group = serving.serving.create_group(group::Info { start: 2 }).unwrap();
+			let mut group = serving.serving.create_empty(group::Info { start: 2 }).unwrap();
 			group.write_frame(group.key_time(), b"2".as_slice()).unwrap();
 			group.finish().unwrap();
 			let mut reader = broadcast
@@ -6455,7 +7305,7 @@ mod tests {
 				}
 			};
 			match version {
-				Version::Lite05 => assert!(matches!(end, Ok(None)), "{version:?}: {end:?}"),
+				Version::Lite05 | Version::Lite06 => assert!(matches!(end, Ok(None)), "{version:?}: {end:?}"),
 				_ => assert!(matches!(end, Err(Error::ProtocolViolation)), "{version:?}: {end:?}"),
 			}
 		}
@@ -6555,7 +7405,11 @@ mod tests {
 	async fn an_answer_read_after_a_withdrawal_is_kept() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
 			let res = answer_after(version, |selection| selection.withdraw()).await;
-			assert!(matches!(res, Some(Ok(None))), "{version:?}: {res:?}");
+			match version {
+				// Its end may be inclusive, so only the FIN ends the copy.
+				Version::Lite05 => assert!(res.is_none(), "{version:?}: {res:?}"),
+				_ => assert!(matches!(res, Some(Ok(None))), "{version:?}: {res:?}"),
+			}
 		}
 	}
 
@@ -6670,7 +7524,14 @@ mod tests {
 	async fn lite07_serving(
 		budget: Duration,
 	) -> (TrackServe, ServeLoop, kio::Producer<Tail>, crate::broadcast::Producer) {
-		let version = Version::Lite07;
+		serving_at(Version::Lite07, budget).await
+	}
+
+	/// [`lite07_serving`] on `version`.
+	async fn serving_at(
+		version: Version,
+		budget: Duration,
+	) -> (TrackServe, ServeLoop, kio::Producer<Tail>, crate::broadcast::Producer) {
 		let session = crate::lite::test_transport::ScriptedSession::new(Vec::new());
 		let subscriber = Subscriber::new(SubscriberConfig {
 			runtime: crate::time::sim(),
@@ -6750,7 +7611,7 @@ mod tests {
 				.with_max_age(None),
 		);
 		let requests = copy.requests();
-		let mut arriving = copy.create_group(group::Info { start: 0 }).unwrap();
+		let mut arriving = copy.create_empty(group::Info { start: 0 }).unwrap();
 		arriving
 			.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"x".as_slice())
 			.unwrap();
@@ -6784,7 +7645,7 @@ mod tests {
 				.with_timescale(crate::Timescale::MILLI)
 				.with_max_age(None),
 		);
-		let mut arriving = copy.create_group(group::Info { start: 0 }).unwrap();
+		let mut arriving = copy.create_empty(group::Info { start: 0 }).unwrap();
 		arriving
 			.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"x".as_slice())
 			.unwrap();
@@ -6815,7 +7676,7 @@ mod tests {
 		);
 		let requests = copy.requests();
 		for key in 0..6 {
-			let mut group = copy.create_group(group::Info { start: key }).unwrap();
+			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
 				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
 				.unwrap();
@@ -6864,7 +7725,7 @@ mod tests {
 		);
 		let requests = copy.requests();
 		let write = |key: u64| {
-			let mut group = copy.create_group(group::Info { start: key }).unwrap();
+			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
 				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
 				.unwrap();
@@ -6923,7 +7784,7 @@ mod tests {
 		);
 		let requests = copy.requests();
 		for key in 0..3 {
-			let mut group = copy.create_group(group::Info { start: key }).unwrap();
+			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			let frame = vec![0u8; if key == 0 { size } else { 1 }];
 			group
 				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), frame)
@@ -6940,7 +7801,7 @@ mod tests {
 		};
 		if lands {
 			assert_eq!(fill.next_run(), Some(0..1), "the fill awaits group 0");
-			let mut group = copy.create_group(group::Info { start: 0 }).unwrap();
+			let mut group = copy.create_empty(group::Info { start: 0 }).unwrap();
 			group.write_frame(crate::Timestamp::ZERO, vec![0u8; size]).unwrap();
 			group.finish().unwrap();
 			room(&pool);
@@ -7013,7 +7874,7 @@ mod tests {
 		);
 		let requests = copy.requests();
 		let write = |key: u64| {
-			let mut group = copy.create_group(group::Info { start: key }).unwrap();
+			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
 				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
 				.unwrap();
@@ -7075,6 +7936,35 @@ mod tests {
 	/// The priority the reader a recovery is for reads at.
 	const RECOVERY_PRIORITY: i8 = 3;
 
+	/// A track served over `session` at `version`.
+	fn serve_over(session: crate::lite::test_transport::ScriptedSession, version: Version) -> TrackServe {
+		let subscriber = Subscriber::new(SubscriberConfig {
+			runtime: crate::time::sim(),
+			session: crate::driver::Transport::new(session.clone()),
+			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
+			recv_bandwidth: None,
+			version,
+			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
+			peer_node: None,
+			cost: None,
+			going_away: Default::default(),
+			auth: crate::auth::Link::new(false),
+			announces: Default::default(),
+			viewers: Default::default(),
+		});
+		TrackServe {
+			validity: Default::default(),
+			route: None,
+			source: None,
+			subscriber,
+			path: Path::from_static("room"),
+			identity: None,
+			node: None,
+			name: "video".to_string(),
+			meta: false,
+		}
+	}
+
 	/// A lite-06 copy over `session` whose reader owes `missing`, its run already recovered on a
 	/// SUBSCRIBE of its own.
 	struct Recovering {
@@ -7091,31 +7981,7 @@ mod tests {
 
 	fn recovering(session: crate::lite::test_transport::ScriptedSession, missing: Missing) -> Recovering {
 		let version = Version::Lite06;
-		let subscriber = Subscriber::new(SubscriberConfig {
-			runtime: crate::time::sim(),
-			session: crate::driver::Transport::new(session.clone()),
-			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-			recv_bandwidth: None,
-			version,
-			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
-			cost: None,
-			going_away: Default::default(),
-			auth: crate::auth::Link::new(false),
-			announces: Default::default(),
-			viewers: Default::default(),
-		});
-		let serve = TrackServe {
-			validity: Default::default(),
-			route: None,
-			source: None,
-			subscriber,
-			path: Path::from_static("room"),
-			identity: None,
-			node: None,
-			name: "video".to_string(),
-			meta: false,
-		};
+		let serve = serve_over(session.clone(), version);
 		let waiter = kio::Waiter::noop();
 		let copy = crate::track::Producer::new(
 			std::sync::Arc::new(crate::broadcast::Info::default()),
@@ -7126,7 +7992,7 @@ mod tests {
 		);
 		let requests = copy.requests();
 		for &key in &missing.written {
-			let mut group = copy.create_group(group::Info { start: key }).unwrap();
+			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
 				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
 				.unwrap();
@@ -7158,9 +8024,8 @@ mod tests {
 		}
 	}
 
-	/// Encode lite-06 subscribe `responses`.
-	fn lite06_responses(responses: impl IntoIterator<Item = lite::SubscribeResponse>) -> Vec<u8> {
-		let version = Version::Lite06;
+	/// Encode subscribe `responses` at `version`.
+	fn encode_responses(version: Version, responses: impl IntoIterator<Item = lite::SubscribeResponse>) -> Vec<u8> {
 		let mut bytes = Vec::new();
 		for response in responses {
 			response
@@ -7191,11 +8056,14 @@ mod tests {
 	/// for the keys between. Once the grace passes, the fill owing them goes to FETCH instead.
 	#[kio::test]
 	async fn a_stalled_recovery_walks_its_keys() {
-		let responses = lite06_responses([lite::SubscribeResponse::Start(lite::SubscribeStart {
-			id: 0,
-			start: Some(2),
-			largest: lite::Edge::Unknown,
-		})]);
+		let responses = encode_responses(
+			Version::Lite06,
+			[lite::SubscribeResponse::Start(lite::SubscribeStart {
+				id: 0,
+				start: Some(2),
+				largest: lite::Edge::Unknown,
+			})],
+		);
 		let Recovering {
 			serve,
 			copy,
@@ -7230,14 +8098,17 @@ mod tests {
 	/// after the grace, even when no max delay bounds the copy's own.
 	#[kio::test]
 	async fn a_drained_recovery_gives_up_a_missing_key() {
-		let responses = lite06_responses([
-			lite::SubscribeResponse::Start(lite::SubscribeStart {
-				id: 0,
-				start: Some(2),
-				largest: lite::Edge::Unknown,
-			}),
-			lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6, error: None }),
-		]);
+		let responses = encode_responses(
+			Version::Lite06,
+			[
+				lite::SubscribeResponse::Start(lite::SubscribeStart {
+					id: 0,
+					start: Some(2),
+					largest: lite::Edge::Unknown,
+				}),
+				lite::SubscribeResponse::End(lite::SubscribeEnd { group: 6, error: None }),
+			],
+		);
 		let Recovering {
 			serve,
 			copy,
@@ -7256,6 +8127,69 @@ mod tests {
 		kio::clock::sleep(crate::tail::GRACE * 2).await;
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
 		assert!(!fills.recovering(), "the drained recovery gave up group 2");
+	}
+
+	/// A lite-07 recovery whose proven tail forgot its lowest run still waits, after the publisher's
+	/// FIN, for the groups above what it forgot, which may still land; only the part below is
+	/// refused, with a retryable UNROUTABLE.
+	#[kio::test]
+	async fn a_recovery_that_lost_proof_waits_for_the_groups_above_it() {
+		let version = Version::Lite07;
+		let responses = encode_responses(
+			version,
+			[lite::SubscribeResponse::Start(lite::SubscribeStart {
+				id: 0,
+				start: Some(2),
+				largest: lite::Edge::Unknown,
+			})],
+		);
+		let serve = serve_over(crate::lite::test_transport::ScriptedSession::eof(responses), version);
+		let copy = crate::track::Producer::new(
+			std::sync::Arc::new(crate::broadcast::Info::default()),
+			"video",
+			crate::track::Info::default().with_timescale(crate::Timescale::MILLI),
+		);
+		let mut recovery = fills::Recovery::new(&serve, &copy, 2..6, 0);
+		let waiter = kio::Waiter::noop();
+		assert!(
+			recovery.poll(&waiter).is_pending(),
+			"the subscription is being established"
+		);
+		let tail = {
+			let subscribes = serve.subscriber.subscribes.lock();
+			let (_, entry) = subscribes.iter().next().expect("the recovery subscribed");
+			entry.tail.clone()
+		};
+		// Group 2 lands, then enough disjoint runs from 6 on that the tail forgets 2.
+		if let Ok(mut tail) = tail.write() {
+			let now = serve.subscriber.runtime.now();
+			tail.account(2..3, now);
+			for i in 0..crate::ledger::MAX_RUNS as u64 {
+				tail.account(6 + i * 2..7 + i * 2, now);
+			}
+		}
+		assert!(tail.read().lost(std::slice::from_ref(&(2..6))), "group 2 was forgotten");
+
+		// The FIN is read with 3..6 still on the wire.
+		assert!(recovery.poll(&waiter).is_pending(), "3..6 may still land");
+
+		// 3..6 lands, joining the run from 6.
+		if let Ok(mut tail) = tail.write() {
+			tail.account(3..6, serve.subscriber.runtime.now());
+		}
+		let Poll::Ready(Ok(refused)) = recovery.poll(&waiter) else {
+			panic!("everything above what it forgot is accounted for");
+		};
+		let refused: Vec<_> = refused
+			.iter()
+			.map(|(groups, refusal)| (groups.clone(), refusal.error()))
+			.collect();
+		assert_eq!(refused.len(), 1, "{refused:?}");
+		assert_eq!(refused[0].0, 2..3);
+		assert!(
+			matches!(refused[0].1, Error::Stream(crate::StreamError::Unroutable)),
+			"{refused:?}"
+		);
 	}
 
 	/// On lite-07 an OLD drop is final, recorded as a stale verdict under the max age it names:
@@ -7421,7 +8355,7 @@ mod tests {
 			group.finish().map(drop)
 		};
 		let arrive = |serving: &mut ServeLoop, key| {
-			let group = serving.serving.create_group(crate::group::Info { start: key }).unwrap();
+			let group = serving.serving.create_empty(crate::group::Info { start: key }).unwrap();
 			(group, Reading::open(&tail, Some(key), now()))
 		};
 
@@ -7497,7 +8431,7 @@ mod tests {
 		assert!(covers(4..5), "the drop is final");
 		assert!(
 			matches!(
-				serving.serving.create_group(crate::group::Info { start: 1 }),
+				serving.serving.create_empty(crate::group::Info { start: 1 }),
 				Err(Error::Skipped)
 			),
 			"still skipped after the update"
@@ -7521,7 +8455,7 @@ mod tests {
 				version,
 			))
 		};
-		let mut group = serving.serving.create_group(crate::group::Info { start: 5 }).unwrap();
+		let mut group = serving.serving.create_empty(crate::group::Info { start: 5 }).unwrap();
 		group
 			.write_frame(crate::Timestamp::from_millis(5).unwrap(), &b"x"[..])
 			.unwrap();
@@ -7533,7 +8467,7 @@ mod tests {
 		serving.apply_response(&serve, skip(1, 2)).unwrap();
 		assert!(
 			matches!(
-				serving.serving.create_group(crate::group::Info { start: 2 }),
+				serving.serving.create_empty(crate::group::Info { start: 2 }),
 				Err(Error::Skipped)
 			),
 			"the skip replaced the final drop"
@@ -7543,7 +8477,7 @@ mod tests {
 			.unwrap();
 		assert!(
 			matches!(
-				serving.serving.create_group(crate::group::Info { start: 2 }),
+				serving.serving.create_empty(crate::group::Info { start: 2 }),
 				Err(Error::Skipped)
 			),
 			"a later drop leaves the skip"
@@ -7564,9 +8498,41 @@ mod tests {
 		assert_eq!(group.start, 5, "the group that arrived is kept");
 	}
 
-	/// A SUBSCRIBE_DROP ends a group still arriving now, with its Error Code on lite-07.
-	/// Earlier versions carry an application code there, so the same bytes read as
-	/// OLD.
+	/// A lite-05/06 SUBSCRIBE_DROP naming a group whose stream is still arriving ends it with the
+	/// drop's code, by the key its stream took, as on lite-07, rather than leave its reader
+	/// waiting on a stream reset.
+	#[kio::test]
+	async fn a_legacy_drop_ends_its_arriving_group() {
+		let version = Version::Lite06;
+		let (serve, mut serving, tail, broadcast) = serving_at(version, Duration::from_millis(500)).await;
+		let entry = TrackEntry::new(None, tail);
+		// Sequence 2's stream keyed its group at 2000 and is still arriving.
+		let _arriving = entry.arrive(2, 2000);
+		serve.subscriber.subscribes.lock().insert(0, entry);
+		let mut arriving = serving.serving.create_empty(group::Info { start: 2000 }).unwrap();
+		arriving.write_frame(arriving.key_time(), b"x".as_slice()).unwrap();
+		let mut reader = broadcast
+			.consume()
+			.track("video")
+			.unwrap()
+			.subscribe(crate::track::Subscription::default().with_ranges([crate::track::Range::ALL]))
+			.await
+			.unwrap();
+		let mut group = reader.recv_group().await.unwrap().unwrap();
+		assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"x");
+
+		let drop = lite::SubscribeDrop::new(2..3, &crate::StreamError::App(5), version);
+		let code = drop.error(version);
+		serving
+			.apply_response(&serve, lite::SubscribeResponse::Drop(drop))
+			.unwrap();
+		let res = group.read_frame().now_or_never();
+		assert!(matches!(&res, Some(Err(Error::Stream(err))) if *err == code), "{res:?}");
+		let _ = arriving.finish();
+	}
+
+	/// A SUBSCRIBE_DROP ends a group still arriving now, with its Error Code. A Lite05/06 drop
+	/// names sequence numbers, which key nothing here, where no stream of it is arriving.
 	#[kio::test]
 	async fn a_subscribe_drop_ends_an_arriving_group_with_its_code() {
 		for version in [Version::Lite05, Version::Lite06, Version::Lite07] {
@@ -7617,7 +8583,7 @@ mod tests {
 			let request = broadcast.reserve_track("video").unwrap();
 			let serving = ServeLoop::new(&serve, request, crate::track::Info::timed());
 			let producer = serving.serving.clone();
-			let mut arriving = serving.serving.create_group(group::Info { start: 2 }).unwrap();
+			let mut arriving = serving.serving.create_empty(group::Info { start: 2 }).unwrap();
 			arriving.write_frame(arriving.key_time(), b"2".as_slice()).unwrap();
 			// From the oldest group, which reads what the copy holds: a live join would wait on
 			// the upstream's answer for the live edge.
@@ -7641,18 +8607,18 @@ mod tests {
 			};
 			assert!(kio::Task::poll(&mut running, &kio::Waiter::noop()).is_pending());
 
-			let expected = match version {
-				Version::Lite07 => crate::StreamError::App(5),
-				_ => crate::StreamError::Old,
-			};
 			let res = group.read_frame().now_or_never();
-			assert!(
-				matches!(&res, Some(Err(Error::Stream(err))) if *err == expected),
-				"{version:?}: {res:?}"
-			);
+			match version {
+				Version::Lite07 => assert!(
+					matches!(&res, Some(Err(Error::Stream(crate::StreamError::App(5))))),
+					"{version:?}: {res:?}"
+				),
+				_ => assert!(res.is_none(), "{version:?}: {res:?}"),
+			}
+			let _ = arriving.finish();
 
 			// The track goes on: the next group still reaches the reader.
-			let mut following = producer.create_group(group::Info { start: 3 }).unwrap();
+			let mut following = producer.create_empty(group::Info { start: 3 }).unwrap();
 			following.write_frame(following.key_time(), b"3".as_slice()).unwrap();
 			let mut next = reader
 				.recv_group()
@@ -8593,13 +9559,14 @@ mod tests {
 		}
 	}
 
-	/// A wire before lite-07 carries the demand's widest live max as its one Subscriber Max
-	/// Age, even once its span narrows to a start, here the newest group an idle copy cached.
+	/// A Lite05/06 copy names no key upstream, whose groups are numbered by sequence: an idle
+	/// one asks with no start rather than from the newest group it cached, under the demand's
+	/// widest live max as its one Subscriber Max Age.
 	#[kio::test]
-	async fn a_span_narrowed_to_a_start_keeps_the_demands_max_age() {
+	async fn an_idle_lite06_copy_asks_without_a_key() {
 		for version in [Version::Lite05, Version::Lite06] {
 			let mut h = Harness::new(version);
-			let mut cached = h.producer.create_group(group::Info { start: 3 }).unwrap();
+			let mut cached = h.producer.create_empty(group::Info { start: 3 }).unwrap();
 			cached.write_frame(cached.key_time(), &b"x"[..]).unwrap();
 			cached.finish().unwrap();
 			h.producer.set_idle();
@@ -8617,11 +9584,12 @@ mod tests {
 				matches!(
 					msg.ranges[..],
 					[lite::Range {
-						start: Some(lite::Anchor::Absolute(position)),
+						start: None,
+						end: None,
 						..
-					}] if position.group == 3
+					}]
 				),
-				"{version}: asked from the newest cached group, got {:?}",
+				"{version}: asked with no key, got {:?}",
 				msg.ranges
 			);
 			assert_eq!(msg.max_delay, Some(wait), "{version}: the demand's max age");
@@ -8667,10 +9635,9 @@ mod tests {
 			}
 			.encode(&mut w, version)
 			.unwrap();
-			// A one-byte payload's length plus one, then the frame at the group's key (a zero
-			// delta), since starts strictly increase.
+			// A one-byte payload's length plus one: frame 0 carries no delta, sitting at the
+			// group's key.
 			w.varint(2).unwrap();
-			w.varint(0).unwrap();
 			w.u8(payload);
 			bytes
 		};
@@ -8743,8 +9710,8 @@ mod tests {
 			}
 			.encode(&mut w, version)
 			.unwrap();
+			// Frame 0 carries no delta, sitting at the group's key.
 			w.varint(2).unwrap();
-			w.varint(key).unwrap();
 			w.u8(key as u8);
 			bytes
 		};
@@ -8788,6 +9755,34 @@ mod tests {
 		assert_eq!(read, [3, 2, 1]);
 	}
 
+	/// A lite-05/06 subscription still waiting on its TRACK_INFO holds the empty keys its parked
+	/// streams prove only while those streams wait, so a peer resetting parked streams can't grow
+	/// what it holds past its stream credit.
+	#[kio::test]
+	async fn pending_legacy_holes_go_with_their_parked_streams() {
+		let now = crate::time::sim().now();
+		let mut entry = TrackEntry::new(None, Default::default());
+		let mut kept = None;
+		for seq in 0..100u64 {
+			let header = lite::Group {
+				subscribe: 0,
+				key: seq,
+				frame_start: 0,
+			};
+			let lead = crate::coding::varint::zigzag((seq * 1000) as i64);
+			let mut held = None;
+			let hdr = entry.rekey(header, Some(lead), &mut held, now).unwrap().unwrap();
+			let (_wait, ticket) = entry.park(&hdr, seq, held, now);
+			match seq {
+				// The last stream stays parked, proving the keys below it empty.
+				99 => kept = Some(ticket),
+				_ => entry.withdraw(ticket, &Error::Cancel),
+			}
+		}
+		assert!(kept.is_some());
+		assert!(entry.rekey.holes.len() <= 1, "{} holes", entry.rekey.holes.len());
+	}
+
 	/// A parked stream that fails before taking its group withdraws it: the accept opens none
 	/// for it, or the group it opened ends with the stream's error, and the rest still open.
 	#[kio::test]
@@ -8800,9 +9795,9 @@ mod tests {
 		};
 		let now = crate::time::sim().now();
 		let mut entry = TrackEntry::new(None, Default::default());
-		let (_early_wait, early) = entry.park(&header(1), now);
-		let (_late_wait, late) = entry.park(&header(2), now);
-		let (_kept_wait, kept) = entry.park(&header(3), now);
+		let (_early_wait, early) = entry.park(&header(1), 1, None, now);
+		let (_late_wait, late) = entry.park(&header(2), 2, None, now);
+		let (_kept_wait, kept) = entry.park(&header(3), 3, None, now);
 		entry.withdraw(early, &Error::Cancel);
 
 		let track = crate::track::Producer::new(
@@ -8855,65 +9850,6 @@ mod tests {
 			entry.tail.read().covers(1..2),
 			"withdrawn parked stream kept its key accounted"
 		);
-	}
-
-	/// TRACK opens its stream before the fetches sent alongside it: TRACK fails fast without
-	/// stream credit, where a fetch waits for it, so fetches opened first could leave TRACK
-	/// none and fail the track with every fetch.
-	#[kio::test]
-	async fn track_opens_before_the_fetches_sent_alongside() {
-		let session = SinkSession::gated_bi(kio::Producer::new(true).consume());
-		let log = session.log.clone();
-		let subscriber = Subscriber::new(SubscriberConfig {
-			runtime: crate::time::sim(),
-			session: crate::driver::Transport::new(session),
-			origin: origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
-			recv_bandwidth: None,
-			version: VERSION,
-			peer_setup: crate::lite::PeerSetup::new(false, crate::transport::Address::Setup),
-			peer_node: None,
-			cost: None,
-			going_away: Default::default(),
-			auth: crate::auth::Link::new(false),
-			announces: Default::default(),
-			viewers: Default::default(),
-		});
-
-		let broadcast = crate::broadcast::Info::new().produce();
-		let mut dynamic = broadcast.requests();
-		let consumer = broadcast.consume();
-		let _waiting = Box::pin(consumer.track("video").unwrap().subscribe(None));
-		let request = dynamic.requested_track().await.expect("request");
-		let copy = request.consume();
-
-		let mut run = TrackServeRun::new(
-			TrackServe {
-				validity: Default::default(),
-				route: None,
-				source: None,
-				subscriber,
-				path: Path::from_static("room"),
-				identity: None,
-				node: None,
-				name: "video".to_string(),
-				meta: false,
-			},
-			request,
-		);
-		// Queued before the run first polls, as several fetches can be.
-		let mut fetching = Box::pin(copy.fetch_group(0, None));
-		assert!(futures::poll!(fetching.as_mut()).is_pending());
-		assert!(kio::Task::poll(&mut run, &kio::Waiter::noop()).is_pending());
-
-		let first = |control: lite::ControlType| {
-			log.trail().into_iter().find_map(|(stream, sent)| match sent {
-				Sent::Write(bytes) if bytes.first() == Some(&(u64::from(control) as u8)) => Some(stream),
-				_ => None,
-			})
-		};
-		let track = first(lite::ControlType::Track).expect("TRACK went out");
-		let fetch = first(lite::ControlType::Fetch).expect("FETCH went out alongside");
-		assert!(track < fetch, "a FETCH opened its stream before TRACK");
 	}
 
 	/// The front reads whether a source is closing from its broadcast, and takes a failure from a
@@ -10047,7 +10983,7 @@ mod tests {
 				if cancel {
 					let mut _arriving = None;
 					if draining {
-						let mut group = serving.serving.create_group(group::Info { start: 0 }).unwrap();
+						let mut group = serving.serving.create_empty(group::Info { start: 0 }).unwrap();
 						group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
 						_arriving = Some(group);
 						serving.range_fills.ask.groups.insert(0..1);
@@ -10566,7 +11502,7 @@ mod tests {
 		let established = h.wire().len();
 
 		let arrive = |serving: &ServeLoop, key| {
-			let mut group = serving.serving.create_group(group::Info { start: key }).unwrap();
+			let mut group = serving.serving.create_empty(group::Info { start: key }).unwrap();
 			for frame in [&b"key"[..], b"abc", b"d"] {
 				group
 					.write_frame(crate::Timestamp::unscaled(group.start), frame)
@@ -10609,55 +11545,6 @@ mod tests {
 		assert_eq!(wanted(&h), [1, 2, 2], "every update restates the wanted group");
 	}
 
-	/// A buffered SUBSCRIBE_START describes the demand its SUBSCRIBE carried, so
-	/// it applies exactly while the current start matches that demand: an update
-	/// that moves the start makes it stale (applying it could reopen a range the
-	/// publisher no longer serves, or clamp one it still does), and an update
-	/// that moves back restores it (the publisher declared that range gone and
-	/// sends no replacement START).
-	#[kio::test]
-	async fn buffered_start_applies_iff_demand_matches() {
-		let mut h = Harness::new(Version::Lite05);
-		let mut sub = Sub::None;
-
-		let demand = |group: u64| Some(Subscription::default().with_start(group));
-		let applies = |sub: &Sub| matches!(sub, Sub::Active(active) if active.start == active.requested);
-
-		// Establish from group 3; the peer's START is considered in flight.
-		h.serve
-			.handle_subscription(&mut h.producer, &mut sub, demand(3), true)
-			.await
-			.unwrap();
-		assert!(applies(&sub), "a fresh subscription accepts its START");
-
-		// An end-only update leaves the start intact: the START stays valid.
-		h.serve
-			.handle_subscription(
-				&mut h.producer,
-				&mut sub,
-				Some(Subscription::default().with_start(3).with_end(9)),
-				true,
-			)
-			.await
-			.unwrap();
-		assert!(applies(&sub), "an unmoved start keeps the START applicable");
-
-		// The start moves: a buffered START is stale while it sits elsewhere.
-		h.serve
-			.handle_subscription(&mut h.producer, &mut sub, demand(8), true)
-			.await
-			.unwrap();
-		assert!(!applies(&sub), "a moved start must invalidate a buffered START");
-
-		// The start returns: the declaration matches the demand again, so the
-		// publisher's skip (it sends no replacement START) must land.
-		h.serve
-			.handle_subscription(&mut h.producer, &mut sub, demand(3), true)
-			.await
-			.unwrap();
-		assert!(applies(&sub), "demand returning restores the START");
-	}
-
 	/// The copy records the narrowest live join's max age its SUBSCRIBE and each update asked,
 	/// before either reaches the wire, so a group its publisher resets as too old under any of
 	/// them stands only for a reader no wider (see `resume::Recover::outgrows_judging`).
@@ -10677,47 +11564,6 @@ mod tests {
 				"after asking {millis} ms"
 			);
 		}
-	}
-
-	/// The permanent-miss floor follows the demand in every direction: an update
-	/// that moves the start forward retires the skipped range (the publisher
-	/// stops serving it and no fresh START says so), one that moves it backward
-	/// reopens it, and dropping to the live edge clears it entirely.
-	#[kio::test]
-	async fn updates_move_the_declared_floor_both_ways() {
-		let mut h = Harness::new(Version::Lite05);
-		let mut sub = Sub::None;
-
-		let demand = |group: u64| Some(Subscription::default().with_start(group));
-
-		// Establish from group 5: the floor tracks the request until START lands.
-		h.serve
-			.handle_subscription(&mut h.producer, &mut sub, demand(5), true)
-			.await
-			.unwrap();
-		assert_eq!(h.producer.start_key(), Some(5));
-
-		// Forward: a reader waiting in [5, 8) must fail over, not stall.
-		h.serve
-			.handle_subscription(&mut h.producer, &mut sub, demand(8), true)
-			.await
-			.unwrap();
-		assert_eq!(h.producer.start_key(), Some(8));
-
-		// Backward: the reopened range must stop being a permanent miss.
-		h.serve
-			.handle_subscription(&mut h.producer, &mut sub, demand(3), true)
-			.await
-			.unwrap();
-		assert_eq!(h.producer.start_key(), Some(3));
-
-		// Live edge: the floor is unknown until the next declaration, so a
-		// group below the stale one must not be a permanent miss.
-		h.serve
-			.handle_subscription(&mut h.producer, &mut sub, Some(Subscription::default()), true)
-			.await
-			.unwrap();
-		assert_eq!(h.producer.start_key(), None);
 	}
 
 	/// A second announce for a live path is a protocol error whatever its hops say. It
@@ -12370,7 +13216,7 @@ mod tests {
 	#[kio::test]
 	async fn live_group_tails_share_content_held_by_earlier_readers() {
 		use crate::transport::poll::Session as _;
-		let version = Version::Lite06;
+		let version = Version::Lite07;
 		let session = crate::lite::test_transport::ScriptedSession::eof(Vec::new());
 		let subscriber = Subscriber::new(SubscriberConfig {
 			runtime: crate::time::sim(),
@@ -12399,7 +13245,7 @@ mod tests {
 					timescale: Some(Timescale::MILLI),
 					ietf: None,
 					compressed: false,
-					length_first: false,
+					length_first: true,
 				},
 				Default::default(),
 			),
@@ -12415,9 +13261,11 @@ mod tests {
 			}
 			.encode(&mut encoder, version)
 			.unwrap();
+			// A slice's first frame counts its delta from the group's start.
 			for index in start..9 {
-				encoder.varint(crate::coding::varint::zigzag(0)).unwrap();
-				encoder.bytes(&vec![index as u8; 1024]).unwrap();
+				encoder.varint(1025).unwrap();
+				encoder.varint(0).unwrap();
+				encoder.slice(&[index as u8; 1024]);
 			}
 			let incoming = crate::lite::test_transport::ScriptedSession::eof(script);
 			let (_, recv) = incoming.open_bi(Default::default()).await.unwrap();
@@ -12830,6 +13678,31 @@ impl SubStream {
 		Some(owed)
 	}
 
+	/// The groups the demand's ranges feed the copy, each from where it delivers, or from the
+	/// oldest while nothing says yet, so a read of history waits for the feed rather than ask
+	/// a fill for a group it may still deliver. An absolute floor feeds from itself: a group
+	/// created below the first served one still arrives.
+	fn fed(&self) -> track::Fed {
+		let mut groups = rangemap::RangeSet::new();
+		for (id, range) in self.live.iter().filter(|(id, _)| self.feeds(*id)) {
+			let start = match range.start {
+				Some(lite::Anchor::Absolute(start)) => start.group,
+				_ => match self.range_start(id, range).unwrap_or(Some(0)) {
+					Some(start) => start,
+					None => continue,
+				},
+			};
+			let end = match range.end {
+				None => u64::MAX,
+				Some(_) => through(range.end).map_or(0, |last| last.saturating_add(1)),
+			};
+			if start < end {
+				groups.insert(start..end);
+			}
+		}
+		track::Fed::Groups(groups)
+	}
+
 	/// The groups the live range `id` asks for a fill, `None` for one of the demand's.
 	fn fill_range(&self, id: u64) -> Option<std::ops::Range<u64>> {
 		if !self.fill_ids.contains(&id) {
@@ -13092,6 +13965,13 @@ fn wire_join(range: &lite::Range) -> Option<(Option<Duration>, Option<u64>)> {
 		Some(lite::Anchor::Live { min, .. }) => Some((min, through(range.end))),
 		_ => None,
 	}
+}
+
+/// Why a lite-07 subscription whose tail lost the proof for what it owes gives its track back:
+/// this route cannot prove the track's end, so another one is asked, and the session stays up.
+fn lost_proof(serve: &TrackServe) -> Error {
+	tracing::warn!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "subscription tail forgot runs it still owes");
+	Error::Unroutable
 }
 
 /// The narrowest max age among the live joins of `live`, `Duration::MAX` for none: the budget
@@ -13581,7 +14461,8 @@ impl TrackServe {
 			(None, Sub::Active(active)) if !fills.is_empty() => active.demand.clone(),
 			(pref, _) => pref,
 		};
-		let idle = producer.idle_newest().filter(|_| opening);
+		// A legacy copy's upstream may be one too, which refuses a start naming a key.
+		let idle = producer.idle_newest().filter(|_| opening && !producer.info().legacy);
 		let request = self.wire_request(pref, idle);
 		// The demand's ranges and the fills' groups, widened together until they fit.
 		let (request, groups) = match ranged {
@@ -13817,7 +14698,20 @@ impl TrackServe {
 		// demand at all is the faithful translation. An absent start is the live edge, wherever that lands, so the only end that is
 		// certainly empty is the very first position, which is what `Position::default()`
 		// stands in for.
-		let subscription = pref.filter(|sub| sub.end().is_none_or(|end| end > sub.start().unwrap_or_default()))?;
+		let mut subscription = pref.filter(|sub| sub.end().is_none_or(|end| end > sub.start().unwrap_or_default()))?;
+		// Lite05/06 number groups by sequence, which no key here names: ask without one. A copy
+		// refuses its readers' requests that name one (see `Info::legacy`).
+		let rekeys = self.subscriber.version.rekeys();
+		if rekeys {
+			subscription.placed.clear();
+			subscription.resume = None;
+			for range in &mut subscription.ranges {
+				if range.time().is_some() {
+					range.start = track::Start::Oldest;
+				}
+				range.end = None;
+			}
+		}
 		// Read before the span narrows: a span from a start is history, which drops the max of
 		// every live join it covers.
 		let max_age = subscription.max_age();
@@ -13836,7 +14730,9 @@ impl TrackServe {
 		// nothing keeps the subscriber's ranges: no start would widen a live viewer's ask to
 		// every group from the oldest.
 		let newest = idle.filter(|_| {
-			subscription.start().is_none() && (!ranged || subscription.ranges.iter().all(track::Range::is_all))
+			!rekeys
+				&& subscription.start().is_none()
+				&& (!ranged || subscription.ranges.iter().all(track::Range::is_all))
 		});
 		if let Some(newest) = newest {
 			subscription = subscription.with_start(newest);
@@ -14435,12 +15331,17 @@ impl FinishedServe {
 	}
 
 	/// On lite-07, whole-group fills go on one-shot bounded SUBSCRIBEs (`RangeFills`) and
-	/// frame slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE). On lite-05/06,
-	/// fills spanning groups use `RangeFills` and single groups / slices use FETCH.
+	/// frame slices / flights go on `SubFillRun` (also one-shot SUBSCRIBE). A lite-05/06 copy,
+	/// keyed by time while its publisher numbers groups by sequence, refuses every fill.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
 		let Some(serving) = &self.serving else {
 			return;
 		};
+		// Lite05/06 can't be asked by key.
+		if serve.subscriber.version.rekeys() {
+			fill.refuse(Error::Unsupported);
+			return;
+		}
 		let ranged = serve.subscriber.version.has_ranges();
 		let use_range_fills = match ranged {
 			true => whole_groups(&fill),
@@ -14843,7 +15744,10 @@ impl TrackServeRun {
 					// SUBSCRIBE via RangeFills once TRACK_INFO lands) and single whole-group fills
 					// when a pipelined SUBSCRIBE is already opening (so they deduplicate onto it).
 					while let Poll::Ready(Ok(fill)) = dynamic.poll_requested_fill(waiter) {
-						if self.serve.subscriber.version.has_ranges()
+						// Lite05/06 can't be asked by key.
+						if self.serve.subscriber.version.rekeys() {
+							fill.refuse(Error::Unsupported);
+						} else if self.serve.subscriber.version.has_ranges()
 							&& whole_groups(&fill)
 							&& (spans_groups(&fill) || pipelined.is_some())
 						{
@@ -14886,9 +15790,9 @@ impl TrackServeRun {
 					let request = request.expect("request pending");
 					match res {
 						Ok((mut info, held)) => {
-							// Lite05/06 timestamps may be send times, so the copy's groups
-							// skip the rewind check.
-							info.unchecked = !self.serve.subscriber.version.has_media_time();
+							// Lite05/06 number groups by sequence, which the copy keys by frame 0:
+							// it answers live subscriptions alone, as one whose upstream said so does.
+							info.legacy |= self.serve.subscriber.version.rekeys();
 							// Before the accept, so a relay serving the track on sees it.
 							self.datagrams = SharedDatagrams::new(&self.serve, &info);
 							let mut serve_loop = ServeLoop::adopt(&self.serve, request, info.clone(), dynamic, fetches);
@@ -15509,6 +16413,11 @@ impl ServeLoop {
 	/// - On lite-05/06: multi-group fills use `range_fills`, single groups / slices use FETCH.
 	/// - Before lite-05: wait on the live feed.
 	fn take_fill(&mut self, serve: &TrackServe, fill: track::FillGroups) {
+		// Lite05/06 can't be asked by key.
+		if serve.subscriber.version.rekeys() {
+			fill.refuse(Error::Unsupported);
+			return;
+		}
 		if serve.subscriber.version.has_ranges() {
 			let has_active_sub = !matches!(self.sub, Sub::None) || matches!(self.mode, ServeMode::Establish(_));
 			let within_live = self
@@ -15674,6 +16583,9 @@ impl ServeLoop {
 
 	/// Apply a demand change: open, update, or cancel the upstream subscription.
 	fn begin(&mut self, serve: &TrackServe, pref: Option<Subscription>) -> Result<(), Error> {
+		// A read of history the copy already reached opens no feed: its fills answer it, which
+		// lite-07 asks on a subscription's ranges whatever groups they span.
+		let pref = pref.filter(|pref| !serve.subscriber.version.has_ranges() || !self.serving.reached(pref));
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
@@ -15832,7 +16744,16 @@ impl ServeLoop {
 				// finish the track. Later drafts made it exclusive, so
 				// the publisher contradicted its own end.
 				let error = end.error.clone().map(Error::from);
-				if let Err(err) = self.serving.end_at(Position::group(end.group), error) {
+				// A Lite05/06 end names a sequence number, which keys the copy's end only once
+				// the group before it arrives.
+				let group = match serve.subscriber.version.rekeys() {
+					true => (serve.subscriber.subscribes.lock().get_mut(&active.id))
+						.and_then(|entry| entry.rekey.end(serve.subscriber.version, end.group)),
+					false => Some(end.group),
+				};
+				if let Some(group) = group
+					&& let Err(err) = self.serving.end_at(Position::group(group), error)
+				{
 					match serve.subscriber.version {
 						Version::Lite05 => {
 							tracing::warn!(track = %serve.name, group = end.group, %err, "invalid subscribe end")
@@ -15888,8 +16809,11 @@ impl ServeLoop {
 				let live = &active.live;
 				active.fill_ids.retain(|id| live.get(*id).is_some());
 				active.probe_ids.retain(|id| live.get(*id).is_some());
+				// A Lite05/06 start names a sequence number, which says nothing of the copy's keys:
+				// it goes live from its first group instead, with no floor below.
+				let rekeys = serve.subscriber.version.rekeys();
 				if active.demand.is_some()
-					&& let Some(entry) = serve.subscriber.subscribes.lock().get_mut(&active.id)
+					&& !rekeys && let Some(entry) = serve.subscriber.subscribes.lock().get_mut(&active.id)
 				{
 					entry.answered(served, None);
 				}
@@ -15901,6 +16825,7 @@ impl ServeLoop {
 				// request-tracked floor stands rather than a guess.
 				if active.start == active.requested && active.demand.is_some() {
 					let _ = match (serve.subscriber.version.resolves_start(), served) {
+						_ if rekeys => self.serving.start_at(None),
 						(true, Some(served)) => self.serving.start_resolved(served),
 						_ => self.serving.start_at(served),
 					};
@@ -15928,6 +16853,24 @@ impl ServeLoop {
 				let error = dropped.error(serve.subscriber.version);
 				if let Ok(mut tail) = active.tail.write() {
 					tail.account(groups.clone(), serve.subscriber.runtime.now());
+				}
+				// Lite05/06 name sequence numbers, which key the copy only between groups that arrived,
+				// and a group still arriving by the key its stream took, which the drop ends as on
+				// lite-07.
+				if serve.subscriber.version.rekeys() {
+					let arriving = match serve.subscriber.subscribes.lock().get_mut(&active.id) {
+						Some(entry) => {
+							for (keys, gone) in entry.rekey.drop(groups.clone(), Gone::Dropped(error.clone())) {
+								entry.hole(keys, gone, None);
+							}
+							entry.arriving_in(groups)
+						}
+						None => Vec::new(),
+					};
+					for key in arriving {
+						self.serving.give_up(key..key + 1, track::Hole::drop(error.clone()));
+					}
+					return Ok(());
 				}
 				if serve.subscriber.version.has_skip() && error == crate::StreamError::Skip {
 					// A fill owing them is answered: the source never had them.
@@ -15996,8 +16939,9 @@ impl ServeLoop {
 	}
 
 	/// Whether the tail of a lite-07 subscription the publisher finished has settled, so the
-	/// copy can FIN it: every owed group accounted for, or the grace passed.
-	fn poll_finishing(&mut self, waiter: &kio::Waiter) -> Poll<()> {
+	/// copy can FIN it: every owed group accounted for, or the grace passed. An error once the
+	/// tail lost the proof for what is owed, which no waiting settles.
+	fn poll_finishing(&mut self, serve: &TrackServe, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		let Sub::Active(active) = &mut self.sub else {
 			return Poll::Pending;
 		};
@@ -16013,10 +16957,18 @@ impl ServeLoop {
 		let Some(settle) = &mut active.finishing else {
 			return Poll::Pending;
 		};
-		settle.poll(waiter, |tail| {
-			owed.as_ref()
+		// The settle watches the tail, so a run it forgets wakes this.
+		let mut lost = false;
+		ready!(settle.poll(waiter, |tail| {
+			lost = owed.as_ref().is_some_and(|owed| tail.lost(owed));
+			lost || owed
+				.as_ref()
 				.is_some_and(|owed| owed.iter().all(|owed| tail.covers(owed.clone())))
-		})
+		}));
+		match lost {
+			true => Poll::Ready(Err(lost_proof(serve))),
+			false => Poll::Ready(Ok(())),
+		}
 	}
 
 	fn poll(&mut self, serve: &TrackServe, waiter: &kio::Waiter) -> Poll<ServeEnd> {
@@ -16027,6 +16979,17 @@ impl ServeLoop {
 		}
 		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			// Only a subscription carrying demand feeds a copy, marked before its SUBSCRIBE goes
+			// out, and only the groups its ranges cover. A bounded read's holes in history no
+			// subscription feeds are misses its fills answer at once, so a read of history the
+			// copy reached never subscribes upstream. One still opening may feed any group.
+			let fed = match (&self.mode, &self.sub) {
+				(ServeMode::Establish(est), _) if est.demand.is_some() => track::Fed::All,
+				(ServeMode::Establish(_), _) => track::Fed::none(),
+				(_, Sub::Active(active)) if active.demand.is_some() => active.fed(),
+				_ => track::Fed::none(),
+			};
+			self.serving.set_fed(fed);
 			match &mut self.mode {
 				ServeMode::Establish(est) => {
 					let _ = self.fetches.poll(waiter);
@@ -16147,6 +17110,11 @@ impl ServeLoop {
 						return Poll::Ready(ServeEnd::GiveBack(err));
 					}
 					Self::walk_fills(serve, &mut self.range_fills, &mut self.fetches, &self.serving);
+					if let (Sub::Active(active), Some(owed)) = (&self.sub, &owed)
+						&& active.tail.read().lost(owed)
+					{
+						return Poll::Ready(ServeEnd::GiveBack(lost_proof(serve)));
+					}
 					// Ending lite-07's subscription drops a recovery still out, so its end waits for
 					// them, as a lite-07 track does. Before lite-07 the finished copy takes them over.
 					if settle
@@ -16310,8 +17278,12 @@ impl ServeLoop {
 
 					// A lite-07 track the publisher finished ends once its tail settles, and once
 					// every recovery delivered what the tail no longer waits for: ending drops it.
-					if self.poll_finishing(waiter).is_ready() && !self.range_fills.recovering() {
-						return Poll::Ready(ServeEnd::Finished);
+					match self.poll_finishing(serve, waiter) {
+						Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
+						Poll::Ready(Ok(())) if !self.range_fills.recovering() => {
+							return Poll::Ready(ServeEnd::Finished);
+						}
+						_ => {}
 					}
 
 					// (3) Nobody holds this copy anymore. Its upstream subscription already
@@ -16939,7 +17911,7 @@ impl kio::Task for FetchServeRun {
 						ingest: Box::new({
 							let version = self.serve.subscriber.version;
 							let framing = lite::Framing::new(&info, version);
-							let clock = lite::Clock::new(version, self.group);
+							let clock = lite::Clock::new(version, self.group, frame_start);
 							FrameIngest::new(framing, ietf && framing.ietf.is_some(), frame_start, clock)
 						}),
 					};

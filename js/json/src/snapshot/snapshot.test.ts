@@ -222,8 +222,7 @@ test("reads skip a group the subscription still owes", async () => {
 			const latest = new Consumer<Value>({ track });
 			const next = new Consumer<Value>({ track });
 			const put = (sequence: bigint) => {
-				const group = track.createGroup(sequence);
-				group.writeFrame({
+				const group = track.createGroup({
 					payload: new TextEncoder().encode(`{"n":${sequence}}`),
 					timestamp: Time.Timestamp.unscaled(sequence),
 				});
@@ -770,14 +769,15 @@ test("a snapshot past the budget is refused", () => {
 test("snapshot consumer skips a group the publisher dropped mid-read", async () => {
 	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
 	const consumer = new Consumer<Value>({ track });
-	const first = track.appendGroup(Time.Timestamp.fromMillis(1));
-	first.writeFrame({ payload: new TextEncoder().encode('{"v":0}'), timestamp: Time.Timestamp.fromMillis(1) });
+	const first = track.appendGroup({
+		payload: new TextEncoder().encode('{"v":0}'),
+		timestamp: Time.Timestamp.fromMillis(1),
+	});
 	expect((await consumer.latest())?.value).toEqual({ v: 0 });
 
 	const next = consumer.latest();
 	first.abort(new NetError.Stream(StreamCode.Old));
-	const second = track.appendGroup(Time.Timestamp.fromMillis(2));
-	second.writeFrame({ payload: new TextEncoder().encode('{"v":1}'), timestamp: Time.Timestamp.fromMillis(2) });
+	track.appendGroup({ payload: new TextEncoder().encode('{"v":1}'), timestamp: Time.Timestamp.fromMillis(2) });
 	expect((await next)?.value).toEqual({ v: 1 });
 });
 
@@ -786,14 +786,18 @@ test("snapshot consumer skips a group the publisher dropped mid-read", async () 
 test("snapshot consumer reads past any failed group and ends only with the track", async () => {
 	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
 	const consumer = new Consumer<Value>({ track });
-	const group = track.appendGroup(Time.Timestamp.fromMillis(1));
-	group.writeFrame({ payload: new TextEncoder().encode('{"ok":true}'), timestamp: Time.Timestamp.fromMillis(1) });
+	const group = track.appendGroup({
+		payload: new TextEncoder().encode('{"ok":true}'),
+		timestamp: Time.Timestamp.fromMillis(1),
+	});
 	expect((await consumer.next())?.value).toEqual({ ok: true });
 
 	const next = consumer.next();
 	group.abort(new NetError.Stream(StreamCode.Internal));
-	const second = track.appendGroup(Time.Timestamp.fromMillis(2));
-	second.writeFrame({ payload: new TextEncoder().encode('{"ok":false}'), timestamp: Time.Timestamp.fromMillis(2) });
+	track.appendGroup({
+		payload: new TextEncoder().encode('{"ok":false}'),
+		timestamp: Time.Timestamp.fromMillis(2),
+	});
 	expect((await next)?.value).toEqual({ ok: false });
 
 	track.abort(new NetError.Stream(StreamCode.Internal));
@@ -803,9 +807,7 @@ test("snapshot consumer reads past any failed group and ends only with the track
 test("a value that fails the schema rejects the read", async () => {
 	const track = new Track.Producer("test").accept({ timescale: Time.Timescale.MILLI });
 	const consumer = new Consumer({ track, schema: z.object({ n: z.number() }) });
-	track
-		.appendGroup(Time.Timestamp.fromMillis(1))
-		.writeFrame({ payload: new TextEncoder().encode('{"n":"x"}'), timestamp: Time.Timestamp.fromMillis(1) });
+	track.appendGroup({ payload: new TextEncoder().encode('{"n":"x"}'), timestamp: Time.Timestamp.fromMillis(1) });
 	await expect(consumer.latest()).rejects.toBeInstanceOf(z.core.$ZodError);
 });
 
@@ -908,4 +910,17 @@ test("finishing returns a value that publishes nothing", () => {
 	const finished = producer.finish();
 	// @ts-expect-error a finished value takes no update
 	expect(() => finished.update({ a: 2 }, key())).toThrow();
+});
+
+test("aborting a producer hands readers the cause, and a later finish changes nothing", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Value>({ track });
+	const producer = new Producer<Value>({ track });
+	producer.update({ n: 0 }, key());
+	expect((await consumer.next())?.value).toEqual({ n: 0 });
+
+	const failure = new Error("source failed");
+	producer.abort(failure);
+	producer.finish();
+	await expect(consumer.next()).rejects.toBe(failure);
 });

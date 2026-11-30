@@ -1,6 +1,7 @@
 import { beforeEach, expect, test } from "bun:test";
 import { yieldNow } from "@moq/clock";
 import { Error as NetError, StreamCode, Time, type Timed, Track } from "@moq/net";
+import * as z from "zod/mini";
 import { key, resetKeys } from "../key.test-util.ts";
 import { Consumer } from "./consumer.ts";
 import { Decoder, Encoder, type Event, Producer, type Span } from "./index.ts";
@@ -415,15 +416,13 @@ test("consumer resumes at a checkpoint after losing a group", async () => {
 		const encoder = new Encoder<Rec>({ ops: false });
 
 		let frame = encoder.push({ n: 0 });
-		let group = track.appendGroup(Time.Timestamp.fromMillis(1));
-		group.writeFrame({ payload: frame.payload, timestamp: Time.Timestamp.fromMillis(1) });
+		let group = track.appendGroup({ payload: frame.payload, timestamp: Time.Timestamp.fromMillis(1) });
 		frame.commit();
 		expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
 		group.abort(error);
 
 		frame = encoder.push({ n: 1 });
-		group = track.appendGroup(Time.Timestamp.fromMillis(2));
-		group.writeFrame({ payload: frame.payload, timestamp: Time.Timestamp.fromMillis(2) });
+		group = track.appendGroup({ payload: frame.payload, timestamp: Time.Timestamp.fromMillis(2) });
 		frame.commit();
 		group.finish();
 		track.finish();
@@ -639,6 +638,7 @@ test("finishing returns a window that reads but takes no edit", () => {
 	const finished = producer.finish();
 	expect(finished.window).toEqual([{ n: 1 }]);
 	expect(finished.offset).toBe(0);
+	expect(finished.range).toEqual({ start: 0, end: 1 });
 	// @ts-expect-error a finished window takes no record
 	expect(() => finished.push({ n: 2 }, key())).toThrow("track is closed");
 });
@@ -656,4 +656,73 @@ test("aborting a finished window still drains", async () => {
 	producer.finish().abort(new NetError.Stream(StreamCode.Cancel));
 	expect((await consumer.next())?.value).toEqual({ push: { index: 1, value: { n: 1 } } });
 	expect(await consumer.next()).toBeUndefined();
+});
+
+test("range spans the oldest record to the next, on every layer", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	for (let n = 0; n < 3; n++) producer.push({ n }, key());
+	producer.pop(1, key());
+	expect(producer.range).toEqual({ start: 1, end: 3 });
+	expect(producer.end).toBe(3);
+
+	// Four events: three pushes and a pop, after which the consumer has decoded every frame.
+	for (let i = 0; i < 4; i++) await consumer.next();
+	expect(consumer.range).toEqual({ start: 1, end: 3 });
+	expect(consumer.end).toBe(3);
+});
+
+test("a record failing the consumer's schema rejects its read and every later one", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer({ track: track.subscribe(), schema: z.object({ n: z.number() }) });
+	const producer = new Producer<unknown>({ track });
+	producer.push({ n: 0 }, key());
+	producer.push({ n: "one" }, key());
+	producer.push({ n: 2 }, key());
+	expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
+	await expect(consumer.next()).rejects.toThrow();
+	// The rejected record is consumed, so delivering index 2 would leave a gap a later pop covers.
+	await expect(consumer.next()).rejects.toThrow();
+});
+
+test("a decoder takes no frame after a schema failure", () => {
+	const decoder = new Decoder({ schema: z.object({ n: z.number() }) });
+	const group = decoder.group();
+	group.decode(new TextEncoder().encode('{"offset":0,"records":[{"n":"zero"},{"n":1}]}'));
+	expect(() => decoder.next()).toThrow();
+	expect(() => group.decode(new TextEncoder().encode('{"push":{"n":2}}'))).toThrow();
+	expect(() => decoder.next()).toThrow();
+});
+
+test("closing a consumer ends a pending read", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const next = consumer.next();
+	consumer.close();
+	expect(await next).toBeUndefined();
+	expect(await consumer.next()).toBeUndefined();
+	consumer.close();
+});
+
+test("closing a consumer after the track fails still ends a pending read", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const next = consumer.next();
+	track.abort(new Error("source failed"));
+	consumer.close();
+	expect(await next).toBeUndefined();
+});
+
+test("closing a consumer while a buffered record is in flight ends the read", async () => {
+	const track = new Track.Producer("test");
+	const consumer = new Consumer<Rec>({ track: track.subscribe() });
+	const producer = new Producer<Rec>({ track });
+	producer.push({ n: 0 }, key());
+	producer.push({ n: 1 }, key());
+	expect((await consumer.next())?.value).toEqual({ push: { index: 0, value: { n: 0 } } });
+	const next = consumer.next();
+	// Lands after the record is decoded but before the read settles.
+	queueMicrotask(() => queueMicrotask(() => consumer.close()));
+	expect(await next).toBeUndefined();
 });

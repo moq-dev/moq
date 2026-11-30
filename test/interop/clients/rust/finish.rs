@@ -106,8 +106,7 @@ async fn main() -> anyhow::Result<()> {
 			.create_track("live", moq_net::track::Info::default())
 			.context("the track already exists")?;
 		let start = moq_net::Timestamp::unscaled(0);
-		let mut group = track.append_group(start)?;
-		group.write_frame(start, b"session-alive".to_vec())?;
+		let group = track.append_group(start, b"session-alive".to_vec())?;
 		group.finish()?;
 		let _track = track.finish()?;
 		health.announce()?;
@@ -135,7 +134,7 @@ async fn main() -> anyhow::Result<()> {
 			let mut catalogs =
 				moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang).await?;
 			let catalog = loop {
-				let catalog = catalogs.next().await?.context("finished catalog had no video")?;
+				let catalog = catalogs.next().await?.context("finished catalog had no video")?.value;
 				if !catalog.video.renditions.is_empty() {
 					break catalog;
 				}
@@ -148,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
 						.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]),
 				))
 				.await?;
-			let format = moq_mux::catalog::hang::Container::try_from(config)?;
+			let format = moq_mux::catalog::hang::Wire::try_from(config)?;
 			let mut media = moq_mux::container::Consumer::new(track, format);
 			let mut count = 0;
 			while let Some(item) = media.read().await? {

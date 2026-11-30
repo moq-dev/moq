@@ -180,13 +180,13 @@ mod tests {
 	#[test]
 	#[cfg(feature = "openh264")]
 	fn disagreeing_sps_clear_the_label() {
-		use crate::encode::{Config, Encoder, Kind};
+		use crate::encode::{Backend, Config, Encoder};
 		use crate::{Frame, I420, Surface};
 
 		let size = Size::new(64, 64);
 		let keyframe = |color: Color| {
 			let mut encoder = Encoder::new(&Config {
-				kind: Kind::Software,
+				backend: Backend::Software,
 				color: Some(color),
 				..Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 			})
@@ -194,8 +194,8 @@ mod tests {
 			encoder.cut().unwrap();
 			let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
 			let frame = Frame::new(
-				Surface::I420(i420.with_color(color)),
 				moq_net::Timestamp::from_micros(0).unwrap(),
+				Surface::I420(i420.with_color(color)),
 			);
 			encoder.encode_all(&frame).unwrap().remove(0).payload
 		};

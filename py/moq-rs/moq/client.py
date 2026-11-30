@@ -75,7 +75,8 @@ class Client:
     ``?jwt=`` keeps it, and then every token rides AUTH. Replace them before they expire
     through :meth:`tokens`.
 
-    ``timeout`` bounds one connect, dial and handshake together (zero waits forever).
+    ``timeout`` bounds one connect, dial and handshake together (zero is refused), and
+    ``timeout_unlimited=True`` waits forever instead.
     ``race`` and ``resolution_delay`` pace Happy Eyeballs. ``tls`` sets certificate trust
     and the mTLS identity (:class:`ClientTls`), and ``quic`` tunes the transport
     (:class:`QuicConfig`). ``None`` keeps the library default throughout.
@@ -89,6 +90,7 @@ class Client:
         versions: Sequence[str] = (),
         tokens: Sequence[str] = (),
         timeout: timedelta | None = None,
+        timeout_unlimited: bool = False,
         race: timedelta | None = None,
         resolution_delay: timedelta | None = None,
         tls: ClientTls | None = None,
@@ -107,6 +109,7 @@ class Client:
             versions=_strs(versions, "versions"),
             tokens=_strs(tokens, "tokens"),
             timeout=timeout,
+            timeout_unlimited=timeout_unlimited,
             race=race,
             resolution_delay=resolution_delay,
             tls=(tls or ClientTls())._ffi(),
@@ -165,12 +168,12 @@ class Client:
         """
         return self._connected().publisher.route(path, hidden=hidden, cost=cost, identity=identity, epoch=epoch)
 
-    def announced(self, prefix: str = "", *, filter: str | None = None, hidden: bool = False) -> AnnounceConsumer:
-        """Async-iterate broadcasts under ``prefix`` matching an optional pattern.
+    def announced(self, prefix: str = "", *, hidden: bool = False) -> AnnounceConsumer:
+        """Async-iterate broadcasts at or beneath ``prefix``.
 
         See :meth:`OriginConsumer.announced`.
         """
-        return self._connected().consumer.announced(prefix, filter=filter, hidden=hidden)
+        return self._connected().consumer.announced(prefix, hidden=hidden)
 
     def follow(self, path: str, *, identity: Identity | None = None) -> Following:
         """Follow the broadcast at exactly ``path`` across its publisher identities.
@@ -204,6 +207,7 @@ def connect(
     versions: Sequence[str] = (),
     tokens: Sequence[str] = (),
     timeout: timedelta | None = None,
+    timeout_unlimited: bool = False,
     race: timedelta | None = None,
     resolution_delay: timedelta | None = None,
     tls: ClientTls | None = None,
@@ -227,6 +231,7 @@ def connect(
         versions=versions,
         tokens=tokens,
         timeout=timeout,
+        timeout_unlimited=timeout_unlimited,
         race=race,
         resolution_delay=resolution_delay,
         tls=tls,

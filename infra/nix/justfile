@@ -3,6 +3,12 @@ set fallback
 endpoint := "https://s3.us-east-005.backblazeb2.com"
 region := "us-east-005"
 
+# B2 throttles per account and answers 503 SlowDown. Nix retries it with
+# growing waits, 5 attempts by default (the Cache run's "attempt 4/5" waited
+# 39 s) and that gave up inside one throttled minute. More attempts wait out a
+# longer one. A 4xx answer such as a bad key is not retried.
+nix_retry := "--option download-attempts 8"
+
 # The `b2:` remote for rclone, with the same credentials `nix copy` reads.
 export RCLONE_CONFIG_B2_TYPE := "s3"
 export RCLONE_CONFIG_B2_PROVIDER := "Other"
@@ -42,7 +48,7 @@ push bucket +paths:
     key=$(mktemp)
     trap 'rm -f "$key"' EXIT
     printf '%s' "$NIX_SIGNING_KEY" >"$key"
-    nix copy --to "s3://{{ bucket }}?endpoint={{ endpoint }}&region={{ region }}&compression=zstd&secret-key=$key" {{ paths }}
+    nix copy {{ nix_retry }} --to "s3://{{ bucket }}?endpoint={{ endpoint }}&region={{ region }}&compression=zstd&secret-key=$key" {{ paths }}
 
 # Record the store paths a CI job pushed for a commit, so `refresh` can find their closures.
 [no-cd]
@@ -78,10 +84,13 @@ refresh bucket rev:
     # Store paths hold no whitespace. No mapfile: macOS runners ship Bash 3.2.
     paths=$(rclone cat "${remote}roots/{{ rev }}/")
 
-    # Every narinfo in the closures and the NAR each points to. A path missing
-    # from the bucket fails here: it already expired, and refreshing can't bring it back.
-    nix path-info --recursive --store "$store" $paths | sed -E 's|^/nix/store/([a-z0-9]{32})-.*|\1.narinfo|' >"$work/keys"
-    nix path-info --recursive --json --store "$store" $paths | jq -r '.. | objects | select(has("url")) | .url' >>"$work/keys"
+    # Every narinfo in the closures and the NAR each points to, from one walk
+    # instead of two, which saves a local pass over the closure. A path missing
+    # from the bucket fails here: it already expired, and refreshing can't bring
+    # it back. Nix 2.35 keys the paths either by store path or, under `.info`,
+    # by basename, so read the hash off either.
+    nix path-info {{ nix_retry }} --recursive --json --store "$store" $paths |
+        jq -r '((.info // .) | keys[] | select(test("^(/nix/store/)?[0-9a-df-np-sv-z]{32}-")) | sub("^(/nix/store/)?(?<h>.{32}).*$"; "\(.h).narinfo")), (.. | objects | select(has("url")) | .url)' >"$work/keys"
     cat "$work/roots" >>"$work/keys"
     sort -u -o "$work/keys" "$work/keys"
 

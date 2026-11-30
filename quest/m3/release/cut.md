@@ -29,6 +29,9 @@ web-transport's `^0.3` never resolves to the new API.
 `MIGRATE.md` entries break its API, so set `rs/kio` to 0.7.0, `kio-macros` above
 0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
 match before publishing either or a crate that depends on them.
+`moq-opus` is exempt too, until [opus-safe](/quest/m3/opus-safe/README.md) replaces its
+c2rust surface. crates.io had no `moq-opus` on 2026-11-29, so it first publishes at its own
+`0.1.x`, before `moq-audio`; once published, check it against the registry like kio.
 Also before publishing, recreate the npm trusted publishers of `@moq/clock`,
 `@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
 placeholders on 2026-11-24. npm expires a trusted publisher that no OIDC
@@ -239,7 +242,7 @@ with the suites above.
 
 Decided 2026-11-16 (maintainer, /quest-plan of the pre-cut audit):
 
-- ✅ The cut waits on [the rind 0.4 adapters](/quest/m0/rind-adapters.md)
+- ✅ The cut waits on the rind 0.4 adapters
   ([moq-dev/moq#8432](https://github.com/moq-dev/moq/pull/8432)), so the
   `UnsupportedCpu` error that exists only for rind 0.3 is never published.
 - ✅ The FFI's `abort_unwanted`
@@ -323,12 +326,6 @@ candidate:
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
-- [rind 0.4 adapters](/quest/m0/rind-adapters.md) - `UnsupportedCpu`, which exists only for rind 0.3, never publishes
-- [A group every subscriber passes over stops pausing its ingest](/quest/m0/owed-group-pass-over.md) - closes the `#9770` paused-stream receive-credit stall and `ReceiveCredit.tla` gap before 0.22
-- [JS arrival reads recompute reach from live state and bound passed steps](/quest/m0/js-arrival-budget-steps.md) - fixes `#9746`'s cache-invariant fill suppression and unbounded `#passed.steps` leak before 0.22
-- [moq-quic stops sticky ecn_prior_path from discarding new-path CE feedback](/quest/m0/quic-ecn-prior-path.md) - fixes `#9709`'s omitted ECN suppression bug before 0.22
-- [Remove checks: write from self-hosted queue reporting and drop gh-readonly-queue from cache-write](/quest/m0/queue-report-isolation.md) - removes `checks: write` from shared PR runners and `gh-readonly-queue` from `cache-write`
-- [Kotlin moq-ffi 0.4.28 missing from Maven Central](/quest/m0/kt-ffi-maven-0428.md) - diagnoses and fixes the Maven Central publish failure before 0.22 cuts Kotlin FFI
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed

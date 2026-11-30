@@ -148,6 +148,11 @@ pub enum StreamError {
 	#[error("delivery timeout")]
 	DeliveryTimeout,
 
+	/// The request asks what the publisher can't serve on this track, such as a time or
+	/// position on a track that answers live subscriptions alone.
+	#[error("not supported")]
+	NotSupported,
+
 	/// A control request took too long to be answered. The stream counterpart to
 	/// [`SessionError::Timeout`], which covers the same condition at session scope.
 	#[error("control timeout")]
@@ -243,6 +248,7 @@ impl StreamError {
 			Self::Unroutable => 0x36,
 			Self::WrongSize => 0x37,
 			Self::FrameTooLarge => 0x38,
+			Self::NotSupported => 0x30,
 			Self::TimestampMismatch => 0x39,
 			Self::Skip => 0x3a,
 			Self::Unauthorized => 0x3b,
@@ -268,6 +274,7 @@ impl StreamError {
 			0x4 => Self::GoingAway,
 			0x5 => Self::TooFarBehind,
 			0x12 => Self::MalformedTrack,
+			0x30 => Self::NotSupported,
 			0x31 => Self::ControlTimeout,
 			0x32 => Self::GroupTooLarge,
 			0x33 => Self::NotFound,
@@ -330,10 +337,10 @@ pub enum Error {
 	#[error(transparent)]
 	BoundsExceeded(#[from] coding::BoundsExceeded),
 
-	/// A path holds a segment no pattern can spell (`*` or `**`), so it can never
-	/// be announced or matched.
-	#[error("invalid path: {0}")]
-	InvalidPath(#[from] crate::InvalidPattern),
+	/// A path holds a `*`, which no [`Prefix`](crate::Prefix) can name, so it could never be
+	/// listed or granted on its own.
+	#[error("path contains a `*`")]
+	InvalidPath,
 
 	/// A published broadcast or route contains a literal `.` or `..` segment.
 	#[error("broadcast path contains a navigation segment")]
@@ -445,7 +452,7 @@ pub enum Error {
 	Closed,
 
 	/// The reader asked for a frame the group never held: below
-	/// [`crate::group::Producer::start_at`]. Named from the consumer's side; distinct
+	/// `crate::group::Producer::start_at`. Named from the consumer's side; distinct
 	/// from [`Self::Evicted`], for frames the group held but shed from its front or
 	/// dropped whole under memory pressure.
 	#[error("lagged")]
@@ -700,7 +707,7 @@ impl From<&Error> for SessionError {
 			| Error::Encode(_)
 			| Error::WrongSize
 			| Error::BoundsExceeded(_)
-			| Error::InvalidPath(_)
+			| Error::InvalidPath
 			| Error::NavigationSegment
 			| Error::Path(_) => Self::ProtocolViolation,
 			Error::App(app) => Self::App(*app),
@@ -763,7 +770,7 @@ impl From<&Error> for StreamError {
 			// Our own parse failure is, from the peer's side, a malformed track.
 			Error::Decode(_)
 			| Error::BoundsExceeded(_)
-			| Error::InvalidPath(_)
+			| Error::InvalidPath
 			| Error::NavigationSegment
 			| Error::Path(_)
 			| Error::MalformedTrack => Self::MalformedTrack,
@@ -783,10 +790,11 @@ impl From<&Error> for StreamError {
 			| Error::GoawayTimeout
 			| Error::ProtocolViolation
 			| Error::UnexpectedMessage => Self::Session(SessionError::from(err)),
-			// No stream code says so: an unknown stream type, a request only moq-transport
-			// can make, or a fault on our own side.
-			Error::Unsupported
-			| Error::KeepAlive(_)
+			// A request this side can't serve, such as an unknown stream type or a by-time
+			// request of a live-only track.
+			Error::Unsupported => Self::NotSupported,
+			// No stream code says so: a fault on our own side.
+			Error::KeepAlive(_)
 			| Error::UnsupportedExtension
 			| Error::InvalidRange
 			| Error::InvalidJoiningRequestId
@@ -879,6 +887,7 @@ mod tests {
 			(StreamError::GoingAway, 0x4),
 			(StreamError::TooFarBehind, 0x5),
 			(StreamError::MalformedTrack, 0x12),
+			(StreamError::NotSupported, 0x30),
 			(StreamError::ControlTimeout, 0x31),
 			(StreamError::GroupTooLarge, 0x32),
 			(StreamError::NotFound, 0x33),

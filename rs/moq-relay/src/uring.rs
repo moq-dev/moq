@@ -9,7 +9,7 @@
 //! moq-transport and the SETUP-negotiated versions run through
 //! [`moq_uring::transport::Local`], since their drivers need `Send`.
 //!
-//! Each accepted session runs through the same [`Connection`] as the tokio
+//! Each accepted session runs through the same [`Connection`](crate::Connection) as the tokio
 //! listeners. The split of work mirrors the relay's topology: a worker owns
 //! everything transport-shaped (the handshake, the session's protocol machine),
 //! while authentication and session supervision run on the shared tokio runtime,
@@ -27,7 +27,7 @@ use anyhow::Context as _;
 use futures::FutureExt as _;
 use tracing::Instrument;
 
-use crate::{Connection, auth, cluster, shutdown};
+use crate::{auth, cluster, shutdown};
 
 /// A stop signal a worker parks on, wakeable from the shared runtime.
 #[derive(Default)]
@@ -160,7 +160,7 @@ impl Workers {
 			reset_secret,
 		} = server.listen.resolve()?;
 		// The one mapping of `listen` onto the moq handshake, shared with the tokio listeners.
-		let moq = server.listen.server();
+		let moq = server.listen.server()?;
 		let quic = &server.quic;
 		for (configured, setting) in [
 			(preferred_v4.is_some(), "listen.preferred_v4"),
@@ -492,9 +492,8 @@ fn transport(quic: &moq_tokio::quic::Resolved) -> anyhow::Result<moq_uring::quic
 		);
 		tracing::info!(dir = %dir.display(), "writing qlog");
 	}
-	// The uring transport spells "no idle timeout" as zero.
-	transport.idle_timeout = quic.idle_timeout.unwrap_or_default();
-	transport.keep_alive = quic.keep_alive;
+	transport.idle_timeout = quic.idle_timeout;
+	transport.ping_interval = quic.ping_interval;
 	transport.mtu_discovery = quic.mtu_discovery;
 	// `[quic]` resolves every limit, defaults included, so both runtimes run
 	// the same ones rather than each backend's own.
@@ -649,7 +648,7 @@ fn serve_worker(spawn: Spawn) -> bool {
 	true
 }
 
-/// Accept one connection on its worker, then serve it through [`Connection`].
+/// Accept one connection on its worker, then serve it through [`Connection`](crate::Connection).
 async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Connection, serve: Serve) {
 	let remote = conn.remote_address();
 	// Like the tokio listener, a connection that never reaches its SETUP is no session.
@@ -659,10 +658,13 @@ async fn serve_connection(handle: moq_uring::Handle, conn: moq_uring::quic::Conn
 		// `isolate` logged the panic; only this handshake is lost.
 		None => return,
 	};
-	Connection::new(request, serve.cluster.clone(), serve.auth.clone())
-		.with_id(serve.cluster.next_connection_id())
-		.with_shutdown(serve.shutdown.clone())
-		.with_sessions(serve.sessions.clone())
+	crate::connection::Serving::new(request, serve.cluster.clone(), serve.auth.clone())
+		.map(|lifecycle| {
+			lifecycle
+				.with_id(serve.cluster.next_connection_id())
+				.with_shutdown(serve.shutdown.clone())
+				.with_sessions(serve.sessions.clone())
+		})
 		.run()
 		.await;
 }
@@ -770,11 +772,11 @@ pub(crate) struct Request {
 	/// The latest caps the lease paced, `None` until it paces any. The lease lives on the
 	/// shared runtime, so a task on this worker applies them to the connection.
 	caps: kio::Producer<Option<auth::Caps>>,
-	/// What [`ok`](crate::incoming::Sealed::ok) applies before answering SETUP.
+	/// What [`ok`](crate::incoming::Incoming::ok) applies before answering SETUP.
 	quic_limits: moq_quic::Limits,
 }
 
-impl crate::incoming::Sealed for Request {
+impl crate::incoming::Incoming for Request {
 	/// Spawned on the worker by [`ok`](Self::ok).
 	type Driver = ();
 
@@ -946,7 +948,7 @@ mod tests {
 	/// Unsupported listen settings fail before loading TLS or binding a socket.
 	#[test]
 	fn bind_refuses_preferred_addresses() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		type Set = fn(&mut moq_tokio::listen::Config);
 		let cases: [(&str, Set); 2] = [
 			("listen.preferred_v4", |listen| {
@@ -978,7 +980,7 @@ mod tests {
 	/// The workers refuse what the tokio listener refuses, before binding a socket.
 	#[test]
 	fn bind_refuses_an_invalid_listen() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		let mut server = moq_tokio::server::Config::default();
 		server.listen.bind = Some("127.0.0.1:0".parse().unwrap());
 		server.listen.tls.generate = vec!["localhost".into()];
@@ -1096,7 +1098,7 @@ mod tests {
 	/// the workers waiting to serve instead of hanging on their join.
 	#[tokio::test]
 	async fn a_group_stopped_before_serving_joins() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		if let Err(moq_uring::Error::Unsupported(reason)) = moq_uring::Worker::new(Default::default())
 			&& std::env::var_os("CI_STRICT").is_none()
 		{
@@ -1128,7 +1130,7 @@ mod tests {
 	/// An auth decision still pending at the drain deadline is abandoned by then.
 	#[tokio::test]
 	async fn pending_admission_is_abandoned_at_the_deadline() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		if let Err(moq_uring::Error::Unsupported(reason)) = moq_uring::Worker::new(Default::default())
 			&& std::env::var_os("CI_STRICT").is_none()
 		{
@@ -1137,7 +1139,7 @@ mod tests {
 		}
 
 		let dir = tempfile::tempdir().unwrap();
-		let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
 			.map(|mut params| {
 				params.serial_number = Some(1u64.into());
@@ -1150,7 +1152,7 @@ mod tests {
 		std::fs::write(&cert_path, cert.pem()).unwrap();
 		std::fs::write(
 			&key_path,
-			pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 		)
 		.unwrap();
 
@@ -1164,7 +1166,7 @@ mod tests {
 		config.runtime.io_uring = true;
 		config.drain_timeout = Some(window.into());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
-		let port = relay.addr().unwrap().port();
+		let port = relay.quic_addr().unwrap().port();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();
@@ -1195,7 +1197,7 @@ mod tests {
 	/// that never comes is abandoned at the handshake deadline.
 	#[tokio::test]
 	async fn pending_admission_is_abandoned_at_the_handshake_deadline() {
-		moq_tokio::crypto::install_default().unwrap();
+		moq_tokio::crypto::install_default();
 		if let Err(moq_uring::Error::Unsupported(reason)) = moq_uring::Worker::new(Default::default())
 			&& std::env::var_os("CI_STRICT").is_none()
 		{
@@ -1204,7 +1206,7 @@ mod tests {
 		}
 
 		let dir = tempfile::tempdir().unwrap();
-		let key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
 			.map(|mut params| {
 				params.serial_number = Some(1u64.into());
@@ -1217,7 +1219,7 @@ mod tests {
 		std::fs::write(&cert_path, cert.pem()).unwrap();
 		std::fs::write(
 			&key_path,
-			pem::encode(&pem::Pem::new("PRIVATE KEY", key.to_pkcs8().secret_pkcs8_der())),
+			pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
 		)
 		.unwrap();
 
@@ -1232,7 +1234,7 @@ mod tests {
 		config.runtime.io_uring = true;
 		config.drain_timeout = Some(std::time::Duration::from_millis(100).into());
 		let mut relay = crate::Relay::load(config).await.unwrap().with_signals(false);
-		let port = relay.addr().unwrap().port();
+		let port = relay.quic_addr().unwrap().port();
 		let mut admissions = relay.admissions().unwrap();
 		let trigger = relay.shutdown_trigger().clone();
 		let ready = relay.ready();

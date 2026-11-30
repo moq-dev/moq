@@ -17,7 +17,8 @@ Guidance:
 
 - Allow the congestion controller (or transport config) to choose `ECT(0)` vs `ECT(1)` marking per path, and update `detect_ecn` to validate against the codepoint actually sent on that path (falling back cleanly to `NotEct` if `ECT(1)` is bleached or corrupted).
 - Pass `ce_packets` and `acked_packets` (or `ect1`/`ce` deltas) in `congestion::Ce` so controllers can compute L4S marking fraction `alpha`.
-- Extend `moq-quic`'s `sim::Link` with an L4S DualQ / shallow-threshold CE marker and test BBRv3 and SCReAMv2 queuing latency under L4S vs classic bufferbloat.
+- On `ECT(1)` paths, a CE mark triggers an immediate ACK only when the CE state changes, relying on AccECN counts otherwise; the other immediate-ACK triggers (loss or reordering, `IMMEDIATE_ACK`, `max_ack_delay` expiry) stay as `quic-ack-packing-and-pto-duplication.md` keeps them: today every CE-marked packet forces an immediate ACK (`connection/mod.rs`), so an L4S queue's frequent marks would mean about one ACK per packet (found re-reviewing [moq-dev/moq#9707](https://github.com/moq-dev/moq/pull/9707)).
+- Extend `moq-quic`'s `sim::Link` with an L4S DualQ / shallow-threshold CE marker and test BBRv3 and SCReAMv2 queuing latency under L4S vs classic bufferbloat, asserting standalone-ACK counts.
 
 Public API: additive (optional ECN/L4S mode on `#[non_exhaustive]` config; `moq-congestion` `Ce` fields). Wire: none (standard RFC 9000 `ACK_ECN` + RFC 9330/9331 `ECT(1)`).
 

@@ -123,6 +123,7 @@ void datagram_tracks()
 	auto consumer = ok(source->datagrams("events"), "datagram consumer");
 	ok(consumer->set_priority(12), "priority update");
 	auto request = ok(datagrams->requested().get(), "datagram request");
+	CHECK(request != nullptr);
 	CHECK(ok(request->name(), "request name") == "events");
 	auto producer = ok(request->accept(std::nullopt), "accept datagrams");
 	CHECK(ok(producer->priority(), "aggregate priority") == 12);
@@ -171,6 +172,20 @@ void timestamp_roundtrip()
 	auto frame = ok(untimed_consumer->read_frame().get(), "read unscaled");
 	CHECK(frame && frame->timestamp.value == 3 && !frame->timestamp.scale);
 	ok(broadcast->close(), "close timestamp broadcast");
+}
+
+// A group finishes at its known end, and an end below its start is refused.
+void group_finish_at()
+{
+	auto broadcast = ok(moq::BroadcastProducer::init(), "finish_at broadcast");
+	auto track = ok(broadcast->publish_track("ends", std::nullopt), "publish ends track");
+	auto at = [](uint64_t key) {
+		return moq::Frame{bytes(""), moq::Timestamp{key, std::nullopt}};
+	};
+	ok(ok(track->create_group(at(10)), "create group 10")->finish_at(20), "finish group at 20");
+	CHECK(!ok(track->create_group(at(30)), "create group 30")->finish_at(25));
+	ok(track->finish(), "finish ends track");
+	ok(broadcast->close(), "close finish_at broadcast");
 }
 
 // A refresh reads back as published, and the first subscriber of a track with no group asks
@@ -309,8 +324,8 @@ void minted_identity()
 	auto connecting = client->connect("https://" + addr);
 	auto request = ok(accepting.get(), "lite-06 accept");
 	CHECK(request != nullptr);
-	auto served = ok(request->accept(nullptr, nullptr).get(), "lite-06 request accept");
 	auto session = ok(connecting.get(), "lite-06 connect");
+	auto served = ok(request->accept(nullptr, nullptr).get(), "lite-06 request accept");
 
 	auto consumer = session->consume();
 	auto announced = ok(consumer->announced({}), "announced");
@@ -347,6 +362,7 @@ void minted_identity()
 int main()
 {
 	timestamp_roundtrip();
+	group_finish_at();
 	track_refresh();
 	datagram_tracks();
 	subscription_defaults();
@@ -424,8 +440,8 @@ int main()
 	// The package names itself ahead of moq-ffi, so a server can tell bindings apart.
 	auto implementation = request->peer_implementation();
 	CHECK(implementation && implementation->rfind("moq-cpp/", 0) == 0);
-	auto served = ok(request->accept(nullptr, nullptr).get(), "request accept");
 	auto session = ok(connecting.get(), "connect");
+	auto served = ok(request->accept(nullptr, nullptr).get(), "request accept");
 
 	// Subscriber: resolve the announced broadcast and subscribe to its track.
 	auto announced = ok(session->consume()->follow("probe", nullptr), "follow");

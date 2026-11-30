@@ -71,8 +71,6 @@ export interface KeepAlive {
 interface Liveness {
 	config: KeepAlive;
 	stale: boolean;
-	/** When this keep-alive last sent a QX_PING. */
-	pinged: Instant;
 	/** Ends the keep-alive's timer, when the session ends or another keep-alive replaces it. */
 	stop: AbortController;
 }
@@ -771,7 +769,8 @@ export class Session implements WebTransport {
 	#sendResetAt = Instant.ZERO;
 	#sendCredit = true;
 	#nextPingSeq = 0;
-	// When the idle keep-alive last sent a QX_PING.
+	// When the last keep-alive QX_PING went out, whichever loop sent it: one timestamp, so the
+	// idle loop and a keep-alive never both ping for the same silence.
 	#lastPingAt = Instant.ZERO;
 	// Highest sequence seen in a received QX_PING request (draft-02 requires them
 	// to strictly increase), which the response always answers. Undefined until the
@@ -1263,7 +1262,7 @@ export class Session implements WebTransport {
 		}
 		const previous = this.#liveness;
 		previous?.stop.abort();
-		const liveness: Liveness = { config, stale: false, pinged: Instant.ZERO, stop: new AbortController() };
+		const liveness: Liveness = { config, stale: false, stop: new AbortController() };
 		this.#liveness = liveness;
 		if (previous?.stale) this.#notifyStale();
 		void this.#keepAliveLoop(liveness);
@@ -1303,10 +1302,10 @@ export class Session implements WebTransport {
 				liveness.stale = true;
 				this.#notifyStale();
 			}
-			let probe = heard.max(liveness.pinged).saturatingAdd(half);
+			let probe = heard.max(this.#lastPingAt).saturatingAdd(half);
 			if (at.ge(probe)) {
 				this.#ping();
-				liveness.pinged = at;
+				this.#lastPingAt = at;
 				probe = at.saturatingAdd(half);
 			}
 			let next = probe.min(heard.saturatingAdd(hard));
@@ -1379,8 +1378,9 @@ export class Session implements WebTransport {
 			let next = expiry;
 			// Keep-alive: probe the peer once it has been unheard for a third of the timeout,
 			// whatever we sent meanwhile, so even a one-way sender draws an answer before the
-			// deadline. Nothing to keep alive before the peer has spoken at all.
-			if (this.#paramsReceived) {
+			// deadline. Nothing to keep alive before the peer has spoken at all. A keepAlive()
+			// owns the probes instead: its `hard` is within this timeout, so they arrive in time.
+			if (this.#paramsReceived && !this.#liveness) {
 				let probe = this.#lastRecvAt.max(this.#lastPingAt).saturatingAdd(third);
 				if (at.ge(probe)) {
 					this.#ping();
@@ -1691,7 +1691,6 @@ export class Session implements WebTransport {
 	#maxStreamPayload(id: Stream.Id, offset: bigint): bigint {
 		const peerMax = Frame.maxStreamPayload(this.#version, this.#sendFrameBudget(), id, offset);
 		const compatibilityMax = BigInt(Frame.MAX_FRAME_PAYLOAD);
-		// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 		const max = peerMax < compatibilityMax ? peerMax : compatibilityMax;
 		// Unreachable with a conforming peer: max_record_size is validated against
 		// the draft-01 minimum on arrival. Guard anyway - a zero budget would make
@@ -1739,7 +1738,6 @@ export class Session implements WebTransport {
 			// apply the compatibility ceiling for released receivers.
 			const start = send.offset;
 			const payloadMax = this.#maxStreamPayload(id, start);
-			// biome-ignore lint/complexity/useMathMinMax: bigint operands; Math.min/max throw on bigint.
 			const chunkMax = payloadMax < remaining ? payloadMax : remaining;
 
 			const sendable = Number(await send.claim(chunkMax, this.#connCredit, signal));

@@ -35,16 +35,19 @@ pub(crate) fn capped(session: &Config) -> tungstenite::protocol::WebSocketConfig
 		.read_buffer_size(crate::transport::READ_BUFFER)
 }
 
-/// Keep-alive configuration for WebSocket transports.
+/// WebSocket Pings, and how long the peer may go without sending a frame.
 ///
 /// WebSocket has no built-in idle timeout: when the peer's host crashes
 /// or its network drops without sending a TCP FIN, the local socket
-/// stays "open" until OS-level TCP keep_alive eventually probes - typically
+/// stays "open" until OS-level TCP keepalive eventually probes - typically
 /// hours. Set this to send periodic Pings and close the session if no
 /// frame arrives within `timeout`.
+///
+/// Unlike a [`KeepAlive`](moq_net::transport::KeepAlive), which probes only a quiet
+/// peer and reports it stale first, this pings on a fixed cadence and only closes.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
-pub struct KeepAlive {
+pub struct Ping {
 	/// How often to send a Ping frame to the peer.
 	pub interval: Duration,
 
@@ -54,14 +57,14 @@ pub struct KeepAlive {
 	pub timeout: Duration,
 }
 
-impl KeepAlive {
-	/// Create a keep-alive config with the given interval and timeout.
+impl Ping {
+	/// Ping every `interval`, closing once `timeout` passes without a frame.
 	pub fn new(interval: Duration, timeout: Duration) -> Self {
 		Self { interval, timeout }
 	}
 }
 
-impl Default for KeepAlive {
+impl Default for Ping {
 	fn default() -> Self {
 		// Match the QUIC defaults used by moq-tokio: 5s ping, 30s deadline.
 		Self {
@@ -84,7 +87,7 @@ impl Default for KeepAlive {
 pub struct Upgraded<T> {
 	io: T,
 	alpn: String,
-	keep_alive: Option<KeepAlive>,
+	ping: Option<Ping>,
 	socket_stats: Option<crate::SharedSocketStats>,
 	session: Config,
 }
@@ -95,15 +98,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 		Self {
 			io,
 			alpn: alpn.to_string(),
-			keep_alive: None,
+			ping: None,
 			socket_stats: None,
 			session: Config::default(),
 		}
 	}
 
-	/// Drive a keep-alive Ping/timeout on the WebSocket.
-	pub fn with_keep_alive(mut self, keep_alive: KeepAlive) -> Self {
-		self.keep_alive = Some(keep_alive);
+	/// Ping the peer and close on its silence, as [`Ping`] describes.
+	pub fn with_ping(mut self, ping: Ping) -> Self {
+		self.ping = Some(ping);
 		self
 	}
 
@@ -157,8 +160,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 		if let Some(stats) = self.socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		let transport = match self.keep_alive {
-			Some(ka) => transport.with_keep_alive(ka)?,
+		let transport = match self.ping {
+			Some(ping) => transport.with_ping(ping)?,
 			None => transport,
 		};
 		Session::start(transport, side, config).await
@@ -179,7 +182,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Upgraded<T> {
 pub struct Client {
 	protocols: Vec<(String, Vec<Version>)>,
 	require_protocol: bool,
-	keep_alive: Option<KeepAlive>,
+	ping: Option<Ping>,
 	session: Config,
 	tls: Option<std::sync::Arc<rustls::ClientConfig>>,
 }
@@ -217,9 +220,9 @@ impl Client {
 	/// Send periodic Pings and close the session if the peer goes silent.
 	///
 	/// WebSocket has no built-in idle timeout, so without this a crashed peer
-	/// stays "connected" until OS-level TCP keep_alive eventually probes.
-	pub fn with_keep_alive(mut self, keep_alive: KeepAlive) -> Self {
-		self.keep_alive = Some(keep_alive);
+	/// stays "connected" until OS-level TCP keepalive eventually probes.
+	pub fn with_ping(mut self, ping: Ping) -> Self {
+		self.ping = Some(ping);
 		self
 	}
 
@@ -261,7 +264,7 @@ impl Client {
 		for (a, _) in &self.protocols {
 			validate_protocol(a)?;
 		}
-		let deadline = self.session.handshake_deadline();
+		let deadline = self.session.handshake_deadline()?;
 
 		let mut request = url.into_client_request().map_err(Error::websocket)?;
 
@@ -311,7 +314,11 @@ impl Client {
 			return Err(Error::InvalidProtocol(negotiated.unwrap_or("<none>").to_string()));
 		}
 
-		let config = self.session.clone().with_negotiated(version, protocol).until(deadline);
+		let config = self
+			.session
+			.clone()
+			.with_negotiated(version, protocol)
+			.until(deadline)?;
 		let tcp = match ws_stream.get_ref() {
 			MaybeTlsStream::Plain(tcp) => Some(tcp),
 			MaybeTlsStream::Rustls(tls) => Some(tls.get_ref().0),
@@ -322,8 +329,8 @@ impl Client {
 		if let Some(stats) = socket_stats {
 			transport = transport.with_socket_stats(stats);
 		}
-		let transport = match self.keep_alive {
-			Some(ka) => transport.with_keep_alive(ka)?,
+		let transport = match self.ping {
+			Some(ping) => transport.with_ping(ping)?,
 			None => transport,
 		};
 		Session::start(transport, Side::Client, config).await
@@ -338,7 +345,7 @@ fn platform_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, Error> {
 	if let Some(tls) = TLS.get() {
 		return Ok(tls.clone());
 	}
-	let provider = moq_crypto::provider::provider()?;
+	let provider = moq_crypto::provider::provider();
 	let config = rustls::ClientConfig::builder_with_provider(provider)
 		.with_safe_default_protocol_versions()
 		.map_err(std::io::Error::other)?
@@ -362,7 +369,7 @@ fn platform_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, Error> {
 pub struct Server {
 	protocols: Vec<(String, Vec<Version>)>,
 	require_protocol: bool,
-	keep_alive: Option<KeepAlive>,
+	ping: Option<Ping>,
 	session: Config,
 }
 
@@ -400,9 +407,9 @@ impl Server {
 	/// Send periodic Pings and close the session if the peer goes silent.
 	///
 	/// WebSocket has no built-in idle timeout, so without this a crashed peer
-	/// stays "connected" until OS-level TCP keep_alive eventually probes.
-	pub fn with_keep_alive(mut self, keep_alive: KeepAlive) -> Self {
-		self.keep_alive = Some(keep_alive);
+	/// stays "connected" until OS-level TCP keepalive eventually probes.
+	pub fn with_ping(mut self, ping: Ping) -> Self {
+		self.ping = Some(ping);
 		self
 	}
 
@@ -433,7 +440,7 @@ impl Server {
 		for (a, _) in &self.protocols {
 			validate_protocol(a)?;
 		}
-		let deadline = self.session.handshake_deadline();
+		let deadline = self.session.handshake_deadline()?;
 
 		// The version and protocol picked, or why the session config refuses them
 		type Negotiated = Result<(Version, Option<String>), Error>;
@@ -516,10 +523,14 @@ impl Server {
 			(Ok(_), None) => unreachable!("an upgrade completes only once the callback negotiated"),
 		};
 
-		let config = self.session.clone().with_negotiated(version, protocol).until(deadline);
+		let config = self
+			.session
+			.clone()
+			.with_negotiated(version, protocol)
+			.until(deadline)?;
 		let transport = WsTransport::new(ws, Address::Uri);
-		let transport = match self.keep_alive {
-			Some(ka) => transport.with_keep_alive(ka)?,
+		let transport = match self.ping {
+			Some(ping) => transport.with_ping(ping)?,
 			None => transport,
 		};
 		Session::start(transport, Side::Server, config).await
@@ -626,14 +637,12 @@ mod tests {
 		let tls = platform_tls().unwrap();
 		assert!(std::sync::Arc::ptr_eq(&tls, &platform_tls().unwrap()), "built again");
 
-		let signing_key = rind_rcgen::KeyPair::generate(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+		let signing_key = rind_rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
 		let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
 		params.serial_number = Some(1u64.into());
 		let cert = params.self_signed(&signing_key).unwrap();
-		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-			signing_key.to_pkcs8().secret_pkcs8_der().to_vec(),
-		));
-		let server = rustls::ServerConfig::builder_with_provider(moq_crypto::provider::provider().unwrap())
+		let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+		let server = rustls::ServerConfig::builder_with_provider(moq_crypto::provider::provider())
 			.with_safe_default_protocol_versions()
 			.unwrap()
 			.with_no_client_auth()

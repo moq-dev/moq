@@ -21,7 +21,7 @@
  * @module
  */
 
-export { type Diff, deepEqual, diff, merge } from "./diff.ts";
+export { deepEqual } from "./diff.ts";
 export { DuplicateKey, MissingSnapshot } from "./error.ts";
 /** Lossy latest-value JSON publishing. */
 export * as Snapshot from "./snapshot/index.ts";

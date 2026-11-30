@@ -74,16 +74,16 @@ And moqsrc (`finish-go-gst.out`, INFO only, no buffer or event line):
 ```
 
 Only moqsrc reads `tone`, so `id=3` and `id=4` are its renditions: it read the catalog and
-subscribed both, and the relay received the whole `0.avc3` tail on `id=4`. Unlike every
-passing row (python, cpp), where the relay's catalog copy finished before moqsrc's track
-subscriptions, here moqsrc read the catalog from an in-flight upstream copy (`id=2`) whose end
-arrived about 30 ms after its track subscriptions.
-
-Only moqsrc reads `tone`, so `id=3` and `id=4` are its renditions: it read the catalog and
-subscribed both, and the relay received the whole `0.avc3` tail on `id=4`. Unlike the passing
-python and cpp rows of the same run, where the relay's catalog copy finished before moqsrc's track
-subscriptions, here moqsrc read the catalog from an in-flight upstream copy (`id=2`) whose end
-arrived about 30 ms after its track subscriptions.
+subscribed both. Unlike the passing python and cpp rows of the same run, where the relay's
+catalog copy finished before moqsrc's track subscriptions, here moqsrc may have read the catalog
+from an in-flight upstream copy (`id=2`). Neither the tail's delivery nor the catalog end's timing
+is settled by these lines: `finished track released` (`rs/moq-net/src/lite/subscriber.rs`) fires
+once an upstream copy that ended has no reader or fill left, and names no subscription or frame
+count, so it does not show that all ten frames reached the relay, nor when moqsrc saw the end.
+moqsrc also drops a `Read::Gap` silently (`rs/moq-gst/src/source/imp.rs`), so its log cannot show
+a lost group. Before the next failure, log on the relay-to-gst subscription the catalog end and
+each video group's outcome, and have moqsrc log each gap it reads (found re-reviewing
+[moq-dev/moq#9757](https://github.com/moq-dev/moq/pull/9757)).
 
 ### What did not reproduce it (2026-11-27)
 

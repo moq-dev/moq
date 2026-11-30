@@ -53,9 +53,9 @@ export class Screen {
 	readonly in: Readonlys<ScreenInput>;
 
 	/** The video constraints the next picker uses. Browsers require video, so false makes the picker fail. */
-	video: Signal<Video.Constraints | boolean | undefined>;
+	readonly video: Signal<Video.Constraints | boolean | undefined>;
 	/** The audio constraints the next picker uses, or false to capture video only. */
-	audio: Signal<Audio.Constraints | boolean | undefined>;
+	readonly audio: Signal<Audio.Constraints | boolean | undefined>;
 
 	readonly #state = new Signal<ScreenState>(OFF);
 

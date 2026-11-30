@@ -13,11 +13,11 @@
 //! (Media Foundation, MediaCodec) correlates through the codec's own sample clock.
 //!
 //! [`open`] picks the best backend for a [`Codec`](super::Codec) +
-//! [`Kind`](super::Kind): only candidates that support the requested codec are
+//! [`Backend`](super::Backend): only candidates that support the requested codec are
 //! considered, hardware (platform-gated) before the OpenH264 software fallback
 //! when this build enables it.
 
-use super::encoder::{Applied, Codec, Config, Kind};
+use super::encoder::{Applied, Backend as Choice, Codec, Config};
 use crate::device::Drives;
 use crate::encode::Encoded;
 use crate::{Error, Frame};
@@ -197,7 +197,7 @@ fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
 ///
 /// Platform-complete on purpose, where the candidate lists this module selects
 /// from are gated to what this build compiled. A caller offering
-/// [`Kind::Named`](super::Kind) as a choice needs the whole vocabulary, because
+/// [`Backend::Named`](super::Backend) as a choice needs the whole vocabulary, because
 /// a name it does not offer is a name nobody can ask for, and whether a given
 /// machine has that backend is answered by trying it rather than by the list.
 ///
@@ -396,7 +396,7 @@ impl<'a> Attempt<'a> {
 /// Open the best encoder for `config.codec` + `config.kind`, trying candidates
 /// in priority order and falling back until one succeeds.
 pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
-	select(attempts(config.codec, &config.kind), config)
+	select(attempts(config.codec, &config.backend), config)
 }
 
 /// Whether whichever backend [`open`] picks for `codec` + `kind` honors a cut, answered
@@ -405,7 +405,7 @@ pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 	not(feature = "capture"),
 	allow(dead_code, reason = "only the `capture` feature uses it")
 )]
-pub(crate) fn always_cuts(codec: Codec, kind: &Kind) -> bool {
+pub(crate) fn always_cuts(codec: Codec, kind: &Choice) -> bool {
 	let attempts = attempts(codec, kind);
 	!attempts.is_empty() && attempts.iter().all(|attempt| attempt.candidate.cuts)
 }
@@ -413,7 +413,7 @@ pub(crate) fn always_cuts(codec: Codec, kind: &Kind) -> bool {
 /// The encoders [`open`] tries for `codec` + `kind`, in order: each name, and
 /// whether it is hardware.
 #[cfg_attr(not(feature = "render"), allow(dead_code, reason = "only the render export asks"))]
-pub(crate) fn candidates(codec: Codec, kind: &Kind) -> Vec<(&'static str, bool)> {
+pub(crate) fn candidates(codec: Codec, kind: &Choice) -> Vec<(&'static str, bool)> {
 	attempts(codec, kind)
 		.iter()
 		.map(|attempt| (attempt.candidate.name, attempt.hardware))
@@ -421,16 +421,16 @@ pub(crate) fn candidates(codec: Codec, kind: &Kind) -> Vec<(&'static str, bool)>
 }
 
 /// The candidates [`open`] tries for `codec` + `kind`, in order.
-fn attempts(codec: Codec, kind: &Kind) -> Vec<Attempt<'static>> {
+fn attempts(codec: Codec, kind: &Choice) -> Vec<Attempt<'static>> {
 	let supports = move |c: &Candidate| c.codecs.contains(&codec);
 	let hardware = HARDWARE.iter().filter(|c| supports(c)).map(Attempt::hardware);
 	let software = SOFTWARE.iter().filter(|c| supports(c)).map(Attempt::software);
 
 	match kind {
-		Kind::Auto => hardware.chain(software).collect(),
-		Kind::Hardware => hardware.collect(),
-		Kind::Software => software.collect(),
-		Kind::Named(name) => HARDWARE
+		Choice::Auto => hardware.chain(software).collect(),
+		Choice::Hardware => hardware.collect(),
+		Choice::Software => software.collect(),
+		Choice::Named(name) => HARDWARE
 			.iter()
 			.map(Attempt::hardware)
 			.chain(SOFTWARE.iter().chain(NAMED_ONLY.iter()).map(Attempt::software))
@@ -459,13 +459,21 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 		if let Some(device) = config.input
 			&& (!attempt.hardware || !attempt.candidate.vulkan)
 		{
-			tried.push(format!("{name}: cannot import external Vulkan {device}"));
+			let reason = format!("{name}: cannot import external Vulkan {device}");
+			if attempt.hardware {
+				refused.push(reason.clone());
+			}
+			tried.push(reason);
 			continue;
 		}
 		match config.device.takes(attempt.candidate.drives) {
 			Ok(true) => {}
 			Ok(false) => {
-				tried.push(format!("{name}: does not open {}", config.device));
+				let reason = format!("{name}: does not open {}", config.device);
+				if attempt.hardware {
+					refused.push(reason.clone());
+				}
+				tried.push(reason);
 				continue;
 			}
 			// Telling whether this backend drives the named node failed, which
@@ -482,20 +490,17 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 		match (attempt.candidate.open)(config) {
 			Ok(backend) => {
 				// `Auto` returning a software encoder is otherwise invisible except for
-				// its CPU cost. Include runtime failures when hardware candidates existed.
-				if !attempt.hardware && matches!(&config.kind, Kind::Auto) {
-					if refused.is_empty() {
-						tracing::warn!(
-							encoder = name,
-							"no hardware encoder available, falling back to software"
-						);
-					} else {
-						tracing::warn!(
-							encoder = name,
-							refused = %refused.join(", "),
-							"no hardware encoder available, falling back to software"
-						);
-					}
+				// its CPU cost, so name each hardware candidate it fell past and why.
+				if !attempt.hardware && matches!(&config.backend, Choice::Auto) {
+					let refused = match refused.is_empty() {
+						true => "none in this build".to_owned(),
+						false => refused.join(", "),
+					};
+					tracing::warn!(
+						encoder = name,
+						%refused,
+						"no hardware encoder available, falling back to software"
+					);
 				}
 				return Ok(backend);
 			}
@@ -522,17 +527,17 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 		)));
 	}
 	if tried.is_empty() {
-		return Err(missing(config.codec, &config.kind));
+		return Err(missing(config.codec, &config.backend));
 	}
 
 	Err(Error::NoEncoder(tried.join(", ")))
 }
 
 /// Why no encoder this build has answers `codec` + `kind`, naming those it has.
-pub(crate) fn missing(codec: Codec, kind: &Kind) -> Error {
+pub(crate) fn missing(codec: Codec, kind: &Choice) -> Error {
 	let available = available_names(codec).join(", ");
 	match kind {
-		Kind::Named(name) => Error::UnknownEncoder {
+		Choice::Named(name) => Error::UnknownEncoder {
 			name: name.clone(),
 			codec,
 			available,
@@ -643,7 +648,7 @@ pub(crate) mod test_util {
 			let timestamp =
 				moq_net::Timestamp::from_micros(index as u64 * 1_000_000 / fps as u64).expect("frame timestamp");
 			let bytes: usize = encoder
-				.encode_all(&crate::Frame::new(surface, timestamp))
+				.encode_all(&crate::Frame::new(timestamp, surface))
 				.expect("encode a frame")
 				.iter()
 				.map(|unit| unit.payload.len())
@@ -807,7 +812,7 @@ mod tests {
 	/// candidate's promise holds for the encoder it opens.
 	#[test]
 	fn always_cuts_needs_every_candidate_to_promise() {
-		let named = |name: &str| Kind::Named(name.to_owned());
+		let named = |name: &str| Choice::Named(name.to_owned());
 		assert!(always_cuts(Codec::H264, &named(probe::NAME)));
 		assert!(!always_cuts(Codec::H264, &named(probe::NO_CUT)));
 		assert!(!always_cuts(Codec::H264, &named("v4l2")), "V4L2 learns it at open");
@@ -906,19 +911,44 @@ mod tests {
 		);
 	}
 
+	/// Hardware passed over for driving another device than the named one is
+	/// hardware the software pick fell past, so the warning names it too.
+	#[tracing_test::traced_test]
+	#[test]
+	fn falling_past_hardware_for_another_device_warns() {
+		const RENDER: Candidate = Candidate {
+			name: "render",
+			open: |_| panic!("opened a render backend for a codec node"),
+			drives: Drives::Render,
+			..WORKING
+		};
+
+		let mut config = config();
+		config.device = crate::Device::Video("/dev/video11".into());
+		select(vec![Attempt::hardware(&RENDER), Attempt::software(&WORKING)], &config).unwrap();
+		logs_assert(
+			|lines: &[&str]| match lines.iter().find(|line| line.contains("falling back to software")) {
+				Some(warning) if warning.contains("render: does not open codec node /dev/video11") => Ok(()),
+				Some(warning) => Err(format!("warning does not name the passed-over hardware: {warning}")),
+				None => Err("no fallback warning".to_owned()),
+			},
+		);
+	}
+
 	#[tracing_test::traced_test]
 	#[test]
 	fn auto_without_hardware_warns() {
 		let backend = select(vec![Attempt::software(&WORKING)], &config()).unwrap();
 		assert_eq!(backend.name(), "stub");
 		assert!(logs_contain("falling back to software"));
+		assert!(logs_contain("none in this build"));
 	}
 
 	#[tracing_test::traced_test]
 	#[test]
 	fn asking_for_software_is_not_a_fallback() {
 		let mut config = config();
-		config.kind = Kind::Software;
+		config.backend = Choice::Software;
 		select(vec![Attempt::software(&WORKING)], &config).unwrap();
 		assert!(!logs_contain("falling back to software"));
 	}
@@ -928,7 +958,7 @@ mod tests {
 	#[test]
 	fn an_unknown_name_names_itself_and_the_alternatives() {
 		let mut config = config();
-		config.kind = Kind::Named("vappi".to_owned());
+		config.backend = Choice::Named("vappi".to_owned());
 
 		match open(&config) {
 			Err(Error::UnknownEncoder { name, codec, available }) => {
@@ -948,10 +978,10 @@ mod tests {
 	#[test]
 	fn disabled_software_backend_is_not_selected() {
 		let mut config = config();
-		config.kind = Kind::Software;
+		config.backend = Choice::Software;
 		assert!(matches!(open(&config), Err(Error::NoEncoder(_))));
 
-		config.kind = Kind::Named("openh264".to_owned());
+		config.backend = Choice::Named("openh264".to_owned());
 		assert!(matches!(open(&config), Err(Error::UnknownEncoder { .. })));
 	}
 
@@ -960,7 +990,7 @@ mod tests {
 	#[test]
 	fn every_candidate_refusing_reports_why() {
 		let mut config = config();
-		config.kind = Kind::Named("driverless".to_owned());
+		config.backend = Choice::Named("driverless".to_owned());
 
 		match select(vec![Attempt::hardware(&REFUSING)], &config) {
 			Err(Error::NoEncoder(tried)) => {

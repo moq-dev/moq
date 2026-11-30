@@ -160,9 +160,9 @@ function routeLost(copy: Copy): boolean {
 	return copyFailed(copy) || (aborted !== undefined && closing(aborted));
 }
 
-// Every `track.Info` field but `unchecked`, so one added later fails to compile until it is
-// listed here. `unchecked` says how a copy arrived, not what it holds, so copies over different
-// lite versions still match. `ietf` is compared, like Rust's moq-transport `properties`.
+// Every `track.Info` field but `unchecked` and `liveOnly`, so one added later fails to compile until
+// it is listed here. Those say how a copy arrived, not what it holds, so copies over different lite
+// versions still match. `ietf` is compared, like Rust's moq-transport `properties`.
 const INFO_FIELDS = Object.keys({
 	compression: true,
 	timescale: true,
@@ -170,7 +170,7 @@ const INFO_FIELDS = Object.keys({
 	priority: true,
 	refresh: true,
 	ietf: true,
-} satisfies Record<Exclude<keyof track.Info, "unchecked">, true>) as (keyof track.Info)[];
+} satisfies Record<Exclude<keyof track.Info, "unchecked" | "liveOnly">, true>) as (keyof track.Info)[];
 
 /** Two copies claiming the same content must agree on all of it, like Rust's `Info` equality. */
 function compatible(a: track.Info, b: track.Info): boolean {
@@ -596,11 +596,6 @@ class Reader implements ResumeSource {
 	#delivered = new Delivered();
 	/** Runs the serving copy gave up and the reader has yet to report; see {@link #tryDrop}. */
 	#drops: DropRun[] = [];
-	/**
-	 * The lowest key a copy reports drops from; see `WireRecord.setDropFloor`. Handed to the serving
-	 * copy as it is read, so a copy that serves later takes it.
-	 */
-	#dropFloor = 0n;
 	/** A copy that declared the track's end ran out cleanly at it, even if since let go. */
 	#settled = false;
 	/** Whether groups were ever asked for; until then the reader keeps no replaced copy. */
@@ -1808,7 +1803,6 @@ class Reader implements ResumeSource {
 				for (const gap of runGaps(held, run.start, run.end))
 					this.#drops = removeRun(this.#drops, gap.start, gap.end);
 			}
-			hooks.setDropFloor(serving.sub, this.#dropFloor);
 			for (let dropped = hooks.tryDrop(serving.sub); dropped; dropped = hooks.tryDrop(serving.sub)) {
 				this.#queueDrop(serving, dropped);
 			}
@@ -1856,7 +1850,6 @@ class Reader implements ResumeSource {
 	#take(copy: Copy, ordered: boolean, dispositions: boolean, admit?: bigint): Recv {
 		const newest = this.#newest === undefined ? undefined : this.#newest + 1n;
 		const serving = dispositions ? this.#serving() : undefined;
-		if (copy === serving) hooks.setDropFloor(copy.sub, this.#dropFloor);
 		const recv = take(copy, ordered, newest, copy === serving && "budget", admit);
 		if (recv.kind === "drop" && serving) this.#queueDrop(serving, recv);
 		return recv;
@@ -2422,20 +2415,6 @@ class Reader implements ResumeSource {
 
 	untell(start: bigint, end: bigint): void {
 		for (const copy of this.#copies) hooks.untell(copy.sub, start, end);
-	}
-
-	// A run the serving copy queued below a rising floor was never reported, so every copy forgets
-	// it too, and reports it again should the floor fall.
-	setDropFloor(key: bigint): void {
-		if (key > this.#dropFloor) {
-			for (const run of this.#drops) {
-				const start = max(run.start, this.#dropFloor);
-				const end = min(run.end, key);
-				if (start < end) this.untell(start, end);
-			}
-			this.#drops = removeRun(this.#drops, this.#dropFloor, key);
-		}
-		this.#dropFloor = key;
 	}
 
 	// Judged on the newest copy, but never past a group a replaced copy still feeding the reader,

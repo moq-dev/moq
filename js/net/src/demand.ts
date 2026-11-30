@@ -163,7 +163,7 @@ export class Prefs implements Getter<Subscription | undefined> {
 	/** Bumped on every change, so a reader wakes without reading the ranges. */
 	readonly revision = new Signal(0);
 	/** Told each change, so the aggregates this subscriber joins move by what changed. */
-	watch?: (change: Change) => void;
+	onChange?: (change: Change) => void;
 	/**
 	 * Whether the ranges last changed by a retune alone, each kept under its key with another policy
 	 * or live join max, rather than replaced or restated.
@@ -207,6 +207,10 @@ export class Prefs implements Getter<Subscription | undefined> {
 
 	subscribe(fn: (value: Subscription | undefined) => void): Dispose {
 		return this.revision.subscribe(() => fn(this.peek()));
+	}
+
+	watch(fn: (value: Subscription | undefined) => void): Dispose {
+		return this.revision.watch(() => fn(this.peek()));
 	}
 
 	/** Whether any preferences were given yet, without reading the ranges. */
@@ -302,7 +306,7 @@ export class Prefs implements Getter<Subscription | undefined> {
 		const retuned = !same && placed && kept ? this.#retune(next.ranges ?? []) : undefined;
 		if (!same) this.retuned = retuned !== undefined;
 		this.#replace(next, retuned !== undefined);
-		this.watch?.({ before, after: true, gone, came });
+		this.onChange?.({ before, after: true, gone, came });
 		this.touch();
 		return same ? false : (retuned ?? "replaced");
 	}
@@ -366,7 +370,7 @@ export class Prefs implements Getter<Subscription | undefined> {
 		if (!moved && this.#given) return false;
 		this.#given = true;
 		this.#value = undefined;
-		this.watch?.({ before, after: true, gone, came });
+		this.onChange?.({ before, after: true, gone, came });
 		this.touch();
 		return moved;
 	}
@@ -620,5 +624,9 @@ export class Subscriptions implements Getter<Subscription | undefined> {
 
 	subscribe(fn: (value: Subscription | undefined) => void): Dispose {
 		return this.#revision.subscribe(() => fn(this.peek()));
+	}
+
+	watch(fn: (value: Subscription | undefined) => void): Dispose {
+		return this.#revision.watch(() => fn(this.peek()));
 	}
 }

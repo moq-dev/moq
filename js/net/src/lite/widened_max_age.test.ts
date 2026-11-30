@@ -5,8 +5,7 @@ import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
-import { hooks } from "../internal.ts";
-import { createMockTransportPair } from "../mock.ts";
+import { createMockTransportPair, manual } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { withMax } from "../subscription.test-util.ts";
@@ -35,16 +34,19 @@ for (const [version, alpn] of [
 	[Version.DRAFT_07, ALPN_07_WIP],
 ] as const) {
 	test(`a widened reader gets what was skipped on ${alpn}`, async () => {
+		// Staleness also reads the wall clock, so a loaded host stalling past a budget between steps
+		// would expire groups the media clock keeps; a frozen one leaves only the media to judge.
+		using _clock = manual();
 		const pair = createMockTransportPair(alpn);
 		const origin = new OriginProducer();
 		const publication = origin.route(Path.from("room"));
 		const broadcast = publication.broadcast;
-		const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-		// One group per second, so a budget picks how far back a reader reaches.
+		const producer = defined(broadcast.createTrack("video", { timescale: Timescale.SECOND, maxAge: null }));
+		// One group per second, keyed by its frame 0, so a budget picks how far back a reader reaches.
 		for (let key = 0; key < 10; key++) {
-			const group = hooks.appendNext(producer);
-			group.writeFrame({ payload: new Uint8Array([key]), timestamp: Timestamp.fromMillis(key * 1000) });
-			group.finish();
+			producer
+				.appendGroup({ payload: new Uint8Array([key]), timestamp: new Timestamp(key, Timescale.SECOND) })
+				.finish();
 		}
 
 		const [client, server] = await Promise.all([
@@ -81,17 +83,21 @@ for (const [version, alpn] of [
 ] as const) {
 	const recovers = version === Version.DRAFT_07;
 	test(`a widened maxDelay ${recovers ? "recovers" : "keeps dropped"} the groups reported stale on ${alpn}`, async () => {
+		// Staleness also reads the wall clock, so a loaded host stalling past a budget between steps
+		// would expire groups the media clock keeps; a frozen one leaves only the media to judge.
+		using _clock = manual();
 		const pair = createMockTransportPair(alpn);
 		const origin = new OriginProducer();
 		const publication = origin.route(Path.from("room"));
 		const broadcast = publication.broadcast;
 		const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-		const write = (key: number, millis: number) => {
-			const group = producer.createGroup(BigInt(key));
-			group.writeFrame({ payload: new Uint8Array([key]), timestamp: Timestamp.fromMillis(millis) });
-			group.finish();
+		// A group keyed by the millisecond it starts at.
+		const write = (millis: number) => {
+			producer
+				.createGroup({ payload: new Uint8Array([millis / 1000]), timestamp: Timestamp.fromMillis(millis) })
+				.finish();
 		};
-		write(0, 0);
+		write(0);
 
 		const [client, server] = await Promise.all([
 			connect({ url, transport: pair.client }),
@@ -102,21 +108,14 @@ for (const [version, alpn] of [
 		expect(await received(reader, 1)).toEqual([0n]);
 		// Groups 1 and 2 reach 2s and 3s, at least 1.5s behind the 6s edge, so they are reported
 		// stale after SUBSCRIBE_START.
-		for (const [key, millis] of [
-			[1, 1000],
-			[2, 2000],
-			[3, 3000],
-			[4, 6000],
-		]) {
-			write(key, millis);
-		}
-		expect(await received(reader, 2)).toEqual([3n, 4n]);
+		for (const millis of [1000, 2000, 3000, 6000]) write(millis);
+		expect(await received(reader, 2)).toEqual([3000n, 6000n]);
 
 		// A lite-07 stale drop holds only for a budget no wider than the one it was judged under, so the
 		// widened reader asks for the groups with a request of its own; earlier versions' drops are
 		// final for every reader.
 		reader.update(withMax({ delay: { max: Duration.millis(10_000) } }));
-		if (recovers) expect(await received(reader, 2)).toEqual([1n, 2n]);
+		if (recovers) expect(await received(reader, 2)).toEqual([1000n, 2000n]);
 		producer.finish();
 		producer.close();
 		expect(await reader.recvGroup()).toBeUndefined();
@@ -131,17 +130,19 @@ for (const [version, alpn] of [
 }
 
 test("a widening recovers the stale groups for a bounded lite-07 reader", async () => {
+	using _clock = manual();
 	const pair = createMockTransportPair(ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const publication = origin.route(Path.from("room"));
 	const broadcast = publication.broadcast;
 	const producer = defined(broadcast.createTrack("video", { timescale: Timescale.MILLI, maxAge: null }));
-	const write = (key: number, millis: number) => {
-		const group = producer.createGroup(BigInt(key));
-		group.writeFrame({ payload: new Uint8Array([key]), timestamp: Timestamp.fromMillis(millis) });
-		group.finish();
+	// A group keyed by the millisecond it starts at.
+	const write = (millis: number) => {
+		producer
+			.createGroup({ payload: new Uint8Array([millis / 1000]), timestamp: Timestamp.fromMillis(millis) })
+			.finish();
 	};
-	write(0, 0);
+	write(0);
 
 	const [client, server] = await Promise.all([
 		connect({ url, transport: pair.client }),
@@ -150,23 +151,16 @@ test("a widening recovers the stale groups for a bounded lite-07 reader", async 
 	const remote = wireOf(client).consume(Path.from("room"));
 	// A live join reaching back to the oldest group, through group 4: a time start would be history,
 	// which never goes stale.
-	const ranges = [{ end: 4n }];
+	const ranges = [{ end: 6000n }];
 	const reader = remote.track("video").subscribe(withMax({ delay: { max: Duration.millis(1500) }, ranges }));
 	expect(await received(reader, 1)).toEqual([0n]);
 	// Groups 1 and 2 are reported stale after SUBSCRIBE_START.
-	for (const [key, millis] of [
-		[1, 1000],
-		[2, 2000],
-		[3, 3000],
-		[4, 6000],
-	]) {
-		write(key, millis);
-	}
-	expect(await received(reader, 2)).toEqual([3n, 4n]);
+	for (const millis of [1000, 2000, 3000, 6000]) write(millis);
+	expect(await received(reader, 2)).toEqual([3000n, 6000n]);
 
 	// The widened reader asks for them with a request of its own.
 	reader.update(withMax({ delay: { max: Duration.millis(10_000) }, ranges }));
-	expect(await received(reader, 2)).toEqual([1n, 2n]);
+	expect(await received(reader, 2)).toEqual([1000n, 2000n]);
 	producer.finish();
 
 	reader.close();

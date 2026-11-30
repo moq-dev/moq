@@ -12,7 +12,7 @@ description: Futures and streams for Flutter via the moq package
 The [`moq`](https://pub.dev/packages/moq) package on pub.dev wraps the
 generated [`moq_ffi`](https://pub.dev/packages/moq_ffi) bindings in Dart
 futures and streams. A Native Assets hook supplies the Rust core for Android
-(API 24+), iOS (16+), Linux, macOS, and Windows. Flutter web is not supported,
+(API 26+), iOS (16+), Linux, macOS, and Windows. Flutter web is not supported,
 since it can't load a native library. The iOS library ships but has not yet
 been run in an iOS app, so treat iOS as untested.
 
@@ -47,6 +47,11 @@ carry container media time as they land.
 `package:moq/video.dart` and `package:moq/audio.dart` encode raw pixels and PCM inside the
 binding: `video.Producer` / `audio.Producer` take a `CatalogProducer`, and
 `video.Consumer.subscribe` / `audio.Consumer.subscribe` decode a catalog rendition.
+A video producer or encoder is created with `await Producer.open(...)` / `await Encoder.open(...)`
+and its calls return futures; await each before the next, since a call made while another runs throws
+`BusyMoqException`. The codec types live only in these two libraries, not in `package:moq/moq.dart`,
+which exports the wrapper and the generated types its API names; depend on `moq_ffi` for the rest
+of the raw bindings.
 
 ```bash
 dart pub add moq        # or: flutter pub add moq
@@ -61,7 +66,7 @@ final moq = await Moq.connect('https://relay.example.com');
 // Subscribe. The stream is live, so listen to it rather than awaiting its end.
 moq
     .announced(
-      options: const AnnounceOptions(prefix: 'live/', filter: '*/camera'),
+      options: const AnnounceOptions(prefix: 'live'),
     )
     .updates()
     .listen((event) {
@@ -70,8 +75,6 @@ moq
   switch (event) {
     case AnnounceEventPresent(:final announce):
       print(announce.prefix);
-      // Captures are a list of wildcard matches, empty without wildcards.
-      print(announce.captures);
     case AnnounceEventAbsent():
   }
 });
@@ -88,7 +91,7 @@ import 'package:moq/video.dart' as video;
 
 // Hidden until announced, so the catalog is filled before anyone finds it.
 final camera = moq.route('live/camera', options: RouteOptions(hidden: true));
-final encoder = video.Producer(
+final encoder = await video.Producer.open(
   catalog: media.CatalogProducer(broadcast: camera.broadcast()),
   options: video.ProducerOptions(
     input: video.EncoderInput(
@@ -99,14 +102,16 @@ final encoder = video.Producer(
     ),
     output: video.EncoderOutput(
       codec: video.Codec.h264(),
-      kind: video.AutoEncoder(),
+      backend: video.AutoEncoder(),
     ),
     track: 'camera',
   ),
 );
-encoder.write(frame: video.Frame(timestamp: pts, data: rgba));
+// Await each write before the next: one made while another runs throws BusyMoqException,
+// so a camera that outruns the encoder drops frames rather than queueing them.
+await encoder.write(frame: video.Frame(timestamp: pts, data: rgba));
 camera.announce();
-encoder.finish();
+await encoder.finish();
 ```
 
 ```dart
@@ -136,8 +141,8 @@ final route = moq.route('live/camera'); // visible at once, under a fresh identi
 print(route.identity());
 final mine = route.broadcast();
 final track = mine.publishTrack(name: 'video', info: null);
-final group = track.appendGroup(start: Timestamp.unscaled(0));
-group.writeFrame(frame: Frame(payload: bytes, timestamp: Timestamp.unscaled(group.start())));
+// A group starts with its first frame, at that frame's timestamp.
+final group = track.appendGroup(frame: Frame(payload: bytes, timestamp: Timestamp.unscaled(0)));
 group.finish();
 track.finish();
 mine.close(); // ends the route too
@@ -159,13 +164,14 @@ shows which module holds each.
 - **Timeline breaks.** On a seek or pause, call `discontinuity()`, then keep timestamps moving forward and resume video on a keyframe.
 - **Media reads.** `media.TrackConsumer`, `audio.Consumer`, and `video.Consumer` return a `Read` in order: a `ReadFrame`, a `ReadGap` where media was lost, or a `ReadEnd` where the publisher stopped its encoder. A gap breaks continuity. An encoder end is not stream EOF: following frames before its endpoint are the old encoder's drain; the first at or past it starts fresh. A decoder reads everything the track still holds unless a live player sets `start: media.DecodeStart.latest` in its decoder output, which joins at the newest group and skips the cached backlog.
 - **Decoded frames hold decoder buffers.** `dispose()` each frame from a `video.Consumer` promptly rather than waiting for the garbage collector, or the decoder stalls. `resize` is best effort, so read each frame's `width()` and `height()`.
-- **Closing.** `await moq.close()` drains for up to one second and reports its result. `session.shutdown()` requests the drain synchronously; `await session.closed()` waits for its result. `session.cancel(code: 0)` closes at once. Finish or abort live tracks first. Awaiting cancellation of an announcement, grant, or request subscription releases its pending native read. Announcements and grants also release their consumer; server listeners leave their shared server usable. moq-lite-05 and newer wait for the peer to receive finished tails; older Lite versions and IETF wait only for transport ACKs.
-- **Ending cleanly.** When the input ends, finish every track, then call `finish()` on its `CatalogProducer` to finish the catalog, which ends the content. The broadcast stays announced and keeps serving the finished tracks, so a subscriber still catching up can drain them, until `broadcast.close()` or disposing its `MoqRoute` takes it offline. How long to keep it up is yours to decide. A track still open at the close ends with `Unroutable` (`Internal` over moq-transport, which has no such code), and one released without a finish ends cleanly while nobody reads it; a reader still reading is served by the next request for the track while a request handler is live. That handler must accept it with the info the track was published with: another info ends the track with `MalformedTrack`. Serve an encoder's track with `Producer.requested()` from `package:moq/video.dart` or `package:moq/audio.dart`, given the request and the options the track was published with: `MalformedTrack` catches only a changed track info, not changed codec settings, which its readers decode with. With no handler, or once the producer serving that request is released too before another reader joins, the reader reads `Dropped`, seen as `Internal`. A media container producer, and a JSON stream or window that published a record, are the exceptions: finish them, since releasing one unfinished ends its tracks with `Dropped`. Readers follow a publisher's runs by announcement, not by that error: see [identity and recovery](/concept/identity).
+- **Closing.** `await moq.close()` drains for up to one second, reports its result, and releases `moq.session` and its client; calling it again returns the same future. `session.shutdown()` requests the drain synchronously; `await session.closed()` waits for its result. `session.cancel(code: 0)` closes at once. Finish or abort live tracks first. Awaiting cancellation of an announcement, grant, or request subscription releases its pending native read. Announcements and grants also release their consumer; server listeners leave their shared server usable. moq-lite-05 and newer wait for the peer to receive finished tails; older Lite versions and IETF wait only for transport ACKs.
+- **Ending cleanly.** When the input ends, finish every track, then call `finish()` on its `CatalogProducer` to finish the catalog, which ends the content. The broadcast stays announced and keeps serving the finished tracks, so a subscriber still catching up can drain them, until `broadcast.close()` or disposing its `MoqRoute` takes it offline. How long to keep it up is yours to decide. A track still open at the close ends with `Unroutable` (`Internal` over moq-transport, which has no such code), and one released without a finish ends cleanly while nobody reads it; a reader still reading is served by the next request for the track while a request handler is live. That handler must accept it with the info the track was published with: another info ends the track with `MalformedTrack`. Serve an encoder's track with `Producer.requested()` from `package:moq/video.dart` or `package:moq/audio.dart`, given the request and the options the track was published with: `MalformedTrack` catches only a changed track info, not changed codec settings, which its readers decode with. With no handler, or once the producer serving that request is released too before another reader joins, the reader reads `Dropped` (`DroppedMoqException`) in process, or `Internal` across the wire. A media container producer is the exception: finish it, since releasing it unfinished ends its tracks with `Dropped`. A JSON stream or window that published a record also ends cleanly when released while nobody reads it, but a reader still reading reads `Dropped` instead of being served by the next request, since a next producer would start its records over. Readers follow a publisher's runs by announcement, not by that error: see [identity and recovery](/concept/identity).
 - **Stats.** `session.stats()` reports `rtt`, `estimatedSendRateBps`, and the byte and packet counters (`bytesSent`, `bytesReceived`, `bytesLost`, `packetsSent`, `packetsReceived`, `packetsLost`), and `datagramsUnrouted`, the datagrams received for a subscription with no datagram track, reported only on moq-lite 05 and later, which carry datagrams. A field is `null` when the transport does not report it, which is not the same as zero. `version` names the negotiated protocol. Connect returns a connecting session; read its coherent `state()` snapshot and wait with that snapshot's revision to observe reconnects. Until the peer has accepted a session's credential or drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed session, such as a refused credential, ends the session with that error rather than retrying. Each watcher keeps its own revision. Hold the owned `BandwidthConsumer` returned by `session.recvBandwidth()` to receive bandwidth estimates. `rate()` reads the current estimate in bits per second and `rateChanged()` waits for a new one. Release the consumer or call `cancel()` when finished; releasing the last consumer stops PROBE; the session and stats snapshots do not request it. Client consumers survive reconnects and report no estimate while disconnected.
 - **Viewers.** `client.viewers()` divides the connection's receive estimate among the broadcasts you watch, max-min fair by each one's ceiling. `watch(maxBps: ...)` returns a `Viewer` claiming up to what the largest rendition the player would switch to needs; `rate()` reads its slice in bits per second, `null` while there is no estimate, so hold the current selection. `update(maxBps: ...)` changes the ceiling, such as when the catalog enables or disables a rendition. Holding a viewer requests PROBE, and the session sends the viewers' summed ceilings as the PROBE target; `dispose()` it once the broadcast stops being watched. `setTarget(targetBps: ...)` sends another target, `0` sends none, and `null` follows the viewers again. Ceilings or a target past 2^53 - 1 bps, the most a PROBE target carries, throw `OutOfRangeMoqException`. Client viewers survive reconnects and read `null` while disconnected.
 - **Authorization.** On `moq-lite-07-wip` (opt in with `ConnectOptions(versions: ...)`), listen to `moq.grants().updates()` for the `Grant` the relay sent back and each change, `null` until it answers and while a client session reconnects.
-- **Tokens.** Pass `ConnectOptions(tokens: [...])` instead of putting the credential in the URL. The first is the connection credential, sent in SETUP and, while an offered version can't carry it there (lite before 07), as the URL's `?jwt=`; each other token widens the grant over AUTH. `moq.tokens().set_(tokens: [...])` replaces them before they expire: the next dial presents them, a live AUTH session at once. `await tokens().answered()` returns once the relay accepts them and throws its refusal with the relay's code. A `?jwt=` already in the URL stays the connection credential, which is how to reach a relay older than this release. For a per-request token, `moq.credential(token)` returns a `Credential` that `route.setAuth(credential: credential)` or `claim.setAuth(credential: credential)` names (`null` for none); setting a new one renews the announcement in place. Only the session that minted it carries it, a client session across its reconnects; another session announcing the same route uses its own scope. On moq-transport `answered` resolves at once, since only the request carries the token; on moq-lite the token rides AUTH instead (07 only, unsupported before), so `answered` is the peer's verdict and the grant joins the whole session's, not only the named route's. `await credential.answered()` throws the peer's refusal, and `credential.cancel()` withdraws it unless a route or claim still names it.
-- **Errors.** Read diagnostic payloads from `reason` and structured protocol failures from `details`.
+- **Tokens.** Pass `ConnectOptions(tokens: [...])` instead of putting the credential in the URL. The first is the connection credential, sent in SETUP and, while an offered version can't carry it there (lite before 07), as the URL's `?jwt=`; each other token widens the grant over AUTH. `moq.tokens().set(tokens: [...])` replaces them before they expire: the next dial presents them, a live AUTH session at once. `await tokens().answered()` returns once the relay accepts them and throws its refusal with the relay's code. A `?jwt=` already in the URL stays the connection credential, which is how to reach a relay older than this release. For a per-request token, `moq.credential(token)` returns a `Credential` that `route.setAuth(credential: credential)` or `claim.setAuth(credential: credential)` names (`null` for none); setting a new one renews the announcement in place. Only the session that minted it carries it, a client session across its reconnects; another session announcing the same route uses its own scope. On moq-transport `answered` resolves at once, since only the request carries the token; on moq-lite the token rides AUTH instead (07 only, unsupported before), so `answered` is the peer's verdict and the grant joins the whole session's, not only the named route's. `await credential.answered()` throws the peer's refusal, and `credential.cancel()` withdraws it unless a route or claim still names it.
+- **Errors.** Read diagnostic payloads from `reason` and structured protocol failures from `details`. `error.retry` on a `MoqException` says whether asking again can succeed: `Retry.same` from the same source (a dropped connection, a `BusyMoqException`, or a producer released unfinished, `DroppedMoqException`), `Retry.reroute` only through another route, or `Retry.never`. A session close answers `same` whatever its code, so check `error.isAuth` before reconnecting; `error.isShutdown` marks the expected end of a graceful shutdown.
+- **Serving.** `Server.listen` without a `publish` or `consume` origin in its `ListenOptions` gives each accepted session its own, so sessions see nothing of each other; pass one `OriginProducer` as both to relay between them, and create routes on it to serve broadcasts. Refuse a `Request` with `reject(code: ...)`, an application code sent verbatim, or `rejectUnauthorized()` for refused credentials.
 - **Catalog timing.** Each catalog a `CatalogConsumer` yields carries the `timestamp` it takes effect at on the broadcast's media timeline. `CatalogConsumer.subscribe(broadcast: b, delay: Duration.zero)` reads only the newest catalog; a player that holds each update until its media reaches that time passes its playout delay instead, and reads in order every update it may still need.
 - **Disabled renditions.** Audio and video convenience decoders reject a catalog configuration with `enabled: false`. Select an enabled rendition from the latest catalog before opening a decoder. Among the video renditions you can decode, prefer the highest `preference`; `0` is the default and `-1` marks a compatibility transcode. Audio and video subscribe setup returns `UnsupportedConfigMoqException` when the decoder refuses the codec, layout, or description; a player can then try its next ranked rendition. Decoder faults and later peer or decode failures do not report that setup refusal.
 - **Subscription defaults.** A bare `Subscription()`, passing no subscription, and `defaultSubscription()` all mean moq-net's defaults, whose zero `delay` starts at the newest group and skips a superseded one at once. `Delay` defaults both bounds to zero: pass `max: null` for no subscriber limit, or `min: null` to leave the target latency unstated. Decoders take the same `Delay`.

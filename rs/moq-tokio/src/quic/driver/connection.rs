@@ -225,15 +225,18 @@ impl Drop for ConnectionDriver {
 	fn drop(&mut self) {
 		// Nothing drives the connection anymore, so no close goes out and no timer fires: publish
 		// its end now rather than leave every waiter hanging. After a normal end it is already
-		// published, and this keeps it.
+		// published, and this keeps it. The endpoint hears the end too, since the application can
+		// hold the connection long after, and an endpoint closing meanwhile would wait on it.
 		if let Some(mut conn) = self.conn.state.lock_for_drop() {
 			match conn.inner.error().cloned() {
 				Some(reason) => conn.publish(reason),
 				None => conn.terminate(internal("connection driver stopped")),
 			}
+			conn.report_drained();
 		} else if let Some(mut conn) = self.conn.state.poisoned() {
 			// A panic poisoned the state: fail every waiter, so it reaches the poisoned lock.
 			conn.terminate(internal("connection driver panicked"));
+			conn.report_drained();
 		}
 	}
 }
@@ -575,7 +578,7 @@ impl Connection {
 
 	/// See [`moq_quic::connection::Connection::set_keep_alive`]
 	pub fn set_keep_alive(&self, keep_alive: moq_quic::KeepAlive) -> Result<(), moq_quic::KeepAliveError> {
-		self.0.state.lock().inner.set_keep_alive(keep_alive)
+		self.0.state.lock().inner.set_keep_alive(Instant::now(), keep_alive)
 	}
 
 	/// See [`moq_quic::connection::Connection::poll_stale`]
@@ -688,6 +691,9 @@ pub(crate) struct State {
 	/// anything sent it.
 	closed: Option<Error>,
 	closed_waiters: kio::WaiterList,
+	/// Whether the endpoint has been told this connection is drained, which it must hear exactly
+	/// once: moq-quic hands a freed handle to the next connection, so a repeat would remove that one.
+	drained_reported: bool,
 	/// The endpoint's socket, sent through without keeping it open
 	slot: Arc<Slot>,
 	send_buffer: Vec<u8>,
@@ -713,6 +719,7 @@ impl State {
 			endpoint_events,
 			closed: None,
 			closed_waiters: kio::WaiterList::new(),
+			drained_reported: false,
 			slot,
 			send_buffer: Vec::new(),
 			buffered_transmit: None,
@@ -784,8 +791,19 @@ impl State {
 
 	fn forward_endpoint_events(&mut self) {
 		while let Some(event) = self.inner.poll_endpoint_events() {
+			self.drained_reported |= event.is_drained();
 			// If the endpoint driver is gone, noop.
 			let _ = self.endpoint_events.send((self.handle, event));
+		}
+	}
+
+	/// Tell the endpoint this connection is done, unless it already heard so.
+	///
+	/// Nothing sends one later, so it frees the connection's slot and stops the endpoint's
+	/// `close` waiting on it, even while the application still holds the handle.
+	fn report_drained(&mut self) {
+		if !std::mem::replace(&mut self.drained_reported, true) {
+			let _ = self.endpoint_events.send((self.handle, EndpointEvent::drained()));
 		}
 	}
 
@@ -927,10 +945,8 @@ impl State {
 
 impl Drop for State {
 	fn drop(&mut self) {
-		if !self.inner.is_drained() {
-			// Ensure the endpoint can tidy up
-			let _ = self.endpoint_events.send((self.handle, EndpointEvent::drained()));
-		}
+		// Ensure the endpoint can tidy up
+		self.report_drained();
 	}
 }
 

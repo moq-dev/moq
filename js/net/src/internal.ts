@@ -88,15 +88,6 @@ export function groupBounds(groups: Groups = {}): { start: bigint; end?: bigint 
 }
 
 /**
- * The announce-interest prefix a scope needs on a prefix-shaped wire: its literal head.
- * The peer echoes every suffix beneath it, and the caller filters what arrives. A pattern's
- * literal segments are spelled like a path's, so its head is always a path.
- */
-export function scopeHead(scope: Path.Pattern): Path.Valid {
-	return Path.from(scope.head);
-}
-
-/**
  * Whether a segment of `path` below `prefix` starts with `.`, which hides it from announce
  * discovery unless the request opts in. A path at or above the prefix never hides.
  */
@@ -290,16 +281,6 @@ export function within(path: Path.Valid, scopes: Iterable<Path.Prefixes | undefi
 		out = out ? out.intersect(beneath) : beneath;
 	}
 	return out;
-}
-
-/** Whether the announced prefix's subtree overlaps `scope`. */
-export function scopeOverlaps(scope: Path.Pattern, prefix: Path.Valid): boolean {
-	return scope.overlaps(Path.Pattern.subtree(prefix));
-}
-
-/** What `scope` captures from an exact announced prefix, if it pins every wildcard. */
-export function scopeCaptures(scope: Path.Pattern, prefix: Path.Valid): Path.Pattern[] | undefined {
-	return scope.captures(Path.Pattern.literal(prefix));
 }
 
 /** A half-open run of group keys, `[start, end)`. */
@@ -771,8 +752,6 @@ export interface ResumeSource {
 	 * for it again reports it again. Mirrors the Rust `Reader::untell`.
 	 */
 	untell(start: bigint, end: bigint): void;
-	/** Report no run any copy gives up below `key`. Mirrors the Rust `Reader::set_drop_floor`. */
-	setDropFloor(key: bigint): void;
 	/** Have every copy read whole groups for this reader; see `hooks.wholeGroups`. */
 	wholeGroups(frameOf: (key: bigint) => number | undefined): void;
 	/** The newest key any copy has seen. */
@@ -986,6 +965,16 @@ export const hooks: {
 	 * and benches that count groups rather than time them. Mirrors the Rust `append_next`.
 	 */
 	appendNext: (producer: Producer) => GroupProducer;
+	/**
+	 * Create group `key` with no frame yet, as a received GROUP header opens it: for tests that
+	 * write its frames themselves. Mirrors the Rust `create_empty`.
+	 */
+	createEmpty: (producer: Producer, key: bigint) => GroupProducer;
+	/**
+	 * Append a group at `start` with no frame yet, as a received GROUP header opens it: for tests
+	 * that write its frames themselves. Mirrors the Rust `append_empty`.
+	 */
+	appendEmpty: (producer: Producer, start: Timestamp) => GroupProducer;
 	/**
 	 * Forget every run a received copy holds as stale: a new upstream subscription opened, whose
 	 * terms are new, so those groups are unknown again. Mirrors the Rust `supersede_stale`.
@@ -1208,6 +1197,14 @@ export const hooks: {
 	tryDrop: (subscriber: Subscriber) => (Recv & { kind: "drop" }) | undefined;
 	/** How many runs the subscriber holds for its fills: asked, given up, heads, and adopted verdicts. */
 	fillRuns: (subscriber: Subscriber) => number;
+	/** How many steps the subscriber's fill floor keeps to resume its walk from. */
+	fillFloorSteps: (subscriber: Subscriber) => number;
+	/**
+	 * Where the subscriber's fill floor walks to now, beside the lowest key above its hand-out floor,
+	 * not handed out, that media time judged alone does not put past its widest budget, and whether a
+	 * group it holds has yet to start, which may stop the walk lower.
+	 */
+	fillFloor: (subscriber: Subscriber) => { walked: bigint; live: bigint; unstarted: boolean };
 	/**
 	 * Ask a route copy's fills for the keys of `unproven` a front's resumed reader owes that its
 	 * track cannot prove skipped, once its feed no longer waits for them, returning those its fills
@@ -1312,6 +1309,12 @@ export const hooks: {
 	 */
 	parked: (subscriber: Subscriber) => Subscriber;
 	/**
+	 * Mark whether a lite-07 publisher's reader is a fetch, reading only named groups, which a
+	 * track's own fill handler answers past the live edge too. Mirrors the Rust
+	 * `Prefs::fetches`.
+	 */
+	fetches: (subscriber: Subscriber, fetches: boolean) => void;
+	/**
 	 * Have a wire publisher's reader hand out each group from frame `frameOf(key)` on, asking a
 	 * fill for the frames its copy lacks below that, as a bounded window does, and giving the group
 	 * up once none can supply them. Through a front, each route copy asks its own fill. A cache only
@@ -1365,8 +1368,6 @@ export const hooks: {
 	fold: (subscriber: Subscriber, at: bigint) => void;
 	/** Forget what a route copy reported of `[start, end)`, which its reader's wire was never told. */
 	untell: (subscriber: Subscriber, start: bigint, end: bigint) => void;
-	/** Report no run a route copy gives up below `key`; see `WireRecord.setDropFloor`. */
-	setDropFloor: (subscriber: Subscriber, key: bigint) => void;
 	/**
 	 * What a lite publisher told its wire about a subscriber's keys, kept in the
 	 * subscriber's own record. Mirrors the Rust crate-private `track::Subscriber::record_mut`.
@@ -1484,6 +1485,11 @@ export const hooks: {
 	 * is refused. Throws `TimestampMismatch` if a buffered frame already disagrees.
 	 */
 	bindGroupTimed: (group: GroupProducer, track: Info) => void;
+	/**
+	 * Refuse a timed frame 0 off the group's key, for a group handed out empty to a writer that
+	 * stamps frame 0 itself (a fill's): every other path creates the group from frame 0.
+	 */
+	keyGroup: (group: GroupProducer) => void;
 	/** Bind the group to its immutable track codec. */
 	bindGroupCompression: (group: GroupProducer, compressed: boolean) => void;
 	/** Admit a received stored slice without recompressing it. */
@@ -1743,6 +1749,12 @@ export const hooks: {
 	appendNext: () => {
 		throw new Error("track.ts not loaded");
 	},
+	createEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
+	appendEmpty: () => {
+		throw new Error("track.ts not loaded");
+	},
 	producerLargest: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -1908,6 +1920,12 @@ export const hooks: {
 	fillRuns: () => {
 		throw new Error("track.ts not loaded");
 	},
+	fillFloorSteps: () => {
+		throw new Error("track.ts not loaded");
+	},
+	fillFloor: () => {
+		throw new Error("track.ts not loaded");
+	},
 	askUnproven: () => {
 		throw new Error("track.ts not loaded");
 	},
@@ -1933,9 +1951,6 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	untell: () => {
-		throw new Error("track.ts not loaded");
-	},
-	setDropFloor: () => {
 		throw new Error("track.ts not loaded");
 	},
 	wire: () => {
@@ -1966,6 +1981,9 @@ export const hooks: {
 		throw new Error("track.ts not loaded");
 	},
 	parked: () => {
+		throw new Error("track.ts not loaded");
+	},
+	fetches: () => {
 		throw new Error("track.ts not loaded");
 	},
 	wholeGroups: () => {
@@ -2128,6 +2146,9 @@ export const hooks: {
 		throw new Error("group.ts not loaded");
 	},
 	bindGroupTimed: () => {
+		throw new Error("group.ts not loaded");
+	},
+	keyGroup: () => {
 		throw new Error("group.ts not loaded");
 	},
 	limitGroup: () => {

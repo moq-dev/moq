@@ -74,7 +74,7 @@ pub(crate) trait DeferredImport: Send + Sized {
 	fn discontinuity(&mut self) -> moq_mux::Result<()>;
 
 	/// Finish the active media track.
-	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Container, VideoConfig>>;
+	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, VideoConfig>>;
 
 	/// Abort the active media track.
 	fn abort(self, err: moq_net::Error);
@@ -89,7 +89,7 @@ impl DeferredImport for moq_mux::codec::vp8::Import {
 		moq_mux::codec::vp8::Import::decode(self, frame, Some(pts))
 	}
 
-	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Container, VideoConfig>> {
+	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, VideoConfig>> {
 		moq_mux::codec::vp8::Import::finish(self)
 	}
 
@@ -111,7 +111,7 @@ impl DeferredImport for moq_mux::codec::vp9::Import {
 		moq_mux::codec::vp9::Import::decode(self, frame, Some(pts))
 	}
 
-	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Container, VideoConfig>> {
+	fn finish(self) -> moq_mux::Result<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, VideoConfig>> {
 		moq_mux::codec::vp9::Import::finish(self)
 	}
 
@@ -236,7 +236,7 @@ pub struct PacketizedFrame {
 /// a pump task per track that polls [`Track::next`] and forwards frames to
 /// the session loop.
 pub struct Track {
-	consumer: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
+	consumer: moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>,
 	convert: TrackConvert,
 	/// Counts each frame's payload once written, so what a switch or an unready peer drops counts nothing.
 	bill: moq_net::stats::Bill,
@@ -259,7 +259,7 @@ enum TrackConvert {
 impl Track {
 	/// Audio track for an Opus rendition, from a subscribed `track` read in `config`'s container.
 	pub fn opus(mut track: moq_net::track::Subscriber, config: &AudioConfig) -> Result<Self> {
-		let container: moq_mux::catalog::hang::Container = config.try_into()?;
+		let container: moq_mux::catalog::hang::Wire = config.try_into()?;
 		let bill = track.bill();
 		let consumer = moq_mux::container::Consumer::new(track, container);
 		Ok(Self {
@@ -275,7 +275,7 @@ impl Track {
 	/// says whether the parameter sets may ride in band (avc3/hev1) or only in the
 	/// record (avc1/hvc1).
 	pub fn video(mut track: moq_net::track::Subscriber, config: &VideoConfig) -> Result<Self> {
-		let container: moq_mux::catalog::hang::Container = config.try_into()?;
+		let container: moq_mux::catalog::hang::Wire = config.try_into()?;
 		let bill = track.bill();
 		let consumer = moq_mux::container::Consumer::new(track, container);
 

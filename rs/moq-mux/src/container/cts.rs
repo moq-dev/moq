@@ -4,7 +4,7 @@
 //! followed by the raw codec payload. Presentation timestamp is `transport_timestamp + CTS`.
 //! Requires a timed track.
 
-use crate::container::{Container, Frame, Kind, legacy};
+use crate::container::{Container, Frame, Kind};
 
 /// CTS hang wire format configured for the track's media role.
 pub struct Wire(
@@ -36,14 +36,14 @@ impl Container for Wire {
 
 	fn finish_group(
 		&self,
-		_group: &mut moq_net::group::Producer,
+		_group: &mut crate::container::Writer<'_>,
 		_end: Option<moq_net::Timestamp>,
 	) -> Result<(), Self::Error> {
 		// Refused for the reasons on `writable`.
 		Err(moq_net::Error::Unsupported.into())
 	}
 
-	fn write(&self, _group: &mut moq_net::group::Producer, _frames: &[Frame]) -> Result<(), Self::Error> {
+	fn write(&self, _group: &mut crate::container::Writer<'_>, _frames: &[Frame]) -> Result<(), Self::Error> {
 		// Refused for the reasons on `writable`.
 		Err(moq_net::Error::Unsupported.into())
 	}
@@ -78,18 +78,10 @@ impl Container for Wire {
 	}
 }
 
-/// Decode a CTS audio frame while attaching codec-derived packet durations.
-pub(crate) fn decode_audio(audio: &legacy::Audio, frame: moq_net::frame::Frame) -> crate::Result<Vec<Frame>> {
-	let mut frames = Wire(Kind::Audio).decode(frame)?;
-	for frame in &mut frames {
-		frame.duration = audio.duration(&frame.payload);
-	}
-	Ok(frames)
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::container::test_util::Lazy;
 	use bytes::{Bytes, BytesMut};
 	use moq_net::{Timescale, Timestamp};
 
@@ -146,7 +138,7 @@ mod tests {
 		let track = broadcast
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut producer = crate::container::Producer::new(track, crate::catalog::hang::Container::Cts(Kind::Video))
+		let mut producer = crate::container::Producer::new(track, crate::catalog::hang::Wire::cts(Kind::Video))
 			.with_buffer(std::time::Duration::from_secs(1));
 		let err = producer.write(Frame {
 			timestamp: Timestamp::from_millis(0).unwrap(),
@@ -171,7 +163,7 @@ mod tests {
 				moq_net::track::Info::default().with_timescale(Timescale::MILLI),
 			)
 			.unwrap();
-		let mut group = track.append_group(Timestamp::from_millis(0).unwrap()).unwrap();
+		let mut group = Lazy::appending(&track);
 		let frame = Frame {
 			timestamp: Timestamp::from_millis(33).unwrap(),
 			decode: None,
@@ -181,12 +173,12 @@ mod tests {
 		};
 		assert!(
 			Wire(Kind::Video)
-				.write(&mut group, std::slice::from_ref(&frame))
+				.write(&mut group.writer(), std::slice::from_ref(&frame))
 				.is_err()
 		);
 		assert!(
 			Wire(Kind::Video)
-				.finish_group(&mut group, Some(frame.timestamp))
+				.finish_group(&mut group.writer(), Some(frame.timestamp))
 				.is_err()
 		);
 	}

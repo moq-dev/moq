@@ -223,8 +223,7 @@ impl Delivered {
 		self.runs.insert(0, last);
 	}
 
-	/// The lowest key handed out above a gap: once it is past the reader's budget,
-	/// so is the gap, since a timed track refuses a group whose start rewinds.
+	/// The lowest key handed out above a gap.
 	pub fn above_gap(&self) -> Option<u64> {
 		let mut runs = self.runs.keys();
 		match runs.next()? {

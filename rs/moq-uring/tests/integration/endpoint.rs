@@ -732,7 +732,7 @@ fn connections_share_one_tx_buffer_fairly() {
 				.udp(UdpSocket::bind("127.0.0.1:0").expect("bind"), udp::Config::default())
 				.expect("second client socket");
 			let mut second_config = dial_config();
-			second_config.transport.idle_timeout = Duration::from_millis(500);
+			second_config.transport.idle_timeout = Some(Duration::from_millis(500));
 			let started = kio::clock::now();
 			let second = quic::client::connect(second_sock, &second_config, server, "localhost").await;
 			let elapsed = kio::clock::now() - started;
@@ -785,7 +785,7 @@ fn cancelling_a_dial_releases_its_connection() {
 	worker
 		.block_on(async {
 			let mut config = dial_config();
-			config.transport.idle_timeout = Duration::from_secs(30);
+			config.transport.idle_timeout = Some(Duration::from_secs(30));
 			let mut dial = Box::pin(client.connect(&config, server.local_addr(), "localhost"));
 			std::future::poll_fn(|cx| {
 				assert!(

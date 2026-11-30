@@ -5,7 +5,7 @@ import * as Container from "@moq/hang/container";
 import * as Moq from "@moq/net";
 import { Effect, type Getter, getter, type Inputs, type Readonlys, Signal } from "@moq/signals";
 import { rotateDimensions } from "@moq/video";
-import { CatalogProducer } from "./catalog";
+import { CatalogProducer, serveCatalog } from "./catalog";
 import { Order } from "./order";
 import { type Identity, identity, type Listing, Publication, type Slot } from "./publication";
 import type { Kind, Rendition } from "./rendition";
@@ -89,6 +89,29 @@ export type BroadcastInput = {
 	onDemand: Getter<OnDemand>;
 };
 
+/** Constructor options for {@link Broadcast}. */
+export type BroadcastProps = Inputs<BroadcastInput>;
+
+/** Signals the broadcast derives. */
+export type BroadcastOutput = {
+	/**
+	 * The underlying network broadcast, recreated when the name, enabled state, or maxAge changes,
+	 * and is `undefined` in between. It lives in the origin rather than any session, so it spans
+	 * reconnects. Exposed so an application can serve its own tracks alongside the built-in
+	 * catalog/audio/video, e.g. `active.createTrack("meta.json")` plus a matching `catalog` section.
+	 * Names under a rendition's ID (`video/1`) are reserved for that rendition's replacement tracks.
+	 * Reacquire it via an effect, since a rename swaps in a fresh producer.
+	 */
+	active: Getter<Moq.Broadcast.Producer | undefined>;
+
+	/**
+	 * The catalog's `sync.interval` the current network broadcast declared: the longest group any
+	 * video or audio rendition promised when media was first listed. Fixed for the network
+	 * broadcast, so an encoder holds its groups within it. Undefined until declared.
+	 */
+	join: Getter<Duration | undefined>;
+};
+
 /**
  * Which renditions wait for a subscriber before encoding. Capture stays open in every mode.
  *
@@ -139,17 +162,13 @@ export class Broadcast {
 	 */
 	readonly catalog = new CatalogProducer();
 
-	readonly #net = new Signal<Moq.Broadcast.Producer | undefined>(undefined);
+	readonly #out = {
+		active: new Signal<Moq.Broadcast.Producer | undefined>(undefined),
+		join: new Signal<Duration | undefined>(undefined),
+	};
 
-	/**
-	 * The underlying network broadcast, recreated when the name, enabled state, or maxAge changes,
-	 * and is `undefined` in between. It lives in the origin rather than any session, so it spans
-	 * reconnects. Exposed so an application can serve its own tracks alongside the built-in
-	 * catalog/audio/video, e.g. `net.createTrack("meta.json")` plus a matching `catalog` section.
-	 * Names under a rendition's ID (`video/1`) are reserved for that rendition's replacement tracks.
-	 * Reacquire it via an effect, since a rename swaps in a fresh producer.
-	 */
-	readonly net: Getter<Moq.Broadcast.Producer | undefined> = this.#net;
+	/** The network broadcast and the group length it declared, read-only. */
+	readonly out: Readonlys<BroadcastOutput> = this.#out;
 
 	/**
 	 * @internal The highest timestamp each rendition has written, which each encoder measures its
@@ -172,21 +191,12 @@ export class Broadcast {
 	// The renditions of the current network broadcast, undefined while there is none.
 	readonly #publication = new Signal<Publication | undefined>(undefined);
 
-	readonly #join = new Signal<Duration | undefined>(undefined);
-
-	/**
-	 * The catalog's `sync.interval` the current network broadcast declared, in milliseconds:
-	 * the longest group any video or audio rendition promised when media was first listed. Fixed
-	 * for the network broadcast, so an encoder holds its groups within it. Undefined until declared.
-	 */
-	readonly join: Getter<Duration | undefined> = this.#join;
-
 	// Each catalog ID in the latest catalog fold, which seeds a new network broadcast's publication.
 	#listed = new Map<string, Listing>();
 
 	#signals = new Effect();
 
-	constructor(props?: Inputs<BroadcastInput>) {
+	constructor(props?: BroadcastProps) {
 		this.in = {
 			origin: getter(props?.origin),
 			enabled: getter(props?.enabled ?? true),
@@ -322,7 +332,7 @@ export class Broadcast {
 			publication.join = longestGroup(effect, renditions);
 		}
 		const join = publication?.join;
-		this.#join.set(join === undefined ? undefined : Duration.millis(join));
+		this.#out.join.set(join === undefined ? undefined : Duration.millis(join));
 
 		this.catalog.mutate((catalog) => {
 			if (join !== undefined) {
@@ -435,7 +445,7 @@ export class Broadcast {
 			]) {
 				for (const [key, config] of Object.entries(entries ?? {})) {
 					taken.add(key);
-					taken.add(Catalog.track(key, config));
+					taken.add(Catalog.track(config, key));
 				}
 			}
 		});
@@ -463,10 +473,10 @@ export class Broadcast {
 		const broadcast = route.broadcast;
 		effect.cleanup(() => route.close());
 
-		// Expose it before serving so an application reacting to `net` can insert its own tracks.
-		this.#net.set(broadcast);
+		// Expose it before serving so an application reacting to `out.active` can insert its own tracks.
+		this.#out.active.set(broadcast);
 		effect.cleanup(() => {
-			if (this.#net.peek() === broadcast) this.#net.set(undefined);
+			if (this.#out.active.peek() === broadcast) this.#out.active.set(undefined);
 		});
 
 		// Each track lives as long as the broadcast: a track name always means the same content,
@@ -520,7 +530,7 @@ export class Broadcast {
 					track.finish();
 					track.close();
 				});
-				this.catalog.serve(track, effect);
+				serveCatalog(this.catalog, track, effect);
 			}
 
 			route.announce();

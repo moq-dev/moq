@@ -42,6 +42,16 @@ use crate::ledger;
 /// and readers start, and the drops revision.
 type JudgedAt = (u64, u64, Option<u64>, Option<u64>, Option<u64>, super::FeedStart, u64);
 
+/// A window whose ranges all end: where, and whether it is a fetch.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Bound {
+	/// The exclusive end.
+	pub end: u64,
+	/// Whether it reads only the groups it names, as a fetch does (see
+	/// [`Subscription::history`](super::Subscription::history)).
+	pub fetch: bool,
+}
+
 /// The misses of one cursor, judged as what it reads or the feed moves.
 #[derive(Default)]
 pub(super) struct Misses {
@@ -125,6 +135,16 @@ pub(super) struct Misses {
 	unknown_at: Option<(u64, Budget, super::Coverage)>,
 	/// The [`Forgotten`] revision this reader judged again up to.
 	forgotten: u64,
+	/// The groups the last probe's bound reached that a subscription still feeds, above the
+	/// newest group: awaited from the feed rather than missed (see
+	/// [`TrackState::bounded_misses`]).
+	awaited: RangeSet<u64>,
+	/// Whether the reader is a fetch, as of the last probe: only a fetch asks for the groups no
+	/// subscription feeds, since a subscriber's own ranges feed it once the upstream catches up.
+	fetch: bool,
+	/// The `TrackState::fed_revision` a fetch last judged under: a group the feed stops covering
+	/// is no longer one to wait for.
+	fed_revision: u64,
 }
 
 /// A stale verdict a reader holds: the budget it was judged under, and whose judgement it is.
@@ -904,8 +924,8 @@ impl Misses {
 	/// Judge the holes in `target` the last probe has not, returning the runs to ask a
 	/// fill for. Gives up a run already stale under this reader's budget. `named` is the
 	/// lowest group the reader's ranges name, which may reach below the feed's start,
-	/// `bound` the exclusive end of a window whose ranges all end, and `taken` what the
-	/// reader handed out, which an eviction never makes a miss again.
+	/// `bound` a window whose ranges all end, and `taken` what the reader handed out, which
+	/// an eviction never makes a miss again.
 	#[expect(
 		clippy::too_many_arguments,
 		reason = "one probe's inputs, borrowed apart from its cursor"
@@ -916,7 +936,7 @@ impl Misses {
 		id: (u64, u64, Option<u64>),
 		view: Option<&Cover>,
 		named: Option<u64>,
-		bound: Option<u64>,
+		bound: Option<Bound>,
 		mut target: impl FnMut(RangeInclusive<u64>) -> RangeInclusiveSet<u64>,
 		taken: &Delivered,
 		drift: &Drift,
@@ -924,12 +944,21 @@ impl Misses {
 		waiter: &kio::Waiter,
 	) -> RangeSet<u64> {
 		let mut asks = RangeSet::new();
-		// On a copy no subscription feeds, a bounded window's holes are misses up to its
-		// end, since no feed will deliver them nor produce anything to judge them below.
-		let bound = bound.filter(|_| state.unfed).and_then(|end| end.checked_sub(1));
+		// A bounded window's holes no feed delivers are misses up to its bound, since nothing
+		// will produce a group to judge them below; those a subscription still feeds are
+		// awaited, kept out of every span this judges.
+		self.fetch = bound.is_some_and(|bound| bound.fetch);
+		let (bound, awaited) = state.bounded_misses(bound);
 		// The feed's start is unknown until the serving session resolves it, and readers
-		// take nothing from a cache that does not reflect the feed.
-		if matches!(state.start, super::FeedStart::Pending(_)) || !state.readable() && bound.is_none() {
+		// take nothing from a cache that does not reflect the feed. A fetch still judges the
+		// groups no subscription feeds, which no start the feed resolves to delivers, so an
+		// upstream range waiting past the live edge holds back none of them.
+		let unresolved = match (&state.start, &state.fed) {
+			(super::FeedStart::Pending(_), super::Fed::Groups(fed)) if self.fetch => Some(fed),
+			(super::FeedStart::Pending(_), _) => return asks,
+			_ => None,
+		};
+		if !state.readable() && bound.is_none() {
 			return asks;
 		}
 		// A received stale run this reader cannot trust is still asked for, though nothing above
@@ -939,6 +968,28 @@ impl Misses {
 		let unknown = self.unknown(state, drift);
 		let Some(newest) = state.newest_produced.max(bound).max(unknown) else {
 			return asks;
+		};
+		// Recorded only once this probe judges, so a feed change seen while it cannot still
+		// forces the next probe to judge whole.
+		let refed = self.fetch && self.fed_revision != state.fed_revision;
+		self.fed_revision = state.fed_revision;
+		let reawait = refed || self.awaited != awaited;
+		if reawait {
+			self.awaited = awaited.clone();
+		}
+		let mut target = move |span: RangeInclusive<u64>| {
+			let fed = *span.start()..span.end().saturating_add(1);
+			let mut set = target(span);
+			for run in awaited.iter() {
+				set.remove(run.start..=run.end - 1);
+			}
+			for run in unresolved
+				.into_iter()
+				.flat_map(|unresolved| unresolved.overlapping(&fed))
+			{
+				set.remove(run.start..=run.end - 1);
+			}
+			set
 		};
 		let at = (
 			id.0,
@@ -956,7 +1007,8 @@ impl Misses {
 		let drops = &state.drops_changes;
 		// Every reader probes on every poll, mostly with nothing changed since the last, so
 		// that answer costs neither the subscriptions' lock nor a clock read.
-		let unchanged = self.at == Some(at)
+		let unchanged = !reawait
+			&& self.at == Some(at)
 			&& self.budget.as_ref() == Some(&drift.budget)
 			&& self.ended == ended
 			&& self.ledger_revision == ledger.revision()
@@ -968,7 +1020,9 @@ impl Misses {
 			return asks;
 		}
 		let grace = state.miss_grace();
-		if self.judge_arrivals(state, id, at, view, &mut target, taken, drift, grace, ended) {
+		// A gap the feed stopped covering may lie above every arrival, where the arrival walk never
+		// reaches, so a change in what is awaited is judged whole.
+		if !reawait && self.judge_arrivals(state, id, at, view, &mut target, taken, drift, grace, ended) {
 			self.ledger_revision = ledger.revision();
 			return asks;
 		}
@@ -994,7 +1048,8 @@ impl Misses {
 				|| previous.4 != at.4
 				|| previous.5 != at.5
 				|| at.0 < previous.0
-		}) || self.budget.as_ref() != Some(&drift.budget)
+		}) || reawait
+			|| self.budget.as_ref() != Some(&drift.budget)
 			|| self.grace != Some(grace)
 			|| self.ended != ended;
 		let low = id.0;
@@ -1268,7 +1323,7 @@ impl Misses {
 			for hole in holes(state, run.clone()) {
 				self.adopt_drops(state, hole.clone(), drift);
 				for hole in self.unclaimed(state, hole, drift) {
-					let Unfed { never, lost, awaited } = state.unfed(hole, now);
+					let Unfed { never, lost, awaited } = state.unfed(hole, now, self.fetch);
 					// Delivered since a fill refused it, so the refusal is no verdict on the feed.
 					for run in lost.iter() {
 						self.refused.remove(run.clone());
@@ -1772,7 +1827,7 @@ impl Misses {
 		for hole in holes(state, groups) {
 			let mut left = RangeSet::new();
 			left.insert(hole.clone());
-			let unfed = state.unfed(hole, now);
+			let unfed = state.unfed(hole, now, self.fetch);
 			for run in unfed.never.iter() {
 				left.remove(run.clone());
 				self.give_up(run.clone(), given_up);
@@ -2021,6 +2076,40 @@ impl TrackState {
 		}
 	}
 
+	/// For a window ending at `bound`, the last key whose hole is a miss at once however far
+	/// the feed got, and the groups below it a subscription still feeds above the newest
+	/// group, awaited instead. A copy's holes in the history it reached that no subscription
+	/// feeds are such misses; a key past that history may yet be produced, which the
+	/// subscription the read asks for delivers (see [`TrackState::reached`]). While a
+	/// subscription feeds the copy, only a fetch judges by its ranges: a subscriber's own
+	/// ranges feed it once the upstream catches up. A track's own publisher whose fills serve
+	/// history answers a fetch's every hole, past its live edge too.
+	pub(super) fn bounded_misses(&self, bound: Option<Bound>) -> (Option<u64>, RangeSet<u64>) {
+		let mut awaited = RangeSet::new();
+		let Some(bound) = bound else {
+			return (None, awaited);
+		};
+		let fed = match &self.fed {
+			super::Fed::All if bound.fetch && self.fills_fetches() => return (bound.end.checked_sub(1), awaited),
+			super::Fed::All => return (None, awaited),
+			super::Fed::Groups(fed) if bound.fetch || fed.is_empty() => fed,
+			super::Fed::Groups(_) => return (None, awaited),
+		};
+		let end = self.reached_end().map_or(bound.end, |reached| bound.end.min(reached));
+		let from = self.newest_produced.map_or(0, |newest| newest.saturating_add(1));
+		if from < end {
+			for run in fed.overlapping(&(from..end)) {
+				awaited.insert(run.start.max(from)..run.end.min(end));
+			}
+			// A run the subscription gave up never arrives on it, so a fetch judges it rather
+			// than wait: a stale verdict it does not settle on is asked again.
+			for (dropped, _) in self.drops.overlapping(&(from..end)) {
+				awaited.remove(dropped.clone());
+			}
+		}
+		(end.checked_sub(1), awaited)
+	}
+
 	/// Whether holes are judged misses immediately without waiting for the live feed: when
 	/// nothing more arrives, or on a local track with a fill handler attached.
 	pub(super) fn immediate_misses(&self) -> bool {
@@ -2053,9 +2142,10 @@ impl TrackState {
 	/// for, with when each stops being waited for.
 	///
 	/// Never: accounted for by its arrivals (a gap it skipped, or a group evicted longer
-	/// ago than [`Lost`] keeps), or in a gap its grace gave up on, or anything once the feed
-	/// is over. A declared start is no promise: a group below it may still arrive.
-	pub(super) fn unfed(&self, hole: ops::Range<u64>, now: crate::time::Instant) -> Unfed {
+	/// ago than [`Lost`] keeps), in a gap its grace gave up on, for a `fetch`, outside every range of the
+	/// subscription feeding it, or anything once the feed is over. A declared start is no
+	/// promise: a group below it may still arrive.
+	pub(super) fn unfed(&self, hole: ops::Range<u64>, now: crate::time::Instant, fetch: bool) -> Unfed {
 		let mut out = Unfed::default();
 		let grace = self.miss_grace();
 		// Delivered, so no verdict on the feed: a reader that never took one asks for it again.
@@ -2068,8 +2158,10 @@ impl TrackState {
 		};
 		// Nothing more arrives after an abort, a seal, once the live edge reached a declared
 		// end with no tail owed, while no subscription feeds the copy, or on a local track with
-		// a fill handler attached: ask fills and settle refusals immediately.
-		if self.immediate_misses() {
+		// a fill handler attached: ask fills and settle refusals immediately. So does a fetch from
+		// a track's own publisher, as a FETCH would: a group it skipped below its newest one is
+		// not found.
+		if self.immediate_misses() || fetch && self.own_publisher() {
 			fed(hole, &mut out);
 			return out;
 		}
@@ -2077,10 +2169,24 @@ impl TrackState {
 			Some(at) if at <= now => out.never.insert(groups),
 			folds => out.awaited.push((groups, folds)),
 		};
-		// The upstream accounted for a received stale run, so the feed brings none of it unless
-		// a new upstream subscription supersedes the run.
 		let mut rest = RangeSet::new();
 		rest.insert(hole.clone());
+		// The groups no subscription's ranges cover never arrive but by a fill. Only a fetch
+		// judges by them: a subscriber's own ranges feed it once the upstream catches up.
+		if let super::Fed::Groups(groups) = &self.fed
+			&& fetch
+		{
+			let mut unfed = rest.clone();
+			for run in groups.overlapping(&hole) {
+				unfed.remove(run.clone());
+			}
+			for run in unfed.iter() {
+				rest.remove(run.clone());
+				fed(run.clone(), &mut out);
+			}
+		}
+		// The upstream accounted for a received stale run, so the feed brings none of it unless
+		// a new upstream subscription supersedes the run.
 		for (run, given) in self.drops.overlapping(&hole) {
 			if given.stale_budget().is_some() {
 				let run = run.start.max(hole.start)..run.end.min(hole.end);
@@ -2351,7 +2457,7 @@ mod tests {
 			track.received();
 			for key in [0, 2] {
 				track
-					.create_group(crate::group::Info { start: key })
+					.create_empty(crate::group::Info { start: key })
 					.unwrap()
 					.finish()
 					.unwrap();
@@ -2412,7 +2518,7 @@ mod tests {
 		let _reader = track.subscribe(Subscription::default().with_max(budget));
 		for key in [4, 0] {
 			track
-				.create_group(crate::group::Info { start: key })
+				.create_empty(crate::group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -2468,7 +2574,7 @@ mod tests {
 		let _reader = track.subscribe(Subscription::default().with_max(budget));
 		for key in [4, 0] {
 			track
-				.create_group(crate::group::Info { start: key })
+				.create_empty(crate::group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -2522,7 +2628,7 @@ mod tests {
 		let _reader = track.subscribe(Subscription::default().with_max(budget));
 		for key in [4, 0] {
 			track
-				.create_group(crate::group::Info { start: key })
+				.create_empty(crate::group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -2585,7 +2691,7 @@ mod tests {
 		// may answer.
 		for key in [4, 0] {
 			track
-				.create_group(crate::group::Info { start: key })
+				.create_empty(crate::group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -2633,7 +2739,7 @@ mod tests {
 		// An arrival and cut happen while the cursor is idle. The drop suppresses asking
 		// again, and reclaiming the cut removes the cached incarnation before the probe.
 		track
-			.create_group(crate::group::Info { start: 2 })
+			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
 			.abort(Error::Cancel)
 			.unwrap();
@@ -2658,7 +2764,7 @@ mod tests {
 		let revision = state.arrivals.changes().revision();
 		drop(state);
 		track
-			.create_group(crate::group::Info { start: 2 })
+			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -2728,7 +2834,7 @@ mod tests {
 		// may answer.
 		for key in [4, 0] {
 			track
-				.create_group(crate::group::Info { start: key })
+				.create_empty(crate::group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -2773,7 +2879,7 @@ mod tests {
 		// The live feed accounts for group 2 but aborts it without a cut, so its slot is
 		// still a hole: the refusal stands and the hole is given up, not asked again.
 		track
-			.create_group(crate::group::Info { start: 2 })
+			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
 			.abort(Error::Cancel)
 			.unwrap();
@@ -2814,7 +2920,7 @@ mod tests {
 		// may answer.
 		for key in [4, 0] {
 			track
-				.create_group(crate::group::Info { start: key })
+				.create_empty(crate::group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -2853,7 +2959,7 @@ mod tests {
 
 		// Group 2 arrives whole and the pool evicts it before this reader judges again.
 		track
-			.create_group(crate::group::Info { start: 2 })
+			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -2914,7 +3020,7 @@ mod tests {
 		let _reader = track.subscribe(Subscription::default().with_max(budget));
 		for key in [0, 2, 4] {
 			track
-				.create_group(crate::group::Info { start: key })
+				.create_empty(crate::group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -2965,7 +3071,7 @@ mod tests {
 		);
 		drop(state);
 		track
-			.create_group(crate::group::Info { start: 1 })
+			.create_empty(crate::group::Info { start: 1 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -3026,7 +3132,7 @@ mod tests {
 		let _reader = track.subscribe(Subscription::default().with_max(budget));
 		for key in 0..3 {
 			track
-				.create_group(crate::group::Info { start: key })
+				.create_empty(crate::group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -3084,7 +3190,7 @@ mod tests {
 		drop(state);
 
 		track
-			.create_group(crate::group::Info { start: 4 })
+			.create_empty(crate::group::Info { start: 4 })
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -3226,7 +3332,7 @@ mod tests {
 				let key = next(KEYS);
 				match next(6) {
 					0..=2 => {
-						if let Ok(mut group) = track.create_group(crate::group::Info { start: key }) {
+						if let Ok(mut group) = track.create_empty(crate::group::Info { start: key }) {
 							if next(4) > 0 {
 								group
 									.write_frame(at(key * 20), bytes::Bytes::from_static(b"x"))
@@ -3316,7 +3422,7 @@ mod tests {
 			let keys: Vec<_> = (0..KEYS).filter(|_| next(3) > 0).collect();
 			for &key in keys.iter().rev() {
 				track
-					.create_group(crate::group::Info { start: key })
+					.create_empty(crate::group::Info { start: key })
 					.unwrap()
 					.finish()
 					.unwrap();
@@ -3421,7 +3527,7 @@ mod tests {
 		// Every range starts at a group held, so each knows where it starts without a lookup.
 		for key in [0, 3, 6, 9, 12] {
 			track
-				.create_group(crate::group::Info { start: key })
+				.create_empty(crate::group::Info { start: key })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -3498,7 +3604,7 @@ mod tests {
 		let requests = track.requests();
 		track.start_at(8).unwrap();
 		track
-			.create_group(crate::group::Info { start: 8 })
+			.create_empty(crate::group::Info { start: 8 })
 			.unwrap()
 			.finish()
 			.unwrap();

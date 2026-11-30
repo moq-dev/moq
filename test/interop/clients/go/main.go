@@ -181,12 +181,12 @@ func publish(ctx context.Context, url, broadcast string, opts dialOptions, timeo
 	audioTrackName := audioTrack
 	audio, err := moqaudio.NewProducer(catalog, moqaudio.ProducerOptions{
 		Input: moqaudio.EncoderInput{
-			Format:     moq.AudioSampleFormatF32,
+			Format:     moqaudio.SampleFormatF32,
 			SampleRate: audioRate,
 			Channels:   uint32(len(tones)),
 		},
 		Output: moqaudio.EncoderOutput{
-			Codec:         moq.OpusAudioCodec(),
+			Codec:         moqaudio.OpusCodec(),
 			FrameDuration: audioFrameDurationUs * time.Microsecond,
 		},
 		Track: &audioTrackName,
@@ -479,7 +479,7 @@ func decodeAudio(ctx context.Context, consumer *moq.BroadcastConsumer, id string
 	out += "." + codec
 	playout := maxDelay
 	decoder, err := moqaudio.Subscribe(ctx, consumer, id, rendition, moqaudio.DecoderOutput{
-		Format: moq.AudioSampleFormatF32,
+		Format: moqaudio.SampleFormatF32,
 		// moq-audio waits on a missing group for its playout delay, measured from arrival timing at tens
 		// of ms, so a runtime starved longer than that skips a group that is only late. This reader
 		// checks delivery between implementations, not a real-time deadline: it holds a playout delay of

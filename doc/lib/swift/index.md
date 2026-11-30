@@ -55,12 +55,12 @@ import Moq
 let client = try Client()
 let session = try await client.connect(to: "https://relay.example.com")
 
-for try await event in try session.consume.announced(prefix: "live/", filter: "*/camera") {
+for try await event in try session.consume.announced(prefix: "live") {
     // A path stays present across publisher restarts: hold follow(path:) to be handed each
     // new run, or nil once it goes offline.
     guard case .present(let announcement) = event else { continue }
-    // Prefixes stay origin-relative; captures is a list of wildcard matches, empty without wildcards.
-    print(announcement.captures)
+    // Prefixes stay origin-relative.
+    print(announcement.prefix)
     let broadcast = try await session.consume.request(path: announcement.prefix)
     for try await catalog in try await Media.CatalogConsumer.subscribe(broadcast: broadcast) {
         print(catalog)
@@ -77,16 +77,16 @@ let broadcast = route.broadcast
 let audio = try Media.TrackProducer.audio(broadcast: broadcast, initData: Media.AudioInit(format: .opus(), data: opusInit))
 try audio.writeFrame(packet, timestamp: Timestamp(value: 20, scale: 1_000))
 
-let video = try Video.Producer(
+let video = try await Video.Producer(
     catalog: Media.CatalogProducer(broadcast: broadcast),
-    input: VideoEncoderInput(format: .rgba(), width: 1280, height: 720, framerate: Video.FrameRate(numerator: 30000, denominator: 1001)),
-    output: VideoEncoderOutput(codec: VideoCodec.h264(), kind: .auto),
+    input: Video.EncoderInput(format: .rgba(), width: 1280, height: 720, framerate: Video.FrameRate(numerator: 30000, denominator: 1001)),
+    output: Video.EncoderOutput(codec: Video.Codec.h264(), backend: .auto),
     track: "camera"
 )
-try video.write(VideoFrame(timestamp: pts, data: rgba))
+try await video.write(Video.Frame(timestamp: pts, data: rgba))
 try route.announce() // the route mints its own identity: route.identity
 try audio.finish()
-try video.finish()
+try await video.finish()
 try broadcast.close()
 
 session.shutdown()
@@ -106,7 +106,7 @@ shows which module holds each.
 - **Media reads.** `Media.TrackConsumer`, `Audio.Consumer`, and `Video.Consumer` yield `Read` cases in order: `.frame`, a `.gap` where media was lost, or an `.end` where the publisher stopped its encoder. A gap breaks continuity. An encoder end is not stream EOF: following frames before its endpoint are the old encoder's drain; the first at or past it starts fresh. A decoder reads everything the track still holds unless a live player sets `start: .latest` in its decoder output, which joins at the newest group and skips the cached backlog.
 - **Decoded frames hold decoder buffers.** Release each frame from a `Video.Consumer` promptly, or the decoder stalls. `resize` is best effort, so read each frame's `width()` and `height()`.
 - **Closing.** `session.shutdown()` requests a drain immediately; `try await session.closed()` waits up to one second and reports its result. `session.cancel(code:)` closes at once. Finish or abort live tracks first. moq-lite-05 and newer wait for the peer to receive finished tails; older Lite versions and IETF wait only for transport ACKs.
-- **Ending cleanly.** When the input ends, finish every track, then call `try finish()` on its `Media.CatalogProducer` to finish the catalog, which ends the content. The broadcast stays announced and keeps serving the finished tracks, so a subscriber still catching up can drain them, until `broadcast.close()`, or releasing its route, takes it offline. How long to keep it up is yours to decide. A track still open at the close ends with `Unroutable` (`Internal` over moq-transport, which has no such code), and one released without a finish ends cleanly while nobody reads it; a reader still reading is served by the next request for the track while a request handler is live. That handler must accept it with the info the track was published with: another info ends the track with `MalformedTrack`. Serve an encoder's track with `Video.Producer.requested()` or `Audio.Producer.requested()`, given the request and the settings the track was published with: `MalformedTrack` catches only a changed track info, not changed codec settings, which its readers decode with. With no handler, or once the producer serving that request is released too before another reader joins, the reader reads `Dropped`, seen as `Internal`. A media container producer, and a JSON stream or window that published a record, are the exceptions: finish them, since releasing one unfinished ends its tracks with `Dropped`. Readers follow a publisher's runs by announcement, not by that error: see [identity and recovery](/concept/identity).
+- **Ending cleanly.** When the input ends, finish every track, then call `try finish()` on its `Media.CatalogProducer` to finish the catalog, which ends the content. The broadcast stays announced and keeps serving the finished tracks, so a subscriber still catching up can drain them, until `broadcast.close()`, or releasing its route, takes it offline. How long to keep it up is yours to decide. A track still open at the close ends with `Unroutable` (`Internal` over moq-transport, which has no such code), and one released without a finish ends cleanly while nobody reads it; a reader still reading is served by the next request for the track while a request handler is live. That handler must accept it with the info the track was published with: another info ends the track with `MalformedTrack`. Serve an encoder's track with `Video.Producer.requested()` or `Audio.Producer.requested()`, given the request and the settings the track was published with: `MalformedTrack` catches only a changed track info, not changed codec settings, which its readers decode with. With no handler, or once the producer serving that request is released too before another reader joins, the reader reads `Dropped` in process, or `Internal` across the wire. A media container producer is the exception: finish it, since releasing it unfinished ends its tracks with `Dropped`. A JSON stream or window that published a record also ends cleanly when released while nobody reads it, but a reader still reading reads `Dropped` instead of being served by the next request, since a next producer would start its records over. Readers follow a publisher's runs by announcement, not by that error: see [identity and recovery](/concept/identity).
 - **Stats.** `session.stats()` reports `rtt`, `estimatedSendRateBps`, and the byte and packet counters (`bytesSent`, `bytesReceived`, `bytesLost`, `packetsSent`, `packetsReceived`, `packetsLost`), and `datagramsUnrouted`, the datagrams received for a subscription with no datagram track, reported only on moq-lite 05 and later, which carry datagrams. A field is `nil` when the transport does not report it, which is not the same as zero. `version` names the negotiated protocol. Connect returns a connecting session; read its coherent `state()` snapshot and wait with that snapshot's revision to observe reconnects. Until the peer has accepted a session's credential or drained a session with a GOAWAY (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed session, such as a refused credential, ends the session with that error rather than retrying. Each watcher keeps its own revision. Hold the owned `BandwidthConsumer` returned by `session.recvBandwidth()` to receive bandwidth estimates. `rate()` reads the current estimate in bits per second and `rateChanged()` waits for a new one. Release the consumer or call `cancel()` when finished; releasing the last consumer stops PROBE; the session and stats snapshots do not request it. Client consumers survive reconnects and report no estimate while disconnected.
 - **Viewers.** `session.viewers()` divides the receive estimate among the broadcasts you watch. `watch(maxBps:)` returns a `Viewer` claiming up to a ceiling, the bitrate of the largest rendition you would switch to; its `rate()` reads that viewer's fair share in bits per second, `nil` while there is no estimate (keep the current rendition), and `update(maxBps:)` changes the ceiling. Holding a viewer requests the estimate like `recvBandwidth()`, and releasing it releases the claim. The session sends the summed ceilings as its PROBE target; `setTarget(targetBps:)` overrides that, `0` sends none, and `nil` follows the viewers again. `watch`, `update`, and `setTarget` throw `MoqError.OutOfRange` when the ceilings or the target would pass 2^53 - 1 bps, the most a PROBE target carries.
 - **Authorization.** On `moq-lite-07-wip` (opt in with `Client(versions:)`), `for try await grant in session.grants()` yields the `Grant` the relay sent back and each change, `nil` until it answers and while a client session reconnects. Cancelling the iterating task cancels the native wait.

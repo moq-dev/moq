@@ -29,9 +29,12 @@ pub struct MoqClientConfig {
 	/// session's through [`MoqSession::tokens`].
 	#[uniffi(default = [])]
 	pub tokens: Vec<String>,
-	/// How long one connect may take, dial and handshake together. 0 waits forever.
+	/// How long one connect may take, dial and handshake together; 0 is refused. Null uses 30s.
 	#[uniffi(default = None)]
 	pub timeout: Option<Duration>,
+	/// Wait forever for a connect instead. Refused with `timeout` set.
+	#[uniffi(default = false)]
+	pub timeout_unlimited: bool,
 	/// Happy Eyeballs: how long before the next resolved address is also dialed. 0 dials
 	/// every address at once.
 	#[uniffi(default = None)]
@@ -79,7 +82,7 @@ pub struct MoqClientTls {
 	/// Skip certificate verification. Local development only.
 	#[uniffi(default = false)]
 	pub insecure: bool,
-	/// PEM root certificate files to trust instead of the platform roots.
+	/// PEM root certificate files to trust instead of the platform roots, read once by `MoqClient::new`.
 	#[uniffi(default = [])]
 	pub roots: Vec<String>,
 	/// Whether to also trust the platform roots. Null trusts them only when `roots` is empty.
@@ -92,10 +95,12 @@ pub struct MoqClientTls {
 	/// disabling verification.
 	#[uniffi(default = [])]
 	pub fingerprints: Vec<String>,
-	/// PEM certificate chain to present when the relay requires mTLS. Pair with `key`.
+	/// PEM certificate chain file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `key`.
 	#[uniffi(default = None)]
 	pub cert: Option<String>,
-	/// PEM private key to present when the relay requires mTLS. Pair with `cert`.
+	/// PEM private key file to present when the relay requires mTLS, read once by
+	/// `MoqClient::new`. Pair with `cert`.
 	#[uniffi(default = None)]
 	pub key: Option<String>,
 	/// Server name to verify the certificate against (SNI), instead of the URL's host.
@@ -115,12 +120,16 @@ pub struct MoqQuicConfig {
 	/// endpoint subscribing to many tracks wants this raised.
 	#[uniffi(default = None)]
 	pub max_streams: Option<u64>,
-	/// How long an idle connection survives before it is dropped.
+	/// How long an idle connection survives before it is dropped; 0 is refused. Null uses 10s.
 	#[uniffi(default = None)]
 	pub idle_timeout: Option<Duration>,
-	/// Keep-alive ping interval; zero or unset derives it from the idle timeout.
+	/// Never drop an idle connection locally; the peer's idle timeout still applies. Refused
+	/// with `idle_timeout` set.
+	#[uniffi(default = false)]
+	pub idle_timeout_unlimited: bool,
+	/// PING interval; 0 is refused. Null derives it from the idle timeout the peers settle on.
 	#[uniffi(default = None)]
-	pub keep_alive: Option<Duration>,
+	pub ping_interval: Option<Duration>,
 	/// UDP generic segmentation offload: batches sends into one syscall.
 	#[uniffi(default = None)]
 	pub gso: Option<bool>,
@@ -169,12 +178,15 @@ impl MoqCongestionControl {
 	}
 }
 
-impl From<MoqQuicConfig> for moq_tokio::quic::Config {
-	fn from(config: MoqQuicConfig) -> Self {
+impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
+	type Error = MoqError;
+
+	fn try_from(config: MoqQuicConfig) -> Result<Self, MoqError> {
 		let mut quic = Self::default();
 		quic.max_streams = config.max_streams;
-		quic.idle_timeout = config.idle_timeout.map(Into::into);
-		quic.keep_alive = config.keep_alive.map(Into::into);
+		// moq-tokio refuses a zero idle timeout or PING interval itself.
+		quic.idle_timeout = bound(config.idle_timeout, config.idle_timeout_unlimited, "quic.idle_timeout")?;
+		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
 		quic.congestion_control = config.congestion_control.map(|algorithm| algorithm.0);
@@ -183,7 +195,19 @@ impl From<MoqQuicConfig> for moq_tokio::quic::Config {
 			.keylog
 			.filter(|enabled| *enabled)
 			.map(|_| std::env::var_os("SSLKEYLOGFILE").unwrap_or_default().into());
-		quic
+		Ok(quic)
+	}
+}
+
+/// A duration `unlimited` turns off, as moq-tokio's `Bound`; setting both is refused.
+fn bound(value: Option<Duration>, unlimited: bool, name: &str) -> Result<Option<moq_tokio::cli::Bound>, MoqError> {
+	match (value, unlimited) {
+		(Some(_), true) => Err(MoqError::Config {
+			reason: format!("{name} and {name}_unlimited are exclusive"),
+		}),
+		(Some(value), false) => Ok(Some(value.into())),
+		(None, true) => Ok(Some(moq_tokio::cli::Bound::NONE)),
+		(None, false) => Ok(None),
 	}
 }
 
@@ -240,16 +264,7 @@ impl MoqBackoff {
 		if let Some(multiplier) = self.multiplier {
 			backoff.multiplier = multiplier;
 		}
-		backoff.max = match (self.max, self.max_unlimited) {
-			(Some(_), true) => {
-				return Err(MoqError::Config {
-					reason: "backoff max and max_unlimited are exclusive".into(),
-				});
-			}
-			(Some(max), false) => Some(max.into()),
-			(None, true) => Some(moq_tokio::cli::Bound::NONE),
-			(None, false) => None,
-		};
+		backoff.max = bound(self.max, self.max_unlimited, "backoff.max")?;
 		backoff.timeout = self.timeout.map(Into::into);
 		Ok(())
 	}
@@ -288,14 +303,16 @@ pub fn moq_client_defaults() -> MoqClientConfig {
 	let quic = moq_tokio::quic::Config::default().resolve();
 
 	MoqClientConfig {
-		timeout: Some(resolved.timeout.unwrap_or_default()),
+		timeout: resolved.timeout,
+		timeout_unlimited: resolved.timeout.is_none(),
 		race: Some(resolved.race),
 		resolution_delay: Some(resolved.resolution_delay),
 		quic: MoqQuicConfig {
 			max_streams: Some(quic.max_streams),
-			idle_timeout: Some(quic.idle_timeout.unwrap_or_default()),
+			idle_timeout: quic.idle_timeout,
+			idle_timeout_unlimited: quic.idle_timeout.is_none(),
 			// Unset: derived from the idle timeout the peers negotiate.
-			keep_alive: quic.keep_alive,
+			ping_interval: quic.ping_interval,
 			..Default::default()
 		},
 		websocket: MoqWebSocketConfig {
@@ -365,7 +382,7 @@ impl Client {
 		}
 		connect.version = parse_versions(&config.versions)?;
 		connect.tokens = parse_tokens(config.tokens)?;
-		connect.timeout = config.timeout.map(Into::into);
+		connect.timeout = bound(config.timeout, config.timeout_unlimited, "timeout")?;
 		connect.race = config.race.map(Into::into);
 		connect.resolution_delay = config.resolution_delay.map(Into::into);
 
@@ -385,7 +402,7 @@ impl Client {
 
 		config.backoff.apply(&mut connect.backoff)?;
 
-		let quic = config.quic.into();
+		let quic = config.quic.try_into()?;
 
 		// Building the endpoint here, not at connect, is what surfaces an unreadable
 		// certificate or a half-configured mTLS identity from `new`.

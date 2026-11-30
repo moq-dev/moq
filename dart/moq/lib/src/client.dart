@@ -6,19 +6,15 @@ import 'version.dart';
 
 /// Scope for discovering announcements.
 final class AnnounceOptions {
-  /// Literal path root beneath the origin.
+  /// The prefix to list with every path beneath it; empty lists every path.
   final String prefix;
-
-  /// Pattern relative to [prefix], or null for every path beneath it.
-  final String? filter;
 
   /// Also list paths with a segment starting with `.` below [prefix].
   final bool hidden;
 
-  const AnnounceOptions({this.prefix = '', this.filter, this.hidden = false});
+  const AnnounceOptions({this.prefix = '', this.hidden = false});
 
-  AnnounceConfig get _ffi =>
-      AnnounceConfig(prefix: prefix, filter: filter, hidden: hidden);
+  AnnounceConfig get _ffi => AnnounceConfig(prefix: prefix, hidden: hidden);
 }
 
 /// Everything [Moq.connect] can be told beyond the URL, named and nested like
@@ -41,8 +37,12 @@ final class ConnectOptions {
   /// rides AUTH. Replace them before they expire through [Moq.tokens].
   final List<String>? tokens;
 
-  /// How long one connect may take, dial and handshake together; zero waits forever.
+  /// How long one connect may take, dial and handshake together. Null uses 30s,
+  /// and zero is refused.
   final Duration? timeout;
+
+  /// Wait forever for a connect instead. Refused with [timeout] set.
+  final bool timeoutUnlimited;
 
   /// Happy Eyeballs: how long before the next resolved address is also dialed.
   final Duration? race;
@@ -81,6 +81,7 @@ final class ConnectOptions {
     this.versions,
     this.tokens,
     this.timeout,
+    this.timeoutUnlimited = false,
     this.race,
     this.resolutionDelay,
     this.tls,
@@ -97,6 +98,7 @@ final class ConnectOptions {
     versions: versions ?? const [],
     tokens: tokens ?? const [],
     timeout: timeout,
+    timeoutUnlimited: timeoutUnlimited,
     race: race,
     resolutionDelay: resolutionDelay,
     tls: tls ?? ClientTls(),
@@ -118,11 +120,17 @@ final class QuicConfig {
   /// tracks may want this raised.
   final int? maxStreams;
 
-  /// How long an idle QUIC connection survives before it is dropped.
+  /// How long an idle QUIC connection survives before it is dropped. Null uses
+  /// 10s, and zero is refused.
   final Duration? idleTimeout;
 
-  /// QUIC keep-alive ping interval; zero uses the default.
-  final Duration? keepAlive;
+  /// Never drop an idle connection locally; the peer's idle timeout still
+  /// applies. Refused with [idleTimeout] set.
+  final bool idleTimeoutUnlimited;
+
+  /// How often an idle QUIC connection sends a PING; null derives it from the
+  /// idle timeout both ends settle on, and zero is refused.
+  final Duration? pingInterval;
 
   /// UDP generic segmentation offload; null leaves the choice to the backend.
   final bool? gso;
@@ -143,7 +151,8 @@ final class QuicConfig {
   const QuicConfig({
     this.maxStreams,
     this.idleTimeout,
-    this.keepAlive,
+    this.idleTimeoutUnlimited = false,
+    this.pingInterval,
     this.gso,
     this.mtuDiscovery,
     this.congestionControl,
@@ -154,7 +163,8 @@ final class QuicConfig {
   MoqQuicConfig get _ffi => MoqQuicConfig(
     maxStreams: maxStreams,
     idleTimeout: idleTimeout,
-    keepAlive: keepAlive,
+    idleTimeoutUnlimited: idleTimeoutUnlimited,
+    pingInterval: pingInterval,
     gso: gso,
     mtuDiscovery: mtuDiscovery,
     congestionControl: congestionControl,
@@ -184,16 +194,27 @@ final class WebSocketConfig {
 /// way [ConnectOptions.versions] takes them.
 List<String> versions() => moqVersions();
 
+/// Start native logging at `error`, `warn`, `info`, `debug`, or `trace` (empty
+/// for `info`); a set `RUST_LOG` overrides it. Throws on a second call.
+void logLevel(String level) => moqLogLevel(level: level);
+
 /// A MoQ session with publishing and subscription conveniences.
 final class Moq {
   final Client _client;
 
-  /// The connecting or connected raw MoQ session.
+  /// The connecting or connected raw MoQ session, disposed by [close].
   final Session session;
+
+  Future<void>? _closing;
 
   Moq._(this.session, this._client);
 
   /// Connect to a relay at [url].
+  ///
+  /// Resolves without waiting for the dial, which runs in the background:
+  /// watch `session.state()` for its progress, and await `session.closed()`
+  /// for the error a failed first dial or a refused credential ends it with.
+  /// A config the native side cannot use throws here.
   ///
   /// With neither [ConnectOptions.publish] nor [ConnectOptions.consume]
   /// given, both sides of the session share one origin, so a broadcast
@@ -208,7 +229,11 @@ final class Moq {
       final session = await client.connect(url: url);
       return Moq._(session, client);
     } catch (_) {
-      client.cancel();
+      try {
+        client.cancel();
+      } finally {
+        client.dispose();
+      }
       rethrow;
     }
   }
@@ -270,7 +295,7 @@ final class Moq {
   /// The credentials every dial presents ([ConnectOptions.tokens]), to
   /// replace while running.
   ///
-  /// [Tokens.set_] replaces them, such as before the current ones expire: the
+  /// [TokensSet.set] replaces them, such as before the current ones expire: the
   /// next dial presents them, and a live session with in-band AUTH presents
   /// them at once, withdrawing each replaced token once its replacements are
   /// answered, even when one is refused. An empty token throws
@@ -285,16 +310,25 @@ final class Moq {
   /// verdict. An empty token throws `ConfigMoqException`.
   Credential credential(String token) => session.credential(token: token);
 
-  /// Drain within one second, then stop the client.
+  /// Drain within one second, then stop the client and release [session] and
+  /// the client's native handles. Calling it again returns the same future.
   ///
   /// `moq-lite-05` and newer wait for the peer to receive finished tails; older
-  /// Lite versions and IETF wait only for transport ACKs.
-  Future<void> close() async {
+  /// Lite versions and IETF wait only for transport ACKs. Handles this returned
+  /// earlier, such as [tokens] or [announced], stay yours to release.
+  Future<void> close() => _closing ??= _close();
+
+  Future<void> _close() async {
     try {
       session.shutdown();
       await session.closed();
     } finally {
-      _client.cancel();
+      try {
+        _client.cancel();
+      } finally {
+        session.dispose();
+        _client.dispose();
+      }
     }
   }
 }

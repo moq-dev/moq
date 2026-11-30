@@ -36,8 +36,7 @@ function replacement(): Moq.Track.Producer {
 }
 
 function write(sequence: bigint): void {
-	const group = track.createGroup(sequence);
-	group.writeFrame({
+	const group = track.createGroup({
 		payload: new TextEncoder().encode(String(sequence)),
 		timestamp: Moq.Time.Timestamp.unscaled(sequence),
 	});
@@ -87,7 +86,7 @@ try {
 	ordered = subscribe(0, 0n);
 	check(await ordered.readFrame(), 0n);
 	// Leave the old-group miss to the relay, as a failed live source does. This loop checks
-	// only that each reader reaches the replacement; the explicit FETCHes below assert the codec.
+	// only that each reader reaches the replacement; the explicit fetches below assert the codec.
 	for (let sequence = 1n; sequence <= 64n; sequence++) {
 		const continued = ordered.readFrame();
 		track.abort(new Moq.Error.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
@@ -105,43 +104,41 @@ try {
 		const requests = track.requests();
 		write(sequence);
 		const future = sequence + 1n;
-		// Serve every request until the round ends, not only the fill asserted here: a relay
-		// moving its range below the replacement's first group asks for the group containing
-		// that time, and an unanswered fill holds back the subscription that asked.
-		const filled = Promise.withResolvers<void>();
+		// Turn down every fill: a relay moving its range below the replacement's first group asks
+		// for history the replacement no longer holds, and an unanswered fill holds back the
+		// subscription that asked. A fetch of the group past the live edge reaching the publisher
+		// before the relay's subscription does asks for it too: kept, as the group written answers it.
 		const serving = (async () => {
 			for (let fill = await requests.requestedFill(); fill; fill = await requests.requestedFill()) {
-				try {
-					if (fill.start < sequence) continue; // history the replacement no longer holds
-					assert.equal(fill.start, future);
-					assert.equal(fill.end, future + 1n);
-					const group = fill.accept(future);
-					if (!group) continue; // already answered by an earlier fill
-					group.writeFrame({
-						payload: new TextEncoder().encode(String(future)),
-						timestamp: Moq.Time.Timestamp.unscaled(future),
-					});
-					group.finish();
-					filled.resolve();
-				} finally {
-					fill.close();
-				}
+				if (fill.start === future) continue;
+				assert(fill.start < sequence, `asked to fill ${fill.start}, past the replacement's ${sequence}`);
+				fill.close();
 			}
 		})();
-		serving.then(() => filled.reject(new Error("replacement stopped serving its missing group")), filled.reject);
 		const next: Moq.Track.Ordered = subscribe(index + 1, sequence);
 		try {
-			// Explicitly fetch the next group so this always crosses FETCH in both directions.
-			// The live subscription may also ask for the old group's tail, but its fill alone
-			// could be served by SUBSCRIBE, hiding a broken FETCH decoder.
+			// Explicitly fetch the group past the live edge so the viewer's leg always carries a
+			// bounded SUBSCRIBE. The relay's subscription for `next` already covers the group, so
+			// nothing bounded goes upstream here; the CLI FETCH history rounds fetch from each
+			// publisher through the relay. It waits for the group, as any SUBSCRIBE does, so it is still
+			// out when the publisher writes the group. Whether the relay or the viewer's own copy holds
+			// it then depends on which the request reached first; the Rust
+			// `relay_exact_position_fetch_past_live_edge_waits_for_the_group` pins the relay's wait.
 			const fetching: Promise<Moq.Group.Consumer> = active[index + 1].track("value").fetchGroup(future);
-			const [resumed, , fetched] = await Promise.all([
-				continued,
-				reach(next, sequence),
-				fetching,
-				filled.promise,
-			]);
+			let settled = false;
+			fetching.then(
+				() => {
+					settled = true;
+				},
+				() => {
+					settled = true;
+				},
+			);
+			const [resumed] = await Promise.all([continued, reach(next, sequence)]);
 			check(resumed, sequence);
+			assert(!settled, "a fetch past the live edge waits for its group");
+			write(future);
+			const fetched = await fetching;
 			try {
 				assert.equal(fetched.start, future);
 				assert.equal(await fetched.readString(), String(future));
@@ -160,7 +157,7 @@ try {
 		ordered = next;
 	}
 	for (const request of following) assert.equal(request.closed.peek(), undefined);
-	console.log("replacement automatic=64 immediate=2 resumed=2 missing-group-fetch=2");
+	console.log("replacement automatic=64 immediate=2 resumed=2 past-edge-fetch=2");
 } finally {
 	ordered?.close();
 	for (const request of following) request.close();

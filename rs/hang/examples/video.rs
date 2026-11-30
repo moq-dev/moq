@@ -69,8 +69,7 @@ fn create_track(broadcast: &mut moq_net::broadcast::Producer) -> anyhow::Result<
 		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 		.context("the track already exists")?;
 	// This catalog never changes, so its one group starts at zero, where the media's timeline does.
-	let mut group = catalog_track.append_group(moq_net::Timestamp::ZERO)?;
-	group.write_frame(moq_net::Timestamp::ZERO, catalog.to_json()?)?;
+	let group = catalog_track.append_group(moq_net::Timestamp::ZERO, catalog.to_json()?)?;
 	group.finish()?;
 
 	// Actually create the media track now.
@@ -95,7 +94,7 @@ async fn run_broadcast(origin: moq_net::origin::Producer) -> anyhow::Result<()> 
 	// Wrap in a Producer for keyframe-based group management.
 	let mut producer = moq_mux::container::Producer::new(
 		track,
-		moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 	);
 
 	// Not real frames of course. The first frame is a keyframe and starts the first group.

@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { Duration, Elapsed, timeout, yieldNow } from "@moq/clock";
+import { Duration, Elapsed, Instant, timeout, yieldNow } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
 import { type Getter, Signal } from "@moq/signals";
 import type { RouteOptions } from "../announced.ts";
@@ -18,7 +18,6 @@ import {
 	Skipped,
 	StreamCode,
 	StreamError,
-	TimestampMismatch,
 	toTransport,
 } from "../error.ts";
 import type { Consumer as GroupConsumer } from "../group.ts";
@@ -307,7 +306,7 @@ test("an announce consumer closed while its stream opens sends nothing on it", a
 	} as unknown as WebTransport;
 	const subscriber = new Subscriber(quic, Version.DRAFT_06, toHop(1n));
 
-	const announced = subscriber.routes(Path.Pattern.subtree(Path.from("room")));
+	const announced = subscriber.routes(Path.from("room"));
 	announced.close();
 	// The slot frees up only after the consumer left.
 	opening.resolve();
@@ -462,6 +461,30 @@ test("an update moves the route in place, even from another publisher", async ()
 	subscriber.close();
 });
 
+for (const [name, v] of [
+	["lite-06", Version.DRAFT_06],
+	["lite-07", Version.DRAFT_07],
+] as const) {
+	test(`a starred claim is kept on record but never listed on ${name}`, async () => {
+		const { subscriber, send, ok, settle } = announceHarness(v);
+		const announced = subscriber.routes();
+		await settle();
+		await ok();
+
+		// No origin accepts a `*`, so a listing never reports one; its id still retires cleanly.
+		const room = Path.from("room/ok");
+		await send((w) => claimer(v)(w, Path.from("room/*"), { identity: Identity.random(), hops: [PUBLISHER_A] }));
+		await send((w) => claimer(v)(w, room, { identity: Identity.random(), hops: [PUBLISHER_A] }));
+		expect(await announced.next()).toMatchObject({ prefix: room, kind: "start" });
+		await send((w) => encodeAnnounceBroadcast(w, { status: "endedId", id: 0n }, v));
+		await send((w) => encodeAnnounceBroadcast(w, { status: "endedId", id: 1n }, v));
+		expect(await announced.next()).toMatchObject({ prefix: room, kind: "end" });
+
+		announced.close();
+		subscriber.close();
+	});
+}
+
 test("a lite-07 restart replaces the identity, and the next consume subscribes fresh", async () => {
 	const { subscriber, send, ok, settle } = announceHarness(Version.DRAFT_07);
 	const announced = subscriber.routes();
@@ -516,7 +539,7 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	const grant = new Signal<Grant | undefined>(subscribe("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, grant);
 	const everything = subscriber.routes();
-	const a = subscriber.routes(Path.Pattern.subtree(Path.from("a")));
+	const a = subscriber.routes(Path.from("a"));
 	await settle();
 	await ok();
 	await send((w) => encodeAnnounceBroadcast(w, { status: "synced", prefix: 0n }, v));
@@ -525,7 +548,7 @@ test("a lite-07 region granted under a wider prefix syncs at the next answer", a
 	expect(a.synced.peek()).toBe(true);
 
 	grant.set(subscribe("a", "b"));
-	const b = subscriber.routes(Path.Pattern.subtree(Path.from("b")));
+	const b = subscriber.routes(Path.from("b"));
 	await settle();
 	expect(b.synced.peek()).toBe(false);
 	// The whole tree holds `b`, which may already be in the peer's answer; `a` cannot gain from it.
@@ -589,9 +612,7 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 	});
 	const signal = new Signal<Grant | undefined>(grant("a"));
 	const { subscriber, send, ok, settle } = announceHarness(v, 1n, signal);
-	const readers = Array.from({ length: 17 }, (_, i) =>
-		subscriber.routes(Path.Pattern.subtree(Path.from(`a/${i}${"x".repeat(4000)}`))),
-	);
+	const readers = Array.from({ length: 17 }, (_, i) => subscriber.routes(Path.from(`a/${i}${"x".repeat(4000)}`)));
 	// The first reader is asked for alone, and the rest then move the ask to the root.
 	await settle();
 	await ok();
@@ -604,7 +625,7 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 	signal.set(grant("a", "b"));
 	// Noticed before the reader arrives, while no reader's prefix holds `b`.
 	await settle();
-	const b = subscriber.routes(Path.Pattern.subtree(Path.from("b")));
+	const b = subscriber.routes(Path.from("b"));
 	await settle();
 	expect(b.synced.peek()).toBe(false);
 	await ok();
@@ -621,10 +642,10 @@ test("a lite-07 grant change under a coarsened ask holds the readers that arrive
 test("a lite-07 unresolved claim outlives another prefix's removal", async () => {
 	const v = Version.DRAFT_07;
 	const { subscriber, send, ok, settle, sessionEnded } = announceHarness(v);
-	const a = subscriber.routes(Path.Pattern.subtree(Path.from("a")));
+	const a = subscriber.routes(Path.from("a"));
 	await settle();
 	await ok();
-	const b = subscriber.routes(Path.Pattern.subtree(Path.from("b")));
+	const b = subscriber.routes(Path.from("b"));
 	await settle();
 	await ok();
 
@@ -1071,7 +1092,7 @@ test.each([Version.DRAFT_02, Version.DRAFT_06])(
 		const { subscriber, send, sessionEnded, settle } = announceHarness(version);
 		// Each half fits on the wire alone; the joined path is one byte over.
 		const half = Path.from("x".repeat(Path.MAX_BYTES / 2));
-		const announced = subscriber.routes(Path.Pattern.subtree(half));
+		const announced = subscriber.routes(half);
 		await settle();
 
 		if (version === Version.DRAFT_02) {
@@ -1659,12 +1680,11 @@ test("a group that beats its track info waits for it", async () => {
 	}
 });
 
-// A lite-07 FRAME: the payload size plus one, the unsigned timestamp delta, then the first `sent`
-// bytes of the payload.
-function liteFrame(delta: number, payload: Uint8Array, sent = payload.byteLength): Promise<Uint8Array> {
+// A group's first lite-07 FRAME: the payload size plus one, then the first `sent` bytes of the
+// payload. Its timestamp is the group's start, so it carries no delta.
+function liteFrame(payload: Uint8Array, sent = payload.byteLength): Promise<Uint8Array> {
 	return Writer.collect(Version.DRAFT_07, async (w) => {
 		await w.u53(payload.byteLength + 1);
-		await w.u62(BigInt(delta));
 		if (sent > 0) await w.write(payload.subarray(0, sent));
 	});
 }
@@ -1708,7 +1728,7 @@ test.each([
 
 		const first = handStream(version);
 		const frame = hasLengthFirst(version)
-			? await liteFrame(300, new Uint8Array([1]))
+			? await liteFrame(new Uint8Array([1]))
 			: await Writer.collect(version, async (w) => {
 					await w.u62(600n);
 					await w.u53(1);
@@ -1752,7 +1772,7 @@ test("lite-07: a group reset after its header settles the end without a drop", a
 		await respond(request, version, [{ start: answer(version, 0n) }]);
 
 		const reset = handStream(version);
-		reset.write(await liteFrame(0, new Uint8Array([1])));
+		reset.write(await liteFrame(new Uint8Array([1])));
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), reset.reader);
 		const group = await track.recvGroup();
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
@@ -1770,6 +1790,113 @@ test("lite-07: a group reset after its header settles the end without a drop", a
 		request.inbound.close();
 		expect(await track.recvGroup()).toBeUndefined();
 		expect(await track.closed).toBeNull();
+	} finally {
+		track.close();
+		subscriber.close();
+		installed.close();
+	}
+});
+
+// Lite-06: Chromium can lose the reset of a Group Stream, leaving it open after its data forever, and
+// lite-06 names no drop to account for the group. Once the publisher ended the subscription and the
+// grace passed with the stream delivering nothing, the group ends with an error a reader can fetch
+// from, and the subscription ends; a stream still delivering within each grace is waited for.
+test("lite-06: a group stream silent for the grace after the end is ended with an error", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const version = Version.DRAFT_06;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const consumer = subscriber.consume(Path.from("room")).track("video");
+	const track = consumer.subscribe();
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		const subscribe = await opened(1);
+		await subscribe.reading;
+		await respond(subscribe, version, [{ start: answer(version, 0n) }]);
+
+		const lost = handStream(version);
+		lost.write(
+			await Writer.collect(version, async (w) => {
+				await w.u62(0n);
+				await w.u53(1);
+				await w.write(new Uint8Array([1]));
+			}),
+		);
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
+		const group = await track.recvGroup();
+		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
+
+		await respond(subscribe, version, [{ end: new SubscribeEnd(1n) }], true);
+		await drainReactions();
+		// Within the grace the stream may still deliver its end.
+		await clock.advance(GRACE.div(2));
+		expect(group?.closed.peek()).toBeUndefined();
+
+		await clock.advance(GRACE);
+		await running;
+		const err = await group?.closed;
+		expect(err).toMatchObject({ code: StreamCode.DeliveryTimeout });
+		expect(await track.recvGroup()).toBeUndefined();
+
+		// The reader that still wants the group asks upstream again, and gets it whole.
+		const fetch = consumer.fetchGroup(0n);
+		await opened(2);
+		await answerTrackInfo(streams[2], version, 1000);
+		const request = await opened(3);
+		await request.reading;
+		request.inbound.enqueue(new Uint8Array([0, 1, 1]));
+		request.inbound.close();
+		expect((await (await fetch).readFrame())?.payload).toEqual(new Uint8Array([1]));
+	} finally {
+		track.close();
+		subscriber.close();
+		installed.close();
+	}
+});
+
+// Lite-06: a Group Stream still delivering past the subscription's end, each frame within the grace of
+// the one before, is waited for and finishes whole.
+test("lite-06: a group stream still delivering after the end finishes whole", async () => {
+	const clock = new Manual();
+	const installed = clock.install();
+	const version = Version.DRAFT_06;
+	const { quic, streams, opened } = fakeSession();
+	const subscriber = new Subscriber(quic, version, toHop(1n));
+	const track = subscriber.consume(Path.from("room")).track("video").subscribe();
+	try {
+		await opened(0);
+		await answerTrackInfo(streams[0], version, 1000);
+		const request = await opened(1);
+		await request.reading;
+		await respond(request, version, [{ start: answer(version, 0n) }]);
+
+		const slow = handStream(version);
+		const frame = (delta: bigint, byte: number) =>
+			Writer.collect(version, async (w) => {
+				await w.u62(delta);
+				await w.u53(1);
+				await w.write(new Uint8Array([byte]));
+			});
+		slow.write(await frame(0n, 1));
+		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), slow.reader);
+		const group = await track.recvGroup();
+		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
+
+		await respond(request, version, [{ end: new SubscribeEnd(1n) }], true);
+		await drainReactions();
+		// Three grace periods in all, with a frame inside each.
+		for (const byte of [2, 3, 4]) {
+			await clock.advance(GRACE.mul(3).div(4));
+			slow.write(await frame(0n, byte));
+			expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([byte]));
+			expect(group?.closed.peek()).toBeUndefined();
+		}
+		slow.finish();
+		await running;
+		expect(await group?.closed).toBeNull();
+		expect(await track.recvGroup()).toBeUndefined();
 	} finally {
 		track.close();
 		subscriber.close();
@@ -1796,7 +1923,7 @@ test("a reset without its code ends the group", async () => {
 		await respond(request, version, [{ start: answer(version, 0n) }]);
 
 		const first = handStream(version);
-		first.write(await liteFrame(300, new Uint8Array([1])));
+		first.write(await liteFrame(new Uint8Array([1])));
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 3n }), first.reader);
 		const group = await track.recvGroup();
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
@@ -1832,14 +1959,14 @@ test.each(["before", "after", "without", "overtaking"] as const)(
 				await respond(request, version, [drop]);
 				await drainReactions();
 				const late = handStream(version);
-				late.write(await liteFrame(300, new Uint8Array([1])));
+				late.write(await liteFrame(new Uint8Array([1])));
 				await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), late.reader);
 				request.inbound.close();
 				await expect(fetch).rejects.toMatchObject({ code: StreamCode.TooFarBehind });
 				return;
 			}
 			const stream = handStream(version);
-			stream.write(await liteFrame(300, new Uint8Array([1])));
+			stream.write(await liteFrame(new Uint8Array([1])));
 			const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), stream.reader);
 			const group = await fetch;
 			expect((await group.readFrame())?.payload).toEqual(new Uint8Array([1]));
@@ -1889,7 +2016,7 @@ test.each([
 			await drainReactions();
 		}
 		const lost = handStream(version);
-		lost.write(await liteFrame(0, new Uint8Array([1])));
+		lost.write(await liteFrame(new Uint8Array([1])));
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
 		let group: GroupConsumer | undefined;
 		if (order === "after") {
@@ -1941,12 +2068,12 @@ test("a drop during a duplicate wait lets go of a stream whose reset was lost", 
 
 		// The copy still arriving, then a stream of the same group that waits on it.
 		const first = handStream(version);
-		first.write(await liteFrame(0, new Uint8Array([1])));
+		first.write(await liteFrame(new Uint8Array([1])));
 		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), first.reader);
 		const group = await track.recvGroup();
 		expect((await group?.readFrame())?.payload).toEqual(new Uint8Array([1]));
 		const lost = handStream(version);
-		lost.write(await liteFrame(0, new Uint8Array([1])));
+		lost.write(await liteFrame(new Uint8Array([1])));
 		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
 		await drainReactions();
 
@@ -1999,7 +2126,7 @@ test("a stream a drop overtook holds no end after it takes a failed copy's group
 		await respond(request, version, [{ drop: new SubscribeDrop({ start: 0n, end: 1n, error: StreamCode.Old }) }]);
 		await drainReactions();
 		const lost = handStream(version);
-		lost.write(await liteFrame(0, new Uint8Array([1])));
+		lost.write(await liteFrame(new Uint8Array([1])));
 		void subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), lost.reader);
 		await drainReactions();
 
@@ -2051,7 +2178,7 @@ test("a duplicate wait does not hold the end", async () => {
 		// A copy of group 0 this subscription's tail does not count, still arriving.
 		const other = hooks.receiveGroup(entry.track, { start: 0n, offset: 0 });
 		const duplicate = handStream(version);
-		duplicate.write(await liteFrame(0, new Uint8Array([1])));
+		duplicate.write(await liteFrame(new Uint8Array([1])));
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 0n }), duplicate.reader);
 		await drainReactions();
 		expect(entry.tail.reading).toBe(false);
@@ -2093,7 +2220,7 @@ test("a stream whose gap the grace gave up on still holds the end", async () => 
 		}
 
 		const late = handStream(version);
-		late.write(await liteFrame(0, new Uint8Array([1])));
+		late.write(await liteFrame(new Uint8Array([1])));
 		const running = subscriber.runGroup(new Group({ subscribe: 0n, key: 1n }), late.reader);
 		await drainReactions();
 		await respond(request, version, [{ end: new SubscribeEnd(4n) }]);
@@ -2133,7 +2260,7 @@ test("a malformed lite-07 group stream ends only its group", async () => {
 
 		const zero = new TextEncoder().encode("zero");
 		const first = handStream(version);
-		first.write(await liteFrame(300, zero));
+		first.write(await liteFrame(zero));
 		// A zero Payload Length, the End, then a byte where only the FIN may follow.
 		first.write(
 			await Writer.collect(version, async (w) => {
@@ -2182,8 +2309,8 @@ test("a lite-07 GROUP_END accounts for the starts inside its group's span", asyn
 		await (await opened(1)).reading;
 
 		const stream = handStream(version);
-		// Frame 0 at the group's start, delta 0, then the End 500 past it.
-		stream.write(await liteFrame(0, new Uint8Array([1])));
+		// Frame 0 at the group's start, then the End 500 past it.
+		stream.write(await liteFrame(new Uint8Array([1])));
 		stream.write(
 			await Writer.collect(version, async (w) => {
 				await w.u53(0);
@@ -3131,7 +3258,10 @@ test.each([0, 5, 9000])("a received group numbers its frames from transport offs
 		await opened(0);
 		await answerTrackInfo(streams[0], version, 1000);
 		await (await opened(1)).reading;
-		await subscriber.runGroup(new Group({ subscribe: 0n, key: 0n, frameStart }), await groupStream(1000, version));
+		await subscriber.runGroup(
+			new Group({ subscribe: 0n, key: 0n, frameStart }),
+			await groupStream(1000, version, frameStart),
+		);
 		const late = consumer.subscribe({ ranges: [{}] });
 		try {
 			for (const reader of [early, late]) {
@@ -3151,8 +3281,10 @@ test.each([0, 5, 9000])("a received group numbers its frames from transport offs
 	}
 });
 
-// A group stream carrying one frame at `timestamp` (zigzag delta from 0) in the track's scale.
-async function groupStream(timestamp: number, version: Version = Version.DRAFT_07): Promise<Reader> {
+// A group stream carrying one frame at `timestamp` in the track's scale: a zigzag delta from 0
+// before lite-07, and on lite-07 none from frame 0, which sits at its group's start, or else an
+// unsigned delta from that start (0 here).
+async function groupStream(timestamp: number, version: Version = Version.DRAFT_07, frameStart = 0): Promise<Reader> {
 	const chunks: Uint8Array[] = [];
 	const writer = new Writer(
 		new WritableStream<Uint8Array>({ write: (chunk) => void chunks.push(new Uint8Array(chunk)) }),
@@ -3161,7 +3293,8 @@ async function groupStream(timestamp: number, version: Version = Version.DRAFT_0
 	// Lite-07 leads with the size plus one; earlier versions end the header with the size.
 	const lengthFirst = hasLengthFirst(version);
 	if (lengthFirst) await writer.u53(2);
-	await writer.u62(BigInt(timestamp) * 2n);
+	if (!lengthFirst) await writer.u62(BigInt(timestamp) * 2n);
+	else if (frameStart !== 0) await writer.u62(BigInt(timestamp));
 	if (!lengthFirst) await writer.u53(1);
 	await writer.write(new Uint8Array([0]));
 	return new Reader(
@@ -3207,30 +3340,6 @@ test.each([Version.DRAFT_05, Version.DRAFT_06])("version %p passes received time
 		]);
 		expect((await track.info()).timescale).toBe(Timescale.MILLI);
 		expect(track.closed.peek()).toBeUndefined();
-	} finally {
-		track.close();
-		broadcast.close();
-		subscriber.close();
-	}
-});
-
-// Lite-07 timestamps are media time, so a received group is checked like a local write.
-test("a lite-07 rewind is refused", async () => {
-	const version = Version.DRAFT_07;
-	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, version, toHop(1n));
-	const broadcast = subscriber.consume(Path.from("room"));
-	const track = broadcast.track("video").subscribe(withMax({ delay: { max: Duration.millis(60_000) } }));
-	try {
-		await opened(0);
-		await answerTrackInfo(streams[0], version, 1000);
-		await (await opened(1)).reading;
-		await subscriber.runGroup(new Group({ subscribe: 0n, key: 4n }), await groupStream(1000, version));
-		// Starts before the group below it, so its stream is stopped with the refusal.
-		const rewound = await groupStream(500, version);
-		const stop = spyOn(rewound, "stop");
-		await subscriber.runGroup(new Group({ subscribe: 0n, key: 5n }), rewound);
-		expect(stop.mock.calls[0]?.[0]).toBeInstanceOf(TimestampMismatch);
 	} finally {
 		track.close();
 		broadcast.close();
@@ -3632,7 +3741,10 @@ test("a stale drop accounts for its groups for good on lite-07", async () => {
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	type Entry = {
 		track: Producer;
-		tail: { covers(start: bigint, end: bigint): boolean; open(key: bigint): { done(): void } };
+		tail: {
+			covers(start: bigint, end: bigint): boolean;
+			open(key: bigint, last?: () => Instant): { done(): void };
+		};
 	};
 	let entry: Entry | undefined;
 	const internal = subscriber as unknown as {
@@ -3666,7 +3778,7 @@ test("a stale drop accounts for its groups for good on lite-07", async () => {
 		// A group stream's header: the tail accounts for it, and the track holds the group.
 		const arrive = (key: bigint) => {
 			if (!entry) throw new Error("no subscription");
-			const read = entry.tail.open(key);
+			const read = entry.tail.open(key, () => Instant.ZERO);
 			return { group: hooks.receiveGroup(entry.track, { start: key, offset: 0 }), read };
 		};
 
@@ -3826,7 +3938,7 @@ test("a skip or final drop replaces an earlier stale one on lite-07", async () =
 		expect(entry.tail.covers(1n, 3n)).toBe(true);
 		expect(entry.tail.covers(4n, 5n)).toBe(true);
 		// Still skipped after the update.
-		expect(() => entry?.track.createGroup(1n)).toThrow(Skipped);
+		expect(() => hooks.createEmpty(entry?.track as Producer, 1n)).toThrow(Skipped);
 	} finally {
 		responses.mockRestore();
 		track.close();
@@ -3875,7 +3987,7 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 			{ drop: new SubscribeDrop({ start: 1n, end: 3n, error: StreamCode.NotFound }) },
 		]);
 		if (!entry) throw new Error("no subscription");
-		entry.track.createGroup(5n).finish();
+		hooks.createEmpty(entry.track, 5n).finish();
 
 		await send([
 			{ drop: new SubscribeDrop({ start: 1n, end: 3n, error: StreamCode.Skip }) },
@@ -3884,8 +3996,8 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 			// Group 5 arrived, so the skip names only 4 and 6.
 			{ drop: new SubscribeDrop({ start: 4n, end: 7n, error: StreamCode.Skip }) },
 		]);
-		expect(() => entry?.track.createGroup(1n)).toThrow(Skipped);
-		expect(() => entry?.track.createGroup(2n)).toThrow(Skipped);
+		expect(() => hooks.createEmpty(entry?.track as Producer, 1n)).toThrow(Skipped);
+		expect(() => hooks.createEmpty(entry?.track as Producer, 2n)).toThrow(Skipped);
 		expect(entry.tail.covers(4n, 7n)).toBe(true);
 		expect(warn).toHaveBeenCalledTimes(1);
 
@@ -4079,26 +4191,6 @@ test.each([
 			expect(err).toBeInstanceOf(StreamError);
 			expect((err as StreamError).code).toBe(StreamCode.NotFound);
 		}
-	} finally {
-		track.close();
-		broadcast.close();
-		subscriber.close();
-	}
-});
-
-// Only a failed write defers to the responses: an update the wire can't carry still fails the
-// track. Lite-05 sends the start group plus one, past the largest u62 here.
-test("an update whose bound the wire can't carry fails the track", async () => {
-	const { quic, streams, opened } = fakeSession();
-	const subscriber = new Subscriber(quic, Version.DRAFT_05, toHop(1n));
-	const broadcast = subscriber.consume(Path.from("room"));
-	const track = broadcast.track("video").subscribe();
-	try {
-		await opened(0);
-		await answerTrackInfo(streams[0], Version.DRAFT_05);
-		await (await opened(1)).reading;
-		track.update({ ranges: [{ start: 2n ** 62n - 1n }] });
-		expect(await track.closed).toBeInstanceOf(RangeError);
 	} finally {
 		track.close();
 		broadcast.close();
@@ -4610,7 +4702,7 @@ test("a cancelled legacy datagram lookup cannot refuse a stream answer arriving 
 // A lite-07 session whose peer the test plays: what the peer sends on its Announce Stream reaches
 // the subscriber in order, as the session delivers it, and each edit the subscriber sends on its
 // own is answered at once. `another` adds a reader, which shares the stream.
-async function routedStream(options?: RouteOptions, scope?: Path.Pattern) {
+async function routedStream(options?: RouteOptions, scope?: Path.Valid) {
 	const version = Version.DRAFT_07;
 	const { quic, opened, closes } = fakeSession();
 	let sent!: ReadableStreamDefaultController<Uint8Array>;
@@ -4665,7 +4757,7 @@ async function routedStream(options?: RouteOptions, scope?: Path.Pattern) {
 		await delivering;
 	};
 
-	const another = async (scope?: Path.Pattern, more?: RouteOptions) => {
+	const another = async (scope?: Path.Valid, more?: RouteOptions) => {
 		const announced = subscriber.routes(scope, more ?? options);
 		await settled();
 		return { announced };
@@ -4858,7 +4950,7 @@ test("a lite-07 stream reports each identity's claim with claims", async () => {
 test("a lite-07 reader of each identity's claim drops an epoch superseded across filings", async () => {
 	const { subscriber, announced, send, settled, another, trackRequest } = await routedStream();
 	const [x, xa] = [Path.from("x"), Path.from("x/a")];
-	const narrow = await another(Path.Pattern.subtree(xa), { claims: true });
+	const narrow = await another(xa, { claims: true });
 	const i = Identity.parse("i");
 	await send({ status: "start", suffix: xa, identity: i, claim: claimOf({ above: 1n, epoch: 1n }) });
 	await send({ status: "start", suffix: x, identity: i, claim: claimOf({ epoch: 2n }) });
@@ -4883,7 +4975,7 @@ test("a lite-07 reader of each identity's claim drops an epoch superseded across
 test("a lite-07 reader below the request ranks a broader claim as above its prefix", async () => {
 	const { subscriber, announced, send, edits, settled, another } = await routedStream();
 	const [x, xa] = [Path.from("x"), Path.from("x/a")];
-	const narrow = await another(Path.Pattern.subtree(xa));
+	const narrow = await another(xa);
 	// The root covers the narrow reader, so its request is the root's alone.
 	expect(edits).toHaveLength(1);
 	const [broad, exact] = [Identity.parse("broad"), Identity.parse("exact")];
@@ -4909,7 +5001,7 @@ test("a lite-07 reader below the request ranks a broader claim as above its pref
 test("a lite-07 reader below the request shows the claim a consume of its prefix takes", async () => {
 	const { subscriber, announced, send, settled, another, trackRequest } = await routedStream();
 	const [x, xa] = [Path.from("x"), Path.from("x/a")];
-	const narrow = await another(Path.Pattern.subtree(xa));
+	const narrow = await another(xa);
 	const [made, filed] = [Identity.parse("made"), Identity.parse("filed")];
 	await send({ status: "start", suffix: x, identity: made, claim: claimOf() });
 	await send({ status: "start", suffix: xa, identity: filed, claim: claimOf({ above: 1n }) });
@@ -4951,7 +5043,7 @@ test("a lite-07 claim ranks by its priority before its cost, and last while it d
 // At the ANNOUNCE_OK answering an edit, both ends drop every claim within a prefix it removed:
 // the peer never ended them, so they go offline, and it tells again what the added prefix covers.
 test("a lite-07 edit drops the claims within a prefix it removed", async () => {
-	const { subscriber, announced, send, edits, settled } = await routedStream(undefined, Path.Pattern.subtree("a/b"));
+	const { subscriber, announced, send, edits, settled } = await routedStream(undefined, Path.from("a/b"));
 	const [ab, abc] = [Path.from("a/b"), Path.from("a/b/c")];
 	expect(edits).toEqual([{ remove: [], add: [{ prefix: ab, hidden: false }] }]);
 	const i = Identity.parse("i");
@@ -4959,7 +5051,7 @@ test("a lite-07 edit drops the claims within a prefix it removed", async () => {
 	expect(await announced.next()).toMatchObject({ prefix: abc, kind: "start" });
 
 	// A wider reader moves the request up, which removes the narrower prefix.
-	const wide = subscriber.routes(Path.Pattern.subtree("a"));
+	const wide = subscriber.routes(Path.from("a"));
 	await settled();
 	expect(edits[1]).toEqual({ remove: [0n], add: [{ prefix: Path.from("a"), hidden: false }] });
 	expect(await announced.next()).toMatchObject({ prefix: abc, kind: "offline" });

@@ -26,12 +26,11 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 }
 
 fn write_group(track: &mut moq_net::track::Producer, key: u64) {
-	let mut group = track.append_next().unwrap();
+	let mut group = track.append_next(payload(key, 0)).unwrap();
 	assert_eq!(group.start, key);
-	let at = Timestamp::from_millis(key).unwrap();
-	for frame in 0..2u64 {
-		group.write_frame(at, payload(key, frame)).unwrap();
-	}
+	group
+		.write_frame(Timestamp::from_millis(key).unwrap(), payload(key, 1))
+		.unwrap();
 	group.finish().unwrap();
 }
 
@@ -128,7 +127,7 @@ async fn history(version: Version, relay: bool, finished: bool) {
 #[kio::test]
 async fn a_range_of_history_reads_its_groups_and_ends() {
 	let mut failures = Vec::new();
-	for version in support::every_version() {
+	for version in support::keyed_versions() {
 		for relay in [false, true] {
 			for finished in [false, true] {
 				if kio::clock::sim::spawn(history(version, relay, finished)).await.is_err() {
@@ -160,7 +159,7 @@ async fn straddling(version: Version, relay: bool) {
 #[kio::test]
 async fn a_range_across_the_live_edge_reads_up_to_its_end() {
 	let mut failures = Vec::new();
-	for version in support::every_version() {
+	for version in support::keyed_versions() {
 		for relay in [false, true] {
 			if kio::clock::sim::spawn(straddling(version, relay)).await.is_err() {
 				failures.push((version, relay));
@@ -194,7 +193,7 @@ async fn back_to_back(version: Version, relay: bool, groups: &[u64], hold: bool)
 #[kio::test]
 async fn one_range_reads_back_to_back_each_complete() {
 	let mut failures = Vec::new();
-	for version in support::every_version() {
+	for version in support::keyed_versions() {
 		for relay in [false, true] {
 			for groups in [&[1, 2][..], &[2, 1, 0][..]] {
 				for hold in [false, true] {
@@ -213,8 +212,8 @@ async fn one_range_reads_back_to_back_each_complete() {
 
 async fn moved_off(version: Version, relay: bool) {
 	let (remote, mut track, _held) = fixture(version, relay).await;
-	let mut open = track.append_next().unwrap();
-	open.write_frame(Timestamp::from_millis(3).unwrap(), payload(3, 0))
+	let mut open = track
+		.append_group(Timestamp::from_millis(3).unwrap(), payload(3, 0))
 		.unwrap();
 	let mut sub = remote
 		.track("video")
@@ -257,7 +256,7 @@ async fn moved_off(version: Version, relay: bool) {
 #[kio::test]
 async fn a_held_history_group_outlives_its_ranges_moving_off_it() {
 	let mut failures = Vec::new();
-	for version in support::every_version() {
+	for version in support::keyed_versions() {
 		for relay in [false, true] {
 			if kio::clock::sim::spawn(moved_off(version, relay)).await.is_err() {
 				failures.push((version, relay));
