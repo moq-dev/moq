@@ -18,7 +18,9 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 			dataset: {},
 			textContent: "",
 			classList: {
-				add: (...names: string[]) => names.forEach((name) => classes.add(name)),
+				add: (...names: string[]) => {
+					for (const name of names) classes.add(name);
+				},
 				remove: (name: string) => classes.delete(name),
 				toggle: (name: string, force: boolean) => (force ? classes.add(name) : classes.delete(name)),
 			},

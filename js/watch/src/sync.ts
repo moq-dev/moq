@@ -845,7 +845,16 @@ export class Sync {
 			// the verdict is this pass's output.
 			const last = member.verdict.peek().kind;
 			const reach = last === "alone" ? Math.min(cap, cap - (cap - target) / 10) : cap;
-			return { member, apart, zero, place, video: effect.get(member.video), target, reach, joined: last === "joined" };
+			return {
+				member,
+				apart,
+				zero,
+				place,
+				video: effect.get(member.video),
+				target,
+				reach,
+				joined: last === "joined",
+			};
 		});
 
 		// Members playing video place the playhead; the rest only follow it. With none, all of them do.
