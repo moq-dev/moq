@@ -8,12 +8,6 @@ use crate::{
 use super::{Message, Version};
 use crate::track::Compression;
 
-// Whole milliseconds rounded up, as `@moq/net` authors them, so a nonzero age or interval never
-// reaches the wire as zero.
-fn ceil_millis(duration: Duration) -> u128 {
-	duration.as_nanos().div_ceil(1_000_000)
-}
-
 // Older JS readers use safe integer milliseconds; larger legacy ages mean no limit.
 const LEGACY_UNLIMITED: u64 = (1u64 << 53) - 1;
 
@@ -227,9 +221,13 @@ impl<'a> Message<'a> for TrackInfo {
 		super::subscribe::pad_group_order(w, version)?;
 		let encoded = match (version, self.max_age) {
 			(Version::Lite05 | Version::Lite06, None) => LEGACY_UNLIMITED,
-			(Version::Lite05 | Version::Lite06, Some(age)) => ceil_millis(age).min(u128::from(LEGACY_UNLIMITED)) as u64,
+			// Whole milliseconds rounded up, as `@moq/net` authors them, so a nonzero age never
+			// reaches the wire as zero.
+			(Version::Lite05 | Version::Lite06, Some(age)) => crate::track::live_millis(age).min(LEGACY_UNLIMITED),
 			(_, None) => 0,
-			(_, Some(age)) => u64::try_from(ceil_millis(age) + 1).map_err(|_| EncodeError::BoundsExceeded)?,
+			(_, Some(age)) => crate::track::live_millis(age)
+				.checked_add(1)
+				.ok_or(EncodeError::BoundsExceeded)?,
 		};
 		w.varint(encoded)?;
 		w.varint(version.wire_timescale(self.timescale).map_or(0, u64::from))?;
@@ -237,7 +235,9 @@ impl<'a> Message<'a> for TrackInfo {
 			w.varint(self.refresh.ratio.map_or(0, |ratio| u64::from(ratio) + 1))?;
 			let interval = match self.refresh.interval {
 				None => 0,
-				Some(interval) => u64::try_from(ceil_millis(interval) + 1).map_err(|_| EncodeError::BoundsExceeded)?,
+				Some(interval) => crate::track::live_millis(interval)
+					.checked_add(1)
+					.ok_or(EncodeError::BoundsExceeded)?,
 			};
 			w.varint(interval)?;
 		}

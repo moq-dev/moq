@@ -3135,7 +3135,8 @@ mod tests {
 		assert_eq!(frame[""].publisher.bytes, 5);
 		let deep = ["acme"; Path::MAX_PARTS + 1].join("/");
 		let subscribing = acme
-			.track(&prefix_track(moq_net::Path::new(deep.as_str()).unwrap()))
+			// No `Path` holds it, so the name is spelled as `prefix_track` would.
+			.track(&format!("{deep}/{}", prefix_track(Path::empty())))
 			.expect("track")
 			.subscribe(None);
 		drive_tick().await;
