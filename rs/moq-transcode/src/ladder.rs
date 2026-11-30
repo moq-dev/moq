@@ -130,6 +130,18 @@ impl Ladder {
 	pub fn rungs(&self) -> &[Rung] {
 		&self.rungs
 	}
+
+	/// The rungs this ladder yields from a source catalog's `video`, lowest first:
+	/// those strictly below the rendition a transcode decodes, on a host that decodes
+	/// every codec this crate supports.
+	///
+	/// Pure, so a caller can know what a transcode would publish without running one.
+	/// Empty while that rendition has no size yet, and when it is too small or too
+	/// cheap for any rung. A host lacking its decoder transcodes another rendition,
+	/// whose ladder can differ.
+	pub fn yields(&self, video: &hang::catalog::Video) -> Vec<Rung> {
+		crate::catalog::yields(self, video)
+	}
 }
 
 impl Default for Ladder {

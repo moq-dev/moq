@@ -204,6 +204,29 @@ pub(crate) async fn choose_source(video: &Video, decoders: &mut Decoders) -> Res
 	}
 }
 
+/// The rungs `ladder` yields from `video`, decoding what [`choose_source`] picks
+/// on a host that decodes every supported codec. Empty until that rendition can be
+/// sized, and when it admits no rung.
+pub(crate) fn yields(ladder: &Ladder, video: &Video) -> Vec<crate::Rung> {
+	let Some((name, source)) = video
+		.ranked()
+		.filter(|(_, config)| config.broadcast.is_none())
+		.find(|(_, config)| codec(config).is_some())
+	else {
+		return Vec::new();
+	};
+	// A rendition that can't be sized, or whose frame rate the encoder refuses,
+	// starts no rung.
+	resolve_rungs(ladder, name, source)
+		.map(|resolved| {
+			resolved
+				.into_iter()
+				.map(|rung| crate::Rung::new(rung.short_side, rung.bitrate))
+				.collect()
+		})
+		.unwrap_or_default()
+}
+
 /// Re-pick the source rendition for a new snapshot, preferring the one already
 /// chosen while it is still on offer.
 ///
@@ -891,6 +914,102 @@ mod tests {
 		assert_eq!(names.mint(360), "video/360p.2");
 		assert_eq!(names.mint(360), "video/360p.3");
 		assert_eq!(names.mint(120), "video/120p.2");
+	}
+
+	/// [`Ladder::yields`] names exactly the rungs a transcode resolves on a host that
+	/// decodes everything: the choice of source and every filter on it.
+	#[tokio::test]
+	async fn yields_what_a_transcode_resolves() {
+		let ladder = crate::Config::default().ladder;
+		let mut dimensionless = source(1920, 1080, None);
+		dimensionless.coded_width = None;
+		let mut remote = source(1920, 1080, None);
+		remote.broadcast = Some(Relative::new("../other.hang").unwrap());
+		let mut vp9 = source(1920, 1080, None);
+		vp9.codec = VideoCodec::Unknown("vp09.00.10.08".to_string());
+		let mut disabled = source(1920, 1080, None);
+		disabled.enabled = false;
+		let mut unrated = source(1920, 1080, None);
+		unrated.framerate = Some(f64::NAN);
+		let capped = ladder.rungs()[2].bitrate.as_bps();
+
+		/// A case's name, its renditions, and the short sides it yields.
+		type Case = (&'static str, Vec<(&'static str, VideoConfig)>, Vec<u32>);
+		let cases: Vec<Case> = vec![
+			(
+				"landscape",
+				vec![("video", source(1920, 1080, None))],
+				vec![240, 360, 480, 720],
+			),
+			(
+				"portrait",
+				vec![("video", source(1080, 1920, None))],
+				vec![240, 360, 480, 720],
+			),
+			("narrow portrait", vec![("video", source(320, 1080, None))], vec![240]),
+			(
+				"equal, unknown rate",
+				vec![("video", source(1280, 720, None))],
+				vec![240, 360, 480],
+			),
+			(
+				"equal, lower rate",
+				vec![("video", source(1280, 720, Some(9_000_000)))],
+				vec![240, 360, 480, 720],
+			),
+			// At the 480p rung's own maximum, which it must undercut.
+			(
+				"bitrate-capped",
+				vec![("video", source(1920, 1080, Some(capped)))],
+				vec![240, 360],
+			),
+			("too small", vec![("video", source(320, 180, None))], vec![]),
+			(
+				"best first",
+				vec![("low", source(640, 360, None)), ("high", source(1920, 1080, None))],
+				vec![240, 360, 480, 720],
+			),
+			("unsized waits", vec![("video", dimensionless.clone())], vec![]),
+			(
+				"unsized ranks last",
+				vec![("low", source(640, 360, None)), ("unsized", dimensionless)],
+				vec![240],
+			),
+			(
+				"remote skipped",
+				vec![("low", source(640, 360, None)), ("remote", remote)],
+				vec![240],
+			),
+			(
+				"unsupported skipped",
+				vec![("low", source(640, 360, None)), ("vp9", vp9)],
+				vec![240],
+			),
+			(
+				"enabled first",
+				vec![("low", source(640, 360, None)), ("off", disabled)],
+				vec![240],
+			),
+			("unusable rate", vec![("video", unrated)], vec![]),
+			("empty", vec![], vec![]),
+		];
+		for (case, renditions, expected) in cases {
+			let mut video = Video::default();
+			for (name, config) in renditions {
+				video.renditions.insert(name.to_string(), config);
+			}
+			let yielded = ladder.yields(&video);
+			let resolved = match choose_source(&video, &mut decodes_all()).await {
+				Ok((name, config)) => resolve_rungs(&ladder, &name, &config)
+					.map(|rungs| rungs.iter().map(|rung| (rung.short_side, rung.bitrate)).collect())
+					.unwrap_or_default(),
+				Err(_) => Vec::new(),
+			};
+			let pairs: Vec<_> = yielded.iter().map(|rung| (rung.short_side, rung.bitrate)).collect();
+			assert_eq!(pairs, resolved, "{case}");
+			let sides: Vec<_> = yielded.iter().map(|rung| rung.short_side).collect();
+			assert_eq!(sides, expected, "{case}");
+		}
 	}
 
 	#[tokio::test]
