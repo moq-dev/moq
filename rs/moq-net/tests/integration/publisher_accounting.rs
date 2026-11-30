@@ -21,8 +21,9 @@ use crate::support::keys;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Long enough for every reader to park on whatever it still waits for.
-const SETTLE: Duration = Duration::from_secs(1);
+/// Long enough for every reader to park on whatever it still waits for, past a relay's
+/// arrival grace (one second), so a pending key is not merely still within it.
+const SETTLE: Duration = Duration::from_secs(3);
 
 fn origin(hop: u64, pool: cache::Pool) -> origin::Producer {
 	let mut config = origin::Config::new(std::num::NonZeroU64::new(hop).unwrap());
@@ -43,8 +44,12 @@ enum Step {
 	Create(u64),
 	Append(u64),
 	Finish,
-	/// Keep a `Requests` handle that refuses every fill.
+	/// Keep a `Requests` handle that names every fill's groups dropped.
+	Drop,
+	/// Keep a `Requests` handle that refuses every fill for now, recording nothing.
 	Refuse,
+	/// Keep a `Requests` handle that lets every fill go unanswered.
+	Ignore,
 }
 
 struct Case {
@@ -82,11 +87,17 @@ impl Publisher {
 					producer.append_group(at(key), vec![0u8; 64]).unwrap().finish().unwrap();
 				}
 				Step::Finish => self.finished = Some(self.producer.take().unwrap().finish().unwrap()),
-				Step::Refuse => {
+				Step::Drop | Step::Refuse | Step::Ignore => {
+					let step = *step;
 					let requests = self.producer.as_ref().unwrap().requests();
 					self.requests.push(kio::clock::sim::spawn(async move {
 						while let Ok(fill) = requests.requested_fill().await {
-							fill.drop_groups(fill.start().group..fill.end());
+							let groups = fill.start().group..fill.end();
+							match step {
+								Step::Drop => fill.drop_groups(groups),
+								Step::Refuse => fill.refuse_groups(groups, moq_net::Error::NotFound),
+								_ => drop(fill),
+							}
 						}
 					}));
 				}
@@ -102,7 +113,6 @@ fn describe(item: &Item) -> String {
 		_ => "another item".to_string(),
 	}
 }
-
 
 /// Coalesce adjacent gaps of the same kind, which a relay may split differently.
 fn coalesce(items: Vec<String>) -> Vec<String> {
@@ -318,13 +328,42 @@ async fn out_of_order_creates_stay_pending_until_finished() {
 	.await;
 }
 
-/// A fill handler refusing every key is what a reader learns of each missed key.
+/// A fill handler dropping every key is what a reader learns of each missed key.
+#[kio::test]
+async fn a_dropping_handler_reports_not_found() {
+	check(Case {
+		name: "dropping handler",
+		pool: unbounded,
+		before: &[Step::Drop, Step::Create(3), Step::Create(5)],
+		after: &[Step::Finish],
+		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
+		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+	})
+	.await;
+}
+
+/// A fill handler refusing every key for now is a gap for the reader that asked, and never
+/// holds its read.
 #[kio::test]
 async fn a_refusing_handler_reports_not_found() {
 	check(Case {
 		name: "refusing handler",
 		pool: unbounded,
 		before: &[Step::Refuse, Step::Create(3), Step::Create(5)],
+		after: &[Step::Finish],
+		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
+		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],
+	})
+	.await;
+}
+
+/// A fill handler letting every fill go unanswered names its keys dropped.
+#[kio::test]
+async fn an_unanswering_handler_reports_not_found() {
+	check(Case {
+		name: "unanswering handler",
+		pool: unbounded,
+		before: &[Step::Ignore, Step::Create(3), Step::Create(5)],
 		after: &[Step::Finish],
 		early: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5"],
 		ordered: &["gap 0..3 not found", "group 3", "gap 4..5 not found", "group 5", "end"],

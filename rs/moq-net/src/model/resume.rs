@@ -1383,6 +1383,17 @@ impl Subscriber {
 		Idle::disarm(&mut self.idle);
 	}
 
+	/// An ordered read told `keys` as a gap: a copy whose own publisher still owes them stops
+	/// holding the read on them; see [`track::Subscriber::settle_own`].
+	pub(super) fn settle_own(&mut self, keys: std::ops::Range<u64>) {
+		for copy in self.reader().copies.iter_mut() {
+			if let Sub::Ready(sub) = &mut copy.sub {
+				sub.settle_own(keys.clone());
+			}
+		}
+		Idle::disarm(&mut self.idle);
+	}
+
 	/// The parts of `groups` this reader knows were skipped, by any copy it holds. A skip is
 	/// final for the whole track, so an outer front reading this one as a copy counts what a
 	/// route this front still holds declared, and asks for the rest as it would of any route.

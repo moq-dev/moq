@@ -12509,6 +12509,18 @@ impl Cursor {
 		})
 	}
 
+	/// The first group in `groups` the track still owes (`TrackState::owed`), past what this
+	/// reader told as a gap where the track's own publisher owes it: a fill refusing such a key
+	/// is a gap for this reader alone, recorded nowhere on the track, and the publisher's debt
+	/// has no clock to give it up.
+	fn unanswered(&self, state: &TrackState, groups: ops::Range<u64>) -> Option<u64> {
+		let window = &self.filter.window;
+		match state.anchors.received() {
+			true => state.owed(groups, window),
+			false => (self.record.untold(groups).iter()).find_map(|run| state.owed(run.clone(), window)),
+		}
+	}
+
 	/// Pending while a group in `groups` that the live feed still owes is within the drift
 	/// budget, so a read in key order waits for it; see `TrackState::owed`. A budget
 	/// with no deadline waits until the hole resolves: the group lands, or the track learns
@@ -12541,7 +12553,7 @@ impl Cursor {
 			// The gap's first owed group stands for the rest only under its own budget, so each
 			// stretch under another is judged by its own first.
 			for (run, budget) in drift.budget.runs(floor..groups.end) {
-				let Some(owed) = state.owed(run, window) else {
+				let Some(owed) = self.unanswered(state, run) else {
 					continue;
 				};
 				if state.poll_drifted(owed, &drift.edge.servable, budget, None, waiter) {
@@ -14227,7 +14239,7 @@ impl Subscriber {
 			return true;
 		}
 		let state = cursor.state.read();
-		let Some(owed) = state.owed(groups, &cursor.filter.window) else {
+		let Some(owed) = cursor.unanswered(&state, groups) else {
 			return false;
 		};
 		if let Some(folds) = state.arrivals.folds_at(owed, state.arrival_grace()) {
@@ -14603,11 +14615,32 @@ impl Subscriber {
 
 	/// Record `keys` as served or reported, so no cut or drop of them is reported again.
 	fn settle_range(&mut self, keys: ops::Range<u64>) {
-		let record = match &mut self.inner {
-			Inner::Plain(cursor) => &mut cursor.record,
-			Inner::Resume(_, logical) => &mut logical.record,
-		};
-		record.tell(keys, Report::Settled);
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				cursor.record.tell(keys, Report::Settled);
+				// The walk parked on these keys may now pass them, and nothing notifies it.
+				idle::Idle::disarm(&mut cursor.idle);
+			}
+			Inner::Resume(resume, logical) => {
+				logical.record.tell(keys.clone(), Report::Settled);
+				resume.settle_own(keys);
+			}
+		}
+	}
+
+	/// The ordered read reading this copy told `keys` as a gap. Where the track's own publisher
+	/// still owes them, this copy stops waiting on them (see [`Cursor::unanswered`]); a received
+	/// copy's live feed judges its own debt.
+	pub(super) fn settle_own(&mut self, keys: ops::Range<u64>) {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				if cursor.state.read().own_publisher() {
+					cursor.record.tell(keys, Report::Settled);
+					idle::Idle::disarm(&mut cursor.idle);
+				}
+			}
+			Inner::Resume(resume, _) => resume.settle_own(keys),
+		}
 	}
 
 	/// Pending while a waiting time start below `end` holds back a gap an [`Ordered`] read at
@@ -27790,6 +27823,40 @@ mod test {
 		assert_eq!(drain_ordered(&mut consumer), [0]);
 		producer.skip_groups(1..2);
 		assert_eq!(drain_ordered(&mut consumer), [2]);
+	}
+
+	/// A handler answering an ordered local reader's miss of the keys below a created group
+	/// ends the wait: a refusal is a gap for this reader alone, and a fill dropped unanswered
+	/// is a recorded miss. A handler leaving with its fill answers nothing, so the keys stay
+	/// owed, as with no handler at all.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_local_ordered_reader_ends_its_wait_however_a_handler_answers() {
+		for answer in ["refuse", "drop fill", "drop handler"] {
+			let producer = track_producer("test", None);
+			let dynamic = producer.requests();
+			put(&producer, 3, None);
+			let mut ordered = producer.subscribe(replay().with_range(0..4)).ordered();
+			assert_eq!(items(&mut ordered), ["pending"], "{answer}");
+			let fill = dynamic.requested_fill().now_or_never().unwrap().unwrap();
+			assert_eq!(fill.start().group..fill.end(), 0..3, "{answer}");
+			let want: &[&str] = match answer {
+				"refuse" => {
+					fill.refuse_groups(0..3, Error::Unsupported);
+					&["gap 0..3 (not found)", "group 3"]
+				}
+				"drop fill" => {
+					drop(fill);
+					&["gap 0..3 (not found)", "group 3"]
+				}
+				_ => {
+					drop(dynamic);
+					drop(fill);
+					&["pending"]
+				}
+			};
+			assert_eq!(items(&mut ordered), want, "{answer}");
+		}
 	}
 
 	/// An untimed track with groups 0 and 2..10 keeps delivering: the wall clock gives up
