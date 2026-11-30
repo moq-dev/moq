@@ -918,7 +918,13 @@ type Wire = {
 	// resolves it, null for a resolved-empty range, and the floor its SUBSCRIBE requested.
 	// `resolved` when the publisher placed the start itself, whatever the wire, and `restated` once
 	// an update had it placed afresh (see `hooks.restateTrack`).
-	served?: { start?: bigint | null; requested?: bigint; resolved?: boolean; restated?: boolean };
+	served?: {
+		start?: bigint | null;
+		requested?: bigint;
+		resolved?: boolean;
+		restated?: boolean;
+		feed?: readonly Run[];
+	};
 	// Its upstream said where the live feed is (see `hooks.answerEdge`).
 	edge?: true;
 };
@@ -1092,7 +1098,7 @@ let apart: (producer: Producer, sink: TrackState, history: boolean) => void;
 // Where a session's live feed starts owing groups, if known: it owes none below.
 let feedFloor: (producer: Producer) => bigint | undefined;
 let owedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run & { folds?: Instant }>;
-// A fill's refusal can still be answered by the feed below its declared start.
+// What the live ranges can still deliver, even below their aggregate START when demand widened.
 let unsettledFeedRuns: (producer: Producer, start: bigint, end: bigint) => Iterable<Run>;
 // Whether a wire subscription feeds the producer, so it owes every group it has not accounted for.
 let wireFed: (producer: Producer) => boolean;
@@ -2082,8 +2088,15 @@ export class Producer {
 				grace: producer.#grace(),
 			});
 		};
-		unsettledFeedRuns = (producer, start, end) =>
-			producer.#landing({ start, end, floor: true, grace: undefined }, true);
+		unsettledFeedRuns = function* (producer, start, end) {
+			const feed = producer.#wire?.served?.feed;
+			if (feed === undefined) {
+				yield* producer.#landing({ start, end, floor: true, grace: undefined });
+				return;
+			}
+			for (const run of intersect(feed, start, end))
+				yield* producer.#landing({ ...run, floor: true, grace: undefined }, true);
+		};
 		awaitedRuns = (producer, start, end) =>
 			producer.#wire
 				? owedRuns(producer, start, end)
@@ -3887,6 +3900,7 @@ export class Subscriber {
 		refused: readonly DropRun[];
 		refusalFeed?: Producer;
 		refusalEnd?: End;
+		refusalStart?: number;
 		start: bigint;
 		end?: bigint;
 		revision: number;
@@ -6135,7 +6149,13 @@ export class Subscriber {
 					settles({ ...drop, start: key }, subscriber.#drift().budget, subscriber.#coverage()));
 			return {
 				error: wins ? drop.error : own,
-				changed: [drops.version, refused, subscriber.#state.end, subscriber.#state.closed],
+				changed: [
+					drops.version,
+					refused,
+					subscriber.#state.end,
+					subscriber.#state.closed,
+					subscriber.#state.startChanged,
+				],
 			};
 		};
 		hooks.mayLand = (subscriber, land) => {
@@ -6821,6 +6841,7 @@ export class Subscriber {
 		const refusals = refused.peek();
 		const refusalFeed = refusals.length > 0 ? this.#refusalFeed() : undefined;
 		const refusalEnd = refusalFeed && this.#state.end.peek();
+		const refusalStart = refusalFeed && this.#state.startChanged.peek();
 		const revision = this.#revision;
 		const { budget } = this.#drift();
 		const coverage = this.#coverage();
@@ -6830,6 +6851,7 @@ export class Subscriber {
 			seen.refused !== refusals ||
 			seen.refusalFeed !== refusalFeed ||
 			seen.refusalEnd !== refusalEnd ||
+			seen.refusalStart !== refusalStart ||
 			seen.start !== start ||
 			seen.end !== end ||
 			seen.revision !== revision ||
@@ -6842,6 +6864,7 @@ export class Subscriber {
 			refused: refusals,
 			refusalFeed,
 			refusalEnd,
+			refusalStart,
 			start,
 			end,
 			revision,
@@ -6893,7 +6916,7 @@ export class Subscriber {
 
 	// A fill can answer before the live feed catches up with widened demand. A range START says
 	// where that range begins, so it cannot account for a group another range may still deliver.
-	// A proven copy waits for the feed's group, drop, or end, including below its previous start.
+	// While a demand range can still deliver the group, wait for the feed to account for it.
 	#refusalFeed(): Producer | undefined {
 		const state = this.#state;
 		const producer = state.producer;
@@ -7419,10 +7442,19 @@ export class Subscriber {
 		if (wireFed(producer)) owed.push(...this.#window.runs(max(start, feedFloor(producer) ?? 0n), end));
 		// Only a drop that settles this reader reports the key; a stale verdict under a tighter budget
 		// does not, so the key is still this reader's to give up.
-		const { drops, refused } = this.#state;
+		const { drops } = this.#state;
 		const coverage = this.#coverage();
+		const refusalFeed = this.#refusalFeed();
+		if (refusalFeed) {
+			// A widened feed under the old start can owe keys an ordered reader is aging out.
+			const unconfirmed = intersect(this.#state.refused.peek(), start, end).flatMap((run) => [
+				...unsettledFeedRuns(refusalFeed, run.start, run.end),
+			]);
+			for (const run of unconfirmed) owed.push(...this.#window.runs(run.start, run.end));
+		}
 		for (const run of owed) {
-			const settled = givenUp(drops, refused.peek(), run.start, run.end, (drop) =>
+			const own = this.#confirmedRefusals(run.start, run.end, refusalFeed);
+			const settled = givenUp(drops, own, run.start, run.end, (drop) =>
 				settles(drop, drift.budget, coverage),
 			).filter((drop) => settles({ ...drop, start: max(drop.start, run.start) }, drift.budget, coverage));
 			for (const passed of runGaps(settled, run.start, run.end)) {

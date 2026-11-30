@@ -1044,10 +1044,17 @@ export const hooks: {
 	 * is that subscription's, and ends with it. `resolved` marks a start the publisher placed
 	 * itself, as the Rust `start_resolved`: every older group stays fillable. `restated` marks a
 	 * start its publisher has since placed afresh, as {@link restateTrack} does.
+	 * A wire with per-range STARTs also supplies the spans its demand ranges can deliver.
 	 */
 	startTrack: (
 		producer: Producer,
-		served: { start?: bigint | null; requested?: bigint; resolved?: boolean; restated?: boolean },
+		served: {
+			start?: bigint | null;
+			requested?: bigint;
+			resolved?: boolean;
+			restated?: boolean;
+			feed?: readonly Run[];
+		},
 	) => void;
 	/**
 	 * Mark the start a pre-07 copy's wire subscription declared as placed afresh by an update since:
