@@ -310,30 +310,34 @@ impl Connection {
 		};
 		#[cfg(not(test))]
 		let packet_number_filter = PacketNumberFilter::new(&mut rng);
-		let data = PathData::new(remote, allow_mtud, None, 0, now, rng.random(), &config);
-		let mut path = Path::new(PathId::ZERO, data, now, packet_number_filter);
-		path.local_ip = local_ip;
-		let paths = PathMap::new(PathId::ZERO, path);
-		let cids = PathMap::new(
-			PathId::ZERO,
-			Cids::new(
-				CidState::new(
-					local_cid_len,
-					local_cid_lifetime,
-					now,
-					if pref_addr_cid.is_some() { 2 } else { 1 },
-				),
-				Some(CidQueue::new(rem_cid)),
-			),
-		);
 		let mut this = Self {
 			grease_quic_bit,
 			qlog: config.qlog_sink(),
 			crypto,
 			handshake_cid: loc_cid,
 			rem_handshake_cid: rem_cid,
-			paths,
-			cids,
+			// Built in place: a path is kilobytes, which every move copies
+			paths: PathMap::new(
+				PathId::ZERO,
+				Path::new(
+					PathId::ZERO,
+					PathData::new(remote, allow_mtud, None, 0, now, rng.random(), &config),
+					now,
+					packet_number_filter,
+				),
+			),
+			cids: PathMap::new(
+				PathId::ZERO,
+				Cids::new(
+					CidState::new(
+						local_cid_len,
+						local_cid_lifetime,
+						now,
+						if pref_addr_cid.is_some() { 2 } else { 1 },
+					),
+					Some(CidQueue::new(rem_cid)),
+				),
+			),
 			data_path: PathId::ZERO,
 			multipath: None,
 			path_counter: 0,
@@ -403,6 +407,7 @@ impl Connection {
 			send_rate: this.config.limits.send_rate,
 			..Limits::default()
 		};
+		this.paths[PathId::ZERO].local_ip = local_ip;
 		this.set_limits(rates).expect("rate caps are always valid");
 		if path_validated {
 			this.on_path_validated(PathId::ZERO);
@@ -1899,9 +1904,7 @@ impl Connection {
 		let closed = self.state.is_closed();
 		self.streams.observe_credit(now, closed);
 		// A closed connection sends nothing more, so its wait ends here.
-		self.paths
-			.values_mut()
-			.for_each(|path| path.observe_congestion(now, closed));
+		self.paths.for_each_mut(|path| path.observe_congestion(now, closed));
 	}
 
 	/// Close a connection immediately
@@ -2917,10 +2920,7 @@ impl Connection {
 	/// every path take (RFC 10069 sections 2.5 and 2.6)
 	#[inline]
 	fn max_pto(&self, space: SpaceId) -> Duration {
-		let base = self
-			.paths
-			.values()
-			.fold(Duration::ZERO, |max, p| max.max(p.data.rtt.pto_base()));
+		let base = self.paths.fold(Duration::ZERO, |max, p| max.max(p.data.rtt.pto_base()));
 		base + self.pto_ack_delay(space)
 	}
 
@@ -2984,13 +2984,13 @@ impl Connection {
 			return;
 		};
 		self.heard = self.heard.max(now);
-		if let Some(liveness) = &mut self.liveness
-			&& liveness.heard(now)
-		{
-			debug!("peer is live again");
-			self.streams.waits.wake_stale();
+		if let Some(liveness) = &mut self.liveness {
+			if liveness.heard(now) {
+				debug!("peer is live again");
+				self.streams.waits.wake_stale();
+			}
+			self.arm_liveness(Some(path));
 		}
-		self.arm_liveness(Some(path));
 		// Without multipath, the connection's idle timer covers its one path
 		if self.multipath.is_some() {
 			self.reset_path_idle(now, path);
@@ -3176,12 +3176,13 @@ impl Connection {
 	}
 
 	fn reset_cid_retirement(&mut self) {
-		match self
-			.cids
-			.values_mut()
-			.filter_map(|cids| cids.local.next_timeout())
-			.min()
-		{
+		let mut next: Option<Instant> = None;
+		self.cids.for_each_mut(|cids| {
+			if let Some(at) = cids.local.next_timeout() {
+				next = Some(next.map_or(at, |next| next.min(at)));
+			}
+		});
+		match next {
 			Some(t) => self.timers.set(Timer::PushNewCid, t),
 			None => self.timers.stop(Timer::PushNewCid),
 		}

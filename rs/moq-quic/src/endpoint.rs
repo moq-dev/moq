@@ -198,6 +198,7 @@ impl Endpoint {
 	///
 	/// A response the endpoint sends itself is written to `buf` and described by the
 	/// [`DatagramEvent::Response`].
+	#[inline(never)]
 	pub fn handle(&mut self, now: Instant, received: Received, buf: &mut Vec<u8>) -> Option<DatagramEvent> {
 		let Received {
 			remote,

@@ -51,6 +51,7 @@ pub(crate) struct Cids {
 }
 
 impl Cids {
+	#[inline]
 	pub(super) fn new(local: CidState, remote: Option<CidQueue>) -> Self {
 		Self {
 			local,
@@ -265,7 +266,7 @@ impl Connection {
 	///
 	/// Without multipath, the one path. With no validated path, the current one while it stays
 	/// open.
-	#[inline]
+	#[inline(always)]
 	pub(super) fn choose_data_path(&mut self) -> PathId {
 		// One path leaves nothing to choose, which every transmit of a connection without
 		// multipath relies on

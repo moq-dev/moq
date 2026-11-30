@@ -297,6 +297,7 @@ pub(super) struct Path {
 }
 
 impl Path {
+	#[inline]
 	pub(super) fn new(id: PathId, data: PathData, now: Instant, packet_number_filter: PacketNumberFilter) -> Self {
 		Self {
 			id,
@@ -588,6 +589,21 @@ impl<T> PathMap<T> {
 
 	pub(super) fn values(&self) -> impl Iterator<Item = &T> {
 		self.entries().map(|(_, x)| x)
+	}
+
+	/// Fold every value, the inline one first, without the chained iterator `values` builds,
+	/// which a connection on one path pays for on every packet
+	#[inline]
+	pub(super) fn fold<B>(&self, init: B, mut f: impl FnMut(B, &T) -> B) -> B {
+		let first = f(init, &self.first.1);
+		self.rest.iter().fold(first, |acc, (_, x)| f(acc, x))
+	}
+
+	/// [`Self::fold`]'s counterpart that changes each value
+	#[inline]
+	pub(super) fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+		f(&mut self.first.1);
+		self.rest.iter_mut().for_each(|(_, x)| f(x));
 	}
 
 	pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
