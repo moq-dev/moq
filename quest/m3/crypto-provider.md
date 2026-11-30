@@ -3,20 +3,21 @@
 ## Goal
 
 An application embedding `moq-tokio` or `moq-uring` can choose the backend for
-every cryptographic operation the native transports perform (ring, aws-lc-rs
-in FIPS mode, OpenSSL, SymCrypt, or any other rustls `CryptoProvider`) by
-installing it as rustls' process default. kuic, qmux, moq-tokio, and
-moq-uring use that provider for the TLS handshake, QUIC packet and header
-protection, the Retry integrity tag, stateless reset tokens, and address
-validation tokens. When no default is installed, they use rind, as they do
-today. A downstream user asked for this because some of their consumers will
-only accept particular crypto implementations, and stock ring or aws-lc-rs
-doesn't always satisfy them either. That is why this goes through a provider
-instead of ring/aws-lc-rs feature flags.
+the native transports' cryptography (ring, aws-lc-rs in FIPS mode, OpenSSL,
+SymCrypt, or any other rustls `CryptoProvider`) by installing it as rustls'
+process default. The TLS handshake, QUIC packet and header protection,
+address-validation tokens, stateless reset tokens, certificate pinning, and
+moq-tokio's forwarding and mDNS proofs all run on that provider. When no
+default is installed, they use rind, as they do today. A downstream user
+asked for this because some of their consumers will only accept particular
+crypto implementations, and stock ring or aws-lc-rs doesn't always satisfy
+them either. That is why this goes through a provider instead of
+ring/aws-lc-rs feature flags.
 
 Non-goals: dropping rind from the dependency graph (it still compiles, just
 unused when another provider is installed); feature flags; a new config
-field; moq-auth, moq-e2ee, moq-webrtc, moq-rtmp, moq-hls, moq-ffi, and the
+field; the QUIC Retry integrity tag, which stays on rind (see Plan);
+moq-auth, moq-e2ee, moq-webrtc, moq-rtmp, moq-hls, moq-ffi, and the
 moq-relay/moq-cli binaries, which stay on rind.
 
 ## Plan
@@ -38,43 +39,74 @@ Decided 2026-11-30 (maintainer, `/quest-plan`):
   without the process default as a fallback). Installing a different
   provider after a config is built does not change that config, which is
   rustls' usual init-order rule.
+- ✅ The Retry integrity tag stays on rind, permanently (rejected: a
+  follow-up asking rustls upstream for a public 16-byte `AeadKey`
+  constructor; blocking this quest on that API). Retry uses AES-128-GCM with
+  a fixed 16-byte key, and rustls 0.23.46 only lets outside code build
+  32-byte `AeadKey`s (`with_length`, `quic::KeyBuilder`, and
+  `DirectionalKeys::new` are crate-private). The key and nonce are public
+  RFC 9001 constants, so the tag guards against corruption and off-path
+  injection, not secrecy. quinn-proto 0.11.19 likewise runs Retry, reset,
+  and token crypto on ring or aws-lc-rs directly, whatever provider rustls
+  uses. Say this in the `moq_tokio::crypto` rustdoc.
 
-Implementation guidance:
+Implementation guidance (agent choices from review):
 
-- Read the provider once, where each config is built. Today that is
-  `moq_crypto::provider::provider()` and its callers in kuic's client and
-  server config, `moq-tokio`'s `tls`/`websocket`, qmux's TLS, and moq-uring's
-  endpoint. `moq_crypto::provider` becomes "the process default, else rind";
-  its `install_default()` stays for the binaries, which also feed reqwest.
-- Remove kuic's direct `rind` calls in non-test code by building them on
-  the provider's primitives:
-  - the Retry integrity tag in `crypto/rustls.rs`: AES-128-GCM with a fixed
-    key and nonce. Use the TLS13_AES_128_GCM suite's `quic::Algorithm`
-    packet key, with the IV set to the nonce and packet number 0.
-  - the stateless reset HMAC and the HKDF token keys in `crypto/rind.rs`,
-    `config/endpoint.rs`, `config/server/mod.rs`, and `token.rs`: use the
-    suite's `tls13::Hkdf` (`hmac_sign`, extract/expand).
-  - the HKDF that derives the CID key in `config/endpoint.rs`: use the same
-    `tls13::Hkdf`.
-  - key material that `config/endpoint.rs` and `config/server/mod.rs` draw
-    from `rand`: use the provider's `secure_random`. Values that aren't
-    secret, such as connection IDs, can stay on `rand`.
-- If the provider lacks a QUIC-capable TLS13_AES_128_GCM_SHA256 suite (QUIC
-  v1 Initial packets and Retry need it), building the config fails with an
-  error that names the missing suite. Don't fall back to another provider
-  at runtime.
-- Keep rind for things the rustls provider API doesn't cover: self-signed
-  key generation (`rind-rcgen`, which already loads the key back through the
-  provider's `key_provider`) and the `moq_crypto::cpu::Dit` guard. The guard
-  does nothing for another provider's calls. Document both in the
-  `moq_tokio::crypto` rustdoc.
+- Where a rustls config exists, it is the single source of the provider.
+  kuic already takes its provider from the rustls config it is given
+  (`initial_suite(inner.crypto_provider())` in `crypto/rustls.rs`). It
+  derives its token key and everything else per connection from that same
+  provider, so a connection never splits across two backends. moq-tokio,
+  qmux, and moq-uring read the process default only where they build rustls
+  configs themselves. kuic's `EndpointConfig` has no TLS config, so it takes
+  the provider that moq-tokio or moq-uring resolved.
+- `moq_crypto::provider` grows a second accessor. `provider()` becomes "the
+  process default, else rind" for the transports. A new `rind()` returns
+  rind's provider, and moq-auth's reqwest TLS uses `rind()` so it stays on
+  rind per the non-goal. `install_default()` stays for the binaries. Note
+  that `moq_tokio::crypto::provider` and `moq_crypto::provider::provider`
+  change meaning under the PR's Impact section.
+- Move these direct rind calls onto the provider's primitives, taking the
+  suites from the provider's cipher suites:
+  - address-validation token sealing (`crypto/rind.rs`'s
+    `HandshakeTokenKey`): AES-256-GCM through the TLS13_AES_256_GCM_SHA384
+    suite's `quic::Algorithm::packet_key`, built from a 32-byte `AeadKey`
+    with a zero IV and packet number 0. Every token gets its own key from a
+    random HKDF salt, so the fixed nonce stays safe. This keeps today's token
+    format, so mixed relay versions only cost an extra Retry.
+  - HKDF and HMAC in kuic (`crypto/rind.rs`, `token.rs`,
+    `config/endpoint.rs` for the reset and CID keys, `config/server/mod.rs`):
+    use the suite's `tls13::Hkdf` (`extract_from_secret`, `expander_for_okm`,
+    `hmac_sign` with `OkmBlock::new`).
+  - moq-tokio: `crypto::sha256` for certificate fingerprints (`tls.rs`'s
+    `FingerprintVerifier`) through the suite's `hash_provider`, keeping the
+    SHA-256 fingerprint format. The forwarding HMAC
+    (`quic/driver/forward.rs`) and the mDNS proof HMAC (`mdns.rs`) go
+    through `hmac_sign`.
+  - secret key material that kuic draws from `rand` (`config/endpoint.rs`,
+    `config/server/mod.rs`): draw it from the provider's `secure_random`,
+    routed through kuic's `entropy` module so seeded tests still replay.
+    Values that aren't secret, such as connection IDs, stay on `rand`.
+- Constant-time comparison (`rind::constant_time::verify` in moq-tokio)
+  isn't a provider primitive, so it stays on rind. So do self-signed key
+  generation (`rind-rcgen` and the `rind::rand` certificate serial, since
+  the generated key is loaded back through the provider's `key_provider`)
+  and the `moq_crypto::cpu::Dit` guard, which does nothing for another
+  provider's calls. Document all three in the `moq_tokio::crypto` rustdoc.
+- A provider missing a QUIC-capable TLS13_AES_128_GCM_SHA256 (Initial
+  packets) or TLS13_AES_256_GCM_SHA384 (tokens) suite keeps kuic's existing
+  contract: each connection fails with an error naming the missing suite
+  (`initial_suite`'s `None`), and kuic's constructors stay infallible.
+  moq-tokio and moq-uring check the resolved provider when they build their
+  configs, which are already fallible, and fail early there.
 - Verify it a second way with an integration-test binary. It installs a
   wrapping provider as the process default; the wrapper delegates to rind
-  and counts calls per primitive. Drive a handshake, a Retry, a stateless
-  reset, and a resumption token through kuic and moq-tokio (QUIC and
-  WebSocket), and assert that every primitive went through the wrapper. Add
-  no ring or aws-lc-rs dev-dependency, so the test builds compile no C
-  crypto either.
+  and counts calls per primitive. Drive a handshake, a stateless reset, an
+  address-validation token, certificate pinning, and forwarding through
+  moq-tokio (QUIC and WebSocket), plus one handshake through moq-uring on
+  Linux, and assert that every primitive went through the wrapper. Add no
+  ring or aws-lc-rs dev-dependency, so the test builds compile no C crypto
+  either.
 - Update the rind-only crate docs (`moq-crypto`'s description, the
   `moq_tokio` and `moq_tokio::crypto` module docs) in the same PR. For
   `doc/`, leave a stub (a heading plus bullet notes on installing another
