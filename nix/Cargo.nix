@@ -21029,11 +21029,6 @@ rec {
             features = [ "runtime" ];
           }
           {
-            name = "libc";
-            packageId = "libc";
-            target = { target, features }: ("macos" == target."os" or null);
-          }
-          {
             name = "moq-mux";
             packageId = "moq-mux";
             features = [ "async" ];

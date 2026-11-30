@@ -4724,7 +4724,6 @@ dependencies = [
  "futures",
  "hang",
  "kio",
- "libc",
  "moq-mux",
  "moq-net",
  "moq-tokio",

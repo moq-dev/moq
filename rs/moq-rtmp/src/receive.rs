@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use kio::clock::{self, Instant};
 use moq_net::bandwidth::{Cap, Limit};
-use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -19,57 +18,30 @@ const READ_INTERVAL: Duration = Duration::from_millis(10);
 
 /// A TCP stream whose reads follow a live bitrate limit, applying TCP backpressure.
 ///
+/// The cap bounds bytes read from the socket. TCP manages its own receive queue
+/// and applies backpressure to the sender as that queue fills.
+///
 /// Wrap the socket before any TLS layer so the cap includes TLS overhead. Start the
 /// limit uncapped for the handshake and set it after authorizing a publisher.
 pub struct Receive {
 	stream: TcpStream,
 	limit: Limit,
 	park: kio::Park,
-	cap: Option<Cap>,
 	bucket: Option<Bucket>,
 	timer: Option<clock::Sleep>,
-	initial_buffer: Option<usize>,
 }
 
 impl Receive {
 	/// Wrap an accepted TCP stream with the receive limit the transport will enforce.
 	pub fn new(stream: TcpStream, mut limit: Limit) -> Self {
-		let cap = limit.get();
+		let bucket = limit.get().map(|cap| Bucket::new(cap, clock::now(), None));
 		Self {
 			stream,
 			limit,
 			park: kio::Park::default(),
-			cap,
-			bucket: None,
+			bucket,
 			timer: None,
-			initial_buffer: None,
 		}
-	}
-
-	fn configure(&mut self) -> io::Result<()> {
-		let socket = SockRef::from(&self.stream);
-		let uncapped = if cfg!(target_os = "linux") {
-			// An explicit SO_RCVBUF turns off Linux autotuning. Ask the kernel for
-			// its configured maximum when lifting a cap.
-			MAX_RECV_BUFFER
-		} else {
-			match self.initial_buffer {
-				Some(initial) => initial,
-				None => *self.initial_buffer.insert(socket.recv_buffer_size()?),
-			}
-		};
-		let now = clock::now();
-		let next = self.cap.map(|cap| Bucket::new(cap, now, self.bucket.as_mut()));
-		let size = match &next {
-			Some(bucket) => bucket.burst().div_ceil(BYTE).clamp(1, MAX_RECV_BUFFER as u128) as usize,
-			None => uncapped,
-		};
-		#[cfg(target_os = "macos")]
-		let size = size.min(socket_buffer_max()?);
-		socket.set_recv_buffer_size(size)?;
-		self.bucket = next;
-		self.timer = None;
-		Ok(())
 	}
 }
 
@@ -80,12 +52,15 @@ impl AsyncRead for Receive {
 		}
 		let this = &mut *self;
 		let waiter = this.park.hold(cx);
+		let current = this.bucket.as_ref().map(|bucket| bucket.cap);
+		let mut cap = current;
 		// Reporting a change does not park the waiter for the next one.
-		while let Poll::Ready(cap) = this.limit.poll_changed(waiter) {
-			this.cap = cap;
+		while let Poll::Ready(next) = this.limit.poll_changed(waiter) {
+			cap = next;
 		}
-		if this.cap != this.bucket.as_ref().map(|bucket| bucket.cap) {
-			this.configure()?;
+		if cap != current {
+			this.bucket = cap.map(|cap| Bucket::new(cap, clock::now(), this.bucket.as_mut()));
+			this.timer = None;
 		}
 		let Some(bucket) = &mut this.bucket else {
 			return Pin::new(&mut this.stream).poll_read(cx, buf);
@@ -148,32 +123,6 @@ impl AsyncWrite for Receive {
 	}
 }
 
-// SO_RCVBUF takes a signed int, and Linux doubles it for bookkeeping.
-const MAX_RECV_BUFFER: usize = i32::MAX as usize / 2;
-
-#[cfg(target_os = "macos")]
-fn socket_buffer_max() -> io::Result<usize> {
-	// XNU clamps an oversized request but fails if the socket is already at its
-	// ceiling. Read that ceiling so raising a cap above it doesn't end the stream.
-	let mut size = 0u32;
-	let mut len = std::mem::size_of_val(&size);
-	// SAFETY: The name is NUL-terminated, the old-value buffer has len writable
-	// bytes, and null with zero length leaves the sysctl unchanged.
-	let result = unsafe {
-		libc::sysctlbyname(
-			c"kern.ipc.maxsockbuf".as_ptr(),
-			(&raw mut size).cast(),
-			&mut len,
-			std::ptr::null_mut(),
-			0,
-		)
-	};
-	if result != 0 {
-		return Err(io::Error::last_os_error());
-	}
-	Ok(size as usize)
-}
-
 struct Bucket {
 	cap: Cap,
 	credit: u128,
@@ -231,6 +180,7 @@ impl Bucket {
 mod tests {
 	use super::*;
 	use moq_net::bandwidth::Rate;
+	use socket2::SockRef;
 	use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 	#[kio::test]
@@ -272,24 +222,6 @@ mod tests {
 		assert_eq!(bucket.credit / BYTE, 500);
 	}
 
-	#[cfg(target_os = "macos")]
-	#[tokio::test]
-	async fn consecutive_caps_above_the_socket_ceiling_apply_to_the_bucket() {
-		kio::clock::host_time();
-		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let _peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-		let (stream, _) = listener.accept().await.unwrap();
-		let ceiling = socket_buffer_max().unwrap();
-		let mut receive = Receive::new(stream, Limit::default());
-		for bytes in [ceiling + 1, ceiling + 2] {
-			let cap = Cap::new(Rate::from_bps(bytes as u64 * 8));
-			receive.cap = Some(cap);
-			receive.configure().unwrap();
-			assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), ceiling);
-			assert_eq!(receive.bucket.as_ref().unwrap().cap, cap);
-		}
-	}
-
 	#[tokio::test]
 	async fn receive_follows_the_limit_after_the_stream_is_open() {
 		use std::sync::Arc;
@@ -310,6 +242,7 @@ mod tests {
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 		let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
 		let (stream, _) = listener.accept().await.unwrap();
+		SockRef::from(&stream).set_recv_buffer_size(32 * 1024).unwrap();
 		let initial = SockRef::from(&stream).recv_buffer_size().unwrap();
 		let limit = Limit::default();
 		let mut receive = Receive::new(stream, limit.clone());
@@ -325,7 +258,7 @@ mod tests {
 		tokio::time::pause();
 		let mut media = [0; 5];
 		assert_eq!(receive.read(&mut media).await.unwrap(), 1);
-		assert!(SockRef::from(&receive.stream).recv_buffer_size().unwrap() < initial);
+		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
 
 		let mut next = Box::pin(receive.read(&mut media[1..]));
 		assert!(futures::poll!(&mut next).is_pending(), "the burst is spent");
@@ -344,5 +277,6 @@ mod tests {
 		);
 		remainder.await.unwrap();
 		assert_eq!(&media, b"media");
+		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
 	}
 }
