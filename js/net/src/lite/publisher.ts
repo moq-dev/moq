@@ -150,24 +150,13 @@ export function frameHeader(
 	const parts: Uint8Array[] = [];
 	if (lengthFirst) parts.push(encodeVarint(size + 1, version));
 	if (delta !== undefined) {
-		// Frame 0 away from its group's start is something lite-07 can't carry.
-		if (lengthFirst && implicit && delta !== 0n) throw new TimestampMismatch();
+		// Lite-07 carries unsigned deltas and places frame 0 at the group's start.
+		if (lengthFirst && (delta < 0n || (implicit && delta !== 0n))) throw new TimestampMismatch();
 		if (!(lengthFirst && implicit)) parts.push(encodeVarint(lengthFirst ? delta : zigzag(delta), version));
 	}
 	if (inflated !== undefined) parts.push(encodeVarint(inflated, version));
 	if (!lengthFirst) parts.push(encodeVarint(size, version));
 	return concat(parts);
-}
-
-/**
- * The wire time a frame at `ts` goes out at, after frames whose highest time is `floor`, those a
- * resumed stream omits included. Lite-07's deltas are unsigned, so a lower one, which only a
- * lite-05/06 copy holds (a B-frame), rides at `floor`, the same whatever its stream's start; that
- * copy's other viewers keep the times it received. Frame 0 (`implicit`) never moves: it sits at its
- * group's start. Mirrors the Rust `Clock::encode_delta`.
- */
-function rideAbove(version: Version, ts: bigint, floor: bigint, implicit: boolean): bigint {
-	return hasGroupEnd(version) && !implicit && ts < floor ? floor : ts;
 }
 
 /**
@@ -3060,14 +3049,11 @@ export class Publisher {
 		if (hooks.groupIndex(group) > startFrame) throw new Error(`group lacks frame ${startFrame}`);
 		// Lite-07 counts the first delta from the group's start, and GROUP_END from the last frame.
 		let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
-		// The highest timestamp so far, the frames skipped included, which `rideAbove` raises to.
-		let floor = prevTs;
 		while (hooks.groupIndex(group) < startFrame) {
 			const skipped = await race([hooks.readGroupFrame(group, compress), stream.closed]);
 			if (!skipped) {
 				throw new Error(`fetch group ended before the requested start ${startFrame}`);
 			}
-			if (stamp !== undefined) floor = max(floor, wireTime(skipped.frame.timestamp, stamp));
 		}
 
 		// Lite-07 omits frame 0's delta: the group starts at it.
@@ -3079,10 +3065,9 @@ export class Publisher {
 
 			let delta: bigint | undefined;
 			if (stamp !== undefined) {
-				const ts = rideAbove(this.version, wireTime(frame.timestamp, stamp), floor, implicit);
+				const ts = wireTime(frame.timestamp, stamp);
 				delta = ts - prevTs;
 				prevTs = ts;
-				floor = max(floor, ts);
 			}
 
 			const header = frameHeader(
@@ -3203,9 +3188,6 @@ export class Publisher {
 			// Lite-07 omits frame 0's delta, since the group starts at it, counts a later stream's first
 			// delta from the group's start, and GROUP_END from the last timestamp sent.
 			let prevTs = hasGroupEnd(this.version) ? group.start : 0n;
-			// The highest timestamp so far, the frames below the start included, which `rideAbove`
-			// raises to.
-			let floor = prevTs;
 			let implicit = startFrame === 0;
 			// Whether the cursor ever reached the requested start, which decides how the
 			// end of the group is read below. A received tail may already begin there.
@@ -3274,7 +3256,6 @@ export class Publisher {
 				// numbers what it gets from `startFrame`.
 				if (read.index < startFrame) {
 					nextUnsent = Math.max(nextUnsent, read.index + 1);
-					if (stamp !== undefined) floor = max(floor, wireTime(read.frame.timestamp, stamp));
 					continue;
 				}
 				const stop = stops?.at.peek().get(group.start);
@@ -3286,10 +3267,9 @@ export class Publisher {
 				let delta: bigint | undefined;
 				if (stamp !== undefined) {
 					// Convert each frame to the track's wire timescale.
-					const ts = rideAbove(this.version, wireTime(read.frame.timestamp, stamp), floor, implicit);
+					const ts = wireTime(read.frame.timestamp, stamp);
 					delta = ts - prevTs;
 					prevTs = ts;
-					floor = max(floor, ts);
 				}
 
 				const header = options.meta

@@ -3281,7 +3281,7 @@ impl Request for FetchServe {
 					// Only a track a moq-transport publisher made carries records.
 					let records = (ietf && group.ietf().is_some()).then(|| lite::ietf::Records::new(capped));
 
-					let clock = resume_clock(shared.version, stamp, group.start, &group, msg.start_frame);
+					let clock = lite::Clock::new(shared.version, group.start, msg.start_frame);
 					*self = Self::Serve {
 						group,
 						stamp,
@@ -4778,30 +4778,6 @@ impl Body {
 			},
 			false => Self::Payload { size, inflated },
 		}
-	}
-}
-
-/// The clock of a stream serving `group` from `frame_start`. On lite-07 a resumed stream raises a
-/// frame below those it omits to the highest of them, so a lite-05/06 copy's frame goes out at
-/// one time whatever its stream's start (see [`lite::Clock::resume_above`]).
-fn resume_clock(
-	version: Version,
-	stamp: Option<Stamp>,
-	start: u64,
-	group: &group::Consumer,
-	frame_start: u64,
-) -> lite::Clock {
-	let clock = lite::Clock::new(version, start, frame_start);
-	if !version.has_group_end() || frame_start == 0 {
-		return clock;
-	}
-	// A frame that can't be stamped fails where it is sent; an omitted one raises nothing.
-	match (stamp, group.highest_below(frame_start)) {
-		(Some(stamp), Some(high)) => match stamp.wire(high) {
-			Ok(high) => clock.resume_above(high),
-			Err(_) => clock,
-		},
-		_ => clock,
 	}
 }
 
@@ -8070,7 +8046,7 @@ impl GroupServe {
 			false => group,
 		};
 		let meter = group.delegate();
-		let clock = resume_clock(ctx.version, ctx.stamp, key, &group, frame_start);
+		let clock = lite::Clock::new(ctx.version, key, frame_start);
 		let stops = ctx.outcomes.stops.consume();
 		let policy = ctx.steer_seen.whole();
 		Self {

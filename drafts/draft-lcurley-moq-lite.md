@@ -105,7 +105,7 @@ Every Group holds a frame 0, so no Group is empty.
 No two Groups of a Track share a start; moq-lite carries no Group sequence numbers.
 
 A Group's span is `[start, End)` ({{group-end}}).
-Spans never overlap: no Group starts strictly inside a finished Group's span, and every frame of a lower Group is timestamped before every frame of a higher Group (frames within a Group may reorder; a higher Group's leading frames may fall inside a lower Group's span and resolve to the lower Group).
+Spans never overlap: no Group starts strictly inside a finished Group's span, and every frame of a lower Group is timestamped before every frame of a higher Group.
 A gap between one Group's `End` and the next Group's start is declared skipped with `SUBSCRIBE_DROP(SKIP)`.
 Group start `2^64 - 1` is reserved; receiving a Group Stream naming it is a malformed Track.
 
@@ -117,7 +117,7 @@ A Group ends in one of three states:
 ## Frame {#frame}
 Frames within a Group are indexed sequentially from `0` in write order, implied by position from `GROUP`'s `Frame Start`.
 Each frame carries a transport timestamp `< 2^61` in the Track's `Timescale` (larger values are a malformed Track), used by moq-lite for [expiration](#expiration).
-A Group's timestamps never decrease in write order; a publisher holding one that does, such as a relay's copy received over an earlier version, sends each such frame at the highest timestamp before it, the same whichever frame a Group Stream starts at.
+A Group's timestamps never decrease in write order.
 Whether a timestamp is a presentation or a decode time is up to the payload format: one with B-frames stamps decode time and carries the composition offset in its payload, as hang's `cts` container does.
 When `Timescale = 0` (scale-less), frames carry no timestamp delta and inherit their Group's start.
 
@@ -1111,6 +1111,7 @@ This document has no IANA actions.
 - `FRAME` leads with `Payload Length` (`len + 1`, with `0` marking `GROUP_END`), an unsigned `Timestamp Delta` (omitted on frame 0, which sits at the Group Start, and when scale-less) from the prior `FRAME`, or from the Group Start on a later `Frame Start`'s first `FRAME`, replacing earlier versions' zigzag delta on every `FRAME`, and optional `Inflated Size`.
 - A Group starts at its frame 0's timestamp and always holds one: a stream from `Frame Start` 0 with no `FRAME` before `GROUP_END` is malformed.
 - A frame's timestamp is transport time, presentation or decode order as its payload format chooses, rather than always a presentation time, and never decreases within a Group.
+- Removed the relay rule for raising decreasing frame timestamps from older versions.
 - Expiration adds arrival age (sole metric for scale-less tracks) and resets expired Group Streams with `OLD` even after unacknowledged `GROUP_END`.
 - Added stream error code `SKIP` (`0x3A`) on `SUBSCRIBE_DROP` for starts the publisher declared it will never produce: final, ends no reader, and cached by relays. A start nothing accounts for is still owed, so a subscriber waits out no grace period.
 - Added `SUBSCRIBE.Meta` for a metadata subscription (`0x1`), fixed for its life, whose `FRAME`s carry no `Inflated Size` or payload, `Payload Length` being the inflated size + 1. A relay serves one from a payload copy or a metadata subscription upstream, from the Track's one payload subscription only where its upstream cannot carry the mode, and never serves a payload reader from metadata.
