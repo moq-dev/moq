@@ -1474,8 +1474,10 @@ mod tests {
 		use moq_net::bandwidth::{Cap, Limit, Rate};
 
 		let mut publish = Limit::default();
-		let mut limits = Limits::default();
-		limits.publish = Some(publish.clone());
+		let limits = Limits {
+			publish: Some(publish.clone()),
+			..Limits::default()
+		};
 		let mut grant = Grant::new(Prefix::all(), Prefix::all());
 		grant.publish.rate = Some(moq_auth::Rate::from_bps(8000).unwrap());
 		let (producer, consumer) = lease::Producer::new(grant.clone());

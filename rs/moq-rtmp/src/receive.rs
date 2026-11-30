@@ -119,66 +119,6 @@ impl AsyncRead for Receive {
 	}
 }
 
-#[cfg(test)]
-mod tests {
-	use super::*;
-	use moq_net::bandwidth::Rate;
-	use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-	#[kio::test]
-	async fn byte_credit_is_exact_across_ticks_and_cap_changes() {
-		let start = clock::now();
-		let mut bucket = Bucket::new(Cap::new(Rate::from_bps(3)), start, None);
-		assert_eq!(bucket.credit, BYTE);
-		bucket.credit -= BYTE;
-		let ms = |ms| start.saturating_add(Duration::from_millis(ms));
-		bucket.refill(ms(1000));
-		assert_eq!(bucket.wait_for_byte(), Duration::from_nanos(1_666_666_667));
-
-		let mut bucket = Bucket::new(Cap::new(Rate::from_bps(9)), ms(2000), Some(&mut bucket));
-		assert_eq!(bucket.credit, 6_000_000_000, "a cap change preserves earned credit");
-		bucket.refill(ms(2230));
-		assert_eq!(bucket.credit / BYTE, 1);
-		bucket.refill(ms(90_000));
-		assert_eq!(bucket.credit, bucket.burst(), "idle time cannot bank extra credit");
-	}
-
-	#[tokio::test]
-	async fn receive_follows_the_limit_after_the_stream_is_open() {
-		use tokio::net::TcpListener;
-
-		kio::clock::host_time();
-		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-		let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-		let (stream, _) = listener.accept().await.unwrap();
-		let initial = SockRef::from(&stream).recv_buffer_size().unwrap();
-		let limit = Limit::default();
-		let mut receive = Receive::new(stream, limit.clone());
-		peer.write_all(b"handshake").await.unwrap();
-		let mut handshake = [0; 9];
-		receive.read_exact(&mut handshake).await.unwrap();
-		assert_eq!(&handshake, b"handshake");
-		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
-
-		limit.set(Cap::new(Rate::from_bps(8)));
-		peer.write_all(b"media").await.unwrap();
-		receive.stream.readable().await.unwrap();
-		tokio::time::pause();
-		let mut media = [0; 5];
-		assert_eq!(receive.read(&mut media).await.unwrap(), 1);
-		assert!(SockRef::from(&receive.stream).recv_buffer_size().unwrap() < initial);
-
-		let mut next = Box::pin(receive.read(&mut media[1..]));
-		assert!(futures::poll!(&mut next).is_pending(), "the burst is spent");
-		tokio::time::advance(Duration::from_secs(1)).await;
-		assert_eq!(next.await.unwrap(), 1, "the cap earns one more byte");
-
-		limit.set(None);
-		receive.read_exact(&mut media[2..]).await.unwrap();
-		assert_eq!(&media, b"media");
-	}
-}
-
 impl AsyncWrite for Receive {
 	fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
 		Pin::new(&mut self.stream).poll_write(cx, buf)
@@ -248,5 +188,65 @@ impl Bucket {
 	fn wait_for_byte(&self) -> Duration {
 		let nanos = (BYTE - self.credit).div_ceil(u128::from(self.cap.rate.as_bps()));
 		Duration::from_nanos(nanos as u64)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use moq_net::bandwidth::Rate;
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	#[kio::test]
+	async fn byte_credit_is_exact_across_ticks_and_cap_changes() {
+		let start = clock::now();
+		let mut bucket = Bucket::new(Cap::new(Rate::from_bps(3)), start, None);
+		assert_eq!(bucket.credit, BYTE);
+		bucket.credit -= BYTE;
+		let ms = |ms| start.saturating_add(Duration::from_millis(ms));
+		bucket.refill(ms(1000));
+		assert_eq!(bucket.wait_for_byte(), Duration::from_nanos(1_666_666_667));
+
+		let mut bucket = Bucket::new(Cap::new(Rate::from_bps(9)), ms(2000), Some(&mut bucket));
+		assert_eq!(bucket.credit, 6_000_000_000, "a cap change preserves earned credit");
+		bucket.refill(ms(2230));
+		assert_eq!(bucket.credit / BYTE, 1);
+		bucket.refill(ms(90_000));
+		assert_eq!(bucket.credit, bucket.burst(), "idle time cannot bank extra credit");
+	}
+
+	#[tokio::test]
+	async fn receive_follows_the_limit_after_the_stream_is_open() {
+		use tokio::net::TcpListener;
+
+		kio::clock::host_time();
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+		let (stream, _) = listener.accept().await.unwrap();
+		let initial = SockRef::from(&stream).recv_buffer_size().unwrap();
+		let limit = Limit::default();
+		let mut receive = Receive::new(stream, limit.clone());
+		peer.write_all(b"handshake").await.unwrap();
+		let mut handshake = [0; 9];
+		receive.read_exact(&mut handshake).await.unwrap();
+		assert_eq!(&handshake, b"handshake");
+		assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), initial);
+
+		limit.set(Cap::new(Rate::from_bps(8)));
+		peer.write_all(b"media").await.unwrap();
+		receive.stream.readable().await.unwrap();
+		tokio::time::pause();
+		let mut media = [0; 5];
+		assert_eq!(receive.read(&mut media).await.unwrap(), 1);
+		assert!(SockRef::from(&receive.stream).recv_buffer_size().unwrap() < initial);
+
+		let mut next = Box::pin(receive.read(&mut media[1..]));
+		assert!(futures::poll!(&mut next).is_pending(), "the burst is spent");
+		tokio::time::advance(Duration::from_secs(1)).await;
+		assert_eq!(next.await.unwrap(), 1, "the cap earns one more byte");
+
+		limit.set(None);
+		receive.read_exact(&mut media[2..]).await.unwrap();
+		assert_eq!(&media, b"media");
 	}
 }
