@@ -56,6 +56,10 @@ which has no marker for it.
 - The `track::Requests` handler shape stays: a `Fill` already separates gone
   (`drop_groups`) from unknown (`refuse_groups`). Answer from what the copy
   records, without asking upstream group by group.
+- Our Rust and JS subscribers ask one group per `FETCH` since
+  [moq-dev/moq#10030](https://github.com/moq-dev/moq/pull/10030), the most our
+  publishers answered then. Have them ask for a run again only where the
+  publisher can answer it, or two moq-net relays never send one.
 - Update the "History is served one group at a time" entry in
   `doc/concept/standard.md`, and the scope paragraph above it, which
   names a multi-group `FETCH` as refused.

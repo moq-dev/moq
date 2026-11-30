@@ -4570,6 +4570,12 @@ pub(super) trait Expiry: Send + Sync + std::panic::UnwindSafe + std::panic::RefU
 
 	/// What the reader asks a fill with, such as the flight it boards.
 	fn asking(&self) -> super::track::Asking;
+
+	/// Whether the reader asked for the group by key, as a fetch does, rather than taking the
+	/// copy a feed delivered: it is owed the group whatever became of that copy.
+	fn owed(&self) -> bool {
+		false
+	}
 }
 
 /// What a reader under `expiry` asks a fill with: its subscription's or fetch's, else the
@@ -5721,7 +5727,8 @@ impl Consumer {
 	/// shed, which the decoder, already past it, cannot inflate again. A group handed out
 	/// from a front recovers a frame its copy started past from a route instead. A copy the
 	/// pool evicted, such as with a frame still arriving, lacks every frame from the reader's
-	/// on, as if shed: the reader is owed the rest of the group, which a flight brings.
+	/// on, as if shed: the reader is owed the rest of the group, which a flight brings. So does
+	/// a copy given up deliberately under a reader that asked for the group by key.
 	fn shed_next(&self) -> bool {
 		let state = self.cursor.state.read();
 		let index = self.cursor.index;
@@ -5729,6 +5736,13 @@ impl Consumer {
 			return false;
 		}
 		if state.outcome.evicted() {
+			return true;
+		}
+		// Such as a stream its sender preempted: the source still holds the group.
+		if self.cursor.alive.fall() == Fall::Abandoned
+			&& self.expiry.as_ref().is_some_and(|expiry| expiry.owed())
+			&& self.recover().is_none()
+		{
 			return true;
 		}
 		if state.outcome.error().is_some() {

@@ -1122,8 +1122,9 @@ impl FillGroups {
 		self.wanted_except(None)
 	}
 
-	/// [`Self::wanted`], passing over `skip`.
-	fn wanted_except(&self, skip: Option<u64>) -> Option<u64> {
+	/// [`Self::wanted`], passing over `skip`: a group another request is already bringing,
+	/// so the groups around it are served while it waits.
+	pub(crate) fn wanted_except(&self, skip: Option<u64>) -> Option<u64> {
 		if !self.inner.result.wanted() {
 			return None;
 		}
@@ -1291,19 +1292,6 @@ impl FillGroups {
 		Some(self.run_from(key, self.inner.owed_around(key)))
 	}
 
-	/// [`Self::next_run`], passing over `skip`: a group another request is already bringing,
-	/// so the groups around it are served while it waits. `None` once nothing else is owed.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn next_run_except(&self, skip: u64) -> Option<ops::Range<u64>> {
-		let key = self.wanted_except(Some(skip))?;
-		let owed = self.inner.owed_around(key);
-		let owed = match skip < key {
-			true => owed.start.max(skip + 1)..owed.end,
-			false => owed.start..owed.end.min(skip),
-		};
-		Some(self.run_from(key, owed))
-	}
-
 	/// The run from `key` over the `owed` groups beside it, in the fill's order, up to
 	/// the nearest one the cache holds.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -1328,17 +1316,6 @@ impl FillGroups {
 					.map_or(owed.start, |(held, _)| held + 1);
 				start..key + 1
 			}
-		}
-	}
-
-	/// The newest group the track's live feed produced, while a feed still writes the track:
-	/// its source may still be writing that group, so a fetch including it would cut it short.
-	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn live_group(&self) -> Option<u64> {
-		let state = self.inner.state.read();
-		match state.feed.is_live() && !state.is_complete() {
-			true => state.latest_live(),
-			false => None,
 		}
 	}
 

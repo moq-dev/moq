@@ -143,7 +143,8 @@ async fn received(subscriber: &mut track::Subscriber) -> BTreeSet<u64> {
 /// A fresh reader asks no fill for the history below where its feed starts, through a relay
 /// or not: below a start resolved from a budget no tighter than its own, every group is
 /// stale by its media time, and below a live edge start it names no floor under, none was
-/// asked for.
+/// asked for. A moq-transport reader whose budget keeps more than the latest group fetches
+/// the groups below Largest, which its publisher answers one at a time.
 #[kio::test]
 async fn a_fresh_reader_fills_nothing_below_its_start() {
 	for (version, want) in [
@@ -152,8 +153,8 @@ async fn a_fresh_reader_fills_nothing_below_its_start() {
 		("moq-lite-05", GROUPS - 1..GROUPS),
 		("moq-lite-06", 6..GROUPS),
 		("moq-lite-07-wip", 6..GROUPS),
-		("moq-transport-18", GROUPS - 1..GROUPS),
-		("moq-transport-22", GROUPS - 1..GROUPS),
+		("moq-transport-18", 0..GROUPS),
+		("moq-transport-22", 0..GROUPS),
 	] {
 		for relay in [false, true] {
 			let chain = Chain::new(version, relay).await;

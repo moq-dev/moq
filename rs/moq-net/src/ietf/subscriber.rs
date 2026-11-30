@@ -7227,11 +7227,9 @@ impl Subscriber {
 	}
 }
 
-/// Serves a fill a run at a time, newest run first for a descending reader, until it is
-/// answered or nobody waits on it. Each run is one FETCH, except that the source's live
-/// group always goes alone: a run including the group its source is still writing would
-/// hold the earlier groups until it finishes, or be cut short at the Largest Object by a
-/// publisher following draft-22 section 9.11.
+/// Serves a fill a group at a time, newest first for a descending reader, until it is
+/// answered or nobody waits on it. Each group is one FETCH, since a moq-transport publisher
+/// may refuse a FETCH spanning groups with NOT_SUPPORTED, as ours does.
 ///
 /// `heading` is the subscription's own fill, when it may be bringing a joined group's
 /// head. That group waits for it instead: a FETCH racing it can cache the group first,
@@ -7298,28 +7296,22 @@ impl kio::Task for ServeFill {
 				ServeStep::Next => {
 					let fill = &self.fill;
 					let state = &self.this.state;
-					// The groups around a pending head go first, so it holds back only its own group.
-					let pending = match self.heading.as_ref().and_then(|heading| heading.pending(state)) {
-						Some(Head::Group(group)) => fill.next_run_except(group),
+					// The groups beside a pending head go first, so it holds back only its own group.
+					let skip = match self.heading.as_ref().and_then(|heading| heading.pending(state)) {
+						Some(Head::Group(group)) => Some(group),
 						_ => None,
 					};
-					let Some(run) = pending.or_else(|| fill.next_run()) else {
+					let pending = skip.and_then(|skip| fill.wanted_except(Some(skip)));
+					let Some(key) = pending.or_else(|| fill.wanted()) else {
 						return Poll::Ready(());
 					};
-					let mut run = match fill.live_group() {
-						Some(live) => first_piece(run, live, fill.order()),
-						None => run,
-					};
+					let run = key..key + 1;
 					if let Some(heading) = &self.heading
 						&& let Some(head) = heading.pending(state)
+						&& head.overlaps(&run)
 					{
-						if let Head::Group(group) = head {
-							run = first_piece(run, group, fill.order());
-						}
-						if head.overlaps(&run) {
-							self.step = ServeStep::Head { run, head };
-							continue;
-						}
+						self.step = ServeStep::Head { run, head };
+						continue;
 					}
 					// Every fetch answers its run, so the same one coming back is a bug; ending the
 					// fill names it dropped rather than fetching it forever.
@@ -8456,21 +8448,6 @@ impl Heading {
 			Fill::Ready { .. } | Fill::Done | Fill::Failed { .. } | Fill::Ended => None,
 		}
 	}
-}
-
-/// The first piece of `run` in `order` once `group` is split off into a run of its own.
-fn first_piece(run: std::ops::Range<u64>, group: u64, order: track::Order) -> std::ops::Range<u64> {
-	if !run.contains(&group) {
-		return run;
-	}
-	let mut pieces = [run.start..group, group..group + 1, group + 1..run.end]
-		.into_iter()
-		.filter(|piece| !piece.is_empty());
-	let piece = match order {
-		track::Order::Ascending => pieces.next(),
-		track::Order::Descending => pieces.next_back(),
-	};
-	piece.expect("the run holds the group")
 }
 
 /// A received object's timestamp: `Group ID + Object ID - tie` in the track's `ID_TIMESCALE`
@@ -18785,8 +18762,8 @@ mod joining_fetch_tests {
 	}
 
 	/// A reader from the oldest group joins as one from time 0 does: a filterless SUBSCRIBE,
-	/// then once the copy is current one range FETCH for the groups below Largest, so a
-	/// publisher that answers it delivers the backlog it holds rather than only the live group.
+	/// then once the copy is current a FETCH for each group below Largest, newest first, so a
+	/// publisher that answers them delivers the backlog it holds rather than only the live group.
 	#[kio::test]
 	async fn an_oldest_reader_fetches_the_groups_below_largest() {
 		let version = Version::Draft22;
@@ -18838,10 +18815,10 @@ mod joining_fetch_tests {
 			assert_eq!(
 				filter,
 				Filter::Absolute {
-					start: ietf::Location { group: 0, object: 0 },
+					start: ietf::Location { group: 8, object: 0 },
 					end: Some(ietf::EndLocation { group: 8, object: None }),
 				},
-				"{start:?}: every group below Largest"
+				"{start:?}: the newest group below Largest"
 			);
 		}
 	}

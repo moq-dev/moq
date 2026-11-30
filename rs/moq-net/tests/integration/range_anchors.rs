@@ -219,8 +219,9 @@ async fn each_wire_carries_a_time_range() {
 }
 
 /// Every wire carries a range with no start, as the live start with a stated Min Age and the
-/// oldest with none, which it spells with no floor. A wire whose copy starts at the live edge
-/// reads oldest from there: no floor asks for the older groups.
+/// oldest with none, which it spells with no floor. An older lite wire, whose copy starts at
+/// the live edge, reads oldest from there: no floor asks for the older groups. A moq-transport
+/// reader fetches the groups below Largest.
 #[kio::test]
 async fn every_wire_carries_the_live_and_oldest_starts() {
 	for version in VERSIONS {
@@ -237,7 +238,7 @@ async fn every_wire_carries_the_live_and_oldest_starts() {
 		let mut oldest = read(Some(version), Range::ALL).await.unwrap();
 		oldest.sort_unstable();
 		let want: &[u64] = match *version {
-			"moq-lite-03" | "moq-lite-04" | "moq-transport-18" | "moq-transport-22" => &[4000],
+			"moq-lite-03" | "moq-lite-04" => &[4000],
 			_ => &[0, 1000, 2000, 3000, 4000],
 		};
 		assert_eq!(oldest, want, "{version}: oldest reads every group its start reaches");

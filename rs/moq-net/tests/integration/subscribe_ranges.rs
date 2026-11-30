@@ -352,7 +352,7 @@ async fn initial_mixed_ranges_keep_the_absolute_history() {
 				let fixture = range_fixture_version(version, relay).await;
 				let mut _finished = None;
 				if finished {
-					let mut warm = subscribe(&fixture.remote, live().with_max(None)).await;
+					let mut warm = subscribe(&fixture.remote, live()).await;
 					assert_eq!(next(&mut warm).await, Some(5));
 					_finished = Some(fixture.track.clone().finish().unwrap());
 					assert_eq!(next(&mut warm).await, None);

@@ -10189,6 +10189,10 @@ impl group::Expiry for FetchExpiry {
 		}
 	}
 
+	fn owed(&self) -> bool {
+		true
+	}
+
 	fn ended(&self) {
 		self.reading.release();
 	}
@@ -36818,12 +36822,12 @@ mod test {
 		);
 	}
 
-	/// A run that passes over a group another request is bringing serves the groups around
-	/// it, across the runs that answered groups split the fill into, and leaves that group
-	/// to [`FillGroups::next_run`] once nothing else is owed.
+	/// Passing over a group another request is bringing serves the groups around it, across
+	/// the runs that answered groups split the fill into, and leaves that group to
+	/// [`FillGroups::wanted`] once nothing else is owed.
 	#[test]
 	#[cfg(feature = "async")]
-	fn a_run_passes_over_a_skipped_group() {
+	fn wanted_passes_over_a_skipped_group() {
 		let mut producer = track_producer("test", Info::timed());
 		let dynamic = producer.requests();
 		let mut descending = producer.subscribe(replay().with_range(0..));
@@ -36834,23 +36838,22 @@ mod test {
 			panic!("the miss below the start is asked");
 		};
 		assert_eq!(fill.order(), Order::Descending);
-		assert_eq!(fill.next_run(), Some(0..6));
-		assert_eq!(fill.next_run_except(5), Some(0..5));
-		assert_eq!(fill.next_run_except(2), Some(3..6));
+		assert_eq!(fill.wanted(), Some(5));
+		assert_eq!(fill.wanted_except(Some(5)), Some(4));
+		assert_eq!(fill.wanted_except(Some(2)), Some(5));
 
 		fill.drop_groups(3..4);
-		assert_eq!(fill.next_run(), Some(4..6));
-		assert_eq!(fill.next_run_except(5), Some(4..5));
-		assert_eq!(fill.next_run_except(4), Some(5..6));
+		assert_eq!(fill.wanted_except(Some(5)), Some(4));
+		assert_eq!(fill.wanted_except(Some(4)), Some(5));
 		fill.drop_groups(4..5);
 		assert_eq!(
-			fill.next_run_except(5),
-			Some(0..3),
+			fill.wanted_except(Some(5)),
+			Some(2),
 			"older runs are served while 5 waits"
 		);
 		fill.drop_groups(0..3);
-		assert_eq!(fill.next_run_except(5), None);
-		assert_eq!(fill.next_run(), Some(5..6));
+		assert_eq!(fill.wanted_except(Some(5)), None);
+		assert_eq!(fill.wanted(), Some(5));
 	}
 
 	/// A reader changing its priority, budget, or order moves the fill it waits on, queued
@@ -41633,6 +41636,45 @@ mod test {
 			"the flight's end"
 		);
 		drop(arriving);
+	}
+
+	/// A fetch that joined a copy its sender then gave up, as by preempting its stream, is
+	/// still owed the group: it boards a flight from the frame it reached. A subscriber
+	/// reading the same copy took what the feed delivered, so it reads the failure.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_fetch_of_a_preempted_copy_boards_a_flight() {
+		let producer = track_producer("test", Info::default());
+		let requests = producer.requests();
+		let mut live = producer.append_next().unwrap();
+		let mut subscribed = live.consume();
+		live.write_frame(Frame::new(crate::Timestamp::unscaled(live.start), numbered(0)))
+			.unwrap();
+		let mut fetched = producer
+			.consume()
+			.fetch_group(0, None)
+			.now_or_never()
+			.expect("a cached group answers at once")
+			.unwrap();
+		assert_eq!(read_numbered(&mut fetched), Some(0));
+		assert_eq!(read_numbered(&mut subscribed), Some(0));
+		live.abort(Error::Stream(StreamError::TooFarBehind)).unwrap();
+
+		assert!(matches!(
+			subscribed.read_frame().now_or_never().unwrap(),
+			Err(Error::Stream(StreamError::TooFarBehind))
+		));
+		assert!(asked(&requests).is_none(), "the subscriber asks no flight");
+		assert_eq!(read_numbered(&mut fetched), None, "aboard, waiting on the handler");
+		let fill = asked(&requests).expect("the fetch asks a flight");
+		assert_eq!(fill.start(), Position { group: 0, frame: 1 });
+		let mut flight = fill.accept(0, None).unwrap().expect("a fresh group");
+		flight
+			.write_frame(Frame::new(crate::Timestamp::unscaled(flight.start), numbered(1)))
+			.unwrap();
+		flight.finish().unwrap();
+		assert_eq!(read_numbered(&mut fetched), Some(1), "the rest of the group");
+		assert!(matches!(fetched.read_frame().now_or_never().unwrap(), Ok(None)));
 	}
 
 	/// A frame taken still arriving, partly read when the pool evicts its copy, reads the
