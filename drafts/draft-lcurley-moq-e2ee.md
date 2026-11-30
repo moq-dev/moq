@@ -231,7 +231,7 @@ Failure propagation:
 
 - On a grouped track, `authentication` MUST terminate the track with `authentication`.
 - On a datagram track, `identity`, `oversize`, or `authentication` MUST drop that datagram with that code while the track continues; `exhausted` fails the read.
-- Receivers SHOULD suppress duplicate datagram timestamps within a bounded window (the last 1024 opened timestamps is RECOMMENDED, counted in datagrams since timestamps are sparse at any scale).
+- Receivers SHOULD suppress duplicate datagram timestamps within a bounded window (the 1024 greatest distinct opened timestamps is RECOMMENDED, counted in datagrams since timestamps are sparse at any scale).
 - Late joiners MAY start at any group; gaps are normal and never errors.
 
 

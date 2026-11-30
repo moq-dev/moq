@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::limits::DATAGRAM_WINDOW;
 
-/// Datagram duplicate suppression: the timestamp values of the last [`DATAGRAM_WINDOW`] datagrams
+/// Datagram duplicate suppression: the [`DATAGRAM_WINDOW`] greatest distinct timestamp values
 /// opened, by count rather than by tick, since a track's timestamps are sparse at any scale.
 ///
 /// Only successful opens are marked, so a forged datagram never burns a real one.

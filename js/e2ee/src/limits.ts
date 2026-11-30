@@ -64,7 +64,7 @@ export const MAX_DATAGRAM_PAYLOAD = MAX_DATAGRAM_BODY - MAX_DATAGRAM_HEADER;
 /** Largest plaintext a datagram can carry: 1156 bytes. */
 export const MAX_DATAGRAM_PLAINTEXT = MAX_DATAGRAM_PAYLOAD - TAG_LEN;
 
-/** Datagram duplicate suppression window: how many of the most recent opened timestamps are held. */
+/** Datagram duplicate suppression window: how many of the greatest opened timestamps are held. */
 export const DATAGRAM_WINDOW = 1024;
 
 /** Maximum length of a `bytes` field: context, epoch, or semantic name. */

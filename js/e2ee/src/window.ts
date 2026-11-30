@@ -1,8 +1,8 @@
 import { DATAGRAM_WINDOW } from "./limits.ts";
 
 /**
- * Datagram duplicate suppression: the timestamp values of the last 1024 datagrams opened, by
- * count rather than by tick, since a track's timestamps are sparse at any scale.
+ * Datagram duplicate suppression: the 1024 greatest distinct timestamp values opened, by count
+ * rather than by tick, since a track's timestamps are sparse at any scale.
  *
  * Only successful opens are marked, so a forged datagram never burns a real one.
  * A value older than every one held is unknown, not a duplicate: an operational gap.
