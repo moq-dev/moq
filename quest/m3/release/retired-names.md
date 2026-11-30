@@ -19,6 +19,8 @@ doing nothing).
   ([kodecs](/quest/m2/kodecs/README.md)). Each move quest publishes its own,
   keeping the last working code so released `moq-video` versions still
   build; confirm all three are on crates.io here.
+- Pointer patch for `moq-sock`, renamed in place to `kuic-sock` before the
+  cut ([kuic-sock](/quest/m2/kuic-sock.md)), keeping its last working code.
 - Not retired (decided 2026-11-16, maintainer, /quest-plan of the pre-cut
   audit, replacing the pointer this list planned for both):
   - `moq-e2ee` is a crate again and stays unpublished until

@@ -10,8 +10,9 @@ crates.io version, nothing in this repository vendors their code anymore,
 and each retired published name points at its replacement.
 
 Non-goals: moving the QUIC stack (renamed in place to `kuic` and
-`kongest`; it moves to its own repository after the cut, in
-[kuic-repo](/quest/m3/kuic-repo/README.md)), moq-audio's DSP (echo cancellation,
+`kongest`, and kept in this repository: decided 2026-11-30, maintainer,
+since most kuic changes also change moq-tokio, moq-uring, or moq-relay),
+moq-audio's DSP (echo cancellation,
 resampling, time stretch), or moq-mux's container parsers (TS, MKV, FLV),
 which are still too entangled with MoQ types to extract (in 2026-11, 122 of
 moq-mux's 150 source files used MoQ crates). `moq-msf` keeps its name: MSF is
