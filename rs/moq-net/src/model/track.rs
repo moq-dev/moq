@@ -42672,7 +42672,9 @@ mod test {
 		let mut reader = open(producer.subscribe(join));
 		for key in 10..13 {
 			let mut group = producer.create_empty(group::Info { start: key }).unwrap();
-			group.write_frame(Timestamp::unscaled(key), &b"x"[..]).unwrap();
+			group
+				.write_frame(Frame::new(Timestamp::unscaled(key), &b"x"[..]))
+				.unwrap();
 			group.finish().unwrap();
 		}
 		producer.skip_groups(0..10);
