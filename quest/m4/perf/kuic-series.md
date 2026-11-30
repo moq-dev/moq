@@ -39,8 +39,8 @@ What exists, to build on and not beside:
   Quest files a regression as a quest in m0 and bisects it by dispatching
   the workflow on each step's commit (`bench/README.md`).
   [Repeatable counts](/quest/m3/repeatable-instruction-counts.md) owns their
-  determinism, [the route seam](/quest/m3/quic-multipath/routes.md) adds the
-  warmed rows and keeps `mbx` out of the build, and
+  determinism, [the counted rows](/quest/m3/quic-multipath/counted-rows.md)
+  add the warmed rows and keep `mbx` out of the build, and
   [Nightly's `benchmarks` input](/quest/m3/nightly-benchmarks-input.md)
   makes a bisect step run only what it names. Nothing here redoes those.
 - **Wall clock, nightly.** Nightly's paired comparison times every bench on
@@ -68,7 +68,7 @@ What this quest adds:
    instruction, instruction-cache refills and branch misses per 1,000
    instructions, and thread-CPU time, with the interim baseline's rules for
    this kind of CPU carried over as the tool's defaults (one core of one
-   type, at most as many events a pass as the CPU has counters, the vendor's
+   type, no more events a pass than the CPU has counters free, the vendor's
    refill events where the generic miss event is noise, and a second copy
    of the base binary as the A/A). Each series records its A/A noise beside
    its value, so the bar for a regression is the series' own.
@@ -123,7 +123,7 @@ Public API: none. Wire: none.
 
 ## Required
 
-- [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - the warmed rows, the handshake bench, and a counter that refuses an `mbx` build
+- [kuic's receive, send, and handshake paths are counted in steady state](/quest/m3/quic-multipath/counted-rows.md) - the warmed rows, the handshake bench, and a count `mbx` cannot change
 
 ## Related
 

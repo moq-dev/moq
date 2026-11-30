@@ -161,20 +161,25 @@ lock (`bench/lock.sh`). Measured while planning, on the maintainer's `g14`
 has the numbers behind each rule.
 
 - **Instructions.** `sh/rs/instructions.sh compare <merge-base>` from a
-  build that did not go through `mbx` (the seam's PR makes the script
-  refuse one), over every counted row of kuic's `receive`, `streams`,
-  `sent_packets`, and `endpoint` targets plus the warmed rows the seam
-  adds. No row is more than 1% over for a connection that did not negotiate
-  multipath. The rows that run no connection code (`schedule/*`,
+  build `mbx` did not touch, over every counted row of kuic's `receive`,
+  `streams`, `sent_packets`, and `endpoint` targets, the
+  [warmed rows](/quest/m3/quic-multipath/counted-rows.md) included. No row
+  is more than 1% over for a connection that did not negotiate multipath.
+  A row a PR adds has no count at its merge-base: count it on both sides
+  by applying the PR's bench-only commits to the merge-base. The rows that run no connection code (`schedule/*`,
   `sent_packets/*`) are the control: a change there means an inline
   attribute or a layout change reached a bench it was not aimed at.
 - **Hardware counters.** `perf stat` on user-space events over native runs
-  of the same benches, base and current interleaved, at least 10
-  repetitions, median and spread reported:
+  of the same benches (`--profile-time` on the bench binaries; swole's
+  `bench` mode reads the counters itself, but only for benches on its own
+  harness, which [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854)
+  moves kuic's to), base and current interleaved, at least 10 repetitions,
+  median and spread reported:
   - Pin every run to the same Zen 5 core (CPUs 0 to 3 on `g14`; 4 to 11 are
     Zen 5c cores with half the L3), its sibling idle.
-  - At most five events a pass: the CPU has five general-purpose counters,
-    and a sixth event multiplexes them all.
+  - At most five events a pass on `g14`: five of its six counters are free
+    while the NMI watchdog holds one, and one event more multiplexes them
+    all. `perf stat` shows it as a running share under 100%.
   - Count the instruction cache as `ic_cache_fill_l2` plus
     `ic_cache_fill_sys`. Two copies of one binary agree on it within 1.4%,
     and differ by up to 13% on `L1-icache-load-misses`.
@@ -193,14 +198,18 @@ has the numbers behind each rule.
   paths' functions (`cargo bloat`), before and after.
 - **Wall clock.** `just bench <merge-base> quic`: the paired thread-CPU
   rounds of kuic's benches and the relay workloads over QUIC, within noise.
-  A relay run that mixes one-path and negotiated connections starts with
-  [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), the first
-  quest whose binaries can negotiate.
+  The relay check is one-path traffic on both sides, since a merge-base
+  cannot negotiate what its head adds.
+  [Paths on Linux](/quest/m3/quic-multipath/paths-linux.md), the first
+  quest whose binaries can negotiate, adds a workload that mixes one-path
+  and negotiated connections and reports it for the head.
 - **Real crypto.** A PR that touches packet protection or the TLS provider
   also measures a handshake and a packet seal and open with real TLS, since
   kuic's benches run on `fuzz::Plaintext`.
 
-The children run in order: [the route seam](/quest/m3/quic-multipath/routes.md),
+The children run in order:
+[the counted rows](/quest/m3/quic-multipath/counted-rows.md),
+[the route seam](/quest/m3/quic-multipath/routes.md),
 [the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).

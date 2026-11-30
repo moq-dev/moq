@@ -81,11 +81,12 @@ enum Inner { One(Box<Conn<One>>) /* the protocol quest adds Many */ }
   are the size they are on `main` when this lands, and a test asserts it,
   so a later route cannot grow them unnoticed.
 - **A path ID cannot alias path 0.** The one-path route names its path with
-  a type that has one value, and an ID from the application, the endpoint,
-  or a frame becomes that type through a conversion that can fail. The
-  prototype's one-path map only `debug_assert`ed the ID, so a release build
-  would have answered `path_stats` or `abandon_path` for any ID with
-  path 0.
+  a type that has one value, so its map cannot be asked for another. `main`
+  has no path IDs yet, so that is all the seam builds;
+  [the protocol quest](/quest/m3/quic-multipath/core.md) adds the
+  conversions where an ID arrives. The prototype's one-path map took any ID
+  and only `debug_assert`ed it, so a release build would have answered
+  `path_stats` or `abandon_path` for any ID with path 0.
 - **No public handle names the route.** `Datagrams` borrows the fields it
   needs, not the connection.
 - **Stream calls do not pay for the route.** `connection_blocked` and the
@@ -123,20 +124,10 @@ What to build:
 - `rs/kuic/README.md`: the carried change, what a port from quinn has to
   know (bodies apply as before; a new public method also needs its
   forward), and the four rules above.
-- The rows the bound names, counted every night: receive, send, and
-  handshake, each over many iterations on a warmed connection. Today the
-  counter skips the receive benches written with `iter_custom`, counts one
-  call of the rest, which is a lazily built connection's first, and has no
-  handshake bench.
-  [moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854) moves every
-  bench to swole and may land first; write the rows in whichever harness
-  `main` has. swole's `bench` mode reads hardware counters in passes of
-  five events, but only for benches on its own harness, so until then the
-  hardware part of the baseline is `perf stat` on the bench binaries.
-- `sh/rs/instructions.sh` refuses a `cargo` that is the `mbx` shim, or
-  takes it off `PATH`, and a count after a comment-only edit equals the one
-  before it. A rebuild through `mbx` counted up to 0.7% differently for the
-  same source ([repeatable counts](/quest/m3/repeatable-instruction-counts.md)).
+
+The rows the bound names and a count `mbx` cannot change come first, in
+[their own quest](/quest/m3/quic-multipath/counted-rows.md), so this PR
+finds them at its merge-base.
 
 Acceptance is [the epic's baseline](/quest/m3/quic-multipath/README.md)
 against this PR's merge-base, plus the kuic suite passing unchanged. One
@@ -149,19 +140,28 @@ Order with the work around it:
 
 - [The relay fast path's QUIC engine](/quest/m4/relay-fast-path/quic-engine.md)
   rewrites the send and receive loops, the stream scheduler, and packet
-  protection. It lands after this and the protocol quest and writes
-  against `Conn<R>`; whichever inline attributes remain by then are counted
+  protection. It requires the protocol quest, so it writes against
+  `Conn<R>` with both routes there and PR 9897's per-path changes are not
+  ported twice. Whichever inline attributes remain by then are counted
   again there, since about half of the prototype's sat in code it replaces.
 - [Idle connection state](/quest/m3/idle-conn-memory/quic-state.md) boxes
   the Initial and Handshake spaces behind a `Spaces` type. That is the same
-  seam the protocol quest puts per-path spaces behind, so the second of the
-  two to land builds on the first's type and not beside it.
+  seam the protocol quest puts per-path spaces behind, and neither requires
+  the other: whichever lands second builds on the first's type and updates
+  the size test.
 
 Public API: none. Wire: none.
 
+## Hosts
+
+- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
+
+## Required
+
+- [kuic's receive, send, and handshake paths are counted in steady state](/quest/m3/quic-multipath/counted-rows.md) - the rows this is measured on, already on `main`, from a build `mbx` cannot change
+
 ## Related
 
-- [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - where the `mbx` drift was found; this quest fixes the script
 - [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - rewrites the same hot paths, against the route once this lands
 - [An established idle QUIC connection drops what it no longer needs](/quest/m3/idle-conn-memory/quic-state.md) - its `Spaces` type and the route's per-path spaces are one seam
 - [kuic's cost is measured every night](/quest/m4/perf/kuic-series.md) - takes over from the epic's interim baseline

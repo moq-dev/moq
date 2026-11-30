@@ -169,8 +169,9 @@ counted suites so the series holds it.
 **Real crypto.** This PR wraps all three TLS 1.3 suites in moq-crypto's
 provider and branches on path 0 in `crypto/rustls.rs`, and every kuic bench
 runs on `fuzz::Plaintext`. Add a handshake and a 1-RTT seal and open with
-the real provider, and hold a connection that did not negotiate to the
-baseline on them too.
+the real provider, in a bench-only commit that also applies to the
+merge-base, so both sides have the rows, and hold a connection that did not
+negotiate to the baseline on them too.
 
 Recommended:
 
@@ -204,10 +205,13 @@ Recommended:
 - Path-aware packet protection comes first: packet numbers repeat across
   paths under one key, so the nonce must include the path ID. The default
   `rind` rustls provider implements only the single-path methods, whose
-  `*_for_path` defaults return errors. Implement
-  `encrypt_in_place_for_path` / `decrypt_in_place_for_path` in `rind`,
-  route `kuic`'s `PacketKey` (`crypto/rustls.rs`) through them with the
-  path ID, and test them against the RFC vectors (found re-reviewing [moq-dev/moq#9736](https://github.com/moq-dev/moq/pull/9736)).
+  `*_for_path` defaults return errors (found re-reviewing [moq-dev/moq#9736](https://github.com/moq-dev/moq/pull/9736)).
+  PR 9897 implements the per-path nonce once, in moq-crypto's provider,
+  which wraps rind-rustls's suites and is tested against RFC 10069 section
+  2.4's example; `kuic`'s `PacketKey` (`crypto/rustls.rs`) passes it the
+  path ID. Keep that wrapper and its vectors as the one implementation.
+  Moving it into `rind`, after which moq-crypto drops its `multipath`
+  module, is the follow-up for moq-dev/rind that PR already lists.
 
 Verify it two ways:
 
@@ -220,9 +224,15 @@ Verify it two ways:
   of opens, abandons, cuts, and reordering checks every stream arrives once
   and in order, the connection never deadlocks, and memory stays within the
   bound.
-- Against another implementation of RFC 10069: add a multipath case to
-  `test/quic-interop` with a pinned peer that implements it (picoquic or
-  noq). Extend the frame and connection fuzz targets to the new frames.
+- Against another implementation of RFC 10069: PR 9897's in-process check
+  against a pinned noq-proto, in both roles (negotiation, a second path
+  validating at both ends, a transfer surviving a cut of path 0). A
+  multipath case in `test/quic-interop` needs a driver that sends from a
+  second socket, which is
+  [paths on Linux](/quest/m3/quic-multipath/paths-linux.md) and requires
+  this quest, so the runner case is not this quest's: it is the interop
+  quest PR 9897 adds, after the driver lands. Extend the frame and
+  connection fuzz targets to the new frames.
 
 Measure against [the epic's baseline](/quest/m3/quic-multipath/README.md),
 at this PR's merge-base and head: with multipath off, advertised by one
@@ -240,6 +250,10 @@ Public API: additive in kuic. Wire: a QUIC transport extension,
 negotiated by transport parameter and absent unless both ends opt in; no
 moq-lite change.
 
+## Hosts
+
+- linux - acceptance counts instructions under Valgrind and reads hardware counters through `perf_event_open`
+
 ## Required
 
 - [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - the seam the one-path and many-path copies compile from
@@ -248,6 +262,6 @@ moq-lite change.
 
 - Fix dual-stack NAT rebinding, prev_path rollback, and probe gating ([moq-dev/moq#9712](https://github.com/moq-dev/moq/pull/9712)) - edits the same path code; land it first or rebase over it
 - [Session keep-alive with a stale signal](https://github.com/moq-dev/moq/pull/9698) - its Stale signal becomes per path
-- [An established idle QUIC connection drops what it no longer needs](/quest/m3/idle-conn-memory/quic-state.md) - boxes the Initial and Handshake spaces behind a `Spaces` type, the seam this puts per-path spaces behind; the second to land builds on the first
-- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - rewrites the send and receive loops after this lands, and counts any remaining inline attribute again
+- [An established idle QUIC connection drops what it no longer needs](/quest/m3/idle-conn-memory/quic-state.md) - boxes the Initial and Handshake spaces behind a `Spaces` type, the seam this puts per-path spaces behind; neither requires the other, so the second to land builds on the first
+- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - requires this quest, rewrites the send and receive loops for both routes, and counts any remaining inline attribute again
 - [kuic's cost is measured every night](/quest/m4/perf/kuic-series.md) - takes the negotiated rows and their budget as a series
