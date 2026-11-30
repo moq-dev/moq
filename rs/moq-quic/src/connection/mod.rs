@@ -1706,8 +1706,8 @@ impl Connection {
 	/// relevant methods.
 	pub fn handle_event(&mut self, event: ConnectionEvent) {
 		use ConnectionEventInner::*;
-		match event.0 {
-			Datagram(datagram) => self.handle_datagram(PathId::ZERO, datagram),
+		let (path, datagram) = match event.0 {
+			Datagram(datagram) => (PathId::ZERO, datagram),
 			PathDatagram(datagram) => {
 				let crate::shared::PathDatagram {
 					path,
@@ -1720,7 +1720,7 @@ impl Connection {
 					trace!("discarding packet on {path}, which is not open");
 					return;
 				}
-				self.handle_datagram(path, datagram);
+				(path, datagram)
 			}
 			NewIdentifiers(path, ids, now) => {
 				// The path may be gone since it asked
@@ -1735,13 +1735,9 @@ impl Connection {
 				if self.core.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
 					self.reset_cid_retirement();
 				}
+				return;
 			}
-		}
-	}
-
-	/// Handle a datagram whose first packet named a connection ID of `path`, which is open
-	#[inline]
-	fn handle_datagram(&mut self, path: PathId, datagram: DatagramConnectionEvent) {
+		};
 		let DatagramConnectionEvent {
 			now,
 			arrival,
@@ -2956,12 +2952,14 @@ impl Connection {
 		// confirmed long before.
 		let confirmed =
 			self.core.spaces[SpaceId::Data].crypto.is_some() && self.core.spaces[SpaceId::Handshake].crypto.is_none();
-		self.paths.get(PathId::ZERO).is_none_or(|path| {
-			let numbers = &path.spaces;
-			numbers[SpaceId::Handshake].largest_acked_packet.is_some()
-				|| numbers[SpaceId::Data].largest_acked_packet.is_some()
-				|| confirmed
-		})
+		confirmed
+			|| self.paths.get(PathId::ZERO).is_none_or(|path| {
+				let numbers = &path.spaces;
+				numbers
+					.get(SpaceId::Handshake)
+					.is_some_and(|space| space.largest_acked_packet.is_some())
+					|| numbers[SpaceId::Data].largest_acked_packet.is_some()
+			})
 	}
 
 	fn set_loss_detection_timer(&mut self, now: Instant, path: PathId) {
@@ -3042,25 +3040,28 @@ impl Connection {
 			p.reset_keep_alive(at);
 		}
 		p.receiving_ecn |= ecn.is_some();
-		let space = &mut p.spaces[space_id];
-		if let Some(x) = ecn {
-			space.ecn_counters += x;
-			if x.is_ce() {
-				space.pending_acks.set_immediate_ack_required();
+		// An unprotected packet, such as a late Version Negotiation, may name a handshake space
+		// already discarded
+		if let Some(space) = p.spaces.get_mut(space_id) {
+			if let Some(x) = ecn {
+				space.ecn_counters += x;
+				if x.is_ce() {
+					space.pending_acks.set_immediate_ack_required();
+				}
 			}
-		}
-		if let Some(packet) = packet {
-			space.pending_acks.insert_one(packet, now);
-			if packet >= space.rx_packet {
-				space.rx_packet = packet;
-				p.spin = spin;
-			}
-			// Only path 0's ACK frames carry receive timestamps
-			if space_id == SpaceId::Data
-				&& path == PathId::ZERO
-				&& let (Some(log), Some(arrival)) = (&mut self.core.receive_timestamps, self.core.arrival)
-			{
-				log.received(packet, arrival, usize::from(p.data.current_mtu()));
+			if let Some(packet) = packet {
+				space.pending_acks.insert_one(packet, now);
+				if packet >= space.rx_packet {
+					space.rx_packet = packet;
+					p.spin = spin;
+				}
+				// Only path 0's ACK frames carry receive timestamps
+				if space_id == SpaceId::Data
+					&& path == PathId::ZERO
+					&& let (Some(log), Some(arrival)) = (&mut self.core.receive_timestamps, self.core.arrival)
+				{
+					log.received(packet, arrival, usize::from(p.data.current_mtu()));
+				}
 			}
 		}
 
@@ -3442,6 +3443,11 @@ impl Connection {
 		let sent_packets = path.spaces[space_id].discard();
 		for packet in sent_packets.into_values() {
 			path.remove_in_flight(&packet);
+		}
+		// Once the handshake is confirmed, which discards its keys after the Initial ones, the path
+		// keeps only its 1-RTT space. A Retry discards the Initial keys alone, and starts again.
+		if space_id == SpaceId::Handshake && self.core.spaces[SpaceId::Initial].crypto.is_none() {
+			path.spaces.end_handshake();
 		}
 		// Discarding keys is progress, so the backoff from probing the old space
 		// must not delay the next one (RFC 9002 A.11). A client never resets it on

@@ -342,7 +342,31 @@ impl Spaces {
 		}
 	}
 
-	/// Whether the path has `space`: every path has the 1-RTT one
+	/// `space`, unless the path no longer has it
+	#[inline]
+	pub(super) fn get(&self, space: SpaceId) -> Option<&NumberSpace> {
+		match space {
+			SpaceId::Data => Some(&self.data),
+			_ => self.handshake.as_ref().map(|spaces| &spaces[space as usize]),
+		}
+	}
+
+	/// [`Self::get`], to change it
+	#[inline]
+	pub(super) fn get_mut(&mut self, space: SpaceId) -> Option<&mut NumberSpace> {
+		match space {
+			SpaceId::Data => Some(&mut self.data),
+			_ => self.handshake.as_mut().map(|spaces| &mut spaces[space as usize]),
+		}
+	}
+
+	/// Drop the handshake's spaces, once both are discarded
+	pub(super) fn end_handshake(&mut self) {
+		self.handshake = None;
+	}
+
+	/// Whether the path has `space`: every path has the 1-RTT one, and path 0 the handshake's
+	/// until it ends
 	#[inline]
 	pub(super) fn has(&self, space: SpaceId) -> bool {
 		space == SpaceId::Data || self.handshake.is_some()
