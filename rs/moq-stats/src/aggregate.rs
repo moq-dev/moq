@@ -1232,6 +1232,7 @@ fn subscribing<F: serde::de::DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	/// A millisecond track: the frames written here carry timestamps.
 	fn timed() -> moq_net::track::Info {
 		moq_net::track::Info::default().with_timescale(moq_net::Timescale::MILLI)
@@ -1400,7 +1401,7 @@ mod tests {
 		let consumer = egress.request(path, None).await.expect("resolve");
 		let mut sub = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 
-		let group = track.append_group(Timestamp::ZERO, vec![0u8; bytes]).unwrap();
+		let group = track.append_group(Frame::new(Timestamp::ZERO, vec![0u8; bytes])).unwrap();
 		group.finish().unwrap();
 		let mut group = sub.recv_group().await.unwrap().unwrap();
 		while group.read_frame().await.unwrap().is_some() {}
@@ -1525,7 +1526,7 @@ mod tests {
 		/// parse, so the subscription errors while the broadcast stays announced.
 		fn fail_traffic(&mut self) {
 			let at = next_stamp(&self.track);
-			let group = self.track.append_group(at, b"not json".to_vec()).expect("append group");
+			let group = self.track.append_group(Frame::new(at, b"not json".to_vec())).expect("append group");
 			group.finish().expect("close group");
 		}
 	}

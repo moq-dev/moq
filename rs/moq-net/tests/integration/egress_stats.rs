@@ -3,6 +3,7 @@
 //! A session counts egress payload as the transport delivers it, so a frame counts once its
 //! subscriber has it, even while its group stays open with nothing more to send.
 
+use moq_net::frame::Frame;
 use crate::support;
 
 use std::time::Duration;
@@ -84,7 +85,7 @@ async fn an_open_group_s_last_frame_counts_once_delivered() {
 		subscribed(&track).await;
 
 		// One frame, in a group left open.
-		let _open = track.append_group(Timestamp::ZERO, vec![b'x'; FRAME]).unwrap();
+		let _open = track.append_group(Frame::new(Timestamp::ZERO, vec![b'x'; FRAME])).unwrap();
 		let mut group = kio::clock::timeout(TIMEOUT, live.recv_group())
 			.await
 			.expect("group timeout")
@@ -140,7 +141,7 @@ async fn a_fetch_counts_as_a_fetch_not_a_viewer() {
 			.unwrap();
 		broadcast.announce().unwrap();
 		track
-			.append_group(Timestamp::ZERO, vec![b'x'; FRAME])
+			.append_group(Frame::new(Timestamp::ZERO, vec![b'x'; FRAME]))
 			.unwrap()
 			.finish()
 			.unwrap();

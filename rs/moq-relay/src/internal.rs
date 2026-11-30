@@ -1200,6 +1200,7 @@ impl EncodeMetric for Distribution {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use super::*;
 
 	/// The traffic, listener, and io_uring series of one scrape.
@@ -1940,19 +1941,18 @@ mod tests {
 		{
 			let mut group = pub_track
 				.append_group(
-					moq_net::Timestamp::from_millis(pub_track.largest().map_or(0, |largest| largest.group + 1))
+					Frame::new(moq_net::Timestamp::from_millis(pub_track.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
-					vec![0u8; 12],
-				)
+					vec![0u8; 12]))
 				.unwrap();
 			group
-				.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0u8; 34])
+				.write_frame(Frame::new(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0u8; 34]))
 				.unwrap();
 			group.finish().unwrap();
 		}
 		{
 			let group = pub_track
-				.append_group(Timestamp::from_millis(10_000).unwrap(), vec![0u8; 1234])
+				.append_group(Frame::new(Timestamp::from_millis(10_000).unwrap(), vec![0u8; 1234]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1963,10 +1963,9 @@ mod tests {
 		{
 			let group = sub_track
 				.append_group(
-					moq_net::Timestamp::from_millis(sub_track.largest().map_or(0, |largest| largest.group + 1))
+					Frame::new(moq_net::Timestamp::from_millis(sub_track.largest().map_or(0, |largest| largest.group + 1))
 						.unwrap(),
-					vec![0u8; 56],
-				)
+					vec![0u8; 56]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -2030,9 +2029,8 @@ mod tests {
 		}
 		let group = track
 			.append_group(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				payload.clone(),
-			)
+				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				payload.clone()))
 			.unwrap();
 		group.finish().unwrap();
 		for reader in &mut readers {

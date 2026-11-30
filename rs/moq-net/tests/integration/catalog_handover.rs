@@ -11,6 +11,7 @@
 //! so a reader that starts at frame 0 must not be refused as lagged and left with
 //! no catalog.
 
+use moq_net::frame::Frame;
 use crate::support;
 use support::AppendNext;
 
@@ -137,7 +138,7 @@ impl Topology {
 
 	fn write(&mut self, payload: &str) {
 		let at = Timestamp::from_millis(self.written.len() as u64 * 10).unwrap();
-		self.group.write_frame(at, payload.as_bytes()).unwrap();
+		self.group.write_frame(Frame::new(at, payload.as_bytes())).unwrap();
 		self.written.push(payload.to_string());
 	}
 

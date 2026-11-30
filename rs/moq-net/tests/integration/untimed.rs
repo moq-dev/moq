@@ -7,6 +7,7 @@
 //! encoder writes each frame's group key instead, which their receivers pass through as the
 //! track's time.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use support::AppendNext;
@@ -124,9 +125,9 @@ async fn frame_through(hops: &[&str], info: track::Info) -> (Timestamp, track::I
 
 	let mut subscriber = chain.subscribe("data").await;
 	match timed {
-		true => producer.write_frame(millis(7), &b"frame"[..]).unwrap(),
+		true => producer.write_frame(Frame::new(millis(7), &b"frame"[..])).unwrap(),
 		false => {
-			let group = producer.append_group(Timestamp::unscaled(7), &b"frame"[..]).unwrap();
+			let group = producer.append_group(Frame::new(Timestamp::unscaled(7), &b"frame"[..])).unwrap();
 			group.finish().unwrap();
 		}
 	}
@@ -302,9 +303,8 @@ async fn a_fetched_untimed_frame_arrives_untimed() {
 		let mut group = request.accept(3, timed()).unwrap().expect("a fresh group");
 		group
 			.write_frame(
-				moq_net::Timestamp::unscaled(group.start),
-				Bytes::from_static(b"segment"),
-			)
+				Frame::new(moq_net::Timestamp::unscaled(group.start),
+				Bytes::from_static(b"segment")))
 			.unwrap();
 		group.finish().unwrap();
 

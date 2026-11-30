@@ -7,6 +7,7 @@
 //! that the relay lacks reaches the relay's copy rather than a Rust copy another reader warmed.
 //!
 //! Needs Bun, so it runs in the interop workflow (`just test relay-fill`).
+use moq_net::frame::Frame;
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 
 use anyhow::Context;
@@ -243,9 +244,8 @@ async fn relay(version: Version) -> anyhow::Result<()> {
 		.expect("a free name");
 	for sequence in 0..GROUPS {
 		let group = track.create_group(
-			Timestamp::from_millis(sequence * 1000)?,
-			format!("group {sequence}").into_bytes(),
-		)?;
+			Frame::new(Timestamp::from_millis(sequence * 1000)?,
+			format!("group {sequence}").into_bytes()))?;
 		group.finish()?;
 	}
 	broadcast.announce()?;
@@ -415,11 +415,11 @@ async fn table_case(case: &serde_json::Value, groups: &[u64], frames: u64, warm:
 	for start in starts {
 		let time = Timestamp::from_millis(start)?;
 		let mut group = match append {
-			true => track.append_group(time, b"x".to_vec())?,
-			false => track.create_group(time, b"x".to_vec())?,
+			true => track.append_group(Frame::new(time, b"x".to_vec()))?,
+			false => track.create_group(Frame::new(time, b"x".to_vec()))?,
 		};
 		for frame in 1..frames {
-			group.write_frame(Timestamp::from_millis(start + frame)?, b"x".to_vec())?;
+			group.write_frame(Frame::new(Timestamp::from_millis(start + frame)?, b"x".to_vec()))?;
 		}
 		match span {
 			_ if open.contains(&start) => unfinished.push(group),

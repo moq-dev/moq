@@ -1216,6 +1216,7 @@ impl IntoResponse for ServeGroup {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use super::*;
 
 	/// A listen config with `timeout`, where `None` waits forever.
@@ -1279,9 +1280,8 @@ mod tests {
 		const PAYLOAD: &[u8] = b"<!doctype html><script>alert(1)</script>";
 		let group = track
 			.append_group(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				PAYLOAD,
-			)
+				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				PAYLOAD))
 			.unwrap();
 		group.finish().unwrap();
 		let mut refused = Builder::new(
@@ -1523,9 +1523,8 @@ mod tests {
 			.unwrap();
 		let group = track
 			.append_group(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"hello".as_ref(),
-			)
+				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"hello".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
 		let state = Builder::new(auth, cluster, certificates, Config::default())
@@ -1640,7 +1639,7 @@ mod tests {
 		// edge: past the 500ms max age, so it is no longer served.
 		for millis in [0, 1000, 2000] {
 			let group = track
-				.append_group(moq_net::Timestamp::from_millis(millis).unwrap(), b"frame".as_ref())
+				.append_group(Frame::new(moq_net::Timestamp::from_millis(millis).unwrap(), b"frame".as_ref()))
 				.unwrap();
 			group.finish().unwrap();
 		}

@@ -4071,7 +4071,8 @@ impl Drop for DatagramServe {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use crate::frame::Frame;
+use super::*;
 	use crate::Timescale;
 	use crate::coding::{Decode, Encode};
 	use crate::lite::test_transport::SinkSession;
@@ -4222,7 +4223,7 @@ mod tests {
 	fn arrive(track: &track::Producer, tail: &kio::Producer<Tail>, key: u64, now: crate::time::Instant) {
 		let mut group = track.create_empty(group::Info { start: key }).unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		let Ok(mut ledger) = tail.write() else {
@@ -4600,7 +4601,7 @@ mod tests {
 			for key in [5, 6] {
 				let mut group = track.create_empty(group::Info { start: key }).unwrap();
 				group
-					.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+					.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -4664,7 +4665,7 @@ mod tests {
 
 			let mut group = track.create_empty(group::Info { start: 3 }).unwrap();
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), &b"x"[..])
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 			fetches.poll(&sub, now, &kio::Waiter::noop());
@@ -6723,7 +6724,7 @@ mod tests {
 		let track = track::Producer::new(std::sync::Arc::new(crate::broadcast::Info::default()), "video", info);
 		let mut group = track.create_empty(4u64.into()).unwrap();
 		group
-			.write_frame(Timestamp::from_millis(before).unwrap(), &b"before"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(before).unwrap(), &b"before"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		subscriber.subscribes.lock().insert(
@@ -6815,7 +6816,7 @@ mod tests {
 				crate::track::Info::timed(),
 			);
 			let mut cached = track.create_empty(group::Info { start: 0 }).unwrap();
-			cached.write_frame(cached.key_time(), &b"0"[..]).unwrap();
+			cached.write_frame(Frame::new(cached.key_time(), &b"0"[..])).unwrap();
 			cached.finish().unwrap();
 			track.set_idle();
 			let mut entry = TrackEntry::accepted(track.clone(), Default::default(), Default::default());
@@ -6832,7 +6833,7 @@ mod tests {
 			}
 			let mut newest = track.create_empty(group::Info { start: 3 }).unwrap();
 			newest
-				.write_frame(Timestamp::from_millis(300).unwrap(), &b"3"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(300).unwrap(), &b"3"[..]))
 				.unwrap();
 			newest.finish().unwrap();
 			assert!(track.is_live(), "header first: {header_first}");
@@ -6889,7 +6890,7 @@ mod tests {
 			crate::track::Info::timed(),
 		);
 		let mut cached = track.create_empty(group::Info { start: 3 }).unwrap();
-		cached.write_frame(cached.key_time(), &b"x"[..]).unwrap();
+		cached.write_frame(Frame::new(cached.key_time(), &b"x"[..])).unwrap();
 		cached.finish().unwrap();
 		let tail = kio::Producer::new(Tail::default());
 		subscriber.subscribes.lock().insert(
@@ -6963,7 +6964,7 @@ mod tests {
 			let dynamic = track.requests();
 			let mut cached = track.create_empty(group::Info { start: 3 }).unwrap();
 			cached.start_at(frame_start).unwrap();
-			cached.write_frame(cached.key_time(), &b"x"[..]).unwrap();
+			cached.write_frame(Frame::new(cached.key_time(), &b"x"[..])).unwrap();
 			// A fetched head from frame 0, still open beside the live copy from frame 1.
 			let mut _head = None;
 			if beside_a_head {
@@ -6973,7 +6974,7 @@ mod tests {
 					.accept(crate::track::Info::timed())
 					.unwrap()
 					.expect("a fresh group");
-				head.write_frame(head.key_time(), &b"snapshot"[..]).unwrap();
+				head.write_frame(Frame::new(head.key_time(), &b"snapshot"[..])).unwrap();
 				_head = Some(head);
 			}
 			cached.finish_at(6).unwrap();
@@ -7061,7 +7062,7 @@ mod tests {
 				panic!("the first copy opens");
 			};
 			first
-				.write_frame(Timestamp::from_millis(300).unwrap(), &b"first"[..])
+				.write_frame(Frame::new(Timestamp::from_millis(300).unwrap(), &b"first"[..]))
 				.unwrap();
 			let tail = kio::Producer::new(Tail::default());
 			subscriber.subscribes.lock().insert(
@@ -7270,7 +7271,7 @@ mod tests {
 			let request = broadcast.reserve_track("video").unwrap();
 			let serving = ServeLoop::new(&serve, request, crate::track::Info::timed());
 			let mut group = serving.serving.create_empty(group::Info { start: 2 }).unwrap();
-			group.write_frame(group.key_time(), b"2".as_slice()).unwrap();
+			group.write_frame(Frame::new(group.key_time(), b"2".as_slice())).unwrap();
 			group.finish().unwrap();
 			let mut reader = broadcast
 				.consume()
@@ -7613,7 +7614,7 @@ mod tests {
 		let requests = copy.requests();
 		let mut arriving = copy.create_empty(group::Info { start: 0 }).unwrap();
 		arriving
-			.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
 			.unwrap();
 		let mut fills = fills::RangeFills::default();
 		fills.ask.groups.insert(0..1);
@@ -7647,7 +7648,7 @@ mod tests {
 		);
 		let mut arriving = copy.create_empty(group::Info { start: 0 }).unwrap();
 		arriving
-			.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"x".as_slice())
+			.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"x".as_slice()))
 			.unwrap();
 		let mut fills = fills::RangeFills::default();
 		fills.ask.groups.insert(0..1);
@@ -7678,7 +7679,7 @@ mod tests {
 		for key in 0..6 {
 			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -7727,7 +7728,7 @@ mod tests {
 		let write = |key: u64| {
 			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 		};
@@ -7787,7 +7788,7 @@ mod tests {
 			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			let frame = vec![0u8; if key == 0 { size } else { 1 }];
 			group
-				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), frame)
+				.write_frame(Frame::new(crate::Timestamp::from_millis(key * 1000).unwrap(), frame))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -7802,7 +7803,7 @@ mod tests {
 		if lands {
 			assert_eq!(fill.next_run(), Some(0..1), "the fill awaits group 0");
 			let mut group = copy.create_empty(group::Info { start: 0 }).unwrap();
-			group.write_frame(crate::Timestamp::ZERO, vec![0u8; size]).unwrap();
+			group.write_frame(Frame::new(crate::Timestamp::ZERO, vec![0u8; size])).unwrap();
 			group.finish().unwrap();
 			room(&pool);
 			copy.evict_for_debt(0);
@@ -7876,7 +7877,7 @@ mod tests {
 		let write = |key: u64| {
 			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 		};
@@ -7994,7 +7995,7 @@ mod tests {
 		for &key in &missing.written {
 			let mut group = copy.create_empty(group::Info { start: key }).unwrap();
 			group
-				.write_frame(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice())
+				.write_frame(Frame::new(crate::Timestamp::from_millis(key * 1000).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -8351,7 +8352,7 @@ mod tests {
 			))
 		};
 		let frame = |mut group: crate::group::Producer| {
-			group.write_frame(group.key_time(), &b"x"[..])?;
+			group.write_frame(Frame::new(group.key_time(), &b"x"[..]))?;
 			group.finish().map(drop)
 		};
 		let arrive = |serving: &mut ServeLoop, key| {
@@ -8457,7 +8458,7 @@ mod tests {
 		};
 		let mut group = serving.serving.create_empty(crate::group::Info { start: 5 }).unwrap();
 		group
-			.write_frame(crate::Timestamp::from_millis(5).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(crate::Timestamp::from_millis(5).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 
@@ -8510,7 +8511,7 @@ mod tests {
 		let _arriving = entry.arrive(2, 2000);
 		serve.subscriber.subscribes.lock().insert(0, entry);
 		let mut arriving = serving.serving.create_empty(group::Info { start: 2000 }).unwrap();
-		arriving.write_frame(arriving.key_time(), b"x".as_slice()).unwrap();
+		arriving.write_frame(Frame::new(arriving.key_time(), b"x".as_slice())).unwrap();
 		let mut reader = broadcast
 			.consume()
 			.track("video")
@@ -8584,7 +8585,7 @@ mod tests {
 			let serving = ServeLoop::new(&serve, request, crate::track::Info::timed());
 			let producer = serving.serving.clone();
 			let mut arriving = serving.serving.create_empty(group::Info { start: 2 }).unwrap();
-			arriving.write_frame(arriving.key_time(), b"2".as_slice()).unwrap();
+			arriving.write_frame(Frame::new(arriving.key_time(), b"2".as_slice())).unwrap();
 			// From the oldest group, which reads what the copy holds: a live join would wait on
 			// the upstream's answer for the live edge.
 			let mut reader = broadcast
@@ -8619,7 +8620,7 @@ mod tests {
 
 			// The track goes on: the next group still reaches the reader.
 			let mut following = producer.create_empty(group::Info { start: 3 }).unwrap();
-			following.write_frame(following.key_time(), b"3".as_slice()).unwrap();
+			following.write_frame(Frame::new(following.key_time(), b"3".as_slice())).unwrap();
 			let mut next = reader
 				.recv_group()
 				.now_or_never()
@@ -9567,7 +9568,7 @@ mod tests {
 		for version in [Version::Lite05, Version::Lite06] {
 			let mut h = Harness::new(version);
 			let mut cached = h.producer.create_empty(group::Info { start: 3 }).unwrap();
-			cached.write_frame(cached.key_time(), &b"x"[..]).unwrap();
+			cached.write_frame(Frame::new(cached.key_time(), &b"x"[..])).unwrap();
 			cached.finish().unwrap();
 			h.producer.set_idle();
 
@@ -10984,7 +10985,7 @@ mod tests {
 					let mut _arriving = None;
 					if draining {
 						let mut group = serving.serving.create_empty(group::Info { start: 0 }).unwrap();
-						group.write_frame(group.key_time(), b"x".as_slice()).unwrap();
+						group.write_frame(Frame::new(group.key_time(), b"x".as_slice())).unwrap();
 						_arriving = Some(group);
 						serving.range_fills.ask.groups.insert(0..1);
 					}
@@ -11505,7 +11506,7 @@ mod tests {
 			let mut group = serving.serving.create_empty(group::Info { start: key }).unwrap();
 			for frame in [&b"key"[..], b"abc", b"d"] {
 				group
-					.write_frame(crate::Timestamp::unscaled(group.start), frame)
+					.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), frame))
 					.unwrap();
 			}
 			group.finish().unwrap();
@@ -12032,7 +12033,7 @@ mod tests {
 			.create_track("video", crate::track::Info::timed())
 			.unwrap();
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"local".as_ref()).unwrap();
+		group.write_frame(Frame::new(group.key_time(), b"local".as_ref())).unwrap();
 		group.finish().unwrap();
 
 		// The peer's own subscription, excluding the hop the server minted for
@@ -12095,7 +12096,7 @@ mod tests {
 		);
 
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"still".as_ref()).unwrap();
+		group.write_frame(Frame::new(group.key_time(), b"still".as_ref())).unwrap();
 		group.finish().unwrap();
 		let mut group = sub.recv_group().await.expect("recv group").expect("track ended early");
 		assert_eq!(

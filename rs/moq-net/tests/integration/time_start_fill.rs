@@ -5,6 +5,7 @@
 //! below it. A handler that knows its groups' times answers with the group containing the
 //! time; one serving key by key serves the key, which is that group when one starts there.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
@@ -38,7 +39,7 @@ fn info() -> Info {
 
 fn write(mut group: moq_net::group::Producer, key: u64) {
 	group
-		.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+		.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -92,7 +93,7 @@ async fn read(range: Range, by_time: bool) -> (BTreeSet<u64>, Vec<(u64, u64)>) {
 	track.start_at(4000).unwrap();
 	for key in [4000, 5000] {
 		let group = track
-			.create_group(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+			.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 	}

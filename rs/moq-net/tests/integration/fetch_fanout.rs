@@ -3,6 +3,7 @@
 //! A relay fetches each group's payload upstream once, independently of how many
 //! viewers ask for it, and keeps serving the cached copy after a reader leaves.
 
+use moq_net::frame::Frame;
 use crate::support;
 use moq_net::{Version, origin, track};
 use std::time::Duration;
@@ -55,9 +56,8 @@ async fn sequential_viewers_share_the_relays_fetched_groups() {
 		for round in 0..3 {
 			let group = track
 				.append_group(
-					moq_net::Timestamp::from_millis(round * 1000).unwrap(),
-					b"payload".as_ref(),
-				)
+					Frame::new(moq_net::Timestamp::from_millis(round * 1000).unwrap(),
+					b"payload".as_ref()))
 				.unwrap();
 			let key = group.start;
 			group.finish().unwrap();
@@ -135,7 +135,7 @@ async fn a_group_fetched_as_written_is_asked_upstream_once() {
 		let key = group.start;
 		for _ in 1..4 {
 			group
-				.write_frame(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
+				.write_frame(Frame::new(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref()))
 				.unwrap();
 		}
 		group.finish().unwrap();
@@ -297,7 +297,7 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 	for key in 4..10 {
 		let group = fanned
 			.track
-			.create_group(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -310,7 +310,7 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 			kio::clock::sleep(Duration::from_millis(500)).await;
 			if let Ok(Some(mut group)) = fill.accept(3, None) {
 				group
-					.write_frame(moq_net::Timestamp::from_millis(3).unwrap(), b"payload".as_ref())
+					.write_frame(Frame::new(moq_net::Timestamp::from_millis(3).unwrap(), b"payload".as_ref()))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -331,7 +331,7 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 /// Write group `key` of `track` with one frame, as `fanned` does.
 fn write_group(track: &track::Producer, key: u64) {
 	let group = track
-		.create_group(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref())
+		.create_group(Frame::new(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref()))
 		.unwrap();
 	group.finish().unwrap();
 }

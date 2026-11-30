@@ -4,6 +4,7 @@
 //! group below the end, then the error, and so does one subscribing after the first ended.
 //! Before lite-07 the end has nowhere to carry its error, so the subscription resets with it.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
@@ -91,7 +92,7 @@ async fn an_errored_end_keeps_its_history_across_a_hop() {
 		for _ in 0..GROUPS {
 			let mut group = track.append_next(FRAMES[0]).unwrap();
 			for frame in &FRAMES[1..] {
-				group.write_frame(group.at_start(), *frame).unwrap();
+				group.write_frame(Frame::new(group.at_start(), *frame)).unwrap();
 			}
 			group.finish().unwrap();
 		}

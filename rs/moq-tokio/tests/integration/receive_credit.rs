@@ -13,6 +13,7 @@
 //! The benchmarks measure what the windows cost: memory and throughput, and how far behind
 //! live a viewer joining over a warm cross-region peer link lands.
 
+use moq_net::frame::Frame;
 use std::{process::Stdio, sync::Arc, time::Duration};
 
 use bytes::Bytes;
@@ -288,9 +289,8 @@ async fn the_less_urgent_partial_frame_gives_way(version: &str, profile: Option<
 	let payload = Bytes::from(vec![2u8; WINDOW / 2]);
 	let high_group = high
 		.append_group(
-			moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload.clone(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload.clone()))
 		.unwrap();
 	high_group.finish().unwrap();
 	assert_eq!(next_frame(&mut high_sub).await, payload, "{version}");
@@ -299,9 +299,8 @@ async fn the_less_urgent_partial_frame_gives_way(version: &str, profile: Option<
 	drop(low_frame);
 	let group = low
 		.append_group(
-			moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			&b"after"[..],
-		)
+			Frame::new(moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			&b"after"[..]))
 		.unwrap();
 	group.finish().unwrap();
 	assert_eq!(next_frame(&mut low_sub).await, &b"after"[..], "{version}");
@@ -347,10 +346,9 @@ async fn bufferbloat_is_not_a_stuck_window() {
 			for _ in 0..ROUNDS {
 				let group = track
 					.append_group(
-						moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1))
+						Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1))
 							.unwrap(),
-						payload.clone(),
-					)
+						payload.clone()))
 					.unwrap();
 				group.finish().unwrap();
 				assert_eq!(next_frame(&mut sub).await, payload);
@@ -377,9 +375,8 @@ async fn lite_frame_of_many_windows_completes() {
 	let payload = Bytes::from((0..4 * SEGMENTED).map(|i| (i % 251) as u8).collect::<Vec<_>>());
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload.clone(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload.clone()))
 		.unwrap();
 	group.finish().unwrap();
 
@@ -422,9 +419,8 @@ async fn lite_frame_past_the_window_gives_way() {
 	drop(low_frame);
 	let group = low
 		.append_group(
-			moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			&b"after"[..],
-		)
+			Frame::new(moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			&b"after"[..]))
 		.unwrap();
 	group.finish().unwrap();
 	assert_eq!(next_frame(&mut low_sub).await, &b"after"[..]);
@@ -597,9 +593,8 @@ async fn unidentified_headers_give_way() {
 	let (track, mut sub) = setup.subscribe("video", 1).await;
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			vec![3u8; 4096],
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			vec![3u8; 4096]))
 		.unwrap();
 	group.finish().unwrap();
 	assert_eq!(next_frame(&mut sub).await.len(), 4096);
@@ -775,9 +770,8 @@ async fn partial_control_requests_give_way() {
 	let (track, mut sub) = setup.subscribe("video", 1).await;
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			vec![3u8; 4096],
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			vec![3u8; 4096]))
 		.unwrap();
 	group.finish().unwrap();
 	assert_eq!(next_frame(&mut sub).await.len(), 4096);
@@ -810,9 +804,8 @@ async fn the_largest_unit_completes_under_pressure(version: &str) {
 	let payload = Bytes::from(vec![2u8; WINDOW - 64]);
 	let group = high
 		.append_group(
-			moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload.clone(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload.clone()))
 		.unwrap();
 	group.finish().unwrap();
 	open_partial();
@@ -1123,7 +1116,7 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 							let start = track.largest().map_or(0, |largest| largest.group + 1);
 							sent.lock().unwrap().insert(start, kio::clock::now());
 							let group = track
-								.append_group(moq_net::Timestamp::from_millis(start).unwrap(), payload.clone())
+								.append_group(Frame::new(moq_net::Timestamp::from_millis(start).unwrap(), payload.clone()))
 								.unwrap();
 							group.finish().unwrap();
 						}
@@ -1399,7 +1392,7 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 	let chunk = Bytes::from(vec![1u8; SEGMENT]);
 	for index in 0..(WARM_BYTES / SEGMENT) as u64 {
 		let start = Timestamp::from_millis(index).unwrap();
-		let group = warm.append_group(start, chunk.clone()).unwrap();
+		let group = warm.append_group(Frame::new(start, chunk.clone())).unwrap();
 		group.finish().unwrap();
 	}
 	for _ in 0..WARM_BYTES / SEGMENT {
@@ -1424,12 +1417,12 @@ async fn join(bits_per_second: u64, stream_window: u64) -> Joined {
 			let payload = Bytes::from(vec![7u8; LIVE_FRAME]);
 			let start = kio::clock::now();
 			sent.lock().unwrap().push(start);
-			let mut group = live.append_group(Timestamp::ZERO, payload.clone()).unwrap();
+			let mut group = live.append_group(Frame::new(Timestamp::ZERO, payload.clone())).unwrap();
 			for index in 1..frames {
 				kio::clock::sleep_until(start.saturating_add(LIVE_PERIOD * index as u32)).await;
 				sent.lock().unwrap().push(kio::clock::now());
 				let timestamp = Timestamp::from_millis(index * LIVE_PERIOD.as_millis() as u64).unwrap();
-				group.write_frame(timestamp, payload.clone()).unwrap();
+				group.write_frame(Frame::new(timestamp, payload.clone())).unwrap();
 			}
 			group.finish().unwrap();
 			live

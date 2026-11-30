@@ -15,6 +15,7 @@ mod domains;
 mod failures;
 mod ingest;
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::path_routes::{DEBOUNCE, HOLD, cut, land, lite07};
 use crate::route_change::{produce_origin, timed};
@@ -290,7 +291,7 @@ impl Feed {
 				for track in &tracks {
 					let frame = payload(tag, key, kio::clock::now());
 					let group = track
-						.create_group(Timestamp::from_millis(start).unwrap(), frame)
+						.create_group(Frame::new(Timestamp::from_millis(start).unwrap(), frame))
 						.unwrap();
 					group.finish().unwrap();
 				}

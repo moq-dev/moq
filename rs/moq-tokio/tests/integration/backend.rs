@@ -1,5 +1,6 @@
 //! Integration tests for the QUIC transport.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -119,9 +120,8 @@ async fn connect_test(config: ConnectTest<'_>) {
 
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload,
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload))
 		.expect("failed to append group");
 	group.finish().expect("failed to finish group");
 
@@ -685,9 +685,8 @@ async fn quic_client_close_drains_finished_track() {
 			}
 			let group = track
 				.append_group(
-					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					payload,
-				)
+					Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					payload))
 				.expect("failed to append group");
 			group.finish().expect("failed to finish group");
 			let _track = track.finish().expect("failed to finish track");
@@ -830,9 +829,8 @@ async fn quic_client_close_drains_migrated_predecessor() {
 
 			let group = track
 				.append_group(
-					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					payload,
-				)
+					Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					payload))
 				.expect("failed to append group");
 			group.finish().expect("failed to finish group");
 			let _track = track.finish().expect("failed to finish track");

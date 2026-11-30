@@ -7,6 +7,7 @@
 //! live QUIC subscriber, then stops the owner through its shutdown trigger
 //! and proves `run` returned with its sockets closed.
 
+use moq_net::frame::Frame;
 #[cfg(not(target_os = "linux"))]
 use std::net::SocketAddr;
 use std::net::TcpListener;
@@ -281,9 +282,8 @@ async fn embed_and_stop(mut config: Config) {
 		.expect("create track");
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref()))
 		.expect("append group");
 	group.finish().expect("finish group");
 

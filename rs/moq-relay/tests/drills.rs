@@ -25,6 +25,7 @@
 //! drill fails when its recovery behavior is removed, and the fuzz targets
 //! covering the wire underneath.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -356,9 +357,8 @@ fn dial() -> moq_tokio::connect::Config {
 fn write_group(track: &mut moq_net::track::Producer, payload: &[u8]) {
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			payload,
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			payload))
 		.expect("append group");
 	group.finish().expect("finish group");
 }
@@ -621,9 +621,8 @@ async fn relay_killed_mid_group_aborts_then_resumes(lane: Lane) {
 	// ahead of the kill and turn this into a race.
 	let open = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"read".as_ref(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"read".as_ref()))
 		.expect("append group");
 	let mut open_reader = kio::clock::timeout(TIMEOUT, reader.groups.recv_group())
 		.await
@@ -1570,13 +1569,13 @@ async fn subscriber_max_age_skips_bufferbloat(version: &str) {
 	// 5.12Mb/s of media behind a 64kb/s link, for a second.
 	for sequence in 2..22 {
 		let group = track
-			.append_group(moq_net::Timestamp::from_millis(sequence * 50).unwrap(), payload.clone())
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(sequence * 50).unwrap(), payload.clone()))
 			.unwrap();
 		group.finish().unwrap();
 		kio::clock::sleep(Duration::from_millis(50)).await;
 	}
 	let newest = track
-		.append_group(moq_net::Timestamp::from_millis(1100).unwrap(), b"snapshot")
+		.append_group(Frame::new(moq_net::Timestamp::from_millis(1100).unwrap(), b"snapshot"))
 		.unwrap();
 	newest.finish().unwrap();
 	// No successor means this snapshot must survive even after its budget elapsed.

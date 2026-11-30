@@ -81,6 +81,7 @@ impl<T> Drop for Linger<T> {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use super::*;
 
 	const PATH: &str = "live";
@@ -99,7 +100,7 @@ mod tests {
 		let track = route.broadcast().create_track("video", info).unwrap();
 		for start in 0..3 {
 			let group = track
-				.append_group(moq_net::Timestamp::unscaled(start), bytes::Bytes::from_static(b"frame"))
+				.append_group(Frame::new(moq_net::Timestamp::unscaled(start), bytes::Bytes::from_static(b"frame")))
 				.unwrap();
 			group.finish().unwrap();
 		}

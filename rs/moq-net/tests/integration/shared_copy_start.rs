@@ -9,6 +9,7 @@
 //! publisher never reports where a range from that time starts, and the group containing
 //! it never arrives: the subscription must still start, at the oldest group the copy holds.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ const STEP: u64 = 100;
 
 fn write(track: &moq_net::track::Producer, key: u64) {
 	let group = track
-		.create_group(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+		.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }

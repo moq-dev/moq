@@ -68,6 +68,7 @@ use futures::FutureExt;
 
 #[cfg(test)]
 mod test {
+	use moq_net::frame::Frame;
 	use std::task::Poll;
 
 	use serde_json::{Value, json};
@@ -308,9 +309,8 @@ mod test {
 			.unwrap();
 		track
 			.append_group(
-				moq_net::Timestamp::from_millis(10_000).unwrap(),
-				bytes::Bytes::from_static(b"{}"),
-			)
+				Frame::new(moq_net::Timestamp::from_millis(10_000).unwrap(),
+				bytes::Bytes::from_static(b"{}")))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -671,7 +671,7 @@ mod test {
 			let first = encoder.push(&rec(0)).unwrap();
 			let payload = first.payload.clone();
 			first.commit();
-			let lost = track.append_group(moq_net::Timestamp::ZERO, payload).unwrap();
+			let lost = track.append_group(Frame::new(moq_net::Timestamp::ZERO, payload)).unwrap();
 			assert_eq!(
 				drain(&mut consumer),
 				vec![Event::Push {
@@ -685,7 +685,7 @@ mod test {
 			let payload = second.payload.clone();
 			second.commit();
 			track
-				.append_group(moq_net::Timestamp::from_millis(1).unwrap(), payload)
+				.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), payload))
 				.unwrap()
 				.finish()
 				.unwrap();

@@ -7,6 +7,7 @@
 //! the hop into the subscriber and releases them by send order, the way a congested
 //! sender would transmit them.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
@@ -92,7 +93,7 @@ fn write_backlog(track: &moq_net::track::Producer) -> Vec<moq_net::group::Produc
 		.iter()
 		.map(|&key| {
 			track
-				.create_group(Timestamp::from_millis(key).unwrap(), &b"frame"[..])
+				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"frame"[..]))
 				.unwrap()
 		})
 		.collect()

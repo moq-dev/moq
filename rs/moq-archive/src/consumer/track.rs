@@ -163,14 +163,14 @@ impl Live {
 					drop(moq_net::Error::TimestampMismatch)?;
 					open.feed = Feed::Refused;
 				}
-				Feed::Unopened => open.feed = Feed::Open(producer.create_group(timestamp, frame.payload.clone())?),
+				Feed::Unopened => open.feed = Feed::Open(producer.create_group(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?),
 				Feed::Open(group) if decreases(timestamp, group.latest()) => {
 					tracing::warn!(sequence, "archived group's timestamps decrease, refusing it");
 					if let Some(group) = open.feed.take() {
 						let _ = group.abort(moq_net::Error::TimestampMismatch);
 					}
 				}
-				Feed::Open(group) => group.write_frame(timestamp, frame.payload.clone())?,
+				Feed::Open(group) => group.write_frame(moq_net::frame::Frame::new(timestamp, frame.payload.clone()))?,
 			}
 		}
 		Ok(())
@@ -497,7 +497,7 @@ async fn serve_group<S: ObjectStore>(
 		}
 		let written = timestamp(stored.timestamp, timescale, sequence)
 			.map_err(|_| moq_net::Error::ProtocolViolation)
-			.and_then(|timestamp| producer.write_frame(timestamp, stored.payload.clone()));
+			.and_then(|timestamp| producer.write_frame(moq_net::frame::Frame::new(timestamp, stored.payload.clone())));
 		if let Err(err) = written {
 			tracing::warn!(sequence, %err, "archived group is malformed");
 			let _ = producer.abort(err);

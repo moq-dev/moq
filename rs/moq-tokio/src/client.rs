@@ -728,6 +728,7 @@ async fn connect_session<S: moq_net::transport::poll::Boxable>(
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use super::*;
 
 	/// A millisecond track: the frames written here carry timestamps.
@@ -1227,9 +1228,8 @@ mod tests {
 			.expect("failed to create track");
 		let group = track
 			.append_group(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"hello".as_ref(),
-			)
+				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"hello".as_ref()))
 			.expect("failed to append group");
 		group.finish().expect("failed to finish group");
 

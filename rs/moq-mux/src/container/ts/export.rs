@@ -321,7 +321,7 @@ struct Pending {
 	skip: u64,
 	/// How many of those jumps cut a group short ([`ExportSource::cuts`]).
 	cut: u64,
-	/// When it landed in this node's cache ([`moq_net::frame::Frame::arrived`]), so a stall
+	/// When it landed in this node's cache ([`moq_net::frame::Frame::created`]), so a stall
 	/// that holds the export back too does not hide that it came late.
 	arrived: kio::clock::Instant,
 	/// When it was read.

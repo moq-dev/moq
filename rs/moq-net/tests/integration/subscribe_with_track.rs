@@ -9,6 +9,7 @@
 //! publisher's groups beat the TRACK_INFO they are read with. Lite-03/04 carry no TRACK
 //! stream and are unchanged.
 
+use moq_net::frame::Frame;
 use crate::support;
 use support::AppendNext;
 
@@ -124,7 +125,7 @@ async fn first_frame(version: &str, relays: usize, arrival: Arrival) -> Duration
 	assert_eq!(frame.payload.as_ref(), b"cached", "{label}");
 
 	let live = track
-		.append_group(Timestamp::from_millis(1).unwrap(), b"live".as_ref())
+		.append_group(Frame::new(Timestamp::from_millis(1).unwrap(), b"live".as_ref()))
 		.unwrap();
 	live.finish().unwrap();
 	let mut group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())

@@ -7,6 +7,7 @@
 //! "axum-only-advertises-bare-`webtransport`" bug that silently downgraded
 //! relay clients to moq-lite-02.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_relay::{Config, Relay};
@@ -156,9 +157,8 @@ async fn relay_websocket_round_trip_uses_newest_version() {
 		.expect("create track");
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref()))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -303,9 +303,8 @@ async fn hidden_broadcasts_need_a_lite07_opt_in() {
 	let track = hidden.broadcast().create_track("video", timed()).expect("create track");
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hidden".as_ref(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hidden".as_ref()))
 		.expect("append group");
 	group.finish().expect("finish group");
 	// The relay's announce request carries the opt-in only on lite-07, so the publisher
@@ -410,7 +409,7 @@ async fn an_escaped_separator_crosses_the_relay_as_one_segment() {
 			.expect("create broadcast");
 		let track = route.broadcast().create_track("video", timed()).expect("create track");
 		let group = track
-			.append_group(moq_net::Timestamp::from_millis(0).unwrap(), b"escaped".as_ref())
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"escaped".as_ref()))
 			.expect("append group");
 		group.finish().expect("finish group");
 		let (_pub_client, pub_connection) = kio::clock::timeout(
@@ -606,9 +605,8 @@ async fn relay_websocket_root_path_upgrades() {
 		.expect("create track");
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref()))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -745,9 +743,8 @@ async fn internal_tcp_round_trip() {
 		.expect("create track");
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref()))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -854,9 +851,8 @@ async fn internal_unix_round_trip() {
 		.expect("create track");
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref()))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -941,9 +937,8 @@ async fn path_round_trip(version: moq_net::Version, pub_url: url::Url, sub_url: 
 	let track = bc.broadcast().create_track("video", timed()).expect("create track");
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			b"hello".as_ref(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			b"hello".as_ref()))
 		.expect("append group");
 	group.finish().expect("finish group");
 

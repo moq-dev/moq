@@ -5,6 +5,7 @@
 //! for each join and starts it exactly where the answer says. A range with no start reads from
 //! the oldest group instead.
 
+use moq_net::frame::Frame;
 use crate::support::EveryRange;
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ fn origin(hop: u64) -> origin::Producer {
 /// Append the 500 ms group starting at `start`, presenting there.
 fn append(source: &track::Producer, start: u64) {
 	let start = Timestamp::from_millis(start).unwrap();
-	let group = source.append_group(start, &b"x"[..]).unwrap();
+	let group = source.append_group(Frame::new(start, &b"x"[..])).unwrap();
 	group.finish().unwrap();
 }
 

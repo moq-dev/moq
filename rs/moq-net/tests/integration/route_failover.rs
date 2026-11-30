@@ -12,6 +12,7 @@
 //! The mesh fixtures port moq-dev/moq#4644's live-graph withdrawal and failover tests,
 //! which ran on lite-06 under a hold-down, to lite-07's route rule.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::mesh_withdraw::{PRODUCTION, PRODUCTION_LATENCY_MS};
 use crate::path_routes::{DEBOUNCE, HOLD, lite07};
@@ -156,13 +157,13 @@ impl Feed {
 			let timestamp = Timestamp::from_millis(index * self.step.as_millis() as u64).unwrap();
 			let frame = payload(index / FRAMES, index % FRAMES);
 			match self.group.as_mut() {
-				Some(group) if !index.is_multiple_of(FRAMES) => group.write_frame(timestamp, frame).unwrap(),
+				Some(group) if !index.is_multiple_of(FRAMES) => group.write_frame(Frame::new(timestamp, frame)).unwrap(),
 				_ => {
 					if let Some(group) = self.group.take() {
 						group.finish().unwrap();
 					}
 					// Each group starts at its first frame.
-					self.group = Some(self.track.append_group(timestamp, frame).unwrap());
+					self.group = Some(self.track.append_group(Frame::new(timestamp, frame)).unwrap());
 				}
 			}
 			self.written

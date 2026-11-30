@@ -20,6 +20,7 @@ mod support;
 	reason = "benchmarks measure themselves on the host clock"
 )]
 mod linux {
+	use moq_net::frame::Frame;
 	use std::net::UdpSocket;
 	use std::time::Instant;
 
@@ -200,19 +201,17 @@ mod linux {
 							for _ in 0..iterations {
 								let mut writer = track
 									.append_group(
-										moq_net::Timestamp::from_millis(
+										Frame::new(moq_net::Timestamp::from_millis(
 											track.largest().map_or(0, |largest| largest.group + 1),
 										)
 										.unwrap(),
-										frame.clone(),
-									)
+										frame.clone()))
 									.expect("append group");
 								for _ in 1..FRAMES {
 									writer
 										.write_frame(
-											moq_net::Timestamp::from_millis(writer.start).unwrap(),
-											frame.clone(),
-										)
+											Frame::new(moq_net::Timestamp::from_millis(writer.start).unwrap(),
+											frame.clone()))
 										.expect("write frame");
 								}
 								writer.finish().expect("finish group");

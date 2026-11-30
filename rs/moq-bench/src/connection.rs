@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 use kio::clock::Wall;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -289,13 +290,13 @@ async fn produce(
 			payload = serde_json::to_vec(&header)?;
 		}
 		let header = Bytes::from(payload);
-		let mut group = track.append_group(moq_net::Timestamp::from_millis(start)?, header.clone())?;
+		let mut group = track.append_group(Frame::new(moq_net::Timestamp::from_millis(start)?, header.clone()))?;
 		stats.frame_sent(header.len());
 
 		// The remaining frames in the group are zeroed payload.
 		for _ in 0..rolled.group_size {
 			ticker.tick().await;
-			group.write_frame(moq_net::Timestamp::from_millis(millis().max(start))?, zeros.clone())?;
+			group.write_frame(Frame::new(moq_net::Timestamp::from_millis(millis().max(start))?, zeros.clone()))?;
 			stats.frame_sent(zeros.len());
 		}
 
@@ -633,6 +634,7 @@ impl Drop for Gauge<'_> {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use super::*;
 
 	#[test]
@@ -668,7 +670,7 @@ mod tests {
 			tokio::spawn(async move { drain(consumer, Duration::ZERO, &stats).await })
 		};
 		let failed = track
-			.append_group(moq_net::Timestamp::ZERO, Bytes::from_static(b"{}"))
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(b"{}")))
 			.unwrap();
 		wait_for(&stats.frames_recv, 1).await;
 		assert!(!stats.ready());
@@ -676,7 +678,7 @@ mod tests {
 		assert_eq!(stats.subscriptions_established.load(Ordering::Relaxed), 0);
 		failed.abort(moq_net::Error::Lagged).unwrap();
 		let complete = track
-			.append_group(moq_net::Timestamp::from_millis(1).unwrap(), Bytes::from_static(b"{}"))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), Bytes::from_static(b"{}")))
 			.unwrap();
 		wait_for(&stats.frames_recv, 2).await;
 		assert!(!stats.ready());
@@ -982,7 +984,7 @@ mod tests {
 			.unwrap();
 		let track = peer.broadcast().create_track(TRACK, timed()).unwrap();
 		let group = track
-			.append_group(moq_net::Timestamp::ZERO, Bytes::from_static(b"{}"))
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, Bytes::from_static(b"{}")))
 			.unwrap();
 		group.finish().unwrap();
 		let _track = track.finish().unwrap();
@@ -1021,7 +1023,7 @@ mod tests {
 			"timestamp_ms": 0,
 		});
 		let group = track
-			.append_group(moq_net::Timestamp::ZERO, serde_json::to_vec(&header).unwrap())
+			.append_group(Frame::new(moq_net::Timestamp::ZERO, serde_json::to_vec(&header).unwrap()))
 			.unwrap();
 		group.finish().unwrap();
 		let _track = track.finish().unwrap();
@@ -1041,7 +1043,7 @@ mod tests {
 		// Group `n` starts at `n` milliseconds.
 		fn write_group(track: &mut track::Producer, n: u64) {
 			let group = track
-				.append_group(moq_net::Timestamp::from_millis(n).unwrap(), header(n))
+				.append_group(Frame::new(moq_net::Timestamp::from_millis(n).unwrap(), header(n)))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -1067,7 +1069,7 @@ mod tests {
 		// Aborting a group nobody is reading drops its cached frames, so wait for the
 		// drain to be parked inside it before failing it.
 		let group = track
-			.append_group(moq_net::Timestamp::from_millis(1).unwrap(), header(1))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), header(1)))
 			.unwrap();
 		wait_for(&stats.frames_recv, 2).await;
 		group.abort(moq_net::Error::Lagged).unwrap();
@@ -1097,11 +1099,11 @@ mod tests {
 		// Group `n` starts at its first frame, which carries the header numbering it.
 		fn write_group(track: &mut track::Producer, n: u64, millis: &[u64]) {
 			let mut group = track
-				.append_group(moq_net::Timestamp::from_millis(millis[0]).unwrap(), header(n))
+				.append_group(Frame::new(moq_net::Timestamp::from_millis(millis[0]).unwrap(), header(n)))
 				.unwrap();
 			for &millis in &millis[1..] {
 				let at = moq_net::Timestamp::from_millis(millis).unwrap();
-				group.write_frame(at, Bytes::from_static(b"{}")).unwrap();
+				group.write_frame(Frame::new(at, Bytes::from_static(b"{}"))).unwrap();
 			}
 			group.finish().unwrap();
 		}
@@ -1117,7 +1119,7 @@ mod tests {
 		};
 
 		let first = track
-			.append_group(moq_net::Timestamp::from_millis(1_000).unwrap(), header(0))
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1_000).unwrap(), header(0)))
 			.unwrap();
 		wait_for(&stats.frames_recv, 1).await;
 

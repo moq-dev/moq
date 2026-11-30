@@ -1,5 +1,6 @@
 //! The policy driven over in-memory sessions on the simulated clock, so each timing is exact.
 
+use crate::frame::Frame;
 use super::*;
 
 const INITIAL: Duration = Duration::from_millis(100);
@@ -1336,7 +1337,7 @@ async fn busy_handshake() -> (Session, Session, Vec<Box<dyn std::any::Any>>) {
 		.expect("the broadcast resolves")
 		.unwrap();
 	let mut group = track.append_next().unwrap();
-	group.write_frame(crate::Timestamp::ZERO, b"live".as_ref()).unwrap();
+	group.write_frame(Frame::new(crate::Timestamp::ZERO, b"live".as_ref())).unwrap();
 	group.finish().unwrap();
 	let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 	sub.recv_group().await.unwrap().expect("the track ended");

@@ -9,6 +9,7 @@
 //!
 //! `MOQ_RESUME_SEED` and `MOQ_RESUME_CASES` pick the cases; nightly sweeps a fresh seed.
 
+use crate::frame::Frame;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -678,7 +679,7 @@ impl Model {
 			let Some(writer) = &mut part.writer else { continue };
 			while part.written < until {
 				let at = Timestamp::from_millis(group).unwrap();
-				writer.write_frame(at, payload(identity, group, part.written)).unwrap();
+				writer.write_frame(Frame::new(at, payload(identity, group, part.written))).unwrap();
 				part.written += 1;
 			}
 			if part.written == frames(group) {

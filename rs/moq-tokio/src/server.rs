@@ -1688,6 +1688,7 @@ impl Request {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use super::*;
 
 	/// A dead loop's channel closes before its handle resolves; that close must not
@@ -2651,9 +2652,8 @@ mod tests {
 			.expect("create track");
 		let group = track
 			.append_group(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"hello".as_ref(),
-			)
+				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"hello".as_ref()))
 			.expect("append group");
 		group.finish().expect("finish group");
 

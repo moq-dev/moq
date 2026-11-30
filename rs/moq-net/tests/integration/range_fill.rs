@@ -4,6 +4,7 @@
 //! than FETCH, and recovers on a SUBSCRIBE of its own what its live subscription will never
 //! send again.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 
@@ -65,8 +66,8 @@ impl Fixture {
 		for index in 0..groups {
 			let at = Timestamp::from_millis(index * spacing).unwrap();
 			let group = match spacing {
-				1 => track.create_group(at, b"x".as_slice()).unwrap(),
-				_ => track.append_group(at, b"x".as_slice()).unwrap(),
+				1 => track.create_group(Frame::new(at, b"x".as_slice())).unwrap(),
+				_ => track.append_group(Frame::new(at, b"x".as_slice())).unwrap(),
 			};
 			group.finish().unwrap();
 		}
@@ -149,7 +150,7 @@ async fn evicted_history_is_recovered_once_on_its_own_subscription() {
 		// The live subscription goes on.
 		let group = fixture
 			.track
-			.create_group(Timestamp::from_millis(6).unwrap(), b"x".as_slice())
+			.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(receive(&mut first, 1).await, [6].into());
@@ -192,7 +193,7 @@ async fn sparse_history_is_recovered_across_its_skips() {
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		let group = fixture
 			.track
-			.append_group(Timestamp::from_millis(6000).unwrap(), b"x".as_slice())
+			.append_group(Frame::new(Timestamp::from_millis(6000).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(receive(&mut first, 1).await, [6000].into());
@@ -230,7 +231,7 @@ async fn a_recovery_takes_a_skip_inside_it() {
 		for start in 3..6 {
 			let group = fixture
 				.track
-				.create_group(Timestamp::from_millis(start).unwrap(), b"x".as_slice())
+				.create_group(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -246,7 +247,7 @@ async fn a_recovery_takes_a_skip_inside_it() {
 		// The live subscription goes on.
 		let group = fixture
 			.track
-			.create_group(Timestamp::from_millis(6).unwrap(), b"x".as_slice())
+			.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(receive(&mut first, 1).await, [6].into());

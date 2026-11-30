@@ -9,6 +9,7 @@
 //! nor asks for them, and read only the live edge until it took the cached backfill as
 //! filled.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -85,7 +86,7 @@ async fn a_newcomer_on_a_warm_relay_gets_the_backfill() {
 			.unwrap();
 		for key in 0..GROUPS {
 			let group = source
-				.create_group(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -118,7 +119,7 @@ async fn a_refused_transport_backfill_keeps_delivering_live() {
 			.unwrap();
 		for key in 0..GROUPS {
 			let group = source
-				.create_group(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -127,7 +128,7 @@ async fn a_refused_transport_backfill_keeps_delivering_live() {
 		let got = kio::clock::timeout(TIMEOUT, received(&mut subscriber)).await.unwrap();
 		assert_eq!(got, BTreeSet::from([GROUPS - 1]), "{version}: only the live edge");
 		let group = source
-			.create_group(Timestamp::from_millis(GROUPS).unwrap(), &b"live"[..])
+			.create_group(Frame::new(Timestamp::from_millis(GROUPS).unwrap(), &b"live"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		let got = kio::clock::timeout(TIMEOUT, subscriber.recv_group())

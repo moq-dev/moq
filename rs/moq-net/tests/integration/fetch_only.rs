@@ -6,6 +6,7 @@
 //! fetchable, and a relay's fetch-only demand puts no live subscription upstream to race
 //! the fetches that report where the track ends.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
@@ -55,7 +56,7 @@ fn publish_finished(origin: &moq_net::origin::Producer) -> (moq_net::origin::Rou
 		let mut frames = frames(key).into_iter();
 		let mut group = track.append_next(frames.next().unwrap()).unwrap();
 		for frame in frames {
-			group.write_frame(group.at_start(), frame).unwrap();
+			group.write_frame(Frame::new(group.at_start(), frame)).unwrap();
 		}
 		group.finish().unwrap();
 	}
@@ -185,7 +186,7 @@ async fn a_subscribe_after_track_status_keeps_timestamps() {
 			crate::support::wanted(track.demand()).await.unwrap();
 			// Far from any arrival time, so a frame stamped on arrival cannot pass.
 			let stamp = Timestamp::from_millis(123_456).unwrap();
-			let group = track.append_group(stamp, b"frame".as_ref()).unwrap();
+			let group = track.append_group(Frame::new(stamp, b"frame".as_ref())).unwrap();
 			group.finish().unwrap();
 
 			let mut group = sub.recv_group().await.unwrap().unwrap();
@@ -331,9 +332,9 @@ async fn a_relay_serves_a_bounded_read_of_history_without_subscribing_upstream()
 /// Write group `key` of [`frames`] to a live track.
 fn write_group(track: &moq_net::track::Producer, key: u64) {
 	let mut frames = frames(key).into_iter();
-	let mut group = track.create_group(track.key_time(key), frames.next().unwrap()).unwrap();
+	let mut group = track.create_group(Frame::new(track.key_time(key), frames.next().unwrap())).unwrap();
 	for frame in frames {
-		group.write_frame(group.at_start(), frame).unwrap();
+		group.write_frame(Frame::new(group.at_start(), frame)).unwrap();
 	}
 	group.finish().unwrap();
 }

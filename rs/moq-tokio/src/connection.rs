@@ -1701,6 +1701,7 @@ fn terminal(state: &State) -> Error {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	use super::*;
 	use url::Url;
 
@@ -2910,7 +2911,7 @@ mod tests {
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
 
 		let group = track
-			.append_group(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref())
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), b"g0".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
 		let g0 = sub.recv_group().await.unwrap().unwrap();
@@ -2933,7 +2934,7 @@ mod tests {
 			.expect("never redialed through the fresh resolve");
 
 		let group = track
-			.append_group(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref())
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), b"g1".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
 		let mut g1 = sub.recv_group().await.unwrap().unwrap();
@@ -2997,9 +2998,8 @@ mod tests {
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
 		let group = track
 			.append_group(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g0".as_ref(),
-			)
+				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g0".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
 		let g0 = kio::clock::timeout(WAIT, sub.recv_group())
@@ -3056,9 +3056,8 @@ mod tests {
 
 		let group = track
 			.append_group(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g1".as_ref(),
-			)
+				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g1".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
 		let g1 = kio::clock::timeout(WAIT, sub.recv_group())
@@ -3508,9 +3507,8 @@ mod tests {
 		let mut sub = cam.track("video").unwrap().subscribe(None).await.unwrap();
 		let group = track
 			.append_group(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g0".as_ref(),
-			)
+				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g0".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
 		let g0 = kio::clock::timeout(WAIT, sub.recv_group())
@@ -3540,9 +3538,8 @@ mod tests {
 
 		let group = track
 			.append_group(
-				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-				b"g1".as_ref(),
-			)
+				Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+				b"g1".as_ref()))
 			.unwrap();
 		group.finish().unwrap();
 		let mut g1 = kio::clock::timeout(WAIT, sub.recv_group())

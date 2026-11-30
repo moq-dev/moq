@@ -19,6 +19,7 @@
 //! Deterministic: paused time, single-threaded runtime, and every "let the session
 //! send" step is an idle-advance rather than a race.
 
+use moq_net::frame::Frame;
 use crate::support;
 use support::AppendNext;
 use support::AtStart;
@@ -123,7 +124,7 @@ async fn round(drop_session: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>) {
 
 	let mut head = track.append_next(HEAD[0]).unwrap();
 	for payload in &HEAD[1..] {
-		head.write_frame(head.at_start(), *payload).unwrap();
+		head.write_frame(Frame::new(head.at_start(), *payload)).unwrap();
 	}
 	head.finish().unwrap();
 	kio::clock::timeout(TIMEOUT, drained_rx)
@@ -140,7 +141,7 @@ async fn round(drop_session: bool) -> (Vec<Vec<u8>>, Option<moq_net::Error>) {
 
 	// The rest of the group, its clean end, and the disconnect happen with no await in
 	// between, so the session has sent none of it when it closes.
-	tail.write_frame(tail.at_start(), TAIL[1]).unwrap();
+	tail.write_frame(Frame::new(tail.at_start(), TAIL[1])).unwrap();
 	tail.finish().unwrap();
 	drop(track);
 	let server = if drop_session {

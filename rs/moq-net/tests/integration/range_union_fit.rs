@@ -3,6 +3,7 @@
 //! A lite-07 relay whose viewers' ranges, merged, outgrow one message asks its upstream for a
 //! covering superset rather than give back the copy every viewer reads through.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 
@@ -33,7 +34,7 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 
 fn write_group(track: &moq_net::track::Producer, key: u64) {
 	let group = track
-		.create_group(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+		.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }

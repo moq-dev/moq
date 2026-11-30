@@ -24,6 +24,7 @@
 //! separate question (it has nothing to await today); this test is only about the
 //! signal the subscriber gets when it could not.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 /// A millisecond track: the frames written here carry timestamps.
@@ -166,13 +167,12 @@ async fn round(drop_session: bool) -> (usize, Option<moq_net::Error>) {
 fn write_group(track: &moq_net::track::Producer) {
 	let mut group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			vec![0; PADDING],
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			vec![0; PADDING]))
 		.expect("append group");
 	for _ in 1..FRAMES {
 		group
-			.write_frame(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0; PADDING])
+			.write_frame(Frame::new(moq_net::Timestamp::from_millis(group.start).unwrap(), vec![0; PADDING]))
 			.expect("write frame");
 	}
 	group.finish().expect("finish group");

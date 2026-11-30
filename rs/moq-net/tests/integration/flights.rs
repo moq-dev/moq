@@ -5,6 +5,7 @@
 //! shed, and the origin's handler serves it. The joiner hands over to the live copy once it
 //! catches up, and every flight in the chain then stops.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use std::sync::{
 	Arc,
@@ -75,7 +76,7 @@ async fn write_paced(
 	.await;
 	room && payload.is_some_and(|payload| {
 		group
-			.write_frame(moq_net::Timestamp::unscaled(group.start), payload)
+			.write_frame(Frame::new(moq_net::Timestamp::unscaled(group.start), payload))
 			.is_ok()
 	})
 }
@@ -169,7 +170,7 @@ async fn moq_transport_relays_a_cold_finished_group() {
 	let mut group = track.append_next(numbered(0)).unwrap();
 	for index in 1..FRAMES {
 		group
-			.write_frame(moq_net::Timestamp::unscaled(group.start), numbered(index))
+			.write_frame(Frame::new(moq_net::Timestamp::unscaled(group.start), numbered(index)))
 			.unwrap();
 	}
 	group.finish().unwrap();
@@ -265,7 +266,7 @@ async fn chain(version: &str, replay: Replay) {
 	assert_eq!(next(&mut reader, version, 0).await, 0);
 	for index in 1..FRAMES {
 		kio::wait(|waiter| live.poll_ready(waiter, &info(&numbered(index)))).await;
-		live.write_frame(moq_net::Timestamp::unscaled(live.start), numbered(index))
+		live.write_frame(Frame::new(moq_net::Timestamp::unscaled(live.start), numbered(index)))
 			.unwrap();
 		assert_eq!(next(&mut reader, version, index).await, index, "{version}: live");
 	}

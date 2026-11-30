@@ -131,6 +131,7 @@
 	reason = "custom timings measure the real time the work took, not the ambient clock"
 )]
 
+use moq_net::frame::Frame;
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
 use std::task::Poll;
@@ -246,9 +247,9 @@ impl FetchReaders {
 		let track = broadcast
 			.create_track("bench", timed().with_max_age(AGED_BUDGET))
 			.unwrap();
-		let open = track.append_group(Timestamp::ZERO, Bytes::from_static(b"f")).unwrap();
+		let open = track.append_group(Frame::new(Timestamp::ZERO, Bytes::from_static(b"f"))).unwrap();
 		for key in 1..=history as u64 {
-			let group = track.append_group(at(key), Bytes::from_static(b"f")).unwrap();
+			let group = track.append_group(Frame::new(at(key), Bytes::from_static(b"f"))).unwrap();
 			group.finish().unwrap();
 		}
 
@@ -319,7 +320,7 @@ impl Fanout {
 
 	/// Append the next group, opened by one payload frame at its key.
 	fn append(&mut self) -> moq_net::group::Producer {
-		let group = self.track.append_group(at(self.next), self.payload.clone()).unwrap();
+		let group = self.track.append_group(Frame::new(at(self.next), self.payload.clone())).unwrap();
 		self.next += 1;
 		group
 	}
@@ -391,7 +392,7 @@ impl HighKey {
 	fn write(&self, key: u64) {
 		let group = self
 			.track
-			.create_group(Timestamp::unscaled(key), self.payload.clone())
+			.create_group(Frame::new(Timestamp::unscaled(key), self.payload.clone()))
 			.unwrap();
 		group.finish().unwrap();
 	}
@@ -447,12 +448,12 @@ impl AbortedScan {
 		for key in 0..aborted as u64 {
 			stale.push(
 				track
-					.append_group(Timestamp::unscaled(key), Bytes::from_static(b"x"))
+					.append_group(Frame::new(Timestamp::unscaled(key), Bytes::from_static(b"x")))
 					.unwrap(),
 			);
 		}
 		track
-			.append_group(Timestamp::unscaled(aborted as u64), Bytes::from_static(b"x"))
+			.append_group(Frame::new(Timestamp::unscaled(aborted as u64), Bytes::from_static(b"x")))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -499,7 +500,7 @@ impl Swept {
 		let tracks = (0..tracks)
 			.map(|i| {
 				let track = broadcast.create_track(format!("bench{i}"), timed()).unwrap();
-				let group = track.append_group(Timestamp::ZERO, payload.clone()).unwrap();
+				let group = track.append_group(Frame::new(Timestamp::ZERO, payload.clone())).unwrap();
 				group.finish().unwrap();
 				track
 			})
@@ -588,11 +589,11 @@ impl Aged {
 					.with_order(track::Order::Ascending)]),
 				);
 				let held = track
-					.append_group(Timestamp::unscaled(0), Bytes::from_static(b"x"))
+					.append_group(Frame::new(Timestamp::unscaled(0), Bytes::from_static(b"x")))
 					.unwrap();
 				for key in 1..groups.max(2) as u64 {
 					let group = track
-						.append_group(Timestamp::unscaled(key), Bytes::from_static(b"x"))
+						.append_group(Frame::new(Timestamp::unscaled(key), Bytes::from_static(b"x")))
 						.unwrap();
 					group.finish().unwrap();
 				}
@@ -816,7 +817,7 @@ fn bench_fanout_frame(c: &mut Criterion) {
 						let group = open.as_mut().unwrap();
 						let timestamp = at(group.start);
 						let start = Instant::now();
-						group.write_frame(timestamp, fanout.payload.clone()).unwrap();
+						group.write_frame(Frame::new(timestamp, fanout.payload.clone())).unwrap();
 						// A woken reader re-polls, as its task would.
 						let woken = std::mem::take(&mut *queue.lock().unwrap());
 						for index in woken {
@@ -852,10 +853,10 @@ impl FetchBudgets {
 			.create_track("bench", timed().with_max_age(Duration::from_millis(1_500)))
 			.unwrap();
 		for key in (0..4u64).map(|second| second * 1000) {
-			let group = track.append_group(at(key), Bytes::from_static(b"f")).unwrap();
+			let group = track.append_group(Frame::new(at(key), Bytes::from_static(b"f"))).unwrap();
 			group.finish().unwrap();
 		}
-		let open = track.append_group(at(4000), Bytes::from_static(b"f")).unwrap();
+		let open = track.append_group(Frame::new(at(4000), Bytes::from_static(b"f"))).unwrap();
 
 		let mut fetched = Self {
 			_broadcast: broadcast,
@@ -909,7 +910,7 @@ fn bench_fetch_budgets(c: &mut Criterion) {
 						|mut fetched| {
 							fetched
 								.open
-								.write_frame(Timestamp::from_secs(10).unwrap(), Bytes::from_static(b"f"))
+								.write_frame(Frame::new(Timestamp::from_secs(10).unwrap(), Bytes::from_static(b"f")))
 								.unwrap();
 							fetched
 						},
@@ -959,7 +960,7 @@ fn parallel_write(pool: &cache::Pool, writers: usize, iterations: u64) -> Durati
 					barrier.wait();
 					barrier.wait();
 					for key in 0..iterations {
-						let group = track.append_group(at(key), payload.clone()).unwrap();
+						let group = track.append_group(Frame::new(at(key), payload.clone())).unwrap();
 						group.finish().unwrap();
 					}
 				})
@@ -1235,7 +1236,7 @@ fn bench_range_serving(c: &mut Criterion) {
 			// A gap between neighbors keeps every range distinct, and its group cached.
 			for key in 0..ranges * (width + 1) {
 				let group = track
-					.append_group(Timestamp::unscaled(key), Bytes::from_static(b"x"))
+					.append_group(Frame::new(Timestamp::unscaled(key), Bytes::from_static(b"x")))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -1319,9 +1320,8 @@ fn bench_parked_read(c: &mut Criterion) {
 					.map(|read| {
 						let group = track
 							.append_group(
-								Timestamp::from_millis(millis(micros)).unwrap(),
-								Bytes::from_static(b"x"),
-							)
+								Frame::new(Timestamp::from_millis(millis(micros)).unwrap(),
+								Bytes::from_static(b"x")))
 							.unwrap();
 						micros += MICROS_PER_GROUP;
 						// Left open, so its read parks instead of ending.
@@ -1356,9 +1356,8 @@ fn bench_parked_read(c: &mut Criterion) {
 				for _ in 0..iterations {
 					let next = track
 						.append_group(
-							Timestamp::from_millis(millis(micros)).unwrap(),
-							Bytes::from_static(b"x"),
-						)
+							Frame::new(Timestamp::from_millis(millis(micros)).unwrap(),
+							Bytes::from_static(b"x")))
 						.unwrap();
 					next.finish().unwrap();
 					micros += MICROS_PER_GROUP;
@@ -1419,7 +1418,7 @@ impl Sparse {
 			true => at(key),
 			false => moq_net::Timestamp::unscaled(key),
 		};
-		let group = self.track.create_group(timestamp, Bytes::from_static(b"x")).unwrap();
+		let group = self.track.create_group(Frame::new(timestamp, Bytes::from_static(b"x"))).unwrap();
 		group.finish().unwrap();
 		let Poll::Ready(Ok(Some(read))) = self.sub.poll_recv_group(&kio::Waiter::noop()) else {
 			panic!("the group is cached");
@@ -1501,7 +1500,7 @@ impl Idle {
 	fn new(readers: usize, ordered: bool) -> Self {
 		let broadcast = broadcast::Info::default().produce();
 		let track = broadcast.create_track("bench", timed()).unwrap();
-		let open = track.append_group(Timestamp::ZERO, Bytes::from_static(b"x")).unwrap();
+		let open = track.append_group(Frame::new(Timestamp::ZERO, Bytes::from_static(b"x"))).unwrap();
 		let waiter = kio::Waiter::noop();
 		let (mut recv, mut next) = (Vec::new(), Vec::new());
 		for _ in 0..readers {
@@ -1647,7 +1646,7 @@ impl GapFlush {
 			},
 		)]));
 		let mut hand_out = |key: u64| {
-			let group = track.create_group(at(key), Bytes::from_static(b"x")).unwrap();
+			let group = track.create_group(Frame::new(at(key), Bytes::from_static(b"x"))).unwrap();
 			let Poll::Ready(Ok(Some(read))) = sub.poll_recv_group(&kio::Waiter::noop()) else {
 				panic!("the group is cached");
 			};
@@ -1674,7 +1673,7 @@ impl GapFlush {
 		const TWO_HOURS: u64 = 7_200_000;
 		let _group = self
 			.track
-			.create_group(at(TWO_HOURS), Bytes::from_static(b"x"))
+			.create_group(Frame::new(at(TWO_HOURS), Bytes::from_static(b"x")))
 			.unwrap();
 		let Poll::Ready(Ok(Some(read))) = self.sub.poll_recv_group(&kio::Waiter::noop()) else {
 			panic!("the group is cached");
@@ -1716,7 +1715,7 @@ fn bench_range_widening(c: &mut Criterion) {
 						.unwrap();
 					for key in 0..cached {
 						let group = track
-							.append_group(Timestamp::unscaled(key), Bytes::from_static(b"x"))
+							.append_group(Frame::new(Timestamp::unscaled(key), Bytes::from_static(b"x")))
 							.unwrap();
 						group.finish().unwrap();
 					}
@@ -1776,7 +1775,7 @@ impl BudgetWidening {
 		let waiter = kio::Waiter::noop();
 		let mut write = |keys: std::ops::Range<u64>| {
 			for key in keys {
-				let group = track.create_group(at(100 * key), Bytes::from_static(b"x")).unwrap();
+				let group = track.create_group(Frame::new(at(100 * key), Bytes::from_static(b"x"))).unwrap();
 				group.finish().unwrap();
 			}
 			while let Poll::Ready(Ok(Some(group))) = reader.poll_recv_group(&waiter) {
@@ -1854,7 +1853,7 @@ impl TimeEnd {
 		let broadcast = broadcast::Info::default().produce();
 		let track = broadcast.create_track("bench", timed()).unwrap();
 		let zero = track
-			.create_group(Timestamp::from_millis(0).unwrap(), Bytes::from_static(b"x"))
+			.create_group(Frame::new(Timestamp::from_millis(0).unwrap(), Bytes::from_static(b"x")))
 			.unwrap();
 		zero.finish().unwrap();
 		// Group 1 never arrives, and the budget outlasts the run, so the end never settles.
@@ -1880,7 +1879,7 @@ impl TimeEnd {
 		for key in 2..self.groups + 2 {
 			let group = self
 				.track
-				.create_group(Timestamp::from_millis(key).unwrap(), Bytes::from_static(b"x"))
+				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), Bytes::from_static(b"x")))
 				.unwrap();
 			group.finish().unwrap();
 			for reader in &mut self.readers {
@@ -1931,7 +1930,7 @@ impl Fills {
 		let start = runs * 2;
 		track.start_at(start).unwrap();
 		let group = track
-			.create_group(Timestamp::from_millis(start).unwrap(), Bytes::from_static(b"x"))
+			.create_group(Frame::new(Timestamp::from_millis(start).unwrap(), Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish().unwrap();
 		// One range per run, with a key between each that no reader asks for.
@@ -2035,7 +2034,7 @@ impl RangeFills {
 		let start = ranges * (width + 1) + 1;
 		track.start_at(start).unwrap();
 		let group = track
-			.create_group(Timestamp::from_millis(start).unwrap(), Bytes::from_static(b"x"))
+			.create_group(Frame::new(Timestamp::from_millis(start).unwrap(), Bytes::from_static(b"x")))
 			.unwrap();
 		group.finish().unwrap();
 		let subscription = track::Subscription::default().with_ranges((0..ranges).map(|i| {
@@ -2073,7 +2072,7 @@ impl RangeFills {
 				while let Some(key) = fill.wanted() {
 					let mut group = fill.accept(key, None).unwrap().expect("a fresh group");
 					group
-						.write_frame(Timestamp::from_millis(key).unwrap(), Bytes::from_static(b"x"))
+						.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), Bytes::from_static(b"x")))
 						.unwrap();
 					group.finish().unwrap();
 				}
@@ -2141,7 +2140,7 @@ impl RefusedFill {
 		let mut track = broadcast.create_track("bench", timed()).unwrap();
 		let dynamic = track.requests();
 		track.start_at(Self::START).unwrap();
-		let group = track.create_group(at(Self::START), Bytes::from_static(b"x")).unwrap();
+		let group = track.create_group(Frame::new(at(Self::START), Bytes::from_static(b"x"))).unwrap();
 		group.finish().unwrap();
 		let waiter = kio::Waiter::noop();
 		let readers = (0..readers)

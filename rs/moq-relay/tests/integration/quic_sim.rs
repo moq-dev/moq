@@ -3,6 +3,7 @@
 //! [`Client`](moq_tokio::Client)s bound there too, and every datagram crosses a seeded,
 //! impaired path. No sockets and no host clock.
 
+use moq_net::frame::Frame;
 use std::{
 	net::{IpAddr, Ipv4Addr, SocketAddr},
 	time::Duration,
@@ -200,7 +201,7 @@ async fn deliver(network: &Network, publish: &Relay, subscribe: &Relay) -> Vec<u
 		while source.subscription_changed().await.unwrap().is_none() {}
 		for sequence in 0..GROUPS {
 			let timestamp = moq_net::Timestamp::from_millis(sequence * INTERVAL.as_millis() as u64).unwrap();
-			let group = source.create_group(timestamp, vec![sequence as u8; FRAME]).unwrap();
+			let group = source.create_group(Frame::new(timestamp, vec![sequence as u8; FRAME])).unwrap();
 			group.finish().unwrap();
 			kio::clock::sleep(INTERVAL).await;
 		}
@@ -373,7 +374,7 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 	let write = |mut track: moq_net::track::Producer| async move {
 		while track.subscription_changed().await.unwrap().is_none() {}
 		let mut group = track
-			.append_group(moq_net::Timestamp::unscaled(0), vec![0u8; chunk])
+			.append_group(Frame::new(moq_net::Timestamp::unscaled(0), vec![0u8; chunk]))
 			.unwrap();
 		let info = moq_net::frame::Info {
 			size: chunk as u64,
@@ -382,7 +383,7 @@ async fn bulk(tracks: usize, chunk: usize, read: usize) {
 		for index in 1..BULK / chunk {
 			group.ready(&info).await;
 			group
-				.write_frame(moq_net::Timestamp::unscaled(0), vec![index as u8; chunk])
+				.write_frame(Frame::new(moq_net::Timestamp::unscaled(0), vec![index as u8; chunk]))
 				.unwrap();
 			// Other tasks run between frames, as on a real runtime.
 			kio::clock::sim::yield_now().await;

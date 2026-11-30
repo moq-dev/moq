@@ -2,6 +2,7 @@
 
 //! A reader leaving and rejoining a track relayed over the in-memory mock transport.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use support::AppendNext;
@@ -84,7 +85,7 @@ async fn rejoin_skips_a_cache_kept_by_another_handle() {
 			// Held for fetches only: it keeps the relay's copy without subscribing.
 			let _held = remote.track("video").unwrap();
 
-			let group = track.append_group(ts(0), b"old".as_ref()).unwrap();
+			let group = track.append_group(Frame::new(ts(0), b"old".as_ref())).unwrap();
 			group.finish().unwrap();
 			let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 			let mut group = sub.recv_group().await.unwrap().unwrap();
@@ -94,7 +95,7 @@ async fn rejoin_skips_a_cache_kept_by_another_handle() {
 
 			// The publisher moves on while nobody subscribes.
 			for key in 1..=3u64 {
-				let group = track.append_group(ts(key * 1000), b"new".as_ref()).unwrap();
+				let group = track.append_group(Frame::new(ts(key * 1000), b"new".as_ref())).unwrap();
 				group.finish().unwrap();
 			}
 
@@ -149,7 +150,7 @@ async fn rejoin_keeps_the_cache_when_the_backlog_lands_newest_first() {
 			// Held for fetches only: it keeps the relay's copy without subscribing.
 			let _held = remote.track("video").unwrap();
 
-			let group = track.append_group(ts(0), b"0".as_ref()).unwrap();
+			let group = track.append_group(Frame::new(ts(0), b"0".as_ref())).unwrap();
 			group.finish().unwrap();
 			let mut sub = remote.track("video").unwrap().subscribe(prefs()).await.unwrap();
 			let mut group = sub.recv_group().await.unwrap().unwrap();
@@ -159,7 +160,7 @@ async fn rejoin_keeps_the_cache_when_the_backlog_lands_newest_first() {
 
 			// The publisher moves on while nobody subscribes, all within the max age.
 			for key in 1..=3u64 {
-				let group = track.append_group(ts(key * 100), key.to_string()).unwrap();
+				let group = track.append_group(Frame::new(ts(key * 100), key.to_string())).unwrap();
 				group.finish().unwrap();
 			}
 
@@ -254,7 +255,7 @@ async fn rejoin_mid_group_keeps_the_head_for_later_readers() {
 			);
 
 			// The group stays open, so both readers get the frames written after they joined.
-			open.write_frame(Timestamp::from_millis(33).unwrap(), b"a1".as_ref())
+			open.write_frame(Frame::new(Timestamp::from_millis(33).unwrap(), b"a1".as_ref()))
 				.unwrap();
 			let frame = rejoined.read_frame().await;
 			assert!(
@@ -332,7 +333,7 @@ async fn rejoin_goes_live_without_the_join_head() {
 			upstream.server_transport.drop_unis();
 
 			let next = track
-				.append_group(Timestamp::from_millis(1000).unwrap(), b"b0".as_ref())
+				.append_group(Frame::new(Timestamp::from_millis(1000).unwrap(), b"b0".as_ref()))
 				.unwrap();
 			next.finish().unwrap();
 
@@ -383,7 +384,7 @@ async fn rejoin_during_the_cancel_skips_the_cache() {
 				.unwrap();
 			let ts = |ms| Timestamp::from_millis(ms).unwrap();
 
-			let group = track.append_group(ts(0), b"old".as_ref()).unwrap();
+			let group = track.append_group(Frame::new(ts(0), b"old".as_ref())).unwrap();
 			group.finish().unwrap();
 			let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 			let mut group = sub.recv_group().await.unwrap().unwrap();
@@ -393,7 +394,7 @@ async fn rejoin_during_the_cancel_skips_the_cache() {
 
 			// The publisher moves on while the relay's cancel is still in flight.
 			for key in 1..=3u64 {
-				let group = track.append_group(ts(key * 1000), b"new".as_ref()).unwrap();
+				let group = track.append_group(Frame::new(ts(key * 1000), b"new".as_ref())).unwrap();
 				group.finish().unwrap();
 			}
 
@@ -454,7 +455,7 @@ async fn rejoin_never_hands_the_cached_group_before_the_answer() {
 			// Held for fetches only: it keeps the relay's copy without subscribing.
 			let _held = remote.track("video").unwrap();
 
-			let group = track.append_group(ts(0), b"old".as_ref()).unwrap();
+			let group = track.append_group(Frame::new(ts(0), b"old".as_ref())).unwrap();
 			group.finish().unwrap();
 			let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 			let mut group = sub.recv_group().await.unwrap().unwrap();
@@ -462,7 +463,7 @@ async fn rejoin_never_hands_the_cached_group_before_the_answer() {
 			drop((group, sub));
 			crate::support::unwanted(track.demand()).await.unwrap();
 
-			let group = track.append_group(ts(500), b"new".as_ref()).unwrap();
+			let group = track.append_group(Frame::new(ts(500), b"new".as_ref())).unwrap();
 			group.finish().unwrap();
 
 			pair.server_transport.split_unis();
@@ -627,7 +628,7 @@ async fn rejoin_keeps_source_timestamps() {
 				let key = ms;
 				let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 				crate::support::wanted(track.demand()).await.unwrap();
-				let group = track.append_group(ts(ms), b"frame".as_ref()).unwrap();
+				let group = track.append_group(Frame::new(ts(ms), b"frame".as_ref())).unwrap();
 				group.finish().unwrap();
 
 				let mut group = loop {
@@ -786,7 +787,7 @@ async fn quiet_catalog_survives_cache_expiry(version: Version, takeover: bool) {
 
 		// A newer catalog supersedes it, so the old one expires like any other group.
 		let newer = track
-			.append_group(Timestamp::from_millis(1000).unwrap(), b"newer".as_ref())
+			.append_group(Frame::new(Timestamp::from_millis(1000).unwrap(), b"newer".as_ref()))
 			.unwrap();
 		newer.finish().unwrap();
 		// Unnamed wires end the old holder on takeover. The late reader uses the

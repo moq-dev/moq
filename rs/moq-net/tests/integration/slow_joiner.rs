@@ -3,6 +3,7 @@
 //! A reader stalled before its first read, behind a relay serving it one stream at a time,
 //! loses none of the groups its budget covers: they wait at the relay for stream credit.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -73,7 +74,7 @@ async fn stalled_read(version: Version, budget: Duration) -> BTreeSet<u64> {
 	*gate.write().ok().unwrap() = false;
 	for key in 0..GROUPS {
 		let group = source
-			.create_group(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..])
+			.create_group(Frame::new(Timestamp::new(key, Timescale::SECOND).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		kio::clock::sleep(Duration::from_secs(1)).await;

@@ -16,6 +16,7 @@
 //! Two publishers sharing one stable identity, a redundant pair, are one source the
 //! same way.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use support::AppendNext;
@@ -389,7 +390,7 @@ async fn route_dies_without_identities(version: &str, trigger: Trigger) {
 		.expect("B serves a re-request");
 	let sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 	let mut rx = read(sub);
-	group.write_frame(group.at_start(), payload(1, 1)).unwrap();
+	group.write_frame(Frame::new(group.at_start(), payload(1, 1))).unwrap();
 	group.finish().unwrap();
 	let _group = topology.track.append_next(payload(2, 0)).unwrap();
 	while next(&mut rx).await != (2, payload(2, 0)) {}
@@ -557,7 +558,7 @@ async fn better_route_restarts(version: &str) {
 	}
 
 	// The incumbent's subscription carries on through `A`.
-	group.write_frame(group.at_start(), payload(0, 1)).unwrap();
+	group.write_frame(Frame::new(group.at_start(), payload(0, 1))).unwrap();
 	assert_eq!(next(&mut rx).await, (0, payload(0, 1)), "{version}");
 
 	// A re-request resolves the better route on a fresh broadcast.
@@ -994,7 +995,7 @@ async fn redundant_pair_follows_the_next_identity(version: &str, loss: Loss) {
 		for replica in replicas.iter_mut() {
 			let group = replica
 				.track
-				.create_group(replica.track.key_time(key), tagged(replica.name, key, 0))
+				.create_group(Frame::new(replica.track.key_time(key), tagged(replica.name, key, 0)))
 				.unwrap();
 			group.finish().unwrap();
 		}

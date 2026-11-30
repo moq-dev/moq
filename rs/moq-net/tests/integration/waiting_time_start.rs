@@ -4,6 +4,7 @@
 //! drives them: the publisher writes group 66, a viewer fetches group 67, which the publisher
 //! serves only from a fill, and a viewer then subscribes from time 66.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
@@ -39,7 +40,7 @@ async fn link(from: &moq_net::origin::Producer, to: &moq_net::origin::Producer) 
 fn write(mut group: moq_net::group::Producer) {
 	let key = group.start;
 	group
-		.write_frame(Timestamp::unscaled(key), key.to_string().into_bytes())
+		.write_frame(Frame::new(Timestamp::unscaled(key), key.to_string().into_bytes()))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -142,7 +143,7 @@ impl Fixture {
 	/// Write [`LIVE`] at the publisher.
 	fn write_live(&self) {
 		let live = Timestamp::unscaled(LIVE);
-		let group = self.track.create_group(live, LIVE.to_string().into_bytes()).unwrap();
+		let group = self.track.create_group(Frame::new(live, LIVE.to_string().into_bytes())).unwrap();
 		group.finish().unwrap();
 	}
 }
@@ -258,7 +259,7 @@ async fn a_looked_up_time_start_reads_before_a_held_later_group() {
 		}
 	});
 	let group = track
-		.create_group(Timestamp::unscaled(LIVE), LIVE.to_string().into_bytes())
+		.create_group(Frame::new(Timestamp::unscaled(LIVE), LIVE.to_string().into_bytes()))
 		.unwrap();
 	group.finish().unwrap();
 	let subscription = Subscription::default()
@@ -295,7 +296,7 @@ async fn a_time_between_held_groups_starts_where_the_publisher_would() {
 	let track = route.broadcast().create_track("value", info).unwrap();
 	for start in [10, 15, 20] {
 		let start = Timestamp::from_millis(start).unwrap();
-		let group = track.append_group(start, &b"x"[..]).unwrap();
+		let group = track.append_group(Frame::new(start, &b"x"[..])).unwrap();
 		group.finish().unwrap();
 	}
 	route.announce().unwrap();

@@ -12,6 +12,7 @@
 
 #![cfg(feature = "quic")]
 
+use moq_net::frame::Frame;
 use crate::support;
 
 use std::net::UdpSocket;
@@ -200,9 +201,8 @@ fn partial_frame_gives_way() {
 			let payload = Bytes::from(vec![2u8; WINDOW / 2]);
 			let high_group = high
 				.append_group(
-					moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					payload.clone(),
-				)
+					Frame::new(moq_net::Timestamp::from_millis(high.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					payload.clone()))
 				.expect("high group");
 			high_group.finish().expect("finish high");
 			assert_eq!(next_frame(&handle, &mut high_sub).await, payload);
@@ -211,9 +211,8 @@ fn partial_frame_gives_way() {
 			drop(low_frame);
 			let group = low
 				.append_group(
-					moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					&b"after"[..],
-				)
+					Frame::new(moq_net::Timestamp::from_millis(low.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					&b"after"[..]))
 				.expect("after group");
 			group.finish().expect("finish after");
 			assert_eq!(next_frame(&handle, &mut low_sub).await, &b"after"[..]);

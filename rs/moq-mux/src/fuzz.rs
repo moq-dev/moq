@@ -10,6 +10,7 @@
 //!
 //! It tracks the crate's internals, so it can change in any release. See `fuzz/README.md` for the workflow.
 
+use moq_net::frame::Frame;
 use std::task::Poll;
 
 use bytes::Bytes;
@@ -211,9 +212,9 @@ pub fn catalog(data: &[u8]) -> bool {
 	for frame in data.split(|&byte| byte == 0) {
 		let frame = Bytes::copy_from_slice(frame);
 		let written = match &mut group {
-			Some(group) => group.write_frame(moq_net::Timestamp::ZERO, frame),
+			Some(group) => group.write_frame(Frame::new(moq_net::Timestamp::ZERO, frame)),
 			None => track
-				.append_group(moq_net::Timestamp::ZERO, frame)
+				.append_group(Frame::new(moq_net::Timestamp::ZERO, frame))
 				.map(|created| group = Some(created)),
 		};
 		if written.is_err() {

@@ -1,6 +1,7 @@
 //! A GOAWAY migration closes the old session once nothing flows on it, rather than holding
 //! it to the handover cap.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 /// The only version whose routes carry the epoch that lets a subscription resume across
@@ -97,9 +98,8 @@ fn publish(origin: &moq_net::origin::Producer, name: &str) {
 			let start = track.largest().map_or(0, |largest| largest.group + 1);
 			let group = track
 				.append_group(
-					moq_net::Timestamp::from_millis(start).unwrap(),
-					start.to_string().into_bytes(),
-				)
+					Frame::new(moq_net::Timestamp::from_millis(start).unwrap(),
+					start.to_string().into_bytes()))
 				.expect("append group");
 			group.finish().expect("finish group");
 			kio::clock::sleep(Duration::from_millis(20)).await;

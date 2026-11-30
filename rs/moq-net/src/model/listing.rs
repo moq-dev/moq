@@ -760,7 +760,8 @@ impl Drop for Lister {
 
 #[cfg(test)]
 mod tests {
-	use super::super::Info;
+	use crate::frame::Frame;
+use super::super::Info;
 	use super::*;
 
 	/// An event as `+name`, `-name`, `~name` (finished), or `synced`, a datagram track's name
@@ -1290,7 +1291,7 @@ mod tests {
 		let request = broadcast.reserve_unlisted_track("a").unwrap();
 		let a = request.accept(None);
 		let mut group = a.append_empty(crate::Timestamp::unscaled(0)).unwrap();
-		group.write_frame(crate::Timestamp::unscaled(0), vec![7]).unwrap();
+		group.write_frame(Frame::new(crate::Timestamp::unscaled(0), vec![7])).unwrap();
 		group.finish().unwrap();
 
 		let waiter = kio::Waiter::noop();

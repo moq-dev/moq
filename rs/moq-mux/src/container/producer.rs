@@ -3166,10 +3166,10 @@ mod tests {
 		for index in order {
 			let (start, frames, end) = &groups[index];
 			let (first, rest) = frames.split_first().expect("a group holds its first frame");
-			let mut group = copy.create_group(first.timestamp, first.payload.clone())?;
+			let mut group = copy.create_group(moq_net::frame::Frame::new(first.timestamp, first.payload.clone()))?;
 			assert_eq!(group.start, *start, "a group is keyed by its first frame");
 			for frame in rest {
-				group.write_frame(frame.timestamp, frame.payload.clone())?;
+				group.write_frame(moq_net::frame::Frame::new(frame.timestamp, frame.payload.clone()))?;
 			}
 			match end {
 				Some(end) => {

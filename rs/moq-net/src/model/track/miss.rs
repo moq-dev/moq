@@ -2427,6 +2427,7 @@ impl super::super::record::Beside for Misses {
 
 #[cfg(test)]
 mod tests {
+	use crate::frame::Frame;
 	use super::super::{Servable, Subscription};
 	use super::*;
 	use crate::Error;
@@ -3335,7 +3336,7 @@ mod tests {
 						if let Ok(mut group) = track.create_empty(crate::group::Info { start: key }) {
 							if next(4) > 0 {
 								group
-									.write_frame(at(key * 20), bytes::Bytes::from_static(b"x"))
+									.write_frame(Frame::new(at(key * 20), bytes::Bytes::from_static(b"x")))
 									.unwrap();
 							}
 							groups.push(group);

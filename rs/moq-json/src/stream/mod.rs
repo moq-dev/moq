@@ -44,6 +44,7 @@ use futures::FutureExt;
 
 #[cfg(test)]
 mod test {
+	use moq_net::frame::Frame;
 	use std::task::Poll;
 
 	use serde_json::{Value, json};
@@ -465,10 +466,10 @@ mod test {
 
 		// Both groups stay open, the way a publisher writing to two at once leaves them.
 		let mut first = track
-			.append_group(moq_net::Timestamp::from_millis(0).unwrap(), br#"{"n":0}"#.as_slice())
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), br#"{"n":0}"#.as_slice()))
 			.unwrap();
 		let _second = track
-			.append_group(moq_net::Timestamp::from_millis(1).unwrap(), br#"{"n":1}"#.as_slice())
+			.append_group(Frame::new(moq_net::Timestamp::from_millis(1).unwrap(), br#"{"n":1}"#.as_slice()))
 			.unwrap();
 
 		let mut consumer = consume(subscriber);
@@ -485,7 +486,7 @@ mod test {
 
 		// Sticky: a later read must not report the rest of the first group as a whole log.
 		first
-			.write_frame(moq_net::Timestamp::from_millis(0).unwrap(), br#"{"n":2}"#.as_slice())
+			.write_frame(Frame::new(moq_net::Timestamp::from_millis(0).unwrap(), br#"{"n":2}"#.as_slice()))
 			.unwrap();
 		assert!(matches!(
 			consumer.poll_next(&waiter),

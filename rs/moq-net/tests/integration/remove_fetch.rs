@@ -4,6 +4,7 @@
 //! and misses via bounded SUBSCRIBE (one-shot SUBSCRIBE + immediate FIN, or deduplicated
 //! onto an active SUBSCRIBE).
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 
@@ -56,12 +57,12 @@ async fn position_zero_and_exact_group_match() {
 
 		// Group 0 covers [0, 1000); group 1000 covers [1000, 2000).
 		let g0 = track
-			.append_group(Timestamp::from_millis(0).unwrap(), b"g0".as_slice())
+			.append_group(Frame::new(Timestamp::from_millis(0).unwrap(), b"g0".as_slice()))
 			.unwrap();
 		g0.finish_at(1000).unwrap();
 
 		let g1 = track
-			.append_group(Timestamp::from_millis(1000).unwrap(), b"g1".as_slice())
+			.append_group(Frame::new(Timestamp::from_millis(1000).unwrap(), b"g1".as_slice()))
 			.unwrap();
 		g1.finish_at(2000).unwrap();
 
@@ -140,9 +141,9 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 			.unwrap();
 		broadcast.announce().unwrap();
 
-		let mut g0 = track.create_group(Timestamp::ZERO, b"f0".as_slice()).unwrap();
+		let mut g0 = track.create_group(Frame::new(Timestamp::ZERO, b"f0".as_slice())).unwrap();
 		for i in 1u64..5 {
-			g0.write_frame(Timestamp::from_millis(i * 100).unwrap(), format!("f{i}").into_bytes())
+			g0.write_frame(Frame::new(Timestamp::from_millis(i * 100).unwrap(), format!("f{i}").into_bytes()))
 				.unwrap();
 		}
 		g0.finish_at(500).unwrap();
@@ -208,7 +209,7 @@ async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
 		broadcast.announce().unwrap();
 		let write = |key: u64| {
 			let group = track
-				.create_group(Timestamp::from_millis(key).unwrap(), format!("{key}").into_bytes())
+				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), format!("{key}").into_bytes()))
 				.unwrap();
 			group.finish().unwrap();
 		};
@@ -324,7 +325,7 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 
 		for i in 0u64..3 {
 			let g = track
-				.create_group(Timestamp::from_millis(i * 1000).unwrap(), format!("g{i}").into_bytes())
+				.create_group(Frame::new(Timestamp::from_millis(i * 1000).unwrap(), format!("g{i}").into_bytes()))
 				.unwrap();
 			g.finish().unwrap();
 		}
@@ -373,7 +374,7 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 		// A concurrent fetch_group(3000) before g3 finishes deduplicates onto that active
 		// SUBSCRIBE (no extra upstream SUBSCRIBE, no FETCH).
 		let mut g3 = track
-			.create_group(Timestamp::from_millis(3000).unwrap(), b"g3-f0".as_slice())
+			.create_group(Frame::new(Timestamp::from_millis(3000).unwrap(), b"g3-f0".as_slice()))
 			.unwrap();
 
 		let mut live3 = kio::clock::timeout(TIMEOUT, live.recv_group())
@@ -393,7 +394,7 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 			.await
 			.expect("fetch_group(3000) timeout")
 			.unwrap();
-		g3.write_frame(Timestamp::from_millis(3100).unwrap(), b"g3-f1".as_slice())
+		g3.write_frame(Frame::new(Timestamp::from_millis(3100).unwrap(), b"g3-f1".as_slice()))
 			.unwrap();
 		g3.finish().unwrap();
 
@@ -467,7 +468,7 @@ async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 			.unwrap();
 		broadcast.announce().unwrap();
 
-		let g66 = track.create_group(Timestamp::unscaled(66), b"66".as_slice()).unwrap();
+		let g66 = track.create_group(Frame::new(Timestamp::unscaled(66), b"66".as_slice())).unwrap();
 		g66.finish().unwrap();
 
 		let relay = origin(2, Some(cache::Pool::unbounded()));
@@ -513,7 +514,7 @@ async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 		kio::clock::sleep(Duration::from_millis(100)).await;
 		assert!(!fetching.is_finished(), "nothing answers a group not produced yet");
 
-		let g67 = track.create_group(Timestamp::unscaled(67), b"67".as_slice()).unwrap();
+		let g67 = track.create_group(Frame::new(Timestamp::unscaled(67), b"67".as_slice())).unwrap();
 		g67.finish().unwrap();
 
 		let mut fetched = fetching.await.unwrap().unwrap();

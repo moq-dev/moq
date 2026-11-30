@@ -1,4 +1,5 @@
 // cargo run --example video
+use moq_net::frame::Frame;
 use anyhow::Context;
 use bytes::Bytes;
 
@@ -69,7 +70,7 @@ fn create_track(broadcast: &mut moq_net::broadcast::Producer) -> anyhow::Result<
 		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 		.context("the track already exists")?;
 	// This catalog never changes, so its one group starts at zero, where the media's timeline does.
-	let group = catalog_track.append_group(moq_net::Timestamp::ZERO, catalog.to_json()?)?;
+	let group = catalog_track.append_group(Frame::new(moq_net::Timestamp::ZERO, catalog.to_json()?))?;
 	group.finish()?;
 
 	// Actually create the media track now.

@@ -1,5 +1,6 @@
 //! A held answer belongs to its prefix route; a published job has its own route.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::{Timestamp, Version, broadcast, origin, track};
@@ -39,7 +40,7 @@ async fn first_subscribe(version: &str, publish: bool) {
 			track::Info::default().with_timescale(moq_net::Timescale::MILLI),
 		)
 		.unwrap();
-	let group = held_track.append_group(Timestamp::ZERO, b"held".as_slice()).unwrap();
+	let group = held_track.append_group(Frame::new(Timestamp::ZERO, b"held".as_slice())).unwrap();
 	group.finish().unwrap();
 	let handler = async {
 		if publish {
@@ -56,7 +57,7 @@ async fn first_subscribe(version: &str, publish: bool) {
 					track::Info::default().with_timescale(moq_net::Timescale::MILLI),
 				)
 				.unwrap();
-			let group = track.append_group(Timestamp::ZERO, b"held".as_slice()).unwrap();
+			let group = track.append_group(Frame::new(Timestamp::ZERO, b"held".as_slice())).unwrap();
 			group.finish().unwrap();
 			prepared.announce().unwrap();
 			Some((prepared, track))

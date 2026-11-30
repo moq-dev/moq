@@ -3,6 +3,7 @@
 //! moq-transport carries group keys verbatim as Group IDs through a relay on every
 //! supported draft.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
@@ -79,7 +80,7 @@ async fn a_relay_keeps_keys_and_the_gaps_between_them() {
 			const KEYS: [u64; 3] = [2, 5, 8];
 			for key in KEYS {
 				let group = track
-					.append_group(Timestamp::from_millis(key).unwrap(), b"x".as_slice())
+					.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 					.unwrap();
 				group.finish().unwrap();
 			}

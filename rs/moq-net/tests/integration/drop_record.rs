@@ -3,6 +3,7 @@
 //! How each reader's disposition record settles drops, skips, and evictions through a relay:
 //! a publisher origin, a relay origin, and a viewer origin joined with lite sessions.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -44,7 +45,7 @@ fn at(key: u64) -> Timestamp {
 
 /// Write group `key`, and finish it.
 fn write(source: &track::Producer, key: u64) {
-	source.create_group(at(key), &b"x"[..]).unwrap().finish().unwrap();
+	source.create_group(Frame::new(at(key), &b"x"[..])).unwrap().finish().unwrap();
 }
 
 /// A publisher, a relay subscribing to it, and a viewer subscribing to the relay.
@@ -397,7 +398,7 @@ async fn an_origin_eviction_drop_is_forwarded_final() {
 			let write = |key: u64| {
 				let group = chain
 					.source
-					.create_group(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD])
+					.create_group(Frame::new(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD]))
 					.unwrap();
 				group.finish().unwrap();
 			};
@@ -479,7 +480,7 @@ async fn an_ordered_reader_is_told_of_every_group_the_origin_evicted() {
 			for key in 0..WRITTEN {
 				let group = chain
 					.source
-					.create_group(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD])
+					.create_group(Frame::new(Timestamp::from_millis(key * 1000).unwrap(), vec![0u8; PAYLOAD]))
 					.unwrap();
 				group.finish().unwrap();
 				// Newest first, the origin would serve the last written: let group 0 take the
@@ -536,7 +537,7 @@ async fn a_run_dropped_before_the_first_group_settles_a_later_range() {
 	let chain = Chain::new([LITE07, LITE07], [forever(), forever(), forever()]).await;
 	let mut reader = chain.subscribe(reading(None, [support::keys(0..)])).await;
 	for key in 0..2 {
-		let group = chain.source.create_group(at(key), &b"x"[..]).unwrap();
+		let group = chain.source.create_group(Frame::new(at(key), &b"x"[..])).unwrap();
 		group.abort(moq_net::Error::App(1)).unwrap();
 	}
 	write(&chain.source, 2);
@@ -637,7 +638,7 @@ async fn settle_even(chain: &Chain, runs: u64, stale: Option<Duration>) {
 		}
 		None => {
 			for run in 0..runs {
-				let group = chain.source.create_group(at(2 * run), &b"x"[..]).unwrap();
+				let group = chain.source.create_group(Frame::new(at(2 * run), &b"x"[..])).unwrap();
 				group.abort(moq_net::Error::App(1)).unwrap();
 			}
 		}

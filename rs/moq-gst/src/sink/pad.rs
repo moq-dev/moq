@@ -4,6 +4,7 @@
 //! that pad's own streaming thread, so this type is touched from one thread and needs no generation
 //! tagging or cross-thread failure map.
 
+use moq_net::frame::Frame;
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 
@@ -932,7 +933,7 @@ impl Pad {
 								gst::warning!(CAT, "dropping frame: timestamp out of range");
 								return Ok(PushOutcome::Dropped);
 							};
-							producer.write_frame(ts, &data).map_err(Into::into)
+							producer.write_frame(Frame::new(ts, &data)).map_err(Into::into)
 						}
 					},
 				};

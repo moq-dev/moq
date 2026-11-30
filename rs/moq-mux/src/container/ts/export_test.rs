@@ -56,7 +56,7 @@ fn write_si(track: &mut moq_net::track::Producer, payload: impl Into<Bytes>) {
 	let start = track.largest().map_or(0, |largest| largest.group + 1);
 	let scale = track.info().timescale.expect("a timed track");
 	track
-		.write_frame(Timestamp::new(start, scale).unwrap(), payload.into())
+		.write_frame(moq_net::frame::Frame::new(Timestamp::new(start, scale).unwrap(), payload.into()))
 		.unwrap();
 }
 
@@ -3763,9 +3763,8 @@ async fn a_reimport_keeps_the_first_si_across_a_gap() {
 		let mut sdt_track = broadcast.create_track("0x0011-0x42.si", timed()).unwrap();
 		sdt_track
 			.write_frame(
-				Timestamp::ZERO,
-				Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8])),
-			)
+				moq_net::frame::Frame::new(Timestamp::ZERO,
+				Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8]))))
 			.unwrap();
 		{
 			let mut guard = catalog.modify(catalog.next_timestamp()).unwrap();
@@ -3885,16 +3884,14 @@ async fn si_pids_are_re_emitted_on_their_own_interval() {
 	let mut sdt_track = broadcast.create_track("0x0011-0x42.si", timed()).unwrap();
 	sdt_track
 		.write_frame(
-			Timestamp::ZERO,
-			Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8])),
-		)
+			moq_net::frame::Frame::new(Timestamp::ZERO,
+			Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8]))))
 		.unwrap();
 	let mut nit_track = broadcast.create_track("0x0010-0x40.si", timed()).unwrap();
 	nit_track
 		.write_frame(
-			Timestamp::ZERO,
-			Bytes::from(make_long_section(0x40, 1, 0, 0, 0, &[0xbb; 8])),
-		)
+			moq_net::frame::Frame::new(Timestamp::ZERO,
+			Bytes::from(make_long_section(0x40, 1, 0, 0, 0, &[0xbb; 8]))))
 		.unwrap();
 
 	{
@@ -4022,7 +4019,7 @@ async fn inline_si_form_is_re_emitted() {
 		.create_track(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info())
 		.unwrap();
 	catalog_track
-		.write_frame(Timestamp::ZERO, Bytes::from(serde_json::to_vec(&json).unwrap()))
+		.write_frame(moq_net::frame::Frame::new(Timestamp::ZERO, Bytes::from(serde_json::to_vec(&json).unwrap())))
 		.unwrap();
 
 	// One keyframe per second across 12s, as in the snapshot-track test above.
@@ -4231,9 +4228,8 @@ fn publish_sdt(
 	let mut track = broadcast.create_track("0x0011-0x42.si", timed()).unwrap();
 	track
 		.write_frame(
-			Timestamp::ZERO,
-			Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8])),
-		)
+			moq_net::frame::Frame::new(Timestamp::ZERO,
+			Bytes::from(make_long_section(0x42, 1, 0, 0, 0, &[0xaa; 8]))))
 		.unwrap();
 	catalog
 		.modify(catalog.next_timestamp())
@@ -5977,14 +5973,13 @@ async fn export_twice(with_video: bool, late_clock: bool) -> (Vec<Frame>, Vec<Fr
 			for (table_id, track) in &mut clocks {
 				track
 					.write_frame(
-						Timestamp::from_micros(if late_clock {
+						moq_net::frame::Frame::new(Timestamp::from_micros(if late_clock {
 							(tick - 5) * VIDEO_US
 						} else {
 							(tick + 5) * VIDEO_US + 1_000
 						})
 						.unwrap(),
-						Bytes::from(make_short_section(*table_id, &[tick as u8; 5])),
-					)
+						Bytes::from(make_short_section(*table_id, &[tick as u8; 5]))))
 					.unwrap();
 			}
 		}
@@ -7161,7 +7156,7 @@ async fn clock_revisions_wait_for_their_stamped_grid_slots() {
 		assert_eq!(rig.media(1_000, 0x0014).await, 1);
 		for (millis, value) in [(2_501, 1), (3_500, 2)] {
 			rig.si_track
-				.write_frame(Timestamp::from_millis(millis).unwrap(), Bytes::from(section(value)))
+				.write_frame(moq_net::frame::Frame::new(Timestamp::from_millis(millis).unwrap(), Bytes::from(section(value))))
 				.unwrap();
 			assert!(
 				drain_frames(&mut rig.exporter).await.is_empty(),
@@ -7188,7 +7183,7 @@ async fn clock_revisions_wait_for_their_stamped_grid_slots() {
 		// End of stream cannot move a future clock value ahead of its media position,
 		// or repeat the value already emitted at 4s.
 		rig.si_track
-			.write_frame(Timestamp::from_millis(6_500).unwrap(), Bytes::from(section(3)))
+			.write_frame(moq_net::frame::Frame::new(Timestamp::from_millis(6_500).unwrap(), Bytes::from(section(3))))
 			.unwrap();
 		let _finished = rig.producer.finish().unwrap();
 		let _si_track = rig.si_track.finish().unwrap();
@@ -7255,7 +7250,7 @@ async fn queued_clock_revisions_follow_the_exporters_freshness_budgets() {
 
 			for (millis, value) in [(2_501, 1), (3_500, 2), (4_501, 3)] {
 				rig.si_track
-					.write_frame(Timestamp::from_millis(millis).unwrap(), section(value))
+					.write_frame(moq_net::frame::Frame::new(Timestamp::from_millis(millis).unwrap(), section(value)))
 					.unwrap();
 			}
 			let (mut a, mut b) = (Vec::new(), Vec::new());

@@ -5,6 +5,7 @@
 //! The relays run on kio's simulator, linked in memory, so [`kio::clock::sim::idle`]
 //! proves the mesh has settled: nothing is left in flight that could still flap.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_relay::sim::{self, Net};
@@ -98,9 +99,8 @@ async fn publish_version(relay: &cluster::Cluster, auth: &auth::Auth, version: &
 		while running.load(std::sync::atomic::Ordering::Relaxed) {
 			let group = track
 				.append_group(
-					moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-					b"hello".as_ref(),
-				)
+					Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+					b"hello".as_ref()))
 				.expect("append group");
 			group.finish().expect("finish group");
 			kio::clock::sleep(Duration::from_millis(100)).await;

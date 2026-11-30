@@ -4,6 +4,7 @@
 //! reaches the next hop as finished, so a relay does not cache the frames it already has as
 //! the whole group: the served stream resets with `Old`.
 
+use moq_net::frame::Frame;
 use crate::WithMax as _;
 use crate::support;
 use support::AppendNext;
@@ -85,7 +86,7 @@ async fn round(version: &str) -> Option<Ended> {
 	kio::clock::sleep(Duration::from_secs(1)).await;
 	for millis in [1000, 2000] {
 		let next = track
-			.append_group(Timestamp::from_millis(millis).unwrap(), &b"edge"[..])
+			.append_group(Frame::new(Timestamp::from_millis(millis).unwrap(), &b"edge"[..]))
 			.unwrap();
 		next.finish().unwrap();
 	}

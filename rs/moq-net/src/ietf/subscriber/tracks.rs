@@ -1802,7 +1802,8 @@ pub(super) struct Resumed {
 
 #[cfg(test)]
 mod tests {
-	use super::*;
+	use crate::frame::Frame;
+use super::*;
 	use crate::model::ProduceTest as _;
 	use crate::transport::memory;
 
@@ -2391,10 +2392,10 @@ mod tests {
 			.unwrap();
 		let mut group = copy.create_empty(crate::model::group::Info { start: 5 }).unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), b"key".as_slice())
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), b"key".as_slice()))
 			.unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), b"delta".as_slice())
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), b"delta".as_slice()))
 			.unwrap();
 
 		// A join past the ratio asks for group 6, which stays outstanding.

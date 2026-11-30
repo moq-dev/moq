@@ -3,6 +3,7 @@
 //! It answers each namespace without announcing its exact path, as only a session's peer
 //! claim does, so the claim lands through the `fuzz` module.
 
+use moq_net::frame::Frame;
 use crate::support::harness::{MockConnectOptions, connect_mock, spawn};
 use moq_net::{Version, broadcast, origin};
 use std::sync::Arc;
@@ -74,7 +75,7 @@ async fn routing(version: &str, cluster: bool) {
 	let mut subscription = remote.track("test").unwrap().subscribe(None).await.unwrap();
 	crate::support::harness::subscribed(&track).await;
 	let group = track
-		.append_group(moq_net::Timestamp::unscaled(0), &b"conformance"[..])
+		.append_group(Frame::new(moq_net::Timestamp::unscaled(0), &b"conformance"[..]))
 		.unwrap();
 	group.finish().unwrap();
 	let track = track.finish().unwrap();

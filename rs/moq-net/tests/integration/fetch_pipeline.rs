@@ -6,6 +6,7 @@
 //! `model::resume`'s staged copies. On lite-07 the fetch is a bounded SUBSCRIBE, which reaches
 //! the publisher as subscription demand until its info is answered, then as a fill.
 
+use moq_net::frame::Frame;
 use crate::support;
 use support::AppendNext;
 use support::AtStart;
@@ -144,7 +145,7 @@ async fn the_first_fetch_goes_out_with_the_info_request() {
 			let _track = request.accept(timed());
 			let fill = ask.fill(version).await;
 			let mut group = fill.accept(0, timed()).unwrap().expect("a fresh group");
-			group.write_frame(group.at_start(), b"early".as_ref()).unwrap();
+			group.write_frame(Frame::new(group.at_start(), b"early".as_ref())).unwrap();
 			group.finish().unwrap();
 			let mut fetched = kio::clock::timeout(TIMEOUT, fetching)
 				.await

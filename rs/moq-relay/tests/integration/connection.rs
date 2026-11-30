@@ -1,6 +1,7 @@
 //! A relay [`Connection`](moq_relay::Connection) over the in-memory transport: admission,
 //! the cluster origin, and stats, with no socket and on kio's simulator.
 
+use moq_net::frame::Frame;
 use std::time::Duration;
 
 use moq_net::stats;
@@ -65,7 +66,7 @@ async fn largest_quic_sequence_reaches_the_subscriber() {
 				false => moq_net::Timestamp::from_micros(sequence.min((1 << 61) - 1)).unwrap(),
 			};
 			let key = timestamp.value();
-			let group = track.create_group(timestamp, b"ladder".as_ref()).unwrap();
+			let group = track.create_group(Frame::new(timestamp, b"ladder".as_ref())).unwrap();
 			group.finish().unwrap();
 			let mut got = kio::clock::timeout(TIMEOUT, sub.recv_group())
 				.await
@@ -101,9 +102,8 @@ fn publish(
 	let track = broadcast.broadcast().create_track("video", info).expect("create track");
 	let group = track
 		.append_group(
-			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
-			name.as_bytes(),
-		)
+			Frame::new(moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
+			name.as_bytes()))
 		.expect("append group");
 	group.finish().expect("finish group");
 	(origin, broadcast, track)
