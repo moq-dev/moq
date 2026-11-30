@@ -78,6 +78,14 @@ Agent decisions:
   `main` ruleset (id 28369443) was switched through the API; dotfiles'
   `repo-settings` does not manage a queue's merge method, so nothing flags
   it until the restore below.
+- Decided 2026-11-30 (maintainer, /quest-run): ✅ publish no kodecs crate
+  yet: kodecs's `Release` workflow is disabled (`gh workflow disable Release
+  -R moq-dev/kodecs`), so a landing there publishes nothing. ✅ Each move
+  still lands its kodecs PR; its moq-dev/moq PR, which switches this
+  repository to the crates.io version and deletes the in-tree crate, stays a
+  draft with a `Maintainer:` wait to re-enable `Release` (rejected: pausing
+  the moves). Never publish by hand or re-enable `Release` without the
+  maintainer.
 - Each vendored crate's upstream check moves with it: its
   [vendor sync](/quest/m3/vendor-sync/README.md) child moves to kodecs's quest
   tree (or that tree's next run), and this repository's vendor sync drops it.
