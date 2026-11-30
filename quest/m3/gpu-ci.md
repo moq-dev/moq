@@ -79,6 +79,13 @@ skipping inside the Nix shell.
   Ti with `--include-ignored` and `LD_LIBRARY_PATH=/run/opengl-driver/lib`.
   kodecs's queue job runs them with `--ignored`. moq-video's NVENC, NVDEC,
   and CUDA tests stay here.
+- Found 2026-11-30 on the CI host's RTX 3070 Ti (driver 580): moq-video's
+  20 NVIDIA tests (`--features nvidia,openh264`, filter
+  `test(/nvenc|nvdec|cuda/)`) pass except `nvdec_to_nvenc_zero_copy`, which
+  fails with `NVENC loader call failed: IncompatibleClientKey` when nextest
+  runs it beside the other NVENC tests and passes alone, on `main` too. Find
+  the root cause (likely a concurrent-session limit or a loader race) before
+  the job gates, rather than serializing the tests to hide it.
 
 Public API: none. Wire: none.
 
