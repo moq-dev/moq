@@ -1,7 +1,7 @@
 import { beforeEach, expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
-import { Error as NetError, StreamCode, Time, Track } from "@moq/net";
+import { Errors as NetError, StreamCode, Time, Track } from "@moq/net";
 import * as z from "zod/mini";
 import { hooks } from "../../../net/src/internal.ts";
 import { key, resetKeys } from "../key.test-util.ts";

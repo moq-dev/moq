@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import {
 	Broadcast,
 	Datagram as NetDatagram,
-	Error as NetError,
+	Errors as NetError,
 	Group as NetGroup,
 	Track as NetTrack,
 	StreamCode,

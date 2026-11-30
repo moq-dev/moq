@@ -24,7 +24,7 @@ export * as Datagram from "./datagram.ts";
 /** The codes a session closes with and a stream resets with. */
 export { SessionCode, StreamCode } from "./error.ts";
 /** Session, stream, and local request errors. */
-export * as Error from "./errors.ts";
+export * as Errors from "./errors.ts";
 /** Frame role handles: one frame's payload written or read in pieces. */
 export * as Frame from "./frame.ts";
 /** Group role handles. */

@@ -137,7 +137,7 @@ export class Producer<T> {
 		// replacement before the frame is written, so discovering the limit inside `writeFrame` would
 		// leave an empty newest group behind: a snapshot consumer jumps to the newest, so the last
 		// good value would vanish even though this update reported an error.
-		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Error.FrameTooLarge();
+		if (encoded.payload.byteLength > MAX_FRAME_BYTES) throw new Moq.Errors.FrameTooLarge();
 
 		if (encoded.keyframe) {
 			// Opened with its frame before the previous group finishes, so a key at or before the

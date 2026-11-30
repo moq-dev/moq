@@ -1323,7 +1323,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
 			const cut = hooks.createEmpty(sub.track, 1n);
-			cut.abort(new StreamError(StreamCode(70), { message: "cut" }));
+			cut.abort(new StreamError(StreamCode.app(6), { message: "cut" }));
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
@@ -1367,7 +1367,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			expect(await sub.servedSequence()).toBe(0n);
 			expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
-			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 			expect([resp.drop.start, resp.drop.end, resp.drop.error]).toEqual([
@@ -1389,7 +1389,7 @@ for (const version of [Version.DRAFT_06, Version.DRAFT_07]) {
 			expect(await sub.servedSequence()).toBe(0n);
 			expect("start" in (await decodeSubscribeResponse(sub.client.reader, version))).toBe(true);
 
-			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+			hooks.dropTrackGroups(sub.track, 1n, 3n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 			const resp = await decodeSubscribeResponse(sub.client.reader, version);
 			if (!("drop" in resp)) throw new Error("expected SUBSCRIBE_DROP");
 			expect([resp.drop.start, resp.drop.end]).toEqual([1n, 3n]);
@@ -2065,7 +2065,7 @@ test.each([
 		await flush();
 		expect(toStreamCode(fromTransport(reset))).toBe(StreamCode.Old);
 
-		hooks.dropTrackGroups(sub.track, 1n, 2n, { error: new StreamError(StreamCode(70), { message: "cut" }) });
+		hooks.dropTrackGroups(sub.track, 1n, 2n, { error: new StreamError(StreamCode.app(6), { message: "cut" }) });
 		await update(budget * 100, 1n);
 		await flush();
 		sub.serve(3n);
@@ -3541,7 +3541,7 @@ test("lite draft-05: subscribe end is 0 when no groups were produced", async () 
 
 // Lite-07 forwards an errored end's error with its boundary, so the subscriber keeps the history.
 test("lite draft-07: subscribe end carries the track's error", async () => {
-	const end = await subscribeEnd([0, 1], Version.DRAFT_07, new StreamError(StreamCode(71)));
+	const end = await subscribeEnd([0, 1], Version.DRAFT_07, new StreamError(StreamCode.app(7)));
 	expect([end.group, end.error]).toEqual([2n, 71]);
 	expect((await subscribeEnd([0, 1], Version.DRAFT_07)).error).toBeUndefined();
 });
@@ -3624,7 +3624,7 @@ test("lite draft-06: an errored end is not declared early", async () => {
 		first.finish();
 		// An errored end past the live edge, which only a received copy forwards: group 1 is still
 		// to come below it.
-		hooks.endTrack(track, { group: 2n, frame: 0 }, new StreamError(StreamCode(71)));
+		hooks.endTrack(track, { group: 2n, frame: 0 }, new StreamError(StreamCode.app(7)));
 
 		const start = await decodeSubscribeResponse(client.reader, Version.DRAFT_06);
 		expect("start" in start).toBe(true);
@@ -3646,7 +3646,7 @@ test("lite draft-06: a subscription capped short of an errored end gets its boun
 	const sub = await servedSubscription({ version: Version.DRAFT_06, startGroup: 0n, endGroup: 1n });
 	try {
 		for (const key of [0n, 1n, 2n, 3n]) sub.serve(key);
-		sub.track.fail(new StreamError(StreamCode(71)));
+		sub.track.fail(new StreamError(StreamCode.app(7)));
 		for (;;) {
 			const resp = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
 			if (!("end" in resp)) continue;

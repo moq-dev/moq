@@ -19,7 +19,8 @@ export type SessionCode = number & { readonly [SESSION_CODE]: true };
  * Codes a peer sends when terminating the session, mirroring the Rust `Session`.
  *
  * moq-lite's registry, which reuses moq-transport's value for each code the two share. Call
- * `SessionCode(code)` to construct an application code in the 64+ range. {@link StreamCode} is
+ * `SessionCode.app(code)` to construct an application code: `code` is 0-based and sent as
+ * `64 + code`, as the Rust `SessionError::App` is. {@link StreamCode} is
  * the other registry, and the two are disjoint, so the same integer means different things in
  * each.
  *
@@ -29,9 +30,10 @@ export type SessionCode = number & { readonly [SESSION_CODE]: true };
  *
  * @public
  */
-export const SessionCode = Object.freeze(
-	Object.assign((code: number): SessionCode => applicationCode(code) as SessionCode, {
-		/** Ending the session normally, with no error. */
+export const SessionCode = Object.freeze({
+	/** An application's own code, 0 through 65535, sent past the library's range as `64 + code`. */
+	app: (code: number): SessionCode => applicationCode(code) as SessionCode,
+	/** Ending the session normally, with no error. */
 		Cancel: 0x0 as SessionCode,
 		/** Something went wrong that isn't worth a dedicated code. */
 		Internal: 0x1 as SessionCode,
@@ -51,10 +53,9 @@ export const SessionCode = Object.freeze(
 		Version: 0x15 as SessionCode,
 		/** The token could not be parsed. Retrying with the same token will fail again. */
 		MalformedAuthToken: 0x16 as SessionCode,
-		/** The peer cannot support the requested feature, token, or grant. */
-		Unsupported: 0x30 as SessionCode,
-	} as const),
-);
+	/** The peer cannot support the requested feature, token, or grant. */
+	Unsupported: 0x30 as SessionCode,
+} as const);
 
 /** The nominal brand for stream reset codes. */
 declare const STREAM_CODE: unique symbol;
@@ -67,7 +68,8 @@ export type StreamCode = number & { readonly [STREAM_CODE]: true };
  *
  * The counterpart to {@link SessionCode}, and a disjoint space: a stream reset of 0 is
  * `StreamCode.Internal`, not a cancellation (`StreamCode.Cancel` is 1). Call
- * `StreamCode(code)` to construct an application code in the 64+ range.
+ * `StreamCode.app(code)` to construct an application code: `code` is 0-based and sent as
+ * `64 + code`, as the Rust `StreamError::App` is.
  *
  * Conditions the shared codes don't cover are assigned in moq-lite's own 48-63 range, so a
  * received one is the named code. 32 through 47 is reserved: nothing is sent there and a
@@ -75,9 +77,10 @@ export type StreamCode = number & { readonly [STREAM_CODE]: true };
  *
  * @public
  */
-export const StreamCode = Object.freeze(
-	Object.assign((code: number): StreamCode => applicationCode(code) as StreamCode, {
-		/** Something went wrong that isn't worth a dedicated code. */
+export const StreamCode = Object.freeze({
+	/** An application's own code, 0 through 65535, sent past the library's range as `64 + code`. */
+	app: (code: number): StreamCode => applicationCode(code) as StreamCode,
+	/** Something went wrong that isn't worth a dedicated code. */
 		Internal: 0x0 as StreamCode,
 		/** The sender is done with this stream, not failing. A routine unsubscribe. */
 		Cancel: 0x1 as StreamCode,
@@ -111,16 +114,16 @@ export const StreamCode = Object.freeze(
 		GroupTooLarge: 0x32 as StreamCode,
 		/** A frame's timedness or timestamp doesn't match its track's timescale. */
 		TimestampMismatch: 0x39 as StreamCode,
-		/** The group start will never be produced (declared skipped, or a discontinuity). */
-		Skip: 0x3a as StreamCode,
-	} as const),
-);
+	/** The group start will never be produced (declared skipped, or a discontinuity). */
+	Skip: 0x3a as StreamCode,
+} as const);
 
+// The wire code for an application's 0-based `code`, bounded to u16 as Rust bounds `App`.
 function applicationCode(code: number): number {
-	if (!Number.isInteger(code) || code < 64 || code > 0xffffffff) {
+	if (!Number.isInteger(code) || code < 0 || code > 0xffff) {
 		throw new RangeError(`invalid application error code: ${code}`);
 	}
-	return code;
+	return code + 64;
 }
 
 /**
@@ -395,7 +398,7 @@ function localStreamCode(err: unknown): StreamCode {
 	// Session-scoped: the peer learns which rule it broke from the session close, not from here.
 	if (err instanceof ProtocolViolation) return StreamCode.SessionClosed;
 	// App codes share the 64+ range in both registries.
-	if (err instanceof Session) return err.code >= 64 ? StreamCode(err.code) : StreamCode.Unroutable;
+	if (err instanceof Session) return err.code >= 64 ? (err.code as number as StreamCode) : StreamCode.Unroutable;
 	// A session that failed underneath without a close code, as on a network or idle failure.
 	const source = typeof err === "object" && err !== null ? (err as { source?: unknown }).source : undefined;
 	if (source === "session") return StreamCode.Unroutable;
@@ -530,11 +533,13 @@ export function fromTransport(err: unknown, options?: TransportErrorOptions): Er
 }
 
 /** The codes moq-lite names, which a foreign one must not borrow. */
-const NAMED_CODES: ReadonlySet<number> = new Set(Object.values(StreamCode));
+const NAMED_CODES: ReadonlySet<number> = new Set(
+	Object.values(StreamCode).filter((code): code is StreamCode => typeof code === "number"),
+);
 
 /**
  * Whether moq-lite could give `code` a meaning of its own: one of its named codes, or
- * anywhere in the 64+ range, where `StreamCode(code)` mints an application code and an
+ * anywhere in the 64+ range, where `StreamCode.app(code)` mints an application code and an
  * application compares against its own. moq-transport registers nothing above 0x12 and has
  * no application range at all, so a foreign code landing there is never what it looks like.
  */

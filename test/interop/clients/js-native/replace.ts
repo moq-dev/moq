@@ -89,7 +89,7 @@ try {
 	// only that each reader reaches the replacement; the explicit fetches below assert the codec.
 	for (let sequence = 1n; sequence <= 64n; sequence++) {
 		const continued = ordered.readFrame();
-		track.abort(new Moq.Error.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
+		track.abort(new Moq.Errors.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
 		track = replacement();
 		write(sequence);
 		check(await continued, sequence);
@@ -99,7 +99,7 @@ try {
 	}
 	for (const [index, sequence] of [66n, 68n].entries()) {
 		const continued: ReturnType<Moq.Track.Ordered["readFrame"]> = ordered.readFrame();
-		track.abort(new Moq.Error.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
+		track.abort(new Moq.Errors.Stream(Moq.StreamCode.Internal, { message: "source failed" }));
 		track = replacement();
 		const requests = track.requests();
 		write(sequence);

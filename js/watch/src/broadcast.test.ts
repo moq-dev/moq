@@ -673,7 +673,7 @@ describe("refusal", () => {
 		for (const answer of answers) answer.close();
 		const second = owner.claim(Path.from("room"));
 		const refused = await second.requested().next();
-		refused.value?.reject(new Moq.Error.Stream(Moq.StreamCode.Unroutable, { message: "refused" }));
+		refused.value?.reject(new Moq.Errors.Stream(Moq.StreamCode.Unroutable, { message: "refused" }));
 		await settle();
 		expect(source.out.error.peek()?.message).toBe("refused");
 		expect(source.out.status.peek()).toBe("error");
