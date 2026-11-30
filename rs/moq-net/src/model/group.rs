@@ -2756,6 +2756,11 @@ impl Producer {
 		let _ = self.handle.close_aborted(err);
 	}
 
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(super) fn frame_abort_received(&mut self, err: Error) {
+		let _ = self.handle.close_aborted(Abort::Received(err));
+	}
+
 	/// End the group whole at `end`, the exclusive end of its presentation in its track's
 	/// timescale, returning the [`Finished`] group: no more frames can be written, but it can
 	/// still be read or aborted.
@@ -3137,10 +3142,21 @@ impl Handle {
 	/// up a group still arriving, while one that finished here stays whole.
 	// Sessions cancel an unfinished FETCH while its writer belongs to its data stream.
 	pub(crate) fn abort_open(&self, err: Error) {
+		self.abort_unfinished(err);
+	}
+
+	/// [`abort_open`](Self::abort_open) for a drop the publisher reported, as
+	/// [`Abort::Received`]: a policy code it names is the publisher's word on the group, not
+	/// this node's cache policy, so the copy lends its frames on.
+	pub(super) fn abort_dropped(&self, err: Error) {
+		self.abort_unfinished(Abort::Received(err));
+	}
+
+	fn abort_unfinished(&self, abort: impl Into<Abort>) {
 		if let Ok(state) = self.state.write()
 			&& state.outcome.frames().is_none()
 		{
-			self.commit_abort(state, err);
+			self.commit_abort(state, abort);
 		}
 	}
 

@@ -673,7 +673,11 @@ export class Broadcast {
 		const base = effect.get(this.in.name);
 		const resolved = Path.tryResolve(base, rel);
 		if (resolved === undefined) {
-			console.warn("ignoring rendition: broadcast reference escapes the root", base, rel);
+			console.warn(
+				"ignoring rendition: broadcast reference escapes the root or exceeds the path limits",
+				base,
+				rel,
+			);
 			return undefined;
 		}
 

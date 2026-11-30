@@ -2198,8 +2198,12 @@ impl FrameIngest {
 						None => group.restore(frame.finish()?),
 						Some(err) => {
 							// Fail the group with the reason, not the Drop fallback's
-							// generic `Dropped`.
-							let _ = frame.abort(err.clone());
+							// generic `Dropped`; the peer's reset unless the transport
+							// evicted the stream here.
+							match reader.evicted() {
+								true => drop(frame.abort(err.clone())),
+								false => frame.abort_received(err.clone()),
+							}
 							return Poll::Ready(Err(err));
 						}
 					}
@@ -8614,16 +8618,20 @@ mod tests {
 
 	/// A lite-05/06 FETCH stream the transport evicts here is this side's cache policy, so the
 	/// copy it was writing frees its frames, while a peer's reset leaves them lent on to a
-	/// reader that could resume the group elsewhere.
+	/// reader that could resume the group elsewhere, even when it cuts a frame short.
 	#[kio::test]
 	async fn only_a_local_eviction_frees_a_fetched_copy() {
 		for version in [Version::Lite05, Version::Lite06] {
 			for evicted in [false, true] {
-				// Frame 0 of group 4, stamped 0 as a scale-less track's are, then the peer goes quiet.
+				// Frame 0 of group 4, stamped 0 as a scale-less track's are, then part of frame 1's
+				// payload, so the stream ends mid-frame.
 				let mut script = Vec::new();
 				let mut encoder = crate::coding::Encoder::new(&mut script, version.into());
 				encoder.varint(crate::coding::varint::zigzag(0)).unwrap();
 				encoder.bytes(b"x").unwrap();
+				encoder.varint(crate::coding::varint::zigzag(0)).unwrap();
+				encoder.varint(4).unwrap();
+				script.push(b'y');
 				let session = crate::lite::test_transport::ScriptedSession::new(script);
 				let subscriber = Subscriber::new(SubscriberConfig {
 					runtime: crate::clock::sim(),

@@ -1431,6 +1431,18 @@ impl Producer {
 		Ok(())
 	}
 
+	/// Abort with the error the peer reset the stream with, as the group's
+	/// [`abort_received`](crate::group::Producer) does: a policy code there is the upstream's,
+	/// not this node's.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn abort_received(mut self, err: Error) {
+		self.group
+			.as_mut()
+			.expect("frame owns its group")
+			.frame_abort_received(err);
+		self.done = true;
+	}
+
 	/// Heap bytes the frame's buffer currently holds for the payload.
 	#[cfg(test)]
 	pub(super) fn allocated(&self) -> usize {

@@ -561,10 +561,12 @@ async function connectInner(
 	void abort.then(() => session.close());
 
 	// Record who won the race to this server, so QUIC's next head start follows the last result.
+	// A dial that left WebTransport out raced nothing, so it records nothing.
 	const websocket = transportOf(session) === "websocket";
+	const raced = webTransportDialed(props.webtransport);
 	if (websocket) {
 		console.debug(show(parse(url)), "connected via WebSocket");
-		websocketWon.add(server);
+		if (raced) websocketWon.add(server);
 	} else {
 		console.debug(show(parse(url)), "connected via WebTransport");
 		websocketWon.delete(server);
@@ -594,7 +596,7 @@ async function connectInner(
 		{ ...wiring(won), liveness },
 		offered.setup,
 	);
-	if (websocket) {
+	if (websocket && raced) {
 		const forget = () => websocketWon.delete(server);
 		void connection.closed.then(forget, forget);
 	}

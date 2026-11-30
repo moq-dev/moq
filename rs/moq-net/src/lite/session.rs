@@ -651,6 +651,8 @@ impl kio::Task for PresentToken {
 					| PresentState::Run { answered: true, .. }
 					| PresentState::Retry { answered: true, .. }
 			);
+			// The transport evicting the stream here under receive pressure is no reply at all.
+			let evicted = matches!(&self.state, PresentState::Run { stream, .. } if stream.reader.evicted());
 			if let PresentState::Run { stream, .. } = std::mem::replace(&mut self.state, PresentState::Done) {
 				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
@@ -658,7 +660,7 @@ impl kio::Task for PresentToken {
 				// A peer that predates AUTH resets a stream type it does not know, and one
 				// that takes no tokens in band refuses the same way: either way, before any
 				// reply, this token earns nothing here.
-				Error::Stream(_) if !answered => Error::Unsupported,
+				Error::Stream(_) if !answered && !evicted => Error::Unsupported,
 				// A malformed reply, truncated ones included, is the peer breaking the session
 				// protocol, not refusing a token.
 				err => crate::auth::protocol_error(err),
@@ -1093,6 +1095,23 @@ mod tests {
 		assert!(
 			futures::FutureExt::now_or_never(token.closed()).is_none(),
 			"a lost stream ended the token"
+		);
+	}
+
+	/// A token whose stream the transport evicts here before any reply was not refused: the
+	/// peer never answered, so it is presented again rather than ended as unsupported.
+	#[kio::test]
+	async fn a_locally_evicted_stream_is_presented_again() {
+		let transport = ScriptedSession::per_stream(Vec::new());
+		transport.close(crate::lite::test_transport::Close::Evicted);
+		let log = transport.log.clone();
+		let token = present_on_shared_handle(transport).await;
+
+		let writes = log.writes.lock().unwrap().clone();
+		assert!(writes.windows(5).filter(|window| *window == b"token").count() > 1);
+		assert!(
+			futures::FutureExt::now_or_never(token.closed()).is_none(),
+			"an eviction ended the token"
 		);
 	}
 

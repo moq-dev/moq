@@ -375,7 +375,8 @@ pub enum Liveness {
 	Stale,
 }
 
-/// Why a transport refused a [`KeepAlive`].
+/// Why a [`KeepAlive`] cannot run: [`KeepAlive::new`] refused its limits ([`Self::Order`]),
+/// or a transport refused it.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum KeepAliveError {

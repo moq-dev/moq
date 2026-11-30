@@ -75,7 +75,8 @@
 //! last producer signals consumers that no more updates are coming.
 //!
 //! ## Driving and time
-//! Session and origin drivers never spawn tasks or read the clock.
+//! Session and origin drivers never spawn tasks or read the monotonic clock; the
+//! wall clock is read only to turn an auth grant's wall-clock expiry into a deadline.
 //! Minting an [`Identity`] uses secure randomness. `Client::connect` and
 //! `Server::accept` take an initial [`clock::Instant`] and return
 //! `(Session, Driver)`. Poll the `Driver` with the current instant and a

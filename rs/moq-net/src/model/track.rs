@@ -6711,7 +6711,7 @@ impl Producer {
 		// Settle the readers of a group still arriving now, rather than once its stream's
 		// reset lands, with the track guard released.
 		for group in open {
-			group.abort_open(Error::Stream(error.clone()));
+			group.abort_dropped(Error::Stream(error.clone()));
 		}
 		// A head, or one replacing it, that died before the live copy above ended announced its
 		// drop while that copy still served, so a cursor may have passed it by: announce every
@@ -24768,6 +24768,24 @@ mod test {
 			producer.consume().fetch_group(0, None).now_or_never().unwrap(),
 			Err(Error::Stream(StreamError::Old))
 		));
+	}
+
+	/// A publisher's drop naming OLD or EVICTED is its word on the group, not this node's cache
+	/// policy: a copy still arriving lends its frames on rather than freeing them.
+	#[kio::test]
+	#[cfg(feature = "async")]
+	async fn a_dropped_arriving_copy_lends_its_frames_on() {
+		for code in [StreamError::Old, StreamError::Evicted] {
+			let producer = track_producer("test", Info::timed());
+			let mut arriving = producer.append_next().unwrap();
+			arriving
+				.write_frame(Frame::new(arriving.key_time(), bytes::Bytes::from_static(b"first")))
+				.unwrap();
+			let fetched = producer.consume().fetch_group(0, None).await.unwrap();
+			let lends = fetched.lends();
+			producer.drop_groups(0..1, code.clone());
+			assert!(lends(), "{code:?}");
+		}
 	}
 
 	#[kio::test]

@@ -8300,7 +8300,11 @@ impl FetchPayloadRecv {
 		let mut frame: crate::frame::Producer = producer.create_object(header)?;
 		let read: Result<(), Error> = wait!(Read => stream.poll_read_frame(waiter, frame));
 		if let Err(err) = read {
-			let _ = frame.abort(err.clone());
+			// The peer's reset unless the transport evicted the stream here.
+			match stream.evicted() {
+				true => drop(frame.abort(err.clone())),
+				false => frame.abort_received(err.clone()),
+			}
 			return Poll::Ready(Err(err));
 		}
 		producer.restore(frame.finish()?);
@@ -8716,8 +8720,12 @@ impl GroupIngest {
 						None => group.restore(frame.finish()?),
 						Some(err) => {
 							// Fail the group with the reason, not the Drop fallback's
-							// generic `Dropped`.
-							let _ = frame.abort(err.clone());
+							// generic `Dropped`; the peer's reset unless the transport
+							// evicted the stream here.
+							match reader.evicted() {
+								true => drop(frame.abort(err.clone())),
+								false => frame.abort_received(err.clone()),
+							}
 							return Poll::Ready(Err(err));
 						}
 					}
