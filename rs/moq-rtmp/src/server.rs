@@ -34,16 +34,14 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ktmp::amf0::Amf0Value;
-use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use ktmp::sessions::{
-	FourCcSupport, ServerSession, ServerSessionEvent, ServerSessionResult,
-};
-use ktmp::time::RtmpTimestamp;
 use futures::StreamExt;
 use futures::future::{AbortHandle, Abortable, BoxFuture};
 use futures::stream::FuturesUnordered;
 use hang::catalog::{AudioCodec, AudioCodecKind, VideoCodecKind, VideoConfig};
+use ktmp::amf0::Amf0Value;
+use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use ktmp::sessions::{FourCcSupport, ServerSession, ServerSessionEvent, ServerSessionResult};
+use ktmp::time::RtmpTimestamp;
 use moq_mux::catalog::{CatalogFormat, Stream as CatalogStream};
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_mux::select;
@@ -1797,9 +1795,7 @@ mod tests {
 		});
 	}
 
-	use ktmp::sessions::{
-		ClientSession, ClientSessionEvent, ClientSessionResult, PublishRequestType,
-	};
+	use ktmp::sessions::{ClientSession, ClientSessionEvent, ClientSessionResult, PublishRequestType};
 
 	/// What the test client asks for once connected.
 	#[derive(Clone, Copy)]
@@ -2179,7 +2175,9 @@ mod tests {
 					deserializer.set_max_chunk_size(size as usize).unwrap();
 				}
 				// AMF0 reads through the borrowed views, as the gateway's own sessions do.
-				if let Ok(Some(ktmp::messages::Amf0Message::Command { name, mut arguments, .. })) = payload.amf0()
+				if let Ok(Some(ktmp::messages::Amf0Message::Command {
+					name, mut arguments, ..
+				})) = payload.amf0()
 					&& (name == "onStatus" || name == "_error")
 					&& let Some(ktmp::amf0::Value::Object(properties)) = arguments.next()
 					&& let Some(ktmp::amf0::Value::Utf8String(code)) = properties.get("code")

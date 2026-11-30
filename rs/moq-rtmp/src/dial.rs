@@ -27,12 +27,10 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
-use ktmp::sessions::{
-	ClientSession, ClientSessionEvent, ClientSessionResult, PublishRequestType,
-};
-use ktmp::time::RtmpTimestamp;
 use bytes::Bytes;
+use ktmp::handshake::{Handshake, HandshakeProcessResult, PeerType};
+use ktmp::sessions::{ClientSession, ClientSessionEvent, ClientSessionResult, PublishRequestType};
+use ktmp::time::RtmpTimestamp;
 use moq_mux::container::flv::{Export as FlvExport, Import as FlvImport};
 use moq_net::origin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

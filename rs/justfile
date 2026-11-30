@@ -618,11 +618,6 @@ instructions *args:
 bench-tests *args:
     bash sh/rs/nextest.sh cargo nextest run --locked --release --success-output immediate "$@"
 
-# Sweep retained RTMP chunk-stream IDs independently of message and chunk sizes.
-[positional-arguments]
-bench-rtmp *args:
-    bash sh/local.sh cargo bench --locked -p moq-rtmp --bench chunk_interleaving -- "$@"
-
 # Refresh one credential across unrelated sessions and held token counts.
 [positional-arguments]
 bench-relay-auth *args:
