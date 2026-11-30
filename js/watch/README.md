@@ -104,7 +104,7 @@ through every broadcast's catalog `sync.clock`. It takes `delay` (`auto` or a du
 `auto`) and `cap` (a duration, default `10s`); a member that can't stay in step within the cap, or
 plays media without a `sync.clock`, plays alone and carries an `out-of-sync` attribute. In
 JavaScript, pass one shared `Sync` as each `Player`'s `sync`. See the
-[guide](https://moq.dev/lib/js/watch#playing-in-step) for clock errors, refusals, and styling.
+[guide](https://doc.moq.dev/lib/js/watch#playing-in-step) for clock errors, refusals, and styling.
 
 ## JavaScript API
 
