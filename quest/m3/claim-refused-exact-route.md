@@ -86,20 +86,23 @@ that quest re-asks a refused `Following` after an identical handler swap, while
 this is a front's track request staying on a covering claim after a more
 specific route arrives; the same path-scoped wake may serve both.
 
+Decided 2026-11-30 (maintainer, kixel's `/quest-run`): ✅ once another
+identity wins the path, a track the front's claim refused `Unroutable` ends
+`Unroutable`, so its requester re-requests or follows the path and lands on
+the winner's fresh front (rejected: moving the front onto the winner; kixel
+announcing `.client` under its node claim's identity, which the draft allows
+as "optionally under the claim's Identity" but would tie a dialer's broadcast
+to its node's claim). It keeps the 2026-10-08 rule (moq-dev/moq#5010) that a
+front never splices onto another identity, which the lite draft makes a MUST
+("MUST NOT splice across differing Identities"); the draft also says
+refusals "are never retried on sibling claims", so re-asking the same source
+(`unstrand`) is the bug; and it matches
+[moq-dev/moq#9575](https://github.com/moq-dev/moq/pull/9575), where a
+superseded front's refused request fails `UNROUTABLE`. B's refusal is right by
+the draft: a non-empty `Identity` pins the stream, `UNROUTABLE` if absent.
+
 Public API: none expected; a stranded track now ends `Unroutable` where it hung.
 Wire: none expected.
-
-## Waiting
-
-- Maintainer: once another identity's exact route wins the path, what does a
-  track its front's claim refused `Unroutable` do?
-  - End it unroutable (Recommended) - its requester re-requests or follows the
-    path and lands on the winner's fresh front; keeps the 2026-10-08 rule that
-    a front never splices onto another identity, but kixel's acceptor must
-    re-request or follow
-  - Move the front onto the winner - transparent to the requester, but reverses
-    the 2026-10-08 decision for a front that spliced nothing, and changes the
-    identity its broadcast already resolved to
 
 ## Related
 
