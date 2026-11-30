@@ -390,6 +390,8 @@ func (s *Session) Consume() *OriginConsumer {
 }
 
 // Shutdown requests a draining close now; wait for its result with Closed.
+// After Cancel there is nothing to drain, and Closed returns the cancel's error
+// (ErrCancelled for code 0).
 // moq-lite-05 and newer wait for the peer to receive finished tails; older Lite
 // versions and IETF wait only for transport ACKs.
 // Finish or abort live tracks first; the drain times out after one second.
