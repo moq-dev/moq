@@ -133,7 +133,7 @@ impl Client {
 		let qmux = crate::qmux_config(&quic.resolve());
 		// A provider that can't run QUIC still dials the stream transports.
 		let provider = tls.crypto_provider().clone();
-		let quic = match crate::crypto::runs_quic(&provider) {
+		let quic = match kuic::crypto::runs_quic(&provider) {
 			#[cfg(not(feature = "test-support"))]
 			true => Some(crate::quic::Client::new(&config, &quic, provider)?),
 			#[cfg(feature = "test-support")]
@@ -141,6 +141,9 @@ impl Client {
 				Some(host) => crate::quic::Client::simulated(&config, &quic, provider, host)?,
 				None => crate::quic::Client::new(&config, &quic, provider)?,
 			}),
+			// A simulated host reaches its network only over QUIC.
+			#[cfg(feature = "test-support")]
+			false if sim.is_some() => return Err(missing_quic_suite()),
 			false => None,
 		};
 
@@ -354,10 +357,7 @@ impl Client {
 
 	/// The QUIC endpoint, or why there is none.
 	fn quic(&self) -> crate::Result<&crate::quic::Client> {
-		let missing = crate::quic::driver::ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
-		self.quic
-			.as_ref()
-			.ok_or_else(|| crate::quic::Error::Config(missing).into())
+		self.quic.as_ref().ok_or_else(missing_quic_suite)
 	}
 
 	pub(crate) fn fresh_port(&mut self) -> crate::Result<()> {
@@ -465,7 +465,8 @@ impl Client {
 	/// Whether a session dialed at `url` over `transport` sits on the WebSocket fallback of
 	/// a race QUIC could win, so it should probe QUIC.
 	pub(crate) fn on_fallback(&self, url: &Url, transport: crate::Transport) -> bool {
-		transport == crate::Transport::WebSocket && matches!(url.scheme(), "http" | "https")
+		// Without a QUIC endpoint, WebSocket is the only transport, so nothing would upgrade it.
+		self.quic.is_some() && transport == crate::Transport::WebSocket && matches!(url.scheme(), "http" | "https")
 	}
 
 	/// Reach one probe of a [`Connection`](crate::Connection)'s policy over QUIC alone, with no WebSocket
@@ -541,8 +542,9 @@ impl Client {
 		}
 
 		// A WebSocket URL names its transport. No QUIC backend can dial it, so there is
-		// nothing to race and the fallback's answer is the connect's verdict.
-		if matches!(url.scheme(), "ws" | "wss") {
+		// nothing to race and the fallback's answer is the connect's verdict. Without a QUIC
+		// endpoint the same holds for an HTTP URL, which skips QUIC's head start.
+		if matches!(url.scheme(), "ws" | "wss") || (self.quic.is_none() && matches!(url.scheme(), "http" | "https")) {
 			return self.connect_websocket(&moq, addr).await;
 		}
 
@@ -620,6 +622,12 @@ impl Client {
 			}
 		}
 	}
+}
+
+/// Why a client whose provider can't run QUIC has no QUIC endpoint.
+fn missing_quic_suite() -> Error {
+	let missing = crate::quic::driver::ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+	crate::quic::Error::Config(missing).into()
 }
 
 /// What a QUIC dial to `url` runs on: WebTransport for `https://` (and the `http://`

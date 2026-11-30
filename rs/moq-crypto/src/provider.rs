@@ -66,38 +66,16 @@ impl Sha256 {
 		out
 	}
 
-	/// The HMAC-SHA256 of `parts`, concatenated, under `key`.
+	/// The HMAC-SHA256 of `data` under `key`.
 	///
 	/// A key longer than SHA-256's 64-byte block is hashed first, as RFC 2104 specifies.
-	pub fn hmac(&self, key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-		let hashed;
+	pub fn hmac(&self, key: &[u8], data: &[u8]) -> [u8; 32] {
 		let key = match key.len() {
-			0..=64 => key,
-			_ => {
-				hashed = self.hash(key);
-				&hashed[..]
-			}
+			0..=64 => OkmBlock::new(key),
+			_ => OkmBlock::new(&self.hash(key)),
 		};
 		let mut out = [0; 32];
-		match parts {
-			[one] => out.copy_from_slice(self.hkdf.hmac_sign(&OkmBlock::new(key), one).as_ref()),
-			// rustls signs one message, so stream several through the hash instead of copying them
-			// together: H((K ^ opad) || H((K ^ ipad) || parts)).
-			parts => {
-				let pad = |byte: u8| {
-					let mut block = [byte; 64];
-					block.iter_mut().zip(key).for_each(|(pad, key)| *pad ^= key);
-					block
-				};
-				let mut inner = self.hash.start();
-				inner.update(&pad(0x36));
-				parts.iter().for_each(|part| inner.update(part));
-				let mut outer = self.hash.start();
-				outer.update(&pad(0x5c));
-				outer.update(inner.finish().as_ref());
-				out.copy_from_slice(outer.finish().as_ref());
-			}
-		}
+		out.copy_from_slice(self.hkdf.hmac_sign(&key, data).as_ref());
 		out
 	}
 
@@ -140,8 +118,7 @@ mod tests {
 
 		for key in [&[7u8; 32][..], &[9; 64], &[3; 100], &[]] {
 			let expected = hmac::sign(&hmac::Key::new(&hmac::HMAC_SHA256, key), b"onetwo");
-			assert_eq!(sha.hmac(key, &[b"one", b"two"]), expected.as_ref());
-			assert_eq!(sha.hmac(key, &[b"onetwo"]), expected.as_ref());
+			assert_eq!(sha.hmac(key, b"onetwo"), expected.as_ref());
 		}
 
 		let secret = [5; 32];

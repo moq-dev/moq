@@ -30,7 +30,7 @@ impl HmacKey {
 
 impl crypto::HmacKey for HmacKey {
 	fn sign(&self, data: &[u8], out: &mut [u8]) {
-		out.copy_from_slice(&self.sha.hmac(&self.key, &[data]));
+		out.copy_from_slice(&self.sha.hmac(&self.key, data));
 	}
 
 	fn signature_len(&self) -> usize {

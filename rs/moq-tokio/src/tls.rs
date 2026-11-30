@@ -305,7 +305,6 @@ impl fmt::Debug for Certified {
 #[derive(Clone)]
 pub struct Identity {
 	key: Arc<Certified>,
-	fingerprint: String,
 }
 
 impl Identity {
@@ -318,8 +317,7 @@ impl Identity {
 		let hostnames: Vec<String> = hostnames.into_iter().map(Into::into).collect();
 		let provider = crypto::provider();
 		let key = Arc::new(generate(&provider, &hostnames)?);
-		let fingerprint = key.fingerprint.clone();
-		Ok(Self { key, fingerprint })
+		Ok(Self { key })
 	}
 
 	/// The certificate's SHA-256 fingerprint, hex encoded.
@@ -327,7 +325,7 @@ impl Identity {
 	/// This is what peers pin in [`Connect::fingerprint`] to reach this process.
 	/// The same value [`Certificates::fingerprints`] reports for the served certificate.
 	pub fn fingerprint(&self) -> &str {
-		&self.fingerprint
+		&self.key.fingerprint
 	}
 
 	/// The certificate and key, in both the rustls and the DER form a backend may need.
@@ -340,7 +338,7 @@ impl fmt::Debug for Identity {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
 			.debug_struct("Identity")
-			.field("fingerprint", &self.fingerprint)
+			.field("fingerprint", &self.key.fingerprint)
 			.finish_non_exhaustive()
 	}
 }
@@ -1655,6 +1653,7 @@ impl Serve {
 		PeerIdentity {
 			chain,
 			roots: self.0.roots.current(),
+			provider: self.0.certs.provider.clone(),
 		}
 	}
 
@@ -1674,6 +1673,8 @@ pub struct PeerIdentity {
 	chain: Vec<CertificateDer<'static>>,
 	/// Every root the accepting listener had trusted when it built this.
 	roots: Arc<[CertificateDer<'static>]>,
+	/// The accepting listener's provider, which fingerprints and verifies the chain.
+	provider: crypto::Provider,
 }
 
 impl PeerIdentity {
@@ -1683,6 +1684,7 @@ impl PeerIdentity {
 		Self {
 			chain,
 			roots: Arc::new([]),
+			provider: crypto::provider(),
 		}
 	}
 
@@ -1698,10 +1700,11 @@ impl PeerIdentity {
 	/// The leaf certificate's SHA-256 fingerprint, hex encoded: the same value a
 	/// peer serving that certificate reports as its [`Identity::fingerprint`].
 	///
-	/// `None` for an empty chain, or when the crypto provider has no TLS 1.3 SHA-256 suite.
+	/// `None` for an empty chain, or when the listener's crypto provider has no TLS 1.3 SHA-256
+	/// suite.
 	pub fn fingerprint(&self) -> Option<String> {
 		let leaf = self.chain.first()?;
-		Some(hex::encode(crypto::sha(&crypto::provider()).ok()?.hash(leaf.as_ref())))
+		Some(hex::encode(crypto::sha(&self.provider).ok()?.hash(leaf.as_ref())))
 	}
 
 	/// The peer's name: the leaf's first SAN DNS name, else its CN, else its
@@ -1749,8 +1752,8 @@ impl PeerIdentity {
 		}
 
 		let (leaf, presented) = self.chain.split_first().ok_or(Error::Empty)?;
-		let provider = crypto::provider();
-		let sha = crypto::sha(&provider)?;
+		let provider = &self.provider;
+		let sha = crypto::sha(provider)?;
 		let fingerprint = |der: &[u8]| hex::encode(sha.hash(der));
 		let leaf_cert = webpki::EndEntityCert::try_from(leaf).map_err(|err| Error::Lineage(err.to_string()))?;
 		let candidates: Vec<&CertificateDer<'static>> = presented.iter().chain(self.roots.iter()).collect();
@@ -2118,9 +2121,18 @@ impl rustls::client::danger::ServerCertVerifier for FingerprintVerifier {
 #[cfg(test)]
 mod tests {
 	/// A provider with no SHA-256 suite can't fingerprint, so generating an identity and
-	/// fingerprinting a peer refuse instead of panicking.
-	#[test]
-	fn no_sha256_refuses_fingerprints() {
+	/// fingerprinting a peer refuse instead of panicking. A listener loaded before it was installed
+	/// keeps its own provider for its peers and its config.
+	#[tokio::test]
+	async fn no_sha256_refuses_fingerprints() {
+		let serve = Listen {
+			generate: vec!["localhost".into()],
+			..Default::default()
+		}
+		.load()
+		.unwrap();
+		let loaded = crypto::provider();
+
 		let mut provider = (*crypto::provider()).clone();
 		provider.cipher_suites.retain(|suite| {
 			suite.tls13().is_some_and(|suite| {
@@ -2133,6 +2145,13 @@ mod tests {
 		assert!(matches!(Identity::generate(["localhost"]), Err(Error::NoSha256)));
 		let peer = PeerIdentity::from_chain(vec![CertificateDer::from(vec![1, 2, 3])]);
 		assert_eq!(peer.fingerprint(), None);
+
+		let leaf = CertificateDer::from(vec![1, 2, 3]);
+		assert!(serve.peer(vec![leaf]).fingerprint().is_some());
+		assert!(Arc::ptr_eq(
+			serve.config(Vec::new()).unwrap().crypto_provider(),
+			&loaded
+		));
 	}
 
 	#[tokio::test]
@@ -2760,6 +2779,7 @@ mod tests {
 			PeerIdentity {
 				chain: chain.iter().map(|cert| (*cert).clone()).collect(),
 				roots: Arc::from([stranger.clone(), root.clone()]),
+				provider: crypto::provider(),
 			}
 			.lineage()
 			.unwrap()
@@ -2816,6 +2836,7 @@ mod tests {
 		let peer = PeerIdentity {
 			chain: vec![leaf.clone()],
 			roots: roots.current(),
+			provider: crypto::provider(),
 		};
 		assert_eq!(peer.lineage().unwrap(), hashes(&[&leaf, &old]));
 	}

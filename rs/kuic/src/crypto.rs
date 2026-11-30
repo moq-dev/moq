@@ -20,6 +20,12 @@ pub(crate) mod provider;
 /// TLS interface based on rustls
 pub(crate) mod rustls;
 
+/// Whether a QUIC endpoint can run on `provider`: its Initial packets need TLS13_AES_128_GCM_SHA256
+/// with QUIC support.
+pub fn runs_quic(provider: &::rustls::crypto::CryptoProvider) -> bool {
+	rustls::initial_suite(provider).is_some()
+}
+
 /// What the handshake negotiated, available once the connection's `poll_handshake_data` is ready.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

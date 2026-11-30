@@ -246,7 +246,7 @@ impl Forward {
 	}
 
 	/// Authenticate the forward in the first `len` bytes of the scratch buffer.
-	fn open(&self, from: SocketAddr, len: usize) -> Option<Unwrapped<'_>> {
+	fn open(&mut self, from: SocketAddr, len: usize) -> Option<Unwrapped<'_>> {
 		// Checked before the tag, so a stranger costs a lookup and never a hash.
 		if !self.peers.contains(&from) {
 			return None;
@@ -297,17 +297,25 @@ pub(crate) fn test_key(key: &[u8; 32]) -> Key {
 pub(crate) struct Key {
 	sha: Sha256,
 	key: [u8; 32],
+	/// The authenticated bytes, gathered for the provider's one-message HMAC.
+	scratch: Vec<u8>,
 }
 
 impl Key {
 	pub(crate) fn new(sha: Sha256, key: &[u8; 32]) -> Self {
-		Self { sha, key: *key }
+		Self {
+			sha,
+			key: *key,
+			scratch: Vec::new(),
+		}
 	}
 
 	/// The MAC over `forward`'s header, short of the tag itself, and its packet.
-	fn tag(&self, forward: &[u8]) -> [u8; 32] {
-		self.sha
-			.hmac(&self.key, &[&forward[..OVERHEAD - TAG_LEN], &forward[OVERHEAD..]])
+	fn tag(&mut self, forward: &[u8]) -> [u8; 32] {
+		self.scratch.clear();
+		self.scratch.extend_from_slice(&forward[..OVERHEAD - TAG_LEN]);
+		self.scratch.extend_from_slice(&forward[OVERHEAD..]);
+		self.sha.hmac(&self.key, &self.scratch)
 	}
 }
 
@@ -349,6 +357,7 @@ mod tests {
 		let mut mac = hmac::Context::with_key(&hmac::Key::new(&hmac::HMAC_SHA256, &KEY));
 		mac.update(&forward[..OVERHEAD - TAG_LEN]);
 		mac.update(&forward[OVERHEAD..]);
+		// A forward's tag skips its own bytes, between the header and the packet.
 		assert_eq!(test_key(&KEY).tag(&forward), mac.sign().as_ref());
 	}
 

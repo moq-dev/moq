@@ -219,7 +219,7 @@ fn proof(signer: &Signer, context: &str, id: &Identity<'_>) -> String {
 		message.extend_from_slice(field.as_bytes());
 		message.push(0);
 	}
-	hex::encode(signer.sha.hmac(signer.secret.as_bytes(), &[&message]))
+	hex::encode(signer.sha.hmac(signer.secret.as_bytes(), &message))
 }
 
 /// Constant-time equality, for comparing a credential against the expected one
@@ -1045,12 +1045,6 @@ mod tests {
 		}
 	}
 
-	/// The membership decision, every branch, without touching the network.
-	///
-	/// This is the check that stops an attacker from being dialed at all: it can
-	/// advertise any address and fingerprint it likes, but without the secret it
-	/// cannot produce a proof over them, so it is never reported as a peer and
-	/// never receives a credential.
 	/// A secret on a provider with no SHA-256 suite refuses to advertise instead of panicking.
 	#[tokio::test]
 	async fn a_secret_needs_sha256() {
@@ -1065,6 +1059,12 @@ mod tests {
 		assert!(discovery(App::default(), Some(KEY_A), "fp").await.is_err());
 	}
 
+	/// The membership decision, every branch, without touching the network.
+	///
+	/// This is the check that stops an attacker from being dialed at all: it can
+	/// advertise any address and fingerprint it likes, but without the secret it
+	/// cannot produce a proof over them, so it is never reported as a peer and
+	/// never receives a credential.
 	#[test]
 	fn verify_admits_only_the_secret_holder() {
 		let ours = Signer::new(Secret::from(KEY_A)).unwrap();

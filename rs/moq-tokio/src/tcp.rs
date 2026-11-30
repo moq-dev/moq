@@ -504,6 +504,8 @@ mod tests {
 		let client = crate::connect::Config::default().init(Default::default()).unwrap();
 		assert!(!client.reaches(&"moqt://localhost:1/".parse().unwrap()));
 		assert!(client.reaches(&"tls://localhost:1/".parse().unwrap()));
+		// WebSocket is its only HTTP transport, so a session on it probes no QUIC.
+		assert!(!client.on_fallback(&"https://localhost:1/".parse().unwrap(), crate::Transport::WebSocket));
 
 		let mut listen = crate::listen::Config::default();
 		listen.tcp.bind = Some("127.0.0.1:0".parse().unwrap());

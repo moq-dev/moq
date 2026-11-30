@@ -29,15 +29,6 @@ pub(crate) fn sha(provider: &rustls::crypto::CryptoProvider) -> Result<Sha256, c
 	Sha256::new(provider).ok_or(crate::tls::Error::NoSha256)
 }
 
-/// Whether `provider` can run QUIC: its Initial packets need TLS13_AES_128_GCM_SHA256 with QUIC
-/// support.
-pub(crate) fn runs_quic(provider: &rustls::crypto::CryptoProvider) -> bool {
-	provider.cipher_suites.iter().any(|suite| {
-		suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
-			&& suite.tls13().is_some_and(|suite| suite.quic.is_some())
-	})
-}
-
 /// The SHA-256 digest of `data` on the process's provider.
 #[cfg(test)]
 pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
