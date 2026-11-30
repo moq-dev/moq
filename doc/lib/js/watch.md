@@ -120,34 +120,36 @@ in its own shadow DOM joins the `<moq-sync>` holding that component.
 
 `<moq-sync>` lays out as its children alone (`display: contents`) by default,
 so it can wrap the cells of a grid, and any CSS the page sets on it wins, in any
-cascade layer (Tailwind's utilities included), as the grid above does. Its `delay` replaces each member's: `"auto"` (the
-default) holds each member's own measured playout target behind its fastest
-arrival, and a duration holds that much instead. The group then plays as late
-as its slowest member needs, so the faster ones wait for it.
+cascade layer (Tailwind's utilities included), as the grid above does. Its
+`delay` replaces each member's: `"auto"` (the default) holds each member's own
+measured playout target behind its fastest arrival, and a duration holds that
+much instead. The group then plays as late as its slowest member needs, so the
+faster ones wait for it. Audio follows each member's clock as usual, so unmute
+the one you want to hear.
 
 A member that would have to wait longer than `cap` (10 s by default) to stay in
 step plays alone instead, at its own delay, and carries an `out-of-sync`
 attribute you can style, until it fits again. So does a broadcast that plays
-media without a `sync.clock`, and one whose clock is far off, since the group
-follows whichever playhead the most members agree on. A member that receives
-nothing yet, as before its catalog arrives, or is hidden by `visible`, neither
-holds the group back nor leaves it, unless its own target is already past the
-cap. Once frames arrive, it joins at the shared playhead if it has a
-`sync.clock` and fits within the cap, and plays alone otherwise. Only members showing video, with a
-decoder that hasn't failed, place the playhead; one playing only audio follows
-it when it can and plays alone otherwise, and one with a `sync.clock` showing
-only captions follows it once another member has placed it. A member that dropped out comes back only once
-it fits with a tenth of its slack under the cap to spare, so one hovering at the
-cap doesn't flicker in and out. The group compares the members' `sync.clock`s with each other only, never
-with the viewer's clock, so a viewer whose clock is off or steps changes
-nothing. `delay="instant"` is refused on
-`<moq-sync>`: like an invalid `delay` or `cap` there, it reports an `error`
-event and the last valid value stays in force. A `<moq-watch>` inside one with `delay="instant"` or a `lookahead`
-reports a browser `error` event, as invalid markup does, and plays alone until
-it drops them or leaves, since
-a shared timeline can honor neither. A `<moq-sync>` whose `delay` exceeds its `cap` fits no one, so its
-members report an `error` too. Audio follows each member's clock as usual, so unmute the one you want
-to hear.
+media without a `sync.clock`, and one whose clock is far off. A member that
+receives nothing yet, as before its catalog arrives, or is hidden by `visible`,
+neither holds the group back nor leaves it, unless its own target is already
+past the cap. Once frames arrive, it joins at the shared playhead if it has a
+`sync.clock` and fits within the cap, and plays alone otherwise. Only members
+showing video, with a decoder that hasn't failed, place the playhead; one
+playing only audio follows it when it can and plays alone otherwise, and one
+with a `sync.clock` showing only captions follows it once another member has
+placed it. A member that dropped out comes back only once it fits with a tenth
+of its slack under the cap to spare, so one hovering at the cap doesn't flicker
+in and out. The group compares the members' `sync.clock`s with each other only,
+never with the viewer's clock, so a viewer whose clock is off or steps changes
+nothing.
+
+`delay="instant"` is refused on `<moq-sync>`: like an invalid `delay` or `cap`
+there, it reports an `error` event and the last valid value stays in force. A
+`<moq-watch>` inside one with `delay="instant"` or a `lookahead` reports a
+browser `error` event, as invalid markup does, and plays alone until it drops
+them or leaves, since a shared timeline can honor neither. A `<moq-sync>` whose
+`delay` exceeds its `cap` fits no one, so its members report an `error` too.
 
 The cap also bounds how far a wrong camera clock can move the wall. The group
 places one playhead, where the most members can play, and a member stays in step
