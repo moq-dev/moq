@@ -4236,7 +4236,7 @@ test("runProbe rounds a fractional smoothedRtt instead of killing the stream", a
 // budget names the gaps between the groups it newly serves, and the history below them as one drop,
 // never a drop per gap. One lowering its start asks for whatever is left, so it is named then, on a
 // front too, whose copies reported it once already. Mirrors the Rust
-// `a_join_names_no_gap_past_a_skipped_group`.
+// `a_join_names_no_gap_past_a_skipped_group` and `a_widened_budget_names_the_history_once`.
 for (const routed of [false, true, "nested"] as const) {
 	for (const widen of [false, true]) {
 		const on = `${routed === "nested" ? " on a front of a front" : routed ? " on a front" : ""}${widen ? " widened" : ""}`;
@@ -4261,7 +4261,8 @@ for (const routed of [false, true, "nested"] as const) {
 					return [response.drop.start, response.drop.end];
 				};
 				// The gap below the start, then each above it.
-				for (let key = start - 20n; key < 1000n; key += 20n) expect(await drop()).toEqual([key + 1n, key + 20n]);
+				for (let key = start - 20n; key < 1000n; key += 20n)
+					expect(await drop()).toEqual([key + 1n, key + 20n]);
 
 				// An update keeping the start names none of the older gaps either: the next drop is a new one.
 				await new SubscribeUpdate({ priority: 1, maxDelay: 100 }).encode(sub.client.writer, Version.DRAFT_06);
@@ -4277,7 +4278,8 @@ for (const routed of [false, true, "nested"] as const) {
 				if (widen) {
 					await new SubscribeUpdate({ priority: 2, maxDelay }).encode(sub.client.writer, Version.DRAFT_06);
 					const covered = new Set<string>([String([0n, start - 100n])]);
-					for (let key = start - 100n; key < start - 20n; key += 20n) covered.add(String([key + 1n, key + 20n]));
+					for (let key = start - 100n; key < start - 20n; key += 20n)
+						covered.add(String([key + 1n, key + 20n]));
 					while (named.size < covered.size) {
 						const next = String(await drop());
 						expect(covered).toContain(next);
