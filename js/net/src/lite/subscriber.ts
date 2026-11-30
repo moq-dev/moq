@@ -55,6 +55,7 @@ import { Deadline } from "../util/deadline.ts";
 import { isAbandoned, unwanted } from "../util/demand.ts";
 import { max, min, UNBOUNDED } from "../util/key.ts";
 import { LIMITS, type Limits, SlotMap, Slots } from "../util/limits.ts";
+import { Sorted } from "../util/sorted.ts";
 import { Budget } from "../util/yield.ts";
 import {
 	AT_KEYS,
@@ -3049,6 +3050,7 @@ export class Subscriber {
 	// last groups arrive. The publisher must declare the end before FIN unless we cancelled
 	// locally; resets and malformed responses reject.
 	private async runResponses(stream: Stream, entry: SubscribeEntry): Promise<void> {
+		let observed: Sorted<bigint, bigint> | undefined;
 		for (;;) {
 			const resp = await decodeSubscribeResponseMaybe(stream.reader, this.version);
 			// The publisher answered, so its demand stands on the subscription from here.
@@ -3074,8 +3076,20 @@ export class Subscriber {
 			if ("start" in resp) {
 				if (hasRanges(this.version)) {
 					this.#started(entry, resp.start);
+					const { id, largest } = resp.start;
+					if (typeof largest === "object" && entry.live.get(id)) {
+						const group = largest.position.group;
+						observed ??= new Sorted(
+							(key) => key,
+							(a, b) => (a < b ? -1 : a > b ? 1 : 0),
+						);
+						if (observed.floor(group) !== group) observed.insert(group);
+					}
 					// The rest of a burst already here is recorded before applying it once.
-					if (!startBuffered(stream.reader, this.version)) this.#applyStarts(entry);
+					if (!startBuffered(stream.reader, this.version)) {
+						this.#applyStarts(entry, observed);
+						observed = undefined;
+					}
 				} else {
 					// Before lite-07 the one start answers the subscription, and says the feed is live.
 					if (entry.start !== undefined) throw new ProtocolViolation("duplicate SUBSCRIBE_START");
@@ -3167,7 +3181,7 @@ export class Subscriber {
 	// feed starts, the tail, and the starts the copy's readers resolve against. Once per burst, since
 	// each pass walks every range, so one per START would cost the square of the ranges. Mirrors the
 	// Rust `ServeLoop::apply_starts`.
-	#applyStarts(entry: SubscribeEntry): void {
+	#applyStarts(entry: SubscribeEntry, observed: Sorted<bigint, bigint> | undefined): void {
 		// The lowest start any range reported is the first group served; none leaves nothing owed.
 		let lowest: bigint | null = null;
 		for (const at of entry.starts.values()) if (at !== undefined && (lowest === null || at < lowest)) lowest = at;
@@ -3175,7 +3189,7 @@ export class Subscriber {
 		// The tail judges what is owed again.
 		entry.tail.touch();
 		this.#reportStarts(entry);
-		this.#declareFeed(entry);
+		this.#declareFeed(entry, observed);
 	}
 
 	// The publisher never produced `[start, end)`, as a SUBSCRIBE_DROP(SKIP) says, so nothing is
@@ -3578,7 +3592,7 @@ export class Subscriber {
 	// Declare where a lite-07 feed starts: the lowest start the live ranges report, or the
 	// requested floor, pending, while SUBSCRIBE_START or a range's SUBSCRIBE_START has yet to
 	// say where one starts. Mirrors the Rust `SubStream::declare`.
-	#declareFeed(entry: SubscribeEntry): void {
+	#declareFeed(entry: SubscribeEntry, observed?: Sorted<bigint, bigint>): void {
 		let start: bigint | null = null;
 		let pending = entry.start === undefined;
 		// Only the demand's ranges say where the live feed starts, not a fill's or a probe.
@@ -3610,7 +3624,8 @@ export class Subscriber {
 			if (at === undefined && time !== undefined) {
 				// A known group at or before the anchor excludes earlier groups even after the live edge passes it.
 				intervening = entry.timeFloors?.get(id);
-				if (latest !== undefined && latest <= time) intervening = max(intervening ?? 0n, latest);
+				const reported = latest !== undefined && latest <= time ? latest : observed?.floor(time);
+				if (reported !== undefined) intervening = max(intervening ?? 0n, reported);
 				if (intervening !== undefined) {
 					timeFloors ??= new Map();
 					timeFloors.set(id, intervening);
