@@ -80,7 +80,8 @@ export type SyncInput = {
 
 	/**
 	 * As a group: the most a member may trail its own fastest arrival to stay in step (default: 10 s).
-	 * Members that can't fit within it play alone rather than slow the others down.
+	 * Members that can't fit within it play alone rather than slow the others down. Ignored on a member,
+	 * which follows its group's.
 	 */
 	cap: Getter<Duration>;
 };
