@@ -2725,8 +2725,108 @@ mod tests {
 	}
 
 	#[tokio::test(start_paused = true)]
+	async fn lite05_export_serves_and_records_every_group() {
+		untimed_export_serves_and_records_every_group("moq-lite-05").await;
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn lite06_export_serves_and_records_every_group() {
+		untimed_export_serves_and_records_every_group("moq-lite-06").await;
+	}
+
+	async fn untimed_export_serves_and_records_every_group(version: &str) {
+		use mp4_atom::DecodeMaybe;
+
+		let origin = produce_origin();
+		let relay = produce_origin();
+		let _sessions = relay_publisher(&origin, &relay, version).await;
+		let broadcast = origin.route("live", moq_net::origin::RouteOptions::default()).unwrap();
+		let mut catalog = hls_catalog(&mut broadcast.broadcast().clone());
+		catalog
+			.mutate(
+				|catalog| {
+					catalog.video.renditions.insert("video0".into(), inline_vp8());
+				},
+				catalog.next_timestamp(),
+			)
+			.unwrap();
+		let mut video = Gops {
+			track: broadcast
+				.broadcast()
+				.create_track("video0", timed().with_timescale(moq_net::Timescale::MICRO))
+				.unwrap(),
+		};
+		let broadcaster = Broadcaster::spawned(crate::resolved(&relay, "live").await, Config::default());
+		for (pts, frames) in [(0, 2), (1000, 1), (2000, 4), (4000, 2), (5000, 3)] {
+			video.group(pts, frames);
+		}
+		video.finish();
+		broadcaster.advertised().await;
+		let rendition = broadcaster.rendition(Kind::Video, "video0").unwrap();
+		let mut preserved = rendition.segments();
+		assert!(
+			preserved.init().await.unwrap().is_some(),
+			"init from an inline keyframe"
+		);
+		for (number, count) in [(0, 3), (1, 4), (2, 5)] {
+			assert_eq!(preserved.peek().await.unwrap().unwrap().segment, number);
+			let segment = preserved.next().await.unwrap().expect("a recorded segment");
+			assert_eq!(segment.segment, number);
+			let fragment = segment.media.expect("the recording has media");
+			let playlist = rendition.playlist(None).await.unwrap().unwrap();
+			assert!(playlist.contains(&format!("seg/{}.{number}.m4s\n", rendition.tag())));
+			assert_eq!(rendition.listed_segment(number).await.unwrap().unwrap(), fragment);
+			assert_eq!(
+				rendition.listed_segment_at(number * 2000).await.unwrap().unwrap(),
+				fragment
+			);
+			let mut bytes = std::io::Cursor::new(fragment.as_ref());
+			let Some(mp4_atom::Any::Moof(moof)) = mp4_atom::Any::decode_maybe(&mut bytes).unwrap() else {
+				panic!("expected a CMAF fragment");
+			};
+			assert_eq!(moof.traf[0].trun[0].samples.len(), count);
+		}
+		assert!(preserved.next().await.unwrap().is_none());
+	}
+
+	#[tokio::test(start_paused = true)]
 	async fn a_live_fmp4_import_serves_segments_to_a_late_edge() {
 		live_fmp4_segments(None, true).await;
+	}
+
+	async fn relay_publisher(
+		origin: &moq_net::origin::Producer,
+		relay: &moq_net::origin::Producer,
+		version: &str,
+	) -> (moq_net::Session, moq_net::Session) {
+		let version: moq_net::Version = version.parse().unwrap();
+		let mut config = moq_net::transport::memory::Config::default();
+		config.protocol = Some(version.alpn().to_string());
+		let (client_transport, server_transport) = moq_net::transport::memory::pair(config);
+		let client = moq_net::Client::new()
+			.with_versions(version.into())
+			.with_publisher(origin.consume());
+		let server = moq_net::Server::new()
+			.with_versions(version.into())
+			.with_subscriber(relay.clone());
+		tokio::join!(
+			async {
+				let (session, driver) = client
+					.connect(moq_net::time::Instant::now(), client_transport)
+					.await
+					.unwrap();
+				tokio::spawn(moq_net::time::run(driver));
+				session
+			},
+			async {
+				let (session, driver) = server
+					.accept(moq_net::time::Instant::now(), server_transport)
+					.await
+					.unwrap();
+				tokio::spawn(moq_net::time::run(driver));
+				session
+			}
+		)
 	}
 
 	async fn live_fmp4_segments(version: Option<&str>, late: bool) {
@@ -2745,35 +2845,8 @@ mod tests {
 		}
 		let origin = produce_origin();
 		let remote = version.map(|_| produce_origin());
-		let _sessions = if let Some(version) = version {
-			let version: moq_net::Version = version.parse().unwrap();
-			let mut config = moq_net::transport::memory::Config::default();
-			config.protocol = Some(version.alpn().to_string());
-			let (client_transport, server_transport) = moq_net::transport::memory::pair(config);
-			let client = moq_net::Client::new()
-				.with_versions(version.into())
-				.with_publisher(origin.consume());
-			let server = moq_net::Server::new()
-				.with_versions(version.into())
-				.with_subscriber(remote.as_ref().unwrap().clone());
-			Some(tokio::join!(
-				async {
-					let (session, driver) = client
-						.connect(moq_net::time::Instant::now(), client_transport)
-						.await
-						.unwrap();
-					tokio::spawn(moq_net::time::run(driver));
-					session
-				},
-				async {
-					let (session, driver) = server
-						.accept(moq_net::time::Instant::now(), server_transport)
-						.await
-						.unwrap();
-					tokio::spawn(moq_net::time::run(driver));
-					session
-				}
-			))
+		let _sessions = if let Some((version, remote)) = version.zip(remote.as_ref()) {
+			Some(relay_publisher(&origin, remote, version).await)
 		} else {
 			None
 		};

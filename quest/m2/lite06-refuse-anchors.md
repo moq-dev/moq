@@ -37,4 +37,3 @@ Public API: none removed; time-addressed subscriptions and `FETCH` over `lite-05
 ## Required
 
 - [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - makes `lite-07` the default, so only released peers still speak `lite-05/06`
-- [Export HLS from lite-05/06 copies as untimed tracks](/quest/m2/hls-export-untimed.md) - keeps HLS export and recording of lite-05/06 publishers working once their time-addressed reads are refused
