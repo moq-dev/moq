@@ -14611,6 +14611,9 @@ impl Subscriber {
 	#[cfg(feature = "async")]
 	pub(crate) fn hold(&mut self, key: Option<u64>) {
 		self.held = key;
+		if let Inner::Resume(resume, _) = &mut self.inner {
+			resume.hold(key);
+		}
 	}
 
 	/// Take back group `key`, handed out by an unordered read and never read, so a read hands
@@ -14662,6 +14665,15 @@ impl Subscriber {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.filter.owed.len(),
 			Inner::Resume(..) => 0,
+		}
+	}
+
+	/// The front's reader this subscriber resumes through.
+	#[cfg(all(test, feature = "async"))]
+	pub(super) fn resumed(&self) -> &super::resume::Subscriber {
+		match &self.inner {
+			Inner::Resume(resume, _) => resume,
+			Inner::Plain(_) => panic!("not a front's subscriber"),
 		}
 	}
 

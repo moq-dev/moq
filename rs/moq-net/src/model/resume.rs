@@ -1479,6 +1479,26 @@ impl Subscriber {
 		}
 	}
 
+	/// Whether any copy folded `key` into its record's floor, where giving it back cannot untell it.
+	#[cfg(all(test, feature = "async"))]
+	fn copy_folded(&self, key: u64) -> bool {
+		self.reader().copies.iter().any(|copy| match &copy.sub {
+			Sub::Ready(sub) => sub.record().folded(key),
+			_ => false,
+		})
+	}
+
+	/// Keep group `key` out of every copy's fold too, since a copy that handed it out settled
+	/// it in its own record; see [`track::Subscriber::hold`].
+	#[cfg(feature = "async")]
+	pub(super) fn hold(&mut self, key: Option<u64>) {
+		for copy in &mut self.reader().copies {
+			if let Sub::Ready(sub) = &mut copy.sub {
+				sub.hold(key);
+			}
+		}
+	}
+
 	/// Take back group `key` from every copy, so whichever holds it hands it out again; see
 	/// [`track::Subscriber::give_back`]. A copy that settled it on hand-out forgets that too, so
 	/// it can still report the group.
@@ -18502,31 +18522,14 @@ mod test {
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_group_given_back_and_gone_stale_is_reported() {
-		let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 40));
-		let broadcast = Arc::new(broadcast::Info {
-			pool: pool.clone(),
-			..Default::default()
-		});
-		let routes = Producer::new();
-		let logical = track::Request::new(broadcast.clone(), "audio")
-			.routes(routes.consume())
-			.accept(crate::track::Info::timed());
-		let source = track::Producer::new(broadcast, "audio", crate::track::Info::timed());
-		source.received();
-		routes.serve(source.consume());
+		let (pool, _routes, source, mut sub) = front_reader();
 		let waiter = kio::Waiter::noop();
-		let mut sub = match logical
-			.consume()
-			.subscribe(Subscription::default().with_max(Duration::from_secs(1)))
-			.poll_ok(&waiter)
-		{
-			Poll::Ready(Ok(sub)) => sub,
-			_ => panic!("logical subscription should resolve"),
-		};
 		// A publisher polls drops before it serves, so the copy tracks them.
 		assert!(sub.poll_drop(&waiter).is_pending());
 		let _first = source.create_group(Frame::new(ts(0), &b"x"[..])).unwrap();
 		assert!(matches!(sub.poll_recv_group(&waiter), Poll::Ready(Ok(Some(g))) if g.start == 0));
+		// As the publisher's `give_way` does.
+		sub.record_mut().untell(0..1);
 		sub.give_back(0);
 
 		// A group landing well past the budget convicts group 0.
@@ -18541,6 +18544,56 @@ mod test {
 			dropped.iter().any(|(run, stale)| *stale && run.contains(&0)),
 			"group 0 is reported stale: {dropped:?}"
 		);
+	}
+
+	/// A group a front's publisher holds while it waits for stream credit stays out of its
+	/// copies' folds under a debt too, so giving it back can still untell it there.
+	#[test]
+	#[cfg(feature = "async")]
+	fn a_held_group_stays_above_the_copies_folds() {
+		let (pool, _routes, source, mut sub) = front_reader();
+		let waiter = kio::Waiter::noop();
+		assert!(sub.poll_drop(&waiter).is_pending());
+		let _first = source.create_group(Frame::new(ts(0), &b"x"[..])).unwrap();
+		assert!(matches!(sub.poll_recv_group(&waiter), Poll::Ready(Ok(Some(g))) if g.start == 0));
+		sub.hold(Some(0));
+		// The pool runs short, and drop polls settle the records under the debt.
+		pool.resize(1);
+		for key in 1..4 {
+			let _group = source.create_group(Frame::new(ts(key), vec![0u8; 4096])).unwrap();
+			assert!(sub.poll_drop(&waiter).is_pending());
+		}
+		assert!(
+			!sub.resumed().copy_folded(0),
+			"the held group stays above the copy's fold"
+		);
+	}
+
+	/// A front's reader with a 1 s budget on a roomy pool, the received copy serving it, and the
+	/// routes and logical track to keep alive beside them.
+	#[cfg(feature = "async")]
+	fn front_reader() -> (crate::cache::Pool, impl Sized, track::Producer, track::Subscriber) {
+		let pool = crate::cache::Pool::new(crate::cache::Config::default().with_capacity(1 << 40));
+		let broadcast = Arc::new(broadcast::Info {
+			pool: pool.clone(),
+			..Default::default()
+		});
+		let routes = Producer::new();
+		let logical = track::Request::new(broadcast.clone(), "audio")
+			.routes(routes.consume())
+			.accept(crate::track::Info::timed());
+		let source = track::Producer::new(broadcast, "audio", crate::track::Info::timed());
+		source.received();
+		routes.serve(source.consume());
+		let sub = match logical
+			.consume()
+			.subscribe(Subscription::default().with_max(Duration::from_secs(1)))
+			.poll_ok(&kio::Waiter::noop())
+		{
+			Poll::Ready(Ok(sub)) => sub,
+			_ => panic!("logical subscription should resolve"),
+		};
+		(pool, (routes, logical), source, sub)
 	}
 
 	/// A front reader on a sparse live track settles each handed-out group on its copy so
