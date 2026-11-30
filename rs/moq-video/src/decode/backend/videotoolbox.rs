@@ -122,7 +122,8 @@ impl Split {
 #[derive(Default)]
 struct Sink {
 	frames: Vec<(PixelBuffer, u64)>,
-	error: Option<String>,
+	/// The ids of samples whose callback failed, each with its status.
+	failed: Vec<(u64, i32)>,
 }
 
 /// Locks the sink, ignoring poison: the callback never panics while holding it,
@@ -363,6 +364,7 @@ impl Backend for VideoToolbox {
 		};
 
 		// A parameter-set-only access unit has nothing to decode.
+		let mut current = None;
 		if !avcc.is_empty() {
 			let sample = self.sample_index;
 			let buffer = make_sample_buffer(&avcc, &live.format, presentation_time(timestamp))?;
@@ -382,11 +384,15 @@ impl Backend for VideoToolbox {
 			// for earlier samples stay in the sink for the next call.
 			remember_timestamp(&mut self.pending, sample, timestamp);
 			self.sample_index += 1;
+			current = Some(sample);
 		}
 
-		if let Some(error) = lock(&self.sink).error.take() {
+		// Only this sample's own failure fails the call: a delayed callback may
+		// fail an earlier one, which must not read as this access unit's.
+		let failure = take_failure(&mut lock(&self.sink).failed, &mut self.pending, current);
+		if let Some(status) = failure {
 			return Err(Error::codec(anyhow::anyhow!(
-				"VideoToolbox decode callback failed: {error}"
+				"VideoToolbox decode callback failed: decode status {status}"
 			)));
 		}
 		self.take_frames()
@@ -400,14 +406,14 @@ impl Backend for VideoToolbox {
 		// Waiting also finishes the frames temporal processing delayed.
 		let status = self.session.take().map_or(0, Session::finish);
 
-		let error = lock(&self.sink).error.take();
+		let failed = std::mem::take(&mut lock(&self.sink).failed);
 		let result = if status != 0 {
 			Err(Error::codec(anyhow::anyhow!(
 				"VTDecompressionSessionWaitForAsynchronousFrames failed: {status}"
 			)))
-		} else if let Some(error) = error {
+		} else if let Some((_, failure)) = failed.first() {
 			Err(Error::codec(anyhow::anyhow!(
-				"VideoToolbox drain callback failed: {error}"
+				"VideoToolbox drain callback failed: decode status {failure}"
 			)))
 		} else {
 			self.take_frames()
@@ -421,6 +427,30 @@ impl Backend for VideoToolbox {
 	fn name(&self) -> &str {
 		NAME
 	}
+}
+
+/// Retire every sample whose callback failed, returning the status of
+/// `current`'s own failure if it is among them.
+///
+/// With temporal processing a delayed callback can fail an earlier sample while
+/// a later one is being decoded. That failure is logged rather than reported,
+/// so a keyframe that decoded fine is not taken for a refused one.
+fn take_failure(
+	failed: &mut Vec<(u64, i32)>,
+	pending: &mut VecDeque<(u64, Timestamp)>,
+	current: Option<u64>,
+) -> Option<i32> {
+	let mut own = None;
+	for (sample, status) in failed.drain(..) {
+		// A failed sample emits no picture, so its timestamp is never claimed.
+		pending.retain(|(fed, _)| *fed != sample);
+		if Some(sample) == current {
+			own = Some(status);
+		} else {
+			tracing::warn!(decoder = NAME, sample, status, "earlier sample failed to decode");
+		}
+	}
+	own
 }
 
 /// Remember which container timestamp belongs to a submitted sample while
@@ -456,15 +486,15 @@ unsafe extern "C-unwind" fn output_callback(
 	_duration: CMTime,
 ) {
 	let mut sink = lock(unsafe { &*(refcon as *const Mutex<Sink>) });
+	// The sample id `decode` passed in as this frame's refcon.
+	let sample = source_frame_refcon.addr() as u64;
 	if status != 0 {
-		sink.error = Some(format!("decode status {status}"));
+		sink.failed.push((sample, status));
 		return;
 	}
 	let Some(image) = NonNull::new(image_buffer) else {
 		return; // dropped frame
 	};
-	// The sample id `decode` passed in as this frame's refcon.
-	let sample = source_frame_refcon.addr() as u64;
 
 	// The decoded image buffer is a CVPixelBuffer; retain it (the callback only
 	// borrows) and keep it as-is rather than downloading here. The retain is also
@@ -704,5 +734,23 @@ mod tests {
 
 		assert_eq!(pending.len(), MAX_PENDING);
 		assert_eq!(pending.front().map(|(sample, _)| *sample), Some(5));
+	}
+
+	/// A delayed failure of an earlier sample does not fail the current one,
+	/// while the current sample's own failure still does.
+	#[test]
+	fn only_the_current_sample_fails_its_decode() {
+		let mut pending: VecDeque<_> = (0..3)
+			.map(|sample| (sample, Timestamp::from_micros(sample).unwrap()))
+			.collect();
+
+		let mut failed = vec![(0, -12909)];
+		assert_eq!(take_failure(&mut failed, &mut pending, Some(2)), None);
+		assert!(failed.is_empty());
+		assert_eq!(pending.iter().map(|(sample, _)| *sample).collect::<Vec<_>>(), [1, 2]);
+
+		let mut failed = vec![(1, -12909), (2, -12911)];
+		assert_eq!(take_failure(&mut failed, &mut pending, Some(2)), Some(-12911));
+		assert!(pending.is_empty());
 	}
 }
