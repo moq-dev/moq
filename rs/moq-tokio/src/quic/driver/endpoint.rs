@@ -310,7 +310,7 @@ impl Endpoint {
 		// The driver times the stall from here, on its own runtime since this caller may have none.
 		// Woken before the connections, which a runtime favors the later wakes of, so their closes
 		// still go out first.
-		endpoint.closed_at = Some(Instant::now());
+		endpoint.close_begun = true;
 		if let Some(driver) = &endpoint.driver {
 			driver.wake_by_ref();
 		}
@@ -429,8 +429,8 @@ impl Future for EndpointDriver {
 		keep_going |= endpoint.drive_recv(cx, &this.0.slot, now)?;
 		keep_going |= endpoint.handle_events(cx);
 
-		if let Some(closed_at) = endpoint.closed_at.take() {
-			this.1 = Some(Box::pin(kio::clock::sleep_until(closed_at.saturating_add(CLOSE_STALL))));
+		if std::mem::take(&mut endpoint.close_begun) {
+			this.1 = Some(Box::pin(kio::clock::sleep(CLOSE_STALL)));
 		}
 		if let Some(stall) = &mut this.1
 			&& stall.as_mut().poll(cx).is_ready()
@@ -595,8 +595,8 @@ pub(crate) struct State {
 	events: mpsc::UnboundedReceiver<(ConnectionHandle, EndpointEvent)>,
 	/// Connections in the process of being accepted
 	pending_accepts: usize,
-	/// When a close began, until the driver arms its stall timer from it
-	closed_at: Option<Instant>,
+	/// A close began that the driver has not yet seen, to arm its stall timer on its own clock
+	close_begun: bool,
 	/// QUIC-LB forwarding to and from the other servers behind this one's address
 	forward: Option<Forward>,
 }
@@ -889,7 +889,7 @@ impl EndpointRef {
 				driver: None,
 				recv_state,
 				pending_accepts: 0,
-				closed_at: None,
+				close_begun: false,
 				forward,
 			}),
 		}))
