@@ -1179,12 +1179,13 @@ pub(super) struct Subscriber {
 	// Traffic stats are attributed through this tagged origin handle.
 	origin: origin::Producer,
 	control: Control,
-	// The origin naming this link for split-horizon (`Route.via`) when the peer
-	// declares none of its own (see `session_route`). Base moq-transport carries no
-	// hop ids, so a peer only has an identity if it negotiated the MoQ Cluster
-	// extension; otherwise this is the one the session assigned it (a fresh id per
-	// dialed or accepted session, unless the caller pinned one with `with_peer_node`),
-	// or `Hop::UNKNOWN` (0) when none was assigned.
+	// The id the session assigned the peer: a fresh one per dialed or accepted session,
+	// unless the caller pinned one with `with_peer_node`, or `Hop::UNKNOWN` (0) when none
+	// was assigned. Every route this session lands is attributed to it
+	// (`RouteInfo::entered_from`), whatever the peer declares. It also names this link
+	// for split-horizon (`Route.via`) when the peer declares none of its own (see
+	// `session_route`): base moq-transport carries no hop ids, so a peer only has an
+	// identity if it negotiated the MoQ Cluster extension.
 	//
 	// The assigned id stays local: it is never written into a hop chain, so a peer
 	// that withheld an identity is not named on the wire.
@@ -1458,6 +1459,7 @@ impl Subscriber {
 		crate::origin::RouteInfo::new()
 			.with_hops(hops)
 			.with_via(self.via(peer))
+			.with_session(self.session_origin)
 			// A peer without Cluster contributes only the arriving link price.
 			.with_cost(crate::origin::Cost::UNKNOWN.charged(cluster::link_cost(self.cost, peer)))
 	}
@@ -1482,7 +1484,8 @@ impl Subscriber {
 		Some(Advertised {
 			route: advert
 				.route(cluster::link_cost(self.cost, peer))
-				.with_via(self.via(peer)),
+				.with_via(self.via(peer))
+				.with_session(self.session_origin),
 		})
 	}
 

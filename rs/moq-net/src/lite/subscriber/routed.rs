@@ -992,6 +992,7 @@ impl Routed {
 			.with_hops(hops)
 			.with_cost(served.cost)
 			.with_via(subscriber.via(None))
+			.with_session(subscriber.session_origin)
 			.with_node(Some(*origin))
 			.with_lane(lane)
 			.with_draining(served.draining)

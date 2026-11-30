@@ -37,6 +37,16 @@ struct Link {
 }
 
 async fn dial(version: Version, dialer: &origin::Producer, edge: &origin::Producer) -> Link {
+	dial_as(version, dialer, edge, None).await
+}
+
+/// [`dial`], with the dialer assigning the session `peer_node` instead of a fresh id.
+async fn dial_as(
+	version: Version,
+	dialer: &origin::Producer,
+	edge: &origin::Producer,
+	peer_node: Option<NonZeroU64>,
+) -> Link {
 	let registry = stats::Registry::new(stats::Config::new());
 	let session_stats = registry
 		.tier(stats::Tier::default())
@@ -49,10 +59,13 @@ async fn dial(version: Version, dialer: &origin::Producer, edge: &origin::Produc
 	// records the announcing session on the route.
 	let dialer_origin = dialer.clone().with_link(moq_net::origin::Link::Peer);
 	let edge_origin = edge.clone().with_link(moq_net::origin::Link::Peer);
-	let client = Client::new()
+	let mut client = Client::new()
 		.with_versions(version.into())
 		.with_publisher(dialer_origin.consume().with_hidden(true))
 		.with_subscriber(dialer_origin);
+	if let Some(node) = peer_node {
+		client = client.with_peer_node(node);
+	}
 	let server = Server::new()
 		.with_versions(version.into())
 		.with_stats(session_stats)
@@ -130,6 +143,22 @@ async fn learned_hop(dialer: &origin::Producer, path: &str) -> u64 {
 
 fn hop(id: u64) -> NonZeroU64 {
 	NonZeroU64::new(id).unwrap()
+}
+
+/// A route reads the id the dialer assigned the session, never the hop the edge declares,
+/// and the same id on lite-06, whose AnnounceOk names the edge, as on lite-07 and on
+/// moq-transport with the Cluster extension.
+#[kio::test]
+async fn entered_from_is_the_assigned_id_on_every_version() {
+	for version in ["moq-lite-06", "moq-lite-07-wip", "moq-transport-18"] {
+		let version: Version = version.parse().unwrap();
+		let dialer = produce(hop(1));
+		let edge = produce(hop(2));
+		let _link = dial_as(version, &dialer, &edge, Some(hop(9))).await;
+
+		let _room = edge.route("room", moq_net::origin::RouteOptions::default()).unwrap();
+		assert_eq!(learned_hop(&dialer, "room").await, 9, "{version:?}");
+	}
 }
 
 /// Edges that declare their own hop over the MoQ Cluster extension.

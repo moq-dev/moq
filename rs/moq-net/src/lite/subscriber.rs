@@ -102,6 +102,9 @@ pub(super) struct Shared {
 	// unless the caller pinned a stable one with `with_peer_node`. Without one it is
 	// `Hop::UNKNOWN` (0), the reserved "no identity" value. The assigned id stays
 	// local and is never written into a hop chain.
+	//
+	// Every route this session lands is attributed to it (`RouteInfo::entered_from`),
+	// whatever the peer declares, so the answer is the same on every version.
 	session_origin: crate::Hop,
 	subscribes: Lock<HashMap<u64, TrackEntry>>,
 	/// The datagram tracks subscribed upstream, by Subscribe ID, once their datagrams can be
@@ -920,7 +923,8 @@ impl Subscriber {
 		}
 		.with_hops(hops)
 		.with_cost(cost.charged(link_cost))
-		.with_via(self.via(responder));
+		.with_via(self.via(responder))
+		.with_session(self.session_origin);
 
 		route.draining = self.going_away.is_set();
 		route

@@ -1161,7 +1161,9 @@ impl Handshake {
 	///
 	/// Only for a peer whose identity the server has actually established, such as one
 	/// authenticated by mTLS or a token ([`crate::Client::with_peer_node`] is the
-	/// dialing-side equivalent). An identity the peer declares on the wire still wins.
+	/// dialing-side equivalent). An identity the peer declares on the wire still wins
+	/// for split horizon, but the routes the session lands report this one from
+	/// [`origin::RouteInfo::entered_from`] on every version.
 	///
 	/// Two sessions given the same origin are treated as one endpoint: routes learned
 	/// from either are kept off both, and content arriving on either is interchangeable

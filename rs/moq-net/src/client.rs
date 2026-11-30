@@ -268,7 +268,8 @@ impl Client {
 	/// connection, the same way an accepted session does. That keeps a route
 	/// learned from the peer off the session that learned it, and keeps a
 	/// SUBSCRIBE that arrives on it from being routed back to it. An identity the
-	/// peer declares on the wire still wins.
+	/// peer declares on the wire still wins for that, but the routes the session
+	/// lands report this one from [`origin::RouteInfo::entered_from`] on every version.
 	///
 	/// Pass an id only for a peer whose identity the caller has actually
 	/// established. Two dials given the same node are treated as one endpoint:

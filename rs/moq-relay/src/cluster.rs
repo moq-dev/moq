@@ -4668,8 +4668,13 @@ mod tests {
 			.expect("timed out waiting for from-node")
 			.expect("origin closed");
 		assert_eq!(update.prefix.as_str(), "from-node");
-		// The dialer marks what the peer forwards: it entered at `node`, not here.
-		assert_eq!(update.route.entered_from(), Some(node.origin.node().get()));
+		// The dialer marks what the peer forwards as entering through the session, by
+		// the id it assigned that session rather than the node `node` declares.
+		let entered = update
+			.route
+			.entered_from()
+			.expect("a peer's route counted as entering here");
+		assert_ne!(entered, node.origin.node().get());
 
 		let _from_fp = fingerprint
 			.origin
@@ -4683,7 +4688,11 @@ mod tests {
 				.expect("origin closed");
 			if update.prefix.as_str() == "from-fingerprint" {
 				// The acceptor marks a LAN peer the same way.
-				assert_eq!(update.route.entered_from(), Some(fingerprint.origin.node().get()));
+				let entered = update
+					.route
+					.entered_from()
+					.expect("a peer's route counted as entering here");
+				assert_ne!(entered, fingerprint.origin.node().get());
 				break;
 			}
 		}
