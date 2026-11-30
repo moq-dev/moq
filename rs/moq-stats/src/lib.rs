@@ -100,12 +100,48 @@ pub struct Usage {
 	pub publisher: Traffic,
 	/// Ingress: what this node received.
 	pub subscriber: Traffic,
+	/// When each side began holding the path announced, on a bucket's path while
+	/// it does. Absent from a rollup, and from a relay that predates the field.
+	#[serde(skip_serializing_if = "Announced::is_empty")]
+	pub announced: Announced,
 }
 
 impl Usage {
+	/// Sum the counters, keeping the earliest start each side holds.
 	pub(crate) fn add(&mut self, other: Usage) {
 		self.publisher.add(other.publisher);
 		self.subscriber.add(other.subscriber);
+		self.announced.add(other.announced);
+	}
+}
+
+/// When each side of a path began holding it announced, in Unix milliseconds: the
+/// moment its held announcements last rose from none, so a broadcast announced
+/// again after a gap starts over while overlapping announcements keep one start.
+/// A side that holds none is absent.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct Announced {
+	/// Egress: since when this node has announced the path to a peer.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub publisher: Option<u64>,
+	/// Ingress: since when a peer has announced the path to this node.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub subscriber: Option<u64>,
+}
+
+impl Announced {
+	/// Whether neither side holds the path announced.
+	pub fn is_empty(&self) -> bool {
+		self.publisher.is_none() && self.subscriber.is_none()
+	}
+
+	/// Keep the earliest start each side holds.
+	pub(crate) fn add(&mut self, other: Announced) {
+		let earliest = |a: Option<u64>, b: Option<u64>| a.into_iter().chain(b).min();
+		self.publisher = earliest(self.publisher, other.publisher);
+		self.subscriber = earliest(self.subscriber, other.subscriber);
 	}
 }
 

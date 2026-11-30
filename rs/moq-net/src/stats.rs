@@ -114,6 +114,10 @@
 //!   at once, to compare against what bounds them. A peak never
 //!   goes down; a rollup takes the largest rather than the sum.
 //!
+//! Beside the counters, [`Registry::report`] gives each side the moment it began
+//! holding the broadcast announced ([`Announced`]): its held announce guards last
+//! rose from none, so overlapping announcements keep one start.
+//!
 //! Counters are strictly monotonic (only `fetch_add`); a counter going
 //! backwards across reads means the underlying entry was garbage collected
 //! (see [`Registry::report`]) and re-created. Downstream consumers should
@@ -223,6 +227,19 @@ pub(crate) struct Counters {
 	// Content the drift budget gave up on before delivery. Disjoint from the
 	// top-level payload counters, which count only what was handed over.
 	stale: ContentCounters,
+	// The announce guards held now and when the count last rose from zero, under one
+	// lock so a guard opening as the last one closes never splits them. Guards bump
+	// `announces_started`/`announces_ended` while holding it, so a readout under it
+	// sees counts and start agree. Only announce events and readouts take it, never
+	// the payload path.
+	held: Mutex<Held>,
+}
+
+/// The announce guards one side holds, and since when it has held any.
+#[derive(Default, Debug)]
+struct Held {
+	count: u64,
+	since: Option<kio::clock::Wall>,
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -288,6 +305,14 @@ impl Counters {
 			inflated,
 			stale,
 		}
+	}
+
+	/// The counters and, while this side holds an announcement, when it began to, read
+	/// under the lock announce guards bump their counts in, so a start is reported
+	/// exactly when `announces_started > announces_ended`.
+	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>) {
+		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+		(self.snapshot(), held.since)
 	}
 }
 
@@ -976,9 +1001,25 @@ pub struct TrafficEntry {
 	pub publisher: Traffic,
 	/// Ingress counters (this node consuming from peers).
 	pub subscriber: Traffic,
+	/// When each side began holding the broadcast announced, while it does.
+	pub announced: Announced,
 	/// This is the entry's final readout: no guard holds it, so the registry
 	/// pruned it, and a later entry at the same key starts from zero.
 	pub closed: bool,
+}
+
+/// When each side of a [`TrafficEntry`] began holding its broadcast announced: the
+/// moment the side's held announcements last rose from none. `None` while the side
+/// holds none, so a broadcast unannounced and announced again starts over, while
+/// one whose announcements overlap (a publisher reconnecting before its old session
+/// closes) keeps its start.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Announced {
+	/// Egress: since when this node has announced the broadcast to a peer.
+	pub publisher: Option<kio::clock::Wall>,
+	/// Ingress: since when a peer has announced the broadcast to this node.
+	pub subscriber: Option<kio::clock::Wall>,
 }
 
 /// One `(tier, root, label)` row of a [`Report`].
@@ -1302,13 +1343,17 @@ impl Registry {
 			let mut tiers = entry.tiers.lock().unwrap_or_else(PoisonError::into_inner);
 			tiers.retain(|tier, counters| {
 				let closed = free && Arc::strong_count(counters) == 1;
-				let publisher = counters.publisher.snapshot();
-				let subscriber = counters.subscriber.snapshot();
+				let (publisher, publisher_since) = counters.publisher.readout();
+				let (subscriber, subscriber_since) = counters.subscriber.readout();
 				report.traffic.push(TrafficEntry {
 					path: path.clone(),
 					tier: tier.clone(),
 					publisher,
 					subscriber,
+					announced: Announced {
+						publisher: publisher_since,
+						subscriber: subscriber_since,
+					},
 					closed,
 				});
 				if closed {
@@ -2304,8 +2349,15 @@ impl Scope {
 		let counters = self.counters();
 		if let Some(counters) = &counters {
 			let counters = self.side.counters(counters);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
 			counters.announces_started.fetch_add(1, Ordering::Relaxed);
 			counters.announced_bytes.fetch_add(len, Ordering::Relaxed);
+			if held.count == 0 {
+				// Wall time, not an instant mapped onto it: readers compare starts across
+				// nodes, and a mapping drifts by any suspend or clock step since it was fixed.
+				held.since = Some(kio::clock::wall());
+			}
+			held.count += 1;
 		}
 		Announce {
 			counters,
@@ -2354,6 +2406,11 @@ impl Drop for Announce {
 		if let Some(counters) = &self.counters {
 			let counters = self.side.counters(counters);
 			counters.announced_bytes.fetch_add(self.len, Ordering::Relaxed);
+			let mut held = counters.held.lock().unwrap_or_else(PoisonError::into_inner);
+			held.count -= 1;
+			if held.count == 0 {
+				held.since = None;
+			}
 			// Release pairs with the readout's Acquire load of `announces_ended`.
 			counters.announces_ended.fetch_add(1, Ordering::Release);
 		}
@@ -3667,6 +3724,48 @@ mod tests {
 			r.announced_bytes,
 			path_len * 2,
 			"path length recorded on open and close"
+		);
+	}
+
+	#[kio::test]
+	async fn announced_holds_the_start_while_any_guard_does() {
+		let stats = test_stats();
+		let ctx = stats
+			.tier(Tier::default())
+			.session(SessionInfo::new(crate::Path::from_static("root")));
+		let scope = ctx.ingress(crate::Path::from_static("demo/bbb"));
+		let announced = |stats: &Registry| {
+			let report = drain(stats);
+			let row = report
+				.traffic
+				.iter()
+				.find(|row| row.path.as_str() == "demo/bbb")
+				.expect("the held entry is reported");
+			assert_eq!(row.announced.publisher, None, "egress never announced");
+			let held = row.subscriber.announces_started > row.subscriber.announces_ended;
+			assert_eq!(row.announced.subscriber.is_some(), held, "a start exactly while held");
+			row.announced.subscriber
+		};
+
+		let first = scope.announce();
+		let start = kio::clock::wall();
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		// A second route overlapping the first keeps the start, after the first ends too.
+		let second = scope.announce();
+		assert_eq!(announced(&stats), Some(start));
+		drop(first);
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		assert_eq!(announced(&stats), Some(start), "the overlap keeps the start");
+
+		drop(second);
+		assert_eq!(announced(&stats), None, "nothing held, nothing announced");
+
+		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
+		let _third = scope.announce();
+		assert_eq!(
+			announced(&stats),
+			Some(kio::clock::wall()),
+			"announced again after a gap starts over"
 		);
 	}
 
