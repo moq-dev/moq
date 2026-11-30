@@ -512,7 +512,9 @@ async fn an_unanswered_session_is_not_established_by_uptime() {
 	kio::clock::sleep(Config::default().backoff.healthy * 10).await;
 	let action = machine.poll(kio::clock::now(), &kio::Waiter::noop());
 	assert!(matches!(action, Action::Wait(Some(_))), "{action:?}");
-	run.servers.remove(0).abort(Error::Stream(crate::StreamError::Unauthorized));
+	run.servers
+		.remove(0)
+		.abort(Error::Stream(crate::StreamError::Unauthorized));
 	let ended = drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |_| false).await;
 	assert!(
 		matches!(ended, Some(Err(TestError::Net(_)))),
@@ -1746,7 +1748,9 @@ async fn dials_fail_fast_until_established() {
 		!run.accepts.is_empty()
 	})
 	.await;
-	run.servers.remove(0).abort(Error::Stream(crate::StreamError::Unauthorized));
+	run.servers
+		.remove(0)
+		.abort(Error::Stream(crate::StreamError::Unauthorized));
 	let ended = drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |_| false).await;
 	assert!(matches!(ended, Some(Err(_))), "{ended:?}");
 	assert_eq!(run.tokens, [Some("sig-1".into())], "redialed a refused first session");

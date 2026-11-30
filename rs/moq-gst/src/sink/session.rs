@@ -680,7 +680,9 @@ mod tests {
 		let completion = session.completion();
 		let status = session.status().clone();
 		let watched = Watched::new(&session.connection);
-		session.connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+		session
+			.connection
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		crate::block_on(crate::connection::closed(&monitor));
 		crate::block_on(forward_registered(
 			watched,
