@@ -1834,14 +1834,12 @@ mod tests {
 		let (mut session, _) = ServerSession::new(ServerSessionConfig::new()).unwrap();
 		let origin = moq_tokio::origin::spawn();
 		let mut publisher = Publisher::new(&origin, "metadata", Default::default()).unwrap();
-		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(
-			ServerSessionEvent::DataReceived {
-				app_name: "live".into(),
-				stream_key: "metadata".into(),
-				data: Default::default(),
-				timestamp: RtmpTimestamp::new(0),
-			},
-		)]);
+		let mut work = VecDeque::from([ServerSessionResult::RaisedEvent(ServerSessionEvent::DataReceived {
+			app_name: "live".into(),
+			stream_key: "metadata".into(),
+			data: Default::default(),
+			timestamp: RtmpTimestamp::new(0),
+		})]);
 		// A custom script message goes through the session's own parser.
 		work.extend(session.handle_input(&crate::metadata::cue_point_packet()).unwrap());
 		work.push_back(ServerSessionResult::RaisedEvent(
@@ -2160,12 +2158,12 @@ mod tests {
 						publish.stream.write_all(&packet.bytes).await.unwrap();
 						continue;
 					}
-					ServerSessionResult::RaisedEvent(ServerSessionEvent::AudioDataReceived { data, timestamp, .. }) => {
-						(Message::Audio, data, timestamp.value)
-					}
-					ServerSessionResult::RaisedEvent(ServerSessionEvent::VideoDataReceived { data, timestamp, .. }) => {
-						(Message::Video, data, timestamp.value)
-					}
+					ServerSessionResult::RaisedEvent(ServerSessionEvent::AudioDataReceived {
+						data, timestamp, ..
+					}) => (Message::Audio, data, timestamp.value),
+					ServerSessionResult::RaisedEvent(ServerSessionEvent::VideoDataReceived {
+						data, timestamp, ..
+					}) => (Message::Video, data, timestamp.value),
 					ServerSessionResult::RaisedEvent(ServerSessionEvent::DataReceived { data, timestamp, .. }) => {
 						(Message::Data, data, timestamp.value)
 					}
@@ -2231,8 +2229,14 @@ mod tests {
 			crate::rml::amf0::Amf0Value::Utf8String("onCaptionInfo".into()),
 			crate::rml::amf0::Amf0Value::Object(
 				[
-					("type".to_string(), crate::rml::amf0::Amf0Value::Utf8String("708".into())),
-					("data".to_string(), crate::rml::amf0::Amf0Value::Utf8String("AAAA".into())),
+					(
+						"type".to_string(),
+						crate::rml::amf0::Amf0Value::Utf8String("708".into()),
+					),
+					(
+						"data".to_string(),
+						crate::rml::amf0::Amf0Value::Utf8String("AAAA".into()),
+					),
 				]
 				.into(),
 			),

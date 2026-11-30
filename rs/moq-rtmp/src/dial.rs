@@ -691,7 +691,9 @@ impl<S: Stream> Forward<S> {
 				ClientSessionResult::RaisedEvent(ClientSessionEvent::PublishRequestRejected { code, description }) => {
 					anyhow::bail!("remote ended the forwarded publish: {code}: {description}");
 				}
-				ClientSessionResult::RaisedEvent(event) => tracing::trace!(?event, "ignoring RTMP event during forward"),
+				ClientSessionResult::RaisedEvent(event) => {
+					tracing::trace!(?event, "ignoring RTMP event during forward")
+				}
 				ClientSessionResult::UnhandleableMessageReceived(_) => {}
 			}
 		}
