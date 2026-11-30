@@ -1,5 +1,7 @@
 //! The entropy behind keys, connection IDs, and seeds that no configuration supplies
 //!
+//! Secret keys come from the crypto provider's random source; the rest from `rand`.
+//!
 //! Tests replace it with a per-thread seeded generator, so one seed reproduces a whole run.
 
 #[cfg(not(test))]
@@ -17,8 +19,19 @@ pub(crate) fn std_rng() -> rand::rngs::StdRng {
 		.expect("failed to seed random number generator from system")
 }
 
+/// Fill `out` with key material from `provider`'s random source
+///
+/// Panics if the provider's random source fails, as the OS one would.
+#[cfg(not(test))]
+pub(crate) fn secret(provider: &rustls::crypto::CryptoProvider, out: &mut [u8]) {
+	provider
+		.secure_random
+		.fill(out)
+		.expect("the crypto provider failed to generate random bytes");
+}
+
 #[cfg(test)]
-pub(crate) use seeded::{rng, std_rng};
+pub(crate) use seeded::{rng, secret, std_rng};
 
 // Only the crate's `tests` module reseeds, and it needs a rustls provider.
 #[cfg(test)]
@@ -47,6 +60,11 @@ mod seeded {
 
 	pub(crate) fn std_rng() -> StdRng {
 		StdRng::from_rng(&mut Thread)
+	}
+
+	/// Key material from this thread's seeded generator, so a seed replays keys too
+	pub(crate) fn secret(_provider: &rustls::crypto::CryptoProvider, out: &mut [u8]) {
+		Thread.fill_bytes(out);
 	}
 
 	/// A handle to this thread's seeded generator

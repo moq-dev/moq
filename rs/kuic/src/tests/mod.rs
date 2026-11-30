@@ -43,6 +43,7 @@ mod acked;
 mod characterize;
 mod keep_alive;
 mod probe;
+mod provider;
 mod quiesce;
 mod rate;
 mod realtime;
@@ -333,9 +334,7 @@ fn connect_before_the_finished_leaves(pair: &mut Pair, config: client::Config) -
 fn close_before_a_client_certificate_leaves_ends() {
 	let _guard = subscribe();
 	// Keep the server flight in the packet layout this close-packet sweep measures.
-	let mut provider = default_provider();
-	provider.kx_groups = vec![rind_rustls::kx_group::X25519];
-	let provider = Arc::new(provider);
+	let provider = client_provider();
 	let mut roots = RootCertStore::empty();
 	roots.add(CERTIFIED_KEY.cert.der().clone()).unwrap();
 

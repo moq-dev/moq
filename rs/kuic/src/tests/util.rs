@@ -74,6 +74,7 @@ impl Pair {
 	}
 
 	pub(super) fn new(endpoint_config: endpoint::Config, server_config: server::Config) -> Self {
+		client_provider();
 		let server = Endpoint::new(
 			endpoint::Config {
 				server: Some(server_config),
@@ -747,6 +748,7 @@ pub(super) fn is_confirmed(conn: &mut Connection) -> bool {
 /// deterministic, so a failure replays with `RUST_LOG=trace` to read it. The per-step side spans
 /// are debug for the same reason: they only label the stack's own events.
 pub(super) fn subscribe() -> tracing::subscriber::DefaultGuard {
+	client_provider();
 	let filter = tracing_subscriber::EnvFilter::builder()
 		.with_default_directive(tracing::Level::INFO.into())
 		.from_env()
@@ -791,6 +793,16 @@ pub(super) fn server_config() -> server::Config {
 	config
 }
 
+/// A server config on the clients' provider, for an endpoint that also dials with [`client_config`].
+pub(super) fn dialing_server_config() -> server::Config {
+	let key = PrivateKeyDer::Pkcs8(CERTIFIED_KEY.signing_key.serialize_der().into());
+	let crypto = QuicServerConfig::inner(vec![CERTIFIED_KEY.cert.der().clone()], key).unwrap();
+	assert!(Arc::ptr_eq(crypto.crypto_provider(), &client_provider()));
+	let mut config = server::Config::new(Arc::new(crypto));
+	config.transport = transport::Config::default();
+	config
+}
+
 pub(super) fn server_config_with_cert(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> server::Config {
 	let mut config = server::Config::new(Arc::new(server_crypto_with_cert(cert, key)));
 	config.transport = transport::Config::default();
@@ -818,6 +830,7 @@ fn server_crypto_inner(
 	identity: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
 	alpn: Option<Vec<Vec<u8>>>,
 ) -> rustls::ServerConfig {
+	client_provider();
 	let (cert, key) = identity.unwrap_or_else(|| {
 		(
 			CERTIFIED_KEY.cert.der().clone(),
@@ -825,12 +838,34 @@ fn server_crypto_inner(
 		)
 	});
 
-	let mut config = QuicServerConfig::inner(vec![cert], key).unwrap();
+	// Servers keep rind's full provider, so they negotiate its hybrid key share with a client that
+	// offers it.
+	let mut config = rustls::ServerConfig::builder_with_provider(moq_crypto::provider::rind())
+		.with_protocol_versions(&[&rustls::version::TLS13])
+		.unwrap()
+		.with_no_client_auth()
+		.with_single_cert(vec![cert], key)
+		.unwrap();
 	if let Some(alpn) = alpn {
 		config.alpn_protocols = alpn;
 	}
 
 	config
+}
+
+/// The provider test clients run on, installed as the process default so that client endpoints
+/// share its handle, as a dial must run on its endpoint's provider.
+///
+/// Packet-layout tests depend on a ClientHello that fits in one Initial, so it offers only X25519.
+/// Test servers stay on rind's full provider, and integration tests exercise its hybrid key share.
+pub(super) fn client_provider() -> Arc<rustls::crypto::CryptoProvider> {
+	static INSTALL: std::sync::Once = std::sync::Once::new();
+	INSTALL.call_once(|| {
+		let mut provider = rind_rustls::default_provider();
+		provider.kx_groups = vec![rind_rustls::kx_group::X25519];
+		let _ = provider.install_default();
+	});
+	moq_crypto::provider::provider()
 }
 
 pub(super) fn client_config() -> client::Config {
@@ -881,11 +916,7 @@ fn client_crypto_inner(
 		roots.add(cert).unwrap();
 	}
 
-	// Packet-layout tests depend on a ClientHello that fits in one Initial.
-	// Integration tests exercise rind's default hybrid key share.
-	let mut provider = rind_rustls::default_provider();
-	provider.kx_groups = vec![rind_rustls::kx_group::X25519];
-	let mut inner = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+	let mut inner = rustls::ClientConfig::builder_with_provider(client_provider())
 		.with_protocol_versions(&[&rustls::version::TLS13])
 		.unwrap()
 		.with_root_certificates(roots)

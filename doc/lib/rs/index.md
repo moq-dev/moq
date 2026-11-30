@@ -14,10 +14,25 @@ then add [hang](/lib/rs/hang) for media. To run a tool without embedding it,
 see [Applications](/bin/). [Examples](/setup/examples) links runnable consumers;
 [Repository map](/setup/repository) locates internal crates and their tests.
 
-Transport cryptography comes from [rind](https://github.com/kixel-ai/rind).
+Transport cryptography defaults to [rind](https://github.com/kixel-ai/rind).
 It supports every x86\_64 CPU, aarch64 with NEON (including Raspberry Pi 4,
 CM4, and Zero 2 W without crypto extensions), and armv7. Setup reports a
 missing required CPU feature before starting transport cryptography.
+
+### Another crypto provider
+
+<!-- TODO(maintainer): write this section. Notes on what to cover:
+- Install any rustls `CryptoProvider` (ring, aws-lc-rs in FIPS mode, OpenSSL, SymCrypt) with
+  `CryptoProvider::install_default` before building a moq-tokio, moq-uring, kuic, or qmux config.
+- MoQ installs rind as the default the first time it reads one, so a later install fails.
+- QUIC needs TLS13_AES_128_GCM_SHA256 with QUIC support, and QUIC servers also need
+  TLS13_AES_256_GCM_SHA384. Without them a client still dials tls:// and wss://.
+- Fingerprints and mDNS secrets need a TLS 1.3 SHA-256 suite.
+- What still runs on rind: the QUIC Retry tag (RFC 9001's public key), constant-time compares,
+  self-signed certificate generation, the DIT guard.
+- moq-net, hang, and moq-mux use no crypto at all; moq-auth and the binaries stay on rind.
+- A dial must use its endpoint's provider handle (`Endpoint::provider()`).
+-->
 
 ## Crates
 
