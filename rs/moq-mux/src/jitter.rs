@@ -309,6 +309,9 @@ impl<K: Ord + Clone, T> Buffer<K, T> {
 		if let Some(acquire) = &mut engine.acquire {
 			acquire.generation += offset;
 		}
+		if let Some(resynced) = &mut engine.resynced {
+			*resynced += offset;
+		}
 		// Every deadline moved later by the shift, so every frame had that much more to spare.
 		let later = shift.as_secs_f64();
 		engine.margin = engine.margin.map(|margin| margin + later);
@@ -509,7 +512,9 @@ pub(crate) enum Push {
 /// that lags its track's last one by more than [`STEP`] of the delay is held while the
 /// buffer tells a paused source from a stalled path: a backlog that catches up, a lag that
 /// does not hold, or a track that kept arriving keeps the clock, and what is late drops; a
-/// lag every track keeps opens a new generation anchored on it. A source that falls the
+/// lag every track keeps opens a new generation anchored on it. A restart or step meanwhile
+/// settles it on what it holds first, so no frame of the old timeline anchors the generation
+/// the move opens, and a frame late while that one is acquired drops. A source that falls the
 /// delay behind again before that clock has steered once fails [`Buffer::push`] with
 /// [`Error::Lag`]. A source that restarts its timeline (a declared
 /// marker) has moved it, so once frames have gone out the restart opens a new generation,
@@ -638,6 +643,9 @@ const FIT: f64 = 1e-9;
 /// it that the fit reads as drift costs less than the half of the delay that fails
 /// [`Buffer::push`].
 const STEP: f64 = 0.25;
+/// How far off the pace of their decode times a track's frames may arrive behind a pause, as a
+/// share of it: a source flowing again sends at its media's pace, give or take its jitter.
+const PACE: f64 = 0.05;
 
 /// The decode timeline's mapping onto ours: where a frame decoding at `base` is due, less the
 /// delay, and how much longer than the decode timeline ours runs.
@@ -702,22 +710,25 @@ impl<K: Ord, T> Acquire<K, T> {
 	}
 
 	/// Whether its frames lag as a source flowing again behind a pause does: they kept coming
-	/// for `step` after it began, each track's last as far behind its decode time as its first,
-	/// within `step`. A path narrower than the media lags each frame more than the last, and a
-	/// frame that stalled alone has none behind it.
+	/// for `step` after it began, and each track's last is as far behind its decode time as its
+	/// first, within `step` and [`PACE`] of the decode time between them. A backlog a stall
+	/// released arrives faster than the media, a path narrower than it slower, and a frame that
+	/// stalled alone has none behind it.
 	fn paused(&self, step: Duration) -> bool {
 		let step = step.as_nanos() as i128;
 		let behind = |frame: &Arrival<T>| since(self.since, frame.arrived) - frame.decode.as_nanos();
 		let flowing = (self.frames.iter()).any(|(_, frame)| since(self.since, frame.read) >= step);
 		flowing
 			&& self.tracks.keys().all(|key| {
-				let mut lags = (self.frames.iter())
+				let mut frames = (self.frames.iter())
 					.filter(|(held, _)| held == key)
-					.map(|(_, frame)| behind(frame));
-				let first = lags.next();
-				first
-					.zip(lags.last().or(first))
-					.is_none_or(|(first, last)| (last - first).abs() <= step)
+					.map(|(_, frame)| frame);
+				let first = frames.next();
+				first.zip(frames.last().or(first)).is_none_or(|(first, last)| {
+					let moved = (behind(last) - behind(first)).abs();
+					let span = (last.decode.as_nanos() - first.decode.as_nanos()).abs();
+					moved <= step && moved as f64 <= span as f64 * PACE
+				})
 			})
 	}
 
@@ -967,15 +978,26 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		let held = self.acquire.as_ref().and_then(|acquire| acquire.tracks.get(&key));
 		// A restart behind what the track already holds cannot decode in order on the clock the
 		// acquisition would anchor, so the acquisition ends at it and the frame opens the next.
-		if held.is_some_and(|held| held.restart != arrival.restart && arrival.decode < held.decode) {
+		// So does any restart in an acquisition a late frame opened: it holds the old timeline.
+		if held
+			.is_some_and(|held| held.restart != arrival.restart && (arrival.decode < held.decode || self.provisional()))
+		{
 			self.acquired();
 		}
 		let held = self
 			.acquire
 			.as_ref()
 			.is_some_and(|acquire| acquire.tracks.contains_key(&key));
-		let jumps = !held && self.jumps(&key, &arrival);
-		let late = !held && !jumps && self.late(&key, &arrival);
+		let mut jumps = !held && self.jumps(&key, &arrival);
+		// A step ends an acquisition a late frame opened on what it holds, so no frame of the
+		// old timeline anchors the generation the step opens.
+		if jumps && self.provisional() {
+			self.acquired();
+			jumps = self.jumps(&key, &arrival);
+		}
+		// While a move is acquired, a late frame is the old timeline's, and drops there.
+		let moving = self.acquire.as_ref().is_some_and(|acquire| acquire.moved);
+		let late = !held && !jumps && !moving && self.late(&key, &arrival);
 		if late && self.resynced.is_some() && self.resynced == self.clock.map(|clock| clock.generation) {
 			return Err(Error::Lag);
 		}
@@ -1072,6 +1094,12 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 		let forward = held && ahead > self.delay.as_nanos() as i128 + drift;
 		let back = elapsed < 0 && deadline.is_none_or(|deadline| deadline < arrival.arrived);
 		restarted || (unmarked && (forward || back))
+	}
+
+	/// Whether the acquisition under way was opened by a late frame on the clock: no move
+	/// opened it, and a clock was already running.
+	fn provisional(&self) -> bool {
+		self.clock.is_some() && self.acquire.as_ref().is_some_and(|acquire| !acquire.moved)
 	}
 
 	/// Whether a frame of a track on the clock's generation, crossing no restart, misses its
@@ -3584,6 +3612,12 @@ mod tests {
 	/// changes every steering step and reaching us `lag(sent)` seconds later. Output is polled
 	/// whenever a frame falls due or an acquisition ends, as the caller's timer would.
 	async fn lagged(ppm: f64, secs: f64, lag: impl Fn(f64) -> f64) -> Lagged {
+		stepped(ppm, secs, lag, |_, _| 0.0).await
+	}
+
+	/// [`lagged`], with each track's frames decoding `step(track, sent)` seconds past their slot,
+	/// as a source that steps its timeline with no marker.
+	async fn stepped(ppm: f64, secs: f64, lag: impl Fn(f64) -> f64, step: impl Fn(u16, f64) -> f64) -> Lagged {
 		let start = kio::clock::now();
 		let clock = kio::clock::Deadlines::new(start);
 		let _entered = clock.enter();
@@ -3611,7 +3645,7 @@ mod tests {
 				let frame = Arrival {
 					arrived,
 					read: arrived,
-					decode: Decode::from_nanos((decode * 1e9).round() as i128),
+					decode: Decode::from_nanos(((decode + step(track, sent)) * 1e9).round() as i128),
 					restart: 0,
 					sync: true,
 					leading: false,
@@ -3698,6 +3732,83 @@ mod tests {
 		})
 		.await;
 		assert!(matches!(run.err, Some(Error::Lag)), "{:?}", run.err);
+	}
+
+	/// A source that resumes past the delay with one track stepped forward and the other still
+	/// on the old timeline for 3 s opens one generation on the new timeline: the late frames of
+	/// the old one anchor nothing, so the output goes on a delay behind the frames after the
+	/// pause, and only the old timeline's frames from the pause until the step drop.
+	#[tokio::test(start_paused = true)]
+	async fn a_step_across_a_pause_anchors_on_the_new_timeline() {
+		let run = stepped(
+			0.0,
+			60.0,
+			|sent| if sent >= 20.0 { 2.5 } else { 0.0 },
+			|track, sent| match (track, sent) {
+				(2, _) if sent >= 20.0 => 100.0,
+				_ if sent >= 23.0 => 100.0,
+				_ => 0.0,
+			},
+		)
+		.await;
+		assert!(run.err.is_none(), "{:?}", run.err);
+		assert!(run.dropped <= 30, "{} dropped", run.dropped);
+		assert!(run.out.is_sorted(), "a generation went out after the next");
+		assert_eq!(run.out.last(), Some(&1));
+		let held = 2 * ((LAGGED.as_secs_f64() * 10.0).ceil() as usize + 1);
+		assert!(
+			run.out.len() + held + run.dropped as usize >= run.pushed,
+			"{} of {} went out",
+			run.out.len(),
+			run.pushed
+		);
+	}
+
+	/// A replacement publisher whose clock re-acquired on a lag, once committed, still fails a
+	/// lag the re-acquisition did not fix, though the commit renumbers its generations.
+	#[tokio::test(start_paused = true)]
+	async fn a_committed_resync_fails_a_second_lag() {
+		let start = kio::clock::now();
+		let clock = kio::clock::Deadlines::new(start);
+		let _entered = clock.enter();
+		let waiter = kio::Waiter::noop();
+		let mut buffer = Buffer::new(LAGGED);
+		buffer.push(0u16, arrival(start, 0, "A")).unwrap();
+		clock.advance(start.saturating_add(LAGGED));
+		assert_eq!(due(&mut buffer), ["A"]);
+		buffer.start([1], [1]);
+		let base = clock.now();
+		let mut committed = false;
+		for k in 0..100u64 {
+			let sent = k as f64 / 10.0;
+			let lag = match sent {
+				_ if sent < 3.0 => 0.0,
+				_ if sent < 6.0 => 2.5,
+				_ => 5.0,
+			};
+			let arrived = base.saturating_add(Duration::from_secs_f64(sent + lag));
+			clock.advance(arrived.max(clock.now()));
+			match committed {
+				true => drain(&mut buffer, &waiter),
+				false => {
+					while let Poll::Ready(ready) = buffer.poll_pending(&waiter) {
+						buffer.hold_pending(ready);
+					}
+				}
+			}
+			// The clock re-acquired a delay after the first lagged frame.
+			if !committed && sent >= 5.0 {
+				let first = buffer.take_pending().pop().expect("the replacement's first frame");
+				buffer.commit(first).unwrap();
+				committed = true;
+			}
+			if let Err(err) = buffer.push(1, arrival(arrived, k * 100, "B")) {
+				assert!(committed && sent >= 6.0, "{sent} s: {err:?}");
+				assert!(matches!(err, Error::Lag), "{err:?}");
+				return;
+			}
+		}
+		panic!("the second lag did not fail");
 	}
 
 	/// A source within what the clock may follow never fails, though its first frames reached
