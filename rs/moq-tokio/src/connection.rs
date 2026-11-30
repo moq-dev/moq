@@ -984,8 +984,9 @@ impl Connecting {
 	}
 
 	/// Stop the loop for every clone, closing an established session as
-	/// [`Connection::close`] does. A dial still running just stops; one that establishes in
-	/// the meantime is drained rather than cut off, since both are decided under one lock.
+	/// [`Connection::close`] does. A dial still running just stops: a session published before
+	/// the close is drained, and one that establishes after it is aborted, never published,
+	/// since both are decided under one lock.
 	pub async fn close(&self) -> crate::Result<()> {
 		self.connection.clone().close().await
 	}

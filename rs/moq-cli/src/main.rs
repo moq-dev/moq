@@ -456,10 +456,11 @@ impl Directions {
 /// hops it crossed, and our own Hop ID is one of them, so a broadcast we
 /// publish is never announced back to us.
 ///
-/// Every attachment is up once this returns, so the caller reports readiness then.
+/// Every attachment is set up once this returns, so the caller reports readiness then;
+/// a `--connect` dial may still be running.
 ///
-/// Returns the dialed [`Connection`](moq_tokio::Connection), if any, for a graceful
-/// close, and an allocator over the uplink's bandwidth estimate, for the sources that
+/// Returns the dial's [`Connecting`](moq_tokio::Connecting), if any, which may still be
+/// dialing, for a graceful close, and an allocator over the uplink's bandwidth estimate, for the sources that
 /// share it. Capture encoders follow their slice; passthrough imports reserve
 /// their peak-hold bitrate so the encoder sees what is left. Only an outbound
 /// client has an estimate: a `--listen` publisher's sessions are inbound and

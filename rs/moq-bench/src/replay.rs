@@ -193,7 +193,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
 
 	let result = match &reconnect {
 		None => Ok(()),
-		Some(Err(err)) => Err(anyhow::anyhow!("failed to connect: {err}")),
+		Some(Err(err)) => Err(anyhow::Error::from(err.clone()).context("failed to connect")),
 		Some(Ok(reconnect)) => loop {
 			tokio::select! {
 				// We hold the handle, so the loop only stops by giving up.
