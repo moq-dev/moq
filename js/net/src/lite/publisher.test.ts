@@ -656,8 +656,8 @@ test("lite draft-06: a timed track's fetched frames carry their own timestamp", 
 });
 
 // Replays `rs/moq-net/fixtures/stamps.json`, which moq-net replays too: lite-05/06 stamp a
-// scale-less frame with its group's start, never a clock, so a frame carries the same timestamp
-// on every hop and fetch, and its Group Stream matches byte for byte in both languages.
+// scale-less frame at 0, never a clock or its key, and its Group Stream matches byte for byte in
+// both languages.
 const STAMPS = (await Bun.file(new URL("../../../../rs/moq-net/fixtures/stamps.json", import.meta.url)).json()) as {
 	name: string;
 	version: string;

@@ -4822,12 +4822,15 @@ impl Stamp {
 		}
 	}
 
-	/// A frame or datagram's `timestamp` as its raw wire value. A scale-less track's is its
-	/// group's key, or its datagram's sequence, which goes out verbatim: nothing is stamped
-	/// with a clock.
+	/// A frame or datagram's `timestamp` as its raw wire value. A scale-less track's carries no
+	/// time: on lite-05/06, which declare it milliseconds, it goes out as 0, since a wide key
+	/// would overflow a zigzag delta and receivers drop it; a lite-07 datagram's goes out bare.
 	fn wire(self, timestamp: crate::Timestamp) -> Result<u64, Error> {
 		if timestamp.scale().is_none() {
-			return Ok(timestamp.value());
+			return Ok(match self.timescale {
+				Some(_) => 0,
+				None => timestamp.value(),
+			});
 		}
 		// A timed timestamp on a track declared scale-less: the model never writes one.
 		let timescale = self.timescale.ok_or(Error::TimestampMismatch)?;
@@ -8983,19 +8986,21 @@ mod serve_group_test {
 		}
 	}
 
-	/// A scale-less track's frames carry their group's key, never a clock, as milliseconds on
-	/// lite-05/06, which cannot encode a scale-less track, and nothing on lite-07, where each
-	/// frame takes its group's start. A timed track carries its own timestamps on every version
-	/// from lite-05, and nothing before lite-05 carries one.
+	/// A scale-less track's frames carry no time: 0 as milliseconds on lite-05/06, which cannot
+	/// encode a scale-less track, whatever their key (one at 2^61 would overflow a zigzag delta),
+	/// and nothing on lite-07, where each frame takes its group's start. A timed track carries
+	/// its own timestamps on every version from lite-05, and nothing before lite-05 carries one.
 	#[test]
-	fn a_scale_less_track_goes_out_with_its_keys() {
+	fn a_scale_less_track_goes_out_untimed() {
 		let stamped = Timestamp::from_millis(36_000_000).unwrap();
 		for version in [Version::Lite06, Version::Lite07] {
 			let stamp = Stamp::new(version, Some(crate::Timescale::MILLI)).unwrap();
 			assert_eq!(stamp.wire(stamped).unwrap(), stamped.value(), "{version}");
 		}
 		let stamp = Stamp::new(Version::Lite06, None).unwrap();
-		assert_eq!(stamp.wire(Timestamp::unscaled(7)).unwrap(), 7);
+		assert_eq!(stamp.wire(Timestamp::unscaled(1 << 61)).unwrap(), 0);
+		let mut clock = lite::Clock::new(Version::Lite06, 1 << 61, 0);
+		assert_eq!(clock.encode_delta(0).unwrap(), Some(0));
 		assert_eq!(stamp.timescale, Some(crate::Timescale::MILLI));
 		assert!(Stamp::new(Version::Lite07, None).is_none());
 		assert!(Stamp::new(Version::Lite04, Some(crate::Timescale::MILLI)).is_none());
@@ -9458,9 +9463,8 @@ mod serve_group_test {
 		hex: String,
 	}
 
-	/// Lite-05/06 stamp a scale-less frame with its group's start, so a frame carries the same
-	/// timestamp on every hop and fetch, never a clock: the Group Stream matches the shared
-	/// fixture byte for byte.
+	/// Lite-05/06 stamp a scale-less frame at 0, never a clock or its key: the Group Stream
+	/// matches the shared fixture byte for byte.
 	#[kio::test]
 	async fn a_scale_less_group_stream_matches_the_shared_fixture() {
 		let cases: Vec<StampCase> =

@@ -1,7 +1,7 @@
 // A received lite-07 copy asks its publisher for the groups its readers miss, as the Rust lite
 // subscriber's `RangeFills` does: through its subscription's ranges, and on a SUBSCRIBE of its own
-// for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy has no
-// media time to judge a group by, so it keeps to the live feed and its cache.
+// for what that subscription already delivered, as its `Recovery` does. A lite-05/06 copy, whose
+// groups are numbered by wire sequence, asks for what it misses too.
 import { expect, spyOn, test } from "bun:test";
 import { Duration, sleep, timeout } from "@moq/clock";
 import { Manual } from "@moq/clock/test";
@@ -265,7 +265,7 @@ test("copy fill: lite-06 asks nothing below a start resolved from the budget, an
 });
 
 // A lite-05/06 copy numbers its groups by their wire sequence, so a range naming a key reads from
-// the copy's cache or the live feed like any other, and asks nothing upstream for it.
+// the copy's cache or the live feed like any other, and asks nothing upstream for what it holds.
 test.each([Lite.ALPN_05, Lite.ALPN_06])(
 	"copy fill: %s serves a keyed range from the feed and its cache",
 	async (alpn) => {
@@ -300,7 +300,7 @@ test.each([Lite.ALPN_05, Lite.ALPN_06])(
 	},
 );
 
-test.each([Lite.ALPN_07_WIP])(
+test.each([Lite.ALPN_05, Lite.ALPN_06, Lite.ALPN_07_WIP])(
 	"copy fill: %s fills what the copy evicted from the publisher's archive",
 	async (alpn) => {
 		const clock = new Manual();

@@ -518,7 +518,7 @@ pub(super) fn info(info: &Info) -> Result<track::Info> {
 }
 
 /// Whether a stored frame's timestamp is below the newest before it in its group. An archive
-/// recorded before groups refused that, or from an unchecked lite-05/06 copy, may hold one;
+/// recorded before groups refused that, or from an older lite-05/06 copy, may hold one;
 /// its group is refused rather than replayed with times the transport cannot carry.
 fn decreases(timestamp: Timestamp, latest: Option<Timestamp>) -> bool {
 	latest.is_some_and(|latest| timestamp < latest)

@@ -196,7 +196,7 @@ interface Stamp {
  * How `version` stamps a track with `info`, or undefined when its frames carry no timestamps:
  * before lite-05, and on a scale-less lite-07 track, whose frame's time is its group's start (its
  * datagrams go out bare). Lite-05/06 declare milliseconds for a scale-less track, whose frames
- * carry their group's start.
+ * carry 0.
  */
 function stamping(version: Version, info: { timescale?: Timescale | null }): Stamp | undefined {
 	const wire = wireTimescale(version, info.timescale);
@@ -205,14 +205,14 @@ function stamping(version: Version, info: { timescale?: Timescale | null }): Sta
 }
 
 /**
- * A frame or datagram's `timestamp` as its raw wire value. A scale-less track's is its group's
- * start, or its datagram's sequence, which goes out verbatim on every version: nothing is stamped
- * with a clock, so a frame carries the same timestamp through every hop and fetch. Mirrors the
- * Rust `Stamp::wire`.
+ * A frame or datagram's `timestamp` as its raw wire value. A scale-less track's carries no time: on
+ * lite-05/06, which declare it milliseconds, it goes out as 0, since a wide key would overflow a
+ * zigzag delta and receivers drop it; a lite-07 datagram's goes out bare. Mirrors the Rust
+ * `Stamp::wire`.
  */
 function wireTime(timestamp: Timestamp, stamp: Stamp): bigint {
 	const key = timestamp.key;
-	if (key !== undefined) return key;
+	if (key !== undefined) return stamp.timescale === undefined ? key : 0n;
 	// A timed timestamp on a track declared scale-less: the model never writes one.
 	if (stamp.timescale === undefined) throw new TimestampMismatch();
 	return BigInt(floorAt(timestamp, stamp.timescale));

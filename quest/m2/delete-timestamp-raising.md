@@ -27,6 +27,11 @@ Delete, in `rs/moq-net`:
   tied timestamps, which draft-lcurley-moq-timestamp still allows.
 - The tests that pin the raising, and every doc comment naming a lite-05/06 decrease.
 
+And their mirrors: `js/net`'s `rideAbove` and the `floor` its lite publisher tracks
+(`src/lite/publisher.ts`), and the relay-raises sentences in `drafts/draft-lcurley-moq-lite.md`
+(a Group's timestamps never decrease) and `drafts/draft-lcurley-moq-timestamp.md`, keeping the rule
+that a publisher never writes a decrease.
+
 For timestamp-ids-legacy-edges: its second case (a lite-05/06 group whose timestamps decrease) is
 moot, so drop it. Its first case (a draft-23 subscription bounded before a missing object, served
 from a draft-22 copy without a gap mark) is untouched by #9954: keep it unless the draft-18..22

@@ -7345,11 +7345,12 @@ mod tests {
 		assert_eq!(msg.priority, RECOVERY_PRIORITY);
 	}
 
-	/// TEMPORARY MIGRATION, delete with `fills::Recovery::walk`: a relay of the previous release
-	/// starts a lite-06 recovery at its floor, sends the next group it holds, and never accounts
-	/// for the keys between. Once the grace passes, the fill owing them goes to FETCH instead.
+	/// TEMPORARY MIGRATION, delete with `fills::Stall`: a relay of the previous release starts a
+	/// lite-06 recovery at its floor, sends the next group it holds, and never accounts for the
+	/// keys between. Once the grace passes, the recovery ends and refuses them for now, asking
+	/// nothing a key at a time, which a sparse span would make a FETCH per key.
 	#[kio::test]
-	async fn a_stalled_recovery_walks_its_keys() {
+	async fn a_stalled_recovery_refuses_what_it_owes() {
 		let responses = encode_responses(
 			Version::Lite06,
 			[lite::SubscribeResponse::Start(lite::SubscribeStart {
@@ -7376,15 +7377,12 @@ mod tests {
 			Reading::open(&entry.tail, Some(4), serve.subscriber.runtime.now());
 		}
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
-		assert!(fills.take_walks().is_empty(), "the grace has not passed");
-		assert!(fills.recovering());
+		assert!(fills.recovering(), "the grace has not passed");
 
 		kio::clock::sleep(crate::tail::GRACE * 2).await;
 		fills.poll(&serve, &copy, None, true, &waiter).unwrap();
-		let walks = fills.take_walks();
-		assert_eq!(walks.len(), 1, "the fill owing 2..4 goes to FETCH");
-		assert_eq!(walks[0].wanted(), Some(2));
 		assert!(!fills.recovering(), "the stalled recovery ended");
+		assert!(fills.is_empty(), "the fill owing 2..4 was answered, not handed to FETCH");
 	}
 
 	/// A lite-06 publisher that finished the track FINs a recovery before the group streams
@@ -14593,10 +14591,9 @@ impl FinishedServe {
 			if let Err(err) = self.probe(serve, read, waiter) {
 				lite::error::control(&mut serve.subscriber.session.clone(), err);
 			}
-			let Some(serving) = &self.serving else {
+			if self.serving.is_none() {
 				return Poll::Ready(());
-			};
-			ServeLoop::walk_fills(serve, &mut self.range_fills, &mut self.fetches, serving);
+			}
 			// The groups it already holds stay readable, its clean end too once settled.
 			if let Poll::Ready(err) = self.closed.poll_closed(waiter) {
 				if let Some(serving) = self.serving.take() {
@@ -15086,12 +15083,6 @@ impl TrackServeRun {
 									closed: serve_loop.closed,
 								};
 								// Each fill the lite-07 subscription carried goes on its own now.
-								ServeLoop::walk_fills(
-									&self.serve,
-									&mut range_fills,
-									&mut finished.fetches,
-									finished.serving.as_ref().expect("just set"),
-								);
 								for fill in range_fills.take_held() {
 									finished.take_fill(&self.serve, fill);
 								}
@@ -15641,19 +15632,6 @@ impl ServeLoop {
 		}
 	}
 
-	/// TEMPORARY MIGRATION, delete at the next version cut with `fills::Recovery::walk`: FETCH
-	/// what a recovery stalled on behind a relay of the previous release, a key at a time.
-	fn walk_fills(
-		serve: &TrackServe,
-		range_fills: &mut RangeFills,
-		fetches: &mut kio::Tasks<FillServeRun>,
-		serving: &track::Producer,
-	) {
-		for fill in range_fills.take_walks() {
-			let info = FetchInfo::Known(serving.info().clone());
-			fetches.push(FillServeRun::new(serve.clone(), fill, info));
-		}
-	}
 
 	fn new(serve: &TrackServe, request: track::Request, info: track::Info) -> Self {
 		// Register the fetch handler before accepting: `accept` releases the request's own
@@ -16169,7 +16147,6 @@ impl ServeLoop {
 						Ok(changed) => est.fills_changed |= changed,
 						Err(err) => return Poll::Ready(ServeEnd::GiveBack(err)),
 					}
-					Self::walk_fills(serve, &mut self.range_fills, &mut self.fetches, &self.serving);
 					// TRACK requesters own a Resolving handle through metadata acceptance
 					// until they attach a reader or cancel. That ownership is demand too,
 					// so no observed-arrival history is needed to bridge the handoff.
@@ -16277,7 +16254,6 @@ impl ServeLoop {
 					{
 						return Poll::Ready(ServeEnd::GiveBack(err));
 					}
-					Self::walk_fills(serve, &mut self.range_fills, &mut self.fetches, &self.serving);
 					if let (Sub::Active(active), Some(owed)) = (&self.sub, &owed)
 						&& active.tail.read().lost(owed)
 					{
@@ -16427,7 +16403,6 @@ impl ServeLoop {
 					let polled = self
 						.range_fills
 						.poll(serve, &self.serving, accounted.as_ref(), read, waiter);
-					Self::walk_fills(serve, &mut self.range_fills, &mut self.fetches, &self.serving);
 					match polled {
 						Ok(true) => {
 							let pref = self.serving.subscription();
