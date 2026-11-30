@@ -687,7 +687,7 @@ mod tests {
 		let (server_io, client_io) = tokio::io::duplex(1 << 16);
 		let frozen = Arc::new(AtomicBool::new(false));
 
-		let admission = moq_sock::admission::Admission::default();
+		let admission = moq_tokio::server::Admission::default();
 		let mut options = moq_tokio::websocket::Options::new(
 			"ws://localhost/".parse().unwrap(),
 			moq_net::Server::new()
@@ -734,7 +734,7 @@ mod tests {
 		let (server_io, client_io) = tokio::io::duplex(1 << 16);
 		let timeout = Duration::from_secs(10);
 
-		let admission = moq_sock::admission::Admission::default();
+		let admission = moq_tokio::server::Admission::default();
 		let mut options = moq_tokio::websocket::Options::new(
 			"ws://localhost/".parse().unwrap(),
 			moq_net::Server::new()
