@@ -54,10 +54,20 @@ Remaining:
   deploys, a mint drops kodecs and stalls its queue again. It also lists
   `queue-pr.yml` in `PULL_REQUEST_WORKFLOWS`, clearing kodecs's one
   `repo-settings --org moq-dev check` drift.
-- Hardware tests (VA-API, NVENC, V4L2) in kodecs's merge queue: no moq-dev
-  GPU runner exists yet. [GPU CI](/quest/m3/gpu-ci.md) plans the NVIDIA one
-  for moq-dev/moq; the only GPU runner today is kixel-ai/kixel.ai's
-  nightly runner. See Waiting.
+
+This quest stays open on that deploy rather than finishing with this PR: the
+queue only stays up once dotfiles' resync keeps kodecs in group 14, and the
+crate moves that require this quest would otherwise land into a queue the
+next mint stalls. If the check below passes before this PR lands, the
+round that lands it deletes this quest instead.
+
+Decided 2026-11-30 (maintainer, /quest-run,
+https://github.com/moq-dev/moq/pull/10004#issuecomment-7270073808): ✅ kaapi,
+nvenk, and k4l move into kodecs in m2 with their hardware tests (VA-API,
+NVENC, V4L2) marked `#[ignore = "requires ..."]`, since no moq-dev GPU runner
+exists yet; [GPU CI](/quest/m3/gpu-ci.md) registers its runner for kodecs
+later and un-ignores them (rejected: pull GPU CI into m2; hold the three
+hardware moves past the 0.22 cut).
 
 crates.io first-publishes each new name by token; trusted publishing can only
 be configured once the crate exists, as
@@ -68,10 +78,6 @@ publish.
 ## Waiting
 
 - kixel-ai/dotfiles: https://github.com/kixel-ai/dotfiles/pull/451 lands and the nixos host deploys it, so a `public` slot's mint keeps moq-dev/kodecs in runner group 14; check `gh api orgs/moq-dev/actions/runner-groups/14/repositories` lists moq-dev/kodecs after the deploy
-- Maintainer: No moq-dev GPU runner exists ([GPU CI](/quest/m3/gpu-ci.md), m3, plans the first), so kodecs's queue cannot run kaapi's, nvenk's, or k4l's hardware tests when they move in m2. How should the moves handle them?
-  - Move with the hardware tests `#[ignore = "requires ..."]`, gated later by GPU CI (Recommended) - keeps the 0.22 moves on schedule; GPU CI's runner then registers for kodecs too, and its Plan lists kodecs's tests; this quest drops the hardware bullet
-  - Pull GPU CI into m2 ahead of the hardware moves - the tests gate from the first move, but the NVIDIA runner container, plus VA-API and vivid hosts, block the 0.22 cut
-  - Keep the hardware moves until GPU CI lands - moves kaapi, nvenk, and k4l past the 0.22 cut, reversing the decision that the cut publishes final names
 
 ## Related
 

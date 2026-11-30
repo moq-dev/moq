@@ -15,12 +15,17 @@ Agent decisions (2026-11-29, /quest-plan):
   carrying its cros-codecs parsers.
 - Move with history (`git filter-repo --path rs/moq-vaapi`), keep
   `bindgen.sh` and the checked-in bindings, and restart at `0.1.0`.
-- The crate-level VA-API hardware tests move with it and run on kodecs's GPU
-  hosts ([kodecs repository](/quest/m2/kodecs/repo.md)). So does the
+- The crate-level VA-API hardware tests move with it. So does the
   2026-11-08 follow-up in [VA-API renderer tests](/quest/m4/vaapi-render-tests.md)
   that marks `rs/moq-vaapi`'s early-returning tests `#[ignore]`: carry it into
   kodecs's quest tree and remove it from `vaapi-render-tests.md`, leaving that quest to moq-video's
   renderer and backend tests and moq-transcode's.
+- Decided 2026-11-30 (maintainer, /quest-run,
+  https://github.com/moq-dev/moq/pull/10004#issuecomment-7270073808): ✅ move
+  in m2 with the crate-level VA-API hardware tests marked `#[ignore = "requires ..."]`, since no
+  moq-dev GPU runner exists yet; [GPU CI](/quest/m3/gpu-ci.md) registers its
+  runner for kodecs later and un-ignores them (rejected: pull GPU CI into m2;
+  hold the hardware moves past the 0.22 cut).
 - [shrink-bindgen](/quest/m4/shrink-bindgen.md) and the
   [vendor sync's vaapi child](/quest/m3/vendor-sync/vaapi.md) move to
   kodecs's quest tree; delete them here, carrying their Plans over.
