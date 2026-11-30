@@ -424,13 +424,15 @@ impl Client {
 			.clone()
 			.with_publisher(&publish.inner)
 			.with_subscriber(subscribe.inner.clone())
-			.connect(url);
+			.connect(url)
+			.await
+			.map_err(map_closed_error)?;
 
 		Ok(Arc::new(MoqSession::connected(connection, publish, subscribe)))
 	}
 }
 
-/// The terminal error of a connection that had already established a session.
+/// The error of a client connection: its first dial's, or the terminal error once established.
 ///
 /// A session that ended carries
 /// a [`moq_net::Error`], and stringifying that into `Connect` would both lose the
@@ -574,14 +576,26 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn setting_tokens_refuses_an_empty_token() {
-		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
-		let session = client.connect("moqt://localhost:1/".into()).await.unwrap();
-		let tokens = session.tokens().expect("a client session has tokens");
+	#[test]
+	fn setting_tokens_refuses_an_empty_token() {
+		let tokens = MoqTokens {
+			inner: moq_net::auth::Tokens::new(Vec::new()),
+		};
 		tokens.set(vec!["a".into(), "b".into()]).unwrap();
 		assert!(matches!(tokens.set(vec![String::new()]), Err(MoqError::Config { .. })));
-		session.cancel(0);
+	}
+
+	/// The first connect resolves to the dial's error rather than a session that later closes.
+	#[tokio::test]
+	async fn connect_returns_the_first_dial_error() {
+		let client = MoqClient::new(MoqClientConfig::default()).unwrap();
+		// Port 1 needs root to bind, so nothing listens and TCP refuses at once.
+		let err = client
+			.connect("tcp://127.0.0.1:1/".into())
+			.await
+			.err()
+			.expect("nothing listens on port 1");
+		assert!(matches!(err, MoqError::Connect { .. }), "{err:?}");
 	}
 
 	#[test]
@@ -623,23 +637,23 @@ impl MoqClient {
 		}))
 	}
 
-	/// Start a connection without waiting for its first dial to succeed.
+	/// Connect, resolving once the first session is established.
 	///
-	/// Once a session has been established, it automatically reconnects with backoff when
-	/// the transport drops (unless [`MoqClientConfig::once`] is set), and broadcasts
-	/// consumed through it ride out the gap. Until the peer has accepted a session's credential or drained
-	/// a session with a GOAWAY
-	/// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s) it fails fast instead: if none of the peer's addresses yields a session, or the peer closes the
-	/// one it accepted, as a relay refusing a credential does, [`MoqSession::closed`] resolves
-	/// with that error, so an app started before its relay is reachable must start the session
-	/// again.
-	/// Read [`MoqSession::state`] and wait with [`MoqSession::state_changed`] for
-	/// reconnects; [`MoqSession::closed`] waits for the terminal result.
+	/// The first connect fails fast: it returns the error if none of the peer's addresses yields
+	/// a session, or the peer closes the one it accepted before establishing it (accepting its
+	/// credential or draining it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
+	/// staying up 1s), as a relay refusing a credential does. It is never retried, so an app
+	/// started before its relay is reachable calls this again.
+	///
+	/// Once established, the session reconnects with backoff when the transport drops (unless
+	/// [`MoqClientConfig::once`] is set), and broadcasts consumed through it ride out the gap.
+	/// Read [`MoqSession::state`] and wait with [`MoqSession::state_changed`] for reconnects;
+	/// [`MoqSession::closed`] waits for the terminal result.
 	///
 	/// Both origin sides are always accessible via [`MoqSession::publish`] and
 	/// [`MoqSession::consume`], without the caller constructing a [`MoqOriginProducer`].
 	///
-	/// Cancel the returned session to stop its dial; cancelling the client stops future calls.
+	/// Cancelling this call, or the client, stops the dial.
 	pub async fn connect(&self, url: String) -> Result<Arc<MoqSession>, MoqError> {
 		let url = Url::parse(&url)?;
 		self.task.run(|state| async move { state.connect(url).await }).await

@@ -515,7 +515,7 @@ async fn spawn_moq(
 		// anything connects, and every session probes for its reservations.
 		bandwidth = reconnect.allocator();
 		let closed = reconnect.clone();
-		tasks.spawn(async move { Ok(closed.closed().await?) });
+		tasks.spawn(async move { Ok(closed.await?.closed().await?) });
 		connection = Some(reconnect);
 	}
 
@@ -535,7 +535,7 @@ struct Attached {
 	/// The client that dialed `--connect`, to close its endpoint on exit.
 	client: Option<moq_tokio::Client>,
 	/// The relay connection, when `--connect` dialed one.
-	connection: Option<moq_tokio::Connection>,
+	connection: Option<moq_tokio::Connecting>,
 	shutdown: Option<Shutdown>,
 }
 
@@ -638,7 +638,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 						// Before `run` declares a track, so the `stats` and `echo` sections ride the
 						// first catalog.
 						if report {
-							publish = publish.with_report(connection.as_ref().map(moq_tokio::Connection::monitor))?;
+							publish = publish.with_report(connection.as_ref().map(moq_tokio::Connecting::monitor))?;
 						}
 						if let Some(echo) = echo {
 							publish = publish.with_echo(echo)?;
@@ -650,7 +650,7 @@ async fn run_stages(moq: MoqSide, stages: Vec<Command>, net: Net) -> anyhow::Res
 					if export.sink.is_stdout() {
 						claim("stdout", &mut stdout, &name)?;
 					}
-					let monitor = connection.as_ref().map(moq_tokio::Connection::monitor);
+					let monitor = connection.as_ref().map(moq_tokio::Connecting::monitor);
 					spawn_export(&origin, export, name, monitor, &mut tasks, &mut recordings)?;
 				}
 				other => unreachable!("`{}` is not a stage", other.name()),
@@ -693,11 +693,13 @@ async fn stop(
 /// first delivers what it queued, such as the finished tracks at stdin EOF, since
 /// the client's close discards it.
 async fn detach(
-	connection: Option<moq_tokio::Connection>,
+	connection: Option<moq_tokio::Connecting>,
 	client: Option<moq_tokio::Client>,
 	cluster: &moq_relay::cluster::Cluster,
 ) {
-	if let Some(connection) = connection
+	// A first dial still running has nothing to deliver.
+	if let Some(connecting) = connection
+		&& let std::task::Poll::Ready(Ok(connection)) = connecting.poll_established(&kio::Waiter::noop())
 		&& let Err(err) = connection.close().await
 	{
 		tracing::warn!(%err, "closed before delivering everything");
@@ -1282,7 +1284,7 @@ mod tests {
 		struct Listening {
 			tasks: JoinSet<anyhow::Result<()>>,
 			admissions: moq_relay::auth::Admissions,
-			connection: moq_tokio::Connection,
+			connection: moq_tokio::Connecting,
 			consumer: moq_net::origin::Consumer,
 			_shutdown: Shutdown,
 			_broadcast: moq_net::origin::Route,
@@ -1362,12 +1364,12 @@ mod tests {
 			tokio::time::pause();
 			tokio::time::advance(Duration::from_millis(500)).await;
 			assert!(
-				listening.connection.closed().now_or_never().is_none(),
+				listening.connection.clone().into_future().now_or_never().is_none(),
 				"admission ended before its deadline"
 			);
 			tokio::time::advance(Duration::from_secs(1)).await;
 			tokio::time::resume();
-			let error = kio::clock::timeout(TIMEOUT, listening.connection.closed())
+			let error = kio::clock::timeout(TIMEOUT, listening.connection.clone())
 				.await
 				.unwrap()
 				.unwrap_err();
@@ -1390,7 +1392,7 @@ mod tests {
 				// Poll already-woken deadlines before making the decision ready.
 				tokio::task::yield_now().await;
 				assert!(
-					listening.connection.closed().now_or_never().is_none(),
+					listening.connection.clone().into_future().now_or_never().is_none(),
 					"{timeout}: decided before the grant"
 				);
 				admission.grant(moq_auth::lease::Consumer::fixed(moq_auth::Grant::new(
@@ -1398,7 +1400,7 @@ mod tests {
 					moq_auth::Prefixes::all(),
 				)));
 				tokio::time::resume();
-				let connection = kio::clock::timeout(TIMEOUT, listening.connection.clone().established())
+				let connection = kio::clock::timeout(TIMEOUT, listening.connection.clone())
 					.await
 					.unwrap()
 					.unwrap();

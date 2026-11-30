@@ -1997,14 +1997,14 @@ pub(crate) mod tests {
 			let _publisher = client()
 				.with_publisher(origin.consume())
 				.connect(fixture.url.clone())
-				.established()
+				
 				.await
 				.unwrap();
 			let remote = moq_tokio::origin::spawn();
 			let _subscriber = client()
 				.with_subscriber(remote.clone())
 				.connect(fixture.url.clone())
-				.established()
+				
 				.await
 				.unwrap();
 

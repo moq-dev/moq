@@ -20,9 +20,9 @@
 //! after connecting, as a relay rejecting a token on moq-lite 03 or later does. A client
 //! started before its peer is reachable therefore exits, for its supervisor or app to
 //! restart. Once a session has been established, a later failure backs off and retries
-//! under [`Backoff`], so restarts and redeploys still recover. A policy given [`Dials`] asks
-//! the caller at every dial instead, so it retries from the first failure: the caller reads why
-//! on [`Dial::failure`] and ends the policy by failing the dial.
+//! under [`Backoff`], so restarts and redeploys still recover. A policy given [`Dials`] fails fast
+//! the same way; once established, the caller reads why each redial follows a failure on
+//! [`Dial::failure`] and ends the policy by failing the dial.
 //!
 //! A caller whose session landed on a fallback transport says so with
 //! [`Reconnect::fallback`]. The machine then asks for [`Action::Probe`]s of the preferred
@@ -1138,9 +1138,8 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		// Otherwise a walk fails fast until a session was established: a peer that never
 		// accepted one is more likely misconfigured (an unknown host, an untrusted certificate,
 		// no version in common) than restarting, and only the caller can fix that.
-		// After that, every failure retries, whatever its kind. With dials, the next dial's
-		// answer decides instead, so the walk retries.
-		if verdict == Verdict::Unusable || self.config.once || (!self.established && self.dials.is_none()) {
+		// After that, every failure retries, whatever its kind.
+		if verdict == Verdict::Unusable || self.config.once || !self.established {
 			return self.done(Err(err));
 		}
 		self.queue.push_back(Action::Retrying(err.clone()));
@@ -1332,8 +1331,8 @@ impl<A: Target, E: Clone + std::fmt::Display + From<Error> + From<Failure>> Reco
 		// is how a peer refuses a session that is already live, such as a rejected credential
 		// on moq-lite 03 or later, closed before the peer's SETUP or AUTH_OK; redialing would
 		// offer the same credential forever. No error kind is read, and as for a refused dial,
-		// tokens replaced since change nothing. With dials, the next dial's answer decides.
-		if !self.established && self.dials.is_none() {
+		// tokens replaced since change nothing.
+		if !self.established {
 			return self.done(Err(err));
 		}
 

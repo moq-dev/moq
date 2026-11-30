@@ -249,8 +249,9 @@ impl SessionRegistration {
 /// `Session` (or the producers held by the element) tears it down.
 pub(crate) struct Session {
 	join: tokio::task::JoinHandle<()>,
-	/// The reconnect loop, held so [`stop`](Self::stop) can wait for it to end.
-	connection: moq_tokio::Connection,
+	/// The reconnect loop's only handle, which [`stop`](Self::stop) takes to end it. Dropping it
+	/// with the session tears the loop down.
+	connection: Option<moq_tokio::Connecting>,
 	/// The client behind `connection`, closed by [`stop`](Self::stop) so the close reaches the
 	/// relay before the process exits rather than leaving it to time the connection out.
 	client: moq_tokio::Client,
@@ -323,7 +324,7 @@ impl Session {
 		// installing this session, and its bus error would be discarded for belonging to no live one.
 		let gate = Arc::new(tokio::sync::Notify::new());
 		let join = RUNTIME.spawn(forward(
-			reconnect.clone(),
+			Watched::new(&reconnect),
 			origin,
 			status.clone(),
 			completion.clone(),
@@ -334,7 +335,7 @@ impl Session {
 		Ok((
 			Self {
 				join,
-				connection: reconnect,
+				connection: Some(reconnect),
 				client,
 				status,
 				send_bandwidth,
@@ -396,11 +397,14 @@ impl Session {
 	/// Aborting only cancels the loop at its next await point, and a worker may be mid-dial. Without the
 	/// wait, that dial outlives the state change an application waits on before it exits (`gst-launch`
 	/// right after NULL).
-	pub fn stop(self) {
+	pub fn stop(mut self) {
 		self.join.abort();
-		self.connection.abort(moq_net::Error::Cancel);
+		let monitor = self.connection_stats.clone();
+		if let Some(connecting) = self.connection.take() {
+			crate::connection::end(connecting);
+		}
 		crate::block_on(async {
-			let _ = self.connection.closed().await;
+			crate::connection::closed(&monitor).await;
 			// A clone, since `Drop` keeps the fields in place; it closes the shared endpoint.
 			self.client.clone().close().await;
 		});
@@ -425,10 +429,10 @@ impl Drop for Session {
 /// presence change notifies `sessions` and `connection-stats`, and a bitrate change notifies just that
 /// bitrate. The loop stops only on a terminal error (a first session that never became healthy, or a
 /// bounded backoff's give-up), which the `Err` arm posts as a bus error.
-/// [`Session`] aborts this task on stop or drop, and dropping its own `Connection` handle with it quietly
+/// [`Session`] aborts this task on stop or drop, and dropping its own `Connecting` handle with it quietly
 /// tears the loop down.
 async fn forward(
-	reconnect: moq_tokio::Connection,
+	reconnect: Watched,
 	origin: moq_net::origin::Producer,
 	status: Arc<Status>,
 	completion: CompletionHandle,
@@ -446,7 +450,7 @@ async fn wait_for_registration(registered: Arc<tokio::sync::Notify>) {
 }
 
 async fn forward_registered(
-	reconnect: moq_tokio::Connection,
+	reconnect: Watched,
 	origin: moq_net::origin::Producer,
 	status: Arc<Status>,
 	completion: CompletionHandle,
@@ -458,10 +462,12 @@ async fn forward_registered(
 	let _origin = origin;
 
 	// Persistent across reconnects; watched only to fire property notifications.
-	let mut send_bandwidth = reconnect.send_bandwidth();
-	let mut recv_bandwidth = reconnect.recv_bandwidth();
-	let mut connection_stats = reconnect.monitor();
-	let monitor = reconnect.monitor();
+	let Watched {
+		mut send_bandwidth,
+		mut recv_bandwidth,
+		monitor,
+	} = reconnect;
+	let mut connection_stats = monitor.clone();
 	// None until the first observation, which reports too: a session may connect before
 	// registration ends.
 	let mut revision = None;
@@ -492,10 +498,10 @@ async fn forward_registered(
 					notify(&element, &["status", "connected", "moq-version", "connection-stats"]);
 				}
 				_ => {
-					// `closed` tells a stop from a give-up. A stop is what `Session::stop` asked for: its
-					// abort cannot cancel a poll already in flight, so the loop's end can reach the task
-					// before the task ends.
-					let Err(err) = reconnect.closed().await else {
+					// The closed phase tells a stop from a give-up. A stop is what `Session::stop` asked
+					// for: its abort cannot cancel a poll already in flight, so the loop's end can reach
+					// the task before the task ends. The loop closes its phase before its channel.
+					let Phase::Closed { failure: Some(err) } = monitor.state().phase else {
 						return;
 					};
 					// The reconnect loop stopped on a terminal error (a first session that never became
@@ -526,6 +532,23 @@ async fn forward_registered(
 				Ok(_) => notify(&element, &["sessions", "connection-stats"]),
 				Err(_) => return,
 			},
+		}
+	}
+}
+
+/// The persistent handles the status task watches, none of which keeps the reconnect loop alive.
+struct Watched {
+	send_bandwidth: moq_net::bandwidth::Consumer,
+	recv_bandwidth: moq_net::bandwidth::Consumer,
+	monitor: Monitor,
+}
+
+impl Watched {
+	fn new(connecting: &moq_tokio::Connecting) -> Self {
+		Self {
+			send_bandwidth: connecting.send_bandwidth(),
+			recv_bandwidth: connecting.recv_bandwidth(),
+			monitor: connecting.monitor(),
 		}
 	}
 }
@@ -592,10 +615,10 @@ mod tests {
 		(session, route)
 	}
 
-	fn started() -> (Session, moq_tokio::Connection) {
+	fn started() -> (Session, Monitor) {
 		let (session, _) = started_with_broadcast();
-		let connection = session.connection.clone();
-		(session, connection)
+		let monitor = session.connection_stats.clone();
+		(session, monitor)
 	}
 
 	fn announced_identity(route: &moq_net::origin::Route) -> moq_net::Identity {
@@ -615,8 +638,8 @@ mod tests {
 		second.stop();
 	}
 
-	fn is_closed(connection: &moq_tokio::Connection) -> bool {
-		connection.poll_closed(&kio::Waiter::noop()).is_ready()
+	fn is_closed(monitor: &Monitor) -> bool {
+		matches!(monitor.state().phase, Phase::Closed { .. })
 	}
 
 	// A dial still running once the element reached NULL would outlive the state change an application
@@ -656,13 +679,15 @@ mod tests {
 	// The losing order of a stop: the status task polls only after the loop it follows has ended.
 	#[test]
 	fn a_local_stop_is_not_a_session_failure() {
-		let (session, connection) = started();
+		let (mut session, monitor) = started();
 		let completion = session.completion();
 		let status = session.status().clone();
-		connection.abort(moq_net::Error::Cancel);
-		let _ = crate::block_on(connection.closed());
+		let connecting = session.connection.take().unwrap();
+		let watched = Watched::new(&connecting);
+		crate::connection::end(connecting);
+		crate::block_on(crate::connection::closed(&monitor));
 		crate::block_on(forward_registered(
-			connection,
+			watched,
 			moq_tokio::origin::spawn(),
 			status.clone(),
 			completion.clone(),

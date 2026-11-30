@@ -1408,18 +1408,18 @@ impl Drop for Mesh {
 struct Leg {
 	/// The `conn` id `/nodes` lists it under.
 	id: u64,
-	connection: moq_tokio::Connection,
+	connecting: moq_tokio::Connecting,
 	monitor: moq_tokio::connection::Monitor,
 	observation: moq_tokio::connection::Observation,
 }
 
 impl Leg {
-	fn new(id: u64, connection: moq_tokio::Connection) -> Self {
-		let monitor = connection.monitor();
+	fn new(id: u64, connecting: moq_tokio::Connecting) -> Self {
+		let monitor = connecting.monitor();
 		let observation = monitor.state();
 		Self {
 			id,
-			connection,
+			connecting,
 			monitor,
 			observation,
 		}
@@ -1429,6 +1429,14 @@ impl Leg {
 	async fn changed(&mut self) -> moq_tokio::Result<()> {
 		self.observation = self.monitor.state_changed(self.observation.revision).await?;
 		Ok(())
+	}
+
+	/// The connection to drain, or `None` while the first dial runs, which carries nothing.
+	fn established(self) -> Option<moq_tokio::Connection> {
+		match self.connecting.poll_established(&kio::Waiter::noop()) {
+			std::task::Poll::Ready(Ok(connection)) => Some(connection),
+			_ => None,
+		}
 	}
 
 	/// Whether a session serves now, as opposed to having connected once.
@@ -1442,13 +1450,10 @@ impl Leg {
 
 	/// Drain a replaced session with an empty-URI GOAWAY, then clear it from `/nodes`.
 	async fn retire(self, dial: &crate::nodes::Dial, timeout: Duration) {
-		let Self {
-			id,
-			connection,
-			monitor,
-			..
-		} = self;
-		if let Err(err) = connection.drain(timeout).await {
+		let (id, monitor) = (self.id, self.monitor.clone());
+		if let Some(connection) = self.established()
+			&& let Err(err) = connection.drain(timeout).await
+		{
 			tracing::debug!(%err, "replaced session did not leave before its drain deadline");
 		}
 		dial.observe(id, &monitor.state());
@@ -2686,7 +2691,7 @@ impl Cluster {
 					}
 					presented = tokens;
 					// Every later dial presents them, and the live session tries them in band.
-					let set = live.connection.tokens();
+					let set = live.connecting.tokens();
 					set.set(presented.clone());
 					retry = Redial::default();
 					renewal = match (&renewal, presented.is_empty()) {
@@ -2708,9 +2713,18 @@ impl Cluster {
 		drop(renewal);
 		// Drained like an accepted session, so the peer hears GOAWAY and moves its
 		// routes before this relay goes, rather than seeing the link drop as a crash.
-		let ((), ()) = tokio::join!(serving.drain_link(live.connection), async {
-			while retiring.next().await.is_some() {}
-		});
+		let ((), ()) = tokio::join!(
+			async {
+				match live.established() {
+					Some(connection) => serving.drain_link(connection).await,
+					// A first dial still running has nothing to drain.
+					None => drop(serving),
+				}
+			},
+			async {
+				while retiring.next().await.is_some() {}
+			}
+		);
 		Ok(())
 	}
 
@@ -2779,7 +2793,7 @@ impl Cluster {
 	/// Start a reconnecting LAN session from discovered details. Tests wire this
 	/// without multicast.
 	#[cfg(test)]
-	fn dial_lan_target(&self, target: &DialTarget) -> anyhow::Result<moq_tokio::Connection> {
+	fn dial_lan_target(&self, target: &DialTarget) -> anyhow::Result<moq_tokio::Connecting> {
 		let addrs = moq_tokio::Addrs::collect(target.addrs()).context("peer advertised no reachable address")?;
 		let origin = self.origin.clone().with_link(origin::Link::Peer);
 		let mut client = self

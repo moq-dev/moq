@@ -286,7 +286,9 @@ async fn run(config: &Config) -> Result<()> {
 	let reconnect = client
 		.with_publisher(&publish_origin)
 		.with_subscriber(consume_origin)
-		.connect(url);
+		.connect(url)
+		.await
+		.context("failed to connect")?;
 
 	// Set up catalog and encoders.
 	let catalog = moq_mux::catalog::Producer::new(&mut route.broadcast().clone(), moq_mux::catalog::Config::default())?;

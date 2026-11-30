@@ -2688,7 +2688,7 @@ mod tests {
 			.init(Default::default())
 			.expect("client init")
 			.with_subscriber(subscriber);
-		let session = kio::clock::timeout(TIMEOUT, client.connect(url).established())
+		let session = kio::clock::timeout(TIMEOUT, client.connect(url))
 			.await
 			.expect("connect timeout")
 			.expect("connect");
