@@ -16132,7 +16132,6 @@ rec {
           "default"
           "macros"
           "manual"
-          "model"
           "runtime"
           "serde"
           "sim"

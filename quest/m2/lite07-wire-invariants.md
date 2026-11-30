@@ -2,7 +2,7 @@
 
 ## Goal
 
-The four wire-affecting implicit invariant families in `rs/moq-net` for `moq-lite-07` listed below (cache and proven-gap soundness; non-overlapping `[Group Start, End)` spans and nondecreasing reconstructed timestamps below `2^61`; per-range subscription, drop, and reset accounting; and peer-reachable wire bounds) are each either proved at code level with `kio::model` or Verus, or refuted with a concrete counterexample that is fixed (when small and non-breaking) or tracked in a reproducible fix quest before [lite-07 finalization](/quest/m2/lite07-finalize.md) freezes the wire.
+The four wire-affecting implicit invariant families in `rs/moq-net` for `moq-lite-07` listed below (cache and proven-gap soundness; non-overlapping `[Group Start, End)` spans and nondecreasing reconstructed timestamps below `2^61`; per-range subscription, drop, and reset accounting; and peer-reachable wire bounds) are each either proved at code level with `kla` or Verus, or refuted with a concrete counterexample that is fixed (when small and non-breaking) or tracked in a reproducible fix quest before [lite-07 finalization](/quest/m2/lite07-finalize.md) freezes the wire.
 
 Boundaries and non-goals: completion is defined by those four bounded families rather than an open-ended audit; covers only strict wire-affecting invariants whose counterexample could require a `lite-07` wire change before freeze; no new standalone TLA+ models; Rust proofs only (relying on `AGENTS.md` Cross-Package Sync and `just test interop --all` for any `lite-07` wire fix synced to `js/net` until `rust2` ships `@moq/net`); non-wire `moq-net` lifecycles, `kuic`, `kio`, `moq-uring`, `moq-tokio`, `moq-relay`, and `moq-auth` wait in [formal invariants](/quest/m4/formal-invariants/README.md).
 
@@ -11,7 +11,7 @@ Boundaries and non-goals: completion is defined by those four bounded families r
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants):
 - Goal: ✅ Core protocol, transport, and runtime layers first, expanding to the full repo if core uncovers useful issues (rejected: full repo immediately; audit/inventory only; drop).
 - Timing: ✅ Split: strict `lite-07` wire-affecting invariants gate [lite-07 finalization](/quest/m2/lite07-finalize.md) in `m2`, while non-wire and transport/runtime invariants wait in `m4` after the `0.22.0` cut (rejected: all after `0.22.0`; all before `0.22.0`; all `moq-net` and `js/net` invariants in `m2`; wire plus `moq-auth` logic in `m2`).
-- Tools: ✅ Code-level proofs only using `kio::model` and Verus in `m2` (already available in Nix/Nightly; Kani joins in `m4` after [codec-kani](/quest/m4/codec-kani.md)), with no new TLA+ models (rejected: new TLA+ models; one-shot proofs; dropping Kani or Verus).
+- Tools: ✅ Code-level proofs only using `kla` and Verus in `m2` (already available in Nix/Nightly; Kani joins in `m4` after [codec-kani](/quest/m4/codec-kani.md)), with no new TLA+ models (rejected: new TLA+ models; one-shot proofs; dropping Kani or Verus).
 - JS handling: ✅ Rust proofs only; skip formalizing hand-written `js/net` since [rs2ts-js](/quest/m5/rs2ts-js.md) will replace it, keeping normal Cross-Package Sync and interop tests for any wire fix (rejected: TS BFS checker; replaying generated conformance vectors on hand-written `js/net`).
 - Counterexamples: ✅ Fix small non-breaking root causes inline and file reproducible fix quests (in `m2` if wire-breaking, `m3` if non-breaking) for larger counterexamples (rejected: fix every counterexample inline; file quests only).
 
@@ -25,7 +25,7 @@ Scope of wire-affecting implicit invariants to extract and check in `rs/moq-net`
 
 Guidance:
 - Start from `debug_assert!`, comments stating assumptions, unchecked indexing/arithmetic, cross-module contracts, and wire-boundary invariants not already covered by `route-algebra` (Agda) or existing `rs/moq-net/verify/` specs.
-- Enable `kio`'s `model` feature in `rs/moq-net/Cargo.toml`'s `[dev-dependencies]` so fast `kio::model` checks run in `cargo nextest` (`just check`). Where this quest adds Verus proofs on `rs/moq-net`, add a verify-only `rs/moq-net/verify-verus/` (or workspace verify) package matching `rs/kio/verify/`'s attribute-syntax layout so plain builds compile no Verus crate, and extend `rs/justfile`'s `verify` recipe (`nix develop .#verus --command just rs verify`) so Nightly's `kio-verify` job checks it.
+- Add `kla` (from [kixel-ai/rust2](https://github.com/kixel-ai/rust2), a workspace git dependency pinned to a commit) to `rs/moq-net/Cargo.toml`'s `[dev-dependencies]` so fast `kla` checks run in `cargo nextest` (`just check`). Where this quest adds Verus proofs on `rs/moq-net`, add a verify-only `rs/moq-net/verify-verus/` (or workspace verify) package matching `rs/kio/verify/`'s attribute-syntax layout so plain builds compile no Verus crate, and extend `rs/justfile`'s `verify` recipe (`nix develop .#verus --command just rs verify`) so Nightly's `kio-verify` job checks it.
 - If any counterexample requires a `lite-07` wire change, file an `m2` fix quest (requiring `lite07-finalize` to wait on it) with the minimal failing trace and keep `drafts/draft-lcurley-moq-lite.md` and `js/net` in sync when fixed.
 
 Public API: none expected. Wire: none unless a counterexample requires a `lite-07` fix before freeze.

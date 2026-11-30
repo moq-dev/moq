@@ -17,7 +17,7 @@ Core design:
 - **Exact deopt and promotion boundary**:
   - Any viewer that joins with backfill, adds non-live ranges, falls behind its max-age budget, encounters a group skip/drop, or hits a route switch transitions atomically to the general `resume::Subscriber` / `TrackRun` state machine with exact delivery accounting (no duplicate delivery, no lost `SUBSCRIBE_DROP`).
   - Once a deopted viewer's cursor reaches the live edge on one healthy route with no pending fills/drops, it can re-promote to the fast-path slab.
-  - Check fast-path delivery, deopt, re-promotion, and the append-then-notify vs clear-then-recheck-before-park interleaving with `kio::model`. Prove no duplicate group, missing drop/skip, stranded final frame, lost track end, or lost wake. Run the existing `verify-subscribe` and `verify-resume` checks while they remain in the tree.
+  - Check fast-path delivery, deopt, re-promotion, and the append-then-notify vs clear-then-recheck-before-park interleaving with `kla`. Prove no duplicate group, missing drop/skip, stranded final frame, lost track end, or lost wake. Run the existing `verify-subscribe` and `verify-resume` checks while they remain in the tree.
 
 Acceptance:
 

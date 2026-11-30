@@ -1,30 +1,30 @@
-# [L] Prove moq-net subscribe, dedup, and session invariants with kio::model and retire Subscribe TLA+ specs
+# [L] Prove moq-net subscribe, dedup, and session invariants with kla and retire Subscribe TLA+ specs
 
 ## Goal
 
-`moq-net`'s subscription accounting, relay N-to-1 deduplication, and session/announce/discovery lifecycles (`rs/moq-net/src/lite/{publisher,subscriber,session,announce,tracks}.rs`, `src/tail.rs`, `src/model/track/demand.rs`) are checked directly as pure `kio::model` state machines in `cargo nextest` (plus Verus where unbounded arithmetic or data-structure invariants warrant it), every unverified non-wire implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/subscribe/` (`SubscribeAccounting.tla`, `SubscribeDedup.tla`) plus `.agents/skills/verify-subscribe/` are deleted.
+`moq-net`'s subscription accounting, relay N-to-1 deduplication, and session/announce/discovery lifecycles (`rs/moq-net/src/lite/{publisher,subscriber,session,announce,tracks}.rs`, `src/tail.rs`, `src/model/track/demand.rs`) are checked directly as pure `kla` state machines in `cargo nextest` (plus Verus where unbounded arithmetic or data-structure invariants warrant it), every unverified non-wire implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `rs/moq-net/verify/subscribe/` (`SubscribeAccounting.tla`, `SubscribeDedup.tla`) plus `.agents/skills/verify-subscribe/` are deleted.
 
 Boundaries and non-goals: strict `lite-07` wire-affecting invariants run before freeze in [lite07-wire-invariants](/quest/m2/lite07-wire-invariants.md); Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); Verus proof of the full Rust subscription code stays speculative in [verus-subscribe](/quest/m5/verus-subscribe.md).
 
 ## Plan
 
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants):
-- ✅ Replace `SubscribeAccounting.tla` and `SubscribeDedup.tla` with pure `kio::model` state machines directly on the Rust implementation, retiring those `.tla` specs and deleting `subscribe-trace-validation.md` (rejected: keeping TLA+ specs with trace validation).
+- ✅ Replace `SubscribeAccounting.tla` and `SubscribeDedup.tla` with pure `kla` state machines directly on the Rust implementation, retiring those `.tla` specs and deleting `subscribe-trace-validation.md` (rejected: keeping TLA+ specs with trace validation).
 - ✅ Fix small non-breaking root causes inline; file reproducible fix quests for larger counterexamples.
 
 Scope:
-1. Port every safety and liveness rule from `SubscribeAccounting.tla` (including cut `GROUP_END` and plain-reset/WebTransport cases) and `SubscribeDedup.tla` (per-range `Priority`, `Group Order`, `Max Age` demand folding and relay deduplication) onto pure `kio::model` state machines driven by the real Rust code, asserting witness reachability so rules have teeth.
+1. Port every safety and liveness rule from `SubscribeAccounting.tla` (including cut `GROUP_END` and plain-reset/WebTransport cases) and `SubscribeDedup.tla` (per-range `Priority`, `Group Order`, `Max Age` demand folding and relay deduplication) onto pure `kla` state machines driven by the real Rust code, asserting witness reachability so rules have teeth.
 2. Extract and check unverified implicit invariants outside the wire pass:
    - Session, announce, and `Tracks` listing lifecycles (`PresentState`, synced mark liveness, `GoAway`/quiesce drain, local vs remote close parity, no abandoned streams holding credit).
    - `Demand` folding and subscriber tail cleanup under concurrent range updates, unsubscribes, and session aborts.
    - Cross-session isolation (a misbehaving peer or broken broadcast never panics, leaks unbounded state, or stalls unrelated broadcasts).
-3. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kio::model` tests match or exceed their coverage, update dependent quests that still cite `SubscribeAccounting.tla` (`quest/m4/group-takeover.md`, `quest/m5/verus-subscribe.md`) to reference the replacement Rust checks, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
+3. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kla` tests match or exceed their coverage, update dependent quests that still cite `SubscribeAccounting.tla` (`quest/m4/group-takeover.md`, `quest/m5/verus-subscribe.md`) to reference the replacement Rust checks, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
 
 Public API: none. Wire: none.
 
-## Required
+## Waiting
 
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - checks `SubscribeDedup.tla`'s `PROPERTIES` and relay dedup settlement liveness without TLC
+- kixel-ai/rust2: [kla checks liveness under fairness](https://github.com/kixel-ai/rust2/blob/main/quest/m2/kla-liveness.md) - checks `SubscribeDedup.tla`'s `PROPERTIES` and relay dedup settlement liveness without TLC
 
 ## Related
 

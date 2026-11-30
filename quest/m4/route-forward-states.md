@@ -30,7 +30,7 @@ Recommended:
   function that both the advertised availability and `poll_forward` read. A `Waiting` reason
   names the event that wakes it, so `Unavailable` is terminal only when nothing advertised can
   change it.
-- Extend the `kio::model` failover check (replacing `FailoverChain.tla`, owned by [moq-net-resume-failover](/quest/m4/formal-invariants/moq-net-resume-failover.md); updated 2026-11-28 per the decision to replace Rust TLA+ models with `kio::model`) with a claim that disappears and comes back while its route stays up, and a route that leaves and returns live. Check that an attached reader resumes in both.
+- Extend the `kla` failover check (replacing `FailoverChain.tla`, owned by [moq-net-resume-failover](/quest/m4/formal-invariants/moq-net-resume-failover.md); updated 2026-11-28 per the decision to replace Rust TLA+ models with `kla`) with a claim that disappears and comes back while its route stays up, and a route that leaves and returns live. Check that an attached reader resumes in both.
 - Keep [route wakes](/quest/m3/route-wakes.md)'s write-once and targeted-wake goals in view: the
   waiting reason is what lets a change wake only the requests it affects.
 
@@ -39,4 +39,4 @@ Public API: none expected. Wire: none.
 ## Related
 
 - [Route wakes](/quest/m3/route-wakes.md) - which fronts a route change wakes
-- [Prove moq-net resume, failover, and recovery invariants with kio::model and retire their TLA+ specs](/quest/m4/formal-invariants/moq-net-resume-failover.md) - builds the `kio::model` failover check this extends
+- [Prove moq-net resume, failover, and recovery invariants with kla and retire their TLA+ specs](/quest/m4/formal-invariants/moq-net-resume-failover.md) - builds the `kla` failover check this extends

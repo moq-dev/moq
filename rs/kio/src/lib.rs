@@ -27,9 +27,6 @@
 //! [`clock`] is the time those waits run on: logical instants, wall time,
 //! deadlines, timers, and a deterministic simulator for tests.
 //!
-//! With the `model` feature, `kio::model` checks a pure state machine by visiting every
-//! state it can reach, printing the shortest trace to a broken rule.
-//!
 //! Every wait is a `poll_*` method first. The `async` feature adds the `async fn` that
 //! awaits each one, so a build without it compiles no coroutines (`async` bodies).
 //!
@@ -59,8 +56,6 @@ mod waiter;
 pub mod clock;
 pub mod coop;
 pub mod log;
-#[cfg(feature = "model")]
-pub mod model;
 
 mod bridge;
 mod consumer;

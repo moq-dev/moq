@@ -3,7 +3,7 @@
 ## Goal
 
 Verus proves `moq-net`'s subscription accounting invariants (checked by
-`SubscribeAccounting.tla` today and replaced by `kio::model` in
+`SubscribeAccounting.tla` today and replaced by `kla` in
 [moq-net-subscribe-machine](/quest/m4/formal-invariants/moq-net-subscribe-machine.md))
 directly on the Rust code in `rs/moq-net/src/lite/publisher.rs`,
 `lite/subscriber.rs` (with `fills.rs` and `fit.rs`), and `src/tail.rs`. Plain
@@ -13,7 +13,7 @@ builds compile no Verus crate, and a CI job checks the proof.
 
 Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups): ✅ m5,
 speculative (rejected: m4; drop it). No consumer needs a proof on the code
-yet, and the model check (`SubscribeAccounting.tla` today, `kio::model` after
+yet, and the model check (`SubscribeAccounting.tla` today, `kla` after
 [moq-net-subscribe-machine](/quest/m4/formal-invariants/moq-net-subscribe-machine.md))
 already checks the design.
 
@@ -34,4 +34,4 @@ Public API: none. Wire: none.
 
 ## Related
 
-- [Prove moq-net subscribe, dedup, and session invariants with kio::model and retire Subscribe TLA+ specs](/quest/m4/formal-invariants/moq-net-subscribe-machine.md) - exhaustively checks the same subscription accounting invariants via `kio::model` on the Rust code (superseding deleted `subscribe-trace-validation.md` on 2026-11-28)
+- [Prove moq-net subscribe, dedup, and session invariants with kla and retire Subscribe TLA+ specs](/quest/m4/formal-invariants/moq-net-subscribe-machine.md) - exhaustively checks the same subscription accounting invariants via `kla` on the Rust code (superseding deleted `subscribe-trace-validation.md` on 2026-11-28)

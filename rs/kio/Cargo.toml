@@ -15,7 +15,7 @@ categories = ["asynchronous", "concurrency", "date-and-time", "development-tools
 include = ["/src", "/tests", "/benches", "/README.md", "/CHANGELOG.md", "/MIGRATE.md", "/LICENSE-*"]
 
 [package.metadata.docs.rs]
-features = ["async", "runtime", "manual", "sim", "model", "serde", "macros"]
+features = ["async", "runtime", "manual", "sim", "serde", "macros"]
 
 # Compile-fail fixtures are loaded by trybuild.
 [package.metadata.cargo-shear]
@@ -38,9 +38,6 @@ sim = ["async", "dep:futures"]
 # `clock::Manual::install`: a clock that only a test moves, as one tokio runtime's
 # ambient clock. Meant for test builds, so production builds never compile it.
 manual = ["runtime"]
-# `kio::model`, an exhaustive breadth-first checker for pure state machines. Meant for
-# dev-dependencies, as `sim` is; it adds no dependencies.
-model = []
 # Numeric Unix-second JSON adapters for public wall times.
 serde = ["dep:serde", "dep:serde_with"]
 # `#[kio::machine]`, which writes a `poll_*` state machine from straight-line code, and

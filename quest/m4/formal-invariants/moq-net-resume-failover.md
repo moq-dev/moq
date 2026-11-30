@@ -1,15 +1,15 @@
-# [L] Prove moq-net resume, failover, and recovery invariants with kio::model and retire their TLA+ specs
+# [L] Prove moq-net resume, failover, and recovery invariants with kla and retire their TLA+ specs
 
 ## Goal
 
-`moq-net`'s track resume, multi-hop failover, and stale-copy recovery state machines (`rs/moq-net/src/model/{resume,front,track}.rs`) run directly as pure `kio::model` machines checked in `cargo nextest` (covering safety, liveness, and source-closure-before-copy-failure), every unverified implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` (along with the `verify-resume` and `verify-failover` skills) are deleted.
+`moq-net`'s track resume, multi-hop failover, and stale-copy recovery state machines (`rs/moq-net/src/model/{resume,front,track}.rs`) run directly as pure `kla` machines checked in `cargo nextest` (covering safety, liveness, and source-closure-before-copy-failure), every unverified implicit invariant in these paths is extracted and proved or refuted with a counterexample fix/quest, and `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` (along with the `verify-resume` and `verify-failover` skills) are deleted.
 
 Boundaries and non-goals: Rust proofs only (no hand-written `js/net` formalization until [rs2ts-js](/quest/m5/rs2ts-js.md)); no new TLA+ models; coordinate with [resume-track-consolidation](/quest/m3/resume-track-consolidation.md) and [route-forward-states](/quest/m4/route-forward-states.md) rather than duplicating their refactors.
 
 ## Plan
 
 Decided 2026-11-28 (maintainer, `/quest-plan` on finding and proving implicit invariants):
-- ✅ Replace `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` with pure `kio::model` state machines on the real Rust code and retire those `.tla` specs and skills (rejected: keeping `.tla` specs plus `resume-trace-validation.md`).
+- ✅ Replace `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` with pure `kla` state machines on the real Rust code and retire those `.tla` specs and skills (rejected: keeping `.tla` specs plus `resume-trace-validation.md`).
 - ✅ Fold deleted `quest/m3/verify-failover-source-closure.md` here instead of patching `FailoverChain.tla` in `m3` (rejected: keeping `verify-failover-source-closure` as a TLA+ fix in `m3`).
 - ✅ Fix small non-breaking root causes inline; file reproducible fix quests for larger counterexamples.
 
@@ -20,13 +20,13 @@ Carried forward from deleted `quest/m3/verify-failover-source-closure.md` (cause
 Implicit invariants to extract and check beyond existing `.tla` rules:
 - Ordered reads, budgets/expiry, range edits, drops, refusals, caps, and multi-route group provenance across switches (the exact paths that historically caused multi-PR patch chains).
 - Copy retention, backfill boundaries, and `Ended` / track-finish ordering under concurrent route loss and recovery.
-- Verify every invariant previously in `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` holds on the pure Rust machines (with `kio::model` liveness checking replacing TLC's fairness configs), then delete `rs/moq-net/verify/{resume,failover,recover}/` and `.agents/skills/verify-{resume,failover}/` and remove their Nightly `tla` matrix legs.
+- Verify every invariant previously in `ResumeReader.tla`, `FailoverChain.tla`, and `StaleRecover.tla` holds on the pure Rust machines (with `kla` liveness checking replacing TLC's fairness configs), then delete `rs/moq-net/verify/{resume,failover,recover}/` and `.agents/skills/verify-{resume,failover}/` and remove their Nightly `tla` matrix legs.
 
 Public API: none. Wire: none.
 
-## Required
+## Waiting
 
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check `ResumeReader.tla`'s `PROPERTIES` and failover/recovery liveness without TLC
+- kixel-ai/rust2: [kla checks liveness under fairness](https://github.com/kixel-ai/rust2/blob/main/quest/m2/kla-liveness.md) - needed to check `ResumeReader.tla`'s `PROPERTIES` and failover/recovery liveness without TLC
 
 ## Related
 

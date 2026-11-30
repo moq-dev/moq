@@ -410,18 +410,18 @@ uplink hands it to one other drone, not four (94 against settled pulls'
   from [moq-net-reconnect-warm](/quest/m4/formal-invariants/moq-net-reconnect-warm.md)
   after the 2026-11-29 decision on
   [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992):
-  - If [kio-model-liveness](/quest/m4/formal-invariants/kio-model-liveness.md)
+  - If [kla-liveness](https://github.com/kixel-ai/rust2/blob/main/quest/m2/kla-liveness.md)
     has landed, replace `rs/moq-net/verify/warm/` (`WarmSettle.tla`) and
-    `.agents/skills/verify-warm/` with a pure `kio::model` liveness proof
+    `.agents/skills/verify-warm/` with a pure `kla` liveness proof
     (`PullsQuiet` / `EventuallyFed` over bounded topologies including
     `Drones`, `Flap`, and `Mesh503`, plus negative witnesses matching the
     rejected `Pick` and `Orderless` rules).
-  - If `kio-model-liveness` has not landed yet when this port runs (since `m3`
+  - If `kla-liveness` has not landed yet when this port runs (since `m3`
     cannot require an `m4` quest), keep `verify-warm` (`WarmSettle.tla`) in
     step with the port and move its Coverage table from the simulator onto the
     port; [formal-invariants](/quest/m4/formal-invariants/README.md)'s closing
     work then replaces `WarmSettle.tla` and retires `verify-warm` once
-    `kio-model-liveness` lands.
+    `kla-liveness` lands.
   - If the maintainer drops this quest under Waiting, retire
     `rs/moq-net/verify/warm/` and `.agents/skills/verify-warm/` in the dropping
     PR.
@@ -559,4 +559,4 @@ lite-07 freezes changes.
 ## Related
 
 - `test/mesh-replay/` - run the post-cut port against the mesh with `just test mesh-replay --new <its relay>`
-- [Reconnect and routing invariants](/quest/m4/formal-invariants/moq-net-reconnect-warm.md) - sibling `kio::model` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port
+- [Reconnect and routing invariants](/quest/m4/formal-invariants/moq-net-reconnect-warm.md) - sibling `kla` verification quest; warm-pull liveness and `WarmSettle.tla` retirement moved here so reconnect verification is not blocked on this port

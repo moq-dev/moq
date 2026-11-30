@@ -24,16 +24,20 @@ verification tooling nobody waits on.
   changes (rejected: retire TLC and delete the spec once the Rust machine
   matches). Superseded 2026-11-28 (maintainer, `/quest-plan` on finding and
   proving implicit invariants): ✅ retire and delete `SendCredit.tla` (and its
-  `SendCredit*.cfg` configs) once the pure Rust `kio::model` machine matches
+  `SendCredit*.cfg` configs) once the pure Rust `kla` machine matches
   its coverage and distinct-state counts, as part of retiring all Rust `.tla`
   specs under `rs/moq-net/verify/` (rejected: keeping `.tla` specs alongside
-  `kio::model`). Delete `.agents/skills/verify-credit/` once both
+  `kla`). Delete `.agents/skills/verify-credit/` once both
   `SendCredit.tla` and `ReceiveCredit.tla`
   ([quic-and-congestion](/quest/m4/formal-invariants/quic-and-congestion.md))
   are retired.
 - ✅ The checker comes from kio's `model` feature (`rs/kio/src/model.rs`), a
   dev-dependency (rejected: a copy in moq-net, which every later consumer
-  would copy again).
+  would copy again). Superseded 2026-11-30 (maintainer): ✅ the checker is
+  `kla`, its own crate in kixel-ai/rust2
+  ([kixel-ai/rust2#1141](https://github.com/kixel-ai/rust2/pull/1141)), a
+  workspace git dev-dependency pinned to a commit (rejected: kio's `model`
+  feature, an optional module of an unrelated crate; its own crate in moq).
 
 Guidance from kio#26's report:
 
@@ -46,7 +50,6 @@ Guidance from kio#26's report:
 
 Public API: none. Wire: none.
 
-## Required
+## Waiting
 
-- [Add fairness-based liveness and SCC checking to kio::model](/quest/m4/formal-invariants/kio-model-liveness.md) - needed to check `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`
-
+- kixel-ai/rust2: [kla checks liveness under fairness](https://github.com/kixel-ai/rust2/blob/main/quest/m2/kla-liveness.md) - needed to check `SendCredit.tla`'s `WF_vars(System)` and `PROPERTIES` across all five `SendCredit*.cfg` configs before retiring `SendCredit.tla`
