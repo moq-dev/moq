@@ -51,7 +51,7 @@ Release configuration to update in the same PR:
 - [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md) lists
   moq-quic, moq-congestion, and moq-opus among the crates the cut
   first-publishes; rename them there.
-- [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) adds
+- moq-opus-release-config adds
   `moq-opus` to `version.json`'s `exemptions.rust` and ships
   `rs/moq-opus/LICENSE` as `LICENSE-OPUS`. Whichever lands second renames
   what the first added; keep the `LICENSE-OPUS` artifact name, which names

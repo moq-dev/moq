@@ -672,7 +672,6 @@ void main() {
         resolutionDelay: Duration.zero,
         quic: QuicConfig(
           idleTimeout: Duration(seconds: 5),
-          pingInterval: Duration.zero,
           gso: false,
           mtuDiscovery: true,
           congestionControl: CongestionControl.cubic(),

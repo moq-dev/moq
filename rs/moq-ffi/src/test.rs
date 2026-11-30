@@ -7290,7 +7290,9 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	assert_eq!(defaults.resolution_delay, Some(connect.resolution_delay));
 
 	// Reading the defaults back through the conversion `new` uses lands on the same values.
-	let quic = moq_tokio::quic::Config::from(defaults.quic.clone()).resolve();
+	let quic = moq_tokio::quic::Config::try_from(defaults.quic.clone())
+		.unwrap()
+		.resolve();
 	let unset = moq_tokio::quic::Config::default().resolve();
 	assert_eq!(quic.max_streams, unset.max_streams);
 	assert_eq!(quic.idle_timeout, unset.idle_timeout);
@@ -7365,6 +7367,56 @@ fn a_backoff_bound_is_unset_off_zero_or_a_value() {
 		..Default::default()
 	};
 	assert!(matches!(resolve(both), Err(MoqError::Config { .. })));
+}
+
+/// The connect timeout and QUIC idle timeout read unset as the default and `*_unlimited` as
+/// off, and refuse a zero, which once meant off, or both at once.
+#[test]
+fn a_timeout_is_unset_unlimited_or_a_nonzero_value() {
+	let quic = |quic: MoqQuicConfig| {
+		moq_tokio::quic::Config::try_from(quic).map(|config| config.validate().map(|()| config.resolve().idle_timeout))
+	};
+	let unset = moq_tokio::quic::Config::default().resolve().idle_timeout;
+	assert_eq!(quic(MoqQuicConfig::default()).unwrap().unwrap(), unset);
+	let off = MoqQuicConfig {
+		idle_timeout_unlimited: true,
+		..Default::default()
+	};
+	assert_eq!(quic(off).unwrap().unwrap(), None);
+	let zero = MoqQuicConfig {
+		idle_timeout: Some(Duration::ZERO),
+		..Default::default()
+	};
+	assert!(quic(zero).unwrap().is_err());
+	let zero_ping = MoqQuicConfig {
+		ping_interval: Some(Duration::ZERO),
+		..Default::default()
+	};
+	assert!(quic(zero_ping).unwrap().is_err());
+	let both = MoqQuicConfig {
+		idle_timeout: Some(Duration::from_secs(1)),
+		idle_timeout_unlimited: true,
+		..Default::default()
+	};
+	assert!(matches!(quic(both), Err(MoqError::Config { .. })));
+
+	let client = |timeout, timeout_unlimited| {
+		MoqClient::new(MoqClientConfig {
+			timeout,
+			timeout_unlimited,
+			..Default::default()
+		})
+	};
+	assert!(client(None, true).is_ok());
+	assert!(client(Some(Duration::from_secs(1)), false).is_ok());
+	assert!(matches!(
+		client(Some(Duration::ZERO), false),
+		Err(MoqError::Config { .. })
+	));
+	assert!(matches!(
+		client(Some(Duration::from_secs(1)), true),
+		Err(MoqError::Config { .. })
+	));
 }
 
 /// Every listed version is one `versions` accepts.
@@ -7527,7 +7579,8 @@ async fn client_connects_with_every_knob_set() {
 		quic: MoqQuicConfig {
 			max_streams: Some(64),
 			idle_timeout: Some(Duration::from_secs(5)),
-			ping_interval: Some(Duration::ZERO),
+			idle_timeout_unlimited: false,
+			ping_interval: None,
 			gso: Some(false),
 			mtu_discovery: Some(true),
 			congestion_control: Some(MoqCongestionControl::cubic()),

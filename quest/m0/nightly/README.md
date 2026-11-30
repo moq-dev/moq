@@ -357,8 +357,7 @@ Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
 New children:
 - [the flapping-peer drill's lost group](/quest/m0/nightly/drill-flapping-not-found.md)
 - [the amplification-limited handshake probe](/quest/m0/nightly/quic-amplification-probe.md), quinn `handshakeloss`
-- [the `wire_ack` creep](/quest/m0/nightly/wire-ack-creep.md)
-- [the moq-archive producer bench](/quest/m0/nightly/archive-producer-regression.md)
+- [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md)
 
 Owned elsewhere:
 - Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
@@ -377,4 +376,50 @@ Accepted: `moq-audio/capture capture_fanout` +15 to 19%. [moq-dev/moq#9670](http
 
 Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `moq-quic/sent_packets pto_probe_holes` +12.9%.
 
+Accepted 2026-11-29 (agent recommendation, for review): `moq-archive/producer`'s six cases
++21 to 30% against `f101d7908e`. Counted in user instructions on one pinned core, for one track
+of 100 two-frame groups, `Producer::run` cost 3.12M at `f101d7908e`, 3.37M after
+[moq-dev/moq#9877](https://github.com/moq-dev/moq/pull/9877) (bisected), and 4.12M after
+[moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848);
+[moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719) changed nothing. Both are fixed
+costs per group per reading cursor:
+- #9877, about 2,500 instructions: a key-order cursor's floor moves with every group it reads, so
+  it re-counts what it admits in the track's `Admits`, the price of no longer pausing ingest for a
+  group every subscriber passes over.
+- #9848, about 7,400 instructions: frame-0 keys leave a hole between consecutive groups, which the
+  cursor judges through the deferred-miss path (`Misses::judge`, `Deferred`, the ledger). Contiguous
+  keys cost 2.70M, below the old 3.37M; a hole of 1 and of 999 cost the same.
+
+The bench's groups are two 64-byte frames, so this overhead is a quarter of its work. A video
+group's many frames dilute it; a one-frame group, such as a catalog track's, pays it in full, about
+10,000 instructions per group per reader. The bench's comment now says so. Nightly's next base carries the cost,
+so it will not flag it again.
+
 Read [46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323)'s remaining jobs first at the next triage.
+
+Bisected 2026-11-29 (agent, run unattended; recommendation for review): `moq-quic/wire`
+`wire_ack/packets_2048/ranges_16` and `ranges_128`, which came out slower three nights running.
+Counted user instructions across the timed `deliver` call on one pinned core at every commit in
+`4fba5df..3be969a376` that touched moq-quic, kio, the workspace-hack, or `Cargo.lock`, and user
+cycles at the four Nightly commits, all on x86_64. Over the range, `ranges_16` rose 1,080,975 to
+1,149,049 instructions (+6.3%) and `ranges_128` 1,233,544 to 1,328,374 (+7.7%). Night by night:
+
+- 11-27 (`4fba5df` to `f7a41c3ea5`, +9.6% and +7.5%) is real, and cycles agree here (+8 to 10%).
+  [moq-dev/moq#9709](https://github.com/moq-dev/moq/pull/9709) costs about 23 to 29 instructions
+  per acknowledged packet (+5.7% on `ranges_16`): it counts ECN marks per packet by path and keeps
+  ACK_FREQUENCY bookkeeping for the Data space only. Some of the cost lands in code it never
+  touched (`on_packet_acked`), where whole-program inlining moved. No single spot holds it:
+  replacing `on_acked`'s linear scan with a bounded binary search cost 5 more instructions per
+  packet. [moq-dev/moq#9712](https://github.com/moq-dev/moq/pull/9712) adds 0.8%. Both are
+  correctness fixes worth the cost.
+- 11-28 (`f101d7908e`, +5% and +6.5%, unconfirmed screen): instructions and cycles here match
+  the night before exactly, though moq-quic changed in between
+  ([moq-dev/moq#9801](https://github.com/moq-dev/moq/pull/9801),
+  [moq-dev/moq#9805](https://github.com/moq-dev/moq/pull/9805)).
+- 11-29 (`3be969a376`, confirmed at +11.8% and +13.2%) stays open in
+  [the aarch64 `wire_ack` step](/quest/m0/nightly/wire-ack-creep.md): it does not reproduce on x86_64.
+
+The benches build with fat LTO and one codegen unit, so inlining moves with unrelated edits: in
+this bisect, [moq-dev/moq#9779](https://github.com/moq-dev/moq/pull/9779), whose only moq-quic
+change was a test, moved `ranges_16` +1.2%. Weigh a step that small against the diff before
+blaming it.
