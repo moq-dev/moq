@@ -14,3 +14,7 @@ Measure the pair on aarch64 before accepting or fixing:
 
 - First read the Nightlies after 11-29. The pairing is night to night, so if these cells swing back by about as much with no ACK-path change, that points to layout.
 - Otherwise count user instructions and cycles across `deliver` on aarch64 Linux at `f101d7908e`, `3be969a376`, and the moq-quic commits between them. No ARM Linux host was at hand on 2026-11-29, and hosted runners may expose no PMU, so check `perf_event_open` there first. The harness patch used for the x86_64 bisect wraps `deliver` in `bench_ack` (`rs/moq-quic/benches/wire.rs`) with two `perf_event_open` counters (user instructions and user cycles), adding `libc` to moq-quic's dev-dependencies.
+
+## Waiting
+
+- moq-dev/moq: the 11-30 scheduled Nightly (or a later one) runs `Rust shared bench targets`; read its `wire_ack/packets_2048/ranges_16` and `ranges_128` cells and whether they swing back with no ACK-path change between the paired commits
