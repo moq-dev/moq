@@ -3756,8 +3756,8 @@ impl TrackState {
 
 	/// Meter ingress against `scope`, whose live groups sample one timeline for the track.
 	fn attach_ingress(&mut self, scope: stats::Scope) {
+		self.timing = scope.timing();
 		self.ingress = scope;
-		self.timing = stats::Timing::new();
 	}
 
 	/// No producer remains: stop protecting the live edge, so the pool's idle expiry

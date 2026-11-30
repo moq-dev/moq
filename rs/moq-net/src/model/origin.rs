@@ -12593,8 +12593,9 @@ mod tests {
 	}
 
 	/// Ingress timeliness samples a live timed track's complete frames: their bytes by
-	/// drift, a stall across a pause, and a group starting below the newest timestamp
-	/// of the group before it. An untimed track is left out.
+	/// drift, one stall per pause of the publisher's broadcast however many tracks resume,
+	/// and a group starting below the newest timestamp of the group before it. An untimed
+	/// track is left out.
 	#[kio::test]
 	async fn ingress_timeliness_samples_live_timed_frames() {
 		let registry = stats::Registry::new(stats::Config::new());
@@ -12607,6 +12608,10 @@ mod tests {
 		let video = route
 			.broadcast()
 			.create_track("video", crate::track::Info::timed())
+			.unwrap();
+		let captions = route
+			.broadcast()
+			.create_track("captions", crate::track::Info::timed())
 			.unwrap();
 		let data = route.broadcast().create_track("data", None).unwrap();
 		let ingress = || {
@@ -12623,8 +12628,13 @@ mod tests {
 		let mut first = video.create_group(Frame::new(at(0), b"key".as_ref())).unwrap();
 		first.write_frame(Frame::new(at(500), b"delta".as_ref())).unwrap();
 		first.finish().unwrap();
+		captions
+			.append_group(Frame::new(at(0), b"cc".as_ref()))
+			.unwrap()
+			.finish()
+			.unwrap();
 		let traffic = ingress();
-		assert_eq!(traffic.drift.buckets()[0], 8, "on pace");
+		assert_eq!(traffic.drift.buckets()[0], 8 + 2, "on pace");
 		assert_eq!((traffic.stalls, traffic.timestamp_regressions), (0, 0));
 
 		// Nothing for 2 s, then a frame 1.5 s behind the best pace so far.
@@ -12632,20 +12642,37 @@ mod tests {
 		let mut late = video.create_group(Frame::new(at(1000), b"late".as_ref())).unwrap();
 		late.write_frame(Frame::new(at(1600), b"after".as_ref())).unwrap();
 		late.finish().unwrap();
+		captions
+			.append_group(Frame::new(at(1000), b"cc".as_ref()))
+			.unwrap()
+			.finish()
+			.unwrap();
 		// A group starting below the newest timestamp of the group before it.
-		video.create_group(Frame::new(at(1200), b"rew".as_ref())).unwrap().finish().unwrap();
+		video
+			.create_group(Frame::new(at(1200), b"rew".as_ref()))
+			.unwrap()
+			.finish()
+			.unwrap();
 		// An untimed track samples nothing.
-		let mut untimed = data.append_group(Frame::new(crate::Timestamp::unscaled(0), b"data".as_ref())).unwrap();
-		untimed.write_frame(Frame::new(crate::Timestamp::unscaled(0), b"more".as_ref())).unwrap();
+		let mut untimed = data
+			.append_group(Frame::new(crate::Timestamp::unscaled(0), b"data".as_ref()))
+			.unwrap();
+		untimed
+			.write_frame(Frame::new(crate::Timestamp::unscaled(0), b"more".as_ref()))
+			.unwrap();
 		untimed.finish().unwrap();
 
 		let traffic = ingress();
-		assert_eq!(traffic.drift.buckets()[0], 8);
-		assert_eq!(traffic.drift.buckets()[5], 4 + 3, "1 s to 2 s late");
-		assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 3);
-		assert_eq!(traffic.stalls, 1);
+		assert_eq!(traffic.drift.buckets()[0], 8 + 2);
+		assert_eq!(traffic.drift.buckets()[5], 4 + 3 + 2, "1 s to 2 s late");
+		assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 3 + 2 + 2);
+		assert_eq!(traffic.stalls, 1, "one pause of the broadcast");
 		assert_eq!(traffic.timestamp_regressions, 1);
-		assert_eq!(traffic.bytes, 3 + 5 + 4 + 5 + 3 + 4 + 4, "the untimed track still counts its bytes");
+		assert_eq!(
+			traffic.bytes,
+			3 + 5 + 4 + 5 + 3 + 2 + 2 + 4 + 4,
+			"the untimed track still counts its bytes"
+		);
 	}
 
 	/// A route node already fed by its driver still answers a new stream with the table as

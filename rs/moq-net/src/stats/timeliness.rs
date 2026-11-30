@@ -1,5 +1,5 @@
 //! Publisher timeliness at ingest: how late each live frame arrives against its own
-//! track's clock, and where the track's timeline stalls or goes backwards.
+//! track's clock, where a track's timeline goes backwards, and where a publisher stalls.
 
 use std::{
 	collections::{BTreeMap, VecDeque},
@@ -20,7 +20,8 @@ use crate::time::Instant;
 /// the window late, and one that runs fast reads on time.
 pub const DRIFT_WINDOW: Duration = Duration::from_secs(60);
 
-/// A gap longer than this between two complete frames of one live track is a stall.
+/// A gap longer than this between two complete frames of one publisher's broadcast, on
+/// any of its live timed tracks, is a stall.
 pub const STALL: Duration = Duration::from_secs(1);
 
 /// The resolution of [`DRIFT_WINDOW`]: one lowest offset is kept per slot, so a
@@ -159,26 +160,49 @@ impl HistogramCounters {
 	}
 }
 
-/// One live ingress track's timeline, shared by the meters of its live groups.
-/// Empty (sampling nothing) by default.
+/// When one publisher session's broadcast last completed a live timed frame, on any of
+/// its tracks: shared by the broadcast's ingress scope and every track it meters, so a
+/// sparse track never reads as a stall while another keeps pace.
 #[derive(Clone, Default)]
-pub(crate) struct Timing(Option<Arc<Mutex<Timeliness>>>);
+pub(super) struct Arrivals(Arc<Mutex<Option<Instant>>>);
+
+impl Arrivals {
+	/// A frame completed at `now`: whether it ends a gap longer than [`STALL`].
+	pub(super) fn arrived(&self, now: Instant) -> bool {
+		let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let stalled = last.is_some_and(|last| now.saturating_duration_since(last) > STALL);
+		// Frames of different tracks complete on their own tasks, so `now` may run behind.
+		if last.is_none_or(|last| now > last) {
+			*last = Some(now);
+		}
+		stalled
+	}
+}
+
+/// One live ingress track's timeline, shared by the meters of its live groups, and its
+/// broadcast's [`Arrivals`]. Empty (sampling nothing) by default.
+#[derive(Clone, Default)]
+pub(crate) struct Timing(Option<Arc<(Mutex<Timeliness>, Arrivals)>>);
 
 impl Timing {
-	/// A fresh timeline, with no frame seen yet.
-	pub(crate) fn new() -> Self {
-		Self(Some(Default::default()))
+	/// A fresh timeline for a track of the broadcast whose arrivals are `broadcast`.
+	pub(super) fn new(broadcast: Arrivals) -> Self {
+		Self(Some(Arc::new((Default::default(), broadcast))))
 	}
 
 	pub(super) fn lock(&self) -> Option<std::sync::MutexGuard<'_, Timeliness>> {
 		self.0
 			.as_ref()
-			.map(|timeliness| timeliness.lock().unwrap_or_else(PoisonError::into_inner))
+			.map(|shared| shared.0.lock().unwrap_or_else(PoisonError::into_inner))
+	}
+
+	pub(super) fn broadcast(&self) -> Option<&Arrivals> {
+		self.0.as_ref().map(|shared| &shared.1)
 	}
 }
 
-/// What one track's timeline has seen: a window of its lowest arrival offsets, when its
-/// last frame completed, and its latest groups' newest timestamps.
+/// What one track's timeline has seen: a window of its lowest arrival offsets, and its
+/// latest groups' newest timestamps.
 #[derive(Default)]
 pub(super) struct Timeliness {
 	/// The first frame's arrival, which every later arrival counts from.
@@ -186,8 +210,6 @@ pub(super) struct Timeliness {
 	/// Per slot of arrival time, oldest first, the lowest offset in microseconds that
 	/// arrived in it and still bounds the window: each is below every later one.
 	window: VecDeque<(u64, i128)>,
-	/// When the last frame completed.
-	last: Option<Instant>,
 	/// The latest groups by key, each with its newest timestamp in the track's timescale.
 	groups: BTreeMap<u64, u64>,
 }
@@ -214,11 +236,8 @@ impl Timeliness {
 	}
 
 	/// A frame at `timestamp` microseconds of media time completed at `now`: how late it
-	/// arrived against the window's best pace, and whether a stall preceded it.
-	pub(super) fn completed(&mut self, timestamp: u128, now: Instant) -> (Duration, bool) {
-		let stalled = self.last.is_some_and(|last| now.saturating_duration_since(last) > STALL);
-		self.last = Some(now);
-
+	/// arrived against the window's best pace.
+	pub(super) fn completed(&mut self, timestamp: u128, now: Instant) -> Duration {
 		let base = *self.base.get_or_insert(now);
 		let arrival = now.saturating_duration_since(base);
 		let offset = arrival.as_micros() as i128 - timestamp as i128;
@@ -234,8 +253,7 @@ impl Timeliness {
 			self.window.push_back((slot, offset));
 		}
 		let lowest = self.window.front().map_or(offset, |&(_, lowest)| lowest);
-		let drift = Duration::from_micros((offset - lowest).min(u64::MAX as i128) as u64);
-		(drift, stalled)
+		Duration::from_micros((offset - lowest).min(u64::MAX as i128) as u64)
 	}
 }
 
@@ -253,8 +271,7 @@ mod tests {
 		for i in 0..frames {
 			let sent = interval * i as u32;
 			let media = sent.as_micros() as i128 * (1_000_000 + ppm as i128) / 1_000_000;
-			let (drift, stalled) = timeliness.completed(media as u128, start.saturating_add(sent + jitter(i)));
-			assert!(!stalled, "frame {i}");
+			let drift = timeliness.completed(media as u128, start.saturating_add(sent + jitter(i)));
 			counters.record(drift, 100);
 		}
 		counters.snapshot()
@@ -271,7 +288,9 @@ mod tests {
 	#[test]
 	fn a_skewed_clock_stays_in_the_lowest_bucket_over_an_hour() {
 		for ppm in [-100, 100] {
-			let histogram = run(ppm, Duration::from_millis(40), Duration::from_secs(3600), |_| Duration::ZERO);
+			let histogram = run(ppm, Duration::from_millis(40), Duration::from_secs(3600), |_| {
+				Duration::ZERO
+			});
 			assert_eq!(histogram.buckets()[0], histogram.total(), "{ppm} ppm");
 		}
 	}
@@ -282,7 +301,7 @@ mod tests {
 		let start = Instant::now();
 		let frame = |timeliness: &mut Timeliness, ms: u64, late: u64| {
 			let at = start.saturating_add(Duration::from_millis(ms + late));
-			timeliness.completed(ms as u128 * 1000, at).0
+			timeliness.completed(ms as u128 * 1000, at)
 		};
 		for ms in (0..10_000).step_by(20) {
 			assert_eq!(frame(&mut timeliness, ms, 0), Duration::ZERO);
@@ -302,15 +321,33 @@ mod tests {
 	#[test]
 	fn a_paused_publisher_records_a_stall_and_no_drift() {
 		let mut timeliness = Timeliness::default();
+		let arrivals = Arrivals::default();
 		let start = Instant::now();
 		let mut stalls = 0;
 		// Paused from 10 s to 40 s, then resuming on a timeline re-anchored to real time.
 		for ms in (0..10_000).chain(40_000..50_000).step_by(20) {
-			let (drift, stalled) = timeliness.completed(ms as u128 * 1000, start.saturating_add(Duration::from_millis(ms)));
-			assert_eq!(drift, Duration::ZERO, "{ms} ms");
-			stalls += stalled as u32;
+			let at = start.saturating_add(Duration::from_millis(ms));
+			assert_eq!(timeliness.completed(ms as u128 * 1000, at), Duration::ZERO, "{ms} ms");
+			stalls += arrivals.arrived(at) as u32;
 		}
 		assert_eq!(stalls, 1);
+	}
+
+	#[test]
+	fn a_sparse_track_is_no_stall_while_another_keeps_pace() {
+		let arrivals = Arrivals::default();
+		let start = Instant::now();
+		let at = |ms| start.saturating_add(Duration::from_millis(ms));
+		let mut stalls = 0;
+		for ms in (0..10_000).step_by(40) {
+			stalls += arrivals.arrived(at(ms)) as u32;
+			// A data track every 1.3 s, completing on its own task a little behind.
+			if ms % 1300 == 0 {
+				stalls += arrivals.arrived(at(ms.saturating_sub(5))) as u32;
+			}
+		}
+		assert_eq!(stalls, 0);
+		assert!(arrivals.arrived(at(11_100)), "every track silent for over a second");
 	}
 
 	#[test]

@@ -76,7 +76,8 @@
 //!   late each complete frame arrived against the track's best pace over the last
 //!   [`DRIFT_WINDOW`]; `timestamp_regressions` counts frames below the newest
 //!   timestamp of the group before theirs; `stalls` counts gaps longer than [`STALL`]
-//!   between complete frames. Groups a fill answers and untimed tracks are left out.
+//!   between complete frames of one publisher's broadcast, on any of its tracks. Groups a
+//!   fill answers and untimed tracks are left out.
 //! * `requests` ([`Presence`]): cumulative request/response admissions under the
 //!   label and tier at admission. [`Handle::request`] meters their traffic
 //!   without starting or ending a connected session.
@@ -190,8 +191,8 @@ pub use outcomes::{Failure, Failures, RefusalKind, Refusals};
 use outcomes::{FailureCounters, RefusalCounters};
 use routes::RouteCounters;
 pub use routes::{RouteClose, RouteCloses, RouteRefusal, RouteRefusals, Routes, Withdrawal, Withdrawals};
-use timeliness::HistogramCounters;
 pub(crate) use timeliness::Timing;
+use timeliness::{Arrivals, HistogramCounters};
 pub use timeliness::{DRIFT_WINDOW, Histogram, STALL};
 
 /// Cumulative atomic counters for a single `(tier, role)` on a broadcast.
@@ -575,7 +576,8 @@ pub struct Traffic {
 	/// Ingress only: the bytes of each complete frame of a live timed track, by how late
 	/// it arrived against the track's best pace over the last [`DRIFT_WINDOW`] (its
 	/// arrival minus its timestamp, less the lowest such offset in the window). A
-	/// publisher keeping pace stays in the lowest bucket; one falling behind climbs.
+	/// publisher sending each frame as it is due stays in the lowest bucket; a large frame
+	/// on a constant-rate link reads late by the time it takes to arrive.
 	#[serde(skip_serializing_if = "Histogram::is_empty")]
 	pub drift: Histogram,
 	/// Ingress only: frames of a live timed track whose timestamp falls below the newest
@@ -583,8 +585,10 @@ pub struct Traffic {
 	/// as B-frames do, is not counted.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub timestamp_regressions: u64,
-	/// Ingress only: gaps longer than [`STALL`] between two complete frames of a live
-	/// timed track. A track that sends less often than that counts each gap.
+	/// Ingress only: gaps longer than [`STALL`] between two complete frames of one
+	/// publisher's broadcast, on any of its live timed tracks: a publisher that stopped
+	/// sending. A sparse track is covered by the others; a broadcast whose timed tracks
+	/// all send less often than that counts each gap.
 	#[serde(skip_serializing_if = "is_zero")]
 	pub stalls: u64,
 }
@@ -1917,7 +1921,10 @@ impl Session {
 		let resolved = inner.resolve(&path);
 		Scope {
 			session: self.clone(),
-			resolved: Some(Box::new(Mutex::new(resolved))),
+			tagged: Some(Box::new(Tagged {
+				resolved: Mutex::new(resolved),
+				arrivals: matches!(side, Side::Subscriber).then(Arrivals::default),
+			})),
 			side,
 			path,
 			billed: false,
@@ -2043,8 +2050,8 @@ impl Meter {
 	}
 
 	/// A frame of `bytes` at `timestamp` completed at `now` on a live track's `timing`:
-	/// record its drift, and a stall if the track's previous frame completed more than
-	/// [`STALL`] before.
+	/// record its drift, and a stall if the broadcast's previous frame on any track
+	/// completed more than [`STALL`] before.
 	pub(crate) fn completed(&self, timing: &Timing, timestamp: Timestamp, bytes: u64, now: Instant) {
 		let Ok(media) = timestamp.as_micros() else {
 			return;
@@ -2055,10 +2062,10 @@ impl Meter {
 		let (Some(counters), Some(mut timeliness)) = (self.timeliness(), timing.lock()) else {
 			return;
 		};
-		let (drift, stalled) = timeliness.completed(media, now);
+		let drift = timeliness.completed(media, now);
 		drop(timeliness);
 		counters.drift.record(drift, bytes);
-		if stalled {
+		if timing.broadcast().is_some_and(|broadcast| broadcast.arrived(now)) {
 			counters.stalls.fetch_add(1, Ordering::Relaxed);
 		}
 	}
@@ -2260,16 +2267,24 @@ impl Bill {
 pub(crate) struct Scope {
 	/// The owning context: its tier, and the egress viewer refcount map.
 	session: Session,
-	/// The counters for `(path, tier)`, re-resolved when the session changes tier.
 	/// Per clone, so tracks sharing a broadcast never contend on the per-group path;
 	/// boxed to keep every track handle small. `None` for the no-op context.
-	resolved: Option<Box<Mutex<Resolved>>>,
+	tagged: Option<Box<Tagged>>,
 	side: Side,
 	/// Absolute broadcast path, used to key the viewer refcount and as the
 	/// `announced_bytes` length.
 	path: Path,
 	/// Whether a [`Bill`] counts the payload instead, so the meters handed out count none.
 	billed: bool,
+}
+
+/// A tagged [`Scope`]'s state.
+struct Tagged {
+	/// The counters for `(path, tier)`, re-resolved when the session changes tier.
+	resolved: Mutex<Resolved>,
+	/// On an ingress scope, when the broadcast last completed a live frame, shared by
+	/// every clone so all its tracks count one publisher's stalls.
+	arrivals: Option<Arrivals>,
 }
 
 /// A [`Scope`]'s counters and the session tier generation they belong to.
@@ -2284,10 +2299,12 @@ impl Clone for Scope {
 	fn clone(&self) -> Self {
 		Self {
 			session: self.session.clone(),
-			resolved: self
-				.resolved
-				.as_ref()
-				.map(|r| Box::new(Mutex::new(r.lock().unwrap_or_else(PoisonError::into_inner).clone()))),
+			tagged: self.tagged.as_ref().map(|tagged| {
+				Box::new(Tagged {
+					resolved: Mutex::new(tagged.resolved.lock().unwrap_or_else(PoisonError::into_inner).clone()),
+					arrivals: tagged.arrivals.clone(),
+				})
+			}),
 			side: self.side,
 			path: self.path.clone(),
 			billed: self.billed,
@@ -2300,7 +2317,17 @@ impl Scope {
 	/// scope's [`Meter`] counts nothing, but a tagged one's may count nothing either, when
 	/// the registry is disabled or excludes its path, so [`Meter::is_tracked`] decides.
 	pub(crate) fn is_tagged(&self) -> bool {
-		self.session.inner.is_some() && self.resolved.is_some()
+		self.session.inner.is_some() && self.tagged.is_some()
+	}
+
+	/// A fresh timeline for one of this broadcast's ingress tracks, empty unless the scope
+	/// is a tagged ingress one.
+	pub(crate) fn timing(&self) -> Timing {
+		self.tagged
+			.as_ref()
+			.and_then(|tagged| tagged.arrivals.clone())
+			.map(Timing::new)
+			.unwrap_or_default()
 	}
 
 	/// The counters for the session's current tier. Skips the registry unless the
@@ -2308,7 +2335,12 @@ impl Scope {
 	fn counters(&self) -> Option<Arc<TierCounters>> {
 		let inner = self.session.inner.as_ref()?;
 		let generation = inner.generation.load(Ordering::Acquire);
-		let mut resolved = self.resolved.as_ref()?.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut resolved = self
+			.tagged
+			.as_ref()?
+			.resolved
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
 		if resolved.generation != generation {
 			*resolved = inner.resolve(&self.path);
 		}
