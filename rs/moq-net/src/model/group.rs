@@ -8053,7 +8053,7 @@ mod test {
 		let mut consumer = producer.consume();
 		let mut created = Vec::new();
 		while let Some(frame) = consumer.read_frame().await.unwrap() {
-			created.push(frame.created().duration_since(start).as_millis());
+			created.push(frame.created.duration_since(start).as_millis());
 		}
 		assert_eq!(created, [0, 20, 40, 40], "stamped on completion, a batch at its write");
 	}

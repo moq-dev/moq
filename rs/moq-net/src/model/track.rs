@@ -41745,7 +41745,7 @@ mod test {
 				let first = first.finish().unwrap();
 				let original_copy = first.consume().with_range(4..).read_frame().await.unwrap().unwrap();
 				assert_eq!(
-					original_copy.created().duration_since(later_copy.created()),
+					original_copy.created.duration_since(later_copy.created),
 					Duration::from_millis(10)
 				);
 				assert_eq!(original_copy.payload.as_ptr(), later_copy.payload.as_ptr());
@@ -41976,7 +41976,7 @@ mod test {
 			"the relay does not recompress"
 		);
 		assert_eq!(
-			raw_head.created().duration_since(raw_live.created()),
+			raw_head.created.duration_since(raw_live.created),
 			Duration::from_millis(20)
 		);
 		let mut second = head.consume().with_meter(meter);
