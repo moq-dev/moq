@@ -31,8 +31,11 @@ packages, and an additive cut publishes patches under the current minor. Patch
 versions stay independent per package, including Rust: release-plz has no
 `version_group`.
 
-`kio`, `kio-macros`, `qmux`, and npm `@moq/qmux` keep their own version lines;
-`@moq/signals` joins the shared minor. New experiments start at `0.0.x`.
+`kio`, `kio-macros`, `kongest`, `kopus`, `kuic`, `qmux`, and npm `@moq/qmux` keep
+their own version lines, since a generic crate's version should move with its
+own changes, not with MoQ's API cuts; `@moq/signals` joins the shared minor.
+`kopus` stays exempt, despite `moq-audio` depending on it, until
+[opus-safe](/quest/m3/opus-safe/README.md) replaces its c2rust surface. New experiments start at `0.0.x`.
 Dart's `moq` wrapper keeps its own 0.x version too, since Dart is
 experimental: no interop client runs it and nobody has loaded it on iOS. An
 interop client or a passing iOS run ends the exemption. `moq_ffi` stays on the

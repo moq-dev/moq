@@ -1035,7 +1035,7 @@ struct MediaProducer {
 
 /// An importer for a container, which may publish several tracks.
 struct ContainerProducer {
-	import: moq_mux::import::Container<Extra>,
+	import: moq_mux::import::Demuxer<Extra>,
 }
 
 /// A byte-stream importer for one codec track, where frame boundaries are inferred.
@@ -1217,7 +1217,7 @@ impl MoqMediaContainerProducer {
 			))
 		})?;
 		let native = moq_mux::import::ContainerInit::new(init.format.0, init.data).with_timebase(timebase);
-		let import = moq_mux::import::Container::new(target, reserved, &native).map_err(|err| MoqError::Codec {
+		let import = moq_mux::import::Demuxer::new(target, reserved, &native).map_err(|err| MoqError::Codec {
 			reason: format!("init failed: {err}"),
 		})?;
 
@@ -1598,9 +1598,9 @@ fn media_frame(mut frame: moq_mux::container::Frame) -> MoqMediaFrame {
 fn media_container(
 	container: MoqContainer,
 	kind: moq_mux::container::Kind,
-) -> Result<moq_mux::catalog::hang::Container, MoqError> {
+) -> Result<moq_mux::catalog::hang::Wire, MoqError> {
 	let container: hang::catalog::Container = container.try_into()?;
-	moq_mux::catalog::hang::Container::new(&container, kind).map_err(|e| MoqError::Codec {
+	moq_mux::catalog::hang::Wire::new(&container, kind).map_err(|e| MoqError::Codec {
 		reason: format!("invalid container: {e}"),
 	})
 }
@@ -1645,7 +1645,7 @@ impl From<moq_mux::container::Read> for MoqMediaRead {
 			},
 			moq_mux::container::Read::Gap { timestamp, duration } => Self::Gap {
 				timestamp: timestamp.into(),
-				duration: crate::ffi::gap(duration),
+				duration: crate::ffi::duration(duration),
 			},
 			moq_mux::container::Read::End { end, .. } => Self::End { end: end.into() },
 		}
@@ -1655,12 +1655,13 @@ impl From<moq_mux::container::Read> for MoqMediaRead {
 /// Reads encoded frames and the breaks between them from a live media track.
 #[derive(uniffi::Object)]
 pub struct MoqMediaTrackConsumer {
-	reads: Polled<moq_mux::container::Consumer<moq_mux::catalog::hang::Container>>,
+	reads: Polled<moq_mux::container::Consumer<moq_mux::catalog::hang::Wire>>,
 }
 
 #[cfg(test)]
 mod read_tests {
 	use super::*;
+	use moq_net::frame::Frame;
 	use std::time::Duration;
 
 	/// A group of `track` whose first frame is `payload` at `at`, in the hang `legacy` container.
@@ -1676,7 +1677,7 @@ mod read_tests {
 		}
 		.encode(&mut encoded)
 		.unwrap();
-		track.create_group(at, encoded.freeze()).unwrap()
+		track.create_group(Frame::new(at, encoded.freeze())).unwrap()
 	}
 
 	const WARMUP: Duration = Duration::from_millis(300);
@@ -1831,13 +1832,13 @@ mod read_tests {
 #[derive(uniffi::Object)]
 pub struct MoqMediaGroupConsumer {
 	start: u64,
-	reads: Polled<moq_mux::container::GroupConsumer<moq_mux::catalog::hang::Container>>,
+	reads: Polled<moq_mux::container::GroupConsumer<moq_mux::catalog::hang::Wire>>,
 }
 
 impl MoqMediaGroupConsumer {
 	fn from_inner(
 		group: moq_net::group::Consumer,
-		container: moq_mux::catalog::hang::Container,
+		container: moq_mux::catalog::hang::Wire,
 		driver: crate::ffi::Background,
 	) -> Self {
 		let inner = moq_mux::container::GroupConsumer::new(group, container);
@@ -2055,6 +2056,7 @@ impl MoqMediaGroupConsumer {
 #[cfg(test)]
 mod catalog_tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	#[test]
 	fn catalog_handle_keeps_no_broadcast_open() {
@@ -2140,7 +2142,9 @@ mod catalog_tests {
 			.unwrap();
 			for ms in [1_000, 2_000, 3_000] {
 				let at = moq_net::Timestamp::from_millis(ms).unwrap();
-				let group = track.append_group(at, format!(r#"{{"app":{ms}}}"#)).unwrap();
+				let group = track
+					.append_group(Frame::new(at, format!(r#"{{"app":{ms}}}"#)))
+					.unwrap();
 				group.finish().unwrap();
 			}
 			drop(track.finish().unwrap());
@@ -2234,17 +2238,18 @@ mod timebase_tests {
 			audio_chunks.write(fragment(&audio, 3602, 2).to_vec()).unwrap();
 			let mut readers = Vec::new();
 			let snapshot = catalog.snapshot();
-			let containers =
-				snapshot
-					.video
-					.renditions
-					.into_iter()
-					.map(|(name, config)| (name, moq_mux::catalog::hang::Container::try_from(&config).unwrap()))
-					.chain(
-						snapshot.audio.renditions.into_iter().map(|(name, config)| {
-							(name, moq_mux::catalog::hang::Container::try_from(&config).unwrap())
-						}),
-					);
+			let containers = snapshot
+				.video
+				.renditions
+				.into_iter()
+				.map(|(name, config)| (name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap()))
+				.chain(
+					snapshot
+						.audio
+						.renditions
+						.into_iter()
+						.map(|(name, config)| (name, moq_mux::catalog::hang::Wire::try_from(&config).unwrap())),
+				);
 			for (name, container) in containers {
 				let track = consumer
 					.track(&name)

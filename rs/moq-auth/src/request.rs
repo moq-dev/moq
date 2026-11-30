@@ -21,10 +21,8 @@ pub struct Request {
 	/// Random 128-bit hex, unique per session; the key every event for it shares.
 	pub id: String,
 
-	/// The attached credential this event concerns; absent for the connection itself.
-	pub auth: Option<String>,
-
-	/// Which lifecycle event this is, with what an `end` carries.
+	/// Which lifecycle event this is, with the attached credential it concerns and what an
+	/// `end` carries.
 	#[serde(flatten)]
 	pub event: Event,
 
@@ -111,12 +109,8 @@ impl Request {
 	/// Set the remaining fields on the returned value; the struct is
 	/// `#[non_exhaustive]`, so this stays the way to build one as fields are added.
 	pub fn new(node: impl Into<String>, transport: Transport, path: impl Into<String>) -> Self {
-		let mut bytes = [0u8; 16];
-		rind::rand::fill(&mut bytes).expect("failed to generate a session id");
-		let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
 		Self {
-			id,
-			auth: None,
+			id: random_id(),
 			event: Event::Connect,
 			node: node.into(),
 			relay: None,
@@ -134,6 +128,13 @@ impl Request {
 			tls: None,
 		}
 	}
+}
+
+/// A random 128-bit hex id, naming a session or a credential attached to one.
+pub(crate) fn random_id() -> String {
+	let mut bytes = [0u8; 16];
+	rind::rand::fill(&mut bytes).expect("failed to generate a session id");
+	bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A credential a client presented, unparsed: a SETUP Token (an `AUTHORIZATION TOKEN` on
@@ -163,6 +164,10 @@ impl Token {
 
 /// The lifecycle moment a [`Request`] reports.
 ///
+/// A credential attached to a connection has its own lifecycle, named by `auth`: required
+/// on its [`Attach`](Self::Attach) and carried by its revalidations and end. An event
+/// without `auth` concerns the connection itself, whose end ends every attachment.
+///
 /// A server refuses an event it does not know: the grant answers the question the
 /// event asks, and a server that guesses answers a question nobody asked.
 #[serde_as]
@@ -173,9 +178,16 @@ pub enum Event {
 	/// A session was accepted and asks to be admitted.
 	Connect,
 	/// The grant asked to be re-checked on its cadence.
-	Revalidate,
-	/// The session closed.
+	Revalidate {
+		/// The attached credential re-checked; absent for the connection itself.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		auth: Option<String>,
+	},
+	/// The session, or a credential attached to it, closed.
 	End {
+		/// The attached credential that ended; absent when the connection did.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		auth: Option<String>,
 		/// Why it closed.
 		reason: Reason,
 		/// How long it was admitted.
@@ -184,8 +196,23 @@ pub enum Event {
 		/// What it moved.
 		bytes: Bytes,
 	},
-	/// Another credential asks to join the connection, identified by `auth`.
-	Attach,
+	/// Another credential asks to join the connection.
+	Attach {
+		/// The attached credential's own identity, random 128-bit hex, which its
+		/// revalidations and end carry.
+		auth: String,
+	},
+}
+
+impl Event {
+	/// The attached credential this event concerns, `None` for the connection itself.
+	pub fn auth(&self) -> Option<&str> {
+		match self {
+			Self::Connect => None,
+			Self::Attach { auth } => Some(auth),
+			Self::Revalidate { auth } | Self::End { auth, .. } => auth.as_deref(),
+		}
+	}
 }
 
 /// How a session reached the relay, including QUIC, relay HTTP, and gateways.
@@ -363,6 +390,7 @@ mod tests {
 	fn end_carries_its_facts_beside_the_rest() {
 		let mut request = request();
 		request.event = Event::End {
+			auth: None,
 			reason: Reason::Session("disconnected".into()),
 			duration: Duration::from_millis(1500),
 			bytes: Bytes { sent: 10, received: 20 },
@@ -373,6 +401,56 @@ mod tests {
 		assert_eq!(json["duration"], 1.5);
 		assert_eq!(json["bytes"]["sent"], 10);
 		assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+	}
+
+	/// An attachment's identity sits beside the rest on the wire, on its attach,
+	/// revalidations, and end, and never on the connection's own events.
+	#[test]
+	fn an_attachment_names_itself_on_every_event() {
+		let attachment = || Some("attachment".to_string());
+		let reason = Reason::Dropped;
+		let (duration, bytes) = (Duration::ZERO, Bytes::default());
+		for (event, auth) in [
+			(Event::Connect, None),
+			(
+				Event::Attach {
+					auth: "attachment".into(),
+				},
+				attachment(),
+			),
+			(Event::Revalidate { auth: attachment() }, attachment()),
+			(Event::Revalidate { auth: None }, None),
+			(
+				Event::End {
+					auth: attachment(),
+					reason: reason.clone(),
+					duration,
+					bytes,
+				},
+				attachment(),
+			),
+			(
+				Event::End {
+					auth: None,
+					reason: reason.clone(),
+					duration,
+					bytes,
+				},
+				None,
+			),
+		] {
+			let mut request = request();
+			request.event = event;
+			assert_eq!(request.event.auth(), auth.as_deref());
+			let json = serde_json::to_value(&request).unwrap();
+			assert_eq!(json.get("auth").and_then(|auth| auth.as_str()), auth.as_deref());
+			assert_eq!(serde_json::from_value::<Request>(json).unwrap(), request);
+			assert!(format!("{request:?}").contains("attachment") == auth.is_some());
+		}
+		// An attach without its identity is malformed.
+		let mut json = serde_json::to_value(request()).unwrap();
+		json["event"] = "attach".into();
+		assert!(serde_json::from_value::<Request>(json).is_err());
 	}
 
 	/// The exact bytes `js/auth/src/interop.test.ts` parses, so both languages read
@@ -386,6 +464,7 @@ mod tests {
 		request.implementation = Some("moq-net-js/0.4.2".into());
 		request.relay = Some("moq-relay/0.22.0".into());
 		request.event = Event::End {
+			auth: None,
 			reason: Reason::Expired,
 			duration: Duration::from_millis(1500),
 			bytes: Bytes { sent: 10, received: 20 },
@@ -396,6 +475,7 @@ mod tests {
 		);
 
 		request.event = Event::End {
+			auth: None,
 			reason: Reason::Invalid,
 			duration: Duration::from_millis(1500),
 			bytes: Bytes { sent: 10, received: 20 },

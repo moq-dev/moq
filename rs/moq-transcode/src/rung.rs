@@ -23,6 +23,7 @@
 //! an output group fetches that key from the source, and a player switching
 //! renditions, the source's included, lands on the same content.
 
+use moq_net::frame::Frame;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
@@ -113,8 +114,8 @@ impl Rung {
 		Pipeline::new(self, session).await
 	}
 
-	fn container(&self) -> Result<moq_mux::catalog::hang::Container, Error> {
-		Ok(moq_mux::catalog::hang::Container::try_from(&self.config)?)
+	fn container(&self) -> Result<moq_mux::catalog::hang::Wire, Error> {
+		Ok(moq_mux::catalog::hang::Wire::try_from(&self.config)?)
 	}
 
 	/// An encoder producing this rung's rendition, scaling what it is fed to the
@@ -1053,7 +1054,7 @@ fn abandon(sequence: u64) -> Result<(), Error> {
 /// feed instead; see [`live`].)
 async fn transcode_group(
 	pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	source: &mut moq_net::group::Consumer,
 	mut output: Writing,
 	active: &crate::active::Guard,
@@ -1075,7 +1076,7 @@ async fn transcode_group(
 
 async fn transcode_group_inner(
 	mut pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	source: &mut moq_net::group::Consumer,
 	output: &mut moq_net::group::Producer,
 	active: &crate::active::Guard,
@@ -1136,7 +1137,7 @@ fn claim_drain(
 		}
 		let size = encoded.payload.len() as u64;
 		let start = key_time(output.1, producer.info().timescale)?;
-		match producer.claim_group(start, encode(encoded)?)? {
+		match producer.claim_group(Frame::new(start, encode(encoded)?))? {
 			Some(group) => {
 				output.0 = Some(group);
 				active.produced(1, size);
@@ -1164,7 +1165,7 @@ fn write(
 		// picture's presentation time, which a composition offset can put past the key.
 		None => {
 			let start = key_time(output.start, output.timescale())?;
-			output.write_frame(start, encode(encoded)?)?;
+			output.write_frame(Frame::new(start, encode(encoded)?))?;
 		}
 		Some(_) => hang::container::Frame {
 			timestamp: encoded.timestamp,
@@ -1365,6 +1366,7 @@ fn scale_hint(size: moq_video::Size, output: moq_video::Output) -> Option<moq_vi
 mod tests {
 	use super::*;
 	use crate::testing::*;
+	use moq_net::frame::Frame;
 	use moq_video::Output;
 
 	/// A 160x120 software rung of an idle source, with the source and the
@@ -1404,8 +1406,14 @@ mod tests {
 			config,
 			scale: hang::container::TIMESCALE,
 			transcode: crate::Config {
-				encoder: moq_video::encode::Kind::Software,
-				decoder: moq_video::decode::Kind::Software,
+				encoder: crate::Encoder {
+					backend: moq_video::encode::Backend::Software,
+					..Default::default()
+				},
+				decoder: crate::Decoder {
+					backend: moq_video::decode::Backend::Software,
+					..Default::default()
+				},
 				..Default::default()
 			},
 			active,
@@ -1436,7 +1444,7 @@ mod tests {
 		// A live group past it, so the reader asks for the history before it.
 		track.start_at(10).unwrap();
 		track
-			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -1447,8 +1455,8 @@ mod tests {
 		let active = rung.active.attach(&rung.rendition);
 		let encoded = |ms| {
 			moq_video::encode::Encoded::new(
-				bytes::Bytes::from_static(b"x"),
 				moq_net::Timestamp::from_millis(ms).unwrap(),
+				bytes::Bytes::from_static(b"x"),
 				false,
 			)
 		};
@@ -1496,7 +1504,7 @@ mod tests {
 		let mut reader = track.subscribe(ascending(7));
 		track.start_at(10).unwrap();
 		let live = track
-			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap();
 		live.finish().unwrap();
 		let waiter = kio::Waiter::noop();
@@ -1630,7 +1638,10 @@ mod tests {
 		// The source's handler leaves a group it has yet to produce unanswered, as a recording does.
 		let source_fills = video.requests();
 		video
-			.append_group(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
+			.append_group(Frame::new(
+				moq_net::Timestamp::from_micros(0).unwrap(),
+				bytes::Bytes::new(),
+			))
 			.unwrap()
 			.finish()
 			.unwrap();
@@ -1903,14 +1914,20 @@ mod tests {
 		let empty = held == Held::Empty;
 		if !empty {
 			let first = video
-				.append_group(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(0).unwrap(),
+					bytes::Bytes::new(),
+				))
 				.unwrap();
 			match held {
 				Held::Paused => drop(first.finish_at(1_000_000).unwrap()),
 				_ => drop(first.finish().unwrap()),
 			}
 			video
-				.append_group(moq_net::Timestamp::from_micros(HOUR).unwrap(), bytes::Bytes::new())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(HOUR).unwrap(),
+					bytes::Bytes::new(),
+				))
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -1958,7 +1975,10 @@ mod tests {
 			// As a media producer's first group does, saying nothing came before it.
 			video.skip_groups(0..HOUR + 1);
 			video
-				.append_group(moq_net::Timestamp::from_micros(HOUR + 1).unwrap(), bytes::Bytes::new())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_micros(HOUR + 1).unwrap(),
+					bytes::Bytes::new(),
+				))
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -2009,7 +2029,7 @@ mod tests {
 		);
 		track.start_at(10).unwrap();
 		let live = track
-			.create_group(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(10).unwrap(), &b"x"[..]))
 			.unwrap();
 		live.finish().unwrap();
 		let waiter = kio::Waiter::noop();
@@ -2023,7 +2043,7 @@ mod tests {
 
 		// The live path delivers group 7, and the reader never reads again to pick it up.
 		let seven = track
-			.create_group(moq_net::Timestamp::from_millis(7).unwrap(), &b"x"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_millis(7).unwrap(), &b"x"[..]))
 			.unwrap();
 		seven.finish().unwrap();
 
@@ -2181,8 +2201,8 @@ mod tests {
 		let frame = |color: Color, micros| {
 			let i420 = moq_video::I420::new(size, vec![128; size.pixels() as usize * 3 / 2]).unwrap();
 			moq_video::Frame::new(
-				moq_video::Surface::I420(i420.with_color(color)),
 				moq_net::Timestamp::from_micros(micros).unwrap(),
+				moq_video::Surface::I420(i420.with_color(color)),
 			)
 		};
 		let pq = Color {
@@ -2226,8 +2246,8 @@ mod tests {
 		let hd = moq_video::Size::new(1280, 720);
 		let i420 = moq_video::I420::new(hd, vec![128; hd.pixels() as usize * 3 / 2]).unwrap();
 		let frame = moq_video::Frame::new(
-			moq_video::Surface::I420(i420),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			moq_video::Surface::I420(i420),
 		);
 
 		let mut encoder = Encoder::default();
@@ -2302,13 +2322,13 @@ mod tests {
 		// The second frame cannot be expressed in the container's timescale, so it
 		// fails to write while the first is already on the group.
 		let good = moq_video::encode::Encoded::new(
-			Bytes::from_static(b"hello"),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			Bytes::from_static(b"hello"),
 			true,
 		);
 		let bad = moq_video::encode::Encoded::new(
-			Bytes::from_static(b"world"),
 			moq_net::Timestamp::from_secs(1 << 60).unwrap(),
+			Bytes::from_static(b"world"),
 			false,
 		);
 

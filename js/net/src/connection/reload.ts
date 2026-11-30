@@ -59,8 +59,9 @@ type Signed = { tokens: readonly string[]; left: Duration } | Extract<Answer, { 
  * including an attempt that outlives {@link ConnectProps.timeout}, until
  * {@link Backoff.timeout} runs out, whatever the error, an auth rejection included; only a
  * refused GOAWAY redirect stops the current URL sooner. A new URL or a disable/re-enable starts another sequence.
- * Tokens from {@link Dials} retry from the first failure too: each dial asks the app, which
- * reads why the last one failed and stops the URL by failing the dial.
+ * Tokens from {@link Dials} fail fast the same way, with the failure on the connection's `error`
+ * rather than a dial; once a session was established, each redial asks the app, which reads why
+ * the last one failed on {@link Dial.failure} and stops the URL by failing the dial.
  *
  * A GOAWAY off a session that outlived {@link Backoff.healthy} migrates at once, unless it
  * sends the connection back to an endpoint that already redirected it elsewhere and the
@@ -215,8 +216,8 @@ export type ReloadStatus = "connecting" | "connected" | "disconnected";
  * {@link Backoff}), a failed attempt or a closed session sets {@link Reload.error}
  * rather than retrying, so a setup mistake such as an
  * untrusted certificate or no version in common surfaces at once. A page opened before its
- * relay is reachable therefore stays disconnected until a new URL or a disable/re-enable.
- * With {@link Dials}, which ask the app at every dial, it backs off and asks again instead.
+ * relay is reachable therefore stays disconnected until a new URL or a disable/re-enable,
+ * {@link Dials} included.
  *
  * @internal
  */
@@ -764,8 +765,8 @@ export class Reload {
 					if (ended === null || ended instanceof Error) {
 						// Until a session was established, a close stops the URL as a failed attempt
 						// does: it is how a relay refuses a live session before accepting its credential.
-						// No error kind is read. With Dials, the next dial's answer decides instead.
-						if (this.#establishedHref !== href && !this.#dials) {
+						// No error kind is read.
+						if (this.#establishedHref !== href) {
 							console.warn(`connection closed, not retrying: ${ended ? reason(ended) : "no error"}`);
 							current = undefined;
 							this.#serve(undefined);
@@ -854,8 +855,7 @@ export class Reload {
 
 				// Attempts fail fast until a session was established: a URL whose peer never accepted
 				// one is more likely misconfigured than restarting, and only the app can fix that.
-				// With Dials the app is asked at every dial anyway, so its answer decides.
-				if (this.#establishedHref !== href && !this.#dials) {
+				if (this.#establishedHref !== href) {
 					console.warn("connection failed, not retrying:", err);
 					this.#giveUp(error(err));
 					return;

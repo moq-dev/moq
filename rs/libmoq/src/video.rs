@@ -61,15 +61,15 @@ pub enum moq_video_codec {
 #[repr(C)]
 #[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
 #[derive(Clone, Copy, Debug)]
-pub enum moq_video_encoder_kind {
+pub enum moq_video_encoder_backend {
 	/// Prefer a platform hardware encoder, falling back to software.
-	MOQ_VIDEO_ENCODER_KIND_AUTO = 0,
+	MOQ_VIDEO_ENCODER_BACKEND_AUTO = 0,
 	/// Hardware only; fails if none is available.
-	MOQ_VIDEO_ENCODER_KIND_HARDWARE = 1,
+	MOQ_VIDEO_ENCODER_BACKEND_HARDWARE = 1,
 	/// Software only (openh264, H.264 only).
-	MOQ_VIDEO_ENCODER_KIND_SOFTWARE = 2,
+	MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE = 2,
 	/// A specific backend, named by `moq_video_encoder_output::encoder`.
-	MOQ_VIDEO_ENCODER_KIND_NAMED = 3,
+	MOQ_VIDEO_ENCODER_BACKEND_NAMED = 3,
 }
 
 /// An exact video frame rate in frames per second.
@@ -111,10 +111,10 @@ pub struct moq_video_encoder_output {
 	/// this often, rounded to whole frames, so a subscriber joining mid-stream
 	/// waits at most this long before it can decode. 0 uses 2 seconds.
 	pub join_us: u64,
-	/// `moq_video_encoder_kind` discriminant.
-	pub kind: u32,
+	/// `moq_video_encoder_backend` discriminant.
+	pub backend: u32,
 	/// Backend name, UTF-8, e.g. `"videotoolbox"`, `"nvenc"`, `"mediafoundation"`,
-	/// `"openh264"`. Read only when `kind` is `MOQ_VIDEO_ENCODER_KIND_NAMED`.
+	/// `"openh264"`. Read only when `backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
 	pub encoder: *const c_char,
 	/// The length in bytes of `encoder`.
 	pub encoder_len: usize,
@@ -388,7 +388,7 @@ impl VideoEncoder {
 			}
 			moq_video_pixel_format::MOQ_VIDEO_PIXEL_FORMAT_RGBA => moq_video::Surface::rgba(data, size)?,
 		};
-		let frame = moq_video::Frame::new(surface, timestamp);
+		let frame = moq_video::Frame::new(timestamp, surface);
 		Ok(block_on(self.producer.write(frame))?)
 	}
 
@@ -542,8 +542,10 @@ impl Video {
 						output,
 						pixels: OnceLock::new(),
 					})),
-					Some(moq_video::decode::Read::Gap { timestamp, duration }) => Read::gap(timestamp, duration)?,
-					Some(moq_video::decode::Read::End { end }) => Read::end(end),
+					Some(moq_video::decode::Read::Gap { timestamp, duration, .. }) => Read::gap(timestamp, duration)?,
+					Some(moq_video::decode::Read::End { end, .. }) => Read::end(end),
+					// A read this binding predates carries nothing its callback can report.
+					Some(_) => continue,
 					None => return Ok(()),
 				},
 			};
@@ -621,15 +623,15 @@ fn codec_from_u32(value: u32) -> Result<moq_video::encode::Codec, Error> {
 
 /// # Safety
 /// - `output->encoder` must point to `output->encoder_len` bytes of UTF-8 when
-///   `output->kind` is `MOQ_VIDEO_ENCODER_KIND_NAMED`.
-unsafe fn encoder_kind(output: &moq_video_encoder_output) -> Result<moq_video::encode::Kind, Error> {
-	use moq_video::encode::Kind;
-	Ok(match output.kind {
-		v if v == moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_AUTO as u32 => Kind::Auto,
-		v if v == moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_HARDWARE as u32 => Kind::Hardware,
-		v if v == moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32 => Kind::Software,
-		v if v == moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_NAMED as u32 => {
-			Kind::Named(unsafe { ffi::parse_str(output.encoder, output.encoder_len)? }.to_string())
+///   `output->backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
+unsafe fn encoder_backend(output: &moq_video_encoder_output) -> Result<moq_video::encode::Backend, Error> {
+	use moq_video::encode::Backend;
+	Ok(match output.backend {
+		v if v == moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_AUTO as u32 => Backend::Auto,
+		v if v == moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_HARDWARE as u32 => Backend::Hardware,
+		v if v == moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32 => Backend::Software,
+		v if v == moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_NAMED as u32 => {
+			Backend::Named(unsafe { ffi::parse_str(output.encoder, output.encoder_len)? }.to_string())
 		}
 		_ => return Err(Error::InvalidCode),
 	})
@@ -638,7 +640,7 @@ unsafe fn encoder_kind(output: &moq_video_encoder_output) -> Result<moq_video::e
 /// The pixel layout and encoder configuration `input` and `output` describe.
 ///
 /// # Safety
-/// - As [encoder_kind], for `output`.
+/// - As [encoder_backend], for `output`.
 pub(crate) unsafe fn encoder_config(
 	input: &moq_video_encoder_input,
 	output: &moq_video_encoder_output,
@@ -648,7 +650,7 @@ pub(crate) unsafe fn encoder_config(
 		.map_err(|err| Error::InvalidConfig(format!("invalid framerate: {err}")))?;
 	let mut config = moq_video::encode::Config::new(input.width, input.height, framerate);
 	config.codec = codec_from_u32(output.codec)?;
-	config.kind = unsafe { encoder_kind(output)? };
+	config.backend = unsafe { encoder_backend(output)? };
 	// The C ABI spells an unset knob as 0, which neither field accepts as a real
 	// value: a zero bitrate or join is the default, not a request.
 	config.bitrate = (output.bitrate != 0).then(|| moq_net::bandwidth::Rate::from_bps(output.bitrate));
@@ -671,7 +673,7 @@ pub(crate) unsafe fn encoder_config(
 /// # Safety
 /// - `input` / `output` must point to fully populated structs.
 /// - `output->encoder` must point to `output->encoder_len` bytes of UTF-8 when
-///   `output->kind` is `MOQ_VIDEO_ENCODER_KIND_NAMED`.
+///   `output->backend` is `MOQ_VIDEO_ENCODER_BACKEND_NAMED`.
 /// - `options` may be NULL, or must point at a readable [`moq_video_encode_options`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn moq_encode_video(
@@ -1045,7 +1047,7 @@ pub unsafe extern "C" fn moq_decode_video(
 		// Only VideoToolbox decodes into a `CVPixelBuffer`: a software fallback would hand out
 		// CPU pixels with neither `data` nor `surface` to read them by, so fail instead.
 		if raw.surface {
-			options.decoder.kind = moq_video::decode::Kind::Named("videotoolbox".into());
+			options.decoder.backend = moq_video::decode::Backend::Named("videotoolbox".into());
 		}
 		// A backend with a hardware scaler (NVDEC) honors this for free; the
 		// delivery loop still enforces it, since other backends ignore it.

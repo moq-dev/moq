@@ -411,7 +411,7 @@ impl Stream {
 			},
 		};
 		let surface = self.output.convert(frame.surface)?;
-		Ok(Some(Frame::new(surface, frame.timestamp)))
+		Ok(Some(Frame::new(frame.timestamp, surface)))
 	}
 
 	/// How many captured frames no [`read`](Self::read) returned, because a newer one replaced

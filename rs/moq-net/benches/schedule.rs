@@ -36,9 +36,9 @@ mod track {
 	pub use moq_net::track::Order;
 }
 
-// Keeps moq-quic's own formatting.
+// Keeps kuic's own formatting.
 #[rustfmt::skip]
-#[path = "../../moq-quic/src/connection/streams/schedule.rs"]
+#[path = "../../kuic/src/connection/streams/schedule.rs"]
 #[allow(dead_code, reason = "the bench compiles the private module from source and uses only part of it")]
 mod schedule;
 

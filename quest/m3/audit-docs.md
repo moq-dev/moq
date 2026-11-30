@@ -11,7 +11,7 @@ Baseline: 2026-11-23 at `890ea4e531` (before the 0.22.0 cut). Previous run: [moq
 ### Check first
 
 - Stale claims: walk commits since `890ea4e531` and pages no recent PR touched (`js/msf/README.md`, `rs/moq-loc/README.md`, `rs/moq-msf/README.md`, `doc/concept/use-case/distribution.md`, `doc/setup/troubleshooting.md`). After 0.22 finalizes `moq-lite-07`, verify no doc still says `moq-lite-07-wip` is opt-in.
-- Rust missing docs: 8 published crates lacked `#![warn(missing_docs)]` at `890ea4e531`: `moq-audio`, `moq-congestion`, `moq-gst`, `moq-sock`, `moq-v4l`, `moq-vaapi`, `moq-video`, `qmux`. Count undocumented items with `cargo rustdoc -p <crate> --lib --all-features -- -W missing_docs`. Whether `moq-v4l`'s generated `sys` bindings earn docs is still undecided.
+- Rust missing docs: 8 published crates lacked `#![warn(missing_docs)]` at `890ea4e531`: `moq-audio`, `kongest`, `moq-gst`, `moq-sock`, `moq-v4l`, `moq-vaapi`, `moq-video`, `qmux`. Count undocumented items with `cargo rustdoc -p <crate> --lib --all-features -- -W missing_docs`. Whether `moq-v4l`'s generated `sys` bindings earn docs is still undecided.
 - JS docs: TypeDoc fails on warnings but not on undocumented exports; check exported symbols in `js/*/src/` beyond index re-exports.
 - Links: GET (not HEAD) every external URL in `doc/` and `README.md` with a browser User-Agent; verify crates on `crates.io/api/v1/crates/<name>` and npm packages on `registry.npmjs.org/<pkg>`, especially the newly published 0.22 pages and packages once the cut lands.
 - CLI and GStreamer: verify shell invocations in `doc/`, `README.md`, and `rs/moq-cli/README.md` parse with `--help` appended, and that `doc/bin/gstreamer.md` properties match `rs/moq-gst` (all matched at `890ea4e531`).

@@ -20,6 +20,7 @@ use crate::session::{
 	MoqBackoff, MoqCongestionControl, MoqConnectionPhase, MoqQuicConfig, MoqWebSocketConfig, moq_client_defaults,
 	moq_versions,
 };
+use moq_net::frame::Frame;
 
 use std::future::Future;
 use std::sync::Arc;
@@ -2402,7 +2403,7 @@ fn camera(track: Option<String>) -> crate::video::MoqVideoProducerOptions {
 			codec: crate::video::MoqVideoCodec::h264(),
 			bitrate: None,
 			join: None,
-			kind: crate::video::MoqVideoEncoderKind::Software,
+			backend: crate::video::MoqVideoEncoderBackend::Software,
 		},
 		track,
 		bandwidth: None,
@@ -2991,7 +2992,10 @@ async fn track_read_frame_passes_an_aborted_group() {
 	wait_group_acquired(cut.group().demand()).await;
 	cut.abort(moq_net::Error::App(409)).unwrap();
 	let next = track
-		.append_group(moq_net::Timestamp::from_millis(1).unwrap(), b"next".as_slice())
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"next".as_slice(),
+		))
 		.unwrap();
 	next.finish().unwrap();
 	let frame = kio::clock::timeout(TIMEOUT, read)
@@ -3066,7 +3070,7 @@ async fn fetches_cached_media_group_and_decodes_container() {
 	let consumer = MoqBroadcastConsumer::new(broadcast.consume());
 	let mut media = moq_mux::container::Producer::new(
 		track,
-		moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 	);
 
 	media
@@ -3140,8 +3144,7 @@ async fn fetch_media_group_decodes_multiple_cmaf_samples() {
 	let muxer = moq_mux::container::fmp4::Muxer::video(&config).unwrap();
 	let init = muxer.init().unwrap().expect("VP8 init should be available");
 	let catalog_container = hang::catalog::Container::Cmaf { init: init.clone() };
-	let container =
-		moq_mux::catalog::hang::Container::new(&catalog_container, moq_mux::container::Kind::Video).unwrap();
+	let container = moq_mux::catalog::hang::Wire::new(&catalog_container, moq_mux::container::Kind::Video).unwrap();
 
 	let broadcast = moq_net::broadcast::Info::new().produce();
 	// A CMAF track counts in its init's ticks. The group outlives its end, which a finished
@@ -3235,15 +3238,15 @@ fn open_legacy(
 	payload: &'static [u8],
 ) -> moq_net::group::Producer {
 	let at = moq_net::Timestamp::from_micros(transport_us).unwrap();
-	track.append_group(at, legacy(media_us, payload)).unwrap()
+	track.append_group(Frame::new(at, legacy(media_us, payload))).unwrap()
 }
 
 fn write_legacy(group: &mut moq_net::group::Producer, transport_us: u64, media_us: u64, payload: &'static [u8]) {
 	group
-		.write_frame(
+		.write_frame(Frame::new(
 			moq_net::Timestamp::from_micros(transport_us).unwrap(),
 			legacy(media_us, payload),
-		)
+		))
 		.unwrap();
 }
 
@@ -3357,10 +3360,10 @@ async fn media_group_fails_loudly_on_bad_containers() {
 	let (_broadcast, track, consumer) = legacy_track().await;
 	// A truncated varint timestamp: the 2-byte form with only its first byte.
 	let _group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_micros(1).unwrap(),
 			bytes::Bytes::from_static(&[0x40]),
-		)
+		))
 		.unwrap();
 
 	let raw = recv_raw_group(&consumer).await;
@@ -3379,16 +3382,16 @@ async fn media_group_decodes_endpoints_by_role() {
 	let (broadcast, track, consumer) = legacy_track().await;
 	// A zero CTS before the payload, then an endpoint object carrying only its CTS.
 	let mut group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_micros(0).unwrap(),
 			bytes::Bytes::from_static(&[0x00, b'a']),
-		)
+		))
 		.unwrap();
 	group
-		.write_frame(
+		.write_frame(Frame::new(
 			moq_net::Timestamp::from_micros(20_000).unwrap(),
 			bytes::Bytes::from_static(&[0x00]),
-		)
+		))
 		.unwrap();
 	group.finish().unwrap();
 
@@ -4255,7 +4258,7 @@ async fn media_consumers_follow_a_rendition_track_in_a_sibling_broadcast() {
 			.unwrap();
 		let mut media = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		media
 			.write(moq_mux::container::Frame {
@@ -4783,7 +4786,7 @@ async fn video_raw_publish_consume() {
 				join: None,
 				// Software so the test is deterministic everywhere: `Auto` would
 				// reach for a hardware backend that CI runners don't have.
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -4912,7 +4915,7 @@ async fn video_decode_frame_ownership() {
 				bitrate: None,
 				join: None,
 				// Software so the encode is deterministic everywhere.
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5066,7 +5069,7 @@ async fn video_decode_start() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: None,
 				join: None,
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: Some("camera".into()),
 			bandwidth: None,
@@ -5192,7 +5195,7 @@ async fn video_raw_publish_from_many_threads() {
 				// encoder opened at, which openh264 requires.
 				bitrate: Some(1_000_000),
 				join: None,
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: None,
 			bandwidth: None,
@@ -5275,7 +5278,7 @@ async fn video_raw_publish_rejects_bad_frames() {
 		codec: MoqVideoCodec::h264(),
 		bitrate: None,
 		join: None,
-		kind: MoqVideoEncoderKind::Software,
+		backend: MoqVideoEncoderBackend::Software,
 	};
 
 	// A zero framerate is rejected before any track is advertised.
@@ -6137,7 +6140,10 @@ async fn raw_read_frame_skips_a_group_reset_as_old() {
 		.abort(moq_net::Error::Stream(moq_net::StreamError::Old))
 		.unwrap();
 	let _later = track
-		.append_group(moq_net::Timestamp::from_millis(1).unwrap(), b"later".as_slice())
+		.append_group(Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"later".as_slice(),
+		))
 		.unwrap();
 
 	let frame = kio::clock::timeout(TIMEOUT, read)
@@ -6230,7 +6236,10 @@ async fn raw_read_frame_and_next_group_share_the_cursor() {
 	assert_eq!(frame.payload, b"first".to_vec());
 
 	track
-		.write_frame(moq_net::Timestamp::from_millis(1).unwrap(), b"second".as_slice())
+		.write_frame(Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"second".as_slice(),
+		))
 		.unwrap();
 	let frame = kio::clock::timeout(TIMEOUT, consumer.read_frame())
 		.await
@@ -7281,7 +7290,9 @@ async fn client_defaults_are_what_an_unset_config_dials_with() {
 	assert_eq!(defaults.resolution_delay, Some(connect.resolution_delay));
 
 	// Reading the defaults back through the conversion `new` uses lands on the same values.
-	let quic = moq_tokio::quic::Config::from(defaults.quic.clone()).resolve();
+	let quic = moq_tokio::quic::Config::try_from(defaults.quic.clone())
+		.unwrap()
+		.resolve();
 	let unset = moq_tokio::quic::Config::default().resolve();
 	assert_eq!(quic.max_streams, unset.max_streams);
 	assert_eq!(quic.idle_timeout, unset.idle_timeout);
@@ -7356,6 +7367,56 @@ fn a_backoff_bound_is_unset_off_zero_or_a_value() {
 		..Default::default()
 	};
 	assert!(matches!(resolve(both), Err(MoqError::Config { .. })));
+}
+
+/// The connect timeout and QUIC idle timeout read unset as the default and `*_unlimited` as
+/// off, and refuse a zero, which once meant off, or both at once.
+#[test]
+fn a_timeout_is_unset_unlimited_or_a_nonzero_value() {
+	let quic = |quic: MoqQuicConfig| {
+		moq_tokio::quic::Config::try_from(quic).map(|config| config.validate().map(|()| config.resolve().idle_timeout))
+	};
+	let unset = moq_tokio::quic::Config::default().resolve().idle_timeout;
+	assert_eq!(quic(MoqQuicConfig::default()).unwrap().unwrap(), unset);
+	let off = MoqQuicConfig {
+		idle_timeout_unlimited: true,
+		..Default::default()
+	};
+	assert_eq!(quic(off).unwrap().unwrap(), None);
+	let zero = MoqQuicConfig {
+		idle_timeout: Some(Duration::ZERO),
+		..Default::default()
+	};
+	assert!(quic(zero).unwrap().is_err());
+	let zero_ping = MoqQuicConfig {
+		ping_interval: Some(Duration::ZERO),
+		..Default::default()
+	};
+	assert!(quic(zero_ping).unwrap().is_err());
+	let both = MoqQuicConfig {
+		idle_timeout: Some(Duration::from_secs(1)),
+		idle_timeout_unlimited: true,
+		..Default::default()
+	};
+	assert!(matches!(quic(both), Err(MoqError::Config { .. })));
+
+	let client = |timeout, timeout_unlimited| {
+		MoqClient::new(MoqClientConfig {
+			timeout,
+			timeout_unlimited,
+			..Default::default()
+		})
+	};
+	assert!(client(None, true).is_ok());
+	assert!(client(Some(Duration::from_secs(1)), false).is_ok());
+	assert!(matches!(
+		client(Some(Duration::ZERO), false),
+		Err(MoqError::Config { .. })
+	));
+	assert!(matches!(
+		client(Some(Duration::from_secs(1)), true),
+		Err(MoqError::Config { .. })
+	));
 }
 
 /// Every listed version is one `versions` accepts.
@@ -7518,7 +7579,8 @@ async fn client_connects_with_every_knob_set() {
 		quic: MoqQuicConfig {
 			max_streams: Some(64),
 			idle_timeout: Some(Duration::from_secs(5)),
-			ping_interval: Some(Duration::ZERO),
+			idle_timeout_unlimited: false,
+			ping_interval: None,
 			gso: Some(false),
 			mtu_discovery: Some(true),
 			congestion_control: Some(MoqCongestionControl::cubic()),
@@ -7986,10 +8048,10 @@ async fn wait_phase(
 	Ok(state)
 }
 
-/// A failing first dial ends the session with its error, even after its Client is released,
-/// rather than retrying: nothing has ever connected, so the cause is likely setup.
+/// A failing first dial ends the connect with its error rather than retrying: nothing has ever
+/// connected, so the cause is likely setup.
 #[tokio::test]
-async fn session_state_names_a_failing_first_dial() {
+async fn connect_names_a_failing_first_dial() {
 	// Nextest runs each test in its own process, so this one starts the runtime on a clock
 	// only it moves: the dial times out when the test says, not when the host is slow.
 	assert!(
@@ -8011,11 +8073,8 @@ async fn session_state_names_a_failing_first_dial() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).await.unwrap();
-	let state = session.state();
-	assert!(matches!(state.phase, MoqConnectionPhase::Connecting { .. }));
-	assert_eq!(state.connects, 0);
-	drop(client);
+	let url = format!("https://{addr}");
+	let connecting = tokio::spawn(async move { client.connect(url).await.err() });
 	// The dial fixes its deadline before it sends, so once its first packet lands, passing
 	// the timeout fails it.
 	kio::clock::timeout(TIMEOUT, silent.recv_from(&mut [0; 2048]))
@@ -8023,22 +8082,65 @@ async fn session_state_names_a_failing_first_dial() {
 		.unwrap()
 		.unwrap();
 	clock.advance(DIAL).unwrap();
-	let state = kio::clock::timeout(TIMEOUT, session.state_changed(state.revision))
+	let err = kio::clock::timeout(TIMEOUT, connecting).await.unwrap().unwrap();
+	assert!(matches!(err, Some(MoqError::Connect { .. })), "{err:?}");
+}
+
+/// Connects on one client dial side by side: one whose peer never answers holds up no other.
+#[tokio::test]
+async fn a_pending_connect_blocks_no_other_on_its_client() {
+	let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+	let server = MoqServer::new(MoqServerConfig {
+		bind: Some("127.0.0.1:0".into()),
+		tls: localhost_tls(),
+		..Default::default()
+	})
+	.unwrap();
+	let addr = kio::clock::timeout(TIMEOUT, server.listen()).await.unwrap().unwrap();
+	let client = MoqClient::new(MoqClientConfig {
+		tls: insecure_tls(),
+		bind: Some("127.0.0.1:0".into()),
+		websocket: MoqWebSocketConfig {
+			enabled: Some(false),
+			..Default::default()
+		},
+		..Default::default()
+	})
+	.unwrap();
+	let hanging = tokio::spawn({
+		let client = client.clone();
+		let url = format!("https://{}", silent.local_addr().unwrap());
+		async move { client.connect(url).await.err() }
+	});
+	kio::clock::timeout(TIMEOUT, silent.recv_from(&mut [0; 2048]))
 		.await
 		.unwrap()
 		.unwrap();
-	assert!(
-		matches!(
-			state.phase,
-			MoqConnectionPhase::Closed {
-				failure: Some(MoqError::Connect { .. })
-			}
-		),
-		"{:?}",
-		state.phase
-	);
-	assert_eq!(state.connects, 0);
-	assert!(matches!(session.closed().await, Err(MoqError::Connect { .. })));
+
+	let connecting = tokio::spawn({
+		let client = client.clone();
+		let url = format!("https://{addr}");
+		async move { client.connect(url).await }
+	});
+	let request = kio::clock::timeout(TIMEOUT, server.accept())
+		.await
+		.expect("the second dial waited on the first")
+		.unwrap()
+		.unwrap();
+	let _accepted = kio::clock::timeout(TIMEOUT, request.accept(None, None))
+		.await
+		.unwrap()
+		.unwrap();
+	kio::clock::timeout(TIMEOUT, connecting)
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	assert!(!hanging.is_finished(), "the silent peer's connect resolved");
+
+	client.cancel();
+	let err = kio::clock::timeout(TIMEOUT, hanging).await.unwrap().unwrap();
+	assert!(matches!(err, Some(MoqError::Cancelled)), "{err:?}");
 }
 
 /// The accepting side of a session reports its own lifecycle, and the client reads the
@@ -8063,7 +8165,11 @@ async fn session_state_reports_an_accepted_session() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).await.unwrap();
+	let url = format!("https://{addr}");
+	let connecting = tokio::spawn({
+		let client = client.clone();
+		async move { client.connect(url).await }
+	});
 	let request = kio::clock::timeout(TIMEOUT, server.accept())
 		.await
 		.unwrap()
@@ -8073,13 +8179,14 @@ async fn session_state_reports_an_accepted_session() {
 		.await
 		.unwrap()
 		.unwrap();
-	let connected = kio::clock::timeout(
-		TIMEOUT,
-		wait_phase(&session, |phase| matches!(phase, MoqConnectionPhase::Connected { .. })),
-	)
-	.await
-	.unwrap()
-	.unwrap();
+	// Connect resolves only once the session is established.
+	let session = kio::clock::timeout(TIMEOUT, connecting)
+		.await
+		.unwrap()
+		.unwrap()
+		.unwrap();
+	let connected = session.state();
+	assert!(matches!(connected.phase, MoqConnectionPhase::Connected { .. }));
 	assert_eq!(connected.connects, 1);
 	let initial_accepted = accepted.state();
 	assert!(matches!(initial_accepted.phase, MoqConnectionPhase::Connected { .. }));
@@ -8303,12 +8410,11 @@ async fn one_shot_client_close_surfaces_through_closed() {
 	server.cancel();
 }
 
-/// A rejection at the MoQ layer reaches the client as an untyped transport
-/// close, which the reconnect loop retries like any other drop. One-shot mode
-/// is how a caller observes the rejection directly; mirrors py
-/// test_server_request_close, which drives the same path through the bindings.
+/// A rejection at the MoQ layer refuses the first session before it is established, so connect
+/// returns it; mirrors py test_server_request_close, which drives the same path through the
+/// bindings.
 #[tokio::test]
-async fn rejected_session_surfaces_through_closed() {
+async fn rejected_session_fails_the_connect() {
 	let server = MoqServer::new(MoqServerConfig {
 		bind: Some("127.0.0.1:0".into()),
 		tls: localhost_tls(),
@@ -8340,15 +8446,11 @@ async fn rejected_session_surfaces_through_closed() {
 	})
 	.unwrap();
 
-	// The connect is optimistic, so the rejection lands as the session's terminal close.
-	let cs = kio::clock::timeout(TIMEOUT, client.connect(url))
+	let err = kio::clock::timeout(TIMEOUT, client.connect(url))
 		.await
 		.expect("connect timed out")
-		.expect("connect failed");
-	let err = kio::clock::timeout(TIMEOUT, cs.closed())
-		.await
-		.expect("closed timed out")
-		.expect_err("a rejected session must surface as an error");
+		.err()
+		.expect("a rejected session must fail the connect");
 	assert!(err.is_auth(), "an unauthorized rejection read as {err:?}");
 
 	reject.abort();
@@ -8491,7 +8593,7 @@ async fn video_encoder_follows_a_shrinking_grant() {
 				codec: MoqVideoCodec::h264(),
 				bitrate: Some(4_000_000),
 				join: None,
-				kind: MoqVideoEncoderKind::Software,
+				backend: MoqVideoEncoderBackend::Software,
 			},
 			track: Some("camera".into()),
 			bandwidth: Some(bandwidth),
@@ -8552,7 +8654,7 @@ fn software_camera(bitrate: u64) -> (crate::video::MoqVideoEncoderInput, crate::
 			codec: MoqVideoCodec::h264(),
 			bitrate: Some(bitrate),
 			join: None,
-			kind: MoqVideoEncoderKind::Software,
+			backend: MoqVideoEncoderBackend::Software,
 		},
 	)
 }
@@ -8776,8 +8878,9 @@ async fn session_protocol_codes_cross_the_ffi() {
 		server.cancel();
 	}
 }
+/// Cancelling the client aborts a connect whose first dial is still running.
 #[tokio::test]
-async fn cancelling_a_session_aborts_its_first_dial() {
+async fn cancelling_the_client_aborts_its_first_dial() {
 	let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
 	let addr = silent.local_addr().unwrap();
 	let client = MoqClient::new(MoqClientConfig {
@@ -8791,18 +8894,22 @@ async fn cancelling_a_session_aborts_its_first_dial() {
 		..Default::default()
 	})
 	.unwrap();
-	let session = client.connect(format!("https://{addr}")).await.unwrap();
-	let revision = session.state().revision;
+	let url = format!("https://{addr}");
+	let connecting = tokio::spawn({
+		let client = client.clone();
+		async move { client.connect(url).await.err() }
+	});
+	// Its first packet shows the dial is under way.
+	kio::clock::timeout(TIMEOUT, async {
+		silent.set_nonblocking(true).unwrap();
+		let silent = tokio::net::UdpSocket::from_std(silent).unwrap();
+		silent.recv_from(&mut [0; 2048]).await.unwrap();
+	})
+	.await
+	.unwrap();
 	client.cancel();
-	session.cancel(0);
-	kio::clock::timeout(TIMEOUT, session.closed()).await.unwrap().unwrap();
-	let state = session.state_changed(revision).await.unwrap();
-	assert!(matches!(state.phase, MoqConnectionPhase::Closed { .. }));
-	assert_eq!(state.connects, 0);
-	assert!(matches!(
-		session.state_changed(state.revision).await,
-		Err(MoqError::Closed)
-	));
+	let err = kio::clock::timeout(TIMEOUT, connecting).await.unwrap().unwrap();
+	assert!(matches!(err, Some(MoqError::Cancelled)), "{err:?}");
 }
 
 #[tokio::test]
@@ -10258,7 +10365,10 @@ async fn raw_read_frame_moves_on_when_next_group_takes_its_group() {
 	assert_eq!(taken.start(), 0);
 
 	let later = track
-		.create_group(moq_net::Timestamp::from_millis(1).unwrap(), b"later".as_slice())
+		.create_group(Frame::new(
+			moq_net::Timestamp::from_millis(1).unwrap(),
+			b"later".as_slice(),
+		))
 		.unwrap();
 	later.finish().unwrap();
 	let frame = kio::clock::timeout(TIMEOUT, read)

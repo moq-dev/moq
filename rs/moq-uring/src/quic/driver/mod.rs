@@ -1,9 +1,9 @@
-//! The rustls-backed moq-quic stack on the worker's UDP path.
+//! The rustls-backed kuic stack on the worker's UDP path.
 //!
 //! TLS goes through rustls, which is what the rest of this workspace speaks,
 //! so a build selecting this backend links one TLS stack instead of two.
 //!
-//! [`moq_quic::endpoint::Endpoint`] holds the connection-id routing table, mints and
+//! [`kuic::endpoint::Endpoint`] holds the connection-id routing table, mints and
 //! retires ids, answers unsupported versions, and buffers half-open
 //! handshakes. So [`Endpoint`] here is mostly the socket plumbing around it,
 //! plus the parts that are ours: the accept backlog, shard steering, and the
@@ -40,25 +40,25 @@ const SEND_WINDOW: u32 = 4 * 1024 * 1024;
 /// Datagram bytes to buffer in each direction, about 64 full-size datagrams.
 const DATAGRAM_WINDOW: usize = 96 * 1024;
 
-fn ecn_to_quic(ecn: udp::Ecn) -> moq_quic::EcnCodepoint {
+fn ecn_to_quic(ecn: udp::Ecn) -> kuic::EcnCodepoint {
 	match ecn {
-		udp::Ecn::Ect0 => moq_quic::EcnCodepoint::Ect0,
-		udp::Ecn::Ect1 => moq_quic::EcnCodepoint::Ect1,
-		udp::Ecn::Ce => moq_quic::EcnCodepoint::Ce,
+		udp::Ecn::Ect0 => kuic::EcnCodepoint::Ect0,
+		udp::Ecn::Ect1 => kuic::EcnCodepoint::Ect1,
+		udp::Ecn::Ce => kuic::EcnCodepoint::Ce,
 	}
 }
 
-fn ecn_from_quic(ecn: moq_quic::EcnCodepoint) -> udp::Ecn {
+fn ecn_from_quic(ecn: kuic::EcnCodepoint) -> udp::Ecn {
 	match ecn {
-		moq_quic::EcnCodepoint::Ect0 => udp::Ecn::Ect0,
-		moq_quic::EcnCodepoint::Ect1 => udp::Ecn::Ect1,
-		moq_quic::EcnCodepoint::Ce => udp::Ecn::Ce,
+		kuic::EcnCodepoint::Ect0 => udp::Ecn::Ect0,
+		kuic::EcnCodepoint::Ect1 => udp::Ecn::Ect1,
+		kuic::EcnCodepoint::Ce => udp::Ecn::Ce,
 	}
 }
 
-impl From<moq_quic::connection::Error> for Error {
-	fn from(err: moq_quic::connection::Error) -> Self {
-		use moq_quic::connection::Error as ConnectionError;
+impl From<kuic::connection::Error> for Error {
+	fn from(err: kuic::connection::Error) -> Self {
+		use kuic::connection::Error as ConnectionError;
 		match err {
 			ConnectionError::ApplicationClosed(close) => Self::App {
 				code: close.error_code.into_inner(),
@@ -90,19 +90,19 @@ impl From<moq_quic::connection::Error> for Error {
 pub(crate) fn endpoint_config(
 	shard: Option<moq_sock::shard::Shard>,
 	reset_secret: Option<[u8; 32]>,
-	server: Option<moq_quic::server::Config>,
-) -> moq_quic::endpoint::Config {
-	let mut config = moq_quic::endpoint::Config::default();
+	server: Option<kuic::server::Config>,
+) -> kuic::endpoint::Config {
+	let mut config = kuic::endpoint::Config::default();
 	config.server = server;
 	// The random ids below validate a predecessor's too, so the reset reaches them.
 	config.reset_secret = reset_secret;
 	// The steering filter recognizes short headers by their fixed bit.
 	config.grease_quic_bit = shard.is_none();
-	// moq-quic asks its generator for every id it issues, dials and rotations
+	// kuic asks its generator for every id it issues, dials and rotations
 	// alike, so naming the shard here steers all of them. Random rather than
 	// hashed ids, so neither path gives up nonce bytes to a signature.
 	config.cid_generator = Some(Arc::new(move || {
-		let mut cids = moq_quic::RandomConnectionIdGenerator::default();
+		let mut cids = kuic::RandomConnectionIdGenerator::default();
 		if let Some(shard) = shard {
 			cids.set_shard(shard.index(), shard.count())
 				.set_generations(shard.generations());
@@ -113,16 +113,16 @@ pub(crate) fn endpoint_config(
 }
 
 /// Dial as `config` says.
-pub(crate) fn client_config(config: &client::Config) -> Result<moq_quic::client::Config, Error> {
-	let mut client = moq_quic::client::Config::new(config.tls.clone());
+pub(crate) fn client_config(config: &client::Config) -> Result<kuic::client::Config, Error> {
+	let mut client = kuic::client::Config::new(config.tls.clone());
 	client.transport = transport_config(&config.transport)?;
 	with_qlog(&mut client.transport, &config.transport, qlog::Side::Client);
 	Ok(client)
 }
 
 /// Serve as `config` says.
-pub(crate) fn server_config(config: &server::Config) -> Result<moq_quic::server::Config, Error> {
-	let mut server = moq_quic::server::Config::new(config.tls.clone());
+pub(crate) fn server_config(config: &server::Config) -> Result<kuic::server::Config, Error> {
+	let mut server = kuic::server::Config::new(config.tls.clone());
 	server.transport = transport_config(&config.transport)?;
 	with_qlog(&mut server.transport, &config.transport, qlog::Side::Server);
 	Ok(server)
@@ -130,26 +130,26 @@ pub(crate) fn server_config(config: &server::Config) -> Result<moq_quic::server:
 
 /// Attach the configured qlog sink, if any.
 ///
-/// moq-quic holds one sink per transport config, which is per endpoint on the
+/// kuic holds one sink per transport config, which is per endpoint on the
 /// accept side and per dial on the connect side; its events carry the
 /// connection's qlog `group_id` either way.
-fn with_qlog(transport: &mut moq_quic::transport::Config, config: &transport::Config, side: qlog::Side) {
+fn with_qlog(transport: &mut kuic::transport::Config, config: &transport::Config, side: qlog::Side) {
 	let Some(sink) = config.qlog.clone() else {
 		return;
 	};
 
-	let mut qlog = moq_quic::transport::qlog::Config::default();
+	let mut qlog = kuic::transport::qlog::Config::default();
 	qlog.writer = Some(sink.trace(side));
 	transport.qlog = qlog.into_stream();
 }
 
 /// The per-connection knobs both roles share.
-fn transport_config(config: &transport::Config) -> Result<moq_quic::transport::Config, Error> {
-	let mut transport = moq_quic::transport::Config::default();
+fn transport_config(config: &transport::Config) -> Result<kuic::transport::Config, Error> {
+	let mut transport = kuic::transport::Config::default();
 	transport.idle_timeout = config.idle_timeout;
 	transport.handshake_timeout = config.handshake_timeout;
 	transport.ping_interval = config.ping_interval;
-	// Our defaults where the caller set none, rather than moq-quic's; the rate caps pass through.
+	// Our defaults where the caller set none, rather than kuic's; the rate caps pass through.
 	transport.limits = config.limits;
 	let limits = &mut transport.limits;
 	limits.max_streams = limits.max_streams.or(NonZeroU64::new(MAX_STREAMS));
@@ -158,7 +158,7 @@ fn transport_config(config: &transport::Config) -> Result<moq_quic::transport::C
 	limits.send_window = limits.send_window.or(NonZeroU64::new(SEND_WINDOW.into()));
 	transport.datagram.receive_buffer = Some(DATAGRAM_WINDOW);
 	transport.datagram.send_buffer = DATAGRAM_WINDOW;
-	// moq-quic probes by default; the 1200-byte floor reaches every path.
+	// kuic probes by default; the 1200-byte floor reaches every path.
 	if !config.mtu_discovery {
 		transport.mtu = None;
 	}
@@ -176,7 +176,7 @@ mod tests {
 	use crate::quic::Rate;
 
 	/// `None` turns the idle timeout off; it used to be spelled as a zero, which
-	/// moq-quic refuses.
+	/// kuic refuses.
 	#[test]
 	fn no_idle_timeout_validates() {
 		let config = transport::Config {

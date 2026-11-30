@@ -30,6 +30,7 @@ Validation:
 - Report lines removed in Rust and JS.
 - Check `/verify-subscribe` and `/verify-resume` if start resolution or resume changes.
 - Run `just check`, `just test interop --all`, and `just test wire-compat` (verifying released `hang` / `js/hang` live playback over `lite-05/06` still works).
+- Re-verify Nightly's bursty audio rows, as the maintainer asked on closing [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783), with `Join::DEFAULT` (`rs/moq-mux/src/container/join.rs`) lowered to 20 ms on a dispatched branch run, since the shipped 100 ms groups hide a history-wide drop rescan: once unforced, confirming publishers and players negotiate `lite-07`, and once with the players forced to `lite-06`, so the relay serves the `lite-07` publishers' sparse group keys as `lite-06` wire IDs. In each, the relay sends SUBSCRIBE_DROPs after a budget widening only for the groups it newly covers (count them with a temporary counter), and the opus rows' target p95 and trimmed ms/min stay at `main`'s level.
 
 Public API: none removed; time-addressed subscriptions and `FETCH` over `lite-05/06` fail with `NOT_SUPPORTED`. Wire (planned break on legacy `lite-05/06` interop): `lite-05/06` `FETCH` is refused with `NOT_SUPPORTED` (recorded in `MIGRATE.md` and `planned-breaks.json`).
 
@@ -37,3 +38,4 @@ Public API: none removed; time-addressed subscriptions and `FETCH` over `lite-05
 
 - [Drop lite-05/06 timestamps and delete Rekey to preserve wire Group IDs](/quest/m0/drop-lite06-rekey-and-timestamps.md) - removes `Rekey` and `lite-05/06` timestamps first
 - [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - makes `lite-07` the default, so only released peers still speak `lite-05/06`
+- [Export HLS from lite-05/06 copies as untimed tracks](/quest/m2/hls-export-untimed.md) - keeps HLS export and recording of lite-05/06 publishers working once their time-addressed reads are refused

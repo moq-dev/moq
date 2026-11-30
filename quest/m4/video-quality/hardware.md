@@ -15,17 +15,26 @@ Decisions are recorded in the [epic](/quest/m4/video-quality/README.md):
 every row gets floors, and an offline host fails its job. Local runs write
 their table to `.tmp/` and upload nothing.
 
-- Key a row by host, backend, clip, and rung, and record the device and
-  driver version in the report rather than in the key. A driver update that
-  moves a score then fails loudly and gets re-measured on purpose, instead
-  of starting a new row that has no floor.
+- Key a row by host, GPU lane, backend, clip, and rung, and record the device
+  and driver version in the report rather than in the key. The GPU lane is a
+  stable name for the card (vendor and model), since the desktop's Intel and
+  AMD rows share the `vaapi` backend name. A driver update that moves a score
+  then fails loudly and gets re-measured on purpose, instead of starting a
+  new row that has no floor.
 - Hardware output is not bit-exact across runs. Measure each row's spread
   over several nightlies before setting its floor.
-- Select the backend explicitly per row. moq-transcode's default prefers
-  hardware, so a missing driver must fail the row, not fall back to
-  OpenH264.
+- Select the backend explicitly per row, and pin each VA-API row's render
+  node through `Config::device`: VA-API otherwise opens the first node, so
+  both desktop rows could run on one GPU (found re-reviewing
+  [moq-dev/moq#9643](https://github.com/moq-dev/moq/pull/9643)).
+  moq-transcode's default prefers hardware, so a missing driver must fail
+  the row, not fall back to OpenH264.
 - When [Vulkan Video encode on AMD](/quest/m3/vulkan-encode.md) lands, its
-  backend joins the desktop's rows.
+  backend joins the desktop's rows. It encodes only an external
+  `Surface::Vulkan` given through `encode::Config::input`, not the harness's
+  Y4M CPU frames, so its rows create a Vulkan device, upload each frame to an
+  exported `OPAQUE_FD` BGRA image with a timeline, set `Config::input`, and
+  check the row actually ran on the Vulkan backend.
 
 Public API: none. Wire: none.
 

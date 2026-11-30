@@ -710,11 +710,12 @@ impl kio::Task for WatchCatalog {
 
 #[cfg(test)]
 mod tests {
+	use moq_net::frame::Frame;
 	/// Create a group whose first frame is `frame`, in the legacy hang framing.
 	fn create_with(track: &moq_net::track::Producer, frame: hang::container::Frame) -> moq_net::group::Producer {
 		let mut buf = bytes::BytesMut::new();
 		frame.encode(&mut buf).unwrap();
-		track.create_group(frame.timestamp, buf.freeze()).unwrap()
+		track.create_group(Frame::new(frame.timestamp, buf.freeze())).unwrap()
 	}
 
 	/// A millisecond track: the frames written here carry timestamps.
@@ -741,7 +742,7 @@ mod tests {
 
 	use super::*;
 
-	type Media<R> = moq_mux::container::Producer<moq_mux::catalog::hang::Container, R>;
+	type Media<R> = moq_mux::container::Producer<moq_mux::catalog::hang::Wire, R>;
 
 	/// The join interval every test catalog declares.
 	const INTERVAL: Duration = Duration::from_secs(2);
@@ -771,7 +772,7 @@ mod tests {
 		config: hang::catalog::VideoConfig,
 	) -> Media<hang::catalog::VideoConfig> {
 		let track = broadcast.create_track(name, timed()).unwrap();
-		let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
 		catalog.video(track, container, config).unwrap()
 	}
 
@@ -783,7 +784,7 @@ mod tests {
 		config: hang::catalog::AudioConfig,
 	) -> Media<hang::catalog::AudioConfig> {
 		let track = broadcast.create_track(name, timed()).unwrap();
-		let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
 		catalog.audio(track, container, config).unwrap()
 	}
 
@@ -2347,7 +2348,7 @@ mod tests {
 		let mut producer = broadcast.broadcast().clone();
 		let catalog = hls_catalog(&mut producer);
 		let track = producer.create_track("video0", timed()).unwrap();
-		let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut media = catalog.video(track, container, video_config()).unwrap();
 		media.write(vp8_frame(0, true)).unwrap();
 		media.write(vp8_frame(33_000, false)).unwrap();
@@ -3064,11 +3065,11 @@ mod tests {
 		broadcast: &mut moq_net::broadcast::Producer,
 		payload: &'static [u8],
 		start_micros: u64,
-	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Container> {
+	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
 		let track = broadcast.create_track("video0", timed()).unwrap();
 		let mut media = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		for group in 0..3 {
 			let micros = start_micros + group * 2_000_000;
@@ -3167,7 +3168,7 @@ mod tests {
 				.unwrap();
 			let mut media = moq_mux::container::Producer::new(
 				next.broadcast().create_track("video0", timed()).unwrap(),
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 			);
 			media.write(payload_frame(0, true, NEW)).unwrap();
 			let _finished = media.finish().unwrap();
@@ -3408,7 +3409,7 @@ mod tests {
 			start_micros: u64,
 		) -> (
 			moq_net::origin::Route,
-			moq_mux::container::Producer<moq_mux::catalog::hang::Container>,
+			moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
 		) {
 			let media = self
 				.origin
@@ -4203,7 +4204,7 @@ mod tests {
 				.collect();
 			let bytes = muxer.fragment(sequence as u32, &frames, None).unwrap();
 			track
-				.create_group(frames[0].timestamp, bytes)
+				.create_group(Frame::new(frames[0].timestamp, bytes))
 				.unwrap()
 				.finish()
 				.unwrap();

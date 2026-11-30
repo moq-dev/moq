@@ -3,6 +3,7 @@
 //! dial, from the Happy Eyeballs race through the reconnect loop, runs with no sockets and no
 //! host clock.
 
+use moq_net::frame::Frame;
 use std::{
 	net::{IpAddr, Ipv4Addr, SocketAddr},
 	time::Duration,
@@ -49,6 +50,10 @@ fn transports() {
 						network.path(client, server.addr, |path| *path = lossy.clone());
 						network.path(server.addr, client, |path| *path = lossy);
 					});
+				let connection = kio::clock::timeout(TIMEOUT, connection)
+					.await
+					.expect("never connected")
+					.expect("the dial failed");
 				let groups = kio::clock::timeout(TIMEOUT, async {
 					let session = server.sessions.recv().await.expect("the server stopped");
 					let ((), groups) = futures::join!(publisher.run(), read(&server.origin));
@@ -91,7 +96,7 @@ fn happy_eyeballs() {
 				network.path(server, client, |p| *p = path);
 			}
 		});
-		let connection = kio::clock::timeout(TIMEOUT, connection.established())
+		let connection = kio::clock::timeout(TIMEOUT, connection)
 			.await
 			.expect("never connected")
 			.expect("the dial failed");
@@ -123,6 +128,10 @@ fn reconnect() {
 		let tls = identity();
 		let mut server = Server::with_identity(&network, addr, tls.clone()).await;
 		let (connection, publisher) = publish(&network, &[addr], "moqt", &server.fingerprints.clone(), |_| {});
+		let connection = kio::clock::timeout(TIMEOUT, connection)
+			.await
+			.expect("never connected")
+			.expect("the dial failed");
 		let _publisher = publisher;
 		let session = kio::clock::timeout(TIMEOUT, server.sessions.recv())
 			.await
@@ -224,7 +233,7 @@ fn publish(
 	scheme: &str,
 	fingerprints: &[String],
 	paths: impl FnOnce(SocketAddr),
-) -> (moq_tokio::Connection, Publisher) {
+) -> (moq_tokio::Connecting, Publisher) {
 	let mut connect = moq_tokio::connect::Config::default();
 	connect.bind = Some(SocketAddr::new(CLIENT, 4433));
 	connect.tls.fingerprint = fingerprints.to_vec();
@@ -273,7 +282,9 @@ impl Publisher {
 		while source.subscription_changed().await.unwrap().is_none() {}
 		for sequence in 0..GROUPS {
 			let timestamp = Timestamp::from_millis(sequence * INTERVAL.as_millis() as u64).unwrap();
-			let group = source.create_group(timestamp, vec![sequence as u8; FRAME]).unwrap();
+			let group = source
+				.create_group(Frame::new(timestamp, vec![sequence as u8; FRAME]))
+				.unwrap();
 			group.finish().unwrap();
 			kio::clock::sleep(INTERVAL).await;
 		}

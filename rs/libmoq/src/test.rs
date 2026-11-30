@@ -1,4 +1,5 @@
 use super::*;
+use moq_net::frame::Frame;
 
 use crate::ffi::ReturnCode;
 use std::ffi::{c_char, c_void};
@@ -3964,7 +3965,7 @@ fn a_lost_catalog_track_is_a_transport_error() {
 		)
 		.unwrap();
 	let at = moq_net::Timestamp::from_millis(1_000).unwrap();
-	track.append_group(at, "{}").unwrap().finish().unwrap();
+	track.append_group(Frame::new(at, "{}")).unwrap().finish().unwrap();
 	let consume = i32::from(State::lock().consume.start(broadcast.consume(), None).unwrap()) as u32;
 
 	let cb = Callback::new();
@@ -4012,7 +4013,9 @@ fn a_holding_reader_reads_every_update_within_its_delay() {
 			.unwrap();
 		for ms in [1_000, 2_000, 3_000] {
 			let at = moq_net::Timestamp::from_millis(ms).unwrap();
-			let group = track.append_group(at, format!(r#"{{"app":{ms}}}"#)).unwrap();
+			let group = track
+				.append_group(Frame::new(at, format!(r#"{{"app":{ms}}}"#)))
+				.unwrap();
 			group.finish().unwrap();
 		}
 		// Kept alive, so the reader subscribing later still finds the finished track.
@@ -5392,7 +5395,7 @@ fn video_free_ends_on_demand() {
 				codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 				bitrate: 0,
 				join_us: 0,
-				kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+				backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 				encoder: std::ptr::null(),
 				encoder_len: 0,
 			};
@@ -5698,7 +5701,7 @@ fn a_group_request_nobody_reads_is_withdrawn() {
 		let reader = producer.subscribe(ascending(7, None));
 		producer.start_at(10).unwrap();
 		let group = producer
-			.create_group(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		reader
@@ -5764,7 +5767,7 @@ fn a_freed_time_start_reads_on_and_an_aborted_one_fails() {
 			producer.start_at(held[0]).unwrap();
 			for &key in held {
 				let group = producer
-					.create_group(moq_net::Timestamp::from_millis(key).unwrap(), &b"live"[..])
+					.create_group(Frame::new(moq_net::Timestamp::from_millis(key).unwrap(), &b"live"[..]))
 					.unwrap();
 				group.finish().unwrap();
 			}
@@ -5869,7 +5872,7 @@ fn a_rejected_group_request_binds_only_its_readers() {
 		let producer = state.publish.track_producer(Id::try_from(track).unwrap()).unwrap();
 		producer.start_at(10).unwrap();
 		let group = producer
-			.create_group(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..])
+			.create_group(Frame::new(moq_net::Timestamp::from_micros(10).unwrap(), &b"live"[..]))
 			.unwrap();
 		group.finish().unwrap();
 		drop(producer.clone().finish().unwrap());
@@ -7056,7 +7059,7 @@ fn video_raw_publish_consume() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7242,7 +7245,7 @@ fn decode_first_frame(output: &moq_video_decoder_output) -> (u32, u32, usize) {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7363,7 +7366,7 @@ fn video_raw_publish_from_many_threads() {
 		// opened at, which openh264 requires.
 		bitrate: 1_000_000,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7435,7 +7438,7 @@ fn a_stalled_encode_does_not_block_unrelated_calls() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7514,7 +7517,7 @@ fn closing_a_broadcast_does_not_block_unrelated_calls_behind_its_encoder() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7568,7 +7571,7 @@ fn video_raw_publish_rejects_frame_size_mismatch() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7609,7 +7612,7 @@ fn video_raw_publish_rejects_invalid_config() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 0,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -7682,7 +7685,7 @@ fn video_raw_publish_rejects_invalid_config() {
 	assert!(unsafe { moq_encode_video(broadcast, &valid_input, &bad_codec, std::ptr::null()) } < 0);
 
 	let bad_kind = moq_video_encoder_output {
-		kind: 99,
+		backend: 99,
 		..valid_output
 	};
 	assert!(unsafe { moq_encode_video(broadcast, &valid_input, &bad_kind, std::ptr::null()) } < 0);
@@ -7702,7 +7705,7 @@ fn video_raw_publish_rejects_invalid_config() {
 fn video_raw_decode() {
 	// Encode a few gray frames to Annex-B (avc3, SPS/PPS inline on the keyframe).
 	let mut config = moq_video::encode::Config::new(320, 240, moq_video::FrameRate::new(30, 1).unwrap());
-	config.kind = moq_video::encode::Kind::Software;
+	config.backend = moq_video::encode::Backend::Software;
 	let mut encoder = moq_video::encode::Encoder::new(&config).expect("openh264 encoder");
 	let gray = vec![0x80u8; 320 * 240 * 4];
 	let mut frames: Vec<moq_video::encode::Encoded> = Vec::new();
@@ -7711,7 +7714,7 @@ fn video_raw_decode() {
 			encoder.cut().unwrap();
 		}
 		let surface = moq_video::Surface::rgba(&gray, moq_video::Size::new(320, 240)).unwrap();
-		let frame = moq_video::Frame::new(surface, moq_net::Timestamp::from_micros(i * 33_333).unwrap());
+		let frame = moq_video::Frame::new(moq_net::Timestamp::from_micros(i * 33_333).unwrap(), surface);
 		encoder.encode(&frame).unwrap();
 		while let Some(encoded) = encoder.receive().unwrap() {
 			frames.push(encoded);
@@ -8763,7 +8766,7 @@ fn encode_video_bitrate_caps_the_reservation() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 4_000_000,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -8826,7 +8829,7 @@ fn encode_finish_releases_a_reservation_the_caller_keeps() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate: 4_000_000,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -8911,7 +8914,7 @@ fn encode_video_rung_needs_a_grant_and_a_band() {
 		codec: moq_video_codec::MOQ_VIDEO_CODEC_H264 as u32,
 		bitrate,
 		join_us: 0,
-		kind: moq_video_encoder_kind::MOQ_VIDEO_ENCODER_KIND_SOFTWARE as u32,
+		backend: moq_video_encoder_backend::MOQ_VIDEO_ENCODER_BACKEND_SOFTWARE as u32,
 		encoder: std::ptr::null(),
 		encoder_len: 0,
 	};
@@ -9230,7 +9233,7 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 			.block_on(requests.requested_track())
 			.unwrap()
 			.accept(info());
-		let open = first.append_group(at(0), b"held".as_slice()).unwrap();
+		let open = first.append_group(Frame::new(at(0), b"held".as_slice())).unwrap();
 		assert_eq!(payload(id(frame_cb.recv())), b"held", "{version}");
 		{
 			let _runtime = crate::ffi::RUNTIME.enter();
@@ -9241,7 +9244,7 @@ fn raw_track_reads_past_a_group_a_drop_left_open() {
 			.block_on(requests.requested_track())
 			.unwrap()
 			.accept(info());
-		let group = next.append_group(at(100), b"next".as_slice()).unwrap();
+		let group = next.append_group(Frame::new(at(100), b"next".as_slice())).unwrap();
 		group.finish().unwrap();
 		let code = frame_cb.recv();
 		assert!(code > 0, "{version}: the held group ended the track with {code}");

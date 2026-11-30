@@ -68,7 +68,7 @@ pub(crate) fn decode_state(state: u64, frame_start: u64) -> Result<Option<group:
 		first_id: frame_start,
 		extensions: state & EXTENSIONS != 0,
 		has_end: state & END_OF_GROUP != 0,
-		fetchable: true,
+		hole: None,
 		last: None,
 	}))
 }
@@ -397,14 +397,14 @@ mod tests {
 			first_id: 9,
 			extensions: true,
 			has_end: true,
-			fetchable: false,
+			hole: Some(0),
 			last: Some(12),
 		};
 		let state = encode_state(Some(&wire), true, false);
 		let decoded = decode_state(state, 2).unwrap().unwrap();
 		assert!(decoded.first_object && decoded.extensions && decoded.has_end);
 		assert_eq!(decoded.first_id, 2);
-		assert!(decoded.fetchable && !decoded.sparse);
+		assert!(decoded.fetchable() && !decoded.sparse);
 
 		let partial = decode_state(encode_state(Some(&wire), false, true), 0)
 			.unwrap()
@@ -758,6 +758,7 @@ pub(crate) async fn test_hop(
 mod hop_tests {
 	use super::*;
 	use crate::Timescale;
+	use crate::frame::Frame;
 	use crate::{Timestamp, frame, model::ProduceTest, track};
 	use std::time::Duration;
 
@@ -873,7 +874,7 @@ mod hop_tests {
 					first_id: 6,
 					extensions: true,
 					has_end: true,
-					fetchable: true,
+					hole: None,
 					last: None,
 				})
 				.unwrap();
@@ -943,7 +944,7 @@ mod hop_tests {
 				true => {
 					assert_eq!(fields(&frame), Some((second.id, second.properties.clone())));
 					assert_eq!(received.end_object().map(|end| end.id), Some(10));
-					assert!(received.wire().unwrap().fetchable, "every jump was marked");
+					assert!(received.wire().unwrap().fetchable(), "every jump was marked");
 					assert_eq!(info.properties, track_properties);
 				}
 				false => {
@@ -1085,7 +1086,7 @@ mod hop_tests {
 		let info = kio::clock::timeout(TIMEOUT, copy.info()).await.unwrap().unwrap();
 		assert!(info.properties.is_none());
 
-		let mut group = track.append_group(ts(5), b"key".to_vec()).unwrap();
+		let mut group = track.append_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
 		let mut received = recv(&mut subscriber).await;
 		let frame = next(&mut received).await.unwrap();
 		assert_eq!(
@@ -1093,7 +1094,7 @@ mod hop_tests {
 			(ts(5), &b"key"[..])
 		);
 		assert!(frame.fields.is_none() && received.wire().is_none());
-		group.write_frame(ts(6), b"delta".to_vec()).unwrap();
+		group.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
 		group.finish().unwrap();
 		let frame = next(&mut received).await.unwrap();
 		assert_eq!(
@@ -1116,8 +1117,8 @@ mod hop_tests {
 			.broadcast()
 			.create_track("video", track::Info::timed().with_timescale(Timescale::MILLI))
 			.unwrap();
-		let mut first = track.create_group(ts(5), b"key".to_vec()).unwrap();
-		first.write_frame(ts(6), b"delta".to_vec()).unwrap();
+		let mut first = track.create_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
+		first.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
 		first.finish().unwrap();
 		let (downstream, sessions) = test_hop(&upstream, "room", [true, true]).await;
 		let broadcast = downstream.consume().request("room", None).await.unwrap();
@@ -1153,7 +1154,7 @@ mod hop_tests {
 				..track::Info::timed()
 			};
 			let track = broadcast.broadcast().create_track("video", info).unwrap();
-			let head = track.create_group(ts(100), b"frame".to_vec()).unwrap();
+			let head = track.create_group(Frame::new(ts(100), b"frame".to_vec())).unwrap();
 			head.finish().unwrap();
 			let (downstream, sessions) = test_hop(&upstream, "room", offer).await;
 			let broadcast = downstream.consume().request("room", None).await.unwrap();
@@ -1195,7 +1196,7 @@ mod hop_tests {
 					.await
 					.unwrap()
 					.unwrap();
-			let group = track.create_group(ts(150), b"frame".to_vec()).unwrap();
+			let group = track.create_group(Frame::new(ts(150), b"frame".to_vec())).unwrap();
 			group.finish().unwrap();
 			let mut received = recv(&mut subscriber).await;
 			assert_eq!(received.start, 150);
@@ -1204,9 +1205,9 @@ mod hop_tests {
 			assert_eq!(&frame.payload.contiguous(0)[..], b"frame");
 			assert!(next(&mut received).await.is_none());
 			// Provenance exempts nothing from the rewind check.
-			let mut rewound = track.create_group(ts(200), b"frame".to_vec()).unwrap();
+			let mut rewound = track.create_group(Frame::new(ts(200), b"frame".to_vec())).unwrap();
 			assert!(matches!(
-				rewound.write_frame(ts(50), b"frame".to_vec()),
+				rewound.write_frame(Frame::new(ts(50), b"frame".to_vec())),
 				Err(crate::Error::TimestampMismatch)
 			));
 			drop(sessions);
@@ -1228,8 +1229,8 @@ mod hop_tests {
 		assert_eq!(subscriber.info().compression, crate::track::Compression::Deflate);
 
 		let payload = |n: u8| vec![n; 300];
-		let mut group = track.append_group(ts(5), payload(1)).unwrap();
-		group.write_frame(ts(6), payload(2)).unwrap();
+		let mut group = track.append_group(Frame::new(ts(5), payload(1))).unwrap();
+		group.write_frame(Frame::new(ts(6), payload(2))).unwrap();
 		group.finish().unwrap();
 		let mut received = recv(&mut subscriber).await;
 		for (millis, n) in [(5, 1), (6, 2)] {

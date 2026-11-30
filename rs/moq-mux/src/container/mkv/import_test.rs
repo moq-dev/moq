@@ -834,10 +834,8 @@ async fn public_container_preserves_loc_for_mkv() {
 	assert_eq!(config.container, Container::Loc);
 
 	let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
-	let mut media = crate::container::Consumer::new(
-		track,
-		crate::catalog::hang::Container::loc(crate::container::Kind::Data),
-	);
+	let mut media =
+		crate::container::Consumer::new(track, crate::catalog::hang::Wire::loc(crate::container::Kind::Data));
 	let frame = kio::clock::timeout(std::time::Duration::from_secs(1), media.read_frame())
 		.await
 		.unwrap()
@@ -1181,7 +1179,7 @@ async fn laced_opus_frames() {
 			let (name, config) = snapshot.audio.renditions.iter().next().unwrap();
 			let track = consumer.track(name).unwrap().subscribe(None).await.unwrap();
 			let mut reader =
-				crate::container::Consumer::new(track, crate::catalog::hang::Container::try_from(config).unwrap());
+				crate::container::Consumer::new(track, crate::catalog::hang::Wire::try_from(config).unwrap());
 			for (index, packet) in packets.iter().enumerate() {
 				let frame = reader.read_frame().await.unwrap().expect("one frame per packet");
 				assert_eq!(frame.payload.as_ref(), *packet, "{lacing:?}, grouped={grouped}");
@@ -1457,7 +1455,7 @@ fn import_result(data: &[u8], initial: bool) -> crate::Result<()> {
 			bytes::Bytes::new()
 		},
 	);
-	let mut import: crate::import::Container = crate::import::Container::new(broadcast, catalog.reserve(), &init)?;
+	let mut import: crate::import::Demuxer = crate::import::Demuxer::new(broadcast, catalog.reserve(), &init)?;
 	if !initial {
 		for chunk in data.chunks(7) {
 			import.decode(chunk)?;

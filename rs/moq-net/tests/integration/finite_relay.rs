@@ -10,6 +10,7 @@
 
 use crate::WithMax as _;
 use crate::support;
+use moq_net::frame::Frame;
 use support::AppendNext;
 use support::AtStart;
 
@@ -154,7 +155,7 @@ async fn round(name: &str, arrival: Arrival) -> (Vec<u64>, Result<(), moq_net::E
 			// the subscriber, so the relay's downstream subscription has seen the end.
 			kio::clock::sleep(Duration::from_millis(100)).await;
 			for mut group in groups {
-				group.write_frame(group.at_start(), &b"tail"[..]).unwrap();
+				group.write_frame(Frame::new(group.at_start(), &b"tail"[..])).unwrap();
 				group.finish().unwrap();
 			}
 		}
@@ -162,7 +163,7 @@ async fn round(name: &str, arrival: Arrival) -> (Vec<u64>, Result<(), moq_net::E
 			upstream.server_transport.hold_unis();
 			for _ in 0..GROUPS {
 				let mut group = track.append_next(&b"head"[..]).unwrap();
-				group.write_frame(group.at_start(), &b"tail"[..]).unwrap();
+				group.write_frame(Frame::new(group.at_start(), &b"tail"[..])).unwrap();
 				group.finish().unwrap();
 				// IETF serves from the live edge, so let each group open its stream before
 				// the next one supersedes it.

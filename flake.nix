@@ -153,8 +153,6 @@
             # The workspace-hack that gives every build one feature set per dependency.
             cargo-hakari
             cargo-nextest
-            # Mutation testing of the route and resume code (`just rs mutants`).
-            cargo-mutants
             # Sets versions for a release cut; `sh/version.py` needs 0.4.1 or newer.
             release-plz
             # Source-based test coverage (`just rs coverage`).

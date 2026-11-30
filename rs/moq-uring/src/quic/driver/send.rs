@@ -1,8 +1,8 @@
 //! Outgoing streams and datagrams: their handles, scheduling, and errors.
 //!
-//! Single-threaded sans-IO means a write goes straight into moq-quic's send queue (no staging
+//! Single-threaded sans-IO means a write goes straight into kuic's send queue (no staging
 //! copy), which wakes the driver's transmit wait itself, and the handles wait through
-//! moq-quic's poll forms, which wake them.
+//! kuic's poll forms, which wake them.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -30,7 +30,7 @@ pub struct Finished(Half);
 
 /// A position in a [`Stream`]'s data, minted by [`Stream::offset()`] and good only on that
 /// stream, so it is never past the data written.
-pub use moq_quic::send::Offset;
+pub use kuic::send::Offset;
 
 /// What [`Stream`] and [`Finished`] share.
 struct Half {
@@ -87,7 +87,7 @@ impl Stream {
 		if let Some(err) = shared.closed() {
 			return Poll::Ready(Err(Error::Connection(err)));
 		}
-		// moq-quic wakes us once the stream is writable again, or stopped.
+		// kuic wakes us once the stream is writable again, or stopped.
 		let mut conn = shared.conn.borrow_mut();
 		let mut stream = conn.send_stream(id);
 		let err = match ready!(stream.poll_write(waiter, buf)) {
@@ -124,7 +124,7 @@ impl Stream {
 
 	/// Close the send stream immediately, but still deliver the data before `offset`.
 	///
-	/// See [`moq_quic::send::Stream::reset_at`].
+	/// See [`kuic::send::Stream::reset_at`].
 	///
 	/// # Panics
 	/// - when `offset` came from another stream
@@ -337,7 +337,7 @@ impl Half {
 	}
 }
 
-/// Wait for send stream `id` to end: moq-quic keeps how it ended until its handle releases it.
+/// Wait for send stream `id` to end: kuic keeps how it ended until its handle releases it.
 fn poll_closed(shared: &Shared, id: stream::Id, waiter: &kio::Waiter) -> Poll<Result<Option<VarInt>, Error>> {
 	let stopped = shared.conn.borrow_mut().send_stream(id).poll_stopped(waiter);
 	let err = match ready!(stopped) {
@@ -397,8 +397,8 @@ pub struct Options<'a> {
 
 impl<'a> Options<'a> {
 	/// The options as the connection knows them.
-	pub(crate) fn to_quic(self) -> moq_quic::send::Options<'a> {
-		moq_quic::send::Options {
+	pub(crate) fn to_quic(self) -> kuic::send::Options<'a> {
+		kuic::send::Options {
 			group: self.group.map(Group::id),
 			priority: self.priority,
 		}
@@ -412,7 +412,7 @@ impl<'a> Options<'a> {
 /// equal share of bytes however many streams each has queued. A stream's own priority orders it
 /// only against the group's other streams, and a datagram sent in the group is ordered among
 /// them by its priority. Streams and datagrams outside any group go before every group. See
-/// [`moq_quic::send::Groups`].
+/// [`kuic::send::Groups`].
 ///
 /// Clones share one group, released once the last clone is dropped and its streams finish
 /// and its datagrams are sent.
@@ -421,7 +421,7 @@ pub struct Group(Rc<GroupInner>);
 
 struct GroupInner {
 	shared: Shared,
-	group: Option<moq_quic::send::Group>,
+	group: Option<kuic::send::Group>,
 }
 
 impl Group {
@@ -449,7 +449,7 @@ impl Group {
 	}
 
 	/// The group as the connection knows it, which refuses it on any other connection.
-	fn id(&self) -> &moq_quic::send::Group {
+	fn id(&self) -> &kuic::send::Group {
 		self.0.group.as_ref().expect("only taken on drop")
 	}
 }

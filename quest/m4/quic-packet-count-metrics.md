@@ -1,24 +1,25 @@
-# [S] Track and guard UDP packet, ACK, PING, and syscall counts across moq-quic, moq-bench, and scale-sim
+# [S] Track and guard UDP packet, ACK, PING, and syscall counts across kuic, moq-bench, and scale-sim
 
 ## Goal
 
-UDP packets sent/received, ACK and PING counts, bytes-per-packet efficiency, and GSO/syscall batch ratios (`datagrams / ios`) are recorded in `moq-bench` and `scale-sim` output and asserted in `moq-quic` sim regression tests (including a zero-PING assertion for active sessions), so packet-count bloat shows up beside CPU and latency regressions.
+UDP packets sent/received, ACK and PING counts, bytes-per-packet efficiency, and GSO/syscall batch ratios (`datagrams / ios`) are recorded in `moq-bench` and `scale-sim` output and asserted in `kuic` sim regression tests (including a zero-PING assertion for active sessions), so packet-count bloat shows up beside CPU and latency regressions.
 
 ## Plan
 
-Decided 2026-11-26 (maintainer, `/quest-plan` of the `moq-quic` audit + user packet-count tracking request):
+Decided 2026-11-26 (maintainer, `/quest-plan` of the `kuic` audit + user packet-count tracking request):
 
-- ✅ Goal confirmed across `moq-quic` sim tests/benches, `moq-bench`, and `scale-sim` (rejected: `moq-quic` tests/benches only; drop).
-- ✅ No separate keep-alive quest: native `moq-quic` already resets `Timer::KeepAlive` on every sent/received packet (including ACK-only) and `Timer::Idle` on every received packet, and [keep-alive](https://github.com/moq-dev/moq/pull/9698) owns `{ soft, hard }` keep-alive; add a zero-PING assertion for active one-way and bidirectional sessions here (rejected: also changing QMux's 1 s `QX_PING` probe now).
+- ✅ Goal confirmed across `kuic` sim tests/benches, `moq-bench`, and `scale-sim` (rejected: `kuic` tests/benches only; drop).
+- ✅ No separate keep-alive quest: native `kuic` already resets `Timer::KeepAlive` on every sent/received packet (including ACK-only) and `Timer::Idle` on every received packet, and [keep-alive](https://github.com/moq-dev/moq/pull/9698) owns `{ soft, hard }` keep-alive; add a zero-PING assertion for active one-way and bidirectional sessions here (rejected: also changing QMux's 1 s `QX_PING` probe now).
 - Joins `m4` as test, benchmark, and `moq-bench` reporting infrastructure after the 0.22 cut.
 
 Guidance:
 
-- **`moq-quic` sim tests & benches**: Add deterministic sim tests on unidirectional media, bidirectional chat/conferencing, and idle-vs-active sessions that assert upper bounds on `stats.udp_tx.datagrams`, `stats.udp_tx.ios`, `stats.frame_tx.acks`, `stats.frame_tx.ping` (zero PINGs on active sessions), and bytes per datagram.
-- **`rs/moq-bench`**: Surface aggregated QUIC transport counters (`udp_tx_datagrams`, `udp_tx_ios`, `udp_rx_datagrams`, `ack_frames_tx`, `ping_frames_tx`) in `rs/moq-bench/src/stats.rs` JSONL output and interval logs (reusing `moq-quic`'s existing `Stats` counters rather than adding new hot-path atomics).
+- **`kuic` sim tests & benches**: Add deterministic sim tests on unidirectional media, bidirectional chat/conferencing, and idle-vs-active sessions that assert upper bounds on `stats.udp_tx.datagrams`, `stats.udp_tx.ios`, `stats.frame_tx.acks`, `stats.frame_tx.ping`, and bytes per datagram. The zero-PING assertion counts keep-alive probes only: MTU-discovery probes and other `PING`s bump the same `frame_tx.ping` counter on a healthy active session, so subtract `path.sent_plpmtud_probes` or take a post-handshake delta with MTU discovery off, and give `frame_tx.ping` only an upper bound. With keep-alive configured, only packets from the peer reset its timer, so the decision above holds for idle-timer resets, not for local sends (found re-reviewing [moq-dev/moq#9707](https://github.com/moq-dev/moq/pull/9707) and [#9708](https://github.com/moq-dev/moq/pull/9708)).
+- **`udp_tx.ios` is a logical transmit count**: the core counts one `Transmit` before any socket call, so cross-connection `sendmmsg` batching cannot change `datagrams / ios`. Count physical `sendmsg`/`sendmmsg` calls and datagrams at the socket or driver boundary (`moq-sock`, the `moq-tokio`/`moq-uring` send paths) for the batching ratio, and keep `ios` labeled as core transmits (found re-reviewing [moq-dev/moq#9707](https://github.com/moq-dev/moq/pull/9707) and [#9708](https://github.com/moq-dev/moq/pull/9708)).
+- **`rs/moq-bench`**: Surface aggregated QUIC transport counters (`udp_tx_datagrams`, `udp_tx_ios`, `udp_rx_datagrams`, `ack_frames_tx`, `ping_frames_tx`, and the driver's syscall count) in `rs/moq-bench/src/stats.rs` JSONL output and interval logs. `moq-bench` sees only `moq_net::session::Stats` (through `moq_tokio::Connection`), which carries datagrams and bytes but no ACK, PING, or transmit counts, so add them there as `Option<u64>` fields (`None` on other transports), summed across reconnected sessions, with the JS and `moq-ffi` mirrors (found re-reviewing [moq-dev/moq#9707](https://github.com/moq-dev/moq/pull/9707) and [#9708](https://github.com/moq-dev/moq/pull/9708)).
 - **`scale-sim`**: Include total packets, ACKs, and `datagrams / ios` per viewer in the audience-scale report alongside instructions, memory, and bytes.
 
-Public API: none (`moq-bench` JSONL adds new additive fields). Wire: none.
+Public API: additive `Option<u64>` fields on `moq_net::session::Stats`, mirrored in JS and `moq-ffi`; `moq-bench` JSONL adds new fields. Wire: none.
 
 ## Related
 

@@ -15,8 +15,20 @@ This is the Android SDK's media path, not a Rust-only extra. Frames cross `moq-f
 copies. Rust-native consumers benefit too (the same gap that made `iroh-live`
 reimplement the native layer).
 
+The current MediaCodec encoder converts every input to I420 and queues an
+NV12 byte buffer. Its native surface input is part of this quest. The
+decoder's `HardwareBuffer` output does not provide that input path. Extend the
+existing encoder and prove on-device that capture reaches it without a CPU
+readback.
+
 `moq-tokio` already reaches into Android through JNI for `tls::init_android`,
 so the mechanism exists.
+
+Prove the path from the Kotlin SDK on a device: camera permission and
+revocation, a fresh MediaProjection consent for each session, foreground
+service lifecycle, resize and rotation, and releasing the capture and
+encoder when Android stops the projection. See the
+[Android MediaProjection lifecycle](https://developer.android.com/media/grow/media-projection).
 
 Capture sets the catalog `rotation` from the sensor and display orientation,
 like browser capture, so a phone held in portrait plays upright.

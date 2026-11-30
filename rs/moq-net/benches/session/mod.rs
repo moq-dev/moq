@@ -91,6 +91,7 @@ pub(crate) mod mock;
 #[path = "../../tests/integration/support/schedule.rs"]
 mod schedule;
 
+use moq_net::frame::Frame;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -227,7 +228,9 @@ impl Shape {
 	fn runs_on(&self, version: &str) -> bool {
 		let datagrams =
 			!self.datagrams || version.parse::<Version>().unwrap().is_lite() || version == "moq-transport-22";
-		datagrams && (self.meta.is_none() || version == "moq-lite-07-wip")
+		// A lite-05/06 copy is live-only: it refuses a fetch by key.
+		let fetch = !self.fetch || version != "moq-lite-06";
+		datagrams && fetch && (self.meta.is_none() || version == "moq-lite-07-wip")
 	}
 
 	/// The broadcasts viewer `viewer` watches: a contiguous window starting at
@@ -554,7 +557,7 @@ impl MeasurementClock {
 fn append_next(track: &track::Producer, first: &Bytes) -> group::Producer {
 	let key = track.largest().map_or(0, |largest| largest.group + 1);
 	track
-		.append_group(Timestamp::from_millis(key).unwrap(), first.clone())
+		.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), first.clone()))
 		.unwrap()
 }
 
@@ -576,7 +579,7 @@ fn write_group(track: &track::Producer, payload: &Bytes, frames: usize) -> u64 {
 	let mut group = append_next(track, payload);
 	let timestamp = at(&group);
 	for _ in 1..frames {
-		group.write_frame(timestamp, payload.clone()).unwrap();
+		group.write_frame(Frame::new(timestamp, payload.clone())).unwrap();
 	}
 	let group = group.finish().unwrap();
 	group.start
@@ -1057,7 +1060,6 @@ impl<B: Backend> Room<B> {
 			// FETCH: it asks for a held group with a SUBSCRIBE bounded to it.
 			let kind = match room.cluster.version.as_str() {
 				"moq-lite-07-wip" => 2,
-				_ if room.cluster.version.is_lite() => 3,
 				_ => 0x16,
 			};
 			let upstream_fetches = room
@@ -1265,7 +1267,7 @@ impl<B: Backend> Room<B> {
 
 		for (writing, &broadcast) in self.writing.iter_mut().zip(&self.watched) {
 			match writing {
-				Some(group) => group.write_frame(at(group), self.payload.clone()).unwrap(),
+				Some(group) => group.write_frame(Frame::new(at(group), self.payload.clone())).unwrap(),
 				None => *writing = Some(append_next(&self.cluster.tracks[broadcast], &self.payload)),
 			}
 			if last {
@@ -1578,9 +1580,9 @@ fn join<B: Backend>(c: &mut Criterion, name: &str, shapes: impl IntoIterator<Ite
 						for track in &cluster.tracks {
 							for key in 0..shape.history as u64 {
 								let start = Timestamp::from_millis(key).unwrap();
-								let mut group = track.append_group(start, payload.clone()).unwrap();
+								let mut group = track.append_group(Frame::new(start, payload.clone())).unwrap();
 								for _ in 1..shape.group_frames {
-									group.write_frame(start, payload.clone()).unwrap();
+									group.write_frame(Frame::new(start, payload.clone())).unwrap();
 								}
 								group.finish().unwrap();
 							}

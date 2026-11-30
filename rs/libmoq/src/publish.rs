@@ -1,3 +1,4 @@
+use moq_net::frame::Frame;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -314,7 +315,7 @@ struct Refreshed<T> {
 }
 
 struct Container {
-	inner: import::Container<Extra>,
+	inner: import::Demuxer<Extra>,
 	driver: crate::ffi::Background,
 	children: Children,
 }
@@ -598,7 +599,7 @@ impl Publish {
 			Some(timebase) => init.with_timebase(timebases.get(&timebase).ok_or(Error::NotFound)?.clone()),
 			None => init,
 		};
-		let container = import::Container::new(broadcast.clone(), catalog.reserve(), &init)?;
+		let container = import::Demuxer::new(broadcast.clone(), catalog.reserve(), &init)?;
 		let children = children.clone();
 		let container = Container {
 			inner: container,
@@ -1239,7 +1240,7 @@ impl Publish {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
 		let group = raw
 			.inner
-			.append_group(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.append_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		self.insert_group(group)
 	}
 
@@ -1254,7 +1255,7 @@ impl Publish {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
 		let group = raw
 			.inner
-			.create_group(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.create_group(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		self.insert_group(group)
 	}
 
@@ -1270,7 +1271,7 @@ impl Publish {
 	pub fn track_frame(&mut self, track: Id, timestamp: moq_net::Timestamp, payload: &[u8]) -> Result<(), Error> {
 		let raw = self.tracks.get_mut(track).ok_or(Error::TrackNotFound)?;
 		raw.inner
-			.write_frame(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
 	}
 
@@ -1544,7 +1545,7 @@ impl Publish {
 		group
 			.as_mut()
 			.ok_or(Error::GroupNotFound)?
-			.write_frame(timestamp, bytes::Bytes::copy_from_slice(payload))?;
+			.write_frame(Frame::new(timestamp, bytes::Bytes::copy_from_slice(payload)))?;
 		Ok(())
 	}
 
@@ -1901,7 +1902,7 @@ fn writable(container: &hang::catalog::Container, kind: moq_mux::container::Kind
 	if let hang::catalog::Container::Cmaf { .. } = container {
 		return Ok(());
 	}
-	let wire = moq_mux::catalog::hang::Container::new(container, kind)?;
+	let wire = moq_mux::catalog::hang::Wire::new(container, kind)?;
 	moq_mux::container::Container::writable(&wire)
 		.map_err(|err| Error::UnsupportedConfig(format!("{container:?} container: {err}")))
 }

@@ -221,7 +221,8 @@ const std::vector<Field> &Fields()
 				   "MoQ opens a stream per group, so a busy publisher wants this high."));
 		f.push_back(Number(QUIC_IDLE_TIMEOUT, "Idle timeout (ms)",
 				   Millis(d.quic.idle_timeout, QUIC_IDLE_TIMEOUT), 0, 600000, 1000,
-				   "How long an idle connection survives before it is dropped."));
+				   "How long an idle connection survives before it is dropped. 0 never drops it "
+				   "locally."));
 		f.push_back(Number(QUIC_PING_INTERVAL, "PING interval (ms)", 0, 0, 60000, 100,
 				   "0 derives the interval from the negotiated idle timeout."));
 		f.push_back(Choose(QUIC_GSO, "UDP segmentation offload", AutoOnOff(), false,
@@ -327,7 +328,11 @@ std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 		config.versions = {version};
 	if (const char *bind = OptionalString(settings, BIND))
 		config.bind = bind;
-	config.timeout = Milliseconds(settings, CONNECT_TIMEOUT, error);
+	// These fields spell "off" as 0, which the library refuses: it takes a separate flag.
+	if (const auto timeout = Milliseconds(settings, CONNECT_TIMEOUT, error); timeout.count() != 0)
+		config.timeout = timeout;
+	else
+		config.timeout_unlimited = true;
 	config.race = Milliseconds(settings, FAILOVER_DELAY, error);
 
 	if (obs_data_get_bool(settings, TLS_DISABLE_VERIFY))
@@ -360,8 +365,13 @@ std::string Configure(obs_data_t *settings, moq::ClientConfig &config)
 					      "the output's Advanced settings");
 	}
 	config.quic.max_streams = Amount(settings, QUIC_MAX_STREAMS, error);
-	config.quic.idle_timeout = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error);
-	config.quic.ping_interval = Milliseconds(settings, QUIC_PING_INTERVAL, error);
+	if (const auto idle = Milliseconds(settings, QUIC_IDLE_TIMEOUT, error); idle.count() != 0)
+		config.quic.idle_timeout = idle;
+	else
+		config.quic.idle_timeout_unlimited = true;
+	// 0 derives the interval, which the library spells as unset.
+	if (const auto ping = Milliseconds(settings, QUIC_PING_INTERVAL, error); ping.count() != 0)
+		config.quic.ping_interval = ping;
 	config.quic.gso = TriState(settings, QUIC_GSO, error);
 	config.quic.mtu_discovery = TriState(settings, QUIC_MTU_DISCOVERY, error);
 	if (const char *qlog = OptionalString(settings, QUIC_QLOG))

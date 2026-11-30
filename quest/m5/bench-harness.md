@@ -16,7 +16,7 @@ Decided 2026-11-25 (maintainer, `/quest-plan` in kixel-ai/rust2, [kixel-ai/rust2
 
 Decided 2026-11-25 (maintainer, `/quest-plan` in kixel-ai/rust2, [kixel-ai/rust2#1041](https://github.com/kixel-ai/rust2/pull/1041)): ✅ rust2-bench and its harness move to [kixel-ai/swole](https://github.com/kixel-ai/swole) as `swole` before this rewrite, so the benches are written against `swole` once instead of renamed afterward. The move is [kixel-ai/rust2#1046](https://github.com/kixel-ai/rust2/pull/1046); the harness is `swole = { git = "https://github.com/kixel-ai/swole" }` in `[dev-dependencies]` until its first crates.io release.
 
-m9: it touches only benches, CI, and docs, so it changes no published API, wire format, or CLI surface, and it needn't wait for the release cut.
+Decided 2026-11-29 (maintainer, on [moq-dev/moq#9992](https://github.com/moq-dev/moq/pull/9992)): ✅ allow the in-flight conversion ([moq-dev/moq#9854](https://github.com/moq-dev/moq/pull/9854)) to land before the 0.22 cut once paired timing and downstream series handling are checked, without making it a release gate (rejected: holding the conversion until after the cut). It touches only benches, CI, and docs, so it changes no published API, wire format, or CLI surface. Because `swole` cannot time Criterion targets on `origin/release` or pre-`#9854` commits, [perf-recheck](/quest/m3/release/perf-recheck.md) preserves comparable release and Nightly regression measurements across the switch via `just bench-relay origin/release` and a two-hop bridge across `#9854`'s parent commit (from `origin/release`, or from the original pre-regression Nightly baseline for targets `origin/release` lacks).
 
 Recommendations for the implementer:
 

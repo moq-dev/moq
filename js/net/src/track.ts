@@ -1741,26 +1741,27 @@ export class Producer {
 
 	// Account `forgotten`, runs a reclaim took out of the drop set, in the arrivals as an evicted
 	// group stays: the publisher accounted for them, so neither the tail nor a reader waits on
-	// them again, and a reader that wants one asks a fill or judges it by its budget. A reclaim
-	// never adds a run to the arrivals: a run touching no accounted one takes the gap below it
-	// too, given up early as a fold would. Nothing below the tail's floor is accounted, since
-	// accounting it would lower the floor onto gaps nobody waited for. Without a declared start
-	// the first arrival stands in for that floor, which a lower arrival still moves down, so a
-	// run reaching it extends it down instead: that opens no gap. Mirrors the Rust
+	// them again, and a reader that wants one asks a fill or judges it by its budget. On a copy
+	// whose wire names every start the run alone is accounted, since a gap below it is still owed.
+	// Otherwise a reclaim never adds a run to the arrivals: a run touching no accounted one takes
+	// the gap below it too, given up early as a fold would. Nothing below the tail's floor is
+	// accounted, since accounting it would lower the floor onto gaps nobody waited for. Without a
+	// declared start the lowest arrival stands in for that floor, which a lower one still moves
+	// down, so a run reaching it extends it down instead: that opens no gap. Mirrors the Rust
 	// `TrackState::forget_drops`.
 	#forgot(forgotten: readonly Run[]): void {
-		const feed = this.#feedStart();
-		const declared = feed === "pending" ? this.#wire?.served?.requested : feed;
 		for (const run of forgotten) {
-			const first = this.#arrivals.first();
-			const floor = declared ?? first ?? 0n;
-			const reaches = declared === undefined && first !== undefined && run.start < first && first <= run.end;
+			const floor = this.#tailFloor();
+			const lowest = this.#arrivals.lowest();
+			const reaches =
+				this.#feedStart() === undefined && lowest !== undefined && run.start < lowest && lowest <= run.end;
 			let start = reaches ? run.start : max(run.start, floor);
 			if (start >= run.end) continue;
 			// The highest run starting at or below the run's end touches it when it ends at or past
 			// its start; otherwise it is the run below.
 			const below = this.#arrivals.endBelow(run.end);
-			if (below === undefined || below < start) start = below === undefined ? floor : max(below, floor);
+			if (!this.#proven && (below === undefined || below < start))
+				start = below === undefined ? floor : max(below, floor);
 			this.#arrive(start, run.end);
 		}
 	}
@@ -1889,12 +1890,11 @@ export class Producer {
 			atKeys: producer.#startsAtKeys,
 			starts: producer.#timeStarts,
 			joins: producer.#joinAnswers,
-			// Once the end is declared, nothing more is answered: a join with no answer naming a group
-			// places as the groups held measure it. Mirrors the Rust `TrackState::joins_answered`.
+			// Until the end is reached with its tail settled, the session may still ask, and a publisher may
+			// answer a range as late as the end: a join waits on its answer for exactly as long as the read
+			// cannot end. Mirrors the Rust `TrackState::joins_answered`.
 			answersJoins:
-				producer.#answersJoins &&
-				producer.#state.end.peek() === undefined &&
-				producer.#state.outcome.peek() === undefined,
+				producer.#answersJoins && producer.#state.outcome.peek() === undefined && !producer.#complete(),
 			// Judged now rather than by the outcome latch, which a group's close callback sets later.
 			// Mirrors the Rust `is_final() || is_settled()`.
 			ended: () => producer.#state.outcome.peek() !== undefined || producer.#settled(),
@@ -1956,6 +1956,7 @@ export class Producer {
 		hooks.tailGrace = (producer) => producer.#grace();
 		hooks.proveTrack = (producer) => {
 			producer.#proven = true;
+			producer.#arrivals.prove();
 		};
 		provenOf = (producer) => producer.#proven;
 		hooks.releaseTrack = (producer) => producer.#close(undefined);
@@ -2141,14 +2142,16 @@ export class Producer {
 		if (this.#state.closed.peek() !== undefined) return;
 		let start = land.start;
 		if (!land.floor) {
-			const first = this.#arrivals.first();
-			if (first === undefined) return;
-			start = max(start, first);
+			const lowest = this.#arrivals.lowest();
+			if (lowest === undefined) return;
+			start = max(start, lowest);
 		}
 		// A START bounds the feed only while the demand keeps the floor it answered: a lowered floor
 		// asks the feed for the groups below it, which a fill must not duplicate.
 		const feed = this.#feedStart();
 		if (typeof feed === "bigint") start = max(start, feed);
+		// Below what the arrivals forgot, a group may have arrived already: asked, never waited on.
+		start = max(start, this.#arrivals.forgotten ?? 0n);
 		const declared = this.#state.end.peek()?.at;
 		const end = declared === undefined ? land.end : min(land.end, finalKey(declared));
 		const at = now();
@@ -2177,6 +2180,7 @@ export class Producer {
 		if (declared !== undefined) end = min(end, finalKey(declared));
 		const at = now();
 		const limit = this.#grace();
+		start = max(start, this.#arrivals.forgotten ?? 0n);
 		for (const gap of this.#arrivals.gaps(start, end)) {
 			const folds = limit && gap.since?.saturatingAdd(limit);
 			if (folds !== undefined && at.ge(folds)) continue;
@@ -3390,7 +3394,7 @@ export class Producer {
 	//
 	// The feed starts at the declared start while the demand keeps the floor its SUBSCRIBE asked
 	// for, since an update gets no fresh START: a moved floor stands on its own, and moving
-	// back restores the START. Without either, the first arrival stands in for it.
+	// back restores the START. Without either, the lowest arrival ever stands in for it.
 	// Until the START arrives, the feed start is pending; the requested floor still bounds it.
 	// A local track has no feed, so what its subscribers ask bounds nothing, as in Rust.
 	// The floor the wire asks below which nothing is requested, a placed join from its group, as
@@ -3444,10 +3448,13 @@ export class Producer {
 		return named === undefined || named >= start ? start : undefined;
 	}
 
+	// A copy whose wire names every start owes its tail until its session settles it: that
+	// session's own tail waits for every group it owes and every range's start, which only it knows
+	// were asked, so the copy never ends on what it happens to hold. Mirrors the Rust `tail_deadline`.
 	#owes(final: bigint): boolean {
 		if (!this.#wire || this.#state.end.peek()?.tail !== "pending") return false;
-		const feed = this.#feedStart();
-		const floor = (feed === "pending" ? this.#wire?.served?.requested : feed) ?? this.#arrivals.first() ?? 0n;
+		if (this.#proven) return true;
+		const floor = this.#tailFloor();
 		// A key the publisher gave up is owed no more. A stale verdict is not receipt: a new
 		// upstream subscription supersedes it, leaving those groups unknown again, as in Rust.
 		const drops = this.#state.drops;
@@ -3456,19 +3463,23 @@ export class Producer {
 				const given = drops.overlapping(gap.start, gap.end).filter((run) => run.stale === undefined);
 				return runGaps(given, gap.start, gap.end).length > 0;
 			});
-		const from = min(floor, final);
-		// On a proven copy (lite-07) with active demand ranges, only gaps inside the asked ranges
-		// are owed by the wire: a gap between two disjoint ranges is never named on the wire.
-		const requested = this.#proven ? this.#requested.peek() : undefined;
-		if (requested) {
-			const held = wireHeld(requested);
-			const ranges = placedAsTimes(held.ranges, held.placed);
-			if (ranges.length > 0) {
-				const window = new Window(ranges, this.#state.largest.peek()?.group);
-				return window.runs(from, final).some((run) => missing(run.start, run.end));
-			}
-		}
-		return missing(from, final);
+		return missing(min(floor, final), final);
+	}
+
+	// The lowest key a received copy's tail owes: where the feed starts, everything while a pending
+	// start names no floor, or before a start is declared, the lowest arrival ever, which no group
+	// leaving the arrivals raises. Mirrors the Rust `TrackState::tail_floor`.
+	#tailFloor(): bigint {
+		const feed = this.#feedStart();
+		if (feed === "pending") return this.#wire?.served?.requested ?? 0n;
+		return feed ?? this.#arrivals.lowest() ?? 0n;
+	}
+
+	// Whether the declared end is reached and the pending tail owes nothing below it: no group
+	// below the end arrives any longer. Mirrors the Rust `TrackState::is_complete`.
+	#complete(): boolean {
+		const end = this.#state.end.peek();
+		return end !== undefined && reaches(this.#received, this.#state.drops, end) && !this.#owes(finalKey(end.at));
 	}
 
 	#declareEnd(end: Position, error: Error | undefined, tail: End["tail"]): void {
@@ -6071,7 +6082,10 @@ export class Subscriber {
 			return producer !== undefined && cachedHolds(producer, key, whole);
 		};
 		hooks.producerHoldsGroup = (producer, key, whole) => cachedHolds(producer, key, whole);
-		hooks.holeEnd = (subscriber, key, dropped) => holeEnd(subscriber.#state.drops, key, dropped);
+		hooks.holeEnd = (subscriber, key, dropped) =>
+			subscriber.#resume
+				? subscriber.#resume.holeEnd(key, dropped)
+				: holeEnd(subscriber.#state.drops, key, dropped);
 		hooks.wholeEnd = (subscriber, key) => {
 			// A reader following route copies knows what the serving copy holds, as the Rust
 			// `Subscriber::span_end` asks it.
@@ -6320,7 +6334,7 @@ export class Subscriber {
 		const run = [{ start, end }];
 		if (this.#resume) {
 			const resume = this.#resume;
-			return resume.serving() && firstOpen(run, (key) => resume.holeEnd(key, false)) === undefined;
+			return firstOpen(run, (key) => resume.holeEnd(key, false)) === undefined;
 		}
 		const drops = this.#state.drops;
 		return firstOpen(run, (key) => holeEnd(drops, key, false)) === undefined;
@@ -6771,6 +6785,11 @@ export class Subscriber {
 	#tryDrop(): (Recv & { kind: "drop" }) | undefined {
 		if (this.#resume) {
 			for (;;) {
+				// What any copy declared skipped, one the front served before too, goes first: a skip
+				// is the most authoritative verdict, so a copy's drop of the same keys, such as the
+				// serving copy giving up a gap it never received, goes out over none of it.
+				const skipped = this.#resume.trySkip((start, end) => this.#reportRun(start, end, skipHole()));
+				if (skipped) return skipped;
 				const queued = this.#nextResumedDrop();
 				if (queued) return queued;
 				const next = this.#resume.tryDrop(this.#delivered);
@@ -6863,6 +6882,9 @@ export class Subscriber {
 		if (closed instanceof Error) return { kind: "error", error: closed };
 		for (;;) {
 			if (dispositions) {
+				// The skips any copy declared go first, as in #tryDrop: a lite publisher reads its drops here.
+				const skipped = resume.trySkip((start, end) => this.#reportRun(start, end, skipHole()));
+				if (skipped) return skipped;
 				const queued = this.#nextResumedDrop();
 				if (queued) return queued;
 			}
@@ -6886,6 +6908,14 @@ export class Subscriber {
 				}
 				this.#handOut(recv.group.start, ordered);
 			} else if (recv.kind === "done" || (recv.kind === "idle" && this.#exhausted())) {
+				// The read may have let go of a copy on its way here, keeping a skip it declared: that goes
+				// out before the end, as the Rust publisher drains drops on `Recv::Finished`.
+				if (dispositions) {
+					const skipped = resume.trySkip((start, end) => this.#reportRun(start, end, skipHole()));
+					if (skipped) return skipped;
+					const queued = this.#nextResumedDrop();
+					if (queued) return queued;
+				}
 				// As the Rust front's reader: whatever ended it, an ordered read passed its range.
 				if (ordered) this.#passEnd();
 				return { kind: "done" };

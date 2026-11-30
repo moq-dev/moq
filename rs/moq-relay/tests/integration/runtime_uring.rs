@@ -7,6 +7,7 @@
 //! CI_STRICT makes CI refuse them.
 #![cfg(uring)]
 
+use moq_net::frame::Frame;
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -127,7 +128,7 @@ fn offering(version: Vec<moq_net::Version>) -> moq_tokio::Client {
 }
 
 async fn connect(client: moq_tokio::Client, url: url::Url) -> moq_tokio::Connection {
-	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url).established())
+	kio::clock::timeout(TIMEOUT, client.with_reconnect(false).connect(url))
 		.await
 		.expect("connect timeout")
 		.expect("connect failed")
@@ -172,10 +173,10 @@ async fn uring_workers_serve_webtransport_and_raw_quic() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -270,10 +271,10 @@ async fn uring_workers_serve_every_configured_version() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 
@@ -450,7 +451,7 @@ async fn drain_on_the_trigger(version: Option<moq_net::Version>) {
 	// Reconnecting, so the GOAWAY that lands with the relay's acceptance leaves the drained
 	// session readable as the predecessor, where a one-shot loop ends on it.
 	let arriving = tokio::spawn(async move {
-		kio::clock::timeout(TIMEOUT, client.with_reconnect(true).connect(url).established())
+		kio::clock::timeout(TIMEOUT, client.with_reconnect(true).connect(url))
 			.await
 			.expect("connect timeout")
 			.expect("connect failed")
@@ -707,10 +708,10 @@ async fn an_mtls_client_authenticates_without_a_token() {
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 	let publisher = connect(client().with_publisher(&origin), url.clone()).await;
@@ -785,10 +786,10 @@ async fn traced_session(congestion: Option<moq_tokio::quic::CongestionControl>) 
 		.create_track("video", timed())
 		.expect("create track");
 	let group = track
-		.append_group(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 			b"hello".as_ref(),
-		)
+		))
 		.expect("append group");
 	group.finish().expect("finish group");
 	let publisher = connect(client().with_publisher(&origin), url.clone()).await;
@@ -917,12 +918,9 @@ async fn uring_refusals_reach_metrics() {
 		(2, format!("moql://127.0.0.1:{port}/rooms")),
 	] {
 		let url: url::Url = url.parse().expect("parse url");
-		let connected = kio::clock::timeout(
-			TIMEOUT,
-			client().with_reconnect(false).connect(url.clone()).established(),
-		)
-		.await
-		.expect("connect timeout");
+		let connected = kio::clock::timeout(TIMEOUT, client().with_reconnect(false).connect(url.clone()))
+			.await
+			.expect("connect timeout");
 		if let Ok(connection) = connected {
 			let _ = kio::clock::timeout(TIMEOUT, connection.closed())
 				.await
@@ -1171,7 +1169,7 @@ fn uring_workers_bound_stalled_handshakes() {
 			let mut tls = tls.clone();
 			tls.alpn_protocols = vec![alpn.to_vec()];
 			let mut transport = driver::transport::Config::default();
-			transport.congestion = std::sync::Arc::new(moq_congestion::Unlimited);
+			transport.congestion = std::sync::Arc::new(kongest::Unlimited);
 			let mut config = driver::client::Config::new(std::sync::Arc::new(tls));
 			config.transport = transport;
 			config

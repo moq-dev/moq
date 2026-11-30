@@ -672,7 +672,6 @@ void main() {
         resolutionDelay: Duration.zero,
         quic: QuicConfig(
           idleTimeout: Duration(seconds: 5),
-          pingInterval: Duration.zero,
           gso: false,
           mtuDiscovery: true,
           congestionControl: CongestionControl.cubic(),
@@ -714,9 +713,11 @@ void main() {
 
   test('a server without origins isolates its sessions', () async {
     final server = await listen();
+    // Connect returns only once the server accepts, so accept alongside it.
+    final aliceAccepted = accept(server);
     final alice = await connect(server);
     final aliceRoute = alice.route('alice');
-    final aliceSession = await accept(server);
+    final aliceSession = await aliceAccepted;
     final aliceListing = aliceSession.consume().announced(
       config: AnnounceConfig(),
     );
@@ -724,9 +725,10 @@ void main() {
     expect(present.announce.prefix, 'alice');
 
     // A shared origin would list alice first: it sorts first and is already there.
+    final bobAccepted = accept(server);
     final bob = await connect(server);
     final bobRoute = bob.route('bob');
-    final bobSession = await accept(server);
+    final bobSession = await bobAccepted;
     final bobListing = bobSession.consume().announced(config: AnnounceConfig());
     final first = await nextRoute(bobListing) as AnnounceEventPresent;
     expect(first.announce.prefix, 'bob');
@@ -1167,7 +1169,7 @@ void main() {
           ),
           output: moq_video.EncoderOutput(
             codec: moq_video.Codec.h264(),
-            kind: moq_video.SoftwareEncoder(),
+            backend: moq_video.SoftwareEncoder(),
           ),
           track: track,
         );
@@ -1304,7 +1306,7 @@ void main() {
         output: moq_video.EncoderOutput(
           codec: moq_video.Codec.h264(),
 
-          kind: moq_video.SoftwareEncoder(),
+          backend: moq_video.SoftwareEncoder(),
         ),
         track: 'camera',
       ),
@@ -1382,7 +1384,7 @@ void main() {
         ),
         output: moq_video.EncoderOutput(
           codec: moq_video.Codec.h264(),
-          kind: moq_video.SoftwareEncoder(),
+          backend: moq_video.SoftwareEncoder(),
         ),
         track: 'camera',
       ),

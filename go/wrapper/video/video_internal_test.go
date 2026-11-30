@@ -24,7 +24,7 @@ func TestRefusesNegativeJoin(t *testing.T) {
 	// Everything but the join is valid, so only the duration check can refuse it.
 	negative := -time.Millisecond
 	input := EncoderInput{Format: RgbaPixelFormat(), Width: 320, Height: 240, Framerate: FrameRate{Numerator: 30, Denominator: 1}}
-	output := EncoderOutput{Codec: H264Codec(), Kind: SoftwareEncoder(), Join: &negative}
+	output := EncoderOutput{Codec: H264Codec(), Backend: SoftwareEncoder(), Join: &negative}
 	if _, err := NewProducer(context.Background(), catalog, ProducerOptions{Input: input, Output: output}); err == nil {
 		t.Fatal("a producer opened with a negative join, want an error")
 	}

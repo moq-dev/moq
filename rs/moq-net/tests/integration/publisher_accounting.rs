@@ -76,15 +76,15 @@ impl Publisher {
 			match *step {
 				Step::Create(key) => {
 					let group = match (&self.producer, &self.finished) {
-						(Some(producer), _) => producer.create_group(at(key), vec![0u8; 64]),
-						(None, Some(finished)) => finished.create_group(at(key), vec![0u8; 64]),
+						(Some(producer), _) => producer.create_group(moq_net::frame::Frame::new(at(key), vec![0u8; 64])),
+						(None, Some(finished)) => finished.create_group(moq_net::frame::Frame::new(at(key), vec![0u8; 64])),
 						(None, None) => unreachable!(),
 					};
 					group.unwrap().finish().unwrap();
 				}
 				Step::Append(key) => {
 					let producer = self.producer.as_ref().unwrap();
-					producer.append_group(at(key), vec![0u8; 64]).unwrap().finish().unwrap();
+					producer.append_group(moq_net::frame::Frame::new(at(key), vec![0u8; 64])).unwrap().finish().unwrap();
 				}
 				Step::Finish => self.finished = Some(self.producer.take().unwrap().finish().unwrap()),
 				Step::Drop | Step::Refuse | Step::Ignore => {

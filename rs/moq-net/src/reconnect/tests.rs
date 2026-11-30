@@ -1,6 +1,7 @@
 //! The policy driven over in-memory sessions on the simulated clock, so each timing is exact.
 
 use super::*;
+use crate::frame::Frame;
 
 const INITIAL: Duration = Duration::from_millis(100);
 const MAX: Duration = Duration::from_millis(400);
@@ -507,7 +508,7 @@ async fn an_unanswered_session_is_not_established_by_uptime() {
 
 	kio::clock::sleep(Config::default().backoff.healthy * 10).await;
 	let action = machine.poll(kio::clock::now(), &kio::Waiter::noop());
-	assert!(matches!(action, Action::Wait(None)), "{action:?}");
+	assert!(matches!(action, Action::Wait(Some(_))), "{action:?}");
 	run.servers.remove(0).abort(Error::Unauthorized);
 	let ended = drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |_| false).await;
 	assert!(
@@ -516,6 +517,42 @@ async fn an_unanswered_session_is_not_established_by_uptime() {
 	);
 	assert_eq!(run.dials.len(), 1, "redialed after the refusal");
 	assert!(run.events.is_empty(), "established or retried: {:?}", run.events);
+}
+
+/// A peer that answers the connection credential and has not by the connect deadline fails
+/// the dial like a stalled handshake, closing the session: the first ends the policy with the
+/// timeout, and once a session was established, the walk retries.
+#[kio::test]
+async fn an_unanswered_session_times_out_at_the_connect_deadline() {
+	let timeout = Config::default().timeout.expect("a default connect deadline");
+	for retries in [false, true] {
+		let peer = url("tcp://peer:1/");
+		let started = kio::clock::now();
+		let machine = Reconnect::new(config(INITIAL, None), vec![peer.clone()], started).unwrap();
+		let mut machine = if retries { established(machine) } else { machine };
+		let mut run = Run::default();
+		let ended = drive(&mut machine, &[(peer.clone(), Peer::Withhold)], &mut run, |run| {
+			run.dials.len() == 2
+		})
+		.await;
+		kio::clock::timeout(Duration::from_secs(1), run.servers[0].closed())
+			.await
+			.expect("the timed out session stayed open");
+		match retries {
+			false => {
+				assert!(
+					matches!(ended, Some(Err(TestError::Policy(Failure::Timeout(after)))) if after == timeout),
+					"{ended:?}"
+				);
+				assert_eq!(kio::clock::now() - started, timeout, "gave up off the deadline");
+				assert!(run.events.is_empty(), "{:?}", run.events);
+			}
+			true => {
+				assert!(ended.is_none(), "an established policy gave up: {ended:?}");
+				assert_eq!(run.events, ["retrying"]);
+			}
+		}
+	}
 }
 
 /// A GOAWAY establishes the policy however soon it comes, since a refusal never drains a
@@ -942,7 +979,7 @@ async fn an_unanswered_replacement_does_not_serve() {
 	kio::clock::sleep(healthy * 10).await;
 	let action = machine.poll(kio::clock::now(), &kio::Waiter::noop());
 	assert!(
-		matches!(action, Action::Wait(None)),
+		matches!(action, Action::Wait(Some(_))),
 		"established by uptime: {action:?}"
 	);
 
@@ -1336,7 +1373,9 @@ async fn busy_handshake() -> (Session, Session, Vec<Box<dyn std::any::Any>>) {
 		.expect("the broadcast resolves")
 		.unwrap();
 	let mut group = track.append_next().unwrap();
-	group.write_frame(crate::Timestamp::ZERO, b"live".as_ref()).unwrap();
+	group
+		.write_frame(Frame::new(crate::Timestamp::ZERO, b"live".as_ref()))
+		.unwrap();
 	group.finish().unwrap();
 	let mut sub = remote.track("video").unwrap().subscribe(None).await.unwrap();
 	sub.recv_group().await.unwrap().expect("the track ended");
@@ -1669,17 +1708,58 @@ fn answer(
 	failures
 }
 
-/// With dials, a peer never reached is retried on the backoff rather than ending the policy:
-/// each dial carries its own answer and the last one's failure, until the caller fails one.
+/// Dials fail fast like fixed tokens until a session is established: a peer never reached, or
+/// one that refuses the first session, ends the policy with that error and closes the queue.
 #[kio::test]
-async fn dials_retry_a_peer_never_reached_until_one_fails() {
+async fn dials_fail_fast_until_established() {
+	let peer = url("tcp://peer:1/");
+	let dials = Dials::new();
+	let failures = answer(&dials, |_| Reply::Sign);
+	let mut machine = Reconnect::new(config(INITIAL, None), vec![peer.clone()], kio::clock::now())
+		.unwrap()
+		.with_dials(dials.clone());
+	let mut run = Run::default();
+	let ended = drive(
+		&mut machine,
+		&[(peer.clone(), Peer::Fail(Verdict::Retry))],
+		&mut run,
+		|_| false,
+	)
+	.await;
+	assert!(matches!(ended, Some(Err(TestError::Dial))), "{ended:?}");
+	assert_eq!(run.tokens, [Some("sig-1".into())]);
+	assert_eq!(*failures.lock().unwrap(), [None]);
+	assert!(dials.next().await.is_none(), "the ended policy left its queue open");
+
+	let dials = Dials::new();
+	answer(&dials, |_| Reply::Sign);
+	let mut machine = Reconnect::new(config(INITIAL, None), vec![peer.clone()], kio::clock::now())
+		.unwrap()
+		.with_dials(dials);
+	let mut run = Run::default();
+	drive(&mut machine, &[(peer.clone(), Peer::Withhold)], &mut run, |run| {
+		!run.accepts.is_empty()
+	})
+	.await;
+	run.servers.remove(0).abort(Error::Unauthorized);
+	let ended = drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |_| false).await;
+	assert!(matches!(ended, Some(Err(_))), "{ended:?}");
+	assert_eq!(run.tokens, [Some("sig-1".into())], "redialed a refused first session");
+}
+
+/// Once established, dials retry a peer no longer reached on the backoff: each dial carries
+/// its own answer and the last one's failure, until the caller fails one.
+#[kio::test]
+async fn established_dials_retry_until_one_fails() {
 	let peer = url("tcp://peer:1/");
 	let dials = Dials::new();
 	let failures = answer(&dials, |n| if n < 4 { Reply::Sign } else { Reply::Fail });
 	let started = kio::clock::now();
-	let mut machine = Reconnect::new(config(INITIAL, None), vec![peer.clone()], started)
-		.unwrap()
-		.with_dials(dials);
+	let mut machine = established(
+		Reconnect::new(config(INITIAL, None), vec![peer.clone()], started)
+			.unwrap()
+			.with_dials(dials),
+	);
 	let mut run = Run::default();
 
 	let ended = drive(&mut machine, &[(peer, Peer::Fail(Verdict::Retry))], &mut run, |_| false).await;
@@ -1704,17 +1784,19 @@ async fn dials_retry_a_peer_never_reached_until_one_fails() {
 	);
 }
 
-/// With dials, a first session closed before acceptance, a refused credential, is retried with
-/// the refusal on the next dial; an established session clears it, so a GOAWAY's handover
-/// reports none.
+/// Once established, a session closed before acceptance, a refused credential, is retried
+/// with the refusal on the next dial; a session established again clears it, so a GOAWAY's
+/// handover reports none.
 #[kio::test]
-async fn dials_report_a_refusal_on_the_next_dial_until_established() {
+async fn established_dials_report_a_refusal_on_the_next_dial() {
 	let peer = url("tcp://peer:1/");
 	let dials = Dials::new();
 	let failures = answer(&dials, |_| Reply::Sign);
-	let mut machine = Reconnect::new(config(INITIAL, None), vec![peer.clone()], kio::clock::now())
-		.unwrap()
-		.with_dials(dials);
+	let mut machine = established(
+		Reconnect::new(config(INITIAL, None), vec![peer.clone()], kio::clock::now())
+			.unwrap()
+			.with_dials(dials),
+	);
 	let mut run = Run::default();
 
 	drive(&mut machine, &[(peer.clone(), Peer::Withhold)], &mut run, |run| {
@@ -1787,8 +1869,8 @@ async fn replaced_dials_end() {
 	assert!(replaced.next().await.is_none());
 }
 
-/// A dial left unanswered spends the connect timeout, failing as a slow dial does, and the
-/// next dial reports it; one dropped unanswered ends the policy.
+/// Once established, a dial left unanswered spends the connect timeout, failing as a slow dial
+/// does, and the next dial reports it; one dropped unanswered ends the policy.
 #[kio::test]
 async fn an_unanswered_dial_times_out_and_a_dropped_one_ends_the_policy() {
 	const TIMEOUT: Duration = Duration::from_secs(1);
@@ -1802,9 +1884,11 @@ async fn an_unanswered_dial_times_out_and_a_dropped_one_ends_the_policy() {
 	let mut config = config(INITIAL, None);
 	config.timeout = Some(TIMEOUT);
 	let started = kio::clock::now();
-	let mut machine = Reconnect::new(config, vec![peer.clone()], started)
-		.unwrap()
-		.with_dials(dials);
+	let mut machine = established(
+		Reconnect::new(config, vec![peer.clone()], started)
+			.unwrap()
+			.with_dials(dials),
+	);
 	let mut run = Run::default();
 
 	drive(&mut machine, &[(peer.clone(), Peer::Close)], &mut run, |run| {

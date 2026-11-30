@@ -36,8 +36,12 @@ Recommended:
   gets a path only to the relay's `preferred_address` of that family
   (`listen.preferred_v4`, `listen.preferred_v6`); with none advertised it
   gets no path, and its state says why. Cellular links are often IPv6-only,
-  so this case is common. Check RFC 10069's text on preferred addresses
-  before relying on it.
+  so this case is common.
+  [RFC 10069 §2.2](https://www.rfc-editor.org/rfc/rfc10069.html#section-2.2)
+  reserves the preferred-address CID for path 0 and does not guarantee
+  simultaneous service at the initial and preferred addresses. Prove that
+  both addresses accept the connection on our relay, with a CID issued for
+  the extra path, before offering this case.
 - Document in `doc/bin/relay/config.md` what each deployment needs: nothing
   on a unicast address, `[listen.lb.forward]` behind an anycast address or a
   VIP, and that an io_uring relay refuses `lb.id` and preferred addresses,
@@ -64,4 +68,4 @@ Wire: none beyond the protocol quest's.
 
 ## Required
 
-- [moq-quic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - the protocol, roles, and path API the driver exposes
+- [kuic carries one connection over several paths](/quest/m3/quic-multipath/core.md) - the protocol, roles, and path API the driver exposes

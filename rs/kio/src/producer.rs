@@ -8,7 +8,7 @@ use crate::{
 	channel::{Channel, Mut, Ref},
 	consumer::{self, Consumer},
 	waiter::*,
-	weak::{UncountedProducer, Weak},
+	weak::{ProducerPassive, Weak},
 };
 
 /// The producing side of a shared state channel.
@@ -86,7 +86,7 @@ impl<T> Producer<T> {
 	/// a consumer that appeared in the gap. Commit through this instead, and take
 	/// [`Unwanted::Wanted`] as "a consumer got there first, keep going".
 	///
-	/// Pair it with [`UncountedProducer::try_consume`], which refuses to mint a consumer for
+	/// Pair it with [`ProducerPassive::try_consume`], which refuses to mint a consumer for
 	/// a closed channel: between the two, a consumer either exists in time to
 	/// decline the teardown or is never handed out at all.
 	pub fn write_unwanted(&self) -> Unwanted<'_, T> {
@@ -231,9 +231,9 @@ impl<T> Producer<T> {
 		Arc::ptr_eq(&self.state, &other.state)
 	}
 
-	/// Create an [`UncountedProducer`], a handle that doesn't affect the producer/consumer ref counts.
-	pub fn uncounted(&self) -> UncountedProducer<T> {
-		UncountedProducer {
+	/// Create an [`ProducerPassive`], a handle that doesn't affect the producer/consumer ref counts.
+	pub fn passive(&self) -> ProducerPassive<T> {
+		ProducerPassive {
 			state: self.state.clone(),
 			counts: self.counts.clone(),
 		}
@@ -241,8 +241,8 @@ impl<T> Producer<T> {
 
 	/// Create a [`Weak`] reference that owns nothing, not even the state allocation.
 	///
-	/// Use this instead of [`Self::uncounted`] for a handle stored inside the state itself,
-	/// where a [`UncountedProducer`] would keep the allocation alive through its own value.
+	/// Use this instead of [`Self::passive`] for a handle stored inside the state itself,
+	/// where a [`ProducerPassive`] would keep the allocation alive through its own value.
 	pub fn downgrade(&self) -> Weak<T> {
 		Weak {
 			state: Arc::downgrade(&self.state),
@@ -266,7 +266,7 @@ impl<T> Drop for Producer<T> {
 	fn drop(&mut self) {
 		{
 			// The count moves under the state lock, in step with the closed flag it
-			// decides. Decrementing outside it would let `UncountedProducer::upgrade` slip
+			// decides. Decrementing outside it would let `ProducerPassive::upgrade` slip
 			// between the decrement and the close, handing back a producer for a
 			// channel that is about to close.
 			let state = self.state.read();

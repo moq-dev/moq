@@ -27,6 +27,7 @@
 //! one. Network-wide tables (NIT, BAT, SDT other, EIT other, TDT/TOT) pass through
 //! verbatim, as does everything when no program is selected.
 
+use moq_net::frame::Frame;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -452,9 +453,9 @@ impl Entry {
 		let (_, pts) = crate::start::next(track, pts)?;
 		// A snapshot with nothing left is one zero-byte frame, which holds no sections.
 		let mut frames = frames.into_iter();
-		let mut group = track.append_group(pts, frames.next().unwrap_or_default())?;
+		let mut group = track.append_group(Frame::new(pts, frames.next().unwrap_or_default()))?;
 		for payload in frames {
-			group.write_frame(pts, payload)?;
+			group.write_frame(Frame::new(pts, payload))?;
 		}
 		group.finish()?;
 		self.last_cut = Some(now);
@@ -814,7 +815,10 @@ mod tests {
 			let mut track = broadcast.create_track("0x0014-0x70.si", info).unwrap();
 			for revision in 0..2u64 {
 				track
-					.write_frame(Timestamp::from_millis(revision * 100).unwrap(), vec![revision as u8])
+					.write_frame(Frame::new(
+						Timestamp::from_millis(revision * 100).unwrap(),
+						vec![revision as u8],
+					))
 					.unwrap();
 			}
 			// As the export subscribes: in order, joining live the CLI's default 500 ms back and

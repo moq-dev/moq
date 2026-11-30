@@ -305,7 +305,7 @@ fn picture(yuv: &impl YUVSource, timestamp: Timestamp) -> Result<Frame, Error> {
 		uv_stride,
 		crate::Size::new(width as u32, height as u32),
 	)?;
-	Ok(Frame::new(Surface::I420(frame), timestamp))
+	Ok(Frame::new(timestamp, Surface::I420(frame)))
 }
 
 impl Backend for Openh264 {

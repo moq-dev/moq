@@ -22,7 +22,7 @@ reason (a panic `panic::isolate` caught, its task dropped by its runtime, a
 failed socket poll, a dead endpoint) now tells its endpoint it is drained
 (`ConnectionDriver::drop`, `rs/moq-tokio/src/quic/driver/connection.rs`), exactly
 once, so `Listener::close()` no longer waits in `wait_all_draining` on a
-connection the application still holds. moq-quic reuses a freed
+connection the application still holds. kuic reuses a freed
 `ConnectionHandle`, so `State` latches whether the endpoint heard Drained, and
 the driver and `State::drop` share the one report.
 
@@ -55,14 +55,14 @@ Diagnostic and fix plan:
      `workers.shutdown`, `uring.shutdown`).
    - For every non-drained connection in `senders`: its `ConnectionHandle`,
      side (client/server), whether `ConnectionEvent::Close` was sent and
-     processed, its `moq-quic` state and `Timer::Close` (`3 * pto`) deadline,
+     processed, its `kuic` state and `Timer::Close` (`3 * pto`) deadline,
      and when its `ConnectionDriver` was last polled.
    - A tokio task dump (`tokio::runtime::Handle::dump`, under `tokio_unstable`
      in the repro run) to show where the stuck task is parked.
 2. **Test the dismissed hypotheses directly:**
    - A `ConnectionDriver` that is still alive (not dropped) but never polled
      again due to a missed wakeup or `Timer::Close` / `3 * pto` wait when the
-     peer stops echoing `CONNECTION_CLOSE` (`rs/moq-quic/src/connection/mod.rs:1789-1806`).
+     peer stops echoing `CONNECTION_CLOSE` (`rs/kuic/src/connection/mod.rs:1789-1806`).
    - `EndpointDriver` (`rs/moq-tokio/src/quic/driver/endpoint.rs:147-154`)
      lacking `panic::isolate`, and the `Endpoint::poll_accept` -> `Incoming::accept`
      handoff window before `pending_accepts` is incremented.

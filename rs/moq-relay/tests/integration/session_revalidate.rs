@@ -59,7 +59,7 @@ impl Script {
 			.lock()
 			.unwrap()
 			.iter()
-			.filter(|r| r.event == Event::Revalidate)
+			.filter(|r| matches!(r.event, Event::Revalidate { .. }))
 			.map(|r| r.id.clone())
 			.collect()
 	}
@@ -103,8 +103,8 @@ impl Script {
 		script.seen.lock().unwrap().push(request.clone());
 		script.arrived.send_replace(());
 		let answer = match request.event {
-			Event::Connect | Event::Attach => script.connect.lock().unwrap().clone(),
-			Event::Revalidate => script.revalidate.lock().unwrap().clone(),
+			Event::Connect | Event::Attach { .. } => script.connect.lock().unwrap().clone(),
+			Event::Revalidate { .. } => script.revalidate.lock().unwrap().clone(),
 			Event::End { .. } => return StatusCode::NO_CONTENT.into_response(),
 			_ => return StatusCode::BAD_REQUEST.into_response(),
 		};
@@ -281,8 +281,7 @@ async fn connect(url: url::Url, bind: &str) -> moq_tokio::Connection {
 		client_at(bind)
 			.with_subscriber(moq_tokio::origin::spawn())
 			.with_reconnect(false)
-			.connect(url)
-			.established(),
+			.connect(url),
 	)
 	.await
 	.expect("connect timeout")

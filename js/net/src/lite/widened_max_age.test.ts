@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { Duration } from "@moq/clock";
 import { accept, connect } from "../connection/index.ts";
 import { defined } from "../defined.test-util.ts";
-import { createMockTransportPair } from "../mock.ts";
+import { createMockTransportPair, manual } from "../mock.ts";
 import { Producer as OriginProducer } from "../origin.ts";
 import * as Path from "../path.ts";
 import { withMax } from "../subscription.test-util.ts";
@@ -34,6 +34,9 @@ for (const [version, alpn] of [
 	[Version.DRAFT_07, ALPN_07_WIP],
 ] as const) {
 	test(`a widened reader gets what was skipped on ${alpn}`, async () => {
+		// Staleness also reads the wall clock, so a loaded host stalling past a budget between steps
+		// would expire groups the media clock keeps; a frozen one leaves only the media to judge.
+		using _clock = manual();
 		const pair = createMockTransportPair(alpn);
 		const origin = new OriginProducer();
 		const publication = origin.route(Path.from("room"));
@@ -80,6 +83,9 @@ for (const [version, alpn] of [
 ] as const) {
 	const recovers = version === Version.DRAFT_07;
 	test(`a widened maxDelay ${recovers ? "recovers" : "keeps dropped"} the groups reported stale on ${alpn}`, async () => {
+		// Staleness also reads the wall clock, so a loaded host stalling past a budget between steps
+		// would expire groups the media clock keeps; a frozen one leaves only the media to judge.
+		using _clock = manual();
 		const pair = createMockTransportPair(alpn);
 		const origin = new OriginProducer();
 		const publication = origin.route(Path.from("room"));
@@ -124,6 +130,7 @@ for (const [version, alpn] of [
 }
 
 test("a widening recovers the stale groups for a bounded lite-07 reader", async () => {
+	using _clock = manual();
 	const pair = createMockTransportPair(ALPN_07_WIP);
 	const origin = new OriginProducer();
 	const publication = origin.route(Path.from("room"));

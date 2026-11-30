@@ -34,7 +34,6 @@ async fn main() -> anyhow::Result<()> {
 		.clone()
 		.with_subscriber(origin)
 		.connect(url::Url::parse(&urls[0])?)
-		.established()
 		.await?;
 	ensure!(
 		connection.version() == Some(version.parse().map_err(anyhow::Error::msg)?),

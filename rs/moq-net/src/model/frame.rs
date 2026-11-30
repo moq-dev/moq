@@ -38,7 +38,7 @@ pub struct Info {
 }
 
 /// A completed frame: an optional timestamp, its full, contiguous payload, and when it
-/// arrived.
+/// was created in this node's cache.
 ///
 /// Reading a frame whole is a zero-copy slice of what its group stores, except for a
 /// frame larger than a storage segment that arrived in pieces: the group keeps that as
@@ -51,8 +51,8 @@ pub struct Frame {
 	pub timestamp: Timestamp,
 	/// The full frame payload.
 	pub payload: Bytes,
-	// Stamped as the frame enters a group's cache; see [`Self::arrived`].
-	pub(super) arrived: Instant,
+	// Stamped as the frame enters a group's cache; see [`Self::created`].
+	pub(super) created: Instant,
 }
 
 impl Frame {
@@ -63,17 +63,18 @@ impl Frame {
 			timestamp,
 			payload: payload.into_bytes(),
 			// Stamped when written to a group, so building one never reads the clock.
-			arrived: Instant::ZERO,
+			created: Instant::ZERO,
 		}
 	}
 
-	/// When the frame's last byte landed in this node's cache, on the ambient clock.
+	/// When the frame was created in this node's cache, as its last byte landed, on the
+	/// ambient clock.
 	///
 	/// A frame read from a group carries the instant it was written, received, or fetched
 	/// into it, so a reader judges lateness on that rather than on when it got around to
 	/// reading. A frame not yet written to a group carries the clock's origin.
-	pub fn arrived(&self) -> Instant {
-		self.arrived
+	pub fn created(&self) -> Instant {
+		self.created
 	}
 }
 
@@ -247,8 +248,8 @@ impl Buf for Payload {
 pub(crate) struct Cached {
 	pub timestamp: Timestamp,
 	pub payload: Payload,
-	// When the frame's last byte landed in this node's cache; see [`Frame::arrived`].
-	pub arrived: Instant,
+	// When the frame's last byte landed in this node's cache; see [`Frame::created`].
+	pub created: Instant,
 }
 
 impl From<Frame> for Cached {
@@ -256,7 +257,7 @@ impl From<Frame> for Cached {
 		Self {
 			timestamp: frame.timestamp,
 			payload: Payload::Whole(frame.payload),
-			arrived: frame.arrived,
+			created: frame.created,
 		}
 	}
 }
@@ -1425,7 +1426,7 @@ impl Producer {
 			timestamp: self.info.timestamp,
 			payload,
 			// Stamped by the commit, once readable.
-			arrived: Instant::ZERO,
+			created: Instant::ZERO,
 		});
 		self.done = true;
 		committed?;

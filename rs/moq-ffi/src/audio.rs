@@ -246,7 +246,7 @@ impl MoqAudioRead {
 				timestamp, duration, ..
 			} => Self::Gap {
 				timestamp: timestamp.into(),
-				duration: crate::ffi::gap(duration),
+				duration: crate::ffi::duration(duration),
 			},
 			moq_audio::decode::Read::End { end, .. } => Self::End { end: end.into() },
 			_ => return None,
@@ -393,7 +393,7 @@ impl TryFrom<MoqAudioFrame> for moq_audio::Frame {
 	type Error = moq_audio::Error;
 
 	fn try_from(f: MoqAudioFrame) -> Result<Self, Self::Error> {
-		Ok(Self::new(f.data.into(), f.timestamp.try_into()?))
+		Ok(Self::new(f.timestamp.try_into()?, f.data.into()))
 	}
 }
 

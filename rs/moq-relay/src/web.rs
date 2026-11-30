@@ -1217,6 +1217,7 @@ impl IntoResponse for ServeGroup {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use moq_net::frame::Frame;
 
 	/// A listen config with `timeout`, where `None` waits forever.
 	fn listen(timeout: Option<std::time::Duration>) -> moq_tokio::listen::Config {
@@ -1278,10 +1279,10 @@ mod tests {
 			.unwrap();
 		const PAYLOAD: &[u8] = b"<!doctype html><script>alert(1)</script>";
 		let group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				PAYLOAD,
-			)
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let mut refused = Builder::new(
@@ -1522,10 +1523,10 @@ mod tests {
 			)
 			.unwrap();
 		let group = track
-			.append_group(
+			.append_group(Frame::new(
 				moq_net::Timestamp::from_millis(track.largest().map_or(0, |largest| largest.group + 1)).unwrap(),
 				b"hello".as_ref(),
-			)
+			))
 			.unwrap();
 		group.finish().unwrap();
 		let state = Builder::new(auth, cluster, certificates, Config::default())
@@ -1640,7 +1641,10 @@ mod tests {
 		// edge: past the 500ms max age, so it is no longer served.
 		for millis in [0, 1000, 2000] {
 			let group = track
-				.append_group(moq_net::Timestamp::from_millis(millis).unwrap(), b"frame".as_ref())
+				.append_group(Frame::new(
+					moq_net::Timestamp::from_millis(millis).unwrap(),
+					b"frame".as_ref(),
+				))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -2183,7 +2187,7 @@ mod tests {
 				.unwrap()
 				.with_reconnect(false)
 				.connect(url.clone());
-			kio::clock::timeout(std::time::Duration::from_secs(10), connection.established())
+			kio::clock::timeout(std::time::Duration::from_secs(10), connection)
 		};
 		let mut https_ca = moq_tokio::tls::Connect::default();
 		https_ca.root = vec![ca.clone()];
@@ -2266,7 +2270,7 @@ mod tests {
 				.with_reconnect(false)
 				.connect(url.clone());
 			async move {
-				kio::clock::timeout(std::time::Duration::from_secs(10), connection.established())
+				kio::clock::timeout(std::time::Duration::from_secs(10), connection)
 					.await
 					.expect("the tls:// dial timed out")
 			}

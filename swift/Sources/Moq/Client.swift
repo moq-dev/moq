@@ -16,7 +16,8 @@ public final class Client: Sendable {
     ///     each other one widens the session's grant over in-band AUTH. A URL that already
     ///     carries `?jwt=` keeps it, and then every token rides AUTH. Replace a session's
     ///     through `Session.tokens()`.
-    ///   - timeout: How long one connect may take, dial and handshake together; 0 waits forever.
+    ///   - timeout: How long one connect may take, dial and handshake together; 0 is refused.
+    ///   - timeoutUnlimited: Wait forever for a connect instead. Refused with `timeout` set.
     ///   - race: Happy Eyeballs: how long before the next resolved address is also dialed.
     ///   - resolutionDelay: Happy Eyeballs: how long IPv4 waits for the full DNS answer.
     ///   - tls: Certificate trust (`insecure`, `roots`, `fingerprints`, ...), the SNI override,
@@ -35,6 +36,7 @@ public final class Client: Sendable {
         versions: [String] = [],
         tokens: [String] = [],
         timeout: TimeInterval? = nil,
+        timeoutUnlimited: Bool = false,
         race: TimeInterval? = nil,
         resolutionDelay: TimeInterval? = nil,
         tls: ClientTls = ClientTls(),
@@ -57,6 +59,7 @@ public final class Client: Sendable {
                 versions: versions,
                 tokens: tokens,
                 timeout: timeout,
+                timeoutUnlimited: timeoutUnlimited,
                 race: race,
                 resolutionDelay: resolutionDelay,
                 tls: tls,
@@ -70,10 +73,14 @@ public final class Client: Sendable {
             ))
     }
 
-    /// Start a connection and return its session without waiting for the native first dial to succeed.
-    /// Until the peer has accepted a session's credential or drained a session with a GOAWAY
-    /// (or, on moq-lite 03/04, which never answer it, a session stayed up 1s), a failed dial or a closed
-    /// session, such as a refused credential, closes the session with its error rather than retrying.
+    /// Connect, returning once the first session is established: the peer accepted its
+    /// credential or drained it with a GOAWAY, or, on moq-lite 03/04, which never answer it,
+    /// it stayed up 1s.
+    ///
+    /// Throws the first dial's error instead, such as `MoqError.Connect` or a refused credential
+    /// (see `isAuth`), and never retries it: call again to retry. Once established, the session
+    /// reconnects with backoff unless `once` is set. Cancelling the surrounding `Task`, or
+    /// `cancel()`, stops the dial.
     public func connect(to url: String) async throws -> Session {
         Session(try await ffi.connect(url: url))
     }
@@ -91,7 +98,7 @@ public func versions() -> [String] {
     moqVersions()
 }
 
-/// A MoQ session, including its initial native dial.
+/// A MoQ session, established by `Client.connect(to:)` or `Request.accept`.
 public final class Session: Sendable {
     let ffi: MoqSession
 

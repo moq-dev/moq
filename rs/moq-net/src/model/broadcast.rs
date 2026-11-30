@@ -233,7 +233,7 @@ impl BroadcastState {
 	}
 
 	/// The track serving `key` now, published or requested, read without joining its demand.
-	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::UncountedConsumer<track::TrackState>> {
+	fn peek(state: &mut kio::Mut<'_, Self>, key: &track::Key) -> Option<kio::ConsumerPassive<track::TrackState>> {
 		if let Some(weak) = Self::live_track(state, key) {
 			return Some(weak.peek());
 		}
@@ -343,7 +343,7 @@ impl Producer {
 
 	/// A watch-only handle to whether anyone reads the broadcast. See [`Demand`].
 	pub fn demand(&self) -> Demand {
-		Demand::new(self.alive.token.consume().uncounted(), self.state.clone())
+		Demand::new(self.alive.token.consume().passive(), self.state.clone())
 	}
 
 	/// Produce a new track and insert it into the broadcast, or `None` while a live track
@@ -1345,8 +1345,8 @@ impl Consumer {
 	pub(super) fn peek_track(
 		&self,
 		key: &track::Key,
-		ended: Option<&kio::UncountedConsumer<track::TrackState>>,
-	) -> Option<kio::UncountedConsumer<track::TrackState>> {
+		ended: Option<&kio::ConsumerPassive<track::TrackState>>,
+	) -> Option<kio::ConsumerPassive<track::TrackState>> {
 		let mut state = self.state.lock();
 		BroadcastState::peek(&mut state, key).or_else(|| ended.filter(|_| state.closing).cloned())
 	}
@@ -1384,7 +1384,7 @@ impl Consumer {
 	pub(super) fn weak(&self) -> WeakConsumer {
 		WeakConsumer {
 			info: self.info.clone(),
-			alive: self.alive.uncounted(),
+			alive: self.alive.passive(),
 			state: self.state.clone(),
 		}
 	}
@@ -1399,7 +1399,7 @@ impl Consumer {
 #[derive(Clone)]
 pub(super) struct WeakConsumer {
 	info: Arc<Info>,
-	alive: kio::UncountedConsumer<()>,
+	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,
 }
 
@@ -1434,7 +1434,7 @@ impl super::WeakEntry for WeakConsumer {
 /// Each clone watches on its own, so its first
 /// [`poll_wanted_changed`](Self::poll_wanted_changed) reports the current value.
 pub struct Demand {
-	alive: kio::UncountedConsumer<()>,
+	alive: kio::ConsumerPassive<()>,
 	state: kio::Shared<BroadcastState>,
 	// This handle's inbox in [`BroadcastState::demands`].
 	inbox: usize,
@@ -1453,7 +1453,7 @@ impl Clone for Demand {
 }
 
 impl Demand {
-	fn new(alive: kio::UncountedConsumer<()>, state: kio::Shared<BroadcastState>) -> Self {
+	fn new(alive: kio::ConsumerPassive<()>, state: kio::Shared<BroadcastState>) -> Self {
 		let inbox = {
 			let mut state = state.lock();
 			let open = state
@@ -1597,6 +1597,7 @@ impl Consumer {
 #[cfg(test)]
 mod test {
 	use super::*;
+	use crate::frame::Frame;
 
 	#[test]
 	fn a_subscription_is_registered_before_its_request_is_visible() {
@@ -1758,7 +1759,7 @@ mod test {
 		let track = producer.create_track("a", crate::track::Info::default()).unwrap();
 		let mut group = track.append_next().unwrap();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), &b"a"[..])
+			.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), &b"a"[..]))
 			.unwrap();
 		let mut handle = consumer.track("a").unwrap();
 		let waiter = kio::Waiter::noop();
@@ -1973,7 +1974,9 @@ mod test {
 		let waiter = kio::Waiter::noop();
 		let mut subscriber = video.subscribe(None);
 		let mut writing = video.append_next().unwrap();
-		writing.write_frame(crate::Timestamp::ZERO, &b"key"[..]).unwrap();
+		writing
+			.write_frame(Frame::new(crate::Timestamp::ZERO, &b"key"[..]))
+			.unwrap();
 		assert_eq!(wanted_changed(&mut demand, &waiter), Some(true));
 
 		let mut group = subscriber.assert_group();
@@ -2178,7 +2181,7 @@ mod test {
 		let track = consumer.track("media").unwrap().subscribe(None);
 		let first = dynamic.assert_request().accept(crate::track::Info::timed());
 		let mut group = first.create_empty(crate::group::Info { start: 8 }).unwrap();
-		group.write_frame(at(1000), b"a".as_slice()).unwrap();
+		group.write_frame(Frame::new(at(1000), b"a".as_slice())).unwrap();
 		group.finish().unwrap();
 		let first = first.finish().unwrap();
 		drop((first, track));
@@ -2187,7 +2190,7 @@ mod test {
 		let second = dynamic.assert_request().accept(crate::track::Info::timed());
 		let mut group = second.append_next().unwrap();
 		assert_eq!(group.start, 0);
-		group.write_frame(at(500), b"b".as_slice()).unwrap();
+		group.write_frame(Frame::new(at(500), b"b".as_slice())).unwrap();
 		// Nobody reads it when it goes, so nothing asks for it again.
 		drop((track, group, second));
 
@@ -2508,7 +2511,9 @@ mod test {
 		assert!(futures::poll!(subscribing.as_mut()).is_pending());
 
 		let mut staged = request.stage(crate::track::Info::timed());
-		staged.write_frame(crate::Timestamp::ZERO, b"x".as_slice()).unwrap();
+		staged
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
+			.unwrap();
 		kio::clock::sim::yield_now().await;
 		assert!(futures::poll!(subscribing.as_mut()).is_pending(), "still staged");
 
@@ -2528,7 +2533,9 @@ mod test {
 		let subscribing = track.subscribe(None);
 
 		let mut staged = request.stage(crate::track::Info::timed());
-		staged.write_frame(crate::Timestamp::ZERO, b"x".as_slice()).unwrap();
+		staged
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()))
+			.unwrap();
 		drop(staged);
 		assert!(matches!(subscribing.await, Err(Error::Dropped)));
 	}
@@ -2543,7 +2550,7 @@ mod test {
 		let staged = request.stage(crate::track::Info::timed());
 		let mut group = staged.append_next().unwrap();
 		drop(staged);
-		let write = group.write_frame(crate::Timestamp::ZERO, b"x".as_slice());
+		let write = group.write_frame(Frame::new(crate::Timestamp::ZERO, b"x".as_slice()));
 		assert!(matches!(write, Err(Error::Dropped)), "{write:?}");
 	}
 
@@ -2772,7 +2779,7 @@ mod test {
 		let fill = fills.requested_fill().await.unwrap();
 		let mut group = fill.accept(5, None).unwrap().expect("a fresh group");
 		group
-			.write_frame(crate::Timestamp::from_millis(5).unwrap(), b"a".as_slice())
+			.write_frame(Frame::new(crate::Timestamp::from_millis(5).unwrap(), b"a".as_slice()))
 			.unwrap();
 		let mut held = fetch.await.unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
@@ -2878,7 +2885,7 @@ mod test {
 		let track = dynamic.assert_request().accept(crate::track::Info::timed());
 		drop(first);
 		let mut open = track.append_next().unwrap();
-		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 
 		let mut joined = consumer.track("video").unwrap().subscribe(None).await.unwrap();
@@ -2955,7 +2962,7 @@ mod test {
 		let track = dynamic.assert_request().accept(crate::track::Info::timed());
 		let mut reader = reader.await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 		let mut held = reader.recv_group().await.unwrap().unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
@@ -2997,7 +3004,7 @@ mod test {
 		let track = producer.create_track("video", crate::track::Info::timed()).unwrap();
 		let mut reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice())
+		open.write_frame(Frame::new(crate::Timestamp::from_millis(0).unwrap(), b"a".as_slice()))
 			.unwrap();
 		let mut held = reader.recv_group().await.unwrap().unwrap();
 		assert!(held.read_frame().await.unwrap().is_some());
@@ -3018,8 +3025,8 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 		assert_eq!(
 			handle.resume_position(),
@@ -3040,8 +3047,8 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 
 		dynamic.assert_request().reject(Error::Unroutable);
@@ -3105,13 +3112,13 @@ mod test {
 		let handle = track.consume();
 		let _reader = consumer.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut open = track.append_next().unwrap();
-		open.write_frame(at(0), b"a".as_slice()).unwrap();
-		open.write_frame(at(1), b"b".as_slice()).unwrap();
+		open.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
+		open.write_frame(Frame::new(at(1), b"b".as_slice())).unwrap();
 		drop((track, open));
 
 		let next = dynamic.assert_request().accept(crate::track::Info::timed());
 		let mut again = next.create_empty(crate::group::Info { start: 0 }).unwrap();
-		again.write_frame(at(0), b"a".as_slice()).unwrap();
+		again.write_frame(Frame::new(at(0), b"a".as_slice())).unwrap();
 		let stopped = Some(crate::track::Position { group: 0, frame: 2 });
 		assert_eq!(handle.resume_position(), stopped);
 		drop((next, again));

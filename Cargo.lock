@@ -1741,9 +1741,9 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.0.0"
+version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5eed333089e2e1c1ac8c6c0398e5e2497b4c9926ca6d0365ed1e099afa5bc23"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -3702,6 +3702,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "kongest"
+version = "0.1.0"
+dependencies = [
+ "cpu-time",
+ "kio",
+ "rand 0.10.4",
+ "rand_pcg",
+ "stats_alloc",
+ "tracing",
+ "workspace-hack",
+]
+
+[[package]]
+name = "kopus"
+version = "0.1.0"
+dependencies = [
+ "arrayref",
+ "hex",
+ "num-complex",
+ "num-traits",
+ "thiserror 2.0.21",
+ "workspace-hack",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3728,6 +3753,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a09b82a7f771ed02dc0dd9b27130a0fa5499fa15ed3027116c1e5e4e591bd9e"
 dependencies = [
  "static_assertions",
+]
+
+[[package]]
+name = "kuic"
+version = "0.1.0"
+dependencies = [
+ "arbitrary",
+ "assert_matches",
+ "bench-harness",
+ "bytes",
+ "cpu-time",
+ "fastbloom",
+ "hex-literal",
+ "indexmap 2.14.2",
+ "kio",
+ "kongest",
+ "kuic",
+ "lru-slab",
+ "moq-crypto",
+ "proptest",
+ "qlog",
+ "rand 0.10.4",
+ "rand_pcg",
+ "rcgen",
+ "rind",
+ "rind-rcgen",
+ "rind-rustls",
+ "rustc-hash 2.1.3",
+ "rustls",
+ "slab",
+ "thiserror 2.0.21",
+ "tinyvec",
+ "tracing",
+ "tracing-subscriber",
+ "workspace-hack",
+]
+
+[[package]]
+name = "kuic-fuzz"
+version = "0.0.0"
+dependencies = [
+ "kuic",
+ "libfuzzer-sys",
 ]
 
 [[package]]
@@ -4117,10 +4185,10 @@ dependencies = [
  "dispatch2",
  "hang",
  "kio",
+ "kopus",
  "moq-hls",
  "moq-mux",
  "moq-net",
- "moq-opus",
  "objc2 0.6.5",
  "objc2-av-foundation",
  "objc2-core-audio-types",
@@ -4269,6 +4337,7 @@ dependencies = [
  "reqwest",
  "rind-object-store",
  "rustls",
+ "same-file",
  "sd-notify",
  "serde",
  "serde_json",
@@ -4285,19 +4354,6 @@ dependencies = [
  "vt100",
  "wgpu",
  "winit",
- "workspace-hack",
-]
-
-[[package]]
-name = "moq-congestion"
-version = "0.1.0"
-dependencies = [
- "cpu-time",
- "kio",
- "rand 0.10.4",
- "rand_pcg",
- "stats_alloc",
- "tracing",
  "workspace-hack",
 ]
 
@@ -4597,61 +4653,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-opus"
-version = "0.1.0"
-dependencies = [
- "arrayref",
- "hex",
- "num-complex",
- "num-traits",
- "thiserror 2.0.21",
- "workspace-hack",
-]
-
-[[package]]
-name = "moq-quic"
-version = "0.1.0"
-dependencies = [
- "arbitrary",
- "assert_matches",
- "bench-harness",
- "bytes",
- "cpu-time",
- "fastbloom",
- "hex-literal",
- "indexmap 2.14.2",
- "kio",
- "lru-slab",
- "moq-congestion",
- "moq-crypto",
- "moq-quic",
- "proptest",
- "qlog",
- "rand 0.10.4",
- "rand_pcg",
- "rcgen",
- "rind",
- "rind-rcgen",
- "rind-rustls",
- "rustc-hash 2.1.3",
- "rustls",
- "slab",
- "thiserror 2.0.21",
- "tinyvec",
- "tracing",
- "tracing-subscriber",
- "workspace-hack",
-]
-
-[[package]]
-name = "moq-quic-fuzz"
-version = "0.0.0"
-dependencies = [
- "libfuzzer-sys",
- "moq-quic",
-]
-
-[[package]]
 name = "moq-relay"
 version = "0.17.2"
 dependencies = [
@@ -4669,11 +4670,11 @@ dependencies = [
  "hyper",
  "hyper-util",
  "kio",
+ "kongest",
+ "kuic",
  "libc",
  "moq-auth",
- "moq-congestion",
  "moq-net",
- "moq-quic",
  "moq-shaper",
  "moq-sock",
  "moq-stats",
@@ -4870,12 +4871,12 @@ dependencies = [
  "humantime-serde",
  "jni",
  "kio",
+ "kongest",
+ "kuic",
  "libc",
  "mdns-sd",
- "moq-congestion",
  "moq-crypto",
  "moq-net",
- "moq-quic",
  "moq-shaper",
  "moq-sock",
  "moq-tokio",
@@ -4953,11 +4954,11 @@ dependencies = [
  "http",
  "io-uring",
  "kio",
+ "kongest",
+ "kuic",
  "libc",
- "moq-congestion",
  "moq-crypto",
  "moq-net",
- "moq-quic",
  "moq-shaper",
  "moq-sock",
  "moq-tokio",
@@ -6610,10 +6611,10 @@ dependencies = [
  "bytes",
  "futures",
  "kio",
+ "kuic",
  "libc",
  "moq-crypto",
  "moq-net",
- "moq-quic",
  "qmux 0.6.5",
  "rcgen",
  "rind-rcgen",

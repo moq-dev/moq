@@ -217,6 +217,7 @@ impl Pace {
 
 #[cfg(test)]
 mod tests {
+	use crate::frame::Frame;
 	use std::sync::Arc;
 	use std::task::Poll;
 
@@ -253,7 +254,7 @@ mod tests {
 		let payload = Bytes::from(vec![0u8; MB]);
 		for _ in 0..frames {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), payload.clone())
+				.write_frame(Frame::new(crate::Timestamp::unscaled(group.start), payload.clone()))
 				.unwrap();
 		}
 		group
@@ -287,7 +288,10 @@ mod tests {
 		);
 
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(group.start),
+				Bytes::from(vec![0u8; MB]),
+			))
 			.unwrap();
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Pending, "past the window");
 		assert!(!flag.woken());
@@ -444,7 +448,10 @@ mod tests {
 			let mut group = track.create_empty(group::Info { start }).unwrap();
 			for _ in 0..2 {
 				group
-					.write_frame(crate::Timestamp::unscaled(start), Bytes::from(vec![0u8; MB]))
+					.write_frame(Frame::new(
+						crate::Timestamp::unscaled(start),
+						Bytes::from(vec![0u8; MB]),
+					))
 					.unwrap();
 			}
 			group
@@ -497,7 +504,10 @@ mod tests {
 			let mut group = track.create_empty(group::Info { start }).unwrap();
 			for _ in 0..2 {
 				group
-					.write_frame(crate::Timestamp::unscaled(start), Bytes::from(vec![0u8; MB]))
+					.write_frame(Frame::new(
+						crate::Timestamp::unscaled(start),
+						Bytes::from(vec![0u8; MB]),
+					))
 					.unwrap();
 			}
 			group
@@ -546,7 +556,10 @@ mod tests {
 			let mut group = track.create_empty(group::Info { start }).unwrap();
 			for _ in 0..2 {
 				group
-					.write_frame(crate::Timestamp::unscaled(start), Bytes::from(vec![0u8; MB]))
+					.write_frame(Frame::new(
+						crate::Timestamp::unscaled(start),
+						Bytes::from(vec![0u8; MB]),
+					))
 					.unwrap();
 			}
 			group
@@ -581,7 +594,10 @@ mod tests {
 
 		for _ in 0..17 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					Bytes::from(vec![0u8; MB]),
+				))
 				.unwrap();
 		}
 		assert_eq!(group.poll_ready(&waiter, &small), Poll::Pending, "past the window");
@@ -609,12 +625,18 @@ mod tests {
 		let mut group = group::Info { start: 0 }.produce_untimed();
 		let mut reader = group.consume();
 		group
-			.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+			.write_frame(Frame::new(
+				crate::Timestamp::unscaled(group.start),
+				Bytes::from(vec![0u8; MB]),
+			))
 			.unwrap();
 		read(&mut reader);
 		for _ in 0..8 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					Bytes::from(vec![0u8; MB]),
+				))
 				.unwrap();
 		}
 		assert_eq!(
@@ -667,7 +689,10 @@ mod tests {
 		// A local writer never waits, so it sheds the front past the 32 MB tail.
 		for _ in 0..40 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					Bytes::from(vec![0u8; MB]),
+				))
 				.unwrap();
 		}
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
@@ -683,7 +708,10 @@ mod tests {
 		assert!(reader.poll_read_frame(&kio::Waiter::noop()).is_pending());
 		for _ in 0..17 {
 			group
-				.write_frame(crate::Timestamp::unscaled(group.start), Bytes::from(vec![0u8; MB]))
+				.write_frame(Frame::new(
+					crate::Timestamp::unscaled(group.start),
+					Bytes::from(vec![0u8; MB]),
+				))
 				.unwrap();
 		}
 		// Each commit wakes the parked reader, which polls again and reports the edge.

@@ -1836,7 +1836,7 @@ mod tests {
 			let impulse = pcm.len() - 100;
 			pcm[impulse] = 1.0;
 			let data: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-			producer.write(&Frame::new(Bytes::from(data), Timestamp::ZERO)).unwrap();
+			producer.write(&Frame::new(Timestamp::ZERO, Bytes::from(data))).unwrap();
 			let _finished = producer.finish().unwrap();
 
 			let mut decoded = Vec::new();
@@ -1966,7 +1966,7 @@ mod tests {
 				)
 				.await
 				.unwrap(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		// Chosen so the tail decides a whole packet: 8838 frames at 44.1 kHz is ~9620
@@ -1974,7 +1974,7 @@ mod tests {
 		// remainder and its filter delay drops back under ten, costing a packet.
 		let data: Vec<u8> = vec![0.25f32; 8_838].iter().flat_map(|s| s.to_le_bytes()).collect();
 		producer
-			.write(&Frame::new(data.into(), moq_net::Timestamp::ZERO))
+			.write(&Frame::new(moq_net::Timestamp::ZERO, data.into()))
 			.unwrap();
 		let _finished = producer.finish().unwrap();
 
@@ -2012,13 +2012,13 @@ mod tests {
 				.subscribe(moq_net::track::Subscription::default())
 				.await
 				.unwrap(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		// Too little to publish a packet, so it all sits in the resampler.
 		let data: Vec<u8> = vec![0.25f32; 441].iter().flat_map(|s| s.to_le_bytes()).collect();
 		producer
-			.write(&Frame::new(data.into(), moq_net::Timestamp::ZERO))
+			.write(&Frame::new(moq_net::Timestamp::ZERO, data.into()))
 			.unwrap();
 
 		producer.reanchor();
@@ -2055,7 +2055,7 @@ mod tests {
 				.subscribe(moq_net::track::Subscription::default())
 				.await
 				.unwrap(),
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 		);
 
 		producer.write(&full_frame(1_000_000)).unwrap();
@@ -2394,7 +2394,7 @@ mod tests {
 
 	fn pcm_frame(samples: &[f32], timestamp_us: u64) -> Frame {
 		let data: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
-		Frame::new(Bytes::from(data), Timestamp::from_micros(timestamp_us).unwrap())
+		Frame::new(Timestamp::from_micros(timestamp_us).unwrap(), Bytes::from(data))
 	}
 
 	/// Publish each frame and read back the resulting packet PTS (microseconds).

@@ -23,13 +23,15 @@ Baseline (2026-11-28): `rs/moq-net/src/model` holds 61,427 production lines (plu
 Approach:
 
 1. Profile/map `rs/moq-net/src/model` by feature slice (multi-range subscription algebra, drop-reason ledger and fill/miss state machines, resume/copy capping/backfill, origin routing/listing, datagram tracks, bandwidth/stats) and measure each slice's prod LOC, coupling, and active callers across `moq` and downstream repos.
-2. Land clear non-breaking internal simplifications (dead branches, over-split state machines, redundant adapters between `track.rs`, `miss.rs`, `fill.rs`, `resume.rs`, and `origin.rs`, mirrored in `js/net` where applicable) verified by TLA+ models (`verify/`), session benches, and `just test interop --all`.
+2. Land clear non-breaking internal simplifications (dead branches, over-split state machines, redundant adapters between `track.rs`, `miss.rs`, `fill.rs`, `resume.rs`, and `origin.rs`, mirrored in `js/net` where applicable). Verify them with the applicable models in `verify/` or their Rust replacements, session benches, and `just test interop --all`.
 3. For any niche feature whose removal requires a public API or wire break (e.g., simplifying multi-range `SUBSCRIBE` constraints, drop-reason accounting, or unused track options), record the measured LOC savings and trade-offs and run `/quest-plan` as follow-up(s) rather than breaking API silently.
 
 Public API: none in this quest (breaking candidates become follow-up quests). Wire: none.
 
 ## Related
 
-- [Consolidate QMux and moq-quic state machines and verify them](/quest/m4/qmux-consolidation/README.md) - complementary transport simplification
+- [Consolidate QMux and kuic state machines and verify them](/quest/m4/qmux-consolidation/README.md) - complementary transport simplification
 - [Shared group serving and ingest](/quest/m4/shared-serve.md) - complementary `lite`/`ietf` wire-layer deduplication
 - [Prune and consolidate rs/moq-net unit and integration tests](/quest/m4/prune-tests/moq-net.md) - complementary test-side reduction
+- [Consolidate resume and track state](/quest/m3/resume-track-consolidation.md) - owns the `TrackState` and `resume` architecture changes this audit may encounter
+- [Make implicit invariants explicit](/quest/m4/formal-invariants/README.md) - owns replacing the existing TLA+ checks with code-level proofs

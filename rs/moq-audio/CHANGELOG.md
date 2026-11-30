@@ -7,10 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- [**breaking**] `Layout::Discrete` holds a `NonZeroU32`, so a zero-channel layout can't be built.
+- [**breaking**] `Frame::new` takes `(timestamp, data)`, in field order.
+- [**breaking**] `decode::Read::Gap::duration` is a `std::time::Duration`.
+- `decode::Consumer::set_max_delay` leaves a history subscription (`Start::Oldest` with no `Delay::max`) unchanged, as `moq_video` does: it reads every group in order, so there is no budget to skip at.
 - `decode::Consumer` conceals lost SILK and hybrid Opus packets (speech, the
   `Voice` encoder kind, low bitrates) as it already did CELT ones, instead of
   reading the loss as a `Read::Gap`. Opus now encodes and decodes through
-  `moq-opus`, our fork of `unsafe-libopus` 0.2.0, whose SILK concealment
+  `kopus`, our fork of `unsafe-libopus` 0.2.0, whose SILK concealment
   saturated to full scale. The same fix stops every SILK or hybrid DTX packet,
   such as one forwarded from WebRTC with DTX on, from decoding to full-scale
   noise.
@@ -25,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A microphone stream error capture survives, such as an overrun, marks a gap
   on the next buffer, so an encode re-anchors rather than closing over the audio
   it lost and shifting everything after it earlier.
-- **Breaking:** `Bus::channel` and `bus::Channel` are renamed `Bus::live` and
+- [**breaking**] `Bus::channel` and `bus::Channel` are renamed `Bus::live` and
   `bus::Live`, pairing with `Bus::positioned` and `bus::Positioned`. See
   `MIGRATE.md`.
 - `Bus::positioned` adds a bus source whose every write names the bus position
@@ -42,12 +46,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   side when centered (so a mono source now plays 3 dB quieter by default), and
   balance for any other. Only a stereo bus pans: another refuses a strip panned
   off center, and the strip refuses a pan while a channel is open on one.
-- **Breaking:** the bus routes sources into several mixes. `Bus::new` returns
+- [**breaking**] the bus routes sources into several mixes. `Bus::new` returns
   the bus and the one `Driver` that advances it on the caller's clock; each mix
   has its own meter and independent readers whose blocks carry their clock
   position, and a mix-minus drops any set of its sources. A strip carries a
   per-source sync delay. See `MIGRATE.md`.
-- **Breaking:** open one `capture::Producer` and pass its independent consumers
+- [**breaking**] open one `capture::Producer` and pass its independent consumers
   to the bus and encoder. Samples, timestamps, source gaps, and terminal failures
   are shared; slow readers lose only their own expired buffers. See `MIGRATE.md`.
 - Retained (on-demand) audio stays on the track after `encode::Control::stop` and

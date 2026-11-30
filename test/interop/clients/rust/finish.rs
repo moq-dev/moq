@@ -1,4 +1,5 @@
 //! Finite media finish case in the existing interop runner.
+use moq_net::frame::Frame;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -72,7 +73,6 @@ async fn main() -> anyhow::Result<()> {
 		.with_publisher(&origin)
 		.with_subscriber(origin.clone())
 		.connect(args.url)
-		.established()
 		.await?;
 	let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
 	if args.role == "publish" {
@@ -106,7 +106,7 @@ async fn main() -> anyhow::Result<()> {
 			.create_track("live", moq_net::track::Info::default())
 			.context("the track already exists")?;
 		let start = moq_net::Timestamp::unscaled(0);
-		let group = track.append_group(start, b"session-alive".to_vec())?;
+		let group = track.append_group(Frame::new(start, b"session-alive".to_vec()))?;
 		group.finish()?;
 		let _track = track.finish()?;
 		health.announce()?;
@@ -147,7 +147,7 @@ async fn main() -> anyhow::Result<()> {
 						.with_ranges([moq_net::track::Range::from(moq_net::track::Start::Time(0))]),
 				))
 				.await?;
-			let format = moq_mux::catalog::hang::Container::try_from(config)?;
+			let format = moq_mux::catalog::hang::Wire::try_from(config)?;
 			let mut media = moq_mux::container::Consumer::new(track, format);
 			let mut count = 0;
 			while let Some(item) = media.read().await? {

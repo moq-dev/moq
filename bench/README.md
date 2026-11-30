@@ -326,7 +326,7 @@ leaf under the user stack that entered it, so `sendmsg` and `recvmsg` cost
 lands on its caller; kernel frames themselves are discarded. A frameless libc
 leaf (`memcpy`, the syscall wrappers) hides only its direct caller.
 `cpu/cpu.folded` holds the stacks in flamegraph folded format, each rooted at
-the thread's role (`moq-quic-0..N` fold into `moq-quic`). `cpu/cpu.json`
+the thread's role (`kuic-0..N` fold into `kuic`). `cpu/cpu.json`
 counts samples per thread; its `sampled_cores` should track the host sampler's
 relay CPU, which shows the capture saw the whole process. A capture without
 resolved MoQ frames is refused.
@@ -453,7 +453,8 @@ run by default:
   report unsupported; historical frame-batch counts remain in the bisect report.
 
 Each `bench/fanout/<scenario>` crate builds against each base's and the current
-tree's own crates and lock, `BENCH_BUILD_JOBS` at a time, into
+tree's own crates and lock, with a feature selecting the group-write API that
+revision's moq-net has, `BENCH_BUILD_JOBS` at a time, into
 `target/bench/fanout/`, or
 `BENCH_FANOUT_TARGET` where a build cache might evict that during a long sweep. Each
 count pins the harness to one CPU (`BENCH_FANOUT_CPU`, by default the last
@@ -714,8 +715,8 @@ change, a demand change and a ceiling change until the allocator republishes, an
 peek of every reservation, checking every grant against a reference division. Its
 Rust counterpart is `cargo bench -p moq-net --features fuzz --bench bandwidth`, whose
 `BANDWIDTH_COUNTS=<iterations>` mode prints allocations and wakes per operation.
-The drift sweep includes untimed controls and timed groups with decode-order
-B-frames, independently varying publisher and reader counts and retained history.
+The drift sweep includes untimed controls and timed groups whose timestamps
+never decrease, independently varying publisher and reader counts and retained history.
 Its `time_mode` column is 0 for untimed, 1 for millisecond timestamps, and 2
 for mixed millisecond/microsecond timestamps, which exercise exact cross-scale
 comparison.
@@ -834,7 +835,7 @@ re-running its job in place deploys that attempt's upload.
 The table includes these measurements:
 
 - Rust Criterion mean ns per iteration; the history also keeps the confidence interval.
-  The `net-cpu` source and the moq-quic targets time thread CPU; the others
+  The `net-cpu` source and the kuic targets time thread CPU; the others
   time elapsed time. The Rust bench target jobs measure them with a short warmup
   and Criterion's quick mode. Per-group benchmark settings can override the default warmup. Quick estimates
   trade precision for nightly runtime; the paired comparison below assesses a change.
@@ -847,7 +848,7 @@ The table includes these measurements:
   (`just gh nightly rust-test` and `rust-test-apps`) run in release builds, one at a time, under
   nextest's `bench` profile, which keeps each test's output in a JUnit report;
   their series are named by package and test path, such as
-  `rust-test/moq-congestion/gcc/bench/benchmark_per_packet`. A test with no runnable
+  `rust-test/kongest/gcc/bench/benchmark_per_packet`. A test with no runnable
   path prints only `# benchmark skipped: REASON`; the report omits that capability
   skip while rejecting an empty table or missing measurements.
 - Shipping sizes, in bytes: the release artifacts and JS
