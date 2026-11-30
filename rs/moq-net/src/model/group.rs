@@ -2222,7 +2222,7 @@ impl Producer {
 		Ok(())
 	}
 
-	/// Write a whole frame from a single byte buffer.
+	/// Write a whole `frame`, its payload one contiguous buffer.
 	///
 	/// If you want to write multiple chunks, use [Self::create_frame] to get a frame producer.
 	/// But an upfront size is required.

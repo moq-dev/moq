@@ -5,7 +5,7 @@
 use std::{hint::black_box, task::Poll};
 
 use bytes::Bytes;
-use moq_net::{Timestamp, broadcast, cache, track};
+use moq_net::{Timestamp, broadcast, cache, frame::Frame, track};
 
 fn main() {
 	let mut args = std::env::args().skip(1).map(|a| a.parse::<usize>().unwrap());
@@ -32,8 +32,7 @@ fn main() {
 	// Warm up past the first groups' one-time work, so both runs share it.
 	for start in 0..(16 + cycles) as u64 {
 		let at = Timestamp::from_millis(start).unwrap();
-		let mut group = track.append_group(at).unwrap();
-		group.write_frame(at, payload.clone()).unwrap();
+		let group = track.append_group(Frame::new(at, payload.clone())).unwrap();
 		group.finish().unwrap();
 		for (s, w) in subs.iter_mut().zip(&waiters) {
 			match s.poll_recv_group(w) {

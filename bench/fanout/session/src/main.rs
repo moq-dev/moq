@@ -8,7 +8,7 @@
 use std::hint::black_box;
 
 use bytes::Bytes;
-use moq_net::{Client, Server, Timestamp, Version, cache, origin, transport::memory};
+use moq_net::{Client, Server, Timestamp, Version, cache, frame::Frame, origin, transport::memory};
 
 /// An origin whose cache holds what the model scenario's does, so neither the relay's nor a
 /// viewer's grows with the groups a run delivers. A relay `proxy`s: on lite-07 an origin
@@ -101,8 +101,7 @@ fn main() {
 		// Past the first groups' one-time work, so the zero-cycle run shares it.
 		for start in 0..(16 + cycles) as u64 {
 			let at = Timestamp::from_millis(start).unwrap();
-			let mut group = track.append_group(at).unwrap();
-			group.write_frame(at, payload.clone()).unwrap();
+			let group = track.append_group(Frame::new(at, payload.clone())).unwrap();
 			group.finish().unwrap();
 			for (_, _, subscriber) in &mut audience {
 				let mut group = subscriber.recv_group().await.unwrap().expect("a group");
