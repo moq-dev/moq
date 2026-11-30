@@ -229,14 +229,15 @@ done 3<"$HARNESS_RUN/controls"
 # Fd 3, so a child reading stdin (ffmpeg does) cannot consume the version list.
 while read -r version <&3; do
     released_relay="$HARNESS_RUN/released/bin/moq-relay"
-    # The draft defines FETCH (lite-05 onward), so a library that drops it fails the
-    # FETCH cells rather than skipping them.
+    # The draft defines FETCH (lite-07 onward serves it), so a library that drops it fails the
+    # FETCH cells rather than skipping them. A copy over moq-lite-05/06 serves live media alone
+    # and refuses a FETCH even when it holds the group, so both ends of those cells would refuse.
     case "$version" in
-        moq-lite-0[1-4]) has_fetch=false ;;
+        moq-lite-0[1-6]) has_fetch=false ;;
         *) has_fetch=true ;;
     esac
     if [[ "$has_fetch" != true ]]; then
-        echo "SKIP $version fetch and js-publish: the draft has no FETCH"
+        echo "SKIP $version fetch and js-publish: the draft has no FETCH a copy serves"
         skipped=$((skipped + 8))
     fi
     for relay_source in current released; do
