@@ -313,14 +313,14 @@ Total datagram body including `Type` MUST NOT exceed 1,200 bytes (larger datagra
 Track Datagram {
   Type (i) = 0x0,
   Subscribe ID (i),
-  Sequence (i),
   Timestamp (i),
   Payload (..),
 }
 ~~~
 
 Subscribers MUST silently drop datagrams with unknown `Subscribe ID` or arriving before `DATAGRAMS_INFO`.
-`Sequence` is per-datagram-track (may repeat on restart); `Timestamp` is in the Track's `Timescale` (or bare integer when `Timescale = 0`).
+`Timestamp` is the datagram's only key, as `Group Start` is a Group's: it is in the Track's `Timescale` (or a bare integer when `Timescale = 0`).
+The same `Timestamp` always carries the same `Payload`, and new content takes a fresh `Timestamp`; a publisher that repeats one with different content affects only its own Track.
 
 
 # Discovery and Routing {#announce}
@@ -1105,7 +1105,7 @@ This document has no IANA actions.
 - Replaced Group sequence numbers with timestamp `Group Start` (`< 2^61`; `2^64-1` reserved) and added `GROUP_END` (`Payload Length = 0` followed by `End Delta`) with non-overlapping `[start, End)` group spans.
 - Replaced `SUBSCRIBE` bounds with multi-Range Anchors (`None`, `Time`, `Position`, `Live` with `Min Age`/`Max Age`, `Joined`), moved `Subscriber Priority` onto each Range beside a new `Group Order` (retuned per Range by `SUBSCRIBE_UPDATE`), added `Max Age` to `SUBSCRIBE_DROP(OLD)`, per-Range `SUBSCRIBE_START` (with `Largest`), `SUBSCRIBE_UPDATE` range edits/retuning, half-open `SUBSCRIBE_DROP` spans, and `SUBSCRIBE_END.Error Code`; Subscribe Streams remain open until subscriber FIN.
 - Removed the Fetch Stream (`0x3`) and `FETCH`: single-group and frame-slice reads are bounded `SUBSCRIBE` Ranges with `Position` Anchors. A `Position` Anchor allows `Frame = 0`, names only the Group starting exactly at its `Timestamp`, and is exclusive as an `End`; reaching it closes the Group Stream with `FIN` and no `GROUP_END`. A subscriber's clean `FIN` ends only its updates: the publisher delivers the remaining Ranges and then FINs, so a `SUBSCRIBE` followed at once by `FIN` is a one-round-trip request answered as if the `FIN` came later (a Range past the live edge waits for its Groups), and a reset cancels.
-- Replaced group datagrams with separate datagram Tracks (`0x9` Datagrams Stream: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`).
+- Replaced group datagrams with separate datagram Tracks (`0x9` Datagrams Stream: `DATAGRAMS`/`UPDATE`/`INFO`) and typed Track Datagrams (`Type = 0x0`) keyed by `Timestamp` alone, with no `Sequence`.
 - `FRAME` leads with `Payload Length` (`len + 1`, with `0` marking `GROUP_END`), an unsigned `Timestamp Delta` (omitted on frame 0, which sits at the Group Start, and when scale-less) from the prior `FRAME`, or from the Group Start on a later `Frame Start`'s first `FRAME`, replacing earlier versions' zigzag delta on every `FRAME`, and optional `Inflated Size`.
 - A Group starts at its frame 0's timestamp and always holds one: a stream from `Frame Start` 0 with no `FRAME` before `GROUP_END` is malformed.
 - A frame's timestamp is transport time, presentation or decode order as its payload format chooses, rather than always a presentation time, and never decreases within a Group.

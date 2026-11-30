@@ -169,8 +169,7 @@ typealias MetaGroup = uniffi.moq.MoqMetaGroup
 
 // Data types.
 /**
- * A datagram payload with its own sequence and timestamp, the [unscaled] sequence on a scale-less
- * track.
+ * A datagram payload keyed by its timestamp, a bare [unscaled] key on a scale-less track.
  */
 typealias Datagram = uniffi.moq.MoqDatagram
 
@@ -188,7 +187,7 @@ typealias FrameHeader = uniffi.moq.MoqFrameHeader
 
 /**
  * An exact timestamp: `value` units at `scale` units per second, or on a scale-less track a null
- * `scale` and the group key (a datagram's sequence) as `value`; see [unscaled].
+ * `scale` and the group key (a datagram's key) as `value`; see [unscaled].
  */
 typealias Timestamp = uniffi.moq.MoqTimestamp
 
@@ -370,7 +369,7 @@ typealias Retry = uniffi.moq.MoqRetry
 // (`dev.moq.audio.Codec`, `dev.moq.media.AudioFormat`, Compression) expose
 // constructors through the alias (`AudioFormat.opus()`).
 
-/** Writes live datagrams with an independent sequence counter and no cache. */
+/** Writes live datagrams keyed by their timestamp, with no cache. */
 typealias DatagramProducer = uniffi.moq.MoqDatagramProducer
 
 /** Reads a live datagram track in arrival order from its own cursor. */

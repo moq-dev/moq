@@ -8,7 +8,7 @@ import MoqFFI
 // classes never appear in the public API.
 
 /// An exact media timestamp: `value` units at `scale` units per second, or on a scale-less track
-/// `Timestamp.unscaled(key)`, whose `value` is the group key (a datagram's sequence) and `scale` nil.
+/// `Timestamp.unscaled(key)`, whose `value` is the group key (a datagram's key) and `scale` nil.
 public typealias Timestamp = MoqFFI.MoqTimestamp
 /// A payload plus the presentation timestamp it should play at. The unit of
 /// every raw write and raw read.
@@ -16,7 +16,7 @@ public typealias Frame = MoqFFI.MoqFrame
 /// A frame's header without its payload, as a metadata subscription reads it: the declared
 /// payload `size` in bytes (0 for an empty frame) and its timestamp.
 public typealias FrameHeader = MoqFFI.MoqFrameHeader
-/// A datagram payload with its own sequence and timestamp.
+/// A datagram payload keyed by its timestamp.
 public typealias Datagram = MoqFFI.MoqDatagram
 /// Names one continuous stream at a path: `Identity.parse(text:)` names one, only a session mints
 /// one, and `==` also compares `isMinted()`, so pin a reported stream with the identity, not its text.

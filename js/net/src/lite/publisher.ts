@@ -207,7 +207,7 @@ function stamping(version: Version, info: { timescale?: Timescale | null }): Sta
 
 /**
  * A frame or datagram's `timestamp` as its raw wire value. A scale-less track's is its group's
- * start, or its datagram's sequence, which goes out verbatim on every version: nothing is stamped
+ * start, or its datagram's key, which goes out verbatim on every version: nothing is stamped
  * with a clock, so a frame carries the same timestamp through every hop and fetch. Mirrors the
  * Rust `Stamp::wire`.
  */

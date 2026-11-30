@@ -40,12 +40,12 @@ final class SmokeTests: XCTestCase {
         let producer = try request.accept()
         XCTAssertEqual(try producer.priority(), 12)
         XCTAssertFalse(try stream.demand().wanted)
-        try producer.insert(Datagram(sequence: 7, timestamp: .unscaled(7), payload: Data("seven".utf8)))
+        try producer.write(Data("seven".utf8), timestamp: .unscaled(7))
         let datagram = try await consumer.recv()
-        XCTAssertEqual(datagram?.sequence, 7)
+        XCTAssertEqual(datagram?.timestamp, .unscaled(7))
         XCTAssertEqual(datagram?.payload, Data("seven".utf8))
-        // A scale-less datagram's unscaled timestamp names the sequence it writes at.
-        XCTAssertEqual(try producer.append(Data("nine".utf8), timestamp: .unscaled(9)), 9)
+        // A scale-less datagram's key is its bare unscaled timestamp.
+        try producer.write(Data("nine".utf8), timestamp: .unscaled(9))
         let nine = try await consumer.recv()
         XCTAssertEqual(nine?.timestamp, .unscaled(9))
         consumer.cancel()

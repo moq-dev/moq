@@ -63,7 +63,7 @@ class Timestamp:
     track's timescale, and a write at another scale is floored to it.
 
     A scale-less track has no time, so there ``scale`` is ``None`` and ``value`` is the
-    frame's group key (a datagram's sequence); build one with :meth:`unscaled`.
+    frame's group key (a datagram's key); build one with :meth:`unscaled`.
     """
 
     value: int
@@ -71,7 +71,7 @@ class Timestamp:
 
     @staticmethod
     def unscaled(key: int) -> Timestamp:
-        """The scale-less timestamp at group key (or datagram sequence) ``key``."""
+        """The scale-less timestamp at group key (or datagram key) ``key``."""
         return Timestamp(key, None)
 
     @staticmethod
@@ -139,22 +139,20 @@ class FrameHeader:
 
 @dataclass(frozen=True)
 class Datagram:
-    """A datagram payload with its own sequence and timestamp.
+    """A datagram payload keyed by its timestamp.
 
-    On a scale-less track ``timestamp`` is :meth:`Timestamp.unscaled` at ``sequence``.
+    On a scale-less track ``timestamp`` is a bare :meth:`Timestamp.unscaled` key.
     """
 
-    sequence: int
     timestamp: Timestamp
     payload: bytes
 
     def _ffi(self) -> MoqDatagram:
-        return MoqDatagram(sequence=self.sequence, timestamp=self.timestamp._ffi(), payload=self.payload)
+        return MoqDatagram(timestamp=self.timestamp._ffi(), payload=self.payload)
 
     @staticmethod
     def _from_ffi(datagram: MoqDatagram) -> Datagram:
         return Datagram(
-            sequence=datagram.sequence,
             timestamp=Timestamp._from_ffi(datagram.timestamp),
             payload=datagram.payload,
         )

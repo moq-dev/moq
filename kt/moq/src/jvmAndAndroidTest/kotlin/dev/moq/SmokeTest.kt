@@ -101,12 +101,12 @@ class SmokeTest {
             val producer = request.accept(null)
             assertEquals(12.toByte(), producer.priority())
             assertFalse(stream.demand().wanted())
-            producer.insert(Datagram(7uL, Timestamp.unscaled(7uL), "seven".encodeToByteArray()))
+            producer.write(Datagram(Timestamp.unscaled(7uL), "seven".encodeToByteArray()))
             val datagram = assertNotNull(consumer.recv())
-            assertEquals(7uL, datagram.sequence)
+            assertEquals(Timestamp.unscaled(7uL), datagram.timestamp)
             assertEquals("seven", datagram.payload.decodeToString())
-            // An unscaled append writes at the sequence it names.
-            assertEquals(9uL, producer.append(Timestamp.unscaled(9uL), "nine".encodeToByteArray()))
+            // A scale-less datagram's key is its bare unscaled timestamp.
+            producer.write(Datagram(Timestamp.unscaled(9uL), "nine".encodeToByteArray()))
             assertEquals(Timestamp.unscaled(9uL), assertNotNull(consumer.recv()).timestamp)
             consumer.cancel()
             assertNull(producer.priorityChanged(12))

@@ -128,7 +128,7 @@ async def test_fetch_of_a_dropped_group_is_not_found():
     await task
 
 
-async def test_datagram_tracks_have_independent_sequences_and_priority():
+async def test_datagram_tracks_are_keyed_by_timestamp_with_independent_priority():
     broadcast = moq.BroadcastProducer()
     stream = broadcast.publish_track("events")
     track = broadcast.create_datagrams("events")
@@ -136,12 +136,12 @@ async def test_datagram_tracks_have_independent_sequences_and_priority():
     consumer.set_priority(7)
     assert track.priority() == 7
     assert not stream.demand().wanted()
-    track.insert(moq.Datagram(sequence=7, payload=b"seven", timestamp=moq.Timestamp.unscaled(7)))
+    track.write(b"seven", timestamp=moq.Timestamp.unscaled(7))
     datagram = await asyncio.wait_for(consumer.recv(), 5)
     assert datagram is not None
-    assert (datagram.sequence, datagram.payload) == (7, b"seven")
-    assert track.append(b"next", timestamp=moq.Timestamp.unscaled(8)) == 8
-    # Datagrams are numbered apart from groups, so they never move `largest`.
+    assert (datagram.timestamp, datagram.payload) == (moq.Timestamp.unscaled(7), b"seven")
+    track.write(b"next", timestamp=moq.Timestamp.unscaled(8))
+    # Datagrams are keyed apart from groups, so they never move `largest`.
     assert stream.largest() is None
     consumer.cancel()
     assert await track.priority_changed(7) is None

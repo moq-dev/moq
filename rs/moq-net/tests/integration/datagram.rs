@@ -355,6 +355,43 @@ async fn legacy_versions_carry_both_kinds_of_a_name() {
 	}
 }
 
+/// A lite-06 source can't say which kind a track is, so a name with both reaches moq-transport
+/// as one subscription whose datagrams keep the key they arrived under, beside the stream
+/// track's groups.
+#[kio::test]
+async fn a_lite_06_mixed_name_keeps_both_kinds_over_moq_transport() {
+	let chain = Chain::new(&["moq-lite-06", "moq-transport-23"]).await;
+	let mut track = chain
+		.publication
+		.broadcast()
+		.create_track(TRACK, moq_net::track::Info::default().with_timescale(Timescale::MILLI))
+		.unwrap();
+	let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
+	let remote = chain.remote().await;
+	let mut subscriber = kio::clock::timeout(TIMEOUT, remote.track(TRACK).unwrap().subscribe(None))
+		.await
+		.expect("subscribe timeout")
+		.unwrap();
+	kio::clock::timeout(TIMEOUT, datagram_priority(&producer, Some(0)))
+		.await
+		.expect("the subscription never carried the datagrams");
+	let mut consumer = remote.datagrams(TRACK).unwrap();
+	kio::clock::timeout(TIMEOUT, consumer.info()).await.expect("info timeout").unwrap();
+
+	producer.write(moq_net::datagram::Datagram::new(millis(9), &b"datagram"[..])).unwrap();
+	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
+	assert_eq!(&datagram.payload[..], b"datagram");
+	assert_eq!(datagram.timestamp, millis(9));
+
+	track.write_frame(millis(2), &b"frame"[..]).unwrap();
+	let mut group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
+		.await
+		.expect("group timeout")
+		.unwrap()
+		.expect("a group");
+	assert_eq!(&group.read_frame().await.unwrap().expect("a frame").payload[..], b"frame");
+}
+
 /// A local source keeps a name's stream track and datagram track apart, so moq-transport,
 /// which has one key space per name, carries only the stream track of a name that has one.
 #[kio::test]
