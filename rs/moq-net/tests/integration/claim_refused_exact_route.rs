@@ -8,11 +8,15 @@
 //! path. The announcement then makes another identity win the path: the viewer's front must
 //! not ask the claim again, and a relay between them must pass the refusal on, or the track
 //! hangs.
+//!
+//! The exact route can also come from the subscriber's side: a claim that parks a request
+//! until another node's route reaches it, then releases it, cannot route the request back to
+//! where it came from, so its release is the refusal.
 
 use crate::support;
 use support::AppendNext;
 
-use std::{rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use moq_net::{Version, origin, track};
 use support::harness::{MockConnectOptions, MockPair, connect_mock};
@@ -43,6 +47,19 @@ async fn link(from: &origin::Producer, to: &origin::Producer) -> MockPair {
 	connect_mock(options).await
 }
 
+/// A mesh link: each side pulls what the other publishes, over one session.
+async fn peer(a: &origin::Producer, b: &origin::Producer) -> MockPair {
+	let a = a.clone().with_link(origin::Link::Peer);
+	let b = b.clone().with_link(origin::Link::Peer);
+	let mut options = MockConnectOptions::new(lite07());
+	options.client_publish = Some(a.consume().with_hidden(true));
+	options.client_subscribe = Some(a);
+	options.server_publish = Some(b.consume().with_hidden(true));
+	options.server_subscribe = Some(b);
+	options.latency = LATENCY;
+	connect_mock(options).await
+}
+
 /// Node `B`'s claim over `mesh/B`, which covers every path beneath it and answers none: each
 /// request it gets is refused. It names an identity, since a default claim lends its own to
 /// the exact route, which then answers the viewer through the claim.
@@ -61,6 +78,21 @@ fn refusing_claim(node: &origin::Producer) -> Rc<origin::Claim> {
 		}
 	}));
 	claim
+}
+
+/// Node `B`'s claim over `mesh/B` with the default options, holding each request it gets
+/// until the test drops them.
+fn parking_claim(node: &origin::Producer) -> (origin::Claim, Rc<RefCell<Vec<origin::Request>>>) {
+	let claim = node.claim("mesh/B", origin::RouteOptions::default()).unwrap();
+	let parked = Rc::new(RefCell::new(Vec::new()));
+	let requests = claim.clone();
+	let held = parked.clone();
+	drop(kio::clock::sim::spawn(async move {
+		while let Some(request) = requests.requested().await {
+			held.borrow_mut().push(request);
+		}
+	}));
+	(claim, parked)
 }
 
 /// Announce the exact route on `node`, whose `video` track holds one frame.
@@ -148,5 +180,31 @@ async fn a_relay_passes_the_claims_refusal_on_once_the_exact_route_wins() {
 	let _exact = announce(&node);
 	kio::clock::sleep(LATENCY / 2).await;
 	let read = read(&viewer);
+	assert_refused_then_winner(read, &viewer).await;
+}
+
+/// The claim one relay over a mesh link from the viewer's, and the exact route from a node on
+/// the viewer's relay. The claim holds the subscription until that route reaches it, then
+/// releases it: the relay's front for the claim's identity is refused, and the viewer's ends.
+#[kio::test]
+async fn a_claim_releasing_once_the_exact_route_reaches_it_ends_the_track() {
+	let viewer = produce_origin(1);
+	let relay = produce_origin(2);
+	let node = produce_origin(3);
+	let publisher = produce_origin(4);
+	let (_claim, parked) = parking_claim(&node);
+	let _links = [
+		peer(&relay, &node).await,
+		link(&relay, &viewer).await,
+		link(&publisher, &relay).await,
+	];
+	kio::clock::sleep(LATENCY * 5).await;
+
+	let read = read(&viewer);
+	kio::clock::sleep(LATENCY * 10).await;
+	assert_eq!(parked.borrow().len(), 1, "the subscription never reached the claim");
+	let _exact = announce(&publisher);
+	kio::clock::sleep(LATENCY * 10).await;
+	parked.borrow_mut().clear();
 	assert_refused_then_winner(read, &viewer).await;
 }
