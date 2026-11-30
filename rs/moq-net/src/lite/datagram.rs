@@ -279,7 +279,13 @@ mod test {
 		// Lite-07 has no sequence.
 		let buf = original.encode_bytes(Version::Lite07).unwrap();
 		let decoded = Datagram::decode(buf, Version::Lite07).unwrap();
-		assert_eq!(decoded, Datagram { sequence: None, ..original });
+		assert_eq!(
+			decoded,
+			Datagram {
+				sequence: None,
+				..original
+			}
+		);
 	}
 
 	#[test]

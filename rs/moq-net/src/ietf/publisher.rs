@@ -10942,7 +10942,12 @@ mod serve_tests {
 			serving.track.poll_recv_group(&kio::Waiter::noop()),
 			Poll::Ready(Ok(None))
 		));
-		datagrams.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), &b"live"[..])).unwrap();
+		datagrams
+			.write(crate::datagram::Datagram::new(
+				crate::Timestamp::unscaled(0),
+				&b"live"[..],
+			))
+			.unwrap();
 		assert!(serving.poll(&kio::Waiter::noop()).is_pending());
 		assert_eq!(session.log.datagrams.lock().unwrap().len(), 1);
 	}
@@ -10972,7 +10977,12 @@ mod serve_tests {
 				let mut serve = std::pin::pin!(h.publisher.clone().run_subscribe_stream(stream, msg));
 				serve_until(serve.as_mut(), "SUBSCRIBE_OK", || !h.log.trail().is_empty()).await;
 				if !start_paused {
-					datagrams.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(0), &b"before"[..])).unwrap();
+					datagrams
+						.write(crate::datagram::Datagram::new(
+							crate::Timestamp::unscaled(0),
+							&b"before"[..],
+						))
+						.unwrap();
 					serve_until(serve.as_mut(), "the datagram", || {
 						h.log.datagrams.lock().unwrap().len() == 1
 					})
@@ -10981,10 +10991,20 @@ mod serve_tests {
 				}
 				serve_until(serve.as_mut(), "demand released", || datagrams.priority().is_none()).await;
 				let sent = h.log.datagrams.lock().unwrap().len();
-				datagrams.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(1), &b"paused"[..])).unwrap();
+				datagrams
+					.write(crate::datagram::Datagram::new(
+						crate::Timestamp::unscaled(1),
+						&b"paused"[..],
+					))
+					.unwrap();
 				request.push(&forward_update(version, 4, true));
 				serve_until(serve.as_mut(), "resumed demand", || datagrams.priority().is_some()).await;
-				datagrams.write(crate::datagram::Datagram::new(crate::Timestamp::unscaled(2), &b"after"[..])).unwrap();
+				datagrams
+					.write(crate::datagram::Datagram::new(
+						crate::Timestamp::unscaled(2),
+						&b"after"[..],
+					))
+					.unwrap();
 				serve_until(serve.as_mut(), "the resumed datagram", || {
 					h.log.datagrams.lock().unwrap().len() == sent + 1
 				})

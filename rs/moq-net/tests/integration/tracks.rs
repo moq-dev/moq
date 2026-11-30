@@ -185,7 +185,10 @@ async fn a_session_lists_its_peers_datagram_tracks() {
 	let received = kio::clock::timeout(TIMEOUT, async {
 		loop {
 			datagrams
-				.write(moq_net::datagram::Datagram::new(moq_net::Timestamp::from_millis(0).unwrap(), b"x".as_ref()))
+				.write(moq_net::datagram::Datagram::new(
+					moq_net::Timestamp::from_millis(0).unwrap(),
+					b"x".as_ref(),
+				))
 				.unwrap();
 			if let Some(Ok(datagram)) = futures::FutureExt::now_or_never(reader.recv()) {
 				break datagram;

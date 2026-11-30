@@ -117,11 +117,15 @@ async fn a_datagram_track_crosses_a_session() {
 		// A scale-less datagram's timestamp is its bare key.
 		let timestamp = |ms, key| timescale.map_or(moq_net::Timestamp::unscaled(key), |_| millis(ms));
 		// Nobody reads it yet, so nobody ever will.
-		producer.write(moq_net::datagram::Datagram::new(timestamp(1, 0), &b"early"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(timestamp(1, 0), &b"early"[..]))
+			.unwrap();
 
 		let mut consumer = chain.consume(&producer, 0).await;
 		assert_eq!(consumer.info().await.unwrap(), info, "{timescale:?}");
-		producer.write(moq_net::datagram::Datagram::new(timestamp(2, 1), &b"live"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(timestamp(2, 1), &b"live"[..]))
+			.unwrap();
 		let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 		assert_eq!(datagram.timestamp, timestamp(2, 1), "{timescale:?}");
 		assert_eq!(&datagram.payload[..], b"live", "{timescale:?}");
@@ -179,7 +183,9 @@ async fn a_relay_carries_a_datagram_track() {
 	let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let mut consumer = chain.consume(&producer, 2).await;
 
-	producer.write(moq_net::datagram::Datagram::new(millis(5), &b"relayed"[..])).unwrap();
+	producer
+		.write(moq_net::datagram::Datagram::new(millis(5), &b"relayed"[..]))
+		.unwrap();
 	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 	assert_eq!(datagram.timestamp, millis(5));
 	assert_eq!(&datagram.payload[..], b"relayed");
@@ -212,7 +218,9 @@ async fn a_stream_track_and_a_datagram_track_share_a_name_independently() {
 	support::harness::subscribed(&track).await;
 	let mut consumer = chain.consume(&datagrams, 0).await;
 
-	datagrams.write(moq_net::datagram::Datagram::new(millis(1), &b"datagram"[..])).unwrap();
+	datagrams
+		.write(moq_net::datagram::Datagram::new(millis(1), &b"datagram"[..]))
+		.unwrap();
 	track.write_frame(millis(2), &b"frame"[..]).unwrap();
 	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 	assert_eq!(datagram.timestamp, millis(1));
@@ -273,7 +281,9 @@ async fn legacy_versions_map_a_datagram_track_onto_a_subscription() {
 	] {
 		let chain = Chain::new(&[version]).await;
 		let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
-		producer.write(moq_net::datagram::Datagram::new(millis(1), &b"early"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(1), &b"early"[..]))
+			.unwrap();
 		// A priority other than the default, which the TRACK lookup ahead of the SUBSCRIBE
 		// holds while it is answered.
 		let mut consumer = chain.consume(&producer, 3).await;
@@ -283,7 +293,9 @@ async fn legacy_versions_map_a_datagram_track_onto_a_subscription() {
 			"{version}"
 		);
 
-		producer.write(moq_net::datagram::Datagram::new(millis(9), &b"mapped"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(9), &b"mapped"[..]))
+			.unwrap();
 		let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 		// moq-transport carries the timestamp as the Group ID, in the track's units.
 		assert_eq!(datagram.timestamp, millis(9), "{version}");
@@ -330,10 +342,16 @@ async fn legacy_versions_carry_both_kinds_of_a_name() {
 			.expect("info timeout")
 			.unwrap_or_else(|err| panic!("{hops:?}: {err:?}"));
 
-		producer.write(moq_net::datagram::Datagram::new(millis(1), &b"datagram"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(1), &b"datagram"[..]))
+			.unwrap();
 		let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 		assert_eq!(&datagram.payload[..], b"datagram", "{hops:?}");
-		assert_eq!(datagram.timestamp.convert(Timescale::MILLI).unwrap(), millis(1), "{hops:?}");
+		assert_eq!(
+			datagram.timestamp.convert(Timescale::MILLI).unwrap(),
+			millis(1),
+			"{hops:?}"
+		);
 
 		track.write_frame(millis(2), &b"frame"[..]).unwrap();
 		let mut group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
@@ -376,9 +394,14 @@ async fn a_lite_06_mixed_name_keeps_both_kinds_over_moq_transport() {
 		.await
 		.expect("the subscription never carried the datagrams");
 	let mut consumer = remote.datagrams(TRACK).unwrap();
-	kio::clock::timeout(TIMEOUT, consumer.info()).await.expect("info timeout").unwrap();
+	kio::clock::timeout(TIMEOUT, consumer.info())
+		.await
+		.expect("info timeout")
+		.unwrap();
 
-	producer.write(moq_net::datagram::Datagram::new(millis(9), &b"datagram"[..])).unwrap();
+	producer
+		.write(moq_net::datagram::Datagram::new(millis(9), &b"datagram"[..]))
+		.unwrap();
 	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 	assert_eq!(&datagram.payload[..], b"datagram");
 	assert_eq!(datagram.timestamp, millis(9));
@@ -389,7 +412,10 @@ async fn a_lite_06_mixed_name_keeps_both_kinds_over_moq_transport() {
 		.expect("group timeout")
 		.unwrap()
 		.expect("a group");
-	assert_eq!(&group.read_frame().await.unwrap().expect("a frame").payload[..], b"frame");
+	assert_eq!(
+		&group.read_frame().await.unwrap().expect("a frame").payload[..],
+		b"frame"
+	);
 }
 
 /// A local source keeps a name's stream track and datagram track apart, so moq-transport,
@@ -411,7 +437,9 @@ async fn moq_transport_carries_only_the_stream_track_of_a_mixed_name() {
 			.unwrap_or_else(|err| panic!("{hops:?}: {err:?}"));
 		let mut consumer = remote.datagrams(TRACK).unwrap();
 
-		producer.write(moq_net::datagram::Datagram::new(millis(1), &b"datagram"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(1), &b"datagram"[..]))
+			.unwrap();
 		track.write_frame(millis(2), &b"frame"[..]).unwrap();
 		let mut group = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
 			.await
@@ -482,7 +510,9 @@ async fn lite05_and_lite06_finish_a_datagram_track_as_a_stream_subscriber_expect
 		kio::clock::timeout(TIMEOUT, datagram_priority(&producer, Some(5)))
 			.await
 			.unwrap_or_else(|_| panic!("{version}: the subscription never reached the publisher"));
-		producer.write(moq_net::datagram::Datagram::new(millis(1), &b"datagram"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(1), &b"datagram"[..]))
+			.unwrap();
 		producer.finish();
 		let end = kio::clock::timeout(TIMEOUT, subscriber.recv_group())
 			.await
@@ -519,7 +549,9 @@ async fn lite05_and_lite06_answer_a_datagram_request_beside_a_silent_stream_hand
 			.await
 			.unwrap_or_else(|_| panic!("{version}: the subscription never reached the publisher"));
 
-		producer.write(moq_net::datagram::Datagram::new(millis(1), &b"requested"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(1), &b"requested"[..]))
+			.unwrap();
 		let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 		assert_eq!(&datagram.payload[..], b"requested", "{version}");
 		assert_eq!(datagram.timestamp, millis(1), "{version}");
@@ -551,7 +583,9 @@ async fn lite06_asks_a_late_datagram_handler_once_the_stream_track_is_not_found(
 	kio::clock::timeout(TIMEOUT, datagram_priority(&producer, Some(0)))
 		.await
 		.expect("the subscription never reached the publisher");
-	producer.write(moq_net::datagram::Datagram::new(millis(2), &b"late"[..])).unwrap();
+	producer
+		.write(moq_net::datagram::Datagram::new(millis(2), &b"late"[..]))
+		.unwrap();
 	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 	assert_eq!(&datagram.payload[..], b"late");
 }
@@ -563,7 +597,9 @@ async fn an_old_subscriber_reaches_a_datagram_track_through_a_lite07_relay() {
 	let chain = Chain::new(&["moq-lite-07-wip", "moq-lite-06"]).await;
 	let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 	let mut consumer = chain.consume(&producer, 2).await;
-	producer.write(moq_net::datagram::Datagram::new(millis(4), &b"relayed"[..])).unwrap();
+	producer
+		.write(moq_net::datagram::Datagram::new(millis(4), &b"relayed"[..]))
+		.unwrap();
 	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 	assert_eq!(&datagram.payload[..], b"relayed");
 	assert_eq!(datagram.timestamp, millis(4));
@@ -696,7 +732,9 @@ async fn ietf_datagram_readers_rejoin_a_lingering_broadcast() {
 			.await
 			.expect("metadata timeout")
 			.unwrap();
-		producer.write(moq_net::datagram::Datagram::new(millis(priority as u64), &b"live"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(priority as u64), &b"live"[..]))
+			.unwrap();
 		assert_eq!(recv(&mut consumer).await.unwrap().unwrap().payload.as_ref(), b"live");
 		consumer.set_priority(-3);
 		kio::clock::timeout(TIMEOUT, datagram_priority(&producer, Some(-3)))
@@ -733,7 +771,9 @@ async fn a_datagram_sent_right_behind_its_answer_arrives() {
 				.unwrap_or_else(|_| panic!("{version}: the request never reached the handler"))
 				.unwrap();
 			let mut producer = request.accept(timed());
-			producer.write(moq_net::datagram::Datagram::new(millis(1), &b"first"[..])).unwrap();
+			producer
+				.write(moq_net::datagram::Datagram::new(millis(1), &b"first"[..]))
+				.unwrap();
 			if finish {
 				producer.finish();
 			}
@@ -765,7 +805,9 @@ async fn a_datagram_sent_right_before_its_end_arrives() {
 		let chain = Chain::new(&[version]).await;
 		let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 		let mut consumer = chain.consume(&producer, 1).await;
-		producer.write(moq_net::datagram::Datagram::new(millis(1), &b"last"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(1), &b"last"[..]))
+			.unwrap();
 		producer.finish();
 		let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
 			.await
@@ -800,7 +842,9 @@ async fn a_stream_tracks_datagram_sent_between_its_answer_and_end_arrives() {
 			.unwrap();
 		let track = stream.accept(moq_net::track::Info::default().with_timescale(Timescale::MILLI));
 		let mut producer = datagrams.accept(timed());
-		producer.write(moq_net::datagram::Datagram::new(millis(1), &b"only"[..])).unwrap();
+		producer
+			.write(moq_net::datagram::Datagram::new(millis(1), &b"only"[..]))
+			.unwrap();
 		producer.finish();
 		let _track = track.finish().unwrap();
 		let mut subscriber = (&mut subscribing)
@@ -832,7 +876,12 @@ async fn an_ietf_datagram_burst_sent_with_its_end_arrives() {
 		let mut producer = chain.publication.broadcast().create_datagrams(TRACK, timed()).unwrap();
 		let mut consumer = chain.consume(&producer, 5).await;
 		for i in 0..64 {
-			producer.write(moq_net::datagram::Datagram::new(millis(i), bytes::Bytes::from(vec![i as u8]))).unwrap();
+			producer
+				.write(moq_net::datagram::Datagram::new(
+					millis(i),
+					bytes::Bytes::from(vec![i as u8]),
+				))
+				.unwrap();
 		}
 		producer.finish();
 		for i in 0..64 {

@@ -2165,7 +2165,7 @@ async def test_datagram_only_request_reaches_its_handler():
     assert request.name == "events"
     track = request.accept()
     assert (await consumer.info()).timescale is None
-    track.append(b"payload", timestamp=moq.Timestamp.unscaled(0))
+    track.write(b"payload", timestamp=moq.Timestamp.unscaled(0))
     datagram = await consumer.recv()
     assert datagram is not None
     assert datagram.payload == b"payload"

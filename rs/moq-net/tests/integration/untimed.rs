@@ -256,7 +256,10 @@ async fn datagrams_arrive_as_published() {
 		let timescale = consumer.info().await.unwrap().timescale;
 
 		producer
-			.write(moq_net::datagram::Datagram::new(moq_net::Timestamp::unscaled(0), &b"untimed"[..]))
+			.write(moq_net::datagram::Datagram::new(
+				moq_net::Timestamp::unscaled(0),
+				&b"untimed"[..],
+			))
 			.unwrap();
 		let datagram = kio::clock::timeout(TIMEOUT, consumer.recv())
 			.await

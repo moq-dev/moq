@@ -615,7 +615,9 @@ async fn a_datagram_track_is_not_recorded() {
 		.unwrap();
 	let task = spawn(&store, &broadcast, config());
 	subscribed(&video).await;
-	datagrams.write(moq_net::datagram::Datagram::new(ms(0), "datagram")).unwrap();
+	datagrams
+		.write(moq_net::datagram::Datagram::new(ms(0), "datagram"))
+		.unwrap();
 	group(&video, &[(0, "a")]);
 	settle().await;
 	datagrams.finish();

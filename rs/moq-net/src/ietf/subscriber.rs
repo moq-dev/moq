@@ -3371,8 +3371,10 @@ impl kio::Task for RunRoute {
 						crate::model::broadcast::RequestValidity::token(Some(kio::Producer::new(()).consume()))
 					})
 			};
-			let source =
-				crate::model::broadcast::SourceGuard::new(this.origin.create_source(requested.clone(), validity), false);
+			let source = crate::model::broadcast::SourceGuard::new(
+				this.origin.create_source(requested.clone(), validity),
+				false,
+			);
 			// The handler exists before the requester sees the source, so a track it asks
 			// for before `RunBroadcast` first polls queues instead of failing `NotFound`.
 			let dynamic = source.requests();

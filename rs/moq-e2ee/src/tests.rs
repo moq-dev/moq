@@ -1341,7 +1341,10 @@ fn bad_datagram_is_event() {
 	pair.producer.write(ms(3), b"three").unwrap();
 
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Authentication { timestamp: 2 });
+	assert_eq!(
+		recv_datagram(&mut pair.consumer),
+		Event::Authentication { timestamp: 2 }
+	);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => assert_eq!(&d.plaintext[..], b"three"),
 		other => panic!("{other:?}"),
@@ -1406,7 +1409,10 @@ fn forged_datagram_does_not_burn_identity() {
 	pair.producer.write(ms(2), b"two").unwrap();
 
 	assert!(matches!(recv_datagram(&mut pair.consumer), Event::Datagram(_)));
-	assert_eq!(recv_datagram(&mut pair.consumer), Event::Authentication { timestamp: 2 });
+	assert_eq!(
+		recv_datagram(&mut pair.consumer),
+		Event::Authentication { timestamp: 2 }
+	);
 	match recv_datagram(&mut pair.consumer) {
 		Event::Datagram(d) => {
 			assert_eq!(d.timestamp, ms(2));

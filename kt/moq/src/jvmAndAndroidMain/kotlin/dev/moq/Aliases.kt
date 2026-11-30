@@ -168,9 +168,7 @@ typealias MetaConsumer = uniffi.moq.MoqMetaConsumer
 typealias MetaGroup = uniffi.moq.MoqMetaGroup
 
 // Data types.
-/**
- * A datagram payload keyed by its timestamp, a bare [unscaled] key on a scale-less track.
- */
+/** A datagram payload keyed by its timestamp, a bare [unscaled] key on a scale-less track. */
 typealias Datagram = uniffi.moq.MoqDatagram
 
 /**

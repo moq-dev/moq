@@ -321,6 +321,7 @@ impl Producer {
 
 	/// [`Self::write`] a datagram a legacy hop delivered under `wire`, so a hop to the same
 	/// kind of peer can send that key again.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn write_wire(&mut self, datagram: Datagram, wire: u64) -> Result<()> {
 		self.push(datagram, Some(wire))
 	}
@@ -823,7 +824,9 @@ mod tests {
 		let mut producer = Info::default().produce("dg");
 		let mut consumer = producer.consume();
 		for sequence in 0..2 {
-			producer.write(Datagram::new(seq(sequence), vec![0; MAX_PAYLOAD])).unwrap();
+			producer
+				.write(Datagram::new(seq(sequence), vec![0; MAX_PAYLOAD]))
+				.unwrap();
 		}
 		assert_eq!(sequence(&mut consumer), 1);
 	}
@@ -832,8 +835,13 @@ mod tests {
 	fn timestamps_must_match_the_track() {
 		let mut timed = Info::default().with_timescale(Timescale::MILLI).produce("dg");
 		let mut consumer = timed.consume();
-		assert!(matches!(timed.write(Datagram::new(seq(0), "x")), Err(Error::TimestampMismatch)));
-		timed.write(Datagram::new(Timestamp::from_secs(1).unwrap(), "x")).unwrap();
+		assert!(matches!(
+			timed.write(Datagram::new(seq(0), "x")),
+			Err(Error::TimestampMismatch)
+		));
+		timed
+			.write(Datagram::new(Timestamp::from_secs(1).unwrap(), "x"))
+			.unwrap();
 		let Poll::Ready(Ok(Some(datagram))) = recv(&mut consumer) else {
 			panic!("expected a datagram");
 		};

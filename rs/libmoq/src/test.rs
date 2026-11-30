@@ -2283,9 +2283,7 @@ fn timestamps_round_trip_exactly() {
 		// The datagram consumer is live once its subscription is answered.
 		wait_datagram_reader(datagram_track);
 		assert_eq!(
-			unsafe {
-				moq_publish_datagrams_write(datagram_track, payload.as_ptr(), payload.len(), timestamp)
-			},
+			unsafe { moq_publish_datagrams_write(datagram_track, payload.as_ptr(), payload.len(), timestamp) },
 			0
 		);
 		let datagram_id = id(datagrams.recv());
@@ -2560,9 +2558,7 @@ fn a_datagram_reader_is_demand_and_requests_its_track() {
 	assert_eq!(priority, 12);
 	let payload = b"on demand";
 	assert_eq!(
-		unsafe {
-			moq_publish_datagrams_write(track, payload.as_ptr(), payload.len(), &micros(7))
-		},
+		unsafe { moq_publish_datagrams_write(track, payload.as_ptr(), payload.len(), &micros(7)) },
 		0
 	);
 	let dg_id = id(dg_cb.recv());
@@ -2629,7 +2625,10 @@ fn a_datagram_only_track_is_read() {
 		.expect("no datagram reader arrived");
 
 	datagrams
-		.write(moq_net::datagram::Datagram::new(moq_net::Timestamp::unscaled(0), &b"only"[..]))
+		.write(moq_net::datagram::Datagram::new(
+			moq_net::Timestamp::unscaled(0),
+			&b"only"[..],
+		))
 		.unwrap();
 	let dg_id = id(dg_cb.recv());
 	let mut datagram = moq_datagram {
