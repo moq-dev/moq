@@ -4232,54 +4232,79 @@ test("runProbe rounds a fractional smoothedRtt instead of killing the stream", a
 
 // A join over a long history of gaps, as a lite-06 track keyed by timestamp carries one per group,
 // names only the gaps from the group below its start up, and an update keeping its start names none
-// of the rest: they lie past a group its budget skipped, which the subscriber is not owed. One lowering
-// its start asks for them, so they are named then, on a front too, whose copies reported them once
-// already. Mirrors the Rust `a_join_names_no_gap_past_a_skipped_group`.
+// of the rest: they lie past a group its budget skipped, which the subscriber is not owed. A wider
+// budget names the gaps between the groups it newly serves, and the history below them as one drop,
+// never a drop per gap. One lowering its start asks for whatever is left, so it is named then, on a
+// front too, whose copies reported it once already. Mirrors the Rust
+// `a_join_names_no_gap_past_a_skipped_group`.
 for (const routed of [false, true, "nested"] as const) {
-	const on = routed === "nested" ? " on a front of a front" : routed ? " on a front" : "";
-	test(`lite draft-06: a join names no gap past a skipped group${on}`, async () => {
-		const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
-		const sub = await servedSubscription({
-			version: Version.DRAFT_06,
-			prefill: keys,
-			dropped: keys.map((key) => [key + 1n, key + 20n]),
-			maxDelay: 100,
-			routed,
-		});
-		try {
-			const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-			if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
-			const start = response.start.start;
-			if (start === undefined) throw new Error("expected a start");
-			expect(start).toBeGreaterThan(0n);
-			const drop = async () => {
+	for (const widen of [false, true]) {
+		const on = `${routed === "nested" ? " on a front of a front" : routed ? " on a front" : ""}${widen ? " widened" : ""}`;
+		test(`lite draft-06: a join names no gap past a skipped group${on}`, async () => {
+			const keys = Array.from({ length: 50 }, (_, i) => BigInt(i * 20));
+			const sub = await servedSubscription({
+				version: Version.DRAFT_06,
+				prefill: keys,
+				dropped: keys.map((key) => [key + 1n, key + 20n]),
+				maxDelay: 100,
+				routed,
+			});
+			try {
 				const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
-				if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
-				return [response.drop.start, response.drop.end];
-			};
-			// The gap below the start, then each above it.
-			for (let key = start - 20n; key < 1000n; key += 20n) expect(await drop()).toEqual([key + 1n, key + 20n]);
+				if (!("start" in response)) throw new Error("expected SUBSCRIBE_START");
+				const start = response.start.start;
+				if (start === undefined) throw new Error("expected a start");
+				expect(start).toBeGreaterThan(0n);
+				const drop = async () => {
+					const response = await decodeSubscribeResponse(sub.client.reader, Version.DRAFT_06);
+					if (!("drop" in response)) throw new Error("expected SUBSCRIBE_DROP");
+					return [response.drop.start, response.drop.end];
+				};
+				// The gap below the start, then each above it.
+				for (let key = start - 20n; key < 1000n; key += 20n) expect(await drop()).toEqual([key + 1n, key + 20n]);
 
-			// An update keeping the start names none of the older gaps either: the next drop is a new one.
-			await new SubscribeUpdate({ priority: 1, maxDelay: 100 }).encode(sub.client.writer, Version.DRAFT_06);
-			while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
-			hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
-			expect(await drop()).toEqual([1001n, 1020n]);
+				// An update keeping the start names none of the older gaps either: the next drop is a new one.
+				await new SubscribeUpdate({ priority: 1, maxDelay: 100 }).encode(sub.client.writer, Version.DRAFT_06);
+				while (topPolicy(sub.track.subscription.peek())?.priority !== 1) await sub.track.subscription.changed();
+				hooks.dropTrackGroups(sub.track, 1001n, 1020n, { error: new StreamError(StreamCode.NotFound) });
+				expect(await drop()).toEqual([1001n, 1020n]);
 
-			// One lowering the start asks for those keys, so each gap there is named then.
-			await new SubscribeUpdate({ priority: 2, maxDelay: 100, startGroup: 1n }).encode(
-				sub.client.writer,
-				Version.DRAFT_06,
-			);
-			const named = new Set<string>();
-			while (!named.has(String([1n, 20n])) || !named.has(String([start - 39n, start - 20n])))
-				named.add(String(await drop()));
-			for (let key = 0n; key < start - 20n; key += 20n)
-				expect(named.has(String([key + 1n, key + 20n]))).toBe(true);
-		} finally {
-			await sub.close();
-		}
-	});
+				// A wider budget serves the cached groups it newly covers below the start, and names the
+				// gaps between them, and the history below them as one stale drop: the next drop after
+				// those is a new one.
+				const maxDelay = widen ? 200 : 100;
+				const named = new Set<string>();
+				if (widen) {
+					await new SubscribeUpdate({ priority: 2, maxDelay }).encode(sub.client.writer, Version.DRAFT_06);
+					const covered = new Set<string>([String([0n, start - 100n])]);
+					for (let key = start - 100n; key < start - 20n; key += 20n) covered.add(String([key + 1n, key + 20n]));
+					while (named.size < covered.size) {
+						const next = String(await drop());
+						expect(covered).toContain(next);
+						named.add(next);
+					}
+					hooks.dropTrackGroups(sub.track, 1021n, 1040n, { error: new StreamError(StreamCode.NotFound) });
+					expect(await drop()).toEqual([1021n, 1040n]);
+				}
+
+				// One lowering the start asks for the rest, so each gap there not named yet is named then.
+				await new SubscribeUpdate({ priority: 3, maxDelay, startGroup: 1n }).encode(
+					sub.client.writer,
+					Version.DRAFT_06,
+				);
+				const rest: string[] = [];
+				const below = widen ? 0n : start - 20n;
+				for (let key = 0n; key < below; key += 20n) rest.push(String([key + 1n, key + 20n]));
+				while (!rest.every((gap) => named.has(gap))) named.add(String(await drop()));
+				// Nothing more: the next drop is a new one.
+				while (topPolicy(sub.track.subscription.peek())?.priority !== 3) await sub.track.subscription.changed();
+				hooks.dropTrackGroups(sub.track, 1041n, 1060n, { error: new StreamError(StreamCode.NotFound) });
+				expect(await drop()).toEqual([1041n, 1060n]);
+			} finally {
+				await sub.close();
+			}
+		});
+	}
 }
 
 // A skip a reader reports over a run it already gave up, both before the start, goes out over none

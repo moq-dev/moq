@@ -5912,6 +5912,9 @@ struct TrackRun {
 	refused: Option<Error>,
 	// Where delivery starts, which SUBSCRIBE_START reports.
 	answer: Answer,
+	/// Before lite-07: the history an update named, told already, to go out as drops; see
+	/// [`Self::name_history`].
+	history: Vec<(Range<u64>, Hole)>,
 	end_sent: bool,
 	// Lite-07 with every range bounded: once every group in its ranges is given up, it is
 	// answered without a group to resolve its start, rather than left unanswered.
@@ -6075,6 +6078,7 @@ impl TrackRun {
 			steer_tx,
 			groups,
 			answer,
+			history: Vec::new(),
 			end_sent: false,
 			opening: None,
 			rerank: false,
@@ -6139,8 +6143,9 @@ impl TrackRun {
 					.map(|(id, range)| (*id, Steering::of(range))),
 			);
 		}
-		// Read first: the edit moves it.
+		// Read first: the edit moves them.
 		let requested = self.requested.start();
+		let widest = self.track.subscription().widest();
 		let edited = match upd.ranges {
 			lite::Applied::Edit {
 				retired,
@@ -6193,6 +6198,7 @@ impl TrackRun {
 		// it: a floor taken from a time start not placed yet would cut off the group holding it.
 		if !self.ctx.version.has_ranges() {
 			self.lower_floor(requested);
+			self.name_history(widest);
 		}
 		// Moving the cursor wakes its readers, so an update that keeps the range moves nothing.
 		if (self.floor, self.cap) != range {
@@ -6237,6 +6243,37 @@ impl TrackRun {
 				// floor, and a later update may lower it again to reopen those groups.
 				*resolved = (*resolved).min(start);
 			}
+		}
+	}
+
+	/// Before lite-07, after an update that names no start and changes the budget, `before` the
+	/// widest it was: name the history below the first group the budget reaches, and below where
+	/// delivery started, as one stale drop. The budget places delivery afresh, so the change judges
+	/// that history again, which a rescan would name gap by gap and group by group, though the
+	/// subscriber is owed none of it: a lite-06 track keyed by timestamp holds a gap per group,
+	/// thousands a minute. Only the history this copy vouches for, from where a join with no budget
+	/// would start: a relay's copy below where its own feed starts may still receive the groups a
+	/// wider budget re-offers upstream, and the upstream's drops of the rest. Delivery then starts at
+	/// that group, owing the gaps between the groups re-offered above it, which the rescan names.
+	fn name_history(&mut self, before: Duration) {
+		let budget = self.track.subscription().widest();
+		if budget == before || !self.ctx.version.resolves_start() || self.requested.start().is_some() {
+			return;
+		}
+		let Answer::Single(Single::Started(from)) = &mut self.answer else {
+			return;
+		};
+		let placed = self.track.join_start(self.floor, budget).min(*from);
+		*from = placed;
+		let vouched = self.track.join_start(self.floor, Duration::MAX);
+		if vouched >= placed {
+			return;
+		}
+		let hole = Hole::stale(budget);
+		let record = self.track.record_mut();
+		for gap in record.untold(vouched..placed).iter() {
+			record.tell(gap.clone(), Report::Final);
+			self.history.push((gap.clone(), hole.clone()));
 		}
 	}
 
@@ -6616,6 +6653,12 @@ impl TrackRun {
 			for inner in cut {
 				self.track.record_mut().tell(inner.clone(), Report::Final);
 				self.buffer_hole(inner, Hole::Skip, writer)?;
+			}
+			return Poll::Ready(Ok(ControlFlow::Continue(())));
+		}
+		if !self.history.is_empty() {
+			for (range, hole) in std::mem::take(&mut self.history) {
+				self.buffer_hole(range, hole, writer)?;
 			}
 			return Poll::Ready(Ok(ControlFlow::Continue(())));
 		}
@@ -13990,17 +14033,25 @@ mod serve_group_test {
 		);
 	}
 
-	/// A join over a long history of gaps, as a lite-06 track keyed by timestamp carries one per
-	/// group, names only the gaps from the group below its start up, and an update keeping its
-	/// start names none of the rest: they lie past a group its budget skipped, which the
-	/// subscriber is not owed. One lowering its start asks for them, so they are named then, on a
-	/// relay's front too, whose copies reported them once already.
-	#[kio::test]
-	async fn a_join_names_no_gap_past_a_skipped_group() {
-		for (version, routed) in [Version::Lite05, Version::Lite06]
-			.into_iter()
-			.flat_map(|v| [(v, false), (v, true)])
-		{
+	/// A lite-05/06 subscription joined at a 100 ms budget over a long history of gaps, as a lite-06
+	/// track keyed by timestamp carries one per group: groups every 20 ms from 0 to 980, with the
+	/// keys between them dropped, served plain or through a relay's front.
+	struct GappedJoin {
+		run: TrackRun,
+		writer: Writer<crate::transport::boxed::SendStream, Version>,
+		log: Log,
+		/// Where delivery started.
+		start: u64,
+		/// How many drops the join named.
+		named: usize,
+		_track: (Option<track::Producer>, Option<track::Routed>),
+	}
+
+	impl GappedJoin {
+		/// Join, checking it names only the gaps from the group below its start up, and that an
+		/// update keeping its start names none of the rest: they lie past a group its budget
+		/// skipped, which the subscriber is not owed.
+		async fn new(version: Version, routed: bool) -> Self {
 			let mut plain = None;
 			let mut front = None;
 			let track = match routed {
@@ -14033,39 +14084,108 @@ mod serve_group_test {
 			let (mut run, mut writer, log) = lite_run(version, SinkSession::new(Log::default()), subscriber);
 			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 			let start = run.answer.resolved().expect("resolved");
-			let below: Vec<_> = (drops(&mut writer, &log, version).await.into_iter())
-				.filter(|(first, _)| *first < start)
-				.collect();
+			let joined = drops(&mut writer, &log, version).await;
+			let below: Vec<_> = (joined.iter().copied()).filter(|(first, _)| *first < start).collect();
 			assert_eq!(
 				below,
 				[(start - 19, start - 1)],
 				"{version:?} routed {routed}: start {start}"
 			);
 
-			let update = |start| lite::SubscribeUpdate {
+			let mut this = Self {
+				run,
+				writer,
+				log,
+				start,
+				named: joined.len(),
+				_track: (plain, front),
+			};
+			this.update(None, 100);
+			assert_eq!(
+				this.drops().await,
+				[],
+				"{version:?} routed {routed}: an update keeping the start"
+			);
+			this
+		}
+
+		/// Restate the subscription from `start` within `max` milliseconds, then serve until idle,
+		/// returning how many steps that took.
+		fn update(&mut self, start: Option<u64>, max: u64) -> usize {
+			self.run.replace(lite::SubscribeUpdate {
 				wanted_group: None,
 				order: crate::track::Order::Descending,
 				priority: 1,
-				max_delay: Some(Duration::from_millis(100)),
+				max_delay: Some(Duration::from_millis(max)),
 				ranges: vec![lite::Range::span(start, 0, None, None)],
-			};
-			let named = drops(&mut writer, &log, version).await.len();
-			run.replace(update(None));
-			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-			let after = drops(&mut writer, &log, version).await;
-			assert_eq!(
-				after.len(),
-				named,
-				"{version:?} routed {routed}: an update keeping the start"
-			);
+			});
+			let mut steps = 0;
+			while self.run.poll_step(&mut self.writer, &kio::Waiter::noop()).is_ready() {
+				steps += 1;
+			}
+			steps
+		}
 
-			// One lowering the start asks for those keys, so each gap there is named then.
-			run.replace(update(Some(1)));
-			while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
-			let lowered: Vec<_> = drops(&mut writer, &log, version).await.split_off(named);
-			for key in (0..start - 20).step_by(20) {
+		/// Every drop named since the join, as its first and last group.
+		async fn drops(&mut self) -> Vec<(u64, u64)> {
+			let version = self.run.ctx.version;
+			drops(&mut self.writer, &self.log, version).await.split_off(self.named)
+		}
+	}
+
+	/// A join over a long history of gaps names none of it past the group below its start. One
+	/// lowering its start asks for them, so they are named then, on a relay's front too, whose
+	/// copies reported them once already.
+	#[kio::test]
+	async fn a_join_names_no_gap_past_a_skipped_group() {
+		for (version, routed) in [Version::Lite05, Version::Lite06]
+			.into_iter()
+			.flat_map(|v| [(v, false), (v, true)])
+		{
+			let mut join = GappedJoin::new(version, routed).await;
+			join.update(Some(1), 100);
+			let lowered = join.drops().await;
+			for key in (0..join.start - 20).step_by(20) {
 				assert!(
 					lowered.contains(&(key + 1, key + 19)),
+					"{version:?} routed {routed}: gap {key} after a lowered start"
+				);
+			}
+		}
+	}
+
+	/// A wider budget serves the cached groups it newly covers below the start, and names the gaps
+	/// between them and the history below them as one stale drop, not a drop per gap and group: a
+	/// lite-06 track keyed by timestamp holds thousands a minute. On lite-05 the start pins the
+	/// floor, so it serves none. A start lowered after that names nothing left untold.
+	#[kio::test]
+	async fn a_widened_budget_names_the_history_once() {
+		for (version, routed) in [Version::Lite05, Version::Lite06]
+			.into_iter()
+			.flat_map(|v| [(v, false), (v, true)])
+		{
+			let mut join = GappedJoin::new(version, routed).await;
+			let start = join.start;
+			let steps = join.update(None, 200);
+			let mut widened = join.drops().await;
+			widened.sort();
+			let covered: Vec<_> = match version.resolves_start() {
+				true => std::iter::once((0, start - 101))
+					.chain((start - 100..start - 20).step_by(20).map(|key| (key + 1, key + 19)))
+					.collect(),
+				false => Vec::new(),
+			};
+			assert_eq!(widened, covered, "{version:?} routed {routed}: a widened budget");
+			assert!(
+				steps <= 2 * covered.len() + 2,
+				"{version:?} routed {routed}: {steps} steps to widen"
+			);
+
+			join.update(Some(1), 200);
+			let lowered = join.drops().await;
+			for key in (0..start - 20).step_by(20) {
+				assert!(
+					(lowered.iter()).any(|(first, last)| *first <= key + 1 && key + 19 <= *last),
 					"{version:?} routed {routed}: gap {key} after a lowered start"
 				);
 			}

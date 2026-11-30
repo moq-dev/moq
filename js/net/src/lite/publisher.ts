@@ -1615,6 +1615,7 @@ export class Publisher {
 				meta: msg.meta,
 				named,
 				floor,
+				maxDelay: msg.maxDelay,
 				bounds,
 				initial: BigInt(asked.length),
 				requested,
@@ -1805,6 +1806,8 @@ export class Publisher {
 			named: boolean;
 			// The read cursor's floor; see {@link cursorFloor}.
 			floor: bigint;
+			// Before lite-07: the SUBSCRIBE's one max age in milliseconds, null for none.
+			maxDelay: number | null;
 			bounds: FrameBounds;
 			// How many ranges the SUBSCRIBE carried, which take Range IDs from 0.
 			initial: bigint;
@@ -1821,6 +1824,8 @@ export class Publisher {
 		const record = named ? hooks.wire(track) : undefined;
 		// The read cursor's floor; the subscription's ranges cap it.
 		let floor = serving.floor;
+		// Before lite-07: the one max age the subscription last asked, null for none.
+		let maxDelay = serving.maxDelay;
 		const moveCursor = () => track.withRange({ start: { included: floor } });
 		// Raise the floor to `start`, keeping any higher floor already set.
 		const raiseFloor = (start: bigint) => {
@@ -2340,9 +2345,10 @@ export class Publisher {
 							// `cursorFloor` pins an unfloored pre-06 SUBSCRIBE to the latest
 							// group, so an update that drops a named floor re-pins there too. On
 							// an empty track the next group is the latest, whatever its key.
-							// Lite-06 encodes an absent start as no floor, so it drops back to 0:
-							// the cursor only rises on its own, and a finished group below the old
-							// floor (a quiet catalog) is never served otherwise.
+							// Lite-06 encodes an absent start as no floor, so one that had a floor above
+							// 0 drops back to 0: the cursor only rises on its own, and a finished group
+							// below the old floor (a quiet catalog) is never served otherwise. One at 0
+							// already keeps where delivery started, as the Rust `lower_floor` does.
 							const requested = bounds.startGroup;
 							const start = hasRanges(this.version)
 								? 0n
@@ -2350,7 +2356,10 @@ export class Publisher {
 										requested !== undefined &&
 										!resolvesStart(this.version)
 									? (hooks.latestKey(track) ?? 0n)
-									: (update.startGroup ?? (resolvesStart(this.version) ? 0n : undefined));
+									: (update.startGroup ??
+										(resolvesStart(this.version) && requested !== undefined && requested > 0n
+											? 0n
+											: undefined));
 							if (start !== undefined) {
 								floor = start;
 								// Before SUBSCRIBE_START nothing is owed yet; the start accounts for it.
@@ -2360,6 +2369,33 @@ export class Publisher {
 								// ask for the groups the wire was told nothing of.
 								lowerFrom(start);
 							}
+							// Before lite-07, an update that names no start and changes the budget places delivery
+							// afresh, which judges the history again. A rescan would name it gap by gap and group by
+							// group, though the subscriber is owed none of it: a lite-06 track keyed by timestamp
+							// holds a gap per group, thousands a minute. So the history below the first group the
+							// budget reaches, and below where delivery started, goes out as one stale drop: only
+							// what this copy vouches for, from where a join with no budget would start, since a
+							// relay's copy below where its own feed starts may still receive the groups a wider
+							// budget re-offers upstream, and the upstream's drops of the rest. Delivery then starts
+							// at that group, owing the gaps between the groups re-offered above it. Mirrors the Rust
+							// `TrackRun::name_history`.
+							if (
+								answer.kind === "started" &&
+								resolvesStart(this.version) &&
+								update.startGroup === undefined &&
+								update.maxDelay !== maxDelay
+							) {
+								const budget = update.maxDelay ?? NO_MAX_DELAY;
+								const placed = min(hooks.joinStart(track, floor, budget), answer.from);
+								answer.from = placed;
+								const vouched = hooks.joinStart(track, floor, NO_MAX_DELAY);
+								const hole = staleHole(budget);
+								for (const gap of vouched < placed ? (record?.untold(vouched, placed) ?? []) : []) {
+									record?.tell(gap.start, gap.end);
+									if (!(await sendHole(gap.start, gap.end, hole))) return false;
+								}
+							}
+							maxDelay = update.maxDelay;
 							bounds.startGroup = update.startGroup;
 							bounds.startFrame = update.startFrame;
 							bounds.endGroup = update.endGroup;
