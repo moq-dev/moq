@@ -254,6 +254,40 @@ fn backup_path_stays_idle_while_available_lives() {
 	assert!(pair.client_conn_mut(client_ch).path_stats(id).unwrap().sent_packets > client_after + 100);
 }
 
+/// A backup path that sat idle for several idle timeouts, as one would past a NAT binding's
+/// lifetime, stays open on its own keep-alive PINGs, and takes the transfer over once path 0 goes
+/// silent
+#[test]
+fn idle_backup_kept_alive_takes_over() {
+	let _guard = subscribe();
+	let (mut pair, config) = pair(Some(2), Some(2));
+	pair.latency = Duration::from_millis(20);
+	let mut config = config;
+	let idle = Duration::from_secs(5);
+	config.transport.idle_timeout = Some(idle);
+	let (client_ch, server_ch) = pair.connect_with(config);
+	pair.add_path(SECOND);
+	let id = open_second(&mut pair, client_ch, server_ch, Status::Backup);
+	let pings = pair.client_conn_mut(client_ch).path_stats(id).unwrap().sent_packets;
+	let start = pair.time;
+	while pair.time < start.saturating_add(3 * idle) {
+		pair.drive_bounded();
+		pair.time = pair.time.saturating_add(Duration::from_millis(100));
+	}
+	assert_eq!(pair.client_conn_mut(client_ch).path_state(id), Some(State::Live));
+	assert_eq!(pair.server_conn_mut(server_ch).path_state(id), Some(State::Live));
+	// Under a third of the idle timeout apart, so a lost PING is repeated before the path idles
+	let sent = pair.client_conn_mut(client_ch).path_stats(id).unwrap().sent_packets - pings;
+	assert!(sent >= 9, "{sent} PINGs in {:?}", 3 * idle);
+
+	let cut = pair.time;
+	let (_, gap) = transfer(&mut pair, client_ch, server_ch, 200_000, Some(cut));
+	let client = pair.client_conn_mut(client_ch);
+	assert!(!client.is_closed());
+	let pto = client.path_stats(id).unwrap().rtt * 3;
+	assert!(gap < 8 * pto, "{gap:?} without data, {pto:?} PTO");
+}
+
 /// An abandoned path is freed a few probe timeouts later, with its connection IDs, and frees a
 /// path ID for the next path
 #[test]
