@@ -37,7 +37,8 @@ final class ConnectOptions {
   /// rides AUTH. Replace them before they expire through [Moq.tokens].
   final List<String>? tokens;
 
-  /// How long one connect may take, dial and handshake together; zero is refused.
+  /// How long one connect may take, dial and handshake together. Null uses 30s,
+  /// and zero is refused.
   final Duration? timeout;
 
   /// Wait forever for a connect instead. Refused with [timeout] set.
@@ -119,8 +120,8 @@ final class QuicConfig {
   /// tracks may want this raised.
   final int? maxStreams;
 
-  /// How long an idle QUIC connection survives before it is dropped; zero is
-  /// refused.
+  /// How long an idle QUIC connection survives before it is dropped. Null uses
+  /// 10s, and zero is refused.
   final Duration? idleTimeout;
 
   /// Never drop an idle connection locally; the peer's idle timeout still

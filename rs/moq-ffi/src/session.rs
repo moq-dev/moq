@@ -185,7 +185,7 @@ impl TryFrom<MoqQuicConfig> for moq_tokio::quic::Config {
 		let mut quic = Self::default();
 		quic.max_streams = config.max_streams;
 		// moq-tokio refuses a zero idle timeout or PING interval itself.
-		quic.idle_timeout = bound(config.idle_timeout, config.idle_timeout_unlimited, "quic idle_timeout")?;
+		quic.idle_timeout = bound(config.idle_timeout, config.idle_timeout_unlimited, "quic.idle_timeout")?;
 		quic.ping_interval = config.ping_interval.map(Into::into);
 		quic.gso = config.gso;
 		quic.mtu_discovery = config.mtu_discovery;
@@ -264,7 +264,7 @@ impl MoqBackoff {
 		if let Some(multiplier) = self.multiplier {
 			backoff.multiplier = multiplier;
 		}
-		backoff.max = bound(self.max, self.max_unlimited, "backoff max")?;
+		backoff.max = bound(self.max, self.max_unlimited, "backoff.max")?;
 		backoff.timeout = self.timeout.map(Into::into);
 		Ok(())
 	}
