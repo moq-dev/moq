@@ -1597,6 +1597,16 @@ impl Subscriber {
 		}
 	}
 
+	/// The first group the copy serving the reader holds in a range; see
+	/// [`track::Subscriber::first_held`].
+	pub(super) fn first_held(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> Option<u64> {
+		let mut reader = self.reader();
+		match reader.poll_serving(waiter) {
+			Poll::Ready(Some(sub)) => sub.first_held(start, end, waiter),
+			_ => None,
+		}
+	}
+
 	/// The reader's ranges keyed in `keys` resolved; see [`track::Subscriber::resolved_keys`].
 	pub(super) fn resolved_keys(&self, keys: impl IntoIterator<Item = u64>) -> Vec<Option<Resolved>> {
 		let mut reader = self.reader();

@@ -14857,6 +14857,20 @@ impl Subscriber {
 		}
 	}
 
+	/// The first group from `start`, below `end` when bounded, that the copy this subscriber
+	/// reads holds and hands out.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn first_held(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> Option<u64> {
+		match &mut self.inner {
+			Inner::Plain(cursor) => {
+				let state = cursor.state.read();
+				let mut held = state.lookup.range(start..end.unwrap_or(u64::MAX));
+				held.find(|(_, slot)| slot.is_read()).map(|(key, _)| *key)
+			}
+			Inner::Resume(resume, _) => resume.first_held(start, end, waiter),
+		}
+	}
+
 	/// Whether the copy this subscriber reads places a range only where its publisher would,
 	/// from that publisher's answer for it or groups proving it, so [`Self::resolved_keys`]
 	/// needs no other range answered first. `false` while a front's reader has no copy serving.

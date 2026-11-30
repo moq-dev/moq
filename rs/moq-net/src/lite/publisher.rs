@@ -6434,6 +6434,7 @@ impl TrackRun {
 		let asked: Vec<Unstarted> = ids.iter().map(|id| ranges.asked(*id).expect("waiting")).collect();
 		let largest = self.settled_largest(finished, waiter);
 		let per_range = self.per_range(waiter);
+		let own = self.track.reads_source(waiter);
 		let resolved = self.track.resolved_keys(ids.iter().copied());
 		let mut answers = Vec::new();
 		let mut lowest = from;
@@ -6449,19 +6450,25 @@ impl TrackRun {
 					// start, so its groups from there are owed, and delivery now starts there too.
 					// So does a range naming a group on a copy that places it as its upstream
 					// answered. One reaching back there starts where the copy's feed does, once the
-					// copy knows. So does any range on the track's own publisher, whose groups are the
-					// source's answer: a relay's fill reaching back past the live join is owed the
-					// history it still keeps. Any other range starts no earlier than delivery.
-					let start = match asked.joins {
-						Some(budget) => self.track.join_start(resolved.start, budget),
-						None if self.track.reads_source(waiter) => resolved.start,
-						None if per_range && resolved.floored => resolved.start,
-						None if per_range => match self.track.poll_start(waiter) {
+					// copy knows. Any other range starts no earlier than delivery, except on the
+					// track's own publisher, whose groups are the source's answer: there it starts
+					// at the first group it holds in the range, so a relay's fill reaching back past
+					// the live join is served the history the source still keeps. A range holding
+					// no group's start is still answered as delivery places it.
+					let held = match own && asked.joins.is_none() {
+						true => self.track.first_held(resolved.start, resolved.end, waiter),
+						false => None,
+					};
+					let start = match (asked.joins, held) {
+						(Some(budget), _) => self.track.join_start(resolved.start, budget),
+						(None, Some(key)) => key.min(resolved.start.max(from)),
+						(None, None) if per_range && resolved.floored => resolved.start,
+						(None, None) if per_range => match self.track.poll_start(waiter) {
 							Poll::Ready(source) => resolved.start.max(source.unwrap_or(from)),
 							Poll::Pending if finished => resolved.start.max(from),
 							Poll::Pending => continue,
 						},
-						None => resolved.start.max(from),
+						(None, None) => resolved.start.max(from),
 					};
 					let started = resolved.end.is_none_or(|end| end > start);
 					if started {
@@ -11112,10 +11119,11 @@ mod serve_group_test {
 		assert!(served.contains(&4000), "served {served:?}");
 	}
 
-	/// On the track's own publisher, a range an update adds below where delivery started
-	/// starts at the oldest group it names, and serves them: a relay's fill reaching back past
-	/// its live join asks for history only the source may still hold, so answering it with no
-	/// start would have the relay give up groups the publisher has.
+	/// On the track's own publisher, a range an update adds below where delivery started starts
+	/// at the first group it holds there, and serves them: a relay's fill reaching back past its
+	/// live join asks for history only the source may still hold, so answering it with no start
+	/// would have the relay give up groups the publisher has. One holding no group's start still
+	/// has none to deliver.
 	#[kio::test]
 	async fn lite07_an_added_range_below_delivery_starts_where_the_source_holds_it() {
 		let mut track = track::Producer::new(
@@ -11141,19 +11149,28 @@ mod serve_group_test {
 			assert!(run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready());
 		}
 
+		// A range inside group 1000's span holds no group's start, so it has none to deliver.
+		let inside = lite::Range {
+			start: Some(lite::Anchor::Absolute(track::Position::group(1100))),
+			end: Some(lite::Anchor::Absolute(track::Position::group(1200))),
+			..lite::Range::OPEN
+		};
+		run.update(lite07_add(&run, &[(0, live)], 1, &[inside]));
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+
 		// The groups below the live join, as a relay's fill asks for them.
 		let fill = lite::Range {
 			start: Some(lite::Anchor::Absolute(track::Position::group(0))),
 			end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
 			..lite::Range::OPEN
 		};
-		run.update(lite07_add(&run, &[(0, live)], 1, &[fill]));
+		run.update(lite07_add(&run, &[(0, live), (1, inside)], 2, &[fill]));
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		let started: Vec<_> = starts(&responses(&mut writer, &log).await)
 			.into_iter()
-			.filter(|(id, _)| *id == 1)
+			.filter(|(id, _)| *id != 0)
 			.collect();
-		assert_eq!(started, [(1, Some(0))]);
+		assert_eq!(started, [(1, None), (2, Some(0))]);
 		assert_eq!(group_headers(&session, Version::Lite07), [0, 1000, 2000, 3000]);
 	}
 
