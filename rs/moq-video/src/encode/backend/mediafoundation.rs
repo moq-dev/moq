@@ -99,10 +99,11 @@ pub(crate) struct MediaFoundation {
 	phase: Phase,
 	sample_index: i64,
 	/// Frames handed to the MFT that haven't come back out, oldest first: the
-	/// sample time we gave the codec paired with the frame's real timestamp. This
-	/// MFT buffers (output for frame N typically arrives while N+1 goes in), so its
-	/// output has to be matched against this rather than stamped with whatever is
-	/// being fed at the time.
+	/// sample time we gave the codec paired with the frame's real timestamp. An
+	/// MFT can hold a frame until the next one goes in (see
+	/// [`wait_for_output`](Self::wait_for_output)), so its output has to be
+	/// matched against this rather than stamped with whatever is being fed at the
+	/// time.
 	pending: VecDeque<(i64, Timestamp)>,
 	/// The last timestamp paired with an output, reused if the MFT ever hands back
 	/// more access units than we fed it frames. Repeating a time is far kinder to a
@@ -553,7 +554,31 @@ impl MediaFoundation {
 		Ok(())
 	}
 
-	/// Drain events already queued without blocking (called after feeding input).
+	/// Block on events until the MFT hands out the output of the frame fed at
+	/// `sample_time`, or asks for the next frame first.
+	///
+	/// A hardware MFT encodes asynchronously, so right after `ProcessInput` the
+	/// output is almost never queued yet. Collecting only what was queued handed
+	/// each access unit out when the next frame went in, a frame interval late
+	/// (50 ms at 20 fps on an NVIDIA RTX 500). The wait wakes on the MFT's own
+	/// event, so the output leaves as soon as the MFT has it.
+	///
+	/// An MFT that holds this frame until the next one arrives, or drops it,
+	/// asks for input instead, and that ends the wait: an async MFT that cannot
+	/// make progress without more input has to request it. So the wait needs no
+	/// timer and lasts no longer at a low framerate. A held frame comes out in
+	/// the call that feeds the frame it was waiting for.
+	fn wait_for_output(&mut self, sample_time: i64) -> Result<(), Error> {
+		while !self.stream()?.needs_input && self.pending.iter().any(|(fed, _)| *fed == sample_time) {
+			let event =
+				unsafe { self.events.GetEvent(MF_EVENT_FLAG_NONE) }.map_err(|e| mf_err("GetEvent (output)", e))?;
+			self.handle_event(&event)?;
+		}
+		// Also take what is already queued behind it, such as an input request.
+		self.drain_ready()
+	}
+
+	/// Drain events already queued without blocking.
 	fn drain_ready(&mut self) -> Result<(), Error> {
 		loop {
 			match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
@@ -781,7 +806,7 @@ impl Backend for MediaFoundation {
 		self.pending.push_back((sample_time, frame.timestamp));
 		self.sample_index += 1;
 
-		self.drain_ready()
+		self.wait_for_output(sample_time)
 	}
 
 	fn receive(&mut self) -> Result<Option<Encoded>, Error> {
@@ -1071,6 +1096,44 @@ mod tests {
 		let _com = ComGuard::new().ok()?;
 		let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype).ok()?;
 		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?))
+	}
+
+	/// Reports how many encode calls hand out their own frame's access unit,
+	/// which is every one on an MFT that does not hold frames, and checks that
+	/// no call after the first waits for its output anywhere near a frame
+	/// interval, 500 ms at 2 fps. The first call configures the MFT, so it is
+	/// left out. Skips without a hardware MFT.
+	#[test]
+	fn output_leaves_with_its_frame() {
+		for fps in [2, 20, 60] {
+			let mut config = Config::new(640, 360, crate::FrameRate::new(fps, 1).unwrap());
+			config.backend = crate::encode::Backend::Named(NAME.into());
+			let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
+				eprintln!("skipping: no hardware H.264 MFT");
+				return;
+			};
+			let size = crate::Size::new(640, 360);
+			let (mut own, mut slowest) = (0, std::time::Duration::ZERO);
+			const FRAMES: u32 = 30;
+			for index in 0..FRAMES {
+				let shade = (index * 8) as u8;
+				let surface = crate::Surface::rgba(&vec![shade; 640 * 360 * 4], size).unwrap();
+				let timestamp = Timestamp::from_micros(u64::from(index) * 1_000_000 / u64::from(fps)).unwrap();
+				let start = kio::clock::Instant::now();
+				encoder.encode(&Frame::new(timestamp, surface)).unwrap();
+				if index > 0 {
+					slowest = slowest.max(start.elapsed());
+				}
+				while let Some(unit) = encoder.receive().unwrap() {
+					own += u32::from(unit.timestamp == timestamp);
+				}
+			}
+			eprintln!("{fps} fps: {own} of {FRAMES} frames out in their own call, slowest call {slowest:?}");
+			assert!(
+				slowest < std::time::Duration::from_millis(100),
+				"{fps} fps: an encode call blocked for {slowest:?}"
+			);
+		}
 	}
 
 	/// A calm scene spends well under a generous cap, held there by the
