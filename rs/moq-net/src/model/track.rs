@@ -38001,7 +38001,7 @@ mod test {
 		// Both land before the reader polls again; 5 ends at 6, 94 ms behind the edge.
 		let mut ended = producer.create_empty(group::Info { start: 5 }).unwrap();
 		ended
-			.write_frame(Timestamp::from_millis(5).unwrap(), &b"x"[..])
+			.write_frame(Frame::new(Timestamp::from_millis(5).unwrap(), &b"x"[..]))
 			.unwrap();
 		ended.finish_at(6).unwrap();
 		write_group(&producer, 90);
