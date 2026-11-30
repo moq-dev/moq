@@ -214,7 +214,7 @@ Decided 2026-11-29 (maintainer), on the harness fix [moq-dev/moq#9953](https://g
 
 - ✅ the `0.22.0` cut waits for #9953, the [relay-fill-below-start](/quest/m0/interop-green/relay-fill-below-start.md) child, and a green scheduled Interop run (rejected: cut with `Relay fills` red).
 - ✅ #9953 lands now as partial progress (Stream credit and Released wire compat); this epic stays open until the child lands.
-- ✅ keep #9953's follow-ups, `relay-fill-below-start` [M] and [fold-stale-property](/quest/m0/test-flakes-5/fold-stale-property.md) [S].
+- ✅ keep #9953's follow-ups, `relay-fill-below-start` [M] and [fold-stale-property](https://github.com/moq-dev/moq/pull/10023) [S].
 - ✅ one planned break covers all 16 lite-05/06 `fetch` and `js-publish` cells, so `just test wire-compat --remeasure` at the `0.22.0` cut keeps it instead of aborting on the two cells that pass today (rejected: keep breaks over only the 14 failing cells and let the remeasurement fail loudly).
 
 Decided 2026-11-12 (maintainer), since green scheduled Interop is this epic's goal and stale pins caused four of the last six red runs:

@@ -8071,14 +8071,26 @@ test("a fold writes off only keys stale by their own successor", async () => {
 				});
 				hooks.poolTrack(producer, new Pool({ expiry: Duration.millis(expiry) }));
 				hooks.receiveTrack(producer);
+				const reader = producer.subscribe(latest(Duration.millis(50)));
+				const foldBelow = Delivered.prototype.foldBelow;
+				// A read can also retire a buffered group at the publisher's max age. Check the
+				// gaps the fold closes at the fold itself, before another read changes the verdict.
+				const fold = spyOn(Delivered.prototype, "foldBelow").mockImplementation(function (
+					this: Delivered,
+					floor,
+					judged,
+				) {
+					for (const gap of this.gaps(0n, floor)) {
+						for (let key = gap.start; key < gap.end; key++) {
+							expect({ key, stale: hooks.staleAt(reader, key).expired() }).toEqual({ key, stale: true });
+						}
+					}
+					foldBelow.call(this, floor, judged);
+				});
 				try {
-					const reader = producer.subscribe(latest(Duration.millis(50)));
-					const handed = new Set<bigint>();
 					const landed = new Set<bigint>();
 					const open: GroupProducer[] = [];
 					for (const step of ops) {
-						const before: boolean[] = [];
-						for (let key = 0n; key < KEYS; key++) before.push(hooks.handedOut(reader, key));
 						if (step.kind === "land" && !landed.has(step.key)) {
 							landed.add(step.key);
 							const group = hooks.createEmpty(producer, step.key);
@@ -8101,19 +8113,36 @@ test("a fold writes off only keys stale by their own successor", async () => {
 						} else if (step.kind === "budget") {
 							reader.update(latest(Duration.millis(step.max)));
 						}
-						for (const key of drainArrivals(reader)) handed.add(key);
-						for (let key = 0n; key < KEYS; key++) {
-							if (before[Number(key)] || handed.has(key) || !hooks.handedOut(reader, key)) continue;
-							expect({ key, stale: hooks.staleAt(reader, key).expired() }).toEqual({ key, stale: true });
-						}
+						drainArrivals(reader);
 					}
-					reader.close();
 				} finally {
+					fold.mockRestore();
+					reader.close();
 					producer.close();
 					installed.close();
 				}
 			},
 		),
-		{ numRuns: 200 },
+		{
+			numRuns: 200,
+			// Seed -1986062983, reduced to the steps that retire key 1 while draining arrivals.
+			examples: [
+				[
+					50,
+					150,
+					[
+						{ kind: "land", key: 0n, form: "stamped" },
+						{ kind: "advance", ms: 1 },
+						{ kind: "budget", max: 20 },
+						{ kind: "land", key: 16n, form: "stamped" },
+						{ kind: "advance", ms: 20 },
+						{ kind: "land", key: 1n, form: "stamped" },
+						{ kind: "land", key: 66n, form: "stamped" },
+						{ kind: "land", key: 2n, form: "open" },
+						{ kind: "budget", max: 250 },
+					],
+				],
+			],
+		},
 	);
 });
