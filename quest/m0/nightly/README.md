@@ -437,7 +437,7 @@ Fixed on `main` since:
 
 Owned elsewhere:
 - the lite-07 race `Relay fills` reaches once lite-05 is gone, by [relay-fill-below-start](/quest/m0/interop-green/relay-fill-below-start.md) ([moq-dev/moq#10020](https://github.com/moq-dev/moq/pull/10020))
-- quinn `handshakeloss`, by [the later-PTO stall](/quest/m0/nightly/quinn-handshakeloss-stall.md) ([moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017))
+- quinn `handshakeloss`, by the later-PTO stall ([moq-dev/moq#10017](https://github.com/moq-dev/moq/pull/10017))
 - Smoke's upstream Docker interop, by [moq-dev/moq#9954](https://github.com/moq-dev/moq/pull/9954)
 - the paired bench regressions, every one triaged on 11-29 above
 - Windows' CRLF crate names, by [moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545), a draft since 11-24 because its fix never ran on a Windows runner. Decided (maintainer): `/quest-iterate` it next, dispatching `platform.yml` on its branch to prove the shim (rejected: leave it waiting).
