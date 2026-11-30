@@ -577,7 +577,10 @@ async fn a_routing_neighbour_keeps_a_whole_permit() {
 	// A grant that names everything confines nothing, as a relay's token for a peer does.
 	routed.limit(&limited("")).unwrap();
 	let narrowed = routed.limit(&limited("live"));
-	assert!(matches!(narrowed, Err(Error::Unauthorized)), "{narrowed:?}");
+	assert!(
+		matches!(narrowed, Err(Error::Stream(crate::StreamError::Unauthorized))),
+		"{narrowed:?}"
+	);
 }
 
 /// A session that closes leaves what it served in the origin, shown but unavailable,

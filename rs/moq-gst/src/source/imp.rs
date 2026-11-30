@@ -157,7 +157,7 @@ impl SessionController {
 		let join = RUNTIME.spawn(STREAMING.scope(element.clone(), async move {
 			let result = task.await;
 			// A session that ends on its own releases the transport now rather than at stop.
-			task_connection.abort(moq_net::Error::Cancel);
+			task_connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			// Stopping cuts the session short, which is not a failure.
 			if let Err(err) = result
 				&& !*shutdown_rx.borrow()
@@ -214,7 +214,7 @@ impl SessionController {
 			if !own && let Err(err) = join.await {
 				gst::warning!(CAT, "session task ended with error: {err:?}");
 			}
-			connection.abort(moq_net::Error::Cancel);
+			connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			let _ = connection.closed().await;
 			client.close().await;
 		});
@@ -2597,8 +2597,8 @@ mod session_tests {
 		for err in [
 			moq_net::Error::ProtocolViolation,
 			moq_net::Error::WrongSize,
-			moq_net::Error::NotFound,
-			moq_net::Error::Unauthorized,
+			moq_net::Error::Stream(moq_net::StreamError::NotFound),
+			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::NotFound),
 			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::Stream(moq_net::StreamError::MalformedTrack),
@@ -2608,7 +2608,7 @@ mod session_tests {
 		}
 		for err in [
 			moq_net::Error::Closed,
-			moq_net::Error::Cancel,
+			moq_net::Error::Stream(moq_net::StreamError::Cancel),
 			moq_net::Error::Unroutable,
 			moq_net::Error::Stream(moq_net::StreamError::Session(moq_net::SessionError::Cancel)),
 			moq_net::Error::Session(moq_net::SessionError::ProtocolViolation),
@@ -3747,7 +3747,7 @@ mod session_tests {
 		super::RUNTIME.block_on(buffers.recv()).unwrap();
 
 		// An abort drops what its readers have yet to take, so it waits for the frame above.
-		producer.abort(moq_net::Error::Cancel);
+		producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 
 		// The identity serves the track again, with the frame the pad already played.
@@ -4511,7 +4511,7 @@ mod session_tests {
 		});
 		let mut new = Publisher::new(&origin, Default::default(), video_rendition());
 		recorder.written(&mut new, 2);
-		pending.reject(moq_net::Error::Unauthorized);
+		pending.reject(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		recorder.written(&mut new, 3);
 		stop(session);
 		recorder.assert_one_pad_held();
@@ -4788,7 +4788,11 @@ mod session_tests {
 			)
 		});
 		// The pad plays out the failure while the identity is still announced.
-		first.video.take().unwrap().abort(moq_net::Error::Cancel);
+		first
+			.video
+			.take()
+			.unwrap()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		super::RUNTIME.block_on(pads.settled(&(TrackKind::Video, "video".to_string())));
 		first.route.as_ref().unwrap().withdraw();
 		await_event(&mut follow, |event| {
@@ -5693,7 +5697,9 @@ mod session_tests {
 		assert!(
 			matches!(
 				err.downcast_ref::<moq_mux::Error>(),
-				Some(moq_mux::Error::Moq(moq_net::Error::NotFound))
+				Some(moq_mux::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::NotFound
+				)))
 			),
 			"{err:?}"
 		);

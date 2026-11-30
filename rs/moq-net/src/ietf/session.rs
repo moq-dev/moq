@@ -453,7 +453,7 @@ impl Running {
 				let res = ready!(self.race.poll(waiter));
 				close(&mut self.race.session, &res);
 				self.auth.close(match &res {
-					Ok(()) => Error::Cancel,
+					Ok(()) => Error::Stream(StreamError::Cancel),
 					Err(err) => err.clone(),
 				});
 				self.ended = Some(res.clone());
@@ -489,7 +489,7 @@ impl Running {
 		} = *self;
 		drop(race);
 		auth.close(match res {
-			Ok(()) => Error::Cancel,
+			Ok(()) => Error::Stream(StreamError::Cancel),
 			Err(err) => err.clone(),
 		});
 		drop(auth_close);
@@ -594,7 +594,11 @@ fn close(session: &mut Transport, res: &Result<(), Error>) {
 		}
 		Ok(()) => {
 			tracing::info!("session closed");
-			session.abort(&Error::Cancel, super::error::to_session_code(&SessionError::Cancel), "");
+			session.abort(
+				&Error::Stream(StreamError::Cancel),
+				super::error::to_session_code(&SessionError::Cancel),
+				"",
+			);
 		}
 	}
 }
@@ -1288,7 +1292,7 @@ impl kio::Task for UniServe {
 fn died_before_header(err: &Error) -> bool {
 	matches!(
 		err,
-		Error::Cancel
+		Error::Stream(StreamError::Cancel)
 			| Error::Stream(_)
 			| Error::Remote(_)
 			| Error::Transport(_)
@@ -1741,7 +1745,7 @@ struct AuthClose(crate::auth::Link);
 
 impl Drop for AuthClose {
 	fn drop(&mut self) {
-		self.0.close(Error::Cancel);
+		self.0.close(Error::Stream(StreamError::Cancel));
 	}
 }
 
@@ -1778,7 +1782,7 @@ impl EnforceGrant {
 			return std::task::Poll::Ready(Ok(()));
 		};
 		tracing::error!(broadcast = %crate::path::Rooted(origin.root(), &path), "publishing outside our grant; closing the session");
-		let err = Error::Unauthorized;
+		let err = Error::Stream(StreamError::Unauthorized);
 		self.session.close(
 			super::error::to_session_code(&SessionError::from(&err)),
 			&crate::auth::unauthorized_reason(&path),

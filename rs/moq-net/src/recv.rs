@@ -194,7 +194,7 @@ impl DerefMut for Group {
 impl Drop for Group {
 	fn drop(&mut self) {
 		if self.armed {
-			let _ = self.handle.abort(Error::Cancel);
+			let _ = self.handle.abort(Error::Stream(crate::StreamError::Cancel));
 		}
 	}
 }
@@ -221,7 +221,7 @@ mod tests {
 		drop(receiving);
 		assert!(matches!(
 			consumer.poll_read_frame(&kio::Waiter::noop()),
-			std::task::Poll::Ready(Err(Error::Cancel))
+			std::task::Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
 		));
 	}
 	#[test]

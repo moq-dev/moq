@@ -200,7 +200,7 @@ impl Completion {
 			Self::Detached => Some(Ok(())),
 			Self::Running => None,
 			Self::Done(result) => Some(result),
-			Self::Dropped => Some(Err(moq_net::Error::Cancel.into())),
+			Self::Dropped => Some(Err(moq_net::Error::Stream(moq_net::StreamError::Cancel).into())),
 		}
 	}
 }
@@ -695,7 +695,7 @@ mod tests {
 		));
 		assert!(matches!(
 			driver
-				.watch(async { Err::<(), _>(moq_net::Error::Cancel.into()) })
+				.watch(async { Err::<(), _>(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()) })
 				.await,
 			Err(Error::Panic)
 		));
@@ -712,8 +712,13 @@ mod tests {
 		let checked = background.check();
 		let finished = background.finished().await;
 		assert!(
-			matches!(checked, Err(Error::Moq(moq_net::Error::Cancel)))
-				&& matches!(finished, Err(Error::Moq(moq_net::Error::Cancel))),
+			matches!(
+				checked,
+				Err(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
+			) && matches!(
+				finished,
+				Err(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
+			),
 			"{checked:?} {finished:?}"
 		);
 	}
@@ -752,7 +757,7 @@ mod tests {
 		let result = driver
 			.watch(async {
 				let _ = closed.await;
-				Err::<(), _>(moq_net::Error::Cancel.into())
+				Err::<(), _>(moq_net::Error::Stream(moq_net::StreamError::Cancel).into())
 			})
 			.await;
 		let _ = observed.send(());

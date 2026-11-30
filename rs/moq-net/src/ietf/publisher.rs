@@ -133,7 +133,7 @@ fn track_properties(
 fn rendezvous_error(error: &Error, requested: bool, resolved: bool) -> Option<Error> {
 	let missing = match error {
 		Error::Unroutable | Error::Stream(crate::StreamError::Unroutable) => true,
-		Error::NotFound | Error::Stream(crate::StreamError::NotFound) => !resolved,
+		Error::Stream(StreamError::NotFound) => !resolved,
 		_ => false,
 	};
 	(requested && missing).then_some(Error::Timeout)
@@ -345,7 +345,7 @@ impl PrepareFetch {
 					.is_some_and(|end| !track.cached_groups(range.start.group..end).is_empty());
 				return Err(match held {
 					true => (Error::InvalidRange, "start past Largest Object".into()),
-					false => with_reason(Error::NotFound),
+					false => with_reason(Error::Stream(StreamError::NotFound)),
 				});
 			}
 		}
@@ -905,9 +905,7 @@ impl Served {
 		match self {
 			Self::Track(Ok(())) => (ietf::PublishDoneStatus::TrackEnded, "track ended"),
 			Self::Track(Err(
-				Error::Unauthorized
-				| Error::Session(crate::SessionError::Unauthorized)
-				| Error::Stream(crate::StreamError::Unauthorized),
+				Error::Session(crate::SessionError::Unauthorized) | Error::Stream(StreamError::Unauthorized),
 			)) => (ietf::PublishDoneStatus::Unauthorized, "not granted"),
 			// Draft-23 registers EXPIRED_AUTH_TOKEN for this. Before it PUBLISH_DONE registers
 			// no token expiry, and its EXPIRED means the subscription's own lifetime ran out,
@@ -1391,7 +1389,7 @@ impl SubscribeRequest {
 			_ => None,
 		};
 		if token.is_none() && !gate.allows() {
-			return self.refuse(&Error::Unauthorized, "not granted", None);
+			return self.refuse(&Error::Stream(StreamError::Unauthorized), "not granted", None);
 		}
 		// Legal requests we can't honor are refused one at a time, never by closing the
 		// session. Serving a Range Filter unfiltered would deliver objects the subscriber
@@ -1462,7 +1460,7 @@ impl SubscribeRequest {
 		}
 		if self.gate.poll_denied(waiter).is_ready() {
 			tracing::info!(broadcast = %self.broadcast(), track = %self.msg.track_name, "subscription no longer authorized");
-			return Poll::Ready(Error::Unauthorized.into());
+			return Poll::Ready(Error::Stream(StreamError::Unauthorized).into());
 		}
 		Poll::Pending
 	}
@@ -1908,7 +1906,7 @@ impl Serving {
 								&mut request.goaways,
 								waiter,
 							));
-							Err(Error::Cancel)
+							Err(Error::Stream(StreamError::Cancel))
 						}
 					};
 					// A failure only costs the subscriber the early boundary.
@@ -2805,7 +2803,7 @@ impl RunFill {
 		}
 		// Or until the group expires: stale bytes must not hold the connection.
 		let closed = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if write.poll_stale(waiter) => Poll::Ready(Err(Error::Old)),
+			Poll::Pending if write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		match closed {
@@ -4695,7 +4693,7 @@ impl Joining {
 			)
 			.is_ready()
 			{
-				break 'joined Err(Error::Cancel);
+				break 'joined Err(Error::Stream(StreamError::Cancel));
 			}
 			let pending = &mut self.pending;
 			let joins = publisher.joins.poll(waiter, |joins| match joins.get(&subscribe_id) {
@@ -4728,7 +4726,7 @@ impl Joining {
 			Ok(None) => (
 				match publisher.version {
 					Version::Draft18 => Error::InvalidJoiningRequestId,
-					_ => Error::NotFound,
+					_ => Error::Stream(StreamError::NotFound),
 				},
 				"no such subscription",
 			),
@@ -5087,7 +5085,7 @@ impl FetchOpen {
 				end,
 			} => {
 				let FetchGate::Standalone(gate) = admission else {
-					return Err(Error::Unauthorized);
+					return Err(Error::Stream(StreamError::Unauthorized));
 				};
 				let admit = Admit::new(&self.publisher, &gate, msg.authorization_token, self.fin_cancels());
 				FetchState::Admit {
@@ -5109,7 +5107,7 @@ impl FetchOpen {
 				subscriber_request_id, ..
 			} => {
 				let FetchGate::Joining { id, auth } = admission else {
-					return Err(Error::Unauthorized);
+					return Err(Error::Stream(StreamError::Unauthorized));
 				};
 				debug_assert_eq!(id, subscriber_request_id);
 				FetchState::Join {
@@ -5129,7 +5127,7 @@ impl FetchOpen {
 	/// resolved like a SUBSCRIBE, since the peer must have seen the announcement to name it.
 	fn admitted(&mut self, gate: crate::auth::Gate, request: FetchRequest) -> Result<(), Error> {
 		if !gate.allows() {
-			return self.reject(&Error::Unauthorized, "not granted");
+			return self.reject(&Error::Stream(StreamError::Unauthorized), "not granted");
 		}
 		let FetchRequest {
 			start,
@@ -5201,7 +5199,7 @@ impl FetchOpen {
 				&& group.end_object().is_some_and(|status| status.id == stop)
 				&& stop.checked_add(1) == Some(range.end.object);
 			if stop != range.end.object && !ends_at_status {
-				return self.reject(&Error::NotFound, "joining prefix unavailable");
+				return self.reject(&Error::Stream(StreamError::NotFound), "joining prefix unavailable");
 			}
 			range.end
 		} else if draft20 {
@@ -5445,7 +5443,7 @@ impl FetchOpen {
 						if admitted.gate.poll_denied(waiter).is_ready()
 							|| admitted.unsubscribed(&self.publisher, waiter)
 						{
-							let err = Error::Unauthorized;
+							let err = Error::Stream(StreamError::Unauthorized);
 							let reason = err.to_string();
 							break 'prepared Err((err, reason));
 						}
@@ -5473,7 +5471,7 @@ impl FetchOpen {
 						if admitted.gate.poll_denied(waiter).is_ready()
 							|| admitted.unsubscribed(&self.publisher, waiter)
 						{
-							break 'ok Err(Error::Unauthorized);
+							break 'ok Err(Error::Stream(StreamError::Unauthorized));
 						}
 						if let Some(ok) = ok.take()
 							&& let Err(err) = stream
@@ -5523,7 +5521,7 @@ impl FetchOpen {
 							break 'respond Err(refusal.error);
 						}
 						if admitted.gate.poll_denied(waiter).is_ready() {
-							break 'respond Err(Error::Unauthorized);
+							break 'respond Err(Error::Stream(StreamError::Unauthorized));
 						}
 						ready!(respond.poll(waiter))
 					};
@@ -5601,7 +5599,7 @@ impl FetchRespond {
 		})?;
 		// Parked on flow control, a group gone stale resets its stream rather than pin it.
 		let header = wait!(Header => match writer.poll_flush(waiter) {
-			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Old)),
+			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			flushed => flushed,
 		});
 		if let Err(err) = header {
@@ -5617,7 +5615,7 @@ impl FetchRespond {
 		// until the group expires, which resets it.
 		writer.finish()?;
 		let settled = wait!(Settle => match writer.poll_close(waiter) {
-			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Old)),
+			Poll::Pending if self.write.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 			closed => closed,
 		});
 		if let Err(err) = &settled {
@@ -5784,7 +5782,7 @@ impl TrackStatusOpen {
 						}
 					}
 					if !self.gate.allows() {
-						self.reject(&Error::Unauthorized)?;
+						self.reject(&Error::Stream(StreamError::Unauthorized))?;
 						continue;
 					}
 					let resolve = Resolve::new(self.publisher.session.clone(), self.namespace.clone(), fin_cancels);
@@ -5830,7 +5828,7 @@ impl TrackStatusOpen {
 						return Poll::Ready(Ok(TrackStatusEnd::Done));
 					}
 					if self.gate.poll_denied(waiter).is_ready() {
-						self.reject(&Error::Unauthorized)?;
+						self.reject(&Error::Stream(StreamError::Unauthorized))?;
 						continue;
 					}
 					let info = ready!(query.poll_ok(waiter));
@@ -5872,7 +5870,7 @@ impl TrackStatusOpen {
 				} => {
 					let res = 'respond: {
 						if self.gate.poll_denied(waiter).is_ready() {
-							break 'respond Err(Error::Unauthorized);
+							break 'respond Err(Error::Stream(StreamError::Unauthorized));
 						}
 						if let Some(properties) = properties.take() {
 							let ok = ietf::TrackStatusOk {
@@ -7694,7 +7692,7 @@ impl FetchGroupWrite {
 		};
 		let cap = self.slice.until.filter(|until| end_id.is_none_or(|end| *until <= end));
 		match cap.is_some_and(|until| self.index < until) {
-			true => Err(Error::NotFound),
+			true => Err(Error::Stream(StreamError::NotFound)),
 			false => Ok(()),
 		}
 	}
@@ -7747,7 +7745,7 @@ impl FetchGroupWrite {
 				// Parked on flow control with only the tail left, a group gone stale resets its
 				// stream rather than pin its credit and rank.
 				match self.poll_tail(waiter, stream) {
-					Poll::Pending if self.poll_stale(waiter) => Poll::Ready(Err(Error::Old)),
+					Poll::Pending if self.poll_stale(waiter) => Poll::Ready(Err(Error::Stream(StreamError::Old))),
 					tail => tail,
 				}
 			}
@@ -7809,7 +7807,7 @@ impl FetchGroupWrite {
 				}
 				FetchGroupState::Read => {
 					if stream.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					let step = match self.group.poll_read_objects(waiter, &mut self.buf) {
 						Poll::Pending => match ready!(self.group.poll_next_frame(waiter))? {
@@ -7899,7 +7897,7 @@ impl FetchGroupWrite {
 				}
 				FetchGroupState::Skip(frame) => {
 					if stream.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					if ready!(frame.poll_read_chunk(waiter))?.is_none() {
 						self.index += 1;
@@ -7919,7 +7917,7 @@ impl FetchGroupWrite {
 						*chunk = None;
 					}
 					if stream.poll_closed(waiter).is_ready() {
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					match ready!(frame.poll_read_chunk(waiter))? {
 						Some(bytes) => *chunk = Some(bytes),
@@ -8099,7 +8097,7 @@ impl Queued {
 /// edge already pays: each of its pending reads judges the budget too.
 fn poll_given_up(group: &mut group::Consumer, waiter: &kio::Waiter) -> Option<Error> {
 	if group.poll_expired(waiter) {
-		return Some(Error::Old);
+		return Some(Error::Stream(StreamError::Old));
 	}
 	match group.poll_finished(waiter) {
 		Poll::Ready(Err(err)) => Some(err),
@@ -8403,7 +8401,7 @@ impl GroupServe {
 	fn poll_open(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		if self.poll_excluded(waiter) {
 			self.state = GroupState::Done;
-			return Poll::Ready(Err(Error::Cancel));
+			return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 		}
 		if !matches!(self.state, GroupState::Open) {
 			return Poll::Ready(Ok(()));
@@ -8449,7 +8447,7 @@ impl GroupServe {
 	fn poll_serving(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
 		if self.poll_excluded(waiter) {
 			self.state = GroupState::Done;
-			return Poll::Ready(Err(Error::Cancel));
+			return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 		}
 		// A REQUEST_UPDATE can move the subscriber priority while this stream is open, and
 		// the session's other group streams can move its rank. Serve and Closed, the only
@@ -8470,7 +8468,7 @@ impl GroupServe {
 					// The peer closing first cancels the group.
 					if writer.poll_closed(waiter).is_ready() {
 						self.state = GroupState::Done;
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					let wire = match ready!(self.group.poll_wire(waiter)) {
 						Ok(wire) => wire,
@@ -8506,7 +8504,7 @@ impl GroupServe {
 					// The peer closing first cancels the group.
 					if writer.poll_closed(waiter).is_ready() {
 						self.state = GroupState::Done;
-						return Poll::Ready(Err(Error::Cancel));
+						return Poll::Ready(Err(Error::Stream(StreamError::Cancel)));
 					}
 					let res = 'serve: {
 						loop {
@@ -8763,7 +8761,7 @@ impl GroupServe {
 						// dropping the writer resets the stream.
 						Poll::Pending if self.group.poll_expired(waiter) => {
 							self.state = GroupState::Done;
-							return Poll::Ready(Err(Error::Old));
+							return Poll::Ready(Err(Error::Stream(StreamError::Old)));
 						}
 						Poll::Pending => return Poll::Pending,
 					};
@@ -8824,8 +8822,8 @@ fn object_delta(prior: Option<u64>, id: u64) -> Result<u64, Error> {
 /// the peer may already be gone. A FIN is only allowed to end SUBSCRIBE_NAMESPACE and
 /// SUBSCRIBE_TRACKS.
 fn end_request(mut stream: Stream<Transport, Version>) {
-	stream.reader.abort(&Error::Cancel);
-	stream.writer.abort(&Error::Cancel);
+	stream.reader.abort(&Error::Stream(StreamError::Cancel));
+	stream.writer.abort(&Error::Stream(StreamError::Cancel));
 }
 
 /// A status object's fields, without properties, which it may not carry.
@@ -9115,7 +9113,10 @@ mod group_priority_test {
 			edge.write_frame(crate::Timestamp::from_millis(1000).unwrap(), b"edge".as_slice())
 				.unwrap();
 			edge.finish().unwrap();
-			assert!(matches!(futures::poll!(serving.as_mut()), Poll::Ready(Err(Error::Old))));
+			assert!(matches!(
+				futures::poll!(serving.as_mut()),
+				Poll::Ready(Err(Error::Stream(StreamError::Old)))
+			));
 			assert!(
 				!terminal.sent.load(Ordering::Relaxed),
 				"a reset marker leaves the fallback"
@@ -9607,7 +9608,7 @@ mod group_priority_test {
 		settle_serve(&mut serve).await;
 		assert_eq!(serve.machines(), 1, "group 0 waits for credit");
 
-		group.abort(Error::Evicted).unwrap();
+		group.abort(Error::Stream(StreamError::Evicted)).unwrap();
 		settle_serve(&mut serve).await;
 		assert_eq!(serve.machines(), 0, "the evicted group leaves without credit");
 
@@ -9746,7 +9747,7 @@ mod group_priority_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serving.await, Err(Error::Old)));
+		assert!(matches!(serving.await, Err(Error::Stream(StreamError::Old))));
 	}
 
 	/// A group whose stream opened but whose relay state never settled still expires once a
@@ -9788,7 +9789,7 @@ mod group_priority_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serving.await, Err(Error::Old)));
+		assert!(matches!(serving.await, Err(Error::Stream(StreamError::Old))));
 	}
 
 	/// A local group that never held the requested prefix fails rather than serving its
@@ -9873,7 +9874,10 @@ mod group_priority_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(futures::poll!(serving.as_mut()), Poll::Ready(Err(Error::Old))));
+		assert!(matches!(
+			futures::poll!(serving.as_mut()),
+			Poll::Ready(Err(Error::Stream(StreamError::Old)))
+		));
 		assert_eq!(log.resets(), vec![crate::StreamError::Cancel.to_code()]);
 	}
 
@@ -9983,7 +9987,7 @@ mod group_priority_test {
 			.unwrap();
 		edge.finish().unwrap();
 
-		assert!(matches!(serving.await, Err(Error::Old)));
+		assert!(matches!(serving.await, Err(Error::Stream(StreamError::Old))));
 	}
 }
 
@@ -10798,7 +10802,7 @@ mod serve_tests {
 		);
 		// A revocation bridged from upstream, however it was received, is still one.
 		for err in [
-			Error::Unauthorized,
+			Error::Stream(StreamError::Unauthorized),
 			Error::Session(crate::SessionError::Unauthorized),
 			Error::Stream(crate::StreamError::Unauthorized),
 		] {
@@ -12380,7 +12384,13 @@ mod serve_tests {
 			subscribe: Default::default(),
 			expires: None,
 		};
-		let unauthorized = |version| request::to_code(&Error::Unauthorized, request::Kind::TrackStatus, version);
+		let unauthorized = |version| {
+			request::to_code(
+				&Error::Stream(StreamError::Unauthorized),
+				request::Kind::TrackStatus,
+				version,
+			)
+		};
 
 		for version in ALL_VERSIONS {
 			let mut h = serve(version);
@@ -12451,8 +12461,12 @@ mod serve_tests {
 				requests.next().await.unwrap().accept(crate::auth::Grant::all())
 			});
 			assert_eq!(code, None);
-			assert!(matches!(issued.closed().await, Error::Cancel));
-			let unauthorized = request::to_code(&Error::Unauthorized, request::Kind::TrackStatus, version);
+			assert!(matches!(issued.closed().await, Error::Stream(StreamError::Cancel)));
+			let unauthorized = request::to_code(
+				&Error::Stream(StreamError::Unauthorized),
+				request::Kind::TrackStatus,
+				version,
+			);
 			assert_eq!(
 				answer_code(&h, track_status("room", true, version), version).await,
 				Some(unauthorized)
@@ -12524,7 +12538,10 @@ mod serve_tests {
 			let res = kio::clock::timeout(std::time::Duration::from_secs(1), answer)
 				.await
 				.unwrap_or_else(|_| panic!("{version}: still answering after the grant narrowed"));
-			assert!(matches!(res, Err(Error::Unauthorized)), "{version}: {res:?}");
+			assert!(
+				matches!(res, Err(Error::Stream(StreamError::Unauthorized))),
+				"{version}: {res:?}"
+			);
 			// The sink logs a write only once its gate lets it through, so even the parked
 			// first write never landed.
 			assert!(
@@ -14293,7 +14310,7 @@ mod serve_tests {
 				.run_subscribe_stream(stream, subscribe(Filter::NextObject, None)),
 		);
 		registered(&h, serving.as_mut()).await;
-		prefix.abort(Error::Evicted).unwrap();
+		prefix.abort(Error::Stream(StreamError::Evicted)).unwrap();
 
 		let mark = h.log.writes.lock().unwrap().len();
 		let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
@@ -15251,7 +15268,7 @@ mod serve_tests {
 			FetchParked::Resolving => {
 				let err = match expired {
 					true => Error::Expired,
-					false => Error::Unauthorized,
+					false => Error::Stream(StreamError::Unauthorized),
 				};
 				let wire = h.log.writes.lock().unwrap().clone();
 				assert_eq!(
@@ -15320,7 +15337,7 @@ mod serve_tests {
 			let wire = bytes::Bytes::from(h.log.writes.lock().unwrap()[mark..].to_vec());
 			let (_, objects) = fetch_answer(wire, version);
 			assert_eq!(objects, pairs([0]));
-			assert!(matches!(issued.closed().await, Error::Cancel));
+			assert!(matches!(issued.closed().await, Error::Stream(StreamError::Cancel)));
 			let mut unnamed = msg;
 			unnamed.authorization_token = None;
 			let stream = Stream::open(&crate::driver::Transport::new(h.session.clone()), version)
@@ -15330,7 +15347,11 @@ mod serve_tests {
 			h.publisher.clone().run_fetch_stream(stream, unnamed).await.unwrap();
 			assert_eq!(
 				refusal_code(&h.log.writes.lock().unwrap()[mark..], version),
-				Some(request::to_code(&Error::Unauthorized, request::Kind::Fetch, version))
+				Some(request::to_code(
+					&Error::Stream(StreamError::Unauthorized),
+					request::Kind::Fetch,
+					version
+				))
 			);
 		}
 	}
@@ -16090,7 +16111,7 @@ mod serve_tests {
 			Largest::Aborted => {
 				let mut newer = h.track.create_empty(group::Info { start: 5 }).unwrap();
 				newer.write_frame(newer.key_time(), b"5-0".to_vec()).unwrap();
-				newer.abort(Error::Cancel).unwrap();
+				newer.abort(Error::Stream(StreamError::Cancel)).unwrap();
 				None
 			}
 		}
@@ -16559,7 +16580,7 @@ mod serve_tests {
 	async fn a_standalone_fetch_outside_the_grant_is_refused() {
 		let unauthorized = |version| {
 			crate::ietf::error::request::to_code(
-				&Error::Unauthorized,
+				&Error::Stream(StreamError::Unauthorized),
 				crate::ietf::error::request::Kind::Fetch,
 				version,
 			)
@@ -16699,7 +16720,10 @@ mod serve_tests {
 			let res = kio::clock::timeout(std::time::Duration::from_secs(1), fetch)
 				.await
 				.unwrap_or_else(|_| panic!("{version}: still responding after the grant narrowed"));
-			assert!(matches!(res, Err(Error::Unauthorized)), "{version}: {res:?}");
+			assert!(
+				matches!(res, Err(Error::Stream(StreamError::Unauthorized))),
+				"{version}: {res:?}"
+			);
 			drop(credit);
 		}
 	}
@@ -16808,7 +16832,10 @@ mod serve_tests {
 				let res = kio::clock::timeout(std::time::Duration::from_secs(1), fetch)
 					.await
 					.unwrap_or_else(|_| panic!("{version}: still responding after the grant narrowed"));
-				assert!(matches!(res, Err(Error::Unauthorized)), "{version}: {res:?}");
+				assert!(
+					matches!(res, Err(Error::Stream(StreamError::Unauthorized))),
+					"{version}: {res:?}"
+				);
 
 				let Ok(mut open) = credit.write() else {
 					panic!("credit gate closed");
@@ -16993,7 +17020,8 @@ mod serve_tests {
 				false => assert!(
 					matches!(
 						res,
-						Err(Error::Unauthorized | Error::Session(crate::SessionError::Unauthorized))
+						Err(Error::Stream(StreamError::Unauthorized)
+							| Error::Session(crate::SessionError::Unauthorized))
 					),
 					"{version} {end:?}: {res:?}"
 				),
@@ -17629,8 +17657,8 @@ mod serve_tests {
 			] {
 				for (err, expected) in [
 					(Error::GoingAway, (0x6, retry)),
-					(Error::NotFound, (0x10, 0)),
-					(Error::Unauthorized, (0x1, 0)),
+					(Error::Stream(StreamError::NotFound), (0x10, 0)),
+					(Error::Stream(StreamError::Unauthorized), (0x1, 0)),
 				] {
 					let case = format!("{version} {kind:?} {err:?}");
 					assert_eq!(
@@ -17702,7 +17730,7 @@ mod serve_tests {
 			serve_until(serve.as_mut(), "SUBSCRIBE_OK", || !log.trail().is_empty()).await;
 			session.push(&forward_update(version, 4, false));
 			serve_until(serve.as_mut(), "the pause", || track.subscription().is_none()).await;
-			track.abort(Error::Cancel).unwrap();
+			track.abort(Error::Stream(StreamError::Cancel)).unwrap();
 			settle().await;
 
 			// The resume asks for the track again, which the upstream refuses.
@@ -17714,7 +17742,10 @@ mod serve_tests {
 					futures::future::Either::Right((res, _)) => panic!("{version}: ended before the resume: {res:?}"),
 				}
 			};
-			request.refuse(Error::NotFound, std::time::Duration::from_millis(5000));
+			request.refuse(
+				Error::Stream(StreamError::NotFound),
+				std::time::Duration::from_millis(5000),
+			);
 			let _ = kio::clock::timeout(std::time::Duration::from_secs(1), serve)
 				.await
 				.unwrap_or_else(|_| panic!("{version}: outlived its refusal"));
@@ -18315,7 +18346,7 @@ mod serve_tests {
 	}
 
 	/// The REQUEST_ERROR a refused renewal writes before the subscription ends, matching
-	/// `buffer_subscribe_error(.., &Error::Unauthorized, reason)`.
+	/// `buffer_subscribe_error(.., &Error::Stream(StreamError::Unauthorized), reason)`.
 	async fn request_error_bytes(version: Version, reason: &str) -> Vec<u8> {
 		let log = crate::lite::test_transport::Log::default();
 		let mut writer = crate::coding::Writer::new(
@@ -18325,7 +18356,11 @@ mod serve_tests {
 		writer.varint(ietf::RequestError::ID).await.unwrap();
 		writer
 			.encode(&ietf::RequestError {
-				error_code: request::to_code(&Error::Unauthorized, request::Kind::Subscribe, version),
+				error_code: request::to_code(
+					&Error::Stream(StreamError::Unauthorized),
+					request::Kind::Subscribe,
+					version,
+				),
 				reason_phrase: reason.into(),
 				retry_interval: 0,
 			})
@@ -19593,7 +19628,7 @@ mod serve_tests {
 		);
 		let ended = late.closed().await;
 		assert!(
-			matches!(ended, Error::Cancel),
+			matches!(ended, Error::Stream(StreamError::Cancel)),
 			"the late answer lands nowhere: {ended:?}"
 		);
 	}
@@ -19633,7 +19668,7 @@ mod serve_tests {
 		}
 		let ended = taken.closed().await;
 		assert!(
-			matches!(ended, Error::Cancel),
+			matches!(ended, Error::Stream(StreamError::Cancel)),
 			"the application sees the cancel: {ended:?}"
 		);
 
@@ -21473,7 +21508,7 @@ mod tests {
 				kio::clock::sleep(Duration::from_millis(1)).await;
 				match fin {
 					true => stream.writer.finish().unwrap(),
-					false => stream.writer.abort(&Error::Cancel),
+					false => stream.writer.abort(&Error::Stream(StreamError::Cancel)),
 				}
 				let ended = kio::clock::Instant::now();
 				stream = offered().await;
@@ -21542,7 +21577,7 @@ mod tests {
 		let (mut failed, first) = offered().await;
 		match fin {
 			true => failed.writer.finish().unwrap(),
-			false => failed.writer.abort(&Error::Cancel),
+			false => failed.writer.abort(&Error::Stream(StreamError::Cancel)),
 		}
 		let ended = kio::clock::Instant::now();
 
@@ -22001,7 +22036,7 @@ mod tests {
 						if matches!(end, End::Local) || matches!(stage, Stage::UpdateWrite) {
 							assert!(matches!(
 								first_grant.poll_changed(&kio::Waiter::noop()),
-								Poll::Ready(Err(Error::Cancel))
+								Poll::Ready(Err(Error::Stream(StreamError::Cancel)))
 							));
 						}
 						assert!(!log.trail().iter().any(|(_, sent)| matches!(sent, Sent::Finish)));
@@ -23118,7 +23153,7 @@ mod range_tests {
 		)
 		.unwrap();
 		write.index = 1;
-		assert!(matches!(write.finish(), Err(Error::NotFound)));
+		assert!(matches!(write.finish(), Err(Error::Stream(StreamError::NotFound))));
 	}
 
 	/// Anything received past the upstream's last reported Largest Object outdates it, a
@@ -23145,7 +23180,7 @@ mod range_tests {
 			if !reported_first {
 				track.report_object(3, 4);
 			}
-			newer.abort(Error::Evicted).unwrap();
+			newer.abort(Error::Stream(StreamError::Evicted)).unwrap();
 
 			let edge = live_edge(&track.consume());
 			assert_eq!(edge.latest, Some(key));
@@ -23226,7 +23261,7 @@ mod range_tests {
 		first.finish().unwrap();
 		let mut newest = track.create_empty(group::Info { start: 1 }).unwrap();
 		newest.write_frame(newest.key_time(), b"frame".as_slice()).unwrap();
-		newest.abort(Error::Cancel).unwrap();
+		newest.abort(Error::Stream(StreamError::Cancel)).unwrap();
 
 		let edge = live_edge(&track.consume());
 		assert_eq!(edge.latest, Some(1));

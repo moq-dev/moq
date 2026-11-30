@@ -151,7 +151,7 @@ pub(super) fn refusal(namespace: &Path, version: super::Version) -> Option<super
 		return None;
 	}
 	Some(super::RequestError::refuse(
-		&crate::Error::NotFound,
+		&crate::Error::Stream(crate::StreamError::NotFound),
 		super::error::request::Kind::Subscribe,
 		"reserved namespace does not exist",
 		version,

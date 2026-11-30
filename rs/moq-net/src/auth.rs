@@ -156,7 +156,7 @@ fn verdict(phase: &Phase, err: &Error) -> bool {
 	matches!(phase, Phase::Refused { undecided: false, .. })
 		|| matches!(err, Error::Unsupported)
 		// The peer ended the grant without revoking it.
-		|| (matches!(err, Error::Cancel) && matches!(phase, Phase::Granted(_)))
+		|| (matches!(err, Error::Stream(crate::StreamError::Cancel)) && matches!(phase, Phase::Granted(_)))
 }
 
 /// The shared state behind one [`Handle`]: the tokens it presents, and every session
@@ -808,7 +808,7 @@ impl Handle {
 	/// only by its origin handles. A request that carries its own token is decided by that
 	/// token instead, inside the scope or not.
 	///
-	/// A narrower scope ends what falls outside at once, with [`Error::Unauthorized`]
+	/// A narrower scope ends what falls outside at once, with `Error::Stream(StreamError::Unauthorized)`
 	/// where it has a reader: announcements to the peer retract, its new requests are
 	/// refused, its subscriptions reset, and the broadcasts it published abort. A wider
 	/// one brings back what the old scope held back: announcements to the peer are made
@@ -886,7 +886,7 @@ impl Drop for Detach {
 			state.links.remove(&self.id);
 			// Dropped without closing, such as a driver dropped mid-session.
 			match state.bound {
-				true => state.abort(Error::Cancel),
+				true => state.abort(Error::Stream(crate::StreamError::Cancel)),
 				false => None,
 			}
 		};
@@ -1276,7 +1276,7 @@ impl Link {
 	///
 	/// [`Error::GoingAway`] once the session is draining, so a successor presents it instead
 	/// and a handle of the session's own never reads it as the peer's clean close, or
-	/// [`Error::Cancel`] when it is no longer wanted here.
+	/// `Error::Stream(StreamError::Cancel)` when it is no longer wanted here.
 	pub(crate) fn reopen(&self, id: u64) -> Result<Bytes> {
 		self.with(|link| {
 			if !link.active() {
@@ -1287,7 +1287,7 @@ impl Link {
 					slot.phase = Phase::Pending { backoff };
 					Ok(slot.token.clone())
 				}
-				_ => Err(Error::Cancel),
+				_ => Err(Error::Stream(crate::StreamError::Cancel)),
 			}
 		})
 	}
@@ -1620,7 +1620,7 @@ impl Credential {
 	}
 
 	/// Wait for the credential to end for good: a peer's refusal or revocation as
-	/// [`Error::Session`], [`Error::Cancel`] when the peer closed it without one, or the
+	/// [`Error::Session`], `Error::Stream(StreamError::Cancel)` when the peer closed it without one, or the
 	/// handle's end. A session ending is not one: the next session presents it again.
 	#[cfg(feature = "async")]
 	pub async fn closed(&self) -> Error {
@@ -1636,7 +1636,11 @@ impl Credential {
 				None => Poll::Pending,
 			}
 		}));
-		Poll::Ready(selector.ended(&state).unwrap_or(Error::Cancel))
+		Poll::Ready(
+			selector
+				.ended(&state)
+				.unwrap_or(Error::Stream(crate::StreamError::Cancel)),
+		)
 	}
 
 	/// Wait for the peer's first verdict on the token: `Ok` once a peer accepts it, at once on
@@ -1658,13 +1662,13 @@ impl Credential {
 		let id = self.presented.id;
 		let answered = |state: &State| match state.tokens.get(&id) {
 			Some(token) => token.answered.clone(),
-			None => Some(Err(Error::Cancel)),
+			None => Some(Err(Error::Stream(crate::StreamError::Cancel))),
 		};
 		let state = ready_or!(self.presented.state.poll(waiter, |state| match answered(state) {
 			Some(_) => Poll::Ready(()),
 			None => Poll::Pending,
 		}));
-		Poll::Ready(answered(&state).unwrap_or(Err(Error::Cancel)))
+		Poll::Ready(answered(&state).unwrap_or(Err(Error::Stream(crate::StreamError::Cancel))))
 	}
 }
 
@@ -1727,11 +1731,11 @@ impl Selector {
 			Self::Union => None,
 			Self::Token(id) => match state.tokens.get(&id) {
 				Some(token) => token.ended.clone(),
-				None => Some(Error::Cancel),
+				None => Some(Error::Stream(crate::StreamError::Cancel)),
 			},
 			Self::Setup { link, id } => match state.links.get(&link).and_then(|link| link.slots.get(&id)) {
 				Some(slot) => slot.phase.ended().cloned(),
-				None => Some(Error::Cancel),
+				None => Some(Error::Stream(crate::StreamError::Cancel)),
 			},
 		}
 	}
@@ -1784,7 +1788,9 @@ impl Watch {
 			self.last = current.clone();
 			return Poll::Ready(Ok(current));
 		}
-		Poll::Ready(Err(selector.ended(&state).unwrap_or(Error::Cancel)))
+		Poll::Ready(Err(selector
+			.ended(&state)
+			.unwrap_or(Error::Stream(crate::StreamError::Cancel))))
 	}
 }
 
@@ -2008,7 +2014,10 @@ impl Serving {
 
 impl Drop for Serving {
 	fn drop(&mut self) {
-		let err = self.handle.closed().unwrap_or(Error::Cancel);
+		let err = self
+			.handle
+			.closed()
+			.unwrap_or(Error::Stream(crate::StreamError::Cancel));
 		self.end(err);
 	}
 }
@@ -2150,7 +2159,7 @@ impl Drop for RequestLifetime {
 		}
 		drop(tokens);
 		let mut issue = self.issue.lock();
-		issue.peer.get_or_insert(Error::Cancel);
+		issue.peer.get_or_insert(Error::Stream(crate::StreamError::Cancel));
 		if !issue.taken {
 			issue.hold = None;
 		}
@@ -2289,7 +2298,10 @@ impl Held {
 			let ended = match self.verdict.poll_reply(waiter) {
 				Poll::Ready(Some(Reply::Grant(grant))) => {
 					if !self.kind.covers(&grant, self.path.as_str()) {
-						return Poll::Ready(Refusal::new(Error::Unauthorized, "request token no longer granted"));
+						return Poll::Ready(Refusal::new(
+							Error::Stream(crate::StreamError::Unauthorized),
+							"request token no longer granted",
+						));
 					}
 					self.deadline.set(deadline(&self.clock, grant.expires));
 					self.grant = grant;
@@ -2324,7 +2336,7 @@ impl Held {
 impl RequestGrant {
 	/// Hold the acceptor's first answer `res` for the request's life, armed to lapse at its
 	/// expiry, or the refusal to answer the request with: the acceptor's own, or
-	/// [`Error::Unauthorized`] for a grant that does not cover it or has already expired.
+	/// `Error::Stream(StreamError::Unauthorized)` for a grant that does not cover it or has already expired.
 	pub(crate) fn new(
 		clock: &crate::clock::Deadlines,
 		verdict: RequestVerdict,
@@ -2335,7 +2347,10 @@ impl RequestGrant {
 	) -> std::result::Result<Self, Refusal> {
 		let grant = res?;
 		if !live(clock, kind, path.as_str(), &grant) {
-			return Err(Refusal::new(Error::Unauthorized, "request token not granted"));
+			return Err(Refusal::new(
+				Error::Stream(crate::StreamError::Unauthorized),
+				"request token not granted",
+			));
 		}
 		let mut lapse = crate::clock::Deadline::new(clock);
 		lapse.set(deadline(clock, grant.expires));
@@ -2404,7 +2419,10 @@ impl RequestGrant {
 		held.renewing = None;
 		let grant = res?;
 		if !live(&held.clock, held.kind, held.path.as_str(), &grant) {
-			return Err(Refusal::new(Error::Unauthorized, "renewal not granted"));
+			return Err(Refusal::new(
+				Error::Stream(crate::StreamError::Unauthorized),
+				"renewal not granted",
+			));
 		}
 		held.verdict = verdict;
 		let at = deadline(&held.clock, grant.expires);
@@ -2425,7 +2443,7 @@ impl RequestGrant {
 	/// Resolve with the refusal that ends the request: the deadline lapsing
 	/// ([`Error::Expired`]), the acceptor revoking or dropping the grant (its code and
 	/// reason), or an acceptor-side update that no longer covers the request
-	/// ([`Error::Unauthorized`]). A covering update, such as a lowered expiry, is folded in and
+	/// (`Error::Stream(StreamError::Unauthorized)`). A covering update, such as a lowered expiry, is folded in and
 	/// polling continues. Never resolves while the grant still stands.
 	pub(crate) fn poll_ended(&self, waiter: &kio::Waiter) -> Poll<Refusal> {
 		let held = &mut *self.held();
@@ -2500,8 +2518,8 @@ impl Issued {
 		refuse(&self.issue, code, reason.into());
 	}
 
-	/// Wait for the peer to withdraw the token ([`Error::Cancel`]), the request it rode on
-	/// to end ([`Error::Cancel`]), or its stream or the session to end.
+	/// Wait for the peer to withdraw the token (`Error::Stream(StreamError::Cancel)`), the request it rode on
+	/// to end (`Error::Stream(StreamError::Cancel)`), or its stream or the session to end.
 	///
 	/// The future holds the issue, not the grant, so dropping the grant still ends it.
 	#[cfg(feature = "async")]
@@ -2773,13 +2791,14 @@ impl Gate {
 	}
 
 	/// Resolve with why an admitted request must stop: its token's refusal once it ended, or
-	/// [`Error::Unauthorized`] once the session no longer allows the path.
+	/// `Error::Stream(StreamError::Unauthorized)` once the session no longer allows the path.
 	pub(crate) fn poll_refused(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
 		// Ahead of the gate it also closes, so a lapsed token is refused as expired.
 		if let Poll::Ready(refusal) = self.poll_token_ended(waiter) {
 			return Poll::Ready(refusal.error);
 		}
-		self.poll_denied(waiter).map(|()| Error::Unauthorized)
+		self.poll_denied(waiter)
+			.map(|()| Error::Stream(crate::StreamError::Unauthorized))
 	}
 
 	/// Resolve once the session no longer allows the path. A union that is still
@@ -3145,7 +3164,7 @@ mod tests {
 		let queue = handle.acceptor().unwrap();
 		queue.push(Request::new(Bytes::from_static(b"live"), Default::default()));
 		let withdrawn = kio::Shared::<Issue>::default();
-		withdrawn.lock().peer = Some(Error::Cancel);
+		withdrawn.lock().peer = Some(Error::Stream(crate::StreamError::Cancel));
 		for _ in 0..1000 {
 			queue.push(Request::new(Bytes::from_static(b"withdrawn"), withdrawn.clone()));
 			assert!(queue.state.read().requests.len() <= 3, "withdrawn tokens piled up");
@@ -3419,7 +3438,7 @@ mod tests {
 		));
 		assert_eq!(auth.grant().peek(), Some(Grant::all()));
 
-		first.close(Error::Cancel);
+		first.close(Error::Stream(crate::StreamError::Cancel));
 		assert_eq!(auth.grant().peek(), None, "no session is live");
 		assert!(Selector::Token(id).ended(&handle.state.read()).is_none());
 
@@ -3434,7 +3453,7 @@ mod tests {
 			Some(Error::Session(SessionError::Unauthorized))
 		));
 
-		second.close(Error::Cancel);
+		second.close(Error::Stream(crate::StreamError::Cancel));
 		let third = Link::attach(&handle, true, false).unwrap();
 		assert!(
 			third.poll_opening(&kio::Waiter::noop()).is_pending(),
@@ -3450,7 +3469,7 @@ mod tests {
 		let session = Link::attach(&handle, true, false).unwrap();
 		let auth = handle.add(Bytes::from_static(b"jwt")).unwrap();
 		session.grant(opened(&session), Grant::all());
-		session.close(Error::Cancel);
+		session.close(Error::Stream(crate::StreamError::Cancel));
 		assert_eq!(auth.grant().peek(), None);
 		assert!(matches!(
 			auth.poll_answer(&kio::Waiter::noop()),
@@ -3614,11 +3633,11 @@ mod tests {
 		// A clean close after a grant is the peer's verdict, not a lost stream.
 		link.reopen(id).unwrap();
 		link.grant(id, Grant::all());
-		assert_eq!(link.retry(id, &Error::Cancel), None);
-		link.ended(id, Error::Cancel);
+		assert_eq!(link.retry(id, &Error::Stream(crate::StreamError::Cancel)), None);
+		link.ended(id, Error::Stream(crate::StreamError::Cancel));
 		assert!(matches!(
 			Selector::Token(id).ended(&handle.state.read()),
-			Some(Error::Cancel)
+			Some(Error::Stream(crate::StreamError::Cancel))
 		));
 	}
 
@@ -3714,7 +3733,10 @@ mod request_token_tests {
 		drop(first);
 		assert!(issued.closed().now_or_never().is_none());
 		drop(second);
-		assert!(matches!(issued.closed().await, Error::Cancel));
+		assert!(matches!(
+			issued.closed().await,
+			Error::Stream(crate::StreamError::Cancel)
+		));
 		let later = handle.verify_request(token(b"shared", 0), None);
 		let _issued = requests.next().await.unwrap().accept(Grant::default());
 		assert_eq!(later.grant().await.unwrap(), Grant::default());
@@ -3813,7 +3835,10 @@ mod request_token_tests {
 		assert!(permit.matches("room/bob"));
 		assert!(!permit.matches("room/alice"));
 		drop(gate);
-		assert!(matches!(issued.closed().await, Error::Cancel));
+		assert!(matches!(
+			issued.closed().await,
+			Error::Stream(crate::StreamError::Cancel)
+		));
 	}
 
 	/// A gate bound to a token reports the token ending as a permit that allows nothing, so a
@@ -3906,12 +3931,15 @@ mod request_token_tests {
 		let verdict = first.verify_request(token(b"token", 0), None);
 		let issued = requests.next().await.unwrap().accept(Grant::all());
 		verdict.grant().await.unwrap();
-		first.close(Error::Cancel);
+		first.close(Error::Stream(crate::StreamError::Cancel));
 		let second = Link::attach(&handle, false, true).unwrap();
 		let next = second.verify_request(token(b"token", 0), None);
 		let _next = requests.next().await.unwrap().accept(Grant::default());
 		assert_eq!(next.grant().await.unwrap(), Grant::default());
-		assert!(matches!(issued.closed().await, Error::Cancel));
+		assert!(matches!(
+			issued.closed().await,
+			Error::Stream(crate::StreamError::Cancel)
+		));
 	}
 
 	/// An AUTH token has no type, so a request token of any type but out-of-band cannot reach
@@ -4033,7 +4061,7 @@ mod request_token_tests {
 		verdict.grant().await.expect("granted");
 		drop(verdict);
 		let err = issued.closed().await;
-		assert!(matches!(err, Error::Cancel), "{err:?}");
+		assert!(matches!(err, Error::Stream(crate::StreamError::Cancel)), "{err:?}");
 	}
 
 	/// A request token never joins the session union: the union stays what the connection
@@ -4101,7 +4129,7 @@ mod request_token_tests {
 		assert!(handle.allows(Direction::Publish, "room/dave"));
 
 		// Withdrawn by the peer, the grant leaves the scope, and a late update cannot bring it back.
-		serving.end(Error::Cancel);
+		serving.end(Error::Stream(crate::StreamError::Cancel));
 		assert!(!handle.allows(Direction::Publish, "room/dave"));
 		issued.update(subscribe_only("room/dave"));
 		assert!(
@@ -4203,7 +4231,7 @@ mod request_token_tests {
 			None,
 		);
 		assert!(
-			matches!(&refused, Err(refusal) if matches!(refusal.error, Error::Unauthorized)),
+			matches!(&refused, Err(refusal) if matches!(refusal.error, Error::Stream(crate::StreamError::Unauthorized))),
 			"an expired grant admits nothing"
 		);
 
@@ -4446,7 +4474,10 @@ mod request_token_tests {
 		.await
 		.expect("an uncovering update must end the request")
 		.error;
-		assert!(matches!(err, Error::Unauthorized), "{err:?}");
+		assert!(
+			matches!(err, Error::Stream(crate::StreamError::Unauthorized)),
+			"{err:?}"
+		);
 	}
 
 	/// The grant is the presenting peer's: a read is covered by `subscribe`, an announce by

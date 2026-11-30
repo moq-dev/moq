@@ -2485,7 +2485,7 @@ mod tests {
 				let Poll::Ready(Ok(fill)) = requests.poll_requested_fill_group(&noop) else {
 					panic!("the queued fill");
 				};
-				fill.reject(Error::NotFound);
+				fill.reject(Error::Stream(crate::StreamError::NotFound));
 				misses.resolve(&state, &mut given_up, &waiter);
 			}
 			assert!(misses.refused.contains(&1));
@@ -2741,7 +2741,7 @@ mod tests {
 		track
 			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
-			.abort(Error::Cancel)
+			.abort(Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
 		track.drop_groups(2..3, crate::StreamError::Old);
 		track.modify().unwrap().uncache(2);
@@ -2881,7 +2881,7 @@ mod tests {
 		track
 			.create_empty(crate::group::Info { start: 2 })
 			.unwrap()
-			.abort(Error::Cancel)
+			.abort(Error::Stream(crate::StreamError::Cancel))
 			.unwrap();
 		let state = track.state.read();
 		assert!(state.lookup.get(&2).is_some_and(|slot| slot.is_aborted()));
@@ -3343,7 +3343,9 @@ mod tests {
 					}
 					3 => {
 						if let Some(index) = groups.iter().position(|group| group.start == key) {
-							let _ = groups.swap_remove(index).abort(Error::Cancel);
+							let _ = groups
+								.swap_remove(index)
+								.abort(Error::Stream(crate::StreamError::Cancel));
 						}
 					}
 					4 => {

@@ -218,7 +218,7 @@ fn partial_frame_gives_way() {
 			group.finish().expect("finish after");
 			assert_eq!(next_frame(&handle, &mut low_sub).await, &b"after"[..]);
 
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		})
 		.expect("worker");
 
@@ -351,7 +351,10 @@ fn javascript_partial_frame_gives_way() {
 			let err = within(&handle, "the low stop", partial.read_chunk())
 				.await
 				.expect_err("the partial frame must be evicted");
-			assert!(matches!(err, moq_net::Error::Evicted), "{err}");
+			assert!(
+				matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
+				"{err}"
+			);
 
 			// The session survives, and the low track keeps delivering what fits.
 			commands.write_all(b"after\n").expect("command");

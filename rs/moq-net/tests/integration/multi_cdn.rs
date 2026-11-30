@@ -73,8 +73,8 @@ async fn dial(
 }
 
 fn kill(pair: MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 fn payload(group: u64, frame: u64) -> Vec<u8> {

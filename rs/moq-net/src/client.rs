@@ -1222,7 +1222,7 @@ mod tests {
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		assert!(fake.state.close_events.read().is_empty());
 
-		clone.abort(Error::Cancel);
+		clone.abort(Error::Stream(crate::StreamError::Cancel));
 		let _ = driver.poll(runtime.now(), &kio::Waiter::noop());
 		assert_eq!(fake.state.close_events.read()[0].0, SessionError::Cancel.to_code());
 
@@ -1270,7 +1270,7 @@ mod tests {
 
 		// Anything the peer is told is "no error" is a clean close.
 		let (err, failed) = ended(Error::GoingAway);
-		assert!(matches!(err, Error::Cancel), "{err:?}");
+		assert!(matches!(err, Error::Stream(crate::StreamError::Cancel)), "{err:?}");
 		assert_eq!(failed, Failures::default());
 	}
 
@@ -1321,7 +1321,10 @@ mod tests {
 				assert!(driver.poll(runtime.now(), &kio::Waiter::noop()).is_ok());
 			}
 			drop(driver);
-			assert!(matches!(futures::executor::block_on(session.closed()), Error::Cancel));
+			assert!(matches!(
+				futures::executor::block_on(session.closed()),
+				Error::Stream(crate::StreamError::Cancel)
+			));
 		}
 	}
 
@@ -1402,7 +1405,7 @@ mod tests {
 
 		fake.set_sent_bytes(4242);
 
-		session.abort(Error::Cancel);
+		session.abort(Error::Stream(crate::StreamError::Cancel));
 		session.closed().await;
 
 		assert_eq!(
@@ -1527,7 +1530,7 @@ mod tests {
 		let (session, driver) = client.connect(kio::clock::now(), first.clone()).await.unwrap();
 		kio::clock::sim::spawn(crate::clock::run(driver));
 		probes_to(&first, 4_000_000).await;
-		session.abort(Error::Cancel);
+		session.abort(Error::Stream(crate::StreamError::Cancel));
 		session.closed().await;
 		drop(session);
 

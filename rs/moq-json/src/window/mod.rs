@@ -290,7 +290,11 @@ mod test {
 		};
 		assert!(matches!(next(), Some(Event::Push { index: 0, .. })));
 
-		producer.finish().unwrap().abort(moq_net::Error::Cancel).unwrap();
+		producer
+			.finish()
+			.unwrap()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		assert!(matches!(next(), Some(Event::Push { index: 1, .. })));
 		assert!(next().is_none());
 	}
@@ -900,7 +904,9 @@ mod test {
 		let mut producer = Producer::<Value>::new(track.clone(), Config::default());
 		producer.push(&rec(1), key()).unwrap();
 		// Another handle ends the track, so finishing it fails.
-		track.abort(moq_net::Error::Cancel).unwrap();
+		track
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		let err = producer.clone().finish().err().unwrap().to_string();
 		assert_eq!(producer.clone().finish().err().unwrap().to_string(), err);
@@ -941,15 +947,18 @@ mod test {
 	fn edits_after_an_abort_report_its_cause() {
 		let (mut producer, _track) = producer(Config::default());
 		producer.push(&rec(1), key()).unwrap();
-		producer.clone().abort(moq_net::Error::Cancel).unwrap();
+		producer
+			.clone()
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		assert!(matches!(
 			producer.push(&rec(2), key()),
-			Err(crate::Error::Net(moq_net::Error::Cancel))
+			Err(crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
 		));
 		assert!(matches!(
 			producer.finish(),
-			Err(crate::Error::Net(moq_net::Error::Cancel))
+			Err(crate::Error::Net(moq_net::Error::Stream(moq_net::StreamError::Cancel)))
 		));
 	}
 

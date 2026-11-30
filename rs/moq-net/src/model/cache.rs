@@ -5,7 +5,7 @@
 //! a handful of atomic counters. While the pool is over capacity, each track accrues
 //! eviction debt as it writes (`accrue`),
 //! sized proportionally to what it wrote, and pays that debt by aborting its own oldest
-//! groups with [`Error::Evicted`](crate::Error::Evicted). Reclamation is therefore
+//! groups with `Error::Stream(StreamError::Evicted)`. Reclamation is therefore
 //! distributed across every writing track and converges on the capacity without any
 //! global eviction task. A capacity below what the pool pins (each live track's newest
 //! group) converges on the pins instead: nothing owes debt for bytes no eviction can free.
@@ -114,7 +114,7 @@ impl Config {
 	///
 	/// A cached group (other than a live track's latest) that nobody reads or writes
 	/// for this long is reclaimed, surfacing to any remaining reader as
-	/// [`Error::Old`](crate::Error::Old). This is independent of track retention:
+	/// `Error::Stream(StreamError::Old)`. This is independent of track retention:
 	/// [`max_age`](crate::track::Info::max_age) decides what readers skip, while this
 	/// window keeps idle content from pinning memory. Reclaiming without a write behind
 	/// it needs [`Pool::poll`] called periodically (origins do this automatically).

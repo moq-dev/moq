@@ -183,7 +183,10 @@ async fn next(reader: &mut track::Ordered) -> Option<(u64, Vec<String>)> {
 }
 
 fn not_found(result: moq_net::Result<Vec<String>>) {
-	assert!(matches!(result, Err(moq_net::Error::NotFound)), "{result:?}");
+	assert!(
+		matches!(result, Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
+		"{result:?}"
+	);
 }
 
 /// Recorded through the real producer, served back with every group, frame, form, and
@@ -473,7 +476,10 @@ async fn a_failed_get_refuses_its_group_for_now() {
 	let (broadcast, _run) = serve(&archive.store).await;
 	archive.store.inner().fail_gets("rec/video/0000000000000000000-");
 	let err = fetch(&broadcast, "video", 0).await.unwrap_err();
-	assert!(!matches!(err, moq_net::Error::NotFound), "{err}");
+	assert!(
+		!matches!(err, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
+		"{err}"
+	);
 	archive.store.inner().heal_gets();
 	assert_eq!(fetch(&broadcast, "video", 0).await.unwrap(), expected(true, 0, 0..2));
 }
@@ -506,7 +512,7 @@ async fn a_growing_archive_is_followed() {
 
 	assert!(matches!(
 		broadcast.consume().track("c").unwrap().info().await,
-		Err(moq_net::Error::NotFound)
+		Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
 	));
 	archive.track("c", 0, false).await;
 	archive.object("c", 0, vec![frames(false, 0, 0..1)]).await;
@@ -612,7 +618,10 @@ async fn closing_the_broadcast_cancels_the_live_tracks() {
 	broadcast.close();
 	run.await.unwrap().unwrap();
 	let err = group.read_frame().await.unwrap_err();
-	assert!(matches!(err, moq_net::Error::Cancel), "{err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Cancel)),
+		"{err}"
+	);
 }
 
 /// A continuation that skips frames of the open group fails the replay, and the open group is

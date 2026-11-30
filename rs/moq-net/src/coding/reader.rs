@@ -894,9 +894,12 @@ mod tests {
 		const VERSION: crate::lite::Version = crate::lite::Version::Lite05;
 
 		for (err, expected) in [
-			(Error::Cancel, StreamError::Cancel.to_code()),
+			(Error::Stream(StreamError::Cancel), StreamError::Cancel.to_code()),
 			(Error::Lagged, StreamError::TooFarBehind.to_code()),
-			(Error::Unauthorized, StreamError::Unauthorized.to_code()),
+			(
+				Error::Stream(StreamError::Unauthorized),
+				StreamError::Unauthorized.to_code(),
+			),
 		] {
 			let mut reader = stop_log(VERSION);
 			reader.abort(&err);
@@ -917,10 +920,10 @@ mod tests {
 	#[test]
 	fn abort_stops_with_the_negotiated_protocols_code() {
 		let mut lite = stop_log(crate::lite::Version::Lite05);
-		lite.abort(&Error::Old);
+		lite.abort(&Error::Stream(StreamError::Old));
 
 		let mut ietf = stop_log(crate::ietf::Version::Draft22);
-		ietf.abort(&Error::Old);
+		ietf.abort(&Error::Stream(StreamError::Old));
 
 		assert_eq!(lite.stream.get_ref().stops, vec![StreamError::Old.to_code()]);
 		assert_eq!(ietf.stream.get_ref().stops, vec![crate::ietf::error::INTERNAL_ERROR]);

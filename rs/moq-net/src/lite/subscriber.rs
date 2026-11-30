@@ -617,7 +617,7 @@ impl Drop for TrackEntry {
 		};
 		for opened in opened.into_values().flatten() {
 			if let Open::Group(opened) = opened {
-				let _ = opened.group.abort(Error::Cancel);
+				let _ = opened.group.abort(Error::Stream(crate::StreamError::Cancel));
 			}
 		}
 	}
@@ -769,14 +769,17 @@ impl TrackEntry {
 	/// Take what the accept opened for the parked stream `ticket`.
 	fn unpark(&mut self, ticket: u64) -> Result<Open, Error> {
 		let Some(parked) = &self.parked else {
-			return Err(Error::Cancel);
+			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
 		let (opened, done) = match parked.write() {
 			Ok(mut state) => {
-				let opened = state.opened.remove(&ticket).unwrap_or(Err(Error::Cancel));
+				let opened = state
+					.opened
+					.remove(&ticket)
+					.unwrap_or(Err(Error::Stream(crate::StreamError::Cancel)));
 				(opened, state.opened.is_empty() && state.waiting.is_empty())
 			}
-			Err(_) => (Err(Error::Cancel), false),
+			Err(_) => (Err(Error::Stream(crate::StreamError::Cancel)), false),
 		};
 		if done {
 			self.parked = None;
@@ -828,7 +831,7 @@ impl TrackEntry {
 		let producer = match &mut self.target {
 			TrackTarget::Fill(_) => return Ok(Open::Fill(self.reading(held, wire, now))),
 			TrackTarget::Copy(Accepted { producer, .. }) => producer,
-			TrackTarget::Pending => return Err(Error::Cancel),
+			TrackTarget::Pending => return Err(Error::Stream(crate::StreamError::Cancel)),
 		};
 		let group_info = group::Info { start: hdr.key };
 		// Stats (groups/frames/bytes) are counted in the model as the group
@@ -959,7 +962,7 @@ impl TrackEntry {
 		let producer = match &mut self.target {
 			TrackTarget::Fill(_) => return Ok(Open::Fill(reading)),
 			TrackTarget::Copy(Accepted { producer, .. }) => producer,
-			TrackTarget::Pending => return Err(Error::Cancel),
+			TrackTarget::Pending => return Err(Error::Stream(crate::StreamError::Cancel)),
 		};
 		let group_info = group::Info { start: hdr.key };
 		let received = producer.create_group_at(group_info, hdr.frame_start, 0..0);
@@ -968,14 +971,14 @@ impl TrackEntry {
 
 	fn open_fill(&mut self, hdr: &lite::Group, reading: Reading) -> Result<Opened, Error> {
 		let TrackTarget::Fill(fill) = &mut self.target else {
-			return Err(Error::Cancel);
+			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
 		let Some(request) = fill.request.take() else {
 			return Err(Error::Duplicate);
 		};
 		if hdr.key != request.key() {
 			fill.request = Some(request);
-			return Err(Error::Cancel);
+			return Err(Error::Stream(crate::StreamError::Cancel));
 		}
 		let priority = request.priority();
 		let readers = request.readers();
@@ -1004,7 +1007,7 @@ impl TrackEntry {
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
 		let TrackTarget::Copy(Accepted { producer, .. }) = &mut self.target else {
-			return Err(Error::Cancel);
+			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
 		// A route's first group says where its live feed is, when its answer does
 		// not: even one the cache already holds, as an idle copy asked from its
@@ -1038,7 +1041,7 @@ impl TrackEntry {
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
 		let TrackTarget::Copy(Accepted { producer, .. }) = &self.target else {
-			return Err(Error::Cancel);
+			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
 		let received = producer.create_group_at(group::Info { start: hdr.key }, hdr.frame_start, 0..0);
 		self.place(hdr, version, received, reading, now)
@@ -1054,7 +1057,7 @@ impl TrackEntry {
 		now: crate::clock::Instant,
 	) -> Result<Open, Error> {
 		let TrackTarget::Copy(Accepted { producer, framing }) = &self.target else {
-			return Err(Error::Cancel);
+			return Err(Error::Stream(crate::StreamError::Cancel));
 		};
 		let group = match received {
 			Ok(track::Received::Group(group)) => group,
@@ -1147,7 +1150,10 @@ impl Subscriber {
 
 	/// The recorded session end, or cancellation when the dispatcher was dropped.
 	fn end_reason(&self) -> Error {
-		self.ended.lock().clone().unwrap_or(Error::Cancel)
+		self.ended
+			.lock()
+			.clone()
+			.unwrap_or(Error::Stream(crate::StreamError::Cancel))
 	}
 
 	/// What pulling content across this session's link costs, added to the route cost
@@ -1764,7 +1770,7 @@ impl Drop for SubscriberDriver {
 	fn drop(&mut self) {
 		// `abort` already recorded a session error when the driver failed. A driver
 		// dropped without that still has to name an end before its setup machines drop.
-		self.subscriber.note_end(&Error::Cancel);
+		self.subscriber.note_end(&Error::Stream(crate::StreamError::Cancel));
 		// The route stream disconnects before `cleanup` aborts what is still subscribed, so
 		// the routes through this session have left the route layer by the time a reader
 		// sees its copy fail, and a front fails over rather than ending.
@@ -2021,7 +2027,9 @@ impl GroupRecv {
 		// subscription goes. A stream of no subscription is refused first.
 		if self.subscriber.version.rekeys() && received.frame_start == 0 && self.live.is_none() {
 			let subs = self.subscriber.subscribes.lock();
-			let entry = subs.get(&received.subscribe).ok_or(Error::Cancel)?;
+			let entry = subs
+				.get(&received.subscribe)
+				.ok_or(Error::Stream(crate::StreamError::Cancel))?;
 			self.held = Some(Reading::open(
 				&entry.tail,
 				Some(received.key),
@@ -2031,7 +2039,7 @@ impl GroupRecv {
 		}
 		let lead: Result<Option<u64>, Error> = wait!(Lead => match &self.live {
 			Some(live) => match live.poll(waiter, |_| Poll::<()>::Pending) {
-				Poll::Ready(_) => Poll::Ready(Err(Error::Cancel)),
+				Poll::Ready(_) => Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 				Poll::Pending => self.reader.poll_varint_peek_maybe(waiter),
 			},
 			None => Poll::Ready(Ok(None)),
@@ -2054,7 +2062,9 @@ impl GroupRecv {
 		let hdr: lite::Group = match self.subscriber.version.rekeys() {
 			true => {
 				let mut subs = self.subscriber.subscribes.lock();
-				let entry = subs.get_mut(&received.subscribe).ok_or(Error::Cancel)?;
+				let entry = subs
+					.get_mut(&received.subscribe)
+					.ok_or(Error::Stream(crate::StreamError::Cancel))?;
 				match entry.rekey(received, lead, &mut self.held, self.subscriber.runtime.now())? {
 					Some(hdr) => {
 						self.arriving = Some(entry.arrive(wire, hdr.key));
@@ -2101,7 +2111,9 @@ impl GroupRecv {
 
 		let open = {
 			let mut subs = self.subscriber.subscribes.lock();
-			let entry = subs.get_mut(&hdr.subscribe).ok_or(Error::Cancel)?;
+			let entry = subs
+				.get_mut(&hdr.subscribe)
+				.ok_or(Error::Stream(crate::StreamError::Cancel))?;
 			match &parked {
 				Some((_, ticket)) => entry.unpark(*ticket),
 				None => entry.open(
@@ -2123,7 +2135,7 @@ impl GroupRecv {
 				Some(Open::Group(opened)) => break Poll::Ready(Ok(ReadyOpen::Group(opened))),
 				Some(Open::Fill(reading)) => break Poll::Ready(Ok(ReadyOpen::Fill(reading))),
 				Some(Open::Duplicate(duplicate)) => duplicate,
-				None => break Poll::Ready(Err(Error::Cancel)),
+				None => break Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 			};
 			duplicate.reading.park();
 			if let Poll::Ready(err) = self.reader.poll_reset(waiter) {
@@ -2153,7 +2165,7 @@ impl GroupRecv {
 				Poll::Ready(Err(_)) => {
 					let subs = self.subscriber.subscribes.lock();
 					let Some(entry) = subs.get(&hdr.subscribe) else {
-						break Poll::Ready(Err(Error::Cancel));
+						break Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)));
 					};
 					let Duplicate {
 						arriving, mut reading, ..
@@ -2193,7 +2205,9 @@ impl GroupRecv {
 			ReadyOpen::Group(opened) => opened,
 			ReadyOpen::Fill(reading) => {
 				let mut subs = self.subscriber.subscribes.lock();
-				let entry = subs.get_mut(&hdr.subscribe).ok_or(Error::Cancel)?;
+				let entry = subs
+					.get_mut(&hdr.subscribe)
+					.ok_or(Error::Stream(crate::StreamError::Cancel))?;
 				entry.open_fill(&hdr, reading)?
 			}
 		};
@@ -2252,9 +2266,9 @@ impl GroupRecv {
 						if let OpenedTarget::Fill(readers, _) = &target
 							&& readers.poll_unwanted(waiter).is_ready()
 							&& group.handle().poll_unwanted(waiter).is_ready()
-							&& group.handle().abort_unwanted(Error::Cancel)
+							&& group.handle().abort_unwanted(Error::Stream(crate::StreamError::Cancel))
 						{
-							Poll::Ready(Err(Error::Cancel))
+							Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
 						} else {
 							Poll::Pending
 						}
@@ -2292,7 +2306,7 @@ impl GroupRecv {
 				}
 				ended
 			}
-			Err(err @ (Error::Cancel | Error::Stream(crate::StreamError::Cancel))) => {
+			Err(err @ Error::Stream(crate::StreamError::Cancel)) => {
 				let _ = group.abort(err);
 				Ok(())
 			}
@@ -2975,8 +2989,7 @@ impl RecvBandwidth {
 							let err = lite::error::control(&mut self.subscriber.session.clone(), err);
 							match &err {
 								// The session or the peer ended it cleanly.
-								Error::Cancel
-								| Error::Stream(crate::StreamError::Cancel)
+								Error::Stream(crate::StreamError::Cancel)
 								| Error::Session(crate::SessionError::Cancel) => {
 									tracing::debug!(%err, "probe stream cancelled")
 								}
@@ -3395,7 +3408,7 @@ impl TracksRecv {
 		}
 		ready!(self.gate.poll_ready(waiter));
 		if self.gate.poll_denied(waiter).is_ready() {
-			return Poll::Ready(Err(Error::Unauthorized));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		}
 		let version = source.subscriber.version;
 		let stream = match &mut self.stream {
@@ -3784,7 +3797,7 @@ impl DatagramServe {
 				return Poll::Ready(Err(Error::from_transport(err)));
 			}
 			if self.poll_unused(waiter).is_ready() {
-				return Poll::Ready(Err(Error::Cancel));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)));
 			}
 			match &mut self.state {
 				DatagramState::Open { request } => {
@@ -3960,7 +3973,7 @@ impl DatagramServe {
 		}
 	}
 
-	/// The subscriber priority once it differs from `sent`, or [`Error::Cancel`] once nobody
+	/// The subscriber priority once it differs from `sent`, or `Error::Stream(StreamError::Cancel)` once nobody
 	/// reads the track. While only passive readers remain, the priority reads `None` but the
 	/// track stays: park until demand returns or they leave.
 	fn poll_demand(producer: &datagram::Producer, waiter: &kio::Waiter, sent: i8) -> Poll<Result<i8, Error>> {
@@ -3968,7 +3981,7 @@ impl DatagramServe {
 			match ready!(producer.poll_priority(waiter, Some(sent))) {
 				Some(next) => return Poll::Ready(Ok(next)),
 				// Atomic with a reader joining, whose priority the next pass reads.
-				None if producer.close_unused() => return Poll::Ready(Err(Error::Cancel)),
+				None if producer.close_unused() => return Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel))),
 				None => {
 					if producer.poll_priority(waiter, None).is_pending() && producer.poll_unused(waiter).is_pending() {
 						return Poll::Pending;
@@ -4036,7 +4049,7 @@ impl kio::Task for DatagramServe {
 	fn poll(&mut self, waiter: &kio::Waiter) -> Poll<()> {
 		// Checked before the auth wait too, so an abandoned request never parks on a token.
 		if self.poll_unused(waiter).is_ready() {
-			self.abort(Error::Cancel);
+			self.abort(Error::Stream(crate::StreamError::Cancel));
 			return Poll::Ready(());
 		}
 		ready!(self.gate.poll_ready(waiter));
@@ -4049,7 +4062,7 @@ impl kio::Task for DatagramServe {
 			&& self.closed.poll_ending(waiter).is_pending()
 		{
 			tracing::info!(broadcast = %self.subscriber.log_path(&self.path), track = %self.name(), "datagrams no longer authorized");
-			self.abort(Error::Unauthorized);
+			self.abort(Error::Stream(crate::StreamError::Unauthorized));
 			return Poll::Ready(());
 		}
 		let err = match ready!(self.poll_serve(waiter)) {
@@ -4586,7 +4599,10 @@ mod tests {
 		fetches.push(req, &track.consume());
 		fetches.poll(&sub, start.saturating_add(crate::tail::GRACE), &kio::Waiter::noop());
 		assert!(fetches.held.is_empty());
-		assert!(matches!(fetching.now_or_never(), Some(Err(Error::NotFound))));
+		assert!(matches!(
+			fetching.now_or_never(),
+			Some(Err(Error::Stream(crate::StreamError::NotFound)))
+		));
 	}
 
 	/// A floor lowered by an update, or a fresh SUBSCRIBE starting below earlier arrivals,
@@ -4863,7 +4879,7 @@ mod tests {
 		assert_eq!(fetches.polled - polled, 2);
 		assert_eq!(fetches.held.len(), 1);
 		assert!(fetches.held.contains_key(&3));
-		track.abort(Error::Cancel).unwrap();
+		track.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		fetches.poll(&sub, start, &waiter);
 		assert!(fetches.held.is_empty(), "closure releases all remaining held groups");
 	}
@@ -5022,7 +5038,7 @@ mod tests {
 			fn poll(&mut self, sub: &Sub, now: crate::clock::Instant, waiter: &kio::Waiter) {
 				let Sub::Active(active) = sub else {
 					for (req, _) in self.held.drain(..) {
-						req.reject(Error::NotFound);
+						req.reject(Error::Stream(crate::StreamError::NotFound));
 					}
 					self.fold.set(None);
 					return;
@@ -5042,9 +5058,11 @@ mod tests {
 					// wake channel rather than giving it the new per-group index.
 					match feed.poll_group(key, waiter) {
 						Poll::Ready(Ok(Some(_))) => drop(req),
-						Poll::Ready(Ok(None)) => req.reject(Error::NotFound),
+						Poll::Ready(Ok(None)) => req.reject(Error::Stream(crate::StreamError::NotFound)),
 						Poll::Ready(Err(err)) => req.reject(err),
-						Poll::Pending if !missing || folds.is_some_and(|at| at <= now) => req.reject(Error::NotFound),
+						Poll::Pending if !missing || folds.is_some_and(|at| at <= now) => {
+							req.reject(Error::Stream(crate::StreamError::NotFound))
+						}
 						Poll::Pending => {
 							fold = fold.into_iter().chain(folds).min();
 							self.held.push((req, feed));
@@ -6188,7 +6206,10 @@ mod tests {
 		assert_eq!(watch.read().first_group(), Some(3));
 
 		subscriber.subscribes.lock().remove(&7);
-		assert!(matches!(group.poll_serve(&waiter), Poll::Ready(Err(Error::Cancel))));
+		assert!(matches!(
+			group.poll_serve(&waiter),
+			Poll::Ready(Err(Error::Stream(crate::StreamError::Cancel)))
+		));
 		assert!(!watch.read().is_reading());
 	}
 
@@ -7108,7 +7129,7 @@ mod tests {
 
 			// The reset lands: the reader already handed the original waits on the held stream
 			// rather than failing, and continues on it from its frame once it takes the group.
-			first.abort(Error::Cancel).unwrap();
+			first.abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 			assert!(original.poll_read_frame(&waiter).is_pending());
 			let res = kio::wait(|waiter| duplicate.poll_serve(waiter)).await;
 			assert!(res.is_ok(), "{res:?}");
@@ -8708,7 +8729,13 @@ mod tests {
 		let _ = kio::Task::poll(&mut running, &waiter);
 		assert!(running.finished.is_none(), "the finished copy outlived its grant");
 		let closed = track.poll_closed(&waiter);
-		assert!(matches!(closed, Poll::Ready(Err(Error::Unauthorized))), "{closed:?}");
+		assert!(
+			matches!(
+				closed,
+				Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)))
+			),
+			"{closed:?}"
+		);
 	}
 
 	/// A finished copy's reader waiting on a time its probes can't ask, the last key, is failed
@@ -9776,7 +9803,7 @@ mod tests {
 			match seq {
 				// The last stream stays parked, proving the keys below it empty.
 				99 => kept = Some(ticket),
-				_ => entry.withdraw(ticket, &Error::Cancel),
+				_ => entry.withdraw(ticket, &Error::Stream(crate::StreamError::Cancel)),
 			}
 		}
 		assert!(kept.is_some());
@@ -9798,7 +9825,7 @@ mod tests {
 		let (_early_wait, early) = entry.park(&header(1), 1, None, now);
 		let (_late_wait, late) = entry.park(&header(2), 2, None, now);
 		let (_kept_wait, kept) = entry.park(&header(3), 3, None, now);
-		entry.withdraw(early, &Error::Cancel);
+		entry.withdraw(early, &Error::Stream(crate::StreamError::Cancel));
 
 		let track = crate::track::Producer::new(
 			Arc::new(crate::broadcast::Info::default()),
@@ -9826,7 +9853,7 @@ mod tests {
 		opened.sort_unstable();
 		assert_eq!(opened, [late, kept], "nothing opened for the withdrawn header");
 
-		entry.withdraw(late, &Error::Evicted);
+		entry.withdraw(late, &Error::Stream(crate::StreamError::Evicted));
 		let opened = match entry.parked.as_ref().unwrap().write() {
 			Ok(state) => state.opened.keys().copied().collect::<Vec<_>>(),
 			Err(_) => panic!("the entry holds the parked streams"),
@@ -10048,7 +10075,10 @@ mod tests {
 		let mut tracks = consumer.tracks().unwrap();
 
 		assert!(kio::Task::poll(&mut serve, &kio::Waiter::noop()).is_pending());
-		assert!(matches!(tracks.next().now_or_never(), Some(Err(Error::Unauthorized))));
+		assert!(matches!(
+			tracks.next().now_or_never(),
+			Some(Err(Error::Stream(crate::StreamError::Unauthorized)))
+		));
 		assert_eq!(session.log.bi_opens(), 0);
 	}
 
@@ -10068,7 +10098,10 @@ mod tests {
 
 		auth.handle().authorize(&crate::auth::Grant::default());
 		assert!(kio::Task::poll(&mut serve, &kio::Waiter::noop()).is_pending());
-		assert!(matches!(tracks.next().now_or_never(), Some(Err(Error::Unauthorized))));
+		assert!(matches!(
+			tracks.next().now_or_never(),
+			Some(Err(Error::Stream(crate::StreamError::Unauthorized)))
+		));
 		assert_eq!(session.log.resets(), vec![crate::StreamError::Unauthorized.to_code()]);
 		assert!(session.log.closes().is_empty());
 	}
@@ -10626,7 +10659,10 @@ mod tests {
 	#[kio::test]
 	async fn internal_cancel_without_a_recorded_session_end_is_cancel() {
 		let h = Harness::new(VERSION);
-		assert!(matches!(h.serve.subscriber.end_reason(), Error::Cancel));
+		assert!(matches!(
+			h.serve.subscriber.end_reason(),
+			Error::Stream(crate::StreamError::Cancel)
+		));
 	}
 
 	#[kio::test]
@@ -14646,8 +14682,8 @@ impl TrackServe {
 					if self.subscriber.version.keeps_subscribe_open() {
 						// On lite-07, a clean FIN means "no further updates; deliver what was
 						// requested", so cancelling an active subscription must reset it instead.
-						active.stream.writer.abort(&Error::Cancel);
-						active.stream.reader.abort(&Error::Cancel);
+						active.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
+						active.stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 					} else if active.stream.writer.is_flushed() {
 						// A FIN would cut short an update still waiting on credit: dropping the
 						// stream resets it instead.
@@ -15308,7 +15344,9 @@ impl FinishedServe {
 					}
 					// Its readers stop asking, so the time is asked again only for a later one.
 					(None, Some(refused)) => {
-						let err = refused.get(&time).map_or(Error::NotFound, Refusal::error);
+						let err = refused
+							.get(&time)
+							.map_or(Error::Stream(crate::StreamError::NotFound), Refusal::error);
 						tracing::debug!(track = %serve.name, time, %err, "time probe failed");
 						serving.refuse_time(time, err);
 					}
@@ -15404,7 +15442,7 @@ impl FinishedServe {
 				.serving
 				.take()
 				.expect("checked above")
-				.abort_unwanted(Error::Cancel)
+				.abort_unwanted(Error::Stream(crate::StreamError::Cancel))
 			{
 				Ok(()) => {
 					tracing::debug!(broadcast = %serve.subscriber.log_path(&serve.path), track = %serve.name, "finished track released");
@@ -15571,7 +15609,7 @@ impl TrackServeRun {
 	/// upstream subscription and fetches, leaving the rest of the session alone.
 	fn revoke(&mut self) {
 		if let Some(datagrams) = &mut self.datagrams {
-			datagrams.end(Err(Error::Unauthorized));
+			datagrams.end(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		}
 		self.revoke_finished();
 		match std::mem::replace(&mut self.state, TrackRunState::Done) {
@@ -15583,28 +15621,33 @@ impl TrackServeRun {
 				..
 			} => {
 				// Each fetch sent alongside resets itself as it drops, seeing the denial.
-				known.resolve(Err(Error::Unauthorized));
+				known.resolve(Err(Error::Stream(crate::StreamError::Unauthorized)));
 				for fill in pending_fills {
-					fill.refuse(Error::Unauthorized);
+					fill.refuse(Error::Stream(crate::StreamError::Unauthorized));
 				}
 				if let Some(request) = request {
-					request.reject(Error::Unauthorized);
+					request.reject(Error::Stream(crate::StreamError::Unauthorized));
 				}
 				// Reset like a live one.
 				if let Some(pipelined) = pipelined {
-					pipelined.abort(&self.serve, &Error::Unauthorized);
+					pipelined.abort(&self.serve, &Error::Stream(crate::StreamError::Unauthorized));
 				}
 			}
 			TrackRunState::Serve(serve_loop) => {
-				let _ = serve_loop.serving.abort(Error::Unauthorized);
+				let _ = serve_loop
+					.serving
+					.abort(Error::Stream(crate::StreamError::Unauthorized));
 				// Reset rather than finish, so the publisher reads a revocation instead of
 				// a routine unsubscribe. A SUBSCRIBE still opening is on the wire too.
 				if let Sub::Active(active) = serve_loop.sub {
 					self.serve.subscriber.remove_subscribe(active.id);
-					active.stream.writer.abort(&Error::Unauthorized);
+					active
+						.stream
+						.writer
+						.abort(&Error::Stream(crate::StreamError::Unauthorized));
 				}
 				if let ServeMode::Establish(establish) = serve_loop.mode {
-					establish.abort(&Error::Unauthorized);
+					establish.abort(&Error::Stream(crate::StreamError::Unauthorized));
 				}
 				// Each fetch in flight resets itself as it drops, seeing the same denial.
 			}
@@ -15617,7 +15660,7 @@ impl TrackServeRun {
 		tracing::info!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "subscription no longer authorized");
 		// Each fetch in flight resets itself as it drops, seeing the denial.
 		if let Some(serving) = self.finished.take().and_then(|finished| finished.serving) {
-			let _ = serving.abort(Error::Unauthorized);
+			let _ = serving.abort(Error::Stream(crate::StreamError::Unauthorized));
 		}
 	}
 }
@@ -15629,8 +15672,8 @@ impl TrackServeRun {
 		// On lite-07, a clean FIN means "deliver what was requested and close when done", so
 		// ending an unfinished subscription must abort it rather than FIN it.
 		if !finished && version.keeps_subscribe_open() {
-			active.stream.writer.abort(&Error::Cancel);
-			active.stream.reader.abort(&Error::Cancel);
+			active.stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
+			active.stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 			return false;
 		}
 		// A FIN would cut short an update still waiting on credit: dropping the stream resets it
@@ -15661,13 +15704,13 @@ impl TrackServeRun {
 			};
 			let pending = request.as_ref().expect("request pending");
 			ready!(crate::util::poll_unwanted(&mut pending.demand(), waiter));
-			if pending.reject_unwanted(Error::Cancel) {
+			if pending.reject_unwanted(Error::Stream(crate::StreamError::Cancel)) {
 				if let TrackRunState::Info { pipelined, known, .. } =
 					std::mem::replace(&mut self.state, TrackRunState::Done)
 				{
-					known.resolve(Err(Error::Cancel));
+					known.resolve(Err(Error::Stream(crate::StreamError::Cancel)));
 					if let Some(pipelined) = pipelined {
-						pipelined.abort(&self.serve, &Error::Cancel);
+						pipelined.abort(&self.serve, &Error::Stream(crate::StreamError::Cancel));
 					}
 				}
 				return Poll::Ready(());
@@ -15843,7 +15886,10 @@ impl TrackServeRun {
 					};
 
 					match teardown {
-						ServeEnd::Idle => match serve_loop.serving.abort_unwanted(Error::Cancel) {
+						ServeEnd::Idle => match serve_loop
+							.serving
+							.abort_unwanted(Error::Stream(crate::StreamError::Cancel))
+						{
 							Ok(()) => {
 								tracing::debug!(broadcast = %self.serve.subscriber.log_path(&self.serve.path), track = %self.serve.name, "track released (idle)");
 							}
@@ -15907,11 +15953,11 @@ impl TrackServeRun {
 					}
 					// Nobody reads the stream track: a datagram reader left behind asks again.
 					if let Some(datagrams) = &mut self.datagrams {
-						datagrams.end(Err(Error::Cancel));
+						datagrams.end(Err(Error::Stream(crate::StreamError::Cancel)));
 					}
 
 					if let ServeMode::Establish(establish) = serve_loop.mode {
-						establish.abort(&Error::Cancel);
+						establish.abort(&Error::Stream(crate::StreamError::Cancel));
 					}
 
 					if let Sub::Active(active) = serve_loop.sub {
@@ -16372,7 +16418,7 @@ impl FeedFetches {
 			}
 			// Never coming is a miss; a group given up keeps the error it was given up with.
 			let decided = match verdict {
-				Poll::Ready(res) => Some((key, res.err().unwrap_or(Error::NotFound))),
+				Poll::Ready(res) => Some((key, res.err().unwrap_or(Error::Stream(crate::StreamError::NotFound)))),
 				Poll::Pending => None,
 			};
 			settled.push((held.fill, decided, gone));
@@ -16569,7 +16615,7 @@ impl ServeLoop {
 		let ServeMode::Establish(est) = std::mem::replace(&mut self.mode, ServeMode::Select) else {
 			unreachable!()
 		};
-		est.abort(&Error::Cancel);
+		est.abort(&Error::Stream(crate::StreamError::Cancel));
 		self.held = None;
 		self.serving.seen_subscription(None);
 	}
@@ -17642,7 +17688,7 @@ impl Drop for FetchServeRun {
 			.auth
 			.allows(crate::auth::Direction::Subscribe, self.serve.path.as_str())
 		{
-			false => Error::Unauthorized,
+			false => Error::Stream(crate::StreamError::Unauthorized),
 			true => match info_failed(&self.info) {
 				Some(err) => err,
 				None => return,
@@ -17678,8 +17724,8 @@ impl Drop for FetchServeRun {
 /// End a FETCH we no longer want, on both halves. A dropped read half stops with the
 /// transport's code 0, which the publisher reads as INTERNAL_ERROR and reports as a fault.
 fn cancel(mut stream: Stream<Transport, Version>) {
-	stream.reader.abort(&Error::Cancel);
-	stream.writer.abort(&Error::Cancel);
+	stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
+	stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 }
 
 impl kio::Task for FetchServeRun {
@@ -17931,7 +17977,10 @@ impl kio::Task for FetchServeRun {
 						{
 							return Poll::Pending;
 						}
-						if !producer.handle().abort_unwanted(Error::Cancel) {
+						if !producer
+							.handle()
+							.abort_unwanted(Error::Stream(crate::StreamError::Cancel))
+						{
 							continue;
 						}
 						tracing::debug!(track = %self.serve.name, group = self.group, "fetch abandoned");
@@ -18119,12 +18168,12 @@ impl Drop for SubFillRun {
 			.auth
 			.allows(crate::auth::Direction::Subscribe, self.serve.path.as_str())
 		{
-			false => Some(Error::Unauthorized),
+			false => Some(Error::Stream(crate::StreamError::Unauthorized)),
 			true => info_failed(&self.info),
 		};
 		let req = self.take_unaccepted();
 		self.serve.subscriber.remove_subscribe(self.id);
-		let abort = err.as_ref().unwrap_or(&Error::Cancel);
+		let abort = err.as_ref().unwrap_or(&Error::Stream(crate::StreamError::Cancel));
 		match std::mem::replace(&mut self.state, SubFillState::Done) {
 			SubFillState::Send { mut stream, .. } => {
 				stream.writer.abort(abort);
@@ -18161,11 +18210,11 @@ impl kio::Task for SubFillRun {
 				self.serve.subscriber.remove_subscribe(self.id);
 				match std::mem::replace(&mut self.state, SubFillState::Done) {
 					SubFillState::Send { mut stream, .. } => {
-						stream.writer.abort(&Error::Cancel);
-						stream.reader.abort(&Error::Cancel);
+						stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
+						stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 					}
 					SubFillState::Active { mut stream, .. } => {
-						stream.reader.abort(&Error::Cancel);
+						stream.reader.abort(&Error::Stream(crate::StreamError::Cancel));
 					}
 					SubFillState::Open { .. } | SubFillState::Drain { .. } | SubFillState::Done => {}
 				}
@@ -18329,7 +18378,7 @@ impl kio::Task for SubFillRun {
 									tail.account(key..key.saturating_add(1), now);
 								}
 								if let Some(req) = self.take_unaccepted() {
-									req.reject(Error::NotFound);
+									req.reject(Error::Stream(crate::StreamError::NotFound));
 								}
 							}
 						}
@@ -18355,7 +18404,7 @@ impl kio::Task for SubFillRun {
 									tail.account(key..key.saturating_add(1), now);
 								}
 								if let Some(req) = self.take_unaccepted() {
-									req.reject(Error::NotFound);
+									req.reject(Error::Stream(crate::StreamError::NotFound));
 								}
 							}
 						}
@@ -18373,7 +18422,7 @@ impl kio::Task for SubFillRun {
 							};
 							if settled {
 								if let Some(req) = self.take_unaccepted() {
-									req.reject(Error::NotFound);
+									req.reject(Error::Stream(crate::StreamError::NotFound));
 								}
 								self.serve.subscriber.remove_subscribe(self.id);
 								self.state = SubFillState::Done;
@@ -18422,7 +18471,7 @@ impl kio::Task for SubFillRun {
 					let key = self.group;
 					ready!(settle.poll(waiter, |tail| tail.covers(key..key.saturating_add(1))));
 					if let Some(req) = self.take_unaccepted() {
-						req.reject(Error::NotFound);
+						req.reject(Error::Stream(crate::StreamError::NotFound));
 					}
 					self.serve.subscriber.remove_subscribe(self.id);
 					self.state = SubFillState::Done;

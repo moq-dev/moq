@@ -655,8 +655,8 @@ impl Refusal {
 	/// The error a reader asking for the groups gets.
 	pub(super) fn error(&self) -> Error {
 		match &self.err {
-			StreamError::NotFound => Error::NotFound,
-			StreamError::Old => Error::Old,
+			StreamError::NotFound => Error::Stream(StreamError::NotFound),
+			StreamError::Old => Error::Stream(StreamError::Old),
 			err => Error::Stream(err.clone()),
 		}
 	}
@@ -850,16 +850,16 @@ impl Recovery {
 		}
 		self.serve.subscriber.remove_subscribe(self.id);
 		match state {
-			RecoveryState::Establish(est) => est.abort(&Error::Cancel),
+			RecoveryState::Establish(est) => est.abort(&Error::Stream(StreamError::Cancel)),
 			RecoveryState::Active {
 				mut sub,
 				finished,
 				draining: None,
 			} => {
 				if !finished {
-					sub.stream.writer.abort(&Error::Cancel);
+					sub.stream.writer.abort(&Error::Stream(StreamError::Cancel));
 				}
-				sub.stream.reader.abort(&Error::Cancel);
+				sub.stream.reader.abort(&Error::Stream(StreamError::Cancel));
 			}
 			_ => {}
 		}

@@ -498,7 +498,7 @@ mod tests {
 			other => panic!("expected Protocol Unknown(7), got {other:?}"),
 		}
 		assert!(matches!(
-			map_closed_error(moq_net::Error::Cancel.into()),
+			map_closed_error(moq_net::Error::Stream(moq_net::StreamError::Cancel).into()),
 			MoqError::Cancelled
 		));
 
@@ -976,7 +976,7 @@ impl Drop for MoqSession {
 		// live in the `closed` task and the connection state, released after
 		// this guard, off-runtime. Close-once dedup then makes those trailing drops no-ops.
 		if self.shutdown.get_mut().unwrap().is_none() {
-			self.teardown(moq_net::Error::Cancel);
+			self.teardown(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 }

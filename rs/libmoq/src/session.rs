@@ -319,7 +319,9 @@ impl Session {
 						if res.is_ok() {
 							accepted.session.clone().close().await?;
 						} else {
-							accepted.session.abort(moq_net::Error::Cancel);
+							accepted
+								.session
+								.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 							let _ = accepted.session.closed().await;
 						}
 						Ok(())
@@ -477,7 +479,7 @@ fn map_connect_error(err: moq_tokio::Error) -> Error {
 	match err {
 		// Local auth stays the dedicated C status. A scoped protocol close is `Error::Moq`
 		// so `moq_error_protocol` can recover the registry and code.
-		moq_tokio::Error::MoqNet(moq_net::Error::Unauthorized) => Error::Unauthorized,
+		moq_tokio::Error::MoqNet(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => Error::Unauthorized,
 		moq_tokio::Error::Panic => Error::Panic,
 		moq_tokio::Error::MoqNet(err) => err.into(),
 		err => match err.connect_error() {
@@ -504,7 +506,7 @@ mod tests {
 			Error::Forbidden
 		));
 		assert!(matches!(
-			map_connect_error(moq_net::Error::Unauthorized.into()),
+			map_connect_error(moq_net::Error::Stream(moq_net::StreamError::Unauthorized).into()),
 			Error::Unauthorized
 		));
 		assert!(matches!(
@@ -517,7 +519,10 @@ mod tests {
 		));
 		assert_eq!(Error::Unauthorized.code(), -34);
 		assert_eq!(Error::Forbidden.code(), -35);
-		assert_eq!(map_connect_error(moq_net::Error::Unauthorized.into()).code(), -34);
+		assert_eq!(
+			map_connect_error(moq_net::Error::Stream(moq_net::StreamError::Unauthorized).into()).code(),
+			-34
+		);
 		// A refused request's expiry is not a session close, so it has its own status.
 		let expired = map_connect_error(moq_net::Error::Expired.into());
 		assert_eq!(expired.code(), -42);

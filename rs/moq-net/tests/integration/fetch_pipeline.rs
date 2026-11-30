@@ -167,7 +167,7 @@ async fn a_refused_info_fails_the_fetch_sent_with_it() {
 	for version in VERSIONS {
 		for relays in [0, 1] {
 			let (request, ask, fetching, _held) = fetch_ahead(version, relays).await;
-			request.reject(Error::NotFound);
+			request.reject(Error::Stream(moq_net::StreamError::NotFound));
 			let res = kio::clock::timeout(TIMEOUT, fetching)
 				.await
 				.unwrap_or_else(|_| panic!("{version}, {relays} relays: the fetch never ended"))

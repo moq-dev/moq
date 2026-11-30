@@ -184,7 +184,7 @@ impl<T: Serialize> Inner<T> {
 				// A record that can't be encoded is as lost as one the group rejects: the log is
 				// missing it either way, and carrying on would present that gap as a complete log.
 				// Nothing was published, so this only has to end the track.
-				track.abort(moq_net::Error::Cancel);
+				track.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 				return Err(err);
 			}
 		};

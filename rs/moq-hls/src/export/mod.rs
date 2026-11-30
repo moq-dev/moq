@@ -4235,7 +4235,8 @@ mod tests {
 		video1.finish();
 		test.finished("video0").await;
 		// Group 2 fails once listed, so segment 1, from groups 1 to 3, can't be served whole.
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		let rendition = test.rendition("video0");
 		let mut cursor = rendition.segments();
@@ -4279,7 +4280,8 @@ mod tests {
 			video0.at(pts);
 		}
 		test.listed("video0", 2).await;
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 1);
@@ -4300,8 +4302,11 @@ mod tests {
 		video0.at(4_000);
 		video0.finish();
 		test.finished("video0").await;
-		dropped.abort(moq_net::Error::Cancel).unwrap();
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		dropped
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 
 		assert!(matches!(
 			cursor.next().await,
@@ -4392,7 +4397,8 @@ mod tests {
 
 		let mut cursor = test.rendition("video0").segments();
 		assert_eq!(cursor.peek().await.unwrap().unwrap().segment, 0);
-		lost.abort(moq_net::Error::Cancel).unwrap();
+		lost.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		video0.at(4_000);
 		test.listed("video0", 1).await;
 		assert!(matches!(

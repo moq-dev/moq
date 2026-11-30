@@ -97,8 +97,8 @@ async fn a_half_read_frame_refetches_whole_and_skips_what_was_read() {
 		.session(stats::SessionInfo::new(moq_net::Path::from_static("")));
 	let _b_to_e = connect_mock(options).await;
 	settle().await;
-	a_to_e.server.abort(Error::Cancel);
-	a_to_e.client.abort(Error::Cancel);
+	a_to_e.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	a_to_e.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 	settle().await;
 
 	writing.write(payload[HALF..].to_vec()).unwrap();

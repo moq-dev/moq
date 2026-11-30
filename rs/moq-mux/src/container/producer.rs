@@ -1768,7 +1768,7 @@ mod tests {
 			producer.write(frame(ms * 1000, keyframe)).unwrap();
 		}
 		let mut group = reader.recv_group().await.unwrap().expect("the first group");
-		producer.abort(moq_net::Error::Cancel);
+		producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 
 		while group.read_frame().await.unwrap().is_some() {}
 		let end = moq_net::Timestamp::from_millis(100)

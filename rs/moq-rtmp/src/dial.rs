@@ -872,7 +872,7 @@ mod tests {
 			assert!(matches!(futures::poll!(pull.as_mut()), std::task::Poll::Ready(Err(_))));
 			drop(pull);
 			assert_eq!(start.elapsed(), crate::server::PUBLISH_IDLE_TIMEOUT);
-			publisher.abort(moq_net::Error::Cancel);
+			publisher.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 	}
 	#[tokio::test(start_paused = true)]

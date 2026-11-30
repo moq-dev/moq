@@ -711,7 +711,7 @@ impl Model {
 						if copy.given_up.contains(&group) {
 							fill.refuse_groups(group..group + 1, Error::Stream(GIVE_UP));
 						} else if written == 0 || written < from || held.into_iter().any(|part| part.from <= from) {
-							fill.refuse_groups(group..group + 1, Error::NotFound);
+							fill.refuse_groups(group..group + 1, Error::Stream(StreamError::NotFound));
 						} else if let Ok(Some(writer)) = fill.accept(group, None) {
 							// The fill starts at the frame its readers want, which may not exist yet.
 							copy.groups.entry(group).or_default().push(Part {
@@ -723,7 +723,7 @@ impl Model {
 						}
 					}
 					if end > GROUPS {
-						fill.refuse_groups(GROUPS.max(start)..end, Error::NotFound);
+						fill.refuse_groups(GROUPS.max(start)..end, Error::Stream(StreamError::NotFound));
 					}
 				}
 			}

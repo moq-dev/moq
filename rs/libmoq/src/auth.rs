@@ -119,7 +119,7 @@ impl Auth {
 				changed = kio::wait(|waiter| watch.poll_changed(waiter)) => match changed {
 					Ok(grant) => grant,
 					// Nothing will change the grant again: the session closed, or failed.
-					Err(moq_net::Error::Cancel | moq_net::Error::Closed) => return Ok(()),
+					Err(moq_net::Error::Stream(moq_net::StreamError::Cancel) | moq_net::Error::Closed) => return Ok(()),
 					Err(err) => return Err(err.into()),
 				},
 			};
@@ -337,7 +337,7 @@ pub unsafe extern "C" fn moq_credential_answered(
 				tokio::select! {
 					biased;
 					// Only an error, once the handle's sender drops.
-					_ = freed.changed() => Err(Error::Moq(moq_net::Error::Cancel)),
+					_ = freed.changed() => Err(Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Cancel))),
 					answered = credential.answered() => answered.map_err(Error::from),
 				}
 			})

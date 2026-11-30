@@ -300,7 +300,7 @@ async fn replacement(version: &str) {
 	assert!(new_frame.starts_with("B:"), "fresh subscription read {new_frame}");
 
 	// A still serves its held reader. Withdrawing B reveals A to fresh readers too.
-	second_connection.abort(moq_net::Error::Cancel);
+	second_connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	drop(second);
 	drop(second_origin);
 	changed(&mut catalog_follow).await;

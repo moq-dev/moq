@@ -1448,7 +1448,7 @@ impl Drop for Handshake {
 	fn drop(&mut self) {
 		if let Some(inner) = self.inner.take() {
 			tracing::warn!("Handshake dropped without ok() or close(); rejecting the session");
-			inner.close(Error::Cancel);
+			inner.close(Error::Stream(crate::StreamError::Cancel));
 		}
 	}
 }
@@ -2032,7 +2032,10 @@ mod tests {
 		for (err, failed) in [
 			(Error::GoingAway, None),
 			(Error::Session(SessionError::Cancel), None),
-			(Error::Unauthorized, Some(stats::Failure::Application)),
+			(
+				Error::Stream(crate::StreamError::Unauthorized),
+				Some(stats::Failure::Application),
+			),
 		] {
 			let registry = stats::Registry::new(Default::default());
 			let session = FakeSession::new(ALPN_22, [ietf_setup(ietf::Version::Draft22, None)]);

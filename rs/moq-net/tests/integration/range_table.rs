@@ -470,8 +470,12 @@ async fn run(case: &Case, mode: Mode) -> Result<bool, String> {
 			// dies and the live group goes on.
 			_links.push(link(&relay_b, &front, Some(1_000)).await);
 			settle().await;
-			a_to_front.server.abort(moq_net::Error::Cancel);
-			a_to_front.client.abort(moq_net::Error::Cancel);
+			a_to_front
+				.server
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+			a_to_front
+				.client
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			if let Some(live) = live {
 				source.write_tail(case, live);
 			}

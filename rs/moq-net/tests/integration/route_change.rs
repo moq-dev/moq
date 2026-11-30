@@ -183,21 +183,21 @@ impl Topology {
 		match trigger {
 			Trigger::Disconnect => {
 				let pair = self.a_to_r.take().unwrap();
-				pair.server.abort(Error::Cancel);
-				pair.client.abort(Error::Cancel);
+				pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			}
 			Trigger::Unannounce => {
 				let pair = self.p_to_a.take().unwrap();
-				pair.server.abort(Error::Cancel);
-				pair.client.abort(Error::Cancel);
+				pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			}
 			Trigger::BetterRoute => {
 				self.direct = Some(link(self.version, &self.publisher, &self.subscriber).await);
 			}
 			Trigger::BetterRouteDies => {
 				let pair = self.direct.take().unwrap();
-				pair.server.abort(Error::Cancel);
-				pair.client.abort(Error::Cancel);
+				pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			}
 		}
 		settle().await;
@@ -453,12 +453,12 @@ async fn route_dies_across_identities(version: &str, trigger: Trigger) {
 
 	match trigger {
 		Trigger::Disconnect => {
-			a_to_r.server.abort(Error::Cancel);
-			a_to_r.client.abort(Error::Cancel);
+			a_to_r.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			a_to_r.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		Trigger::Unannounce => {
-			p_to_a.server.abort(Error::Cancel);
-			p_to_a.client.abort(Error::Cancel);
+			p_to_a.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			p_to_a.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		other => panic!("unexpected loss trigger: {other:?}"),
 	}
@@ -776,8 +776,8 @@ async fn lagging_route_dies(version: Version) {
 	}
 	let group = group.finish().unwrap();
 
-	a_r.server.abort(Error::Cancel);
-	a_r.client.abort(Error::Cancel);
+	a_r.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	a_r.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 	settle().await;
 	for (key, frame) in (2..FRAMES)
 		.map(|frame| (1, frame))
@@ -867,8 +867,8 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 		}
 		group.finish().unwrap();
 		if key == O_NOTICES {
-			o_m1.server.abort(Error::Cancel);
-			o_m1.client.abort(Error::Cancel);
+			o_m1.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			o_m1.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 		}
 		if key == E_NOTICES {
 			// Off the group boundary, so no group's age sits on the budget.
@@ -876,8 +876,8 @@ async fn undetected_outage(budget: Duration) -> BTreeMap<u64, Vec<String>> {
 			// The groups `O` asks for again reach it newest first, as a congested `P` sends
 			// a descending track.
 			p_o.server_transport.hold_unis();
-			m1_e.server.abort(Error::Cancel);
-			m1_e.client.abort(Error::Cancel);
+			m1_e.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			m1_e.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			kio::clock::sleep(STEP).await;
 			p_o.server_transport.release_unis_by_priority();
 		}
@@ -1011,8 +1011,8 @@ async fn redundant_pair_follows_the_next_identity(version: &str, loss: Loss) {
 	let link = link.unwrap();
 	let kept = match loss {
 		Loss::Unreachable => {
-			link.server.abort(Error::Cancel);
-			link.client.abort(Error::Cancel);
+			link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			None
 		}
 		// Keep the session and its origin up: only the broadcast goes.
@@ -1118,8 +1118,8 @@ async fn replaced_behind_a_relay(version: &str) {
 			if key == 1 && frame == FRAMES / 2 {
 				let replica = replicas.remove(0);
 				let link = replica.link.as_ref().unwrap();
-				link.server.abort(Error::Cancel);
-				link.client.abort(Error::Cancel);
+				link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+				link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 				dead = Some(replica);
 				settle().await;
 			}
@@ -1228,8 +1228,8 @@ async fn compression_changes_behind_a_relay(compress: bool) {
 		if key == 1 {
 			let replica = replicas.remove(0);
 			let link = replica.link.as_ref().unwrap();
-			link.server.abort(Error::Cancel);
-			link.client.abort(Error::Cancel);
+			link.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+			link.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 			dead = Some(replica);
 			settle().await;
 		}
@@ -1337,7 +1337,7 @@ async fn producer_replaced(version: &str) {
 
 	// The encoder restarts: the old producer goes away mid-broadcast, and the resumed
 	// subscription asks for the track again.
-	first.abort(Error::Cancel).unwrap();
+	first.abort(Error::Stream(moq_net::StreamError::Cancel)).unwrap();
 	let second = kio::clock::timeout(Duration::from_secs(10), producers.next())
 		.await
 		.expect("the track was not requested again")

@@ -1190,9 +1190,10 @@ impl Publish {
 	/// until its ranges change, as serving it failed.
 	pub fn group_request_abort(&mut self, request: Id, _error_code: u16) -> Result<(), Error> {
 		let request = self.group_request.remove(request).ok_or(Error::NotFound)?;
-		request
-			.fill
-			.refuse_groups(request.start..request.start + 1, moq_net::Error::NotFound);
+		request.fill.refuse_groups(
+			request.start..request.start + 1,
+			moq_net::Error::Stream(moq_net::StreamError::NotFound),
+		);
 		Ok(())
 	}
 
@@ -1206,7 +1207,7 @@ impl Publish {
 		let groups = request.start..request.start + 1;
 		match fill.is_time_start() {
 			true => fill.drop_groups(groups),
-			false => fill.refuse_groups(groups, moq_net::Error::NotFound),
+			false => fill.refuse_groups(groups, moq_net::Error::Stream(moq_net::StreamError::NotFound)),
 		}
 		Ok(())
 	}

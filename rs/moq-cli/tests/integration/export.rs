@@ -566,7 +566,7 @@ async fn the_same_identity_within_the_follow_continues() {
 	let old = relay.origin.request("demo", None).await.unwrap();
 	assert_eq!(old.info().identity.as_ref(), Some(&identity));
 	let clock = catalog.snapshot().sync.clock;
-	connection.abort(moq_net::Error::Cancel);
+	connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	connection.closed().await.unwrap();
 	kio::clock::timeout(TIMEOUT, old.closed())
 		.await

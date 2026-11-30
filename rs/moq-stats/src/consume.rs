@@ -48,7 +48,7 @@ impl Consumer {
 	}
 
 	/// Subscribe to bucket `bucket`'s track; see [`Self::totals`]. The first read
-	/// fails with [`NotFound`](moq_net::Error::NotFound) unless the bucket is
+	/// fails with [`NotFound`](moq_net::StreamError::NotFound) unless the bucket is
 	/// listed.
 	#[cfg(test)]
 	pub(crate) async fn bucket(&self, bucket: impl Into<Path>) -> Result<BucketConsumer> {

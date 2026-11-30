@@ -58,7 +58,10 @@ async fn fetch_group(
 		return Ok((track.fetch_group(start, None).await?, None));
 	}
 	let mut subscriber = track.subscribe(None).await?;
-	let group = subscriber.newest_group().await?.ok_or(moq_net::Error::NotFound)?;
+	let group = subscriber
+		.newest_group()
+		.await?
+		.ok_or(moq_net::Error::Stream(moq_net::StreamError::NotFound))?;
 	Ok((group, Some(subscriber)))
 }
 

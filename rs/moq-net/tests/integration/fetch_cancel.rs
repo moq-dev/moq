@@ -142,7 +142,9 @@ async fn abandoned_fetch_reaches_the_publisher(version: &str, relays: u64, stage
 			kio::clock::sleep(Duration::from_secs(1)).await;
 
 			// The publisher can no longer serve it, so only a cached copy answers.
-			group.abort(moq_net::Error::Cancel).unwrap();
+			group
+				.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+				.unwrap();
 			let mut fetched = kio::clock::timeout(Duration::from_secs(5), track.fetch_group(0, None))
 				.await
 				.unwrap_or_else(|_| panic!("{ctx}: the refetch stalled"))
@@ -206,7 +208,9 @@ async fn a_refetch_within_the_linger_stays_on_the_relay(version: &str) {
 	assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"segment");
 	drop(fetched);
 	// The publisher lets the group go, so only another FETCH would bring it back.
-	group.abort(moq_net::Error::Cancel).unwrap();
+	group
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		.unwrap();
 
 	// The track goes unread between segments, well inside the linger.
 	kio::clock::sleep(Duration::from_secs(5)).await;

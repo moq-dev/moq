@@ -398,7 +398,8 @@ impl Session {
 	/// right after NULL).
 	pub fn stop(self) {
 		self.join.abort();
-		self.connection.abort(moq_net::Error::Cancel);
+		self.connection
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		crate::block_on(async {
 			let _ = self.connection.closed().await;
 			// A clone, since `Drop` keeps the fields in place; it closes the shared endpoint.
@@ -659,7 +660,7 @@ mod tests {
 		let (session, connection) = started();
 		let completion = session.completion();
 		let status = session.status().clone();
-		connection.abort(moq_net::Error::Cancel);
+		connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		let _ = crate::block_on(connection.closed());
 		crate::block_on(forward_registered(
 			connection,

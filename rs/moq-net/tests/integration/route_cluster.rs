@@ -29,8 +29,8 @@ const FRAMES: u64 = 4;
 
 /// Close a session at both ends, as a dropped connection does.
 fn cut(pair: &MockPair) {
-	pair.server.abort(Error::Cancel);
-	pair.client.abort(Error::Cancel);
+	pair.server.abort(Error::Stream(moq_net::StreamError::Cancel));
+	pair.client.abort(Error::Stream(moq_net::StreamError::Cancel));
 }
 
 /// `dialer` connects to `acceptor`, each publishing and subscribing everything, the way

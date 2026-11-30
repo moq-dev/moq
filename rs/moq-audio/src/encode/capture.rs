@@ -264,7 +264,7 @@ impl Drop for Driver {
 	fn drop(&mut self) {
 		// Dropped before `run` finished, e.g. a sibling task failed: say so rather than `Dropped`.
 		if let Some(producer) = self.producer.take() {
-			producer.abort(moq_net::Error::Cancel);
+			producer.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		// A no-op once `run` closed the state on its own terminal status.
 		publish_state(&self.state, Status::Cancelled);

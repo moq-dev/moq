@@ -1818,16 +1818,21 @@ mod test {
 		for name in [hang::Catalog::DEFAULT_NAME, moq_msf::DEFAULT_NAME] {
 			readers.push(broadcast.consume().track(name).unwrap().subscribe(None).await.unwrap());
 		}
-		catalog.abort(moq_net::Error::Unauthorized);
+		catalog.abort(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		for reader in &mut readers {
-			assert!(matches!(reader.recv_group().await, Err(moq_net::Error::Unauthorized)));
+			assert!(matches!(
+				reader.recv_group().await,
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
+			));
 		}
 		assert!(copy.finish().is_err());
 		assert!(matches!(
 			copy.modify(copy.next_timestamp()).err(),
-			Some(crate::Error::Moq(moq_net::Error::Unauthorized))
+			Some(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::Unauthorized
+			)))
 		));
-		copy.abort(moq_net::Error::Cancel);
+		copy.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	}
 
 	#[tokio::test(start_paused = true)]
@@ -1843,7 +1848,7 @@ mod test {
 			.await
 			.unwrap();
 		catalog.finish().unwrap();
-		copy.abort(moq_net::Error::Unauthorized);
+		copy.abort(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		while reader.recv_group().await.unwrap().is_some() {}
 		assert!(matches!(
 			catalog.modify(catalog.next_timestamp()).err(),
@@ -1866,14 +1871,14 @@ mod test {
 			.outputs
 			.hang
 			.clone()
-			.abort(moq_net::Error::Unauthorized)
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Unauthorized))
 			.unwrap();
 		let err = catalog.finish().unwrap_err();
 		loop {
 			match msf.recv_group().await {
 				Ok(Some(_)) => continue,
 				Ok(None) => panic!("the MSF track ended cleanly after a failed finish"),
-				Err(moq_net::Error::Unauthorized) => break,
+				Err(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)) => break,
 				Err(other) => panic!("the MSF track ended with {other} instead of the finish cause"),
 			}
 		}

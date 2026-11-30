@@ -1454,7 +1454,7 @@ impl NodePublisher {
 					.map(|path| (&mut paths, path)),
 			};
 			let Some((held, key)) = keyed else {
-				request.reject(moq_net::Error::NotFound);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 				continue;
 			};
 			// A duplicate is dropped into a retry, which finds the live track.
@@ -1476,7 +1476,7 @@ impl NodePublisher {
 		// live one here means it ended and cannot update.
 		if self.presence.contains_key(&label) {
 			if let Some(request) = request {
-				request.reject(moq_net::Error::NotFound);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 			}
 			return;
 		}
@@ -1509,7 +1509,7 @@ impl NodePublisher {
 		// Defensive only, as in `adopt_presence`.
 		if self.prefixes.contains_key(path.as_str()) {
 			if let Some(request) = request {
-				request.reject(moq_net::Error::NotFound);
+				request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 			}
 			return;
 		}
@@ -3139,7 +3139,10 @@ mod tests {
 			.expect("track")
 			.subscribe(None);
 		drive_tick().await;
-		assert!(matches!(subscribing.await, Err(moq_net::Error::NotFound)));
+		assert!(matches!(
+			subscribing.await,
+			Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))
+		));
 	}
 
 	/// Counters follow presence: a prefix held while 300 subscriptions are

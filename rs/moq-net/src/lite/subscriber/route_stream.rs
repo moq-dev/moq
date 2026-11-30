@@ -254,7 +254,7 @@ impl RouteStream {
 		// A routing peer is sent everything and sends anything, so neither grant may
 		// leave part of the tree out.
 		if routing.is_some() && !(answer.whole() && super::routed::whole(&permit)) {
-			return Poll::Ready(Err(Error::Unauthorized));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Unauthorized)));
 		}
 		for (prefix, snapshot) in self.wants.drain(..) {
 			routed.want(prefix, snapshot);

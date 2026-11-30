@@ -398,7 +398,9 @@ async fn a_first_session_closed_before_acceptance_fails_fast() {
 
 	tokens.set(vec!["new".parse().unwrap()]);
 	kio::clock::sleep(Config::default().backoff.healthy / 2).await;
-	run.servers.remove(0).abort(Error::Unauthorized);
+	run.servers
+		.remove(0)
+		.abort(Error::Stream(crate::StreamError::Unauthorized));
 	let ended = drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |_| false).await;
 	assert!(
 		matches!(ended, Some(Err(TestError::Net(_)))),
@@ -427,7 +429,9 @@ async fn an_accepted_session_establishes_the_policy() {
 		kio::clock::now() - accepted < Config::default().backoff.healthy / 10,
 		"the AUTH_OK came late"
 	);
-	run.servers.remove(0).abort(Error::Unauthorized);
+	run.servers
+		.remove(0)
+		.abort(Error::Stream(crate::StreamError::Unauthorized));
 	let ended = drive(&mut machine, &[(peer, Peer::Fail(Verdict::Retry))], &mut run, |run| {
 		run.dials.len() == 3
 	})
@@ -462,7 +466,7 @@ async fn a_silent_version_is_established_by_uptime() {
 		if healthy {
 			assert!(matches!(next_any(&mut machine).await, Action::Established(_)));
 		}
-		server.abort(Error::Unauthorized);
+		server.abort(Error::Stream(crate::StreamError::Unauthorized));
 		match next_any(&mut machine).await {
 			Action::Offline(_) => assert!(healthy, "a refusal before the bar was retried"),
 			Action::Done(res) => assert!(!healthy && res.is_err(), "a healthy session gave up: {res:?}"),
@@ -508,7 +512,9 @@ async fn an_unanswered_session_is_not_established_by_uptime() {
 	kio::clock::sleep(Config::default().backoff.healthy * 10).await;
 	let action = machine.poll(kio::clock::now(), &kio::Waiter::noop());
 	assert!(matches!(action, Action::Wait(None)), "{action:?}");
-	run.servers.remove(0).abort(Error::Unauthorized);
+	run.servers
+		.remove(0)
+		.abort(Error::Stream(crate::StreamError::Unauthorized));
 	let ended = drive(&mut machine, &[(peer, Peer::Serve)], &mut run, |_| false).await;
 	assert!(
 		matches!(ended, Some(Err(TestError::Net(_)))),
@@ -550,7 +556,7 @@ async fn a_goaway_before_healthy_establishes_the_policy() {
 
 		// The relay exits before any session it served was healthy, and stays down.
 		for server in run.servers.drain(..) {
-			server.abort(Error::Cancel);
+			server.abort(Error::Stream(crate::StreamError::Cancel));
 		}
 		let dials = run.dials.len();
 		let ended = drive(&mut machine, &[(peer, Peer::Fail(Verdict::Retry))], &mut run, |run| {
@@ -1129,7 +1135,11 @@ async fn a_handoff_restart_redials_once_until_the_session_closes() {
 /// reconnects like any other close: the policy does not judge the error's kind.
 #[kio::test]
 async fn a_session_closed_for_any_reason_reconnects() {
-	for reason in [Error::ProtocolViolation, Error::Unauthorized, Error::Expired] {
+	for reason in [
+		Error::ProtocolViolation,
+		Error::Stream(crate::StreamError::Unauthorized),
+		Error::Expired,
+	] {
 		let peer = url("tcp://peer:1/");
 		let mut machine =
 			established(Reconnect::new(Config::default(), vec![peer.clone()], kio::clock::now()).unwrap());
@@ -1721,7 +1731,9 @@ async fn dials_report_a_refusal_on_the_next_dial_until_established() {
 		!run.accepts.is_empty()
 	})
 	.await;
-	run.servers.remove(0).abort(Error::Unauthorized);
+	run.servers
+		.remove(0)
+		.abort(Error::Stream(crate::StreamError::Unauthorized));
 	drive(&mut machine, &[(peer.clone(), Peer::Serve)], &mut run, |run| {
 		run.events.contains(&"established")
 	})

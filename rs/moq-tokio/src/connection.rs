@@ -677,7 +677,7 @@ impl Shared {
 		let auth_err = match (aborted, &err) {
 			(Some(err), _) => err,
 			(None, Some(Error::MoqNet(err))) => err.clone(),
-			(None, Some(err)) if err.is_auth() => moq_net::Error::Unauthorized,
+			(None, Some(err)) if err.is_auth() => moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			(None, Some(err)) => moq_net::Error::Transport(err.to_string()),
 			(None, None) => moq_net::Error::Closed,
 		};
@@ -698,7 +698,7 @@ impl Shared {
 		let _ = self.recv_bw.set(None);
 		self.auth.abort(match auth_err {
 			// A token reads `Cancel` as its peer ending the grant cleanly.
-			moq_net::Error::Cancel => moq_net::Error::Closed,
+			moq_net::Error::Stream(moq_net::StreamError::Cancel) => moq_net::Error::Closed,
 			err => err,
 		});
 	}
@@ -1206,7 +1206,7 @@ impl Connection {
 		// Refuse redials and take the sessions under one lock: see [`CloseGuard`].
 		let taken = {
 			let mut closed = self.task.closed.lock().unwrap();
-			*closed = Some(moq_net::Error::Cancel);
+			*closed = Some(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			let state = self.state.read();
 			let session = state.lifecycle.live().map(|live| live.session.clone());
 			let predecessor = state
@@ -1530,9 +1530,9 @@ impl Connection {
 	/// The auth handle every session of this connection is built on: its tokens are
 	/// presented on each reconnect, so a route naming one keeps it, and its grant follows
 	/// the live session. It ends with the connection: the abort's or [`Error::MoqNet`]'s
-	/// error, [`moq_net::Error::Unauthorized`] for a rejection, [`moq_net::Error::Transport`]
+	/// error, `moq_net::Error::Stream(StreamError::Unauthorized)` for a rejection, [`moq_net::Error::Transport`]
 	/// for any other failure, or [`moq_net::Error::Closed`] for a stop. Never
-	/// [`moq_net::Error::Cancel`], which a token reads as its peer ending the grant cleanly.
+	/// `moq_net::Error::Stream(StreamError::Cancel)`, which a token reads as its peer ending the grant cleanly.
 	/// Aborting it ends the connection at its next reconnect, with the abort's error.
 	pub fn auth(&self) -> moq_net::auth::Handle {
 		self.auth.clone()
@@ -2154,7 +2154,9 @@ mod tests {
 		let shared = shared();
 		let state = shared.state.consume();
 		*shared.closed.lock().unwrap() = Some(moq_net::Error::App(9));
-		shared.end(Some(Error::MoqNet(moq_net::Error::Cancel)));
+		shared.end(Some(Error::MoqNet(moq_net::Error::Stream(
+			moq_net::StreamError::Cancel,
+		))));
 		let Lifecycle::Closed(failure) = &state.read().lifecycle else {
 			panic!("the loop never published its terminal snapshot")
 		};
@@ -2170,7 +2172,7 @@ mod tests {
 		);
 		let monitor = connection.monitor();
 		let initial = monitor.state();
-		connection.abort(moq_net::Error::Cancel);
+		connection.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		connection.closed().await.unwrap();
 		let final_state = monitor.state_changed(initial.revision).await.unwrap();
 		assert!(matches!(final_state.phase, Phase::Closed { .. }));
@@ -2519,7 +2521,7 @@ mod tests {
 				kio::clock::timeout(WAIT, grant.changed()).await.unwrap().unwrap();
 			}
 			outlast_fast().await;
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		}
 		drop(connection);
 		let token = token.unwrap();
@@ -2551,7 +2553,7 @@ mod tests {
 			.unwrap();
 		outlast_fast().await;
 		connection.auth().abort(moq_net::Error::App(9));
-		session.abort(moq_net::Error::Cancel);
+		session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		let closed = kio::clock::timeout(WAIT, connection.closed())
 			.await
 			.expect("the loop kept redialing on an ended auth handle");
@@ -2667,7 +2669,12 @@ mod tests {
 			verdict(Error::Connect(crate::ConnectError::Forbidden)),
 			Verdict::Settled
 		);
-		assert_eq!(verdict(Error::MoqNet(moq_net::Error::Unauthorized)), Verdict::Settled);
+		assert_eq!(
+			verdict(Error::MoqNet(moq_net::Error::Stream(
+				moq_net::StreamError::Unauthorized
+			))),
+			Verdict::Settled
+		);
 		assert_eq!(
 			verdict(Error::MoqNet(moq_net::Error::ProtocolViolation)),
 			Verdict::Retry
@@ -3026,7 +3033,7 @@ mod tests {
 		let dead = dead().await;
 		let dead = dead.socket_addrs(|| None).unwrap();
 		crate::resolve::hosts::point(HOST, dead);
-		session_b.abort(moq_net::Error::Cancel);
+		session_b.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		let state = kio::clock::timeout(WAIT, monitor.state_changed(state.revision))
 			.await
 			.unwrap()
@@ -3578,7 +3585,7 @@ mod tests {
 
 		// Past the default healthy bar, so the end redials rather than ending the loop.
 		kio::clock::sleep(Duration::from_secs(1)).await;
-		server.abort(moq_net::Error::Cancel);
+		server.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 		kio::clock::timeout(WAIT, reaches(&connection, disconnected))
 			.await
 			.unwrap()

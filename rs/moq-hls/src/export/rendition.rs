@@ -204,7 +204,9 @@ impl Media {
 	fn refusal(&self) -> Option<crate::Error> {
 		let handle = self.handle.lock().expect("media lock poisoned");
 		match handle.binding.poll_broadcast(&kio::Waiter::noop()) {
-			Poll::Ready(Err(err @ moq_mux::Error::Moq(moq_net::Error::Unauthorized))) => Some(err.into()),
+			Poll::Ready(Err(err @ moq_mux::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)))) => {
+				Some(err.into())
+			}
 			_ => None,
 		}
 	}
@@ -225,8 +227,9 @@ impl Media {
 		// The bind can be refused while this read waits. Preserve that exact identity's
 		// authorization error; other failed or disconnected references stay missing.
 		if track.is_none()
-			&& let Poll::Ready(Err(err @ moq_mux::Error::Moq(moq_net::Error::Unauthorized))) =
-				binding.poll_broadcast(&kio::Waiter::noop())
+			&& let Poll::Ready(Err(
+				err @ moq_mux::Error::Moq(moq_net::Error::Stream(moq_net::StreamError::Unauthorized)),
+			)) = binding.poll_broadcast(&kio::Waiter::noop())
 		{
 			return Poll::Ready(Err(err.into()));
 		}
@@ -2965,7 +2968,7 @@ impl Span {
 				Some(moq_net::track::Item::Gap { range, .. }) if range.end <= sequence => continue,
 				Some(moq_net::track::Item::Gap { range, error, .. }) if range.contains(&sequence) => unservable(error),
 				// Past it, or the span ended without it: it is gone.
-				_ => Ok(Err(moq_net::Error::NotFound)),
+				_ => Ok(Err(moq_net::Error::Stream(moq_net::StreamError::NotFound))),
 			});
 		}
 	}
@@ -3090,12 +3093,9 @@ fn is_unservable(err: &moq_net::Error, broadcast: &moq_net::broadcast::Consumer)
 fn is_cache_miss(err: &moq_net::Error) -> bool {
 	matches!(
 		err,
-		moq_net::Error::NotFound
-			| moq_net::Error::Old
-			| moq_net::Error::Evicted
-			| moq_net::Error::Stream(
-				moq_net::StreamError::NotFound | moq_net::StreamError::Old | moq_net::StreamError::Evicted
-			)
+		moq_net::Error::Stream(
+			moq_net::StreamError::NotFound | moq_net::StreamError::Old | moq_net::StreamError::Evicted
+		)
 	)
 }
 
@@ -3105,7 +3105,11 @@ fn is_cache_miss(err: &moq_net::Error) -> bool {
 /// unservable. A session-scoped cancellation alone can leave its publisher live,
 /// so it only counts once the bound broadcast closed.
 fn is_gone_publisher(err: &moq_net::Error, broadcast: &moq_net::broadcast::Consumer) -> bool {
-	broadcast.is_closed() || matches!(err, moq_net::Error::Dropped | moq_net::Error::Cancel)
+	broadcast.is_closed()
+		|| matches!(
+			err,
+			moq_net::Error::Dropped | moq_net::Error::Stream(moq_net::StreamError::Cancel)
+		)
 }
 
 /// [`is_cache_miss`] for a group read, which reaches us wrapped in whichever container the track
@@ -3241,11 +3245,13 @@ mod tests {
 			_ = &mut next => panic!("the reference request has not been answered"),
 			_ = std::future::ready(()) => {}
 		}
-		request.reject(moq_net::Error::Unauthorized);
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::Unauthorized));
 		for read in [segment.await, next.await.map(|_| None)] {
 			assert!(matches!(
 				read,
-				Err(crate::Error::Mux(moq_mux::Error::Moq(moq_net::Error::Unauthorized)))
+				Err(crate::Error::Mux(moq_mux::Error::Moq(moq_net::Error::Stream(
+					moq_net::StreamError::Unauthorized
+				))))
 			));
 		}
 	}
@@ -3316,7 +3322,11 @@ mod tests {
 
 	#[test]
 	fn a_cache_miss_that_crossed_a_session_is_still_a_cache_miss() {
-		for local in [moq_net::Error::NotFound, moq_net::Error::Old, moq_net::Error::Evicted] {
+		for local in [
+			moq_net::Error::Stream(moq_net::StreamError::NotFound),
+			moq_net::Error::Stream(moq_net::StreamError::Old),
+			moq_net::Error::Stream(moq_net::StreamError::Evicted),
+		] {
 			assert!(is_cache_miss(&local), "{local:?} locally");
 			let lite = over_lite(&local);
 			assert!(is_cache_miss(&lite), "{local:?} over lite ({lite:?})");
@@ -3328,7 +3338,7 @@ mod tests {
 	#[test]
 	fn a_real_failure_is_not_a_cache_miss() {
 		for err in [
-			moq_net::Error::Unauthorized,
+			moq_net::Error::Stream(moq_net::StreamError::Unauthorized),
 			moq_net::Error::ProtocolViolation,
 			moq_net::Error::Timeout,
 			moq_net::Error::from(moq_net::SessionError::Unauthorized),
@@ -3341,12 +3351,12 @@ mod tests {
 
 	#[test]
 	fn a_cache_miss_is_recognised_through_the_mux_error_layers() {
-		let lite = over_lite(&moq_net::Error::NotFound);
+		let lite = over_lite(&moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		assert!(net_errors(&moq_mux::Error::Moq(lite.clone())).any(is_cache_miss));
 		assert!(net_errors(&moq_mux::Error::Hang(hang::Error::Moq(lite.clone()))).any(is_cache_miss));
 		assert!(net_errors(&moq_mux::Error::Cmaf(moq_mux::container::fmp4::Error::Moq(lite))).any(is_cache_miss));
 
-		let denied = moq_net::Error::Unauthorized;
+		let denied = moq_net::Error::Stream(moq_net::StreamError::Unauthorized);
 		assert!(!net_errors(&moq_mux::Error::Moq(denied.clone())).any(is_cache_miss));
 		assert!(!net_errors(&moq_mux::Error::Hang(hang::Error::Moq(denied))).any(is_cache_miss));
 		assert!(!net_errors(&moq_mux::Error::UnknownFormat("nope".to_string())).any(is_cache_miss));
@@ -3371,7 +3381,10 @@ mod tests {
 		assert!(is_gone_publisher(&ietf_miss, &gone));
 		assert!(is_unservable(&ietf_miss, &gone));
 		assert!(is_gone_publisher(&moq_net::Error::Dropped, &gone));
-		assert!(is_gone_publisher(&moq_net::Error::Cancel, &gone));
+		assert!(is_gone_publisher(
+			&moq_net::Error::Stream(moq_net::StreamError::Cancel),
+			&gone
+		));
 		assert!(!is_cache_miss(&moq_net::Error::Dropped));
 		assert!(!is_cache_miss(&moq_net::Error::Remote(0)));
 	}

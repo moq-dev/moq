@@ -617,7 +617,7 @@ fn lite_session_over_webtransport() {
 			let frame = group.read_frame().await.expect("read frame").expect("frame");
 			assert_eq!(&frame.payload[..], PAYLOAD);
 
-			moq.abort(moq_net::Error::Cancel);
+			moq.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			drop(sub_origin);
 			driver.await.expect("subscriber origin driver");
 		})

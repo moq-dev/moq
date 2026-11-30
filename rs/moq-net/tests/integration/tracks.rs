@@ -367,8 +367,12 @@ async fn a_listing_follows_its_broadcast_onto_another_route() {
 	assert_eq!(next(&mut listing).await, "+a");
 	assert_eq!(next(&mut listing).await, "synced");
 
-	p_to_a.server.abort(moq_net::Error::Cancel);
-	p_to_a.client.abort(moq_net::Error::Cancel);
+	p_to_a
+		.server
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
+	p_to_a
+		.client
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 	settle().await;
 
 	let _b = broadcast.broadcast().create_track("b", None).unwrap();

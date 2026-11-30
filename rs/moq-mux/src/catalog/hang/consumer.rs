@@ -519,11 +519,15 @@ mod test {
 	fn a_lost_track_is_a_transport_error() {
 		let track = track_producer(hang::Catalog::DEFAULT_NAME, hang::Catalog::default_track_info());
 		let mut consumer: Consumer = Consumer::new(track.consume());
-		track.abort(moq_net::Error::Cancel).expect("catalog track should abort");
+		track
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.expect("catalog track should abort");
 
 		assert!(matches!(
 			consumer.poll_next(&kio::Waiter::noop()),
-			Poll::Ready(Err(crate::Error::Moq(moq_net::Error::Cancel)))
+			Poll::Ready(Err(crate::Error::Moq(moq_net::Error::Stream(
+				moq_net::StreamError::Cancel
+			))))
 		));
 	}
 

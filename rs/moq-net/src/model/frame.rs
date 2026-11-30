@@ -1459,7 +1459,7 @@ impl Drop for Producer {
 				tracing::warn!(group = group.start, "frame::Producer dropped before writing all bytes");
 			}
 			group.frame_abort(if self.cancel_on_drop {
-				Error::Cancel
+				Error::Stream(crate::StreamError::Cancel)
 			} else {
 				Error::Dropped
 			});
@@ -1768,7 +1768,7 @@ impl Consumer {
 	/// `Old` once the drift budget gives up on a stalled read, else `res`.
 	fn poll_expired_or<T>(&mut self, waiter: &kio::Waiter, res: Poll<Result<T>>) -> Poll<Result<T>> {
 		match self.poll_expired(waiter) {
-			true => Poll::Ready(Err(Error::Old)),
+			true => Poll::Ready(Err(Error::Stream(crate::StreamError::Old))),
 			false => res,
 		}
 	}
@@ -1836,7 +1836,7 @@ impl Consumer {
 
 	fn poll_read_chunk_once(&mut self, waiter: &kio::Waiter) -> Poll<Result<Option<Bytes>>> {
 		if self.expired {
-			return Poll::Ready(Err(Error::Old));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Old)));
 		}
 		let size = self.info.size as usize;
 		loop {
@@ -1866,7 +1866,7 @@ impl Consumer {
 			// Nothing buffered and the frame isn't finished: this park is the stall the
 			// drift budget exists to bound, and the only place it can apply.
 			if self.poll_expired(waiter) {
-				return Poll::Ready(Err(Error::Old));
+				return Poll::Ready(Err(Error::Stream(crate::StreamError::Old)));
 			}
 			let Source::Partial(buf) = &self.source else {
 				unreachable!("only a partial frame waits for its bytes");
@@ -1899,7 +1899,7 @@ impl Consumer {
 
 	fn poll_read_all_once(&mut self, waiter: &kio::Waiter) -> Poll<Result<Bytes>> {
 		if self.expired {
-			return Poll::Ready(Err(Error::Old));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Old)));
 		}
 		let buf = match &self.source {
 			Source::Complete(payload) => {
@@ -1915,7 +1915,7 @@ impl Consumer {
 		let read_idx = self.read_idx;
 		// Waiting on the rest of the payload is a stall; see `poll_read_chunk`.
 		if buf.written(Ordering::Acquire) < size && self.poll_expired(waiter) {
-			return Poll::Ready(Err(Error::Old));
+			return Poll::Ready(Err(Error::Stream(crate::StreamError::Old)));
 		}
 		ready!(poll_state(&self.state, waiter, |state| {
 			if let Some(err) = state.outcome.error() {

@@ -95,7 +95,7 @@ impl SetupAccept {
 				}
 				Poll::Ready(Ok(kind)) => kind,
 				Poll::Ready(Err(
-					Error::Cancel
+					Error::Stream(crate::StreamError::Cancel)
 					| Error::Stream(_)
 					| Error::Remote(_)
 					| Error::Transport(_)
@@ -478,7 +478,7 @@ impl Driver {
 	/// Close the transport over the protocol's result `res`, which ends the session.
 	fn end(&mut self, res: Result<(), Error>) -> Result<(), Error> {
 		self.auth.handle.close(match &res {
-			Ok(()) => Error::Cancel,
+			Ok(()) => Error::Stream(crate::StreamError::Cancel),
 			Err(err) => err.clone(),
 		});
 		match &res {
@@ -496,7 +496,11 @@ impl Driver {
 			}
 			_ => {
 				tracing::info!("session closed");
-				self.session.abort(&Error::Cancel, SessionError::Cancel.to_code(), "");
+				self.session.abort(
+					&Error::Stream(crate::StreamError::Cancel),
+					SessionError::Cancel.to_code(),
+					"",
+				);
 			}
 		}
 		self.ended = Some(res.clone());
@@ -549,7 +553,7 @@ impl Driver {
 impl Drop for Driver {
 	fn drop(&mut self) {
 		// Dropped without finishing: release anything still waiting on a token.
-		self.auth.handle.close(Error::Cancel);
+		self.auth.handle.close(Error::Stream(crate::StreamError::Cancel));
 	}
 }
 
@@ -648,7 +652,7 @@ impl kio::Task for PresentToken {
 					| PresentState::Retry { answered: true, .. }
 			);
 			if let PresentState::Run { stream, .. } = std::mem::replace(&mut self.state, PresentState::Done) {
-				stream.writer.abort(&Error::Cancel);
+				stream.writer.abort(&Error::Stream(crate::StreamError::Cancel));
 			}
 			let err = match err {
 				// A peer that predates AUTH resets a stream type it does not know, and one
@@ -668,7 +672,11 @@ impl kio::Task for PresentToken {
 				continue;
 			}
 			match &err {
-				Error::Cancel | Error::Unsupported | Error::Transport(_) | Error::IdleTimeout | Error::Session(_) => {
+				Error::Stream(crate::StreamError::Cancel)
+				| Error::Unsupported
+				| Error::Transport(_)
+				| Error::IdleTimeout
+				| Error::Session(_) => {
 					tracing::debug!(%err, "auth token ended")
 				}
 				err => tracing::warn!(%err, "auth token ended"),
@@ -716,13 +724,13 @@ impl PresentToken {
 					}
 					// Withdrawn: closing the stream is what tells the peer.
 					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Cancel);
+						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 					}
 					let reply = match ready!(stream.reader.poll_decode_maybe::<super::AuthReply>(waiter)) {
 						Ok(Some(reply)) => reply,
 						// The peer ended the grant without revoking it, or closed without
 						// ever answering (mapped to unsupported by the caller).
-						Ok(None) if *answered => return Poll::Ready(Error::Cancel),
+						Ok(None) if *answered => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
 						Ok(None) => return Poll::Ready(Error::Unsupported),
 						Err(err) => return Poll::Ready(err),
 					};
@@ -768,7 +776,7 @@ impl PresentToken {
 				}
 				PresentState::Retry { deadline, answered } => {
 					if self.handle.poll_withdrawn(self.id, waiter).is_ready() {
-						return Poll::Ready(Error::Cancel);
+						return Poll::Ready(Error::Stream(crate::StreamError::Cancel));
 					}
 					ready!(deadline.poll(waiter));
 					let answered = *answered;
@@ -778,7 +786,7 @@ impl PresentToken {
 					};
 					self.state = PresentState::Open { token, answered };
 				}
-				PresentState::Done => return Poll::Ready(Error::Cancel),
+				PresentState::Done => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
 			}
 		}
 	}
@@ -794,7 +802,7 @@ fn poll_session_stream(stream: &mut Stream<Transport, Version>, waiter: &kio::Wa
 		ready!(budget.poll_yield(waiter));
 		match ready!(stream.reader.poll_decode_maybe::<SessionInfo>(waiter)) {
 			Ok(Some(_info)) => {}
-			Ok(None) => return Poll::Ready(Error::Cancel),
+			Ok(None) => return Poll::Ready(Error::Stream(crate::StreamError::Cancel)),
 			Err(err) => return Poll::Ready(err),
 		}
 	}

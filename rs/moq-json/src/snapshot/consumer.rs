@@ -296,15 +296,19 @@ mod subscription {
 		let mut consumer =
 			Consumer::<serde_json::Value>::new(broadcast.consume().track("data").unwrap(), Config::default());
 		// Refused after the consumer subscribed, so only its own subscription can carry it.
-		request.reject(moq_net::Error::NotFound);
+		request.reject(moq_net::Error::Stream(moq_net::StreamError::NotFound));
 		let waiter = kio::Waiter::noop();
 		assert!(matches!(
 			consumer.poll_info(&waiter),
-			Poll::Ready(Err(crate::Error::Net(moq_net::Error::NotFound)))
+			Poll::Ready(Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::NotFound
+			))))
 		));
 		assert!(matches!(
 			consumer.poll_next(&waiter),
-			Poll::Ready(Err(crate::Error::Net(moq_net::Error::NotFound)))
+			Poll::Ready(Err(crate::Error::Net(moq_net::Error::Stream(
+				moq_net::StreamError::NotFound
+			))))
 		));
 	}
 }

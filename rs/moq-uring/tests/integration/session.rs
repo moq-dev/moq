@@ -147,7 +147,7 @@ fn lite_session_over_the_worker() {
 				.expect("track closed prematurely");
 			let frame = group.read_frame().await.expect("read frame").expect("frame");
 
-			session.abort(moq_net::Error::Cancel);
+			session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			frame.payload
 		})
 		.expect("worker");
@@ -286,7 +286,7 @@ fn two_lite_sessions_share_the_server_socket() {
 				let frame = group.read_frame().await.expect("read frame").expect("frame");
 				assert_eq!(&frame.payload[..], PAYLOAD);
 
-				session.abort(moq_net::Error::Cancel);
+				session.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel));
 			}
 		})
 		.expect("worker");

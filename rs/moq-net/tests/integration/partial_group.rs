@@ -113,7 +113,9 @@ async fn round(version: &str) -> Option<Ended> {
 		.unwrap()
 		.expect("a group");
 	if first.start != 0 {
-		stalled.abort(moq_net::Error::Cancel).unwrap();
+		stalled
+			.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+			.unwrap();
 		return None;
 	}
 	let mut first = first;
@@ -128,7 +130,9 @@ async fn round(version: &str) -> Option<Ended> {
 			Err(err) => break Err(err),
 		}
 	};
-	stalled.abort(moq_net::Error::Cancel).unwrap();
+	stalled
+		.abort(moq_net::Error::Stream(moq_net::StreamError::Cancel))
+		.unwrap();
 	Some((end, first.end()))
 }
 

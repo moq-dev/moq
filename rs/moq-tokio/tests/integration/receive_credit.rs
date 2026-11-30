@@ -413,7 +413,10 @@ async fn lite_frame_past_the_window_gives_way() {
 			Ok(Some(_)) => {}
 			Ok(None) => panic!("a frame larger than the window completed"),
 			Err(err) => {
-				assert!(matches!(err, moq_net::Error::Evicted), "{err}");
+				assert!(
+					matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
+					"{err}"
+				);
 				break;
 			}
 		}
@@ -706,7 +709,7 @@ async fn groups_waiting_for_track_info_give_way_first() {
 				break;
 			}
 			// Stopped to make room for the urgent frame.
-			Err(moq_net::Error::Evicted) => continue,
+			Err(moq_net::Error::Stream(moq_net::StreamError::Evicted)) => continue,
 			other => panic!("group {} ended with {other:?}", group.start),
 		}
 	}
@@ -856,7 +859,10 @@ async fn javascript_exhausts(
 		.await
 		.expect("stop timed out")
 		.expect_err("the partial frame must be evicted");
-	assert!(matches!(err, moq_net::Error::Evicted), "{version}: {err}");
+	assert!(
+		matches!(err, moq_net::Error::Stream(moq_net::StreamError::Evicted)),
+		"{version}: {err}"
+	);
 
 	// The session survives, and the low track keeps delivering what fits.
 	commands.write_all(&b"after\n"[..]).await.unwrap();
@@ -1143,7 +1149,7 @@ async fn measure(cell: Cell, profile: Option<moq_shaper::Profile>, bytes: usize)
 							latency.push(sent.elapsed());
 						}
 						// The stuck window evicted the group's stream, and it is not fetched again.
-						Err(moq_net::Error::Evicted) => {}
+						Err(moq_net::Error::Stream(moq_net::StreamError::Evicted)) => {}
 						other => panic!("group {} ended with {other:?}", group.start),
 					}
 					inflight.add_permits(1);

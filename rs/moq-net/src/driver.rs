@@ -15,7 +15,7 @@ use crate::clock::{Deadlines, Instant};
 ///
 /// It holds no session handle: dropping the last [`crate::Session`] requests
 /// closure on the next poll. Dropping the driver cancels the session, and
-/// [`crate::Session::closed`] resolves with [`Error::Cancel`]. It is `Send` on
+/// [`crate::Session::closed`] resolves with `Error::Stream(StreamError::Cancel)`. It is `Send` on
 /// native, like the [`Boxable`](crate::transport::poll::Boxable) transport it drives, and never `Sync`.
 /// A panic during polling is published as a transport failure before unwinding to the caller.
 #[must_use = "the session makes no progress unless its driver is polled"]

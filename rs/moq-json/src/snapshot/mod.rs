@@ -251,7 +251,7 @@ mod test {
 	fn a_lost_group_waits_for_its_replacement() {
 		// Lost on this side, reset by the publisher, or aborted by it: the same gap either way.
 		for lost in [
-			moq_net::Error::Old,
+			moq_net::Error::Stream(moq_net::StreamError::Old),
 			moq_net::Error::Stream(moq_net::StreamError::Old),
 			moq_net::Error::App(7),
 		] {
@@ -303,7 +303,7 @@ mod test {
 			.unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(Some(v))) if v.value == json!({ "a": 1 })));
 
-		group.abort(moq_net::Error::Old).unwrap();
+		group.abort(moq_net::Error::Stream(moq_net::StreamError::Old)).unwrap();
 		let _track = track.finish().unwrap();
 		assert!(matches!(consumer.poll_latest(&waiter), Poll::Ready(Ok(None))));
 	}

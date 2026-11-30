@@ -591,7 +591,7 @@ mod tests {
 
 		drop(reader);
 		assert_eq!(group.poll_ready(&waiter, &small), Poll::Pending, "the reader left");
-		group.handle().abort(Error::Cancel).unwrap();
+		group.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert_eq!(
 			group.poll_ready(&waiter, &small),
 			Poll::Ready(()),
@@ -711,7 +711,7 @@ mod tests {
 		let group = written(17);
 		let _reader = group.consume();
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Pending);
-		group.handle().abort(Error::Cancel).unwrap();
+		group.handle().abort(Error::Stream(crate::StreamError::Cancel)).unwrap();
 		assert!(flag.woken());
 		assert_eq!(group.poll_paced(&waiter, 0, AHEAD), Poll::Ready(()));
 	}

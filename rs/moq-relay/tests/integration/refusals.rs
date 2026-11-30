@@ -317,9 +317,12 @@ async fn peer_zero_close_is_clean_and_application_close_counts_once() {
 		.unwrap();
 	let consumer = moq_stats::Consumer::new(broadcast);
 	let mut totals = consumer.totals().unwrap();
-	for (index, error) in [moq_net::Error::Cancel, moq_net::Error::App(42)]
-		.into_iter()
-		.enumerate()
+	for (index, error) in [
+		moq_net::Error::Stream(moq_net::StreamError::Cancel),
+		moq_net::Error::App(42),
+	]
+	.into_iter()
+	.enumerate()
 	{
 		let connection = client()
 			.with_reconnect(false)

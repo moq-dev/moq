@@ -706,7 +706,7 @@ fn ietf_track_status_interop() {
 		assert!(
 			matches!(
 				request::from_code(code, request::Kind::TrackStatus, version),
-				crate::Error::NotFound
+				crate::Error::Stream(crate::StreamError::NotFound)
 			),
 			"{version}: missing broadcast refused with {code}"
 		);
