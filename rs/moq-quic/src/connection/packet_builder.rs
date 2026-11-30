@@ -50,16 +50,16 @@ impl PacketBuilder {
 		ack_eliciting: bool,
 		conn: &mut Connection,
 	) -> Option<Self> {
-		let version = conn.version.wire();
+		let version = conn.core.version.wire();
 		// Initiate key update if we're approaching the confidentiality limit
-		let sent_with_keys = conn.spaces[space_id].sent_with_keys;
+		let sent_with_keys = conn.core.spaces[space_id].sent_with_keys;
 		if space_id == SpaceId::Data {
-			if sent_with_keys >= conn.key_phase_size {
+			if sent_with_keys >= conn.core.key_phase_size {
 				debug!("routine key update due to phase exhaustion");
 				conn.force_key_update();
 			}
 		} else {
-			let confidentiality_limit = conn.spaces[space_id]
+			let confidentiality_limit = conn.core.spaces[space_id]
 				.crypto
 				.as_ref()
 				.unwrap()
@@ -83,11 +83,11 @@ impl PacketBuilder {
 			}
 		}
 
-		conn.spaces[space_id].sent_with_keys += 1;
+		conn.core.spaces[space_id].sent_with_keys += 1;
 		let p = &mut conn.paths[path];
 		let numbers = &mut p.spaces[space_id];
 		let exact_number = match space_id {
-			SpaceId::Data => p.packet_number_filter.allocate(&mut conn.rng, numbers),
+			SpaceId::Data => p.packet_number_filter.allocate(&mut conn.core.rng, numbers),
 			_ => numbers.get_tx_number(),
 		};
 
@@ -98,20 +98,24 @@ impl PacketBuilder {
 			SpaceId::Data => Header::Short {
 				dst_cid,
 				number,
-				spin: if conn.spin_enabled { p.spin } else { conn.rng.random() },
-				key_phase: conn.key_phase,
+				spin: if conn.core.spin_enabled {
+					p.spin
+				} else {
+					conn.core.rng.random()
+				},
+				key_phase: conn.core.key_phase,
 			},
 			SpaceId::Handshake => Header::Long {
 				ty: LongType::Handshake,
-				src_cid: conn.handshake_cid,
+				src_cid: conn.core.handshake_cid,
 				dst_cid,
 				number,
 				version,
 			},
 			SpaceId::Initial => Header::Initial(InitialHeader {
-				src_cid: conn.handshake_cid,
+				src_cid: conn.core.handshake_cid,
 				dst_cid,
-				token: match &conn.side {
+				token: match &conn.core.side {
 					ConnectionSide::Client { token, .. } => token.clone(),
 					ConnectionSide::Server { .. } => Bytes::new(),
 				},
@@ -120,11 +124,11 @@ impl PacketBuilder {
 			}),
 		};
 		let partial_encode = header.encode(buffer, buffer_capacity.saturating_sub(buffer.len()));
-		if conn.peer_params.grease_quic_bit && conn.rng.random() {
+		if conn.core.peer_params.grease_quic_bit && conn.core.rng.random() {
 			buffer[partial_encode.start] ^= FIXED_BIT;
 		}
 
-		let crypto = conn.spaces[space_id].crypto.as_ref().unwrap();
+		let crypto = conn.core.spaces[space_id].crypto.as_ref().unwrap();
 		let (sample_size, tag_len) = (crypto.header.local.sample_size(), crypto.packet.local.tag_len());
 
 		// Each packet must be large enough for header protection sampling, i.e. the combined
@@ -202,7 +206,7 @@ impl PacketBuilder {
 
 		// Every packet counted in flight goes through the controller, which also paces it, and
 		// spends the send rate cap.
-		if let Some(cap) = conn.send_rate.as_mut().filter(|_| size != 0) {
+		if let Some(cap) = conn.core.send_rate.as_mut().filter(|_| size != 0) {
 			// Not every packet asked the cap first (a close or ACK-only one), so earn up to now
 			// before charging, or time it sat full would be credited after the charge
 			cap.refill(now);
@@ -244,13 +248,13 @@ impl PacketBuilder {
 		}
 		if size != 0 {
 			if ack_eliciting {
-				if conn.permit_idle_reset {
+				if conn.core.permit_idle_reset {
 					conn.reset_idle_timeout(now, space_id);
 				}
-				conn.permit_idle_reset = false;
+				conn.core.permit_idle_reset = false;
 			}
 			conn.set_loss_detection_timer(now, path);
-			conn.bandwidth_probe.on_transmit(size);
+			conn.core.bandwidth_probe.on_transmit(size);
 			if sent.bandwidth_probe {
 				let stats = &mut conn.paths[path].stats;
 				stats.sent_bandwidth_probes += 1;
@@ -267,7 +271,7 @@ impl PacketBuilder {
 			buffer.resize(self.min_size, 0);
 		}
 
-		let space = &conn.spaces[self.space];
+		let space = &conn.core.spaces[self.space];
 		let crypto = space.crypto.as_ref().unwrap();
 		let (header_crypto, packet_crypto) = (&*crypto.header.local, &*crypto.packet.local);
 
@@ -283,8 +287,9 @@ impl PacketBuilder {
 		);
 
 		let len = buffer.len() - encode_start;
-		conn.qlog
-			.emit_packet_sent(self.exact_number, len, self.space, now, conn.orig_rem_cid);
+		conn.core
+			.qlog
+			.emit_packet_sent(self.exact_number, len, self.space, now, conn.core.orig_rem_cid);
 
 		(len, pad)
 	}

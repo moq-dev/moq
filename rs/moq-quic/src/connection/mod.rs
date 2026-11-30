@@ -158,6 +158,17 @@ use timer::{PathTimer, Timer, TimerTable};
 /// call to [`handle_event`](Self::handle_event) at that same instant; however
 /// events or timeouts with different instants must not be interleaved.
 pub struct Connection {
+	/// Everything but the paths, which each step of a packet borrows apart from it
+	core: Core,
+	/// Each path, in ID order: only path 0 without multipath
+	paths: PathMap<Path>,
+}
+
+/// A connection's state besides its paths
+///
+/// Apart from the paths, so a packet's send and receive steps hold their path's state
+/// borrowed beside the connection's instead of looking it up by ID at each step.
+pub(crate) struct Core {
 	/// Whether the endpoint accepts any value for the fixed bit
 	grease_quic_bit: bool,
 	config: Arc<transport::Config>,
@@ -169,8 +180,6 @@ pub struct Connection {
 	handshake_cid: ConnectionId,
 	/// The CID the peer initially chose, for use during the handshake
 	rem_handshake_cid: ConnectionId,
-	/// Each path, in ID order: only path 0 without multipath
-	paths: PathMap<Path>,
 	/// Each path's connection IDs, for every path ID either end may open next as well as the open
 	/// ones
 	cids: PathMap<Cids>,
@@ -311,11 +320,6 @@ impl Connection {
 		#[cfg(not(test))]
 		let packet_number_filter = PacketNumberFilter::new(&mut rng);
 		let mut this = Self {
-			grease_quic_bit,
-			qlog: config.qlog_sink(),
-			crypto,
-			handshake_cid: loc_cid,
-			rem_handshake_cid: rem_cid,
 			// Built in place: a path is kilobytes, which every move copies
 			paths: PathMap::new(
 				PathId::ZERO,
@@ -326,85 +330,92 @@ impl Connection {
 					packet_number_filter,
 				),
 			),
-			cids: PathMap::new(
-				PathId::ZERO,
-				Cids::new(
-					CidState::new(
-						local_cid_len,
-						local_cid_lifetime,
-						now,
-						if pref_addr_cid.is_some() { 2 } else { 1 },
+			core: Core {
+				grease_quic_bit,
+				qlog: config.qlog_sink(),
+				crypto,
+				handshake_cid: loc_cid,
+				rem_handshake_cid: rem_cid,
+				cids: PathMap::new(
+					PathId::ZERO,
+					Cids::new(
+						CidState::new(
+							local_cid_len,
+							local_cid_lifetime,
+							now,
+							if pref_addr_cid.is_some() { 2 } else { 1 },
+						),
+						Some(CidQueue::new(rem_cid)),
 					),
-					Some(CidQueue::new(rem_cid)),
 				),
-			),
-			data_path: PathId::ZERO,
-			multipath: None,
-			path_counter: 0,
-			allow_mtud,
-			cid_len: local_cid_len,
-			state,
-			side: connection_side,
-			key_phase: false,
-			// A small initial key phase size ensures peers that don't handle key updates correctly
-			// fail sooner rather than later. It's okay for both peers to do this, as the first one
-			// to perform an update will reset the other's key phase size in `update_keys`, and a
-			// simultaneous key update by both is just like a regular key update with a really fast
-			// response. Inspired by quic-go's similar behavior of performing the first key update
-			// at the 100th short-header packet.
-			key_phase_size: rng.random_range(10..1000),
-			peer_params: TransportParameters::default(),
-			orig_rem_cid: rem_cid,
-			initial_dst_cid: init_cid,
-			retry_src_cid: None,
-			endpoint_events: VecDeque::new(),
-			draining_reported: false,
-			spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
-			spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
-			highest_space: SpaceId::Initial,
-			prev_crypto: None,
-			next_crypto: None,
-			permit_idle_reset: true,
-			idle_timeout: match config.max_idle_timeout() {
-				None | Some(VarInt(0)) => None,
-				Some(dur) => Some(Duration::from_millis(dur.0)),
+				data_path: PathId::ZERO,
+				multipath: None,
+				path_counter: 0,
+				allow_mtud,
+				cid_len: local_cid_len,
+				state,
+				side: connection_side,
+				key_phase: false,
+				// A small initial key phase size ensures peers that don't handle key updates correctly
+				// fail sooner rather than later. It's okay for both peers to do this, as the first one
+				// to perform an update will reset the other's key phase size in `update_keys`, and a
+				// simultaneous key update by both is just like a regular key update with a really fast
+				// response. Inspired by quic-go's similar behavior of performing the first key update
+				// at the 100th short-header packet.
+				key_phase_size: rng.random_range(10..1000),
+				peer_params: TransportParameters::default(),
+				orig_rem_cid: rem_cid,
+				initial_dst_cid: init_cid,
+				retry_src_cid: None,
+				endpoint_events: VecDeque::new(),
+				draining_reported: false,
+				spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
+				spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
+				highest_space: SpaceId::Initial,
+				prev_crypto: None,
+				next_crypto: None,
+				permit_idle_reset: true,
+				idle_timeout: match config.max_idle_timeout() {
+					None | Some(VarInt(0)) => None,
+					Some(dur) => Some(Duration::from_millis(dur.0)),
+				},
+				// Armed only once established, after the peer's parameters set it.
+				ping_interval: None,
+				liveness: None,
+				heard: now,
+				timers: TimerTable::default(),
+				authentication_failures: 0,
+				early_1rtt: Vec::new(),
+
+				ack_frequency: AckFrequencyState::new(get_max_ack_delay(&TransportParameters::default())),
+
+				early_crypto_sent: None,
+
+				send_rate: None,
+				acked: Vec::new(),
+				receive_timestamps: None,
+				arrival: None,
+				bandwidth_probe: BandwidthProbe::new(&config, now),
+
+				streams: StreamsState::new(
+					side,
+					config.max_streams(),
+					config.max_streams(),
+					config.send_window(),
+					config.receive_window(),
+					config.stream_receive_window(),
+				),
+				datagrams: DatagramState::default(),
+				config,
+				rng,
+				stats: Counters::default(),
+				version,
 			},
-			// Armed only once established, after the peer's parameters set it.
-			ping_interval: None,
-			liveness: None,
-			heard: now,
-			timers: TimerTable::default(),
-			authentication_failures: 0,
-			early_1rtt: Vec::new(),
-
-			ack_frequency: AckFrequencyState::new(get_max_ack_delay(&TransportParameters::default())),
-
-			early_crypto_sent: None,
-
-			send_rate: None,
-			acked: Vec::new(),
-			receive_timestamps: None,
-			arrival: None,
-			bandwidth_probe: BandwidthProbe::new(&config, now),
-
-			streams: StreamsState::new(
-				side,
-				config.max_streams(),
-				config.max_streams(),
-				config.send_window(),
-				config.receive_window(),
-				config.stream_receive_window(),
-			),
-			datagrams: DatagramState::default(),
-			config,
-			rng,
-			stats: Counters::default(),
-			version,
 		};
 		// The caps take the live path, so the initial window counts as credit already granted.
 		let rates = Limits {
-			receive_rate: this.config.limits.receive_rate,
-			send_rate: this.config.limits.send_rate,
+			receive_rate: this.core.config.limits.receive_rate,
+			send_rate: this.core.config.limits.send_rate,
 			..Limits::default()
 		};
 		this.paths[PathId::ZERO].local_ip = local_ip;
@@ -428,12 +439,15 @@ impl Connection {
 	/// - a call was made to `handle_timeout`
 	#[must_use]
 	pub fn poll_timeout(&self) -> Option<Instant> {
-		let credit = match self.state.is_closed() {
+		let credit = match self.core.state.is_closed() {
 			true => None,
-			false => self.streams.receive_rate_deadline(),
+			false => self.core.streams.receive_rate_deadline(),
 		};
 		let paths = self.paths.values().filter_map(Path::next_timeout).min();
-		[self.timers.next_timeout(), credit, paths].into_iter().flatten().min()
+		[self.core.timers.next_timeout(), credit, paths]
+			.into_iter()
+			.flatten()
+			.min()
 	}
 
 	/// Wait for the handshake's negotiated parameters, which
@@ -442,7 +456,7 @@ impl Connection {
 	/// Ready once they arrived, even if the connection was lost since, or with the reason the
 	/// connection was lost first.
 	pub fn poll_handshake_data(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		self.streams.waits.poll_handshake_data(waiter)
+		self.core.streams.waits.poll_handshake_data(waiter)
 	}
 
 	/// Wait for the handshake to complete
@@ -450,39 +464,39 @@ impl Connection {
 	/// Ready once it did, even if the connection was lost since, or with the reason the
 	/// connection was lost first.
 	pub fn poll_connected(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		self.streams.waits.poll_connected(waiter)
+		self.core.streams.waits.poll_connected(waiter)
 	}
 
 	/// Wait for the handshake to be confirmed, as [`poll_connected`](Self::poll_connected) does
 	#[cfg(test)]
 	pub(crate) fn poll_handshake_confirmed(&mut self, waiter: &kio::Waiter) -> Poll<Result<(), Error>> {
-		self.streams.waits.poll_confirmed(waiter)
+		self.core.streams.waits.poll_confirmed(waiter)
 	}
 
 	/// Wait for the connection to be lost, returning why
 	///
 	/// A local [`close()`](Self::close) reports [`Error::LocallyClosed`].
 	pub fn poll_closed(&mut self, waiter: &kio::Waiter) -> Poll<Error> {
-		self.streams.waits.poll_closed(waiter)
+		self.core.streams.waits.poll_closed(waiter)
 	}
 
 	/// Why the connection was lost, if it was, as [`poll_closed`](Self::poll_closed) reports it
 	pub fn error(&self) -> Option<&Error> {
-		self.streams.waits.lost()
+		self.core.streams.waits.lost()
 	}
 
 	/// Return endpoint-facing events
 	#[must_use]
 	pub fn poll_endpoint_events(&mut self) -> Option<EndpointEvent> {
-		self.endpoint_events.pop_front().map(EndpointEvent)
+		self.core.endpoint_events.pop_front().map(EndpointEvent)
 	}
 
 	/// Provide control over streams
 	#[must_use]
 	pub fn streams(&mut self) -> Streams<'_> {
 		Streams {
-			state: &mut self.streams,
-			closed: self.state.is_closed(),
+			state: &mut self.core.streams,
+			closed: self.core.state.is_closed(),
 		}
 	}
 
@@ -490,7 +504,7 @@ impl Connection {
 	#[must_use]
 	pub fn send_groups(&mut self) -> send::Groups<'_> {
 		send::Groups {
-			state: &mut self.streams,
+			state: &mut self.core.streams,
 		}
 	}
 
@@ -523,31 +537,31 @@ impl Connection {
 		allow(dead_code, reason = "only the _quiesce feature calls it")
 	)]
 	fn quiesce_poll(&mut self, waiter: &kio::Waiter, code: VarInt, keep: &[StreamId]) -> Poll<Result<(), Error>> {
-		if let Some(err) = self.streams.waits.lost() {
+		if let Some(err) = self.core.streams.waits.lost() {
 			return Poll::Ready(Err(err.clone()));
 		}
 		// The peer's stalled streams can fill `keep`, so look it up in constant time.
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
-		let sending = self.streams.sending(&keep);
+		let sending = self.core.streams.sending(&keep);
 		// The writers stop, and what they wrote reaches the peer before any stream ends, so it
 		// reads that, such as a refusal, ahead of the resets and stops, whatever the packets do.
 		let mut unacked = false;
 		for &id in &sending {
-			unacked |= self.streams.stop_for_writer(id, code);
+			unacked |= self.core.streams.stop_for_writer(id, code);
 		}
 		if unacked {
-			self.streams.waits.register_ended(waiter);
+			self.core.streams.waits.register_ended(waiter);
 			return Poll::Pending;
 		}
 		self.reset_quiesced(sending.iter().map(|&id| (id, code)).collect());
-		let pending = &mut self.spaces[SpaceId::Data].pending;
-		if !self.streams.quiesce(pending, code, &keep) && sending.is_empty() {
+		let pending = &mut self.core.spaces[SpaceId::Data].pending;
+		if !self.core.streams.quiesce(pending, code, &keep) && sending.is_empty() {
 			return Poll::Ready(Ok(()));
 		}
 		// A stream the peer opens, or either half of one ending, may change the answer.
-		self.streams.waits.register_ended(waiter);
-		self.streams.waits.register_accept(Dir::Uni, waiter);
-		self.streams.waits.register_accept(Dir::Bi, waiter);
+		self.core.streams.waits.register_ended(waiter);
+		self.core.streams.waits.register_accept(Dir::Uni, waiter);
+		self.core.streams.waits.register_accept(Dir::Bi, waiter);
 		Poll::Pending
 	}
 
@@ -568,11 +582,12 @@ impl Connection {
 		allow(dead_code, reason = "only the _quiesce feature calls it")
 	)]
 	fn quiesce_abandon(&mut self, code: VarInt, keep: &[StreamId]) {
-		let quiesced = self.streams.quiesced();
+		let quiesced = self.core.streams.quiesced();
 		self.reset_quiesced(quiesced);
 		let keep: rustc_hash::FxHashSet<StreamId> = keep.iter().copied().collect();
-		self.streams
-			.quiesce(&mut self.spaces[SpaceId::Data].pending, code, &keep);
+		self.core
+			.streams
+			.quiesce(&mut self.core.spaces[SpaceId::Data].pending, code, &keep);
 	}
 
 	/// Reset each of `streams` still open with its code, keeping what was written, which a peer
@@ -580,37 +595,38 @@ impl Connection {
 	/// resets together with the ones writers of quiesced streams asked for meanwhile.
 	fn reset_quiesced(&mut self, streams: Vec<(StreamId, VarInt)>) {
 		for (id, code) in streams {
-			if !self.streams.resettable(id) {
+			if !self.core.streams.resettable(id) {
 				continue;
 			}
 			let mut send = self.send_stream(id);
 			let written = send.offset();
 			send.reset_at(written, code).expect("a stream still sending resets");
 		}
-		self.streams
-			.release_quiesced_resets(&mut self.spaces[SpaceId::Data].pending);
+		self.core
+			.streams
+			.release_quiesced_resets(&mut self.core.spaces[SpaceId::Data].pending);
 	}
 
 	/// Provide control over streams
 	#[must_use]
 	pub fn recv_stream(&mut self, id: StreamId) -> recv::Stream<'_> {
-		assert!(id.dir() == Dir::Bi || id.initiator() != self.side.side());
+		assert!(id.dir() == Dir::Bi || id.initiator() != self.core.side.side());
 		recv::Stream {
 			id,
-			state: &mut self.streams,
-			pending: &mut self.spaces[SpaceId::Data].pending,
+			state: &mut self.core.streams,
+			pending: &mut self.core.spaces[SpaceId::Data].pending,
 		}
 	}
 
 	/// Provide control over streams
 	#[must_use]
 	pub fn send_stream(&mut self, id: StreamId) -> send::Stream<'_> {
-		assert!(id.dir() == Dir::Bi || id.initiator() == self.side.side());
+		assert!(id.dir() == Dir::Bi || id.initiator() == self.core.side.side());
 		send::Stream {
 			id,
-			state: &mut self.streams,
-			pending: &mut self.spaces[SpaceId::Data].pending,
-			closed: self.state.is_closed(),
+			state: &mut self.core.streams,
+			pending: &mut self.core.spaces[SpaceId::Data].pending,
+			closed: self.core.state.is_closed(),
 		}
 	}
 
@@ -635,7 +651,7 @@ impl Connection {
 		match self.transmit(now, max_datagrams, buf) {
 			Some(transmit) => Poll::Ready(transmit),
 			None => {
-				self.streams.waits.register_transmit(waiter);
+				self.core.streams.waits.register_transmit(waiter);
 				Poll::Pending
 			}
 		}
@@ -659,18 +675,25 @@ impl Connection {
 		let mut pacing = None;
 		for path in others {
 			let transmit = self.transmit_on(now, path, false, max_datagrams, buf);
-			pacing = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min();
-			self.timers.stop(Timer::Pacing);
+			pacing = [pacing, self.core.timers.get(Timer::Pacing)]
+				.into_iter()
+				.flatten()
+				.min();
+			self.core.timers.stop(Timer::Pacing);
 			if transmit.is_some() {
 				if let Some(at) = pacing {
-					self.timers.set(Timer::Pacing, at);
+					self.core.timers.set(Timer::Pacing, at);
 				}
 				return transmit;
 			}
 		}
 		let transmit = self.transmit_on(now, data, true, max_datagrams, buf);
-		if let Some(at) = [pacing, self.timers.get(Timer::Pacing)].into_iter().flatten().min() {
-			self.timers.set(Timer::Pacing, at);
+		if let Some(at) = [pacing, self.core.timers.get(Timer::Pacing)]
+			.into_iter()
+			.flatten()
+			.min()
+		{
+			self.core.timers.set(Timer::Pacing, at);
 		}
 		transmit
 	}
@@ -693,9 +716,9 @@ impl Connection {
 			return None;
 		}
 		// Neither can a path without a connection ID of the peer's to send to yet
-		let dst_cid = self.cids.get(path)?.remote.as_ref()?.active();
+		let dst_cid = self.core.cids.get(path)?.remote.as_ref()?.active();
 		let mtu = p.data.current_mtu();
-		let max_datagrams = match self.config.segmentation_offload {
+		let max_datagrams = match self.core.config.segmentation_offload {
 			false => 1,
 			true => max_datagrams,
 		};
@@ -726,7 +749,7 @@ impl Connection {
 			segment_size = segment_size.min(usize::try_from(budget).unwrap_or(usize::MAX));
 		}
 		// The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
-		let min_mtu = Ord::min(self.config.min_mtu, mtu);
+		let min_mtu = Ord::min(self.core.config.min_mtu, mtu);
 		// What this path owes besides the connection's frames, read while it is at hand
 		let challenge_due = p
 			.prev
@@ -738,13 +761,13 @@ impl Connection {
 		// A closing endpoint sends only CONNECTION_CLOSE (RFC 9000 §10.2.1), so a challenge the
 		// previous path still owes stays unsent.
 		if challenge_due
-			&& !self.state.is_closed()
+			&& !self.core.state.is_closed()
 			&& let Some(challenge) = self.send_path_challenge(now, path, buf)
 		{
 			return Some(challenge);
 		}
 		if keep_alive_probe_due
-			&& !self.state.is_closed()
+			&& !self.core.state.is_closed()
 			&& let Some(probe) = self.send_keep_alive_probe(now, path, buf)
 		{
 			return Some(probe);
@@ -757,8 +780,8 @@ impl Connection {
 				continue;
 			}
 			if space != SpaceId::Data {
-				let pending = &mut self.spaces[space].pending;
-				self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, data, &mut self.streams);
+				let pending = &mut self.core.spaces[space].pending;
+				self.paths[path].spaces[space].maybe_queue_probe(pending, false, false, data, &mut self.core.streams);
 				continue;
 			}
 
@@ -771,18 +794,18 @@ impl Connection {
 			);
 			let request_immediate_ack = self.peer_supports_ack_frequency();
 
-			let pending = &mut self.spaces[space].pending;
+			let pending = &mut self.core.spaces[space].pending;
 			self.paths[path].spaces[space].maybe_queue_probe(
 				pending,
 				request_immediate_ack,
 				has_ack_eliciting_data,
 				data,
-				&mut self.streams,
+				&mut self.core.streams,
 			);
 		}
 
 		// Check whether we need to send a close message
-		let close = match self.state {
+		let close = match self.core.state {
 			State::Drained => {
 				self.paths[path].app_limited = true;
 				return None;
@@ -805,22 +828,22 @@ impl Connection {
 		// application code (RFC 9000 §10.2.3). So the Handshake packet carries the unacknowledged
 		// Finished instead, and the server reads the 1-RTT close behind it.
 		let finish_first = close
-			&& self.side.is_client()
-			&& self.highest_space == SpaceId::Data
-			&& self.spaces[SpaceId::Handshake].crypto.is_some()
-			&& self.spaces[SpaceId::Handshake]
+			&& self.core.side.is_client()
+			&& self.core.highest_space == SpaceId::Data
+			&& self.core.spaces[SpaceId::Handshake].crypto.is_some()
+			&& self.core.spaces[SpaceId::Handshake]
 				.unacked_crypto(&self.paths[path].spaces[SpaceId::Handshake])
 				.next()
 				.is_some();
 
 		// Check whether we need to send an ACK_FREQUENCY frame
 		// A lost frame already queued its retransmission, which this must not clear
-		if data && let Some(config) = &self.config.ack_frequency {
-			self.spaces[SpaceId::Data].pending.ack_frequency |= self.ack_frequency.should_send_ack_frequency(
+		if data && let Some(config) = &self.core.config.ack_frequency {
+			self.core.spaces[SpaceId::Data].pending.ack_frequency |= self.core.ack_frequency.should_send_ack_frequency(
 				self.paths[path].data.rtt.get(),
 				config,
-				&self.peer_params,
-			) && self.highest_space == SpaceId::Data
+				&self.core.peer_params,
+			) && self.core.highest_space == SpaceId::Data
 				&& self.peer_supports_ack_frequency();
 		}
 
@@ -858,7 +881,7 @@ impl Connection {
 		// Whatever still holds a send back sets the pacing timer again, so one that has since
 		// cleared, as when the data it held was reset, wakes nobody. `transmit` keeps the earliest
 		// of the paths'.
-		self.timers.stop(Timer::Pacing);
+		self.core.timers.stop(Timer::Pacing);
 
 		// Iterate over all spaces and find data to send
 		let mut space_idx = 0;
@@ -905,7 +928,7 @@ impl Connection {
 					bandwidth_probe::Ready::Idle => false,
 					bandwidth_probe::Ready::Blocked(until) => {
 						if let Some(until) = until {
-							self.timers.set(Timer::Pacing, until);
+							self.core.timers.set(Timer::Pacing, until);
 						}
 						send_blocked = true;
 						probe_filled = true;
@@ -916,7 +939,7 @@ impl Connection {
 						true
 					}
 				};
-			if (can_send.is_empty() && !bandwidth_probe && (!close || self.spaces[space_id].crypto.is_none()))
+			if (can_send.is_empty() && !bandwidth_probe && (!close || self.core.spaces[space_id].crypto.is_none()))
 				|| (finish_first && space_id == SpaceId::Initial)
 			{
 				space_idx += 1;
@@ -925,7 +948,7 @@ impl Connection {
 
 			let p = &self.paths[path];
 			let numbers = &p.spaces[space_id];
-			let mut ack_eliciting = (data && !self.spaces[space_id].pending.is_empty(&self.streams))
+			let mut ack_eliciting = (data && !self.core.spaces[space_id].pending.is_empty(&self.core.streams))
 				|| numbers.ping_pending
 				|| numbers.immediate_ack_pending;
 			if space_id == SpaceId::Data {
@@ -939,7 +962,7 @@ impl Connection {
 			// which nothing ack-eliciting may follow in this call
 			let mut held = false;
 
-			pad_datagram_to_mtu |= space_id == SpaceId::Data && self.config.pad_to_mtu;
+			pad_datagram_to_mtu |= space_id == SpaceId::Data && self.core.config.pad_to_mtu;
 
 			// Can we append more data into the current buffer?
 			// It is not safe to assume that `buf.len()` is the end of the data,
@@ -950,7 +973,13 @@ impl Connection {
 				buf.len()
 			};
 
-			let tag_len = self.spaces[space_id].crypto.as_ref().unwrap().packet.local.tag_len();
+			let tag_len = self.core.spaces[space_id]
+				.crypto
+				.as_ref()
+				.unwrap()
+				.packet
+				.local
+				.tag_len();
 			if !coalesce || buf_capacity - buf_end < MIN_PACKET_SPACE + tag_len {
 				// We need to send 1 more datagram and extend the buffer for that.
 
@@ -965,7 +994,7 @@ impl Connection {
 				// client's Initial, and a server's ack-eliciting one, is padded to `min_mtu`
 				// (RFC 9000 §14.1); when the budget cannot carry that, a later space may still
 				// fit.
-				let padded = space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
+				let padded = space_id == SpaceId::Initial && (self.core.side.is_client() || ack_eliciting);
 				let datagram = segment_size.max(min_packet_space(space_id) + tag_len);
 				let built = (segment_size * num_datagrams) as u64;
 				let p = &mut self.paths[path];
@@ -1012,7 +1041,7 @@ impl Connection {
 					}
 					// Check whether the next datagram is blocked by pacing
 					else if ack_eliciting && let Some(delay) = p.data.congestion.pace(now, bytes_to_send) {
-						self.timers.set(Timer::Pacing, delay);
+						self.core.timers.set(Timer::Pacing, delay);
 						send_blocked = true;
 						if !bandwidth_probe {
 							pacing_until = Some(delay);
@@ -1033,11 +1062,12 @@ impl Connection {
 				if ack_eliciting
 					&& !held && !close
 					&& let Some(delay) = self
+						.core
 						.send_rate
 						.as_mut()
 						.and_then(|cap| cap.delay(now, segment_size as u64 + untracked_bytes))
 				{
-					self.timers.set(Timer::Pacing, delay);
+					self.core.timers.set(Timer::Pacing, delay);
 					rate_blocked = true;
 					trace!("blocked by the send rate cap");
 					if !acks_alone {
@@ -1202,13 +1232,15 @@ impl Connection {
 			// From here on, we've determined that a packet will definitely be sent.
 			//
 
-			if self.spaces[SpaceId::Initial].crypto.is_some() && space_id == SpaceId::Handshake && self.side.is_client()
+			if self.core.spaces[SpaceId::Initial].crypto.is_some()
+				&& space_id == SpaceId::Handshake
+				&& self.core.side.is_client()
 			{
 				// A client stops both sending and processing Initial packets when it
 				// sends its first Handshake packet.
 				self.discard_space(now, SpaceId::Initial);
 			}
-			if let Some(prev) = &mut self.prev_crypto {
+			if let Some(prev) = &mut self.core.prev_crypto {
 				prev.update_unacked = false;
 			}
 
@@ -1231,7 +1263,7 @@ impl Connection {
 			coalesce = coalesce && !builder.short_header;
 
 			// https://tools.ietf.org/html/draft-ietf-quic-transport-34#section-14.1
-			pad_datagram |= space_id == SpaceId::Initial && (self.side.is_client() || ack_eliciting);
+			pad_datagram |= space_id == SpaceId::Initial && (self.core.side.is_client() || ack_eliciting);
 
 			if close {
 				trace!("sending CONNECTION_CLOSE");
@@ -1252,7 +1284,7 @@ impl Connection {
 						&mut SentFrames::default(),
 						&mut p.spaces[space_id],
 						buf,
-						&mut self.stats,
+						&mut self.core.stats,
 						builder.max_size - frame::ConnectionClose::SIZE_BOUND,
 						0,
 					);
@@ -1264,7 +1296,7 @@ impl Connection {
 				// resends this packet on every poll and never reaches the close. Both spaces share
 				// the negotiated suite, so the 1-RTT tag is as long as this one.
 				// Nothing is dequeued, so a close resent for a lost flight carries it again.
-				let finished = &self.spaces[space_id];
+				let finished = &self.core.spaces[space_id];
 				let finished_numbers = &self.paths[path].spaces[space_id];
 				let carry_finished = finish_first
 					&& space_id == SpaceId::Handshake
@@ -1278,11 +1310,11 @@ impl Connection {
 					for frame in finished.unacked_crypto(finished_numbers) {
 						trace!("CRYPTO: off {} len {}", frame.offset, frame.data.len());
 						frame.encode(buf);
-						self.stats.frame_tx.crypto += 1;
+						self.core.stats.frame_tx.crypto += 1;
 					}
 				} else if buf.len() + frame::ConnectionClose::SIZE_BOUND <= builder.max_size {
 					let max_frame_size = builder.max_size - buf.len();
-					match &self.state {
+					match &self.core.state {
 						State::Closed(state::Closed { reason, .. }) => {
 							if space_id == SpaceId::Data || reason.is_transport_layer() {
 								reason.encode(buf, max_frame_size)
@@ -1304,9 +1336,9 @@ impl Connection {
 						_ => unreachable!("tried to make a close packet when the connection wasn't closed"),
 					}
 				}
-				if space_id == self.highest_space {
+				if space_id == self.core.highest_space {
 					// Don't send another close packet
-					self.state.close_sent();
+					self.core.state.close_sent();
 					// `CONNECTION_CLOSE` is the final packet
 					break;
 				} else {
@@ -1332,7 +1364,7 @@ impl Connection {
 				trace!("PATH_RESPONSE {:08x} (off-path)", token);
 				buf.write(frame::FrameType::PATH_RESPONSE);
 				buf.write(token);
-				self.stats.frame_tx.path_response += 1;
+				self.core.stats.frame_tx.path_response += 1;
 				builder.pad_to(MIN_INITIAL_SIZE);
 				builder.finish_and_track(
 					now,
@@ -1344,7 +1376,7 @@ impl Connection {
 					}),
 					buf,
 				);
-				self.stats.udp_tx.on_sent(1, buf.len());
+				self.core.stats.udp_tx.on_sent(1, buf.len());
 				return Some(Transmit {
 					remote,
 					size: buf.len(),
@@ -1365,11 +1397,11 @@ impl Connection {
 			// frames aren't queued, so that lack of space in the datagram isn't the reason for just
 			// writing ACKs.
 			debug_assert!(
-				!(sent.is_ack_only(&self.streams)
+				!(sent.is_ack_only(&self.core.streams)
 					&& !can_send.acks
 					&& can_send.other
 					&& (buf_capacity - builder.datagram_start) == self.paths[path].data.current_mtu() as usize
-					&& self.streams.datagram_bytes() == 0),
+					&& self.core.streams.datagram_bytes() == 0),
 				"SendableFrames was {can_send:?}, but only ACKs have been written"
 			);
 			pad_datagram |= sent.requires_padding;
@@ -1422,16 +1454,18 @@ impl Connection {
 			builder.finish_and_track(now, self, sent_frames, buf);
 
 			let p = &mut self.paths[path];
-			self.qlog
-				.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
+			self.core
+				.qlog
+				.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.core.orig_rem_cid);
 		}
 
 		// Exhausting the packet spaces also catches a partial poll that drains the source.
 		// A full local send buffer prevents writes from reaching this queue; it is a sender
 		// limit, not evidence that the application has no more data.
 		// A path that carries no data is never limited by anything else
-		let app_limited =
-			!data || rate_blocked || (space_idx == spaces.len() && !send_blocked && !self.streams.send_window_full());
+		let app_limited = !data
+			|| rate_blocked
+			|| (space_idx == spaces.len() && !send_blocked && !self.core.streams.send_window_full());
 		let p = &mut self.paths[path];
 		p.app_limited = app_limited;
 		if app_limited {
@@ -1459,7 +1493,7 @@ impl Connection {
 		// shown it carries `min_mtu`, let alone more. Whatever held this call's data back holds
 		// the probe too.
 		if buf.is_empty()
-			&& self.state.is_established()
+			&& self.core.state.is_established()
 			&& p.data.validated
 			&& p.data.challenge.is_none()
 			&& !send_blocked
@@ -1476,12 +1510,12 @@ impl Connection {
 
 			// We implement MTU probes as ping packets padded up to the probe size
 			buf.write(frame::FrameType::PING);
-			self.stats.frame_tx.ping += 1;
+			self.core.stats.frame_tx.ping += 1;
 
 			// If supported by the peer, we want no delays to the probe's ACK
 			if self.peer_supports_ack_frequency() {
 				buf.write(frame::FrameType::IMMEDIATE_ACK);
-				self.stats.frame_tx.immediate_ack += 1;
+				self.core.stats.frame_tx.immediate_ack += 1;
 			}
 
 			builder.pad_to(probe_size);
@@ -1503,7 +1537,7 @@ impl Connection {
 		}
 
 		trace!("sending {} bytes in {} datagrams", buf.len(), num_datagrams);
-		self.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
+		self.core.stats.udp_tx.on_sent(num_datagrams as u64, buf.len());
 
 		let p = &mut self.paths[path];
 		p.data.total_sent = p.data.total_sent.saturating_add(buf.len() as u64);
@@ -1535,9 +1569,9 @@ impl Connection {
 			.data
 			.congestion
 			.pace(now, size)
-			.or_else(|| self.send_rate.as_mut().and_then(|cap| cap.delay(now, size)));
+			.or_else(|| self.core.send_rate.as_mut().and_then(|cap| cap.delay(now, size)));
 		if let Some(delay) = delay {
-			self.timers.set(Timer::Pacing, delay);
+			self.core.timers.set(Timer::Pacing, delay);
 			return false;
 		}
 		true
@@ -1566,7 +1600,7 @@ impl Connection {
 		let remote = prev_path.remote;
 		let prev_cid = *prev_cid;
 		debug_assert_eq!(
-			self.highest_space,
+			self.core.highest_space,
 			SpaceId::Data,
 			"PATH_CHALLENGE queued without 1-RTT keys"
 		);
@@ -1583,7 +1617,7 @@ impl Connection {
 		trace!("validating previous path with PATH_CHALLENGE {:08x}", token);
 		buf.write(frame::FrameType::PATH_CHALLENGE);
 		buf.write(token);
-		self.stats.frame_tx.path_challenge += 1;
+		self.core.stats.frame_tx.path_challenge += 1;
 
 		// An endpoint MUST expand datagrams that contain a PATH_CHALLENGE frame
 		// to at least the smallest allowed maximum datagram size of 1200 bytes,
@@ -1592,7 +1626,7 @@ impl Connection {
 		builder.pad_to(MIN_INITIAL_SIZE);
 
 		builder.finish(self, now, buf);
-		self.stats.udp_tx.on_sent(1, buf.len());
+		self.core.stats.udp_tx.on_sent(1, buf.len());
 
 		Some(Transmit {
 			remote,
@@ -1614,14 +1648,14 @@ impl Connection {
 		space_id: SpaceId,
 		frame_space_1rtt: usize,
 	) -> SendableFrames {
-		if self.spaces[space_id].crypto.is_none() {
+		if self.core.spaces[space_id].crypto.is_none() {
 			// No keys available for this space
 			return SendableFrames::empty();
 		}
 		let p = &self.paths[path];
 		let numbers = &p.spaces[space_id];
 		let mut can_send = match data {
-			true => self.spaces[space_id].can_send(numbers, &self.streams),
+			true => self.core.spaces[space_id].can_send(numbers, &self.core.streams),
 			false => SendableFrames {
 				acks: numbers.pending_acks.can_send(),
 				other: numbers.ping_pending || numbers.immediate_ack_pending,
@@ -1656,7 +1690,7 @@ impl Connection {
 	/// Otherwise, we risk bundling another ACK before the peer has even had a chance
 	/// to acknowledge the previous one, which is a waste of remote peer's resources.
 	fn next_bundled_ack_delay(&self, path: PathId) -> Duration {
-		self.paths[path].data.rtt.get() + self.ack_frequency.peer_max_ack_delay + TIMER_GRANULARITY
+		self.paths[path].data.rtt.get() + self.core.ack_frequency.peer_max_ack_delay + TIMER_GRANULARITY
 	}
 
 	/// Process `ConnectionEvent`s generated by the associated `Endpoint`
@@ -1680,7 +1714,7 @@ impl Connection {
 				// A datagram read after the idle deadline, as one buffered while this process was
 				// stopped, finds the connection already timed out: handling it first would restart
 				// the idle timer, and its ACKs would fold the stop into the RTT and so into 3 * PTO.
-				if self.timers.is_expired(Timer::Idle, now) || self.timers.is_expired(Timer::Silent, now) {
+				if self.core.timers.is_expired(Timer::Idle, now) || self.core.timers.is_expired(Timer::Silent, now) {
 					self.handle_timeout(now);
 					return;
 				}
@@ -1694,25 +1728,25 @@ impl Connection {
 				// forbids migration, drop the datagram. This could be relaxed to heuristically
 				// permit NAT-rebinding-like migration.
 				let p = &self.paths[path];
-				if remote != p.data.remote && !self.side.remote_may_migrate() {
+				if remote != p.data.remote && !self.core.side.remote_may_migrate() {
 					trace!("discarding packet from unrecognized peer {}", remote);
 					return;
 				}
 
 				let was_anti_amplification_blocked = p.data.anti_amplification_blocked(1);
 
-				self.stats.udp_rx.datagrams += 1;
-				self.stats.udp_rx.bytes += first_decode.len() as u64;
+				self.core.stats.udp_rx.datagrams += 1;
+				self.core.stats.udp_rx.bytes += first_decode.len() as u64;
 				let data_len = first_decode.len();
 
 				// Coalesced packets share the datagram's arrival
-				self.arrival = arrival;
+				self.core.arrival = arrival;
 				self.handle_decode(now, path, remote, ecn, first_decode);
 				if let Some(data) = remaining {
-					self.stats.udp_rx.bytes += data.len() as u64;
+					self.core.stats.udp_rx.bytes += data.len() as u64;
 					self.handle_coalesced(now, path, remote, ecn, data);
 				}
-				self.arrival = None;
+				self.core.arrival = None;
 
 				// The path's 4-tuple might have changed while handling the packets, since one could
 				// have triggered a migration, which its coalesced packets share. Make sure the data
@@ -1720,8 +1754,9 @@ impl Connection {
 				// packets may also have closed the path, or the connection.
 				if let Some(p) = self.paths.get_mut(path) {
 					p.data.total_recvd = p.data.total_recvd.saturating_add(data_len as u64);
-					self.qlog
-						.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
+					self.core
+						.qlog
+						.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.core.orig_rem_cid);
 					if was_anti_amplification_blocked {
 						// A prior attempt to set the loss detection timer may have failed due to
 						// anti-amplification, so ensure it's set now. Prevents a handshake deadlock
@@ -1733,15 +1768,15 @@ impl Connection {
 			}
 			NewIdentifiers(path, ids, now) => {
 				// The path may be gone since it asked
-				let Some(cids) = self.cids.get_mut(path) else {
+				let Some(cids) = self.core.cids.get_mut(path) else {
 					return;
 				};
 				cids.local.new_cids(&ids, now);
 				ids.into_iter().rev().for_each(|frame| {
-					self.spaces[SpaceId::Data].pending.new_cids.push(frame);
+					self.core.spaces[SpaceId::Data].pending.new_cids.push(frame);
 				});
 				// Update Timer::PushNewCid
-				if self.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
+				if self.core.timers.get(Timer::PushNewCid).is_none_or(|x| x <= now) {
 					self.reset_cid_retirement();
 				}
 			}
@@ -1757,20 +1792,21 @@ impl Connection {
 	/// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
 	/// no-op and therefore are safe.
 	pub fn handle_timeout(&mut self, now: Instant) {
-		if !self.state.is_closed()
+		if !self.core.state.is_closed()
 			&& self
+				.core
 				.streams
 				.receive_rate_deadline()
 				.is_some_and(|deadline| deadline <= now)
-			&& self.streams.grant_receive_rate(now)
+			&& self.core.streams.grant_receive_rate(now)
 		{
-			self.spaces[SpaceId::Data].pending.max_data = true;
+			self.core.spaces[SpaceId::Data].pending.max_data = true;
 		}
 		// The idle timeout ends every path's timers, so it goes ahead of them
-		if self.timers.is_expired(Timer::Idle, now) {
-			self.timers.stop(Timer::Idle);
+		if self.core.timers.is_expired(Timer::Idle, now) {
+			self.core.timers.stop(Timer::Idle);
 			trace!(timer = ?Timer::Idle, "timeout");
-			self.kill(match self.state.is_handshake() {
+			self.kill(match self.core.state.is_handshake() {
 				true => Error::HandshakeTimeout,
 				false => Error::TimedOut,
 			});
@@ -1779,22 +1815,22 @@ impl Connection {
 			self.handle_path_timeout(now, path);
 		}
 		for &timer in &Timer::VALUES {
-			if !self.timers.is_expired(timer, now) {
+			if !self.core.timers.is_expired(timer, now) {
 				continue;
 			}
-			self.timers.stop(timer);
+			self.core.timers.stop(timer);
 			trace!(timer = ?timer, "timeout");
 			match timer {
 				Timer::Close => {
-					self.state = State::Drained;
+					self.core.state = State::Drained;
 					self.report_draining();
-					self.endpoint_events.push_back(EndpointEventInner::Drained);
+					self.core.endpoint_events.push_back(EndpointEventInner::Drained);
 				}
 				Timer::Idle => unreachable!("handled ahead of the paths"),
 				Timer::Stale => {
-					if self.liveness.as_mut().is_some_and(|liveness| liveness.expire(now)) {
+					if self.core.liveness.as_mut().is_some_and(|liveness| liveness.expire(now)) {
 						debug!("peer is stale");
-						self.streams.waits.wake_stale();
+						self.core.streams.waits.wake_stale();
 					}
 				}
 				Timer::Silent => {
@@ -1802,25 +1838,28 @@ impl Connection {
 					self.kill(Error::TimedOut);
 				}
 				Timer::KeyDiscard => {
-					self.prev_crypto = None;
+					self.core.prev_crypto = None;
 				}
 				Timer::Pacing => trace!("pacing timer expired"),
 				Timer::KeepAliveProbe => trace!("send rate cap allows the keep-alive probe"),
 				Timer::PushNewCid => {
 					// Update the `retire_prior_to` field in each path's NEW_CONNECTION_ID frames
 					for path in self.path_ids_with_cids() {
-						let cids = &mut self.cids[path].local;
+						let cids = &mut self.core.cids[path].local;
 						if cids.next_timeout().is_none_or(|at| at > now) {
 							continue;
 						}
 						let num_new_cid = cids.on_cid_timeout().into();
-						if !self.state.is_closed() {
+						if !self.core.state.is_closed() {
 							trace!(
 								"push a new cid to peer RETIRE_PRIOR_TO field {}",
 								cids.retire_prior_to()
 							);
-							self.endpoint_events
-								.push_back(EndpointEventInner::NeedIdentifiers(path, now, num_new_cid));
+							self.core.endpoint_events.push_back(EndpointEventInner::NeedIdentifiers(
+								path,
+								now,
+								num_new_cid,
+							));
 						}
 					}
 					self.reset_cid_retirement();
@@ -1847,8 +1886,9 @@ impl Connection {
 					self.on_loss_detection_timeout(now, path);
 
 					let p = &mut self.paths[path];
-					self.qlog
-						.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
+					self.core
+						.qlog
+						.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.core.orig_rem_cid);
 				}
 				PathTimer::PathValidation => {
 					debug!(%path, "path validation failed");
@@ -1872,7 +1912,7 @@ impl Connection {
 						);
 					}
 				}
-				PathTimer::KeepAlive if self.liveness.is_some() => self.probe(now, path),
+				PathTimer::KeepAlive if self.core.liveness.is_some() => self.probe(now, path),
 				PathTimer::KeepAlive => {
 					trace!(%path, "sending keep-alive");
 					self.ping_path(path);
@@ -1895,14 +1935,14 @@ impl Connection {
 
 	/// The ID of every path with connection IDs, as of now, in order
 	fn path_ids_with_cids(&self) -> tinyvec::TinyVec<[PathId; 2]> {
-		self.cids.ids().collect()
+		self.core.cids.ids().collect()
 	}
 
 	/// Accrue a writer's wait on the peer's credit or the congestion controller, and a hold on the
 	/// spent receive window, up to `now`
 	fn observe_waits(&mut self, now: Instant) {
-		let closed = self.state.is_closed();
-		self.streams.observe_credit(now, closed);
+		let closed = self.core.state.is_closed();
+		self.core.streams.observe_credit(now, closed);
 		// A closed connection sends nothing more, so its wait ends here.
 		self.paths.for_each_mut(|path| path.observe_congestion(now, closed));
 	}
@@ -1920,7 +1960,7 @@ impl Connection {
 	/// A connection not already closed reports [`Error::LocallyClosed`] with `error_code` and
 	/// `reason` from [`poll_closed`](Self::poll_closed), and fails every other wait.
 	pub fn close(&mut self, now: Instant, error_code: VarInt, reason: String) {
-		if !self.state.is_closed() {
+		if !self.core.state.is_closed() {
 			self.lose(Error::LocallyClosed {
 				code: error_code,
 				reason: reason.clone(),
@@ -1937,21 +1977,21 @@ impl Connection {
 	/// alone, since a route that drops for a moment (a client switching networks) comes back, so
 	/// the datagram is just lost.
 	pub fn handle_unreachable(&mut self) {
-		if self.state.is_handshake() {
+		if self.core.state.is_handshake() {
 			self.kill(TransportError::NO_VIABLE_PATH("no route to the peer").into());
 		}
 	}
 
 	fn close_inner(&mut self, now: Instant, reason: Close) {
-		let was_closed = self.state.is_closed();
+		let was_closed = self.core.state.is_closed();
 		if !was_closed {
 			// A peer that never answered the handshake will not answer the close either, so
 			// only the close timer would end the connection's activity. The closing period
 			// still answers a late reply; it just no longer holds up a shutdown.
-			let unanswered = matches!(&self.state, State::Handshake(state) if !state.rem_cid_set);
+			let unanswered = matches!(&self.core.state, State::Handshake(state) if !state.rem_cid_set);
 			self.close_common();
 			self.set_close_timer(now);
-			self.state = State::Closed(state::Closed {
+			self.core.state = State::Closed(state::Closed {
 				reason,
 				send_close: true,
 			});
@@ -1973,11 +2013,16 @@ impl Connection {
 			udp_rx,
 			frame_tx,
 			frame_rx,
-		} = self.stats;
+		} = self.core.stats;
 		// The freed paths' counters, which the live ones join
-		let mut path = self.multipath.as_ref().map(|mp| mp.freed_stats).unwrap_or_default();
+		let mut path = self
+			.core
+			.multipath
+			.as_ref()
+			.map(|mp| mp.freed_stats)
+			.unwrap_or_default();
 		self.paths.values().for_each(|p| path.add_counters(&p.stats));
-		let data = &self.paths[self.data_path].data;
+		let data = &self.paths[self.core.data_path].data;
 		path.rtt = data.rtt.get();
 		path.min_rtt = data.rtt.min();
 		path.cwnd = data.congestion.window();
@@ -1989,8 +2034,8 @@ impl Connection {
 			frame_tx,
 			frame_rx,
 			path,
-			credit: self.streams.credit_stats(),
-			send_credit: self.streams.send_credit_stats(),
+			credit: self.core.streams.credit_stats(),
+			send_credit: self.core.streams.send_credit_stats(),
 		}
 	}
 
@@ -2009,36 +2054,36 @@ impl Connection {
 	/// The streams with a waiter entry, to prove the map stays bounded
 	#[cfg(test)]
 	pub(crate) fn waiting_streams(&self) -> usize {
-		self.streams.waits.stream_entries()
+		self.core.streams.waits.stream_entries()
 	}
 
 	/// Assert that the receive lease books balance, for the fuzz target.
 	#[cfg(any(test, feature = "fuzz"))]
 	pub(crate) fn check_leases(&self) {
-		self.streams.check_leases();
+		self.core.streams.check_leases();
 	}
 
 	/// Ping the remote endpoint
 	///
 	/// Causes an ACK-eliciting packet to be transmitted.
 	pub(crate) fn ping(&mut self) {
-		self.ping_path(self.data_path);
+		self.ping_path(self.core.data_path);
 	}
 
 	/// Cause an ACK-eliciting packet to be transmitted on `path`
 	fn ping_path(&mut self, path: PathId) {
-		self.paths[path].spaces[self.highest_space].ping_pending = true;
+		self.paths[path].spaces[self.core.highest_space].ping_pending = true;
 	}
 
 	/// Update traffic keys spontaneously
 	///
 	/// This can be useful for testing key updates, as they otherwise only happen infrequently.
 	pub(crate) fn force_key_update(&mut self) {
-		if !self.state.is_established() {
+		if !self.core.state.is_established() {
 			debug!("ignoring forced key update in illegal state");
 			return;
 		}
-		if self.prev_crypto.is_some() {
+		if self.core.prev_crypto.is_some() {
 			// We already just updated, or are currently updating, the keys. Concurrent key updates
 			// are illegal.
 			debug!("ignoring redundant forced key update");
@@ -2049,7 +2094,7 @@ impl Connection {
 
 	/// What the handshake negotiated, once [`poll_handshake_data`](Self::poll_handshake_data) is ready
 	pub fn handshake_data(&self) -> Option<crypto::HandshakeData> {
-		self.crypto.handshake_data()
+		self.core.crypto.handshake_data()
 	}
 
 	/// The certificate chain the peer presented, end entity first, if it presented one
@@ -2057,7 +2102,7 @@ impl Connection {
 	/// Complete only once the handshake finishes, when [`poll_connected`](Self::poll_connected) is
 	/// ready.
 	pub fn peer_identity(&self) -> Option<Vec<rustls::pki_types::CertificateDer<'static>>> {
-		self.crypto.peer_identity()
+		self.core.crypto.peer_identity()
 	}
 
 	/// Whether the connection is in the process of being established
@@ -2065,7 +2110,7 @@ impl Connection {
 	/// If this returns `false`, the connection may be either established or closed, as
 	/// [`poll_connected`](Self::poll_connected) and [`poll_closed`](Self::poll_closed) report.
 	pub(crate) fn is_handshaking(&self) -> bool {
-		self.state.is_handshake()
+		self.core.state.is_handshake()
 	}
 
 	/// Whether the connection is closed
@@ -2077,7 +2122,7 @@ impl Connection {
 	/// [`poll_closed`](Self::poll_closed) reports why however the connection closes, with
 	/// [`Error::LocallyClosed`] when the local application closed it via [`close()`](Self::close).
 	pub fn is_closed(&self) -> bool {
-		self.state.is_closed()
+		self.core.state.is_closed()
 	}
 
 	/// Whether a CONNECTION_CLOSE is due that [`poll_transmit`](Self::poll_transmit) has yet to hand
@@ -2087,7 +2132,7 @@ impl Connection {
 	/// the closing period; a loss with nothing to answer, such as an idle timeout or a stateless
 	/// reset, owes none. Once a closed connection owes none, everything it had to send is out.
 	pub fn owes_close(&self) -> bool {
-		self.state.owes_close()
+		self.core.state.owes_close()
 	}
 
 	/// Whether there is no longer any need to keep the connection around
@@ -2095,24 +2140,24 @@ impl Connection {
 	/// Closed connections become drained after a brief timeout to absorb any remaining in-flight
 	/// packets from the peer. All drained connections have been closed.
 	pub fn is_drained(&self) -> bool {
-		self.state.is_drained()
+		self.core.state.is_drained()
 	}
 
 	/// The latest socket address for this connection's peer, on the path carrying data
 	pub fn remote_address(&self) -> SocketAddr {
-		self.paths[self.data_path].data.remote
+		self.paths[self.core.data_path].data.remote
 	}
 
 	/// Current best estimate of this connection's latency (round-trip-time), on the path
 	/// carrying data
 	pub fn rtt(&self) -> Duration {
-		self.paths[self.data_path].data.rtt.get()
+		self.paths[self.core.data_path].data.rtt.get()
 	}
 
 	/// Current state of the congestion controller of the path carrying data, for debugging
 	/// purposes
 	pub fn congestion_state(&self) -> &dyn Controller {
-		self.paths[self.data_path].data.congestion.as_ref()
+		self.paths[self.core.data_path].data.congestion.as_ref()
 	}
 
 	/// Probe the path's bandwidth up to `bytes_per_second` while the application sends less
@@ -2130,10 +2175,10 @@ impl Connection {
 	/// target is retried at once. A controller that never probes ([`Controller::probes`])
 	/// ignores the target, and zero, the default, never probes.
 	pub fn set_probe_target(&mut self, bytes_per_second: u64) {
-		if bytes_per_second == self.bandwidth_probe.target() {
+		if bytes_per_second == self.core.bandwidth_probe.target() {
 			return;
 		}
-		self.bandwidth_probe.set_target(bytes_per_second);
+		self.core.bandwidth_probe.set_target(bytes_per_second);
 		for path in self.paths.values_mut() {
 			bandwidth_probe::report_target(&mut *path.data.congestion, bytes_per_second);
 			if let Some((_, prev)) = path.prev.as_deref_mut() {
@@ -2154,10 +2199,10 @@ impl Connection {
 	/// configuration in the [`transport::Config`].
 	#[cfg(test)]
 	pub(crate) fn path_changed(&mut self, now: Instant) {
-		let seed = self.rng.random();
-		let path = &mut self.paths[self.data_path];
-		path.data.reset(now, seed, &self.config);
-		bandwidth_probe::report_target(&mut *path.data.congestion, self.bandwidth_probe.target());
+		let seed = self.core.rng.random();
+		let path = &mut self.paths[self.core.data_path];
+		path.data.reset(now, seed, &self.core.config);
+		bandwidth_probe::report_target(&mut *path.data.congestion, self.core.bandwidth_probe.target());
 		// The rebuilt controller never sees state the old one gave packets still in flight.
 		for space in SpaceId::iter() {
 			for info in path.spaces[space].sent_packets.values_mut() {
@@ -2172,11 +2217,11 @@ impl Connection {
 	/// No streams may be opened by the peer unless fewer than `count` are already open. Large
 	/// `count`s increase both minimum and worst-case memory consumption.
 	pub(crate) fn set_max_concurrent_streams(&mut self, dir: Dir, count: VarInt) {
-		self.streams.set_max_concurrent(dir, count);
+		self.core.streams.set_max_concurrent(dir, count);
 		// If the limit was reduced, then a flow control update previously deemed insignificant may
 		// now be significant.
-		let pending = &mut self.spaces[SpaceId::Data].pending;
-		self.streams.queue_max_stream_id(pending);
+		let pending = &mut self.core.spaces[SpaceId::Data].pending;
+		self.core.streams.queue_max_stream_id(pending);
 	}
 
 	/// Current number of remotely initiated streams that may be concurrently open
@@ -2186,18 +2231,18 @@ impl Connection {
 	/// decrement by one for each time a remotely initiated stream of matching directionality is closed.
 	#[cfg(test)]
 	pub(crate) fn max_concurrent_streams(&self, dir: Dir) -> u64 {
-		self.streams.max_concurrent(dir)
+		self.core.streams.max_concurrent(dir)
 	}
 
 	/// See [`Limits::send_window`]
 	pub(crate) fn set_send_window(&mut self, send_window: u64) {
-		self.streams.set_send_window(send_window);
+		self.core.streams.set_send_window(send_window);
 	}
 
 	/// See [`Limits::receive_window`]
 	pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) {
-		if self.streams.set_receive_window(receive_window) {
-			self.spaces[SpaceId::Data].pending.max_data = true;
+		if self.core.streams.set_receive_window(receive_window) {
+			self.core.spaces[SpaceId::Data].pending.max_data = true;
 		}
 	}
 
@@ -2205,18 +2250,18 @@ impl Connection {
 	/// accepts RESET_STREAM_AT. Otherwise it sends a RESET_STREAM once the prefix is acknowledged,
 	/// which lets the peer discard any of it not yet read. False until the peer's parameters arrive.
 	pub fn reset_stream_at(&self) -> bool {
-		self.streams.peer_reset_stream_at()
+		self.core.streams.peer_reset_stream_at()
 	}
 
 	/// The connection-wide receive window now in force; see [`Limits::receive_window`]
 	pub fn receive_window(&self) -> std::num::NonZeroU64 {
-		std::num::NonZeroU64::new(self.streams.receive_window()).expect("receive windows are non-zero limits")
+		std::num::NonZeroU64::new(self.core.streams.receive_window()).expect("receive windows are non-zero limits")
 	}
 
 	/// The most receive credit one stream may hold: the largest per-stream window ever in force,
 	/// since credit already granted outlives a shrink; see [`Limits::stream_receive_window`]
 	pub fn stream_receive_window(&self) -> u64 {
-		self.streams.peak_stream_receive_window()
+		self.core.streams.peak_stream_receive_window()
 	}
 
 	/// Start `keep_alive` at `now`, replacing any running, measured from when the peer was last
@@ -2228,24 +2273,25 @@ impl Connection {
 	/// connection closes as [`Error::TimedOut`] once `hard` does. Errors, changing nothing, on a
 	/// `hard` longer than the negotiated idle timeout, which stays in force as a backstop.
 	pub fn set_keep_alive(&mut self, now: Instant, keep_alive: KeepAlive) -> Result<(), KeepAliveError> {
-		let liveness = Liveness::new(keep_alive, self.idle_timeout, self.heard, now)?;
+		let liveness = Liveness::new(keep_alive, self.core.idle_timeout, self.core.heard, now)?;
 		let stale = liveness.is_stale();
 		if self
+			.core
 			.liveness
 			.replace(liveness)
 			.map_or(stale, |old| old.is_stale() != stale)
 		{
-			self.streams.waits.wake_stale();
+			self.core.streams.waits.wake_stale();
 		}
 		self.arm_liveness(None);
 		// The driver reads the new deadlines when it next polls.
-		self.streams.waits.wake_transmit();
+		self.core.streams.waits.wake_transmit();
 		Ok(())
 	}
 
 	/// Whether a [`KeepAlive`] found the peer unheard for its `soft` limit
 	pub fn is_stale(&self) -> bool {
-		self.liveness.as_ref().is_some_and(Liveness::is_stale)
+		self.core.liveness.as_ref().is_some_and(Liveness::is_stale)
 	}
 
 	/// Wait until [`Self::is_stale`] differs from `stale`, returning the new value
@@ -2254,7 +2300,7 @@ impl Connection {
 		if now != stale {
 			return Poll::Ready(now);
 		}
-		self.streams.waits.register_stale(waiter);
+		self.core.streams.waits.register_stale(waiter);
 		Poll::Pending
 	}
 
@@ -2265,18 +2311,18 @@ impl Connection {
 		limits.validate()?;
 		// The cap first, so a window opened with it is paced rather than granted at once.
 		if let Some(rate) = limits.receive_rate
-			&& self.streams.set_receive_rate(rate)
+			&& self.core.streams.set_receive_rate(rate)
 		{
-			self.spaces[SpaceId::Data].pending.max_data = true;
+			self.core.spaces[SpaceId::Data].pending.max_data = true;
 		}
 		if let Some(window) = limits.receive_window {
 			self.set_receive_window(VarInt::from_u64(window.get()).expect("validated"));
 		}
 		if let Some(window) = limits.stream_receive_window {
-			self.streams.set_stream_receive_window(window.get());
+			self.core.streams.set_stream_receive_window(window.get());
 		}
 		if let Some(rate) = limits.send_rate {
-			match (rate, &mut self.send_rate) {
+			match (rate, &mut self.core.send_rate) {
 				(Rate::Unlimited, bucket) => *bucket = None,
 				(Rate::BytesPerSecond(rate), Some(bucket)) => bucket.set_rate(rate),
 				(Rate::BytesPerSecond(rate), bucket @ None) => *bucket = Some(rate::Bucket::new(rate)),
@@ -2291,7 +2337,7 @@ impl Connection {
 			self.set_max_concurrent_streams(Dir::Uni, streams);
 		}
 		// MAX_DATA or MAX_STREAMS may be due, and a new rate moves the pacing deadline.
-		self.streams.waits.wake_transmit();
+		self.core.streams.waits.wake_transmit();
 		Ok(())
 	}
 
@@ -2314,7 +2360,7 @@ impl Connection {
 		// no exponent
 		let mut received = Vec::new();
 		if let Some(timestamps) = ack.receive_timestamps() {
-			let max = self.config.receive_timestamps.map_or(0, |max| max.get() as usize);
+			let max = self.core.config.receive_timestamps.map_or(0, |max| max.get() as usize);
 			received.extend(timestamps.take(max + 1));
 			if received.len() > max {
 				return Err(TransportError::PROTOCOL_VIOLATION("too many receive timestamps"));
@@ -2365,14 +2411,14 @@ impl Connection {
 		let mut ack_eliciting_acked = false;
 		// Newly acknowledged packets sent marked on this path, which the peer's ECN counts cover
 		let mut ecn_acked = 0;
-		let mut acked = mem::take(&mut self.acked);
+		let mut acked = mem::take(&mut self.core.acked);
 		acked.clear();
 		for packet in newly_acked.elts() {
 			let Some(info) = p.spaces[space].sent_packets.remove(packet) else {
 				continue;
 			};
 			if let Some(largest) = info.largest_acked {
-				if let State::Handshake(state) = &mut self.state {
+				if let State::Handshake(state) = &mut self.core.state {
 					state.ack_heard |= space == SpaceId::Handshake;
 				}
 				// Assume ACKs for all packets below the largest acknowledged in `packet` have
@@ -2400,7 +2446,7 @@ impl Connection {
 			// ACK_FREQUENCY. A probe may have taken the packet's retransmits, so its own frames
 			// go unrecorded.
 			if space == SpaceId::Data {
-				self.ack_frequency.on_acked(path, packet);
+				self.core.ack_frequency.on_acked(path, packet);
 			}
 
 			let received = received
@@ -2408,7 +2454,11 @@ impl Connection {
 				.ok()
 				.map(|i| Duration::from_micros(received[i].1));
 			acked.extend(p.on_acked(&info, received));
-			Self::on_frames_acked(&mut self.streams, &mut self.spaces[SpaceId::Data].pending, info);
+			Self::on_frames_acked(
+				&mut self.core.streams,
+				&mut self.core.spaces[SpaceId::Data].pending,
+				info,
+			);
 		}
 
 		if largest_tracked && ack_eliciting_acked {
@@ -2416,8 +2466,8 @@ impl Connection {
 				Duration::from_micros(0)
 			} else {
 				cmp::min(
-					self.ack_frequency.peer_max_ack_delay,
-					Duration::from_micros(ack.delay_micros(self.peer_params.ack_delay_exponent.0)),
+					self.core.ack_frequency.peer_max_ack_delay,
+					Duration::from_micros(ack.delay_micros(self.core.peer_params.ack_delay_exponent.0)),
 				)
 			};
 			let rtt = now.saturating_duration_since(p.spaces[space].largest_acked_packet_sent);
@@ -2441,7 +2491,7 @@ impl Connection {
 			rtt: p.data.rtt.get(),
 		});
 		let (backed_off, sending_ecn) = (p.pto_count != 0, p.data.sending_ecn);
-		self.acked = acked;
+		self.core.acked = acked;
 
 		if backed_off && self.peer_completed_address_validation() {
 			self.paths[path].pto_count = 0;
@@ -2516,6 +2566,7 @@ impl Connection {
 
 	fn set_key_discard_timer(&mut self, space: SpaceId) {
 		let start = self
+			.core
 			.prev_crypto
 			.as_ref()
 			.expect("no previous keys")
@@ -2524,7 +2575,8 @@ impl Connection {
 			.expect("update not acknowledged yet")
 			.2;
 		// Late packets on the slowest path still need the old keys (RFC 10069 section 2.5)
-		self.timers
+		self.core
+			.timers
 			.set(Timer::KeyDiscard, start.saturating_add(self.max_pto(space) * 3));
 	}
 
@@ -2577,10 +2629,10 @@ impl Connection {
 		p.pto_count = p.pto_count.saturating_add(1);
 		// The first probe timeout of the path carrying data also sends its data on another path
 		// that answers (RFC 10069 section 5.7), which the scheduler now prefers to this one
-		if first && space == SpaceId::Data && path == self.data_path && self.choose_data_path() != path {
+		if first && space == SpaceId::Data && path == self.core.data_path && self.choose_data_path() != path {
 			debug!(%path, "path stopped answering, resending its data on another");
-			let pending = &mut self.spaces[SpaceId::Data].pending;
-			self.paths[path].spaces[SpaceId::Data].resend_in_flight(pending, &mut self.streams);
+			let pending = &mut self.core.spaces[SpaceId::Data].pending;
+			self.paths[path].spaces[SpaceId::Data].resend_in_flight(pending, &mut self.core.streams);
 		}
 		self.set_loss_detection_timer(now, path);
 	}
@@ -2594,6 +2646,7 @@ impl Connection {
 	/// of a lost flight, cannot multiply into a flood; each still crosses the path at most once.
 	fn recover_crypto_early(&mut self, now: Instant, missing: Missing) {
 		if self
+			.core
 			.early_crypto_sent
 			.is_some_and(|sent| now.saturating_duration_since(sent) < self.paths[PathId::ZERO].data.rtt.get())
 		{
@@ -2609,13 +2662,13 @@ impl Connection {
 			// only that text just ACKs a PING. A server lacking the Finished only PINGs, since
 			// the client already holds its whole flight.
 			Missing::Theirs => {
-				let space = match self.spaces[SpaceId::Handshake].crypto {
+				let space = match self.core.spaces[SpaceId::Handshake].crypto {
 					Some(_) => SpaceId::Handshake,
 					None => SpaceId::Initial,
 				};
 				if space == SpaceId::Initial && self.requeue_crypto(space) {
 					true
-				} else if self.spaces[space].crypto.is_some() {
+				} else if self.core.spaces[space].crypto.is_some() {
 					self.paths[PathId::ZERO].spaces[space].ping_pending = true;
 					true
 				} else {
@@ -2625,13 +2678,13 @@ impl Connection {
 		};
 		if sent {
 			trace!(?missing, "recovering handshake CRYPTO ahead of the PTO");
-			self.early_crypto_sent = Some(now);
+			self.core.early_crypto_sent = Some(now);
 		}
 	}
 
 	/// Move a handshake space's unacknowledged CRYPTO back to pending, reporting whether there was any
 	fn requeue_crypto(&mut self, space_id: SpaceId) -> bool {
-		let space = &mut self.spaces[space_id];
+		let space = &mut self.core.spaces[space_id];
 		if space.crypto.is_none() {
 			return false;
 		}
@@ -2663,14 +2716,14 @@ impl Connection {
 				.and_then(|(_, prev)| prev.mtud.in_flight_mtu_probe(pn_space)),
 		];
 		let rtt = p.data.rtt.conservative();
-		let loss_delay = cmp::max(rtt.mul_f32(self.config.time_threshold), TIMER_GRANULARITY);
+		let loss_delay = cmp::max(rtt.mul_f32(self.core.config.time_threshold), TIMER_GRANULARITY);
 
 		let largest_acked_packet = p.spaces[pn_space].largest_acked_packet.unwrap();
-		let packet_threshold = self.config.packet_threshold as u64;
+		let packet_threshold = self.core.config.packet_threshold as u64;
 		let mut size_of_lost_packets = 0u64;
 
 		let congestion_period =
-			(p.data.rtt.pto_base() + pto_ack_delay).saturating_mul(self.config.persistent_congestion_threshold);
+			(p.data.rtt.pto_base() + pto_ack_delay).saturating_mul(self.core.config.persistent_congestion_threshold);
 		let mut persistent_congestion_start: Option<Instant> = None;
 		let mut prev_packet = None;
 		let mut in_persistent_congestion = false;
@@ -2748,8 +2801,9 @@ impl Connection {
 						packet: state,
 					});
 				}
-				self.qlog
-					.emit_packet_lost(packet, &info, loss_delay, pn_space, now, self.orig_rem_cid);
+				self.core
+					.qlog
+					.emit_packet_lost(packet, &info, loss_delay, pn_space, now, self.core.orig_rem_cid);
 
 				let p = &mut self.paths[path];
 				p.remove_in_flight(&info);
@@ -2761,13 +2815,13 @@ impl Connection {
 				// A probe's duplicates leave the loss of their data to the originals
 				if !info.bandwidth_probe {
 					for frame in info.stream_frames {
-						self.streams.retransmit(frame);
+						self.core.streams.retransmit(frame);
 					}
 				}
 				if pn_space == SpaceId::Data {
-					self.ack_frequency.on_lost(path, packet);
+					self.core.ack_frequency.on_lost(path, packet);
 				}
-				self.spaces[pn_space].pending |= info.retransmits;
+				self.core.spaces[pn_space].pending |= info.retransmits;
 
 				self.paths[path].spaces[pn_space].lost_packets.insert(
 					packet,
@@ -2828,7 +2882,7 @@ impl Connection {
 
 		if p.data.in_flight.ack_eliciting == 0 {
 			debug_assert!(!self.peer_completed_address_validation());
-			let space = match self.highest_space {
+			let space = match self.core.highest_space {
 				SpaceId::Handshake => SpaceId::Handshake,
 				_ => SpaceId::Initial,
 			};
@@ -2844,11 +2898,11 @@ impl Connection {
 				// Skip ApplicationData until the handshake is confirmed (RFC 9002 §6.2.1), which
 				// discards the Handshake keys: a client's 1-RTT probe before then would back off
 				// the PTO that re-sends its Finished.
-				if self.is_handshaking() || self.spaces[SpaceId::Handshake].crypto.is_some() {
+				if self.is_handshaking() || self.core.spaces[SpaceId::Handshake].crypto.is_some() {
 					return result;
 				}
 				// Include max_ack_delay and backoff for ApplicationData.
-				duration += self.ack_frequency.max_ack_delay_for_pto() * backoff;
+				duration += self.core.ack_frequency.max_ack_delay_for_pto() * backoff;
 			}
 			let Some(last_ack_eliciting) = p.spaces[space].time_of_last_ack_eliciting_packet else {
 				continue;
@@ -2862,14 +2916,15 @@ impl Connection {
 	}
 
 	fn peer_completed_address_validation(&self) -> bool {
-		if self.side.is_server() || self.state.is_closed() {
+		if self.core.side.is_server() || self.core.state.is_closed() {
 			return true;
 		}
 		// The server is guaranteed to have validated our address if any of our handshake or 1-RTT
 		// packets are acknowledged or we've seen HANDSHAKE_DONE and discarded handshake keys.
 		// Only path 0 runs while the client cannot tell yet; once it is freed, the handshake was
 		// confirmed long before.
-		let confirmed = self.spaces[SpaceId::Data].crypto.is_some() && self.spaces[SpaceId::Handshake].crypto.is_none();
+		let confirmed =
+			self.core.spaces[SpaceId::Data].crypto.is_some() && self.core.spaces[SpaceId::Handshake].crypto.is_none();
 		self.paths.get(PathId::ZERO).is_none_or(|path| {
 			let numbers = &path.spaces;
 			numbers[SpaceId::Handshake].largest_acked_packet.is_some()
@@ -2879,7 +2934,7 @@ impl Connection {
 	}
 
 	fn set_loss_detection_timer(&mut self, now: Instant, path: PathId) {
-		if self.state.is_closed() {
+		if self.core.state.is_closed() {
 			// No loss detection takes place on closed connections, and `close_common` already
 			// stopped time timer. Ensure we don't restart it inadvertently, e.g. in response to a
 			// reordered packet being handled by state-insensitive code.
@@ -2929,7 +2984,7 @@ impl Connection {
 	fn pto_ack_delay(&self, space: SpaceId) -> Duration {
 		match space {
 			SpaceId::Initial | SpaceId::Handshake => Duration::ZERO,
-			SpaceId::Data => self.ack_frequency.max_ack_delay_for_pto(),
+			SpaceId::Data => self.core.ack_frequency.max_ack_delay_for_pto(),
 		}
 	}
 
@@ -2944,7 +2999,7 @@ impl Connection {
 	) {
 		let keep_alive = self.keep_alive_at(now);
 		// Update outgoing spin bit, inverting iff we're the client
-		let spin = self.side.is_client() ^ spin;
+		let spin = self.core.side.is_client() ^ spin;
 		// What the packet tells its own path, in one look-up of it
 		let p = &mut self.paths[path];
 		// Only a protected packet is the peer's word: anyone on the path can send a Retry or a
@@ -2972,54 +3027,59 @@ impl Connection {
 			// Only path 0's ACK frames carry receive timestamps
 			if space_id == SpaceId::Data
 				&& path == PathId::ZERO
-				&& let (Some(log), Some(arrival)) = (&mut self.receive_timestamps, self.arrival)
+				&& let (Some(log), Some(arrival)) = (&mut self.core.receive_timestamps, self.core.arrival)
 			{
 				log.received(packet, arrival, usize::from(p.data.current_mtu()));
 			}
 		}
 
 		self.reset_idle_timeout(now, space_id);
-		self.permit_idle_reset = true;
+		self.core.permit_idle_reset = true;
 		let Some(packet) = packet else {
 			return;
 		};
-		self.heard = self.heard.max(now);
-		if let Some(liveness) = &mut self.liveness {
+		self.core.heard = self.core.heard.max(now);
+		if let Some(liveness) = &mut self.core.liveness {
 			if liveness.heard(now) {
 				debug!("peer is live again");
-				self.streams.waits.wake_stale();
+				self.core.streams.waits.wake_stale();
 			}
 			self.arm_liveness(Some(path));
 		}
 		// Without multipath, the connection's idle timer covers its one path
-		if self.multipath.is_some() {
+		if self.core.multipath.is_some() {
 			self.reset_path_idle(now, path);
 		}
-		if self.side.is_server() && self.spaces[SpaceId::Initial].crypto.is_some() && space_id == SpaceId::Handshake {
+		if self.core.side.is_server()
+			&& self.core.spaces[SpaceId::Initial].crypto.is_some()
+			&& space_id == SpaceId::Handshake
+		{
 			// A server stops sending and processing Initial packets when it receives its first Handshake packet.
 			self.discard_space(now, SpaceId::Initial);
 		}
 
-		self.qlog.emit_packet_received(packet, space_id, now, self.orig_rem_cid);
+		self.core
+			.qlog
+			.emit_packet_received(packet, space_id, now, self.core.orig_rem_cid);
 	}
 
 	fn reset_idle_timeout(&mut self, now: Instant, space: SpaceId) {
-		let timeout = match &self.state {
+		let timeout = match &self.core.state {
 			state if state.is_closed() => None,
-			State::Handshake(_) => Some(self.config.handshake_timeout),
-			_ => self.idle_timeout,
+			State::Handshake(_) => Some(self.core.config.handshake_timeout),
+			_ => self.core.idle_timeout,
 		};
 		// A deadline too far out to represent never fires.
 		let deadline = timeout.and_then(|timeout| now.checked_add(cmp::max(timeout, 3 * self.max_pto(space))));
 		match deadline {
-			Some(deadline) => self.timers.set(Timer::Idle, deadline),
-			None => self.timers.stop(Timer::Idle),
+			Some(deadline) => self.core.timers.set(Timer::Idle, deadline),
+			None => self.core.timers.stop(Timer::Idle),
 		}
 	}
 
 	/// Restart `path`'s own idle timer, after which a multipath connection abandons it
 	fn reset_path_idle(&mut self, now: Instant, path: PathId) {
-		let Some(timeout) = self.idle_timeout else {
+		let Some(timeout) = self.core.idle_timeout else {
 			return;
 		};
 		let pto = self.pto(path, SpaceId::Data);
@@ -3045,11 +3105,11 @@ impl Connection {
 	/// advertise an idle timeout whose derived interval is too far out to represent: that
 	/// keep-alive never fires, so its deadline is `Some(None)`.
 	fn keep_alive_at(&self, now: Instant) -> Option<Option<Instant>> {
-		if self.liveness.is_some() {
+		if self.core.liveness.is_some() {
 			return None;
 		}
-		match self.ping_interval {
-			Some(interval) if self.state.is_established() => Some(now.checked_add(interval)),
+		match self.core.ping_interval {
+			Some(interval) if self.core.state.is_established() => Some(now.checked_add(interval)),
 			_ => None,
 		}
 	}
@@ -3061,7 +3121,7 @@ impl Connection {
 	/// so this bounds the gap between probes: a path that heals is heard within half a `soft`, even
 	/// with the congestion window full.
 	fn probe(&mut self, now: Instant, path: PathId) {
-		let Some(liveness) = &self.liveness else {
+		let Some(liveness) = &self.core.liveness else {
 			return;
 		};
 		let after = liveness.probe_after();
@@ -3090,30 +3150,31 @@ impl Connection {
 	/// [`MAX_TRACKED_PROBES`]: nothing would ever remove them from a peer that keeps talking
 	/// without acknowledging. An ACK of a forgotten one still proves the peer heard.
 	fn send_keep_alive_probe(&mut self, now: Instant, path: PathId, buf: &mut Vec<u8>) -> Option<Transmit> {
-		if !self.paths[path].keep_alive_probe || self.spaces[SpaceId::Data].crypto.is_none() {
+		if !self.paths[path].keep_alive_probe || self.core.spaces[SpaceId::Data].crypto.is_none() {
 			return None;
 		}
 		// A path not yet validated gets its probe once it can afford one.
 		if self.paths[path]
 			.data
-			.anti_amplification_blocked(u64::from(self.config.min_mtu))
+			.anti_amplification_blocked(u64::from(self.core.config.min_mtu))
 		{
 			return None;
 		}
-		let dst_cid = self.cids.get(path)?.remote.as_ref()?.active();
+		let dst_cid = self.core.cids.get(path)?.remote.as_ref()?.active();
 		// The send rate cap holds it as it holds a PTO's probe: the cap refills with time, so the
 		// probe only waits.
 		if let Some(at) = self
+			.core
 			.send_rate
 			.as_mut()
 			.and_then(|cap| cap.delay(now, KEEP_ALIVE_PROBE_SIZE))
 		{
-			self.timers.set(Timer::KeepAliveProbe, at);
+			self.core.timers.set(Timer::KeepAliveProbe, at);
 			return None;
 		}
 		// Another path's probe the cap held back still needs its wake
 		if !self.paths.values().any(|p| p.id != path && p.keep_alive_probe) {
-			self.timers.stop(Timer::KeepAliveProbe);
+			self.core.timers.stop(Timer::KeepAliveProbe);
 		}
 		let p = &mut self.paths[path];
 		p.keep_alive_probe = false;
@@ -3129,7 +3190,7 @@ impl Connection {
 		let builder = PacketBuilder::new(now, path, SpaceId::Data, dst_cid, buf, buf_capacity, 0, true, self)?;
 		trace!(%path, "sending keep-alive probe");
 		buf.write(frame::FrameType::PING);
-		self.stats.frame_tx.ping += 1;
+		self.core.stats.frame_tx.ping += 1;
 		self.paths[path].keep_alive_probes_sent.push_back(builder.exact_number);
 		builder.finish_and_track(
 			now,
@@ -3142,7 +3203,7 @@ impl Connection {
 		);
 		let p = &mut self.paths[path];
 		p.data.total_sent = p.data.total_sent.saturating_add(buf.len() as u64);
-		self.stats.udp_tx.on_sent(1, buf.len());
+		self.core.stats.udp_tx.on_sent(1, buf.len());
 		Some(Transmit {
 			remote: p.data.remote,
 			size: buf.len(),
@@ -3156,10 +3217,10 @@ impl Connection {
 	/// Arm the keep-alive's stale and silent timers from when the peer was last heard on any path,
 	/// and the probe timer of `path`, or of every path, from when the peer was last heard on it
 	fn arm_liveness(&mut self, path: Option<PathId>) {
-		let Some(liveness) = &self.liveness else {
+		let Some(liveness) = &self.core.liveness else {
 			return;
 		};
-		if self.state.is_closed() {
+		if self.core.state.is_closed() {
 			return;
 		}
 		let after = liveness.probe_after();
@@ -3169,22 +3230,22 @@ impl Connection {
 			}
 		}
 		match liveness.stale_at() {
-			Some(at) => self.timers.set(Timer::Stale, at),
-			None => self.timers.stop(Timer::Stale),
+			Some(at) => self.core.timers.set(Timer::Stale, at),
+			None => self.core.timers.stop(Timer::Stale),
 		}
-		self.timers.set(Timer::Silent, liveness.silent_at());
+		self.core.timers.set(Timer::Silent, liveness.silent_at());
 	}
 
 	fn reset_cid_retirement(&mut self) {
 		let mut next: Option<Instant> = None;
-		self.cids.for_each_mut(|cids| {
+		self.core.cids.for_each_mut(|cids| {
 			if let Some(at) = cids.local.next_timeout() {
 				next = Some(next.map_or(at, |next| next.min(at)));
 			}
 		});
 		match next {
-			Some(t) => self.timers.set(Timer::PushNewCid, t),
-			None => self.timers.stop(Timer::PushNewCid),
+			Some(t) => self.core.timers.set(Timer::PushNewCid, t),
+			None => self.core.timers.stop(Timer::PushNewCid),
 		}
 	}
 
@@ -3203,11 +3264,11 @@ impl Connection {
 	) -> Result<(), Error> {
 		let span = trace_span!("first recv");
 		let _guard = span.enter();
-		debug_assert!(self.side.is_server());
+		debug_assert!(self.core.side.is_server());
 		let len = packet.header_data.len() + packet.payload.len();
 		self.paths[PathId::ZERO].data.total_recvd = len as u64;
 
-		match &mut self.state {
+		match &mut self.core.state {
 			State::Handshake(state) => {
 				state.expected_token = packet.header.token.clone();
 			}
@@ -3222,8 +3283,9 @@ impl Connection {
 		}
 
 		let p = &mut self.paths[PathId::ZERO];
-		self.qlog
-			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.orig_rem_cid);
+		self.core
+			.qlog
+			.emit_recovery_metrics(p.pto_count, &mut p.data, now, self.core.orig_rem_cid);
 
 		Ok(())
 	}
@@ -3234,12 +3296,12 @@ impl Connection {
 		crypto: &frame::Crypto,
 		payload_len: usize,
 	) -> Result<(), TransportError> {
-		let expected = if !self.state.is_handshake() {
+		let expected = if !self.core.state.is_handshake() {
 			SpaceId::Data
-		} else if self.highest_space == SpaceId::Initial {
+		} else if self.core.highest_space == SpaceId::Initial {
 			SpaceId::Initial
 		} else {
-			// On the server, self.highest_space can be Data after receiving the client's first
+			// On the server, self.core.highest_space can be Data after receiving the client's first
 			// flight, but we expect Handshake CRYPTO until the handshake is complete.
 			SpaceId::Handshake
 		};
@@ -3248,16 +3310,16 @@ impl Connection {
 		debug_assert!(space <= expected, "received out-of-order CRYPTO data");
 
 		let end = crypto.offset + crypto.data.len() as u64;
-		if space < expected && end > self.spaces[space].crypto_stream.bytes_read() {
+		if space < expected && end > self.core.spaces[space].crypto_stream.bytes_read() {
 			warn!("received new {:?} CRYPTO data when expecting {:?}", space, expected);
 			return Err(TransportError::PROTOCOL_VIOLATION(
 				"new data at unexpected encryption level",
 			));
 		}
 
-		let space = &mut self.spaces[space];
+		let space = &mut self.core.spaces[space];
 		let max = end.saturating_sub(space.crypto_stream.bytes_read());
-		if max > self.config.crypto_buffer_size as u64 {
+		if max > self.core.config.crypto_buffer_size as u64 {
 			return Err(TransportError::CRYPTO_BUFFER_EXCEEDED(""));
 		}
 
@@ -3268,8 +3330,8 @@ impl Connection {
 
 		while let Some(chunk) = space.crypto_stream.read(usize::MAX) {
 			trace!("consumed {} CRYPTO bytes", chunk.bytes.len());
-			if self.crypto.read_handshake(&chunk.bytes)? {
-				self.streams.waits.handshake_data();
+			if self.core.crypto.read_handshake(&chunk.bytes)? {
+				self.core.streams.waits.handshake_data();
 			}
 		}
 
@@ -3278,9 +3340,9 @@ impl Connection {
 
 	fn write_crypto(&mut self) {
 		loop {
-			let space = self.highest_space;
+			let space = self.core.highest_space;
 			let mut outgoing = Vec::new();
-			if let Some(crypto) = self.crypto.write_handshake(&mut outgoing) {
+			if let Some(crypto) = self.core.crypto.write_handshake(&mut outgoing) {
 				match space {
 					SpaceId::Initial => {
 						self.upgrade_crypto(SpaceId::Handshake, crypto);
@@ -3292,25 +3354,25 @@ impl Connection {
 				}
 			}
 			if outgoing.is_empty() {
-				if space == self.highest_space {
+				if space == self.core.highest_space {
 					break;
 				} else {
 					// Keys updated, check for more data to send
 					continue;
 				}
 			}
-			let offset = self.spaces[space].crypto_offset;
+			let offset = self.core.spaces[space].crypto_offset;
 			let outgoing = Bytes::from(outgoing);
-			if let State::Handshake(state) = &mut self.state
+			if let State::Handshake(state) = &mut self.core.state
 				&& space == SpaceId::Initial
 				&& offset == 0
-				&& self.side.is_client()
+				&& self.core.side.is_client()
 			{
 				state.client_hello = Some(outgoing.clone());
 			}
-			self.spaces[space].crypto_offset += outgoing.len() as u64;
+			self.core.spaces[space].crypto_offset += outgoing.len() as u64;
 			trace!("wrote {} {:?} CRYPTO bytes", outgoing.len(), space);
-			self.spaces[space]
+			self.core.spaces[space]
 				.pending
 				.crypto
 				.push_back(frame::Crypto { offset, data: outgoing });
@@ -3320,18 +3382,18 @@ impl Connection {
 	/// Switch to stronger cryptography during handshake
 	fn upgrade_crypto(&mut self, space: SpaceId, crypto: Keys) {
 		debug_assert!(
-			self.spaces[space].crypto.is_none(),
+			self.core.spaces[space].crypto.is_none(),
 			"already reached packet space {space:?}"
 		);
 		trace!("{:?} keys ready", space);
 		if space == SpaceId::Data {
 			// Precompute the first key update
-			self.next_crypto = Some(self.crypto.next_1rtt_keys().expect("handshake should be complete"));
+			self.core.next_crypto = Some(self.core.crypto.next_1rtt_keys().expect("handshake should be complete"));
 		}
 
-		self.spaces[space].crypto = Some(crypto);
-		debug_assert!(space as usize > self.highest_space as usize);
-		self.highest_space = space;
+		self.core.spaces[space].crypto = Some(crypto);
+		debug_assert!(space as usize > self.core.highest_space as usize);
+		self.core.highest_space = space;
 	}
 
 	fn discard_space(&mut self, now: Instant, space_id: SpaceId) {
@@ -3339,11 +3401,11 @@ impl Connection {
 		trace!("discarding {:?} keys", space_id);
 		if space_id == SpaceId::Initial {
 			// No longer needed
-			if let ConnectionSide::Client { token, .. } = &mut self.side {
+			if let ConnectionSide::Client { token, .. } = &mut self.core.side {
 				*token = Bytes::new();
 			}
 		}
-		self.spaces[space_id].discard();
+		self.core.spaces[space_id].discard();
 		// Only path 0 ran the handshake, and the handshake is discarded before path 0 can be freed
 		let path = &mut self.paths[PathId::ZERO];
 		let sent_packets = path.spaces[space_id].discard();
@@ -3376,8 +3438,8 @@ impl Connection {
 			}
 			match PartialDecode::new(
 				data,
-				&FixedLengthConnectionIdParser::new(self.cid_len),
-				self.grease_quic_bit,
+				&FixedLengthConnectionIdParser::new(self.core.cid_len),
+				self.core.grease_quic_bit,
 			) {
 				Ok((partial_decode, rest)) => {
 					remaining = rest;
@@ -3401,18 +3463,18 @@ impl Connection {
 	) {
 		// A server's Handshake or 1-RTT packet before its ServerHello means an Initial of its was
 		// lost
-		if self.side.is_client()
-			&& self.state.is_handshake()
+		if self.core.side.is_client()
+			&& self.core.state.is_handshake()
 			&& remote == self.paths[path].data.remote
 			&& matches!(partial_decode.space(), Some(SpaceId::Handshake | SpaceId::Data))
-			&& self.spaces[SpaceId::Handshake].crypto.is_none()
+			&& self.core.spaces[SpaceId::Handshake].crypto.is_none()
 		{
 			self.recover_crypto_early(now, Missing::Theirs);
 		}
 		// A stateless reset carries the token of the peer's connection ID the path sends to; an
 		// abandoned path's are retired (RFC 10069 section 3.4.2)
-		let reset_token = self.cids.get(path).and_then(|cids| cids.reset_token);
-		if let Some(decoded) = packet_crypto::unprotect_header(partial_decode, &self.spaces, reset_token) {
+		let reset_token = self.core.cids.get(path).and_then(|cids| cids.reset_token);
+		if let Some(decoded) = packet_crypto::unprotect_header(partial_decode, &self.core.spaces, reset_token) {
 			self.handle_packet(now, path, remote, ecn, decoded.packet, decoded.stateless_reset);
 		}
 	}
@@ -3426,7 +3488,7 @@ impl Connection {
 		packet: Option<Packet>,
 		stateless_reset: bool,
 	) {
-		self.stats.udp_rx.ios += 1;
+		self.core.stats.udp_rx.ios += 1;
 		if let Some(packet) = &packet {
 			trace!(
 				"got {:?} packet ({} bytes) from {} using id {}",
@@ -3442,8 +3504,8 @@ impl Connection {
 			return;
 		}
 
-		let was_closed = self.state.is_closed();
-		let was_drained = self.state.is_drained();
+		let was_closed = self.core.state.is_closed();
+		let was_drained = self.core.state.is_drained();
 
 		let decrypted = match packet {
 			None => Err(None),
@@ -3462,15 +3524,15 @@ impl Connection {
 			}
 			Err(None) => {
 				debug!("failed to authenticate packet");
-				self.authentication_failures += 1;
-				let integrity_limit = self.spaces[self.highest_space]
+				self.core.authentication_failures += 1;
+				let integrity_limit = self.core.spaces[self.core.highest_space]
 					.crypto
 					.as_ref()
 					.unwrap()
 					.packet
 					.local
 					.integrity_limit();
-				if self.authentication_failures > integrity_limit {
+				if self.core.authentication_failures > integrity_limit {
 					Err(TransportError::AEAD_LIMIT_REACHED("integrity limit violated").into())
 				} else {
 					return;
@@ -3487,22 +3549,22 @@ impl Connection {
 				if number.is_some_and(is_duplicate) {
 					debug!("discarding possible duplicate packet");
 					return;
-				} else if self.state.is_handshake() && packet.header.is_short() {
+				} else if self.core.state.is_handshake() && packet.header.is_short() {
 					// A server has 1-RTT keys before the handshake completes, but must not
 					// process 1-RTT packets until it does (RFC 9001 section 5.7). A client's
 					// first 1-RTT packets, such as a request sent right after its Finished, can
 					// overtake the Finished, so keep a few instead of making the client wait for
 					// a retransmission.
 					if let Some(number) = number
-						&& self.early_1rtt.len() < MAX_EARLY_1RTT_PACKETS
+						&& self.core.early_1rtt.len() < MAX_EARLY_1RTT_PACKETS
 					{
 						trace!("buffering short packet during handshake");
 						// The client sent this after its Finished, which we lack, so it already
 						// holds our whole flight
-						if self.side.is_server() {
+						if self.core.side.is_server() {
 							self.recover_crypto_early(now, Missing::Theirs);
 						}
-						self.early_1rtt.push(EarlyPacket {
+						self.core.early_1rtt.push(EarlyPacket {
 							remote,
 							ecn,
 							number,
@@ -3514,8 +3576,8 @@ impl Connection {
 					return;
 				} else {
 					if let Header::Initial(InitialHeader { token, .. }) = &packet.header
-						&& let State::Handshake(hs) = &self.state
-						&& self.side.is_server()
+						&& let State::Handshake(hs) = &self.core.state
+						&& self.core.side.is_server()
 						&& token != &hs.expected_token
 					{
 						// Clients must send the same retry token in every Initial. Initial
@@ -3532,16 +3594,16 @@ impl Connection {
 
 		self.finish_packet(now, path, remote, result, was_closed, was_drained);
 
-		if !self.state.is_handshake() {
+		if !self.core.state.is_handshake() {
 			// The handshake is over. Process the 1-RTT packets that arrived during it, in order.
-			for early in mem::take(&mut self.early_1rtt) {
-				if self.state.is_closed() {
+			for early in mem::take(&mut self.core.early_1rtt) {
+				if self.core.state.is_closed() {
 					break;
 				}
 				let _guard = trace_span!("recv", space = ?SpaceId::Data, pn = early.number).entered();
 				trace!("processing short packet buffered during handshake");
-				let was_closed = self.state.is_closed();
-				let was_drained = self.state.is_drained();
+				let was_closed = self.core.state.is_closed();
+				let was_drained = self.core.state.is_drained();
 				// Only path 0 runs during the handshake
 				let result = self.process_authenticated_packet(
 					now,
@@ -3566,7 +3628,7 @@ impl Connection {
 		number: Option<u64>,
 		packet: Packet,
 	) -> Result<(), Error> {
-		if !self.state.is_closed() {
+		if !self.core.state.is_closed() {
 			let spin = match packet.header {
 				Header::Short { spin, .. } => spin,
 				_ => false,
@@ -3578,7 +3640,7 @@ impl Connection {
 		// Version Negotiation packet. One from another address, such as a probe of a new path,
 		// says nothing of the active one.
 		// The packet may have closed the path
-		let closed = self.state.is_closed();
+		let closed = self.core.state.is_closed();
 		if number.is_some()
 			&& let Some(p) = self.paths.get_mut(path)
 			&& remote == p.data.remote
@@ -3600,13 +3662,15 @@ impl Connection {
 	) {
 		// State transitions for error cases
 		if let Err(Error::Reset) = result
-			&& matches!(self.state, State::Closed(_) | State::Draining { .. } | State::Drained)
-		{
+			&& matches!(
+				self.core.state,
+				State::Closed(_) | State::Draining { .. } | State::Drained
+			) {
 			// Preserve the original close reason once the connection has closed.
-			self.state = State::Drained;
+			self.core.state = State::Drained;
 		} else if let Err(conn_err) = result {
 			self.lose(conn_err.clone());
-			self.state = match conn_err {
+			self.core.state = match conn_err {
 				Error::ApplicationClosed(reason) => State::closed(reason),
 				Error::ConnectionClosed(reason) => State::closed(reason),
 				Error::Reset
@@ -3631,24 +3695,24 @@ impl Connection {
 			};
 		}
 
-		if !was_closed && self.state.is_closed() {
+		if !was_closed && self.core.state.is_closed() {
 			self.close_common();
-			if !self.state.is_drained() {
+			if !self.core.state.is_drained() {
 				self.set_close_timer(now);
 			}
 		}
-		if matches!(self.state, State::Draining { .. } | State::Drained) {
+		if matches!(self.core.state, State::Draining { .. } | State::Drained) {
 			self.report_draining();
 		}
-		if !was_drained && self.state.is_drained() {
-			self.endpoint_events.push_back(EndpointEventInner::Drained);
+		if !was_drained && self.core.state.is_drained() {
+			self.core.endpoint_events.push_back(EndpointEventInner::Drained);
 			// Close timer may have been started previously, e.g. if we sent a close and got a
 			// stateless reset in response
-			self.timers.stop(Timer::Close);
+			self.core.timers.stop(Timer::Close);
 		}
 
 		// Transmit CONNECTION_CLOSE if necessary
-		if let State::Closed(closed) = &mut self.state {
+		if let State::Closed(closed) = &mut self.core.state {
 			closed.send_close = self.paths.get(path).is_some_and(|p| remote == p.data.remote);
 		}
 	}
@@ -3661,7 +3725,7 @@ impl Connection {
 		number: Option<u64>,
 		packet: Packet,
 	) -> Result<(), Error> {
-		let state = match &mut self.state {
+		let state = match &mut self.core.state {
 			State::Established => {
 				match packet.header.space() {
 					SpaceId::Data => self.process_payload(now, path, remote, number.unwrap(), packet)?,
@@ -3687,12 +3751,12 @@ impl Connection {
 						continue;
 					};
 
-					self.stats.frame_rx.record(&frame);
+					self.core.stats.frame_rx.record(&frame);
 
 					if let Frame::Close(_) = frame {
 						trace!("draining");
 						// A close still due goes out once more, as the draining state's one reply.
-						self.state = State::Draining { send_close };
+						self.core.state = State::Draining { send_close };
 						break;
 					}
 				}
@@ -3703,22 +3767,22 @@ impl Connection {
 		};
 		// Whether a server Initial was processed or a Retry accepted. Packets the client discards
 		// never count, or a forged Retry would make it ignore the genuine one.
-		let processed_server_packet = state.rem_cid_set || self.retry_src_cid.is_some();
+		let processed_server_packet = state.rem_cid_set || self.core.retry_src_cid.is_some();
 
 		match packet.header {
 			Header::Retry { src_cid: rem_cid, .. } => {
-				if self.side.is_server() {
+				if self.core.side.is_server() {
 					return Err(TransportError::PROTOCOL_VIOLATION("client sent Retry").into());
 				}
 
 				if processed_server_packet
                             || packet.payload.len() <= 16 // token + 16 byte tag
-                            || !self.crypto.is_valid_retry(
-                                self.cids[PathId::ZERO].remote().active(),
+                            || !self.core.crypto.is_valid_retry(
+                                self.core.cids[PathId::ZERO].remote().active(),
                                 &packet.header_data,
                                 &packet.payload,
                             )
-                            || rem_cid == self.initial_dst_cid
+                            || rem_cid == self.core.initial_dst_cid
 				{
 					trace!("discarding invalid Retry");
 					// - After the client has received and processed an Initial or Retry
@@ -3733,9 +3797,9 @@ impl Connection {
 
 				trace!("retrying with CID {}", rem_cid);
 				let client_hello = state.client_hello.take().unwrap();
-				self.retry_src_cid = Some(rem_cid);
-				self.cids[PathId::ZERO].remote_mut().update_initial_cid(rem_cid);
-				self.rem_handshake_cid = rem_cid;
+				self.core.retry_src_cid = Some(rem_cid);
+				self.core.cids[PathId::ZERO].remote_mut().update_initial_cid(rem_cid);
+				self.core.rem_handshake_cid = rem_cid;
 
 				let p = &mut self.paths[PathId::ZERO];
 				if let Some(info) = p.spaces[SpaceId::Initial].sent_packets.remove(0) {
@@ -3748,12 +3812,16 @@ impl Connection {
 							rtt: p.data.rtt.get(),
 						});
 					}
-					Self::on_frames_acked(&mut self.streams, &mut self.spaces[SpaceId::Data].pending, info);
+					Self::on_frames_acked(
+						&mut self.core.streams,
+						&mut self.core.spaces[SpaceId::Data].pending,
+						info,
+					);
 				}
 
 				self.discard_space(now, SpaceId::Initial); // Make sure we clean up after any retransmitted Initials
-				self.spaces[SpaceId::Initial] = PacketSpace {
-					crypto: Some(self.crypto.initial_keys(rem_cid, self.side.side())),
+				self.core.spaces[SpaceId::Initial] = PacketSpace {
+					crypto: Some(self.core.crypto.initial_keys(rem_cid, self.core.side.side())),
 					crypto_offset: client_hello.len() as u64,
 					..PacketSpace::new()
 				};
@@ -3763,17 +3831,20 @@ impl Connection {
 					next_packet_number: numbers.next_packet_number,
 					..NumberSpace::new(now)
 				};
-				self.spaces[SpaceId::Initial].pending.crypto.push_back(frame::Crypto {
-					offset: 0,
-					data: client_hello,
-				});
+				self.core.spaces[SpaceId::Initial]
+					.pending
+					.crypto
+					.push_back(frame::Crypto {
+						offset: 0,
+						data: client_hello,
+					});
 
 				let token_len = packet.payload.len() - 16;
-				let ConnectionSide::Client { token, .. } = &mut self.side else {
+				let ConnectionSide::Client { token, .. } = &mut self.core.side else {
 					unreachable!("we already short-circuited if we're server");
 				};
 				*token = packet.payload.freeze().split_to(token_len);
-				self.state = State::Handshake(state::Handshake {
+				self.core.state = State::Handshake(state::Handshake {
 					expected_token: Bytes::new(),
 					rem_cid_set: false,
 					client_hello: None,
@@ -3786,28 +3857,28 @@ impl Connection {
 				src_cid: rem_cid,
 				..
 			} => {
-				if rem_cid != self.rem_handshake_cid {
+				if rem_cid != self.core.rem_handshake_cid {
 					debug!(
 						"discarding packet with mismatched remote CID: {} != {}",
-						self.rem_handshake_cid, rem_cid
+						self.core.rem_handshake_cid, rem_cid
 					);
 					return Ok(());
 				}
 				self.on_path_validated(PathId::ZERO);
 
 				self.process_early_payload(now, packet)?;
-				if self.state.is_closed() {
+				if self.core.state.is_closed() {
 					return Ok(());
 				}
 
-				if self.crypto.is_handshaking() {
+				if self.core.crypto.is_handshaking() {
 					trace!("handshake ongoing");
 					return Ok(());
 				}
 
-				if self.side.is_client() {
+				if self.core.side.is_client() {
 					// Client-only because server params were set from the client's Initial
-					let params = self.crypto.transport_parameters()?.ok_or_else(|| {
+					let params = self.core.crypto.transport_parameters()?.ok_or_else(|| {
 						TransportError::new(
 							TransportErrorCode::crypto(0x6d),
 							"transport parameters missing".to_owned(),
@@ -3821,15 +3892,15 @@ impl Connection {
 					self.issue_first_cids(now);
 				} else {
 					// Server-only
-					self.spaces[SpaceId::Data].pending.handshake_done = true;
+					self.core.spaces[SpaceId::Data].pending.handshake_done = true;
 					self.discard_space(now, SpaceId::Handshake);
-					self.crypto.confirmed();
-					self.streams.waits.confirmed();
+					self.core.crypto.confirmed();
+					self.core.streams.waits.confirmed();
 					trace!("handshake confirmed");
 				}
 
-				self.streams.waits.connected();
-				self.state = State::Established;
+				self.core.streams.waits.connected();
+				self.core.state = State::Established;
 				// Swap the handshake idle timeout for the negotiated one.
 				self.reset_idle_timeout(now, SpaceId::Data);
 				trace!("established");
@@ -3839,25 +3910,27 @@ impl Connection {
 				if !state.rem_cid_set {
 					trace!("switching remote CID to {}", rem_cid);
 					let mut state = state.clone();
-					self.cids[PathId::ZERO].remote_mut().update_initial_cid(rem_cid);
-					self.rem_handshake_cid = rem_cid;
-					self.orig_rem_cid = rem_cid;
+					self.core.cids[PathId::ZERO].remote_mut().update_initial_cid(rem_cid);
+					self.core.rem_handshake_cid = rem_cid;
+					self.core.orig_rem_cid = rem_cid;
 					state.rem_cid_set = true;
-					self.state = State::Handshake(state);
-				} else if rem_cid != self.rem_handshake_cid {
+					self.core.state = State::Handshake(state);
+				} else if rem_cid != self.core.rem_handshake_cid {
 					debug!(
 						"discarding packet with mismatched remote CID: {} != {}",
-						self.rem_handshake_cid, rem_cid
+						self.core.rem_handshake_cid, rem_cid
 					);
 					return Ok(());
 				}
 
-				let starting_space = self.highest_space;
+				let starting_space = self.core.highest_space;
 				self.process_early_payload(now, packet)?;
 
-				if self.side.is_server() && starting_space == SpaceId::Initial && self.highest_space != SpaceId::Initial
+				if self.core.side.is_server()
+					&& starting_space == SpaceId::Initial
+					&& self.core.highest_space != SpaceId::Initial
 				{
-					let params = self.crypto.transport_parameters()?.ok_or_else(|| {
+					let params = self.core.crypto.transport_parameters()?.ok_or_else(|| {
 						TransportError::new(
 							TransportErrorCode::crypto(0x6d),
 							"transport parameters missing".to_owned(),
@@ -3874,7 +3947,7 @@ impl Connection {
 					return Ok(());
 				}
 				let supported = packet.payload.chunks(4).any(|x| match <[u8; 4]>::try_from(x) {
-					Ok(version) => self.version.wire() == u32::from_be_bytes(version),
+					Ok(version) => self.core.version.wire() == u32::from_be_bytes(version),
 					Err(_) => false,
 				});
 				if supported {
@@ -3893,7 +3966,7 @@ impl Connection {
 	fn process_early_payload(&mut self, now: Instant, packet: Packet) -> Result<(), TransportError> {
 		debug_assert_ne!(packet.header.space(), SpaceId::Data);
 		let space = packet.header.space();
-		let read = self.spaces[space].crypto_stream.bytes_read();
+		let read = self.core.spaces[space].crypto_stream.bytes_read();
 		let payload_len = packet.payload.len();
 		let mut ack_eliciting = false;
 		for result in frame::Iter::new(packet.payload.freeze())? {
@@ -3903,7 +3976,7 @@ impl Connection {
 				_ => Some(trace_span!("frame", ty = %frame.ty())),
 			};
 
-			self.stats.frame_rx.record(&frame);
+			self.core.stats.frame_rx.record(&frame);
 
 			let _guard = span.as_ref().map(|x| x.enter());
 			ack_eliciting |= frame.is_ack_eliciting();
@@ -3922,7 +3995,7 @@ impl Connection {
 				// through to the catch-all arm below.
 				Frame::Close(reason @ Close::Connection(_)) => {
 					self.lose(reason.into());
-					self.state = State::Draining { send_close: false };
+					self.core.state = State::Draining { send_close: false };
 					return Ok(());
 				}
 				_ => {
@@ -3940,15 +4013,15 @@ impl Connection {
 				.set_immediate_ack_required();
 			// A peer probing without moving its handshake forward, by repeating its CRYPTO or
 			// with a PING, is missing some of ours (RFC 9002 §6.2.3)
-			if self.spaces[space].crypto_stream.bytes_read() == read {
+			if self.core.spaces[space].crypto_stream.bytes_read() == read {
 				self.recover_crypto_early(now, Missing::Ours);
 			}
 		} else if space == SpaceId::Handshake
-			&& self.side.is_server()
-			&& let State::Handshake(state) = &self.state
+			&& self.core.side.is_server()
+			&& let State::Handshake(state) = &self.core.state
 			&& !state.ack_heard
 			&& !self.paths[PathId::ZERO].spaces[space].has_in_flight()
-			&& self.spaces[space].pending.crypto.is_empty()
+			&& self.core.spaces[space].pending.crypto.is_empty()
 		{
 			// A client's ACK-only packet before its Finished, leaving it holding our whole flight,
 			// such as its answer to our PING. We have nothing left to send that would carry an
@@ -3977,14 +4050,14 @@ impl Connection {
 		let payload = packet.payload.freeze();
 		// Earned before anything this packet carries is charged against the cap, and granted now:
 		// the refill retires the credit deadline, so a later timeout would not grant it.
-		if self.streams.grant_receive_rate(now) {
-			self.spaces[SpaceId::Data].pending.max_data = true;
+		if self.core.streams.grant_receive_rate(now) {
+			self.core.spaces[SpaceId::Data].pending.max_data = true;
 		}
 		let mut is_probing_packet = true;
 		let mut close = None;
 		let payload_len = payload.len();
 		let mut ack_eliciting = false;
-		let mut frames = frame::Iter::new(payload)?.multipath(self.multipath.is_some());
+		let mut frames = frame::Iter::new(payload)?.multipath(self.core.multipath.is_some());
 		while let Some((result, frame_size)) = frames.next_with_size() {
 			let frame = result?;
 			let span = match frame {
@@ -3992,7 +4065,7 @@ impl Connection {
 				_ => Some(trace_span!("frame", ty = %frame.ty())),
 			};
 
-			self.stats.frame_rx.record(&frame);
+			self.core.stats.frame_rx.record(&frame);
 			// Crypto, Stream and Datagram frames are special cased in order no pollute
 			// the log with payload data
 			match &frame {
@@ -4024,14 +4097,14 @@ impl Connection {
 					self.read_crypto(SpaceId::Data, &frame, payload_len)?;
 				}
 				Frame::Stream(frame) => {
-					if self.streams.received(frame, payload_len)? {
-						self.spaces[SpaceId::Data].pending.max_data = true;
+					if self.core.streams.received(frame, payload_len)? {
+						self.core.spaces[SpaceId::Data].pending.max_data = true;
 					}
 				}
 				Frame::Ack(ack) => {
 					// Only 1-RTT packets carry receive timestamps, and only to a peer that asked
 					if ack.timestamps.is_some()
-						&& (!packet.header.is_short() || self.config.receive_timestamps.is_none())
+						&& (!packet.header.is_short() || self.core.config.receive_timestamps.is_none())
 					{
 						return Err(TransportError::PROTOCOL_VIOLATION("unexpected receive timestamps"));
 					}
@@ -4061,30 +4134,30 @@ impl Connection {
 				}
 				Frame::PathResponse(token) => self.received_path_response(now, path, remote, token),
 				Frame::MaxData(bytes) => {
-					self.streams.received_max_data(bytes);
+					self.core.streams.received_max_data(bytes);
 				}
 				Frame::MaxStreamData { id, offset } => {
-					self.streams.received_max_stream_data(id, offset)?;
+					self.core.streams.received_max_stream_data(id, offset)?;
 				}
 				Frame::MaxStreams { dir, count } => {
-					self.streams.received_max_streams(dir, count)?;
+					self.core.streams.received_max_streams(dir, count)?;
 				}
 				Frame::ResetStream(frame) => {
-					if frame.reliable_size.is_some() && !self.config.reset_stream_at {
+					if frame.reliable_size.is_some() && !self.core.config.reset_stream_at {
 						// We never advertised it, so it is an unknown frame type
 						let mut err = TransportError::FRAME_ENCODING_ERROR("unsupported RESET_STREAM_AT");
 						err.frame = Some(frame::FrameType::RESET_STREAM_AT);
 						return Err(err);
 					}
-					if self.streams.received_reset(frame)? {
-						self.spaces[SpaceId::Data].pending.max_data = true;
+					if self.core.streams.received_reset(frame)? {
+						self.core.spaces[SpaceId::Data].pending.max_data = true;
 					}
 				}
 				Frame::DataBlocked { offset } => {
 					debug!(offset, "peer claims to be blocked at connection level");
 				}
 				Frame::StreamDataBlocked { id, offset } => {
-					if id.initiator() == self.side.side() && id.dir() == Dir::Uni {
+					if id.initiator() == self.core.side.side() && id.dir() == Dir::Uni {
 						debug!("got STREAM_DATA_BLOCKED on send-only {}", id);
 						return Err(TransportError::STREAM_STATE_ERROR(
 							"STREAM_DATA_BLOCKED on send-only stream",
@@ -4102,8 +4175,8 @@ impl Connection {
 					debug!("peer claims to be blocked opening more than {} {} streams", limit, dir);
 				}
 				Frame::StopSending(frame::StopSending { id, error_code }) => {
-					if let Some(reliable_size) = self.streams.received_stop_sending(id, error_code)? {
-						self.spaces[SpaceId::Data]
+					if let Some(reliable_size) = self.core.streams.received_stop_sending(id, error_code)? {
+						self.core.spaces[SpaceId::Data]
 							.pending
 							.reset_stream
 							.push((id, reliable_size));
@@ -4139,7 +4212,7 @@ impl Connection {
 						token_store,
 						server_name,
 						..
-					} = &self.side
+					} = &self.core.side
 					else {
 						return Err(TransportError::PROTOCOL_VIOLATION("client sent NEW_TOKEN"));
 					};
@@ -4152,6 +4225,7 @@ impl Connection {
 				Frame::Datagram(datagram) => {
 					// The transport parameter limits the encoded frame size, not its heap usage.
 					if self
+						.core
 						.config
 						.datagram
 						.receive_buffer
@@ -4159,19 +4233,20 @@ impl Connection {
 					{
 						return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
 					}
-					if !self.streams.admit_datagram(datagram.data.len()) {
+					if !self.core.streams.admit_datagram(datagram.data.len()) {
 						debug!("dropping datagram past the receive rate cap");
 						continue;
 					}
 					if self
+						.core
 						.datagrams
-						.received(datagram, &self.config.datagram.receive_buffer)?
+						.received(datagram, &self.core.config.datagram.receive_buffer)?
 					{
-						self.streams.waits.wake_datagram();
+						self.core.streams.waits.wake_datagram();
 					}
 				}
 				Frame::AckFrequency(ack_frequency) => {
-					if !self.ack_frequency.ack_frequency_received(&ack_frequency)? {
+					if !self.core.ack_frequency.ack_frequency_received(&ack_frequency)? {
 						// The AckFrequency frame is stale (we have already received a more recent one)
 						continue;
 					}
@@ -4181,7 +4256,8 @@ impl Connection {
 					for p in self.paths.values_mut() {
 						let pending_acks = &mut p.spaces[SpaceId::Data].pending_acks;
 						pending_acks.set_ack_frequency_params(&ack_frequency);
-						if let Some(timeout) = pending_acks.max_ack_delay_timeout(self.ack_frequency.max_ack_delay) {
+						if let Some(timeout) = pending_acks.max_ack_delay_timeout(self.core.ack_frequency.max_ack_delay)
+						{
 							p.timers.set(PathTimer::MaxAckDelay, timeout);
 						}
 					}
@@ -4193,13 +4269,13 @@ impl Connection {
 						.set_immediate_ack_required();
 				}
 				Frame::HandshakeDone => {
-					if self.side.is_server() {
+					if self.core.side.is_server() {
 						return Err(TransportError::PROTOCOL_VIOLATION("client sent HANDSHAKE_DONE"));
 					}
-					if self.spaces[SpaceId::Handshake].crypto.is_some() {
+					if self.core.spaces[SpaceId::Handshake].crypto.is_some() {
 						self.discard_space(now, SpaceId::Handshake);
 					}
-					self.streams.waits.confirmed();
+					self.core.streams.waits.confirmed();
 					trace!("handshake confirmed");
 				}
 				Frame::PathAbandon(frame) => {
@@ -4233,7 +4309,7 @@ impl Connection {
 		{
 			p.timers.set(
 				PathTimer::MaxAckDelay,
-				now.saturating_add(self.ack_frequency.max_ack_delay),
+				now.saturating_add(self.core.ack_frequency.max_ack_delay),
 			);
 			p.next_bundled_ack_time = Some(now);
 		}
@@ -4244,17 +4320,17 @@ impl Connection {
 		// on stopped streams. Incoming finishes/resets on open streams are not handled here as they
 		// are only freed, and hence only issue credit, once the application has been notified
 		// during a read on the stream.
-		let pending = &mut self.spaces[SpaceId::Data].pending;
-		self.streams.queue_max_stream_id(pending);
+		let pending = &mut self.core.spaces[SpaceId::Data].pending;
+		self.core.streams.queue_max_stream_id(pending);
 
 		if let Some(reason) = close {
 			self.lose(reason.into());
 			// Reply with a close of our own, the one packet draining allows (RFC 9000 §10.2.2)
-			self.state = State::Draining { send_close: true };
+			self.core.state = State::Draining { send_close: true };
 		}
 
 		if migrating {
-			let ConnectionSide::Server { server_config } = &self.side else {
+			let ConnectionSide::Server { server_config } = &self.core.side else {
 				panic!("packets from unknown remote should be dropped by clients");
 			};
 			debug_assert!(
@@ -4281,7 +4357,7 @@ impl Connection {
 			self.fall_back(now, path, prev.1);
 			return;
 		}
-		self.path_counter = self.path_counter.wrapping_add(1);
+		self.core.path_counter = self.core.path_counter.wrapping_add(1);
 		// Reset rtt/congestion state for new path unless it looks like a NAT rebinding: only the
 		// port changed (RFC 9000 §9.4). A dual-stack socket reports an IPv4 peer as IPv4-mapped
 		// IPv6, so compare canonical addresses.
@@ -4289,22 +4365,22 @@ impl Connection {
 		// amplification attacks performed by spoofing source addresses.
 		let current = &self.paths[path].data;
 		let mut new_path = if remote.ip().to_canonical() == current.remote.ip().to_canonical() {
-			PathData::from_previous(remote, current, self.path_counter)
+			PathData::from_previous(remote, current, self.core.path_counter)
 		} else {
 			let peer_max_udp_payload_size =
-				u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
+				u16::try_from(self.core.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX);
 			PathData::new(
 				remote,
-				self.allow_mtud,
+				self.core.allow_mtud,
 				Some(peer_max_udp_payload_size),
-				self.path_counter,
+				self.core.path_counter,
 				now,
-				self.rng.random(),
-				&self.config,
+				self.core.rng.random(),
+				&self.core.config,
 			)
 		};
-		bandwidth_probe::report_target(&mut *new_path.congestion, self.bandwidth_probe.target());
-		new_path.challenge = Some(Challenge::new(self.rng.random()));
+		bandwidth_probe::report_target(&mut *new_path.congestion, self.core.bandwidth_probe.target());
+		new_path.challenge = Some(Challenge::new(self.core.rng.random()));
 		let prev_pto = self.pto(path, SpaceId::Data);
 
 		let mut prev = self.replace_path(now, path, new_path);
@@ -4312,10 +4388,10 @@ impl Connection {
 
 		// Don't clobber the original path if the previous one hasn't been validated yet
 		if prev.challenge.is_none() {
-			prev.challenge = Some(Challenge::new(self.rng.random()));
+			prev.challenge = Some(Challenge::new(self.core.rng.random()));
 			// We haven't updated the remote CID yet, this captures the remote CID we were using on
 			// the previous path.
-			let cid = self.cids[path].remote().active();
+			let cid = self.core.cids[path].remote().active();
 			self.paths[path].prev = Some(Box::new((cid, prev)));
 		}
 
@@ -4352,11 +4428,11 @@ impl Connection {
 			// A probe's duplicates leave the loss of their data to the originals
 			if !info.bandwidth_probe {
 				for frame in info.stream_frames {
-					self.streams.retransmit(frame);
+					self.core.streams.retransmit(frame);
 				}
 			}
-			self.ack_frequency.on_lost(path, packet);
-			self.spaces[SpaceId::Data].pending |= info.retransmits;
+			self.core.ack_frequency.on_lost(path, packet);
+			self.core.spaces[SpaceId::Data].pending |= info.retransmits;
 		}
 
 		self.datagrams().drop_oversized();
@@ -4377,15 +4453,15 @@ impl Connection {
 
 	/// Handle a change in the local address, i.e. an active migration of the path carrying data
 	pub fn local_address_changed(&mut self) {
-		self.update_rem_cid(self.data_path);
+		self.update_rem_cid(self.core.data_path);
 		self.ping();
 		// The PING and any RETIRE_CONNECTION_ID are due now.
-		self.streams.waits.wake_transmit();
+		self.core.streams.waits.wake_transmit();
 	}
 
 	/// Switch `path` to a previously unused remote connection ID, if possible
 	fn update_rem_cid(&mut self, path: PathId) {
-		let Some(cids) = self.cids.get_mut(path).and_then(|cids| cids.remote.as_mut()) else {
+		let Some(cids) = self.core.cids.get_mut(path).and_then(|cids| cids.remote.as_mut()) else {
 			return;
 		};
 		let Some((reset_token, retired)) = cids.next() else {
@@ -4393,7 +4469,7 @@ impl Connection {
 		};
 
 		// Retire the current remote CID and any CIDs we had to skip.
-		self.spaces[SpaceId::Data]
+		self.core.spaces[SpaceId::Data]
 			.pending
 			.retire_cids
 			.extend(retired.map(|seq| (path, seq)));
@@ -4402,7 +4478,7 @@ impl Connection {
 
 	/// Switch `path` to the stateless reset token of the peer's CID it now sends to
 	fn set_reset_token(&mut self, path: PathId, reset_token: ResetToken) {
-		if let Some(cids) = self.cids.get_mut(path) {
+		if let Some(cids) = self.core.cids.get_mut(path) {
 			cids.reset_token = Some(reset_token);
 		}
 		self.register_reset_token(path);
@@ -4415,9 +4491,10 @@ impl Connection {
 	pub(super) fn register_reset_token(&mut self, path: PathId) {
 		if let (Some(p), Some(token)) = (
 			self.paths.get(path),
-			self.cids.get(path).and_then(|cids| cids.reset_token),
+			self.core.cids.get(path).and_then(|cids| cids.reset_token),
 		) {
-			self.endpoint_events
+			self.core
+				.endpoint_events
 				.push_back(EndpointEventInner::ResetToken(path, p.data.remote, token));
 		}
 	}
@@ -4425,25 +4502,26 @@ impl Connection {
 	/// The stateless reset token `path` expects from the peer
 	#[cfg(test)]
 	pub(crate) fn reset_token(&self, path: PathId) -> Option<ResetToken> {
-		self.cids.get(path)?.reset_token
+		self.core.cids.get(path)?.reset_token
 	}
 
 	/// Issue an initial set of connection IDs to the peer upon connection, for every path either
 	/// end may open as well as the first
 	fn issue_first_cids(&mut self, now: Instant) {
-		if self.cid_len == 0 {
+		if self.core.cid_len == 0 {
 			return;
 		}
 
 		// Subtract 1 to account for the CID we supplied while handshaking
-		let mut n = self.peer_params.issue_cids_limit() - 1;
-		if let ConnectionSide::Server { server_config } = &self.side
+		let mut n = self.core.peer_params.issue_cids_limit() - 1;
+		if let ConnectionSide::Server { server_config } = &self.core.side
 			&& server_config.has_preferred_address()
 		{
 			// We also sent a CID in the transport parameters
 			n -= 1;
 		}
-		self.endpoint_events
+		self.core
+			.endpoint_events
 			.push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
 		self.issue_path_cids(now);
 	}
@@ -4469,7 +4547,7 @@ impl Connection {
 		// The ACK_FREQUENCY this packet carries, which every path's controller hears once the
 		// path is no longer borrowed
 		let mut ack_frequency_update = None;
-		let space = &mut self.spaces[space_id];
+		let space = &mut self.core.spaces[space_id];
 		let p = &mut self.paths[path];
 		let numbers = &mut p.spaces[space_id];
 		numbers.pending_acks.maybe_ack_non_eliciting();
@@ -4484,7 +4562,7 @@ impl Connection {
 			buf.write(frame::FrameType::HANDSHAKE_DONE);
 			sent.retransmits.get_or_create().handshake_done = true;
 			// This is just a u8 counter and the frame is typically just sent once
-			self.stats.frame_tx.handshake_done = self.stats.frame_tx.handshake_done.saturating_add(1);
+			self.core.stats.frame_tx.handshake_done = self.core.stats.frame_tx.handshake_done.saturating_add(1);
 		}
 
 		// PING
@@ -4492,7 +4570,7 @@ impl Connection {
 			trace!("PING");
 			buf.write(frame::FrameType::PING);
 			sent.non_retransmits = true;
-			self.stats.frame_tx.ping += 1;
+			self.core.stats.frame_tx.ping += 1;
 		}
 
 		// IMMEDIATE_ACK
@@ -4500,20 +4578,21 @@ impl Connection {
 			trace!("IMMEDIATE_ACK");
 			buf.write(frame::FrameType::IMMEDIATE_ACK);
 			sent.non_retransmits = true;
-			self.stats.frame_tx.immediate_ack += 1;
+			self.core.stats.frame_tx.immediate_ack += 1;
 		}
 
 		// ACK_FREQUENCY, ahead of the ACK, whose receive timestamps fill the space left
 		if data && ack_eliciting && mem::replace(&mut space.pending.ack_frequency, false) {
-			let sequence_number = self.ack_frequency.next_sequence_number();
+			let sequence_number = self.core.ack_frequency.next_sequence_number();
 
 			// Safe to unwrap because this is always provided when ACK frequency is enabled
-			let config = self.config.ack_frequency.as_ref().unwrap();
+			let config = self.core.config.ack_frequency.as_ref().unwrap();
 
 			// Ensure the delay is within bounds to avoid a PROTOCOL_VIOLATION error
-			let max_ack_delay = self
-				.ack_frequency
-				.candidate_max_ack_delay(p.data.rtt.get(), config, &self.peer_params);
+			let max_ack_delay =
+				self.core
+					.ack_frequency
+					.candidate_max_ack_delay(p.data.rtt.get(), config, &self.core.peer_params);
 
 			trace!(?max_ack_delay, "ACK_FREQUENCY");
 
@@ -4527,15 +4606,17 @@ impl Connection {
 
 			sent.retransmits.get_or_create().ack_frequency = true;
 
-			self.ack_frequency
+			self.core
+				.ack_frequency
 				.ack_frequency_sent(path, pn, sequence_number, max_ack_delay);
 			ack_frequency_update = Some((config.ack_eliciting_threshold.into_inner(), max_ack_delay));
-			self.stats.frame_tx.ack_frequency += 1;
+			self.core.stats.frame_tx.ack_frequency += 1;
 		}
 		let numbers = &mut p.spaces[space_id];
 
 		// Only path 0's 1-RTT ACKs carry receive timestamps, and the Data space sends no 0-RTT ACK
 		let mut timestamps = self
+			.core
 			.receive_timestamps
 			.as_mut()
 			.filter(|_| space_id == SpaceId::Data && path == PathId::ZERO);
@@ -4554,7 +4635,7 @@ impl Connection {
 				&mut sent,
 				numbers,
 				buf,
-				&mut self.stats,
+				&mut self.core.stats,
 				max_size,
 				reserve,
 			);
@@ -4580,7 +4661,7 @@ impl Connection {
 					&mut ack,
 					numbers,
 					buf,
-					&mut self.stats,
+					&mut self.core.stats,
 					max_size,
 					0,
 				);
@@ -4612,7 +4693,7 @@ impl Connection {
 				trace!("PATH_CHALLENGE {:08x}", token);
 				buf.write(frame::FrameType::PATH_CHALLENGE);
 				buf.write(token);
-				self.stats.frame_tx.path_challenge += 1;
+				self.core.stats.frame_tx.path_challenge += 1;
 			}
 		}
 
@@ -4627,7 +4708,7 @@ impl Connection {
 			trace!("PATH_RESPONSE {:08x}", token);
 			buf.write(frame::FrameType::PATH_RESPONSE);
 			buf.write(token);
-			self.stats.frame_tx.path_response += 1;
+			self.core.stats.frame_tx.path_response += 1;
 		}
 
 		// Everything that follows belongs to the connection, and goes on the data path alone
@@ -4660,7 +4741,7 @@ impl Connection {
 			};
 			trace!("CRYPTO: off {} len {}", truncated.offset, truncated.data.len());
 			truncated.encode(buf);
-			self.stats.frame_tx.crypto += 1;
+			self.core.stats.frame_tx.crypto += 1;
 			sent.retransmits.get_or_create().crypto.push_back(truncated);
 			if !frame.data.is_empty() {
 				frame.offset += len as u64;
@@ -4669,11 +4750,11 @@ impl Connection {
 		}
 
 		if space_id == SpaceId::Data {
-			self.streams.write_control_frames(
+			self.core.streams.write_control_frames(
 				buf,
 				&mut space.pending,
 				&mut sent.retransmits,
-				&mut self.stats.frame_tx,
+				&mut self.core.stats.frame_tx,
 				max_size,
 			);
 		}
@@ -4684,7 +4765,7 @@ impl Connection {
 				break;
 			};
 			// A path freed since needs none
-			let Some(cids) = self.cids.get(issued.path) else {
+			let Some(cids) = self.core.cids.get(issued.path) else {
 				continue;
 			};
 			trace!(
@@ -4702,7 +4783,7 @@ impl Connection {
 			}
 			.encode(buf);
 			sent.retransmits.get_or_create().new_cids.push(issued);
-			self.stats.frame_tx.new_connection_id += 1;
+			self.core.stats.frame_tx.new_connection_id += 1;
 		}
 
 		// RETIRE_CONNECTION_ID, and PATH_RETIRE_CONNECTION_ID for the other paths
@@ -4713,13 +4794,13 @@ impl Connection {
 			trace!(path = %retired, sequence = seq, "RETIRE_CONNECTION_ID");
 			frame::encode_retire_connection_id((retired != PathId::ZERO).then(|| retired.into()), seq, buf);
 			sent.retransmits.get_or_create().retire_cids.push((retired, seq));
-			self.stats.frame_tx.retire_connection_id += 1;
+			self.core.stats.frame_tx.retire_connection_id += 1;
 		}
 
 		// NEW_TOKEN
 		while let Some(remote_addr) = space.pending.new_tokens.pop() {
 			debug_assert_eq!(space_id, SpaceId::Data);
-			let ConnectionSide::Server { server_config } = &self.side else {
+			let ConnectionSide::Server { server_config } = &self.core.side else {
 				panic!("NEW_TOKEN frames should not be enqueued by clients");
 			};
 
@@ -4736,7 +4817,7 @@ impl Connection {
 					ip: remote_addr.ip(),
 					issued: kio::clock::wall(),
 				},
-				&mut self.rng,
+				&mut self.core.rng,
 			);
 			let new_token = NewToken {
 				token: token.encode(&*server_config.token_key).into(),
@@ -4749,18 +4830,18 @@ impl Connection {
 
 			new_token.encode(buf);
 			sent.retransmits.get_or_create().new_tokens.push(remote_addr);
-			self.stats.frame_tx.new_token += 1;
+			self.core.stats.frame_tx.new_token += 1;
 		}
 
 		// The multipath frames (RFC 10069 section 4)
-		if space_id == SpaceId::Data && self.multipath.is_some() {
+		if space_id == SpaceId::Data && self.core.multipath.is_some() {
 			Self::populate_multipath(
 				multipath::Frames {
-					pending: &mut self.spaces[SpaceId::Data].pending,
-					multipath: self.multipath.as_deref(),
+					pending: &mut self.core.spaces[SpaceId::Data].pending,
+					multipath: self.core.multipath.as_deref(),
 					paths: &self.paths,
-					cids: &self.cids,
-					stats: &mut self.stats.frame_tx,
+					cids: &self.core.cids,
+					stats: &mut self.core.stats.frame_tx,
 				},
 				&mut sent,
 				buf,
@@ -4770,18 +4851,19 @@ impl Connection {
 
 		// STREAM and DATAGRAM, interleaved in schedule order
 		if space_id == SpaceId::Data {
-			let written = self
-				.streams
-				.write_frames(buf, pre_payload_len..max_size, self.config.send_fairness);
+			let written =
+				self.core
+					.streams
+					.write_frames(buf, pre_payload_len..max_size, self.core.config.send_fairness);
 			sent.stream_frames = written.streams;
 			sent.non_retransmits |= written.datagrams > 0;
 			// Only a packet with nothing new to send probes, so its STREAM frames are all
 			// duplicates
 			if bandwidth_probe {
 				debug_assert!(sent.stream_frames.is_empty());
-				sent.stream_frames = self.bandwidth_probe.write(
+				sent.stream_frames = self.core.bandwidth_probe.write(
 					&self.paths[path].spaces[SpaceId::Data].sent_packets,
-					&self.streams,
+					&self.core.streams,
 					buf,
 					max_size,
 				);
@@ -4791,8 +4873,8 @@ impl Connection {
 				);
 				sent.bandwidth_probe = true;
 			}
-			self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
-			self.stats.frame_tx.datagram += written.datagrams;
+			self.core.stats.frame_tx.stream += sent.stream_frames.len() as u64;
+			self.core.stats.frame_tx.datagram += written.datagrams;
 		}
 
 		// Bundle ACK with other frames when there is room for them.
@@ -4816,7 +4898,7 @@ impl Connection {
 				&mut sent,
 				numbers,
 				buf,
-				&mut self.stats,
+				&mut self.core.stats,
 				max_size,
 				0,
 			);
@@ -4910,7 +4992,7 @@ impl Connection {
 	fn close_common(&mut self) {
 		trace!("connection closed");
 		for &timer in &Timer::VALUES {
-			self.timers.stop(timer);
+			self.core.timers.stop(timer);
 		}
 		for path in self.paths.values_mut() {
 			path.stop_timers();
@@ -4919,16 +5001,18 @@ impl Connection {
 
 	fn set_close_timer(&mut self, now: Instant) {
 		// The closing period outlasts the slowest path's late packets (RFC 10069 section 2.6)
-		self.timers
-			.set(Timer::Close, now.saturating_add(3 * self.max_pto(self.highest_space)));
+		self.core.timers.set(
+			Timer::Close,
+			now.saturating_add(3 * self.max_pto(self.core.highest_space)),
+		);
 	}
 
 	/// Handle transport parameters received from the peer
 	fn handle_peer_params(&mut self, params: TransportParameters) -> Result<(), TransportError> {
-		if Some(self.orig_rem_cid) != params.initial_src_cid
-			|| (self.side.is_client()
-				&& (Some(self.initial_dst_cid) != params.original_dst_cid
-					|| self.retry_src_cid != params.retry_src_cid))
+		if Some(self.core.orig_rem_cid) != params.initial_src_cid
+			|| (self.core.side.is_client()
+				&& (Some(self.core.initial_dst_cid) != params.original_dst_cid
+					|| self.core.retry_src_cid != params.retry_src_cid))
 		{
 			return Err(TransportError::TRANSPORT_PARAMETER_ERROR("CID authentication failure"));
 		}
@@ -4945,16 +5029,20 @@ impl Connection {
 	}
 
 	fn set_peer_params(&mut self, params: TransportParameters) {
-		self.streams.set_params(&params);
-		self.idle_timeout = negotiate_max_idle_timeout(self.config.max_idle_timeout(), Some(params.max_idle_timeout));
-		self.ping_interval = Some(transport::ping_interval(self.config.ping_interval, self.idle_timeout));
+		self.core.streams.set_params(&params);
+		self.core.idle_timeout =
+			negotiate_max_idle_timeout(self.core.config.max_idle_timeout(), Some(params.max_idle_timeout));
+		self.core.ping_interval = Some(transport::ping_interval(
+			self.core.config.ping_interval,
+			self.core.idle_timeout,
+		));
 		trace!(
 			"negotiated max idle timeout {:?}, ping interval {:?}",
-			self.idle_timeout, self.ping_interval
+			self.core.idle_timeout, self.core.ping_interval
 		);
 		if let Some(info) = params.preferred_address {
 			// Path 0's, as RFC 10069 section 2.2 has it
-			self.cids[PathId::ZERO]
+			self.core.cids[PathId::ZERO]
 				.remote_mut()
 				.insert(NewConnectionId {
 					path: None,
@@ -4966,31 +5054,31 @@ impl Connection {
 				.expect("preferred address CID is the first received, and hence is guaranteed to be legal");
 		}
 		// Both ends set a path limit, so both speak multipath
-		if let (Some(paths), Some(remote_max)) = (self.config.max_paths, params.initial_max_path_id) {
+		if let (Some(paths), Some(remote_max)) = (self.core.config.max_paths, params.initial_max_path_id) {
 			// Path 0 is still the 4-tuple the handshake reached, and holds this end's own CIDs
 			let handshake_remote = self.paths[PathId::ZERO].data.remote;
-			let cid_lifetime = self.cids[PathId::ZERO].local.lifetime();
-			self.multipath = Some(Box::new(Multipath::new(
+			let cid_lifetime = self.core.cids[PathId::ZERO].local.lifetime();
+			self.core.multipath = Some(Box::new(Multipath::new(
 				paths,
 				remote_max,
 				handshake_remote,
 				cid_lifetime,
 			)));
 		}
-		self.ack_frequency.peer_max_ack_delay = get_max_ack_delay(&params);
+		self.core.ack_frequency.peer_max_ack_delay = get_max_ack_delay(&params);
 		// A timestamp costs at least a byte, so the MTU bounds how many one ACK can carry
-		self.receive_timestamps = (params.max_receive_timestamps_per_ack.0 != 0).then(|| {
+		self.core.receive_timestamps = (params.max_receive_timestamps_per_ack.0 != 0).then(|| {
 			receive_timestamps::Log::new(
 				params.max_receive_timestamps_per_ack.0,
 				params.receive_timestamps_exponent.0,
 			)
 		});
-		self.peer_params = params;
+		self.core.peer_params = params;
 		// Only path 0 exists until the handshake completes
 		let path = &mut self.paths[PathId::ZERO].data;
 		let mtu = path.mtud.current_mtu();
 		path.mtud.on_peer_max_udp_payload_size_received(
-			u16::try_from(self.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX),
+			u16::try_from(self.core.peer_params.max_udp_payload_size.into_inner()).unwrap_or(u16::MAX),
 		);
 		// A peer limit below the initial MTU shrinks the datagrams the controller sizes its
 		// minimum window and pacing burst by
@@ -5008,11 +5096,11 @@ impl Connection {
 		let result = packet_crypto::decrypt_packet_body(
 			packet,
 			path,
-			&self.spaces,
+			&self.core.spaces,
 			&self.paths[path].spaces,
-			self.key_phase,
-			self.prev_crypto.as_ref(),
-			self.next_crypto.as_ref(),
+			self.core.key_phase,
+			self.core.prev_crypto.as_ref(),
+			self.core.next_crypto.as_ref(),
 		)?;
 
 		let Some(result) = result else {
@@ -5020,7 +5108,7 @@ impl Connection {
 		};
 
 		if result.outgoing_key_update_acked
-			&& let Some(prev) = self.prev_crypto.as_mut()
+			&& let Some(prev) = self.core.prev_crypto.as_mut()
 		{
 			prev.end_packet = Some((path, result.number, now));
 			self.set_key_discard_timer(packet.header.space());
@@ -5040,39 +5128,43 @@ impl Connection {
 		// Generate keys for the key phase after the one we're switching to, store them in
 		// `next_crypto`, make the contents of `next_crypto` current, and move the current keys into
 		// `prev_crypto`.
-		let new = self.crypto.next_1rtt_keys().expect("only called for `Data` packets");
-		self.key_phase_size = new.local.confidentiality_limit().saturating_sub(KEY_UPDATE_MARGIN);
+		let new = self
+			.core
+			.crypto
+			.next_1rtt_keys()
+			.expect("only called for `Data` packets");
+		self.core.key_phase_size = new.local.confidentiality_limit().saturating_sub(KEY_UPDATE_MARGIN);
 		let old = mem::replace(
-			&mut self.spaces[SpaceId::Data]
+			&mut self.core.spaces[SpaceId::Data]
 				.crypto
 				.as_mut()
 				.unwrap() // safe because update_keys() can only be triggered by short packets
 				.packet,
-			mem::replace(self.next_crypto.as_mut().unwrap(), new),
+			mem::replace(self.core.next_crypto.as_mut().unwrap(), new),
 		);
-		self.spaces[SpaceId::Data].sent_with_keys = 0;
-		self.prev_crypto = Some(PrevCrypto {
+		self.core.spaces[SpaceId::Data].sent_with_keys = 0;
+		self.core.prev_crypto = Some(PrevCrypto {
 			crypto: old,
 			end_packet,
 			update_unacked: remote,
 		});
-		self.key_phase = !self.key_phase;
+		self.core.key_phase = !self.core.key_phase;
 	}
 
 	fn peer_supports_ack_frequency(&self) -> bool {
-		self.peer_params.min_ack_delay.is_some()
+		self.core.peer_params.min_ack_delay.is_some()
 	}
 
 	#[cfg(test)]
 	pub(crate) fn disable_peer_ack_frequency(&mut self) {
-		self.peer_params.min_ack_delay = None;
+		self.core.peer_params.min_ack_delay = None;
 	}
 
 	/// Pretends the peer advertised `delay` as its min_ack_delay, as a stack with a coarser timer
 	/// does
 	#[cfg(test)]
 	pub(crate) fn set_peer_min_ack_delay(&mut self, delay: Duration) {
-		self.peer_params.min_ack_delay = Some(VarInt::from_u64(delay.as_micros() as u64).unwrap());
+		self.core.peer_params.min_ack_delay = Some(VarInt::from_u64(delay.as_micros() as u64).unwrap());
 	}
 
 	/// Send an IMMEDIATE_ACK frame to the remote endpoint
@@ -5080,7 +5172,7 @@ impl Connection {
 	/// According to the spec, this will result in an error if the remote endpoint does not support
 	/// the Acknowledgement Frequency extension
 	pub(crate) fn immediate_ack(&mut self, path: PathId) {
-		self.paths[path].spaces[self.highest_space].immediate_ack_pending = true;
+		self.paths[path].spaces[self.core.highest_space].immediate_ack_pending = true;
 	}
 
 	/// Decodes a packet, returning its decrypted payload, so it can be inspected in tests
@@ -5100,18 +5192,18 @@ impl Connection {
 			panic!("Packets should never be coalesced in tests");
 		}
 
-		let reset_token = self.cids.get(*path).and_then(|cids| cids.reset_token);
-		let decrypted_header = packet_crypto::unprotect_header(first_decode.clone(), &self.spaces, reset_token)?;
+		let reset_token = self.core.cids.get(*path).and_then(|cids| cids.reset_token);
+		let decrypted_header = packet_crypto::unprotect_header(first_decode.clone(), &self.core.spaces, reset_token)?;
 
 		let mut packet = decrypted_header.packet?;
 		packet_crypto::decrypt_packet_body(
 			&mut packet,
 			*path,
-			&self.spaces,
+			&self.core.spaces,
 			&self.paths.get(*path)?.spaces,
-			self.key_phase,
-			self.prev_crypto.as_ref(),
-			self.next_crypto.as_ref(),
+			self.core.key_phase,
+			self.core.prev_crypto.as_ref(),
+			self.core.next_crypto.as_ref(),
 		)
 		.ok()?;
 
@@ -5129,7 +5221,7 @@ impl Connection {
 	#[cfg(test)]
 	pub(crate) fn forge_packet(&mut self, now: Instant, space: SpaceId, payload: &[u8]) -> Vec<u8> {
 		let mut buf = Vec::new();
-		let dst_cid = self.cids[PathId::ZERO].remote().active();
+		let dst_cid = self.core.cids[PathId::ZERO].remote().active();
 		let builder = PacketBuilder::new(now, PathId::ZERO, space, dst_cid, &mut buf, usize::MAX, 0, true, self)
 			.expect("connection can still send");
 		buf.extend_from_slice(payload);
@@ -5161,7 +5253,7 @@ impl Connection {
 	/// Bytes in flight on the path carrying data, and its congestion window
 	#[cfg(test)]
 	pub(crate) fn in_flight_and_window(&self) -> (u64, u64) {
-		let data = &self.paths[self.data_path].data;
+		let data = &self.paths[self.core.data_path].data;
 		(data.in_flight.bytes, data.congestion.window())
 	}
 
@@ -5170,14 +5262,14 @@ impl Connection {
 	pub(crate) fn pacing_release(&mut self, now: Instant) -> Option<Instant> {
 		// The pacer caps what it waits for at its bucket, so asking for the most it could send
 		// waits for a full one
-		self.paths[self.data_path].data.congestion.pace(now, u64::MAX)
+		self.paths[self.core.data_path].data.congestion.pace(now, u64::MAX)
 	}
 
 	/// The number of bytes of packets containing retransmittable frames that have not been
 	/// acknowledged or declared lost, on the path carrying data
 	#[cfg(test)]
 	pub(crate) fn bytes_in_flight(&self) -> u64 {
-		self.paths[self.data_path].data.in_flight.bytes
+		self.paths[self.core.data_path].data.in_flight.bytes
 	}
 
 	/// Forget the newest packet sent in path 0's Data space, as making room for an ACK-only packet
@@ -5194,7 +5286,7 @@ impl Connection {
 	/// window of the path carrying data
 	#[cfg(test)]
 	pub(crate) fn window_state(&self) -> WindowState {
-		let path = &self.paths[self.data_path];
+		let path = &self.paths[self.core.data_path];
 		WindowState {
 			window: path.data.congestion.window(),
 			in_flight: path.data.in_flight.bytes,
@@ -5206,27 +5298,27 @@ impl Connection {
 	/// Number of bytes worth of non-ack-only packets that may be sent on the path carrying data
 	#[cfg(test)]
 	pub(crate) fn congestion_window(&self) -> u64 {
-		let data = &self.paths[self.data_path].data;
+		let data = &self.paths[self.core.data_path].data;
 		data.congestion.window().saturating_sub(data.in_flight.bytes)
 	}
 
 	/// When the receive rate cap next grants credit
 	#[cfg(test)]
 	pub(crate) fn receive_rate_deadline(&self) -> Option<Instant> {
-		self.streams.receive_rate_deadline()
+		self.core.streams.receive_rate_deadline()
 	}
 
 	/// Whether no timers but keep-alive, idle, CID rotation, key discard, stale, and silent are
 	/// running
 	#[cfg(test)]
 	pub(crate) fn is_idle(&self) -> bool {
-		if self.streams.receive_rate_deadline().is_some() {
+		if self.core.streams.receive_rate_deadline().is_some() {
 			return false;
 		}
 		let connection = Timer::VALUES
 			.iter()
 			.filter(|&&t| !matches!(t, Timer::PushNewCid | Timer::KeyDiscard | Timer::Stale | Timer::Silent))
-			.filter_map(|&t| Some((Some(t), self.timers.get(t)?)));
+			.filter_map(|&t| Some((Some(t), self.core.timers.get(t)?)));
 		let paths = self.paths.values().flat_map(|path| {
 			PathTimer::VALUES
 				.iter()
@@ -5243,7 +5335,7 @@ impl Connection {
 	/// data
 	#[cfg(test)]
 	pub(crate) fn using_ecn(&self) -> bool {
-		self.paths[self.data_path].data.sending_ecn
+		self.paths[self.core.data_path].data.sending_ecn
 	}
 
 	/// The number of received bytes on path 0's current 4-tuple
@@ -5254,22 +5346,23 @@ impl Connection {
 
 	#[cfg(test)]
 	pub(crate) fn active_local_cid_seq(&self) -> (u64, u64) {
-		self.cids[PathId::ZERO].local.active_seq()
+		self.core.cids[PathId::ZERO].local.active_seq()
 	}
 
 	/// Instruct the peer to replace previously issued CIDs by sending a NEW_CONNECTION_ID frame
 	/// with updated `retire_prior_to` field set to `v`
 	#[cfg(test)]
 	pub(crate) fn rotate_local_cid(&mut self, v: u64, now: Instant) {
-		let n = self.cids[PathId::ZERO].local.assign_retire_seq(v);
-		self.endpoint_events
+		let n = self.core.cids[PathId::ZERO].local.assign_retire_seq(v);
+		self.core
+			.endpoint_events
 			.push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
 	}
 
 	/// Check the current active remote CID sequence of path 0
 	#[cfg(test)]
 	pub(crate) fn active_rem_cid_seq(&self) -> u64 {
-		self.cids[PathId::ZERO].remote().active_seq()
+		self.core.cids[PathId::ZERO].remote().active_seq()
 	}
 
 	/// Returns the detected maximum udp payload size for path 0
@@ -5284,7 +5377,7 @@ impl Connection {
 	/// See also `self.space(SpaceId::Data).can_send()`
 	#[inline]
 	fn can_send_1rtt(&self, p: &Path, data: bool, max_size: usize) -> bool {
-		(data && (self.streams.can_send_frames(max_size) || self.streams.owes_streams_blocked()))
+		(data && (self.core.streams.can_send_frames(max_size) || self.core.streams.owes_streams_blocked()))
 			|| p.data.challenge.is_some_and(|challenge| challenge.pending)
 			|| p.prev
 				.as_deref()
@@ -5296,22 +5389,22 @@ impl Connection {
 	///
 	/// The first reason sticks, as [`Self::error`] and [`Self::poll_closed`] report it.
 	fn lose(&mut self, reason: Error) {
-		self.streams.waits.lose(reason);
+		self.core.streams.waits.lose(reason);
 	}
 
 	/// Terminate the connection instantly, without sending a close packet
 	fn kill(&mut self, reason: Error) {
 		self.close_common();
 		self.lose(reason);
-		self.state = State::Drained;
+		self.core.state = State::Drained;
 		self.report_draining();
-		self.endpoint_events.push_back(EndpointEventInner::Drained);
+		self.core.endpoint_events.push_back(EndpointEventInner::Drained);
 	}
 
 	/// Tell the endpoint the connection is no longer active, the first time it stops being so
 	fn report_draining(&mut self) {
-		if !mem::replace(&mut self.draining_reported, true) {
-			self.endpoint_events.push_back(EndpointEventInner::Draining);
+		if !mem::replace(&mut self.core.draining_reported, true) {
+			self.core.endpoint_events.push_back(EndpointEventInner::Draining);
 		}
 	}
 
@@ -5320,7 +5413,7 @@ impl Connection {
 	///
 	/// Buffers passed to [`Connection::poll_transmit`] should be at least this large.
 	pub fn current_mtu(&self) -> u16 {
-		self.paths[self.data_path].data.current_mtu()
+		self.paths[self.core.data_path].data.current_mtu()
 	}
 
 	/// Size of non-frame data for a 1-RTT packet on `path`
@@ -5331,6 +5424,7 @@ impl Connection {
 	/// latency and packet loss.
 	fn predict_1rtt_overhead(&self, path: PathId, pn: Option<u64>) -> usize {
 		let cid_len = self
+			.core
 			.cids
 			.get(path)
 			.and_then(|cids| cids.remote.as_ref())
@@ -5352,7 +5446,7 @@ impl Connection {
 
 	fn tag_len_1rtt(&self) -> usize {
 		// All supported cipher suites use 16-byte tags before negotiation chooses one.
-		self.spaces[SpaceId::Data]
+		self.core.spaces[SpaceId::Data]
 			.crypto
 			.as_ref()
 			.map_or(16, |keys| keys.packet.local.tag_len())
@@ -5363,10 +5457,10 @@ impl Connection {
 		let p = &mut self.paths[path];
 		p.data.validated = true;
 		let remote = p.data.remote;
-		let ConnectionSide::Server { server_config } = &self.side else {
+		let ConnectionSide::Server { server_config } = &self.core.side else {
 			return;
 		};
-		let new_tokens = &mut self.spaces[SpaceId::Data as usize].pending.new_tokens;
+		let new_tokens = &mut self.core.spaces[SpaceId::Data as usize].pending.new_tokens;
 		new_tokens.clear();
 		for _ in 0..server_config.validation_token.sent {
 			new_tokens.push(remote);
@@ -5377,7 +5471,7 @@ impl Connection {
 impl fmt::Debug for Connection {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.debug_struct("Connection")
-			.field("handshake_cid", &self.handshake_cid)
+			.field("handshake_cid", &self.core.handshake_cid)
 			.finish()
 	}
 }
@@ -5826,7 +5920,7 @@ mod tests {
 					},
 				)
 				.unwrap();
-			let keys = conn.crypto.initial_keys(conn.initial_dst_cid, Side::Server);
+			let keys = conn.core.crypto.initial_keys(conn.core.initial_dst_cid, Side::Server);
 			let space = &mut conn.paths[PathId::ZERO].spaces[SpaceId::Initial];
 			for pn in (0..32).step_by(2) {
 				space.pending_acks.insert_one(pn, now);
@@ -5838,7 +5932,7 @@ mod tests {
 			assert!(conn.transmit(now, 1, &mut buf).is_some());
 			assert!(buf.len() <= 1200);
 			assert!(matches!(
-				conn.state,
+				conn.core.state,
 				State::Closed(state::Closed { send_close: false, .. })
 			));
 

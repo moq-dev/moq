@@ -225,16 +225,16 @@ impl Connection {
 	///
 	/// It probes the path carrying data, `path`, starting over when that path changes.
 	pub(super) fn bandwidth_probe_ready(&mut self, now: Instant, path: PathId, untracked: u64, segment: u64) -> Ready {
-		let target = self.bandwidth_probe.target;
+		let target = self.core.bandwidth_probe.target;
 		if target == 0
-			|| !self.state.is_established()
-			|| self.spaces[SpaceId::Data].crypto.is_none()
+			|| !self.core.state.is_established()
+			|| self.core.spaces[SpaceId::Data].crypto.is_none()
 			|| self.paths[path].data.challenge.is_some()
 		{
 			return Ready::Idle;
 		}
-		if self.bandwidth_probe.path != path {
-			let probe = &mut self.bandwidth_probe;
+		if self.core.bandwidth_probe.path != path {
+			let probe = &mut self.core.bandwidth_probe;
 			probe.path = path;
 			probe.attempt = None;
 			probe.cursor = 0;
@@ -249,6 +249,7 @@ impl Connection {
 			next: space.next_packet_number,
 		};
 		if !self
+			.core
 			.bandwidth_probe
 			.judge(probing, metrics.bandwidth_estimate, rounds, now)
 		{
@@ -269,7 +270,7 @@ impl Connection {
 			// Before the first duplicate, media alone past the bound, as when another flow's queue
 			// inflates the round trip over BBR.min_rtt, is all the sender has: taking its samples
 			// as the path's would age BBR3's model down to the media
-			if self.bandwidth_probe.attempt.is_none() {
+			if self.core.bandwidth_probe.attempt.is_none() {
 				return Ready::Idle;
 			}
 			return Ready::Blocked(None);
@@ -278,12 +279,17 @@ impl Connection {
 		// target would cap the reading; the cluster's size bounds the duplicates instead
 		let mtu = p.data.current_mtu();
 		if !paces_probe(&*p.data.congestion)
-			&& let Some(at) = self.bandwidth_probe.pacing.delay(target, untracked + segment, mtu, now)
+			&& let Some(at) = self
+				.core
+				.bandwidth_probe
+				.pacing
+				.delay(target, untracked + segment, mtu, now)
 		{
 			return Ready::Blocked(Some(at));
 		}
 		let estimate = metrics.bandwidth_estimate.unwrap_or(0);
-		self.bandwidth_probe
+		self.core
+			.bandwidth_probe
 			.attempt
 			.get_or_insert(Attempt::new(estimate, rounds.next));
 		Ready::Send
@@ -293,12 +299,12 @@ impl Connection {
 	/// whether there is one
 	fn find_bandwidth_probe_source(&mut self, path: PathId) -> bool {
 		let space = &self.paths[path].spaces[SpaceId::Data];
-		let probe = &mut self.bandwidth_probe;
+		let probe = &mut self.core.bandwidth_probe;
 		let found = sources(&space.sent_packets, probe.floor, probe.cursor).find(|(_, packet)| {
 			packet
 				.stream_frames
 				.iter()
-				.any(|frame| self.streams.can_duplicate(frame))
+				.any(|frame| self.core.streams.can_duplicate(frame))
 		});
 		match found {
 			Some((pn, _)) => probe.cursor = pn,
@@ -317,13 +323,13 @@ impl Connection {
 	/// Whether the last transmit reported the sender application-limited
 	#[cfg(test)]
 	pub(crate) fn app_limited(&self) -> bool {
-		self.paths[self.data_path].app_limited
+		self.paths[self.core.data_path].app_limited
 	}
 
 	/// When each probe packet still in flight was sent, and the streams it resends data of
 	#[cfg(test)]
 	pub(crate) fn bandwidth_probes_in_flight(&self) -> impl Iterator<Item = (Instant, crate::StreamId)> + '_ {
-		self.paths[self.data_path].spaces[SpaceId::Data]
+		self.paths[self.core.data_path].spaces[SpaceId::Data]
 			.sent_packets
 			.range(..)
 			.filter(|(_, packet)| packet.bandwidth_probe)
