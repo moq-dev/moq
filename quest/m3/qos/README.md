@@ -4,8 +4,8 @@
 
 Publish the relay QoS lag and dropped-counter API after the next release.
 The histogram lands on totals and prefix tracks beside the existing maps.
-Publisher timeliness, client media health, and dashboard presentation remain
-separate additive work in m3 and m5.
+Client media health and dashboard presentation remain separate additive work
+in m3 and m5.
 
 ## Plan
 
@@ -45,9 +45,8 @@ histogram and dropped counters across.
 
 Decided (2026-10-08): the egress histogram is its own quest,
 [viewer lag histogram](/quest/m3/qos/lag-histogram.md), since every other
-child reads it. Since 2026-11-12 the histogram type and bucket edges are
-defined by [publisher timeliness](/quest/m3/qos-publisher-timeliness.md),
-which needs no acknowledgments, and the lag histogram reuses them. The line's PR, #4133, closed without landing (2026-10-09).
+child reads it. The lag histogram reuses the histogram type and bucket edges
+of the ingress `drift` counter, `moq_net::stats::Histogram`. The line's PR, #4133, closed without landing (2026-10-09).
 Its port, #6791, closed unmerged on 2026-10-26 to wait for the ACK hook,
 since `lag` and `dropped` are measured per acknowledged frame; its branch is
 the histogram quest's starting point.

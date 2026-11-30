@@ -10434,6 +10434,13 @@ mod tests {
 		fetched.finish().unwrap();
 		fetch.await.unwrap();
 		assert_eq!(ingress(), 4 + 7, "the fetched group counts as well");
+		let drift: u64 = registry
+			.snapshot()
+			.traffic()
+			.into_iter()
+			.map(|(_, _, traffic)| traffic.drift.total())
+			.sum();
+		assert_eq!(drift, 4, "a fetched group arrives behind the track's clock by design");
 
 		// A reader outliving the publisher keeps the track's groups, not its session.
 		let reader = track.consume();
@@ -12583,6 +12590,62 @@ mod tests {
 		broadcast.announce().unwrap();
 		drop(broadcast);
 		assert_eq!(announces(), (2, 2));
+	}
+
+	/// Ingress timeliness samples a live timed track's complete frames: their bytes by
+	/// drift, a stall across a pause, and a group starting below the newest timestamp
+	/// of the group before it. An untimed track is left out.
+	#[kio::test]
+	async fn ingress_timeliness_samples_live_timed_frames() {
+		let registry = stats::Registry::new(stats::Config::new());
+		let producer = origin(1).produce().with_stats(
+			registry
+				.tier(stats::Tier::default())
+				.session(crate::stats::SessionInfo::new(crate::Path::from_static("root"))),
+		);
+		let route = producer.route("room/alice", RouteOptions::default()).unwrap();
+		let video = route
+			.broadcast()
+			.create_track("video", crate::track::Info::timed())
+			.unwrap();
+		let data = route.broadcast().create_track("data", None).unwrap();
+		let ingress = || {
+			registry
+				.snapshot()
+				.traffic()
+				.into_iter()
+				.find(|(_, role, _)| *role == stats::Role::Subscriber)
+				.map(|(_, _, traffic)| traffic)
+				.unwrap_or_default()
+		};
+		let at = |ms| crate::Timestamp::from_millis(ms).unwrap();
+
+		let mut first = video.create_group(Frame::new(at(0), b"key".as_ref())).unwrap();
+		first.write_frame(Frame::new(at(500), b"delta".as_ref())).unwrap();
+		first.finish().unwrap();
+		let traffic = ingress();
+		assert_eq!(traffic.drift.buckets()[0], 8, "on pace");
+		assert_eq!((traffic.stalls, traffic.timestamp_regressions), (0, 0));
+
+		// Nothing for 2 s, then a frame 1.5 s behind the best pace so far.
+		kio::clock::sleep(Duration::from_secs(2)).await;
+		let mut late = video.create_group(Frame::new(at(1000), b"late".as_ref())).unwrap();
+		late.write_frame(Frame::new(at(1600), b"after".as_ref())).unwrap();
+		late.finish().unwrap();
+		// A group starting below the newest timestamp of the group before it.
+		video.create_group(Frame::new(at(1200), b"rew".as_ref())).unwrap().finish().unwrap();
+		// An untimed track samples nothing.
+		let mut untimed = data.append_group(Frame::new(crate::Timestamp::unscaled(0), b"data".as_ref())).unwrap();
+		untimed.write_frame(Frame::new(crate::Timestamp::unscaled(0), b"more".as_ref())).unwrap();
+		untimed.finish().unwrap();
+
+		let traffic = ingress();
+		assert_eq!(traffic.drift.buckets()[0], 8);
+		assert_eq!(traffic.drift.buckets()[5], 4 + 3, "1 s to 2 s late");
+		assert_eq!(traffic.drift.total(), 3 + 5 + 4 + 5 + 3);
+		assert_eq!(traffic.stalls, 1);
+		assert_eq!(traffic.timestamp_regressions, 1);
+		assert_eq!(traffic.bytes, 3 + 5 + 4 + 5 + 3 + 4 + 4, "the untimed track still counts its bytes");
 	}
 
 	/// A route node already fed by its driver still answers a new stream with the table as

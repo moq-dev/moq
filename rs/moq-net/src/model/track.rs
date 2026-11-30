@@ -816,6 +816,9 @@ pub(crate) struct TrackState {
 	// Every group written into the track meters against it, whether the publisher wrote
 	// it live or it answers a fill. Empty (no-op) for an untagged broadcast.
 	ingress: stats::Scope,
+	// The track's timeline at ingest, which the live groups metered against `ingress`
+	// sample. Empty until an ingress scope is attached.
+	timing: stats::Timing,
 	// The publisher's properties, once known; always Some for Subscriber/Producer.
 	// Copied by value into each group it creates.
 	info: Option<Info>,
@@ -3748,6 +3751,13 @@ impl TrackState {
 	/// track must not keep open. The groups already written keep their own meters.
 	fn release_ingress(&mut self) {
 		self.ingress = stats::Scope::default();
+		self.timing = stats::Timing::default();
+	}
+
+	/// Meter ingress against `scope`, whose live groups sample one timeline for the track.
+	fn attach_ingress(&mut self, scope: stats::Scope) {
+		self.ingress = scope;
+		self.timing = stats::Timing::new();
 	}
 
 	/// No producer remains: stop protecting the live edge, so the pool's idle expiry
@@ -3990,13 +4000,18 @@ impl TrackState {
 	}
 
 	/// A new group of this track, charged to its cache and metered as ingress: a metadata
-	/// copy's holds each frame's header alone.
-	fn new_group(&self, info: group::Info, track: Info) -> group::Producer {
+	/// copy's holds each frame's header alone. A `live` group, one the publisher sends
+	/// rather than one answering a fill, samples the track's timeline too.
+	fn new_group(&self, info: group::Info, track: Info, live: bool) -> group::Producer {
 		let group = match self.meta {
 			true => group::Producer::new_meta(info, track, self.cache.clone()),
 			false => group::Producer::new(info, track, self.cache.clone()),
 		};
-		group.with_meter(self.ingress.meter())
+		let group = group.with_meter(self.ingress.meter());
+		match live {
+			true => group.with_timing(self.timing.clone()),
+			false => group,
+		}
 	}
 
 	/// Record a written key. It raises the largest too, so a later group below it never
@@ -5272,7 +5287,7 @@ impl TrackState {
 			self.displace(key);
 		}
 
-		let mut group = self.new_group(group::Info { start: key }, info);
+		let mut group = self.new_group(group::Info { start: key }, info, false);
 		if let Some(content) = content {
 			group.handle().share_content(content);
 		}
@@ -5348,7 +5363,7 @@ impl TrackState {
 			self.install(info.unwrap_or_else(|| Info::default().with_max_age(None)));
 		}
 		let info = self.info.clone().unwrap();
-		let mut group = self.new_group(group::Info { start: key }, info.clone());
+		let mut group = self.new_group(group::Info { start: key }, info.clone(), false);
 		// A compressed flight inflates from frame 0 with a decoder of its own, so it keeps
 		// its own content rather than the cached copy's, whose inflated copy is further on.
 		if !info.compressed() {
@@ -5918,7 +5933,7 @@ impl Producer {
 	pub(super) fn with_stats(self, scope: stats::Scope) -> Self {
 		self.alive.publish(Some(&scope));
 		if let Ok(mut state) = self.state.write() {
-			state.ingress = scope;
+			state.attach_ingress(scope);
 		}
 		self
 	}
@@ -6143,7 +6158,7 @@ impl Producer {
 		let track = state.info.clone().unwrap();
 		// Whatever holds the key lets it go; readers draining it keep their own handle.
 		state.displace(info.start);
-		let mut group = state.new_group(info, track);
+		let mut group = state.new_group(info, track, true);
 		if start != 0 {
 			group.bound(group::Bounds { start, end: None })?;
 		}
@@ -6234,7 +6249,7 @@ impl Producer {
 
 		let track = state.info.clone().unwrap();
 
-		let group = state.new_group(group::Info { start }, track);
+		let group = state.new_group(group::Info { start }, track, true);
 		state.cap(&group.handle())?;
 		state.commit_group(&group.handle());
 		state.appended(start);
@@ -16654,7 +16669,7 @@ impl Request {
 	/// fills answered before accept. Set by a tagged [`broadcast::Producer::reserve_track`].
 	pub(super) fn with_stats(mut self, scope: stats::Scope) -> Self {
 		if let Ok(mut state) = self.state.write() {
-			state.ingress = scope.clone();
+			state.attach_ingress(scope.clone());
 		}
 		self.stats = scope;
 		self

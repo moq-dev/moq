@@ -1163,7 +1163,7 @@ impl BucketTrack {
 				entry.path.clone(),
 				PathUsage {
 					publisher: publisher.then_some(entry.publisher),
-					subscriber: subscriber.then_some(entry.subscriber),
+					subscriber: subscriber.then_some(path_row(entry.subscriber)),
 				},
 			));
 		}
@@ -1238,6 +1238,15 @@ impl BucketTrack {
 
 /// Each prefix of `path` from the root down to `path` itself, paired with the
 /// next segment below it (`None` at `path`). An escaped `/` stays in its segment.
+/// `traffic` as a bucket track's per-path row carries it: without the ingress timeliness
+/// counters, which the totals and prefix tracks report, so a row per path stays small.
+fn path_row(mut traffic: Traffic) -> Traffic {
+	traffic.drift = Default::default();
+	traffic.timestamp_regressions = 0;
+	traffic.stalls = 0;
+	traffic
+}
+
 fn ancestors(path: &str) -> impl Iterator<Item = (&str, Option<&str>)> {
 	let mut parts = moq_net::path::parts(path);
 	let mut end = Some(0);
@@ -3813,6 +3822,42 @@ mod tests {
 			frame = pumping(&mut drain, acme.next()).await.unwrap().unwrap();
 		}
 		assert_eq!(frame.tiers[""].labels.keys().collect::<Vec<_>>(), ["acme", "acme/more"]);
+	}
+
+	/// The ingress timeliness counters reach the totals, the prefix tracks, and a bucket's
+	/// totals, while the bucket's per-path rows leave them out.
+	#[tokio::test(start_paused = true)]
+	async fn timeliness_reaches_totals_and_prefixes_but_not_path_rows() {
+		let (producer, origin) = bucketed_producer(DEFAULT_LINGER);
+		let registry = producer.registry();
+		let (_, stats) = announced(&origin).await;
+
+		let ingress = produce_origin().with_stats(
+			registry
+				.tier(Tier::default())
+				.session(moq_net::stats::SessionInfo::new(Path::from_static("feed"))),
+		);
+		let route = ingress
+			.route("acme/live", moq_net::origin::RouteOptions::default())
+			.expect("route");
+		let video = route.broadcast().create_track("video", timed()).expect("create_track");
+		let group = video
+			.append_group(moq_net::frame::Frame::new(Timestamp::ZERO, vec![0u8; 10]))
+			.expect("group");
+		group.finish().expect("close");
+		drive_tick().await;
+
+		assert_eq!(default_totals(&stats).await.subscriber.drift.total(), 10);
+		let mut track = hold_prefix(&stats, "acme").await;
+		let frame = last_prefix(&mut track).expect("answered at once");
+		assert_eq!(frame[""].subscriber.drift.total(), 10);
+		assert_eq!(frame[""].children["live"].subscriber.drift.total(), 10);
+		let bucket = read_bucket(&stats, "acme").await;
+		let tier = &bucket.tiers[""];
+		assert_eq!(tier.subscriber.drift.total(), 10);
+		let row = &tier.paths["acme/live"];
+		assert_eq!(row.subscriber.bytes, 10);
+		assert!(row.subscriber.drift.is_empty());
 	}
 
 	/// A bucket's track carries only its own paths and labels, and there are no

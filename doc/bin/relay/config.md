@@ -417,6 +417,10 @@ node's totals count everything since its run began, so billing reads those;
 a bucket's per-path traffic and per-label sessions and HTTP requests are for
 dashboards. Session counters report how close sessions come to the
 per-session limits, past which one is closed with `TOO_MANY_REQUESTS`.
+The ingress side of the totals and prefix tracks also reports each publisher's
+[timeliness](/concept/stats#traffic): how late its live media arrives against
+the track's own clock, its stalls, and timestamps that go backwards, measured by
+the relay with no help from the publisher.
 With `roots`, a session also reads its own root's stats at `<prefix>/node/<node>`
 under that root with a grant on the root alone, and sees nothing of other roots;
 leave it off when a root's members should not see its traffic.

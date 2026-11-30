@@ -70,6 +70,13 @@
 //!   Every plain reader of a group shares one inflated copy, so each byte counts
 //!   once, on the side of the reader whose read inflated it. Kept separate from
 //!   `bytes`, which counts payload as stored or sent.
+//! * `drift` / `timestamp_regressions` / `stalls` (ingress only): how a live timed
+//!   track's publisher keeps time, sampled as the node receives its frames, so it
+//!   needs nothing from the publisher. `drift` is a byte-weighted [`Histogram`] of how
+//!   late each complete frame arrived against the track's best pace over the last
+//!   [`DRIFT_WINDOW`]; `timestamp_regressions` counts frames below the newest
+//!   timestamp of the group before theirs; `stalls` counts gaps longer than [`STALL`]
+//!   between complete frames. Groups a fill answers and untimed tracks are left out.
 //! * `requests` ([`Presence`]): cumulative request/response admissions under the
 //!   label and tier at admission. [`Handle::request`] meters their traffic
 //!   without starting or ending a connected session.
@@ -174,14 +181,18 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Prefix, Prefixes, time::Instant, util::SendCell};
+use crate::{Path, Prefix, Prefixes, Timestamp, time::Instant, util::SendCell};
 
 mod outcomes;
 mod routes;
+mod timeliness;
 pub use outcomes::{Failure, Failures, RefusalKind, Refusals};
 use outcomes::{FailureCounters, RefusalCounters};
 use routes::RouteCounters;
 pub use routes::{RouteClose, RouteCloses, RouteRefusal, RouteRefusals, Routes, Withdrawal, Withdrawals};
+use timeliness::HistogramCounters;
+pub(crate) use timeliness::Timing;
+pub use timeliness::{DRIFT_WINDOW, Histogram, STALL};
 
 /// Cumulative atomic counters for a single `(tier, role)` on a broadcast.
 ///
@@ -223,6 +234,10 @@ pub(crate) struct Counters {
 	// Content the drift budget gave up on before delivery. Disjoint from the
 	// top-level payload counters, which count only what was handed over.
 	stale: ContentCounters,
+	// Ingress only: live frames' bytes by how late they arrived against their track's clock.
+	drift: HistogramCounters,
+	timestamp_regressions: AtomicU64,
+	stalls: AtomicU64,
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -272,6 +287,9 @@ impl Counters {
 		let datagrams = self.datagrams.load(Ordering::Relaxed);
 		let inflated = self.inflated.load(Ordering::Relaxed);
 		let stale = self.stale.snapshot();
+		let drift = self.drift.snapshot();
+		let timestamp_regressions = self.timestamp_regressions.load(Ordering::Relaxed);
+		let stalls = self.stalls.load(Ordering::Relaxed);
 		Traffic {
 			announces_started,
 			announces_ended,
@@ -287,6 +305,9 @@ impl Counters {
 			datagrams,
 			inflated,
 			stale,
+			drift,
+			timestamp_regressions,
+			stalls,
 		}
 	}
 }
@@ -551,6 +572,21 @@ pub struct Traffic {
 	/// counters: skipped content is never handed over. A steady rate here means
 	/// subscribers are consistently behind the live edge.
 	pub stale: Content,
+	/// Ingress only: the bytes of each complete frame of a live timed track, by how late
+	/// it arrived against the track's best pace over the last [`DRIFT_WINDOW`] (its
+	/// arrival minus its timestamp, less the lowest such offset in the window). A
+	/// publisher keeping pace stays in the lowest bucket; one falling behind climbs.
+	#[serde(skip_serializing_if = "Histogram::is_empty")]
+	pub drift: Histogram,
+	/// Ingress only: frames of a live timed track whose timestamp falls below the newest
+	/// of the group before theirs, a timeline gone backwards. Reordering within a group,
+	/// as B-frames do, is not counted.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub timestamp_regressions: u64,
+	/// Ingress only: gaps longer than [`STALL`] between two complete frames of a live
+	/// timed track. A track that sends less often than that counts each gap.
+	#[serde(skip_serializing_if = "is_zero")]
+	pub stalls: u64,
 }
 
 impl Traffic {
@@ -570,6 +606,9 @@ impl Traffic {
 		self.datagrams = self.datagrams.saturating_add(other.datagrams);
 		self.inflated = self.inflated.saturating_add(other.inflated);
 		self.stale.add(other.stale);
+		self.drift.add(&other.drift);
+		self.timestamp_regressions = self.timestamp_regressions.saturating_add(other.timestamp_regressions);
+		self.stalls = self.stalls.saturating_add(other.stalls);
 	}
 
 	/// Distinct sessions currently subscribed (viewers on the egress side).
@@ -1980,6 +2019,48 @@ pub(crate) struct Meter {
 impl Meter {
 	fn counters(&self) -> Option<&Counters> {
 		self.counters.as_ref().map(|c| self.side.counters(c))
+	}
+
+	/// The ingress counters a live group's frames sample the track's timeline into.
+	fn timeliness(&self) -> Option<&Counters> {
+		self.counters().filter(|_| matches!(self.side, Side::Subscriber))
+	}
+
+	/// A frame of group `group` opened at `timestamp` on a live track's `timing`: count it
+	/// in `timestamp_regressions` if it falls below the newest timestamp of the group
+	/// before it. Called before the group checks the frame, so a frame it refuses for
+	/// going backwards still counts.
+	pub(crate) fn opened(&self, timing: &Timing, group: u64, timestamp: Timestamp) {
+		if timestamp.scale().is_none() {
+			return;
+		}
+		let (Some(counters), Some(mut timeliness)) = (self.timeliness(), timing.lock()) else {
+			return;
+		};
+		if timeliness.opened(group, timestamp.value()) {
+			counters.timestamp_regressions.fetch_add(1, Ordering::Relaxed);
+		}
+	}
+
+	/// A frame of `bytes` at `timestamp` completed at `now` on a live track's `timing`:
+	/// record its drift, and a stall if the track's previous frame completed more than
+	/// [`STALL`] before.
+	pub(crate) fn completed(&self, timing: &Timing, timestamp: Timestamp, bytes: u64, now: Instant) {
+		let Ok(media) = timestamp.as_micros() else {
+			return;
+		};
+		if timestamp.scale().is_none() {
+			return;
+		}
+		let (Some(counters), Some(mut timeliness)) = (self.timeliness(), timing.lock()) else {
+			return;
+		};
+		let (drift, stalled) = timeliness.completed(media, now);
+		drop(timeliness);
+		counters.drift.record(drift, bytes);
+		if stalled {
+			counters.stalls.fetch_add(1, Ordering::Relaxed);
+		}
 	}
 
 	/// The counters `frames` and `bytes` bump, none once the payload is [delegated](Self::delegate).
