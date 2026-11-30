@@ -601,11 +601,11 @@ test("fill: closing a fill drops what is still wanted, and closing the handler d
 
 	const b = wireOf(broadcast).fetchGroup("video", 3n);
 	await yieldNow();
-	// Finished, so the last handler closing skips nothing below the newest group: what it left
-	// queued is named dropped.
+	// The last handler closing skips what it left unproduced below the newest group, finished or
+	// not, so what it left queued fails as never produced.
 	track.finish();
 	requests.close();
-	await expect(b).rejects.toBeInstanceOf(NotFound);
+	await expect(b).rejects.toMatchObject({ code: StreamCode.NotFound, message: "group never produced" });
 	// The last handler left, so a miss fails at once again.
 	await expect(wireOf(broadcast).fetchGroup("video", 2n)).rejects.toBeInstanceOf(NotFound);
 

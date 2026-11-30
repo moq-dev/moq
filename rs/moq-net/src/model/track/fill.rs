@@ -486,13 +486,25 @@ impl FillState {
 		self.handlers > 0
 	}
 
-	/// The keys a fill a handler already took still answers.
+	/// The keys a fill a handler already took still answers: a time lookup covers no key, but
+	/// may answer any from its floor through its time.
 	pub(super) fn taken(&self) -> RangeSet<u64> {
-		self.covers
+		let mut taken: RangeSet<u64> = self
+			.covers
 			.iter()
 			.filter(|(_, id)| self.pending.get(id).is_some_and(|pending| !pending.queued))
 			.map(|(run, _)| run.clone())
-			.collect()
+			.collect();
+		for pending in self
+			.pending
+			.values()
+			.filter(|pending| !pending.queued && !pending.flight)
+		{
+			if let Some(floor) = pending.floor {
+				taken.insert(floor..pending.end);
+			}
+		}
+		taken
 	}
 
 	pub(super) fn has_queued(&self) -> bool {
@@ -1581,8 +1593,13 @@ impl Inner {
 				true => state.insert_flight(key, frames, info).map(Some),
 				false => state.insert_group_request(key, frames, info),
 			};
-			if !self.flight && fronted && matches!(res, Ok(Some(_))) {
-				state.hold_fill(self.id, front, None);
+			if !self.flight && matches!(res, Ok(Some(_))) {
+				// Produced whatever the cache keeps of it: a later skip of what a handle left
+				// unclaimed must not take it once it is evicted.
+				state.record_produced(key);
+				if fronted {
+					state.hold_fill(self.id, front, None);
+				}
 			}
 			if key < self.start.group {
 				answer = match &res {
@@ -1764,13 +1781,12 @@ impl Drop for Inner {
 			state.release_fill(self.id);
 		}
 		// The last handle may have left while this fill was out: what it left unproduced below
-		// the newest group is now skipped, as the handle's drop would have.
-		if !self.fills.read().has_handlers()
-			&& let Ok(mut state) = TrackState::modify(&self.state)
-		{
+		// the newest group is now skipped, as the handle's drop would have. Judged under the
+		// track lock, so a handle dropping meanwhile can't leave this fill's keys to neither.
+		if let Ok(mut state) = TrackState::modify(&self.state) {
 			let mut fills = self.fills.lock();
 			fills.end(self.id);
-			let skipped = state.skip_unclaimed(&fills);
+			let skipped = TrackState::skip_unclaimed(&mut state, &fills);
 			drop(fills);
 			if skipped {
 				state.charge_debt();

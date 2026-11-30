@@ -677,13 +677,11 @@ async fn fetches(
 		// dynamic handler the moment the fetch is made. Take what is queued now, so
 		// dropping the handler below does not cancel a fetch that beat retirement.
 		//
-		// Taken in one pass, before waiting on anything, and then the handler is
-		// dropped. A consumer holding the retired track can keep fetching, and the
-		// handler admits a cache miss for as long as it is alive, so a drain that
-		// waited with it still open would keep taking those in too and the rung
-		// would never finish. Dropping it closes admission and releases whatever
-		// arrived after the pass; the fills already popped are served here, so
-		// they are unaffected.
+		// Taken in one pass, before waiting on anything; later fills are refused until the
+		// live path ends, and then the handler drops. A consumer holding the retired
+		// track can keep fetching, and the handler admits a cache miss for as long as any
+		// clone is alive, so a drain that served them too would never finish. The fills
+		// already popped are served here, so they are unaffected.
 		loop {
 			tokio::select! {
 				biased;
@@ -696,7 +694,22 @@ async fn fetches(
 				() = std::future::ready(()) => break,
 			}
 		}
-		drop(dynamic);
+		// The live path's `claims` clone keeps admission open until it ends, so refuse what
+		// arrives meanwhile as dropping the last handler would, without holding up the drain: a
+		// fill nobody takes would leave its fetch waiting on the open live group.
+		let mut finishing = finishing.clone();
+		tokio::spawn(async move {
+			loop {
+				tokio::select! {
+					biased;
+					_ = finishing.wait_for(|finished| *finished) => break,
+					fill = dynamic.requested_fill() => match fill {
+						Ok(fill) => drop(fill),
+						Err(_) => break,
+					},
+				}
+			}
+		});
 
 		// Finish every group the handler accepted, or its producer stays open and
 		// the fetch stalls forever. `serve` ends the track only once this returns,

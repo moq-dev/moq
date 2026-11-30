@@ -367,9 +367,9 @@ async fn out_of_order_creates_stay_owed_until_the_handle_drops() {
 }
 
 /// A track that finished while its keys below a created group were still owed: the handle
-/// dropping unread ends every fill a reader asked for those keys, naming them not found.
+/// dropping skips them, as it would before the finish, since no writer is left to create them.
 #[kio::test]
-async fn a_handle_dropped_after_the_finish_names_its_keys_not_found() {
+async fn a_handle_dropped_after_the_finish_skips_its_keys() {
 	check(Case {
 		name: "released after finish",
 		pool: unbounded,
@@ -377,14 +377,7 @@ async fn a_handle_dropped_after_the_finish_names_its_keys_not_found() {
 		before: &[Step::Create(2), Step::Create(5)],
 		after: &[Step::Create(4), Step::Finish, Step::Release],
 		early: &[],
-		ordered: &[
-			"gap 0..2 not found",
-			"group 2",
-			"gap 3..4 not found",
-			"group 4",
-			"group 5",
-			"end",
-		],
+		ordered: &["group 2", "group 4", "group 5", "end"],
 	})
 	.await;
 }

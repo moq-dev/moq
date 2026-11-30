@@ -8,7 +8,7 @@ use crate::StreamError;
 /// earlier versions carry other drop codes on `SUBSCRIBE_DROP`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Hole {
-	/// Never produced, as the publisher declared (see `track::Producer::skip_groups`): final,
+	/// Never produced, as the publisher declared (see `track::Producer::skip_to`): final,
 	/// and it ends no reader. Never inferred from a gap, since groups may be created out of order.
 	Skip,
 	/// Produced but not delivered, ending any reader of it with `error`.

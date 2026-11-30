@@ -97,9 +97,13 @@ impl Live {
 				if entry.sequence < from {
 					continue;
 				}
-				if next.is_none() {
+				match next {
 					// Readers ask fills for everything older.
-					self.producer.start_at(entry.sequence)?;
+					None => self.producer.start_at(entry.sequence)?,
+					// The archive holds nothing between consecutive entries, so the replay never
+					// produces it, as the end says of the tail.
+					Some(next) if next < entry.sequence => self.requests.skip_groups(next..entry.sequence),
+					Some(_) => {}
 				}
 				let first = match index {
 					0 => object.frame_start,

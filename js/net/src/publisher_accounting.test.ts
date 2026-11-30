@@ -325,14 +325,13 @@ const cases: Case[] = [
 		ordered: ["group 2", "group 4", "group 5", "end"],
 	},
 	// A track that finished while its keys below a created group were still owed: the handle closing
-	// unread ends every fill a reader asked for those keys, naming them not found.
+	// skips them, as it would before the finish, since no writer is left to create them.
 	{
 		name: "released after finish",
 		before: [{ create: 2 }, { create: 5 }],
 		after: [{ create: 4 }, "finish", "release"],
 		early: [],
-		ordered: ["gap 0..2 not found", "group 2", "gap 3..4 not found", "group 4", "group 5", "end"],
-		known: unreported([], ["group 2", "gap 3..4 not found", "group 4", "group 5", "end"]),
+		ordered: ["group 2", "group 4", "group 5", "end"],
 	},
 	// A fill handler dropping every key is what a reader learns of each missed key.
 	{

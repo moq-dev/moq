@@ -309,11 +309,16 @@ export class FillState {
 		for (const pending of owing) this.#resolve(pending, start, end);
 	}
 
-	// The keys a fill a handler already took still answers, but `ending`'s.
+	// The keys a fill a handler already took still answers, but `ending`'s. A time start covers no
+	// key, but may answer any from its floor through its time.
 	#taken(ending?: Pending): Run[] {
 		const taken: Run[] = [];
 		for (const live of this.#live) {
 			if (!live.pending.queued && live.pending !== ending) insertRun(taken, live.start, live.end);
+		}
+		for (const pending of this.#pending) {
+			if (pending.exclusive && !pending.queued && !pending.done && pending !== ending)
+				insertRun(taken, pending.floor, pending.end);
 		}
 		return taken;
 	}

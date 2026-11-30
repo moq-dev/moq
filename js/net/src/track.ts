@@ -3182,11 +3182,10 @@ export class Producer {
 	// Once no {@link Requests} handle is left to create them, skip the keys below the newest group
 	// this track's own publisher never produced, skipped, or gave up, from just past its previous
 	// append or skip (or 0), except `taken`, which a fill already handed out still answers: its
-	// close does this again. Nothing once the track's end is declared: the end already says no
-	// more groups come, and a reader still waiting on such a key gets its fill's answer. Mirrors
-	// the Rust `TrackState::skip_unclaimed`.
+	// close does this again. A declared end changes nothing: no writer is left to create below the
+	// newest group. Mirrors the Rust `TrackState::skip_unclaimed`.
 	#skipUnclaimed(taken: readonly Run[]): void {
-		if (this.#copy || this.#state.closed.peek() !== undefined || this.#state.end.peek() !== undefined) return;
+		if (this.#copy || this.#state.closed.peek() !== undefined) return;
 		const from = this.#appended ?? 0n;
 		const newest = this.#received - 1n;
 		if (from >= newest) return;

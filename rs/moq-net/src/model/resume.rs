@@ -3955,7 +3955,12 @@ impl Reader {
 		{
 			for (run, hole) in sub.take_queued_drops(below) {
 				if !Error::Stream(hole.error()).retryable() {
-					self.received.remove(run.clone());
+					// As in `collect_drops`: a stale run the copy holds may be superseded later.
+					let received = hole.stale_budget().is_some() && !sub.stale_held(run.clone()).is_empty();
+					match received {
+						true => self.received.insert(run.clone()),
+						false => self.received.remove(run.clone()),
+					}
 					self.drops.insert(run, hole);
 				}
 			}

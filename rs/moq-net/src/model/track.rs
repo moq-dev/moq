@@ -2289,7 +2289,7 @@ impl TrackState {
 	/// "never produced" is the most authoritative verdict on a key. A reader a drop
 	/// already ended stays ended, and a relay forwards the skip over the drop it reported.
 	/// A group that arrived is never overwritten, since it was produced after all. Returns
-	/// the cached keys left alone. See [`Producer::skip_groups`].
+	/// the cached keys left alone. See [`Producer::skip_to`].
 	fn skip_groups(&mut self, groups: ops::Range<u64>) -> RangeSet<u64> {
 		let mut cached = RangeSet::new();
 		if groups.is_empty() {
@@ -2333,14 +2333,15 @@ impl TrackState {
 
 	/// Once no [`Requests`] handle is left to create them, skip the keys below the newest group
 	/// this track's own publisher never produced, except those a fill already taken still
-	/// answers: its end does this again. Whether it skipped any.
-	fn skip_unclaimed(&mut self, fills: &fill::FillState) -> bool {
-		if fills.has_handlers() || !self.own_publisher() {
+	/// answers: its end does this again. Whether it skipped any. Read first, so a call with
+	/// nothing to skip never flags the state modified and wakes its readers.
+	fn skip_unclaimed(state: &mut kio::Mut<'_, Self>, fills: &fill::FillState) -> bool {
+		if fills.has_handlers() || !state.own_publisher() {
 			return false;
 		}
-		let skips = self.unproduced(fills.taken());
+		let skips = state.unproduced(fills.taken());
 		for run in skips.iter() {
-			self.skip_groups(run.clone());
+			state.skip_groups(run.clone());
 		}
 		!skips.is_empty()
 	}
@@ -2351,7 +2352,8 @@ impl TrackState {
 	fn unproduced(&self, covered: RangeSet<u64>) -> RangeSet<u64> {
 		let mut left = RangeSet::new();
 		let from = self.appended.unwrap_or(0);
-		let (Some(max), false) = (self.max_key, self.final_key().is_some()) else {
+		// A declared end changes nothing: no writer is left to create below the newest group.
+		let Some(max) = self.max_key else {
 			return left;
 		};
 		if from >= max {
@@ -3846,15 +3848,21 @@ impl TrackState {
 		Some(slot)
 	}
 
-	/// Record that the live feed delivered `key`, then fold the gaps that aged out.
-	fn record_arrival(&mut self, key: u64, now: crate::time::Instant) {
-		self.arrivals.arrive(key, now);
+	/// Record that this track's own publisher produced `key`, live or as a fill answered, so
+	/// skipping what a handle left unclaimed never takes it, cached or not.
+	pub(super) fn record_produced(&mut self, key: u64) {
 		if !self.anchors.received()
 			&& self.appended.is_none_or(|appended| key >= appended)
 			&& let Some(end) = key.checked_add(1)
 		{
 			self.produced.insert(key..end);
 		}
+	}
+
+	/// Record that the live feed delivered `key`, then fold the gaps that aged out.
+	fn record_arrival(&mut self, key: u64, now: crate::time::Instant) {
+		self.arrivals.arrive(key, now);
+		self.record_produced(key);
 		// A feed still delivering keeps the gap above its last arrival open.
 		self.refresh_tail(now);
 		self.fold_arrivals(now);
@@ -6328,7 +6336,8 @@ impl Producer {
 	///
 	/// Appending says the producer will not go back, so it skips every start below the new
 	/// group that it never produced, from just past its previous append (from 0 before the
-	/// first, even after [`Self::create_group`]), as [`Self::skip_groups`] would, replacing any drop there: consecutive appends name the span
+	/// first, even after [`Requests::create_group`]), as [`Self::skip_to`] would, replacing any
+	/// drop there: consecutive appends name the span
 	/// between their starts. Those starts are then final: creating one is refused. A start at
 	/// or before a group this track holds is [`Error::TimestampMismatch`], like a rewound frame.
 	///
@@ -7448,6 +7457,15 @@ pub struct Requests {
 }
 
 impl Requests {
+	/// The writer for an accepted request: before [`Request::accept`] mints its producer, a
+	/// fill may have installed provisional info, which is no publisher's to write under.
+	fn writer(&self) -> Result<Writer<'_>> {
+		match self.state.read().minted() {
+			true => Ok(Writer(&self.state)),
+			false => Err(Error::NotFound),
+		}
+	}
+
 	fn new(name: Arc<str>, state: kio::Producer<TrackState>, alive: Arc<Alive>) -> Self {
 		let fills = state.read().fills.clone();
 		let first = {
@@ -7517,19 +7535,19 @@ impl Requests {
 	/// [`Producer::append_group`]. Two writers that may race to one start use
 	/// [`Self::claim_group`] instead.
 	pub fn create_group(&self, frame: frame::Frame) -> Result<group::Producer> {
-		Writer(&self.state).create_group(frame)
+		self.writer()?.create_group(frame)
 	}
 
 	/// [`Self::create_group`], unless another live group already holds the start: then
 	/// `None`, and that group is left alone. The first writer of a start wins.
 	pub fn claim_group(&self, frame: frame::Frame) -> Result<Option<group::Producer>> {
-		Writer(&self.state).claim_group(frame)
+		self.writer()?.claim_group(frame)
 	}
 
 	/// [`Self::create_group`] with its first frame streamed: the group exists once this
 	/// returns, and [`frame::Producer::finish`] hands it back to write the rest.
 	pub fn create_frame(&self, frame: frame::Info) -> Result<frame::Producer> {
-		Writer(&self.state).create_frame(frame)
+		self.writer()?.create_frame(frame)
 	}
 
 	/// Whether a live group holds `start`, the key [`Self::claim_group`] would find taken: for
@@ -7586,7 +7604,7 @@ impl Drop for Requests {
 		};
 		let mut fills = self.fills.lock();
 		fills.remove_handler();
-		let skipped = state.skip_unclaimed(&fills);
+		let skipped = TrackState::skip_unclaimed(&mut state, &fills);
 		drop(fills);
 		if !skipped {
 			return;
@@ -15368,7 +15386,7 @@ impl Subscriber {
 
 	/// The lowest group at or above `from` this subscriber's ranges and
 	/// [`Self::with_range`] floor cover, past the starts the publisher declared skipped
-	/// (see [`Producer::skip_groups`]) and those given up for good, `None` when none does:
+	/// (see [`Producer::skip_to`]) and those given up for good, `None` when none does:
 	/// the groups between are never read, so a reader waiting on each group in key need not
 	/// wait for them. A wire before lite-07 forwards a skip as such a drop. `Some` from there
 	/// while a live join waits on the first group, which can't say yet.
@@ -15397,7 +15415,7 @@ impl Subscriber {
 	}
 
 	/// Whether the publisher declared every start in `groups` skipped, never to be produced
-	/// (see [`Producer::skip_groups`], which appending does between groups), so no group can
+	/// (see [`Producer::skip_to`], which appending does between groups), so no group can
 	/// arrive there: true for an empty range. This ignores the subscriber's ranges. A copy
 	/// knows only the skips its wire forwarded.
 	///
@@ -16018,7 +16036,7 @@ impl Subscriber {
 	}
 
 	/// How many keys just below `key` the publisher declared it never produced; see
-	/// [`Producer::skip_groups`].
+	/// [`Producer::skip_to`].
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
 	pub(crate) fn skipped_below(&self, key: u64) -> u64 {
 		match &self.inner {
@@ -16270,9 +16288,10 @@ impl Drop for Ticket {
 /// read first, until the same budget gives up on it. Without a budget (`None`, which a
 /// history or VOD read uses) it waits until the hole resolves. A group the track knows will never land costs nothing:
 /// one the publisher dropped, one that arrived and was since evicted or aborted, or one
-/// below where the feed starts. A locally produced track owes every key its producer has not
-/// created, skipped, or dropped until it finishes, as a relay's copy of it does: append, or
-/// [`Producer::skip_groups`], to say a key will never come.
+/// below where the feed starts. A locally produced track owes a key below its newest group
+/// only while a [`Requests`] handle may still create it, as a relay's copy of it does; once
+/// the last handle drops, those keys are skipped. Append, [`Producer::skip_to`], or
+/// [`Requests::skip_groups`] say a key will never come.
 ///
 /// An unlimited or long budget only avoids blocking where the feed signals its gaps:
 /// moq-lite, whose publisher sends `SUBSCRIBE_DROP` for every group it won't deliver, or an
@@ -16286,7 +16305,7 @@ impl Drop for Ticket {
 /// landed after the read passed its key (reported as `Old`). A gap carries the keys it
 /// spans and is returned once, after any group the read still owes below it and before
 /// the next group above it, or when the track ends. Keys the publisher declared skipped
-/// (see [`Producer::skip_groups`]) were never groups, so they are no gap;
+/// (see [`Producer::skip_to`]) were never groups, so they are no gap;
 /// [`Self::is_skipped`] answers for them.
 ///
 /// The budget is updatable mid-stream through [`Self::control`]. [`Duration::ZERO`] (the
@@ -16699,7 +16718,7 @@ impl Ordered {
 	}
 
 	/// Whether the publisher declared every start in `groups` skipped, never to be produced
-	/// (see [`Producer::skip_groups`], which appending does between groups), so no group can
+	/// (see [`Producer::skip_to`], which appending does between groups), so no group can
 	/// arrive there: true for an empty range. Unlike the gaps, this ignores the ranges. A copy
 	/// knows only the skips its wire forwarded.
 	///
