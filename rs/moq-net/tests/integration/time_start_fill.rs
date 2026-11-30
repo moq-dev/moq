@@ -88,11 +88,13 @@ async fn read(range: Range, by_time: bool) -> (BTreeSet<u64>, Vec<(u64, u64)>) {
 		.unwrap();
 	let mut track = broadcast.broadcast().create_track("data", info()).unwrap();
 	let seen = Seen::default();
-	let handler = kio::clock::sim::spawn(serve(track.requests(), by_time, seen.clone()));
+	// The handler creates the live groups too, above the history it still serves.
+	let requests = track.requests();
+	let handler = kio::clock::sim::spawn(serve(requests.clone(), by_time, seen.clone()));
 	broadcast.announce().unwrap();
 	track.start_at(4000).unwrap();
 	for key in [4000, 5000] {
-		let group = track
+		let group = requests
 			.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 			.unwrap();
 		group.finish().unwrap();

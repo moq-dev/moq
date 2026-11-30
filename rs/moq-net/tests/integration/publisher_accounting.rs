@@ -11,6 +11,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use moq_net::frame::Frame;
 use moq_net::track::{Item, Order, Subscription};
 use moq_net::{Timescale, Timestamp, Version, cache, origin, track};
 
@@ -41,8 +42,11 @@ fn at(key: u64) -> Timestamp {
 /// What a publisher does: before any reader looks, then once the readers parked.
 #[derive(Clone, Copy)]
 enum Step {
+	/// Create a group through the publisher's held `Requests` handle, below the head or not.
 	Create(u64),
 	Append(u64),
+	/// Drop the `Requests` handle `Create` holds, the last one in cases with no handler.
+	Release,
 	Finish,
 	/// Keep a `Requests` handle that names every fill's groups dropped.
 	Drop,
@@ -67,6 +71,7 @@ struct Case {
 struct Publisher {
 	producer: Option<track::Producer>,
 	finished: Option<track::Finished>,
+	writer: Option<track::Requests>,
 	requests: Vec<kio::clock::sim::JoinHandle<()>>,
 }
 
@@ -75,17 +80,19 @@ impl Publisher {
 		for step in steps {
 			match *step {
 				Step::Create(key) => {
-					let group = match (&self.producer, &self.finished) {
-						(Some(producer), _) => producer.create_group(moq_net::frame::Frame::new(at(key), vec![0u8; 64])),
-						(None, Some(finished)) => finished.create_group(moq_net::frame::Frame::new(at(key), vec![0u8; 64])),
+					let writer = self.writer.get_or_insert_with(|| match (&self.producer, &self.finished) {
+						(Some(producer), _) => producer.requests(),
+						(None, Some(finished)) => finished.requests(),
 						(None, None) => unreachable!(),
-					};
+					});
+					let group = writer.create_group(Frame::new(at(key), vec![0u8; 64]));
 					group.unwrap().finish().unwrap();
 				}
 				Step::Append(key) => {
 					let producer = self.producer.as_ref().unwrap();
-					producer.append_group(moq_net::frame::Frame::new(at(key), vec![0u8; 64])).unwrap().finish().unwrap();
+					producer.append_group(Frame::new(at(key), vec![0u8; 64])).unwrap().finish().unwrap();
 				}
+				Step::Release => drop(self.writer.take()),
 				Step::Finish => self.finished = Some(self.producer.take().unwrap().finish().unwrap()),
 				Step::Drop | Step::Refuse | Step::Ignore => {
 					let step = *step;
@@ -171,6 +178,7 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 	let mut source = Publisher {
 		producer: Some(producer),
 		finished: None,
+		writer: None,
 		requests: Vec::new(),
 	};
 	source.run(case.before);
@@ -293,17 +301,17 @@ fn unbounded() -> cache::Pool {
 	cache::Pool::unbounded()
 }
 
-/// A finished track whose only group was created far above 0: the keys below it were never
-/// produced.
+/// A finished track whose only group was created far above 0, once no `Requests` handle could
+/// create the keys below it: they are skipped, so no reader waits on or reports them.
 #[kio::test]
 async fn a_created_first_group() {
 	check(Case {
 		name: "created first",
 		pool: unbounded,
-		before: &[Step::Create(1000), Step::Finish],
+		before: &[Step::Create(1000), Step::Release, Step::Finish],
 		after: &[],
-		early: &["gap 0..1000 not found", "group 1000", "end"],
-		ordered: &["gap 0..1000 not found", "group 1000", "end"],
+		early: &["group 1000", "end"],
+		ordered: &["group 1000", "end"],
 	})
 	.await;
 }
@@ -323,15 +331,30 @@ async fn an_append_after_a_created_group_skips_from_zero() {
 	.await;
 }
 
-/// Groups created out of order on an open track leave their gaps pending until the producer
-/// fills or finishes them.
+/// Groups created out of order leave the keys between them owed while the `Requests` handle
+/// that may still create them lives; dropping it skips them.
 #[kio::test]
-async fn out_of_order_creates_stay_pending_until_finished() {
+async fn out_of_order_creates_stay_owed_until_the_handle_drops() {
 	check(Case {
 		name: "out of order",
 		pool: unbounded,
 		before: &[Step::Create(2), Step::Create(5)],
-		after: &[Step::Create(4), Step::Finish],
+		after: &[Step::Create(4), Step::Release, Step::Finish],
+		early: &[],
+		ordered: &["group 2", "group 4", "group 5", "end"],
+	})
+	.await;
+}
+
+/// A track that finished while its keys below a created group were still owed: the handle
+/// dropping unread ends every fill a reader asked for those keys, naming them not found.
+#[kio::test]
+async fn a_handle_dropped_after_the_finish_names_its_keys_not_found() {
+	check(Case {
+		name: "released after finish",
+		pool: unbounded,
+		before: &[Step::Create(2), Step::Create(5)],
+		after: &[Step::Create(4), Step::Finish, Step::Release],
 		early: &[],
 		ordered: &[
 			"gap 0..2 not found",
@@ -428,24 +451,31 @@ async fn evicted_groups_without_a_handler_are_not_found() {
 	.await;
 }
 
-/// Groups created in order on an open track, keyed by time, leave the keys between them owed:
-/// only an append or a skip says they never come.
+/// Groups created in order on an open track, keyed by time, leave the keys between them owed
+/// while the `Requests` handle lives; dropping it skips them.
 #[kio::test]
 async fn in_order_creates_on_an_open_track() {
 	check(Case {
 		name: "in order",
 		pool: unbounded,
 		before: &[Step::Create(0), Step::Create(1000), Step::Create(2000)],
-		after: &[Step::Finish],
+		after: &[Step::Release, Step::Finish],
 		early: &["group 0"],
-		ordered: &[
-			"group 0",
-			"gap 1..1000 not found",
-			"group 1000",
-			"gap 1001..2000 not found",
-			"group 2000",
-			"end",
-		],
+		ordered: &["group 0", "group 1000", "group 2000", "end"],
+	})
+	.await;
+}
+
+/// Groups appended on an open track, keyed by time, skip the keys between them at once.
+#[kio::test]
+async fn in_order_appends_on_an_open_track() {
+	check(Case {
+		name: "appended in order",
+		pool: unbounded,
+		before: &[Step::Append(0), Step::Append(1000), Step::Append(2000)],
+		after: &[Step::Finish],
+		early: &["group 0", "group 1000", "group 2000"],
+		ordered: &["group 0", "group 1000", "group 2000", "end"],
 	})
 	.await;
 }

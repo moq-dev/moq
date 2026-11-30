@@ -298,9 +298,10 @@ async fn an_idle_relay_copy_answers_a_fetch() {
 #[kio::test]
 async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 	let fanned = fanned("moq-lite-07-wip", "moq-lite-07-wip", 0, 1).await;
+	// Created through the handler, which still produces the groups below them.
+	let requests = fanned.track.requests();
 	for key in 4..10 {
-		let group = fanned
-			.track
+		let group = requests
 			.create_group(Frame::new(
 				moq_net::Timestamp::from_millis(key).unwrap(),
 				b"payload".as_ref(),
@@ -308,7 +309,6 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 			.unwrap();
 		group.finish().unwrap();
 	}
-	let requests = fanned.track.requests();
 	let fills = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 	let counted = fills.clone();
 	let filling = kio::clock::sim::spawn(async move {
@@ -341,7 +341,7 @@ async fn a_cold_relay_asks_upstream_once_for_an_older_group() {
 /// Write group `key` of `track` with one frame, as `fanned` does.
 fn write_group(track: &track::Producer, key: u64) {
 	let group = track
-		.create_group(Frame::new(
+		.append_group(Frame::new(
 			moq_net::Timestamp::from_millis(key).unwrap(),
 			b"payload".as_ref(),
 		))
@@ -354,6 +354,12 @@ fn write_group(track: &track::Producer, key: u64) {
 #[kio::test]
 async fn a_waiting_fetch_is_asked_once_the_feed_drops_its_group() {
 	let fanned = fanned("moq-lite-07-wip", "moq-lite-07-wip", 0, 2).await;
+	// Held, so group 1 may still be created below group 2.
+	let writer = fanned.track.requests();
+	let write_group = |_: &track::Producer, key: u64| {
+		let frame = Frame::new(moq_net::Timestamp::from_millis(key).unwrap(), b"payload".as_ref());
+		writer.create_group(frame).unwrap().finish().unwrap();
+	};
 	write_group(&fanned.track, 0);
 	write_group(&fanned.track, 2);
 	let mut reader = fanned.viewers[0]

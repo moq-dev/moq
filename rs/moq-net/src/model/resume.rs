@@ -10045,6 +10045,8 @@ mod test {
 		let routes = Producer::new();
 		let logical = logical(&routes);
 		let a = copy();
+		// Held, so the publisher may still create a key below its newest group.
+		let _requests = a.requests();
 		routes.serve(a.consume());
 		let mut sub = subscribe(&logical, SHORT).ordered();
 		let waiter = kio::Waiter::noop();
@@ -10117,6 +10119,8 @@ mod test {
 		let inner_routes = Producer::new();
 		let inner = logical(&inner_routes);
 		let b = copy();
+		// Held, so the publisher may still create a key below its newest group.
+		let _requests = b.requests();
 		inner_routes.serve(b.consume());
 		let routes = Producer::new();
 		let outer = logical(&routes);

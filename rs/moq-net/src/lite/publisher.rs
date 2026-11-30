@@ -11988,7 +11988,7 @@ mod serve_group_test {
 		let mut open = Vec::new();
 		let mut write_open = |track: &mut track::Producer, key: u64| {
 			let group = track
-				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			open.push(group);
 		};
@@ -12648,7 +12648,7 @@ mod serve_group_test {
 				*gate.write().ok().unwrap() = false;
 			}
 			let group = track
-				.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
+				.append_group(Frame::new(Timestamp::from_millis(key).unwrap(), b"x".as_slice()))
 				.unwrap();
 			open.push(group);
 			while run.poll_step(&mut writer, &waiter).is_ready() {}

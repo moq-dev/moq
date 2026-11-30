@@ -995,7 +995,7 @@ async fn redundant_pair_follows_the_next_identity(version: &str, loss: Loss) {
 		for replica in replicas.iter_mut() {
 			let group = replica
 				.track
-				.create_group(Frame::new(replica.track.key_time(key), tagged(replica.name, key, 0)))
+				.append_group(Frame::new(replica.track.key_time(key), tagged(replica.name, key, 0)))
 				.unwrap();
 			group.finish().unwrap();
 		}

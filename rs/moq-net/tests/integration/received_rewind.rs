@@ -34,8 +34,8 @@ fn produce_origin(hop: u64) -> moq_net::origin::Producer {
 }
 
 /// A group starting at `key` milliseconds.
-fn write_group(track: &moq_net::track::Producer, key: u64) {
-	let group = track.create_group(Frame::new(millis(key), &b"x"[..])).unwrap();
+fn write_group(writer: &moq_net::track::Requests, key: u64) {
+	let group = writer.create_group(Frame::new(millis(key), &b"x"[..])).unwrap();
 	group.finish().unwrap();
 }
 
@@ -110,9 +110,12 @@ async fn relay(upstream: &str, downstream: &str) -> (Option<moq_net::Timescale>,
 		.expect("no subscriber appeared")
 		.unwrap();
 	kio::clock::sleep(Duration::from_millis(10)).await;
-	write_group(&track, 1000);
+	// Held while a group may still be created below the newest one.
+	let writer = track.requests();
+	write_group(&writer, 1000);
 	kio::clock::sleep(Duration::from_millis(10)).await;
-	write_group(&track, 0);
+	write_group(&writer, 0);
+	drop(writer);
 	let track = track.finish().unwrap();
 
 	let got = kio::clock::timeout(TIMEOUT * 3, reader)

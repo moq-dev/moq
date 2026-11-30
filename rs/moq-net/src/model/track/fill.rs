@@ -486,6 +486,15 @@ impl FillState {
 		self.handlers > 0
 	}
 
+	/// The keys a fill a handler already took still answers.
+	pub(super) fn taken(&self) -> RangeSet<u64> {
+		self.covers
+			.iter()
+			.filter(|(_, id)| self.pending.get(id).is_some_and(|pending| !pending.queued))
+			.map(|(run, _)| run.clone())
+			.collect()
+	}
+
 	pub(super) fn has_queued(&self) -> bool {
 		!self.queue.is_empty()
 	}
@@ -1753,6 +1762,23 @@ impl Drop for Inner {
 			&& let Ok(mut state) = TrackState::modify(&self.state)
 		{
 			state.release_fill(self.id);
+		}
+		// The last handle may have left while this fill was out: what it left unproduced below
+		// the newest group is now skipped, as the handle's drop would have.
+		if !self.fills.read().has_handlers()
+			&& let Ok(mut state) = TrackState::modify(&self.state)
+		{
+			let mut fills = self.fills.lock();
+			fills.end(self.id);
+			let skipped = state.skip_unclaimed(&fills);
+			drop(fills);
+			if skipped {
+				state.charge_debt();
+				let deferred = state.deferred();
+				drop(state);
+				deferred.wake();
+			}
+			return;
 		}
 		self.fills.lock().end(self.id);
 	}

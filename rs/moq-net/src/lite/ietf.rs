@@ -1117,7 +1117,7 @@ mod hop_tests {
 			.broadcast()
 			.create_track("video", track::Info::timed().with_timescale(Timescale::MILLI))
 			.unwrap();
-		let mut first = track.create_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
+		let mut first = track.append_group(Frame::new(ts(5), b"key".to_vec())).unwrap();
 		first.write_frame(Frame::new(ts(6), b"delta".to_vec())).unwrap();
 		first.finish().unwrap();
 		let (downstream, sessions) = test_hop(&upstream, "room", [true, true]).await;
@@ -1154,7 +1154,7 @@ mod hop_tests {
 				..track::Info::timed()
 			};
 			let track = broadcast.broadcast().create_track("video", info).unwrap();
-			let head = track.create_group(Frame::new(ts(100), b"frame".to_vec())).unwrap();
+			let head = track.append_group(Frame::new(ts(100), b"frame".to_vec())).unwrap();
 			head.finish().unwrap();
 			let (downstream, sessions) = test_hop(&upstream, "room", offer).await;
 			let broadcast = downstream.consume().request("room", None).await.unwrap();
@@ -1196,7 +1196,7 @@ mod hop_tests {
 					.await
 					.unwrap()
 					.unwrap();
-			let group = track.create_group(Frame::new(ts(150), b"frame".to_vec())).unwrap();
+			let group = track.append_group(Frame::new(ts(150), b"frame".to_vec())).unwrap();
 			group.finish().unwrap();
 			let mut received = recv(&mut subscriber).await;
 			assert_eq!(received.start, 150);
@@ -1205,7 +1205,7 @@ mod hop_tests {
 			assert_eq!(&frame.payload.contiguous(0)[..], b"frame");
 			assert!(next(&mut received).await.is_none());
 			// Provenance exempts nothing from the rewind check.
-			let mut rewound = track.create_group(Frame::new(ts(200), b"frame".to_vec())).unwrap();
+			let mut rewound = track.append_group(Frame::new(ts(200), b"frame".to_vec())).unwrap();
 			assert!(matches!(
 				rewound.write_frame(Frame::new(ts(50), b"frame".to_vec())),
 				Err(crate::Error::TimestampMismatch)

@@ -87,7 +87,7 @@ impl LazyGroup {
 			None => {
 				let group = match self.append {
 					true => self.track.append_group(Frame::new(timestamp, data))?,
-					false => self.track.create_group(Frame::new(timestamp, data))?,
+					false => self.track.append_group(Frame::new(timestamp, data))?,
 				};
 				self.start = self.track.key_time(group.start);
 				self.group = Some(group);

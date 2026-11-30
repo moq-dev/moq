@@ -82,13 +82,17 @@ async fn read_as(version: Option<&str>, range: Range, how: Read) -> Result<Group
 		)
 		.unwrap();
 	broadcast.announce().unwrap();
+	// Held by a publisher that creates while it writes, so it may create a group below the
+	// newest one; dropped once it wrote every group, which skips the starts between.
+	let writer = track.requests();
 	for key in (0..5).map(|second| second * 1000) {
 		let group = match how.append {
 			true => track.append_group(Frame::new(millis(key), &b"x"[..])).unwrap(),
-			false => track.create_group(Frame::new(millis(key), &b"x"[..])).unwrap(),
+			false => writer.create_group(Frame::new(millis(key), &b"x"[..])).unwrap(),
 		};
 		group.finish().unwrap();
 	}
+	drop(writer);
 
 	let subscriber = produce_origin(2);
 	let _pair;
@@ -150,19 +154,11 @@ async fn read_as(version: Option<&str>, range: Range, how: Read) -> Result<Group
 			}
 		}
 	}
-	// A read that ended passed its range: a group the publisher creates there now is late.
+	// A read that ended passed its range, which the publisher's starts between say were
+	// skipped: creating one now is refused.
 	if read.ended && !how.append {
-		let late = track.create_group(Frame::new(millis(1500), &b"x"[..])).unwrap();
-		late.finish().unwrap();
-		let next = match (&mut ordered, &mut arrival) {
-			(Some(ordered), _) => kio::clock::timeout(TIMEOUT, ordered.next_group()).await,
-			(_, Some(arrival)) => kio::clock::timeout(TIMEOUT, arrival.recv_group()).await,
-			_ => unreachable!(),
-		};
-		// An error or a wait fails the test; a group handed out shows in the groups read.
-		if let Some(group) = next.expect("an ended read answers at once")? {
-			read.groups.push(group.start);
-		}
+		let late = track.requests().create_group(Frame::new(millis(1500), &b"x"[..]));
+		assert!(matches!(late, Err(Error::Skipped)), "a skipped start is created late");
 	}
 	let _track = track.finish().unwrap();
 	Ok(read)
@@ -280,7 +276,7 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 		.unwrap();
 	broadcast.announce().unwrap();
 	for key in 0..10 {
-		let group = track.create_group(Frame::new(millis(key), &b"x"[..])).unwrap();
+		let group = track.append_group(Frame::new(millis(key), &b"x"[..])).unwrap();
 		group.finish().unwrap();
 	}
 
@@ -327,8 +323,8 @@ async fn a_sparse_request_places_its_live_join_as_the_publisher_did() {
 
 /// A time end between two groups ends a read once the starts between are accounted for, which
 /// an appending publisher's skips say, locally and on a lite-07 copy's wire (SUBSCRIBE_SKIP and
-/// GROUP_END). A publisher creating groups out of order says nothing, so every read of a track
-/// created that way, local or relayed, waits for a group that may still come.
+/// GROUP_END). A publisher creating groups out of order skips them once it drops its last
+/// `Requests` handle, the only one that could still create them.
 #[kio::test]
 async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 	let between = range(Some(1500), Some(1999));
@@ -344,13 +340,13 @@ async fn a_time_end_between_groups_ends_an_ordered_read_at_the_next() {
 	};
 	let lite07 = Some("moq-lite-07-wip");
 	for (version, how, ended) in [
-		(None, ordered(false), false),
+		(None, ordered(false), true),
 		(None, ordered(true), true),
-		(None, arrival(false), false),
+		(None, arrival(false), true),
 		(None, arrival(true), true),
 		(lite07, ordered(true), true),
 		(lite07, arrival(true), true),
-		(lite07, ordered(false), false),
+		(lite07, ordered(false), true),
 	] {
 		let read = read_as(version, between, how).await.unwrap();
 		let label = (version, how.append, how.ordered);

@@ -66,7 +66,7 @@ impl Fixture {
 		for index in 0..groups {
 			let at = Timestamp::from_millis(index * spacing).unwrap();
 			let group = match spacing {
-				1 => track.create_group(Frame::new(at, b"x".as_slice())).unwrap(),
+				1 => track.append_group(Frame::new(at, b"x".as_slice())).unwrap(),
 				_ => track.append_group(Frame::new(at, b"x".as_slice())).unwrap(),
 			};
 			group.finish().unwrap();
@@ -150,7 +150,7 @@ async fn evicted_history_is_recovered_once_on_its_own_subscription() {
 		// The live subscription goes on.
 		let group = fixture
 			.track
-			.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"x".as_slice()))
+			.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(receive(&mut first, 1).await, [6].into());
@@ -227,11 +227,11 @@ async fn a_recovery_outlives_the_track_finishing() {
 async fn a_recovery_takes_a_skip_inside_it() {
 	kio::clock::timeout(TIMEOUT + cache::DEFAULT_EXPIRY * 3, async {
 		let fixture = Fixture::new(2).await;
-		fixture.track.skip_groups(2..3);
+		fixture.track.skip_to(3);
 		for start in 3..6 {
 			let group = fixture
 				.track
-				.create_group(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
+				.append_group(Frame::new(Timestamp::from_millis(start).unwrap(), b"x".as_slice()))
 				.unwrap();
 			group.finish().unwrap();
 		}
@@ -247,7 +247,7 @@ async fn a_recovery_takes_a_skip_inside_it() {
 		// The live subscription goes on.
 		let group = fixture
 			.track
-			.create_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"x".as_slice()))
+			.append_group(Frame::new(Timestamp::from_millis(6).unwrap(), b"x".as_slice()))
 			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(receive(&mut first, 1).await, [6].into());

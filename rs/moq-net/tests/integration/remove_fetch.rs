@@ -142,7 +142,7 @@ async fn standalone_fetch_uses_one_shot_subscribe_with_group_end() {
 		broadcast.announce().unwrap();
 
 		let mut g0 = track
-			.create_group(Frame::new(Timestamp::ZERO, b"f0".as_slice()))
+			.append_group(Frame::new(Timestamp::ZERO, b"f0".as_slice()))
 			.unwrap();
 		for i in 1u64..5 {
 			g0.write_frame(Frame::new(
@@ -212,8 +212,10 @@ async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
 			)
 			.unwrap();
 		broadcast.announce().unwrap();
+		// Held, so a start below the newest group stays owed until created or skipped.
+		let requests = track.requests();
 		let write = |key: u64| {
-			let group = track
+			let group = requests
 				.create_group(Frame::new(
 					Timestamp::from_millis(key).unwrap(),
 					format!("{key}").into_bytes(),
@@ -241,7 +243,7 @@ async fn an_origin_fetch_of_a_skipped_group_is_not_found() {
 		let skipping = kio::clock::sim::spawn(async move { gap.track("video").unwrap().fetch_group(3, None).await });
 		kio::clock::sleep(Duration::from_secs(1)).await;
 		assert!(!skipping.is_finished(), "group 3 may still be created");
-		track.skip_groups(3..4);
+		requests.skip_groups(3..4);
 		assert!(skipping.await.unwrap().is_err(), "group 3 was skipped");
 
 		let ahead = remote.clone();
@@ -337,7 +339,7 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 
 		for i in 0u64..3 {
 			let g = track
-				.create_group(Frame::new(
+				.append_group(Frame::new(
 					Timestamp::from_millis(i * 1000).unwrap(),
 					format!("g{i}").into_bytes(),
 				))
@@ -389,7 +391,7 @@ async fn relay_deduplicates_fetch_onto_active_subscribe_and_recovers_after_evict
 		// A concurrent fetch_group(3000) before g3 finishes deduplicates onto that active
 		// SUBSCRIBE (no extra upstream SUBSCRIBE, no FETCH).
 		let mut g3 = track
-			.create_group(Frame::new(Timestamp::from_millis(3000).unwrap(), b"g3-f0".as_slice()))
+			.append_group(Frame::new(Timestamp::from_millis(3000).unwrap(), b"g3-f0".as_slice()))
 			.unwrap();
 
 		let mut live3 = kio::clock::timeout(TIMEOUT, live.recv_group())
@@ -484,7 +486,7 @@ async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 		broadcast.announce().unwrap();
 
 		let g66 = track
-			.create_group(Frame::new(Timestamp::unscaled(66), b"66".as_slice()))
+			.append_group(Frame::new(Timestamp::unscaled(66), b"66".as_slice()))
 			.unwrap();
 		g66.finish().unwrap();
 
@@ -532,7 +534,7 @@ async fn relay_exact_position_fetch_past_live_edge_waits_for_the_group() {
 		assert!(!fetching.is_finished(), "nothing answers a group not produced yet");
 
 		let g67 = track
-			.create_group(Frame::new(Timestamp::unscaled(67), b"67".as_slice()))
+			.append_group(Frame::new(Timestamp::unscaled(67), b"67".as_slice()))
 			.unwrap();
 		g67.finish().unwrap();
 
