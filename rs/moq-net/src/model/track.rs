@@ -13,7 +13,6 @@
 //!
 //! The track is closed with [Error] when all writers or readers are dropped.
 
-use crate::frame::Frame;
 use crate::{Error, Result, StreamError, Timescale, Timestamp, coding};
 use crate::{broadcast, cache, frame, group, stats};
 use std::sync::Mutex;
@@ -7748,7 +7747,7 @@ impl EdgesBench {
 		let producer = Producer::new(broadcast.clone(), name, Info::timed());
 		let mut group = producer.append_next().expect("open");
 		group
-			.write_frame(Frame::new(Self::time(&group), frame.clone()))
+			.write_frame(frame::Frame::new(Self::time(&group), frame.clone()))
 			.expect("open");
 		(producer, group)
 	}
@@ -7774,7 +7773,7 @@ impl EdgesBench {
 		self.frames += 1;
 		let time = Self::time(&self.group);
 		self.group
-			.write_frame(Frame::new(time, self.frame.clone()))
+			.write_frame(frame::Frame::new(time, self.frame.clone()))
 			.expect("open");
 		let read = self.reader.poll_read_frame(&kio::Waiter::noop());
 		assert!(matches!(read, Poll::Ready(Ok(Some(_)))), "{read:?}");
@@ -16741,6 +16740,7 @@ fn skips(state: &TrackState, groups: &ops::Range<u64>, found: &mut RangeSet<u64>
 mod test {
 	use super::*;
 	use crate::frame;
+	use crate::frame::Frame;
 	use crate::test_tracing::count_drop_warnings;
 	use std::time::Duration;
 
