@@ -7227,9 +7227,12 @@ impl Subscriber {
 	}
 }
 
-/// Serves a fill a group at a time, newest first for a descending reader, until it is
-/// answered or nobody waits on it. Each group is one FETCH, since a moq-transport publisher
-/// may refuse a FETCH spanning groups with NOT_SUPPORTED, as ours does.
+/// Serves a fill a run at a time, newest run first for a descending reader, until it is
+/// answered or nobody waits on it. Each run is one FETCH, except that the source's live
+/// group always goes alone: a run including the group its source is still writing would
+/// hold the earlier groups until it finishes, or be cut short at the Largest Object by a
+/// publisher following draft-22 section 9.11. So does a group a reader asked for alone,
+/// which a publisher that refuses wider runs still serves.
 ///
 /// `heading` is the subscription's own fill, when it may be bringing a joined group's
 /// head. That group waits for it instead: a FETCH racing it can cache the group first,
@@ -7296,22 +7299,40 @@ impl kio::Task for ServeFill {
 				ServeStep::Next => {
 					let fill = &self.fill;
 					let state = &self.this.state;
-					// The groups beside a pending head go first, so it holds back only its own group.
-					let skip = match self.heading.as_ref().and_then(|heading| heading.pending(state)) {
-						Some(Head::Group(group)) => Some(group),
+					// The groups around a pending head go first, so it holds back only its own group.
+					let pending = match self.heading.as_ref().and_then(|heading| heading.pending(state)) {
+						Some(Head::Group(group)) => fill.next_run_except(group),
 						_ => None,
 					};
-					let pending = skip.and_then(|skip| fill.wanted_except(Some(skip)));
-					let Some(key) = pending.or_else(|| fill.wanted()) else {
+					let Some(run) = pending.or_else(|| fill.next_run()) else {
 						return Poll::Ready(());
 					};
-					let run = key..key + 1;
+					let mut run = match fill.live_group() {
+						Some(live) => first_piece(run, live, fill.order()),
+						None => run,
+					};
+					// A group a reader asked for alone goes alone too: a publisher may refuse a run
+					// spanning groups whole, as ours do, which would fail a request it serves.
+					if run.end - run.start > 1 {
+						let alone = fill.asked_alone(run.clone());
+						let first = match fill.order() {
+							track::Order::Ascending => alone.first(),
+							track::Order::Descending => alone.last(),
+						};
+						if let Some(&key) = first {
+							run = first_piece(run, key, fill.order());
+						}
+					}
 					if let Some(heading) = &self.heading
 						&& let Some(head) = heading.pending(state)
-						&& head.overlaps(&run)
 					{
-						self.step = ServeStep::Head { run, head };
-						continue;
+						if let Head::Group(group) = head {
+							run = first_piece(run, group, fill.order());
+						}
+						if head.overlaps(&run) {
+							self.step = ServeStep::Head { run, head };
+							continue;
+						}
 					}
 					// Every fetch answers its run, so the same one coming back is a bug; ending the
 					// fill names it dropped rather than fetching it forever.
@@ -7451,6 +7472,25 @@ impl FetchRun {
 		FetchRunStep::Done
 	}
 
+	/// The publisher refused the run as asked. That says nothing of a group a reader asked for
+	/// alone, which a publisher refusing a wider run may still serve: it stays owed, and goes
+	/// out alone next.
+	fn refused(&self, req: FetchRequest, err: Error) -> FetchRunStep {
+		let mut start = self.run.start;
+		if self.run.end - start > 1 {
+			for key in self.fill.asked_alone(self.run.clone()) {
+				if start < key {
+					self.fill.reject_groups(start..key, err.clone());
+				}
+				start = key + 1;
+			}
+		}
+		if start < self.run.end {
+			self.fill.reject_groups(start..self.run.end, err);
+		}
+		Self::close(req)
+	}
+
 	/// Refuse `groups`, then finish the request stream.
 	fn refuse(&self, req: FetchRequest, groups: std::ops::Range<u64>, err: Error) -> FetchRunStep {
 		self.fill.reject_groups(groups, err);
@@ -7480,7 +7520,7 @@ impl FetchRun {
 					Poll::Ready(SetupResponse::Cancelled(err)) => self.cancel(req, err),
 					Poll::Ready(SetupResponse::Response(Err(err))) => {
 						tracing::debug!(%err, groups = ?self.run, "group fetch refused");
-						self.refuse(req, self.run.clone(), err)
+						self.refused(req, err)
 					}
 					Poll::Pending => {
 						self.step = FetchRunStep::Answer(req);
@@ -8448,6 +8488,21 @@ impl Heading {
 			Fill::Ready { .. } | Fill::Done | Fill::Failed { .. } | Fill::Ended => None,
 		}
 	}
+}
+
+/// The first piece of `run` in `order` once `group` is split off into a run of its own.
+fn first_piece(run: std::ops::Range<u64>, group: u64, order: track::Order) -> std::ops::Range<u64> {
+	if !run.contains(&group) {
+		return run;
+	}
+	let mut pieces = [run.start..group, group..group + 1, group + 1..run.end]
+		.into_iter()
+		.filter(|piece| !piece.is_empty());
+	let piece = match order {
+		track::Order::Ascending => pieces.next(),
+		track::Order::Descending => pieces.next_back(),
+	};
+	piece.expect("the run holds the group")
 }
 
 /// A received object's timestamp: `Group ID + Object ID - tie` in the track's `ID_TIMESCALE`
@@ -17816,6 +17871,59 @@ mod stitch_tests {
 		}
 	}
 
+	/// A refused range answers the run as asked, not a group a fetch asked for alone that
+	/// joined it: that group stays owed for a FETCH of its own, which our publisher serves.
+	#[kio::test]
+	async fn a_refused_range_leaves_a_group_fetched_alone_owed() {
+		let version = Version::Draft22;
+		let mut refusal = Vec::new();
+		let mut writer = Encoder::new(&mut refusal, version.into());
+		writer.varint(ietf::RequestError::ID).unwrap();
+		ietf::RequestError {
+			error_code: request::NOT_SUPPORTED,
+			reason_phrase: "FETCH spans more than one group".into(),
+			retry_interval: 0,
+		}
+		.encode(&mut writer, version)
+		.unwrap();
+		let session = ScriptedSession::per_stream_eof(vec![vec![], refusal]);
+		let mut run = GroupFetchRun::with_session(version, session.clone()).await;
+		run.track.broadcast().pool.poll(kio::clock::now(), &kio::Waiter::noop());
+		run.track.received();
+		run.track.start_at(3).unwrap();
+		run.track.create_empty(3u64.into()).unwrap().finish().unwrap();
+		let requests = run.track.requests();
+		let mut reader = run
+			.track
+			.subscribe(track::Subscription::default().with_range(0..3).with_max(None));
+		let waiter = kio::Waiter::noop();
+		assert!(reader.poll_recv_group(&waiter).is_pending());
+		let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) else {
+			panic!("missing history was not requested");
+		};
+		let mut fetching = run.track.consume().fetch_group(1, None);
+		assert!(futures::FutureExt::now_or_never(&mut fetching).is_none(), "joins the range");
+		let alone = fill.asked_alone(0..3);
+		assert_eq!(alone, [1]);
+
+		let fill = std::sync::Arc::new(fill);
+		let timing = Later::Known(ObjectTiming {
+			timescale: None,
+			timestamp_ids: false,
+		});
+		let mut fetch = FetchRun::new(
+			run.subscriber.clone(),
+			Path::from_static("broadcast"),
+			"video".into(),
+			fill.clone(),
+			0..3,
+			timing,
+		);
+		kio::wait(|waiter| fetch.poll(waiter)).await;
+		assert_eq!(fill.wanted(), Some(1), "only the group fetched alone is still owed");
+		assert!(futures::FutureExt::now_or_never(&mut fetching).is_none(), "the refusal does not answer it");
+	}
+
 	/// A third-party publisher may answer a range even though ours refuses it. The subscriber
 	/// caches the supplied groups and reports the gaps between them as misses.
 	#[kio::test]
@@ -18762,8 +18870,8 @@ mod joining_fetch_tests {
 	}
 
 	/// A reader from the oldest group joins as one from time 0 does: a filterless SUBSCRIBE,
-	/// then once the copy is current a FETCH for each group below Largest, newest first, so a
-	/// publisher that answers them delivers the backlog it holds rather than only the live group.
+	/// then once the copy is current one range FETCH for the groups below Largest, so a
+	/// publisher that answers it delivers the backlog it holds rather than only the live group.
 	#[kio::test]
 	async fn an_oldest_reader_fetches_the_groups_below_largest() {
 		let version = Version::Draft22;
@@ -18815,10 +18923,10 @@ mod joining_fetch_tests {
 			assert_eq!(
 				filter,
 				Filter::Absolute {
-					start: ietf::Location { group: 8, object: 0 },
+					start: ietf::Location { group: 0, object: 0 },
 					end: Some(ietf::EndLocation { group: 8, object: None }),
 				},
-				"{start:?}: the newest group below Largest"
+				"{start:?}: every group below Largest"
 			);
 		}
 	}

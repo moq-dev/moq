@@ -54,6 +54,8 @@ struct Pending {
 	flight: bool,
 	// How many joins still read each key: one a reader narrowed away is no longer owed.
 	wants: RangeMap<u64, u32>,
+	// How many of those asked for that key alone, as a fetch does.
+	alone: BTreeMap<u64, u32>,
 	// What it answered that no join has picked up yet, which holds back the next group: see
 	// [`FillGroups::poll_wanted_changed`].
 	unseen: RangeSet<u64>,
@@ -70,6 +72,16 @@ struct Pending {
 }
 
 impl Pending {
+	/// Count out a join that asked for `key` alone and no longer reads it.
+	fn unalone(&mut self, key: u64) {
+		if let btree_map::Entry::Occupied(mut entry) = self.alone.entry(key) {
+			*entry.get_mut() -= 1;
+			if *entry.get() == 0 {
+				entry.remove();
+			}
+		}
+	}
+
 	/// Count one more join reading `groups`.
 	fn want(&mut self, groups: ops::Range<u64>) {
 		let mut counts: Vec<(ops::Range<u64>, u32)> = self
@@ -329,6 +341,8 @@ pub(super) struct Join {
 	asks: kio::Shared<Asks>,
 	// Whether this is its reader's front, counted in the fill's fronts.
 	front: bool,
+	// Whether its reader asked for its one key alone, counted in the fill's `alone`.
+	alone: bool,
 }
 
 impl Join {
@@ -359,8 +373,12 @@ impl Drop for Join {
 		if !fills.pending.get(&self.id).is_some_and(|pending| self.is_ours(pending)) {
 			return;
 		}
+		let pending = fills.pending.get_mut(&self.id).expect("checked above");
 		if self.front {
-			fills.pending.get_mut(&self.id).expect("checked above").fronts -= 1;
+			pending.fronts -= 1;
+		}
+		if self.alone && !self.held.is_empty() {
+			pending.unalone(self.groups.start);
 		}
 		for run in std::mem::take(&mut self.held).iter() {
 			fills.unwant(self.id, run.clone());
@@ -459,6 +477,9 @@ impl Join {
 		if !fills.pending.get(&self.id).is_some_and(|pending| self.is_ours(pending)) {
 			return;
 		}
+		if self.alone && self.held.is_empty() {
+			fills.pending.get_mut(&self.id).expect("checked above").unalone(self.groups.start);
+		}
 		for run in released {
 			fills.unwant(self.id, run);
 		}
@@ -505,6 +526,7 @@ impl FillState {
 		if span.is_empty() {
 			return (joins, unfillable);
 		}
+		let alone = span.end - span.start == 1;
 		let covered: Vec<(ops::Range<u64>, u64)> = self
 			.covers
 			.overlapping(&span)
@@ -548,6 +570,9 @@ impl FillState {
 			}
 			pending.want(groups.clone());
 			pending.asks.lock().add(&ask.asking);
+			if alone {
+				*pending.alone.entry(groups.start).or_default() += 1;
+			}
 			joins.push(Join {
 				fills: shared.clone(),
 				id,
@@ -558,6 +583,7 @@ impl FillState {
 				asking: ask.asking,
 				asks: pending.asks.clone(),
 				front: false,
+				alone,
 			});
 		}
 		// Queued in the reader's order, so a descending reader's newest fragment goes first.
@@ -591,6 +617,7 @@ impl FillState {
 				asking: ask.asking,
 				asks: asks.clone(),
 				front: false,
+				alone,
 			});
 			// A taken fill's first group split off above keeps that fill, routed here instead.
 			self.covers.insert(groups.clone(), id);
@@ -605,6 +632,7 @@ impl FillState {
 					queued: true,
 					flight: false,
 					wants: RangeMap::from_iter([(groups.clone(), 1)]),
+					alone: alone.then_some((groups.start, 1)).into_iter().collect(),
 					unseen: RangeSet::new(),
 					untaken: RangeSet::new(),
 					fronts: 0,
@@ -658,6 +686,7 @@ impl FillState {
 						queued: true,
 						flight: true,
 						wants: RangeMap::from_iter([(groups.clone(), 1)]),
+						alone: BTreeMap::new(),
 						unseen: RangeSet::new(),
 						untaken: RangeSet::new(),
 						fronts: 0,
@@ -679,6 +708,7 @@ impl FillState {
 			asking,
 			asks: pending.asks.clone(),
 			front: false,
+			alone: false,
 		})
 	}
 
@@ -714,6 +744,7 @@ impl FillState {
 			asking,
 			asks: asks.clone(),
 			front: true,
+			alone: false,
 		};
 		self.pending.insert(
 			id,
@@ -726,6 +757,7 @@ impl FillState {
 				queued: true,
 				flight: false,
 				wants: RangeMap::from_iter([(groups, 1)]),
+				alone: BTreeMap::new(),
 				unseen: RangeSet::new(),
 				untaken: RangeSet::new(),
 				fronts: 1,
@@ -1122,9 +1154,8 @@ impl FillGroups {
 		self.wanted_except(None)
 	}
 
-	/// [`Self::wanted`], passing over `skip`: a group another request is already bringing,
-	/// so the groups around it are served while it waits.
-	pub(crate) fn wanted_except(&self, skip: Option<u64>) -> Option<u64> {
+	/// [`Self::wanted`], passing over `skip`.
+	fn wanted_except(&self, skip: Option<u64>) -> Option<u64> {
 		if !self.inner.result.wanted() {
 			return None;
 		}
@@ -1292,6 +1323,30 @@ impl FillGroups {
 		Some(self.run_from(key, self.inner.owed_around(key)))
 	}
 
+	/// [`Self::next_run`], passing over `skip`: a group another request is already bringing,
+	/// so the groups around it are served while it waits. `None` once nothing else is owed.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn next_run_except(&self, skip: u64) -> Option<ops::Range<u64>> {
+		let key = self.wanted_except(Some(skip))?;
+		let owed = self.inner.owed_around(key);
+		let owed = match skip < key {
+			true => owed.start.max(skip + 1)..owed.end,
+			false => owed.start..owed.end.min(skip),
+		};
+		Some(self.run_from(key, owed))
+	}
+
+	/// The groups of `run` a reader asked for alone, as a fetch does, rather than as part of a
+	/// wider run, lowest first.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn asked_alone(&self, run: ops::Range<u64>) -> Vec<u64> {
+		let fills = self.inner.fills.read();
+		let Some(pending) = fills.pending.get(&self.inner.id) else {
+			return Vec::new();
+		};
+		pending.alone.range(run).map(|(key, _)| *key).collect()
+	}
+
 	/// The run from `key` over the `owed` groups beside it, in the fill's order, up to
 	/// the nearest one the cache holds.
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
@@ -1316,6 +1371,17 @@ impl FillGroups {
 					.map_or(owed.start, |(held, _)| held + 1);
 				start..key + 1
 			}
+		}
+	}
+
+	/// The newest group the track's live feed produced, while a feed still writes the track:
+	/// its source may still be writing that group, so a fetch including it would cut it short.
+	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
+	pub(crate) fn live_group(&self) -> Option<u64> {
+		let state = self.inner.state.read();
+		match state.feed.is_live() && !state.is_complete() {
+			true => state.latest_live(),
+			false => None,
 		}
 	}
 

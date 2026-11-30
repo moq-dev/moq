@@ -1193,15 +1193,8 @@ export class Subscriber {
 									new NotFound("joining FETCH did not provide the head"),
 								);
 						}
-						// One group per FETCH: a moq-transport publisher may refuse a FETCH
-						// spanning groups with NOT_SUPPORTED, as ours do.
 						for (let run = wantedRuns(fill)[0]; run; run = wantedRuns(fill)[0]) {
-							await this.#runRangeFetch(broadcast, producer, {
-								fill,
-								start: run.start,
-								end: run.start + 1n,
-								signal,
-							});
+							await this.#runRangeFetch(broadcast, producer, { fill, ...run, signal });
 						}
 					} catch (cause) {
 						fill.refuseGroups(fill.start, fill.end, error(cause));
@@ -1722,7 +1715,7 @@ export class Subscriber {
 			hooks.reportedGroup(producer, ok.largest.groupId);
 		}
 		// Absolute subscriptions keep their prefix even when the answer follows its first data. A
-		// live join's earlier start is left to the copy's fills, one FETCH per group. The
+		// live join's earlier start is left to the copy's fills, one range FETCH per run. The
 		// publisher placed that start at its edge, so the groups below stay fillable for whatever
 		// each reader's budget reaches, even one from the oldest group, which names none of them,
 		// and one that joins after this SUBSCRIBE, which no update re-asks.

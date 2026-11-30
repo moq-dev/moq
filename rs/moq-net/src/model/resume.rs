@@ -4408,9 +4408,10 @@ impl Recover {
 	/// answer per route change.
 	///
 	/// A copy that never held the frame read next lags only itself: one asked from that frame
-	/// holds it. Too old and evicted judge a subscription's delivery, not whether the group
-	/// exists, so neither is a verdict on a fetch: one answered from a group still arriving
-	/// over a subscription asks the route again for the rest when that delivery gives up on it.
+	/// holds it. Too old, evicted, and too far behind judge a subscription's delivery, not
+	/// whether the group exists, so none is a verdict on a fetch: one answered from a group
+	/// still arriving over a subscription asks the route again for the rest when that delivery
+	/// gives up on it, as when the publisher preempts the stream.
 	/// Nor is too old one on a reader wider than the copy's upstream may have judged it under,
 	/// once per group (see [`Self::excuses`]).
 	fn undelivered(&self, err: &Error) -> bool {
@@ -4418,7 +4419,8 @@ impl Recover {
 		err.retryable()
 			|| copy_failed(&self.copy)
 			|| matches!(err, Error::Lagged)
-			|| (self.reader.is_none() && matches!(code, StreamError::Old | StreamError::Evicted))
+			|| (self.reader.is_none()
+				&& matches!(code, StreamError::Old | StreamError::Evicted | StreamError::TooFarBehind))
 			|| (code == StreamError::Old && self.excuses(&self.copy))
 	}
 
@@ -16560,36 +16562,39 @@ mod test {
 	}
 
 	/// A fetch answered from a group still arriving over a subscription outlives that
-	/// delivery giving up on it as too old: the route is asked for the rest instead.
+	/// delivery giving up on it, as too old or by preempting it as too far behind: the route is
+	/// asked for the rest instead.
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_fetched_group_outlives_its_delivery_giving_up() {
-		let routes = Producer::new();
-		let a = copy();
-		let dynamic = a.requests();
-		routes.serve(a.consume());
+		for reset in [StreamError::Old, StreamError::TooFarBehind] {
+			let routes = Producer::new();
+			let a = copy();
+			let dynamic = a.requests();
+			routes.serve(a.consume());
 
-		let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
-		arriving.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
-		let mut fetched = logical(&routes)
-			.consume()
-			.fetch_group(0, None)
-			.now_or_never()
-			.unwrap()
-			.unwrap();
-		assert_eq!(read(&mut fetched), Some(b"a".to_vec()));
+			let mut arriving = a.create_empty(group::Info { start: 0 }).unwrap();
+			arriving.write_frame(Frame::new(ts(0), b"a".as_ref())).unwrap();
+			let mut fetched = logical(&routes)
+				.consume()
+				.fetch_group(0, None)
+				.now_or_never()
+				.unwrap()
+				.unwrap();
+			assert_eq!(read(&mut fetched), Some(b"a".to_vec()));
 
-		// The publisher resets the subscription's stream for the group as too old.
-		arriving.abort(Error::Stream(StreamError::Old)).unwrap();
-		assert!(fetched.read_frame().now_or_never().is_none());
+			// The publisher resets the subscription's stream for the group.
+			arriving.abort(Error::Stream(reset.clone())).unwrap();
+			assert!(fetched.read_frame().now_or_never().is_none(), "{reset:?}");
 
-		let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
-		assert_eq!((request.key(), request.frame_start()), (0, 1));
-		let mut rest = request.accept(None).unwrap().expect("a fresh group");
-		rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
-		rest.finish().unwrap();
-		assert_eq!(read(&mut fetched), Some(b"b".to_vec()));
-		assert_eq!(read(&mut fetched), None);
+			let request = dynamic.requested_fill_group().now_or_never().unwrap().unwrap();
+			assert_eq!((request.key(), request.frame_start()), (0, 1), "{reset:?}");
+			let mut rest = request.accept(None).unwrap().expect("a fresh group");
+			rest.write_frame(Frame::new(ts(1), b"b".as_ref())).unwrap();
+			rest.finish().unwrap();
+			assert_eq!(read(&mut fetched), Some(b"b".to_vec()), "{reset:?}");
+			assert_eq!(read(&mut fetched), None, "{reset:?}");
+		}
 	}
 
 	/// A copy's upstream resetting a group's stream as too old judged that copy's subscription,
@@ -16738,7 +16743,9 @@ mod test {
 	}
 
 	/// A failure judging the group repeats on every copy from its route, so it ends a read or
-	/// fetched group once without asking that route again.
+	/// fetched group once without asking that route again. Too far behind judges only the
+	/// subscription's delivery, so it is no verdict on a fetch (see
+	/// `a_fetched_group_outlives_its_delivery_giving_up`).
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_verdict_is_never_asked_of_its_own_route() {
@@ -16751,6 +16758,9 @@ mod test {
 		];
 		for err in verdicts {
 			for fetched in [false, true] {
+				if fetched && matches!(err, Error::Stream(StreamError::TooFarBehind)) {
+					continue;
+				}
 				let routes = Producer::new();
 				let logical = logical(&routes);
 				let a = copy();
