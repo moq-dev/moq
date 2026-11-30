@@ -4023,22 +4023,29 @@ test("a skip replaces a final drop but not a cached group on lite-07", async () 
 	}
 });
 
-test("an unanswered time range starts no earlier than a known intervening group", async () => {
+test("an unanswered time range keeps its known intervening group as the live edge advances", async () => {
 	const version = Version.DRAFT_07;
 	const { quic, opened } = fakeSession();
 	const subscriber = new Subscriber(quic, version, toHop(1n));
 	const starts = spyOn(hooks, "startTrack");
 	const broadcast = subscriber.consume(Path.from("room"));
-	const track = broadcast.track("video").subscribe({ ranges: [{ start: 3000n, end: 4000n }, { start: 100_000n }] });
+	const track = broadcast.track("video").subscribe({
+		ranges: [{ start: 3000n, end: 4000n }, { start: 5000n, end: 6000n }, { start: 100_000n }],
+	});
 	try {
 		await answerTrackInfo(await opened(0), version, 1000);
 		const stream = await opened(1);
 		const sent = new Reader(stream.outbound, undefined, version);
 		expect(await sent.u53()).toBe(StreamId.Subscribe);
 		const asked = await Subscribe.decode(sent, version);
-		expect(asked.ranges?.[1]?.start).toEqual({ time: 100_000n });
+		expect(asked.ranges?.[2]?.start).toEqual({ time: 100_000n });
 		await respond(stream, version, [
 			{ start: answer(version, 3000n, 0n, { position: { group: 3000n, frame: 0 }, ended: false }) },
+		]);
+		await drainReactions();
+		expect(starts.mock.calls.at(-1)?.[1].feed?.[0]?.start).toBe(3000n);
+		await respond(stream, version, [
+			{ start: answer(version, 5000n, 1n, { position: { group: 200_000n, frame: 0 }, ended: false }) },
 		]);
 		await drainReactions();
 		expect(starts.mock.calls.at(-1)?.[1].feed?.[0]?.start).toBe(3000n);

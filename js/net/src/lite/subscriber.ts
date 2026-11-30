@@ -259,6 +259,8 @@ interface SubscribeEntry {
 	// Where each live range's SUBSCRIBE_START says it starts on lite-07, by Range
 	// ID, undefined for one with nothing to deliver.
 	starts: Map<bigint, bigint | undefined>;
+	// The greatest intervening group known for each unanswered Time start, by Range ID.
+	timeFloors?: Map<bigint, bigint>;
 	// The tick the copy recorded each live join range's answer at, by Range ID (see
 	// `hooks.answerJoin`): one with none is still unanswered.
 	joinTicks: Map<bigint, number>;
@@ -268,7 +270,7 @@ interface SubscribeEntry {
 	joinBudgets: Map<bigint, number>;
 	// The first group the ranges last sent ask for, which a lite-07 declaration answers.
 	floor?: bigint;
-	// What `#declare` last declared, so an unchanged one is not declared again.
+	// What `#declareFeed` last declared, so an unchanged one is not declared again.
 	declared?: { start?: bigint | null; requested?: bigint; feed: readonly Run[] };
 	// The exclusive group end every live range the SUBSCRIBE and each SUBSCRIBE_UPDATE asked ended at,
 	// undefined once one followed the live edge or two ended apart: the cap a lite-07 stale drop is
@@ -3597,19 +3599,29 @@ export class Subscriber {
 		if (feeding.some((id) => !entry.starts.has(id) && lower(id))) pending = true;
 		const runs: Run[] = [];
 		const latest = entry.track.largest()?.group;
+		let timeFloors: Map<bigint, bigint> | undefined;
 		for (const id of feeding) {
 			const range = entry.live.get(id);
 			if (!range) continue;
 			const at = entry.starts.get(id);
 			if (at === undefined && entry.starts.has(id)) continue;
-			// A known start at or before a pending time anchor excludes earlier groups.
 			const time = range.start?.time;
-			const intervening = latest !== undefined && time !== undefined && latest <= time ? latest : undefined;
+			let intervening: bigint | undefined;
+			if (at === undefined && time !== undefined) {
+				// A known group at or before the anchor excludes earlier groups even after the live edge passes it.
+				intervening = entry.timeFloors?.get(id);
+				if (latest !== undefined && latest <= time) intervening = max(intervening ?? 0n, latest);
+				if (intervening !== undefined) {
+					timeFloors ??= new Map();
+					timeFloors.set(id, intervening);
+				}
+			}
 			const asked = range.start?.absolute ?? range.start?.joined?.absolute ?? intervening ?? 0n;
 			const from = at ?? asked;
 			const end = range.end === undefined ? UNBOUNDED : (through(range.end) ?? -1n) + 1n;
 			if (from < end) runs.push({ start: from, end });
 		}
+		entry.timeFloors = timeFloors;
 		runs.sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0));
 		const feed: Run[] = [];
 		for (const run of runs) insertRun(feed, run.start, run.end);
