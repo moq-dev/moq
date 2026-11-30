@@ -166,7 +166,7 @@ pub struct Connection {
 
 /// The connection compiled for its route
 enum Inner {
-	One(Box<Conn<One>>),
+	One(Conn<One>),
 }
 
 /// A connection's state and logic, compiled once per [`Route`]

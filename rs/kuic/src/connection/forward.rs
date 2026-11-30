@@ -16,7 +16,7 @@ macro_rules! route {
 impl Connection {
 	pub(crate) fn new(crypto: Box<dyn crypto::Session>, args: ConnectionArgs) -> Self {
 		Self {
-			inner: Inner::One(Box::new(Conn::new(crypto, args))),
+			inner: Inner::One(Conn::new(crypto, args)),
 		}
 	}
 
