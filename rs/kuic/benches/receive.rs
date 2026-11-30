@@ -138,9 +138,14 @@ fn bench_lease(c: &mut Criterion<ThreadCpu>) {
 
 fn receive(pair: &mut Pair, data: &Bytes, streams: usize) {
 	let target = pair.server.received.finished + streams as u64;
+	let conn = pair.client();
 	for _ in 0..streams {
-		let id = pair.open_uni(data);
-		pair.client().send_stream(id).finish().unwrap();
+		let id = conn.streams().open(Dir::Uni, Default::default()).expect("stream limit");
+		let mut stream = conn.send_stream(id);
+		assert_eq!(stream.write_now(&mut data.clone()), data.len());
+		stream.finish().unwrap();
+		// Delivery is checked at the receiver. No sender needs to retain the end result.
+		stream.release();
 	}
 	pair.drive_until(|pair| pair.server.received.finished >= target);
 	pair.settle();

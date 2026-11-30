@@ -143,6 +143,7 @@ fn send(pair: &mut Pair, streams: usize, priorities: usize, writes: usize, size:
 			assert_eq!(stream.write_now(&mut data.clone()), size, "write was cut short");
 		}
 		stream.finish().unwrap();
+		stream.release();
 	}
 	pair.drive_until(|pair| pair.server.received.finished >= target);
 	pair.settle();
