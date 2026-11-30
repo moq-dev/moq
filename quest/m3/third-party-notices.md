@@ -3,7 +3,8 @@
 ## Goal
 
 Every binary artifact we publish (moq-ffi's Go, Swift, Python, Kotlin, Dart, C, and C++
-packages, the OBS plugin, and the `moq`/`moq-relay` CLI archives and images) carries one
+packages and native archives, libmoq, the moq-gst tarballs, Nix outputs, and deb/rpm packages,
+the OBS plugin, and the `moq`/`moq-relay` CLI archives and images) carries one
 generated notices file with the license text of every crate and vendored source it links, so
 redistribution meets MIT's and BSD's notice terms without a hand-kept list.
 
@@ -20,9 +21,8 @@ binary redistributions must carry too.
   features and target it builds, so a feature that adds a dependency adds its notice.
   Recommended: `cargo about` with a template, its config next to `deny.toml`; it reads each
   crate's license files, which the vendored crates' `license-file`/`LICENSE*` already provide.
-- Replace the hand-kept `LICENSE-OPUS` copies (`sh/go/package-ffi.sh`, `sh/swift/package-ffi.sh`,
-  `c/moq/build.sh`, `cpp/moq/build.sh`, `cpp/obs/build.sh`, `sh/kt/package.sh`,
-  `sh/dart/package.sh`, `pyproject.toml`) with the generated file.
+- Replace every hand-kept `LICENSE-OPUS` copy (`git grep -l LICENSE-OPUS`) with the generated
+  file.
 - Fail the package step when a linked crate has no license text the generator can find.
 
 Public API: none. Wire: none.

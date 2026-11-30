@@ -159,7 +159,10 @@ env ${xcode_sdk_env[@]+"${xcode_sdk_env[@]}"} xcodebuild -create-xcframework \
 # --- Zip and checksum the XCFramework ---
 XCF_ZIP="$OUTPUT_DIR/MoqFFI.xcframework.zip"
 rm -f "$XCF_ZIP"
-(cd "$STAGING" && zip -r -q "$XCF_ZIP" "$(basename "$XCF")")
+# The vendored Opus notice rides beside the framework, since the zip is a release
+# asset of its own; SwiftPM ignores files next to the .xcframework.
+cp "$WORKSPACE_DIR/rs/moq-opus/LICENSE" "$STAGING/LICENSE-OPUS"
+(cd "$STAGING" && zip -r -q "$XCF_ZIP" "$(basename "$XCF")" LICENSE-OPUS)
 
 # Move/copy to absolute path before computing checksum (swift requires
 # it to live in a package).
