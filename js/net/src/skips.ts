@@ -1,0 +1,109 @@
+/**
+ * The skips a front's route copies declared, kept for its logical track. Mirrors the Rust
+ * `model::skips`.
+ *
+ * Every route copy of a front shares one identity, so a skip ("never produced") any copy declared
+ * is a fact of the logical track itself: no route will deliver that group. A reader keeps each skip
+ * a copy declared here before it stops holding that copy, so neither a route switch nor a reader
+ * joining later turns one into a group nobody accounts for.
+ *
+ * JS caches have no byte budget (see `cache.ts`), so where the Rust record pays pool debt, this one
+ * forgets a run once it outlived the pool's idle window, as a track's drop set does. A run forgotten
+ * is unknown again, never absent, so a reader that reaches it asks upstream.
+ *
+ * Package-internal: not exported from the entrypoint.
+ *
+ * @module
+ */
+import { type Duration, type Instant, now } from "@moq/clock";
+import { Signal } from "@moq/signals";
+import { DEFAULT_EXPIRY } from "./cache.ts";
+import { insertRun, type Run, runGaps } from "./internal.ts";
+import { max, min } from "./util/key.ts";
+
+/** A run of keys declared skipped, when it was last learned, and the revision it changed at. */
+interface Kept extends Run {
+	learned: Instant;
+	revision: number;
+}
+
+/** The skips any route copy of one logical track declared. Shared by the route and every reader. */
+export class Skips {
+	// Sorted, disjoint, never adjacent.
+	#runs: Kept[] = [];
+	#revision = 0;
+	readonly #expiry: Duration;
+	/** Bumped as runs are added, waking readers parked on them. */
+	readonly changed = new Signal(0);
+
+	constructor(expiry: Duration = DEFAULT_EXPIRY) {
+		this.#expiry = expiry;
+	}
+
+	/** Keep `runs` as declared skipped. Only what is new is written, so harvesting a copy again wakes nobody. */
+	learn(runs: readonly Run[]): void {
+		const at = now();
+		this.#forget(at);
+		let learned = false;
+		for (const run of runs) {
+			if (runGaps(this.#runs, run.start, run.end).length === 0) continue;
+			learned = true;
+			const plain: Run[] = this.#runs.map(({ start, end }) => ({ start, end }));
+			insertRun(plain, run.start, run.end);
+			const revision = ++this.#revision;
+			// Runs it merged with take its age and revision, so a reader folds the whole run in again.
+			this.#runs = plain.map((merged) => {
+				const kept = this.#runs.find((old) => old.start === merged.start && old.end === merged.end);
+				return kept ?? { ...merged, learned: at, revision };
+			});
+		}
+		if (learned) this.changed.update((n) => n + 1);
+	}
+
+	// Forget the runs older than the idle window.
+	#forget(at: Instant): void {
+		this.#runs = this.#runs.filter((run) => !at.since(run.learned).gt(this.#expiry));
+	}
+
+	/** The exclusive end of the skipped run holding `key`, if one does. */
+	holeEnd(key: bigint): bigint | undefined {
+		return this.#runs.find((run) => run.start <= key && key < run.end)?.end;
+	}
+
+	/** The parts of `[start, end)` declared skipped. */
+	skippedIn(start: bigint, end: bigint): Run[] {
+		return clip(this.#runs, start, end);
+	}
+
+	/** How many keys just below `key` were declared skipped. */
+	skippedBelow(key: bigint): bigint {
+		const run = this.#runs.find((run) => run.end === key);
+		return run ? key - run.start : 0n;
+	}
+
+	/** The current revision, for {@link since}. */
+	get revision(): number {
+		return this.#revision;
+	}
+
+	/** The runs of `[start, end)` changed after revision `seen`: every one when `all`. */
+	since(seen: number, all: boolean, start: bigint, end: bigint): Run[] {
+		return clip(all ? this.#runs : this.#runs.filter((run) => run.revision > seen), start, end);
+	}
+
+	/** The first part of `run` still declared skipped: a run forgotten since is unknown again. */
+	held(run: Run): Run | undefined {
+		return clip(this.#runs, run.start, run.end)[0];
+	}
+}
+
+/** The parts of `runs` within `[start, end)`. */
+function clip(runs: readonly Run[], start: bigint, end: bigint): Run[] {
+	const found: Run[] = [];
+	for (const run of runs) {
+		if (run.end <= start) continue;
+		if (run.start >= end) break;
+		found.push({ start: max(run.start, start), end: min(run.end, end) });
+	}
+	return found;
+}

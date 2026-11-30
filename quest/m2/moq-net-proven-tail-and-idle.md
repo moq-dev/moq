@@ -4,7 +4,7 @@
 
 On `moq-lite-07` copies (Rust and `@moq/net`), arrival accounting never folds gaps under pool debt, `MAX_RUNS`, or drop eviction; `is_complete()` and `joins_answered()` stay open until every owed group and asked live-join/range answer has settled (including groups dropped when going idle or parked before `TRACK_INFO`); and non-`07` transports (`lite-05/06`, `moq-transport`) use one consistent timer derived from `max_delay` / `max_age` to stop waiting for old groups.
 
-Non-goals: dropping `lite-05/06` timestamps or `FETCH` (handled in [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md) after `lite-07` becomes default); logical-track skip retention across route switches (handled in [moq-net-logical-track-skips](/quest/m2/moq-net-logical-track-skips.md)); shared tail-pool eviction across subscriptions (tracked in [proven-tail-shared-budget](/quest/m3/proven-tail-shared-budget.md)).
+Non-goals: dropping `lite-05/06` timestamps or `FETCH` (handled in [lite06-refuse-anchors](/quest/m2/lite06-refuse-anchors.md) after `lite-07` becomes default); logical-track skip retention across route switches (done in `moq-net-logical-track-skips`); shared tail-pool eviction across subscriptions (tracked in [proven-tail-shared-budget](/quest/m3/proven-tail-shared-budget.md)).
 
 ## Plan
 
@@ -42,4 +42,3 @@ Public API: none. Wire: none.
 
 - [Proven subscription tails share one memory budget](/quest/m3/proven-tail-shared-budget.md) - shared pool eviction across proven tails
 - [Make unaccounted producer groups impossible and unify local and relay cache parity](/quest/m2/moq-net-publisher-accounting.md) - sibling `TrackState` root-cause fix
-- [Retain identity-scoped skips on the logical track across route switches](/quest/m2/moq-net-logical-track-skips.md) - sibling route-switch root-cause fix
