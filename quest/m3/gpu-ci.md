@@ -68,9 +68,10 @@ skipping inside the Nix shell.
   marked `#[ignore = "requires ..."]`. This runner then registers for
   moq-dev/kodecs too, approval still required for external contributors,
   and kodecs's merge queue un-ignores and runs nvenk's NVENC tests on it.
-  Its NVIDIA card does not cover kaapi's VA-API (an Intel or AMD render
-  node) or k4l's V4L2 (a `vivid` device) tests; they gate once a runner
-  provides those.
+  Its NVIDIA card does not cover kaapi's VA-API tests, which need an Intel
+  or AMD render node; they gate once a runner provides one. k4l's V4L2 tests
+  need no GPU: they run on kodecs's hosted nightly against the kernel's
+  `vivid` camera ([k4l](/quest/m2/kodecs/k4l.md)).
 
 Public API: none. Wire: none.
 

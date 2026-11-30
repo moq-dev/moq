@@ -48,18 +48,24 @@ it; the group now admits moq-dev/kodecs and its `queue-build.yml` at main
 
 Remaining:
 
-- Land https://github.com/kixel-ai/dotfiles/pull/451 and let the host deploy
-  it. Each `public` slot's mint (`nixos/scripts/ci-runner-token.sh`) resyncs
-  group 14's repositories and workflows from `poolWorkflows`, so until it
-  deploys, a mint drops kodecs and stalls its queue again. It also lists
-  `queue-pr.yml` in `PULL_REQUEST_WORKFLOWS`, clearing kodecs's one
+- Let the host deploy https://github.com/kixel-ai/dotfiles/pull/451
+  (merged 2026-11-30). Each `public` slot's mint
+  (`nixos/scripts/ci-runner-token.sh`) does not resync group 14: it checks
+  that the group's workflows and repositories equal the deployed
+  `poolWorkflows` exactly and refuses to register otherwise. Until the deploy,
+  a restarted `public` slot fails that check, since the group now admits
+  kodecs and its workflow, and registers no runner for moq or kodecs. A group
+  that only looks right (kodecs listed, as set by hand) proves nothing about
+  the deployed policy. dotfiles#451 also lists `queue-pr.yml` in
+  `PULL_REQUEST_WORKFLOWS`, clearing kodecs's one
   `repo-settings --org moq-dev check` drift.
 
 This quest stays open on that deploy rather than finishing with this PR: the
-queue only stays up once dotfiles' resync keeps kodecs in group 14, and the
-crate moves that require this quest would otherwise land into a queue the
-next mint stalls. If the check below passes before this PR lands, the
-round that lands it deletes this quest instead.
+queue only stays up once a `public` slot registers under the deployed policy
+with kodecs in it, and the crate moves that require this quest would
+otherwise land into a queue the next slot restart stalls. If the check below
+passes before this PR lands, the round that lands it deletes this quest
+instead.
 
 Decided 2026-11-30 (maintainer, /quest-run,
 https://github.com/moq-dev/moq/pull/10004#issuecomment-7270073808): ✅ kaapi,
@@ -67,7 +73,10 @@ nvenk, and k4l move into kodecs in m2 with their hardware tests (VA-API,
 NVENC, V4L2) marked `#[ignore = "requires ..."]`, since no moq-dev GPU runner
 exists yet; [GPU CI](/quest/m3/gpu-ci.md) registers its runner for kodecs
 later and un-ignores them (rejected: pull GPU CI into m2; hold the three
-hardware moves past the 0.22 cut).
+hardware moves past the 0.22 cut). k4l's V4L2 tests need only the kernel's `vivid`
+camera, not a GPU, so [k4l](/quest/m2/kodecs/k4l.md) carries their hosted
+Nightly run into kodecs; kaapi's VA-API tests need an Intel or AMD render
+node, which GPU CI's NVIDIA runner does not provide.
 
 crates.io first-publishes each new name by token; trusted publishing can only
 be configured once the crate exists, as
@@ -77,7 +86,7 @@ publish.
 
 ## Waiting
 
-- kixel-ai/dotfiles: https://github.com/kixel-ai/dotfiles/pull/451 lands and the nixos host deploys it, so a `public` slot's mint keeps moq-dev/kodecs in runner group 14; check `gh api orgs/moq-dev/actions/runner-groups/14/repositories` lists moq-dev/kodecs after the deploy
+- kixel-ai/dotfiles: the nixos host deploys https://github.com/kixel-ai/dotfiles/pull/451 (merged 2026-11-30), so a `public` slot's mint accepts runner group 14 with moq-dev/kodecs in it; check, after the deploy, that a `container@nixos-moq-dev-public-*` restart registered its runner with no `Runner group public ...` refusal in its journal (`gh api orgs/moq-dev/actions/runner-groups/14/runners` lists it online), and that a kodecs `merge_group` run created after that registration succeeded (`gh api repos/moq-dev/kodecs/actions/runs?event=merge_group`). Group 14 listing moq-dev/kodecs alone does not count: it was set by hand.
 
 ## Related
 

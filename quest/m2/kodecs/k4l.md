@@ -18,6 +18,16 @@ Agent decisions (2026-11-29, /quest-plan):
   moq-dev GPU runner exists yet; [GPU CI](/quest/m3/gpu-ci.md) registers its
   runner for kodecs later and un-ignores them (rejected: pull GPU CI into m2;
   hold the hardware moves past the 0.22 cut).
+- Its V4L2 tests (`tests::vivid` in `src/io/mmap/stream.rs`) already carry
+  `#[ignore = "needs the vivid kernel module"]` and need no GPU: moq's
+  Nightly `rs v4l2` job runs them on a hosted runner after loading the
+  kernel's virtual camera. Carry that coverage with the crate: add a kodecs
+  nightly workflow on a hosted runner (kodecs is public, and nothing waits on
+  a nightly) that loads `vivid` the way `.github/workflows/nightly.yml` does
+  and runs `--run-ignored only -E 'test(/::tests::vivid::/)'` through a
+  kodecs `just` recipe. Here, drop only the `moq-v4l` line from
+  `rs/justfile`'s `v4l2` recipe; its moq-video line and the Nightly
+  `rs v4l2` job stay.
 - The [vendor sync's v4l child](/quest/m3/vendor-sync/v4l.md) moves to
   kodecs's quest tree; delete it here, carrying its Plan over.
 

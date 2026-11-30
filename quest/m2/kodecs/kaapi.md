@@ -25,7 +25,8 @@ Agent decisions (2026-11-29, /quest-plan):
   in m2 with the crate-level VA-API hardware tests marked `#[ignore = "requires ..."]`, since no
   moq-dev GPU runner exists yet; [GPU CI](/quest/m3/gpu-ci.md) registers its
   runner for kodecs later and un-ignores them (rejected: pull GPU CI into m2;
-  hold the hardware moves past the 0.22 cut).
+  hold the hardware moves past the 0.22 cut). GPU CI's runner is NVIDIA only,
+  so these tests gate once a runner with an Intel or AMD render node exists.
 - [shrink-bindgen](/quest/m4/shrink-bindgen.md) and the
   [vendor sync's vaapi child](/quest/m3/vendor-sync/vaapi.md) move to
   kodecs's quest tree; delete them here, carrying their Plans over.
