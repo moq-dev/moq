@@ -571,7 +571,7 @@ function playhead(spans: { lo: number; hi: number; joined: boolean }[]): number 
 		let joined = 0;
 		let first = spans.length;
 		for (const [index, span] of spans.entries()) {
-			if (at < span.lo || span.hi < at) continue;
+			if (!(span.lo <= at && at <= span.hi)) continue;
 			count++;
 			if (span.joined) joined++;
 			first = Math.min(first, index);
