@@ -31,11 +31,37 @@ Scope and root causes to fix in Rust (`rs/moq-net/src/model/track.rs`, `rs/moq-n
    - Fix warmed vs cold relay parity: when a relay's `SubFillRun` receives `SUBSCRIBE_DROP(NotFound)` upstream, forward the verdict to the requesting reader and record it on `TrackState::drops` only at the scope the upstream answer proves (whole-group vs frame-slice, never recording a frame-slice refusal starting at frame 0 or frame `N` as a track-wide drop that could reject a different slice from cache), and ensure `Window::found` (a floor-zero empty lookup starts at `time + 1`) and `TrackRun::history_start` (answering a history range at its own start whenever it has drops to name, never empty) match across direct, cold-relay, and warmed-relay readers in Rust and JS.
    - Remove cache-eviction dependence in `Holdings::containing()` (`track.rs:1409`, which falls back to an older cached group when the containing group was evicted and toggles `Unknown` vs `Before` on `lookup.is_empty()`) and `TrackState::reached_end()` (`track.rs:1859`, which shrinks when `newest` is evicted from `lookup`). Only answer from cache when confident the cache proves what upstream would answer; otherwise ask/fill.
 
+Progress in [moq-dev/moq#9961](https://github.com/moq-dev/moq/pull/9961) (Rust):
+
+- Done:
+  - Item 2.
+  - Item 1's open-track pending rule and its dropped-fill `NotFound`.
+  - Item 3's `owed()`/`Cursor::passes` bypass removal and the `SubFillRun` whole-group drop.
+  - An ordered front reports what its copy gave up below a hand-out.
+  - A refused own-publisher key no longer parks an ordered reader.
+  - The Rust differential test `rs/moq-net/tests/integration/publisher_accounting.rs`.
+- Remains:
+  - The JS mirror past `appendGroup`.
+  - `Holdings::containing`/`reached_end` eviction dependence.
+  - `Window::found`/`TrackRun::history_start` parity.
+  - Frame-slice `NotFound` scoping cases.
+  - Interop.
+  - Whatever the Waiting decision below requires.
+
 Validation:
 - Differential tests in Rust and JS comparing direct, cold-relay, and warmed-relay readers (both arrival and ordered, with and without a `Requests` handler, with out-of-order `create_group`, `append_group`, eviction, frame-slice `NotFound` scoping, and ranges before the first group) asserting identical delivered groups and gaps (coalescing adjacent identical gaps).
 - `just check` and `just test interop --all`.
 
 Public API: none (behavior fix making `handlers == 0` immediately report `NotFound` instead of hanging, and aligning local/relay parity). Wire: none (`lite-07` already specifies that a publisher accounts for every start in an asked range; update `drafts/draft-lcurley-moq-lite.md` only if a range-start clarification is needed).
+
+## Waiting
+
+- Maintainer: the open-track rule makes every in-order `create_group(timestamp, …)` producer leave owed gaps between its groups. How should producers account for them?
+  - Context: on base, a cold relay copy already waits on those gaps and then reports them `NotFound`, while local and warmed readers pass them silently (the harness's `in_order_creates_on_an_open_track`).
+  - Head makes every reader wait like the cold copy. Local ordered readers in moq-hls, moq-mux, moq-archive, moq-audio, moq-ffi, and moq-transcode now stall, and their tests fail (64 of the 68 workspace failures; the other 4 come from another hunk).
+  - Migrate in-order producers to `append_group` in this quest (Recommended) - the rule stays as decided, and every reader agrees. In-order production call sites switch to append (moq-mux `container/writer.rs`, libmoq and moq-ffi publish, moq-hls export, moq-audio decode, moq-cli play), judged site by site, since replays and copies (moq-e2ee, the archive consumer, mux `copy.create_group`) may truly be out of order. Behavior-breaking for outside `create_group` users, with an Impact note.
+  - Land the parity fixes first and gate the open-track rule on a producer migration quest - unblocks lite-07 sooner, but leaves local readers passing gaps that cold relays wait on until the migration lands.
+  - Have in-order `create_group` imply a skip of the keys below it - no migration, but it gives up out-of-order `create_group`, which the Plan kept.
 
 ## Related
 
