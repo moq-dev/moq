@@ -606,7 +606,7 @@ async fn append(path: &Path, contents: &str) -> anyhow::Result<()> {
 mod tests {
 	use super::*;
 
-	type Video = moq_mux::container::Producer<moq_mux::catalog::hang::Container, hang::catalog::VideoConfig>;
+	type Video = moq_mux::container::Producer<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>;
 
 	/// A broadcast publishing VP8 renditions with aligned two-second GOPs.
 	struct Publisher {
@@ -614,7 +614,7 @@ mod tests {
 		broadcast: moq_net::origin::Route,
 		catalog: moq_mux::catalog::Producer,
 		video: Vec<Video>,
-		finished: Vec<moq_mux::container::Finished<moq_mux::catalog::hang::Container, hang::catalog::VideoConfig>>,
+		finished: Vec<moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>>,
 	}
 
 	impl Publisher {
@@ -636,7 +636,7 @@ mod tests {
 						.with_timescale(moq_net::Timescale::MILLI)
 						.with_max_age(hang::container::MAX_AGE);
 					let track = broadcast.broadcast().create_track(*name, info).unwrap();
-					let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+					let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 					reserved.video(track, container, config_of(320)).unwrap()
 				})
 				.collect();
@@ -652,7 +652,7 @@ mod tests {
 
 		fn broadcaster(&self) -> Broadcaster {
 			let source = moq_mux::Source::new(self.origin.consume(), self.broadcast.broadcast().consume());
-			let (broadcaster, driver) = Broadcaster::new(source, moq_hls::export::Config::default()).unwrap();
+			let (broadcaster, driver) = Broadcaster::new(source, moq_hls::export::Config::default());
 			tokio::spawn(driver.run());
 			broadcaster
 		}

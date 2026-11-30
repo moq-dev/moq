@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use carla_bridge::Bridge;
 use carla_bridge::protocol::{self, Event, Frame, Rendition, Request};
-use moq_video::decode::{Config, Decoder, Kind};
+use moq_video::decode::{Backend, Config, Decoder};
 use moq_video::{Output, Size};
 use standin::{Camera, Gpu};
 
@@ -139,7 +139,7 @@ impl Worker {
 		if frame.keyframe {
 			let catalog = moq_mux::codec::h264::config(&frame.payload).expect("an IDR carries its SPS");
 			let mut config = Config::new();
-			config.kind = Kind::Named("nvdec".into());
+			config.backend = Backend::Named("nvdec".into());
 			config.output = Output::Cpu;
 			let decoder = Decoder::new(&catalog, &config).expect("open a decoder");
 			self.decoders.insert(frame.rendition, (decoder, VecDeque::new()));

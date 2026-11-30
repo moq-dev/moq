@@ -225,7 +225,7 @@ func TestEncodeAudioWithOpusObject(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		codec := moq.OpusAudioCodec()
+		codec := moqaudio.OpusCodec()
 		name := "mic"
 		output := moqaudio.EncoderOutput{Codec: codec, FrameDuration: 20 * time.Millisecond}
 		catalog, err := moqmedia.NewCatalogProducer(broadcast)
@@ -234,7 +234,7 @@ func TestEncodeAudioWithOpusObject(t *testing.T) {
 		}
 		producer, err := moqaudio.NewProducer(catalog, moqaudio.ProducerOptions{
 			Input: moqaudio.EncoderInput{
-				Format:     moq.AudioSampleFormatF32,
+				Format:     moqaudio.SampleFormatF32,
 				SampleRate: 48000,
 				Channels:   1,
 			},
@@ -281,8 +281,8 @@ func TestAudioConsumerDelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	audio, err := moqaudio.NewProducer(catalogProducer, moqaudio.ProducerOptions{
-		Input:     moqaudio.EncoderInput{Format: moq.AudioSampleFormatF32, SampleRate: 48000, Channels: 1},
-		Output:    moqaudio.EncoderOutput{Codec: moq.OpusAudioCodec()},
+		Input:     moqaudio.EncoderInput{Format: moqaudio.SampleFormatF32, SampleRate: 48000, Channels: 1},
+		Output:    moqaudio.EncoderOutput{Codec: moqaudio.OpusCodec()},
 		Track:     &track,
 		Bandwidth: nil,
 	})
@@ -311,7 +311,7 @@ func TestAudioConsumerDelay(t *testing.T) {
 	fixedDelay := 80 * time.Millisecond
 	estimate := false
 	fixed, err := moqaudio.Subscribe(ctx, bc, track, rendition, moqaudio.DecoderOutput{
-		Format:   moq.AudioSampleFormatF32,
+		Format:   moqaudio.SampleFormatF32,
 		Delay:    moq.Delay{Min: &fixedDelay, MaxUnlimited: true},
 		Estimate: &estimate,
 	})
@@ -320,7 +320,7 @@ func TestAudioConsumerDelay(t *testing.T) {
 	}
 	defer fixed.Cancel()
 	estimated, err := moqaudio.Subscribe(ctx, bc, track, rendition, moqaudio.DecoderOutput{
-		Format: moq.AudioSampleFormatF32,
+		Format: moqaudio.SampleFormatF32,
 		Delay:  moq.Delay{MaxUnlimited: true},
 	})
 	if err != nil {
@@ -366,7 +366,7 @@ func TestEncodeAudioFrameDurations(t *testing.T) {
 		t.Fatal(err)
 	}
 	input := moqaudio.EncoderInput{
-		Format:     moq.AudioSampleFormatF32,
+		Format:     moqaudio.SampleFormatF32,
 		SampleRate: 48000,
 		Channels:   1,
 	}
@@ -378,7 +378,7 @@ func TestEncodeAudioFrameDurations(t *testing.T) {
 	fineName := "fine"
 	fine, err := moqaudio.NewProducer(catalog, moqaudio.ProducerOptions{
 		Input:     input,
-		Output:    moqaudio.EncoderOutput{Codec: moq.OpusAudioCodec(), FrameDuration: 2500 * time.Microsecond},
+		Output:    moqaudio.EncoderOutput{Codec: moqaudio.OpusCodec(), FrameDuration: 2500 * time.Microsecond},
 		Track:     &fineName,
 		Bandwidth: nil,
 	})
@@ -396,7 +396,7 @@ func TestEncodeAudioFrameDurations(t *testing.T) {
 	coarseName := "coarse"
 	_, err = moqaudio.NewProducer(catalog, moqaudio.ProducerOptions{
 		Input:     input,
-		Output:    moqaudio.EncoderOutput{Codec: moq.OpusAudioCodec(), FrameDuration: 2 * time.Millisecond},
+		Output:    moqaudio.EncoderOutput{Codec: moqaudio.OpusCodec(), FrameDuration: 2 * time.Millisecond},
 		Track:     &coarseName,
 		Bandwidth: nil,
 	})
@@ -447,9 +447,9 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	video, err := moqvideo.NewProducer(catalogProducer, moqvideo.ProducerOptions{
-		Input:     moqvideo.EncoderInput{Format: moq.RgbaVideoPixelFormat(), Width: 320, Height: 240, Framerate: moqvideo.FrameRate{Numerator: 30000, Denominator: 1001}},
-		Output:    moqvideo.EncoderOutput{Codec: moq.H264VideoCodec(), Kind: moq.SoftwareEncoder()},
+	video, err := moqvideo.NewProducer(ctx, catalogProducer, moqvideo.ProducerOptions{
+		Input:     moqvideo.EncoderInput{Format: moqvideo.RgbaPixelFormat(), Width: 320, Height: 240, Framerate: moqvideo.FrameRate{Numerator: 30000, Denominator: 1001}},
+		Output:    moqvideo.EncoderOutput{Codec: moqvideo.H264Codec(), Backend: moqvideo.SoftwareEncoder()},
 		Track:     &track,
 		Bandwidth: nil,
 	})
@@ -465,11 +465,11 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 	for i := range rgba {
 		rgba[i] = 0x80
 	}
-	if err := video.Cut(); err != nil {
+	if err := video.Cut(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 10 {
-		if err := video.Write(moqvideo.Frame{Timestamp: moq.TimestampFromScale(uint64(i)*1001, 30_000), Data: rgba}); err != nil {
+		if err := video.Write(ctx, moqvideo.Frame{Timestamp: moq.TimestampFromScale(uint64(i)*1001, 30_000), Data: rgba}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -500,7 +500,7 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 
 	// Keep the encoder fed so the decoder sees frames after it joined.
 	for i := 10; i < 40; i++ {
-		if err := video.Write(moqvideo.Frame{Timestamp: moq.TimestampFromScale(uint64(i)*1001, 30_000), Data: rgba}); err != nil {
+		if err := video.Write(ctx, moqvideo.Frame{Timestamp: moq.TimestampFromScale(uint64(i)*1001, 30_000), Data: rgba}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -522,11 +522,11 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 		if got := frame.Surface(); got != nil {
 			t.Fatalf("CPU decode surface = %#v, want nil", got)
 		}
-	} else if pb, ok := frame.Surface().(moq.VideoSurfacePixelBuffer); !ok || pb.Pointer == 0 {
-		t.Fatalf("surface = %#v, want a non-null VideoSurfacePixelBuffer", frame.Surface())
+	} else if pb, ok := frame.Surface().(moqvideo.SurfacePixelBuffer); !ok || pb.Pointer == 0 {
+		t.Fatalf("surface = %#v, want a non-null SurfacePixelBuffer", frame.Surface())
 	}
 
-	i420, err := frame.Pixels(moq.I420VideoPixelFormat())
+	i420, err := frame.Pixels(moqvideo.I420PixelFormat())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -534,7 +534,7 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 		t.Fatalf("I420 length = %d, want %d", len(i420), want)
 	}
 
-	packed, err := frame.Pixels(moq.RgbaVideoPixelFormat())
+	packed, err := frame.Pixels(moqvideo.RgbaPixelFormat())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +547,7 @@ func testDecodeVideoFrame(t *testing.T, surface bool) {
 		}
 	}
 
-	if err := video.Finish(); err != nil {
+	if err := video.Finish(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := broadcast.Close(); err != nil {
@@ -1813,8 +1813,8 @@ func TestNativeEncodersServeARenewal(t *testing.T) {
 
 	mic := "mic"
 	audioOptions := moqaudio.ProducerOptions{
-		Input:  moqaudio.EncoderInput{Format: moq.AudioSampleFormatF32, SampleRate: 48000, Channels: 1},
-		Output: moqaudio.EncoderOutput{Codec: moq.OpusAudioCodec(), FrameDuration: 20 * time.Millisecond},
+		Input:  moqaudio.EncoderInput{Format: moqaudio.SampleFormatF32, SampleRate: 48000, Channels: 1},
+		Output: moqaudio.EncoderOutput{Codec: moqaudio.OpusCodec(), FrameDuration: 20 * time.Millisecond},
 	}
 	named := audioOptions
 	named.Track = &mic
@@ -1835,23 +1835,23 @@ func TestNativeEncodersServeARenewal(t *testing.T) {
 
 	camera := "camera"
 	videoOptions := moqvideo.ProducerOptions{
-		Input:  moqvideo.EncoderInput{Format: moq.RgbaVideoPixelFormat(), Width: 320, Height: 240, Framerate: moqvideo.FrameRate{Numerator: 30, Denominator: 1}},
-		Output: moqvideo.EncoderOutput{Codec: moq.H264VideoCodec(), Kind: moq.SoftwareEncoder()},
+		Input:  moqvideo.EncoderInput{Format: moqvideo.RgbaPixelFormat(), Width: 320, Height: 240, Framerate: moqvideo.FrameRate{Numerator: 30, Denominator: 1}},
+		Output: moqvideo.EncoderOutput{Codec: moqvideo.H264Codec(), Backend: moqvideo.SoftwareEncoder()},
 	}
 	namedVideo := videoOptions
 	namedVideo.Track = &camera
-	video, err := moqvideo.NewProducer(catalog, namedVideo)
+	video, err := moqvideo.NewProducer(ctx, catalog, namedVideo)
 	if err != nil {
 		t.Fatal(err)
 	}
 	late, request = renewal(camera, video.Close)
-	if video, err = moqvideo.NewRequestedProducer(catalog, request, videoOptions); err != nil {
+	if video, err = moqvideo.NewRequestedProducer(ctx, catalog, request, videoOptions); err != nil {
 		t.Fatal(err)
 	}
-	if err := video.Write(moqvideo.Frame{Timestamp: moq.TimestampFromScale(0, 30), Data: make([]byte, 320*240*4)}); err != nil {
+	if err := video.Write(ctx, moqvideo.Frame{Timestamp: moq.TimestampFromScale(0, 30), Data: make([]byte, 320*240*4)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := video.Finish(); err != nil {
+	if err := video.Finish(ctx); err != nil {
 		t.Fatal(err)
 	}
 	read(late)
@@ -2213,7 +2213,7 @@ func TestMintedIdentityPinsRequestAndFollow(t *testing.T) {
 		t.Fatalf("parsed %v equals the minted %v", named, minted)
 	}
 	_, err = client.Request(ctx, "live", named)
-	if protocol, ok := moq.ProtocolError(err); !ok || protocol.Kind != moq.ProtocolKindUnroutable {
+	if protocol, ok := moq.ProtocolErrorOf(err); !ok || protocol.Kind != moq.ProtocolKindUnroutable {
 		t.Fatalf("Request(named) = %v, want Unroutable", err)
 	}
 }
@@ -2382,5 +2382,74 @@ func untilWanted(ctx context.Context, demand *moq.TrackDemand, wanted bool) erro
 		if next == wanted {
 			return nil
 		}
+	}
+}
+
+// Breaking out of Claim.All leaves the claim advertised; ending its ctx retracts it.
+func TestClaimAllEndsWithItsContext(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	origin := newOrigin(t)
+	claim, err := origin.Claim("live", moq.RouteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer claim.Cancel()
+
+	go func() { _, _ = origin.Consume().Request(ctx, "live/a", nil) }()
+	for request, err := range claim.All(ctx) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = request.Reject(404)
+		break
+	}
+
+	ended, end := context.WithCancel(ctx)
+	end()
+	for _, err := range claim.All(ended) {
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("claim loop over an ended ctx = %v, want context.Canceled", err)
+		}
+	}
+	if _, err := claim.Requested(ctx); !errors.Is(err, moq.ErrCancelled) {
+		t.Fatalf("Requested after the loop's ctx ended = %v, want ErrCancelled", err)
+	}
+}
+
+// A broadcast's request handlers end like any other stream once it closes: (nil, nil) from
+// the single-shot call, and a range loop that stops without an error.
+func TestRequestHandlersEndCleanly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+
+	broadcast, err := moq.NewBroadcastProducer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracks, err := broadcast.Requests()
+	if err != nil {
+		t.Fatal(err)
+	}
+	datagrams, err := tracks.Datagrams()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := broadcast.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if request, err := tracks.RequestedTrack(ctx); request != nil || err != nil {
+		t.Fatalf("track request after close = %v, %v, want nil, nil", request, err)
+	}
+	for _, err := range tracks.All(ctx) {
+		t.Fatalf("track requests yielded after close: %v", err)
+	}
+	if request, err := datagrams.Requested(ctx); request != nil || err != nil {
+		t.Fatalf("datagram request after close = %v, %v, want nil, nil", request, err)
+	}
+	for _, err := range datagrams.All(ctx) {
+		t.Fatalf("datagram requests yielded after close: %v", err)
 	}
 }

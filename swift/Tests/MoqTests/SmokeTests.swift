@@ -32,7 +32,9 @@ final class SmokeTests: XCTestCase {
         let requests = try broadcast.requests().datagrams()
         let consumer = try broadcast.consume().datagrams(name: "events")
         try consumer.setPriority(12)
-        let request = try await requests.requested()
+        let nextRequest = try await requests.requested()
+
+        let request = try XCTUnwrap(nextRequest)
         XCTAssertEqual(try request.name(), "events")
         XCTAssertEqual(try request.priority(), 12)
         let producer = try request.accept()
@@ -210,16 +212,16 @@ final class SmokeTests: XCTestCase {
                 _ = try await Media.CatalogConsumer.subscribe(broadcast: broadcast.consume(), delay: bad)
                 XCTFail("catalog subscribe accepted delay \(bad)")
             } catch MoqError.Config {}
+            do {
+                _ = try await Video.Encoder(
+                    input: Video.EncoderInput(
+                        format: .rgba(), width: 64, height: 64,
+                        framerate: Video.FrameRate(numerator: 30, denominator: 1)),
+                    output: Video.EncoderOutput(codec: Video.Codec.h264(), join: bad, backend: .software))
+                XCTFail("video encoder accepted join \(bad)")
+            } catch MoqError.Config {}
             assertConfig(
-                {
-                    _ = try Video.Encoder(
-                        input: VideoEncoderInput(
-                            format: .rgba(), width: 64, height: 64,
-                            framerate: Video.FrameRate(numerator: 30, denominator: 1)),
-                        output: VideoEncoderOutput(codec: VideoCodec.h264(), join: bad, kind: .software))
-                }, "video join \(bad)")
-            assertConfig(
-                { _ = try Audio.Encoder(output: AudioEncoderOutput(codec: AudioCodec.opus(), frameDuration: bad)) },
+                { _ = try Audio.Encoder(output: Audio.EncoderOutput(codec: Audio.Codec.opus(), frameDuration: bad)) },
                 "audio frame duration \(bad)")
         }
     }
@@ -864,7 +866,9 @@ final class SmokeTests: XCTestCase {
         let late = try await broadcast.consume().subscribeTrack(name: "status")
         track = nil
 
-        let request = try await requests.requestedTrack()
+        let nextRequest = try await requests.requestedTrack()
+
+        let request = try XCTUnwrap(nextRequest)
         XCTAssertEqual(try request.name, "status")
         let next = try request.accept()
         try next.writeFrame(Data("served again".utf8), timestamp: .unscaled(0))
@@ -881,39 +885,42 @@ final class SmokeTests: XCTestCase {
         let requests = try broadcast.requests()
         let catalog = try Media.CatalogProducer(broadcast: broadcast)
 
-        let mic = AudioEncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
-        let opus = AudioEncoderOutput(codec: AudioCodec.opus())
+        let mic = Audio.EncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
+        let opus = Audio.EncoderOutput(codec: Audio.Codec.opus())
         var audio: Audio.Producer? = try Audio.Producer(
             catalog: catalog, input: mic, output: opus, track: "mic")
         var late = try await broadcast.consume().subscribeTrack(name: "mic")
         audio = nil
-        var request = try await requests.requestedTrack()
+        let nextRequest = try await requests.requestedTrack()
+
+        var request = try XCTUnwrap(nextRequest)
         XCTAssertEqual(try request.name, "mic")
         audio = try Audio.Producer.requested(
             catalog: catalog, request: request, input: mic, output: opus)
         for index in 0..<3 {
             try audio!.write(
-                AudioFrame(timestamp: micros(UInt64(index) * 20_000), data: Data(count: 960 * 4)))
+                Audio.Frame(timestamp: micros(UInt64(index) * 20_000), data: Data(count: 960 * 4)))
         }
         var frame = try await late.readFrame()
         XCTAssertNotNil(frame)
         late.cancel()
 
-        let camera = VideoEncoderInput(
+        let camera = Video.EncoderInput(
             format: .rgba(), width: 320, height: 240,
             framerate: Video.FrameRate(numerator: 30, denominator: 1))
-        let h264 = VideoEncoderOutput(codec: VideoCodec.h264(), kind: .software)
-        var video: Video.Producer? = try Video.Producer(
+        let h264 = Video.EncoderOutput(codec: Video.Codec.h264(), backend: .software)
+        var video: Video.Producer? = try await Video.Producer(
             catalog: catalog, input: camera, output: h264, track: "camera")
         late = try await broadcast.consume().subscribeTrack(name: "camera")
         video = nil
-        request = try await requests.requestedTrack()
+        let renewal = try await requests.requestedTrack()
+        request = try XCTUnwrap(renewal)
         XCTAssertEqual(try request.name, "camera")
-        video = try Video.Producer.requested(
+        video = try await Video.Producer.requested(
             catalog: catalog, request: request, input: camera, output: h264)
-        try video!.write(
-            VideoFrame(timestamp: micros(0), data: Data(repeating: 0x80, count: 320 * 240 * 4)))
-        try video!.finish()
+        try await video!.write(
+            Video.Frame(timestamp: micros(0), data: Data(repeating: 0x80, count: 320 * 240 * 4)))
+        try await video!.finish()
         frame = try await late.readFrame()
         XCTAssertNotNil(frame)
         late.cancel()
@@ -935,7 +942,9 @@ final class SmokeTests: XCTestCase {
             track: try await broadcast.consume().subscribeTrack(name: "events"))
         producer = nil
 
-        let request = try await requests.requestedTrack()
+        let nextRequest = try await requests.requestedTrack()
+
+        let request = try XCTUnwrap(nextRequest)
         XCTAssertEqual(try request.name, "events")
         let next = try Json.StreamProducer<String>(broadcast: broadcast, track: try request.accept(info: info))
         try next.append("served again", timestamp: micros(0))
@@ -1108,24 +1117,24 @@ final class SmokeTests: XCTestCase {
     /// is refused rather than silently rounded.
     func testEncodeAudioFrameDurations() throws {
         let broadcast = try BroadcastProducer()
-        let input = AudioEncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
+        let input = Audio.EncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
 
         let catalog = try Media.CatalogProducer(broadcast: broadcast)
         let fine = try Audio.Producer(
             catalog: catalog,
             input: input,
-            output: AudioEncoderOutput(codec: AudioCodec.opus(), frameDuration: 0.0025),
+            output: Audio.EncoderOutput(codec: Audio.Codec.opus(), frameDuration: 0.0025),
             track: "fine"
         )
         // 2.5 ms of silence at 48 kHz mono f32: exactly one encoded frame.
-        try fine.write(AudioFrame(timestamp: micros(0), data: Data(count: 120 * 4)))
+        try fine.write(Audio.Frame(timestamp: micros(0), data: Data(count: 120 * 4)))
         try fine.finish()
 
         XCTAssertThrowsError(
             try Audio.Producer(
                 catalog: catalog,
                 input: input,
-                output: AudioEncoderOutput(codec: AudioCodec.opus(), frameDuration: 0.002),
+                output: Audio.EncoderOutput(codec: Audio.Codec.opus(), frameDuration: 0.002),
                 track: "coarse"
             )
         ) { error in
@@ -1145,8 +1154,8 @@ final class SmokeTests: XCTestCase {
         let broadcast = route.broadcast
         let audio = try Audio.Producer(
             catalog: Media.CatalogProducer(broadcast: broadcast),
-            input: AudioEncoderInput(format: .f32, sampleRate: 48_000, channels: 1),
-            output: AudioEncoderOutput(codec: AudioCodec.opus(), ),
+            input: Audio.EncoderInput(format: .f32, sampleRate: 48_000, channels: 1),
+            output: Audio.EncoderOutput(codec: Audio.Codec.opus(), ),
             track: "mic"
         )
         try route.announce()
@@ -1162,18 +1171,18 @@ final class SmokeTests: XCTestCase {
         // native wall clock, so a read that starts late under load never returns.
         let fixed = try await Audio.Consumer.subscribe(
             broadcast: consumer, id: "mic", rendition: rendition,
-            output: AudioDecoderOutput(format: .f32, delay: Delay(min: 0.08, max: nil), estimate: false)
+            output: Audio.DecoderOutput(format: .f32, delay: Delay(min: 0.08, max: nil), estimate: false)
         )
         let estimated = try await Audio.Consumer.subscribe(
             broadcast: consumer, id: "mic", rendition: rendition,
-            output: AudioDecoderOutput(format: .f32, delay: Delay(min: 0, max: nil))
+            output: Audio.DecoderOutput(format: .f32, delay: Delay(min: 0, max: nil))
         )
         XCTAssertEqual(fixed.delay, 0.08, accuracy: 1e-9)
         let initial = estimated.delay
 
         // Two 20 ms Opus frames of silence at 48 kHz mono.
         for i in 0..<2 {
-            try audio.write(AudioFrame(timestamp: micros(UInt64(i) * 20_000), data: Data(count: 960 * 4)))
+            try audio.write(Audio.Frame(timestamp: micros(UInt64(i) * 20_000), data: Data(count: 960 * 4)))
         }
         let fixedFrame = try await fixed.next()
         XCTAssertNotNil(fixedFrame)
@@ -1196,21 +1205,21 @@ final class SmokeTests: XCTestCase {
         let route = try origin.route(path: "video-decode-frame", hidden: true)
         defer { route.cancel() }
         let broadcast = route.broadcast
-        let video = try Video.Producer(
+        let video = try await Video.Producer(
             catalog: Media.CatalogProducer(broadcast: broadcast),
-            input: VideoEncoderInput(
+            input: Video.EncoderInput(
                 format: .rgba(), width: 320, height: 240,
                 framerate: Video.FrameRate(numerator: 30000, denominator: 1001)),
-            output: VideoEncoderOutput(codec: VideoCodec.h264(), kind: .software),
+            output: Video.EncoderOutput(codec: Video.Codec.h264(), backend: .software),
             track: "camera"
         )
         try route.announce()
 
         // Seed the track so a subscriber joining below lands on encoded media.
         let rgba = Data(repeating: 0x80, count: 320 * 240 * 4)
-        try video.cut()
+        try await video.cut()
         for i in 0..<10 {
-            try video.write(VideoFrame(timestamp: micros(UInt64(i) * 33_333), data: rgba))
+            try await video.write(Video.Frame(timestamp: micros(UInt64(i) * 33_333), data: rgba))
         }
 
         let consumer = try await origin.consume().request(path: "video-decode-frame")
@@ -1224,7 +1233,7 @@ final class SmokeTests: XCTestCase {
 
         // Keep the encoder fed so the decoder sees frames after it joined.
         for i in 10..<40 {
-            try video.write(VideoFrame(timestamp: micros(UInt64(i) * 33_333), data: rgba))
+            try await video.write(Video.Frame(timestamp: micros(UInt64(i) * 33_333), data: rgba))
         }
 
         let next = try await decoder.next()
@@ -1241,22 +1250,22 @@ final class SmokeTests: XCTestCase {
         XCTAssertEqual(packed.count, Int(frame.width()) * Int(frame.height()) * 4)
         XCTAssertTrue(stride(from: 3, to: packed.count, by: 4).allSatisfy { packed[$0] == 0xFF })
 
-        try video.finish()
+        try await video.finish()
         try broadcast.close()
     }
 
     func testEncodeAudioWithOpusObject() throws {
         // The config retains the codec, so releasing either first must still encode.
-        let input = AudioEncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
-        let silence = AudioFrame(timestamp: micros(0), data: Data(count: 960 * 4))
+        let input = Audio.EncoderInput(format: .f32, sampleRate: 48_000, channels: 1)
+        let silence = Audio.Frame(timestamp: micros(0), data: Data(count: 960 * 4))
 
         // Release the codec before encoding: `output` retains it.
         do {
             let broadcast = try BroadcastProducer()
-            var output: AudioEncoderOutput!
+            var output: Audio.EncoderOutput!
             do {
-                let codec = AudioCodec.opus()
-                output = AudioEncoderOutput(codec: codec)
+                let codec = Audio.Codec.opus()
+                output = Audio.EncoderOutput(codec: codec)
             }
             let producer = try Audio.Producer(
                 catalog: Media.CatalogProducer(broadcast: broadcast),
@@ -1275,8 +1284,8 @@ final class SmokeTests: XCTestCase {
             let broadcast = try BroadcastProducer()
             let producer: Audio.Producer
             do {
-                let codec = AudioCodec.opus()
-                let output = AudioEncoderOutput(codec: codec)
+                let codec = Audio.Codec.opus()
+                let output = Audio.EncoderOutput(codec: codec)
                 producer = try Audio.Producer(
                     catalog: Media.CatalogProducer(broadcast: broadcast),
                     input: input,

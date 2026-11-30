@@ -948,7 +948,10 @@ mod tests {
 
 	#[test]
 	fn rejects_layouts_it_cannot_mix() {
-		for layout in [Layout::Discrete(0), Layout::Discrete(2), Layout::Discrete(6)] {
+		for layout in [
+			Layout::Discrete(2.try_into().unwrap()),
+			Layout::Discrete(6.try_into().unwrap()),
+		] {
 			let input = Input {
 				layout,
 				..Default::default()

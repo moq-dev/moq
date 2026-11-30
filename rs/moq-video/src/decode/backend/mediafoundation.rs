@@ -362,7 +362,7 @@ impl MediaFoundation {
 					let sample_time = unsafe { sample.GetSampleTime() }.ok();
 					let surface = self.sample_to_surface(&sample)?;
 					let timestamp = self.take_timestamp(sample_time);
-					self.ready.push_back(Frame::new(surface, timestamp));
+					self.ready.push_back(Frame::new(timestamp, surface));
 				}
 				Ok(true)
 			}

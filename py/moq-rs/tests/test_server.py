@@ -36,9 +36,12 @@ async def wait_phase(session: moq.Session, phase: type) -> moq.ConnectionState:
 
 async def test_server_client_roundtrip():
     """Server publishes a broadcast; a client connects and receives a frame."""
-    async with moq.Server("127.0.0.1:0", versions=["moq-lite-07-wip"], tls_generate=["localhost"]) as server:
+    origin = moq.OriginProducer()
+    async with moq.Server(
+        "127.0.0.1:0", versions=["moq-lite-07-wip"], tls_generate=["localhost"], publish=origin
+    ) as server:
         # Publish a broadcast on the server side.
-        published = server.route("hello", hidden=True)
+        published = origin.route("hello", hidden=True)
         broadcast = published.broadcast
         media = moq.media.TrackProducer.audio(
             broadcast, moq.media.AudioInit(format=moq.media.AudioFormat.opus(), data=opus_head())
@@ -103,7 +106,8 @@ async def test_client_reconnects_and_resumes_announcements():
     """#2609: the client rides out a transport drop on its own. A broadcast
     published only after the server kills the first session still reaches the
     client's announcements; the old one-shot session stalled silently forever."""
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
+    origin = moq.OriginProducer()
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], publish=origin) as server:
         sessions: list = []
         accepted = asyncio.Event()
         # Gate the redial. status() reports the current status rather than every
@@ -158,7 +162,7 @@ async def test_client_reconnects_and_resumes_announcements():
                 assert state.connects == 2
 
                 # A broadcast published only after the reconnect still arrives.
-                published = server.route("after-reconnect")
+                published = origin.route("after-reconnect")
                 broadcast = published.broadcast
                 async for announcement in routes(client.announced()):
                     assert announcement.prefix == "after-reconnect"
@@ -279,12 +283,12 @@ async def test_nested_enter_is_refused():
 
 
 async def test_server_request_close():
-    """A session reports when the server rejects its request."""
+    """A session reports when the server rejects its request as unauthorized."""
     async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
 
         async def reject_loop() -> None:
             async for request in server:
-                await request.reject(403)
+                await request.reject_unauthorized()
 
         reject_task = asyncio.create_task(reject_loop())
         try:
@@ -299,8 +303,9 @@ async def test_server_request_close():
             )
             # Network rejection belongs to the immediately returned session.
             session = await asyncio.wait_for(client.connect(f"https://{server.local_addr}"), timeout=5.0)
-            with pytest.raises(moq_ffi.MoqError):  # type: ignore[arg-type]
+            with pytest.raises(moq_ffi.MoqError) as closed:  # type: ignore[arg-type]
                 await asyncio.wait_for(session.closed(), timeout=5.0)
+            assert moq.is_auth(closed.value)
             state = session.state()
             assert isinstance(state.phase, moq_ffi.MoqConnectionPhase.CLOSED)
             assert state.phase.failure is not None
@@ -365,7 +370,6 @@ async def test_client_connection_knobs():
                 resolution_delay=timedelta(0),
                 quic=moq.QuicConfig(
                     idle_timeout=timedelta(seconds=5),
-                    ping_interval=timedelta(0),
                     gso=False,
                     mtu_discovery=True,
                     congestion_control=moq.CongestionControl.cubic(),
@@ -398,12 +402,12 @@ async def test_invalid_config_fails_on_enter():
 
 
 async def test_server_keylog_requires_sslkeylogfile(monkeypatch):
-    """keylog reaches the native server, which refuses it without SSLKEYLOGFILE."""
+    """The QUIC config reaches the native server, which refuses keylog without SSLKEYLOGFILE."""
     monkeypatch.delenv("SSLKEYLOGFILE", raising=False)
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], keylog=False):
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], quic=moq.QuicConfig(keylog=False)):
         pass
     with pytest.raises(moq.Error.Config, match="SSLKEYLOGFILE"):
-        async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], keylog=True):
+        async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], quic=moq.QuicConfig(keylog=True)):
             pass
 
 
@@ -429,7 +433,7 @@ async def test_request_double_accept_returns_already_responded():
                 with pytest.raises(moq_ffi.MoqError):  # type: ignore[arg-type]
                     await request.accept()
                 with pytest.raises(moq_ffi.MoqError):  # type: ignore[arg-type]
-                    await request.reject(403)
+                    await request.reject_unauthorized()
                 break
 
         accept_task = asyncio.create_task(accept_once())
@@ -451,8 +455,9 @@ async def test_request_double_accept_returns_already_responded():
 
 async def test_serve_helper_accepts_clients():
     """Server.serve() accepts incoming sessions and holds them automatically."""
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
-        published = server.route("via-serve")
+    origin = moq.OriginProducer()
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], publish=origin) as server:
+        published = origin.route("via-serve")
         broadcast = published.broadcast
 
         serve_task = asyncio.create_task(server.serve())
@@ -476,8 +481,9 @@ async def test_serve_helper_accepts_clients():
 
 async def test_broadcast_route_over_wire():
     """A route received over the wire exposes its cost and identity."""
-    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"]) as server:
-        published = server.route("with-route")
+    origin = moq.OriginProducer()
+    async with moq.Server("127.0.0.1:0", tls_generate=["localhost"], publish=origin) as server:
+        published = origin.route("with-route")
         broadcast = published.broadcast
 
         serve_task = asyncio.create_task(server.serve())
@@ -506,8 +512,9 @@ async def test_broadcast_route_over_wire():
 async def test_a_minted_identity_pins_request_and_follow():
     """Over a wire that carries no identity, the announced one is minted and pins as is."""
     versions = ["moq-lite-06"]
-    async with moq.Server("127.0.0.1:0", versions=versions, tls_generate=["localhost"]) as server:
-        published = server.route("live")
+    origin = moq.OriginProducer()
+    async with moq.Server("127.0.0.1:0", versions=versions, tls_generate=["localhost"], publish=origin) as server:
+        published = origin.route("live")
         serve_task = asyncio.create_task(server.serve())
         try:
             async with moq.Client(

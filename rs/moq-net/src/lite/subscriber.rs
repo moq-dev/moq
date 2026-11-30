@@ -9619,6 +9619,111 @@ mod tests {
 		}
 	}
 
+	/// A group stream that beat its TRACK_INFO has its group opened by the accept. A copy that
+	/// cancels its subscription before that stream takes the group never held it: with the
+	/// track's end already declared, the next reader waits for the next subscription to send
+	/// it, rather than reading a track that ended with nothing.
+	#[kio::test]
+	async fn an_idle_cancel_owes_the_group_no_parked_stream_took() {
+		let version = Version::Lite07;
+		let mut group = Vec::new();
+		let mut w = crate::coding::Encoder::new(&mut group, version.into());
+		lite::DataType::Group.encode(&mut w, version).unwrap();
+		lite::Group {
+			subscribe: 0,
+			key: 0,
+			frame_start: 0,
+		}
+		.encode(&mut w, version)
+		.unwrap();
+		w.varint(2).unwrap();
+		w.u8(7);
+		let session = crate::lite::test_transport::ScriptedSession::eof(Vec::new()).with_incoming_unis(vec![group]);
+		let transport = crate::driver::Transport::new(session.clone());
+		let subscriber = pipelining(transport.clone(), version);
+		subscriber
+			.subscribes
+			.lock()
+			.insert(0, TrackEntry::new(None, Default::default()));
+		let mut accept = UniAccept::new(subscriber.clone(), Vec::new());
+		assert!(accept.poll(&kio::Waiter::noop()).is_pending());
+		assert_eq!(subscriber.park_waits.load(atomic::Ordering::Relaxed), 1);
+
+		// A status written once and finished: its publisher said so before the group's frame.
+		let mut track = crate::track::Producer::new(
+			Arc::new(crate::broadcast::Info::default()),
+			"status",
+			crate::track::Info::default(),
+		);
+		track.received();
+		track.proven();
+		track.finish_at(Position::group(1)).unwrap();
+		let framing = lite::Framing::new(track.info(), version);
+		subscriber.subscribes.lock().get_mut(&0).unwrap().accept(
+			Accepted {
+				producer: track.clone(),
+				framing,
+			},
+			version,
+			subscriber.runtime.now(),
+		);
+		assert_eq!(track.latest_key(), Some(0), "the accept opened the parked group");
+		// The session settled the tail: SUBSCRIBE_END named group 0, whose header arrived.
+		track.finish_shared().unwrap();
+
+		// The last reader leaves before the stream takes its group.
+		let serve = TrackServe {
+			validity: Default::default(),
+			route: None,
+			source: None,
+			subscriber: subscriber.clone(),
+			path: Path::from_static("room/host"),
+			identity: None,
+			node: None,
+			name: "status".to_string(),
+			meta: false,
+		};
+		let mut sub = Sub::Active(SubStream {
+			order: crate::track::Order::Descending,
+			stream: Stream::open(&transport, version).await.unwrap(),
+			id: 0,
+			max_delay: Some(Duration::ZERO),
+			stale_cap: None,
+			start: None,
+			priority: 0,
+			requested: None,
+			live: lite::LiveRanges::new(version, &[lite::Range::OPEN]),
+			demand: Some(Subscription::default()),
+			fill_ids: Default::default(),
+			probe_ids: Default::default(),
+			fill_groups: Default::default(),
+			tail: Default::default(),
+			started: None,
+			went_live: false,
+			finishing: None,
+			parked: false,
+			starts: Default::default(),
+			join_ticks: Default::default(),
+			join_budgets: Default::default(),
+			declared: None,
+			end: None,
+			wanted: None,
+			unanswered: None,
+			_working: crate::session::Work::default().start(),
+		});
+		serve
+			.handle_subscription(&mut track, &mut sub, None, true)
+			.await
+			.unwrap();
+		assert!(matches!(sub, Sub::None), "the subscription was cancelled");
+
+		let mut reader = track.subscribe(Subscription::default());
+		assert!(
+			reader.poll_recv_group(&kio::Waiter::noop()).is_pending(),
+			"the track ended without its only group"
+		);
+	}
+
 	/// A group stream that beats its subscription's TRACK_INFO waits after its header,
 	/// unread, and the accept opens the groups that waited in the order they arrived.
 	#[kio::test]
@@ -13678,6 +13783,31 @@ impl SubStream {
 		Some(owed)
 	}
 
+	/// The groups the demand's ranges feed the copy, each from where it delivers, or from the
+	/// oldest while nothing says yet, so a read of history waits for the feed rather than ask
+	/// a fill for a group it may still deliver. An absolute floor feeds from itself: a group
+	/// created below the first served one still arrives.
+	fn fed(&self) -> track::Fed {
+		let mut groups = rangemap::RangeSet::new();
+		for (id, range) in self.live.iter().filter(|(id, _)| self.feeds(*id)) {
+			let start = match range.start {
+				Some(lite::Anchor::Absolute(start)) => start.group,
+				_ => match self.range_start(id, range).unwrap_or(Some(0)) {
+					Some(start) => start,
+					None => continue,
+				},
+			};
+			let end = match range.end {
+				None => u64::MAX,
+				Some(_) => through(range.end).map_or(0, |last| last.saturating_add(1)),
+			};
+			if start < end {
+				groups.insert(start..end);
+			}
+		}
+		track::Fed::Groups(groups)
+	}
+
 	/// The groups the live range `id` asks for a fill, `None` for one of the demand's.
 	fn fill_range(&self, id: u64) -> Option<std::ops::Range<u64>> {
 		if !self.fill_ids.contains(&id) {
@@ -14618,7 +14748,16 @@ impl TrackServe {
 				// reads, and the upstream counts it as a live viewer of the broadcast.
 				// A returning subscriber re-establishes from the current demand.
 				if let Sub::Active(mut active) = std::mem::replace(sub, Sub::None) {
-					self.subscriber.remove_subscribe(active.id);
+					// The copy is still held: what it cached goes stale from here, unless the
+					// subscription only filled it and never fed it live. The entry leaves first, so
+					// no stream opens a group into the idle copy, but drops only after, since it
+					// cancels the groups its accept opened for streams still parked: the copy lets
+					// go of those as of every group this feed left unfinished.
+					let entry = self.subscriber.subscribes.lock().remove(&active.id);
+					if active.demand.is_some() {
+						producer.set_idle();
+					}
+					drop(entry);
 					if self.subscriber.version.keeps_subscribe_open() {
 						// On lite-07, a clean FIN means "no further updates; deliver what was
 						// requested", so cancelling an active subscription must reset it instead.
@@ -14630,11 +14769,6 @@ impl TrackServe {
 						let _ = active.stream.writer.finish();
 					}
 					tracing::debug!(track = %self.name, "subscribe canceled (idle)");
-					// The copy is still held: what it cached goes stale from here, unless the
-					// subscription only filled it and never fed it live.
-					if active.demand.is_some() {
-						producer.set_idle();
-					}
 				}
 				Ok(Begin::None)
 			}
@@ -16558,6 +16692,9 @@ impl ServeLoop {
 
 	/// Apply a demand change: open, update, or cancel the upstream subscription.
 	fn begin(&mut self, serve: &TrackServe, pref: Option<Subscription>) -> Result<(), Error> {
+		// A read of history the copy already reached opens no feed: its fills answer it, which
+		// lite-07 asks on a subscription's ranges whatever groups they span.
+		let pref = pref.filter(|pref| !serve.subscriber.version.has_ranges() || !self.serving.reached(pref));
 		match serve.begin_subscription(
 			&mut self.serving,
 			&mut self.sub,
@@ -16951,6 +17088,17 @@ impl ServeLoop {
 		}
 		let mut budget = kio::coop::Budget::new(32);
 		loop {
+			// Only a subscription carrying demand feeds a copy, marked before its SUBSCRIBE goes
+			// out, and only the groups its ranges cover. A bounded read's holes in history no
+			// subscription feeds are misses its fills answer at once, so a read of history the
+			// copy reached never subscribes upstream. One still opening may feed any group.
+			let fed = match (&self.mode, &self.sub) {
+				(ServeMode::Establish(est), _) if est.demand.is_some() => track::Fed::All,
+				(ServeMode::Establish(_), _) => track::Fed::none(),
+				(_, Sub::Active(active)) if active.demand.is_some() => active.fed(),
+				_ => track::Fed::none(),
+			};
+			self.serving.set_fed(fed);
 			match &mut self.mode {
 				ServeMode::Establish(est) => {
 					let _ = self.fetches.poll(waiter);
@@ -17078,14 +17226,22 @@ impl ServeLoop {
 					}
 					// Ending lite-07's subscription drops a recovery still out, so its end waits for
 					// them, as a lite-07 track does. Before lite-07 the finished copy takes them over.
+					// The copy's own tail settles with the subscription's, which its readers wait on,
+					// whatever recovery is still out.
 					if settle
 						.poll(waiter, |tail| {
 							owed.as_ref()
 								.is_some_and(|owed| owed.iter().all(|owed| tail.covers(owed.clone())))
 						})
-						.is_ready() && (!serve.subscriber.version.has_ranges() || !self.range_fills.recovering())
+						.is_ready()
 					{
-						return Poll::Ready(ServeEnd::Finished);
+						if !serve.subscriber.version.has_ranges() {
+							return Poll::Ready(ServeEnd::Finished);
+						}
+						let _ = self.serving.finish_shared();
+						if !self.range_fills.recovering() {
+							return Poll::Ready(ServeEnd::Finished);
+						}
 					}
 					if self.fetches.is_empty()
 						&& self.range_fills.is_empty()
@@ -17239,12 +17395,17 @@ impl ServeLoop {
 
 					// A lite-07 track the publisher finished ends once its tail settles, and once
 					// every recovery delivered what the tail no longer waits for: ending drops it.
+					// The copy's own tail settles with the subscription's, which its readers wait on,
+					// whatever recovery is still out.
 					match self.poll_finishing(serve, waiter) {
 						Poll::Ready(Err(err)) => return Poll::Ready(ServeEnd::GiveBack(err)),
-						Poll::Ready(Ok(())) if !self.range_fills.recovering() => {
-							return Poll::Ready(ServeEnd::Finished);
+						Poll::Ready(Ok(())) => {
+							let _ = self.serving.finish_shared();
+							if !self.range_fills.recovering() {
+								return Poll::Ready(ServeEnd::Finished);
+							}
 						}
-						_ => {}
+						Poll::Pending => {}
 					}
 
 					// (3) Nobody holds this copy anymore. Its upstream subscription already

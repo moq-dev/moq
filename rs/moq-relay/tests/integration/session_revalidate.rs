@@ -59,7 +59,7 @@ impl Script {
 			.lock()
 			.unwrap()
 			.iter()
-			.filter(|r| r.event == Event::Revalidate)
+			.filter(|r| matches!(r.event, Event::Revalidate { .. }))
 			.map(|r| r.id.clone())
 			.collect()
 	}
@@ -103,8 +103,8 @@ impl Script {
 		script.seen.lock().unwrap().push(request.clone());
 		script.arrived.send_replace(());
 		let answer = match request.event {
-			Event::Connect | Event::Attach => script.connect.lock().unwrap().clone(),
-			Event::Revalidate => script.revalidate.lock().unwrap().clone(),
+			Event::Connect | Event::Attach { .. } => script.connect.lock().unwrap().clone(),
+			Event::Revalidate { .. } => script.revalidate.lock().unwrap().clone(),
 			Event::End { .. } => return StatusCode::NO_CONTENT.into_response(),
 			_ => return StatusCode::BAD_REQUEST.into_response(),
 		};
@@ -181,8 +181,9 @@ impl Fixture {
 			let mut web_config = web::Config::default();
 			web_config.ws = true;
 			web_config.http.listen = Some("127.0.0.1:0".parse().expect("parse listen"));
-			let web = web::Web::new(auth, cluster, crate::certificates(), web_config)
+			let web = web::Builder::new(auth, cluster, crate::certificates(), web_config)
 				.with_sessions(sessions.clone())
+				.build()
 				.bind()
 				.expect("bind web listener");
 			let port = web.addrs().http.expect("HTTP listener is configured").port();

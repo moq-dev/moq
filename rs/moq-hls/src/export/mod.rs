@@ -167,11 +167,11 @@ impl Drop for Guard {
 impl Broadcaster {
 	/// Start tracking the own renditions of `source`'s catalog broadcast, once the returned
 	/// [`Driver`] runs.
-	pub fn new(source: moq_mux::Source, config: Config) -> crate::Result<(Self, Driver)> {
-		Ok(Self::start(source, config, None))
+	pub fn new(source: moq_mux::Source, config: Config) -> (Self, Driver) {
+		Self::start(source, config, None)
 	}
 
-	/// [`new`](Self::new) for a caller that already checked the CPU.
+	/// [`new`](Self::new), reading includes from `origin` when given.
 	pub(crate) fn start(
 		source: moq_mux::Source,
 		config: Config,
@@ -211,7 +211,7 @@ impl Broadcaster {
 	/// [`new`](Self::new), with its driver spawned on the ambient runtime.
 	#[cfg(test)]
 	pub(crate) fn spawned(source: moq_mux::Source, config: Config) -> Self {
-		let (broadcaster, driver) = Self::new(source, config).unwrap();
+		let (broadcaster, driver) = Self::new(source, config);
 		tokio::spawn(driver.run());
 		broadcaster
 	}
@@ -741,7 +741,7 @@ mod tests {
 
 	use super::*;
 
-	type Media<R> = moq_mux::container::Producer<moq_mux::catalog::hang::Container, R>;
+	type Media<R> = moq_mux::container::Producer<moq_mux::catalog::hang::Wire, R>;
 
 	/// The join interval every test catalog declares.
 	const INTERVAL: Duration = Duration::from_secs(2);
@@ -771,7 +771,7 @@ mod tests {
 		config: hang::catalog::VideoConfig,
 	) -> Media<hang::catalog::VideoConfig> {
 		let track = broadcast.create_track(name, timed()).unwrap();
-		let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
 		catalog.video(track, container, config).unwrap()
 	}
 
@@ -783,7 +783,7 @@ mod tests {
 		config: hang::catalog::AudioConfig,
 	) -> Media<hang::catalog::AudioConfig> {
 		let track = broadcast.create_track(name, timed()).unwrap();
-		let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data);
 		catalog.audio(track, container, config).unwrap()
 	}
 
@@ -2035,8 +2035,7 @@ mod tests {
 		settle().await;
 		let (_catalog, mut media) = publish_vp8(&mut broadcast.broadcast().clone(), video_config());
 
-		let (broadcaster, driver) =
-			Broadcaster::new(crate::resolved(&origin, "live").await, Config::default()).unwrap();
+		let (broadcaster, driver) = Broadcaster::new(crate::resolved(&origin, "live").await, Config::default());
 		let driving = tokio::spawn(driver.run());
 		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
 		let old = broadcaster.rendition(Kind::Video, "video0").expect("rendition");
@@ -2348,7 +2347,7 @@ mod tests {
 		let mut producer = broadcast.broadcast().clone();
 		let catalog = hls_catalog(&mut producer);
 		let track = producer.create_track("video0", timed()).unwrap();
-		let container = moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video);
+		let container = moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video);
 		let mut media = catalog.video(track, container, video_config()).unwrap();
 		media.write(vp8_frame(0, true)).unwrap();
 		media.write(vp8_frame(33_000, false)).unwrap();
@@ -3006,8 +3005,7 @@ mod tests {
 		media.write(frame(2_000_000, true)).unwrap();
 		media.write(frame(3_000_000, false)).unwrap();
 
-		let (broadcaster, driver) =
-			Broadcaster::new(crate::resolved(&origin, "live").await, Config::default()).unwrap();
+		let (broadcaster, driver) = Broadcaster::new(crate::resolved(&origin, "live").await, Config::default());
 		let driving = tokio::spawn(driver.run());
 		let _ = kio::clock::timeout(Duration::from_secs(5), broadcaster.ready()).await;
 		let rendition = broadcaster
@@ -3066,11 +3064,11 @@ mod tests {
 		broadcast: &mut moq_net::broadcast::Producer,
 		payload: &'static [u8],
 		start_micros: u64,
-	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Container> {
+	) -> moq_mux::container::Producer<moq_mux::catalog::hang::Wire> {
 		let track = broadcast.create_track("video0", timed()).unwrap();
 		let mut media = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 		);
 		for group in 0..3 {
 			let micros = start_micros + group * 2_000_000;
@@ -3169,7 +3167,7 @@ mod tests {
 				.unwrap();
 			let mut media = moq_mux::container::Producer::new(
 				next.broadcast().create_track("video0", timed()).unwrap(),
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Data),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
 			);
 			media.write(payload_frame(0, true, NEW)).unwrap();
 			let _finished = media.finish().unwrap();
@@ -3410,7 +3408,7 @@ mod tests {
 			start_micros: u64,
 		) -> (
 			moq_net::origin::Route,
-			moq_mux::container::Producer<moq_mux::catalog::hang::Container>,
+			moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
 		) {
 			let media = self
 				.origin

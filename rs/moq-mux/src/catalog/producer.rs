@@ -1890,7 +1890,7 @@ mod test {
 		let mut late = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				None,
 			)
 			.unwrap();
@@ -2355,7 +2355,7 @@ mod test {
 		let info = catalog.track_info(hang::catalog::PRIORITY.audio);
 
 		let net = broadcast.create_track("audio0", info.clone()).unwrap();
-		let wire = crate::catalog::hang::Container::try_from(&config).unwrap();
+		let wire = crate::catalog::hang::Wire::try_from(&config).unwrap();
 		let err = catalog.audio(net, wire, config.clone()).err();
 		assert!(
 			matches!(err, Some(crate::Error::Moq(moq_net::Error::Unsupported))),
@@ -2365,7 +2365,7 @@ mod test {
 
 		config.container = Container::Raw;
 		let net = broadcast.create_track("audio0", info).unwrap();
-		let wire = crate::catalog::hang::Container::try_from(&config).unwrap();
+		let wire = crate::catalog::hang::Wire::try_from(&config).unwrap();
 		let _audio = catalog.audio(net, wire, config).unwrap();
 		assert_eq!(audio(&catalog), ["audio0"]);
 	}
@@ -2523,14 +2523,14 @@ mod test {
 		broadcast: &mut moq_net::broadcast::Producer,
 		catalog: &Producer,
 		starts: &[u64],
-	) -> crate::container::Producer<crate::catalog::hang::Container, VideoConfig> {
+	) -> crate::container::Producer<crate::catalog::hang::Wire, VideoConfig> {
 		let net = broadcast
 			.create_track("video0", catalog.track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
 		let mut video = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				VideoConfig::new(hang::catalog::VideoCodec::VP8),
 			)
 			.unwrap();
@@ -2561,7 +2561,7 @@ mod test {
 			.with_interval(std::time::Duration::from_secs(4))
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				VideoConfig::new(hang::catalog::VideoCodec::VP8),
 			)
 			.unwrap();
@@ -2641,7 +2641,7 @@ mod test {
 		let _text = catalog
 			.text(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 				hang::catalog::TextConfig::new(hang::catalog::TextFormat::Vtt),
 			)
 			.unwrap();
@@ -2712,7 +2712,7 @@ mod test {
 			let mut video = catalog
 				.video(
 					track,
-					crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+					crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 					VideoConfig::new(hang::catalog::VideoCodec::VP8),
 				)
 				.unwrap();
@@ -2860,7 +2860,7 @@ mod test {
 		let catalog = Producer::new(&mut broadcast, config).unwrap();
 
 		let advertised = Some(moq_net::Timestamp::from_micros(60_000_000).unwrap());
-		assert_eq!(catalog.snapshot().sync.clock.map(|clock| clock.wall), advertised);
+		assert_eq!(catalog.snapshot().sync.clock.map(|clock| clock.wall()), advertised);
 
 		// The stream starts an hour in; the clock reads five seconds.
 		let first = moq_net::Timestamp::from_micros(3_600_000_000).unwrap();
@@ -2869,7 +2869,7 @@ mod test {
 			lateness(&catalog.clock(), shifted) < Duration::from_secs(1),
 			"{shifted:?}"
 		);
-		assert_eq!(catalog.snapshot().sync.clock.map(|clock| clock.wall), advertised);
+		assert_eq!(catalog.snapshot().sync.clock.map(|clock| clock.wall()), advertised);
 	}
 
 	/// The first timebase to anchor on a clock nothing fixed places it, keeping its timestamps
@@ -3203,7 +3203,7 @@ mod test {
 
 		// The same mapping from `with_clock` agrees in any units, without reading the host's wall
 		// clock, which may be unset.
-		let zero = moq_net::time::EPOCH + Duration::from_micros(input.wall.as_micros().unwrap() as u64);
+		let zero = moq_net::time::EPOCH + Duration::from_micros(input.wall().as_micros().unwrap() as u64);
 		let fixed = crate::Clock::at(kio::clock::now(), zero).unwrap();
 		seed.sync.clock = Some(an_hour_ago(moq_net::Timescale::MILLI));
 		crate::clock::fake_host_wall(kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(86_400));
@@ -3266,13 +3266,13 @@ mod test {
 
 		// One 90 kHz tick is no whole microsecond.
 		let inexact = an_hour_ago(moq_net::Timescale::MICRO)
-			.wall
+			.wall()
 			.convert(moq_net::Timescale::new(90_000).unwrap());
 		let inexact = moq_net::Timestamp::new(inexact.unwrap().value() + 1, moq_net::Timescale::new(90_000).unwrap());
 		refused(&mut catalog, Some(hang::catalog::Clock::new(inexact.unwrap()).unwrap()));
 
 		// PTS zero a minute after this host's now.
-		let future = an_hour_ago(moq_net::Timescale::SECOND).wall.value() + 3660;
+		let future = an_hour_ago(moq_net::Timescale::SECOND).wall().value() + 3660;
 		let future = hang::catalog::Clock::new(moq_net::Timestamp::from_secs(future).unwrap()).unwrap();
 		refused(&mut catalog, Some(future));
 
@@ -3339,7 +3339,7 @@ mod test {
 		let mut video = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				VideoConfig::new(hang::catalog::VideoCodec::VP8),
 			)
 			.unwrap();
@@ -3537,7 +3537,7 @@ mod test {
 		let mut video = catalog
 			.video(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Video),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Video),
 				None,
 			)
 			.unwrap();
@@ -3576,7 +3576,7 @@ mod test {
 		let mut audio = catalog
 			.audio(
 				net,
-				crate::catalog::hang::Container::legacy(crate::container::Kind::Audio),
+				crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio),
 				None,
 			)
 			.unwrap();

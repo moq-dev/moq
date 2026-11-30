@@ -43,5 +43,5 @@ mod ts;
 
 pub use dial::Client;
 pub use error::{Error, Result};
-pub use server::{Export, Import, Play, Publish, Reject, Request, Server};
+pub use server::{Config, Export, Import, Play, Publish, Reject, Request, Server};
 pub use ts::Program;

@@ -714,8 +714,8 @@ change, a demand change and a ceiling change until the allocator republishes, an
 peek of every reservation, checking every grant against a reference division. Its
 Rust counterpart is `cargo bench -p moq-net --features fuzz --bench bandwidth`, whose
 `BANDWIDTH_COUNTS=<iterations>` mode prints allocations and wakes per operation.
-The drift sweep includes untimed controls and timed groups with decode-order
-B-frames, independently varying publisher and reader counts and retained history.
+The drift sweep includes untimed controls and timed groups whose timestamps
+never decrease, independently varying publisher and reader counts and retained history.
 Its `time_mode` column is 0 for untimed, 1 for millisecond timestamps, and 2
 for mixed millisecond/microsecond timestamps, which exercise exact cross-scale
 comparison.

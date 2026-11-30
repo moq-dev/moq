@@ -1,48 +1,40 @@
-# [M] Refuse time-addressed subscriptions over a lite-05/06 copy
+# [M] Refuse time-addressed subscriptions and drop FETCH on lite-05/06
 
 ## Goal
 
-A subscription that starts or ends at a time (a Time start or end, or a
-time-bounded `Range`) over a track copied from a lite-05/06 upstream fails
-with `NOT_SUPPORTED`, in Rust and JS, instead of being emulated locally. The
-emulation is deleted, likely including the lite-06 branches of `Anchors`, `starts_at_keys`,
-`edge_from_groups`, `fills_from_start`, `set_live_from` in
-`rs/moq-net/src/model/track.rs`, `Bounds::legacy` and `Frames::floor` in
-`rs/moq-net/src/lite/publisher.rs`, the `resolves_start` / `has_largest` /
-`resolves_anchors` / `has_ranges` branches they need, and their JS mirrors.
+In Rust (`rs/moq-net`) and JS (`js/net`), once `moq-lite-07` is the default, finish removing legacy `moq-lite-05` / `moq-lite-06` emulation that released clients do not need:
 
-Live subscriptions over lite-05/06 copies and everything over lite-07 copies
-keep working unchanged. Re-keyed lite-05/06 copies already refuse by-key
-history as Live Only ([Key groups by frame 0](https://github.com/moq-dev/moq/pull/9848));
-this quest adds time-addressed requests to that refusal.
+- `lite-05/06` `FETCH` is dropped on both client and server (refusing incoming `FETCH` on `lite-05/06` with `NOT_SUPPORTED`, deleting `FetchServeRun`, `FetchServe`, `#runFetch`, `lite/fetch.rs`, and `lite/fetch.ts`).
+- Any subscription that starts or ends at a time (a `Time` start or end, or a time-bounded `Range`) over a `lite-05/06` copy fails with `NOT_SUPPORTED`, and all `lite-05/06` anchor/time/single-span emulation is deleted.
+
+Live subscriptions over `lite-05/06` copies (whose timestamps and `Rekey` are already removed by [drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md)), the `lite-05/06` datagram bridge, everything over `lite-07`, and full `moq-transport` (IETF) interop (`ID_TIMESCALE` + `TIMESTAMP_TIE`, `FETCH`, filters, datagrams, `lite/ietf.rs`) keep working unchanged.
 
 ## Plan
 
-Decided 2026-11-29 (maintainer, `/quest-plan` on legacy lite support):
+Decided 2026-11-29 (maintainer, `/quest-plan` on legacy lite support and `/quest-plan` on `moq-net` root causes):
 
-- ✅ Refuse time-addressed subscriptions over lite-05/06 copies (rejected: keep
-  emulating them). The lite-06 wire cannot express them, they arrived in
-  November ([moq-dev/moq#9316](https://github.com/moq-dev/moq/pull/9316),
-  [moq-dev/moq#9228](https://github.com/moq-dev/moq/pull/9228)) and no released
-  client sends them, and their emulation has cost repeated fixes
-  ([moq-dev/moq#9537](https://github.com/moq-dev/moq/pull/9537),
-  [moq-dev/moq#8563](https://github.com/moq-dev/moq/pull/8563),
-  [moq-dev/moq#9266](https://github.com/moq-dev/moq/pull/9266)). This matches
-  the Live Only rule [Key groups by frame 0](https://github.com/moq-dev/moq/pull/9848)
-  applies to re-keyed legacy copies; reuse its `NOT_SUPPORTED` and Live Only
-  plumbing rather than adding a second refusal path.
-- ✅ m2, before the cut (rejected: m3). Once lite-07 is the default, landing
-  before 0.22 means the emulation never ships, so no 0.22 user loses it later.
-- Start after lite-07 is the default ([Finalize moq-lite-07](/quest/m2/lite07-finalize.md)):
-  until then main's own sessions speak lite-06, and refusing these
-  would break current clients.
+- ✅ Drop all `lite-05/06` `FETCH` (client and server) as a planned compat break and delete `quest/m3/lite06-fetch-as-subscribe.md` (rejected: drop client-side `FETCH` only keeping server `FetchServe`; keep both). Audit of `moq-net-v0.3.24` (`3e69451e41`) confirmed no JS app called `fetchGroup()`, `lite-07` removes `FETCH`, and keeping `FETCH` costs ~650 LOC Rust + ~420 LOC JS.
+- ✅ Refuse time-addressed subscriptions over `lite-05/06` copies and delete the emulation (rejected: keep emulating them). The `lite-06` wire cannot express them, no released client sends them, and their emulation has cost repeated fixes ([moq-dev/moq#9537](https://github.com/moq-dev/moq/pull/9537), [moq-dev/moq#8563](https://github.com/moq-dev/moq/pull/8563), [moq-dev/moq#9266](https://github.com/moq-dev/moq/pull/9266)).
+- ✅ `m2`, before `0.22.0`, starting after [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) makes `lite-07` the default so `main`'s own sessions speak `lite-07` first and only released peers still speak `lite-05/06` (rejected: `m3`). Dropping `lite-05/06` timestamps and `Rekey` was split into [drop-lite06-rekey-and-timestamps](/quest/m0/drop-lite06-rekey-and-timestamps.md) so the Smoke Nightly `interop-runner` failure can be fixed immediately without waiting for `lite07-finalize`.
+- ✅ Supersedes and closes [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783) (`lite-06` sparse timestamp-key drops).
 
-Check `/verify-subscribe` and `/verify-resume` if the anchor removal touches
-start resolution or resume. Report the lines removed in Rust and JS.
+Deletions and changes in Rust (`rs/moq-net`) and JS (`js/net`):
+1. **Drop `lite-05/06` `FETCH` (client and server):**
+   - Delete `rs/moq-net/src/lite/fetch.rs`, `FetchServe` (`rs/moq-net/src/lite/publisher.rs`), `FetchServeRun` / `supports_fetch` (`rs/moq-net/src/lite/subscriber.rs`), `js/net/src/lite/fetch.ts`, server `FETCH` in `js/net/src/lite/publisher.ts`, and `#runFetch` in `js/net/src/lite/subscriber.ts`.
+   - Refuse incoming `FETCH` streams (`0x3`) on `lite-05/06` with `NOT_SUPPORTED`, keep the `lite-05/06` fetch cells in `test/interop/compat.sh` so `--remeasure` still tracks them, pin only the measured failures as a planned break in `test/interop/compat/planned-breaks.json`, and record the migration note in PR `## Impact` for `MIGRATE.md`.
+2. **Delete `lite-05/06` anchor and single-span emulation:**
+   - Delete the `lite-05/06` branches of `Anchors::Refused`, `starts_at_keys` (keeping only what `moq-transport` needs), `edge_from_groups`, `fills_from_start`, `set_live_from` in `rs/moq-net/src/model/track.rs`, `Bounds::legacy` and `Frames::floor` in `rs/moq-net/src/lite/publisher.rs`, the `resolves_start` / `has_largest` / `resolves_anchors` / `has_ranges` branches that exist only for `lite-05/06` emulation, and their JS mirrors.
+   - Keep `moq-transport` (IETF) full interop (`ietf/` `FETCH`, filters, `ID_TIMESCALE`, `TIMESTAMP_TIE`, datagrams) and keep the `lite-05/06` datagram bridge per [datagram-drop-sequence](/quest/m2/datagram-drop-sequence.md).
 
-Public API: none removed; a time-addressed subscription over a lite-05/06 copy now
-fails with `NOT_SUPPORTED`. Wire: none.
+Validation:
+- Report lines removed in Rust and JS.
+- Check `/verify-subscribe` and `/verify-resume` if start resolution or resume changes.
+- Run `just check`, `just test interop --all`, and `just test wire-compat` (verifying released `hang` / `js/hang` live playback over `lite-05/06` still works).
+- Re-verify Nightly's bursty audio rows, as the maintainer asked on closing [moq-dev/moq#9783](https://github.com/moq-dev/moq/pull/9783), with `Join::DEFAULT` (`rs/moq-mux/src/container/join.rs`) lowered to 20 ms on a dispatched branch run, since the shipped 100 ms groups hide a history-wide drop rescan: once unforced, confirming publishers and players negotiate `lite-07`, and once with the players forced to `lite-06`, so the relay serves the `lite-07` publishers' sparse group keys as `lite-06` wire IDs. In each, the relay sends SUBSCRIBE_DROPs after a budget widening only for the groups it newly covers (count them with a temporary counter), and the opus rows' target p95 and trimmed ms/min stay at `main`'s level.
+
+Public API: none removed; time-addressed subscriptions and `FETCH` over `lite-05/06` fail with `NOT_SUPPORTED`. Wire (planned break on legacy `lite-05/06` interop): `lite-05/06` `FETCH` is refused with `NOT_SUPPORTED` (recorded in `MIGRATE.md` and `planned-breaks.json`).
 
 ## Required
 
-- [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - makes lite-07 the default, so only released peers still speak lite-06
+- [Drop lite-05/06 timestamps and delete Rekey to preserve wire Group IDs](/quest/m0/drop-lite06-rekey-and-timestamps.md) - removes `Rekey` and `lite-05/06` timestamps first
+- [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - makes `lite-07` the default, so only released peers still speak `lite-05/06`

@@ -63,7 +63,7 @@ try route.announce() // hidden routes are invisible; hold the route while it sho
 
 Cancelling the surrounding Swift `Task` propagates through to the underlying `cancel()` calls on each consumer. `session.shutdown()` requests a drain immediately; `try await session.closed()` waits for it and throws on delivery failure. `cancel(code: 0)` remains immediate.
 
-A note on enum casing: `MoqError` keeps Rust's PascalCase variants, some with no payload (`MoqError.Closed`) and some carrying named fields (`MoqError.Transport(reason: "...")`); plain enums round-trip to lowerCamelCase (`AudioSampleFormat.s16`). Selectors Rust can add to are objects with constructors (`AudioCodec.opus()`, `VideoCodec.h264()`, `Compression.deflate()`), and `Transport` and `Video.Surface` carry an `.unknown` case for what this version cannot name yet.
+A note on enum casing: `MoqError` keeps Rust's PascalCase variants, some with no payload (`MoqError.Closed`) and some carrying named fields (`MoqError.Transport(reason: "...")`); plain enums round-trip to lowerCamelCase (`Audio.SampleFormat.s16`). Selectors Rust can add to are objects with constructors (`Audio.Codec.opus()`, `Video.Codec.h264()`, `Compression.deflate()`), and `Transport` and `Video.Surface` carry an `.unknown` case for what this version cannot name yet.
 
 ## API shape
 

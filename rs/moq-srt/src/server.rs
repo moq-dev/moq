@@ -59,8 +59,26 @@ impl Reject {
 }
 
 /// Default SRT receive latency: the negotiated buffer that trades delay for loss
-/// recovery. Override per-server with [`Server::bind`]'s `latency` argument.
-pub(crate) const DEFAULT_LATENCY: Duration = Duration::from_millis(500);
+/// recovery. Override with [`Config::latency`].
+const DEFAULT_LATENCY: Duration = Duration::from_millis(500);
+
+/// How a [`Server`] listens or a [`Client`](crate::Client) calls.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Config {
+	/// SRT receive latency, negotiated at handshake time: the buffer that trades delay
+	/// for loss recovery. 500 ms by default. It doubles as the MPEG-TS egress delay,
+	/// for a [`Play`] or a client's publish, but no less than a second.
+	pub latency: Duration,
+}
+
+impl Default for Config {
+	fn default() -> Self {
+		Self {
+			latency: DEFAULT_LATENCY,
+		}
+	}
+}
 
 /// SRT payload size for egress: 7 MPEG-TS packets (7 x 188), the de-facto
 /// standard for TS-over-SRT and a clean fit under the typical SRT MTU.
@@ -234,13 +252,10 @@ pub struct Server {
 }
 
 impl Server {
-	/// Bind an SRT listener on `addr` (SRT has no well-known port; 9000 is common).
-	///
-	/// `latency` is the SRT receive latency, negotiated at handshake time; pass
-	/// `None` for a sensible default (500ms). It doubles as the egress delay for
-	/// [`Play`] requests, but no less than a second.
-	pub async fn bind(addr: SocketAddr, latency: impl Into<Option<Duration>>) -> Result<Self> {
-		let latency = latency.into().unwrap_or(DEFAULT_LATENCY);
+	/// Bind an SRT listener on `addr` (SRT has no well-known port; 9000 is common), as
+	/// `config` says.
+	pub async fn bind(addr: SocketAddr, config: Config) -> Result<Self> {
+		let Config { latency } = config;
 
 		// srt-tokio refuses to listen on port 0 and never reports the port it bound,
 		// so bind the UDP socket first (with srt-tokio's own buffer sizing) and hand
@@ -764,9 +779,14 @@ mod tests {
 	async fn accepted_socket_sends_a_burst_larger_than_srt_tokio_default() {
 		// TSBPD holds every payload for the negotiated latency before releasing it, so
 		// ask for a short one: this asserts buffering, not delay.
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Duration::from_millis(50))
-			.await
-			.unwrap();
+		let mut server = Server::bind(
+			"127.0.0.1:0".parse().unwrap(),
+			Config {
+				latency: Duration::from_millis(50),
+			},
+		)
+		.await
+		.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()
@@ -838,15 +858,20 @@ mod tests {
 
 	/// A play's connection counts at least the SRT packets of the payload it sent.
 	/// srt-protocol's own data-only counters give the ground truth: payload plus a 16 byte SRT
-	/// header, once the 28 byte IP and UDP estimate is gone.
+	/// header per packet, retransmits included, once the 28 byte IP and UDP estimate is gone.
 	#[tokio::test]
 	async fn wire_covers_the_payload_a_connection_carried() {
 		kio::clock::host_time(); // real SRT sockets
 		const MESSAGES: u64 = 64;
 		const PAYLOAD: u64 = SRT_PAYLOAD as u64;
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Duration::from_millis(50))
-			.await
-			.unwrap();
+		let mut server = Server::bind(
+			"127.0.0.1:0".parse().unwrap(),
+			Config {
+				latency: Duration::from_millis(50),
+			},
+		)
+		.await
+		.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()
@@ -885,28 +910,36 @@ mod tests {
 		let report = kio::clock::timeout(Duration::from_secs(10), async {
 			loop {
 				let stats = sender_reports.next().await.expect("the sender's connection ended");
-				if stats.tx_data >= MESSAGES {
+				if stats.tx_unique_data >= MESSAGES {
 					return stats;
 				}
 			}
 		})
 		.await
 		.expect("the sender never reported its data");
-		// Loopback loses nothing, so every data packet went out once.
-		assert_eq!(report.tx_data, MESSAGES);
-		assert_eq!(srt_bytes(report.tx_bytes, report.tx_data), MESSAGES * (PAYLOAD + 16));
-		// The receiver counts the same packets on its own.
+		// A late ACK under load makes SRT retransmit even on loopback, and the data counters count
+		// every copy, so each packet sent carries the payload and its SRT header.
+		assert_eq!(report.tx_unique_data, MESSAGES);
+		assert_eq!(
+			srt_bytes(report.tx_bytes, report.tx_data),
+			report.tx_data * (PAYLOAD + 16)
+		);
+		// The receiver counts the packets it got on its own.
 		let report = kio::clock::timeout(Duration::from_secs(10), async {
 			loop {
 				let stats = receiver_reports.next().await.expect("the receiver's connection ended");
-				if stats.rx_data >= MESSAGES {
+				// A packet that fills a gap counts as retransmitted rather than unique.
+				if stats.rx_unique_data + stats.rx_retransmit_data >= MESSAGES {
 					return stats;
 				}
 			}
 		})
 		.await
 		.expect("the receiver never reported its data");
-		assert_eq!(srt_bytes(report.rx_bytes, report.rx_data), MESSAGES * (PAYLOAD + 16));
+		assert_eq!(
+			srt_bytes(report.rx_bytes, report.rx_data),
+			report.rx_data * (PAYLOAD + 16)
+		);
 
 		drop((sender, receiver));
 		for task in tracking {
@@ -1070,7 +1103,7 @@ mod tests {
 	/// (or dropped as too late) instead of on the media clock.
 	#[tokio::test]
 	async fn a_publisher_marker_keeps_an_srt_receiver_playing() {
-		use moq_mux::catalog::hang::Container as MuxContainer;
+		use moq_mux::catalog::hang::Wire as MuxContainer;
 		use moq_mux::container::{Producer, ts};
 		use moq_net::Timestamp;
 
@@ -1126,7 +1159,9 @@ mod tests {
 			}
 		}
 
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), LATENCY).await.unwrap();
+		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Config { latency: LATENCY })
+			.await
+			.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()
@@ -1196,7 +1231,7 @@ mod tests {
 	struct Identity {
 		_route: moq_net::origin::Route,
 		catalog: moq_mux::catalog::Producer<moq_mux::container::ts::Ext>,
-		audio: moq_mux::container::Producer<moq_mux::catalog::hang::Container>,
+		audio: moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
 	}
 
 	impl Identity {
@@ -1223,7 +1258,7 @@ mod tests {
 				.insert(track.to_string(), config);
 			let audio = moq_mux::container::Producer::new(
 				audio,
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 			);
 			Self {
 				_route: route,
@@ -1265,9 +1300,14 @@ mod tests {
 		stitch: bool,
 	) -> (SrtSocket, tokio::task::JoinHandle<Result<()>>) {
 		kio::clock::host_time(); // real SRT sockets
-		let mut server = Server::bind("127.0.0.1:0".parse().unwrap(), Duration::from_millis(300))
-			.await
-			.unwrap();
+		let mut server = Server::bind(
+			"127.0.0.1:0".parse().unwrap(),
+			Config {
+				latency: Duration::from_millis(300),
+			},
+		)
+		.await
+		.unwrap();
 		let addr = server.local_addr();
 		let caller = tokio::spawn(async move {
 			SrtSocket::builder()

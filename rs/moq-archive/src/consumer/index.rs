@@ -55,7 +55,7 @@ impl Index {
 		let origin = crate::path::push(&dir, layout::TRACK_INFO)?;
 		Ok(Self {
 			dir,
-			timescale: super::track::timescale(info)?,
+			timescale: info.timescale,
 			objects: BTreeMap::new(),
 			cursor: origin.clone(),
 			origin,

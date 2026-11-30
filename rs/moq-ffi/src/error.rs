@@ -68,6 +68,15 @@ pub enum MoqProtocolKind {
 	Expired,
 	/// The peer could not parse an authorization token.
 	MalformedAuthToken,
+	/// The peer cannot support the requested feature, token, or grant. Session only.
+	Unsupported,
+	/// A control request took too long to be answered. Stream only; the session
+	/// counterpart is [`Self::Timeout`].
+	ControlTimeout,
+	/// A group could not make room for a write, even by shedding its front, and was aborted.
+	GroupTooLarge,
+	/// The publisher declared that no group will ever exist at these starts.
+	Skip,
 }
 
 /// A protocol failure a peer sent (or this side will send): scope, verbatim code, kind,
@@ -126,6 +135,7 @@ fn session_kind(err: &moq_net::SessionError) -> MoqProtocolKind {
 		moq_net::SessionError::Version => MoqProtocolKind::Version,
 		moq_net::SessionError::TooManyRequests => MoqProtocolKind::TooManyRequests,
 		moq_net::SessionError::MalformedAuthToken => MoqProtocolKind::MalformedAuthToken,
+		moq_net::SessionError::Unsupported => MoqProtocolKind::Unsupported,
 		moq_net::SessionError::App(_) => MoqProtocolKind::App,
 		moq_net::SessionError::Unknown(_) => MoqProtocolKind::Unknown,
 		_ => MoqProtocolKind::Unknown,
@@ -137,6 +147,7 @@ fn stream_kind(err: &moq_net::StreamError) -> MoqProtocolKind {
 		moq_net::StreamError::Internal => MoqProtocolKind::Internal,
 		moq_net::StreamError::Cancel => MoqProtocolKind::Cancel,
 		moq_net::StreamError::DeliveryTimeout => MoqProtocolKind::DeliveryTimeout,
+		moq_net::StreamError::ControlTimeout => MoqProtocolKind::ControlTimeout,
 		moq_net::StreamError::GoingAway => MoqProtocolKind::GoingAway,
 		moq_net::StreamError::TooFarBehind => MoqProtocolKind::TooFarBehind,
 		moq_net::StreamError::MalformedTrack => MoqProtocolKind::MalformedTrack,
@@ -146,6 +157,8 @@ fn stream_kind(err: &moq_net::StreamError) -> MoqProtocolKind {
 		moq_net::StreamError::Evicted => MoqProtocolKind::Evicted,
 		moq_net::StreamError::WrongSize => MoqProtocolKind::WrongSize,
 		moq_net::StreamError::FrameTooLarge => MoqProtocolKind::FrameTooLarge,
+		moq_net::StreamError::GroupTooLarge => MoqProtocolKind::GroupTooLarge,
+		moq_net::StreamError::Skip => MoqProtocolKind::Skip,
 		moq_net::StreamError::TimestampMismatch => MoqProtocolKind::TimestampMismatch,
 		moq_net::StreamError::Unauthorized => MoqProtocolKind::Unauthorized,
 		moq_net::StreamError::App(_) => MoqProtocolKind::App,
@@ -259,6 +272,11 @@ pub enum MoqError {
 	#[error("closed")]
 	Closed,
 
+	/// The producer was dropped without finishing or aborting, so the content is incomplete,
+	/// with no cause to report. Asking again may find a producer that serves it.
+	#[error("dropped without a finish or abort")]
+	Dropped,
+
 	/// A call lost the race with an in-flight async operation, such as handing off a group
 	/// while a read is pending.
 	///
@@ -277,13 +295,6 @@ pub enum MoqError {
 	/// The local server socket could not be bound.
 	#[error("bind: {reason}")]
 	Bind {
-		/// A diagnostic message describing the failure.
-		reason: String,
-	},
-
-	/// A connection was refused during the handshake.
-	#[error("reject: {reason}")]
-	Reject {
 		/// A diagnostic message describing the failure.
 		reason: String,
 	},
@@ -427,6 +438,7 @@ impl MoqError {
 			},
 			Self::Transport { .. } | Self::Connect { .. } | Self::Busy => return MoqRetry::Same,
 			Self::Closed => moq_net::Error::Closed,
+			Self::Dropped => moq_net::Error::Dropped,
 			Self::Cancelled => moq_net::Error::Cancel,
 			_ => return MoqRetry::Never,
 		};
@@ -486,6 +498,7 @@ impl From<moq_net::Error> for MoqError {
 				reason: "transport idle timeout".into(),
 			},
 			moq_net::Error::NotFound => Self::NotFound,
+			moq_net::Error::Dropped => Self::Dropped,
 			// The session behind a track or group ended, here or at a peer: a clean session
 			// close, or a SESSION_CLOSED reset, which carries no reason to report.
 			moq_net::Error::Closed
@@ -574,6 +587,10 @@ impl From<moq_audio::Error> for MoqError {
 	fn from(err: moq_audio::Error) -> Self {
 		match err {
 			moq_audio::Error::UnsupportedConfig(reason) => Self::UnsupportedConfig { reason },
+			moq_audio::Error::Net(err) => err.into(),
+			moq_audio::Error::Mux(err) => err.into(),
+			moq_audio::Error::Hang(err) => err.into(),
+			moq_audio::Error::TimeOverflow(err) => err.into(),
 			err => Self::Audio {
 				reason: err.to_string(),
 			},
@@ -585,6 +602,9 @@ impl From<moq_video::Error> for MoqError {
 	fn from(err: moq_video::Error) -> Self {
 		match err {
 			moq_video::Error::UnsupportedConfig(reason) => Self::UnsupportedConfig { reason },
+			moq_video::Error::Net(err) => err.into(),
+			moq_video::Error::Mux(err) => err.into(),
+			moq_video::Error::TimeOverflow(err) => err.into(),
 			err => Self::Video {
 				reason: err.to_string(),
 			},
@@ -641,12 +661,58 @@ mod tests {
 			(0x15, MoqProtocolKind::Version),
 			(0x16, MoqProtocolKind::MalformedAuthToken),
 			(0x18, MoqProtocolKind::Expired),
+			(0x30, MoqProtocolKind::Unsupported),
 		] {
 			let error = MoqProtocolError::from_session(&moq_net::SessionError::from_code(code));
 			assert_eq!(error.scope, MoqErrorScope::Session);
 			assert_eq!(error.code, code);
 			assert_eq!(error.kind, kind, "session code {code:#x}");
 		}
+	}
+
+	#[test]
+	fn named_stream_codes_keep_a_known_kind() {
+		for (code, kind) in [
+			(0x31, MoqProtocolKind::ControlTimeout),
+			(0x32, MoqProtocolKind::GroupTooLarge),
+			(0x3a, MoqProtocolKind::Skip),
+		] {
+			let error = MoqProtocolError::from_stream(&moq_net::StreamError::from_code(code));
+			assert_eq!(error.scope, MoqErrorScope::Stream);
+			assert_eq!(error.code, code);
+			assert_eq!(error.kind, kind, "stream code {code:#x}");
+		}
+	}
+
+	/// A codec crate's transport, container, and timestamp failures keep their own variants
+	/// rather than reading as a codec fault.
+	#[test]
+	fn codec_errors_delegate_what_they_wrap() {
+		let stream = || moq_net::Error::from(moq_net::StreamError::NotFound);
+		for err in [
+			MoqError::from(moq_audio::Error::Net(stream())),
+			MoqError::from(moq_audio::Error::Mux(moq_mux::Error::Moq(stream()))),
+			MoqError::from(moq_audio::Error::Hang(hang::Error::Moq(stream()))),
+			MoqError::from(moq_video::Error::Net(stream())),
+			MoqError::from(moq_video::Error::Mux(moq_mux::Error::Moq(stream()))),
+		] {
+			let MoqError::Protocol { details } = err else {
+				panic!("lost the protocol code: {err:?}");
+			};
+			assert_eq!(details.kind, MoqProtocolKind::NotFound);
+		}
+		assert!(matches!(
+			MoqError::from(moq_audio::Error::TimeOverflow(moq_net::TimeOverflow)),
+			MoqError::TimeOverflow
+		));
+		assert!(matches!(
+			MoqError::from(moq_video::Error::TimeOverflow(moq_net::TimeOverflow)),
+			MoqError::TimeOverflow
+		));
+		assert!(matches!(
+			MoqError::from(moq_video::Error::Net(moq_net::Error::Dropped)),
+			MoqError::Dropped
+		));
 	}
 
 	/// A code only moq-transport defines is no kind of ours, and keeps its number.
@@ -862,8 +928,7 @@ mod tests {
 		}
 	}
 
-	/// Every moq-net error keeps moq-net's own retry verdict across the boundary, except a
-	/// producer dropped without an end: a local fault the boundary reports as Internal.
+	/// Every moq-net error keeps moq-net's own retry verdict across the boundary.
 	#[test]
 	fn retry_agrees_with_moq_net() {
 		use moq_net::{Error, SessionError, StreamError};
@@ -896,6 +961,7 @@ mod tests {
 			Error::Lagged,
 			Error::FrameTooLarge,
 			Error::Remote(0x7),
+			Error::Dropped,
 		];
 		errors.extend((0..0x50).map(|code| Error::Session(SessionError::from_code(code))));
 		errors.extend((0..0x50).map(|code| Error::Stream(StreamError::from_code(code))));
@@ -907,7 +973,6 @@ mod tests {
 			};
 			assert_eq!(MoqError::from(err.clone()).retry(), expected, "{err:?}");
 		}
-		assert_eq!(MoqError::from(Error::Dropped).retry(), MoqRetry::Never);
 	}
 
 	#[test]

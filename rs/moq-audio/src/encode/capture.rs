@@ -500,7 +500,7 @@ fn frame(samples: &[f32], timestamp_us: u64) -> Result<Frame, Error> {
 	for sample in samples {
 		bytes.extend_from_slice(&sample.to_le_bytes());
 	}
-	Ok(Frame::new(bytes.into(), moq_net::Timestamp::from_micros(timestamp_us)?))
+	Ok(Frame::new(moq_net::Timestamp::from_micros(timestamp_us)?, bytes.into()))
 }
 
 #[cfg(test)]
@@ -617,7 +617,7 @@ mod tests {
 					.with_interval(Duration::from_secs(2))
 					.video(
 						net,
-						moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Video),
+						moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 						config,
 					)
 					.unwrap();
@@ -641,7 +641,7 @@ mod tests {
 					.unwrap();
 				let source = moq_mux::Source::new(origin.consume(), remote);
 				let (broadcaster, export) =
-					moq_hls::export::Broadcaster::new(source, moq_hls::export::Config::default()).unwrap();
+					moq_hls::export::Broadcaster::new(source, moq_hls::export::Config::default());
 				tokio::spawn(export.run());
 
 				// The capture runs on, writing video only while the export wants it.

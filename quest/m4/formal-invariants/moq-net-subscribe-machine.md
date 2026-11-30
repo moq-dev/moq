@@ -18,7 +18,7 @@ Scope:
    - Session, announce, and `Tracks` listing lifecycles (`PresentState`, synced mark liveness, `GoAway`/quiesce drain, local vs remote close parity, no abandoned streams holding credit).
    - `Demand` folding and subscriber tail cleanup under concurrent range updates, unsubscribes, and session aborts.
    - Cross-session isolation (a misbehaving peer or broken broadcast never panics, leaks unbounded state, or stalls unrelated broadcasts).
-3. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kio::model` tests match or exceed their coverage, update dependent quests that still cite `SubscribeAccounting.tla` (`quest/m4/group-takeover.md`, `quest/m5/verus-subscribe.md`, `quest/m4/mutants-modelled.md`) to reference the replacement Rust checks, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
+3. Delete `rs/moq-net/verify/subscribe/` and `.agents/skills/verify-subscribe/` once the `kio::model` tests match or exceed their coverage, update dependent quests that still cite `SubscribeAccounting.tla` (`quest/m4/group-takeover.md`, `quest/m5/verus-subscribe.md`) to reference the replacement Rust checks, and update `sh/coverage-tables.py` / Nightly `tla` matrix if needed.
 
 Public API: none. Wire: none.
 

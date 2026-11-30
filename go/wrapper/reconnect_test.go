@@ -28,12 +28,15 @@ type relay struct {
 }
 
 // startRelay binds a relay at addr (an ephemeral loopback port when addr is
-// host:0) and accepts sessions until ctx ends. Close releases the socket before
+// host:0) and accepts sessions until ctx ends. Every session shares one origin,
+// so one client's broadcast reaches another. Close releases the socket before
 // it returns, so a restart reuses the port with no retry.
 func startRelay(t *testing.T, ctx context.Context, addr string) *relay {
 	t.Helper()
 
-	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"))
+	origin := moq.NewOriginProducer()
+	server, err := moq.Listen(ctx, addr, moq.WithTLSGenerate("localhost"),
+		moq.WithServerPublishOrigin(origin), moq.WithServerConsumeOrigin(origin))
 	if err != nil {
 		t.Fatalf("relay did not bind %s: %v", addr, err)
 	}
@@ -149,20 +152,24 @@ func TestServerCloseReleasesPort(t *testing.T) {
 	defer func() { _ = second.Close() }()
 }
 
-// The keylog opt-in reaches the native server, which refuses it without SSLKEYLOGFILE.
-func TestListenKeylogRequiresSSLKEYLOGFILE(t *testing.T) {
+// The server's QUIC config reaches the native side, which refuses a keylog without
+// SSLKEYLOGFILE, and a negative duration is refused before the converter panics on it.
+func TestListenQUICConfig(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), reconnectTimeout)
 	defer cancel()
 	t.Setenv("SSLKEYLOGFILE", "")
 
-	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUICKeylog(false))
+	server, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUIC(moq.QUICConfig{Keylog: false}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	_ = server.Close()
 
-	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUICKeylog(true)); !errors.Is(err, moq.ErrConfig) {
+	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithTLSGenerate("localhost"), moq.WithServerQUIC(moq.QUICConfig{Keylog: true})); !errors.Is(err, moq.ErrConfig) {
 		t.Fatalf("keylog without SSLKEYLOGFILE: got %v, want ErrConfig", err)
+	}
+	if _, err := moq.Listen(ctx, "127.0.0.1:0", moq.WithServerQUIC(moq.QUICConfig{IdleTimeout: ptr(-time.Millisecond)})); err == nil {
+		t.Fatal("a negative idle timeout was accepted")
 	}
 }
 
@@ -328,7 +335,6 @@ func TestDialConnectionOptions(t *testing.T) {
 		ResolutionDelay: ptr(time.Duration(0)),
 		QUIC: moq.QUICConfig{
 			IdleTimeout:       ptr(5 * time.Second),
-			PingInterval:      ptr(time.Duration(0)),
 			GSO:               ptr(false),
 			MTUDiscovery:      ptr(true),
 			CongestionControl: moq.CubicCongestionControl(),

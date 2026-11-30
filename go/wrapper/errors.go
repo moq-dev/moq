@@ -11,19 +11,13 @@ import (
 // cases.
 type Error = ffi.MoqError
 
-// Configuration errors returned by the wrapper itself (not the FFI layer).
-var (
-	// ErrNoPublishOrigin is returned when a publish operation is attempted but the server has no publish origin configured.
-	ErrNoPublishOrigin = errors.New("moq: no publish origin configured")
-)
-
 // Error sentinels re-exported from the ffi layer without the MoqError prefix, so
 // callers can errors.Is against them without importing moq.dev/moq-ffi directly.
 // These mirror the variants of the native error enum; transparent variants
 // (Protocol, Media, ...) wrap a lower-level error whose detail survives in the
 // message.
 var (
-	// ErrProtocol matches a session or stream protocol error; inspect ProtocolError for the code.
+	// ErrProtocol matches a session or stream protocol error; inspect ProtocolErrorOf for the code.
 	ErrProtocol = ffi.ErrMoqErrorProtocol
 	// ErrTransport matches a QUIC/WebTransport connection failure, not a protocol code.
 	ErrTransport = ffi.ErrMoqErrorTransport
@@ -53,14 +47,14 @@ var (
 	ErrCancelled = ffi.ErrMoqErrorCancelled
 	// ErrClosed is returned when the session or stream has closed; IsShutdown treats it as a graceful stop.
 	ErrClosed = ffi.ErrMoqErrorClosed
-	// ErrBusy is returned when a call races an in-flight read on the same handle.
+	// ErrDropped is returned when a producer was released without finishing or aborting, so the content is incomplete.
+	ErrDropped = ffi.ErrMoqErrorDropped
+	// ErrBusy is returned when a call races an in-flight call on the same handle, such as a second video Write before the first returns.
 	ErrBusy = ffi.ErrMoqErrorBusy
 	// ErrConnect is returned when establishing a client session fails.
 	ErrConnect = ffi.ErrMoqErrorConnect
 	// ErrBind is returned when the server fails to bind its listening address.
 	ErrBind = ffi.ErrMoqErrorBind
-	// ErrReject is returned when a session is refused during the handshake.
-	ErrReject = ffi.ErrMoqErrorReject
 	// ErrAlreadyResponded is returned when a request is used after it was accepted or rejected.
 	ErrAlreadyResponded = ffi.ErrMoqErrorAlreadyResponded
 	// ErrCodec is returned when codec configuration or bitstream parsing fails.
@@ -103,12 +97,39 @@ func IsShutdown(err error) bool {
 	return ok && ffi.MoqErrorIsShutdown(native)
 }
 
-// IsAuthError reports whether err is an authentication/authorization failure
+// IsAuth reports whether err is an authentication/authorization failure
 // (HTTP 401/403, an expired or malformed token, a protocol Unauthorized or
-// Expired session close, or a track revocation).
-func IsAuthError(err error) bool {
+// Expired session close, or a track revocation). Retrying without new
+// credentials won't help, so surface these rather than reconnect.
+func IsAuth(err error) bool {
 	native, ok := nativeError(err)
 	return ok && ffi.MoqErrorIsAuth(native)
+}
+
+// Retry is what to do after a request failed, as RetryOf answers it.
+type Retry = ffi.MoqRetry
+
+// Retry values.
+const (
+	// RetrySame: the source failed to deliver rather than judging the request (its connection
+	// dropped, its session ended, or it is going away), so asking it again may succeed.
+	RetrySame = ffi.MoqRetrySame
+	// RetryReroute: the source lost its route to the content, so only another route continues it.
+	RetryReroute = ffi.MoqRetryReroute
+	// RetryNever: the answer judged the request or what it carried (refused, not found,
+	// malformed, or a local mistake), so it repeats on every attempt.
+	RetryNever = ffi.MoqRetryNever
+)
+
+// RetryOf reports what to do after a request failed with err, or false if err
+// did not come from moq. It judges the request, not the session: a session
+// closed with any code answers RetrySame, so check IsAuth before reconnecting.
+func RetryOf(err error) (Retry, bool) {
+	native, ok := nativeError(err)
+	if !ok {
+		return 0, false
+	}
+	return ffi.MoqErrorRetry(native), true
 }
 
 // nativeError finds the error moq-ffi returned in err's chain, for moq-ffi to classify.
@@ -117,14 +138,25 @@ func nativeError(err error) (*ffi.MoqError, bool) {
 	return native, errors.As(err, &native) && native != nil
 }
 
-// ProtocolError reports the structured protocol failure, if err is one.
-//
-// The record carries the peer's session or stream scope, the verbatim wire code,
-// a known kind when recognized, and a diagnostic message.
-func ProtocolError(err error) (ffi.MoqProtocolError, bool) {
+// ProtocolError is a protocol failure carrying the peer's session or stream code.
+type ProtocolError struct {
+	// Scope is whether Code is from the session or stream registry.
+	Scope ErrorScope
+	// Code is the integer on the wire, kept verbatim. Don't re-derive it from Kind: App and
+	// Unknown each cover many codes, and the same kind is a different integer in each scope.
+	Code uint32
+	// Kind is the known kind when Code is recognized, otherwise ProtocolKindApp or ProtocolKindUnknown.
+	Kind ProtocolKind
+	// Message is a human-readable reason, for logs. Don't parse it.
+	Message string
+}
+
+// ProtocolErrorOf reports the structured protocol failure, if err is one.
+func ProtocolErrorOf(err error) (ProtocolError, bool) {
 	var proto *ffi.MoqErrorProtocol
 	if !errors.As(err, &proto) || proto == nil {
-		return ffi.MoqProtocolError{}, false
+		return ProtocolError{}, false
 	}
-	return proto.Details, true
+	d := proto.Details
+	return ProtocolError{Scope: d.Scope, Code: d.Code, Kind: d.Kind, Message: d.Message}, true
 }

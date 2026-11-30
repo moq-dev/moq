@@ -31,7 +31,7 @@ const IDENTITIES: usize = 2;
 const READERS: usize = 4;
 const PATH: &str = "room/alice";
 /// A budget spanning about three groups.
-const SHORT: Duration = Duration::from_millis(30);
+const SHORT: Duration = Duration::from_millis(3);
 
 fn frames(group: u64) -> usize {
 	1 + (group % 3) as usize
@@ -677,7 +677,7 @@ impl Model {
 		for part in parts.iter_mut() {
 			let Some(writer) = &mut part.writer else { continue };
 			while part.written < until {
-				let at = Timestamp::from_millis(group * 10 + part.written as u64).unwrap();
+				let at = Timestamp::from_millis(group).unwrap();
 				writer.write_frame(at, payload(identity, group, part.written)).unwrap();
 				part.written += 1;
 			}

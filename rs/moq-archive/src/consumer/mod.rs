@@ -14,9 +14,10 @@
 //! finds added tracks, and one LIST per track after its newest key finds new objects. That LIST
 //! covers the whole track instead once the objects added since its last whole listing outnumber
 //! the ones that listing found, and a read that finds an object gone lists the whole track at
-//! once, so a reader attached to a pruned archive indexes about what the store retains. Once the
-//! prefix holds `.end`, each track ends as recorded and refreshing stops. Without it the archive
-//! stays live, which is also how one whose producer stopped early reads.
+//! once, so a reader attached to a pruned archive indexes about what the store retains. A fetch of
+//! a group past the newest one stored waits for the recording to reach it. Once the prefix holds
+//! `.end`, each track ends as recorded and refreshing stops. Without it the archive stays live,
+//! which is also how one whose producer stopped early reads.
 //!
 //! ```no_run
 //! # async fn example(broadcast: moq_net::broadcast::Producer) -> moq_archive::Result<()> {
@@ -198,7 +199,7 @@ impl<S: ObjectStore> Consumer<S> {
 			let event = kio::wait(|waiter| {
 				for track in self.tracks.values() {
 					while let Poll::Ready(Ok(fill)) = track.dynamic.poll_requested_fill(waiter) {
-						let serve = track::serve(self.shared.clone(), track.index.clone(), fill);
+						let serve = track::serve(self.shared.clone(), track.index.clone(), track.live.reach(), fill);
 						fills.push(task(serve.boxed()));
 					}
 				}

@@ -202,7 +202,7 @@ impl Serving {
 		};
 
 		// What the grant allows, as origin handles rooted where the session dialed.
-		let token = lease.token();
+		let token = lease.granted();
 		let publish = directions
 			.publish
 			.then(|| origin.scope(&token.root, &token.subscribe.path).ok())

@@ -155,6 +155,34 @@ pub enum moq_protocol_kind {
 	MOQ_PROTOCOL_KIND_EXPIRED = 26,
 	/// The peer could not parse an authorization token.
 	MOQ_PROTOCOL_KIND_MALFORMED_AUTH_TOKEN = 28,
+	/// The peer cannot support the requested feature, token, or grant.
+	MOQ_PROTOCOL_KIND_UNSUPPORTED = 29,
+	/// A control request took too long to be answered; the stream counterpart to `TIMEOUT`.
+	MOQ_PROTOCOL_KIND_CONTROL_TIMEOUT = 30,
+	/// A group could not make room for a write, even by shedding its front, and was aborted.
+	MOQ_PROTOCOL_KIND_GROUP_TOO_LARGE = 31,
+	/// The publisher declared that no group will ever exist at these starts.
+	MOQ_PROTOCOL_KIND_SKIP = 32,
+}
+
+/// What to do after a request failed, as [`crate::moq_error_retry`] answers it. Mirrors
+/// moq-net's `Retry`, moq-ffi's `MoqRetry`, and js/net's `retry`.
+///
+/// It judges the request, not the session: a session closed with any code, an unauthorized
+/// close included, answers `SAME`, since whether the session comes back is the connection's
+/// call. A dial refused as `MOQ_ERROR_UNAUTHORIZED` or `MOQ_ERROR_FORBIDDEN` answers `NEVER`.
+#[repr(C)]
+#[expect(non_camel_case_types, reason = "C ABI type names match moq.h")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum moq_retry {
+	/// The source failed to deliver rather than judging the request, so asking it again may
+	/// succeed: its connection dropped, its session ended, or it is going away.
+	MOQ_RETRY_SAME = 1,
+	/// The source lost its route to the content, so only another route continues it.
+	MOQ_RETRY_REROUTE = 2,
+	/// The answer judged the request or what it carried, so it repeats on every attempt:
+	/// refused, not found, malformed, or a local mistake.
+	MOQ_RETRY_NEVER = 3,
 }
 
 /// A protocol failure a peer sent: scope, verbatim wire code, and recognized kind.
@@ -315,11 +343,11 @@ pub enum Error {
 
 	/// Error from the moq-audio codec layer.
 	#[error("audio error: {0}")]
-	Audio(Arc<moq_audio::Error>),
+	Audio(#[source] Arc<moq_audio::Error>),
 
 	/// Error from the moq-video codec layer.
 	#[error("video error: {0}")]
-	Video(Arc<moq_video::Error>),
+	Video(#[source] Arc<moq_video::Error>),
 
 	/// Invalid JSON passed for a catalog section.
 	#[error("json error: {0}")]
@@ -387,10 +415,16 @@ impl From<url::ParseError> for Error {
 	}
 }
 
+// A codec error wrapping a lower layer's reports that layer's code, so a lost track carries its
+// protocol code and retry verdict like every other consumer's.
 impl From<moq_audio::Error> for Error {
 	fn from(err: moq_audio::Error) -> Self {
 		match err {
 			moq_audio::Error::UnsupportedConfig(reason) => Error::UnsupportedConfig(reason),
+			moq_audio::Error::Net(err) => Error::Moq(err),
+			moq_audio::Error::Mux(err) => Error::Mux(err),
+			moq_audio::Error::Hang(err) => err.into(),
+			moq_audio::Error::TimeOverflow(err) => Error::TimestampOverflow(err),
 			err => Error::Audio(Arc::new(err)),
 		}
 	}
@@ -400,6 +434,9 @@ impl From<moq_video::Error> for Error {
 	fn from(err: moq_video::Error) -> Self {
 		match err {
 			moq_video::Error::UnsupportedConfig(reason) => Error::UnsupportedConfig(reason),
+			moq_video::Error::Net(err) => Error::Moq(err),
+			moq_video::Error::Mux(err) => Error::Mux(err),
+			moq_video::Error::TimeOverflow(err) => Error::TimestampOverflow(err),
 			err => Error::Video(Arc::new(err)),
 		}
 	}
@@ -414,8 +451,31 @@ impl From<tracing::metadata::ParseLevelError> for Error {
 impl Error {
 	/// Structured protocol details when this is a session or stream code, not a local failure.
 	pub(crate) fn protocol(&self) -> Option<moq_protocol_error> {
+		self.net().and_then(protocol_of_net)
+	}
+
+	/// What to do after a request failed with this error: moq-net's `Error::retry` verdict.
+	///
+	/// A failed dial or a session not yet up asks again; any other local failure repeats on
+	/// every attempt.
+	pub(crate) fn retry(&self) -> moq_retry {
+		match self.net().map(moq_net::Error::retry) {
+			Some(moq_net::Retry::Same) => moq_retry::MOQ_RETRY_SAME,
+			Some(moq_net::Retry::Reroute) => moq_retry::MOQ_RETRY_REROUTE,
+			Some(_) => moq_retry::MOQ_RETRY_NEVER,
+			None if matches!(self, Error::Connect(_) | Error::Offline) => moq_retry::MOQ_RETRY_SAME,
+			None => moq_retry::MOQ_RETRY_NEVER,
+		}
+	}
+
+	/// The moq-net error this one carries, at any depth.
+	fn net(&self) -> Option<&moq_net::Error> {
+		// moq-tokio forwards its moq-net error transparently, which hides it from `source`.
+		if let Error::Native(moq_tokio::Error::MoqNet(err)) = self {
+			return Some(err);
+		}
 		std::iter::successors(Some(self as &(dyn std::error::Error + 'static)), |err| err.source())
-			.find_map(|err| err.downcast_ref::<moq_net::Error>().and_then(protocol_of_net))
+			.find_map(|err| err.downcast_ref::<moq_net::Error>())
 	}
 }
 
@@ -458,6 +518,7 @@ fn session_kind(err: &moq_net::SessionError) -> moq_protocol_kind {
 		moq_net::SessionError::Version => MOQ_PROTOCOL_KIND_VERSION,
 		moq_net::SessionError::TooManyRequests => MOQ_PROTOCOL_KIND_TOO_MANY_REQUESTS,
 		moq_net::SessionError::MalformedAuthToken => MOQ_PROTOCOL_KIND_MALFORMED_AUTH_TOKEN,
+		moq_net::SessionError::Unsupported => MOQ_PROTOCOL_KIND_UNSUPPORTED,
 		moq_net::SessionError::App(_) => MOQ_PROTOCOL_KIND_APP,
 		moq_net::SessionError::Unknown(_) => MOQ_PROTOCOL_KIND_UNKNOWN,
 		_ => MOQ_PROTOCOL_KIND_UNKNOWN,
@@ -471,6 +532,7 @@ fn stream_kind(err: &moq_net::StreamError) -> moq_protocol_kind {
 		moq_net::StreamError::Internal => MOQ_PROTOCOL_KIND_INTERNAL,
 		moq_net::StreamError::Cancel => MOQ_PROTOCOL_KIND_CANCEL,
 		moq_net::StreamError::DeliveryTimeout => MOQ_PROTOCOL_KIND_DELIVERY_TIMEOUT,
+		moq_net::StreamError::ControlTimeout => MOQ_PROTOCOL_KIND_CONTROL_TIMEOUT,
 		moq_net::StreamError::GoingAway => MOQ_PROTOCOL_KIND_GOING_AWAY,
 		moq_net::StreamError::TooFarBehind => MOQ_PROTOCOL_KIND_TOO_FAR_BEHIND,
 		moq_net::StreamError::MalformedTrack => MOQ_PROTOCOL_KIND_MALFORMED_TRACK,
@@ -480,8 +542,11 @@ fn stream_kind(err: &moq_net::StreamError) -> moq_protocol_kind {
 		moq_net::StreamError::Evicted => MOQ_PROTOCOL_KIND_EVICTED,
 		moq_net::StreamError::WrongSize => MOQ_PROTOCOL_KIND_WRONG_SIZE,
 		moq_net::StreamError::FrameTooLarge => MOQ_PROTOCOL_KIND_FRAME_TOO_LARGE,
+		moq_net::StreamError::GroupTooLarge => MOQ_PROTOCOL_KIND_GROUP_TOO_LARGE,
 		moq_net::StreamError::TimestampMismatch => MOQ_PROTOCOL_KIND_TIMESTAMP_MISMATCH,
+		moq_net::StreamError::Skip => MOQ_PROTOCOL_KIND_SKIP,
 		moq_net::StreamError::Unauthorized => MOQ_PROTOCOL_KIND_UNAUTHORIZED,
+		moq_net::StreamError::NotSupported => MOQ_PROTOCOL_KIND_UNSUPPORTED,
 		moq_net::StreamError::App(_) => MOQ_PROTOCOL_KIND_APP,
 		moq_net::StreamError::Unknown(_) => MOQ_PROTOCOL_KIND_UNKNOWN,
 		_ => MOQ_PROTOCOL_KIND_UNKNOWN,
@@ -605,6 +670,74 @@ mod tests {
 			assert_eq!(error.scope, super::moq_error_scope::MOQ_ERROR_SCOPE_SESSION as u32);
 			assert_eq!(error.code, code);
 			assert_eq!(error.kind, kind as u32, "session code {code:#x}");
+		}
+	}
+
+	/// Every kind moq-net names reaches C as itself, not `UNKNOWN`.
+	#[test]
+	fn newer_codes_keep_a_known_kind() {
+		use super::moq_protocol_kind::*;
+		let session = super::from_session(&moq_net::SessionError::Unsupported);
+		assert_eq!(session.kind, MOQ_PROTOCOL_KIND_UNSUPPORTED as u32);
+		for (err, kind) in [
+			(moq_net::StreamError::ControlTimeout, MOQ_PROTOCOL_KIND_CONTROL_TIMEOUT),
+			(moq_net::StreamError::GroupTooLarge, MOQ_PROTOCOL_KIND_GROUP_TOO_LARGE),
+			(moq_net::StreamError::Skip, MOQ_PROTOCOL_KIND_SKIP),
+			(moq_net::StreamError::NotSupported, MOQ_PROTOCOL_KIND_UNSUPPORTED),
+		] {
+			assert_eq!(super::from_stream(&err).kind, kind as u32, "{err:?}");
+		}
+	}
+
+	/// A codec error wrapping a transport failure reports the transport's code, protocol, and
+	/// retry verdict, as a raw consumer's would.
+	#[test]
+	fn codec_errors_unwrap_lower_layers() {
+		use crate::ffi::ReturnCode;
+		let lost = || moq_net::Error::from(moq_net::StreamError::GoingAway);
+		for err in [
+			super::Error::from(moq_audio::Error::Net(lost())),
+			super::Error::from(moq_video::Error::Net(lost())),
+		] {
+			assert_eq!(err.code(), super::MOQ_ERROR_MOQ);
+			let protocol = err.protocol().expect("a stream code");
+			assert_eq!(
+				protocol.kind,
+				super::moq_protocol_kind::MOQ_PROTOCOL_KIND_GOING_AWAY as u32
+			);
+			assert_eq!(err.retry(), super::moq_retry::MOQ_RETRY_SAME);
+		}
+		let muxed = super::Error::from(moq_audio::Error::Mux(moq_mux::Error::Moq(lost())));
+		assert_eq!(muxed.code(), super::MOQ_ERROR_MUX);
+		assert!(muxed.protocol().is_some(), "found through the mux error's source");
+		let hang = super::Error::from(moq_audio::Error::Hang(hang::Error::Moq(lost())));
+		assert_eq!(hang.code(), super::MOQ_ERROR_MOQ);
+		let overflow = super::Error::from(moq_video::Error::TimeOverflow(moq_net::TimeOverflow));
+		assert_eq!(overflow.code(), super::MOQ_ERROR_TIMESTAMP_OVERFLOW);
+	}
+
+	/// The verdict is moq-net's wherever its error sits, a failed dial asks again, and any
+	/// other local failure repeats.
+	#[test]
+	fn retry_follows_moq_net() {
+		use super::moq_retry::*;
+		for (err, retry) in [
+			(super::Error::Moq(moq_net::Error::Unroutable), MOQ_RETRY_REROUTE),
+			(super::Error::Moq(moq_net::Error::NotFound), MOQ_RETRY_NEVER),
+			(
+				super::Error::Moq(moq_net::SessionError::Unauthorized.into()),
+				MOQ_RETRY_SAME,
+			),
+			(super::Error::Native(moq_net::Error::Cancel.into()), MOQ_RETRY_SAME),
+			(
+				super::Error::Connect(std::sync::Arc::new(anyhow::anyhow!("dial"))),
+				MOQ_RETRY_SAME,
+			),
+			(super::Error::Offline, MOQ_RETRY_SAME),
+			(super::Error::InvalidPointer, MOQ_RETRY_NEVER),
+			(super::Error::Unauthorized, MOQ_RETRY_NEVER),
+		] {
+			assert_eq!(err.retry(), retry, "{err:?}");
 		}
 	}
 

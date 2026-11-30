@@ -97,6 +97,12 @@ impl Publisher {
 		self.track().demand()
 	}
 
+	/// A handle that aborts the published track without keeping it open, for an owner that
+	/// must end it while this publisher is busy elsewhere.
+	pub fn abort_handle(&self) -> moq_net::track::AbortHandle {
+		self.track().abort_handle()
+	}
+
 	/// The published track. A frame that changes the decoder identity, such as a reopen onto
 	/// another mode or backend, moves the rendition to a newly named one.
 	fn track(&self) -> &moq_net::track::Producer {
@@ -223,7 +229,7 @@ impl Publisher {
 /// ```
 #[must_use = "dropping it releases the track and its catalog rendition"]
 pub struct Finished {
-	track: moq_mux::container::Finished<moq_mux::catalog::hang::Container, hang::catalog::VideoConfig>,
+	track: moq_mux::container::Finished<moq_mux::catalog::hang::Wire, hang::catalog::VideoConfig>,
 }
 
 impl Finished {
@@ -262,13 +268,13 @@ mod tests {
 	///
 	/// `kind` is explicit so the test picks a deterministic encoder rather than `Auto`, which on
 	/// Linux CI would try the NVENC backend and panic in cudarc on a GPU-less runner.
-	async fn roundtrip_rendition(codec: Codec, kind: encoder::Kind) -> hang::catalog::VideoConfig {
+	async fn roundtrip_rendition(codec: Codec, kind: encoder::Backend) -> hang::catalog::VideoConfig {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 
 		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
 		config.codec = codec;
-		config.kind = kind;
+		config.backend = kind;
 
 		let mut producer = Publisher::new(
 			broadcast
@@ -286,7 +292,7 @@ mod tests {
 		let rgba = vec![0x80u8; 320 * 240 * 4];
 		for i in 0..10u64 {
 			let surface = crate::Surface::rgba(&rgba, crate::Size::new(320, 240)).unwrap();
-			let frame = Frame::new(surface, Timestamp::from_micros(i * 33_333).unwrap());
+			let frame = Frame::new(Timestamp::from_micros(i * 33_333).unwrap(), surface);
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				producer.publish(&encoded).unwrap();
 			}
@@ -354,7 +360,7 @@ mod tests {
 			);
 
 		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = encoder::Kind::Software;
+		config.backend = encoder::Backend::Software;
 		let mut producer = Publisher::new(
 			track,
 			catalog.reserve().with_interval(config.effective_join()),
@@ -370,7 +376,7 @@ mod tests {
 			}
 			encoder.cut().unwrap();
 			let surface = crate::Surface::rgba(&rgba, crate::Size::new(320, 240)).unwrap();
-			let frame = Frame::new(surface, Timestamp::from_micros(timestamp).unwrap());
+			let frame = Frame::new(Timestamp::from_micros(timestamp).unwrap(), surface);
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				producer.publish(&encoded).unwrap();
 			}
@@ -386,7 +392,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let mut initial = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		initial.kind = encoder::Kind::Software;
+		initial.backend = encoder::Backend::Software;
 		let mut producer = Publisher::new(
 			broadcast
 				.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
@@ -401,12 +407,12 @@ mod tests {
 			(33_333, Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())),
 		] {
 			let mut config = config;
-			config.kind = encoder::Kind::Software;
+			config.backend = encoder::Backend::Software;
 			let mut encoder = Encoder::new(&config).unwrap();
 			encoder.cut().unwrap();
 			let rgba = vec![0x80u8; usize::try_from(config.width * config.height * 4).unwrap()];
 			let surface = crate::Surface::rgba(&rgba, crate::Size::new(config.width, config.height)).unwrap();
-			let frame = Frame::new(surface, Timestamp::from_micros(timestamp).unwrap());
+			let frame = Frame::new(Timestamp::from_micros(timestamp).unwrap(), surface);
 			for encoded in encoder.encode_all(&frame).unwrap() {
 				producer.publish(&encoded).unwrap();
 			}
@@ -434,7 +440,7 @@ mod tests {
 
 		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
 		// Software (openh264) so the test is deterministic and never touches a hardware backend.
-		config.kind = encoder::Kind::Software;
+		config.backend = encoder::Backend::Software;
 		let mut selected = config.probe().await.unwrap();
 		selected.container = hang::catalog::Container::Loc;
 		selected.preference = -1;
@@ -464,7 +470,7 @@ mod tests {
 		let mut config = Config::new(1920, 1080, crate::FrameRate::new(30, 1).unwrap());
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_mbps(6));
 		// Software (openh264) so the test is deterministic and never touches a hardware backend.
-		config.kind = encoder::Kind::Software;
+		config.backend = encoder::Backend::Software;
 		let _producer = Publisher::new(
 			broadcast
 				.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
@@ -507,7 +513,7 @@ mod tests {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
 		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		config.kind = encoder::Kind::Software;
+		config.backend = encoder::Backend::Software;
 		let track = broadcast
 			.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
@@ -521,7 +527,7 @@ mod tests {
 		let mut encoder = Encoder::new(&config).unwrap();
 		let rgba = vec![0x80u8; 320 * 240 * 4];
 		let surface = crate::Surface::rgba(&rgba, crate::Size::new(320, 240)).unwrap();
-		let frame = Frame::new(surface, Timestamp::from_micros(0).unwrap());
+		let frame = Frame::new(Timestamp::from_micros(0).unwrap(), surface);
 		for encoded in encoder.encode_all(&frame).unwrap() {
 			producer.publish(&encoded).unwrap();
 		}
@@ -536,7 +542,7 @@ mod tests {
 	async fn h264_roundtrip_publishes_avc3() {
 		// Software (openh264) so the test is deterministic and never touches a
 		// hardware backend.
-		let config = roundtrip_rendition(Codec::H264, encoder::Kind::Software).await;
+		let config = roundtrip_rendition(Codec::H264, encoder::Backend::Software).await;
 		assert_eq!(config.reorder, Some(0));
 		assert_eq!(config.coded_width, Some(320));
 		assert_eq!(config.coded_height, Some(240));
@@ -547,7 +553,7 @@ mod tests {
 	#[cfg(apple)]
 	#[tokio::test]
 	async fn h265_roundtrip_publishes_hev1() {
-		let config = roundtrip_rendition(Codec::H265, encoder::Kind::Hardware).await;
+		let config = roundtrip_rendition(Codec::H265, encoder::Backend::Hardware).await;
 		assert_eq!(config.coded_width, Some(320));
 		assert_eq!(config.coded_height, Some(240));
 	}
@@ -644,7 +650,7 @@ mod finished {
 					let mut producer = Publisher::new(track, catalog.reserve(), rendition.clone()).unwrap();
 					for pts in [0, 33_333] {
 						let pts = moq_net::Timestamp::from_micros(pts).unwrap();
-						producer.publish(&Encoded::new(keyframe(), pts, true)).unwrap();
+						producer.publish(&Encoded::new(pts, keyframe(), true)).unwrap();
 					}
 					producer.finish().unwrap()
 				})

@@ -51,6 +51,8 @@ export class Producer<T> {
 	#unwatch?: () => void;
 	// A scale-less refresh that waits for a key past the newest group's, which the next write answers.
 	#deferred = false;
+	// Whether the track already ended, cleanly or not, so a later finish or abort changes nothing.
+	#closed = false;
 
 	constructor(config: Producer.Config<T>) {
 		this.#track = config.track;
@@ -207,7 +209,16 @@ export class Producer<T> {
 		return this;
 	}
 
+	/**
+	 * Abort the track with `err`, so readers see the cause rather than a clean end. Idempotent, and
+	 * a no-op after {@link finish}.
+	 */
+	abort(err: Error): void {
+		this.#close(err);
+	}
+
 	#close(abort?: Error): void {
+		if (this.#closed) return;
 		this.#unwatch?.();
 		this.#unwatch = undefined;
 		if (abort) this.#group?.abort(abort);
@@ -223,6 +234,8 @@ export class Producer<T> {
 			this.#track.finish();
 			this.#track.close();
 		}
+		// Terminal only once the track ended, so an abort after a failed finish still reaches readers.
+		this.#closed = true;
 	}
 }
 

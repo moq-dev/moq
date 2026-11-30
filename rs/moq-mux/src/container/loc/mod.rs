@@ -23,7 +23,11 @@ impl Wire {
 	/// The bytes preceding a frame's payload: its property block.
 	pub(crate) fn prefix(&self, timestamp: Timestamp) -> crate::Result<bytes::Bytes> {
 		let timestamp = timestamp.convert(DEFAULT_TIMESCALE).map_err(hang::Error::from)?;
-		Ok(moq_loc::encode(timestamp.value(), &[])?)
+		Ok(moq_loc::encode(&moq_loc::Frame {
+			timestamp: timestamp.value(),
+			timescale: None,
+			payload: bytes::Bytes::new(),
+		})?)
 	}
 }
 
@@ -35,7 +39,11 @@ impl Container for Wire {
 			// LOC's wire format omits per-frame timescale by convention; the catalog
 			// default is microseconds, so convert at the boundary.
 			let timestamp = frame.timestamp.convert(DEFAULT_TIMESCALE).map_err(hang::Error::from)?;
-			let data = moq_loc::encode(timestamp.value(), &frame.payload)?;
+			let data = moq_loc::encode(&moq_loc::Frame {
+				timestamp: timestamp.value(),
+				timescale: None,
+				payload: frame.payload.clone(),
+			})?;
 
 			// The property carries the presentation time, and the transport the newest so far
 			// (converted to the track's timescale), which never decreases within a group.
@@ -56,13 +64,7 @@ impl Container for Wire {
 		}
 
 		let loc = moq_loc::decode(frame.payload)?;
-		// `loc.timescale == Some(0)` is a malformed wire (caught by moq_loc::decode itself),
-		// so any Some(_) we see here is non-zero. Falling back to the catalog default
-		// keeps this code path infallible.
-		let scale = loc
-			.timescale
-			.and_then(|s| Timescale::new(s).ok())
-			.unwrap_or(DEFAULT_TIMESCALE);
+		let scale = loc.timescale.unwrap_or(DEFAULT_TIMESCALE);
 		let timestamp = Timestamp::new(loc.timestamp, scale).map_err(hang::Error::from)?;
 
 		Ok(vec![Frame {

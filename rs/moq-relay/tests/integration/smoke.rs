@@ -65,7 +65,8 @@ async fn build_web_with(web_config: web::Config, cluster: cluster::Cluster) -> w
 		.init("test", &moq_tokio::tls::Connect::default(), false)
 		.expect("auth init");
 
-	web::Web::new(auth, cluster, crate::certificates(), web_config)
+	web::Builder::new(auth, cluster, crate::certificates(), web_config)
+		.build()
 		.bind()
 		.expect("bind web listeners")
 }

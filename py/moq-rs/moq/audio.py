@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 
+from moq_ffi import MoqAudioCodec as Codec
 from moq_ffi import (
     MoqAudioConsumer,
     MoqAudioDecoderOutput,
@@ -17,6 +18,8 @@ from moq_ffi import (
     MoqAudioProducerOptions,
     MoqAudioRead,
 )
+from moq_ffi import MoqAudioEncoderInput as EncoderInput
+from moq_ffi import MoqAudioSampleFormat as SampleFormat
 
 from ._read import End, Gap, _end, _gap
 from ._records import Delay, Timestamp
@@ -25,9 +28,6 @@ from .media import Audio, AudioInit, CatalogProducer, DecodeStart
 from .publish import TrackDemand, TrackRequest
 from .session import Allocator, Reservation
 from .subscribe import BroadcastConsumer
-from .types import AudioCodec as Codec
-from .types import AudioEncoderInput as EncoderInput
-from .types import AudioSampleFormat as SampleFormat
 
 Packet = MoqAudioPacket
 """One encoded payload from an :class:`Encoder`."""

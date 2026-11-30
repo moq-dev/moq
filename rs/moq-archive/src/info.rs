@@ -1,4 +1,5 @@
 use bytes::Bytes;
+use moq_net::Timescale;
 use serde::{Deserialize, Serialize};
 
 use crate::path::check_id;
@@ -6,12 +7,13 @@ use crate::{Error, Result, VERSION};
 
 /// Immutable track properties stored at `<encoded-track>/.info`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Info {
 	/// The publisher's track priority, higher first.
 	pub priority: i8,
-	/// Units per second for this track's timestamps, 1 through 2^53 - 1, or `None` when the track
+	/// Units per second for this track's timestamps, at most 2^53 - 1, or `None` when the track
 	/// is untimed and its frames store no timestamps.
-	pub timescale: Option<u64>,
+	pub timescale: Option<Timescale>,
 }
 
 /// [`Info`] as stored, with the format version. Unknown members are ignored, so a later writer
@@ -26,7 +28,9 @@ struct Stored {
 
 impl Info {
 	/// The properties `priority` and `timescale`, `None` for an untimed track.
-	pub fn new(priority: i8, timescale: Option<u64>) -> Result<Self> {
+	///
+	/// Refuses a timescale past 2^53 - 1, which JSON would not keep exact.
+	pub fn new(priority: i8, timescale: Option<Timescale>) -> Result<Self> {
 		let info = Self { priority, timescale };
 		info.validate()?;
 		Ok(info)
@@ -38,7 +42,7 @@ impl Info {
 		let stored = Stored {
 			version: VERSION,
 			priority: self.priority,
-			timescale: self.timescale,
+			timescale: self.timescale.map(Timescale::as_u64),
 		};
 		Ok(Bytes::from(serde_json::to_vec(&stored)?))
 	}
@@ -55,20 +59,16 @@ impl Info {
 			return Err(Error::Version(version));
 		}
 		let stored: Stored = serde_json::from_slice(bytes)?;
-		let info = Self {
-			priority: stored.priority,
-			timescale: stored.timescale,
-		};
-		info.validate()?;
-		Ok(info)
+		let timescale = stored
+			.timescale
+			.map(|timescale| Timescale::new(timescale).map_err(|_| Error::Timescale(timescale)))
+			.transpose()?;
+		Self::new(stored.priority, timescale)
 	}
 
 	fn validate(&self) -> Result<()> {
 		if let Some(timescale) = self.timescale {
-			if timescale == 0 {
-				return Err(Error::Timescale(timescale));
-			}
-			check_id(timescale).map_err(|_| Error::Timescale(timescale))?;
+			check_id(timescale.as_u64()).map_err(|_| Error::Timescale(timescale.as_u64()))?;
 		}
 		Ok(())
 	}
@@ -79,9 +79,13 @@ mod tests {
 	use super::*;
 	use crate::ID_MAX;
 
+	fn scale(units: u64) -> Option<Timescale> {
+		Some(Timescale::new(units).unwrap())
+	}
+
 	#[test]
 	fn roundtrip() {
-		let info = Info::new(0, Some(1_000_000)).unwrap();
+		let info = Info::new(0, scale(1_000_000)).unwrap();
 		let bytes = info.encode().unwrap();
 		assert_eq!(bytes.as_ref(), br#"{"version":2,"priority":0,"timescale":1000000}"#);
 		assert_eq!(Info::decode(&bytes).unwrap(), info);
@@ -102,7 +106,7 @@ mod tests {
 			info,
 			Info::decode(br#"{ "version": 2, "priority": 7, "timescale": 1000 }"#).unwrap()
 		);
-		assert_eq!(info, Info::new(7, Some(1000)).unwrap());
+		assert_eq!(info, Info::new(7, scale(1000)).unwrap());
 	}
 
 	#[test]
@@ -145,10 +149,9 @@ mod tests {
 
 	#[test]
 	fn timescale_bounds() {
-		assert!(Info::new(0, Some(1)).is_ok());
-		assert!(Info::new(0, Some(ID_MAX)).is_ok());
-		assert!(matches!(Info::new(0, Some(0)), Err(Error::Timescale(0))));
-		assert!(matches!(Info::new(0, Some(ID_MAX + 1)), Err(Error::Timescale(_))));
+		assert!(Info::new(0, scale(1)).is_ok());
+		assert!(Info::new(0, scale(ID_MAX)).is_ok());
+		assert!(matches!(Info::new(0, scale(ID_MAX + 1)), Err(Error::Timescale(_))));
 		assert!(matches!(
 			Info::decode(br#"{"version":2,"priority":0,"timescale":0}"#),
 			Err(Error::Timescale(0))
@@ -159,7 +162,7 @@ mod tests {
 	#[test]
 	fn unknown_members_are_ignored() {
 		let info = Info::decode(br#"{"version":2,"priority":1,"timescale":90000,"label":{"en":"x"}}"#).unwrap();
-		assert_eq!(info, Info::new(1, Some(90000)).unwrap());
+		assert_eq!(info, Info::new(1, scale(90000)).unwrap());
 	}
 
 	#[test]

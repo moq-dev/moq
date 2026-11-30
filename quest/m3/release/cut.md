@@ -29,6 +29,9 @@ web-transport's `^0.3` never resolves to the new API.
 `MIGRATE.md` entries break its API, so set `rs/kio` to 0.7.0, `kio-macros` above
 0.1.0 if it changed, and raise the workspace `kio` and `kio-macros` requirements to
 match before publishing either or a crate that depends on them.
+`moq-opus` is exempt too, until [opus-safe](/quest/m3/opus-safe/README.md) replaces its
+c2rust surface. crates.io had no `moq-opus` on 2026-11-29, so it first publishes at its own
+`0.1.x`, before `moq-audio`; once published, check it against the registry like kio.
 Also before publishing, recreate the npm trusted publishers of `@moq/clock`,
 `@moq/libav`, `@moq/stats`, and `@moq/video`, which were claimed as `0.0.0`
 placeholders on 2026-11-24. npm expires a trusted publisher that no OIDC
@@ -157,7 +160,7 @@ From the 2026-10-25 pre-cut run:
   delivery order flipped to newest-first (`Group Order`), which was omitted from its PR title (`!`)
   and would otherwise be missed by automated migration generation (found 2026-11-28, design-gate audit).
 - Before cutting `0.22.0`, verify the `release`-line Go proxy prerequisites from
-  [Go module proxy](/quest/m0/go-module-proxy.md): [moq-dev/moq#9844](https://github.com/moq-dev/moq/pull/9844)
+  [Go module proxy](/quest/m3/go-module-proxy.md): [moq-dev/moq#9844](https://github.com/moq-dev/moq/pull/9844)
   is on `release` (`git show origin/release:sh/go/ffi-origin.sh` succeeds), `go.moq.dev`'s `@v/list`
   explicitly lists `v0.4.28` and any later mirror-only `moq-ffi` tags (so an interrupted upload whose
   `.info` already exists cannot hide a missing `@v/list` entry from a rerun of `backfill`), and
@@ -323,8 +326,6 @@ candidate:
 ## Required
 
 - [Breaking release readiness](/quest/m2/README.md) - code, protocol and package proofs
-- [Remove checks: write from self-hosted queue reporting and drop gh-readonly-queue from cache-write](/quest/m0/queue-report-isolation.md) - removes `checks: write` from shared PR runners and `gh-readonly-queue` from `cache-write`
-- [maven.moq.dev serves Kotlin, from 0.4.28 on](/quest/m0/kt-maven-b2.md) - the cut's Kotlin release has a repository with no monthly size limit
 - [Migration audit](/quest/m3/release/migrate-audit.md) - every break on the cut PR has its MIGRATE.md entry
 - [API shape review](/quest/m3/release/api-review.md) - every new or changed public API was reviewed for a better shape, and approved changes landed
 - [Feature review](/quest/m3/release/feature-review.md) - every major work line since the last release was judged end to end, and its follow-ups landed

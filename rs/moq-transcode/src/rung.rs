@@ -113,8 +113,8 @@ impl Rung {
 		Pipeline::new(self, session).await
 	}
 
-	fn container(&self) -> Result<moq_mux::catalog::hang::Container, Error> {
-		Ok(moq_mux::catalog::hang::Container::try_from(&self.config)?)
+	fn container(&self) -> Result<moq_mux::catalog::hang::Wire, Error> {
+		Ok(moq_mux::catalog::hang::Wire::try_from(&self.config)?)
 	}
 
 	/// An encoder producing this rung's rendition, scaling what it is fed to the
@@ -767,14 +767,18 @@ async fn fetch(rung: &Rung, fill: &moq_net::track::FillGroups, sequence: u64, li
 	// A reader's time start asks for the group containing the time, which may start below it, as
 	// far down as the fill's floor. The key alone names no group there, so the source places it.
 	let time = fill.is_time_start() && sequence == fill.start().group && fill.floor() < sequence;
+	// A key past the source's newest group waits for the source to produce it.
+	let newest = track.clone().poll_largest(&kio::Waiter::noop());
+	let ahead = matches!(newest, std::task::Poll::Ready(Some(largest)) if sequence > largest.group);
 	let mut retire = rung.retire.clone();
 	let located = tokio::select! {
 		biased;
 		_ = fill.unwanted(sequence) => return abandon(sequence),
 		located = locate(&track, fill, sequence, time) => located,
-		// Placing a time waits on the source's next group while it holds none, which a retired
-		// rung's drain can't. Nothing says the source lacks it, so it is refused, not dropped.
-		() = retire.fired(), if time => {
+		// Placing a time waits on the source's next group while it holds none, and a key past its
+		// newest group on the source producing it, which a retired rung's drain can't. Nothing
+		// says the source lacks it, so it is refused, not dropped.
+		() = retire.fired(), if time || ahead => {
 			refuse(moq_net::Error::Cancel);
 			return Ok(());
 		}
@@ -1049,7 +1053,7 @@ fn abandon(sequence: u64) -> Result<(), Error> {
 /// feed instead; see [`live`].)
 async fn transcode_group(
 	pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	source: &mut moq_net::group::Consumer,
 	mut output: Writing,
 	active: &crate::active::Guard,
@@ -1071,7 +1075,7 @@ async fn transcode_group(
 
 async fn transcode_group_inner(
 	mut pipeline: Pipeline,
-	container: &moq_mux::catalog::hang::Container,
+	container: &moq_mux::catalog::hang::Wire,
 	source: &mut moq_net::group::Consumer,
 	output: &mut moq_net::group::Producer,
 	active: &crate::active::Guard,
@@ -1400,8 +1404,14 @@ mod tests {
 			config,
 			scale: hang::container::TIMESCALE,
 			transcode: crate::Config {
-				encoder: moq_video::encode::Kind::Software,
-				decoder: moq_video::decode::Kind::Software,
+				encoder: crate::Encoder {
+					backend: moq_video::encode::Backend::Software,
+					..Default::default()
+				},
+				decoder: crate::Decoder {
+					backend: moq_video::decode::Backend::Software,
+					..Default::default()
+				},
 				..Default::default()
 			},
 			active,
@@ -1443,8 +1453,8 @@ mod tests {
 		let active = rung.active.attach(&rung.rendition);
 		let encoded = |ms| {
 			moq_video::encode::Encoded::new(
-				bytes::Bytes::from_static(b"x"),
 				moq_net::Timestamp::from_millis(ms).unwrap(),
+				bytes::Bytes::from_static(b"x"),
 				false,
 			)
 		};
@@ -1612,6 +1622,112 @@ mod tests {
 			.expect("the fill is done")
 			.unwrap()
 			.unwrap();
+		drop(video);
+	}
+
+	/// A fetch of a key past the source's newest group waits for the source to produce it, but a
+	/// retired rung's drain can't: the fetch is refused, not named lost, and the drain finishes.
+	#[tokio::test(start_paused = true)]
+	async fn a_retired_fill_refuses_a_group_past_the_source_edge() {
+		let (rung, source, retire) = idle_rung();
+		let video = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		// The source's handler leaves a group it has yet to produce unanswered, as a recording does.
+		let source_fills = video.requests();
+		video
+			.append_group(moq_net::Timestamp::from_micros(0).unwrap(), bytes::Bytes::new())
+			.unwrap()
+			.finish()
+			.unwrap();
+
+		let output = moq_net::broadcast::Info::default().produce();
+		let track = output
+			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let fills = track.requests();
+		let consumer = track.consume();
+		let fetching = tokio::spawn(async move { consumer.fetch_group(1, None).await.map(drop) });
+		let fill = fills.requested_fill().await.unwrap();
+		assert_eq!((fill.start().group, fill.end()), (1, 2));
+
+		let (drainer, draining) = Retire::channel();
+		let mut tasks = tokio::task::JoinSet::new();
+		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+		let asked = source_fills.requested_fill().await.unwrap();
+		assert_eq!(asked.start().group, 1);
+		let wait = std::time::Duration::from_secs(5);
+		assert!(
+			kio::clock::timeout(wait, tasks.join_next()).await.is_err(),
+			"the fill waits for the source's group"
+		);
+
+		retire.send(true).unwrap();
+		drainer.send(true).unwrap();
+		kio::clock::timeout(wait, tasks.join_next())
+			.await
+			.expect("the drain finishes")
+			.unwrap()
+			.unwrap();
+		let fetched = kio::clock::timeout(wait, fetching)
+			.await
+			.expect("the fetch is answered")
+			.unwrap();
+		assert!(
+			matches!(fetched, Err(moq_net::Error::Cancel)),
+			"refused, not lost: {fetched:?}"
+		);
+		drop((asked, video));
+	}
+
+	/// With the source's edge unknown, a retired rung's drain keeps waiting on a fetch's source
+	/// group only while a reader still wants it: once the viewer leaves, the lookup ends, the
+	/// source's fill is withdrawn, and the drain finishes.
+	#[tokio::test(start_paused = true)]
+	async fn a_retired_fill_waiting_on_an_unknown_source_edge_ends_once_its_reader_leaves() {
+		let (rung, source, retire) = idle_rung();
+		// The source holds nothing yet, so its edge is unknown, and its handler leaves a group it
+		// has yet to produce unanswered.
+		let video = source
+			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let source_fills = video.requests();
+
+		let output = moq_net::broadcast::Info::default().produce();
+		let track = output
+			.create_track("video/120p", hang::container::track_info(hang::catalog::PRIORITY.video))
+			.unwrap();
+		let fills = track.requests();
+		let consumer = track.consume();
+		let fetching = tokio::spawn(async move { consumer.fetch_group(25, None).await.map(drop) });
+		let fill = fills.requested_fill().await.unwrap();
+		assert_eq!((fill.start().group, fill.end()), (25, 26));
+
+		let (drainer, draining) = Retire::channel();
+		let mut tasks = tokio::task::JoinSet::new();
+		spawn_fill(&mut tasks, rung, fill, Arc::new(Semaphore::new(1)), draining);
+		let mut asked = source_fills.requested_fill().await.unwrap();
+		assert_eq!(asked.start().group, 25);
+
+		retire.send(true).unwrap();
+		drainer.send(true).unwrap();
+		let wait = std::time::Duration::from_secs(60);
+		assert!(
+			kio::clock::timeout(wait, tasks.join_next()).await.is_err(),
+			"the drain waits for the source's group while the viewer wants it"
+		);
+
+		fetching.abort();
+		assert!(fetching.await.unwrap_err().is_cancelled());
+		kio::clock::timeout(wait, tasks.join_next())
+			.await
+			.expect("the drain finishes once the viewer leaves")
+			.unwrap()
+			.unwrap();
+		let withdrawn = async { while asked.wanted_changed().await.is_some() {} };
+		kio::clock::timeout(wait, withdrawn)
+			.await
+			.expect("the source's fill is withdrawn");
 		drop(video);
 	}
 
@@ -2071,8 +2187,8 @@ mod tests {
 		let frame = |color: Color, micros| {
 			let i420 = moq_video::I420::new(size, vec![128; size.pixels() as usize * 3 / 2]).unwrap();
 			moq_video::Frame::new(
-				moq_video::Surface::I420(i420.with_color(color)),
 				moq_net::Timestamp::from_micros(micros).unwrap(),
+				moq_video::Surface::I420(i420.with_color(color)),
 			)
 		};
 		let pq = Color {
@@ -2116,8 +2232,8 @@ mod tests {
 		let hd = moq_video::Size::new(1280, 720);
 		let i420 = moq_video::I420::new(hd, vec![128; hd.pixels() as usize * 3 / 2]).unwrap();
 		let frame = moq_video::Frame::new(
-			moq_video::Surface::I420(i420),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			moq_video::Surface::I420(i420),
 		);
 
 		let mut encoder = Encoder::default();
@@ -2192,13 +2308,13 @@ mod tests {
 		// The second frame cannot be expressed in the container's timescale, so it
 		// fails to write while the first is already on the group.
 		let good = moq_video::encode::Encoded::new(
-			Bytes::from_static(b"hello"),
 			moq_net::Timestamp::from_micros(0).unwrap(),
+			Bytes::from_static(b"hello"),
 			true,
 		);
 		let bad = moq_video::encode::Encoded::new(
-			Bytes::from_static(b"world"),
 			moq_net::Timestamp::from_secs(1 << 60).unwrap(),
+			Bytes::from_static(b"world"),
 			false,
 		);
 

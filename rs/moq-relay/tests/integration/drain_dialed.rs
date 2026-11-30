@@ -68,7 +68,7 @@ impl Node {
 				leases.push(lease);
 			}
 		});
-		let port = relay.addr().expect("bound UDP").port();
+		let port = relay.quic_addr().expect("bound UDP").port();
 		let stats = relay.cluster().stats.clone();
 		let origin = relay.cluster().origin.clone();
 		let trigger = relay.shutdown_trigger().clone();
