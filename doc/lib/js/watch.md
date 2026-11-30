@@ -141,7 +141,8 @@ it fits with a tenth of its slack under the cap to spare, so one hovering at the
 cap doesn't flicker in and out. The group compares the members' `sync.clock`s with each other only, never
 with the viewer's clock, so a viewer whose clock is off or steps changes
 nothing. `delay="instant"` is refused on
-`<moq-sync>`. A `<moq-watch>` inside one with `delay="instant"` or a `lookahead`
+`<moq-sync>`: like an invalid `delay` or `cap` there, it reports an `error`
+event and the last valid value stays in force. A `<moq-watch>` inside one with `delay="instant"` or a `lookahead`
 reports a browser `error` event, as invalid markup does, and plays alone until
 it drops them or leaves, since
 a shared timeline can honor neither. A `<moq-sync>` whose `delay` exceeds its `cap` fits no one, so its
