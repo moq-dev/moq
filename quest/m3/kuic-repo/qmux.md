@@ -3,7 +3,7 @@
 ## Goal
 
 `rs/qmux` lives in moq-dev/kuic with its history, published on crates.io
-with a trusted publisher on its own version line. moq-tokio and moq-uring
+with a trusted publisher on its own version line. moq-tokio and moq-relay
 depend on it by crates.io version, and the QMux quests live in kuic's quest
 tree.
 
@@ -11,9 +11,10 @@ tree.
 
 - `git filter-repo --path rs/qmux`; it keeps its name and version line.
   `@moq/qmux` stays in this repository.
-- Quests that change only qmux move, such as
-  [qmux-consolidation/core](/quest/m4/qmux-consolidation/core.md); those
-  that also change moq-tokio, moq-uring, or `js/qmux` stay here.
+- Quests that change only qmux move, under the README's rules for
+  `Required` links: [qmux-consolidation/core](/quest/m4/qmux-consolidation/core.md)
+  stays while `handles` and `verify` here require it. Those that also change
+  moq-tokio, moq-relay, or `js/qmux` stay here.
 
 Public API: none; the crate publishes from another repository. Wire: none.
 

@@ -9,7 +9,8 @@ moq-relay depend on them by crates.io version, and the transport quests are
 planned in kuic's quest tree, where they run in parallel with this
 repository's work.
 
-Non-goals: moving `kio` or `moq-crypto`, which kuic takes from crates.io;
+Non-goals: moving `kio` or `moq-crypto`, which kuic and qmux take from
+crates.io;
 moving moq-tokio or moq-uring, the runtimes that drive these crates; moving
 `js/qmux` (`@moq/qmux`), which stays in this repository's JS workspace.
 
@@ -36,11 +37,12 @@ repositories):
   brings all of them. The name groups it with kuic in search, and nothing
   has published under it yet.
 - ✅ qmux drops its `moq-net` dependency by exposing its own session API that
-  moq-tokio and moq-uring adapt, as they adapt kuic in `quic/web` (rejected: a
+  moq-tokio and moq-relay adapt, as moq-tokio adapts kuic in `quic/web` (rejected: a
   shared crate for `moq_net::transport`, which would make moq-net depend on
   the kuic repository, or qmux depend back on moq; keeping qmux here). This
-  also lets [qmux-consolidation](/quest/m4/qmux-consolidation/README.md)
-  unify qmux and kuic inside one repository.
+  also puts [qmux-consolidation](/quest/m4/qmux-consolidation/README.md)'s
+  sans-IO core unification inside one repository; its handle and
+  conformance children span both and are re-planned for the split.
 
 Agent decisions:
 
@@ -50,19 +52,31 @@ Agent decisions:
   kongest, and they change together), [kuic-sock](/quest/m3/kuic-repo/kuic-sock.md),
   and [qmux](/quest/m3/kuic-repo/qmux.md) after its
   [own API](/quest/m3/kuic-repo/qmux-api.md).
-- kuic takes `kio` and `moq-crypto` (175 lines of rind glue) from crates.io.
-  Both are published and slow-moving, so no third repository is needed.
+- kuic and qmux take `kio` and `moq-crypto` (175 lines of rind glue) from
+  crates.io, so no third repository is needed. `kio` already keeps its own
+  version line; `moq-crypto` rides moq's shared minor and was unpublished in
+  2026-11, so [the kuic move](/quest/m3/kuic-repo/kuic.md) first gives it its
+  own version line and publishes it.
 - `js/qmux` stays: it lives in the JS workspace beside `@moq/net`, and
   qmux-consolidation's Rust-to-JS conformance check reads it from this
   repository's checkout.
 - A quest moves to kuic's tree when its Goal changes only moved crates; one
   that also changes moq-tokio, moq-uring, or moq-relay stays here and names
-  its kuic prerequisite. Each move quest sorts its own crate's quests against
-  the code at move time.
+  its kuic prerequisite. A quest also stays here while a quest staying here
+  lists it under `Required`, or it lists one staying here, since `Required`
+  can't cross repositories; it moves once that link clears. A quest covering
+  both sides, such as the [quinn vendor sync](/quest/m3/vendor-sync/quinn.md),
+  is split so each repository keeps its part. Each move quest sorts its own
+  crate's quests against the code at move time.
+- Each move PR removes its crate from this repository's `version.json`
+  exemptions, [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md),
+  and the [feature review](/quest/m3/release/feature-flags.md)'s lists in the
+  same PR, since `just version` rejects an exemption for a crate outside the
+  workspace.
 
 This README's own work, once every child has merged: confirm `rs/` holds
-none of the moved crates, and drop them from this repository's
-`version.json` exemptions, release workflow, and Dependabot groups.
+none of the moved crates and nothing in this repository still names them
+except as crates.io dependencies.
 
 ## Required
 

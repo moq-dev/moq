@@ -14,11 +14,19 @@ depend on `kuic-sock` by version, and `moq-sock` gets a final pointer release.
   [retired names](/quest/m3/release/retired-names.md).
 - `demux` (QUIC beside the WebRTC media path) and `fd` (socket handoff) go
   with it: neither depends on MoQ.
+  [SRT on the shared socket](/quest/m3/one-port/srt-demux.md) and
+  [uring-demux](/quest/m3/uring-demux.md) extend `demux`; whichever hasn't
+  landed by the move lands its `demux` part in kuic-sock first.
+- `udp`'s part of the [quinn vendor sync](/quest/m3/vendor-sync/quinn.md)
+  moves with it.
 - Quests that change only moq-sock move to kuic's tree, such as
   [the AF_XDP backend](/quest/m5/userspace-tcp/xdp.md) if it still lives in
   moq-sock at move time.
 
-Public API: breaking rename, `moq_sock` becomes `kuic_sock` with the same API.
+Public API: breaking rename, `moq_sock` becomes `kuic_sock` with the same
+API. moq-tokio breaks too: `Workers::from_group` takes and `Workers::sockets`
+returns `moq_sock::shard::Bound`, so the PR's Impact section names those and
+any moq-uring or moq-relay API that exposes moq-sock types.
 Wire: none.
 
 ## Required

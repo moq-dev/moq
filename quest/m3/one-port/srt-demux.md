@@ -9,9 +9,10 @@ broadcast instead of finishing it as if the peer had shut down.
 
 ## Plan
 
-The fork is kodecs's `kodecs-srt` (decided 2026-11-30): its driver takes the
-demuxed socket through `kodecs-srt`'s API, landed in kodecs first, and the close
-cause goes in `kodecs-srt`'s state machine.
+The fork is kodecs's `kodecs-srt` (decided 2026-11-30): its sans-io state
+machines live there, while the driver that feeds them stays in `moq-srt` and
+moves onto the demuxed socket here. A close cause recorded in the state
+machine lands in `kodecs-srt` first.
 
 Decided 2026-11-28 (maintainer, `/quest-import` of
 [moq-dev/moq#9776](https://github.com/moq-dev/moq/issues/9776)): ✅ the driver
