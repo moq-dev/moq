@@ -157,11 +157,13 @@ The seam's PR cannot show this cost, so this one gates it, with
   each in glibc's allocator: `endpoint_route` at 256 connections 9.6%, and
   `connection_blocked` at churn 16 3.3%. Two routes of different sizes may
   want a box; count it both ways before choosing.
-- Attribute a hardware row before tuning it. On the seam, the send rows
-  read 9% to 11% more cycles per instruction in the stripped bench builds
-  with 0.6% more instructions. The refills moved into code the seam never
-  touched (`PartialDecode::new`'s doubled), and a build of the same source
-  that kept its symbol table showed no change in cycles per instruction.
+- Attribute a hardware row before tuning it, against an A/A copy of each
+  side. On the seam, the send rows read 9% to 11% more cycles per
+  instruction than the merge-base with 0.6% more instructions, yet a
+  byte-identical copy of the head's binary read 9% fewer than the head
+  itself, and the refills had moved into code the seam never touched
+  (`PartialDecode::new`'s doubled). Copies of one binary differed by up to
+  9% here, not the 1.5% the baseline assumes.
 - Run the relay over QUIC against the merge-base (`just bench-relay
   <merge-base> quic`): its instruction footprint is many times a kuic
   bench's, so it is where a larger hot path would cost cycles first.
