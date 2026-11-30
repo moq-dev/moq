@@ -22,14 +22,13 @@ Agent decisions (2026-11-29, /quest-plan):
 - This PR moves the opus-safe epic into kodecs's quest tree, carrying its
   Plans and decisions over, and deletes it here with `quest rm`.
 - Move with history (`git filter-repo --path rs/kopus`) after
-  [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) lands. If
+  it is renamed in-tree. If
   this lands before the cut, kodecs first-publishes kopus and no moq release
   ships it; drop kopus from `version.json`'s exemptions here, since
   `just version` rejects an exemption for a package outside the workspace. Its trusted
   publisher names moq-dev/kodecs; drop kopus from
   [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md).
-- The `LICENSE-OPUS` packaging from
-  [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) now reads
+- The `LICENSE-OPUS` packaging now reads
   the notice from the published crate's source (`cargo metadata`) instead of
   `rs/kopus/LICENSE`.
 
@@ -38,4 +37,3 @@ Public API: none; the crate name and API are unchanged. Wire: none.
 ## Required
 
 - [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish kopus from
-- [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) - its exemption and `LICENSE-OPUS` packaging exist before the move rewrites them
