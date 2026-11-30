@@ -24,14 +24,14 @@ Agent decisions (2026-11-29, /quest-plan):
   Plans and decisions over, and deletes it here with `quest rm`.
 - Move with history (`git filter-repo --path rs/kopus`) after
   [k-renames](/quest/m2/k-renames.md) renames it in-tree and
-  [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) lands. If
+  moq-opus-release-config lands. If
   this lands before the cut, kodecs first-publishes kopus and no moq release
   ships it; drop kopus from `version.json`'s exemptions here, since
   `just version` rejects an exemption for a package outside the workspace. Its trusted
   publisher names moq-dev/kodecs; drop kopus from
   [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md).
 - The `LICENSE-OPUS` packaging from
-  [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) now reads
+  moq-opus-release-config now reads
   the notice from the published crate's source (`cargo metadata`) instead of
   `rs/kopus/LICENSE`.
 
@@ -41,4 +41,3 @@ Public API: none; the crate name and API are unchanged. Wire: none.
 
 - [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish kopus from
 - [k-renames](/quest/m2/k-renames.md) - renames rs/moq-opus to rs/kopus, so the move takes the final name
-- [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) - its exemption and `LICENSE-OPUS` packaging exist before the move rewrites them
