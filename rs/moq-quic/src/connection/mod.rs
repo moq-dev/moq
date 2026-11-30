@@ -4620,10 +4620,11 @@ impl Connection {
 				if abandoned.is_open() {
 					continue;
 				}
-				// Only what arrived since its last PATH_ACK: nothing trims an abandoned path's ranges,
-				// so they would otherwise ride every packet until it is freed
+				// Only one due or what arrived since its last PATH_ACK: nothing trims an abandoned
+				// path's ranges, so they would otherwise ride every packet until it is freed
 				let numbers = &mut abandoned.spaces[SpaceId::Data];
-				if !numbers.pending_acks.can_send_with_other_frames() || !numbers.pending_acks.heard_since_sent() {
+				let acks = &numbers.pending_acks;
+				if !acks.can_send_with_other_frames() || !(acks.can_send() || acks.heard_since_sent()) {
 					continue;
 				}
 				let mut ack = SentFrames::default();

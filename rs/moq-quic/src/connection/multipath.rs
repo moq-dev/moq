@@ -557,12 +557,23 @@ impl Connection {
 			return;
 		}
 		// Each ID once, above the last handled: one whose entry the peer's own connection IDs
-		// created first still needs this end's
-		let (from, max) = (mp.cids_through.0 + 1, mp.common_max());
-		for id in (from..=max.0).map(PathId) {
-			if mp.is_retired(id) {
-				continue;
+		// created first still needs this end's. The retired ones are skipped a range at a time,
+		// so the IDs walked are the unretired ones, which the path limit bounds.
+		let (from, max) = (u64::from(mp.cids_through.0) + 1, mp.common_max());
+		let end = u64::from(max.0) + 1;
+		let mut ids = tinyvec::TinyVec::<[PathId; 4]>::new();
+		let mut next = from;
+		for retired in mp.retired.iter().chain(std::iter::once(end..end)) {
+			while next < retired.start.min(end) {
+				ids.push(PathId(next as u32));
+				next += 1;
 			}
+			next = next.max(retired.end);
+			if next >= end {
+				break;
+			}
+		}
+		for id in ids {
 			if !self.cids.contains(id) {
 				self.cids.insert(
 					id,
