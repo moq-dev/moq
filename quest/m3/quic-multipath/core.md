@@ -40,9 +40,11 @@ the split of `Connection` into a core plus per-path state was measured at
 
 [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) (head
 `b2de74da6`) is this quest's PR and stays it. Its protocol work is reviewed
-and carries over; what changes is where it lives. Once
-[the route seam](/quest/m3/quic-multipath/routes.md) is on `main`, merge
-`main` into the PR's branch (no rebase) and:
+and carries over; what changes is where it lives. Its branch predates
+[moq-dev/moq#9996](https://github.com/moq-dev/moq/pull/9996), which renamed
+`rs/moq-quic` to `rs/kuic`, so the merge below also carries that rename.
+Once [the route seam](/quest/m3/quic-multipath/routes.md) is on `main`,
+merge `main` into the PR's branch (no rebase) and:
 
 - **Reused as written**: `connection/multipath.rs`, `path.rs`, the frames
   and transport parameter, the per-path nonce in moq-crypto, the multipath,
@@ -163,7 +165,7 @@ Count from a build that did not go through an incremental compile (see
 
 Verify the route change a second way: a connection that moves to the
 many-path route at negotiation sends the same bytes as one built on it, at
-every packet the move can happen on, and the moq-quic suite runs a second
+every packet the move can happen on, and the kuic suite runs a second
 time with both ends setting `max_paths`, so every single-path test also
 runs the many-path copy. A test that cannot run that way, because it counts
 frames the extra connection IDs change, says so where it opts out.
@@ -174,7 +176,7 @@ moq-lite change.
 
 ## Required
 
-- [moq-quic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - the seam the one-path and many-path copies compile from
+- [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - the seam the one-path and many-path copies compile from
 
 ## Related
 

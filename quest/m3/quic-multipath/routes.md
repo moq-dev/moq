@@ -1,8 +1,8 @@
-# [M] moq-quic compiles a connection once per route
+# [M] kuic compiles a connection once per route
 
 ## Goal
 
-A moq-quic connection runs code compiled for exactly the QUIC extensions it
+A kuic connection runs code compiled for exactly the QUIC extensions it
 negotiated. `Connection` holds one of a short list of routes, each the same
 source compiled with a different set of extensions, and takes its route when
 the peer's transport parameters arrive. A connection that negotiated no
@@ -82,7 +82,7 @@ planning PR:
   a route without an extension has no test for it, no field for it, and no
   loop over it. The prototype's conversion was +82/-23 lines in
   `connection/mod.rs` on top of PR 9897 and touched none of its roughly
-  200 path lookups. "Route" is the maintainer's word; inside moq-quic pick a name
+  200 path lookups. "Route" is the maintainer's word; inside kuic pick a name
   that cannot be read as the endpoint's CID routing.
 - **A connection takes its route when the peer's transport parameters
   arrive, and never changes it again.** It starts on the route with no
@@ -103,7 +103,7 @@ planning PR:
   own. A copy costs 45 to 130 KB of code, about a second of release build,
   and one more 1.5 second run of the suite.
 
-The rules an extension follows, to be written into `rs/moq-quic/README.md`
+The rules an extension follows, to be written into `rs/kuic/README.md`
 with this quest:
 
 1. Its state and its tests for "is this in use" hang off members it adds to
@@ -130,7 +130,7 @@ What to build:
   whole connection, so no public handle names the route.
 - The handover point: where the route with no extension stops and returns
   the rest of a datagram, exercised by a route that exists only in tests.
-- `rs/moq-quic/README.md`: the carried change, what a port from quinn has
+- `rs/kuic/README.md`: the carried change, what a port from quinn has
   to know (bodies apply as before; a new public method also needs its
   forward; a new helper on the send or receive path may need its
   attribute, which only a count shows), and the rules above.
@@ -148,7 +148,7 @@ Verify it two ways:
 - `just rs instructions compare` against `main` for those rows, from a
   build that did not go through an incremental compile: no row more than
   0.2% over. Boxing should put the handshake under.
-- The moq-quic suite passes unchanged, and a differential test drives a
+- The kuic suite passes unchanged, and a differential test drives a
   connection that changes route at each packet it can against one built on
   the target route, and finds the same bytes sent.
 
@@ -157,4 +157,4 @@ Public API: none. Wire: none.
 ## Related
 
 - [Every counted bench repeats its instruction count](/quest/m3/repeatable-instruction-counts.md) - a count through the `mbx` cargo shim moves by up to 0.7%, found planning this
-- [Slab-pooled zero-copy moq-quic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - rewrites the same hot paths, against the route once this lands
+- [Slab-pooled zero-copy kuic, concrete AEAD, and worker-fused TX](/quest/m4/relay-fast-path/quic-engine.md) - rewrites the same hot paths, against the route once this lands

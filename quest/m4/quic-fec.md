@@ -1,8 +1,8 @@
-# [M] Plan forward error correction for moq-quic on its own route
+# [M] Plan forward error correction for kuic on its own route
 
 ## Goal
 
-A plan for forward error correction in moq-quic that the maintainer has
+A plan for forward error correction in kuic that the maintainer has
 picked: its wire, what it covers, how it is negotiated, how it behaves with
 multipath, and the quests that build it. Whatever it settles, a connection
 that does not use it runs a copy of the connection with none of it compiled
@@ -18,7 +18,7 @@ second extension, and what that found has to reach whoever plans it.
 There is an experiment to start from: commit `dbd4d8d0d` on the branch
 `experiment/quic-fec`, which is in the maintainer's checkout and not
 pushed, with its own notes under "Forward error
-correction (experimental)" in its `rs/moq-quic/README.md` and simulator
+correction (experimental)" in its `rs/kuic/README.md` and simulator
 results for scattered loss and fades. It adds repair packets for stream
 data to the one `Connection`, with an encoder and a decoder tested at run
 time.
@@ -27,7 +27,7 @@ Measured 2026-11-30, planning the route seam (the planning PR's Evidence
 has the commits and commands):
 
 - **As written, it costs a connection that does not use it 1.0% to 1.9%**
-  in Callgrind instructions on moq-quic's receive, send, and handshake
+  in Callgrind instructions on kuic's receive, send, and handshake
   rows. That is the cost [multipath](/quest/m3/quic-multipath/core.md) was
   held for, so it cannot land as run-time tests on the shared connection.
 - **Behind a route, its own cost folds away.** Its thirteen touch points
@@ -70,7 +70,7 @@ the build adds.
 
 ## Required
 
-- [moq-quic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - the seam and the rules an extension follows
+- [kuic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - the seam and the rules an extension follows
 
 ## Related
 
