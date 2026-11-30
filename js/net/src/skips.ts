@@ -32,6 +32,8 @@ export class Skips {
 	// Sorted, disjoint, never adjacent.
 	#runs: Kept[] = [];
 	#revision = 0;
+	// The oldest run's learned instant, so a check that nothing is due costs no walk.
+	#oldest?: Instant;
 	readonly #expiry: Duration;
 	/** Bumped as runs are added, waking readers parked on them. */
 	readonly changed = new Signal(0);
@@ -89,17 +91,29 @@ export class Skips {
 		}
 		flush();
 		this.#runs = out;
-		if (learned) this.changed.update((n) => n + 1);
+		if (learned) {
+			this.#oldest ??= at;
+			this.changed.update((n) => n + 1);
+		}
 	}
 
-	// Forget the runs older than the idle window.
+	// Forget the runs older than the idle window, walking them only once the oldest is due.
 	#forget(at: Instant): void {
+		if (this.#oldest === undefined || !at.since(this.#oldest).gt(this.#expiry)) return;
 		this.#runs = this.#runs.filter((run) => !at.since(run.learned).gt(this.#expiry));
+		this.#age();
+	}
+
+	#age(): void {
+		let oldest: Instant | undefined;
+		for (const run of this.#runs) if (oldest === undefined || run.learned.lt(oldest)) oldest = run.learned;
+		this.#oldest = oldest;
 	}
 
 	/** The exclusive end of the skipped run holding `key`, if one does. */
 	holeEnd(key: bigint): bigint | undefined {
-		return this.#runs.find((run) => run.start <= key && key < run.end)?.end;
+		const run = this.#runs[first(this.#runs, key)];
+		return run && run.start <= key ? run.end : undefined;
 	}
 
 	/** The parts of `[start, end)` declared skipped. */
@@ -109,8 +123,9 @@ export class Skips {
 
 	/** How many keys just below `key` were declared skipped. */
 	skippedBelow(key: bigint): bigint {
-		const run = this.#runs.find((run) => run.end === key);
-		return run ? key - run.start : 0n;
+		if (key === 0n) return 0n;
+		const run = this.#runs[first(this.#runs, key - 1n)];
+		return run && run.end === key ? key - run.start : 0n;
 	}
 
 	/** The current revision, for {@link since}. */
@@ -118,22 +133,46 @@ export class Skips {
 		return this.#revision;
 	}
 
-	/** The runs of `[start, end)` changed after revision `seen`: every one when `all`. */
+	/**
+	 * The runs of `[start, end)` changed after revision `seen`: every one when `all`. Forgets the runs
+	 * past the idle window first, since every read polls this.
+	 */
 	since(seen: number, all: boolean, start: bigint, end: bigint): Run[] {
-		return clip(all ? this.#runs : this.#runs.filter((run) => run.revision > seen), start, end);
+		this.#forget(now());
+		if (all) return clip(this.#runs, start, end);
+		if (seen >= this.#revision) return [];
+		return clip(
+			this.#runs.filter((run) => run.revision > seen),
+			start,
+			end,
+		);
 	}
 
 	/** The first part of `run` still declared skipped: a run forgotten since is unknown again. */
 	held(run: Run): Run | undefined {
-		return clip(this.#runs, run.start, run.end)[0];
+		const kept = this.#runs[first(this.#runs, run.start)];
+		if (!kept || kept.start >= run.end) return undefined;
+		return { start: max(kept.start, run.start), end: min(kept.end, run.end) };
 	}
+}
+
+/** The index of the first of the sorted, disjoint `runs` ending past `key`. */
+function first(runs: readonly Run[], key: bigint): number {
+	let lo = 0;
+	let hi = runs.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if ((runs[mid] as Run).end <= key) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
 }
 
 /** The parts of `runs` within `[start, end)`. */
 function clip(runs: readonly Run[], start: bigint, end: bigint): Run[] {
 	const found: Run[] = [];
-	for (const run of runs) {
-		if (run.end <= start) continue;
+	for (let i = first(runs, start); i < runs.length; i++) {
+		const run = runs[i] as Run;
 		if (run.start >= end) break;
 		found.push({ start: max(run.start, start), end: min(run.end, end) });
 	}

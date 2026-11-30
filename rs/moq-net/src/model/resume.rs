@@ -372,10 +372,7 @@ impl Producer {
 				route.staged = None;
 			}
 		}
-		// Kept here as well as by the readers that let go of it, since no reader may hold it.
-		if let Some(outgoing) = outgoing {
-			self.skips.learn(&outgoing.skips());
-		}
+		self.keep_skips(outgoing);
 		let readers = {
 			let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
 			readers.retain(|reader| reader.strong_count() > 0);
@@ -403,8 +400,14 @@ impl Producer {
 	/// Stop serving whole groups from the parked copy: its source detached, so a fetch
 	/// resolves the current route again.
 	pub(super) fn unpark(&self) {
-		if let Ok(mut route) = self.state.write() {
-			route.parked = None;
+		let parked = self.state.write().ok().and_then(|mut route| route.parked.take());
+		self.keep_skips(parked);
+	}
+
+	/// Keep the skips `copy` declared, as the front lets go of it: no reader may hold it.
+	fn keep_skips(&self, copy: Option<track::Consumer>) {
+		if let Some(copy) = copy {
+			self.skips.learn(&copy.skips());
 		}
 	}
 
@@ -450,14 +453,15 @@ impl Producer {
 	/// Let go of the serving copy once no front will replace it and nobody reads the
 	/// track. Same generation: a reader on the copy keeps it as the serving one.
 	pub(super) fn release(self) {
+		let mut released = None;
 		if let Ok(mut route) = self.state.write() {
-			route.copy = None;
-			route.parked = None;
+			released = route.copy.take().or(route.parked.take());
 			route.spliced = None;
 			if let Phase::Finished { last: (_, copy), .. } = &mut route.phase {
 				*copy = None;
 			}
 		}
+		self.keep_skips(released);
 	}
 
 	pub(super) fn consume(&self) -> Consumer {
@@ -8190,6 +8194,30 @@ mod test {
 		drop(a);
 		let mut late = history(&logical);
 		b.finish_at(Position::group(5)).unwrap();
+		assert!(late.is_skipped(1..3));
+		assert!(drain_skips(&mut late).contains(&(1..3)));
+	}
+
+	/// A copy that learned of a skip while parked keeps it once the front lets go of it, as a
+	/// source detaching does, so a reader returning on the next route is told of it.
+	#[test]
+	fn an_unparked_copy_keeps_its_skips() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let first = unlimited(&logical);
+		write(&a, 0);
+		drop(first);
+		routes.park();
+		a.skip_groups(1..3);
+		routes.unpark();
+		drop(a);
+		let mut b = wire_copy();
+		write(&b, 3);
+		routes.serve(b.consume());
+		let mut late = history(&logical);
+		b.finish_at(Position::group(4)).unwrap();
 		assert!(late.is_skipped(1..3));
 		assert!(drain_skips(&mut late).contains(&(1..3)));
 	}

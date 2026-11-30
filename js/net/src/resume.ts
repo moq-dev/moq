@@ -603,7 +603,7 @@ class Reader implements ResumeSource {
 	#skipsSeen = 0;
 	/** The cursor and window {@link trySkip} last folded the route's skips in under. */
 	#skipsView?: string;
-	/** Runs of the route's skips folded in and not reported yet, never more than it holds. */
+	/** Runs of the route's skips folded in and not reported yet, highest first, never more than it holds. */
 	#skipsQueued: Run[] = [];
 	/** A copy that declared the track's end ran out cleanly at it, even if since let go. */
 	#settled = false;
@@ -2386,22 +2386,28 @@ class Reader implements ResumeSource {
 			.join(",")}`;
 		const skips = this.route.skips;
 		const all = this.#skipsView !== view;
-		if (all) this.#skipsQueued = [];
-		for (const run of skips.since(this.#skipsSeen, all, start, end))
-			insertRun(this.#skipsQueued, run.start, run.end);
+		const found = skips.since(this.#skipsSeen, all, start, end);
+		// Highest first, so the lowest is popped and a remainder pushed back without moving the rest.
+		if (all) {
+			this.#skipsQueued = found.reverse();
+		} else if (found.length > 0) {
+			const queued = this.#skipsQueued.reverse();
+			for (const run of found) insertRun(queued, run.start, run.end);
+			this.#skipsQueued = queued.reverse();
+		}
 		this.#skipsSeen = skips.revision;
 		this.#skipsView = view;
-		for (let run = this.#skipsQueued.shift(); run; run = this.#skipsQueued.shift()) {
+		for (let run = this.#skipsQueued.pop(); run; run = this.#skipsQueued.pop()) {
 			// A run forgotten since is unknown again, not skipped.
 			const held = skips.held(run);
 			if (!held) continue;
-			if (held.end < run.end) this.#skipsQueued.unshift({ start: held.end, end: run.end });
+			if (held.end < run.end) this.#skipsQueued.push({ start: held.end, end: run.end });
 			const [clipped] = window.runs(held.start, held.end);
 			if (!clipped) continue;
-			if (clipped.end < held.end) this.#skipsQueued.unshift({ start: clipped.end, end: held.end });
+			if (clipped.end < held.end) this.#skipsQueued.push({ start: clipped.end, end: held.end });
 			const reported = report(clipped.start, clipped.end);
 			if (!reported) continue;
-			if (reported.end < clipped.end) this.#skipsQueued.unshift({ start: reported.end, end: clipped.end });
+			if (reported.end < clipped.end) this.#skipsQueued.push({ start: reported.end, end: clipped.end });
 			return reported;
 		}
 		return undefined;

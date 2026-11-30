@@ -84,10 +84,12 @@ impl Skips {
 			let shrunk = before.saturating_sub(state.count) * RUN_OVERHEAD;
 			bill.add_paid(grown);
 			bill.sub(shrunk);
-			// The debt these bytes accrue is paid out of the older runs, lowest first.
-			if let Some(debt) = pool.accrue(grown) {
-				state.debt = state.debt.saturating_add(debt);
-			}
+			// The debt these bytes accrue is paid out of the older runs, lowest first; a pool
+			// back under its target owes nothing, whatever an earlier harvest left unpaid.
+			state.debt = match pool.accrue(grown) {
+				Some(debt) => state.debt.saturating_add(debt),
+				None => 0,
+			};
 		}
 		state.pay(floor);
 		let mut changed = state.changed.take();

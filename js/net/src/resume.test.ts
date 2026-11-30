@@ -8372,6 +8372,48 @@ test("a publisher's read of a front reports a replaced copy's skips", async () =
 });
 
 /**
+ * A skip a replaced copy declares while it drains, kept as the publisher's last read lets go of
+ * that copy, goes out before that read reports the end.
+ */
+test("a publisher's last read of a front reports a skip kept on its way to the end", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	const read = (): [bigint, bigint][] => {
+		const skips: [bigint, bigint][] = [];
+		for (let recv = hooks.tryRecvGroup(sub, true); recv.kind !== "done" && recv.kind !== "idle"; ) {
+			if (recv.kind === "drop" && recv.skip) skips.push([recv.start, recv.end]);
+			if (recv.kind === "group") recv.group.close();
+			recv = hooks.tryRecvGroup(sub, true);
+		}
+		return skips;
+	};
+	try {
+		ta.write(0n);
+		await settle();
+		read();
+		tb.write(0n);
+		front.serve(b.consume());
+		await settle();
+		ta.producer.skipGroups(1n, 4n);
+		ta.producer.finishAt({ group: 4n, frame: 0 });
+		tb.write(4n);
+		tb.producer.finishAt({ group: 5n, frame: 0 });
+		await settle();
+		expect(read()).toContainEqual([1n, 4n]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
+/**
  * A reader joining after a switch is told of the skips the copy before it declared, which the copy
  * it reads never heard of. Mirrors the Rust
  * `a_reader_joining_after_a_switch_reports_the_replaced_copys_skips`.

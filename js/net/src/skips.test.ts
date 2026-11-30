@@ -83,3 +83,15 @@ test("a harvest merges into the kept runs, leaving the runs it misses as they we
 		{ start: 20n, end: 22n },
 	]);
 });
+
+// A read forgets the runs past the idle window too, so a record nothing harvests into again does
+// not hold them for as long as its track lives.
+test("a read forgets runs older than the idle window", async () => {
+	const clock = new Manual();
+	installs.push(clock.install());
+	const skips = new Skips(Duration.secs(30));
+	skips.learn([{ start: 0n, end: 1n }]);
+	await clock.advance(Duration.secs(31));
+	expect(skips.since(0, true, 0n, 10n)).toEqual([]);
+	expect(skips.holeEnd(0n)).toBeUndefined();
+});
