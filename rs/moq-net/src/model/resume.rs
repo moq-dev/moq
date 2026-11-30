@@ -1597,13 +1597,13 @@ impl Subscriber {
 		}
 	}
 
-	/// The first group the copy serving the reader holds in a range; see
-	/// [`track::Subscriber::first_held`].
-	pub(super) fn first_held(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> Option<u64> {
+	/// Where the source starts a range on the copy serving the reader; see
+	/// [`track::Subscriber::source_start`].
+	pub(super) fn source_start(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> track::SourceStart {
 		let mut reader = self.reader();
 		match reader.poll_serving(waiter) {
-			Poll::Ready(Some(sub)) => sub.first_held(start, end, waiter),
-			_ => None,
+			Poll::Ready(Some(sub)) => sub.source_start(start, end, waiter),
+			_ => track::SourceStart::Ahead,
 		}
 	}
 

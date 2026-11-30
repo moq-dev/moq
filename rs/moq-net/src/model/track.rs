@@ -748,6 +748,18 @@ impl Anchors {
 	}
 }
 
+/// Where the track's own publisher starts a range it is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceStart {
+	/// At this group: the first it holds in the range, or the range's own start when a fill
+	/// handler restores what it misses.
+	At(u64),
+	/// Nowhere: the range lies inside the span of a group it holds whole.
+	Empty,
+	/// Not yet known: it holds no group in the range, so one may still be produced there.
+	Ahead,
+}
+
 /// How a received lite-07 copy's publisher answered the newest range asking one live join.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct JoinAnswer {
@@ -1851,6 +1863,27 @@ impl TrackState {
 	/// Whether this is a track's own publisher's copy, which nothing feeds but its producer.
 	pub(super) fn own_publisher(&self) -> bool {
 		self.routes.is_none() && self.minted() && !self.anchors.received()
+	}
+
+	/// Where a range from `start`, below `end` when bounded, starts on this copy, the track's
+	/// own publisher's: nowhere inside the span of a group held whole below it, since no other
+	/// group starts there (see [`group::Producer::finish_at`]); else at its own start when a
+	/// fill handler restores what the copy misses, or at the first group the copy holds there.
+	fn source_start(&self, start: u64, end: Option<u64>) -> SourceStart {
+		let spanned = self.lookup.range(..start).next_back().and_then(|(_, slot)| slot.end());
+		if let (Some(end), Some(whole)) = (end, spanned)
+			&& whole >= end
+		{
+			return SourceStart::Empty;
+		}
+		if self.fills_fetches() {
+			return SourceStart::At(start);
+		}
+		let keys = (Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded));
+		match self.lookup.range(keys).find(|(_, slot)| slot.is_read()) {
+			Some((key, _)) => SourceStart::At(*key),
+			None => SourceStart::Ahead,
+		}
 	}
 
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or
@@ -14857,17 +14890,13 @@ impl Subscriber {
 		}
 	}
 
-	/// The first group from `start`, below `end` when bounded, that the copy this subscriber
-	/// reads holds and hands out.
+	/// Where the source starts a range from `start`, below `end` when bounded, read on the
+	/// track's own publisher's copy (see [`Self::reads_source`]).
 	#[cfg_attr(not(feature = "async"), allow(dead_code, reason = "async-only"))]
-	pub(crate) fn first_held(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> Option<u64> {
+	pub(crate) fn source_start(&mut self, start: u64, end: Option<u64>, waiter: &kio::Waiter) -> SourceStart {
 		match &mut self.inner {
-			Inner::Plain(cursor) => {
-				let state = cursor.state.read();
-				let mut held = state.lookup.range(start..end.unwrap_or(u64::MAX));
-				held.find(|(_, slot)| slot.is_read()).map(|(key, _)| *key)
-			}
-			Inner::Resume(resume, _) => resume.first_held(start, end, waiter),
+			Inner::Plain(cursor) => cursor.state.read().source_start(start, end),
+			Inner::Resume(resume, _) => resume.source_start(start, end, waiter),
 		}
 	}
 

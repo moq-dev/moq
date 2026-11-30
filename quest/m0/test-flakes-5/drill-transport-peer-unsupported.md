@@ -1,4 +1,4 @@
-# [M] The moq-transport peer drill loses gap groups as "unsupported"
+# [M] The moq-transport peer drill keeps every gap group under impairment
 
 ## Goal
 

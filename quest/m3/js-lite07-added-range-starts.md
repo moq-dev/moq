@@ -1,0 +1,14 @@
+# [M] The JS lite-07 publisher answers an added range where the Rust one does
+
+## Goal
+
+On lite-07, `js/net`'s publisher answers each range a SUBSCRIBE_UPDATE adds with the same SUBSCRIBE_START the Rust `TrackRun::report_started` gives: the same start, or none. A Rust relay reading a JS publisher then neither gives up groups the JS side holds nor waits on groups it will never send.
+
+## Plan
+
+Found while fixing [moq-dev/moq#9984](https://github.com/moq-dev/moq/pull/9984), which changed only the Rust side. In `js/net/src/lite/publisher.ts`, the update handler calls `lowerFrom(0n)` on every lite-07 update before `reportStarted` runs. So `max(range.start, from)` is always `range.start`, and JS answers every added range at its own start. Rust, after #9984:
+
+- On a relay copy that doesn't place per range, Rust clamps the range to where delivery started. JS answers below it from whatever its cache happens to hold, which breaks AGENTS.md's rule that a cache only makes things faster.
+- On the track's own publisher, Rust starts at the first group the source holds in the range, or at the range's own start when a fill handler can restore what the cache let go. A bounded range that holds no group below a group the source holds gets no start. JS answers `range.start`, so a range inside one group's span, such as [1100, 1200) inside group [1000, 2000), gets a start but nothing that settles it.
+
+Port `SourceStart` (`rs/moq-net/src/model/track.rs`) and the clamp: stop lowering delivery to 0 on an update, and lower it per answered range as `reportStarted` already does. Then fix the "Mirrors the Rust `TrackRun::report_started`" comment. Mirror the Rust tests `lite07_an_added_range_below_delivery_starts_where_the_source_holds_it` and `lite07_an_added_range_below_delivery_asks_the_source_fill_handler` in `js/net/src/lite/publisher.test.ts`, and add one for a relay copy. Each must fail before the change. Run `just test interop --all`.
