@@ -211,7 +211,7 @@ impl Nvdec {
 			let surface = self.state.map_frame(disp)?;
 			// Timestamps rode the parser from `decode` (microseconds, unsigned).
 			let timestamp = self.submitted.restore(disp.timestamp.max(0) as u64)?;
-			self.ready.push_back(Frame::new(surface, timestamp));
+			self.ready.push_back(Frame::new(timestamp, surface));
 			Ok(())
 		});
 		displayed.clear();
@@ -624,8 +624,8 @@ fn driver_libs_present() -> bool {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::decode::{Config as DecodeConfig, Kind as DecodeKind};
-	use crate::encode::{Codec as EncodeCodec, Config as EncodeConfig, Encoder, Kind as EncodeKind};
+	use crate::decode::{Backend as DecodeBackend, Config as DecodeConfig};
+	use crate::encode::{Backend as EncodeBackend, Codec as EncodeCodec, Config as EncodeConfig, Encoder};
 	use crate::frame::I420;
 
 	/// Real hardware only: skip (return) on a box without the NVIDIA driver, so
@@ -635,7 +635,7 @@ mod tests {
 	}
 
 	/// On a host without the NVIDIA driver, opening NVDEC must return an `Err`
-	/// (so `Kind::Auto` falls back to openh264) rather than panicking in cudarc
+	/// (so `Backend::Auto` falls back to openh264) rather than panicking in cudarc
 	/// or the cuvid loader. On a box that does have the driver this is a no-op.
 	#[test]
 	fn missing_driver_errors_instead_of_panicking() {
@@ -675,7 +675,7 @@ mod tests {
 
 	fn decode_config(scale_hint: Option<crate::Size>) -> DecodeConfig {
 		DecodeConfig {
-			kind: DecodeKind::Named(NAME.into()),
+			backend: DecodeBackend::Named(NAME.into()),
 			scale_hint,
 			..DecodeConfig::new()
 		}
@@ -701,7 +701,7 @@ mod tests {
 	/// Wrap a gradient RGBA buffer as the `index`th frame of a 30fps stream.
 	fn gradient_frame(rgba: &[u8], w: u32, h: u32, index: u64) -> crate::Frame {
 		let surface = crate::Surface::rgba(rgba, crate::Size::new(w, h)).unwrap();
-		crate::Frame::new(surface, Timestamp::from_micros(index * 33_333).unwrap())
+		crate::Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), surface)
 	}
 
 	/// Mean absolute error between two equal-length planes.
@@ -754,7 +754,7 @@ mod tests {
 		}
 		let (w, h) = (320u32, 240u32);
 		let mut encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -810,7 +810,7 @@ mod tests {
 		}
 		let (w, h) = (320u32, 240u32);
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -839,7 +839,7 @@ mod tests {
 		}
 		let (w, h) = (320u32, 240u32);
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -873,7 +873,7 @@ mod tests {
 		let (w, h) = (320u32, 240u32);
 		let Ok(encoder) = Encoder::new(&EncodeConfig {
 			codec: EncodeCodec::H265,
-			kind: EncodeKind::Named("nvenc".into()),
+			backend: EncodeBackend::Named("nvenc".into()),
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		}) else {
 			// Driver present but NVENC unusable (e.g. GPU busy); don't fail.
@@ -903,7 +903,7 @@ mod tests {
 		let (w, h) = (320u32, 240u32);
 		// Source stream: software-encoded gradient.
 		let source = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
+			backend: EncodeBackend::Software,
 			..EncodeConfig::new(w, h, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.unwrap();
@@ -912,7 +912,7 @@ mod tests {
 			Nvdec::open(&Codec::H264.into(), &decode_config(Some(crate::Size::new(160, 120)))).expect("NVDEC decoder");
 
 		let mut nvenc = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("nvenc".into()),
+			backend: EncodeBackend::Named("nvenc".into()),
 			..EncodeConfig::new(160, 120, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.expect("NVENC encoder");
@@ -963,7 +963,7 @@ mod tests {
 		let mut check = crate::decode::backend::open(
 			&crate::decode::backend::Codec::H264.into(),
 			&DecodeConfig {
-				kind: DecodeKind::Software,
+				backend: DecodeBackend::Software,
 				..DecodeConfig::new()
 			},
 		)

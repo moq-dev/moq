@@ -39,19 +39,28 @@ Decided 2026-11-29 (maintainer, /quest-plan):
   `[patch.crates-io]` override that never lands.
 - ✅ The existing kixelated/k264 repository (licenses and a README only)
   becomes kodecs.
+- ✅ Everything here lands before the `0.22.0` cut, in m2 (rejected: names
+  only before the cut, with the repo moves in m4; names plus k264/k265;
+  keeping it all in m4). The 0.22 line then publishes and depends on the
+  final crate names, and the cut never bumps `moq-vaapi`, `moq-nvenc`, or
+  `moq-v4l` to `0.22.0` (none is exempt from the shared minor, so `just
+  version` would). kopus moves now too, taking
+  [opus-safe](/quest/m3/opus-safe/README.md) with it.
 
 Agent decisions:
 
 - One child per moved crate, so each lands and publishes on its own. k264 and
   k265 go first, since they replace three duplicate parsers, and kaapi waits
   on them because its vendored cros-codecs parser is one of the three.
-- m4: nobody outside this repository waits on the split. The renames that had
-  to precede the `0.22.0` cut are [k-renames](/quest/m2/k-renames.md).
 - Each moved crate keeps its git history (`git filter-repo` on its path) and
   restarts at `0.1.0` under its new name, except kopus, which continues the
   version line it first published from this repository. Like `kio`, every
   kodecs crate keeps its own version line, off MoQ's shared minor
   (maintainer, 2026-11-29).
+- Each move also drops its crate from this repository's release
+  configuration: `release-rs.yml`'s crate list,
+  [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md), and
+  `version.json`.
 - Retired published names (`moq-vaapi`, `moq-nvenc`, `moq-v4l`) get a final
   pointer patch release whose README and description name the replacement,
   following [retired names](/quest/m3/release/retired-names.md): no yank. The

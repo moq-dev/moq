@@ -357,7 +357,7 @@ mod tests {
 	use std::thread::ThreadId;
 
 	use super::super::backend::probe;
-	use super::super::{Codec, Kind};
+	use super::super::{Backend, Codec};
 	use super::*;
 	use crate::{I420, Surface};
 
@@ -367,15 +367,15 @@ mod tests {
 		let size = crate::Size::new(320, 240);
 		let i420 = I420::new(size, vec![0x80u8; I420::len(size).unwrap()]).unwrap();
 		Frame::new(
-			Surface::I420(i420),
 			moq_net::Timestamp::from_micros(index * 33_333).unwrap(),
+			Surface::I420(i420),
 		)
 	}
 
 	fn probe_config() -> Config {
 		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
 		config.codec = Codec::H264;
-		config.kind = Kind::Named(probe::NAME.into());
+		config.backend = Backend::Named(probe::NAME.into());
 		config
 	}
 
@@ -409,7 +409,7 @@ mod tests {
 		let _probe = probe::exclusive();
 
 		let mut config = probe_config();
-		config.kind = Kind::Named(probe::NO_CUT.into());
+		config.backend = Backend::Named(probe::NO_CUT.into());
 		let mut sink = pollster::block_on(Sink::open(&config)).unwrap();
 		assert_eq!(sink.name(), probe::NO_CUT);
 		assert!(!sink.applied().cut, "the report says it cannot cut");

@@ -37,23 +37,23 @@ func I420PixelFormat() PixelFormat { return ffi.MoqVideoPixelFormatI420() }
 // RgbaPixelFormat is tightly-packed RGBA, four bytes per pixel.
 func RgbaPixelFormat() PixelFormat { return ffi.MoqVideoPixelFormatRgba() }
 
-// EncoderKind selects the encoder backend; build one with AutoEncoder, HardwareEncoder,
+// EncoderBackend selects the encoder backend; build one with AutoEncoder, HardwareEncoder,
 // SoftwareEncoder, or NamedEncoder.
-type EncoderKind = ffi.MoqVideoEncoderKind
+type EncoderBackend = ffi.MoqVideoEncoderBackend
 
 // AutoEncoder prefers a platform hardware encoder, falling back to software.
-func AutoEncoder() EncoderKind { return ffi.MoqVideoEncoderKindAuto{} }
+func AutoEncoder() EncoderBackend { return ffi.MoqVideoEncoderBackendAuto{} }
 
 // HardwareEncoder requires a hardware encoder, failing if none is available.
-func HardwareEncoder() EncoderKind { return ffi.MoqVideoEncoderKindHardware{} }
+func HardwareEncoder() EncoderBackend { return ffi.MoqVideoEncoderBackendHardware{} }
 
 // SoftwareEncoder requires the software encoder (openh264, H.264 only).
-func SoftwareEncoder() EncoderKind { return ffi.MoqVideoEncoderKindSoftware{} }
+func SoftwareEncoder() EncoderBackend { return ffi.MoqVideoEncoderBackendSoftware{} }
 
 // NamedEncoder selects a specific backend these bindings compile, such as "videotoolbox"
 // (macOS, iOS), "mediafoundation" (Windows), or "openh264" (software, everywhere). Naming
 // one this build lacks fails with a no-encoder error.
-func NamedEncoder(name string) EncoderKind { return ffi.MoqVideoEncoderKindNamed{Name: name} }
+func NamedEncoder(name string) EncoderBackend { return ffi.MoqVideoEncoderBackendNamed{Name: name} }
 
 // FrameRate is an exact video frame rate in frames per second.
 type FrameRate = ffi.MoqVideoFrameRate

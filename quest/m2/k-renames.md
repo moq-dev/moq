@@ -7,12 +7,12 @@ and the vendored Opus under their new names, `kuic`, `kongest`, and `kopus`,
 so no `moq-quic`, `moq-congestion`, or `moq-opus` ever reaches crates.io and
 none of them needs a pointer release. All three stay in this repository for
 now: kuic and kongest permanently, kopus until
-[kodecs](/quest/m4/kodecs/kopus.md) moves it.
+[kodecs](/quest/m2/kodecs/kopus.md) moves it, which waits on this rename.
 
 Non-goals: moving any crate out of the repository, changing any API beyond
 the crate names, and renaming crates already on crates.io (`moq-vaapi`,
 `moq-nvenc`, and `moq-v4l` are renamed when they move to
-[kodecs](/quest/m4/kodecs/README.md)).
+[kodecs](/quest/m2/kodecs/README.md)).
 
 ## Plan
 
@@ -51,7 +51,7 @@ Release configuration to update in the same PR:
 - [crates-trusted-publisher](/quest/m3/crates-trusted-publisher.md) lists
   moq-quic, moq-congestion, and moq-opus among the crates the cut
   first-publishes; rename them there.
-- [moq-opus-release-config](/quest/m2/moq-opus-release-config.md) adds
+- moq-opus-release-config adds
   `moq-opus` to `version.json`'s `exemptions.rust` and ships
   `rs/moq-opus/LICENSE` as `LICENSE-OPUS`. Whichever lands second renames
   what the first added; keep the `LICENSE-OPUS` artifact name, which names
@@ -63,4 +63,4 @@ moq-tokio, moq-uring, and moq-audio APIs don't change. Wire: none.
 
 ## Related
 
-- [kodecs](/quest/m4/kodecs/README.md) - later moves kopus to moq-dev/kodecs
+- [kodecs](/quest/m2/kodecs/README.md) - moves kopus to moq-dev/kodecs before the cut

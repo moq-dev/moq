@@ -8,6 +8,9 @@
 //! tracks and the groups each one holds. Throughput is per frame, so a per-event cost that grows
 //! with the track table shows up as a slope across the track counts.
 //!
+//! Each group holds only two small frames, so a reader's fixed cost per group dominates: judging
+//! the hole between consecutive frame-0 keys, and re-counting what its cursor admits.
+//!
 //! Run with `cargo bench -p moq-archive --bench producer`.
 
 use std::time::{Duration, Instant};

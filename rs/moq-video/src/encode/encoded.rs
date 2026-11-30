@@ -30,7 +30,7 @@ pub struct Encoded {
 
 impl Encoded {
 	/// An encoded access unit shown at `timestamp`, and whether it is a keyframe.
-	pub fn new(payload: Bytes, timestamp: Timestamp, keyframe: bool) -> Self {
+	pub fn new(timestamp: Timestamp, payload: Bytes, keyframe: bool) -> Self {
 		Self {
 			timestamp,
 			payload,

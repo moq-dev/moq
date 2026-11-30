@@ -232,9 +232,10 @@ export const TokenIdSchema = z
 		z.regex(/^[\x21-\x7e]*$/, { message: "Token ID must be printable ASCII without spaces" }),
 	);
 
-/** Write claims as a token's JSON payload. */
-export function encodeClaims({ expires, issued, notBefore, id, ...grants }: Claims) {
+/** Write claims as a token's JSON payload, omitting an empty root as the Rust crate does. */
+export function encodeClaims({ root, expires, issued, notBefore, id, ...grants }: Claims) {
 	return {
+		...(root !== "" && { root }),
 		...encodeGrants(grants),
 		...(expires !== undefined && { exp: expires }),
 		...(issued !== undefined && { iat: issued }),
