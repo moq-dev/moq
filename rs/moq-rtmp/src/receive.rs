@@ -64,6 +64,8 @@ impl Receive {
 			Some(bucket) => bucket.burst().div_ceil(BYTE).clamp(1, MAX_RECV_BUFFER as u128) as usize,
 			None => uncapped,
 		};
+		#[cfg(target_os = "macos")]
+		let size = size.min(socket_buffer_max()?);
 		socket.set_recv_buffer_size(size)?;
 		self.bucket = next;
 		self.timer = None;
@@ -149,6 +151,29 @@ impl AsyncWrite for Receive {
 // SO_RCVBUF takes a signed int, and Linux doubles it for bookkeeping.
 const MAX_RECV_BUFFER: usize = i32::MAX as usize / 2;
 
+#[cfg(target_os = "macos")]
+fn socket_buffer_max() -> io::Result<usize> {
+	// XNU clamps an oversized request but fails if the socket is already at its
+	// ceiling. Read that ceiling so raising a cap above it doesn't end the stream.
+	let mut size = 0u32;
+	let mut len = std::mem::size_of_val(&size);
+	// SAFETY: The name is NUL-terminated, the old-value buffer has len writable
+	// bytes, and null with zero length leaves the sysctl unchanged.
+	let result = unsafe {
+		libc::sysctlbyname(
+			c"kern.ipc.maxsockbuf".as_ptr(),
+			(&raw mut size).cast(),
+			&mut len,
+			std::ptr::null_mut(),
+			0,
+		)
+	};
+	if result != 0 {
+		return Err(io::Error::last_os_error());
+	}
+	Ok(size as usize)
+}
+
 struct Bucket {
 	cap: Cap,
 	credit: u128,
@@ -191,7 +216,8 @@ impl Bucket {
 
 	fn read_target(&self, remaining: usize) -> usize {
 		let rate = u128::from(self.cap.rate.as_bps());
-		let batch = (rate * READ_INTERVAL.as_nanos()).min(self.burst()) / BYTE;
+		// Leave room to earn credit past the target when a timer wakes late.
+		let batch = (rate * READ_INTERVAL.as_nanos()).min(self.burst() / 2) / BYTE;
 		batch.clamp(1, remaining as u128) as usize
 	}
 
@@ -235,6 +261,33 @@ mod tests {
 		bucket.refill(start.saturating_add(Duration::from_micros(2)));
 		assert_eq!(bucket.credit, BYTE);
 		assert_eq!(bucket.wait_for(5000), READ_INTERVAL - Duration::from_micros(2));
+
+		let cap = Cap::new(Rate::from_mbps(4)).with_burst(Duration::from_micros(1500));
+		let mut bucket = Bucket::new(cap, start, None);
+		bucket.credit = 0;
+		let target = bucket.read_target(8192);
+		assert_eq!(target, 375);
+		assert_eq!(bucket.wait_for(target), Duration::from_micros(750));
+		bucket.refill(start.saturating_add(Duration::from_millis(1)));
+		assert_eq!(bucket.credit / BYTE, 500);
+	}
+
+	#[cfg(target_os = "macos")]
+	#[tokio::test]
+	async fn consecutive_caps_above_the_socket_ceiling_apply_to_the_bucket() {
+		kio::clock::host_time();
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let _peer = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+		let (stream, _) = listener.accept().await.unwrap();
+		let ceiling = socket_buffer_max().unwrap();
+		let mut receive = Receive::new(stream, Limit::default());
+		for bytes in [ceiling + 1, ceiling + 2] {
+			let cap = Cap::new(Rate::from_bps(bytes as u64 * 8));
+			receive.cap = Some(cap);
+			receive.configure().unwrap();
+			assert_eq!(SockRef::from(&receive.stream).recv_buffer_size().unwrap(), ceiling);
+			assert_eq!(receive.bucket.as_ref().unwrap().cap, cap);
+		}
 	}
 
 	#[tokio::test]
