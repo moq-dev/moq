@@ -3988,6 +3988,79 @@ fn repeated_request_response() {
 	}
 }
 
+/// A server left less anti-amplification budget than its worst-case packet still probes a lost
+/// Handshake at its actual size, with a PING when its queued CRYPTO does not fit
+#[test]
+fn amplification_limited_server_probes_handshake() {
+	probe_within_budget(true);
+}
+
+/// As [`amplification_limited_server_probes_handshake`], with the client's Initial ACK lost too:
+/// the server's Initial probe, padded to 1200 bytes, cannot fit, so the Handshake one stands in
+#[test]
+fn amplification_limited_server_probes_handshake_for_initial() {
+	probe_within_budget(false);
+}
+
+/// Loses the client's Finished, and its Initial ACK unless `initial_ack_arrives`, then requires
+/// the server's probe to fit a 48-byte anti-amplification budget
+fn probe_within_budget(initial_ack_arrives: bool) {
+	let _guard = subscribe();
+	let mut pair = Pair::default();
+	pair.begin_connect(client_config());
+	pair.drive_client();
+	pair.drive_server();
+	let server_ch = *pair.server.connections.keys().next().unwrap();
+
+	pair.client.drive(pair.time, pair.server.addr);
+	for (_, datagram) in pair.client.outbound.drain(..) {
+		if initial_ack_arrives && datagram[0] & 0x30 == 0 {
+			let initial = &datagram[..initial_packet_len(&datagram)];
+			pair.server.inbound.push_back((pair.time, None, initial.into()));
+		}
+	}
+	pair.server.drive(pair.time, pair.client.addr);
+	pair.server.outbound.clear();
+	assert!(!is_connected(pair.server_conn_mut(server_ch)));
+
+	// Room for a PING but not a CRYPTO frame, as in the Nightly capture that found this
+	const BUDGET: u64 = 48;
+	pair.server_conn_mut(server_ch).set_anti_amplification_budget(BUDGET);
+	let before = pair.server_conn_mut(server_ch).stats().frame_tx;
+	// The pacer may wake the server before its probe timer does
+	while pair.server.outbound.is_empty() {
+		pair.time = pair.server.next_wakeup().expect("the server never probed");
+		pair.server.drive(pair.time, pair.client.addr);
+	}
+
+	let sent: Vec<_> = pair.server.outbound.drain(..).collect();
+	assert_eq!(sent.len(), 1, "the server sent no probe");
+	let (_, datagram) = &sent[0];
+	assert!(datagram.len() as u64 <= BUDGET, "the probe overran the budget");
+	assert_eq!(datagram[0] & 0x30, 0x20, "the probe is a Handshake packet");
+	let after = pair.server_conn_mut(server_ch).stats().frame_tx;
+	assert_eq!(after.ping, before.ping + 1, "the probe elicits no ACK");
+}
+
+/// The length of the Initial packet that opens `datagram`, ahead of any coalesced behind it
+fn initial_packet_len(datagram: &[u8]) -> usize {
+	let varint = |at: usize| -> (u64, usize) {
+		let len = 1 << (datagram[at] >> 6);
+		let value = datagram[at + 1..at + len]
+			.iter()
+			.fold(u64::from(datagram[at] & 0x3f), |acc, b| (acc << 8) | u64::from(*b));
+		(value, len)
+	};
+	// flags + version, then each connection ID behind its length
+	let mut at = 1 + 4;
+	at += 1 + usize::from(datagram[at]);
+	at += 1 + usize::from(datagram[at]);
+	let (token, len) = varint(at);
+	at += len + token as usize;
+	let (length, len) = varint(at);
+	at + len + length as usize
+}
+
 /// Ensures that the client sends an anti-deadlock probe after an incomplete server's first flight
 #[test]
 fn handshake_anti_deadlock_probe() {
