@@ -78,7 +78,9 @@ impl AsyncRead for Receive {
 			return Poll::Ready(Ok(()));
 		}
 		let this = &mut *self;
-		if let Poll::Ready(cap) = this.limit.poll_changed(this.park.hold(cx)) {
+		let waiter = this.park.hold(cx);
+		// Reporting a change does not park the waiter for the next one.
+		while let Poll::Ready(cap) = this.limit.poll_changed(waiter) {
 			this.cap = cap;
 		}
 		if this.cap != this.bucket.as_ref().map(|bucket| bucket.cap) {
@@ -217,7 +219,19 @@ mod tests {
 
 	#[tokio::test]
 	async fn receive_follows_the_limit_after_the_stream_is_open() {
+		use std::sync::Arc;
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use std::task::{Wake, Waker};
+
 		use tokio::net::TcpListener;
+
+		#[derive(Default)]
+		struct Woken(AtomicBool);
+		impl Wake for Woken {
+			fn wake(self: Arc<Self>) {
+				self.0.store(true, Ordering::Relaxed);
+			}
+		}
 
 		kio::clock::host_time();
 		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -245,8 +259,17 @@ mod tests {
 		tokio::time::advance(Duration::from_secs(1)).await;
 		assert_eq!(next.await.unwrap(), 1, "the cap earns one more byte");
 
+		limit.set(Cap::new(Rate::ZERO));
+		let woken = Arc::new(Woken::default());
+		let waker = Waker::from(woken.clone());
+		let mut remainder = Box::pin(receive.read_exact(&mut media[2..]));
+		assert!(remainder.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
 		limit.set(None);
-		receive.read_exact(&mut media[2..]).await.unwrap();
+		assert!(
+			woken.0.load(Ordering::Relaxed),
+			"lifting a cap wakes a read parked by it"
+		);
+		remainder.await.unwrap();
 		assert_eq!(&media, b"media");
 	}
 }
