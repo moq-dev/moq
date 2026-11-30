@@ -63,11 +63,12 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 		delayVal.textContent = `${formatMillis(delay.asMillis())}${suffix}`;
 	});
 
-	const hint = DOM.create(
-		"div",
-		{ className: "tab-hint" },
-		"A larger delay smooths over network jitter at the cost of latency. Auto follows how late frames actually arrive. Drag the timeline to fine-tune.",
-	);
+	const hint = DOM.create("div", { className: "tab-hint" });
+	parent.run((effect) => {
+		hint.textContent = effect.get(watch.sync.grouped)
+			? "This player is in step with its group, which sets the delay."
+			: "A larger delay smooths over network jitter at the cost of latency. Auto follows how late frames actually arrive. Drag the timeline to fine-tune.";
+	});
 
 	container.append(chips, timeline, readout, hint);
 	return container;

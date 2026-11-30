@@ -76,6 +76,8 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 		expect(chips.length).toBe(6);
 		expect(chips.every((chip) => chip.disabled === true)).toBe(true);
 		expect(auto.classes.has("chip--active")).toBe(false);
+		const hint = created.find((stub) => stub.className === "tab-hint");
+		expect(hint?.textContent).toContain("its group, which sets the delay");
 
 		chips[3].listeners.get("click")?.({});
 		expect(delay.peek()).toBe("auto");
@@ -85,6 +87,7 @@ test("leaves the presets inert inside a <moq-sync>, whose own delay applies inst
 		grouped.set(false);
 		await yieldNow();
 		expect(chips.every((chip) => chip.disabled === false)).toBe(true);
+		expect(hint?.textContent).toContain("Drag the timeline");
 		chips[2].listeners.get("click")?.({});
 		expect(delay.peek()).toEqual(Duration.millis(250));
 		grouped.set(true);
