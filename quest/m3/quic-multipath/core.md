@@ -11,7 +11,11 @@ peer learns. Traffic rides the best available path and moves to another
 when that path stops answering, so a transfer survives a silent cut of its
 path with no new handshake; a backup path carries traffic only while no
 available path is alive. A connection that did not negotiate multipath
-sends the same bytes as today.
+sends the same bytes as today and runs
+[the route](/quest/m3/quic-multipath/routes.md) with no multipath compiled
+in: within 1% of `e88299b48` in Callgrind instructions on `benches/receive`,
+`benches/streams`, `benches/sent_packets`, and a handshake, with timings
+within noise.
 
 This is the sans-IO crate and its simulator only. Drivers, config, and
 built binaries are
@@ -23,6 +27,79 @@ several paths at once is [striping](/quest/m3/quic-multipath/stripe.md).
 Decisions are in the [epic](/quest/m3/quic-multipath/README.md): opt-in on
 both ends, off by default, RFC 10069's final codepoints, and a port of
 noq-proto's implementation by hand.
+
+Decided 2026-11-30 (maintainer, on
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7270373641)):
+✅ re-plan with a separate single-path route (rejected: landing with the 1.4%
+to 2.4% instruction cost on connections that never use multipath; trimming
+the per-packet checks one by one; a one-path fast path bolted onto the
+shared layout). Earlier on the same PR: ✅ hold it until a one-path
+connection costs what it did (rejected: land with a follow-up quest), and
+the split of `Connection` into a core plus per-path state was measured at
+0.1% and reverted, so it is not the way back.
+
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) (head
+`b2de74da6`) is this quest's PR and stays it. Its protocol work is reviewed
+and carries over; what changes is where it lives. Once
+[the route seam](/quest/m3/quic-multipath/routes.md) is on `main`, merge
+`main` into the PR's branch (no rebase) and:
+
+- **Reused as written**: `connection/multipath.rs`, `path.rs`, the frames
+  and transport parameter, the per-path nonce in moq-crypto, the multipath,
+  simulator, and property tests, the fuzz targets, the noq-proto check, and
+  the benches.
+- **Reused on the new base**: the per-path changes to `connection/mod.rs`,
+  `spaces.rs`, `paths.rs`, `timer.rs`, and `packet_builder.rs` become the
+  shared source both routes compile from. `PathMap` becomes the many-path
+  route's map and `Option<Box<Multipath>>` its slot; the one-path route's
+  map holds one value and its slot none, so its copy loses the lookups, the
+  loops over paths, and the multipath tests with the call sites unchanged.
+  A prototype of this port was +82/-23 lines in `connection/mod.rs`,
+  touched none of its roughly 200 path lookups, and passed all 901 tests.
+- **Rewritten**: where negotiation takes effect, and the endpoint's
+  records. The connection starts on the one-path route. When the peer's
+  transport parameters negotiate multipath it parks the multipath state,
+  stops at that packet, and the wrapper moves every field into the
+  many-path copy, issues the paths' connection IDs, then hands it the rest
+  of the datagram and any buffered 1-RTT packets. In the endpoint, path 0's
+  connection IDs and reset token stay in the index `e88299b48` had and
+  other paths' go in a second map consulted only on a miss, which the
+  prototype measured at no cost to a path-0 hit.
+- **Dropped**: the one-path shortcuts for timeouts and waits wherever the
+  one-path copy no longer needs them, and `#[inline(never)]` on
+  `Endpoint::handle` (from `2ec783536`), which cost the receive and send
+  rows 0.2 to 0.35 points once the event it returns changed shape.
+
+The second compiled copy is not free, and this PR is where it arrives.
+Each helper the send and receive paths call once gets a second caller, LLVM
+stops inlining it, and the one-path copy came out 0.5 to 0.8 points worse
+than PR 9897's head before anything was done about it. What does it:
+`#[inline(always)]` on those helpers (a plain `#[inline]` recovers almost
+nothing), found a tier at a time from a Callgrind diff against
+`e88299b48`; `#[inline(always)]` on every forward of the public
+`Connection`; and the boxed routes the seam lands with. The prototype ended
+at 36 helpers and under `e88299b48` on every row the bound names. Its list
+is a starting point, not the answer: it is on the local branch
+`proto/quic-ext/route` at `62f4baf0d` in the maintainer's checkout, which
+is never merged. `benches/sent_packets` calls `SentPackets::insert` and
+`Slots::insert` directly, so forcing those moves its rows by 3% to 5%; the
+prototype duplicated the two bodies for the send path, and a cleaner split
+is this PR's to find.
+
+`endpoint_route` is not in the bound but stays 2.5% over in the prototype:
+17 instructions per routed datagram, 13 of them the bench dropping an
+event whose type gained a variant for other paths. Take datagrams for
+other paths out of the event every connection's datagrams travel in.
+
+A connection that negotiated multipath and stays on path 0 runs the
+many-path copy and pays its cost; the planning PR's Evidence has the
+figure. RFC 10069 section 2.3 lets a peer send `PATH_ACK` for path 0 from
+the first 1-RTT packet, so the one-path copy cannot carry a negotiated
+connection without the multipath frames compiled in. Its handshake also
+costs 73% more instructions than one without multipath at PR 9897's head
+(502,544 against 290,412, path limit 4). Attribute that before landing: if
+it is the connection IDs issued up front for every path ID the peer may
+open, section 3.2.1 asks for at least one each, not the full set.
 
 Recommended:
 
@@ -77,12 +154,27 @@ Verify it two ways:
   noq). Extend the frame and connection fuzz targets to the new frames.
 
 Measure the single-path cost before and after with `benches/streams`,
-`receive`, and `sent_packets`: with multipath off, and negotiated with one
-path. Report both; a regression with it off is a bug.
+`receive`, `sent_packets`, and a handshake, as
+[the route seam](/quest/m3/quic-multipath/routes.md) counts them: with
+multipath off, advertised by one end only, and negotiated with one path.
+Report all three. Off and advertised past 1% of `e88299b48` is a bug.
+Count from a build that did not go through an incremental compile (see
+[repeatable counts](/quest/m3/repeatable-instruction-counts.md)).
+
+Verify the route change a second way: a connection that moves to the
+many-path route at negotiation sends the same bytes as one built on it, at
+every packet the move can happen on, and the moq-quic suite runs a second
+time with both ends setting `max_paths`, so every single-path test also
+runs the many-path copy. A test that cannot run that way, because it counts
+frames the extra connection IDs change, says so where it opts out.
 
 Public API: additive in moq-quic. Wire: a QUIC transport extension,
 negotiated by transport parameter and absent unless both ends opt in; no
 moq-lite change.
+
+## Required
+
+- [moq-quic compiles a connection once per route](/quest/m3/quic-multipath/routes.md) - the seam the one-path and many-path copies compile from
 
 ## Related
 

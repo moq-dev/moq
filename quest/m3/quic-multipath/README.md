@@ -96,7 +96,33 @@ Recommended, open to review:
     `preferred_address` of that family, the one other address known to be
     the same relay.
 
-The children run in order: [the protocol](/quest/m3/quic-multipath/core.md),
+Decided 2026-11-30 (maintainer, on
+[moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897#issuecomment-7270373641)):
+✅ single-path and multipath each get a route that can be optimized hard
+(rejected: landing multipath with a 1.4% to 2.4% instruction cost on
+connections that never use it; trimming its per-packet checks one by one; a
+one-path fast path bolted onto the shared layout). Performance with
+multipath off is critical, and forward error correction, alone and with
+multipath, will meet the same problem.
+
+How the routes exist is [its own quest](/quest/m3/quic-multipath/routes.md).
+It recommends, with measurements and open to the maintainer's picks on its
+planning PR: one source compiled per route, a connection taking its route
+when the peer's transport parameters arrive, no cargo feature, and a chain
+of routes rather than one per combination of extensions. What that means
+for the questions the decision left open:
+
+- A relay that sets `max_paths` runs every connection whose peer did not
+  on the one-path route: the choice is per connection, not per endpoint or
+  per build.
+- A client can advertise multipath to any server. One that lacks it leaves
+  the connection on the one-path route.
+- A connection that negotiated multipath and has one path runs the
+  many-path route. That is the bonded publisher between links, not the
+  viewers a relay fans out to.
+
+The children run in order: [the route seam](/quest/m3/quic-multipath/routes.md),
+[the protocol](/quest/m3/quic-multipath/core.md),
 [paths on Linux](/quest/m3/quic-multipath/paths-linux.md), then
 [striping](/quest/m3/quic-multipath/stripe.md).
 
