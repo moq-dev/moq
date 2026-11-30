@@ -598,10 +598,10 @@ impl<E: CatalogExt, C: RenditionConfig<E>> Rendition<E, C> {
 	/// change. `interval` carries the longest group the old track declared or measured.
 	pub(crate) fn fresh(
 		&self,
-		container: super::hang::Container,
+		container: super::hang::Wire,
 		info: moq_net::track::Info,
 		interval: Option<std::time::Duration>,
-	) -> crate::Result<crate::container::Producer<super::hang::Container, C>> {
+	) -> crate::Result<crate::container::Producer<super::hang::Wire, C>> {
 		let track = self.catalog.fresh_track(&self.name, info);
 		let rendition = self.catalog.rendition(track.name())?;
 		self.catalog.media(track, container, rendition, None, interval)
@@ -1689,7 +1689,7 @@ mod tests {
 			let mut track = reserved
 				.track(
 					net,
-					crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
+					crate::catalog::hang::Wire::legacy(crate::container::Kind::Data),
 					None,
 				)
 				.unwrap();

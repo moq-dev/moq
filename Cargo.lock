@@ -4269,6 +4269,7 @@ dependencies = [
  "reqwest",
  "rind-object-store",
  "rustls",
+ "same-file",
  "sd-notify",
  "serde",
  "serde_json",

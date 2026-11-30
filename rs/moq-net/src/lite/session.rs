@@ -350,7 +350,7 @@ pub fn start(config: Config) -> Result<SessionStart, Error> {
 
 	let estimate = kio::Producer::default();
 	let publisher = Publisher::new(PublisherConfig {
-		estimate: estimate.uncounted(),
+		estimate: estimate.passive(),
 		runtime: runtime.clone(),
 		session: session.clone(),
 		origin: publish,

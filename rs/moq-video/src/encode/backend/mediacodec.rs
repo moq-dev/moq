@@ -24,7 +24,7 @@
 //!   under this name instead of falling through to openh264. MediaCodec hands
 //!   back the device's preferred encoder, which is the hardware one wherever
 //!   there is one. The visible consequence is that
-//!   [`Kind::Hardware`](crate::encode::Kind::Hardware) cannot be enforced here:
+//!   [`Backend::Hardware`](crate::encode::Backend::Hardware) cannot be enforced here:
 //!   this backend sits in the hardware table and answers even where the device
 //!   has only a software encoder.
 //!
@@ -345,7 +345,7 @@ impl MediaCodec {
 				} else {
 					unit
 				};
-				self.ready.push_back(Encoded::new(payload, timestamp, keyframe));
+				self.ready.push_back(Encoded::new(timestamp, payload, keyframe));
 			}
 
 			if flags & FLAG_END_OF_STREAM != 0 {
@@ -781,7 +781,7 @@ mod tests {
 
 		let size = config.size();
 		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
-		let frame = Frame::new(crate::Surface::I420(i420), timestamp(0));
+		let frame = Frame::new(timestamp(0), crate::Surface::I420(i420));
 
 		// One frame into a codec that just started, so it lands before the codec may
 		// have handed out an input buffer, and it must not be dropped for that.
@@ -792,8 +792,9 @@ mod tests {
 		moq_mux::codec::h264::config(&first.payload).expect("a keyframe carrying its own parameter sets");
 	}
 
-	/// A flush drains the codec through end of stream, and the pictures after it
-	/// still encode, opening with a keyframe.
+	/// The pictures after a flush still encode, and the group cut after it opens
+	/// with a keyframe. That holds whether the flush drained a held frame through
+	/// end of stream, reopening the codec, or found nothing held and skipped it.
 	#[test]
 	#[ignore = "needs an Android device or emulator: just rs android-test"]
 	fn encodes_again_after_a_flush() {
@@ -802,11 +803,14 @@ mod tests {
 
 		let size = config.size();
 		let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
+		// Each run is a group, cut at its first frame, as a publisher flushing at
+		// group boundaries does.
 		let mut run = |frames: std::ops::Range<u64>| {
 			let mut encoded = Vec::new();
+			let start = frames.start;
 			for index in frames {
-				let frame = Frame::new(crate::Surface::I420(i420.clone()), timestamp(index * 33_333));
-				encoded.extend(backend.encode_all(&frame, index == 0).unwrap());
+				let frame = Frame::new(timestamp(index * 33_333), crate::Surface::I420(i420.clone()));
+				encoded.extend(backend.encode_all(&frame, index == start).unwrap());
 			}
 			encoded.extend(backend.flush_all().unwrap());
 			encoded
@@ -817,7 +821,7 @@ mod tests {
 		assert!(!run(0..5).is_empty(), "nothing encoded before the flush");
 		let after = run(5..10);
 		let first = after.first().expect("nothing encoded after the flush");
-		assert!(first.keyframe, "the first picture after a flush is a keyframe");
+		assert!(first.keyframe, "the group after a flush opens with a keyframe");
 		assert!(after.iter().all(|unit| unit.timestamp >= timestamp(5 * 33_333)));
 	}
 }

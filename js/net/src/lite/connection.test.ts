@@ -1248,31 +1248,39 @@ for (const name of ["resets", "stops"] as const) {
 	});
 }
 
-// A reset carrying an application code of its own is no closing session's: it breaks the session.
-test("an Announce Stream the peer resets with a code closes moq-lite-07 with PROTOCOL_VIOLATION", async () => {
-	const pair = createMockTransportPair(ALPN_07_WIP);
-	const serverAnnounce = announceWriter(pair.server);
-	const down = new Producer();
-	const fromServer = new Producer();
-	const url = new URL("https://localhost/test");
-	const [client, server] = await Promise.all([
-		connect({ url, transport: pair.client, consume: fromServer }),
-		accept({ url, transport: pair.server, publish: down.consume() }),
-	]);
-	const room = down.route(Path.from("down/room"));
-	const atClient = fromServer.routes();
-	try {
-		expect(await atClient.next()).toMatchObject({ prefix: Path.from("down/room"), kind: "start" });
-		serverAnnounce.reset(7);
-		expect((await pair.client.closed).closeCode).toBe(SessionCode.ProtocolViolation);
-	} finally {
-		atClient.close();
-		client.abort();
-		server.abort();
-		room.broadcast.close();
-		for (const origin of [down, fromServer]) origin.close();
-	}
-});
+// A reset carrying an application code of its own is no closing session's: it breaks the session. So
+// does one with code 0 over the WebSocket fallback, which reports a session's close as such, so the
+// code is the peer's internal error.
+for (const [code, transport] of [
+	[7, "webtransport"],
+	[0, "websocket"],
+] as const) {
+	test(`an Announce Stream the peer resets with code ${code} over ${transport} closes moq-lite-07 with PROTOCOL_VIOLATION`, async () => {
+		const pair = createMockTransportPair(ALPN_07_WIP);
+		if (transport === "websocket") Object.assign(pair.client, { transport });
+		const serverAnnounce = announceWriter(pair.server);
+		const down = new Producer();
+		const fromServer = new Producer();
+		const url = new URL("https://localhost/test");
+		const [client, server] = await Promise.all([
+			connect({ url, transport: pair.client, consume: fromServer }),
+			accept({ url, transport: pair.server, publish: down.consume() }),
+		]);
+		const room = down.route(Path.from("down/room"));
+		const atClient = fromServer.routes();
+		try {
+			expect(await atClient.next()).toMatchObject({ prefix: Path.from("down/room"), kind: "start" });
+			serverAnnounce.reset(code);
+			expect((await pair.client.closed).closeCode).toBe(SessionCode.ProtocolViolation);
+		} finally {
+			atClient.close();
+			client.abort();
+			server.abort();
+			room.broadcast.close();
+			for (const origin of [down, fromServer]) origin.close();
+		}
+	});
+}
 
 // A peer that stops this side's Announce Stream as it asks for a prefix is leaving too: the reader
 // waiting on that ANNOUNCE_REQUEST is not failed with the stop, and the session stays open.
@@ -1299,6 +1307,30 @@ test("an ANNOUNCE_REQUEST the peer stops leaves its reader and the session open"
 		await settle();
 		expect(ended).toBeUndefined();
 		expect(closed).toBe(false);
+	} finally {
+		listing.close();
+		client.abort();
+		server.abort();
+		down.close();
+	}
+});
+
+// Over the WebSocket fallback, which reports a session's close as such, a code-0 stop is the peer's
+// internal error: what this side said is lost, so the session closes with INTERNAL, not cleanly.
+test("an Announce Stream the peer stops with code 0 over websocket closes moq-lite-07 with INTERNAL", async () => {
+	const pair = createMockTransportPair(ALPN_07_WIP);
+	Object.assign(pair.client, { transport: "websocket" });
+	const clientAnnounce = announceWriter(pair.client);
+	const down = new Producer();
+	const url = new URL("https://localhost/test");
+	const [client, server] = await Promise.all([
+		connect({ url, transport: pair.client }),
+		accept({ url, transport: pair.server, publish: down.consume() }),
+	]);
+	clientAnnounce.stop();
+	const listing = client.announced(ROOM);
+	try {
+		expect((await pair.client.closed).closeCode).toBe(SessionCode.Internal);
 	} finally {
 		listing.close();
 		client.abort();

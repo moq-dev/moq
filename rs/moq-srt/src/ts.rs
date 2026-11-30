@@ -279,7 +279,7 @@ impl Subscriber {
 #[cfg(test)]
 mod tests {
 	use kio::clock::timeout;
-	use moq_mux::catalog::hang::Container;
+	use moq_mux::catalog::hang::Wire;
 	use moq_mux::catalog::{CatalogFormat, Stream};
 
 	/// Build an origin producer, spawning its driver on the ambient runtime.
@@ -843,7 +843,7 @@ mod tests {
 		};
 
 		let track = broadcast.track(name.as_str()).unwrap().subscribe(None).await.unwrap();
-		let mut reader = moq_mux::container::Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
+		let mut reader = moq_mux::container::Consumer::new(track, Wire::legacy(moq_mux::container::Kind::Data));
 		let cue = timeout(Duration::from_secs(5), next_frame(&mut reader))
 			.await
 			.expect("cue read timed out")
@@ -898,7 +898,7 @@ mod tests {
 			})
 			.expect("SRT egress preserves the SCTE-35 track");
 		let track = roundtrip_consumer.track(name).unwrap().subscribe(None).await.unwrap();
-		let mut reader = moq_mux::container::Consumer::new(track, Container::legacy(moq_mux::container::Kind::Data));
+		let mut reader = moq_mux::container::Consumer::new(track, Wire::legacy(moq_mux::container::Kind::Data));
 		let cue = timeout(Duration::from_secs(5), next_frame(&mut reader))
 			.await
 			.expect("round-trip cue read timed out")
@@ -911,7 +911,7 @@ mod tests {
 	}
 
 	/// The next frame, passing over gaps and ends.
-	async fn next_frame(reader: &mut moq_mux::container::Consumer<Container>) -> Option<moq_mux::container::Frame> {
+	async fn next_frame(reader: &mut moq_mux::container::Consumer<Wire>) -> Option<moq_mux::container::Frame> {
 		loop {
 			match reader.read().await.unwrap()? {
 				moq_mux::container::Read::Frame { frame, .. } => return Some(frame),

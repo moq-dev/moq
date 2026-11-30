@@ -421,7 +421,7 @@ jobs:
 
   tests:
     name: Tests (${{ matrix.recipe }})
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner || 'ubuntu-24.04-arm' }}
     # Hosted `main` jobs write the Rust cache; see .github/actions/rust-cache.
     environment: ${{ github.ref == 'refs/heads/main' && 'cache-write' || '' }}
     timeout-minutes: 60
@@ -465,8 +465,11 @@ jobs:
           - recipe: rs miri-seeds
             nightly: true
             components: miri, rust-src
-          # kio's library suite under ThreadSanitizer, at near-native speed.
+          # kio's library suite under ThreadSanitizer, at near-native speed. On x86: the
+          # test binary segfaults at startup on the ARM runner (11-28, 11-29), before any
+          # test runs, which points at TSan's shadow layout against its address space.
           - recipe: rs tsan
+            runner: ubuntu-24.04
             nightly: true
             components: rust-src
     steps:
