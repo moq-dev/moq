@@ -4061,36 +4061,39 @@ test("a paused IETF subscription leaves a blocked datagram write", async () => {
 	}
 });
 
-test.each([false, true])("a name with both kinds answers a SUBSCRIBE with its stream track alone (front %p)", async (routed) => {
-	const fx = fixture(V22, undefined, undefined, routed);
-	const datagrams = defined(fx.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
-	const track = defined(fx.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
-	const received = fx.pair.client.datagrams.readable.getReader();
-	const { client } = await runSubscribe(
-		fx,
-		new Subscribe({
-			requestId: 0n,
-			trackNamespace: Path.from("test"),
-			trackName: "audio",
-			subscriberPriority: 128,
-		}),
-	);
-	try {
-		datagrams.write({ timestamp: Timestamp.fromMillis(0), payload: Uint8Array.of(9) });
-		writeGroup(track, 1);
-		const group = await readGroup(await nextUni(fx.uni));
-		expect(group.objects).toHaveLength(1);
-		// The stream track answered, so the datagram track's write went nowhere.
-		datagrams.write({ timestamp: Timestamp.fromMillis(1), payload: Uint8Array.of(10) });
-		expect(datagrams.priority.peek()).toBeUndefined();
-	} finally {
-		received.releaseLock();
-		client.close();
-		track.close();
-		datagrams.finish();
-		fx.close();
-	}
-});
+test.each([false, true])(
+	"a name with both kinds answers a SUBSCRIBE with its stream track alone (front %p)",
+	async (routed) => {
+		const fx = fixture(V22, undefined, undefined, routed);
+		const datagrams = defined(fx.broadcast.createDatagrams("audio", { timescale: Timescale.MILLI }));
+		const track = defined(fx.broadcast.createTrack("audio", { timescale: Timescale.MILLI }));
+		const received = fx.pair.client.datagrams.readable.getReader();
+		const { client } = await runSubscribe(
+			fx,
+			new Subscribe({
+				requestId: 0n,
+				trackNamespace: Path.from("test"),
+				trackName: "audio",
+				subscriberPriority: 128,
+			}),
+		);
+		try {
+			datagrams.write({ timestamp: Timestamp.fromMillis(0), payload: Uint8Array.of(9) });
+			writeGroup(track, 1);
+			const group = await readGroup(await nextUni(fx.uni));
+			expect(group.objects).toHaveLength(1);
+			// The stream track answered, so the datagram track's write went nowhere.
+			datagrams.write({ timestamp: Timestamp.fromMillis(1), payload: Uint8Array.of(10) });
+			expect(datagrams.priority.peek()).toBeUndefined();
+		} finally {
+			received.releaseLock();
+			client.close();
+			track.close();
+			datagrams.finish();
+			fx.close();
+		}
+	},
+);
 
 test("a resume looks its datagram track up again once its stream track aborted", async () => {
 	const fx = fixture(V22);
