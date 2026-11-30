@@ -710,11 +710,14 @@ describe("group", () => {
 	// A catalog clock whose PTS zero was captured `ms` after the moq epoch.
 	const zero = (ms: number) => ({ wall: Catalog.u53(ms * 1000), timescale: 1_000_000 });
 
-	// A member with one video track measuring `target` ms, on `group` under the catalog clock `wall`.
-	const member = (group: Sync | undefined, wall: number | undefined, target = 20) => {
-		const sync = new Sync({ sync: group, clock: wall === undefined ? undefined : zero(wall) });
-		const video = sync.track({ target: new Signal<Duration | undefined>(Duration.millis(target)) });
-		return { sync, video };
+	// A member with one video track measuring `target` ms, on `group` under the catalog clock `wall`,
+	// or under `wall` itself when it is a signal.
+	const member = (group: Sync | undefined, wall: number | Signal<Catalog.Clock | undefined> | undefined, ms = 20) => {
+		const clock = typeof wall === "number" ? zero(wall) : wall;
+		const sync = new Sync({ sync: group, clock });
+		const target = new Signal<Duration | undefined>(Duration.millis(ms));
+		const video = sync.track({ target });
+		return { sync, video, target };
 	};
 
 	it("presents the same capture instant together, whatever each member's latency", async () => {
@@ -795,24 +798,23 @@ describe("group", () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		const a = member(group, 1000);
 		// C's clock reads 2s ahead, so its frames seem to arrive 2s before they were captured.
-		const wall = new Signal(zero(3000));
-		const c = new Sync({ sync: group, clock: wall });
-		const video = c.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const wall = new Signal<Catalog.Clock | undefined>(zero(3000));
+		const c = member(group, wall);
 		await flush();
 		a.video.received(Duration.millis(1000), at(5000));
-		video.received(Duration.millis(1000), at(5000));
+		c.video.received(Duration.millis(1000), at(5000));
 		await flush();
 		// Holding C 2s more is past the cap: it plays alone at its own pace rather than wait.
-		expect(c.out.outOfSync.peek()).toBe(true);
-		expect(c.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(c.sync.out.outOfSync.peek()).toBe(true);
+		expect(c.sync.out.delay.peek()).toEqual(Duration.millis(20));
 
 		// C's publisher fixes its clock: it rejoins.
 		wall.set(zero(1000));
 		await flush();
-		expect(c.out.outOfSync.peek()).toBe(false);
-		expect(c.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(c.sync.out.outOfSync.peek()).toBe(false);
+		expect(c.sync.out.delay.peek()).toEqual(Duration.millis(20));
 
-		for (const sync of [a.sync, c, group]) sync.close();
+		for (const sync of [a.sync, c.sync, group]) sync.close();
 	});
 
 	it("plays a member without a catalog clock alone", async () => {
@@ -848,17 +850,23 @@ describe("group", () => {
 		for (const { sync } of [a, b, { sync: group }]) sync.close();
 	});
 
-	it("refuses an instant or lookahead member, and plays it alone", async () => {
-		const group = new Sync();
-		const instant = new Sync({ sync: group, clock: zero(1000), delay: "instant" });
-		const lookahead = new Sync({ sync: group, clock: zero(1000), lookahead: Duration.secs(1) });
+	it.each([
+		["an instant member", {}, { delay: "instant" }, '"instant"'],
+		["a lookahead member", {}, { lookahead: Duration.secs(1) }, "lookahead"],
+		[
+			"the members of a group holding a lookahead",
+			{ lookahead: Duration.secs(1) },
+			{},
+			"group can't hold a lookahead",
+		],
+	] as const)("refuses %s, and plays it alone", async (_, shared, own, reason) => {
+		const group = new Sync(shared);
+		const sync = new Sync({ sync: group, clock: zero(1000), ...own });
 		await flush();
-		expect(instant.out.error.peek()?.message).toContain('"instant"');
-		expect(instant.out.outOfSync.peek()).toBe(true);
-		expect(lookahead.out.error.peek()?.message).toContain("lookahead");
-		expect(lookahead.out.outOfSync.peek()).toBe(true);
+		expect(sync.out.error.peek()?.message).toContain(reason);
+		expect(sync.out.outOfSync.peek()).toBe(true);
 
-		for (const sync of [instant, lookahead, group]) sync.close();
+		for (const s of [sync, group]) s.close();
 	});
 
 	it("leaves the others' delay and reference alone when a faster member joins", async () => {
@@ -1160,15 +1168,6 @@ describe("group", () => {
 		a.sync.close();
 	});
 
-	it("refuses members of a shared sync that holds a lookahead", async () => {
-		const group = new Sync({ lookahead: Duration.secs(1) });
-		const a = member(group, 1000);
-		await flush();
-		expect(a.sync.out.error.peek()?.message).toContain("group can't hold a lookahead");
-		expect(a.sync.out.outOfSync.peek()).toBe(true);
-		for (const sync of [a.sync, group]) sync.close();
-	});
-
 	it("holds a restarting member's place, so the others don't jump ahead and back", async () => {
 		const group = new Sync();
 		const a = member(group, 1000);
@@ -1197,57 +1196,40 @@ describe("group", () => {
 		for (const { sync } of [a, b, { sync: group }]) sync.close();
 	});
 
-	it("drops a restarting member's place when its clock changes before its new first frame", async () => {
-		const group = new Sync();
-		const a = member(group, 1000);
-		const clock = new Signal(zero(1000));
-		const b = new Sync({ sync: group, clock });
-		const video = b.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
-		await flush();
-		a.video.received(Duration.millis(1000), at(5000));
-		video.received(Duration.millis(1000), at(5100));
-		await flush();
-		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+	// B's publisher restarts on another clock, the new catalog landing before or after the old track
+	// ends: the place B kept was read on the old clock, so it is dropped either way.
+	it.each(["before", "after"] as const)(
+		"drops a restarting member's place when its clock changes %s its timeline ends",
+		async (order) => {
+			const group = new Sync();
+			const a = member(group, 1000);
+			const clock = new Signal<Catalog.Clock | undefined>(zero(1000));
+			const b = member(group, clock);
+			await flush();
+			a.video.received(Duration.millis(1000), at(5000));
+			b.video.received(Duration.millis(1000), at(5100));
+			await flush();
+			expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
 
-		// B's publisher restarts on another clock: the place it kept was read on the old one.
-		video.reset();
-		clock.set(zero(500));
-		await flush();
-		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
+			if (order === "before") {
+				clock.set(zero(500));
+				await flush();
+				b.video.reset();
+			} else {
+				b.video.reset();
+				clock.set(zero(500));
+			}
+			await flush();
+			expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
 
-		// Its new frames place it afresh, on the new clock: the capture instant A showed at 1000 is 2500 on it.
-		video.received(Duration.millis(2500), at(6100));
-		await flush();
-		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+			// Its new frames place it afresh, on the new clock: the capture instant A showed at 1000 is 2500 on it.
+			b.video.received(Duration.millis(2500), at(6100));
+			await flush();
+			expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
 
-		for (const sync of [a.sync, b, group]) sync.close();
-	});
-
-	it("drops a restarting member's place when its clock changed before its timeline ended", async () => {
-		const group = new Sync();
-		const a = member(group, 1000);
-		const clock = new Signal(zero(1000));
-		const b = new Sync({ sync: group, clock });
-		const video = b.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
-		await flush();
-		a.video.received(Duration.millis(1000), at(5000));
-		video.received(Duration.millis(1000), at(5100));
-		await flush();
-		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
-
-		// The new catalog lands first, then the old track ends: the place read across the two is dropped.
-		clock.set(zero(500));
-		await flush();
-		video.reset();
-		await flush();
-		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
-
-		video.received(Duration.millis(2500), at(6100));
-		await flush();
-		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
-
-		for (const sync of [a.sync, b, group]) sync.close();
-	});
+			for (const sync of [a.sync, b.sync, group]) sync.close();
+		},
+	);
 
 	it("plays exactly as alone once it leaves its group", async () => {
 		const groupSignal = new Signal<Sync | undefined>(new Sync());
@@ -1367,54 +1349,52 @@ describe("group", () => {
 	it("keeps the margin a member owes when its clock reads the same in other units", async () => {
 		const cap = new Signal(Duration.millis(480));
 		const group = new Sync({ cap });
-		const clock = new Signal<Catalog.Clock>(zero(1000));
-		const a = new Sync({ sync: group, clock });
-		const video = a.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const clock = new Signal<Catalog.Clock | undefined>(zero(1000));
+		const a = member(group, clock);
 		const b = member(group, 1000);
 		const c = member(group, 1000);
 		await flush();
 		// B and C trail A by 470ms: A would hold 490ms, past the 480ms cap, so it plays alone and owes
 		// the margin.
-		video.received(Duration.millis(1000), at(5000));
+		a.video.received(Duration.millis(1000), at(5000));
 		b.video.received(Duration.millis(1000), at(5470));
 		c.video.received(Duration.millis(1000), at(5470));
 		await flush();
-		expect(a.out.outOfSync.peek()).toBe(true);
+		expect(a.sync.out.outOfSync.peek()).toBe(true);
 		cap.set(Duration.millis(530));
 		await flush();
-		expect(a.out.outOfSync.peek()).toBe(true);
+		expect(a.sync.out.outOfSync.peek()).toBe(true);
 
 		// The same PTS zero in milliseconds: A still owes the margin.
 		clock.set({ wall: Catalog.u53(1000), timescale: 1000 });
 		await flush();
-		expect(a.out.outOfSync.peek()).toBe(true);
+		expect(a.sync.out.outOfSync.peek()).toBe(true);
 
-		for (const sync of [a, b.sync, c.sync, group]) sync.close();
+		for (const sync of [a.sync, b.sync, c.sync, group]) sync.close();
 	});
 
 	it("ranks members by when they linked, not when their clock arrived or changed", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		// A links first, though its clock arrives after B's, which reads 2s ahead of it.
 		const clock = new Signal<Catalog.Clock | undefined>(undefined);
-		const a = new Sync({ sync: group, clock });
-		const video = a.track({ target: new Signal<Duration | undefined>(Duration.millis(20)) });
+		const a = member(group, clock);
 		const b = member(group, 3000);
 		await flush();
 		clock.set(zero(1000));
 		await flush();
-		video.received(Duration.millis(1000), at(5000));
+		a.video.received(Duration.millis(1000), at(5000));
 		b.video.received(Duration.millis(1000), at(5000));
 		await flush();
-		expect(a.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
 		expect(b.sync.out.outOfSync.peek()).toBe(true);
 
 		// The same PTS zero in milliseconds keeps A first.
 		clock.set({ wall: Catalog.u53(1000), timescale: 1000 });
 		await flush();
-		expect(a.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
 		expect(b.sync.out.outOfSync.peek()).toBe(true);
 
-		for (const sync of [a, b.sync, group]) sync.close();
+		for (const sync of [a.sync, b.sync, group]) sync.close();
 	});
 
 	it("settles an even tie on the earlier playhead, whatever order the others joined in", async () => {
@@ -1513,31 +1493,27 @@ describe("group", () => {
 	it("keeps the members in step when one owing the margin linked first and ties with them", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		// B links first, and its frames arrive 460ms sooner than A's: at 600ms, its target is past the cap.
-		const bTarget = new Signal<Duration | undefined>(Duration.millis(600));
-		const b = new Sync({ sync: group, clock: zero(1000) });
-		const bVideo = b.track({ target: bTarget });
-		const aTarget = new Signal<Duration | undefined>(Duration.millis(20));
-		const a = new Sync({ sync: group, clock: zero(1000) });
-		const aVideo = a.track({ target: aTarget });
+		const b = member(group, 1000, 600);
+		const a = member(group, 1000);
 		await flush();
-		bVideo.received(Duration.millis(1000), at(5000));
-		aVideo.received(Duration.millis(1000), at(5460));
+		b.video.received(Duration.millis(1000), at(5000));
+		a.video.received(Duration.millis(1000), at(5460));
 		await flush();
-		expect(a.out.outOfSync.peek()).toBe(false);
-		expect(b.out.outOfSync.peek()).toBe(true);
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
 
 		// B's target drops: it would hold 480ms at A's playhead, past the 452ms its margin leaves it.
 		// It can't come back, and it can't take the playhead from A either.
-		bTarget.set(Duration.millis(20));
+		b.target.set(Duration.millis(20));
 		await flush();
-		aTarget.set(Duration.millis(21));
+		a.target.set(Duration.millis(21));
 		await flush();
-		expect(a.out.outOfSync.peek()).toBe(false);
-		expect(a.out.delay.peek()).toEqual(Duration.millis(21));
-		expect(b.out.outOfSync.peek()).toBe(true);
-		expect(b.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(21));
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(20));
 
-		for (const sync of [a, b, group]) sync.close();
+		for (const sync of [a.sync, b.sync, group]) sync.close();
 	});
 
 	it("never takes a member back past the cap", async () => {
@@ -1557,21 +1533,6 @@ describe("group", () => {
 		await flush();
 		expect(b.sync.out.outOfSync.peek()).toBe(true);
 		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(20));
-
-		for (const sync of [a.sync, b.sync, group]) sync.close();
-	});
-
-	it("keeps the member that joined first when two can't play together", async () => {
-		const group = new Sync({ cap: Duration.millis(500) });
-		// A joins first, though its clock reads 2s behind B's.
-		const a = member(group, 1000);
-		const b = member(group, 3000);
-		await flush();
-		a.video.received(Duration.millis(1000), at(5000));
-		b.video.received(Duration.millis(1000), at(5000));
-		await flush();
-		expect(a.sync.out.outOfSync.peek()).toBe(false);
-		expect(b.sync.out.outOfSync.peek()).toBe(true);
 
 		for (const sync of [a.sync, b.sync, group]) sync.close();
 	});
