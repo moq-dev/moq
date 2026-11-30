@@ -695,16 +695,18 @@ async fn fetches(
 			}
 		}
 		// The live path's `claims` clone keeps admission open until it ends, so refuse what
-		// arrives meanwhile as dropping the last handler would, without holding up the drain: a
-		// fill nobody takes would leave its fetch waiting on the open live group.
+		// arrives meanwhile, without holding up the drain: a fill nobody takes would leave its
+		// fetch waiting on the open live group.
 		let mut finishing = finishing.clone();
 		tokio::spawn(async move {
 			loop {
 				tokio::select! {
 					biased;
 					_ = finishing.wait_for(|finished| *finished) => break,
+					// Refused for now, not named lost: a later reader asks again, and the
+					// rung that replaces this one can serve it.
 					fill = dynamic.requested_fill() => match fill {
-						Ok(fill) => drop(fill),
+						Ok(fill) => fill.refuse_groups(fill.floor()..fill.end(), moq_net::Error::Cancel),
 						Err(_) => break,
 					},
 				}

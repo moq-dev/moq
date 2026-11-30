@@ -2333,13 +2333,14 @@ impl TrackState {
 
 	/// Once no [`Requests`] handle is left to create them, skip the keys below the newest group
 	/// this track's own publisher never produced, except those a fill already taken still
-	/// answers: its end does this again. Whether it skipped any. Read first, so a call with
-	/// nothing to skip never flags the state modified and wakes its readers.
-	fn skip_unclaimed(state: &mut kio::Mut<'_, Self>, fills: &fill::FillState) -> bool {
+	/// answers, but `ending`'s, a fill closing now: its end does this again. Whether it skipped
+	/// any. Read first, so a call with nothing to skip never flags the state modified and wakes
+	/// its readers.
+	fn skip_unclaimed(state: &mut kio::Mut<'_, Self>, fills: &fill::FillState, ending: Option<u64>) -> bool {
 		if fills.has_handlers() || !state.own_publisher() {
 			return false;
 		}
-		let skips = state.unproduced(fills.taken());
+		let skips = state.unproduced(fills.taken(ending));
 		for run in skips.iter() {
 			state.skip_groups(run.clone());
 		}
@@ -7604,7 +7605,7 @@ impl Drop for Requests {
 		};
 		let mut fills = self.fills.lock();
 		fills.remove_handler();
-		let skipped = TrackState::skip_unclaimed(&mut state, &fills);
+		let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
 		drop(fills);
 		if !skipped {
 			return;

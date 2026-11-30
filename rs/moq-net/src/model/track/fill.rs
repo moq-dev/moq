@@ -486,25 +486,25 @@ impl FillState {
 		self.handlers > 0
 	}
 
-	/// The keys a fill a handler already took still answers: a time lookup covers no key, but
-	/// may answer any from its floor through its time.
-	pub(super) fn taken(&self) -> RangeSet<u64> {
-		let mut taken: RangeSet<u64> = self
+	/// The keys a fill a handler already took still answers, but `except`'s: a time lookup
+	/// covers no key, but until answered may answer any from its floor through its time.
+	pub(super) fn taken(&self, except: Option<u64>) -> RangeSet<u64> {
+		let taken = |id: &u64| Some(*id) != except && self.pending.get(id).is_some_and(|pending| !pending.queued);
+		let mut runs: RangeSet<u64> = self
 			.covers
 			.iter()
-			.filter(|(_, id)| self.pending.get(id).is_some_and(|pending| !pending.queued))
+			.filter(|(_, id)| taken(id))
 			.map(|(run, _)| run.clone())
 			.collect();
-		for pending in self
-			.pending
-			.values()
-			.filter(|pending| !pending.queued && !pending.flight)
-		{
-			if let Some(floor) = pending.floor {
-				taken.insert(floor..pending.end);
+		for (id, pending) in &self.pending {
+			if let Some(floor) = pending.floor
+				&& taken(id) && !pending.flight
+				&& !pending.result.read().resolved.contains(&pending.start.group)
+			{
+				runs.insert(floor..pending.end);
 			}
 		}
-		taken
+		runs
 	}
 
 	pub(super) fn has_queued(&self) -> bool {
@@ -1748,6 +1748,19 @@ impl Drop for Inner {
 		// Whatever the handler left unanswered is named dropped, but only while a reader still
 		// reads it: once demand left, the fill was withdrawn and records nothing. A group cached
 		// since (the live feed delivered it) is no drop at all.
+		// With no handle left, what this fill leaves unanswered was never produced: skipped
+		// before its readers wake to the refusal below, which then names nothing they read.
+		if let Ok(mut state) = TrackState::modify(&self.state) {
+			let fills = self.fills.lock();
+			let skipped = TrackState::skip_unclaimed(&mut state, &fills, Some(self.id));
+			drop(fills);
+			if skipped {
+				state.charge_debt();
+				let deferred = state.deferred();
+				drop(state);
+				deferred.wake();
+			}
+		}
 		let wanted = self.wanted();
 		let left: RangeSet<u64> = {
 			let outcome = self.result.read();
@@ -1786,7 +1799,7 @@ impl Drop for Inner {
 		if let Ok(mut state) = TrackState::modify(&self.state) {
 			let mut fills = self.fills.lock();
 			fills.end(self.id);
-			let skipped = TrackState::skip_unclaimed(&mut state, &fills);
+			let skipped = TrackState::skip_unclaimed(&mut state, &fills, None);
 			drop(fills);
 			if skipped {
 				state.charge_debt();

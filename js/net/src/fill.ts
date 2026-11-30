@@ -310,15 +310,15 @@ export class FillState {
 	}
 
 	// The keys a fill a handler already took still answers, but `ending`'s. A time start covers no
-	// key, but may answer any from its floor through its time.
+	// key, but until answered may answer any from its floor through its time.
 	#taken(ending?: Pending): Run[] {
 		const taken: Run[] = [];
 		for (const live of this.#live) {
 			if (!live.pending.queued && live.pending !== ending) insertRun(taken, live.start, live.end);
 		}
 		for (const pending of this.#pending) {
-			if (pending.exclusive && !pending.queued && !pending.done && pending !== ending)
-				insertRun(taken, pending.floor, pending.end);
+			const open = !pending.queued && !pending.done && pending.answer === undefined;
+			if (pending.exclusive && open && pending !== ending) insertRun(taken, pending.floor, pending.end);
 		}
 		return taken;
 	}
