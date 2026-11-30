@@ -29,9 +29,9 @@ fn lite07() -> Version {
 	"moq-lite-07-wip".parse().unwrap()
 }
 
-/// One way across the link: long enough for a request to overtake an announcement.
 const PATH: &str = "mesh/B/renew/.client";
 
+/// One way across the link: long enough for a request to overtake an announcement.
 const LATENCY: Duration = Duration::from_millis(100);
 
 /// Have `to` pull everything `from` publishes.

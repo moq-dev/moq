@@ -65,9 +65,8 @@ pub(super) struct Refusal {
 pub(super) enum Event {
 	/// The routes covering the path were re-read: the best route, if
 	/// any, whether the serving source has begun closing, and whether another identity than
-	/// the front's wins the path, as a request now would find it. The front never splices
-	/// onto that identity and new requests take a fresh front, so nothing its identity's
-	/// routes still owe it will come.
+	/// the front's wins the path among every route a reader of its horizon sees. The front
+	/// never splices onto that identity and new requests take a fresh front.
 	Selected {
 		best: Option<Candidate>,
 		serving_closing: bool,
@@ -471,7 +470,7 @@ impl Front {
 			// route's refusal is then final, and its requester resolves the winner anew.
 			Some(candidate) if Some(candidate.route) == serving_route => {
 				self.upstream = None;
-				if self.superseded {
+				if self.claim_lost() {
 					self.refuse_stranded(actions);
 				}
 				self.unstrand(actions);
@@ -614,6 +613,7 @@ impl Front {
 	) {
 		let serving = self.serving.is_some_and(|(serving, _)| serving == source);
 		let strands = self.strands();
+		let claim_lost = self.claim_lost();
 		let Some(track) = self.tracks.get_mut(&name) else {
 			return;
 		};
@@ -637,8 +637,9 @@ impl Front {
 				}
 				Err(_) if closing => {}
 				// The route lost it: ask again once the table moves, as for an open track. A
-				// local or minted route's word is the verdict, as it is there.
-				Err(err) if err.unroutable() && strands => track.stranded = Some(source),
+				// local or minted route's word is the verdict, as it is there, and a claim that
+				// lost the path has the last word.
+				Err(err) if err.unroutable() && strands && !claim_lost => track.stranded = Some(source),
 				Err(_) => {
 					track.ended = Some(Ended::Concluded);
 					actions.push(Action::Conclude { track: name });
@@ -809,7 +810,7 @@ impl Front {
 		actions: &mut Vec<Action>,
 	) {
 		let strands = self.strands();
-		let superseded = self.superseded;
+		let claim_lost = self.claim_lost();
 		let serving = self.serving.is_some_and(|(serving, _)| serving == source);
 		let track = self.tracks.get_mut(&name).expect("refusing a known track");
 		track.state = TrackState::Idle;
@@ -823,8 +824,10 @@ impl Front {
 		// A route that lost the content says nothing of the track: wait for another of its
 		// identity, keeping a draining copy meanwhile. A replaced source's loss leaves the
 		// track to the serving one, whose own answer stands.
-		// Unless its identity lost the path, which no other route of it will answer.
-		if refusal.0.unroutable() && strands && !(serving && superseded) {
+		// Unless the claim's identity lost the path: a claim's refusal is final, and nothing
+		// else of the identity answers for it. A track that delivered still waits, as
+		// [`Self::refuse_stranded`] leaves it.
+		if refusal.0.unroutable() && strands && !(claim_lost && serving && track.lost.is_none()) {
 			if let Some(draining) = track.draining {
 				track.state = TrackState::Spliced { source: draining };
 			} else if !serving {
@@ -909,10 +912,18 @@ impl Front {
 			.is_some_and(|(_, candidate)| candidate.carried && !candidate.local)
 	}
 
-	/// End every track the serving source refused as unroutable, now that its identity lost
+	/// Whether the serving source is a claim whose identity lost the path: its refusal is
+	/// final, since the draft never retries a claim's refusal on another route, and the
+	/// winner's requesters resolve it on a front of their own.
+	fn claim_lost(&self) -> bool {
+		self.superseded && self.serving.is_some_and(|(_, candidate)| candidate.claim)
+	}
+
+	/// End every track the serving claim refused as unroutable, now that its identity lost
 	/// the path: the refusal stands, as a route's answer does when nothing can overtake it.
 	/// One still read from a draining copy reads on, and ends when that runs out. A track that
-	/// delivered from the identity before its route lost it is spliced, and waits as before.
+	/// delivered from the identity before its route lost it, or finished, is asked once more
+	/// by [`Self::unstrand`], and ends on that answer.
 	fn refuse_stranded(&mut self, actions: &mut Vec<Action>) {
 		let Some((source, _)) = self.serving else {
 			return;
@@ -2055,15 +2066,15 @@ mod tests {
 		}
 	}
 
-	/// A route whose identity another one now wins the path from refuses nothing it could later
+	/// A claim whose identity another one now wins the path from refuses nothing it could later
 	/// answer: a track it refused unroutable ends with the refusal, whether the loss of the path
-	/// is learned after the refusal or before it, rather than ask the route again. A track it
-	/// delivered, then lost, still waits for the table, since another route of the identity may
-	/// continue it.
+	/// is learned after the refusal or before it, rather than ask the claim again. A track it
+	/// delivered, then lost, still waits for the table, and so does any other route's refusal,
+	/// since another route of the identity may continue it.
 	#[test]
-	fn a_superseded_identitys_refusal_ends_the_track() {
-		let selected = |superseded| Event::Selected {
-			best: Some(remote(1)),
+	fn a_superseded_claims_refusal_ends_the_track() {
+		let selected = |best, superseded| Event::Selected {
+			best: Some(best),
 			serving_closing: false,
 			superseded,
 		};
@@ -2081,41 +2092,52 @@ mod tests {
 		}];
 
 		// Refused while it still wins, then the table moves to another identity's win.
-		let mut front = querying(remote(1), 100);
+		let mut front = querying(claim(1), 100);
 		assert_actions(front.step(refused()), &[]);
-		assert_actions(front.step(selected(true)), &abort);
+		assert_actions(front.step(selected(claim(1), true)), &abort);
 		assert!(!front.ended(), "the front keeps serving its other tracks");
-		assert_actions(front.step(selected(true)), &[]);
+		assert_actions(front.step(selected(claim(1), true)), &[]);
 
 		// Refused after the loss was learned.
-		let mut front = querying(remote(1), 100);
-		front.step(selected(true));
+		let mut front = querying(claim(1), 100);
+		front.step(selected(claim(1), true));
 		assert_actions(front.step(refused()), &abort);
 
 		// The identity winning again leaves a refusal to wait for the table, as before.
-		let mut front = querying(remote(1), 100);
-		front.step(selected(true));
-		front.step(selected(false));
+		let mut front = querying(claim(1), 100);
+		front.step(selected(claim(1), true));
+		front.step(selected(claim(1), false));
 		assert_actions(front.step(refused()), &[]);
 
-		// A copy that delivered and lost its route waits for another route of the identity.
-		let mut front = serving(remote(1), 100);
-		front.step(selected(true));
+		// A route that is no claim leaves it to another route of the identity, the loss learned
+		// either way round.
+		let mut front = querying(remote(1), 100);
+		assert_actions(front.step(refused()), &[]);
 		assert_actions(
-			front.step(Event::TrackEnded {
+			front.step(selected(remote(1), true)),
+			&[Action::Query {
 				track: name("video"),
 				source: 100,
-				closing: false,
-				result: Err(Error::Unroutable),
-				delivered: true,
-			}),
-			&[],
+			}],
 		);
-		front.step(Event::Selected {
-			best: Some(remote(2)),
-			serving_closing: false,
-			superseded: true,
-		});
+		let mut front = querying(remote(1), 100);
+		front.step(selected(remote(1), true));
+		assert_actions(front.step(refused()), &[]);
+
+		// A copy that delivered and lost its claim waits for another route of the identity,
+		// and a refusal after the loss was learned does not end it either.
+		let mut front = serving(claim(1), 100);
+		front.step(selected(claim(1), true));
+		let lost = || Event::TrackEnded {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Err(Error::Unroutable),
+			delivered: true,
+		};
+		assert_actions(front.step(lost()), &[]);
+		assert_actions(front.step(Event::Wanted { track: name("video") }), &[]);
+		front.step(selected(claim(2), true));
 		assert_actions(
 			front.step(Event::Resolved {
 				route: 2,
@@ -2132,15 +2154,36 @@ mod tests {
 				},
 			],
 		);
+
+		// A finished track's refused reroute concludes it, rather than ask again.
+		let mut front = serving(claim(1), 100);
+		front.step(Event::TrackEnded {
+			track: name("video"),
+			source: 100,
+			closing: false,
+			result: Ok(()),
+			delivered: true,
+		});
+		front.step(selected(claim(1), true));
+		assert_actions(
+			front.step(Event::TrackInfo {
+				track: name("video"),
+				source: 100,
+				closing: false,
+				result: Err(Error::from(crate::StreamError::Unroutable)),
+				retry: None,
+			}),
+			&[Action::Conclude { track: name("video") }],
+		);
 	}
 
 	/// A track still read from a draining copy reads on after the loss of the path, and ends
 	/// with that copy's verdict rather than wait for an answer that will not come.
 	#[test]
 	fn a_superseded_identity_lets_a_draining_copy_run_out() {
-		let mut front = serving(remote(1), 100);
+		let mut front = serving(claim(1), 100);
 		front.step(Event::Selected {
-			best: Some(remote(2)),
+			best: Some(claim(2)),
 			serving_closing: false,
 			superseded: false,
 		});
@@ -2157,7 +2200,7 @@ mod tests {
 		});
 		assert_actions(
 			front.step(Event::Selected {
-				best: Some(remote(2)),
+				best: Some(claim(2)),
 				serving_closing: false,
 				superseded: true,
 			}),
