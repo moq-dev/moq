@@ -17,8 +17,8 @@ use std::{
 	task::{Context, Poll, ready},
 };
 
-use moq_sock::udp::EcnCodepoint;
 use crate::crypto::Sha256;
+use moq_sock::udp::EcnCodepoint;
 
 /// Where a QUIC-LB connection ID carries its server ID: after the byte encoding its length.
 pub(crate) const ID_OFFSET: usize = 1;

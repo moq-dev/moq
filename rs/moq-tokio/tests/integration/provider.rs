@@ -340,14 +340,26 @@ async fn the_installed_provider_runs_every_primitive() {
 
 	// Setup alone loads the generated key and draws the endpoints' reset and token keys.
 	for name in ["key", "random"] {
-		let (_, count) = COUNTS.get().into_iter().find(|(candidate, _)| *candidate == name).unwrap();
+		let (_, count) = COUNTS
+			.get()
+			.into_iter()
+			.find(|(candidate, _)| *candidate == name)
+			.unwrap();
 		assert!(count > 0, "setup: {name} never reached the installed provider");
 	}
 
 	for (url, used) in [
 		(
 			format!("moqt://127.0.0.1:{}/", quic.port()),
-			&["hkdf", "reset", "fingerprint", "quic_aes_128", "quic_aes_256", "kx", "random"][..],
+			&[
+				"hkdf",
+				"reset",
+				"fingerprint",
+				"quic_aes_128",
+				"quic_aes_256",
+				"kx",
+				"random",
+			][..],
 		),
 		(
 			format!("tls://127.0.0.1:{}/", tcp.port()),
@@ -357,7 +369,10 @@ async fn the_installed_provider_runs_every_primitive() {
 		COUNTS.reset();
 		let connection = kio::clock::timeout(
 			Duration::from_secs(10),
-			client.clone().with_reconnect(false).connect(url.parse::<url::Url>().unwrap()),
+			client
+				.clone()
+				.with_reconnect(false)
+				.connect(url.parse::<url::Url>().unwrap()),
 		)
 		.await
 		.unwrap_or_else(|_| panic!("{url}: timed out"))
@@ -376,7 +391,10 @@ async fn the_installed_provider_runs_every_primitive() {
 		let counts = COUNTS.get();
 		for name in used {
 			let (_, count) = counts.iter().find(|(candidate, _)| candidate == name).unwrap();
-			assert!(*count > 0, "{url}: {name} never reached the installed provider: {counts:?}");
+			assert!(
+				*count > 0,
+				"{url}: {name} never reached the installed provider: {counts:?}"
+			);
 		}
 		drop(connection);
 	}

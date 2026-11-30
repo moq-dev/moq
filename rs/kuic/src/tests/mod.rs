@@ -43,6 +43,7 @@ mod acked;
 mod characterize;
 mod keep_alive;
 mod probe;
+mod provider;
 mod quiesce;
 mod rate;
 mod realtime;
@@ -50,7 +51,6 @@ mod receive_ts;
 mod reset_stream_at;
 mod scream;
 mod sim;
-mod provider;
 mod token;
 mod waits;
 

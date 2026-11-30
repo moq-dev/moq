@@ -909,7 +909,8 @@ impl Endpoint {
 			orig_dst_cid: incoming.packet.header.dst_cid,
 			issued: kio::clock::wall(),
 		};
-		let token_key = (server_config.token_key.as_deref()).expect("an attempt only starts on a config with a token key");
+		let token_key =
+			(server_config.token_key.as_deref()).expect("an attempt only starts on a config with a token key");
 		let token = Token::new(payload, &mut self.rng).encode(token_key);
 
 		let header = Header::Retry {

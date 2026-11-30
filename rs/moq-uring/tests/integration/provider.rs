@@ -28,7 +28,9 @@ fn worker() -> Option<Worker> {
 /// A dial trusting `certs` whose TLS runs on `provider`.
 fn dial_on(certs: &support::Certs, provider: Arc<rustls::crypto::CryptoProvider>) -> quic::client::Config {
 	let mut roots = rustls::RootCertStore::empty();
-	roots.add(CertificateDer::from_pem_file(&certs.cert).expect("cert")).expect("root");
+	roots
+		.add(CertificateDer::from_pem_file(&certs.cert).expect("cert"))
+		.expect("root");
 	let mut tls = rustls::ClientConfig::builder_with_provider(provider)
 		.with_protocol_versions(&[&rustls::version::TLS13])
 		.expect("tls 1.3")

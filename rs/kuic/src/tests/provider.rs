@@ -4,7 +4,10 @@ use super::*;
 use crate::endpoint::ConnectError;
 
 /// `provider` without `suite`, as a restricted module might be.
-fn without(provider: &rustls::crypto::CryptoProvider, suite: rustls::CipherSuite) -> Arc<rustls::crypto::CryptoProvider> {
+fn without(
+	provider: &rustls::crypto::CryptoProvider,
+	suite: rustls::CipherSuite,
+) -> Arc<rustls::crypto::CryptoProvider> {
 	let mut provider = provider.clone();
 	provider.cipher_suites.retain(|candidate| candidate.suite() != suite);
 	Arc::new(provider)

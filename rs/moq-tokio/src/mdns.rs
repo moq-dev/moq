@@ -830,7 +830,15 @@ mod tests {
 		let secret = Secret::from(KEY_A);
 		let id = identity("inst", 443, Some("fp1"), Some("moqt://node-a"));
 		let mut mac = hmac::Context::with_key(&hmac::Key::new(&hmac::HMAC_SHA256, secret.as_bytes()));
-		for field in [CONTEXT_DIAL, id.app, id.instance, "443", id.nonce, "fp1", "moqt://node-a"] {
+		for field in [
+			CONTEXT_DIAL,
+			id.app,
+			id.instance,
+			"443",
+			id.nonce,
+			"fp1",
+			"moqt://node-a",
+		] {
 			mac.update(field.as_bytes());
 			mac.update(&[0]);
 		}

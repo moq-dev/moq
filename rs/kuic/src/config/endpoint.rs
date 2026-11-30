@@ -142,7 +142,8 @@ impl Config {
 			(Some(provider), _) | (None, Some(provider)) => provider.clone(),
 			(None, None) => moq_crypto::provider::provider(),
 		};
-		let sha = Sha256::new(&provider).ok_or(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256))?;
+		let sha =
+			Sha256::new(&provider).ok_or(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_128_GCM_SHA256))?;
 		// A server seals address-validation tokens; a client only echoes them.
 		if self.server.as_ref().is_some_and(|server| server.token_key.is_none()) {
 			return Err(ConfigError::MissingSuite(rustls::CipherSuite::TLS13_AES_256_GCM_SHA384));
@@ -167,11 +168,7 @@ impl Config {
 			None => {
 				let mut reset_key = [0; 64];
 				crate::entropy::secret(&provider, &mut reset_key);
-				(
-					Arc::new(Hmac::new(sha, &reset_key)),
-					None,
-					Duration::from_millis(20),
-				)
+				(Arc::new(Hmac::new(sha, &reset_key)), None, Duration::from_millis(20))
 			}
 		};
 
