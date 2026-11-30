@@ -12,7 +12,7 @@ Baseline (2026-11-28 audit): QUIC + TLS + sockets cost ~49.8k to 51.0k instructi
 
 Workstreams (measure each with `rs/moq-quic/benches/`, `just bench-runtime`, and `just bench-profile instructions`; drop any sub-change that shows no measurable win):
 
-1. **Concrete 1-RTT cipher enum**: Replace double-boxed `Box<Box<dyn rustls::quic::PacketKey>>` and `HeaderKey` in `rs/moq-quic/src/crypto/rustls.rs` with a concrete enum (`Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`) invoking `rind` in-place with zero vtable indirection per packet. Preserve the negotiated provider and key-update behavior. If [QUIC multipath core](/quest/m3/quic-multipath/core.md) ([moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)) has landed, carry the path ID into nonce derivation on both seal and open, keep the RFC 10069 vectors, test equal packet numbers on distinct paths before and after a key update, and keep path 0 byte-compatible with RFC 9001; if it has not landed yet, keep the cipher enum ready to take a path ID without re-implementing multipath core here.
+1. **Concrete 1-RTT cipher enum**: Replace double-boxed `Box<Box<dyn rustls::quic::PacketKey>>` and `HeaderKey` in `rs/moq-quic/src/crypto/rustls.rs` with a concrete enum (`Aes128Gcm`, `Aes256Gcm`, `ChaCha20Poly1305`) invoking `rind` in-place with zero vtable indirection per packet. Preserve the negotiated provider and key-update behavior. Carry the path ID into nonce derivation on both seal and open, as multipath ([moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)) does in moq-crypto's `multipath` module, keep the RFC 10069 vectors, test equal packet numbers on distinct paths before and after a key update, and keep path 0 byte-compatible with RFC 9001.
 2. **Slab-pooled QUIC streams and O(1) scheduler**: Replace `FxHashMap<StreamId, Option<Box<Send>>>`, per-stream `VecDeque`/`RangeSet` churn, `Waits::streams` `FxHashMap` `shrink_to_fit()` thrashing, and the 5-`BTreeMap` `Schedule` (`rs/moq-quic/src/connection/streams/schedule.rs:71-195`) with a pooled `Slab<Send>`, an inline 1-packet stream fast path (no `VecDeque`/`RangeSet` heap allocs for single-packet groups), and an O(1) priority-bucket queue. Also strip per-packet `trace_span!` (`packet_builder.rs:88`) and RNG calls where unnecessary.
 3. **Zero-copy RX and driver fast path (`moq-uring`)**:
    - Accept borrowed `&mut [u8]` slices from the `io_uring` provided-buffer ring into `Endpoint::handle` for in-place 1-RTT decryption (eliminating `BytesMut::from(packet.payload())` at `rs/moq-uring/src/quic/driver/endpoint.rs:300`), while keeping receive-budget accounting bounded so a retained slice cannot pin an entire GRO batch.
@@ -25,14 +25,14 @@ Coordinate with [Eliminate per-packet and per-ACK hot-path allocations in moq-qu
 Acceptance:
 
 - Before/after `just bench-profile instructions` (`chat`, `fanout`, `video` on `io-uring-workers` and `tokio-workers`), `just bench-runtime`, `just rs quic-sim`, and `just test interop --all`.
-- If [QUIC multipath core](/quest/m3/quic-multipath/core.md) has landed, repeat its single-path cost measurements (multipath disabled and negotiated with one path) and validate transmit metadata on a connection with two paths as it changes paths.
+- Repeat multipath's single-path cost measurements from [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897) (multipath disabled and negotiated with one path) and validate transmit metadata on a connection with two paths as it changes paths.
 - Target: transport layer drops from ~50k to ~3k to 6k instructions/frame, and `moq-tokio` inherits all `moq-quic` state-machine and crypto wins.
 
 Public API: none (`moq-quic` is in-tree; internal trait/buffer boundaries may break). Wire: none.
 
 ## Related
 
-- [QUIC multipath core](/quest/m3/quic-multipath/core.md) - per-path packet protection and transmit metadata, in [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)
+- [QUIC multipath](/quest/m3/quic-multipath/README.md) - per-path packet protection and transmit metadata, from [moq-dev/moq#9897](https://github.com/moq-dev/moq/pull/9897)
 - [Eliminate per-packet and per-ACK hot-path allocations and copies in moq-quic](/quest/m4/perf/quic-hot-path-allocs.md) - narrower allocation fixes that overlap items 1 and 2
 - [Redesign the QUIC I/O boundary around io_uring](/quest/m5/quic-io-boundary.md) - earlier `m5` boundary redesign coordinated with item 3
 - [QUIC connection lock and packet dispatch profile](/quest/m4/perf/quic-lock-contention.md) - `moq-tokio` driver contention profile
