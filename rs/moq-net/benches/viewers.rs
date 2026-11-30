@@ -96,7 +96,7 @@ impl Room {
 
 	fn poll(&mut self) {
 		self.driver
-			.poll(moq_net::time::Instant::now(), &kio::Waiter::noop())
+			.poll(moq_net::clock::Instant::now(), &kio::Waiter::noop())
 			.unwrap();
 	}
 

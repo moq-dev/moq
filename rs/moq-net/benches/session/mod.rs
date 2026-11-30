@@ -938,7 +938,7 @@ struct Room<B: Backend> {
 	payloads: Vec<Bytes>,
 	/// The sequence each broadcast's next datagram takes.
 	next: Vec<u64>,
-	cache_now: moq_net::time::Instant,
+	cache_now: moq_net::clock::Instant,
 	clock: Clock,
 	/// Counts the timed rounds' instructions into `retired` for the allocation report.
 	instructions: Option<Instructions>,
@@ -1013,7 +1013,7 @@ impl<B: Backend> Room<B> {
 				.map(|index| Bytes::from(vec![index as u8; shape.frame]))
 				.collect(),
 			next: vec![0; shape.total()],
-			cache_now: moq_net::time::Instant::now(),
+			cache_now: moq_net::clock::Instant::now(),
 			clock: match std::env::var_os("SESSION_CPU") {
 				Some(_) => Clock::Thread,
 				None => Clock::Wall,

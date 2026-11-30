@@ -9282,7 +9282,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 		let mut config = moq_net::origin::Config::default();
 		config.pool = moq_net::cache::Pool::unbounded();
 		let (inner, driver) = moq_net::origin::Producer::new(config);
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		crate::origin::Origin {
 			inner,
 			driver: Default::default(),
@@ -9303,7 +9303,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 			.connect(kio::clock::Instant::now(), client)
 			.await
 			.unwrap();
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		Arc::new(MoqSession::accepted(session, a.clone(), a))
 	};
 	let accept = async {
@@ -9314,7 +9314,7 @@ async fn memory_pair(version: &str) -> (Arc<MoqSession>, Arc<MoqSession>) {
 			.accept(kio::clock::Instant::now(), server)
 			.await
 			.unwrap();
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		Arc::new(MoqSession::accepted(session, b.clone(), b))
 	};
 	tokio::join!(connect, accept)

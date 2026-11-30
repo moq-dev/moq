@@ -306,7 +306,7 @@ async fn rust_net() {
 			.with_expiry(config.pool.expiry());
 		config.pool = moq_net::cache::Pool::new(cache);
 		let (origin, driver) = moq_net::origin::Producer::new(config);
-		let driver = tokio::spawn(moq_net::time::run(driver));
+		let driver = tokio::spawn(moq_net::clock::run(driver));
 		let route = origin.route("bench", moq_net::origin::RouteOptions::hidden()).unwrap();
 		let broadcast = route.broadcast();
 		let info = moq_net::track::Info::default().with_timescale(moq_net::Timescale::MICRO);

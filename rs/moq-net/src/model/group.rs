@@ -2013,7 +2013,7 @@ struct Alive {
 	// The `GroupState::pace` cursors report their reads to.
 	pace: Arc<Pace>,
 	// When the group was created here, on the ambient clock; see [`Consumer::arrived`].
-	arrived: crate::time::Instant,
+	arrived: crate::clock::Instant,
 	// Whether this is a metadata copy, mirroring `GroupState::meta` for reads without its lock.
 	meta: bool,
 }
@@ -4533,7 +4533,7 @@ pub(super) struct Delivery {
 	ietf: Option<crate::ietf::Version>,
 	#[cfg(feature = "async")]
 	timestamp_ids: Option<bool>,
-	arrived: crate::time::Instant,
+	arrived: crate::clock::Instant,
 	// Whichever reader observes expiry first records its unread tail only once.
 	pub(super) stale_counted: AtomicBool,
 	// The budget the first verdict judged the group stale under.
@@ -5222,7 +5222,7 @@ impl Consumer {
 	/// Fixed for the consumer's life, so a reader that pulls the group late still measures
 	/// from when it landed, as [`frame::Frame::arrived`] does for each frame. A consumer
 	/// resumed onto a replacement copy keeps the original group's arrival.
-	pub fn arrived(&self) -> crate::time::Instant {
+	pub fn arrived(&self) -> crate::clock::Instant {
 		self.delivery.arrived
 	}
 

@@ -229,7 +229,7 @@ impl Incoming for Accepted {
 	async fn drive(driver: Self::Driver) -> anyhow::Result<()> {
 		// The session's close reaches its supervisor, which reports it; the driver
 		// ending is only the protocol stopping.
-		moq_net::time::run(driver).await;
+		moq_net::clock::run(driver).await;
 		Ok(())
 	}
 }

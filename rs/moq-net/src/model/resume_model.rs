@@ -450,7 +450,7 @@ impl Model {
 			..Default::default()
 		};
 		let (origin, driver) = Producer::new(origin);
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		Self {
 			consumer: origin.consume(),
 			origin,

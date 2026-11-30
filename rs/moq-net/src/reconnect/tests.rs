@@ -81,14 +81,14 @@ async fn handshake_with(version: crate::Version, withhold: bool) -> (Session, Se
 	let (client, (server, requests)) = futures::join!(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 		async {
 			let mut handshake = serve.handshake(kio::clock::now(), server).await.unwrap();
 			let requests = withhold.then(|| handshake.requests());
 			let (session, driver) = handshake.ok().await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			(session, requests)
 		},
 	);
@@ -1317,12 +1317,12 @@ async fn busy_handshake() -> (Session, Session, Vec<Box<dyn std::any::Any>>) {
 	let (client, server) = futures::join!(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 		async {
 			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 	);

@@ -565,20 +565,20 @@ enum TailState {
 	Local,
 	/// Received copy whose wire subscription is still delivering up to `at`, waiting since the
 	/// recorded instant.
-	Pending(crate::time::Instant),
+	Pending(crate::clock::Instant),
 	/// Received copy whose wire subscription settled its tail: no further live groups arrive.
 	Settled,
 }
 
 impl TailState {
-	fn pending(self) -> Option<crate::time::Instant> {
+	fn pending(self) -> Option<crate::clock::Instant> {
 		match self {
 			Self::Pending(at) => Some(at),
 			Self::Local | Self::Settled => None,
 		}
 	}
 
-	fn pending_mut(&mut self) -> Option<&mut crate::time::Instant> {
+	fn pending_mut(&mut self) -> Option<&mut crate::clock::Instant> {
 		match self {
 			Self::Pending(at) => Some(at),
 			Self::Local | Self::Settled => None,
@@ -1086,7 +1086,7 @@ pub(crate) struct TrackState {
 #[derive(Clone, Copy, Debug)]
 struct Departed {
 	/// When it arrived, which started the wall clock of the group before it.
-	arrived: crate::time::Instant,
+	arrived: crate::clock::Instant,
 	/// Where it started presenting, which bounds the reach of the group before it.
 	start: Option<Timestamp>,
 }
@@ -1149,7 +1149,7 @@ struct Slot {
 
 	// When the group arrived here, before its first frame: the start of the wall clock for
 	// the group before it (see [`TrackState::arrival`]). Read on the pool's clock.
-	arrived: crate::time::Instant,
+	arrived: crate::clock::Instant,
 
 	// A fetched copy of a live `group` that the feed started past the frames a fetch
 	// asked for. One that runs to the end of the group is served in the live group's
@@ -1910,7 +1910,7 @@ impl TrackState {
 	}
 
 	/// When a request as `ask` takes effect, if the track's [`Refresh`] lets it ask at all.
-	fn admit(state: kio::Ref<'_, TrackState>, ask: Ask) -> Option<(crate::time::Instant, SubscriptionsLock)> {
+	fn admit(state: kio::Ref<'_, TrackState>, ask: Ask) -> Option<(crate::clock::Instant, SubscriptionsLock)> {
 		let refresh = state.info.as_ref().map(|info| info.refresh).filter(Refresh::enabled)?;
 		let latest = state.latest_group?;
 		let slot = state.lookup.get(&latest);
@@ -2237,7 +2237,7 @@ impl TrackState {
 	}
 
 	/// When the latest group cached at `keys` landed here, `None` when none is.
-	fn landed(&self, keys: ops::Range<u64>) -> Option<crate::time::Instant> {
+	fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		self.lookup.range(keys).map(|(_, slot)| slot.arrived).max()
 	}
 
@@ -3033,7 +3033,7 @@ impl TrackState {
 	/// its span, which stands in for a successor arriving, so the last group of a paused or
 	/// finished track ages out without one. A scale-less group's span is no time, so it waits
 	/// for a successor.
-	fn ended_at(&self, key: u64) -> Option<crate::time::Instant> {
+	fn ended_at(&self, key: u64) -> Option<crate::clock::Instant> {
 		let slot = self.lookup.get(&key)?;
 		let span = self.presented(slot.group.end()?.checked_sub(key)?)?;
 		slot.arrived.checked_add(Duration::try_from(span).ok()?)
@@ -3098,7 +3098,7 @@ impl TrackState {
 	/// Whether a full `budget` passed since a successor `arrived`, or since a group finished
 	/// whole stops presenting, which may still be ahead: a zero budget ages it only once
 	/// that comes.
-	fn aged(&self, arrived: crate::time::Instant, budget: Duration) -> bool {
+	fn aged(&self, arrived: crate::clock::Instant, budget: Duration) -> bool {
 		let now = self.cache.pool().now_wall();
 		now >= arrived && now.saturating_duration_since(arrived) >= budget
 	}
@@ -3114,7 +3114,7 @@ impl TrackState {
 		arrival: Option<&Slot>,
 		servable: &Servable,
 		superseded: Option<&Superseded>,
-	) -> Option<crate::time::Instant> {
+	) -> Option<crate::clock::Instant> {
 		let Some(superseded) = superseded else {
 			return arrival.map(|slot| slot.arrived);
 		};
@@ -3760,7 +3760,7 @@ impl TrackState {
 	}
 
 	/// Record that the live feed delivered `key`, then fold the gaps that aged out.
-	fn record_arrival(&mut self, key: u64, now: crate::time::Instant) {
+	fn record_arrival(&mut self, key: u64, now: crate::clock::Instant) {
 		self.arrivals.arrive(key, now);
 		if !self.anchors.received()
 			&& self.appended.is_none_or(|appended| key >= appended)
@@ -3775,7 +3775,7 @@ impl TrackState {
 
 	/// Fold every gap in the arrivals a subscription's grace stopped waiting for: the grace
 	/// the session's tail uses, from the max delay the track's subscribers ask for.
-	fn fold_arrivals(&mut self, now: crate::time::Instant) {
+	fn fold_arrivals(&mut self, now: crate::clock::Instant) {
 		// Only a gap folds, so an in-order feed never reads the subscriptions.
 		if self.arrivals.has_gaps() {
 			self.arrivals.set_grace(self.arrival_grace());
@@ -4390,7 +4390,7 @@ impl TrackState {
 	fn poll_arrival(
 		&self,
 		key: u64,
-		now: crate::time::Instant,
+		now: crate::clock::Instant,
 		grace: Duration,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
@@ -4447,7 +4447,7 @@ impl TrackState {
 		groups: ops::Range<u64>,
 		floor: bool,
 		grace: Duration,
-		mut f: impl FnMut(ops::Range<u64>, Option<crate::time::Instant>) -> Option<R>,
+		mut f: impl FnMut(ops::Range<u64>, Option<crate::clock::Instant>) -> Option<R>,
 	) -> Option<R> {
 		let start = match floor {
 			true => groups.start,
@@ -4485,7 +4485,7 @@ impl TrackState {
 		drift: &Drift,
 		grace: Duration,
 		misses: Option<&miss::Misses>,
-	) -> Option<Option<crate::time::Instant>> {
+	) -> Option<Option<crate::clock::Instant>> {
 		let end = keys.end.min(self.final_key().unwrap_or(u64::MAX));
 		let now = self.cache.pool().now_wall();
 		for (gap, opened) in self.arrivals.gaps(keys.start..end) {
@@ -4540,7 +4540,7 @@ impl TrackState {
 	}
 
 	/// Restart a received copy's tail grace from `now`, once it is waiting one out.
-	fn refresh_tail(&mut self, now: crate::time::Instant) {
+	fn refresh_tail(&mut self, now: crate::clock::Instant) {
 		if let Some(tail) = self.outcome.end_mut().and_then(|end| end.tail.pending_mut()) {
 			*tail = now;
 		}
@@ -4707,7 +4707,7 @@ impl TrackState {
 	/// the end or a start was declared, or a group last arrived, so a feed still delivering toward an
 	/// end declared ahead of it is not cut off. Judged by the arrivals, not the cache, so an evicted group
 	/// counts as delivered, and the check costs the same however much is cached.
-	fn tail_deadline(&self, fin: u64) -> Option<Option<crate::time::Instant>> {
+	fn tail_deadline(&self, fin: u64) -> Option<Option<crate::clock::Instant>> {
 		let active = self.outcome.end()?.tail.pending()?;
 		let grace = self.arrival_grace();
 		// Fetched backfill never reaches a reader in arrival order, so only the live feed's
@@ -4737,7 +4737,7 @@ impl TrackState {
 			&& let Some(sub) = self.subscriptions.lock().combined()
 			&& !sub.ranges.is_empty()
 		{
-			let mut deadline: Option<Option<crate::time::Instant>> = None;
+			let mut deadline: Option<Option<crate::clock::Instant>> = None;
 			for range in &sub.ranges {
 				let lo = match range.start {
 					Start::Oldest | Start::Live { .. } => floor,
@@ -8235,7 +8235,7 @@ impl ArrivalRead<'_> {
 
 	/// Gaps that can expire held fetches, including the gap before the first arrival.
 	// Only the session's held-fetch deadline index needs all live gaps.
-	pub(crate) fn folds(&self) -> impl Iterator<Item = (ops::Range<u64>, crate::time::Instant)> + '_ {
+	pub(crate) fn folds(&self) -> impl Iterator<Item = (ops::Range<u64>, crate::clock::Instant)> + '_ {
 		self.state.arrivals.folds(self.grace)
 	}
 
@@ -8245,7 +8245,7 @@ impl ArrivalRead<'_> {
 	pub(crate) fn poll_group(
 		&self,
 		key: u64,
-		now: crate::time::Instant,
+		now: crate::clock::Instant,
 		waiter: &kio::Waiter,
 	) -> Poll<Result<Option<group::Consumer>>> {
 		match self.state.poll_arrival(key, now, self.grace, waiter) {
@@ -8257,7 +8257,7 @@ impl ArrivalRead<'_> {
 	/// The groups of `groups` [`Self::poll_group`] gives up on, judged by run, so a span a
 	/// peer made wide costs what the cache and ledger hold rather than its width.
 	// Legacy wires lack FETCH, so a held fill settles what the feed gave up in bulk.
-	pub(crate) fn given_up(&self, groups: ops::Range<u64>, now: crate::time::Instant) -> RangeSet<u64> {
+	pub(crate) fn given_up(&self, groups: ops::Range<u64>, now: crate::clock::Instant) -> RangeSet<u64> {
 		let state = &*self.state;
 		let mut gone = RangeSet::new();
 		let mut give_up = |groups: ops::Range<u64>| {
@@ -8744,7 +8744,7 @@ impl Consumer {
 	}
 
 	/// The wall clock this track's cache judges ages by.
-	pub(super) fn now(&self) -> crate::time::Instant {
+	pub(super) fn now(&self) -> crate::clock::Instant {
 		if let Some(serving) = self.serving() {
 			return serving.now();
 		}
@@ -8755,7 +8755,7 @@ impl Consumer {
 	}
 
 	/// Poll for this track's wall clock reaching `at`; see [`Self::now`].
-	pub(super) fn poll_wall(&self, at: crate::time::Instant, waiter: &kio::Waiter) -> Poll<()> {
+	pub(super) fn poll_wall(&self, at: crate::clock::Instant, waiter: &kio::Waiter) -> Poll<()> {
 		if let Some(serving) = self.serving() {
 			return serving.poll_wall(at, waiter);
 		}
@@ -9003,7 +9003,7 @@ impl Consumer {
 	}
 
 	/// When the latest group cached at `keys` landed; see [`Subscriber::landed`].
-	pub(super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::time::Instant> {
+	pub(super) fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		if let Some(serving) = self.serving() {
 			return serving.landed(keys);
 		}
@@ -10026,7 +10026,7 @@ struct Superseded(Mutex<Option<Successor>>);
 /// A successor, when it arrived, and whether it has since failed.
 struct Successor {
 	key: u64,
-	arrived: crate::time::Instant,
+	arrived: crate::clock::Instant,
 	fate: group::Fate,
 }
 
@@ -14986,7 +14986,7 @@ impl Subscriber {
 
 	/// When the latest group the track's cache holds at `keys` landed here, `None` when it
 	/// holds none: a group evicted since leaves no trace.
-	fn landed(&self, keys: ops::Range<u64>) -> Option<crate::time::Instant> {
+	fn landed(&self, keys: ops::Range<u64>) -> Option<crate::clock::Instant> {
 		match &self.inner {
 			Inner::Plain(cursor) => cursor.state.read().landed(keys),
 			Inner::Resume(resume, _) => resume.landed(keys),
@@ -15912,7 +15912,7 @@ pub enum Item {
 		/// When the latest of those groups landed here, `None` when none did or the cache
 		/// has since evicted it: a reader timing arrivals learns when what it never read came
 		/// in, such as a join's backlog skipped as stale.
-		landed: Option<crate::time::Instant>,
+		landed: Option<crate::clock::Instant>,
 	},
 }
 
@@ -28194,7 +28194,7 @@ mod test {
 	#[test]
 	#[cfg(feature = "async")]
 	fn a_gap_reports_when_what_it_gives_up_landed() {
-		fn landed(ordered: &mut Ordered) -> Vec<(String, Option<crate::time::Instant>)> {
+		fn landed(ordered: &mut Ordered) -> Vec<(String, Option<crate::clock::Instant>)> {
 			let mut items = Vec::new();
 			while let Some(next) = ordered.next_item().now_or_never() {
 				match next.unwrap() {

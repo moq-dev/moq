@@ -32,7 +32,7 @@ use std::{
 	time::Duration,
 };
 
-use crate::{Error, time::Instant, track};
+use crate::{Error, clock::Instant, track};
 
 /// A route the table selected for the front: the entry id, whether it is a
 /// broadcast published on this origin, and whether its identity was carried rather

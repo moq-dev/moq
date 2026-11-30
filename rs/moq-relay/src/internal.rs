@@ -1835,7 +1835,7 @@ mod tests {
 			);
 			drop(guard);
 			drop(session);
-			registry.report(&mut Default::default(), moq_net::time::Instant::now());
+			registry.report(&mut Default::default(), moq_net::clock::Instant::now());
 			check();
 			let body = render_metrics(&registry.snapshot(), &[], &[]);
 			assert!(
@@ -1873,7 +1873,7 @@ mod tests {
 		drop(broadcast);
 		drop(producer);
 		let mut report = moq_net::stats::Report::default();
-		stats.report(&mut report, moq_net::time::Instant::now());
+		stats.report(&mut report, moq_net::clock::Instant::now());
 
 		let body = render_metrics(&stats.snapshot(), &[], &[]);
 		assert!(

@@ -218,7 +218,7 @@ mod tests {
 	/// An origin whose viewer broadcasts the handler reads, as the emulator scopes it.
 	fn setup() -> (moq_net::origin::Producer, tokio::sync::mpsc::Receiver<Command>) {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let (tx, rx) = tokio::sync::mpsc::channel(16);
 		let consumer = origin.consume();
 		tokio::spawn(async move { handle_viewers(&consumer, &tx).await });

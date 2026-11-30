@@ -33,7 +33,7 @@ pub(super) mod routed;
 
 pub(super) struct PublisherConfig {
 	/// The runtime that arms the publisher's timers.
-	pub runtime: crate::time::Deadlines,
+	pub runtime: crate::clock::Deadlines,
 	pub session: Transport,
 	/// The origin we read local broadcasts from. Traffic stats are attributed
 	/// through this handle: tag it with [`origin::Consumer::with_stats`] first.
@@ -254,7 +254,7 @@ impl Shared {
 pub(super) struct Publisher {
 	shared: Arc<Shared>,
 	// Cloned into each control-stream child that arms timers (PROBE, announce linger).
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	// A dedicated accept handle: the poll interface takes `&mut self`, and the
 	// shared context stays behind the Arc for the per-stream children.
 	accept: Transport,
@@ -391,7 +391,7 @@ impl Publisher {
 struct Control {
 	shared: Arc<Shared>,
 	// Handed to the children that arm timers (PROBE, announce linger).
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	state: ControlState,
 }
 
@@ -759,15 +759,15 @@ impl Enforce {
 /// last report ages out, rather than on a timer: an idle session costs nothing.
 struct ProbeServe {
 	shared: Arc<Shared>,
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	stream: Option<Stream<Transport, Version>>,
 	/// The supervisor's estimate. Holding it is what keeps the supervisor sampling.
 	estimate: kio::Consumer<crate::session::Estimate>,
 	/// The estimate last weighed, so only a new one wakes this stream.
 	seen: Option<crate::session::Estimate>,
-	last_sent: Option<(lite::Probe, crate::time::Instant)>,
+	last_sent: Option<(lite::Probe, crate::clock::Instant)>,
 	/// When the unsent change becomes worth reporting by age alone.
-	due: crate::time::Deadline,
+	due: crate::clock::Deadline,
 	/// A peer streaming targets still lets the session's other tasks run.
 	budget: kio::coop::Budget,
 	/// This stream's key in the session's `peer_targets`.
@@ -821,7 +821,7 @@ impl ProbeServe {
 		Self::PROBE_MAX_AGE - range.mul_f64(delta / Self::PROBE_MAX_DELTA)
 	}
 
-	fn new(shared: Arc<Shared>, runtime: crate::time::Deadlines, stream: Stream<Transport, Version>) -> Self {
+	fn new(shared: Arc<Shared>, runtime: crate::clock::Deadlines, stream: Stream<Transport, Version>) -> Self {
 		Self {
 			id: shared.probe_streams.fetch_add(1, Ordering::Relaxed) + 1,
 			estimate: shared.estimate.consume(),
@@ -829,7 +829,7 @@ impl ProbeServe {
 			shared,
 			stream: Some(stream),
 			last_sent: None,
-			due: crate::time::Deadline::new(&runtime),
+			due: crate::clock::Deadline::new(&runtime),
 			runtime,
 			budget: kio::coop::Budget::new(32),
 		}
@@ -14488,9 +14488,9 @@ mod serve_group_test {
 	/// A long-budget reader warms the relay without changing a live reader's resolved start.
 	#[kio::test]
 	async fn cold_and_warm_relays_resolve_the_same_start() {
-		fn drive<D: crate::time::Driver + Send + Unpin + 'static>(mut driver: D) {
+		fn drive<D: crate::clock::Driver + Send + Unpin + 'static>(mut driver: D) {
 			drop(kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
-				crate::time::Driver::poll(&mut driver, now, waiter)
+				crate::clock::Driver::poll(&mut driver, now, waiter)
 			})));
 		}
 
@@ -15431,7 +15431,7 @@ mod tests {
 		let (_, goaway) = crate::goaway::Handle::new(true);
 
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(SinkSession::new(Default::default())),
 			origin: origin.consume(),
 			version: Version::Lite06,
@@ -15638,7 +15638,7 @@ mod tests {
 		let (local, peer) = crate::transport::memory::pair(Default::default());
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let mut publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(local.clone()),
 			origin: Hop::random().produce().consume(),
 			version: Version::Lite07,
@@ -15675,7 +15675,7 @@ mod tests {
 		let origin = Hop::random().produce();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session,
 			origin: origin.consume(),
 			version,
@@ -15704,7 +15704,7 @@ mod tests {
 		let estimate = kio::Producer::default();
 		let old = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
 		let stream = Stream::open(&transport, version).await.unwrap();
-		let new = ProbeServe::new(old.shared.clone(), crate::time::sim(), stream);
+		let new = ProbeServe::new(old.shared.clone(), crate::clock::sim(), stream);
 		let shared = old.shared.clone();
 		let target = shared.peer_target.consume();
 
@@ -15738,7 +15738,7 @@ mod tests {
 			let stream = probe.stream.expect("probe stream");
 			let mut control = Control {
 				shared: probe.shared,
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				state: ControlState::Goaway { stream },
 			};
 			assert!(control.poll(&kio::Waiter::noop()).is_ready());
@@ -15779,7 +15779,7 @@ mod tests {
 			let stream = probe.stream.expect("probe stream");
 			let mut control = Control {
 				shared: probe.shared,
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				state: ControlState::Start { stream },
 			};
 			assert!(control.poll(&kio::Waiter::noop()).is_ready());
@@ -16010,7 +16010,7 @@ mod tests {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version,
@@ -16161,7 +16161,7 @@ mod tests {
 			let (_, goaway) = crate::goaway::Handle::new(true);
 			let publisher = Publisher::new(PublisherConfig {
 				estimate: kio::Producer::default().passive(),
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 				origin: scoped,
 				version,
@@ -16228,7 +16228,7 @@ mod tests {
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
 			estimate: kio::Producer::default().passive(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version,
@@ -16280,7 +16280,7 @@ mod tests {
 		let log = sink.log.datagrams.clone();
 		let publisher = Publisher::new(PublisherConfig {
 			estimate: kio::Producer::default().passive(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(sink),
 			origin: origin.consume(),
 			version,
@@ -16508,7 +16508,7 @@ mod tests {
 					let (_, goaway) = crate::goaway::Handle::new(true);
 					let publisher = Publisher::new(PublisherConfig {
 						estimate: kio::Producer::default().passive(),
-						runtime: crate::time::sim(),
+						runtime: crate::clock::sim(),
 						session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 						origin: origin.consume(),
 						version,
@@ -16656,7 +16656,7 @@ mod tests {
 					let (_, goaway) = crate::goaway::Handle::new(true);
 					let log = Log::default();
 					let publisher = Publisher::new(PublisherConfig {
-						runtime: crate::time::sim(),
+						runtime: crate::clock::sim(),
 						session: crate::driver::Transport::new(SinkSession::new(log.clone())),
 						origin: origin.consume(),
 						version,
@@ -16789,7 +16789,7 @@ mod tests {
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let version = Version::Lite07;
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version,
@@ -16954,7 +16954,7 @@ mod tests {
 		let version = Version::Lite07;
 		let publisher = Publisher::new(PublisherConfig {
 			estimate: kio::Producer::default().passive(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version,
@@ -17211,7 +17211,7 @@ mod tests {
 		let groups = ScriptedSession::new(Vec::new()).with_groups();
 		let publisher = Publisher::new(PublisherConfig {
 			estimate: kio::Producer::default().passive(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(groups.clone()),
 			origin: origin.consume(),
 			version,
@@ -17316,7 +17316,7 @@ mod tests {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version: Version::Lite07,
@@ -17386,7 +17386,7 @@ mod tests {
 			.tier(crate::stats::Tier::default())
 			.session(crate::stats::SessionInfo::new(crate::Path::from_static("viewer")));
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume().with_stats(session),
 			version: VERSION,
@@ -17472,7 +17472,7 @@ mod tests {
 		peer_setup.set(crate::lite::Setup::default()).unwrap();
 		let (_, goaway) = crate::goaway::Handle::new(true);
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin: origin.consume(),
 			version: VERSION,
@@ -17645,7 +17645,7 @@ mod tests {
 			Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
 			let mut control = Control {
 				shared: shared.clone(),
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
 			};
 			assert!(
@@ -17701,7 +17701,7 @@ mod tests {
 		Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
 		let control = |stream| Control {
 			shared: shared.clone(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			state: ControlState::Tracks(RequestServe::new(shared.clone(), stream)),
 		};
 
@@ -17759,7 +17759,7 @@ mod tests {
 			Arc::get_mut(&mut shared).expect("one owner").origin = origin.consume();
 			let mut control = Control {
 				shared: shared.clone(),
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
 			};
 			let pending = kio::clock::timeout(Duration::from_millis(1), kio::wait(|waiter| control.poll(waiter))).await;
@@ -17838,7 +17838,7 @@ mod tests {
 		}
 		let mut control = Control {
 			shared: shared.clone(),
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			state: ControlState::Subscribe(RequestServe::new(shared, probe.stream.unwrap())),
 		};
 		let serving = kio::clock::timeout(Duration::from_millis(10), kio::wait(|waiter| control.poll(waiter))).await;
@@ -17893,7 +17893,7 @@ mod tests {
 				let probe = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
 				let mut control = Control {
 					shared: probe.shared,
-					runtime: crate::time::sim(),
+					runtime: crate::clock::sim(),
 					state: ControlState::Goaway {
 						stream: probe.stream.unwrap(),
 					},
@@ -17917,7 +17917,7 @@ mod tests {
 				let probe = probe_server(crate::driver::Transport::new(session), stream, version, &estimate);
 				let mut control = Control {
 					shared: probe.shared,
-					runtime: crate::time::sim(),
+					runtime: crate::clock::sim(),
 					state: ControlState::Goaway {
 						stream: probe.stream.unwrap(),
 					},
@@ -17936,7 +17936,7 @@ mod tests {
 		let session = ScriptedSession::new(Vec::new()).with_groups();
 		let log = session.log.clone();
 		let publisher = Publisher::new(PublisherConfig {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			session: crate::driver::Transport::new(session),
 			origin,
 			version: Version::Lite07,

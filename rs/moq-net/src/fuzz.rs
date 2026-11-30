@@ -2459,8 +2459,8 @@ mod tests {
 
 		bump_publisher_bytes(&registry, crate::Path::from_static("room/1"), &tier, 5);
 		let mut report = crate::stats::Report::default();
-		registry.report(&mut report, crate::time::Instant::now());
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		let entry = report
 			.traffic
 			.iter()

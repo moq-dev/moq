@@ -3,14 +3,14 @@
 use std::task::Poll;
 
 use crate::Error;
-use crate::time::{Deadlines, Instant};
+use crate::clock::{Deadlines, Instant};
 
 /// Drives a session with caller-supplied time.
 ///
 /// Returned by [`crate::Client::connect`] and [`crate::Server::accept`]. Call
 /// [`poll`](Self::poll) when external activity wakes the waiter or when the
 /// returned deadline is reached, supplying nondecreasing instants; see
-/// [`crate::time::Driver`] for the contract. Completion is cached, so
+/// [`crate::clock::Driver`] for the contract. Completion is cached, so
 /// subsequent polls return the same error.
 ///
 /// It holds no session handle: dropping the last [`crate::Session`] requests
@@ -167,7 +167,7 @@ impl State {
 	}
 }
 
-impl crate::time::Driver for Driver {
+impl crate::clock::Driver for Driver {
 	fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Result<Option<Instant>, Error> {
 		self.poll(now, waiter)
 	}

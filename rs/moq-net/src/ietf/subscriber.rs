@@ -791,7 +791,7 @@ pub(super) async fn refusing_upstream(
 	let script = log.writes.lock().unwrap().clone();
 	let (tasks, task_set) = crate::util::TaskSet::new();
 	let subscriber = Subscriber::new(
-		crate::time::sim(),
+		crate::clock::sim(),
 		crate::driver::Transport::new(crate::lite::test_transport::ScriptedSession::new(script)),
 		crate::model::ProduceTest::produce(crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap())),
 		Control::new(false),
@@ -1170,7 +1170,7 @@ pub(super) struct Subscriber {
 	// Scoped to a minted source on the clone that serves its requests.
 	validity: crate::model::broadcast::RequestValidity,
 	// Arms the track-alias and request-id timeouts.
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	session: Transport,
 	// Traffic stats are attributed through this tagged origin handle.
 	origin: origin::Producer,
@@ -1235,15 +1235,15 @@ struct NamespaceRequest {
 struct ResolveAlias {
 	aliases: kio::Consumer<AliasTable>,
 	alias: u64,
-	timeout: crate::time::Deadline,
+	timeout: crate::clock::Deadline,
 }
 
 impl ResolveAlias {
-	fn new(runtime: &crate::time::Deadlines, aliases: kio::Consumer<AliasTable>, alias: u64) -> Self {
+	fn new(runtime: &crate::clock::Deadlines, aliases: kio::Consumer<AliasTable>, alias: u64) -> Self {
 		Self {
 			aliases,
 			alias,
-			timeout: crate::time::Deadline::after(runtime, TRACK_ALIAS_TIMEOUT),
+			timeout: crate::clock::Deadline::after(runtime, TRACK_ALIAS_TIMEOUT),
 		}
 	}
 
@@ -1273,7 +1273,7 @@ impl ResolveAlias {
 /// Await [`ResolveAlias`].
 #[cfg(test)]
 async fn resolve_track_alias(
-	runtime: &crate::time::Deadlines,
+	runtime: &crate::clock::Deadlines,
 	aliases: kio::Consumer<AliasTable>,
 	alias: u64,
 ) -> Result<RequestId, Error> {
@@ -1287,7 +1287,7 @@ impl Subscriber {
 		reason = "private plumbing; a single-use argument struct would only rename the parameters"
 	)]
 	pub fn new(
-		runtime: crate::time::Deadlines,
+		runtime: crate::clock::Deadlines,
 		session: Transport,
 		origin: origin::Producer,
 		control: Control,
@@ -5226,7 +5226,7 @@ struct Linger {
 	idle: Option<Idle>,
 	/// The copy's entry in the session's registry, so a session abort ends it with its error.
 	id: u64,
-	linger: crate::time::Deadline,
+	linger: crate::clock::Deadline,
 	subscribed: bool,
 	/// The grant stopped covering the copy: its fetches answer before it goes.
 	revoked: bool,
@@ -5251,7 +5251,7 @@ impl Linger {
 			state.lingering.insert(id, idle.track.clone());
 			id
 		};
-		let linger = crate::time::Deadline::new(&this.runtime);
+		let linger = crate::clock::Deadline::new(&this.runtime);
 		idle.track.set_fed(crate::track::Fed::none());
 		let subscribed = idle
 			.track
@@ -8731,7 +8731,7 @@ mod tests {
 		let consumer = aliases.consume();
 		drop(aliases);
 		assert!(matches!(
-			resolve_track_alias(&crate::time::sim(), consumer, 7).await,
+			resolve_track_alias(&crate::clock::sim(), consumer, 7).await,
 			Err(Error::Cancel)
 		));
 	}
@@ -8793,7 +8793,7 @@ mod tests {
 
 	#[kio::test]
 	async fn track_alias_waits_for_control_message() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let aliases = TrackAliases::default();
 		let pending = resolve_track_alias(&runtime, aliases.consume(), 7);
 		let mut pending = std::pin::pin!(pending);
@@ -8847,7 +8847,7 @@ mod tests {
 	async fn unknown_track_alias_times_out() {
 		let aliases = TrackAliases::default();
 		assert!(matches!(
-			resolve_track_alias(&crate::time::sim(), aliases.consume(), 7).await,
+			resolve_track_alias(&crate::clock::sim(), aliases.consume(), 7).await,
 			Err(Error::NotFound)
 		));
 	}
@@ -8879,7 +8879,7 @@ mod tests {
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 
 		Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -8951,7 +8951,7 @@ mod tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			scoped,
 			Control::new(false),
@@ -8997,7 +8997,7 @@ mod tests {
 			let log = session.log.clone();
 			let (tasks, _task_set) = crate::util::TaskSet::new();
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -9092,7 +9092,7 @@ mod tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			scoped,
 			Control::new(false),
@@ -9192,7 +9192,7 @@ mod tests {
 			..Default::default()
 		});
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -9263,7 +9263,7 @@ mod tests {
 				..Default::default()
 			});
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin,
 				Control::new(false),
@@ -9349,7 +9349,7 @@ mod tests {
 			..Default::default()
 		});
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -9455,7 +9455,7 @@ mod tests {
 		insert_track_alias(&aliases, 7, RequestId(11)).unwrap();
 		retire_track_alias(&aliases, 7, RequestId(11), &Path::default(), "track");
 
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let resolve = resolve_track_alias(&runtime, aliases.consume(), 7);
 		let mut resolve = std::pin::pin!(resolve);
 
@@ -9479,7 +9479,7 @@ mod tests {
 		insert_track_alias(&aliases, 7, RequestId(11)).unwrap();
 		retire_track_alias(&aliases, 7, RequestId(11), &Path::default(), "track");
 
-		let err = resolve_track_alias(&crate::time::sim(), aliases.consume(), 7)
+		let err = resolve_track_alias(&crate::clock::sim(), aliases.consume(), 7)
 			.await
 			.expect_err("a retired alias resolves to a cancellation");
 
@@ -9522,7 +9522,7 @@ mod tests {
 
 		forget_retired_track(&aliases, &catalog, "catalog.json");
 
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let early = resolve_track_alias(&runtime, aliases.consume(), 0);
 		let mut early = std::pin::pin!(early);
 		assert!(poll!(&mut early).is_pending(), "the early group waits for SUBSCRIBE_OK");
@@ -9561,7 +9561,7 @@ mod tests {
 		std::mem::forget(task_set);
 
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -9842,7 +9842,7 @@ mod tests {
 
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -9905,7 +9905,7 @@ mod tests {
 		let unanswered = auth.present(bytes::Bytes::from_static(b"new"), false).unwrap();
 		let (tasks, task_set) = crate::util::TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10014,7 +10014,7 @@ mod tests {
 
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10082,7 +10082,7 @@ mod tests {
 			let (tasks, _task_set) = crate::util::TaskSet::new();
 			let (auth, _cred) = revocable_auth();
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -10143,7 +10143,7 @@ mod tests {
 
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10226,7 +10226,7 @@ mod tests {
 		let (auth, _cred) = revocable_auth();
 		let control = Control::new(false);
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			control.clone(),
@@ -10493,7 +10493,7 @@ mod tests {
 		let (tasks, task_set) = crate::util::TaskSet::new();
 		std::mem::forget(task_set);
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10600,7 +10600,7 @@ mod tests {
 
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10708,7 +10708,7 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::new(subscribe_ok);
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -10838,7 +10838,7 @@ mod tests {
 				let mut serving = Box::pin(async move {
 					let (tasks, _task_set) = crate::util::TaskSet::new();
 					let mut subscriber = Subscriber::new(
-						crate::time::sim(),
+						crate::clock::sim(),
 						crate::driver::Transport::new(session.clone()),
 						crate::origin::Config::new(std::num::NonZeroU64::new(2).unwrap()).produce(),
 						Control::new(false),
@@ -10904,7 +10904,7 @@ mod tests {
 					let log = session.log.clone();
 					let (tasks, _task_set) = crate::util::TaskSet::new();
 					let mut subscriber = Subscriber::new(
-						crate::time::sim(),
+						crate::clock::sim(),
 						crate::driver::Transport::new(session.clone()),
 						crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 						Control::new(false),
@@ -10991,7 +10991,7 @@ mod tests {
 			let log = session.log.clone();
 			let (tasks, _task_set) = crate::util::TaskSet::new();
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -11085,7 +11085,7 @@ mod tests {
 		let log = session.log.clone();
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -11194,7 +11194,7 @@ mod tests {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11252,7 +11252,7 @@ mod tests {
 		let consumer = origin.consume();
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11313,7 +11313,7 @@ mod tests {
 		// hop chain of its own.
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11353,7 +11353,7 @@ mod tests {
 			let (tasks, task_set) = crate::util::TaskSet::new();
 			std::mem::forget(task_set);
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 				origin.clone(),
 				Control::new(false),
@@ -11402,7 +11402,7 @@ mod tests {
 		std::mem::forget(task_set);
 
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.clone(),
 			Control::new(false),
@@ -11546,7 +11546,7 @@ mod tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11635,7 +11635,7 @@ mod tests {
 			..Default::default()
 		});
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -11707,7 +11707,7 @@ mod tests {
 				};
 				let (tasks, _task_set) = crate::util::TaskSet::new();
 				let mut subscriber = Subscriber::new(
-					crate::time::sim(),
+					crate::clock::sim(),
 					crate::driver::Transport::new(session.clone()),
 					origin,
 					Control::new(false),
@@ -11773,7 +11773,7 @@ mod tests {
 		let (tasks, task_set) = crate::util::TaskSet::new();
 		std::mem::forget(task_set);
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -12165,7 +12165,7 @@ mod tests {
 		std::mem::forget(task_set);
 
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(true),
@@ -12366,7 +12366,7 @@ mod tests {
 		let (tasks, task_set) = crate::util::TaskSet::new();
 		std::mem::forget(task_set);
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(true),
@@ -12738,7 +12738,7 @@ mod tests {
 			std::mem::forget(task_set);
 
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin,
 				Control::new(false),
@@ -12872,7 +12872,7 @@ mod tests {
 		);
 
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			// The announcing peer is the server here, so its update IDs are odd.
@@ -14294,7 +14294,7 @@ mod tests {
 		let requests = auth.handle().requests();
 
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),
@@ -15259,7 +15259,7 @@ mod stitch_tests {
 			let tasks = TaskSet::new();
 
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin,
 				Control::new(false),
@@ -15557,7 +15557,7 @@ mod stitch_tests {
 
 		let state = h.subscriber.state.lock().subscribes[&REQUEST].tail.consume();
 		let count = state.read().streams();
-		let mut settle = Settle::new(&crate::time::sim(), state);
+		let mut settle = Settle::new(&crate::clock::sim(), state);
 		let mut settled = std::pin::pin!(kio::wait(|waiter| poll_settled(&mut settle, waiter, &h.fill, count)));
 		assert!(
 			futures::poll!(settled.as_mut()).is_pending(),
@@ -15694,7 +15694,7 @@ mod stitch_tests {
 		let peer = peer::PeerSetup::default();
 		peer.set(peer::Peer::default());
 		let publisher = crate::ietf::Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(downstream.clone()),
 			served.consume(),
 			Control::new(false),
@@ -18140,7 +18140,7 @@ mod stitch_tests {
 		async fn with_session(version: Version, session: ScriptedSession) -> Self {
 			let tasks = TaskSet::new();
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -18336,7 +18336,7 @@ mod joining_fetch_tests {
 		) -> Self {
 			let (tasks, _task_set) = crate::util::TaskSet::new();
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				control,
@@ -18404,7 +18404,7 @@ mod joining_fetch_tests {
 	fn pending_join(session: Transport, version: Version) -> (Subscriber, track::Producer, TaskSet) {
 		let (tasks, task_set) = TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			session,
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -18443,7 +18443,7 @@ mod joining_fetch_tests {
 			let log = session.log.clone();
 			let (tasks, _task_set) = TaskSet::new();
 			let mut subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -18512,7 +18512,7 @@ mod joining_fetch_tests {
 		let log = session.log.clone();
 		let (tasks, _task_set) = TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -19354,7 +19354,7 @@ mod joining_fetch_tests {
 		let session = if waiting { session.without_credit() } else { session };
 		let (tasks, _task_set) = TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -19604,7 +19604,7 @@ mod joining_fetch_tests {
 		let session = ScriptedSession::per_stream_reset(vec![ok]);
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -19669,7 +19669,7 @@ mod joining_fetch_tests {
 				let session = ScriptedSession::per_stream_reset(vec![ok]);
 				let (tasks, _task_set) = crate::util::TaskSet::new();
 				let subscriber = Subscriber::new(
-					crate::time::sim(),
+					crate::clock::sim(),
 					crate::driver::Transport::new(session.clone()),
 					crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 					Control::new(false),
@@ -19796,7 +19796,7 @@ mod joining_fetch_tests {
 		let session = ScriptedSession::per_stream_eof(vec![ok, objects.to_vec()]);
 		let (tasks, _task_set) = crate::util::TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -19922,7 +19922,7 @@ mod new_group_tests {
 		let (session, peer) = memory::pair(memory::Config::default());
 		let (tasks, task_set) = TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -20519,7 +20519,7 @@ mod track_property_tests {
 		let (session, peer) = memory::pair(memory::Config::default());
 		let (tasks, _task_set) = TaskSet::new();
 		let mut subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 			Control::new(false),
@@ -20713,7 +20713,7 @@ mod full_track_name_tests {
 			let (session, peer) = memory::pair(memory::Config::default());
 			let (tasks, _task_set) = TaskSet::new();
 			let subscriber = Subscriber::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce(),
 				Control::new(false),
@@ -20830,7 +20830,7 @@ mod compression_negotiation_tests {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let tasks = crate::util::TaskSet::new();
 		let subscriber = Subscriber::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin,
 			Control::new(false),

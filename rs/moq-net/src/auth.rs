@@ -42,7 +42,7 @@ use std::{
 
 use bytes::Bytes;
 
-use crate::{Error, Prefixes, Result, SessionError, time::Instant};
+use crate::{Error, Prefixes, Result, SessionError, clock::Instant};
 
 mod tokens;
 
@@ -2250,7 +2250,7 @@ pub(crate) struct RequestGrant(std::sync::Arc<std::sync::Mutex<Held>>);
 struct Held {
 	verdict: RequestVerdict,
 	grant: Grant,
-	deadline: crate::time::Deadline,
+	deadline: crate::clock::Deadline,
 	/// The request this grant must keep covering: a replacement that no longer does ends it.
 	path: crate::Path,
 	kind: RequestKind,
@@ -2258,7 +2258,7 @@ struct Held {
 	hold: Option<Hold>,
 	/// The token of the renewal being verified, until the serve loop applies its verdict.
 	renewing: Option<kio::Shared<Issue>>,
-	clock: crate::time::Deadlines,
+	clock: crate::clock::Deadlines,
 	epoch: u64,
 	/// Why the request ended, once it has. A channel, so every clone waiting on the grant
 	/// wakes when [`RequestGrant::end`] latches it.
@@ -2326,7 +2326,7 @@ impl RequestGrant {
 	/// expiry, or the refusal to answer the request with: the acceptor's own, or
 	/// [`Error::Unauthorized`] for a grant that does not cover it or has already expired.
 	pub(crate) fn new(
-		clock: &crate::time::Deadlines,
+		clock: &crate::clock::Deadlines,
 		verdict: RequestVerdict,
 		res: std::result::Result<Grant, Refusal>,
 		path: crate::Path,
@@ -2337,7 +2337,7 @@ impl RequestGrant {
 		if !live(clock, kind, path.as_str(), &grant) {
 			return Err(Refusal::new(Error::Unauthorized, "request token not granted"));
 		}
-		let mut lapse = crate::time::Deadline::new(clock);
+		let mut lapse = crate::clock::Deadline::new(clock);
 		lapse.set(deadline(clock, grant.expires));
 		Ok(Self(std::sync::Arc::new(std::sync::Mutex::new(Held {
 			verdict,
@@ -2459,13 +2459,13 @@ fn latch(ended: &kio::Producer<Option<Refusal>>, refusal: Refusal) {
 
 /// Whether `grant` covers a `kind` request at `path` and has not already expired: admitting
 /// an expired one until its deadline fires would let others act on it meanwhile.
-fn live(clock: &crate::time::Deadlines, kind: RequestKind, path: &str, grant: &Grant) -> bool {
+fn live(clock: &crate::clock::Deadlines, kind: RequestKind, path: &str, grant: &Grant) -> bool {
 	kind.covers(grant, path) && deadline(clock, grant.expires).is_none_or(|at| at > clock.now())
 }
 
 /// The instant on `clock` a grant expiring at `expires` lapses at: one already past is now, and
 /// one beyond the clock's range is never.
-fn deadline(clock: &crate::time::Deadlines, expires: Option<kio::clock::Wall>) -> Option<Instant> {
+fn deadline(clock: &crate::clock::Deadlines, expires: Option<kio::clock::Wall>) -> Option<Instant> {
 	// The instant first, so a pause between the two reads shortens the grant instead of
 	// extending it.
 	let now = clock.now();
@@ -2611,7 +2611,7 @@ impl Gate {
 	/// Admit the verifier's answer under the request's path and role.
 	pub(crate) fn admit(
 		&mut self,
-		clock: &crate::time::Deadlines,
+		clock: &crate::clock::Deadlines,
 		answer: (RequestVerdict, std::result::Result<Grant, Refusal>),
 	) -> std::result::Result<(), Refusal> {
 		let (verdict, answer) = answer;
@@ -3745,7 +3745,7 @@ mod request_token_tests {
 	#[kio::test]
 	async fn every_naming_request_observes_updates_revocation_and_expiry() {
 		for revoke in [false, true] {
-			let runtime = crate::time::sim();
+			let runtime = crate::clock::sim();
 			let handle = Link::new(true);
 			let mut requests = handle.handle().requests();
 			let first = handle.verify_request(token(b"shared", 0), None);
@@ -3791,7 +3791,7 @@ mod request_token_tests {
 
 	#[kio::test]
 	async fn discovery_uses_its_token_alone() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		handle.handle().authorize(&Grant::all());
 		let mut requests = handle.handle().requests();
@@ -3820,7 +3820,7 @@ mod request_token_tests {
 	/// caller reading permits alone stops too.
 	#[kio::test]
 	async fn a_bound_token_ending_is_a_new_permit() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		handle.handle().authorize(&Grant::all());
 		let mut requests = handle.handle().requests();
@@ -3846,7 +3846,7 @@ mod request_token_tests {
 	/// granted takes over, rather than the old grant lapsing before the gate admits it.
 	#[kio::test]
 	async fn a_bound_gate_hands_over_to_a_granted_replacement() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		handle.handle().authorize(&Grant::all());
 		let mut requests = handle.handle().requests();
@@ -4158,7 +4158,7 @@ mod request_token_tests {
 	/// The request grant carries the acceptor's expiry, which is the deadline it lapses at.
 	#[kio::test]
 	async fn a_request_grant_has_the_acceptors_expiry() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
@@ -4183,7 +4183,7 @@ mod request_token_tests {
 	/// moment before its deadline would fire.
 	#[kio::test]
 	async fn an_already_expired_grant_is_refused() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let expired = || Grant {
@@ -4231,7 +4231,7 @@ mod request_token_tests {
 	/// An accepted REQUEST_UPDATE replaces the grant and its expiry.
 	#[kio::test]
 	async fn a_renewal_token_replaces_the_grant_and_expiry() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 
@@ -4269,7 +4269,7 @@ mod request_token_tests {
 	/// session is not closed by it.
 	#[kio::test]
 	async fn the_deadline_expires_the_request_without_renewal() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
@@ -4297,7 +4297,7 @@ mod request_token_tests {
 	/// request reads it only after that expiry passed.
 	#[kio::test]
 	async fn an_extension_read_after_the_old_expiry_keeps_the_request() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
@@ -4333,7 +4333,7 @@ mod request_token_tests {
 
 	#[kio::test]
 	async fn a_granted_renewal_outlives_the_old_deadline() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
@@ -4371,7 +4371,7 @@ mod request_token_tests {
 	/// the grant object is not mutated.
 	#[kio::test]
 	async fn a_refused_renewal_leaves_the_grant() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
@@ -4417,7 +4417,7 @@ mod request_token_tests {
 	/// replacement has no expiry to lapse at; one that still covers it is folded in.
 	#[kio::test]
 	async fn an_update_that_stops_covering_ends_the_request() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);
@@ -4491,7 +4491,7 @@ mod request_token_tests {
 	/// session.
 	#[kio::test]
 	async fn an_acceptor_revoke_ends_the_request() {
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let handle = Link::new(true);
 		let mut requests = handle.handle().requests();
 		let verdict = handle.verify_request(token(b"jwt", 0), None);

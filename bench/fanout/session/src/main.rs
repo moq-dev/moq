@@ -19,7 +19,7 @@ fn origin(proxy: bool) -> origin::Producer {
 	config.proxy = proxy;
 	config.pool = cache::Pool::new(cache::Config::default().with_capacity(64 * 1024));
 	let (producer, driver) = origin::Producer::new(config);
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	producer
 }
 
@@ -33,12 +33,12 @@ async fn link(version: Version, client: Client, server: Server) -> (moq_net::Ses
 	futures::join!(
 		async {
 			let (session, driver) = client.connect(kio::clock::now(), near).await.expect("client handshake");
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		},
 		async {
 			let (session, driver) = server.accept(kio::clock::now(), far).await.expect("server handshake");
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		}
 	)

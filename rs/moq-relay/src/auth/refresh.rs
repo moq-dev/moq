@@ -630,7 +630,7 @@ mod tests {
 	/// A client session and the server session `lease` was prepared for, before supervision.
 	async fn connect(lease: super::super::Lease) -> (moq_net::Session, moq_net::Session, super::super::Lease) {
 		let (client, server) = transports().await;
-		let now = moq_net::time::Instant::now();
+		let now = moq_net::clock::Instant::now();
 		let client = async {
 			let origin = moq_tokio::origin::spawn();
 			let (session, driver) = moq_net::Client::new()
@@ -639,7 +639,7 @@ mod tests {
 				.connect(now, client)
 				.await
 				.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		};
 		let server = async {
@@ -655,7 +655,7 @@ mod tests {
 				.preparing(request.auth(), request.requests(), request.role())
 				.unwrap();
 			let (session, driver) = request.ok().await.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			(session, lease)
 		};
 		let (client, (session, lease)) = tokio::join!(client, server);
@@ -771,14 +771,14 @@ mod tests {
 			.unwrap()
 			.with_stats(stats.clone());
 		let (client_transport, server) = transports().await;
-		let now = moq_net::time::Instant::now();
+		let now = moq_net::clock::Instant::now();
 		let origin = moq_tokio::origin::spawn();
 		let client = moq_net::Client::new()
 			.with_versions("moq-lite-07-wip".parse::<moq_net::Version>().unwrap().into())
 			.with_publisher(origin.consume());
 		let connecting = async {
 			let (session, driver) = client.connect(now, client_transport).await.unwrap();
-			(session, tokio::spawn(moq_net::time::run(driver)))
+			(session, tokio::spawn(moq_net::clock::run(driver)))
 		};
 		let refusing = async {
 			let mut request = moq_net::Server::new()

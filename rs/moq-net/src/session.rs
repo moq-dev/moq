@@ -568,7 +568,7 @@ pub(super) struct Handles {
 
 impl Session {
 	pub(super) fn new(
-		runtime: crate::time::Deadlines,
+		runtime: crate::clock::Deadlines,
 		session: crate::driver::Transport,
 		version: Version,
 		recv_bandwidth: Option<bandwidth::Weak>,
@@ -691,7 +691,7 @@ pub(crate) struct Supervisor {
 	version: Version,
 	/// Where the session's outcome is recorded.
 	context: crate::stats::Session,
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	session: crate::driver::Transport,
 	// A dedicated clone for the close watch, since each pending poll operation
 	// needs its own handle.
@@ -711,12 +711,12 @@ pub(crate) struct Supervisor {
 	/// The transport's sender and the targets it probes up to, when it has one.
 	probe: Option<Probing>,
 	/// When the last sample was taken.
-	sampled: Option<crate::time::Instant>,
+	sampled: Option<crate::clock::Instant>,
 	mode: SamplerMode,
 	drain: Drain,
 	/// Set once this side closed the transport: past it, the session ends without the
 	/// transport confirming the close.
-	unconfirmed: Option<crate::time::Deadline>,
+	unconfirmed: Option<crate::clock::Deadline>,
 	/// The transport's wire counters, registered under the session's root; dropping records the last reading.
 	wire: Option<crate::stats::Wire>,
 	/// This session's side of its auth handle, closed before the end is published so a
@@ -778,7 +778,7 @@ enum Drain {
 	/// Nobody asked for one.
 	Idle,
 	/// Requested: close once drained, or at the deadline.
-	Waiting(crate::time::Deadline),
+	Waiting(crate::clock::Deadline),
 	/// The drain closed the transport, with this outcome.
 	Done(Result<(), Error>),
 }
@@ -790,7 +790,7 @@ enum SamplerMode {
 	// Keep the deadline under a task bit: advancing this driver's clock then
 	// queues the sample without waking the already-running driver again.
 	Polling {
-		deadline: Box<kio::Tasks<crate::time::Deadline>>,
+		deadline: Box<kio::Tasks<crate::clock::Deadline>>,
 	},
 }
 
@@ -843,7 +843,7 @@ impl Supervisor {
 				if self.unconfirmed.is_none() && self.session.closing().is_sent() {
 					let rtt = snapshot(&self.session).rtt.unwrap_or_default();
 					let grace = (rtt * 3).max(CLOSE_GRACE);
-					self.unconfirmed = Some(crate::time::Deadline::after(&self.runtime, grace));
+					self.unconfirmed = Some(crate::clock::Deadline::after(&self.runtime, grace));
 				}
 				match &mut self.unconfirmed {
 					Some(grace) => {
@@ -927,7 +927,7 @@ impl Supervisor {
 				}
 				Some(Close::Drain) => {
 					if !draining {
-						self.drain = Drain::Waiting(crate::time::Deadline::after(&self.runtime, CLOSE_TIMEOUT));
+						self.drain = Drain::Waiting(crate::clock::Deadline::after(&self.runtime, CLOSE_TIMEOUT));
 					}
 					// No handle is left to abort.
 					if last {
@@ -1029,7 +1029,7 @@ impl Supervisor {
 		stats.sample = sample;
 		stats.demanded = false;
 		drop(stats);
-		let next = crate::time::Deadline::after(&self.runtime, Self::POLL_INTERVAL);
+		let next = crate::clock::Deadline::after(&self.runtime, Self::POLL_INTERVAL);
 		match &mut self.mode {
 			SamplerMode::Polling { deadline } => deadline.push(next),
 			SamplerMode::Idle => {

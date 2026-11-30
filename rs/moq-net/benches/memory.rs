@@ -94,14 +94,14 @@ fn runtime() -> tokio::runtime::Runtime {
 		.unwrap()
 }
 
-fn now() -> moq_net::time::Instant {
+fn now() -> moq_net::clock::Instant {
 	kio::clock::now()
 }
 
 /// One publisher and one subscriber session over an in-memory pair.
 struct Link {
 	pools: Vec<cache::Pool>,
-	cache_now: moq_net::time::Instant,
+	cache_now: moq_net::clock::Instant,
 	tracks: Vec<track::Producer>,
 	subscribers: Vec<track::Subscriber>,
 	payload: Bytes,
@@ -121,7 +121,7 @@ impl Link {
 			config.pool = cache::Pool::new(cache::Config::default().with_expiry(cache::DEFAULT_EXPIRY));
 			pools.push(config.pool.clone());
 			let (producer, driver) = origin::Producer::new(config);
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			producer
 		};
 		let publisher = origin(1);
@@ -141,12 +141,12 @@ impl Link {
 		let sessions = futures::join!(
 			async {
 				let (session, driver) = client_config.connect(now(), client).await.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			},
 			async {
 				let (session, driver) = server_config.accept(now(), server).await.unwrap();
-				tokio::spawn(moq_net::time::run(driver));
+				tokio::spawn(moq_net::clock::run(driver));
 				session
 			}
 		);

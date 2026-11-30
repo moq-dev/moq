@@ -171,7 +171,7 @@ use std::{
 use kio::Lock;
 use serde::{Deserialize, Serialize};
 
-use crate::{Path, Prefix, Prefixes, time::Instant, util::SendCell};
+use crate::{Path, Prefix, Prefixes, clock::Instant, util::SendCell};
 
 mod outcomes;
 mod routes;
@@ -2816,7 +2816,7 @@ mod tests {
 
 	fn drain(stats: &Registry) -> Report {
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		report
 	}
 
@@ -2832,12 +2832,12 @@ mod tests {
 			.collect();
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8);
 		assert_eq!(report.sessions.len(), 1);
 		let (traffic, sessions) = (report.traffic.as_ptr(), report.sessions.as_ptr());
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 8, "refilled, not appended");
 		assert_eq!(report.sessions.len(), 1);
 		assert_eq!(report.traffic.as_ptr(), traffic, "traffic buffer reused");
@@ -2987,7 +2987,7 @@ mod tests {
 		];
 		assert_eq!(registry.snapshot().control(), expected);
 		drop(context);
-		registry.report(&mut Report::default(), crate::time::Instant::now());
+		registry.report(&mut Report::default(), crate::clock::Instant::now());
 		assert_eq!(registry.snapshot().control(), expected);
 		assert_eq!(registry.snapshot().control(), expected, "scrapes do not drain totals");
 	}
@@ -3384,12 +3384,12 @@ mod tests {
 		drop(session);
 
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(!report.sessions[0].closed, "a live meter keeps its label's row open");
 		meter.datagram(4);
 		drop(meter);
 
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.sessions[0].presence.sent_bytes, 7);
 		assert!(report.sessions[0].closed);
 		assert_eq!(
@@ -3579,7 +3579,7 @@ mod tests {
 		drop(request);
 		drop(clone);
 		let mut report = Report::default();
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		for (label, requests, bytes) in [("old", 1, 7), ("new", 0, 11)] {
 			let tier = Tier::new(crate::Path::new(label).unwrap());
 			let presence = report.sessions.iter().find(|entry| entry.tier == tier).unwrap();
@@ -3601,7 +3601,7 @@ mod tests {
 				bytes
 			);
 		}
-		stats.report(&mut report, crate::time::Instant::now());
+		stats.report(&mut report, crate::clock::Instant::now());
 		assert!(report.sessions.is_empty());
 		let totals = stats.snapshot().sessions();
 		assert_eq!(totals.iter().map(|(_, p)| p.requests).sum::<u64>(), 1);

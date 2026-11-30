@@ -271,12 +271,12 @@ impl Forgotten {
 /// Splits remove the old age entry before publishing either piece; no stale timers remain.
 #[derive(Default)]
 struct Deferred {
-	runs: BTreeMap<u64, (u64, Option<crate::time::Instant>)>,
-	ages: BTreeSet<(crate::time::Instant, u64)>,
+	runs: BTreeMap<u64, (u64, Option<crate::clock::Instant>)>,
+	ages: BTreeSet<(crate::clock::Instant, u64)>,
 }
 
 impl Deferred {
-	fn put(&mut self, run: ops::Range<u64>, at: Option<crate::time::Instant>) {
+	fn put(&mut self, run: ops::Range<u64>, at: Option<crate::clock::Instant>) {
 		if run.is_empty() {
 			return;
 		}
@@ -286,7 +286,7 @@ impl Deferred {
 		self.runs.insert(run.start, (run.end, at));
 	}
 
-	fn take(&mut self, start: u64) -> (u64, Option<crate::time::Instant>) {
+	fn take(&mut self, start: u64) -> (u64, Option<crate::clock::Instant>) {
 		let (end, at) = self.runs.remove(&start).expect("an indexed deferred run");
 		if let Some(at) = at {
 			self.ages.remove(&(at, start));
@@ -312,7 +312,7 @@ impl Deferred {
 		}
 	}
 
-	fn insert(&mut self, mut run: ops::Range<u64>, at: Option<crate::time::Instant>) {
+	fn insert(&mut self, mut run: ops::Range<u64>, at: Option<crate::clock::Instant>) {
 		if run.is_empty() {
 			return;
 		}
@@ -345,7 +345,7 @@ impl Deferred {
 			.map(move |(&start, &(end, _))| start.max(run.start)..end.min(run.end))
 	}
 
-	fn due(&mut self, now: crate::time::Instant) -> RangeSet<u64> {
+	fn due(&mut self, now: crate::clock::Instant) -> RangeSet<u64> {
 		let mut due = RangeSet::new();
 		while let Some(&(at, start)) = self.ages.first() {
 			if at > now {
@@ -357,7 +357,7 @@ impl Deferred {
 		due
 	}
 
-	fn deadline(&self) -> Option<crate::time::Instant> {
+	fn deadline(&self) -> Option<crate::clock::Instant> {
 		self.ages.first().map(|(at, _)| *at)
 	}
 	fn clear(&mut self) {
@@ -2145,7 +2145,7 @@ impl TrackState {
 	/// ago than [`Lost`] keeps), in a gap its grace gave up on, for a `fetch`, outside every range of the
 	/// subscription feeding it, or anything once the feed is over. A declared start is no
 	/// promise: a group below it may still arrive.
-	pub(super) fn unfed(&self, hole: ops::Range<u64>, now: crate::time::Instant, fetch: bool) -> Unfed {
+	pub(super) fn unfed(&self, hole: ops::Range<u64>, now: crate::clock::Instant, fetch: bool) -> Unfed {
 		let mut out = Unfed::default();
 		let grace = self.miss_grace();
 		// Delivered, so no verdict on the feed: a reader that never took one asks for it again.
@@ -2219,7 +2219,7 @@ pub(super) struct Unfed {
 	/// What it delivered and the pool evicted before a reader took it, asked again.
 	pub lost: RangeSet<u64>,
 	/// The gaps it still waits for, and when each stops being waited for.
-	pub awaited: Vec<(ops::Range<u64>, Option<crate::time::Instant>)>,
+	pub awaited: Vec<(ops::Range<u64>, Option<crate::clock::Instant>)>,
 }
 
 /// The live groups the pool evicted after they arrived, by when it did and at what size. The
@@ -2238,13 +2238,13 @@ pub(super) struct Lost {
 	keys: BTreeMap<u64, Eviction>,
 	// Every eviction still within the grace, one re-arrived since included until it expires,
 	// which bounds this by the evictions in a grace.
-	order: VecDeque<(crate::time::Instant, u64)>,
+	order: VecDeque<(crate::clock::Instant, u64)>,
 }
 
 /// One group [`Lost`] holds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Eviction {
-	at: crate::time::Instant,
+	at: crate::clock::Instant,
 	/// What the group cost the pool when it was evicted.
 	size: u64,
 }
@@ -2252,11 +2252,11 @@ struct Eviction {
 /// What one [`Lost`] entry bills: its slot in the eviction order, and its key's entry, at
 /// the half-packed node a `BTreeMap` averages.
 pub(super) const LOST_OVERHEAD: u64 =
-	(size_of::<(crate::time::Instant, u64)>() + 2 * size_of::<(u64, Eviction)>()) as u64;
+	(size_of::<(crate::clock::Instant, u64)>() + 2 * size_of::<(u64, Eviction)>()) as u64;
 
 impl Lost {
 	/// Record `key`, evicted at `now` at `size`.
-	pub fn evicted(&mut self, key: u64, now: crate::time::Instant, size: u64) {
+	pub fn evicted(&mut self, key: u64, now: crate::clock::Instant, size: u64) {
 		self.keys.insert(key, Eviction { at: now, size });
 		self.order.push_back((now, key));
 	}
@@ -2267,7 +2267,7 @@ impl Lost {
 	}
 
 	/// Forget what was evicted a full `grace` ago.
-	pub fn expire(&mut self, now: crate::time::Instant, grace: Duration) {
+	pub fn expire(&mut self, now: crate::clock::Instant, grace: Duration) {
 		while let Some(&(at, key)) = self.order.front() {
 			if now.duration_since(at) < grace {
 				break;
@@ -2287,7 +2287,7 @@ impl Lost {
 	}
 
 	/// Forget `key`'s eviction at `at`, unless it was evicted again since.
-	fn forget(&mut self, key: u64, at: crate::time::Instant) {
+	fn forget(&mut self, key: u64, at: crate::clock::Instant) {
 		if self.keys.get(&key).is_some_and(|eviction| eviction.at == at) {
 			self.keys.remove(&key);
 		}
@@ -2312,7 +2312,7 @@ impl Lost {
 	fn within(
 		&self,
 		hole: ops::Range<u64>,
-		now: crate::time::Instant,
+		now: crate::clock::Instant,
 		grace: Duration,
 	) -> impl Iterator<Item = u64> + '_ {
 		self.keys
@@ -2988,7 +2988,7 @@ mod tests {
 	#[test]
 	fn lost_groups_are_kept_a_grace() {
 		let grace = Duration::from_millis(500);
-		let start = crate::time::Instant::ZERO;
+		let start = crate::clock::Instant::ZERO;
 		let mut lost = Lost::default();
 		lost.evicted(1, start, 1);
 		lost.evicted(2, start.saturating_add(Duration::from_millis(100)), 1);
@@ -3678,7 +3678,7 @@ mod tests {
 	#[test]
 	fn deferred_splits_and_replacements_retire_the_old_age_entries() {
 		let mut deferred = Deferred::default();
-		let early = crate::time::Instant::ZERO.saturating_add(Duration::from_secs(1));
+		let early = crate::clock::Instant::ZERO.saturating_add(Duration::from_secs(1));
 		let late = early.saturating_add(Duration::from_secs(1));
 		deferred.insert(0..u64::MAX, Some(early));
 		deferred.insert(10..20, Some(late));

@@ -713,7 +713,7 @@ async fn a_moved_tier_retags_the_live_session() {
 	// Each label's (active sessions, sent bytes, received bytes), from one report.
 	let labels = || {
 		let mut report = stats::Report::default();
-		registry.report(&mut report, moq_net::time::Instant::now());
+		registry.report(&mut report, moq_net::clock::Instant::now());
 		report
 			.sessions
 			.into_iter()
@@ -1739,13 +1739,13 @@ async fn memory_sessions() -> (moq_net::Session, moq_net::Session, kio::Producer
 	config.protocol = Some(crate::memory::newest().alpn().to_string());
 	let (client, server) = moq_net::transport::memory::pair(config);
 
-	let now = moq_net::time::Instant::now();
+	let now = moq_net::clock::Instant::now();
 	let client = async {
 		let (session, driver) = moq_net::Client::new()
 			.connect(now, client)
 			.await
 			.expect("client handshake");
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		session
 	};
 	let driving = kio::Producer::new(true);
@@ -1756,7 +1756,7 @@ async fn memory_sessions() -> (moq_net::Session, moq_net::Session, kio::Producer
 			.await
 			.expect("server handshake");
 		tokio::spawn(async move {
-			let mut driver = std::pin::pin!(moq_net::time::run(driver));
+			let mut driver = std::pin::pin!(moq_net::clock::run(driver));
 			kio::wait(|waiter| {
 				std::task::ready!(gate.poll(waiter, |running| match **running {
 					true => std::task::Poll::Ready(()),

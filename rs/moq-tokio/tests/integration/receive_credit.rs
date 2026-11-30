@@ -130,10 +130,10 @@ async fn setup_served(
 	let (client, driver) = moq_net::Client::new()
 		.with_versions(version.into())
 		.with_subscriber(subscriber.clone())
-		.connect(moq_net::time::Instant::now(), session)
+		.connect(moq_net::clock::Instant::now(), session)
 		.await
 		.expect("client handshake");
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 
 	Setup {
 		broadcast,
@@ -510,20 +510,20 @@ async fn reversed(version: &str) -> Reversed {
 			let (client, driver) = moq_net::Client::new()
 				.with_versions(version.into())
 				.with_publisher(publisher)
-				.connect(moq_net::time::Instant::now(), session)
+				.connect(moq_net::clock::Instant::now(), session)
 				.await
 				.expect("client handshake");
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			client
 		}
 	});
 	let (server_session, server_driver) = moq_net::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(subscriber.clone())
-		.accept(moq_net::time::Instant::now(), session(accepted))
+		.accept(moq_net::clock::Instant::now(), session(accepted))
 		.await
 		.expect("server handshake");
-	tokio::spawn(moq_net::time::run(server_driver));
+	tokio::spawn(moq_net::clock::run(server_driver));
 	let client_session = client_session.await.expect("client task");
 
 	Reversed {
@@ -937,10 +937,10 @@ async fn javascript_partial_frame_gives_way(version: &str) {
 	let (session, driver) = moq_net::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(origin.clone())
-		.accept(moq_net::time::Instant::now(), session)
+		.accept(moq_net::clock::Instant::now(), session)
 		.await
 		.expect("server handshake");
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	javascript_exhausts(version, WINDOW, &origin, child).await;
 	drop(session);
 }
@@ -989,10 +989,10 @@ async fn javascript_partial_frame_gives_way_websocket(version: &str) {
 	let (session, driver) = moq_net::Server::new()
 		.with_versions(version.into())
 		.with_subscriber(origin.clone())
-		.accept(moq_net::time::Instant::now(), session)
+		.accept(moq_net::clock::Instant::now(), session)
 		.await
 		.expect("server handshake");
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	javascript_exhausts(version, WINDOW, &origin, child).await;
 	drop(session);
 }

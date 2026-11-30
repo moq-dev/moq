@@ -1710,7 +1710,7 @@ pub(crate) mod tests {
 	fn ts_stdin() -> (Publish, moq_net::broadcast::Consumer) {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// Nothing polls the driver in a sync test, and dropping it would tear the origin down.
 			std::mem::forget(driver);

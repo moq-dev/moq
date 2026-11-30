@@ -848,7 +848,7 @@ impl Handle {
 
 	/// Run a MoQ driver on this worker's timers and clock, resolving with its
 	/// terminal error.
-	pub async fn run<D: moq_net::time::Driver>(&self, mut driver: D) -> moq_net::Error {
+	pub async fn run<D: moq_net::clock::Driver>(&self, mut driver: D) -> moq_net::Error {
 		let mut timer = self.timer();
 		kio::wait(|waiter| {
 			loop {

@@ -232,7 +232,7 @@ struct Replay {
 impl Replay {
 	async fn open(store: &Store<Counting>, cache: u64) -> Self {
 		let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-		let driver = tokio::spawn(moq_net::time::run(driver));
+		let driver = tokio::spawn(moq_net::clock::run(driver));
 		let broadcast = origin.route("rec", moq_net::origin::RouteOptions::hidden()).unwrap();
 		let serving = moq_archive::consumer::Config::default().with_cache(cache);
 		let consumer = moq_archive::Consumer::open(store.clone(), broadcast.broadcast().clone(), serving)

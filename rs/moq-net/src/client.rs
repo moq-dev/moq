@@ -1,8 +1,8 @@
 use std::task::{Poll, ready};
 
+use crate::clock::{Deadlines, Instant};
 use crate::driver::Transport;
 use crate::origin;
-use crate::time::{Deadlines, Instant};
 use crate::transport::poll::Session as _;
 use crate::{
 	ALPN_18, ALPN_20, ALPN_22, ALPN_23, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04, ALPN_LITE_05, ALPN_LITE_06,
@@ -1040,7 +1040,7 @@ mod tests {
 
 		// Start the returned driver after the handshake completes.
 		let (_session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 
 		// Verify the client offered every configured moq-lite version over the `moql` SETUP.
 		let mut setup_bytes = Bytes::from(fake.control_writes());
@@ -1189,7 +1189,7 @@ mod tests {
 		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
 		assert_eq!(session.version(), Version::lite(lite::Version::Lite04));
 
@@ -1212,7 +1212,7 @@ mod tests {
 		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
 		let clone = session.clone();
 
@@ -1253,7 +1253,7 @@ mod tests {
 						.tier(Tier::default())
 						.session(crate::stats::SessionInfo::new(crate::Path::from_static("root"))),
 				);
-			let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+			let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 			let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake)).unwrap();
 			session.abort(abort);
 			// One poll closes the transport, the next publishes how it ended.
@@ -1289,7 +1289,7 @@ mod tests {
 					.tier(Tier::default())
 					.session(crate::stats::SessionInfo::new(crate::Path::from_static("root"))),
 			);
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let task = Transport::new(FakeSession::new(Some(ALPN_LITE_04), Vec::new()));
 		let (session, mut driver) =
 			futures::executor::block_on(client.connect_boxed(runtime.now(), task.clone())).unwrap();
@@ -1315,7 +1315,7 @@ mod tests {
 		for polled in [false, true] {
 			let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 			let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
-			let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+			let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 			let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake)).unwrap();
 			if polled {
 				assert!(driver.poll(runtime.now(), &kio::Waiter::noop()).is_ok());
@@ -1329,7 +1329,7 @@ mod tests {
 	fn driver_panic_is_published_before_the_executor_drops_it() {
 		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new());
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
-		let runtime = crate::time::Deadlines::new(crate::time::Instant::now());
+		let runtime = crate::clock::Deadlines::new(crate::clock::Instant::now());
 		let (session, mut driver) = futures::executor::block_on(client.connect(runtime.now(), fake.clone())).unwrap();
 		fake.state
 			.panic_on_poll
@@ -1364,7 +1364,7 @@ mod tests {
 
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let (session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 
 		// The construction-time snapshot, before the machine sampled anything.
 		assert_eq!(
@@ -1394,7 +1394,7 @@ mod tests {
 
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let (session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		assert!(
 			session.send_bandwidth().is_none(),
 			"no send-rate estimate, so nothing samples on its own"
@@ -1428,7 +1428,7 @@ mod tests {
 			Some(crate::bandwidth::Rate::from_bps(1_000_000)),
 			"the estimate is readable before the sampler first runs"
 		);
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 
 		assert_eq!(
 			bandwidth.changed().await.unwrap(),
@@ -1466,7 +1466,7 @@ mod tests {
 
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let (session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		let bandwidth = session.allocator();
 
 		let (_watched_broadcast, watched) = reservable();
@@ -1494,7 +1494,7 @@ mod tests {
 		let fake = FakeSession::new(Some(ALPN_LITE_04), Vec::new()).with_probe();
 		let client = Client::new().with_versions(Version::lite(lite::Version::Lite04).into());
 		let (session, driver) = client.connect(kio::clock::now(), fake.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		let bandwidth = session.allocator();
 
 		let (_broadcast, track) = reservable();
@@ -1525,7 +1525,7 @@ mod tests {
 
 		let first = FakeSession::new(Some(ALPN_LITE_04), Vec::new()).with_probe();
 		let (session, driver) = client.connect(kio::clock::now(), first.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		probes_to(&first, 4_000_000).await;
 		session.abort(Error::Cancel);
 		session.closed().await;
@@ -1533,7 +1533,7 @@ mod tests {
 
 		let second = FakeSession::new(Some(ALPN_LITE_04), Vec::new()).with_probe();
 		let (_session, driver) = client.connect(kio::clock::now(), second.clone()).await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 		probes_to(&second, 4_000_000).await;
 
 		reserved.update(crate::bandwidth::Rate::from_bps(3_000_000));

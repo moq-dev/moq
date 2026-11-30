@@ -425,8 +425,8 @@ impl Client {
 			let link = network.dial(addr.url().clone(), self.versions.clone()).await?;
 			// As a socket dial does, so a SETUP that carries the target carries this one.
 			let moq = client.moq.clone().with_url(addr.url().clone());
-			let (session, driver) = moq.connect(moq_net::time::Instant::now(), link).await?;
-			crate::runtime::Spawner::current().spawn(moq_net::time::run(driver));
+			let (session, driver) = moq.connect(moq_net::clock::Instant::now(), link).await?;
+			crate::runtime::Spawner::current().spawn(moq_net::clock::run(driver));
 			// What the link stands in for: a session the relay labels as QUIC.
 			return Ok(Dialed::new(session, crate::Transport::Quic));
 		}
@@ -719,10 +719,10 @@ async fn connect_session<S: moq_net::transport::poll::Boxable>(
 	client: &moq_net::Client,
 	transport: S,
 ) -> Result<moq_net::Session, moq_net::Error> {
-	let (session, driver) = client.connect(moq_net::time::Instant::now(), transport).await?;
+	let (session, driver) = client.connect(moq_net::clock::Instant::now(), transport).await?;
 	use tracing::Instrument;
 	crate::runtime::Spawner::current()
-		.spawn(crate::panic::isolate(moq_net::time::run(driver)).instrument(tracing::Span::current()));
+		.spawn(crate::panic::isolate(moq_net::clock::run(driver)).instrument(tracing::Span::current()));
 	Ok(session)
 }
 

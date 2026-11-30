@@ -390,7 +390,7 @@ struct Stamp {
 /// never moves a timestamp back.
 fn since_epoch(at: Instant) -> Duration {
 	let (instant, wall) = kio::clock::origin();
-	let base = wall.saturating_duration_since(moq_net::time::EPOCH);
+	let base = wall.saturating_duration_since(moq_net::clock::EPOCH);
 	match at.checked_duration_since(instant) {
 		Some(after) => base + after,
 		None => base.saturating_sub(instant.saturating_duration_since(at)),
@@ -433,7 +433,7 @@ impl Drain {
 	fn collect(&mut self) {
 		self.task
 			.registry
-			.report(&mut self.report, moq_net::time::Instant::now());
+			.report(&mut self.report, moq_net::clock::Instant::now());
 		self.tick += 1;
 		self.node.collect(&self.report, self.tick, self.task.depth);
 		if self.task.roots {
@@ -1743,7 +1743,7 @@ mod tests {
 		config.proxy = true;
 		let pool = config.pool.clone();
 		let (origin, driver) = origin::Producer::new(config);
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		(origin, pool)
 	}
 
@@ -1784,12 +1784,12 @@ mod tests {
 			.with_publisher(upstream.consume().with_hidden(true));
 		let client = async {
 			let (session, driver) = client.connect(kio::clock::now(), client_transport).await.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		};
 		let server = async {
 			let (session, driver) = server.accept(kio::clock::now(), server_transport).await.unwrap();
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		};
 		let (a, b) = tokio::join!(client, server);
@@ -2016,7 +2016,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.

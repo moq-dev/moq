@@ -166,7 +166,7 @@ pub struct AcceptedSetup {
 /// Everything one moq-lite session needs to start.
 pub struct Config {
 	/// The runtime that arms the session's timers.
-	pub runtime: crate::time::Deadlines,
+	pub runtime: crate::clock::Deadlines,
 
 	/// Where the session's control traffic is counted, even with neither origin set.
 	pub stats: crate::stats::Session,
@@ -556,7 +556,7 @@ impl Drop for Driver {
 /// Opens one AUTH stream per token this side presents.
 struct Present {
 	stats: crate::stats::Session,
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
@@ -604,7 +604,7 @@ impl Present {
 /// side ends it.
 struct PresentToken {
 	stats: crate::stats::Session,
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	session: Transport,
 	version: Version,
 	handle: crate::auth::Link,
@@ -629,7 +629,7 @@ enum PresentState {
 	/// Refused for a reason that may pass, or its stream lost: present it again once the
 	/// deadline fires.
 	Retry {
-		deadline: crate::time::Deadline,
+		deadline: crate::clock::Deadline,
 		answered: bool,
 	},
 	Done,
@@ -662,7 +662,7 @@ impl kio::Task for PresentToken {
 			if let Some(delay) = self.handle.retry(self.id, &err) {
 				tracing::debug!(%err, ?delay, "auth token presenting again");
 				self.state = PresentState::Retry {
-					deadline: crate::time::Deadline::after(&self.runtime, delay),
+					deadline: crate::clock::Deadline::after(&self.runtime, delay),
 					answered,
 				};
 				continue;
@@ -991,7 +991,7 @@ mod tests {
 		let log = transport.log.clone();
 
 		let start = start(Config {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			client: true,
 			limits: Default::default(),
@@ -1037,7 +1037,7 @@ mod tests {
 	async fn present_on_shared_handle(transport: ScriptedSession) -> crate::auth::Credential {
 		let handle = crate::auth::Handle::new();
 		let start = start(Config {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			client: true,
 			limits: Default::default(),
@@ -1118,7 +1118,7 @@ mod tests {
 			let transport = ScriptedSession::new(Vec::new()).with_incoming_bidis(vec![script]);
 			let log = transport.log.clone();
 			let start = start(Config {
-				runtime: crate::time::sim(),
+				runtime: crate::clock::sim(),
 				stats: Default::default(),
 				client: false,
 				limits: Default::default(),
@@ -1206,7 +1206,7 @@ mod tests {
 	async fn assert_session_closes(transport: ScriptedSession, our_setup: Setup) {
 		let log = transport.log.clone();
 		let start = start(Config {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			client: true,
 			limits: Default::default(),
@@ -1279,7 +1279,7 @@ mod tests {
 					.with_incoming_unis(vec![first.clone(), first]);
 				let log = session.log.clone();
 				let mut started = start(Config {
-					runtime: crate::time::sim(),
+					runtime: crate::clock::sim(),
 					stats: Default::default(),
 					session: crate::driver::Transport::new(session.clone()),
 					setup_stream: None,
@@ -1335,7 +1335,7 @@ mod tests {
 					crate::lite::test_transport::ScriptedSession::eof(Vec::new()).with_incoming_unis(vec![setup]);
 				let log = session.log.clone();
 				let mut started = start(Config {
-					runtime: crate::time::sim(),
+					runtime: crate::clock::sim(),
 					stats: Default::default(),
 					session: crate::driver::Transport::new(session.clone()),
 					setup_stream: None,
@@ -1369,7 +1369,7 @@ mod tests {
 		peer_setup: Option<AcceptedSetup>,
 	) -> SessionStart {
 		start(Config {
-			runtime: crate::time::sim(),
+			runtime: crate::clock::sim(),
 			stats: Default::default(),
 			client,
 			session: crate::driver::Transport::new(transport.clone()),

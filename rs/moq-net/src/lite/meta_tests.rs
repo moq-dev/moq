@@ -78,12 +78,12 @@ async fn hop(
 	futures::join!(
 		async {
 			let (session, driver) = dial.connect(kio::clock::now(), client).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 		async {
 			let (session, driver) = serve.accept(kio::clock::now(), server).await.unwrap();
-			drop(kio::clock::sim::spawn(crate::time::run(driver)));
+			drop(kio::clock::sim::spawn(crate::clock::run(driver)));
 			session
 		},
 	)

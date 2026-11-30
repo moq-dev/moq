@@ -715,7 +715,7 @@ async fn accept(
 	let session = moq_uring::transport::Local::new(conn.clone());
 	let handshake = serve
 		.moq
-		.handshake(moq_net::time::Instant::now(), session)
+		.handshake(moq_net::clock::Instant::now(), session)
 		.with_deadline(deadline)
 		.await
 		.context("moq handshake failed")?;
@@ -740,7 +740,7 @@ async fn accept(
 /// Nothing is established yet that could carry a close code, so an expired
 /// handshake is dropped, which closes its connection.
 async fn within<T, E: Into<anyhow::Error>>(
-	deadline: Option<moq_net::time::Instant>,
+	deadline: Option<moq_net::clock::Instant>,
 	handshake: impl Future<Output = Result<T, E>>,
 ) -> anyhow::Result<T> {
 	let done = match deadline {

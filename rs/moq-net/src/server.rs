@@ -5,9 +5,9 @@ use std::num::NonZeroU64;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
+use crate::clock::{Deadlines, Instant};
 use crate::driver::Transport;
 use crate::origin;
-use crate::time::{Deadlines, Instant};
 use crate::transport::poll::Session as _;
 use crate::{
 	ALPN_18, ALPN_20, ALPN_22, ALPN_23, ALPN_LITE, ALPN_LITE_03, ALPN_LITE_04, ALPN_LITE_05, ALPN_LITE_06,
@@ -2323,7 +2323,7 @@ mod tests {
 			.unwrap();
 
 		let (session, driver) = request.ok().await.unwrap();
-		kio::clock::sim::spawn(crate::time::run(driver));
+		kio::clock::sim::spawn(crate::clock::run(driver));
 
 		for _ in 0..100 {
 			if occurrences(&log, b"local-route") > 0 {

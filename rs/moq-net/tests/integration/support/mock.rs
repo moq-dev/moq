@@ -22,7 +22,7 @@ use std::{
 
 use bytes::{Buf, Bytes};
 use moq_net::{
-	time::Instant,
+	clock::Instant,
 	transport::{memory, poll},
 };
 

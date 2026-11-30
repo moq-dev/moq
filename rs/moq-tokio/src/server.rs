@@ -1403,7 +1403,7 @@ impl Request {
 			active,
 		} = incoming;
 		let handshake = server
-			.handshake(moq_net::time::Instant::now(), session)
+			.handshake(moq_net::clock::Instant::now(), session)
 			.with_deadline(deadline)
 			.await?;
 		Ok(Self {
@@ -1546,7 +1546,7 @@ impl Request {
 			async move {
 				crate::panic::isolate(async move {
 					let _active = active;
-					moq_net::time::run(driver).await;
+					moq_net::clock::run(driver).await;
 					Ok(())
 				})
 				.await
@@ -2157,7 +2157,7 @@ mod tests {
 			}
 			let handshake = moq_net::Server::new()
 				.with_timeout(Some(std::time::Duration::from_secs(60)))
-				.handshake(moq_net::time::Instant::now(), server)
+				.handshake(moq_net::clock::Instant::now(), server)
 				.await
 				.expect("a buffered SETUP");
 			let request = Request {
@@ -2395,7 +2395,7 @@ mod tests {
 			server: moq_net::Server::new().with_timeout(Some(timeout)),
 		};
 		let start = kio::clock::now();
-		let accept = setup.server.handshake(moq_net::time::Instant::now(), peer.clone());
+		let accept = setup.server.handshake(moq_net::clock::Instant::now(), peer.clone());
 		let Err(err) = accept.with_deadline(setup.deadline()).await else {
 			panic!("a peer that never sent SETUP was accepted");
 		};
@@ -2421,7 +2421,7 @@ mod tests {
 			async move {
 				let _ = moq_net::Client::new()
 					.with_versions("moq-lite-02".parse::<moq_net::Version>().unwrap().into())
-					.connect(moq_net::time::Instant::now(), recorder)
+					.connect(moq_net::clock::Instant::now(), recorder)
 					.await;
 			}
 		});
@@ -2480,19 +2480,19 @@ mod tests {
 		let transport = client.clone();
 		let connect = tokio::spawn(async move {
 			let (session, driver) = moq_net::Client::new()
-				.connect(moq_net::time::Instant::now(), transport)
+				.connect(moq_net::clock::Instant::now(), transport)
 				.await
 				.expect("client handshake");
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		});
 
-		let accept = setup.server.handshake(moq_net::time::Instant::now(), server);
+		let accept = setup.server.handshake(moq_net::clock::Instant::now(), server);
 		let Ok(request) = accept.with_deadline(deadline).await else {
 			panic!("a prompt SETUP was refused");
 		};
 		let (_session, driver) = request.ok().await.expect("server handshake");
-		tokio::spawn(moq_net::time::run(driver));
+		tokio::spawn(moq_net::clock::run(driver));
 		let _client = connect.await.unwrap();
 
 		kio::clock::sleep(timeout * 2).await;
@@ -2526,10 +2526,10 @@ mod tests {
 					.expect("upgrade"),
 			);
 			let (_session, driver) = moq_net::Client::new()
-				.connect(moq_net::time::Instant::now(), session)
+				.connect(moq_net::clock::Instant::now(), session)
 				.await
 				.expect("client handshake");
-			moq_net::time::run(driver).await
+			moq_net::clock::run(driver).await
 		});
 
 		let request = kio::clock::timeout(std::time::Duration::from_secs(5), listener.accept())

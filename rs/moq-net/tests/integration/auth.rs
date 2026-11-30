@@ -487,7 +487,7 @@ async fn connect(opts: Options) -> Pair {
 		let requests = opts.server_requests.then(|| handshake.requests());
 		let (session, mut driver) = handshake.ok().await.expect("server accept");
 		let driver = kio::clock::sim::spawn(kio::clock::drive(move |now, waiter| {
-			moq_net::time::Driver::poll(&mut driver, now, waiter)
+			moq_net::clock::Driver::poll(&mut driver, now, waiter)
 		}));
 		(session, requests, setup_token, driver)
 	};

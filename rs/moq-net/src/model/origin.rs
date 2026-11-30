@@ -21,9 +21,9 @@ use super::{
 };
 use crate::{
 	Error, Identity, Path, Prefixes,
+	clock::{Deadlines, Instant},
 	coding::{BoundsExceeded, Decode, DecodeError, Decoder, Encode, EncodeError, Encoder, Form, varint},
 	path,
-	time::{Deadlines, Instant},
 	util::{Keepalive, SendCell, TaskSet, Tasks, TasksWeak},
 };
 
@@ -4086,7 +4086,7 @@ impl kio::Task for FeedOwnClaims {
 /// closed sessions left behind, since no timer would take it offline after.
 struct RouteTimer {
 	node: crate::route::Node,
-	deadline: crate::time::Deadline,
+	deadline: crate::clock::Deadline,
 	origin: TasksWeak,
 }
 
@@ -4306,7 +4306,7 @@ struct DriverState {
 impl Driver {
 	/// Process ready origin work using caller-supplied monotonic time.
 	///
-	/// See [`crate::time::Driver`] for the contract. Finishes with
+	/// See [`crate::clock::Driver`] for the contract. Finishes with
 	/// [`Error::Closed`] once every owner (a [`Producer`] clone or [`Route`]) has dropped and the remaining lifecycle work
 	/// has drained.
 	pub fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Result<Option<Instant>, Error> {
@@ -4322,7 +4322,7 @@ impl Driver {
 	}
 }
 
-impl crate::time::Driver for Driver {
+impl crate::clock::Driver for Driver {
 	fn poll(&mut self, now: Instant, waiter: &kio::Waiter) -> Result<Option<Instant>, Error> {
 		self.poll(now, waiter)
 	}
@@ -4863,7 +4863,7 @@ struct FrontServe {
 	resolved: Option<Identity>,
 	/// The watch generation the last selection saw.
 	seen: u64,
-	deadline: crate::time::Deadline,
+	deadline: crate::clock::Deadline,
 	ready: kio::Queue<track::Key>,
 	tracks: HashMap<track::Key, TrackIo>,
 	upstream: Option<FrontUpstream>,
@@ -4913,7 +4913,7 @@ impl FrontServe {
 		let lister = dynamic
 			.lister()
 			.expect("only the front answers its broadcast's listings");
-		let deadline = crate::time::Deadline::new(&timers);
+		let deadline = crate::clock::Deadline::new(&timers);
 		broadcast.serve_datagrams_from(None);
 		let mut serve = Self {
 			park: kio::Park::default(),
@@ -8014,7 +8014,7 @@ impl Consumer {
 		});
 		self.tasks.push(RouteTimer {
 			node: created.0.clone(),
-			deadline: crate::time::Deadline::new(&self.timers),
+			deadline: crate::clock::Deadline::new(&self.timers),
 			origin: self.tasks.clone(),
 		});
 		created
@@ -8759,7 +8759,7 @@ pub struct Routes {
 	anchoring: VecDeque<(Instant, Path)>,
 	expiring: VecDeque<(Instant, Path)>,
 	timers: Deadlines,
-	hold: crate::time::Deadline,
+	hold: crate::clock::Deadline,
 }
 
 impl Routes {
@@ -8884,7 +8884,7 @@ impl Routes {
 			retracted: HashMap::new(),
 			anchoring: VecDeque::new(),
 			expiring: VecDeque::new(),
-			hold: crate::time::Deadline::new(&timers),
+			hold: crate::clock::Deadline::new(&timers),
 			timers,
 		}
 	}
@@ -9293,7 +9293,7 @@ impl ProduceTest for Config {
 		let (producer, driver) = Producer::new(self_);
 		#[cfg(feature = "async")]
 		if kio::clock::sim::is_running() {
-			kio::clock::sim::spawn(crate::time::run(driver));
+			kio::clock::sim::spawn(crate::clock::run(driver));
 			return producer;
 		}
 		{
@@ -10243,7 +10243,7 @@ mod tests {
 		project.request(".svc/foo", None).await.expect("resolves");
 
 		let mut report = stats::Report::default();
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		let paths: Vec<_> = report
 			.traffic
 			.iter()
@@ -16454,7 +16454,7 @@ mod tests {
 	async fn driver_resolves_with_live_consumers() {
 		let (producer, driver) = Producer::new(Config::from(origin(1)));
 		let consumer = producer.consume();
-		let run = crate::time::run(driver);
+		let run = crate::clock::run(driver);
 		drop(producer);
 		kio::clock::timeout(Duration::from_secs(5), run)
 			.await
@@ -18220,7 +18220,7 @@ mod tests {
 	#[cfg(feature = "async")]
 	async fn a_dynamic_keeps_the_driver_running() {
 		let (producer, driver) = Producer::new(Config::from(origin(1)));
-		let run = kio::clock::sim::spawn(crate::time::run(driver));
+		let run = kio::clock::sim::spawn(crate::clock::run(driver));
 		let consumer = producer.consume();
 		let server = producer.forward("room", RouteInfo::new()).unwrap();
 		drop(producer);
@@ -18247,7 +18247,7 @@ mod tests {
 	#[cfg(feature = "async")]
 	async fn a_retracted_reader_never_holds_the_driver() {
 		let (producer, driver) = Producer::new(Config::from(origin(1)));
-		let run = kio::clock::sim::spawn(crate::time::run(driver));
+		let run = kio::clock::sim::spawn(crate::clock::run(driver));
 		let consumer = producer.consume();
 		let broadcast = producer.route("room/alice", RouteOptions::default()).unwrap();
 		let track = broadcast
@@ -18275,7 +18275,7 @@ mod tests {
 	#[cfg(feature = "async")]
 	async fn an_orphaned_front_keeps_the_copy_for_a_pending_subscriber() {
 		let (producer, driver) = Producer::new(Config::from(origin(1)));
-		let run = kio::clock::sim::spawn(crate::time::run(driver));
+		let run = kio::clock::sim::spawn(crate::clock::run(driver));
 		let consumer = producer.consume();
 		let broadcast = producer.route("room/alice", RouteOptions::default()).unwrap();
 		let mut track = broadcast
@@ -18714,13 +18714,13 @@ mod tests {
 		let mut group = reader.recv_group().await.unwrap().unwrap();
 		assert_eq!(group.read_frame().await.unwrap().unwrap().payload.as_ref(), b"frame");
 		let mut report = stats::Report::default();
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic.len(), 1);
 		assert_eq!(report.traffic[0].path.as_str(), "project/cam.chat");
 		assert_eq!(report.traffic[0].publisher.announces_started, 1);
 		assert_eq!(report.traffic[0].publisher.bytes, 5);
 		drop(selected);
-		registry.report(&mut report, crate::time::Instant::now());
+		registry.report(&mut report, crate::clock::Instant::now());
 		assert_eq!(report.traffic[0].publisher.announces_ended, 1);
 
 		// Discovery of a request still sees a covering route that enumeration omits.

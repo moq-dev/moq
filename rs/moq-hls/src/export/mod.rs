@@ -730,7 +730,7 @@ mod tests {
 	fn produce_origin() -> moq_net::origin::Producer {
 		let (producer, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
 		if tokio::runtime::Handle::try_current().is_ok() {
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 		} else {
 			// A sync test: nothing polls the driver, and dropping it would tear
 			// the origin down, so leak it and rely on the synchronous half.
@@ -2564,9 +2564,9 @@ mod tests {
 		settle().await;
 
 		// PTS zero at exactly the moq epoch, so every timestamp maps to a fixed string.
-		let wall = moq_net::time::EPOCH;
+		let wall = moq_net::clock::EPOCH;
 		let config = catalog_config()
-			.with_clock(moq_mux::Clock::at(moq_net::time::Instant::now(), wall).expect("a representable wall"));
+			.with_clock(moq_mux::Clock::at(moq_net::clock::Instant::now(), wall).expect("a representable wall"));
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast.broadcast().clone(), config).unwrap();
 		let mut media = video(&catalog, broadcast.broadcast(), "video0", video_config());
 		media.write(frame(0, true)).unwrap();
@@ -2758,18 +2758,18 @@ mod tests {
 			Some(tokio::join!(
 				async {
 					let (session, driver) = client
-						.connect(moq_net::time::Instant::now(), client_transport)
+						.connect(moq_net::clock::Instant::now(), client_transport)
 						.await
 						.unwrap();
-					tokio::spawn(moq_net::time::run(driver));
+					tokio::spawn(moq_net::clock::run(driver));
 					session
 				},
 				async {
 					let (session, driver) = server
-						.accept(moq_net::time::Instant::now(), server_transport)
+						.accept(moq_net::clock::Instant::now(), server_transport)
 						.await
 						.unwrap();
-					tokio::spawn(moq_net::time::run(driver));
+					tokio::spawn(moq_net::clock::run(driver));
 					session
 				}
 			))

@@ -3419,9 +3419,10 @@ mod tests {
 					let (client, server) = (crate::spawn_qmux(client), crate::spawn_qmux(server));
 					tokio::spawn(async move {
 						let server_config = moq_net::Server::new().with_versions(versions).with_publisher(&origin);
-						if let Ok((session, driver)) = server_config.accept(moq_net::time::Instant::now(), server).await
+						if let Ok((session, driver)) =
+							server_config.accept(moq_net::clock::Instant::now(), server).await
 						{
-							tokio::spawn(moq_net::time::run(driver));
+							tokio::spawn(moq_net::clock::run(driver));
 							let _ = accepted.send((probe, session));
 						}
 					});
@@ -3464,8 +3465,8 @@ mod tests {
 
 	/// The MoQ handshake a test dial runs over `transport`.
 	async fn connect_session(moq: &moq_net::Client, transport: qmux::Session) -> crate::Result<moq_net::Session> {
-		let (session, driver) = moq.connect(moq_net::time::Instant::now(), transport).await?;
-		tokio::spawn(moq_net::time::run(driver));
+		let (session, driver) = moq.connect(moq_net::clock::Instant::now(), transport).await?;
+		tokio::spawn(moq_net::clock::run(driver));
 		Ok(session)
 	}
 
@@ -3620,7 +3621,7 @@ mod tests {
 					)
 					.unwrap();
 					let (client, server) = (crate::spawn_qmux(client), crate::spawn_qmux(server));
-					let now = moq_net::time::Instant::now();
+					let now = moq_net::clock::Instant::now();
 					let client = moq.connect(now, client);
 					let server = async {
 						let mut request = moq_net::Server::new()
@@ -3633,7 +3634,7 @@ mod tests {
 						// covers the broadcast.
 						let mut requests = request.requests();
 						let (session, driver) = request.ok().await.unwrap();
-						tokio::spawn(moq_net::time::run(driver));
+						tokio::spawn(moq_net::clock::run(driver));
 						tokio::spawn(async move {
 							let _session = session;
 							let mut issued = Vec::new();
@@ -3648,7 +3649,7 @@ mod tests {
 					};
 					let client = async {
 						let (session, driver) = client.await.unwrap();
-						tokio::spawn(moq_net::time::run(driver));
+						tokio::spawn(moq_net::clock::run(driver));
 						session
 					};
 					let (session, ()) = tokio::join!(client, server);
@@ -3716,7 +3717,7 @@ mod tests {
 					)
 					.unwrap();
 					let (client, server) = (crate::spawn_qmux(client), crate::spawn_qmux(server));
-					let now = moq_net::time::Instant::now();
+					let now = moq_net::clock::Instant::now();
 					let client = moq.connect(now, client);
 					let server = async {
 						let mut request = moq_net::Server::new()
@@ -3726,7 +3727,7 @@ mod tests {
 							.unwrap();
 						let mut requests = request.requests();
 						let (session, driver) = request.ok().await.unwrap();
-						tokio::spawn(moq_net::time::run(driver));
+						tokio::spawn(moq_net::clock::run(driver));
 						tokio::spawn(async move {
 							let mut issued = Vec::new();
 							while let Some(request) = requests.next().await {
@@ -3737,7 +3738,7 @@ mod tests {
 					};
 					let client = async {
 						let (session, driver) = client.await.unwrap();
-						tokio::spawn(moq_net::time::run(driver));
+						tokio::spawn(moq_net::clock::run(driver));
 						session
 					};
 					let (session, server) = tokio::join!(client, server);

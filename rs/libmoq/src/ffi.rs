@@ -106,13 +106,13 @@ impl Background {
 	}
 
 	/// Own a model driver until its completion has been reported.
-	pub fn driver(mut driver: impl moq_net::time::Driver + Send + 'static) -> Self {
+	pub fn driver(mut driver: impl moq_net::clock::Driver + Send + 'static) -> Self {
 		let result = kio::Producer::new(None);
 		let receiver = result.consume();
 		RUNTIME.spawn(async move {
 			// Keep the driver outside the unwind, so its channels close after panic publication.
 			let completed = run(async {
-				match moq_net::time::run(Borrowed(&mut driver)).await {
+				match moq_net::clock::run(Borrowed(&mut driver)).await {
 					moq_net::Error::Closed => Ok(()),
 					error => Err(error.into()),
 				}
@@ -211,12 +211,12 @@ pub(crate) fn panicking_origin() -> (moq_net::origin::Producer, Background, kio:
 		inner: moq_net::origin::Driver,
 		failed: kio::Consumer<bool>,
 	}
-	impl moq_net::time::Driver for Driver {
+	impl moq_net::clock::Driver for Driver {
 		fn poll(
 			&mut self,
-			now: moq_net::time::Instant,
+			now: moq_net::clock::Instant,
 			waiter: &kio::Waiter,
-		) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+		) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 			let _ = self.failed.poll(waiter, |state| {
 				assert!(!**state, "injected origin driver panic");
 				std::task::Poll::<()>::Pending
@@ -235,12 +235,12 @@ pub(crate) fn panicking_origin() -> (moq_net::origin::Producer, Background, kio:
 
 struct Borrowed<'a, D>(&'a mut D);
 
-impl<D: moq_net::time::Driver> moq_net::time::Driver for Borrowed<'_, D> {
+impl<D: moq_net::clock::Driver> moq_net::clock::Driver for Borrowed<'_, D> {
 	fn poll(
 		&mut self,
-		now: moq_net::time::Instant,
+		now: moq_net::clock::Instant,
 		waiter: &kio::Waiter,
-	) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+	) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 		self.0.poll(now, waiter)
 	}
 }
@@ -667,12 +667,12 @@ mod tests {
 	#[tokio::test]
 	async fn a_driver_teardown_panic_reaches_its_owner() {
 		struct Driver;
-		impl moq_net::time::Driver for Driver {
+		impl moq_net::clock::Driver for Driver {
 			fn poll(
 				&mut self,
-				_: moq_net::time::Instant,
+				_: moq_net::clock::Instant,
 				_: &kio::Waiter,
-			) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+			) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 				Err(moq_net::Error::Closed)
 			}
 		}
@@ -723,12 +723,12 @@ mod tests {
 		observed: std::sync::mpsc::Receiver<()>,
 	}
 
-	impl moq_net::time::Driver for PanickingDriver {
+	impl moq_net::clock::Driver for PanickingDriver {
 		fn poll(
 			&mut self,
-			_: moq_net::time::Instant,
+			_: moq_net::clock::Instant,
 			_: &kio::Waiter,
-		) -> Result<Option<moq_net::time::Instant>, moq_net::Error> {
+		) -> Result<Option<moq_net::clock::Instant>, moq_net::Error> {
 			panic!("injected driver poll panic");
 		}
 	}

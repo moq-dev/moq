@@ -618,7 +618,7 @@ enum Refused {
 	#[default]
 	No,
 	/// Refused with a minimum wait before re-offering.
-	Until(crate::time::Instant),
+	Until(crate::clock::Instant),
 	/// Refused with an interval of 0: the peer does not want this offered again.
 	Never,
 }
@@ -629,7 +629,7 @@ impl Refused {
 	/// The single gate, consulted on every reconciliation rather than only on the retry
 	/// sweep: a route change re-prices an advertisement but does not excuse us from a
 	/// wait the peer asked for, nor make a refused namespace a different one.
-	fn offerable(&self, now: crate::time::Instant) -> bool {
+	fn offerable(&self, now: crate::clock::Instant) -> bool {
 		match self {
 			Self::No => true,
 			Self::Until(at) => now >= *at,
@@ -657,7 +657,7 @@ impl Watched {
 
 	/// The peer ended an advertisement it had accepted. The wait doubles each time, so a
 	/// peer that ends every one it accepts sees them on a backoff rather than in a loop.
-	fn lapsed(&mut self, now: crate::time::Instant) -> Refused {
+	fn lapsed(&mut self, now: crate::clock::Instant) -> Refused {
 		let wait = self.lapse;
 		self.lapse = (wait * 2).min(RETRY_MAX);
 		Refused::Until(now.saturating_add(wait))
@@ -786,7 +786,7 @@ struct Namespaces {
 	/// Advertisements and updates in flight, each answered on its own stream, by when each
 	/// gives up. Sent in order with one timeout, so the front is the earliest; an entry
 	/// whose request moved on is skipped when it reaches the front.
-	inflight: VecDeque<(crate::time::Instant, crate::Path)>,
+	inflight: VecDeque<(crate::clock::Instant, crate::Path)>,
 	/// Requests whose stream woke the loop, so a wake polls those rather than every
 	/// update in flight.
 	woken: Arc<Woken>,
@@ -1001,7 +1001,7 @@ impl std::task::Wake for RequestWaker {
 pub(super) struct Publisher {
 	pub(super) withdrawal: crate::session::Withdrawal,
 	// Arms the advertise, retry, and linger timers.
-	runtime: crate::time::Deadlines,
+	runtime: crate::clock::Deadlines,
 	session: Transport,
 	// Traffic stats are attributed through this tagged origin handle.
 	origin: origin::Consumer,
@@ -2861,7 +2861,7 @@ fn deliver_refusal(
 
 impl Publisher {
 	pub fn new(
-		runtime: crate::time::Deadlines,
+		runtime: crate::clock::Deadlines,
 		session: Transport,
 		origin: origin::Consumer,
 		control: Control,
@@ -4014,9 +4014,9 @@ impl Publisher {
 	/// Flush writes and read answers, polling only the requests that woke.
 	fn poll_answer(
 		requests: &mut HashMap<crate::Path, NamespaceRequest>,
-		inflight: &mut VecDeque<(crate::time::Instant, crate::Path)>,
+		inflight: &mut VecDeque<(crate::clock::Instant, crate::Path)>,
 		woken: &Arc<Woken>,
-		now: crate::time::Instant,
+		now: crate::clock::Instant,
 		waiter: &kio::Waiter,
 	) -> Poll<(crate::Path, Result<Answer, Error>)> {
 		// Registered before the take, so a wake landing between them is not lost.
@@ -4664,14 +4664,14 @@ type JoinAnswer = Result<JoinedFetch, (Error, &'static str)>;
 struct Joining {
 	/// The subscription registered and is still resolving.
 	pending: bool,
-	deadline: crate::time::Deadline,
+	deadline: crate::clock::Deadline,
 }
 
 impl Joining {
-	fn new(runtime: &crate::time::Deadlines) -> Self {
+	fn new(runtime: &crate::clock::Deadlines) -> Self {
 		Self {
 			pending: false,
-			deadline: crate::time::Deadline::after(runtime, Duration::from_secs(10)),
+			deadline: crate::clock::Deadline::after(runtime, Duration::from_secs(10)),
 		}
 	}
 
@@ -5929,7 +5929,7 @@ struct Advertise {
 struct Opening {
 	advertise: Advertise,
 	open: crate::transport::open::Open,
-	timeout: crate::time::Deadline,
+	timeout: crate::clock::Deadline,
 }
 
 impl Opening {
@@ -5937,7 +5937,7 @@ impl Opening {
 		Self {
 			advertise,
 			open: Default::default(),
-			timeout: crate::time::Deadline::after(&publisher.runtime, ADVERTISE_TIMEOUT),
+			timeout: crate::clock::Deadline::after(&publisher.runtime, ADVERTISE_TIMEOUT),
 		}
 	}
 
@@ -5979,11 +5979,11 @@ struct ForwardNamespaces {
 	/// When to re-offer whatever the peer should hold and doesn't, and how long to wait the
 	/// next time that fails. Jittered so a relay's namespaces don't all come back on the same
 	/// tick.
-	retry: crate::time::Deadline,
-	retry_at: Option<crate::time::Instant>,
+	retry: crate::clock::Deadline,
+	retry_at: Option<crate::clock::Instant>,
 	retry_delay: Duration,
 	/// When the earliest update in flight gives up on its answer.
-	answer_by: crate::time::Deadline,
+	answer_by: crate::clock::Deadline,
 	/// A peer streaming REQUEST_UPDATEs must not hold the session's other tasks.
 	budget: kio::coop::Budget,
 	/// Whether this turn already yielded to the budget and armed the retry.
@@ -6026,10 +6026,10 @@ impl ForwardNamespaces {
 			finished: false,
 			goaways: super::request_stream::Messages::new(publisher.session.clone(), publisher.control.client()),
 			withdrawing: None,
-			retry: crate::time::Deadline::new(&publisher.runtime),
+			retry: crate::clock::Deadline::new(&publisher.runtime),
 			retry_at: None,
 			retry_delay: RETRY_BASE,
-			answer_by: crate::time::Deadline::new(&publisher.runtime),
+			answer_by: crate::clock::Deadline::new(&publisher.runtime),
 			budget: kio::coop::Budget::new(32),
 			yielded: false,
 			session: publisher.session.clone(),
@@ -8893,7 +8893,7 @@ enum NamespacePending {
 	Writing {
 		_auth: Option<crate::auth::Credential>,
 	},
-	Answer(crate::time::Instant),
+	Answer(crate::clock::Instant),
 }
 
 #[cfg(test)]
@@ -10066,7 +10066,7 @@ mod serve_tests {
 		let woken = Arc::new(Woken::default());
 		woken.suffixes.lock().unwrap().push(suffix.clone());
 		let mut inflight = VecDeque::new();
-		let runtime = crate::time::sim();
+		let runtime = crate::clock::sim();
 		let waiter = &kio::Waiter::noop();
 		assert!(Publisher::poll_answer(&mut requests, &mut inflight, &woken, runtime.now(), waiter).is_pending());
 		assert!(session.log.closes().is_empty());
@@ -10200,7 +10200,7 @@ mod serve_tests {
 		peer_setup.set(peer::Peer::default());
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -12476,7 +12476,7 @@ mod serve_tests {
 			peer_setup.set(peer::Peer::default());
 			let auth = crate::auth::Link::new(false);
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -12777,7 +12777,7 @@ mod serve_tests {
 			let peer_setup = peer::PeerSetup::default();
 			peer_setup.set(peer::Peer::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(h.session.clone()),
 				scoped,
 				Control::new(false),
@@ -13532,7 +13532,7 @@ mod serve_tests {
 				peer_setup.set(peer::Peer::default());
 				let mut h = Serve {
 					publisher: Publisher::new(
-						crate::time::sim(),
+						crate::clock::sim(),
 						crate::driver::Transport::new(session.clone()),
 						relay.consume(),
 						Control::new(false),
@@ -14513,7 +14513,7 @@ mod serve_tests {
 			// A limit of nothing, so only the token admits the subscription.
 			auth.handle().authorize(&crate::auth::Grant::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -16642,7 +16642,7 @@ mod serve_tests {
 			peer_setup.set(peer::Peer::default());
 			let auth = crate::auth::Link::new(false);
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -16740,7 +16740,7 @@ mod serve_tests {
 				peer_setup.set(peer::Peer::default());
 				let auth = crate::auth::Link::new(false);
 				let publisher = Publisher::new(
-					crate::time::sim(),
+					crate::clock::sim(),
 					crate::driver::Transport::new(session.clone()),
 					origin.consume(),
 					Control::new(false),
@@ -16879,7 +16879,7 @@ mod serve_tests {
 				false => crate::auth::Grant::all(),
 			});
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -17227,7 +17227,7 @@ mod serve_tests {
 		// A limit of nothing, so only the token admits the subscription.
 		auth.handle().authorize(&crate::auth::Grant::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -17362,7 +17362,7 @@ mod serve_tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -17522,7 +17522,7 @@ mod serve_tests {
 		let peer_setup = peer::PeerSetup::default();
 		peer_setup.set(peer::Peer::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(ScriptedSession::new(Vec::new())),
 			origin.consume(),
 			Control::new(false),
@@ -17673,7 +17673,7 @@ mod serve_tests {
 			let session = ScriptedSession::new(Vec::new());
 			let log = session.log.clone();
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -18214,7 +18214,7 @@ mod serve_tests {
 		peer_setup.set(peer::Peer::default());
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -19806,7 +19806,7 @@ mod tests {
 
 		let session = crate::lite::test_transport::SinkSession::new(Default::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -19864,7 +19864,7 @@ mod tests {
 		let origin = crate::origin::Config::new(std::num::NonZeroU64::new(1).unwrap()).produce();
 		let consumer = origin.consume();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 			origin.consume(),
 			Control::new(false),
@@ -19935,7 +19935,7 @@ mod tests {
 		let consumer = origin.consume();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(crate::lite::test_transport::SinkSession::new(Default::default())),
 			origin.consume(),
 			Control::new(false),
@@ -19983,7 +19983,7 @@ mod tests {
 			..Default::default()
 		});
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20054,7 +20054,7 @@ mod tests {
 		let session = SinkSession::gated_bi(gate.consume());
 		let log = session.log.clone();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20176,7 +20176,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20249,7 +20249,7 @@ mod tests {
 		peer_setup.set(peer::Peer::default());
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20290,7 +20290,7 @@ mod tests {
 			let peer_setup = peer::PeerSetup::default();
 			peer_setup.set(peer::Peer::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -20371,7 +20371,7 @@ mod tests {
 			..Default::default()
 		});
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20462,7 +20462,7 @@ mod tests {
 			false => origin.consume(),
 		};
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			consume,
 			Control::new(false),
@@ -20593,7 +20593,7 @@ mod tests {
 			peer_setup.set(peer::Peer::default());
 
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -20684,7 +20684,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20763,7 +20763,7 @@ mod tests {
 
 		let session = crate::lite::test_transport::SinkSession::new(Default::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20814,7 +20814,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -20918,7 +20918,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21009,7 +21009,7 @@ mod tests {
 		let peer = session.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21076,7 +21076,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21149,7 +21149,7 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new()]);
 		let log = session.log.clone();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21220,7 +21220,7 @@ mod tests {
 		let session = crate::lite::test_transport::ScriptedSession::per_stream(scripts);
 		let log = session.log.clone();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21442,7 +21442,7 @@ mod tests {
 
 			let (session, peer) = memory::pair(memory::Config::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -21511,7 +21511,7 @@ mod tests {
 
 		let (session, peer) = memory::pair(memory::Config::default());
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21596,7 +21596,7 @@ mod tests {
 
 			let (session, peer) = memory::pair(memory::Config::default());
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -21646,7 +21646,7 @@ mod tests {
 		let log = session.log.clone();
 		let peer = session.clone();
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21739,7 +21739,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21803,7 +21803,7 @@ mod tests {
 		let peer = session.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21869,7 +21869,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -21952,7 +21952,7 @@ mod tests {
 						let log = session.log.clone();
 						let peer = session.clone();
 						let publisher = Publisher::new(
-							crate::time::sim(),
+							crate::clock::sim(),
 							crate::driver::Transport::new(session),
 							origin.consume(),
 							Control::new(false),
@@ -22024,7 +22024,7 @@ mod tests {
 			let session = crate::lite::test_transport::ScriptedSession::per_stream(vec![Vec::new()]);
 			let log = session.log.clone();
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				Control::new(false),
@@ -22064,7 +22064,7 @@ mod tests {
 			let log = session.log.clone();
 			let control = Control::new(false);
 			let publisher = Publisher::new(
-				crate::time::sim(),
+				crate::clock::sim(),
 				crate::driver::Transport::new(session.clone()),
 				origin.consume(),
 				control.clone(),
@@ -22117,7 +22117,7 @@ mod tests {
 		let log = session.log.clone();
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),
@@ -22180,7 +22180,7 @@ mod tests {
 		peer_setup.set(peer::Peer::default());
 
 		let publisher = Publisher::new(
-			crate::time::sim(),
+			crate::clock::sim(),
 			crate::driver::Transport::new(session.clone()),
 			origin.consume(),
 			Control::new(false),

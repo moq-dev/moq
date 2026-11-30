@@ -88,7 +88,7 @@ fn partial_frame_gives_way() {
 			.build()
 			.expect("tokio runtime");
 		rt.block_on(async move {
-			tokio::join!(moq_net::time::run(pub_driver), moq_net::time::run(sub_driver));
+			tokio::join!(moq_net::clock::run(pub_driver), moq_net::clock::run(sub_driver));
 		});
 	});
 
@@ -119,7 +119,7 @@ fn partial_frame_gives_way() {
 		let (session, driver) = moq_net::Server::new()
 			.with_publisher(&pub_origin)
 			.accept(
-				moq_net::time::Instant::now(),
+				moq_net::clock::Instant::now(),
 				moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 			)
 			.await
@@ -137,7 +137,7 @@ fn partial_frame_gives_way() {
 			let (session, driver) = moq_net::Client::new()
 				.with_subscriber(sub.clone())
 				.connect(
-					moq_net::time::Instant::now(),
+					moq_net::clock::Instant::now(),
 					moq_uring::transport::Local::new(quic::web::Session::raw(conn)),
 				)
 				.await
@@ -247,7 +247,7 @@ fn javascript_partial_frame_gives_way() {
 			.enable_time()
 			.build()
 			.expect("tokio runtime");
-		rt.block_on(moq_net::time::run(sub_driver));
+		rt.block_on(moq_net::clock::run(sub_driver));
 	});
 
 	let certs = support::certs().expect("certificates");
@@ -294,7 +294,10 @@ fn javascript_partial_frame_gives_way() {
 				.expect("respond");
 			let (session, driver) = moq_net::Server::new()
 				.with_subscriber(sub.clone())
-				.accept(moq_net::time::Instant::now(), moq_uring::transport::Local::new(session))
+				.accept(
+					moq_net::clock::Instant::now(),
+					moq_uring::transport::Local::new(session),
+				)
 				.await
 				.expect("accept");
 			let task_handle = handle.clone();

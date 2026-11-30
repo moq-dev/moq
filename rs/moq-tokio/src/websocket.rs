@@ -1262,8 +1262,8 @@ mod tests {
 		// Runs until aborted: its driver sends SETUP, and ending it would cancel the request.
 		let client = tokio::spawn(async move {
 			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
-			let (_session, driver) = client.connect(moq_net::time::Instant::now(), session).await?;
-			moq_net::time::run(driver).await;
+			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await?;
+			moq_net::clock::run(driver).await;
 			moq_net::Result::Ok(())
 		});
 
@@ -1339,8 +1339,8 @@ mod tests {
 			let (session, driver) = qmux::ws::Upgraded::new(client_ws, &alpn).connect().await.unwrap();
 			tokio::spawn(driver);
 			let client = moq_net::Client::new().with_versions(moq_net::Versions::default());
-			let (_session, driver) = client.connect(moq_net::time::Instant::now(), session).await.unwrap();
-			moq_net::time::run(driver).await;
+			let (_session, driver) = client.connect(moq_net::clock::Instant::now(), session).await.unwrap();
+			moq_net::clock::run(driver).await;
 		});
 
 		let worker = tokio::task::LocalSet::new();

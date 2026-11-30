@@ -54,7 +54,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::task::{Poll, ready};
 use std::time::Duration;
 
-use crate::time::Instant;
+use crate::clock::Instant;
 use crate::{Error, Result, StreamError, group, stats, track};
 
 use super::delivered::Delivered;
@@ -1693,7 +1693,7 @@ impl Subscriber {
 
 	/// When the latest group any copy caches at `keys` landed: a group a replaced copy
 	/// delivered landed all the same.
-	pub(super) fn landed(&self, keys: std::ops::Range<u64>) -> Option<crate::time::Instant> {
+	pub(super) fn landed(&self, keys: std::ops::Range<u64>) -> Option<crate::clock::Instant> {
 		let copies: Vec<_> = self.reader().copies.iter().map(|copy| copy.track.clone()).collect();
 		copies.iter().filter_map(|track| track.landed(keys.clone())).max()
 	}

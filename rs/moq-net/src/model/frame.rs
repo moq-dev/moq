@@ -17,8 +17,8 @@ use arrayvec::ArrayVec;
 use bytes::{Buf, Bytes, BytesMut};
 
 use crate::cache;
+use crate::clock::Instant;
 use crate::group::{self, GroupState};
-use crate::time::Instant;
 use crate::{Error, IntoBytes, Result, Timestamp, stats};
 
 /// A chunk of data with an upfront size and an optional presentation timestamp.

@@ -1728,7 +1728,7 @@ impl Cluster {
 		origin_config.proxy = true;
 		let (origin, driver) = origin::Producer::new(origin_config);
 		work.push(Child::new("origin driver", async move {
-			moq_net::time::run(driver).await;
+			moq_net::clock::run(driver).await;
 		}));
 		// Publish through the same origin cluster peers read from.
 		let stats_paths = stats.reserved()?;
@@ -3312,7 +3312,7 @@ mod tests {
 		);
 
 		let mut report = moq_net::stats::Report::default();
-		cluster.stats.report(&mut report, moq_net::time::Instant::now());
+		cluster.stats.report(&mut report, moq_net::clock::Instant::now());
 		assert!(
 			report.traffic.iter().all(|row| !row.path.as_str().contains(".stats")),
 			"reading root stats is uncounted: {:?}",

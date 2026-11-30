@@ -16,7 +16,7 @@ const PACKET: [u8; 2] = [31 << 3, 0];
 
 fn origin() -> moq_net::origin::Producer {
 	let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-	tokio::spawn(moq_net::time::run(driver));
+	tokio::spawn(moq_net::clock::run(driver));
 	origin
 }
 
@@ -45,7 +45,7 @@ async fn connect(
 				.connect(kio::clock::now(), client_transport)
 				.await
 				.expect("client session");
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		},
 		async {
@@ -53,7 +53,7 @@ async fn connect(
 				.accept(kio::clock::now(), server_transport)
 				.await
 				.expect("server session");
-			tokio::spawn(moq_net::time::run(driver));
+			tokio::spawn(moq_net::clock::run(driver));
 			session
 		}
 	);
