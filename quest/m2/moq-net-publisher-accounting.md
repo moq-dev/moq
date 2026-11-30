@@ -40,4 +40,3 @@ Public API: none (behavior fix making `handlers == 0` immediately report `NotFou
 ## Related
 
 - [A front's ordered reader reports a drop that lands with the group above it](/quest/m2/front-drop-with-next-group.md) - unblocked once direct and relayed readers report the same gaps
-- [Test an oldest reader behind a relay copy a latest reader filled first](/quest/m4/time-keyed-warmed-relay-test.md) - appended-group parity test

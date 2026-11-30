@@ -64,26 +64,7 @@ fn two_relays() {
 
 		let cluster_a = memory::start(memory::cluster(), moq_tokio::connect::Config::default()).await;
 		let a = serve(&network, SocketAddr::new(ip(1), PORT), &cluster_a, &auth).await;
-
-		let b = SocketAddr::new(ip(4), PORT);
-		let mut config = cluster::Config::default();
-		config.connect = vec![cluster::Peer::new(format!("moqt://{}/", a.addr))];
-		let mut cache = moq_relay::cache::Config::default();
-		// Past what the pool counts in milliseconds, so it never expires idle groups.
-		cache.duration = Some(Duration::MAX.into());
-		// And no governor, whose timer would never let the simulation settle.
-		cache.headroom = Some("0".to_string());
-		let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
-		options.sim = Some(network.host(b.ip()));
-		// A fixed port, which the static peer dials share, so the test can impair that path.
-		let peer = SocketAddr::new(b.ip(), CLIENT_PORT);
-		let mut connect = moq_tokio::connect::Config::default();
-		connect.bind = Some(peer);
-		connect.tls.fingerprint = a.fingerprints.clone();
-		let cluster_b = memory::start(memory::spawn_cluster(options), connect).await;
-		let b = serve(&network, b, &cluster_b, &auth).await;
-
-		lossy(&network, peer, a.addr);
+		let (b, _cluster_b) = peered(&network, &a, &auth, &[]).await;
 		lossy(&network, SocketAddr::new(PUBLISHER, CLIENT_PORT), a.addr);
 		lossy(&network, SocketAddr::new(SUBSCRIBER, CLIENT_PORT), b.addr);
 
@@ -92,6 +73,141 @@ fn two_relays() {
 			.expect("the track never finished");
 		assert_eq!(groups, (0..GROUPS).collect::<Vec<_>>());
 	});
+}
+
+/// A reader of every group, in key order, behind two relays moves past key 0 once a holder's
+/// live join warmed relay B's copy of a time-keyed track at its only group: it reads the group,
+/// or first the gap that says nothing sits below it. Every hop is lossy, under two seeds.
+#[test]
+fn a_reader_behind_a_warmed_relay_moves_past_key_zero() {
+	memory::run(|| async {
+		for seed in 0..2 {
+			let item = kio::clock::timeout(TIMEOUT, warmed(seed))
+				.await
+				.unwrap_or_else(|_| panic!("seed {seed}: the reader never moved past key 0"));
+			let key = WARMED_KEY;
+			assert!(
+				item == format!("group {key}") || item == format!("gap 0..{key} old"),
+				"seed {seed}: {item}"
+			);
+		}
+	});
+}
+
+/// The only group's key: milliseconds since the epoch, so far above 0.
+const WARMED_KEY: u64 = 1_795_510_341_688;
+
+/// A publisher on relay A, and on relay B a holder joining 30 s behind the live edge, then a
+/// reader of every group: what the reader reads first.
+async fn warmed(seed: u64) -> String {
+	use moq_net::track::{Item, Order, Range, Start, Subscription};
+
+	let network = Network::new(seed);
+	let auth = memory::public(&[""], &[], &[]);
+	let cluster_a = memory::start(memory::cluster(), moq_tokio::connect::Config::default()).await;
+	let a = serve_on(&network, SocketAddr::new(ip(1), PORT), &cluster_a, &auth, &[lite07()]).await;
+	let (b, _cluster_b) = peered(&network, &a, &auth, &[lite07()]).await;
+	let reader_ip = ip(5);
+	for (client, relay) in [(PUBLISHER, &a), (SUBSCRIBER, &b), (reader_ip, &b)] {
+		lossy(&network, SocketAddr::new(client, CLIENT_PORT), relay.addr);
+	}
+
+	let origin = moq_tokio::origin::spawn();
+	let broadcast = origin
+		.route("live", moq_net::origin::RouteOptions::default())
+		.expect("route");
+	let info = moq_net::track::Info::default()
+		.with_timescale(moq_net::Timescale::MILLI)
+		.with_max_age(Some(Duration::from_secs(30)));
+	let mut track = broadcast.broadcast().create_track("text", info).expect("track");
+	broadcast.announce().expect("announce");
+	let _publisher = client_on(&network, PUBLISHER, &a, lite07())
+		.with_publisher(&origin)
+		.connect(url(&a));
+	let at = moq_net::Timestamp::from_millis(WARMED_KEY).unwrap();
+	track.write_frame(Frame::new(at, &b"x"[..])).unwrap();
+
+	let holder = moq_tokio::origin::spawn();
+	let _holder = client_on(&network, SUBSCRIBER, &b, lite07())
+		.with_subscriber(holder.clone())
+		.connect(url(&b));
+	let reader = moq_tokio::origin::spawn();
+	let _reader = client_on(&network, reader_ip, &b, lite07())
+		.with_subscriber(reader.clone())
+		.connect(url(&b));
+
+	let join = Range::from(Start::Live {
+		min: Some(Duration::from_secs(30)),
+		max: None,
+	});
+	let join = Subscription::default().with_ranges([join.with_order(Order::Ascending)]);
+	let mut holder = requested(&holder)
+		.await
+		.track("text")
+		.unwrap()
+		.subscribe(join)
+		.await
+		.unwrap();
+	holder.recv_group().await.unwrap().expect("the holder reads the group");
+
+	let every = Subscription::default().with_ranges([Range::ALL.with_order(Order::Ascending)]);
+	let remote = requested(&reader).await;
+	let mut ordered = remote.track("text").unwrap().subscribe(every).await.unwrap().ordered();
+	match ordered.next_item().await.unwrap() {
+		Some(Item::Group(group)) => format!("group {}", group.start),
+		Some(Item::Gap { range, error, .. }) => format!("gap {range:?} {error}"),
+		Some(_) => "another item".to_string(),
+		None => "end".to_string(),
+	}
+}
+
+/// The broadcast `live` once `origin`'s session has learned of it.
+async fn requested(origin: &moq_net::origin::Producer) -> moq_net::broadcast::Consumer {
+	loop {
+		match origin.consume().request("live", None).await {
+			Ok(remote) => break remote,
+			// Not announced across the relays yet.
+			Err(_) => kio::clock::sleep(Duration::from_millis(50)).await,
+		}
+	}
+}
+
+/// The version [`warmed`] runs on: the one whose subscriptions carry ranges, which a copy
+/// changes with SUBSCRIBE_UPDATE as its readers come and go.
+fn lite07() -> moq_net::Version {
+	"moq-lite-07-wip".parse().unwrap()
+}
+
+/// Relay B on its own host, dialing `a` as its cluster peer over a lossy path, speaking only
+/// `versions`, or the default ones when empty.
+async fn peered(
+	network: &Network,
+	a: &Relay,
+	auth: &auth::Auth,
+	versions: &[moq_net::Version],
+) -> (Relay, cluster::Cluster) {
+	let b = SocketAddr::new(ip(4), PORT);
+	let mut config = cluster::Config::default();
+	config.connect = vec![cluster::Peer::new(format!("moqt://{}/", a.addr))];
+	let mut cache = moq_relay::cache::Config::default();
+	// Past what the pool counts in milliseconds, so it never expires idle groups.
+	cache.duration = Some(Duration::MAX.into());
+	// And no governor, whose timer would never let the simulation settle.
+	cache.headroom = Some("0".to_string());
+	let mut options = cluster::Options::new(config).with_cache(cache.init().expect("cache"));
+	options.sim = Some(network.host(b.ip()));
+	// A fixed port, which the static peer dials share, so the test can impair that path.
+	let peer = SocketAddr::new(b.ip(), CLIENT_PORT);
+	let mut connect = moq_tokio::connect::Config::default();
+	connect.bind = Some(peer);
+	connect.tls.fingerprint = a.fingerprints.clone();
+	if !versions.is_empty() {
+		connect.version = versions.to_vec();
+	}
+	let cluster = memory::start(memory::spawn_cluster(options), connect).await;
+	let relay = serve_on(network, b, &cluster, auth, versions).await;
+	lossy(network, peer, a.addr);
+	(relay, cluster)
 }
 
 /// A relay serving on a simulated host
@@ -103,7 +219,18 @@ pub(crate) struct Relay {
 /// Serve `cluster` on `addr` through `auth`: each session the server accepts runs a relay
 /// [`Connection`] on its own simulator task.
 pub(crate) async fn serve(network: &Network, addr: SocketAddr, cluster: &cluster::Cluster, auth: &auth::Auth) -> Relay {
-	let (mut listener, relay) = listen(network, addr).await;
+	serve_on(network, addr, cluster, auth, &[]).await
+}
+
+/// [`serve`] accepting only `versions`, or the default ones when empty.
+async fn serve_on(
+	network: &Network,
+	addr: SocketAddr,
+	cluster: &cluster::Cluster,
+	auth: &auth::Auth,
+	versions: &[moq_net::Version],
+) -> Relay {
+	let (mut listener, relay) = listen(network, addr, versions).await;
 	let (cluster, auth) = (cluster.clone(), auth.clone());
 	drop(kio::clock::sim::spawn(async move {
 		while let Ok(request) = listener.accept().await {
@@ -114,10 +241,12 @@ pub(crate) async fn serve(network: &Network, addr: SocketAddr, cluster: &cluster
 	relay
 }
 
-/// A QUIC listener on `addr`, with a generated certificate
-async fn listen(network: &Network, addr: SocketAddr) -> (moq_tokio::Listener, Relay) {
+/// A QUIC listener on `addr`, with a generated certificate, accepting only `versions`, or
+/// the default ones when empty
+async fn listen(network: &Network, addr: SocketAddr, versions: &[moq_net::Version]) -> (moq_tokio::Listener, Relay) {
 	let _ = rind_rustls::default_provider().install_default();
 	let mut config = moq_tokio::server::Config::default();
+	config.listen.version = versions.to_vec();
 	config.listen.bind = Some(moq_tokio::listen::Bind::Addr(addr));
 	config.listen.tls.generate = vec!["localhost".into()];
 	config.sim = Some(network.host(addr.ip()));
@@ -137,7 +266,7 @@ fn a_drain_waits_on_no_vanished_peer() {
 		let auth = memory::public(&[""], &[], &[]);
 		let cluster = memory::start(memory::cluster(), moq_tokio::connect::Config::default()).await;
 		let (trigger, observer) = moq_relay::shutdown::Observer::new(Duration::ZERO);
-		let (mut listener, relay) = listen(&network, addr).await;
+		let (mut listener, relay) = listen(&network, addr, &[]).await;
 		let served = kio::clock::sim::spawn(async move {
 			let accept = async {
 				while let Ok(request) = listener.accept().await {
@@ -251,7 +380,23 @@ async fn deliver(network: &Network, publish: &Relay, subscribe: &Relay) -> Vec<u
 
 /// A client on the host at `ip`, trusting `relay`'s certificate
 fn client(network: &Network, ip: IpAddr, relay: &Relay) -> moq_tokio::Client {
+	client_with(network, ip, relay, moq_tokio::connect::Config::default())
+}
+
+/// [`client`] offering only `version`.
+fn client_on(network: &Network, ip: IpAddr, relay: &Relay, version: moq_net::Version) -> moq_tokio::Client {
 	let mut connect = moq_tokio::connect::Config::default();
+	connect.version = vec![version];
+	client_with(network, ip, relay, connect)
+}
+
+/// [`client`] dialing with `connect`.
+fn client_with(
+	network: &Network,
+	ip: IpAddr,
+	relay: &Relay,
+	mut connect: moq_tokio::connect::Config,
+) -> moq_tokio::Client {
 	connect.bind = Some(SocketAddr::new(ip, CLIENT_PORT));
 	connect.tls.fingerprint = relay.fingerprints.clone();
 	let mut config = moq_tokio::client::Config::default();
