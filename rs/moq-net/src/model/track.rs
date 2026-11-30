@@ -751,8 +751,8 @@ impl Anchors {
 /// Where the track's own publisher starts a range it is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceStart {
-	/// At this group: the first it holds in the range, or the range's own start when a fill
-	/// handler restores what it misses.
+	/// At this group: the first it holds in the range, or, when a fill handler restores what it
+	/// misses, the range's own start or the end of a whole group's span reaching into it.
 	At(u64),
 	/// Nowhere: the range lies inside the span of a group it holds whole.
 	Empty,
@@ -1866,8 +1866,9 @@ impl TrackState {
 	}
 
 	/// Where a range from `start`, below `end` when bounded, starts on this copy, the track's
-	/// own publisher's: nowhere inside the span of a group held whole below it, since no other
-	/// group starts there (see [`group::Producer::finish_at`]); else at its own start when a
+	/// own publisher's. The span of a group held whole below it holds no other group's start
+	/// (see [`group::Producer::finish_at`]): a range inside it starts nowhere, and one reaching
+	/// past it starts no earlier than its end. Past that, it starts at its own start when a
 	/// fill handler restores what the copy misses, or at the first group the copy holds there.
 	fn source_start(&self, start: u64, end: Option<u64>) -> SourceStart {
 		let spanned = self.lookup.range(..start).next_back().and_then(|(_, slot)| slot.end());
@@ -1876,6 +1877,7 @@ impl TrackState {
 		{
 			return SourceStart::Empty;
 		}
+		let start = spanned.map_or(start, |whole| whole.max(start));
 		if self.fills_fetches() {
 			return SourceStart::At(start);
 		}
