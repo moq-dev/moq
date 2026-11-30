@@ -129,8 +129,8 @@ step plays alone instead, at its own delay, and carries an `out-of-sync`
 attribute you can style, until it fits again. So does a broadcast without a
 `sync.clock`, and one whose clock is far off, since the group follows whichever
 playhead the most members agree on. A member that receives nothing yet, or is
-hidden by `visible`, neither holds the group back nor leaves it: once frames
-arrive, it joins at the shared playhead if it has a `sync.clock` and fits
+hidden by `visible`, neither holds the group back nor leaves it, unless its own
+target is already past the cap: once frames arrive, it joins at the shared playhead if it has a `sync.clock` and fits
 within the cap, and plays alone otherwise. Only members showing video, with a
 decoder that hasn't failed, place the playhead; one playing only audio follows
 it when it can and plays alone otherwise, and one with a `sync.clock` showing

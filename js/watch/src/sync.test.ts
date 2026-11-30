@@ -1452,6 +1452,21 @@ describe("group", () => {
 		for (const sync of [a.sync, group]) sync.close();
 	});
 
+	it("flags a member whose own target is past the cap before its first frame", async () => {
+		const group = new Sync({ cap: Duration.millis(500) });
+		const a = member(group, 1000);
+		const b = member(group, 1000, 600);
+		await flush();
+		a.video.received(Duration.millis(1000), at(5000));
+		await flush();
+		// A holds a playhead, which B, with nothing received, could never hold within the cap.
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.outOfSync.peek()).toBe(true);
+		expect(b.sync.anchor()).toBeUndefined();
+
+		for (const sync of [a.sync, b.sync, group]) sync.close();
+	});
+
 	it("flags the members of a group set to instant, which refuses them all", async () => {
 		const delay = new Signal<Delay>("auto");
 		const group = new Sync({ delay });

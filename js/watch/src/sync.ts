@@ -839,8 +839,9 @@ export class Sync {
 		for (const { member, apart, place, target, reach } of members) {
 			let verdict: Verdict;
 			if (apart) verdict = { kind: "apart" };
-			// Its own target is past its reach: nowhere within the cap, whatever the others do.
-			else if (place !== undefined && target > reach) verdict = { kind: "alone" };
+			// Its own target is past its reach: nowhere within the cap, whatever the others do, frames
+			// received or not.
+			else if (target > reach) verdict = { kind: "alone" };
 			else if (at === undefined) verdict = { kind: "waiting" };
 			// Nothing received, as captions alone: it follows the playhead without placing it.
 			else if (place === undefined || (place + target <= at && at <= place + reach))
