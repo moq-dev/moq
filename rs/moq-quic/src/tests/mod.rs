@@ -3992,6 +3992,19 @@ fn repeated_request_response() {
 /// Handshake at its actual size, with a PING when its queued CRYPTO does not fit
 #[test]
 fn amplification_limited_server_probes_handshake() {
+	probe_within_budget(true);
+}
+
+/// As [`amplification_limited_server_probes_handshake`], with the client's Initial ACK lost too:
+/// the server's Initial probe, padded to 1200 bytes, cannot fit, so the Handshake one stands in
+#[test]
+fn amplification_limited_server_probes_handshake_for_initial() {
+	probe_within_budget(false);
+}
+
+/// Loses the client's Finished, and its Initial ACK unless `initial_ack_arrives`, then requires
+/// the server's probe to fit a 48-byte anti-amplification budget
+fn probe_within_budget(initial_ack_arrives: bool) {
 	let _guard = subscribe();
 	let mut pair = Pair::default();
 	pair.begin_connect(client_config());
@@ -3999,10 +4012,9 @@ fn amplification_limited_server_probes_handshake() {
 	pair.drive_server();
 	let server_ch = *pair.server.connections.keys().next().unwrap();
 
-	// The client's Initial ACK arrives; its Handshake packets, Finished included, are lost
 	pair.client.drive(pair.time, pair.server.addr);
 	for (_, datagram) in pair.client.outbound.drain(..) {
-		if datagram[0] & 0x30 == 0 {
+		if initial_ack_arrives && datagram[0] & 0x30 == 0 {
 			let initial = &datagram[..initial_packet_len(&datagram)];
 			pair.server.inbound.push_back((pair.time, None, initial.into()));
 		}

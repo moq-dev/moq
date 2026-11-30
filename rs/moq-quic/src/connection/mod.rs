@@ -914,13 +914,26 @@ impl Connection {
 				let built = (segment_size * num_datagrams) as u64;
 				let mut datagram = segment_size.max(packet_space + tag_len);
 				if self.path.anti_amplification_blocked(built + datagram as u64) {
+					// A padded Initial needs more still, so a later space may fit where it cannot
+					if padded {
+						trace!("Initial blocked by anti-amplification");
+						space_idx += 1;
+						continue;
+					}
 					// A budget too small for the worst-case packet may still fit a Handshake probe
-					// at this connection's actual sizes. Without it, a server that lost the
-					// client's Finished and its ACK waits for a client probe that may never come.
-					let probe_space = (space_id == SpaceId::Handshake && self.spaces[space_id].loss_probes > 0)
-						.then(|| self.handshake_probe_space());
+					// at this connection's actual sizes, standing in for an Initial probe the
+					// budget cannot carry. Without it, a server that lost the client's Finished
+					// and its ACKs waits for a client probe that may never come.
+					let owes_probe = space_id == SpaceId::Handshake
+						&& (self.spaces[SpaceId::Handshake].loss_probes > 0
+							|| self.spaces[SpaceId::Initial].loss_probes > 0);
+					let probe_space = owes_probe.then(|| self.handshake_probe_space());
 					match probe_space {
 						Some(space) if !self.path.anti_amplification_blocked(built + (space + tag_len) as u64) => {
+							if self.spaces[SpaceId::Handshake].loss_probes == 0 {
+								self.spaces[SpaceId::Initial].loss_probes -= 1;
+								self.spaces[SpaceId::Handshake].loss_probes = 1;
+							}
 							packet_space = space;
 							datagram = segment_size.max(space + tag_len);
 						}

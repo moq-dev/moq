@@ -28,6 +28,6 @@ diff --git a/rs/moq-quic/src/connection/mod.rs b/rs/moq-quic/src/connection/mod.
 -				if self.path.anti_amplification_blocked(built + datagram as u64) {
 +				// MUTATION: any budget left lets a whole datagram through.
 +				if self.path.anti_amplification_blocked(built + 1) {
- 					// A budget too small for the worst-case packet may still fit a Handshake probe
- 					// at this connection's actual sizes. Without it, a server that lost the
- 					// client's Finished and its ACK waits for a client probe that may never come.
+ 					// A padded Initial needs more still, so a later space may fit where it cannot
+ 					if padded {
+ 						trace!("Initial blocked by anti-amplification");
