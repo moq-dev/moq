@@ -165,8 +165,12 @@ has the numbers behind each rule.
   `streams`, `sent_packets`, and `endpoint` targets, the
   [warmed rows](/quest/m3/quic-multipath/counted-rows.md) included. No row
   is more than 1% over for a connection that did not negotiate multipath.
-  A row a PR adds has no count at its merge-base: count it on both sides
-  by applying the PR's bench-only commits to the merge-base. The rows that run no connection code (`schedule/*`,
+  A row a PR adds has no count at its merge-base. Where the merge-base
+  can run the workload, as it can a one-path connection on real TLS, count
+  it on both sides by applying the PR's bench-only commits to the
+  merge-base. A workload only the head can run, such as a negotiated
+  connection, is compared at the head against the one-path rows, on its
+  own budget. The rows that run no connection code (`schedule/*`,
   `sent_packets/*`) are the control: a change there means an inline
   attribute or a layout change reached a bench it was not aimed at.
 - **Hardware counters.** `perf stat` on user-space events over native runs
