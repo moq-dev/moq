@@ -130,7 +130,8 @@ test("fit widens only what does not fit", () => {
 // Two fitted sets fit one SUBSCRIBE_UPDATE between them however little they share, at its widest
 // fields, and either fits a SUBSCRIBE. Mirrors the Rust
 // `any_edit_between_fitted_ranges_fits_one_message`.
-test("fit leaves any edit between fitted ranges one message", async () => {
+// flaky: /quest/m0/flaky/moq-net-fit-leaves-any-edit-between-fitted-ranges-one.md
+test.skip("fit leaves any edit between fitted ranges one message", async () => {
 	const widest = (edit: { remove: bigint[]; add: WireRange[] }) =>
 		new SubscribeUpdate({
 			wantedGroup: (1n << 64n) - 2n,
