@@ -397,10 +397,9 @@ fn since_epoch(at: Instant) -> Duration {
 	}
 }
 
-/// Unix milliseconds at `at`, on the clock [`since_epoch`] maps.
-fn unix_millis(at: Instant) -> u64 {
-	let epoch = moq_net::time::EPOCH.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH);
-	(epoch + since_epoch(at)).as_millis() as u64
+/// Unix milliseconds at `at`.
+fn unix_millis(at: kio::clock::Wall) -> u64 {
+	at.saturating_duration_since(kio::clock::Wall::UNIX_EPOCH).as_millis() as u64
 }
 
 impl Drain {
@@ -2532,9 +2531,9 @@ mod tests {
 	#[tokio::test(start_paused = true)]
 	async fn bucket_paths_carry_when_they_were_announced() {
 		let (producer, origin) = test_producer(Some("sjc"));
-		let before = unix_millis(kio::clock::now());
+		let before = unix_millis(kio::clock::wall());
 		let _f = feed(producer.registry(), Tier::default(), "foo/bar", false, 0, 0).await;
-		let after = unix_millis(kio::clock::now());
+		let after = unix_millis(kio::clock::wall());
 
 		let (_, broadcast) = announced(&origin).await;
 		let mut first = None;

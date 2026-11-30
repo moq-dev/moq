@@ -239,7 +239,7 @@ pub(crate) struct Counters {
 #[derive(Default, Debug)]
 struct Held {
 	count: u64,
-	since: Option<Instant>,
+	since: Option<kio::clock::Wall>,
 }
 
 /// Atomic backing for one [`Content`] readout.
@@ -310,7 +310,7 @@ impl Counters {
 	/// The counters and, while this side holds an announcement, when it began to, read
 	/// under the lock announce guards bump their counts in, so a start is reported
 	/// exactly when `announces_started > announces_ended`.
-	fn readout(&self) -> (Traffic, Option<Instant>) {
+	fn readout(&self) -> (Traffic, Option<kio::clock::Wall>) {
 		let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
 		(self.snapshot(), held.since)
 	}
@@ -1017,9 +1017,9 @@ pub struct TrafficEntry {
 #[non_exhaustive]
 pub struct Announced {
 	/// Egress: since when this node has announced the broadcast to a peer.
-	pub publisher: Option<Instant>,
+	pub publisher: Option<kio::clock::Wall>,
 	/// Ingress: since when a peer has announced the broadcast to this node.
-	pub subscriber: Option<Instant>,
+	pub subscriber: Option<kio::clock::Wall>,
 }
 
 /// One `(tier, root, label)` row of a [`Report`].
@@ -2353,7 +2353,9 @@ impl Scope {
 			counters.announces_started.fetch_add(1, Ordering::Relaxed);
 			counters.announced_bytes.fetch_add(len, Ordering::Relaxed);
 			if held.count == 0 {
-				held.since = Some(Instant::now());
+				// Wall time, not an instant mapped onto it: readers compare starts across
+				// nodes, and a mapping drifts by any suspend or clock step since it was fixed.
+				held.since = Some(kio::clock::wall());
 			}
 			held.count += 1;
 		}
@@ -3746,7 +3748,7 @@ mod tests {
 		};
 
 		let first = scope.announce();
-		let start = Instant::now();
+		let start = kio::clock::wall();
 		kio::clock::sleep(std::time::Duration::from_secs(5)).await;
 		// A second route overlapping the first keeps the start, after the first ends too.
 		let second = scope.announce();
@@ -3762,7 +3764,7 @@ mod tests {
 		let _third = scope.announce();
 		assert_eq!(
 			announced(&stats),
-			Some(Instant::now()),
+			Some(kio::clock::wall()),
 			"announced again after a gap starts over"
 		);
 	}
