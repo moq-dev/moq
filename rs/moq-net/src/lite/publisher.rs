@@ -6461,7 +6461,9 @@ impl TrackRun {
 						// A bounded range wholly below where delivery started, as a reader's fill of
 						// older history adds, starts where it resolved on the track's own publisher,
 						// as a fresh subscription's would: none of its keys was ever ruled out.
-						None if resolved.end.is_some_and(|end| end <= from) && self.track.reads_own_publisher(waiter) => {
+						None if resolved.end.is_some_and(|end| end <= from)
+							&& self.track.reads_own_publisher(waiter) =>
+						{
 							resolved.start
 						}
 						None => resolved.start.max(from),

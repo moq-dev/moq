@@ -185,11 +185,21 @@ async fn read(case: &Case, links: u64, warm: bool) -> (Vec<String>, Vec<String>,
 			.unwrap()
 			.ordered();
 		let first = kio::clock::timeout(TIMEOUT, latest.next_item()).await;
-		assert!(matches!(first, Ok(Ok(Some(Item::Group(_))))), "{}: warm read", case.name);
+		assert!(
+			matches!(first, Ok(Ok(Some(Item::Group(_))))),
+			"{}: warm read",
+			case.name
+		);
 	}
 
 	let items = Arc::new(Mutex::new(Vec::new()));
-	let ordered = broadcast.track("text").unwrap().subscribe(oldest()).await.unwrap().ordered();
+	let ordered = broadcast
+		.track("text")
+		.unwrap()
+		.subscribe(oldest())
+		.await
+		.unwrap()
+		.ordered();
 	let ordered_task = {
 		let items = items.clone();
 		let mut ordered = ordered;
@@ -323,7 +333,14 @@ async fn out_of_order_creates_stay_pending_until_finished() {
 		before: &[Step::Create(2), Step::Create(5)],
 		after: &[Step::Create(4), Step::Finish],
 		early: &[],
-		ordered: &["gap 0..2 not found", "group 2", "gap 3..4 not found", "group 4", "group 5", "end"],
+		ordered: &[
+			"gap 0..2 not found",
+			"group 2",
+			"gap 3..4 not found",
+			"group 4",
+			"group 5",
+			"end",
+		],
 	})
 	.await;
 }
@@ -381,6 +398,32 @@ async fn a_range_before_every_group() {
 		after: &[],
 		early: &["group 10", "group 11", "end"],
 		ordered: &["group 10", "group 11", "end"],
+	})
+	.await;
+}
+
+/// A pool that holds only the newest of these groups.
+fn small() -> cache::Pool {
+	cache::Pool::new(cache::Config::default().with_capacity(3 * 64))
+}
+
+/// Groups the publisher's cache evicted, with no fill handler to bring them back, are gaps at
+/// once rather than waited for.
+#[kio::test]
+async fn evicted_groups_without_a_handler_are_not_found() {
+	check(Case {
+		name: "evicted",
+		pool: small,
+		before: &[
+			Step::Append(0),
+			Step::Append(1),
+			Step::Append(2),
+			Step::Append(3),
+			Step::Append(4),
+		],
+		after: &[Step::Finish],
+		early: &["gap 0..4 not found", "group 4"],
+		ordered: &["gap 0..4 not found", "group 4", "end"],
 	})
 	.await;
 }

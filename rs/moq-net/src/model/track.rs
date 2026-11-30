@@ -5867,6 +5867,8 @@ impl Producer {
 	/// It says nothing about the starts around it: groups may be created out of order, and
 	/// an aborted or evicted start created again. A gap it leaves is skipped only once the
 	/// producer says it will not fill it, with [`Self::skip_groups`] or [`Self::append_group`].
+	/// Until then an ordered reader waits on it, locally or through a relay, and finishing
+	/// the track names it not found.
 	/// A start already skipped is refused with [`Error::Skipped`], and a `timestamp` that
 	/// doesn't match the track with [`Error::TimestampMismatch`], as [`Self::write_frame`] says.
 	///
@@ -11913,10 +11915,7 @@ impl Cursor {
 			for key in self.seek_pending.range(gap).map(|(key, _)| *key) {
 				left.remove(key..key + 1);
 			}
-			for open in left
-				.iter()
-				.flat_map(|open| state.outside_spans(open.clone()))
-			{
+			for open in left.iter().flat_map(|open| state.outside_spans(open.clone())) {
 				let read = open.start.max(self.min_key)..open.end.min(self.end_key.unwrap_or(u64::MAX));
 				if !read.is_empty() {
 					return false;
@@ -15903,8 +15902,9 @@ impl Drop for Ticket {
 /// read first, until the same budget gives up on it. Without a budget (`None`, which a
 /// history or VOD read uses) it waits until the hole resolves. A group the track knows will never land costs nothing:
 /// one the publisher dropped, one that arrived and was since evicted or aborted, or one
-/// below where the feed starts. A locally produced track owes
-/// nothing, so there the cursor seeks to the lowest cached group in range.
+/// below where the feed starts. A locally produced track owes every key its producer has not
+/// created, skipped, or dropped until it finishes, as a relay's copy of it does: append, or
+/// [`Producer::skip_groups`], to say a key will never come.
 ///
 /// An unlimited or long budget only avoids blocking where the feed signals its gaps:
 /// moq-lite, whose publisher sends `SUBSCRIBE_DROP` for every group it won't deliver, or an
@@ -16008,8 +16008,7 @@ impl Ordered {
 	/// Honors the group range set by [`Subscriber::with_range`] before [`Subscriber::ordered`]:
 	/// a group past the cap stays in the producer's cache and becomes eligible again if
 	/// the cap rises or is removed. Ranges that all end end the read once they are
-	/// accounted for, as for [`Subscriber::poll_recv_group`]. On a locally produced track that
-	/// includes a key below a group the producer created, which this read hands out first.
+	/// accounted for, as for [`Subscriber::poll_recv_group`].
 	/// Later reads return `Ok(None)` immediately too; widening the ranges with
 	/// [`Self::update`] resumes reading above the end the read passed (or the cap, when that
 	/// was lower), so a group created below that end afterward is never handed out.
@@ -38791,7 +38790,15 @@ mod test {
 			.iter()
 			.map(|(run, hole)| (run.clone(), hole.clone()))
 			.collect();
-		assert_eq!(skipped, [(0..2, Hole::Skip), (3..5, Hole::Skip), (6..7, Hole::Skip), (9..10, Hole::Skip)]);
+		assert_eq!(
+			skipped,
+			[
+				(0..2, Hole::Skip),
+				(3..5, Hole::Skip),
+				(6..7, Hole::Skip),
+				(9..10, Hole::Skip)
+			]
+		);
 	}
 
 	/// An append's skip replaces a drop below it, whatever its error: the key was never

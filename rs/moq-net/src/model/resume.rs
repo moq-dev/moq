@@ -3507,12 +3507,7 @@ impl Reader {
 	/// a copy held no group for places the reader's window at the time itself, wider than any group
 	/// the serving copy reads. A backfill still out is not judged yet, and a route between copies
 	/// has nothing to judge.
-	fn accounts(
-		&mut self,
-		taken: &[&Delivered],
-		gaps: &[std::ops::Range<u64>],
-		waiter: &kio::Waiter,
-	) -> bool {
+	fn accounts(&mut self, taken: &[&Delivered], gaps: &[std::ops::Range<u64>], waiter: &kio::Waiter) -> bool {
 		if self.resumed.is_some() {
 			return false;
 		}
@@ -3793,7 +3788,9 @@ impl Reader {
 		let mut taken = Vec::new();
 		for (run, hole) in self.drops.overlapping(&(0..below)) {
 			let run = run.start.max(start)..run.end.min(below).min(end.unwrap_or(u64::MAX));
-			if run.is_empty() {
+			// An OLD drop is passed as before: it may be a skip, which a version with no drop code
+			// says only that way, or a verdict under a budget other than the read's.
+			if run.is_empty() || hole.error() == crate::StreamError::Old {
 				continue;
 			}
 			for gap in delivered.gaps(run) {
