@@ -5195,7 +5195,7 @@ export class Subscriber {
 			// successor, so its newest key judges it. One that landed late restarts the clock of the
 			// keys below it, so each piece cut at such a group is judged by its own newest key.
 			for (const [stretch] of drift.budget.runs(covered.start, covered.end)) {
-				for (const run of this.#splitAtDeparted(stretch.start, stretch.end, drift)) {
+				for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
 					if (this.#staleAt(run.end - 1n, drift, true)) stale.push(run);
 					else owed ??= run.start;
 				}
@@ -5459,21 +5459,31 @@ export class Subscriber {
 
 	// `[start, end)` cut below each live group the cache let go of inside it: a group that landed
 	// late bounds the keys below it by its own arrival, so each piece shares one successor and its
-	// newest key judges it. One piece when none lies inside. Mirrors the Rust
-	// `TrackState::split_at_departed`.
-	#splitAtDeparted(start: bigint, end: bigint, drift: Drift): Run[] {
-		const pieces: Run[] = [];
+	// newest key judges it. A cached group inside, whose head a fill may still be bringing, is a
+	// piece of its own, judged by its own end, which bounds none of the keys around it. One piece
+	// when none lies inside. Mirrors the Rust `TrackState::split_at_departed` and `Misses::stretches`.
+	#splitRun(start: bigint, end: bigint, drift: Drift): Run[] {
+		const cuts = new Set<bigint>();
 		const producer = this.#state.producer;
-		let from = start;
 		if (producer && !this.#arrivals) {
 			const departed = departedOf(producer);
 			for (let i = timelineIndex(departed, start + 1n); i < departed.length && departed[i].start < end; i++) {
 				const gone = departed[i].start;
 				if (drift.end !== undefined && gone >= drift.end) break;
-				if (!this.#judges(gone, drift.scope)) continue;
-				pieces.push({ start: from, end: gone });
-				from = gone;
+				if (this.#judges(gone, drift.scope)) cuts.add(gone);
 			}
+		}
+		const timeline = this.#state.timeline;
+		for (let i = timelineIndex(timeline, start); i < timeline.length && timeline[i].start < end; i++) {
+			const held = timeline[i].start;
+			if (held > start) cuts.add(held);
+			if (held + 1n < end) cuts.add(held + 1n);
+		}
+		const pieces: Run[] = [];
+		let from = start;
+		for (const cut of [...cuts].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+			pieces.push({ start: from, end: cut });
+			from = cut;
 		}
 		pieces.push({ start: from, end });
 		return pieces;
@@ -5484,7 +5494,7 @@ export class Subscriber {
 	// what was asked but is missed again.
 	#askMiss(start: bigint, end: bigint, drift: Drift, asker: Asker): void {
 		for (const [stretch] of drift.budget.runs(start, end)) {
-			for (const run of this.#splitAtDeparted(stretch.start, stretch.end, drift)) {
+			for (const run of this.#splitRun(stretch.start, stretch.end, drift)) {
 				if (!this.#staleAt(run.end - 1n, drift)) this.#askRun(run.start, run.end, asker);
 			}
 		}
@@ -5737,7 +5747,7 @@ export class Subscriber {
 		for (const run of unproven) {
 			for (const gap of runGaps(keptDone(kept), run.start, run.end)) {
 				for (const [stretch, budget] of drift.budget.runs(gap.start, gap.end)) {
-					for (const part of this.#splitAtDeparted(stretch.start, stretch.end, drift)) {
+					for (const part of this.#splitRun(stretch.start, stretch.end, drift)) {
 						if (this.#staleAt(part.end - 1n, drift, true)) {
 							giveUp(part, budget);
 							continue;
@@ -5752,7 +5762,7 @@ export class Subscriber {
 		for (const run of unproven) {
 			for (const covered of [...fills.covered(run.start, run.end, kept.asker)]) {
 				for (const [stretch, budget] of drift.budget.runs(covered.start, covered.end)) {
-					for (const part of this.#splitAtDeparted(stretch.start, stretch.end, drift)) {
+					for (const part of this.#splitRun(stretch.start, stretch.end, drift)) {
 						if (this.#staleAt(part.end - 1n, drift, true)) giveUp(part, budget);
 						else insertRun(out, part.start, part.end);
 					}

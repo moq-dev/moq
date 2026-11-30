@@ -1557,7 +1557,12 @@ impl Misses {
 			// it the keys have another successor, found afresh from where the next stretch starts.
 			let ceiling = bound.into_iter().chain(edge).min();
 			let gone = state.departed_above(from, servable, ceiling).map(|(gone, _)| gone);
-			let keys = from..gone.into_iter().chain(ceiling).fold(u64::MAX, u64::min);
+			let mut keys = from..gone.into_iter().chain(ceiling).fold(u64::MAX, u64::min);
+			// A group the cache holds that no walk hands out, such as one the publisher cut, is judged
+			// by its own end, which bounds none of the keys above it: it is a stretch of its own.
+			if state.lookup.contains_key(&from) {
+				keys.end = keys.end.min(from.saturating_add(1));
+			}
 			next = self.stretches(state, keys, bound, drifted, &mut stale, &mut arrived);
 		}
 		(stale, arrived)
