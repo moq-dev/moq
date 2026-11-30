@@ -38,3 +38,4 @@ Public API: none removed; time-addressed subscriptions and `FETCH` over `lite-05
 
 - [Drop lite-05/06 timestamps and delete Rekey to preserve wire Group IDs](/quest/m0/drop-lite06-rekey-and-timestamps.md) - removes `Rekey` and `lite-05/06` timestamps first
 - [Finalize moq-lite-07](/quest/m2/lite07-finalize.md) - makes `lite-07` the default, so only released peers still speak `lite-05/06`
+- [Export HLS from lite-05/06 copies as untimed tracks](/quest/m2/hls-export-untimed.md) - keeps HLS export and recording of lite-05/06 publishers working once their time-addressed reads are refused

@@ -458,6 +458,11 @@ impl Misses {
 		&self.skipped
 	}
 
+	/// The stale verdicts still held, in key order.
+	pub fn stale_runs(&self) -> impl Iterator<Item = &ops::Range<u64>> {
+		self.stale.iter().map(|(run, _)| run)
+	}
+
 	/// The exclusive end of the run from `key` this reader's fills refused or it gave
 	/// up, `None` when it may still be read.
 	pub fn gone(&self, key: u64) -> Option<u64> {
@@ -1319,7 +1324,7 @@ impl Misses {
 			for held in backfill(state, run.clone()).iter() {
 				self.filled.extend(held.clone());
 			}
-			for hole in holes(state, run.clone()) {
+			for hole in holes(state, run.clone()).into_iter().flat_map(|hole| taken.gaps(hole)) {
 				self.adopt_drops(state, hole.clone(), drift);
 				for hole in self.unclaimed(state, hole, drift) {
 					let Unfed { never, lost, awaited } = state.unfed(hole, now, self.fetch);
@@ -1382,11 +1387,17 @@ impl Misses {
 			asks.remove(run.clone());
 			self.give_up(run, given_up);
 		}
-		// Starts never rewind, so a stretch under one budget whose newest group is stale under
-		// it is stale throughout.
+		// A stretch under one budget with no group the cache let go of inside it shares one
+		// successor, so its newest key judges it. One that lands late restarts the clock of the
+		// keys below it, so each piece cut at such a group is judged by its own newest key.
 		let stale: Vec<(ops::Range<u64>, Duration)> = (asks.iter())
 			.flat_map(|run| drift.budget.runs(run.clone()))
-			.filter(|(run, budget)| state.drifted(run.end - 1, &drift.edge, *budget))
+			.flat_map(|(run, budget)| {
+				state
+					.split_at_departed(run, &drift.edge.servable)
+					.map(move |piece| (piece, budget))
+			})
+			.filter(|(piece, budget)| state.drifted(piece.end - 1, &drift.edge, *budget))
 			.collect();
 		for (run, budget) in stale {
 			asks.remove(run.clone());
@@ -1497,7 +1508,8 @@ impl Misses {
 	/// Each stretch of a wanted run between the groups the live feed cached inside it is
 	/// judged whole, from its start. Every stretch starting below the first group the live
 	/// feed has after a stretch shares its successors, so one check judges all of them:
-	/// thousands of runs a fill still owes below the live edge cost one, not one each.
+	/// thousands of runs a fill still owes below the live edge cost one, not one each, plus one
+	/// for each group the cache let go of among them, which a stretch ends below.
 	pub fn expire(&mut self, state: &TrackState, drift: &Drift, given_up: &mut GivenUp, waiter: &kio::Waiter) {
 		let (stale, arrived) = self.expired(state, drift, waiter);
 		if stale.is_empty() && arrived.is_empty() {
@@ -1543,7 +1555,18 @@ impl Misses {
 			// A verdict holds only as far as the budget it was judged under.
 			let (budget, edge) = drift.budget.stretch(from);
 			let drifted = state.poll_drifted(from, servable, budget, None, waiter);
-			let keys = from..edge.unwrap_or(u64::MAX);
+			// A group the cache let go of ends the stretch below it, which its arrival bounds, so
+			// the keys above it start a stretch judged by their own successor. The stretch ends
+			// at the next live group or the budget's edge too, and the lookup stops there: past
+			// it the keys have another successor, found afresh from where the next stretch starts.
+			let ceiling = bound.into_iter().chain(edge).min();
+			let gone = state.departed_above(from, servable, ceiling).map(|(gone, _)| gone);
+			let mut keys = from..gone.into_iter().chain(ceiling).fold(u64::MAX, u64::min);
+			// A group the cache holds that no walk hands out, such as one the publisher cut, is judged
+			// by its own end, which bounds none of the keys above it: it is a stretch of its own.
+			if state.lookup.contains_key(&from) {
+				keys.end = keys.end.min(from.saturating_add(1));
+			}
 			next = self.stretches(state, keys, bound, drifted, &mut stale, &mut arrived);
 		}
 		(stale, arrived)
@@ -1582,7 +1605,7 @@ impl Misses {
 			if run.start > at {
 				(at, within) = (run.start, false);
 			}
-			// Past the end of `keys` the budget differs, so no stretch runs on across it.
+			// Past the end of `keys` the budget or the successor differs, so no stretch runs on across it.
 			if at >= keys.end || (!within && bound.is_some_and(|bound| at >= bound)) {
 				return Some(at);
 			}
@@ -1594,7 +1617,15 @@ impl Misses {
 						stale.insert(at..group);
 					}
 					arrived.insert(group..group + 1);
-					(at, within) = (group.checked_add(1)?, false);
+					// The keys above it have a successor of their own, so a verdict reached from
+					// the stretch below, or from this group alone, does not carry over: the caller
+					// judges them afresh from the first one still wanted.
+					let above = group.checked_add(1)?;
+					return self
+						.wanted
+						.overlapping(&(above..u64::MAX))
+						.next()
+						.map(|run| run.start.max(above));
 				}
 				None if drifted => {
 					stale.insert(at..run.end);
