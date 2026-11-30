@@ -210,3 +210,34 @@ async fn a_log_without_a_keyframe_is_refused() {
 	log(&store).append(0, &[delta]).await.unwrap();
 	assert_eq!(log(&store).recover().await, Err(Error::NoKeyframe));
 }
+
+/// The fence holds only while the key exists: a writer stalled across a compaction recreates a
+/// deleted key, its write is acknowledged, and recovery never sees it.
+#[tokio::test]
+async fn a_writer_stalled_across_a_compaction_is_not_fenced() {
+	let store = Mock::memory();
+	let (first_track, _) = track();
+	let (mut first, _) = Writer::open(log(&store), first_track).await.unwrap();
+	first.write(vec![keyframe(json!({"n": 0}))]).await.unwrap();
+
+	// `stale` recovers at 1, then stalls.
+	let (stale_track, _) = track();
+	let (mut stale, _) = Writer::open(log(&store), stale_track).await.unwrap();
+	assert_eq!(stale.next(), 1);
+
+	// Meanwhile `first` writes 1, a keyframe at 2, and compacts 0 and 1 away.
+	first
+		.write(vec![Frame {
+			keyframe: false,
+			payload: Bytes::from_static(br#"{"n":1}"#),
+		}])
+		.await
+		.unwrap();
+	first.write(vec![keyframe(json!({"n": 2}))]).await.unwrap();
+	assert_eq!(first.compact().await.unwrap(), 2);
+
+	// The stale writer's create at 1 succeeds: the key it collides with is gone.
+	assert_eq!(stale.write(vec![keyframe(json!({"lost": true}))]).await, Ok(1));
+	let recovered = log(&store).recover().await.unwrap();
+	assert_eq!(recovered.group.map(|(start, _)| start), Some(2));
+}

@@ -9,6 +9,8 @@
 //! writer appending at the same position collides with the first and is told it is
 //! [`Error::Fenced`]. No lease or lock is held anywhere; the store's conditional write is the
 //! fence.
+//! It holds only while the key exists: [`Writer::compact`] deletes keys, so a writer stalled
+//! across a compaction recreates one and is acknowledged, and recovery skips its write.
 //!
 //! A keyframe opens a group whose start is its sequence, and the frames after it follow in that
 //! group, so a frame's sequence is its group's start plus its index. A restarted writer recovers
