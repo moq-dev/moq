@@ -9110,6 +9110,7 @@ mod tests {
 					timescale: Some(Timescale::MILLI),
 				},
 			);
+			let mut witness = received.clone();
 			let mut recv = || received.poll_recv(&kio::Waiter::noop());
 
 			let payload = |key, size| {
@@ -9127,6 +9128,11 @@ mod tests {
 				panic!("{version}: the datagram was not delivered");
 			};
 			assert_eq!(datagram.timestamp, Timestamp::new(1, Timescale::MILLI).unwrap());
+			// Lite-05/06 name a sequence the datagram keeps for the next hop; lite-07 has none.
+			let Poll::Ready(Ok(Some((_, wire)))) = witness.poll_recv_wire(&kio::Waiter::noop()) else {
+				panic!("{version}: the datagram was not buffered");
+			};
+			assert_eq!(wire, (!version.has_datagram_tracks()).then_some(1), "{version}");
 
 			let max_payload = 1200 - payload(2, 0).len();
 			let oversized = payload(2, max_payload + 1);
