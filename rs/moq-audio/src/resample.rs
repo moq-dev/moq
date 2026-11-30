@@ -445,12 +445,9 @@ pub(crate) struct Remix {
 
 impl Remix {
 	pub(crate) fn new(input: Layout, output: Layout) -> Result<Self, Error> {
-		input.validate()?;
-		output.validate()?;
-
 		let (inputs, outputs) = (input.channels() as usize, output.channels() as usize);
 		// Dropping speaker positions is always safe; inventing them is not.
-		let unchanged = input == output || output == Layout::Discrete(inputs as u32);
+		let unchanged = input == output || matches!(output, Layout::Discrete(count) if count.get() as usize == inputs);
 		let weights = match (input.speakers(), output.speakers()) {
 			_ if unchanged => (0..outputs)
 				.flat_map(|o| (0..inputs).map(move |i| if i == o { 1.0 } else { 0.0 }))
@@ -975,9 +972,8 @@ mod tests {
 	#[test]
 	fn remix_refuses_positions_it_would_invent() {
 		for (input, output) in [
-			(Layout::Discrete(6), Layout::Stereo),
-			(Layout::Mono, Layout::Discrete(2)),
-			(Layout::Discrete(0), Layout::Discrete(0)),
+			(Layout::Discrete(6.try_into().unwrap()), Layout::Stereo),
+			(Layout::Mono, Layout::Discrete(2.try_into().unwrap())),
 		] {
 			assert!(
 				matches!(Remix::new(input, output), Err(Error::Unsupported(_))),
@@ -986,14 +982,24 @@ mod tests {
 		}
 
 		assert_eq!(
-			remix(&[1.0, 2.0, 3.0], Layout::Discrete(3), Layout::Discrete(3)).unwrap(),
+			remix(
+				&[1.0, 2.0, 3.0],
+				Layout::Discrete(3.try_into().unwrap()),
+				Layout::Discrete(3.try_into().unwrap())
+			)
+			.unwrap(),
 			[1.0, 2.0, 3.0]
 		);
 		assert_eq!(
-			remix(&[1.0, 2.0, 3.0], Layout::TwoPointOne, Layout::Discrete(3)).unwrap(),
+			remix(
+				&[1.0, 2.0, 3.0],
+				Layout::TwoPointOne,
+				Layout::Discrete(3.try_into().unwrap())
+			)
+			.unwrap(),
 			[1.0, 2.0, 3.0]
 		);
-		assert!(Remix::new(Layout::Discrete(3), Layout::TwoPointOne).is_err());
+		assert!(Remix::new(Layout::Discrete(3.try_into().unwrap()), Layout::TwoPointOne).is_err());
 	}
 
 	/// Every pair of named layouts converts, and the mix is sized to the output.

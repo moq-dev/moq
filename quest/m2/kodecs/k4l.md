@@ -20,4 +20,4 @@ crate name. Wire: none.
 
 ## Required
 
-- [kodecs repository](/quest/m4/kodecs/repo.md) - somewhere to publish k4l from
+- [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish k4l from

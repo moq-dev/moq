@@ -404,8 +404,14 @@ mod tests {
 		let source = moq_net::broadcast::Info::default().produce();
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -451,8 +457,14 @@ mod tests {
 					.map(|side| Rung::new(*side, moq_net::bandwidth::Rate::from_bps(u64::from(*side) * 500))),
 			)
 			.unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};
@@ -492,8 +504,14 @@ mod tests {
 			.unwrap();
 		let config = Config {
 			ladder: Ladder::new([Rung::new(120, moq_net::bandwidth::Rate::from_bps(100_000))]).unwrap(),
-			encoder: moq_video::encode::Kind::Software,
-			decoder: moq_video::decode::Kind::Software,
+			encoder: crate::Encoder {
+				backend: moq_video::encode::Backend::Software,
+				..Default::default()
+			},
+			decoder: crate::Decoder {
+				backend: moq_video::decode::Backend::Software,
+				..Default::default()
+			},
 			source: None,
 			..Default::default()
 		};

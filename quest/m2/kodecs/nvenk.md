@@ -13,7 +13,7 @@ Agent decisions (2026-11-29, /quest-plan):
 - Move with history (`git filter-repo --path rs/moq-nvenc`) and restart at
   `0.1.0`.
 - nvenk's own NVENC tests run on kodecs's NVIDIA host
-  ([kodecs repository](/quest/m4/kodecs/repo.md)); moq-video's NVENC and
+  ([kodecs repository](/quest/m2/kodecs/repo.md)); moq-video's NVENC and
   NVDEC backend tests stay here under [GPU CI](/quest/m3/gpu-ci.md). Update
   that quest's Plan for whichever tests left.
 - The [vendor sync's nvenc child](/quest/m3/vendor-sync/nvenc.md) moves to
@@ -29,4 +29,4 @@ new crate name. Wire: none.
 
 ## Required
 
-- [kodecs repository](/quest/m4/kodecs/repo.md) - somewhere to publish nvenk from
+- [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish nvenk from

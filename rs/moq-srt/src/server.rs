@@ -1103,7 +1103,7 @@ mod tests {
 	/// (or dropped as too late) instead of on the media clock.
 	#[tokio::test]
 	async fn a_publisher_marker_keeps_an_srt_receiver_playing() {
-		use moq_mux::catalog::hang::Container as MuxContainer;
+		use moq_mux::catalog::hang::Wire as MuxContainer;
 		use moq_mux::container::{Producer, ts};
 		use moq_net::Timestamp;
 
@@ -1231,7 +1231,7 @@ mod tests {
 	struct Identity {
 		_route: moq_net::origin::Route,
 		catalog: moq_mux::catalog::Producer<moq_mux::container::ts::Ext>,
-		audio: moq_mux::container::Producer<moq_mux::catalog::hang::Container>,
+		audio: moq_mux::container::Producer<moq_mux::catalog::hang::Wire>,
 	}
 
 	impl Identity {
@@ -1258,7 +1258,7 @@ mod tests {
 				.insert(track.to_string(), config);
 			let audio = moq_mux::container::Producer::new(
 				audio,
-				moq_mux::catalog::hang::Container::legacy(moq_mux::container::Kind::Audio),
+				moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Audio),
 			);
 			Self {
 				_route: route,

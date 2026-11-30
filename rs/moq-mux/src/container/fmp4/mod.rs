@@ -465,7 +465,7 @@ impl Kind {
 /// neither audio nor video.
 ///
 /// The parsed track is heap-allocated so that embedding `Wire`
-/// in other enums (e.g. [`catalog::hang::Container`](crate::catalog::hang::Container))
+/// in other enums (e.g. [`catalog::hang::Wire`](crate::catalog::hang::Wire))
 /// doesn't bloat unrelated variants.
 pub struct Wire {
 	trak: Box<mp4_atom::Trak>,
