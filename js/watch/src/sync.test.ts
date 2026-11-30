@@ -1052,7 +1052,7 @@ describe("group", () => {
 		for (const { sync } of [v, audio, { sync: group }]) sync.close();
 	});
 
-	it("lets a member without video follow the playhead but never place it", async () => {
+	it("lets a member without video follow the playhead the video members place, but not place it", async () => {
 		const group = new Sync({ cap: Duration.millis(500) });
 		const a = member(group, 1000);
 		const early = member(group, 1000);
@@ -1072,6 +1072,25 @@ describe("group", () => {
 		expect(late.sync.out.outOfSync.peek()).toBe(true);
 
 		for (const { sync } of [a, early, late, { sync: group }]) sync.close();
+	});
+
+	it("lets members without video place the playhead when none shows video", async () => {
+		const group = new Sync();
+		const a = member(group, 1000);
+		const b = member(group, 1000);
+		a.sync.video.set(false);
+		b.sync.video.set(false);
+		await flush();
+
+		a.video.received(Duration.millis(1000), at(5000));
+		b.video.received(Duration.millis(1000), at(5100));
+		await flush();
+		expect(a.sync.out.delay.peek()).toEqual(Duration.millis(120));
+		expect(b.sync.out.delay.peek()).toEqual(Duration.millis(20));
+		expect(a.sync.out.outOfSync.peek()).toBe(false);
+		expect(b.sync.out.outOfSync.peek()).toBe(false);
+
+		for (const { sync } of [a, b, { sync: group }]) sync.close();
 	});
 
 	it("ignores the viewer's wall clock and any offset every member's clock shares", async () => {

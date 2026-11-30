@@ -134,11 +134,11 @@ media without a `sync.clock`, and one whose clock is far off. A member that
 receives nothing yet, as before its catalog arrives, or is hidden by `visible`,
 neither holds the group back nor leaves it, unless its own target is already
 past the cap. Once frames arrive, it joins at the shared playhead if it has a
-`sync.clock` and fits within the cap, and plays alone otherwise. Only members
+`sync.clock` and fits within the cap, and plays alone otherwise. Members
 showing video, with a decoder that hasn't failed, place the playhead; one
-playing only audio follows it when it can and plays alone otherwise, and one
-with a `sync.clock` showing only captions follows it once another member has
-placed it. A member that dropped out comes back only once it fits with a tenth
+playing only audio follows it when it can and plays alone otherwise, and members
+playing audio place it only when none shows video. One with a `sync.clock`
+showing only captions follows it once another member has placed it. A member that dropped out comes back only once it fits with a tenth
 of its slack under the cap to spare, so one hovering at the cap doesn't flicker
 in and out. The group compares the members' `sync.clock`s with each other only,
 never with the viewer's clock, so a viewer whose clock is off or steps changes
