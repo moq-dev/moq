@@ -38,6 +38,9 @@ globalThis.HTMLElement = class {
 	getBoundingClientRect() {
 		return { width: 0, height: 0 };
 	}
+	get ownerDocument() {
+		return document;
+	}
 	// The document, unless a test puts the element in a shadow root.
 	root: unknown;
 	getRootNode() {
@@ -52,17 +55,17 @@ globalThis.MutationObserver = class {
 	observe() {}
 	disconnect() {}
 } as unknown as typeof MutationObserver;
-// Every node the elements add to the document's head, which a test may empty as a page can.
-type Node = { textContent?: string; isConnected?: boolean };
-const head: Node[] = [];
+// A constructed stylesheet holds its rules as text; a document or shadow root lists those it adopts.
+class Sheet {
+	text = "";
+	replaceSync(text: string) {
+		this.text = text;
+	}
+}
 globalThis.document = {
-	createElement: () => ({ style: {}, isConnected: false }),
-	head: {
-		append: (node: Node) => {
-			node.isConnected = true;
-			head.push(node);
-		},
-	},
+	createElement: () => ({ style: {} }),
+	adoptedStyleSheets: [],
+	defaultView: { CSSStyleSheet: Sheet },
 } as unknown as Document;
 globalThis.customElements = {
 	define: (name: string, ctor: CustomElementConstructor) => {
@@ -125,6 +128,8 @@ test("<moq-sync> lays out as its children by default, which the page's own CSS o
 		sync: { close(): void };
 	};
 	const rule = ":where(moq-sync) { display: contents; }";
+	const owner = document as unknown as { adoptedStyleSheets: Sheet[] };
+	const adopted = (root: { adoptedStyleSheets: Sheet[] }) => root.adoptedStyleSheets.map((sheet) => sheet.text);
 	const grid = new MoqSync();
 	grid.style.display = "grid";
 	grid.connectedCallback();
@@ -132,31 +137,24 @@ test("<moq-sync> lays out as its children by default, which the page's own CSS o
 	const plain = new MoqSync();
 	plain.connectedCallback();
 	expect(plain.style.display).toBeUndefined();
-	// One default rule per document, with no specificity for any page rule to beat.
-	expect(head.map((node) => node.textContent)).toEqual([rule]);
+	// One default sheet per document, with no specificity for any page rule to beat.
+	expect(adopted(owner)).toEqual([rule]);
 
-	// The page drops it, as by replacing its head: the next <moq-sync> puts it back.
-	for (const node of head.splice(0)) node.isConnected = false;
+	// The page drops it, as by replacing its adopted sheets: the next <moq-sync> puts it back.
+	owner.adoptedStyleSheets = [];
 	const again = new MoqSync();
 	again.connectedCallback();
-	expect(head.map((node) => node.textContent)).toEqual([rule]);
+	expect(adopted(owner)).toEqual([rule]);
 
-	// A document's stylesheet can't reach into a shadow root, so a <moq-sync> there gets its own.
-	const shadow: Node[] = [];
-	const root = {
-		host: {},
-		append: (node: Node) => {
-			node.isConnected = true;
-			shadow.push(node);
-		},
-	};
+	// A document's styles can't reach into a shadow root, so a <moq-sync> there adopts the sheet too.
+	const root = { host: {}, adoptedStyleSheets: [] as Sheet[] };
 	const inside = [new MoqSync(), new MoqSync()];
 	for (const group of inside) {
 		group.root = root;
 		group.connectedCallback();
 	}
-	expect(shadow.map((node) => node.textContent)).toEqual([rule]);
-	expect(head).toHaveLength(1);
+	expect(adopted(root)).toEqual([rule]);
+	expect(root.adoptedStyleSheets[0]).toBe(owner.adoptedStyleSheets[0]);
 
 	for (const group of [grid, plain, again, ...inside]) group.sync.close();
 });

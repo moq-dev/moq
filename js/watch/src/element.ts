@@ -821,9 +821,10 @@ function enclosingSync(element: Element): MoqSync | undefined {
 	}
 }
 
-// `<moq-sync>`'s default style in each document or shadow root holding one: a document's
-// stylesheet doesn't reach into a shadow root.
-const syncStyles = new WeakMap<Node, HTMLStyleElement>();
+// `<moq-sync>`'s default style: one sheet per document, adopted by each document or shadow root
+// holding one, since a document's styles don't reach into a shadow root. A constructed sheet needs
+// no inline-style permission, so a strict CSP keeps it.
+const syncStyles = new WeakMap<Document, CSSStyleSheet>();
 
 /**
  * The `<moq-sync>` element: plays every `<moq-watch>` inside it in step, showing the same capture
@@ -847,16 +848,18 @@ export class MoqSync extends HTMLElement {
 
 	/** Called by the browser when the element joins a document. */
 	connectedCallback() {
-		const root = this.getRootNode();
-		// Put back if the page dropped it, as by replacing its head.
-		if (syncStyles.get(root)?.isConnected) return;
-		const parent = "host" in root ? (root as ShadowRoot) : (root as Document).head;
-		if (!parent) return;
-		// A default with no specificity, so any rule the page sets on `<moq-sync>` wins.
-		const style = document.createElement("style");
-		style.textContent = ":where(moq-sync) { display: contents; }";
-		parent.append(style);
-		syncStyles.set(root, style);
+		const root = this.getRootNode() as Document | ShadowRoot;
+		const view = this.ownerDocument.defaultView as (Window & typeof globalThis) | null;
+		if (!root.adoptedStyleSheets || !view) return;
+		let sheet = syncStyles.get(this.ownerDocument);
+		if (!sheet) {
+			sheet = new view.CSSStyleSheet();
+			// A default with no specificity, so any rule the page sets on `<moq-sync>` wins.
+			sheet.replaceSync(":where(moq-sync) { display: contents; }");
+			syncStyles.set(this.ownerDocument, sheet);
+		}
+		// Put back if the page dropped it, as by replacing the adopted sheets.
+		if (!root.adoptedStyleSheets.includes(sheet)) root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
 	}
 
 	/** Called by the browser when an observed attribute changes. */

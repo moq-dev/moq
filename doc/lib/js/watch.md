@@ -340,3 +340,6 @@ on every upgrade: the worklet changes with the package. `@moq/room` plays throug
 A browser without `AudioDecoder` decodes through the libav polyfill, which
 loads its worker and WebAssembly from the same directory (they are among
 `assets/*`), so also allow `'wasm-unsafe-eval'` in `script-src`.
+
+`<moq-sync>` sets its default `display: contents` through a constructed
+stylesheet, which needs no `'unsafe-inline'` in `style-src`.
