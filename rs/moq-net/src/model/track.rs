@@ -22570,7 +22570,11 @@ mod test {
 			group.finish().unwrap();
 			assert_eq!(drain_groups(&mut reader), Vec::<u64>::new(), "waits on its upstream");
 			producer.finish_at(Position::group(1)).unwrap();
-			assert_eq!(drain_groups(&mut reader), Vec::<u64>::new(), "the end alone waits on it");
+			assert_eq!(
+				drain_groups(&mut reader),
+				Vec::<u64>::new(),
+				"the end alone waits on it"
+			);
 
 			let Inner::Plain(cursor) = &mut reader.inner else {
 				unreachable!("a plain track");
@@ -42444,8 +42448,14 @@ mod test {
 		producer.skip_groups(0..10);
 		producer.finish_at(Position::group(13)).unwrap();
 		let (woken, waiter) = Flag::waiter();
-		assert!(poll(&mut reader, &waiter), "the end leaves the join waiting on its answer");
-		assert!(!producer.modify().unwrap().is_complete(), "the end alone completes nothing");
+		assert!(
+			poll(&mut reader, &waiter),
+			"the end leaves the join waiting on its answer"
+		);
+		assert!(
+			!producer.modify().unwrap().is_complete(),
+			"the end alone completes nothing"
+		);
 		producer.answer_join(lag, None, Some(10), Duration::MAX);
 		producer.start_resolved(10).unwrap();
 		assert!(woken.take(), "the answer wakes the read");
@@ -42505,7 +42515,11 @@ mod test {
 			state.shed_arrivals(u64::MAX);
 			assert_eq!(!state.arrivals.covers(1..2), proven, "proven={proven}: pool debt");
 			state.forget_drops(6..7);
-			assert_eq!(!state.arrivals.covers(5..6), proven, "proven={proven}: a reclaimed drop");
+			assert_eq!(
+				!state.arrivals.covers(5..6),
+				proven,
+				"proven={proven}: a reclaimed drop"
+			);
 			assert!(state.arrivals.covers(6..7), "proven={proven}: the drop stays accounted");
 		}
 
@@ -42515,15 +42529,26 @@ mod test {
 		producer.start_at(0).unwrap();
 		let runs = ledger::MAX_RUNS as u64 + 1;
 		for key in 0..runs {
-			producer.create_empty(group::Info { start: key * 2 }).unwrap().finish().unwrap();
+			producer
+				.create_empty(group::Info { start: key * 2 })
+				.unwrap()
+				.finish()
+				.unwrap();
 		}
 		let state = producer.modify().unwrap();
 		assert_eq!(state.unproven(), 1, "the lowest run was forgotten");
 		assert!(!state.arrivals.covers(0..1), "forgotten, never claimed");
 		let landable = |groups: ops::Range<u64>| state.find_landable(groups, true, Duration::MAX, |open, _| Some(open));
-		assert_eq!(landable(0..1), None, "below what it forgot, asked rather than waited on");
+		assert_eq!(
+			landable(0..1),
+			None,
+			"below what it forgot, asked rather than waited on"
+		);
 		assert_eq!(landable(1..2), Some(1..2), "still owed");
-		assert_eq!(state.arrivals.folds_at(0, Duration::MAX), Some(crate::time::Instant::ZERO));
+		assert_eq!(
+			state.arrivals.folds_at(0, Duration::MAX),
+			Some(crate::time::Instant::ZERO)
+		);
 	}
 
 	/// A copy whose wire does not name every start waits for a late group by one timer,
@@ -42548,11 +42573,22 @@ mod test {
 			framed(&producer, 1, 1).finish().unwrap();
 			assert_eq!(read_now(&mut reader, false), Some(Some(1)));
 			elapse(&producer, grace - Duration::from_millis(1));
-			assert_eq!(read_now(&mut reader, false), None, "{max_age:?} {max_delay:?}: within the grace");
+			assert_eq!(
+				read_now(&mut reader, false),
+				None,
+				"{max_age:?} {max_delay:?}: within the grace"
+			);
 			assert!(!producer.modify().unwrap().is_complete());
 			elapse(&producer, Duration::from_millis(1));
-			assert!(producer.modify().unwrap().is_complete(), "{max_age:?} {max_delay:?}: the tail");
-			assert_eq!(read_now(&mut reader, false), Some(None), "{max_age:?} {max_delay:?}: the read");
+			assert!(
+				producer.modify().unwrap().is_complete(),
+				"{max_age:?} {max_delay:?}: the tail"
+			);
+			assert_eq!(
+				read_now(&mut reader, false),
+				Some(None),
+				"{max_age:?} {max_delay:?}: the read"
+			);
 		}
 	}
 
@@ -42676,7 +42712,10 @@ mod test {
 				if answered {
 					producer.set_live(Some(Position::group(2)), None, Some(0)).unwrap();
 					elapse(&producer, ledger::GRACE - Duration::from_millis(1));
-					assert!(!producer.modify().unwrap().is_complete(), "{case:?}: a grace from the answer");
+					assert!(
+						!producer.modify().unwrap().is_complete(),
+						"{case:?}: a grace from the answer"
+					);
 				}
 				producer.abort(Error::Cancel).unwrap();
 				let noop = kio::Waiter::noop();
@@ -42712,7 +42751,10 @@ mod test {
 			drop(open);
 			assert!(!producer.modify().unwrap().is_settled(), "proven={proven}: still owed");
 			producer.finish_shared().unwrap();
-			assert!(producer.modify().unwrap().is_complete(), "proven={proven}: the tail settled");
+			assert!(
+				producer.modify().unwrap().is_complete(),
+				"proven={proven}: the tail settled"
+			);
 		}
 	}
 

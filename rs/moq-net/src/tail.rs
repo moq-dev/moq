@@ -442,7 +442,11 @@ mod tests {
 
 		let mut tail = Tail::default();
 		tail.follow(&track, Duration::MAX);
-		assert_eq!(tail.ledger.grace(), crate::ledger::GRACE, "an unbounded budget still ages a gap out");
+		assert_eq!(
+			tail.ledger.grace(),
+			crate::ledger::GRACE,
+			"an unbounded budget still ages a gap out"
+		);
 		let now = runtime.now();
 		for drop in 0..DROPS {
 			tail.account(2 * drop..2 * drop + 1, now);
