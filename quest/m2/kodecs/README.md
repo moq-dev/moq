@@ -53,8 +53,8 @@ Agent decisions:
   k265 go first, since they replace three duplicate parsers, and kaapi waits
   on them because its vendored cros-codecs parser is one of the three.
 - Each moved crate keeps its git history (`git filter-repo` on its path) and
-  restarts at `0.1.0` under its new name, except kopus, which continues the
-  version line it first published from this repository. Like `kio`, every
+  restarts at `0.1.0` under its new name, except kopus, which keeps its
+  never-published `0.1.0`, so kodecs first-publishes it there. Like `kio`, every
   kodecs crate keeps its own version line, off MoQ's shared minor
   (maintainer, 2026-11-29).
 - Each move also drops its crate from this repository's release

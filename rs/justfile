@@ -81,8 +81,11 @@ lint *args:
     # Every artifact linking kopus ships LICENSE-OPUS, a copy of the resolved kopus's notice:
     # pyproject.toml's license-files only takes a path in this tree.
     (
-        dir=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "kopus") | .manifest_path | rtrimstr("/Cargo.toml")')
-        run cmp LICENSE-OPUS "$dir/LICENSE"
+        metadata=$(run cargo metadata --locked --format-version 1)
+        # Windows reports manifest paths with backslashes.
+        mapfile -t dirs < <(jq -r '.packages[] | select(.name == "kopus") | .manifest_path | gsub("\\\\"; "/") | rtrimstr("/Cargo.toml")' <<<"$metadata")
+        [ "${#dirs[@]}" -eq 1 ] || { echo "error: LICENSE-OPUS needs exactly one resolved kopus, found ${#dirs[@]}" >&2; exit 1; }
+        run cmp LICENSE-OPUS "${dirs[0]}/LICENSE"
     ) & pids+=($!)
     fail=0
     for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
