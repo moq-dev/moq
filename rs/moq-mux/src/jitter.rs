@@ -1114,8 +1114,15 @@ impl<K: Ord + Clone, T> Engine<K, T> {
 			&& (track.generation == clock.generation || !self.lands(key, deadline, arrival.arrived));
 		let held = deadline.is_some_and(|deadline| deadline > self.bound(key, arrival.arrived));
 		let unmarked = self.released.is_some() && !self.delay.is_zero() && track.generation == clock.generation;
-		let elapsed = arrival.decode.as_nanos() - track.decode.as_nanos();
-		let ahead = elapsed - since(track.arrived, arrival.arrived);
+		// A track a late frame's acquisition holds steps from the last frame held of it.
+		let (decode, arrived) = (self.acquire.as_ref())
+			.filter(|_| self.provisional())
+			.and_then(|acquire| acquire.frames.iter().rev().find(|(held, _)| held == key))
+			.map_or((track.decode, track.arrived), |(_, frame)| {
+				(frame.decode, frame.arrived)
+			});
+		let elapsed = arrival.decode.as_nanos() - decode.as_nanos();
+		let ahead = elapsed - since(arrived, arrival.arrived);
 		let drift = (elapsed.abs() as f64 * MAX_DRIFT) as i128;
 		let forward = held && ahead > self.delay.as_nanos() as i128 + drift;
 		let back = elapsed < 0 && deadline.is_none_or(|deadline| deadline < arrival.arrived);
@@ -3865,6 +3872,29 @@ mod tests {
 		assert!(run.out.is_sorted(), "a generation went out after the next");
 		assert_eq!(run.dropped, 0);
 		assert_eq!(run.out.last(), Some(&2));
+	}
+
+	/// A source that resumes past the delay and sends one frame 150 ms behind its slot, so it
+	/// decodes before the last frame held of its track though after its last on the clock:
+	/// the step is judged from the frame held, and no frame goes out behind one decoding later.
+	#[tokio::test(start_paused = true)]
+	async fn a_step_back_among_held_frames_opens_a_generation() {
+		let run = stepped(
+			0.0,
+			60.0,
+			|_, sent| if sent >= 20.0 { 2.5 } else { 0.0 },
+			|track, sent| {
+				if track == 1 && (20.65..20.75).contains(&sent) {
+					-0.15
+				} else {
+					0.0
+				}
+			},
+		)
+		.await;
+		assert!(run.err.is_none(), "{:?}", run.err);
+		assert_eq!(run.backward, 0, "frames went out of decode order");
+		assert!(run.out.is_sorted(), "a generation went out after the next");
 	}
 
 	/// A lag on the steady track that clears just before its own frames have lagged half the
