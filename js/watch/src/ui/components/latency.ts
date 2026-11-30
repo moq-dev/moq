@@ -20,11 +20,13 @@ const PRESETS: Preset[] = [
 export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 	const container = DOM.create("div", { className: "tab-body latency" });
 
-	// Preset chips.
+	// Preset chips. Inside a `<moq-sync>`, the group's delay applies, so, as the timeline below, they
+	// set nothing and none shows active.
 	const chips = DOM.create("div", { className: "latency-presets" });
 	const buttons = PRESETS.map((preset) => {
 		const chip = DOM.create("button", { className: "chip", type: "button" }, preset.label);
 		parent.event(chip, "click", () => {
+			if (watch.sync.in.sync.peek() !== undefined) return;
 			watch.delay = preset.value === "auto" ? "auto" : Duration.millis(preset.value);
 		});
 		chips.appendChild(chip);
@@ -33,12 +35,14 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
+		const grouped = effect.get(watch.sync.in.sync) !== undefined;
 		for (const { preset, chip } of buttons) {
 			const active =
 				preset.value === "auto"
 					? mode === "auto"
 					: mode instanceof Duration && mode.asMillis() === preset.value;
-			chip.classList.toggle("chip--active", active);
+			chip.classList.toggle("chip--active", active && !grouped);
+			chip.disabled = grouped;
 		}
 	});
 
@@ -54,8 +58,10 @@ export function latencyTab(parent: Effect, watch: MoqWatch): HTMLElement {
 
 	parent.run((effect) => {
 		const mode = effect.get(watch.controls.delay);
+		const grouped = effect.get(watch.sync.in.sync) !== undefined;
 		const delay = effect.get(watch.sync.out.delay);
-		delayVal.textContent = `${formatMillis(delay.asMillis())}${mode === "auto" ? " (auto)" : ""}`;
+		const suffix = grouped ? " (group)" : mode === "auto" ? " (auto)" : "";
+		delayVal.textContent = `${formatMillis(delay.asMillis())}${suffix}`;
 	});
 
 	const hint = DOM.create(
