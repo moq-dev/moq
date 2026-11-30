@@ -12,14 +12,16 @@ run's refusal.
 
 - `js/net/src/resume.ts` `#undelivered` has no fetch exemption at all. Rust's
   `Recover::undelivered` (`rs/moq-net/src/model/resume.rs`) treats `Old`,
-  `Evicted`, and `TooFarBehind` from a copy as no verdict on a fetch, since
-  they judge a subscription's delivery, and asks the route again for the rest.
+  `Evicted`, `TooFarBehind`, and `DeliveryTimeout` from a copy as no verdict
+  on a fetch, since they judge a subscription's delivery, and asks the route
+  again for the rest, once per group.
   Mirror it, with the Rust test `a_fetched_group_outlives_its_delivery_giving_up`
   as the model.
 - Check whether `js/net/src/ietf/subscriber.ts` `#runFills` can fold a
   one-group fetch into a multi-group range `FETCH`, which a Rust publisher
   refuses with `NOT_SUPPORTED`. If it can, send a group a reader asked for
-  alone in its own `FETCH`, and keep a wider run's refusal from answering it,
-  as Rust's `ServeFill` and `FetchRun::refused` do.
+  alone (fetched, or a lone missed group) in its own `FETCH`, and keep a
+  wider run's refusal from answering it, as Rust's `ServeFill` and
+  `FillGroups::reject_run` do.
 
 Public API: none. Wire: none.
