@@ -53,18 +53,24 @@ Settled constraints either way:
 - `IntersectionObserver`, `visibilitychange`, and the element's size stay on
   main and reach the worker as inputs. A canvas can be transferred only once,
   so a replaced canvas element is a new transfer.
-- `renderer.out.frame` goes away. Its one reader, `Player`'s paused-poster
-  gate (keep video enabled until a frame is painted, then stop), moves with
-  the renderer or reads a painted flag across the bridge. Timestamps and stats
-  cross the bridge like any other signal.
+- `RendererOutput` already exposes a timestamp in place of the frame.
+  `Player`'s paused-poster gate still reads the renderer's internal
+  `painted` frame. Move the gate with the renderer or send a painted flag
+  across the bridge. Timestamps and stats cross the bridge like any other
+  signal.
 - The cross-thread signal bridge is a generic addition to `@moq/signals`, not
   private to watch. Prove its shape here.
 
 The harness drives a real browser, injects main-thread busy loops of varying
-length, and counts stalled or dropped video frames and audio underruns. The
-sweep runs N players over one relay and records CPU, memory, and delivery
-against N, per the fan-out rule. Extend `bench/browser` (`just bench-browser`, see `bench/README.md`) and its
-artifact conventions instead of starting another harness.
+length during playback, and counts stalled or dropped video frames, audio
+underruns, and A/V skew. Use audible output as the audio reference. The
+worklet reports the render position, whereas `AudioContext.getOutputTimestamp()`,
+which the current buffer reads on main, estimates the output-device position.
+Prove the worker can keep sync while the main thread cannot refresh that
+estimate. The sweep runs N players over one relay and records CPU, memory,
+and delivery against N, per the fan-out rule. Extend `bench/browser`
+(`just bench-browser`, see `bench/README.md`) and its artifact conventions
+instead of starting another harness.
 
 The rewritten implementation quest names the chosen model, the public handle
 shape of `Player` and `<moq-watch>`, what happens to the composable classes,
@@ -78,3 +84,4 @@ follow-up wires the capture worklet to the encoder worker with a
 ## Related
 
 - [Watch worker](/quest/m4/watch-worker.md) - the implementation this rewrites
+- [Watch sync across broadcasts](/quest/m3/watch-sync-broadcasts.md) - preserve the shared Sync group when its players move off main

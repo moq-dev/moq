@@ -1,0 +1,38 @@
+# [M] moq-vaapi moves to kodecs as kaapi
+
+## Goal
+
+`rs/moq-vaapi` lives in moq-dev/kodecs as `kaapi`, with its history,
+published on crates.io with a trusted publisher. moq-video and moq-transcode
+depend on `kaapi` by version, `moq-vaapi` gets a final pointer release, and
+the old moq-dev/vaapi repository is archived with a README pointing at kaapi.
+
+## Plan
+
+Agent decisions (2026-11-29, /quest-plan):
+
+- Move after k264 and k265 land, so kaapi arrives using them instead of
+  carrying its cros-codecs parsers.
+- Move with history (`git filter-repo --path rs/moq-vaapi`), keep
+  `bindgen.sh` and the checked-in bindings, and restart at `0.1.0`.
+- The crate-level VA-API hardware tests move with it and run on kodecs's GPU
+  hosts ([kodecs repository](/quest/m2/kodecs/repo.md)). So does the
+  2026-11-08 follow-up in [VA-API renderer tests](/quest/m4/vaapi-render-tests.md)
+  that marks `rs/moq-vaapi`'s early-returning tests `#[ignore]`: carry it into
+  kodecs's quest tree and remove it from `vaapi-render-tests.md`, leaving that quest to moq-video's
+  renderer and backend tests and moq-transcode's.
+- [shrink-bindgen](/quest/m4/shrink-bindgen.md) and the
+  [vendor sync's vaapi child](/quest/m3/vendor-sync/vaapi.md) move to
+  kodecs's quest tree; delete them here, carrying their Plans over.
+- [h265-min-width](/quest/m3/h265-min-width.md), if still open, stays here
+  when the fix is in moq-video, or moves when it is in kaapi.
+- moq-dev/vaapi still receives automated quest bumps; archive it so they stop.
+
+Public API: `moq-vaapi` is replaced by `kaapi`, with the same API under the
+new crate name. Wire: none.
+
+## Required
+
+- [kodecs repository](/quest/m2/kodecs/repo.md) - somewhere to publish kaapi from
+- [k264](/quest/m2/kodecs/k264.md) - replaces kaapi's H.264 parser
+- [k265](/quest/m2/kodecs/k265.md) - replaces kaapi's H.265 parser

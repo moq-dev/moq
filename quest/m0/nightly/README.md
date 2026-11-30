@@ -315,10 +315,8 @@ Darwin `swift-format` at it or at nixpkgs-unstable's head
 from [moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794)
 ([moq-dev/moq#9858](https://github.com/moq-dev/moq/pull/9858)); and the three easy surviving
 `resume.rs` mutants ([moq-dev/moq#9861](https://github.com/moq-dev/moq/pull/9861)). The remaining
-16 `resume.rs` back-cut mutants were initially split to `quest/m3/resume-cut-mutants.md`, which was
-deleted on 2026-11-28 when the maintainer decided to retire `cargo-mutants` completely
-([retire-mutants](/quest/m0/nightly/retire-mutants.md)), so `mutants` shard failures no longer gate
-this epic while that retirement lands. Owned by open
+16 `resume.rs` back-cut mutants went away with `cargo-mutants`, which the maintainer retired from
+Nightly on 2026-11-28. Owned by open
 PRs or quests: Windows' CRLF crate names
 ([moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545), a draft since 11-24),
 quic-interop's moq-quic client against quic-go `handshakeloss`, a runner miscount
@@ -339,3 +337,62 @@ went to the [cost audit](/quest/m3/audit-cost.md).
 Today's run [46162157084](https://github.com/moq-dev/moq/actions/runs/46162157084) goes to the
 next triage; it already shows `moq-quic/wire` `wire_decode/padded/packets_64` +11.4% and a
 browser benchmark smoke `#writeFrame` error.
+
+Triaged 2026-11-29 (maintainer, /quest-plan), from Nightly
+[46162157084](https://github.com/moq-dev/moq/actions/runs/46162157084) (`f101d7908e`) and
+[46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323) (`3be969a376`, read while it
+was still running), scheduled TS [46165717865](https://github.com/moq-dev/moq/actions/runs/46165717865),
+Interop [46166329015](https://github.com/moq-dev/moq/actions/runs/46166329015), Smoke
+[46285975818](https://github.com/moq-dev/moq/actions/runs/46285975818), and Cache's pushes on
+11-28 and 11-29.
+
+Fixed in [moq-dev/moq#9951](https://github.com/moq-dev/moq/pull/9951):
+- the session fuzzers' bystander check, which assumed publish order where `recv_group` hands out a backlog newest first, exposed by [moq-dev/moq#9770](https://github.com/moq-dev/moq/pull/9770)
+- the JS `drift` bench's decreasing timestamps ([moq-dev/moq#9794](https://github.com/moq-dev/moq/pull/9794))
+- `publisher-update`'s 8192-range edit, one byte over a message since [moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719)
+- the session bench's lite-06 fetch cells and the resume model's timestamps, both from [moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848)
+- miri's timeout on [moq-dev/moq#9800](https://github.com/moq-dev/moq/pull/9800)'s exhaustive path tests
+- RUSTSEC-2026-0620 (curve25519-dalek 5.1.0)
+
+New children:
+- [the flapping-peer drill's lost group](/quest/m0/nightly/drill-flapping-not-found.md)
+- [the amplification-limited handshake probe](/quest/m0/nightly/quic-amplification-probe.md), quinn `handshakeloss`
+- [the `wire_ack` creep](/quest/m0/nightly/wire-ack-creep.md)
+
+Owned elsewhere:
+- Smoke's upstream Docker interop. Since #9848, a relay re-keys lite-05/06 groups by frame 0's timestamp and sends that key back out as the group number, which fails the required moq-dev pairs. The maintainer has another session fixing it; the lasting fix is planned in `drop-lite06-rekey-and-timestamps` ([moq-dev/moq#9949](https://github.com/moq-dev/moq/pull/9949)).
+- Smoke's Kotlin cells, by `kt-maven-b2`.
+- Windows' CRLF crate names, by [moq-dev/moq#9545](https://github.com/moq-dev/moq/pull/9545).
+- mutants, by [moq-dev/moq#9913](https://github.com/moq-dev/moq/pull/9913).
+
+Fixed on `main` since:
+- quic-go `handshakeloss`/`handshakecorruption`, listed as known by [moq-dev/moq#9445](https://github.com/moq-dev/moq/pull/9445), which has merged
+- the lite-07 fetch cells and the JS `publisher-update` hang ([moq-dev/moq#9855](https://github.com/moq-dev/moq/pull/9855))
+- TS long recovery ([moq-dev/moq#9856](https://github.com/moq-dev/moq/pull/9856))
+- Gate's stale `cargo shear` ignores ([moq-dev/moq#9851](https://github.com/moq-dev/moq/pull/9851))
+- Interop's open-GOP fixture ([moq-dev/moq#9858](https://github.com/moq-dev/moq/pull/9858)) and Chromium lite-06 stream credit ([moq-dev/moq#9864](https://github.com/moq-dev/moq/pull/9864))
+
+Accepted: `moq-audio/capture capture_fanout` +15 to 19%. [moq-dev/moq#9670](https://github.com/moq-dev/moq/pull/9670) added kio's `sim` feature to moq-audio's dev-dependencies, and Cargo applies dev-dependencies to bench builds; release builds never carry it.
+
+Dropped as noise (re-check if one repeats): `wire_decode/padded/packets_64` +11.4%, which reads differently per build in both directions; `cmaf-import-bytes/1tracks-1frames/256` +53%, which flips between two speeds; `schedule/group_priority/queued_4096_changed_16_front` +11.3%; `kio/contended contended_log/threads_16/16` +11.8%; and `moq-quic/sent_packets pto_probe_holes` +12.9%.
+
+Accepted 2026-11-29 (agent recommendation, for review): `moq-archive/producer`'s six cases
++21 to 30% against `f101d7908e`. Counted in user instructions on one pinned core, for one track
+of 100 two-frame groups, `Producer::run` cost 3.12M at `f101d7908e`, 3.37M after
+[moq-dev/moq#9877](https://github.com/moq-dev/moq/pull/9877) (bisected), and 4.12M after
+[moq-dev/moq#9848](https://github.com/moq-dev/moq/pull/9848);
+[moq-dev/moq#9719](https://github.com/moq-dev/moq/pull/9719) changed nothing. Both are fixed
+costs per group per reading cursor:
+- #9877, about 2,500 instructions: a key-order cursor's floor moves with every group it reads, so
+  it re-counts what it admits in the track's `Admits`, the price of no longer pausing ingest for a
+  group every subscriber passes over.
+- #9848, about 7,400 instructions: frame-0 keys leave a hole between consecutive groups, which the
+  cursor judges through the deferred-miss path (`Misses::judge`, `Deferred`, the ledger). Contiguous
+  keys cost 2.70M, below the old 3.37M; a hole of 1 and of 999 cost the same.
+
+The bench's groups are two 64-byte frames, so this overhead is a quarter of its work. A video
+group's many frames dilute it; a one-frame group, such as a catalog track's, pays it in full, about
+10,000 instructions per group per reader. The bench's comment now says so. Nightly's next base carries the cost,
+so it will not flag it again.
+
+Read [46281080323](https://github.com/moq-dev/moq/actions/runs/46281080323)'s remaining jobs first at the next triage.

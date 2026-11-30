@@ -93,7 +93,7 @@ fn nal_types(annexb: &[u8]) -> Vec<u8> {
 
 fn nvenc(size: Size, color: Color) -> crate::encode::Encoder {
 	let mut config = crate::encode::Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
-	config.kind = crate::encode::Kind::Named("nvenc".into());
+	config.backend = crate::encode::Backend::Named("nvenc".into());
 	config.color = Some(color);
 	config.join = std::time::Duration::from_secs(1);
 	// A larger CUDA frame is scaled by NVENC into its own registered input.
@@ -221,7 +221,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 	let mut sd_encoder = nvenc(sd, color);
 	assert_eq!(hd.name(), "nvenc");
 	let decode = crate::decode::Config {
-		kind: crate::decode::Kind::Software,
+		backend: crate::decode::Backend::Software,
 		..crate::decode::Config::new()
 	};
 	let mut decoder = crate::decode::backend::open(&crate::decode::backend::Codec::H264.into(), &decode).unwrap();
@@ -257,7 +257,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 			sd_encoder.cut().expect("NVENC cuts on request");
 		}
 		let packets = hd
-			.encode_all(&VideoFrame::new(Surface::Cuda(converted.clone()), timestamp))
+			.encode_all(&VideoFrame::new(timestamp, Surface::Cuda(converted.clone())))
 			.unwrap();
 		assert_eq!(packets.len(), 1, "one access unit per frame at {i}");
 		assert_eq!(packets[0].timestamp, timestamp, "timestamp preserved at {i}");
@@ -277,7 +277,7 @@ async fn vulkan_cuda_convert_resize_encode() {
 
 		// The full-size buffer: the SD session scales it into its own input.
 		let packets = sd_encoder
-			.encode_all(&VideoFrame::new(Surface::Cuda(converted), timestamp))
+			.encode_all(&VideoFrame::new(timestamp, Surface::Cuda(converted)))
 			.unwrap();
 		assert_eq!(packets.len(), 1);
 		assert_eq!(packets[0].timestamp, timestamp);
@@ -445,11 +445,11 @@ async fn vulkan_cuda_three_view_workload() {
 			drop(frame);
 
 			let packets = encode_hd
-				.measure(|| hd.encode_all(&VideoFrame::new(Surface::Cuda(converted.clone()), timestamp)))
+				.measure(|| hd.encode_all(&VideoFrame::new(timestamp, Surface::Cuda(converted.clone()))))
 				.expect("encode HD");
 			bytes.0 += packets.iter().map(|p| p.payload.len()).sum::<usize>();
 			let packets = encode_sd
-				.measure(|| small.encode_all(&VideoFrame::new(Surface::Cuda(converted), timestamp)))
+				.measure(|| small.encode_all(&VideoFrame::new(timestamp, Surface::Cuda(converted))))
 				.expect("encode SD");
 			bytes.1 += packets.iter().map(|p| p.payload.len()).sum::<usize>();
 
@@ -558,7 +558,7 @@ async fn vulkan_cuda_auto_external_encode() {
 	let mut producer = Producer::new(size).expect("NVIDIA Vulkan device required by opted-in test");
 	let device = producer.contract(Format::Rgba8).device;
 	let decode = crate::decode::Config {
-		kind: crate::decode::Kind::Software,
+		backend: crate::decode::Backend::Software,
 		..crate::decode::Config::new()
 	};
 	let mut renditions = Vec::new();
@@ -589,7 +589,7 @@ async fn vulkan_cuda_auto_external_encode() {
 			);
 			let (image, completion) = slot.publish(Timeline::new(ready, ready + 1).unwrap()).unwrap();
 			let timestamp = moq_net::Timestamp::from_micros(capture * 33_333).unwrap();
-			let frame = VideoFrame::new(Surface::Vulkan(image), timestamp);
+			let frame = VideoFrame::new(timestamp, Surface::Vulkan(image));
 			for (encoder, decoder) in &mut renditions {
 				let output = encoder.size();
 				encoder.cut().unwrap();

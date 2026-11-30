@@ -54,7 +54,7 @@ async fn open(rungs: usize, scale: Scale) -> Vec<(moq_video::Size, moq_video::en
 		let rung = size(rung);
 		let framerate = moq_video::FrameRate::new(30, 1).unwrap();
 		let mut config = moq_video::encode::Config::new(rung.width, rung.height, framerate);
-		config.kind = moq_video::encode::Kind::Software;
+		config.backend = moq_video::encode::Backend::Software;
 		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(1_000_000));
 		// An unlabelled HD picture means BT.709, and its scaled copies keep that.
 		config.color = Some(moq_video::Color::infer(size(SOURCE)));
@@ -76,8 +76,8 @@ fn source_frame() -> Arc<moq_video::Frame> {
 	data.resize(size(SOURCE).pixels() as usize * 3 / 2, 128);
 	let i420 = moq_video::I420::new(size(SOURCE), data).unwrap();
 	Arc::new(moq_video::Frame::new(
-		moq_video::Surface::I420(i420),
 		moq_net::Timestamp::ZERO,
+		moq_video::Surface::I420(i420),
 	))
 }
 
@@ -208,8 +208,8 @@ fn flapping(c: &mut Criterion) {
 	let mut config = Config::default();
 	let rung = |short: u32| Rung::new(short, moq_net::bandwidth::Rate::from_bps(u64::from(short) * 2_000));
 	config.ladder = Ladder::new([480, 360, 240].map(rung)).unwrap();
-	config.encoder = moq_video::encode::Kind::Software;
-	config.decoder = moq_video::decode::Kind::Software;
+	config.encoder.backend = moq_video::encode::Backend::Software;
+	config.decoder.backend = moq_video::decode::Backend::Software;
 	config.source = None;
 	let output = moq_net::broadcast::Info::default().produce();
 	let consumer = output.consume();

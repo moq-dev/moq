@@ -562,9 +562,10 @@ impl StreamsState {
 			if keep.contains(&id) {
 				continue;
 			}
-			let unaccepted = id.initiator() != self.side && id.index() >= self.next_reported_remote[id.dir() as usize];
-			// Only the application can tell whether to keep it, so an untouched one gets no state.
-			if unaccepted && slot.is_none() {
+			// Before its final size: a bidirectional stream's send half stays open after the peer
+			// ended its own, and only once accepted does the quiesce see it. Only the application
+			// can tell whether to keep it, so it gets no state and no STOP_SENDING.
+			if id.initiator() != self.side && id.index() >= self.next_reported_remote[id.dir() as usize] {
 				open = true;
 				continue;
 			}
@@ -573,7 +574,7 @@ impl StreamsState {
 				continue;
 			}
 			open = true;
-			if unaccepted || rs.reader == Reader::Stopped || mem::replace(&mut rs.quiesced, true) {
+			if rs.reader == Reader::Stopped || mem::replace(&mut rs.quiesced, true) {
 				continue;
 			}
 			pending.stop_sending.push(frame::StopSending { id, error_code: code });

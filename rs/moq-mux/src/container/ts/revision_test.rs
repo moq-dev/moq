@@ -698,7 +698,7 @@ async fn the_version_wraps_after_31() {
 }
 
 /// A track's writer, its frames in the legacy container.
-type Writer = crate::container::Producer<crate::catalog::hang::Container>;
+type Writer = crate::container::Producer<crate::catalog::hang::Wire>;
 
 /// Open an AAC track on `broadcast` and list it in `catalog`, with `pid` recorded if given.
 fn aac_track(
@@ -726,7 +726,7 @@ fn aac_track(
 			.insert(name.clone(), super::catalog::Track::new(pid));
 	}
 	drop(guard);
-	let container = crate::catalog::hang::Container::legacy(crate::container::Kind::Audio);
+	let container = crate::catalog::hang::Wire::legacy(crate::container::Kind::Audio);
 	(name, Writer::new(track, container))
 }
 
@@ -1578,10 +1578,7 @@ async fn a_revision_out_before_the_one_it_follows_takes_its_version() {
 		.mpegts
 		.tracks
 		.insert(track.name().to_string(), entry);
-	let mut cue = Writer::new(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	);
+	let mut cue = Writer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let (_, mut added) = aac_track(&mut broadcast, &mut catalog, Some(OTHER_AUDIO_PID));
 	settle(&mut export, &mut frames).await;
 	kio::clock::sleep_until(start.saturating_add(Duration::from_millis(3_000))).await;
@@ -1660,10 +1657,7 @@ async fn a_stream_taking_a_pid_over_leaves_the_buffer_before_it() {
 		.mpegts
 		.tracks
 		.insert(track.name().to_string(), entry);
-	let mut private = Writer::new(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	);
+	let mut private = Writer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	settle(&mut export, &mut frames).await;
 	kio::clock::sleep_until(start.saturating_add(Duration::from_millis(6_000))).await;
 	let mut section = vec![0x80, 0x7f, 0xfd];
@@ -2046,10 +2040,7 @@ async fn a_stream_waiting_for_a_pid_leaves_its_buffer_through_a_rate_change() {
 		.mpegts
 		.tracks
 		.insert(private_name.clone(), entry);
-	let mut private = Writer::new(
-		track,
-		crate::catalog::hang::Container::legacy(crate::container::Kind::Data),
-	);
+	let mut private = Writer::new(track, crate::catalog::hang::Wire::legacy(crate::container::Kind::Data));
 	let mut frames = Vec::new();
 	let start = kio::clock::now();
 	let mut export = export_of(&consumer).await;

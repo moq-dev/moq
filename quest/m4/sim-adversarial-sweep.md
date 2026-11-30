@@ -21,6 +21,11 @@ Decided 2026-11-27 (maintainer, /quest-plan on kio's follow-ups).
 - Scope: 107 files name `kio::clock::sim` (moq-net 77, moq-relay 10,
   moq-tokio 9, moq-net-tests 5, a few others), and `#[kio::test]` runs every
   test it marks in the sim too, so the sweep covers far more than those files.
+- `just rs sweep` calls `just rs test` directly, bypassing `sh/rs/select.sh`,
+  which adds `moq-relay/test-support` and other required features. Carry
+  those feature picks into the widened sweep, or it silently skips gated
+  modules such as `moq-relay`'s `drain` integration tests; check that they
+  appear in the sweep's test list (found re-reviewing [moq-dev/moq#9761](https://github.com/moq-dev/moq/pull/9761)).
 - From kio#26's report: the probe counts progress only through kio state (a
   channel, a wake), and it rejects wakes from other threads, so a test that
   hands work to a host thread fails the probe rather than finding a bug. Keep

@@ -1,7 +1,7 @@
 //! A backend that records the thread each codec call ran on, so a test can pin
 //! where the codec lives rather than take the platform's word for it.
 //!
-//! Reachable only through [`Kind::Named`](super::Kind), never through `Auto` /
+//! Reachable only through [`Backend::Named`](crate::encode::Backend::Named), never through `Auto` /
 //! `Hardware` / `Software`, so it can't be picked by accident.
 //!
 //! It also holds each frame back by one, like the Media Foundation MFT, so a
@@ -175,7 +175,7 @@ impl Backend for Probe {
 		let mut payload = vec![0, 0, 0, 1, 0x0c];
 		payload.extend_from_slice(frame.timestamp.as_micros()?.to_string().as_bytes());
 		let payload = bytes::Bytes::from(payload);
-		let previous = self.held.replace(Encoded::new(payload, frame.timestamp, cut));
+		let previous = self.held.replace(Encoded::new(frame.timestamp, payload, cut));
 		self.ready.extend(previous);
 		Ok(())
 	}

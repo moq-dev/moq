@@ -62,7 +62,6 @@ Decided 2026-11-19 by the agent, on the maintainer's "you choose the rest":
 - The [comparison](/quest/m5/userspace-tcp/measure.md) runs a test binary on the
   stack before [the relay wiring](/quest/m5/userspace-tcp/relay.md) starts, so a
   no-win stops this epic before any public config ships.
-- m4: no named consumer waits on it yet; it adds relay config, so it isn't m9.
-  It moves to m3 once a deployment waits on it.
+- Deferred to m5 in the [November quest audit](https://github.com/moq-dev/moq/pull/9703).
 - Linux only, the only platform with AF_XDP. The privileged tests (XDP on a veth
   in a netns) run on a self-hosted Linux runner and skip loudly elsewhere.

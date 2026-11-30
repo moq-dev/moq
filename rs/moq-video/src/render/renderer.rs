@@ -489,7 +489,7 @@ mod tests {
 		let fd = std::fs::File::open("/dev/zero").expect("open /dev/zero").into();
 		let buffer = DmaBuf::new(fd, layout, ()).expect("a well-formed DMA-BUF");
 		let error = renderer
-			.render(&Frame::new(Surface::DmaBuf(buffer), Timestamp::ZERO))
+			.render(&Frame::new(Timestamp::ZERO, Surface::DmaBuf(buffer)))
 			.expect_err("a DMA-BUF this device cannot import");
 		assert!(
 			error.to_string().contains("VULKAN_EXTERNAL_MEMORY_DMA_BUF"),
@@ -627,7 +627,7 @@ mod tests {
 	fn solid(size: Size, rgba: [u8; 4]) -> Frame {
 		let pixels: Vec<u8> = rgba.iter().copied().cycle().take(size.pixels() as usize * 4).collect();
 		let surface = Surface::rgba(&pixels, size).expect("a valid RGBA frame");
-		Frame::new(surface, Timestamp::ZERO)
+		Frame::new(Timestamp::ZERO, surface)
 	}
 
 	/// Read an RGBA texture back to the CPU, honoring the 256-byte row
@@ -998,13 +998,13 @@ mod tests {
 		let uploaded = {
 			let nv12 = pattern(crate::DrmFormat::NV12, size, color);
 			let i420 = crate::frame::I420::from_nv12(&nv12, size).expect("deinterleave NV12");
-			let frame = Frame::new(Surface::I420(i420), Timestamp::ZERO);
+			let frame = Frame::new(Timestamp::ZERO, Surface::I420(i420));
 			let mut renderer = Renderer::new(device, queue, config.clone()).expect("a renderer");
 			let texture = renderer.render(&frame).expect("a rendered frame");
 			readback(device, queue, &texture).await
 		};
 
-		let frame = Frame::new(Surface::DmaBuf(buffer), Timestamp::ZERO);
+		let frame = Frame::new(Timestamp::ZERO, Surface::DmaBuf(buffer));
 		let mut renderer = Renderer::new(device, queue, config).expect("a renderer");
 
 		// Which branch ran. These layouts come from the per-plane DMA-BUF
@@ -1138,7 +1138,7 @@ mod tests {
 					// By name rather than by literal: a `Named` that matches
 					// nothing fails to open, which reads here as absent hardware
 					// and skips the test.
-					kind: crate::decode::Kind::Named(vaapi::NAME.into()),
+					backend: crate::decode::Backend::Named(vaapi::NAME.into()),
 					output,
 					..crate::decode::Config::new()
 				},
@@ -1167,7 +1167,7 @@ mod tests {
 		}
 
 		let mut encoder = crate::encode::Encoder::new(&crate::encode::Config {
-			kind: crate::encode::Kind::Software,
+			backend: crate::encode::Backend::Software,
 			..crate::encode::Config::new(width, height, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.expect("a software H.264 encoder");
@@ -1179,7 +1179,7 @@ mod tests {
 				encoder.cut().unwrap();
 			}
 			let surface = Surface::rgba(&rgba, size).expect("a valid RGBA frame");
-			let frame = Frame::new(surface, Timestamp::from_micros(index * 33_333).unwrap());
+			let frame = Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), surface);
 			for unit in encoder.encode_all(&frame).expect("encode a picture") {
 				let timestamp = unit.timestamp;
 				exported.extend(
@@ -1292,7 +1292,7 @@ mod tests {
 			backend::open(
 				&Codec::H264.into(),
 				&crate::decode::Config {
-					kind: crate::decode::Kind::Named(vaapi::NAME.into()),
+					backend: crate::decode::Backend::Named(vaapi::NAME.into()),
 					output,
 					..crate::decode::Config::new()
 				},
@@ -1324,7 +1324,7 @@ mod tests {
 			Surface::rgba(&rgba, size).expect("a valid RGBA frame")
 		};
 		let mut encoder = crate::encode::Encoder::new(&crate::encode::Config {
-			kind: crate::encode::Kind::Software,
+			backend: crate::encode::Backend::Software,
 			..crate::encode::Config::new(width, height, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.expect("a software H.264 encoder");
@@ -1342,7 +1342,7 @@ mod tests {
 			if index == 0 {
 				encoder.cut().unwrap();
 			}
-			let frame = Frame::new(picture(index), Timestamp::from_micros(index * 33_333).unwrap());
+			let frame = Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), picture(index));
 			for unit in encoder.encode_all(&frame).expect("encode a picture") {
 				let exported = exporting
 					.decode_all(unit.payload.clone(), unit.timestamp, index == 0)
@@ -1432,7 +1432,7 @@ mod tests {
 			let surface = pooled(size, rgba);
 			assert!(matches!(surface, crate::Surface::PixelBuffer(_)));
 			let texture = renderer
-				.render(&Frame::new(surface, Timestamp::ZERO))
+				.render(&Frame::new(Timestamp::ZERO, surface))
 				.unwrap_or_else(|err| panic!("round {round}: {err}"));
 
 			let pixels = readback(&device, &queue, &texture).await;
@@ -1467,7 +1467,7 @@ mod tests {
 
 		let mut renderer = Renderer::new(&device, &queue, config).expect("a renderer");
 		let texture = renderer
-			.render(&Frame::new(surface, Timestamp::ZERO))
+			.render(&Frame::new(Timestamp::ZERO, surface))
 			.expect("the Metal import");
 
 		let imported = readback(&device, &queue, &texture).await;

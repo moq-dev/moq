@@ -27,7 +27,7 @@ Decided 2026-11-28 (maintainer, `/quest-plan` 100x faster):
 Execution order:
 
 1. [Spike](/quest/m4/relay-fast-path/spike.md) validates the lock-free SPMC fanout ring + live-edge fast path on `chat`, `fanout`, and `video-heavy` across 1, 4, and 16 workers (comparing against `main` and the replica spike baseline from [moq-dev/moq#7533](https://github.com/moq-dev/moq/pull/7533)) and decides which overlapping `m4/perf/` and `m5/kio-channel-contention/` quests retire.
-2. [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md) lands the lock-free fanout ring and live-edge fast path with TLA+ verification of deopt/promotion invariants.
+2. [SPMC fanout](/quest/m4/relay-fast-path/spmc-fanout.md) lands the lock-free fanout ring and live-edge fast path with `kio::model` verification of deopt/promotion invariants.
 3. [Unboxed egress](/quest/m4/relay-fast-path/unboxed-egress.md) lands pre-encoded wire group buffers, concrete `UringQuic`/`TokioQuic`/`qmux` egress, and one-shot complete-group push.
 4. [Slab-pooled zero-copy moq-quic](/quest/m4/relay-fast-path/quic-engine.md) collapses the QUIC, crypto, and `io_uring` driver layer (independent of steps 2 and 3).
 5. Once all children merge, this epic's closing PR runs the full end-to-end paired comparison (`just bench-profile instructions` + `just bench-runtime` + `just bench` across `chat`, `fanout`, `video`, and `video-heavy` at 1, 4, and 16 workers), retires any remaining superseded quests in [m4/perf](/quest/m4/perf/README.md), and records whether userspace crossed the <10k instr/frame threshold that unlocks [AF_XDP QUIC](/quest/m5/quic-af-xdp.md).
