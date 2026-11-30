@@ -1603,7 +1603,10 @@ impl Subscriber {
 		let mut reader = self.reader();
 		match reader.poll_serving(waiter) {
 			Poll::Ready(Some(sub)) => sub.source_start(start, end, waiter),
-			_ => track::SourceStart::Ahead,
+			_ => track::SourceStart::At {
+				floor: start,
+				first: None,
+			},
 		}
 	}
 

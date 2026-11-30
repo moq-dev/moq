@@ -6463,7 +6463,11 @@ impl TrackRun {
 					let start = match (asked.joins, source) {
 						(Some(budget), _) => Some(self.track.join_start(resolved.start, budget)),
 						(None, Some(SourceStart::Empty)) => None,
-						(None, Some(SourceStart::At(key))) => Some(key.min(resolved.start.max(from))),
+						// Never below the floor, as a delivery an earlier range lowered would put it.
+						(None, Some(SourceStart::At { floor, first })) => {
+							let start = floor.max(from);
+							Some(first.map_or(start, |first| first.min(start)))
+						}
 						(None, _) if per_range && resolved.floored => Some(resolved.start),
 						(None, _) if per_range => match self.track.poll_start(waiter) {
 							Poll::Ready(source) => Some(resolved.start.max(source.unwrap_or(from))),
@@ -11185,6 +11189,22 @@ mod serve_group_test {
 		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
 		let started = starts(&responses(&mut writer, &log).await);
 		assert_eq!(started.last(), Some(&(3, None)), "{started:?}");
+
+		// One starting inside that span and reaching past it starts at the span's end.
+		let across = lite::Range {
+			start: Some(lite::Anchor::Absolute(track::Position::group(1100))),
+			end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
+			..lite::Range::OPEN
+		};
+		run.update(lite07_add(
+			&run,
+			&[(0, live), (1, inside), (2, fill), (3, inside)],
+			4,
+			&[across],
+		));
+		while run.poll_step(&mut writer, &kio::Waiter::noop()).is_ready() {}
+		let started = starts(&responses(&mut writer, &log).await);
+		assert_eq!(started.last(), Some(&(4, Some(2000))), "{started:?}");
 	}
 
 	/// On a source with a fill handler, a range an update adds below delivery starts at its own
@@ -11293,19 +11313,33 @@ mod serve_group_test {
 			end: Some(lite::Anchor::Absolute(track::Position::group(3000))),
 			..lite::Range::OPEN
 		};
-		run.update(lite07_add(&run, &[(0, live)], 1, &[fill]));
+		// A range below every group, which lowers delivery to 0.
+		let below = lite::Range {
+			start: Some(lite::Anchor::Absolute(track::Position::group(0))),
+			end: Some(lite::Anchor::Absolute(track::Position::group(500))),
+			..lite::Range::OPEN
+		};
 		let waiter = kio::Waiter::noop();
-		for _ in 0..100 {
-			let _ = run.poll_step(&mut writer, &waiter);
-			if let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) {
-				fill.drop_groups(fill.start().group..fill.end());
+		let mut settle = |run: &mut TrackRun| {
+			for _ in 0..100 {
+				let _ = run.poll_step(&mut writer, &waiter);
+				if let Poll::Ready(Ok(fill)) = requests.poll_requested_fill(&waiter) {
+					fill.drop_groups(fill.start().group..fill.end());
+				}
 			}
-		}
+		};
+		run.update(lite07_add(&run, &[(0, live)], 1, &[fill]));
+		settle(&mut run);
+		run.update(lite07_add(&run, &[(0, live), (1, fill)], 2, &[below]));
+		settle(&mut run);
+		// The span's end still bounds it from below once delivery starts under it.
+		run.update(lite07_add(&run, &[(0, live), (1, fill), (2, below)], 3, &[fill]));
+		settle(&mut run);
 		let started: Vec<_> = starts(&responses(&mut writer, &log).await)
 			.into_iter()
 			.filter(|(id, _)| *id != 0)
 			.collect();
-		assert_eq!(started, [(1, Some(2000))]);
+		assert_eq!(started, [(1, Some(2000)), (2, Some(0)), (3, Some(2000))]);
 	}
 
 	/// An update the model refuses, here a time start whose lookup the track's history

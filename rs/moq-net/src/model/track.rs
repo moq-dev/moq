@@ -751,13 +751,18 @@ impl Anchors {
 /// Where the track's own publisher starts a range it is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceStart {
-	/// At this group: the first it holds in the range, or, when a fill handler restores what it
-	/// misses, the range's own start or the end of a whole group's span reaching into it.
-	At(u64),
+	/// Somewhere in the range.
+	At {
+		/// Where the range's groups may start: its own start, raised to the end of a whole
+		/// group's span reaching into it, where no other group starts.
+		floor: u64,
+		/// The first group to serve: `floor` when a fill handler restores what the copy misses,
+		/// else the first group it holds from `floor`. `None` while it holds none there, since
+		/// one may still be produced.
+		first: Option<u64>,
+	},
 	/// Nowhere: the range lies inside the span of a group it holds whole.
 	Empty,
-	/// Not yet known: it holds no group in the range, so one may still be produced there.
-	Ahead,
 }
 
 /// How a received lite-07 copy's publisher answered the newest range asking one live join.
@@ -1868,8 +1873,7 @@ impl TrackState {
 	/// Where a range from `start`, below `end` when bounded, starts on this copy, the track's
 	/// own publisher's. The span of a group held whole below it holds no other group's start
 	/// (see [`group::Producer::finish_at`]): a range inside it starts nowhere, and one reaching
-	/// past it starts no earlier than its end. Past that, it starts at its own start when a
-	/// fill handler restores what the copy misses, or at the first group the copy holds there.
+	/// past it starts no earlier than its end.
 	fn source_start(&self, start: u64, end: Option<u64>) -> SourceStart {
 		let spanned = self.lookup.range(..start).next_back().and_then(|(_, slot)| slot.end());
 		if let (Some(end), Some(whole)) = (end, spanned)
@@ -1877,15 +1881,18 @@ impl TrackState {
 		{
 			return SourceStart::Empty;
 		}
-		let start = spanned.map_or(start, |whole| whole.max(start));
-		if self.fills_fetches() {
-			return SourceStart::At(start);
-		}
-		let keys = (Bound::Included(start), end.map_or(Bound::Unbounded, Bound::Excluded));
-		match self.lookup.range(keys).find(|(_, slot)| slot.is_read()) {
-			Some((key, _)) => SourceStart::At(*key),
-			None => SourceStart::Ahead,
-		}
+		let floor = spanned.map_or(start, |whole| whole.max(start));
+		let first = match self.fills_fetches() {
+			true => Some(floor),
+			false => {
+				let keys = (Bound::Included(floor), end.map_or(Bound::Unbounded, Bound::Excluded));
+				self.lookup
+					.range(keys)
+					.find(|(_, slot)| slot.is_read())
+					.map(|(key, _)| *key)
+			}
+		};
+		SourceStart::At { floor, first }
 	}
 
 	/// The end, exclusive, of the history this track reached: below the newest key it holds or
