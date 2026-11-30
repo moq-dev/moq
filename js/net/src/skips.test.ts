@@ -57,3 +57,29 @@ test("a run older than the idle window is forgotten", async () => {
 	expect(skips.holeEnd(0n)).toBeUndefined();
 	expect(skips.holeEnd(2n)).toBe(3n);
 });
+
+test("a harvest merges into the kept runs, leaving the runs it misses as they were", () => {
+	const skips = new Skips();
+	skips.learn([
+		{ start: 1n, end: 3n },
+		{ start: 5n, end: 7n },
+		{ start: 10n, end: 12n },
+		{ start: 20n, end: 21n },
+	]);
+	const seen = skips.revision;
+	// Unsorted: one bridging two kept runs, one inside a kept run, one touching a kept run's end.
+	skips.learn([
+		{ start: 21n, end: 22n },
+		{ start: 10n, end: 11n },
+		{ start: 3n, end: 5n },
+	]);
+	expect(skips.skippedIn(0n, 30n)).toEqual([
+		{ start: 1n, end: 7n },
+		{ start: 10n, end: 12n },
+		{ start: 20n, end: 22n },
+	]);
+	expect(skips.since(seen, false, 0n, 30n)).toEqual([
+		{ start: 1n, end: 7n },
+		{ start: 20n, end: 22n },
+	]);
+});

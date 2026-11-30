@@ -6327,7 +6327,7 @@ export class Subscriber {
 		const run = [{ start, end }];
 		if (this.#resume) {
 			const resume = this.#resume;
-			return resume.serving() && firstOpen(run, (key) => resume.holeEnd(key, false)) === undefined;
+			return firstOpen(run, (key) => resume.holeEnd(key, false)) === undefined;
 		}
 		const drops = this.#state.drops;
 		return firstOpen(run, (key) => holeEnd(drops, key, false)) === undefined;
@@ -6875,6 +6875,9 @@ export class Subscriber {
 		if (closed instanceof Error) return { kind: "error", error: closed };
 		for (;;) {
 			if (dispositions) {
+				// The skips any copy declared go first, as in #tryDrop: a lite publisher reads its drops here.
+				const skipped = resume.trySkip((start, end) => this.#reportRun(start, end, skipHole()));
+				if (skipped) return skipped;
 				const queued = this.#nextResumedDrop();
 				if (queued) return queued;
 			}

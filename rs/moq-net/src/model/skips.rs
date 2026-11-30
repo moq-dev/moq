@@ -7,8 +7,10 @@
 //! would otherwise name not found once the track ends.
 //!
 //! Billed to the logical track's pool, and paid for out of itself as a track pays the debt its
-//! writes accrue: the lowest runs go first. A run shed is unknown again, never absent, so a
-//! reader that reaches it asks upstream (see `resume::Reader::accounts`).
+//! writes accrue: the lowest runs go first, but never the runs a harvest just learned, whose
+//! debt waits for the next harvest instead. A pool at capacity is a relay's normal state, so
+//! paying at once would shed exactly the skips a switch just kept. A run shed is unknown again,
+//! never absent, so a reader that reaches it asks upstream (see `resume::Reader::accounts`).
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -38,6 +40,9 @@ struct State {
 	/// What the runs bill to the logical track's account, and its pool, which the runs pay
 	/// debt to. `None` until bound: nothing is kept for a front with no logical track.
 	bill: Option<(cache::Extra, cache::Pool)>,
+	/// Eviction debt the runs accrued and have yet to pay, carried past the runs it was
+	/// accrued for.
+	debt: u64,
 	/// Readers parked until a run is added.
 	changed: kio::WaiterList,
 }
@@ -63,6 +68,7 @@ impl Skips {
 			return;
 		}
 		let before = state.count;
+		let floor = state.changes.revision();
 		let mut learned = false;
 		for run in runs.iter() {
 			if state.runs.gaps(run).next().is_some() {
@@ -78,11 +84,12 @@ impl Skips {
 			let shrunk = before.saturating_sub(state.count) * RUN_OVERHEAD;
 			bill.add_paid(grown);
 			bill.sub(shrunk);
-			// The debt these bytes accrue is paid out of the runs themselves, lowest first.
+			// The debt these bytes accrue is paid out of the older runs, lowest first.
 			if let Some(debt) = pool.accrue(grown) {
-				state.shed(debt);
+				state.debt = state.debt.saturating_add(debt);
 			}
 		}
+		state.pay(floor);
 		let mut changed = state.changed.take();
 		drop(state);
 		changed.wake();
@@ -136,7 +143,10 @@ impl Skips {
 	/// Shed every run, as pool pressure would.
 	#[cfg(test)]
 	pub(super) fn forget(&self) {
-		self.lock().shed(u64::MAX);
+		let mut state = self.lock();
+		state.debt = u64::MAX;
+		let revision = state.changes.revision();
+		state.pay(revision);
 	}
 
 	/// How many bytes the runs bill.
@@ -162,19 +172,26 @@ impl State {
 		self.changes.insert(joined);
 	}
 
-	/// Forget the lowest runs until they freed `debt` bytes, or none is left.
-	fn shed(&mut self, debt: u64) {
-		let mut freed = 0;
-		while freed < debt
-			&& let Some(run) = self.runs.iter().next().cloned()
-		{
+	/// Pay the debt by forgetting the lowest runs that changed at or before revision `floor`,
+	/// carrying what they cannot pay.
+	fn pay(&mut self, floor: u64) {
+		if self.debt == 0 {
+			return;
+		}
+		let fresh: std::collections::BTreeSet<u64> = self.changes.since(floor).map(|run| run.start).collect();
+		let shed: Vec<Range<u64>> = (self.runs.iter())
+			.filter(|run| !fresh.contains(&run.start))
+			.take(self.debt.div_ceil(RUN_OVERHEAD).try_into().unwrap_or(usize::MAX))
+			.cloned()
+			.collect();
+		for run in shed {
 			self.runs.remove(run.clone());
 			self.changes.remove(run.start);
 			self.count -= 1;
 			if let Some((bill, _)) = &self.bill {
 				bill.sub(RUN_OVERHEAD);
 			}
-			freed += RUN_OVERHEAD;
+			self.debt = self.debt.saturating_sub(RUN_OVERHEAD);
 		}
 	}
 }
@@ -265,6 +282,20 @@ mod test {
 		assert_eq!(skips.billed(), pool.used());
 		assert_eq!(skips.hole_end(0), None, "the lowest run was shed");
 		assert_eq!(skips.hole_end(2 * 9_999), Some(2 * 9_999 + 1), "the newest is kept");
+	}
+
+	/// A pool at capacity, a relay's normal state, sheds older runs for a harvest's debt but
+	/// keeps the runs that harvest just learned until the next one.
+	#[test]
+	fn a_full_pool_keeps_the_runs_just_harvested() {
+		let (skips, pool) = bound(4 * RUN_OVERHEAD);
+		pool.add(4 * RUN_OVERHEAD);
+		skips.learn(&runs([1..3]));
+		assert_eq!(skips.hole_end(1), Some(3), "the harvest is kept");
+		skips.learn(&runs([5..6, 8..9]));
+		assert_eq!(skips.hole_end(1), None, "the older run paid the debt");
+		assert_eq!(skips.hole_end(5), Some(6));
+		assert_eq!(skips.hole_end(8), Some(9));
 	}
 
 	/// Harvesting what the record already holds writes nothing, so it wakes no reader.

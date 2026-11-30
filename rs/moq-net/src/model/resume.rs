@@ -363,14 +363,18 @@ impl Producer {
 	}
 
 	fn serve_from(&self, copy: track::Consumer, stage: Option<u64>) {
+		let mut outgoing = None;
 		if let Ok(mut route) = self.state.write() {
 			route.generation += 1;
-			route.copy = Some(copy);
-			route.parked = None;
+			outgoing = route.copy.replace(copy).or(route.parked.take());
 			route.spliced = stage;
 			if stage.is_some() && route.staged.as_ref().map(|(id, _)| *id) == stage {
 				route.staged = None;
 			}
+		}
+		// Kept here as well as by the readers that let go of it, since no reader may hold it.
+		if let Some(outgoing) = outgoing {
+			self.skips.learn(&outgoing.skips());
 		}
 		let readers = {
 			let mut readers = self.readers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1691,7 +1695,7 @@ impl Subscriber {
 	/// [`track::Subscriber::is_skipped`].
 	pub(super) fn is_skipped(&self, run: impl Iterator<Item = std::ops::RangeInclusive<u64>>) -> bool {
 		let reader = self.reader();
-		!reader.copies.is_empty() && track::first_open(run, |key| reader.hole_end(key, false)).is_none()
+		track::first_open(run, |key| reader.hole_end(key, false)).is_none()
 	}
 
 	/// Where a run of starts up to `end` ends with the span the serving copy knows it reaches
@@ -2335,6 +2339,15 @@ struct Reader {
 	/// Runs of [`Skips`] folded in and not reported yet. Filled only by a drop poll, from what
 	/// [`Skips`] holds, so it never outgrows that.
 	skips_queued: RangeSet<u64>,
+}
+
+impl Drop for Reader {
+	/// The skips its copies declared outlive the reader, as they do a copy it lets go of.
+	fn drop(&mut self) {
+		for copy in &self.copies {
+			self.route.skips.learn(&copy.track.skips());
+		}
+	}
 }
 
 impl Reader {
@@ -5054,7 +5067,6 @@ impl kio::Task for Fetching {
 	}
 }
 
-/// A window over the reader's ranges, each under its key, a live join already placed there.
 /// Whether the window's groups `new` take in a key of `span` that `old` left out, or came or
 /// went as the window settled or unsettled.
 fn widens(old: Option<&Cover>, new: Option<&Cover>, span: &std::ops::Range<u64>) -> bool {
@@ -5068,6 +5080,7 @@ fn widens(old: Option<&Cover>, new: Option<&Cover>, span: &std::ops::Range<u64>)
 	}
 }
 
+/// A window over the reader's ranges, each under its key, a live join already placed there.
 fn mirrored_window(reader: &Mirrored) -> Window {
 	let ranges = reader.ranges.iter().map(|(key, range)| (*key, *range));
 	let joining = |key| reader.joining.get(&key).copied().unwrap_or_default();
@@ -8157,6 +8170,50 @@ mod test {
 		assert!(late.is_skipped(1..3));
 		assert_eq!(late.skipped_below(3), 2);
 		assert!(drain_skips(&mut late).contains(&(1..3)));
+	}
+
+	/// A switch with no reader on the track keeps the skips the copy it replaces declared, so
+	/// a reader joining later is told of them.
+	#[test]
+	fn a_switch_with_no_reader_keeps_the_replaced_copys_skips() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		write(&a, 0);
+		a.skip_groups(1..3);
+		write(&a, 3);
+		let mut b = wire_copy();
+		write(&b, 3);
+		write(&b, 4);
+		routes.serve(b.consume());
+		drop(a);
+		let mut late = history(&logical);
+		b.finish_at(Position::group(5)).unwrap();
+		assert!(late.is_skipped(1..3));
+		assert!(drain_skips(&mut late).contains(&(1..3)));
+	}
+
+	/// A reader that leaves while still holding a replaced copy keeps the skips that copy
+	/// declared after the switch, as letting go of it would.
+	#[test]
+	fn a_reader_leaving_keeps_its_replaced_copys_skips() {
+		let routes = Producer::new();
+		let logical = logical(&routes);
+		let a = wire_copy();
+		routes.serve(a.consume());
+		let first = unlimited(&logical);
+		write(&a, 0);
+		let mut b = wire_copy();
+		write(&b, 4);
+		routes.serve(b.consume());
+		a.skip_groups(1..4);
+		drop(first);
+		drop(a);
+		let mut late = history(&logical);
+		b.finish_at(Position::group(5)).unwrap();
+		assert!(late.is_skipped(1..4));
+		assert!(drain_skips(&mut late).contains(&(1..4)));
 	}
 
 	/// A replaced copy's skips reach a reader only within its bounds: the copy's track holds

@@ -18,7 +18,7 @@
 import { type Duration, type Instant, now } from "@moq/clock";
 import { Signal } from "@moq/signals";
 import { DEFAULT_EXPIRY } from "./cache.ts";
-import { insertRun, type Run, runGaps } from "./internal.ts";
+import type { Run } from "./internal.ts";
 import { max, min } from "./util/key.ts";
 
 /** A run of keys declared skipped, when it was last learned, and the revision it changed at. */
@@ -40,23 +40,55 @@ export class Skips {
 		this.#expiry = expiry;
 	}
 
-	/** Keep `runs` as declared skipped. Only what is new is written, so harvesting a copy again wakes nobody. */
+	/**
+	 * Keep `runs` as declared skipped. Only what is new is written, so harvesting a copy again wakes
+	 * nobody. One pass over the kept and the given runs, so a harvest costs their sum.
+	 */
 	learn(runs: readonly Run[]): void {
 		const at = now();
 		this.#forget(at);
+		const given = runs.filter((run) => run.start < run.end).sort((x, y) => (x.start < y.start ? -1 : 1));
+		const kept = this.#runs;
+		const out: Kept[] = [];
 		let learned = false;
-		for (const run of runs) {
-			if (runGaps(this.#runs, run.start, run.end).length === 0) continue;
-			learned = true;
-			const plain: Run[] = this.#runs.map(({ start, end }) => ({ start, end }));
-			insertRun(plain, run.start, run.end);
-			const revision = ++this.#revision;
-			// Runs it merged with take its age and revision, so a reader folds the whole run in again.
-			this.#runs = plain.map((merged) => {
-				const kept = this.#runs.find((old) => old.start === merged.start && old.end === merged.end);
-				return kept ?? { ...merged, learned: at, revision };
-			});
+		// The coalesced run being built, and the kept runs it took in.
+		let start = 0n;
+		let end = 0n;
+		let from: Kept[] = [];
+		let open = false;
+		const flush = () => {
+			if (!open) return;
+			const [only] = from;
+			// Unchanged when it is one kept run as it was; anything it merged takes a new age and
+			// revision, so a reader folds the whole run in again.
+			if (from.length === 1 && only && only.start === start && only.end === end) {
+				out.push(only);
+			} else {
+				out.push({ start, end, learned: at, revision: ++this.#revision });
+				learned = true;
+			}
+		};
+		let i = 0;
+		let j = 0;
+		while (i < kept.length || j < given.length) {
+			const old = kept[i];
+			const run = given[j];
+			const next = old && (!run || old.start <= run.start) ? old : (run as Run);
+			if (next === old) i++;
+			else j++;
+			if (open && next.start <= end) {
+				end = max(end, next.end);
+			} else {
+				flush();
+				start = next.start;
+				end = next.end;
+				from = [];
+				open = true;
+			}
+			if (next === old) from.push(old);
 		}
+		flush();
+		this.#runs = out;
 		if (learned) this.changed.update((n) => n + 1);
 	}
 

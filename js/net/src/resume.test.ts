@@ -8334,6 +8334,44 @@ test("a skip on a replaced copy reaches its reader", async () => {
 });
 
 /**
+ * A lite publisher, which reads a front's drops through its group reads, forwards the skips a
+ * replaced copy declared rather than naming those groups not found. Mirrors the Rust
+ * `lite07_a_front_forwards_a_replaced_copys_skips`.
+ */
+test("a publisher's read of a front reports a replaced copy's skips", async () => {
+	const front = new Front();
+	const a = new BroadcastProducer();
+	const b = new BroadcastProducer();
+	const ta = copy(a);
+	const tb = copy(b);
+	front.serve(a.consume());
+	const sub = front.consumer.track("seq").subscribe({ ranges: [{}] });
+	try {
+		ta.write(0n);
+		ta.producer.skipGroups(1n, 3n);
+		ta.write(3n);
+		await settle();
+		tb.write(3n);
+		tb.write(4n);
+		front.serve(b.consume());
+		await settle();
+		tb.producer.finishAt({ group: 5n, frame: 0 });
+		await settle();
+		const skips: [bigint, bigint][] = [];
+		for (let recv = hooks.tryRecvGroup(sub, true); recv.kind !== "done" && recv.kind !== "idle"; ) {
+			if (recv.kind === "drop" && recv.skip) skips.push([recv.start, recv.end]);
+			recv = hooks.tryRecvGroup(sub, true);
+		}
+		expect(skips).toContainEqual([1n, 3n]);
+	} finally {
+		sub.close();
+		front.consumer.close();
+		a.close();
+		b.close();
+	}
+});
+
+/**
  * A reader joining after a switch is told of the skips the copy before it declared, which the copy
  * it reads never heard of. Mirrors the Rust
  * `a_reader_joining_after_a_switch_reports_the_replaced_copys_skips`.
