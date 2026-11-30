@@ -17,8 +17,10 @@ a dev shell pinned to moq's quest, rust-overlay, and toolchain (so
 release-plz publishing from the `publish` Environment (main only), and
 `quest init`. Dotfiles' `repo-settings` is applied to it. This repository's
 Dependabot exempts the kodecs crate names from its 7-day cooldown, so its
-weekly cargo PR picks up each publish with no person; a change spanning both
-repositories bumps the version in its own moq PR.
+weekly cargo PR proposes each publish with no person; it lands unattended once
+[dependabot-hakari-regen](/quest/m3/ci/dependabot-hakari-regen.md) regenerates
+what a cargo bump leaves stale. A change spanning both repositories bumps the
+version in its own moq PR.
 
 Decided 2026-11-29 (maintainer, /quest-run): kodecs's `publish` Environment
 holds `APP_CLIENT_ID` and `APP_PRIVATE_KEY` (a new moq-bot key; moq-bot is
@@ -38,7 +40,8 @@ Remaining:
   `queue-pr.yml` reporting the context skipped on pull requests. Add
   `kodecs/.github/workflows/queue-build.yml@refs/heads/main` to
   `publicWorkflows.moq-dev` in dotfiles' `nixos/modules/ci-runner-list.nix`
-  and to `PULL_REQUEST_WORKFLOWS` in dotfiles' `bin/repo-settings`, turn on
+  and `('moq-dev/kodecs', 'queue-pr.yml')` to `PULL_REQUEST_WORKFLOWS` in
+  dotfiles' `bin/repo-settings`, turn on
   GitHub's merge queue for `main` requiring `Merge queue / CI`, delete
   `.githooks/pre-push`, and land a PR through the queue to show it works
   (`repo-settings check` then reports no kodecs drift).

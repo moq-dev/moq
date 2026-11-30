@@ -4,7 +4,7 @@
 # https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
 #
 # cooldown.default-days holds back any newly published version until it is at
-# least N days old. This buys time for a compromised release (supply-chain
+# least N days old, except the moq-dev/kodecs crates the cargo entry names. This buys time for a compromised release (supply-chain
 # attack) to be noticed and yanked before we pull it in. Security updates
 # bypass the cooldown. It only gates Dependabot-driven updates, not a manual
 # `cargo update` / `bun update` / `uv lock`.
