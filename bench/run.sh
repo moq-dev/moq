@@ -429,11 +429,14 @@ criterion_build() {
 # does not have yet: naming one would fail the whole build. Lists nothing in OUT when every
 # selected target is new.
 criterion_build_base() {
-    local out=$1 metadata package pattern names name index selected=0 asked=0 count=${#CRITERION_CARGO_ARGS[@]}
-    local args=() present=() packages=() features=() requested=() feature
+    local out=$1 metadata workspace package pattern names name index selected=0 asked=0 count=${#CRITERION_CARGO_ARGS[@]}
+    local args=() present=() added=() packages=() features=() requested=() feature
     : >"$out"
     metadata=$(cd "$WORKTREE" && cargo metadata --locked --format-version 1 --no-deps) || return 1
     mapfile -t present < <(jq -r '.packages[].name' <<<"$metadata") || return 1
+    # Workspace packages the base lacks; any other `package/feature` names a dependency.
+    workspace=$(cd "$ROOT" && cargo metadata --locked --format-version 1 --no-deps) || return 1
+    mapfile -t added < <(jq -r '.packages[].name | select(IN($ARGS.positional[]) | not)' --args "${present[@]}" <<<"$workspace") || return 1
     for ((index = 0; index < count; index++)); do
         name=${CRITERION_CARGO_ARGS[index]}
         if [[ $name == -p || $name == --package ]] && ((index + 1 < count)); then
@@ -478,10 +481,11 @@ criterion_build_base() {
             index=$((index + 1))
             # A `package/feature` of a package the base lacks is rejected by cargo, which would
             # leave every target of the build unpaired, not just that package's new ones.
+            # Cargo splits the list on commas and whitespace alike.
             features=()
-            IFS=, read -ra requested <<<"${CRITERION_CARGO_ARGS[index]}"
+            IFS=$', \t\n' read -ra requested <<<"${CRITERION_CARGO_ARGS[index]}"
             for feature in "${requested[@]}"; do
-                if [[ $feature != */* ]] || printf '%s\n' "${present[@]}" | grep -qxF -- "${feature%%/*}"; then
+                if [[ $feature != */* ]] || ! printf '%s\n' ${added[@]+"${added[@]}"} | grep -qxF -- "${feature%%/*}"; then
                     features+=("$feature")
                 fi
             done
