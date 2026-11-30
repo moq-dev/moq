@@ -66,7 +66,7 @@ Sync commit: `e9737346bf5fcd76f671988574fb624193e5737b`, for ResumeReader and St
 | `rs/moq-net/src/model/resume.rs` `Producer::splice`, `serve_from`, `Producer::end`, `Phase::Finished` | `Serve`, `FrontFinish`, `FrontFail` |
 | `rs/moq-net/src/model/track.rs` `TrackState::is_complete`, `may_land`, `max_key`, `Consumer::latest_key`, `Consumer::poll_arrived`, `track::Subscriber::has_unread_group`, `Producer::finish_shared` | `Seal`, `Held`, `MayLand`, `Latest`, `Landed`, `HasUnread`, `Settle` |
 | `rs/moq-net/src/model/track.rs` `TrackState::evict_group` | `Evict`, `Arrived` |
-| `rs/moq-net/src/model/resume.rs` `Reader::skipped_in`, `Copy::skipped_in`, `Skips::learn` from `Reader::sync` and `let_go` | `Known`, `kept` in `Sync` and `LetGo` |
+| `rs/moq-net/src/model/resume.rs` `Reader::skipped_in`, `Copy::skipped_in`, `rs/moq-net/src/model/skips.rs` `Skips::learn` (called from `Reader::sync` and `let_go`) | `Known`, `kept` in `Sync` and `LetGo` |
 | `rs/moq-net/src/model/track.rs` `TrackState::skip_groups` | `Skip` |
 | `rs/moq-net/src/model/resume.rs` `Recover::undelivered`, `outgrows_judging`, `poll_serving` (StaleRecover) | `Recover` |
 | `rs/moq-net/src/model/track.rs` `Producer::judge_under`, `Consumer::judged_under`, `settles` (StaleRecover) | `Retune`, `Reset`, `Recover` |

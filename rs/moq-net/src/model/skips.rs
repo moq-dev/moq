@@ -190,6 +190,7 @@ fn clip(runs: &RangeSet<u64>, span: &Range<u64>) -> RangeSet<u64> {
 }
 
 #[cfg(test)]
+#[expect(clippy::single_range_in_vec_init, reason = "runs are sets, often of one")]
 mod test {
 	use super::*;
 
@@ -238,7 +239,11 @@ mod test {
 		assert_eq!(skips.since(&mut seen, false, &(0..10), &waiter), runs([1..3]));
 		assert_eq!(skips.since(&mut seen, false, &(0..10), &waiter), runs([]));
 		skips.learn(&runs([7..9]));
-		assert_eq!(skips.since(&mut seen, false, &(0..8), &waiter), runs([7..8]), "clipped to the span");
+		assert_eq!(
+			skips.since(&mut seen, false, &(0..8), &waiter),
+			runs([7..8]),
+			"clipped to the span"
+		);
 		assert_eq!(skips.since(&mut seen, true, &(0..10), &waiter), runs([1..3, 7..9]));
 	}
 
@@ -252,7 +257,11 @@ mod test {
 		for key in 0..10_000u64 {
 			skips.learn(&runs([2 * key..2 * key + 1]));
 		}
-		assert!(pool.used() <= capacity + RUN_OVERHEAD, "{} past {capacity}", pool.used());
+		assert!(
+			pool.used() <= capacity + RUN_OVERHEAD,
+			"{} past {capacity}",
+			pool.used()
+		);
 		assert_eq!(skips.billed(), pool.used());
 		assert_eq!(skips.hole_end(0), None, "the lowest run was shed");
 		assert_eq!(skips.hole_end(2 * 9_999), Some(2 * 9_999 + 1), "the newest is kept");

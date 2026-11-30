@@ -7673,6 +7673,10 @@ pub(crate) struct Routed {
 	/// The route's copy, which its source writes.
 	pub copy: Producer,
 	/// Concludes the logical track once dropped.
+	#[cfg_attr(
+		not(all(test, feature = "async")),
+		expect(dead_code, reason = "only tests switch routes")
+	)]
 	routes: super::resume::Producer,
 }
 
@@ -7687,11 +7691,7 @@ impl Routed {
 			.accept(info.clone());
 		let copy = Producer::new(broadcast, name, info);
 		routes.serve(copy.consume());
-		Self {
-			logical,
-			copy,
-			routes,
-		}
+		Self { logical, copy, routes }
 	}
 
 	/// Serve the logical track from `copy` from now on, as a front switching routes does.
@@ -8992,7 +8992,13 @@ impl Consumer {
 	pub(super) fn skips(&self) -> RangeSet<u64> {
 		if let Some(routes) = self.routes() {
 			let mut skips = routes.serving().map(|serving| serving.skips()).unwrap_or_default();
-			skips.extend(routes.skips().skipped_in(0..u64::MAX, &kio::Waiter::noop()).iter().cloned());
+			skips.extend(
+				routes
+					.skips()
+					.skipped_in(0..u64::MAX, &kio::Waiter::noop())
+					.iter()
+					.cloned(),
+			);
 			return skips;
 		}
 		self.with_state(|state| Some(state?.read().skipped_in(0..u64::MAX)))

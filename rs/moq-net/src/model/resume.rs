@@ -2965,7 +2965,11 @@ impl Reader {
 	fn hole_end(&self, key: u64, dropped: bool) -> Option<u64> {
 		let serving = (self.copies.last()).and_then(|copy| copy.track.hole_end(key, dropped));
 		let replaced = (self.copies.iter().rev().skip(1)).filter_map(|copy| copy.track.hole_end(key, false));
-		serving.into_iter().chain(replaced).chain(self.route.skips.hole_end(key)).max()
+		serving
+			.into_iter()
+			.chain(replaced)
+			.chain(self.route.skips.hole_end(key))
+			.max()
 	}
 
 	/// The next run of the track's [`Skips`] within the local bounds and the ranges that
@@ -8057,7 +8061,12 @@ mod test {
 	/// A reader of every group the publisher kept, live from the oldest.
 	fn unlimited(logical: &track::Producer) -> track::Subscriber {
 		let subscription = Subscription::default().with_max(None);
-		logical.consume().subscribe(subscription).now_or_never().unwrap().unwrap()
+		logical
+			.consume()
+			.subscribe(subscription)
+			.now_or_never()
+			.unwrap()
+			.unwrap()
 	}
 
 	/// A route's copy received from a remote publisher, anchored to its wire.
@@ -8091,6 +8100,7 @@ mod test {
 
 	/// A switch with nothing held to split at drops the copies it replaces at once, and keeps
 	/// their skips.
+	#[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
 	#[test]
 	fn a_switch_with_no_boundary_keeps_the_replaced_copys_skips() {
 		let routes = Producer::new();
@@ -8108,6 +8118,7 @@ mod test {
 
 	/// A replaced copy's skips count whole, not only under the cap the switch put on it, and
 	/// one it learns of after the switch counts once it is let go.
+	#[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
 	#[test]
 	fn a_replaced_copys_skip_past_its_cap_reaches_its_reader() {
 		let routes = Producer::new();
@@ -8150,6 +8161,7 @@ mod test {
 
 	/// A replaced copy's skips reach a reader only within its bounds: the copy's track holds
 	/// skips other readers asked about, which this one never did.
+	#[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
 	#[test]
 	fn a_kept_skip_stays_within_the_readers_bounds() {
 		let routes = Producer::new();
@@ -8191,11 +8203,15 @@ mod test {
 		b.finish_at(Position::group(5)).unwrap();
 		assert_eq!(drain_skips(&mut sub), [], "the ranges start past the skip");
 		sub.update(from(0)).unwrap();
-		assert!(drain_skips(&mut sub).contains(&(0..3)), "the widened ranges take the skip in");
+		assert!(
+			drain_skips(&mut sub).contains(&(0..3)),
+			"the widened ranges take the skip in"
+		);
 	}
 
 	/// A front reading another front's logical track answers from the skips the inner front
 	/// kept, as its copy's own drop poll reports them.
+	#[expect(clippy::single_range_in_vec_init, reason = "the skipped runs are a list, here one")]
 	#[test]
 	fn a_nested_front_answers_from_the_inner_fronts_kept_skips() {
 		let inner_routes = Producer::new();
@@ -8219,7 +8235,13 @@ mod test {
 		b.finish_at(Position::group(5)).unwrap();
 		assert!(sub.is_skipped(1..3));
 		assert_eq!(sub.skipped_below(3), 2);
-		assert_eq!(sub.skipped_in(0..5, &kio::Waiter::noop()).iter().cloned().collect::<Vec<_>>(), [1..3]);
+		assert_eq!(
+			sub.skipped_in(0..5, &kio::Waiter::noop())
+				.iter()
+				.cloned()
+				.collect::<Vec<_>>(),
+			[1..3]
+		);
 		assert_eq!(sub.next_in_range(1), Some(3));
 		assert!(drain_skips(&mut sub).contains(&(1..3)));
 	}
