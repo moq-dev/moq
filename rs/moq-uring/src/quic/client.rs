@@ -45,6 +45,11 @@ pub async fn connect(
 	remote: SocketAddr,
 	server_name: &str,
 ) -> Result<Connection, Error> {
-	let endpoint = super::Endpoint::new(super::endpoint::Config::default(), socket)?;
+	// The endpoint is this dial's alone, so it runs on the dial's provider.
+	let endpoint_config = super::endpoint::Config {
+		provider: Some(config.tls.crypto_provider().clone()),
+		..Default::default()
+	};
+	let endpoint = super::Endpoint::new(endpoint_config, socket)?;
 	endpoint.connect(config, remote, server_name).await
 }

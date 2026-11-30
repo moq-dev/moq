@@ -68,16 +68,6 @@ test.each([
 	}
 });
 
-// A lite-05/06 copy may carry the decreasing presentation times its publisher stamped, which lite-07
-// egress then refuses instead.
-test("an unchecked copy takes a frame below its predecessor", () => {
-	const producer = new Producer(0n);
-	hooks.bindGroupTimed(producer, authoredInfo({ timescale: Timescale.MILLI, unchecked: true }));
-	for (const ms of [0, 80, 40]) producer.writeFrame(textFrame("x", Timestamp.fromMillis(ms)));
-	expect(hooks.groupFrameCount(producer)).toBe(3);
-	producer.finish();
-});
-
 // moq-timestamp Object IDs come from the held frames in order from frame 0: each is its timestamp's
 // offset from the start, or one past the previous ID on a tie. A copy without frame 0 proves none,
 // so only its last ID's lower bound is known. Mirrors the Rust `GroupState::timed_ids`.

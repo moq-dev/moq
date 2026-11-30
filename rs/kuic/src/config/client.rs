@@ -65,7 +65,7 @@ impl Config {
 		let verifier = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
 			.build()
 			.map_err(|err| rustls::Error::Other(rustls::OtherError(Arc::new(err))))?;
-		Ok(Self::new(Arc::new(QuicClientConfig::inner(provider, verifier))))
+		Ok(Self::new(Arc::new(QuicClientConfig::inner(provider, verifier)?)))
 	}
 }
 

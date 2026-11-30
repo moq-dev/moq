@@ -556,7 +556,7 @@ async fn a_resumed_bounded_subscription_reads_below_the_answered_edge() {
 /// absolute start on every draft, draft 18 included.
 #[kio::test]
 async fn a_resumed_bounded_subscription_keeps_its_cached_start() {
-	let versions = support::keyed_versions();
+	let versions = support::every_version();
 	for max_age in [None, Some(Duration::from_secs(30))] {
 		for version in versions.iter().copied() {
 			kio::clock::timeout(TIMEOUT, async {

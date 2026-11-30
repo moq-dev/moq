@@ -477,7 +477,6 @@ fn blocking_server_pair(
 
 	let mut roots = RootCertStore::empty();
 	roots.add(factory.cert.cert.der().clone()).unwrap();
-	let client = client_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
 	// One classical key share keeps the ClientHello in the first Initial, so a handshake failure
 	// surfaces from `accept` itself. rind's default post-quantum share spills it into a
 	// second packet, which only reaches the connection after it is registered.
@@ -485,7 +484,16 @@ fn blocking_server_pair(
 	provider
 		.kx_groups
 		.retain(|group| group.name() == rustls::NamedGroup::X25519);
-	let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider.into())
+	let provider = Arc::new(provider);
+	// The dial runs on its endpoint's provider.
+	let mut client_endpoint = endpoint::Config::default();
+	client_endpoint.provider = Some(provider.clone());
+	let client = Endpoint::new(
+		client_endpoint,
+		bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+	)
+	.unwrap();
+	let mut client_crypto = rustls::ClientConfig::builder_with_provider(provider)
 		.with_protocol_versions(&[&rustls::version::TLS13])
 		.unwrap()
 		.with_root_certificates(roots)
@@ -823,20 +831,19 @@ fn run_echo(args: EchoArgs) {
 			Endpoint::new(endpoint::Config::default().with_server(server_config), server_sock).unwrap()
 		};
 
-		let mut roots = RootCertStore::empty();
-		roots.add(cert).unwrap();
-		let mut client_crypto = rustls::ClientConfig::builder_with_provider(default_provider().into())
-			.with_safe_default_protocol_versions()
-			.unwrap()
-			.with_root_certificates(roots)
-			.with_no_client_auth();
-		client_crypto.key_log = Arc::new(rustls::KeyLogFile::new());
-
 		let client = {
 			let _guard = runtime.enter();
 			let _guard = error_span!("client").entered();
 			client_endpoint(args.client_addr).unwrap()
 		};
+		let mut roots = RootCertStore::empty();
+		roots.add(cert).unwrap();
+		let mut client_crypto = rustls::ClientConfig::builder_with_provider(client.provider())
+			.with_safe_default_protocol_versions()
+			.unwrap()
+			.with_root_certificates(roots)
+			.with_no_client_auth();
+		client_crypto.key_log = Arc::new(rustls::KeyLogFile::new());
 		let mut client_config = client::Config::new(Arc::new(client_crypto));
 		client_config.transport = transport_config;
 		client.set_default_client_config(client_config);
@@ -1411,7 +1418,7 @@ async fn remote_address_follows_migration() {
 /// them to the first, which replies to the client directly.
 #[tokio::test]
 async fn forwarded_packets_reach_their_owner() {
-	use crate::quic::driver::forward::{Forward, Map, Peers, ServerIdGenerator};
+	use crate::quic::driver::forward::{self, Forward, Map, Peers, ServerIdGenerator};
 
 	let _guard = subscribe();
 	let localhost = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1430,7 +1437,14 @@ async fn forwarded_packets_reach_their_owner() {
 		.map(|(id, socket)| {
 			let mut config = factory.endpoint_config.clone();
 			config.cid_generator = Some(Arc::new(move || Box::new(ServerIdGenerator::new(&[id], 4))));
-			let forward = Forward::new(socket, &[id], peers.clone(), &key, config.max_udp_payload_size).unwrap();
+			let forward = Forward::new(
+				socket,
+				&[id],
+				peers.clone(),
+				forward::test_key(&key),
+				config.max_udp_payload_size,
+			)
+			.unwrap();
 			Endpoint::forwarding(
 				config.with_server(factory.server_config(transport::Config::default())),
 				UdpSocket::bind(localhost).unwrap(),
@@ -1507,7 +1521,7 @@ async fn forwarded_packets_reach_their_owner() {
 /// keeps the endpoint alive, so a listener restarted on the same configuration can bind both.
 #[tokio::test]
 async fn close_releases_the_forward_socket() {
-	use crate::quic::driver::forward::{Forward, Peers};
+	use crate::quic::driver::forward::{self, Forward, Peers};
 
 	let _guard = subscribe();
 	let localhost = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
@@ -1519,7 +1533,7 @@ async fn close_releases_the_forward_socket() {
 		forward_socket,
 		&[1],
 		Peers::default(),
-		&[7; 32],
+		forward::test_key(&[7; 32]),
 		config.max_udp_payload_size,
 	)
 	.unwrap();

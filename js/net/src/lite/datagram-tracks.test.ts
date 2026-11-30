@@ -55,7 +55,12 @@ for (const alpn of [ALPN_05, ALPN_06, ALPN_07_WIP]) {
 				const received = next?.datagram;
 				// A lite-05/06 body names its sequence, the unrescaled timestamp key; lite-07 has none.
 				expect(next?.wire).toBe(alpn === ALPN_07_WIP ? undefined : 1234567n);
-				expect(received?.timestamp?.asMicros()).toBe(streams && alpn !== ALPN_07_WIP ? 1234000 : 1234567);
+				// Lite-05/06 drop the wire timestamp, so the datagram carries its sequence as its key.
+				if (alpn === ALPN_07_WIP) expect(received?.timestamp?.asMicros()).toBe(1234567);
+				else {
+					expect(received?.timestamp?.scale).toBeUndefined();
+					expect(received?.timestamp?.key).toBe(1234567n);
+				}
 				expect(received?.payload).toEqual(new Uint8Array([7, 8]));
 				if (track) {
 					const grouped = remote.track("audio").subscribe();

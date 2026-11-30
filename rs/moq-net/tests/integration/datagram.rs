@@ -288,9 +288,11 @@ async fn legacy_versions_map_a_datagram_track_onto_a_subscription() {
 		// A priority other than the default, which the TRACK lookup ahead of the SUBSCRIBE
 		// holds while it is answered.
 		let mut consumer = chain.consume(&producer, 3).await;
+		// Lite-05/06 drop their timestamps on receipt, as they do a frame's.
+		let lite = version.starts_with("moq-lite");
 		assert_eq!(
 			consumer.info().await.unwrap().timescale,
-			Some(Timescale::MILLI),
+			(!lite).then_some(Timescale::MILLI),
 			"{version}"
 		);
 
@@ -298,8 +300,13 @@ async fn legacy_versions_map_a_datagram_track_onto_a_subscription() {
 			.write(moq_net::datagram::Datagram::new(millis(9), &b"mapped"[..]))
 			.unwrap();
 		let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
-		// moq-transport carries the timestamp as the Group ID, in the track's units.
-		assert_eq!(datagram.timestamp, millis(9), "{version}");
+		// moq-transport carries the timestamp as the Group ID, in the track's units. Lite-05/06
+		// drop theirs on receipt, so the sequence, the sender's key, stands in.
+		let expected = match lite {
+			true => Timestamp::unscaled(millis(9).value()),
+			false => millis(9),
+		};
+		assert_eq!(datagram.timestamp, expected, "{version}");
 		assert_eq!(&datagram.payload[..], b"mapped", "{version}");
 
 		consumer.set_priority(6);
@@ -348,9 +355,11 @@ async fn legacy_versions_carry_both_kinds_of_a_name() {
 			.unwrap();
 		let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 		assert_eq!(&datagram.payload[..], b"datagram", "{hops:?}");
+		// Lite-05/06 drop their timestamps on receipt: a datagram's time is its sequence, the
+		// sender's key in its own (microsecond) units.
 		assert_eq!(
-			datagram.timestamp.convert(Timescale::MILLI).unwrap(),
-			millis(1),
+			datagram.timestamp,
+			Timestamp::unscaled(millis(1).convert(Timescale::MICRO).unwrap().value()),
 			"{hops:?}"
 		);
 
@@ -555,7 +564,7 @@ async fn lite05_and_lite06_answer_a_datagram_request_beside_a_silent_stream_hand
 			.unwrap();
 		let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 		assert_eq!(&datagram.payload[..], b"requested", "{version}");
-		assert_eq!(datagram.timestamp, millis(1), "{version}");
+		assert_eq!(datagram.timestamp, Timestamp::unscaled(datagram.sequence), "{version}");
 	}
 }
 
@@ -603,7 +612,7 @@ async fn an_old_subscriber_reaches_a_datagram_track_through_a_lite07_relay() {
 		.unwrap();
 	let datagram = recv(&mut consumer).await.unwrap().expect("a datagram");
 	assert_eq!(&datagram.payload[..], b"relayed");
-	assert_eq!(datagram.timestamp, millis(4));
+	assert_eq!(datagram.timestamp, Timestamp::unscaled(datagram.sequence));
 }
 
 /// A relay's upstream datagram subscription outlives its last demanding reader while an old

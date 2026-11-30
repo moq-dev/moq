@@ -1111,52 +1111,6 @@ test("an authored track defaults to a zero max age, and null is unlimited", asyn
 	);
 });
 
-// As in Rust: a copy its upstream says answers live subscriptions alone refuses a range naming a
-// key with NOT_SUPPORTED even when its cache holds the group, as a cold copy's upstream would.
-test("a live-only copy refuses a key from its cache too", async () => {
-	const producer = new TrackProducer("video").accept({ timescale: Timescale.MILLI, maxAge: null, liveOnly: true });
-	producer.appendGroup(textFrame("g5", Timestamp.fromMillis(5))).finish();
-
-	for (const ranges of [[{ start: 5n }], [{ end: 6n }]]) {
-		const keyed = producer.subscribe({ ranges });
-		const err = await keyed.recvGroup().catch((err: unknown) => err);
-		expect(err).toBeInstanceOf(StreamError);
-		expect((err as StreamError).code).toBe(StreamCode.NotSupported);
-	}
-	// A live subscription still gets it.
-	const live = producer.subscribe();
-	expect((await live.recvGroup())?.start).toBe(5n);
-	// Narrowing it to a key later throws, changing nothing.
-	expect(() => live.update({ ranges: [{ start: 5n }] })).toThrow(
-		expect.objectContaining({ code: StreamCode.NotSupported }),
-	);
-	producer.close();
-});
-
-// The refusal lands before any read: a keyed update throws before changing the ranges, as the Rust
-// `Subscriber::update` returns `Unsupported`, and a keyed subscription to a copy that already closed
-// never gets a cached group.
-test("a live-only copy refuses a key at once, on an update or after a close", async () => {
-	const producer = new TrackProducer("video").accept({ timescale: Timescale.MILLI, maxAge: null, liveOnly: true });
-	producer.appendGroup(textFrame("g5", Timestamp.fromMillis(5))).finish();
-
-	const live = producer.subscribe();
-	expect(() => live.update({ ranges: [{ start: 5n }] })).toThrow(
-		expect.objectContaining({ code: StreamCode.NotSupported }),
-	);
-	// The live subscription keeps reading, from where it was.
-	expect((await live.recvGroup())?.start).toBe(5n);
-	producer.appendGroup(textFrame("g6", Timestamp.fromMillis(6))).finish();
-	expect((await live.recvGroup())?.start).toBe(6n);
-
-	producer.close();
-	const late = await producer
-		.subscribe({ ranges: [{ start: 5n }] })
-		.recvGroup()
-		.catch((err: unknown) => err);
-	expect((late as StreamError).code).toBe(StreamCode.NotSupported);
-});
-
 // As in Rust: a first frame its group would refuse is refused before the group exists, so nothing
 // below it is skipped and the same time can be retried with a valid frame.
 test("a refused first frame leaves its time free to retry", () => {
@@ -5288,32 +5242,23 @@ test("an endless track with gaps remembers only those within the budget", () => 
 	}
 });
 
-for (const [name, extra, checked] of [
-	["unchecked", { unchecked: true }, false],
-	// A moq-transport frame's time is its Group ID, so it cannot rewind and is checked.
-	["IETF provenance", { ietf: IetfVersion.DRAFT_22 }, true],
-] as const) {
-	test(`${name} survives normalization and ${checked ? "keeps" : "skips"} the rewind check`, () => {
-		for (const timescale of [null, Timescale.MILLI]) {
-			const info = authoredInfo({ ...extra, timescale });
-			expect(info).toMatchObject(extra);
-			expect(info.timescale).toBe(timescale);
-		}
-		const producer = new TrackProducer("rewind").accept({ timescale: Timescale.MILLI, ...extra });
-		try {
-			stampGroup(producer, 0n, 1000);
-			if (checked) {
-				expect(() => stampGroup(producer, 1n, 500)).toThrow(TimestampMismatch);
-			} else {
-				stampGroup(producer, 1n, 500);
-				producer.writeFrame({ payload: enc.encode("arrival"), timestamp: Timestamp.fromMillis(250) });
-			}
-		} finally {
-			producer.finish();
-			producer.close();
-		}
-	});
-}
+// A moq-transport frame's time is its Group ID, so it cannot rewind and is checked.
+test("IETF provenance survives normalization and keeps the rewind check", () => {
+	const extra = { ietf: IetfVersion.DRAFT_22 };
+	for (const timescale of [null, Timescale.MILLI]) {
+		const info = authoredInfo({ ...extra, timescale });
+		expect(info).toMatchObject(extra);
+		expect(info.timescale).toBe(timescale);
+	}
+	const producer = new TrackProducer("rewind").accept({ timescale: Timescale.MILLI, ...extra });
+	try {
+		stampGroup(producer, 0n, 1000);
+		expect(() => stampGroup(producer, 1n, 500)).toThrow(TimestampMismatch);
+	} finally {
+		producer.finish();
+		producer.close();
+	}
+});
 
 // Mirrors the Rust `an_appended_rewind_is_refused`: starts strictly increase, so an equal start
 // is refused like a rewind.
@@ -8129,14 +8074,26 @@ test("a fold writes off only keys stale by their own successor", async () => {
 				});
 				hooks.poolTrack(producer, new Pool({ expiry: Duration.millis(expiry) }));
 				hooks.receiveTrack(producer);
+				const reader = producer.subscribe(latest(Duration.millis(50)));
+				const foldBelow = Delivered.prototype.foldBelow;
+				// A read can also retire a buffered group at the publisher's max age. Check the
+				// gaps the fold closes at the fold itself, before another read changes the verdict.
+				const fold = spyOn(Delivered.prototype, "foldBelow").mockImplementation(function (
+					this: Delivered,
+					floor,
+					judged,
+				) {
+					for (const gap of this.gaps(0n, floor)) {
+						for (let key = gap.start; key < gap.end; key++) {
+							expect({ key, stale: hooks.staleAt(reader, key).expired() }).toEqual({ key, stale: true });
+						}
+					}
+					foldBelow.call(this, floor, judged);
+				});
 				try {
-					const reader = producer.subscribe(latest(Duration.millis(50)));
-					const handed = new Set<bigint>();
 					const landed = new Set<bigint>();
 					const open: GroupProducer[] = [];
 					for (const step of ops) {
-						const before: boolean[] = [];
-						for (let key = 0n; key < KEYS; key++) before.push(hooks.handedOut(reader, key));
 						if (step.kind === "land" && !landed.has(step.key)) {
 							landed.add(step.key);
 							const group = hooks.createEmpty(producer, step.key);
@@ -8159,19 +8116,36 @@ test("a fold writes off only keys stale by their own successor", async () => {
 						} else if (step.kind === "budget") {
 							reader.update(latest(Duration.millis(step.max)));
 						}
-						for (const key of drainArrivals(reader)) handed.add(key);
-						for (let key = 0n; key < KEYS; key++) {
-							if (before[Number(key)] || handed.has(key) || !hooks.handedOut(reader, key)) continue;
-							expect({ key, stale: hooks.staleAt(reader, key).expired() }).toEqual({ key, stale: true });
-						}
+						drainArrivals(reader);
 					}
-					reader.close();
 				} finally {
+					fold.mockRestore();
+					reader.close();
 					producer.close();
 					installed.close();
 				}
 			},
 		),
-		{ numRuns: 200 },
+		{
+			numRuns: 200,
+			// Seed -1986062983, reduced to the steps that retire key 1 while draining arrivals.
+			examples: [
+				[
+					50,
+					150,
+					[
+						{ kind: "land", key: 0n, form: "stamped" },
+						{ kind: "advance", ms: 1 },
+						{ kind: "budget", max: 20 },
+						{ kind: "land", key: 16n, form: "stamped" },
+						{ kind: "advance", ms: 20 },
+						{ kind: "land", key: 1n, form: "stamped" },
+						{ kind: "land", key: 66n, form: "stamped" },
+						{ kind: "land", key: 2n, form: "open" },
+						{ kind: "budget", max: 250 },
+					],
+				],
+			],
+		},
 	);
 });

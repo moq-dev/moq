@@ -1,6 +1,6 @@
 [package]
 name = "moq-crypto"
-description = "Cryptography the MoQ crates share: the rind provider and its DIT guard."
+description = "Cryptography the MoQ crates share: the rustls provider, rind by default, and rind's DIT guard."
 authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"

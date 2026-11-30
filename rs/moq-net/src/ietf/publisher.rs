@@ -23915,44 +23915,6 @@ mod compression_tests {
 		}
 	}
 
-	/// A lite-05/06 copy may hold a timestamp below its predecessor, which draft-23 can't carry:
-	/// that frame goes out at the highest before it, the same whether a read starts at frame 0 or
-	/// resumes before or past it.
-	#[test]
-	fn timed_ids_raise_a_decreasing_timestamp() {
-		let ms = |ms| Timestamp::from_millis(ms).unwrap();
-		let track = track::Producer::new(
-			Arc::new(crate::broadcast::Info::default()),
-			"video",
-			track::Info {
-				legacy: true,
-				..track::Info::timed().with_timescale(Timescale::MILLI)
-			},
-		);
-		let mut group = track.create_empty(group::Info { start: 0 }).unwrap();
-		for at in [5, 40, 20] {
-			group.write_frame(Frame::new(ms(at), b"x".as_slice())).unwrap();
-		}
-		let mut consumer = group.consume();
-
-		// Frame 2, at 20, goes out tied at 40: ID 41 with a tie of 1.
-		let mut ids = TimedIds::new(0);
-		assert_eq!(ids.next(ms(5)), (5, None));
-		assert_eq!(ids.next(ms(40)), (40, None));
-		assert_eq!(ids.next(ms(20)), (41, Some(1)));
-
-		// A read resuming at frame 2 sends it the same.
-		consumer.skip_to(2);
-		let mut ids = TimedIds::at(&consumer).unwrap();
-		assert_eq!(ids.next(ms(20)), (41, Some(1)));
-
-		// So does one resuming past it.
-		group.write_frame(Frame::new(ms(40), b"x".as_slice())).unwrap();
-		consumer.skip_to(3);
-		let mut ids = TimedIds::at(&consumer).unwrap();
-		assert_eq!(ids.next(ms(40)), (42, Some(2)));
-	}
-
 	/// A draft-22 copy holding Objects 0 and 2 derives draft-23 timestamp IDs once a gap declares
 	/// Object 1 never existed; without that, it may lack a frame, so it derives only frame 0's.
 	#[test]
