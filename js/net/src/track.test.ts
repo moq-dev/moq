@@ -7491,7 +7491,6 @@ function putWhole(producer: TrackProducer, key: bigint, millis: number) {
 // `a_departed_late_group_keeps_its_stretch_of_a_stalled_fill`.
 test("a departed late group keeps its stretch of a stalled fill", async () => {
 	for (const when of ["before", "asked", "after"] as const) {
-		const askedFirst = when === "asked";
 		const clock = new Manual();
 		const installed = clock.install();
 		const producer = new TrackProducer("audio").accept({ timescale: Timescale.MILLI, maxAge: null });
@@ -7507,7 +7506,7 @@ test("a departed late group keeps its stretch of a stalled fill", async () => {
 		try {
 			let reader = when === "after" ? undefined : producer.subscribe(within(30_000));
 			putGroup(producer, 10n, 10);
-			if (reader && askedFirst) {
+			if (reader && when === "asked") {
 				drainArrivals(reader);
 				await yieldNow();
 			}
@@ -7520,10 +7519,7 @@ test("a departed late group keeps its stretch of a stalled fill", async () => {
 			await yieldNow();
 			// 5 arrived 20 s ago, 10 a full 40 s ago.
 			for (let key = 0n; key < 5n; key++) expect({ key, owed: owed(key) }).toEqual({ key, owed: true });
-			// A fill already out gives up only once the stretch below it does too: it is asked for each
-			// stretch in turn, and the first still owed ends the look.
-			if (!askedFirst)
-				for (let key = 5n; key < 10n; key++) expect({ key, owed: owed(key) }).toEqual({ key, owed: false });
+			for (let key = 5n; key < 10n; key++) expect({ key, owed: owed(key) }).toEqual({ key, owed: false });
 			reader.close();
 		} finally {
 			requests.close();

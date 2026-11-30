@@ -1552,8 +1552,10 @@ impl Misses {
 			let (budget, edge) = drift.budget.stretch(from);
 			let drifted = state.poll_drifted(from, servable, budget, None, waiter);
 			// A group the cache let go of ends the stretch below it, which its arrival bounds, so
-			// the keys above it start a stretch judged by their own successor.
-			let gone = state.departed_above(from, servable, None).map(|(gone, _)| gone);
+			// the keys above it start a stretch judged by their own successor. None at or above
+			// the next live group or the budget's edge cuts anything, so the lookup stops there.
+			let ceiling = bound.into_iter().chain(edge).min();
+			let gone = state.departed_above(from, servable, ceiling).map(|(gone, _)| gone);
 			let keys = from..gone.into_iter().chain(edge).fold(u64::MAX, u64::min);
 			next = self.stretches(state, keys, bound, drifted, &mut stale, &mut arrived);
 		}

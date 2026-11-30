@@ -5191,19 +5191,12 @@ export class Subscriber {
 			// keys below it, so each piece cut at such a group is judged by its own newest key.
 			for (const [stretch] of drift.budget.runs(covered.start, covered.end)) {
 				for (const run of this.#splitAtDeparted(stretch.start, stretch.end, drift)) {
-					if (this.#staleAt(run.end - 1n, drift, true)) {
-						stale.push(run);
-						continue;
-					}
-					owed = run.start;
-					break;
+					if (this.#staleAt(run.end - 1n, drift, true)) stale.push(run);
+					else owed ??= run.start;
 				}
-				if (owed !== undefined) break;
 			}
-			if (owed === undefined) continue;
-			this.#fillWait = true;
-			break;
 		}
+		if (owed !== undefined) this.#fillWait = true;
 		if (stale.length > 0) {
 			for (const run of stale) {
 				insertRun(this.#givenUp, run.start, run.end);
